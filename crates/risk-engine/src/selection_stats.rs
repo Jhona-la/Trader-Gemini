@@ -368,21 +368,62 @@ pub mod estudio2 {
     impl MatrizRetornos {
         /// Series por política (N vectores de largo T) según la orientación.
         pub fn por_politica(&self) -> Result<Vec<Vec<f64>>, CausaNd> {
-            Err(CausaNd::SinImplementar)
+            if self.filas == 0 || self.columnas == 0 || self.datos.len() != self.filas * self.columnas {
+                return Err(CausaNd::GeometriaInvalida);
+            }
+            if self.datos.iter().any(|v| !v.is_finite()) {
+                return Err(CausaNd::DatosNoFinitos);
+            }
+            let series = match self.orientacion {
+                Orientacion::FilasSonTiempo => (0..self.columnas)
+                    .map(|j| (0..self.filas).map(|t| self.datos[t * self.columnas + j]).collect())
+                    .collect(),
+                Orientacion::FilasSonPoliticas => {
+                    self.datos.chunks(self.columnas).map(|fila| fila.to_vec()).collect()
+                }
+            };
+            Ok(series)
         }
     }
 
     /// Coeficiente binomial exacto en u64 (0 si k > n).
     pub fn binomial(n: u64, k: u64) -> u64 {
-        let _ = (n, k);
-        0
+        if k > n {
+            return 0;
+        }
+        let k = k.min(n - k);
+        let mut acc: u128 = 1;
+        for i in 0..k {
+            acc = acc * u128::from(n - i) / u128::from(i + 1);
+        }
+        u64::try_from(acc).unwrap_or(u64::MAX)
     }
+
+    /// Tope de bloques enumerables con máscaras de 32 bits.
+    pub const S_MAXIMO: usize = 30;
 
     /// Máscaras de bloques IS de las combinaciones dirigidas de S/2 bloques,
     /// en orden ascendente; el OOS es el complemento (diseño v2:65).
     pub fn combinaciones_dirigidas(s: usize) -> Result<Vec<u32>, CausaNd> {
-        let _ = s;
-        Err(CausaNd::SinImplementar)
+        if s < 2 || s % 2 != 0 || s > S_MAXIMO {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let mitad = (s / 2) as u32;
+        Ok((0u32..(1u32 << s)).filter(|m| m.count_ones() == mitad).collect())
+    }
+
+    /// Sharpe muestral (divisor T−1) o `None` si la varianza es degenerada.
+    fn sharpe_muestral(x: &[f64]) -> Option<f64> {
+        if x.len() < 2 {
+            return None;
+        }
+        let n = x.len() as f64;
+        let media = x.iter().sum::<f64>() / n;
+        let s = (x.iter().map(|v| (v - media) * (v - media)).sum::<f64>() / (n - 1.0)).sqrt();
+        if !s.is_finite() || s == 0.0 || s <= TOL_VARIANZA_RELATIVA * media.abs() {
+            return None;
+        }
+        Some(media / s)
     }
 
     /// Veces que cada bloque aparece en IS a lo largo de las combinaciones.
@@ -405,15 +446,45 @@ pub mod estudio2 {
     /// Ganador IS por máximo con desempate por ID ascendente; rango OOS de
     /// peor a mejor con rango medio en empate; ω = r/(N+1), λ = ln(ω/(1−ω)).
     pub fn evaluar_split(is: &[f64], oos: &[f64], ids: &[u32]) -> Result<EvalSplit, CausaNd> {
-        let _ = (is, oos, ids);
-        Err(CausaNd::SinImplementar)
+        let n = ids.len();
+        if n < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        if is.len() != n || oos.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if is.iter().chain(oos.iter()).any(|v| !v.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let mut ganador = 0usize;
+        for j in 1..n {
+            let mejor = is[j] > is[ganador];
+            let empata_con_id_menor = is[j] == is[ganador] && ids[j] < ids[ganador];
+            if mejor || empata_con_id_menor {
+                ganador = j;
+            }
+        }
+        let empate_is = (0..n).any(|j| j != ganador && is[j] == is[ganador]);
+        let w = oos[ganador];
+        let menores = oos.iter().filter(|&&v| v < w).count() as f64;
+        let iguales = oos.iter().filter(|&&v| v == w).count() as f64;
+        // Rango de peor a mejor con rango medio: L + (E + 1)/2.
+        let rango_oos = menores + (iguales + 1.0) / 2.0;
+        let omega = rango_oos / (n as f64 + 1.0);
+        let logit = (omega / (1.0 - omega)).ln();
+        Ok(EvalSplit { ganador, ganador_id: ids[ganador], empate_is, rango_oos, omega, logit })
     }
 
     /// Signo del logit decidido por el rango: inclusivo r ≤ (N+1)/2,
     /// estricto r < (N+1)/2 (diseño v2:73).
     pub fn lambda_no_positivo(rango: f64, n: usize, inclusivo: bool) -> bool {
-        let _ = (rango, n, inclusivo);
-        false
+        let doble = 2.0 * rango;
+        let centro = n as f64 + 1.0;
+        if inclusivo {
+            doble <= centro
+        } else {
+            doble < centro
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -435,8 +506,63 @@ pub mod estudio2 {
 
     /// CSCV con S bloques contiguos iguales y Sharpe de la unión (diseño v2:63-73).
     pub fn cscv_pbo(matriz: &MatrizRetornos, ids: &[u32], s: usize) -> Result<ResultadoCscv, CausaNd> {
-        let _ = (matriz, ids, s);
-        Err(CausaNd::SinImplementar)
+        let series = matriz.por_politica()?;
+        let n = series.len();
+        if ids.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if n < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let mut ordenados = ids.to_vec();
+        ordenados.sort_unstable();
+        ordenados.dedup();
+        if ordenados.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let t = series[0].len();
+        if s == 0 || t % s != 0 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let largo = t / s;
+        if largo * (s / 2) < 2 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let mascaras = combinaciones_dirigidas(s)?;
+        let union = |serie: &[f64], mascara: u32, dentro: bool| -> Vec<f64> {
+            (0..s)
+                .filter(|&b| ((mascara >> b) & 1 == 1) == dentro)
+                .flat_map(|b| serie[b * largo..(b + 1) * largo].iter().copied())
+                .collect()
+        };
+        let mut splits = Vec::with_capacity(mascaras.len());
+        for &mascara in &mascaras {
+            let mut is = Vec::with_capacity(n);
+            let mut oos = Vec::with_capacity(n);
+            for serie in &series {
+                is.push(sharpe_muestral(&union(serie, mascara, true)).ok_or(CausaNd::VarianzaDegenerada)?);
+                oos.push(sharpe_muestral(&union(serie, mascara, false)).ok_or(CausaNd::VarianzaDegenerada)?);
+            }
+            splits.push(SplitCscv { mascara_is: mascara, eval: evaluar_split(&is, &oos, ids)? });
+        }
+        let k = splits.len();
+        let kf = k as f64;
+        let contar = |inclusivo: bool| {
+            splits.iter().filter(|sp| lambda_no_positivo(sp.eval.rango_oos, n, inclusivo)).count() as f64
+        };
+        let mediana = splits
+            .iter()
+            .filter(|sp| 2.0 * sp.eval.rango_oos == n as f64 + 1.0)
+            .count() as f64;
+        Ok(ResultadoCscv {
+            k_esperado: usize::try_from(binomial(s as u64, (s / 2) as u64)).unwrap_or(usize::MAX),
+            k_valido: k,
+            pbo_inclusivo: contar(true) / kf,
+            pbo_estricto: contar(false) / kf,
+            frecuencia_mediana: mediana / kf,
+            empates_is: splits.iter().filter(|sp| sp.eval.empate_is).count(),
+            splits,
+        })
     }
 
     /// Escala anual declarada de un caso del artículo.
