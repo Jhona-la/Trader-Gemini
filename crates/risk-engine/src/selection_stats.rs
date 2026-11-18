@@ -428,8 +428,15 @@ pub mod estudio2 {
 
     /// Veces que cada bloque aparece en IS a lo largo de las combinaciones.
     pub fn cobertura_de_bloques(s: usize) -> Result<Vec<u64>, CausaNd> {
-        let _ = s;
-        Err(CausaNd::SinImplementar)
+        let mut veces = vec![0u64; s];
+        for mascara in combinaciones_dirigidas(s)? {
+            for (b, v) in veces.iter_mut().enumerate() {
+                if (mascara >> b) & 1 == 1 {
+                    *v += 1;
+                }
+            }
+        }
+        Ok(veces)
     }
 
     /// Evaluación de un split: ganador IS y su rango OOS.
@@ -865,8 +872,55 @@ pub mod estudio2 {
 
     /// Identidad, calendario, F, finitud, varianza y cardinalidades del banco.
     pub fn validar_banco(b: &BancoSintetico, banco_esperado: u64, s: usize) -> Result<Cobertura, CausaNd> {
-        let _ = (b, banco_esperado, s);
-        Err(CausaNd::SinImplementar)
+        if b.id != banco_esperado {
+            return Err(CausaNd::BancoAjeno);
+        }
+        if b.dias.is_empty() || b.dias.windows(2).any(|w| w[0].checked_add(1) != Some(w[1])) {
+            return Err(CausaNd::HuecoCalendario);
+        }
+        if b.dias.iter().any(|&d| d >= b.f_inicio) {
+            return Err(CausaNd::CruzaVentanaF);
+        }
+        let t = b.dias.len();
+        let mut cardinalidades = [0usize; 2];
+        for (k, (matriz, ids)) in [(&b.cscv, &b.ids_politicas), (&b.dsr, &b.ids_dsr)].into_iter().enumerate() {
+            let series = matriz.por_politica()?;
+            if series.len() != ids.len() || series.iter().any(|x| x.len() != t) {
+                return Err(CausaNd::GeometriaInvalida);
+            }
+            if series.len() < 2 {
+                return Err(CausaNd::UnSoloCandidato);
+            }
+            if series.iter().any(|x| sharpe_muestral(x).is_none()) {
+                return Err(CausaNd::VarianzaDegenerada);
+            }
+            cardinalidades[k] = series.len();
+        }
+        if s == 0 || t % s != 0 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        Ok(Cobertura { dias: t, bloques: s, n: cardinalidades[0], m: cardinalidades[1], completa: true })
+    }
+
+    /// σ× muestral (divisor M−1) de los Sharpes de las M columnas DSR.
+    fn dispersion_transversal(m: &MatrizRetornos) -> Result<f64, CausaNd> {
+        let series = m.por_politica()?;
+        if series.len() < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let mut sharpes = Vec::with_capacity(series.len());
+        for x in &series {
+            sharpes.push(momentos_pearson(x)?.sr);
+        }
+        let k = sharpes.len() as f64;
+        let media = sharpes.iter().sum::<f64>() / k;
+        let var = sharpes.iter().map(|v| (v - media).powi(2)).sum::<f64>() / (k - 1.0);
+        let sx = var.sqrt();
+        if sx.is_finite() {
+            Ok(sx)
+        } else {
+            Err(CausaNd::DatosNoFinitos)
+        }
     }
 
     /// Entradas del contrato de selección (pedido_E1 §3.3).
@@ -891,15 +945,40 @@ pub mod estudio2 {
 
     /// Recibo puro del contrato de selección. Sin par confirmado: N/D.
     pub fn calcular_recibo(e: &EntradaSeleccion, par: Option<&ParConfirmado>) -> ReciboSeleccion {
-        let _ = (e, par, calibration::PAR_REFERENCIA_SOMBRA);
-        ReciboSeleccion {
-            cobertura: Err(CausaNd::SinImplementar),
-            cscv: Err(CausaNd::SinImplementar),
-            momentos: Err(CausaNd::SinImplementar),
-            sigma_x: Err(CausaNd::SinImplementar),
-            dsr: None,
-            decision: calibration::decidir_sombra(par, None, None),
+        let b = &e.banco;
+        let cobertura = validar_banco(b, e.banco_esperado, e.s_bloques);
+        if let Err(c) = cobertura {
+            return ReciboSeleccion {
+                cobertura,
+                cscv: Err(c),
+                momentos: Err(c),
+                sigma_x: Err(c),
+                dsr: None,
+                decision: calibration::decidir_sombra(par, None, None),
+            };
         }
+        let cscv = cscv_pbo(&b.cscv, &b.ids_politicas, e.s_bloques);
+        let momentos = match b.ids_dsr.iter().position(|&id| id == e.nominado) {
+            None => Err(CausaNd::CandidatoAjeno),
+            Some(j) => b.dsr.por_politica().and_then(|series| momentos_pearson(&series[j])),
+        };
+        let sigma_x = dispersion_transversal(&b.dsr);
+        let dsr = match (&momentos, &sigma_x) {
+            (Ok(mo), Ok(sx)) => Some(evaluar_dsr(&EntradaDsr {
+                sr: mo.sr,
+                sigma_x: *sx,
+                m: b.ids_dsr.len(),
+                // Una ρ̄ no calculable queda como dependencia no acreditada.
+                rho: rho_medio(&b.dsr).unwrap_or(f64::NAN),
+                t: mo.t,
+                gamma3: mo.gamma3,
+                gamma4: mo.gamma4,
+            })),
+            _ => None,
+        };
+        let pbo = cscv.as_ref().ok().map(|c| c.pbo_inclusivo);
+        let decision = calibration::decidir_sombra(par, pbo, dsr.as_ref());
+        ReciboSeleccion { cobertura, cscv, momentos, sigma_x, dsr, decision }
     }
 
     // ---- Adaptador sintético en sombra (contrato 6, paridad del núcleo) ----
