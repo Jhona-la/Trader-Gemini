@@ -575,20 +575,35 @@ pub mod estudio2 {
 
     /// (Sharpe diario, σ× diaria) = (SR/√d, √(V/d)) (diseño v2:168).
     pub fn a_escala_diaria(e: &EscalaAnual) -> (f64, f64) {
-        let _ = e;
-        (f64::NAN, f64::NAN)
+        let d = e.dias_por_anio;
+        (e.sharpe_anual / d.sqrt(), (e.varianza_anual_sharpes / d).sqrt())
     }
 
     /// SR₀(1) = 0; SR₀(n) = σ×[(1−γ)Φ⁻¹(1−1/n) + γΦ⁻¹(1−1/(e·n))] (diseño v2:84-87).
     pub fn sr0_esperado_max(n: usize, sigma_x: f64) -> Result<f64, CausaNd> {
-        let _ = (n, sigma_x);
-        Err(CausaNd::SinImplementar)
+        if !sigma_x.is_finite() || sigma_x < 0.0 {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        match n {
+            0 => Err(CausaNd::GeometriaInvalida),
+            1 => Ok(0.0),
+            _ => {
+                let nf = n as f64;
+                let z1 = inverse_normal_cdf(1.0 - 1.0 / nf);
+                let z2 = inverse_normal_cdf(1.0 - 1.0 / (std::f64::consts::E * nf));
+                let sr0 = sigma_x * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2);
+                if sr0.is_finite() {
+                    Ok(sr0)
+                } else {
+                    Err(CausaNd::DatosNoFinitos)
+                }
+            }
+        }
     }
 
     /// q = 1 − γ₃·SR + (γ₄−1)/4·SR² (diseño v2:90).
     pub fn q_desde_momentos(sr: f64, gamma3: f64, gamma4: f64) -> f64 {
-        let _ = (sr, gamma3, gamma4);
-        f64::NAN
+        1.0 - gamma3 * sr + (gamma4 - 1.0) / 4.0 * sr * sr
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -602,8 +617,20 @@ pub mod estudio2 {
 
     /// DSR(n) = Φ((SR − SR₀(n))·√(T−1)/√q) (diseño v2:91).
     pub fn dsr_publicado(sr: f64, sigma_x: f64, n: usize, t: usize, gamma3: f64, gamma4: f64) -> Result<Dsr, CausaNd> {
-        let _ = (sr, sigma_x, n, t, gamma3, gamma4);
-        Err(CausaNd::SinImplementar)
+        if t < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        if !(sr.is_finite() && gamma3.is_finite() && gamma4.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let sr0 = sr0_esperado_max(n, sigma_x)?;
+        let q = q_desde_momentos(sr, gamma3, gamma4);
+        // Sin piso de curtosis ni de q (diseño v2:23, v2:97).
+        if !(q.is_finite() && q > Q_TOLERANCIA) {
+            return Err(CausaNd::QDegenerado);
+        }
+        let z = (sr - sr0) * ((t - 1) as f64).sqrt() / q.sqrt();
+        Ok(Dsr { n, sr0, z, q, prob: normal_cdf(z) })
     }
 
     /// Momentos centrales con divisor T, curtosis de Pearson (diseño v2:77).
