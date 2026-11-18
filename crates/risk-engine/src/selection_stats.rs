@@ -296,8 +296,6 @@ pub mod estudio2 {
     /// Causa estable de un resultado N/D. Un N/D nunca promueve.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CausaNd {
-        /// Superficie mínima del rojo: el cálculo todavía no existe.
-        SinImplementar,
         /// Dimensiones, orientación o bloques incompatibles.
         GeometriaInvalida,
         /// Algún retorno no es finito.
@@ -1037,12 +1035,16 @@ pub mod estudio2 {
         par: Option<&ParConfirmado>,
         lector_f: &dyn LectorVentanaF,
     ) -> SalidaAdaptador {
-        let _ = (fuente, observador, par, lector_f);
-        SalidaAdaptador {
-            decision,
-            recibo: None,
-            fallo_observador: None,
-        }
+        // F está sellada: el lector se recibe para atestiguar que no se usa.
+        let _ = lector_f;
+        let Some(observador) = observador else {
+            // Observador desactivado: no se calcula nada y la decisión sale intacta.
+            return SalidaAdaptador { decision, recibo: None, fallo_observador: None };
+        };
+        let recibo = calcular_recibo(&fuente.entrada(), par);
+        // Un fallo, espera o saturación del observador se registra fuera de la decisión.
+        let fallo_observador = observador.recibir(&recibo).err();
+        SalidaAdaptador { decision, recibo: Some(recibo), fallo_observador }
     }
 
     /// Primer campo divergente entre la decisión sin y con observador.
@@ -1053,13 +1055,22 @@ pub mod estudio2 {
 
     /// Paridad exacta; la primera divergencia aborta E2 (diseño v2:121).
     pub fn verificar_paridad(sin: &DecisionVigente, con: &DecisionVigente) -> Result<(), Divergencia> {
-        let _ = (sin, con);
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn reutilizadas() -> (f64, f64, f64) {
-        (normal_cdf(0.0), inverse_normal_cdf(0.5), EULER_MASCHERONI)
+        let campo = if sin.nominado != con.nominado {
+            "nominado"
+        } else if sin.promueve != con.promueve {
+            "promueve"
+        } else if sin.vetos != con.vetos {
+            "vetos"
+        } else if sin.causas != con.causas {
+            "causas"
+        } else if sin.fallback != con.fallback {
+            "fallback"
+        } else if sin.publicacion != con.publicacion {
+            "publicacion"
+        } else {
+            return Ok(());
+        };
+        Err(Divergencia { campo })
     }
 }
 
