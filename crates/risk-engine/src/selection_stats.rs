@@ -649,20 +649,82 @@ pub mod estudio2 {
     }
 
     pub fn momentos_pearson(x: &[f64]) -> Result<MomentosPearson, CausaNd> {
-        let _ = x;
-        Err(CausaNd::SinImplementar)
+        if x.len() < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let t = x.len();
+        let tf = t as f64;
+        let media = x.iter().sum::<f64>() / tf;
+        let suma2: f64 = x.iter().map(|v| (v - media).powi(2)).sum();
+        let m2 = suma2 / tf;
+        let s = (suma2 / (tf - 1.0)).sqrt();
+        if !s.is_finite() || s == 0.0 || s <= TOL_VARIANZA_RELATIVA * media.abs() {
+            return Err(CausaNd::VarianzaDegenerada);
+        }
+        let m3 = x.iter().map(|v| (v - media).powi(3)).sum::<f64>() / tf;
+        let m4 = x.iter().map(|v| (v - media).powi(4)).sum::<f64>() / tf;
+        let gamma3 = m3 / m2.powf(1.5);
+        let gamma4 = m4 / (m2 * m2);
+        let sr = media / s;
+        let raiz_m2 = m2.sqrt();
+        let q_identidad = x
+            .iter()
+            .map(|v| {
+                let z = (v - media) / raiz_m2;
+                let u = z - 0.5 * sr * (z * z - 1.0);
+                u * u
+            })
+            .sum::<f64>()
+            / tf;
+        Ok(MomentosPearson { t, media, s, sr, m2, gamma3, gamma4, q_identidad })
     }
 
     /// q de una serie, N/D por degeneración bajo `Q_TOLERANCIA`.
     pub fn q_de_serie(x: &[f64]) -> Result<f64, CausaNd> {
-        let _ = x;
-        Err(CausaNd::SinImplementar)
+        let m = momentos_pearson(x)?;
+        if m.q_identidad.is_finite() && m.q_identidad > Q_TOLERANCIA {
+            Ok(m.q_identidad)
+        } else {
+            Err(CausaNd::QDegenerado)
+        }
     }
 
     /// Correlación media de Pearson entre pares de columnas (diseño v2:80).
     pub fn rho_medio(m: &MatrizRetornos) -> Result<f64, CausaNd> {
-        let _ = m;
-        Err(CausaNd::SinImplementar)
+        let series = m.por_politica()?;
+        let k = series.len();
+        if k < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let t = series[0].len();
+        if t < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        let centradas: Vec<(Vec<f64>, f64)> = series
+            .iter()
+            .map(|x| {
+                let media = x.iter().sum::<f64>() / t as f64;
+                let c: Vec<f64> = x.iter().map(|v| v - media).collect();
+                let norma = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+                (c, norma)
+            })
+            .collect();
+        if centradas.iter().any(|(_, norma)| !(norma.is_finite() && *norma > 0.0)) {
+            return Err(CausaNd::VarianzaDegenerada);
+        }
+        let mut suma = 0.0;
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let (a, na) = &centradas[i];
+                let (b, nb) = &centradas[j];
+                let cov: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                suma += cov / (na * nb);
+            }
+        }
+        Ok(2.0 * suma / (k * (k - 1)) as f64)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -674,8 +736,19 @@ pub mod estudio2 {
 
     /// N̂ = ρ̄ + (1−ρ̄)M, n_eff = ⌈N̂⌉ (diseño v2:81-82).
     pub fn numero_efectivo(rho: f64, m: usize) -> Result<NEfectivo, CausaNd> {
-        let _ = (rho, m);
-        Err(CausaNd::SinImplementar)
+        if m == 0 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if !rho.is_finite() || rho > 1.0 || rho < -1.0 {
+            return Err(CausaNd::DependenciaNoAcreditada);
+        }
+        if rho < 0.0 {
+            return Err(CausaNd::DependenciaNegativa);
+        }
+        let mf = m as f64;
+        let n_hat = rho + (1.0 - rho) * mf;
+        let techo = (n_hat - TOL_TECHO_NEFF).ceil().clamp(1.0, mf);
+        Ok(NEfectivo { rho, n_hat, n_eff: techo as usize })
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -709,15 +782,28 @@ pub mod estudio2 {
     }
 
     pub fn evaluar_dsr(e: &EntradaDsr) -> ResultadoDsr {
-        let _ = e;
-        ResultadoDsr {
-            nominal: Err(CausaNd::SinImplementar),
-            n_efectivo: Err(CausaNd::SinImplementar),
-            efectivo: None,
-            d: None,
-            alta_dimension: false,
-            sensibilidad: None,
-        }
+        let calcular = |n: usize, gamma4: f64| dsr_publicado(e.sr, e.sigma_x, n, e.t, e.gamma3, gamma4);
+        let nominal = calcular(e.m, e.gamma4);
+        let n_efectivo = numero_efectivo(e.rho, e.m);
+        // Sin dependencia acreditada no se aplica descuento (diseño v2:95).
+        let efectivo = match (&nominal, &n_efectivo) {
+            (Ok(_), Ok(ne)) => calcular(ne.n_eff, e.gamma4).ok(),
+            _ => None,
+        };
+        let d = match (&nominal, &efectivo) {
+            (Ok(a), Some(b)) => Some(a.prob.min(b.prob)),
+            _ => None,
+        };
+        // Escenario de Pearson γ₄ = 3 cuando la curtosis empírica es menor (v2:97).
+        let sensibilidad = if e.gamma4 < 3.0 {
+            calcular(e.m, 3.0).ok().map(|nominal3| SensibilidadPearson3 {
+                nominal: nominal3,
+                efectivo: n_efectivo.as_ref().ok().and_then(|ne| calcular(ne.n_eff, 3.0).ok()),
+            })
+        } else {
+            None
+        };
+        ResultadoDsr { nominal, n_efectivo, efectivo, d, alta_dimension: e.m >= e.t, sensibilidad }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,8 +815,29 @@ pub mod estudio2 {
 
     /// Conjunción d > d₀ con ambos DSR válidos y regla de sensibilidad (diseño v2:97).
     pub fn decidir_dsr(r: &ResultadoDsr, d0: f64) -> EstadoConjunto {
-        let _ = (r, d0);
-        EstadoConjunto::Nd(CausaNd::SinImplementar)
+        if let Err(c) = r.nominal {
+            return EstadoConjunto::Nd(c);
+        }
+        if let Err(c) = r.n_efectivo {
+            return EstadoConjunto::Nd(c);
+        }
+        let d = match r.d {
+            Some(d) => d,
+            None => return EstadoConjunto::Nd(CausaNd::DependenciaNoAcreditada),
+        };
+        if !(d > d0) {
+            return EstadoConjunto::NoSupera;
+        }
+        if let Some(sens) = &r.sensibilidad {
+            let d3 = match sens.efectivo {
+                Some(ef) => sens.nominal.prob.min(ef.prob),
+                None => return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis),
+            };
+            if !(d3 > d0) {
+                return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis);
+            }
+        }
+        EstadoConjunto::Supera
     }
 
     /// Banco sintético inyectado: identidad, calendario UTC y matrices.
