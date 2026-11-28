@@ -51,8 +51,14 @@ pub const VERSION_CERTIFICADO: u32 = 2;
 pub const UNIDAD: &str = "ciclo_completo";
 /// Destino v2, distinto del legado `evidencia_demo.json` (que el binario anterior lee).
 pub const ARCHIVO_CERTIFICADO_V2: &str = "evidencia_ciclos_v2.json";
+/// D110 (parche r1 del mapa Demo v2): ambito que la Demo en Testnet escribe al fijar la ventana
+/// y el arranque de Produccion lee (`AmbitoEsperado::del_arranque`), junto al recibo.
+pub const ARCHIVO_AMBITO_ARRANQUE: &str = "ambito_arranque.json";
 /// La puerta solo admite certificados de la Demo en Testnet.
 pub const ENTORNO_TESTNET: &str = "testnet";
+/// D110: venue del recibo (futuros USDM de Binance). Antes solo existia el literal en las
+/// pruebas del contrato.
+pub const VENUE_USDM: &str = "binance-usdm";
 pub const ACTIVO_DE_CUENTA: &str = "USDT";
 pub const ESTADO_VALIDO: &str = "VALIDO";
 pub const ESTADO_ND: &str = "ND";
@@ -905,11 +911,46 @@ pub struct AmbitoEsperado {
     pub ventana_hasta_ms: u64,
 }
 
+/// D110 (parche r1 del mapa Demo v2): contenido de `ambito_arranque.json`. `deny_unknown_fields`:
+/// un campo desconocido es un esquema que este lector no entiende y el arranque lo ignora.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivoAmbitoArranque {
+    version: u64,
+    ambito: AmbitoCertificado,
+    ventana_desde_ms: u64,
+    ventana_hasta_ms: u64,
+}
+
+/// Version del archivo de ambito de arranque (D110, r1: esquema inicial).
+const VERSION_ARCHIVO_AMBITO_ARRANQUE: u64 = 1;
+
 impl AmbitoEsperado {
-    /// CICLOS-2: el arranque de Produccion todavia no tiene una fuente firmada del ambito Testnet
-    /// (cuenta, sesion, binario, configuracion, ventana). N/D: sin ella no hay evidencia.
+    /// D110: el ambito esperado sale de `data/demo/ambito_arranque.json`, escrito por la Demo en
+    /// Testnet al fijar la ventana de certificacion. Ausente, ilegible, de otra version o con
+    /// campos desconocidos => `None`: sin ambito con que comparar no hay evidencia (fail-closed,
+    /// igual que cuando no habia fuente, CICLOS-2).
     pub fn del_arranque() -> Option<Self> {
-        None
+        Self::del_archivo(std::path::Path::new(&quantum_arena::paths::env_data_path_for(
+            true,
+            ARCHIVO_AMBITO_ARRANQUE,
+        )))
+    }
+
+    /// Lectura del archivo de ambito en una ruta dada: el arranque usa la canonica
+    /// (`del_arranque`) y las pruebas su directorio temporal. Todo fallo es `None`, nunca un
+    /// ambito parcial.
+    pub fn del_archivo(ruta: &Path) -> Option<Self> {
+        let bytes = std::fs::read(ruta).ok()?;
+        let archivo: ArchivoAmbitoArranque = serde_json::from_slice(&bytes).ok()?;
+        if archivo.version != VERSION_ARCHIVO_AMBITO_ARRANQUE {
+            return None;
+        }
+        Some(Self {
+            ambito: archivo.ambito,
+            ventana_desde_ms: archivo.ventana_desde_ms,
+            ventana_hasta_ms: archivo.ventana_hasta_ms,
+        })
     }
 }
 
@@ -937,6 +978,27 @@ pub fn escribir_certificado_v2(ruta: &Path, cert: &CertificadoCiclosV2) -> Resul
         return Err("certificado v2 incoherente: no se escribe".into());
     }
     let texto = serde_json::to_string_pretty(cert).map_err(|e| e.to_string())?;
+    escribir_atomico(ruta, &texto)
+}
+
+/// D110 (parche r1): escribe el ambito esperado por reemplazo atomico, con su version, junto al
+/// certificado. Lo llama la Demo en Testnet al fijar la ventana; lo lee `del_arranque`. Solo un
+/// ambito de la Demo en Testnet y con ventana real (hasta > desde) se escribe: el arranque de
+/// Produccion no compara ambitos de otro entorno.
+pub fn escribir_ambito_arranque(ruta: &Path, esperado: &AmbitoEsperado) -> Result<(), String> {
+    if esperado.ambito.entorno != ENTORNO_TESTNET {
+        return Err("ambito de arranque de otro entorno: no se escribe".into());
+    }
+    if esperado.ventana_hasta_ms <= esperado.ventana_desde_ms {
+        return Err("ventana de arranque vacia o invertida: no se escribe".into());
+    }
+    let archivo = ArchivoAmbitoArranque {
+        version: VERSION_ARCHIVO_AMBITO_ARRANQUE,
+        ambito: esperado.ambito.clone(),
+        ventana_desde_ms: esperado.ventana_desde_ms,
+        ventana_hasta_ms: esperado.ventana_hasta_ms,
+    };
+    let texto = serde_json::to_string_pretty(&archivo).map_err(|e| e.to_string())?;
     escribir_atomico(ruta, &texto)
 }
 

@@ -1655,6 +1655,164 @@ fn compact_position_journal() {
     }
 }
 
+// ── D110 (DEMO V2, PARCHE r1): productor del ambito de arranque y del certificado de ciclos ──
+// La Demo en Testnet fija la identidad con que el arranque de Produccion compara el recibo v2
+// (ambito_arranque.json) y, al cerrar la ventana, produce el recibo (evidencia_ciclos_v2.json).
+
+/// D110: duracion de la ventana de certificacion de la Demo en Testnet, fijada por el encargo
+/// del productor del ambito y del certificador de 30 ciclos (90 minutos). Es la ventana que el
+/// ambito declara y a la que el recibo debe cuadrar exacto.
+const VENTANA_CERTIFICACION_DEMO_MS: u64 = 90 * 60 * 1_000;
+
+/// D110: SHA256 de unos bytes, en hex lowercase (el mismo formato que `hash_de` del recibo).
+fn sha256_de_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// D110: SHA256 del binario en ejecucion, leyendo `current_exe` (patron del medidor del camino
+/// caliente). Sin binario legible no hay ambito (fail-closed), nunca un hash parcial.
+fn sha256_del_ejecutable() -> Option<String> {
+    std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| sha256_de_bytes(&b))
+}
+
+/// D110: cantidad del venue (f64 del transporte) a la escala de cantidad 1e-8, SOLO si el valor
+/// es exactamente representable en esa escala. La reconstruccion de ciclos no admite una cantidad
+/// redondeada: si no cabe, `None` (N/D), nunca un cero a ojo.
+fn e8_exacto(x: f64) -> Option<i64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let escalado = x * 1e8;
+    let redondeado = escalado.round();
+    if redondeado >= i64::MAX as f64 || redondeado <= i64::MIN as f64 {
+        return None;
+    }
+    let e8 = redondeado as i64;
+    (e8 as f64 / 1e8 == x).then_some(e8)
+}
+
+/// D110: foto de borde de positionRisk por simbolo. En hedge el venue trae una fila por pierna y
+/// la SHORT con signo negativo: se guarda su magnitud. Una fila con lado desconocido, signo
+/// inconsistente o cantidad fuera de la escala invalida la FOTO ENTERA (`None`:
+/// `FotoBordeAusente`), nunca esa pierna a cero: la foto incompleta no prueba el plano.
+fn foto_de_position_risk(
+    filas: &[execution_engine::reconciliation::PositionRiskEntry],
+) -> Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> {
+    let mut fotos: std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto> =
+        std::collections::BTreeMap::new();
+    for f in filas {
+        if f.symbol.is_empty() {
+            return None;
+        }
+        let foto = fotos.entry(f.symbol.clone()).or_default();
+        match f.position_side.as_str() {
+            "BOTH" => foto.both_e8 = e8_exacto(f.position_amt)?,
+            "LONG" => {
+                let q = e8_exacto(f.position_amt)?;
+                if q < 0 {
+                    return None;
+                }
+                foto.long_e8 = q;
+            }
+            "SHORT" => {
+                let q = e8_exacto(f.position_amt)?;
+                if q > 0 {
+                    return None;
+                }
+                foto.short_e8 = -q;
+            }
+            _ => return None,
+        }
+    }
+    Some(fotos)
+}
+
+/// D110 (parche r1): `EntradaCiclos` de la Demo en Testnet al cerrar la ventana. Es fail-closed
+/// con lo que el host acredita HOY:
+/// - CAJA: las filas de income de la ventana. El importe llega como `f64` (el texto exacto del
+///   venue se pierde en `order_types::string_or_f64`): CICLOS-3 C6 manda `NumeroJsonSinTexto`
+///   (N/D), nunca un decimal fabricado desde el `f64`. El recibo cuenta las filas y publica las
+///   causas; el texto exacto por fila es el paso siguiente.
+/// - FILLS: sin fuente por-fill con identidad (el registry agrega por orden y el `AccountSink`
+///   no ve ORDER_TRADE_UPDATE). Sin fills acreditados las filas quedan como diagnostico
+///   (`CajaSinFill`); la fuente por-fill es el paso siguiente.
+/// - SALDOS: `walletBalance` tambien llega como `f64` (LecturaCuenta): sin texto exacto no hay
+///   saldo de borde y la cuadratura queda N/D (fail-closed, nunca una cuadratura inventada).
+///
+/// El estado ND se escribe igual como diagnostico y la puerta sigue cerrada; VALIDO solo con
+/// cuadratura exacta.
+async fn entrada_ciclos_de_la_demo(
+    esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
+    foto_t0: Option<&std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>>,
+    filas_income: &[execution_engine::order_types::IncomeEntry],
+    window_start: u64,
+    executor: &execution_engine::executor::OrderExecutor,
+) -> quantum_engine::ciclos_completos::EntradaCiclos {
+    let desde = esperado.ventana_desde_ms;
+    let hasta = esperado.ventana_hasta_ms;
+    let mut caja: Vec<quantum_engine::ciclos_completos::CajaVenue> = Vec::new();
+    for e in filas_income.iter().filter(|e| e.time >= desde && e.time < hasta) {
+        let tipo = match e.income_type.as_str() {
+            "REALIZED_PNL" => quantum_engine::ciclos_completos::TipoCaja::RealizedPnl,
+            "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
+            "FUNDING_FEE" => quantum_engine::ciclos_completos::TipoCaja::Funding,
+            "INSURANCE_CLEAR" => quantum_engine::ciclos_completos::TipoCaja::CargoForzoso,
+            t if risk_engine::drawdown::es_flujo_externo(t) => quantum_engine::ciclos_completos::TipoCaja::Externo,
+            // Tipo sin mapeo en r1: la fila no entra en la caja. Con los saldos de borde en N/D
+            // el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el inventario
+            // completo de tipos del venue queda para el paso siguiente.
+            _ => continue,
+        };
+        let libro = quantum_engine::ciclos_completos::Libro {
+            entorno: esperado.ambito.entorno.clone(),
+            venue: esperado.ambito.venue.clone(),
+            cuenta: esperado.ambito.cuenta.clone(),
+            simbolo: e.symbol.clone(),
+        };
+        caja.push(quantum_engine::ciclos_completos::CajaVenue {
+            libro,
+            tipo,
+            tran_id: e.tran_id,
+            trade_id: e.trade_id.trim().parse().ok().filter(|t| *t != 0),
+            tiempo_ms: e.time,
+            asset: e.asset.clone(),
+            importe: Err(execution_engine::importe_venue::CausaImporteNd::NumeroJsonSinTexto),
+            tramo: None,
+        });
+    }
+    let foto_t1 = match executor.fetch_position_risk().await {
+        Ok(filas) => foto_de_position_risk(&filas),
+        Err(e) => {
+            telemetry_server::telemetry_log!("⚠️ [D110] foto T1 de positionRisk no disponible: {e}");
+            None
+        }
+    };
+    quantum_engine::ciclos_completos::EntradaCiclos {
+        ambito: esperado.ambito.clone(),
+        // El pre-flight garantiza hedge (ensure_hedge_mode): fuera de el toda orden falla con
+        // -4061, asi que los fills de la ventana solo pueden ser hedge.
+        modo: quantum_engine::ciclos_completos::ModoPosicion::Hedge,
+        ventana_desde_ms: desde,
+        ventana_hasta_ms: hasta,
+        fills: Vec::new(),
+        caja,
+        foto_t0: foto_t0.cloned(),
+        foto_t1,
+        // r1 no acredita paginacion ni continuidad de fills: no hay fuente por-fill ni bitacora
+        // de cobertura (`CoberturaFillsIncompleta`, fail-closed).
+        cobertura_fills_completa: false,
+        // El funding si, cuando la pasada agotada del income (IngresosAgotados de esta misma
+        // iteracion) empieza antes que la ventana de certificacion: su ausencia queda acreditada.
+        cobertura_funding_completa: window_start <= desde,
+        // Sin texto exacto del venue no hay saldo de borde: la cuadratura queda N/D.
+        saldo_t0: None,
+        saldo_t1: None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 🛠️ [BOOTLOADER] Inicializar el entorno desde .env
@@ -2277,7 +2435,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // En producción (is_demo_mode == false), es estrictamente obligatorio contar con un
     // GenomeEnvelope activo y certificado en config_dir/genomes/prod/active.json.
     // Se prohíbe operar dinero real con genomas huérfanos o fallbacks crudos sin envelope.
-    let initial_genome = if !is_demo_mode {
+    // D110 (parche r1): el ambito de arranque necesita la generacion del genoma (estrategia);
+    // se captura aqui, en la misma carga que alimenta al arena.
+    let (initial_genome, generacion_del_genoma) = if !is_demo_mode {
         match quantum_arena::genome_store::GenomeEnvelope::load_active() {
             Some(envelope) => {
                 telemetry_server::telemetry_log!(
@@ -2287,7 +2447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     envelope.parent_generation,
                     envelope.promotion_reason
                 );
-                envelope.genome
+                (envelope.genome, Some(envelope.generation))
             }
             None => {
                 telemetry_server::telemetry_log!(
@@ -2307,13 +2467,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     envelope.parent_generation,
                     envelope.promotion_reason
                 );
-                envelope.genome
+                (envelope.genome, Some(envelope.generation))
             }
             None => {
                 telemetry_server::telemetry_log!(
                     "⚠️ [INIT] No active GenomeEnvelope for 'demo'; falling back to sanitized baseline/champion."
                 );
-                quantum_arena::genome::SuperGenotype::load_or_baseline(live_maker, live_taker)
+                (
+                    quantum_arena::genome::SuperGenotype::load_or_baseline(live_maker, live_taker),
+                    None,
+                )
             }
         }
     };
@@ -2667,6 +2830,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    // ── D110 (DEMO V2, PARCHE r1): AMBITO DE ARRANQUE DE LA DEMO EN TESTNET ──
+    // La Demo en Testnet fija la identidad con que el arranque de Produccion comparara el recibo
+    // v2 (`AmbitoEsperado::del_arranque` lee ambito_arranque.json): cuenta = huella FNV-1a de la
+    // clave publica (estable entre binarios, a diferencia de identidad_de_cuenta/DefaultHasher),
+    // sesion = generacion OMS, estrategia = generacion del genoma activo, roster = universo
+    // vigente, SHA256 del binario en ejecucion (current_exe) y SHA256 de la configuracion
+    // resuelta, mas la ventana de certificacion. SOLO en demo-testnet: en Produccion, papel y
+    // cualquier otro perfil no se escribe y `del_arranque` devuelve None (puerta cerrada).
+    // Fail-closed: falta cualquier campo y no hay ambito.
+    let es_demo_testnet_arranque = contexto_arranque.es_demo_testnet();
+    let (estrategia_del_arranque, sha_binario_arranque, sha_config_arranque) = if es_demo_testnet_arranque {
+        (
+            generacion_del_genoma.map(|g| g.to_string()),
+            sha256_del_ejecutable(),
+            serde_json::to_vec(&config).ok().map(|b| sha256_de_bytes(&b)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let mut foto_t0_del_arranque: Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> =
+        None;
+    let ambito_del_arranque: Option<quantum_engine::ciclos_completos::AmbitoEsperado> = match (
+        es_demo_testnet_arranque,
+        estrategia_del_arranque,
+        sha_binario_arranque,
+        sha_config_arranque,
+    ) {
+        (false, _, _, _) => None,
+        (true, None, _, _) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin GenomeEnvelope activo en la demo: sin generacion acreditada de la estrategia no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, _, None, _) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin SHA256 del binario en ejecucion: no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, _, _, None) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin SHA256 de la configuracion resuelta: no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, Some(estrategia), Some(sha_binario), Some(sha_config)) => {
+            let clave_publica = exec.load().client().api_key.load();
+            let ventana_desde_ms = quantum_engine::host_oms::reloj_utc_ms();
+            let ventana_hasta_ms = ventana_desde_ms.saturating_add(VENTANA_CERTIFICACION_DEMO_MS);
+            let esperado = quantum_engine::ciclos_completos::AmbitoEsperado {
+                ambito: quantum_engine::ciclos_completos::AmbitoCertificado {
+                    entorno: quantum_engine::ciclos_completos::ENTORNO_TESTNET.to_string(),
+                    venue: quantum_engine::ciclos_completos::VENUE_USDM.to_string(),
+                    cuenta: risk_engine::drawdown::huella_cuenta(clave_publica.as_bytes()),
+                    sesion: oms_session.snapshot_token().generation().to_string(),
+                    estrategia,
+                    sha_binario,
+                    sha_config,
+                    roster: quantum_arena::symbols::get_active_universe(),
+                },
+                ventana_desde_ms,
+                ventana_hasta_ms,
+            };
+            // Foto de borde T0: la misma verdad del exchange que la reconciliacion (positionRisk).
+            foto_t0_del_arranque = match exec.load().fetch_position_risk().await {
+                Ok(filas) => foto_de_position_risk(&filas),
+                Err(e) => {
+                    telemetry_server::telemetry_log!("⚠️ [D110] foto T0 de positionRisk no disponible: {e}");
+                    None
+                }
+            };
+            let ruta_ambito = quantum_arena::paths::env_data_path_for(
+                true,
+                quantum_engine::ciclos_completos::ARCHIVO_AMBITO_ARRANQUE,
+            );
+            if let Some(dir) = std::path::Path::new(&ruta_ambito).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match quantum_engine::ciclos_completos::escribir_ambito_arranque(
+                std::path::Path::new(&ruta_ambito),
+                &esperado,
+            ) {
+                Ok(()) => {
+                    telemetry_server::telemetry_log!(
+                        "🧾 [D110] ambito de arranque de la Demo escrito ({ruta_ambito}): cuenta={} sesion={} estrategia={} roster={} ventana {}..{} ms (recibo al cerrar)",
+                        esperado.ambito.cuenta,
+                        esperado.ambito.sesion,
+                        esperado.ambito.estrategia,
+                        esperado.ambito.roster.len(),
+                        ventana_desde_ms,
+                        ventana_hasta_ms
+                    );
+                    Some(esperado)
+                }
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] ambito de arranque NO escrito ({ruta_ambito}): {e}"
+                    );
+                    None
+                }
+            }
+        }
+    };
 
     // ── F1.6 USER-DATA STREAM (fills en tiempo real) ─────────────────────────
     // ORDER_TRADE_UPDATE → OrderRegistry; ACCOUNT_UPDATE → puente de capital.
@@ -4049,6 +4317,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // con el desempeño REAL del income de la cuenta de Producción.
             let orch_brk = Arc::clone(&orchestrator);
             let prod_breaker = !is_demo_mode;
+            // D110 (DEMO V2, PARCHE r1): ambito de arranque y foto T0 de la Demo en Testnet para
+            // el certificador de ciclos (sin ambito no hay certificado: fail-closed).
+            let ambito_brk = ambito_del_arranque;
+            let foto_t0_brk = foto_t0_del_arranque;
+            let es_demo_testnet_brk = es_demo_testnet_arranque;
             rt_handle.spawn(async move {
                 let now0 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -4097,6 +4370,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await; // primer tick inmediato: alinear al ciclo de 5 min
+                // D110: el recibo v2 de la ventana se emite UNA vez por proceso (la ventana
+                // nace con el ambito de arranque; un reinicio escribe otro ambito y otra ventana).
+                let mut certificado_v2_emitido = false;
                 // CABLEADOV7 §3: cierres agrupados ya sumados al embudo FLATTEN, entre pasadas.
                 let mut flatten_vistos: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
                 loop {
@@ -4332,6 +4608,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 era_brk
                             ),
                             Some(Ok(_)) => {}
+                        }
+                    }
+                    // D110 (DEMO V2, PARCHE r1): CERTIFICADOR DE 30 CICLOS. Cerrada la ventana de
+                    // la Demo en Testnet (90 minutos desde el arranque), construir EntradaCiclos y
+                    // escribir el recibo v2 en data/demo/evidencia_ciclos_v2.json. El estado ND
+                    // tambien se escribe (diagnostico: cuenta filas y publica las causas) y la
+                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. Con lo que el host
+                    // acredita en r1 el recibo sale ND con sus causas (ver entrada_ciclos_de_la_demo).
+                    // Una sola emision por proceso; si la escritura falla, reintenta en la proxima
+                    // pasada (la ventana y sus datos no cambian).
+                    if es_demo_testnet_brk && !certificado_v2_emitido {
+                        if let Some(esperado_brk) = &ambito_brk {
+                            if now_breaker >= esperado_brk.ventana_hasta_ms {
+                                let entrada = entrada_ciclos_de_la_demo(
+                                    esperado_brk,
+                                    foto_t0_brk.as_ref(),
+                                    &entries,
+                                    window_start,
+                                    &executor,
+                                )
+                                .await;
+                                let cert = quantum_engine::ciclos_completos::certificar_ciclos(&entrada);
+                                let ruta_v2 = quantum_arena::paths::env_data_path_for(
+                                    true,
+                                    quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2,
+                                );
+                                if let Some(dir) = std::path::Path::new(&ruta_v2).parent() {
+                                    let _ = std::fs::create_dir_all(dir);
+                                }
+                                match quantum_engine::ciclos_completos::escribir_certificado_v2(
+                                    std::path::Path::new(&ruta_v2),
+                                    &cert,
+                                ) {
+                                    Ok(()) => {
+                                        certificado_v2_emitido = true;
+                                        telemetry_server::telemetry_log!(
+                                            "🧾 [D110] recibo v2 de ciclos completos escrito ({ruta_v2}): estado={} ciclos_validos={} filas_realized_pnl={} causas_nd={:?}",
+                                            cert.estado,
+                                            cert.n_ciclos_validos,
+                                            cert.filas_realized_pnl,
+                                            cert.causas_nd
+                                        );
+                                    }
+                                    Err(e) => {
+                                        telemetry_server::telemetry_log!(
+                                            "⚠️ [D110] recibo v2 de ciclos completos no escrito ({ruta_v2}): {e} (reintenta en la proxima pasada)"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     // LG-8: p* de la geometría del genoma a la τ de la ventana.

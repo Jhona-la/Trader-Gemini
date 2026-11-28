@@ -20,7 +20,7 @@ const T1: u64 = 900_000_000;
 const CUENTA: &str = "cuenta-testnet-1";
 
 fn libro_en(entorno: &str, cuenta: &str, simbolo: &str) -> Libro {
-    Libro { entorno: entorno.into(), venue: "binance-usdm".into(), cuenta: cuenta.into(), simbolo: simbolo.into() }
+    Libro { entorno: entorno.into(), venue: VENUE_USDM.into(), cuenta: cuenta.into(), simbolo: simbolo.into() }
 }
 #[allow(dead_code)]
 fn libro(simbolo: &str) -> Libro {
@@ -29,7 +29,7 @@ fn libro(simbolo: &str) -> Libro {
 fn ambito_en(entorno: &str) -> AmbitoCertificado {
     AmbitoCertificado {
         entorno: entorno.into(),
-        venue: "binance-usdm".into(),
+        venue: VENUE_USDM.into(),
         cuenta: CUENTA.into(),
         sesion: "sesion-1".into(),
         estrategia: "estrategia-firmada".into(),
@@ -911,5 +911,235 @@ fn demo_ciclos_r5_sin_tolerancias_ni_lectores_prohibidos() {
     assert!(codigo.contains("fn cuadra("), "control: el filtro deja el codigo");
     for prohibido in ["mismo_saldo", "state_validator", "1e-8", "1e-9", "abs() <=", "trade_ledger", "parse_income_jsonl", "decimal_e8", "f64::EPSILON"] {
         assert!(!codigo.contains(prohibido), "prohibido en el certificado: {prohibido}");
+    }
+}
+
+// ---------------------------------------------------------------- D110 (parche r1 del mapa Demo v2)
+// Productor del ambito de arranque y del certificado de 30 ciclos: la Demo en Testnet escribe
+// ambito_arranque.json y el recibo v2 al cerrar la ventana; el arranque de Produccion compara el
+// recibo con el AMBITO DEL ARCHIVO (ya no con uno en memoria).
+
+/// D110 (a): 30 ciclos completos frente a 30 filas, por la cadena del archivo de ambito. La Demo
+/// escribe el ambito, el arranque lo lee (`del_archivo`) y solo el recibo de esa
+/// cuenta/sesion/binario/config/roster/ventana autoriza. Las mismas 30 filas en 10 ciclos (el
+/// defecto v1 que abria la puerta) siguen sin abrir: eso es la prueba 01.
+#[test]
+fn demo_ciclos_13a_treinta_ciclos_frente_a_treinta_filas() {
+    let d = Dir::nuevo("d110a");
+    let ruta_ambito = d.0.join(ARCHIVO_AMBITO_ARRANQUE);
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), None, "sin archivo no hay ambito");
+    let esp = esperado();
+    assert_eq!(escribir_ambito_arranque(&ruta_ambito, &esp), Ok(()));
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), Some(esp.clone()), "ida y vuelta del archivo");
+    // Fail-closed del escritor: otro entorno o ventana degenerada no se escriben.
+    let mut mainnet = esperado();
+    mainnet.ambito.entorno = "mainnet".into();
+    assert!(escribir_ambito_arranque(&d.0.join("ambito_mainnet.json"), &mainnet).is_err(), "otro entorno");
+    let mut degenerada = esperado();
+    degenerada.ventana_hasta_ms = degenerada.ventana_desde_ms;
+    assert!(escribir_ambito_arranque(&d.0.join("ambito_degenerado.json"), &degenerada).is_err(), "ventana vacia");
+    // 30 ciclos completos con exactamente 30 filas REALIZED_PNL: cuadra y autoriza.
+    let cert = certificar_ciclos(&episodios(30, "1").entrada(ModoPosicion::OneWay));
+    assert_eq!((cert.n_ciclos_validos, cert.filas_realized_pnl), (30, 30), "30 ciclos frente a 30 filas");
+    assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()));
+    let ev = cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ambito).as_ref());
+    assert_eq!(ev.map(|e| e.cierres), Ok(30));
+    assert_eq!(fase_con(ev.ok(), true), SystemPhase::ProductionMainnet, "30 ciclos con EV > 0 abren");
+    // Control: las mismas 30 filas en solo 10 ciclos no abren (la unidad es el ciclo, no la fila).
+    let diez = certificar_ciclos(&diez_episodios().entrada(ModoPosicion::OneWay));
+    assert_eq!((diez.n_ciclos_validos, diez.filas_realized_pnl), (10, 30));
+}
+
+/// D110 (b): ambito ajeno. El recibo de otra sesion, binario, configuracion, estrategia o roster,
+/// o el ambito del archivo de otra cuenta o venue, no autoriza: AmbitoDiscordante.
+#[test]
+fn demo_ciclos_13b_ambito_ajeno() {
+    let d = Dir::nuevo("d110b");
+    let ruta_ambito = d.0.join(ARCHIVO_AMBITO_ARRANQUE);
+    assert_eq!(escribir_ambito_arranque(&ruta_ambito, &esperado()), Ok(()));
+    // (i) El archivo del arranque acredita OTRA cuenta u otro venue: recibo bueno, comparacion ajena.
+    for campo in ["cuenta", "venue"] {
+        let mut ajeno = esperado();
+        match campo {
+            "cuenta" => ajeno.ambito.cuenta = "cuenta-ajena".into(),
+            _ => ajeno.ambito.venue = "venue-ajeno".into(),
+        }
+        let ruta_ajena = d.0.join(format!("ambito_ajeno_{campo}.json"));
+        assert_eq!(escribir_ambito_arranque(&ruta_ajena, &ajeno), Ok(()), "{campo}");
+        let cert = certificar_ciclos(&episodios(30, "1").entrada(ModoPosicion::OneWay));
+        assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()), "{campo}");
+        assert_eq!(
+            cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ajena).as_ref()),
+            Err(MotivoSinEvidencia::AmbitoDiscordante),
+            "{campo}"
+        );
+    }
+    // (ii) El recibo es de otro ambito (campos que no filtran fills ni caja).
+    let g = episodios(30, "1");
+    for campo in ["sesion", "estrategia", "sha_binario", "sha_config", "roster"] {
+        let mut entrada = g.entrada(ModoPosicion::OneWay);
+        match campo {
+            "sesion" => entrada.ambito.sesion = "sesion-ajena".into(),
+            "estrategia" => entrada.ambito.estrategia = "estrategia-ajena".into(),
+            "sha_binario" => entrada.ambito.sha_binario = "f".repeat(64),
+            "sha_config" => entrada.ambito.sha_config = "9".repeat(64),
+            _ => entrada.ambito.roster = vec!["SOLUSDT".into()],
+        }
+        let cert = certificar_ciclos(&entrada);
+        assert_eq!(cert.n_ciclos_validos, 30, "{campo}: el recibo ajeno sigue siendo bueno");
+        assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()), "{campo}");
+        assert_eq!(
+            cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ambito).as_ref()),
+            Err(MotivoSinEvidencia::AmbitoDiscordante),
+            "{campo}"
+        );
+    }
+}
+
+/// D110 (c): foto o saldo de borde ausente. El recibo ND se ESCRIBE igual como diagnostico
+/// (FotoBordeAusente / SaldoBordeAusente) y la puerta sigue cerrada.
+#[test]
+fn demo_ciclos_13c_foto_o_saldo_de_borde_ausente() {
+    let d = Dir::nuevo("d110c");
+    let ruta_ambito = d.0.join(ARCHIVO_AMBITO_ARRANQUE);
+    assert_eq!(escribir_ambito_arranque(&ruta_ambito, &esperado()), Ok(()));
+    let g = episodios(30, "1");
+    // Sin foto de T1: recibo ND, escrito como diagnostico, sin autorizacion.
+    let mut sin_foto = g.entrada(ModoPosicion::OneWay);
+    sin_foto.foto_t1 = None;
+    let cert = certificar_ciclos(&sin_foto);
+    assert!(tiene(&cert, CausaCiclosNd::FotoBordeAusente), "{:?}", cert.causas_nd);
+    assert_eq!(cert.estado, ESTADO_ND);
+    assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()), "el ND se escribe igual como diagnostico");
+    let ev = cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ambito).as_ref());
+    assert_eq!(ev, Err(MotivoSinEvidencia::Incompleto));
+    assert_eq!(fase_con(ev.ok(), true), SystemPhase::DemoVerify, "la puerta sigue cerrada");
+    // Sin saldo de borde: lo mismo, con SaldoBordeAusente.
+    let mut sin_saldo = g.entrada(ModoPosicion::OneWay);
+    sin_saldo.saldo_t0 = None;
+    sin_saldo.saldo_t1 = None;
+    let cert = certificar_ciclos(&sin_saldo);
+    assert!(tiene(&cert, CausaCiclosNd::SaldoBordeAusente), "{:?}", cert.causas_nd);
+    assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()));
+    assert_eq!(
+        cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ambito).as_ref()),
+        Err(MotivoSinEvidencia::Incompleto)
+    );
+}
+
+/// D110 (d): costos que no concilian. El saldo de T1 difiere del neto mas los externos en una
+/// unidad de la ultima cifra: CuadraturaDescuadrada, recibo ND escrito y puerta cerrada (sin
+/// tolerancia, C3 de CICLOS-3; la prueba 12 lo cubria con el ambito en memoria).
+#[test]
+fn demo_ciclos_13d_costos_que_no_concilian() {
+    let d = Dir::nuevo("d110d");
+    let ruta_ambito = d.0.join(ARCHIVO_AMBITO_ARRANQUE);
+    assert_eq!(escribir_ambito_arranque(&ruta_ambito, &esperado()), Ok(()));
+    let mut e = episodios(30, "1").entrada(ModoPosicion::OneWay);
+    e.saldo_t1 = saldo("1030.00000001");
+    let cert = certificar_ciclos(&e);
+    assert!(tiene(&cert, CausaCiclosNd::CuadraturaDescuadrada), "{:?}", cert.causas_nd);
+    assert_eq!((cert.estado.as_str(), cert.ev_neto_por_ciclo), (ESTADO_ND, None));
+    assert_eq!(escribir_certificado_v2(&d.cert(), &cert), Ok(()), "el ND se escribe igual como diagnostico");
+    let ev = cargar_evidencia_ciclos_v2(&d.cert(), AmbitoEsperado::del_archivo(&ruta_ambito).as_ref());
+    assert_eq!(ev, Err(MotivoSinEvidencia::Incompleto));
+    assert_eq!(fase_con(ev.ok(), true), SystemPhase::DemoVerify, "sin cuadratura exacta no hay puerta");
+}
+
+/// D110 (e): del_arranque sin archivo no acredita ambito (AmbitoNoAcreditado, igual que cuando
+/// no habia fuente). Tampoco lo acreditan un archivo ilegible, de otra version o con campos
+/// desconocidos: todo fallo es None, nunca un ambito parcial.
+#[test]
+fn demo_ciclos_13e_del_arranque_sin_archivo() {
+    let d = Dir::nuevo("d110e");
+    let ruta_ambito = d.0.join(ARCHIVO_AMBITO_ARRANQUE);
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), None, "ausente");
+    std::fs::write(&ruta_ambito, "{").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), None, "ilegible");
+    let esp = esperado();
+    assert_eq!(escribir_ambito_arranque(&ruta_ambito, &esp), Ok(()));
+    let texto = std::fs::read_to_string(&ruta_ambito).unwrap_or_else(|e| panic!("{e}"));
+    let mut v: serde_json::Value = serde_json::from_str(&texto).unwrap_or_default();
+    assert!(v.is_object(), "el ambito escribe un objeto JSON");
+    v["version"] = 2.into();
+    std::fs::write(&ruta_ambito, v.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), None, "version distinta");
+    v["version"] = 1.into();
+    v["campo_del_futuro"] = serde_json::json!("x");
+    std::fs::write(&ruta_ambito, v.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), None, "campo desconocido (deny_unknown_fields)");
+    if let Some(o) = v.as_object_mut() {
+        o.remove("campo_del_futuro");
+    }
+    std::fs::write(&ruta_ambito, v.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(AmbitoEsperado::del_archivo(&ruta_ambito), Some(esp), "restaurado, vuelve a acreditar");
+    // Sin ambito acreditado, un recibo VALIDO no autoriza nada.
+    let d2 = Dir::nuevo("d110e2");
+    let cert = certificar_ciclos(&episodios(30, "1").entrada(ModoPosicion::OneWay));
+    assert_eq!(escribir_certificado_v2(&d2.cert(), &cert), Ok(()));
+    let sin_ambito = AmbitoEsperado::del_archivo(&d2.0.join(ARCHIVO_AMBITO_ARRANQUE));
+    assert_eq!(cargar_evidencia_ciclos_v2(&d2.cert(), sin_ambito.as_ref()), Err(MotivoSinEvidencia::AmbitoNoAcreditado));
+}
+
+/// D110 (f): contrato de cableado por inspeccion de fuente (estilo r4). El bloque demo escribe el
+/// ambito SOLO en demo-testnet con los campos del mapa (huella, sesion OMS, generacion del genoma,
+/// roster, SHA del binario y de la configuracion, ventana de 90 minutos) y el lazo, al cerrar la
+/// ventana, llama al productor (`certificar_ciclos`) y al escritor canonico (`escribir_certificado_v2`).
+#[test]
+fn demo_ciclos_13f_cableado_del_productor_por_inspeccion() {
+    let src = fuente_bin();
+    for ancla in [
+        "const VENTANA_CERTIFICACION_DEMO_MS: u64 = 90 * 60 * 1_000;",
+        "let es_demo_testnet_arranque = contexto_arranque.es_demo_testnet();",
+        "risk_engine::drawdown::huella_cuenta(clave_publica.as_bytes())",
+        "oms_session.snapshot_token().generation().to_string()",
+        "generacion_del_genoma.map(|g| g.to_string())",
+        "quantum_arena::symbols::get_active_universe()",
+        "sha256_del_ejecutable()",
+        "serde_json::to_vec(&config).ok().map(|b| sha256_de_bytes(&b))",
+        "quantum_engine::ciclos_completos::VENUE_USDM.to_string()",
+        "quantum_engine::ciclos_completos::escribir_ambito_arranque(",
+        "quantum_engine::ciclos_completos::ARCHIVO_AMBITO_ARRANQUE",
+    ] {
+        assert!(src.contains(ancla), "ancla del ambito de arranque: {ancla}");
+    }
+    // La compuerta (solo demo-testnet) va antes de la escritura del ambito.
+    let compuerta = src.find("let es_demo_testnet_arranque").unwrap_or(usize::MAX);
+    let escribe_ambito = src.find("quantum_engine::ciclos_completos::escribir_ambito_arranque(").unwrap_or(0);
+    assert!(compuerta < escribe_ambito, "el ambito se escribe solo tras la compuerta demo-testnet");
+    // El lazo produce el recibo v2 con el productor y el escritor canonicos, al cerrar la ventana.
+    for ancla in [
+        "let entrada = entrada_ciclos_de_la_demo(",
+        "quantum_engine::ciclos_completos::certificar_ciclos(&entrada)",
+        "quantum_engine::ciclos_completos::escribir_certificado_v2(",
+        "if now_breaker >= esperado_brk.ventana_hasta_ms {",
+        "certificado_v2_emitido = true",
+    ] {
+        assert!(src.contains(ancla), "ancla del certificador de ciclos: {ancla}");
+    }
+    // Orden: ambito en el arranque, LA LLAMADA del productor y despues el escritor, en el lazo.
+    let llamada_productor = src.find("let entrada = entrada_ciclos_de_la_demo(").unwrap_or(0);
+    let escribe_recibo = src.rfind("quantum_engine::ciclos_completos::escribir_certificado_v2(").unwrap_or(0);
+    assert!(escribe_ambito < llamada_productor && llamada_productor < escribe_recibo, "arranque escribe el ambito; el lazo, el recibo");
+    // El productor es fail-closed con lo que el host acredita en r1: importes y saldos sin texto
+    // exacto son N/D (nunca fabricados), sin fuente por-fill y sin cobertura de fills.
+    for ancla in [
+        "Err(execution_engine::importe_venue::CausaImporteNd::NumeroJsonSinTexto)",
+        "fills: Vec::new()",
+        "cobertura_fills_completa: false",
+        "saldo_t0: None",
+        "saldo_t1: None",
+    ] {
+        assert!(src.contains(ancla), "honestidad del productor r1: {ancla}");
+    }
+    // La lectura canonica del ambito y las constantes viven en el modulo del certificado.
+    let src_ciclos = include_str!("../src/ciclos_completos.rs").replace("\r\n", "\n");
+    for ancla in [
+        "pub const ARCHIVO_AMBITO_ARRANQUE: &str = \"ambito_arranque.json\";",
+        "pub const VENUE_USDM: &str = \"binance-usdm\";",
+        "pub fn del_arranque() -> Option<Self> {",
+        "pub fn escribir_ambito_arranque(",
+    ] {
+        assert!(src_ciclos.contains(ancla), "ancla del modulo de ciclos: {ancla}");
     }
 }
