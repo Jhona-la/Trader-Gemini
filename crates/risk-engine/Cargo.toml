@@ -7,6 +7,10 @@ edition = "2021"
 # V4N-ANEXO (R:861): barrera de prueba entre la vista de la decision y sus guardas. Solo la activan
 # las dev-dependencies del host (`Cargo.toml` raiz); el binario de produccion no la compila.
 barrera-de-la-decision = []
+# D32: cotas de latencia del hot path. Solo activan las pruebas de tiempo cuando se pide
+# `--features latencia-perf`; la suite normal usa oraculos estructurales. Correr con el perfil
+# `perf` de la raiz: `cargo test -p risk-engine --profile perf --features latencia-perf`.
+latencia-perf = []
 
 [dependencies]
 quantum-arena = { path = "../quantum-arena" }
