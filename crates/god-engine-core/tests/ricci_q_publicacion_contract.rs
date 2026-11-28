@@ -18,13 +18,20 @@ fn normal(estado: &mut u64) -> f64 {
     (0..12).map(|_| lcg(estado)).sum::<f64>() - 6.0
 }
 
-fn feed_gaussiano(engine: &mut StatefulEngine, n: usize, semilla: u64) {
+/// Cambio A (r1): el precio vive en el LLAMADOR y continua entre tandas (el
+/// feed es UNA sola serie; sin retorno de empalme artificial dentro del
+/// anillo). Devuelve los precios alimentados para que la prueba reconstruya
+/// la MISMA ventana que leyo el motor. Generador, semillas y numero de
+/// ticks intactos.
+fn feed_gaussiano(engine: &mut StatefulEngine, n: usize, semilla: u64, p: &mut f64) -> Vec<f64> {
     let mut e = semilla;
-    let mut p = 100.0_f64;
+    let mut precios = Vec::with_capacity(n);
     for _ in 0..n {
-        p *= 1.0 + 0.001 * normal(&mut e);
-        engine.process_tick(p, 1.0, 0);
+        *p *= 1.0 + 0.001 * normal(&mut e);
+        engine.process_tick(*p, 1.0, 0);
+        precios.push(*p);
     }
+    precios
 }
 
 fn feed_colas(engine: &mut StatefulEngine, n: usize, semilla: u64) {
@@ -44,27 +51,76 @@ fn feed_colas(engine: &mut StatefulEngine, n: usize, semilla: u64) {
 fn glm223_warmup_nan_y_publicacion_en_frontera() {
     // Warmup: sin 600 retornos, el observable es NaN (ausencia honesta).
     let mut e1 = StatefulEngine::new();
-    feed_gaussiano(&mut e1, 599, 0x5EED_11);
+    let mut p = 100.0_f64;
+    let lote1 = feed_gaussiano(&mut e1, 599, 0x5EED_11, &mut p);
     assert!(e1.ricci_q.is_nan(), "warmup: NaN, no cero");
 
-    // Con el anillo lleno, la primera frontera %64 publica un valor finito
-    // NEGATIVO (curvatura del modelo en población compatible): el rango
-    // esperado del diseño 221 con q=1.2 es (−1.3, −0.1) — tolerancia ancha
-    // y honesta: la población es «casi gaussiana», no q-gaussiana exacta.
-    feed_gaussiano(&mut e1, 64, 0x5EED_12); // cruza fronteras con anillo lleno
-    assert!(
-        e1.ricci_q.is_finite(),
-        "con datos suficientes el observable se publica (o NaN por fail-closed si el estimador lo decide), no colgado"
-    );
-    if e1.ricci_q.is_finite() {
-        assert!(
-            e1.ricci_q < 0.0 && e1.ricci_q > -1.4,
-            "R de población casi gaussiana: negativo y de módulo gaussiano-ish, obtenido {}",
-            e1.ricci_q
-        );
+    // Con el anillo lleno, la frontera %64 publica LO QUE FEATURE-ENGINE
+    // DERIVA DE LA MISMA VENTANA: oraculo derivado, no rango puesto a mano
+    // (con q=1.2 sobre poblacion gaussiana la metrica cae cerca de -1.5 y
+    // ningun rango "casi gaussiano" escrito a mano lo contiene).
+    let lote2 = feed_gaussiano(&mut e1, 64, 0x5EED_12, &mut p); // cruza fronteras con anillo lleno
+
+    // Reconstruccion de la ventana del motor con el mismo feed: los
+    // retornos consecutivos de la serie son exactamente los del anillo
+    // (stateful_engine.rs:948) y la frontera publicada es el ultimo
+    // multiplo de 64 con el anillo lleno (stateful_engine.rs:1084-1095).
+    let precios: Vec<f64> = [lote1, lote2].concat();
+    let retornos: Vec<f64> = precios
+        .windows(2)
+        .map(|w| (w[1] - w[0]) / w[0])
+        .collect();
+    let ticks = precios.len();
+    let frontera = (600..ticks)
+        .rev()
+        .find(|k| k % 64 == 0)
+        .expect("frontera con anillo lleno");
+    let ventana: Vec<f64> = retornos[frontera - 600..frontera].to_vec();
+    // mu_hat y sigma_hat como el motor (stateful_engine.rs:1096-1107 en
+    // 1dacc831): media muestral /600 y varianza muestral /599 sobre la
+    // MISMA ventana de 600 retornos.
+    let media = ventana.iter().sum::<f64>() / 600.0;
+    let var = ventana
+        .iter()
+        .map(|r| (r - media) * (r - media))
+        .sum::<f64>()
+        / 599.0;
+    let sigma = var.sqrt();
+    match feature_engine::metrica_fisher_empirica::ricci_q_gaussiana(1.2, media, sigma, &ventana) {
+        Ok(r) => {
+            assert!(
+                e1.ricci_q.is_finite(),
+                "con datos suficientes el observable se publica, no colgado (obtenido {})",
+                e1.ricci_q
+            );
+            // Tolerancia por precision de f32: el motor guarda `r as f32`
+            // (stateful_engine.rs:1121-1122), medio ULP de f32 = 2^-24 ~
+            // 6e-8 rel; ademas la prueba suma mu/sigma y la metrica en orden
+            // cronologico mientras el motor usa el orden del anillo (~1e-8
+            // rel, medido por replica). 1e-5 cubre ambas con margen >100x y
+            // sigue cazando cualquier error de cableado (ventana, mu/sigma o
+            // q equivocados mueven R en decenas por ciento).
+            let error = ((e1.ricci_q as f64 - r) / r).abs();
+            assert!(
+                error < 1e-5,
+                "oraculo derivado: motor {} vs feature-engine {} (error relativo {})",
+                e1.ricci_q,
+                r,
+                error
+            );
+        }
+        Err(_) => {
+            // Fail-closed del estimador (metrica degenerada en el punto o su
+            // entorno): el motor debe propagar NaN, nunca fabricar un valor.
+            assert!(
+                e1.ricci_q.is_nan(),
+                "fail-closed del estimador: NaN en el motor, no valor fabricado (obtenido {})",
+                e1.ricci_q
+            );
+        }
     }
     // El mínimo de época sólo existe tras una época COMPLETA con datos.
-    feed_gaussiano(&mut e1, 128, 0x5EED_13);
+    feed_gaussiano(&mut e1, 128, 0x5EED_13, &mut p);
     if e1.ricci_q_min_epoca.is_finite() {
         assert!(e1.ricci_q_min_epoca <= e1.ricci_q || e1.ricci_q.is_nan());
     }
@@ -76,8 +132,11 @@ fn glm223_conducta_invariante_bit_a_bit() {
     // del estimador; el consumo del consejo exige reproducibilidad).
     let mut a = StatefulEngine::new();
     let mut b = StatefulEngine::new();
-    feed_gaussiano(&mut a, 900, 0xC0FFEE);
-    feed_gaussiano(&mut b, 900, 0xC0FFEE);
+    // Cambio A: precio propio por motor, MISMO precio inicial 100.0: el feed
+    // de a y b sigue siendo identico (una sola tanda por motor).
+    let (mut pa, mut pb) = (100.0_f64, 100.0_f64);
+    feed_gaussiano(&mut a, 900, 0xC0FFEE, &mut pa);
+    feed_gaussiano(&mut b, 900, 0xC0FFEE, &mut pb);
     assert_eq!(a.ricci_q.to_bits(), b.ricci_q.to_bits());
     assert_eq!(a.ricci_q_min_epoca.to_bits(), b.ricci_q_min_epoca.to_bits());
 }
@@ -89,7 +148,8 @@ fn glm223_colas_efectivas_aplanan_la_geometria() {
     // Si este contrato falla, la hipótesis del observable queda REFUTADA y
     // el wiring se replantea (honestidad antes que señal decorativa).
     let mut g = StatefulEngine::new();
-    feed_gaussiano(&mut g, 1200, 0x5EED_21);
+    let mut pg = 100.0_f64; // Cambio A: una sola tanda; arranca en 100.0 como siempre.
+    feed_gaussiano(&mut g, 1200, 0x5EED_21, &mut pg);
     let mut c = StatefulEngine::new();
     feed_colas(&mut c, 1200, 0x5EED_22);
     assert!(

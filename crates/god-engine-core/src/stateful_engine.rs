@@ -786,6 +786,14 @@ impl StatefulEngine {
         self.ultima_cantidad_trade = 0.0;
         self.last_event_ms = 0;
         self.ruido_retorno_tick = ObiNoise::new();
+        // r1: borra el anillo de retornos y ricci_q para que la primera frontera %64
+        // tras el corte no mezcle retornos escritos antes y despues del reset.
+        self.ricci_q = f32::NAN;
+        self.ricci_q_min_epoca = f32::NAN;
+        self.ricci_q_corredor = f32::INFINITY;
+        self.ret_ring = [0.0; 600];
+        self.ret_cabeza = 0;
+        self.ret_llenos = 0;
         // Preserva: v_t, vt_rasgo_ml, piso_resolucion, sigma60, hurst,
         // spectral, multifractal, omni, lead_lag, regime, kline_ema_*,
         // spectral_bin, spectral_power, spectral_centroid, hurst_micro,
@@ -870,6 +878,14 @@ impl StatefulEngine {
         // reconexión vuelve a calentarse desde cero, igual que el resto de
         // estimadores, para no tipificar con una escala de otro tramo.
         self.ruido_retorno_tick = ObiNoise::new();
+        // r1: borra el anillo de retornos y ricci_q para que la primera frontera %64
+        // tras el corte no mezcle retornos escritos antes y despues del reset.
+        self.ricci_q = f32::NAN;
+        self.ricci_q_min_epoca = f32::NAN;
+        self.ricci_q_corredor = f32::INFINITY;
+        self.ret_ring = [0.0; 600];
+        self.ret_cabeza = 0;
+        self.ret_llenos = 0;
 
     }
 
@@ -2179,6 +2195,50 @@ mod tests {
         // 3. A los 400 segundos (400_000 ms > 360_000 ms), el cooldown micro expira y se reabre
         engine.current_ts = 1_000_000 + 400_000;
         assert!(engine.can_open_at_tau(5_000.0, 60_000));
+    }
+
+    /// r1: borra el anillo de retornos y ricci_q para que la primera frontera %64
+    /// tras el corte no mezcle retornos escritos antes y despues del reset.
+    #[test]
+    fn reset_borra_anillo_retorno_y_ricci() {
+        let mut e = StatefulEngine::new();
+        let mut p = 100.0;
+        for i in 0..700 {
+            p *= 1.0 + ((i % 7) as f64 - 3.0) * 0.0001;
+            e.process_tick(p, 0.0, 1_000 + i as u64);
+        }
+        assert_eq!(e.ret_llenos, 600, "premisa: anillo lleno");
+        e.reset();
+        assert_eq!(e.ret_llenos, 0, "reset debe vaciar el anillo");
+        assert_eq!(e.ret_cabeza, 0);
+        assert!(e.ricci_q.is_nan(), "ricci_q debe volver a warmup (NaN)");
+        assert!(e.ricci_q_min_epoca.is_nan());
+        for i in 0..64 {
+            e.process_tick(100.0 + i as f64 * 0.01, 0.0, 10_000 + i as u64);
+        }
+        assert!(e.ricci_q.is_nan(), "sin 600 retornos nuevos no hay publicacion");
+    }
+
+    /// r1: borra el anillo de retornos y ricci_q para que la primera frontera %64
+    /// tras el corte no mezcle retornos escritos antes y despues del reset.
+    #[test]
+    fn reset_on_reconnect_borra_anillo_retorno_y_ricci() {
+        let mut e = StatefulEngine::new();
+        let mut p = 100.0;
+        for i in 0..700 {
+            p *= 1.0 + ((i % 7) as f64 - 3.0) * 0.0001;
+            e.process_tick(p, 0.0, 1_000 + i as u64);
+        }
+        assert_eq!(e.ret_llenos, 600, "premisa: anillo lleno");
+        e.reset_on_reconnect();
+        assert_eq!(e.ret_llenos, 0, "reset_on_reconnect debe vaciar el anillo");
+        assert_eq!(e.ret_cabeza, 0);
+        assert!(e.ricci_q.is_nan(), "ricci_q debe volver a warmup (NaN)");
+        assert!(e.ricci_q_min_epoca.is_nan());
+        for i in 0..64 {
+            e.process_tick(100.0 + i as f64 * 0.01, 0.0, 10_000 + i as u64);
+        }
+        assert!(e.ricci_q.is_nan(), "sin 600 retornos nuevos no hay publicacion");
     }
 }
 
