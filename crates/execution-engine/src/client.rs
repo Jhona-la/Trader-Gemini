@@ -95,8 +95,10 @@ impl BinanceRateLimits {
     }
 }
 
+/// PUERTA-REST P4: `pub(crate)` para que `binance_gateway` lea las cabeceras
+/// con este mismo lector.
 #[inline(always)]
-fn extract_limits(headers: &HeaderMap) -> BinanceRateLimits {
+pub(crate) fn extract_limits(headers: &HeaderMap) -> BinanceRateLimits {
     let mut limits = BinanceRateLimits::default();
     if let Some(val) = headers.get("X-MBX-USED-WEIGHT-1M") {
         if let Ok(s) = val.to_str() {
@@ -283,7 +285,11 @@ pub(crate) struct FrenoExchange {
 }
 
 impl FrenoExchange {
-    fn new(reloj: std::sync::Arc<arc_swap::ArcSwapOption<quantum_arena::GlobalArena>>) -> Self {
+    /// PUERTA-REST P4: `pub(crate)` para que `binance_gateway` herede este
+    /// mismo freno en lugar de duplicarlo.
+    pub(crate) fn new(
+        reloj: std::sync::Arc<arc_swap::ArcSwapOption<quantum_arena::GlobalArena>>,
+    ) -> Self {
         Self {
             cooldown_until_ms: AtomicU64::new(0),
             consecutive_429: AtomicUsize::new(0),
@@ -437,6 +443,15 @@ impl FrenoExchange {
     }
 }
 
+/// DEMO-A (A7): por que no se pudo construir el cliente del perfil sellado. Sin valores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FalloConstruccionCliente {
+    /// El builder de reqwest fallo (TLS o resolvedor incluidos).
+    ClienteHttp,
+    /// La llave no forma una cabecera HTTP valida.
+    CabeceraLlave,
+}
+
 #[derive(Clone)]
 pub struct BinanceClient {
     http: Client,
@@ -464,20 +479,41 @@ impl BinanceClient {
         Self::with_timeout(api_key, is_testnet, Duration::from_millis(1200))
     }
 
-    pub fn with_timeout(api_key: String, is_testnet: bool, timeout: Duration) -> Self {
-        // FIX #1497: Construcción resiliente de cliente HTTP reqwest HFT sin expect
-        let http = ClientBuilder::new()
+    /// DEMO-A (A7): el constructor del perfil sellado. Builder (incluido TLS) o cabecera de la
+    /// llave invalidos son un ERROR: sin respaldo a `Client::new()` ni cabecera vacia. El cliente
+    /// no sigue redirecciones: un 3xx privado vuelve tal cual, sin segunda solicitud ni
+    /// autenticacion enviada a otro origen.
+    pub fn try_with_timeout(
+        api_key: String,
+        is_testnet: bool,
+        timeout: Duration,
+    ) -> Result<Self, FalloConstruccionCliente> {
+        let http = Self::builder_http(timeout)
+            .build()
+            .map_err(|_| FalloConstruccionCliente::ClienteHttp)?;
+        let header_val =
+            HeaderValue::from_str(&api_key).map_err(|_| FalloConstruccionCliente::CabeceraLlave)?;
+        Ok(Self::armar(http, header_val, is_testnet))
+    }
+
+    /// DEMO-A: `try_with_timeout` con el timeout HFT de `new`.
+    pub fn try_new(api_key: String, is_testnet: bool) -> Result<Self, FalloConstruccionCliente> {
+        Self::try_with_timeout(api_key, is_testnet, Duration::from_millis(1200))
+    }
+
+    fn builder_http(timeout: Duration) -> ClientBuilder {
+        ClientBuilder::new()
             .pool_max_idle_per_host(25) // Maximize concurrent keep-alives for Binance
             .pool_idle_timeout(None) // NEVER drop idle connections to avoid TLS handshake latency
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(15))) // Latidos cada 15s para evitar drops fantasma de socket
             .hickory_dns(true) // Fast DNS
             .timeout(timeout) // Timeout optimizado para HFT
-            .build()
-            .unwrap_or_else(|_| Client::new());
+            // DEMO-A (A7): ningun 3xx se sigue (ni con la cabecera de la llave a otro origen).
+            .redirect(reqwest::redirect::Policy::none())
+    }
 
-        let header_val =
-            HeaderValue::from_str(&api_key).unwrap_or_else(|_| HeaderValue::from_static(""));
+    fn armar(http: Client, header_val: HeaderValue, is_testnet: bool) -> Self {
         Self {
             http,
             api_key: std::sync::Arc::new(ArcSwap::from_pointee(header_val)),
@@ -487,6 +523,19 @@ impl BinanceClient {
             ))),
             base_prueba: None,
         }
+    }
+
+    /// Constructor heredado (herramientas y pruebas fuera del perfil sellado). `god_engine`
+    /// usa [`try_with_timeout`](Self::try_with_timeout).
+    pub fn with_timeout(api_key: String, is_testnet: bool, timeout: Duration) -> Self {
+        // FIX #1497: Construcción resiliente de cliente HTTP reqwest HFT sin expect
+        let http = Self::builder_http(timeout)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        let header_val =
+            HeaderValue::from_str(&api_key).unwrap_or_else(|_| HeaderValue::from_static(""));
+        Self::armar(http, header_val, is_testnet)
     }
 
     /// N20 (CL-188): un freno nuevo con el reloj del ejecutor (el mismo Arc
@@ -661,10 +710,14 @@ impl BinanceClient {
     #[inline(always)]
     pub async fn execute_order_payload(&self, full_url: &str) -> Result<BinanceRateLimits, ErrorRest> {
         let api_key = self.api_key.load();
-        let response = self
+        // V4K (A1): la solicitud se construye entera (cabeceras y URL firmada) ANTES del
+        // compromiso local; entre el compromiso y la entrega al transporte no hay nada.
+        let solicitud = self
             .http
             .post(full_url)
-            .header("X-MBX-APIKEY", api_key.as_ref().clone())
+            .header("X-MBX-APIKEY", api_key.as_ref().clone());
+        quantum_arena::dimensionable::comprometer_entrega().map_err(ErrorRest::sin_cabecera)?;
+        let response = solicitud
             .send()
             .await;
 
@@ -728,10 +781,14 @@ impl BinanceClient {
         use crate::order_types::parse_reject_body;
 
         let api_key = self.api_key.load();
-        let response = self
+        // V4K (A1): la solicitud se construye entera (cabeceras y URL firmada) ANTES del
+        // compromiso local; entre el compromiso y la entrega al transporte no hay nada.
+        let solicitud = self
             .http
             .post(full_url)
-            .header("X-MBX-APIKEY", api_key.as_ref().clone())
+            .header("X-MBX-APIKEY", api_key.as_ref().clone());
+        quantum_arena::dimensionable::comprometer_entrega().map_err(ErrorRest::sin_cabecera)?;
+        let response = solicitud
             .send()
             .await;
 
@@ -880,10 +937,17 @@ impl BinanceClient {
     ) -> Result<(BinanceRateLimits, String), ErrorRest> {
         let api_key_arc = self.api_key.load();
         let api_key = (*api_key_arc).clone();
-        let response = self
+        // V4K (A1): el apalancamiento de una apertura tambien se compromete con la solicitud hecha.
+        let solicitud = self
             .http
             .post(full_url)
-            .header("X-MBX-APIKEY", api_key.as_ref())
+            .header("X-MBX-APIKEY", api_key.as_ref());
+        // V4L (L-A1): tras un cruce, este POST es el de `/leverage` de la apertura.
+        quantum_arena::dimensionable::comprometer_entrega_de(
+            quantum_arena::dimensionable::FaseDeEntrega::Apalancamiento,
+        )
+        .map_err(ErrorRest::sin_cabecera)?;
+        let response = solicitud
             .send()
             .await;
 
@@ -981,8 +1045,9 @@ fn error_de_orden(
 /// total que vence mientras conecta también cuenta como salida (reqwest 0.11
 /// no dice en qué fase venció): en Windows una conexión rechazada tarda unos
 /// 2 s en fallar, más que los 1,2 s de las órdenes, y cuenta así de más, del
-/// lado seguro (fila N41 del censo).
-fn salio(e: &reqwest::Error) -> bool {
+/// lado seguro (fila N41 del censo). PUERTA-REST P4: `pub(crate)` para la
+/// puerta (`binance_gateway`).
+pub(crate) fn salio(e: &reqwest::Error) -> bool {
     !(e.is_connect() || e.is_builder())
 }
 

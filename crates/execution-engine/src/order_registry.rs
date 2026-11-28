@@ -108,6 +108,11 @@ pub struct TrackedOrder {
     /// Último fill (qty) — para detección de fills en vivo.
     pub last_fill_qty: f64,
     pub last_fill_price: f64,
+    /// CAPITAL-UNICO V4G: marca del exchange (ms) del último fill conocido: la mayor entre la `T`
+    /// de los fills del stream y el `updateTime` del ack con cantidad ejecutada. 0 = desconocida.
+    /// El libro del dimensionable quita la comisión reservada de esta orden cuando el puente
+    /// acepta un saldo con marca igual o mayor (ese saldo ya la incluye).
+    pub marca_fill_ms: u64,
 }
 
 impl TrackedOrder {
@@ -240,10 +245,17 @@ struct RegistryState {
     // For each WS trade with a fee observation, whether its price permitted journaling.
     // REST observations do not consume either WS decision.
     ws_trades: HashMap<String, HashMap<u64, bool>>,
+    // CAPITAL-UNICO V4I (INV-E): marca (T) del evento terminal de cada orden en el stream.
+    // Cubre toda su ejecucion; el updateTime de un ACK acumulado no se guarda aqui.
+    marcas_terminales: HashMap<String, u64>,
 }
 
 pub struct OrderRegistry {
     orders: RwLock<RegistryState>,
+    /// CAPITAL-UNICO V4J (punto 1): observador de cada intencion registrada, para las pruebas
+    /// de la frontera del transporte (una barrera determinista entre el registro de la intencion
+    /// y la entrega). Produccion no lo fija.
+    observador_de_intencion: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Default for OrderRegistry {
@@ -256,7 +268,13 @@ impl OrderRegistry {
     pub fn new() -> Self {
         Self {
             orders: RwLock::new(RegistryState::default()),
+            observador_de_intencion: std::sync::OnceLock::new(),
         }
+    }
+
+    /// V4J: fija el observador de intenciones (solo el primero vale; ver el campo).
+    pub fn observar_intenciones(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.observador_de_intencion.set(Box::new(f));
     }
 
     /// Registra la intención ANTES del envío (si el POST muere en red, la orden
@@ -297,7 +315,12 @@ impl OrderRegistry {
                 updated_ms: now_ms,
                 last_fill_qty: 0.0,
                 last_fill_price: 0.0,
+                marca_fill_ms: 0,
             });
+        drop(map);
+        if let Some(f) = self.observador_de_intencion.get() {
+            f(client_order_id);
+        }
     }
 
     /// CL-39b: un rechazo FIRME del exchange (la orden nunca existió) cierra
@@ -381,6 +404,7 @@ impl OrderRegistry {
                 updated_ms: now_ms,
                 last_fill_qty: 0.0,
                 last_fill_price: 0.0,
+                marca_fill_ms: 0,
             });
         if estimated_fee.is_some()
             && (entry.order_id != 0
@@ -399,6 +423,9 @@ impl OrderRegistry {
         // Invariantes: executed_qty y avg_price del exchange son la verdad.
         // Quantity, average and quote describe the same cumulative observation.
         // A smaller cumulative snapshot cannot supply a newer average/notional.
+        if ack.executed_qty.is_finite() && ack.executed_qty > 0.0 && ack.update_time > 0 {
+            entry.marca_fill_ms = entry.marca_fill_ms.max(ack.update_time);
+        }
         if ack.executed_qty.is_finite() && ack.executed_qty >= entry.executed_qty {
             entry.executed_qty = ack.executed_qty;
             if ack.avg_price.is_finite() && ack.avg_price > 0.0 {
@@ -461,7 +488,14 @@ impl OrderRegistry {
         let RegistryState {
             by_client,
             ws_trades,
+            marcas_terminales,
         } = &mut *map;
+        if matches!(u.status, OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired)
+            && u.trade_time_ms > 0
+        {
+            let m = marcas_terminales.entry(u.client_order_id.clone()).or_insert(0);
+            *m = (*m).max(u.trade_time_ms);
+        }
         // FIX #1303: Priorizar posición explícita del Exchange si está disponible
         let pos_side = if !u.position_side.is_empty() {
             u.position_side.clone()
@@ -492,6 +526,7 @@ impl OrderRegistry {
                 updated_ms: now_ms,
                 last_fill_qty: 0.0,
                 last_fill_price: 0.0,
+                marca_fill_ms: 0,
             });
         if entry.position_side.is_empty() {
             entry.position_side = pos_side;
@@ -553,11 +588,26 @@ impl OrderRegistry {
             entry.last_fill_qty = u.last_filled_qty;
             entry.last_fill_price = u.last_filled_price;
         }
+        if u.last_filled_qty.is_finite() && u.last_filled_qty > 0.0 && u.trade_time_ms > 0 {
+            entry.marca_fill_ms = entry.marca_fill_ms.max(u.trade_time_ms);
+        }
 
         // R3.4: Monotonic status guard — impedir que actualizaciones WS desordenadas degraden estados terminales
         entry.status = entry.status.merge(u.status);
         entry.updated_ms = now_ms;
         new_fill
+    }
+
+    /// CAPITAL-UNICO V4I (INV-E): la marca del evento terminal de la orden en el stream, la unica
+    /// que cubre toda su ejecucion para el libro del dimensionable.
+    pub fn marca_terminal(&self, client_order_id: &str) -> Option<u64> {
+        self.orders
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .marcas_terminales
+            .get(client_order_id)
+            .copied()
+            .filter(|m| *m > 0)
     }
 
     pub fn get(&self, client_order_id: &str) -> Option<TrackedOrder> {
@@ -619,10 +669,12 @@ impl OrderRegistry {
         let RegistryState {
             by_client,
             ws_trades,
+            marcas_terminales,
         } = &mut *map;
         let before = by_client.len();
         by_client.retain(|_, o| o.status.is_active() || o.updated_ms >= cutoff_timestamp_ms);
         ws_trades.retain(|client_id, _| by_client.contains_key(client_id));
+        marcas_terminales.retain(|client_id, _| by_client.contains_key(client_id));
         before - by_client.len()
     }
 

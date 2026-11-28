@@ -8,9 +8,38 @@ pub mod correlation_guard;
 pub mod cramer_lundberg;
 pub mod dirac_monopole_chern_bundle;
 pub mod drawdown;
+/// V4N-ANEXO (revision de nivel 1 de M, R:861): solo para pruebas, con la feature
+/// `barrera-de-la-decision` (la activan las dev-dependencies del host; el binario no la lleva).
+/// Fija en ESTE hilo una barrera determinista que corre dentro de `evaluate_quantum_order`, despues
+/// de adquirir la vista del plano y antes de validar y de las guardas: un escritor que gana aqui
+/// cambia el plano (y su revision) entre la adquisicion y la evaluacion.
+#[cfg(feature = "barrera-de-la-decision")]
+#[doc(hidden)]
+pub mod barrera_de_la_decision {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BARRERA: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Fija (o quita, con `None`) la barrera de este hilo.
+    pub fn fijar(barrera: Option<Box<dyn Fn()>>) {
+        BARRERA.with(|b| *b.borrow_mut() = barrera);
+    }
+
+    pub(crate) fn correr() {
+        BARRERA.with(|b| {
+            if let Some(f) = b.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+}
 pub mod drgt_massive_gravity;
 pub mod envio;
 pub mod evidence;
+// DEMO-B: perdida diaria derivada (presupuesto puro, ancla del dia y latch).
+pub mod perdida_diaria;
 pub mod fisher_rao_amari_manifold;
 pub mod freno_estrategia;
 pub mod gromov_symplectic_barrier;
@@ -19,6 +48,8 @@ pub mod hayden_preskill_scrambling;
 pub mod hodge;
 pub mod holographic_lloyd_complexity;
 pub mod kelly;
+// WB-5 (OBL-4): el Kelly legado, intacto; `kelly` lo reexporta.
+pub mod kelly_legado;
 pub mod kelly_envelope;
 pub mod kerr_newman_black_hole;
 pub mod leverage_matrix;
@@ -408,6 +439,14 @@ pub struct RiskEngine {
     /// que la evaluación en curso prometió. Se borra al empezar cada
     /// evaluación; ninguna decisión la lee.
     promesa_evaluada: Option<(usize, f64)>,
+    /// CAPITAL-UNICO V4H (INV-F): el saldo dimensionable con el que dimensiono la evaluacion en
+    /// curso (el mayor de sus lecturas de `unified_capital`). El nucleo lo revalida bajo la
+    /// puerta al reservar: si el dimensionable bajo, la propuesta se descarta. Se borra al
+    /// empezar cada evaluacion.
+    capital_evaluado: Option<f64>,
+    /// CAPITAL-UNICO V4K (F2): la vista del plano del freno (equity, pico y revision comun) con
+    /// la que decidio la ultima evaluacion con el libro derivado. Se borra al empezar cada una.
+    vista_del_freno: Option<crate::drawdown::VistaDelFreno>,
 }
 
 /// CL-131 (R2 de la revisión del PR #62) — lo que una orden validada aporta
@@ -439,6 +478,8 @@ impl RiskEngine {
             medida_pendiente: None,
             geometria_evaluada: None,
             promesa_evaluada: None,
+            capital_evaluado: None,
+            vista_del_freno: None,
         }
     }
 
@@ -450,6 +491,20 @@ impl RiskEngine {
         self.medida_pendiente = None;
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        self.capital_evaluado = None;
+        self.vista_del_freno = None;
+    }
+
+    /// CAPITAL-UNICO V4H (INV-F): el dimensionable que uso la ultima evaluacion (`None` si no
+    /// llego a leerlo o lo rechazo por invalido).
+    pub fn capital_evaluado(&self) -> Option<f64> {
+        self.capital_evaluado
+    }
+
+    /// CAPITAL-UNICO V4K (F2): la vista del plano del freno con la que decidio la ultima
+    /// evaluacion (libro derivado); `None` sin libro derivado o si no llego a leerla.
+    pub fn vista_del_freno(&self) -> Option<crate::drawdown::VistaDelFreno> {
+        self.vista_del_freno
     }
 
     /// CL-131/CL-135 — la medida de la última orden validada de `coin_id`,
@@ -726,16 +781,52 @@ impl RiskEngine {
         // evaluación o ninguna.
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        self.capital_evaluado = None;
+        self.vista_del_freno = None;
         if coin_id >= arena.coins.len() || intent.signal == SignalType::Flat {
             return rej(REJ_FLAT_COIN);
         }
 
+        // CAPITAL-UNICO V4E (P1-b, INV-5): el veto del puente se ADQUIERE antes
+        // de leer el saldo y la equity. El host publica el saldo dimensionable y
+        // después suelta el veto (`Release`) en el mismo paso: quien lo ve suelto
+        // ve también ese saldo. La decisión se sigue tomando abajo, en el mismo
+        // sitio y con el mismo rechazo; sólo cambia el orden de las cargas.
+        let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);
         let current_capital = arena.unified_capital.load(Ordering::Relaxed);
         // FMT-212: validate before clamps/comparisons can turn an unknown
         // probability, peak or configuration into permission (or a panic).
         let clamp_min = arena.config.kelly_clamp_min.load(Ordering::Relaxed);
         let clamp_max = arena.config.kelly_clamp_max.load(Ordering::Relaxed);
         let configured_dd = arena.config.global_max_drawdown.load(Ordering::Relaxed);
+        // CAPITAL-UNICO V4J (punto 5): con el libro derivado, la cache del pico es la del ambito
+        // vigente del arena ANTES de validar (una cache vieja no decide ni bloquea para siempre).
+        // V4L (L-F2): con el libro derivado la decision adquiere UNA vista del plano (equity, pico,
+        // ambito, readiness y pico ilegible de la misma revision par) antes de validar: la
+        // validacion preliminar del pico, el veto por pico ilegible y el freno usan esa misma
+        // revision, que queda como testigo de la decision (`vista_del_freno()`). Sin revision
+        // estable, o con la vista no lista (pico pendiente, equity ausente o pico no comparable), veta.
+        let vista_de_la_decision = if arena.config.dimensionable_derivado.load(Ordering::Acquire) {
+            let Some(vista) = crate::drawdown::vista_del_freno(arena) else {
+                self.vista_del_freno = None;
+                return rej(REJ_DRAWDOWN);
+            };
+            self.vista_del_freno = Some(vista);
+            // La cache del pico es SIEMPRE la del ambito vigente (tambien al vetar): una cache vieja
+            // no reintroduce el pico de otra cuenta (contrato V4J punto 5).
+            self.peak_capital = vista.pico;
+            if !vista.lista || vista.pico_ilegible {
+                return rej(REJ_DRAWDOWN);
+            }
+            Some(vista)
+        } else {
+            None
+        };
+        // V4N-ANEXO (revision de nivel 1 de M, R:861): barrera de prueba entre la adquisicion de la
+        // vista y el resto de la decision. Solo existe con la feature de pruebas; el binario de
+        // produccion no la compila.
+        #[cfg(feature = "barrera-de-la-decision")]
+        barrera_de_la_decision::correr();
         if !current_capital.is_finite()
             || current_capital <= 0.0
             || !self.peak_capital.is_finite()
@@ -759,6 +850,8 @@ impl RiskEngine {
         {
             return rej(REJ_TARGET_GEOMETRY);
         }
+        // CAPITAL-UNICO V4H (INV-F): el dimensionable con el que se decide.
+        self.capital_evaluado = Some(current_capital);
 
         // CL-99 (LC-F4-10): el pico es el del arena, compartido con el
         // sistema inmune del host y guardado por él entre reinicios.
@@ -768,16 +861,51 @@ impl RiskEngine {
         // conservador entre el arena y el exchange). Antes el riesgo subía el
         // pico con el arena: en papel sobre mainnet, ganar en papel se veía en
         // el host como una caída del saldo real.
+        // CAPITAL-UNICO V4J (punto 5): con el libro derivado, el freno mide la equity del
+        // puente (ver `capital_del_freno`) y el pico es el del ambito vigente, que escribe el
+        // host en el MISMO paso en que publica esa equity (bajo el mutex del puente, antes de la
+        // magnitud). Este motor solo lo LEE: su cache nunca reintroduce el pico de otra cuenta,
+        // venue o definicion, y no escribe un pico sin el testigo de ambito del host.
+        // V4K (F2): equity y pico se leen JUNTOS, con la misma revision del plano
+        // (`vista_del_freno`): nunca la equity de una observacion con el pico de otra. Sin una
+        // revision estable, no entra (fail-closed).
         let capital_freno = crate::drawdown::capital_del_freno(arena);
-        self.peak_capital = crate::drawdown::registrar_pico(
-            &arena.pico_capital,
-            capital_freno.max(self.peak_capital),
-        );
-        // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
+        let derivado = arena.config.dimensionable_derivado.load(Ordering::Acquire);
+        let capital_freno = if derivado {
+            // V4L (L-F2): la MISMA vista adquirida arriba (no una segunda lectura del plano).
+            let Some(vista) = vista_de_la_decision else {
+                self.vista_del_freno = None;
+                return rej(REJ_DRAWDOWN);
+            };
+            // V4K (F6): pico del ambito aun sin restaurar: no hay evidencia patrimonial lista.
+            if !vista.lista {
+                return rej(REJ_DRAWDOWN);
+            }
+            let capital_freno = vista.equity;
+            self.peak_capital = if capital_freno.is_finite() { vista.pico.max(capital_freno) } else { vista.pico };
+            capital_freno
+        } else {
+            self.peak_capital = crate::drawdown::registrar_pico(
+                &arena.pico_capital,
+                capital_freno.max(self.peak_capital),
+            );
+            capital_freno
+        };        // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
 
         // CL-133 (B2): con el pico guardado ilegible no se sabe cuánto se ha
         // caído; no entran posiciones nuevas (fail-closed, como CL-108f).
-        if arena.pico_ilegible.load(Ordering::Relaxed) {
+        // V4M (L-F2, dictamen V4L :88): con el libro derivado la guarda ya la aplico la vista de la
+        // decision (`vista.pico_ilegible`, misma revision que equity y pico); aqui solo el camino
+        // sin libro derivado, que no tiene vista. La guarda se conserva en los dos caminos.
+        if arena.pico_ilegible.load(Ordering::Relaxed) && !derivado {
+            return rej(REJ_DRAWDOWN);
+        }
+        // CAPITAL-UNICO V3 (P1.2/P1.3): sin saldo vigente de la era del puente
+        // de la cuenta, o con su equity incompleta, no se sabe cuánto capital
+        // hay ni cuánto se ha caído: no entran posiciones nuevas (fail-closed).
+        if capital_vetado {
+            // V4B: solo medida (el host lo escribe cada 60 s).
+            arena.vetos_capital_riesgo.fetch_add(1, Ordering::Relaxed);
             return rej(REJ_DRAWDOWN);
         }
         // FASE 3 DEFENSE-IN-DEPTH: Si el kill-switch del sistema inmune está armado
@@ -1103,6 +1231,8 @@ impl RiskEngine {
         // independencia ni borrar el conteo conservador.
         let is_long = intent.signal == SignalType::Long;
         let current_cap = arena.unified_capital.load(Ordering::Relaxed);
+        // CAPITAL-UNICO V4H (INV-F): si esta segunda lectura es mayor, es la que cuenta.
+        self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));
         let corr_thresh = arena
             .config
             .global_correlation_threshold
@@ -1946,12 +2076,10 @@ impl RiskEngine {
             && lh04_wr < 1.0
         {
             let n = lh04_n;
-            let z2 = z_lcb_lh04 * z_lcb_lh04;
-            let denom = 1.0 + z2 / n;
-            let centro = (lh04_wr + z2 / (2.0 * n)) / denom;
-            let radio =
-                z_lcb_lh04 * ((lh04_wr * (1.0 - lh04_wr) / n + z2 / (4.0 * n * n)).sqrt() / denom);
-            let p_lcb = (centro - radio).clamp(0.0, 1.0);
+            // WB-5 (§5.4.3): la cota de Wilson ÚNICA, la misma de la ruta
+            // nueva `kelly::kelly_con_encogimiento` (mismas operaciones que
+            // el cálculo en línea que había aquí: bit a bit igual).
+            let p_lcb = crate::evidence::wilson_lcb(lh04_wr, n, z_lcb_lh04);
             let b = lh04_pf * (1.0 - lh04_wr) / lh04_wr;
             let f_raw = half_kelly_lh04 * (p_lcb - (1.0 - p_lcb) / b).max(0.0);
             let q_lh04 = crate::ruin::conservative_loss_q(lh04_wr, lh04_n);

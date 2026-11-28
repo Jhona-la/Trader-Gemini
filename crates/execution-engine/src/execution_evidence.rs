@@ -196,30 +196,247 @@ pub fn parse_active_positions(text: &str) -> Result<Vec<ActivePosition>, String>
     Ok(positions)
 }
 
-/// CL-8 — CAPITAL DE LA CUENTA = saldo de la cartera (`totalWalletBalance`).
-///
-/// El arena modela el capital como patrimonio y el margen retenido aparte
-/// (`used_margin`, que la adopción de posiciones del arranque suma). Se leía
-/// `availableBalance`, que Binance ya da NETO del margen inicial de las
-/// posiciones y órdenes abiertas: con posiciones vivas al arrancar, el margen
-/// se restaba dos veces y el capital libre salía infravalorado para siempre
-/// (la base de Kelly, del drawdown y del régimen micro). Sin el campo no se
-/// sustituye por otro de semántica distinta: el llamador reintenta.
-pub fn parse_account_equity(text: &str) -> Result<f64, String> {
-    let account: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
-    let raw = account
-        .get("totalWalletBalance")
-        .ok_or_else(|| "ACCOUNT_EVIDENCE_INVALID: sin totalWalletBalance".to_string())?;
-    let value = match raw {
+/// CAPITAL-UNICO — el activo de margen cuyo saldo es el capital de la cuenta,
+/// el MISMO que el user-data stream publica en `on_capital` (ACCOUNT_UPDATE,
+/// `B[].a == "USDT"`). Los demás activos de la cartera no cuentan.
+pub const ACTIVO_DE_MARGEN: &str = "USDT";
+
+/// Lectura del capital de `/fapi/v2/account`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapitalCuenta {
+    /// `walletBalance` del activo [`ACTIVO_DE_MARGEN`] en `assets[]`.
+    pub capital: f64,
+    /// `totalWalletBalance` (todos los activos), sólo para el aviso.
+    pub total_todos_los_activos: Option<f64>,
+    /// `multiAssetsMargin`, si la respuesta lo trae.
+    pub multi_activo: Option<bool>,
+}
+
+impl CapitalCuenta {
+    /// Aviso para el arranque cuando la cuenta tiene saldo fuera del activo de
+    /// margen o está en modo multi-activo: ese saldo NO entra en el capital
+    /// (lo conservador: menos capital, tamaños menores). `None` si no hay nada
+    /// que avisar.
+    pub fn aviso(&self) -> Option<String> {
+        let otros = self
+            .total_todos_los_activos
+            .map(|t| t - self.capital)
+            .filter(|d| d.is_finite() && d.abs() > 0.01);
+        if self.multi_activo != Some(true) && otros.is_none() {
+            return None;
+        }
+        let mut s = format!(
+            "CAPITAL-UNICO: el capital es el saldo de {ACTIVO_DE_MARGEN} ({:.4}).",
+            self.capital
+        );
+        if let (Some(t), Some(d)) = (self.total_todos_los_activos, otros) {
+            s.push_str(&format!(
+                " La cartera suma {t:.4} con todos los activos: {d:.4} en otros activos NO cuentan para tamaño ni frenos."
+            ));
+        }
+        if self.multi_activo == Some(true) {
+            s.push_str(
+                " La cuenta está en MODO MULTI-ACTIVO (multiAssetsMargin=true): el margen puede usar otros activos, pero el motor sólo cuenta el saldo del activo de margen. Decisión del operador: pasar la cuenta a modo de un solo activo o aceptar esta medida.",
+            );
+        }
+        Some(s)
+    }
+}
+
+fn numero_cuenta(v: Option<&serde_json::Value>) -> Option<f64> {
+    match v? {
         serde_json::Value::String(s) => s.parse::<f64>().ok(),
         serde_json::Value::Number(n) => n.as_f64(),
         _ => None,
-    };
-    match value {
-        Some(v) if v.is_finite() && v >= 0.0 => Ok(v),
-        _ => Err("ACCOUNT_EVIDENCE_INVALID: totalWalletBalance fuera de dominio".to_string()),
     }
+}
+
+/// CL-8 + CAPITAL-UNICO — capital de la cuenta = `walletBalance` del activo de
+/// margen ([`ACTIVO_DE_MARGEN`]) en `assets[]` de `/fapi/v2/account`.
+///
+/// CL-8: es el saldo de la cartera, no `availableBalance` (que Binance ya da
+/// NETO del margen inicial que la adopción de posiciones vuelve a reservar).
+///
+/// CAPITAL-UNICO (corridas a3d/a3f/a3g, 2026-11-09/10): antes se leía
+/// `totalWalletBalance`, que suma TODOS los activos (7 299,88 en la Testnet),
+/// mientras el stream publica sólo el saldo de USDT (1 655,81). El freno del
+/// inmune toma el mínimo de los dos planos contra un pico medido en la unidad
+/// de REST: una caída falsa del 77 % ≥ d* cerraba la posición a los 3-6 s.
+/// Ahora los dos planos miden el mismo saldo. Sin el activo, o con su saldo
+/// fuera de dominio, no se sustituye por otro campo: el llamador reintenta.
+pub fn parse_account_capital(text: &str) -> Result<CapitalCuenta, String> {
+    match capital_y_rechazo_3a(text)? {
+        (_, Some(rechazo)) => Err(rechazo),
+        (capital, None) => Ok(capital),
+    }
+}
+
+/// El saldo de USDT y, aparte, el rechazo 3a (USDT 0 con fondos en otros
+/// activos o modo multi-activo). V3 (P1.3): el cero de 3a es un cero
+/// EXPLÍCITO y llega al plano de seguridad del puente; sólo el arranque y el
+/// tamaño lo rechazan como capital con que operar.
+fn capital_y_rechazo_3a(text: &str) -> Result<(CapitalCuenta, Option<String>), String> {
+    let account: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
+    let assets = account
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "ACCOUNT_EVIDENCE_INVALID: sin assets[]".to_string())?;
+    let mut filas = assets
+        .iter()
+        .filter(|a| a.get("asset").and_then(|s| s.as_str()) == Some(ACTIVO_DE_MARGEN));
+    let fila = filas.next().ok_or_else(|| {
+        format!("ACCOUNT_EVIDENCE_INVALID: sin el activo de margen {ACTIVO_DE_MARGEN} en assets[]")
+    })?;
+    if filas.next().is_some() {
+        return Err(format!(
+            "ACCOUNT_EVIDENCE_INVALID: activo {ACTIVO_DE_MARGEN} repetido en assets[]"
+        ));
+    }
+    let total_todos_los_activos =
+        numero_cuenta(account.get("totalWalletBalance")).filter(|v| v.is_finite());
+    let multi_activo = account.get("multiAssetsMargin").and_then(|v| v.as_bool());
+    let capital = match numero_cuenta(fila.get("walletBalance")) {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        Some(v) if v.is_finite() && v < 0.0 => {
+            return Err(format!(
+                "ACCOUNT_EVIDENCE_INVALID: walletBalance de {ACTIVO_DE_MARGEN} negativo ({v}); en modo multi-activo es un préstamo contra otro colateral: no es un capital con que operar"
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "ACCOUNT_EVIDENCE_INVALID: walletBalance de {ACTIVO_DE_MARGEN} ausente o fuera de dominio"
+            ))
+        }
+    };
+    // Revisión independiente, 3a: saldo de USDT 0 con dinero en otros activos
+    // (colateral en USDC/BNB en modo multi-activo) arrancaba con capital 0 y el
+    // inmune aplanaba las posiciones adoptadas como «cuenta INSOLVENTE». Una
+    // cuenta vacía de verdad (todo 0) sigue dando 0.
+    let mut rechazo = None;
+    if capital <= 0.0 {
+        let otros = total_todos_los_activos.filter(|t| *t > 0.01);
+        if otros.is_some() || multi_activo == Some(true) {
+            rechazo = Some(format!(
+                "ACCOUNT_EVIDENCE_INVALID: saldo de {ACTIVO_DE_MARGEN} 0 con {} en otros activos (multiAssetsMargin={}): el motor no arranca con capital 0 en una cuenta con fondos",
+                otros.map_or_else(|| "N/D".to_string(), |t| format!("{t:.4}")),
+                multi_activo.map_or_else(|| "N/D".to_string(), |m| m.to_string())
+            ));
+        }
+    }
+    Ok((
+        CapitalCuenta {
+            capital,
+            total_todos_los_activos,
+            multi_activo,
+        },
+        rechazo,
+    ))
+}
+
+fn buzon_aviso_capital() -> &'static std::sync::Mutex<Option<String>> {
+    static BUZON: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    BUZON.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// El ejecutor deja aquí el aviso de la última lectura de `/fapi/v2/account`
+/// (el trait sólo devuelve el número) para que el host lo escriba en su log.
+pub fn publicar_aviso_capital(aviso: Option<String>) {
+    if let Ok(mut b) = buzon_aviso_capital().lock() {
+        *b = aviso;
+    }
+}
+
+/// Toma (y vacía) el aviso pendiente de [`publicar_aviso_capital`].
+pub fn tomar_aviso_capital() -> Option<String> {
+    buzon_aviso_capital().lock().ok().and_then(|mut b| b.take())
+}
+
+/// CAPITAL-UNICO V3 — lectura REST completa para el puente de la cuenta
+/// ([`crate::puente_cuenta`]): el SALDO (mismos fallos cerrados que
+/// [`parse_account_capital`], salvo el cero de 3a, que viaja en
+/// `rechazo_arranque` para que llegue al plano de seguridad) y, aparte, las
+/// posiciones con margen en USDT para la EQUITY, con la misma definición que
+/// el stream. `marginBalance` no se usa: no siembra el arena.
+///
+/// V3 (P1.1): cada componente lleva SU marca: `updateTime` de la fila de USDT
+/// para el saldo y el de cada fila para su posición (nunca el máximo de las
+/// dos). V3 (P1.3): una fila con cantidad o PnL ausente o no finito es
+/// [`DatoPosicion::Invalida`](crate::puente_cuenta::DatoPosicion::Invalida)
+/// (equity incompleta), no un cierre ni un PnL cero. Las filas con cantidad
+/// cero son cierres con su marca.
+pub fn parse_account_lectura(
+    text: &str,
+) -> Result<(CapitalCuenta, crate::puente_cuenta::LecturaCuenta), String> {
+    use crate::puente_cuenta::{DatoPosicion, PosicionRest};
+    let (capital, rechazo_arranque) = capital_y_rechazo_3a(text)?;
+    let account: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
+    let fila_usdt = account
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|f| f.get("asset").and_then(|s| s.as_str()) == Some(ACTIVO_DE_MARGEN))
+        });
+    let tiempo = |v: Option<&serde_json::Value>| v.and_then(|t| t.as_u64()).filter(|t| *t > 0);
+    let tiempo_saldo_ms = fila_usdt.and_then(|f| tiempo(f.get("updateTime")));
+    let upnl_del_activo = fila_usdt
+        .and_then(|f| numero_cuenta(f.get("unrealizedProfit")))
+        .filter(|u| u.is_finite());
+    let posiciones = match account.get("positions").and_then(|p| p.as_array()) {
+        None => None,
+        Some(filas) => {
+            let mut m = std::collections::HashMap::new();
+            for p in filas {
+                let Some(simbolo) = p.get("symbol").and_then(|s| s.as_str()) else {
+                    // Fila sin símbolo: no se sabe de qué posición es; la
+                    // foto deja de ser completa.
+                    m.insert(
+                        ("?".to_string(), "?".to_string()),
+                        PosicionRest { dato: DatoPosicion::Invalida, tiempo_ms: None },
+                    );
+                    continue;
+                };
+                if !crate::puente_cuenta::margen_en_activo(simbolo, None, ACTIVO_DE_MARGEN) {
+                    continue;
+                }
+                let lado = p
+                    .get("positionSide")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("BOTH")
+                    .to_string();
+                let cantidad = numero_cuenta(p.get("positionAmt")).filter(|c| c.is_finite());
+                let upnl = numero_cuenta(p.get("unrealizedProfit")).filter(|u| u.is_finite());
+                let dato = match (cantidad, upnl) {
+                    (Some(c), _) if c.abs() <= 1e-12 => DatoPosicion::Cerrada,
+                    (Some(c), Some(u)) => DatoPosicion::Abierta { cantidad: c, upnl: u },
+                    _ => DatoPosicion::Invalida,
+                };
+                m.insert(
+                    (simbolo.to_string(), lado),
+                    PosicionRest { dato, tiempo_ms: tiempo(p.get("updateTime")) },
+                );
+            }
+            Some(m)
+        }
+    };
+    Ok((
+        capital,
+        crate::puente_cuenta::LecturaCuenta {
+            saldo: capital.capital,
+            tiempo_saldo_ms,
+            posiciones,
+            rechazo_arranque,
+            upnl_del_activo,
+        },
+    ))
+}
+
+/// El capital de [`parse_account_capital`] (la API que usa el ejecutor).
+pub fn parse_account_equity(text: &str) -> Result<f64, String> {
+    parse_account_capital(text).map(|c| c.capital)
 }
 
 // Deserialize directly from the wire so repeated recognized keys remain errors.

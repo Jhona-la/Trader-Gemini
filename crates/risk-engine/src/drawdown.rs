@@ -177,29 +177,223 @@ pub fn leer_pico(ruta: &std::path::Path) -> CargaPico {
     }
 }
 
-/// CL-133 (R5 de la revisión del PR #62) — nombre del archivo del pico del
-/// VENUE de este proceso. Testnet y papel de mainnet guardan en `data/demo`
-/// (CL-61): con un solo archivo, el pico de 5 000 USDT de una sesión de
-/// testnet bloqueaba la sesión de papel siguiente con 13 USD reales (caída
-/// del 99,7 % ≥ d*).
+/// CL-133 (R5 de la revisión del PR #62) — el pico es del VENUE de este
+/// proceso. Testnet y papel de mainnet guardan en `data/demo` (CL-61): con un
+/// solo archivo, el pico de 5 000 USDT de una sesión de testnet bloqueaba la
+/// sesión de papel siguiente con 13 USD reales (caída del 99,7 % ≥ d*).
 ///
 /// CL-136 (PR70-INT-02 de la Línea G) — el venue es el del SALDO con que se
 /// mide la caída, y el saldo lo decide el endpoint: testnet sólo con
-/// `USE_TESTNET=true`, el mismo predicado que eligen el cliente REST, el WS y
-/// el bootloader. `SHADOW_MODE` y `BINANCE_USE_DEMO` operan papel contra los
-/// endpoints y el saldo de MAINNET: antes caían en el archivo de testnet por
-/// `is_demo_env` y el lanzador oficial de shadow volvía a R5. El archivo de
-/// testnet conserva su nombre («prueba») para no dejar huérfano el pico guardado.
-pub fn archivo_pico() -> String {
-    let testnet = std::env::var("USE_TESTNET")
-        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"));
-    let venue = if testnet { "prueba" } else { "mainnet" };
-    format!("pico_capital_{venue}.txt")
+/// `USE_TESTNET=true`. `SHADOW_MODE` y `BINANCE_USE_DEMO` operan papel contra
+/// los endpoints y el saldo de MAINNET. El venue de testnet se llama «prueba».
+///
+/// CAPITAL-UNICO V3 (opción A pura, decisión 4 del coordinador del
+/// 2026-11-12) — el ESPACIO del pico es venue + cuenta + definición:
+/// `pico_capital_{venue}_{cuenta}_usdt.txt`, con `cuenta` = [`huella_cuenta`]
+/// de la clave API del ejecutor. El pico nuevo nace vacío SIEMPRE; ningún
+/// archivo de otra definición o de otro espacio se adopta nunca (ni con
+/// unidades en apariencia iguales: una foto actual no prueba la unidad del
+/// pico histórico), ni se borra, ni se renombra.
+pub fn venue_de(testnet: bool) -> &'static str {
+    if testnet {
+        "prueba"
+    } else {
+        "mainnet"
+    }
 }
 
-/// El archivo del pico de antes de CL-133, sin venue. El host lo adopta una
-/// vez, si el venue no tiene el suyo, y lo renombra.
+fn venue_del_pico() -> &'static str {
+    venue_de(std::env::var("USE_TESTNET").is_ok_and(|s| s.trim().eq_ignore_ascii_case("true")))
+}
+
+/// Huella de la cuenta para el espacio del pico: FNV-1a de 64 bits de la clave
+/// API (la pública, nunca el secreto), en 12 cifras hexadecimales. Otra clave
+/// = otra cuenta para el pico (rotar la clave reinicia el pico, con aviso).
+pub fn huella_cuenta(clave_api: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in clave_api {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:012x}", h >> 16)
+}
+
+/// Espacio del pico: `{venue}_{cuenta}`.
+pub fn espacio_pico(testnet: bool, huella: &str) -> String {
+    format!("{}_{huella}", venue_de(testnet))
+}
+
+fn espacio_vigente() -> &'static std::sync::Mutex<Option<String>> {
+    static ESPACIO: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    ESPACIO.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// El host fija el espacio del pico del proceso (arranque y transición que
+/// cambie de cuenta o de venue). Sólo lo leen [`archivo_pico`] y los mensajes.
+pub fn fijar_espacio_pico(espacio: &str) {
+    *espacio_vigente().lock().unwrap_or_else(|p| p.into_inner()) = Some(espacio.to_string());
+}
+
+/// Nombre del archivo del pico del espacio `espacio`.
+pub fn archivo_pico_del_espacio(espacio: &str) -> String {
+    format!("pico_capital_{espacio}_usdt.txt")
+}
+
+/// Marca de la definición del espacio `espacio` (ver [`archivo_marca_definicion`]).
+pub fn archivo_marca_del_espacio(espacio: &str) -> String {
+    format!("pico_capital_{espacio}_usdt.definicion")
+}
+
+/// Archivo del pico del espacio vigente ([`fijar_espacio_pico`]); sin espacio
+/// fijado, el del venue sin cuenta (`pico_capital_{venue}_sin_cuenta_usdt.txt`).
+pub fn archivo_pico() -> String {
+    let e = espacio_vigente().lock().unwrap_or_else(|p| p.into_inner()).clone();
+    archivo_pico_del_espacio(&e.unwrap_or_else(|| format!("{}_sin_cuenta", venue_del_pico())))
+}
+
+/// CAPITAL-UNICO — archivo del pico de este venue con la definición anterior
+/// (`totalWalletBalance`, todos los activos). Sólo se nombra en el aviso.
+pub fn archivo_pico_definicion_anterior() -> String {
+    format!("pico_capital_{}.txt", venue_del_pico())
+}
+
+/// El archivo del pico de V2 (definición USDT, sin cuenta en el espacio). Sólo
+/// se nombra en el aviso.
+pub fn archivo_pico_v2_sin_cuenta() -> String {
+    format!("pico_capital_{}_usdt.txt", venue_del_pico())
+}
+
+/// El archivo del pico de antes de CL-133, sin venue. Sólo se nombra en el aviso.
 pub const ARCHIVO_PICO_SIN_VENUE: &str = "pico_capital.txt";
+
+/// CAPITAL-UNICO V2 (revisión independiente, 7a) — marca de la definición del
+/// pico del espacio vigente. El host la escribe tras guardar por primera vez
+/// el pico del espacio. Con ella se distingue «el pico falta porque el
+/// operador lo retiró» (hay marca: rearme de los stops, F1-011) de «el pico
+/// falta porque el espacio es nuevo» (no hay marca: los stops se conservan).
+pub fn archivo_marca_definicion() -> String {
+    archivo_pico().replace("_usdt.txt", "_usdt.definicion")
+}
+
+/// Contenido de la marca de la definición.
+///
+/// CAPITAL-UNICO V4J (punto 5): la marca nombra la MAGNITUD del pico. Desde
+/// V4J el pico es el máximo de la equity conservadora del puente; antes de V4J
+/// se registraba con el mínimo entre la capacidad del libro y la equity, que
+/// queda por debajo. Un pico guardado con otra marca (o sin ella) es de
+/// procedencia incierta: no se adopta por coincidencia numérica (ver
+/// [`decidir_arranque_pico`]).
+pub const MARCA_DEFINICION: &str =
+    "capital = equity USDT conservadora del puente; pico de esa magnitud (CAPITAL-UNICO V4J)\n";
+
+/// V4J (punto 5): la marca existe y nombra la magnitud vigente.
+pub fn marca_vigente(ruta: &std::path::Path) -> bool {
+    std::fs::read_to_string(ruta).is_ok_and(|t| t == MARCA_DEFINICION)
+}
+
+/// Escribe la marca de la definición (temporal y renombrado, como el pico).
+pub fn guardar_marca_definicion(ruta: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = ruta.with_extension("definicion.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(MARCA_DEFINICION.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, ruta)
+}
+
+/// Rutas que mira el arranque del pico.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RutasPico {
+    /// Pico del espacio: el único que se lee como pico.
+    pub pico: std::path::PathBuf,
+    /// Marca de la definición del espacio.
+    pub marca: std::path::PathBuf,
+    /// Archivos de otra definición o de otro espacio de este venue: sólo se
+    /// nombran en la línea de aviso. Nunca se adoptan, escriben, borran ni renombran.
+    pub ajenos: Vec<std::path::PathBuf>,
+}
+
+impl RutasPico {
+    /// Las rutas del espacio `espacio`; `ruta` pone el directorio de datos.
+    pub fn del_espacio(espacio: &str, ruta: impl Fn(&str) -> std::path::PathBuf) -> Self {
+        let venue = espacio.split('_').next().unwrap_or("");
+        let mut ajenos = vec![
+            ruta(&format!("pico_capital_{venue}.txt")),
+            ruta(ARCHIVO_PICO_SIN_VENUE),
+            ruta(&format!("pico_capital_{venue}_usdt.txt")),
+        ];
+        ajenos.dedup();
+        Self {
+            pico: ruta(&archivo_pico_del_espacio(espacio)),
+            marca: ruta(&archivo_marca_del_espacio(espacio)),
+            ajenos,
+        }
+    }
+}
+
+/// Lo que el arranque hace con el pico.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArranquePico {
+    /// El pico a restaurar (o ausente / ilegible), como lo usa el host.
+    pub carga: CargaPico,
+    /// `true` sólo si el operador retiró el pico (hay marca y no hay pico):
+    /// rearme de los contadores en stops (F1-011). Espacio nuevo: `false`.
+    pub rearmar_stops: bool,
+    /// Como mucho UNA línea para el log del arranque (picos ajenos ignorados).
+    pub avisos: Vec<String>,
+}
+
+/// CAPITAL-UNICO V3 (opción A pura) — decide el pico del arranque. Sólo lee.
+///
+/// - El pico del espacio manda si existe (legible o ilegible, CL-133 B2).
+/// - Si falta y hay marca, lo retiró el operador: se rearman los stops (F1-011).
+/// - Si falta y no hay marca, el espacio es nuevo: el pico nace vacío y los
+///   stops se conservan (7a).
+/// - Ningún archivo ajeno se adopta, escribe, borra ni renombra; los que
+///   existan se nombran en una sola línea de aviso.
+pub fn decidir_arranque_pico(rutas: &RutasPico) -> ArranquePico {
+    let avisos = aviso_picos_ignorados(&rutas.ajenos).into_iter().collect();
+    let carga = match leer_pico(&rutas.pico) {
+        // V4J (punto 5): un pico legible sin la marca de la magnitud vigente es
+        // de procedencia incierta (un pico legado del mínimo con la capacidad, o
+        // sin marca). Se trata como ilegible: no entran posiciones nuevas y el
+        // archivo no se sobrescribe hasta que el operador lo migre (marca
+        // vigente tras verificarlo) o lo retire. Nunca se adopta por su cifra.
+        CargaPico::Leido(p) if !marca_vigente(&rutas.marca) => CargaPico::Ilegible(format!(
+            "{}: pico {p} de procedencia incierta (sin la marca de la magnitud vigente en {}); migrarlo o retirarlo",
+            rutas.pico.display(),
+            rutas.marca.display()
+        )),
+        otra => otra,
+    };
+    let rearmar_stops = matches!(carga, CargaPico::Ausente) && rutas.marca.exists();
+    ArranquePico {
+        carga,
+        rearmar_stops,
+        avisos,
+    }
+}
+
+/// CAPITAL-UNICO V3 — UNA línea con los picos de otra definición o de otro
+/// espacio que el arranque IGNORA (`None` si no hay ninguno). Sólo lee.
+pub fn aviso_picos_ignorados(rutas: &[std::path::PathBuf]) -> Option<String> {
+    let partes: Vec<String> = rutas
+        .iter()
+        .filter_map(|ruta| match leer_pico(ruta) {
+            CargaPico::Ausente => None,
+            CargaPico::Leido(p) => Some(format!("{p:.4} en {}", ruta.display())),
+            CargaPico::Ilegible(m) => Some(format!("ilegible ({m})")),
+        })
+        .collect();
+    (!partes.is_empty()).then(|| {
+        format!(
+            "picos de otra definición o de otro espacio IGNORADOS (opción A: el pico de este espacio nace vacío): {}; no se adoptan, no se borran y no se renombran",
+            partes.join("; ")
+        )
+    })
+}
 
 /// CL-132 (R3 de la revisión del PR #62) / F2 (Ola Omega220): EL CAPITAL DE LOS
 /// FRENOS DE DRAWDOWN: el más conservador de los dos planos, el del arena y el
@@ -211,10 +405,30 @@ pub const ARCHIVO_PICO_SIN_VENUE: &str = "pico_capital.txt";
 /// apaga inmediatamente el sistema por caída de fondos.
 /// Si el exchange no ha sido observado (f64::NAN en backtest o inicio sin conexión),
 /// se utiliza el capital del arena.
+///
+/// CAPITAL-UNICO V4J (punto 5, `qra_plano_del_freno.md`): con el libro del
+/// dimensionable activo (`dimensionable_derivado`), `unified_capital` es la
+/// CAPACIDAD de entrada (saldo menos reservas y débitos aún no incluidos): una
+/// reserva o un débito local no son una caída del patrimonio. El freno y el
+/// pico miden entonces la equity conservadora que acepta y conserva el puente
+/// (la que el inmune publica en `capital_exchange`); sin ella, el valor no es
+/// finito (ausencia, nunca la capacidad del libro): no escribe pico y el
+/// freno lo distingue antes de medir. Cero y deuda observados son cifras
+/// válidas. Sin activar (acumulador: backtest, replay, simulación), el mínimo
+/// de siempre. No cambia ningún umbral: sólo la magnitud que se mide.
 pub fn capital_del_freno(arena: &quantum_arena::GlobalArena) -> f64 {
     use std::sync::atomic::Ordering::Relaxed;
-    let capital = arena.unified_capital.load(Relaxed);
+    if arena
+        .config
+        .dimensionable_derivado
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Acquire: empareja con `publicar_equity_del_freno` (el pico ya incluye esta equity).
+        let exchange = arena.capital_exchange.load(std::sync::atomic::Ordering::Acquire);
+        return if exchange.is_finite() { exchange } else { f64::NAN };
+    }
     let exchange = arena.capital_exchange.load(Relaxed);
+    let capital = arena.unified_capital.load(Relaxed);
     if exchange.is_finite() {
         capital.min(exchange)
     } else {
@@ -222,6 +436,166 @@ pub fn capital_del_freno(arena: &quantum_arena::GlobalArena) -> f64 {
     }
 }
 
+
+/// CAPITAL-UNICO V4J (punto 5): publica la magnitud del freno con el libro derivado: la equity
+/// conservadora del puente (`None` o no finita: ausencia, NaN). El pico de ese ambito se registra
+/// ANTES de publicar la magnitud (`Release`): quien la lea (`capital_del_freno`, `Acquire`) ve un
+/// pico que ya la incluye. El host la llama bajo el mutex del puente (mismo paso que la
+/// observacion aceptada, el relevo y el cambio de espacio del pico).
+pub fn publicar_equity_del_freno(arena: &quantum_arena::GlobalArena, equity: Option<f64>) {
+    let e = equity.filter(|e| e.is_finite()).unwrap_or(f64::NAN);
+    escribir_plano_del_freno(arena, || {
+        // V4K (F6): con el pico del ambito pendiente de restaurar, la equity no es evidencia lista:
+        // ni escribe pico ni se publica (ausencia) hasta `pico_restaurado`.
+        if arena.pico_pendiente.load(std::sync::atomic::Ordering::Acquire) {
+            arena.capital_exchange.store(f64::NAN, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        registrar_pico(&arena.pico_capital, e);
+        arena.capital_exchange.store(e, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// CAPITAL-UNICO V4K (F6): prepara un ambito nuevo del plano del freno (arranque, o relevo a otra
+/// cuenta o venue): magnitud en ausencia, pico vacio, pico pendiente de restaurar y ambito nuevo,
+/// en una sola revision. Hasta [`pico_restaurado`] ninguna equity es evidencia lista.
+pub fn preparar_ambito_del_pico(arena: &quantum_arena::GlobalArena) {
+    use std::sync::atomic::Ordering;
+    escribir_plano_del_freno(arena, || {
+        arena.pico_pendiente.store(true, Ordering::Release);
+        arena.ambito_del_plano.fetch_add(1, Ordering::AcqRel);
+        arena.capital_exchange.store(f64::NAN, Ordering::Release);
+        arena.pico_capital.store(0.0, Ordering::Release);
+    });
+}
+
+/// CAPITAL-UNICO V4K (F6): el pico persistido del ambito ya se aplico (leido, ausente o
+/// ilegible, que veta por `pico_ilegible`): desde aqui la equity vuelve a ser evidencia.
+pub fn pico_restaurado(arena: &quantum_arena::GlobalArena) {
+    escribir_plano_del_freno(arena, || {
+        arena.pico_pendiente.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// CAPITAL-UNICO V4K (F6): el ambito vigente del plano del freno.
+pub fn ambito_del_plano(arena: &quantum_arena::GlobalArena) -> u64 {
+    arena.ambito_del_plano.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// CAPITAL-UNICO V4K (F2): una observacion del plano del freno (equity del puente y pico de su
+/// ambito) con la revision comun que la identifica. Risk y el host deciden con la misma.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VistaDelFreno {
+    /// La equity conservadora del puente (no finita: ausencia).
+    pub equity: f64,
+    /// El pico del ambito vigente.
+    pub pico: f64,
+    /// La revision par de `GlobalArena::plano_freno_rev` en la que se leyeron los dos.
+    pub revision: u64,
+    /// V4K (F6): el ambito del plano en esa revision.
+    pub ambito: u64,
+    /// V4K (F6): el pico del ambito ya esta restaurado (la equity es evidencia lista).
+    /// V4L (L-F6): y la vista es comparable: equity finita y pico finito y positivo del MISMO
+    /// ambito y revision. Un saldo que llega antes, una equity ausente (NaN) o un pico vacio no es
+    /// una vista lista (no se sustituye la evidencia ausente por caida cero).
+    pub lista: bool,
+    /// V4L (L-F2): el pico guardado es ilegible (CL-133), leido en la MISMA revision.
+    pub pico_ilegible: bool,
+}
+
+/// CAPITAL-UNICO V4K (F2): escribe el plano del freno (equity y/o pico) como UNA revision: la sube
+/// a impar antes y a par despues. Los escritores del host (observador del puente, lazo del inmune,
+/// relevo y arranque del pico) ya se serializan bajo el mutex del puente; esto hace que el lector
+/// sin candado (Risk) no combine la equity de una observacion con el pico de otra.
+pub fn escribir_plano_del_freno<R>(arena: &quantum_arena::GlobalArena, f: impl FnOnce() -> R) -> R {
+    let _g = EscrituraDelPlano::abrir(arena);
+    f()
+}
+
+thread_local! {
+    static PROFUNDIDAD_PLANO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// CAPITAL-UNICO V4K (F2): guard de una escritura del plano del freno. Reentrante en el mismo
+/// hilo (un escritor dentro de otro, por ejemplo el observador del puente dentro del relevo):
+/// solo el mas externo abre (impar) y cierra (par) la revision.
+/// V4L (L-F2/F5): el escritor mas externo toma ademas el candado de escritor unico del plano
+/// (`GlobalArena::plano_freno_escritor`) durante toda su revision: dos escritores de hilos distintos
+/// (por ejemplo el observador del puente y el arranque del pico) nunca abren revisiones a la vez.
+pub struct EscrituraDelPlano<'a> {
+    arena: &'a quantum_arena::GlobalArena,
+    escritor: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl<'a> EscrituraDelPlano<'a> {
+    pub fn abrir(arena: &'a quantum_arena::GlobalArena) -> Self {
+        let externo = PROFUNDIDAD_PLANO.with(|p| p.get() == 0);
+        // V4L (L-F2/F5): el candado se toma ANTES de marcar la profundidad (si otro escritor lo
+        // tiene, este hilo aun no figura como escritor).
+        let escritor = externo.then(|| arena.plano_freno_escritor.lock().unwrap_or_else(|e| e.into_inner()));
+        PROFUNDIDAD_PLANO.with(|p| p.set(p.get() + 1));
+        if externo {
+            arena.plano_freno_rev.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self { arena, escritor }
+    }
+
+    /// V4L (L-F2): la revision par que deja esta escritura al cerrarse (si es la externa): el
+    /// testigo con el que el host etiqueta su paso. Dentro de otra escritura, la de la externa.
+    pub fn revision_al_cerrar(&self) -> u64 {
+        let r = self.arena.plano_freno_rev.load(std::sync::atomic::Ordering::Acquire);
+        if r % 2 == 1 { r + 1 } else { r }
+    }
+}
+
+impl Drop for EscrituraDelPlano<'_> {
+    fn drop(&mut self) {
+        let externo = PROFUNDIDAD_PLANO.with(|p| {
+            let d = p.get().saturating_sub(1);
+            p.set(d);
+            d == 0
+        });
+        if externo {
+            self.arena.plano_freno_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        drop(self.escritor.take());
+    }
+}
+
+/// CAPITAL-UNICO V4K (F2): lectura coherente del plano del freno (seqlock). `None` si no se pudo
+/// leer una revision estable (un escritor a mitad en todos los intentos): el llamador veta.
+///
+/// V4L (L-F2/F5): `SONDEOS_DE_LA_VISTA` es una cota de implementacion de la adquisicion (no un
+/// parametro economico ni una politica): con los escritores serializados una revision dura pocas
+/// instrucciones, y si en esa cota no hay una revision par estable la adquisicion falla CERRADA
+/// (`None`: el llamador veta). No se cambio su valor respecto de K.
+pub const SONDEOS_DE_LA_VISTA: usize = 64;
+
+pub fn vista_del_freno(arena: &quantum_arena::GlobalArena) -> Option<VistaDelFreno> {
+    use std::sync::atomic::{fence, Ordering};
+    for _ in 0..SONDEOS_DE_LA_VISTA {
+        let r1 = arena.plano_freno_rev.load(Ordering::Acquire);
+        if r1 % 2 == 1 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let equity = arena.capital_exchange.load(Ordering::Acquire);
+        let pico = arena.pico_capital.load(Ordering::Acquire);
+        let ambito = arena.ambito_del_plano.load(Ordering::Acquire);
+        let restaurado = !arena.pico_pendiente.load(Ordering::Acquire);
+        let pico_ilegible = arena.pico_ilegible.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let r2 = arena.plano_freno_rev.load(Ordering::Relaxed);
+        if r1 == r2 {
+            // V4L (L-F6): lista = restaurado + equity finita + pico compatible (finito y > 0) de
+            // esta misma revision. Sin eso, ausencia (veto), nunca caida cero.
+            let lista = restaurado && equity.is_finite() && pico.is_finite() && pico > 0.0;
+            let equity = if equity.is_finite() && restaurado { equity } else { f64::NAN };
+            return Some(VistaDelFreno { equity, pico, revision: r1, ambito, lista, pico_ilegible });
+        }
+    }
+    None
+}
 
 /// CL-106 (LC-F4-10, decisión del dueño «Ambos», 2026-10-12) — FRENO DURO DE
 /// LA CUENTA: UNA PRUEBA DE NIVEL α CON EL TAMAÑO REAL DE LAS ÓRDENES.
@@ -612,6 +986,120 @@ pub fn freno_duro(arena: &quantum_arena::GlobalArena, pico: f64, capital: f64) -
         caida_capital,
         tope_capital,
     }
+}
+
+/// CAPITAL-UNICO V4J (punto 5, F8 de `qra_plano_del_freno.md`): un flujo
+/// externo de la cuenta (depósito, retiro o traspaso) visto por su identidad
+/// del exchange (`tranId`) y la revisión de la evidencia en que se vio. No
+/// existe política de ajuste del pico por flujos: el pico y la protección se
+/// conservan (la caída del patrimonio se sigue midiendo y puede disparar), y el
+/// flujo queda registrado como INCIERTO para la atribución del disparo: nunca
+/// se etiqueta como pérdida de mercado probada ni rearma el freno.
+#[derive(Debug, Default, Clone)]
+pub struct FlujosExternos {
+    /// Cuenta del ambito (la fija el primer flujo; otro ambito se rechaza).
+    ambito: Option<u64>,
+    vistos: std::collections::HashMap<u64, (f64, u64)>,
+    neto_incierto: f64,
+    /// Flujos en otro activo: inciertos para el USDT, sin cifra en USDT.
+    otros_activos: usize,
+    /// V4L (L-F8): flujos sin identidad nativa (sin `tranId`): la atribucion queda incierta, sin
+    /// cifra ni deduplicacion inferidas por coincidencia de tipo y hora.
+    sin_identidad: usize,
+}
+
+/// Lo que pasó al registrar un flujo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistroDeFlujo {
+    Nuevo,
+    /// Mismo `tranId` (replay o repetición de la consulta): no cuenta otra vez.
+    Repetido,
+    /// Importe no finito o cero: no es un flujo.
+    Invalido,
+    /// De otra cuenta (una respuesta retenida de la sesión anterior): no se mezcla.
+    OtroAmbito,
+    /// En otro activo: queda como incierto, sin sumarse como USDT.
+    OtroActivo,
+    /// V4L (L-F8): sin identidad nativa: atribucion incierta retenida, sin sumar ni deduplicar.
+    SinIdentidad,
+}
+
+/// De dónde viene la caída medida, para la línea del disparo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrigenDeLaCaida {
+    /// Ningún flujo externo de salida sin acreditar en el ámbito: caída del patrimonio.
+    Patrimonio,
+    /// Hay salidas externas (o flujos en otro activo) sin política de ajuste: la caída puede
+    /// ser un retiro, no una pérdida de mercado probada.
+    FlujoIncierto,
+}
+
+impl FlujosExternos {
+    /// `ambito`: la cuenta vigente del libro; `revision`: la era del puente en que se vio.
+    pub fn registrar(&mut self, ambito: u64, id: u64, activo: &str, importe: f64, revision: u64) -> RegistroDeFlujo {
+        if self.ambito.is_some_and(|a| a != ambito) {
+            return RegistroDeFlujo::OtroAmbito;
+        }
+        if !(importe.is_finite() && importe != 0.0) {
+            return RegistroDeFlujo::Invalido;
+        }
+        if self.vistos.contains_key(&id) {
+            return RegistroDeFlujo::Repetido;
+        }
+        self.ambito = Some(ambito);
+        self.vistos.insert(id, (importe, revision));
+        if activo.eq_ignore_ascii_case("USDT") {
+            self.neto_incierto += importe;
+            RegistroDeFlujo::Nuevo
+        } else {
+            self.otros_activos += 1;
+            RegistroDeFlujo::OtroActivo
+        }
+    }
+
+    /// CAPITAL-UNICO V4L (L-F8): un flujo externo SIN identidad nativa (`tranId` ausente). No se
+    /// infiere identidad por tipo y hora: no se suma ni se deduplica; solo deja la atribucion de la
+    /// caida incierta en este ambito (sin ajustar pico ni freno).
+    pub fn registrar_sin_identidad(&mut self, ambito: u64, importe: f64) -> RegistroDeFlujo {
+        if self.ambito.is_some_and(|a| a != ambito) {
+            return RegistroDeFlujo::OtroAmbito;
+        }
+        if !(importe.is_finite() && importe != 0.0) {
+            return RegistroDeFlujo::Invalido;
+        }
+        self.ambito = Some(ambito);
+        self.sin_identidad = self.sin_identidad.saturating_add(1);
+        RegistroDeFlujo::SinIdentidad
+    }
+
+    /// V4L (L-F8): flujos sin identidad nativa vistos en el ambito.
+    pub fn sin_identidad(&self) -> usize {
+        self.sin_identidad
+    }
+
+    /// Suma en USDT de los flujos registrados (sin política de ajuste: todos inciertos).
+    pub fn neto_incierto(&self) -> f64 {
+        self.neto_incierto
+    }
+
+    pub fn cantidad(&self) -> usize {
+        self.vistos.len()
+    }
+
+    /// Vínculo con la caída: una salida neta en USDT o un flujo en otro activo la puede
+    /// explicar; un depósito no.
+    pub fn origen_de_la_caida(&self) -> OrigenDeLaCaida {
+        if self.neto_incierto < 0.0 || self.otros_activos > 0 || self.sin_identidad > 0 {
+            OrigenDeLaCaida::FlujoIncierto
+        } else {
+            OrigenDeLaCaida::Patrimonio
+        }
+    }
+}
+/// V4J (F8): tipos del historial de ingresos de Binance USD-M que son flujos
+/// externos de la cuenta (no resultado de operar).
+pub fn es_flujo_externo(tipo: &str) -> bool {
+    matches!(tipo, "TRANSFER" | "INTERNAL_TRANSFER" | "CROSS_COLLATERAL_TRANSFER" | "COIN_SWAP_DEPOSIT" | "COIN_SWAP_WITHDRAW")
 }
 
 #[cfg(test)]

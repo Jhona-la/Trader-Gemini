@@ -21,7 +21,9 @@ members = [
     "crates/audit-engine",
     "crates/telemetry-engine",
     "crates/storage-engine",
-    "crates/metacortex-engine"
+    "crates/metacortex-engine",
+    "crates/tick-tape",
+    "crates/cache-columnas"
 ]
 
 [package]
@@ -53,6 +55,10 @@ data-ingest = { path = "crates/data-ingest" }
 audit-engine = { path = "crates/audit-engine" }
 telemetry-engine = { path = "crates/telemetry-engine" }
 metacortex-engine = { path = "crates/metacortex-engine" }
+# TGB-E: lectores de cintas de ticks por la cinta logica (.bin o .bin.tgb).
+tick-tape = { path = "crates/tick-tape" }
+# CACHEV3-P5: lectura opt-in de la cache de columnas en train_forest (--cache columnas).
+cache-columnas = { path = "crates/cache-columnas" }
 
 syn = { version = "2.0", features = ["full", "visit"] }
 rkyv = { version = "0.7", features = ["validation"] }
@@ -94,6 +100,8 @@ libm = "0.2"
 
 [dev-dependencies]
 execution-engine = { path = "crates/execution-engine", features = ["loopback-contract"] }
+# V4N-ANEXO (R:861): la barrera determinista de la decision de Risk, solo en las pruebas del host.
+risk-engine = { path = "crates/risk-engine", features = ["barrera-de-la-decision"] }
 
 [[bin]]
 name = "model_manifest"

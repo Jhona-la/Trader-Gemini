@@ -311,6 +311,20 @@ pub trait ExecutionProvider: Send + Sync {
 
     async fn fetch_account_balance(&self) -> Result<f64, String>;
 
+    /// CAPITAL-UNICO V2 — lectura de la cuenta para el puente
+    /// ([`crate::puente_cuenta`]): SALDO y, aparte, el PnL no realizado por
+    /// posición (EQUITY). Por defecto (simulador): el saldo, sin posiciones.
+    async fn fetch_account_lectura(&self) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
+        let saldo = self.fetch_account_balance().await?;
+        Ok(crate::puente_cuenta::LecturaCuenta {
+            saldo,
+            tiempo_saldo_ms: None,
+            posiciones: Some(std::collections::HashMap::new()),
+            rechazo_arranque: None,
+            upnl_del_activo: None,
+        })
+    }
+
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String>;
 
     async fn fetch_commission_rate(&self, symbol: &str) -> Result<(f64, f64), String>;
@@ -335,6 +349,9 @@ pub struct OrderExecutor {
     max_orders_10s: AtomicUsize,
     max_orders_1m: AtomicUsize,
     kill_switch: AtomicBool,
+    /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente `mcT_`) de cada padre maker, por su
+    /// identidad: el host atribuye padre e hija por su evidencia terminal, sin inferirla.
+    hijas_maker: std::sync::Mutex<std::collections::HashMap<String, String>>,
     active_leverage: ArcSwap<std::collections::HashMap<String, u32>>,
     is_paper_trading: bool,
     /// F1.5: memoria del ciclo de vida de órdenes — compartida con el
@@ -468,6 +485,7 @@ impl OrderExecutor {
             max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
             max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
+            hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
             order_registry: std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
@@ -505,6 +523,7 @@ impl OrderExecutor {
             max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
             max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
+            hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false,
             order_registry,
@@ -594,6 +613,42 @@ impl OrderExecutor {
         nuevo.arena = Arc::clone(&previo.arena);
         nuevo.uso_exchange = Arc::clone(&previo.uso_exchange);
         (nuevo, HerenciaDeCuota::Compartida)
+    }
+
+    /// DEMO-A (A7): el ejecutor del perfil sellado. El cliente HTTP se construye con
+    /// `BinanceClient::try_new`: builder (TLS incluido) o cabecera de la llave invalidos
+    /// devuelven el error, sin respaldo a `Client::new()` ni cabecera vacia, y sin seguir 3xx.
+    pub fn try_new(
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+    ) -> Result<Self, crate::client::FalloConstruccionCliente> {
+        let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
+        let mut nuevo = Self::new(api_key, api_secret, is_testnet);
+        nuevo.client = cliente.con_reloj(Arc::clone(&nuevo.arena));
+        Ok(nuevo)
+    }
+
+    /// DEMO-A (A7/A8): `sucesor_de` con el cliente del perfil sellado (sin respaldo). Con la
+    /// herencia compartida, el cliente nuevo adopta el mismo freno 429/418 que adopto el sucesor.
+    #[must_use = "la herencia dice si el sucesor estrenó freno y uso; el host la registra"]
+    pub fn try_sucesor_de(
+        previo: &OrderExecutor,
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+        arena: std::sync::Arc<quantum_arena::GlobalArena>,
+    ) -> Result<(Self, HerenciaDeCuota), crate::client::FalloConstruccionCliente> {
+        let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
+        let (mut nuevo, mut herencia) = Self::sucesor_de(previo, api_key, api_secret, is_testnet, arena);
+        let mut cliente = cliente.con_reloj(Arc::clone(&nuevo.arena));
+        if matches!(herencia, HerenciaDeCuota::Compartida)
+            && !cliente.adoptar_freno_de(&previo.client, &previo.arena)
+        {
+            herencia = HerenciaDeCuota::RelojAjeno;
+        }
+        nuevo.client = cliente;
+        Ok((nuevo, herencia))
     }
 
     /// Registro de órdenes (F1.5) — para spawn del user-data stream y queries.
@@ -806,6 +861,15 @@ impl OrderExecutor {
 
     pub fn client(&self) -> &BinanceClient {
         &self.client
+    }
+
+    /// CAPITAL-UNICO V4J (punto 1): cruce de la frontera del transporte de una orden con su
+    /// intencion ya registrada. Retenida (la entrega ya no vale), la intencion se cierra como un
+    /// rechazo local: la orden nunca salio.
+    fn cruzar_frontera(&self, client_order_id: &str, timestamp: u64) -> Result<(), String> {
+        quantum_arena::dimensionable::cruzar_frontera_de_envio().inspect_err(|_| {
+            self.order_registry.mark_local_reject(client_order_id, timestamp);
+        })
     }
 
     #[cfg(any(test, feature = "loopback-contract"))]
@@ -1597,10 +1661,13 @@ impl OrderExecutor {
         income_types: &[&str],
         start_ms: u64,
         max_pages: u32,
-    ) -> Result<Vec<crate::order_types::IncomeEntry>, String> {
-        self.fetch_income_window(income_types, start_ms, self.get_synced_timestamp(), max_pages)
-            .await?
+    ) -> Result<crate::income_evidence::IngresosAgotados, String> {
+        // CAPITAL-UNICO V4M (D2): las filas sin identidad nativa viajan aparte (no se pierden).
+        let ventana = self.fetch_income_window(income_types, start_ms, self.get_synced_timestamp(), max_pages).await?;
+        let sin_identidad = ventana.sin_identidad();
+        ventana
             .into_exhausted_entries()
+            .map(|entries| crate::income_evidence::IngresosAgotados { entries, sin_identidad })
             .map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
     }
 
@@ -1728,8 +1795,22 @@ impl OrderExecutor {
     /// del host. El vigilante de protección ya no lo mira (CL-44), y el latch
     /// nunca frena salidas ni protección (ADR-0015). Ver `latch_armado`.
     #[inline(always)]
+    /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente) ligada a un padre maker, si se envio.
+    pub fn hija_del_maker(&self, padre: &str) -> Option<String> {
+        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).get(padre).cloned()
+    }
+
     pub fn is_kill_switch_active(&self) -> bool {
         self.latch_armado()
+    }
+
+    /// CAPITAL-UNICO V4L (L-F6): suelta el latch PROPIO de este ejecutor sucesor cuando lo heredo
+    /// (N58) solo por una causa patrimonial de OTRO ambito (otra cuenta o venue). Lo llama
+    /// unicamente `aplanado_inmune::relevar_causa_patrimonial`, bajo el mutex del relevo y despues de
+    /// comprobar que ninguna causa global (operador, latencia, X-009) lo armo. El latch de la arena
+    /// y las causas globales siguen las reglas de N58.
+    pub fn soltar_latch_patrimonial_heredado(&self) {
+        self.kill_switch.store(false, Ordering::SeqCst);
     }
 
     /// N58: el latch que frena las entradas. Es el de este ejecutor o el de su
@@ -2972,6 +3053,7 @@ impl OrderExecutor {
         }
 
         // F1.5: registrar la intención antes del envío. CL-47: después de la
+
         // última salida previa al envío, como la IOC (CL-39b): un buffer
         // desbordado no deja una intención huérfana.
         self.order_registry.register_intent(
@@ -2997,6 +3079,8 @@ impl OrderExecutor {
                 .to_str()
                 .unwrap_or("")
                 .to_string();
+            // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
+            self.cruzar_frontera(&client_order_id, timestamp)?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -3035,6 +3119,10 @@ impl OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera del transporte en el ultimo instante antes de la
+        // entrega al cliente HTTP (intencion registrada y firma hechas; ninguna espera entre el
+        // cruce y la entrega). Retenida, la intencion se cierra (la orden nunca salio).
+        self.cruzar_frontera(&client_order_id, timestamp)?;
         let res = self.client.execute_order_payload_typed(buf.as_str()).await;
         match &res {
             Ok((limits, ack)) => {
@@ -3476,6 +3564,7 @@ impl ExecutionProvider for OrderExecutor {
             .await
     }
 
+
     #[inline(always)]
     async fn execute_raw_qty_with_client_id(
         &self,
@@ -3562,6 +3651,7 @@ impl ExecutionProvider for OrderExecutor {
         }
 
         let mut sig_buf = [0u8; 64];
+
         let payload = &buf.as_str()[payload_start..];
         let api_secret = self.api_secret.load();
 
@@ -3574,6 +3664,8 @@ impl ExecutionProvider for OrderExecutor {
                 .to_str()
                 .unwrap_or("")
                 .to_string();
+            // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
+            quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -3606,6 +3698,8 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match &res {
             Ok(limits) => {
@@ -3756,6 +3850,8 @@ impl ExecutionProvider for OrderExecutor {
         let micros_str = itoa_buf.format(micros);
         id_buf[4..4 + micros_str.len()].copy_from_slice(micros_str.as_bytes());
         let remnant_id = std::str::from_utf8(&id_buf[..4 + micros_str.len()]).unwrap_or("mcT_0");
+        // V4M (L-A1H): la hija queda ligada a su padre ANTES de enviarse.
+        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).insert(client_order_id.to_string(), remnant_id.to_string());
         // CL-46b: el host no resuelve esta orden hija consultando la padre.
         self.execute_raw_qty_with_client_id(symbol, is_long, remaining, step_size, remnant_id)
             .await
@@ -3840,6 +3936,7 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str(signature);
 
         // CL-39: la intención queda referenciada por clientOrderId justo antes
+
         // del envío, como en MARKET (F1.5): si la respuesta se pierde, la
         // reconciliación la resuelve por consulta.
         self.order_registry.register_intent(
@@ -3861,6 +3958,9 @@ impl ExecutionProvider for OrderExecutor {
         // ejecución > 0 ⇒ Ok; terminal sin ejecución ⇒ IOC_UNFILLED (el host
         // revierte); sin evidencia terminal ⇒ AMBIGUOUS (el host conserva la
         // reserva y reconcilia).
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega;
+        // retenida, la intencion se cierra (la orden nunca salio).
+        self.cruzar_frontera(client_order_id, timestamp)?;
         match self.client.execute_order_payload_body(buf.as_str()).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
@@ -3958,6 +4058,7 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_u64(timestamp);
 
         let mut sig_buf = [0u8; 64];
+
         let payload = &buf.as_str()[payload_start..];
         let api_secret = self.api_secret.load();
         sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
@@ -3965,6 +4066,8 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match res {
             Ok(limits) => {
@@ -4707,6 +4810,16 @@ impl ExecutionProvider for OrderExecutor {
     }
 
     async fn fetch_account_balance(&self) -> Result<f64, String> {
+        // CAPITAL-UNICO V2: el SALDO de la misma lectura que usa el puente.
+        // V3: el cero de 3a llega al puente, pero aquí sigue fallando cerrado.
+        let l = self.fetch_account_lectura().await?;
+        match l.rechazo_arranque {
+            Some(e) => Err(e),
+            None => Ok(l.saldo),
+        }
+    }
+
+    async fn fetch_account_lectura(&self) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
         let timestamp = self.get_synced_timestamp();
 
         let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
@@ -4731,11 +4844,21 @@ impl ExecutionProvider for OrderExecutor {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
 
-                // CL-8: patrimonio (`totalWalletBalance`), no `availableBalance`
-                // (ya neto del margen que la adopción vuelve a reservar).
-                crate::execution_evidence::parse_account_equity(&text).map_err(|e| {
-                    format!("{e}. Response /fapi/v2/account: {text}")
-                })
+                // CL-8: saldo de la cartera, no `availableBalance` (ya neto del
+                // margen que la adopción vuelve a reservar). CAPITAL-UNICO: el
+                // del activo de margen (USDT), el mismo que publica el stream.
+                // V2: la EQUITY (saldo + PnL no realizado de las posiciones con
+                // margen en USDT) va aparte, para el freno; no siembra el arena.
+                crate::execution_evidence::parse_account_lectura(&text)
+                    .map(|(c, lectura)| {
+                        let aviso = c.aviso();
+                        if let Some(a) = &aviso {
+                            println!("⚠️ {a}");
+                        }
+                        crate::execution_evidence::publicar_aviso_capital(aviso);
+                        lectura
+                    })
+                    .map_err(|e| format!("{e}. Response /fapi/v2/account: {text}"))
             }
             Err(e) => Err(e),
         }
@@ -4772,6 +4895,10 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): el cambio de apalancamiento que acompana una apertura
+        // guardada cruza la misma frontera (sin espera hasta la entrega). Fuera de una entrada
+        // guardada cruza siempre.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.post_payload(buf.as_str()).await;
         match res {
             Ok((limits, text)) => {
@@ -5025,8 +5152,12 @@ impl MuestraUso {
 /// timeouts del cliente (client.rs) y de un sello de reloj de pared, y la
 /// alineación de las ventanas del exchange no está comprobada (censo C-F7b,
 /// fila N22).
+///
+/// PUERTA-REST P1: `pub(crate)` para que la puerta REST única
+/// (`binance_gateway::VentanaUso`) herede esta misma lógica de cabeceras en
+/// lugar de duplicarla.
 #[derive(Clone, Debug, Default)]
-struct ContadorExchange {
+pub(crate) struct ContadorExchange {
     muestras: std::collections::VecDeque<MuestraUso>,
 }
 
@@ -5040,7 +5171,7 @@ impl ContadorExchange {
     const MAX_MUESTRAS: usize = 2
         * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
 
-    fn observar(&mut self, uso: usize, ahora_ms: u64, ventana_ms: u64) {
+    pub(crate) fn observar(&mut self, uso: usize, ahora_ms: u64, ventana_ms: u64) {
         // CL-180: una muestra llegó a lo sumo ahora. Con un reloj que
         // retrocede, un sello futuro alargaría su vida más allá de su ventana
         // y ninguna respuesta la corregiría; se acota a ahora (conserva el
@@ -5075,7 +5206,7 @@ impl ContadorExchange {
         self.muestras.push_back(MuestraUso { uso, sello_ms: ahora_ms });
     }
 
-    fn vigente(&self, ahora_ms: u64, ventana_ms: u64) -> usize {
+    pub(crate) fn vigente(&self, ahora_ms: u64, ventana_ms: u64) -> usize {
         self.muestras
             .iter()
             .map(|m| m.vigente(ahora_ms, ventana_ms))
@@ -5962,7 +6093,8 @@ mod tests_n5c {
             "fetch_income_page",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             "fetch_commission_rate",
             "check_rate_limits",
             "fetch_hedge_mode",
@@ -6439,7 +6571,8 @@ mod tests_m4_c02 {
             "cancel_order",
             "execute_reduce_only_market",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             // CL-20: piernas protectoras (reductoras por construcción).
             "place_algo_leg",
             "execute_oco_order",
@@ -6728,7 +6861,8 @@ pub(crate) mod tests_n20 {
             "fetch_open_algo_orders_inner",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             "fetch_commission_rate",
         ];
         // RV16-T: cada envío lleva su propio freno (entre el envío anterior, o

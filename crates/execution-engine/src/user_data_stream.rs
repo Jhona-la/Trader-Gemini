@@ -17,6 +17,14 @@ use std::sync::Arc;
 use tokio_tungstenite::connect_async;
 use url::Url;
 
+/// DEMO-A (recibo sellado del arranque): las bases del WS privado que usa `start` por venue y
+/// los hosts publicos canonicos del feed USD-M por venue. Viven aqui (archivo de la lista blanca
+/// del escaner P5 por sus hosts WS) para que el contrato de arranque no escriba hosts.
+pub const WS_PRIVADO_TESTNET: &str = "wss://stream.binancefuture.com/ws";
+pub const WS_PRIVADO_MAINNET: &str = "wss://fstream.binance.com/ws";
+pub const HOST_FEED_TESTNET_USDM: &str = "stream.binancefuture.com";
+pub const HOST_FEED_MAINNET_USDM: &str = "fstream.binance.com";
+
 /// Posición reportada por el exchange (ACCOUNT_UPDATE / positionRisk).
 #[derive(Debug, Clone, Default)]
 pub struct RemotePosition {
@@ -29,10 +37,55 @@ pub struct RemotePosition {
     pub position_side: String,
 }
 
+/// V4E (socket abierto y mudo): vigencia de un listenKey sin keepalive, DATO DEL
+/// EXCHANGE (Binance USDⓈ-M Futures, user data streams: un listenKey vale 60
+/// minutos; `client.rs`, `keep_alive_listen_key`: "expira a los 60 min"). El
+/// servidor manda además un ping cada 3 min (dato del exchange, comentario del
+/// lazo de lectura). Un socket que en toda la vigencia de un listenKey no
+/// entrega ni un frame, ni siquiera ese ping, está mudo: se trata como perdido
+/// (`perdida_socket`: veto de entradas y reconexión). No es un plazo propio.
+pub const VIGENCIA_LISTEN_KEY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// V4E: lo que entrega el socket en el siguiente intento de lectura.
+#[derive(Debug, PartialEq)]
+pub enum SiguienteFrame<T> {
+    Mensaje(T),
+    /// El socket terminó.
+    Fin,
+    /// Ningún frame dentro del plazo.
+    Mudo,
+}
+
+/// V4E: siguiente frame de `lector`, o [`SiguienteFrame::Mudo`] si no llega
+/// ninguno en `plazo`.
+pub async fn siguiente_frame<S>(lector: &mut S, plazo: std::time::Duration) -> SiguienteFrame<S::Item>
+where
+    S: futures_util::Stream + Unpin,
+{
+    match tokio::time::timeout(plazo, lector.next()).await {
+        Ok(Some(m)) => SiguienteFrame::Mensaje(m),
+        Ok(None) => SiguienteFrame::Fin,
+        Err(_) => SiguienteFrame::Mudo,
+    }
+}
+
 /// Interfaz del host para eventos de cuenta. El motor implementa esto para
 /// actualizar su estado (capital, posiciones) con la verdad del exchange.
 pub trait AccountSink: Send + Sync {
-    fn on_capital(&self, usdt_total_equity: f64);
+    /// CAPITAL-UNICO V2: el SALDO (`walletBalance` de USDT), sin PnL no
+    /// realizado. Alimenta el arena y el tamaño. Cero real se publica; un
+    /// evento sin saldo de USDT no llama aquí.
+    fn on_capital(&self, usdt_saldo: f64);
+    /// DEMO_TEL T2 (QRA-TELEMETRIA-DEMO, T3): el mismo saldo aceptado con la
+    /// revisión con la que el puente lo aceptó (sólo para registro). Por
+    /// defecto es `on_capital`: un sink que no lo implementa no cambia.
+    fn on_capital_aceptado(&self, usdt_saldo: f64, _revision: &RevisionSaldo) {
+        self.on_capital(usdt_saldo);
+    }
+    /// CAPITAL-UNICO V2: la EQUITY (saldo + PnL no realizado de las posiciones
+    /// con margen en USDT), observación aparte para el freno y las guardas con
+    /// posición abierta. Siempre llega junto a un `on_capital` coherente.
+    fn on_equity(&self, _usdt_equity: f64) {}
     fn on_positions(&self, positions: &[RemotePosition]);
     /// F412/F413/F271 (Sol, censo C-F7b §3): cierre confirmado por el
     /// exchange, con PnL bruto y comisiones reales del fill. Es la fuente
@@ -42,6 +95,17 @@ pub trait AccountSink: Send + Sync {
     fn on_bracket_close(&self, close: &crate::trade_accounting::BracketClose);
 }
 
+/// DEMO_TEL T2: la revisión de un saldo aceptado por el puente: fuente, era y
+/// socket del puente, marca `T` del componente y hora `E` del evento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionSaldo {
+    pub fuente: &'static str,
+    pub era: u64,
+    pub socket: u64,
+    pub marca_ms: Option<u64>,
+    pub hora_evento_ms: Option<u64>,
+}
+
 struct NoopSink;
 impl AccountSink for NoopSink {
     fn on_capital(&self, _usdt: f64) {}
@@ -49,16 +113,21 @@ impl AccountSink for NoopSink {
     fn on_bracket_close(&self, _c: &crate::trade_accounting::BracketClose) {}
 }
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+
+/// V4B: el streamer aún no abrió un socket propio.
+const SIN_SOCKET: u64 = u64::MAX;
 
 /// F1.6: stream privado. `start()` es infinito (diseñado para tokio::spawn).
 pub struct UserDataStreamer {
     client: BinanceClient,
     registry: Arc<OrderRegistry>,
     sink: Arc<dyn AccountSink>,
-    cached_positions: Mutex<HashMap<(String, String), f64>>,
+    /// CAPITAL-UNICO V2: saldo, equity, caché de PnL no realizado y frescura
+    /// (`puente_cuenta`). Por defecto, uno propio; el host le pasa el suyo.
+    puente: Arc<crate::puente_cuenta::PuenteCuenta>,
+    /// Era del puente con la que nació este streamer (cuenta).
+    era: u64,
     api_secret: Option<String>,
     expired_flag: Arc<AtomicBool>,
     arena: Option<Arc<quantum_arena::GlobalArena>>,
@@ -66,6 +135,9 @@ pub struct UserDataStreamer {
     /// demo seguía vivo tras la transición a mainnet y sus ACCOUNT_UPDATE de
     /// TESTNET pisaban el capital real del plano compartido.
     shutdown: Option<Arc<AtomicBool>>,
+    /// V4B: socket del puente que este streamer tiene abierto. `u64::MAX`
+    /// = ninguno propio todavía (`dispatch` sin `start`): vale el vigente.
+    socket: std::sync::atomic::AtomicU64,
 }
 
 impl UserDataStreamer {
@@ -74,11 +146,13 @@ impl UserDataStreamer {
             client,
             registry,
             sink: Arc::new(NoopSink),
-            cached_positions: Mutex::new(HashMap::new()),
+            puente: Arc::new(crate::puente_cuenta::PuenteCuenta::new()),
+            era: 1,
             api_secret: None,
             expired_flag: Arc::new(AtomicBool::new(false)),
             arena: None,
             shutdown: None,
+            socket: std::sync::atomic::AtomicU64::new(SIN_SOCKET),
         }
     }
 
@@ -99,6 +173,19 @@ impl UserDataStreamer {
         self
     }
 
+    /// CAPITAL-UNICO V2: puente de la cuenta compartido con el host (REST del
+    /// arranque y de la resincronización). El streamer toma la era vigente.
+    pub fn with_puente(mut self, puente: Arc<crate::puente_cuenta::PuenteCuenta>) -> Self {
+        self.era = puente.era();
+        self.puente = puente;
+        self
+    }
+
+    /// El puente de la cuenta de este streamer.
+    pub fn puente(&self) -> &Arc<crate::puente_cuenta::PuenteCuenta> {
+        &self.puente
+    }
+
     pub fn with_arena(mut self, arena: Arc<quantum_arena::GlobalArena>) -> Self {
         self.arena = Some(arena);
         self
@@ -107,6 +194,9 @@ impl UserDataStreamer {
     /// Loop principal: listenKey → connect WebSocket → lee frames → reintenta
     /// en desconexión. Diseñado para ejecutarse en `tokio::spawn`.
     pub async fn start(&self) {
+        // V4D (P1-a): antes de cualquier espera, el puente sabe que esta era
+        // todavía no tiene socket privado abierto.
+        self.sin_socket_todavia();
         let is_testnet = self
             .client
             .is_testnet
@@ -186,6 +276,8 @@ impl UserDataStreamer {
                     // que jamás llegarán por este stream — catch-up mínimo.
                     if connected_once {
                         self.reconcile_after_reconnect();
+                    } else {
+                        self.primer_socket_abierto();
                     }
                     connected_once = true;
                     stream
@@ -218,7 +310,20 @@ impl UserDataStreamer {
                 }
             });
 
-            while let Some(msg) = read.next().await {
+            loop {
+                // V4E (socket abierto y mudo): sin un solo frame durante la
+                // vigencia de un listenKey, el socket cuenta como perdido.
+                let msg = match siguiente_frame(&mut read, VIGENCIA_LISTEN_KEY).await {
+                    SiguienteFrame::Mensaje(m) => m,
+                    SiguienteFrame::Fin => break,
+                    SiguienteFrame::Mudo => {
+                        println!(
+                            "⚠️ [USER-STREAM] Socket mudo: ningún frame (ni el ping del servidor) en {} s, la vigencia de un listenKey; se trata como perdido.",
+                            VIGENCIA_LISTEN_KEY.as_secs()
+                        );
+                        break;
+                    }
+                };
                 // X-011: muerte inmediata (no en la próxima reconexión) — un
                 // frame del streamer viejo puede pisar el capital del nuevo.
                 if let Some(flag) = &self.shutdown {
@@ -261,6 +366,13 @@ impl UserDataStreamer {
             }
 
             keepalive_handle.abort();
+            // V4B (contrato qra_capital_v4b): el veto de entradas se activa al
+            // PERDER el socket, no al reconectar. Desde aquí hasta una REST
+            // pedida después de abrir el socket nuevo, ninguna entrada pasa; una
+            // REST del hueco aplica sus datos al freno pero no suelta el veto.
+            if let Err(e) = self.puente.perdida_socket(self.era) {
+                println!("🔌 [UDS] Pérdida del socket de la era {} ignorada por el puente: {e}", self.era);
+            }
             // I-11: tras el corte, la escalera (una conexión que no entregó
             // nada sigue subiendo; una que sí, empieza en el primer escalón).
             let pausa = espera.fallo(None);
@@ -284,10 +396,40 @@ impl UserDataStreamer {
     ///   2. `cached_positions` se limpia → durante el gap no llegaron los
     ///      ACCOUNT_UPDATE de cierre: el cache habría seguido reportando
     ///      posiciones ya cerradas y equidad falsa hasta el próximo update.
-    fn reconcile_after_reconnect(&self) {
-        if let Ok(mut cache) = self.cached_positions.lock() {
-            cache.clear();
+    ///   CAPITAL-UNICO V2: la caché vive en el puente; tras la reconexión la
+    ///   equity queda incompleta (no sube sobre la última completa) hasta que
+    ///   el host resincroniza por REST.
+    /// V4D (P1-a): primer paso de [`start`](Self::start), antes de cualquier
+    /// espera. Hasta el primer handshake no hay socket privado: el puente veta
+    /// las entradas nuevas (una REST de arranque llega al freno, pero no
+    /// suelta el veto). Los cierres no lo consultan.
+    pub fn sin_socket_todavia(&self) {
+        if let Err(e) = self.puente.sin_socket(self.era) {
+            println!("🔌 [UDS] Arranque sin socket de la era {} ignorado por el puente: {e}", self.era);
         }
+    }
+
+    /// V4D (P1-a): el primer handshake abre el socket en el puente (número
+    /// nuevo y anclaje): una REST pedida antes no suelta el veto, y la
+    /// siguiente REST completa, ya del socket abierto, sí.
+    pub fn primer_socket_abierto(&self) {
+        match self.puente.abrir_socket(self.era) {
+            Ok(socket) => self.socket.store(socket, Ordering::Release),
+            Err(e) => {
+                println!("🔌 [UDS] Apertura del primer socket de la era {} ignorada por el puente: {e}", self.era);
+                self.socket.store(self.puente.socket(), Ordering::Release);
+            }
+        }
+    }
+
+    fn reconcile_after_reconnect(&self) {
+        // V3 (P1.2): con la era de este streamer; la de una era vieja no
+        // toca la caché de la vigente.
+        if let Err(e) = self.puente.reconexion(self.era) {
+            println!("🔌 [UDS] Reconexión de la era {} ignorada por el puente: {e}", self.era);
+        }
+        // V4B: los eventos de aquí en adelante son del socket nuevo.
+        self.socket.store(self.puente.socket(), Ordering::Release);
         quantum_arena::protection_health::mark_dirty();
         println!("🔄 [UDS] Reconectado — reconciliation pendiente: el watchdog de 60s cubrirá el gap (protection_dirty forzará auditoría en ≤5s)");
     }
@@ -421,29 +563,35 @@ impl UserDataStreamer {
             execution_type: String,
             #[serde(rename = "i")]
             order_id: u64,
-            #[serde(rename = "l")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            last_filled_qty: f64,
-            #[serde(rename = "z")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            cumulative_filled_qty: f64,
+            /// V4J (punto 2): `l` y `z` se leen como decimal (cadena de fills exacta en 1e-8).
+            #[serde(rename = "l", default)]
+            last_filled_qty: Option<serde_json::Value>,
+            #[serde(rename = "z", default)]
+            cumulative_filled_qty: Option<serde_json::Value>,
             #[serde(rename = "L")]
             #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
             last_filled_price: f64,
             #[serde(rename = "ap", default)]
             #[serde(deserialize_with = "crate::order_types::string_or_f64")]
             avg_price: f64,
-            #[serde(rename = "n")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            commission: f64,
+            /// CAPITAL-UNICO V4J (punto 2): ausente, ilegible y cero explicito se distinguen.
+            #[serde(rename = "n", default)]
+            commission: Option<serde_json::Value>,
             #[serde(rename = "N")]
             commission_asset: Option<String>,
             /// MOD1/4-015: tradeId del exchange — deduplica el mismo fill
             /// reportado por REST y WS en el OrderRegistry.
             #[serde(rename = "t", default)]
             trade_id: u64,
-            #[serde(rename = "T")]
-            trade_time_ms: u64,
+            /// CAPITAL-UNICO V4H (INV-G): reduce-only y PnL realizado del fill.
+            #[serde(rename = "R", default)]
+            reduce_only: bool,
+            #[serde(rename = "rp", default, deserialize_with = "crate::order_types::string_or_f64")]
+            realized_profit: f64,
+            /// CAPITAL-UNICO V4J (punto 2): `T` ausente no descarta el frame (el cargo no se
+            /// pierde); ausente o 0, el fill no lleva marca (nunca prueba inclusion por marca).
+            #[serde(rename = "T", default)]
+            trade_time_ms: Option<u64>,
             #[serde(rename = "ps", default)]
             position_side: String,
             #[serde(rename = "q")]
@@ -468,6 +616,9 @@ impl UserDataStreamer {
             return;
         };
         let o = ev.o;
+        // V4J (punto 2): la marca del fill (T > 0) y su comision tal como llegaron.
+        let marca_fill = o.trade_time_ms.filter(|t| *t > 0);
+        let comision_leida = numero_del_evento(o.commission.as_ref());
         let update = TradeUpdate {
             client_order_id: o.client_order_id,
             symbol: o.symbol,
@@ -478,23 +629,35 @@ impl UserDataStreamer {
             order_id: o.order_id,
             status: OrderStatus::parse(&o.order_status),
             orig_qty: o.orig_qty,
-            cumulative_filled_qty: o.cumulative_filled_qty,
-            last_filled_qty: o.last_filled_qty,
+            cumulative_filled_qty: numero_del_evento(o.cumulative_filled_qty.as_ref()).unwrap_or(0.0),
+            last_filled_qty: numero_del_evento(o.last_filled_qty.as_ref()).unwrap_or(0.0),
             last_filled_price: o.last_filled_price,
             avg_price: if o.avg_price > 0.0 {
                 o.avg_price
             } else {
                 o.last_filled_price
             },
-            commission: o.commission,
-            commission_asset: o.commission_asset.unwrap_or_default(),
+            commission: comision_leida.unwrap_or(0.0),
+            commission_asset: o.commission_asset.clone().unwrap_or_default(),
             trade_id: o.trade_id,
-            trade_time_ms: o.trade_time_ms,
+            trade_time_ms: o.trade_time_ms.unwrap_or(0),
         };
+        // V4J (punto 2): la comision para el libro. `N` explicito de otro activo: atribuida sin
+        // restar del USDT. `n` ausente o ilegible: desconocida. Sin `N`, la convencion de V4I
+        // (USDT) solo con una cifra valida.
+        // V4J (punto 2, revision previa de Codex): sin `N` (ausente o vacio) el activo del cargo
+        // no esta atribuido: desconocida, como la cifra ausente o ilegible.
+        let comision_libro = match (comision_leida, o.commission_asset.as_deref().map(str::trim)) {
+            (None, _) | (_, None) | (_, Some("")) => quantum_arena::dimensionable::ComisionDeFill::Desconocida,
+            (Some(c), Some(a)) if a.eq_ignore_ascii_case("USDT") => quantum_arena::dimensionable::ComisionDeFill::Activo(c),
+            (Some(_), Some(_)) => quantum_arena::dimensionable::ComisionDeFill::OtroActivo,
+        };
+        let cantidad_e8 = decimal_e8(o.last_filled_qty.as_ref());
+        let acumulado_e8 = decimal_e8(o.cumulative_filled_qty.as_ref());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
-            .unwrap_or(o.trade_time_ms);
+            .unwrap_or(o.trade_time_ms.unwrap_or(0));
         let new_fill = self
             .registry
             .apply_trade_update_for_accounting(&update, now);
@@ -512,6 +675,10 @@ impl UserDataStreamer {
                 update.cumulative_filled_qty,
                 update.orig_qty,
                 update.status
+            );
+            println!(
+                "DEMO_TEL event=FILL ts={} symbol={} side={} price={:.6} qty={:.6} cum_qty={:.6} client_order_id={} trade_id={} is_maker={} status={:?}",
+                update.trade_time_ms, update.symbol, update.side, update.last_filled_price, update.last_filled_qty, update.cumulative_filled_qty, update.client_order_id, update.trade_id, o.is_maker, update.status
             );
         }
         // B3.7 — CONTABILIDAD DE CIERRES POR BRACKET: todo fill de pierna de
@@ -637,6 +804,121 @@ impl UserDataStreamer {
                 o.is_maker,
                 update.commission,
             );
+            // DEMO_TEL T2: el tradeId nativo del mismo fill (une con FILL e income);
+            // si el evento no lo trajo (`t` ausente = 0), AUSENTE, nunca un sustituto.
+            // Igual el activo de la comisión. Esta rama es sólo la de entradas.
+            let fee_trade_id = if update.trade_id == 0 { "AUSENTE".to_string() } else { update.trade_id.to_string() };
+            let fee_asset = if update.commission_asset.is_empty() { "AUSENTE" } else { update.commission_asset.as_str() };
+            println!(
+                "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={:.8} fee_asset={} is_maker={} alcance=ENTRADA",
+                update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, update.commission, fee_asset, o.is_maker
+            );
+        }
+
+        // CAPITAL-UNICO V4H (INV-G): todo fill que cierra posicion llega al libro del
+        // dimensionable como debito exacto (comision - PnL realizado, con su `T`); un
+        // credito no suma. Una liquidacion o un ADL (lo origina el exchange) veta ademas
+        // la admision hasta el saldo siguiente.
+        if new_fill && (o.reduce_only || close_kind.is_some() || o.realized_profit != 0.0) {
+            // V4J (punto 2): otra moneda no resta del USDT; una comision desconocida no tiene
+            // importe que retener: veto hasta una REST pedida despues (como un cierre externo).
+            let comision_desconocida = matches!(comision_libro, quantum_arena::dimensionable::ComisionDeFill::Desconocida);
+            let comision_usdt = if !comision_desconocida && update.commission_asset.eq_ignore_ascii_case("USDT") {
+                update.commission
+            } else {
+                0.0
+            };
+            let coid = update.client_order_id.as_str();
+            let externo = coid.starts_with("autoclose") || coid.starts_with("adl_autoclose");
+            let veta_cierre = externo || comision_desconocida;
+            let terminal = matches!(
+                update.status,
+                OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired
+            );
+            if let Some(arena) = self.arena.as_deref() {
+                if let Some(coin_id) = quantum_arena::symbol_registry::try_index(&update.symbol) {
+                    // V4I (punto 5b): testigo y candado en el mismo paso. Bajo el mutex del
+                    // puente, con la era de este socket y la sesion OMS vigentes (orden puente,
+                    // puerta); un evento de la sesion anterior no escribe el libro.
+                    let aplicado = self.puente.con_era_vigente(self.era, |_| {
+                        let mut libro = arena
+                            .config
+                            .entry_publication_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        libro.fill_de_cierre(
+                            arena,
+                            coin_id,
+                            update.trade_id,
+                            comision_usdt - o.realized_profit,
+                            update.trade_time_ms,
+                            terminal,
+                        );
+                        if externo {
+                            libro.cierre_externo(arena);
+                        } else if comision_desconocida {
+                            libro.cierre_externo(arena);
+                        }
+                        drop(libro);
+                    });
+                    // INV-G: el veto del libro se suelta solo con una REST pedida despues de esto
+                    // (el puente veta hasta entonces). Sin la puerta tomada (orden puente, puerta).
+                    if veta_cierre && aplicado.is_some() {
+                        let _ = self.puente.evidencia_perdida(self.era);
+                    }
+                }
+            }
+        }
+
+        // CAPITAL-UNICO V4I (INV-E): cada fill de una entrada llega al libro por su identidad
+        // (`trade_id`) con su comision REAL en USDT (otra moneda no carga el USDT); el evento
+        // terminal de la orden aporta la marca que cubre toda su ejecucion. Un ACK acumulado no
+        // la aporta. El padre maker (`mc_`) no la aporta: su remanente (`mcT_`) es otra orden.
+        let coid = update.client_order_id.as_str();
+        let es_entrada = coid.starts_with("cL_")
+            || coid.starts_with("cS_")
+            || coid.starts_with("mc_")
+            || coid.starts_with("mcT_");
+        let orden_terminal = matches!(
+            update.status,
+            OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired
+        );
+        if es_entrada && (new_fill || orden_terminal) {
+            if let Some(arena) = self.arena.as_deref() {
+                if let Some(coin_id) = quantum_arena::symbol_registry::try_index(&update.symbol) {
+                    // V4J (puntos 2 y 3): con su cantidad (`l`) y la comision tal como llego;
+                    // sin `T` el fill no lleva marca. Una comision desconocida sin reserva veta
+                    // hasta una REST pedida despues (el libro lo devuelve).
+                    let cantidad = Some(update.last_filled_qty).filter(|q| q.is_finite() && *q > 0.0);
+                    let aplicado = self.puente.con_era_vigente(self.era, |_| {
+                        let mut libro = arena
+                            .config
+                            .entry_publication_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut veta = false;
+                        // Un evento sin ejecucion (`l` = 0: NEW, CANCELED, EXPIRED) no es un fill.
+                        if new_fill && cantidad_e8 != Some(0) {
+                            let fill = quantum_arena::dimensionable::FillDelStream {
+                                trade_id: update.trade_id,
+                                cantidad,
+                                cantidad_e8,
+                                acumulado_e8,
+                                comision: comision_libro,
+                                marca: marca_fill,
+                            };
+                            veta = libro.fill_de_entrada_del_stream(arena, coin_id, coid, &fill);
+                        }
+                        if let (true, false, Some(t)) = (orden_terminal, coid.starts_with("mc_"), marca_fill) {
+                            libro.marca_de_orden_con_acumulado(arena, coin_id, coid, t, acumulado_e8);
+                        }
+                        veta
+                    });
+                    if aplicado == Some(true) {
+                        let _ = self.puente.evidencia_perdida(self.era);
+                    }
+                }
+            }
         }
 
         // K-04 / R3.1 / D-179: Motor de cancelación automática de pierna hermana OCO
@@ -751,20 +1033,24 @@ impl UserDataStreamer {
         struct Position {
             #[serde(rename = "s")]
             symbol: String,
-            #[serde(rename = "pa")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            position_amt: f64,
+            /// V3 (P1.3): ausente o ilegible no es cero (un cero cerraría la
+            /// posición): se lee aparte con [`numero_del_evento`].
+            #[serde(rename = "pa", default)]
+            position_amt: Option<serde_json::Value>,
             #[serde(rename = "ep")]
             #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
             entry_price: f64,
-            #[serde(rename = "up")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            unrealized_pnl: f64,
+            /// V3 (P1.3): ausente o ilegible no es cero (borraría la pérdida abierta).
+            #[serde(rename = "up", default)]
+            unrealized_pnl: Option<serde_json::Value>,
             #[serde(rename = "iw")]
             #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
             isolated_wallet: f64,
             #[serde(rename = "ps", default)]
             position_side: String,
+            /// Activo de margen de la posición, si el evento lo trae.
+            #[serde(rename = "ma", default)]
+            margin_asset: Option<String>,
         }
         #[derive(Deserialize)]
         struct AccountData {
@@ -775,54 +1061,112 @@ impl UserDataStreamer {
         }
         #[derive(Deserialize)]
         struct Event {
+            #[serde(rename = "E", default)]
+            event_time: Option<u64>,
+            #[serde(rename = "T", default)]
+            transaction_time: Option<u64>,
             a: AccountData,
         }
-        let Ok(ev) = serde_json::from_str::<Event>(text) else {
-            return;
-        };
-
-        // F1.6: Equidad total = Wallet Balance + Sum(Unrealized PnL acumulado de todas las posiciones)
-        // FIX #744: Binance envía deltas. Mantener cache de todas las posiciones para sumar PnL total real.
-        let total_unrealized_pnl: f64 = if let Ok(mut cache) = self.cached_positions.lock() {
-            for p in &ev.a.positions {
-                let key = (p.symbol.clone(), p.position_side.clone());
-                let pnl = if p.unrealized_pnl.is_finite() {
-                    p.unrealized_pnl
-                } else {
-                    0.0
-                };
-                if p.position_amt.abs() > 1e-8 {
-                    cache.insert(key, pnl);
-                } else {
-                    cache.remove(&key);
-                }
+        let ev = match serde_json::from_str::<Event>(text) {
+            Ok(ev) => ev,
+            Err(e) => {
+                // V3 (P1.3): un ACCOUNT_UPDATE ilegible es evidencia perdida:
+                // la equity queda incompleta y se vetan las entradas hasta
+                // resincronizar por REST.
+                eprintln!("⚠️ [CAPITAL] ACCOUNT_UPDATE ilegible ({e}): equity incompleta hasta resincronizar");
+                // V4B: sin corte del socket: evidencia perdida y anclaje nuevo.
+                let _ = self.puente.evidencia_perdida(self.era);
+                return;
             }
-            cache.values().sum()
-        } else {
-            ev.a.positions
-                .iter()
-                .map(|p| {
-                    if p.unrealized_pnl.is_finite() {
-                        p.unrealized_pnl
-                    } else {
-                        0.0
-                    }
-                })
-                .sum()
         };
 
-        for b in &ev.a.balances {
-            if b.asset == "USDT" {
-                if let Some(wb) = b.wallet_balance {
-                    if wb >= 0.0 && wb.is_finite() {
-                        let total_equity = if (wb + total_unrealized_pnl).is_finite() {
-                            (wb + total_unrealized_pnl).max(0.0)
-                        } else {
-                            wb
-                        };
-                        self.sink.on_capital(total_equity);
-                    }
+        // CAPITAL-UNICO V2 (decisión 1 del coordinador; P1.1 y P1.4 de Codex
+        // QRA): SALDO y EQUITY por separado, a través del puente de la cuenta.
+        // Antes se publicaba `wb + uPnL` (de TODAS las posiciones cacheadas,
+        // de cualquier activo) como el capital: con wb 100 y uPnL −60, REST
+        // leía 100 y el stream 40.
+        let activo = crate::execution_evidence::ACTIVO_DE_MARGEN;
+        let filas: Vec<&Balance> = ev.a.balances.iter().filter(|b| b.asset == activo).collect();
+        if filas.len() > 1 {
+            // Mismo criterio que REST (`parse_account_capital`): USDT repetido
+            // no es evidencia de saldo. El evento no cambia el capital.
+            eprintln!("🚨 [CAPITAL] ACCOUNT_UPDATE con {activo} repetido en B[]: descartado para el capital");
+            // V4D (P2, regresiones de parser): el lote se pierde entero (saldo
+            // y posiciones); como un evento ilegible, es evidencia perdida sin
+            // corte: equity incompleta, entradas vetadas y REST de recuperación.
+            let _ = self.puente.evidencia_perdida(self.era);
+        } else {
+            // Ausente (sin fila o sin `wb`) no es cero; negativo o no finito no
+            // es un saldo con que operar (REST tampoco lo acepta).
+            let saldo = filas
+                .first()
+                .and_then(|b| b.wallet_balance)
+                .filter(|wb| wb.is_finite() && *wb >= 0.0);
+            let posiciones = ev
+                .a
+                .positions
+                .iter()
+                .filter(|p| {
+                    crate::puente_cuenta::margen_en_activo(&p.symbol, p.margin_asset.as_deref(), activo)
+                })
+                .map(|p| {
+                    let lado = if p.position_side.is_empty() {
+                        "BOTH".to_string()
+                    } else {
+                        p.position_side.clone()
+                    };
+                    // V3 (P1.3): cantidad o PnL ausente o no finito = dato
+                    // inválido (equity incompleta), nunca un cierre ni un cero.
+                    let cantidad = numero_del_evento(p.position_amt.as_ref());
+                    let upnl = numero_del_evento(p.unrealized_pnl.as_ref());
+                    let dato = match (cantidad, upnl) {
+                        (Some(c), _) if c.abs() <= 1e-8 => crate::puente_cuenta::DatoPosicion::Cerrada,
+                        (Some(c), Some(u)) => crate::puente_cuenta::DatoPosicion::Abierta { cantidad: c, upnl: u },
+                        _ => crate::puente_cuenta::DatoPosicion::Invalida,
+                    };
+                    ((p.symbol.clone(), lado), dato)
+                })
+                .collect();
+            // V4B: se conservan las dos marcas: `T` ordena el componente y `E`,
+            // dentro del mismo socket, desempata dos eventos con la misma `T`.
+            let hora_evento = ev.event_time.filter(|t| *t > 0);
+            let evento = crate::puente_cuenta::EventoStream {
+                tiempo_ms: ev.transaction_time.or(ev.event_time).filter(|t| *t > 0),
+                saldo,
+                posiciones,
+            };
+            let socket = match self.socket.load(Ordering::Acquire) {
+                SIN_SOCKET => self.puente.socket(),
+                s => s,
+            };
+            // V3 (P1.2): la publicación sale de la misma sección crítica que
+            // la decisión del puente: una transición no se cuela en medio.
+            let sink = &self.sink;
+            let con_saldo = evento.saldo.is_some();
+            // DEMO_TEL T2: la revisión aceptada viaja al sink sólo para el registro.
+            let revision = RevisionSaldo {
+                fuente: "WS",
+                era: self.era,
+                socket,
+                marca_ms: evento.tiempo_ms,
+                hora_evento_ms: hora_evento,
+            };
+            let r = self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento, |obs| {
+                // Una actualización sólo de posiciones no cambia el saldo:
+                // se publica la equity con el saldo que ya había.
+                if con_saldo {
+                    sink.on_capital_aceptado(obs.saldo, &revision);
                 }
+                sink.on_equity(obs.equity);
+            });
+            if let Err(e) = r {
+                // V4B: fuente, T, E y motivo (el host además lo resume cada 60 s).
+                println!(
+                    "⚠️ [CAPITAL] ACCOUNT_UPDATE no aplicado: fuente=stream socket={socket} T={} E={} motivo={}: {e}",
+                    evento.tiempo_ms.map_or_else(|| "N/D".to_string(), |t| t.to_string()),
+                    hora_evento.map_or_else(|| "N/D".to_string(), |t| t.to_string()),
+                    e.motivo()
+                );
             }
         }
 
@@ -833,21 +1177,15 @@ impl UserDataStreamer {
                 .iter()
                 .map(|p| RemotePosition {
                     symbol: p.symbol.clone(),
-                    position_amt: if p.position_amt.is_finite() {
-                        p.position_amt
-                    } else {
-                        0.0
-                    },
+                    // Sólo para el log del host (`on_positions`); el capital
+                    // no sale de aquí.
+                    position_amt: numero_del_evento(p.position_amt.as_ref()).unwrap_or(0.0),
                     entry_price: if p.entry_price.is_finite() && p.entry_price >= 0.0 {
                         p.entry_price
                     } else {
                         0.0
                     },
-                    unrealized_pnl: if p.unrealized_pnl.is_finite() {
-                        p.unrealized_pnl
-                    } else {
-                        0.0
-                    },
+                    unrealized_pnl: numero_del_evento(p.unrealized_pnl.as_ref()).unwrap_or(0.0),
                     isolated_wallet: if p.isolated_wallet.is_finite() && p.isolated_wallet >= 0.0 {
                         p.isolated_wallet
                     } else {
@@ -859,6 +1197,40 @@ impl UserDataStreamer {
             self.sink.on_positions(&positions);
         }
     }
+}
+
+/// V3 (P1.3): número de un campo del evento; `None` si falta, está vacío, no
+/// es numérico o no es finito (nunca un cero inventado).
+/// CAPITAL-UNICO V4J (punto 2): un decimal del stream (`"0.005"` o `0.005`) en unidades de
+/// 1e-8, exacto: sin signo, hasta 8 cifras decimales (mas cifras distintas de cero: `None`).
+fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
+    let texto = match v? {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let (entero, fraccion) = texto.split_once('.').unwrap_or((texto.as_str(), ""));
+    if entero.is_empty() || !entero.bytes().all(|b| b.is_ascii_digit()) || !fraccion.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (cifras, resto) = fraccion.split_at(fraccion.len().min(8));
+    if resto.bytes().any(|b| b != b'0') {
+        return None;
+    }
+    let mut frac = cifras.to_string();
+    while frac.len() < 8 {
+        frac.push('0');
+    }
+    entero.parse::<i64>().ok()?.checked_mul(100_000_000)?.checked_add(frac.parse::<i64>().ok()?)
+}
+
+fn numero_del_evento(v: Option<&serde_json::Value>) -> Option<f64> {
+    match v? {
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        serde_json::Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+    .filter(|x| x.is_finite())
 }
 
 #[cfg(test)]
@@ -916,23 +1288,30 @@ mod tests {
     fn account_update_routes_to_sink() {
         use std::sync::atomic::AtomicU64;
         let raw = r#"{"e":"ACCOUNT_UPDATE","a":{"B":[{"a":"USDT","wb":"105.25"}],"P":[{"s":"BTCUSDT","pa":"0.002","ep":"60000","up":"1.5","iw":"0"}]}}"#;
-        struct Cap(AtomicU64);
+        struct Cap(AtomicU64, AtomicU64);
         impl AccountSink for Cap {
             fn on_capital(&self, usdt: f64) {
                 self.0
-                    .store((usdt * 100.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                    .store((usdt * 100.0).round() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            fn on_equity(&self, usdt: f64) {
+                self.1
+                    .store((usdt * 100.0).round() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             fn on_positions(&self, _p: &[RemotePosition]) {}
             fn on_bracket_close(&self, _c: &crate::trade_accounting::BracketClose) {}
         }
-        let sink = Arc::new(Cap(AtomicU64::new(0)));
+        let sink = Arc::new(Cap(AtomicU64::new(0), AtomicU64::new(0)));
         let streamer = UserDataStreamer::new(
             BinanceClient::new("k".into(), true),
             Arc::new(OrderRegistry::new()),
         )
         .with_sink(sink.clone());
         streamer.dispatch(raw.as_bytes());
-        assert_eq!(sink.0.load(std::sync::atomic::Ordering::Relaxed), 10675);
+        // CAPITAL-UNICO V2 (P1.1 de Codex QRA): el puente del saldo lleva sólo
+        // el `wb` de USDT (antes 106.75 = wb + uPnL); la equity va aparte.
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::Relaxed), 10525);
+        assert_eq!(sink.1.load(std::sync::atomic::Ordering::Relaxed), 10675);
     }
 
     #[test]
@@ -1024,23 +1403,20 @@ mod tests {
         quantum_arena::protection_health::clear_dirty();
         let registry = Arc::new(OrderRegistry::new());
         let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry);
-        streamer
-            .cached_positions
-            .lock()
-            .unwrap()
-            .insert(("BTCUSDT".into(), "BOTH".into()), 1.5);
-        streamer
-            .cached_positions
-            .lock()
-            .unwrap()
-            .insert(("ETHUSDT".into(), "BOTH".into()), -0.4);
+        streamer.dispatch(
+            br#"{"e":"ACCOUNT_UPDATE","a":{"B":[{"a":"USDT","wb":"100"}],"P":[{"s":"BTCUSDT","pa":"1","up":"1.5","ps":"BOTH"},{"s":"ETHUSDT","pa":"1","up":"-0.4","ps":"BOTH"}]}}"#,
+        );
+        assert_eq!(streamer.puente().posiciones_en_cache(), 2);
 
         streamer.reconcile_after_reconnect();
 
-        assert!(
-            streamer.cached_positions.lock().unwrap().is_empty(),
-            "el cache de posiciones debe vaciarse tras reconexión"
+        // V3 (P1.3): la evidencia se conserva (marcada incompleta), no se borra.
+        assert_eq!(
+            streamer.puente().posiciones_en_cache(),
+            2,
+            "la evidencia anterior se conserva como incompleta"
         );
+        assert!(streamer.puente().necesita_resincronizar());
         assert!(
             quantum_arena::protection_health::is_dirty(),
             "protection_dirty debe marcarse para forzar la auditoría en ≤5s"

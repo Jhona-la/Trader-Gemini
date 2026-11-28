@@ -61,6 +61,8 @@ pub mod reexport_storage {
 pub mod sigma_minuto;
 pub mod slippage_predictor;
 pub mod sombra_vetos;
+// WB-4a (EN SOMBRA): libro de decisiones con los contrafactuales de lo vetado.
+pub mod libro_decisiones;
 pub mod stateful_engine;
 pub mod topological_metamorphosis;
 pub mod trailing;
@@ -1356,6 +1358,10 @@ pub struct GodEngineCore {
     /// RB-V1a: las intenciones que el riesgo validó y vetaron el consejo o el
     /// ML-GATE, juzgadas en sombra. Sólo se escribe: ninguna decisión lo lee.
     pub sombra_vetos: sombra_vetos::SombraVetos,
+    /// WB-4a (EN SOMBRA): las mismas intenciones vetadas con su score y su p
+    /// de hoy, etiquetadas por triple barrera, más las ejecutadas, en un
+    /// calibrador propio. Sólo se escribe: ninguna decisión lo lee.
+    pub libro_decisiones: libro_decisiones::LibroDecisiones,
     /// F1-054 (Ola Ω168): órdenes aprobadas por Consejo y ML descartadas por falta de margen libre,
     /// por no alcanzar el notional mínimo o por exceder el colchón de capital.
     pub diag_margin_drops: u64,
@@ -1760,6 +1766,7 @@ impl GodEngineCore {
             diag_opened: 0,
             diag_ml_vetoes: 0,
             sombra_vetos: sombra_vetos::SombraVetos::new(n_coins),
+            libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),
             diag_margin_drops: 0,
             diag_close_wins: 0,
             diag_close_total: 0,
@@ -4557,6 +4564,11 @@ impl GodEngineCore {
                 event_time_ms,
                 self.trazas_diagnosticas,
             );
+            // WB-4a (EN SOMBRA): el libro de decisiones avanza con el mismo mid
+            // (O(1) si la moneda no tiene filas abiertas). Sólo escribe.
+            if self.libro_decisiones.observar(coin_id, (bid + ask) * 0.5, event_time_ms) > 0 {
+                self.libro_decisiones.avisar(self.trazas_diagnosticas);
+            }
 
             if let Some(reservation) = self.entry_reservations.get_mut(coin_id) {
                 *reservation = None;
@@ -5474,6 +5486,11 @@ impl GodEngineCore {
                             event_time_ms
                         );
                     }
+                    // DEMO_TEL (T1): una vez por cierre, no por tick.
+                    telemetry_server::telemetry_log!(
+                        "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={}",
+                        event_time_ms, self.diag_close_total, sym, slot_idx, if is_long { "LONG" } else { "SHORT" }, entry, exit_price, gross_pnl, reason
+                    );
 
                     // Use the physics maker/taker rate on the final recorded
                     // notional, including its adverse exit-price movement.
@@ -5629,9 +5646,36 @@ impl GodEngineCore {
                         event_time_ms,
                     );
 
-                    self.arena
-                        .unified_capital
-                        .fetch_add(net_realized_pnl, Ordering::Relaxed);
+                    // CAPITAL-UNICO V4G (INV-A): con el dimensionable derivado
+                    // (arena vivo del host) el PnL de un cierre llega con el
+                    // saldo del exchange, no se suma aqui. Sin activar, igual.
+                    // V4H (INV-G): una perdida local de una posicion que existio en el
+                    // exchange resta en el acto (debito estimado del libro) hasta que la
+                    // reemplacen los fills de cierre; una ganancia no suma.
+                    if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {
+                        self.arena
+                            .unified_capital
+                            .fetch_add(net_realized_pnl, Ordering::Relaxed);
+                    } else if was_exchange_confirmed && net_realized_pnl < 0.0 {
+                        // V4I (precision 1 de Qoder): solo una posicion ejecutada con cantidad
+                        // mayor que cero deja un debito estimado.
+                        if qty.is_finite() && qty > 0.0 {
+                        self.arena
+                            .config
+                            .entry_publication_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .debito_cierre_local(
+                                &self.arena,
+                                quantum_arena::dimensionable::ClaveReserva {
+                                    coin_id,
+                                    slot: slot_idx,
+                                    generation: position_generation,
+                                },
+                                -net_realized_pnl,
+                            );
+                        }
+                    }
 
                     let is_win = net_trade_pnl > 0.0;
 
@@ -5884,6 +5928,10 @@ impl GodEngineCore {
                             &mut self.registro_calibrador_global,
                             (coin_id, score_at_entry, is_win, event_time_ms),
                         );
+                        // WB-4a (EN SOMBRA): la misma ejecutada, con su is_win real, a la
+                        // calibración en sombra del libro de decisiones.
+                        self.libro_decisiones.alimentar_ejecutada(coin_id, score_at_entry, is_win, event_time_ms);
+                        self.libro_decisiones.avisar(self.trazas_diagnosticas);
                     }
 
                     // XXIX / FMT-228: one close is one reward observation.
@@ -6022,6 +6070,46 @@ impl GodEngineCore {
                     coin.metrics
                         .kelly_fraction
                         .store(kelly_f, Ordering::Relaxed);
+                    // WB-5 (EN SOMBRA, especificación GLM-APP v3 §5.2): la fracción con la
+                    // p_LCB de Wilson de LH-04, el pago desde `pf_para_kelly` (ya es la cota
+                    // del PF: sin un segundo LCB) y el encogimiento S(n), bajo `clamp_ruin` y
+                    // el mismo amortiguador de Koopman. Se calcula junto al legado y SÓLO se
+                    // registra: el `kelly_fraction` de arriba sigue siendo el del legado.
+                    let n_wb5 = n_prev + 1.0;
+                    let sombra_wb5 = risk_engine::kelly::kelly_con_encogimiento(
+                        new_wr,
+                        n_wb5,
+                        pf_para_kelly,
+                        self.arena.registry.get_value_or("lh04_z_lcb", risk_engine::evidence::Z_LCB),
+                        risk_engine::ruin::conservative_loss_q(new_wr, n_wb5),
+                    );
+                    let f_sombra_wb5 = sombra_wb5.f_ajustada * koopman_dampener;
+                    for (clave, valor) in [
+                        ("sombra_wb5_f", f_sombra_wb5),
+                        ("sombra_wb5_p_lcb", sombra_wb5.p_lcb),
+                        ("sombra_wb5_b_lcb", sombra_wb5.b_lcb),
+                        ("sombra_wb5_s", sombra_wb5.s),
+                        ("sombra_wb5_n", n_wb5),
+                    ] {
+                        self.arena.registry.set_for_coin(coin_id, clave, valor);
+                    }
+                    if self.trazas_diagnosticas {
+                        telemetry_server::telemetry_log!(
+                            "WB5_SOMBRA coin={} sym={} n={} p={:.6} p_lcb={:.6} pf_lcb={:.6} b_lcb={:.6} s={:.6} f_estrella={:.6} f_sombra={:.6} f_legado={:.6} koopman={:.6}",
+                            coin_id,
+                            sym,
+                            n_wb5,
+                            new_wr,
+                            sombra_wb5.p_lcb,
+                            pf_para_kelly,
+                            sombra_wb5.b_lcb,
+                            sombra_wb5.s,
+                            sombra_wb5.f_estrella,
+                            f_sombra_wb5,
+                            kelly_f,
+                            koopman_dampener
+                        );
+                    }
                     coin.last_close_ts.store(event_time_ms, Ordering::Relaxed);
                     coin.last_close_is_long.store(is_long, Ordering::Relaxed);
                     coin.last_close_was_win.store(is_win, Ordering::Relaxed);
@@ -7385,9 +7473,15 @@ impl GodEngineCore {
             // OLA Ω53: Ecuaciones del Milenio - Hidrodinámica de Navier-Stokes y Número de Reynolds L2/L3
             if let Some(ns_engine) = self.navier_stokes_engines.get_mut(coin_id) {
                 let tick_vol = self.feature_engines[coin_id].ultima_cantidad_trade;
-                let _re_raw = ns_engine.update(
-                    bid, ask, bid_qty, ask_qty, tick_vol, atr_pct, event_time_ms,
-                );
+                let _re_raw = ns_engine.update(feature_engine::NavierStokesInput {
+                    bid_price: bid,
+                    ask_price: ask,
+                    bid_qty,
+                    ask_qty,
+                    trade_qty: tick_vol,
+                    atr_pct,
+                    event_time_ms,
+                });
                 let laminar_share = ns_engine.laminar_share;
                 let dissipation = ns_engine.energy_dissipation_rate;
                 set_reg("navier_reynolds_number", ns_engine.ewma_reynolds);
@@ -9934,6 +10028,9 @@ impl GodEngineCore {
                             &self.arena,
                         )
                     };
+                    // CAPITAL-UNICO V4H (INV-F): el dimensionable con el que Risk decidio;
+                    // se revalida bajo la puerta al reservar.
+                    let capital_de_la_decision = self.risk_engine.capital_evaluado();
                     self.diag_dir.record_risk(
                     calibrated_intent.signal == SignalType::Long,
                     calibrated_intent.confidence,
@@ -9962,6 +10059,18 @@ impl GodEngineCore {
                         promesa_bruta: self.risk_engine.promesa_evaluada(coin_id),
                         t0_ms: event_time_ms,
                     });
+                    // WB-4a (EN SOMBRA): la misma intención, con su score crudo y la p
+                    // calibrada de hoy, al libro de decisiones. Sólo se escribe.
+                    let _ = self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(
+                        coin_id,
+                        calibrated_intent.signal == SignalType::Long,
+                        coin.current_price.load(Ordering::Relaxed),
+                        self.risk_engine.geometria_evaluada(coin_id),
+                        raw_confidence_score,
+                        cal_prob,
+                        fuente,
+                        event_time_ms,
+                    ));
                 }
                 if order.signal != SignalType::Flat {
                     // F1-049: Unificar definición de drawdown con risk_engine::drawdown::capital_del_freno
@@ -10336,6 +10445,18 @@ impl GodEngineCore {
                             promesa_bruta: self.risk_engine.promesa_evaluada(coin_id),
                             t0_ms: event_time_ms,
                         });
+                        // WB-4a (EN SOMBRA): la misma intención al libro de decisiones,
+                        // con la MISMA atribución de la fuente. Sólo se escribe.
+                        let _ = self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(
+                            coin_id,
+                            order.signal == SignalType::Long,
+                            coin.current_price.load(Ordering::Relaxed),
+                            self.risk_engine.geometria_evaluada(coin_id),
+                            raw_confidence_score,
+                            cal_prob,
+                            libro_decisiones::fuente_vetada(aprobado_por_consejo, has_roster_model),
+                            event_time_ms,
+                        ));
                     }
 
                     if aprobado_por_consejo && ml_gate_ok {
@@ -10489,7 +10610,7 @@ impl GodEngineCore {
                                 // OMS must not scan an empty slot and then erase
                                 // a newly published reservation as a phantom.
                                 let publication_arena = Arc::clone(&self.arena);
-                                let _publication = publication_arena.config.entry_publication_gate
+                                let mut _publication = publication_arena.config.entry_publication_gate
                                     .lock().unwrap_or_else(|e| e.into_inner());
                                 let current_book = publication_arena.config.live_fee_schedule.load_full();
                                 let same_book = match (&entry_fee_book, &current_book) {
@@ -10499,13 +10620,24 @@ impl GodEngineCore {
                                 };
                                 if publication_arena.config.entry_publication_paused.load(Ordering::Acquire)
                                     || !same_book
-                                    || publication_arena.config.fee_rates_for(coin_id) != Some(self.reality_fees()) {
+                                    || publication_arena.config.fee_rates_for(coin_id) != Some(self.reality_fees())
+                                    // CAPITAL-UNICO V4H (INV-F): misma revision del capital que vio
+                                    // Risk, o se descarta (veto del puente o del libro, o el
+                                    // dimensionable bajo desde la decision).
+                                    || !_publication.admite(&publication_arena, capital_de_la_decision) {
                                     continue;
                                 }
-                                self.arena.used_margin.fetch_add(margin_req, Ordering::Relaxed);
-                                self.arena.unified_capital.fetch_add(-fee_paid, Ordering::Relaxed);
                                 let expected_generation = target_pos.generation
                                     .load(Ordering::Acquire).wrapping_add(1);
+                                // CAPITAL-UNICO V4G: la comision va al libro del
+                                // dimensionable, bajo esta misma puerta (en el arena
+                                // vivo se deriva: saldo aceptado - reservas; sin
+                                // activar, la misma resta de siempre).
+                                let clave_reserva = quantum_arena::dimensionable::ClaveReserva {
+                                    coin_id, slot: target_pos_slot, generation: expected_generation,
+                                };
+                                self.arena.used_margin.fetch_add(margin_req, Ordering::Relaxed);
+                                _publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);
 
 
                                 // Publicación ATÓMICA e inmutable de la posición junto con su tau espectral:
@@ -10525,7 +10657,7 @@ impl GodEngineCore {
                                 ) {
                                     // Compensate only this attempted local reservation.
                                     self.arena.used_margin.fetch_add(-margin_req, Ordering::Relaxed);
-                                    self.arena.unified_capital.fetch_add(fee_paid, Ordering::Relaxed);
+                                    _publication.cancelar(&self.arena, clave_reserva, fee_paid);
                                     continue; // No order, success counter or learning trace.
                                 }
                                 self.diag_opened += 1;
@@ -10676,6 +10808,11 @@ impl GodEngineCore {
                                         event_time_ms
                                     );
                                 }
+                                    // DEMO_TEL (T1): una vez por orden de apertura admitida, no por tick.
+                                    telemetry_server::telemetry_log!(
+                                        "DEMO_TEL event=DECISION_MID ts={} signal_id={} symbol={} slot={} dir={} mid={:.6} bid={:.6} ask={:.6}",
+                                        event_time_ms, self.diag_opened, sym, target_pos_slot, if is_long { "LONG" } else { "SHORT" }, mid_price, bid, ask
+                                    );
                             } else {
                                 self.diag_margin_drops += 1;
                                 if self.trazas_diagnosticas && self.diag_margin_drops <= 100 {
