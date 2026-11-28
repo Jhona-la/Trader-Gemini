@@ -746,16 +746,40 @@ mod tests_lg11 {
 
     #[test]
     fn lg11_la_cola_es_acotada_e_idempotente_y_se_vacia() {
-        assert!(init_telemetry_logger_con_capacidad(1_024));
+        // Cerrojo compartido con tests_h06: LOG_QUEUE es global y sus
+        // pruebas hacen pop de la misma cola; sin serializar, ese pop
+        // puede devolver uno de los 2*tope mensajes de aquí. Al
+        // soltarlo la cola queda vacía (vaciar_telemetria drena hasta
+        // que pop devuelve None).
+        let _g = super::tests_h06::H06_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // tests_h06 corre antes (orden alfabético del binario) y ya fijó
+        // LOG_QUEUE con get_or_init: la primera instalación no siempre es la
+        // de este test. Idempotencia = devolver true sólo si esta llamada
+        // instala la cola.
+        let primera = LOG_QUEUE.get().is_none();
+        assert_eq!(
+            init_telemetry_logger_con_capacidad(1_024),
+            primera,
+            "init devuelve true solo si instala la cola"
+        );
         assert!(!init_telemetry_logger_con_capacidad(8), "la segunda llamada no reinicializa");
         let q = LOG_QUEUE.get().expect("cola");
-        assert_eq!(q.capacity(), 1_024);
-        for i in 0..2_000 {
+        let tope = if primera { 1_024 } else { q.capacity() };
+        if primera {
+            assert_eq!(q.capacity(), 1_024);
+        }
+        for i in 0..(2 * tope) {
             crate::telemetry_log!("mensaje {}", i);
         }
-        assert!(q.len() <= 1_024, "force_push descarta lo más antiguo: {}", q.len());
+        assert!(
+            q.len() <= tope,
+            "force_push descarta lo más antiguo: {}",
+            q.len()
+        );
         let _ = vaciar_telemetria();
-        assert!(q.len() <= 1_024);
+        assert!(q.len() <= tope);
     }
 
     #[test]
@@ -820,7 +844,7 @@ mod tests_h06 {
     // Serializa los tests de este módulo: comparten el estado global
     // `TG_LOG_TS_STATE` y la cola `LOG_QUEUE`. Sin esto, dos tests podrían
     // conmutar el reloj a la vez y hacer la aserción no determinista.
-    static H06_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static H06_LOCK: Mutex<()> = Mutex::new(());
 
     /// Cola local SIN el hilo GhostLogger: el `pop` del test no compite con
     /// el drenado, así la prueba es determinista. Se usa con el filtro

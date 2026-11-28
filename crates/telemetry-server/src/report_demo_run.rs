@@ -594,7 +594,9 @@ fn validar_tel(
             }
             _ => match (&ultimo, con_espacios) {
                 (Some(u), Some(c)) if u == c => {
-                    let v = campos.get_mut(c).expect("campo abierto");
+                    let Some(v) = campos.get_mut(c) else {
+                        return Err(format!("{tipo}: campo abierto"));
+                    };
                     v.push(' ');
                     v.push_str(tok);
                 }
