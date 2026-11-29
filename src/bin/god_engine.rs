@@ -1963,21 +1963,63 @@ async fn entrada_ciclos_de_la_demo(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 🛠️ [BOOTLOADER] Inicializar el entorno desde .env
-    dotenvy::dotenv().ok();
+    // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
+    // <perfil>` hace la verificacion previa (sin red, sin estado, sin ordenes) e imprime la
+    // tabla completa sin valores; si no, se evalua proceso + `.env` en memoria contra la
+    // lista blanca del perfil y solo lo blanqueado se publica al proceso despues de sellar.
+    let args_arranque: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(codigo) =
+        quantum_engine::arranque_entorno::verificacion_previa(&args_arranque)
+    {
+        std::process::exit(codigo);
+    }
+    let evaluacion_entorno = quantum_engine::arranque_entorno::evaluar_proceso();
 
     // DEMO-A (contrato de arranque, especificacion Demo §A.2): perfil explicito, USE_TESTNET
-    // literal, una sola pareja de llaves de la familia del perfil y feed canonico, validados AQUI,
+    // con lectura tolerante (D138), al menos una pareja de llaves de la familia del perfil y feed canonico, validados AQUI,
     // antes del logger, de cualquier cliente, socket, OMS, puente, feed o pre-flight hedge. Un
     // rechazo es UNA linea en stderr (campo y motivo, nunca valores) y codigo 2, sin transporte.
-    let contexto_arranque = match quantum_engine::arranque_entorno::validar_proceso() {
-        Ok(ctx) => ctx,
+    // ENTORNO v2: si rechaza, ademas se imprime la tabla entera (todos los conflictos, no solo
+    // el primero), nunca con valores.
+    let contexto_arranque = match &evaluacion_entorno.resultado {
+        Ok(ctx) => ctx.clone(),
         Err(rechazo) => {
             eprintln!("{}", rechazo.linea());
+            eprintln!("{}", evaluacion_entorno.tabla());
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
+    // Lo que el `.env` trae y NO esta en la lista blanca del perfil se ignora: una linea de
+    // registro por nombre, nunca el valor.
+    for nombre in &evaluacion_entorno.ignoradas {
+        // El literal del estado de tabla (`ESTADO_IGNORADA`) es la misma raiz del
+        // mensaje: codigo, filtro y pruebas no divergen.
+        eprintln!(
+            "INFO {}_POR_PERFIL nombre={nombre}",
+            quantum_engine::arranque_entorno::ESTADO_IGNORADA
+        );
+    }
     quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
+    // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
+    // (el proceso manda: dotenv nunca lo pisa, y aqui tampoco).
+    for (k, v) in evaluacion_entorno.exportaciones() {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(&k, v);
+        }
+    }
+    // D138: un flag booleano que ya trae el proceso se reescribe con su literal unico (mismo
+    // valor de verdad): los lectores del motor solo entienden "true"/"false".
+    for nombre in std::iter::once("USE_TESTNET")
+        .chain(quantum_engine::arranque_entorno::FLAGS_AUXILIARES)
+    {
+        if let Some(v) = std::env::var_os(nombre) {
+            if let Ok(b) =
+                quantum_engine::arranque_entorno::booleano_tolerante(&v.to_string_lossy())
+            {
+                std::env::set_var(nombre, if b { "true" } else { "false" });
+            }
+        }
+    }
 
     // LG-11 (Línea G): `telemetry_log!` encola en vez de imprimir en el hilo
     // del bucle vivo (≈8,5 MB de cola; el consumidor duerme si está vacía).
