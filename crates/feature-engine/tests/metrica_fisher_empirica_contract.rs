@@ -291,10 +291,12 @@ fn ricci_continuidad_gaussiana_y_colas_curvan() {
 #[test]
 fn ricci_q_admite_sigma_del_orden_del_paso() {
     // GLM-223: el paso del stencil era ABSOLUTO (H_POR_DEFECTO = 1e-3). Con
-    // un sigma del orden del paso (retornos intradía ~1e-3) el stencil
-    // anidado alcanza t2 = sigma - 2h <= 0, `score_q_gaussiana` rechaza
-    // sigma <= 0 y Ricci devolvía Err: el motor publicaba NaN. El paso debe
-    // ser relativo a la escala del punto.
+    // un sigma del orden del paso (retornos intradía ~1e-3), el stencil
+    // anidado en (mu, sigma) alcanzaba t2 = sigma - 2h <= 0,
+    // `score_q_gaussiana` rechazaba sigma <= 0 y Ricci devolvía Err: el
+    // motor publicaba NaN. El paso tiene que ser relativo a sigma. Hoy lo es
+    // porque el estimador deriva G/t2² en el punto estándar (0, 1), donde
+    // h/sigma = 1e-3 para cualquier sigma.
     let n = 8192;
     let base = muestras_q_gaussiana(1.2, 0.0, 1.0, n, 0x5EED_0023);
     let r_base = ricci_q_gaussiana(1.2, 0.0, 1.0, &base).expect("Ricci con sigma=1");
