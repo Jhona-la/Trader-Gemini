@@ -215,26 +215,53 @@ pub fn bracket_close_kind_by_client_id(client_order_id: &str) -> Option<&'static
 /// bloqueaba el runtime que debe procesar fills en microsegundos. Ahora las
 /// líneas formateadas se envían por un canal mpsc que un hilo dedicado
 /// (`trade-fills-io`) drena y escribe. El handle del archivo se abre UNA vez
-/// y se conserva (antes se re-abría por línea). Si el hilo drenador muere
-/// se cae a escritura síncrona. Esta ruta sigue sin ACK durable y puede perder
-/// datos por errores de disco o caída del proceso; la cola de I/O no es acotada.
-static FILLS_LINE_TX: LazyLock<std::sync::mpsc::Sender<String>> =
-    LazyLock::new(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        // Hilo demonio por diseño: el proceso vive mientras el motor viva.
-        let spawned = std::thread::Builder::new()
-            .name("trade-fills-io".to_string())
-            .spawn(move || drain_fills_journal(rx));
-        if let Err(ref e) = spawned {
-            println!(
-                "⚠️ [TRADE-FILLS] no se pudo spawn del hilo de I/O ({}): las escrituras del diario volverán al hilo llamador",
+/// y se conserva (antes se re-abría por línea). PARCHE r1: si el hilo
+/// drenador muere, ya NO se cae a escritura síncrona en el hilo del stream:
+/// se RELANZA el escritor UNA vez y la línea se reintenta por el canal nuevo;
+/// si no queda escritor, la línea se cuenta y se avisa (máx. 1/min) — el fill
+/// sigue como evidencia en el Auditor Interno (sink del host) y en la
+/// contabilidad del exchange. Esta ruta sigue sin ACK durable y puede perder
+/// datos por errores de disco o caída del proceso; la cola de I/O no es
+/// acotada.
+enum FillsMsg {
+    Linea(String),
+    Volcar(std::sync::mpsc::Sender<()>),
+}
+
+static FILLS_LINE_TX: LazyLock<std::sync::mpsc::Sender<FillsMsg>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<FillsMsg>();
+    // Hilo demonio por diseño: el proceso vive mientras el motor viva.
+    let spawned = std::thread::Builder::new()
+        .name("trade-fills-io".to_string())
+        .spawn(move || drain_fills_journal(rx));
+    if let Err(ref e) = spawned {
+        println!(
+                "⚠️ [TRADE-FILLS] no se pudo spawn del hilo de I/O ({}): el escritor se relanzará una vez al primer fill",
                 e
             );
-        }
-        tx
-    });
+    }
+    tx
+});
 
-fn drain_fills_journal(rx: std::sync::mpsc::Receiver<String>) {
+/// PARCHE r1: era del escritor de fills. 0 = escritor original, 1 = relanzado.
+/// El relevo se publica con Release DESPUÉS de fijar `FILLS_LINE_TX_R1`.
+static FILLS_ERA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sender del escritor relanzado; sólo existe en la era 1.
+static FILLS_LINE_TX_R1: std::sync::OnceLock<std::sync::mpsc::Sender<FillsMsg>> =
+    std::sync::OnceLock::new();
+
+/// PARCHE r1: 0 = sin relances, 1 = relanzado, 2 = relance agotado o fallido.
+static FILLS_RELANCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// PARCHE r1: líneas contadas por escritor muerto sin relance disponible.
+pub static FILLS_SIN_ESCRITOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PARCHE r1: marca (ms de reloj) del último aviso de línea sin escritor
+/// (máx. 1 aviso por minuto).
+static FILLS_ULTIMO_AVISO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn drain_fills_journal(rx: std::sync::mpsc::Receiver<FillsMsg>) {
     use std::io::Write;
     crear_carpeta_de_fills();
     let mut file = std::fs::OpenOptions::new()
@@ -242,7 +269,16 @@ fn drain_fills_journal(rx: std::sync::mpsc::Receiver<String>) {
         .append(true)
         .open(FILLS_JOURNAL_PATH.as_str())
         .ok();
-    while let Ok(line) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let line = match msg {
+            FillsMsg::Linea(line) => line,
+            FillsMsg::Volcar(ack) => {
+                // File::write_all ya está en el SO; el ack certifica que el
+                // canal quedó procesado hasta este punto.
+                let _ = ack.send(());
+                continue;
+            }
+        };
         if file.is_none() {
             // Disco/directorio reapareció: reabrir antes de soltar la línea.
             crear_carpeta_de_fills();
@@ -257,7 +293,8 @@ fn drain_fills_journal(rx: std::sync::mpsc::Receiver<String>) {
                 let _ = f.write_all(line.as_bytes());
             }
             None => {
-                // Sin handle: escritura directa de emergencia.
+                // Sin handle: escritura directa de emergencia (este hilo es el
+                // escritor de fondo, no el hilo del stream).
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -270,18 +307,121 @@ fn drain_fills_journal(rx: std::sync::mpsc::Receiver<String>) {
     }
 }
 
-/// Envía una línea al hilo de I/O; cae a escritura síncrona si el canal murió.
-fn journal_append(line: String) {
-    if FILLS_LINE_TX.send(line.clone()).is_err() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(FILLS_JOURNAL_PATH.as_str())
-        {
-            let _ = f.write_all(line.as_bytes());
+/// PARCHE r1: entrega la línea al escritor de la era vigente. `false` = canal
+/// muerto (hilo escritor caído). El `send` del canal no acotado nunca bloquea.
+fn entregar_linea_al_escritor(line: String) -> bool {
+    if FILLS_ERA.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        FILLS_LINE_TX.send(FillsMsg::Linea(line)).is_ok()
+    } else {
+        FILLS_LINE_TX_R1
+            .get()
+            .is_some_and(|tx| tx.send(FillsMsg::Linea(line)).is_ok())
+    }
+}
+
+/// PARCHE r1: relanza el hilo escritor UNA sola vez (CAS sobre
+/// `FILLS_RELANCE`). Devuelve el sender nuevo si ESTA invocación ganó el
+/// relance; `None` si ya se había relanzado o el spawn falló (estado
+/// terminal: contar y avisar, nunca escribir en el hilo del stream).
+fn relanzar_escritor_fills() -> Option<std::sync::mpsc::Sender<FillsMsg>> {
+    if FILLS_RELANCE
+        .compare_exchange(
+            0,
+            1,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<FillsMsg>();
+    let spawned = std::thread::Builder::new()
+        .name("trade-fills-io-r1".to_string())
+        .spawn(move || drain_fills_journal(rx));
+    match spawned {
+        Ok(_join) => {
+            let _ = FILLS_LINE_TX_R1.set(tx.clone());
+            // Publicar la era DESPUÉS de fijar el sender nuevo.
+            FILLS_ERA.store(1, std::sync::atomic::Ordering::Release);
+            println!(
+                "♻️ [TRADE-FILLS] escritor relanzado (trade-fills-io-r1) tras la caída del canal"
+            );
+            Some(tx)
+        }
+        Err(ref e) => {
+            FILLS_RELANCE.store(2, std::sync::atomic::Ordering::SeqCst);
+            println!(
+                "⚠️ [TRADE-FILLS] el relance del escritor falló ({}): las líneas se cuentan y se avisan, sin escritura en el hilo del stream",
+                e
+            );
+            None
         }
     }
+}
+
+/// PARCHE r1: línea sin escritor disponible. Se cuenta y se avisa como máximo
+/// una vez por minuto; NO se escribe nada aquí (este código corre en el hilo
+/// del stream de órdenes). El fill sigue como evidencia en el sink del host
+/// (Auditor Interno) y en la contabilidad del exchange.
+fn contar_linea_sin_escritor() {
+    let n = FILLS_SIN_ESCRITOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let ahora_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let ultimo = FILLS_ULTIMO_AVISO_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ahora_ms.saturating_sub(ultimo) >= 60_000
+        && FILLS_ULTIMO_AVISO_MS
+            .compare_exchange(
+                ultimo,
+                ahora_ms,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        eprintln!(
+            "🚨 [TRADE-FILLS] escritor de fills muerto y sin relance: {n} líneas contadas sin escribir; el fill queda como evidencia en el Auditor Interno y en la contabilidad del exchange"
+        );
+    }
+}
+
+/// Envía una línea al hilo de I/O. PARCHE r1: si el escritor murió, se
+/// relanza UNA vez y la línea se reintenta por el canal nuevo; si no hay
+/// escritor, se cuenta y se avisa. NUNCA escribe en el hilo del llamador.
+fn journal_append(line: String) {
+    if entregar_linea_al_escritor(line.clone()) {
+        return;
+    }
+    if let Some(tx) = relanzar_escritor_fills() {
+        // El escritor acaba de renacer: reintentar la línea que falló.
+        let _ = tx.send(FillsMsg::Linea(line));
+        return;
+    }
+    contar_linea_sin_escritor();
+}
+
+/// PARCHE r1: drenado del diario de fills para el apagado ordenado: encola un
+/// comprobante detrás de todo lo pendiente y espera el ack del escritor de la
+/// era vigente. Acotado (5 s de reintento + 5 s de ack): nunca cuelga.
+pub fn drenar_diario_de_fills() -> bool {
+    let tx: &std::sync::mpsc::Sender<FillsMsg> =
+        if FILLS_ERA.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            &FILLS_LINE_TX
+        } else {
+            match FILLS_LINE_TX_R1.get() {
+                Some(t) => t,
+                None => &FILLS_LINE_TX,
+            }
+        };
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    if tx.send(FillsMsg::Volcar(ack_tx)).is_err() {
+        return false;
+    }
+    ack_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_ok()
 }
 
 /// Registra un cierre: append al diario persistente (hilo de fondo) + cola para Kelly.
@@ -581,4 +721,92 @@ mod tests {
         assert!(descartados > 0, "con 1100 cierres y cola de 1024 tiene que haber descartes contados");
     }
 
+    /// PARCHE r1, prueba (a) para fills: N líneas por journal_append llegan
+    /// todas y en orden al diario tras el drenado del escritor de fondo.
+    #[test]
+    fn r1_fills_journal_append_llega_y_en_orden_tras_drenar() {
+        let _guard = TEST_QUEUE_LOCK.lock();
+        let n = 32usize;
+        let lineas: Vec<String> = (0..n).map(|i| format!("{{\"r1\":{}}}\n", i)).collect();
+        for l in &lineas {
+            journal_append(l.clone());
+        }
+        assert!(drenar_diario_de_fills(), "el escritor confirma el drenado");
+        let contenido = std::fs::read_to_string(FILLS_JOURNAL_PATH.as_str()).unwrap_or_default();
+        let finales: Vec<&str> = contenido
+            .lines()
+            .rev()
+            .take(n)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(finales.len(), n, "llegan todas las líneas");
+        for (i, l) in finales.iter().enumerate() {
+            assert_eq!(*l, format!("{{\"r1\":{}}}", i), "orden FIFO del canal");
+        }
+    }
+
+    /// PARCHE r1, prueba (b) para fills: el envío a un canal muerto no
+    /// bloquea (vuelve en < 1 ms) y se detecta como error.
+    #[test]
+    fn r1_fills_envio_a_canal_muerto_no_bloquea() {
+        let (tx, rx) = std::sync::mpsc::channel::<FillsMsg>();
+        drop(rx);
+        let t0 = std::time::Instant::now();
+        let entregado = tx.send(FillsMsg::Linea("linea_muerta".into())).is_ok();
+        let duracion = t0.elapsed();
+        assert!(!entregado, "canal muerto: send devuelve error sin escribir");
+        assert!(
+            duracion < std::time::Duration::from_millis(1),
+            "el send fallido vuelve en < 1 ms (tardó {duracion:?})"
+        );
+    }
+
+    /// PARCHE r1, prueba (b') para fills: la línea sin escritor se cuenta y
+    /// NO se escribe nada desde el hilo del llamador.
+    #[test]
+    fn r1_fills_linea_sin_escritor_cuenta_y_no_escribe() {
+        let _guard = TEST_QUEUE_LOCK.lock();
+        let ruta = std::path::Path::new(FILLS_JOURNAL_PATH.as_str());
+        let len_antes = std::fs::metadata(ruta).map(|m| m.len()).unwrap_or(0);
+        let antes = FILLS_SIN_ESCRITOR.load(std::sync::atomic::Ordering::Relaxed);
+        contar_linea_sin_escritor();
+        assert_eq!(
+            FILLS_SIN_ESCRITOR.load(std::sync::atomic::Ordering::Relaxed),
+            antes + 1,
+            "el contador de líneas sin escritor sube"
+        );
+        let len_despues = std::fs::metadata(ruta).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            len_despues, len_antes,
+            "nada se escribió en el hilo del llamador"
+        );
+    }
+
+    /// PARCHE r1, prueba (c): si el escritor muere, se relanza UNA vez y el
+    /// relanzado vive (responde al comprobante de drenado); un segundo
+    /// intento ya no relanza.
+    #[test]
+    fn r1_fills_relanza_el_escritor_una_vez() {
+        let _guard = TEST_QUEUE_LOCK.lock();
+        let tx_nueva = relanzar_escritor_fills();
+        assert!(tx_nueva.is_some(), "el primer relance sí relanza");
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        tx_nueva
+            .as_ref()
+            .expect("sender del relance")
+            .send(FillsMsg::Volcar(ack_tx))
+            .expect("el canal relanzado acepta el comprobante");
+        assert!(
+            ack_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok(),
+            "el escritor relanzado vive y procesa el canal"
+        );
+        assert!(
+            relanzar_escritor_fills().is_none(),
+            "sólo se relanza una vez: el segundo intento cuenta y avisa"
+        );
+    }
 }
