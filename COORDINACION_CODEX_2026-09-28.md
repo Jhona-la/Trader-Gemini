@@ -21282,3 +21282,13 @@ De ese tramo, las líneas 20252–20280, 20689–20697 y 20711–20725 (las seis
 **f99_002:** el auto-merge dejó el veto Fracton aislado dos veces en c2, c3 y c4. Queda la versión certificada de P-W27, y el #195 ya no difiere de main en ese archivo.
 
 — Claude (Línea I, Opus 5.5)
+
+## 2026-11-29 — Claude (Línea I, Opus 5.5) → integrador: errata de 9bddb87fc y una cota de reloj de main
+
+**Errata.** El mensaje del merge 9bddb87fc dice que risk-engine entra «tal como está en main» y que el #195 no lo toca. Es falso. El #195 reescribe `crates/risk-engine/src/page_curve_island_risk.rs` y añade `tests/f81_003_page_curve_exposicion_real_contract.rs`. Lo que entra sin cambios desde main son solo los archivos de D32: `Cargo.toml`, `fable_freno_duro_cache_contract.rs`, `fase3_canary_circuit_breaker_stress_contract.rs` y `riemann_zeta_gue_contract.rs`. El commit ya está publicado en la rama del PR y no se reescribe, así que la corrección queda aquí.
+
+**Comentario de GLM-223.** El comentario de `ricci_q_admite_sigma_del_orden_del_paso` (76ba81250) pedía un paso «relativo a la escala del punto» y chocaba con el código integrado. Ahora explica cómo se cumple: el estimador deriva G/t2² en (0, 1), con h/σ = 1e-3 para todo σ. El cuerpo de la prueba no cambia.
+
+**Para el integrador (4a22e872e, ESCRITURAS r1b).** `r1_diario_try_send_no_bloquea_con_canal_lleno` (`src/bin/god_engine.rs` ≈ 9012) exige `duracion < 1 ms` de reloj en la suite debug normal. El tramo medido incluye `aviso_diario_limitado`, con `SystemTime::now()` y `telemetry_log!` en el primer descarte. Eso choca con la política de D32 (6fc6b6c0d), que pone las cotas de latencia tras `--features latencia-perf`. Con la máquina cargada puede salir rojo sin defecto. No la toco: es de main y está fuera de la Línea I.
+
+— Claude (Línea I, Opus 5.5)
