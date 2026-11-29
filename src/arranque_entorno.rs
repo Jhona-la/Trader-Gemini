@@ -92,13 +92,25 @@ pub struct ReglaBlanca {
 }
 
 const fn rb(nombre: &'static str) -> ReglaBlanca {
-    ReglaBlanca { nombre, obligatoria: false, secreta: false }
+    ReglaBlanca {
+        nombre,
+        obligatoria: false,
+        secreta: false,
+    }
 }
 const fn rb_sec(nombre: &'static str) -> ReglaBlanca {
-    ReglaBlanca { nombre, obligatoria: false, secreta: true }
+    ReglaBlanca {
+        nombre,
+        obligatoria: false,
+        secreta: true,
+    }
 }
 const fn rb_obl(nombre: &'static str) -> ReglaBlanca {
-    ReglaBlanca { nombre, obligatoria: true, secreta: false }
+    ReglaBlanca {
+        nombre,
+        obligatoria: true,
+        secreta: false,
+    }
 }
 
 /// Comprobadas por el contrato en TODO perfil (obligatorias salvo indicacion).
@@ -184,7 +196,11 @@ pub fn lista_blanca(perfil: Perfil) -> Vec<ReglaBlanca> {
             let regla = if testnet {
                 rb_sec(nombre)
             } else {
-                ReglaBlanca { nombre, obligatoria: true, secreta: true }
+                ReglaBlanca {
+                    nombre,
+                    obligatoria: true,
+                    secreta: true,
+                }
             };
             v.push(regla);
         }
@@ -395,7 +411,12 @@ pub struct Rechazo {
 
 impl Rechazo {
     fn de(campo: &'static str, motivo: Motivo, perfil: Option<Perfil>) -> Self {
-        Self { campo, motivo, perfil, forma: None }
+        Self {
+            campo,
+            motivo,
+            perfil,
+            forma: None,
+        }
     }
 
     fn con_forma(mut self, forma: FormaInvalida) -> Self {
@@ -827,7 +848,12 @@ fn leer_llaves(
     }
     let leidas: Vec<(Option<String>, Option<String>)> = parejas
         .iter()
-        .map(|(k, s)| (valor_efectivo(inst, perfil, k), valor_efectivo(inst, perfil, s)))
+        .map(|(k, s)| {
+            (
+                valor_efectivo(inst, perfil, k),
+                valor_efectivo(inst, perfil, s),
+            )
+        })
         .collect();
     // Mitades: (indice de pareja, true si la mitad presente es la llave, nombre del
     // faltante). Una pareja a medias es CONFLICTO con el nombre que falta (convencion
@@ -857,18 +883,32 @@ fn leer_llaves(
         if let (Some(&(i_llave, _, _)), Some(_)) = (llave, secreto) {
             // `UnaSola` conserva el campo historico (la primera pareja); `AlMenosUna`
             // nombra la llave presente de la pareja cruzada.
-            let campo = if modo == ModoParejas::UnaSola { parejas[0].0 } else { parejas[i_llave].0 };
+            let campo = if modo == ModoParejas::UnaSola {
+                parejas[0].0
+            } else {
+                parejas[i_llave].0
+            };
             return Err(Rechazo::de(campo, Motivo::ParejaCruzada, Some(perfil)));
         }
     }
     if let Some(&(_, _, faltante)) = mitades.first() {
-        return Err(Rechazo::de(faltante, Motivo::ParejaIncompleta, Some(perfil)));
+        return Err(Rechazo::de(
+            faltante,
+            Motivo::ParejaIncompleta,
+            Some(perfil),
+        ));
     }
     let elegida = match completas.as_slice() {
         [] => return Err(Rechazo::de(parejas[0].0, Motivo::Ausente, Some(perfil))),
         [i] => *i,
         [primera, ..] if modo == ModoParejas::AlMenosUna => *primera,
-        _ => return Err(Rechazo::de(parejas[0].0, Motivo::AmbasParejas, Some(perfil))),
+        _ => {
+            return Err(Rechazo::de(
+                parejas[0].0,
+                Motivo::AmbasParejas,
+                Some(perfil),
+            ))
+        }
     };
     let (k, s) = &leidas[elegida];
     Ok(Credenciales {
@@ -930,10 +970,16 @@ impl Evaluacion {
     /// Valores del `.env` que hay que publicar al proceso tras sellar: solo nombres de la
     /// lista blanca del perfil (el llamador filtra los que el proceso ya trae).
     pub fn exportaciones(&self) -> Vec<(String, String)> {
-        let Ok(ctx) = &self.resultado else { return Vec::new() };
+        let Ok(ctx) = &self.resultado else {
+            return Vec::new();
+        };
         lista_blanca(ctx.perfil())
             .into_iter()
-            .filter_map(|r| self.mapa.get(r.nombre).map(|v| (r.nombre.to_string(), literal_de_flag(r.nombre, v))))
+            .filter_map(|r| {
+                self.mapa
+                    .get(r.nombre)
+                    .map(|v| (r.nombre.to_string(), literal_de_flag(r.nombre, v)))
+            })
             .collect()
     }
 
@@ -985,16 +1031,24 @@ pub fn evaluar(inst: &Instantanea<'_>) -> Evaluacion {
         }
         match p {
             Perfil::DemoTestnet => {
-                if let Err(r) =
-                    leer_llaves(p, inst, &PAREJAS_TESTNET, &PAREJAS_PRODUCCION, ModoParejas::AlMenosUna)
-                {
+                if let Err(r) = leer_llaves(
+                    p,
+                    inst,
+                    &PAREJAS_TESTNET,
+                    &PAREJAS_PRODUCCION,
+                    ModoParejas::AlMenosUna,
+                ) {
                     rechazos.push(r);
                 }
             }
             Perfil::MainnetLive => {
-                if let Err(r) =
-                    leer_llaves(p, inst, &PAREJAS_PRODUCCION, &PAREJAS_TESTNET, ModoParejas::UnaSola)
-                {
+                if let Err(r) = leer_llaves(
+                    p,
+                    inst,
+                    &PAREJAS_PRODUCCION,
+                    &PAREJAS_TESTNET,
+                    ModoParejas::UnaSola,
+                ) {
                     rechazos.push(r);
                 }
             }
@@ -1009,12 +1063,22 @@ pub fn evaluar(inst: &Instantanea<'_>) -> Evaluacion {
     let resultado = match perfil {
         Some(p) if rechazos.is_empty() => {
             let credenciales = match p {
-                Perfil::DemoTestnet => {
-                    leer_llaves(p, inst, &PAREJAS_TESTNET, &PAREJAS_PRODUCCION, ModoParejas::AlMenosUna).ok()
-                }
-                Perfil::MainnetLive => {
-                    leer_llaves(p, inst, &PAREJAS_PRODUCCION, &PAREJAS_TESTNET, ModoParejas::UnaSola).ok()
-                }
+                Perfil::DemoTestnet => leer_llaves(
+                    p,
+                    inst,
+                    &PAREJAS_TESTNET,
+                    &PAREJAS_PRODUCCION,
+                    ModoParejas::AlMenosUna,
+                )
+                .ok(),
+                Perfil::MainnetLive => leer_llaves(
+                    p,
+                    inst,
+                    &PAREJAS_PRODUCCION,
+                    &PAREJAS_TESTNET,
+                    ModoParejas::UnaSola,
+                )
+                .ok(),
                 Perfil::PaperTestnet | Perfil::PaperMainnet => None,
             };
             Ok(ContextoSellado {
@@ -1026,9 +1090,8 @@ pub fn evaluar(inst: &Instantanea<'_>) -> Evaluacion {
         // El resultado es el primer rechazo; `rechazos` conserva TODOS para la tabla
         // (un `remove(0)` aqui perderia el primer conflicto de `construir_filas`).
         Some(_) => Err(rechazos[0].clone()),
-        None => Err(err_perfil.unwrap_or_else(|| {
-            Rechazo::de("execution-profile", Motivo::Desconocido, None)
-        })),
+        None => Err(err_perfil
+            .unwrap_or_else(|| Rechazo::de("execution-profile", Motivo::Desconocido, None))),
     };
     let filas = construir_filas(inst, perfil, &rechazos);
     let ignoradas = filas
@@ -1036,7 +1099,12 @@ pub fn evaluar(inst: &Instantanea<'_>) -> Evaluacion {
         .filter(|f| f.estado == ESTADO_IGNORADA)
         .map(|f| f.nombre.clone())
         .collect();
-    Evaluacion { filas, ignoradas, mapa: Default::default(), resultado }
+    Evaluacion {
+        filas,
+        ignoradas,
+        mapa: Default::default(),
+        resultado,
+    }
 }
 
 /// Filas de la tabla: lista blanca del perfil + vigilados + TODO nombre del `.env`.
@@ -1101,7 +1169,12 @@ fn construir_filas(
             } else {
                 estado_blanco(perfil, &nombre, origen_crudo)
             };
-            FilaVerificacion { nombre, origen: origen_crudo, estado, secreta }
+            FilaVerificacion {
+                nombre,
+                origen: origen_crudo,
+                estado,
+                secreta,
+            }
         })
         .collect()
 }
@@ -1123,10 +1196,16 @@ fn estado_invalida(forma: Option<FormaInvalida>) -> &'static str {
 fn estado_blanco(perfil: Option<Perfil>, nombre: &str, origen: Origen) -> &'static str {
     let Some(p) = perfil else { return "OK" };
     if !en_blanca(p, nombre) {
-        return if origen == Origen::Proceso { "OK" } else { ESTADO_IGNORADA };
+        return if origen == Origen::Proceso {
+            "OK"
+        } else {
+            ESTADO_IGNORADA
+        };
     }
     if origen == Origen::Ausente {
-        let obligatoria = lista_blanca(p).iter().any(|r| r.nombre == nombre && r.obligatoria);
+        let obligatoria = lista_blanca(p)
+            .iter()
+            .any(|r| r.nombre == nombre && r.obligatoria);
         return if obligatoria { "FALTA" } else { "OK" };
     }
     "OK"
@@ -1207,7 +1286,9 @@ pub const ARG_VERIFICAR: &str = "--verificar-entorno";
 /// (`0` si arrancaria, `CODIGO_RECHAZO` si no). `None` si el argumento no esta.
 pub fn verificacion_previa(args: &[String]) -> Option<i32> {
     let pos = args.iter().position(|a| {
-        a == ARG_VERIFICAR || a.strip_prefix(ARG_VERIFICAR).is_some_and(|r| r.starts_with('='))
+        a == ARG_VERIFICAR
+            || a.strip_prefix(ARG_VERIFICAR)
+                .is_some_and(|r| r.starts_with('='))
     })?;
     let perfil_str = if let Some((_, v)) = args[pos].split_once('=') {
         v.to_string()
@@ -1239,11 +1320,20 @@ mod tests_entorno_v2 {
         archivo: &'a dyn Fn(&str) -> Option<String>,
         nombres: &'a dyn Fn() -> Vec<String>,
     ) -> Instantanea<'a> {
-        Instantanea { args, proceso, archivo, nombres_archivo: nombres, marcadores: Marcadores::default() }
+        Instantanea {
+            args,
+            proceso,
+            archivo,
+            nombres_archivo: nombres,
+            marcadores: Marcadores::default(),
+        }
     }
 
     fn mapa(pares: &[(&str, &str)]) -> HashMap<String, String> {
-        pares.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pares
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     fn args_demo() -> Vec<String> {
@@ -1272,18 +1362,27 @@ mod tests_entorno_v2 {
         ev.mapa = m.clone();
         assert!(ev.resultado.is_ok(), "{:?}", ev.resultado);
         for n in ["BINANCE_WS_IPS", "BINANCE_API_KEY", "BINANCE_SECRET_KEY"] {
-            assert!(ev.ignoradas.iter().any(|x| x == n), "falta {n} en ignoradas");
+            assert!(
+                ev.ignoradas.iter().any(|x| x == n),
+                "falta {n} en ignoradas"
+            );
         }
         let exp = ev.exportaciones();
         assert!(exp.iter().any(|(k, _)| k == "TESTNET_API_KEY"));
-        assert!(!exp.iter().any(|(k, _)| k == "BINANCE_API_KEY" || k == "BINANCE_WS_IPS"));
+        assert!(!exp
+            .iter()
+            .any(|(k, _)| k == "BINANCE_API_KEY" || k == "BINANCE_WS_IPS"));
     }
 
     /// (b) BINANCE_WS_IPS en el PROCESO: rechazo fail-closed.
     #[test]
     fn ws_ips_en_proceso_rechaza() {
         let args = args_demo();
-        let m = mapa(&[("USE_TESTNET", "true"), ("TESTNET_API_KEY", "k"), ("TESTNET_SECRET_KEY", "s")]);
+        let m = mapa(&[
+            ("USE_TESTNET", "true"),
+            ("TESTNET_API_KEY", "k"),
+            ("TESTNET_SECRET_KEY", "s"),
+        ]);
         let nombres: Vec<String> = m.keys().cloned().collect();
         let proceso = |k: &str| (k == "BINANCE_WS_IPS").then(|| "1.2.3.4".to_string());
         let archivo = |k: &str| m.get(k).cloned();
@@ -1291,7 +1390,10 @@ mod tests_entorno_v2 {
         let inst = instantanea(&args, &proceso, &archivo, &noms);
         let ev = evaluar(&inst);
         assert!(ev.resultado.is_err());
-        assert!(ev.filas.iter().any(|f| f.nombre == "BINANCE_WS_IPS" && f.estado == "CONFLICTO"));
+        assert!(ev
+            .filas
+            .iter()
+            .any(|f| f.nombre == "BINANCE_WS_IPS" && f.estado == "CONFLICTO"));
     }
 
     /// (c) Falta la llave demo: FALTA en tabla y resultado Err.
@@ -1307,7 +1409,10 @@ mod tests_entorno_v2 {
         let ev = evaluar(&inst);
         assert!(ev.resultado.is_err());
         // Pareja a medias: CONFLICTO con el nombre de la mitad ausente (convencion).
-        assert!(ev.filas.iter().any(|f| f.nombre == "TESTNET_SECRET_KEY" && f.estado == "CONFLICTO"));
+        assert!(ev
+            .filas
+            .iter()
+            .any(|f| f.nombre == "TESTNET_SECRET_KEY" && f.estado == "CONFLICTO"));
     }
 
     /// (d) `Debug`/`Display` del Secreto no contiene el valor.
@@ -1344,7 +1449,11 @@ mod tests_entorno_v2 {
     #[test]
     fn use_testnet_contradice_perfil() {
         let args = args_demo();
-        let m = mapa(&[("USE_TESTNET", "false"), ("TESTNET_API_KEY", "k"), ("TESTNET_SECRET_KEY", "s")]);
+        let m = mapa(&[
+            ("USE_TESTNET", "false"),
+            ("TESTNET_API_KEY", "k"),
+            ("TESTNET_SECRET_KEY", "s"),
+        ]);
         let nombres: Vec<String> = m.keys().cloned().collect();
         let proceso = |_: &str| None;
         let archivo = |k: &str| m.get(k).cloned();
@@ -1352,7 +1461,10 @@ mod tests_entorno_v2 {
         let inst = instantanea(&args, &proceso, &archivo, &noms);
         let ev = evaluar(&inst);
         assert!(ev.resultado.is_err());
-        assert!(ev.filas.iter().any(|f| f.nombre == "USE_TESTNET" && f.estado == "CONFLICTO"));
+        assert!(ev
+            .filas
+            .iter()
+            .any(|f| f.nombre == "USE_TESTNET" && f.estado == "CONFLICTO"));
     }
 
     /// Los 19 nombres reales del `.env` del operador en demo-testnet: ARRANCA.
@@ -1412,7 +1524,11 @@ mod tests_entorno_v2 {
         let mut ev = evaluar(&inst);
         assert!(ev.resultado.is_ok(), "{:?}", ev.resultado.as_ref().err());
         // Las 6 llaves testnet son opcionales una a una: ninguna sale FALTA.
-        assert!(!ev.filas.iter().any(|f| f.estado == "FALTA"), "{:?}", ev.filas);
+        assert!(
+            !ev.filas.iter().any(|f| f.estado == "FALTA"),
+            "{:?}",
+            ev.filas
+        );
         // Las dos parejas completas conviven; gana BINANCE_TESTNET_* (orden api_client).
         let nombre_llave = ev
             .resultado
@@ -1421,15 +1537,29 @@ mod tests_entorno_v2 {
             .and_then(|c| c.credenciales())
             .map(|c| c.nombre_llave);
         assert_eq!(nombre_llave, Some("BINANCE_TESTNET_API_KEY"));
-        for n in ["BINANCE_WS_IPS", "BINANCE_API_KEY", "BINANCE_SECRET_KEY", "TELEGRAM_ENABLED",
-                  "LOG_LEVEL", "DATA_PATH", "WandB_Key", "TG_SHADOW_MODE", "TRADER_GEMINI_ENV"] {
-            assert!(ev.ignoradas.iter().any(|x| x == n), "falta {n} en ignoradas");
+        for n in [
+            "BINANCE_WS_IPS",
+            "BINANCE_API_KEY",
+            "BINANCE_SECRET_KEY",
+            "TELEGRAM_ENABLED",
+            "LOG_LEVEL",
+            "DATA_PATH",
+            "WandB_Key",
+            "TG_SHADOW_MODE",
+            "TRADER_GEMINI_ENV",
+        ] {
+            assert!(
+                ev.ignoradas.iter().any(|x| x == n),
+                "falta {n} en ignoradas"
+            );
         }
         ev.mapa = m.clone();
         let exp = ev.exportaciones();
         assert!(exp.iter().any(|(k, _)| k == "BINANCE_TESTNET_API_KEY"));
         assert!(exp.iter().any(|(k, _)| k == "BINANCE_DEMO_API_KEY"));
-        assert!(!exp.iter().any(|(k, _)| k == "BINANCE_WS_IPS" || k == "BINANCE_API_KEY"));
+        assert!(!exp
+            .iter()
+            .any(|(k, _)| k == "BINANCE_WS_IPS" || k == "BINANCE_API_KEY"));
     }
 
     /// Sin ninguna pareja completa: FALTA (exit 2 via `CODIGO_RECHAZO`) y la tabla
@@ -1496,7 +1626,10 @@ mod tests_entorno_v2 {
             .map(|f| f.nombre.as_str())
             .collect();
         assert!(conflictos.contains(&"BINANCE_WS_IPS"), "{conflictos:?}");
-        assert!(conflictos.contains(&"BINANCE_DEMO_SECRET_KEY"), "{conflictos:?}");
+        assert!(
+            conflictos.contains(&"BINANCE_DEMO_SECRET_KEY"),
+            "{conflictos:?}"
+        );
     }
 
     // ------------------------------------------------------------ D138 (C2-C5) ----
@@ -1513,7 +1646,17 @@ mod tests_entorno_v2 {
     /// nunca del `.env` real): todas se aceptan y el perfil arranca.
     #[test]
     fn d138_flags_booleanos_tolerados() {
-        for valor in ["TRUE", " true ", "\"true\"", "1", "true # demo", "Off", "yes", "0", " on "] {
+        for valor in [
+            "TRUE",
+            " true ",
+            "\"true\"",
+            "1",
+            "true # demo",
+            "Off",
+            "yes",
+            "0",
+            " on ",
+        ] {
             let args = args_demo();
             let (m, nombres) = instantanea_demo(&[
                 ("USE_TESTNET", "true"),
@@ -1526,12 +1669,17 @@ mod tests_entorno_v2 {
             let noms = || nombres.clone();
             let inst = instantanea(&args, &proceso, &archivo, &noms);
             let ev = evaluar(&inst);
-            assert!(ev.resultado.is_ok(), "{valor:?}: {:?}", ev.resultado.as_ref().err());
-            assert!(ev
-                .filas
-                .iter()
-                .any(|f| f.nombre == "BINANCE_USE_DEMO" && f.estado == "OK"),
-                "{valor:?}");
+            assert!(
+                ev.resultado.is_ok(),
+                "{valor:?}: {:?}",
+                ev.resultado.as_ref().err()
+            );
+            assert!(
+                ev.filas
+                    .iter()
+                    .any(|f| f.nombre == "BINANCE_USE_DEMO" && f.estado == "OK"),
+                "{valor:?}"
+            );
         }
     }
 
@@ -1558,12 +1706,16 @@ mod tests_entorno_v2 {
             let ev = evaluar(&inst);
             assert!(ev.resultado.is_err(), "{valor:?} debia rechazar");
             assert_eq!(CODIGO_RECHAZO, 2);
-            assert!(ev
-                .filas
-                .iter()
-                .any(|f| f.nombre == "BINANCE_USE_DEMO" && f.estado == forma),
+            assert!(
+                ev.filas
+                    .iter()
+                    .any(|f| f.nombre == "BINANCE_USE_DEMO" && f.estado == forma),
                 "{valor:?} -> {forma}: {:?}",
-                ev.filas.iter().map(|f| (f.nombre.as_str(), f.estado)).collect::<Vec<_>>());
+                ev.filas
+                    .iter()
+                    .map(|f| (f.nombre.as_str(), f.estado))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1571,7 +1723,15 @@ mod tests_entorno_v2 {
     /// parses bien pero contradicen el perfil (CONFLICTO, no INVALIDA).
     #[test]
     fn d138_use_testnet_tolerante() {
-        for valor in ["TRUE", " true ", "\"true\"", "1", "true # demo", "yes", " on "] {
+        for valor in [
+            "TRUE",
+            " true ",
+            "\"true\"",
+            "1",
+            "true # demo",
+            "yes",
+            " on ",
+        ] {
             let args = args_demo();
             let (m, nombres) = instantanea_demo(&[
                 ("USE_TESTNET", valor),
@@ -1583,7 +1743,11 @@ mod tests_entorno_v2 {
             let noms = || nombres.clone();
             let inst = instantanea(&args, &proceso, &archivo, &noms);
             let ev = evaluar(&inst);
-            assert!(ev.resultado.is_ok(), "{valor:?}: {:?}", ev.resultado.as_ref().err());
+            assert!(
+                ev.resultado.is_ok(),
+                "{valor:?}: {:?}",
+                ev.resultado.as_ref().err()
+            );
         }
         for valor in ["0", "Off", "no"] {
             let args = args_demo();
@@ -1597,11 +1761,12 @@ mod tests_entorno_v2 {
             let noms = || nombres.clone();
             let inst = instantanea(&args, &proceso, &archivo, &noms);
             let ev = evaluar(&inst);
-            assert!(ev
-                .filas
-                .iter()
-                .any(|f| f.nombre == "USE_TESTNET" && f.estado == "CONFLICTO"),
-                "{valor:?}");
+            assert!(
+                ev.filas
+                    .iter()
+                    .any(|f| f.nombre == "USE_TESTNET" && f.estado == "CONFLICTO"),
+                "{valor:?}"
+            );
         }
     }
 
@@ -1620,7 +1785,10 @@ mod tests_entorno_v2 {
         let noms = || nombres.clone();
         let inst = instantanea(&args, &proceso, &archivo, &noms);
         let ev = evaluar(&inst);
-        assert!(ev.filas.iter().any(|f| f.nombre == "WandB_Key" && f.secreta));
+        assert!(ev
+            .filas
+            .iter()
+            .any(|f| f.nombre == "WandB_Key" && f.secreta));
         assert!(ev.tabla().contains("WandB_Key | .env | IGNORADA | si"));
     }
 
@@ -1655,16 +1823,28 @@ mod tests_entorno_v2 {
                 ("TESTNET_API_KEY", "k"),
                 ("TESTNET_SECRET_KEY", "s"),
             ][..],
-            &[("USE_TESTNET", "true"), ("TESTNET_API_KEY", "zz_centinela_93")][..],
+            &[
+                ("USE_TESTNET", "true"),
+                ("TESTNET_API_KEY", "zz_centinela_93"),
+            ][..],
         ] {
             let (m, nombres) = instantanea_demo(pares);
             let archivo = |k: &str| m.get(k).cloned();
             let noms = || nombres.clone();
             let ev = evaluar(&instantanea(&args, &proceso, &archivo, &noms));
-            let Err(rechazo) = &ev.resultado else { panic!("debia rechazar") };
+            let Err(rechazo) = &ev.resultado else {
+                panic!("debia rechazar")
+            };
             assert!(!ev.tabla().contains("zz_centinela_93"), "{}", ev.tabla());
-            assert!(!rechazo.linea().contains("zz_centinela_93"), "{}", rechazo.linea());
-            assert!(!format!("{rechazo:?}").contains("zz_centinela_93"), "{rechazo:?}");
+            assert!(
+                !rechazo.linea().contains("zz_centinela_93"),
+                "{}",
+                rechazo.linea()
+            );
+            assert!(
+                !format!("{rechazo:?}").contains("zz_centinela_93"),
+                "{rechazo:?}"
+            );
         }
     }
 
@@ -1690,14 +1870,24 @@ mod tests_entorno_v2 {
         let exp = ev.exportaciones();
         for nombre in ["USE_TESTNET", "BINANCE_USE_DEMO", "SHADOW_MODE"] {
             assert_eq!(
-                exp.iter().find(|(k, _)| k == nombre).map(|(_, v)| v.as_str()),
+                exp.iter()
+                    .find(|(k, _)| k == nombre)
+                    .map(|(_, v)| v.as_str()),
                 Some("true"),
                 "{nombre} debe publicarse como \"true\""
             );
         }
         // El literal falso es unico por la misma rama; un nombre que no es flag se publica tal cual.
-        for (nombre, valor) in [("USE_TESTNET", "0"), ("BINANCE_USE_DEMO", "Off"), ("SHADOW_MODE", "no")] {
-            assert_eq!(literal_de_flag(nombre, valor), "false", "{nombre}={valor:?}");
+        for (nombre, valor) in [
+            ("USE_TESTNET", "0"),
+            ("BINANCE_USE_DEMO", "Off"),
+            ("SHADOW_MODE", "no"),
+        ] {
+            assert_eq!(
+                literal_de_flag(nombre, valor),
+                "false",
+                "{nombre}={valor:?}"
+            );
         }
         assert_eq!(literal_de_flag("TGM_DATA_DIR", "1"), "1");
     }

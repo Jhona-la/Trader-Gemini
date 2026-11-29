@@ -1968,9 +1968,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tabla completa sin valores; si no, se evalua proceso + `.env` en memoria contra la
     // lista blanca del perfil y solo lo blanqueado se publica al proceso despues de sellar.
     let args_arranque: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(codigo) =
-        quantum_engine::arranque_entorno::verificacion_previa(&args_arranque)
-    {
+    if let Some(codigo) = quantum_engine::arranque_entorno::verificacion_previa(&args_arranque) {
         std::process::exit(codigo);
     }
     let evaluacion_entorno = quantum_engine::arranque_entorno::evaluar_proceso();
@@ -2009,8 +2007,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // D138: un flag booleano que ya trae el proceso se reescribe con su literal unico (mismo
     // valor de verdad): los lectores del motor solo entienden "true"/"false".
-    for nombre in std::iter::once("USE_TESTNET")
-        .chain(quantum_engine::arranque_entorno::FLAGS_AUXILIARES)
+    for nombre in
+        std::iter::once("USE_TESTNET").chain(quantum_engine::arranque_entorno::FLAGS_AUXILIARES)
     {
         if let Some(v) = std::env::var_os(nombre) {
             if let Ok(b) =

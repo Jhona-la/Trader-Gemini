@@ -143,7 +143,16 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
         assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Invalido), "{invalido:?}");
     }
     // D138: lectura tolerante; las variantes booleanas aceptadas seleccionan igual.
-    for tolerado in ["TRUE", "True", "1", " true", "true ", "yes", "\"true\"", "true # demo"] {
+    for tolerado in [
+        "TRUE",
+        "True",
+        "1",
+        " true",
+        "true ",
+        "yes",
+        "\"true\"",
+        "true # demo",
+    ] {
         let mut e = entorno_demo();
         e.insert("USE_TESTNET".into(), tolerado.into());
         assert!(validar(&DEMO, &e, m).is_ok(), "{tolerado:?}");
@@ -151,7 +160,11 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
     for falso in ["0", "Off", "no"] {
         let mut e = entorno_demo();
         e.insert("USE_TESTNET".into(), falso.into());
-        assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Conflicto), "{falso:?}");
+        assert_eq!(
+            rechazo(validar(&DEMO, &e, m)),
+            ("USE_TESTNET", Motivo::Conflicto),
+            "{falso:?}"
+        );
     }
     let mut e = entorno_demo();
     e.insert("USE_TESTNET".into(), "false".into());
@@ -200,7 +213,10 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
     };
     // ENTORNO v2 r2: demo-testnet exige AL MENOS UNA pareja completa; el nombre del
     // FALTA es la primera pareja en el orden de preferencia de `api_client`.
-    assert_eq!(rechazo(validar(&DEMO, &base(), m)), ("BINANCE_TESTNET_API_KEY", Motivo::Ausente));
+    assert_eq!(
+        rechazo(validar(&DEMO, &base(), m)),
+        ("BINANCE_TESTNET_API_KEY", Motivo::Ausente)
+    );
     assert_eq!(
         rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", CANARIO_LLAVE)]), m)),
         ("TESTNET_SECRET_KEY", Motivo::ParejaIncompleta)
@@ -230,7 +246,10 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         m,
     )
     .expect("dos parejas Testnet completas");
-    assert_eq!(ctx.credenciales().map(|c| c.nombre_llave), Some("BINANCE_TESTNET_API_KEY"));
+    assert_eq!(
+        ctx.credenciales().map(|c| c.nombre_llave),
+        Some("BINANCE_TESTNET_API_KEY")
+    );
     assert_eq!(
         rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", ""), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)]), m)),
         ("TESTNET_API_KEY", Motivo::Vacio)
@@ -315,7 +334,10 @@ fn a4_force_live_armado_y_parada() {
         assert_eq!(rechazo(validar(&live, &em2, ARMADO)), (flag, Motivo::Conflicto), "{flag} en produccion");
         let mut ed = entorno_demo();
         ed.insert(flag.to_string(), "TRUE".to_string());
-        assert!(validar(&DEMO, &ed, Marcadores::default()).is_ok(), "{flag} tolerante en Demo");
+        assert!(
+            validar(&DEMO, &ed, Marcadores::default()).is_ok(),
+            "{flag} tolerante en Demo"
+        );
         let mut ed = entorno_demo();
         ed.insert(flag.to_string(), "quizas".to_string());
         assert_eq!(rechazo(validar(&DEMO, &ed, Marcadores::default())), (flag, Motivo::Invalido));
@@ -478,8 +500,12 @@ fn a8_a10_hedge_la_validacion_precede_a_todo_efecto_del_arranque() {
     let cuerpo = &h[main..];
     // ENTORNO v2: el arranque evalua con `evaluar_proceso` (proceso + `.env` en memoria +
     // lista blanca por perfil) en lugar de `validar_proceso`.
-    let validacion = cuerpo.find("arranque_entorno::evaluar_proceso()").expect("validacion en main");
-    let salida = cuerpo.find("std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO)").expect("codigo 2");
+    let validacion = cuerpo
+        .find("arranque_entorno::evaluar_proceso()")
+        .expect("validacion en main");
+    let salida = cuerpo
+        .find("std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO)")
+        .expect("codigo 2");
     assert!(validacion < salida);
     for efecto in [
         "init_telemetry_logger",
@@ -657,10 +683,19 @@ fn assert_rechazo_de_proceso(argumentos: &[&str], entorno: &[(&str, &str)], line
     let lineas: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
     // ENTORNO v2: la primera linea sigue siendo el rechazo unico; detras va la tabla completa
     // de verificacion (sin valores), que el contrato nuevo exige imprimir entera.
-    assert_eq!(lineas.first().copied(), Some(linea), "primera linea de stderr: {stderr:?}");
-    assert!(lineas.len() > 1, "la tabla de verificacion debe acompañar al rechazo");
+    assert_eq!(
+        lineas.first().copied(),
+        Some(linea),
+        "primera linea de stderr: {stderr:?}"
+    );
     assert!(
-        lineas[1].contains("nombre") && lineas[1].contains("estado") && lineas[1].contains("origen"),
+        lineas.len() > 1,
+        "la tabla de verificacion debe acompañar al rechazo"
+    );
+    assert!(
+        lineas[1].contains("nombre")
+            && lineas[1].contains("estado")
+            && lineas[1].contains("origen"),
         "segunda linea = cabecera de la tabla: {:?}",
         lineas.get(1)
     );
@@ -684,7 +719,11 @@ fn a1_proceso_sin_perfil_sale_con_codigo_2_sin_efectos() {
 fn a2_proceso_use_testnet_ilegible_sale_con_codigo_2() {
     assert_rechazo_de_proceso(
         &DEMO,
-        &[("USE_TESTNET", "verdadero"), ("TESTNET_API_KEY", CANARIO_LLAVE), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)],
+        &[
+            ("USE_TESTNET", "verdadero"),
+            ("TESTNET_API_KEY", CANARIO_LLAVE),
+            ("TESTNET_SECRET_KEY", CANARIO_SECRETO),
+        ],
         "ENTORNO_RECHAZADO campo=USE_TESTNET motivo=INVALIDO perfil=demo-testnet",
     );
 }
