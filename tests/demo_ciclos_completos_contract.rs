@@ -1121,16 +1121,22 @@ fn demo_ciclos_13f_cableado_del_productor_por_inspeccion() {
     let llamada_productor = src.find("let entrada = entrada_ciclos_de_la_demo(").unwrap_or(0);
     let escribe_recibo = src.rfind("quantum_engine::ciclos_completos::escribir_certificado_v2(").unwrap_or(0);
     assert!(escribe_ambito < llamada_productor && llamada_productor < escribe_recibo, "arranque escribe el ambito; el lazo, el recibo");
-    // El productor es fail-closed con lo que el host acredita en r1: importes y saldos sin texto
-    // exacto son N/D (nunca fabricados), sin fuente por-fill y sin cobertura de fills.
+    // DINERO-EXACTO r1 (Anexo F): el dinero ya viaja como TEXTO decimal exacto desde el
+    // venue: la caja sale de la fuente exacta de income, los fills de la fuente por fill con
+    // identidad y los saldos de borde de /fapi/v2/account con su texto. Fail-closed: un
+    // importe sin texto viaja con su causa N/D (nunca fabricado) y la cobertura de fills
+    // sigue SIN acreditarse en r1 (fuente WS sola: `CoberturaFillsIncompleta`).
     for ancla in [
-        "Err(execution_engine::importe_venue::CausaImporteNd::NumeroJsonSinTexto)",
-        "fills: Vec::new()",
+        "execution_engine::fuente_caja::ventana(desde, hasta)",
+        "execution_engine::fuente_fills::ventana(desde, hasta)",
+        "fills,",
         "cobertura_fills_completa: false",
-        "saldo_t0: None",
-        "saldo_t1: None",
+        "saldo_t0,",
+        "saldo_t1,",
+        "executor.fetch_saldo_venue().await",
+        "let saldo_t0_brk = saldo_t0_del_arranque;",
     ] {
-        assert!(src.contains(ancla), "honestidad del productor r1: {ancla}");
+        assert!(src.contains(ancla), "productor r1 (dinero exacto): {ancla}");
     }
     // La lectura canonica del ambito y las constantes viven en el modulo del certificado.
     let src_ciclos = include_str!("../src/ciclos_completos.rs").replace("\r\n", "\n");

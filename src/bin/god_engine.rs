@@ -1878,56 +1878,58 @@ fn foto_de_position_risk(
     Some(fotos)
 }
 
-/// D110 (parche r1): `EntradaCiclos` de la Demo en Testnet al cerrar la ventana. Es fail-closed
-/// con lo que el host acredita HOY:
-/// - CAJA: las filas de income de la ventana. El importe llega como `f64` (el texto exacto del
-///   venue se pierde en `order_types::string_or_f64`): CICLOS-3 C6 manda `NumeroJsonSinTexto`
-///   (N/D), nunca un decimal fabricado desde el `f64`. El recibo cuenta las filas y publica las
-///   causas; el texto exacto por fila es el paso siguiente.
-/// - FILLS: sin fuente por-fill con identidad (el registry agrega por orden y el `AccountSink`
-///   no ve ORDER_TRADE_UPDATE). Sin fills acreditados las filas quedan como diagnostico
-///   (`CajaSinFill`); la fuente por-fill es el paso siguiente.
-/// - SALDOS: `walletBalance` tambien llega como `f64` (LecturaCuenta): sin texto exacto no hay
-///   saldo de borde y la cuadratura queda N/D (fail-closed, nunca una cuadratura inventada).
+/// D110 (parche r1) + DINERO-EXACTO r1 (Anexo F): `EntradaCiclos` de la Demo en
+/// Testnet al cerrar la ventana, con el dinero del venue como TEXTO DECIMAL EXACTO:
+/// - CAJA: filas exactas de `fuente_caja` (registradas por `fetch_income_page` desde el
+///   body crudo de /fapi/v1/income). El importe viaja como `DecimalExacto` con su causa
+///   N/D si el venue mando un numero JSON sin texto (CICLOS-3 C6), nunca un f64.
+/// - FILLS: fuente por fill con identidad (simbolo, orderId, tradeId) e importes exactos
+///   (`fuente_fills`: `on_order_trade_update` solo ENCOLA, r1b D1; registra un hilo de fondo
+///   y `ventana` drena antes de leer). Canal WS:
+///   `cobertura_fills_completa` sigue false en r1 (la reconciliacion REST de fills que
+///   acredita continuidad/paginacion es el paso siguiente), asi que sin esa acreditacion
+///   el recibo sigue N/D: fail-closed, nunca cobertura inventada.
+/// - SALDOS: `walletBalance` de borde con su texto exacto (`fetch_saldo_venue` sobre
+///   /fapi/v2/account): T0 se captura al fijar la ventana (junto a la foto T0) y T1 aqui.
 ///
 /// El estado ND se escribe igual como diagnostico y la puerta sigue cerrada; VALIDO solo con
 /// cuadratura exacta.
 async fn entrada_ciclos_de_la_demo(
     esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
     foto_t0: Option<&std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>>,
-    filas_income: &[execution_engine::order_types::IncomeEntry],
+    saldo_t0: Option<quantum_engine::ciclos_completos::SaldoVenue>,
     window_start: u64,
     executor: &execution_engine::executor::OrderExecutor,
 ) -> quantum_engine::ciclos_completos::EntradaCiclos {
     let desde = esperado.ventana_desde_ms;
     let hasta = esperado.ventana_hasta_ms;
     let mut caja: Vec<quantum_engine::ciclos_completos::CajaVenue> = Vec::new();
-    for e in filas_income.iter().filter(|e| e.time >= desde && e.time < hasta) {
-        let tipo = match e.income_type.as_str() {
+    for f in execution_engine::fuente_caja::ventana(desde, hasta) {
+        let tipo = match f.income_type.as_str() {
             "REALIZED_PNL" => quantum_engine::ciclos_completos::TipoCaja::RealizedPnl,
             "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
             "FUNDING_FEE" => quantum_engine::ciclos_completos::TipoCaja::Funding,
             "INSURANCE_CLEAR" => quantum_engine::ciclos_completos::TipoCaja::CargoForzoso,
             t if risk_engine::drawdown::es_flujo_externo(t) => quantum_engine::ciclos_completos::TipoCaja::Externo,
-            // Tipo sin mapeo en r1: la fila no entra en la caja. Con los saldos de borde en N/D
-            // el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el inventario
-            // completo de tipos del venue queda para el paso siguiente.
+            // Tipo sin mapeo en r1: la fila no entra en la caja. Sin cobertura de fills
+            // acreditada el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el
+            // inventario completo de tipos del venue queda para el paso siguiente.
             _ => continue,
         };
         let libro = quantum_engine::ciclos_completos::Libro {
             entorno: esperado.ambito.entorno.clone(),
             venue: esperado.ambito.venue.clone(),
             cuenta: esperado.ambito.cuenta.clone(),
-            simbolo: e.symbol.clone(),
+            simbolo: f.symbol.clone(),
         };
         caja.push(quantum_engine::ciclos_completos::CajaVenue {
             libro,
             tipo,
-            tran_id: e.tran_id,
-            trade_id: e.trade_id.trim().parse().ok().filter(|t| *t != 0),
-            tiempo_ms: e.time,
-            asset: e.asset.clone(),
-            importe: Err(execution_engine::importe_venue::CausaImporteNd::NumeroJsonSinTexto),
+            tran_id: f.tran_id,
+            trade_id: f.trade_id.trim().parse().ok().filter(|t| *t != 0),
+            tiempo_ms: f.time,
+            asset: f.asset.clone(),
+            importe: f.importe,
             tramo: None,
         });
     }
@@ -1938,6 +1940,25 @@ async fn entrada_ciclos_de_la_demo(
             None
         }
     };
+    let saldo_t1 = match executor.fetch_saldo_venue().await {
+        Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+            asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+            importe,
+        }),
+        Err(e) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] saldo T1 de /fapi/v2/account no disponible: {e}"
+            );
+            None
+        }
+    };
+    // Fills WS de la ventana, con identidad e importes exactos. Un fill con pierna
+    // irreconocible se descarta con su aviso (evidencia degradada, no fabricada).
+    let fills: Vec<quantum_engine::ciclos_completos::FillVenue> =
+        execution_engine::fuente_fills::ventana(desde, hasta)
+            .into_iter()
+            .filter_map(|fill| fill_venue_de_ws(esperado, fill))
+            .collect();
     quantum_engine::ciclos_completos::EntradaCiclos {
         ambito: esperado.ambito.clone(),
         // El pre-flight garantiza hedge (ensure_hedge_mode): fuera de el toda orden falla con
@@ -1945,20 +1966,77 @@ async fn entrada_ciclos_de_la_demo(
         modo: quantum_engine::ciclos_completos::ModoPosicion::Hedge,
         ventana_desde_ms: desde,
         ventana_hasta_ms: hasta,
-        fills: Vec::new(),
+        fills,
         caja,
         foto_t0: foto_t0.cloned(),
         foto_t1,
-        // r1 no acredita paginacion ni continuidad de fills: no hay fuente por-fill ni bitacora
-        // de cobertura (`CoberturaFillsIncompleta`, fail-closed).
+        // r1 no acredita paginacion ni continuidad de fills: la fuente es WS y no hay
+        // bitacora de cobertura (`CoberturaFillsIncompleta`, fail-closed).
         cobertura_fills_completa: false,
         // El funding si, cuando la pasada agotada del income (IngresosAgotados de esta misma
         // iteracion) empieza antes que la ventana de certificacion: su ausencia queda acreditada.
         cobertura_funding_completa: window_start <= desde,
-        // Sin texto exacto del venue no hay saldo de borde: la cuadratura queda N/D.
-        saldo_t0: None,
-        saldo_t1: None,
+        saldo_t0,
+        saldo_t1,
     }
+}
+
+/// DINERO-EXACTO r1: mapea un `FillExacto` de la fuente WS al `FillVenue` del
+/// certificado. Cantidad y precio van a la escala de cantidades (1e-8) SOLO si el
+/// exacto cabe sin redondeo (`en_unidades`); `rp` viaja como importe exacto; un
+/// importe ilegible llega con su causa N/D. Pierna (`ps`) irreconocible: el fill
+/// se descarta con aviso (no se fabrica una pierna).
+fn fill_venue_de_ws(
+    esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
+    fill: execution_engine::fuente_fills::FillExacto,
+) -> Option<quantum_engine::ciclos_completos::FillVenue> {
+    let lado = match fill.lado.as_str() {
+        "BUY" => Some(quantum_engine::ciclos_completos::Lado::Compra),
+        "SELL" => Some(quantum_engine::ciclos_completos::Lado::Venta),
+        _ => None,
+    };
+    let pierna = match fill.pierna.as_str() {
+        "BOTH" => quantum_engine::ciclos_completos::Pierna::Both,
+        "LONG" => quantum_engine::ciclos_completos::Pierna::Long,
+        "SHORT" => quantum_engine::ciclos_completos::Pierna::Short,
+        otro => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] fill {} (orden {}, trade {}) con positionSide irreconocible '{otro}': se descarta de la fuente por fill",
+                fill.simbolo,
+                fill.order_id,
+                fill.trade_id
+            );
+            return None;
+        }
+    };
+    let en_e8 = |r: &Result<
+        execution_engine::importe_venue::ImporteVenue,
+        execution_engine::importe_venue::CausaImporteNd,
+    >|
+     -> Option<i64> {
+        r.as_ref()
+            .ok()
+            .and_then(|i| i.valor.en_unidades(8))
+            .and_then(|v| i64::try_from(v).ok())
+    };
+    Some(quantum_engine::ciclos_completos::FillVenue {
+        libro: quantum_engine::ciclos_completos::Libro {
+            entorno: esperado.ambito.entorno.clone(),
+            venue: esperado.ambito.venue.clone(),
+            cuenta: esperado.ambito.cuenta.clone(),
+            simbolo: fill.simbolo.clone(),
+        },
+        trade_id: fill.trade_id,
+        order_id: fill.order_id,
+        lado,
+        pierna,
+        qty_e8: en_e8(&fill.qty),
+        precio_e8: en_e8(&fill.precio),
+        tiempo_ms: fill.tiempo_ms,
+        rp: fill.rp,
+        canal: quantum_engine::ciclos_completos::Canal::Ws,
+        causa: quantum_engine::ciclos_completos::CausaSalida::Normal,
+    })
 }
 
 #[tokio::main]
@@ -2350,6 +2428,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = drenar_diario_de_posicion();
                         let _ = metacortex_engine::immune_system::drenar_traumas();
                         let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
+                        // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+                        let _ = execution_engine::fuente_fills::drenar(
+                            execution_engine::fuente_fills::TOPE_DRENE,
+                        );
                         telemetry_server::macros::vaciar_telemetria(); // LG-11
                         std::process::exit(130);
                     }
@@ -3046,6 +3128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut foto_t0_del_arranque: Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> =
         None;
+    // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su texto exacto, capturado al
+    // fijar la ventana (el mismo borde que la foto T0).
+    let mut saldo_t0_del_arranque: Option<quantum_engine::ciclos_completos::SaldoVenue> = None;
     let ambito_del_arranque: Option<quantum_engine::ciclos_completos::AmbitoEsperado> = match (
         es_demo_testnet_arranque,
         estrategia_del_arranque,
@@ -3094,6 +3179,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(filas) => foto_de_position_risk(&filas),
                 Err(e) => {
                     telemetry_server::telemetry_log!("⚠️ [D110] foto T0 de positionRisk no disponible: {e}");
+                    None
+                }
+            };
+            // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su TEXTO exacto (el
+            // importe ilegible viaja como causa N/D; sin saldo no hay cuadratura).
+            saldo_t0_del_arranque = match exec.load().fetch_saldo_venue().await {
+                Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+                    asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+                    importe,
+                }),
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] saldo T0 de /fapi/v2/account no disponible: {e}"
+                    );
                     None
                 }
             };
@@ -4480,10 +4579,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 telemetry_server::telemetry_log!("🔄 [RECONCILIATION-LOOP] Iniciando bucle periódico de reconciliación (60s)...");
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // DINERO-EXACTO r1b (M2): ultima cifra publicada de contadores que nadie
+                // leia (fills descartados o sin marca, filas de caja descartadas, eventos
+                // descartados por un importe ilegible).
+                let mut fuentes_publicadas = (0u64, 0u64, 0u64, 0u64);
                 loop {
                     interval.tick().await;
                     let outcome = oms_reconcile.refresh(&arena_reconcile).await;
                     telemetry_server::telemetry_log!("🔄 [RECONCILIATION] {:?}", outcome);
+                    // Una linea por minuto, solo si algun contador cambio.
+                    let fuentes = (
+                        execution_engine::fuente_fills::descartados(),
+                        execution_engine::fuente_fills::sin_marca(),
+                        execution_engine::fuente_caja::descartados(),
+                        execution_engine::user_data_stream::eventos_con_importe_ilegible(),
+                    );
+                    if fuentes != fuentes_publicadas {
+                        fuentes_publicadas = fuentes;
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [D110] fuentes exactas: fills_descartados={} fills_sin_marca={} caja_descartadas={} eventos_importe_ilegible={}",
+                            fuentes.0,
+                            fuentes.1,
+                            fuentes.2,
+                            fuentes.3
+                        );
+                    }
                 }
             });
         }
@@ -4515,6 +4635,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // el certificador de ciclos (sin ambito no hay certificado: fail-closed).
             let ambito_brk = ambito_del_arranque;
             let foto_t0_brk = foto_t0_del_arranque;
+            let saldo_t0_brk = saldo_t0_del_arranque;
             let es_demo_testnet_brk = es_demo_testnet_arranque;
             rt_handle.spawn(async move {
                 let now0 = std::time::SystemTime::now()
@@ -4808,8 +4929,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // la Demo en Testnet (90 minutos desde el arranque), construir EntradaCiclos y
                     // escribir el recibo v2 en data/demo/evidencia_ciclos_v2.json. El estado ND
                     // tambien se escribe (diagnostico: cuenta filas y publica las causas) y la
-                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. Con lo que el host
-                    // acredita en r1 el recibo sale ND con sus causas (ver entrada_ciclos_de_la_demo).
+                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. El dinero ya viaja
+                    // como texto decimal exacto (DINERO-EXACTO r1, Anexo F); el recibo sigue ND
+                    // mientras no se acredite la cobertura de fills (ver entrada_ciclos_de_la_demo).
                     // Una sola emision por proceso; si la escritura falla, reintenta en la proxima
                     // pasada (la ventana y sus datos no cambian).
                     if es_demo_testnet_brk && !certificado_v2_emitido {
@@ -4818,7 +4940,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let entrada = entrada_ciclos_de_la_demo(
                                     esperado_brk,
                                     foto_t0_brk.as_ref(),
-                                    &entries,
+                                    saldo_t0_brk.clone(),
                                     window_start,
                                     &executor,
                                 )
@@ -8276,6 +8398,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             telemetry_server::telemetry_log!("{}", CONTADORES_DEMO.render_registry());
             telemetry_server::telemetry_log!(
                 "🛑 [SHUTDOWN] Estado persistido. Cierre limpio completo."
+            );
+            // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+            let _ = execution_engine::fuente_fills::drenar(
+                execution_engine::fuente_fills::TOPE_DRENE,
             );
             telemetry_server::macros::vaciar_telemetria(); // LG-11
             std::process::exit(0);

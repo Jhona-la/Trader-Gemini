@@ -73,44 +73,65 @@ fn anclas_del_adaptador() {
         "if !target_pos.open_with_tau_and_fee(",
         "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
     ]);
-    orden(NUCLEO, &[
-        "let was_exchange_confirmed =",
-        "let net_realized_pnl = gross_pnl - close_fee;",
-        "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
-        ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
-        "} else if was_exchange_confirmed && net_realized_pnl < 0.0 {",
-        ".debito_cierre_local(",
-        "slot: slot_idx,",
-        "generation: position_generation,",
-        "-net_realized_pnl,",
-    ]);
-    orden(RISK, &[
-        "let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);",
-        "let current_capital = arena.unified_capital.load(Ordering::Relaxed);",
-        "self.capital_evaluado = Some(current_capital);",
-        "let current_cap = arena.unified_capital.load(Ordering::Relaxed);",
-        "self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));",
-    ]);
-    orden(STREAM, &[
-        "#[serde(rename = \"R\", default)]",
-        "#[serde(rename = \"rp\", default, deserialize_with = \"crate::order_types::string_or_f64\")]",
-        "if new_fill && (o.reduce_only || close_kind.is_some() || o.realized_profit != 0.0) {",
-        "update.commission_asset.eq_ignore_ascii_case(\"USDT\")",
-        "let externo = coid.starts_with(\"autoclose\") || coid.starts_with(\"adl_autoclose\");",
-        "OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired",
-        "libro.fill_de_cierre(",
-        "comision_usdt - o.realized_profit,",
-        "update.trade_time_ms,",
-        "if externo {",
-        "libro.cierre_externo(arena);",
-        "drop(libro);",
-        "let _ = self.puente.evidencia_perdida(self.era);",
-    ]);
-    orden(HOST, &[
-        "\"FUNDING_FEE\" => a.funding += e.income,",
-        "if e.income_type == \"FUNDING_FEE\" && e.income < 0.0 {",
-        "libro.debito_funding(&arena_brk, id, -e.income, e.time);",
-    ]);
+    orden(
+        NUCLEO,
+        &[
+            "let was_exchange_confirmed =",
+            "let net_realized_pnl = gross_pnl - close_fee;",
+            "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
+            ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
+            "} else if was_exchange_confirmed && net_realized_pnl < 0.0 {",
+            ".debito_cierre_local(",
+            "slot: slot_idx,",
+            "generation: position_generation,",
+            "-net_realized_pnl,",
+        ],
+    );
+    orden(
+        RISK,
+        &[
+            "let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);",
+            "let current_capital = arena.unified_capital.load(Ordering::Relaxed);",
+            "self.capital_evaluado = Some(current_capital);",
+            "let current_cap = arena.unified_capital.load(Ordering::Relaxed);",
+            "self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));",
+        ],
+    );
+    orden(
+        STREAM,
+        &[
+            "#[serde(rename = \"R\", default)]",
+            // DINERO-EXACTO r1: `rp` y `L` ya no pasan por `string_or_f64`: viajan como
+            // `Value` crudo y el f64 del libro sale de `numero_del_evento` (misma conversion).
+            // r1b (M1): presente e ilegible descarta el evento (nunca 0.0 inventado).
+            "#[serde(rename = \"rp\", default)]",
+            "realized_profit: Option<serde_json::Value>,",
+            "let Some(rp_f64) = numero_o_ausente(o.realized_profit.as_ref()) else {",
+            // Fuente por fill con identidad e importes exactos (Anexo F, r1).
+            "if update.execution_type.eq_ignore_ascii_case(\"TRADE\") {",
+            // r1b (D1): el hilo de ordenes solo encola; registra un hilo de fondo (sin cerrojo).
+            "crate::fuente_fills::encolar(fill);",
+            "if new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {",
+            "update.commission_asset.eq_ignore_ascii_case(\"USDT\")",
+            "let externo = coid.starts_with(\"autoclose\") || coid.starts_with(\"adl_autoclose\");",
+            "OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired",
+            "libro.fill_de_cierre(",
+            "comision_usdt - rp_f64,",
+            "update.trade_time_ms,",
+            "if externo {",
+            "libro.cierre_externo(arena);",
+            "drop(libro);",
+            "let _ = self.puente.evidencia_perdida(self.era);",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "\"FUNDING_FEE\" => a.funding += e.income,",
+            "if e.income_type == \"FUNDING_FEE\" && e.income < 0.0 {",
+            "libro.debito_funding(&arena_brk, id, -e.income, e.time);",
+        ],
+    );
     orden(OMS, &[
         "let mut _publication = arena",
         "let arena_report = reconciliation::reconcile_arena_checked(&positions, arena, now_ms);",

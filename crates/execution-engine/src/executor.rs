@@ -371,6 +371,13 @@ pub struct OrderExecutor {
     pub arena: Arc<ArcSwapOption<quantum_arena::GlobalArena>>,
     pub ws: std::sync::Arc<crate::ws_executor::WsExecutor>,
     pub is_hedge_mode: AtomicBool,
+    /// DINERO-EXACTO r1e: (generacion, cuerpo crudo) de la ultima GET
+    /// /fapi/v2/account cuya respuesta llego. `fetch_account_lectura` suma 1
+    /// a la generacion y guarda el texto en CADA lectura que llega;
+    /// `fetch_saldo_venue` toma el texto solo si la generacion avanzo desde
+    /// antes de su llamada, para no duplicar la peticion al venue ni usar el
+    /// cuerpo de una lectura anterior.
+    ultimo_texto_cuenta: std::sync::Mutex<(u64, String)>,
 }
 
 /// FIX M4-C01 (quinta ola, CRITICAL): resultado del lazo de confirmación de
@@ -471,6 +478,26 @@ pub fn inexistencia_probada(creada_ms: u64, consulta_ms: u64) -> bool {
     creada_ms > 0 && edad >= EDAD_MINIMA_INEXISTENCIA_MS && edad < HORIZONTE_CONSULTA_ORDEN_MS
 }
 
+/// DINERO-EXACTO r1e: toma el cuerpo del hueco `ultimo_texto_cuenta` solo si
+/// su generacion es MAYOR que `generacion_antes`, es decir, solo si una
+/// lectura guardo su texto despues de que esta peticion empezo. Si la
+/// generacion no avanzo (la peticion fallo antes de guardar, o el texto ya
+/// fue tomado) devuelve `None`: nunca el cuerpo de una lectura anterior.
+/// Pura: no llama a `get_payload_account` ni a nada de `self`, y el lock no
+/// se mantiene a traves de ningun `.await`. Con el lock envenenado no hay
+/// panico: se entra al dato envenenado, que solo contiene `(u64, String)`.
+fn tomar_texto_si_nuevo(
+    hueco: &std::sync::Mutex<(u64, String)>,
+    generacion_antes: u64,
+) -> Option<String> {
+    let mut slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.0 > generacion_antes && !slot.1.is_empty() {
+        Some(std::mem::take(&mut slot.1))
+    } else {
+        None
+    }
+}
+
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
         let reloj = Arc::new(ArcSwapOption::empty());
@@ -497,6 +524,7 @@ impl OrderExecutor {
                 api_key, api_secret, is_testnet,
             )),
             is_hedge_mode: AtomicBool::new(true),
+            ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
         }
     }
 
@@ -535,6 +563,7 @@ impl OrderExecutor {
                 api_key, api_secret, is_testnet,
             )),
             is_hedge_mode: AtomicBool::new(true),
+            ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
         }
     }
 
@@ -1610,16 +1639,63 @@ impl OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
+                let legado = serde_json::from_str(&body).map_err(|e| {
                     format!(
                         "INCOME_PARSE: {} body={}",
                         e,
                         crate::order_types::truncate(&body, 200)
                     )
-                })
+                });
+                // DINERO-EXACTO r1 (Anexo F): filas exactas del MISMO body, para la caja
+                // del certificado de ciclos (el parseo legado que alimenta el freno sigue
+                // igual). Solo con body que el legado acepto: un body rechazado no es
+                // evidencia. No es el camino de ordenes: es un cuerpo REST ya descargado.
+                if legado.is_ok() {
+                    crate::fuente_caja::registrar_body(&body);
+                }
+                legado
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// DINERO-EXACTO r1 (Anexo F): el `walletBalance` del activo de margen con
+    /// su TEXTO decimal exacto, para el saldo de borde del certificado de
+    /// ciclos. El `Err` exterior es fallo de peticion/schema; el interior, el
+    /// importe N/D con su causa. Paper no tiene venue: saldo N/D (fail-closed,
+    /// nunca un cero inventado). La lectura legada en f64 no cambia.
+    pub async fn fetch_saldo_venue(
+        &self,
+    ) -> Result<
+        Result<crate::importe_venue::ImporteVenue, crate::importe_venue::CausaImporteNd>,
+        String,
+    > {
+        if self.is_paper_trading {
+            return Ok(Err(crate::importe_venue::CausaImporteNd::Ausente));
+        }
+        // DINERO-EXACTO r1e: el texto sale de la MISMA peticion que la lectura
+        // legada. `fetch_account_lectura` vuelve a contener la peticion entera
+        // (cupo `check_exit_rate_limits` con `Tramo::Lectura`, firma y
+        // `get_payload_account`, como exigen las guardas de estructura) y, si
+        // el cuerpo llega, sube la generacion del hueco y lo guarda. La
+        // generacion se lee ANTES de llamar: si la peticion falla antes de
+        // guardar (cupo, firma, red, HTTP) la generacion no avanza y el texto
+        // de una lectura periodica anterior NUNCA se toma como saldo; se
+        // propaga el error de la lectura o se falla cerrado. Carrera aceptada:
+        // si otra lectura concurrente guarda DESPUES de leer la generacion, su
+        // cuerpo llego despues del inicio de esta peticion y vale.
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await;
+        let Some(text) = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes) else {
+            return Err(lectura.err().unwrap_or_else(|| {
+                "ACCOUNT_EVIDENCE_INVALID: /fapi/v2/account sin cuerpo".to_string()
+            }));
+        };
+        crate::execution_evidence::parse_saldo_venue(&text)
     }
 
     /// Bounded numbered traversal with a fixed inclusive interval. A short/empty
@@ -4843,6 +4919,19 @@ impl ExecutionProvider for OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
+                // DINERO-EXACTO r1e: cada respuesta que llega sube la
+                // generacion y guarda el cuerpo crudo para el saldo exacto
+                // del certificado. `fetch_saldo_venue` llama a esta misma
+                // lectura y toma este texto solo si la generacion avanzo:
+                // una sola peticion al venue y nunca un cuerpo viejo.
+                {
+                    let mut slot = self
+                        .ultimo_texto_cuenta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.0 = slot.0.wrapping_add(1);
+                    slot.1 = text.clone();
+                }
 
                 // CL-8: saldo de la cartera, no `availableBalance` (ya neto del
                 // margen que la adopción vuelve a reservar). CAPITAL-UNICO: el
@@ -9888,5 +9977,51 @@ mod tests_n26 {
             uso.is_some_and(|i| i > adopta),
             "el uso sólo tras adoptar el freno"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_dinero_r1e {
+    use super::tomar_texto_si_nuevo;
+    use std::sync::Mutex;
+
+    /// (a) Un texto de una generacion anterior no se toma: la generacion no
+    /// avanzo desde generacion_antes, asi que el cuerpo viejo queda intacto.
+    #[test]
+    fn r1e_texto_de_generacion_anterior_no_se_toma() {
+        let hueco = Mutex::new((7u64, "cuerpo viejo".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 7);
+        assert_eq!(slot.1, "cuerpo viejo");
+    }
+
+    /// (b) Un texto nuevo se toma una vez y la segunda llamada da None: el
+    /// take deja el cuerpo vacio aunque la generacion siga mayor.
+    #[test]
+    fn r1e_texto_nuevo_se_toma_una_sola_vez() {
+        let hueco = Mutex::new((8u64, "cuerpo nuevo".to_string()));
+        assert_eq!(
+            tomar_texto_si_nuevo(&hueco, 7),
+            Some("cuerpo nuevo".to_string())
+        );
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 8);
+        assert!(slot.1.is_empty());
+    }
+
+    /// (c) Con el lock envenenado no hay panico: se entra al dato y la
+    /// decision por generacion sigue valiendo.
+    #[test]
+    fn r1e_lock_envenenado_no_paniquea() {
+        let hueco = Mutex::new((3u64, "poison".to_string()));
+        let envenenado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guardia = hueco.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("envenenar a proposito");
+        }));
+        assert!(envenenado.is_err());
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 2), Some("poison".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 3), None);
     }
 }

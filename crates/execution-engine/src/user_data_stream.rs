@@ -568,9 +568,12 @@ impl UserDataStreamer {
             last_filled_qty: Option<serde_json::Value>,
             #[serde(rename = "z", default)]
             cumulative_filled_qty: Option<serde_json::Value>,
-            #[serde(rename = "L")]
-            #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
-            last_filled_price: f64,
+            /// DINERO-EXACTO r1 (Anexo F): `L` se lee como `Value` crudo (como V4J hizo con
+            /// `l`, `z` y `n`): el f64 del camino existente sale de `numero_del_evento` (la
+            /// MISMA conversion que hacia `string_or_f64`) y el texto exacto del precio
+            /// alimenta la fuente por fill. Un solo parseo del evento, sin releerlo.
+            #[serde(rename = "L", default)]
+            last_filled_price: Option<serde_json::Value>,
             #[serde(rename = "ap", default)]
             #[serde(deserialize_with = "crate::order_types::string_or_f64")]
             avg_price: f64,
@@ -586,8 +589,11 @@ impl UserDataStreamer {
             /// CAPITAL-UNICO V4H (INV-G): reduce-only y PnL realizado del fill.
             #[serde(rename = "R", default)]
             reduce_only: bool,
-            #[serde(rename = "rp", default, deserialize_with = "crate::order_types::string_or_f64")]
-            realized_profit: f64,
+            /// DINERO-EXACTO r1 (Anexo F): `rp` como `Value` crudo, igual que `L`: el f64
+            /// del libro dimensionable sale de `numero_del_evento` y el texto exacto
+            /// alimenta la fuente por fill del certificado.
+            #[serde(rename = "rp", default)]
+            realized_profit: Option<serde_json::Value>,
             /// CAPITAL-UNICO V4J (punto 2): `T` ausente no descarta el frame (el cargo no se
             /// pierde); ausente o 0, el fill no lleva marca (nunca prueba inclusion por marca).
             #[serde(rename = "T", default)]
@@ -619,6 +625,21 @@ impl UserDataStreamer {
         // V4J (punto 2): la marca del fill (T > 0) y su comision tal como llegaron.
         let marca_fill = o.trade_time_ms.filter(|t| *t > 0);
         let comision_leida = numero_del_evento(o.commission.as_ref());
+        // DINERO-EXACTO r1 (Anexo F): vistas f64 de `L` y `rp` desde el Value crudo. Es la
+        // misma conversion (parse::<f64> del texto / as_f64 del numero) que hacia
+        // `string_or_f64`: el camino de ordenes no cambia su costo ni su resultado con
+        // entradas validas.
+        // M1 (r1b): con `string_or_f64` un `L` o `rp` PRESENTE e ilegible fallaba el parseo
+        // y el evento se descartaba entero. r1 lo degrado a un 0.0 inventado; aqui vuelve a
+        // descartarse, contado. Ausente sigue valiendo 0.0: es el `default` de siempre.
+        let Some(last_filled_price_f64) = numero_o_ausente(o.last_filled_price.as_ref()) else {
+            EVENTOS_CON_IMPORTE_ILEGIBLE.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(rp_f64) = numero_o_ausente(o.realized_profit.as_ref()) else {
+            EVENTOS_CON_IMPORTE_ILEGIBLE.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let update = TradeUpdate {
             client_order_id: o.client_order_id,
             symbol: o.symbol,
@@ -631,17 +652,38 @@ impl UserDataStreamer {
             orig_qty: o.orig_qty,
             cumulative_filled_qty: numero_del_evento(o.cumulative_filled_qty.as_ref()).unwrap_or(0.0),
             last_filled_qty: numero_del_evento(o.last_filled_qty.as_ref()).unwrap_or(0.0),
-            last_filled_price: o.last_filled_price,
+            last_filled_price: last_filled_price_f64,
             avg_price: if o.avg_price > 0.0 {
                 o.avg_price
             } else {
-                o.last_filled_price
+                last_filled_price_f64
             },
             commission: comision_leida.unwrap_or(0.0),
             commission_asset: o.commission_asset.clone().unwrap_or_default(),
             trade_id: o.trade_id,
             trade_time_ms: o.trade_time_ms.unwrap_or(0),
         };
+        // DINERO-EXACTO r1 (Anexo F): fuente por fill con identidad (simbolo, orderId,
+        // tradeId) e importes exactos. Solo `x == TRADE` produce fila de fill; los
+        // importes salen del MISMO parseo de arriba, sin tocar el camino de ordenes.
+        // D1 (r1b): aqui solo se encola (`try_send`, sin cerrojo); registra un hilo de fondo.
+        if update.execution_type.eq_ignore_ascii_case("TRADE") {
+            let fill = crate::fuente_fills::FillExacto {
+                simbolo: update.symbol.clone(),
+                order_id: update.order_id,
+                trade_id: update.trade_id,
+                lado: update.side.clone(),
+                pierna: update.position_side.clone(),
+                is_maker: o.is_maker,
+                tiempo_ms: update.trade_time_ms,
+                qty: crate::importe_venue::importe_venue(o.last_filled_qty.as_ref()),
+                precio: crate::importe_venue::importe_venue(o.last_filled_price.as_ref()),
+                comision: crate::importe_venue::importe_venue(o.commission.as_ref()),
+                activo_comision: update.commission_asset.clone(),
+                rp: crate::importe_venue::importe_venue(o.realized_profit.as_ref()),
+            };
+            crate::fuente_fills::encolar(fill);
+        }
         // V4J (punto 2): la comision para el libro. `N` explicito de otro activo: atribuida sin
         // restar del USDT. `n` ausente o ilegible: desconocida. Sin `N`, la convencion de V4I
         // (USDT) solo con una cifra valida.
@@ -819,7 +861,7 @@ impl UserDataStreamer {
         // dimensionable como debito exacto (comision - PnL realizado, con su `T`); un
         // credito no suma. Una liquidacion o un ADL (lo origina el exchange) veta ademas
         // la admision hasta el saldo siguiente.
-        if new_fill && (o.reduce_only || close_kind.is_some() || o.realized_profit != 0.0) {
+        if new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {
             // V4J (punto 2): otra moneda no resta del USDT; una comision desconocida no tiene
             // importe que retener: veto hasta una REST pedida despues (como un cierre externo).
             let comision_desconocida = matches!(comision_libro, quantum_arena::dimensionable::ComisionDeFill::Desconocida);
@@ -850,7 +892,7 @@ impl UserDataStreamer {
                             arena,
                             coin_id,
                             update.trade_id,
-                            comision_usdt - o.realized_profit,
+                            comision_usdt - rp_f64,
                             update.trade_time_ms,
                             terminal,
                         );
@@ -1233,6 +1275,28 @@ fn numero_del_evento(v: Option<&serde_json::Value>) -> Option<f64> {
     .filter(|x| x.is_finite())
 }
 
+/// M1 (r1b): vista f64 de un importe del evento que viaja como `Value` crudo (`L`,
+/// `rp`). Ausente => 0.0, el `default` de serde que el campo siempre tuvo. Presente
+/// e ilegible => `None`: el llamador descarta el evento, igual que cuando el campo
+/// se leia con `string_or_f64` y su parseo fallaba. Nunca un 0.0 inventado.
+fn numero_o_ausente(v: Option<&serde_json::Value>) -> Option<f64> {
+    match v {
+        None => Some(0.0),
+        Some(_) => numero_del_evento(v),
+    }
+}
+
+/// M1 (r1b): eventos ORDER_TRADE_UPDATE descartados por traer `L` o `rp` presente
+/// e ilegible (antes de r1 se perdia el evento sin dejar rastro). Solo lo lee el
+/// host para publicarlo (M2).
+static EVENTOS_CON_IMPORTE_ILEGIBLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// M1 (r1b): eventos descartados desde el arranque por `L` o `rp` ilegible.
+pub fn eventos_con_importe_ilegible() -> u64 {
+    EVENTOS_CON_IMPORTE_ILEGIBLE.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,6 +1446,145 @@ mod tests {
 
         let order = registry.get("ORD_101");
         assert_eq!(order.map(|o| o.status), Some(OrderStatus::Filled));
+    }
+
+    /// Serializa las pruebas de este binario que tocan el deposito global de
+    /// `fuente_fills` (mismo patron que `TEST_QUEUE_LOCK` de trade_accounting).
+    static FUENTE_FILLS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// DINERO-EXACTO r1 (Anexo F): un ORDER_TRADE_UPDATE con `x == TRADE`
+    /// deja en la fuente por fill un registro con identidad (simbolo, orderId,
+    /// tradeId) e importes EXACTOS (texto decimal del venue, sin f64), y el
+    /// replay identico no duplica.
+    #[test]
+    fn order_trade_update_trade_registra_fill_exacto_en_la_fuente() {
+        let _g = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Arc::new(OrderRegistry::new());
+        let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry);
+        // Esquema real de BNBUSDT (2026-09-15) con `x` explicito y decimales largos.
+        let ev = r#"{"e":"ORDER_TRADE_UPDATE","E":1789544472795,"o":{"s":"BNBUSDT","c":"cL_1","S":"BUY","ps":"LONG","o":"MARKET","f":"GTC","q":"4.37","p":"0","ap":"711.1","sp":"0","X":"FILLED","i":2643726644,"l":"4.37","z":"4.37","L":"711.1","n":"1.24300280","N":"USDT","T":1789544472795,"t":168334583,"x":"TRADE","m":false,"rp":"0.00000001"}}"#;
+        crate::fuente_fills::limpiar_para_tests();
+        streamer.dispatch(ev.as_bytes());
+        let filas = crate::fuente_fills::ventana(1_789_544_472_000, 1_789_544_473_000);
+        assert_eq!(filas.len(), 1, "el fill TRADE se registra");
+        let f = &filas[0];
+        assert_eq!(
+            (f.simbolo.as_str(), f.order_id, f.trade_id),
+            ("BNBUSDT", 2_643_726_644, 168_334_583),
+            "identidad del fill"
+        );
+        assert_eq!(f.qty.as_ref().unwrap().valor.texto(), "4.37");
+        assert_eq!(f.precio.as_ref().unwrap().valor.texto(), "711.1");
+        assert_eq!(
+            (
+                f.comision.as_ref().unwrap().valor.texto().as_str(),
+                f.comision.as_ref().unwrap().original.as_str()
+            ),
+            ("1.2430028", "1.24300280"),
+            "el valor es exacto y la cadena original se conserva tal como llego"
+        );
+        assert_eq!(f.activo_comision, "USDT");
+        assert_eq!(
+            f.rp.as_ref().unwrap().valor.texto(),
+            "0.00000001",
+            "una unidad en la octava cifra, exacta"
+        );
+        assert_eq!(
+            (f.lado.as_str(), f.pierna.as_str(), f.is_maker),
+            ("BUY", "LONG", false)
+        );
+        // Replay identico: no agrega fila.
+        streamer.dispatch(ev.as_bytes());
+        assert_eq!(
+            crate::fuente_fills::ventana(1_789_544_472_000, 1_789_544_473_000).len(),
+            1
+        );
+        crate::fuente_fills::limpiar_para_tests();
+    }
+
+    /// DINERO-EXACTO r1: un evento sin ejecucion TRADE (`x` ausente o NEW) NO
+    /// registra fill en la fuente.
+    #[test]
+    fn order_trade_update_sin_ejecucion_trade_no_registra_fuente() {
+        let _g = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Arc::new(OrderRegistry::new());
+        let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry);
+        let ev = r#"{"e":"ORDER_TRADE_UPDATE","E":1700000000000,"o":{"s":"BTCUSDT","c":"ORD_101","S":"BUY","ps":"LONG","o":"LIMIT","f":"GTC","q":"1.0","p":"50000","ap":"50000","sp":"0","X":"FILLED","i":10101,"l":"1.0","z":"1.0","L":"50000","n":"0.0001","N":"USDT","T":1700000000000,"t":1,"m":false,"x":"NEW"}}"#;
+        crate::fuente_fills::limpiar_para_tests();
+        streamer.dispatch(ev.as_bytes());
+        assert_eq!(
+            crate::fuente_fills::total(),
+            0,
+            "sin x=TRADE no hay fila de fill"
+        );
+        crate::fuente_fills::limpiar_para_tests();
+    }
+
+    /// Evento ORDER_TRADE_UPDATE de prueba con `x == TRADE`, marca y simbolo propios
+    /// de estas pruebas, y `L` / `rp` a la carta.
+    fn evento_trade(precio: &str, rp: &str) -> String {
+        format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","E":1700000777000,"o":{{"s":"M1USDT","c":"ORD_M1","S":"BUY","ps":"LONG","o":"LIMIT","f":"GTC","q":"1.0","p":"1000","ap":"0","sp":"0","X":"FILLED","i":10101,"l":"1.0","z":"1.0","L":"{precio}","n":"0.0001","N":"USDT","T":1700000777000,"t":1,"m":false,"x":"TRADE","rp":"{rp}"}}}}"#
+        )
+    }
+
+    /// M1 (r1b): `L` presente e ilegible descarta el evento ENTERO, como antes de r1
+    /// (`string_or_f64` fallaba el parseo): la fuente exacta no ve el fill, el libro
+    /// nunca recibe un precio 0.0 inventado y el descarte se cuenta. Control: el
+    /// mismo evento con `L` legible si deja fill, con su precio exacto.
+    #[test]
+    fn order_trade_update_con_precio_ilegible_se_descarta() {
+        let _g = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Arc::new(OrderRegistry::new());
+        let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry);
+        crate::fuente_fills::limpiar_para_tests();
+        let antes = eventos_con_importe_ilegible();
+        streamer.dispatch(evento_trade("abc", "0").as_bytes());
+        assert!(
+            eventos_con_importe_ilegible() > antes,
+            "el evento descartado se cuenta"
+        );
+        assert!(
+            crate::fuente_fills::ventana(1_700_000_777_000, 1_700_000_777_001).is_empty(),
+            "un evento descartado no deja fill exacto"
+        );
+        // Control: mismo evento con `L` legible.
+        streamer.dispatch(evento_trade("1000", "0").as_bytes());
+        let filas = crate::fuente_fills::ventana(1_700_000_777_000, 1_700_000_777_001);
+        assert_eq!(filas.len(), 1, "el control si se registra");
+        assert_eq!(filas[0].precio.as_ref().unwrap().valor.texto(), "1000");
+        crate::fuente_fills::limpiar_para_tests();
+    }
+
+    /// M1 (r1b): `rp` presente e ilegible tambien descarta el evento (mismo criterio).
+    /// Control: `rp` AUSENTE no es un importe ilegible; el fill entra con `rp` N/D
+    /// (`Ausente`), nunca con un 0.0.
+    #[test]
+    fn order_trade_update_con_rp_ilegible_se_descarta() {
+        let _g = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Arc::new(OrderRegistry::new());
+        let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry);
+        crate::fuente_fills::limpiar_para_tests();
+        let antes = eventos_con_importe_ilegible();
+        streamer.dispatch(evento_trade("1000", "abc").as_bytes());
+        assert!(
+            eventos_con_importe_ilegible() > antes,
+            "el evento descartado se cuenta"
+        );
+        assert!(
+            crate::fuente_fills::ventana(1_700_000_777_000, 1_700_000_777_001).is_empty(),
+            "un evento descartado no deja fill exacto"
+        );
+        // Control: mismo evento sin la clave `rp` (va al final del objeto `o`).
+        let sin_rp = evento_trade("1000", "0").replace(r#","rp":"0""#, "");
+        streamer.dispatch(sin_rp.as_bytes());
+        let filas = crate::fuente_fills::ventana(1_700_000_777_000, 1_700_000_777_001);
+        assert_eq!(filas.len(), 1, "`rp` ausente no descarta");
+        assert_eq!(
+            filas[0].rp,
+            Err(crate::importe_venue::CausaImporteNd::Ausente)
+        );
+        crate::fuente_fills::limpiar_para_tests();
     }
 
     #[test]

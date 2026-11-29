@@ -251,6 +251,47 @@ fn numero_cuenta(v: Option<&serde_json::Value>) -> Option<f64> {
     }
 }
 
+/// La fila de `assets[]` del activo de margen, sin sustitutos: sin `assets[]`,
+/// sin el activo o repetido, falla cerrado (los mismos fallos que
+/// `capital_y_rechazo_3a`, ahora compartidos con el saldo exacto).
+fn fila_del_activo(account: &serde_json::Value) -> Result<&serde_json::Value, String> {
+    let assets = account
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "ACCOUNT_EVIDENCE_INVALID: sin assets[]".to_string())?;
+    let mut filas = assets
+        .iter()
+        .filter(|a| a.get("asset").and_then(|s| s.as_str()) == Some(ACTIVO_DE_MARGEN));
+    let fila = filas.next().ok_or_else(|| {
+        format!("ACCOUNT_EVIDENCE_INVALID: sin el activo de margen {ACTIVO_DE_MARGEN} en assets[]")
+    })?;
+    if filas.next().is_some() {
+        return Err(format!(
+            "ACCOUNT_EVIDENCE_INVALID: activo {ACTIVO_DE_MARGEN} repetido en assets[]"
+        ));
+    }
+    Ok(fila)
+}
+
+/// DINERO-EXACTO r1 (Anexo F): el `walletBalance` del activo de margen de
+/// /fapi/v2/account con su TEXTO decimal exacto, para el saldo de borde del
+/// certificado de ciclos (la lectura legada sigue en f64 para el freno).
+/// El `Err` EXTERNO es el fallo cerrado de schema (sin assets[], activo
+/// ausente o repetido); el `Err` INTERIOR es el importe N/D con su causa
+/// (numero JSON sin texto, ausente, ilegible...): el recibo publica la causa,
+/// nunca un cero inventado ni un f64 reconvertido.
+pub fn parse_saldo_venue(
+    text: &str,
+) -> Result<Result<crate::importe_venue::ImporteVenue, crate::importe_venue::CausaImporteNd>, String>
+{
+    let account: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
+    let fila = fila_del_activo(&account)?;
+    Ok(crate::importe_venue::importe_venue(
+        fila.get("walletBalance"),
+    ))
+}
+
 /// CL-8 + CAPITAL-UNICO — capital de la cuenta = `walletBalance` del activo de
 /// margen ([`ACTIVO_DE_MARGEN`]) en `assets[]` de `/fapi/v2/account`.
 ///
@@ -278,21 +319,7 @@ pub fn parse_account_capital(text: &str) -> Result<CapitalCuenta, String> {
 fn capital_y_rechazo_3a(text: &str) -> Result<(CapitalCuenta, Option<String>), String> {
     let account: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
-    let assets = account
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .ok_or_else(|| "ACCOUNT_EVIDENCE_INVALID: sin assets[]".to_string())?;
-    let mut filas = assets
-        .iter()
-        .filter(|a| a.get("asset").and_then(|s| s.as_str()) == Some(ACTIVO_DE_MARGEN));
-    let fila = filas.next().ok_or_else(|| {
-        format!("ACCOUNT_EVIDENCE_INVALID: sin el activo de margen {ACTIVO_DE_MARGEN} en assets[]")
-    })?;
-    if filas.next().is_some() {
-        return Err(format!(
-            "ACCOUNT_EVIDENCE_INVALID: activo {ACTIVO_DE_MARGEN} repetido en assets[]"
-        ));
-    }
+    let fila = fila_del_activo(&account)?;
     let total_todos_los_activos =
         numero_cuenta(account.get("totalWalletBalance")).filter(|v| v.is_finite());
     let multi_activo = account.get("multiAssetsMargin").and_then(|v| v.as_bool());
