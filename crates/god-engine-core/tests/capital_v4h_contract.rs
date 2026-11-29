@@ -52,27 +52,33 @@ fn orden(fuente: &str, pasos: &[&str]) {
 // ============================ ADAPTADOR (V4H) ============================
 
 fn anclas_del_adaptador() {
-    orden(HOST, &[
-        "fn publicar_capital_de_sesion(",
-        "if p.veta {",
-        ".veto_del_puente();",
-        "arena.capital_incompleto.store(true, Ordering::Release);",
-        "token.generation() == p.sesion",
-        ".entry_publication_gate",
-        "libro.fijar_alcance(p.era, p.sesion);",
-        "libro.saldo_aceptado(arena, balance, marca);",
-        "espejo.store(balance.to_bits(), Ordering::Relaxed);",
-        "arena.capital_incompleto.store(!suelto, Ordering::Release);",
-    ]);
-    orden(NUCLEO, &[
-        "let capital_de_la_decision = self.risk_engine.capital_evaluado();",
-        "let mut _publication = publication_arena.config.entry_publication_gate",
-        "|| !_publication.admite(&publication_arena, capital_de_la_decision) {",
-        "continue;",
-        "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);",
-        "if !target_pos.open_with_tau_and_fee(",
-        "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
-    ]);
+    orden(
+        HOST,
+        &[
+            "fn publicar_capital_de_sesion(",
+            "if p.veta {",
+            ".veto_del_puente();",
+            "arena.capital_incompleto.store(true, Ordering::Release);",
+            "token.generation() == p.sesion",
+            ".entry_publication_gate",
+            "libro.fijar_alcance(p.era, p.sesion);",
+            "libro.saldo_aceptado(arena, balance, marca);",
+            "espejo.store(balance.to_bits(), Ordering::Relaxed);",
+            "arena.capital_incompleto.store(!suelto, Ordering::Release);",
+        ],
+    );
+    orden(
+        NUCLEO,
+        &[
+            "let capital_de_la_decision = self.risk_engine.capital_evaluado();",
+            "let mut _publication = publication_arena.config.entry_publication_gate",
+            "|| !_publication.admite(&publication_arena, capital_de_la_decision) {",
+            "continue;",
+            "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);",
+            "if !target_pos.open_with_tau_and_fee(",
+            "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
+        ],
+    );
     orden(
         NUCLEO,
         &[
