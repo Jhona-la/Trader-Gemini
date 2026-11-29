@@ -272,11 +272,12 @@ path = "src/bin/backtest_windows.rs"
 debug = 0
 strip = "symbols"
 # INTEGRADOR-T2: código propio a O1 (compila rápido, prueba sin ser lentísimo);
-# dependencias a O3 (se compilan una vez y quedan en caché).
+# dependencias a O2 (D144: menos peso y compilación más rápida en las compuertas;
+# el A/B del integrador decide si se queda o se vuelve a O3).
 opt-level = 1
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2
 
 [profile.test]
 debug = 0
