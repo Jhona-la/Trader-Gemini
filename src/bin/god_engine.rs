@@ -1424,6 +1424,153 @@ struct RecoveredContext {
     age_hours: f64,
 }
 
+// ── PARCHE r1 (escrituras de fondo): 0 escrituras síncronas a disco en el
+// camino de órdenes. Copia el patrón vigente del repo (trade-fills-io en
+// crates/execution-engine/src/trade_accounting.rs:221-271 y
+// dark-alpha-dataset-writer en crates/god-engine-core/src/dataset_recorder.rs):
+// canal acotado, try_send no bloqueante, contador de descartes y hilo
+// escritor propio. DURABILIDAD: las posiciones tras una caída se restauran del
+// EXCHANGE (FASE 5, reconcile con positionRisk); el diario sólo recupera τ/ml
+// y sin él la re-protección cae al piso espectral conservador (ancla rápida),
+// así que una línea pendiente en el canal degrada el contexto, no la posición.
+const DIARIO_COLA_CAPACIDAD: usize = 1024;
+
+/// Mensaje del escritor de fondo: una línea para una ruta, o el comprobante
+/// de drenado del apagado.
+enum DiarioMsg {
+    Linea {
+        ruta: std::path::PathBuf,
+        linea: String,
+    },
+    Volcar(std::sync::mpsc::Sender<()>),
+}
+
+/// Líneas descartadas por canal lleno o escritor muerto (nunca se bloquea el
+/// hilo de órdenes por el diario).
+static DIARIO_DESCARTADAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marca (ms de reloj) del último aviso de descarte: máx. 1 aviso por minuto.
+static DIARIO_ULTIMO_AVISO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static DIARIO_TX: std::sync::LazyLock<std::sync::mpsc::SyncSender<DiarioMsg>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DiarioMsg>(DIARIO_COLA_CAPACIDAD);
+        // Hilo demonio por diseño: el proceso vive mientras el motor viva.
+        let spawned = std::thread::Builder::new()
+            .name("position-journal-io".to_string())
+            .spawn(move || drenar_diario_en_hilo(rx));
+        if let Err(ref e) = spawned {
+            telemetry_server::telemetry_log!(
+                "⚠️ [DIARIO] no se pudo lanzar el hilo position-journal-io ({}): las líneas del diario se descartan contadas",
+                e
+            );
+        }
+        tx
+    });
+
+/// Bucle del escritor de fondo: handle de archivo abierto UNA vez por ruta y
+/// `write_all` por línea, SIN BufWriter: el lector vivo
+/// `last_journal_entry_px` (trade_accounting.rs:384) firma el archivo por
+/// (mtime, len) y un búfer retrasaría esa firma.
+fn drenar_diario_en_hilo(rx: std::sync::mpsc::Receiver<DiarioMsg>) {
+    use std::io::Write;
+    let mut handles: std::collections::HashMap<std::path::PathBuf, std::fs::File> =
+        std::collections::HashMap::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            DiarioMsg::Linea { ruta, linea } => {
+                let escrito = handles
+                    .get_mut(&ruta)
+                    .is_some_and(|f| f.write_all(linea.as_bytes()).is_ok());
+                if !escrito {
+                    // Primera línea de la ruta, o handle podrido (disco caído
+                    // y vuelto): abrir una vez más y reintentar esa línea.
+                    if let Some(dir) = ruta.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Ok(f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&ruta)
+                    {
+                        handles.insert(ruta.clone(), f);
+                        if let Some(f) = handles.get_mut(&ruta) {
+                            let _ = f.write_all(linea.as_bytes());
+                        }
+                    }
+                }
+            }
+            DiarioMsg::Volcar(ack) => {
+                // File::write_all ya está en el SO; el ack certifica que el
+                // canal quedó procesado hasta este punto.
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Encola una línea al escritor de fondo. `try_send`: nunca bloquea el hilo de
+/// órdenes; canal lleno o muerto ⇒ descarte contado y aviso (máx. 1/min).
+fn encolar_linea_diario(
+    tx: &std::sync::mpsc::SyncSender<DiarioMsg>,
+    ruta: &std::path::Path,
+    linea: String,
+) -> bool {
+    match tx.try_send(DiarioMsg::Linea {
+        ruta: ruta.to_path_buf(),
+        linea,
+    }) {
+        Ok(()) => true,
+        Err(_) => {
+            let n = DIARIO_DESCARTADAS.fetch_add(1, Ordering::Relaxed) + 1;
+            aviso_diario_limitado(n);
+            false
+        }
+    }
+}
+
+/// Aviso de descartes del diario, como máximo una vez por minuto.
+fn aviso_diario_limitado(n: u64) {
+    let ahora_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let ultimo = DIARIO_ULTIMO_AVISO_MS.load(Ordering::Relaxed);
+    if ahora_ms.saturating_sub(ultimo) >= 60_000
+        && DIARIO_ULTIMO_AVISO_MS
+            .compare_exchange(ultimo, ahora_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        telemetry_server::telemetry_log!(
+            "⚠️ [DIARIO] canal del escritor lleno o muerto: {} líneas descartadas; el arranque reconcilia con el exchange y el contexto espectral cae al piso conservador",
+            n
+        );
+    }
+}
+
+/// Drenado del diario para el apagado ordenado y la compactación del arranque:
+/// encola un comprobante detrás de todo lo pendiente y espera el ack. Acotado
+/// (5 s de reintento + 5 s de ack): nunca cuelga el cierre.
+fn drenar_diario_de_posicion() -> bool {
+    let tx = &*DIARIO_TX;
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    let plazo = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < plazo {
+        match tx.try_send(DiarioMsg::Volcar(ack_tx.clone())) {
+            Ok(()) => {
+                return ack_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    false
+}
+
 /// B2.7 — DIARIO DE CONTEXTO de una entrada confirmada: la τ con la que se
 /// dimensionó la ranura y el ml que la motivó, para re-protegerla con rigor
 /// espectral tras un reinicio (`recover_position_context`). CL-45b: con la
@@ -1478,11 +1625,9 @@ fn anotar_diario_de_posicion_en(
             .as_millis(),
         symbol, is_long, qty, px, tau_ms, ml
     );
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(ruta)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, jr.as_bytes()));
+    // PARCHE r1: la syscall de disco (open+write_all por entrada) sale del
+    // hilo de órdenes; el escritor de fondo abre el archivo UNA vez por ruta.
+    let _ = encolar_linea_diario(&DIARIO_TX, ruta, jr);
 }
 
 /// B2.7: lee el position_journal.jsonl del entorno (CL-48) y devuelve el ÚLTIMO registro que
@@ -1601,6 +1746,9 @@ fn record_emergency_close(
 }
 
 fn compact_position_journal() {
+    // PARCHE r1: drenar el escritor de fondo antes de leer, para no compactar
+    // por encima de líneas aún pendientes en el canal.
+    let _ = drenar_diario_de_posicion();
     const COMPACT_THRESHOLD: usize = 500;
     let path = quantum_arena::paths::env_data_path("position_journal.jsonl");
     let Ok(content) = std::fs::read_to_string(&path) else {
@@ -2156,6 +2304,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         telemetry_server::telemetry_log!(
                             "🛑 [SHUTDOWN] Segundo ^C — salida forzada."
                         );
+                        // PARCHE r1: mejor esfuerzo de drenado de los
+                        // escritores de fondo antes de la salida forzada; los
+                        // drenados son acotados y no cuelgan la salida.
+                        let _ = drenar_diario_de_posicion();
+                        let _ = metacortex_engine::immune_system::drenar_traumas();
+                        let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
                         telemetry_server::macros::vaciar_telemetria(); // LG-11
                         std::process::exit(130);
                     }
@@ -8047,6 +8201,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt_handle_for_thread.block_on(purge_orphan_legs(&executor, &positions));
             }
             persist_kelly_envelope(&risk_envelope);
+            // PARCHE r1: drenado completo de los escritores de fondo (diario
+            // de posiciones, traumas y fills) antes de salir; cada drenado es
+            // acotado (5 s + 5 s) y no puede colgar el cierre.
+            let _ = drenar_diario_de_posicion();
+            let _ = metacortex_engine::immune_system::drenar_traumas();
+            let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
             // CL-120 (T2-4): la última foto del estado aprendido, y se espera
             // a que el escritor la deje en disco antes de salir.
             if guardar_estado {
@@ -8779,6 +8939,9 @@ mod tests {
             .expect("la reserva propia confirma su llenado parcial");
 
         anotar_diario_de_posicion_en(&ruta, &arena, &reserva, &symbol, true, 0.4, 100.0);
+        // PARCHE r1: el diario se escribe en el hilo de fondo; el drenado
+        // espera el ack del escritor antes de leer el archivo.
+        assert!(drenar_diario_de_posicion());
 
         let contenido = std::fs::read_to_string(&ruta).expect("diario escrito");
         let registro: serde_json::Value =
@@ -8787,6 +8950,95 @@ mod tests {
         assert_eq!(registro["qty"].as_f64(), Some(0.4));
         assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
         assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
+    }
+
+    /// PARCHE r1, prueba (a): N escrituras por el canal llegan TODAS y en
+    /// orden al archivo tras el drenado del escritor de fondo.
+    #[test]
+    fn r1_diario_de_fondo_llega_todo_y_en_orden() {
+        let _universe = universe_guard();
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+        ]);
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let symbol = quantum_arena::symbol_registry::try_symbol(0).expect("símbolo del slot 0");
+        let reserva = god_engine_core::entry_reservation::EntryReservation {
+            coin_id: 0,
+            slot: 0,
+            generation: arena.coins[0]
+                .positions
+                .slot_0
+                .generation
+                .load(Ordering::Acquire),
+            symbol: symbol.clone(),
+        };
+        let fixture = DirectorioCertificado::nuevo("diario-fondo-r1");
+        let ruta = fixture.raiz.join("position_journal.jsonl");
+        let n = 64u32;
+        for i in 0..n {
+            anotar_diario_de_posicion_en(
+                &ruta,
+                &arena,
+                &reserva,
+                &symbol,
+                true,
+                0.4,
+                100.0 + i as f64,
+            );
+        }
+        assert!(
+            drenar_diario_de_posicion(),
+            "el escritor confirma el drenado"
+        );
+        let contenido = std::fs::read_to_string(&ruta).expect("diario escrito tras el drenado");
+        let lineas: Vec<&str> = contenido.lines().collect();
+        assert_eq!(lineas.len(), n as usize, "llegan todas las líneas");
+        let mut px_prev: Option<f64> = None;
+        for linea in lineas {
+            let v: serde_json::Value = serde_json::from_str(linea).expect("diario JSON válido");
+            let px = v["px"].as_f64().expect("px");
+            assert!(
+                px_prev.map(|p| px > p).unwrap_or(true),
+                "orden FIFO del canal: px={px} tras {:?}",
+                px_prev
+            );
+            px_prev = Some(px);
+        }
+    }
+
+    /// PARCHE r1, prueba (b): con el canal lleno y el escritor parado,
+    /// try_send no bloquea (vuelve en < 1 ms) y el contador de descartes sube.
+    #[test]
+    fn r1_diario_try_send_no_bloquea_con_canal_lleno() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<DiarioMsg>(2);
+        // Escritor parado: nadie consume _rx. Se llena el canal a mano.
+        for l in ["a\n", "b\n"] {
+            let _ = tx.try_send(DiarioMsg::Linea {
+                ruta: std::path::PathBuf::from("fixture_no_usado"),
+                linea: l.to_string(),
+            });
+        }
+        let antes = DIARIO_DESCARTADAS.load(Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        let aceptado = encolar_linea_diario(
+            &tx,
+            std::path::Path::new("fixture_no_usado"),
+            "c\n".to_string(),
+        );
+        let duracion = t0.elapsed();
+        assert!(
+            !aceptado,
+            "canal lleno: la línea se descarta, nunca bloquea"
+        );
+        assert!(
+            duracion < std::time::Duration::from_millis(1),
+            "try_send vuelve en < 1 ms (tardó {duracion:?})"
+        );
+        assert_eq!(
+            DIARIO_DESCARTADAS.load(Ordering::Relaxed),
+            antes + 1,
+            "el contador de descartes sube"
+        );
     }
 
     fn fase_produccion_para_breaker() -> god_engine_core::orchestrator::PhaseOrchestrator {

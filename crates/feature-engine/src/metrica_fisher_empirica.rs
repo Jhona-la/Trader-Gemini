@@ -163,5 +163,10 @@ pub fn ricci_q_gaussiana(
             [g_estandar[1][0] * inv, g_estandar[1][1] * inv],
         ]
     };
+    // GLM-223: con σ del orden de los retornos intradía, el stencil de paso
+    // fijo en (μ̂, σ̂) alcanzaba t2 = σ − 2h ≤ 0 y Ricci devolvía Err (el
+    // motor publicaba NaN). En el punto estándar (0, 1) la escala del
+    // stencil es σ = 1 para cualquier σ̂, pequeña o grande: el paso
+    // H_POR_DEFECTO ya es relativo (h/σ = 1e-3) y no hay que encogerlo.
     crate::ricci_empirica::curvatura_ricci_2d(campo, 0.0, 1.0, crate::ricci_empirica::H_POR_DEFECTO)
 }

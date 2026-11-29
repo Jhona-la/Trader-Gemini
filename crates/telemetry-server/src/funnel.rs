@@ -75,12 +75,12 @@ impl FunnelCounter {
     /// Doble chequeo: la ruta común (clave ya existente) no toma el lock.
     fn cell(&self, key: FunnelKey) -> Arc<AtomicU64> {
         {
-            let guard = self.cells.lock().expect("mutex del embudo envenenado");
+            let guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = guard.get(&key) {
                 return Arc::clone(c);
             }
         }
-        let mut guard = self.cells.lock().expect("mutex del embudo envenenado");
+        let mut guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             guard
                 .entry(key)
@@ -124,7 +124,7 @@ impl FunnelCounter {
             symbol: symbol.to_string(),
             hour_bucket,
         };
-        let guard = self.cells.lock().expect("mutex del embudo envenenado");
+        let guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&key)
             .map(|c| c.load(Ordering::Relaxed))
@@ -133,7 +133,7 @@ impl FunnelCounter {
 
     /// Total de muertes en una compuerta (todos los símbolos/horas).
     pub fn deaths_by_gate(&self, gate: FunnelGate) -> u64 {
-        let guard = self.cells.lock().expect("mutex del embudo envenenado");
+        let guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .filter(|(k, _)| k.gate == gate)
@@ -143,16 +143,13 @@ impl FunnelCounter {
 
     /// Total de muertes en todas las compuertas.
     pub fn total_deaths(&self) -> u64 {
-        let guard = self.cells.lock().expect("mutex del embudo envenenado");
+        let guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().map(|c| c.load(Ordering::Relaxed)).sum()
     }
 
     /// Número de claves distintas (cardinalidad para reportes).
     pub fn distinct_keys(&self) -> usize {
-        self.cells
-            .lock()
-            .expect("mutex del embudo envenenado")
-            .len()
+        self.cells.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// `true` si una compuerta tiene al menos 1 muerte registrada.
@@ -163,7 +160,7 @@ impl FunnelCounter {
     /// Snapshot por compuerta para el reporte GLM a3g vs F1/F2 (sol.md §5, regla 7).
     pub fn snapshot_by_gate(&self) -> HashMap<FunnelGate, u64> {
         let mut out: HashMap<FunnelGate, u64> = HashMap::new();
-        let guard = self.cells.lock().expect("mutex del embudo envenenado");
+        let guard = self.cells.lock().unwrap_or_else(|e| e.into_inner());
         for (k, c) in guard.iter() {
             *out.entry(k.gate).or_insert(0) += c.load(Ordering::Relaxed);
         }
