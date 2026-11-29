@@ -19,13 +19,27 @@ fn parse_warmup_kline(kline: &[Value]) -> Option<[f64; 5]> {
         .then_some(bar)
 }
 
+/// CORR-A2 (N1 CODEX2, hallazgo A2): el cliente HTTP del calentamiento. No sigue 3xx y un fallo
+/// del builder es un error (sin respaldo a `Client::new()`).
+pub fn cliente_de_calentamiento() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// CL-156 (G021 de Línea G) — URL de las K-lines REST del calentamiento en
 /// el venue del proceso: testnet si el host eligió testnet para el cliente
 /// REST y el ejecutor (`USE_TESTNET=true`), mainnet si no. Misma base que el
 /// ejecutor (`executor.rs`); el WS de testnet es `stream.binancefuture.com`.
 /// Antes el calentamiento vivo fijaba `fapi.binance.com` y en testnet
 /// sembraba Hurst, FFT, multifractal y σ̂ con la serie de otro mercado.
-fn warmup_klines_url(usa_testnet: bool, symbol: &str, limit: usize) -> String {
+///
+/// CORR-A1: pública para que el plan de transportes del perfil
+/// (`quantum_engine::transportes_perfil`) enumere el MISMO destino que usa el calentamiento.
+pub fn warmup_klines_url(usa_testnet: bool, symbol: &str, limit: usize) -> String {
     let base = if usa_testnet {
         "https://testnet.binancefuture.com"
     } else {
@@ -247,11 +261,17 @@ impl SystemDiagnostics {
         symbols: &[String],
     ) -> std::collections::HashMap<String, Vec<[f64; 5]>> {
         let mut map = std::collections::HashMap::new();
-        let client = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .timeout(tokio::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // CORR-A2: sin respaldo a `Client::new()` (que sigue 3xx) y sin seguir redirecciones; si
+        // el cliente no se construye no hay calentamiento REST (series frias, sin otro cliente).
+        let client = match cliente_de_calentamiento() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "Warmup: cliente REST no construible ({e}); sin calentamiento (sin respaldo)."
+                );
+                return map;
+            }
+        };
         let limit = 1000;
 
         for symbol in symbols {

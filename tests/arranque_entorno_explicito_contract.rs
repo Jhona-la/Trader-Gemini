@@ -448,9 +448,16 @@ fn a7_cliente_sin_respaldo_y_cabecera_invalida() {
         execution_engine::executor::OrderExecutor::try_new("llave\u{7f}".into(), "s".into(), true).err(),
         Some(FalloConstruccionCliente::CabeceraLlave)
     );
-    // Control: el constructor heredado sigue con su respaldo (cabecera vacia), fuera del perfil.
-    let heredado = BinanceClient::new("llave\ncon salto".into(), true);
-    assert_eq!(heredado.api_key.load().as_bytes(), b"");
+    // CORR-A2: el constructor heredado ya no tiene respaldo (antes: cabecera vacia). Una llave
+    // invalida termina el proceso con su causa (lo prueba en un proceso hijo
+    // `demo_clientes_sin_respaldo_contract::corr_a2_1`); aqui, su cuerpo es el del perfil sellado.
+    let cliente = produccion(include_str!("../crates/execution-engine/src/client.rs"));
+    let i = cliente.find("pub fn with_timeout(").expect("heredado");
+    let cuerpo = &cliente[i..i + cliente[i..].find("\n    }\n").expect("fin")];
+    assert!(
+        cuerpo.contains("Self::try_with_timeout(") && !cuerpo.contains("from_static(\"\")"),
+        "el heredado no fabrica una cabecera vacia"
+    );
     let bueno = BinanceClient::try_new(CANARIO_LLAVE.into(), true).expect("llave valida");
     assert_eq!(bueno.api_key.load().as_bytes(), CANARIO_LLAVE.as_bytes());
 }

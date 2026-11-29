@@ -39,13 +39,27 @@ fn cl41c_el_host_decide_el_envio_antes_del_spawn() {
         .rfind("letdecision_envio:Option<u32>='envio:{")
         .expect("decisión de envío en el hilo del núcleo");
     let antes = &host[decision..spawn];
+    // CORR-T1c: desde CORR-T1 el FEE-BREAKER (`is_symbol_suspended`) vive en
+    // `veto_previo_al_envio`, que la decisión llama antes del spawn; se exige la
+    // llamada aquí y el FEE-BREAKER dentro de esa función.
     for requerido in [
         "risk_engine::envio::apalancamiento_de_envio(",
         "reservation.reajustar_margen(",
-        "is_symbol_suspended(",
+        "veto_previo_al_envio(exec_leverage,&parsed_sym_str)",
     ] {
         assert!(antes.contains(requerido), "{requerido} debe ir antes del spawn");
     }
+    let f = host
+        .find("fnveto_previo_al_envio(")
+        .expect("vetos previos al envío");
+    let cuerpo = &host[f..f + host[f..]
+        .find("None}")
+        .expect("fin de veto_previo_al_envio")];
+    assert!(
+        cuerpo
+            .contains("ifis_symbol_suspended(simbolo){returnSome(VetoPrevioAlEnvio::FeeBreaker);"),
+        "el FEE-BREAKER veta dentro de veto_previo_al_envio"
+    );
     let resto = &host[spawn..];
     let fin = resto.find("});").unwrap_or(resto.len()).min(20_000);
     assert!(

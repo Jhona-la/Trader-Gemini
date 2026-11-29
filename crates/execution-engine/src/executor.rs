@@ -500,10 +500,33 @@ fn tomar_texto_si_nuevo(
 
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
-        let reloj = Arc::new(ArcSwapOption::empty());
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        )
+    }
+
+    /// CORR-A2: el UNICO armado del ejecutor, con el cliente HTTP ya construido por el llamante
+    /// (heredado: `BinanceClient::new`; perfil sellado: `BinanceClient::try_new`). Los
+    /// constructores estrictos (`try_new`, `try_sucesor_de`) llegan aqui sin pasar por los
+    /// heredados.
+    fn armar(
+        cliente: BinanceClient,
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+        order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
+        arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
+    ) -> Self {
+        let reloj = Arc::new(ArcSwapOption::new(arena));
         Self {
             api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
+            client: cliente.con_reloj(Arc::clone(&reloj)),
             rate_limit_counter: AtomicUsize::new(0),
             last_reset_timestamp: AtomicU64::new(0),
             uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
@@ -515,7 +538,7 @@ impl OrderExecutor {
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
-            order_registry: std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            order_registry,
             symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
             negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
             espera_exchange_info: std::sync::Mutex::new(None),
@@ -539,32 +562,15 @@ impl OrderExecutor {
         order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
         arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
     ) -> Self {
-        let reloj = Arc::new(ArcSwapOption::new(arena));
-        Self {
-            api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
-            rate_limit_counter: AtomicUsize::new(0),
-            last_reset_timestamp: AtomicU64::new(0),
-            uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
-            // LG-12: los límites documentados del exchange.
-            max_weight_1m: AtomicUsize::new(crate::binance_api::LIMITE_PESO_1M),
-            max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
-            max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
-            kill_switch: AtomicBool::new(false),
-            hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
-            active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            is_paper_trading: false,
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
             order_registry,
-            symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
-            espera_exchange_info: std::sync::Mutex::new(None),
-            arena: reloj,
-            ws: std::sync::Arc::new(crate::ws_executor::WsExecutor::new(
-                api_key, api_secret, is_testnet,
-            )),
-            is_hedge_mode: AtomicBool::new(true),
-            ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
-        }
+            arena,
+        )
     }
 
     /// N26 (I-13, fila del censo C-F7b): el ejecutor que sustituye a `previo` en
@@ -644,6 +650,38 @@ impl OrderExecutor {
         (nuevo, HerenciaDeCuota::Compartida)
     }
 
+    /// CORR-A2: la MISMA herencia del relevo que `sucesor_de` (kill-switch, freno 429/418 y uso
+    /// del exchange), linea a linea, sobre un sucesor ya armado con el cliente del perfil sellado.
+    /// La usa `try_sucesor_de` para no pasar por los constructores heredados. `sucesor_de` conserva
+    /// su cuerpo (el contrato N26 lo fija por texto); la igualdad la fijan
+    /// `a8_sucesor_sellado_hereda_como_el_heredado_y_rechaza_cabecera_invalida` y
+    /// `corr_t1_2_el_sucesor_estricto_nace_armado_y_no_envia`.
+    fn sucesor_con(
+        previo: &OrderExecutor,
+        mut nuevo: Self,
+        arena: std::sync::Arc<quantum_arena::GlobalArena>,
+    ) -> (Self, HerenciaDeCuota) {
+        if previo.is_kill_switch_active() {
+            nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if nuevo.client.get_base_url() != previo.client.get_base_url() {
+            return (nuevo, HerenciaDeCuota::OtraUrl);
+        }
+        if !previo
+            .arena
+            .load_full()
+            .is_some_and(|propia| Arc::ptr_eq(&propia, &arena))
+        {
+            return (nuevo, HerenciaDeCuota::OtraArena);
+        }
+        if !nuevo.client.adoptar_freno_de(&previo.client, &previo.arena) {
+            return (nuevo, HerenciaDeCuota::RelojAjeno);
+        }
+        nuevo.arena = Arc::clone(&previo.arena);
+        nuevo.uso_exchange = Arc::clone(&previo.uso_exchange);
+        (nuevo, HerenciaDeCuota::Compartida)
+    }
+
     /// DEMO-A (A7): el ejecutor del perfil sellado. El cliente HTTP se construye con
     /// `BinanceClient::try_new`: builder (TLS incluido) o cabecera de la llave invalidos
     /// devuelven el error, sin respaldo a `Client::new()` ni cabecera vacia, y sin seguir 3xx.
@@ -652,10 +690,16 @@ impl OrderExecutor {
         api_secret: String,
         is_testnet: bool,
     ) -> Result<Self, crate::client::FalloConstruccionCliente> {
+        // CORR-A2: armado directo con el cliente estricto (sin `Self::new` ni `BinanceClient::new`).
         let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
-        let mut nuevo = Self::new(api_key, api_secret, is_testnet);
-        nuevo.client = cliente.con_reloj(Arc::clone(&nuevo.arena));
-        Ok(nuevo)
+        Ok(Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        ))
     }
 
     /// DEMO-A (A7/A8): `sucesor_de` con el cliente del perfil sellado (sin respaldo). Con la
@@ -668,16 +712,18 @@ impl OrderExecutor {
         is_testnet: bool,
         arena: std::sync::Arc<quantum_arena::GlobalArena>,
     ) -> Result<(Self, HerenciaDeCuota), crate::client::FalloConstruccionCliente> {
+        // CORR-A2: el sucesor se arma con el cliente estricto y recibe la MISMA herencia que
+        // `sucesor_de` (`sucesor_con`), sin pasar por `new_with_shared` ni `BinanceClient::new`.
         let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
-        let (mut nuevo, mut herencia) = Self::sucesor_de(previo, api_key, api_secret, is_testnet, arena);
-        let mut cliente = cliente.con_reloj(Arc::clone(&nuevo.arena));
-        if matches!(herencia, HerenciaDeCuota::Compartida)
-            && !cliente.adoptar_freno_de(&previo.client, &previo.arena)
-        {
-            herencia = HerenciaDeCuota::RelojAjeno;
-        }
-        nuevo.client = cliente;
-        Ok((nuevo, herencia))
+        let nuevo = Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            previo.registry(),
+            Some(Arc::clone(&arena)),
+        );
+        Ok(Self::sucesor_con(previo, nuevo, arena))
     }
 
     /// Registro de órdenes (F1.5) — para spawn del user-data stream y queries.

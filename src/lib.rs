@@ -12,8 +12,10 @@ pub mod host_oms;
 pub mod model_manifest;
 pub mod orderbook;
 pub mod parsers;
-pub mod symbol_manager;
 pub mod sa_params;
+pub mod symbol_manager;
+// CORR-A1: plan de transportes del perfil sellado (destino efectivo de cada familia).
+pub mod transportes_perfil;
 // TGBG-3: puente comun de admision de generacion de cintas REAL (train_forest y dataset_admission).
 pub mod tgb_generation;
 

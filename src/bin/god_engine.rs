@@ -1202,6 +1202,30 @@ fn pedir_evidencia_si_espera(arena: &quantum_arena::GlobalArena, puente: &std::s
     }
 }
 
+/// CORR-T1 (N1 CODEX2, T1): veto previo al envío de una entrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VetoPrevioAlEnvio {
+    /// Apalancamiento 0: la envolvente bayesiana no sostiene el riesgo mínimo.
+    Envolvente,
+    /// B3.6: el símbolo está suspendido por el breaker de fees.
+    FeeBreaker,
+}
+
+/// CORR-T1: los dos primeros vetos previos al envío, en su orden (antes en línea en la decisión
+/// de envío; la purga pendiente sigue en línea después, contrato I-9). Sólo nuevas entradas:
+/// posiciones vivas y sus brackets no pasan por aquí.
+fn veto_previo_al_envio(exec_leverage: u32, simbolo: &str) -> Option<VetoPrevioAlEnvio> {
+    if exec_leverage == 0 {
+        return Some(VetoPrevioAlEnvio::Envolvente);
+    }
+    // B3.6 — veto del breaker de fees: el símbolo demostró (contabilidad del exchange) que no
+    // paga su propia fricción.
+    if is_symbol_suspended(simbolo) {
+        return Some(VetoPrevioAlEnvio::FeeBreaker);
+    }
+    None
+}
+
 fn is_symbol_suspended(symbol: &str) -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2569,25 +2593,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DEMO-B (perdida diaria, especificacion Demo §B): solo en `demo-testnet`. Estado por cuenta
     // (venue Testnet + identidad de la cuenta) y dia UTC, recuperado al arrancar (mismo dia: misma
     // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
-    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> = if contexto_arranque.es_demo_testnet() {
-        let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
-            true,
-            &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
-        ));
-        let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
-            cuenta_de_arranque,
-            ruta,
-            quantum_engine::host_oms::reloj_utc_ms,
-        ));
-        let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
-        telemetry_server::telemetry_log!(
-            "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
-            g.estado().is_some()
-        );
-        Some(g)
-    } else {
-        None
-    };
+    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
+        if contexto_arranque.es_demo_testnet() {
+            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
+                true,
+                &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
+            ));
+            let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
+                cuenta_de_arranque,
+                ruta,
+                quantum_engine::host_oms::reloj_utc_ms,
+            ));
+            let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
+            // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
+            let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
+                telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
+            }));
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] persistidor diario lanzado: {}",
+                persistidor
+            );
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
+                g.estado().is_some()
+            );
+            Some(g)
+        } else {
+            None
+        };
 
     // CAPITAL-UNICO V3 (P1.4, opción A pura): el espacio del pico es venue +
     // cuenta (huella de la clave API) + definición. Ningún pico ajeno se adopta.
@@ -3394,13 +3427,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
     {
+        // CORR-A1: los pollers omni reciben el venue del contexto sellado (no releen USE_TESTNET).
+        let venue_omni = contexto_arranque.testnet();
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_macro_rest_poller(st).await;
+            data_pipeline::omni_multiplexer::run_macro_rest_poller_en(st, venue_omni).await;
         });
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller(st).await;
+            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller_en(st, venue_omni).await;
         });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
@@ -3584,7 +3619,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
             let buzon_imm = Arc::clone(&buzon_espacio_pico);
             let flujos_imm = Arc::clone(&flujos_externos);
-            let guarda_diaria_imm = guarda_diaria.clone();
+            // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
+            // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
+            let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
             let rutas_pico = risk_engine::drawdown::RutasPico::del_espacio(&espacio_pico, |n| {
                 std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
             });
@@ -3688,6 +3725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             rt_handle.spawn(async move {
+                let mut productor_diario_imm = productor_diario_imm;
                 let mut latched = false;
                 // 0 ⇒ el primer ciclo guarda el pico aunque no haya subido (`pico_imm.pico_guardado`).
                 let mut latency_strikes: u32 = 0;
@@ -3784,6 +3822,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     if latched {
+                        // AB8 (H1): `host_oms::vuelta_del_inmune_disparado` atiende primero el retiro
+                        // diario pedido por el cierre (el productor se suelta; lo encolado lo drena el
+                        // cierre) y despues corre este reintento, igual que antes. El latch no cambia.
+                        quantum_engine::host_oms::vuelta_del_inmune_disparado(&mut productor_diario_imm, async {
                         // I-10 (N19): antes el aplanado que no se completó no
                         // se volvía a intentar. Frenado, se reintenta en cada
                         // ciclo (no envía cierres); tras otro error, con la
@@ -3818,6 +3860,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                             }
                         }
+                        })
+                        .await;
                         continue;
                     }
 
@@ -3873,15 +3917,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);
                     // DEMO-B: la guarda diaria observa la MISMA equity y pico de este paso del freno
                     // (abre el dia en el corte UTC y enclava el latch). No toca el freno duro.
-                    if let Some(g) = &guarda_diaria_imm {
-                        if let Some(linea) = g.observar_con_aviso(
-                            cap,
-                            peak_capital,
-                            arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
-                        ) {
-                            telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
-                        }
-                    }
+                    // CORR-B2: la observacion se ENTREGA al persistidor y el lazo sigue: STOP, freno
+                    // duro, kill-switch y aplanado no esperan al mutex diario ni al disco.
+                    // CORR-B4: un turno del productor registrado (cupo antes de leer la fase; si el
+                    // cierre pidio el retiro, publica este ultimo turno y se suelta). Es
+                    // `host_oms::paso_diario_del_inmune`, la MISMA funcion que ejercitan las pruebas.
+                    let _ = quantum_engine::host_oms::paso_diario_del_inmune(
+                        &mut productor_diario_imm,
+                        cap,
+                        peak_capital,
+                        arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
+                    );
                     // Una cuenta liquidada (cap <= 0) debe DISPARAR el sistema
                     // inmune, no desarmarlo: el guard `cap > 0.0` anterior
                     // dejaba todos los frenos apagados exactamente en el único
@@ -4165,12 +4211,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         // C-02 (Ola Ω57): Feed Spot-Futuro en vivo para StatArb y SDE continua OU
-        data_pipeline::start_spot_feed_sync(
+        // CORR-A1: la decision Spot es la del perfil sellado (`transportes_perfil`): en Testnet no
+        // arranca (sin host Spot canonico; el nucleo se abstiene sin spot).
+        let arranque_spot = data_pipeline::start_spot_feed_sync(
             &rt_handle_for_thread,
             Arc::clone(&arena_real),
             Arc::clone(&omni_state_hot),
             symbols_clone.clone(),
+            quantum_engine::transportes_perfil::decision_spot_del_perfil(&contexto_arranque),
         );
+        telemetry_server::telemetry_log!("📡 [SPOT-FEED] {:?}", arranque_spot);
 
         // Reality Physics: Shadow Simulator uses identical dynamic fees extracted from exchange
 
@@ -7537,23 +7587,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // núcleo se intercala con el reajuste. El spawn sólo hace
                         // la E/S con el exchange.
                         let decision_envio: Option<u32> = 'envio: {
-                            if exec_leverage == 0 {
-                                telemetry_engine::telemetry!(
-                                    "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
-                                );
-                                rollback_positions(&engine_real.arena);
-                                break 'envio None;
-                            }
-
-                            // B3.6 — veto del breaker de fees: el símbolo
-                            // demostró (contabilidad del exchange) que no
-                            // paga su propia fricción. Posiciones vivas y
-                            // sus brackets NO se tocan; sólo nuevas entradas.
-                            if is_symbol_suspended(&parsed_sym_str) {
-                                telemetry_engine::telemetry!(
-                                    "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
-                                    parsed_sym_str
-                                );
+                            // CORR-T1: los dos primeros vetos previos al envío (envolvente y
+                            // FEE-BREAKER), en su orden, en `veto_previo_al_envio` (probada en este
+                            // binario). Cualquiera revierte la reserva y NO envía.
+                            if let Some(veto) = veto_previo_al_envio(exec_leverage, &parsed_sym_str) {
+                                match veto {
+                                    VetoPrevioAlEnvio::Envolvente => telemetry_engine::telemetry!(
+                                        "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
+                                    ),
+                                    VetoPrevioAlEnvio::FeeBreaker => telemetry_engine::telemetry!(
+                                        "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
+                                        parsed_sym_str
+                                    ),
+                                }
                                 rollback_positions(&engine_real.arena);
                                 break 'envio None;
                             }
@@ -8865,15 +8911,12 @@ fn ranuras_abiertas(
 }
 
 fn operator_lock_exists() -> bool {
-    if std::path::Path::new("STOP_TRADING.LOCK").exists() {
-        return true;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("STOP_TRADING.LOCK").exists();
-        }
-    }
-    false
+    // CORR-B2 (T1): la misma regla, en `host_oms::candado_del_operador` (probada funcionalmente).
+    let exe = std::env::current_exe().ok();
+    quantum_engine::host_oms::candado_del_operador(
+        std::path::Path::new(""),
+        exe.as_deref().and_then(std::path::Path::parent),
+    )
 }
 
 /// X-016: tau legible para telemetría (ms → s/min/h/d legible).
@@ -8923,6 +8966,51 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
+    /// suspendido (la decisión de envío del host revierte y hace `break 'envio None`), sólo
+    /// mientras dura la suspensión, y respeta el orden de los vetos.
+    #[test]
+    fn corr_t1_fee_breaker_veta_la_entrada_del_simbolo_suspendido() {
+        let simbolo = "T1FEEBREAKERUSDT";
+        let ahora = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "sin suspensión: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora + 60_000);
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            Some(VetoPrevioAlEnvio::FeeBreaker)
+        );
+        assert_eq!(
+            veto_previo_al_envio(0, simbolo),
+            Some(VetoPrevioAlEnvio::Envolvente),
+            "orden: envolvente primero"
+        );
+        assert_eq!(
+            veto_previo_al_envio(10, "OTROSIMBOLOUSDT"),
+            None,
+            "sólo el símbolo suspendido"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora.saturating_sub(1));
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "suspensión vencida: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL.lock().unwrap().remove(simbolo);
+    }
 
     struct UniverseGuard {
         previous: Vec<String>,

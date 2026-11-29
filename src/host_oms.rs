@@ -51,12 +51,280 @@ pub struct OmsSession {
 /// el lazo del inmune (observa equity y pico), el lazo del income (flujos externos), el nucleo
 /// (evidencia del roster) y el OMS (decide cada apertura con la equity de ese instante). El
 /// estado se persiste de forma atomica en cada transicion (dia abierto o latch).
+///
+/// CORR-B1 (N1 CODEX2, hallazgo B1): un estado que no se pudo persistir NO esta acreditado. Cada
+/// cambio del estado sube `version`; solo una escritura completa (temporal + renombrado) lo
+/// acredita (`acreditada`). Mientras no lo este, las aperturas se retienen
+/// (`DAY_EQUITY_ND causa=PERSISTENCIA_NO_ACREDITADA`), el error se registra y cada observacion lo
+/// reintenta. Un temporal de hoy con el latch puesto (renombrado fallido) manda.
+///
+/// CORR-B4 (N1 CODEX sobre UNION-AB6, P1-a y P1-b; especificacion de CODEX2):
+/// - Admision con cupo. Toda entrada que puede cambiar el estado o perder una observacion
+///   (observacion, flujo, decision de apertura con su latch) toma el cupo `en_vuelo` ANTES de leer
+///   la fase y lo suelta como ULTIMO efecto (un guard de alcance), tambien al rechazar: primero
+///   cuenta el rechazo, despues suelta. Un cupo soltado sin resolver (panico, cancelacion) cuenta
+///   como incertidumbre.
+/// - Productores registrados (`ProductorDiario`): el inmune y el income. Mientras viven, el cierre
+///   no confirma; cada uno publica su ultimo turno y se retira solo (el handle se consume), asi que
+///   tampoco queda un intervalo "despues del filtro y antes de entrar" sin cubrir.
+/// - Cierre (`cerrar_limpio`): pide el retiro, espera a los productores, cierra la admision (no se
+///   reabre), espera los cupos en vuelo y el drenaje de la cola, exige cero rechazos y el estado
+///   acreditado, publica el recibo de ESTA generacion y por ultimo la confirmacion en el registro.
+///   Si vence el plazo no hay confirmacion. Despues de confirmar ninguna entrada cambia el estado.
+/// - Registro de ejecucion con generacion (`.generacion`): al arrancar se instala de forma duradera
+///   una generacion nueva ACTIVA (consume la anterior). El arranque solo acepta un dia abierto sin
+///   latch si el registro anterior esta CONFIRMADO y el recibo `.cierre` es de esa generacion, de
+///   esta cuenta y de este dia y trae exactamente el estado recuperado; si no, el dia queda
+///   retenido (`causa=REINICIO_SIN_ACREDITAR`). Un recibo viejo completo no vale: es de otra
+///   generacion. Toda la E/S del recibo y del registro pasa por `AlmacenDiario`.
 pub struct GuardaDiariaHost {
     guarda: Mutex<risk_engine::perdida_diaria::GuardaDiaria>,
     ruta: std::path::PathBuf,
+    cuenta: u64,
     reloj_ms: fn() -> u64,
     ultimo_aviso: Mutex<Option<String>>,
+    /// Version del estado en memoria (sube en cada cambio, bajo el mutex de `guarda`).
+    version: std::sync::atomic::AtomicU64,
+    /// Ultima version escrita por completo en disco.
+    acreditada: std::sync::atomic::AtomicU64,
+    /// Serializa la E/S de la persistencia (nunca se toma con `guarda` tomado).
+    escritor: Mutex<()>,
+    /// Ultimo error de persistencia (registro), `None` si la ultima escritura fue completa.
+    error_persistencia: Mutex<Option<String>>,
+    /// Dia UTC recuperado sin cierre limpio: aperturas retenidas ese dia.
+    reinicio_sin_acreditar: Option<u64>,
+    /// CORR-B2: donde se escribe el estado, el recibo y el registro (disco real salvo en pruebas).
+    almacen: Arc<dyn AlmacenDiario>,
+    /// CORR-B2: buzon del persistidor (hilo propio). Con el, el lazo del inmune y el del income
+    /// no esperan ni al mutex del estado diario ni al disco.
+    persistidor: std::sync::OnceLock<std::sync::mpsc::Sender<MensajeDiario>>,
+    /// CORR-B2b: observaciones entregadas al persistidor y aun sin aplicar. Sube ANTES de entregar
+    /// al canal y baja solo despues de aplicar la observacion e intentar escribirla.
+    pendientes: std::sync::atomic::AtomicU64,
+    /// CORR-B4: fase de la admision (`FASE_*`). Solo avanza.
+    fase: std::sync::atomic::AtomicU8,
+    /// CORR-B4: cupos de admision tomados y aun no soltados (entradas y turnos de productores).
+    en_vuelo: std::sync::atomic::AtomicU64,
+    /// CORR-B4: productores registrados que aun no se retiraron.
+    vivos: std::sync::atomic::AtomicU64,
+    /// CORR-B4: rechazos por admision cerrada e incertidumbres (cupo soltado sin resolver). Solo
+    /// sube. Con > 0 este proceso no confirma ningun cierre.
+    rechazos: std::sync::atomic::AtomicU64,
+    /// CORR-B4: el cierre esta esperando quietud (solo entonces los productores avisan).
+    esperando: AtomicBool,
+    quietud: (Mutex<()>, std::sync::Condvar),
+    /// CORR-B4: aviso asincrono del retiro pedido a los productores.
+    retiro: Notify,
+    /// CORR-B4: generacion de esta ejecucion y si su registro ACTIVA quedo instalado en disco.
+    generacion: String,
+    activa: AtomicBool,
 }
+
+const FASE_ABIERTA: u8 = 0;
+const FASE_RETIRANDO: u8 = 1;
+const FASE_CERRANDO: u8 = 2;
+const FASE_CERRADA: u8 = 3;
+
+/// CORR-B2 / CORR-B4: la E/S del estado diario, del recibo `.cierre` y del registro de ejecucion
+/// `.generacion` (inyectable para probar discos detenidos, rotos, parciales o con reemplazo
+/// fallido). Por defecto, el disco real.
+pub trait AlmacenDiario: Send + Sync {
+    fn guardar(
+        &self,
+        ruta: &std::path::Path,
+        estado: &risk_engine::perdida_diaria::EstadoDiario,
+    ) -> std::io::Result<()>;
+    /// Lee el archivo entero; `Ok(None)` si no existe.
+    fn leer(&self, ruta: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(ruta) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Publica `contenido` en `ruta` de forma duradera: temporal propio, `sync_all`, reemplazo y
+    /// verificacion por lectura. Si falla, el destino anterior puede seguir intacto.
+    fn publicar(&self, ruta: &std::path::Path, contenido: &[u8]) -> std::io::Result<()> {
+        publicar_duradero(ruta, contenido)
+    }
+    /// Si existe `ruta` (consulta de temporales).
+    fn existe(&self, ruta: &std::path::Path) -> std::io::Result<bool> {
+        ruta.try_exists()
+    }
+    /// Borra `ruta` (higiene; un fallo no devuelve validez a nada). `Ok` si no existia.
+    fn borrar(&self, ruta: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::remove_file(ruta) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// CORR-B4: el temporal propio de una publicacion (`<ruta>.tmp`, distinto del `.tmp` del estado).
+pub fn temporal_de_publicacion(ruta: &std::path::Path) -> std::path::PathBuf {
+    let mut s = ruta.as_os_str().to_os_string();
+    s.push(".tmp");
+    std::path::PathBuf::from(s)
+}
+
+/// CORR-B4: temporal + `sync_all` + `rename` (que en Windows reemplaza el destino o falla, por
+/// ejemplo por acceso) + verificacion por lectura. La durabilidad del nombre ante un corte de
+/// energia (sincronizar la carpeta) no se acredita aqui.
+pub fn publicar_duradero(ruta: &std::path::Path, contenido: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = ruta.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = temporal_de_publicacion(ruta);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contenido)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, ruta)?;
+    if std::fs::read(ruta)? != contenido {
+        return Err(std::io::Error::other(
+            "publicacion no verificada: el destino no tiene lo escrito",
+        ));
+    }
+    Ok(())
+}
+
+/// El disco real: temporal + renombrado (`perdida_diaria::guardar_estado`).
+pub struct AlmacenDisco;
+
+impl AlmacenDiario for AlmacenDisco {
+    fn guardar(
+        &self,
+        ruta: &std::path::Path,
+        estado: &risk_engine::perdida_diaria::EstadoDiario,
+    ) -> std::io::Result<()> {
+        risk_engine::perdida_diaria::guardar_estado(ruta, estado)
+    }
+}
+
+/// CORR-B4: el registro de ejecucion (una linea).
+fn registro_de_ejecucion(cuenta: u64, generacion: &str, confirmada: bool) -> String {
+    let estado = if confirmada { "CONFIRMADA" } else { "ACTIVA" };
+    format!("TG_REGISTRO_DIARIO v1 cuenta={cuenta:016x} generacion={generacion} estado={estado}\n")
+}
+
+/// CORR-B4: la generacion CONFIRMADA del registro de `cuenta`, si el registro es exactamente uno.
+fn generacion_confirmada(bytes: &[u8], cuenta: u64) -> Option<String> {
+    let texto = std::str::from_utf8(bytes).ok()?;
+    let linea = texto.strip_suffix('\n')?;
+    let mut t = linea.split(' ');
+    let (a, b, c, g, e) = (t.next()?, t.next()?, t.next()?, t.next()?, t.next()?);
+    if t.next().is_some()
+        || (a, b) != ("TG_REGISTRO_DIARIO", "v1")
+        || c != format!("cuenta={cuenta:016x}")
+        || e != "estado=CONFIRMADA"
+    {
+        return None;
+    }
+    let g = g.strip_prefix("generacion=")?;
+    (!g.is_empty()).then(|| g.to_string())
+}
+
+/// CORR-B4: el recibo de cierre de una generacion: cabecera (cuenta, dia, generacion, version del
+/// estado) y el estado serializado (su identidad, byte a byte).
+fn recibo_de_cierre(
+    e: &risk_engine::perdida_diaria::EstadoDiario,
+    generacion: &str,
+    version: u64,
+) -> String {
+    format!(
+        "TG_CIERRE_DIARIO v1 cuenta={:016x} dia={} generacion={generacion} version={version}\n{}",
+        e.cuenta,
+        e.dia,
+        e.serializar()
+    )
+}
+
+/// CORR-B4: el recibo vale para `e` y la generacion confirmada `generacion` (formato exacto).
+fn recibo_valido(
+    bytes: &[u8],
+    e: &risk_engine::perdida_diaria::EstadoDiario,
+    generacion: &str,
+) -> bool {
+    let Ok(texto) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Some((cabecera, cuerpo)) = texto.split_once('\n') else {
+        return false;
+    };
+    let mut t = cabecera.split(' ');
+    let campos: Vec<&str> = t.by_ref().take(6).collect();
+    if t.next().is_some() || campos.len() != 6 {
+        return false;
+    }
+    let version_ok = campos[5]
+        .strip_prefix("version=")
+        .is_some_and(|v| v.parse::<u64>().is_ok());
+    campos[0] == "TG_CIERRE_DIARIO"
+        && campos[1] == "v1"
+        && campos[2] == format!("cuenta={:016x}", e.cuenta)
+        && campos[3] == format!("dia={}", e.dia)
+        && campos[4] == format!("generacion={generacion}")
+        && version_ok
+        && cuerpo == e.serializar()
+}
+
+/// CORR-B4: una generacion nueva, distinta de la anterior.
+fn generacion_nueva(anterior: Option<&str>) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut g = format!("{nanos:x}-{:x}", std::process::id());
+    while Some(g.as_str()) == anterior {
+        g.push('x');
+    }
+    g
+}
+
+/// CORR-B2: lo que recibe el persistidor.
+pub enum MensajeDiario {
+    /// Una observacion del lazo del inmune con su instante.
+    Observar {
+        ahora_ms: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    },
+    /// Hay un cambio sin acreditar (latch de la frontera, flujo): escribirlo.
+    Persistir,
+}
+
+/// Implementacion canonica de operator_lock_exists (god_engine.rs).
+/// CORR-B2 (T1): el STOP del operador. `STOP_TRADING.LOCK` en la carpeta de trabajo (`cwd`, ruta
+/// relativa si va vacia) o en la del ejecutable.
+pub fn candado_del_operador(cwd: &std::path::Path, carpeta_exe: Option<&std::path::Path>) -> bool {
+    const ARCHIVO: &str = "STOP_TRADING.LOCK";
+    cwd.join(ARCHIVO).exists() || carpeta_exe.is_some_and(|d| d.join(ARCHIVO).exists())
+}
+
+/// Causa de la retencion mientras el estado diario no esta escrito por completo.
+pub const CAUSA_PERSISTENCIA_NO_ACREDITADA: &str = "PERSISTENCIA_NO_ACREDITADA";
+/// Causa de la retencion tras un reinicio sin cierre limpio acreditado.
+pub const CAUSA_REINICIO_SIN_ACREDITAR: &str = "REINICIO_SIN_ACREDITAR";
+/// CORR-B2b: causa de la retencion mientras el persistidor no aplico una observacion entregada.
+pub const CAUSA_OBSERVACION_PENDIENTE: &str = "OBSERVACION_PENDIENTE";
+/// CORR-B3/B4: causa del cierre sin confirmar cuando hubo rechazos por admision cerrada o
+/// incertidumbres (cupo soltado sin resolver).
+pub const CAUSA_CAMBIO_TRAS_SELLO: &str = "CAMBIO_TRAS_SELLO";
+/// CORR-B4: la admision esta cerrada (cierre en curso o confirmado): la entrada se rechaza.
+pub const CAUSA_ADMISION_CERRADA: &str = "ADMISION_CERRADA";
+/// CORR-B4: el cierre no obtuvo la quietud de productores y entradas dentro del plazo.
+pub const CAUSA_SIN_QUIETUD: &str = "SIN_QUIETUD";
+/// CORR-B4: la generacion de esta ejecucion no quedo instalada en disco (aperturas retenidas).
+pub const CAUSA_GENERACION_NO_ACTIVA: &str = "GENERACION_NO_ACTIVA";
+
+/// CORR-B4: plazo de las esperas del cierre diario en el apagado del host. Es el techo de espera
+/// del inmune que ya existe (`aplanado_inmune::TECHO_ESPERA_MS`), una cota operativa y NO una
+/// latencia medida del drenaje (N/D). La seguridad no depende de el: si vence, no hay
+/// confirmacion y el arranque retiene el dia.
+pub const PLAZO_CIERRE_DIARIO_MS: u64 = execution_engine::aplanado_inmune::TECHO_ESPERA_MS;
 
 /// Reloj de pared UTC en ms (el dia UTC de la guarda).
 pub fn reloj_utc_ms() -> u64 {
@@ -66,37 +334,759 @@ pub fn reloj_utc_ms() -> u64 {
         .unwrap_or(0)
 }
 
-impl GuardaDiariaHost {
-    /// Recupera el estado de hoy de `cuenta` desde `ruta` (reinicio: misma base y latch).
-    pub fn recuperar(cuenta: u64, ruta: std::path::PathBuf, reloj_ms: fn() -> u64) -> Self {
-        let guarda = risk_engine::perdida_diaria::GuardaDiaria::recuperar(cuenta, &ruta, reloj_ms());
-        Self { guarda: Mutex::new(guarda), ruta, reloj_ms, ultimo_aviso: Mutex::new(None) }
+/// CORR-B4: cupo de admision de una entrada. Se toma ANTES de leer la fase; al soltarse (ultimo
+/// efecto) un cupo sin resolver cuenta como incertidumbre.
+struct Admision<'a> {
+    g: &'a GuardaDiariaHost,
+    abierta: bool,
+    resuelta: bool,
+}
+
+impl Admision<'_> {
+    /// Rechazo por admision cerrada: se cuenta y DESPUES se suelta el cupo (al salir).
+    fn rechazar(mut self) {
+        // AB8 (H3): punto de pausa de las pruebas del modulo, inmediatamente antes de contar (solo
+        // existe en las pruebas del modulo: sin espera ni E/S en el camino productivo). Va como
+        // `any(test)` porque varios contratos separan la produccion en la primera marca de pruebas.
+        // El aviso `non_minimal_cfg` se permite a proposito: `tests/demo_day_loss_contract.rs`
+        // (`demo_day_loss_b5_el_veto_solo_esta_en_las_aperturas`) corta `host_oms.rs` en su primera
+        // marca de pruebas y busca sus anclas despues de esta linea; con la marca simple aqui, su
+        // parte de produccion acabaria antes y esa prueba fallaria.
+        #[allow(clippy::non_minimal_cfg)]
+        #[cfg(any(test))]
+        pruebas_ab8::pausa_antes_de_contar_el_rechazo();
+        self.g.rechazos.fetch_add(1, Ordering::SeqCst);
+        self.resuelta = true;
     }
 
-    fn persistir(&self, guarda: &risk_engine::perdida_diaria::GuardaDiaria) -> Result<(), String> {
-        match guarda.estado.as_ref() {
-            Some(estado) => risk_engine::perdida_diaria::guardar_estado(&self.ruta, estado)
-                .map_err(|e| format!("estado diario no persistido: {e}")),
-            None => Ok(()),
+    fn completar(mut self) {
+        self.resuelta = true;
+    }
+}
+
+impl Drop for Admision<'_> {
+    fn drop(&mut self) {
+        if !self.resuelta {
+            self.g.rechazos.fetch_add(1, Ordering::SeqCst);
+        }
+        self.g.en_vuelo.fetch_sub(1, Ordering::SeqCst);
+        self.g.avisar_quietud();
+    }
+}
+
+/// CORR-B4: un productor registrado de la guarda (el lazo del inmune, el del income). Mientras
+/// vive, el cierre no se confirma. Se retira al soltarse; tras el retiro ya no puede publicar.
+pub struct ProductorDiario {
+    g: Arc<GuardaDiariaHost>,
+}
+
+impl ProductorDiario {
+    /// Abre un turno: el cupo se toma ANTES de leer la fase. Lo admitido en el turno se drena.
+    pub fn turno(&self) -> TurnoDiario<'_> {
+        TurnoDiario {
+            g: &self.g,
+            adm: self.g.admitir(),
         }
     }
 
-    /// Una observacion del lazo del inmune. Persiste si abrio el dia o puso el latch.
-    pub fn observar(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
-        let mut g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
-        let t = g.observar((self.reloj_ms)(), equity, pico, global_max_drawdown);
-        let persistido = match t {
-            risk_engine::perdida_diaria::Transicion::DiaAbierto(_)
-            | risk_engine::perdida_diaria::Transicion::Bloqueado => self.persistir(&g),
-            _ => Ok(()),
+    /// El cierre pidio el retiro: el productor publica lo que tenga y se suelta.
+    pub fn retiro_solicitado(&self) -> bool {
+        self.g.fase.load(Ordering::SeqCst) >= FASE_RETIRANDO
+    }
+
+    /// Vuelve cuando el cierre pide el retiro (para esperas largas, como el tick del income).
+    pub async fn retiro_pedido(&self) {
+        loop {
+            // `notify_waiters` despierta a un `Notified` creado antes de la llamada.
+            let aviso = self.g.retiro.notified();
+            if self.retiro_solicitado() {
+                return;
+            }
+            aviso.await;
+        }
+    }
+}
+
+impl Drop for ProductorDiario {
+    fn drop(&mut self) {
+        self.g.vivos.fetch_sub(1, Ordering::SeqCst);
+        self.g.avisar_quietud();
+    }
+}
+
+/// CORR-B4: el turno de un productor (su cupo). `completar` lo resuelve; soltarlo sin completar
+/// (cancelacion, panico) cuenta como incertidumbre y el cierre no se confirma.
+pub struct TurnoDiario<'a> {
+    g: &'a GuardaDiariaHost,
+    adm: Admision<'a>,
+}
+
+impl TurnoDiario<'_> {
+    /// La observacion del inmune, sin esperar (como `GuardaDiariaHost::observar_sin_esperar`).
+    pub fn observar_sin_esperar(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> bool {
+        let ahora_ms = (self.g.reloj_ms)();
+        if !self.adm.abierta {
+            self.g.rechazos.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
+        self.g
+            .entregar_observacion(ahora_ms, equity, pico, global_max_drawdown)
+    }
+
+    /// Un flujo externo del income dentro del turno de su pasada.
+    pub fn registrar_flujo(
+        &self,
+        tiempo_ms: u64,
+        id: u64,
+        activo: &str,
+        importe: f64,
+    ) -> Result<(), String> {
+        if !self.adm.abierta {
+            self.g.rechazos.fetch_add(1, Ordering::SeqCst);
+            return Err(format!(
+                "{CAUSA_ADMISION_CERRADA}: flujo {id} con el cierre diario en curso"
+            ));
+        }
+        self.g
+            .registrar_flujo_admitido(tiempo_ms, id, activo, importe)
+    }
+
+    pub fn retiro_solicitado(&self) -> bool {
+        self.g.fase.load(Ordering::SeqCst) >= FASE_RETIRANDO
+    }
+
+    /// El turno termino lo que tenia que publicar.
+    pub fn completar(self) {
+        self.adm.completar();
+    }
+}
+
+/// CORR-B4: el paso diario del lazo del inmune (la MISMA funcion que llama el binario): un turno
+/// con la observacion de la equity y el pico del paso del freno. Si el cierre pidio el retiro, el
+/// productor se suelta despues de publicar (ya no publica mas). Solo atomicos y el canal del
+/// persistidor: no espera al mutex diario ni al disco.
+pub fn paso_diario_del_inmune(
+    productor: &mut Option<ProductorDiario>,
+    equity: f64,
+    pico: f64,
+    global_max_drawdown: f64,
+) -> bool {
+    let Some(p) = productor.as_ref() else {
+        return false;
+    };
+    let g = p.turno();
+    let entregada = g.observar_sin_esperar(equity, pico, global_max_drawdown);
+    let retirar = g.retiro_solicitado();
+    g.completar();
+    if retirar {
+        *productor = None;
+    }
+    entregada
+}
+
+/// AB8 (H1): la vuelta del lazo del inmune ya disparado (`latched`), la MISMA funcion que llama el
+/// binario antes de su `continue`. Primero atiende el retiro diario: en esta rama no queda ningun
+/// turno guardado entre vueltas (`paso_diario_del_inmune` abre y completa el suyo antes del
+/// disparo), asi que el productor se suelta sin publicar otra observacion; lo ya encolado lo drena
+/// el cierre (espera de `pendientes`). Despues corre el reintento del aplanado, que no depende del
+/// retiro ni de la E/S diaria: el latch, el kill-switch y los reintentos siguen igual.
+pub async fn vuelta_del_inmune_disparado<F: std::future::Future<Output = ()>>(
+    productor: &mut Option<ProductorDiario>,
+    reintento: F,
+) {
+    if productor
+        .as_ref()
+        .is_some_and(ProductorDiario::retiro_solicitado)
+    {
+        *productor = None;
+    }
+    reintento.await;
+}
+
+/// AB8: la cabecera de cada vuelta del lazo del income (la MISMA funcion que llama el binario al
+/// empezar la vuelta, tambien tras un `continue`): resuelve el turno de la pasada anterior,
+/// atiende el retiro pedido por el cierre (antes y durante la espera del tick) y abre el turno de
+/// la pasada nueva antes de la era, del ejecutor y de la consulta REST. `false`: salir del lazo
+/// (el productor se retira al soltarse).
+pub async fn vuelta_del_income<'p, F: std::future::Future>(
+    productor: Option<&'p ProductorDiario>,
+    turno: &mut Option<TurnoDiario<'p>>,
+    tick: F,
+) -> bool {
+    if let Some(t) = turno.take() {
+        t.completar();
+    }
+    let Some(p) = productor else {
+        tick.await;
+        return true;
+    };
+    if p.retiro_solicitado() {
+        return false;
+    }
+    tokio::select! {
+        _ = tick => {}
+        _ = p.retiro_pedido() => return false,
+    }
+    *turno = Some(p.turno());
+    true
+}
+
+/// AB8 (H2): el tramo final del apagado del host, la MISMA funcion que llama el binario: el
+/// aplanado (va antes y no depende del cierre diario), el cierre ordenado de la guarda diaria si
+/// existe (`cerrar_limpio` con su plazo), lo que el host hace despues (estado aprendido, embudo) y
+/// la salida. El binario pasa sus colaboradores reales y `std::process::exit`; las pruebas, otros
+/// controlados, con la guarda, el cierre y el almacen reales. `aviso` recibe la linea del cierre.
+/// Lo que devuelve `aplanar` (la guarda del aplanado final) sigue vivo hasta la salida.
+pub fn apagado_del_host<A, R>(
+    aplanar: impl FnOnce() -> A,
+    guarda: Option<&GuardaDiariaHost>,
+    plazo: std::time::Duration,
+    aviso: impl Fn(String),
+    despues: impl FnOnce(),
+    salir: impl FnOnce() -> R,
+) -> R {
+    let _aplanado = aplanar();
+    if let Some(g) = guarda {
+        match g.cerrar_limpio(plazo) {
+            Ok(()) => aviso("🛡️ [DIA-UTC] cierre limpio confirmado".to_string()),
+            Err(e) => aviso(format!(
+                "🛡️ [DIA-UTC] cierre sin confirmar (el arranque del dia retiene): {e}"
+            )),
+        }
+    }
+    despues();
+    salir()
+}
+
+impl GuardaDiariaHost {
+    /// Recupera el estado de hoy de `cuenta` desde `ruta` (reinicio: misma base y latch).
+    pub fn recuperar(cuenta: u64, ruta: std::path::PathBuf, reloj_ms: fn() -> u64) -> Self {
+        Self::recuperar_con_almacen(cuenta, ruta, reloj_ms, Arc::new(AlmacenDisco))
+    }
+
+    /// `recuperar` con el almacen dado (pruebas de disco detenido, roto o parcial).
+    pub fn recuperar_con_almacen(
+        cuenta: u64,
+        ruta: std::path::PathBuf,
+        reloj_ms: fn() -> u64,
+        almacen: Arc<dyn AlmacenDiario>,
+    ) -> Self {
+        use risk_engine::perdida_diaria as pd;
+        let ahora = reloj_ms();
+        let dia = pd::dia_utc(ahora);
+        let mut guarda = pd::GuardaDiaria::recuperar(cuenta, &ruta, ahora);
+        let tmp = ruta.with_extension("tmp");
+        let cierre = ruta.with_extension("cierre");
+        let registro = ruta.with_extension("generacion");
+        // CORR-B1: un renombrado fallido deja el estado nuevo en el temporal. Si es de hoy, de esta
+        // cuenta y trae el latch, manda (el latch nunca se pierde por un renombrado).
+        if let Ok(Some(t)) = pd::cargar_estado(&tmp, cuenta, dia) {
+            if t.bloqueado && !guarda.estado.as_ref().is_some_and(|e| e.bloqueado) {
+                guarda.estado = Some(t);
+            }
+        }
+        // CORR-B4: el registro de la ejecucion anterior y su recibo. Una lectura dudosa no prueba
+        // nada (retiene).
+        let (confirmada, anterior) = match almacen.leer(&registro) {
+            Ok(Some(b)) => (
+                generacion_confirmada(&b, cuenta),
+                std::str::from_utf8(&b).ok().and_then(|t| {
+                    t.split(' ')
+                        .find_map(|c| c.strip_prefix("generacion="))
+                        .map(str::to_string)
+                }),
+            ),
+            _ => (None, None),
         };
+        let mut reinicio_sin_acreditar = None;
+        if let Some(e) = guarda.estado.as_ref() {
+            if !e.bloqueado {
+                let sin_temporal = matches!(almacen.existe(&tmp), Ok(false));
+                let limpio = sin_temporal
+                    && confirmada.as_deref().is_some_and(|gen| {
+                        matches!(almacen.leer(&cierre), Ok(Some(b)) if recibo_valido(&b, e, gen))
+                    });
+                if !limpio {
+                    reinicio_sin_acreditar = Some(dia);
+                }
+            }
+        }
+        // CORR-B4: generacion nueva ACTIVA, duradera, ANTES de admitir actividad: consume la
+        // confirmacion anterior (la aceptacion es de un solo uso). Si no queda instalada, el dia
+        // abierto sin latch se retiene y las aperturas quedan cerradas hasta instalarla.
+        let generacion = generacion_nueva(anterior.as_deref());
+        let activa = almacen
+            .publicar(
+                &registro,
+                registro_de_ejecucion(cuenta, &generacion, false).as_bytes(),
+            )
+            .is_ok();
+        if !activa && guarda.estado.as_ref().is_some_and(|e| !e.bloqueado) {
+            reinicio_sin_acreditar = Some(dia);
+        }
+        // Higiene: el recibo anterior ya es de otra generacion; si no se borra, no vale igual.
+        let _ = almacen.borrar(&cierre);
+        // Lo recuperado se vuelve a escribir antes de acreditarse (version 1, acreditada 0).
+        let version = u64::from(guarda.estado.is_some());
+        Self {
+            guarda: Mutex::new(guarda),
+            ruta,
+            cuenta,
+            reloj_ms,
+            ultimo_aviso: Mutex::new(None),
+            version: std::sync::atomic::AtomicU64::new(version),
+            acreditada: std::sync::atomic::AtomicU64::new(0),
+            escritor: Mutex::new(()),
+            error_persistencia: Mutex::new(None),
+            reinicio_sin_acreditar,
+            almacen,
+            persistidor: std::sync::OnceLock::new(),
+            pendientes: std::sync::atomic::AtomicU64::new(0),
+            fase: std::sync::atomic::AtomicU8::new(FASE_ABIERTA),
+            en_vuelo: std::sync::atomic::AtomicU64::new(0),
+            vivos: std::sync::atomic::AtomicU64::new(0),
+            rechazos: std::sync::atomic::AtomicU64::new(0),
+            esperando: AtomicBool::new(false),
+            quietud: (Mutex::new(()), std::sync::Condvar::new()),
+            retiro: Notify::new(),
+            generacion,
+            activa: AtomicBool::new(activa),
+        }
+    }
+
+    /// CORR-B4: registra un productor (antes de que pueda publicar). `None` si el cierre ya pidio
+    /// el retiro: el contador sube ANTES de leer la fase (pareado SeqCst con el cierre).
+    pub fn productor(self: &Arc<Self>) -> Option<ProductorDiario> {
+        self.vivos.fetch_add(1, Ordering::SeqCst);
+        if self.fase.load(Ordering::SeqCst) != FASE_ABIERTA {
+            self.vivos.fetch_sub(1, Ordering::SeqCst);
+            self.avisar_quietud();
+            return None;
+        }
+        Some(ProductorDiario {
+            g: Arc::clone(self),
+        })
+    }
+
+    /// CORR-B4: toma el cupo y DESPUES lee la fase.
+    fn admitir(&self) -> Admision<'_> {
+        self.en_vuelo.fetch_add(1, Ordering::SeqCst);
+        let abierta = self.fase.load(Ordering::SeqCst) <= FASE_RETIRANDO;
+        Admision {
+            g: self,
+            abierta,
+            resuelta: false,
+        }
+    }
+
+    /// CORR-B4: despierta al cierre que espera quietud (solo si espera: fuera del apagado, ningun
+    /// productor toma este mutex).
+    fn avisar_quietud(&self) {
+        if self.esperando.load(Ordering::SeqCst) {
+            drop(self.quietud.0.lock().unwrap_or_else(|p| p.into_inner()));
+            self.quietud.1.notify_all();
+        }
+    }
+
+    /// CORR-B4: espera hasta `hasta` (reloj monotono del plazo, distinto del reloj UTC diario) a
+    /// que se cumpla `cond`.
+    fn esperar_hasta(&self, hasta: std::time::Instant, cond: impl Fn(&Self) -> bool) -> bool {
+        self.esperando.store(true, Ordering::SeqCst);
+        let mut m = self.quietud.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if cond(self) {
+                return true;
+            }
+            let ahora = std::time::Instant::now();
+            if ahora >= hasta {
+                return false;
+            }
+            m = self
+                .quietud
+                .1
+                .wait_timeout(m, hasta - ahora)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// CORR-B2: lanza el persistidor (una vez). Recibe las observaciones del inmune y los avisos
+    /// de cambio; aplica cada observacion (CPU), escribe lo pendiente y reintenta cada segundo
+    /// mientras no este acreditado. `aviso` recibe las lineas de telemetria.
+    pub fn iniciar_persistidor(self: &Arc<Self>, aviso: Box<dyn Fn(String) + Send>) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel::<MensajeDiario>();
+        if self.persistidor.set(tx).is_err() {
+            return false;
+        }
+        let guarda = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("guarda-diaria".into())
+            .spawn(move || loop {
+                let linea = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Ok(MensajeDiario::Observar {
+                        ahora_ms,
+                        equity,
+                        pico,
+                        global_max_drawdown,
+                    }) => {
+                        // CORR-B4: una observacion de la cola ya tenia admision: se aplica aunque
+                        // la admision se haya cerrado despues (drenaje).
+                        let l = guarda.observar_aplicando_con_aviso(
+                            ahora_ms,
+                            equity,
+                            pico,
+                            global_max_drawdown,
+                        );
+                        // CORR-B2b: aplicada (y su escritura intentada): deja de estar pendiente.
+                        guarda.pendientes.fetch_sub(1, Ordering::SeqCst);
+                        guarda.avisar_quietud();
+                        l
+                    }
+                    Ok(MensajeDiario::Persistir)
+                    | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if guarda.escrito() && guarda.activa.load(Ordering::SeqCst) {
+                            None
+                        } else {
+                            let p = guarda.persistir_pendiente();
+                            guarda.aviso_unico(None, p)
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if let Some(l) = linea {
+                    aviso(l);
+                }
+            })
+            .is_ok()
+    }
+
+    /// CORR-B2: la observacion SIN esperar: se entrega al persistidor y vuelve. No toma el mutex
+    /// del estado diario ni el del escritor, ni hace E/S. Sin persistidor se descarta (false).
+    ///
+    /// CORR-B4: con cupo de admision (tomado antes de leer la fase, soltado al final). Con la
+    /// admision cerrada la observacion se rechaza y se cuenta: el cierre no se confirma.
+    pub fn observar_sin_esperar(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> bool {
+        let adm = self.admitir();
+        let ahora_ms = (self.reloj_ms)();
+        if !adm.abierta {
+            adm.rechazar();
+            return false;
+        }
+        let entregada = self.entregar_observacion(ahora_ms, equity, pico, global_max_drawdown);
+        adm.completar();
+        entregada
+    }
+
+    /// CORR-B2b: marca pendiente (un atomico) y entrega al persistidor. El llamante tiene cupo.
+    fn entregar_observacion(
+        &self,
+        ahora_ms: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> bool {
+        match self.persistidor.get() {
+            Some(tx) => {
+                self.pendientes.fetch_add(1, Ordering::SeqCst);
+                let entregada = tx
+                    .send(MensajeDiario::Observar {
+                        ahora_ms,
+                        equity,
+                        pico,
+                        global_max_drawdown,
+                    })
+                    .is_ok();
+                if !entregada {
+                    // Sin consumidor no queda nada pendiente de el.
+                    self.pendientes.fetch_sub(1, Ordering::SeqCst);
+                    self.avisar_quietud();
+                }
+                entregada
+            }
+            None => false,
+        }
+    }
+
+    /// CORR-B2b: observaciones entregadas al persistidor que aun no aplico.
+    pub fn observaciones_pendientes(&self) -> u64 {
+        self.pendientes.load(Ordering::SeqCst)
+    }
+
+    /// CORR-B4: rechazos por admision cerrada e incertidumbres de este proceso (registro).
+    pub fn rechazos_del_cierre(&self) -> u64 {
+        self.rechazos.load(Ordering::SeqCst)
+    }
+
+    /// CORR-B4: productores registrados aun sin retirar y cupos en vuelo (registro).
+    pub fn productores_vivos(&self) -> u64 {
+        self.vivos.load(Ordering::SeqCst)
+    }
+
+    pub fn cupos_en_vuelo(&self) -> u64 {
+        self.en_vuelo.load(Ordering::SeqCst)
+    }
+
+    /// CORR-B4: el cierre de esta ejecucion quedo confirmado.
+    pub fn cierre_confirmado(&self) -> bool {
+        self.fase.load(Ordering::SeqCst) == FASE_CERRADA
+    }
+
+    /// Avisa al persistidor de un cambio sin acreditar (si existe).
+    fn avisar_cambio(&self) -> bool {
+        self.persistidor
+            .get()
+            .is_some_and(|tx| tx.send(MensajeDiario::Persistir).is_ok())
+    }
+
+    /// Aplica `f` al estado bajo su mutex (solo CPU) y sube la version si el estado cambio. El
+    /// llamante tiene cupo de admision o es el persistidor aplicando lo ya admitido.
+    fn cambiar<R>(&self, f: impl FnOnce(&mut risk_engine::perdida_diaria::GuardaDiaria) -> R) -> R {
+        let mut g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
+        let antes = g.estado.clone();
+        let r = f(&mut g);
+        if g.estado != antes {
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
+        r
+    }
+
+    /// El estado vigente esta escrito por completo en disco, no queda ninguna observacion
+    /// entregada sin aplicar (CORR-B2b) y la generacion de esta ejecucion esta instalada (CORR-B4).
+    pub fn acreditado(&self) -> bool {
+        self.observaciones_pendientes() == 0 && self.escrito() && self.activa.load(Ordering::SeqCst)
+    }
+
+    /// El estado aplicado en memoria esta escrito por completo (sin mirar la cola).
+    fn escrito(&self) -> bool {
+        self.version.load(Ordering::Acquire) == self.acreditada.load(Ordering::Acquire)
+    }
+
+    /// Ultimo error de persistencia (registro).
+    pub fn error_de_persistencia(&self) -> Option<String> {
+        self.error_persistencia
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// CORR-B1: escribe la ultima version del estado si no esta acreditada (reintento). La E/S
+    /// corre fuera del mutex del estado, bajo el candado del escritor; solo una escritura completa
+    /// acredita la version que se copio. CORR-B4: reintenta tambien instalar la generacion ACTIVA.
+    pub fn persistir_pendiente(&self) -> Result<(), String> {
+        let _escritor = self.escritor.lock().unwrap_or_else(|p| p.into_inner());
+        let activacion = if self.activa.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            let registro = self.ruta.with_extension("generacion");
+            match self.almacen.publicar(&registro, registro_de_ejecucion(self.cuenta, &self.generacion, false).as_bytes()) {
+                Ok(()) => {
+                    self.activa.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(e) => Err(format!("{CAUSA_PERSISTENCIA_NO_ACREDITADA}: {CAUSA_GENERACION_NO_ACTIVA} ({e}); aperturas retenidas, se reintenta")),
+            }
+        };
+        let (version, estado) = {
+            let g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
+            (self.version.load(Ordering::Acquire), g.estado.clone())
+        };
+        let r = if version == self.acreditada.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            let r = match estado.as_ref() {
+                Some(e) => self.almacen.guardar(&self.ruta, e)
+                    .map_err(|e| format!("{CAUSA_PERSISTENCIA_NO_ACREDITADA}: estado diario no persistido ({e}); aperturas retenidas, se reintenta")),
+                None => Ok(()),
+            };
+            if r.is_ok() {
+                self.acreditada.fetch_max(version, Ordering::AcqRel);
+            }
+            r
+        };
+        let r = r.and(activacion);
+        let mut error = self
+            .error_persistencia
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match &r {
+            Ok(()) => *error = None,
+            Err(e) => *error = Some(e.clone()),
+        }
+        r
+    }
+
+    /// CORR-B1/B4: cierre ordenado. Confirma el dia de esta generacion solo con quietud demostrada:
+    /// 1. pide el retiro a los productores y espera a que todos se retiren;
+    /// 2. cierra la admision (no se reabre, ni si vence el plazo);
+    /// 3. espera los cupos en vuelo y el drenaje de la cola (lo admitido se aplica);
+    /// 4. exige cero rechazos e incertidumbres, la generacion ACTIVA y el estado acreditado;
+    /// 5. publica el recibo de esta generacion (escrito, sincronizado y verificado) y por ultimo la
+    ///    confirmacion en el registro de ejecucion.
+    ///
+    /// `plazo` acota las esperas de 1 y 3 (reloj monotono). Si vence, o falla cualquier paso, no
+    /// hay confirmacion: el registro sigue ACTIVA y el siguiente arranque retiene el dia. Un
+    /// reintento es posible (la admision sigue cerrada). Tras `Ok`, nada cambia el estado.
+    pub fn cerrar_limpio(&self, plazo: std::time::Duration) -> Result<(), String> {
+        let hasta = std::time::Instant::now() + plazo;
+        if self.fase.load(Ordering::SeqCst) == FASE_CERRADA {
+            return Ok(());
+        }
+        let _ = self.fase.compare_exchange(
+            FASE_ABIERTA,
+            FASE_RETIRANDO,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.retiro.notify_waiters();
+        let retirados = self.esperar_hasta(hasta, |g| g.vivos.load(Ordering::SeqCst) == 0);
+        let _ = self.fase.compare_exchange(
+            FASE_RETIRANDO,
+            FASE_CERRANDO,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        if !retirados {
+            return Err(format!(
+                "{CAUSA_SIN_QUIETUD}: {} productor(es) sin retirarse en el plazo; sin cierre limpio",
+                self.vivos.load(Ordering::SeqCst)
+            ));
+        }
+        // El cupo se lee ANTES que la cola: una entrada entrega a la cola antes de soltar su cupo.
+        let quieto = self.esperar_hasta(hasta, |g| {
+            g.en_vuelo.load(Ordering::SeqCst) == 0 && g.pendientes.load(Ordering::SeqCst) == 0
+        });
+        if !quieto {
+            let pendientes = self.observaciones_pendientes();
+            return Err(if pendientes > 0 {
+                format!("{CAUSA_OBSERVACION_PENDIENTE}: {pendientes} observacion(es) sin aplicar en el plazo; sin cierre limpio")
+            } else {
+                format!(
+                    "{CAUSA_SIN_QUIETUD}: {} entrada(s) en vuelo en el plazo; sin cierre limpio",
+                    self.cupos_en_vuelo()
+                )
+            });
+        }
+        let rechazos = self.rechazos.load(Ordering::SeqCst);
+        if rechazos > 0 {
+            return Err(format!(
+                "{CAUSA_CAMBIO_TRAS_SELLO}: {rechazos} rechazo(s) o incertidumbre(s) con la admision cerrada; sin cierre limpio"
+            ));
+        }
+        self.persistir_pendiente()?;
+        let _escritor = self.escritor.lock().unwrap_or_else(|p| p.into_inner());
+        let (version, estado) = {
+            let g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
+            (self.version.load(Ordering::Acquire), g.estado.clone())
+        };
+        if !self.escrito() || self.observaciones_pendientes() > 0 {
+            return Err(format!(
+                "{CAUSA_PERSISTENCIA_NO_ACREDITADA}: cambio posterior sin acreditar"
+            ));
+        }
+        if !self.activa.load(Ordering::SeqCst) {
+            return Err(format!("{CAUSA_GENERACION_NO_ACTIVA}: la generacion de esta ejecucion no esta instalada; sin cierre limpio"));
+        }
+        if let Some(e) = estado {
+            self.almacen
+                .publicar(
+                    &self.ruta.with_extension("cierre"),
+                    recibo_de_cierre(&e, &self.generacion, version).as_bytes(),
+                )
+                .map_err(|e| format!("cierre diario no escrito ({e}); sin cierre limpio"))?;
+        }
+        self.almacen
+            .publicar(
+                &self.ruta.with_extension("generacion"),
+                registro_de_ejecucion(self.cuenta, &self.generacion, true).as_bytes(),
+            )
+            .map_err(|e| format!("confirmacion del cierre no escrita ({e}); sin cierre limpio"))?;
+        self.fase.store(FASE_CERRADA, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Una observacion del lazo del inmune y el reintento de lo pendiente (sincrona, con cupo).
+    pub fn observar(
+        &self,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
+        let adm = self.admitir();
+        let ahora = (self.reloj_ms)();
+        self.observar_admitida(adm, ahora, equity, pico, global_max_drawdown)
+    }
+
+    /// `observar` con el instante de la observacion.
+    pub fn observar_en(
+        &self,
+        ahora: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
+        let adm = self.admitir();
+        self.observar_admitida(adm, ahora, equity, pico, global_max_drawdown)
+    }
+
+    fn observar_admitida(
+        &self,
+        adm: Admision<'_>,
+        ahora: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
+        if !adm.abierta {
+            adm.rechazar();
+            return (
+                risk_engine::perdida_diaria::Transicion::Nada,
+                Err(format!(
+                    "{CAUSA_ADMISION_CERRADA}: observacion con el cierre diario en curso"
+                )),
+            );
+        }
+        let r = self.observar_aplicando(ahora, equity, pico, global_max_drawdown);
+        adm.completar();
+        r
+    }
+
+    /// Aplica una observacion ya admitida y escribe lo pendiente.
+    fn observar_aplicando(
+        &self,
+        ahora: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
+        let t = self.cambiar(|g| g.observar(ahora, equity, pico, global_max_drawdown));
+        let persistido = self.persistir_pendiente();
         (t, persistido)
     }
 
     /// `observar` y la linea de telemetria si el estado cambio (una por cambio, no por ciclo).
     pub fn observar_con_aviso(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> Option<String> {
+        let adm = self.admitir();
+        let ahora = (self.reloj_ms)();
+        if !adm.abierta {
+            adm.rechazar();
+            return Some(format!(
+                "{CAUSA_ADMISION_CERRADA}: observacion con el cierre diario en curso"
+            ));
+        }
+        let l = self.observar_aplicando_con_aviso(ahora, equity, pico, global_max_drawdown);
+        adm.completar();
+        l
+    }
+
+    fn observar_aplicando_con_aviso(
+        &self,
+        ahora: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> Option<String> {
         use risk_engine::perdida_diaria::Transicion;
-        let (t, persistido) = self.observar(equity, pico, global_max_drawdown);
+        let (t, persistido) = self.observar_aplicando(ahora, equity, pico, global_max_drawdown);
         let linea = match &t {
             Transicion::DiaAbierto(p) => Some(format!(
                 "DIA_ABIERTO q_D={:.6} h={:.6} f_sizing={:.6} d_duro={:.6} d_unidad={:.10} d_restante={:.10} d_D={:.10} B_D={:.8} USDT",
@@ -107,11 +1097,25 @@ impl GuardaDiariaHost {
             Transicion::RelojRegresivo => Some("RELOJ_REGRESIVO: observacion ignorada, estado conservado".to_string()),
             Transicion::Nada => None,
         };
+        self.aviso_unico(linea, persistido)
+    }
+
+    /// La linea de telemetria de una transicion y de su persistencia, una vez por cambio de linea.
+    fn aviso_unico(&self, linea: Option<String>, persistido: Result<(), String>) -> Option<String> {
+        // CORR-B1: el fallo de persistencia se registra aunque no haya transicion (una vez por
+        // cambio de linea), y su recuperacion tambien.
+        let mut ultimo = self.ultimo_aviso.lock().unwrap_or_else(|p| p.into_inner());
+        let fallaba = ultimo
+            .as_deref()
+            .is_some_and(|l| l.contains(CAUSA_PERSISTENCIA_NO_ACREDITADA));
         let linea = match (linea, persistido) {
             (Some(l), Err(e)) => Some(format!("{l} ({e})")),
-            (l, _) => l,
+            (None, Err(e)) => Some(e),
+            (None, Ok(())) if fallaba => {
+                Some("PERSISTENCIA_ACREDITADA: estado diario escrito por completo".to_string())
+            }
+            (l, Ok(())) => l,
         };
-        let mut ultimo = self.ultimo_aviso.lock().unwrap_or_else(|p| p.into_inner());
         match linea {
             Some(l) if ultimo.as_deref() != Some(l.as_str()) => {
                 *ultimo = Some(l.clone());
@@ -121,11 +1125,34 @@ impl GuardaDiariaHost {
         }
     }
 
-    /// Flujo externo de la cuenta (`/fapi/v1/income`), con su instante del venue.
+    /// Flujo externo de la cuenta (`/fapi/v1/income`), con su instante del venue (con cupo).
     pub fn registrar_flujo(&self, tiempo_ms: u64, id: u64, activo: &str, importe: f64) -> Result<(), String> {
-        let mut g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
-        let r = g.registrar_flujo(tiempo_ms, id, activo, importe);
-        let p = self.persistir(&g);
+        let adm = self.admitir();
+        if !adm.abierta {
+            adm.rechazar();
+            return Err(format!(
+                "{CAUSA_ADMISION_CERRADA}: flujo {id} con el cierre diario en curso"
+            ));
+        }
+        let r = self.registrar_flujo_admitido(tiempo_ms, id, activo, importe);
+        adm.completar();
+        r
+    }
+
+    fn registrar_flujo_admitido(
+        &self,
+        tiempo_ms: u64,
+        id: u64,
+        activo: &str,
+        importe: f64,
+    ) -> Result<(), String> {
+        let r = self.cambiar(|g| g.registrar_flujo(tiempo_ms, id, activo, importe));
+        // CORR-B2: con persistidor, el lazo del income (que tambien evalua el FEE-BREAKER) no
+        // espera al disco: avisa y sigue; las aperturas quedan retenidas hasta acreditar.
+        if !self.acreditado() && self.avisar_cambio() {
+            return r.map_err(|c| c.nombre().to_string());
+        }
+        let p = self.persistir_pendiente();
         r.map_err(|c| c.nombre().to_string()).and(p)
     }
 
@@ -135,16 +1162,70 @@ impl GuardaDiariaHost {
     }
 
     /// La decision para una apertura con la equity del freno de este instante. Persiste el latch.
+    /// CORR-B4: con cupo de admision, desde antes de leer la fase hasta terminar `cambiar`. Con la
+    /// admision cerrada la apertura se veta sin cambiar el estado y el rechazo se cuenta.
     pub fn permite_apertura(&self, arena: &GlobalArena) -> Result<(), String> {
-        let equity = arena.capital_exchange.load(Ordering::Acquire);
-        let mut g = self.guarda.lock().unwrap_or_else(|p| p.into_inner());
-        let antes = g.estado.as_ref().is_some_and(|e| e.bloqueado);
-        let decision = g.permite_apertura((self.reloj_ms)(), equity);
-        if !antes && g.estado.as_ref().is_some_and(|e| e.bloqueado) {
-            // El latch vale aunque la escritura falle (en memoria); el error se informa.
-            let _ = self.persistir(&g);
+        let adm = self.admitir();
+        let ahora = (self.reloj_ms)();
+        if !adm.abierta {
+            let bloqueado = self
+                .guarda
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .estado
+                .as_ref()
+                .is_some_and(|e| e.bloqueado);
+            adm.rechazar();
+            return Err(if bloqueado {
+                risk_engine::perdida_diaria::CODIGO_DAY_LOSS_LOCKED.to_string()
+            } else {
+                format!(
+                    "{} causa={CAUSA_ADMISION_CERRADA}",
+                    risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND
+                )
+            });
         }
-        match decision {
+        // CORR-B2b: la cola se lee ANTES de decidir. Si estaba vacia, toda observacion entregada
+        // antes ya esta aplicada en el estado que se evalua; si no, la apertura se retiene.
+        let pendientes = self.observaciones_pendientes();
+        let equity = arena.capital_exchange.load(Ordering::Acquire);
+        // CORR-B1: sin E/S aqui (corre bajo el candado de la sesion OMS). Un latch puesto aqui sube
+        // la version: queda en memoria (veta ya) y lo escribe el siguiente reintento.
+        let decision = self.cambiar(|g| g.permite_apertura(ahora, equity));
+        if !self.escrito() {
+            // CORR-B2: el persistidor lo escribe ya (sin E/S en este hilo).
+            let _ = self.avisar_cambio();
+        }
+        let r = match decision {
+            risk_engine::perdida_diaria::DecisionDiaria::Permitida
+                if self.reinicio_sin_acreditar
+                    == Some(risk_engine::perdida_diaria::dia_utc(ahora)) =>
+            {
+                Err(format!(
+                    "{} causa={CAUSA_REINICIO_SIN_ACREDITAR}",
+                    risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND
+                ))
+            }
+            risk_engine::perdida_diaria::DecisionDiaria::Permitida if pendientes > 0 => {
+                Err(format!(
+                    "{} causa={CAUSA_OBSERVACION_PENDIENTE}",
+                    risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND
+                ))
+            }
+            risk_engine::perdida_diaria::DecisionDiaria::Permitida if !self.escrito() => {
+                Err(format!(
+                    "{} causa={CAUSA_PERSISTENCIA_NO_ACREDITADA}",
+                    risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND
+                ))
+            }
+            risk_engine::perdida_diaria::DecisionDiaria::Permitida
+                if !self.activa.load(Ordering::SeqCst) =>
+            {
+                Err(format!(
+                    "{} causa={CAUSA_GENERACION_NO_ACTIVA}",
+                    risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND
+                ))
+            }
             risk_engine::perdida_diaria::DecisionDiaria::Permitida => Ok(()),
             risk_engine::perdida_diaria::DecisionDiaria::DayLossLocked => {
                 Err(risk_engine::perdida_diaria::CODIGO_DAY_LOSS_LOCKED.to_string())
@@ -154,7 +1235,9 @@ impl GuardaDiariaHost {
                 risk_engine::perdida_diaria::CODIGO_DAY_EQUITY_ND,
                 c.nombre()
             )),
-        }
+        };
+        adm.completar();
+        r
     }
 
     /// Copia del estado del dia (recibo y pruebas).
@@ -1681,4 +2764,193 @@ pub fn paso_del_freno_del_inmune(
         }
     }
     PasoDelFreno { cap, pico, ruta_del_pico, ambito, revision, error_de_marca }
+}
+#[cfg(test)]
+mod pruebas_ab8 {
+    //! AB8 (H3, N1 CODEX sobre AB7): el orden fino del rechazo con la admision cerrada. El punto de
+    //! pausa esta DENTRO de `Admision::rechazar`, inmediatamente antes de contar: el codigo sano
+    //! todavia posee el cupo ahi; una inversion que libera el cupo antes de contar ya lo solto al
+    //! llegar a la misma pausa. La entrada es la real (`observar_sin_esperar`), el cierre es el
+    //! real y el oraculo es el almacen y el arranque siguiente con otro objeto (mismo dia).
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+
+    type Pausa = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    thread_local! {
+        static PAUSA: RefCell<Option<Pausa>> = const { RefCell::new(None) };
+    }
+
+    /// El punto de pausa: solo en el hilo que la instalo, una vez.
+    pub(super) fn pausa_antes_de_contar_el_rechazo() {
+        if let Some((avisar, soltar)) = PAUSA.with(|p| p.borrow_mut().take()) {
+            let _ = avisar.send(());
+            let _ = soltar.recv();
+        }
+    }
+
+    /// Plazo del arnes (solo detecta un bloqueo; no ordena nada).
+    const LARGO: std::time::Duration = std::time::Duration::from_secs(30);
+    /// El mismo valor que `GMDD_GEN5` de tests/demo_defensa_sin_esperar_contract.rs:48.
+    const GMDD: f64 = 0.50;
+    static RELOJ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SERIE: Mutex<()> = Mutex::new(());
+
+    fn reloj() -> u64 {
+        RELOJ.load(Ordering::SeqCst)
+    }
+
+    fn carpeta(nombre: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d =
+            std::env::temp_dir().join(format!("tg_ab8_{nombre}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("carpeta");
+        d
+    }
+
+    /// Dia abierto, escrito y acreditado (disco real), con el persistidor lanzado y la admision ya
+    /// cerrada por un primer cierre sin confirmar (productor vivo, que despues se retira): registro
+    /// ACTIVA, estado acreditado, productores retirados y cola drenada.
+    fn admision_cerrada_sin_confirmar(
+        cuenta: u64,
+        dir: &std::path::Path,
+        dia: u64,
+    ) -> (Arc<GuardaDiariaHost>, std::path::PathBuf) {
+        let corte = dia * risk_engine::perdida_diaria::MS_POR_DIA_UTC;
+        RELOJ.store(corte - 1_000, Ordering::SeqCst);
+        let ruta = dir.join(format!("perdida_diaria_{cuenta}.txt"));
+        let g = Arc::new(GuardaDiariaHost::recuperar(cuenta, ruta.clone(), reloj));
+        g.publicar_evidencia(vec![(0.0, 0.0)]);
+        let _ = g.observar(100.0, 100.0, GMDD);
+        RELOJ.store(corte + 1_000, Ordering::SeqCst);
+        let (t, p) = g.observar(100.0, 100.0, GMDD);
+        assert!(
+            matches!(t, risk_engine::perdida_diaria::Transicion::DiaAbierto(_))
+                && p.is_ok()
+                && g.acreditado(),
+            "{t:?}"
+        );
+        assert!(g.iniciar_persistidor(Box::new(|_| {})), "persistidor");
+        RELOJ.store(corte + 2 * 3_600_000, Ordering::SeqCst);
+        let productor = g.productor().expect("productor");
+        let c0 = g
+            .cerrar_limpio(std::time::Duration::ZERO)
+            .expect_err("productor vivo: sin confirmar");
+        assert!(c0.contains(CAUSA_SIN_QUIETUD), "{c0}");
+        drop(productor);
+        assert_eq!(
+            (
+                g.productores_vivos(),
+                g.cupos_en_vuelo(),
+                g.observaciones_pendientes(),
+                g.rechazos_del_cierre()
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(g.acreditado() && !g.cierre_confirmado());
+        assert!(registro(&ruta).contains("estado=ACTIVA"), "registro ACTIVA");
+        (g, ruta)
+    }
+
+    fn registro(ruta: &std::path::Path) -> String {
+        std::fs::read_to_string(ruta.with_extension("generacion")).unwrap_or_default()
+    }
+
+    fn generacion(ruta: &std::path::Path) -> String {
+        registro(ruta)
+            .split_whitespace()
+            .find_map(|c| c.strip_prefix("generacion="))
+            .expect("generacion")
+            .to_string()
+    }
+
+    /// El arranque siguiente del mismo dia con otro objeto sobre el mismo disco: escribe lo
+    /// recuperado y devuelve la decision de apertura con la equity sana.
+    fn reinicio(cuenta: u64, ruta: &std::path::Path) -> Result<(), String> {
+        let g2 = GuardaDiariaHost::recuperar(cuenta, ruta.to_path_buf(), reloj);
+        assert!(
+            g2.persistir_pendiente().is_ok() && g2.acreditado(),
+            "reinicio: estado recuperado escrito"
+        );
+        let a = GlobalArena::build_in_own_stack(100.0);
+        a.capital_exchange.store(100.0, Ordering::SeqCst);
+        g2.permite_apertura(&a)
+    }
+
+    /// Rechazo detenido en la pausa, antes de contarse: el cierre de esa ventana no confirma (cupo
+    /// vivo), el almacen no tiene recibo ni confirmacion y el arranque retiene, todo observado con
+    /// la entrada aun pausada. Al soltarla, el rechazo contado impide el cierre posterior.
+    #[test]
+    fn ab8_h3_rechazo_pausado_antes_de_contar_con_el_cupo_vivo() {
+        let _s = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = carpeta("h3_rechazo");
+        let cuenta = 181;
+        let (g, ruta) = admision_cerrada_sin_confirmar(cuenta, &dir, 20_940);
+        let gen = generacion(&ruta);
+        let (avisar_tx, avisar_rx) = mpsc::channel::<()>();
+        let (soltar_tx, soltar_rx) = mpsc::channel::<()>();
+        let ge = Arc::clone(&g);
+        let entrada = std::thread::spawn(move || {
+            PAUSA.with(|p| *p.borrow_mut() = Some((avisar_tx, soltar_rx)));
+            ge.observar_sin_esperar(100.0, 100.0, GMDD)
+        });
+        avisar_rx
+            .recv_timeout(LARGO)
+            .expect("rechazo detenido antes de contar");
+        // Ventana: el rechazo aun no esta contado.
+        let c = g.cerrar_limpio(std::time::Duration::ZERO);
+        let registro_ventana = registro(&ruta);
+        let recibo_ventana = ruta.with_extension("cierre").exists();
+        let arranque_ventana = reinicio(cuenta, &ruta);
+        // Efecto primero (observado con la entrada pausada).
+        let m = arranque_ventana.expect_err("rechazo pausado sin contar: el arranque debe retener");
+        assert!(m.contains(CAUSA_REINICIO_SIN_ACREDITAR), "{m}");
+        assert!(
+            !registro_ventana.contains("estado=CONFIRMADA") && !recibo_ventana,
+            "sin confirmacion en la ventana: {registro_ventana}"
+        );
+        assert!(
+            c.as_ref().is_err_and(|m| m.contains(CAUSA_SIN_QUIETUD)),
+            "cupo vivo en la ventana ({c:?})"
+        );
+        assert!(!g.cierre_confirmado());
+        // Despues: se suelta, el rechazo queda contado y el cierre posterior no confirma.
+        soltar_tx.send(()).expect("soltar");
+        assert!(!entrada.join().expect("entrada"), "rechazada");
+        assert_eq!(g.rechazos_del_cierre(), 1);
+        let c2 = g
+            .cerrar_limpio(LARGO)
+            .expect_err("con el rechazo contado no hay confirmacion");
+        assert!(c2.contains(CAUSA_CAMBIO_TRAS_SELLO), "{c2}");
+        assert!(
+            !registro(&ruta).contains(&format!("generacion={gen} estado=CONFIRMADA")),
+            "la generacion de g nunca se confirmo"
+        );
+        assert!(!g.cierre_confirmado());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Control: la misma escena sin rechazo cierra, confirma su generacion y permite el reinicio.
+    #[test]
+    fn ab8_h3_control_sin_rechazo_confirma_y_permite_el_reinicio() {
+        let _s = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = carpeta("h3_control");
+        let cuenta = 182;
+        let (g, ruta) = admision_cerrada_sin_confirmar(cuenta, &dir, 20_941);
+        let gen = generacion(&ruta);
+        g.cerrar_limpio(LARGO)
+            .expect("sin rechazo: cierre confirmado");
+        assert!(
+            registro(&ruta).contains(&format!("generacion={gen} estado=CONFIRMADA")),
+            "{}",
+            registro(&ruta)
+        );
+        let r = reinicio(cuenta, &ruta);
+        assert!(r.is_ok(), "control: reinicio permitido ({r:?})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
