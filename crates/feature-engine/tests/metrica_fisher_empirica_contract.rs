@@ -168,3 +168,28 @@ fn ricci_continuidad_gaussiana_y_colas_normalizadas() {
         r_casi
     );
 }
+
+#[test]
+fn ricci_q_admite_sigma_del_orden_del_paso() {
+    // GLM-223: el paso del stencil era ABSOLUTO (H_POR_DEFECTO = 1e-3). Con
+    // un sigma del orden del paso (retornos intradía ~1e-3) el stencil
+    // anidado alcanza t2 = sigma - 2h <= 0, `score_q_gaussiana` rechaza
+    // sigma <= 0 y Ricci devolvía Err: el motor publicaba NaN. El paso debe
+    // ser relativo a la escala del punto.
+    let n = 8192;
+    let base = muestras_q_gaussiana(1.2, 0.0, 1.0, n, 0x5EED_0023);
+    let r_base = ricci_q_gaussiana(1.2, 0.0, 1.0, &base).expect("Ricci con sigma=1");
+    assert!(r_base.is_finite(), "R(sigma=1) no finito: {r_base}");
+
+    // La MISMA población reescalada a sigma = H_POR_DEFECTO: la curvatura de
+    // Ricci es adimensional e invariante de escala, así que R debe coincidir.
+    let sigma = 1e-3;
+    let escaladas: Vec<f64> = base.iter().map(|z| z * sigma).collect();
+    let r_escala = ricci_q_gaussiana(1.2, 0.0, sigma, &escaladas)
+        .expect("Ricci debe admitir sigma del orden de H_POR_DEFECTO");
+    assert!(r_escala.is_finite(), "R(sigma=1e-3) no finito: {r_escala}");
+    assert!(
+        (r_escala - r_base).abs() < 1e-2 * r_base.abs().max(1.0),
+        "R invariante de escala: R(1)={r_base}, R(1e-3)={r_escala}"
+    );
+}

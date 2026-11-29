@@ -133,10 +133,12 @@ pub fn ricci_q_gaussiana(
         let evaluacion: Vec<f64> = innovaciones.iter().map(|&u| t1 + t2 * u).collect();
         metrica_fisher_empirica(q, t1, t2, &evaluacion).unwrap_or([[f64::NAN; 2]; 2])
     };
-    crate::ricci_empirica::curvatura_ricci_2d(
-        metrica,
-        mu,
-        sigma,
-        crate::ricci_empirica::H_POR_DEFECTO,
-    )
+    // GLM-223: el paso del stencil debe ser RELATIVO a la escala del punto.
+    // Con el paso fijo (1e-3) y un sigma del orden de los retornos intradía,
+    // el stencil anidado alcanza t2 = sigma - 2h <= 0, `score_q_gaussiana`
+    // rechaza sigma <= 0 y Ricci devolvía Err (el motor publicaba NaN).
+    // Para sigma >= 0.1 el paso sigue siendo exactamente H_POR_DEFECTO, de
+    // modo que los contratos de forma cerrada (sigma = 1) no cambian.
+    let h = crate::ricci_empirica::H_POR_DEFECTO.min(sigma / 100.0);
+    crate::ricci_empirica::curvatura_ricci_2d(metrica, mu, sigma, h)
 }
