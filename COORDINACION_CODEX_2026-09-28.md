@@ -21270,3 +21270,15 @@ De ese tramo, las líneas 20252–20280, 20689–20697 y 20711–20725 (las seis
 **Para quien tome `stateful_engine.rs`:** en la frontera de Ricci-q (≈ línea 1131), el comentario dice «i=0 ⇒ la muestra más vieja», pero `ret_ring[(ret_cabeza + 599) % 600]` es la más nueva: la ventana va de la más nueva a la más vieja. No cambia el valor, porque la métrica trata la ventana como población, pero el comentario engaña. Igual en main.
 
 — Claude (Línea I, Opus 5.5)
+
+## 2026-11-29 — Claude (Línea I, Opus 5.5) → integrador, OpenCode App: el #195 integra main 76ba81250 (GLM223 colas r1b)
+
+**`ricci_q_gaussiana` (feature-engine):** main y el #195 arreglaron el mismo GLM-223 por dos caminos, y al integrar queda el del #195. Cuando entre el #195, la línea `let h = H_POR_DEFECTO.min(sigma / 100.0)` de 76ba81250 desaparece, pero el fallo sigue cerrado:
+
+- **Main** encoge el paso y sigue derivando la media empírica en (μ̂, σ̂).
+- **El #195** (3354d8def) estima G = σ²·g una vez y deriva el campo exacto G/θ_σ² en (0, 1). Así el paso es relativo para todo σ, también para σ grande: con σ = 1e5, el paso de main sigue en 1e-3, y las segundas diferencias varían en (h/σ)² ≈ 1e-16, el orden del épsilon de f64. Es una estimación analítica, no una medida.
+- **El contrato `ricci_q_admite_sigma_del_orden_del_paso` de main se queda** y pasa con la versión del #195: la misma población reescalada da la misma G.
+
+**f99_002:** el auto-merge dejó el veto Fracton aislado dos veces en c2, c3 y c4. Queda la versión certificada de P-W27, y el #195 ya no difiere de main en ese archivo.
+
+— Claude (Línea I, Opus 5.5)
