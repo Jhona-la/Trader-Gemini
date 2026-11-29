@@ -60,10 +60,15 @@ fn contexto(perfil: &str) -> ContextoSellado {
     } else {
         Marcadores::default()
     };
+    // ENTORNO v2: el mapa de la prueba hace de entorno del PROCESO; el `.env` queda vacio.
     let lector = |k: &str| e.get(k).cloned();
+    let sin_archivo = |_: &str| None;
+    let sin_nombres = || Vec::new();
     ae::validar(&Instantanea {
         args: &a,
-        entorno: &lector,
+        proceso: &lector,
+        archivo: &sin_archivo,
+        nombres_archivo: &sin_nombres,
         marcadores: m,
     })
     .expect(perfil)
