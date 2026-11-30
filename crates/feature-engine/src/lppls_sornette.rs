@@ -65,6 +65,9 @@ pub const UMBRAL_EVIDENCIA: f64 = 0.10;
 pub const UMBRAL_EVIDENCIA_COLA: f64 = 0.05;
 /// Longitud mínima de serie (las ventanas de cola necesitan masa).
 pub const MIN_MUESTRAS: usize = 64;
+/// Tamaño máximo de ventana atendido por los buffers en pila. Por encima
+/// se conserva el camino anterior con `Vec` (mismo resultado, sin pánico).
+const MAX_N: usize = 256;
 
 /// Informe del ajuste LPPLS de una ventana de precios.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -201,10 +204,157 @@ fn vector_u(n: usize, t0: usize, t_c: f64) -> Vec<f64> {
     (0..n).map(|i| (t_c - (t0 + i) as f64) / tw).collect()
 }
 
-/// Ajuste LPPLS de una ventana (y, índice global inicial t0): mejor
-/// (t_c, m, ω) por mínimo SSE y su evidencia contra la alternativa lisa
-/// en el MISMO punto de grilla. `None` si nada fitea (constante/singular).
-fn ajustar_ventana(y: &[f64], t0: usize) -> Option<AjusteVentana> {
+/// Fila de diseño con valores ya calculados: `um = u^m` y, en la base
+/// periódica, `um_cos = um*cos(omega*ln u)` y `um_sin = um*sin(omega*ln u)`.
+/// Mismos operandos y mismo orden que `fila_design`.
+#[inline(always)]
+fn fila_design_opt(um: f64, periodica: bool, um_cos: f64, um_sin: f64) -> [f64; 4] {
+    if periodica {
+        [1.0, um, um_cos, um_sin]
+    } else {
+        [1.0, um, um * um, 0.0]
+    }
+}
+
+/// SSE con la misma aritmética que `sse_base`, leyendo de buffers los
+/// valores ya calculados (`um`, `um*cos`, `um*sin`). `None` en los mismos
+/// casos (sistema singular o SSE no finito).
+fn sse_base_opt(
+    y: &[f64],
+    periodica: bool,
+    um_buf: &[f64],
+    um_cos_buf: &[f64],
+    um_sin_buf: &[f64],
+) -> Option<f64> {
+    let n = y.len();
+    let k = if periodica { 4 } else { 3 };
+    let mut xt_x = [[0.0f64; 4]; 4];
+    let mut xt_y = [0.0f64; 4];
+    for i in 0..n {
+        let x = fila_design_opt(um_buf[i], periodica, um_cos_buf[i], um_sin_buf[i]);
+        for r in 0..k {
+            xt_y[r] += x[r] * y[i];
+            for c in 0..k {
+                xt_x[r][c] += x[r] * x[c];
+            }
+        }
+    }
+    let coef = resolver(xt_x, xt_y, k)?;
+    let mut sse = 0.0f64;
+    for i in 0..n {
+        let x = fila_design_opt(um_buf[i], periodica, um_cos_buf[i], um_sin_buf[i]);
+        let mut pred = 0.0f64;
+        for r in 0..k {
+            pred += coef[r] * x[r];
+        }
+        let e = y[i] - pred;
+        sse += e * e;
+    }
+    if sse.is_finite() {
+        Some(sse)
+    } else {
+        None
+    }
+}
+
+/// Escribe u = (t_c − t)/T_w en un buffer de pila. Sólo para `n <= MAX_N`.
+#[inline(always)]
+fn vector_u_buf(n: usize, t0: usize, t_c: f64, buf: &mut [f64; MAX_N]) {
+    let tw = (n - 1) as f64;
+    for (i, slot) in buf.iter_mut().enumerate().take(n) {
+        *slot = (t_c - (t0 + i) as f64) / tw;
+    }
+}
+
+/// Ajuste LPPLS con buffers en pila y valores precalculados para
+/// `y.len() <= MAX_N`. Misma selección por mínimo SSE, mismo orden de
+/// evaluación de la grilla y mismo resultado bit a bit que el camino con
+/// `Vec`.
+fn ajustar_ventana_opt(y: &[f64], t0: usize) -> Option<AjusteVentana> {
+    let n = y.len();
+    let t_end = (t0 + n - 1) as f64;
+    let tw = (n - 1) as f64;
+    let media = y.iter().sum::<f64>() / n as f64;
+    let sst: f64 = y.iter().map(|v| (v - media) * (v - media)).sum();
+    if sst.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+
+    let mut u_buf = [0.0f64; MAX_N];
+    let mut ln_u_buf = [0.0f64; MAX_N];
+    let mut um_buf = [0.0f64; MAX_N];
+    let mut um_cos_buf = [0.0f64; MAX_N];
+    let mut um_sin_buf = [0.0f64; MAX_N];
+    let mut sse_lisa_cache = [[None; 3]; 9];
+    let mut mejor: Option<(f64, usize, usize, f64)> = None;
+
+    for (d_idx, &d) in GRID_DELTA_TC.iter().enumerate() {
+        let t_c = t_end + d * tw;
+        vector_u_buf(n, t0, t_c, &mut u_buf);
+        let mut ln_u_listo = false;
+        for (m_idx, &m) in GRID_M.iter().enumerate() {
+            for i in 0..n {
+                um_buf[i] = u_buf[i].powf(m);
+            }
+            let sse_lisa_val =
+                sse_base_opt(y, false, &um_buf[..n], &um_cos_buf[..n], &um_sin_buf[..n]);
+            sse_lisa_cache[d_idx][m_idx] = sse_lisa_val;
+            let lisa_util = match sse_lisa_val {
+                Some(v) => v >= 1e-12 * sst,
+                None => false,
+            };
+            if !lisa_util {
+                continue;
+            }
+            if !ln_u_listo {
+                for i in 0..n {
+                    ln_u_buf[i] = u_buf[i].max(1e-300).ln();
+                }
+                ln_u_listo = true;
+            }
+            for &omega in GRID_OMEGA.iter() {
+                for i in 0..n {
+                    let fase = omega * ln_u_buf[i];
+                    let um = um_buf[i];
+                    um_cos_buf[i] = um * fase.cos();
+                    um_sin_buf[i] = um * fase.sin();
+                }
+                let sse_lp =
+                    match sse_base_opt(y, true, &um_buf[..n], &um_cos_buf[..n], &um_sin_buf[..n]) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                let es_mejor = match mejor {
+                    Some((mejor_sse, _, _, _)) => sse_lp < mejor_sse,
+                    None => true,
+                };
+                if es_mejor {
+                    mejor = Some((sse_lp, d_idx, m_idx, omega));
+                }
+            }
+        }
+    }
+
+    let (sse_lp, d_idx, m_idx, omega) = mejor?;
+    let d = GRID_DELTA_TC[d_idx];
+    let m = GRID_M[m_idx];
+    let t_c = t_end + d * tw;
+    let sse_lisa = sse_lisa_cache[d_idx][m_idx]?;
+    let evidencia = (sse_lisa - sse_lp) / sst;
+    if !evidencia.is_finite() {
+        return None;
+    }
+    Some(AjusteVentana {
+        t_c_abs: t_c,
+        m,
+        omega,
+        evidencia,
+    })
+}
+
+/// Camino anterior con `Vec`, conservado para `y.len() > MAX_N` (mismo
+/// resultado que antes, sin buffers fijos ni pánico por longitud).
+fn ajustar_ventana_vec(y: &[f64], t0: usize) -> Option<AjusteVentana> {
     let n = y.len();
     let t_end = (t0 + n - 1) as f64;
     let tw = (n - 1) as f64;
@@ -262,6 +412,17 @@ fn ajustar_ventana(y: &[f64], t0: usize) -> Option<AjusteVentana> {
     })
 }
 
+/// Ajuste LPPLS de una ventana (y, índice global inicial t0): elige el
+/// camino en pila para `n <= MAX_N` y conserva el camino `Vec` para
+/// longitudes mayores, sin cambiar el resultado.
+fn ajustar_ventana(y: &[f64], t0: usize) -> Option<AjusteVentana> {
+    if y.len() <= MAX_N {
+        ajustar_ventana_opt(y, t0)
+    } else {
+        ajustar_ventana_vec(y, t0)
+    }
+}
+
 /// Ajuste LPPLS de una ventana de precios (n >= 64, todos > 0 y finitos,
 /// no constante, `paso_ms` > 0). El informe trae el ajuste de la ventana
 /// completa, las evidencias de las dos colas ancladas al final y la
@@ -316,4 +477,386 @@ pub fn lppls_ventana(precios: &[f64], paso_ms: u64) -> Result<InformeLppls, &'st
         estable,
         n,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Copias literales del nucleo previo para la comparacion bit a bit.
+    fn vector_u_antiguo(n: usize, t0: usize, t_c: f64) -> Vec<f64> {
+        let tw = (n - 1) as f64;
+        (0..n).map(|i| (t_c - (t0 + i) as f64) / tw).collect()
+    }
+
+    fn sse_base_antiguo(y: &[f64], u: &[f64], m: f64, omega: f64, periodica: bool) -> Option<f64> {
+        let n = y.len();
+        let k = if periodica { 4 } else { 3 };
+        let mut xt_x = [[0.0f64; 4]; 4];
+        let mut xt_y = [0.0f64; 4];
+        for i in 0..n {
+            let x = fila_design(u[i], m, omega, periodica);
+            for r in 0..k {
+                xt_y[r] += x[r] * y[i];
+                for c in 0..k {
+                    xt_x[r][c] += x[r] * x[c];
+                }
+            }
+        }
+        let coef = resolver(xt_x, xt_y, k)?;
+        let mut sse = 0.0f64;
+        for i in 0..n {
+            let x = fila_design(u[i], m, omega, periodica);
+            let mut pred = 0.0f64;
+            for r in 0..k {
+                pred += coef[r] * x[r];
+            }
+            let e = y[i] - pred;
+            sse += e * e;
+        }
+        if sse.is_finite() {
+            Some(sse)
+        } else {
+            None
+        }
+    }
+
+    fn ajustar_ventana_antiguo(y: &[f64], t0: usize) -> Option<AjusteVentana> {
+        let n = y.len();
+        let t_end = (t0 + n - 1) as f64;
+        let tw = (n - 1) as f64;
+        let media = y.iter().sum::<f64>() / n as f64;
+        let sst: f64 = y.iter().map(|v| (v - media) * (v - media)).sum();
+        if sst.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let mut mejor: Option<(f64, f64, f64, f64)> = None;
+        for &d in GRID_DELTA_TC.iter() {
+            let t_c = t_end + d * tw;
+            let u = vector_u_antiguo(n, t0, t_c);
+            for &m in GRID_M.iter() {
+                let lisa_util = match sse_base_antiguo(y, &u, m, 0.0, false) {
+                    Some(v) => v >= 1e-12 * sst,
+                    None => false,
+                };
+                if !lisa_util {
+                    continue;
+                }
+                for &omega in GRID_OMEGA.iter() {
+                    let sse_lp = match sse_base_antiguo(y, &u, m, omega, true) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let es_mejor = match mejor {
+                        Some((mejor_sse, _, _, _)) => sse_lp < mejor_sse,
+                        None => true,
+                    };
+                    if es_mejor {
+                        mejor = Some((sse_lp, d, m, omega));
+                    }
+                }
+            }
+        }
+        let (sse_lp, d, m, omega) = mejor?;
+        let t_c = t_end + d * tw;
+        let u = vector_u_antiguo(n, t0, t_c);
+        let sse_lisa = sse_base_antiguo(y, &u, m, 0.0, false)?;
+        let evidencia = (sse_lisa - sse_lp) / sst;
+        if !evidencia.is_finite() {
+            return None;
+        }
+        Some(AjusteVentana {
+            t_c_abs: t_c,
+            m,
+            omega,
+            evidencia,
+        })
+    }
+
+    fn lppls_ventana_antiguo(precios: &[f64], paso_ms: u64) -> Result<InformeLppls, &'static str> {
+        if paso_ms == 0 {
+            return Err("paso_ms debe ser > 0");
+        }
+        if precios.len() < MIN_MUESTRAS {
+            return Err("serie demasiado corta (n >= 64)");
+        }
+        if precios.iter().any(|p| !p.is_finite() || *p <= 0.0) {
+            return Err("precios deben ser finitos y > 0");
+        }
+        let n = precios.len();
+        let t_end = (n - 1) as f64;
+        let full = ajustar_ventana_antiguo(precios, 0)
+            .ok_or("ventana degenerada (constante o singular)")?;
+        let cola75 = ajustar_ventana_antiguo(&precios[n / 4..], n / 4);
+        let cola50 = ajustar_ventana_antiguo(&precios[n / 2..], n / 2);
+        let (ev75, ev50) = match (cola75, cola50) {
+            (Some(a), Some(b)) => (a.evidencia, b.evidencia),
+            _ => (f64::NAN, f64::NAN),
+        };
+        let estable = match (cola75, cola50) {
+            (Some(a), Some(b)) => {
+                let omegas = [full.omega, a.omega, b.omega];
+                let emes = [full.m, a.m, b.m];
+                let tcs = [full.t_c_abs, a.t_c_abs, b.t_c_abs];
+                let dispersion_tc = tcs.iter().cloned().fold(f64::MIN, f64::max)
+                    - tcs.iter().cloned().fold(f64::MAX, f64::min);
+                let horizonte_menor = tcs.iter().cloned().fold(f64::MAX, f64::min) - t_end;
+                full.evidencia > UMBRAL_EVIDENCIA
+                    && a.evidencia > UMBRAL_EVIDENCIA_COLA
+                    && b.evidencia > UMBRAL_EVIDENCIA_COLA
+                    && (omegas.iter().cloned().fold(f64::MIN, f64::max)
+                        - omegas.iter().cloned().fold(f64::MAX, f64::min))
+                        <= 2.0
+                    && (emes.iter().cloned().fold(f64::MIN, f64::max)
+                        - emes.iter().cloned().fold(f64::MAX, f64::min))
+                        <= 0.4
+                    && dispersion_tc <= 0.35 * horizonte_menor
+            }
+            _ => false,
+        };
+        Ok(InformeLppls {
+            t_c_ms_adelante: (full.t_c_abs - t_end) * paso_ms as f64,
+            m: full.m,
+            omega: full.omega,
+            evidencia: full.evidencia,
+            evidencia_cola75: ev75,
+            evidencia_cola50: ev50,
+            estable,
+            n,
+        })
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unif(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn gauss(&mut self) -> f64 {
+            let u1 = self.unif();
+            let u2 = self.unif().max(1e-300);
+            (2.0 * std::f64::consts::PI * u1).cos() * (-2.0 * u2.ln()).sqrt()
+        }
+    }
+
+    fn gen_precios(kind: u8, n: usize, seed: u64) -> Vec<f64> {
+        if kind == 4 {
+            let base = 1000.0 + (seed % 17) as f64;
+            return vec![base; n];
+        }
+        let mut rng = Lcg(seed ^ (kind as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let base = 1000.0 + (seed % 13) as f64;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64;
+            let den = (n - 1).max(1) as f64;
+            let u = ((n - 1 - i) as f64 / den).max(0.0);
+            let ruido = rng.gauss() * 1.5;
+            let (trend, burbuja) = match kind {
+                0 => (
+                    0.02 * t,
+                    30.0 * u.powf(0.4) * (8.0 * u.max(1e-300).ln()).cos(),
+                ),
+                1 => (0.0, 0.0),
+                2 => (
+                    0.01 * t,
+                    50.0 * u.powf(0.5) * (6.0 * u.max(1e-300).ln()).cos(),
+                ),
+                3 => (
+                    0.03 * t,
+                    20.0 * u.powf(0.3) * (10.0 * u.max(1e-300).ln()).sin(),
+                ),
+                _ => (0.015 * t, 0.0),
+            };
+            let p = base + trend + ruido + burbuja;
+            out.push(if p.is_finite() && p > 0.0 { p } else { base });
+        }
+        out
+    }
+
+    fn informe_eq_bits(
+        nuevo: &Result<InformeLppls, &'static str>,
+        antiguo: &Result<InformeLppls, &'static str>,
+    ) -> bool {
+        match (nuevo, antiguo) {
+            (Ok(a), Ok(b)) => {
+                a.t_c_ms_adelante.to_bits() == b.t_c_ms_adelante.to_bits()
+                    && a.m.to_bits() == b.m.to_bits()
+                    && a.omega.to_bits() == b.omega.to_bits()
+                    && a.evidencia.to_bits() == b.evidencia.to_bits()
+                    && a.evidencia_cola75.to_bits() == b.evidencia_cola75.to_bits()
+                    && a.evidencia_cola50.to_bits() == b.evidencia_cola50.to_bits()
+                    && a.estable == b.estable
+                    && a.n == b.n
+            }
+            (Err(a), Err(b)) => *a == *b,
+            _ => false,
+        }
+    }
+
+    fn ajuste_eq_bits(nuevo: &Option<AjusteVentana>, antiguo: &Option<AjusteVentana>) -> bool {
+        match (nuevo, antiguo) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.t_c_abs.to_bits() == b.t_c_abs.to_bits()
+                    && a.m.to_bits() == b.m.to_bits()
+                    && a.omega.to_bits() == b.omega.to_bits()
+                    && a.evidencia.to_bits() == b.evidencia.to_bits()
+            }
+            _ => false,
+        }
+    }
+
+    fn sse_eq_bits(nuevo: Option<f64>, antiguo: Option<f64>) -> bool {
+        match (nuevo, antiguo) {
+            (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn assert_informe_eq(
+        nuevo: &Result<InformeLppls, &'static str>,
+        antiguo: &Result<InformeLppls, &'static str>,
+        ctx: &str,
+    ) {
+        assert!(
+            informe_eq_bits(nuevo, antiguo),
+            "{ctx}: nuevo={nuevo:?} antiguo={antiguo:?}"
+        );
+    }
+
+    fn assert_ajuste_eq(nuevo: &Option<AjusteVentana>, antiguo: &Option<AjusteVentana>, ctx: &str) {
+        assert!(
+            ajuste_eq_bits(nuevo, antiguo),
+            "{ctx}: nuevo={nuevo:?} antiguo={antiguo:?}"
+        );
+    }
+
+    #[test]
+    fn ajustar_ventana_bit_a_bit_3000_ventanas() {
+        let ns = [32usize, 40, 48, 56, 64];
+        let mut count = 0usize;
+        let mut seed = 0x243F6A8885A308D3u64;
+        for rep in 0..120 {
+            for (ni, &n) in ns.iter().enumerate() {
+                for kind in 0..5u8 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let y = gen_precios(kind, n, seed);
+                    let t0 = (seed % 251) as usize;
+                    let nuevo = ajustar_ventana(&y, t0);
+                    let antiguo = ajustar_ventana_antiguo(&y, t0);
+                    let ctx = format!("rep={rep} ni={ni} kind={kind} n={n} t0={t0}");
+                    assert_ajuste_eq(&nuevo, &antiguo, &ctx);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count >= 3000, "ventanas ajustadas: {count}");
+    }
+
+    #[test]
+    fn lppls_ventana_bit_a_bit_longitudes_y_bordes() {
+        let ns = [64usize, 128, 192, 256, 300, 257];
+        let mut count = 0usize;
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        for rep in 0..4 {
+            for &n in &ns {
+                for kind in 0..5u8 {
+                    seed = seed
+                        .wrapping_mul(2862933555777941757)
+                        .wrapping_add(3037000493);
+                    let y = gen_precios(kind, n, seed);
+                    let paso = 1 + (seed % 1000);
+                    let nuevo = lppls_ventana(&y, paso);
+                    let antiguo = lppls_ventana_antiguo(&y, paso);
+                    let ctx = format!("rep={rep} n={n} kind={kind} paso={paso}");
+                    assert_informe_eq(&nuevo, &antiguo, &ctx);
+                    count += 1;
+                }
+            }
+        }
+
+        let borde: Vec<(&str, Vec<f64>, u64)> = vec![
+            ("corta", vec![100.0; MIN_MUESTRAS - 1], 1),
+            ("constante", vec![1234.5; 256], 7),
+            ("paso_cero", gen_precios(0, 256, 42), 0),
+            (
+                "nan",
+                {
+                    let mut y = gen_precios(0, 256, 43);
+                    y[10] = f64::NAN;
+                    y
+                },
+                1,
+            ),
+            (
+                "no_positiva",
+                {
+                    let mut y = gen_precios(0, 256, 44);
+                    y[20] = 0.0;
+                    y
+                },
+                1,
+            ),
+            ("largay257", gen_precios(2, 257, 45), 3),
+            ("largay300", gen_precios(1, 300, 46), 5),
+        ];
+        for (nombre, y, paso) in borde {
+            let nuevo = lppls_ventana(&y, paso);
+            let antiguo = lppls_ventana_antiguo(&y, paso);
+            assert_informe_eq(&nuevo, &antiguo, nombre);
+            count += 1;
+        }
+        assert!(count >= 120, "llamadas lppls_ventana: {count}");
+    }
+
+    #[test]
+    fn sse_base_opt_bit_a_bit_con_u_cerca_de_cero() {
+        let mut rng = Lcg(0xC0FFEE);
+        let mut count = 0usize;
+        for caso in 0..240usize {
+            let n = 4 + (caso % 61);
+            let periodica = caso.is_multiple_of(2);
+            let m = GRID_M[caso % GRID_M.len()];
+            let omega = GRID_OMEGA[(caso / 2) % GRID_OMEGA.len()];
+            let y: Vec<f64> = (0..n).map(|_| 1000.0 + rng.gauss() * 2.0).collect();
+            let u: Vec<f64> = (0..n)
+                .map(|i| match (caso + i) % 6 {
+                    0 => 0.0,
+                    1 => 1e-300,
+                    2 => 1e-12,
+                    3 => 0.05,
+                    4 => 0.5 + rng.unif(),
+                    _ => 1.0 + rng.unif(),
+                })
+                .collect();
+            let mut um_buf = vec![0.0f64; n];
+            let mut um_cos_buf = vec![0.0f64; n];
+            let mut um_sin_buf = vec![0.0f64; n];
+            for i in 0..n {
+                let ui = u[i];
+                um_buf[i] = ui.powf(m);
+                if periodica {
+                    let fase = omega * ui.max(1e-300).ln();
+                    um_cos_buf[i] = um_buf[i] * fase.cos();
+                    um_sin_buf[i] = um_buf[i] * fase.sin();
+                }
+            }
+            let nuevo = sse_base_opt(&y, periodica, &um_buf, &um_cos_buf, &um_sin_buf);
+            let antiguo = sse_base_antiguo(&y, &u, m, omega, periodica);
+            assert!(
+                sse_eq_bits(nuevo, antiguo),
+                "caso={caso} n={n} periodica={periodica}: nuevo={nuevo:?} antiguo={antiguo:?}"
+            );
+            count += 1;
+        }
+        assert!(count >= 240, "sse_base comparados: {count}");
+    }
 }
