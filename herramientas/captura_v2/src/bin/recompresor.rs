@@ -61,8 +61,13 @@ mod codec;
 #[path = "../tgll2.rs"]
 mod tgll2;
 
+// El binario solo usa parte del modulo comun (y en Linux nada de Windows).
+#[allow(dead_code, unused_imports)]
+#[path = "../modo_fondo.rs"]
+mod modo_fondo;
+
 use flate2::read::MultiGzDecoder;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -143,7 +148,12 @@ struct Huella {
 
 impl Huella {
     fn nuevo() -> Self {
-        Self { h: Sha256::new(), bytes: 0, lf: 0, ultimo: b'\n' }
+        Self {
+            h: Sha256::new(),
+            bytes: 0,
+            lf: 0,
+            ultimo: b'\n',
+        }
     }
 
     fn actualizar(&mut self, d: &[u8]) {
@@ -161,7 +171,12 @@ impl Huella {
 
     /// Lineas totales: LF contados, y una mas si el flujo no termina en LF.
     fn lineas(&self) -> u64 {
-        self.lf + if self.bytes > 0 && self.ultimo != b'\n' { 1 } else { 0 }
+        self.lf
+            + if self.bytes > 0 && self.ultimo != b'\n' {
+                1
+            } else {
+                0
+            }
     }
 }
 
@@ -222,7 +237,9 @@ impl Write for EscritorCanal {
     fn flush(&mut self) -> io::Result<()> {
         if !self.buf.is_empty() {
             let v = std::mem::take(&mut self.buf);
-            self.tx.send(v).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "canal cerrado"))?;
+            self.tx
+                .send(v)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "canal cerrado"))?;
         }
         Ok(())
     }
@@ -242,7 +259,8 @@ fn escribir_manifiesto(ruta: &Path, man: &Value) -> io::Result<()> {
     let tmp = con_sufijo(ruta, ".tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        let texto = serde_json::to_string_pretty(man).map_err(|e| io::Error::other(e.to_string()))?;
+        let texto =
+            serde_json::to_string_pretty(man).map_err(|e| io::Error::other(e.to_string()))?;
         f.write_all(texto.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
@@ -265,13 +283,22 @@ struct Verificado {
 /// el protocolo V3: sync_all, relectura desde disco y decodificacion entera.
 /// Un hilo decodifica TGLL0001 y este hilo codifica TGLL0002 (un solo hilo de
 /// codificacion, D121).
-fn codificar_y_verificar_tgll2(tgll1: &Path, tmp: &Path, raw_sha: &str, raw_bytes: u64, rows: u64) -> io::Result<Verificado> {
+fn codificar_y_verificar_tgll2(
+    tgll1: &Path,
+    tmp: &Path,
+    raw_sha: &str,
+    raw_bytes: u64,
+    rows: u64,
+) -> io::Result<Verificado> {
     // 1. TGLL0001 -> canal acotado -> TGLL0002 temporal
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
     let p1 = tgll1.to_path_buf();
     let hilo = thread::spawn(move || -> io::Result<codec::Report> {
         let f = std::fs::File::open(&p1)?;
-        let mut w = EscritorCanal { tx, buf: Vec::with_capacity(4 << 20) };
+        let mut w = EscritorCanal {
+            tx,
+            buf: Vec::with_capacity(4 << 20),
+        };
         let r = codec::decode(f, &mut w)?;
         w.flush()?;
         Ok(r)
@@ -281,7 +308,14 @@ fn codificar_y_verificar_tgll2(tgll1: &Path, tmp: &Path, raw_sha: &str, raw_byte
         let f = std::fs::File::create(tmp)?;
         let mut out = BufWriter::with_capacity(1 << 22, f);
         let r = tgll2::encode(
-            BufReader::with_capacity(1 << 22, LectorCanal { rx, buf: Vec::new(), pos: 0 }),
+            BufReader::with_capacity(
+                1 << 22,
+                LectorCanal {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+            ),
             &mut out,
         )?;
         let f = out.into_inner().map_err(|e| e.into_error())?;
@@ -289,7 +323,9 @@ fn codificar_y_verificar_tgll2(tgll1: &Path, tmp: &Path, raw_sha: &str, raw_byte
         r
     };
     let encode_s = t_enc.elapsed().as_secs_f64();
-    let rep1 = hilo.join().map_err(|_| err("hilo del decodificador TGLL0001".into()))??;
+    let rep1 = hilo
+        .join()
+        .map_err(|_| err("hilo del decodificador TGLL0001".into()))??;
     if rep1.raw_sha256 != raw_sha || rep_enc.raw_sha256 != raw_sha {
         return Err(err(format!(
             "SHA del JSONL al codificar distinto del recode.json (decodificado {} vs codificado {})",
@@ -299,14 +335,30 @@ fn codificar_y_verificar_tgll2(tgll1: &Path, tmp: &Path, raw_sha: &str, raw_byte
     // 2. Protocolo V3: VOLVER A LEER el temporal DESDE DISCO y decodificarlo entero
     let t_ver = Instant::now();
     let mut hu = Huella::nuevo();
-    let rep_dec = tgll2::decode(BufReader::with_capacity(1 << 22, std::fs::File::open(tmp)?), &mut hu)?;
+    let rep_dec = tgll2::decode(
+        BufReader::with_capacity(1 << 22, std::fs::File::open(tmp)?),
+        &mut hu,
+    )?;
     let sha_dec = hu.hex();
     let lineas = hu.lineas();
-    if sha_dec != raw_sha || hu.bytes != raw_bytes || lineas != rows || rep_dec.raw_sha256 != raw_sha {
-        return Err(err(format!("VERIFICACION FALLIDA: sha {} bytes {} lineas {}", sha_dec, hu.bytes, lineas)));
+    if sha_dec != raw_sha
+        || hu.bytes != raw_bytes
+        || lineas != rows
+        || rep_dec.raw_sha256 != raw_sha
+    {
+        return Err(err(format!(
+            "VERIFICACION FALLIDA: sha {} bytes {} lineas {}",
+            sha_dec, hu.bytes, lineas
+        )));
     }
     let verify_s = t_ver.elapsed().as_secs_f64();
-    Ok(Verificado { rep_enc, rep_dec, rep1, encode_s, verify_s })
+    Ok(Verificado {
+        rep_enc,
+        rep_dec,
+        rep1,
+        encode_s,
+        verify_s,
+    })
 }
 
 /// H1: decodifica ENTERO desde disco un TGLL0002 final que quedo sin
@@ -316,11 +368,25 @@ fn codificar_y_verificar_tgll2(tgll1: &Path, tmp: &Path, raw_sha: &str, raw_byte
 /// decodificado, con el cruce del propio decodificador. Si no decodifica o no
 /// coincide, error SIN tocar el archivo: lo decide el integrador con el
 /// libro. Devuelve el reporte del decodificador y los segundos de la pasada.
-fn decodificar_y_comparar(ruta: &Path, sha: &str, bytes: u64, lineas: u64) -> io::Result<(tgll2::Report, f64)> {
+fn decodificar_y_comparar(
+    ruta: &Path,
+    sha: &str,
+    bytes: u64,
+    lineas: u64,
+) -> io::Result<(tgll2::Report, f64)> {
     let t = Instant::now();
     let mut hu = Huella::nuevo();
-    let rep_dec = tgll2::decode(BufReader::with_capacity(1 << 22, std::fs::File::open(ruta)?), &mut hu)
-        .map_err(|e| err(format!("{} no decodifica desde disco ({}); no se toca", ruta.display(), e)))?;
+    let rep_dec = tgll2::decode(
+        BufReader::with_capacity(1 << 22, std::fs::File::open(ruta)?),
+        &mut hu,
+    )
+    .map_err(|e| {
+        err(format!(
+            "{} no decodifica desde disco ({}); no se toca",
+            ruta.display(),
+            e
+        ))
+    })?;
     let verify_s = t.elapsed().as_secs_f64();
     if hu.hex() != sha
         || hu.bytes != bytes
@@ -364,11 +430,15 @@ fn recomprimir(tgll1: &Path) -> io::Result<Value> {
         .map_err(|e| err(format!("{}: {}", recode_path.display(), e)))?;
     let g = |k: &str| rj.get(k).cloned().unwrap_or(Value::Null);
     if g("identical") != Value::Bool(true) || g("format").as_str() != Some("TGLL0001") {
-        return Err(err(format!("{nombre}: recode.json sin identical=true o formato distinto")));
+        return Err(err(format!(
+            "{nombre}: recode.json sin identical=true o formato distinto"
+        )));
     }
     let sha_tgll1 = sha_archivo(tgll1)?;
     if Some(sha_tgll1.as_str()) != g("sha256").as_str() {
-        return Err(err(format!("{nombre}: SHA256 del TGLL0001 {sha_tgll1} distinto del recode.json")));
+        return Err(err(format!(
+            "{nombre}: SHA256 del TGLL0001 {sha_tgll1} distinto del recode.json"
+        )));
     }
     let raw_sha = g("raw_jsonl_sha256").as_str().unwrap_or("").to_string();
     let raw_bytes = g("raw_jsonl_bytes").as_u64().unwrap_or(u64::MAX);
@@ -487,7 +557,11 @@ struct LectorGz {
 impl LectorGz {
     fn nuevo(gz: &Path) -> io::Result<Self> {
         let f = std::fs::File::open(gz)?;
-        Ok(Self { dec: MultiGzDecoder::new(BufReader::with_capacity(1 << 22, f)), hu: Huella::nuevo(), error: None })
+        Ok(Self {
+            dec: MultiGzDecoder::new(BufReader::with_capacity(1 << 22, f)),
+            hu: Huella::nuevo(),
+            error: None,
+        })
     }
 
     /// true si el flujo termino limpio, sin ningun error del descompresor.
@@ -534,7 +608,9 @@ fn desde_gz(gz: &Path, salida: &Path) -> io::Result<Value> {
     // H2: la salida debe terminar en .tgll2; si no, error de USO, que main
     // traduce a codigo de salida 2 (distinto del 1 de verificacion).
     if !nombre_salida.ends_with(".tgll2") {
-        return Err(err_uso(format!("la salida debe terminar en .tgll2, recibido: {nombre_salida}")));
+        return Err(err_uso(format!(
+            "la salida debe terminar en .tgll2, recibido: {nombre_salida}"
+        )));
     }
     let sha_gz = sha_archivo(gz)?;
     let bytes_gz = std::fs::metadata(gz)?.len();
@@ -555,7 +631,8 @@ fn desde_gz(gz: &Path, salida: &Path) -> io::Result<Value> {
             let crudo_lineas = lector.hu.lineas();
             let gzip_completo = lector.completo();
             let gzip_error = lector.error.as_ref().map(|e| e.to_string());
-            let (rep_dec, verify_s) = decodificar_y_comparar(salida, &crudo_sha, crudo_bytes, crudo_lineas)?;
+            let (rep_dec, verify_s) =
+                decodificar_y_comparar(salida, &crudo_sha, crudo_bytes, crudo_lineas)?;
             let sha2_arch = sha_archivo(salida)?;
             let bytes2 = std::fs::metadata(salida)?.len();
             // Recuperado: sin temporal ni codificacion en esta corrida (null).
@@ -616,7 +693,10 @@ fn desde_gz(gz: &Path, salida: &Path) -> io::Result<Value> {
         // Protocolo V3: VOLVER A LEER el temporal DESDE DISCO y decodificarlo entero.
         let t_ver = Instant::now();
         let mut hu = Huella::nuevo();
-        let rep_dec = tgll2::decode(BufReader::with_capacity(1 << 22, std::fs::File::open(&tmp)?), &mut hu)?;
+        let rep_dec = tgll2::decode(
+            BufReader::with_capacity(1 << 22, std::fs::File::open(&tmp)?),
+            &mut hu,
+        )?;
         let verify_s = t_ver.elapsed().as_secs_f64();
         if hu.hex() != crudo_sha
             || hu.bytes != crudo_bytes
@@ -635,11 +715,29 @@ fn desde_gz(gz: &Path, salida: &Path) -> io::Result<Value> {
                 hu.lineas()
             )))
         } else {
-            Ok((rep_enc, encode_s, verify_s, crudo_sha, crudo_bytes, crudo_lineas, gzip_completo, gzip_error))
+            Ok((
+                rep_enc,
+                encode_s,
+                verify_s,
+                crudo_sha,
+                crudo_bytes,
+                crudo_lineas,
+                gzip_completo,
+                gzip_error,
+            ))
         }
     };
 
-    let (rep_enc, encode_s, verify_s, crudo_sha, crudo_bytes, crudo_lineas, gzip_completo, gzip_error) = match resultado {
+    let (
+        rep_enc,
+        encode_s,
+        verify_s,
+        crudo_sha,
+        crudo_bytes,
+        crudo_lineas,
+        gzip_completo,
+        gzip_error,
+    ) = match resultado {
         Ok(t) => t,
         Err(e) => {
             // Codigo 1: se borra SOLO el temporal de esta corrida.
@@ -754,10 +852,13 @@ fn recode_identico(ruta: &Path) -> Option<bool> {
 /// true si alguno de los tiempos dados esta a menos de `max` de ahora (o es
 /// futuro por reloj torcido): la hora se considera recien escrita.
 fn modificado_hace_menos_de(tiempos: [Option<SystemTime>; 2], max: Duration) -> bool {
-    tiempos.into_iter().flatten().any(|t| match SystemTime::now().duration_since(t) {
-        Ok(d) => d < max,
-        Err(_) => true,
-    })
+    tiempos
+        .into_iter()
+        .flatten()
+        .any(|t| match SystemTime::now().duration_since(t) {
+            Ok(d) => d < max,
+            Err(_) => true,
+        })
 }
 
 /// Busca en `raiz` las horas candidatas: hour-*.tgll con .recode.json
@@ -775,7 +876,9 @@ fn horas_candidatas(raiz: &Path, frescura: Duration) -> io::Result<Vec<Hora>> {
         let mut estados: HashMap<String, EstadoHora> = HashMap::new();
         for f in std::fs::read_dir(&ruta)?.flatten() {
             let nombre = f.file_name().to_string_lossy().to_string();
-            let Some(base) = base_de(&nombre) else { continue };
+            let Some(base) = base_de(&nombre) else {
+                continue;
+            };
             if !base.starts_with("hour-") {
                 continue;
             }
@@ -816,7 +919,8 @@ fn horas_candidatas(raiz: &Path, frescura: Duration) -> io::Result<Vec<Hora>> {
         for (base, e) in &estados {
             // La edad del .tgll manda; si no se pudo leer, se trata de fresca.
             let edad_desconocida = e.tiene_tgll && e.mtime_tgll.is_none();
-            let fresca = edad_desconocida || modificado_hace_menos_de([e.mtime_tgll, e.mtime_recode], frescura);
+            let fresca = edad_desconocida
+                || modificado_hace_menos_de([e.mtime_tgll, e.mtime_recode], frescura);
             let es_mas_reciente = mas_reciente.as_deref() == Some(base.as_str());
             let candidata = e.tiene_tgll
                 && e.recode_identico == Some(true)
@@ -869,7 +973,10 @@ fn linea_registro(h: &Hora, resultado: &io::Result<Value>) -> Value {
 /// no se puede escribir, el error se propaga: corriendo oculto nadie veria un
 /// aviso, mejor parar (fail-closed) y que quien lanzo lo revise.
 fn agregar_a_registro(ruta: &Path, linea: &Value) -> io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(ruta)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ruta)?;
     let texto = serde_json::to_string(linea).map_err(|e| io::Error::other(e.to_string()))?;
     writeln!(f, "{texto}")?;
     f.sync_all()
@@ -884,9 +991,13 @@ fn procesar_horas(
     horas: &[Hora],
     fallos: &mut HashMap<String, Fallo>,
     registro: Option<&Path>,
+    modo: Option<&modo_fondo::ModoFondo>,
 ) -> io::Result<bool> {
     let mut hubo_fallo = false;
     for h in horas {
+        // D142: la pausa por bandera se mira ANTES de cada hora (nunca a
+        // mitad), para que una pasada larga no retrase la pausa.
+        pausa_si_toca(modo, registro);
         let clave_fallo = format!("{}|{}", h.dir.display(), h.nombre);
         if let Some(f) = fallos.get(&clave_fallo) {
             match f.proximo {
@@ -908,9 +1019,10 @@ fn procesar_horas(
             Err(e) => {
                 // Codigo 1: recomprimir ya borro SOLO su temporal.
                 eprintln!("ERROR {e}");
-                let f = fallos
-                    .entry(clave_fallo)
-                    .or_insert(Fallo { intentos: 0, proximo: Some(Instant::now()) });
+                let f = fallos.entry(clave_fallo).or_insert(Fallo {
+                    intentos: 0,
+                    proximo: Some(Instant::now()),
+                });
                 f.intentos += 1;
                 f.proximo = if f.intentos >= MAX_INTENTOS {
                     None
@@ -934,14 +1046,24 @@ fn procesar_horas(
 /// suspendida. Nunca borra nada: la retirada la hace el integrador con el
 /// libro de borrado. Con --registro (H4) deja una linea JSON por hora
 /// procesada; --frescura-s (H5) fija la guarda de frescura (defecto: 600 s).
-fn vigilar(raiz: &Path, una_pasada: bool, registro: Option<&Path>, frescura: Duration) -> io::Result<()> {
+fn vigilar(
+    raiz: &Path,
+    una_pasada: bool,
+    registro: Option<&Path>,
+    frescura: Duration,
+    modo: Option<modo_fondo::ModoFondo>,
+) -> io::Result<()> {
     // D121: prioridad Idle para no competir con la captura. Si la llamada
     // falla, se avisa y se sigue: quien lanza puede imponerla desde fuera.
     if let Err(e) = poner_prioridad_idle() {
         eprintln!("AVISO: prioridad Idle no aplicada ({e}); lanzar el proceso con prioridad Idle");
     }
+    if let Some(m) = &modo {
+        aplicar_modo_fondo(m, registro);
+    }
     let mut fallos: HashMap<String, Fallo> = HashMap::new();
     loop {
+        pausa_si_toca(modo.as_ref(), registro);
         let horas = match horas_candidatas(raiz, frescura) {
             Ok(h) => h,
             Err(e) => {
@@ -949,7 +1071,7 @@ fn vigilar(raiz: &Path, una_pasada: bool, registro: Option<&Path>, frescura: Dur
                 Vec::new()
             }
         };
-        let sin_fallos = procesar_horas(&horas, &mut fallos, registro)?;
+        let sin_fallos = procesar_horas(&horas, &mut fallos, registro, modo.as_ref())?;
         if una_pasada {
             if !sin_fallos {
                 return Err(err("alguna hora no paso la verificacion".into()));
@@ -1006,7 +1128,7 @@ fn uso() -> ! {
 /// La raiz es el primer argumento sin -- (los flags pueden ir en cualquier
 /// orden despues). Cualquier flag desconocido, valor ausente o n que no
 /// parsea: uso (codigo 2). Por defecto, sin registro y frescura de 600 s.
-fn vigilar_de_args(a: &[String]) -> io::Result<()> {
+fn vigilar_de_args(a: &[String], modo: Option<modo_fondo::ModoFondo>) -> io::Result<()> {
     let mut raiz: Option<&str> = None;
     let mut una_pasada = false;
     let mut registro: Option<PathBuf> = None;
@@ -1044,21 +1166,128 @@ fn vigilar_de_args(a: &[String]) -> io::Result<()> {
         i += 1;
     }
     match raiz {
-        Some(r) => vigilar(Path::new(r), una_pasada, registro.as_deref(), frescura),
+        Some(r) => vigilar(
+            Path::new(r),
+            una_pasada,
+            registro.as_deref(),
+            frescura,
+            modo,
+        ),
         None => uso(),
+    }
+}
+
+/// Separa los argumentos del modo fondo del resto, sin tocar el entorno.
+/// Devuelve (resto, fondo): `resto` es la lista original sin los tokens
+/// `--fondo-*` (ni sus valores); `fondo` contiene esos tokens en orden.
+pub fn separar_args_fondo(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut resto = Vec::new();
+    let mut fondo = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--fondo-prioridad" | "--fondo-afinidad" | "--fondo-pausa" => {
+                fondo.push(arg.to_string());
+                if i + 1 < args.len() {
+                    fondo.push(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--fondo-eco" => {
+                fondo.push(arg.to_string());
+                i += 1;
+            }
+            _ => {
+                resto.push(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    (resto, fondo)
+}
+
+/// D142: si hay modo fondo con bandera de pausa y la bandera existe, deja
+/// una linea "pausa" en el registro (o stderr), espera a que desaparezca y
+/// deja una linea "reanuda" con los segundos esperados. Sin bandera no hace
+/// nada. Solo se llama entre horas.
+fn pausa_si_toca(modo: Option<&modo_fondo::ModoFondo>, registro: Option<&Path>) {
+    let Some(m) = modo else { return };
+    let Some(ruta) = &m.bandera_pausa else { return };
+    if !ruta.exists() {
+        return;
+    }
+    let linea_pausa = serde_json::json!({"tipo": "pausa", "ruta": ruta.display().to_string()});
+    if let Some(reg) = registro {
+        let _ = agregar_a_registro(reg, &linea_pausa);
+    } else {
+        eprintln!("{linea_pausa}");
+    }
+    let inicio = Instant::now();
+    m.esperar_si_pausa();
+    let secs = inicio.elapsed().as_secs();
+    let linea_reanuda = serde_json::json!({"tipo": "reanuda", "segundos": secs});
+    if let Some(reg) = registro {
+        let _ = agregar_a_registro(reg, &linea_reanuda);
+    } else {
+        eprintln!("{linea_reanuda}");
+    }
+}
+
+/// Aplica el modo fondo y deja una linea JSON "modo_fondo" en el registro
+/// (o en stderr si no hay registro). Los errores del Informe no paran nada.
+fn aplicar_modo_fondo(modo: &modo_fondo::ModoFondo, registro: Option<&Path>) {
+    let informe = modo.aplicar();
+    let linea = serde_json::json!({
+        "tipo": "modo_fondo",
+        "modo_fondo": true,
+        "pasos": informe.pasos,
+        "errores": informe.errores,
+    });
+    if let Some(reg) = registro {
+        let _ = agregar_a_registro(reg, &linea);
+    } else {
+        eprintln!("{linea}");
     }
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let r: io::Result<()> = match a.get(1).map(|s| s.as_str()) {
-        Some("recomprimir") if a.len() == 3 => {
-            recomprimir(Path::new(&a[2])).map(|man| println!("{man}"))
+    let hubo_fondo = a.iter().any(|x| {
+        matches!(
+            x.as_str(),
+            "--fondo-prioridad" | "--fondo-afinidad" | "--fondo-eco" | "--fondo-pausa"
+        )
+    });
+    let (resto, fondo_args) = separar_args_fondo(&a);
+    let modo: Option<modo_fondo::ModoFondo> = if hubo_fondo {
+        match modo_fondo::desde_args(fondo_args.iter().cloned()) {
+            Some(m) => Some(m),
+            None => {
+                eprintln!("ERROR modo fondo: argumentos incompletos o invalidos");
+                std::process::exit(2);
+            }
         }
-        Some("desde-gz") if a.len() == 4 => {
-            desde_gz(Path::new(&a[2]), Path::new(&a[3])).map(|man| println!("{man}"))
+    } else {
+        None
+    };
+
+    let r: io::Result<()> = match resto.get(1).map(|s| s.as_str()) {
+        Some("recomprimir") if resto.len() == 3 => {
+            if let Some(m) = &modo {
+                aplicar_modo_fondo(m, None);
+            }
+            recomprimir(Path::new(&resto[2])).map(|man| println!("{man}"))
         }
-        Some("vigilar") => vigilar_de_args(&a),
+        Some("desde-gz") if resto.len() == 4 => {
+            if let Some(m) = &modo {
+                aplicar_modo_fondo(m, None);
+            }
+            desde_gz(Path::new(&resto[2]), Path::new(&resto[3])).map(|man| println!("{man}"))
+        }
+        Some("vigilar") => vigilar_de_args(&resto, modo),
         _ => uso(),
     };
     if let Err(e) = r {
@@ -1073,18 +1302,26 @@ fn main() {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::fs;
 
     /// Parametros pequenos de TGLL0001 (los mismos del modulo de pruebas de
     /// codec.rs: codec.rs:525-529).
-    const P: codec::Params = codec::Params { zstd_level: 3, block_raw_bytes: 64, window_log: 20 };
+    const P: codec::Params = codec::Params {
+        zstd_level: 3,
+        block_raw_bytes: 64,
+        window_log: 20,
+    };
 
     /// Carpeta temporal propia de la prueba (solo artefactos de la prueba; se
     /// borra al terminar).
     fn carpeta(nombre: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("recompresor_prueba_{}_{}", nombre, std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "recompresor_prueba_{}_{}",
+            nombre,
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1095,9 +1332,18 @@ mod pruebas {
     fn linea_depth(i: u64) -> String {
         let row = r#"{"connection":1,"depth_generation":null,"ingest_seq":7,"kind":"frame","payload":"{\"stream\":\"btcusdt@depth@100ms\",\"data\":{\"e\":\"depthUpdate\",\"E\":1794690000123,\"b\":[[\"0.00100\",\"12.300\"]]}}","recv_mono_ns":5,"recv_utc_ms":1794690000125,"route":"public","seq":3,"stream":"btcusdt@depth@100ms","symbol":"BTCUSDT"}"#;
         row.replace("\"ingest_seq\":7", &format!("\"ingest_seq\":{i}"))
-            .replace("\"E\":1794690000123", &format!("\"E\":{}", 1794690000123 + i))
-            .replace("\"recv_mono_ns\":5", &format!("\"recv_mono_ns\":{}", 5 + 100 * i))
-            .replace("\"recv_utc_ms\":1794690000125", &format!("\"recv_utc_ms\":{}", 1794690000125 + i))
+            .replace(
+                "\"E\":1794690000123",
+                &format!("\"E\":{}", 1794690000123 + i),
+            )
+            .replace(
+                "\"recv_mono_ns\":5",
+                &format!("\"recv_mono_ns\":{}", 5 + 100 * i),
+            )
+            .replace(
+                "\"recv_utc_ms\":1794690000125",
+                &format!("\"recv_utc_ms\":{}", 1794690000125 + i),
+            )
             .replace("\"seq\":3", &format!("\"seq\":{i}"))
             + "\n"
     }
@@ -1154,7 +1400,11 @@ mod pruebas {
             "raw_jsonl_sha256": rep.raw_sha256, "raw_jsonl_bytes": rep.raw_bytes, "rows": rows,
             "identical": true,
         });
-        fs::write(dir.join(format!("{nombre}.recode.json")), serde_json::to_vec(&recode).unwrap()).unwrap();
+        fs::write(
+            dir.join(format!("{nombre}.recode.json")),
+            serde_json::to_vec(&recode).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Pone el mtime de un archivo una hora en el pasado, para saltar la
@@ -1162,7 +1412,8 @@ mod pruebas {
     fn envejecer(ruta: &Path) {
         let f = fs::File::options().write(true).open(ruta).unwrap();
         let viejo = SystemTime::now() - Duration::from_secs(3600);
-        f.set_times(fs::FileTimes::new().set_modified(viejo)).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(viejo))
+            .unwrap();
     }
 
     #[test]
@@ -1171,9 +1422,18 @@ mod pruebas {
         let (ruta_tgll, jsonl, rep, sha) = fixture_tgll1(&dir, "hour-0-0001");
         escribir_recode(&dir, "hour-0-0001", &rep, &sha, rep.lines);
         let man = recomprimir(&ruta_tgll).unwrap();
-        assert!(!dir.join("hour-0-0001.tgll2.tmp").exists(), "el temporal ya no existe");
-        assert!(dir.join("hour-0-0001.tgll2").exists(), "el archivo final existe");
-        assert!(dir.join("hour-0-0001.tgll2.json").exists(), "el manifiesto existe");
+        assert!(
+            !dir.join("hour-0-0001.tgll2.tmp").exists(),
+            "el temporal ya no existe"
+        );
+        assert!(
+            dir.join("hour-0-0001.tgll2").exists(),
+            "el archivo final existe"
+        );
+        assert!(
+            dir.join("hour-0-0001.tgll2.json").exists(),
+            "el manifiesto existe"
+        );
         assert_eq!(man["identical"], true);
         assert_eq!(man["verified_from_disk"], true);
         assert_eq!(man["protocolo"], "V3");
@@ -1183,8 +1443,16 @@ mod pruebas {
         assert_eq!(man["raw_jsonl_sha256"], rep.raw_sha256.as_str());
         // Ida y vuelta del TGLL0002 desde disco: bytes exactos del JSONL original.
         let mut dec = Vec::new();
-        tgll2::decode(fs::File::open(dir.join("hour-0-0001.tgll2")).unwrap(), &mut dec).unwrap();
-        assert_eq!(dec, jsonl.as_bytes(), "el TGLL0002 decodificado debe ser el JSONL exacto");
+        tgll2::decode(
+            fs::File::open(dir.join("hour-0-0001.tgll2")).unwrap(),
+            &mut dec,
+        )
+        .unwrap();
+        assert_eq!(
+            dec,
+            jsonl.as_bytes(),
+            "el TGLL0002 decodificado debe ser el JSONL exacto"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1194,7 +1462,10 @@ mod pruebas {
         let (ruta_tgll, jsonl, rep, sha) = fixture_tgll1(&dir, "hour-0-0001");
         escribir_recode(&dir, "hour-0-0001", &rep, &sha, rep.lines);
         let man1 = recomprimir(&ruta_tgll).unwrap();
-        assert!(man1.get("recuperado").is_none(), "el manifiesto normal no lleva recuperado");
+        assert!(
+            man1.get("recuperado").is_none(),
+            "el manifiesto normal no lleva recuperado"
+        );
         let ruta_fin = dir.join("hour-0-0001.tgll2");
         let ruta_mj = dir.join("hour-0-0001.tgll2.json");
         let sha_fin = sha_archivo(&ruta_fin).unwrap();
@@ -1212,9 +1483,16 @@ mod pruebas {
         assert_eq!(man["temporal"], Value::Null);
         assert_eq!(man["encode_s"], Value::Null);
         // No reescribe el final: mismo SHA256 antes y despues.
-        assert_eq!(sha_archivo(&ruta_fin).unwrap(), sha_fin, "el .tgll2 final no se reescribe");
+        assert_eq!(
+            sha_archivo(&ruta_fin).unwrap(),
+            sha_fin,
+            "el .tgll2 final no se reescribe"
+        );
         assert!(ruta_mj.exists(), "el manifiesto queda publicado");
-        assert!(!dir.join("hour-0-0001.tgll2.tmp").exists(), "sin temporal en la recuperacion");
+        assert!(
+            !dir.join("hour-0-0001.tgll2.tmp").exists(),
+            "sin temporal en la recuperacion"
+        );
         let mut dec = Vec::new();
         tgll2::decode(fs::File::open(&ruta_fin).unwrap(), &mut dec).unwrap();
         assert_eq!(dec, jsonl.as_bytes(), "el final decodifica el JSONL exacto");
@@ -1239,8 +1517,15 @@ mod pruebas {
         let sha_alterado = sha_archivo(&ruta_fin).unwrap();
         let e = recomprimir(&ruta_tgll).unwrap_err();
         assert!(e.to_string().contains("no se toca"), "mensaje: {e}");
-        assert_eq!(sha_archivo(&ruta_fin).unwrap(), sha_alterado, "el archivo alterado queda intacto");
-        assert!(!ruta_mj.exists(), "sin manifiesto sobre un final que no coincide");
+        assert_eq!(
+            sha_archivo(&ruta_fin).unwrap(),
+            sha_alterado,
+            "el archivo alterado queda intacto"
+        );
+        assert!(
+            !ruta_mj.exists(),
+            "sin manifiesto sobre un final que no coincide"
+        );
         assert!(!dir.join("hour-0-0001.tgll2.tmp").exists(), "sin temporal");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1251,10 +1536,19 @@ mod pruebas {
         let (ruta_tgll, _jsonl, rep, sha) = fixture_tgll1(&dir, "hour-0-0001");
         escribir_recode(&dir, "hour-0-0001", &rep, &sha, rep.lines + 1);
         let e = recomprimir(&ruta_tgll).unwrap_err();
-        assert!(e.to_string().contains("VERIFICACION FALLIDA"), "mensaje: {e}");
+        assert!(
+            e.to_string().contains("VERIFICACION FALLIDA"),
+            "mensaje: {e}"
+        );
         assert!(!dir.join("hour-0-0001.tgll2").exists(), "sin archivo final");
-        assert!(!dir.join("hour-0-0001.tgll2.tmp").exists(), "borra SOLO su temporal");
-        assert!(!dir.join("hour-0-0001.tgll2.json").exists(), "sin manifiesto");
+        assert!(
+            !dir.join("hour-0-0001.tgll2.tmp").exists(),
+            "borra SOLO su temporal"
+        );
+        assert!(
+            !dir.join("hour-0-0001.tgll2.json").exists(),
+            "sin manifiesto"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1281,11 +1575,21 @@ mod pruebas {
         assert_eq!(man["identical"], true);
         assert_eq!(man["rows"], jsonl.lines().count() as u64);
         assert_eq!(man["raw_jsonl_bytes"], jsonl.len() as u64);
-        assert!(!dir.join("fuente.tgll2.tmp").exists(), "el temporal ya no existe");
-        assert!(dir.join("fuente.tgll2.json").exists(), "el manifiesto existe");
+        assert!(
+            !dir.join("fuente.tgll2.tmp").exists(),
+            "el temporal ya no existe"
+        );
+        assert!(
+            dir.join("fuente.tgll2.json").exists(),
+            "el manifiesto existe"
+        );
         let mut dec = Vec::new();
         tgll2::decode(fs::File::open(&salida).unwrap(), &mut dec).unwrap();
-        assert_eq!(dec, jsonl.as_bytes(), "el TGLL0002 decodificado debe ser el JSONL exacto");
+        assert_eq!(
+            dec,
+            jsonl.as_bytes(),
+            "el TGLL0002 decodificado debe ser el JSONL exacto"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1304,12 +1608,26 @@ mod pruebas {
         assert_eq!(man["gzip_completo"], true);
         assert_eq!(man["rows"], jsonl.lines().count() as u64);
         assert_eq!(man["temporal"], Value::Null);
-        assert_eq!(sha_archivo(&salida).unwrap(), sha_salida, "la salida no se reescribe");
-        assert!(dir.join("fuente.tgll2.json").exists(), "el manifiesto queda publicado");
-        assert!(!dir.join("fuente.tgll2.tmp").exists(), "sin temporal en la recuperacion");
+        assert_eq!(
+            sha_archivo(&salida).unwrap(),
+            sha_salida,
+            "la salida no se reescribe"
+        );
+        assert!(
+            dir.join("fuente.tgll2.json").exists(),
+            "el manifiesto queda publicado"
+        );
+        assert!(
+            !dir.join("fuente.tgll2.tmp").exists(),
+            "sin temporal en la recuperacion"
+        );
         let mut dec = Vec::new();
         tgll2::decode(fs::File::open(&salida).unwrap(), &mut dec).unwrap();
-        assert_eq!(dec, jsonl.as_bytes(), "la salida decodifica el JSONL exacto");
+        assert_eq!(
+            dec,
+            jsonl.as_bytes(),
+            "la salida decodifica el JSONL exacto"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1328,8 +1646,15 @@ mod pruebas {
         let sha_alterada = sha_archivo(&salida).unwrap();
         let e = desde_gz(&ruta_gz, &salida).unwrap_err();
         assert!(e.to_string().contains("no se toca"), "mensaje: {e}");
-        assert_eq!(sha_archivo(&salida).unwrap(), sha_alterada, "la salida alterada queda intacta");
-        assert!(!dir.join("fuente.tgll2.json").exists(), "sin manifiesto sobre una salida que no coincide");
+        assert_eq!(
+            sha_archivo(&salida).unwrap(),
+            sha_alterada,
+            "la salida alterada queda intacta"
+        );
+        assert!(
+            !dir.join("fuente.tgll2.json").exists(),
+            "sin manifiesto sobre una salida que no coincide"
+        );
         assert!(!dir.join("fuente.tgll2.tmp").exists(), "sin temporal");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1356,11 +1681,20 @@ mod pruebas {
         fs::write(&ruta_gz, &truncado).unwrap();
         let salida = dir.join("viejo.tgll2");
         let man = desde_gz(&ruta_gz, &salida).unwrap();
-        assert_eq!(man["gzip_completo"], false, "el gzip truncado no esta completo");
+        assert_eq!(
+            man["gzip_completo"], false,
+            "el gzip truncado no esta completo"
+        );
         let legibles = man["gzip_bytes_legibles"].as_u64().unwrap();
-        assert!(legibles > 0 && (legibles as usize) < jsonl.len(), "debe quedar un prefijo legible: {legibles}");
+        assert!(
+            legibles > 0 && (legibles as usize) < jsonl.len(),
+            "debe quedar un prefijo legible: {legibles}"
+        );
         assert_eq!(man["raw_jsonl_bytes"], legibles);
-        assert_eq!(man["identical"], true, "lo guardado pasa la verificacion V3");
+        assert_eq!(
+            man["identical"], true,
+            "lo guardado pasa la verificacion V3"
+        );
         // El TGLL0002 decodificado es EXACTAMENTE el prefijo legible.
         let mut dec = Vec::new();
         tgll2::decode(fs::File::open(&salida).unwrap(), &mut dec).unwrap();
@@ -1376,7 +1710,11 @@ mod pruebas {
         let salida = dir.join("fuente.bin");
         let e = desde_gz(&ruta_gz, &salida).unwrap_err();
         assert!(e.to_string().contains(".tgll2"), "mensaje: {e}");
-        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "es error de uso, no de verificacion");
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::InvalidInput,
+            "es error de uso, no de verificacion"
+        );
         assert_eq!(codigo_de_salida(&e), 2, "main sale con codigo 2");
         assert!(!salida.exists(), "no se crea la salida");
         assert!(!dir.join("fuente.bin.tmp").exists(), "sin temporal");
@@ -1391,13 +1729,24 @@ mod pruebas {
         // Hora en curso de una corrida viva: .tgll sin recode.json no es candidata.
         fixture_tgll1(&corrida, "hour-0-0001");
         // Hora sellada vieja: con recode.json identical=true y mtime antiguo.
-        let (ruta_sellada, _, rep_sellada, sha_sellada) = fixture_tgll1(&corrida, "hour-3600000-0002");
-        escribir_recode(&corrida, "hour-3600000-0002", &rep_sellada, &sha_sellada, rep_sellada.lines);
+        let (ruta_sellada, _, rep_sellada, sha_sellada) =
+            fixture_tgll1(&corrida, "hour-3600000-0002");
+        escribir_recode(
+            &corrida,
+            "hour-3600000-0002",
+            &rep_sellada,
+            &sha_sellada,
+            rep_sellada.lines,
+        );
         envejecer(&ruta_sellada);
         envejecer(&corrida.join("hour-3600000-0002.recode.json"));
         let horas = horas_candidatas(&dir, FRESCURA).unwrap();
         let nombres: Vec<&str> = horas.iter().map(|h| h.nombre.as_str()).collect();
-        assert_eq!(nombres, ["hour-3600000-0002"], "la hora sin recode.json no es candidata");
+        assert_eq!(
+            nombres,
+            ["hour-3600000-0002"],
+            "la hora sin recode.json no es candidata"
+        );
         assert_eq!(horas[0].tgll, corrida.join("hour-3600000-0002.tgll"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1409,12 +1758,25 @@ mod pruebas {
         fs::create_dir(&corrida).unwrap();
         // Hora sellada hace tiempo: candidata.
         let (vieja, _, rep_vieja, sha_vieja) = fixture_tgll1(&corrida, "hour-0-0001");
-        escribir_recode(&corrida, "hour-0-0001", &rep_vieja, &sha_vieja, rep_vieja.lines);
+        escribir_recode(
+            &corrida,
+            "hour-0-0001",
+            &rep_vieja,
+            &sha_vieja,
+            rep_vieja.lines,
+        );
         envejecer(&vieja);
         envejecer(&corrida.join("hour-0-0001.recode.json"));
         // Hora sellada recien (mtime de ahora): no es candidata por frescura.
-        let (_ruta_fresca, _, rep_fresca, sha_fresca) = fixture_tgll1(&corrida, "hour-7200000-0002");
-        escribir_recode(&corrida, "hour-7200000-0002", &rep_fresca, &sha_fresca, rep_fresca.lines);
+        let (_ruta_fresca, _, rep_fresca, sha_fresca) =
+            fixture_tgll1(&corrida, "hour-7200000-0002");
+        escribir_recode(
+            &corrida,
+            "hour-7200000-0002",
+            &rep_fresca,
+            &sha_fresca,
+            rep_fresca.lines,
+        );
         let horas = horas_candidatas(&dir, FRESCURA).unwrap();
         let nombres: Vec<&str> = horas.iter().map(|h| h.nombre.as_str()).collect();
         assert_eq!(nombres, ["hour-0-0001"], "la hora fresca se salta");
@@ -1433,14 +1795,20 @@ mod pruebas {
         envejecer(&corrida.join("hour-0-0001.recode.json"));
         // Hora vieja que falla la verificacion: recode.json con rows+1.
         let (ruta_mal, _, rep_mal, sha_mal) = fixture_tgll1(&corrida, "hour-3600000-0002");
-        escribir_recode(&corrida, "hour-3600000-0002", &rep_mal, &sha_mal, rep_mal.lines + 1);
+        escribir_recode(
+            &corrida,
+            "hour-3600000-0002",
+            &rep_mal,
+            &sha_mal,
+            rep_mal.lines + 1,
+        );
         envejecer(&ruta_mal);
         envejecer(&corrida.join("hour-3600000-0002.recode.json"));
         let horas = horas_candidatas(&dir, FRESCURA).unwrap();
         assert_eq!(horas.len(), 2, "las dos horas son candidatas");
         let registro = dir.join("vigilado.jsonl");
         let mut fallos: HashMap<String, Fallo> = HashMap::new();
-        let sin_fallos = procesar_horas(&horas, &mut fallos, Some(&registro)).unwrap();
+        let sin_fallos = procesar_horas(&horas, &mut fallos, Some(&registro), None).unwrap();
         assert!(!sin_fallos, "la segunda hora falla la verificacion");
         let texto = fs::read_to_string(&registro).unwrap();
         let lineas: Vec<&str> = texto.lines().collect();
@@ -1468,10 +1836,79 @@ mod pruebas {
         let (_ruta, _, rep, sha) = fixture_tgll1(&corrida, "hour-0-0001");
         escribir_recode(&corrida, "hour-0-0001", &rep, &sha, rep.lines);
         let por_defecto = horas_candidatas(&dir, FRESCURA).unwrap();
-        assert!(por_defecto.is_empty(), "con la frescura por defecto (600 s) se salta");
+        assert!(
+            por_defecto.is_empty(),
+            "con la frescura por defecto (600 s) se salta"
+        );
         let cero = horas_candidatas(&dir, Duration::from_secs(0)).unwrap();
         let nombres: Vec<&str> = cero.iter().map(|h| h.nombre.as_str()).collect();
-        assert_eq!(nombres, ["hour-0-0001"], "con --frescura-s 0 la deja entrar");
+        assert_eq!(
+            nombres,
+            ["hour-0-0001"],
+            "con --frescura-s 0 la deja entrar"
+        );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn separacion_sin_fondo_deja_todo() {
+        let args = vec![
+            "recompresor".to_string(),
+            "vigilar".to_string(),
+            "raiz".to_string(),
+            "--registro".to_string(),
+            "r".to_string(),
+        ];
+        let (resto, fondo) = separar_args_fondo(&args);
+        assert_eq!(resto, args);
+        assert!(fondo.is_empty());
+    }
+
+    #[test]
+    fn separacion_con_los_cuatro() {
+        let args = vec![
+            "recompresor".to_string(),
+            "vigilar".to_string(),
+            "raiz".to_string(),
+            "--fondo-prioridad".to_string(),
+            "idle".to_string(),
+            "--fondo-afinidad".to_string(),
+            "ultimo".to_string(),
+            "--fondo-eco".to_string(),
+            "--fondo-pausa".to_string(),
+            "C:/tmp/p.flag".to_string(),
+        ];
+        let (resto, fondo) = separar_args_fondo(&args);
+        assert_eq!(resto, vec!["recompresor", "vigilar", "raiz"]);
+        assert_eq!(fondo.len(), 7);
+        let modo = modo_fondo::desde_args(fondo.iter().cloned()).expect("valido");
+        assert_eq!(modo.prioridad, modo_fondo::Prioridad::Idle);
+        assert!(modo.eco_qos);
+    }
+
+    #[test]
+    fn separacion_con_uno_incompleto() {
+        let args = vec![
+            "x".to_string(),
+            "--fondo-prioridad".to_string(),
+            "idle".to_string(),
+            "--fondo-afinidad".to_string(),
+        ];
+        let (_resto, fondo) = separar_args_fondo(&args);
+        assert!(modo_fondo::desde_args(fondo.iter().cloned()).is_none());
+    }
+
+    #[test]
+    fn separacion_con_valor_invalido() {
+        let args = vec![
+            "x".to_string(),
+            "--fondo-prioridad".to_string(),
+            "alto".to_string(),
+            "--fondo-afinidad".to_string(),
+            "ultimo".to_string(),
+            "--fondo-eco".to_string(),
+        ];
+        let (_resto, fondo) = separar_args_fondo(&args);
+        assert!(modo_fondo::desde_args(fondo.iter().cloned()).is_none());
     }
 }
