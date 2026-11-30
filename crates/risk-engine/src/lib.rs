@@ -287,6 +287,58 @@ pub fn ev_ex_ante_neto(p: f64, tp: f64, sl: f64, costo: f64) -> Option<f64> {
     ev.is_finite().then_some(ev)
 }
 
+/// D149 (EN SOMBRA) — RAMA DE LA ORDEN COMO u8 PARA EL DIARIO.
+///
+/// La etiqueta de rama viaja en `SignalIntent::volume_flow_rate` (canal
+/// D-752, entero 0..=31; `N_RAMAS` del núcleo). Se acepta sólo un entero
+/// finito en ese rango; cualquier otro valor (NaN, fracción, fuera de
+/// rango) se registra como `u8::MAX` = sin etiqueta válida, nunca se
+/// inventa una rama.
+#[inline]
+pub fn rama_diario_u8(etiqueta: f64) -> u8 {
+    if etiqueta.is_finite() && etiqueta >= 0.0 && etiqueta.fract() == 0.0 && etiqueta <= 31.0 {
+        etiqueta as u8
+    } else {
+        u8::MAX
+    }
+}
+
+/// D149 (EN SOMBRA) — `win_probability` usable para el diario: el mismo
+/// filtro que `ev_ex_ante_neto` aplica a `p` (finita, en (0,1)). Fuera de
+/// eso la fila sale con p vacía (NaN), no con un número inventado.
+#[inline]
+pub fn p_ganar_diario(p: f64) -> f64 {
+    if p.is_finite() && p > 0.0 && p < 1.0 {
+        p
+    } else {
+        f64::NAN
+    }
+}
+
+/// D149 (EN SOMBRA) — MEDICIÓN EX ANTE COMPLETA DE LA ORDEN VALIDADA.
+///
+/// Los mismos ingredientes con los que D147 calculó el EV, más la rama y
+/// la p que los produjeron, para que el diario por operación pueda
+/// reconstruir `EV = p·TP − (1−p)·SL − C` fila a fila y calibrar
+/// `p_ganar` contra el PnL neto realizado. Sólo se escribe: ninguna
+/// decisión la lee.
+#[derive(Debug, Clone, Copy)]
+pub struct ExAnteOrden {
+    /// Etiqueta de rama u8 (255 = sin etiqueta válida; ver
+    /// `rama_diario_u8`).
+    pub rama: u8,
+    /// `win_probability` usable del SignalIntent; NaN = sin p calibrada.
+    pub p_ganar: f64,
+    /// `expected_win` en fracción del precio de entrada.
+    pub tp: f64,
+    /// `expected_loss` en fracción del precio de entrada.
+    pub sl: f64,
+    /// `roundtrip_fee` (fricción de ida y vuelta modelada).
+    pub costo: f64,
+    /// EV neto ex ante (`ev_ex_ante_neto`); NaN = `sin_ev`.
+    pub ev: f64,
+}
+
 // Symbol constraints and size limits have been removed to allow purely dynamic and infinite asset discovery.
 // The engine now strictly relies on mathematical limits derived from Kelly and margin constraints.
 
@@ -463,13 +515,14 @@ pub struct RiskEngine {
     /// que la evaluación en curso prometió. Se borra al empezar cada
     /// evaluación; ninguna decisión la lee.
     promesa_evaluada: Option<(usize, f64)>,
-    /// D147 (EN SOMBRA): moneda y EV NETO ex ante de la última orden
-    /// validada (`p·TP − (1−p)·SL − C` con la `win_probability` del
-    /// SignalIntent; NaN cuando p no es usable ⇒ `sin_ev`). El núcleo la
-    /// toma al abrir la posición (`tomar_ev_ex_ante`) y la guarda con ella
-    /// para sumar el resultado neto por cohorte al cerrar. Se borra al
-    /// empezar cada evaluación; ninguna decisión la lee.
-    ev_ex_ante_sombra: Option<(usize, f64)>,
+    /// D147+D149 (EN SOMBRA): moneda y medición ex ante COMPLETA de la
+    /// última orden validada (`ExAnteOrden`: rama, p, TP, SL, coste y EV
+    /// neto con la `win_probability` del SignalIntent; NaN donde no hay
+    /// medición ⇒ `sin_ev`/`sin_p`). El núcleo la toma al abrir la
+    /// posición (`tomar_ex_ante`) y la guarda con ella para el diario por
+    /// operación y las cohortes EV. Se borra al empezar cada evaluación;
+    /// ninguna decisión la lee.
+    ex_ante_sombra: Option<(usize, ExAnteOrden)>,
     /// CAPITAL-UNICO V4H (INV-F): el saldo dimensionable con el que dimensiono la evaluacion en
     /// curso (el mayor de sus lecturas de `unified_capital`). El nucleo lo revalida bajo la
     /// puerta al reservar: si el dimensionable bajo, la propuesta se descarta. Se borra al
@@ -509,7 +562,7 @@ impl RiskEngine {
             medida_pendiente: None,
             geometria_evaluada: None,
             promesa_evaluada: None,
-            ev_ex_ante_sombra: None,
+            ex_ante_sombra: None,
             capital_evaluado: None,
             vista_del_freno: None,
         }
@@ -523,7 +576,7 @@ impl RiskEngine {
         self.medida_pendiente = None;
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
-        self.ev_ex_ante_sombra = None;
+        self.ex_ante_sombra = None;
         self.capital_evaluado = None;
         self.vista_del_freno = None;
     }
@@ -557,18 +610,20 @@ impl RiskEngine {
         Some(m)
     }
 
-    /// D147 (EN SOMBRA) — el EV neto ex ante de la última orden validada de
-    /// `coin_id`, que deja de estar pendiente. NaN = `sin_ev` (p del
-    /// SignalIntent ausente o no usable); `None` = no hay medición de esa
-    /// moneda (la entrada también se cuenta `sin_ev`). El núcleo la guarda
-    /// con la posición al abrirla y la lee al cerrarla para las cohortes.
-    pub fn tomar_ev_ex_ante(&mut self, coin_id: usize) -> Option<f64> {
-        let ev = self
-            .ev_ex_ante_sombra
+    /// D147+D149 (EN SOMBRA) — la medición ex ante COMPLETA de la última
+    /// orden validada de `coin_id`, que deja de estar pendiente. `ev` NaN
+    /// = `sin_ev` (p del SignalIntent ausente o no usable); `p_ganar` NaN
+    /// = sin p calibrada; `rama` = 255 sin etiqueta válida. `None` = no
+    /// hay medición de esa moneda (la entrada también se cuenta
+    /// `sin_ev`). El núcleo la guarda con la posición al abrirla y la lee
+    /// al cerrarla para el diario por operación y las cohortes EV.
+    pub fn tomar_ex_ante(&mut self, coin_id: usize) -> Option<ExAnteOrden> {
+        let ex = self
+            .ex_ante_sombra
             .filter(|(c, _)| *c == coin_id)
-            .map(|(_, ev)| ev)?;
-        self.ev_ex_ante_sombra = None;
-        Some(ev)
+            .map(|(_, ex)| ex)?;
+        self.ex_ante_sombra = None;
+        Some(ex)
     }
 
     /// CL-135 — lo medido de una operación entra en las medias de la cuenta
@@ -829,7 +884,7 @@ impl RiskEngine {
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
         // D147: el EV ex ante sombra es el de esta evaluación o ninguno.
-        self.ev_ex_ante_sombra = None;
+        self.ex_ante_sombra = None;
         self.capital_evaluado = None;
         self.vista_del_freno = None;
         if coin_id >= arena.coins.len() || intent.signal == SignalType::Flat {
@@ -2688,18 +2743,27 @@ impl RiskEngine {
             });
         }
 
-        // D147 (EN SOMBRA): EV neto ex ante de la orden validada, con la p
-        // del SignalIntent y la fricción de ida y vuelta de la sonda. NaN ⇒
-        // `sin_ev`. Sólo se escribe: no veta ni dimensiona.
-        self.ev_ex_ante_sombra = Some((
+        // D147+D149 (EN SOMBRA): medición ex ante COMPLETA de la orden
+        // validada — EV neto con la p del SignalIntent y la fricción de
+        // ida y vuelta de la sonda, más rama, p, TP, SL y coste para el
+        // diario por operación. NaN ⇒ `sin_ev`/`sin_p`, rama 255 sin
+        // etiqueta. Sólo se escribe: no veta ni dimensiona.
+        self.ex_ante_sombra = Some((
             coin_id,
-            ev_ex_ante_neto(
-                intent.win_probability,
-                expected_win,
-                expected_loss,
-                roundtrip_fee,
-            )
-            .unwrap_or(f64::NAN),
+            ExAnteOrden {
+                rama: rama_diario_u8(intent.volume_flow_rate),
+                p_ganar: p_ganar_diario(intent.win_probability),
+                tp: expected_win,
+                sl: expected_loss,
+                costo: roundtrip_fee,
+                ev: ev_ex_ante_neto(
+                    intent.win_probability,
+                    expected_win,
+                    expected_loss,
+                    roundtrip_fee,
+                )
+                .unwrap_or(f64::NAN),
+            },
         ));
 
         ValidatedOrder {
@@ -2857,5 +2921,31 @@ mod d147_ev_ex_ante_tests {
         // Coste cero es válido: EV = esperanza bruta.
         let ev = ev_ex_ante_neto(0.5, 0.02, 0.01, 0.0).expect("coste cero medible");
         assert!((ev - 0.005).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod d149_diario_tests {
+    use super::{p_ganar_diario, rama_diario_u8};
+
+    /// D149: la rama que entra (etiqueta entera 0..=31) sale igual en u8;
+    /// todo lo demás se registra como 255, nunca inventado.
+    #[test]
+    fn d149_rama_valida_pasa_y_el_resto_es_255() {
+        for v in [0.0, 1.0, 7.0, 15.0, 20.0, 24.0, 31.0] {
+            assert_eq!(rama_diario_u8(v), v as u8, "etiqueta {v}");
+        }
+        for v in [f64::NAN, f64::INFINITY, -1.0, 31.5, 32.0, 20.5, 1e9] {
+            assert_eq!(rama_diario_u8(v), u8::MAX, "etiqueta {v}");
+        }
+    }
+
+    /// D149: la p usable es la misma que alimenta el EV; el resto NaN.
+    #[test]
+    fn d149_p_ganar_mismo_filtro_que_el_ev() {
+        assert_eq!(p_ganar_diario(0.62), 0.62);
+        for p in [f64::NAN, f64::INFINITY, 0.0, 1.0, -0.1, 1.1] {
+            assert!(p_ganar_diario(p).is_nan(), "p={p}");
+        }
     }
 }

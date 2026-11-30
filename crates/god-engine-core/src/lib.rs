@@ -5633,6 +5633,12 @@ impl GodEngineCore {
                         self.arena
                             .registry
                             .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
+                        // D149 (EN SOMBRA): el neto del cierre queda en la
+                        // ranura para el diario por operación, atado a la
+                        // generación que cerró.
+                        pos.ultimo_pnl_neto.store(net_trade_pnl, Ordering::Relaxed);
+                        pos.ultimo_pnl_gen
+                            .store(position_generation, Ordering::Relaxed);
                         closed_order = Some((is_long, net_trade_pnl, qty));
                         break; // stop slot scan, NOT downstream market analytics
                     }
@@ -6189,6 +6195,12 @@ impl GodEngineCore {
                     self.arena
                         .registry
                         .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
+                    // D149 (EN SOMBRA): el neto del cierre queda en la ranura
+                    // para el diario por operación, atado a la generación
+                    // que cerró.
+                    pos.ultimo_pnl_neto.store(net_trade_pnl, Ordering::Relaxed);
+                    pos.ultimo_pnl_gen
+                        .store(position_generation, Ordering::Relaxed);
                     closed_order = Some((is_long, net_trade_pnl, qty));
 
                     let notional = (qty * entry).max(1.0);
@@ -10730,11 +10742,15 @@ impl GodEngineCore {
                                     }
                                     self.diag_opened += 1;
                                     self.diag_dir.record_open(is_long);
-                                    // D147 (EN SOMBRA): el EV neto ex ante viaja con
-                                    // la posición y cuenta la entrada por motivo.
-                                    // Sólo se escribe: no veta ni dimensiona.
-                                    // NaN o ausencia ⇒ `sin_ev`.
-                                    let ev_ex_ante = self.risk_engine.tomar_ev_ex_ante(coin_id);
+                                    // D147+D149 (EN SOMBRA): la medición ex ante
+                                    // completa viaja con la posición (EV para
+                                    // las cohortes; rama, p, TP, SL y coste para
+                                    // el diario por operación) y cuenta la
+                                    // entrada por motivo. Sólo se escribe: no
+                                    // veta ni dimensiona. NaN o ausencia ⇒
+                                    // `sin_ev`/`sin_p`, rama 255.
+                                    let ex_ante = self.risk_engine.tomar_ex_ante(coin_id);
+                                    let ev_ex_ante = ex_ante.map(|ex| ex.ev);
                                     match ev_ex_ante {
                                         Some(ev) if ev.is_finite() && ev > 0.0 => {
                                             self.d147_ev_positivo += 1;
@@ -10745,6 +10761,23 @@ impl GodEngineCore {
                                     target_pos
                                         .ev_ex_ante
                                         .store(ev_ex_ante.unwrap_or(f64::NAN), Ordering::Relaxed);
+                                    if let Some(ex) = ex_ante {
+                                        target_pos.diario_rama.store(ex.rama, Ordering::Relaxed);
+                                        target_pos
+                                            .diario_p_ganar
+                                            .store(ex.p_ganar, Ordering::Relaxed);
+                                        target_pos.diario_tp.store(ex.tp, Ordering::Relaxed);
+                                        target_pos.diario_sl.store(ex.sl, Ordering::Relaxed);
+                                        target_pos.diario_coste.store(ex.costo, Ordering::Relaxed);
+                                    } else {
+                                        target_pos.diario_rama.store(u8::MAX, Ordering::Relaxed);
+                                        target_pos
+                                            .diario_p_ganar
+                                            .store(f64::NAN, Ordering::Relaxed);
+                                        target_pos.diario_tp.store(f64::NAN, Ordering::Relaxed);
+                                        target_pos.diario_sl.store(f64::NAN, Ordering::Relaxed);
+                                        target_pos.diario_coste.store(f64::NAN, Ordering::Relaxed);
+                                    }
                                     self.arena
                                         .registry
                                         .set("d147_ev_positivo", self.d147_ev_positivo as f64);
