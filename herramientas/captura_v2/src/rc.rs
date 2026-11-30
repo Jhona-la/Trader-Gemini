@@ -353,13 +353,7 @@ mod pruebas {
             assert_eq!(dec.bit_p(*p1).expect("bit completo"), *b, "bit {}", i);
         }
 
-        for corte in [
-            0usize,
-            1,
-            2,
-            BYTES_INIT as usize,
-            completo.len() / 2,
-        ] {
+        for corte in [0usize, 1, 2, BYTES_INIT as usize, completo.len() / 2] {
             // Con las MISMAS probabilidades que el codificador, el decodificador
             // pide los mismos bytes: a mitad de flujo tiene que faltar. (Un corte
             // de solo los ultimos bytes puede no notarse aqui, porque la cola del

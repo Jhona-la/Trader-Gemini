@@ -231,7 +231,10 @@ impl Col {
         }
         Col {
             cards: cards.to_vec(),
-            tab: cards.iter().map(|&c| vec![Ct::default(); c * NODES]).collect(),
+            tab: cards
+                .iter()
+                .map(|&c| vec![Ct::default(); c * NODES])
+                .collect(),
             w,
             k,
             mbits,
@@ -285,7 +288,13 @@ impl Col {
     /// Espejo de bit_enc: calcula la misma p, decodifica el bit y aplica las
     /// mismas actualizaciones, asi que codificador y decodificador avanzan
     /// en bloque.
-    fn bit_dec(&mut self, rc: &mut RcDec, node: usize, ctx: &[usize], ms: usize) -> io::Result<bool> {
+    fn bit_dec(
+        &mut self,
+        rc: &mut RcDec,
+        node: usize,
+        ctx: &[usize],
+        ms: usize,
+    ) -> io::Result<bool> {
         let k = self.k;
         if k == 1 {
             let c = ctx[0].min(self.cards[0] - 1);
@@ -433,7 +442,10 @@ impl Sym {
         }
         let c = Col {
             cards: cards.to_vec(),
-            tab: cards.iter().map(|&cc| vec![Ct::default(); cc << nb]).collect(),
+            tab: cards
+                .iter()
+                .map(|&cc| vec![Ct::default(); cc << nb])
+                .collect(),
             w,
             k,
             mbits: 0,
@@ -681,11 +693,7 @@ fn fmt_dec(v: i64, d: u8) -> String {
         let p = 10u64.pow(d as u32);
         format!("{}.{:0w$}", a / p, a % p, w = d as usize)
     };
-    if neg {
-        format!("-{}", s)
-    } else {
-        s
-    }
+    if neg { format!("-{}", s) } else { s }
 }
 
 /// Escapa una cadena como lo hace serde_json compacto: " y \ con barra,
@@ -1361,32 +1369,18 @@ fn clave_despues(libro: &BTreeMap<i64, i64>, q: i64, r: u64) -> Option<i64> {
 
 /// Nombres de los campos con decimales de cada tipo.
 fn campo_precio(si: u32) -> &'static str {
-    if si == 0 {
-        "dp0"
-    } else {
-        "dp1"
-    }
+    if si == 0 { "dp0" } else { "dp1" }
 }
 
 fn campo_cantidad(si: u32) -> &'static str {
-    if si == 0 {
-        "dq0"
-    } else {
-        "dq1"
-    }
+    if si == 0 { "dq0" } else { "dq1" }
 }
 
 /// Codifica el decimal de un campo: bandera dec= (columna de model.rs para
 /// bookTicker, una sola cardinalidad 1) y, si cambia, el valor con dec_v
 /// (columna propia del codec: el laboratorio solo media coste y no lo
 /// codificaba; el decodificador lo necesita para reescribir el numero).
-fn dec_campo(
-    dec: &mut HashMap<String, u8>,
-    campo: &str,
-    dv: u8,
-    m: &mut Modelos,
-    rc: &mut RcEnc,
-) {
+fn dec_campo(dec: &mut HashMap<String, u8>, campo: &str, dv: u8, m: &mut Modelos, rc: &mut RcEnc) {
     let igual = dec.get(campo).copied() == Some(dv);
     m.f("dec=", &[0], rc, igual);
     if !igual {
@@ -1621,7 +1615,11 @@ impl BloqueEnc {
         let m100 = lt.mono / MONO_PASO;
         let samec = (lt.conn == est.prev_conn) as usize;
         est.prev_conn = lt.conn;
-        let cmono = est.conn_mono.get(&lt.conn).copied().unwrap_or(est.prev_mono);
+        let cmono = est
+            .conn_mono
+            .get(&lt.conn)
+            .copied()
+            .unwrap_or(est.prev_mono);
         est.conn_mono.insert(lt.conn, m100);
         let k0 = samec * 8 + tid;
         let dmono = m100.wrapping_sub(est.prev_mono);
@@ -1659,8 +1657,24 @@ impl BloqueEnc {
                 da,
                 daq,
             } => emitir_bt(
-                m, rc, est, ch, &self.tabla[ch as usize].simbolo, utc, m100, *u, *b, *bq, *a, *aq,
-                *t, *e, *db, *dbq, *da, *daq,
+                m,
+                rc,
+                est,
+                ch,
+                &self.tabla[ch as usize].simbolo,
+                utc,
+                m100,
+                *u,
+                *b,
+                *bq,
+                *a,
+                *aq,
+                *t,
+                *e,
+                *db,
+                *dbq,
+                *da,
+                *daq,
             ),
             Datos::Depth {
                 e,
@@ -1698,8 +1712,24 @@ impl BloqueEnc {
                 dq,
                 dnq,
             } => emitir_agg(
-                m, rc, est, ch, &self.tabla[ch as usize].simbolo, utc, *e, *a, *p, *q, *nq, *f, *l,
-                *t, *mm, *dp, *dq, *dnq,
+                m,
+                rc,
+                est,
+                ch,
+                &self.tabla[ch as usize].simbolo,
+                utc,
+                *e,
+                *a,
+                *p,
+                *q,
+                *nq,
+                *f,
+                *l,
+                *t,
+                *mm,
+                *dp,
+                *dq,
+                *dnq,
             ),
             Datos::Mark { e, t, v, d } => emitir_mark(m, rc, est, ch, *e, *t, v, d),
         }
@@ -1746,9 +1776,7 @@ fn emitir_bt(
     // contextos.
     let (s_conn, s_t, s_lat, s_b, s_spr, s_bq, s_aq, s_dbq, s_daq) = {
         let s = &est.canales[ch as usize];
-        (
-            s.conn, s.t, s.lat, s.b, s.spr, s.bq, s.aq, s.dbq, s.daq,
-        )
+        (s.conn, s.t, s.lat, s.b, s.spr, s.bq, s.aq, s.dbq, s.daq)
     };
     let bkb = est
         .sym_dch
@@ -1769,7 +1797,13 @@ fn emitir_bt(
         dec_campo(&mut s.dec, "A", daq, m, rc);
     }
     // T y E-T antes que u.
-    m.s("bt_T", &[0, ch as usize], 1, rc, t.wrapping_sub(utc.wrapping_sub(s_lat)));
+    m.s(
+        "bt_T",
+        &[0, ch as usize],
+        1,
+        rc,
+        t.wrapping_sub(utc.wrapping_sub(s_lat)),
+    );
     m.s("bt_ET", &[0], 1, rc, e.wrapping_sub(t));
     // u: contexto con la T de esta linea y la recencia de la conexion.
     m.s(
@@ -1795,7 +1829,13 @@ fn emitir_bt(
     m.s("bt_b", &[0, ch as usize], 1, rc, dbp);
     let spr = a.wrapping_sub(b);
     let dbp0 = (dbp == 0) as usize;
-    m.s("bt_spr", &[dbp0, ch as usize * 2 + dbp0], 1, rc, spr.wrapping_sub(s_spr));
+    m.s(
+        "bt_spr",
+        &[dbp0, ch as usize * 2 + dbp0],
+        1,
+        rc,
+        spr.wrapping_sub(s_spr),
+    );
     // banderas del libro: la cantidad de bookTicker coincide con la del
     // libro de depth del mismo simbolo (columnas nuevas del r3).
     let mut hitb = false;
@@ -1896,10 +1936,22 @@ fn emitir_depth(
         m.s("d_pu_v", &[0], 1, rc, pu.wrapping_sub(s_u));
     }
     // T y E-T antes que U y u (orden obligatorio).
-    m.s("d_T", &[0, ch as usize], 1, rc, t.wrapping_sub(utc.wrapping_sub(s_lat)));
+    m.s(
+        "d_T",
+        &[0, ch as usize],
+        1,
+        rc,
+        t.wrapping_sub(utc.wrapping_sub(s_lat)),
+    );
     m.s("d_ET", &[0], 1, rc, e.wrapping_sub(t));
     let dtl = bl(t.wrapping_sub(s_t));
-    m.s("d_U", &[0, ch as usize, dtl], 1, rc, uu.wrapping_sub(pu.wrapping_add(1)));
+    m.s(
+        "d_U",
+        &[0, ch as usize, dtl],
+        1,
+        rc,
+        uu.wrapping_sub(pu.wrapping_add(1)),
+    );
     m.s(
         "d_u",
         &[
@@ -1960,7 +2012,13 @@ fn emitir_depth(
                 None => {
                     if existe {
                         let r = rango_hacia_cima(libro, top, pp);
-                        m.s("d_r0", &[si as usize, ch as usize * 2 + si as usize], 1, rc, r);
+                        m.s(
+                            "d_r0",
+                            &[si as usize, ch as usize * 2 + si as usize],
+                            1,
+                            rc,
+                            r,
+                        );
                     } else {
                         m.s("d_p0", &[si as usize], 1, rc, pp.wrapping_sub(top));
                     }
@@ -1984,7 +2042,13 @@ fn emitir_depth(
                         );
                         prg = bl(rr as i64);
                     } else {
-                        m.u("d_pg", &[k8, ch as usize * 8 + k8], 1, rc, pp.wrapping_sub(q) as u64);
+                        m.u(
+                            "d_pg",
+                            &[k8, ch as usize * 8 + k8],
+                            1,
+                            rc,
+                            pp.wrapping_sub(q) as u64,
+                        );
                     }
                 }
             }
@@ -2009,7 +2073,10 @@ fn emitir_depth(
                 Some(old) => {
                     m.f(
                         "d_q0",
-                        &[si as usize * 8 + dctx, ch as usize * 16 + si as usize * 8 + dctx],
+                        &[
+                            si as usize * 8 + dctx,
+                            ch as usize * 16 + si as usize * 8 + dctx,
+                        ],
                         rc,
                         qq == 0,
                     );
@@ -2415,7 +2482,8 @@ impl<'a> BloqueDec<'a> {
             self.siguiente_nuevo += 1;
         }
         let tid = tipo_de_stream(&self.tabla[ch as usize].nombre)
-            .ok_or_else(|| corrupto("stream de la tabla sin tipo conocido"))? as usize;
+            .ok_or_else(|| corrupto("stream de la tabla sin tipo conocido"))?
+            as usize;
         let tiene_lf = self.modelos.f_d("lf", &[0], &mut self.rc)?;
 
         let m = &mut self.modelos;
@@ -2449,11 +2517,7 @@ impl<'a> BloqueDec<'a> {
                 s.generacion
             } else {
                 let v = m.u_d("gen_v", &[0], 1, rc)?;
-                if v == 0 {
-                    None
-                } else {
-                    Some((v - 1) as i64)
-                }
+                if v == 0 { None } else { Some((v - 1) as i64) }
             };
             s.generacion = generacion;
         }
@@ -2541,9 +2605,7 @@ fn decodificar_bt(
 ) -> io::Result<Datos> {
     let (s_conn, s_t, s_lat, s_b, s_spr, s_bq, s_aq, s_dbq, s_daq) = {
         let s = &est.canales[ch as usize];
-        (
-            s.conn, s.t, s.lat, s.b, s.spr, s.bq, s.aq, s.dbq, s.daq,
-        )
+        (s.conn, s.t, s.lat, s.b, s.spr, s.bq, s.aq, s.dbq, s.daq)
     };
     let cu = est.conn_u.get(&s_conn).copied().unwrap_or(est.gmax_u);
     let cum = est.conn_umono.get(&s_conn).copied().unwrap_or(m100);
@@ -2756,7 +2818,8 @@ fn decodificar_depth(
             let pp = match previo {
                 None => {
                     if existe {
-                        let r = m.s_d("d_r0", &[si as usize, ch as usize * 2 + si as usize], 1, rc)?;
+                        let r =
+                            m.s_d("d_r0", &[si as usize, ch as usize * 2 + si as usize], 1, rc)?;
                         clave_desde_cima(libro, top, r)
                             .ok_or_else(|| corrupto("d_r0 apunta fuera del libro"))?
                     } else {
@@ -2805,7 +2868,10 @@ fn decodificar_depth(
                 Some(old) => {
                     if m.f_d(
                         "d_q0",
-                        &[si as usize * 8 + dctx, ch as usize * 16 + si as usize * 8 + dctx],
+                        &[
+                            si as usize * 8 + dctx,
+                            ch as usize * 16 + si as usize * 8 + dctx,
+                        ],
                         rc,
                     )? {
                         0
@@ -2892,7 +2958,12 @@ fn decodificar_depth(
             } else {
                 libro.insert(pp, qq);
             }
-            niveles[si as usize].push(Nivel { p: pp, q: qq, dp, dq });
+            niveles[si as usize].push(Nivel {
+                p: pp,
+                q: qq,
+                dp,
+                dq,
+            });
         }
     }
     Ok(Datos::Depth {
@@ -2916,9 +2987,14 @@ fn decodificar_agg(
     utc: i64,
 ) -> io::Result<Datos> {
     let s = &mut est.canales[ch as usize];
-    let a = s.agg.wrapping_add(1).wrapping_add(m.s_d("at_a", &[0], 1, rc)?);
+    let a = s
+        .agg
+        .wrapping_add(1)
+        .wrapping_add(m.s_d("at_a", &[0], 1, rc)?);
     s.agg = a;
-    let f = s.l.wrapping_add(1).wrapping_add(m.s_d("at_f", &[0], 1, rc)?);
+    let f =
+        s.l.wrapping_add(1)
+            .wrapping_add(m.s_d("at_f", &[0], 1, rc)?);
     let l = f.wrapping_add(m.u_d("at_lf", &[0], 1, rc)? as i64);
     s.l = l;
     let mm = m.f_d("at_m", &[s.mp[0] as usize], rc)?;
@@ -2941,10 +3017,16 @@ fn decodificar_agg(
     // Espejo exacto de emitir_agg: la bandera, nq solo si difiere y SIEMPRE
     // los decimales de nq (el codificador los codifica en los dos casos).
     let igual = m.f_d("at_nq=", &[0], rc)?;
-    let nq = if igual { q } else { m.u_d("at_nq", &[0], 1, rc)? as i64 };
+    let nq = if igual {
+        q
+    } else {
+        m.u_d("at_nq", &[0], 1, rc)? as i64
+    };
     let dnq = dec_campo_d(&mut s.dec, "nq", m, rc)?;
     let det = m.s_d("at_ET", &[0], 1, rc)?;
-    let t = utc.wrapping_sub(s.lat).wrapping_add(m.s_d("at_T", &[0], 1, rc)?);
+    let t = utc
+        .wrapping_sub(s.lat)
+        .wrapping_add(m.s_d("at_T", &[0], 1, rc)?);
     let e = t.wrapping_add(det);
     s.lat = utc.wrapping_sub(t);
     Ok(Datos::Agg {
@@ -2971,7 +3053,9 @@ fn decodificar_mark(
     ch: u32,
 ) -> io::Result<Datos> {
     let s = &mut est.canales[ch as usize];
-    let e = s.e.wrapping_add(1000).wrapping_add(m.s_d("mp_E", &[0], 1, rc)?);
+    let e =
+        s.e.wrapping_add(1000)
+            .wrapping_add(m.s_d("mp_E", &[0], 1, rc)?);
     s.e = e;
     let mut v = [0i64; 5];
     v[0] = s.mp[1].wrapping_add(m.s_d("mp_p", &[0], 1, rc)?);
@@ -3813,21 +3897,193 @@ mod pruebas {
         let sm = "btcusdt@markPrice@1s";
         let sy = "BTCUSDT";
         vec![
-            sobre(1, Some(5), 1, 100_000_000, 1_000_000, "ws", 1, 0, st, sy, &bt(st, 100, sy, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000)),
-            sobre(1, Some(5), 2, 100_100_000, 1_000_100, "ws", 2, 0, st, sy, &bt(st, 110, sy, "60000.10", "2.600", "60000.20", "3.100", 1_000_000, 1_000_100)),
-            sobre(2, None, 3, 100_200_000, 1_000_200, "ws", 1, 0, sd, sy, &depth(sd, 1_000_200, 1_000_100, sy, 1, 120, 0,
-                &[("59999.70", "0"), ("59999.80", "2.000"), ("59999.90", "1.000"), ("60000.00", "7.000"), ("60000.10", "5.000")],
-                &[("60000.20", "3.000"), ("60000.30", "4.000")])),
-            sobre(2, None, 4, 100_300_000, 1_000_300, "ws", 2, 0, sd, sy, &depth(sd, 1_000_300, 1_000_200, sy, 2, 130, 120,
-                &[("59999.95", "1.500"), ("60000.00", "8.000"), ("60000.10", "2.500")],
-                &[("60000.20", "0"), ("60000.40", "9.000")])),
-            sobre(2, None, 5, 100_400_000, 1_000_400, "ws", 3, 0, sd, sy, &depth(sd, 1_000_400, 1_000_300, sy, 3, 140, 130,
-                &[("60000.00", "7.000")],
-                &[("60000.30", "4.500")])),
-            sobre(3, None, 7, 100_500_000, 1_000_500, "ws", 1, 0, sa, sy, &agg(sa, 1_000_500, 1000, sy, "60000.15", "1.000", "1.000", 900, 999, 1_000_400, false)),
-            sobre(3, None, 8, 100_600_000, 1_000_600, "ws", 2, 1, sa, sy, &agg(sa, 1_000_600, 1001, sy, "60000.10", "1.500", "2.000", 1000, 1005, 1_000_500, true)),
-            sobre(4, None, 9, 100_700_000, 1_000_700, "ws", 1, 0, sm, sy, &mark(sm, 1_000_700, sy, "60000.50", "60000.60", "5.0", "0.0100", "0.00010000", 1_000_700)),
-            sobre(4, None, 10, 100_800_000, 1_000_800, "ws", 2, 0, sm, sy, &mark(sm, 1_001_700, sy, "60000.40", "60000.50", "5.0", "0.0100", "-0.00010000", 1_001_700)),
+            sobre(
+                1,
+                Some(5),
+                1,
+                100_000_000,
+                1_000_000,
+                "ws",
+                1,
+                0,
+                st,
+                sy,
+                &bt(
+                    st, 100, sy, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000,
+                ),
+            ),
+            sobre(
+                1,
+                Some(5),
+                2,
+                100_100_000,
+                1_000_100,
+                "ws",
+                2,
+                0,
+                st,
+                sy,
+                &bt(
+                    st, 110, sy, "60000.10", "2.600", "60000.20", "3.100", 1_000_000, 1_000_100,
+                ),
+            ),
+            sobre(
+                2,
+                None,
+                3,
+                100_200_000,
+                1_000_200,
+                "ws",
+                1,
+                0,
+                sd,
+                sy,
+                &depth(
+                    sd,
+                    1_000_200,
+                    1_000_100,
+                    sy,
+                    1,
+                    120,
+                    0,
+                    &[
+                        ("59999.70", "0"),
+                        ("59999.80", "2.000"),
+                        ("59999.90", "1.000"),
+                        ("60000.00", "7.000"),
+                        ("60000.10", "5.000"),
+                    ],
+                    &[("60000.20", "3.000"), ("60000.30", "4.000")],
+                ),
+            ),
+            sobre(
+                2,
+                None,
+                4,
+                100_300_000,
+                1_000_300,
+                "ws",
+                2,
+                0,
+                sd,
+                sy,
+                &depth(
+                    sd,
+                    1_000_300,
+                    1_000_200,
+                    sy,
+                    2,
+                    130,
+                    120,
+                    &[
+                        ("59999.95", "1.500"),
+                        ("60000.00", "8.000"),
+                        ("60000.10", "2.500"),
+                    ],
+                    &[("60000.20", "0"), ("60000.40", "9.000")],
+                ),
+            ),
+            sobre(
+                2,
+                None,
+                5,
+                100_400_000,
+                1_000_400,
+                "ws",
+                3,
+                0,
+                sd,
+                sy,
+                &depth(
+                    sd,
+                    1_000_400,
+                    1_000_300,
+                    sy,
+                    3,
+                    140,
+                    130,
+                    &[("60000.00", "7.000")],
+                    &[("60000.30", "4.500")],
+                ),
+            ),
+            sobre(
+                3,
+                None,
+                7,
+                100_500_000,
+                1_000_500,
+                "ws",
+                1,
+                0,
+                sa,
+                sy,
+                &agg(
+                    sa, 1_000_500, 1000, sy, "60000.15", "1.000", "1.000", 900, 999, 1_000_400,
+                    false,
+                ),
+            ),
+            sobre(
+                3,
+                None,
+                8,
+                100_600_000,
+                1_000_600,
+                "ws",
+                2,
+                1,
+                sa,
+                sy,
+                &agg(
+                    sa, 1_000_600, 1001, sy, "60000.10", "1.500", "2.000", 1000, 1005, 1_000_500,
+                    true,
+                ),
+            ),
+            sobre(
+                4,
+                None,
+                9,
+                100_700_000,
+                1_000_700,
+                "ws",
+                1,
+                0,
+                sm,
+                sy,
+                &mark(
+                    sm,
+                    1_000_700,
+                    sy,
+                    "60000.50",
+                    "60000.60",
+                    "5.0",
+                    "0.0100",
+                    "0.00010000",
+                    1_000_700,
+                ),
+            ),
+            sobre(
+                4,
+                None,
+                10,
+                100_800_000,
+                1_000_800,
+                "ws",
+                2,
+                0,
+                sm,
+                sy,
+                &mark(
+                    sm,
+                    1_001_700,
+                    sy,
+                    "60000.40",
+                    "60000.50",
+                    "5.0",
+                    "0.0100",
+                    "-0.00010000",
+                    1_001_700,
+                ),
+            ),
         ]
     }
 
@@ -3852,7 +4108,10 @@ mod pruebas {
         }
         let (_, re, rd) = ida_y_vuelta(&jsonl, 1 << 20);
         assert_eq!(re.lines, base.len() as u64);
-        assert_eq!(rd.fallback_lines, 0, "las lineas sinteticas deben ser tipadas");
+        assert_eq!(
+            rd.fallback_lines, 0,
+            "las lineas sinteticas deben ser tipadas"
+        );
         assert_eq!(re, rd);
         let mut h = Sha256::new();
         h.update(jsonl.as_bytes());
@@ -3863,10 +4122,52 @@ mod pruebas {
     fn funding_negativo_en_mark_price() {
         let sm = "btcusdt@markPrice@1s";
         let sy = "BTCUSDT";
-        let l1 = sobre(1, None, 1, 100_000_000, 1_000_000, "ws", 1, 0, sm, sy,
-            &mark(sm, 1_000_000, sy, "60000.50", "60000.60", "5.0", "0.0100", "0.00010000", 1_000_000));
-        let l2 = sobre(1, None, 2, 100_200_000, 1_000_200, "ws", 2, 0, sm, sy,
-            &mark(sm, 1_001_000, sy, "60000.40", "60000.50", "5.0", "0.0100", "-0.00010000", 1_001_000));
+        let l1 = sobre(
+            1,
+            None,
+            1,
+            100_000_000,
+            1_000_000,
+            "ws",
+            1,
+            0,
+            sm,
+            sy,
+            &mark(
+                sm,
+                1_000_000,
+                sy,
+                "60000.50",
+                "60000.60",
+                "5.0",
+                "0.0100",
+                "0.00010000",
+                1_000_000,
+            ),
+        );
+        let l2 = sobre(
+            1,
+            None,
+            2,
+            100_200_000,
+            1_000_200,
+            "ws",
+            2,
+            0,
+            sm,
+            sy,
+            &mark(
+                sm,
+                1_001_000,
+                sy,
+                "60000.40",
+                "60000.50",
+                "5.0",
+                "0.0100",
+                "-0.00010000",
+                1_001_000,
+            ),
+        );
         let jsonl = format!("{}\n{}\n", l1, l2);
         let (_, re, rd) = ida_y_vuelta(&jsonl, 1 << 20);
         assert_eq!(rd.fallback_lines, 0, "el funding negativo debe ser tipado");
@@ -3877,8 +4178,19 @@ mod pruebas {
     fn depth_con_listas_vacias() {
         let sd = "btcusdt@depth@100ms";
         let sy = "BTCUSDT";
-        let l1 = sobre(1, None, 1, 100_000_000, 1_000_000, "ws", 1, 0, sd, sy,
-            &depth(sd, 1_000_000, 999_000, sy, 1, 5, 0, &[], &[]));
+        let l1 = sobre(
+            1,
+            None,
+            1,
+            100_000_000,
+            1_000_000,
+            "ws",
+            1,
+            0,
+            sd,
+            sy,
+            &depth(sd, 1_000_000, 999_000, sy, 1, 5, 0, &[], &[]),
+        );
         let jsonl = format!("{}\n", l1);
         let (_, re, rd) = ida_y_vuelta(&jsonl, 1 << 20);
         assert_eq!(rd.fallback_lines, 0);
@@ -3893,17 +4205,69 @@ mod pruebas {
         let y1 = "BTCUSDT";
         let y2 = "ETHUSDT";
         let mut jsonl = String::new();
-        jsonl.push_str(&sobre(1, Some(1), 1, 100_000_000, 1_000_000, "ws", 1, 0, s1, y1,
-            &bt(s1, 100, y1, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000)));
+        jsonl.push_str(&sobre(
+            1,
+            Some(1),
+            1,
+            100_000_000,
+            1_000_000,
+            "ws",
+            1,
+            0,
+            s1,
+            y1,
+            &bt(
+                s1, 100, y1, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000,
+            ),
+        ));
         jsonl.push('\n');
-        jsonl.push_str(&sobre(2, None, 2, 100_100_000, 1_000_100, "ws", 1, 0, s2, y2,
-            &bt(s2, 500, y2, "3000.55", "10.000", "3000.60", "11.000", 1_000_050, 1_000_100)));
+        jsonl.push_str(&sobre(
+            2,
+            None,
+            2,
+            100_100_000,
+            1_000_100,
+            "ws",
+            1,
+            0,
+            s2,
+            y2,
+            &bt(
+                s2, 500, y2, "3000.55", "10.000", "3000.60", "11.000", 1_000_050, 1_000_100,
+            ),
+        ));
         jsonl.push('\n');
-        jsonl.push_str(&sobre(2, None, 3, 100_200_000, 1_000_200, "ws", 2, 0, s2, y2,
-            &bt(s2, 510, y2, "3000.55", "10.500", "3000.60", "11.500", 1_000_150, 1_000_200)));
+        jsonl.push_str(&sobre(
+            2,
+            None,
+            3,
+            100_200_000,
+            1_000_200,
+            "ws",
+            2,
+            0,
+            s2,
+            y2,
+            &bt(
+                s2, 510, y2, "3000.55", "10.500", "3000.60", "11.500", 1_000_150, 1_000_200,
+            ),
+        ));
         jsonl.push('\n');
-        jsonl.push_str(&sobre(1, Some(1), 4, 100_300_000, 1_000_300, "ws", 2, 0, s1, y1,
-            &bt(s1, 110, y1, "60000.10", "2.600", "60000.20", "3.100", 1_000_250, 1_000_300)));
+        jsonl.push_str(&sobre(
+            1,
+            Some(1),
+            4,
+            100_300_000,
+            1_000_300,
+            "ws",
+            2,
+            0,
+            s1,
+            y1,
+            &bt(
+                s1, 110, y1, "60000.10", "2.600", "60000.20", "3.100", 1_000_250, 1_000_300,
+            ),
+        ));
         jsonl.push('\n');
         let (_, re, rd) = ida_y_vuelta(&jsonl, 1 << 20);
         assert_eq!(rd.fallback_lines, 0);
@@ -3915,15 +4279,52 @@ mod pruebas {
     fn lineas_malas_a_respaldo() {
         let s1 = "btcusdt@bookTicker";
         let y1 = "BTCUSDT";
-        let buena = sobre(1, Some(1), 1, 100_000_000, 1_000_000, "ws", 1, 0, s1, y1,
-            &bt(s1, 100, y1, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000));
+        let buena = sobre(
+            1,
+            Some(1),
+            1,
+            100_000_000,
+            1_000_000,
+            "ws",
+            1,
+            0,
+            s1,
+            y1,
+            &bt(
+                s1, 100, y1, "60000.10", "2.500", "60000.20", "3.000", 999_000, 1_000_000,
+            ),
+        );
         // bt con el orden de campos cambiado: parsea, pero la reconstruccion
         // canonica no coincide y cae a respaldo.
-        let desordenada = sobre(1, Some(1), 2, 100_100_000, 1_000_100, "ws", 2, 0, s1, y1,
-            "{\"stream\":\"btcusdt@bookTicker\",\"data\":{\"e\":\"bookTicker\",\"s\":\"BTCUSDT\",\"u\":110,\"ps\":\"BTCUSDT\",\"b\":\"60000.10\",\"B\":\"2.600\",\"a\":\"60000.20\",\"A\":\"3.100\",\"T\":1000000,\"E\":1000100,\"st\":1}}");
+        let desordenada = sobre(
+            1,
+            Some(1),
+            2,
+            100_100_000,
+            1_000_100,
+            "ws",
+            2,
+            0,
+            s1,
+            y1,
+            "{\"stream\":\"btcusdt@bookTicker\",\"data\":{\"e\":\"bookTicker\",\"s\":\"BTCUSDT\",\"u\":110,\"ps\":\"BTCUSDT\",\"b\":\"60000.10\",\"B\":\"2.600\",\"a\":\"60000.20\",\"A\":\"3.100\",\"T\":1000000,\"E\":1000100,\"st\":1}}",
+        );
         // misma plantilla pero route distinta a la del canal.
-        let otra_ruta = sobre(1, Some(1), 3, 100_200_000, 1_000_200, "rest", 3, 0, s1, y1,
-            &bt(s1, 120, y1, "60000.10", "2.700", "60000.20", "3.200", 1_000_150, 1_000_200));
+        let otra_ruta = sobre(
+            1,
+            Some(1),
+            3,
+            100_200_000,
+            1_000_200,
+            "rest",
+            3,
+            0,
+            s1,
+            y1,
+            &bt(
+                s1, 120, y1, "60000.10", "2.700", "60000.20", "3.200", 1_000_150, 1_000_200,
+            ),
+        );
         let mut jsonl = String::new();
         jsonl.push_str(&buena);
         jsonl.push('\n');
@@ -3938,7 +4339,10 @@ mod pruebas {
         assert_eq!(re.lines, 6);
         // Arreglo A3 del consejo: son 5 lineas de respaldo (basura, vacia,
         // JSON sin sobre, desordenada y otra ruta), no 4.
-        assert_eq!(rd.fallback_lines, 5, "basura, vacia, JSON sin sobre, desordenada y otra ruta van a respaldo");
+        assert_eq!(
+            rd.fallback_lines, 5,
+            "basura, vacia, JSON sin sobre, desordenada y otra ruta van a respaldo"
+        );
         assert_eq!(re, rd);
     }
 
@@ -3971,9 +4375,16 @@ mod pruebas {
         }
         let (comp, re, rd) = ida_y_vuelta(&jsonl, 3);
         assert_eq!(re.lines, base.len() as u64);
-        assert_eq!(re.fallback_lines, 0, "con bloques pequenos nada debe caer a respaldo");
+        assert_eq!(
+            re.fallback_lines, 0,
+            "con bloques pequenos nada debe caer a respaldo"
+        );
         assert_eq!(re, rd);
-        assert_eq!(bloques_del_archivo(&comp), 3, "9 lineas con bloques de 3 dan 3 bloques");
+        assert_eq!(
+            bloques_del_archivo(&comp),
+            3,
+            "9 lineas con bloques de 3 dan 3 bloques"
+        );
         // El bloque 2 empieza con el estado vacio: la depth de la linea 4
         // codifica sus niveles como nuevos y aun asi reconstruye exacto.
     }
@@ -3999,23 +4410,35 @@ mod pruebas {
         let mitad = malo.len() / 2;
         malo[mitad] ^= 0xFF;
         let mut sal = Vec::new();
-        assert!(decode(Cursor::new(&malo[..]), &mut sal).is_err(), "el byte del medio no se detecto");
+        assert!(
+            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+            "el byte del medio no se detecto"
+        );
         // El ultimo byte: el SHA256 del ultimo bloque de la tabla de la cola.
         let mut malo = comp.clone();
         let n = malo.len();
         malo[n - 1] ^= 0xFF;
         let mut sal = Vec::new();
-        assert!(decode(Cursor::new(&malo[..]), &mut sal).is_err(), "el byte final no se detecto");
+        assert!(
+            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+            "el byte final no se detecto"
+        );
         // Un byte del magic de cabecera.
         let mut malo = comp.clone();
         malo[3] ^= 0xFF;
         let mut sal = Vec::new();
-        assert!(decode(Cursor::new(&malo[..]), &mut sal).is_err(), "el byte del magic no se detecto");
+        assert!(
+            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+            "el byte del magic no se detecto"
+        );
         // Un byte de la version del modelo: rechazo de version.
         let mut malo = comp.clone();
         malo[8] ^= 0xFF;
         let mut sal = Vec::new();
-        assert!(decode(Cursor::new(&malo[..]), &mut sal).is_err(), "la version alterada no se detecto");
+        assert!(
+            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+            "la version alterada no se detecto"
+        );
     }
 
     #[test]
@@ -4069,7 +4492,8 @@ mod pruebas {
         let i = entrada_b1 + 24 + 5; // un byte del SHA del bloque 1
         malo[i] ^= 0xFF;
         let mut sal = Vec::new();
-        let err = decode(Cursor::new(&malo[..]), &mut sal).expect_err("el SHA alterado debe fallar");
+        let err =
+            decode(Cursor::new(&malo[..]), &mut sal).expect_err("el SHA alterado debe fallar");
         assert!(
             err.to_string().contains("bloque 1"),
             "el error debe nombrar el bloque: {}",
