@@ -59,6 +59,13 @@ pub struct Position {
     /// entrada (horizonte continuo VIVO — el atributo real de la posición,
     /// no una etiqueta binaria). 0 = espectro sin opinión aún.
     pub entry_tau_ms: AtomicU64,
+    /// D147 (EN SOMBRA) — valor esperado NETO ex ante de la orden que abrió
+    /// esta posición, en fracción del precio de entrada (`p·TP − (1−p)·SL − C`,
+    /// calculado por risk-engine con la `win_probability` del SignalIntent).
+    /// NaN = `sin_ev` (p ausente o no usable). Lo escribe el núcleo tras la
+    /// apertura y lo lee el cierre para acumular el resultado neto por
+    /// cohorte EV. Ninguna decisión lo consulta.
+    pub ev_ex_ante: AtomicF64,
     /// B3.14 — ¿la entrada EXISTE en el exchange? La posición local nace
     /// en el core ANTES de la ejecución asíncrona; si esa entrada fue
     /// vetada (envolvente/margen/breaker) o rechazada, todo round-trip
@@ -119,6 +126,7 @@ impl Default for Position {
             confidence: AtomicF64::new(0.0),
             entry_fee: AtomicF64::new(0.0),
             entry_tau_ms: AtomicU64::new(0),
+            ev_ex_ante: AtomicF64::new(f64::NAN),
             exchange_confirmed: AtomicBool::new(false),
             confirmacion_consumida: AtomicBool::new(false),
             last_close_confirmed: AtomicBool::new(false),
@@ -319,6 +327,9 @@ impl Position {
         // Se almacena ANTES de publicar is_open(true), eliminando la ventana de carrera ABA
         // donde lectores observaban entry_tau_ms == 0.
         self.entry_tau_ms.store(entry_tau_ms, Ordering::Relaxed);
+        // D147: el EV ex ante de la ocupante anterior no se hereda; el núcleo
+        // lo escribe tras esta apertura con el de la orden que la abrió.
+        self.ev_ex_ante.store(f64::NAN, Ordering::Relaxed);
         // B3.14: toda apertura nace SIN confirmación de exchange — el host
         // la setea sólo tras el fill real (o la adopción FASE 5).
         self.exchange_confirmed.store(false, Ordering::Relaxed);

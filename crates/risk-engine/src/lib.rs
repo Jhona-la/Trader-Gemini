@@ -263,6 +263,30 @@ impl ValidatedOrder {
     }
 }
 
+/// D147 (EN SOMBRA) — VALOR ESPERADO NETO EX ANTE DE UNA ORDEN.
+///
+/// `EV = p·TP − (1−p)·SL − C`, todo en fracción del precio de entrada. TP y
+/// SL son las barreras QUE LA ORDEN LLEVA (las `expected_win`/`expected_loss`
+/// ya resueltas con los objetivos explícitos de la intención, no las del
+/// horizonte) y C la fricción de ida y vuelta modelada por
+/// `tp_sl::roundtrip_friction` (2·taker + 2·deslizamiento). `p` es
+/// `win_probability` del SignalIntent —la probabilidad calibrada adjunta a la
+/// intención— y NO la confianza heurística ni el respaldo bayesiano de la
+/// puerta D-751: si p falta o no es usable la función devuelve `None` y la
+/// entrada se cuenta `sin_ev`. El umbral es `EV > 0`; esta función sólo mide.
+#[inline]
+pub fn ev_ex_ante_neto(p: f64, tp: f64, sl: f64, costo: f64) -> Option<f64> {
+    if !(p.is_finite() && p > 0.0 && p < 1.0)
+        || !(tp.is_finite() && tp > 0.0)
+        || !(sl.is_finite() && sl > 0.0)
+        || !(costo.is_finite() && costo >= 0.0)
+    {
+        return None;
+    }
+    let ev = p * tp - (1.0 - p) * sl - costo;
+    ev.is_finite().then_some(ev)
+}
+
 // Symbol constraints and size limits have been removed to allow purely dynamic and infinite asset discovery.
 // The engine now strictly relies on mathematical limits derived from Kelly and margin constraints.
 
@@ -439,6 +463,13 @@ pub struct RiskEngine {
     /// que la evaluación en curso prometió. Se borra al empezar cada
     /// evaluación; ninguna decisión la lee.
     promesa_evaluada: Option<(usize, f64)>,
+    /// D147 (EN SOMBRA): moneda y EV NETO ex ante de la última orden
+    /// validada (`p·TP − (1−p)·SL − C` con la `win_probability` del
+    /// SignalIntent; NaN cuando p no es usable ⇒ `sin_ev`). El núcleo la
+    /// toma al abrir la posición (`tomar_ev_ex_ante`) y la guarda con ella
+    /// para sumar el resultado neto por cohorte al cerrar. Se borra al
+    /// empezar cada evaluación; ninguna decisión la lee.
+    ev_ex_ante_sombra: Option<(usize, f64)>,
     /// CAPITAL-UNICO V4H (INV-F): el saldo dimensionable con el que dimensiono la evaluacion en
     /// curso (el mayor de sus lecturas de `unified_capital`). El nucleo lo revalida bajo la
     /// puerta al reservar: si el dimensionable bajo, la propuesta se descarta. Se borra al
@@ -478,6 +509,7 @@ impl RiskEngine {
             medida_pendiente: None,
             geometria_evaluada: None,
             promesa_evaluada: None,
+            ev_ex_ante_sombra: None,
             capital_evaluado: None,
             vista_del_freno: None,
         }
@@ -491,6 +523,7 @@ impl RiskEngine {
         self.medida_pendiente = None;
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        self.ev_ex_ante_sombra = None;
         self.capital_evaluado = None;
         self.vista_del_freno = None;
     }
@@ -522,6 +555,20 @@ impl RiskEngine {
         let m = self.medida_pendiente.filter(|m| m.coin_id == coin_id)?;
         self.medida_pendiente = None;
         Some(m)
+    }
+
+    /// D147 (EN SOMBRA) — el EV neto ex ante de la última orden validada de
+    /// `coin_id`, que deja de estar pendiente. NaN = `sin_ev` (p del
+    /// SignalIntent ausente o no usable); `None` = no hay medición de esa
+    /// moneda (la entrada también se cuenta `sin_ev`). El núcleo la guarda
+    /// con la posición al abrirla y la lee al cerrarla para las cohortes.
+    pub fn tomar_ev_ex_ante(&mut self, coin_id: usize) -> Option<f64> {
+        let ev = self
+            .ev_ex_ante_sombra
+            .filter(|(c, _)| *c == coin_id)
+            .map(|(_, ev)| ev)?;
+        self.ev_ex_ante_sombra = None;
+        Some(ev)
     }
 
     /// CL-135 — lo medido de una operación entra en las medias de la cuenta
@@ -781,6 +828,8 @@ impl RiskEngine {
         // evaluación o ninguna.
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        // D147: el EV ex ante sombra es el de esta evaluación o ninguno.
+        self.ev_ex_ante_sombra = None;
         self.capital_evaluado = None;
         self.vista_del_freno = None;
         if coin_id >= arena.coins.len() || intent.signal == SignalType::Flat {
@@ -2631,6 +2680,20 @@ impl RiskEngine {
             });
         }
 
+        // D147 (EN SOMBRA): EV neto ex ante de la orden validada, con la p
+        // del SignalIntent y la fricción de ida y vuelta de la sonda. NaN ⇒
+        // `sin_ev`. Sólo se escribe: no veta ni dimensiona.
+        self.ev_ex_ante_sombra = Some((
+            coin_id,
+            ev_ex_ante_neto(
+                intent.win_probability,
+                expected_win,
+                expected_loss,
+                roundtrip_fee,
+            )
+            .unwrap_or(f64::NAN),
+        ));
+
         ValidatedOrder {
             signal: intent.signal,
             volume_usd: safe_vol,
@@ -2732,5 +2795,59 @@ mod reject_direction_tests {
         assert!((medio - 0.525).abs() < 1e-12);
         // La relajación micro nunca BAJA el umbral estándar (sólo sube).
         assert!(crate::capital_regime::lerp(0.20, 0.85, 0.5) > 0.20);
+    }
+}
+
+#[cfg(test)]
+mod d147_ev_ex_ante_tests {
+    use super::ev_ex_ante_neto;
+
+    /// EV positivo: p·TP − (1−p)·SL − C > 0 se devuelve tal cual.
+    #[test]
+    fn d147_ev_positivo() {
+        // 0.6·0.02 − 0.4·0.01 − 0.001 = 0.012 − 0.004 − 0.001 = 0.007
+        let ev = ev_ex_ante_neto(0.6, 0.02, 0.01, 0.001).expect("EV medible");
+        assert!((ev - 0.007).abs() < 1e-12);
+        assert!(ev > 0.0);
+    }
+
+    /// EV negativo: la misma geometría con p baja cruza a pérdida neta.
+    #[test]
+    fn d147_ev_negativo() {
+        // 0.3·0.02 − 0.7·0.01 − 0.001 = 0.006 − 0.007 − 0.001 = −0.002
+        let ev = ev_ex_ante_neto(0.3, 0.02, 0.01, 0.001).expect("EV medible");
+        assert!((ev - (-0.002)).abs() < 1e-12);
+        assert!(ev <= 0.0);
+    }
+
+    /// p ausente o no finita ⇒ sin_ev (None), nunca un número inventado.
+    #[test]
+    fn d147_p_no_finita_es_sin_ev() {
+        for p in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            1.0,
+            -0.5,
+            1.5,
+        ] {
+            assert_eq!(ev_ex_ante_neto(p, 0.02, 0.01, 0.001), None, "p={p}");
+        }
+    }
+
+    /// TP o SL nulos o no finitos ⇒ sin_ev; el coste negativo también.
+    #[test]
+    fn d147_geometria_o_coste_invalidos_son_sin_ev() {
+        assert_eq!(ev_ex_ante_neto(0.6, 0.0, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.0, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, -0.02, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, f64::NAN, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, f64::INFINITY, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.01, -0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.01, f64::NAN), None);
+        // Coste cero es válido: EV = esperanza bruta.
+        let ev = ev_ex_ante_neto(0.5, 0.02, 0.01, 0.0).expect("coste cero medible");
+        assert!((ev - 0.005).abs() < 1e-12);
     }
 }

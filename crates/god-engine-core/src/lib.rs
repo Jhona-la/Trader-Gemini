@@ -1362,6 +1362,20 @@ pub struct GodEngineCore {
     /// de hoy, etiquetadas por triple barrera, más las ejecutadas, en un
     /// calibrador propio. Sólo se escribe: ninguna decisión lo lee.
     pub libro_decisiones: libro_decisiones::LibroDecisiones,
+    /// D147 (EN SOMBRA) — compuerta de valor esperado ex ante. Contadores de
+    /// ENTRADAS abiertas por motivo (`ev_ex_ante` de la orden: >0 positivo,
+    /// <=0 no positivo, None sin_ev) y, al cerrar, el PnL neto acumulado y el
+    /// número de cierres por cohorte. Sólo se escribe: ninguna decisión lo lee
+    /// y la repetición lo exporta en `ReplayStats`.
+    pub d147_ev_positivo: u64,
+    pub d147_ev_no_positivo: u64,
+    pub d147_ev_sin_ev: u64,
+    pub d147_ev_cierres_pos: u64,
+    pub d147_ev_cierres_neg: u64,
+    pub d147_ev_cierres_sin: u64,
+    pub d147_ev_neto_pos: f64,
+    pub d147_ev_neto_neg: f64,
+    pub d147_ev_neto_sin: f64,
     /// F1-054 (Ola Ω168): órdenes aprobadas por Consejo y ML descartadas por falta de margen libre,
     /// por no alcanzar el notional mínimo o por exceder el colchón de capital.
     pub diag_margin_drops: u64,
@@ -1767,6 +1781,15 @@ impl GodEngineCore {
             diag_ml_vetoes: 0,
             sombra_vetos: sombra_vetos::SombraVetos::new(n_coins),
             libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),
+            d147_ev_positivo: 0,
+            d147_ev_no_positivo: 0,
+            d147_ev_sin_ev: 0,
+            d147_ev_cierres_pos: 0,
+            d147_ev_cierres_neg: 0,
+            d147_ev_cierres_sin: 0,
+            d147_ev_neto_pos: 0.0,
+            d147_ev_neto_neg: 0.0,
+            d147_ev_neto_sin: 0.0,
             diag_margin_drops: 0,
             diag_close_wins: 0,
             diag_close_total: 0,
@@ -5588,6 +5611,28 @@ impl GodEngineCore {
                     // separate contracts; this gate does not certify them.
                     if !self.outcome_context.permits_local_learning(was_exchange_confirmed) {
                         self.diag_unverified_close_total += 1;
+                        // D147 (EN SOMBRA): el neto se acumula en la cohorte
+                        // del EV ex ante con que abrió la posición.
+                        let ev_cierre = pos.ev_ex_ante.load(Ordering::Relaxed);
+                        if ev_cierre.is_nan() {
+                            self.d147_ev_neto_sin += net_trade_pnl;
+                            self.d147_ev_cierres_sin += 1;
+                        } else if ev_cierre > 0.0 {
+                            self.d147_ev_neto_pos += net_trade_pnl;
+                            self.d147_ev_cierres_pos += 1;
+                        } else {
+                            self.d147_ev_neto_neg += net_trade_pnl;
+                            self.d147_ev_cierres_neg += 1;
+                        }
+                        self.arena
+                            .registry
+                            .set("d147_ev_neto_pos", self.d147_ev_neto_pos);
+                        self.arena
+                            .registry
+                            .set("d147_ev_neto_neg", self.d147_ev_neto_neg);
+                        self.arena
+                            .registry
+                            .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
                         closed_order = Some((is_long, net_trade_pnl, qty));
                         break; // stop slot scan, NOT downstream market analytics
                     }
@@ -6122,6 +6167,28 @@ impl GodEngineCore {
                     // lectores en todo el workspace: se deja en 0 para siempre.
 
                     // D-181: closed_order debe reflejar el PnL neto definitivo deduciendo ambas comisiones (entry + close)
+                    // D147 (EN SOMBRA): el neto se acumula en la cohorte del
+                    // EV ex ante con que abrió la posición. Sólo se escribe.
+                    let ev_cierre = pos.ev_ex_ante.load(Ordering::Relaxed);
+                    if ev_cierre.is_nan() {
+                        self.d147_ev_neto_sin += net_trade_pnl;
+                        self.d147_ev_cierres_sin += 1;
+                    } else if ev_cierre > 0.0 {
+                        self.d147_ev_neto_pos += net_trade_pnl;
+                        self.d147_ev_cierres_pos += 1;
+                    } else {
+                        self.d147_ev_neto_neg += net_trade_pnl;
+                        self.d147_ev_cierres_neg += 1;
+                    }
+                    self.arena
+                        .registry
+                        .set("d147_ev_neto_pos", self.d147_ev_neto_pos);
+                    self.arena
+                        .registry
+                        .set("d147_ev_neto_neg", self.d147_ev_neto_neg);
+                    self.arena
+                        .registry
+                        .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
                     closed_order = Some((is_long, net_trade_pnl, qty));
 
                     let notional = (qty * entry).max(1.0);
@@ -10639,52 +10706,92 @@ impl GodEngineCore {
                                 self.arena.used_margin.fetch_add(margin_req, Ordering::Relaxed);
                                 _publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);
 
-
-                                // Publicación ATÓMICA e inmutable de la posición junto con su tau espectral:
-                                if !target_pos.open_with_tau_and_fee(
-                                    is_long,
-                                    real_entry_price,
-                                    qty,
-                                    margin_req,
-                                    event_time_ms,
-                                    order.tp_target,
-                                    order.sl_target,
-                                    pos_h,
-                                    ml_prob,
-                                    raw_confidence_score,
-                                    fee_paid,
-                                    tau_entry,
-                                ) {
-                                    // Compensate only this attempted local reservation.
-                                    self.arena.used_margin.fetch_add(-margin_req, Ordering::Relaxed);
-                                    _publication.cancelar(&self.arena, clave_reserva, fee_paid);
-                                    continue; // No order, success counter or learning trace.
-                                }
-                                self.diag_opened += 1;
-                                self.diag_dir.record_open(is_long);
-                                // CL-131/CL-135: lo medido de la orden
-                                // (riesgo al stop y geometría) viaja con la
-                                // posición y entra en las medias de la cuenta
-                                // al cerrarla. Aquí la apertura es LOCAL: el
-                                // host todavía puede vetarla y revertirla.
-                                let medida_validada = self.risk_engine.tomar_medida_validada(coin_id);
-                                self.medida_de_entrada[coin_id][target_pos_slot] = medida_validada
-                                    .filter(|_| target_pos.generation.load(Ordering::Acquire) == expected_generation
-                                        && target_pos.is_open())
-                                    .map(|medida| MedidaDeEntrada {
-                                        generation: expected_generation, is_long, medida,
-                                    });
-                                // Fail closed for attribution if another transition
-                                // interleaved. This is not a transactional fill ledger.
-                                self.council_entry_evidence[coin_id][target_pos_slot] =
-                                    if target_pos.generation.load(Ordering::Acquire) == expected_generation
-                                        && target_pos.is_open()
-                                    {
-                                        self.last_senior_signals[coin_id][target_pos_slot] = council_decision.signals;
-                                        Some(CouncilEntryEvidence { symbol: sym.to_string(),
-                                            generation: expected_generation, is_long,
-                                            signals: council_decision.signals })
-                                    } else { None };
+                                    // Publicación ATÓMICA e inmutable de la posición junto con su tau espectral:
+                                    if !target_pos.open_with_tau_and_fee(
+                                        is_long,
+                                        real_entry_price,
+                                        qty,
+                                        margin_req,
+                                        event_time_ms,
+                                        order.tp_target,
+                                        order.sl_target,
+                                        pos_h,
+                                        ml_prob,
+                                        raw_confidence_score,
+                                        fee_paid,
+                                        tau_entry,
+                                    ) {
+                                        // Compensate only this attempted local reservation.
+                                        self.arena
+                                            .used_margin
+                                            .fetch_add(-margin_req, Ordering::Relaxed);
+                                        _publication.cancelar(&self.arena, clave_reserva, fee_paid);
+                                        continue; // No order, success counter or learning trace.
+                                    }
+                                    self.diag_opened += 1;
+                                    self.diag_dir.record_open(is_long);
+                                    // D147 (EN SOMBRA): el EV neto ex ante viaja con
+                                    // la posición y cuenta la entrada por motivo.
+                                    // Sólo se escribe: no veta ni dimensiona.
+                                    // NaN o ausencia ⇒ `sin_ev`.
+                                    let ev_ex_ante = self.risk_engine.tomar_ev_ex_ante(coin_id);
+                                    match ev_ex_ante {
+                                        Some(ev) if ev.is_finite() && ev > 0.0 => {
+                                            self.d147_ev_positivo += 1;
+                                        }
+                                        Some(ev) if ev.is_finite() => self.d147_ev_no_positivo += 1,
+                                        _ => self.d147_ev_sin_ev += 1,
+                                    }
+                                    target_pos
+                                        .ev_ex_ante
+                                        .store(ev_ex_ante.unwrap_or(f64::NAN), Ordering::Relaxed);
+                                    self.arena
+                                        .registry
+                                        .set("d147_ev_positivo", self.d147_ev_positivo as f64);
+                                    self.arena.registry.set(
+                                        "d147_ev_no_positivo",
+                                        self.d147_ev_no_positivo as f64,
+                                    );
+                                    self.arena
+                                        .registry
+                                        .set("d147_ev_sin_ev", self.d147_ev_sin_ev as f64);
+                                    // CL-131/CL-135: lo medido de la orden
+                                    // (riesgo al stop y geometría) viaja con la
+                                    // posición y entra en las medias de la cuenta
+                                    // al cerrarla. Aquí la apertura es LOCAL: el
+                                    // host todavía puede vetarla y revertirla.
+                                    let medida_validada =
+                                        self.risk_engine.tomar_medida_validada(coin_id);
+                                    self.medida_de_entrada[coin_id][target_pos_slot] =
+                                        medida_validada
+                                            .filter(|_| {
+                                                target_pos.generation.load(Ordering::Acquire)
+                                                    == expected_generation
+                                                    && target_pos.is_open()
+                                            })
+                                            .map(|medida| MedidaDeEntrada {
+                                                generation: expected_generation,
+                                                is_long,
+                                                medida,
+                                            });
+                                    // Fail closed for attribution if another transition
+                                    // interleaved. This is not a transactional fill ledger.
+                                    self.council_entry_evidence[coin_id][target_pos_slot] =
+                                        if target_pos.generation.load(Ordering::Acquire)
+                                            == expected_generation
+                                            && target_pos.is_open()
+                                        {
+                                            self.last_senior_signals[coin_id][target_pos_slot] =
+                                                council_decision.signals;
+                                            Some(CouncilEntryEvidence {
+                                                symbol: sym.to_string(),
+                                                generation: expected_generation,
+                                                is_long,
+                                                signals: council_decision.signals,
+                                            })
+                                        } else {
+                                            None
+                                        };
                                 // D-752 - QUIEN ABRIO ESTA POSICION. La
                                 // etiqueta de rama viaja en `volume_flow_rate` y
                                 // sobrevive a la arbitracion. Se anota junto con
