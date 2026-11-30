@@ -38,6 +38,15 @@ const MAGIA_V2: &[u8; 8] = b"TGLL0002";
 /// Bytes de cabecera que se leen antes de elegir decodificador.
 const CABECERA: usize = 8;
 
+/// Tope de JSONL decodificado esperando su turno de escritura en
+/// decodificar_con_hilos: 1 GiB. El pico de memoria es aprox
+/// (hilos + bloques en cola) x 550 MB (un bloque de 2^20 lineas ocupa unos
+/// 550 MB crudos) mas la cinta entera leida en memoria (~75 MB por hora): el
+/// tope solo cuenta los bloques terminados que esperan en cola, no los que
+/// cada hilo esta decodificando ni la entrada. Es politica, no un limite del
+/// formato: ver tgll2::decode_paralelo para lo que cuenta y lo que no.
+pub const MAX_BYTES_EN_VUELO: usize = 1 << 30;
+
 /// Resultado comun de decodificar una cinta, sea TGLL0001 o TGLL0002.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resumen {
@@ -98,6 +107,78 @@ pub fn decodificar(ruta: &Path, sumidero: &mut impl Write) -> io::Result<Resumen
     } else {
         Err(magia_desconocida(&cabecera))
     }
+}
+
+/// Decodifica `ruta` en `sumidero` con varios hilos cuando la cinta es
+/// TGLL0002: lee el archivo entero en memoria (unos 75 MB por hora), reparte
+/// sus bloques entre hasta `hilos` hilos que decodifican a la vez y escribe el
+/// JSONL en orden (tgll2::decode_paralelo). Para TGLL0001 hace exactamente lo
+/// mismo que `decodificar`: su decodificador es secuencial y no se lee el
+/// archivo entero. hilos = 0 cuenta como 1.
+///
+/// El resumen y los bytes escritos son los de `decodificar`, con uno o con
+/// varios hilos, y la regla D140a del manifiesto es la misma. El tope de JSONL decodificado esperando es
+/// MAX_BYTES_EN_VUELO.
+pub fn decodificar_con_hilos(
+    ruta: &Path,
+    sumidero: &mut impl Write,
+    hilos: usize,
+) -> io::Result<Resumen> {
+    let (archivo, cabecera) = abrir_con_cabecera(ruta)?;
+    if &cabecera == MAGIA_V1 {
+        // La cabecera ya leida se devuelve al flujo para que el codec vea el
+        // archivo completo desde el primer byte.
+        let flujo = io::Cursor::new(cabecera).chain(archivo);
+        let r = codec::decode(flujo, sumidero)?;
+        Ok(Resumen {
+            lineas: r.lines,
+            bytes: r.raw_bytes,
+            sha256: r.raw_sha256,
+        })
+    } else if &cabecera == MAGIA_V2 {
+        // D140a: la misma regla que decodificar, antes de leer nada.
+        exigir_manifiesto_v2(ruta)?;
+        // El archivo entero: la cola del TGLL0002 esta al final y trae la
+        // tabla de bloques con la que se reparte el trabajo.
+        drop(archivo);
+        let datos = fs::read(ruta)?;
+        let r = tgll2::decode_paralelo(&datos, hilos, MAX_BYTES_EN_VUELO, sumidero)?;
+        Ok(Resumen {
+            lineas: r.lines,
+            bytes: r.raw_bytes,
+            sha256: r.raw_sha256,
+        })
+    } else {
+        Err(magia_desconocida(&cabecera))
+    }
+}
+
+/// Abre la cinta y lee sus primeros CABECERA bytes, con los mismos controles
+/// que decodificar: menos bytes que la cabecera es InvalidData.
+fn abrir_con_cabecera(ruta: &Path) -> io::Result<(File, [u8; CABECERA])> {
+    let mut archivo = File::open(ruta)?;
+    let mut cabecera = [0u8; CABECERA];
+    let mut leidos = 0;
+    while leidos < CABECERA {
+        match archivo.read(&mut cabecera[leidos..]) {
+            Ok(0) => break,
+            Ok(n) => leidos += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if leidos < CABECERA {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cinta: {} tiene {} bytes y no llega a la cabecera de {}",
+                ruta.display(),
+                leidos,
+                CABECERA
+            ),
+        ));
+    }
+    Ok((archivo, cabecera))
 }
 
 /// Ruta de la cinta que conviene leer para una hora dada.
@@ -412,6 +493,79 @@ mod pruebas {
         let error = decodificar(&ruta_v2, &mut salida).expect_err("sin verificar debe fallar");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(salida.is_empty(), "no debe escribir nada sin verificar");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Con varios hilos se escriben los mismos bytes y se devuelve el mismo
+    /// resumen que con decodificar, en los dos formatos (el TGLL0002 pasa
+    /// por decode_paralelo; el TGLL0001 sigue siendo secuencial).
+    #[test]
+    fn decodificar_con_hilos_igual_a_decodificar_en_los_dos_formatos() {
+        let dir = dir_temporal("hilos");
+        let ruta_v1 = dir.join("hora.tgll");
+        let ruta_v2 = dir.join("hora.tgll2");
+        escribir(&ruta_v1, &codificar_v1(JSONL));
+        escribir(&ruta_v2, &codificar_v2(JSONL));
+        escribir(
+            &con_sufijo(&ruta_v2, ".json"),
+            br#"{"identical":true,"verified_from_disk":true}"#,
+        );
+        for ruta in [&ruta_v1, &ruta_v2] {
+            let mut salida_serie = Vec::new();
+            let resumen_serie = decodificar(ruta, &mut salida_serie).expect("decodificar");
+            assert_eq!(salida_serie, JSONL.as_bytes());
+            // 0 cuenta como 1.
+            for hilos in [0usize, 1, 2, 4] {
+                let mut salida = Vec::new();
+                let resumen = decodificar_con_hilos(ruta, &mut salida, hilos)
+                    .unwrap_or_else(|e| panic!("decodificar_con_hilos con {hilos} hilos: {e}"));
+                assert_eq!(
+                    salida,
+                    JSONL.as_bytes(),
+                    "los bytes difieren con {hilos} hilos"
+                );
+                assert_eq!(
+                    resumen, resumen_serie,
+                    "el resumen difiere con {hilos} hilos"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodificar_con_hilos_rechaza_los_mismos_archivos_que_decodificar() {
+        let dir = dir_temporal("hilos-invalidos");
+        // Cabecera desconocida, archivo mas corto que la cabecera y ruta que
+        // no existe: error, sin panico.
+        let rara = dir.join("rara.tgll");
+        escribir(&rara, b"TGLL0003 con datos");
+        let error = decodificar_con_hilos(&rara, &mut io::sink(), 4)
+            .expect_err("deberia rechazar la cabecera");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let corta = dir.join("corta.tgll");
+        escribir(&corta, b"TGLL");
+        let error = decodificar_con_hilos(&corta, &mut io::sink(), 4)
+            .expect_err("deberia rechazar el archivo corto");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let error = decodificar_con_hilos(&dir.join("no-existe.tgll"), &mut io::sink(), 4)
+            .expect_err("deberia faltar el archivo");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodificar_con_hilos_rechaza_tgll2_sin_manifiesto_verificado() {
+        let dir = dir_temporal("hilos-sinmanifiesto");
+        let ruta_v2 = dir.join("hora.tgll2");
+        escribir(&ruta_v2, &codificar_v2(JSONL));
+        for hilos in [1usize, 4] {
+            let mut salida = Vec::new();
+            let error = decodificar_con_hilos(&ruta_v2, &mut salida, hilos)
+                .expect_err("sin manifiesto debe fallar");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(salida.is_empty(), "no debe escribir nada sin verificar");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

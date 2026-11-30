@@ -44,6 +44,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::sync::{Condvar, Mutex};
+use std::thread;
 
 // ---------- Constantes con nombre y motivo ----------
 
@@ -2992,6 +2994,210 @@ fn decodificar_mark(
     Ok(Datos::Mark { e, t, v, d })
 }
 
+/// Lo que la cola guarda de cada bloque.
+struct EntradaBloque {
+    /// Desplazamiento del bloque desde el inicio del archivo (su n_lineas).
+    offset: u64,
+    /// UTC (ms) de la primera linea del bloque.
+    primer_utc: i64,
+    /// UTC (ms) de la ultima linea del bloque.
+    ultimo_utc: i64,
+    /// SHA256 del JSONL original del bloque.
+    sha256: [u8; 32],
+}
+
+/// Un bloque ya decodificado y comprobado contra la cola, listo para escribir.
+struct BloqueJsonl {
+    /// JSONL del bloque: bytes exactos, en orden.
+    jsonl: Vec<u8>,
+    /// Lineas del bloque.
+    lineas: u64,
+    /// Lineas que salieron de la seccion de respaldo.
+    n_fb: u64,
+}
+
+/// Cabecera de un bloque leida y validada: todo lo que va antes de sus dos
+/// secciones.
+struct CabeceraBloque {
+    n_lineas: u64,
+    primer_utc: i64,
+    ultimo_utc: i64,
+    len_arit: u64,
+    len_fb: u64,
+    tabla: Vec<CanalTabla>,
+}
+
+/// Error de un bloque con su indice delante, para que el mensaje diga cual
+/// fallo. Conserva el tipo (kind) del error original.
+fn error_de_bloque(indice: usize, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("bloque {indice}: {e}"))
+}
+
+/// u64 a usize sin truncar: un desplazamiento que no cabe en la plataforma es
+/// error, no panico ni vuelta a cero.
+fn a_usize(v: u64) -> io::Result<usize> {
+    usize::try_from(v).map_err(|_| corrupto("archivo demasiado grande para esta plataforma"))
+}
+
+/// Lee la cabecera de un bloque cuyo n_lineas ya se leyo, con las validaciones
+/// de siempre y en el mismo orden. vistos son los streams ya declarados por
+/// los bloques anteriores: la bandera canal nuevo se comprueba contra el y
+/// cada canal se inserta al validar.
+fn leer_cabecera_bloque<R: Read>(
+    rd: &mut R,
+    pos: &mut u64,
+    n_lineas: u64,
+    vistos: &mut HashSet<String>,
+) -> io::Result<CabeceraBloque> {
+    if n_lineas > TOPE_SECCION {
+        return Err(corrupto("n_lineas de bloque absurdo"));
+    }
+    let primer_utc = leer_i64(rd, pos)?;
+    let ultimo_utc = leer_i64(rd, pos)?;
+    let len_arit = leer_u64(rd, pos)?;
+    let len_fb = leer_u64(rd, pos)?;
+    if len_arit > TOPE_SECCION || len_fb > TOPE_SECCION {
+        return Err(corrupto("seccion demasiado grande"));
+    }
+    let n_canales = leer_u32(rd, pos)? as u64;
+    // Cada canal necesita al menos una linea tipada en el bloque, y el
+    // indice del canal vive en 8 bits.
+    if n_canales > n_lineas {
+        return Err(corrupto("mas canales que lineas en el bloque"));
+    }
+    if n_canales > MAX_CANALES as u64 {
+        return Err(corrupto("mas canales que ids de 8 bits"));
+    }
+    let mut tabla: Vec<CanalTabla> = Vec::new();
+    for _ in 0..n_canales {
+        let mut nb = [0u8; 1];
+        leer_exacto(rd, &mut nb, pos)?;
+        let nombre = leer_cadena(rd, pos)?;
+        let simbolo = leer_cadena(rd, pos)?;
+        let ruta = leer_cadena(rd, pos)?;
+        // La bandera canal nuevo debe coincidir con el registro de
+        // streams ya vistos del archivo.
+        let esperado = !vistos.contains(&nombre);
+        if (nb[0] != 0) != esperado {
+            return Err(corrupto("bandera canal nuevo inconsistente"));
+        }
+        vistos.insert(nombre.clone());
+        tabla.push(CanalTabla {
+            nombre,
+            simbolo,
+            ruta,
+        });
+    }
+    Ok(CabeceraBloque {
+        n_lineas,
+        primer_utc,
+        ultimo_utc,
+        len_arit,
+        len_fb,
+        tabla,
+    })
+}
+
+/// Lee las dos secciones de un bloque (cabecera ya validada) y decodifica sus
+/// lineas en orden, entregando cada una a emitir en cuanto sale. Devuelve
+/// cuantas lineas salieron del respaldo.
+fn decodificar_bloque_en<R: Read>(
+    rd: &mut R,
+    pos: &mut u64,
+    cab: CabeceraBloque,
+    mut emitir: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let CabeceraBloque {
+        n_lineas,
+        len_arit,
+        len_fb,
+        tabla,
+        ..
+    } = cab;
+    let mut arit: Vec<u8> = Vec::new();
+    if len_arit > 0 {
+        arit.try_reserve_exact(len_arit as usize)
+            .map_err(|_| corrupto("reserva del flujo aritmetico"))?;
+        arit.resize(len_arit as usize, 0);
+        leer_exacto(rd, &mut arit, pos)?;
+    }
+    let mut fb: Vec<u8> = Vec::new();
+    if len_fb > 0 {
+        let mut datos: Vec<u8> = Vec::new();
+        datos
+            .try_reserve_exact(len_fb as usize)
+            .map_err(|_| corrupto("reserva del respaldo"))?;
+        datos.resize(len_fb as usize, 0);
+        leer_exacto(rd, &mut datos, pos)?;
+        let mut dz = zstd::stream::read::Decoder::new(io::Cursor::new(&datos[..]))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd: {}", e)))?;
+        dz.read_to_end(&mut fb)?;
+    }
+    let n_tabla = tabla.len();
+    let mut bd = BloqueDec {
+        modelos: Modelos::nueva(),
+        rc: RcDec::new(&arit)?,
+        est: Estado::nuevo(),
+        fb,
+        fb_pos: 0,
+        tabla,
+        siguiente_nuevo: 0,
+        n_fb: 0,
+    };
+    // Estado de todos los canales del bloque desde el principio: los ids
+    // se usan en cualquier orden.
+    bd.est.canales = (0..n_tabla).map(|_| CanalEstado::default()).collect();
+    for _ in 0..n_lineas {
+        let linea = bd.linea()?;
+        emitir(&linea)?;
+    }
+    Ok(bd.n_fb)
+}
+
+/// Decodifica UN bloque desde su rango de bytes (desde su n_lineas hasta el
+/// final de su respaldo) y comprueba el resultado contra su entrada de la
+/// tabla de la cola. vistos son los streams ya declarados por los bloques
+/// anteriores; solo se consulta esa foto, no se modifica. Cualquier error
+/// nombra el bloque con su indice.
+fn decode_bloque(
+    indice: usize,
+    datos_del_bloque: &[u8],
+    entrada: &EntradaBloque,
+    vistos: &HashSet<String>,
+) -> io::Result<BloqueJsonl> {
+    decodificar_un_bloque(datos_del_bloque, entrada, vistos).map_err(|e| error_de_bloque(indice, e))
+}
+
+/// Cuerpo de decode_bloque, sin el indice en los errores.
+fn decodificar_un_bloque(
+    datos_del_bloque: &[u8],
+    entrada: &EntradaBloque,
+    vistos: &HashSet<String>,
+) -> io::Result<BloqueJsonl> {
+    let mut rd = io::Cursor::new(datos_del_bloque);
+    let mut pos = 0u64;
+    let mut vistos = vistos.clone();
+    let n_lineas = leer_u64(&mut rd, &mut pos)?;
+    let cab = leer_cabecera_bloque(&mut rd, &mut pos, n_lineas, &mut vistos)?;
+    let mut jsonl: Vec<u8> = Vec::new();
+    let n_fb = decodificar_bloque_en(&mut rd, &mut pos, cab, |linea| {
+        jsonl.extend_from_slice(linea);
+        Ok(())
+    })?;
+    if pos != datos_del_bloque.len() as u64 {
+        return Err(corrupto("bytes de sobra al final del bloque"));
+    }
+    let sha256: [u8; 32] = Sha256::digest(&jsonl).into();
+    if sha256[..] != entrada.sha256[..] {
+        return Err(corrupto("SHA256 del bloque no coincide"));
+    }
+    Ok(BloqueJsonl {
+        jsonl,
+        lineas: n_lineas,
+        n_fb,
+    })
+}
+
 /// Decodifica un archivo TGLL0002 modelo 3 y escribe el JSONL original.
 /// Verifica version, numero de bloques, tabla de bloques (offset, utc y
 /// SHA256 por bloque, con el numero del bloque que falle), lineas, bytes y
@@ -3028,90 +3234,26 @@ pub fn decode(input: impl Read, mut output: impl Write) -> io::Result<Report> {
             break;
         }
         let n_lineas_bloque = u64::from_le_bytes(peek);
-        if n_lineas_bloque > TOPE_SECCION {
-            return Err(corrupto("n_lineas de bloque absurdo"));
-        }
         let offset_bloque = pos - 8;
-        let primer_utc = leer_i64(&mut rd, &mut pos)?;
-        let ultimo_utc = leer_i64(&mut rd, &mut pos)?;
-        let len_arit = leer_u64(&mut rd, &mut pos)?;
-        let len_fb = leer_u64(&mut rd, &mut pos)?;
-        if len_arit > TOPE_SECCION || len_fb > TOPE_SECCION {
-            return Err(corrupto("seccion demasiado grande"));
-        }
-        let n_canales = leer_u32(&mut rd, &mut pos)? as u64;
-        // Cada canal necesita al menos una linea tipada en el bloque, y el
-        // indice del canal vive en 8 bits.
-        if n_canales > n_lineas_bloque {
-            return Err(corrupto("mas canales que lineas en el bloque"));
-        }
-        if n_canales > MAX_CANALES as u64 {
-            return Err(corrupto("mas canales que ids de 8 bits"));
-        }
-        let mut tabla: Vec<CanalTabla> = Vec::new();
-        for _ in 0..n_canales {
-            let mut nb = [0u8; 1];
-            leer_exacto(&mut rd, &mut nb, &mut pos)?;
-            let nombre = leer_cadena(&mut rd, &mut pos)?;
-            let simbolo = leer_cadena(&mut rd, &mut pos)?;
-            let ruta = leer_cadena(&mut rd, &mut pos)?;
-            // La bandera canal nuevo debe coincidir con el registro de
-            // streams ya vistos del archivo.
-            let esperado = !vistos_streams.contains(&nombre);
-            if (nb[0] != 0) != esperado {
-                return Err(corrupto("bandera canal nuevo inconsistente"));
-            }
-            vistos_streams.insert(nombre.clone());
-            tabla.push(CanalTabla {
-                nombre,
-                simbolo,
-                ruta,
-            });
-        }
-        let mut arit: Vec<u8> = Vec::new();
-        if len_arit > 0 {
-            arit.try_reserve_exact(len_arit as usize)
-                .map_err(|_| corrupto("reserva del flujo aritmetico"))?;
-            arit.resize(len_arit as usize, 0);
-            leer_exacto(&mut rd, &mut arit, &mut pos)?;
-        }
-        let mut fb: Vec<u8> = Vec::new();
-        if len_fb > 0 {
-            let mut datos: Vec<u8> = Vec::new();
-            datos.try_reserve_exact(len_fb as usize)
-                .map_err(|_| corrupto("reserva del respaldo"))?;
-            datos.resize(len_fb as usize, 0);
-            leer_exacto(&mut rd, &mut datos, &mut pos)?;
-            let mut dz = zstd::stream::read::Decoder::new(io::Cursor::new(&datos[..]))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd: {}", e)))?;
-            dz.read_to_end(&mut fb)?;
-        }
-        let n_tabla = tabla.len();
-        let mut bd = BloqueDec {
-            modelos: Modelos::nueva(),
-            rc: RcDec::new(&arit)?,
-            est: Estado::nuevo(),
-            fb,
-            fb_pos: 0,
-            tabla,
-            siguiente_nuevo: 0,
-            n_fb: 0,
-        };
-        // Estado de todos los canales del bloque desde el principio: los ids
-        // se usan en cualquier orden.
-        bd.est.canales = (0..n_tabla).map(|_| CanalEstado::default()).collect();
+        let cab = leer_cabecera_bloque(&mut rd, &mut pos, n_lineas_bloque, &mut vistos_streams)?;
+        let (primer_utc, ultimo_utc) = (cab.primer_utc, cab.ultimo_utc);
         let mut sha_bloque = Sha256::new();
-        for _ in 0..n_lineas_bloque {
-            let linea = bd.linea()?;
-            sal.write_all(&linea)?;
-            sha.update(&linea);
-            sha_bloque.update(&linea);
+        let n_fb_bloque = decodificar_bloque_en(&mut rd, &mut pos, cab, |linea| {
+            sal.write_all(linea)?;
+            sha.update(linea);
+            sha_bloque.update(linea);
             lineas += 1;
             bytes += linea.len() as u64;
-        }
-        n_fb += bd.n_fb;
+            Ok(())
+        })?;
+        n_fb += n_fb_bloque;
         bloques_leidos += 1;
-        tabla_leida.push((offset_bloque, primer_utc, ultimo_utc, sha_bloque.finalize().into()));
+        tabla_leida.push((
+            offset_bloque,
+            primer_utc,
+            ultimo_utc,
+            sha_bloque.finalize().into(),
+        ));
     }
     // Cola: n_bloques, totales, SHA256 y tabla de bloques, todo verificado.
     let n_bloques = leer_u32(&mut rd, &mut pos)?;
@@ -3132,10 +3274,7 @@ pub fn decode(input: impl Read, mut output: impl Write) -> io::Result<Report> {
             Some(&(o, pp, uu, ref huella)) if o == off && pp == p && uu == u => {
                 // SHA256 del JSONL original de este bloque, bloque a bloque.
                 if huella[..] != hb[..] {
-                    return Err(corrupto(&format!(
-                        "SHA256 del bloque {} no coincide",
-                        i
-                    )));
+                    return Err(corrupto(&format!("SHA256 del bloque {} no coincide", i)));
                 }
             }
             _ => return Err(corrupto("tabla de bloques no coincide con lo leido")),
@@ -3146,6 +3285,367 @@ pub fn decode(input: impl Read, mut output: impl Write) -> io::Result<Report> {
     }
     let huella = sha.finalize();
     if huella[..] != sha_arch[..] {
+        return Err(corrupto("SHA256 del JSONL no coincide"));
+    }
+    sal.flush()?;
+    Ok(Report {
+        lines: lineas,
+        raw_bytes: bytes,
+        raw_sha256: hex(&huella),
+        fallback_lines: n_fb,
+    })
+}
+
+// ---------- Decodificador paralelo por bloques ----------
+
+/// Mensaje cuando el estado compartido queda envenenado por un panico ajeno.
+const MSJ_VENENO: &str = "estado compartido envenenado por un panico";
+
+/// Salta n bytes leyendolos por un buffer fijo: si el archivo se acaba antes,
+/// el error es el mismo que el de leer_exacto.
+fn saltar<R: Read>(rd: &mut R, pos: &mut u64, mut n: u64) -> io::Result<()> {
+    let mut pozo = [0u8; 1 << 16];
+    while n > 0 {
+        let k = n.min(pozo.len() as u64) as usize;
+        leer_exacto(rd, &mut pozo[..k], pos)?;
+        n -= k as u64;
+    }
+    Ok(())
+}
+
+/// Lo que un hilo necesita para decodificar su bloque.
+struct TareaBloque {
+    /// Rango de bytes del bloque en el archivo: [inicio, fin), desde su
+    /// n_lineas hasta el final de su respaldo.
+    inicio: usize,
+    fin: usize,
+    entrada: EntradaBloque,
+    /// Streams ya declarados por los bloques anteriores.
+    vistos: HashSet<String>,
+}
+
+/// Resultado de recorrer el archivo sin decodificar: una tarea por bloque y
+/// los totales de la cola.
+struct Plan {
+    bloques: Vec<TareaBloque>,
+    lineas: u64,
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+/// Recorrido secuencial del archivo en memoria: cabecera, cabecera de cada
+/// bloque (con las validaciones de decode) y cola, saltando las secciones.
+/// Deja cada bloque con su rango de bytes, su entrada de la tabla y los
+/// streams que lo preceden. Los errores de un bloque lo nombran.
+fn recorrer(datos: &[u8]) -> io::Result<Plan> {
+    let mut rd = io::Cursor::new(datos);
+    let mut pos = 0u64;
+    let mut magic = [0u8; 8];
+    leer_exacto(&mut rd, &mut magic, &mut pos)?;
+    if &magic != MAGIC {
+        return Err(corrupto("cabecera TGLL0002 esperada"));
+    }
+    let mut vb = [0u8; 1];
+    leer_exacto(&mut rd, &mut vb, &mut pos)?;
+    if vb[0] != VERSION_MODELO {
+        return Err(corrupto("version del modelo 3 esperada"));
+    }
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut bloques: Vec<TareaBloque> = Vec::new();
+    loop {
+        // Asomar 8 bytes: magic de la cola o el n_lineas del proximo bloque.
+        let mut peek = [0u8; 8];
+        leer_exacto(&mut rd, &mut peek, &mut pos)?;
+        if &peek == MAGIC_COLA {
+            break;
+        }
+        let indice = bloques.len();
+        let offset_bloque = pos - 8;
+        // Foto de los streams anteriores: cada bloque se valida contra los
+        // que lo preceden, sin depender de otros hilos.
+        let foto = vistos.clone();
+        let cab = leer_cabecera_bloque(&mut rd, &mut pos, u64::from_le_bytes(peek), &mut vistos)
+            .map_err(|e| error_de_bloque(indice, e))?;
+        // Cada seccion ya paso el tope TOPE_SECCION: la suma no desborda.
+        saltar(&mut rd, &mut pos, cab.len_arit + cab.len_fb)
+            .map_err(|e| error_de_bloque(indice, e))?;
+        bloques.push(TareaBloque {
+            inicio: a_usize(offset_bloque)?,
+            fin: a_usize(pos)?,
+            entrada: EntradaBloque {
+                offset: offset_bloque,
+                primer_utc: cab.primer_utc,
+                ultimo_utc: cab.ultimo_utc,
+                sha256: [0u8; 32],
+            },
+            vistos: foto,
+        });
+    }
+    // Cola: n_bloques, totales, SHA256 y tabla de bloques, con las mismas
+    // comprobaciones que decode.
+    let n_bloques = leer_u32(&mut rd, &mut pos)?;
+    let lineas = leer_u64(&mut rd, &mut pos)?;
+    let bytes = leer_u64(&mut rd, &mut pos)?;
+    let mut sha_arch = [0u8; 32];
+    leer_exacto(&mut rd, &mut sha_arch, &mut pos)?;
+    if n_bloques as usize != bloques.len() {
+        return Err(corrupto("numero de bloques de la cola no coincide"));
+    }
+    for (i, t) in bloques.iter_mut().enumerate() {
+        let off = leer_u64(&mut rd, &mut pos)?;
+        let p = leer_i64(&mut rd, &mut pos)?;
+        let u = leer_i64(&mut rd, &mut pos)?;
+        let mut hb = [0u8; 32];
+        leer_exacto(&mut rd, &mut hb, &mut pos)?;
+        if t.entrada.offset != off || t.entrada.primer_utc != p || t.entrada.ultimo_utc != u {
+            return Err(error_de_bloque(
+                i,
+                corrupto("tabla de bloques no coincide con lo leido"),
+            ));
+        }
+        t.entrada.sha256 = hb;
+    }
+    Ok(Plan {
+        bloques,
+        lineas,
+        bytes,
+        sha256: sha_arch,
+    })
+}
+
+/// Estado que comparten los hilos que decodifican y el que escribe.
+struct Compartido {
+    /// Resultado por bloque: None mientras se decodifica, Some(Ok) listo
+    /// para escribir y Some(Err) bloque que fallo.
+    resultados: Vec<Option<Result<BloqueJsonl, io::Error>>>,
+    /// Bloques ya escritos: el siguiente a escribir es escrito_hasta.
+    escrito_hasta: usize,
+    /// Bytes de JSONL decodificado listos y aun no escritos.
+    en_uso: usize,
+    /// Indice del primer bloque que fallo: los posteriores no se arrancan.
+    primer_fallo: Option<usize>,
+    /// True cuando el escritor termino con error: nadie publica ni espera mas.
+    detenido: bool,
+}
+
+/// Canal de entrega entre los hilos que decodifican y el hilo que escribe.
+struct Canal {
+    estado: Mutex<Compartido>,
+    aviso: Condvar,
+}
+
+impl Canal {
+    fn nuevo(n_bloques: usize) -> Self {
+        Canal {
+            estado: Mutex::new(Compartido {
+                resultados: (0..n_bloques).map(|_| None).collect(),
+                escrito_hasta: 0,
+                en_uso: 0,
+                primer_fallo: None,
+                detenido: false,
+            }),
+            aviso: Condvar::new(),
+        }
+    }
+
+    /// True si ya no hay que trabajar en el bloque indice: fallo el o uno
+    /// anterior, o el escritor se detuvo.
+    fn parado(e: &Compartido, indice: usize) -> bool {
+        e.detenido || e.primer_fallo.map_or(false, |f| f <= indice)
+    }
+
+    /// Espera de un hilo decodificador antes de arrancar el bloque indice.
+    /// Devuelve false si ya no hay que trabajarlo (fallo el o uno anterior,
+    /// o el escritor se detuvo). Mientras el tope este lleno no se arranca
+    /// ninguno que no sea el siguiente a escribir: no tiene sentido
+    /// decodificar mas si lo decodificado no va a caber, y ese bloque si
+    /// arranca porque de el depende que la cola se vacie.
+    fn esperar_plaza(&self, indice: usize, max_bytes_en_vuelo: usize) -> io::Result<bool> {
+        let mut e = self.estado.lock().map_err(|_| corrupto(MSJ_VENENO))?;
+        loop {
+            if Self::parado(&e, indice) {
+                return Ok(false);
+            }
+            if indice == e.escrito_hasta || e.en_uso < max_bytes_en_vuelo {
+                return Ok(true);
+            }
+            e = self.aviso.wait(e).map_err(|_| corrupto(MSJ_VENENO))?;
+        }
+    }
+
+    /// Publica el resultado del bloque indice. Un bloque correcto ocupa su
+    /// plaza en max_bytes_en_vuelo hasta que se escribe; si no hay plaza su
+    /// hilo espera, salvo que sea el siguiente a escribir: ese entra siempre,
+    /// porque con la cola llena de bloques posteriores nadie la vaciaria y
+    /// la espera no terminaria nunca. Un bloque que fallo detiene a los
+    /// posteriores. Si la decodificacion ya se detuvo, el bloque se descarta.
+    fn entregar(
+        &self,
+        indice: usize,
+        resultado: io::Result<BloqueJsonl>,
+        max_bytes_en_vuelo: usize,
+    ) -> io::Result<()> {
+        let mut e = self.estado.lock().map_err(|_| corrupto(MSJ_VENENO))?;
+        match resultado {
+            Ok(bloque) => {
+                let bytes = bloque.jsonl.len();
+                loop {
+                    if Self::parado(&e, indice) {
+                        return Ok(());
+                    }
+                    if indice == e.escrito_hasta
+                        || e.en_uso.saturating_add(bytes) <= max_bytes_en_vuelo
+                    {
+                        e.en_uso += bytes;
+                        e.resultados[indice] = Some(Ok(bloque));
+                        self.aviso.notify_all();
+                        return Ok(());
+                    }
+                    e = self.aviso.wait(e).map_err(|_| corrupto(MSJ_VENENO))?;
+                }
+            }
+            Err(err) => {
+                if e.primer_fallo.map_or(true, |f| indice < f) {
+                    e.primer_fallo = Some(indice);
+                }
+                e.resultados[indice] = Some(Err(err));
+                self.aviso.notify_all();
+                Ok(())
+            }
+        }
+    }
+
+    /// Espera el resultado del bloque indice y lo saca del canal. Devuelve
+    /// None si ya no va a llegar: el escritor se detuvo o fallo uno anterior.
+    fn recibir(&self, indice: usize) -> io::Result<Option<Result<BloqueJsonl, io::Error>>> {
+        let mut e = self.estado.lock().map_err(|_| corrupto(MSJ_VENENO))?;
+        loop {
+            if e.resultados[indice].is_some() {
+                return Ok(e.resultados[indice].take());
+            }
+            if Self::parado(&e, indice) {
+                return Ok(None);
+            }
+            e = self.aviso.wait(e).map_err(|_| corrupto(MSJ_VENENO))?;
+        }
+    }
+
+    /// Marca como escrito el bloque escrito_hasta y libera sus bytes.
+    fn escrito(&self, bytes: usize) -> io::Result<()> {
+        let mut e = self.estado.lock().map_err(|_| corrupto(MSJ_VENENO))?;
+        e.escrito_hasta += 1;
+        e.en_uso = e.en_uso.saturating_sub(bytes);
+        self.aviso.notify_all();
+        Ok(())
+    }
+
+    /// Detiene todo: el escritor salio con error y nadie debe seguir
+    /// publicando ni esperando.
+    fn detener(&self) {
+        if let Ok(mut e) = self.estado.lock() {
+            e.detenido = true;
+        }
+        self.aviso.notify_all();
+    }
+}
+
+/// Decodifica un archivo TGLL0002 modelo 3 que ya esta en memoria y escribe
+/// el JSONL original, con hasta `hilos` bloques decodificandose a la vez.
+/// hilos = 0 cuenta como 1. Con cualquier numero de hilos da exactamente lo
+/// mismo que decode: mismos bytes y mismo informe.
+///
+/// 1. Recorre el archivo sin decodificar (cabeceras y cola, con las
+///    validaciones de decode) y reparte los bloques: el hilo k decodifica
+///    los bloques k, k + hilos, k + 2*hilos...
+/// 2. Cada hilo decodifica sus bloques con decode_bloque, que comprueba el
+///    SHA256 de cada uno contra la cola.
+/// 3. El hilo llamador escribe el bloque 0, luego el 1... en cuanto cada uno
+///    esta listo, y nunca uno antes que los anteriores.
+///
+/// Tope de memoria: un bloque decodificado ocupa su plaza en
+/// max_bytes_en_vuelo desde que esta listo hasta que se escribe; si no hay
+/// plaza su hilo espera, y ningun hilo arranca un bloque nuevo mientras el
+/// tope este lleno. La unica excepcion en ambos casos es el bloque siguiente
+/// a escribir, que entra y arranca siempre (si esperase con la cola llena de
+/// bloques posteriores, nadie la vaciaria). Como el tamano de un bloque solo
+/// se sabe al terminarlo, la cuenta empieza ahi: cada hilo puede tener uno
+/// terminado fuera de la cuenta, y el JSONL decodificado en memoria es como
+/// maximo max_bytes_en_vuelo mas el bloque que cada hilo tenga en manos.
+///
+/// Si un bloque falla, los anteriores se escriben completos y se devuelve el
+/// error del de indice menor, que lo nombra; los demas hilos terminan sin
+/// arrancar bloques nuevos. Los totales y el SHA256 se comprueban contra la
+/// cola como en decode.
+pub fn decode_paralelo(
+    datos: &[u8],
+    hilos: usize,
+    max_bytes_en_vuelo: usize,
+    mut output: impl Write,
+) -> io::Result<Report> {
+    let hilos = hilos.max(1);
+    let plan = recorrer(datos)?;
+    let n = plan.bloques.len();
+    let canal = Canal::nuevo(n);
+    let mut sal = BufWriter::new(&mut output);
+    let mut sha = Sha256::new();
+    let mut lineas = 0u64;
+    let mut bytes = 0u64;
+    let mut n_fb = 0u64;
+    // Error del escritor (bloque que fallo, salida o estado compartido): se
+    // devuelve cuando los hilos hayan terminado.
+    let mut fallo: Option<io::Error> = None;
+    if n > 0 {
+        let activos = hilos.min(n);
+        thread::scope(|ambito| {
+            for k in 0..activos {
+                let tareas = &plan.bloques;
+                let canal = &canal;
+                ambito.spawn(move || {
+                    for (i, t) in tareas.iter().enumerate().skip(k).step_by(activos) {
+                        // unwrap_or no entra en panico: Err solo llega si el
+                        // estado compartido se enveneno, y entonces se para.
+                        if !canal.esperar_plaza(i, max_bytes_en_vuelo).unwrap_or(false) {
+                            break;
+                        }
+                        let resultado =
+                            decode_bloque(i, &datos[t.inicio..t.fin], &t.entrada, &t.vistos);
+                        if canal.entregar(i, resultado, max_bytes_en_vuelo).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            // Escritor: el hilo llamador, asi `output` no cambia de hilo.
+            let mut escritor = || -> io::Result<()> {
+                for i in 0..n {
+                    let Some(resultado) = canal.recibir(i)? else {
+                        break;
+                    };
+                    let bloque = resultado?;
+                    sal.write_all(&bloque.jsonl)?;
+                    sha.update(&bloque.jsonl);
+                    lineas += bloque.lineas;
+                    bytes += bloque.jsonl.len() as u64;
+                    n_fb += bloque.n_fb;
+                    canal.escrito(bloque.jsonl.len())?;
+                }
+                Ok(())
+            };
+            if let Err(e) = escritor() {
+                fallo = Some(e);
+                canal.detener();
+            }
+        });
+    }
+    if let Some(e) = fallo {
+        return Err(e);
+    }
+    // Totales y SHA256 contra la cola, como en decode.
+    if plan.lineas != lineas || plan.bytes != bytes {
+        return Err(corrupto("lineas o bytes totales no coinciden"));
+    }
+    let huella = sha.finalize();
+    if huella[..] != plan.sha256[..] {
         return Err(corrupto("SHA256 del JSONL no coincide"));
     }
     sal.flush()?;
@@ -3526,7 +4026,7 @@ mod pruebas {
         let rd = decode(Cursor::new(&comp[..]), &mut sal).expect("decode vacio");
         assert!(sal.is_empty());
         assert_eq!(re, rd);
-        let mut h = Sha256::new();
+        let h = Sha256::new();
         assert_eq!(rd.raw_sha256, hex(&h.finalize()));
     }
 
@@ -3578,5 +4078,231 @@ mod pruebas {
         // Control: el archivo intacto decodifica.
         let mut sal2 = Vec::new();
         assert!(decode(Cursor::new(&comp[..]), &mut sal2).is_ok());
+    }
+
+    // ---------- Pruebas del decodificador paralelo ----------
+
+    /// 45 lineas (las 9 basicas x 5) comprimidas en bloques de 3: 15 bloques.
+    /// El formato en disco es el de siempre; solo cambia el tamano de bloque
+    /// de la prueba (encode_bloques), igual que en las demas.
+    fn quince_bloques() -> (Vec<u8>, String) {
+        let base = lineas_basicas();
+        let mut jsonl = String::new();
+        for _ in 0..5 {
+            for l in &base {
+                jsonl.push_str(l);
+                jsonl.push('\n');
+            }
+        }
+        let mut comp = Vec::new();
+        encode_bloques(Cursor::new(jsonl.as_bytes()), &mut comp, 3).expect("encode");
+        assert_eq!(
+            bloques_del_archivo(&comp),
+            15,
+            "45 lineas con bloques de 3 dan 15 bloques"
+        );
+        (comp, jsonl)
+    }
+
+    /// decode_paralelo con hilos hilos y un tope de memoria debe dar los
+    /// mismos bytes y el mismo informe que decode.
+    fn paralelo_igual_a_decode(comp: &[u8], jsonl: &str, hilos: usize, max_bytes_en_vuelo: usize) {
+        let mut salida_serie = Vec::new();
+        let informe_serie = decode(Cursor::new(comp), &mut salida_serie).expect("decode");
+        assert_eq!(salida_serie, jsonl.as_bytes());
+        let mut salida = Vec::new();
+        let informe =
+            decode_paralelo(comp, hilos, max_bytes_en_vuelo, &mut salida).unwrap_or_else(|e| {
+                panic!("decode_paralelo con {hilos} hilos y tope {max_bytes_en_vuelo}: {e}")
+            });
+        assert_eq!(
+            salida, salida_serie,
+            "los bytes difieren con {hilos} hilos y tope {max_bytes_en_vuelo}"
+        );
+        assert_eq!(
+            informe, informe_serie,
+            "el informe difiere con {hilos} hilos y tope {max_bytes_en_vuelo}"
+        );
+    }
+
+    /// Rango [inicio, fin) de las dos secciones del bloque que empieza en p
+    /// (su n_lineas): el flujo aritmetico va primero y el respaldo al final.
+    fn secciones_del_bloque(comp: &[u8], p: usize) -> (usize, usize) {
+        let u32_en = |q: usize| u32::from_le_bytes(comp[q..q + 4].try_into().expect("4 bytes"));
+        let u64_en = |q: usize| u64::from_le_bytes(comp[q..q + 8].try_into().expect("8 bytes"));
+        let mut q = p + 8 + 8 + 8;
+        let len_arit = u64_en(q);
+        q += 8;
+        let len_fb = u64_en(q);
+        q += 8;
+        let n_canales = u32_en(q);
+        q += 4;
+        for _ in 0..n_canales {
+            q += 1; // bandera canal nuevo
+            for _ in 0..3 {
+                let n = u32_en(q);
+                q += 4 + n as usize;
+            }
+        }
+        (q, q + len_arit as usize + len_fb as usize)
+    }
+
+    /// Rango [inicio, fin) de las secciones del bloque indice (desde 0).
+    fn secciones_del_bloque_n(comp: &[u8], indice: usize) -> (usize, usize) {
+        let mut p = MAGIC.len() + 1;
+        for _ in 0..indice {
+            p = secciones_del_bloque(comp, p).1;
+        }
+        secciones_del_bloque(comp, p)
+    }
+
+    /// Offset en el archivo del magic de la cola.
+    fn pos_de_cola(comp: &[u8]) -> usize {
+        comp.windows(8)
+            .rposition(|w| w == MAGIC_COLA.as_slice())
+            .expect("magic de cola")
+    }
+
+    /// Offset en el archivo de la entrada de la tabla de la cola que
+    /// corresponde al bloque indice (desde 0).
+    fn entrada_de_tabla(comp: &[u8], indice: usize) -> usize {
+        // Cola: magic(8) + n_bloques(4) + lineas(8) + bytes(8) + SHA total(32)
+        // y por bloque offset(8) + primer(8) + ultimo(8) + SHA(32).
+        pos_de_cola(comp) + 8 + 4 + 8 + 8 + 32 + indice * (8 + 8 + 8 + 32)
+    }
+
+    #[test]
+    fn decode_paralelo_igual_a_decode_con_1_2_y_4_hilos() {
+        let (comp, jsonl) = quince_bloques();
+        for hilos in [1usize, 2, 4] {
+            paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
+        }
+        // 0 cuenta como 1; mas hilos que bloques no cambia nada; 3, 5, 15 y
+        // 16 ejercitan otros repartos (un hilo por bloque, y de sobra).
+        for hilos in [0usize, 3, 5, 15, 16, 64] {
+            paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
+        }
+    }
+
+    #[test]
+    fn decode_paralelo_tope_de_memoria_pequeno_no_cambia_el_resultado() {
+        let (comp, jsonl) = quince_bloques();
+        // Topes mas pequenos que un bloque, 0 inclusive: cada bloque espera
+        // a ser el siguiente en escribirse.
+        for hilos in [1usize, 2, 4, 8] {
+            for tope in [0usize, 1, 100] {
+                paralelo_igual_a_decode(&comp, &jsonl, hilos, tope);
+            }
+        }
+        // Tope de un bloque y medio: unos bloques esperan su plaza y otros no.
+        paralelo_igual_a_decode(&comp, &jsonl, 4, jsonl.len() / 10);
+    }
+
+    /// Un byte del flujo aritmetico del bloque 5 alterado: el recorrido de
+    /// cabeceras pasa (solo toca las secciones) y el fallo es del bloque.
+    #[test]
+    fn decode_paralelo_bloque_corrupto_nombra_el_bloque() {
+        let (comp, jsonl) = quince_bloques();
+        let mut malo = comp.clone();
+        let (inicio, fin) = secciones_del_bloque_n(&malo, 5);
+        malo[inicio + (fin - inicio) / 2] ^= 0xFF;
+        for hilos in [1usize, 2, 4] {
+            let mut salida = Vec::new();
+            let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
+                .expect_err("el bloque corrupto debe fallar");
+            assert!(
+                err.to_string().contains("bloque 5"),
+                "el error debe nombrar el bloque: {err}"
+            );
+            // Los 5 bloques anteriores (15 lineas) se escribieron enteros y
+            // nada del bloque corrupto.
+            let esperado: String = jsonl.lines().take(15).map(|l| format!("{l}\n")).collect();
+            assert_eq!(
+                salida,
+                esperado.as_bytes(),
+                "lo escrito antes del bloque corrupto cambia con {hilos} hilos"
+            );
+        }
+        // Control: el archivo intacto decodifica.
+        paralelo_igual_a_decode(&comp, &jsonl, 4, 1 << 20);
+    }
+
+    /// El SHA GUARDADO del bloque 1 alterado en la cola: el contenido
+    /// decodifica intacto y el fallo solo puede venir de la comprobacion del
+    /// SHA256 de cada bloque contra la tabla.
+    #[test]
+    fn decode_paralelo_sha_de_bloque_alterado_nombra_el_bloque() {
+        let (comp, jsonl) = quince_bloques();
+        let mut malo = comp.clone();
+        let i = entrada_de_tabla(&malo, 1) + 24 + 5;
+        malo[i] ^= 0xFF;
+        for hilos in [1usize, 2, 4] {
+            let mut salida = Vec::new();
+            let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
+                .expect_err("el SHA alterado debe fallar");
+            assert!(
+                err.to_string().contains("bloque 1"),
+                "el error debe nombrar el bloque: {err}"
+            );
+            // Solo el bloque 0 (3 lineas) llega a escribirse.
+            let esperado: String = jsonl.lines().take(3).map(|l| format!("{l}\n")).collect();
+            assert_eq!(salida, esperado.as_bytes());
+        }
+    }
+
+    #[test]
+    fn decode_paralelo_entrada_vacia_y_archivos_invalidos() {
+        // Vacio: nada escrito y el mismo informe que decode, con cualquier tope.
+        let mut vacio = Vec::new();
+        encode_bloques(Cursor::new(b""), &mut vacio, 1 << 20).expect("encode vacio");
+        let mut salida_serie = Vec::new();
+        let informe_serie =
+            decode(Cursor::new(&vacio[..]), &mut salida_serie).expect("decode vacio");
+        assert_eq!(informe_serie.lines, 0);
+        for hilos in [1usize, 4] {
+            let mut salida = Vec::new();
+            let informe =
+                decode_paralelo(&vacio, hilos, 0, &mut salida).expect("decode_paralelo vacio");
+            assert!(salida.is_empty());
+            assert_eq!(informe, informe_serie);
+        }
+        // Invalidos: menos que la cabecera, magic y version equivocados,
+        // archivo cortado en la cabecera del bloque 0, cola con otro numero
+        // de bloques y desplazamiento alterado del bloque 2. Error, sin panico.
+        let (bueno, _) = quince_bloques();
+        let mut casos: Vec<Vec<u8>> = vec![b"TGLL".to_vec(), bueno[..30].to_vec()];
+        let mut m = bueno.clone();
+        m[3] ^= 0xFF;
+        casos.push(m);
+        let mut m = bueno.clone();
+        m[8] ^= 0xFF;
+        casos.push(m);
+        let mut m = bueno.clone();
+        let i = pos_de_cola(&m) + 8;
+        m[i] ^= 0x01;
+        casos.push(m);
+        let mut m = bueno.clone();
+        let i = entrada_de_tabla(&m, 2);
+        m[i] ^= 0x01;
+        casos.push(m);
+        for caso in &casos {
+            for hilos in [1usize, 4] {
+                let mut salida = Vec::new();
+                assert!(
+                    decode_paralelo(caso, hilos, 1 << 20, &mut salida).is_err(),
+                    "el archivo invalido no se rechazo con {hilos} hilos"
+                );
+            }
+        }
+        // El desplazamiento alterado del bloque 2 lo nombra.
+        let mut m = bueno.clone();
+        let i = entrada_de_tabla(&m, 2);
+        m[i] ^= 0x01;
+        let err = decode_paralelo(&m, 4, 1 << 20, &mut io::sink())
+            .expect_err("el desplazamiento alterado debe fallar");
+        assert!(
+            err.to_string().contains("bloque 2"),
+            "el error debe nombrar el bloque: {err}"
+        );
     }
 }
