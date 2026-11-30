@@ -2596,11 +2596,19 @@ impl RiskEngine {
         let raw_regime = arena.market_regime.load(Ordering::Relaxed);
         let regime = crate::regime::MarketRegime::from(raw_regime);
 
-        if !orchestrator.allow_trade(
+        // D148: `allow_trade` volvería a calcular `available_margin_headroom`
+        // con los mismos argumentos (`bounded_exposure > 0.0`,
+        // `dynamic_min_notional`) y la misma cartera que `portfolio_headroom`
+        // de arriba: se reutiliza ese valor y se ahorra un segundo barrido
+        // completo de 30 monedas y 90 slots. Si la cartera cambiara entre
+        // ambas lecturas el resultado podría diferir, igual que ya ocurría
+        // entre dos llamadas consecutivas al registro.
+        if !orchestrator.allow_trade_with_headroom(
             bounded_exposure > 0.0,
             final_margin,
             regime,
             dynamic_min_notional,
+            portfolio_headroom,
         ) {
             return rej(REJ_ORCHESTRATOR);
         }

@@ -1,6 +1,8 @@
+use arc_swap::ArcSwap;
 use crossbeam_skiplist::SkipMap;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -94,11 +96,40 @@ impl Parameter {
     }
 }
 
+/// D148 — entrada de la caché caliente del registro: el `Arc<Parameter>`
+/// resuelto para `name`, o `None` confirmado en la generación `gen`.
+/// Los `Parameter` nunca se reemplazan ni se borran una vez insertados
+/// (toda escritura muta el valor atómico in situ), así que una entrada
+/// positiva sigue siendo la entrada viva del `SkipMap` para siempre.
+#[derive(Clone)]
+struct HotEntry {
+    param: Option<Arc<Parameter>>,
+    gen: u64,
+}
+
+/// D148 — resultado de una consulta a la caché caliente.
+enum HotLookup {
+    /// Parámetro presente: Arc idéntico al del mapa.
+    Param(Arc<Parameter>),
+    /// Ausencia confirmada en la generación actual de inserciones.
+    Absent,
+    /// Sin entrada o entrada negativa invalidada por una inserción nueva.
+    Unknown,
+}
+
 pub struct OmniscientRegistry {
     // Usamos SkipMap para concurrencia lock-free verdadera
     map: SkipMap<String, Arc<Parameter>>,
     /// Reloj de eventos activo (ms) para desacoplar el camino caliente de llamadas a chrono::Utc::now() (P1)
     active_event_time_ms: AtomicI64,
+    /// D148: generación de claves nuevas insertadas. Avanza en cada
+    /// `map.insert` y declara obsoletas las ausencias cacheadas (las
+    /// presencias no caducan: el `Arc<Parameter>` es estable de por vida).
+    insert_gen: AtomicU64,
+    /// D148: caché caliente nombre→Parameter como espejo de sólo lectura
+    /// del `SkipMap`. Leer el `Arc` cacheado equivale a buscar en el mapa:
+    /// el valor se lee del mismo `AtomicU64`, bit a bit.
+    hot: ArcSwap<HashMap<Box<str>, HotEntry>>,
 }
 
 impl std::fmt::Debug for OmniscientRegistry {
@@ -168,7 +199,44 @@ impl OmniscientRegistry {
         Self {
             map: SkipMap::new(),
             active_event_time_ms: AtomicI64::new(0),
+            insert_gen: AtomicU64::new(0),
+            hot: ArcSwap::from_pointee(HashMap::new()),
         }
+    }
+
+    /// D148: consulta la caché caliente sin tocar el SkipMap.
+    #[inline(always)]
+    fn hot_lookup(&self, name: &str) -> HotLookup {
+        let hot = self.hot.load();
+        match hot.get(name) {
+            Some(e) => match &e.param {
+                Some(p) => HotLookup::Param(p.clone()),
+                None if e.gen == self.insert_gen.load(Ordering::Relaxed) => HotLookup::Absent,
+                None => HotLookup::Unknown,
+            },
+            None => HotLookup::Unknown,
+        }
+    }
+
+    /// D148: registra en la caché caliente el resultado de una búsqueda en
+    /// el SkipMap. `gen` es la generación leída ANTES de la búsqueda: una
+    /// ausencia sólo es válida si ninguna inserción la ha superado.
+    fn hot_store(&self, name: &str, param: Option<Arc<Parameter>>, gen: u64) {
+        let mut map = (*self.hot.load_full()).clone();
+        map.insert(name.into(), HotEntry { param, gen });
+        self.hot.store(Arc::new(map));
+    }
+
+    /// D148: inserción de una clave nueva: publica el parámetro en el mapa,
+    /// avanza la generación (invalida ausencias cacheadas) y calienta la
+    /// entrada positiva. El `fetch_add` va DESPUÉS de `map.insert`: una
+    /// ausencia cacheada con la generación vigente garantiza que el mapa
+    /// tampoco la contiene.
+    fn insert_param(&self, name: &str, kind: ParameterKind, val: f64, owner: &str, ts: i64) {
+        let arc = Arc::new(Parameter::new_with_ts(name, kind, val, owner, ts));
+        self.map.insert(name.to_string(), arc.clone());
+        self.insert_gen.fetch_add(1, Ordering::Relaxed);
+        self.hot_store(name, Some(arc), self.insert_gen.load(Ordering::Relaxed));
     }
 
     /// F1-115: Comprueba si el registro está vacío sin locks ni clones.
@@ -213,16 +281,29 @@ impl OmniscientRegistry {
             return Err(format!("Parameter {} already exists!", name));
         }
         self.map.insert(name, Arc::new(param));
+        self.insert_gen.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn set(&self, name: &str, val: f64) {
         let ts = self.current_timestamp_ms();
+        match self.hot_lookup(name) {
+            HotLookup::Param(p) => {
+                p.set_value_with_ts(val, ts);
+                return;
+            }
+            HotLookup::Absent => {
+                self.insert_param(name, ParameterKind::Adaptive, val, "system", ts);
+                return;
+            }
+            HotLookup::Unknown => {}
+        }
+        let gen = self.insert_gen.load(Ordering::Relaxed);
         if let Some(entry) = self.map.get(name) {
             entry.value().set_value_with_ts(val, ts);
+            self.hot_store(name, Some(entry.value().clone()), gen);
         } else {
-            let param = Parameter::new_with_ts(name, ParameterKind::Adaptive, val, "system", ts);
-            self.map.insert(name.to_string(), Arc::new(param));
+            self.insert_param(name, ParameterKind::Adaptive, val, "system", ts);
         }
     }
 
@@ -239,27 +320,50 @@ impl OmniscientRegistry {
         owner: &str,
         ts: i64,
     ) {
+        match self.hot_lookup(name) {
+            HotLookup::Param(p) => {
+                p.set_value_with_ts(val, ts);
+                return;
+            }
+            HotLookup::Absent => {
+                self.insert_param(name, kind, val, owner, ts);
+                return;
+            }
+            HotLookup::Unknown => {}
+        }
+        let gen = self.insert_gen.load(Ordering::Relaxed);
         if let Some(entry) = self.map.get(name) {
             entry.value().set_value_with_ts(val, ts);
+            self.hot_store(name, Some(entry.value().clone()), gen);
         } else {
-            let param = Parameter::new_with_ts(name, kind, val, owner, ts);
-            self.map.insert(name.to_string(), Arc::new(param));
+            self.insert_param(name, kind, val, owner, ts);
         }
     }
 
     pub fn get(&self, name: &str, _consumer_name: &str) -> Option<Arc<Parameter>> {
-        if let Some(entry) = self.map.get(name) {
-            let param = entry.value().clone();
-            Some(param)
-        } else {
-            None
+        match self.hot_lookup(name) {
+            HotLookup::Param(p) => return Some(p),
+            HotLookup::Absent => return None,
+            HotLookup::Unknown => {}
         }
+        let gen = self.insert_gen.load(Ordering::Relaxed);
+        let found = self.map.get(name).map(|entry| entry.value().clone());
+        self.hot_store(name, found.clone(), gen);
+        found
     }
 
     /// Lectura directa y rápida del valor numérico sin clonar Arc ni mutar sets de consumidores (Hot-Path HFT)
     #[inline(always)]
     pub fn get_value_fast(&self, name: &str) -> Option<f64> {
-        self.map.get(name).map(|entry| entry.value().get_value())
+        match self.hot_lookup(name) {
+            HotLookup::Param(p) => return Some(p.get_value()),
+            HotLookup::Absent => return None,
+            HotLookup::Unknown => {}
+        }
+        let gen = self.insert_gen.load(Ordering::Relaxed);
+        let found = self.map.get(name).map(|entry| entry.value().clone());
+        self.hot_store(name, found.clone(), gen);
+        found.map(|p| p.get_value())
     }
 
     /// Lectura directa con fallback por defecto ante ausencia o valor no finito / desconocido (Hot-Path HFT)
@@ -773,5 +877,43 @@ mod tests {
         );
         // Incluso en get_for_coin_or tradicional, si no hay parámetro global "local_spread", Moneda 1 recibe default
         assert_eq!(registry.get_for_coin_or(1, "local_spread", 0.0005), 0.0005);
+    }
+
+    #[test]
+    fn test_d148_hot_cache_lectura_tras_escritura() {
+        let registry = OmniscientRegistry::new();
+        // Ausencia confirmada -> la inserción posterior debe ser visible.
+        assert_eq!(registry.get_value_fast("d148_clave"), None);
+        assert!(registry.get("d148_clave", "t").is_none());
+        registry.set("d148_clave", 42.5);
+        assert_eq!(registry.get_value_fast("d148_clave"), Some(42.5));
+        assert_eq!(registry.get_value_or("d148_clave", -1.0), 42.5);
+        // Escritura sobre entrada positiva ya cacheada: el Arc es el mismo,
+        // el valor atómico cambia y la lectura lo ve.
+        registry.set("d148_clave", 43.5);
+        assert_eq!(registry.get_value_fast("d148_clave"), Some(43.5));
+        // register_or_update con clave nueva y existente.
+        registry.register_or_update("d148_otra", ParameterKind::Adaptive, 1.5, "test");
+        assert_eq!(registry.get_value_fast("d148_otra"), Some(1.5));
+        registry.register_or_update("d148_otra", ParameterKind::Adaptive, 2.5, "test");
+        assert_eq!(registry.get_value_fast("d148_otra"), Some(2.5));
+        // Los wrappers scoped/coin pasan por la misma caché.
+        assert_eq!(registry.get_for_coin_or(0, "d148_scoped", -1.0), -1.0);
+        registry.set_for_coin(0, "d148_scoped", 9.75);
+        assert_eq!(registry.get_for_coin_or(0, "d148_scoped", -1.0), 9.75);
+        assert_eq!(registry.get_for_coin_or(1, "d148_scoped", -1.0), -1.0);
+    }
+
+    #[test]
+    fn test_d148_hot_cache_ausencia_invalidada_por_register() {
+        let registry = OmniscientRegistry::new();
+        assert_eq!(registry.get_value_fast("d148_reg"), None);
+        let p = Parameter::new("d148_reg", ParameterKind::Adaptive, 3.25, "test");
+        assert!(registry.register(p).is_ok());
+        assert_eq!(registry.get_value_fast("d148_reg"), Some(3.25));
+        // Un register duplicado sigue fallando y no corrompe la caché.
+        let p2 = Parameter::new("d148_reg", ParameterKind::Adaptive, 9.0, "test");
+        assert!(registry.register(p2).is_err());
+        assert_eq!(registry.get_value_fast("d148_reg"), Some(3.25));
     }
 }

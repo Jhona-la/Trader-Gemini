@@ -2324,6 +2324,7 @@ dependencies = [
 name = "omniscient-registry"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "chrono",
  "crossbeam",
  "crossbeam-skiplist",
