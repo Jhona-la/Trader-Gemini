@@ -16,7 +16,7 @@ tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "signal", "
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 zstd = "0.13"
 fastrand = "2"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Foundation"] }
 
 [dev-dependencies]
 # R3b: reloj pausado solo para probar la guarda, sin esperas de tiempo real.
