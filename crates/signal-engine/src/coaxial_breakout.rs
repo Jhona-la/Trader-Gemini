@@ -133,6 +133,14 @@ impl QuantumStrategy for CoaxialBreakoutEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
+
+    // GEOM2 (DQ-1): una sola pasada reutiliza las lecturas de `atr_1s`,
+    // `atr_5s` y `atr_1m` para el voto y para la operabilidad (la misma
+    // condición `leer(...)`, mismo sym/cid/clave, sin escritura posible al
+    // registro entre ambas: sólo hay retornos tempranos puros).
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
         let sym_opt = if symbol.is_empty() {
             None
         } else {
@@ -145,7 +153,7 @@ impl QuantumStrategy for CoaxialBreakoutEngine {
         };
         let r = match self.registry.as_ref() {
             Some(reg) => reg,
-            None => return 0.0,
+            None => return (0.0, false),
         };
 
         // CL-66 (LC-F3-02) & LG8-145-07 (OLA Ω149): sin respaldo y con cortocircuito O(1)
@@ -156,13 +164,13 @@ impl QuantumStrategy for CoaxialBreakoutEngine {
             (v.is_finite() && v > 0.0).then_some(v)
         };
         let Some(safe_1s) = leer("atr_1s") else {
-            return 0.0;
+            return (0.0, false);
         };
         let Some(safe_5s) = leer("atr_5s") else {
-            return 0.0;
+            return (0.0, false);
         };
         let Some(safe_1m) = leer("atr_1m") else {
-            return 0.0;
+            return (0.0, false);
         };
 
         let norm_atr_1s = safe_1s;
@@ -209,12 +217,12 @@ impl QuantumStrategy for CoaxialBreakoutEngine {
             0.0
         };
         if safe_dir.abs() <= 1e-6 {
-            return 0.0;
+            return (0.0, true);
         }
         let squeeze = (comp_1s * comp_5s * 4.0).tanh();
         // #666 (H2-2): divisor O(1) — safe_dir es z-score espectral O(1).
         let dir_weight = safe_dir.tanh();
-        dir_weight * squeeze
+        (dir_weight * squeeze, true)
     }
 
     fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
@@ -367,5 +375,204 @@ mod qo_616_tests {
             prev = v.abs();
         }
         assert!(prev > 0.5, "el extremo alto de la rampa llega a squeeze fuerte: {}", prev);
+    }
+}
+
+#[cfg(test)]
+mod geom2_tests {
+    use super::*;
+
+    // GEOM2 DQ-1: version anterior (9b3941db) de evaluate_for_coin,
+    // copiada verbatim salvo `self` -> `engine`.
+    fn evaluate_for_coin_antiguo(
+        engine: &CoaxialBreakoutEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return 0.0,
+        };
+        let leer = |clave: &str| {
+            let v = r.get_scoped_val_or(sym_opt, cid_opt, clave, 0.0);
+            (v.is_finite() && v > 0.0).then_some(v)
+        };
+        let Some(safe_1s) = leer("atr_1s") else {
+            return 0.0;
+        };
+        let Some(safe_5s) = leer("atr_5s") else {
+            return 0.0;
+        };
+        let Some(safe_1m) = leer("atr_1m") else {
+            return 0.0;
+        };
+        let norm_atr_1s = safe_1s;
+        let norm_atr_5s = safe_5s / 2.2360679775_f64;
+        let norm_atr_1m = safe_1m / 7.7459666924_f64;
+        let comp_1s = (1.0_f64 - (norm_atr_1s / norm_atr_5s.max(1e-8))).max(0.0);
+        let comp_5s = (1.0_f64 - (norm_atr_5s / norm_atr_1m.max(1e-8))).max(0.0);
+        let direction = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "order_flow_direction",
+                "CoaxialBreakoutEngine",
+            )
+            .or_else(|| {
+                r.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_imbalance",
+                    "CoaxialBreakoutEngine",
+                )
+            })
+            .or_else(|| {
+                r.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_delta",
+                    "CoaxialBreakoutEngine",
+                )
+            })
+            .or_else(|| {
+                r.get_scoped_parameter(sym_opt, cid_opt, "price_velocity", "CoaxialBreakoutEngine")
+            })
+            .or_else(|| {
+                r.get_scoped_parameter(sym_opt, cid_opt, "vol_delta", "CoaxialBreakoutEngine")
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let safe_dir = if direction.is_finite() {
+            direction
+        } else {
+            0.0
+        };
+        if safe_dir.abs() <= 1e-6 {
+            return 0.0;
+        }
+        let squeeze = (comp_1s * comp_5s * 4.0).tanh();
+        let dir_weight = safe_dir.tanh();
+        dir_weight * squeeze
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            1e-9,
+            -1e-9,
+            1e-6,
+            -1e-6,
+            1e-3,
+            -1e-3,
+            0.01,
+            -0.01,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            10.0,
+            100.0,
+            1e-8,
+            1e8,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    #[test]
+    fn dq1_voto_y_operable_mismo_valor_2000_casos() {
+        let mut state: u64 = 0xD1B54A32D192ED03;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let vals = pool();
+        let sym = "GEOM2COAXUSDT";
+        let cid = 11usize;
+        for caso in 0..2200usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            reg.set_scoped(sym, "atr_1s", vals[(next() as usize) % vals.len()]);
+            if next() % 4 != 0 {
+                reg.set_scoped(sym, "atr_5s", vals[(next() as usize) % vals.len()]);
+            }
+            if next() % 4 != 0 {
+                reg.set_scoped(sym, "atr_1m", vals[(next() as usize) % vals.len()]);
+            }
+            let dir_key = [
+                "order_flow_direction",
+                "order_flow_imbalance",
+                "order_flow_delta",
+                "price_velocity",
+                "vol_delta",
+            ];
+            let n_dir = (next() % 3) as usize;
+            for k in 0..n_dir {
+                reg.set_scoped(
+                    sym,
+                    dir_key[k % dir_key.len()],
+                    vals[(next() as usize) % vals.len()],
+                );
+            }
+            let mut engine = CoaxialBreakoutEngine::new();
+            engine.registry = Some(reg);
+            let (voto, operable) = engine.evaluate_operable_for_coin(cid, sym);
+            let voto_viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            // Semantica del orquestador anterior: |voto|>1e-9 es voto activo;
+            // si no, se consulta is_operable_for_coin (sin cambios).
+            let operable_esperado =
+                voto_viejo.abs() > 1e-9 || engine.is_operable_for_coin(cid, sym);
+            assert_eq!(
+                voto.to_bits(),
+                voto_viejo.to_bits(),
+                "caso {} voto: nuevo={} viejo={}",
+                caso,
+                voto,
+                voto_viejo
+            );
+            assert_eq!(
+                operable, operable_esperado,
+                "caso {} operable: nuevo={} esperado={}",
+                caso, operable, operable_esperado
+            );
+        }
+        // Simbolo vacio (ambito global) y registro ausente.
+        for i in 0..40usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let p = pool();
+            reg.set("atr_1s", p[i % p.len()]);
+            reg.set("atr_5s", p[(i * 5 + 1) % p.len()]);
+            reg.set("atr_1m", p[(i * 7 + 2) % p.len()]);
+            reg.set("order_flow_direction", p[(i * 3 + 4) % p.len()]);
+            let mut e = CoaxialBreakoutEngine::new();
+            e.registry = Some(reg);
+            let (v, o) = e.evaluate_operable_for_coin(2, "");
+            let vv = evaluate_for_coin_antiguo(&e, 2, "");
+            assert_eq!(v.to_bits(), vv.to_bits(), "global caso {}", i);
+            assert_eq!(
+                o,
+                vv.abs() > 1e-9 || e.is_operable_for_coin(2, ""),
+                "global op {}",
+                i
+            );
+        }
+        let e = CoaxialBreakoutEngine::new();
+        let (v, o) = e.evaluate_operable_for_coin(1, "X");
+        assert_eq!(v.to_bits(), evaluate_for_coin_antiguo(&e, 1, "X").to_bits());
+        assert!(!o);
     }
 }

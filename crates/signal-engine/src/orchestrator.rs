@@ -709,7 +709,13 @@ impl TensorVoteOrchestrator {
         // censo_muestras en cada tick. El censo atómico se incrementa in situ
         // y se vuelca al registro sólo en la cadencia de publicación.
         for (idx, s) in all.iter().enumerate() {
-            let output = s.evaluate_for_coin(coin_id, symbol);
+            // GEOM2 (DQ-1): voto y operabilidad en una sola evaluación; las
+            // estrategias que pueden reusar lecturas del registro lo hacen en
+            // `evaluate_operable_for_coin` (mismo tick, sin escrituras entre
+            // medias). El resto usa la implementación por defecto del trait,
+            // que reproduce exactamente `evaluate_for_coin` +
+            // `is_operable_for_coin` (ésta sólo cuando |voto| <= 1e-9).
+            let (output, is_operable) = s.evaluate_operable_for_coin(coin_id, symbol);
             let no_cero = u64::from(output.is_finite() && output.abs() > 1e-9);
             if let Some(a) = self.censo_total.get(idx) {
                 a.fetch_add(1, Ordering::Relaxed);
@@ -743,8 +749,6 @@ impl TensorVoteOrchestrator {
             // Si es contextualmente inoperable (e.g. carece de feed spot, opera en monoactivo cuando requiere N>=3,
             // o sus inputs escalares fueron retirados), se excluye del ensamble para no diluir
             // artificialmente la convicción de las estrategias operables.
-            let is_active_vote = output.abs() > 1e-9;
-            let is_operable = is_active_vote || s.is_operable_for_coin(coin_id, symbol);
             if !is_operable {
                 continue;
             }
