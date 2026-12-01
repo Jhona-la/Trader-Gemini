@@ -60,8 +60,9 @@ macro_rules! demo_tel {
         let pos = src.find(lit).unwrap();
         let tras = &src[pos + lit.len()..];
         let tras = &tras[..tras.find(");").expect("cierre de la macro")];
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            tras.contains($args),
+            norm(tras).contains(norm($args).as_str()),
             "DEMO_TEL: los argumentos de la macro cambiaron: esperado {:?}, hallado {:?}",
             $args,
             tras

@@ -67,16 +67,16 @@ fn anclas_del_adaptador() {
             "arena.capital_incompleto.store(!suelto, Ordering::Release);",
         ],
     );
+    let nucleo: String = NUCLEO.split_whitespace().collect();
     orden(
-        NUCLEO,
+        &nucleo,
         &[
-            "let capital_de_la_decision = self.risk_engine.capital_evaluado();",
-            "let mut _publication = publication_arena.config.entry_publication_gate",
-            "|| !_publication.admite(&publication_arena, capital_de_la_decision) {",
-            "continue;",
-            "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);",
-            "if !target_pos.open_with_tau_and_fee(",
-            "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
+            "letcapital_de_la_decision=self.risk_engine.capital_evaluado();",
+            "letmut_publication=publication_arena.config.entry_publication_gate.lock()",
+            "||!_publication.admite(&publication_arena,capital_de_la_decision){continue;",
+            "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);",
+            "if!target_pos.open_with_tau_and_fee(",
+            "_publication.cancelar(&self.arena,clave_reserva,fee_paid);",
         ],
     );
     orden(
@@ -281,8 +281,10 @@ fn fijar_alcance(libro: &mut quantum_arena::dimensionable::LibroDimensionable, e
 }
 
 /// Modo unico: lo que el nucleo llama al reservar y la unica escritura del libro activo.
-const RESERVA_DEL_NUCLEO: &str = "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);";
-const ESCRITURA_DEL_LIBRO_ACTIVO: &str = "if!self.derivado{return;}ifletSome(d)=self.dimensionable(){arena.";
+const RESERVA_DEL_NUCLEO: &str =
+    "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);";
+const ESCRITURA_DEL_LIBRO_ACTIVO: &str =
+    "if!self.derivado{return;}ifletSome(d)=self.dimensionable(){arena.";
 
 /// INV-E: el alcance con el que el libro registro la reserva.
 fn alcance_de(arena: &GlobalArena, clave: ClaveReserva) -> Option<(u64, u64)> {
@@ -1008,7 +1010,14 @@ fn v4h_modo_unico_las_seis_escrituras_no_ocurren_en_modo_derivado() {
     // libro; el cierre local (:5632-5634) solo con el modo apagado.
     let (n, sin) = escrituras_sin_guarda(&nucleo, &["if!self.arena.config.dimensionable_derivado.load(Ordering::Acquire){self.arena."]);
     assert_eq!((n, sin.clone()), (1, Vec::<String>::new()), "nucleo: escrituras {n}, sin guarda {sin:?}");
-    orden(&nucleo, &[RESERVA_DEL_NUCLEO, "_publication.cancelar(&self.arena, clave_reserva, fee_paid);"]);
+    let nucleo_compacto: String = nucleo.split_whitespace().collect();
+    orden(
+        &nucleo_compacto,
+        &[
+            RESERVA_DEL_NUCLEO,
+            "_publication.cancelar(&self.arena,clave_reserva,fee_paid);",
+        ],
+    );
     // entry_reservation.rs (:53, :86 en V4F): ninguna escritura directa.
     let (n, sin) = escrituras_sin_guarda(&reserva, &[]);
     assert_eq!(n, 0, "la reserva vuelve a escribir el campo: {sin:?}");

@@ -676,7 +676,14 @@ fn v4i_qoder_cierre_local_solo_con_cantidad_ejecutada() {
     ]);
     // El margen de cada reserva entra antes que la siguiente: el orden de las reservas no
     // sustituye el limite de margen (lo valida el exchange al recibir cada orden).
-    orden(NUCLEO, &["self.arena.used_margin.fetch_add(margin_req, Ordering::Relaxed);", "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);"]);
+    let nucleo: String = NUCLEO.split_whitespace().collect();
+    orden(
+        &nucleo,
+        &[
+            "self.arena.used_margin.fetch_add(margin_req,Ordering::Relaxed);",
+            "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);",
+        ],
+    );
 }
 
 // ---------------------------------------------------------------- corte de cuenta (anadido B)

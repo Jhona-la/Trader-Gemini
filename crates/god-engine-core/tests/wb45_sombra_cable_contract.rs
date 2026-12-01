@@ -33,7 +33,8 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
         ("libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),", 1),
         ("if self.libro_decisiones.observar(", 1),
         ("self.libro_decisiones.avisar(self.trazas_diagnosticas);", 2),
-        ("let _ = self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(", 2),
+        ("let _ = self.libro_decisiones.registrar_vetada(", 2),
+        ("libro_decisiones::Decision::desde_geometria(", 2),
         ("self.libro_decisiones.alimentar_ejecutada(", 1),
         ("libro_decisiones::fuente_vetada(", 1),
     ];
@@ -53,6 +54,11 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
     // Nada del libro llega a la p de la orden: la p calibrada sale de los
     // calibradores vivos, como en C3.
     let nucleo = sin_espacios(NUCLEO);
+    assert_eq!(
+        nucleo.matches("let_=self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(").count(),
+        2,
+        "registrar_vetada debe recibir Decision::desde_geometria directamente"
+    );
     assert!(nucleo.contains(
         "self.calibrator_by_coin[coin_id].calibrate_at(raw_confidence_score,event_time_ms)"
     ));
