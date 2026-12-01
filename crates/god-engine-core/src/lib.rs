@@ -4209,10 +4209,12 @@ impl GodEngineCore {
                         quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS,
                         quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
                     );
-                    if let Some(a) = self.espectral_ma.acople_banda(coin_id, lo, hi) {
+                    let (acople_banda, mejor_acople) =
+                        self.espectral_ma.acople_banda_y_mejor(coin_id, lo, hi);
+                    if let Some(a) = acople_banda {
                         regc!(self, coin_id, "multiactivo_acople_banda", a);
                     }
-                    if let Some((otro, tau, ic)) = self.espectral_ma.mejor_acople(coin_id, lo, hi) {
+                    if let Some((otro, tau, ic)) = mejor_acople {
                         regc!(self, coin_id, "multiactivo_mejor_ic", ic);
                         regc!(self, coin_id, "multiactivo_mejor_tau", tau);
                         let _ = otro; // el par específico: traza, no política

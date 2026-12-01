@@ -567,6 +567,52 @@ impl EspectralMultiactivo {
         mejor
     }
 
+    /// Media de `|IC|` en banda y el `(otro, τ, IC)` de mayor `|IC|` en una sola
+    /// pasada sobre los pares vivos de `moneda` con evidencia madura; bit a bit
+    /// equivalente a llamar a `acople_banda` y `mejor_acople` por separado.
+    pub fn acople_banda_y_mejor(
+        &self,
+        moneda: usize,
+        lo: f64,
+        hi: f64,
+    ) -> (Option<f64>, Option<(usize, f64, f64)>) {
+        if moneda >= self.max_coins {
+            return (None, None);
+        }
+        let mut suma = 0.0f64;
+        let mut cuenta = 0u64;
+        let mut mejor: Option<(usize, f64, f64)> = None;
+        for otra in 0..self.max_coins {
+            if otra == moneda {
+                continue;
+            }
+            let (min_c, max_c) = if moneda < otra {
+                (moneda, otra)
+            } else {
+                (otra, moneda)
+            };
+            let idx = pair_idx(min_c, max_c, self.max_coins);
+            if let Some(enlace) = self.enlaces.get(idx) {
+                for k in Self::escalas_en_banda(lo, hi) {
+                    if let Some(ic) = enlace.escalas[k].ic_con_madurez(self.params.muestras_maduras)
+                    {
+                        suma += ic.abs();
+                        cuenta += 1;
+                        if mejor.is_none_or(|(_, _, m)| ic.abs() > m.abs()) {
+                            mejor = Some((otra, SPECTRUM_SCALES_MS[k], ic));
+                        }
+                    }
+                }
+            }
+        }
+        let acople = if cuenta == 0 {
+            None
+        } else {
+            Some(suma / cuenta as f64)
+        };
+        (acople, mejor)
+    }
+
     /// #613 — media del IC de precio SIGNED de `moneda` contra TODAS
     /// las otras monedas con evidencia que cruza el gate en `escala`.
     /// No filtra posiciones, tamaños ni signos de exposición; anticorrelación
@@ -972,6 +1018,270 @@ mod tests {
             .acople_banda(0, crate::temporal_spectrum::TAU_ANCHOR_FAST_MS, crate::temporal_spectrum::TAU_ANCHOR_SLOW_MS)
             .expect("banda con evidencia");
         assert!(acople > 0.5, "acople de banda alto con co-movimiento total: {}", acople);
+    }
+
+    impl EspectralMultiactivo {
+        fn acople_banda_antiguo(&self, moneda: usize, lo: f64, hi: f64) -> Option<f64> {
+            if moneda >= self.max_coins {
+                return None;
+            }
+            let mut suma = 0.0f64;
+            let mut cuenta = 0u64;
+            for otra in 0..self.max_coins {
+                if otra == moneda {
+                    continue;
+                }
+                let (min_c, max_c) = if moneda < otra {
+                    (moneda, otra)
+                } else {
+                    (otra, moneda)
+                };
+                let idx = pair_idx(min_c, max_c, self.max_coins);
+                if let Some(enlace) = self.enlaces.get(idx) {
+                    for k in Self::escalas_en_banda(lo, hi) {
+                        if let Some(ic) =
+                            enlace.escalas[k].ic_con_madurez(self.params.muestras_maduras)
+                        {
+                            suma += ic.abs();
+                            cuenta += 1;
+                        }
+                    }
+                }
+            }
+            if cuenta == 0 {
+                None
+            } else {
+                Some(suma / cuenta as f64)
+            }
+        }
+
+        fn mejor_acople_antiguo(
+            &self,
+            moneda: usize,
+            lo: f64,
+            hi: f64,
+        ) -> Option<(usize, f64, f64)> {
+            if moneda >= self.max_coins {
+                return None;
+            }
+            let mut mejor: Option<(usize, f64, f64)> = None;
+            for otra in 0..self.max_coins {
+                if otra == moneda {
+                    continue;
+                }
+                let (min_c, max_c) = if moneda < otra {
+                    (moneda, otra)
+                } else {
+                    (otra, moneda)
+                };
+                let idx = pair_idx(min_c, max_c, self.max_coins);
+                if let Some(enlace) = self.enlaces.get(idx) {
+                    for k in Self::escalas_en_banda(lo, hi) {
+                        if let Some(ic) =
+                            enlace.escalas[k].ic_con_madurez(self.params.muestras_maduras)
+                        {
+                            if mejor.map(|(_, _, m)| ic.abs() > m.abs()).unwrap_or(true) {
+                                mejor = Some((otra, SPECTRUM_SCALES_MS[k], ic));
+                            }
+                        }
+                    }
+                }
+            }
+            mejor
+        }
+    }
+
+    fn lcg_sig(estado: &mut u64) -> u64 {
+        *estado = estado
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *estado
+    }
+
+    fn assert_depth1_bits_eq(uni: &EspectralMultiactivo, moneda: usize, lo: f64, hi: f64) {
+        let nuevo = uni.acople_banda_y_mejor(moneda, lo, hi);
+        let ant_acople = uni.acople_banda_antiguo(moneda, lo, hi);
+        let ant_mejor = uni.mejor_acople_antiguo(moneda, lo, hi);
+        assert_eq!(nuevo.0.map(f64::to_bits), ant_acople.map(f64::to_bits));
+        assert_eq!(
+            nuevo.1.map(|(o, t, ic)| (o, t.to_bits(), ic.to_bits())),
+            ant_mejor.map(|(o, t, ic)| (o, t.to_bits(), ic.to_bits())),
+        );
+        assert_eq!(
+            uni.acople_banda(moneda, lo, hi).map(f64::to_bits),
+            ant_acople.map(f64::to_bits),
+        );
+        assert_eq!(
+            uni.mejor_acople(moneda, lo, hi)
+                .map(|(o, t, ic)| (o, t.to_bits(), ic.to_bits())),
+            ant_mejor.map(|(o, t, ic)| (o, t.to_bits(), ic.to_bits())),
+        );
+    }
+
+    #[test]
+    fn depth1_bit_a_bit_contra_antiguo() {
+        use crate::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
+
+        let bandas = [
+            (TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS),
+            (SPECTRUM_SCALES_MS[19], SPECTRUM_SCALES_MS[19]),
+            (TAU_ANCHOR_SLOW_MS, TAU_ANCHOR_FAST_MS),
+            (SPECTRUM_SCALES_MS[0], SPECTRUM_SCALES_MS[31]),
+            (f64::NAN, TAU_ANCHOR_SLOW_MS),
+        ];
+
+        // 1. max_coins = 0 y max_coins = 1 (sin pares posibles y moneda fuera de rango).
+        for max_c in [0usize, 1usize] {
+            let uni = EspectralMultiactivo::new(max_c);
+            for moneda in 0..=2 {
+                for &(lo, hi) in &bandas {
+                    assert_depth1_bits_eq(&uni, moneda, lo, hi);
+                }
+            }
+        }
+
+        // 2. Casos exactos: pares sin madurar, ic 0.0 y -0.0, empates de |ic| y dispersion cero/no finita.
+        let mut exacto = EspectralMultiactivo::new(5);
+        exacto.warm_start_par(0, 1, 18, 29, 1.0, 1.0, 0.99, 1.0);
+        exacto.warm_start_par(0, 2, 18, 30, 1.0, 1.0, -0.0, 1.0);
+        exacto.warm_start_par(0, 3, 19, 30, 1.0, 1.0, 0.0, 1.0);
+        exacto.warm_start_par(1, 2, 18, 30, 1.0, 1.0, 0.0, 1.0);
+        exacto.warm_start_par(1, 3, 19, 30, 1.0, 1.0, -0.0, 1.0);
+        exacto.warm_start_par(0, 4, 18, 40, 0.0, 1.0, 0.5, 1.0);
+        exacto.warm_start_par(0, 4, 19, 40, f64::MAX, f64::MAX, 0.5, 1.0);
+        let (_, m0) = exacto.acople_banda_y_mejor(0, TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS);
+        assert_eq!(
+            m0.map(|(o, _, ic)| (o, ic.to_bits())),
+            Some((2, (-0.0f64).to_bits())),
+        );
+        let (_, m1) = exacto.acople_banda_y_mejor(1, TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS);
+        assert_eq!(
+            m1.map(|(o, _, ic)| (o, ic.to_bits())),
+            Some((2, 0.0f64.to_bits())),
+        );
+        for moneda in 0..=5 {
+            for &(lo, hi) in &bandas {
+                assert_depth1_bits_eq(&exacto, moneda, lo, hi);
+            }
+        }
+
+        // Empates exactos de |ic| = 0.625 con signos opuestos en distintas escalas y pares.
+        exacto.warm_start_par(0, 2, 20, 45, 1.0, 1.0, -0.625, 1.0);
+        exacto.warm_start_par(0, 3, 20, 45, 1.0, 1.0, 0.625, 1.0);
+        exacto.warm_start_par(0, 4, 21, 45, 1.0, 1.0, -0.625, 1.0);
+        exacto.warm_start_par(1, 4, 20, 45, 1.0, 1.0, 0.625, 1.0);
+        exacto.warm_start_par(2, 4, 21, 45, 1.0, 1.0, -0.625, 1.0);
+        let (_, m0_tie) = exacto.acople_banda_y_mejor(0, TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS);
+        assert_eq!(
+            m0_tie.map(|(o, t, ic)| (o, t.to_bits(), ic.to_bits())),
+            Some((2, SPECTRUM_SCALES_MS[20].to_bits(), (-0.625f64).to_bits())),
+        );
+        for moneda in 0..=5 {
+            for &(lo, hi) in &bandas {
+                assert_depth1_bits_eq(&exacto, moneda, lo, hi);
+            }
+        }
+
+        // 3. Estados generados por LCG determinista para max_coins 1 y varios (1, 2, 4, 8, 12).
+        let mut lcg = 0xD397_1B17_A001_2026u64;
+        for max_c in [1usize, 2, 4, 8, 12] {
+            let num_estados = if max_c <= 4 { 80 } else { 30 };
+            for ronda in 0..num_estados {
+                let madurez = match ronda & 3 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 10,
+                    _ => 30,
+                };
+                let params = EspectralMultiactivoParams {
+                    muestras_maduras: madurez,
+                    ..EspectralMultiactivoParams::default()
+                };
+                let mut uni = EspectralMultiactivo::with_params(max_c, params);
+
+                for a in 0..max_c {
+                    for b in (a + 1)..max_c {
+                        for k in 17..=23 {
+                            let selector = lcg_sig(&mut lcg) & 7;
+                            let n = if selector < 2 {
+                                if madurez > 0 {
+                                    lcg_sig(&mut lcg) % madurez
+                                } else {
+                                    0
+                                }
+                            } else {
+                                madurez.saturating_add(lcg_sig(&mut lcg) & 63)
+                            };
+                            let (ea2, eb2, eab) = match selector {
+                                2 => (1.0, 1.0, 0.0),
+                                3 => (1.0, 1.0, -0.0),
+                                4 | 5 => {
+                                    let q = (lcg_sig(&mut lcg) & 7) as i32 - 3;
+                                    let val = f64::from(q) * 0.25;
+                                    (1.0, 1.0, val)
+                                }
+                                6 => (0.0, 1.0, 0.5),
+                                _ => {
+                                    let u_a =
+                                        ((lcg_sig(&mut lcg) >> 11) as f64) / ((1u64 << 53) as f64);
+                                    let u_b =
+                                        ((lcg_sig(&mut lcg) >> 11) as f64) / ((1u64 << 53) as f64);
+                                    let u_ab =
+                                        ((lcg_sig(&mut lcg) >> 11) as f64) / ((1u64 << 53) as f64);
+                                    (0.1 + u_a, 0.1 + u_b, (u_ab - 0.5) * 2.0)
+                                }
+                            };
+                            uni.warm_start_par(a, b, k, n, ea2, eb2, eab, 1.0);
+                        }
+                    }
+                }
+
+                for moneda in 0..=max_c {
+                    assert_depth1_bits_eq(&uni, moneda, TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS);
+                    if (ronda & 7) == 0 {
+                        for &(lo, hi) in &bandas {
+                            assert_depth1_bits_eq(&uni, moneda, lo, hi);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Flujo por observar_maduracion con LCG determinista (series empatadas, 0.0/-0.0, pares inmaduros).
+        let mut vivo = EspectralMultiactivo::new(6);
+        let mut lcg_vivo = 0x5A17_C0DE_9988_7766u64;
+        for step in 0..160u64 {
+            let ts = (step + 1) * 60_000;
+            for (k, &tau) in SPECTRUM_SCALES_MS.iter().enumerate().skip(18).take(5) {
+                let r_compartido = if step == 0 {
+                    -0.0
+                } else {
+                    match lcg_sig(&mut lcg_vivo) & 3 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => 0.02,
+                        _ => -0.02,
+                    }
+                };
+                vivo.observar_maduracion(0, tau, k, ts, r_compartido);
+                vivo.observar_maduracion(1, tau, k, ts, r_compartido);
+                vivo.observar_maduracion(2, tau, k, ts, r_compartido);
+                if step < 20 {
+                    vivo.observar_maduracion(3, tau, k, ts, -r_compartido);
+                }
+                let r4 = if (lcg_sig(&mut lcg_vivo) & 1) == 0 {
+                    0.015
+                } else {
+                    -0.015
+                };
+                vivo.observar_maduracion(4, tau, k, ts, r4);
+            }
+            if matches!(step, 0 | 28 | 29 | 30 | 59 | 119 | 159) {
+                for moneda in 0..=6 {
+                    assert_depth1_bits_eq(&vivo, moneda, TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS);
+                }
+            }
+        }
     }
 }
 
