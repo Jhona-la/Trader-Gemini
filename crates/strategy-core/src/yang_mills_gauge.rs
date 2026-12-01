@@ -506,27 +506,80 @@ impl QuantumStrategy for YangMillsGaugeEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
-        let sym_opt = if symbol.is_empty() { None } else { Some(symbol) };
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
+
+    // TENSOR2 (Propuesta 1): una sola pasada reutiliza `yang_mills_current`
+    // entre voto y operabilidad (mismo tick, sin escrituras al registro entre
+    // medias). Cuando |voto| > 1e-9 o `current` falta / no es finito /
+    // `num_assets < 3`, resuelve en corto sin lecturas extra.
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
         // R6-C11 / OLA Ω42: Preservar el ámbito por coin_id independientemente de si symbol está vacío,
         // evitando que caiga al ámbito global ("") sujeto a condición de carrera del último escritor.
         let cid_opt = Some(coin_id);
         let r = match self.registry.as_ref() {
             Some(reg) => reg,
-            None => return 0.0,
+            None => return (0.0, false),
         };
 
-        let current = r
-            .get_scoped_parameter(sym_opt, cid_opt, "yang_mills_current", "YangMillsGaugeEngine")
-            .map(|p| p.get_value())
-            .unwrap_or(0.0);
+        let current_opt = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value());
 
-        if !current.is_finite() {
-            return 0.0;
-        }
+        let current = match current_opt {
+            Some(v) if v.is_finite() => v,
+            _ => return (0.0, false),
+        };
 
         // Corriente gauge restauradora J_i:
         // Si J_i > 0, fuerza restauradora alcista; si J_i < 0, fuerza bajista.
-        current.clamp(-1.0, 1.0)
+        let voto = current.clamp(-1.0, 1.0);
+        if voto.abs() > 1e-9 {
+            return (voto, true);
+        }
+
+        // G8-OMEGA-05 / LG8-145-01: En producción `self.num_assets` se inicializa a la capacidad (30);
+        // exigir `active_triangles >= 1.0` garantiza que en replay monoactivo o con < 3 precios
+        // frescos (donde active_triangles == 0.0) Yang-Mills se declare inoperable y no diluya.
+        if self.num_assets < 3 {
+            return (voto, false);
+        }
+
+        let absent = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current_absent",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0)
+            > 0.5;
+        if absent {
+            return (voto, false);
+        }
+
+        let active_triangles = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_active_triangles",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        (voto, active_triangles >= 1.0)
     }
 
     fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
@@ -929,6 +982,230 @@ mod tests {
         {
             for (c, (&bn, &bo)) in rn.iter().zip(ro.iter()).enumerate() {
                 assert_eq!(bn.to_bits(), bo.to_bits(), "beta[{r}][{c}] bits differ");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tensor2_tests {
+    use super::*;
+
+    // TENSOR2: version anterior (BASE) de evaluate_for_coin,
+    // copiada verbatim salvo `self` -> `engine`.
+    fn evaluate_for_coin_antiguo(
+        engine: &YangMillsGaugeEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = Some(coin_id);
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return 0.0,
+        };
+
+        let current = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        if !current.is_finite() {
+            return 0.0;
+        }
+
+        current.clamp(-1.0, 1.0)
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            -0.0,
+            1e-12,
+            -1e-12,
+            1e-9,
+            -1e-9,
+            2e-9,
+            -2e-9,
+            1e-6,
+            -1e-6,
+            0.25,
+            -0.25,
+            0.49,
+            0.5,
+            0.51,
+            0.99,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    fn escribir_en_ambito(
+        reg: &OmniscientRegistry,
+        sym: &str,
+        cid: usize,
+        clave: &str,
+        val: f64,
+        modo: u64,
+    ) {
+        if sym.is_empty() {
+            match modo % 3 {
+                0 => reg.set_for_coin(cid, clave, val),
+                1 => reg.set(clave, val),
+                _ => {}
+            }
+        } else {
+            match modo % 4 {
+                0 => reg.set_scoped(sym, clave, val),
+                1 => reg.set_for_coin(cid, clave, val),
+                2 => reg.set(clave, val),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn t2_yang_mills_voto_y_operable_bit_a_bit_2324_casos() {
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let vals = pool();
+        let n_assets_pool = [0usize, 1, 2, 3, 30];
+        let sym = "TENSOR2YMUSDT";
+        let cid = 9usize;
+
+        for caso in 0..2200usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "yang_mills_current",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "yang_mills_current_absent",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "yang_mills_active_triangles",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let mut engine = YangMillsGaugeEngine::new(30);
+            engine.num_assets = n_assets_pool[(next() as usize) % n_assets_pool.len()];
+            assert!(engine.init(reg).is_ok());
+
+            let (voto, operable) = engine.evaluate_operable_for_coin(cid, sym);
+            let voto_viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            let operable_esperado = voto_viejo.is_finite()
+                && (voto_viejo.abs() > 1e-9 || engine.is_operable_for_coin(cid, sym));
+            assert_eq!(
+                voto.to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: voto={voto} viejo={voto_viejo}"
+            );
+            assert_eq!(
+                engine.evaluate_for_coin(cid, sym).to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: evaluate_for_coin"
+            );
+            assert_eq!(
+                operable, operable_esperado,
+                "caso {caso}: operable={operable} esperado={operable_esperado}"
+            );
+        }
+
+        // Simbolo vacio (conserva coin_id + fallback global)
+        for i in 0..120usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let c_test = if i % 2 == 0 { 0 } else { 4 };
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "yang_mills_current",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "yang_mills_current_absent",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "yang_mills_active_triangles",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let mut engine = YangMillsGaugeEngine::new(30);
+            engine.num_assets = n_assets_pool[i % n_assets_pool.len()];
+            assert!(engine.init(reg).is_ok());
+
+            let (v, o) = engine.evaluate_operable_for_coin(c_test, "");
+            let vv = evaluate_for_coin_antiguo(&engine, c_test, "");
+            assert_eq!(v.to_bits(), vv.to_bits(), "sin sym caso {i}");
+            assert_eq!(
+                engine.evaluate_for_coin(c_test, "").to_bits(),
+                vv.to_bits(),
+                "sin sym evaluate_for_coin {i}"
+            );
+            assert_eq!(
+                o,
+                vv.is_finite() && (vv.abs() > 1e-9 || engine.is_operable_for_coin(c_test, "")),
+                "sin sym op {i}"
+            );
+        }
+
+        // Registro ausente
+        for n_assets in [2usize, 30usize] {
+            let mut engine_sin_reg = YangMillsGaugeEngine::new(30);
+            engine_sin_reg.num_assets = n_assets;
+            for (cid_t, sym_t) in [(0usize, ""), (9usize, sym)] {
+                let (v, o) = engine_sin_reg.evaluate_operable_for_coin(cid_t, sym_t);
+                assert_eq!(
+                    v.to_bits(),
+                    evaluate_for_coin_antiguo(&engine_sin_reg, cid_t, sym_t).to_bits()
+                );
+                assert!(!o);
             }
         }
     }

@@ -157,26 +157,36 @@ impl QuantumStrategy for ProyeccionEspectralEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
+
+    // TENSOR2 (Propuesta 1): una sola pasada reutiliza `espectral_masa_resuelta`
+    // y su peso modulador entre voto y operabilidad (mismo tick, sin
+    // escrituras al registro entre medias).
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
         let Some(masa) = self.lee(coin_id, symbol, "espectral_masa_resuelta") else {
-            return 0.0;
+            return (0.0, false);
         };
 
         // F1-124: Uso directo de self.params (erradicadas sondas inertes de masa_minima/plena sin escritor)
         let weight = self.params.compute_weight(masa);
         if weight <= 0.0 {
-            return 0.0;
+            return (0.0, false);
         }
 
         let (Some(senal), Some(conc)) = (
             self.lee(coin_id, symbol, "espectral_senal_proyectada"),
             self.lee(coin_id, symbol, "espectral_concentracion"),
         ) else {
-            return 0.0;
+            return (0.0, true);
         };
         if !senal.is_finite() || !conc.is_finite() {
-            return 0.0;
+            return (0.0, true);
         }
-        (senal * conc.clamp(0.0, 1.0) * weight).clamp(-1.0, 1.0)
+        (
+            (senal * conc.clamp(0.0, 1.0) * weight).clamp(-1.0, 1.0),
+            true,
+        )
     }
 }
 
@@ -257,5 +267,225 @@ mod tests {
         let v = e.evaluate_for_coin(0, "BTCUSDT");
         assert!((v + 0.20).abs() < 1e-9, "-0.5·0.4 = -0.20, obtuve {v}");
         assert!(e.is_operable_for_coin(0, "BTCUSDT"));
+    }
+}
+
+#[cfg(test)]
+mod tensor2_tests {
+    use super::*;
+
+    // TENSOR2: version anterior (BASE) de evaluate_for_coin,
+    // copiada verbatim salvo `self` -> `engine`.
+    fn evaluate_for_coin_antiguo(
+        engine: &ProyeccionEspectralEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let Some(masa) = engine.lee(coin_id, symbol, "espectral_masa_resuelta") else {
+            return 0.0;
+        };
+
+        // F1-124: Uso directo de self.params (erradicadas sondas inertes de masa_minima/plena sin escritor)
+        let weight = engine.params.compute_weight(masa);
+        if weight <= 0.0 {
+            return 0.0;
+        }
+
+        let (Some(senal), Some(conc)) = (
+            engine.lee(coin_id, symbol, "espectral_senal_proyectada"),
+            engine.lee(coin_id, symbol, "espectral_concentracion"),
+        ) else {
+            return 0.0;
+        };
+        if !senal.is_finite() || !conc.is_finite() {
+            return 0.0;
+        }
+        (senal * conc.clamp(0.0, 1.0) * weight).clamp(-1.0, 1.0)
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            -0.0,
+            1e-12,
+            -1e-12,
+            1e-9,
+            -1e-9,
+            1e-6,
+            -1e-6,
+            0.19,
+            0.2,
+            0.21,
+            0.275,
+            0.34,
+            0.35,
+            0.36,
+            0.5,
+            -0.5,
+            0.8,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    fn escribir_en_ambito(
+        reg: &OmniscientRegistry,
+        sym: &str,
+        cid: usize,
+        clave: &str,
+        val: f64,
+        modo: u64,
+    ) {
+        if sym.is_empty() {
+            match modo % 3 {
+                0 => reg.set_for_coin(cid, clave, val),
+                1 => reg.set(clave, val),
+                _ => {}
+            }
+        } else {
+            match modo % 4 {
+                0 => reg.set_scoped(sym, clave, val),
+                1 => reg.set_for_coin(cid, clave, val),
+                2 => reg.set(clave, val),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn t2_proyeccion_voto_y_operable_bit_a_bit_2322_casos() {
+        let mut state: u64 = 0xA5A5_1234_9E37_79B9;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let vals = pool();
+        let sym = "TENSOR2ESPUSDT";
+        let cid = 5usize;
+
+        for caso in 0..2200usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "espectral_masa_resuelta",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "espectral_senal_proyectada",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "espectral_concentracion",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let mut engine = if caso % 5 == 0 {
+                ProyeccionEspectralEngine::with_params(ProyeccionEspectralParams {
+                    masa_minima: 0.1,
+                    masa_plena: 0.8,
+                })
+            } else {
+                ProyeccionEspectralEngine::new()
+            };
+            assert!(engine.init(reg).is_ok());
+
+            let (voto, operable) = engine.evaluate_operable_for_coin(cid, sym);
+            let voto_viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            let operable_esperado = voto_viejo.is_finite()
+                && (voto_viejo.abs() > 1e-9 || engine.is_operable_for_coin(cid, sym));
+            assert_eq!(
+                voto.to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: voto={voto} viejo={voto_viejo}"
+            );
+            assert_eq!(
+                engine.evaluate_for_coin(cid, sym).to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: evaluate_for_coin"
+            );
+            assert_eq!(
+                operable, operable_esperado,
+                "caso {caso}: operable={operable} esperado={operable_esperado}"
+            );
+        }
+
+        // Simbolo vacio (ambito c{cid} y global)
+        for i in 0..120usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let c_test = if i % 2 == 0 { 0 } else { 3 };
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "espectral_masa_resuelta",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "espectral_senal_proyectada",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "espectral_concentracion",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let mut engine = ProyeccionEspectralEngine::new();
+            assert!(engine.init(reg).is_ok());
+            let (v, o) = engine.evaluate_operable_for_coin(c_test, "");
+            let vv = evaluate_for_coin_antiguo(&engine, c_test, "");
+            assert_eq!(v.to_bits(), vv.to_bits(), "sin sym caso {i}");
+            assert_eq!(
+                engine.evaluate_for_coin(c_test, "").to_bits(),
+                vv.to_bits(),
+                "sin sym evaluate_for_coin {i}"
+            );
+            assert_eq!(
+                o,
+                vv.is_finite() && (vv.abs() > 1e-9 || engine.is_operable_for_coin(c_test, "")),
+                "sin sym op {i}"
+            );
+        }
+
+        // Registro ausente
+        let engine_sin_reg = ProyeccionEspectralEngine::new();
+        for (cid_t, sym_t) in [(0usize, ""), (5usize, "TENSOR2ESPUSDT")] {
+            let (v, o) = engine_sin_reg.evaluate_operable_for_coin(cid_t, sym_t);
+            assert_eq!(
+                v.to_bits(),
+                evaluate_for_coin_antiguo(&engine_sin_reg, cid_t, sym_t).to_bits()
+            );
+            assert!(!o);
+        }
     }
 }
