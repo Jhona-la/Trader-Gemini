@@ -1759,6 +1759,17 @@ macro_rules! regr_so {
     };
 }
 
+/// CALIENTE2: Entrada de cache por coin_id de bosques _MOTOR y _VOL con generaciones.
+/// Tupla: `(Option<Arc<NanoForest>>, forest_gen, sym_gen)`. `None` interno cachea
+/// ausencia de modelo para `(forest_gen, sym_gen)` observados; `sym_gen` invalida el
+/// cache si cambia la identidad de simbolo del slot (`update_dynamic_universe` /
+/// `update_registry`) sin mutar `GLOBAL_FORESTS`.
+pub type ForestCacheEntry = (
+    Option<std::sync::Arc<crate::ml_inference::NanoForest>>,
+    u64,
+    u64,
+);
+
 pub struct GodEngineCore {
     pub arena: Arc<GlobalArena>,
     outcome_context: outcome_context::OutcomeContext,
@@ -2050,6 +2061,9 @@ pub struct GodEngineCore {
     /// significativo» signifique el percentil 80 de lo que ESTE símbolo hace,
     /// y no un número escrito a mano.
     pub cuantiles: Vec<quantum_arena::adaptive_quantiles::AdaptiveQuantileEngine>,
+    /// CALIENTE2: Cache por coin_id de los bosques _MOTOR y _VOL con generacion.
+    pub forest_cache_motor: Vec<Option<ForestCacheEntry>>,
+    pub forest_cache_vol: Vec<Option<ForestCacheEntry>>,
 }
 
 impl GodEngineCore {
@@ -2439,6 +2453,8 @@ impl GodEngineCore {
                 })
                 .collect(),
             spectral_published_in_current_event: false,
+            forest_cache_motor: vec![None; n_coins],
+            forest_cache_vol: vec![None; n_coins],
         };
         core.sync_council_params_from_arena();
         core
@@ -7419,7 +7435,28 @@ impl GodEngineCore {
             // fallback). El ensamble sigue opinando con NN + espectro; la
             // entrada además pasa el gate B3.18.
             // P5 (Camino Caliente): Búsqueda cero-alocaciones usando sym en stack y get_global_suffixed
-            let active_forest = crate::ml_inference::NanoForest::get_global_suffixed(&sym, "_MOTOR");
+            // CALIENTE2: Cache por coin_id con generacion de bosques y de simbolo (incluye None).
+            let active_forest = {
+                let current_gen = crate::ml_inference::NanoForest::global_generation();
+                let cache_slot = &mut self.forest_cache_motor[coin_id];
+                match cache_slot {
+                    Some((cached_forest, cached_gen, cached_sym_gen))
+                        if *cached_gen == current_gen && *cached_sym_gen == sym_gen =>
+                    {
+                        cached_forest.as_ref().map(std::sync::Arc::clone)
+                    }
+                    _ => {
+                        let fresh =
+                            crate::ml_inference::NanoForest::get_global_suffixed(sym, "_MOTOR");
+                        *cache_slot = Some((
+                            fresh.as_ref().map(std::sync::Arc::clone),
+                            current_gen,
+                            sym_gen,
+                        ));
+                        fresh
+                    }
+                }
+            };
             // B3.25 — DISCIPLINA DE ROSTER: hueco medido en vivo (SOL, modelo
             // retirado, abrió posición nueva): sin forest, el NN SOLO puede
             // empujar el ml sobre el umbral del gate — el ensamble nunca es
@@ -7444,7 +7481,27 @@ impl GodEngineCore {
             // al registry como `vol_forecast_pct`: los consumidores de
             // sizing/cooldowns/telemetría leen esa clave; 0.0 = sin modelo
             // (el gate del trainer ya bloqueó los símbolos sin edge).
-            let vol_model = crate::ml_inference::NanoForest::get_global_suffixed(sym, "_VOL");
+            let vol_model = {
+                let current_gen_vol = crate::ml_inference::NanoForest::global_generation();
+                let cache_slot_vol = &mut self.forest_cache_vol[coin_id];
+                match cache_slot_vol {
+                    Some((cached_forest, cached_gen, cached_sym_gen))
+                        if *cached_gen == current_gen_vol && *cached_sym_gen == sym_gen =>
+                    {
+                        cached_forest.as_ref().map(std::sync::Arc::clone)
+                    }
+                    _ => {
+                        let fresh =
+                            crate::ml_inference::NanoForest::get_global_suffixed(sym, "_VOL");
+                        *cache_slot_vol = Some((
+                            fresh.as_ref().map(std::sync::Arc::clone),
+                            current_gen_vol,
+                            sym_gen,
+                        ));
+                        fresh
+                    }
+                }
+            };
             let shared_forest_input = if vol_model.is_some() || active_forest.is_some() {
                 Some(Self::construir_buffer_forest_48d(
                     &swing_feats,
@@ -13163,7 +13220,7 @@ mod tests_b3_ml_wiring {
         let current = GLOBAL_FORESTS.load();
         let mut map = (**current).clone();
         map.insert("TESTUSDT_MOTOR".to_string(), Arc::new(forest));
-        GLOBAL_FORESTS.store(Arc::new(map));
+        NanoForest::replace_global_map(Arc::new(map));
     }
 
     fn tick(core: &mut GodEngineCore, omni: &[f64; 54], t_ms: u64) {
@@ -13243,6 +13300,287 @@ mod tests_b3_ml_wiring {
             "analítica ML no debe congelarse con feed stalled: ml={ml}"
         );
         quantum_arena::feed_health::clear();
+    }
+
+    #[test]
+    fn caliente2_god_engine_core_invalida_cache_en_recarga_y_retirada() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        install_testusdt_forest();
+        NanoForest::remove_global("TESTUSDT_VOL");
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(13.0);
+        let mut core = GodEngineCore::new(Arc::clone(&arena));
+        core.swing_nn = None;
+
+        let mut omni = [0.0f64; 54];
+        omni[24] = 30.0;
+        tick(&mut core, &omni, 1_000);
+        let gen1 = NanoForest::global_generation();
+        let motor_arc_1 = core.forest_cache_motor[0]
+            .as_ref()
+            .and_then(|(f, g, _)| {
+                if *g == gen1 {
+                    f.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            })
+            .expect("cache _MOTOR poblada");
+        assert_eq!(
+            core.forest_cache_vol[0]
+                .as_ref()
+                .map(|(f, g, _)| (f.is_none(), *g)),
+            Some((true, gen1))
+        );
+        assert!(arena.coins[0].ml_prob.load(Ordering::Relaxed) > 0.9);
+
+        tick(&mut core, &omni, 2_000);
+        assert!(Arc::ptr_eq(
+            &motor_arc_1,
+            core.forest_cache_motor[0]
+                .as_ref()
+                .and_then(|(f, _, _)| f.as_ref())
+                .unwrap()
+        ));
+
+        let motor_v2 = NanoForest::from_data(NanoForestData {
+            value: vec![0.0, 3.0, -3.0],
+            ..macro_split_forest()
+        })
+        .unwrap();
+        let vol_v1 = NanoForest::from_data(NanoForestData {
+            init_score: 0.25,
+            value: vec![0.0, 0.1, 0.2],
+            ..macro_split_forest()
+        })
+        .unwrap();
+        NanoForest::store_global("TESTUSDT_MOTOR", motor_v2);
+        NanoForest::store_global("TESTUSDT_VOL", vol_v1);
+        tick(&mut core, &omni, 3_000);
+        let gen2 = NanoForest::global_generation();
+        assert_eq!(gen2, gen1 + 2);
+        let motor_arc_2 = core.forest_cache_motor[0]
+            .as_ref()
+            .and_then(|(f, g, _)| {
+                if *g == gen2 {
+                    f.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            })
+            .expect("cache _MOTOR recargada");
+        assert!(!Arc::ptr_eq(&motor_arc_1, &motor_arc_2));
+        assert!(arena.coins[0].ml_prob.load(Ordering::Relaxed) < 0.1);
+        let vol_arc_1 = core.forest_cache_vol[0]
+            .as_ref()
+            .and_then(|(f, g, _)| {
+                if *g == gen2 {
+                    f.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            })
+            .expect("cache _VOL poblada");
+        assert!((vol_arc_1.init_value() - 0.25).abs() < 1e-6);
+        assert!(
+            arena
+                .registry
+                .get_scoped_value_or("TESTUSDT", "vol_forecast_pct", 0.0)
+                > 0.4
+        );
+
+        NanoForest::remove_global("TESTUSDT_MOTOR");
+        NanoForest::remove_global("TESTUSDT_VOL");
+        tick(&mut core, &omni, 4_000);
+        let gen3 = NanoForest::global_generation();
+        assert_eq!(gen3, gen2 + 2);
+        assert_eq!(
+            core.forest_cache_motor[0]
+                .as_ref()
+                .map(|(f, g, _)| (f.is_none(), *g)),
+            Some((true, gen3))
+        );
+        assert_eq!(
+            core.forest_cache_vol[0]
+                .as_ref()
+                .map(|(f, g, _)| (f.is_none(), *g)),
+            Some((true, gen3))
+        );
+        assert_eq!(
+            arena
+                .registry
+                .get_scoped_value_or("TESTUSDT", "vol_forecast_pct", -1.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn caliente2_god_engine_core_invalida_cache_en_cambio_de_simbolo() {
+        fn tick_sin_cache(core: &mut GodEngineCore, omni: &[f64; 54], t_ms: u64) {
+            core.forest_cache_motor[0] = None;
+            core.forest_cache_vol[0] = None;
+            tick(core, omni, t_ms);
+        }
+
+        fn assert_paridad_sin_cache(
+            arena: &quantum_arena::GlobalArena,
+            arena_sin_cache: &quantum_arena::GlobalArena,
+            sym: &str,
+        ) {
+            assert_eq!(
+                arena.coins[0].ml_prob.load(Ordering::Relaxed).to_bits(),
+                arena_sin_cache.coins[0]
+                    .ml_prob
+                    .load(Ordering::Relaxed)
+                    .to_bits(),
+                "ml_prob diverge de la version sin cache para {sym}"
+            );
+            for clave in ["ml_model_base", "vol_forecast_pct", "vol_forecast_base"] {
+                let con_cache = arena
+                    .registry
+                    .get_scoped_strict(sym, clave)
+                    .expect("clave scoped con cache");
+                let sin_cache = arena_sin_cache
+                    .registry
+                    .get_scoped_strict(sym, clave)
+                    .expect("clave scoped sin cache");
+                assert_eq!(
+                    con_cache.to_bits(),
+                    sin_cache.to_bits(),
+                    "{sym}_{clave} diverge de la version sin cache"
+                );
+            }
+        }
+
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        quantum_arena::symbols::update_dynamic_universe(vec![
+            "TESTUSDT".into(),
+            "TEST2USDT".into(),
+        ]);
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("TESTUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("TEST2USDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("TEST3USDT"),
+        ]);
+        let motor_a = NanoForest::from_data(macro_split_forest()).unwrap();
+        let motor_b = NanoForest::from_data(NanoForestData {
+            value: vec![0.0, 3.0, -3.0],
+            ..macro_split_forest()
+        })
+        .unwrap();
+        let vol_a = NanoForest::from_data(NanoForestData {
+            init_score: 0.25,
+            value: vec![0.0, 0.1, 0.2],
+            ..macro_split_forest()
+        })
+        .unwrap();
+        let vol_b = NanoForest::from_data(NanoForestData {
+            init_score: 0.75,
+            value: vec![0.0, 0.6, 0.9],
+            ..macro_split_forest()
+        })
+        .unwrap();
+        NanoForest::store_global("TESTUSDT_MOTOR", motor_a);
+        NanoForest::store_global("TEST2USDT_MOTOR", motor_b);
+        NanoForest::store_global("TESTUSDT_VOL", vol_a);
+        NanoForest::store_global("TEST2USDT_VOL", vol_b);
+        NanoForest::remove_global("TEST3USDT_MOTOR");
+        NanoForest::remove_global("TEST3USDT_VOL");
+
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(13.0);
+        let mut core = GodEngineCore::new(Arc::clone(&arena));
+        core.swing_nn = None;
+
+        let arena_sin_cache = quantum_arena::GlobalArena::build_in_own_stack(13.0);
+        let mut core_sin_cache = GodEngineCore::new(Arc::clone(&arena_sin_cache));
+        core_sin_cache.swing_nn = None;
+
+        let mut omni = [0.0f64; 54];
+        omni[24] = 30.0;
+        tick(&mut core, &omni, 1_000);
+        tick_sin_cache(&mut core_sin_cache, &omni, 1_000);
+        let gen_forests = NanoForest::global_generation();
+        let motor_slot0_a = core.forest_cache_motor[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _MOTOR poblada para TESTUSDT");
+        let vol_slot0_a = core.forest_cache_vol[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _VOL poblada para TESTUSDT");
+        assert!(arena.coins[0].ml_prob.load(Ordering::Relaxed) > 0.9);
+        assert!((vol_slot0_a.init_value() - 0.25).abs() < 1e-6);
+        assert_paridad_sin_cache(&arena, &arena_sin_cache, "TESTUSDT");
+
+        quantum_arena::symbols::update_dynamic_universe(vec![
+            "TEST2USDT".into(),
+            "TESTUSDT".into(),
+        ]);
+        assert_eq!(NanoForest::global_generation(), gen_forests);
+        tick(&mut core, &omni, 2_000);
+        tick_sin_cache(&mut core_sin_cache, &omni, 2_000);
+        let motor_slot0_b = core.forest_cache_motor[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _MOTOR actualizada para TEST2USDT");
+        let vol_slot0_b = core.forest_cache_vol[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _VOL actualizada para TEST2USDT");
+        assert!(!Arc::ptr_eq(&motor_slot0_a, &motor_slot0_b));
+        assert!(!Arc::ptr_eq(&vol_slot0_a, &vol_slot0_b));
+        assert!(arena.coins[0].ml_prob.load(Ordering::Relaxed) < 0.1);
+        assert!((vol_slot0_b.init_value() - 0.75).abs() < 1e-6);
+        assert_paridad_sin_cache(&arena, &arena_sin_cache, "TEST2USDT");
+
+        quantum_arena::symbols::update_dynamic_universe(vec![
+            "TEST3USDT".into(),
+            "TEST2USDT".into(),
+        ]);
+        assert_eq!(NanoForest::global_generation(), gen_forests);
+        tick(&mut core, &omni, 3_000);
+        tick_sin_cache(&mut core_sin_cache, &omni, 3_000);
+        assert_eq!(
+            core.forest_cache_motor[0]
+                .as_ref()
+                .map(|(f, g, _)| (f.is_none(), *g)),
+            Some((true, gen_forests))
+        );
+        assert_eq!(
+            core.forest_cache_vol[0]
+                .as_ref()
+                .map(|(f, g, _)| (f.is_none(), *g)),
+            Some((true, gen_forests))
+        );
+        assert_paridad_sin_cache(&arena, &arena_sin_cache, "TEST3USDT");
+        assert_eq!(
+            arena
+                .registry
+                .get_scoped_strict("TEST3USDT", "vol_forecast_pct")
+                .unwrap()
+                .to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        quantum_arena::symbols::update_dynamic_universe(vec![
+            "TESTUSDT".into(),
+            "TEST2USDT".into(),
+        ]);
+        assert_eq!(NanoForest::global_generation(), gen_forests);
+        tick(&mut core, &omni, 4_000);
+        tick_sin_cache(&mut core_sin_cache, &omni, 4_000);
+        let motor_slot0_rec = core.forest_cache_motor[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _MOTOR repoblada al volver a TESTUSDT");
+        let vol_slot0_rec = core.forest_cache_vol[0]
+            .as_ref()
+            .and_then(|(f, _, _)| f.as_ref().map(Arc::clone))
+            .expect("cache _VOL repoblada al volver a TESTUSDT");
+        assert!(Arc::ptr_eq(&motor_slot0_a, &motor_slot0_rec));
+        assert!(Arc::ptr_eq(&vol_slot0_a, &vol_slot0_rec));
+        assert!(arena.coins[0].ml_prob.load(Ordering::Relaxed) > 0.9);
+        assert!((vol_slot0_rec.init_value() - 0.25).abs() < 1e-6);
+        assert_paridad_sin_cache(&arena, &arena_sin_cache, "TESTUSDT");
     }
 }
 
@@ -14623,7 +14961,9 @@ impl GlobalModelTestGuard {
 #[cfg(test)]
 impl Drop for GlobalModelTestGuard {
     fn drop(&mut self) {
-        crate::ml_inference::GLOBAL_FORESTS.store(std::sync::Arc::clone(&self.previous_forests));
+        crate::ml_inference::NanoForest::replace_global_map(std::sync::Arc::clone(
+            &self.previous_forests,
+        ));
         quantum_arena::symbols::update_dynamic_universe(self.previous_universe.clone());
         if self.previous_feed_stalled {
             quantum_arena::feed_health::stall();
