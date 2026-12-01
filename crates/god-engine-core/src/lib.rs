@@ -4006,12 +4006,15 @@ impl GodEngineCore {
                         }
                         (prev, elapsed, actualizar)
                     };
-                    let regime_field = quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_params(
-                        spec,
-                        regimen_prev_ln,
-                        regimen_elapsed,
-                        &self.regime_params,
-                    );
+                    let regime_field =
+                        quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_field_and_params(
+                            spec,
+                            &field,
+                            coh_d742,
+                            regimen_prev_ln,
+                            regimen_elapsed,
+                            &self.regime_params,
+                        );
                     self.arena.coins[coin_id].spectral_crash_flux.store(regime_field.crash_flux, Ordering::Relaxed);
                     let intermittency = spec
                         .structure_functions()
@@ -5284,8 +5287,11 @@ impl GodEngineCore {
                         }
                         (prev, elapsed, actualizar)
                     };
-                    let regime_field = quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_params(
+                    let regime_field =
+                        quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_field_and_params(
                             spec,
+                            &field,
+                            coh_d742,
                             regimen_prev_ln,
                             regimen_elapsed,
                             &self.regime_params,
