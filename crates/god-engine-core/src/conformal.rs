@@ -86,6 +86,22 @@ pub struct ConformalGuardado {
 /// reusa como mínimo por grupo del Brier (`calibration::MIN_OBS_BRIER`).
 pub const MIN_CALIBRACION: usize = 30;
 
+/// Resultado de evaluación conformal-gauge para una dirección.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConformalGaugeOutcome {
+    pub p_value: f64,
+    pub accepts: bool,
+    pub alpha_gauge: f64,
+    pub j_align: f64,
+}
+
+/// Resultado conjunto Long/Short calculado en una sola pasada sobre `scores`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConformalGaugeDual {
+    pub long: ConformalGaugeOutcome,
+    pub short: ConformalGaugeOutcome,
+}
+
 pub struct ConformalCalibrator {
     scores: VecDeque<f64>,
     window: usize,
@@ -315,6 +331,180 @@ impl ConformalCalibrator {
 
         let accepts = p_val_win > a_gauge && p_val_lose <= a_gauge;
         (p_val_win, accepts, a_gauge, j_align)
+    }
+
+    /// Evaluación conjunta Long y Short con modulación Yang-Mills en una sola
+    /// pasada lineal sobre `scores`, equivalente bit a bit a dos llamadas a
+    /// `eval_prediction_gauge`.
+    #[inline]
+    pub fn eval_prediction_gauge_dual(
+        &self,
+        p_hat_long: f64,
+        p_hat_short: f64,
+        holonomy_density: f64,
+        restoring_current: f64,
+    ) -> ConformalGaugeDual {
+        let valid_long = Self::valid_probability(p_hat_long);
+        let valid_short = Self::valid_probability(p_hat_short);
+        if !valid_long && !valid_short {
+            let invalid = ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            };
+            return ConformalGaugeDual {
+                long: invalid,
+                short: invalid,
+            };
+        }
+
+        let j_cur = if restoring_current.is_nan() {
+            0.0
+        } else {
+            restoring_current.clamp(-1.0, 1.0)
+        };
+        let j_align_long = j_cur;
+        let j_align_short = -j_cur;
+
+        let h = if holonomy_density.is_nan() || holonomy_density < 0.0 {
+            0.0
+        } else {
+            holonomy_density.min(1.0)
+        };
+
+        let a_gauge = (self.effective_alpha * (1.0 + 0.5 * h)).clamp(1e-4, 0.5);
+        let veto_long = j_align_long < -0.70;
+        let veto_short = j_align_short < -0.70;
+
+        if !self.is_warm() {
+            let long = if !valid_long {
+                ConformalGaugeOutcome {
+                    p_value: 0.0,
+                    accepts: false,
+                    alpha_gauge: self.effective_alpha,
+                    j_align: 0.0,
+                }
+            } else {
+                ConformalGaugeOutcome {
+                    p_value: 1.0,
+                    accepts: !veto_long,
+                    alpha_gauge: a_gauge,
+                    j_align: j_align_long,
+                }
+            };
+            let short = if !valid_short {
+                ConformalGaugeOutcome {
+                    p_value: 0.0,
+                    accepts: false,
+                    alpha_gauge: self.effective_alpha,
+                    j_align: 0.0,
+                }
+            } else {
+                ConformalGaugeOutcome {
+                    p_value: 1.0,
+                    accepts: !veto_short,
+                    alpha_gauge: a_gauge,
+                    j_align: j_align_short,
+                }
+            };
+            return ConformalGaugeDual { long, short };
+        }
+
+        let s_win_l = if valid_long {
+            Self::nonconformity(p_hat_long, true)
+        } else {
+            0.0
+        };
+        let s_lose_l = if valid_long && !veto_long {
+            Self::nonconformity(p_hat_long, false)
+        } else {
+            0.0
+        };
+        let s_win_s = if valid_short {
+            Self::nonconformity(p_hat_short, true)
+        } else {
+            0.0
+        };
+        let s_lose_s = if valid_short && !veto_short {
+            Self::nonconformity(p_hat_short, false)
+        } else {
+            0.0
+        };
+
+        let mut ge_win_l = 0usize;
+        let mut ge_lose_l = 0usize;
+        let mut ge_win_s = 0usize;
+        let mut ge_lose_s = 0usize;
+
+        for &s in &self.scores {
+            if valid_long {
+                if s >= s_win_l {
+                    ge_win_l += 1;
+                }
+                if !veto_long && s >= s_lose_l {
+                    ge_lose_l += 1;
+                }
+            }
+            if valid_short {
+                if s >= s_win_s {
+                    ge_win_s += 1;
+                }
+                if !veto_short && s >= s_lose_s {
+                    ge_lose_s += 1;
+                }
+            }
+        }
+
+        let denom = self.scores.len() as f64 + 1.0;
+
+        let long = if !valid_long {
+            ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            }
+        } else {
+            let p_val_win = (1.0 + ge_win_l as f64) / denom;
+            let accepts = if veto_long {
+                false
+            } else {
+                let p_val_lose = (1.0 + ge_lose_l as f64) / denom;
+                p_val_win > a_gauge && p_val_lose <= a_gauge
+            };
+            ConformalGaugeOutcome {
+                p_value: p_val_win,
+                accepts,
+                alpha_gauge: a_gauge,
+                j_align: j_align_long,
+            }
+        };
+
+        let short = if !valid_short {
+            ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            }
+        } else {
+            let p_val_win = (1.0 + ge_win_s as f64) / denom;
+            let accepts = if veto_short {
+                false
+            } else {
+                let p_val_lose = (1.0 + ge_lose_s as f64) / denom;
+                p_val_win > a_gauge && p_val_lose <= a_gauge
+            };
+            ConformalGaugeOutcome {
+                p_value: p_val_win,
+                accepts,
+                alpha_gauge: a_gauge,
+                j_align: j_align_short,
+            }
+        };
+
+        ConformalGaugeDual { long, short }
     }
 
     /// Regla selectiva: se acepta operar si el conjunto de predicción al nivel
@@ -571,5 +761,100 @@ mod tests {
         assert!(c_dislocated.last_gamma() > c_flat.last_gamma());
         // En consecuencia, effective_alpha reduce más ante el error bajo dislocación
         assert!(c_dislocated.effective_alpha() < c_flat.effective_alpha());
+    }
+
+    #[test]
+    fn recorte_5_eval_prediction_gauge_dual_bit_a_bit() {
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_unit_f64(state: &mut u64) -> f64 {
+            (next_u64(state) >> 11) as f64 / ((1u64 << 53) as f64)
+        }
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        let especiales_p = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.01,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            1.01,
+        ];
+        let especiales_h = [f64::NAN, f64::INFINITY, -0.5, 0.0, 0.5, 1.0, 1.8];
+        let especiales_j = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.2,
+            -0.71,
+            -0.70,
+            -0.69,
+            0.0,
+            0.69,
+            0.70,
+            0.71,
+            1.2,
+        ];
+
+        let mut c = ConformalCalibrator::new();
+        for caso in 0..2500usize {
+            if caso % 50 == 0 {
+                c = ConformalCalibrator::new();
+                c.set_target_alpha(0.01 + 0.29 * next_unit_f64(&mut seed));
+                let n_init = (next_u64(&mut seed) % 210) as usize;
+                for _ in 0..n_init {
+                    let p_obs = next_unit_f64(&mut seed);
+                    let won = (next_u64(&mut seed) & 1) == 0;
+                    c.update_with_gauge(p_obs, won, next_unit_f64(&mut seed) * 2.0);
+                }
+            } else {
+                let p_obs = next_unit_f64(&mut seed);
+                let won = (next_u64(&mut seed) & 1) == 0;
+                c.update_with_gauge(p_obs, won, next_unit_f64(&mut seed) * 2.0);
+            }
+
+            let p_long = if caso < 81 {
+                especiales_p[caso % especiales_p.len()]
+            } else {
+                next_unit_f64(&mut seed)
+            };
+            let p_short = if caso < 81 {
+                especiales_p[(caso / especiales_p.len()) % especiales_p.len()]
+            } else {
+                next_unit_f64(&mut seed)
+            };
+            let hol = if caso < 120 {
+                especiales_h[caso % especiales_h.len()]
+            } else {
+                next_unit_f64(&mut seed) * 1.5 - 0.1
+            };
+            let curr = if caso < 120 {
+                especiales_j[caso % especiales_j.len()]
+            } else {
+                next_unit_f64(&mut seed) * 2.4 - 1.2
+            };
+
+            let antiguo_long = c.eval_prediction_gauge(p_long, hol, curr, true);
+            let antiguo_short = c.eval_prediction_gauge(p_short, hol, curr, false);
+            let dual = c.eval_prediction_gauge_dual(p_long, p_short, hol, curr);
+
+            assert_eq!(dual.long.p_value.to_bits(), antiguo_long.0.to_bits());
+            assert_eq!(dual.long.accepts, antiguo_long.1);
+            assert_eq!(dual.long.alpha_gauge.to_bits(), antiguo_long.2.to_bits());
+            assert_eq!(dual.long.j_align.to_bits(), antiguo_long.3.to_bits());
+
+            assert_eq!(dual.short.p_value.to_bits(), antiguo_short.0.to_bits());
+            assert_eq!(dual.short.accepts, antiguo_short.1);
+            assert_eq!(dual.short.alpha_gauge.to_bits(), antiguo_short.2.to_bits());
+            assert_eq!(dual.short.j_align.to_bits(), antiguo_short.3.to_bits());
+        }
     }
 }

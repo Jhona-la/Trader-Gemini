@@ -1187,6 +1187,7 @@ pub struct GodEngineCore {
     pub maker_engines: Vec<MakerEngine>,
     pub feature_engines: Vec<StatefulEngine>,
     pub helmholtz_engines: Vec<dark_alpha_engine::helmholtz_hodge::HelmholtzHodgeEngine>,
+    pub hidden_liq_engines: Vec<dark_alpha_engine::hidden_liquidity::HiddenLiquidityEngine>,
     /// CL-88 (atr-2): tick propio por moneda, para núcleos cuyos slots no son
     /// los símbolos del universo vivo (el examen del demonio). Si está, manda
     /// sobre `tick_size_de` como piso de resolución del ATR.
@@ -1666,6 +1667,9 @@ impl GodEngineCore {
             maker_engines,
             feature_engines,
             helmholtz_engines,
+            hidden_liq_engines: (0..n_coins)
+                .map(|_| dark_alpha_engine::hidden_liquidity::HiddenLiquidityEngine::default())
+                .collect(),
             tick_propio: vec![None; n_coins],
             piso_cache: vec![(0, 0.0); n_coins],
             base_z: (0..n_coins).map(|_| base_z::BaseZ::new()).collect(),
@@ -2444,6 +2448,27 @@ impl GodEngineCore {
         current_price: f64,
         omni_features: &[f64; 54],
     ) -> [f64; 54] {
+        let stateful_feats = self.feature_engines[coin_id].get_universal_features();
+        self.build_54d_tensor_con_universales(
+            coin_id,
+            &stateful_feats,
+            bid_qty,
+            ask_qty,
+            current_price,
+            omni_features,
+        )
+    }
+
+    #[inline(always)]
+    fn build_54d_tensor_con_universales(
+        &self,
+        coin_id: usize,
+        stateful_feats: &[f32; 34],
+        bid_qty: f64,
+        ask_qty: f64,
+        current_price: f64,
+        omni_features: &[f64; 54],
+    ) -> [f64; 54] {
         // C-02 (DEC-14) — MAPA DE FEATURES VIVAS vs MUERTAS del bloque
         // omni[34..54] y CONTRATO DE SERVIDO: toda feature SIN PRODUCTOR
         // en vivo se sirve como 0.0 (centinela "sin dato"), NUNCA como un
@@ -2458,7 +2483,6 @@ impl GodEngineCore {
         // `> 0.0` los dejaba pasar por la rama "con datos" — por eso las
         // muertas se zeran aquí incondicionalmente. Para re-activar un
         // canal: cablear su productor y restaurar la lectura del slot.
-        let stateful_feats = self.feature_engines[coin_id].get_universal_features();
         let mut combined = [0.0; 54];
         for j in 0..34 {
             combined[j] = stateful_feats[j] as f64;
@@ -2555,6 +2579,55 @@ impl GodEngineCore {
         };
 
         combined
+    }
+
+    #[inline(always)]
+    fn construir_buffer_forest_48d(
+        swing_feats: &[f32; 34],
+        spectral_feats: &[f32; 10],
+        omni_features: &[f64; 54],
+    ) -> [f32; crate::ml_inference::NanoForest::ML_VECTOR_DIM] {
+        const DIM: usize = crate::ml_inference::NanoForest::ML_VECTOR_DIM;
+        let mut buf = [0f32; DIM];
+        buf[..34].copy_from_slice(swing_feats);
+        buf[34..44].copy_from_slice(spectral_feats);
+        buf[44..].copy_from_slice(&crate::ml_inference::macro_ml_features(omni_features));
+        for v in buf.iter_mut() {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        buf
+    }
+
+    #[inline(always)]
+    fn proyectar_espectro_temporal(
+        spec: &quantum_arena::temporal_spectrum::TemporalSpectrum,
+    ) -> Option<(f64, f64, f64)> {
+        let w = spec.pesos_espectrales_ref();
+        let mut sum_raw = 0.0;
+        let mut sum_w = 0.0;
+        let mut sum_w2 = 0.0;
+        let mut proj = 0.0;
+        for (&wi, escala) in w.iter().zip(spec.scales.iter()) {
+            sum_raw += escala.fusion_weight();
+            sum_w += wi;
+            sum_w2 += wi * wi;
+            proj += wi * escala.signal;
+        }
+        if sum_w.is_finite() && sum_w > 0.0 && sum_w2.is_finite() && sum_w2 > 0.0 {
+            let senal = (proj / sum_w).clamp(-1.0, 1.0);
+            let pr = (sum_w * sum_w) / (32.0 * sum_w2);
+            let concentracion = (1.0 - pr).clamp(0.0, 1.0);
+            let masa = if sum_raw.is_finite() && sum_raw > 0.0 {
+                (sum_w / sum_raw).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((senal, concentracion, masa))
+        } else {
+            None
+        }
     }
 
     /// Actualiza los modelos y genomas cargados en caliente si hubieron reentrenamientos asíncronos o evolución genética.
@@ -6549,9 +6622,9 @@ impl GodEngineCore {
             // (evaluado con intensidad predecible λ(t−)/μ̂, en exacta paridad matemática con ratio_hawkes_fresco
             // del consenso espectral, eliminando el artefacto +α/μ̂ post-salto).
             let hawkes_ev_s = event_time_ms as f64 / 1000.0;
-            let (hawkes_ratio_real, hawkes_eta_real) = match self.hawkes_by_coin.get(coin_id) {
-                Some(hk) => (hk.intensity_ratio(hawkes_ev_s), hk.branching_ratio()),
-                None => (1.0, 0.0),
+            let hawkes_ratio_real = match self.hawkes_by_coin.get(coin_id) {
+                Some(hk) => hk.intensity_ratio(hawkes_ev_s),
+                None => 1.0,
             };
             let set_reg = |key: &str, val: f64| {
                 self.arena.registry.set(key, val);
@@ -6595,23 +6668,16 @@ impl GodEngineCore {
                 "weak_alpha_signal",
                 (ofi_value * 0.5 + obi_val * 0.5).clamp(-1.0, 1.0),
             );
-            set_reg("shannon_entropy", shannon_ent);
             set_reg("tsallis_q_entropy", tsallis_ent);
             set_reg("hurst_exponent", hurst_val);
-            set_reg("global_hurst", hurst_val);
             let hurst_se = self.feature_engines[coin_id].hurst.std_error();
             set_reg("hurst_std_error", hurst_se);
             set_reg("atr_pct", atr_pct);
-            set_reg("relative_atr_pct", atr_pct);
-            set_reg("vpin", vpin_val);
-            set_reg("vpin_toxicity", vpin_val);
             set_reg("cvpin", vpin_val);
-            set_reg("order_flow_vpin", vpin_val);
             // CERT-M2-C02: λ/μ VERDADERO del proceso excitado por trades
             // (antes: proxy 1+|a_t|/ATR — aceleración, no intensidad).
             // Clamp [0.1, 10] sólo acota telemetría: ≈1 calma, >3 cascada.
             set_reg("hawkes_intensity", hawkes_ratio_real.clamp(0.1, 10.0));
-            set_reg("hawkes_branching", hawkes_eta_real);
             // #535 (3ª iteración): el GEN de excitación al registro. El
             // renombre U-ERR-1 eliminó `should_trigger_micro_scalp` (0
             // llamadores) y con él el único lector de
@@ -6655,7 +6721,7 @@ impl GodEngineCore {
             // En eventos de solo profundidad (depth sin trade), NO pisar a 0 la presión detectada por el último trade.
             let tick_trade_vol = self.feature_engines[coin_id].ultima_cantidad_trade;
             if tick_trade_vol > 0.0 {
-                let hidden_liq_engine = dark_alpha_engine::hidden_liquidity::HiddenLiquidityEngine::default();
+                let hidden_liq_engine = &self.hidden_liq_engines[coin_id];
                 let abs_state = hidden_liq_engine.compute_absorption(
                     tick_trade_vol,
                     bid_qty,
@@ -6696,39 +6762,12 @@ impl GodEngineCore {
             //     1 = un modo domina (señal limpia), 0 = masa difusa (ruido);
             //   · masa resuelta = fracción del peso bruto que sobrevivió a
             //     observación+resolución: cuánto espectro puede opinar.
+            if let Some((senal, concentracion, masa)) =
+                Self::proyectar_espectro_temporal(&self.temporal_spectrum[coin_id])
             {
-                let sum_raw = self.temporal_spectrum[coin_id]
-                    .scales
-                    .iter()
-                    .map(|s| s.fusion_weight())
-                    .sum::<f64>();
-                let w = self.temporal_spectrum[coin_id].pesos_espectrales();
-                let mut sum_w = 0.0;
-                let mut sum_w2 = 0.0;
-                let mut proj = 0.0;
-                for (i, escala) in self.temporal_spectrum[coin_id]
-                    .scales
-                    .iter()
-                    .enumerate()
-                {
-                    sum_w += w[i];
-                    sum_w2 += w[i] * w[i];
-                    proj += w[i] * escala.signal;
-                }
-                if sum_w.is_finite() && sum_w > 0.0 && sum_w2.is_finite() && sum_w2 > 0.0 {
-                    set_reg(
-                        "espectral_senal_proyectada",
-                        (proj / sum_w).clamp(-1.0, 1.0),
-                    );
-                    let pr = (sum_w * sum_w) / (32.0 * sum_w2);
-                    set_reg("espectral_concentracion", (1.0 - pr).clamp(0.0, 1.0));
-                    let masa = if sum_raw.is_finite() && sum_raw > 0.0 {
-                        (sum_w / sum_raw).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    set_reg("espectral_masa_resuelta", masa);
-                }
+                set_reg("espectral_senal_proyectada", senal);
+                set_reg("espectral_concentracion", concentracion);
+                set_reg("espectral_masa_resuelta", masa);
             }
             set_reg(
                 "microstructure_noise_variance",
@@ -6756,11 +6795,6 @@ impl GodEngineCore {
             let hurst_exponent = features[1] as f64;
             let swing_feats = self.feature_engines[coin_id].get_universal_features();
 
-            // F4.7 — ENSAMBLE REAL: ambos modelos opinan; la probabilidad es
-            // el promedio ponderado con pesos que evolucionan por Brier real.
-            // (Antes: if-else — el NN solo opinaba si el forest NO existía.)
-            let combined_tensor =
-                self.build_54d_tensor(coin_id, bid_qty, ask_qty, mid_price, omni_features);
             // D-406 & D-407: Soporte para modelo por activo ({sym}_SCALP).
             // B3.18b — SIN FALLBACK a BTC: los símbolos sin modelo validado
             // NO heredan la opinión de otro símbolo (transferencia
@@ -6794,23 +6828,22 @@ impl GodEngineCore {
             // al registry como `vol_forecast_pct`: los consumidores de
             // sizing/cooldowns/telemetría leen esa clave; 0.0 = sin modelo
             // (el gate del trainer ya bloqueó los símbolos sin edge).
+            let vol_model = crate::ml_inference::NanoForest::get_global_suffixed(sym, "_VOL");
+            let shared_forest_input = if vol_model.is_some() || active_forest.is_some() {
+                Some(Self::construir_buffer_forest_48d(
+                    &swing_feats,
+                    &self.feature_engines[coin_id].get_spectral_ml_features(),
+                    omni_features,
+                ))
+            } else {
+                None
+            };
             {
-                let (vol_forecast, vol_base) = crate::ml_inference::NanoForest::get_global_suffixed(&sym, "_VOL")
-                    .map(|m| {
-                        const VD: usize = crate::ml_inference::NanoForest::ML_VECTOR_DIM;
-                        let mut vin = [0f32; VD];
-                        vin[..34].copy_from_slice(&swing_feats);
-                        vin[34..44].copy_from_slice(
-                            &self.feature_engines[coin_id].get_spectral_ml_features(),
-                        );
-                        vin[44..]
-                            .copy_from_slice(&crate::ml_inference::macro_ml_features(omni_features));
-                        for v in vin.iter_mut() {
-                            if !v.is_finite() {
-                                *v = 0.0;
-                            }
-                        }
-                        let (raw, _) = m.predict_raw(&vin);
+                let (vol_forecast, vol_base) = vol_model
+                    .as_ref()
+                    .zip(shared_forest_input.as_ref())
+                    .map(|(m, vin)| {
+                        let (raw, _) = m.predict_raw(vin);
                         // P-1b: la BASE del modelo de regresión es su init
                         // (media del mes de entrenamiento) — el freno de
                         // sizing compara pronóstico contra base en unidades
@@ -6822,7 +6855,11 @@ impl GodEngineCore {
                             } else {
                                 0.0
                             },
-                            if base.is_finite() && base > 0.0 { base } else { 0.0 },
+                            if base.is_finite() && base > 0.0 {
+                                base
+                            } else {
+                                0.0
+                            },
                         )
                     })
                     .unwrap_or((0.0, 0.0));
@@ -6831,6 +6868,24 @@ impl GodEngineCore {
                 // F1-112: Se retira el cálculo y publicación de oi_delta_forecast_pct en el camino
                 // caliente. Búsqueda infructuosa por evento ({SYM}_OI) sin ningún consumidor en Rust.
             }
+            let combined_tensor_opt = if matches!(
+                self.swing_nn.as_ref(),
+                Some(nn)
+                    if sym == "BTCUSDT"
+                        && nn.layer1.in_features != 34
+                        && nn.layer1.in_features != 12
+            ) {
+                Some(self.build_54d_tensor_con_universales(
+                    coin_id,
+                    &swing_feats,
+                    bid_qty,
+                    ask_qty,
+                    mid_price,
+                    omni_features,
+                ))
+            } else {
+                None
+            };
             let coin_ensemble = if coin_id < self.ensembles.len() {
                 &mut self.ensembles[coin_id]
             } else {
@@ -6848,25 +6903,15 @@ impl GodEngineCore {
                 // MISMO contrato del trainer (macro_ml_features). El vector
                 // vivo es superconjunto: modelos viejos (splits <44)
                 // siguen válidos; los nuevos pueden partir por régimen macro.
-                const FOREST_INPUT_DIM: usize = crate::ml_inference::NanoForest::ML_VECTOR_DIM;
-                let mut forest_input = [0f32; FOREST_INPUT_DIM];
-                forest_input[..34].copy_from_slice(&swing_feats);
-                forest_input[34..44]
-                    .copy_from_slice(&self.feature_engines[coin_id].get_spectral_ml_features());
-                forest_input[44..].copy_from_slice(&crate::ml_inference::macro_ml_features(
-                    omni_features,
-                ));
                 // Saneo: un feature NaN (p.ej. omni sin feed macro para ese
                 // símbolo) mataba predict() completo → ml congelado en 0.5.
                 // NaN = "sin dato" ⇒ neutro 0.0, el resto del vector sigue
                 // opinando. El trainer descarta esas muestras; aquí el
                 // neutro preserva el flujo de análisis en vivo.
-                for v in forest_input.iter_mut() {
-                    if !v.is_finite() {
-                        *v = 0.0;
-                    }
-                }
-                if let Some(p) = f.predict(&forest_input) {
+                if let Some(p) = shared_forest_input
+                    .as_ref()
+                    .and_then(|forest_input| f.predict(forest_input))
+                {
                     diag_forest_p = Some(p as f64);
                     coin_ensemble.submit(crate::ensemble::ModelId::MotorForest, p as f64);
                 } else if self.trazas_diagnosticas && self.avisos.modelo_degenerado(coin_id).is_some() {
@@ -6925,7 +6970,9 @@ impl GodEngineCore {
                         }
                         nn.predict_for_coin(coin_id, &micro_f64)
                     } else {
-                        nn.predict_for_coin(coin_id, &combined_tensor)
+                        combined_tensor_opt
+                            .as_ref()
+                            .and_then(|tensor| nn.predict_for_coin(coin_id, tensor))
                     }
                 } else {
                     None
@@ -6998,17 +7045,25 @@ impl GodEngineCore {
             let ym_currents = self.yang_mills_engine.current_currents();
             let ym_coin_curr = if coin_id < ym_currents.len() { ym_currents[coin_id] } else { 0.0 };
 
-            let (conformal_p, accept_long, a_gauge_long, j_align_long) =
-                calibrator.eval_prediction_gauge(p_win_long, ym_metrics.holonomy_density, ym_coin_curr, true);
-            let (conformal_p_short, accept_short, a_gauge_short, j_align_short) =
-                calibrator.eval_prediction_gauge(p_win_short, ym_metrics.holonomy_density, ym_coin_curr, false);
+            let gauge_dual = calibrator.eval_prediction_gauge_dual(
+                p_win_long,
+                p_win_short,
+                ym_metrics.holonomy_density,
+                ym_coin_curr,
+            );
+            let conformal_p = gauge_dual.long.p_value;
+            let accept_long = gauge_dual.long.accepts;
+            let a_gauge_long = gauge_dual.long.alpha_gauge;
+            let j_align_long = gauge_dual.long.j_align;
+            let conformal_p_short = gauge_dual.short.p_value;
+            let accept_short = gauge_dual.short.accepts;
+            let j_align_short = gauge_dual.short.j_align;
 
             set_reg("conformal_p_value", conformal_p);
             set_reg("conformal_p_value_short", conformal_p_short);
             set_reg("conformal_alpha", conf_alpha);
             set_reg("conformal_alpha_eff", calibrator.effective_alpha());
             set_reg("conformal_alpha_gauge", a_gauge_long);
-            set_reg("conformal_alpha_gauge_short", a_gauge_short);
             set_reg("conformal_gamma_aci", calibrator.last_gamma());
             set_reg("conformal_ym_alignment_long", j_align_long);
             set_reg("conformal_ym_alignment_short", j_align_short);
@@ -13560,5 +13615,667 @@ mod f28_multi_e2e_tests {
         assert_eq!(core.diag_opened, 2);
         assert!(prior.is_open());
         assert!(core.arena.used_margin.load(Ordering::Relaxed) > 10.0);
+    }
+}
+
+#[cfg(test)]
+mod ml1_recortes_bit_a_bit_tests {
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_unit_f64(state: &mut u64) -> f64 {
+        (next_u64(state) >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    fn compute_absorption_antiguo(
+        trade_volume: f64,
+        bid_depth: f64,
+        ask_depth: f64,
+        delta_price: f64,
+        safe_atr: f64,
+    ) -> dark_alpha_engine::hidden_liquidity::BlockAbsorptionState {
+        let engine = dark_alpha_engine::hidden_liquidity::HiddenLiquidityEngine::default();
+        engine.compute_absorption(trade_volume, bid_depth, ask_depth, delta_price, safe_atr)
+    }
+
+    fn construir_buffer_forest_48d_antiguo(
+        swing_feats: &[f32; 34],
+        fe: &StatefulEngine,
+        omni_features: &[f64; 54],
+    ) -> ([f32; 48], [f32; 48]) {
+        const VD: usize = crate::ml_inference::NanoForest::ML_VECTOR_DIM;
+        let mut vin = [0f32; VD];
+        vin[..34].copy_from_slice(swing_feats);
+        vin[34..44].copy_from_slice(&fe.get_spectral_ml_features());
+        vin[44..].copy_from_slice(&crate::ml_inference::macro_ml_features(omni_features));
+        for v in vin.iter_mut() {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+
+        let mut forest_input = [0f32; VD];
+        forest_input[..34].copy_from_slice(swing_feats);
+        forest_input[34..44].copy_from_slice(&fe.get_spectral_ml_features());
+        forest_input[44..].copy_from_slice(&crate::ml_inference::macro_ml_features(omni_features));
+        for v in forest_input.iter_mut() {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
+        (vin, forest_input)
+    }
+
+    fn proyectar_espectro_temporal_antiguo(
+        spec: &quantum_arena::temporal_spectrum::TemporalSpectrum,
+    ) -> Option<(f64, f64, f64)> {
+        let sum_raw = spec.scales.iter().map(|s| s.fusion_weight()).sum::<f64>();
+        let w = spec.pesos_espectrales();
+        let mut sum_w = 0.0;
+        let mut sum_w2 = 0.0;
+        let mut proj = 0.0;
+        for (i, escala) in spec.scales.iter().enumerate() {
+            sum_w += w[i];
+            sum_w2 += w[i] * w[i];
+            proj += w[i] * escala.signal;
+        }
+        if sum_w.is_finite() && sum_w > 0.0 && sum_w2.is_finite() && sum_w2 > 0.0 {
+            let senal = (proj / sum_w).clamp(-1.0, 1.0);
+            let pr = (sum_w * sum_w) / (32.0 * sum_w2);
+            let concentracion = (1.0 - pr).clamp(0.0, 1.0);
+            let masa = if sum_raw.is_finite() && sum_raw > 0.0 {
+                (sum_w / sum_raw).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((senal, concentracion, masa))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn build_54d_tensor_antiguo(
+        core: &GodEngineCore,
+        coin_id: usize,
+        bid_qty: f64,
+        ask_qty: f64,
+        current_price: f64,
+        omni_features: &[f64; 54],
+    ) -> [f64; 54] {
+        // C-02 (DEC-14) — MAPA DE FEATURES VIVAS vs MUERTAS del bloque
+        // omni[34..54] y CONTRATO DE SERVIDO: toda feature SIN PRODUCTOR
+        // en vivo se sirve como 0.0 (centinela "sin dato"), NUNCA como un
+        // literal plausible (1.05, 1.00…). El NN fue entrenado con cierto
+        // rango de valores: un literal que parece dato real contamina la
+        // inferencia de forma silenciosa; el cero al menos señala ausencia.
+        // Productores vivos confirmados: omni[11] funding (premiumIndex
+        // poller) · omni[14] fear&greed (alternative.me) · omni[21-24]
+        // VIX/SP500/DXY/NASDAQ (Yahoo B3.23) · omni[26] gold (PAXG
+        // Binance). OJO: los defaults del constructor del multiplexer
+        // (us10y=4.2, oil=80, fed=5.5…) son NO-cero, así que el guard
+        // `> 0.0` los dejaba pasar por la rama "con datos" — por eso las
+        // muertas se zeran aquí incondicionalmente. Para re-activar un
+        // canal: cablear su productor y restaurar la lectura del slot.
+        let stateful_feats = core.feature_engines[coin_id].get_universal_features();
+        let mut combined = [0.0; 54];
+        for j in 0..34 {
+            combined[j] = stateful_feats[j] as f64;
+        }
+        let cur_obi = if bid_qty + ask_qty > 0.0 {
+            (bid_qty - ask_qty) / (bid_qty + ask_qty)
+        } else {
+            0.0
+        };
+        // CL-68: los rasgos del modelo leen el ATR legado congelado, no el de
+        // las decisiones, hasta reentrenar (regla S-8).
+        let cur_atr = core.feature_engines[coin_id].rasgo_atr_pct_ml();
+        let cur_vol = bid_qty + ask_qty;
+        let delta = core.feature_engines[coin_id].vt_rasgo_ml;
+
+        combined[34] = (delta / current_price.max(1.0)).clamp(-0.1, 0.1);
+        combined[35] = cur_atr;
+        combined[36] = (cur_vol / 1000.0).tanh();
+        combined[37] = cur_obi;
+        combined[38] = (combined[34] * 10.0).tanh();
+        combined[39] = (combined[35] * 100.0).min(5.0);
+        // [40] MUERTA (segunda slot fear_greed sin productor) — era el
+        // literal 0.50: servía "neutralidad" inventada al NN.
+        combined[40] = 0.0;
+        // F1-038 (Ola Ω201): Erradicadas constantes plausibles de fallback (1.04, 1.02, 1.00, 0.75, 1.0);
+        // se sirve 0.0 estricto (ausencia de dato) cumpliendo C-02 en lugar de inventar neutralidad macro.
+        combined[41] = if omni_features.len() > 21 && omni_features[21] > 0.0 {
+            (omni_features[21] / 100.0).clamp(0.5, 2.0)
+        } else {
+            0.0
+        };
+        combined[42] = if omni_features.len() > 22 && omni_features[22] > 0.0 {
+            (omni_features[22] / 5000.0).clamp(0.5, 2.0)
+        } else {
+            0.0
+        };
+        combined[43] = if omni_features.len() > 23 && omni_features[23] > 0.0 {
+            (omni_features[23] / 18000.0).clamp(0.5, 2.0)
+        } else {
+            0.0
+        };
+        combined[44] = if omni_features.len() > 24 && omni_features[24] > 0.0 {
+            (omni_features[24] / 20.0).clamp(0.1, 5.0)
+        } else {
+            0.0
+        };
+        // [45] MUERTA (us10Y): omni[25] no tiene productor — el slot carga
+        // el literal 4.2 del constructor y el guard `> 0.0` lo servía como
+        // dato real (1.05 plausible). Cero incondicional.
+        combined[45] = 0.0;
+        // [46] gold: VIVA vía PAXG Binance (omni[26]). El fallback pasa a
+        // 0.0: si PAXG aún no entregó, "sin dato" — no el 1.0 de antes.
+        combined[46] = if omni_features.len() > 26 && omni_features[26] > 0.0 {
+            (omni_features[26] / 2500.0).clamp(0.5, 2.0)
+        } else {
+            0.0
+        };
+        // [47] MUERTA (oil WTI): omni[27] sin productor — literal 80.0 del
+        // constructor servido como 1.00 plausible. Cero incondicional.
+        combined[47] = 0.0;
+        combined[48] = if omni_features.len() > 11 {
+            (omni_features[11] * 1000.0).clamp(-5.0, 5.0)
+        } else {
+            0.0
+        };
+        // [49] MUERTA (fed_rate): omni[29] sin productor — literal 5.5 del
+        // constructor servido como ~1.05 plausible. Cero incondicional.
+        combined[49] = 0.0;
+        combined[50] = if omni_features.len() > 14 && omni_features[14] > 0.0 {
+            (omni_features[14] / 50.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        // [51]/[52]/[53] MUERTAS (CVD spot/futuros y basis premium: sin
+        // productor). Los slots por defecto valen 0.0 en el multiplexer y
+        // tanh(0)=0 / clamp(0)=0, así que HOY ya sirven exactamente 0.0 —
+        // se conserva la lectura para que un productor futuro cablee solo,
+        // pero cualquier default no-cero del multiplexer contaminaría el
+        // tensor de nuevo (ver nota C-02 arriba).
+        combined[51] = if omni_features.len() > 30 {
+            (omni_features[30] / 100.0).tanh()
+        } else {
+            0.0
+        };
+        combined[52] = if omni_features.len() > 31 {
+            (omni_features[31] / 100.0).tanh()
+        } else {
+            0.0
+        };
+        combined[53] = if omni_features.len() > 33 {
+            (omni_features[33] * 100.0).clamp(-5.0, 5.0)
+        } else {
+            0.0
+        };
+
+        combined
+    }
+
+    #[test]
+    fn recorte_1_hidden_liquidity_instancia_bit_a_bit() {
+        let mut seed = 0x1111_2222_3333_4444u64;
+        let persisted = dark_alpha_engine::hidden_liquidity::HiddenLiquidityEngine::default();
+        let especiales = [
+            0.0,
+            -0.0,
+            1e-9,
+            0.01,
+            1.5,
+            500.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+
+        for caso in 0..2500usize {
+            let (vol, bid_d, ask_d, dp, atr) = if caso < 120 {
+                (
+                    especiales[caso % especiales.len()],
+                    especiales[(caso / 3) % especiales.len()],
+                    especiales[(caso / 5) % especiales.len()],
+                    if caso % 2 == 0 {
+                        especiales[caso % especiales.len()]
+                    } else {
+                        -especiales[caso % especiales.len()]
+                    },
+                    especiales[(caso / 7) % especiales.len()],
+                )
+            } else {
+                (
+                    next_unit_f64(&mut seed) * 200.0,
+                    next_unit_f64(&mut seed) * 100.0,
+                    next_unit_f64(&mut seed) * 100.0,
+                    (next_unit_f64(&mut seed) - 0.5) * 10.0,
+                    next_unit_f64(&mut seed) * 2.0,
+                )
+            };
+
+            let antiguo = compute_absorption_antiguo(vol, bid_d, ask_d, dp, atr);
+            let nuevo = persisted.compute_absorption(vol, bid_d, ask_d, dp, atr);
+
+            assert_eq!(
+                nuevo.ask_absorption_ratio.to_bits(),
+                antiguo.ask_absorption_ratio.to_bits()
+            );
+            assert_eq!(
+                nuevo.bid_absorption_ratio.to_bits(),
+                antiguo.bid_absorption_ratio.to_bits()
+            );
+            assert_eq!(
+                nuevo.net_iceberg_pressure.to_bits(),
+                antiguo.net_iceberg_pressure.to_bits()
+            );
+            assert_eq!(nuevo.is_iceberg_active, antiguo.is_iceberg_active);
+            assert_eq!(
+                nuevo.conformal_band_scale.to_bits(),
+                antiguo.conformal_band_scale.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn recorte_2_buffer_forest_48d_bit_a_bit() {
+        let mut seed = 0x5555_6666_7777_8888u64;
+        let forest_data = crate::ml_inference::NanoForestData {
+            children_left: vec![1, -1, -1],
+            children_right: vec![2, -1, -1],
+            feature: vec![34, -1, -1],
+            threshold: vec![0.0, 0.0, 0.0],
+            value: vec![0.0, -0.4, 0.7],
+            tree_offsets: vec![0, 3],
+            init_score: 0.1,
+        };
+        let forest = crate::ml_inference::NanoForest::from_data(forest_data).unwrap();
+        let mut fe = StatefulEngine::new();
+        let especiales_f32 = [
+            0.0f32,
+            -0.0,
+            1e-38,
+            -1.5,
+            2.75,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let especiales_f64 = [
+            0.0f64,
+            -0.0,
+            -5.0,
+            20.0,
+            5000.0,
+            100.0,
+            18000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+
+        for caso in 0..2500usize {
+            let price = 100.0 + next_unit_f64(&mut seed) * 20.0;
+            let ts = 1_700_000_000_000u64 + caso as u64 * 250;
+            fe.process_tick(price, next_unit_f64(&mut seed) * 10.0, ts);
+            let bid_q = 1.0 + next_unit_f64(&mut seed) * 10.0;
+            let ask_q = 1.0 + next_unit_f64(&mut seed) * 10.0;
+            let obi = fe.update_ofi(price, price + 0.05, bid_q, ask_q);
+            fe.update_macro_features(obi, 0.0, ts);
+
+            let mut swing = fe.get_universal_features();
+            if caso < 80 {
+                swing[caso % 34] = especiales_f32[caso % especiales_f32.len()];
+            }
+            let mut omni = [0.0f64; 54];
+            for slot in [21usize, 22, 23, 24] {
+                omni[slot] = if caso < 80 {
+                    especiales_f64[(caso + slot) % especiales_f64.len()]
+                } else {
+                    (next_unit_f64(&mut seed) - 0.1) * 20000.0
+                };
+            }
+
+            let (vin_ant, mot_ant) = construir_buffer_forest_48d_antiguo(&swing, &fe, &omni);
+            let spectral = fe.get_spectral_ml_features();
+            let shared = GodEngineCore::construir_buffer_forest_48d(&swing, &spectral, &omni);
+
+            for ((s, v), m) in shared.iter().zip(vin_ant.iter()).zip(mot_ant.iter()) {
+                assert_eq!(s.to_bits(), v.to_bits());
+                assert_eq!(s.to_bits(), m.to_bits());
+            }
+            let raw_ant = forest.predict_raw(&vin_ant);
+            let raw_new = forest.predict_raw(&shared);
+            assert_eq!(raw_new.0.to_bits(), raw_ant.0.to_bits());
+            assert_eq!(raw_new.1.to_bits(), raw_ant.1.to_bits());
+
+            let pred_ant = forest.predict(&mot_ant).map(f32::to_bits);
+            let pred_new = forest.predict(&shared).map(f32::to_bits);
+            assert_eq!(pred_new, pred_ant);
+        }
+    }
+
+    #[test]
+    fn recorte_3_proyeccion_espectral_bit_a_bit() {
+        let mut seed = 0x9999_AAAA_BBBB_CCCCu64;
+        let mut spec = quantum_arena::temporal_spectrum::TemporalSpectrum::new();
+        let especiales = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.25,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+
+        for caso in 0..2500usize {
+            let price = 100.0 + ((caso % 97) as f64) * 0.15 + next_unit_f64(&mut seed);
+            spec.update(price, 1_700_000_000_000u64 + caso as u64 * 500);
+            if caso % 17 == 0 {
+                for (k, scale) in spec.scales.iter_mut().enumerate() {
+                    scale.signal = especiales[(caso + k) % especiales.len()];
+                    scale.persistence = especiales[(caso + k * 3) % especiales.len()];
+                    scale.epigenetic_gain = especiales[(caso + k * 5) % especiales.len()];
+                }
+            }
+
+            let antiguo = proyectar_espectro_temporal_antiguo(&spec);
+            let nuevo = GodEngineCore::proyectar_espectro_temporal(&spec);
+
+            match (nuevo, antiguo) {
+                (Some((s1, c1, m1)), Some((s0, c0, m0))) => {
+                    assert_eq!(s1.to_bits(), s0.to_bits());
+                    assert_eq!(c1.to_bits(), c0.to_bits());
+                    assert_eq!(m1.to_bits(), m0.to_bits());
+                }
+                (None, None) => {}
+                _ => panic!("divergencia Option en caso {caso}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recorte_4_build_54d_tensor_perezoso_bit_a_bit() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        let mut seed = 0xDEAD_BEEF_CAFE_1234u64;
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        let mut core = GodEngineCore::new_with_outcome_context(
+            arena,
+            outcome_context::OutcomeContext::IsolatedSimulation,
+        );
+        core.trazas_diagnosticas = false;
+
+        let especiales = [
+            0.0,
+            -0.0,
+            1e-6,
+            100.0,
+            5000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+
+        for caso in 0..2500usize {
+            let price = 100.0 + next_unit_f64(&mut seed) * 50.0;
+            let ts = 1_700_000_000_000u64 + caso as u64 * 300;
+            let bid_q = if caso < 60 {
+                especiales[caso % especiales.len()]
+            } else {
+                next_unit_f64(&mut seed) * 500.0
+            };
+            let ask_q = if caso < 60 {
+                especiales[(caso + 3) % especiales.len()]
+            } else {
+                next_unit_f64(&mut seed) * 500.0
+            };
+
+            let fe = &mut core.feature_engines[0];
+            fe.process_tick(price, next_unit_f64(&mut seed) * 5.0, ts);
+            let obi = fe.update_ofi(price, price + 0.02, bid_q.max(0.0), ask_q.max(0.0));
+            fe.update_macro_features(obi, 0.0, ts);
+
+            let mut omni = [0.0f64; 54];
+            for slot in [11usize, 14, 21, 22, 23, 24, 26, 30, 31, 33] {
+                omni[slot] = if caso < 80 {
+                    especiales[(caso + slot) % especiales.len()]
+                } else {
+                    (next_unit_f64(&mut seed) - 0.2) * 10000.0
+                };
+            }
+
+            let antiguo = build_54d_tensor_antiguo(&core, 0, bid_q, ask_q, price, &omni);
+            let swing_feats = core.feature_engines[0].get_universal_features();
+            let nuevo =
+                core.build_54d_tensor_con_universales(0, &swing_feats, bid_q, ask_q, price, &omni);
+            for (a, b) in nuevo.iter().zip(antiguo.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        crate::ml_inference::GLOBAL_FORESTS
+            .store(std::sync::Arc::new(std::collections::HashMap::new()));
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into(), "ETHUSDT".into()]);
+        quantum_arena::feed_health::clear();
+
+        let omni_cero = [0.0f64; 54];
+        for in_dim in [54usize, 34usize, 12usize] {
+            let arena_l = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+            let mut core_l = GodEngineCore::new_with_outcome_context(
+                arena_l,
+                outcome_context::OutcomeContext::IsolatedSimulation,
+            );
+            core_l.trazas_diagnosticas = false;
+            let mut nn_btc = dark_alpha_engine::DarkAlphaEngine::new(in_dim, 8, 4);
+            nn_btc.init_buffers();
+            core_l.swing_nn = Some(nn_btc.clone());
+
+            core_l.process_event(
+                0,
+                true,
+                false,
+                false,
+                60_000.0,
+                1.0,
+                60_000.0,
+                60_001.0,
+                10.0,
+                10.0,
+                0.0,
+                0.0,
+                1_700_000_010_000,
+                false,
+                &omni_cero,
+                false,
+            );
+            core_l.process_event(
+                1,
+                true,
+                false,
+                false,
+                3_000.0,
+                1.0,
+                3_000.0,
+                3_001.0,
+                10.0,
+                10.0,
+                0.0,
+                0.0,
+                1_700_000_011_000,
+                false,
+                &omni_cero,
+                false,
+            );
+            let ml_eth = core_l
+                .arena
+                .registry
+                .get_for_coin_strict(1, "ml_prob")
+                .expect("ml_prob ETHUSDT");
+            assert_eq!(ml_eth.to_bits(), 0.5f64.to_bits());
+            let ml_btc = core_l
+                .arena
+                .registry
+                .get_for_coin_strict(0, "ml_prob")
+                .expect("ml_prob BTCUSDT");
+            assert!(ml_btc.is_finite() && (0.0..=1.0).contains(&ml_btc));
+            if in_dim == 54 {
+                let mut nn_ref = nn_btc;
+                let t_ref = build_54d_tensor_antiguo(&core_l, 0, 10.0, 10.0, 60_000.5, &omni_cero);
+                let p_ref = nn_ref.predict_for_coin(0, &t_ref).expect("pred ref 54d");
+                assert_eq!(ml_btc.to_bits(), p_ref.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn recorte_6_claves_muertas_ausentes_y_vivas_publicadas() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        crate::ml_inference::GLOBAL_FORESTS
+            .store(std::sync::Arc::new(std::collections::HashMap::new()));
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into(), "ETHUSDT".into()]);
+        quantum_arena::feed_health::clear();
+
+        let data = crate::ml_inference::NanoForestData {
+            children_left: vec![1, -1, -1],
+            children_right: vec![2, -1, -1],
+            feature: vec![0, -1, -1],
+            threshold: vec![0.0, 0.0, 0.0],
+            value: vec![0.0, -0.2, 0.4],
+            tree_offsets: vec![0, 3],
+            init_score: 0.0,
+        };
+        crate::ml_inference::NanoForest::store_global(
+            "BTCUSDT_MOTOR",
+            crate::ml_inference::NanoForest::from_data(data.clone()).unwrap(),
+        );
+        crate::ml_inference::NanoForest::store_global(
+            "BTCUSDT_VOL",
+            crate::ml_inference::NanoForest::from_data(data).unwrap(),
+        );
+
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        let mut core = GodEngineCore::new_with_outcome_context(
+            arena,
+            outcome_context::OutcomeContext::IsolatedSimulation,
+        );
+        core.swing_nn = None;
+        core.trazas_diagnosticas = false;
+
+        for idx in 0..5u64 {
+            let price = 60_000.0 + idx as f64 * 10.0;
+            core.process_event(
+                0,
+                true,
+                false,
+                false,
+                price,
+                2.5,
+                price,
+                price + 1.0,
+                12.0,
+                8.0,
+                0.2,
+                0.0,
+                1_700_000_000_000 + idx * 1_000,
+                false,
+                &[0.0; 54],
+                false,
+            );
+        }
+
+        core.process_event(
+            1,
+            true,
+            false,
+            false,
+            3_000.0,
+            1.5,
+            3_000.0,
+            3_001.0,
+            10.0,
+            10.0,
+            0.0,
+            0.0,
+            1_700_000_005_000,
+            false,
+            &[0.0; 54],
+            false,
+        );
+
+        let reg = &core.arena.registry;
+        assert_eq!(reg.get_for_coin_strict(1, "vol_forecast_pct"), Some(0.0));
+        for viva in [
+            "mid_price",
+            "order_book_imbalance",
+            "orderbook_imbalance",
+            "cvpin",
+            "hurst_exponent",
+            "atr_pct",
+            "hawkes_intensity",
+            "hidden_liquidity_pressure",
+            "vol_forecast_pct",
+            "ml_prob",
+            "ml_prob_motor",
+            "ml_model_base",
+            "conformal_alpha_gauge",
+            "conformal_accept_long",
+            "conformal_accept_short",
+        ] {
+            assert!(
+                reg.get_for_coin_strict(0, viva).is_some(),
+                "clave viva faltante: {viva}"
+            );
+        }
+
+        for muerta in [
+            "shannon_entropy",
+            "global_hurst",
+            "relative_atr_pct",
+            "vpin",
+            "vpin_toxicity",
+            "order_flow_vpin",
+            "hawkes_branching",
+            "conformal_alpha_gauge_short",
+        ] {
+            assert!(reg.get_value_fast(muerta).is_none(), "global {muerta}");
+            assert!(
+                reg.get_for_coin_strict(0, muerta).is_none(),
+                "coin {muerta}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", muerta).is_none(),
+                "scoped {muerta}"
+            );
+            assert!(
+                reg.get_for_coin_strict(1, muerta).is_none(),
+                "coin eth {muerta}"
+            );
+            assert!(
+                reg.get_scoped_strict("ETHUSDT", muerta).is_none(),
+                "scoped eth {muerta}"
+            );
+        }
     }
 }
