@@ -38,6 +38,7 @@
 
 pub const TOPOLOGICAL_WINDOW_CAP: usize = 16;
 pub const NUM_FILTRATION_SCALES: usize = 4;
+const MAX_TOPOLOGICAL_PAIRS: usize = TOPOLOGICAL_WINDOW_CAP * (TOPOLOGICAL_WINDOW_CAP - 1) / 2;
 
 /// Punto microestructural tridimensional normalizado en el espacio de fases continuo:
 /// $[r_t, \text{OFI}_t, \sigma_t]$ donde:
@@ -199,7 +200,8 @@ impl TopologicalPersistenceEngine {
         // 2. Calcular matriz triangular de distancias al cuadrado en el stack
         // Máximo 16*15 / 2 = 120 pares
         let num_pairs = n * (n - 1) / 2;
-        let mut dist_sq = [0.0f64; 120];
+        let mut dist_sq = [0.0f64; MAX_TOPOLOGICAL_PAIRS];
+        let mut edge_id = [[0u8; TOPOLOGICAL_WINDOW_CAP]; TOPOLOGICAL_WINDOW_CAP];
         let mut pair_idx = 0;
         let mut sum_dist_sq = 0.0;
         let mut min_d_sq = f64::MAX;
@@ -209,6 +211,7 @@ impl TopologicalPersistenceEngine {
             for j in (i + 1)..n {
                 let d2 = pts[i].distance_sq(&pts[j]);
                 dist_sq[pair_idx] = d2;
+                edge_id[i][j] = pair_idx as u8;
                 sum_dist_sq += d2;
                 if d2 < min_d_sq {
                     min_d_sq = d2;
@@ -241,21 +244,21 @@ impl TopologicalPersistenceEngine {
         // 3. Filtración de Vietoris-Rips sobre cada escala calculando homología simplicial H_1 = Z_1 / B_1 exacta en F_2
         for (k, &eps_sq) in scales_sq.iter().enumerate() {
             let mut dsu = Dsu16::new(n);
-            let mut active_edges = [0u64; 2];
+            let mut adj = [0u16; TOPOLOGICAL_WINDOW_CAP];
             let mut edge_count = 0usize;
-            let mut p_idx = 0;
+            let mut p_idx = 0usize;
 
             for i in 0..n {
+                let mut mask = 0u16;
                 for j in (i + 1)..n {
                     if dist_sq[p_idx] <= eps_sq {
-                        let word = p_idx / 64;
-                        let bit = p_idx % 64;
-                        active_edges[word] |= 1u64 << bit;
+                        mask |= 1u16 << j;
                         dsu.union(i as u8, j as u8);
                         edge_count += 1;
                     }
                     p_idx += 1;
                 }
+                adj[i] = mask;
             }
 
             betti_0_arr[k] = dsu.count as f64;
@@ -268,56 +271,61 @@ impl TopologicalPersistenceEngine {
             }
 
             // Eliminación gaussiana sobre F_2 para calcular rango(boundary_2) de los 2-símplices (triángulos)
-            let mut basis = [[0u64; 2]; 120];
-            let mut has_basis = [false; 120];
+            let mut basis = [[0u64; 2]; MAX_TOPOLOGICAL_PAIRS];
+            let mut has_basis = [false; MAX_TOPOLOGICAL_PAIRS];
             let mut rank_b1 = 0usize;
 
-            'outer: for i in 0..n {
-                for j in (i + 1)..n {
-                    let e_ij = (i * (2 * n - 1 - i)) / 2 + (j - i - 1);
-                    let w_ij = e_ij / 64;
-                    let b_ij = e_ij % 64;
-                    if (active_edges[w_ij] & (1u64 << b_ij)) == 0 {
+            'outer: for (i, &adj_i) in adj.iter().take(n).enumerate() {
+                let row_i = &edge_id[i];
+                let mut nbrs = adj_i;
+                while (nbrs & nbrs.wrapping_sub(1)) != 0 {
+                    let j = nbrs.trailing_zeros() as usize;
+                    nbrs &= nbrs - 1;
+                    let mut common = adj_i & adj[j];
+                    if common == 0 {
                         continue;
                     }
 
-                    for m in (j + 1)..n {
-                        let e_jm = (j * (2 * n - 1 - j)) / 2 + (m - j - 1);
-                        let w_jm = e_jm / 64;
-                        let b_jm = e_jm % 64;
-                        if (active_edges[w_jm] & (1u64 << b_jm)) == 0 {
-                            continue;
-                        }
+                    let e_ij = row_i[j] as usize;
+                    let w_ij = (e_ij >> 6) & 1;
+                    let bit_ij = 1u64 << (e_ij & 63);
+                    let row_j = &edge_id[j];
 
-                        let e_im = (i * (2 * n - 1 - i)) / 2 + (m - i - 1);
-                        let w_im = e_im / 64;
-                        let b_im = e_im % 64;
-                        if (active_edges[w_im] & (1u64 << b_im)) == 0 {
-                            continue;
-                        }
+                    while common != 0 {
+                        let m = common.trailing_zeros() as usize;
+                        common &= common - 1;
+
+                        let e_jm = row_j[m] as usize;
+                        let e_im = row_i[m] as usize;
 
                         // Triángulo [i, j, m] activo en Vietoris-Rips: su frontera es e_ij + e_jm + e_im en F_2
                         let mut v = [0u64; 2];
-                        v[w_ij] ^= 1u64 << b_ij;
-                        v[w_jm] ^= 1u64 << b_jm;
-                        v[w_im] ^= 1u64 << b_im;
+                        v[w_ij] ^= bit_ij;
+                        v[(e_jm >> 6) & 1] ^= 1u64 << (e_jm & 63);
+                        v[(e_im >> 6) & 1] ^= 1u64 << (e_im & 63);
 
-                        for pivot in 0..num_pairs {
-                            let pw = pivot / 64;
-                            let pb = pivot % 64;
-                            if (v[pw] & (1u64 << pb)) != 0 {
-                                if has_basis[pivot] {
-                                    v[0] ^= basis[pivot][0];
-                                    v[1] ^= basis[pivot][1];
-                                } else {
-                                    basis[pivot] = v;
-                                    has_basis[pivot] = true;
-                                    rank_b1 += 1;
-                                    if rank_b1 >= z1 {
-                                        break 'outer;
-                                    }
-                                    break;
+                        loop {
+                            let pivot = if v[0] != 0 {
+                                v[0].trailing_zeros() as usize
+                            } else if v[1] != 0 {
+                                64 + v[1].trailing_zeros() as usize
+                            } else {
+                                break;
+                            };
+                            if pivot >= num_pairs || pivot >= MAX_TOPOLOGICAL_PAIRS {
+                                break;
+                            }
+                            if has_basis[pivot] {
+                                v[0] ^= basis[pivot][0];
+                                v[1] ^= basis[pivot][1];
+                            } else {
+                                basis[pivot] = v;
+                                has_basis[pivot] = true;
+                                rank_b1 += 1;
+                                if rank_b1 >= z1 {
+                                    break 'outer;
                                 }
+                                break;
                             }
                         }
                     }
@@ -416,5 +424,300 @@ mod tests {
         assert!(m.betti_1.is_finite());
         assert!(m.persistent_entropy.is_finite());
         assert!(m.void_risk.is_finite());
+    }
+
+    #[test]
+    fn tp_cotas_estaticas_ventana_y_pares() {
+        const _: () = assert!(TOPOLOGICAL_WINDOW_CAP <= u16::BITS as usize);
+        const _: () = assert!(MAX_TOPOLOGICAL_PAIRS <= 128);
+        const _: () = assert!(MAX_TOPOLOGICAL_PAIRS <= u8::MAX as usize);
+    }
+
+    impl TopologicalPersistenceEngine {
+        /// Copia de la version base (9e9aae868) para validacion bit a bit en tests.
+        #[allow(clippy::needless_range_loop)]
+        fn observe_antiguo(&mut self, x: f64, y: f64, z: f64) -> TopologicalMetrics {
+            let pt = MicroPoint3D::new(x, y, z);
+            self.ring[self.head] = pt;
+            self.head = (self.head + 1) % TOPOLOGICAL_WINDOW_CAP;
+            if self.len < TOPOLOGICAL_WINDOW_CAP {
+                self.len += 1;
+            }
+
+            if self.len < 4 {
+                return self.last_metrics;
+            }
+
+            let n = self.len;
+            // 1. Extraer puntos cronológicos en el stack
+            let mut pts = [MicroPoint3D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }; TOPOLOGICAL_WINDOW_CAP];
+            let start_idx =
+                (self.head + TOPOLOGICAL_WINDOW_CAP - self.len) % TOPOLOGICAL_WINDOW_CAP;
+            for i in 0..n {
+                pts[i] = self.ring[(start_idx + i) % TOPOLOGICAL_WINDOW_CAP];
+            }
+
+            // 2. Calcular matriz triangular de distancias al cuadrado en el stack
+            // Máximo 16*15 / 2 = 120 pares
+            let num_pairs = n * (n - 1) / 2;
+            let mut dist_sq = [0.0f64; 120];
+            let mut pair_idx = 0;
+            let mut sum_dist_sq = 0.0;
+            let mut min_d_sq = f64::MAX;
+            let mut max_d_sq = 0.0f64;
+
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let d2 = pts[i].distance_sq(&pts[j]);
+                    dist_sq[pair_idx] = d2;
+                    sum_dist_sq += d2;
+                    if d2 < min_d_sq {
+                        min_d_sq = d2;
+                    }
+                    if d2 > max_d_sq {
+                        max_d_sq = d2;
+                    }
+                    pair_idx += 1;
+                }
+            }
+
+            let mean_d_sq = if num_pairs > 0 {
+                sum_dist_sq / num_pairs as f64
+            } else {
+                1.0
+            };
+
+            // Escalas de filtración geométrica ε_k^2
+            let base_sq = mean_d_sq.max(1e-4);
+            let scales_sq = [
+                base_sq * 0.25,
+                base_sq * 0.50,
+                base_sq * 1.00,
+                base_sq * 2.00,
+            ];
+
+            let mut betti_0_arr = [1.0f64; NUM_FILTRATION_SCALES];
+            let mut betti_1_arr = [0.0f64; NUM_FILTRATION_SCALES];
+
+            // 3. Filtración de Vietoris-Rips sobre cada escala calculando homología simplicial H_1 = Z_1 / B_1 exacta en F_2
+            for (k, &eps_sq) in scales_sq.iter().enumerate() {
+                let mut dsu = Dsu16::new(n);
+                let mut active_edges = [0u64; 2];
+                let mut edge_count = 0usize;
+                let mut p_idx = 0;
+
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        if dist_sq[p_idx] <= eps_sq {
+                            let word = p_idx / 64;
+                            let bit = p_idx % 64;
+                            active_edges[word] |= 1u64 << bit;
+                            dsu.union(i as u8, j as u8);
+                            edge_count += 1;
+                        }
+                        p_idx += 1;
+                    }
+                }
+
+                betti_0_arr[k] = dsu.count as f64;
+
+                // Dimensión del espacio de 1-ciclos en el 1-esqueleto: Z_1 = |E| - |V| + beta_0
+                let z1 = edge_count.saturating_sub(n).saturating_add(dsu.count);
+                if z1 == 0 {
+                    betti_1_arr[k] = 0.0;
+                    continue;
+                }
+
+                // Eliminación gaussiana sobre F_2 para calcular rango(boundary_2) de los 2-símplices (triángulos)
+                let mut basis = [[0u64; 2]; 120];
+                let mut has_basis = [false; 120];
+                let mut rank_b1 = 0usize;
+
+                'outer: for i in 0..n {
+                    for j in (i + 1)..n {
+                        let e_ij = (i * (2 * n - 1 - i)) / 2 + (j - i - 1);
+                        let w_ij = e_ij / 64;
+                        let b_ij = e_ij % 64;
+                        if (active_edges[w_ij] & (1u64 << b_ij)) == 0 {
+                            continue;
+                        }
+
+                        for m in (j + 1)..n {
+                            let e_jm = (j * (2 * n - 1 - j)) / 2 + (m - j - 1);
+                            let w_jm = e_jm / 64;
+                            let b_jm = e_jm % 64;
+                            if (active_edges[w_jm] & (1u64 << b_jm)) == 0 {
+                                continue;
+                            }
+
+                            let e_im = (i * (2 * n - 1 - i)) / 2 + (m - i - 1);
+                            let w_im = e_im / 64;
+                            let b_im = e_im % 64;
+                            if (active_edges[w_im] & (1u64 << b_im)) == 0 {
+                                continue;
+                            }
+
+                            // Triángulo [i, j, m] activo en Vietoris-Rips: su frontera es e_ij + e_jm + e_im en F_2
+                            let mut v = [0u64; 2];
+                            v[w_ij] ^= 1u64 << b_ij;
+                            v[w_jm] ^= 1u64 << b_jm;
+                            v[w_im] ^= 1u64 << b_im;
+
+                            for pivot in 0..num_pairs {
+                                let pw = pivot / 64;
+                                let pb = pivot % 64;
+                                if (v[pw] & (1u64 << pb)) != 0 {
+                                    if has_basis[pivot] {
+                                        v[0] ^= basis[pivot][0];
+                                        v[1] ^= basis[pivot][1];
+                                    } else {
+                                        basis[pivot] = v;
+                                        has_basis[pivot] = true;
+                                        rank_b1 += 1;
+                                        if rank_b1 >= z1 {
+                                            break 'outer;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                betti_1_arr[k] = (z1.saturating_sub(rank_b1)) as f64;
+            }
+
+            // 4. Entropía Persistente de Shannon sobre los 1-ciclos observados
+            let total_b1: f64 = betti_1_arr.iter().sum();
+            let persistent_entropy = if total_b1 > 0.0 {
+                let mut h = 0.0;
+                for &b in &betti_1_arr {
+                    if b > 0.0 {
+                        let p = b / total_b1;
+                        h -= p * p.ln();
+                    }
+                }
+                let max_h = (NUM_FILTRATION_SCALES as f64).ln();
+                if max_h > 0.0 {
+                    (h / max_h).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // Escala canónica de observación intermedia (k=2: base_sq * 1.0)
+            let b0_canonical = betti_0_arr[2];
+            let b1_canonical = betti_1_arr[2];
+            let max_b1 = betti_1_arr.iter().copied().fold(0.0f64, f64::max);
+
+            // Riesgo continuo de vacío: presencia de ciclos persistentes con alta dispersión espectral
+            let cycle_intensity = (max_b1 / 3.0).clamp(0.0, 1.0);
+            let void_risk = (0.50 * cycle_intensity + 0.50 * persistent_entropy).clamp(0.0, 1.0);
+
+            let metrics = TopologicalMetrics {
+                betti_0: b0_canonical,
+                betti_1: b1_canonical,
+                persistent_entropy,
+                void_risk,
+            };
+
+            self.last_metrics = metrics;
+            metrics
+        }
+    }
+
+    #[test]
+    fn tp_observe_bit_a_bit_contra_antiguo() {
+        fn lcg_next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *state
+        }
+
+        let mut engine_nuevo = TopologicalPersistenceEngine::new();
+        let mut engine_antiguo = TopologicalPersistenceEngine::new();
+        let mut state: u64 = 0x5EED_CAFE_BABE_1337;
+        let mut prev = (0.0f64, 0.0f64, 0.0f64);
+        let inv_2_53 = 1.0 / ((1u64 << 53) as f64);
+
+        for tick in 0..10_000usize {
+            let (x, y, z) = match tick {
+                // len < 4 con 0.0, -0.0 y valores repetidos (dist 0)
+                0 => (0.0, 0.0, 0.0),
+                1 => (-0.0, -0.0, -0.0),
+                2 => (0.0, -0.0, 0.0),
+                // len == 4: todos repetidos (dist_sq == 0)
+                3 => (0.0, 0.0, 0.0),
+                // Llenado hasta ventana llena (n = 16) con saltos grandes y repetidos
+                4..=7 => (0.25, -0.25, 0.05),
+                8..=11 => (1e6, -1e6, 1e6),
+                12..=15 => (-500.0, 500.0, 100.0),
+                // Anillo de 16 puntos en ventana llena: ejerce ciclos (betti_1 > 0) y bits >= 64
+                16..=47 => {
+                    let phase = ((tick - 16) % 16) as f64 / 16.0;
+                    let angle = phase * 2.0 * std::f64::consts::PI;
+                    let jitter = ((lcg_next(&mut state) >> 11) as f64 * inv_2_53 - 0.5) * 0.02;
+                    (angle.cos() + jitter, angle.sin(), 0.05 + jitter.abs())
+                }
+                // Cumulo denso (casi K_16): ejerce rank_b1 >= z1 y corte temprano break 'outer
+                48..=71 => {
+                    let dx = ((lcg_next(&mut state) >> 11) as f64 * inv_2_53 - 0.5) * 1e-3;
+                    let dy = ((lcg_next(&mut state) >> 11) as f64 * inv_2_53 - 0.5) * 1e-3;
+                    let dz = (lcg_next(&mut state) >> 11) as f64 * inv_2_53 * 1e-3;
+                    (dx, dy, dz)
+                }
+                _ => {
+                    let u0 = (lcg_next(&mut state) >> 11) as f64 * inv_2_53;
+                    let u1 = (lcg_next(&mut state) >> 11) as f64 * inv_2_53;
+                    let u2 = (lcg_next(&mut state) >> 11) as f64 * inv_2_53;
+                    if tick.is_multiple_of(97) {
+                        prev
+                    } else if tick.is_multiple_of(193) {
+                        (-0.0, -0.0, -0.0)
+                    } else if tick.is_multiple_of(131) {
+                        ((u0 - 0.5) * 1e6, (u1 - 0.5) * 1e6, u2 * 1e6)
+                    } else if tick.is_multiple_of(503) {
+                        (f64::NAN, f64::INFINITY, -f64::INFINITY)
+                    } else if tick.is_multiple_of(5) {
+                        ((u0 - 0.5) * 30.0, (u1 - 0.5) * 4.0, u2 * 15.0)
+                    } else {
+                        ((u0 - 0.5) * 0.4, (u1 - 0.5) * 0.4, u2 * 0.2)
+                    }
+                }
+            };
+            prev = (x, y, z);
+
+            let m_nuevo = engine_nuevo.observe(x, y, z);
+            let m_antiguo = engine_antiguo.observe_antiguo(x, y, z);
+
+            assert_eq!(
+                m_nuevo.betti_0.to_bits(),
+                m_antiguo.betti_0.to_bits(),
+                "betti_0 diverge en tick {tick}"
+            );
+            assert_eq!(
+                m_nuevo.betti_1.to_bits(),
+                m_antiguo.betti_1.to_bits(),
+                "betti_1 diverge en tick {tick}"
+            );
+            assert_eq!(
+                m_nuevo.persistent_entropy.to_bits(),
+                m_antiguo.persistent_entropy.to_bits(),
+                "persistent_entropy diverge en tick {tick}"
+            );
+            assert_eq!(
+                m_nuevo.void_risk.to_bits(),
+                m_antiguo.void_risk.to_bits(),
+                "void_risk diverge en tick {tick}"
+            );
+        }
     }
 }
