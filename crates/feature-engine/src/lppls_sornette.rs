@@ -216,9 +216,85 @@ fn fila_design_opt(um: f64, periodica: bool, um_cos: f64, um_sin: f64) -> [f64; 
     }
 }
 
+/// Suma `sum_{i=0..n} (1.0 * y[i])` en orden estricto desde `0.0` (P3).
+#[inline(always)]
+fn suma_xty0(y: &[f64]) -> f64 {
+    let mut acc = 0.0f64;
+    for &yi in y {
+        acc += 1.0 * yi;
+    }
+    acc
+}
+
+/// SSE con la misma aritmética que `sse_base`, reutilizando `xt_y[0]` (y
+/// opcionalmente `xt_y[1]` cuando `CALC_XTY1` es `false`) en orden estricto
+/// `i = 0..n` desde `0.0`. Devuelve `(sse, xt_y[1])`.
+fn sse_base_con_xty<const PERIODICA: bool, const CALC_XTY1: bool>(
+    y: &[f64],
+    um_buf: &[f64],
+    um_cos_buf: &[f64],
+    um_sin_buf: &[f64],
+    xt_y0: f64,
+    xt_y1_in: f64,
+) -> (Option<f64>, f64) {
+    let n = y.len();
+    if um_buf.len() < n || (PERIODICA && (um_cos_buf.len() < n || um_sin_buf.len() < n)) {
+        return (None, 0.0);
+    }
+    let k = if PERIODICA { 4 } else { 3 };
+    let mut xt_x = [[0.0f64; 4]; 4];
+    let mut xt_y = [xt_y0, if CALC_XTY1 { 0.0 } else { xt_y1_in }, 0.0, 0.0];
+    let um_cos_iter = if PERIODICA { um_cos_buf } else { um_buf };
+    let um_sin_iter = if PERIODICA { um_sin_buf } else { um_buf };
+
+    for (&yi, (&um, (&uc, &us))) in y.iter().zip(
+        um_buf
+            .iter()
+            .zip(um_cos_iter.iter().zip(um_sin_iter.iter())),
+    ) {
+        let x = fila_design_opt(um, PERIODICA, uc, us);
+        if CALC_XTY1 {
+            xt_y[1] += x[1] * yi;
+        }
+        xt_y[2] += x[2] * yi;
+        if PERIODICA {
+            xt_y[3] += x[3] * yi;
+        }
+        for r in 0..k {
+            for c in 0..k {
+                xt_x[r][c] += x[r] * x[c];
+            }
+        }
+    }
+
+    let xt_y1_out = xt_y[1];
+    let Some(coef) = resolver(xt_x, xt_y, k) else {
+        return (None, xt_y1_out);
+    };
+
+    let mut sse = 0.0f64;
+    for (&yi, (&um, (&uc, &us))) in y.iter().zip(
+        um_buf
+            .iter()
+            .zip(um_cos_iter.iter().zip(um_sin_iter.iter())),
+    ) {
+        let x = fila_design_opt(um, PERIODICA, uc, us);
+        let mut pred = 0.0f64;
+        for r in 0..k {
+            pred += coef[r] * x[r];
+        }
+        let e = yi - pred;
+        sse += e * e;
+    }
+
+    let sse_opt = if sse.is_finite() { Some(sse) } else { None };
+    (sse_opt, xt_y1_out)
+}
+
 /// SSE con la misma aritmética que `sse_base`, leyendo de buffers los
 /// valores ya calculados (`um`, `um*cos`, `um*sin`). `None` en los mismos
 /// casos (sistema singular o SSE no finito).
+#[cfg(test)]
 fn sse_base_opt(
     y: &[f64],
     periodica: bool,
@@ -226,34 +302,11 @@ fn sse_base_opt(
     um_cos_buf: &[f64],
     um_sin_buf: &[f64],
 ) -> Option<f64> {
-    let n = y.len();
-    let k = if periodica { 4 } else { 3 };
-    let mut xt_x = [[0.0f64; 4]; 4];
-    let mut xt_y = [0.0f64; 4];
-    for i in 0..n {
-        let x = fila_design_opt(um_buf[i], periodica, um_cos_buf[i], um_sin_buf[i]);
-        for r in 0..k {
-            xt_y[r] += x[r] * y[i];
-            for c in 0..k {
-                xt_x[r][c] += x[r] * x[c];
-            }
-        }
-    }
-    let coef = resolver(xt_x, xt_y, k)?;
-    let mut sse = 0.0f64;
-    for i in 0..n {
-        let x = fila_design_opt(um_buf[i], periodica, um_cos_buf[i], um_sin_buf[i]);
-        let mut pred = 0.0f64;
-        for r in 0..k {
-            pred += coef[r] * x[r];
-        }
-        let e = y[i] - pred;
-        sse += e * e;
-    }
-    if sse.is_finite() {
-        Some(sse)
+    let xt_y0 = suma_xty0(y);
+    if periodica {
+        sse_base_con_xty::<true, true>(y, um_buf, um_cos_buf, um_sin_buf, xt_y0, 0.0).0
     } else {
-        None
+        sse_base_con_xty::<false, true>(y, um_buf, um_cos_buf, um_sin_buf, xt_y0, 0.0).0
     }
 }
 
@@ -266,18 +319,238 @@ fn vector_u_buf(n: usize, t0: usize, t_c: f64, buf: &mut [f64; MAX_N]) {
     }
 }
 
-/// Ajuste LPPLS con buffers en pila y valores precalculados para
-/// `y.len() <= MAX_N`. Misma selección por mínimo SSE, mismo orden de
-/// evaluación de la grilla y mismo resultado bit a bit que el camino con
-/// `Vec`.
+const NUM_DELTA_TC: usize = GRID_DELTA_TC.len();
+const NUM_M: usize = GRID_M.len();
+const NUM_OMEGA: usize = GRID_OMEGA.len();
+const N_VENTANA_FULL: usize = MAX_N;
+const T0_VENTANA_COLA75: usize = N_VENTANA_FULL / 4;
+const N_VENTANA_COLA75: usize = N_VENTANA_FULL - T0_VENTANA_COLA75;
+const T0_VENTANA_COLA50: usize = N_VENTANA_FULL / 2;
+const N_VENTANA_COLA50: usize = N_VENTANA_FULL - T0_VENTANA_COLA50;
+
+/// Tablas precalculadas de las bases independientes de `y` para una ventana
+/// fija `(n, t0)` en disposición contigua para lectura secuencial (P1).
+struct TablaVentanaFija {
+    n: usize,
+    /// `um[d][m][i]`, `NUM_DELTA_TC * NUM_M * n` elementos contiguos.
+    um: Box<[f64]>,
+    /// `um_cos[d][m][omega][i]`, `NUM_DELTA_TC * NUM_M * NUM_OMEGA * n` elementos contiguos.
+    um_cos: Box<[f64]>,
+    /// `um_sin[d][m][omega][i]`, `NUM_DELTA_TC * NUM_M * NUM_OMEGA * n` elementos contiguos.
+    um_sin: Box<[f64]>,
+}
+
+impl TablaVentanaFija {
+    fn construir(n: usize, t0: usize) -> Self {
+        let t_end = (t0 + n.saturating_sub(1)) as f64;
+        let tw = n.saturating_sub(1) as f64;
+        let mut um_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * n);
+        let mut um_cos_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * NUM_OMEGA * n);
+        let mut um_sin_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * NUM_OMEGA * n);
+        let mut u_buf = [0.0f64; MAX_N];
+        let mut ln_u_buf = [0.0f64; MAX_N];
+        let mut um_buf = [0.0f64; MAX_N];
+
+        for &d in GRID_DELTA_TC.iter() {
+            let t_c = t_end + d * tw;
+            vector_u_buf(n, t0, t_c, &mut u_buf);
+            for (ln_slot, &u_val) in ln_u_buf.iter_mut().zip(u_buf.iter()).take(n) {
+                *ln_slot = u_val.max(1e-300).ln();
+            }
+            for &m in GRID_M.iter() {
+                for (um_slot, &u_val) in um_buf.iter_mut().zip(u_buf.iter()).take(n) {
+                    let um = u_val.powf(m);
+                    *um_slot = um;
+                    um_vec.push(um);
+                }
+                for &omega in GRID_OMEGA.iter() {
+                    for (&um, &ln_u) in um_buf.iter().zip(ln_u_buf.iter()).take(n) {
+                        let fase = omega * ln_u;
+                        um_cos_vec.push(um * fase.cos());
+                        um_sin_vec.push(um * fase.sin());
+                    }
+                }
+            }
+        }
+
+        Self {
+            n,
+            um: um_vec.into_boxed_slice(),
+            um_cos: um_cos_vec.into_boxed_slice(),
+            um_sin: um_sin_vec.into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn slice_bloque(buf: &[f64], bloque_idx: usize, n: usize) -> Option<&[f64]> {
+        let start = bloque_idx.checked_mul(n)?;
+        let end = start.checked_add(n)?;
+        buf.get(start..end)
+    }
+
+    #[inline(always)]
+    fn slice_um(&self, d_idx: usize, m_idx: usize) -> Option<&[f64]> {
+        let dm_idx = d_idx.checked_mul(NUM_M)?.checked_add(m_idx)?;
+        Self::slice_bloque(&self.um, dm_idx, self.n)
+    }
+
+    #[inline(always)]
+    fn slice_trig<'a>(
+        &self,
+        buf: &'a [f64],
+        d_idx: usize,
+        m_idx: usize,
+        o_idx: usize,
+    ) -> Option<&'a [f64]> {
+        let dmo_idx = d_idx
+            .checked_mul(NUM_M)?
+            .checked_add(m_idx)?
+            .checked_mul(NUM_OMEGA)?
+            .checked_add(o_idx)?;
+        Self::slice_bloque(buf, dmo_idx, self.n)
+    }
+
+    #[inline(always)]
+    fn slice_um_cos(&self, d_idx: usize, m_idx: usize, o_idx: usize) -> Option<&[f64]> {
+        self.slice_trig(&self.um_cos, d_idx, m_idx, o_idx)
+    }
+
+    #[inline(always)]
+    fn slice_um_sin(&self, d_idx: usize, m_idx: usize, o_idx: usize) -> Option<&[f64]> {
+        self.slice_trig(&self.um_sin, d_idx, m_idx, o_idx)
+    }
+
+    #[cfg(test)]
+    fn bytes_datos(&self) -> usize {
+        (self.um.len() + self.um_cos.len() + self.um_sin.len()) * std::mem::size_of::<f64>()
+    }
+}
+
+struct TablasFijasLppls {
+    w256: TablaVentanaFija,
+    w192: TablaVentanaFija,
+    w128: TablaVentanaFija,
+}
+
+impl TablasFijasLppls {
+    fn construir() -> Self {
+        Self {
+            w256: TablaVentanaFija::construir(N_VENTANA_FULL, 0),
+            w192: TablaVentanaFija::construir(N_VENTANA_COLA75, T0_VENTANA_COLA75),
+            w128: TablaVentanaFija::construir(N_VENTANA_COLA50, T0_VENTANA_COLA50),
+        }
+    }
+}
+
+static TABLAS_FIJAS_LPPLS: std::sync::LazyLock<TablasFijasLppls> =
+    std::sync::LazyLock::new(TablasFijasLppls::construir);
+
+#[inline(always)]
+fn tabla_fija_lppls(n: usize, t0: usize) -> Option<&'static TablaVentanaFija> {
+    match (n, t0) {
+        (N_VENTANA_FULL, 0) => Some(&TABLAS_FIJAS_LPPLS.w256),
+        (N_VENTANA_COLA75, T0_VENTANA_COLA75) => Some(&TABLAS_FIJAS_LPPLS.w192),
+        (N_VENTANA_COLA50, T0_VENTANA_COLA50) => Some(&TABLAS_FIJAS_LPPLS.w128),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MejorCandidato {
+    sse_lp: f64,
+    d: f64,
+    m: f64,
+    omega: f64,
+    sse_lisa: f64,
+}
+
+fn ajustar_ventana_con_tabla(
+    y: &[f64],
+    t_end: f64,
+    tw: f64,
+    sst: f64,
+    xt_y0: f64,
+    tabla: &TablaVentanaFija,
+) -> Option<AjusteVentana> {
+    let mut mejor: Option<MejorCandidato> = None;
+
+    for (d_idx, &d) in GRID_DELTA_TC.iter().enumerate() {
+        for (m_idx, &m) in GRID_M.iter().enumerate() {
+            let um = tabla.slice_um(d_idx, m_idx)?;
+            let (sse_lisa_val, xt_y1) =
+                sse_base_con_xty::<false, true>(y, um, &[], &[], xt_y0, 0.0);
+            let Some(sse_lisa) = sse_lisa_val else {
+                continue;
+            };
+            let lisa_util = sse_lisa >= 1e-12 * sst;
+            if !lisa_util {
+                continue;
+            }
+            for (o_idx, &omega) in GRID_OMEGA.iter().enumerate() {
+                let um_cos = tabla.slice_um_cos(d_idx, m_idx, o_idx)?;
+                let um_sin = tabla.slice_um_sin(d_idx, m_idx, o_idx)?;
+                let (sse_lp_val, _) =
+                    sse_base_con_xty::<true, false>(y, um, um_cos, um_sin, xt_y0, xt_y1);
+                let Some(sse_lp) = sse_lp_val else {
+                    continue;
+                };
+                let es_mejor = match mejor {
+                    Some(prev) => sse_lp < prev.sse_lp,
+                    None => true,
+                };
+                if es_mejor {
+                    mejor = Some(MejorCandidato {
+                        sse_lp,
+                        d,
+                        m,
+                        omega,
+                        sse_lisa,
+                    });
+                }
+            }
+        }
+    }
+
+    let MejorCandidato {
+        sse_lp,
+        d,
+        m,
+        omega,
+        sse_lisa,
+    } = mejor?;
+    let t_c = t_end + d * tw;
+    let evidencia = (sse_lisa - sse_lp) / sst;
+    if !evidencia.is_finite() {
+        return None;
+    }
+    Some(AjusteVentana {
+        t_c_abs: t_c,
+        m,
+        omega,
+        evidencia,
+    })
+}
+
+/// Ajuste LPPLS con tablas precalculadas para las 3 ventanas fijas de
+/// producción `(256, 0)`, `(192, 64)`, `(128, 128)` y con buffers en pila
+/// para el resto de `y.len() <= MAX_N`. Misma selección por mínimo SSE, mismo
+/// orden de evaluación de la grilla y mismo resultado bit a bit que el camino
+/// con `Vec`.
 fn ajustar_ventana_opt(y: &[f64], t0: usize) -> Option<AjusteVentana> {
     let n = y.len();
+    if !(2..=MAX_N).contains(&n) {
+        return None;
+    }
     let t_end = (t0 + n - 1) as f64;
     let tw = (n - 1) as f64;
     let media = y.iter().sum::<f64>() / n as f64;
     let sst: f64 = y.iter().map(|v| (v - media) * (v - media)).sum();
     if sst.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return None;
+    }
+    let xt_y0 = suma_xty0(y);
+    if let Some(tabla) = tabla_fija_lppls(n, t0) {
+        return ajustar_ventana_con_tabla(y, t_end, tw, sst, xt_y0, tabla);
     }
 
     let mut u_buf = [0.0f64; MAX_N];
@@ -296,8 +569,9 @@ fn ajustar_ventana_opt(y: &[f64], t0: usize) -> Option<AjusteVentana> {
             for i in 0..n {
                 um_buf[i] = u_buf[i].powf(m);
             }
-            let sse_lisa_val =
-                sse_base_opt(y, false, &um_buf[..n], &um_cos_buf[..n], &um_sin_buf[..n]);
+            let um_slice = um_buf.get(..n)?;
+            let (sse_lisa_val, xt_y1) =
+                sse_base_con_xty::<false, true>(y, um_slice, &[], &[], xt_y0, 0.0);
             sse_lisa_cache[d_idx][m_idx] = sse_lisa_val;
             let lisa_util = match sse_lisa_val {
                 Some(v) => v >= 1e-12 * sst,
@@ -319,11 +593,20 @@ fn ajustar_ventana_opt(y: &[f64], t0: usize) -> Option<AjusteVentana> {
                     um_cos_buf[i] = um * fase.cos();
                     um_sin_buf[i] = um * fase.sin();
                 }
-                let sse_lp =
-                    match sse_base_opt(y, true, &um_buf[..n], &um_cos_buf[..n], &um_sin_buf[..n]) {
-                        Some(v) => v,
-                        None => continue,
-                    };
+                let um_cos_slice = um_cos_buf.get(..n)?;
+                let um_sin_slice = um_sin_buf.get(..n)?;
+                let (sse_lp_val, _) = sse_base_con_xty::<true, false>(
+                    y,
+                    um_slice,
+                    um_cos_slice,
+                    um_sin_slice,
+                    xt_y0,
+                    xt_y1,
+                );
+                let sse_lp = match sse_lp_val {
+                    Some(v) => v,
+                    None => continue,
+                };
                 let es_mejor = match mejor {
                     Some((mejor_sse, _, _, _)) => sse_lp < mejor_sse,
                     None => true,
@@ -858,5 +1141,290 @@ mod tests {
             count += 1;
         }
         assert!(count >= 240, "sse_base comparados: {count}");
+    }
+
+    fn gen_precios_escala(kind: u8, n: usize, seed: u64, escala: f64) -> Vec<f64> {
+        if kind == 4 {
+            let base = escala * (1.0 + (seed % 17) as f64 * 1e-3);
+            return vec![base; n];
+        }
+        let mut rng = Lcg(seed ^ (kind as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let base = escala * (1.0 + (seed % 13) as f64 * 1e-3);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if kind == 5 && i >= n / 2 {
+                out.push(base);
+                continue;
+            }
+            let t = i as f64;
+            let den = (n - 1).max(1) as f64;
+            let u = ((n - 1 - i) as f64 / den).max(0.0);
+            let ruido = rng.gauss() * (0.0015 * escala);
+            let (trend, burbuja) = match kind {
+                0 => (
+                    0.00002 * escala * t,
+                    0.03 * escala * u.powf(0.4) * (8.0 * u.max(1e-300).ln()).cos(),
+                ),
+                1 => (0.0, 0.0),
+                2 => (
+                    0.00001 * escala * t,
+                    0.05 * escala * u.powf(0.5) * (6.0 * u.max(1e-300).ln()).cos(),
+                ),
+                3 => (
+                    0.00003 * escala * t,
+                    0.02 * escala * u.powf(0.3) * (10.0 * u.max(1e-300).ln()).sin(),
+                ),
+                _ => (0.000015 * escala * t, 0.0),
+            };
+            let p = base + trend + ruido + burbuja;
+            out.push(if p.is_finite() && p > 0.0 { p } else { base });
+        }
+        out
+    }
+
+    #[test]
+    fn tabla_fija_bases_vs_antiguo_bits() {
+        assert!(tabla_fija_lppls(N_VENTANA_FULL, 1).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_FULL - 1, 0).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_COLA75, 0).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_COLA50, 0).is_none());
+        assert!(tabla_fija_lppls(MIN_MUESTRAS, 0).is_none());
+
+        let ventanas = [
+            (N_VENTANA_FULL, 0usize),
+            (N_VENTANA_COLA75, T0_VENTANA_COLA75),
+            (N_VENTANA_COLA50, T0_VENTANA_COLA50),
+        ];
+        let mut comp_um = 0usize;
+        let mut comp_trig = 0usize;
+        let mut bytes_totales = 0usize;
+
+        for &(n, t0) in &ventanas {
+            let tabla = tabla_fija_lppls(n, t0).expect("tabla fija para ventana de produccion");
+            bytes_totales += tabla.bytes_datos();
+            let t_end = (t0 + n - 1) as f64;
+            let tw = (n - 1) as f64;
+
+            for (d_idx, &d) in GRID_DELTA_TC.iter().enumerate() {
+                let t_c = t_end + d * tw;
+                let u_ant = vector_u_antiguo(n, t0, t_c);
+                for (m_idx, &m) in GRID_M.iter().enumerate() {
+                    let um_slice = tabla.slice_um(d_idx, m_idx).expect("slice um valido");
+                    assert_eq!(um_slice.len(), n);
+                    for (i, (&um_val, &u_val)) in um_slice.iter().zip(u_ant.iter()).enumerate() {
+                        let fila_lisa = fila_design(u_val, m, 0.0, false);
+                        assert_eq!(
+                            um_val.to_bits(),
+                            fila_lisa[1].to_bits(),
+                            "um n={n} t0={t0} d={d} m={m} i={i}"
+                        );
+                        comp_um += 1;
+                    }
+                    for (o_idx, &omega) in GRID_OMEGA.iter().enumerate() {
+                        let um_cos_slice = tabla
+                            .slice_um_cos(d_idx, m_idx, o_idx)
+                            .expect("slice um_cos valido");
+                        let um_sin_slice = tabla
+                            .slice_um_sin(d_idx, m_idx, o_idx)
+                            .expect("slice um_sin valido");
+                        assert_eq!(um_cos_slice.len(), n);
+                        assert_eq!(um_sin_slice.len(), n);
+                        for (i, ((&uc, &us), &u_val)) in um_cos_slice
+                            .iter()
+                            .zip(um_sin_slice.iter())
+                            .zip(u_ant.iter())
+                            .enumerate()
+                        {
+                            let fila_per = fila_design(u_val, m, omega, true);
+                            assert_eq!(
+                                uc.to_bits(),
+                                fila_per[2].to_bits(),
+                                "um_cos n={n} t0={t0} d={d} m={m} omega={omega} i={i}"
+                            );
+                            assert_eq!(
+                                us.to_bits(),
+                                fila_per[3].to_bits(),
+                                "um_sin n={n} t0={t0} d={d} m={m} omega={omega} i={i}"
+                            );
+                            comp_trig += 2;
+                        }
+                    }
+                }
+            }
+        }
+
+        let suma_n = N_VENTANA_FULL + N_VENTANA_COLA75 + N_VENTANA_COLA50;
+        let esperado_um = NUM_DELTA_TC * NUM_M * suma_n;
+        let esperado_trig = 2 * NUM_DELTA_TC * NUM_M * NUM_OMEGA * suma_n;
+        let esperado_bytes = (esperado_um + esperado_trig) * std::mem::size_of::<f64>();
+        assert_eq!(comp_um, esperado_um);
+        assert_eq!(comp_trig, esperado_trig);
+        assert_eq!(bytes_totales, esperado_bytes);
+    }
+
+    #[test]
+    fn lppls_ventana_256_bit_a_bit_3000_ventanas() {
+        let mut seed = 0xD1B54A32D192ED03u64;
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+
+        for caso in 0..3000usize {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let escala = if (caso / 6).is_multiple_of(2) {
+                90_000.0
+            } else {
+                1e-5
+            };
+            let kind = (caso % 6) as u8;
+            let y = gen_precios_escala(kind, N_VENTANA_FULL, seed, escala);
+            let paso = if caso.is_multiple_of(3) {
+                1
+            } else {
+                1 + (seed % 1000)
+            };
+            let nuevo = lppls_ventana(&y, paso);
+            let antiguo = lppls_ventana_antiguo(&y, paso);
+            let ctx = format!("caso={caso} kind={kind} escala={escala:e} paso={paso}");
+            assert_informe_eq(&nuevo, &antiguo, &ctx);
+            if nuevo.is_ok() {
+                ok_count += 1;
+            } else {
+                err_count += 1;
+            }
+        }
+
+        assert_eq!(ok_count + err_count, 3000);
+        assert_eq!(ok_count, 2750);
+        assert_eq!(err_count, 250);
+    }
+
+    #[test]
+    fn reuso_xty01_y_bordes_general_bit_a_bit() {
+        let mut seed = 0xA5A5_5A5A_1234_5678u64;
+        let ns_general = [65usize, 100, 127, 129, 191, 193, 255];
+        for (ni, &n) in ns_general.iter().enumerate() {
+            for kind in 0..6u8 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let escala = if (ni + kind as usize).is_multiple_of(2) {
+                    90_000.0
+                } else {
+                    1e-5
+                };
+                let y = gen_precios_escala(kind, n, seed, escala);
+                let nuevo = lppls_ventana(&y, 1);
+                let antiguo = lppls_ventana_antiguo(&y, 1);
+                let ctx = format!("general n={n} kind={kind}");
+                assert_informe_eq(&nuevo, &antiguo, &ctx);
+            }
+        }
+
+        // Ventana de 256 con t0=1 (no coincide con (256, 0)): debe usar el camino general.
+        assert!(tabla_fija_lppls(N_VENTANA_FULL, 1).is_none());
+        let y_t0_1 = gen_precios_escala(0, N_VENTANA_FULL, seed, 90_000.0);
+        assert_ajuste_eq(
+            &ajustar_ventana(&y_t0_1, 1),
+            &ajustar_ventana_antiguo(&y_t0_1, 1),
+            "n=256 t0=1 general",
+        );
+
+        // Prueba directa de P3 (suma_xty0 + xt_y1 reutilizado) incluyendo -0.0, NaN e Inf.
+        let n = 64usize;
+        let u: Vec<f64> = vector_u_antiguo(n, 0, (n - 1) as f64 + 0.35 * (n - 1) as f64);
+        let casos_y: Vec<(&str, Vec<f64>)> = vec![
+            ("todo_menos_cero", vec![-0.0; n]),
+            (
+                "alterna_menos_cero",
+                (0..n)
+                    .map(|i| if i.is_multiple_of(2) { -0.0 } else { 1.0 })
+                    .collect(),
+            ),
+            ("con_nan_inicio", {
+                let mut y = gen_precios_escala(0, n, 11, 90_000.0);
+                y[0] = f64::NAN;
+                y
+            }),
+            ("con_nan_medio", {
+                let mut y = gen_precios_escala(2, n, 22, 1e-5);
+                y[n / 2] = f64::NAN;
+                y
+            }),
+            ("con_inf", {
+                let mut y = gen_precios_escala(3, n, 33, 90_000.0);
+                y[n - 1] = f64::INFINITY;
+                y
+            }),
+            ("btc_valido", gen_precios_escala(0, n, 44, 90_000.0)),
+            ("alt_valido", gen_precios_escala(2, n, 55, 1e-5)),
+        ];
+
+        let mut comp_sse = 0usize;
+        let mut comp_xty = 0usize;
+        for (nombre, y) in casos_y {
+            let xt_y0 = suma_xty0(&y);
+            let mut ref_xty0 = 0.0f64;
+            for &yi in &y {
+                ref_xty0 += 1.0 * yi;
+            }
+            assert_eq!(xt_y0.to_bits(), ref_xty0.to_bits(), "{nombre}: xt_y0");
+            comp_xty += 1;
+
+            for &m in &GRID_M {
+                let mut um_buf = Vec::with_capacity(n);
+                for &ui in &u {
+                    um_buf.push(ui.powf(m));
+                }
+                let (sse_lisa_nuevo, xt_y1) =
+                    sse_base_con_xty::<false, true>(&y, &um_buf, &[], &[], xt_y0, 0.0);
+                let sse_lisa_ant = sse_base_antiguo(&y, &u, m, 0.0, false);
+                assert!(
+                    sse_eq_bits(sse_lisa_nuevo, sse_lisa_ant),
+                    "{nombre} lisa m={m}: nuevo={sse_lisa_nuevo:?} ant={sse_lisa_ant:?}"
+                );
+                comp_sse += 1;
+
+                let mut ref_xty1 = 0.0f64;
+                for (&umi, &yi) in um_buf.iter().zip(y.iter()) {
+                    ref_xty1 += umi * yi;
+                }
+                assert_eq!(xt_y1.to_bits(), ref_xty1.to_bits(), "{nombre} m={m}: xt_y1");
+                comp_xty += 1;
+
+                for &omega in &GRID_OMEGA {
+                    let mut um_cos_buf = Vec::with_capacity(n);
+                    let mut um_sin_buf = Vec::with_capacity(n);
+                    for (&ui, &umi) in u.iter().zip(um_buf.iter()) {
+                        let fase = omega * ui.max(1e-300).ln();
+                        um_cos_buf.push(umi * fase.cos());
+                        um_sin_buf.push(umi * fase.sin());
+                    }
+                    let (sse_per_nuevo, xt_y1_per) = sse_base_con_xty::<true, false>(
+                        &y,
+                        &um_buf,
+                        &um_cos_buf,
+                        &um_sin_buf,
+                        xt_y0,
+                        xt_y1,
+                    );
+                    let sse_per_ant = sse_base_antiguo(&y, &u, m, omega, true);
+                    assert!(
+                        sse_eq_bits(sse_per_nuevo, sse_per_ant),
+                        "{nombre} per m={m} omega={omega}: nuevo={sse_per_nuevo:?} ant={sse_per_ant:?}"
+                    );
+                    assert_eq!(
+                        xt_y1_per.to_bits(),
+                        xt_y1.to_bits(),
+                        "{nombre} m={m} omega={omega}: xt_y1_per"
+                    );
+                    comp_sse += 1;
+                    comp_xty += 1;
+                }
+            }
+        }
+        assert_eq!(comp_sse, 7 * 3 * 10);
+        assert_eq!(comp_xty, 7 * (1 + 3 * 10));
     }
 }
