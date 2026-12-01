@@ -1466,6 +1466,37 @@ fn reg_set_s(
 /// âmbitos (global, por moneda y por simbolo) con handles cacheados.
 /// Funciones libres para no tomar `&mut self` entero: solo se piden prestados
 /// `self.arena.registry` y `self.reg_caches` (prestamos disjuntos de campo).
+/// SETREG2: escribe global y por moneda (omitiendo simbolo) manteniendo el
+/// orden exacto `global -> coin_id` de `reg_set3`.
+#[inline(always)]
+fn reg_set_gc(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    coin_id: usize,
+    key: &'static str,
+    val: f64,
+) {
+    reg_set_g(reg, caches, key, val);
+    reg_set_c(reg, caches, coin_id, key, val);
+}
+
+/// SETREG2: escribe solo por simbolo (cuando `!sym.is_empty()`) con la
+/// misma guarda de `sym_gen` y orden que la tercera rama de `reg_set3`.
+#[inline(always)]
+fn reg_set_sn(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    coin_id: usize,
+    sym: &str,
+    sym_gen: u64,
+    key: &'static str,
+    val: f64,
+) {
+    if !sym.is_empty() {
+        reg_set_s(reg, caches, coin_id, sym, sym_gen, key, val);
+    }
+}
+
 #[inline(always)]
 fn reg_set3(
     reg: &omniscient_registry::OmniscientRegistry,
@@ -1506,6 +1537,30 @@ macro_rules! regc {
 macro_rules! reg3 {
     ($self:ident, $coin_id:expr, $sym:expr, $sym_gen:expr, $key:expr, $val:expr $(,)?) => {
         reg_set3(
+            &$self.arena.registry,
+            &mut $self.reg_caches,
+            $coin_id,
+            $sym,
+            $sym_gen,
+            $key,
+            $val,
+        )
+    };
+}
+macro_rules! reggc {
+    ($self:ident, $coin_id:expr, $key:expr, $val:expr $(,)?) => {
+        reg_set_gc(
+            &$self.arena.registry,
+            &mut $self.reg_caches,
+            $coin_id,
+            $key,
+            $val,
+        )
+    };
+}
+macro_rules! regs {
+    ($self:ident, $coin_id:expr, $sym:expr, $sym_gen:expr, $key:expr, $val:expr $(,)?) => {
+        reg_set_sn(
             &$self.arena.registry,
             &mut $self.reg_caches,
             $coin_id,
@@ -7187,7 +7242,7 @@ impl GodEngineCore {
             // con la misma clave, así que no pierde paridad).
             reg3!(self, coin_id, sym, sym_gen, "price_velocity", dir_v);
             reg3!(self, coin_id, sym, sym_gen, "order_flow_velocity", dir_v);
-            reg3!(self, coin_id, sym, sym_gen, "price_acceleration", a_t);
+            reggc!(self, coin_id, "price_acceleration", a_t);
             // CL-66 (LC-F3-02): ya no se publican `atr_1s`, `atr_5s` ni `atr_1m`.
             // Eran el mismo `v_t` con multiplicadores fijos (×1, ×1, ×√60 sobre
             // un ATR que ya es de 1 min) y suelos absolutos en USD: ninguna medía
@@ -7680,7 +7735,7 @@ impl GodEngineCore {
             );
             self.last_ml_prob = ml_prob as f32;
             coin.ml_prob.store(ml_prob, Ordering::Relaxed);
-            reg3!(self, coin_id, sym, sym_gen, "ml_prob", ml_prob);
+            reggc!(self, coin_id, "ml_prob", ml_prob);
             reg3!(self, coin_id, sym, sym_gen, "ml_prob_motor", ml_prob);
             // CL-21 (FMT-159): los votantes del consenso que miden el lift
             // sobre la base del modelo (FlowExcitationConfluence, CERT-M2-C03)
@@ -7727,22 +7782,8 @@ impl GodEngineCore {
             let accept_short = gauge_dual.short.accepts;
             let j_align_short = gauge_dual.short.j_align;
 
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "conformal_p_value",
-                conformal_p
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "conformal_p_value_short",
-                conformal_p_short
-            );
+            reggc!(self, coin_id, "conformal_p_value", conformal_p);
+            reggc!(self, coin_id, "conformal_p_value_short", conformal_p_short);
             reg3!(self, coin_id, sym, sym_gen, "conformal_alpha", conf_alpha);
             reg3!(
                 self,
@@ -7752,51 +7793,24 @@ impl GodEngineCore {
                 "conformal_alpha_eff",
                 calibrator.effective_alpha()
             );
-            reg3!(
+            regc!(self, coin_id, "conformal_alpha_gauge", a_gauge_long);
+            regc!(
                 self,
                 coin_id,
-                sym,
-                sym_gen,
-                "conformal_alpha_gauge",
-                a_gauge_long
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
                 "conformal_gamma_aci",
                 calibrator.last_gamma()
             );
-            reg3!(
+            regc!(self, coin_id, "conformal_ym_alignment_long", j_align_long);
+            regc!(self, coin_id, "conformal_ym_alignment_short", j_align_short);
+            regc!(
                 self,
                 coin_id,
-                sym,
-                sym_gen,
-                "conformal_ym_alignment_long",
-                j_align_long
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "conformal_ym_alignment_short",
-                j_align_short
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
                 "conformal_gauge_veto_long",
                 if j_align_long < -0.70 { 1.0 } else { 0.0 }
             );
-            reg3!(
+            regc!(
                 self,
                 coin_id,
-                sym,
-                sym_gen,
                 "conformal_gauge_veto_short",
                 if j_align_short < -0.70 { 1.0 } else { 0.0 }
             );
@@ -7965,7 +7979,7 @@ impl GodEngineCore {
             let is_confirmed_downtrend = bear_signal && !bull_signal;
             let is_confirmed_uptrend = bull_signal && !bear_signal;
 
-            reg3!(self, coin_id, sym, sym_gen, "ema_trend", micro_trend);
+            regg!(self, "ema_trend", micro_trend);
             reg3!(self, coin_id, sym, sym_gen, "ema_trend_swing", macro_trend);
             // R5-A1: z CANÓNICA del macro-trend (spread EMA9/21 tipificado
             // con la volatilidad medida — el mismo ema_spread_z del piso
@@ -8214,7 +8228,7 @@ impl GodEngineCore {
                     "statarb_half_life_ms",
                     t_media_st
                 );
-                reg3!(self, coin_id, sym, sym_gen, "statarb_beta", beta_st);
+                regs!(self, coin_id, sym, sym_gen, "statarb_beta", beta_st);
             }
 
             // OLA Ω36/Ω38/Ω41/R6-C6/R7-R3-D-2: Evaluación de geometría gauge Yang-Mills y Helmholtz-Hodge en tiempo real
@@ -8238,7 +8252,7 @@ impl GodEngineCore {
             } else {
                 (0.0, 1.0)
             };
-            reg3!(self, coin_id, sym, sym_gen, "yang_mills_action", ym_action);
+            regg!(self, "yang_mills_action", ym_action);
             reg3!(
                 self,
                 coin_id,
@@ -8303,30 +8317,9 @@ impl GodEngineCore {
             } else {
                 (0.0, 0.0, 0.0)
             };
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "hodge_curl_share",
-                hodge_curl_share
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "hodge_gradient_energy",
-                hodge_grad_energy
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "hodge_curl_energy",
-                hodge_curl_energy
-            );
+            reggc!(self, coin_id, "hodge_curl_share", hodge_curl_share);
+            regg!(self, "hodge_gradient_energy", hodge_grad_energy);
+            regg!(self, "hodge_curl_energy", hodge_curl_energy);
 
             // OLA Ω139: Variedades de Kähler y Conjetura de Hodge (geometría compleja multiactivo)
             let (_kh_metrics, kh_currents) = self
@@ -8443,17 +8436,15 @@ impl GodEngineCore {
                 if let Some(tda_engine) = self.topological_engines.get_mut(coin_id) {
                     let ret = self.latest_returns.get(coin_id).copied().unwrap_or(0.0);
                     let m = tda_engine.observe(ret, ofi_norm, spread_pct);
-                    reg3!(self, coin_id, sym, sym_gen, "tda_betti_0", m.betti_0);
-                    reg3!(self, coin_id, sym, sym_gen, "tda_betti_1", m.betti_1);
-                    reg3!(
+                    reggc!(self, coin_id, "tda_betti_0", m.betti_0);
+                    reggc!(self, coin_id, "tda_betti_1", m.betti_1);
+                    reggc!(
                         self,
                         coin_id,
-                        sym,
-                        sym_gen,
                         "tda_persistent_entropy",
                         m.persistent_entropy
                     );
-                    reg3!(self, coin_id, sym, sym_gen, "tda_void_risk", m.void_risk);
+                    reggc!(self, coin_id, "tda_void_risk", m.void_risk);
                     (m.void_risk, m.betti_0, m.betti_1, m.persistent_entropy)
                 } else {
                     (0.0, 1.0, 0.0, 0.0)
@@ -8503,46 +8494,16 @@ impl GodEngineCore {
                 Err(_) => (0.0, 1.0),
             };
 
-            reg3!(
+            reggc!(self, coin_id, "red_team_compound_risk", rt_comp_risk);
+            reggc!(self, coin_id, "red_team_clearance_long", rt_clearance_long);
+            reggc!(
                 self,
                 coin_id,
-                sym,
-                sym_gen,
-                "red_team_compound_risk",
-                rt_comp_risk
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "red_team_clearance_long",
-                rt_clearance_long
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
                 "red_team_clearance_short",
                 rt_clearance_short
             );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "red_team_veto_long",
-                rt_veto_long
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "red_team_veto_short",
-                rt_veto_short
-            );
+            reggc!(self, coin_id, "red_team_veto_long", rt_veto_long);
+            reggc!(self, coin_id, "red_team_veto_short", rt_veto_short);
 
             // OLA Ω53: Ecuaciones del Milenio - Hidrodinámica de Navier-Stokes y Número de Reynolds L2/L3
             if let Some(ns_engine) = self.navier_stokes_engines.get_mut(coin_id) {
@@ -8557,11 +8518,9 @@ impl GodEngineCore {
                     event_time_ms,
                 });
                 let laminar_share = ns_engine.laminar_share;
-                reg3!(
+                reggc!(
                     self,
                     coin_id,
-                    sym,
-                    sym_gen,
                     "navier_reynolds_number",
                     ns_engine.ewma_reynolds
                 );
@@ -15878,5 +15837,504 @@ mod setreg1_recortes_bit_a_bit_tests {
                 .to_bits(),
             1.2345_f64.to_bits()
         );
+    }
+}
+
+#[cfg(test)]
+mod setreg2_ambitos_bit_a_bit_tests {
+    use super::*;
+    use omniscient_registry::OmniscientRegistry;
+
+    struct MiniArenaTest {
+        registry: OmniscientRegistry,
+    }
+
+    struct EscritorRegistroTest {
+        arena: MiniArenaTest,
+        reg_caches: RegCaches,
+        reg_read_caches: RegReadCaches,
+    }
+
+    impl EscritorRegistroTest {
+        fn new(n_coins: usize) -> Self {
+            Self {
+                arena: MiniArenaTest {
+                    registry: OmniscientRegistry::new(),
+                },
+                reg_caches: RegCaches::new(n_coins),
+                reg_read_caches: RegReadCaches::new(n_coins),
+            }
+        }
+    }
+
+    const REGC_KEYS: [&str; 6] = [
+        "conformal_alpha_gauge",
+        "conformal_gamma_aci",
+        "conformal_ym_alignment_long",
+        "conformal_ym_alignment_short",
+        "conformal_gauge_veto_long",
+        "conformal_gauge_veto_short",
+    ];
+
+    const REGG_KEYS: [&str; 4] = [
+        "ema_trend",
+        "yang_mills_action",
+        "hodge_gradient_energy",
+        "hodge_curl_energy",
+    ];
+
+    const REGS_KEYS: [&str; 1] = ["statarb_beta"];
+
+    const REGGC_KEYS: [&str; 15] = [
+        "price_acceleration",
+        "ml_prob",
+        "conformal_p_value",
+        "conformal_p_value_short",
+        "hodge_curl_share",
+        "tda_betti_0",
+        "tda_betti_1",
+        "tda_persistent_entropy",
+        "tda_void_risk",
+        "red_team_compound_risk",
+        "red_team_clearance_long",
+        "red_team_clearance_short",
+        "red_team_veto_long",
+        "red_team_veto_short",
+        "navier_reynolds_number",
+    ];
+
+    #[inline]
+    fn opt_bits(v: Option<f64>) -> Option<u64> {
+        v.map(f64::to_bits)
+    }
+
+    fn aplicar_paso_26_claves(
+        old: &mut EscritorRegistroTest,
+        new: &mut EscritorRegistroTest,
+        cid: usize,
+        sym: &str,
+        sym_gen: u64,
+        base_val: f64,
+        escalar: bool,
+    ) {
+        let mut idx = 0usize;
+        let mut next_val = || {
+            idx += 1;
+            if escalar {
+                base_val + (idx as f64) * 0.0125
+            } else {
+                base_val
+            }
+        };
+
+        for &key in &REGC_KEYS {
+            let v = next_val();
+            reg3!(old, cid, sym, sym_gen, key, v);
+            regc!(new, cid, key, v);
+        }
+        for &key in &REGG_KEYS {
+            let v = next_val();
+            reg3!(old, cid, sym, sym_gen, key, v);
+            regg!(new, key, v);
+        }
+        for &key in &REGS_KEYS {
+            let v = next_val();
+            reg3!(old, cid, sym, sym_gen, key, v);
+            regs!(new, cid, sym, sym_gen, key, v);
+        }
+        for &key in &REGGC_KEYS {
+            let v = next_val();
+            reg3!(old, cid, sym, sym_gen, key, v);
+            reggc!(new, cid, key, v);
+        }
+    }
+
+    fn assert_paridad_lectores_paso(
+        paso: &str,
+        old: &mut EscritorRegistroTest,
+        new: &mut EscritorRegistroTest,
+    ) {
+        let coins = [0usize, 1, 2];
+        let syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", ""];
+
+        for &cid in &coins {
+            for &key in &REGC_KEYS {
+                assert_eq!(
+                    old.arena
+                        .registry
+                        .get_for_coin_strict_or(cid, key, f64::NAN)
+                        .to_bits(),
+                    new.arena
+                        .registry
+                        .get_for_coin_strict_or(cid, key, f64::NAN)
+                        .to_bits(),
+                    "paso={paso} key={key} cid={cid} get_for_coin_strict_or"
+                );
+                assert_eq!(
+                    opt_bits(old.arena.registry.get_for_coin_strict(cid, key)),
+                    opt_bits(new.arena.registry.get_for_coin_strict(cid, key)),
+                    "paso={paso} key={key} cid={cid} get_for_coin_strict"
+                );
+                assert!(
+                    new.arena.registry.get_value_fast(key).is_none(),
+                    "paso={paso} regc! no debe escribir global para {key}"
+                );
+                for &sym in &syms {
+                    assert!(
+                        new.arena.registry.get_scoped_strict(sym, key).is_none(),
+                        "paso={paso} regc! no debe escribir simbolo '{sym}' para {key}"
+                    );
+                }
+            }
+
+            for &key in &REGG_KEYS {
+                for &def in &[0.0f64, -1.0f64] {
+                    assert_eq!(
+                        old.arena.registry.get_value_or(key, def).to_bits(),
+                        new.arena.registry.get_value_or(key, def).to_bits(),
+                        "paso={paso} key={key} def={def} get_value_or"
+                    );
+                }
+                assert!(
+                    new.arena.registry.get_for_coin_strict(cid, key).is_none(),
+                    "paso={paso} regg! no debe escribir coin {cid} para {key}"
+                );
+                for &sym in &syms {
+                    assert!(
+                        new.arena.registry.get_scoped_strict(sym, key).is_none(),
+                        "paso={paso} regg! no debe escribir simbolo '{sym}' para {key}"
+                    );
+                }
+            }
+
+            for &key in &REGS_KEYS {
+                for &sym in &syms {
+                    assert_eq!(
+                        opt_bits(old.arena.registry.get_scoped_strict(sym, key)),
+                        opt_bits(new.arena.registry.get_scoped_strict(sym, key)),
+                        "paso={paso} key={key} sym='{sym}' get_scoped_strict"
+                    );
+                }
+                assert!(
+                    new.arena.registry.get_value_fast(key).is_none(),
+                    "paso={paso} regs! no debe escribir global para {key}"
+                );
+                assert!(
+                    new.arena.registry.get_for_coin_strict(cid, key).is_none(),
+                    "paso={paso} regs! no debe escribir coin {cid} para {key}"
+                );
+            }
+
+            for &key in &REGGC_KEYS {
+                assert_eq!(
+                    old.arena.registry.get_for_coin_or(cid, key, 0.0).to_bits(),
+                    new.arena.registry.get_for_coin_or(cid, key, 0.0).to_bits(),
+                    "paso={paso} key={key} cid={cid} get_for_coin_or(0.0)"
+                );
+                assert_eq!(
+                    old.arena.registry.get_for_coin_or(cid, key, -1.0).to_bits(),
+                    new.arena.registry.get_for_coin_or(cid, key, -1.0).to_bits(),
+                    "paso={paso} key={key} cid={cid} get_for_coin_or(-1.0)"
+                );
+                assert_eq!(
+                    old.arena
+                        .registry
+                        .get_for_coin_strict_or(cid, key, f64::NAN)
+                        .to_bits(),
+                    new.arena
+                        .registry
+                        .get_for_coin_strict_or(cid, key, f64::NAN)
+                        .to_bits(),
+                    "paso={paso} key={key} cid={cid} get_for_coin_strict_or"
+                );
+                assert_eq!(
+                    opt_bits(old.arena.registry.get_for_coin_strict(cid, key)),
+                    opt_bits(new.arena.registry.get_for_coin_strict(cid, key)),
+                    "paso={paso} key={key} cid={cid} get_for_coin_strict"
+                );
+                assert_eq!(
+                    old.arena.registry.get_value_or(key, 0.0).to_bits(),
+                    new.arena.registry.get_value_or(key, 0.0).to_bits(),
+                    "paso={paso} key={key} get_value_or(0.0)"
+                );
+                assert_eq!(
+                    old.arena.registry.get_value_or(key, -1.0).to_bits(),
+                    new.arena.registry.get_value_or(key, -1.0).to_bits(),
+                    "paso={paso} key={key} get_value_or(-1.0)"
+                );
+                assert_eq!(
+                    regr_co!(old, cid, key, 0.0).to_bits(),
+                    regr_co!(new, cid, key, 0.0).to_bits(),
+                    "paso={paso} key={key} cid={cid} regr_co!(0.0)"
+                );
+                for &sym in &syms {
+                    assert!(
+                        new.arena.registry.get_scoped_strict(sym, key).is_none(),
+                        "paso={paso} reggc! no debe escribir simbolo '{sym}' para {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setreg2_paridad_bit_a_bit_26_claves_todas_secuencias() {
+        let mut old = EscritorRegistroTest::new(4);
+        let mut new = EscritorRegistroTest::new(4);
+        let gen_inicial = quantum_arena::symbol_registry::generacion();
+
+        // 1. Frio total y primer tick en moneda 0 (deja monedas 1 y 2 sin tocar)
+        assert_paridad_lectores_paso("frio_inicial", &mut old, &mut new);
+        aplicar_paso_26_claves(&mut old, &mut new, 0, "BTCUSDT", gen_inicial, 0.25, true);
+        assert_paridad_lectores_paso("frio_post_coin0", &mut old, &mut new);
+
+        // 2. Multi-moneda en moneda 1
+        aplicar_paso_26_claves(&mut old, &mut new, 1, "ETHUSDT", gen_inicial, -0.45, true);
+        assert_paridad_lectores_paso("multi_moneda_coin1", &mut old, &mut new);
+
+        // 3. Cambio de simbolo en moneda 0 con guarda de sym_gen caducada y renovada
+        let _guard = crate::GlobalModelTestGuard::new();
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("SOLUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["SOLUSDT".into(), "ETHUSDT".into()]);
+        let gen_nueva = quantum_arena::symbol_registry::generacion();
+        assert_ne!(gen_nueva, gen_inicial);
+
+        aplicar_paso_26_claves(&mut old, &mut new, 0, "SOLUSDT", gen_inicial, 0.85, true);
+        assert_paridad_lectores_paso("cambio_simbolo_sym_gen_caduca", &mut old, &mut new);
+
+        aplicar_paso_26_claves(&mut old, &mut new, 0, "SOLUSDT", gen_nueva, 0.62, true);
+        assert_paridad_lectores_paso("cambio_simbolo_sym_gen_nueva", &mut old, &mut new);
+
+        // 4. Moneda sin simbolo (sym == "") en coin 1 y coin 2
+        aplicar_paso_26_claves(&mut old, &mut new, 1, "", gen_nueva, -0.18, true);
+        aplicar_paso_26_claves(&mut old, &mut new, 2, "", gen_nueva, 0.91, true);
+        assert_paridad_lectores_paso("moneda_sin_simbolo", &mut old, &mut new);
+
+        // 5. NaN / +Inf / -Inf (incluye fallback C->G cuando coin0=NaN y coin1=finito)
+        aplicar_paso_26_claves(&mut old, &mut new, 0, "SOLUSDT", gen_nueva, f64::NAN, false);
+        assert_paridad_lectores_paso("nan_coin0", &mut old, &mut new);
+
+        aplicar_paso_26_claves(&mut old, &mut new, 1, "ETHUSDT", gen_nueva, 0.33, true);
+        assert_paridad_lectores_paso("nan_coin0_finito_coin1_fallback", &mut old, &mut new);
+
+        aplicar_paso_26_claves(
+            &mut old,
+            &mut new,
+            1,
+            "ETHUSDT",
+            gen_nueva,
+            f64::INFINITY,
+            false,
+        );
+        assert_paridad_lectores_paso("inf_coin1", &mut old, &mut new);
+
+        aplicar_paso_26_claves(
+            &mut old,
+            &mut new,
+            0,
+            "",
+            gen_nueva,
+            f64::NEG_INFINITY,
+            false,
+        );
+        assert_paridad_lectores_paso("neg_inf_coin0_sin_simbolo", &mut old, &mut new);
+
+        // 6. Recuperacion finita tras NaN/Inf
+        aplicar_paso_26_claves(&mut old, &mut new, 0, "BTCUSDT", gen_nueva, 0.44, true);
+        aplicar_paso_26_claves(&mut old, &mut new, 1, "ETHUSDT", gen_nueva, -0.11, true);
+        assert_paridad_lectores_paso("recuperacion_finita", &mut old, &mut new);
+    }
+
+    #[test]
+    fn setreg2_integracion_god_engine_core_ambitos_reales() {
+        let _guard = crate::GlobalModelTestGuard::new();
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into(), "ETHUSDT".into()]);
+        quantum_arena::feed_health::clear();
+
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        arena
+            .config
+            .observed_fees_required
+            .store(false, Ordering::Relaxed);
+        arena
+            .config
+            .live_maker_fee
+            .store(1.0 / 8192.0, Ordering::Relaxed);
+        arena
+            .config
+            .live_taker_fee
+            .store(1.0 / 2048.0, Ordering::Relaxed);
+
+        let mut core = GodEngineCore::new_auxiliar(Arc::clone(&arena));
+        core.swing_nn = None;
+        let omni = [0.0f64; 54];
+
+        // Fase 1: frio en BTCUSDT (coin 0), coin 1 (ETHUSDT) aun no tickea
+        core.process_tick_dual(
+            0,
+            60_000.0,
+            60_001.0,
+            12.0,
+            10.0,
+            1_700_000_001_000,
+            &omni,
+            false,
+            true,
+        );
+
+        let reg = &core.arena.registry;
+        for &k in &REGC_KEYS {
+            assert!(
+                reg.get_for_coin_strict(0, k).is_some(),
+                "regc! debe escribir coin 0: {k}"
+            );
+            assert!(
+                reg.get_value_fast(k).is_none(),
+                "regc! no debe escribir global: {k}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", k).is_none(),
+                "regc! no debe escribir BTCUSDT: {k}"
+            );
+        }
+        for &k in &REGG_KEYS {
+            assert!(
+                reg.get_value_fast(k).is_some(),
+                "regg! debe escribir global: {k}"
+            );
+            assert!(
+                reg.get_for_coin_strict(0, k).is_none(),
+                "regg! no debe escribir coin 0: {k}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", k).is_none(),
+                "regg! no debe escribir BTCUSDT: {k}"
+            );
+        }
+        for &k in &REGS_KEYS {
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", k).is_some(),
+                "regs! debe escribir BTCUSDT: {k}"
+            );
+            assert!(
+                reg.get_value_fast(k).is_none(),
+                "regs! no debe escribir global: {k}"
+            );
+            assert!(
+                reg.get_for_coin_strict(0, k).is_none(),
+                "regs! no debe escribir coin 0: {k}"
+            );
+        }
+        for &k in &REGGC_KEYS {
+            assert!(
+                reg.get_value_fast(k).is_some(),
+                "reggc! debe escribir global: {k}"
+            );
+            assert!(
+                reg.get_for_coin_strict(0, k).is_some(),
+                "reggc! debe escribir coin 0: {k}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", k).is_none(),
+                "reggc! no debe escribir BTCUSDT: {k}"
+            );
+            // Moneda 1 fria cae al ambito global en lecturas C->G
+            assert_eq!(
+                reg.get_for_coin_or(1, k, f64::NAN).to_bits(),
+                reg.get_value_or(k, f64::NAN).to_bits(),
+                "reggc! coin 1 fria debe caer a global: {k}"
+            );
+        }
+        for &k in &[
+            "price_velocity",
+            "conformal_alpha",
+            "ema_trend_swing",
+            "statarb_ou_zscore",
+            "navier_laminar_share",
+        ] {
+            assert!(
+                reg.get_value_fast(k).is_some(),
+                "reg3! conserva global: {k}"
+            );
+            assert!(
+                reg.get_for_coin_strict(0, k).is_some(),
+                "reg3! conserva coin 0: {k}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", k).is_some(),
+                "reg3! conserva BTCUSDT: {k}"
+            );
+        }
+
+        // Fase 2: cambio de simbolo en slot 0 -> SOLUSDT
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("SOLUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["SOLUSDT".into(), "ETHUSDT".into()]);
+        core.process_tick_dual(
+            0,
+            150.0,
+            150.1,
+            20.0,
+            18.0,
+            1_700_000_002_000,
+            &omni,
+            false,
+            true,
+        );
+
+        let reg = &core.arena.registry;
+        assert!(reg.get_scoped_strict("SOLUSDT", "statarb_beta").is_some());
+        assert!(reg.get_value_fast("statarb_beta").is_none());
+        assert!(reg.get_for_coin_strict(0, "statarb_beta").is_none());
+        for &k in &REGC_KEYS {
+            assert!(reg.get_scoped_strict("SOLUSDT", k).is_none());
+        }
+        for &k in &REGG_KEYS {
+            assert!(reg.get_scoped_strict("SOLUSDT", k).is_none());
+        }
+        for &k in &REGGC_KEYS {
+            assert!(reg.get_scoped_strict("SOLUSDT", k).is_none());
+        }
+
+        // Fase 3: moneda sin simbolo (slot 1 con "") sobre el mismo nucleo
+        quantum_arena::symbols::update_dynamic_universe(vec!["SOLUSDT".into(), String::new()]);
+        core.process_tick_dual(
+            1,
+            3_000.0,
+            3_001.0,
+            8.0,
+            9.0,
+            1_700_000_003_000,
+            &omni,
+            false,
+            true,
+        );
+
+        let reg = &core.arena.registry;
+        assert!(reg.get_scoped_strict("", "statarb_beta").is_none());
+        for &k in &REGC_KEYS {
+            assert!(reg.get_for_coin_strict(1, k).is_some());
+            assert!(reg.get_value_fast(k).is_none());
+        }
+        for &k in &REGGC_KEYS {
+            assert!(reg.get_for_coin_strict(1, k).is_some());
+            assert!(reg.get_value_fast(k).is_some());
+            assert!(reg.get_scoped_strict("", k).is_none());
+        }
+        for &k in &["price_velocity", "conformal_alpha", "statarb_ou_zscore"] {
+            assert!(reg.get_for_coin_strict(1, k).is_some());
+            assert!(reg.get_scoped_strict("", k).is_none());
+        }
     }
 }
