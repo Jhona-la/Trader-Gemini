@@ -148,6 +148,14 @@ pub struct ParameterHandle {
     generation: u64,
 }
 
+impl ParameterHandle {
+    /// REG3: generacion estructural con la que se resolvio este handle.
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 impl std::fmt::Debug for OmniscientRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OmniscientRegistry")

@@ -1361,48 +1361,115 @@ fn reg_key_idx(key: &str) -> Option<usize> {
     }
 }
 
-/// REG1 r2: handles de escritura al registro omnisciente cacheados por moneda.
-/// Arreglos fijos por indice de clave literal; `simbolo` se invalida cuando
-/// `quantum_arena::symbol_registry::generacion()` cambia (guarda CL-89).
+/// REG3: claves de `reg_key_idx` con al menos un escritor directo en
+/// produccion fuera de `RegCaches` (`set`, `set_for_coin`, `set_scoped`,
+/// `register_or_update`, `publicar_coherencia`), por lo que NO se deduplican.
+const CLAVES_EXCLUIDAS_DEDUP: [&str; 11] = [
+    "forest6_prob",
+    "forest6_ts_ms",
+    "hawkes_contagion_net_role",
+    "internal_discrepancy",
+    "lg22_cierres",
+    "lg22_estadistico",
+    "ls_account_ratio",
+    "macro_staleness_ms",
+    "qo_613_rho_tau",
+    "taker_ratio",
+    "vecm_zscore",
+];
+
+#[inline(always)]
+fn reg_clave_tiene_otro_escritor(key: &str) -> bool {
+    CLAVES_EXCLUIDAS_DEDUP.contains(&key)
+}
+
+/// REG3: ranura de escritura cacheada con deduplicacion bit a bit (`last_bits`).
+struct RegWriteSlot {
+    handle: Option<omniscient_registry::ParameterHandle>,
+    last_bits: u64,
+}
+
+impl RegWriteSlot {
+    const EMPTY: Self = Self {
+        handle: None,
+        last_bits: 0,
+    };
+}
+
+/// REG3: si la clave no tiene otro escritor en produccion, el handle sigue
+/// vigente respecto a `reg.generation()` y los bits IEEE-754 coinciden con
+/// `last_bits`, omite la escritura y devuelve `true`. Ante cualquier cambio de
+/// bits, handle frio o generacion nueva ejecuta `write_fn` y refresca `last_bits`.
+#[inline(always)]
+fn reg_write_dedup<F>(
+    reg: &omniscient_registry::OmniscientRegistry,
+    slot: &mut RegWriteSlot,
+    key: &'static str,
+    val: f64,
+    write_fn: F,
+) -> bool
+where
+    F: FnOnce(&mut Option<omniscient_registry::ParameterHandle>, f64),
+{
+    let bits = val.to_bits();
+    if !reg_clave_tiene_otro_escritor(key)
+        && slot.last_bits == bits
+        && slot
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.generation() == reg.generation())
+    {
+        return true;
+    }
+    write_fn(&mut slot.handle, val);
+    slot.last_bits = bits;
+    false
+}
+
+/// REG1 r2 + REG3: handles de escritura al registro omnisciente cacheados por
+/// moneda. Arreglos fijos por indice de clave literal; `simbolo` se invalida
+/// cuando `quantum_arena::symbol_registry::generacion()` cambia (guarda CL-89).
 struct RegCoinCache {
     /// ámbito "c{coin_id}:{key}"
-    moneda: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    moneda: [RegWriteSlot; REG_KEY_COUNT],
     /// CL-89: generacion de symbol_registry con la que se poblo `simbolo`.
     sym_gen: u64,
     /// ámbito "{sym}_{key}" (invalido si `sym_gen` difiere de la vigente)
-    simbolo: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    simbolo: [RegWriteSlot; REG_KEY_COUNT],
 }
 
 impl RegCoinCache {
     #[inline(always)]
     fn new() -> Self {
         Self {
-            moneda: std::array::from_fn(|_| None),
+            moneda: std::array::from_fn(|_| RegWriteSlot::EMPTY),
             sym_gen: 0,
-            simbolo: std::array::from_fn(|_| None),
+            simbolo: std::array::from_fn(|_| RegWriteSlot::EMPTY),
         }
     }
 }
 
-/// REG1 r2: caches de handles al registro omnisciente (global y por moneda).
+/// REG1 r2 + REG3: caches de handles al registro omnisciente (global y por moneda).
 struct RegCaches {
     /// ámbito global, indice fijo por clave literal
-    global: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    global: [RegWriteSlot; REG_KEY_COUNT],
     /// ámbitos por moneda, indexados por coin_id
     coin: Vec<RegCoinCache>,
+    /// REG3: contador de escrituras cacheadas omitidas por igualdad bit a bit.
+    dedup_skips: u64,
 }
 
 impl RegCaches {
     fn new(n_coins: usize) -> Self {
         Self {
-            global: std::array::from_fn(|_| None),
+            global: std::array::from_fn(|_| RegWriteSlot::EMPTY),
             coin: (0..n_coins).map(|_| RegCoinCache::new()).collect(),
+            dedup_skips: 0,
         }
     }
 }
 
-/// REG1: `registry.set(key, val)` con handle cacheado (la clave se resuelve
-/// una sola vez; despues se escribe sin buscar en el SkipMap).
+/// REG1 + REG3: `registry.set(key, val)` con handle cacheado y dedup bit a bit.
 #[inline(always)]
 fn reg_set_g(
     reg: &omniscient_registry::OmniscientRegistry,
@@ -1410,13 +1477,21 @@ fn reg_set_g(
     key: &'static str,
     val: f64,
 ) {
-    match reg_key_idx(key) {
-        Some(i) => reg.set_cached(key, &mut caches.global[i], val),
-        None => reg.set(key, val),
+    let skipped = match reg_key_idx(key) {
+        Some(i) => reg_write_dedup(reg, &mut caches.global[i], key, val, |h, v| {
+            reg.set_cached(key, h, v);
+        }),
+        None => {
+            reg.set(key, val);
+            false
+        }
+    };
+    if skipped {
+        caches.dedup_skips += 1;
     }
 }
 
-/// REG1: `registry.set_for_coin(coin_id, key, val)` con handle cacheado.
+/// REG1 + REG3: `registry.set_for_coin(coin_id, key, val)` con handle cacheado y dedup bit a bit.
 #[inline(always)]
 fn reg_set_c(
     reg: &omniscient_registry::OmniscientRegistry,
@@ -1428,13 +1503,27 @@ fn reg_set_c(
     if caches.coin.len() <= coin_id {
         caches.coin.resize_with(coin_id + 1, RegCoinCache::new);
     }
-    match reg_key_idx(key) {
-        Some(i) => reg.set_for_coin_cached(coin_id, key, &mut caches.coin[coin_id].moneda[i], val),
-        None => reg.set_for_coin(coin_id, key, val),
+    let skipped = match reg_key_idx(key) {
+        Some(i) => reg_write_dedup(
+            reg,
+            &mut caches.coin[coin_id].moneda[i],
+            key,
+            val,
+            |h, v| {
+                reg.set_for_coin_cached(coin_id, key, h, v);
+            },
+        ),
+        None => {
+            reg.set_for_coin(coin_id, key, val);
+            false
+        }
+    };
+    if skipped {
+        caches.dedup_skips += 1;
     }
 }
 
-/// REG1: `registry.set_scoped(sym, key, val)` con handle cacheado.
+/// REG1 + REG3: `registry.set_scoped(sym, key, val)` con handle cacheado y dedup bit a bit.
 /// `sym_gen` es `symbol_registry::generacion()` leida con Acquire antes de
 /// tomar `sym`: si difiere de la guardada, el ambito "{sym}_{key}" puede
 /// apuntar a un simbolo que ya no es el del coin_id y se descarta (guarda 3).
@@ -1451,14 +1540,24 @@ fn reg_set_s(
     if caches.coin.len() <= coin_id {
         caches.coin.resize_with(coin_id + 1, RegCoinCache::new);
     }
-    let cc = &mut caches.coin[coin_id];
-    if cc.sym_gen != sym_gen {
-        cc.simbolo = std::array::from_fn(|_| None);
-        cc.sym_gen = sym_gen;
-    }
-    match reg_key_idx(key) {
-        Some(i) => reg.set_scoped_cached(sym, key, &mut cc.simbolo[i], val),
-        None => reg.set_scoped(sym, key, val),
+    let skipped = {
+        let cc = &mut caches.coin[coin_id];
+        if cc.sym_gen != sym_gen {
+            cc.simbolo = std::array::from_fn(|_| RegWriteSlot::EMPTY);
+            cc.sym_gen = sym_gen;
+        }
+        match reg_key_idx(key) {
+            Some(i) => reg_write_dedup(reg, &mut cc.simbolo[i], key, val, |h, v| {
+                reg.set_scoped_cached(sym, key, h, v);
+            }),
+            None => {
+                reg.set_scoped(sym, key, val);
+                false
+            }
+        }
+    };
+    if skipped {
+        caches.dedup_skips += 1;
     }
 }
 
@@ -1466,8 +1565,9 @@ fn reg_set_s(
 /// âmbitos (global, por moneda y por simbolo) con handles cacheados.
 /// Funciones libres para no tomar `&mut self` entero: solo se piden prestados
 /// `self.arena.registry` y `self.reg_caches` (prestamos disjuntos de campo).
-/// SETREG2: escribe global y por moneda (omitiendo simbolo) manteniendo el
-/// orden exacto `global -> coin_id` de `reg_set3`.
+/// SETREG2 + REG3: escribe global y por moneda (omitiendo simbolo) manteniendo
+/// el orden exacto `global -> coin_id` de `reg_set3`, con deduplicacion bit a
+/// bit via `reg_set_g` y `reg_set_c` (`reg_write_dedup`).
 #[inline(always)]
 fn reg_set_gc(
     reg: &omniscient_registry::OmniscientRegistry,
@@ -1480,8 +1580,9 @@ fn reg_set_gc(
     reg_set_c(reg, caches, coin_id, key, val);
 }
 
-/// SETREG2: escribe solo por simbolo (cuando `!sym.is_empty()`) con la
-/// misma guarda de `sym_gen` y orden que la tercera rama de `reg_set3`.
+/// SETREG2 + REG3: escribe solo por simbolo (cuando `!sym.is_empty()`) con la
+/// misma guarda de `sym_gen` y orden que la tercera rama de `reg_set3`, y
+/// deduplica bit a bit via `reg_set_s` (`reg_write_dedup`).
 #[inline(always)]
 fn reg_set_sn(
     reg: &omniscient_registry::OmniscientRegistry,
@@ -16336,5 +16437,1370 @@ mod setreg2_ambitos_bit_a_bit_tests {
             assert!(reg.get_for_coin_strict(1, k).is_some());
             assert!(reg.get_scoped_strict("", k).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod reg3_dedup_tests {
+    //! REG3 r2: paridad bit a bit de `reg_set_g` / `reg_set_c` / `reg_set_s` /
+    //! `reg_set_gc` / `reg_set_sn` (macros `regg!` / `regc!` / `reg3!` /
+    //! `reggc!` / `regs!`) con deduplicacion frente al camino antiguo sin
+    //! deduplicacion, verificando todos los lectores (incluidos los cacheados de
+    //! REG2), manejo de `generation`, `sym_gen`, moneda nueva, `-0.0`/`+0.0`,
+    //! `NaN`, `Parameter::timestamp` y exclusiones `(1c)`.
+    use super::*;
+
+    struct RegCoinCacheAntiguo {
+        moneda: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+        sym_gen: u64,
+        simbolo: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    }
+
+    impl RegCoinCacheAntiguo {
+        fn new() -> Self {
+            Self {
+                moneda: std::array::from_fn(|_| None),
+                sym_gen: 0,
+                simbolo: std::array::from_fn(|_| None),
+            }
+        }
+    }
+
+    struct RegCachesAntiguo {
+        global: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+        coin: Vec<RegCoinCacheAntiguo>,
+    }
+
+    impl RegCachesAntiguo {
+        fn new(n_coins: usize) -> Self {
+            Self {
+                global: std::array::from_fn(|_| None),
+                coin: (0..n_coins).map(|_| RegCoinCacheAntiguo::new()).collect(),
+            }
+        }
+    }
+
+    /// Copia literal del camino anterior sin deduplicacion para ambito global.
+    fn reg_set_g_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        key: &'static str,
+        val: f64,
+    ) {
+        match reg_key_idx(key) {
+            Some(i) => reg.set_cached(key, &mut caches.global[i], val),
+            None => reg.set(key, val),
+        }
+    }
+
+    /// Copia literal del camino anterior sin deduplicacion para ambito moneda.
+    fn reg_set_c_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        coin_id: usize,
+        key: &'static str,
+        val: f64,
+    ) {
+        if caches.coin.len() <= coin_id {
+            caches
+                .coin
+                .resize_with(coin_id + 1, RegCoinCacheAntiguo::new);
+        }
+        match reg_key_idx(key) {
+            Some(i) => {
+                reg.set_for_coin_cached(coin_id, key, &mut caches.coin[coin_id].moneda[i], val)
+            }
+            None => reg.set_for_coin(coin_id, key, val),
+        }
+    }
+
+    /// Copia literal del camino anterior sin deduplicacion para ambito simbolo.
+    fn reg_set_s_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        coin_id: usize,
+        sym: &str,
+        sym_gen: u64,
+        key: &'static str,
+        val: f64,
+    ) {
+        if caches.coin.len() <= coin_id {
+            caches
+                .coin
+                .resize_with(coin_id + 1, RegCoinCacheAntiguo::new);
+        }
+        let cc = &mut caches.coin[coin_id];
+        if cc.sym_gen != sym_gen {
+            cc.simbolo = std::array::from_fn(|_| None);
+            cc.sym_gen = sym_gen;
+        }
+        match reg_key_idx(key) {
+            Some(i) => reg.set_scoped_cached(sym, key, &mut cc.simbolo[i], val),
+            None => reg.set_scoped(sym, key, val),
+        }
+    }
+
+    /// Copia literal de `reg_set3` sin deduplicacion.
+    fn reg_set3_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        coin_id: usize,
+        sym: &str,
+        sym_gen: u64,
+        key: &'static str,
+        val: f64,
+    ) {
+        reg_set_g_antiguo(reg, caches, key, val);
+        reg_set_c_antiguo(reg, caches, coin_id, key, val);
+        if !sym.is_empty() {
+            reg_set_s_antiguo(reg, caches, coin_id, sym, sym_gen, key, val);
+        }
+    }
+
+    /// Copia literal de `reg_set_gc` (SETREG2) sin deduplicacion.
+    fn reg_set_gc_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        coin_id: usize,
+        key: &'static str,
+        val: f64,
+    ) {
+        reg_set_g_antiguo(reg, caches, key, val);
+        reg_set_c_antiguo(reg, caches, coin_id, key, val);
+    }
+
+    /// Copia literal de `reg_set_sn` (SETREG2) sin deduplicacion.
+    fn reg_set_sn_antiguo(
+        reg: &omniscient_registry::OmniscientRegistry,
+        caches: &mut RegCachesAntiguo,
+        coin_id: usize,
+        sym: &str,
+        sym_gen: u64,
+        key: &'static str,
+        val: f64,
+    ) {
+        if !sym.is_empty() {
+            reg_set_s_antiguo(reg, caches, coin_id, sym, sym_gen, key, val);
+        }
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() >> 32) as usize % bound
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_paridad_lectores_to_bits(
+        core_nuevo: &mut GodEngineCore,
+        reg_antiguo: &omniscient_registry::OmniscientRegistry,
+        read_caches_antiguo: &mut RegReadCaches,
+        coin_id: usize,
+        sym: &str,
+        sym_gen: u64,
+        key: &'static str,
+        etiqueta: &str,
+    ) {
+        let def = -999.25_f64;
+        let reg_n = &core_nuevo.arena.registry;
+        assert_eq!(
+            reg_n.get_value_fast(key).map(f64::to_bits),
+            reg_antiguo.get_value_fast(key).map(f64::to_bits),
+            "get_value_fast {etiqueta} {key}"
+        );
+        assert_eq!(
+            reg_n.get_for_coin_or(coin_id, key, def).to_bits(),
+            reg_antiguo.get_for_coin_or(coin_id, key, def).to_bits(),
+            "get_for_coin_or {etiqueta} coin={coin_id} {key}"
+        );
+        assert_eq!(
+            reg_n.get_scoped_value_or(sym, key, def).to_bits(),
+            reg_antiguo.get_scoped_value_or(sym, key, def).to_bits(),
+            "get_scoped_value_or {etiqueta} sym={sym} {key}"
+        );
+        if !sym.is_empty() {
+            assert_eq!(
+                reg_n.get_scoped_strict(sym, key).map(f64::to_bits),
+                reg_antiguo.get_scoped_strict(sym, key).map(f64::to_bits),
+                "get_scoped_strict {etiqueta} sym={sym} {key}"
+            );
+        }
+        assert_eq!(
+            reg_n.get_for_coin_strict(coin_id, key).map(f64::to_bits),
+            reg_antiguo
+                .get_for_coin_strict(coin_id, key)
+                .map(f64::to_bits),
+            "get_for_coin_strict {etiqueta} coin={coin_id} {key}"
+        );
+
+        // Lecturas cacheadas de REG2 (macros + helpers).
+        let rf_n = regr_f!(core_nuevo, key).map(f64::to_bits);
+        let rf_a = reg_read_f(reg_antiguo, read_caches_antiguo, key).map(f64::to_bits);
+        assert_eq!(rf_n, rf_a, "regr_f! {etiqueta} {key}");
+
+        let rgo_n = regr_go!(core_nuevo, key, def).to_bits();
+        let rgo_a = reg_read_go(reg_antiguo, read_caches_antiguo, key, def).to_bits();
+        assert_eq!(rgo_n, rgo_a, "regr_go! {etiqueta} {key}");
+
+        let rco_n = regr_co!(core_nuevo, coin_id, key, def).to_bits();
+        let rco_a = reg_read_co(reg_antiguo, read_caches_antiguo, coin_id, key, def).to_bits();
+        assert_eq!(rco_n, rco_a, "regr_co! {etiqueta} coin={coin_id} {key}");
+
+        let rcso_n = regr_cso!(core_nuevo, coin_id, key, def).to_bits();
+        let rcso_a = reg_read_cso(reg_antiguo, read_caches_antiguo, coin_id, key, def).to_bits();
+        assert_eq!(rcso_n, rcso_a, "regr_cso! {etiqueta} coin={coin_id} {key}");
+
+        let rso_n = regr_so!(core_nuevo, coin_id, sym, sym_gen, key, def).to_bits();
+        let rso_a = reg_read_so(
+            reg_antiguo,
+            read_caches_antiguo,
+            coin_id,
+            sym,
+            sym_gen,
+            key,
+            def,
+        )
+        .to_bits();
+        assert_eq!(rso_n, rso_a, "regr_so! {etiqueta} sym={sym} {key}");
+    }
+
+    #[test]
+    fn reg3_dedup_bit_a_bit_lcg_y_bordes_contra_antiguo() {
+        let mut core_nuevo = GodEngineCore::new_auxiliar(GlobalArena::build_in_own_stack(13.0));
+        let arena_antiguo = GlobalArena::build_in_own_stack(13.0);
+        let reg_antiguo = &arena_antiguo.registry;
+        let mut caches_antiguo = RegCachesAntiguo::new(quantum_arena::state::MAX_COINS);
+        let mut read_caches_antiguo = RegReadCaches::new(quantum_arena::state::MAX_COINS);
+
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_0123);
+
+        // Fase A: secuencia dirigida de bordes obligatorios.
+        #[derive(Clone, Copy)]
+        enum Op {
+            G,
+            C,
+            T,
+        }
+        let bordes: [(Op, usize, &str, u64, &'static str, f64, bool); 24] = [
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", 0.0, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", 0.0, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", -0.0, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", -0.0, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", 0.0, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", f64::NAN, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", f64::NAN, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", nan_payload, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", nan_payload, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", f64::INFINITY, false),
+            (Op::T, 0, "BTCUSDT", 1, "mid_price", f64::INFINITY, false),
+            (Op::G, 0, "BTCUSDT", 1, "conformal_alpha", 0.10, false),
+            (Op::G, 0, "BTCUSDT", 1, "conformal_alpha", 0.10, false),
+            (Op::C, 0, "BTCUSDT", 1, "atr_pct", 0.0025, false),
+            (Op::C, 0, "BTCUSDT", 1, "atr_pct", 0.0025, false),
+            (Op::T, 0, "ETHUSDT", 2, "mid_price", f64::INFINITY, false),
+            (Op::T, 0, "ETHUSDT", 2, "mid_price", f64::INFINITY, false),
+            (Op::T, 1, "SOLUSDT", 1, "mid_price", f64::INFINITY, false),
+            (Op::T, 70, "BNBUSDT", 1, "mid_price", 0.0, false),
+            (Op::T, 70, "BNBUSDT", 1, "mid_price", 0.0, false),
+            (Op::T, 0, "ETHUSDT", 2, "mid_price", f64::INFINITY, true),
+            (Op::T, 0, "ETHUSDT", 2, "mid_price", f64::INFINITY, false),
+            (Op::G, 0, "ETHUSDT", 2, "conformal_alpha", 0.10, true),
+            (Op::C, 0, "ETHUSDT", 2, "reg3_clave_fuera_tabla", 3.5, false),
+        ];
+
+        for (step, &(op, coin_id, sym, sym_gen, key, val, bump_gen)) in bordes.iter().enumerate() {
+            let ts = 1_700_000_000_000_i64 + (step as i64) * 100;
+            core_nuevo.arena.registry.update_event_time(ts);
+            reg_antiguo.update_event_time(ts);
+            if bump_gen {
+                let extra = if step == 20 {
+                    "reg3_ext_set_borde"
+                } else {
+                    "reg3_ext_register_borde"
+                };
+                if step == 20 {
+                    core_nuevo.arena.registry.set(extra, 1.0);
+                    reg_antiguo.set(extra, 1.0);
+                } else {
+                    let p_n = omniscient_registry::Parameter::new(
+                        extra,
+                        omniscient_registry::ParameterKind::Adaptive,
+                        2.0,
+                        "test",
+                    );
+                    let p_a = omniscient_registry::Parameter::new(
+                        extra,
+                        omniscient_registry::ParameterKind::Adaptive,
+                        2.0,
+                        "test",
+                    );
+                    let _ = core_nuevo.arena.registry.register(p_n);
+                    let _ = reg_antiguo.register(p_a);
+                }
+            }
+            match op {
+                Op::G => {
+                    regg!(core_nuevo, key, val);
+                    reg_set_g_antiguo(reg_antiguo, &mut caches_antiguo, key, val);
+                }
+                Op::C => {
+                    regc!(core_nuevo, coin_id, key, val);
+                    reg_set_c_antiguo(reg_antiguo, &mut caches_antiguo, coin_id, key, val);
+                }
+                Op::T => {
+                    reg3!(core_nuevo, coin_id, sym, sym_gen, key, val);
+                    reg_set3_antiguo(
+                        reg_antiguo,
+                        &mut caches_antiguo,
+                        coin_id,
+                        sym,
+                        sym_gen,
+                        key,
+                        val,
+                    );
+                }
+            }
+            assert_paridad_lectores_to_bits(
+                &mut core_nuevo,
+                reg_antiguo,
+                &mut read_caches_antiguo,
+                coin_id,
+                sym,
+                sym_gen,
+                key,
+                &format!("borde#{step}"),
+            );
+        }
+
+        // Segunda escritura identica de clave no indexada tampoco rompe paridad.
+        regc!(core_nuevo, 0, "reg3_clave_fuera_tabla", 3.5);
+        reg_set_c_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "reg3_clave_fuera_tabla",
+            3.5,
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "reg3_clave_fuera_tabla",
+            "fuera_tabla_rep",
+        );
+
+        // Fase B: 500 iteraciones LCG mezclando las 3 macros, cambio de simbolo,
+        // moneda nueva, alta de clave entre medias, NaN repetido y -0.0/0.0.
+        const KEYS: [&str; 8] = [
+            "mid_price",
+            "atr_pct",
+            "cvpin",
+            "conformal_alpha",
+            "ml_model_base",
+            "hawkes_intensity",
+            "vecm_zscore",
+            "qo_613_rho_tau",
+        ];
+        const COINS: [usize; 4] = [0, 1, 2, 70];
+        const SYMS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"];
+        let especiales = [
+            0.0_f64,
+            -0.0_f64,
+            1.5_f64,
+            100.5_f64,
+            100.5_f64 + f64::EPSILON,
+            f64::NAN,
+            nan_payload,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -42.125_f64,
+        ];
+
+        let mut rng = Lcg(0xA692_2026_1201_0900);
+        let mut sym_idx_por_coin = [0usize, 1usize, 2usize, 3usize];
+        let mut sym_gen_por_coin = [10u64, 10u64, 10u64, 10u64];
+        let mut ultimo_val = [0.0_f64; 8];
+
+        for step in 0..500usize {
+            let ts = 1_700_000_010_000_i64 + (step as i64) * 50;
+            core_nuevo.arena.registry.update_event_time(ts);
+            reg_antiguo.update_event_time(ts);
+
+            if step > 0 && step.is_multiple_of(83) {
+                let ext = format!("reg3_lcg_ext_{step}");
+                core_nuevo.arena.registry.set(&ext, step as f64);
+                reg_antiguo.set(&ext, step as f64);
+            }
+            if step > 0 && step.is_multiple_of(47) {
+                let c_slot = rng.next_usize(COINS.len());
+                sym_idx_por_coin[c_slot] = (sym_idx_por_coin[c_slot] + 1) % SYMS.len();
+                sym_gen_por_coin[c_slot] += 1;
+            }
+
+            let c_slot = rng.next_usize(COINS.len());
+            let coin_id = COINS[c_slot];
+            let sym = SYMS[sym_idx_por_coin[c_slot]];
+            let sym_gen = sym_gen_por_coin[c_slot];
+            let k_idx = rng.next_usize(KEYS.len());
+            let key = KEYS[k_idx];
+
+            let selector = rng.next_usize(100);
+            let val = if selector < 62 {
+                ultimo_val[k_idx]
+            } else if selector < 88 {
+                especiales[rng.next_usize(especiales.len())]
+            } else {
+                ((rng.next_u64() >> 11) as f64) * 1e-12 - 10.0
+            };
+            ultimo_val[k_idx] = val;
+
+            match rng.next_usize(3) {
+                0 => {
+                    regg!(core_nuevo, key, val);
+                    reg_set_g_antiguo(reg_antiguo, &mut caches_antiguo, key, val);
+                }
+                1 => {
+                    regc!(core_nuevo, coin_id, key, val);
+                    reg_set_c_antiguo(reg_antiguo, &mut caches_antiguo, coin_id, key, val);
+                }
+                _ => {
+                    reg3!(core_nuevo, coin_id, sym, sym_gen, key, val);
+                    reg_set3_antiguo(
+                        reg_antiguo,
+                        &mut caches_antiguo,
+                        coin_id,
+                        sym,
+                        sym_gen,
+                        key,
+                        val,
+                    );
+                }
+            }
+
+            assert_paridad_lectores_to_bits(
+                &mut core_nuevo,
+                reg_antiguo,
+                &mut read_caches_antiguo,
+                coin_id,
+                sym,
+                sym_gen,
+                key,
+                &format!("lcg#{step}"),
+            );
+        }
+
+        assert!(
+            core_nuevo.reg_caches.dedup_skips > 0,
+            "debe contar escrituras saltadas > 0"
+        );
+    }
+
+    #[test]
+    fn reg3_timestamp_no_avanza_en_salto_y_si_en_renovacion() {
+        let mut core = GodEngineCore::new_auxiliar(GlobalArena::build_in_own_stack(13.0));
+        let ts_de = |c: &GodEngineCore, nombre: &str| -> i64 {
+            c.arena
+                .registry
+                .get(nombre, "test_reg3")
+                .expect("clave debe existir")
+                .get_timestamp()
+        };
+
+        // 1) Alta inicial de 0.0 en los tres ambitos: registra mid_price (gen=1),
+        //    c0:mid_price (gen=2) y BTCUSDT_mid_price (gen=3), sin saltos.
+        core.arena.registry.update_event_time(1_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", 0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 0);
+        assert_eq!(ts_de(&core, "mid_price"), 1_000);
+        assert_eq!(ts_de(&core, "c0:mid_price"), 1_000);
+        assert_eq!(ts_de(&core, "BTCUSDT_mid_price"), 1_000);
+
+        // 2a) Primera repeticion inmediata: las altas de moneda y simbolo subieron
+        //     generation() a 3, asi que global (gen=1) y moneda (gen=2) refrescan
+        //     su handle (sin saltar) y solo simbolo (gen=3) salta (+1).
+        core.arena.registry.update_event_time(1_500);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", 0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 1);
+        assert_eq!(ts_de(&core, "mid_price"), 1_500);
+        assert_eq!(ts_de(&core, "c0:mid_price"), 1_500);
+        assert_eq!(ts_de(&core, "BTCUSDT_mid_price"), 1_000);
+
+        // 2b) Ya con los 3 handles en gen=3: repetir 0.0 salta los 3 y congela timestamps.
+        core.arena.registry.update_event_time(2_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", 0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 4);
+        assert_eq!(ts_de(&core, "mid_price"), 1_500);
+        assert_eq!(ts_de(&core, "c0:mid_price"), 1_500);
+        assert_eq!(ts_de(&core, "BTCUSDT_mid_price"), 1_000);
+
+        // 3) -0.0 difiere de +0.0 en bits: escribe y actualiza timestamp.
+        core.arena.registry.update_event_time(3_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", -0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 4);
+        assert_eq!(
+            core.arena
+                .registry
+                .get_value_fast("mid_price")
+                .unwrap()
+                .to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(ts_de(&core, "mid_price"), 3_000);
+
+        // 4) Repeticion de -0.0 salta (+3); cambio a +0.0 vuelve a escribir.
+        core.arena.registry.update_event_time(4_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", -0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 7);
+        assert_eq!(ts_de(&core, "mid_price"), 3_000);
+
+        core.arena.registry.update_event_time(5_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", 0.0);
+        assert_eq!(core.reg_caches.dedup_skips, 7);
+        assert_eq!(ts_de(&core, "mid_price"), 5_000);
+
+        // 5) NaN repetido se salta (+3) tras la primera escritura.
+        core.arena.registry.update_event_time(6_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 7);
+        assert_eq!(ts_de(&core, "mid_price"), 6_000);
+
+        core.arena.registry.update_event_time(7_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 10);
+        assert_eq!(ts_de(&core, "mid_price"), 6_000);
+
+        // 6) Alta de clave nueva sube generation(): con el MISMO valor (NaN),
+        //    no se salta ninguna de las 3 escrituras y los handles se renuevan.
+        core.arena.registry.set("reg3_clave_nueva_gen", 1.0);
+        core.arena.registry.update_event_time(8_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 10);
+        assert_eq!(ts_de(&core, "mid_price"), 8_000);
+        assert_eq!(ts_de(&core, "c0:mid_price"), 8_000);
+        assert_eq!(ts_de(&core, "BTCUSDT_mid_price"), 8_000);
+
+        // Siguiente repeticion ya con handles renovados vuelve a saltar (+3).
+        core.arena.registry.update_event_time(9_000);
+        reg3!(core, 0, "BTCUSDT", 1, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 13);
+        assert_eq!(ts_de(&core, "mid_price"), 8_000);
+
+        // 7) Rotacion sym_gen en coin 0 ("ETHUSDT") con mismo valor: global y
+        //    moneda saltan (+2), simbolo nuevo inserta ETHUSDT_mid_price (gen sube a 5).
+        core.arena.registry.update_event_time(10_000);
+        reg3!(core, 0, "ETHUSDT", 2, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 15);
+        assert_eq!(ts_de(&core, "ETHUSDT_mid_price"), 10_000);
+
+        // Primera repeticion: global/moneda refrescan a gen=5; simbolo salta (+1).
+        core.arena.registry.update_event_time(10_500);
+        reg3!(core, 0, "ETHUSDT", 2, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 16);
+        assert_eq!(ts_de(&core, "ETHUSDT_mid_price"), 10_000);
+
+        // Segunda repeticion con los 3 handles en gen=5: saltan los 3 (+3).
+        core.arena.registry.update_event_time(11_000);
+        reg3!(core, 0, "ETHUSDT", 2, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 19);
+        assert_eq!(ts_de(&core, "ETHUSDT_mid_price"), 10_000);
+
+        // 8) Moneda nueva (coin_id = 1) con mismo valor: global salta (+1),
+        //    moneda 1 y simbolo "SOLUSDT" SI escriben (gen sube a 7).
+        core.arena.registry.update_event_time(12_000);
+        reg3!(core, 1, "SOLUSDT", 1, "mid_price", f64::NAN);
+        assert_eq!(core.reg_caches.dedup_skips, 20);
+        assert_eq!(ts_de(&core, "c1:mid_price"), 12_000);
+        assert_eq!(ts_de(&core, "SOLUSDT_mid_price"), 12_000);
+
+        // 9) regg! y regc! tambien saltan al repetir y respetan generation().
+        //    Primero registran conformal_alpha (gen=8) y c0:atr_pct (gen=9);
+        //    en 13_500 global refresca a gen=9 y moneda salta (+1); en 14_000 ambos saltan (+2).
+        core.arena.registry.update_event_time(13_000);
+        regg!(core, "conformal_alpha", 0.2);
+        regc!(core, 0, "atr_pct", 0.01);
+        assert_eq!(core.reg_caches.dedup_skips, 20);
+
+        core.arena.registry.update_event_time(13_500);
+        regg!(core, "conformal_alpha", 0.2);
+        regc!(core, 0, "atr_pct", 0.01);
+        assert_eq!(core.reg_caches.dedup_skips, 21);
+        assert_eq!(ts_de(&core, "conformal_alpha"), 13_500);
+        assert_eq!(ts_de(&core, "c0:atr_pct"), 13_000);
+
+        core.arena.registry.update_event_time(14_000);
+        regg!(core, "conformal_alpha", 0.2);
+        regc!(core, 0, "atr_pct", 0.01);
+        assert_eq!(core.reg_caches.dedup_skips, 23);
+        assert_eq!(ts_de(&core, "conformal_alpha"), 13_500);
+        assert_eq!(ts_de(&core, "c0:atr_pct"), 13_000);
+
+        core.arena.registry.set("reg3_clave_nueva_gen_2", 1.0);
+        core.arena.registry.update_event_time(15_000);
+        regg!(core, "conformal_alpha", 0.2);
+        regc!(core, 0, "atr_pct", 0.01);
+        assert_eq!(core.reg_caches.dedup_skips, 23);
+        assert_eq!(ts_de(&core, "conformal_alpha"), 15_000);
+        assert_eq!(ts_de(&core, "c0:atr_pct"), 15_000);
+    }
+
+    #[test]
+    fn reg3_claves_excluidas_por_otro_escritor_nunca_se_saltan() {
+        assert_eq!(CLAVES_EXCLUIDAS_DEDUP.len(), 11);
+        let mut core_nuevo = GodEngineCore::new_auxiliar(GlobalArena::build_in_own_stack(13.0));
+        let arena_antiguo = GlobalArena::build_in_own_stack(13.0);
+        let reg_antiguo = &arena_antiguo.registry;
+        let mut caches_antiguo = RegCachesAntiguo::new(quantum_arena::state::MAX_COINS);
+        let mut read_caches_antiguo = RegReadCaches::new(quantum_arena::state::MAX_COINS);
+
+        for (i, &key) in CLAVES_EXCLUIDAS_DEDUP.iter().enumerate() {
+            assert!(
+                reg_key_idx(key).is_some(),
+                "clave excluida fuera de reg_key_idx: {key}"
+            );
+            assert!(reg_clave_tiene_otro_escritor(key));
+
+            let ts1 = 20_000_i64 + (i as i64) * 100;
+            core_nuevo.arena.registry.update_event_time(ts1);
+            reg_antiguo.update_event_time(ts1);
+            reg3!(core_nuevo, 0, "BTCUSDT", 1, key, 1.25);
+            reg_set3_antiguo(reg_antiguo, &mut caches_antiguo, 0, "BTCUSDT", 1, key, 1.25);
+
+            // Otro escritor externo pisa global, moneda y simbolo.
+            let ts2 = ts1 + 10;
+            core_nuevo.arena.registry.update_event_time(ts2);
+            reg_antiguo.update_event_time(ts2);
+            core_nuevo.arena.registry.set(key, 9.75);
+            reg_antiguo.set(key, 9.75);
+            core_nuevo.arena.registry.set_for_coin(0, key, 9.75);
+            reg_antiguo.set_for_coin(0, key, 9.75);
+            core_nuevo.arena.registry.set_scoped("BTCUSDT", key, 9.75);
+            reg_antiguo.set_scoped("BTCUSDT", key, 9.75);
+
+            // Al repetir 1.25 por reg3!, NO se salta: restaura 1.25 igual que antiguo.
+            let ts3 = ts1 + 20;
+            core_nuevo.arena.registry.update_event_time(ts3);
+            reg_antiguo.update_event_time(ts3);
+            reg3!(core_nuevo, 0, "BTCUSDT", 1, key, 1.25);
+            reg_set3_antiguo(reg_antiguo, &mut caches_antiguo, 0, "BTCUSDT", 1, key, 1.25);
+
+            assert_eq!(core_nuevo.reg_caches.dedup_skips, 0, "no debe saltar {key}");
+            assert_eq!(
+                core_nuevo
+                    .arena
+                    .registry
+                    .get(key, "test_excl")
+                    .unwrap()
+                    .get_timestamp(),
+                ts3
+            );
+            assert_paridad_lectores_to_bits(
+                &mut core_nuevo,
+                reg_antiguo,
+                &mut read_caches_antiguo,
+                0,
+                "BTCUSDT",
+                1,
+                key,
+                &format!("excluida#{i}"),
+            );
+        }
+    }
+
+    #[test]
+    fn reg3_reggc_y_regs_paridad_y_saltos_contra_antiguo() {
+        let mut core_nuevo = GodEngineCore::new_auxiliar(GlobalArena::build_in_own_stack(13.0));
+        let arena_antiguo = GlobalArena::build_in_own_stack(13.0);
+        let reg_antiguo = &arena_antiguo.registry;
+        let mut caches_antiguo = RegCachesAntiguo::new(quantum_arena::state::MAX_COINS);
+        let mut read_caches_antiguo = RegReadCaches::new(quantum_arena::state::MAX_COINS);
+        let ts_de = |c: &GodEngineCore, nombre: &str| -> i64 {
+            c.arena
+                .registry
+                .get(nombre, "test_reg3_gc_sn")
+                .expect("clave debe existir")
+                .get_timestamp()
+        };
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_0123);
+
+        // 0) Frio con reggc!: escribe global (gen=1) y moneda 0 (gen=2), nunca simbolo.
+        core_nuevo.arena.registry.update_event_time(1_000);
+        reg_antiguo.update_event_time(1_000);
+        reggc!(core_nuevo, 0, "ml_prob", 0.25);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", 0.25);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 0);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 1_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 1_000);
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_scoped_strict("BTCUSDT", "ml_prob")
+                .is_none()
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_frio",
+        );
+
+        // 1) Primera repeticion de reggc!: global (gen=1) refresca a gen=2, moneda salta (+1).
+        core_nuevo.arena.registry.update_event_time(1_500);
+        reg_antiguo.update_event_time(1_500);
+        reggc!(core_nuevo, 0, "ml_prob", 0.25);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", 0.25);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 1);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 1_500);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 1_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_rep1",
+        );
+
+        // 2) Segunda repeticion de reggc!: ambos saltan (+2 -> 3) y congelan timestamps.
+        core_nuevo.arena.registry.update_event_time(2_000);
+        reg_antiguo.update_event_time(2_000);
+        reggc!(core_nuevo, 0, "ml_prob", 0.25);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", 0.25);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 3);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 1_500);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 1_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_rep2",
+        );
+
+        // 3) Frio con regs!: escribe solo simbolo (gen=3), nunca global ni moneda.
+        core_nuevo.arena.registry.update_event_time(3_000);
+        reg_antiguo.update_event_time(3_000);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", 0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 3);
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_value_fast("statarb_beta")
+                .is_none()
+        );
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_for_coin_strict(0, "statarb_beta")
+                .is_none()
+        );
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 3_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_frio",
+        );
+
+        // 4) Repeticion de +0.0 en regs! salta (+1 -> 4).
+        core_nuevo.arena.registry.update_event_time(3_500);
+        reg_antiguo.update_event_time(3_500);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", 0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 4);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 3_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_rep_pos0",
+        );
+
+        // 5) -0.0 en regs! difiere de +0.0 en bits: escribe y actualiza timestamp.
+        core_nuevo.arena.registry.update_event_time(4_000);
+        reg_antiguo.update_event_time(4_000);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 4);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 4_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_neg0",
+        );
+
+        // 6) Repeticion de -0.0 en regs! salta (+1 -> 5).
+        core_nuevo.arena.registry.update_event_time(4_500);
+        reg_antiguo.update_event_time(4_500);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 5);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 4_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_rep_neg0",
+        );
+
+        // 7) regs! con sym vacio no escribe ni cuenta saltos.
+        core_nuevo.arena.registry.update_event_time(5_000);
+        reg_antiguo.update_event_time(5_000);
+        regs!(core_nuevo, 0, "", 1, "statarb_beta", 9.5);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "",
+            1,
+            "statarb_beta",
+            9.5,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 5);
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_scoped_strict("", "statarb_beta")
+                .is_none()
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "",
+            1,
+            "statarb_beta",
+            "sn_sym_vacio",
+        );
+
+        // 8-11) NaN canonico y NaN con payload en reggc! (mismos bits saltan, distintos escriben).
+        core_nuevo.arena.registry.update_event_time(6_000);
+        reg_antiguo.update_event_time(6_000);
+        reggc!(core_nuevo, 0, "ml_prob", f64::NAN);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", f64::NAN);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 5);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 6_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 6_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_nan",
+        );
+
+        core_nuevo.arena.registry.update_event_time(6_500);
+        reg_antiguo.update_event_time(6_500);
+        reggc!(core_nuevo, 0, "ml_prob", f64::NAN);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", f64::NAN);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 7);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 6_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 6_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_nan_rep",
+        );
+
+        core_nuevo.arena.registry.update_event_time(7_000);
+        reg_antiguo.update_event_time(7_000);
+        reggc!(core_nuevo, 0, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", nan_payload);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 7);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 7_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 7_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_nan_payload",
+        );
+
+        core_nuevo.arena.registry.update_event_time(7_500);
+        reg_antiguo.update_event_time(7_500);
+        reggc!(core_nuevo, 0, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", nan_payload);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 9);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_nan_payload_rep",
+        );
+
+        // 12-13) Alta de clave nueva sube generation() a 4: ni reggc! ni regs! saltan al repetir.
+        core_nuevo.arena.registry.set("reg3_gc_sn_nueva_gen", 1.0);
+        reg_antiguo.set("reg3_gc_sn_nueva_gen", 1.0);
+        core_nuevo.arena.registry.update_event_time(8_000);
+        reg_antiguo.update_event_time(8_000);
+        reggc!(core_nuevo, 0, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", nan_payload);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 9);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 8_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 8_000);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 8_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_post_gen",
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_post_gen",
+        );
+
+        core_nuevo.arena.registry.update_event_time(8_500);
+        reg_antiguo.update_event_time(8_500);
+        reggc!(core_nuevo, 0, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "ml_prob", nan_payload);
+        regs!(core_nuevo, 0, "BTCUSDT", 1, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 12);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 8_000);
+        assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 8_000);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 8_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "ml_prob",
+            "gc_post_gen_rep",
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            1,
+            "statarb_beta",
+            "sn_post_gen_rep",
+        );
+
+        // 14-15) Rotacion sym_gen en regs! reinicia slots y escribe nuevo simbolo (gen=5).
+        core_nuevo.arena.registry.update_event_time(9_000);
+        reg_antiguo.update_event_time(9_000);
+        regs!(core_nuevo, 0, "ETHUSDT", 2, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 12);
+        assert_eq!(ts_de(&core_nuevo, "ETHUSDT_statarb_beta"), 9_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "statarb_beta",
+            "sn_sym_gen_rot",
+        );
+
+        core_nuevo.arena.registry.update_event_time(9_500);
+        reg_antiguo.update_event_time(9_500);
+        regs!(core_nuevo, 0, "ETHUSDT", 2, "statarb_beta", -0.0);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "statarb_beta",
+            -0.0,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 13);
+        assert_eq!(ts_de(&core_nuevo, "ETHUSDT_statarb_beta"), 9_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "statarb_beta",
+            "sn_sym_gen_rep",
+        );
+
+        // 16) Moneda nueva (coin_id=70) con reggc!: global refresca de gen=4 a 5, c70 inserta (gen=6);
+        //     en 10_500 global refresca a gen=6 y c70 salta (+1 -> 14); en 11_000 saltan ambos (+2 -> 16).
+        core_nuevo.arena.registry.update_event_time(10_000);
+        reg_antiguo.update_event_time(10_000);
+        reggc!(core_nuevo, 70, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 70, "ml_prob", nan_payload);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 13);
+
+        core_nuevo.arena.registry.update_event_time(10_500);
+        reg_antiguo.update_event_time(10_500);
+        reggc!(core_nuevo, 70, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 70, "ml_prob", nan_payload);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 14);
+
+        core_nuevo.arena.registry.update_event_time(11_000);
+        reg_antiguo.update_event_time(11_000);
+        reggc!(core_nuevo, 70, "ml_prob", nan_payload);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 70, "ml_prob", nan_payload);
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 16);
+        assert_eq!(ts_de(&core_nuevo, "ml_prob"), 10_500);
+        assert_eq!(ts_de(&core_nuevo, "c70:ml_prob"), 10_000);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            70,
+            "BNBUSDT",
+            1,
+            "ml_prob",
+            "gc_coin70",
+        );
+
+        // 17) Clave excluida ("vecm_zscore") con reggc! y regs!: nunca salta tras pisado externo.
+        core_nuevo.arena.registry.update_event_time(12_000);
+        reg_antiguo.update_event_time(12_000);
+        reggc!(core_nuevo, 0, "vecm_zscore", 1.25);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "vecm_zscore", 1.25);
+        regs!(core_nuevo, 0, "BTCUSDT", 2, "vecm_zscore", 1.25);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            2,
+            "vecm_zscore",
+            1.25,
+        );
+
+        core_nuevo.arena.registry.update_event_time(12_010);
+        reg_antiguo.update_event_time(12_010);
+        core_nuevo.arena.registry.set("vecm_zscore", 9.75);
+        reg_antiguo.set("vecm_zscore", 9.75);
+        core_nuevo
+            .arena
+            .registry
+            .set_for_coin(0, "vecm_zscore", 9.75);
+        reg_antiguo.set_for_coin(0, "vecm_zscore", 9.75);
+        core_nuevo
+            .arena
+            .registry
+            .set_scoped("BTCUSDT", "vecm_zscore", 9.75);
+        reg_antiguo.set_scoped("BTCUSDT", "vecm_zscore", 9.75);
+
+        core_nuevo.arena.registry.update_event_time(12_020);
+        reg_antiguo.update_event_time(12_020);
+        reggc!(core_nuevo, 0, "vecm_zscore", 1.25);
+        reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, 0, "vecm_zscore", 1.25);
+        regs!(core_nuevo, 0, "BTCUSDT", 2, "vecm_zscore", 1.25);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "BTCUSDT",
+            2,
+            "vecm_zscore",
+            1.25,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 16);
+        assert_eq!(ts_de(&core_nuevo, "vecm_zscore"), 12_020);
+        assert_eq!(ts_de(&core_nuevo, "c0:vecm_zscore"), 12_020);
+        assert_eq!(ts_de(&core_nuevo, "BTCUSDT_vecm_zscore"), 12_020);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "BTCUSDT",
+            2,
+            "vecm_zscore",
+            "gc_sn_excl",
+        );
+
+        // 18) Clave fuera de reg_key_idx con reggc! y regs! mantiene paridad exacta.
+        core_nuevo.arena.registry.update_event_time(13_000);
+        reg_antiguo.update_event_time(13_000);
+        reggc!(core_nuevo, 0, "reg3_gc_sn_fuera_tabla", 4.25);
+        reg_set_gc_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "reg3_gc_sn_fuera_tabla",
+            4.25,
+        );
+        regs!(core_nuevo, 0, "ETHUSDT", 2, "reg3_gc_sn_fuera_tabla", 4.25);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "reg3_gc_sn_fuera_tabla",
+            4.25,
+        );
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "reg3_gc_sn_fuera_tabla",
+            "gc_sn_fuera_tabla_1",
+        );
+
+        core_nuevo.arena.registry.update_event_time(13_010);
+        reg_antiguo.update_event_time(13_010);
+        reggc!(core_nuevo, 0, "reg3_gc_sn_fuera_tabla", 4.25);
+        reg_set_gc_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "reg3_gc_sn_fuera_tabla",
+            4.25,
+        );
+        regs!(core_nuevo, 0, "ETHUSDT", 2, "reg3_gc_sn_fuera_tabla", 4.25);
+        reg_set_sn_antiguo(
+            reg_antiguo,
+            &mut caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "reg3_gc_sn_fuera_tabla",
+            4.25,
+        );
+        assert_eq!(core_nuevo.reg_caches.dedup_skips, 16);
+        assert_paridad_lectores_to_bits(
+            &mut core_nuevo,
+            reg_antiguo,
+            &mut read_caches_antiguo,
+            0,
+            "ETHUSDT",
+            2,
+            "reg3_gc_sn_fuera_tabla",
+            "gc_sn_fuera_tabla_2",
+        );
+
+        // 19) Fase LCG (100 pasos) mezclando reggc! y regs! con NaN, -0.0, sym="", sym_gen y generation.
+        let skips_tras_dirigido = core_nuevo.reg_caches.dedup_skips;
+        const KEYS_GC_SN: [&str; 8] = [
+            "price_acceleration",
+            "ml_prob",
+            "conformal_p_value",
+            "hodge_curl_share",
+            "tda_void_risk",
+            "statarb_beta",
+            "vecm_zscore",
+            "qo_613_rho_tau",
+        ];
+        const COINS_GC_SN: [usize; 4] = [0, 1, 2, 70];
+        const SYMS_GC_SN: [&str; 4] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", ""];
+        let especiales = [
+            0.0_f64,
+            -0.0_f64,
+            1.5_f64,
+            100.5_f64,
+            f64::NAN,
+            nan_payload,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut rng = Lcg(0xA692_2026_1201_1000);
+        let mut sym_idx_por_coin = [0usize, 1usize, 2usize, 3usize];
+        let mut sym_gen_por_coin = [10u64, 10u64, 10u64, 10u64];
+        let mut ultimo_val = [0.0_f64; 8];
+
+        for step in 0..100usize {
+            let ts = 1_700_000_050_000_i64 + (step as i64) * 50;
+            core_nuevo.arena.registry.update_event_time(ts);
+            reg_antiguo.update_event_time(ts);
+
+            if step > 0 && step.is_multiple_of(31) {
+                let ext = format!("reg3_gc_sn_lcg_ext_{step}");
+                core_nuevo.arena.registry.set(&ext, step as f64);
+                reg_antiguo.set(&ext, step as f64);
+            }
+            if step > 0 && step.is_multiple_of(23) {
+                let c_slot = rng.next_usize(COINS_GC_SN.len());
+                sym_idx_por_coin[c_slot] = (sym_idx_por_coin[c_slot] + 1) % SYMS_GC_SN.len();
+                sym_gen_por_coin[c_slot] += 1;
+            }
+
+            let c_slot = rng.next_usize(COINS_GC_SN.len());
+            let coin_id = COINS_GC_SN[c_slot];
+            let sym = SYMS_GC_SN[sym_idx_por_coin[c_slot]];
+            let sym_gen = sym_gen_por_coin[c_slot];
+            let k_idx = rng.next_usize(KEYS_GC_SN.len());
+            let key = KEYS_GC_SN[k_idx];
+
+            let selector = rng.next_usize(100);
+            let val = if selector < 65 {
+                ultimo_val[k_idx]
+            } else if selector < 90 {
+                especiales[rng.next_usize(especiales.len())]
+            } else {
+                ((rng.next_u64() >> 11) as f64) * 1e-12 - 5.0
+            };
+            ultimo_val[k_idx] = val;
+
+            if rng.next_usize(2) == 0 {
+                reggc!(core_nuevo, coin_id, key, val);
+                reg_set_gc_antiguo(reg_antiguo, &mut caches_antiguo, coin_id, key, val);
+            } else {
+                regs!(core_nuevo, coin_id, sym, sym_gen, key, val);
+                reg_set_sn_antiguo(
+                    reg_antiguo,
+                    &mut caches_antiguo,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    key,
+                    val,
+                );
+            }
+
+            assert_paridad_lectores_to_bits(
+                &mut core_nuevo,
+                reg_antiguo,
+                &mut read_caches_antiguo,
+                coin_id,
+                sym,
+                sym_gen,
+                key,
+                &format!("gc_sn_lcg#{step}"),
+            );
+        }
+
+        assert!(
+            core_nuevo.reg_caches.dedup_skips > skips_tras_dirigido,
+            "reggc! y regs! deben producir saltos en Fase LCG"
+        );
     }
 }
