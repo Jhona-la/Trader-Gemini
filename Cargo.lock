@@ -3367,6 +3367,8 @@ name = "risk-engine"
 version = "0.1.0"
 dependencies = [
  "quantum-arena",
+ "serde",
+ "serde_json",
  "signal-engine",
 ]
 

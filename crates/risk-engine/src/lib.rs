@@ -1,6 +1,7 @@
 pub mod adaptive_quantum_veto;
 pub mod asymptotic_safety_reuter;
 pub mod bekenstein_mukhanov_quantization;
+pub mod calibracion_rama;
 pub mod capital_regime;
 pub mod chern_simons_berry_phase;
 pub mod copulas_store;
@@ -315,6 +316,22 @@ pub fn p_ganar_diario(p: f64) -> f64 {
     }
 }
 
+/// D150 — LA p QUE USA LA COMPUERTA EV.
+///
+/// Con el flag apagado (defecto) devuelve `p_ganar` tal cual: la decisión
+/// es bit a bit la de antes del parche aunque exista `p_final`. Encendido,
+/// prefiere `p_final` de la calibración por rama cuando la rama está en el
+/// JSON; si no hay `p_final` conserva `p_ganar` (la rama sin calibrar
+/// sigue en sombra con su p de siempre).
+#[inline]
+fn p_para_compuerta(p_ganar: Option<f64>, p_final: Option<f64>, usar_p_final: bool) -> Option<f64> {
+    if usar_p_final {
+        p_final.or(p_ganar)
+    } else {
+        p_ganar
+    }
+}
+
 /// D149 (EN SOMBRA) — MEDICIÓN EX ANTE COMPLETA DE LA ORDEN VALIDADA.
 ///
 /// Los mismos ingredientes con los que D147 calculó el EV, más la rama y
@@ -337,6 +354,15 @@ pub struct ExAnteOrden {
     pub costo: f64,
     /// EV neto ex ante (`ev_ex_ante_neto`); NaN = `sin_ev`.
     pub ev: f64,
+    /// D150 (EN SOMBRA): `p_final` de la calibración por rama
+    /// (`g_r` + contracción con `n_r`, `k`, `p_base_r` del JSON del
+    /// script). NaN = rama sin calibrar o sin p usable; NUNCA la usa la
+    /// decisión con el flag apagado.
+    pub p_cal: f64,
+    /// D150 (EN SOMBRA): EV neto ex ante calculado con `p_cal`
+    /// (`ev_ex_ante_neto`); NaN = sin calibración. Comparte fórmula con
+    /// `ev` para que el diario reconstruya ambas cohortes.
+    pub ev_cal: f64,
 }
 
 // Symbol constraints and size limits have been removed to allow purely dynamic and infinite asset discovery.
@@ -523,6 +549,18 @@ pub struct RiskEngine {
     /// operación y las cohortes EV. Se borra al empezar cada evaluación;
     /// ninguna decisión la lee.
     ex_ante_sombra: Option<(usize, ExAnteOrden)>,
+    /// D150 (EN SOMBRA): parámetros de calibración por rama leídos del
+    /// JSON que sólo escribe `scripts/calibracion_diario.py`, con recarga
+    /// por cadencia. `p_final` se calcula y se guarda en `ExAnteOrden`
+    /// (`p_cal`/`ev_cal`) en cada evaluación; sólo lo lee la compuerta EV
+    /// cuando `usar_p_final_calibrado` está encendido.
+    calibracion_ramas: calibracion_rama::CalibracionRamas,
+    /// D150: flag de la compuerta. APAGADO por defecto (también si la
+    /// variable de entorno no está): `p_efectiva` es `p_ganar` y la
+    /// decisión es bit a bit la de antes del parche. Se enciende por
+    /// `TG_P_FINAL_CALIBRADO` sólo cuando una rama pase las métricas
+    /// fuera de muestra del script.
+    usar_p_final_calibrado: bool,
     /// CAPITAL-UNICO V4H (INV-F): el saldo dimensionable con el que dimensiono la evaluacion en
     /// curso (el mayor de sus lecturas de `unified_capital`). El nucleo lo revalida bajo la
     /// puerta al reservar: si el dimensionable bajo, la propuesta se descarta. Se borra al
@@ -563,9 +601,22 @@ impl RiskEngine {
             geometria_evaluada: None,
             promesa_evaluada: None,
             ex_ante_sombra: None,
+            calibracion_ramas: calibracion_rama::CalibracionRamas::desde_config_dir(),
+            usar_p_final_calibrado: std::env::var("TG_P_FINAL_CALIBRADO").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "si" | "on"
+                )
+            }),
             capital_evaluado: None,
             vista_del_freno: None,
         }
+    }
+
+    /// D150: fija el flag de la compuerta (pruebas y arnes; en producción
+    /// lo decide `TG_P_FINAL_CALIBRADO` al construir el motor).
+    pub fn fijar_p_final_calibrado(&mut self, activo: bool) {
+        self.usar_p_final_calibrado = activo;
     }
 
     /// CL-134 — el motor empieza de cero con `initial_capital`: el pico, el
@@ -1989,7 +2040,24 @@ impl RiskEngine {
                 k_prior,
             ))
         };
-        let expected_value_pct = match p_ganar {
+        // D150 (EN SOMBRA): calibración por rama contra PnL neto.
+        // `p_final(rama, p_cruda)` aplica g_r (isotona/Platt del JSON que
+        // sólo escribe scripts/calibracion_diario.py) y la contracción
+        // (n_r·p_cal + k·p_base_r)/(n_r+k); `None` = rama sin calibrar,
+        // archivo ausente/corrupto o sin p usable. Se calcula SIEMPRE en
+        // sombra y se guarda en ExAnteOrden (`p_cal`/`ev_cal`); la
+        // compuerta sólo la usa con `usar_p_final_calibrado` encendido
+        // (TG_P_FINAL_CALIBRADO, apagado por defecto). Con el flag
+        // apagado `p_efectiva` es `p_ganar` y la decisión es bit a bit la
+        // de antes del parche.
+        let rama_orden = rama_diario_u8(intent.volume_flow_rate);
+        let p_final_sombra = self
+            .calibracion_ramas
+            .p_final(rama_orden, intent.win_probability);
+        let ev_cal_sombra = p_final_sombra
+            .and_then(|p| ev_ex_ante_neto(p, expected_win, expected_loss, roundtrip_fee));
+        let p_efectiva = p_para_compuerta(p_ganar, p_final_sombra, self.usar_p_final_calibrado);
+        let expected_value_pct = match p_efectiva {
             Some(p) => (p * expected_win) - ((1.0 - p) * expected_loss),
             // Sonda en arranque frío: EV neutral-conservador al 50 %, sólo
             // para atravesar los literales de abajo; el veto EV real no
@@ -2038,7 +2106,7 @@ impl RiskEngine {
             // EV en ese caso (fail-open). Hoy es inalcanzable —con
             // trade_count 0 la orden es sonda: resolve_max_cierres_sonda ≥ 1
             // y el SPRT exige n ≥ 2—, pero ya no depende de esa cadena.
-            if p_ganar.is_none() {
+            if p_efectiva.is_none() {
                 return rej(REJ_SIN_EVIDENCIA);
             }
             let ev_minimo_requerido = friccion_total * ev_fee_multiplier;
@@ -2751,7 +2819,7 @@ impl RiskEngine {
         self.ex_ante_sombra = Some((
             coin_id,
             ExAnteOrden {
-                rama: rama_diario_u8(intent.volume_flow_rate),
+                rama: rama_orden,
                 p_ganar: p_ganar_diario(intent.win_probability),
                 tp: expected_win,
                 sl: expected_loss,
@@ -2763,6 +2831,8 @@ impl RiskEngine {
                     roundtrip_fee,
                 )
                 .unwrap_or(f64::NAN),
+                p_cal: p_final_sombra.unwrap_or(f64::NAN),
+                ev_cal: ev_cal_sombra.unwrap_or(f64::NAN),
             },
         ));
 
@@ -2947,5 +3017,47 @@ mod d149_diario_tests {
         for p in [f64::NAN, f64::INFINITY, 0.0, 1.0, -0.1, 1.1] {
             assert!(p_ganar_diario(p).is_nan(), "p={p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod d150_calibracion_tests {
+    use super::p_para_compuerta;
+
+    /// D150: con el flag APAGADO la p de la compuerta es `p_ganar` en
+    /// todos los casos — exista o no `p_final`— así que la decisión es
+    /// idéntica bit a bit a la de antes del parche. Con el flag encendido
+    /// una rama calibrada sustituye a `p_ganar` y la sin calibrar cae a
+    /// `p_ganar` (sigue en sombra).
+    #[test]
+    fn d150_flag_apagado_decision_identica() {
+        // Conjunto de "intents de prueba": (p_ganar, p_final) cubriendo
+        // calibrada, sin calibrar y arranque en frío.
+        let casos: [(Option<f64>, Option<f64>); 6] = [
+            (Some(0.62), Some(0.55)),
+            (Some(0.40), Some(0.48)),
+            (Some(0.71), None),
+            (None, Some(0.50)),
+            (None, None),
+            (Some(0.55), Some(0.55)),
+        ];
+        for (p_ganar, p_final) in casos {
+            assert_eq!(
+                p_para_compuerta(p_ganar, p_final, false),
+                p_ganar,
+                "flag apagado debe ignorar p_final (p_ganar={p_ganar:?}, p_final={p_final:?})"
+            );
+        }
+    }
+
+    /// D150: con el flag encendido `p_final` manda cuando existe; sin
+    /// `p_final` (rama sin calibrar o archivo ausente/corrupto) se conserva
+    /// `p_ganar`.
+    #[test]
+    fn d150_flag_encendido_prefiere_p_final() {
+        assert_eq!(p_para_compuerta(Some(0.62), Some(0.55), true), Some(0.55));
+        assert_eq!(p_para_compuerta(Some(0.62), None, true), Some(0.62));
+        assert_eq!(p_para_compuerta(None, Some(0.50), true), Some(0.50));
+        assert_eq!(p_para_compuerta(None, None, true), None);
     }
 }

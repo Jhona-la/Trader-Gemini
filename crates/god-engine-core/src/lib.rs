@@ -10769,6 +10769,13 @@ impl GodEngineCore {
                                         target_pos.diario_tp.store(ex.tp, Ordering::Relaxed);
                                         target_pos.diario_sl.store(ex.sl, Ordering::Relaxed);
                                         target_pos.diario_coste.store(ex.costo, Ordering::Relaxed);
+                                        // D150 (EN SOMBRA): p_final por rama
+                                        // y su EV, sólo para el diario; con el
+                                        // flag apagado ninguna decisión los lee.
+                                        target_pos.diario_p_cal.store(ex.p_cal, Ordering::Relaxed);
+                                        target_pos
+                                            .diario_ev_cal
+                                            .store(ex.ev_cal, Ordering::Relaxed);
                                     } else {
                                         target_pos.diario_rama.store(u8::MAX, Ordering::Relaxed);
                                         target_pos
@@ -10777,6 +10784,8 @@ impl GodEngineCore {
                                         target_pos.diario_tp.store(f64::NAN, Ordering::Relaxed);
                                         target_pos.diario_sl.store(f64::NAN, Ordering::Relaxed);
                                         target_pos.diario_coste.store(f64::NAN, Ordering::Relaxed);
+                                        target_pos.diario_p_cal.store(f64::NAN, Ordering::Relaxed);
+                                        target_pos.diario_ev_cal.store(f64::NAN, Ordering::Relaxed);
                                     }
                                     self.arena
                                         .registry

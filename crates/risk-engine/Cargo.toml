@@ -15,3 +15,8 @@ latencia-perf = []
 [dependencies]
 quantum-arena = { path = "../quantum-arena" }
 signal-engine = { path = "../signal-engine" }
+# D150: lectura del JSON de calibracion por rama (lo escribe solo
+# scripts/calibracion_diario.py). Mismo stack serde que quantum-arena y
+# god-engine-core; sin dependencias nuevas fuera del workspace.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -80,6 +80,14 @@ pub struct Position {
     pub diario_tp: AtomicF64,
     pub diario_sl: AtomicF64,
     pub diario_coste: AtomicF64,
+    /// D150 (EN SOMBRA) — `p_final` de la calibración por rama
+    /// (`g_r` + contracción con `n_r`, `k`, `p_base_r`) y su EV neto
+    /// ex ante, calculados por risk-engine en la misma evaluación que
+    /// `diario_*`. NaN = rama sin calibrar o sin p usable. Con el flag
+    /// `TG_P_FINAL_CALIBRADO` apagado (defecto) ninguna decisión los
+    /// lee: viajan sólo al diario por operación.
+    pub diario_p_cal: AtomicF64,
+    pub diario_ev_cal: AtomicF64,
     /// D149 (EN SOMBRA) — PnL NETO del último cierre de esta ranura y la
     /// generación del ocupante que cerró. Los escribe el núcleo en los
     /// mismos puntos donde D147 acumula el neto por cohorte; el arnés los
@@ -155,6 +163,8 @@ impl Default for Position {
             diario_tp: AtomicF64::new(f64::NAN),
             diario_sl: AtomicF64::new(f64::NAN),
             diario_coste: AtomicF64::new(f64::NAN),
+            diario_p_cal: AtomicF64::new(f64::NAN),
+            diario_ev_cal: AtomicF64::new(f64::NAN),
             ultimo_pnl_neto: AtomicF64::new(f64::NAN),
             ultimo_pnl_gen: AtomicU64::new(0),
             exchange_confirmed: AtomicBool::new(false),
@@ -369,6 +379,8 @@ impl Position {
         self.diario_tp.store(f64::NAN, Ordering::Relaxed);
         self.diario_sl.store(f64::NAN, Ordering::Relaxed);
         self.diario_coste.store(f64::NAN, Ordering::Relaxed);
+        self.diario_p_cal.store(f64::NAN, Ordering::Relaxed);
+        self.diario_ev_cal.store(f64::NAN, Ordering::Relaxed);
         // B3.14: toda apertura nace SIN confirmación de exchange — el host
         // la setea sólo tras el fill real (o la adopción FASE 5).
         self.exchange_confirmed.store(false, Ordering::Relaxed);
@@ -744,6 +756,8 @@ impl Position {
                 diario_tp: self.diario_tp.load(Ordering::Relaxed),
                 diario_sl: self.diario_sl.load(Ordering::Relaxed),
                 diario_coste: self.diario_coste.load(Ordering::Relaxed),
+                diario_p_cal: self.diario_p_cal.load(Ordering::Relaxed),
+                diario_ev_cal: self.diario_ev_cal.load(Ordering::Relaxed),
             };
             // Sin transición durante la lectura y sigue abierta ⇒ coherente.
             if self.generation.load(Ordering::Acquire) == seq_before
@@ -788,6 +802,10 @@ pub struct PositionSnapshot {
     pub diario_tp: f64,
     pub diario_sl: f64,
     pub diario_coste: f64,
+    /// D150: `p_final` calibrado por rama y su EV neto ex ante (NaN = sin
+    /// calibración). Ver `Position::diario_p_cal`/`diario_ev_cal`.
+    pub diario_p_cal: f64,
+    pub diario_ev_cal: f64,
 }
 
 pub const MAX_SPECTRAL_SLOTS: usize = 3;
