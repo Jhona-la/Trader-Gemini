@@ -1151,7 +1151,7 @@ impl Default for W1ChangepointObserver {
 /// sombra_wb5). REG2 anadio los literales de lectura (indices 198-218).
 /// Cada literal `'static` tiene su posicion; una clave desconocida devuelve
 /// None y el llamador usa el camino directo.
-const REG_KEY_COUNT: usize = 219;
+const REG_KEY_COUNT: usize = 191;
 
 /// REG1 r2: indice fijo de cada clave literal de escritura al registro.
 /// Un `match` sobre el literal resuelve la posicion sin SipHash ni heap:
@@ -1160,229 +1160,203 @@ const REG_KEY_COUNT: usize = 219;
 fn reg_key_idx(key: &str) -> Option<usize> {
     match key {
         "atr_pct" => Some(0),
-        "bsd_analytic_rank" => Some(1),
-        "bsd_conviction_modulation" => Some(2),
-        "bsd_discriminant" => Some(3),
-        "bsd_frobenius_trace" => Some(4),
-        "bsd_l_value_at_one" => Some(5),
-        "bsd_non_singularity" => Some(6),
-        "bsd_restoring_current" => Some(7),
-        "cointegration_zscore" => Some(8),
-        "conformal_accept_long" => Some(9),
-        "conformal_accept_short" => Some(10),
-        "conformal_alpha" => Some(11),
-        "conformal_alpha_eff" => Some(12),
-        "conformal_alpha_gauge" => Some(13),
-        "conformal_gamma_aci" => Some(14),
-        "conformal_gauge_veto_long" => Some(15),
-        "conformal_gauge_veto_short" => Some(16),
-        "conformal_p_value" => Some(17),
-        "conformal_p_value_short" => Some(18),
-        "conformal_ym_alignment_long" => Some(19),
-        "conformal_ym_alignment_short" => Some(20),
-        "consenso_espectral_dominante" => Some(21),
-        "consenso_espectral_media" => Some(22),
-        "consenso_espectral_tau" => Some(23),
-        "cvd_z" => Some(24),
-        "cvpin" => Some(25),
-        "d147_ev_neto_neg" => Some(26),
-        "d147_ev_neto_pos" => Some(27),
-        "d147_ev_neto_sin" => Some(28),
-        "d147_ev_no_positivo" => Some(29),
-        "d147_ev_positivo" => Some(30),
-        "d147_ev_sin_ev" => Some(31),
-        "dirac_chiral_current" => Some(32),
-        "dirac_conviction_modulation" => Some(33),
-        "dominant_tau_ms" => Some(34),
-        "ema_trend" => Some(35),
-        "ema_trend_swing" => Some(36),
-        "ema_trend_swing_z" => Some(37),
-        "espectral_concentracion" => Some(38),
-        "espectral_masa_resuelta" => Some(39),
-        "espectral_senal_proyectada" => Some(40),
-        "feynman_coherence" => Some(41),
-        "freno_duro_caida_en_stops" => Some(42),
-        "hawkes_excitation_gene" => Some(43),
-        "hawkes_intensity" => Some(44),
-        "hebbian_weight" => Some(45),
-        "helmholtz_conviction" => Some(46),
-        "hidden_liquidity_conformal_scale" => Some(47),
-        "hidden_liquidity_pressure" => Some(48),
-        "higher_trend" => Some(49),
-        "hodge_curl_energy" => Some(50),
-        "hodge_curl_share" => Some(51),
-        "hodge_gradient_energy" => Some(52),
-        "hurst_exponent" => Some(53),
-        "hurst_std_error" => Some(54),
-        "is_iceberg_active" => Some(55),
-        "kahler_calabi_yau_distance" => Some(56),
-        "kahler_calabi_yau_flatness" => Some(57),
-        "kahler_current_absent" => Some(58),
-        "kahler_hodge_1_1_energy" => Some(59),
-        "kahler_potential" => Some(60),
-        "kahler_restoring_current" => Some(61),
-        "kahler_ricci_scalar" => Some(62),
-        "kinematic_viscosity" => Some(63),
-        "koopman_angulo" => Some(64),
-        "koopman_bifurcacion" => Some(65),
-        "koopman_modulo" => Some(66),
-        "lg22_alarma" => Some(67),
-        "lg22_cierres" => Some(68),
-        "lg22_estadistico" => Some(69),
-        "market_regime_directional_bias" => Some(70),
-        "market_regime_p_bull" => Some(71),
-        "market_regime_p_chaos" => Some(72),
-        "market_regime_p_crash" => Some(73),
-        "market_regime_p_range" => Some(74),
-        "market_regime_renyi_entropy" => Some(75),
-        "market_regime_shannon_entropy" => Some(76),
-        "market_regime_turbulence_index" => Some(77),
-        "microstructure_noise_variance" => Some(78),
-        "mid_price" => Some(79),
-        "ml_model_base" => Some(80),
-        "ml_prob" => Some(81),
-        "ml_prob_motor" => Some(82),
-        "multiactivo_acople_banda" => Some(83),
-        "multiactivo_mejor_ic" => Some(84),
-        "multiactivo_mejor_tau" => Some(85),
-        "multifractal_ancho_falpha" => Some(86),
-        "multifractal_d0" => Some(87),
-        "multifractal_d0_gen" => Some(88),
-        "multifractal_d0_media" => Some(89),
-        "multifractal_d0_sd" => Some(90),
-        "multifractal_d0_sq" => Some(91),
-        "navier_energy_dissipation" => Some(92),
-        "navier_laminar_share" => Some(93),
-        "navier_reynolds_number" => Some(94),
-        "obi_p80_medido" => Some(95),
-        "obi_zscore_gene" => Some(96),
-        "order_book_imbalance" => Some(97),
-        "order_flow_direction" => Some(98),
-        "order_flow_imbalance" => Some(99),
-        "order_flow_velocity" => Some(100),
-        "orderbook_imbalance" => Some(101),
-        "price_acceleration" => Some(102),
-        "price_velocity" => Some(103),
-        "qo_626_maduros" => Some(104),
-        "qo_626_peso_max" => Some(105),
-        "qo_648_esc_excluidas" => Some(106),
-        "qo_648_ttl_expirado_ts" => Some(107),
-        "qo_slot_rechazo" => Some(108),
-        "quantum_delta_s" => Some(109),
-        "quantum_entropy" => Some(110),
-        "quantum_position_deviation" => Some(111),
-        "red_team_clearance_long" => Some(112),
-        "red_team_clearance_short" => Some(113),
-        "red_team_compound_risk" => Some(114),
-        "red_team_veto_long" => Some(115),
-        "red_team_veto_short" => Some(116),
-        "riemann_critical_stability" => Some(117),
-        "riemann_dyson_rigidity" => Some(118),
-        "riemann_gue_conviction" => Some(119),
-        "riemann_gue_gap_ratio" => Some(120),
-        "riemann_gue_repulsion" => Some(121),
-        "riemann_montgomery_corr" => Some(122),
-        "sombra_coax_consenso" => Some(123),
-        "sombra_coax_tau_max" => Some(124),
-        "sombra_coax_v_max" => Some(125),
-        "sombra_confluence_consenso" => Some(126),
-        "sombra_confluence_tau_max" => Some(127),
-        "sombra_confluence_v_max" => Some(128),
-        "sombra_conformal_consenso" => Some(129),
-        "sombra_conformal_tau_max" => Some(130),
-        "sombra_conformal_v_max" => Some(131),
-        "sombra_entropia_consenso" => Some(132),
-        "sombra_entropia_tau_max" => Some(133),
-        "sombra_entropia_v_max" => Some(134),
-        "sombra_feynman_consenso" => Some(135),
-        "sombra_feynman_tau_max" => Some(136),
-        "sombra_feynman_v_max" => Some(137),
-        "sombra_flow_consenso" => Some(138),
-        "sombra_flow_tau_max" => Some(139),
-        "sombra_flow_v_max" => Some(140),
-        "sombra_hawkes_consenso" => Some(141),
-        "sombra_hawkes_tau_max" => Some(142),
-        "sombra_hawkes_v_max" => Some(143),
-        "sombra_nash_consenso" => Some(144),
-        "sombra_nash_tau_max" => Some(145),
-        "sombra_nash_v_max" => Some(146),
-        "sombra_navier_consenso" => Some(147),
-        "sombra_navier_tau_max" => Some(148),
-        "sombra_navier_v_max" => Some(149),
-        "sombra_osc_consenso" => Some(150),
-        "sombra_osc_dominante_tau" => Some(151),
-        "sombra_osc_dominante_v" => Some(152),
-        "sombra_perceptron_consenso" => Some(153),
-        "sombra_perceptron_tau_max" => Some(154),
-        "sombra_perceptron_v_max" => Some(155),
-        "sombra_res_consenso" => Some(156),
-        "sombra_res_tau_max" => Some(157),
-        "sombra_res_v_max" => Some(158),
-        "sombra_shock_salto_banda" => Some(159),
-        "sombra_shock_salto_max" => Some(160),
-        "sombra_shock_tau_max" => Some(161),
-        "sombra_soliton_amplitud_max" => Some(162),
-        "sombra_soliton_tau_max" => Some(163),
-        "sombra_trend_consenso" => Some(164),
-        "sombra_trend_tau_max" => Some(165),
-        "sombra_trend_v_max" => Some(166),
-        "spectral_p_transition" => Some(167),
-        "spectral_w1_transport" => Some(168),
-        "spread_speed_of_sound" => Some(169),
-        "statarb_beta" => Some(170),
-        "statarb_half_life_ms" => Some(171),
-        "statarb_ou_zscore" => Some(172),
-        "tda_betti_0" => Some(173),
-        "tda_betti_1" => Some(174),
-        "tda_persistent_entropy" => Some(175),
-        "tda_void_risk" => Some(176),
-        "trend_direction" => Some(177),
-        "tsallis_q_entropy" => Some(178),
-        "vecm_zscore" => Some(179),
-        "ville_estrategia_e" => Some(180),
-        "vol_forecast_base" => Some(181),
-        "vol_forecast_pct" => Some(182),
-        "wasserstein_barycenter_velocity" => Some(183),
-        "wasserstein_conviction_modulation" => Some(184),
-        "weak_alpha_signal" => Some(185),
-        "yang_mills_action" => Some(186),
-        "yang_mills_active_triangles" => Some(187),
-        "yang_mills_commutator_norm" => Some(188),
-        "yang_mills_current" => Some(189),
-        "yang_mills_current_absent" => Some(190),
-        "yang_mills_holonomy" => Some(191),
-        "yang_mills_wilson_loop" => Some(192),
-        "sombra_wb5_b_lcb" => Some(193),
-        "sombra_wb5_f" => Some(194),
-        "sombra_wb5_n" => Some(195),
-        "sombra_wb5_p_lcb" => Some(196),
-        "sombra_wb5_s" => Some(197),
+        "bsd_conviction_modulation" => Some(1),
+        "bsd_restoring_current" => Some(2),
+        "cointegration_zscore" => Some(3),
+        "conformal_accept_long" => Some(4),
+        "conformal_accept_short" => Some(5),
+        "conformal_alpha" => Some(6),
+        "conformal_alpha_eff" => Some(7),
+        "conformal_alpha_gauge" => Some(8),
+        "conformal_gamma_aci" => Some(9),
+        "conformal_gauge_veto_long" => Some(10),
+        "conformal_gauge_veto_short" => Some(11),
+        "conformal_p_value" => Some(12),
+        "conformal_p_value_short" => Some(13),
+        "conformal_ym_alignment_long" => Some(14),
+        "conformal_ym_alignment_short" => Some(15),
+        "consenso_espectral_dominante" => Some(16),
+        "consenso_espectral_media" => Some(17),
+        "consenso_espectral_tau" => Some(18),
+        "cvpin" => Some(19),
+        "d147_ev_neto_neg" => Some(20),
+        "d147_ev_neto_pos" => Some(21),
+        "d147_ev_neto_sin" => Some(22),
+        "d147_ev_no_positivo" => Some(23),
+        "d147_ev_positivo" => Some(24),
+        "d147_ev_sin_ev" => Some(25),
+        "dirac_chiral_current" => Some(26),
+        "dirac_conviction_modulation" => Some(27),
+        "dominant_tau_ms" => Some(28),
+        "ema_trend" => Some(29),
+        "ema_trend_swing" => Some(30),
+        "ema_trend_swing_z" => Some(31),
+        "espectral_concentracion" => Some(32),
+        "espectral_masa_resuelta" => Some(33),
+        "espectral_senal_proyectada" => Some(34),
+        "feynman_coherence" => Some(35),
+        "freno_duro_caida_en_stops" => Some(36),
+        "hawkes_excitation_gene" => Some(37),
+        "hawkes_intensity" => Some(38),
+        "hebbian_weight" => Some(39),
+        "helmholtz_conviction" => Some(40),
+        "hidden_liquidity_conformal_scale" => Some(41),
+        "hidden_liquidity_pressure" => Some(42),
+        "hodge_curl_energy" => Some(43),
+        "hodge_curl_share" => Some(44),
+        "hodge_gradient_energy" => Some(45),
+        "hurst_exponent" => Some(46),
+        "hurst_std_error" => Some(47),
+        "is_iceberg_active" => Some(48),
+        "kahler_current_absent" => Some(49),
+        "kahler_restoring_current" => Some(50),
+        "kinematic_viscosity" => Some(51),
+        "lg22_alarma" => Some(52),
+        "lg22_cierres" => Some(53),
+        "lg22_estadistico" => Some(54),
+        "market_regime_directional_bias" => Some(55),
+        "market_regime_p_bull" => Some(56),
+        "market_regime_p_chaos" => Some(57),
+        "market_regime_p_crash" => Some(58),
+        "market_regime_p_range" => Some(59),
+        "market_regime_renyi_entropy" => Some(60),
+        "market_regime_shannon_entropy" => Some(61),
+        "market_regime_turbulence_index" => Some(62),
+        "microstructure_noise_variance" => Some(63),
+        "mid_price" => Some(64),
+        "ml_model_base" => Some(65),
+        "ml_prob" => Some(66),
+        "ml_prob_motor" => Some(67),
+        "multiactivo_acople_banda" => Some(68),
+        "multiactivo_mejor_ic" => Some(69),
+        "multiactivo_mejor_tau" => Some(70),
+        "multifractal_d0_gen" => Some(71),
+        "multifractal_d0_media" => Some(72),
+        "multifractal_d0_sq" => Some(73),
+        "navier_laminar_share" => Some(74),
+        "navier_reynolds_number" => Some(75),
+        "obi_p80_medido" => Some(76),
+        "obi_zscore_gene" => Some(77),
+        "order_book_imbalance" => Some(78),
+        "order_flow_direction" => Some(79),
+        "order_flow_imbalance" => Some(80),
+        "order_flow_velocity" => Some(81),
+        "orderbook_imbalance" => Some(82),
+        "price_acceleration" => Some(83),
+        "price_velocity" => Some(84),
+        "qo_626_maduros" => Some(85),
+        "qo_626_peso_max" => Some(86),
+        "qo_648_esc_excluidas" => Some(87),
+        "qo_648_ttl_expirado_ts" => Some(88),
+        "qo_slot_rechazo" => Some(89),
+        "quantum_position_deviation" => Some(90),
+        "red_team_clearance_long" => Some(91),
+        "red_team_clearance_short" => Some(92),
+        "red_team_compound_risk" => Some(93),
+        "red_team_veto_long" => Some(94),
+        "red_team_veto_short" => Some(95),
+        "riemann_gue_conviction" => Some(96),
+        "sombra_coax_consenso" => Some(97),
+        "sombra_coax_tau_max" => Some(98),
+        "sombra_coax_v_max" => Some(99),
+        "sombra_confluence_consenso" => Some(100),
+        "sombra_confluence_tau_max" => Some(101),
+        "sombra_confluence_v_max" => Some(102),
+        "sombra_conformal_consenso" => Some(103),
+        "sombra_conformal_tau_max" => Some(104),
+        "sombra_conformal_v_max" => Some(105),
+        "sombra_entropia_consenso" => Some(106),
+        "sombra_entropia_tau_max" => Some(107),
+        "sombra_entropia_v_max" => Some(108),
+        "sombra_feynman_consenso" => Some(109),
+        "sombra_feynman_tau_max" => Some(110),
+        "sombra_feynman_v_max" => Some(111),
+        "sombra_flow_consenso" => Some(112),
+        "sombra_flow_tau_max" => Some(113),
+        "sombra_flow_v_max" => Some(114),
+        "sombra_hawkes_consenso" => Some(115),
+        "sombra_hawkes_tau_max" => Some(116),
+        "sombra_hawkes_v_max" => Some(117),
+        "sombra_nash_consenso" => Some(118),
+        "sombra_nash_tau_max" => Some(119),
+        "sombra_nash_v_max" => Some(120),
+        "sombra_navier_consenso" => Some(121),
+        "sombra_navier_tau_max" => Some(122),
+        "sombra_navier_v_max" => Some(123),
+        "sombra_osc_consenso" => Some(124),
+        "sombra_osc_dominante_tau" => Some(125),
+        "sombra_osc_dominante_v" => Some(126),
+        "sombra_perceptron_consenso" => Some(127),
+        "sombra_perceptron_tau_max" => Some(128),
+        "sombra_perceptron_v_max" => Some(129),
+        "sombra_res_consenso" => Some(130),
+        "sombra_res_tau_max" => Some(131),
+        "sombra_res_v_max" => Some(132),
+        "sombra_shock_salto_banda" => Some(133),
+        "sombra_shock_salto_max" => Some(134),
+        "sombra_shock_tau_max" => Some(135),
+        "sombra_soliton_amplitud_max" => Some(136),
+        "sombra_soliton_tau_max" => Some(137),
+        "sombra_trend_consenso" => Some(138),
+        "sombra_trend_tau_max" => Some(139),
+        "sombra_trend_v_max" => Some(140),
+        "spectral_p_transition" => Some(141),
+        "spectral_w1_transport" => Some(142),
+        "spread_speed_of_sound" => Some(143),
+        "statarb_beta" => Some(144),
+        "statarb_half_life_ms" => Some(145),
+        "statarb_ou_zscore" => Some(146),
+        "tda_betti_0" => Some(147),
+        "tda_betti_1" => Some(148),
+        "tda_persistent_entropy" => Some(149),
+        "tda_void_risk" => Some(150),
+        "trend_direction" => Some(151),
+        "tsallis_q_entropy" => Some(152),
+        "vecm_zscore" => Some(153),
+        "ville_estrategia_e" => Some(154),
+        "vol_forecast_base" => Some(155),
+        "vol_forecast_pct" => Some(156),
+        "wasserstein_barycenter_velocity" => Some(157),
+        "wasserstein_conviction_modulation" => Some(158),
+        "weak_alpha_signal" => Some(159),
+        "yang_mills_action" => Some(160),
+        "yang_mills_active_triangles" => Some(161),
+        "yang_mills_current" => Some(162),
+        "yang_mills_current_absent" => Some(163),
+        "sombra_wb5_b_lcb" => Some(164),
+        "sombra_wb5_f" => Some(165),
+        "sombra_wb5_n" => Some(166),
+        "sombra_wb5_p_lcb" => Some(167),
+        "sombra_wb5_s" => Some(168),
         // REG2: literales de lectura del inventario agy (indices 198-213).
-        "bocpd_actuator_enabled" => Some(198),
-        "coherencia_minima" => Some(199),
-        "forest6_prob" => Some(200),
-        "forest6_ts_ms" => Some(201),
-        "fused_umbral_moderado" => Some(202),
-        "fused_umbral_pleno" => Some(203),
-        "hawkes_contagion_net_role" => Some(204),
-        "hurst_continuacion" => Some(205),
-        "internal_discrepancy" => Some(206),
-        "ls_account_ratio" => Some(207),
-        "macro_staleness_ms" => Some(208),
-        "marea_macro_tolerancia" => Some(209),
-        "ml_model_lift" => Some(210),
-        "prospect_pressure" => Some(211),
-        "soliton_amplitude" => Some(212),
-        "taker_ratio" => Some(213),
+        "bocpd_actuator_enabled" => Some(169),
+        "coherencia_minima" => Some(170),
+        "forest6_prob" => Some(171),
+        "forest6_ts_ms" => Some(172),
+        "fused_umbral_moderado" => Some(173),
+        "fused_umbral_pleno" => Some(174),
+        "hawkes_contagion_net_role" => Some(175),
+        "hurst_continuacion" => Some(176),
+        "internal_discrepancy" => Some(177),
+        "ls_account_ratio" => Some(178),
+        "macro_staleness_ms" => Some(179),
+        "marea_macro_tolerancia" => Some(180),
+        "ml_model_lift" => Some(181),
+        "prospect_pressure" => Some(182),
+        "soliton_amplitude" => Some(183),
+        "taker_ratio" => Some(184),
         // REG2: get_value_or globales por tick que el inventario agy no listo
         // (su patron de escaneo no incluia get_value_or); indices 214-218.
         // conformal_alpha y microstructure_noise_variance ya tenian indice
         // por ser claves de escritura.
-        "quantum_k_spring" => Some(214),
-        "quantum_lambda_anharmonic" => Some(215),
-        "quantum_alpha" => Some(216),
-        "telemetria_sombras_forzada" => Some(217),
-        "lh04_z_lcb" => Some(218),
+        "quantum_k_spring" => Some(185),
+        "quantum_lambda_anharmonic" => Some(186),
+        "quantum_alpha" => Some(187),
+        "telemetria_sombras_forzada" => Some(188),
+        "lh04_z_lcb" => Some(189),
+        // SETREG1: escrituras antes sin macro, ahora con handle cacheado
+        // (indice 190).
+        "qo_613_rho_tau" => Some(190),
         _ => None,
     }
 }
@@ -3940,11 +3914,12 @@ impl GodEngineCore {
                 // kill-switch. Escala fría o tau inválida retira el IC
                 // anterior; el lector conserva exactamente su rho escalar.
                 // C-2 (R7-R2-C-2): IC SIGNED a la escala operativa unificada del tick
-                evidence_publication::publicar_coherencia(
+                evidence_publication::publicar_coherencia_cached(
                     &self.arena.registry,
                     &self.espectral_ma,
                     coin_id,
                     spec.tau_operativa_unificada(),
+                    &mut self.reg_caches,
                 );
                 // #648/H3 (Ola 48) — EXPIRACIÓN del veredicto espectral:
                 // si el stream de depth cayó, el último dominante no-cero
@@ -5250,11 +5225,12 @@ impl GodEngineCore {
             {
                 let mid = (bid + ask) * 0.5;
                 spec.update(mid, event_time_ms);
-                evidence_publication::publicar_coherencia(
+                evidence_publication::publicar_coherencia_cached(
                     &self.arena.registry,
                     &self.espectral_ma,
                     coin_id,
                     spec.tau_operativa_unificada(),
+                    &mut self.reg_caches,
                 );
                 if coin_id < self.arena.coins.len() {
                     let field = spec.spectral_field(true);
@@ -5544,8 +5520,6 @@ impl GodEngineCore {
             {
                 let fe_obs = &mut self.feature_engines[coin_id];
                 if let Some(e) = fe_obs.multifractal.espectro_cacheada() {
-                    regc!(self, coin_id, "multifractal_d0", e.d0);
-                    regc!(self, coin_id, "multifractal_ancho_falpha", e.ancho);
                     // #654 (Ola 54) — DISTRIBUCIÓN DE D₀ MEDIDA: EWMA de
                     // d0 y d0² (media ± sd con olvido 1/64, la misma
                     // memoria de la maquinaria #594/#626). Es el
@@ -5577,7 +5551,6 @@ impl GodEngineCore {
                         if media.is_finite() && sd.is_finite() {
                             regc!(self, coin_id, "multifractal_d0_media", media);
                             regc!(self, coin_id, "multifractal_d0_sq", sq);
-                            regc!(self, coin_id, "multifractal_d0_sd", sd);
                             regc!(self, coin_id, "multifractal_d0_gen", gen_cache as f64);
                         }
                     }
@@ -6461,11 +6434,12 @@ impl GodEngineCore {
                             spec.apply_epigenetic_outcome(tau_trade_ms, is_win, pnl_pct);
                             // MG05: el feedback recalcula la dominante; retirar
                             // el IC anterior antes de una posible nueva admisión.
-                            evidence_publication::publicar_coherencia(
+                            evidence_publication::publicar_coherencia_cached(
                                 &self.arena.registry,
                                 &self.espectral_ma,
                                 coin_id,
                                 spec.dominant_tau_ms,
+                                &mut self.reg_caches,
                             );
                         }
                     }
@@ -6869,9 +6843,7 @@ impl GodEngineCore {
                         let _ = self.immune_system.record_trauma(&record);
                     }
 
-
                     // F1-098 / D-190: Evitar contaminación cruzada en Hebbian. Escopar por símbolo con neutro 1.0 estricto sin fallback global.
-                    let hebb_key = format!("{}_hebbian_weight", sym);
                     let mut cur_hebbian = self
                         .arena
                         .registry
@@ -6956,7 +6928,15 @@ impl GodEngineCore {
                         resultado_r,
                         atr_pct,
                     );
-                    self.arena.registry.set(&hebb_key, cur_hebbian);
+                    reg_set_s(
+                        &self.arena.registry,
+                        &mut self.reg_caches,
+                        coin_id,
+                        sym,
+                        quantum_arena::symbol_registry::generacion(),
+                        "hebbian_weight",
+                        cur_hebbian,
+                    );
                     regc!(self, coin_id, "hebbian_weight", cur_hebbian);
                     // F1-098: Se elimina la sobreescritura de la clave global "perceptron_hebbian_weight",
                     // preservando el aislamiento estricto de aprendizaje causal por moneda sin contaminación cruzada.
@@ -8006,7 +7986,6 @@ impl GodEngineCore {
                     crate::diffusion::EMA_SLOW_BARS,
                 ),
             );
-            reg3!(self, coin_id, sym, sym_gen, "higher_trend", higher_trend);
             // D-756: el signo de la tendencia superior se decidía con un
             // literal de 10 pb. Diez puntos básicos son un desplazamiento
             // enorme en un símbolo tranquilo y ruido puro en uno volátil. Se
@@ -8149,7 +8128,6 @@ impl GodEngineCore {
                 Some((cvd_mean, cvd_sd)) => (rolling_cvd - cvd_mean) / cvd_sd,
                 None => 0.0,
             };
-            reg3!(self, coin_id, sym, sym_gen, "cvd_z", cvd_z);
             let ofi = self.feature_engines[coin_id].ofi_model.ema_ofi;
 
             let obi_norm = (current_obi / dynamic_obi_thr).clamp(-1.5, 1.5);
@@ -8266,30 +8244,6 @@ impl GodEngineCore {
                 coin_id,
                 sym,
                 sym_gen,
-                "yang_mills_wilson_loop",
-                ym_metrics.wilson_loop
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "yang_mills_holonomy",
-                ym_metrics.holonomy_density
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "yang_mills_commutator_norm",
-                ym_metrics.non_abelian_commutator_norm
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
                 "yang_mills_active_triangles",
                 ym_metrics.active_triangles as f64
             );
@@ -8375,7 +8329,7 @@ impl GodEngineCore {
             );
 
             // OLA Ω139: Variedades de Kähler y Conjetura de Hodge (geometría compleja multiactivo)
-            let (kh_metrics, kh_currents) = self
+            let (_kh_metrics, kh_currents) = self
                 .kahler_hodge_engine
                 .update_and_calculate_manifold(&fresh_prices[..n_prices], &fresh_ofis[..n_flows]);
             let (kh_coin_current, kh_current_absent) = if coin_id < kh_currents.len() {
@@ -8383,46 +8337,6 @@ impl GodEngineCore {
             } else {
                 (0.0, 1.0)
             };
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "kahler_ricci_scalar",
-                kh_metrics.ricci_scalar
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "kahler_hodge_1_1_energy",
-                kh_metrics.hodge_1_1_energy
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "kahler_potential",
-                kh_metrics.kahler_potential
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "kahler_calabi_yau_flatness",
-                kh_metrics.calabi_yau_flatness
-            );
-            reg3!(
-                self,
-                coin_id,
-                sym,
-                sym_gen,
-                "kahler_calabi_yau_distance",
-                kh_metrics.calabi_yau_distance
-            );
             reg3!(
                 self,
                 coin_id,
@@ -8451,46 +8365,6 @@ impl GodEngineCore {
                     coin_id,
                     sym,
                     sym_gen,
-                    "riemann_gue_gap_ratio",
-                    gue_state.mean_gap_ratio
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "riemann_gue_repulsion",
-                    gue_state.gue_level_repulsion
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "riemann_montgomery_corr",
-                    gue_state.montgomery_pair_correlation
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "riemann_dyson_rigidity",
-                    gue_state.dyson_mehta_rigidity
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "riemann_critical_stability",
-                    gue_state.critical_line_stability
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
                     "riemann_gue_conviction",
                     gue_state.gue_conviction_modulation
                 );
@@ -8499,46 +8373,6 @@ impl GodEngineCore {
             // OLA Ω141: Conjetura de Birch y Swinnerton-Dyer (Curvas Elípticas de Weierstrass y Rango Analítico L(E, 1))
             if let Some(bsd_engine) = self.bsd_engines.get_mut(coin_id) {
                 let bsd_metrics = bsd_engine.observe_phase_point(pos_dev, ofi_norm);
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "bsd_discriminant",
-                    bsd_metrics.discriminant
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "bsd_l_value_at_one",
-                    bsd_metrics.l_value_at_one
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "bsd_frobenius_trace",
-                    bsd_metrics.frobenius_trace_norm
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "bsd_analytic_rank",
-                    bsd_metrics.analytic_rank_proxy
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "bsd_non_singularity",
-                    bsd_metrics.non_singularity
-                );
                 reg3!(
                     self,
                     coin_id,
@@ -8723,7 +8557,6 @@ impl GodEngineCore {
                     event_time_ms,
                 });
                 let laminar_share = ns_engine.laminar_share;
-                let dissipation = ns_engine.energy_dissipation_rate;
                 reg3!(
                     self,
                     coin_id,
@@ -8745,71 +8578,11 @@ impl GodEngineCore {
                     coin_id,
                     sym,
                     sym_gen,
-                    "navier_energy_dissipation",
-                    dissipation
-                );
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
                     "kinematic_viscosity",
                     ns_engine.kinematic_viscosity
                 );
             }
 
-            // Átomo 4.1 (Ola Omega220): Registro vivo de Operadores Dinámicos Koopman/DMD & Entrelazamiento Cuántico
-            let fe = &self.feature_engines[coin_id];
-            if fe.koopman_modulo.is_finite() {
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "koopman_modulo",
-                    fe.koopman_modulo as f64
-                );
-            }
-            if fe.koopman_angulo.is_finite() {
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "koopman_angulo",
-                    fe.koopman_angulo as f64
-                );
-            }
-            if fe.koopman_bifurcacion.is_finite() {
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "koopman_bifurcacion",
-                    fe.koopman_bifurcacion as f64
-                );
-            }
-            if fe.quantum_delta_s.is_finite() {
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "quantum_delta_s",
-                    fe.quantum_delta_s as f64
-                );
-            }
-            if fe.quantum_entropy.is_finite() {
-                reg3!(
-                    self,
-                    coin_id,
-                    sym,
-                    sym_gen,
-                    "quantum_entropy",
-                    fe.quantum_entropy as f64
-                );
-            }
             // #625 (Ola 46) — EL SLOT HAWKES DEL PPO LLEVA LA EXCITACIÓN
             // REAL λ/μ̂. La decisión de consejo abierta desde #554 se
             // ejecuta: el slot 2 llevaba la magnitud del OBI con nombre
@@ -15901,5 +15674,209 @@ mod ml1_recortes_bit_a_bit_tests {
                 "scoped eth {muerta}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod setreg1_recortes_bit_a_bit_tests {
+    //! SETREG1: las escrituras retiradas del camino por tick no dejan rastro
+    //! en el registro y las 3 cacheadas escriben bit a bit lo mismo que la
+    //! via sin cache (antiguo).
+    use super::*;
+
+    /// Las 26 claves `reg3!` retiradas de `orden_registro_geom` (0 lectores
+    /// verificados en todo el workspace).
+    const QUITADAS_REG3: [&str; 26] = [
+        "higher_trend",
+        "cvd_z",
+        "yang_mills_wilson_loop",
+        "yang_mills_holonomy",
+        "yang_mills_commutator_norm",
+        "kahler_ricci_scalar",
+        "kahler_hodge_1_1_energy",
+        "kahler_potential",
+        "kahler_calabi_yau_flatness",
+        "kahler_calabi_yau_distance",
+        "riemann_gue_gap_ratio",
+        "riemann_gue_repulsion",
+        "riemann_montgomery_corr",
+        "riemann_dyson_rigidity",
+        "riemann_critical_stability",
+        "bsd_discriminant",
+        "bsd_l_value_at_one",
+        "bsd_frobenius_trace",
+        "bsd_analytic_rank",
+        "bsd_non_singularity",
+        "navier_energy_dissipation",
+        "koopman_modulo",
+        "koopman_angulo",
+        "koopman_bifurcacion",
+        "quantum_delta_s",
+        "quantum_entropy",
+    ];
+
+    /// Escrituras de ambito moneda retiradas (`regc!` y `set_for_coin`).
+    const QUITADAS_COIN: [&str; 4] = [
+        "multifractal_d0",
+        "multifractal_ancho_falpha",
+        "multifractal_d0_sd",
+        "qo_613_gate_cerrado_capital",
+    ];
+
+    #[test]
+    fn setreg1_claves_retiradas_ausentes_y_vivas_publicadas() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        crate::ml_inference::GLOBAL_FORESTS
+            .store(std::sync::Arc::new(std::collections::HashMap::new()));
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+            quantum_arena::symbol_registry::get_official_binance_spec("ETHUSDT"),
+        ]);
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into(), "ETHUSDT".into()]);
+        quantum_arena::feed_health::clear();
+
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        let mut core = GodEngineCore::new_with_outcome_context(
+            arena,
+            outcome_context::OutcomeContext::IsolatedSimulation,
+        );
+        core.swing_nn = None;
+        core.trazas_diagnosticas = false;
+
+        for idx in 0..5u64 {
+            let price = 60_000.0 + idx as f64 * 10.0;
+            core.process_event(
+                0,
+                true,
+                false,
+                false,
+                price,
+                2.5,
+                price,
+                price + 1.0,
+                12.0,
+                8.0,
+                0.2,
+                0.0,
+                1_700_000_000_000 + idx * 1_000,
+                false,
+                &[0.0; 54],
+                false,
+            );
+        }
+        core.process_event(
+            1,
+            true,
+            false,
+            false,
+            3_000.0,
+            1.5,
+            3_000.0,
+            3_001.0,
+            10.0,
+            10.0,
+            0.0,
+            0.0,
+            1_700_000_005_000,
+            false,
+            &[0.0; 54],
+            false,
+        );
+
+        let reg = &core.arena.registry;
+
+        // Control positivo: escrituras que quedan siguen publicando y la
+        // coherencia rho_tau cacheada escribe un valor finito.
+        for viva in ["mid_price", "order_book_imbalance", "cvpin", "atr_pct"] {
+            assert!(
+                reg.get_for_coin_strict(0, viva).is_some(),
+                "clave viva faltante: {viva}"
+            );
+        }
+        assert!(
+            reg.get_for_coin_or(0, "qo_613_rho_tau", f64::NAN)
+                .is_finite(),
+            "qo_613_rho_tau cacheada debe seguir publicando un valor finito"
+        );
+
+        for muerta in QUITADAS_REG3 {
+            assert!(reg.get_value_fast(muerta).is_none(), "global {muerta}");
+            assert!(
+                reg.get_for_coin_strict(0, muerta).is_none(),
+                "coin {muerta}"
+            );
+            assert!(
+                reg.get_scoped_strict("BTCUSDT", muerta).is_none(),
+                "scoped {muerta}"
+            );
+            assert!(
+                reg.get_for_coin_strict(1, muerta).is_none(),
+                "coin eth {muerta}"
+            );
+            assert!(
+                reg.get_scoped_strict("ETHUSDT", muerta).is_none(),
+                "scoped eth {muerta}"
+            );
+        }
+        for muerta in QUITADAS_COIN {
+            assert!(
+                reg.get_for_coin_strict(0, muerta).is_none(),
+                "coin {muerta}"
+            );
+            assert!(
+                reg.get_for_coin_strict(1, muerta).is_none(),
+                "coin eth {muerta}"
+            );
+        }
+    }
+
+    #[test]
+    fn setreg1_cacheadas_bit_a_bit_contra_antiguo() {
+        let arena = GlobalArena::build_in_own_stack(13.0);
+        let reg = &arena.registry;
+        let mut caches = RegCaches::new(2);
+
+        // qo_613_rho_tau: `publicar_coherencia` (antiguo) vs `_cached`,
+        // misma entrada y misma salida en bits para toda tau.
+        let ma = quantum_arena::espectral_multiactivo::EspectralMultiactivo::new(3);
+        for tau in [0.0_f64, -1.0, f64::NAN, 30_000.0, 86_400_000.0] {
+            crate::evidence_publication::publicar_coherencia(reg, &ma, 0, tau);
+            crate::evidence_publication::publicar_coherencia_cached(reg, &ma, 1, tau, &mut caches);
+            assert_eq!(
+                reg.get_for_coin_or(0, "qo_613_rho_tau", f64::NAN).to_bits(),
+                reg.get_for_coin_or(1, "qo_613_rho_tau", f64::NAN).to_bits(),
+                "tau={tau}"
+            );
+        }
+
+        // hebbian_weight: `set("{sym}_hebbian_weight")` (antiguo) vs
+        // `reg_set_s` (nuevo): misma clave global y mismos bits.
+        let sym_gen = quantum_arena::symbol_registry::generacion();
+        reg.set("SETREG1A_hebbian_weight", 1.2345);
+        reg_set_s(
+            reg,
+            &mut caches,
+            0,
+            "SETREG1B",
+            sym_gen,
+            "hebbian_weight",
+            1.2345,
+        );
+        assert_eq!(
+            reg.get_value_fast("SETREG1A_hebbian_weight")
+                .unwrap()
+                .to_bits(),
+            reg.get_value_fast("SETREG1B_hebbian_weight")
+                .unwrap()
+                .to_bits()
+        );
+        assert_eq!(
+            reg.get_scoped_strict("SETREG1B", "hebbian_weight")
+                .unwrap()
+                .to_bits(),
+            1.2345_f64.to_bits()
+        );
     }
 }
