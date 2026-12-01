@@ -316,32 +316,50 @@ impl YangMillsGaugeEngine {
         let mut cycle_counts = [0.0_f64; MAX_GAUGE_ASSETS];
         let mut total_cycles = 0usize;
 
-        for vi in 0..n_valid {
-            let i = valid_indices[vi];
-            let r_i = if returns[i].abs() > 1e-15 {
-                returns[i]
+        let mut r_eff = [0.0_f64; MAX_GAUGE_ASSETS];
+        for (r_slot, &i) in r_eff.iter_mut().zip(valid_indices.iter()).take(n_valid) {
+            let ret_i = returns[i];
+            *r_slot = if ret_i.abs() > 1e-15 {
+                ret_i
             } else {
                 self.last_nonzero_ret[i]
             };
+        }
+
+        let mut prod = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        let mut conn = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        let mut one_minus_b = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        for (va, &i) in valid_indices.iter().take(n_valid).enumerate() {
+            let r_a = r_eff[va];
+            let beta_row = &self.beta_matrix[i];
+            for (vb, &j) in valid_indices.iter().take(n_valid).enumerate() {
+                if va == vb {
+                    continue;
+                }
+                let b_ab = beta_row[j];
+                let p_ab = b_ab * r_eff[vb];
+                prod[va][vb] = p_ab;
+                conn[va][vb] = r_a - p_ab;
+                one_minus_b[va][vb] = 1.0 - b_ab;
+            }
+        }
+        let g = self.params.gauge_coupling_g;
+
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
             for vj in (vi + 1)..n_valid {
                 let j = valid_indices[vj];
-                let r_j = if returns[j].abs() > 1e-15 {
-                    returns[j]
-                } else {
-                    self.last_nonzero_ret[j]
-                };
+                let a_ij = conn[vi][vj];
+                let conn_ji = conn[vj][vi];
+                let b_ij = self.beta_matrix[i][j];
+                let b_ji = self.beta_matrix[j][i];
+                let one_minus_b_ij = one_minus_b[vi][vj];
                 for vk in (vj + 1)..n_valid {
                     let k = valid_indices[vk];
-                    let r_k = if returns[k].abs() > 1e-15 {
-                        returns[k]
-                    } else {
-                        self.last_nonzero_ret[k]
-                    };
 
-                    // Conexión de paridad A_{ab} sobre log-retornos o innovaciones
-                    let a_ij = r_i - self.beta_matrix[i][j] * r_j;
-                    let a_jk = r_j - self.beta_matrix[j][k] * r_k;
-                    let a_ki = r_k - self.beta_matrix[k][i] * r_i;
+                    // Conexión de paridad A_{ab} sobre log-retornos o innovaciones (precomputada por par)
+                    let a_jk = conn[vj][vk];
+                    let a_ki = conn[vk][vi];
 
                     // Holonomía longitudinal de bucle de Wilson F_loop = A_ij + A_jk + A_ki
                     let f_loop = a_ij + a_jk + a_ki;
@@ -353,16 +371,14 @@ impl YangMillsGaugeEngine {
                     // d_2 = r_j - β_ji·r_i - β_jk·r_k (i y k componen a j)
                     // d_3 = r_k - β_ki·r_i - β_kj·r_j (i y j componen a k)
                     // El residual mínimo de cointegración selecciona la orientación geométrica del cruce.
-                    let b_ij = self.beta_matrix[i][j];
                     let b_ik = self.beta_matrix[i][k];
                     let b_jk = self.beta_matrix[j][k];
-                    let b_ji = self.beta_matrix[j][i];
                     let b_ki = self.beta_matrix[k][i];
                     let b_kj = self.beta_matrix[k][j];
 
-                    let d1 = r_i - b_ij * r_j - b_ik * r_k;
-                    let d2 = r_j - b_ji * r_i - b_jk * r_k;
-                    let d3 = r_k - b_ki * r_i - b_kj * r_j;
+                    let d1 = a_ij - prod[vi][vk];
+                    let d2 = conn_ji - prod[vj][vk];
+                    let d3 = a_ki - prod[vk][vj];
 
                     let (d_cross, d_grad_i, d_grad_j, d_grad_k) = if d1.abs() <= d2.abs() && d1.abs() <= d3.abs() {
                         (d1, 1.0, -b_ij, -b_ik)
@@ -373,7 +389,6 @@ impl YangMillsGaugeEngine {
                     };
 
                     // OLA Ω138: Curvatura gauge Yang-Mills no-abeliana F_{ijk} = F_loop + g · d_cross · (A_ij - A_jk)
-                    let g = self.params.gauge_coupling_g;
                     let comm_term = if g > 0.0 && d_cross.is_finite() {
                         g * d_cross * (a_ij - a_jk)
                     } else {
@@ -402,9 +417,9 @@ impl YangMillsGaugeEngine {
                         // Corrientes restauradoras invariantes como gradiente negativo covariante de la acción de Wilson:
                         // J = - ∇ S_Wilson = - sin(F_ym) · ∇ F - d_cross · ∇ d
                         let sin_f = if f_ym.is_finite() { f_ym.sin() } else { 0.0 };
-                        let j_i = -sin_f * (1.0 - b_ki) - d_cross * d_grad_i;
-                        let j_j = -sin_f * (1.0 - b_ij) - d_cross * d_grad_j;
-                        let j_k = -sin_f * (1.0 - b_jk) - d_cross * d_grad_k;
+                        let j_i = -sin_f * one_minus_b[vk][vi] - d_cross * d_grad_i;
+                        let j_j = -sin_f * one_minus_b_ij - d_cross * d_grad_j;
+                        let j_k = -sin_f * one_minus_b[vj][vk] - d_cross * d_grad_k;
 
                         currents[i] += j_i;
                         currents[j] += j_j;
@@ -544,5 +559,377 @@ impl QuantumStrategy for YangMillsGaugeEngine {
         // exigir `active_triangles >= 1.0` garantiza que en replay monoactivo o con < 3 precios
         // frescos (donde active_triangles == 0.0) Yang-Mills se declare inoperable y no diluya.
         self.num_assets >= 3 && has_current && active_triangles >= 1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn next_unit(&mut self) -> f64 {
+            let bits = (self.next_u64() >> 11) as f64;
+            bits / 9_007_199_254_740_992.0
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn update_and_calculate_curvature_antiguo(
+        engine: &mut YangMillsGaugeEngine,
+        prices: &[f64],
+    ) -> (f64, [f64; MAX_GAUGE_ASSETS]) {
+        let limit = engine.num_assets.min(prices.len()).min(MAX_GAUGE_ASSETS);
+        let mut valid_indices = [0usize; MAX_GAUGE_ASSETS];
+        let mut ln_p = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut n_valid = 0usize;
+
+        for i in 0..limit {
+            let p = prices[i];
+            if p.is_finite() && p > 0.0 {
+                valid_indices[n_valid] = i;
+                ln_p[i] = p.ln();
+                n_valid += 1;
+            } else {
+                engine.last_ln_prices[i] = 0.0;
+                engine.last_nonzero_ret[i] = 0.0;
+            }
+        }
+
+        if n_valid < 3 {
+            return (0.0, [0.0; MAX_GAUGE_ASSETS]);
+        }
+
+        let mut returns = [0.0_f64; MAX_GAUGE_ASSETS];
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            let p_i = ln_p[i];
+            let prev_p_i = engine.last_ln_prices[i];
+            let ret = if engine.count > 0 && prev_p_i != 0.0 {
+                p_i - prev_p_i
+            } else {
+                0.0
+            };
+            if ret.abs() > 1e-15 {
+                engine.last_nonzero_ret[i] = ret;
+                engine.ret_seq[i] = engine.ret_seq[i].wrapping_add(1);
+            }
+            returns[i] = ret;
+        }
+
+        if engine.count > 0 {
+            let gamma = engine.params.adaptation_rate;
+            let b_min = engine.params.beta_min;
+            let b_max = engine.params.beta_max;
+            for vi in 0..n_valid {
+                let i = valid_indices[vi];
+                for vj in (vi + 1)..n_valid {
+                    let j = valid_indices[vj];
+                    let seq_i = engine.ret_seq[i];
+                    let seq_j = engine.ret_seq[j];
+                    if seq_i > engine.last_pair_seq[i][j] && seq_j > engine.last_pair_seq[j][i] {
+                        let r_i = engine.last_nonzero_ret[i];
+                        let r_j = engine.last_nonzero_ret[j];
+
+                        let err = r_i - engine.beta_matrix[i][j] * r_j;
+                        if err.is_finite() && r_j.abs() > 1e-12 {
+                            let step = gamma * ((err * r_j) / (1.0 + r_j * r_j));
+                            let new_beta = (engine.beta_matrix[i][j] + step).clamp(b_min, b_max);
+                            engine.beta_matrix[i][j] = new_beta;
+                            engine.beta_matrix[j][i] = (1.0 / new_beta).clamp(b_min, b_max);
+                        }
+                        engine.last_pair_seq[i][j] = seq_i;
+                        engine.last_pair_seq[j][i] = seq_j;
+                    }
+                }
+            }
+        }
+
+        let mut total_action = 0.0_f64;
+        let mut total_wilson = 0.0_f64;
+        let mut total_commutator = 0.0_f64;
+        let mut currents = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut cycle_counts = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut total_cycles = 0usize;
+
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            let r_i = if returns[i].abs() > 1e-15 {
+                returns[i]
+            } else {
+                engine.last_nonzero_ret[i]
+            };
+            for vj in (vi + 1)..n_valid {
+                let j = valid_indices[vj];
+                let r_j = if returns[j].abs() > 1e-15 {
+                    returns[j]
+                } else {
+                    engine.last_nonzero_ret[j]
+                };
+                for vk in (vj + 1)..n_valid {
+                    let k = valid_indices[vk];
+                    let r_k = if returns[k].abs() > 1e-15 {
+                        returns[k]
+                    } else {
+                        engine.last_nonzero_ret[k]
+                    };
+
+                    let a_ij = r_i - engine.beta_matrix[i][j] * r_j;
+                    let a_jk = r_j - engine.beta_matrix[j][k] * r_k;
+                    let a_ki = r_k - engine.beta_matrix[k][i] * r_i;
+
+                    let f_loop = a_ij + a_jk + a_ki;
+
+                    let b_ij = engine.beta_matrix[i][j];
+                    let b_ik = engine.beta_matrix[i][k];
+                    let b_jk = engine.beta_matrix[j][k];
+                    let b_ji = engine.beta_matrix[j][i];
+                    let b_ki = engine.beta_matrix[k][i];
+                    let b_kj = engine.beta_matrix[k][j];
+
+                    let d1 = r_i - b_ij * r_j - b_ik * r_k;
+                    let d2 = r_j - b_ji * r_i - b_jk * r_k;
+                    let d3 = r_k - b_ki * r_i - b_kj * r_j;
+
+                    let (d_cross, d_grad_i, d_grad_j, d_grad_k) =
+                        if d1.abs() <= d2.abs() && d1.abs() <= d3.abs() {
+                            (d1, 1.0, -b_ij, -b_ik)
+                        } else if d2.abs() <= d3.abs() {
+                            (d2, -b_ji, 1.0, -b_jk)
+                        } else {
+                            (d3, -b_ki, -b_kj, 1.0)
+                        };
+
+                    let g = engine.params.gauge_coupling_g;
+                    let comm_term = if g > 0.0 && d_cross.is_finite() {
+                        g * d_cross * (a_ij - a_jk)
+                    } else {
+                        0.0
+                    };
+                    let f_ym = f_loop + comm_term;
+
+                    let w_loop = if f_ym.is_finite() { f_ym.cos() } else { 1.0 };
+                    let action_plaqueta = if f_ym.is_finite() && d_cross.is_finite() {
+                        2.0 * (1.0 - w_loop) + d_cross * d_cross
+                    } else if f_ym.is_finite() {
+                        2.0 * (1.0 - w_loop)
+                    } else {
+                        0.0
+                    };
+
+                    if action_plaqueta.is_finite() {
+                        total_action += action_plaqueta;
+                        total_wilson += w_loop;
+                        total_commutator += (a_ij * a_jk + a_jk * a_ki + a_ki * a_ij).abs();
+                        total_cycles += 1;
+
+                        let sin_f = if f_ym.is_finite() { f_ym.sin() } else { 0.0 };
+                        let j_i = -sin_f * (1.0 - b_ki) - d_cross * d_grad_i;
+                        let j_j = -sin_f * (1.0 - b_ij) - d_cross * d_grad_j;
+                        let j_k = -sin_f * (1.0 - b_jk) - d_cross * d_grad_k;
+
+                        currents[i] += j_i;
+                        currents[j] += j_j;
+                        currents[k] += j_k;
+
+                        cycle_counts[i] += 1.0;
+                        cycle_counts[j] += 1.0;
+                        cycle_counts[k] += 1.0;
+                    }
+                }
+            }
+        }
+
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            engine.last_ln_prices[i] = ln_p[i];
+        }
+        engine.count += 1;
+
+        let c_scale =
+            if engine.params.current_scale.is_finite() && engine.params.current_scale > 0.0 {
+                engine.params.current_scale
+            } else {
+                1.0
+            };
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            if cycle_counts[i] > 0.0 {
+                currents[i] = ((currents[i] / cycle_counts[i]) * c_scale).tanh();
+            }
+        }
+
+        let (action_density, wilson_loop, holonomy_density, commutator_norm) = if total_cycles > 0 {
+            let denom = total_cycles as f64;
+            let a_dens = 0.5 * (total_action / denom);
+            let w_loop = (total_wilson / denom).clamp(-1.0, 1.0);
+            let h_dens = (1.0 - w_loop).max(0.0);
+            let comm_norm = total_commutator / denom;
+            (a_dens, w_loop, h_dens, comm_norm)
+        } else {
+            (0.0, 1.0, 0.0, 0.0)
+        };
+
+        engine.metrics = YangMillsMetrics {
+            action_density,
+            wilson_loop,
+            holonomy_density,
+            non_abelian_commutator_norm: commutator_norm,
+            active_triangles: total_cycles,
+        };
+        engine.currents = currents;
+
+        (action_density, currents)
+    }
+
+    fn assert_ym_step_bits(
+        eng_new: &mut YangMillsGaugeEngine,
+        eng_old: &mut YangMillsGaugeEngine,
+        prices: &[f64],
+        case_id: usize,
+    ) {
+        let (act_new, cur_new) = eng_new.update_and_calculate_curvature(prices);
+        let (act_old, cur_old) = update_and_calculate_curvature_antiguo(eng_old, prices);
+        assert_eq!(
+            act_new.to_bits(),
+            act_old.to_bits(),
+            "case {case_id}: action bits differ"
+        );
+        for (idx, (&cn, &co)) in cur_new.iter().zip(cur_old.iter()).enumerate() {
+            assert_eq!(
+                cn.to_bits(),
+                co.to_bits(),
+                "case {case_id}: current[{idx}] bits differ"
+            );
+        }
+        let mn = eng_new.current_metrics();
+        let mo = eng_old.current_metrics();
+        assert_eq!(
+            mn.action_density.to_bits(),
+            mo.action_density.to_bits(),
+            "case {case_id}: metric action_density"
+        );
+        assert_eq!(
+            mn.wilson_loop.to_bits(),
+            mo.wilson_loop.to_bits(),
+            "case {case_id}: metric wilson_loop"
+        );
+        assert_eq!(
+            mn.holonomy_density.to_bits(),
+            mo.holonomy_density.to_bits(),
+            "case {case_id}: metric holonomy_density"
+        );
+        assert_eq!(
+            mn.non_abelian_commutator_norm.to_bits(),
+            mo.non_abelian_commutator_norm.to_bits(),
+            "case {case_id}: metric commutator_norm"
+        );
+        assert_eq!(
+            mn.active_triangles, mo.active_triangles,
+            "case {case_id}: active_triangles"
+        );
+    }
+
+    #[test]
+    fn yang_mills_bit_exact_vs_antiguo_5200_casos_lcg_y_bordes() {
+        let mut rng = Lcg(0x7A46_E115_BEEF_1337);
+        let ns = [1usize, 2, 3, 24, 30];
+        let mut n_slot = 0usize;
+
+        let params_non_ab = YangMillsParams {
+            adaptation_rate: 0.01,
+            beta_min: 0.05,
+            beta_max: 20.0,
+            current_scale: 2.5,
+            gauge_coupling_g: 0.35,
+        };
+        let params_abelian = YangMillsParams {
+            gauge_coupling_g: 0.0,
+            ..Default::default()
+        };
+
+        let mut eng_new = YangMillsGaugeEngine::new(30)
+            .with_params(params_non_ab)
+            .with_beta(0, 1, 1.35)
+            .with_beta(1, 2, 0.72)
+            .with_beta(5, 12, 1.8);
+        let mut eng_old = eng_new.clone();
+
+        let mut eng_ab_new = YangMillsGaugeEngine::new(30).with_params(params_abelian);
+        let mut eng_ab_old = eng_ab_new.clone();
+
+        let mut base_prices = [100.0_f64; MAX_GAUGE_ASSETS];
+        for (idx, slot) in base_prices.iter_mut().enumerate() {
+            *slot = 10.0 + (idx as f64) * 3.7;
+        }
+        let mut tick_prices = [0.0_f64; MAX_GAUGE_ASSETS];
+
+        for case_id in 0..5_200usize {
+            let n = ns[n_slot];
+            n_slot += 1;
+            if n_slot == ns.len() {
+                n_slot = 0;
+            }
+            for (tick, base) in tick_prices.iter_mut().zip(base_prices.iter_mut()).take(n) {
+                let u = rng.next_unit();
+                if u < 0.04 {
+                    *tick = 0.0;
+                } else if u < 0.06 {
+                    *tick = -0.0;
+                } else if u < 0.08 {
+                    *tick = -12.5;
+                } else if u < 0.10 {
+                    *tick = f64::NAN;
+                } else if u < 0.11 {
+                    *tick = f64::INFINITY;
+                } else if u < 0.35 {
+                    *tick = *base;
+                } else {
+                    let shock = (rng.next_unit() - 0.5) * 0.08;
+                    *base = (*base * (1.0 + shock)).clamp(1e-4, 1e6);
+                    *tick = *base;
+                }
+            }
+
+            assert_ym_step_bits(&mut eng_new, &mut eng_old, &tick_prices[..n], case_id);
+            assert_ym_step_bits(
+                &mut eng_ab_new,
+                &mut eng_ab_old,
+                &tick_prices[..n],
+                10_000 + case_id,
+            );
+        }
+
+        let edges: [&[f64]; 6] = [
+            &[100.0],
+            &[100.0, 50.0],
+            &[0.0, 0.0, 0.0],
+            &[-1.0, -2.0, -3.0],
+            &[f64::NAN, 50.0, 25.0],
+            &[1e-300, 1e300, 50.0, 25.0],
+        ];
+        for (edge_idx, &edge_prices) in edges.iter().enumerate() {
+            assert_ym_step_bits(&mut eng_new, &mut eng_old, edge_prices, 20_000 + edge_idx);
+        }
+
+        for (r, (rn, ro)) in eng_new
+            .beta_matrix
+            .iter()
+            .zip(eng_old.beta_matrix.iter())
+            .enumerate()
+        {
+            for (c, (&bn, &bo)) in rn.iter().zip(ro.iter()).enumerate() {
+                assert_eq!(bn.to_bits(), bo.to_bits(), "beta[{r}][{c}] bits differ");
+            }
+        }
     }
 }
