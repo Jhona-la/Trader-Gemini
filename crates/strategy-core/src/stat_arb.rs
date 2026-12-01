@@ -376,12 +376,12 @@ impl QuantumStrategy for StatArbEngine {
         // ESTRICTA (clave de la moneda o del símbolo, nunca la global).
         let leer = |k: &str| {
             if is_scoped {
-                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
             } else {
-                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
             }
         };
-        let own_z = leer("statarb_ou_zscore").map(|p| p.get_value());
+        let own_z = leer("statarb_ou_zscore");
         let z = match own_z {
             Some(z) if z.is_finite() => z,
             // Clave presente pero venenosa (NaN/Inf), o ausente: abstención inoperable.
@@ -391,7 +391,7 @@ impl QuantumStrategy for StatArbEngine {
             return (0.0, false);
         }
 
-        let t_half_opt = leer("statarb_half_life_ms").map(|p| p.get_value());
+        let t_half_opt = leer("statarb_half_life_ms");
         let t_half_operable = t_half_opt.filter(|v| v.is_finite() && *v > 0.0).is_some();
 
         let thresh = self.z_score_threshold.max(0.5);
@@ -404,9 +404,7 @@ impl QuantumStrategy for StatArbEngine {
             Some(v) => v,
             None => f64::INFINITY,
         };
-        let tau_dom_ms = leer("dominant_tau_ms")
-            .map(|p| p.get_value())
-            .unwrap_or(DEFAULT_DOMINANT_TAU_MS);
+        let tau_dom_ms = leer("dominant_tau_ms").unwrap_or(DEFAULT_DOMINANT_TAU_MS);
         // Fail-closed: NaN en cualquiera de las dos cotas ⇒ veto.
         let bound = 2.0 * tau_dom_ms;
         if t_half_ms.is_nan() || bound.is_nan() || t_half_ms > bound {
@@ -434,9 +432,9 @@ impl QuantumStrategy for StatArbEngine {
         };
         let leer = |k: &str| {
             if is_scoped {
-                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
             } else {
-                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
             }
         };
         // LG8-145-02: Cuando el spot caduca (> TTL) o no existe par spot-futuro, el núcleo
@@ -444,11 +442,9 @@ impl QuantumStrategy for StatArbEngine {
         // garantiza que el spot caducado sea inoperable (no diluya), mientras que un spot
         // fresco con `0 < |z| <= thresh` (abstención informada) sí sea operable.
         leer("statarb_ou_zscore")
-            .map(|p| p.get_value())
             .filter(|v| v.is_finite() && v.abs() > 1e-12)
             .is_some()
             && leer("statarb_half_life_ms")
-                .map(|p| p.get_value())
                 .filter(|v| v.is_finite() && *v > 0.0 && !v.is_infinite())
                 .is_some()
     }

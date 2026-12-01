@@ -1062,10 +1062,13 @@ impl TensorVoteOrchestrator {
             .config
             .min_confidence_btc
             .load(std::sync::atomic::Ordering::Relaxed);
-        let min_conf_gene =
-            self.arena
-                .registry
-                .get_scoped_value_or(symbol, "min_confidence", base_min_conf);
+        // TENSOR3: `min_confidence` no tiene escritor scoped en ningun
+        // ambito (solo registry.set global); lectura cruda global con el
+        // mismo filtro de finitud que get_scoped_value_or.
+        let min_conf_gene = match self.arena.registry.get_value_raw("min_confidence") {
+            Some(v) if v.is_finite() => v,
+            _ => base_min_conf,
+        };
         // MOD2/7-012: ×1.0 (no ×2) y techo 0.45: mayoría simple, no
         // supermayoría. Con min_conf 0.70 ⇒ cutoff 0.20 en vez de 0.40.
         let cutoff_floor = ((min_conf_gene - 0.50) * 1.0).clamp(0.0, 0.45);

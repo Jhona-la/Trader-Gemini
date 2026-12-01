@@ -527,14 +527,8 @@ impl QuantumStrategy for YangMillsGaugeEngine {
             None => return (0.0, false),
         };
 
-        let current_opt = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "yang_mills_current",
-                "YangMillsGaugeEngine",
-            )
-            .map(|p| p.get_value());
+        let current_opt =
+            r.get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_current", false);
 
         let current = match current_opt {
             Some(v) if v.is_finite() => v,
@@ -556,13 +550,7 @@ impl QuantumStrategy for YangMillsGaugeEngine {
         }
 
         let absent = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "yang_mills_current_absent",
-                "YangMillsGaugeEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_current_absent", false)
             .unwrap_or(0.0)
             > 0.5;
         if absent {
@@ -570,13 +558,7 @@ impl QuantumStrategy for YangMillsGaugeEngine {
         }
 
         let active_triangles = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "yang_mills_active_triangles",
-                "YangMillsGaugeEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_active_triangles", false)
             .unwrap_or(0.0);
 
         (voto, active_triangles >= 1.0)
@@ -591,20 +573,18 @@ impl QuantumStrategy for YangMillsGaugeEngine {
         };
 
         let absent = r
-            .get_scoped_parameter(sym_opt, cid_opt, "yang_mills_current_absent", "YangMillsGaugeEngine")
-            .map(|p| p.get_value())
-            .unwrap_or(0.0) > 0.5;
+            .get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_current_absent", false)
+            .unwrap_or(0.0)
+            > 0.5;
         if absent {
             return false;
         }
 
         let active_triangles = r
-            .get_scoped_parameter(sym_opt, cid_opt, "yang_mills_active_triangles", "YangMillsGaugeEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_active_triangles", false)
             .unwrap_or(0.0);
         let has_current = r
-            .get_scoped_parameter(sym_opt, cid_opt, "yang_mills_current", "YangMillsGaugeEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "yang_mills_current", false)
             .filter(|v| v.is_finite())
             .is_some();
 

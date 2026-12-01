@@ -219,29 +219,13 @@ impl QuantumStrategy for QuantumOscillatorEngine {
             None => return 0.0,
         };
         let pos = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "quantum_position_deviation",
-                "QuantumOscillatorEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "quantum_position_deviation", false)
             .or_else(|| {
-                r.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_book_imbalance",
-                    "QuantumOscillatorEngine",
-                )
+                r.get_scoped_parameter_value(sym_opt, cid_opt, "order_book_imbalance", false)
             })
             .or_else(|| {
-                r.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_imbalance",
-                    "QuantumOscillatorEngine",
-                )
+                r.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
         // H2-9 (RONDA 3, GLM 112) — CONTRATO: los tres knobs cuánticos
         // (k_spring=1.0, lambda=0.1, alpha=0.5) NO tienen escritor
@@ -252,32 +236,14 @@ impl QuantumStrategy for QuantumOscillatorEngine {
         // #535 hawkes_excitation_gene) — ola con oráculo si el consejo
         // lo pide. El contrato h2_9 pinnéa defaults + ausencia-de-escritor.
         let k_spring = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "quantum_k_spring",
-                "QuantumOscillatorEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "quantum_k_spring", false)
             .unwrap_or(self.params.k_spring);
         let lambda = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "quantum_lambda_anharmonic",
-                "QuantumOscillatorEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "quantum_lambda_anharmonic", false)
             .unwrap_or(self.params.lambda_anharmonic);
 
         let alpha = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "quantum_alpha",
-                "QuantumOscillatorEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "quantum_alpha", false)
             .unwrap_or(self.params.alpha_confinement)
             .clamp(0.01, 10.0);
 
@@ -456,5 +422,128 @@ mod qo_609_tests {
             voto.en_escala(5).abs(),
             voto.en_escala(25).abs()
         );
+    }
+}
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal del evaluate_for_coin anterior (sondas con
+    /// get_scoped_parameter y clone del Arc), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &QuantumOscillatorEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return 0.0,
+        };
+        let pos = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "quantum_position_deviation",
+                "QuantumOscillatorEngine",
+            )
+            .or_else(|| {
+                r.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_book_imbalance",
+                    "QuantumOscillatorEngine",
+                )
+            })
+            .or_else(|| {
+                r.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_imbalance",
+                    "QuantumOscillatorEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let k_spring = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "quantum_k_spring",
+                "QuantumOscillatorEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.k_spring);
+        let lambda = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "quantum_lambda_anharmonic",
+                "QuantumOscillatorEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.lambda_anharmonic);
+        let alpha = r
+            .get_scoped_parameter(sym_opt, cid_opt, "quantum_alpha", "QuantumOscillatorEngine")
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.alpha_confinement)
+            .clamp(0.01, 10.0);
+        if !pos.is_finite() || !k_spring.is_finite() || !lambda.is_finite() {
+            return 0.0;
+        }
+        let force = QuantumOscillatorEngine::compute_quantum_restoring_force(pos, k_spring, lambda);
+        let confinement = (-alpha * pos * pos).exp().clamp(0.0, 1.0);
+        (force * confinement).clamp(-1.0, 1.0)
+    }
+
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = QuantumOscillatorEngine::new();
+        engine.init(registry.clone()).unwrap();
+        let monedas: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (3usize, ""),
+        ];
+        let paso = |engine: &QuantumOscillatorEngine| {
+            for &(cid, sym) in monedas {
+                let nuevo = engine.evaluate_for_coin(cid, sym).to_bits();
+                let viejo = evaluate_for_coin_antiguo(engine, cid, sym).to_bits();
+                assert_eq!(nuevo, viejo, "cid={cid} sym={sym:?}");
+            }
+        };
+        // 1. Arranque frio: registro vacio.
+        paso(&engine);
+        // 2. Global de posicion.
+        registry.set("quantum_position_deviation", 2.5);
+        paso(&engine);
+        // 3. La clave aparece mas tarde en ambito de simbolo.
+        registry.set_scoped("BTCUSDT", "quantum_k_spring", 1.5);
+        paso(&engine);
+        // 4. NaN en ambito de moneda.
+        registry.set_for_coin(7usize, "quantum_alpha", f64::NAN);
+        paso(&engine);
+        // 5. Inf global.
+        registry.set("quantum_lambda_anharmonic", f64::INFINITY);
+        paso(&engine);
+        // 6. Fallback order_flow_imbalance scoped (la primaria global sigue
+        // presente: cubre el caso "Scoped gana / global de respaldo").
+        registry.set_scoped("ETHUSDT", "order_flow_imbalance", 0.3);
+        paso(&engine);
+        // 7. NaN global en la clave primaria.
+        registry.set("quantum_position_deviation", f64::NAN);
+        paso(&engine);
     }
 }

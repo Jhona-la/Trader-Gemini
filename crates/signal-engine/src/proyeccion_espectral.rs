@@ -115,6 +115,7 @@ impl ProyeccionEspectralEngine {
         &self.params
     }
 
+    #[cfg(test)]
     fn lee(&self, coin_id: usize, symbol: &str, clave: &str) -> Option<f64> {
         let r = self.registry.as_ref()?;
         let sym_opt = if symbol.is_empty() {
@@ -124,6 +125,19 @@ impl ProyeccionEspectralEngine {
         };
         r.get_scoped_parameter(sym_opt, Some(coin_id), clave, "ProyeccionEspectralEngine")
             .map(|p| p.get_value())
+    }
+
+    /// TENSOR3: mismo contrato que `lee` (Option<f64> crudo, Some(NaN)
+    /// conservado, mismo orden de ambitos) pero sin clonar el Arc en caliente.
+    /// La copia `evaluate_for_coin_antiguo` de las pruebas sigue usando `lee`.
+    fn lee_raw(&self, coin_id: usize, symbol: &str, clave: &str) -> Option<f64> {
+        let r = self.registry.as_ref()?;
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        r.get_scoped_parameter_value(sym_opt, Some(coin_id), clave, false)
     }
 }
 
@@ -149,7 +163,7 @@ impl QuantumStrategy for ProyeccionEspectralEngine {
     /// operable y devuelve false, impidiendo que una abstención estructural entre a n_fuentes
     /// y diluya artificialmente el promedio del ensamble (paridad con Ola Ω145).
     fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
-        let Some(masa) = self.lee(coin_id, symbol, "espectral_masa_resuelta") else {
+        let Some(masa) = self.lee_raw(coin_id, symbol, "espectral_masa_resuelta") else {
             return false;
         };
         // F1-124: Uso directo de self.params (erradicadas sondas inertes de masa_minima/plena sin escritor)
@@ -164,7 +178,7 @@ impl QuantumStrategy for ProyeccionEspectralEngine {
     // y su peso modulador entre voto y operabilidad (mismo tick, sin
     // escrituras al registro entre medias).
     fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
-        let Some(masa) = self.lee(coin_id, symbol, "espectral_masa_resuelta") else {
+        let Some(masa) = self.lee_raw(coin_id, symbol, "espectral_masa_resuelta") else {
             return (0.0, false);
         };
 
@@ -175,8 +189,8 @@ impl QuantumStrategy for ProyeccionEspectralEngine {
         }
 
         let (Some(senal), Some(conc)) = (
-            self.lee(coin_id, symbol, "espectral_senal_proyectada"),
-            self.lee(coin_id, symbol, "espectral_concentracion"),
+            self.lee_raw(coin_id, symbol, "espectral_senal_proyectada"),
+            self.lee_raw(coin_id, symbol, "espectral_concentracion"),
         ) else {
             return (0.0, true);
         };

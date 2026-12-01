@@ -250,63 +250,37 @@ impl QuantumStrategy for SolitonWaveEngine {
             None => return 0.0,
         };
         let amp = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_amplitude", "SolitonWaveEngine")
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_amplitude", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_imbalance",
-                    "SolitonWaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             })
-            .or_else(|| {
-                registry.get_scoped_parameter(sym_opt, cid_opt, "vol_delta", "SolitonWaveEngine")
-            })
-            .map(|p| p.get_value())
+            .or_else(|| registry.get_scoped_parameter_value(sym_opt, cid_opt, "vol_delta", false))
             .unwrap_or(0.0);
         let vel = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_velocity", "SolitonWaveEngine")
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_velocity", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "price_velocity",
-                    "SolitonWaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "price_velocity", false)
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_velocity",
-                    "SolitonWaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_velocity", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
         let pos = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_pos", "SolitonWaveEngine")
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_pos", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
+                registry.get_scoped_parameter_value(
                     sym_opt,
                     cid_opt,
                     "quantum_position_deviation",
-                    "SolitonWaveEngine",
+                    false,
                 )
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_book_imbalance",
-                    "SolitonWaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_book_imbalance", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
         let safe_amp_scale = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_amp_scale", "SolitonWaveEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_amp_scale", false)
             .filter(|&amplitude_scale| {
                 SolitonWaveParams {
                     amplitude_scale,
@@ -318,13 +292,7 @@ impl QuantumStrategy for SolitonWaveEngine {
         let amp = amp * safe_amp_scale;
 
         let safe_vel_norm_scale = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "soliton_vel_norm_scale",
-                "SolitonWaveEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_vel_norm_scale", false)
             .filter(|&velocity_norm_scale| {
                 SolitonWaveParams {
                     velocity_norm_scale,
@@ -334,9 +302,11 @@ impl QuantumStrategy for SolitonWaveEngine {
             })
             .unwrap_or(self.params.velocity_norm_scale);
 
+        // TENSOR3: `soliton_sat_momento` solo existe como clave global
+        // (config.rs + registry.set en god-engine-core/src/lib.rs); no hay
+        // escritor scoped, asi que se lee en caliente sin sondear ambitos.
         let safe_sat_momento = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_sat_momento", "SolitonWaveEngine")
-            .map(|p| p.get_value())
+            .get_value_raw("soliton_sat_momento")
             .filter(|&sat_momento| {
                 SolitonWaveParams {
                     sat_momento,
@@ -347,8 +317,7 @@ impl QuantumStrategy for SolitonWaveEngine {
             .unwrap_or(self.params.sat_momento);
 
         let t_time = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "soliton_time", "SolitonWaveEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "soliton_time", false)
             .filter(|&default_t_time| {
                 SolitonWaveParams {
                     default_t_time,
@@ -359,8 +328,7 @@ impl QuantumStrategy for SolitonWaveEngine {
             .unwrap_or(self.params.default_t_time);
 
         let mid_price = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "mid_price", "SolitonWaveEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "mid_price", false)
             .unwrap_or(0.0);
         // D-348: Adimensionalizar velocidad respecto al precio nominal para evitar colapso de sech(x) en BTC/ETH
         // G-04 — GUARDS NaN RESTAURADOS: la adimensionalización D-348

@@ -314,14 +314,13 @@ impl QuantumStrategy for JohansenVecmEngine {
             Some(r) => {
                 let leer = |k: &str| {
                     if is_scoped {
-                        r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                        r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
                     } else {
-                        r.get_scoped_parameter(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                        r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
                     }
                 };
                 leer("vecm_zscore")
                     .or_else(|| leer("cointegration_zscore"))
-                    .map(|p| p.get_value())
                     .unwrap_or(0.0)
             }
             None => 0.0,
@@ -331,17 +330,18 @@ impl QuantumStrategy for JohansenVecmEngine {
             return 0.0;
         }
 
+        // TENSOR3: `vecm_z_entry` y `vecm_z_saturation` solo existen como
+        // claves globales (config.rs + registry.set en god-engine-core);
+        // sin escritor scoped, lectura cruda sin sondear ambitos.
         let z_entry = match self.registry.as_ref() {
             Some(r) => r
-                .get_scoped_parameter(sym_opt, cid_opt, "vecm_z_entry", "JohansenVecmEngine")
-                .map(|p| p.get_value())
+                .get_value_raw("vecm_z_entry")
                 .unwrap_or(self.params.z_entry_threshold),
             None => self.params.z_entry_threshold,
         };
         let z_sat = match self.registry.as_ref() {
             Some(r) => r
-                .get_scoped_parameter(sym_opt, cid_opt, "vecm_z_saturation", "JohansenVecmEngine")
-                .map(|p| p.get_value())
+                .get_value_raw("vecm_z_saturation")
                 .unwrap_or(self.params.z_saturation),
             None => self.params.z_saturation,
         };
@@ -381,9 +381,9 @@ impl QuantumStrategy for JohansenVecmEngine {
         };
         let leer = |k: &str| {
             if is_scoped {
-                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
             } else {
-                r.get_scoped_parameter(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
             }
         };
         // LG8-145-03: En producción el núcleo publica `vecm_zscore = 0.0` cuando el spot
@@ -391,7 +391,6 @@ impl QuantumStrategy for JohansenVecmEngine {
         // Exigir `v.abs() > 1e-12` excluye la codificación 0.0 («sin dato»), mientras que
         // un z-score no nulo dentro de `|z| <= z_entry` (abstención informada) sí es operable.
         leer("vecm_zscore")
-            .map(|p| p.get_value())
             .filter(|v| v.is_finite() && v.abs() > 1e-12)
             .is_some()
     }

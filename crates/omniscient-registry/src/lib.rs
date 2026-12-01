@@ -503,6 +503,71 @@ impl OmniscientRegistry {
         found.map(|p| p.get_value())
     }
 
+    /// TENSOR3: lectura cruda del valor (conserva Some(NaN)/Some(Inf)) que en
+    /// el camino caliente lee el AtomicU64 del Parameter en sitio, sin
+    /// clonar ni soltar el Arc. Misma respuesta que get_value_fast.
+    #[inline(always)]
+    pub fn get_value_raw(&self, name: &str) -> Option<f64> {
+        enum Hit {
+            Val(f64),
+            Absent,
+            Miss,
+        }
+        let hit = {
+            let hot = self.hot.load();
+            match hot.get(name) {
+                Some(e) => match &e.param {
+                    Some(p) => Hit::Val(p.get_value()),
+                    None if e.gen == self.insert_gen.load(Ordering::Relaxed) => Hit::Absent,
+                    None => Hit::Miss,
+                },
+                None => Hit::Miss,
+            }
+        };
+        match hit {
+            Hit::Val(v) => return Some(v),
+            Hit::Absent => return None,
+            Hit::Miss => {}
+        }
+        let gen = self.insert_gen.load(Ordering::Relaxed);
+        let found = self.map.get(name).map(|entry| entry.value().clone());
+        self.hot_store(name, found.clone(), gen);
+        found.map(|p| p.get_value())
+    }
+
+    /// TENSOR3: valor crudo escopado (simbolo + coin_id) con el mismo orden de
+    /// ambitos y la misma semantica "primera clave existente gana, Some(NaN)
+    /// conservado" que get_scoped_parameter[_strict](...).map(|p| p.get_value()),
+    /// pero sin clonar el Arc en caliente. Con strict=true no hay fallback global.
+    #[inline(always)]
+    pub fn get_scoped_parameter_value(
+        &self,
+        symbol: Option<&str>,
+        coin_id: Option<usize>,
+        name: &str,
+        strict: bool,
+    ) -> Option<f64> {
+        if let Some(sym) = symbol {
+            if !sym.is_empty() {
+                let v = format_scoped_key(sym, "_", name, |k| self.get_value_raw(k));
+                if v.is_some() {
+                    return v;
+                }
+            }
+        }
+        if let Some(cid) = coin_id {
+            let v = format_coin_key(cid, name, |k| self.get_value_raw(k));
+            if v.is_some() {
+                return v;
+            }
+        }
+        if strict {
+            None
+        } else {
+            self.get_value_raw(name)
+        }
+    }
+
     /// Lectura directa con fallback por defecto ante ausencia o valor no finito / desconocido (Hot-Path HFT)
     #[inline(always)]
     pub fn get_value_or(&self, name: &str, default: f64) -> f64 {

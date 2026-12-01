@@ -235,78 +235,35 @@ impl QuantumStrategy for StochasticResonanceEngine {
             None => return 0.0,
         };
         let weak_signal = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "weak_alpha_signal",
-                "StochasticResonanceEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "weak_alpha_signal", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_imbalance",
-                    "StochasticResonanceEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "alpha_signal",
-                    "StochasticResonanceEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "alpha_signal", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
 
         let noise_variance = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "microstructure_noise_variance",
-                "StochasticResonanceEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "microstructure_noise_variance", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "tick_variance",
-                    "StochasticResonanceEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "tick_variance", false)
             })
-            .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "atr_pct",
-                    "StochasticResonanceEngine",
-                )
-            })
-            .map(|p| p.get_value())
+            .or_else(|| registry.get_scoped_parameter_value(sym_opt, cid_opt, "atr_pct", false))
             .unwrap_or(0.0001);
 
         if !weak_signal.is_finite() || !noise_variance.is_finite() {
             return 0.0;
         }
 
+        // TENSOR3: `stochastic_res_peak_gain` solo existe como clave global
+        // (config.rs + registry.set en god-engine-core/src/lib.rs); sin
+        // escritor scoped, se lee en caliente sin sondear ambitos.
         let peak_gain = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "stochastic_res_peak_gain",
-                "StochasticResonanceEngine",
-            )
-            .map(|p| p.get_value())
+            .get_value_raw("stochastic_res_peak_gain")
             .unwrap_or(self.params.peak_gain);
         let q_sharpness = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "stochastic_res_q",
-                "StochasticResonanceEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "stochastic_res_q", false)
             .unwrap_or(self.params.q_sharpness);
         let mut active_params = self.params;
         let peak_candidate = StochasticResonanceParams {
