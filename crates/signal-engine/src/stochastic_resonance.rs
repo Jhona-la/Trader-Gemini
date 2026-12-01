@@ -45,6 +45,23 @@ impl StochasticResonanceParams {
         }
         Ok(())
     }
+
+    /// TENSOR1 (Propuesta 5): misma conjunción de condiciones que
+    /// `validate().is_ok()`, sin construir `Err(format!(...))` en el
+    /// camino del tick. `validate()` conserva sus mensajes para quien
+    /// lo use fuera del tick.
+    #[inline]
+    pub fn es_valido(&self) -> bool {
+        self.base_gain.is_finite()
+            && (0.1..=5.0).contains(&self.base_gain)
+            && self.peak_gain.is_finite()
+            && (1.0..=10.0).contains(&self.peak_gain)
+            && self.peak_gain >= self.base_gain
+            && self.q_sharpness.is_finite()
+            && (0.1..=10.0).contains(&self.q_sharpness)
+            && self.noise_floor.is_finite()
+            && (1e-12..=1e-2).contains(&self.noise_floor)
+    }
 }
 
 /// ALGORITMO #98: ganancia determinista inspirada en resonancia estocástica.
@@ -200,7 +217,7 @@ impl QuantumStrategy for StochasticResonanceEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
-        if self.params.validate().is_err() {
+        if !self.params.es_valido() {
             return 0.0;
         }
         let sym_opt = if symbol.is_empty() {
@@ -296,14 +313,14 @@ impl QuantumStrategy for StochasticResonanceEngine {
             peak_gain,
             ..active_params
         };
-        if peak_candidate.validate().is_ok() {
+        if peak_candidate.es_valido() {
             active_params = peak_candidate;
         }
         let q_candidate = StochasticResonanceParams {
             q_sharpness,
             ..active_params
         };
-        if q_candidate.validate().is_ok() {
+        if q_candidate.es_valido() {
             active_params = q_candidate;
         }
 
@@ -416,4 +433,224 @@ mod qo_614_tests {
         assert!(enterrada.abs() < 1e-8);
     }
 
+}
+
+#[cfg(test)]
+mod tensor1_tests {
+    use super::*;
+    use omniscient_registry::OmniscientRegistry;
+    use std::sync::Arc;
+
+    impl StochasticResonanceEngine {
+        /// TENSOR1 (Propuesta 5): copia literal pre-parche de
+        /// `QuantumStrategy::evaluate_for_coin` para la prueba bit a bit.
+        #[allow(dead_code)]
+        fn evaluate_for_coin_antiguo(&self, coin_id: usize, symbol: &str) -> f64 {
+            if self.params.validate().is_err() {
+                return 0.0;
+            }
+            let sym_opt = if symbol.is_empty() {
+                None
+            } else {
+                Some(symbol)
+            };
+            let cid_opt = if symbol.is_empty() {
+                None
+            } else {
+                Some(coin_id)
+            };
+            let registry = match self.registry.as_ref() {
+                Some(r) => r,
+                None => return 0.0,
+            };
+            let weak_signal = registry
+                .get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "weak_alpha_signal",
+                    "StochasticResonanceEngine",
+                )
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "order_flow_imbalance",
+                        "StochasticResonanceEngine",
+                    )
+                })
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "alpha_signal",
+                        "StochasticResonanceEngine",
+                    )
+                })
+                .map(|p| p.get_value())
+                .unwrap_or(0.0);
+
+            let noise_variance = registry
+                .get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "microstructure_noise_variance",
+                    "StochasticResonanceEngine",
+                )
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "tick_variance",
+                        "StochasticResonanceEngine",
+                    )
+                })
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "atr_pct",
+                        "StochasticResonanceEngine",
+                    )
+                })
+                .map(|p| p.get_value())
+                .unwrap_or(0.0001);
+
+            if !weak_signal.is_finite() || !noise_variance.is_finite() {
+                return 0.0;
+            }
+
+            let peak_gain = registry
+                .get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "stochastic_res_peak_gain",
+                    "StochasticResonanceEngine",
+                )
+                .map(|p| p.get_value())
+                .unwrap_or(self.params.peak_gain);
+            let q_sharpness = registry
+                .get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "stochastic_res_q",
+                    "StochasticResonanceEngine",
+                )
+                .map(|p| p.get_value())
+                .unwrap_or(self.params.q_sharpness);
+            let mut active_params = self.params;
+            let peak_candidate = StochasticResonanceParams {
+                peak_gain,
+                ..active_params
+            };
+            if peak_candidate.validate().is_ok() {
+                active_params = peak_candidate;
+            }
+            let q_candidate = StochasticResonanceParams {
+                q_sharpness,
+                ..active_params
+            };
+            if q_candidate.validate().is_ok() {
+                active_params = q_candidate;
+            }
+
+            Self::amplify_signal_with_params(weak_signal, noise_variance, &active_params)
+                .clamp(-1.0, 1.0)
+        }
+    }
+
+    #[test]
+    fn tensor1_es_valido_equivale_a_validate() {
+        let edges = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            0.1,
+            1.0,
+            2.0,
+            5.0,
+            10.0,
+            1e-12,
+            1e-2,
+            0.05,
+        ];
+        for &v in &edges {
+            for campo in 0..4u8 {
+                let mut p = StochasticResonanceParams::default();
+                match campo {
+                    0 => p.base_gain = v,
+                    1 => p.peak_gain = v,
+                    2 => p.q_sharpness = v,
+                    _ => p.noise_floor = v,
+                }
+                assert_eq!(
+                    p.es_valido(),
+                    p.validate().is_ok(),
+                    "campo {campo} valor {v}"
+                );
+            }
+        }
+        // Relacional: peak == base (válido), peak < base (inválido),
+        // base NaN con peak finito.
+        let mut p = StochasticResonanceParams {
+            base_gain: 2.0,
+            peak_gain: 2.0,
+            ..StochasticResonanceParams::default()
+        };
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.peak_gain = 1.5;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.base_gain = f64::NAN;
+        p.peak_gain = 3.0;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.base_gain = 4.0;
+        p.peak_gain = f64::NEG_INFINITY;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+    }
+
+    fn registro_stoch(malos: bool) -> Arc<OmniscientRegistry> {
+        let r = Arc::new(OmniscientRegistry::new());
+        r.set("weak_alpha_signal", 0.2);
+        r.set("microstructure_noise_variance", 0.01);
+        r.set("atr_pct", 0.02);
+        if malos {
+            r.set("stochastic_res_peak_gain", f64::NAN);
+            r.set("stochastic_res_q", 20.0);
+        } else {
+            r.set("stochastic_res_peak_gain", 3.0);
+            r.set("stochastic_res_q", 2.0);
+        }
+        r
+    }
+
+    #[test]
+    fn tensor1_evaluate_for_coin_bit_a_bit() {
+        let casos = [
+            registro_stoch(false),
+            registro_stoch(true),
+            Arc::new(OmniscientRegistry::new()),
+        ];
+        for reg in &casos {
+            for params_malos in [false, true] {
+                let mut e = StochasticResonanceEngine::new();
+                if params_malos {
+                    e.params.base_gain = 0.0;
+                    e.params.peak_gain = f64::INFINITY;
+                }
+                let _ = e.init(reg.clone());
+                for &(cid, sym) in &[(0usize, ""), (4, "TESTUSDT"), (8, "DOGEUSDT")] {
+                    let nuevo = e.evaluate_for_coin(cid, sym);
+                    let viejo = e.evaluate_for_coin_antiguo(cid, sym);
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        viejo.to_bits(),
+                        "cid={cid} sym={sym} params_malos={params_malos}"
+                    );
+                }
+            }
+        }
+    }
 }

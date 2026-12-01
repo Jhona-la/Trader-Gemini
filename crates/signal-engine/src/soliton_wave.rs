@@ -58,6 +58,24 @@ impl SolitonWaveParams {
         }
         Ok(())
     }
+
+    /// TENSOR1 (Propuesta 5): misma conjunción de condiciones que
+    /// `validate().is_ok()`, sin construir `Err(format!(...))` en el
+    /// camino del tick. `validate()` conserva sus mensajes para quien
+    /// lo use fuera del tick.
+    #[inline]
+    pub fn es_valido(&self) -> bool {
+        self.amplitude_scale.is_finite()
+            && (0.01..=10.0).contains(&self.amplitude_scale)
+            && self.velocity_norm_scale.is_finite()
+            && (0.1..=100.0).contains(&self.velocity_norm_scale)
+            && self.sat_momento.is_finite()
+            && (100.0..=1e6).contains(&self.sat_momento)
+            && self.default_t_time.is_finite()
+            && (0.001..=1.0).contains(&self.default_t_time)
+            && self.envelope_power_factor.is_finite()
+            && (0.5..=10.0).contains(&self.envelope_power_factor)
+    }
 }
 
 /// ALGORITMO #86: perfiles deterministas inspirados en ondas solitónicas.
@@ -214,7 +232,7 @@ impl QuantumStrategy for SolitonWaveEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
-        if self.params.validate().is_err() {
+        if !self.params.es_valido() {
             return 0.0;
         }
         let sym_opt = if symbol.is_empty() {
@@ -294,8 +312,7 @@ impl QuantumStrategy for SolitonWaveEngine {
                     amplitude_scale,
                     ..self.params
                 }
-                .validate()
-                .is_ok()
+                .es_valido()
             })
             .unwrap_or(self.params.amplitude_scale);
         let amp = amp * safe_amp_scale;
@@ -313,8 +330,7 @@ impl QuantumStrategy for SolitonWaveEngine {
                     velocity_norm_scale,
                     ..self.params
                 }
-                .validate()
-                .is_ok()
+                .es_valido()
             })
             .unwrap_or(self.params.velocity_norm_scale);
 
@@ -326,8 +342,7 @@ impl QuantumStrategy for SolitonWaveEngine {
                     sat_momento,
                     ..self.params
                 }
-                .validate()
-                .is_ok()
+                .es_valido()
             })
             .unwrap_or(self.params.sat_momento);
 
@@ -339,8 +354,7 @@ impl QuantumStrategy for SolitonWaveEngine {
                     default_t_time,
                     ..self.params
                 }
-                .validate()
-                .is_ok()
+                .es_valido()
             })
             .unwrap_or(self.params.default_t_time);
 
@@ -536,5 +550,292 @@ mod qo_657_tests {
             (pos_v + neg_v).abs() < 0.05,
             "paridad de signo/magnitud: {pos_v} vs {neg_v}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tensor1_tests {
+    use super::*;
+    use omniscient_registry::OmniscientRegistry;
+    use std::sync::Arc;
+
+    impl SolitonWaveEngine {
+        /// TENSOR1 (Propuesta 5): copia literal pre-parche de
+        /// `QuantumStrategy::evaluate_for_coin` para la prueba bit a bit.
+        #[allow(dead_code)]
+        fn evaluate_for_coin_antiguo(&self, coin_id: usize, symbol: &str) -> f64 {
+            if self.params.validate().is_err() {
+                return 0.0;
+            }
+            let sym_opt = if symbol.is_empty() {
+                None
+            } else {
+                Some(symbol)
+            };
+            let cid_opt = if symbol.is_empty() {
+                None
+            } else {
+                Some(coin_id)
+            };
+            let registry = match self.registry.as_ref() {
+                Some(r) => r,
+                None => return 0.0,
+            };
+            let amp = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_amplitude", "SolitonWaveEngine")
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "order_flow_imbalance",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "vol_delta",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .map(|p| p.get_value())
+                .unwrap_or(0.0);
+            let vel = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_velocity", "SolitonWaveEngine")
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "price_velocity",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "order_flow_velocity",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .map(|p| p.get_value())
+                .unwrap_or(0.0);
+            let pos = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_pos", "SolitonWaveEngine")
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "quantum_position_deviation",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .or_else(|| {
+                    registry.get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "order_book_imbalance",
+                        "SolitonWaveEngine",
+                    )
+                })
+                .map(|p| p.get_value())
+                .unwrap_or(0.0);
+            let safe_amp_scale = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_amp_scale", "SolitonWaveEngine")
+                .map(|p| p.get_value())
+                .filter(|&amplitude_scale| {
+                    SolitonWaveParams {
+                        amplitude_scale,
+                        ..self.params
+                    }
+                    .validate()
+                    .is_ok()
+                })
+                .unwrap_or(self.params.amplitude_scale);
+            let amp = amp * safe_amp_scale;
+
+            let safe_vel_norm_scale = registry
+                .get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "soliton_vel_norm_scale",
+                    "SolitonWaveEngine",
+                )
+                .map(|p| p.get_value())
+                .filter(|&velocity_norm_scale| {
+                    SolitonWaveParams {
+                        velocity_norm_scale,
+                        ..self.params
+                    }
+                    .validate()
+                    .is_ok()
+                })
+                .unwrap_or(self.params.velocity_norm_scale);
+
+            let safe_sat_momento = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_sat_momento", "SolitonWaveEngine")
+                .map(|p| p.get_value())
+                .filter(|&sat_momento| {
+                    SolitonWaveParams {
+                        sat_momento,
+                        ..self.params
+                    }
+                    .validate()
+                    .is_ok()
+                })
+                .unwrap_or(self.params.sat_momento);
+
+            let t_time = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "soliton_time", "SolitonWaveEngine")
+                .map(|p| p.get_value())
+                .filter(|&default_t_time| {
+                    SolitonWaveParams {
+                        default_t_time,
+                        ..self.params
+                    }
+                    .validate()
+                    .is_ok()
+                })
+                .unwrap_or(self.params.default_t_time);
+
+            let mid_price = registry
+                .get_scoped_parameter(sym_opt, cid_opt, "mid_price", "SolitonWaveEngine")
+                .map(|p| p.get_value())
+                .unwrap_or(0.0);
+            // D-348: Adimensionalizar velocidad respecto al precio nominal para evitar colapso de sech(x) en BTC/ETH
+            // G-04 — GUARDS NaN RESTAURADOS: la adimensionalización D-348
+            // eliminó los checks de finitud — un NaN en vel/amp/pos propagaba
+            // a la señal. Los guards internos de compute_soliton_amplitude
+            // protegen los parámetros, pero vel.signum() y la división
+            // necesitan protección explícita aquí.
+            let vel = if vel.is_finite() { vel } else { return 0.0 };
+            let amp = if amp.is_finite() { amp } else { return 0.0 };
+            let pos = if pos.is_finite() { pos } else { return 0.0 };
+            // AGY-AUD-P12: Adimensionalizar velocidad respecto al precio nominal de forma
+            // universal para cualquier activo (invarianza de escala en todo el universo continuo).
+            let norm_vel = if mid_price > 1e-8 && vel.abs() > 1e-12 {
+                (vel / mid_price) * safe_vel_norm_scale
+            } else {
+                vel
+            };
+
+            let amp_val =
+                Self::compute_soliton_amplitude(amp, norm_vel, pos, t_time).clamp(0.0, 1.0);
+            if amp_val.is_finite() {
+                // #657 (F2-A3) — ERRADICACIÓN sombra/vivo: firma CONTINUA del
+                // momentum (familia tanh(A·x) del voto espectral #650 — sin
+                // escalón de signum en vel=0). SAT_MOMENTO: 1 bp/s de
+                // momentum adimensional ≈ tanh(1); el cosh sigue aportando la
+                // amplitud (pico donde hay momentum).
+                (norm_vel * safe_sat_momento).tanh() * amp_val
+            } else {
+                0.0
+            }
+        }
+    }
+
+    #[test]
+    fn tensor1_es_valido_equivale_a_validate() {
+        let edges = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            1e-9,
+            0.009999,
+            0.01,
+            0.1,
+            10.0,
+            10.000001,
+            100.0,
+            1e-3,
+            1e6,
+            0.5,
+        ];
+        for &v in &edges {
+            for campo in 0..5u8 {
+                let mut p = SolitonWaveParams::default();
+                match campo {
+                    0 => p.amplitude_scale = v,
+                    1 => p.velocity_norm_scale = v,
+                    2 => p.sat_momento = v,
+                    3 => p.default_t_time = v,
+                    _ => p.envelope_power_factor = v,
+                }
+                assert_eq!(
+                    p.es_valido(),
+                    p.validate().is_ok(),
+                    "campo {campo} valor {v}"
+                );
+            }
+        }
+        // Dos campos inválidos a la vez y borde exacto de rango.
+        let mut p = SolitonWaveParams {
+            amplitude_scale: f64::NAN,
+            ..SolitonWaveParams::default()
+        };
+        p.sat_momento = f64::INFINITY;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        let q = SolitonWaveParams {
+            amplitude_scale: 0.01,
+            velocity_norm_scale: 100.0,
+            sat_momento: 1e6,
+            default_t_time: 0.001,
+            envelope_power_factor: 10.0,
+        };
+        assert!(q.es_valido() && q.validate().is_ok());
+    }
+
+    fn registro_soliton(malos: bool) -> Arc<OmniscientRegistry> {
+        let r = Arc::new(OmniscientRegistry::new());
+        r.set("soliton_amplitude", 0.8);
+        r.set("soliton_velocity", 1.5);
+        r.set("soliton_pos", 0.0);
+        r.set("mid_price", 60_000.0);
+        if malos {
+            r.set("soliton_amp_scale", f64::NAN);
+            r.set("soliton_vel_norm_scale", f64::INFINITY);
+            r.set("soliton_sat_momento", -5.0);
+            r.set("soliton_time", 2.0);
+        } else {
+            r.set("soliton_amp_scale", 2.0);
+            r.set("soliton_vel_norm_scale", 20.0);
+            r.set("soliton_sat_momento", 2e4);
+            r.set("soliton_time", 0.5);
+        }
+        r
+    }
+
+    #[test]
+    fn tensor1_evaluate_for_coin_bit_a_bit() {
+        let casos = [
+            registro_soliton(false),
+            registro_soliton(true),
+            Arc::new(OmniscientRegistry::new()),
+        ];
+        for reg in &casos {
+            for params_malos in [false, true] {
+                let mut e = SolitonWaveEngine::new();
+                if params_malos {
+                    e.params.amplitude_scale = f64::NAN;
+                    e.params.envelope_power_factor = 0.0;
+                }
+                let _ = e.init(reg.clone());
+                for &(cid, sym) in &[(0usize, ""), (3, "TESTUSDT"), (9, "DOGEUSDT")] {
+                    let nuevo = e.evaluate_for_coin(cid, sym);
+                    let viejo = e.evaluate_for_coin_antiguo(cid, sym);
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        viejo.to_bits(),
+                        "cid={cid} sym={sym} params_malos={params_malos}"
+                    );
+                }
+            }
+        }
     }
 }

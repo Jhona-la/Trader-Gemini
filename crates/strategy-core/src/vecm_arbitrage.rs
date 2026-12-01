@@ -59,6 +59,26 @@ impl VecmArbitrageParams {
         }
         Ok(())
     }
+
+    /// TENSOR1 (Propuesta 5): misma conjunción de condiciones que
+    /// `validate().is_ok()`, sin construir `Err(format!(...))` en el
+    /// camino del tick. `validate()` conserva sus mensajes para quien
+    /// lo use fuera del tick.
+    #[inline]
+    pub fn es_valido(&self) -> bool {
+        self.z_entry_threshold.is_finite()
+            && (0.1..=10.0).contains(&self.z_entry_threshold)
+            && self.z_saturation.is_finite()
+            && (0.5..=20.0).contains(&self.z_saturation)
+            && self.z_saturation > self.z_entry_threshold
+            && self.speed_clamp_min.is_finite()
+            && (1e-5..=1.0).contains(&self.speed_clamp_min)
+            && self.speed_clamp_max.is_finite()
+            && (0.01..=10.0).contains(&self.speed_clamp_max)
+            && self.speed_clamp_max > self.speed_clamp_min
+            && self.rls_gain.is_finite()
+            && (1e-6..=0.1).contains(&self.rls_gain)
+    }
 }
 
 /// ⚡ ARBITRAJE ESTADÍSTICO COINTEGRADO VECTORES VECM (JOHANSEN COINTEGRATION ENGINE)
@@ -307,7 +327,7 @@ impl QuantumStrategy for JohansenVecmEngine {
             None => 0.0,
         };
 
-        if !z.is_finite() || self.params.validate().is_err() {
+        if !z.is_finite() || !self.params.es_valido() {
             return 0.0;
         }
 
@@ -333,7 +353,7 @@ impl QuantumStrategy for JohansenVecmEngine {
             z_saturation: z_sat,
             ..self.params
         };
-        let (safe_entry, safe_sat) = if candidate_params.validate().is_ok() {
+        let (safe_entry, safe_sat) = if candidate_params.es_valido() {
             (z_entry, z_sat)
         } else {
             (self.params.z_entry_threshold, self.params.z_saturation)
@@ -973,5 +993,193 @@ mod tests {
             "t_1/2 ({}) ante no-estacionariedad debe ser extendido garantizando fail-closed",
             ou.half_life_seconds()
         );
+    }
+}
+
+#[cfg(test)]
+mod tensor1_tests {
+    use super::*;
+    use omniscient_registry::OmniscientRegistry;
+    use std::sync::Arc;
+
+    impl JohansenVecmEngine {
+        /// TENSOR1 (Propuesta 5): copia literal pre-parche de
+        /// `QuantumStrategy::evaluate_for_coin` para la prueba bit a bit.
+        #[allow(dead_code)]
+        fn evaluate_for_coin_antiguo(&self, coin_id: usize, symbol: &str) -> f64 {
+            let sym_opt = if symbol.is_empty() {
+                None
+            } else {
+                Some(symbol)
+            };
+            let is_scoped = !symbol.is_empty() || coin_id > 0;
+            let cid_opt = if is_scoped { Some(coin_id) } else { None };
+            // CL-80 (F3.7-04, LC-F1-07) & LG8-145-08: con símbolo o coin_id > 0, lectura ESTRICTA
+            // (moneda o símbolo, nunca la global, que es la de la última moneda que
+            // escribió). Sin símbolo y coin_id == 0 (`evaluate()`), la global.
+            let z = match self.registry.as_ref() {
+                Some(r) => {
+                    let leer = |k: &str| {
+                        if is_scoped {
+                            r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                        } else {
+                            r.get_scoped_parameter(sym_opt, cid_opt, k, "JohansenVecmEngine")
+                        }
+                    };
+                    leer("vecm_zscore")
+                        .or_else(|| leer("cointegration_zscore"))
+                        .map(|p| p.get_value())
+                        .unwrap_or(0.0)
+                }
+                None => 0.0,
+            };
+
+            if !z.is_finite() || self.params.validate().is_err() {
+                return 0.0;
+            }
+
+            let z_entry = match self.registry.as_ref() {
+                Some(r) => r
+                    .get_scoped_parameter(sym_opt, cid_opt, "vecm_z_entry", "JohansenVecmEngine")
+                    .map(|p| p.get_value())
+                    .unwrap_or(self.params.z_entry_threshold),
+                None => self.params.z_entry_threshold,
+            };
+            let z_sat = match self.registry.as_ref() {
+                Some(r) => r
+                    .get_scoped_parameter(
+                        sym_opt,
+                        cid_opt,
+                        "vecm_z_saturation",
+                        "JohansenVecmEngine",
+                    )
+                    .map(|p| p.get_value())
+                    .unwrap_or(self.params.z_saturation),
+                None => self.params.z_saturation,
+            };
+            // Registry y parámetros locales comparten dominio, incluido entry=0.1.
+            // Un par inválido conserva ambos umbrales configurados; no mezcla
+            // una mitad del override con constantes de otra configuración.
+            let candidate_params = VecmArbitrageParams {
+                z_entry_threshold: z_entry,
+                z_saturation: z_sat,
+                ..self.params
+            };
+            let (safe_entry, safe_sat) = if candidate_params.validate().is_ok() {
+                (z_entry, z_sat)
+            } else {
+                (self.params.z_entry_threshold, self.params.z_saturation)
+            };
+
+            // Activación continua C1 cúbica Hermite en el continuo temporal-espectral (Ola Ω129):
+            // Derivada suave idénticamente nula en |z| = z_entry y |z| = z_sat.
+            let abs_z = z.abs();
+            if abs_z > safe_entry {
+                let u = ((abs_z - safe_entry) / (safe_sat - safe_entry)).clamp(0.0, 1.0);
+                let smooth_scale = 3.0 * u * u - 2.0 * u * u * u;
+                (-z.signum() * smooth_scale).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+
+    #[test]
+    fn tensor1_es_valido_equivale_a_validate() {
+        let edges = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            0.1,
+            1.0,
+            1.5,
+            3.0,
+            10.0,
+            20.0,
+            1e-5,
+            1e-6,
+            0.01,
+            0.1,
+        ];
+        for &v in &edges {
+            for campo in 0..5u8 {
+                let mut p = VecmArbitrageParams::default();
+                match campo {
+                    0 => p.z_entry_threshold = v,
+                    1 => p.z_saturation = v,
+                    2 => p.speed_clamp_min = v,
+                    3 => p.speed_clamp_max = v,
+                    _ => p.rls_gain = v,
+                }
+                assert_eq!(
+                    p.es_valido(),
+                    p.validate().is_ok(),
+                    "campo {campo} valor {v}"
+                );
+            }
+        }
+        // Relacionales: z_sat == z_entry (inválido), z_sat < z_entry
+        // (inválido), speed_max == speed_min (inválido), speed_max NaN.
+        let mut p = VecmArbitrageParams {
+            z_entry_threshold: 2.0,
+            z_saturation: 2.0,
+            ..VecmArbitrageParams::default()
+        };
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.z_saturation = 1.5;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.z_saturation = 4.0;
+        p.speed_clamp_max = p.speed_clamp_min;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.speed_clamp_max = f64::NAN;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+        p.speed_clamp_max = 2.0;
+        p.z_entry_threshold = f64::NAN;
+        assert_eq!(p.es_valido(), p.validate().is_ok());
+    }
+
+    fn registro_vecm(malos: bool) -> Arc<OmniscientRegistry> {
+        let r = Arc::new(OmniscientRegistry::new());
+        r.set("vecm_zscore", 2.5);
+        if malos {
+            r.set("vecm_z_entry", f64::NAN);
+            r.set("vecm_z_saturation", 0.05);
+        } else {
+            r.set("vecm_z_entry", 1.2);
+            r.set("vecm_z_saturation", 4.0);
+        }
+        r
+    }
+
+    #[test]
+    fn tensor1_evaluate_for_coin_bit_a_bit() {
+        let casos = [
+            registro_vecm(false),
+            registro_vecm(true),
+            Arc::new(OmniscientRegistry::new()),
+        ];
+        for reg in &casos {
+            for params_malos in [false, true] {
+                let mut e = JohansenVecmEngine::new(0.15, 1.0);
+                if params_malos {
+                    e.params.z_entry_threshold = f64::NAN;
+                    e.params.speed_clamp_max = 0.001;
+                }
+                let _ = e.init(reg.clone());
+                for &(cid, sym) in &[(0usize, ""), (5, ""), (2, "ALTUSDT")] {
+                    let nuevo = e.evaluate_for_coin(cid, sym);
+                    let viejo = e.evaluate_for_coin_antiguo(cid, sym);
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        viejo.to_bits(),
+                        "cid={cid} sym={sym} params_malos={params_malos}"
+                    );
+                }
+            }
+        }
     }
 }

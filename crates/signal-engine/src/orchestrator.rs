@@ -693,6 +693,19 @@ impl TensorVoteOrchestrator {
         // (exponential-weights): masa_del_grupo = w_fuente · |voto medio|.
         let mut fuentes: [(&str, f64, u32, f64); 32] = [("", 0.0, 0, 0.0); 32];
         let mut n_fuentes: usize = 0;
+        // TENSOR1 (Propuesta 4b): `rmt_columna` es paralela a `strategies`
+        // y fija desde `try_add_strategy`; `nombre_internado` deduplica
+        // por contenido, así que cada columna identifica una fuente
+        // única. Cuando ninguna estrategia quedó sin columna
+        // (`RMT_SIN_COLUMNA`, p.ej. más de `RMT_MAX_SOURCES` fuentes
+        // únicas) se indexa por columna — sin la llamada virtual
+        // `name()` ni la búsqueda lineal por tick — y `col_a_slot`
+        // traduce columna al slot de `fuentes` guardando el orden de
+        // primer encuentro: el orden de la suma f64 es EXACTAMENTE el
+        // mismo. Si falta alguna columna se usa la vía antigua.
+        let columnas_rmt = self.rmt_columna.len() == all.len()
+            && self.rmt_columna.iter().all(|&c| c < RMT_MAX_SOURCES);
+        let mut col_a_slot = [usize::MAX; RMT_MAX_SOURCES];
         // F20-001 / MUE-02 — muestreo diezmado del vector de votos por fuente para la
         // calibración RMT (1 fetch_add Relaxed por evaluación; el resto sólo cuando toca).
         let muestrear_rmt = self.rmt_n_columnas >= 2
@@ -752,31 +765,66 @@ impl TensorVoteOrchestrator {
             if !is_operable {
                 continue;
             }
-            // Agrupar por fuente: búsqueda lineal sobre ≤32 (sin alloc).
-            let nombre = s.name();
-            let mut slot = n_fuentes;
-            for (j, f) in fuentes.iter().enumerate().take(n_fuentes) {
-                // F1-124: Comparación por puntero &'static str primero (1 ciclo de reloj) antes de memcmp
-                if std::ptr::eq(f.0, nombre) || f.0 == nombre {
-                    slot = j;
-                    break;
-                }
-            }
-            if slot < n_fuentes {
-                let f = &mut fuentes[slot];
-                f.1 += output;
-                f.2 += 1;
-            } else if n_fuentes < fuentes.len() {
-                // Peso por FUENTE (nombre): el slot de ESTA instancia —
-                // clones idénticos evolucionan igual (mismo voto ⇒ mismo
-                // loss), así que el del primer encuentro representa al grupo.
-                let w = self
-                    .pesos_hedge
+            // TENSOR1 (Propuesta 4b): la columna RMT ya identifica la
+            // fuente única; `col_a_slot` da el slot en orden de primer
+            // encuentro. El nombre no se lee (f.0 queda sin uso tras el
+            // bucle) y el peso es el del primer encuentro, igual que en
+            // la vía antigua. Si la columna no existe o está fuera de
+            // rango (imposible cuando `columnas_rmt` es cierto) se cae a
+            // la búsqueda por nombre.
+            let col_rmt = if columnas_rmt {
+                self.rmt_columna
                     .get(idx)
-                    .map(|a| a.load(Ordering::Relaxed))
-                    .unwrap_or(1.0);
-                fuentes[n_fuentes] = (nombre, output, 1, w);
-                n_fuentes += 1;
+                    .copied()
+                    .filter(|&c| c < RMT_MAX_SOURCES)
+            } else {
+                None
+            };
+            if let Some(col) = col_rmt {
+                let slot = col_a_slot[col];
+                if slot == usize::MAX {
+                    if n_fuentes < fuentes.len() {
+                        let w = self
+                            .pesos_hedge
+                            .get(idx)
+                            .map(|a| a.load(Ordering::Relaxed))
+                            .unwrap_or(1.0);
+                        col_a_slot[col] = n_fuentes;
+                        fuentes[n_fuentes] = ("", output, 1, w);
+                        n_fuentes += 1;
+                    }
+                } else {
+                    let f = &mut fuentes[slot];
+                    f.1 += output;
+                    f.2 += 1;
+                }
+            } else {
+                // Agrupar por fuente: búsqueda lineal sobre ≤32 (sin alloc).
+                let nombre = s.name();
+                let mut slot = n_fuentes;
+                for (j, f) in fuentes.iter().enumerate().take(n_fuentes) {
+                    // F1-124: Comparación por puntero &'static str primero (1 ciclo de reloj) antes de memcmp
+                    if std::ptr::eq(f.0, nombre) || f.0 == nombre {
+                        slot = j;
+                        break;
+                    }
+                }
+                if slot < n_fuentes {
+                    let f = &mut fuentes[slot];
+                    f.1 += output;
+                    f.2 += 1;
+                } else if n_fuentes < fuentes.len() {
+                    // Peso por FUENTE (nombre): el slot de ESTA instancia —
+                    // clones idénticos evolucionan igual (mismo voto ⇒ mismo
+                    // loss), así que el del primer encuentro representa al grupo.
+                    let w = self
+                        .pesos_hedge
+                        .get(idx)
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .unwrap_or(1.0);
+                    fuentes[n_fuentes] = (nombre, output, 1, w);
+                    n_fuentes += 1;
+                }
             }
         }
         // F20-001: el vector muestreado entra a la ventana con `try_lock` — el camino
@@ -964,27 +1012,29 @@ impl TensorVoteOrchestrator {
         // convicción ESCALAR del ensamble — los mismos motores que
         // componen v_dom — la misma información contaba dos veces
         // (hallazgo H4 de la auditoría de arquitectura).
-        let media_espectral =
-            self.arena
-                .registry
-                .get_for_coin_or(coin_id, "consenso_espectral_media", 0.0);
         // F1-099 (Ola Ω161): Interferencia cuántica/espectral monótona derivable:
         // factor = max(0.0, (1.0 + c) / 2.0) ∈ [0.0, 1.0] con c = media_espectral / v_dom ∈ [-1, 1].
         // 1. Respaldo unánime (c = +1.0) ⇒ factor = 1.00 (convicción plena de v_dom).
         // 2. Banda neutra/desconocida (c = 0.0) ⇒ factor = 0.50 (convicción proporcional no inflada).
         // 3. Oposición unánime (c = -1.0) ⇒ factor = 0.00 ⇒ net_confidence = 0.0 (veto estricto
         //    del resto del espectro sobre la escala dominante solitaria).
-        let coherencia_inter = if espectral_activo && v_dom.abs() > 1e-9 {
-            (media_espectral / v_dom).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let factor_coherencia = if espectral_activo {
-            ((1.0 + coherencia_inter) * 0.5).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        // TENSOR1 (Propuesta 4a): la lectura de `consenso_espectral_media` se
+        // mueve dentro del gate `espectral_activo`: `coherencia_inter`,
+        // `factor_coherencia` y el override de `net_confidence` sólo se
+        // consumen aquí, así que con el espectro inactivo el fetch era
+        // trabajo muerto por tick. Con el espectro activo el cálculo es
+        // idéntico bit a bit.
         let net_confidence = if espectral_activo {
+            let media_espectral =
+                self.arena
+                    .registry
+                    .get_for_coin_or(coin_id, "consenso_espectral_media", 0.0);
+            let coherencia_inter = if v_dom.abs() > 1e-9 {
+                (media_espectral / v_dom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let factor_coherencia = ((1.0 + coherencia_inter) * 0.5).clamp(0.0, 1.0);
             v_dom * factor_coherencia
         } else {
             net_confidence
@@ -1453,5 +1503,622 @@ mod tests {
             "oposición espectral total debe vetar"
         );
         assert!(d.net_confidence.abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod tensor1_tests {
+    use super::*;
+    use omniscient_registry::OmniscientRegistry;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    impl TensorVoteOrchestrator {
+        /// TENSOR1 (Propuestas 4a y 4b): copia literal pre-parche de
+        /// `evaluate_continuous_consensus_for_coin` para la prueba bit a
+        /// bit (ver bit_a_bit.txt).
+        #[allow(dead_code)]
+        fn evaluate_continuous_consensus_for_coin_antiguo(
+            &self,
+            coin_id: usize,
+            symbol: &str,
+        ) -> TensorDecision {
+            let all = &self.strategies;
+            if all.is_empty() {
+                return TensorDecision {
+                    signal: SignalType::Flat,
+                    net_confidence: 0.0,
+                    expected_volatility: 0.0,
+                    expected_lifetime_ms: 0,
+                };
+            }
+            // #624 (Ola 45) — CONSUMO DEL CONSENSO ESPECTRAL: la sombra #623
+            // del core compone los votos por escala de los 11 motores con
+            // voto_espectral() y publica su escala dominante. Cuando existe
+            // (≠0, finito), ESE es el veredicto del motor universal: dirección
+            // y convicción de la escala que habló, y la posición vive a ESA τ
+            // (la escala que la generó, no una interpolación por confianza).
+            // Se lee ANTES de la guardia de peso activo: un ensamble escalar
+            // que se abstiene (voto 0 unánime) no puede callar al espectro.
+            // Sin dominante (arranque frío, espectro plano) el consenso
+            // escalar queda bit a bit (disciplina D-754 de fallback).
+            let v_dom =
+                self.arena
+                    .registry
+                    .get_for_coin_or(coin_id, "consenso_espectral_dominante", 0.0);
+            let tau_dom =
+                self.arena
+                    .registry
+                    .get_for_coin_or(coin_id, "consenso_espectral_tau", 0.0);
+            // #652/H2 (Ola 52) — el veredicto espectral sólo DIRIGE cuando su
+            // escala es OPERABLE (τ ≥ 30 s). Un dominante a τ < 30 s rompía el
+            // contrato "la posición vive a la escala que habló": el else
+            // interpolaba la vida por confianza y el router dimensionaba la
+            // geometría con una τ que NO era la del voto — y la orden moriría
+            // en la puerta de banda operable (#586) de todos modos. Con τ
+            // inoperable el veredicto espectral NO se consume: fallback
+            // escalar bit a bit (la dirección espectral no puede comprar
+            // geometría a una escala que el sistema no opera).
+            let tau_operable = tau_dom.is_finite()
+                && tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS;
+            let espectral_activo = v_dom.is_finite() && v_dom.abs() > 1e-9 && tau_operable;
+            if espectral_activo {
+                self.decisiones_espectrales.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut long_votes = 0.0;
+            let mut short_votes = 0.0;
+            let mut active_weight = 0.0;
+            let mut sum_sq_weight = 0.0;
+            let mut max_volatility = 0.0f64;
+            // (b) ENSAMBLE — INVARIANCIA A CLONES (auditoría XIV §202: "clonar
+            // un experto debe DIVIDIR su masa previa en lugar de crearla"):
+            // los votos se agrupan por FUENTE (`name()`); k copias de una
+            // misma fuente aportan la MEDIA de sus votos — exactamente la masa
+            // de una copia. Sin esto, `ensemble_boost` (que premia concordancia)
+            // cuenta instancias y k clones compran boost 1.4 sin evidencia
+            // nueva. Zero-alloc (buffer stack, cap 32 fuentes — el enjambre
+            // real registra ~20 tipos únicos; sobre el cap, las fuentes extra
+            // degeneran a comportamiento por-instancia).
+            // GLM 130 — HEDGE: cada grupo lleva además el PESO por fuente
+            // (exponential-weights): masa_del_grupo = w_fuente · |voto medio|.
+            let mut fuentes: [(&str, f64, u32, f64); 32] = [("", 0.0, 0, 0.0); 32];
+            let mut n_fuentes: usize = 0;
+            // F20-001 / MUE-02 — muestreo diezmado del vector de votos por fuente para la
+            // calibración RMT (1 fetch_add Relaxed por evaluación; el resto sólo cuando toca).
+            let muestrear_rmt = self.rmt_n_columnas >= 2
+                && self
+                    .rmt_evaluaciones
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(RMT_SAMPLE_STRIDE);
+            let mut fila_rmt = [0.0f64; RMT_MAX_SOURCES];
+            let mut instancias_rmt = [0u32; RMT_MAX_SOURCES];
+            // #611 — censo empírico: por estrategia, total de evaluaciones y
+            // las que produjeron voto no-cero. Telemetría pura: no toca la
+            // decisión (los acumuladores de abajo son los de siempre).
+            // Ola Ω72 (#710): Zero-alloc hot-path. Se eliminó la reserva de Vec
+            // censo_muestras en cada tick. El censo atómico se incrementa in situ
+            // y se vuelca al registro sólo en la cadencia de publicación.
+            for (idx, s) in all.iter().enumerate() {
+                // GEOM2 (DQ-1): voto y operabilidad en una sola evaluación; las
+                // estrategias que pueden reusar lecturas del registro lo hacen en
+                // `evaluate_operable_for_coin` (mismo tick, sin escrituras entre
+                // medias). El resto usa la implementación por defecto del trait,
+                // que reproduce exactamente `evaluate_for_coin` +
+                // `is_operable_for_coin` (ésta sólo cuando |voto| <= 1e-9).
+                let (output, is_operable) = s.evaluate_operable_for_coin(coin_id, symbol);
+                let no_cero = u64::from(output.is_finite() && output.abs() > 1e-9);
+                if let Some(a) = self.censo_total.get(idx) {
+                    a.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(a) = self.censo_no_cero.get(idx) {
+                    if no_cero != 0 {
+                        a.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // GLM 130 — HEDGE: voto con signo del censista para el update
+                // por realización (1 store Relaxed extra por estrategia).
+                if coin_id == 0 {
+                    if let Some(a) = self.ultimo_voto.get(idx) {
+                        a.store(output, Ordering::Relaxed);
+                    }
+                }
+                if !output.is_finite() {
+                    continue;
+                }
+                if muestrear_rmt {
+                    if let Some(&col) = self.rmt_columna.get(idx) {
+                        if col < RMT_MAX_SOURCES {
+                            fila_rmt[col] += output;
+                            instancias_rmt[col] += 1;
+                        }
+                    }
+                }
+                // OLA Ω145: Calibración dinámica del denominador de fuentes elegibles.
+                // Si la estrategia emite un voto activo (|output| > 1e-9), es inequívocamente operable.
+                // Si emite 0.0, sólo se incluye en el ensamble si es contextualmente operable (abstención real de mercado).
+                // Si es contextualmente inoperable (e.g. carece de feed spot, opera en monoactivo cuando requiere N>=3,
+                // o sus inputs escalares fueron retirados), se excluye del ensamble para no diluir
+                // artificialmente la convicción de las estrategias operables.
+                if !is_operable {
+                    continue;
+                }
+                // Agrupar por fuente: búsqueda lineal sobre ≤32 (sin alloc).
+                let nombre = s.name();
+                let mut slot = n_fuentes;
+                for (j, f) in fuentes.iter().enumerate().take(n_fuentes) {
+                    // F1-124: Comparación por puntero &'static str primero (1 ciclo de reloj) antes de memcmp
+                    if std::ptr::eq(f.0, nombre) || f.0 == nombre {
+                        slot = j;
+                        break;
+                    }
+                }
+                if slot < n_fuentes {
+                    let f = &mut fuentes[slot];
+                    f.1 += output;
+                    f.2 += 1;
+                } else if n_fuentes < fuentes.len() {
+                    // Peso por FUENTE (nombre): el slot de ESTA instancia —
+                    // clones idénticos evolucionan igual (mismo voto ⇒ mismo
+                    // loss), así que el del primer encuentro representa al grupo.
+                    let w = self
+                        .pesos_hedge
+                        .get(idx)
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .unwrap_or(1.0);
+                    fuentes[n_fuentes] = (nombre, output, 1, w);
+                    n_fuentes += 1;
+                }
+            }
+            // F20-001: el vector muestreado entra a la ventana con `try_lock` — el camino
+            // caliente nunca espera; si otro hilo la tiene tomada, se pierde UNA muestra.
+            if muestrear_rmt {
+                for (v, &k) in fila_rmt.iter_mut().zip(instancias_rmt.iter()) {
+                    if k > 1 {
+                        *v /= k as f64;
+                    }
+                }
+                if let Ok(mut ventana) = self.rmt_voter_window.try_lock() {
+                    ventana.push_row(fila_rmt);
+                }
+            }
+            // Acumulación por FUENTE: masa = w_hedge · |voto medio del grupo|.
+            for f in fuentes.iter().take(n_fuentes) {
+                let v = f.1 / f.2.max(1) as f64;
+                if !v.is_finite() {
+                    continue;
+                }
+                let abs_v = v.abs() * f.3.max(0.0);
+                if v > 0.0 {
+                    long_votes += abs_v;
+                } else if v < 0.0 {
+                    short_votes += abs_v;
+                }
+                active_weight += abs_v;
+                sum_sq_weight += abs_v * abs_v;
+                if abs_v > max_volatility {
+                    max_volatility = abs_v;
+                }
+            }
+            // Publicación cadenciosa (en coin 0 — el censista global): cada
+            // 1024 consensos, el mapa vivo de voces al registro.
+            if coin_id == 0 {
+                let n = self
+                    .consensos_desde_publicacion
+                    .fetch_add(1, Ordering::Relaxed);
+                if n.is_multiple_of(1024) {
+                    // F20-001 / MUE-02 — productor vivo de `rmt_effective_bets_ratio`
+                    // (antes sólo lo escribían los tests: el consumidor leía 1.0 siempre).
+                    let _ = self.calibrar_rmt_apuestas_efectivas();
+                    for (idx, &nombre) in self.nombres.iter().enumerate() {
+                        let total = self
+                            .censo_total
+                            .get(idx)
+                            .map(|a| a.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let no_cero = self
+                            .censo_no_cero
+                            .get(idx)
+                            .map(|a| a.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        omniscient_registry::format_scoped_key("censo_total", "_", nombre, |key| {
+                            self.arena.registry.set(key, total as f64);
+                        });
+                        omniscient_registry::format_scoped_key(
+                            "censo_no_cero",
+                            "_",
+                            nombre,
+                            |key| {
+                                self.arena.registry.set(key, no_cero as f64);
+                            },
+                        );
+                    }
+                    // #624 — adopción del consenso espectral: decisiones
+                    // dirigidas por la escala dominante vs total evaluado.
+                    let espectral = self.decisiones_espectrales.load(Ordering::Relaxed);
+                    let total = (n + 1) as f64;
+                    self.arena
+                        .registry
+                        .set("qo_624_decisiones_espectrales", espectral as f64);
+                    self.arena
+                        .registry
+                        .set("qo_624_fraccion_espectral", espectral as f64 / total);
+                    // #652/H7 — distribución del dominante: evaluados vs
+                    // sobre-cutoff (fracción). La zona muerta H7 se
+                    // recalibra con esta distribución medida.
+                    let evaluados = self.vdom_evaluados.load(Ordering::Relaxed);
+                    let sobre = self.vdom_sobre_corte.load(Ordering::Relaxed);
+                    self.arena
+                        .registry
+                        .set("qo_652_vdom_evaluados", evaluados as f64);
+                    self.arena
+                        .registry
+                        .set("qo_652_vdom_sobre_corte", sobre as f64);
+                    self.arena.registry.set(
+                        "qo_652_fraccion_sobre_corte",
+                        sobre as f64 / evaluados.max(1) as f64,
+                    );
+                    // GLM 130 / CSG-2 (OLA Ω148) — HEDGE: actualización por realización en la
+                    // cadencia del censista.
+                    // 1. Retorno relativo adimensional: `((mid - prev) / prev) / atr_pct` en [-1, 1].
+                    // 2. Causalidad temporal: se evalúa el retorno de `[t_prev, t_now]` contra
+                    //    `voto_ancla_hedge` (el voto emitido en `t_prev` cuando se fijó `prev`),
+                    //    y DESPUÉS se anclan los votos actuales de `t_now` para la siguiente ventana.
+                    let mid = self
+                        .arena
+                        .coins
+                        .first()
+                        .map(|c| c.current_price.load(Ordering::Relaxed))
+                        .unwrap_or(0.0);
+                    let prev = self.hedge_ultimo_mid.swap(mid, Ordering::Relaxed);
+                    if mid.is_finite() && mid > 0.0 && prev.is_finite() && prev > 0.0 {
+                        let atr = self.arena.registry.get_for_coin_or(0, "atr_pct", f64::NAN);
+                        let escala = if atr.is_finite() && atr > 1e-9 {
+                            atr
+                        } else {
+                            0.001
+                        };
+                        let ret_rel = (mid - prev) / prev;
+                        let direccion = (ret_rel / escala).clamp(-1.0, 1.0);
+                        self.actualizar_hedge_desde_votos(&self.voto_ancla_hedge, direccion);
+                    } else if mid.is_finite() && mid > 0.0 {
+                        self.hedge_ultimo_mid.store(mid, Ordering::Relaxed);
+                    }
+                    for (ancla, actual) in self.voto_ancla_hedge.iter().zip(self.ultimo_voto.iter())
+                    {
+                        ancla.store(actual.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                }
+            }
+            if active_weight == 0.0 && !espectral_activo {
+                return TensorDecision {
+                    signal: SignalType::Flat,
+                    net_confidence: 0.0,
+                    expected_volatility: 0.0,
+                    expected_lifetime_ms: 0,
+                };
+            }
+            // Con ensamble escalar abstenido y espectro hablando, los ratios
+            // 0/0 se sanean abajo (NaN ⇒ 0.0); la convicción del ensamble es
+            // 0 y el veredicto es puramente espectral.
+            let prob_long = long_votes / active_weight;
+            let prob_short = short_votes / active_weight;
+            // (b) invariancia a clones (XIV §202): el denominador de la
+            // convicción y del boost son FUENTES únicas (n_fuentes), no
+            // instancias — con el numerador ya agrupado, k copias de una
+            // fuente dejan la convicción EXACTAMENTE igual que una. En el
+            // enjambre real (todas fuentes únicas) n_fuentes == all.len():
+            // bit-paridad con el régimen por-instancias.
+            // F1-099 (Ola Ω161): Grados de libertad efectivos de Kish:
+            // N_eff = (Σ w_i)² / Σ w_i². Erradica la sobre-convicción artificial cuando
+            // un voto solitario domina y el resto son residuales o colineales.
+            let n_fuentes_eff = n_fuentes.max(1) as f64;
+            let avg_conviction = active_weight / n_fuentes_eff;
+            let n_eff = if sum_sq_weight > 1e-12 {
+                ((active_weight * active_weight) / sum_sq_weight).min(n_fuentes_eff)
+            } else {
+                0.0
+            };
+            // OLA Ω209 / GLM 147: Calibración RMT (Marchenko-Pastur) de grados de libertad efectivos.
+            // Kish (1965) asume fuentes mutuamente incorrelacionadas. Cuando los votantes pertenecen al
+            // clúster central colineal (e.g. Renyi x StochRes rho=0.975), Kish sobreestima las apuestas
+            // efectivas hasta en un 3.2x (6 nominales -> 1.886 efectivas medidas en tape real).
+            // Se modula n_eff con la tasa de apuestas efectivas del registro rmt_effective_bets_ratio (default 1.0).
+            // F20-001 / MUE-02: el productor vivo es `calibrar_rmt_apuestas_efectivas` (clave global,
+            // cadencia del censista); una clave por moneda fijada externamente tiene precedencia.
+            let rmt_ratio = self
+                .arena
+                .registry
+                .get_for_coin_or(coin_id, "rmt_effective_bets_ratio", 1.0)
+                .clamp(0.10, 1.0);
+            let n_eff_rmt = if n_eff > 1.0 {
+                (n_eff * rmt_ratio).max(1.0)
+            } else {
+                n_eff
+            };
+            let ensemble_boost = compute_ensemble_boost_effective(n_eff_rmt);
+            let effective_conviction = if avg_conviction.is_finite() {
+                (avg_conviction * ensemble_boost).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            // F3.1-03 / D-101 / D-425: Normalización continua proporcional a la evidencia del ensamble.
+            // La confianza debe escalar monótonamente con la masa empírica (effective_conviction).
+            // Se erradica el piso artificial de 0.70 que permitía a un voto infinitesimal (2e-9) comprar
+            // convicción de supermayoría sin evidencia real.
+            let raw_net = prob_long - prob_short;
+            let net_confidence = raw_net * effective_conviction;
+            let net_confidence = if net_confidence.is_finite() {
+                net_confidence
+            } else {
+                0.0
+            };
+            // #652/H4 — override espectral con modulación INDEPENDIENTE: la
+            // convicción neta es el voto de la escala dominante modulado por
+            // la COHERENCIA INTER-ESPECTRAL — cuánto respalda el resto del
+            // espectro (media de banda) a su escala dominante: coherencia =
+            // |media_banda|/|v_dom| ∈ [0,1]. Antes la modulación usaba la
+            // convicción ESCALAR del ensamble — los mismos motores que
+            // componen v_dom — la misma información contaba dos veces
+            // (hallazgo H4 de la auditoría de arquitectura).
+            let media_espectral =
+                self.arena
+                    .registry
+                    .get_for_coin_or(coin_id, "consenso_espectral_media", 0.0);
+            // F1-099 (Ola Ω161): Interferencia cuántica/espectral monótona derivable:
+            // factor = max(0.0, (1.0 + c) / 2.0) ∈ [0.0, 1.0] con c = media_espectral / v_dom ∈ [-1, 1].
+            // 1. Respaldo unánime (c = +1.0) ⇒ factor = 1.00 (convicción plena de v_dom).
+            // 2. Banda neutra/desconocida (c = 0.0) ⇒ factor = 0.50 (convicción proporcional no inflada).
+            // 3. Oposición unánime (c = -1.0) ⇒ factor = 0.00 ⇒ net_confidence = 0.0 (veto estricto
+            //    del resto del espectro sobre la escala dominante solitaria).
+            let coherencia_inter = if espectral_activo && v_dom.abs() > 1e-9 {
+                (media_espectral / v_dom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let factor_coherencia = if espectral_activo {
+                ((1.0 + coherencia_inter) * 0.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let net_confidence = if espectral_activo {
+                v_dom * factor_coherencia
+            } else {
+                net_confidence
+            };
+
+            // R1.6 — `expected_volatility` es VOLATILIDAD DE PRECIO ESPERADA
+            // (ATR% del feature engine), no el máximo |peso| de las salidas de
+            // estrategia (adimensional 0..1). El consumidor crítico es el gate
+            // del router, que la compara contra una fracción de precio.
+            // `max_volatility` queda como valor de colas (clamp acotado) sólo si
+            // el ATR no está disponible.
+            let atr_pct = self
+                .arena
+                .registry
+                .get_scoped_value_or(symbol, "atr_pct", f64::NAN);
+            let expected_volatility = if atr_pct.is_finite() && atr_pct > 0.0 {
+                atr_pct
+            } else if max_volatility.is_finite() {
+                max_volatility.clamp(0.0, 0.10)
+            } else {
+                0.0
+            };
+            let base_min_conf = self
+                .arena
+                .config
+                .min_confidence_btc
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let min_conf_gene =
+                self.arena
+                    .registry
+                    .get_scoped_value_or(symbol, "min_confidence", base_min_conf);
+            // MOD2/7-012: ×1.0 (no ×2) y techo 0.45: mayoría simple, no
+            // supermayoría. Con min_conf 0.70 ⇒ cutoff 0.20 en vez de 0.40.
+            let cutoff_floor = ((min_conf_gene - 0.50) * 1.0).clamp(0.0, 0.45);
+            let raw_base = self
+                .arena
+                .config
+                .base_duration_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let base_duration = if raw_base.is_finite() && raw_base > 0.0 {
+                raw_base as u64
+            } else {
+                30_000
+            };
+            // U-6 (MOTOR UNIVERSAL CONTINUO): la vida esperada de la posición se
+            // interpola por confianza entre el horizonte base (1x) y el extendido
+            // (10x) — sin modos binarios de horizonte.
+            let conf = net_confidence.abs().clamp(0.0, 1.0);
+            let scale = 1.0 + 9.0 * conf;
+            let expected_lifetime_ms = if espectral_activo
+                && tau_dom.is_finite()
+                && tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS
+            {
+                // #624 — la posición vive a la escala que habló: τ del consenso
+                // espectral, clampeada a la banda operativa [30 s, 12 h].
+                tau_dom.min(quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS) as u64
+            } else {
+                ((base_duration as f64) * scale).max(30_000.0) as u64
+            };
+            // #652/H7 — distribución contable: evaluaciones con dominante
+            // publicado y las que superan el cutoff (recalibrar la zona
+            // muerta exige la distribución medida, no opinión).
+            self.vdom_evaluados.fetch_add(1, Ordering::Relaxed);
+            if v_dom.is_finite() && v_dom.abs() > cutoff_floor {
+                self.vdom_sobre_corte.fetch_add(1, Ordering::Relaxed);
+            }
+            if net_confidence.abs() > cutoff_floor {
+                if net_confidence > 0.0 {
+                    TensorDecision {
+                        signal: SignalType::Long,
+                        net_confidence: net_confidence.abs(),
+                        expected_volatility,
+                        expected_lifetime_ms,
+                    }
+                } else {
+                    TensorDecision {
+                        signal: SignalType::Short,
+                        net_confidence: net_confidence.abs(),
+                        expected_volatility,
+                        expected_lifetime_ms,
+                    }
+                }
+            } else {
+                TensorDecision {
+                    signal: SignalType::Flat,
+                    net_confidence: 0.0,
+                    expected_volatility,
+                    expected_lifetime_ms,
+                }
+            }
+        }
+    }
+
+    struct MockT1 {
+        name: &'static str,
+        value: f64,
+        operable: bool,
+    }
+
+    impl QuantumStrategy for MockT1 {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn init(&mut self, _registry: Arc<OmniscientRegistry>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn evaluate(&self) -> f64 {
+            self.value
+        }
+
+        fn is_operable_for_coin(&self, _coin_id: usize, _symbol: &str) -> bool {
+            self.operable
+        }
+    }
+
+    fn arena_t1(min_conf: f64) -> Arc<quantum_arena::GlobalArena> {
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(13.0);
+        arena
+            .config
+            .min_confidence_btc
+            .store(min_conf, Ordering::Relaxed);
+        arena
+    }
+
+    fn misma_decision(a: &TensorDecision, b: &TensorDecision) -> bool {
+        std::mem::discriminant(&a.signal) == std::mem::discriminant(&b.signal)
+            && a.net_confidence.to_bits() == b.net_confidence.to_bits()
+            && a.expected_volatility.to_bits() == b.expected_volatility.to_bits()
+            && a.expected_lifetime_ms == b.expected_lifetime_ms
+    }
+
+    fn orch_t1(
+        estrategias: &[(&'static str, f64, bool)],
+        v_dom: f64,
+        tau: f64,
+        media: f64,
+        min_conf: f64,
+    ) -> TensorVoteOrchestrator {
+        let arena = arena_t1(min_conf);
+        arena.registry.set("consenso_espectral_dominante", v_dom);
+        arena.registry.set("consenso_espectral_tau", tau);
+        arena.registry.set("consenso_espectral_media", media);
+        arena.registry.set("atr_pct", 0.02);
+        arena.registry.set("min_confidence", min_conf);
+        arena.registry.set("rmt_effective_bets_ratio", 1.0);
+        let mut orch = TensorVoteOrchestrator::new(arena);
+        for &(n, v, op) in estrategias {
+            orch.add_strategy(Box::new(MockT1 {
+                name: n,
+                value: v,
+                operable: op,
+            }));
+        }
+        orch
+    }
+
+    #[test]
+    fn tensor1_consenso_bit_a_bit_duplicados() {
+        // Duplicados de nombre (misma columna RMT), abstención
+        // operable, inoperable real, voto NaN e Inf (se saltan antes del
+        // agrupador) y -0.0 (borde de signo).
+        let base: &[(&'static str, f64, bool)] = &[
+            ("t1_dup", 0.8, true),
+            ("t1_dup", 0.4, true),
+            ("t1_dup", -0.2, true),
+            ("t1_otra", -0.6, true),
+            ("t1_otra", 0.2, true),
+            ("t1_abst", 0.0, true),
+            ("t1_inop", 0.0, false),
+            ("t1_nan", f64::NAN, true),
+            ("t1_inf", f64::INFINITY, true),
+            ("t1_negzero", -0.0, true),
+        ];
+        for &(v_dom, tau, media) in &[
+            (0.7, 60_000.0, 0.3),
+            (0.7, 10_000.0, 0.3),
+            (0.0, 60_000.0, 0.3),
+            (f64::NAN, 60_000.0, 0.3),
+            (0.7, 60_000.0, f64::INFINITY),
+            (-0.9, 60_000.0, -0.4),
+            (1e-12, 60_000.0, 0.0),
+        ] {
+            for &min_conf in &[0.5, 0.9] {
+                let orch = orch_t1(base, v_dom, tau, media, min_conf);
+                for &(cid, sym) in &[(0usize, "BTCUSDT"), (3, "ALTUSDT")] {
+                    let nuevo = orch.evaluate_continuous_consensus_for_coin(cid, sym);
+                    let viejo = orch.evaluate_continuous_consensus_for_coin_antiguo(cid, sym);
+                    assert!(
+                        misma_decision(&nuevo, &viejo),
+                        "v_dom={v_dom} tau={tau} media={media} min_conf={min_conf} cid={cid} sym={sym}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor1_consenso_bit_a_bit_mas_de_32_fuentes() {
+        // Más de RMT_MAX_SOURCES fuentes únicas: algunas columnas quedan
+        // en RMT_SIN_COLUMNA y el código debe usar la vía antigua
+        // (búsqueda por nombre) con el mismo resultado bit a bit.
+        let mut nombres: Vec<&'static str> = Vec::new();
+        for i in 0..40 {
+            nombres.push(Box::leak(format!("t1_mas_{i}").into_boxed_str()));
+        }
+        let arena = arena_t1(0.5);
+        arena.registry.set("consenso_espectral_dominante", 0.6);
+        arena.registry.set("consenso_espectral_tau", 60_000.0);
+        arena.registry.set("consenso_espectral_media", 0.1);
+        arena.registry.set("atr_pct", 0.02);
+        arena.registry.set("min_confidence", 0.5);
+        arena.registry.set("rmt_effective_bets_ratio", 1.0);
+        let mut orch = TensorVoteOrchestrator::new(arena);
+        for (i, &n) in nombres.iter().enumerate() {
+            orch.add_strategy(Box::new(MockT1 {
+                name: n,
+                value: if i % 2 == 0 { 0.5 } else { -0.5 },
+                operable: true,
+            }));
+        }
+        // Duplicados intercalados: el orden de primer encuentro debe
+        // conservarse también en la vía antigua.
+        orch.add_strategy(Box::new(MockT1 {
+            name: nombres[0],
+            value: 0.9,
+            operable: true,
+        }));
+        orch.add_strategy(Box::new(MockT1 {
+            name: nombres[17],
+            value: -0.9,
+            operable: true,
+        }));
+        for &(cid, sym) in &[(0usize, "BTCUSDT"), (6, "ALTUSDT")] {
+            let nuevo = orch.evaluate_continuous_consensus_for_coin(cid, sym);
+            let viejo = orch.evaluate_continuous_consensus_for_coin_antiguo(cid, sym);
+            assert!(misma_decision(&nuevo, &viejo), "cid={cid} sym={sym}");
+        }
     }
 }
