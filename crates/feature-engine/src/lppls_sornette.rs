@@ -226,6 +226,166 @@ fn suma_xty0(y: &[f64]) -> f64 {
     acc
 }
 
+/// Plan precalculado de eliminación Gauss–Jordan sobre `xt_x` (P2).
+/// Depende únicamente de `(n, t0, d, m, omega)` y nunca de `y`.
+#[derive(Clone, Copy)]
+struct PlanGauss {
+    singular: bool,
+    piv: [u8; 4],
+    factors: [[f64; 4]; 4],
+    diag: [f64; 4],
+}
+
+impl PlanGauss {
+    fn desde_xt_x(mat: [[f64; 4]; 4], k: usize) -> Self {
+        let mut a = mat;
+        let mut piv_out = [0u8; 4];
+        let mut factors = [[0.0f64; 4]; 4];
+        let mut diag = [0.0f64; 4];
+        if k > 4 {
+            return Self {
+                singular: true,
+                piv: piv_out,
+                factors,
+                diag,
+            };
+        }
+
+        for c in 0..k {
+            let mut piv = c;
+            let mut piv_abs = a[c][c].abs();
+            for (r, row) in a.iter().enumerate().take(k).skip(c + 1) {
+                let cand_abs = row[c].abs();
+                if cand_abs > piv_abs {
+                    piv = r;
+                    piv_abs = cand_abs;
+                }
+            }
+            if piv_abs < 1e-12 {
+                return Self {
+                    singular: true,
+                    piv: piv_out,
+                    factors,
+                    diag,
+                };
+            }
+            piv_out[c] = piv as u8;
+            a.swap(c, piv);
+            let pivot = a[c];
+            for (r, row) in a.iter_mut().enumerate().take(k) {
+                if r != c {
+                    let f = row[c] / pivot[c];
+                    factors[c][r] = f;
+                    for (col, value) in row.iter_mut().enumerate().skip(c) {
+                        *value -= f * pivot[col];
+                    }
+                }
+            }
+        }
+
+        for (i, d_slot) in diag.iter_mut().enumerate().take(k) {
+            *d_slot = a[i][i];
+        }
+
+        Self {
+            singular: false,
+            piv: piv_out,
+            factors,
+            diag,
+        }
+    }
+}
+
+/// Acumula `xt_x = X^T X` en orden estricto `i = 0..n` desde `0.0f64`, con
+/// las mismas operaciones que `sse_base` (`k = 3` liso, `k = 4` periódico).
+fn acumular_xt_x<const PERIODICA: bool>(
+    um_buf: &[f64],
+    um_cos_buf: &[f64],
+    um_sin_buf: &[f64],
+) -> [[f64; 4]; 4] {
+    let k = if PERIODICA { 4 } else { 3 };
+    let mut xt_x = [[0.0f64; 4]; 4];
+    let um_cos_iter = if PERIODICA { um_cos_buf } else { um_buf };
+    let um_sin_iter = if PERIODICA { um_sin_buf } else { um_buf };
+    for (&um, (&uc, &us)) in um_buf
+        .iter()
+        .zip(um_cos_iter.iter().zip(um_sin_iter.iter()))
+    {
+        let x = fila_design_opt(um, PERIODICA, uc, us);
+        for (row_x, &xr) in xt_x.iter_mut().zip(x.iter()).take(k) {
+            for (cell, &xc) in row_x.iter_mut().zip(x.iter()).take(k) {
+                *cell += xr * xc;
+            }
+        }
+    }
+    xt_x
+}
+
+/// Aplica a `b = xt_y` exactamente las operaciones de `resolver` grabadas en
+/// `plan`, en el mismo orden y con división IEEE-754 directa (`/`, nunca
+/// recíproco). Devuelve `None` si `plan.singular` o algún `x[i]` no es finito.
+#[inline(always)]
+fn resolver_pre<const K: usize>(plan: &PlanGauss, rhs: [f64; 4]) -> Option<[f64; 4]> {
+    if plan.singular || K > 4 {
+        return None;
+    }
+    let mut b = rhs;
+    for (c, (&piv_u8, factors_c)) in plan.piv.iter().zip(plan.factors.iter()).enumerate().take(K) {
+        let piv = piv_u8 as usize;
+        if piv >= K {
+            return None;
+        }
+        b.swap(c, piv);
+        let b_c = *b.get(c)?;
+        for (r, (b_r, &f)) in b.iter_mut().zip(factors_c.iter()).enumerate().take(K) {
+            if r != c {
+                *b_r -= f * b_c;
+            }
+        }
+    }
+    let mut x = [0.0f64; 4];
+    for ((x_i, &b_i), &d_i) in x.iter_mut().zip(b.iter()).zip(plan.diag.iter()).take(K) {
+        let val = b_i / d_i;
+        if !val.is_finite() {
+            return None;
+        }
+        *x_i = val;
+    }
+    Some(x)
+}
+
+#[inline(always)]
+fn sse_pasada2<const PERIODICA: bool>(
+    y: &[f64],
+    um_buf: &[f64],
+    um_cos_buf: &[f64],
+    um_sin_buf: &[f64],
+    coef: [f64; 4],
+) -> Option<f64> {
+    let k = if PERIODICA { 4 } else { 3 };
+    let um_cos_iter = if PERIODICA { um_cos_buf } else { um_buf };
+    let um_sin_iter = if PERIODICA { um_sin_buf } else { um_buf };
+    let mut sse = 0.0f64;
+    for (&yi, (&um, (&uc, &us))) in y.iter().zip(
+        um_buf
+            .iter()
+            .zip(um_cos_iter.iter().zip(um_sin_iter.iter())),
+    ) {
+        let x = fila_design_opt(um, PERIODICA, uc, us);
+        let mut pred = 0.0f64;
+        for (&cr, &xr) in coef.iter().zip(x.iter()).take(k) {
+            pred += cr * xr;
+        }
+        let e = yi - pred;
+        sse += e * e;
+    }
+    if sse.is_finite() {
+        Some(sse)
+    } else {
+        None
+    }
+}
+
 /// SSE con la misma aritmética que `sse_base`, reutilizando `xt_y[0]` (y
 /// opcionalmente `xt_y[1]` cuando `CALC_XTY1` es `false`) en orden estricto
 /// `i = 0..n` desde `0.0`. Devuelve `(sse, xt_y[1])`.
@@ -272,22 +432,60 @@ fn sse_base_con_xty<const PERIODICA: bool, const CALC_XTY1: bool>(
         return (None, xt_y1_out);
     };
 
-    let mut sse = 0.0f64;
+    let sse_opt = sse_pasada2::<PERIODICA>(y, um_buf, um_cos_buf, um_sin_buf, coef);
+    (sse_opt, xt_y1_out)
+}
+
+/// SSE con plan Gauss–Jordan precalculado (`PlanGauss`) y reuso de `xt_y[0]` /
+/// `xt_y[1]` (P2 + P3). Aborta inmediatamente si `plan.singular` antes de
+/// calcular `xt_y`.
+fn sse_base_con_plan<const PERIODICA: bool, const CALC_XTY1: bool>(
+    y: &[f64],
+    um_buf: &[f64],
+    um_cos_buf: &[f64],
+    um_sin_buf: &[f64],
+    xt_y0: f64,
+    xt_y1_in: f64,
+    plan: &PlanGauss,
+) -> (Option<f64>, f64) {
+    let xt_y1_fallback = if CALC_XTY1 { 0.0 } else { xt_y1_in };
+    if plan.singular {
+        return (None, xt_y1_fallback);
+    }
+    let n = y.len();
+    if um_buf.len() < n || (PERIODICA && (um_cos_buf.len() < n || um_sin_buf.len() < n)) {
+        return (None, xt_y1_fallback);
+    }
+    let mut xt_y = [xt_y0, xt_y1_fallback, 0.0, 0.0];
+    let um_cos_iter = if PERIODICA { um_cos_buf } else { um_buf };
+    let um_sin_iter = if PERIODICA { um_sin_buf } else { um_buf };
+
     for (&yi, (&um, (&uc, &us))) in y.iter().zip(
         um_buf
             .iter()
             .zip(um_cos_iter.iter().zip(um_sin_iter.iter())),
     ) {
         let x = fila_design_opt(um, PERIODICA, uc, us);
-        let mut pred = 0.0f64;
-        for r in 0..k {
-            pred += coef[r] * x[r];
+        if CALC_XTY1 {
+            xt_y[1] += x[1] * yi;
         }
-        let e = yi - pred;
-        sse += e * e;
+        xt_y[2] += x[2] * yi;
+        if PERIODICA {
+            xt_y[3] += x[3] * yi;
+        }
     }
 
-    let sse_opt = if sse.is_finite() { Some(sse) } else { None };
+    let xt_y1_out = xt_y[1];
+    let coef_opt = if PERIODICA {
+        resolver_pre::<4>(plan, xt_y)
+    } else {
+        resolver_pre::<3>(plan, xt_y)
+    };
+    let Some(coef) = coef_opt else {
+        return (None, xt_y1_out);
+    };
+
+    let sse_opt = sse_pasada2::<PERIODICA>(y, um_buf, um_cos_buf, um_sin_buf, coef);
     (sse_opt, xt_y1_out)
 }
 
@@ -328,8 +526,9 @@ const N_VENTANA_COLA75: usize = N_VENTANA_FULL - T0_VENTANA_COLA75;
 const T0_VENTANA_COLA50: usize = N_VENTANA_FULL / 2;
 const N_VENTANA_COLA50: usize = N_VENTANA_FULL - T0_VENTANA_COLA50;
 
-/// Tablas precalculadas de las bases independientes de `y` para una ventana
-/// fija `(n, t0)` en disposición contigua para lectura secuencial (P1).
+/// Tablas precalculadas de las bases independientes de `y` (P1) y planes
+/// Gauss–Jordan precalculados sobre `xt_x` (P2) para una ventana fija
+/// `(n, t0)` en disposición contigua para lectura secuencial.
 struct TablaVentanaFija {
     n: usize,
     /// `um[d][m][i]`, `NUM_DELTA_TC * NUM_M * n` elementos contiguos.
@@ -338,18 +537,27 @@ struct TablaVentanaFija {
     um_cos: Box<[f64]>,
     /// `um_sin[d][m][omega][i]`, `NUM_DELTA_TC * NUM_M * NUM_OMEGA * n` elementos contiguos.
     um_sin: Box<[f64]>,
+    /// Planes `PlanGauss` (`k = 3`) para cada `(d, m)`: 27 por ventana.
+    plan_liso: Box<[PlanGauss]>,
+    /// Planes `PlanGauss` (`k = 4`) para cada `(d, m, omega)`: 243 por ventana.
+    plan_periodico: Box<[PlanGauss]>,
 }
 
 impl TablaVentanaFija {
     fn construir(n: usize, t0: usize) -> Self {
+        let n = n.min(MAX_N);
         let t_end = (t0 + n.saturating_sub(1)) as f64;
         let tw = n.saturating_sub(1) as f64;
         let mut um_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * n);
         let mut um_cos_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * NUM_OMEGA * n);
         let mut um_sin_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * NUM_OMEGA * n);
+        let mut plan_liso_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M);
+        let mut plan_per_vec = Vec::with_capacity(NUM_DELTA_TC * NUM_M * NUM_OMEGA);
         let mut u_buf = [0.0f64; MAX_N];
         let mut ln_u_buf = [0.0f64; MAX_N];
         let mut um_buf = [0.0f64; MAX_N];
+        let mut um_cos_buf = [0.0f64; MAX_N];
+        let mut um_sin_buf = [0.0f64; MAX_N];
 
         for &d in GRID_DELTA_TC.iter() {
             let t_c = t_end + d * tw;
@@ -363,11 +571,30 @@ impl TablaVentanaFija {
                     *um_slot = um;
                     um_vec.push(um);
                 }
+                if let Some(um_slice) = um_buf.get(..n) {
+                    let xt_x_liso = acumular_xt_x::<false>(um_slice, &[], &[]);
+                    plan_liso_vec.push(PlanGauss::desde_xt_x(xt_x_liso, 3));
+                }
                 for &omega in GRID_OMEGA.iter() {
-                    for (&um, &ln_u) in um_buf.iter().zip(ln_u_buf.iter()).take(n) {
+                    for ((cos_slot, sin_slot), (&um, &ln_u)) in um_cos_buf
+                        .iter_mut()
+                        .zip(um_sin_buf.iter_mut())
+                        .zip(um_buf.iter().zip(ln_u_buf.iter()))
+                        .take(n)
+                    {
                         let fase = omega * ln_u;
-                        um_cos_vec.push(um * fase.cos());
-                        um_sin_vec.push(um * fase.sin());
+                        let uc = um * fase.cos();
+                        let us = um * fase.sin();
+                        *cos_slot = uc;
+                        *sin_slot = us;
+                        um_cos_vec.push(uc);
+                        um_sin_vec.push(us);
+                    }
+                    if let (Some(um_slice), Some(uc_slice), Some(us_slice)) =
+                        (um_buf.get(..n), um_cos_buf.get(..n), um_sin_buf.get(..n))
+                    {
+                        let xt_x_per = acumular_xt_x::<true>(um_slice, uc_slice, us_slice);
+                        plan_per_vec.push(PlanGauss::desde_xt_x(xt_x_per, 4));
                     }
                 }
             }
@@ -378,7 +605,21 @@ impl TablaVentanaFija {
             um: um_vec.into_boxed_slice(),
             um_cos: um_cos_vec.into_boxed_slice(),
             um_sin: um_sin_vec.into_boxed_slice(),
+            plan_liso: plan_liso_vec.into_boxed_slice(),
+            plan_periodico: plan_per_vec.into_boxed_slice(),
         }
+    }
+
+    #[inline(always)]
+    fn idx_dm(d_idx: usize, m_idx: usize) -> Option<usize> {
+        d_idx.checked_mul(NUM_M)?.checked_add(m_idx)
+    }
+
+    #[inline(always)]
+    fn idx_dmo(d_idx: usize, m_idx: usize, o_idx: usize) -> Option<usize> {
+        Self::idx_dm(d_idx, m_idx)?
+            .checked_mul(NUM_OMEGA)?
+            .checked_add(o_idx)
     }
 
     #[inline(always)]
@@ -390,8 +631,7 @@ impl TablaVentanaFija {
 
     #[inline(always)]
     fn slice_um(&self, d_idx: usize, m_idx: usize) -> Option<&[f64]> {
-        let dm_idx = d_idx.checked_mul(NUM_M)?.checked_add(m_idx)?;
-        Self::slice_bloque(&self.um, dm_idx, self.n)
+        Self::slice_bloque(&self.um, Self::idx_dm(d_idx, m_idx)?, self.n)
     }
 
     #[inline(always)]
@@ -402,12 +642,7 @@ impl TablaVentanaFija {
         m_idx: usize,
         o_idx: usize,
     ) -> Option<&'a [f64]> {
-        let dmo_idx = d_idx
-            .checked_mul(NUM_M)?
-            .checked_add(m_idx)?
-            .checked_mul(NUM_OMEGA)?
-            .checked_add(o_idx)?;
-        Self::slice_bloque(buf, dmo_idx, self.n)
+        Self::slice_bloque(buf, Self::idx_dmo(d_idx, m_idx, o_idx)?, self.n)
     }
 
     #[inline(always)]
@@ -420,9 +655,24 @@ impl TablaVentanaFija {
         self.slice_trig(&self.um_sin, d_idx, m_idx, o_idx)
     }
 
+    #[inline(always)]
+    fn plan_liso(&self, d_idx: usize, m_idx: usize) -> Option<&PlanGauss> {
+        self.plan_liso.get(Self::idx_dm(d_idx, m_idx)?)
+    }
+
+    #[inline(always)]
+    fn plan_periodico(&self, d_idx: usize, m_idx: usize, o_idx: usize) -> Option<&PlanGauss> {
+        self.plan_periodico.get(Self::idx_dmo(d_idx, m_idx, o_idx)?)
+    }
+
     #[cfg(test)]
     fn bytes_datos(&self) -> usize {
         (self.um.len() + self.um_cos.len() + self.um_sin.len()) * std::mem::size_of::<f64>()
+    }
+
+    #[cfg(test)]
+    fn bytes_planes(&self) -> usize {
+        (self.plan_liso.len() + self.plan_periodico.len()) * std::mem::size_of::<PlanGauss>()
     }
 }
 
@@ -477,8 +727,9 @@ fn ajustar_ventana_con_tabla(
     for (d_idx, &d) in GRID_DELTA_TC.iter().enumerate() {
         for (m_idx, &m) in GRID_M.iter().enumerate() {
             let um = tabla.slice_um(d_idx, m_idx)?;
+            let plan_liso = tabla.plan_liso(d_idx, m_idx)?;
             let (sse_lisa_val, xt_y1) =
-                sse_base_con_xty::<false, true>(y, um, &[], &[], xt_y0, 0.0);
+                sse_base_con_plan::<false, true>(y, um, &[], &[], xt_y0, 0.0, plan_liso);
             let Some(sse_lisa) = sse_lisa_val else {
                 continue;
             };
@@ -489,8 +740,9 @@ fn ajustar_ventana_con_tabla(
             for (o_idx, &omega) in GRID_OMEGA.iter().enumerate() {
                 let um_cos = tabla.slice_um_cos(d_idx, m_idx, o_idx)?;
                 let um_sin = tabla.slice_um_sin(d_idx, m_idx, o_idx)?;
+                let plan_per = tabla.plan_periodico(d_idx, m_idx, o_idx)?;
                 let (sse_lp_val, _) =
-                    sse_base_con_xty::<true, false>(y, um, um_cos, um_sin, xt_y0, xt_y1);
+                    sse_base_con_plan::<true, false>(y, um, um_cos, um_sin, xt_y0, xt_y1, plan_per);
                 let Some(sse_lp) = sse_lp_val else {
                     continue;
                 };
@@ -1426,5 +1678,327 @@ mod tests {
         }
         assert_eq!(comp_sse, 7 * 3 * 10);
         assert_eq!(comp_xty, 7 * (1 + 3 * 10));
+    }
+
+    fn resolver_antiguo(mat: [[f64; 4]; 4], rhs: [f64; 4], k: usize) -> Option<[f64; 4]> {
+        let mut a = mat;
+        let mut b = rhs;
+        for c in 0..k {
+            let mut piv = c;
+            for r in (c + 1)..k {
+                if a[r][c].abs() > a[piv][c].abs() {
+                    piv = r;
+                }
+            }
+            if a[piv][c].abs() < 1e-12 {
+                return None;
+            }
+            a.swap(c, piv);
+            b.swap(c, piv);
+            let pivot = a[c];
+            let b_c = b[c];
+            for (r, row) in a.iter_mut().enumerate().take(k) {
+                if r != c {
+                    let f = row[c] / pivot[c];
+                    for (col, value) in row.iter_mut().enumerate().skip(c) {
+                        *value -= f * pivot[col];
+                    }
+                    b[r] -= f * b_c;
+                }
+            }
+        }
+        let mut x = [0.0f64; 4];
+        for i in 0..k {
+            x[i] = b[i] / a[i][i];
+            if !x[i].is_finite() {
+                return None;
+            }
+        }
+        Some(x)
+    }
+
+    fn opt_coef_eq_bits(nuevo: Option<[f64; 4]>, antiguo: Option<[f64; 4]>) -> bool {
+        match (nuevo, antiguo) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a[0].to_bits() == b[0].to_bits()
+                    && a[1].to_bits() == b[1].to_bits()
+                    && a[2].to_bits() == b[2].to_bits()
+                    && a[3].to_bits() == b[3].to_bits()
+            }
+            _ => false,
+        }
+    }
+
+    fn sistema_antiguo_xy(
+        y: &[f64],
+        u: &[f64],
+        m: f64,
+        omega: f64,
+        periodica: bool,
+    ) -> ([[f64; 4]; 4], [f64; 4]) {
+        let k = if periodica { 4 } else { 3 };
+        let mut xt_x = [[0.0f64; 4]; 4];
+        let mut xt_y = [0.0f64; 4];
+        for (&yi, &ui) in y.iter().zip(u.iter()) {
+            let x = fila_design(ui, m, omega, periodica);
+            for r in 0..k {
+                xt_y[r] += x[r] * yi;
+                for c in 0..k {
+                    xt_x[r][c] += x[r] * x[c];
+                }
+            }
+        }
+        (xt_x, xt_y)
+    }
+
+    #[test]
+    fn resolver_pre_vs_resolver_antiguo_bits() {
+        assert!(tabla_fija_lppls(N_VENTANA_FULL, 1).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_FULL - 1, 0).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_COLA75, 0).is_none());
+        assert!(tabla_fija_lppls(N_VENTANA_COLA50, 0).is_none());
+
+        let ventanas = [
+            (N_VENTANA_FULL, 0usize),
+            (N_VENTANA_COLA75, T0_VENTANA_COLA75),
+            (N_VENTANA_COLA50, T0_VENTANA_COLA50),
+        ];
+
+        let mut sistemas_lisos = 0usize;
+        let mut sistemas_periodicos = 0usize;
+        let mut comp_solves = 0usize;
+        let mut comp_bits_finite = 0usize;
+        let mut comp_sse = 0usize;
+        let mut bytes_planes_total = 0usize;
+
+        for &(n, t0) in &ventanas {
+            let tabla = tabla_fija_lppls(n, t0).expect("tabla fija para ventana de produccion");
+            assert_eq!(tabla.plan_liso.len(), NUM_DELTA_TC * NUM_M);
+            assert_eq!(tabla.plan_periodico.len(), NUM_DELTA_TC * NUM_M * NUM_OMEGA);
+            bytes_planes_total += tabla.bytes_planes();
+
+            let y_btc0 = gen_precios_escala(0, n, 0xB7C0_0001u64 + n as u64, 90_000.0);
+            let y_btc3 = gen_precios_escala(3, n, 0xB7C0_0002u64 + n as u64, 90_000.0);
+            let y_alt0 = gen_precios_escala(0, n, 0xA17C_0001u64 + n as u64, 1e-5);
+            let y_alt2 = gen_precios_escala(2, n, 0xA17C_0002u64 + n as u64, 1e-5);
+            let xty0_btc0 = suma_xty0(&y_btc0);
+            let xty0_alt0 = suma_xty0(&y_alt0);
+
+            let t_end = (t0 + n - 1) as f64;
+            let tw = (n - 1) as f64;
+
+            for (d_idx, &d) in GRID_DELTA_TC.iter().enumerate() {
+                let u_ant = vector_u_antiguo(n, t0, t_end + d * tw);
+                for (m_idx, &m) in GRID_M.iter().enumerate() {
+                    let (xt_x_liso, rhs_btc0) = sistema_antiguo_xy(&y_btc0, &u_ant, m, 0.0, false);
+                    let (_, rhs_alt0) = sistema_antiguo_xy(&y_alt0, &u_ant, m, 0.0, false);
+                    let plan_liso = tabla.plan_liso(d_idx, m_idx).expect("plan liso valido");
+
+                    let casos_liso = [
+                        rhs_btc0,
+                        rhs_alt0,
+                        [-0.0; 4],
+                        [-0.0, 1.0, -0.0, 0.0],
+                        [f64::NAN, rhs_btc0[1], rhs_btc0[2], 0.0],
+                        [rhs_btc0[0], f64::NAN, rhs_btc0[2], 0.0],
+                        [rhs_alt0[0], rhs_alt0[1], f64::NAN, 0.0],
+                        [f64::INFINITY, rhs_btc0[1], rhs_btc0[2], 0.0],
+                        [rhs_btc0[0], f64::NEG_INFINITY, rhs_btc0[2], 0.0],
+                        [rhs_alt0[0], rhs_alt0[1], f64::INFINITY, 0.0],
+                        [1e308, -1e308, 1e308, 0.0],
+                    ];
+                    for (ci, &rhs) in casos_liso.iter().enumerate() {
+                        let nuevo = resolver_pre::<3>(plan_liso, rhs);
+                        let antiguo = resolver_antiguo(xt_x_liso, rhs, 3);
+                        assert!(
+                            opt_coef_eq_bits(nuevo, antiguo),
+                            "liso n={n} t0={t0} d={d} m={m} ci={ci}: nuevo={nuevo:?} antiguo={antiguo:?}"
+                        );
+                        comp_solves += 1;
+                        if ci < 4 {
+                            assert!(nuevo.is_some());
+                            comp_bits_finite += 4;
+                        }
+                    }
+
+                    let um = tabla.slice_um(d_idx, m_idx).expect("slice um valido");
+                    let (sse_btc, xty1_btc0) = sse_base_con_plan::<false, true>(
+                        &y_btc0,
+                        um,
+                        &[],
+                        &[],
+                        xty0_btc0,
+                        0.0,
+                        plan_liso,
+                    );
+                    let sse_btc_ant = sse_base_antiguo(&y_btc0, &u_ant, m, 0.0, false);
+                    assert!(sse_eq_bits(sse_btc, sse_btc_ant));
+                    let (sse_alt, xty1_alt0) = sse_base_con_plan::<false, true>(
+                        &y_alt0,
+                        um,
+                        &[],
+                        &[],
+                        xty0_alt0,
+                        0.0,
+                        plan_liso,
+                    );
+                    let sse_alt_ant = sse_base_antiguo(&y_alt0, &u_ant, m, 0.0, false);
+                    assert!(sse_eq_bits(sse_alt, sse_alt_ant));
+                    comp_sse += 2;
+                    sistemas_lisos += 1;
+
+                    for (o_idx, &omega) in GRID_OMEGA.iter().enumerate() {
+                        let (xt_x_per, rhs_p_btc0) =
+                            sistema_antiguo_xy(&y_btc0, &u_ant, m, omega, true);
+                        let (_, rhs_p_btc3) = sistema_antiguo_xy(&y_btc3, &u_ant, m, omega, true);
+                        let (_, rhs_p_alt0) = sistema_antiguo_xy(&y_alt0, &u_ant, m, omega, true);
+                        let (_, rhs_p_alt2) = sistema_antiguo_xy(&y_alt2, &u_ant, m, omega, true);
+                        let plan_per = tabla
+                            .plan_periodico(d_idx, m_idx, o_idx)
+                            .expect("plan periodico valido");
+
+                        let casos_per = [
+                            rhs_p_btc0,
+                            rhs_p_btc3,
+                            rhs_p_alt0,
+                            rhs_p_alt2,
+                            [-0.0; 4],
+                            [-0.0, 1.0, -0.0, 2.0],
+                            [f64::NAN, rhs_p_btc0[1], rhs_p_btc0[2], rhs_p_btc0[3]],
+                            [rhs_p_btc0[0], f64::NAN, rhs_p_btc0[2], rhs_p_btc0[3]],
+                            [rhs_p_alt0[0], rhs_p_alt0[1], f64::NAN, rhs_p_alt0[3]],
+                            [rhs_p_alt0[0], rhs_p_alt0[1], rhs_p_alt0[2], f64::NAN],
+                            [f64::INFINITY, rhs_p_btc0[1], rhs_p_btc0[2], rhs_p_btc0[3]],
+                            [
+                                rhs_p_btc0[0],
+                                f64::NEG_INFINITY,
+                                rhs_p_btc0[2],
+                                rhs_p_btc0[3],
+                            ],
+                            [rhs_p_alt0[0], rhs_p_alt0[1], f64::INFINITY, rhs_p_alt0[3]],
+                            [
+                                rhs_p_alt0[0],
+                                rhs_p_alt0[1],
+                                rhs_p_alt0[2],
+                                f64::NEG_INFINITY,
+                            ],
+                            [1e308, -1e308, 1e308, -1e308],
+                        ];
+                        for (ci, &rhs) in casos_per.iter().enumerate() {
+                            let nuevo = resolver_pre::<4>(plan_per, rhs);
+                            let antiguo = resolver_antiguo(xt_x_per, rhs, 4);
+                            assert!(
+                                opt_coef_eq_bits(nuevo, antiguo),
+                                "per n={n} t0={t0} d={d} m={m} omega={omega} ci={ci}: nuevo={nuevo:?} antiguo={antiguo:?}"
+                            );
+                            comp_solves += 1;
+                            if ci < 6 {
+                                assert!(nuevo.is_some());
+                                comp_bits_finite += 4;
+                            }
+                        }
+
+                        let um_cos = tabla
+                            .slice_um_cos(d_idx, m_idx, o_idx)
+                            .expect("slice um_cos valido");
+                        let um_sin = tabla
+                            .slice_um_sin(d_idx, m_idx, o_idx)
+                            .expect("slice um_sin valido");
+                        let (sse_p_btc, _) = sse_base_con_plan::<true, false>(
+                            &y_btc0, um, um_cos, um_sin, xty0_btc0, xty1_btc0, plan_per,
+                        );
+                        let sse_p_btc_ant = sse_base_antiguo(&y_btc0, &u_ant, m, omega, true);
+                        assert!(sse_eq_bits(sse_p_btc, sse_p_btc_ant));
+                        let (sse_p_alt, _) = sse_base_con_plan::<true, false>(
+                            &y_alt0, um, um_cos, um_sin, xty0_alt0, xty1_alt0, plan_per,
+                        );
+                        let sse_p_alt_ant = sse_base_antiguo(&y_alt0, &u_ant, m, omega, true);
+                        assert!(sse_eq_bits(sse_p_alt, sse_p_alt_ant));
+                        comp_sse += 2;
+                        sistemas_periodicos += 1;
+                    }
+                }
+            }
+        }
+
+        // Bordes de PlanGauss/resolver_pre: singularidad, empates de pivote, umbral 1e-12 y division exacta.
+        let mat_sing = [
+            [1.0, 2.0, 3.0, 4.0],
+            [1.0, 2.0, 3.0, 4.0],
+            [0.0, 1.0, 5.0, 6.0],
+            [0.0, 0.0, 1.0, 7.0],
+        ];
+        let plan_sing = PlanGauss::desde_xt_x(mat_sing, 4);
+        assert!(plan_sing.singular);
+        for rhs in [
+            [1.0, 2.0, 3.0, 4.0],
+            [-0.0; 4],
+            [f64::NAN, 1.0, 2.0, 3.0],
+            [1.0, f64::INFINITY, 2.0, 3.0],
+        ] {
+            assert!(opt_coef_eq_bits(
+                resolver_pre::<4>(&plan_sing, rhs),
+                resolver_antiguo(mat_sing, rhs, 4),
+            ));
+        }
+        let (sse_sing_pre, xty1_kept) = sse_base_con_plan::<true, false>(
+            &[1.0; 4], &[1.0; 4], &[1.0; 4], &[1.0; 4], 4.0, 2.5, &plan_sing,
+        );
+        assert!(sse_sing_pre.is_none());
+        assert_eq!(xty1_kept.to_bits(), 2.5f64.to_bits());
+
+        let mat_empate = [
+            [2.0, 1.0, 0.5, 0.0],
+            [-2.0, 3.0, 1.0, 0.0],
+            [1.0, -1.0, 4.0, 0.0],
+            [0.0; 4],
+        ];
+        let plan_empate = PlanGauss::desde_xt_x(mat_empate, 3);
+        let rhs_empate = [-0.0, 5.0, -3.0, 0.0];
+        assert!(opt_coef_eq_bits(
+            resolver_pre::<3>(&plan_empate, rhs_empate),
+            resolver_antiguo(mat_empate, rhs_empate, 3),
+        ));
+
+        let mat_umbral_ok = [
+            [1e-12, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 7.0, 0.0],
+            [0.0, 0.0, 0.0, 11.0],
+        ];
+        let plan_umbral_ok = PlanGauss::desde_xt_x(mat_umbral_ok, 4);
+        assert!(!plan_umbral_ok.singular);
+        let rhs_div = [1.0, 1.0, 1.0, 1.0];
+        let sol_div = resolver_pre::<4>(&plan_umbral_ok, rhs_div);
+        assert!(opt_coef_eq_bits(
+            sol_div,
+            resolver_antiguo(mat_umbral_ok, rhs_div, 4),
+        ));
+        let sol_arr = sol_div.expect("diagonal no singular");
+        assert_eq!(sol_arr[1].to_bits(), (1.0f64 / 3.0f64).to_bits());
+        assert_eq!(sol_arr[2].to_bits(), (1.0f64 / 7.0f64).to_bits());
+        assert_eq!(sol_arr[3].to_bits(), (1.0f64 / 11.0f64).to_bits());
+
+        let mat_umbral_sing = [
+            [1e-12 * (1.0 - 1e-15), 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 7.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let plan_umbral_sing = PlanGauss::desde_xt_x(mat_umbral_sing, 3);
+        assert!(plan_umbral_sing.singular);
+        assert!(opt_coef_eq_bits(
+            resolver_pre::<3>(&plan_umbral_sing, [1.0, 1.0, 1.0, 0.0]),
+            resolver_antiguo(mat_umbral_sing, [1.0, 1.0, 1.0, 0.0], 3),
+        ));
+
+        assert_eq!(sistemas_lisos, 3 * NUM_DELTA_TC * NUM_M);
+        assert_eq!(sistemas_periodicos, 3 * NUM_DELTA_TC * NUM_M * NUM_OMEGA);
+        assert_eq!(sistemas_lisos + sistemas_periodicos, 810);
+        assert_eq!(comp_solves, 81 * 11 + 729 * 15);
+        assert_eq!(comp_bits_finite, (81 * 4 + 729 * 6) * 4);
+        assert_eq!(comp_sse, 810 * 2);
+        assert_eq!(bytes_planes_total, 810 * std::mem::size_of::<PlanGauss>());
     }
 }
