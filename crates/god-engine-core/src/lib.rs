@@ -1148,9 +1148,10 @@ impl Default for W1ChangepointObserver {
 
 /// REG1 r2: numero de claves literales con indice fijo en los arreglos de
 /// handles cacheados (regg!/regc!/reg3! mas los literales del bucle
-/// sombra_wb5). Cada literal `'static` tiene su posicion; una clave
-/// desconocida devuelve None y el llamador usa el camino directo.
-const REG_KEY_COUNT: usize = 198;
+/// sombra_wb5). REG2 anadio los literales de lectura (indices 198-218).
+/// Cada literal `'static` tiene su posicion; una clave desconocida devuelve
+/// None y el llamador usa el camino directo.
+const REG_KEY_COUNT: usize = 219;
 
 /// REG1 r2: indice fijo de cada clave literal de escritura al registro.
 /// Un `match` sobre el literal resuelve la posicion sin SipHash ni heap:
@@ -1356,6 +1357,32 @@ fn reg_key_idx(key: &str) -> Option<usize> {
         "sombra_wb5_n" => Some(195),
         "sombra_wb5_p_lcb" => Some(196),
         "sombra_wb5_s" => Some(197),
+        // REG2: literales de lectura del inventario agy (indices 198-213).
+        "bocpd_actuator_enabled" => Some(198),
+        "coherencia_minima" => Some(199),
+        "forest6_prob" => Some(200),
+        "forest6_ts_ms" => Some(201),
+        "fused_umbral_moderado" => Some(202),
+        "fused_umbral_pleno" => Some(203),
+        "hawkes_contagion_net_role" => Some(204),
+        "hurst_continuacion" => Some(205),
+        "internal_discrepancy" => Some(206),
+        "ls_account_ratio" => Some(207),
+        "macro_staleness_ms" => Some(208),
+        "marea_macro_tolerancia" => Some(209),
+        "ml_model_lift" => Some(210),
+        "prospect_pressure" => Some(211),
+        "soliton_amplitude" => Some(212),
+        "taker_ratio" => Some(213),
+        // REG2: get_value_or globales por tick que el inventario agy no listo
+        // (su patron de escaneo no incluia get_value_or); indices 214-218.
+        // conformal_alpha y microstructure_noise_variance ya tenian indice
+        // por ser claves de escritura.
+        "quantum_k_spring" => Some(214),
+        "quantum_lambda_anharmonic" => Some(215),
+        "quantum_alpha" => Some(216),
+        "telemetria_sombras_forzada" => Some(217),
+        "lh04_z_lcb" => Some(218),
         _ => None,
     }
 }
@@ -1516,6 +1543,222 @@ macro_rules! reg3 {
     };
 }
 
+/// REG2: handles de LECTURA al registro omnisciente cacheados por moneda.
+/// Misma disposicion que RegCaches pero con `ReadLevel`: ademas del handle
+/// se cachea la AUSENCIA (revalida solo cuando sube la generacion de
+/// inserciones del registro). El valor nunca se cachea: cada lectura lee
+/// `value` fresco con el mismo Ordering que la lectura por nombre.
+struct RegCoinReadCache {
+    /// ámbito "c{coin_id}:{key}"
+    moneda: [omniscient_registry::ReadLevel; REG_KEY_COUNT],
+    /// CL-89/REG2: generacion de symbol_registry con la que se poblo `simbolo`.
+    sym_gen: u64,
+    /// ámbito "{sym}_{key}" (invalido si `sym_gen` difiere de la vigente)
+    simbolo: [omniscient_registry::ReadLevel; REG_KEY_COUNT],
+}
+
+impl RegCoinReadCache {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            moneda: std::array::from_fn(|_| omniscient_registry::ReadLevel::Empty),
+            sym_gen: 0,
+            simbolo: std::array::from_fn(|_| omniscient_registry::ReadLevel::Empty),
+        }
+    }
+}
+
+/// REG2: caches de lectura al registro omnisciente (global y por moneda).
+struct RegReadCaches {
+    /// ámbito global, indice fijo por clave literal
+    global: [omniscient_registry::ReadLevel; REG_KEY_COUNT],
+    /// ámbitos por moneda, indexados por coin_id
+    coin: Vec<RegCoinReadCache>,
+}
+
+impl RegReadCaches {
+    fn new(n_coins: usize) -> Self {
+        Self {
+            global: std::array::from_fn(|_| omniscient_registry::ReadLevel::Empty),
+            coin: (0..n_coins).map(|_| RegCoinReadCache::new()).collect(),
+        }
+    }
+}
+
+/// REG2: `registry.get_value_fast(key)` con slot global cacheado.
+/// Devuelve Option<f64> igual que la version por nombre (sin filtro finito).
+#[inline(always)]
+fn reg_read_f(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegReadCaches,
+    key: &'static str,
+) -> Option<f64> {
+    match reg_key_idx(key) {
+        Some(i) => reg.read_level(key, &mut caches.global[i]),
+        None => reg.get_value_fast(key),
+    }
+}
+
+/// REG2: `registry.get_value_or(key, default)` con slot global cacheado.
+#[inline(always)]
+fn reg_read_go(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegReadCaches,
+    key: &'static str,
+    default: f64,
+) -> f64 {
+    match reg_key_idx(key) {
+        Some(i) => reg.get_value_or_cached(key, default, &mut caches.global[i]),
+        None => reg.get_value_or(key, default),
+    }
+}
+
+/// REG2: `registry.get_for_coin_or(coin_id, key, default)` con slots
+/// cacheados (ambito moneda -> global). Misma cadena de caida que por nombre.
+#[inline(always)]
+fn reg_read_co(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegReadCaches,
+    coin_id: usize,
+    key: &'static str,
+    default: f64,
+) -> f64 {
+    match reg_key_idx(key) {
+        Some(i) => {
+            if caches.coin.len() <= coin_id {
+                caches.coin.resize_with(coin_id + 1, RegCoinReadCache::new);
+            }
+            reg.get_for_coin_or_cached(
+                coin_id,
+                key,
+                default,
+                &mut caches.coin[coin_id].moneda[i],
+                &mut caches.global[i],
+            )
+        }
+        None => reg.get_for_coin_or(coin_id, key, default),
+    }
+}
+
+/// REG2: `registry.get_for_coin_strict_or(coin_id, key, default)` con slot
+/// cacheado del ambito moneda (sin fallback global, igual que por nombre).
+#[inline(always)]
+fn reg_read_cso(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegReadCaches,
+    coin_id: usize,
+    key: &'static str,
+    default: f64,
+) -> f64 {
+    match reg_key_idx(key) {
+        Some(i) => {
+            if caches.coin.len() <= coin_id {
+                caches.coin.resize_with(coin_id + 1, RegCoinReadCache::new);
+            }
+            reg.get_for_coin_strict_or_cached(
+                coin_id,
+                key,
+                default,
+                &mut caches.coin[coin_id].moneda[i],
+            )
+        }
+        None => reg.get_for_coin_strict_or(coin_id, key, default),
+    }
+}
+
+/// REG2: `registry.get_scoped_value_or(sym, key, default)` con slots
+/// cacheados (ambito simbolo -> global). `sym_gen` es
+/// `symbol_registry::generacion()` leida con Acquire antes de tomar `sym`:
+/// si difiere de la guardada, los slots "{sym}_{key}" pueden apuntar a un
+/// simbolo que ya no es el del coin_id y se descartan (misma guarda CL-89
+/// que en escritura).
+#[inline(always)]
+fn reg_read_so(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegReadCaches,
+    coin_id: usize,
+    sym: &str,
+    sym_gen: u64,
+    key: &'static str,
+    default: f64,
+) -> f64 {
+    match reg_key_idx(key) {
+        Some(i) => {
+            if caches.coin.len() <= coin_id {
+                caches.coin.resize_with(coin_id + 1, RegCoinReadCache::new);
+            }
+            let cc = &mut caches.coin[coin_id];
+            if cc.sym_gen != sym_gen {
+                cc.simbolo = std::array::from_fn(|_| omniscient_registry::ReadLevel::Empty);
+                cc.sym_gen = sym_gen;
+            }
+            reg.get_scoped_value_or_cached(
+                sym,
+                key,
+                default,
+                &mut cc.simbolo[i],
+                &mut caches.global[i],
+            )
+        }
+        None => reg.get_scoped_value_or(sym, key, default),
+    }
+}
+
+/// REG2: macros de lectura al registro con handle cacheado. Mismo patron que
+/// regg!/regc!/reg3!: resuelven `self`, `coin_id`, `sym` y `sym_gen` en el
+/// sitio de cada llamada y solo piden prestados los campos disjuntos
+/// `self.arena.registry` y `self.reg_read_caches`.
+macro_rules! regr_f {
+    ($self:ident, $key:expr $(,)?) => {
+        reg_read_f(&$self.arena.registry, &mut $self.reg_read_caches, $key)
+    };
+}
+macro_rules! regr_go {
+    ($self:ident, $key:expr, $default:expr $(,)?) => {
+        reg_read_go(
+            &$self.arena.registry,
+            &mut $self.reg_read_caches,
+            $key,
+            $default,
+        )
+    };
+}
+macro_rules! regr_co {
+    ($self:ident, $coin_id:expr, $key:expr, $default:expr $(,)?) => {
+        reg_read_co(
+            &$self.arena.registry,
+            &mut $self.reg_read_caches,
+            $coin_id,
+            $key,
+            $default,
+        )
+    };
+}
+macro_rules! regr_cso {
+    ($self:ident, $coin_id:expr, $key:expr, $default:expr $(,)?) => {
+        reg_read_cso(
+            &$self.arena.registry,
+            &mut $self.reg_read_caches,
+            $coin_id,
+            $key,
+            $default,
+        )
+    };
+}
+macro_rules! regr_so {
+    ($self:ident, $coin_id:expr, $sym:expr, $sym_gen:expr, $key:expr, $default:expr $(,)?) => {
+        reg_read_so(
+            &$self.arena.registry,
+            &mut $self.reg_read_caches,
+            $coin_id,
+            $sym,
+            $sym_gen,
+            $key,
+            $default,
+        )
+    };
+}
+
 pub struct GodEngineCore {
     pub arena: Arc<GlobalArena>,
     outcome_context: outcome_context::OutcomeContext,
@@ -1583,6 +1826,10 @@ pub struct GodEngineCore {
     /// REG1: handles de escritura al registro omniscente, resueltos una sola
     /// vez por clave literal (ámbitos global, por moneda y por símbolo).
     reg_caches: RegCaches,
+    /// REG2: handles de LECTURA al registro omniscente, resueltos una sola
+    /// vez por clave literal; cachean tambien la ausencia (revalidada por la
+    /// generacion de inserciones) y nunca el valor.
+    reg_read_caches: RegReadCaches,
     /// #592 — ancla de la deriva de régimen por moneda: (bits de ln(τ*),
     /// ts_ms de la observación anclada). El crash_flux necesita la deriva de
     /// la escala dominante ENTRE observaciones del régimen (cadencia de una
@@ -2059,6 +2306,7 @@ impl GodEngineCore {
             living_graph_orchestrator:
                 omniscient_living_graph::OmniscientLivingGraphOrchestrator::new(n_coins),
             reg_caches: RegCaches::new(n_coins),
+            reg_read_caches: RegReadCaches::new(n_coins),
             swing_nn,
             ensemble: crate::ensemble::ModelEnsemble::new(),
             ensembles: (0..n_coins)
@@ -3765,12 +4013,7 @@ impl GodEngineCore {
                     // y observador BOCPD (128 ln + 256 exp) a la cadencia física de régimen
                     // (actualizar cada 60 s de reloj físico o calentamiento inicial) o bandera explícita.
                     if actualizar_regimen
-                        || self
-                            .arena
-                            .registry
-                            .get_value_fast("bocpd_actuator_enabled")
-                            .unwrap_or(0.0)
-                            > 0.0
+                        || regr_f!(self, "bocpd_actuator_enabled").unwrap_or(0.0) > 0.0
                     {
                         let w1_medido = spec.spectral_transport_w1_fisico(
                             quantum_arena::temporal_spectrum::W1_LAG_FISICO_MS,
@@ -3972,9 +4215,9 @@ impl GodEngineCore {
                     let l_osc = self.arena.config.quantum_osc_lambda.load(Ordering::Relaxed);
                     let a_osc = self.arena.config.quantum_osc_alpha.load(Ordering::Relaxed);
                     let osc_params = signal_engine::QuantumOscillatorParams {
-                        k_spring: self.arena.registry.get_value_or("quantum_k_spring", k_osc),
-                        lambda_anharmonic: self.arena.registry.get_value_or("quantum_lambda_anharmonic", l_osc),
-                        alpha_confinement: self.arena.registry.get_value_or("quantum_alpha", a_osc).clamp(0.01, 10.0),
+                        k_spring: regr_go!(self, "quantum_k_spring", k_osc),
+                        lambda_anharmonic: regr_go!(self, "quantum_lambda_anharmonic", l_osc),
+                        alpha_confinement: regr_go!(self, "quantum_alpha", a_osc).clamp(0.01, 10.0),
                     };
                     // F1-043 (Ola Ω203): Muestreo de telemetría de sombras espectrales.
                     // Erradicación de ~45 escrituras DashMap per-coin en cada evento de depth sin consumidor vivo.
@@ -3983,7 +4226,7 @@ impl GodEngineCore {
                     let current_tick = self.arena.tick_counter.load(Ordering::Relaxed);
                     let muestreo_sombras = current_tick < 64
                         || current_tick.is_multiple_of(64)
-                        || self.arena.registry.get_value_or("telemetria_sombras_forzada", 0.0) > 0.0;
+                        || regr_go!(self, "telemetria_sombras_forzada", 0.0) > 0.0;
 
                     let voto_sombra =
                         signal_engine::quantum_oscillator::QuantumOscillatorEngine::voto_espectral_with_params(
@@ -4017,18 +4260,13 @@ impl GodEngineCore {
                     // [Qoder Ola 72 — SEXTA CONVERGENCIA: G2-13 (mismo
                     // hallazgo, cadena global) CONVERGIDO con H2-10: se
                     // adopta el espejo per-coin de GLM, más fiel al vivo.]
+                    // OFI firmado [-1,1]: negativo/0 → el motor lo
+                    // sanea a 1.0 — misma semántica que el vivo.
+                    // (El default se evaluaba siempre, antes de la llamada:
+                    // se conserva ese orden evaluando OFI primero.)
+                    let ofi_para_soliton = regr_co!(self, coin_id, "order_flow_imbalance", 0.0);
                     let amp_soliton =
-                        self.arena
-                            .registry
-                            .get_for_coin_or(coin_id, "soliton_amplitude", {
-                                // OFI firmado [-1,1]: negativo/0 → el motor lo
-                                // sanea a 1.0 — misma semántica que el vivo.
-                                self.arena.registry.get_for_coin_or(
-                                    coin_id,
-                                    "order_flow_imbalance",
-                                    0.0,
-                                )
-                            });
+                        regr_co!(self, coin_id, "soliton_amplitude", ofi_para_soliton);
                     let voto_soliton =
                         signal_engine::soliton_wave::SolitonWaveEngine::voto_espectral(
                             &desplazamientos,
@@ -4084,11 +4322,7 @@ impl GodEngineCore {
                     // cero escritores en todo el workspace: la sombra del
                     // consenso vivo corría con el default 0.05 eterno,
                     // sorda a la volatilidad real.
-                    let var_ruido = self
-                        .arena
-                        .registry
-                        .get_value_or("microstructure_noise_variance", 0.05)
-                        .max(1e-8);
+                    let var_ruido = regr_go!(self, "microstructure_noise_variance", 0.05).max(1e-8);
                     let voto_res =
                         signal_engine::stochastic_resonance::StochasticResonanceEngine::voto_espectral(
                             &desplazamientos,
@@ -4172,10 +4406,7 @@ impl GodEngineCore {
                     // contraen. Sólo faltaba cvpin en el primer evento de un núcleo
                     // nuevo, con el espectro recién sembrado (x ≡ 0 ⇒ voto nulo con
                     // cualquier p): en vivo, replay y T-1 el voto no cambia.
-                    let nash_presion_adv = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "cvpin", f64::NAN);
+                    let nash_presion_adv = regr_co!(self, coin_id, "cvpin", f64::NAN);
                     let voto_nash = if nash_presion_adv.is_finite() {
                         signal_engine::game_theoretic_nash::GameTheoreticNashEngine::voto_espectral(
                             &desplazamientos,
@@ -4240,14 +4471,11 @@ impl GodEngineCore {
                     }
 
                     // #621: SOMBRA ESPECTRAL de CONFORMAL REVERSION FILTER
-                    let conf_eps = self
-                        .arena
-                        .registry
-                        // R5-A3: la clave VIVA del genoma es conformal_alpha
-                        // (publicada en :4566); conformal_epsilon tiene CERO
-                        // escritores — el consenso corría con α fijo 0.10,
-                        // sordo a la calibración [0.01, 0.30].
-                        .get_value_or("conformal_alpha", 0.10);
+                    // R5-A3: la clave VIVA del genoma es conformal_alpha
+                    // (publicada en :4566); conformal_epsilon tiene CERO
+                    // escritores — el consenso corría con α fijo 0.10,
+                    // sordo a la calibración [0.01, 0.30].
+                    let conf_eps = regr_go!(self, "conformal_alpha", 0.10);
                     let voto_conformal =
                         signal_engine::conformal_reversion_filter::ConformalReversionFilterEngine::voto_espectral(
                             &desplazamientos,
@@ -4276,31 +4504,22 @@ impl GodEngineCore {
                         .unwrap_or(1.0);
                     // G8-OMEGA-12 (Línea G / Ola Ω151): Lectura estricta por moneda sin fallback global
                     // para erradicar fuga causal cruzada entre activos en arranques en frío.
-                    let p_ice = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "hidden_liquidity_pressure", 0.0);
-                    let ym_current = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "yang_mills_current", 0.0);
-                    let kh_current = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "kahler_restoring_current", 0.0);
-                    let rz_conv = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "riemann_gue_conviction", 1.0);
-                    let bsd_current = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "bsd_restoring_current", 0.0);
-                    let bsd_conv = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "bsd_conviction_modulation", 1.0);
-                    let dirac_current = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "dirac_chiral_current", 0.0);
-                    let dirac_conv = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "dirac_conviction_modulation", 1.0);
-                    let wk_velocity = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "wasserstein_barycenter_velocity", 0.0);
-                    let wk_conv = self.arena.registry
-                        .get_for_coin_strict_or(coin_id, "wasserstein_conviction_modulation", 1.0);
+                    let p_ice = regr_cso!(self, coin_id, "hidden_liquidity_pressure", 0.0);
+                    let ym_current = regr_cso!(self, coin_id, "yang_mills_current", 0.0);
+                    let kh_current = regr_cso!(self, coin_id, "kahler_restoring_current", 0.0);
+                    let rz_conv = regr_cso!(self, coin_id, "riemann_gue_conviction", 1.0);
+                    let bsd_current = regr_cso!(self, coin_id, "bsd_restoring_current", 0.0);
+                    let bsd_conv = regr_cso!(self, coin_id, "bsd_conviction_modulation", 1.0);
+                    let dirac_current = regr_cso!(self, coin_id, "dirac_chiral_current", 0.0);
+                    let dirac_conv = regr_cso!(self, coin_id, "dirac_conviction_modulation", 1.0);
+                    let wk_velocity =
+                        regr_cso!(self, coin_id, "wasserstein_barycenter_velocity", 0.0);
+                    let wk_conv =
+                        regr_cso!(self, coin_id, "wasserstein_conviction_modulation", 1.0);
 
                     // F1-094 (Ola Ω197): Lectura de OBI y Lift Direccional ML para erradicar clonado de Hawkes/Impulse
                     let eff_obi = {
-                        let obi_reg = self.arena.registry
-                            .get_for_coin_strict_or(coin_id, "order_book_imbalance", f64::NAN);
+                        let obi_reg = regr_cso!(self, coin_id, "order_book_imbalance", f64::NAN);
                         if obi_reg.is_finite() {
                             obi_reg
                         } else {
@@ -4315,10 +4534,8 @@ impl GodEngineCore {
                     };
                     let ml_dir_lift = {
                         let ml_p = self.arena.coins[coin_id].ml_prob.load(Ordering::Relaxed);
-                        let ml_b = self.arena.registry
-                            .get_for_coin_strict_or(coin_id, "ml_model_base", 0.50);
-                        let ml_l = self.arena.registry
-                            .get_for_coin_strict_or(coin_id, "ml_model_lift", 0.05);
+                        let ml_b = regr_cso!(self, coin_id, "ml_model_base", 0.50);
+                        let ml_l = regr_cso!(self, coin_id, "ml_model_lift", 0.05);
                         if ml_p.is_finite() && ml_b.is_finite() && ml_l.is_finite() && ml_l > 1e-4 {
                             ((ml_p - ml_b) / ml_l).clamp(-2.0, 2.0)
                         } else {
@@ -4360,14 +4577,8 @@ impl GodEngineCore {
                     }
 
                     // SOMBRA ESPECTRAL de TREND-RUNNER (persistencia multiescala)
-                    let hurst_tr = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "hurst_exponent", 0.50);
-                    let hurst_se_tr = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "hurst_std_error", 0.05);
+                    let hurst_tr = regr_co!(self, coin_id, "hurst_exponent", 0.50);
+                    let hurst_se_tr = regr_co!(self, coin_id, "hurst_std_error", 0.05);
                     // N9 / CL-174 (censo C-F7b), la regla de K12: sin VPIN medido
                     // la sombra se ABSTIENE. El 0,50 de antes era una toxicidad
                     // media que nadie midió; el VPIN sólo contrae la convicción
@@ -4377,10 +4588,7 @@ impl GodEngineCore {
                     // en el primer evento de un núcleo nuevo, con H aún en 0,5
                     // (h_weight = 0) y el espectro recién sembrado: el voto ya era
                     // nulo, y en vivo, replay y T-1 no cambia.
-                    let vpin_tr = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "cvpin", f64::NAN);
+                    let vpin_tr = regr_co!(self, coin_id, "cvpin", f64::NAN);
                     // CL-77 (F3.6-08) & F1-096: voto con incertidumbre analítica de persistencia
                     let voto_tr = if vpin_tr.is_finite() {
                         signal_engine::trend_runner::HighPayoffTrendRunner::voto_espectral_con_sigma(
@@ -4464,14 +4672,8 @@ impl GodEngineCore {
 
                     // SOMBRA ESPECTRAL de NAVIER-STOKES MANIFOLD (Cascada de Kolmogorov L2/L3)
                     // LG8-146-04 / G8-OMEGA-12: Lectura estricta sin fallback global
-                    let visc_ns = self
-                        .arena
-                        .registry
-                        .get_for_coin_strict_or(coin_id, "kinematic_viscosity", 1.0);
-                    let lam_ns = self
-                        .arena
-                        .registry
-                        .get_for_coin_strict_or(coin_id, "navier_laminar_share", 1.0);
+                    let visc_ns = regr_cso!(self, coin_id, "kinematic_viscosity", 1.0);
+                    let lam_ns = regr_cso!(self, coin_id, "navier_laminar_share", 1.0);
                     let voto_navier =
                         signal_engine::navier_stokes_manifold::NavierStokesManifoldEngine::voto_espectral(
                             &desplazamientos,
@@ -5087,12 +5289,7 @@ impl GodEngineCore {
                         .spectral_fisher
                         .store(fisher, Ordering::Relaxed);
                     if actualizar_regimen
-                        || self
-                            .arena
-                            .registry
-                            .get_value_fast("bocpd_actuator_enabled")
-                            .unwrap_or(0.0)
-                            > 0.0
+                        || regr_f!(self, "bocpd_actuator_enabled").unwrap_or(0.0) > 0.0
                     {
                         let w1_medido = spec.spectral_transport_w1_fisico(
                             quantum_arena::temporal_spectrum::W1_LAG_FISICO_MS,
@@ -5338,20 +5535,11 @@ impl GodEngineCore {
                     // guardia el mismo d0 contaba 16× y la memoria
                     // efectiva del olvido 1/64 era ~4 espectros.
                     let gen_cache = fe_obs.multifractal.cache_generation();
-                    let gen_prev = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "multifractal_d0_gen", f64::NAN);
+                    let gen_prev = regr_co!(self, coin_id, "multifractal_d0_gen", f64::NAN);
                     let es_fresco = !gen_prev.is_finite() || gen_cache as f64 != gen_prev;
                     if e.d0.is_finite() && es_fresco {
-                        let prev_media = self
-                            .arena
-                            .registry
-                            .get_for_coin_or(coin_id, "multifractal_d0_media", f64::NAN);
-                        let prev_sq = self
-                            .arena
-                            .registry
-                            .get_for_coin_or(coin_id, "multifractal_d0_sq", f64::NAN);
+                        let prev_media = regr_co!(self, coin_id, "multifractal_d0_media", f64::NAN);
+                        let prev_sq = regr_co!(self, coin_id, "multifractal_d0_sq", f64::NAN);
                         let (media, sq) = if prev_media.is_finite() && prev_sq.is_finite() {
                             (
                                 prev_media + (e.d0 - prev_media) / 64.0,
@@ -6367,7 +6555,7 @@ impl GodEngineCore {
                         // La convención del calibrador es la probabilidad direccional de éxito P(win).
                         // Se proyecta mediante `p_win_directional(is_long, ml_at_entry, ml_model_base)`.
                         let ml_model_base = {
-                            let reg_base = self.arena.registry.get_for_coin_strict_or(coin_id, "ml_model_base", f64::NAN);
+                            let reg_base = regr_cso!(self, coin_id, "ml_model_base", f64::NAN);
                             if reg_base.is_finite() && reg_base > 0.05 && reg_base < 0.95 {
                                 reg_base
                             } else {
@@ -6553,7 +6741,7 @@ impl GodEngineCore {
                         new_wr,
                         n_wb5,
                         pf_para_kelly,
-                        self.arena.registry.get_value_or("lh04_z_lcb", risk_engine::evidence::Z_LCB),
+                        regr_go!(self, "lh04_z_lcb", risk_engine::evidence::Z_LCB),
                         risk_engine::ruin::conservative_loss_q(new_wr, n_wb5),
                     );
                     let f_sombra_wb5 = sombra_wb5.f_ajustada * koopman_dampener;
@@ -6836,7 +7024,7 @@ impl GodEngineCore {
                     //   td_error = (if is_win { 1.0 } else { 0.0 }) - p_win_at_entry
                     // con esperanza matemática E[td_error] = 0.0 bajo calibración neutral (p_win = base para ambos lados).
                     let ml_model_base = {
-                        let reg_base = self.arena.registry.get_for_coin_strict_or(coin_id, "ml_model_base", f64::NAN);
+                        let reg_base = regr_cso!(self, coin_id, "ml_model_base", f64::NAN);
                         if reg_base.is_finite() && reg_base > 0.05 && reg_base < 0.95 {
                             reg_base
                         } else {
@@ -7213,11 +7401,8 @@ impl GodEngineCore {
             // DOGE reducía la convicción de BTC). Ahora se lee la clave que
             // el cierre realmente escribe; sin historia propia el símbolo
             // obtiene el neutro 1.0 — jamás el peso aprendido por otro.
-            let hebbian_mult = self
-                .arena
-                .registry
-                .get_scoped_value_or(&sym, "hebbian_weight", 1.0)
-                .clamp(0.5, 2.0);
+            let hebbian_mult =
+                regr_so!(self, coin_id, sym, sym_gen, "hebbian_weight", 1.0).clamp(0.5, 2.0);
 
             // 34D Macro+Micro Features for NanoForest (Indices 0..24 used by trained trees)
             let features = self.feature_engines[coin_id].get_features();
@@ -9947,88 +10132,74 @@ impl GodEngineCore {
             self.diag_sin_conviccion += aplanar_sin_conviccion(&mut slow_intent) as u64;
             // Ruta de Resonancia Cuántica Espectral Continua (Centroide de Hilbert tau* de 32 Escalas)
             // C-2 (R7-R2-C-2): Reconciliación con tau_operativa_unificada del tick
-            if slow_intent.signal == SignalType::Flat {
-                if let Some(spec) = self.temporal_spectrum.get(coin_id) {
-                    let tau_star = spec.tau_operativa_unificada();
-                    let fused = spec.fused_score;
-                    let tau_star_hurst = spec.hurst_at(tau_star);
-                    let tau_star_duration = tau_star.round() as u64;
-                    // F1-077: Coherencia canónica D-742 ("una sola verdad") para confluencia resonante.
-                    let coh_long = spec.spectral_coherence(true);
-                    let coh_short = spec.spectral_coherence(false);
+            if slow_intent.signal == SignalType::Flat
+                && let Some(spec) = self.temporal_spectrum.get(coin_id)
+            {
+                let tau_star = spec.tau_operativa_unificada();
+                let fused = spec.fused_score;
+                let tau_star_hurst = spec.hurst_at(tau_star);
+                let tau_star_duration = tau_star.round() as u64;
+                // F1-077: Coherencia canónica D-742 ("una sola verdad") para confluencia resonante.
+                let coh_long = spec.spectral_coherence(true);
+                let coh_short = spec.spectral_coherence(false);
 
-                    // F1-045: Confluencia armónica constructiva en el centroide espectral tau*.
-                    // Fast path: Si |fused| está bajo el suelo físico mínimo de confluencia (0.15)
-                    // y ninguna coherencia supera el suelo, es analíticamente imposible que largo o corto activen.
-                    // Evita 5 búsquedas hash en el registro (10 lookups SkipMap) por tick en el >95% de eventos planos.
-                    let res_confluencia = if fused.abs() < 0.15 && coh_long <= COHERENCIA_MINIMA && coh_short <= COHERENCIA_MINIMA {
-                        None
-                    } else {
-                        let fused_pleno = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "fused_umbral_pleno",
-                            FUSED_UMBAL_PLENO,
-                        );
-                        let fused_moderado = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "fused_umbral_moderado",
-                            FUSED_UMBAL_MODERADO,
-                        );
-                        let hurst_cont = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "hurst_continuacion",
-                            HURST_CONTINUACION,
-                        );
-                        let coh_min = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "coherencia_minima",
-                            COHERENCIA_MINIMA,
-                        );
-                        // F1-045: Marea macro tolerancia fundamentada en difusión si no hay override explícito en registro:
-                        // piso_tendencia = Z95 * sigma * ema_spread_sd.
-                        let marea_tol_default = piso_tendencia.max(MAREA_MACRO_TOLERANCIA);
-                        let marea_tol = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "marea_macro_tolerancia",
-                            marea_tol_default,
-                        );
+                // F1-045: Confluencia armónica constructiva en el centroide espectral tau*.
+                // Fast path: Si |fused| está bajo el suelo físico mínimo de confluencia (0.15)
+                // y ninguna coherencia supera el suelo, es analíticamente imposible que largo o corto activen.
+                // Evita 5 búsquedas hash en el registro (10 lookups SkipMap) por tick en el >95% de eventos planos.
+                let res_confluencia = if fused.abs() < 0.15
+                    && coh_long <= COHERENCIA_MINIMA
+                    && coh_short <= COHERENCIA_MINIMA
+                {
+                    None
+                } else {
+                    let fused_pleno =
+                        regr_co!(self, coin_id, "fused_umbral_pleno", FUSED_UMBAL_PLENO);
+                    let fused_moderado =
+                        regr_co!(self, coin_id, "fused_umbral_moderado", FUSED_UMBAL_MODERADO);
+                    let hurst_cont =
+                        regr_co!(self, coin_id, "hurst_continuacion", HURST_CONTINUACION);
+                    let coh_min = regr_co!(self, coin_id, "coherencia_minima", COHERENCIA_MINIMA);
+                    // F1-045: Marea macro tolerancia fundamentada en difusión si no hay override explícito en registro:
+                    // piso_tendencia = Z95 * sigma * ema_spread_sd.
+                    let marea_tol_default = piso_tendencia.max(MAREA_MACRO_TOLERANCIA);
+                    let marea_tol =
+                        regr_co!(self, coin_id, "marea_macro_tolerancia", marea_tol_default);
 
-                        confluencia_resonante_con_umbrales(
-                            fused,
-                            tau_star_hurst,
-                            coh_long,
-                            coh_short,
-                            macro_trend,
-                            fused_pleno,
-                            fused_moderado,
-                            hurst_cont,
-                            coh_min,
-                            marea_tol,
+                    confluencia_resonante_con_umbrales(
+                        fused,
+                        tau_star_hurst,
+                        coh_long,
+                        coh_short,
+                        macro_trend,
+                        fused_pleno,
+                        fused_moderado,
+                        hurst_cont,
+                        coh_min,
+                        marea_tol,
+                    )
+                };
+
+                if let Some((is_long, conf_base)) = res_confluencia {
+                    let confidence = conviccion_de_rama_con(&registro_ramas[15], conf_base, || {
+                        self.p_de_la_orden(
+                            &mut orden_lenta,
+                            coin_id,
+                            tau_star_duration,
+                            hurst_exponent,
                         )
+                    });
+                    slow_intent = SignalIntent {
+                        signal: if is_long {
+                            SignalType::Long
+                        } else {
+                            SignalType::Short
+                        },
+                        confidence,
+                        expected_duration_ms: tau_star_duration,
+                        volume_flow_rate: 15.0,
+                        ..Default::default()
                     };
-
-                    if let Some((is_long, conf_base)) = res_confluencia {
-                        let confidence =
-                            conviccion_de_rama_con(&registro_ramas[15], conf_base, || {
-                                self.p_de_la_orden(
-                                    &mut orden_lenta,
-                                    coin_id,
-                                    tau_star_duration,
-                                    hurst_exponent,
-                                )
-                            });
-                        slow_intent = SignalIntent {
-                            signal: if is_long {
-                                SignalType::Long
-                            } else {
-                                SignalType::Short
-                            },
-                            confidence,
-                            expected_duration_ms: tau_star_duration,
-                            volume_flow_rate: 15.0,
-                            ..Default::default()
-                        };
-                    }
                 }
             }
 
@@ -10334,18 +10505,13 @@ impl GodEngineCore {
                 // F1-024: Verificación de frescura temporal de forest6_prob.
                 // Si forest6_ts_ms es mayor a 15_000 ms respecto al evento (o ausente),
                 // la predicción está obsoleta (stale) y se asume neutra 0.5 (sin recorte de confianza).
-                let f6_ts = self
-                    .arena
-                    .registry
-                    .get_for_coin_or(coin_id, "forest6_ts_ms", 0.0);
+                let f6_ts = regr_co!(self, coin_id, "forest6_ts_ms", 0.0);
                 let f6_stale = f6_ts <= 0.0
                     || (event_time_ms > 0 && event_time_ms.saturating_sub(f6_ts as u64) > 15_000);
                 let f6_prob_actual = if f6_stale {
                     0.5
                 } else {
-                    self.arena
-                        .registry
-                        .get_for_coin_or(coin_id, "forest6_prob", 0.5)
+                    regr_co!(self, coin_id, "forest6_prob", 0.5)
                 };
                 // Voto direccional del bosque para esta moneda, o `None` si no
                 // opina (el valor por defecto del registry es justo ½).
@@ -10624,18 +10790,14 @@ impl GodEngineCore {
                         // F1-033: Actuador de transición gobernado: si está habilitado por gobernanza
                         // (bocpd_actuator_enabled > 0.0) y p_transition > 0.50, atenúa suavemente la confianza
                         // hasta 20% protegiendo contra rupturas violentas en transición espectral.
-                        let transition_penalty = if self
-                            .arena
-                            .registry
-                            .get_value_fast("bocpd_actuator_enabled")
-                            .unwrap_or(0.0)
-                            > 0.0
-                            && p_transition > 0.50
-                        {
-                            (1.0 - 0.40 * (p_transition - 0.50)).clamp(0.80, 1.0)
-                        } else {
-                            1.0
-                        };
+                        let transition_penalty =
+                            if regr_f!(self, "bocpd_actuator_enabled").unwrap_or(0.0) > 0.0
+                                && p_transition > 0.50
+                            {
+                                (1.0 - 0.40 * (p_transition - 0.50)).clamp(0.80, 1.0)
+                            } else {
+                                1.0
+                            };
 
                         // XLIV-10: sin suelo 0,45 (deshacía el freno del bosque).
                         unified_intent.confidence = confianza_modulada(
@@ -10653,11 +10815,8 @@ impl GodEngineCore {
                         // scoped `{SYM}_…`/global jamás lo encuentra — el
                         // modulador nació muerto. El slot del escritor es el
                         // mismo que lee correlation_guard (get_for_coin_or).
-                        let contagion_net_role = self.arena.registry.get_for_coin_or(
-                            coin_id,
-                            "hawkes_contagion_net_role",
-                            0.0,
-                        );
+                        let contagion_net_role =
+                            regr_co!(self, coin_id, "hawkes_contagion_net_role", 0.0);
                         unified_intent.confidence =
                             signal_engine::contagion_modulator::modulate_by_net_role(
                                 unified_intent.confidence,
@@ -11311,55 +11470,57 @@ impl GodEngineCore {
                                     entes_consejo::SPOOF,
                                 ),
                                 // QO-U2: sentimiento de masas contrarian
-                                crowd_ls_ratio: self.arena.registry.get_scoped_value_or(
+                                crowd_ls_ratio: regr_so!(
+                                    self,
+                                    coin_id,
                                     sym,
+                                    sym_gen,
                                     "ls_account_ratio",
-                                    1.0,
+                                    1.0
                                 ),
-                                crowd_taker_ratio: self.arena.registry.get_scoped_value_or(
+                                crowd_taker_ratio: regr_so!(
+                                    self,
+                                    coin_id,
                                     sym,
+                                    sym_gen,
                                     "taker_ratio",
-                                    1.0,
+                                    1.0
                                 ),
                                 ml_model_base,
-                                hodge_curl_share: self.arena.registry.get_for_coin_or(
-                                    coin_id,
-                                    "hodge_curl_share",
-                                    0.0,
-                                ),
-                                yang_mills_current: self.arena.registry.get_for_coin_or(
+                                hodge_curl_share: regr_co!(self, coin_id, "hodge_curl_share", 0.0),
+                                yang_mills_current: regr_co!(
+                                    self,
                                     coin_id,
                                     "yang_mills_current",
-                                    0.0,
+                                    0.0
                                 ),
-                                macro_staleness_ms: self
-                                    .arena
-                                    .registry
-                                    .get_value_or("macro_staleness_ms", 0.0)
+                                macro_staleness_ms: regr_go!(self, "macro_staleness_ms", 0.0)
                                     as u64,
-                                navier_reynolds_number: self.arena.registry.get_for_coin_or(
+                                navier_reynolds_number: regr_co!(
+                                    self,
                                     coin_id,
                                     "navier_reynolds_number",
-                                    0.0,
+                                    0.0
                                 ),
-                                navier_laminar_share: self.arena.registry.get_for_coin_or(
+                                navier_laminar_share: regr_co!(
+                                    self,
                                     coin_id,
                                     "navier_laminar_share",
-                                    1.0,
+                                    1.0
                                 ),
                                 // OLA Ω69/Ω70/Ω73: Presión psicológica continua anti-simétrica de Kahneman-Tversky (Prospect Theory)
                                 // FIX C-10b: Lectura firmada robusta sin .max(0.0) que destruía las lecturas negativas de pánico.
                                 // FIX C-10: Fallback anti-simétrico basado en sentimiento de masas (LS ratio real), eliminando el sesgo contra cortos.
                                 prospect_pressure: {
-                                    let reg_coin = self.arena.registry.get_for_coin_or(
+                                    let reg_coin =
+                                        regr_co!(self, coin_id, "prospect_pressure", f64::NAN);
+                                    let reg_sym = regr_so!(
+                                        self,
                                         coin_id,
-                                        "prospect_pressure",
-                                        f64::NAN,
-                                    );
-                                    let reg_sym = self.arena.registry.get_scoped_value_or(
                                         sym,
+                                        sym_gen,
                                         "prospect_pressure",
-                                        f64::NAN,
+                                        f64::NAN
                                     );
                                     let reg_p = if reg_coin.is_finite() && reg_coin.abs() > 1e-6 {
                                         reg_coin
@@ -11461,15 +11622,15 @@ impl GodEngineCore {
                                     .params
                                     .discrepancy_veto_threshold,
                                 internal_discrepancy: {
-                                    let coin_disc = self.arena.registry.get_for_coin_or(
+                                    let coin_disc =
+                                        regr_co!(self, coin_id, "internal_discrepancy", f64::NAN);
+                                    let sym_disc = regr_so!(
+                                        self,
                                         coin_id,
-                                        "internal_discrepancy",
-                                        f64::NAN,
-                                    );
-                                    let sym_disc = self.arena.registry.get_scoped_value_or(
                                         sym,
+                                        sym_gen,
                                         "internal_discrepancy",
-                                        f64::NAN,
+                                        f64::NAN
                                     );
                                     if coin_disc.is_finite() && coin_disc >= 0.0 {
                                         coin_disc.clamp(0.0, 1.0)
@@ -12046,16 +12207,15 @@ impl GodEngineCore {
 
                                     // F1-004: Fotografiar rasgos 6D en la APERTURA de la posición para el Shadow Forest
                                     {
-                                        let reg = &self.arena.registry;
-                                        let obi_val = reg.get_for_coin_or(
+                                        let obi_val = regr_co!(
+                                            self,
                                             coin_id,
                                             "orderbook_imbalance",
                                             self.feature_engines[coin_id].obi_accel.prev_obi,
                                         );
                                         let accel =
-                                            reg.get_for_coin_or(coin_id, "price_acceleration", 0.0);
-                                        let vel =
-                                            reg.get_for_coin_or(coin_id, "price_velocity", 0.0);
+                                            regr_co!(self, coin_id, "price_acceleration", 0.0);
+                                        let vel = regr_co!(self, coin_id, "price_velocity", 0.0);
                                         let spread_bps = if bid > 0.0 && ask > bid {
                                             ((ask - bid) / bid * 10_000.0).clamp(0.0, 500.0)
                                         } else {
@@ -13751,7 +13911,7 @@ mod tests_qo_598 {
         // de moneda con la clave del publicador.
         let src: String = include_str!("lib.rs").split_whitespace().collect();
         assert!(
-            src.contains("get_for_coin_or(coin_id,\"hawkes_contagion_net_role\",0.0,)"),
+            src.contains("regr_co!(self,coin_id,\"hawkes_contagion_net_role\",0.0)"),
             "el modulador XLV·G debe leer el slot de moneda del publicador"
         );
     }

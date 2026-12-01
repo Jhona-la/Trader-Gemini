@@ -822,6 +822,142 @@ impl OmniscientRegistry {
     }
 }
 
+/// REG2: estado cacheado de la resolucion de UN nivel de lectura.
+///
+/// A diferencia del handle de escritura (REG1), aqui tambien se cachea la
+/// AUSENCIA: `Absent(g)` dice "la clave no existia en la generacion g" y solo
+/// se revalida cuando `generation()` cambia (las claves nunca se borran y el
+/// Arc de una clave presente nunca se sustituye, ver REG1 r2). En `Present`
+/// se guarda el `Parameter` canonico; el VALOR nunca se cachea: cada lectura
+/// lo lee fresco de `value` con el mismo Ordering Relaxed que `get_value_fast`.
+#[derive(Clone)]
+pub enum ReadLevel {
+    /// Sin resolver todavia.
+    Empty,
+    /// Clave presente: el Parameter es canonico y no se sustituye nunca.
+    Present(ParameterHandle),
+    /// Clave ausente en la generacion indicada; revalidar solo si cambio.
+    Absent(u64),
+}
+
+impl OmniscientRegistry {
+    /// REG2: lectura cacheada de UN nivel de clave literal.
+    /// Devuelve el valor actual (leido fresco del Parameter) si la clave
+    /// existe; None si estaba ausente en la generacion cacheada y la
+    /// generacion de inserciones no ha cambiado. Equivale a
+    /// `get_value_fast(name)` pero sin busqueda SkipMap en estado estable.
+    #[inline]
+    pub fn read_level(&self, name: &str, slot: &mut ReadLevel) -> Option<f64> {
+        // Una ausencia cacheada solo es valida mientras la generacion no se mueva.
+        let stale_absent = matches!(&*slot, ReadLevel::Absent(g) if *g != self.generation());
+        if stale_absent {
+            *slot = ReadLevel::Empty;
+        }
+        match slot {
+            ReadLevel::Present(h) => Some(h.param.get_value()),
+            ReadLevel::Absent(_) => None,
+            ReadLevel::Empty => {
+                // Resolve con la misma disciplina que resolve_handle: generacion
+                // Acquire ANTES de map.get.
+                let gen = self.generation();
+                if let Some(entry) = self.map.get(name) {
+                    let param = entry.value().clone();
+                    let v = param.get_value();
+                    *slot = ReadLevel::Present(ParameterHandle {
+                        param,
+                        generation: gen,
+                    });
+                    Some(v)
+                } else {
+                    *slot = ReadLevel::Absent(gen);
+                    None
+                }
+            }
+        }
+    }
+
+    /// REG2: `get_value_or` con slot cacheado; mismo contrato (Some finito o
+    /// default; un valor no finito NO se cachea como ausente: se relee siempre).
+    #[inline]
+    pub fn get_value_or_cached(&self, name: &str, default: f64, slot: &mut ReadLevel) -> f64 {
+        match self.read_level(name, slot) {
+            Some(v) if v.is_finite() => v,
+            _ => default,
+        }
+    }
+
+    /// REG2: `get_for_coin_or` con slots cacheados por nivel (moneda -> global).
+    /// La cadena de caida es identica a la version por nombre: cada nivel lee
+    /// su valor fresco y un valor no finito cae al siguiente igual que hoy.
+    #[inline]
+    pub fn get_for_coin_or_cached(
+        &self,
+        coin_id: usize,
+        name: &str,
+        default: f64,
+        coin_slot: &mut ReadLevel,
+        global_slot: &mut ReadLevel,
+    ) -> f64 {
+        let coin_v = format_coin_key(coin_id, name, |key| self.read_level(key, &mut *coin_slot));
+        if let Some(v) = coin_v {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        if let Some(v) = self.read_level(name, &mut *global_slot) {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        default
+    }
+
+    /// REG2: `get_for_coin_strict_or` con slot cacheado del ambito moneda
+    /// (sin fallback global, igual que la version por nombre).
+    #[inline]
+    pub fn get_for_coin_strict_or_cached(
+        &self,
+        coin_id: usize,
+        name: &str,
+        default: f64,
+        coin_slot: &mut ReadLevel,
+    ) -> f64 {
+        let v = format_coin_key(coin_id, name, |key| self.read_level(key, &mut *coin_slot));
+        match v {
+            Some(x) if x.is_finite() => x,
+            _ => default,
+        }
+    }
+
+    /// REG2: `get_scoped_value_or` con slots cacheados (simbolo -> global).
+    /// NO hay guarda de simbolo vacio: igual que la version por nombre, la
+    /// clave "{sym}_{name}" se busca siempre (con sym vacio es "_{name}").
+    #[inline]
+    pub fn get_scoped_value_or_cached(
+        &self,
+        symbol: &str,
+        name: &str,
+        default: f64,
+        sym_slot: &mut ReadLevel,
+        global_slot: &mut ReadLevel,
+    ) -> f64 {
+        let sym_v = format_scoped_key(symbol, "_", name, |key| {
+            self.read_level(key, &mut *sym_slot)
+        });
+        if let Some(v) = sym_v {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        if let Some(v) = self.read_level(name, &mut *global_slot) {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        default
+    }
+}
+
 impl Default for OmniscientRegistry {
     fn default() -> Self {
         Self::new()
@@ -1241,5 +1377,128 @@ mod tests {
         assert_eq!(r.get_value_fast("race_k"), Some(200.0));
         let snap = r.take_snapshot();
         assert!(snap.parameters.iter().any(|p| p.name == "race_k"));
+    }
+
+    // REG2 (punto 5): secuencia mezclada de escrituras, altas nuevas, valores
+    // no finitos y cambio de simbolo; cada lectura cacheada devuelve to_bits
+    // identico a la lectura por nombre en los cuatro metodos cacheados.
+    #[test]
+    fn test_reg2_lecturas_cacheadas_to_bits_identico() {
+        let r = OmniscientRegistry::new();
+        r.update_event_time(1_700_000_000_000);
+
+        // Slots: global, moneda, simbolo por clave de prueba.
+        let mut g_k = ReadLevel::Empty;
+        let mut c_k = ReadLevel::Empty;
+        let mut s_k = ReadLevel::Empty;
+        let mut c_otro = ReadLevel::Empty;
+        let mut g_nan = ReadLevel::Empty;
+        let c_nan = ReadLevel::Empty;
+        let mut s_ausente = ReadLevel::Empty;
+
+        // 1) Ausente total: cached == por nombre (ambos None/default).
+        assert_eq!(
+            r.read_level("k_reg2", &mut g_k).map(f64::to_bits),
+            r.get_value_fast("k_reg2").map(f64::to_bits)
+        );
+        assert_eq!(
+            r.get_for_coin_or_cached(3, "k_reg2", -1.0, &mut c_k, &mut g_k),
+            r.get_for_coin_or(3, "k_reg2", -1.0)
+        );
+        assert_eq!(
+            r.get_scoped_value_or_cached("AAA", "k_reg2", -2.0, &mut s_k, &mut g_k),
+            r.get_scoped_value_or("AAA", "k_reg2", -2.0)
+        );
+
+        // 2) Escrituras mezcladas: global, moneda, simbolo y no finitos.
+        r.set("k_reg2", 1.5);
+        r.set_for_coin(3, "k_reg2", 2.5);
+        r.set_scoped("AAA", "k_reg2", 3.5);
+        r.set("k_nan", f64::NAN);
+        r.set_for_coin(3, "k_nan", f64::INFINITY);
+        for i in 0..30usize {
+            let v = (i as f64) * 0.25 - 2.0;
+            match i % 3 {
+                0 => {
+                    r.set("k_reg2", v);
+                    r.set_for_coin(3, "k_reg2", v + 0.5);
+                }
+                1 => {
+                    r.set_scoped("AAA", "k_reg2", v + 1.0);
+                    r.set("k_reg2", f64::NAN);
+                }
+                _ => {
+                    r.set("k_reg2", v + 2.0);
+                    r.set_for_coin(4, "k_otra", v);
+                }
+            }
+        }
+        // Estado final: global k_reg2 = NaN (cae a moneda? no: orden es
+        // moneda->global; moneda finita gana), moneda = 9.25? verificar por nombre.
+        for _ in 0..5 {
+            assert_eq!(
+                r.get_for_coin_or_cached(3, "k_reg2", -9.0, &mut c_k, &mut g_k)
+                    .to_bits(),
+                r.get_for_coin_or(3, "k_reg2", -9.0).to_bits(),
+                "for_coin_or debe ser identico"
+            );
+            assert_eq!(
+                r.get_for_coin_strict_or_cached(3, "k_reg2", -9.0, &mut c_k)
+                    .to_bits(),
+                r.get_for_coin_strict_or(3, "k_reg2", -9.0).to_bits(),
+                "for_coin_strict_or debe ser identico"
+            );
+            assert_eq!(
+                r.get_scoped_value_or_cached("AAA", "k_reg2", -9.0, &mut s_k, &mut g_k)
+                    .to_bits(),
+                r.get_scoped_value_or("AAA", "k_reg2", -9.0).to_bits(),
+                "scoped_value_or debe ser identico"
+            );
+            assert_eq!(
+                r.get_value_or_cached("k_nan", -7.0, &mut g_nan),
+                r.get_value_or("k_nan", -7.0),
+                "value_or con NaN debe dar default"
+            );
+        }
+
+        // 3) Alta nueva de la clave ausente cacheada: la generacion sube y la
+        //    revalidacion encuentra la clave (mismo resultado que por nombre).
+        r.set_for_coin(9, "k_tardia", 42.0);
+        assert_eq!(
+            r.get_for_coin_or_cached(9, "k_tardia", -1.0, &mut c_otro, &mut g_k)
+                .to_bits(),
+            r.get_for_coin_or(9, "k_tardia", -1.0).to_bits()
+        );
+        assert_eq!(
+            r.get_for_coin_or_cached(9, "k_tardia", -1.0, &mut c_otro, &mut g_k)
+                .to_bits(),
+            42.0f64.to_bits()
+        );
+
+        // 4) Cambio de simbolo: "BBB" nunca escribio "BBB_k_reg2"; la cadena
+        //    scoped debe caer a global igual que por nombre.
+        assert_eq!(
+            r.get_scoped_value_or_cached("BBB", "k_reg2", -9.0, &mut s_ausente, &mut g_k)
+                .to_bits(),
+            r.get_scoped_value_or("BBB", "k_reg2", -9.0).to_bits()
+        );
+        r.set_scoped("BBB", "k_reg2", 8.0);
+        assert_eq!(
+            r.get_scoped_value_or_cached("BBB", "k_reg2", -9.0, &mut s_ausente, &mut g_k)
+                .to_bits(),
+            r.get_scoped_value_or("BBB", "k_reg2", -9.0).to_bits()
+        );
+        assert_eq!(
+            r.get_scoped_value_or_cached("BBB", "k_reg2", -9.0, &mut s_ausente, &mut g_k),
+            8.0
+        );
+
+        // 5) ReadLevel::Present lee el valor fresco tras cada set (no el cacheado).
+        r.set_for_coin(3, "k_reg2", 123.0);
+        assert_eq!(
+            r.get_for_coin_strict_or_cached(3, "k_reg2", -9.0, &mut c_k),
+            123.0
+        );
+        let _ = c_nan;
     }
 }
