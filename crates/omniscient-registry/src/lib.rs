@@ -130,6 +130,22 @@ pub struct OmniscientRegistry {
     /// del `SkipMap`. Leer el `Arc` cacheado equivale a buscar en el mapa:
     /// el valor se lee del mismo `AtomicU64`, bit a bit.
     hot: ArcSwap<HashMap<Box<str>, HotEntry>>,
+    /// REG1: generacion estructural del mapa; sube en cada alta de clave.
+    /// Los ParameterHandle la comparan para detectar un Parameter sustituido.
+    generation: AtomicU64,
+}
+
+/// REG1: Resolucion unica de una clave a su `Parameter`.
+///
+/// Escribir por el handle tiene EXACTAMENTE los mismos efectos observables
+/// que `set(name, val)`: mismo valor, misma marca de tiempo y el mismo
+/// `Parameter` que verian `get_*` y `take_snapshot`.
+/// Si la clave fue sustituida (la generacion subio), el handle queda
+/// obsoleto y `write_handle` devuelve false para forzar re-resolucion.
+#[derive(Clone)]
+pub struct ParameterHandle {
+    param: Arc<Parameter>,
+    generation: u64,
 }
 
 impl std::fmt::Debug for OmniscientRegistry {
@@ -201,6 +217,7 @@ impl OmniscientRegistry {
             active_event_time_ms: AtomicI64::new(0),
             insert_gen: AtomicU64::new(0),
             hot: ArcSwap::from_pointee(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -234,9 +251,27 @@ impl OmniscientRegistry {
     /// tampoco la contiene.
     fn insert_param(&self, name: &str, kind: ParameterKind, val: f64, owner: &str, ts: i64) {
         let arc = Arc::new(Parameter::new_with_ts(name, kind, val, owner, ts));
-        self.map.insert(name.to_string(), arc.clone());
+        // REG1 r2 + D148: get_or_insert_with garantiza que el Arc de una
+        // clave nunca se sustituye en carrera; si otro escritor gano la
+        // primera insercion se escribe sobre el Parameter compartido, igual
+        // que un set posterior.
+        let entry = self
+            .map
+            .get_or_insert_with(name.to_string(), || arc.clone());
+        let stored = entry.value().clone();
         self.insert_gen.fetch_add(1, Ordering::Relaxed);
-        self.hot_store(name, Some(arc), self.insert_gen.load(Ordering::Relaxed));
+        self.hot_store(
+            name,
+            Some(stored.clone()),
+            self.insert_gen.load(Ordering::Relaxed),
+        );
+        if Arc::ptr_eq(&stored, &arc) {
+            // El alta se publica con AcqRel DESPUES de insertar (Release):
+            // los resolve_handle con Acquire la observan ordenadamente.
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        } else {
+            stored.set_value_with_ts(val, ts);
+        }
     }
 
     /// F1-115: Comprueba si el registro está vacío sin locks ni clones.
@@ -277,12 +312,19 @@ impl OmniscientRegistry {
 
     pub fn register(&self, param: Parameter) -> Result<(), String> {
         let name = param.name.clone();
-        if self.map.contains_key(&name) {
-            return Err(format!("Parameter {} already exists!", name));
+        // REG1 r2 + D148: el Arc de una clave nunca se sustituye; dos altas
+        // concurrentes comparten el mismo Parameter via get_or_insert_with.
+        // insert_gen (D148) invalida las ausencias cacheadas y generation
+        // (REG1) invalida los ParameterHandle.
+        let arc = Arc::new(param);
+        let entry = self.map.get_or_insert_with(name.clone(), || arc.clone());
+        if Arc::ptr_eq(entry.value(), &arc) {
+            self.insert_gen.fetch_add(1, Ordering::Relaxed);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        } else {
+            Err(format!("Parameter {} already exists!", name))
         }
-        self.map.insert(name, Arc::new(param));
-        self.insert_gen.fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 
     pub fn set(&self, name: &str, val: f64) {
@@ -338,6 +380,101 @@ impl OmniscientRegistry {
         } else {
             self.insert_param(name, kind, val, owner, ts);
         }
+    }
+
+    /// REG1 r2: Generacion estructural actual del registro (Acquire: se
+    /// empareja con el fetch_add AcqRel de cada alta de clave).
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// REG1: Resuelve `name` a su `Parameter` actual con UNA sola busqueda.
+    /// Devuelve None si la clave no existe (igual que `get` devolviendo None).
+    #[inline]
+    pub fn resolve_handle(&self, name: &str) -> Option<ParameterHandle> {
+        // REG1 r2: Acquire de la generacion ANTES de map.get. Si un alta
+        // ocurre entre ambas lecturas, el handle queda marcado con la
+        // generacion vieja y write_handle lo rechaza (re-resolucion segura).
+        let gen = self.generation.load(Ordering::Acquire);
+        let entry = self.map.get(name)?;
+        Some(ParameterHandle {
+            param: entry.value().clone(),
+            generation: gen,
+        })
+    }
+
+    /// REG1: Escribe `val` con los MISMOS efectos que `set(name, val)` pero
+    /// sin buscar la clave: valor, marca de tiempo y Parameter identicos.
+    /// Devuelve false si la generacion cambio desde que se resolvio el handle.
+    #[inline(always)]
+    pub fn write_handle(&self, handle: &ParameterHandle, val: f64) -> bool {
+        if handle.generation != self.generation.load(Ordering::Acquire) {
+            return false;
+        }
+        handle
+            .param
+            .set_value_with_ts(val, self.current_timestamp_ms());
+        true
+    }
+
+    /// REG1: `set` con el handle cacheado en `slot`: resuelve la clave solo
+    /// cuando el slot esta vacio o la generacion cambio; despues escribe sin
+    /// buscar. Efectos observables identicos a `set` en todos los casos.
+    #[inline]
+    pub fn set_cached(&self, name: &str, slot: &mut Option<ParameterHandle>, val: f64) {
+        if let Some(h) = slot.as_ref() {
+            if self.write_handle(h, val) {
+                return;
+            }
+        }
+        self.set(name, val);
+        *slot = self.resolve_handle(name);
+    }
+
+    /// REG1 r2: `set_for_coin` con handle cacheado en un slot fijo del
+    /// arreglo del llamador (sin HashMap); la clave compuesta
+    /// "c{coin_id}:{name}" solo se construye en el camino frio.
+    /// Efectos identicos a `set_for_coin` en todos los casos.
+    #[inline]
+    pub fn set_for_coin_cached(
+        &self,
+        coin_id: usize,
+        name: &str,
+        slot: &mut Option<ParameterHandle>,
+        val: f64,
+    ) {
+        if let Some(h) = slot.as_ref() {
+            if self.write_handle(h, val) {
+                return;
+            }
+        }
+        format_coin_key(coin_id, name, |key| {
+            self.set(key, val);
+            *slot = self.resolve_handle(key);
+        });
+    }
+
+    /// REG1 r2: `set_scoped` con handle cacheado en un slot fijo; la clave
+    /// compuesta "{symbol}_{name}" solo se construye en el camino frio.
+    /// Efectos identicos a `set_scoped` en todos los casos.
+    #[inline]
+    pub fn set_scoped_cached(
+        &self,
+        symbol: &str,
+        name: &str,
+        slot: &mut Option<ParameterHandle>,
+        val: f64,
+    ) {
+        if let Some(h) = slot.as_ref() {
+            if self.write_handle(h, val) {
+                return;
+            }
+        }
+        format_scoped_key(symbol, "_", name, |key| {
+            self.set(key, val);
+            *slot = self.resolve_handle(key);
+        });
     }
 
     pub fn get(&self, name: &str, _consumer_name: &str) -> Option<Arc<Parameter>> {
@@ -915,5 +1052,194 @@ mod tests {
         let p2 = Parameter::new("d148_reg", ParameterKind::Adaptive, 9.0, "test");
         assert!(registry.register(p2).is_err());
         assert_eq!(registry.get_value_fast("d148_reg"), Some(3.25));
+    }
+
+    // REG1: el camino handle debe dejar el registro identico al camino set.
+    #[test]
+    fn test_reg1_set_cached_equivale_a_set() {
+        let r_set = OmniscientRegistry::new();
+        let r_hdl = OmniscientRegistry::new();
+        r_set.update_event_time(1_700_000_000_000);
+        r_hdl.update_event_time(1_700_000_000_000);
+
+        let mut slot_a = None;
+        let mut slot_beta = None;
+        let mut slot_gamma = None;
+
+        for i in 0..40usize {
+            let v = i as f64 * 0.5 - 3.0;
+            match i % 4 {
+                0 => {
+                    r_set.set("k_alpha", v);
+                    r_hdl.set_cached("k_alpha", &mut slot_a, v);
+                }
+                1 => {
+                    r_set.set_for_coin(2, "k_beta", v);
+                    r_hdl.set_for_coin_cached(2, "k_beta", &mut slot_beta, v);
+                }
+                2 => {
+                    r_set.set_scoped("BTCUSDT", "k_gamma", v);
+                    r_hdl.set_scoped_cached("BTCUSDT", "k_gamma", &mut slot_gamma, v);
+                }
+                _ => {
+                    r_set.set("k_alpha", v + 1.0);
+                    r_hdl.set_cached("k_alpha", &mut slot_a, v + 1.0);
+                }
+            }
+        }
+
+        let mut a = r_set.take_snapshot().parameters;
+        let mut b = r_hdl.take_snapshot().parameters;
+        a.sort_by(|x, y| x.name.cmp(&y.name));
+        b.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.name, y.name);
+            assert_eq!(x.kind, y.kind);
+            assert_eq!(x.value_bits, y.value_bits);
+            assert_eq!(x.owner, y.owner);
+            assert_eq!(x.timestamp, y.timestamp);
+        }
+        assert!(slot_a.is_some());
+        assert!(slot_beta.is_some());
+        assert!(slot_gamma.is_some());
+        // Lecturas por nombre tras escribir por handle en los tres ambitos.
+        assert_eq!(r_hdl.get_value_fast("k_alpha"), Some(17.5));
+        assert_eq!(r_set.get_value_fast("k_alpha"), Some(17.5));
+        assert_eq!(r_hdl.get_for_coin_strict(2, "k_beta"), Some(15.5));
+        assert_eq!(r_set.get_for_coin_strict(2, "k_beta"), Some(15.5));
+        assert_eq!(
+            r_hdl.get_for_coin_or(2, "k_beta", -999.0),
+            r_set.get_for_coin_or(2, "k_beta", -999.0)
+        );
+        assert_eq!(r_hdl.get_scoped_strict("BTCUSDT", "k_gamma"), Some(16.0));
+        assert_eq!(r_set.get_scoped_strict("BTCUSDT", "k_gamma"), Some(16.0));
+        assert_eq!(
+            r_hdl.get_scoped_value_or("BTCUSDT", "k_gamma", -999.0),
+            r_set.get_scoped_value_or("BTCUSDT", "k_gamma", -999.0)
+        );
+        assert_eq!(
+            r_hdl.get_scoped_val_or(Some("BTCUSDT"), Some(2), "k_gamma", -999.0),
+            r_set.get_scoped_val_or(Some("BTCUSDT"), Some(2), "k_gamma", -999.0)
+        );
+    }
+
+    // REG1: un alta de clave nueva sube la generacion e invalida los handles.
+    #[test]
+    fn test_reg1_invalidation_por_generacion() {
+        let r = OmniscientRegistry::new();
+        r.update_event_time(42);
+        r.set("k1", 1.0);
+        let g0 = r.generation();
+
+        let mut slot = None;
+        r.set_cached("k1", &mut slot, 2.0);
+        assert_eq!(r.get_value_fast("k1"), Some(2.0));
+
+        // Alta de otra clave: la generacion sube y el handle viejo se rechaza.
+        r.set("k2", 5.0);
+        assert!(r.generation() > g0);
+        let viejo = slot.clone().unwrap();
+        assert!(!r.write_handle(&viejo, 9.0));
+        assert_eq!(r.get_value_fast("k1"), Some(2.0));
+
+        // set_cached re-resuelve y escribe; la siguiente escritura ya es directa.
+        r.set_cached("k1", &mut slot, 9.0);
+        assert_eq!(r.get_value_fast("k1"), Some(9.0));
+        r.set_cached("k1", &mut slot, 10.0);
+        assert_eq!(r.get_value_fast("k1"), Some(10.0));
+        assert!(r.write_handle(slot.as_ref().unwrap(), 11.0));
+        assert_eq!(r.get_value_fast("k1"), Some(11.0));
+    }
+
+    // REG1 r2 (cambio BLOQUEANTE 3): carrera real de primera insercion con
+    // hilos y Barrier; el Arc de cada clave nunca se sustituye y la escritura
+    // final por handle es visible en get_value_fast / get_for_coin_strict /
+    // get_scoped_strict y take_snapshot.
+    #[test]
+    fn test_reg1_concurrent_first_insert_sin_arc_huerfano() {
+        let r = std::sync::Arc::new(OmniscientRegistry::new());
+        r.update_event_time(1_700_000_000_000);
+        let n_hilos = 6usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_hilos));
+        let mut handles = Vec::new();
+        for t in 0..n_hilos {
+            let r = r.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut sg = None;
+                let mut sc = None;
+                let mut ss = None;
+                barrier.wait();
+                for i in 0..50usize {
+                    let v = i as f64 + t as f64;
+                    match (t + i) % 3 {
+                        0 => {
+                            r.set("race_k", v);
+                            r.set_for_coin(7, "race_kc", v);
+                            r.set_scoped("RACEUSDT", "race_ks", v);
+                        }
+                        1 => {
+                            r.set_cached("race_k", &mut sg, v);
+                            r.set_for_coin_cached(7, "race_kc", &mut sc, v);
+                            r.set_scoped_cached("RACEUSDT", "race_ks", &mut ss, v);
+                        }
+                        _ => {
+                            r.register_or_update_with_ts(
+                                "race_k",
+                                ParameterKind::Adaptive,
+                                v,
+                                "race",
+                                1,
+                            );
+                            r.set_for_coin(7, "race_kc", v);
+                            r.set_scoped("RACEUSDT", "race_ks", v);
+                        }
+                    }
+                }
+                (sg, sc, ss)
+            }));
+        }
+        let mut thread_slots = Vec::with_capacity(n_hilos);
+        for h in handles {
+            thread_slots.push(h.join().unwrap());
+        }
+
+        let canon_g = r.get("race_k", "test").expect("race_k presente");
+        let canon_c = r.get("c7:race_kc", "test").expect("c7:race_kc presente");
+        let canon_s = r
+            .get("RACEUSDT_race_ks", "test")
+            .expect("RACEUSDT_race_ks presente");
+        for (idx, (mut sg, mut sc, mut ss)) in thread_slots.into_iter().enumerate() {
+            let hg = sg.as_ref().expect("sg resuelto en hilo");
+            let hc = sc.as_ref().expect("sc resuelto en hilo");
+            let hs = ss.as_ref().expect("ss resuelto en hilo");
+            assert!(
+                std::sync::Arc::ptr_eq(&hg.param, &canon_g),
+                "Arc huerfano en hilo {idx} para race_k"
+            );
+            assert!(
+                std::sync::Arc::ptr_eq(&hc.param, &canon_c),
+                "Arc huerfano en hilo {idx} para c7:race_kc"
+            );
+            assert!(
+                std::sync::Arc::ptr_eq(&hs.param, &canon_s),
+                "Arc huerfano en hilo {idx} para RACEUSDT_race_ks"
+            );
+            let mark = 1000.0 + idx as f64;
+            r.set_cached("race_k", &mut sg, mark);
+            assert_eq!(r.get_value_fast("race_k"), Some(mark));
+            r.set_for_coin_cached(7, "race_kc", &mut sc, mark + 0.25);
+            assert_eq!(r.get_for_coin_strict(7, "race_kc"), Some(mark + 0.25));
+            r.set_scoped_cached("RACEUSDT", "race_ks", &mut ss, mark + 0.5);
+            assert_eq!(r.get_scoped_strict("RACEUSDT", "race_ks"), Some(mark + 0.5));
+        }
+
+        // El handle resuelto escribe en el mismo Parameter visible por get_*.
+        let h = r.resolve_handle("race_k").unwrap();
+        assert!(r.write_handle(&h, 200.0));
+        assert_eq!(r.get_value_fast("race_k"), Some(200.0));
+        let snap = r.take_snapshot();
+        assert!(snap.parameters.iter().any(|p| p.name == "race_k"));
     }
 }

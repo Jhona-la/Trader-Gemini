@@ -1146,6 +1146,376 @@ impl Default for W1ChangepointObserver {
     }
 }
 
+/// REG1 r2: numero de claves literales con indice fijo en los arreglos de
+/// handles cacheados (regg!/regc!/reg3! mas los literales del bucle
+/// sombra_wb5). Cada literal `'static` tiene su posicion; una clave
+/// desconocida devuelve None y el llamador usa el camino directo.
+const REG_KEY_COUNT: usize = 198;
+
+/// REG1 r2: indice fijo de cada clave literal de escritura al registro.
+/// Un `match` sobre el literal resuelve la posicion sin SipHash ni heap:
+/// sustituye a los HashMap<usize, ParameterHandle> de r1 (cambio MENOR 4).
+#[inline(always)]
+fn reg_key_idx(key: &str) -> Option<usize> {
+    match key {
+        "atr_pct" => Some(0),
+        "bsd_analytic_rank" => Some(1),
+        "bsd_conviction_modulation" => Some(2),
+        "bsd_discriminant" => Some(3),
+        "bsd_frobenius_trace" => Some(4),
+        "bsd_l_value_at_one" => Some(5),
+        "bsd_non_singularity" => Some(6),
+        "bsd_restoring_current" => Some(7),
+        "cointegration_zscore" => Some(8),
+        "conformal_accept_long" => Some(9),
+        "conformal_accept_short" => Some(10),
+        "conformal_alpha" => Some(11),
+        "conformal_alpha_eff" => Some(12),
+        "conformal_alpha_gauge" => Some(13),
+        "conformal_gamma_aci" => Some(14),
+        "conformal_gauge_veto_long" => Some(15),
+        "conformal_gauge_veto_short" => Some(16),
+        "conformal_p_value" => Some(17),
+        "conformal_p_value_short" => Some(18),
+        "conformal_ym_alignment_long" => Some(19),
+        "conformal_ym_alignment_short" => Some(20),
+        "consenso_espectral_dominante" => Some(21),
+        "consenso_espectral_media" => Some(22),
+        "consenso_espectral_tau" => Some(23),
+        "cvd_z" => Some(24),
+        "cvpin" => Some(25),
+        "d147_ev_neto_neg" => Some(26),
+        "d147_ev_neto_pos" => Some(27),
+        "d147_ev_neto_sin" => Some(28),
+        "d147_ev_no_positivo" => Some(29),
+        "d147_ev_positivo" => Some(30),
+        "d147_ev_sin_ev" => Some(31),
+        "dirac_chiral_current" => Some(32),
+        "dirac_conviction_modulation" => Some(33),
+        "dominant_tau_ms" => Some(34),
+        "ema_trend" => Some(35),
+        "ema_trend_swing" => Some(36),
+        "ema_trend_swing_z" => Some(37),
+        "espectral_concentracion" => Some(38),
+        "espectral_masa_resuelta" => Some(39),
+        "espectral_senal_proyectada" => Some(40),
+        "feynman_coherence" => Some(41),
+        "freno_duro_caida_en_stops" => Some(42),
+        "hawkes_excitation_gene" => Some(43),
+        "hawkes_intensity" => Some(44),
+        "hebbian_weight" => Some(45),
+        "helmholtz_conviction" => Some(46),
+        "hidden_liquidity_conformal_scale" => Some(47),
+        "hidden_liquidity_pressure" => Some(48),
+        "higher_trend" => Some(49),
+        "hodge_curl_energy" => Some(50),
+        "hodge_curl_share" => Some(51),
+        "hodge_gradient_energy" => Some(52),
+        "hurst_exponent" => Some(53),
+        "hurst_std_error" => Some(54),
+        "is_iceberg_active" => Some(55),
+        "kahler_calabi_yau_distance" => Some(56),
+        "kahler_calabi_yau_flatness" => Some(57),
+        "kahler_current_absent" => Some(58),
+        "kahler_hodge_1_1_energy" => Some(59),
+        "kahler_potential" => Some(60),
+        "kahler_restoring_current" => Some(61),
+        "kahler_ricci_scalar" => Some(62),
+        "kinematic_viscosity" => Some(63),
+        "koopman_angulo" => Some(64),
+        "koopman_bifurcacion" => Some(65),
+        "koopman_modulo" => Some(66),
+        "lg22_alarma" => Some(67),
+        "lg22_cierres" => Some(68),
+        "lg22_estadistico" => Some(69),
+        "market_regime_directional_bias" => Some(70),
+        "market_regime_p_bull" => Some(71),
+        "market_regime_p_chaos" => Some(72),
+        "market_regime_p_crash" => Some(73),
+        "market_regime_p_range" => Some(74),
+        "market_regime_renyi_entropy" => Some(75),
+        "market_regime_shannon_entropy" => Some(76),
+        "market_regime_turbulence_index" => Some(77),
+        "microstructure_noise_variance" => Some(78),
+        "mid_price" => Some(79),
+        "ml_model_base" => Some(80),
+        "ml_prob" => Some(81),
+        "ml_prob_motor" => Some(82),
+        "multiactivo_acople_banda" => Some(83),
+        "multiactivo_mejor_ic" => Some(84),
+        "multiactivo_mejor_tau" => Some(85),
+        "multifractal_ancho_falpha" => Some(86),
+        "multifractal_d0" => Some(87),
+        "multifractal_d0_gen" => Some(88),
+        "multifractal_d0_media" => Some(89),
+        "multifractal_d0_sd" => Some(90),
+        "multifractal_d0_sq" => Some(91),
+        "navier_energy_dissipation" => Some(92),
+        "navier_laminar_share" => Some(93),
+        "navier_reynolds_number" => Some(94),
+        "obi_p80_medido" => Some(95),
+        "obi_zscore_gene" => Some(96),
+        "order_book_imbalance" => Some(97),
+        "order_flow_direction" => Some(98),
+        "order_flow_imbalance" => Some(99),
+        "order_flow_velocity" => Some(100),
+        "orderbook_imbalance" => Some(101),
+        "price_acceleration" => Some(102),
+        "price_velocity" => Some(103),
+        "qo_626_maduros" => Some(104),
+        "qo_626_peso_max" => Some(105),
+        "qo_648_esc_excluidas" => Some(106),
+        "qo_648_ttl_expirado_ts" => Some(107),
+        "qo_slot_rechazo" => Some(108),
+        "quantum_delta_s" => Some(109),
+        "quantum_entropy" => Some(110),
+        "quantum_position_deviation" => Some(111),
+        "red_team_clearance_long" => Some(112),
+        "red_team_clearance_short" => Some(113),
+        "red_team_compound_risk" => Some(114),
+        "red_team_veto_long" => Some(115),
+        "red_team_veto_short" => Some(116),
+        "riemann_critical_stability" => Some(117),
+        "riemann_dyson_rigidity" => Some(118),
+        "riemann_gue_conviction" => Some(119),
+        "riemann_gue_gap_ratio" => Some(120),
+        "riemann_gue_repulsion" => Some(121),
+        "riemann_montgomery_corr" => Some(122),
+        "sombra_coax_consenso" => Some(123),
+        "sombra_coax_tau_max" => Some(124),
+        "sombra_coax_v_max" => Some(125),
+        "sombra_confluence_consenso" => Some(126),
+        "sombra_confluence_tau_max" => Some(127),
+        "sombra_confluence_v_max" => Some(128),
+        "sombra_conformal_consenso" => Some(129),
+        "sombra_conformal_tau_max" => Some(130),
+        "sombra_conformal_v_max" => Some(131),
+        "sombra_entropia_consenso" => Some(132),
+        "sombra_entropia_tau_max" => Some(133),
+        "sombra_entropia_v_max" => Some(134),
+        "sombra_feynman_consenso" => Some(135),
+        "sombra_feynman_tau_max" => Some(136),
+        "sombra_feynman_v_max" => Some(137),
+        "sombra_flow_consenso" => Some(138),
+        "sombra_flow_tau_max" => Some(139),
+        "sombra_flow_v_max" => Some(140),
+        "sombra_hawkes_consenso" => Some(141),
+        "sombra_hawkes_tau_max" => Some(142),
+        "sombra_hawkes_v_max" => Some(143),
+        "sombra_nash_consenso" => Some(144),
+        "sombra_nash_tau_max" => Some(145),
+        "sombra_nash_v_max" => Some(146),
+        "sombra_navier_consenso" => Some(147),
+        "sombra_navier_tau_max" => Some(148),
+        "sombra_navier_v_max" => Some(149),
+        "sombra_osc_consenso" => Some(150),
+        "sombra_osc_dominante_tau" => Some(151),
+        "sombra_osc_dominante_v" => Some(152),
+        "sombra_perceptron_consenso" => Some(153),
+        "sombra_perceptron_tau_max" => Some(154),
+        "sombra_perceptron_v_max" => Some(155),
+        "sombra_res_consenso" => Some(156),
+        "sombra_res_tau_max" => Some(157),
+        "sombra_res_v_max" => Some(158),
+        "sombra_shock_salto_banda" => Some(159),
+        "sombra_shock_salto_max" => Some(160),
+        "sombra_shock_tau_max" => Some(161),
+        "sombra_soliton_amplitud_max" => Some(162),
+        "sombra_soliton_tau_max" => Some(163),
+        "sombra_trend_consenso" => Some(164),
+        "sombra_trend_tau_max" => Some(165),
+        "sombra_trend_v_max" => Some(166),
+        "spectral_p_transition" => Some(167),
+        "spectral_w1_transport" => Some(168),
+        "spread_speed_of_sound" => Some(169),
+        "statarb_beta" => Some(170),
+        "statarb_half_life_ms" => Some(171),
+        "statarb_ou_zscore" => Some(172),
+        "tda_betti_0" => Some(173),
+        "tda_betti_1" => Some(174),
+        "tda_persistent_entropy" => Some(175),
+        "tda_void_risk" => Some(176),
+        "trend_direction" => Some(177),
+        "tsallis_q_entropy" => Some(178),
+        "vecm_zscore" => Some(179),
+        "ville_estrategia_e" => Some(180),
+        "vol_forecast_base" => Some(181),
+        "vol_forecast_pct" => Some(182),
+        "wasserstein_barycenter_velocity" => Some(183),
+        "wasserstein_conviction_modulation" => Some(184),
+        "weak_alpha_signal" => Some(185),
+        "yang_mills_action" => Some(186),
+        "yang_mills_active_triangles" => Some(187),
+        "yang_mills_commutator_norm" => Some(188),
+        "yang_mills_current" => Some(189),
+        "yang_mills_current_absent" => Some(190),
+        "yang_mills_holonomy" => Some(191),
+        "yang_mills_wilson_loop" => Some(192),
+        "sombra_wb5_b_lcb" => Some(193),
+        "sombra_wb5_f" => Some(194),
+        "sombra_wb5_n" => Some(195),
+        "sombra_wb5_p_lcb" => Some(196),
+        "sombra_wb5_s" => Some(197),
+        _ => None,
+    }
+}
+
+/// REG1 r2: handles de escritura al registro omnisciente cacheados por moneda.
+/// Arreglos fijos por indice de clave literal; `simbolo` se invalida cuando
+/// `quantum_arena::symbol_registry::generacion()` cambia (guarda CL-89).
+struct RegCoinCache {
+    /// ámbito "c{coin_id}:{key}"
+    moneda: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    /// CL-89: generacion de symbol_registry con la que se poblo `simbolo`.
+    sym_gen: u64,
+    /// ámbito "{sym}_{key}" (invalido si `sym_gen` difiere de la vigente)
+    simbolo: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+}
+
+impl RegCoinCache {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            moneda: std::array::from_fn(|_| None),
+            sym_gen: 0,
+            simbolo: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// REG1 r2: caches de handles al registro omnisciente (global y por moneda).
+struct RegCaches {
+    /// ámbito global, indice fijo por clave literal
+    global: [Option<omniscient_registry::ParameterHandle>; REG_KEY_COUNT],
+    /// ámbitos por moneda, indexados por coin_id
+    coin: Vec<RegCoinCache>,
+}
+
+impl RegCaches {
+    fn new(n_coins: usize) -> Self {
+        Self {
+            global: std::array::from_fn(|_| None),
+            coin: (0..n_coins).map(|_| RegCoinCache::new()).collect(),
+        }
+    }
+}
+
+/// REG1: `registry.set(key, val)` con handle cacheado (la clave se resuelve
+/// una sola vez; despues se escribe sin buscar en el SkipMap).
+#[inline(always)]
+fn reg_set_g(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    key: &'static str,
+    val: f64,
+) {
+    match reg_key_idx(key) {
+        Some(i) => reg.set_cached(key, &mut caches.global[i], val),
+        None => reg.set(key, val),
+    }
+}
+
+/// REG1: `registry.set_for_coin(coin_id, key, val)` con handle cacheado.
+#[inline(always)]
+fn reg_set_c(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    coin_id: usize,
+    key: &'static str,
+    val: f64,
+) {
+    if caches.coin.len() <= coin_id {
+        caches.coin.resize_with(coin_id + 1, RegCoinCache::new);
+    }
+    match reg_key_idx(key) {
+        Some(i) => reg.set_for_coin_cached(coin_id, key, &mut caches.coin[coin_id].moneda[i], val),
+        None => reg.set_for_coin(coin_id, key, val),
+    }
+}
+
+/// REG1: `registry.set_scoped(sym, key, val)` con handle cacheado.
+/// `sym_gen` es `symbol_registry::generacion()` leida con Acquire antes de
+/// tomar `sym`: si difiere de la guardada, el ambito "{sym}_{key}" puede
+/// apuntar a un simbolo que ya no es el del coin_id y se descarta (guarda 3).
+#[inline(always)]
+fn reg_set_s(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    coin_id: usize,
+    sym: &str,
+    sym_gen: u64,
+    key: &'static str,
+    val: f64,
+) {
+    if caches.coin.len() <= coin_id {
+        caches.coin.resize_with(coin_id + 1, RegCoinCache::new);
+    }
+    let cc = &mut caches.coin[coin_id];
+    if cc.sym_gen != sym_gen {
+        cc.simbolo = std::array::from_fn(|_| None);
+        cc.sym_gen = sym_gen;
+    }
+    match reg_key_idx(key) {
+        Some(i) => reg.set_scoped_cached(sym, key, &mut cc.simbolo[i], val),
+        None => reg.set_scoped(sym, key, val),
+    }
+}
+
+/// REG1: equivalente al antiguo closure `set_reg`: escribe en los tres
+/// âmbitos (global, por moneda y por simbolo) con handles cacheados.
+/// Funciones libres para no tomar `&mut self` entero: solo se piden prestados
+/// `self.arena.registry` y `self.reg_caches` (prestamos disjuntos de campo).
+#[inline(always)]
+fn reg_set3(
+    reg: &omniscient_registry::OmniscientRegistry,
+    caches: &mut RegCaches,
+    coin_id: usize,
+    sym: &str,
+    sym_gen: u64,
+    key: &'static str,
+    val: f64,
+) {
+    reg_set_g(reg, caches, key, val);
+    reg_set_c(reg, caches, coin_id, key, val);
+    if !sym.is_empty() {
+        reg_set_s(reg, caches, coin_id, sym, sym_gen, key, val);
+    }
+}
+
+/// REG1: macros de escritura al registro con handle cacheado. Reciben
+/// `self` (e identificadores locales `coin_id`, `sym`, `sym_gen` segun
+/// ambito) desde cada llamada para cumplir la higiene de `macro_rules!`
+/// y pedir prestados solo los campos disjuntos `arena.registry` y `reg_caches`.
+macro_rules! regg {
+    ($self:ident, $key:expr, $val:expr $(,)?) => {
+        reg_set_g(&$self.arena.registry, &mut $self.reg_caches, $key, $val)
+    };
+}
+macro_rules! regc {
+    ($self:ident, $coin_id:expr, $key:expr, $val:expr $(,)?) => {
+        reg_set_c(
+            &$self.arena.registry,
+            &mut $self.reg_caches,
+            $coin_id,
+            $key,
+            $val,
+        )
+    };
+}
+macro_rules! reg3 {
+    ($self:ident, $coin_id:expr, $sym:expr, $sym_gen:expr, $key:expr, $val:expr $(,)?) => {
+        reg_set3(
+            &$self.arena.registry,
+            &mut $self.reg_caches,
+            $coin_id,
+            $sym,
+            $sym_gen,
+            $key,
+            $val,
+        )
+    };
+}
+
 pub struct GodEngineCore {
     pub arena: Arc<GlobalArena>,
     outcome_context: outcome_context::OutcomeContext,
@@ -1210,6 +1580,9 @@ pub struct GodEngineCore {
     pub quantum_slot_orchestrator:
         signal_engine::quantum_slot_orchestrator::QuantumSlotOrchestrator,
     pub living_graph_orchestrator: omniscient_living_graph::OmniscientLivingGraphOrchestrator,
+    /// REG1: handles de escritura al registro omniscente, resueltos una sola
+    /// vez por clave literal (ámbitos global, por moneda y por símbolo).
+    reg_caches: RegCaches,
     /// #592 — ancla de la deriva de régimen por moneda: (bits de ln(τ*),
     /// ts_ms de la observación anclada). El crash_flux necesita la deriva de
     /// la escala dominante ENTRE observaciones del régimen (cadencia de una
@@ -1685,6 +2058,7 @@ impl GodEngineCore {
                 signal_engine::quantum_slot_orchestrator::QuantumSlotOrchestrator::default(),
             living_graph_orchestrator:
                 omniscient_living_graph::OmniscientLivingGraphOrchestrator::new(n_coins),
+            reg_caches: RegCaches::new(n_coins),
             swing_nn,
             ensemble: crate::ensemble::ModelEnsemble::new(),
             ensembles: (0..n_coins)
@@ -3322,13 +3696,12 @@ impl GodEngineCore {
                     );
                     let edad = event_time_ms.saturating_sub(self.consenso_ts[coin_id]);
                     if edad > ttl {
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "consenso_espectral_dominante", 0.0);
-                        self.arena.registry.set_for_coin(
+                        regc!(self, coin_id, "consenso_espectral_dominante", 0.0);
+                        regc!(
+                            self,
                             coin_id,
                             "qo_648_ttl_expirado_ts",
-                            event_time_ms as f64,
+                            event_time_ms as f64
                         );
                     }
                 }
@@ -3391,14 +3764,22 @@ impl GodEngineCore {
                     // F1-033: Mover cálculo intensivo de transporte W1 (bucle de 32 escalas)
                     // y observador BOCPD (128 ln + 256 exp) a la cadencia física de régimen
                     // (actualizar cada 60 s de reloj físico o calentamiento inicial) o bandera explícita.
-                    if actualizar_regimen || self.arena.registry.get_value_fast("bocpd_actuator_enabled").unwrap_or(0.0) > 0.0 {
+                    if actualizar_regimen
+                        || self
+                            .arena
+                            .registry
+                            .get_value_fast("bocpd_actuator_enabled")
+                            .unwrap_or(0.0)
+                            > 0.0
+                    {
                         let w1_medido = spec.spectral_transport_w1_fisico(
                             quantum_arena::temporal_spectrum::W1_LAG_FISICO_MS,
                         );
-                        self.arena.registry.set_for_coin(
+                        regc!(
+                            self,
                             coin_id,
                             "spectral_w1_transport",
-                            w1_medido.unwrap_or(0.0),
+                            w1_medido.unwrap_or(0.0)
                         );
                         // (Ola XLIII·A) Observador bayesiano del transporte:
                         // p_transition alta = la masa espectral se está moviendo
@@ -3407,9 +3788,7 @@ impl GodEngineCore {
                         // como 0,0 inventado) y una vez por evento (`observe_at`).
                         if let (Some(obs), Some(w1)) = (self.w1_bocpd.get_mut(coin_id), w1_medido) {
                             let p_t = obs.observe_at(event_time_ms, w1).unwrap_or(0.0);
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "spectral_p_transition", p_t);
+                            regc!(self, coin_id, "spectral_p_transition", p_t);
                         }
                     }
                     // F1-076: Marca de publicación completa del espectro para este evento
@@ -3569,18 +3948,11 @@ impl GodEngineCore {
                         quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
                     );
                     if let Some(a) = self.espectral_ma.acople_banda(coin_id, lo, hi) {
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "multiactivo_acople_banda", a);
+                        regc!(self, coin_id, "multiactivo_acople_banda", a);
                     }
-                    if let Some((otro, tau, ic)) = self.espectral_ma.mejor_acople(coin_id, lo, hi)
-                    {
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "multiactivo_mejor_ic", ic);
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "multiactivo_mejor_tau", tau);
+                    if let Some((otro, tau, ic)) = self.espectral_ma.mejor_acople(coin_id, lo, hi) {
+                        regc!(self, coin_id, "multiactivo_mejor_ic", ic);
+                        regc!(self, coin_id, "multiactivo_mejor_tau", tau);
                         let _ = otro; // el par específico: traza, no política
                     }
                     // #609 (Ola 31): SOMBRA ESPECTRAL del oscilador cuántico —
@@ -3620,19 +3992,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some((k_dom, v_dom)) = voto_sombra.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_osc_dominante_tau",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_dom],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_osc_dominante_v", v_dom);
+                            regc!(self, coin_id, "sombra_osc_dominante_v", v_dom);
                         }
                         if let Some(media) = voto_sombra.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_osc_consenso", media);
+                            regc!(self, coin_id, "sombra_osc_consenso", media);
                         }
                     }
                     // #610 (Ola 32): sombras del SOLITÓN (perfil sech firmado)
@@ -3648,35 +4017,42 @@ impl GodEngineCore {
                     // [Qoder Ola 72 — SEXTA CONVERGENCIA: G2-13 (mismo
                     // hallazgo, cadena global) CONVERGIDO con H2-10: se
                     // adopta el espejo per-coin de GLM, más fiel al vivo.]
-                    let amp_soliton = self
-                        .arena
-                        .registry
-                        .get_for_coin_or(coin_id, "soliton_amplitude", {
-                            // OFI firmado [-1,1]: negativo/0 → el motor lo
-                            // sanea a 1.0 — misma semántica que el vivo.
-                            self.arena
-                                .registry
-                                .get_for_coin_or(coin_id, "order_flow_imbalance", 0.0)
-                        });
+                    let amp_soliton =
+                        self.arena
+                            .registry
+                            .get_for_coin_or(coin_id, "soliton_amplitude", {
+                                // OFI firmado [-1,1]: negativo/0 → el motor lo
+                                // sanea a 1.0 — misma semántica que el vivo.
+                                self.arena.registry.get_for_coin_or(
+                                    coin_id,
+                                    "order_flow_imbalance",
+                                    0.0,
+                                )
+                            });
                     let voto_soliton =
                         signal_engine::soliton_wave::SolitonWaveEngine::voto_espectral(
                             &desplazamientos,
                             amp_soliton,
                         );
-                    if muestreo_sombras {
-                        if let Some((k_sol, v_sol)) = voto_soliton.dominante() {
-                            self.arena.registry.set_for_coin(
-                                coin_id,
-                                "sombra_soliton_tau_max",
-                                quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_sol],
-                            );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_soliton_amplitud_max", v_sol.abs());
-                        }
+                    if muestreo_sombras && let Some((k_sol, v_sol)) = voto_soliton.dominante() {
+                        regc!(
+                            self,
+                            coin_id,
+                            "sombra_soliton_tau_max",
+                            quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_sol],
+                        );
+                        regc!(self, coin_id, "sombra_soliton_amplitud_max", v_sol.abs());
                     }
-                    let sonic_z = self.arena.config.shockwave_sonic_speed_z.load(Ordering::Relaxed);
-                    let mach_th = self.arena.config.shockwave_mach_threshold.load(Ordering::Relaxed);
+                    let sonic_z = self
+                        .arena
+                        .config
+                        .shockwave_sonic_speed_z
+                        .load(Ordering::Relaxed);
+                    let mach_th = self
+                        .arena
+                        .config
+                        .shockwave_mach_threshold
+                        .load(Ordering::Relaxed);
                     let shock_params = signal_engine::SupersonicShockwaveParams {
                         sonic_speed_z: sonic_z,
                         mach_threshold: mach_th,
@@ -3689,19 +4065,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_shock) = voto_shock.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_shock_salto_banda", media_shock);
+                            regc!(self, coin_id, "sombra_shock_salto_banda", media_shock);
                         }
                         if let Some((k_shock, v_shock)) = voto_shock.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_shock_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_shock],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_shock_salto_max", v_shock.abs());
+                            regc!(self, coin_id, "sombra_shock_salto_max", v_shock.abs());
                         }
                     }
                     // #614: SOMBRA de RESONANCIA ESTOCÁSTICA
@@ -3723,19 +4096,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_res) = voto_res.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_res_consenso", media_res);
+                            regc!(self, coin_id, "sombra_res_consenso", media_res);
                         }
                         if let Some((k_res, v_res)) = voto_res.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_res_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_res],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_res_v_max", v_res);
+                            regc!(self, coin_id, "sombra_res_v_max", v_res);
                         }
                     }
 
@@ -3746,19 +4116,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_coax) = voto_coax.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_coax_consenso", media_coax);
+                            regc!(self, coin_id, "sombra_coax_consenso", media_coax);
                         }
                         if let Some((k_coax, v_coax)) = voto_coax.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_coax_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_coax],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_coax_v_max", v_coax);
+                            regc!(self, coin_id, "sombra_coax_v_max", v_coax);
                         }
                     }
 
@@ -3778,19 +4145,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_hk) = voto_hawkes.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_hawkes_consenso", media_hk);
+                            regc!(self, coin_id, "sombra_hawkes_consenso", media_hk);
                         }
                         if let Some((k_hk, v_hk)) = voto_hawkes.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_hawkes_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_hk],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_hawkes_v_max", v_hk);
+                            regc!(self, coin_id, "sombra_hawkes_v_max", v_hk);
                         }
                     }
 
@@ -3822,43 +4186,36 @@ impl GodEngineCore {
                     };
                     if muestreo_sombras {
                         if let Some(media_nash) = voto_nash.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_nash_consenso", media_nash);
+                            regc!(self, coin_id, "sombra_nash_consenso", media_nash);
                         }
                         if let Some((k_nash, v_nash)) = voto_nash.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_nash_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_nash],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_nash_v_max", v_nash);
+                            regc!(self, coin_id, "sombra_nash_v_max", v_nash);
                         }
                     }
 
                     // #619→#649: SOMBRA ESPECTRAL de FLOW IMPULSE
-                    let voto_flow =
-                        signal_engine::flow_impulse::FlowImpulseEngine::voto_espectral(
-                            &desplazamientos,
-                            ratio_hawkes_fresco,
-                        );
+                    let voto_flow = signal_engine::flow_impulse::FlowImpulseEngine::voto_espectral(
+                        &desplazamientos,
+                        ratio_hawkes_fresco,
+                    );
                     if muestreo_sombras {
                         if let Some(media_flow) = voto_flow.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_flow_consenso", media_flow);
+                            regc!(self, coin_id, "sombra_flow_consenso", media_flow);
                         }
                         if let Some((k_flow, v_flow)) = voto_flow.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_flow_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_flow],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_flow_v_max", v_flow);
+                            regc!(self, coin_id, "sombra_flow_v_max", v_flow);
                         }
                     }
 
@@ -3869,19 +4226,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_perc) = voto_perceptron.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_perceptron_consenso", media_perc);
+                            regc!(self, coin_id, "sombra_perceptron_consenso", media_perc);
                         }
                         if let Some((k_perc, v_perc)) = voto_perceptron.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_perceptron_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_perc],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_perceptron_v_max", v_perc);
+                            regc!(self, coin_id, "sombra_perceptron_v_max", v_perc);
                         }
                     }
 
@@ -3901,19 +4255,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_conf) = voto_conformal.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_conformal_consenso", media_conf);
+                            regc!(self, coin_id, "sombra_conformal_consenso", media_conf);
                         }
                         if let Some((k_conf, v_conf)) = voto_conformal.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_conformal_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_conf],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_conformal_v_max", v_conf);
+                            regc!(self, coin_id, "sombra_conformal_v_max", v_conf);
                         }
                     }
 
@@ -3995,19 +4346,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_conf_fl) = voto_confluence.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_confluence_consenso", media_conf_fl);
+                            regc!(self, coin_id, "sombra_confluence_consenso", media_conf_fl);
                         }
                         if let Some((k_conf_fl, v_conf_fl)) = voto_confluence.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_confluence_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_conf_fl],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_confluence_v_max", v_conf_fl);
+                            regc!(self, coin_id, "sombra_confluence_v_max", v_conf_fl);
                         }
                     }
 
@@ -4046,19 +4394,16 @@ impl GodEngineCore {
                     };
                     if muestreo_sombras {
                         if let Some(media_tr) = voto_tr.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_trend_consenso", media_tr);
+                            regc!(self, coin_id, "sombra_trend_consenso", media_tr);
                         }
                         if let Some((k_tr, v_tr)) = voto_tr.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_trend_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_tr],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_trend_v_max", v_tr);
+                            regc!(self, coin_id, "sombra_trend_v_max", v_tr);
                         }
                     }
 
@@ -4066,23 +4411,23 @@ impl GodEngineCore {
                     let q_tsallis = self.arena.config.tsallis_q.load(Ordering::Relaxed);
                     let alpha_renyi = self.arena.config.renyi_alpha.load(Ordering::Relaxed);
                     let voto_entropy =
-                        signal_engine::renyi_tsallis_entropy::RenyiTsallisEntropyEngine::new(q_tsallis, alpha_renyi)
-                            .voto_espectral(&desplazamientos);
+                        signal_engine::renyi_tsallis_entropy::RenyiTsallisEntropyEngine::new(
+                            q_tsallis,
+                            alpha_renyi,
+                        )
+                        .voto_espectral(&desplazamientos);
                     if muestreo_sombras {
                         if let Some(media_ent) = voto_entropy.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_entropia_consenso", media_ent);
+                            regc!(self, coin_id, "sombra_entropia_consenso", media_ent);
                         }
                         if let Some((k_ent, v_ent)) = voto_entropy.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_entropia_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_ent],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_entropia_v_max", v_ent);
+                            regc!(self, coin_id, "sombra_entropia_v_max", v_ent);
                         }
                     }
 
@@ -4101,24 +4446,19 @@ impl GodEngineCore {
                             &desplazamientos,
                             &fey_params,
                         );
-                    self.arena
-                        .registry
-                        .set_for_coin(coin_id, "feynman_coherence", fey_coherence);
+                    regc!(self, coin_id, "feynman_coherence", fey_coherence);
                     if muestreo_sombras {
                         if let Some(media_fey) = voto_feynman.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_feynman_consenso", media_fey);
+                            regc!(self, coin_id, "sombra_feynman_consenso", media_fey);
                         }
                         if let Some((k_fey, v_fey)) = voto_feynman.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_feynman_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_fey],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_feynman_v_max", v_fey);
+                            regc!(self, coin_id, "sombra_feynman_v_max", v_fey);
                         }
                     }
 
@@ -4140,19 +4480,16 @@ impl GodEngineCore {
                         );
                     if muestreo_sombras {
                         if let Some(media_nav) = voto_navier.media_banda(0, 31) {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_navier_consenso", media_nav);
+                            regc!(self, coin_id, "sombra_navier_consenso", media_nav);
                         }
                         if let Some((k_nav, v_nav)) = voto_navier.dominante() {
-                            self.arena.registry.set_for_coin(
+                            regc!(
+                                self,
                                 coin_id,
                                 "sombra_navier_tau_max",
                                 quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_nav],
                             );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "sombra_navier_v_max", v_nav);
+                            regc!(self, coin_id, "sombra_navier_v_max", v_nav);
                         }
                     }
 
@@ -4208,9 +4545,7 @@ impl GodEngineCore {
                             quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
                         );
                     let excluidas = excluidas_inf + excluidas_sup;
-                    self.arena
-                        .registry
-                        .set_for_coin(coin_id, "qo_648_esc_excluidas", excluidas as f64);
+                    regc!(self, coin_id, "qo_648_esc_excluidas", excluidas as f64);
                     let consenso_espectral =
                         signal_engine::voto_espectral::VotoEspectral::consenso_por_escala(
                             &votos_espectrales,
@@ -4218,26 +4553,17 @@ impl GodEngineCore {
                         );
                     if coin_id < self.skill_motores.len() {
                         let (maduros, pmax) = self.skill_motores[coin_id].diagnostico_banda();
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "qo_626_maduros", maduros as f64);
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "qo_626_peso_max", pmax);
+                        regc!(self, coin_id, "qo_626_maduros", maduros as f64);
+                        regc!(self, coin_id, "qo_626_peso_max", pmax);
                     }
                     if let Some((k_dom, v_dom)) = consenso_espectral.dominante() {
                         let tau_dom_ms =
                             quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k_dom];
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "consenso_espectral_tau", tau_dom_ms);
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "consenso_espectral_dominante", v_dom);
+                        regc!(self, coin_id, "consenso_espectral_tau", tau_dom_ms);
+                        regc!(self, coin_id, "consenso_espectral_dominante", v_dom);
                         // #648/H3 — sello de frescura: la expiración del
                         // camino general cuenta desde ESTA composición.
-                        if coin_id < self.consenso_ts.len()
-                            && coin_id < self.consenso_tau_ms.len()
+                        if coin_id < self.consenso_ts.len() && coin_id < self.consenso_tau_ms.len()
                         {
                             self.consenso_ts[coin_id] = event_time_ms;
                             self.consenso_tau_ms[coin_id] = tau_dom_ms;
@@ -4247,9 +4573,7 @@ impl GodEngineCore {
                         // valor del registro es SIEMPRE el del tick en curso.
                         // Sin esto, el orquestador leería el dominante del
                         // último tick con convicción (staleness).
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "consenso_espectral_dominante", 0.0);
+                        regc!(self, coin_id, "consenso_espectral_dominante", 0.0);
                         if coin_id < self.consenso_ts.len() {
                             self.consenso_ts[coin_id] = event_time_ms;
                         }
@@ -4259,9 +4583,7 @@ impl GodEngineCore {
                         .media_banda_activa(0, 31)
                         .or_else(|| consenso_espectral.media_banda(0, 31));
                     if let Some(media) = media_opt {
-                        self.arena
-                            .registry
-                            .set_for_coin(coin_id, "consenso_espectral_media", media);
+                        regc!(self, coin_id, "consenso_espectral_media", media);
                     }
                 }
                 self.arena.update_market_data(
@@ -4362,20 +4684,44 @@ impl GodEngineCore {
                     );
 
                     // Publicación de la distribución espectral continua
-                    self.arena.regime_p_range.store(spectral_regime.p_range, Ordering::Relaxed);
-                    self.arena.regime_p_bull.store(spectral_regime.p_bull, Ordering::Relaxed);
-                    self.arena.regime_p_crash.store(spectral_regime.p_crash, Ordering::Relaxed);
-                    self.arena.regime_p_chaos.store(spectral_regime.p_chaos, Ordering::Relaxed);
-                    self.arena.registry.set("market_regime_p_range", spectral_regime.p_range);
-                    self.arena.registry.set("market_regime_p_bull", spectral_regime.p_bull);
-                    self.arena.registry.set("market_regime_p_crash", spectral_regime.p_crash);
-                    self.arena.registry.set("market_regime_p_chaos", spectral_regime.p_chaos);
+                    self.arena
+                        .regime_p_range
+                        .store(spectral_regime.p_range, Ordering::Relaxed);
+                    self.arena
+                        .regime_p_bull
+                        .store(spectral_regime.p_bull, Ordering::Relaxed);
+                    self.arena
+                        .regime_p_crash
+                        .store(spectral_regime.p_crash, Ordering::Relaxed);
+                    self.arena
+                        .regime_p_chaos
+                        .store(spectral_regime.p_chaos, Ordering::Relaxed);
+                    regg!(self, "market_regime_p_range", spectral_regime.p_range);
+                    regg!(self, "market_regime_p_bull", spectral_regime.p_bull);
+                    regg!(self, "market_regime_p_crash", spectral_regime.p_crash);
+                    regg!(self, "market_regime_p_chaos", spectral_regime.p_chaos);
 
                     // Publicación de métricas de teoría de información espectral continua
-                    self.arena.registry.set("market_regime_shannon_entropy", spectral_regime.shannon_entropy());
-                    self.arena.registry.set("market_regime_renyi_entropy", spectral_regime.renyi_entropy(2.0));
-                    self.arena.registry.set("market_regime_directional_bias", spectral_regime.directional_bias());
-                    self.arena.registry.set("market_regime_turbulence_index", spectral_regime.turbulence_index());
+                    regg!(
+                        self,
+                        "market_regime_shannon_entropy",
+                        spectral_regime.shannon_entropy()
+                    );
+                    regg!(
+                        self,
+                        "market_regime_renyi_entropy",
+                        spectral_regime.renyi_entropy(2.0)
+                    );
+                    regg!(
+                        self,
+                        "market_regime_directional_bias",
+                        spectral_regime.directional_bias()
+                    );
+                    regg!(
+                        self,
+                        "market_regime_turbulence_index",
+                        spectral_regime.turbulence_index()
+                    );
 
                     // Estimador MAP (Maximum A Posteriori) discreto para compatibilidad regresiva
                     let new_regime: u8 = spectral_regime.map_discrete().into();
@@ -4676,73 +5022,90 @@ impl GodEngineCore {
             // F1-076: Si process_event ya actualizó el espectro y publicó el campo para este
             // evento, evitamos la re-ejecución idéntica redundante (~1,900 exp() y escrituras atómicas).
             // Para callers directos (backtests o tests unitarios), la bandera es false y corre normalmente.
-            if !self.spectral_published_in_current_event {
-                if let Some(spec) = self.temporal_spectrum.get_mut(coin_id) {
-                    let mid = (bid + ask) * 0.5;
-                    spec.update(mid, event_time_ms);
-                    evidence_publication::publicar_coherencia(
-                        &self.arena.registry,
-                        &self.espectral_ma,
-                        coin_id,
-                        spec.tau_operativa_unificada(),
-                    );
-                    if coin_id < self.arena.coins.len() {
-                        let field = spec.spectral_field(true);
-                        // F1-077: Publicación canónica de coherencia espectral D-742 ("una sola verdad").
-                        // Erradica discrepancia entre decisión de entrada (D-742, 1/vol) y riesgo/marea de arena (legacy).
-                        let coh_d742 = spec.spectral_coherence(true);
-                        self.arena.coins[coin_id].spectral_coherence.store(coh_d742, Ordering::Relaxed);
-                        self.arena.coins[coin_id].spectral_entropy.store(field.spectral_entropy, Ordering::Relaxed);
-                        self.arena.coins[coin_id].spectral_resonant_tau.store(field.resonant_tau_ms, Ordering::Relaxed);
-                        let (regimen_prev_ln, regimen_elapsed, actualizar_regimen) = {
-                            let ancla = &self.regime_drift_prev[coin_id];
-                            let cur_ln = if field.resonant_tau_ms.is_finite()
-                                && field.resonant_tau_ms > 0.0
-                            {
+            if !self.spectral_published_in_current_event
+                && let Some(spec) = self.temporal_spectrum.get_mut(coin_id)
+            {
+                let mid = (bid + ask) * 0.5;
+                spec.update(mid, event_time_ms);
+                evidence_publication::publicar_coherencia(
+                    &self.arena.registry,
+                    &self.espectral_ma,
+                    coin_id,
+                    spec.tau_operativa_unificada(),
+                );
+                if coin_id < self.arena.coins.len() {
+                    let field = spec.spectral_field(true);
+                    // F1-077: Publicación canónica de coherencia espectral D-742 ("una sola verdad").
+                    // Erradica discrepancia entre decisión de entrada (D-742, 1/vol) y riesgo/marea de arena (legacy).
+                    let coh_d742 = spec.spectral_coherence(true);
+                    self.arena.coins[coin_id]
+                        .spectral_coherence
+                        .store(coh_d742, Ordering::Relaxed);
+                    self.arena.coins[coin_id]
+                        .spectral_entropy
+                        .store(field.spectral_entropy, Ordering::Relaxed);
+                    self.arena.coins[coin_id]
+                        .spectral_resonant_tau
+                        .store(field.resonant_tau_ms, Ordering::Relaxed);
+                    let (regimen_prev_ln, regimen_elapsed, actualizar_regimen) = {
+                        let ancla = &self.regime_drift_prev[coin_id];
+                        let cur_ln =
+                            if field.resonant_tau_ms.is_finite() && field.resonant_tau_ms > 0.0 {
                                 field.resonant_tau_ms.ln()
                             } else {
                                 0.0
                             };
-                            let (prev, elapsed, actualizar) = referencia_de_regimen(
-                                ancla.0.load(Ordering::Relaxed),
-                                ancla.1.load(Ordering::Relaxed),
-                                event_time_ms,
-                            );
-                            if actualizar && cur_ln > 0.0 {
-                                ancla.0.store(cur_ln.to_bits(), Ordering::Relaxed);
-                                ancla.1.store(event_time_ms, Ordering::Relaxed);
-                            }
-                            (prev, elapsed, actualizar)
-                        };
-                        let regime_field = quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_params(
+                        let (prev, elapsed, actualizar) = referencia_de_regimen(
+                            ancla.0.load(Ordering::Relaxed),
+                            ancla.1.load(Ordering::Relaxed),
+                            event_time_ms,
+                        );
+                        if actualizar && cur_ln > 0.0 {
+                            ancla.0.store(cur_ln.to_bits(), Ordering::Relaxed);
+                            ancla.1.store(event_time_ms, Ordering::Relaxed);
+                        }
+                        (prev, elapsed, actualizar)
+                    };
+                    let regime_field = quantum_arena::spectral_regime::SpectralRegimeField::from_spectrum_with_params(
                             spec,
                             regimen_prev_ln,
                             regimen_elapsed,
                             &self.regime_params,
                         );
-                        self.arena.coins[coin_id].spectral_crash_flux.store(regime_field.crash_flux, Ordering::Relaxed);
-                        let intermittency = spec
-                            .structure_functions()
-                            .map(|sf| sf.intermittency)
-                            .unwrap_or(0.0);
-                        self.arena.coins[coin_id].spectral_intermittency.store(intermittency, Ordering::Relaxed);
-                        let fisher = spec.fisher_scale_information().unwrap_or(-1.0);
-                        self.arena.coins[coin_id].spectral_fisher.store(fisher, Ordering::Relaxed);
-                        if actualizar_regimen || self.arena.registry.get_value_fast("bocpd_actuator_enabled").unwrap_or(0.0) > 0.0 {
-                            let w1_medido = spec.spectral_transport_w1_fisico(
-                                quantum_arena::temporal_spectrum::W1_LAG_FISICO_MS,
-                            );
-                            self.arena.registry.set_for_coin(
-                                coin_id,
-                                "spectral_w1_transport",
-                                w1_medido.unwrap_or(0.0),
-                            );
-                            if let (Some(obs), Some(w1)) = (self.w1_bocpd.get_mut(coin_id), w1_medido) {
-                                let p_t = obs.observe_at(event_time_ms, w1).unwrap_or(0.0);
-                                self.arena
-                                    .registry
-                                    .set_for_coin(coin_id, "spectral_p_transition", p_t);
-                            }
+                    self.arena.coins[coin_id]
+                        .spectral_crash_flux
+                        .store(regime_field.crash_flux, Ordering::Relaxed);
+                    let intermittency = spec
+                        .structure_functions()
+                        .map(|sf| sf.intermittency)
+                        .unwrap_or(0.0);
+                    self.arena.coins[coin_id]
+                        .spectral_intermittency
+                        .store(intermittency, Ordering::Relaxed);
+                    let fisher = spec.fisher_scale_information().unwrap_or(-1.0);
+                    self.arena.coins[coin_id]
+                        .spectral_fisher
+                        .store(fisher, Ordering::Relaxed);
+                    if actualizar_regimen
+                        || self
+                            .arena
+                            .registry
+                            .get_value_fast("bocpd_actuator_enabled")
+                            .unwrap_or(0.0)
+                            > 0.0
+                    {
+                        let w1_medido = spec.spectral_transport_w1_fisico(
+                            quantum_arena::temporal_spectrum::W1_LAG_FISICO_MS,
+                        );
+                        regc!(
+                            self,
+                            coin_id,
+                            "spectral_w1_transport",
+                            w1_medido.unwrap_or(0.0)
+                        );
+                        if let (Some(obs), Some(w1)) = (self.w1_bocpd.get_mut(coin_id), w1_medido) {
+                            let p_t = obs.observe_at(event_time_ms, w1).unwrap_or(0.0);
+                            regc!(self, coin_id, "spectral_p_transition", p_t);
                         }
                     }
                 }
@@ -4856,6 +5219,10 @@ impl GodEngineCore {
             // LF-1 (Línea F) & F1-042 (Ola Ω199): UNA identidad cero-copia para todo el tick.
             // Erradicación de la asignación String en heap en CADA evento (P5 camino caliente).
             // Uso de buffer en stack [u8; 32] y with_symbol: cero malloc/free en el loop crítico.
+            // CL-89 / REG1 r2 (guarda 3): generacion de symbol_registry
+            // leida con Acquire ANTES de tomar el simbolo del slot; si el
+            // universo se republica, los handles "{sym}_{key}" cacheados caducan.
+            let sym_gen = quantum_arena::symbol_registry::generacion();
             let mut sym_buf = [0u8; 32];
             let sym_len = quantum_arena::symbol_registry::with_symbol(coin_id, |s| {
                 let bytes = s.as_bytes();
@@ -4956,12 +5323,8 @@ impl GodEngineCore {
             {
                 let fe_obs = &mut self.feature_engines[coin_id];
                 if let Some(e) = fe_obs.multifractal.espectro_cacheada() {
-                    self.arena
-                        .registry
-                        .set_for_coin(coin_id, "multifractal_d0", e.d0);
-                    self.arena
-                        .registry
-                        .set_for_coin(coin_id, "multifractal_ancho_falpha", e.ancho);
+                    regc!(self, coin_id, "multifractal_d0", e.d0);
+                    regc!(self, coin_id, "multifractal_ancho_falpha", e.ancho);
                     // #654 (Ola 54) — DISTRIBUCIÓN DE D₀ MEDIDA: EWMA de
                     // d0 y d0² (media ± sd con olvido 1/64, la misma
                     // memoria de la maquinaria #594/#626). Es el
@@ -5000,18 +5363,10 @@ impl GodEngineCore {
                         let var = (sq - media * media).max(0.0);
                         let sd = var.sqrt();
                         if media.is_finite() && sd.is_finite() {
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "multifractal_d0_media", media);
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "multifractal_d0_sq", sq);
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "multifractal_d0_sd", sd);
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "multifractal_d0_gen", gen_cache as f64);
+                            regc!(self, coin_id, "multifractal_d0_media", media);
+                            regc!(self, coin_id, "multifractal_d0_sq", sq);
+                            regc!(self, coin_id, "multifractal_d0_sd", sd);
+                            regc!(self, coin_id, "multifractal_d0_gen", gen_cache as f64);
                         }
                     }
                 }
@@ -5697,15 +6052,9 @@ impl GodEngineCore {
                             self.d147_ev_neto_neg += net_trade_pnl;
                             self.d147_ev_cierres_neg += 1;
                         }
-                        self.arena
-                            .registry
-                            .set("d147_ev_neto_pos", self.d147_ev_neto_pos);
-                        self.arena
-                            .registry
-                            .set("d147_ev_neto_neg", self.d147_ev_neto_neg);
-                        self.arena
-                            .registry
-                            .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
+                        regg!(self, "d147_ev_neto_pos", self.d147_ev_neto_pos);
+                        regg!(self, "d147_ev_neto_neg", self.d147_ev_neto_neg);
+                        regg!(self, "d147_ev_neto_sin", self.d147_ev_neto_sin);
                         // D149 (EN SOMBRA): el neto del cierre queda en la
                         // ranura para el diario por operación, atado a la
                         // generación que cerró.
@@ -5856,27 +6205,27 @@ impl GodEngineCore {
                                 det.observar(r_neta, r_max);
                             }
                             alarma_lg22 = det.alarma(arl);
-                            self.arena.registry.set_for_coin(
-                                coin_id,
-                                "lg22_estadistico",
-                                det.estadistico(),
-                            );
-                            self.arena
-                                .registry
-                                .set_for_coin(coin_id, "lg22_cierres", det.cierres_totales as f64);
+                            regc!(self, coin_id, "lg22_estadistico", det.estadistico());
+                            regc!(self, coin_id, "lg22_cierres", det.cierres_totales as f64);
                             if alarma_lg22 {
                                 det.reiniciar();
                             }
                         }
-                        self.arena.registry.set_for_coin(
+                        regc!(
+                            self,
                             coin_id,
                             "lg22_alarma",
-                            if alarma_lg22 { 1.0 } else { 0.0 },
+                            if alarma_lg22 { 1.0 } else { 0.0 }
                         );
                         alarma_lg22
                     };
 
-                    coin.apply_spectral_epigenetic_feedback_with_time(pnl_epigenetico, position_age_ms, tau_trade_ms, event_time_ms);
+                    coin.apply_spectral_epigenetic_feedback_with_time(
+                        pnl_epigenetico,
+                        position_age_ms,
+                        tau_trade_ms,
+                        event_time_ms,
+                    );
                     if lg22_sembrar {
                         // Sembrar el bias: la pausa de régimen reutiliza el
                         // mecanismo OU que LH-04/streak-118 ya consumen —
@@ -6215,7 +6564,7 @@ impl GodEngineCore {
                         ("sombra_wb5_s", sombra_wb5.s),
                         ("sombra_wb5_n", n_wb5),
                     ] {
-                        self.arena.registry.set_for_coin(coin_id, clave, valor);
+                        regc!(self, coin_id, clave, valor);
                     }
                     if self.trazas_diagnosticas {
                         telemetry_server::telemetry_log!(
@@ -6259,15 +6608,9 @@ impl GodEngineCore {
                         self.d147_ev_neto_neg += net_trade_pnl;
                         self.d147_ev_cierres_neg += 1;
                     }
-                    self.arena
-                        .registry
-                        .set("d147_ev_neto_pos", self.d147_ev_neto_pos);
-                    self.arena
-                        .registry
-                        .set("d147_ev_neto_neg", self.d147_ev_neto_neg);
-                    self.arena
-                        .registry
-                        .set("d147_ev_neto_sin", self.d147_ev_neto_sin);
+                    regg!(self, "d147_ev_neto_pos", self.d147_ev_neto_pos);
+                    regg!(self, "d147_ev_neto_neg", self.d147_ev_neto_neg);
+                    regg!(self, "d147_ev_neto_sin", self.d147_ev_neto_sin);
                     // D149 (EN SOMBRA): el neto del cierre queda en la ranura
                     // para el diario por operación, atado a la generación
                     // que cerró.
@@ -6375,7 +6718,7 @@ impl GodEngineCore {
                         ganancia_pos,
                         perdida_pos,
                     );
-                    self.arena.registry.set("ville_estrategia_e", e_estrategia);
+                    regg!(self, "ville_estrategia_e", e_estrategia);
                     // CL-130 (R1 de la revisión del PR #62): la caída del freno
                     // duro se cuenta en stops DE ESTA POSICIÓN, PnL neto /
                     // (cantidad × |entrada − SL propio|). Antes se medía en USD
@@ -6395,14 +6738,14 @@ impl GodEngineCore {
                         &self.arena,
                         resultado_en_stops,
                     );
-                    self.arena.registry.set("freno_duro_caida_en_stops", caida_en_stops);
+                    regg!(self, "freno_duro_caida_en_stops", caida_en_stops);
                     signal_engine::perceptron_gate::PerceptronGateEngine::update_weight(
                         &mut cur_hebbian,
                         resultado_r,
                         atr_pct,
                     );
                     self.arena.registry.set(&hebb_key, cur_hebbian);
-                    self.arena.registry.set_for_coin(coin_id, "hebbian_weight", cur_hebbian);
+                    regc!(self, coin_id, "hebbian_weight", cur_hebbian);
                     // F1-098: Se elimina la sobreescritura de la clave global "perceptron_hebbian_weight",
                     // preservando el aislamiento estricto de aprendizaje causal por moneda sin contaminación cruzada.
 
@@ -6626,13 +6969,6 @@ impl GodEngineCore {
                 Some(hk) => hk.intensity_ratio(hawkes_ev_s),
                 None => 1.0,
             };
-            let set_reg = |key: &str, val: f64| {
-                self.arena.registry.set(key, val);
-                self.arena.registry.set_for_coin(coin_id, key, val);
-                if !sym.is_empty() {
-                    self.arena.registry.set_scoped(&sym, key, val);
-                }
-            };
             let dir_v = self.feature_engines[coin_id].dir_velocity;
             let a_t = self.feature_engines[coin_id].a_t;
             let spread_pct = if mid_price > 0.0 {
@@ -6644,15 +6980,22 @@ impl GodEngineCore {
             // CL-71: era `micro_v·mid` con micro_v = clamp(v_t/mid, …) = v_t/mid
             // (el clamp no hacía nada): es el ATR en precio.
             let speed_of_sound = spread_val.max(v_t.abs());
-            set_reg("mid_price", mid_price);
-            set_reg("spread_speed_of_sound", speed_of_sound);
+            reg3!(self, coin_id, sym, sym_gen, "mid_price", mid_price);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "spread_speed_of_sound",
+                speed_of_sound
+            );
             // CL-73 (F3.6-01, FMT-001): `dir_v` lleva el signo del paso del
             // mid. Lectores vivos: solitón y choque (voto escalar), Navier
             // (AGY) y el bosque del demonio (`forest6`, se entrena en memoria
             // con la misma clave, así que no pierde paridad).
-            set_reg("price_velocity", dir_v);
-            set_reg("order_flow_velocity", dir_v);
-            set_reg("price_acceleration", a_t);
+            reg3!(self, coin_id, sym, sym_gen, "price_velocity", dir_v);
+            reg3!(self, coin_id, sym, sym_gen, "order_flow_velocity", dir_v);
+            reg3!(self, coin_id, sym, sym_gen, "price_acceleration", a_t);
             // CL-66 (LC-F3-02): ya no se publican `atr_1s`, `atr_5s` ni `atr_1m`.
             // Eran el mismo `v_t` con multiplicadores fijos (×1, ×1, ×√60 sobre
             // un ATR que ya es de 1 min) y suelos absolutos en USD: ninguna medía
@@ -6660,24 +7003,56 @@ impl GodEngineCore {
             // precio normal y un voto fabricado por los suelos en monedas de
             // menos de ~0,22 USD. El coaxial se abstiene sin ellas hasta que haya
             // un ATR por escala medido (C-F7).
-            set_reg("order_flow_direction", flow_dir);
-            set_reg("order_book_imbalance", obi_val);
-            set_reg("orderbook_imbalance", obi_val);
-            set_reg("order_flow_imbalance", ofi_value);
-            set_reg(
-                "weak_alpha_signal",
-                (ofi_value * 0.5 + obi_val * 0.5).clamp(-1.0, 1.0),
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "order_flow_direction",
+                flow_dir
             );
-            set_reg("tsallis_q_entropy", tsallis_ent);
-            set_reg("hurst_exponent", hurst_val);
+            reg3!(self, coin_id, sym, sym_gen, "order_book_imbalance", obi_val);
+            reg3!(self, coin_id, sym, sym_gen, "orderbook_imbalance", obi_val);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "order_flow_imbalance",
+                ofi_value
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "weak_alpha_signal",
+                (ofi_value * 0.5 + obi_val * 0.5).clamp(-1.0, 1.0)
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "tsallis_q_entropy",
+                tsallis_ent
+            );
+            reg3!(self, coin_id, sym, sym_gen, "hurst_exponent", hurst_val);
             let hurst_se = self.feature_engines[coin_id].hurst.std_error();
-            set_reg("hurst_std_error", hurst_se);
-            set_reg("atr_pct", atr_pct);
-            set_reg("cvpin", vpin_val);
+            reg3!(self, coin_id, sym, sym_gen, "hurst_std_error", hurst_se);
+            reg3!(self, coin_id, sym, sym_gen, "atr_pct", atr_pct);
+            reg3!(self, coin_id, sym, sym_gen, "cvpin", vpin_val);
             // CERT-M2-C02: λ/μ VERDADERO del proceso excitado por trades
             // (antes: proxy 1+|a_t|/ATR — aceleración, no intensidad).
             // Clamp [0.1, 10] sólo acota telemetría: ≈1 calma, >3 cascada.
-            set_reg("hawkes_intensity", hawkes_ratio_real.clamp(0.1, 10.0));
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "hawkes_intensity",
+                hawkes_ratio_real.clamp(0.1, 10.0)
+            );
             // #535 (3ª iteración): el GEN de excitación al registro. El
             // renombre U-ERR-1 eliminó `should_trigger_micro_scalp` (0
             // llamadores) y con él el único lector de
@@ -6686,7 +7061,11 @@ impl GodEngineCore {
             // 1.2 (por DEBAJO del estado estacionario ≈1.6: gate abierto
             // en cualquier símbolo activo). Sin este canal no hay
             // gradiente evolutivo sobre la exigencia de ráfaga.
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "hawkes_excitation_gene",
                 self.arena
                     .config
@@ -6703,7 +7082,11 @@ impl GodEngineCore {
             // sin fabricar un z gaussiano que la distribución real no
             // garantiza. Sin estos canales el gen era peso muerto que la
             // evolución arrastraba sin gradiente.
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "obi_zscore_gene",
                 self.arena
                     .config
@@ -6711,9 +7094,13 @@ impl GodEngineCore {
                     .load(Ordering::Relaxed)
                     .clamp(0.1, 3.0),
             );
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "obi_p80_medido",
-                self.cuantiles[coin_id].dynamic_obi_threshold(),
+                self.cuantiles[coin_id].dynamic_obi_threshold()
             );
 
             // OLA Ω133 & F1-041 (Ola Ω203): Detector de Absorción Institucional y Liquidez Oculta (Kyle-Hasbrouck)
@@ -6729,14 +7116,33 @@ impl GodEngineCore {
                     dir_v,
                     v_t.abs().max(1e-6),
                 );
-                set_reg("hidden_liquidity_pressure", abs_state.net_iceberg_pressure);
-                set_reg(
-                    "is_iceberg_active",
-                    if abs_state.is_iceberg_active { 1.0 } else { 0.0 },
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "hidden_liquidity_pressure",
+                    abs_state.net_iceberg_pressure
                 );
-                set_reg(
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "is_iceberg_active",
+                    if abs_state.is_iceberg_active {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
                     "hidden_liquidity_conformal_scale",
-                    abs_state.conformal_band_scale,
+                    abs_state.conformal_band_scale
                 );
             }
 
@@ -6748,7 +7154,14 @@ impl GodEngineCore {
                 0.0
             };
             let h_decomp = self.helmholtz_engines[coin_id].update(price_delta_bps, ofi_value);
-            set_reg("helmholtz_conviction", h_decomp.conviction_factor);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "helmholtz_conviction",
+                h_decomp.conviction_factor
+            );
 
             // #591 — PROYECCIÓN ESPECTRAL TEMPORAL al motor de señales. El
             // espectro (32 escalas) vivía confinado al núcleo: los motores
@@ -6765,13 +7178,31 @@ impl GodEngineCore {
             if let Some((senal, concentracion, masa)) =
                 Self::proyectar_espectro_temporal(&self.temporal_spectrum[coin_id])
             {
-                set_reg("espectral_senal_proyectada", senal);
-                set_reg("espectral_concentracion", concentracion);
-                set_reg("espectral_masa_resuelta", masa);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "espectral_senal_proyectada",
+                    senal
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "espectral_concentracion",
+                    concentracion
+                );
+                reg3!(self, coin_id, sym, sym_gen, "espectral_masa_resuelta", masa);
             }
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "microstructure_noise_variance",
-                (atr_pct * 0.1).max(0.00001),
+                (atr_pct * 0.1).max(0.00001)
             );
 
             // MOD2/7-005 (INFORME DECIMOCUARTO): key-mismatch — el cierre
@@ -6863,8 +7294,15 @@ impl GodEngineCore {
                         )
                     })
                     .unwrap_or((0.0, 0.0));
-                set_reg("vol_forecast_pct", vol_forecast);
-                set_reg("vol_forecast_base", vol_base);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "vol_forecast_pct",
+                    vol_forecast
+                );
+                reg3!(self, coin_id, sym, sym_gen, "vol_forecast_base", vol_base);
                 // F1-112: Se retira el cálculo y publicación de oi_delta_forecast_pct en el camino
                 // caliente. Búsqueda infructuosa por evento ({SYM}_OI) sin ningún consumidor en Rust.
             }
@@ -7012,14 +7450,14 @@ impl GodEngineCore {
             );
             self.last_ml_prob = ml_prob as f32;
             coin.ml_prob.store(ml_prob, Ordering::Relaxed);
-            set_reg("ml_prob", ml_prob);
-            set_reg("ml_prob_motor", ml_prob);
+            reg3!(self, coin_id, sym, sym_gen, "ml_prob", ml_prob);
+            reg3!(self, coin_id, sym, sym_gen, "ml_prob_motor", ml_prob);
             // CL-21 (FMT-159): los votantes del consenso que miden el lift
             // sobre la base del modelo (FlowExcitationConfluence, CERT-M2-C03)
             // leen `ml_model_base` del registro, y nadie la publicaba: caían a
             // 0,5 frente a bosques con base 0,18–0,23, y la pata corta quedaba
             // abierta casi siempre (sesgo corto estructural en el consenso).
-            set_reg("ml_model_base", ml_model_base);
+            reg3!(self, coin_id, sym, sym_gen, "ml_model_base", ml_model_base);
 
             // CF-01/02/04: genoma, decisión y telemetría usan la MISMA instancia.
             // Publicar antes del interlock mantiene el diagnóstico actualizado
@@ -7059,18 +7497,95 @@ impl GodEngineCore {
             let accept_short = gauge_dual.short.accepts;
             let j_align_short = gauge_dual.short.j_align;
 
-            set_reg("conformal_p_value", conformal_p);
-            set_reg("conformal_p_value_short", conformal_p_short);
-            set_reg("conformal_alpha", conf_alpha);
-            set_reg("conformal_alpha_eff", calibrator.effective_alpha());
-            set_reg("conformal_alpha_gauge", a_gauge_long);
-            set_reg("conformal_gamma_aci", calibrator.last_gamma());
-            set_reg("conformal_ym_alignment_long", j_align_long);
-            set_reg("conformal_ym_alignment_short", j_align_short);
-            set_reg("conformal_gauge_veto_long", if j_align_long < -0.70 { 1.0 } else { 0.0 });
-            set_reg("conformal_gauge_veto_short", if j_align_short < -0.70 { 1.0 } else { 0.0 });
-            set_reg("conformal_accept_long", if accept_long { 1.0 } else { 0.0 });
-            set_reg("conformal_accept_short", if accept_short { 1.0 } else { 0.0 });
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_p_value",
+                conformal_p
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_p_value_short",
+                conformal_p_short
+            );
+            reg3!(self, coin_id, sym, sym_gen, "conformal_alpha", conf_alpha);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_alpha_eff",
+                calibrator.effective_alpha()
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_alpha_gauge",
+                a_gauge_long
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_gamma_aci",
+                calibrator.last_gamma()
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_ym_alignment_long",
+                j_align_long
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_ym_alignment_short",
+                j_align_short
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_gauge_veto_long",
+                if j_align_long < -0.70 { 1.0 } else { 0.0 }
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_gauge_veto_short",
+                if j_align_short < -0.70 { 1.0 } else { 0.0 }
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_accept_long",
+                if accept_long { 1.0 } else { 0.0 }
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "conformal_accept_short",
+                if accept_short { 1.0 } else { 0.0 }
+            );
 
             // B3.37-diag — latido del camino ML completo para los símbolos
             // con modelo: forest→ensamble→store. Si este línea imprime
@@ -7116,7 +7631,7 @@ impl GodEngineCore {
                 .get(coin_id)
                 .map(|s| s.dominant_tau_ms)
                 .unwrap_or(30_000.0);
-            set_reg("dominant_tau_ms", tau_dom);
+            reg3!(self, coin_id, sym, sym_gen, "dominant_tau_ms", tau_dom);
             // D-756 — LOS UMBRALES SALEN DE LA DISTRIBUCIÓN MEDIDA, NO DE UN
             // RECORTE A MANO.
             //
@@ -7220,16 +7735,19 @@ impl GodEngineCore {
             let is_confirmed_downtrend = bear_signal && !bull_signal;
             let is_confirmed_uptrend = bull_signal && !bear_signal;
 
-
-            set_reg("ema_trend", micro_trend);
-            set_reg("ema_trend_swing", macro_trend);
+            reg3!(self, coin_id, sym, sym_gen, "ema_trend", micro_trend);
+            reg3!(self, coin_id, sym, sym_gen, "ema_trend_swing", macro_trend);
             // R5-A1: z CANÓNICA del macro-trend (spread EMA9/21 tipificado
             // con la volatilidad medida — el mismo ema_spread_z del piso
             // D-756). El consumidor vivo del conformal la prefiere: con el
             // trend CRUDO (fracción O(1e-3)) su acuerdo tanh(−z·trend/2)
             // era ≈0.005 — el fallback escalar estaba MUDO. Escritor y
             // lector entran en el MISMO commit (regla #613).
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "ema_trend_swing_z",
                 crate::diffusion::ema_spread_z(
                     macro_trend,
@@ -7238,7 +7756,7 @@ impl GodEngineCore {
                     crate::diffusion::EMA_SLOW_BARS,
                 ),
             );
-            set_reg("higher_trend", higher_trend);
+            reg3!(self, coin_id, sym, sym_gen, "higher_trend", higher_trend);
             // D-756: el signo de la tendencia superior se decidía con un
             // literal de 10 pb. Diez puntos básicos son un desplazamiento
             // enorme en un símbolo tranquilo y ruido puro en uno volátil. Se
@@ -7308,12 +7826,18 @@ impl GodEngineCore {
             #[allow(unused_assignments)]
             let mut is_adverse_momentum_long = false;
             {
-                is_adverse_momentum_short = (ejes_adv.iter().any(|z| *z > z95_adv) || stouffer_adv > z95_adv)
+                is_adverse_momentum_short = (ejes_adv.iter().any(|z| *z > z95_adv)
+                    || stouffer_adv > z95_adv)
                     && z_secular > -z95_adv;
-                is_adverse_momentum_long = (ejes_adv.iter().any(|z| *z < -z95_adv) || stouffer_adv < -z95_adv)
+                is_adverse_momentum_long = (ejes_adv.iter().any(|z| *z < -z95_adv)
+                    || stouffer_adv < -z95_adv)
                     && z_secular < z95_adv;
             }
-            set_reg(
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
                 "trend_direction",
                 if z_higher_dir.abs() > crate::diffusion::Z95 {
                     higher_trend.signum()
@@ -7375,7 +7899,7 @@ impl GodEngineCore {
                 Some((cvd_mean, cvd_sd)) => (rolling_cvd - cvd_mean) / cvd_sd,
                 None => 0.0,
             };
-            set_reg("cvd_z", cvd_z);
+            reg3!(self, coin_id, sym, sym_gen, "cvd_z", cvd_z);
             let ofi = self.feature_engines[coin_id].ofi_model.ema_ofi;
 
             let obi_norm = (current_obi / dynamic_obi_thr).clamp(-1.5, 1.5);
@@ -7410,8 +7934,15 @@ impl GodEngineCore {
             } else {
                 0.0
             };
-            set_reg("vecm_zscore", vecm_basis_z);
-            set_reg("cointegration_zscore", leader_mom.clamp(-3.0, 3.0));
+            reg3!(self, coin_id, sym, sym_gen, "vecm_zscore", vecm_basis_z);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "cointegration_zscore",
+                leader_mom.clamp(-3.0, 3.0)
+            );
             let ema_macro = if self.feature_engines[coin_id].kline_ema_slow > 0.0 {
                 self.feature_engines[coin_id].kline_ema_slow
             } else {
@@ -7419,7 +7950,14 @@ impl GodEngineCore {
             };
             let pos_dev =
                 ((mid_price - ema_macro) / (mid_price * atr_pct.max(0.0005))).clamp(-3.0, 3.0);
-            set_reg("quantum_position_deviation", pos_dev);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "quantum_position_deviation",
+                pos_dev
+            );
 
             // CL-97 (F3.7-02 v2): ESCRITOR de StatArb. Veredicto de la prueba
             // de reversión de la base a la τ de decisión: z del último par y
@@ -7439,9 +7977,16 @@ impl GodEngineCore {
                     None => (0.0, f64::INFINITY),
                 };
                 let beta_st = eng_st.beta_hedge_ratio;
-                set_reg("statarb_ou_zscore", z_st);
-                set_reg("statarb_half_life_ms", t_media_st);
-                set_reg("statarb_beta", beta_st);
+                reg3!(self, coin_id, sym, sym_gen, "statarb_ou_zscore", z_st);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "statarb_half_life_ms",
+                    t_media_st
+                );
+                reg3!(self, coin_id, sym, sym_gen, "statarb_beta", beta_st);
             }
 
             // OLA Ω36/Ω38/Ω41/R6-C6/R7-R3-D-2: Evaluación de geometría gauge Yang-Mills y Helmholtz-Hodge en tiempo real
@@ -7465,20 +8010,66 @@ impl GodEngineCore {
             } else {
                 (0.0, 1.0)
             };
-            set_reg("yang_mills_action", ym_action);
-            set_reg("yang_mills_wilson_loop", ym_metrics.wilson_loop);
-            set_reg("yang_mills_holonomy", ym_metrics.holonomy_density);
-            set_reg("yang_mills_commutator_norm", ym_metrics.non_abelian_commutator_norm);
-            set_reg("yang_mills_active_triangles", ym_metrics.active_triangles as f64);
-            set_reg("yang_mills_current", ym_coin_current);
-            set_reg("yang_mills_current_absent", ym_current_absent);
+            reg3!(self, coin_id, sym, sym_gen, "yang_mills_action", ym_action);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_wilson_loop",
+                ym_metrics.wilson_loop
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_holonomy",
+                ym_metrics.holonomy_density
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_commutator_norm",
+                ym_metrics.non_abelian_commutator_norm
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_active_triangles",
+                ym_metrics.active_triangles as f64
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_current",
+                ym_coin_current
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "yang_mills_current_absent",
+                ym_current_absent
+            );
 
             // OLA Ω37/Ω38/Ω41: Descomposición ortogonal de Helmholtz-Hodge sobre flujos cruzados L2/L3 reales
             // (R6-A1/C1 resuelto: usa matriz de flujo cruzado microestructura asimétrica OFI x Retorno)
             // P5 (Camino Caliente): Búfers en stack fijos sin asignar en heap (0 bytes)
             let mut fresh_ofis = [0.0f64; 32];
             let mut fresh_returns = [0.0f64; 32];
-            let n_flows = self.latest_ofis.len().min(self.latest_returns.len()).min(32);
+            let n_flows = self
+                .latest_ofis
+                .len()
+                .min(self.latest_returns.len())
+                .min(32);
             for c in 0..n_flows {
                 let last_ts = self.latest_timestamps.get(c).copied().unwrap_or(0);
                 if event_time_ms.saturating_sub(last_ts) <= GEOMETRIA_MULTIACTIVO_TTL_MS {
@@ -7486,107 +8077,337 @@ impl GodEngineCore {
                     fresh_returns[c] = self.latest_returns[c];
                 }
             }
-            let (hodge_curl_share, hodge_grad_energy, hodge_curl_energy) = if let Some((flow_mat, n_nodes)) =
-                feature_engine::HelmholtzHodgeFlowEngine::build_cross_microstructure_flow_matrix(&fresh_ofis[..n_flows], &fresh_returns[..n_flows])
-            {
-                if let Some((decomp, _potentials)) = self.hodge_flow_engine.decompose(&flow_mat, n_nodes) {
-                    (decomp.curl_share, decomp.gradient_energy, decomp.curl_energy)
+            let (hodge_curl_share, hodge_grad_energy, hodge_curl_energy) = if let Some((
+                flow_mat,
+                n_nodes,
+            )) =
+                feature_engine::HelmholtzHodgeFlowEngine::build_cross_microstructure_flow_matrix(
+                    &fresh_ofis[..n_flows],
+                    &fresh_returns[..n_flows],
+                ) {
+                if let Some((decomp, _potentials)) =
+                    self.hodge_flow_engine.decompose(&flow_mat, n_nodes)
+                {
+                    (
+                        decomp.curl_share,
+                        decomp.gradient_energy,
+                        decomp.curl_energy,
+                    )
                 } else {
                     (0.0, 0.0, 0.0)
                 }
             } else {
                 (0.0, 0.0, 0.0)
             };
-            set_reg("hodge_curl_share", hodge_curl_share);
-            set_reg("hodge_gradient_energy", hodge_grad_energy);
-            set_reg("hodge_curl_energy", hodge_curl_energy);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "hodge_curl_share",
+                hodge_curl_share
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "hodge_gradient_energy",
+                hodge_grad_energy
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "hodge_curl_energy",
+                hodge_curl_energy
+            );
 
             // OLA Ω139: Variedades de Kähler y Conjetura de Hodge (geometría compleja multiactivo)
-            let (kh_metrics, kh_currents) = self.kahler_hodge_engine.update_and_calculate_manifold(
-                &fresh_prices[..n_prices],
-                &fresh_ofis[..n_flows],
-            );
+            let (kh_metrics, kh_currents) = self
+                .kahler_hodge_engine
+                .update_and_calculate_manifold(&fresh_prices[..n_prices], &fresh_ofis[..n_flows]);
             let (kh_coin_current, kh_current_absent) = if coin_id < kh_currents.len() {
                 (kh_currents[coin_id], 0.0)
             } else {
                 (0.0, 1.0)
             };
-            set_reg("kahler_ricci_scalar", kh_metrics.ricci_scalar);
-            set_reg("kahler_hodge_1_1_energy", kh_metrics.hodge_1_1_energy);
-            set_reg("kahler_potential", kh_metrics.kahler_potential);
-            set_reg("kahler_calabi_yau_flatness", kh_metrics.calabi_yau_flatness);
-            set_reg("kahler_calabi_yau_distance", kh_metrics.calabi_yau_distance);
-            set_reg("kahler_restoring_current", kh_coin_current);
-            set_reg("kahler_current_absent", kh_current_absent);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_ricci_scalar",
+                kh_metrics.ricci_scalar
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_hodge_1_1_energy",
+                kh_metrics.hodge_1_1_energy
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_potential",
+                kh_metrics.kahler_potential
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_calabi_yau_flatness",
+                kh_metrics.calabi_yau_flatness
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_calabi_yau_distance",
+                kh_metrics.calabi_yau_distance
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_restoring_current",
+                kh_coin_current
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "kahler_current_absent",
+                kh_current_absent
+            );
 
             // OLA Ω140: Espectro de Ceros de Riemann Zeta y Matrices Aleatorias Cuánticas GUE (Montgomery-Odlyzko)
             if let Some(rz_engine) = self.riemann_zeta_gue_engines.get_mut(coin_id) {
-                let energy_obs = (mid_price * (1.0 + ofi_value * 0.01) + hawkes_ratio_real * spread_val).max(1e-9);
+                let energy_obs = (mid_price * (1.0 + ofi_value * 0.01)
+                    + hawkes_ratio_real * spread_val)
+                    .max(1e-9);
                 let gue_state = rz_engine.observe_energy_level(energy_obs);
-                set_reg("riemann_gue_gap_ratio", gue_state.mean_gap_ratio);
-                set_reg("riemann_gue_repulsion", gue_state.gue_level_repulsion);
-                set_reg("riemann_montgomery_corr", gue_state.montgomery_pair_correlation);
-                set_reg("riemann_dyson_rigidity", gue_state.dyson_mehta_rigidity);
-                set_reg("riemann_critical_stability", gue_state.critical_line_stability);
-                set_reg("riemann_gue_conviction", gue_state.gue_conviction_modulation);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_gue_gap_ratio",
+                    gue_state.mean_gap_ratio
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_gue_repulsion",
+                    gue_state.gue_level_repulsion
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_montgomery_corr",
+                    gue_state.montgomery_pair_correlation
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_dyson_rigidity",
+                    gue_state.dyson_mehta_rigidity
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_critical_stability",
+                    gue_state.critical_line_stability
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "riemann_gue_conviction",
+                    gue_state.gue_conviction_modulation
+                );
             }
 
             // OLA Ω141: Conjetura de Birch y Swinnerton-Dyer (Curvas Elípticas de Weierstrass y Rango Analítico L(E, 1))
             if let Some(bsd_engine) = self.bsd_engines.get_mut(coin_id) {
                 let bsd_metrics = bsd_engine.observe_phase_point(pos_dev, ofi_norm);
-                set_reg("bsd_discriminant", bsd_metrics.discriminant);
-                set_reg("bsd_l_value_at_one", bsd_metrics.l_value_at_one);
-                set_reg("bsd_frobenius_trace", bsd_metrics.frobenius_trace_norm);
-                set_reg("bsd_analytic_rank", bsd_metrics.analytic_rank_proxy);
-                set_reg("bsd_non_singularity", bsd_metrics.non_singularity);
-                set_reg("bsd_restoring_current", bsd_metrics.bsd_restoring_current);
-                set_reg("bsd_conviction_modulation", bsd_metrics.bsd_conviction_modulation);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_discriminant",
+                    bsd_metrics.discriminant
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_l_value_at_one",
+                    bsd_metrics.l_value_at_one
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_frobenius_trace",
+                    bsd_metrics.frobenius_trace_norm
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_analytic_rank",
+                    bsd_metrics.analytic_rank_proxy
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_non_singularity",
+                    bsd_metrics.non_singularity
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_restoring_current",
+                    bsd_metrics.bsd_restoring_current
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "bsd_conviction_modulation",
+                    bsd_metrics.bsd_conviction_modulation
+                );
             }
 
             // OLA Ω142: Teorema del Índice de Atiyah-Singer y Modos Cero del Operador de Dirac
             if let Some(dirac_engine) = self.dirac_engines.get_mut(coin_id) {
                 let dirac_metrics = dirac_engine.observe_spinor_state(pos_dev, ofi_norm);
-                set_reg("dirac_chiral_current", dirac_metrics.chiral_anomaly_current);
-                set_reg("dirac_conviction_modulation", dirac_metrics.dirac_conviction_modulation);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "dirac_chiral_current",
+                    dirac_metrics.chiral_anomaly_current
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "dirac_conviction_modulation",
+                    dirac_metrics.dirac_conviction_modulation
+                );
             }
 
             // OLA Ω143: Transporte Óptimo de Wasserstein-Kantorovich W_2 y Dinámica de Benamou-Brenier
             let shape_def = if let Some(wk_engine) = self.wasserstein_engines.get_mut(coin_id) {
                 let spectral_coord = pos_dev + 0.50 * ofi_norm;
                 let wk_metrics = wk_engine.observe_spectral_measure(spectral_coord);
-                set_reg("wasserstein_barycenter_velocity", wk_metrics.barycenter_transport_velocity);
-                set_reg("wasserstein_conviction_modulation", wk_metrics.wasserstein_conviction_modulation);
+
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "wasserstein_barycenter_velocity",
+                    wk_metrics.barycenter_transport_velocity
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "wasserstein_conviction_modulation",
+                    wk_metrics.wasserstein_conviction_modulation,
+                );
                 wk_metrics.shape_deformation_energy
             } else {
                 0.0
             };
 
             // OLA Ω220 (Átomo 4.3): Persistencia Topológica TDA & Números de Betti
-            let (tda_void_risk, _tda_b0, _tda_b1, _tda_entropy) = if let Some(tda_engine) = self.topological_engines.get_mut(coin_id) {
-                let ret = self.latest_returns.get(coin_id).copied().unwrap_or(0.0);
-                let m = tda_engine.observe(ret, ofi_norm, spread_pct);
-                set_reg("tda_betti_0", m.betti_0);
-                set_reg("tda_betti_1", m.betti_1);
-                set_reg("tda_persistent_entropy", m.persistent_entropy);
-                set_reg("tda_void_risk", m.void_risk);
-                (m.void_risk, m.betti_0, m.betti_1, m.persistent_entropy)
-            } else {
-                (0.0, 1.0, 0.0, 0.0)
-            };
+            let (tda_void_risk, _tda_b0, _tda_b1, _tda_entropy) =
+                if let Some(tda_engine) = self.topological_engines.get_mut(coin_id) {
+                    let ret = self.latest_returns.get(coin_id).copied().unwrap_or(0.0);
+                    let m = tda_engine.observe(ret, ofi_norm, spread_pct);
+                    reg3!(self, coin_id, sym, sym_gen, "tda_betti_0", m.betti_0);
+                    reg3!(self, coin_id, sym, sym_gen, "tda_betti_1", m.betti_1);
+                    reg3!(
+                        self,
+                        coin_id,
+                        sym,
+                        sym_gen,
+                        "tda_persistent_entropy",
+                        m.persistent_entropy
+                    );
+                    reg3!(self, coin_id, sym, sym_gen, "tda_void_risk", m.void_risk);
+                    (m.void_risk, m.betti_0, m.betti_1, m.persistent_entropy)
+                } else {
+                    (0.0, 1.0, 0.0, 0.0)
+                };
 
             // OLA Ω220 (Átomo 4.3): Evaluación Pre-Trade de la Compuerta Adversarial RedTeam
-            let same_side_depth = if ofi_norm >= 0.0 { bid_qty * bid } else { ask_qty * ask };
+            let same_side_depth = if ofi_norm >= 0.0 {
+                bid_qty * bid
+            } else {
+                ask_qty * ask
+            };
             let median_depth = (bid_qty * bid + ask_qty * ask).max(100.0);
             let cancellation_ratio = 0.15;
             let bbo_to_l2 = 1.2;
 
             let red_team_long = self.red_team_gate.evaluate_order_topological(
-                true, spread_pct, atr_pct, ofi_norm, same_side_depth, median_depth,
-                cancellation_ratio, bbo_to_l2, tda_void_risk, shape_def,
+                true,
+                spread_pct,
+                atr_pct,
+                ofi_norm,
+                same_side_depth,
+                median_depth,
+                cancellation_ratio,
+                bbo_to_l2,
+                tda_void_risk,
+                shape_def,
             );
             let red_team_short = self.red_team_gate.evaluate_order_topological(
-                false, spread_pct, atr_pct, ofi_norm, same_side_depth, median_depth,
-                cancellation_ratio, bbo_to_l2, tda_void_risk, shape_def,
+                false,
+                spread_pct,
+                atr_pct,
+                ofi_norm,
+                same_side_depth,
+                median_depth,
+                cancellation_ratio,
+                bbo_to_l2,
+                tda_void_risk,
+                shape_def,
             );
 
             let (rt_comp_risk, rt_clearance_long, rt_veto_long) = match red_team_long {
@@ -7598,11 +8419,46 @@ impl GodEngineCore {
                 Err(_) => (0.0, 1.0),
             };
 
-            set_reg("red_team_compound_risk", rt_comp_risk);
-            set_reg("red_team_clearance_long", rt_clearance_long);
-            set_reg("red_team_clearance_short", rt_clearance_short);
-            set_reg("red_team_veto_long", rt_veto_long);
-            set_reg("red_team_veto_short", rt_veto_short);
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "red_team_compound_risk",
+                rt_comp_risk
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "red_team_clearance_long",
+                rt_clearance_long
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "red_team_clearance_short",
+                rt_clearance_short
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "red_team_veto_long",
+                rt_veto_long
+            );
+            reg3!(
+                self,
+                coin_id,
+                sym,
+                sym_gen,
+                "red_team_veto_short",
+                rt_veto_short
+            );
 
             // OLA Ω53: Ecuaciones del Milenio - Hidrodinámica de Navier-Stokes y Número de Reynolds L2/L3
             if let Some(ns_engine) = self.navier_stokes_engines.get_mut(coin_id) {
@@ -7618,28 +8474,91 @@ impl GodEngineCore {
                 });
                 let laminar_share = ns_engine.laminar_share;
                 let dissipation = ns_engine.energy_dissipation_rate;
-                set_reg("navier_reynolds_number", ns_engine.ewma_reynolds);
-                set_reg("navier_laminar_share", laminar_share);
-                set_reg("navier_energy_dissipation", dissipation);
-                set_reg("kinematic_viscosity", ns_engine.kinematic_viscosity);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "navier_reynolds_number",
+                    ns_engine.ewma_reynolds
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "navier_laminar_share",
+                    laminar_share
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "navier_energy_dissipation",
+                    dissipation
+                );
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "kinematic_viscosity",
+                    ns_engine.kinematic_viscosity
+                );
             }
 
             // Átomo 4.1 (Ola Omega220): Registro vivo de Operadores Dinámicos Koopman/DMD & Entrelazamiento Cuántico
             let fe = &self.feature_engines[coin_id];
             if fe.koopman_modulo.is_finite() {
-                set_reg("koopman_modulo", fe.koopman_modulo as f64);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "koopman_modulo",
+                    fe.koopman_modulo as f64
+                );
             }
             if fe.koopman_angulo.is_finite() {
-                set_reg("koopman_angulo", fe.koopman_angulo as f64);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "koopman_angulo",
+                    fe.koopman_angulo as f64
+                );
             }
             if fe.koopman_bifurcacion.is_finite() {
-                set_reg("koopman_bifurcacion", fe.koopman_bifurcacion as f64);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "koopman_bifurcacion",
+                    fe.koopman_bifurcacion as f64
+                );
             }
             if fe.quantum_delta_s.is_finite() {
-                set_reg("quantum_delta_s", fe.quantum_delta_s as f64);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "quantum_delta_s",
+                    fe.quantum_delta_s as f64
+                );
             }
             if fe.quantum_entropy.is_finite() {
-                set_reg("quantum_entropy", fe.quantum_entropy as f64);
+                reg3!(
+                    self,
+                    coin_id,
+                    sym,
+                    sym_gen,
+                    "quantum_entropy",
+                    fe.quantum_entropy as f64
+                );
             }
             // #625 (Ola 46) — EL SLOT HAWKES DEL PPO LLEVA LA EXCITACIÓN
             // REAL λ/μ̂. La decisión de consejo abierta desde #554 se
@@ -10130,9 +11049,7 @@ impl GodEngineCore {
                 // el umbral vuela a ciegas.
                 if unified_intent.signal != SignalType::Flat && !raw_slot_available {
                     let razon = coin.positions.razon_sin_slot(tau_intent_ms, is_long_intent) as f64;
-                    self.arena
-                        .registry
-                        .set_for_coin(coin_id, "qo_slot_rechazo", razon);
+                    regc!(self, coin_id, "qo_slot_rechazo", razon);
                 }
                 let target_pos_slot = maybe_slot.unwrap_or(0);
 
@@ -11025,16 +11942,13 @@ impl GodEngineCore {
                                         target_pos.diario_p_cal.store(f64::NAN, Ordering::Relaxed);
                                         target_pos.diario_ev_cal.store(f64::NAN, Ordering::Relaxed);
                                     }
-                                    self.arena
-                                        .registry
-                                        .set("d147_ev_positivo", self.d147_ev_positivo as f64);
-                                    self.arena.registry.set(
+                                    regg!(self, "d147_ev_positivo", self.d147_ev_positivo as f64);
+                                    regg!(
+                                        self,
                                         "d147_ev_no_positivo",
-                                        self.d147_ev_no_positivo as f64,
+                                        self.d147_ev_no_positivo as f64
                                     );
-                                    self.arena
-                                        .registry
-                                        .set("d147_ev_sin_ev", self.d147_ev_sin_ev as f64);
+                                    regg!(self, "d147_ev_sin_ev", self.d147_ev_sin_ev as f64);
                                     // CL-131/CL-135: lo medido de la orden
                                     // (riesgo al stop y geometría) viaja con la
                                     // posición y entra en las medias de la cuenta
