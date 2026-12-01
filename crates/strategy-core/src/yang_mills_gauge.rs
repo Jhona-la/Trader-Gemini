@@ -139,6 +139,14 @@ pub struct YangMillsGaugeEngine {
     pub metrics: YangMillsMetrics,
     /// OLA Ω138: Últimas corrientes restauradoras calculadas en stack
     pub currents: [f64; MAX_GAUGE_ASSETS],
+    /// YK1: Número de activos válidos del último tick completo (0 = caché inválida)
+    last_n_valid: usize,
+    /// YK1: Índices válidos del último tick completo
+    last_valid_indices: [usize; MAX_GAUGE_ASSETS],
+    /// YK1: Bits de `params` del último tick completo
+    last_params_bits: [u64; 5],
+    /// YK1: Contador de ticks que tomaron el salto bit a bit exacto
+    skip_hits: u64,
 }
 
 impl Default for YangMillsGaugeEngine {
@@ -169,7 +177,22 @@ impl YangMillsGaugeEngine {
             registry: None,
             metrics: YangMillsMetrics::default(),
             currents: [0.0; MAX_GAUGE_ASSETS],
+            last_n_valid: 0,
+            last_valid_indices: [0; MAX_GAUGE_ASSETS],
+            last_params_bits: [0; 5],
+            skip_hits: 0,
         }
+    }
+
+    #[inline]
+    fn params_bits(params: &YangMillsParams) -> [u64; 5] {
+        [
+            params.adaptation_rate.to_bits(),
+            params.beta_min.to_bits(),
+            params.beta_max.to_bits(),
+            params.current_scale.to_bits(),
+            params.gauge_coupling_g.to_bits(),
+        ]
     }
 
     /// OLA Ω138: Acceso inmutable en tiempo O(1) a las métricas de curvatura y bucles de Wilson
@@ -217,6 +240,7 @@ impl YangMillsGaugeEngine {
             let b = beta.clamp(self.params.beta_min, self.params.beta_max);
             self.beta_matrix[i][j] = b;
             self.beta_matrix[j][i] = (1.0 / b).clamp(self.params.beta_min, self.params.beta_max);
+            self.last_n_valid = 0;
         }
         self
     }
@@ -251,6 +275,7 @@ impl YangMillsGaugeEngine {
         }
 
         if n_valid < 3 {
+            self.last_n_valid = 0;
             return (0.0, [0.0; MAX_GAUGE_ASSETS]);
         }
 
@@ -259,6 +284,7 @@ impl YangMillsGaugeEngine {
         // carece de precio previo; su retorno de innovación es estrictamente 0.0.
         // Asignar el nivel p_i inyectaba log(P) ~ 11.5 al LMS, corrompiendo beta y la curvatura.
         let mut returns = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut any_new_ret = false;
         for vi in 0..n_valid {
             let i = valid_indices[vi];
             let p_i = ln_p[i];
@@ -271,8 +297,24 @@ impl YangMillsGaugeEngine {
             if ret.abs() > 1e-15 {
                 self.last_nonzero_ret[i] = ret;
                 self.ret_seq[i] = self.ret_seq[i].wrapping_add(1);
+                any_new_ret = true;
             }
             returns[i] = ret;
+        }
+
+        let params_bits = Self::params_bits(&self.params);
+        if !any_new_ret
+            && self.count > 0
+            && self.last_n_valid == n_valid
+            && self.last_valid_indices[..n_valid] == valid_indices[..n_valid]
+            && self.last_params_bits == params_bits
+        {
+            for &i in valid_indices.iter().take(n_valid) {
+                self.last_ln_prices[i] = ln_p[i];
+            }
+            self.count += 1;
+            self.skip_hits += 1;
+            return (self.metrics.action_density, self.currents);
         }
 
         // 2. Actualización adaptativa online de coeficientes beta sobre pares válidos (G8-OMEGA-04)
@@ -473,6 +515,9 @@ impl YangMillsGaugeEngine {
             active_triangles: total_cycles,
         };
         self.currents = currents;
+        self.last_n_valid = n_valid;
+        self.last_valid_indices = valid_indices;
+        self.last_params_bits = params_bits;
 
         (action_density, currents)
     }
@@ -592,6 +637,574 @@ impl QuantumStrategy for YangMillsGaugeEngine {
         // exigir `active_triangles >= 1.0` garantiza que en replay monoactivo o con < 3 precios
         // frescos (donde active_triangles == 0.0) Yang-Mills se declare inoperable y no diluya.
         self.num_assets >= 3 && has_current && active_triangles >= 1.0
+    }
+}
+
+#[cfg(test)]
+mod yk1_tests {
+    use super::*;
+
+    struct Yk1Lcg(u64);
+
+    impl Yk1Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn next_unit(&mut self) -> f64 {
+            let bits = (self.next_u64() >> 11) as f64;
+            bits / 9_007_199_254_740_992.0
+        }
+    }
+
+    // Copia literal de `update_and_calculate_curvature` en 5c71a73ea (`self` -> `engine`)
+    #[allow(clippy::needless_range_loop)]
+    fn update_and_calculate_curvature_antiguo(
+        engine: &mut YangMillsGaugeEngine,
+        prices: &[f64],
+    ) -> (f64, [f64; MAX_GAUGE_ASSETS]) {
+        let limit = engine.num_assets.min(prices.len()).min(MAX_GAUGE_ASSETS);
+        let mut valid_indices = [0usize; MAX_GAUGE_ASSETS];
+        let mut ln_p = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut n_valid = 0usize;
+
+        for i in 0..limit {
+            let p = prices[i];
+            if p.is_finite() && p > 0.0 {
+                valid_indices[n_valid] = i;
+                ln_p[i] = p.ln();
+                n_valid += 1;
+            } else {
+                engine.last_ln_prices[i] = 0.0;
+                engine.last_nonzero_ret[i] = 0.0;
+            }
+        }
+
+        if n_valid < 3 {
+            return (0.0, [0.0; MAX_GAUGE_ASSETS]);
+        }
+
+        let mut returns = [0.0_f64; MAX_GAUGE_ASSETS];
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            let p_i = ln_p[i];
+            let prev_p_i = engine.last_ln_prices[i];
+            let ret = if engine.count > 0 && prev_p_i != 0.0 {
+                p_i - prev_p_i
+            } else {
+                0.0
+            };
+            if ret.abs() > 1e-15 {
+                engine.last_nonzero_ret[i] = ret;
+                engine.ret_seq[i] = engine.ret_seq[i].wrapping_add(1);
+            }
+            returns[i] = ret;
+        }
+
+        if engine.count > 0 {
+            let gamma = engine.params.adaptation_rate;
+            let b_min = engine.params.beta_min;
+            let b_max = engine.params.beta_max;
+            for vi in 0..n_valid {
+                let i = valid_indices[vi];
+                for vj in (vi + 1)..n_valid {
+                    let j = valid_indices[vj];
+                    let seq_i = engine.ret_seq[i];
+                    let seq_j = engine.ret_seq[j];
+                    if seq_i > engine.last_pair_seq[i][j] && seq_j > engine.last_pair_seq[j][i] {
+                        let r_i = engine.last_nonzero_ret[i];
+                        let r_j = engine.last_nonzero_ret[j];
+
+                        let err = r_i - engine.beta_matrix[i][j] * r_j;
+                        if err.is_finite() && r_j.abs() > 1e-12 {
+                            let step = gamma * ((err * r_j) / (1.0 + r_j * r_j));
+                            let new_beta = (engine.beta_matrix[i][j] + step).clamp(b_min, b_max);
+                            engine.beta_matrix[i][j] = new_beta;
+                            engine.beta_matrix[j][i] = (1.0 / new_beta).clamp(b_min, b_max);
+                        }
+                        engine.last_pair_seq[i][j] = seq_i;
+                        engine.last_pair_seq[j][i] = seq_j;
+                    }
+                }
+            }
+        }
+
+        let mut total_action = 0.0_f64;
+        let mut total_wilson = 0.0_f64;
+        let mut total_commutator = 0.0_f64;
+        let mut currents = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut cycle_counts = [0.0_f64; MAX_GAUGE_ASSETS];
+        let mut total_cycles = 0usize;
+
+        let mut r_eff = [0.0_f64; MAX_GAUGE_ASSETS];
+        for (r_slot, &i) in r_eff.iter_mut().zip(valid_indices.iter()).take(n_valid) {
+            let ret_i = returns[i];
+            *r_slot = if ret_i.abs() > 1e-15 {
+                ret_i
+            } else {
+                engine.last_nonzero_ret[i]
+            };
+        }
+
+        let mut prod = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        let mut conn = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        let mut one_minus_b = [[0.0_f64; MAX_GAUGE_ASSETS]; MAX_GAUGE_ASSETS];
+        for (va, &i) in valid_indices.iter().take(n_valid).enumerate() {
+            let r_a = r_eff[va];
+            let beta_row = &engine.beta_matrix[i];
+            for (vb, &j) in valid_indices.iter().take(n_valid).enumerate() {
+                if va == vb {
+                    continue;
+                }
+                let b_ab = beta_row[j];
+                let p_ab = b_ab * r_eff[vb];
+                prod[va][vb] = p_ab;
+                conn[va][vb] = r_a - p_ab;
+                one_minus_b[va][vb] = 1.0 - b_ab;
+            }
+        }
+        let g = engine.params.gauge_coupling_g;
+
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            for vj in (vi + 1)..n_valid {
+                let j = valid_indices[vj];
+                let a_ij = conn[vi][vj];
+                let conn_ji = conn[vj][vi];
+                let b_ij = engine.beta_matrix[i][j];
+                let b_ji = engine.beta_matrix[j][i];
+                let one_minus_b_ij = one_minus_b[vi][vj];
+                for vk in (vj + 1)..n_valid {
+                    let k = valid_indices[vk];
+
+                    let a_jk = conn[vj][vk];
+                    let a_ki = conn[vk][vi];
+
+                    let f_loop = a_ij + a_jk + a_ki;
+
+                    let b_ik = engine.beta_matrix[i][k];
+                    let b_jk = engine.beta_matrix[j][k];
+                    let b_ki = engine.beta_matrix[k][i];
+                    let b_kj = engine.beta_matrix[k][j];
+
+                    let d1 = a_ij - prod[vi][vk];
+                    let d2 = conn_ji - prod[vj][vk];
+                    let d3 = a_ki - prod[vk][vj];
+
+                    let (d_cross, d_grad_i, d_grad_j, d_grad_k) =
+                        if d1.abs() <= d2.abs() && d1.abs() <= d3.abs() {
+                            (d1, 1.0, -b_ij, -b_ik)
+                        } else if d2.abs() <= d3.abs() {
+                            (d2, -b_ji, 1.0, -b_jk)
+                        } else {
+                            (d3, -b_ki, -b_kj, 1.0)
+                        };
+
+                    let comm_term = if g > 0.0 && d_cross.is_finite() {
+                        g * d_cross * (a_ij - a_jk)
+                    } else {
+                        0.0
+                    };
+                    let f_ym = f_loop + comm_term;
+
+                    let w_loop = if f_ym.is_finite() { f_ym.cos() } else { 1.0 };
+                    let action_plaqueta = if f_ym.is_finite() && d_cross.is_finite() {
+                        2.0 * (1.0 - w_loop) + d_cross * d_cross
+                    } else if f_ym.is_finite() {
+                        2.0 * (1.0 - w_loop)
+                    } else {
+                        0.0
+                    };
+
+                    if action_plaqueta.is_finite() {
+                        total_action += action_plaqueta;
+                        total_wilson += w_loop;
+                        total_commutator += (a_ij * a_jk + a_jk * a_ki + a_ki * a_ij).abs();
+                        total_cycles += 1;
+
+                        let sin_f = if f_ym.is_finite() { f_ym.sin() } else { 0.0 };
+                        let j_i = -sin_f * one_minus_b[vk][vi] - d_cross * d_grad_i;
+                        let j_j = -sin_f * one_minus_b_ij - d_cross * d_grad_j;
+                        let j_k = -sin_f * one_minus_b[vj][vk] - d_cross * d_grad_k;
+
+                        currents[i] += j_i;
+                        currents[j] += j_j;
+                        currents[k] += j_k;
+
+                        cycle_counts[i] += 1.0;
+                        cycle_counts[j] += 1.0;
+                        cycle_counts[k] += 1.0;
+                    }
+                }
+            }
+        }
+
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            engine.last_ln_prices[i] = ln_p[i];
+        }
+        engine.count += 1;
+
+        let c_scale =
+            if engine.params.current_scale.is_finite() && engine.params.current_scale > 0.0 {
+                engine.params.current_scale
+            } else {
+                1.0
+            };
+        for vi in 0..n_valid {
+            let i = valid_indices[vi];
+            if cycle_counts[i] > 0.0 {
+                currents[i] = ((currents[i] / cycle_counts[i]) * c_scale).tanh();
+            }
+        }
+
+        let (action_density, wilson_loop, holonomy_density, commutator_norm) = if total_cycles > 0 {
+            let denom = total_cycles as f64;
+            let a_dens = 0.5 * (total_action / denom);
+            let w_loop = (total_wilson / denom).clamp(-1.0, 1.0);
+            let h_dens = (1.0 - w_loop).max(0.0);
+            let comm_norm = total_commutator / denom;
+            (a_dens, w_loop, h_dens, comm_norm)
+        } else {
+            (0.0, 1.0, 0.0, 0.0)
+        };
+
+        engine.metrics = YangMillsMetrics {
+            action_density,
+            wilson_loop,
+            holonomy_density,
+            non_abelian_commutator_norm: commutator_norm,
+            active_triangles: total_cycles,
+        };
+        engine.currents = currents;
+
+        (action_density, currents)
+    }
+
+    fn assert_ym_full_state_bits(
+        eng_new: &mut YangMillsGaugeEngine,
+        eng_old: &mut YangMillsGaugeEngine,
+        prices: &[f64],
+        case_id: usize,
+    ) {
+        let (act_new, cur_new) = eng_new.update_and_calculate_curvature(prices);
+        let (act_old, cur_old) = update_and_calculate_curvature_antiguo(eng_old, prices);
+        assert_eq!(
+            act_new.to_bits(),
+            act_old.to_bits(),
+            "case {case_id}: action bits differ"
+        );
+        for (idx, (&cn, &co)) in cur_new.iter().zip(cur_old.iter()).enumerate() {
+            assert_eq!(
+                cn.to_bits(),
+                co.to_bits(),
+                "case {case_id}: ret current[{idx}] bits differ"
+            );
+        }
+        let mn = eng_new.current_metrics();
+        let mo = eng_old.current_metrics();
+        assert_eq!(
+            mn.action_density.to_bits(),
+            mo.action_density.to_bits(),
+            "case {case_id}: metric action_density"
+        );
+        assert_eq!(
+            mn.wilson_loop.to_bits(),
+            mo.wilson_loop.to_bits(),
+            "case {case_id}: metric wilson_loop"
+        );
+        assert_eq!(
+            mn.holonomy_density.to_bits(),
+            mo.holonomy_density.to_bits(),
+            "case {case_id}: metric holonomy_density"
+        );
+        assert_eq!(
+            mn.non_abelian_commutator_norm.to_bits(),
+            mo.non_abelian_commutator_norm.to_bits(),
+            "case {case_id}: metric commutator_norm"
+        );
+        assert_eq!(
+            mn.active_triangles, mo.active_triangles,
+            "case {case_id}: active_triangles"
+        );
+        for (idx, (&cn, &co)) in eng_new
+            .current_currents()
+            .iter()
+            .zip(eng_old.current_currents().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                cn.to_bits(),
+                co.to_bits(),
+                "case {case_id}: stored current[{idx}] bits differ"
+            );
+        }
+        for (idx, (&ln_n, &ln_o)) in eng_new
+            .last_ln_prices
+            .iter()
+            .zip(eng_old.last_ln_prices.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                ln_n.to_bits(),
+                ln_o.to_bits(),
+                "case {case_id}: last_ln_prices[{idx}]"
+            );
+        }
+        for (idx, (&rn, &ro)) in eng_new
+            .last_nonzero_ret
+            .iter()
+            .zip(eng_old.last_nonzero_ret.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                rn.to_bits(),
+                ro.to_bits(),
+                "case {case_id}: last_nonzero_ret[{idx}]"
+            );
+        }
+        assert_eq!(eng_new.ret_seq, eng_old.ret_seq, "case {case_id}: ret_seq");
+        assert_eq!(
+            eng_new.last_pair_seq, eng_old.last_pair_seq,
+            "case {case_id}: last_pair_seq"
+        );
+        assert_eq!(eng_new.count, eng_old.count, "case {case_id}: count");
+        for (r, (rn, ro)) in eng_new
+            .beta_matrix
+            .iter()
+            .zip(eng_old.beta_matrix.iter())
+            .enumerate()
+        {
+            for (c, (&bn, &bo)) in rn.iter().zip(ro.iter()).enumerate() {
+                assert_eq!(
+                    bn.to_bits(),
+                    bo.to_bits(),
+                    "case {case_id}: beta[{r}][{c}] bits differ"
+                );
+            }
+        }
+    }
+
+    fn mutate_ym_price(rng: &mut Yk1Lcg, base: &mut f64, tick: &mut f64) {
+        let u = rng.next_unit();
+        if u < 0.04 {
+            *tick = 0.0;
+        } else if u < 0.06 {
+            *tick = -0.0;
+        } else if u < 0.08 {
+            *tick = -12.5;
+        } else if u < 0.10 {
+            *tick = f64::NAN;
+        } else if u < 0.11 {
+            *tick = f64::INFINITY;
+        } else if u < 0.12 {
+            *tick = f64::NEG_INFINITY;
+        } else if u < 0.18 {
+            *base = (*base * (1.0 + 1e-16)).clamp(1e-4, 1e6);
+            *tick = *base;
+        } else {
+            let shock = (rng.next_unit() - 0.5) * 0.08;
+            *base = (*base * (1.0 + shock)).clamp(1e-4, 1e6);
+            *tick = *base;
+        }
+    }
+
+    fn run_ym_suite(seed: u64, initial_params: YangMillsParams, with_custom_betas: bool) -> u64 {
+        let mut rng = Yk1Lcg(seed);
+        let mut eng_new = YangMillsGaugeEngine::new(MAX_GAUGE_ASSETS).with_params(initial_params);
+        if with_custom_betas {
+            eng_new = eng_new
+                .with_beta(0, 1, 1.35)
+                .with_beta(1, 2, 0.72)
+                .with_beta(5, 12, 1.8)
+                .with_beta(17, 29, 0.85);
+        }
+        let mut eng_old = eng_new.clone();
+
+        let mut base_prices = [100.0_f64; MAX_GAUGE_ASSETS];
+        for (idx, slot) in base_prices.iter_mut().enumerate() {
+            *slot = 10.0 + (idx as f64) * 3.7;
+        }
+        let mut tick_prices = base_prices;
+
+        let mut skips_n1 = 0_u64;
+        let mut skips_n2 = 0_u64;
+        let mut skips_n3 = 0_u64;
+        let mut skips_n32 = 0_u64;
+        let mut repeated_ticks = 0_usize;
+
+        for case_id in 0..5_600_usize {
+            let n = if case_id < 600 {
+                1
+            } else if case_id < 1_400 {
+                2
+            } else if case_id < 2_600 {
+                3
+            } else {
+                MAX_GAUGE_ASSETS
+            };
+
+            let u_tick = rng.next_unit();
+            if case_id > 0 && u_tick < 0.58 {
+                repeated_ticks += 1;
+            } else {
+                let u_mode = rng.next_unit();
+                if u_mode < 0.30 {
+                    let target = (rng.next_u64() as usize) % n;
+                    mutate_ym_price(&mut rng, &mut base_prices[target], &mut tick_prices[target]);
+                } else if u_mode < 0.62 {
+                    let k_changes = 1 + ((rng.next_u64() as usize) % n.min(6));
+                    for _ in 0..k_changes {
+                        let target = (rng.next_u64() as usize) % n;
+                        mutate_ym_price(
+                            &mut rng,
+                            &mut base_prices[target],
+                            &mut tick_prices[target],
+                        );
+                    }
+                } else {
+                    for (base, tick) in base_prices.iter_mut().zip(tick_prices.iter_mut()).take(n) {
+                        mutate_ym_price(&mut rng, base, tick);
+                    }
+                }
+            }
+
+            let before = eng_new.skip_hits;
+            assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &tick_prices[..n], case_id);
+            let delta = eng_new.skip_hits - before;
+            match n {
+                1 => skips_n1 += delta,
+                2 => skips_n2 += delta,
+                3 => skips_n3 += delta,
+                _ => skips_n32 += delta,
+            }
+        }
+
+        assert!(repeated_ticks >= 2_800);
+        assert_eq!(skips_n1, 0);
+        assert_eq!(skips_n2, 0);
+        assert!(skips_n3 > 0);
+        assert!(skips_n32 > 0);
+
+        // Caida debajo de n_valid < 3 y recuperacion con los mismos precios + cambio de indices y parametros
+        let mut p_rec = [100.0_f64, 50.0, 25.0, 12.5];
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_000);
+        let b1 = eng_new.skip_hits;
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_001);
+        assert_eq!(eng_new.skip_hits - b1, 1);
+
+        // Cambio en caliente de parametros con precios repetidos: no debe saltar
+        let hot_params = YangMillsParams {
+            gauge_coupling_g: if initial_params.gauge_coupling_g > 0.1 {
+                0.08
+            } else {
+                0.25
+            },
+            current_scale: 1.75,
+            ..initial_params
+        };
+        eng_new.update_params(hot_params);
+        eng_old.update_params(hot_params);
+        let b2 = eng_new.skip_hits;
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_002);
+        assert_eq!(eng_new.skip_hits - b2, 0);
+        let b3 = eng_new.skip_hits;
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_003);
+        assert_eq!(eng_new.skip_hits - b3, 1);
+
+        // Choque para tener corrientes no nulas, luego caida a n_valid = 2 y retorno exacto
+        p_rec[0] = 112.0;
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_004);
+        assert_ym_full_state_bits(
+            &mut eng_new,
+            &mut eng_old,
+            &[f64::NAN, 50.0, 25.0, f64::NAN],
+            10_005,
+        );
+        let b4 = eng_new.skip_hits;
+        assert_ym_full_state_bits(&mut eng_new, &mut eng_old, &p_rec, 10_006);
+        assert_eq!(eng_new.skip_hits - b4, 0);
+
+        // Swap de indices manteniendo n_valid = 3 ([0,1,2] -> [0,1,3])
+        assert_ym_full_state_bits(
+            &mut eng_new,
+            &mut eng_old,
+            &[112.0, 50.0, 25.0, f64::NAN],
+            10_007,
+        );
+        let b5 = eng_new.skip_hits;
+        assert_ym_full_state_bits(
+            &mut eng_new,
+            &mut eng_old,
+            &[112.0, 50.0, f64::NAN, 12.5],
+            10_008,
+        );
+        assert_eq!(eng_new.skip_hits - b5, 0);
+
+        // Mutacion directa de params + with_beta tras ticks
+        eng_new.params.current_scale = 3.1;
+        eng_old.params.current_scale = 3.1;
+        let b6 = eng_new.skip_hits;
+        assert_ym_full_state_bits(
+            &mut eng_new,
+            &mut eng_old,
+            &[112.0, 50.0, f64::NAN, 12.5],
+            10_009,
+        );
+        assert_eq!(eng_new.skip_hits - b6, 0);
+
+        eng_new = eng_new.with_beta(0, 1, 1.9);
+        eng_old = eng_old.with_beta(0, 1, 1.9);
+        let b7 = eng_new.skip_hits;
+        assert_ym_full_state_bits(
+            &mut eng_new,
+            &mut eng_old,
+            &[112.0, 50.0, f64::NAN, 12.5],
+            10_010,
+        );
+        assert_eq!(eng_new.skip_hits - b7, 0);
+
+        let edges: [&[f64]; 6] = [
+            &[100.0],
+            &[100.0, 50.0],
+            &[0.0, 0.0, 0.0],
+            &[-1.0, -2.0, -3.0],
+            &[f64::NAN, 50.0, 25.0],
+            &[1e-300, 1e300, 50.0, 25.0],
+        ];
+        for (edge_idx, &edge_prices) in edges.iter().enumerate() {
+            assert_ym_full_state_bits(&mut eng_new, &mut eng_old, edge_prices, 20_000 + edge_idx);
+        }
+
+        assert!(eng_new.skip_hits > 0);
+        eng_new.skip_hits
+    }
+
+    #[test]
+    fn yk1_yang_mills_bit_exact_no_abeliano_5600_lcg_y_bordes() {
+        let params_non_ab = YangMillsParams {
+            adaptation_rate: 0.01,
+            beta_min: 0.05,
+            beta_max: 20.0,
+            current_scale: 2.5,
+            gauge_coupling_g: 0.35,
+        };
+        let skips = run_ym_suite(0x7A46_E115_BEEF_1337, params_non_ab, true);
+        assert!(skips > 0);
+    }
+
+    #[test]
+    fn yk1_yang_mills_bit_exact_abeliano_5600_lcg_y_bordes() {
+        let params_abelian = YangMillsParams {
+            gauge_coupling_g: 0.0,
+            ..Default::default()
+        };
+        let skips = run_ym_suite(0xC0DE_5600_CAFE_0002, params_abelian, false);
+        assert!(skips > 0);
     }
 }
 
