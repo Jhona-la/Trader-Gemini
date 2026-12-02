@@ -293,6 +293,10 @@ pub struct TensorVoteOrchestrator {
     rmt_columna: Vec<usize>,
     /// F20-001: número de columnas (fuentes únicas) asignadas, ≤ `RMT_MAX_SOURCES`.
     rmt_n_columnas: usize,
+    /// TENSORG1 (P4): precalculado en `try_add_strategy` (unico sitio que
+    /// muta `rmt_columna`/`strategies`): equivale a
+    /// `rmt_columna.len() == strategies.len() && todas < RMT_MAX_SOURCES`.
+    todas_con_columna_rmt: bool,
     /// F20-001: contador global de evaluaciones para el diezmado del muestreo.
     rmt_evaluaciones: AtomicU64,
 }
@@ -336,6 +340,7 @@ impl TensorVoteOrchestrator {
             rmt_voter_window: std::sync::Mutex::new(RmtVoterWindow::new()),
             rmt_columna: Vec::new(),
             rmt_n_columnas: 0,
+            todas_con_columna_rmt: true,
             rmt_evaluaciones: AtomicU64::new(0),
             strategies: Vec::new(),
             arena,
@@ -461,6 +466,11 @@ impl TensorVoteOrchestrator {
         self.voto_ancla_hedge.push(AtomicF64::new(0.0));
         self.pesos_hedge.push(AtomicF64::new(1.0));
         self.strategies.push(strategy);
+        // TENSORG1 (P4): `rmt_columna` y `strategies` crecen juntas en este
+        // unico sitio de mutacion; el flag reproduce el predicado que antes
+        // se evaluaba por tick en evaluate_continuous_consensus_for_coin.
+        self.todas_con_columna_rmt &=
+            columna < RMT_MAX_SOURCES && self.rmt_columna.len() == self.strategies.len();
         Ok(())
     }
 
@@ -703,8 +713,7 @@ impl TensorVoteOrchestrator {
         // traduce columna al slot de `fuentes` guardando el orden de
         // primer encuentro: el orden de la suma f64 es EXACTAMENTE el
         // mismo. Si falta alguna columna se usa la vía antigua.
-        let columnas_rmt = self.rmt_columna.len() == all.len()
-            && self.rmt_columna.iter().all(|&c| c < RMT_MAX_SOURCES);
+        let columnas_rmt = self.todas_con_columna_rmt;
         let mut col_a_slot = [usize::MAX; RMT_MAX_SOURCES];
         // F20-001 / MUE-02 — muestreo diezmado del vector de votos por fuente para la
         // calibración RMT (1 fetch_add Relaxed por evaluación; el resto sólo cuando toca).

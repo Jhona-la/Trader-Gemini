@@ -179,36 +179,17 @@ impl QuantumStrategy for CoaxialBreakoutEngine {
         let comp_1s = (1.0_f64 - (norm_atr_1s / norm_atr_5s.max(1e-8))).max(0.0);
         let comp_5s = (1.0_f64 - (norm_atr_5s / norm_atr_1m.max(1e-8))).max(0.0);
 
+        // TENSORG1 (P1.2): misma cadena de ambitos (simbolo -> coin_id ->
+        // global por nombre, primera clave existente gana, Some(NaN)
+        // conservado) leida con get_scoped_parameter_value, sin clonar Arc.
         let direction = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "order_flow_direction",
-                "CoaxialBreakoutEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_direction", false)
             .or_else(|| {
-                r.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_imbalance",
-                    "CoaxialBreakoutEngine",
-                )
+                r.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             })
-            .or_else(|| {
-                r.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_delta",
-                    "CoaxialBreakoutEngine",
-                )
-            })
-            .or_else(|| {
-                r.get_scoped_parameter(sym_opt, cid_opt, "price_velocity", "CoaxialBreakoutEngine")
-            })
-            .or_else(|| {
-                r.get_scoped_parameter(sym_opt, cid_opt, "vol_delta", "CoaxialBreakoutEngine")
-            })
-            .map(|p| p.get_value())
+            .or_else(|| r.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_delta", false))
+            .or_else(|| r.get_scoped_parameter_value(sym_opt, cid_opt, "price_velocity", false))
+            .or_else(|| r.get_scoped_parameter_value(sym_opt, cid_opt, "vol_delta", false))
             .unwrap_or(0.0);
 
         let safe_dir = if direction.is_finite() {

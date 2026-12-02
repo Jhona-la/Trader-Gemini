@@ -206,35 +206,20 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
             Some(r) => r,
             None => return 0.0,
         };
+        // TENSORG1 (P1.2): misma cadena de ambitos y Some(NaN) conservado,
+        // leida con get_scoped_parameter_value (sin clonar Arc).
         let speed = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "order_flow_speed",
-                "SupersonicShockwaveEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_speed", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_velocity",
-                    "SupersonicShockwaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_velocity", false)
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "price_velocity",
-                    "SupersonicShockwaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "price_velocity", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
 
         let mid_price = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "mid_price", "SupersonicShockwaveEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "mid_price", false)
             .unwrap_or(0.0);
 
         // AGY-AUD-P13: Homogeneizar dimensionalmente velocidad y velocidad del sonido
@@ -286,13 +271,9 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
                 }
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "atr_pct",
-                    "SupersonicShockwaveEngine",
-                )
-                .map(|p| p.get_value() / BARRA_S)
+                registry
+                    .get_scoped_parameter_value(sym_opt, cid_opt, "atr_pct", false)
+                    .map(|v| v / BARRA_S)
             })
             .unwrap_or(0.001);
         // R5-C1 resuelto arriba por Ω21 (guarda previa al sonido — el

@@ -498,17 +498,11 @@ impl OmniscientRegistry {
     }
 
     /// Lectura directa y rápida del valor numérico sin clonar Arc ni mutar sets de consumidores (Hot-Path HFT)
+    /// TENSORG1 (P1.1): delega en `get_value_raw`; la respuesta y el estado de `hot`
+    /// son idénticos bit a bit en todos los casos (hit, ausencia y fallo).
     #[inline(always)]
     pub fn get_value_fast(&self, name: &str) -> Option<f64> {
-        match self.hot_lookup(name) {
-            HotLookup::Param(p) => return Some(p.get_value()),
-            HotLookup::Absent => return None,
-            HotLookup::Unknown => {}
-        }
-        let gen = self.insert_gen.load(Ordering::Relaxed);
-        let found = self.map.get(name).map(|entry| entry.value().clone());
-        self.hot_store(name, found.clone(), gen);
-        found.map(|p| p.get_value())
+        self.get_value_raw(name)
     }
 
     /// TENSOR3: lectura cruda del valor (conserva Some(NaN)/Some(Inf)) que en
@@ -1573,5 +1567,156 @@ mod tests {
             123.0
         );
         let _ = c_nan;
+    }
+
+    /// TENSORG1 (P1.1): copia literal del `get_value_fast` anterior a la
+    /// delegacion en `get_value_raw`.
+    fn get_value_fast_antiguo(reg: &OmniscientRegistry, name: &str) -> Option<f64> {
+        match reg.hot_lookup(name) {
+            HotLookup::Param(p) => return Some(p.get_value()),
+            HotLookup::Absent => return None,
+            HotLookup::Unknown => {}
+        }
+        let gen = reg.insert_gen.load(Ordering::Relaxed);
+        let found = reg.map.get(name).map(|entry| entry.value().clone());
+        reg.hot_store(name, found.clone(), gen);
+        found.map(|p| p.get_value())
+    }
+
+    fn assert_opt_bits_iguales(a: Option<f64>, b: Option<f64>, ctx: &str) {
+        match (a, b) {
+            (None, None) => {}
+            (Some(x), Some(y)) => assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: {x:e} vs {y:e}"),
+            _ => panic!("{ctx}: Option discrepa"),
+        }
+    }
+
+    #[test]
+    fn tensorg1_get_value_fast_bit_a_bit() {
+        let r_viejo = OmniscientRegistry::new();
+        let r_nuevo = OmniscientRegistry::new();
+        // LCG fijo (PCG/LCG numerico estatico): estado -> bits -> f64.
+        let mut state: u64 = 0x853c49e6748fea9b;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        let especiales = [
+            f64::NAN,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            1.5,
+            -2.25,
+        ];
+        let mut fallos_hot_nuevo = 0usize;
+        let mut fallos_presentes_nuevo = 0usize;
+        let mut hits_hot_nuevo = 0usize;
+        let mut ausentes_hot_nuevo = 0usize;
+        // >= 2000 estados en registros gemelos independientes para ejercitar
+        // hot hit, hot miss (register sin calentar hot y ausente nuevo/viejo)
+        // y hot_store tambien en la funcion nueva.
+        for i in 0..2200u64 {
+            let v = if i % 5 == 0 {
+                especiales[(next() as usize) % especiales.len()]
+            } else {
+                f64::from_bits(next())
+            };
+            match i % 5 {
+                0 => {
+                    let k = format!("k{i}");
+                    r_viejo.set(&k, v);
+                    r_nuevo.set(&k, v);
+                }
+                1 => {
+                    let k = format!("k{i}");
+                    r_viejo.set_scoped("AAA", &k, v);
+                    r_nuevo.set_scoped("AAA", &k, v);
+                }
+                2 => {
+                    let k = format!("k{i}");
+                    let cid = (i % 7) as usize;
+                    r_viejo.set_for_coin(cid, &k, v);
+                    r_nuevo.set_for_coin(cid, &k, v);
+                }
+                3 => {
+                    let k = format!("reg{i}");
+                    assert!(r_viejo
+                        .register(Parameter::new_with_ts(
+                            &k,
+                            ParameterKind::Adaptive,
+                            v,
+                            "t",
+                            0
+                        ))
+                        .is_ok());
+                    assert!(r_nuevo
+                        .register(Parameter::new_with_ts(
+                            &k,
+                            ParameterKind::Adaptive,
+                            v,
+                            "t",
+                            0
+                        ))
+                        .is_ok());
+                }
+                _ => {
+                    let k = format!("k{}", i - 4);
+                    r_viejo.set(&k, v);
+                    r_nuevo.set(&k, v);
+                }
+            }
+            let claves = [
+                format!("k{i}"),
+                format!("AAA_k{i}"),
+                format!("c{}:k{i}", i % 7),
+                format!("reg{i}"),
+                format!("ausente{i}"),
+                format!("ausente{}", i.saturating_sub(1)),
+            ];
+            for clave in &claves {
+                let era_desconocida = match r_nuevo.hot_lookup(clave) {
+                    HotLookup::Unknown => {
+                        fallos_hot_nuevo += 1;
+                        true
+                    }
+                    HotLookup::Param(_) => {
+                        hits_hot_nuevo += 1;
+                        false
+                    }
+                    HotLookup::Absent => {
+                        ausentes_hot_nuevo += 1;
+                        false
+                    }
+                };
+                let viejo_1 = get_value_fast_antiguo(&r_viejo, clave);
+                let nuevo_1 = r_nuevo.get_value_fast(clave);
+                assert_opt_bits_iguales(viejo_1, nuevo_1, &format!("iter {i} frio {clave}"));
+                if era_desconocida
+                    && nuevo_1.is_some()
+                    && matches!(r_nuevo.hot_lookup(clave), HotLookup::Param(_))
+                {
+                    fallos_presentes_nuevo += 1;
+                }
+                let viejo_2 = get_value_fast_antiguo(&r_viejo, clave);
+                let nuevo_2 = r_nuevo.get_value_fast(clave);
+                assert_opt_bits_iguales(viejo_2, nuevo_2, &format!("iter {i} caliente {clave}"));
+            }
+        }
+        assert!(
+            fallos_hot_nuevo > 0 && fallos_presentes_nuevo > 0,
+            "debe ejercitar Hit::Miss con clave en mapa en get_value_raw"
+        );
+        assert!(
+            hits_hot_nuevo > 0,
+            "debe ejercitar Hit::Val en get_value_raw"
+        );
+        assert!(
+            ausentes_hot_nuevo > 0,
+            "debe ejercitar Hit::Absent en get_value_raw"
+        );
     }
 }
