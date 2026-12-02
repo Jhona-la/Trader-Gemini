@@ -2802,7 +2802,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let global_learning_rate = 0.001 * (1.0 + initial_genome.quantum_mutation_rate);
     let training_epochs = (10.0 * (1.0 + initial_genome.quantum_mutation_rate)).max(5.0) as usize;
 
-    let training_produjo_modelo =
+    let entrenamiento_fase4 =
         god_engine_core::bootloader::SystemDiagnostics::execute_phase_4_training(
             &symbols,
             &historical_klines,
@@ -2810,6 +2810,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             training_epochs,
         )
         .await;
+    match &entrenamiento_fase4 {
+        Some(r) => {
+            let skill_txt = match r.skill_brier {
+                Some(s) => format!("{s:.6}"),
+                None => "None".to_string(),
+            };
+            telemetry_server::telemetry_log!(
+                "[IGNICION] fase 4: brier_oos = {:.6}, brier_referencia = {:.6}, skill_brier = {}, n_validacion = {}, n_train = {}, particion = {}, embargo = {} muestras",
+                r.metrica,
+                r.brier_referencia,
+                skill_txt,
+                r.muestras_validacion,
+                r.muestras_entrenamiento,
+                r.particion,
+                r.embargo_muestras
+            )
+        }
+        None => telemetry_server::telemetry_log!(
+            "[IGNICION] fase 4: sin datos suficientes para entrenar; metrica None honesta"
+        ),
+    }
 
     // F1-067 (Ω173): El sniffer perpetuo a Hyperliquid DEX WS operaba como arista muerta
     // sin consumidor decisorio y generaba reconexiones espurias en runtime Tokio.
@@ -2840,15 +2861,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // holgura configurable del host, no un literal de aprobación.
         minimo_klines_por_simbolo: 500,
         venue: venue_evidencia,
-        // El training NO-OP de BOOT:292-293 aún no produce epochs ni
-        // métrica: la evidencia lo declara HONESTO (epochs=0) y el
-        // contrato lo rechaza — hasta que BOOT cuente de verdad.
-        epochs_entrenamiento_efectivas: if training_produjo_modelo.is_some() {
-            training_epochs as u32
-        } else {
-            0
-        },
-        metrica_entrenamiento: None, // BOOT aún no produce métrica; None = honesto
+        epochs_entrenamiento_efectivas: entrenamiento_fase4
+            .as_ref()
+            .map(|r| r.epochs_efectivas)
+            .unwrap_or(0),
+        metrica_entrenamiento: entrenamiento_fase4.as_ref().map(|r| r.metrica),
         oms_reconciled: oms_reconciled.load(Ordering::Relaxed),
     };
     match evidencia.aprueba_darwin() {
