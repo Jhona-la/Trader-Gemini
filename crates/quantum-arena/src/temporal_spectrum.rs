@@ -369,6 +369,16 @@ pub struct TemporalSpectrum {
     cached_pesos_esp: [f64; 32],
     cached_mass: [f64; 32],
     cached_resolucion_ms: f64,
+    /// ESPEC3 P-C: tau_homeo de cada escala, calculada en `new()` con la
+    /// MISMA formula que `update` ((PERSISTENCIA_BLOQUES * tau).max(1_800_000.0)).
+    /// `tau_ms` de cada escala queda fijada en `new()` y ningun codigo de
+    /// produccion la muta despues (git grep en a47246931bb8d77efa14a15595e00884a0ace9a8:
+    /// `s.tau_ms =` solo en :384 y en tests).
+    tau_homeo_tabla: [f64; 32],
+    /// ESPEC3 P-A: ln(tau) de cada escala para los lectores, calculado en
+    /// `new()` con la formula comun `tau_ms.max(1e-6).ln()` (identica a
+    /// `s.tau_ms.ln()` porque toda la malla es >= 1e-6 ms).
+    ln_tau_tabla: [f64; 32],
 }
 
 impl Default for TemporalSpectrum {
@@ -383,6 +393,14 @@ impl TemporalSpectrum {
         for (i, s) in scales.iter_mut().enumerate() {
             s.tau_ms = SPECTRUM_SCALES_MS[i];
             s.epigenetic_gain = 1.0;
+        }
+        // ESPEC3: tablas calculadas en tiempo de ejecucion con las MISMAS
+        // formulas que usan los sitios originales; nada tecleado.
+        let mut tau_homeo_tabla = [0.0; 32];
+        let mut ln_tau_tabla = [0.0; 32];
+        for (i, s) in scales.iter().enumerate() {
+            tau_homeo_tabla[i] = (PERSISTENCIA_BLOQUES * s.tau_ms).max(1_800_000.0);
+            ln_tau_tabla[i] = s.tau_ms.max(1e-6).ln();
         }
         Self {
             scales,
@@ -400,6 +418,8 @@ impl TemporalSpectrum {
             cached_pesos_esp: [0.0; 32],
             cached_mass: [0.0; 32],
             cached_resolucion_ms: FEED_CLOCK_RESOLUTION_MS,
+            tau_homeo_tabla,
+            ln_tau_tabla,
         }
     }
 
@@ -419,8 +439,8 @@ impl TemporalSpectrum {
         let target_ln = tau_ms.ln();
         let mut best = usize::MAX;
         let mut best_d = f64::INFINITY;
-        for (i, s) in self.scales.iter().enumerate() {
-            let d = (s.tau_ms.ln() - target_ln).abs();
+        for (i, &ln_t) in self.ln_tau_tabla.iter().enumerate() {
+            let d = (ln_t - target_ln).abs();
             if d < best_d {
                 best_d = d;
                 best = i;
@@ -441,8 +461,8 @@ impl TemporalSpectrum {
         let target_ln = tau_ms.ln();
         let mut best = usize::MAX;
         let mut best_d = f64::INFINITY;
-        for (i, s) in self.scales.iter().enumerate() {
-            let d = (s.tau_ms.ln() - target_ln).abs();
+        for (i, &ln_t) in self.ln_tau_tabla.iter().enumerate() {
+            let d = (ln_t - target_ln).abs();
             if d < best_d {
                 best_d = d;
                 best = i;
@@ -549,9 +569,18 @@ impl TemporalSpectrum {
         // como la amnesia espuria de escalas lentas (que antes se disipaban a los 30 min sin completar un trade).
         let ln_p = price.ln();
 
-        for s in self.scales.iter_mut() {
-            let tau_homeo_ms = (PERSISTENCIA_BLOQUES * s.tau_ms).max(1_800_000.0);
-            let homeo_decay = (-dt / tau_homeo_ms).exp();
+        // ESPEC3 P-C: las escalas cuyo tau_homeo cae en el suelo de 30 min
+        // (1_800_000 ms, indices 0..=18) comparten UN solo
+        // exp(-dt/1_800_000.0) calculado una vez fuera del bucle — mismo
+        // operando f64, mismos bits. Las demas escalas calculan el suyo.
+        let homeo_decay_suelo = (-dt / 1_800_000.0).exp();
+        for (i, s) in self.scales.iter_mut().enumerate() {
+            let tau_homeo_ms = self.tau_homeo_tabla[i];
+            let homeo_decay = if tau_homeo_ms == 1_800_000.0 {
+                homeo_decay_suelo
+            } else {
+                (-dt / tau_homeo_ms).exp()
+            };
             s.epigenetic_gain = 1.0 + (s.epigenetic_gain - 1.0) * homeo_decay;
             // CL-30: persistencia sobre bloques no solapados de duración ≥ τ.
             // La versión previa comparaba el signo de dos desviaciones
@@ -982,7 +1011,7 @@ impl TemporalSpectrum {
         // 1. Integración armónica de las 32 partes espectrales
         let pesos = self.pesos_espectrales();
         for (i, s) in self.scales.iter().enumerate() {
-            let ln_t = s.tau_ms.max(1e-6).ln();
+            let ln_t = self.ln_tau_tabla[i];
             ln_taus[i] = ln_t;
             let w = pesos[i];
             weights[i] = w;
@@ -1118,7 +1147,7 @@ impl TemporalSpectrum {
         let mut w_sig = 0.0;
         let pesos = self.pesos_espectrales();
         for (i, s) in self.scales.iter().enumerate() {
-            let ln_t = s.tau_ms.max(1e-6).ln();
+            let ln_t = self.ln_tau_tabla[i];
             let dist = (ln_t - ln_center) / sigma;
             let kernel = (-0.5 * dist * dist).exp();
             let w = pesos[i] * kernel;
@@ -1170,7 +1199,7 @@ impl TemporalSpectrum {
             }
             let e = w * s.signal.abs();
             total_e += e;
-            weighted_ln += e * s.tau_ms.max(1e-6).ln();
+            weighted_ln += e * self.ln_tau_tabla[i];
         }
         if total_e > 1e-12 {
             (weighted_ln / total_e)
@@ -1207,7 +1236,7 @@ impl TemporalSpectrum {
         let mut total_e = 0.0;
         let mut weighted_ln = 0.0;
         for (i, s) in self.scales.iter().enumerate() {
-            let ln_tau = s.tau_ms.max(1e-6).ln();
+            let ln_tau = self.ln_tau_tabla[i];
             let weight_fast = if ln_tau <= pivot_ln {
                 1.0
             } else {
@@ -1237,7 +1266,7 @@ impl TemporalSpectrum {
         let mut total_e = 0.0;
         let mut weighted_ln = 0.0;
         for (i, s) in self.scales.iter().enumerate() {
-            let ln_tau = s.tau_ms.max(1e-6).ln();
+            let ln_tau = self.ln_tau_tabla[i];
             let weight_slow = if ln_tau >= pivot_ln {
                 1.0
             } else {
@@ -1438,7 +1467,7 @@ impl TemporalSpectrum {
             if !(m > 0.0) || !m.is_finite() {
                 continue;
             }
-            let x = s.tau_ms.ln();
+            let x = self.ln_tau_tabla[i];
             let y = m.ln();
             n_eff += w;
             sx += w * x;
@@ -2800,5 +2829,649 @@ fn omega12_g1_4_segundo_momento_central_sin_sesgo_jensen() {
     assert!(verificados >= 4, "Debe haber al menos 4 escalas verificadas");
 }
 
+#[cfg(test)]
+mod espec3 {
+    //! ESPEC3 bit-a-bit: copias LITERALES (_antiguo_e3) de las funciones
+    //! tocadas por P-C (update) y P-A (lectores ln_tau). Un LCG fijo
+    //! alimenta >= 600 series; cada valor devuelto o guardado se compara
+    //! por to_bits (NaN y -0.0 incluidos).
+    use super::*;
 
+    fn lcg_u64(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 11
+    }
 
+    fn lcg_f64(state: &mut u64) -> f64 {
+        (lcg_u64(state) as f64) / 9007199254740992.0
+    }
+
+    fn cmp_f64(a: f64, b: f64, que: &str) {
+        assert_eq!(a.to_bits(), b.to_bits(), "{que}: {a:e} vs {b:e}");
+    }
+
+    fn cmp_scale(a: &ScaleState, b: &ScaleState, i: usize) {
+        let q = |s: &str| format!("escala {i} {s}");
+        cmp_f64(a.tau_ms, b.tau_ms, &q("tau_ms"));
+        cmp_f64(a.ewma_price, b.ewma_price, &q("ewma_price"));
+        cmp_f64(a.ewma_dev_vol, b.ewma_dev_vol, &q("ewma_dev_vol"));
+        cmp_f64(a.momentum_z, b.momentum_z, &q("momentum_z"));
+        cmp_f64(a.signal, b.signal, &q("signal"));
+        cmp_f64(a.persistence, b.persistence, &q("persistence"));
+        cmp_f64(a.epigenetic_gain, b.epigenetic_gain, &q("epigenetic_gain"));
+        cmp_f64(a.raw_dev_vol, b.raw_dev_vol, &q("raw_dev_vol"));
+        cmp_f64(a.raw_dev_s2, b.raw_dev_s2, &q("raw_dev_s2"));
+        cmp_f64(a.raw_dev_s3, b.raw_dev_s3, &q("raw_dev_s3"));
+        cmp_f64(a.skill_ws, b.skill_ws, &q("skill_ws"));
+        cmp_f64(a.skill_wr, b.skill_wr, &q("skill_wr"));
+        cmp_f64(a.skill_wsr, b.skill_wsr, &q("skill_wsr"));
+        cmp_f64(a.bloque_ln_p0, b.bloque_ln_p0, &q("bloque_ln_p0"));
+        cmp_f64(a.bloque_r_prev, b.bloque_r_prev, &q("bloque_r_prev"));
+        cmp_f64(a.bloque_s0, b.bloque_s0, &q("bloque_s0"));
+        cmp_f64(a.ultimo_bloque_r, b.ultimo_bloque_r, &q("ultimo_bloque_r"));
+        assert_eq!(a.skill_n, b.skill_n, "{}", q("skill_n"));
+        assert_eq!(a.bloque_armado, b.bloque_armado, "{}", q("bloque_armado"));
+        assert_eq!(a.bloque_t0_ms, b.bloque_t0_ms, "{}", q("bloque_t0_ms"));
+        assert_eq!(
+            a.ultimo_bloque_ts,
+            b.ultimo_bloque_ts,
+            "{}",
+            q("ultimo_bloque_ts")
+        );
+        assert_eq!(
+            format!("{:?}", a.skill_e),
+            format!("{:?}", b.skill_e),
+            "{}",
+            q("skill_e")
+        );
+    }
+
+    fn comparar_estado(a: &TemporalSpectrum, b: &TemporalSpectrum) {
+        assert_eq!(a.updates, b.updates, "updates");
+        assert_eq!(a.last_ts_ms, b.last_ts_ms, "last_ts_ms");
+        assert_eq!(a.first_ts_ms, b.first_ts_ms, "first_ts_ms");
+        assert_eq!(a.mass_ring_len, b.mass_ring_len, "mass_ring_len");
+        assert_eq!(a.last_snap_ts, b.last_snap_ts, "last_snap_ts");
+        cmp_f64(a.fused_score, b.fused_score, "fused_score");
+        cmp_f64(a.dominant_tau_ms, b.dominant_tau_ms, "dominant_tau_ms");
+        cmp_f64(a.cached_resolucion_ms, b.cached_resolucion_ms, "resolucion");
+        for i in 0..32 {
+            cmp_f64(
+                a.tau_homeo_tabla[i],
+                b.tau_homeo_tabla[i],
+                "tau_homeo_tabla",
+            );
+            cmp_f64(a.ln_tau_tabla[i], b.ln_tau_tabla[i], "ln_tau_tabla");
+            cmp_f64(
+                a.cached_observables[i],
+                b.cached_observables[i],
+                "cached_observables",
+            );
+            cmp_f64(
+                a.cached_pesos_obs[i],
+                b.cached_pesos_obs[i],
+                "cached_pesos_obs",
+            );
+            cmp_f64(
+                a.cached_pesos_esp[i],
+                b.cached_pesos_esp[i],
+                "cached_pesos_esp",
+            );
+            cmp_f64(a.cached_mass[i], b.cached_mass[i], "cached_mass");
+            cmp_scale(&a.scales[i], &b.scales[i], i);
+        }
+        for k in 0..MASS_RING {
+            assert_eq!(a.mass_ring_ts[k], b.mass_ring_ts[k], "mass_ring_ts[{k}]");
+            for i in 0..32 {
+                cmp_f64(a.mass_ring[k][i], b.mass_ring[k][i], "mass_ring");
+            }
+        }
+    }
+
+    fn cmp_option_f64(a: Option<f64>, b: Option<f64>, que: &str) {
+        match (a, b) {
+            (Some(x), Some(y)) => cmp_f64(x, y, que),
+            (None, None) => {}
+            _ => panic!("{que}: presencia difiere {a:?} vs {b:?}"),
+        }
+    }
+
+    fn comparar_lectores(a: &TemporalSpectrum, b: &TemporalSpectrum) {
+        for &long in &[true, false] {
+            let fa = a.spectral_field(long);
+            let fb = spectral_field_antiguo_e3(b, long);
+            cmp_f64(fa.total_energy, fb.total_energy, "sf.total_energy");
+            cmp_f64(fa.resonant_tau_ms, fb.resonant_tau_ms, "sf.resonant");
+            cmp_f64(fa.spectral_bandwidth, fb.spectral_bandwidth, "sf.bandwidth");
+            cmp_f64(fa.spectral_entropy, fb.spectral_entropy, "sf.entropy");
+            cmp_f64(fa.spectral_tilt, fb.spectral_tilt, "sf.tilt");
+            cmp_f64(fa.global_coherence, fb.global_coherence, "sf.coherence");
+            cmp_f64(fa.confluence_ratio, fb.confluence_ratio, "sf.confluence");
+        }
+        for &(c, w) in &[
+            (1_000.0, 1.0),
+            (60_000.0, 2.0),
+            (14_400_000.0, 2.5),
+            (2_592_000_000.0, 3.0),
+            (0.0, 1.0),
+            (-5.0, 2.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 0.5),
+        ] {
+            cmp_f64(
+                a.continuous_band_projection(c, w),
+                continuous_band_projection_antiguo_e3(b, c, w),
+                "band_projection",
+            );
+        }
+        cmp_f64(
+            a.continuous_resonant_tau_ms(),
+            resonant_con_pesos_antiguo_e3(b, &b.pesos_espectrales()),
+            "resonant_tau",
+        );
+        cmp_f64(
+            a.micro_resonant_tau_ms(),
+            micro_resonant_antiguo_e3(b),
+            "micro_tau",
+        );
+        cmp_f64(
+            a.macro_resonant_tau_ms(),
+            macro_resonant_antiguo_e3(b),
+            "macro_tau",
+        );
+        for &t in &[
+            1.0,
+            999.0,
+            17_200.0,
+            35_000.0,
+            60_000.0,
+            274_877.9,
+            1_099_511.6,
+            4_398_046.4,
+            1e12,
+            0.0,
+            -1.0,
+            f64::NAN,
+        ] {
+            cmp_option_f64(
+                a.habilidad_en(t),
+                habilidad_en_antiguo_e3(b, t),
+                "habilidad_en",
+            );
+            cmp_option_f64(
+                a.habilidad_significativa_en(t),
+                habilidad_significativa_en_antiguo_e3(b, t),
+                "habilidad_significativa_en",
+            );
+        }
+        match (a.structure_functions(), structure_functions_antiguo_e3(b)) {
+            (Some(x), Some(y)) => {
+                cmp_f64(x.zeta2, y.zeta2, "sf.zeta2");
+                cmp_f64(x.zeta3, y.zeta3, "sf.zeta3");
+                cmp_f64(x.intermittency, y.intermittency, "sf.intermittency");
+                assert_eq!(x.usable_scales, y.usable_scales, "sf.usable_scales");
+            }
+            (None, None) => {}
+            _ => panic!("structure_functions: presencia difiere"),
+        }
+        let resonante_viejo = resonant_con_pesos_antiguo_e3(b, &b.pesos_espectrales());
+        let esperado_viejo = match habilidad_significativa_en_antiguo_e3(b, b.dominant_tau_ms) {
+            Some(h) if h > 0.0 => b
+                .dominant_tau_ms
+                .clamp(TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS),
+            _ => resonante_viejo,
+        };
+        cmp_f64(a.tau_operativa_unificada(), esperado_viejo, "tau_operativa");
+    }
+
+    // Copia LITERAL de update() previa a ESPEC3 (P-C: tau_homeo por escala
+    // y un exp() por escala dentro del bucle).
+    fn update_antiguo_e3(spec: &mut TemporalSpectrum, price: f64, ts_ms: u64) {
+        if !price.is_finite() || price <= 0.0 {
+            return;
+        }
+        if spec.updates == 0 {
+            for s in spec.scales.iter_mut() {
+                s.ewma_price = price;
+                s.ewma_dev_vol = 0.0;
+                s.raw_dev_vol = 0.0;
+                s.raw_dev_s2 = 0.0;
+                s.signal = 0.0;
+                s.bloque_armado = true;
+                s.bloque_t0_ms = ts_ms;
+                s.bloque_ln_p0 = price.ln();
+                s.bloque_r_prev = 0.0;
+            }
+            spec.last_ts_ms = ts_ms;
+            spec.first_ts_ms = ts_ms;
+            spec.updates += 1;
+            return;
+        }
+        if ts_ms <= spec.last_ts_ms {
+            return;
+        }
+        let dt = (ts_ms - spec.last_ts_ms) as f64;
+        spec.last_ts_ms = ts_ms;
+        let elapsed = (ts_ms - spec.first_ts_ms) as f64;
+        spec.updates += 1;
+
+        let ln_p = price.ln();
+
+        for s in spec.scales.iter_mut() {
+            let tau_homeo_ms = (PERSISTENCIA_BLOQUES * s.tau_ms).max(1_800_000.0);
+            let homeo_decay = (-dt / tau_homeo_ms).exp();
+            s.epigenetic_gain = 1.0 + (s.epigenetic_gain - 1.0) * homeo_decay;
+            if !s.bloque_armado {
+                s.bloque_armado = true;
+                s.bloque_t0_ms = ts_ms;
+                s.bloque_ln_p0 = ln_p;
+                s.bloque_r_prev = 0.0;
+                s.bloque_s0 = s.signal;
+            } else if (ts_ms - s.bloque_t0_ms) as f64 >= s.tau_ms {
+                let r = ln_p - s.bloque_ln_p0;
+                let (ws, wr, wsr) = (s.bloque_s0 * s.bloque_s0, r * r, s.bloque_s0 * r);
+                s.skill_ws += (ws - s.skill_ws) * HABILIDAD_OLVIDO;
+                s.skill_wr += (wr - s.skill_wr) * HABILIDAD_OLVIDO;
+                s.skill_wsr += (wsr - s.skill_wsr) * HABILIDAD_OLVIDO;
+                s.skill_n = s.skill_n.saturating_add(1);
+                s.skill_e.observar(s.bloque_s0, r);
+                let signo = |x: f64| {
+                    if x > 0.0 {
+                        1.0
+                    } else if x < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                };
+                let agree = signo(r) * signo(s.bloque_r_prev);
+                s.persistence += (agree - s.persistence) / PERSISTENCIA_BLOQUES;
+                s.bloque_r_prev = r;
+                s.ultimo_bloque_ts = ts_ms;
+                s.ultimo_bloque_r = r;
+                s.bloque_t0_ms = ts_ms;
+                s.bloque_ln_p0 = ln_p;
+                s.bloque_s0 = s.signal;
+            }
+            let alpha = -(-dt / s.tau_ms).exp_m1();
+            let prev_ewma = s.ewma_price;
+            if prev_ewma <= 0.0 {
+                s.ewma_price = price;
+                continue;
+            }
+            let dev = (price - prev_ewma) / prev_ewma;
+            s.ewma_price += alpha * (price - prev_ewma);
+            let abs_dev = dev.abs();
+            s.raw_dev_vol = s.raw_dev_vol * (1.0 - alpha) + alpha * abs_dev;
+            s.raw_dev_s3 = s.raw_dev_s3 * (1.0 - alpha) + alpha * abs_dev * abs_dev * abs_dev;
+            s.raw_dev_s2 = s.raw_dev_s2 * (1.0 - alpha) + alpha * dev * dev;
+            let mass = 1.0 - (-elapsed / s.tau_ms).exp();
+            s.ewma_dev_vol = if mass > 0.0 {
+                s.raw_dev_vol / mass
+            } else {
+                0.0
+            };
+
+            let z = if s.ewma_dev_vol > 1e-12 {
+                dev / s.ewma_dev_vol
+            } else {
+                0.0
+            };
+            s.momentum_z = z;
+            s.signal = z.clamp(-5.0, 5.0).tanh();
+        }
+        spec.refresh_fusion();
+
+        if spec.mass_ring_len == 0 || ts_ms.saturating_sub(spec.last_snap_ts) >= W1_SNAP_CADENCIA_MS
+        {
+            let mut snap = [0.0f64; 32];
+            for (i, sc) in spec.scales.iter().enumerate() {
+                snap[i] = (spec.cached_pesos_esp[i] * sc.signal.abs()).max(0.0);
+            }
+            let idx = spec.mass_ring_len % MASS_RING;
+            spec.mass_ring[idx] = snap;
+            spec.mass_ring_ts[idx] = ts_ms;
+            spec.mass_ring_len = spec.mass_ring_len.wrapping_add(1);
+            spec.last_snap_ts = ts_ms;
+        }
+    }
+
+    // Copias LITERALES de los lectores tocados por P-A (ln_tau_tabla).
+    fn habilidad_en_antiguo_e3(spec: &TemporalSpectrum, tau_ms: f64) -> Option<f64> {
+        if !tau_ms.is_finite() || tau_ms <= 0.0 {
+            return None;
+        }
+        let target_ln = tau_ms.ln();
+        let mut best = usize::MAX;
+        let mut best_d = f64::INFINITY;
+        for (i, s) in spec.scales.iter().enumerate() {
+            let d = (s.tau_ms.ln() - target_ln).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        spec.scales.get(best)?.habilidad_medida()
+    }
+
+    fn habilidad_significativa_en_antiguo_e3(spec: &TemporalSpectrum, tau_ms: f64) -> Option<f64> {
+        if !tau_ms.is_finite() || tau_ms <= 0.0 {
+            return None;
+        }
+        let target_ln = tau_ms.ln();
+        let mut best = usize::MAX;
+        let mut best_d = f64::INFINITY;
+        for (i, s) in spec.scales.iter().enumerate() {
+            let d = (s.tau_ms.ln() - target_ln).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        spec.scales.get(best)?.habilidad_significativa()
+    }
+
+    // Copia literal del codigo viejo para la comparacion bit a bit: se conserva tal cual.
+    #[allow(clippy::needless_range_loop)]
+    fn spectral_field_antiguo_e3(spec: &TemporalSpectrum, is_long: bool) -> SpectralFieldState {
+        let sign = if is_long { 1.0 } else { -1.0 };
+        let mut total_w = 0.0;
+        let mut total_energy = 0.0;
+        let mut weighted_ln_tau = 0.0;
+        let mut coherent_signal_sum = 0.0;
+        let mut aligned_scales_count = 0.0;
+
+        let mut weights = [0.0f64; 32];
+        let mut ln_taus = [0.0f64; 32];
+
+        let pesos = spec.pesos_espectrales();
+        for (i, s) in spec.scales.iter().enumerate() {
+            let ln_t = s.tau_ms.max(1e-6).ln();
+            ln_taus[i] = ln_t;
+            let w = pesos[i];
+            weights[i] = w;
+            if w == 0.0 {
+                continue;
+            }
+            total_w += w;
+
+            let energy_i = w * s.signal.abs();
+            total_energy += energy_i;
+            weighted_ln_tau += energy_i * ln_t;
+
+            let align = s.signal * sign;
+            coherent_signal_sum += w * align;
+            if align > 0.05 {
+                aligned_scales_count += 1.0;
+            }
+        }
+
+        let ln_tau_star = if total_energy > 1e-12 {
+            weighted_ln_tau / total_energy
+        } else {
+            (TAU_ANCHOR_FAST_MS.ln() + TAU_ANCHOR_SLOW_MS.ln()) * 0.5
+        };
+        let resonant_tau_ms = ln_tau_star.exp();
+
+        let mut var_ln_tau = 0.0;
+        let mut entropy = 0.0;
+        let ln_32 = 32.0f64.ln();
+
+        for i in 0..32 {
+            let p_i = if total_energy > 1e-12 {
+                if weights[i] > 0.0 {
+                    (weights[i] * spec.scales[i].signal.abs()) / total_energy
+                } else {
+                    0.0
+                }
+            } else {
+                1.0 / 32.0
+            };
+            if p_i > 1e-15 {
+                entropy -= p_i * p_i.ln();
+            }
+            let diff = ln_taus[i] - ln_tau_star;
+            var_ln_tau += p_i * diff * diff;
+        }
+        let spectral_bandwidth = var_ln_tau.sqrt();
+        let spectral_entropy = (entropy / ln_32).clamp(0.0, 1.0);
+
+        let mean_ln_t = ln_taus.iter().sum::<f64>() / 32.0;
+        let mean_s = spec.scales.iter().map(|s| s.signal).sum::<f64>() / 32.0;
+        let mut cov_ts = 0.0;
+        let mut var_t = 0.0;
+        for i in 0..32 {
+            let dt = ln_taus[i] - mean_ln_t;
+            let ds = spec.scales[i].signal - mean_s;
+            cov_ts += dt * ds;
+            var_t += dt * dt;
+        }
+        let spectral_tilt = if var_t > 1e-12 { cov_ts / var_t } else { 0.0 };
+
+        let global_coherence = if total_w > 1e-12 {
+            (coherent_signal_sum / total_w).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let confluence_ratio = aligned_scales_count / 32.0;
+
+        SpectralFieldState {
+            total_energy,
+            resonant_tau_ms,
+            spectral_bandwidth,
+            spectral_entropy,
+            spectral_tilt,
+            global_coherence,
+            confluence_ratio,
+        }
+    }
+
+    fn continuous_band_projection_antiguo_e3(
+        spec: &TemporalSpectrum,
+        center_tau_ms: f64,
+        bandwidth_octaves: f64,
+    ) -> f64 {
+        if !center_tau_ms.is_finite()
+            || center_tau_ms <= 0.0
+            || !bandwidth_octaves.is_finite()
+            || bandwidth_octaves <= 0.0
+        {
+            return 0.0;
+        }
+        let ln_center = center_tau_ms.max(1e-6).ln();
+        let sigma = bandwidth_octaves * 2.0_f64.ln();
+        let mut w_sum = 0.0;
+        let mut w_sig = 0.0;
+        let pesos = spec.pesos_espectrales();
+        for (i, s) in spec.scales.iter().enumerate() {
+            let ln_t = s.tau_ms.max(1e-6).ln();
+            let dist = (ln_t - ln_center) / sigma;
+            let kernel = (-0.5 * dist * dist).exp();
+            let w = pesos[i] * kernel;
+            if w == 0.0 {
+                continue;
+            }
+            w_sum += w;
+            w_sig += w * s.signal;
+        }
+        if w_sum > 1e-12 {
+            (w_sig / w_sum).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn resonant_con_pesos_antiguo_e3(spec: &TemporalSpectrum, pesos: &[f64; 32]) -> f64 {
+        let mut total_e = 0.0;
+        let mut weighted_ln = 0.0;
+        for (i, s) in spec.scales.iter().enumerate() {
+            let w = pesos[i];
+            if w == 0.0 {
+                continue;
+            }
+            let e = w * s.signal.abs();
+            total_e += e;
+            weighted_ln += e * s.tau_ms.max(1e-6).ln();
+        }
+        if total_e > 1e-12 {
+            (weighted_ln / total_e)
+                .exp()
+                .clamp(TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS)
+        } else {
+            spec.dominant_tau_ms.max(30_000.0)
+        }
+    }
+
+    fn micro_resonant_antiguo_e3(spec: &TemporalSpectrum) -> f64 {
+        let pesos = spec.pesos_espectrales();
+        let pivot_ln = resonant_con_pesos_antiguo_e3(spec, &pesos).ln();
+        let mut total_e = 0.0;
+        let mut weighted_ln = 0.0;
+        for (i, s) in spec.scales.iter().enumerate() {
+            let ln_tau = s.tau_ms.max(1e-6).ln();
+            let weight_fast = if ln_tau <= pivot_ln {
+                1.0
+            } else {
+                (-0.5 * (ln_tau - pivot_ln).powi(2)).exp()
+            };
+            let w = pesos[i] * weight_fast;
+            if w == 0.0 {
+                continue;
+            }
+            let e = w * s.signal.abs();
+            total_e += e;
+            weighted_ln += e * ln_tau;
+        }
+        if total_e > 1e-12 {
+            (weighted_ln / total_e)
+                .exp()
+                .clamp(TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS)
+        } else {
+            TAU_ANCHOR_FAST_MS
+        }
+    }
+
+    fn macro_resonant_antiguo_e3(spec: &TemporalSpectrum) -> f64 {
+        let pesos = spec.pesos_espectrales();
+        let pivot_ln = resonant_con_pesos_antiguo_e3(spec, &pesos).ln();
+        let mut total_e = 0.0;
+        let mut weighted_ln = 0.0;
+        for (i, s) in spec.scales.iter().enumerate() {
+            let ln_tau = s.tau_ms.max(1e-6).ln();
+            let weight_slow = if ln_tau >= pivot_ln {
+                1.0
+            } else {
+                (-0.5 * (pivot_ln - ln_tau).powi(2)).exp()
+            };
+            let w = pesos[i] * weight_slow;
+            if w == 0.0 {
+                continue;
+            }
+            let e = w * s.signal.abs();
+            total_e += e;
+            weighted_ln += e * ln_tau;
+        }
+        if total_e > 1e-12 {
+            (weighted_ln / total_e)
+                .exp()
+                .clamp(TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS)
+        } else {
+            14_400_000.0
+        }
+    }
+
+    // Copia literal del codigo viejo para la comparacion bit a bit: se conserva tal cual.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn regress_log_log_antiguo_e3(spec: &TemporalSpectrum, p: u32) -> Option<(f64, usize)> {
+        let resolucion = spec.cached_resolucion_ms;
+        let mut n_eff = 0.0f64;
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut sxx = 0.0;
+        let mut sxy = 0.0;
+        for (i, s) in spec.scales.iter().enumerate() {
+            if s.tau_ms < resolucion {
+                continue;
+            }
+            let mass = spec.cached_mass[i];
+            let w = peso_masa_continuo(mass);
+            if w <= 1e-9 {
+                continue;
+            }
+            let m = spec.dev_moment_by(p, s, mass);
+            if !(m > 0.0) || !m.is_finite() {
+                continue;
+            }
+            let x = s.tau_ms.ln();
+            let y = m.ln();
+            n_eff += w;
+            sx += w * x;
+            sy += w * y;
+            sxx += w * x * x;
+            sxy += w * x * y;
+        }
+        if n_eff < 4.0 {
+            return None;
+        }
+        let denom = n_eff * sxx - sx * sx;
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        Some(((n_eff * sxy - sx * sy) / denom, n_eff.round() as usize))
+    }
+
+    // Copia literal del codigo viejo para la comparacion bit a bit: se conserva tal cual.
+    #[allow(clippy::manual_clamp)]
+    fn structure_functions_antiguo_e3(spec: &TemporalSpectrum) -> Option<StructureFunctions> {
+        let (z2, n) = regress_log_log_antiguo_e3(spec, 2)?;
+        let (z3, _) = regress_log_log_antiguo_e3(spec, 3)?;
+        Some(StructureFunctions {
+            zeta2: z2,
+            zeta3: z3,
+            intermittency: (1.5 * z2 - z3).max(0.0).min(1.0),
+            usable_scales: n,
+        })
+    }
+
+    #[test]
+    fn espec3_bit_a_bit() {
+        let mut rng: u64 = 0x243F6A8885A308D3;
+        for _serie in 0..620 {
+            let mut nuevo = TemporalSpectrum::new();
+            let mut viejo = TemporalSpectrum::new();
+            let mut price = 20_000.0 + lcg_f64(&mut rng) * 90_000.0;
+            let mut ts: u64 = 1_700_000_000_000 + lcg_u64(&mut rng) % 100_000;
+            let n = 40 + (lcg_u64(&mut rng) % 80) as usize;
+            for _ in 0..n {
+                let modo = lcg_u64(&mut rng) % 8;
+                let dt = match modo {
+                    0 => 0,
+                    1 => 1,
+                    2 | 3 => 1 + lcg_u64(&mut rng) % 250,
+                    4 | 5 => 250 + lcg_u64(&mut rng) % 120_000,
+                    _ => 120_000 + lcg_u64(&mut rng) % 30_000_000,
+                };
+                ts = ts.wrapping_add(dt);
+                let shock = (lcg_f64(&mut rng) - 0.5) * 0.02;
+                let jump = if lcg_u64(&mut rng).is_multiple_of(23) {
+                    (lcg_f64(&mut rng) - 0.5) * 0.15
+                } else {
+                    0.0
+                };
+                price = (price * (1.0 + shock + jump)).max(1.0);
+                nuevo.update(price, ts);
+                update_antiguo_e3(&mut viejo, price, ts);
+                comparar_estado(&nuevo, &viejo);
+                comparar_lectores(&nuevo, &viejo);
+                if lcg_u64(&mut rng).is_multiple_of(97) {
+                    nuevo.update(-1.0, ts);
+                    update_antiguo_e3(&mut viejo, -1.0, ts);
+                    comparar_estado(&nuevo, &viejo);
+                }
+            }
+        }
+    }
+}
