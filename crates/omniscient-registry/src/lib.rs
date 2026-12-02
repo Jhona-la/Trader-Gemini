@@ -4,6 +4,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -107,6 +108,86 @@ struct HotEntry {
     gen: u64,
 }
 
+/// P2a.1: multiplicador impar de 64 bits estilo FxHash para dispersar la cache
+/// privada `hot` sin dependencias externas ni `unsafe`.
+const HOT_HASH_K: u64 = 0x517cc1b727220a95;
+
+/// P2a.1: hasher rapido sin estado aleatorio para la cache privada `hot` de
+/// `OmniscientRegistry` (nunca iterada, ni usada en `Debug` ni serializacion).
+#[derive(Clone, Default)]
+struct HotHasher {
+    hash: u64,
+}
+
+impl HotHasher {
+    #[inline(always)]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(HOT_HASH_K);
+    }
+}
+
+impl Hasher for HotHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let h = self.hash ^ (self.hash >> 32);
+        h.wrapping_mul(HOT_HASH_K)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add_word(u64::from_le_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            tail |= (rem.len() as u64) << 56;
+            self.add_word(tail);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+/// P2a.1: constructor del hasher `HotHasher` para la cache `hot`.
+#[derive(Clone, Copy, Default, Debug)]
+struct HotBuildHasher;
+
+impl BuildHasher for HotBuildHasher {
+    type Hasher = HotHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        HotHasher { hash: 0 }
+    }
+}
+
 /// D148 — resultado de una consulta a la caché caliente.
 enum HotLookup {
     /// Parámetro presente: Arc idéntico al del mapa.
@@ -129,7 +210,7 @@ pub struct OmniscientRegistry {
     /// D148: caché caliente nombre→Parameter como espejo de sólo lectura
     /// del `SkipMap`. Leer el `Arc` cacheado equivale a buscar en el mapa:
     /// el valor se lee del mismo `AtomicU64`, bit a bit.
-    hot: ArcSwap<HashMap<Box<str>, HotEntry>>,
+    hot: ArcSwap<HashMap<Box<str>, HotEntry, HotBuildHasher>>,
     /// REG1: generacion estructural del mapa; sube en cada alta de clave.
     /// Los ParameterHandle la comparan para detectar un Parameter sustituido.
     generation: AtomicU64,
@@ -224,7 +305,7 @@ impl OmniscientRegistry {
             map: SkipMap::new(),
             active_event_time_ms: AtomicI64::new(0),
             insert_gen: AtomicU64::new(0),
-            hot: ArcSwap::from_pointee(HashMap::new()),
+            hot: ArcSwap::from_pointee(HashMap::with_hasher(HotBuildHasher)),
             generation: AtomicU64::new(0),
         }
     }
@@ -943,6 +1024,19 @@ impl OmniscientRegistry {
         }
     }
 
+    /// P2a.2: consulta `slot` sin formatear clave compuesta ni tocar `SkipMap`.
+    /// Devuelve `Some(Some(v))` para `Present` (lectura atomica viva del `AtomicU64`),
+    /// `Some(None)` para `Absent(g)` vigente (`g == self.generation()`), o `None` si
+    /// `slot` esta `Empty` o su ausencia quedo obsoleta y requiere `format_*` + `read_level`.
+    #[inline(always)]
+    fn try_read_level_fast(&self, slot: &ReadLevel) -> Option<Option<f64>> {
+        match slot {
+            ReadLevel::Present(h) => Some(Some(h.param.get_value())),
+            ReadLevel::Absent(g) if *g == self.generation() => Some(None),
+            _ => None,
+        }
+    }
+
     /// REG2: `get_value_or` con slot cacheado; mismo contrato (Some finito o
     /// default; un valor no finito NO se cachea como ausente: se relee siempre).
     #[inline]
@@ -965,13 +1059,16 @@ impl OmniscientRegistry {
         coin_slot: &mut ReadLevel,
         global_slot: &mut ReadLevel,
     ) -> f64 {
-        let coin_v = format_coin_key(coin_id, name, |key| self.read_level(key, &mut *coin_slot));
+        let coin_v = match self.try_read_level_fast(coin_slot) {
+            Some(cached) => cached,
+            None => format_coin_key(coin_id, name, |key| self.read_level(key, coin_slot)),
+        };
         if let Some(v) = coin_v {
             if v.is_finite() {
                 return v;
             }
         }
-        if let Some(v) = self.read_level(name, &mut *global_slot) {
+        if let Some(v) = self.read_level(name, global_slot) {
             if v.is_finite() {
                 return v;
             }
@@ -989,7 +1086,10 @@ impl OmniscientRegistry {
         default: f64,
         coin_slot: &mut ReadLevel,
     ) -> f64 {
-        let v = format_coin_key(coin_id, name, |key| self.read_level(key, &mut *coin_slot));
+        let v = match self.try_read_level_fast(coin_slot) {
+            Some(cached) => cached,
+            None => format_coin_key(coin_id, name, |key| self.read_level(key, coin_slot)),
+        };
         match v {
             Some(x) if x.is_finite() => x,
             _ => default,
@@ -1008,15 +1108,16 @@ impl OmniscientRegistry {
         sym_slot: &mut ReadLevel,
         global_slot: &mut ReadLevel,
     ) -> f64 {
-        let sym_v = format_scoped_key(symbol, "_", name, |key| {
-            self.read_level(key, &mut *sym_slot)
-        });
+        let sym_v = match self.try_read_level_fast(sym_slot) {
+            Some(cached) => cached,
+            None => format_scoped_key(symbol, "_", name, |key| self.read_level(key, sym_slot)),
+        };
         if let Some(v) = sym_v {
             if v.is_finite() {
                 return v;
             }
         }
-        if let Some(v) = self.read_level(name, &mut *global_slot) {
+        if let Some(v) = self.read_level(name, global_slot) {
             if v.is_finite() {
                 return v;
             }
@@ -1718,5 +1819,531 @@ mod tests {
             ausentes_hot_nuevo > 0,
             "debe ejercitar Hit::Absent en get_value_raw"
         );
+    }
+
+    /// TENSOR-P2a: copia literal de `get_for_coin_or_cached` anterior a P2a.2.
+    fn get_for_coin_or_cached_antiguo_p2a(
+        reg: &OmniscientRegistry,
+        coin_id: usize,
+        name: &str,
+        default: f64,
+        coin_slot: &mut ReadLevel,
+        global_slot: &mut ReadLevel,
+    ) -> f64 {
+        let coin_v = format_coin_key(coin_id, name, |key| reg.read_level(key, &mut *coin_slot));
+        if let Some(v) = coin_v {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        if let Some(v) = reg.read_level(name, &mut *global_slot) {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        default
+    }
+
+    /// TENSOR-P2a: copia literal de `get_for_coin_strict_or_cached` anterior a P2a.2.
+    fn get_for_coin_strict_or_cached_antiguo_p2a(
+        reg: &OmniscientRegistry,
+        coin_id: usize,
+        name: &str,
+        default: f64,
+        coin_slot: &mut ReadLevel,
+    ) -> f64 {
+        let v = format_coin_key(coin_id, name, |key| reg.read_level(key, &mut *coin_slot));
+        match v {
+            Some(x) if x.is_finite() => x,
+            _ => default,
+        }
+    }
+
+    /// TENSOR-P2a: copia literal de `get_scoped_value_or_cached` anterior a P2a.2.
+    fn get_scoped_value_or_cached_antiguo_p2a(
+        reg: &OmniscientRegistry,
+        symbol: &str,
+        name: &str,
+        default: f64,
+        sym_slot: &mut ReadLevel,
+        global_slot: &mut ReadLevel,
+    ) -> f64 {
+        let sym_v = format_scoped_key(symbol, "_", name, |key| reg.read_level(key, &mut *sym_slot));
+        if let Some(v) = sym_v {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        if let Some(v) = reg.read_level(name, &mut *global_slot) {
+            if v.is_finite() {
+                return v;
+            }
+        }
+        default
+    }
+
+    fn assert_read_level_eq(a: &ReadLevel, b: &ReadLevel, ctx: &str) {
+        match (a, b) {
+            (ReadLevel::Empty, ReadLevel::Empty) => {}
+            (ReadLevel::Absent(ga), ReadLevel::Absent(gb)) => {
+                assert_eq!(ga, gb, "{ctx}: Absent gen {ga} vs {gb}");
+            }
+            (ReadLevel::Present(ha), ReadLevel::Present(hb)) => {
+                assert_eq!(
+                    ha.generation, hb.generation,
+                    "{ctx}: Present gen {} vs {}",
+                    ha.generation, hb.generation
+                );
+                assert_eq!(
+                    ha.param.name, hb.param.name,
+                    "{ctx}: Present name {} vs {}",
+                    ha.param.name, hb.param.name
+                );
+                assert_eq!(
+                    ha.param.get_value().to_bits(),
+                    hb.param.get_value().to_bits(),
+                    "{ctx}: Present value bits"
+                );
+            }
+            _ => panic!("{ctx}: variante ReadLevel discrepa"),
+        }
+    }
+
+    fn clasificar_lectura_p2a(
+        slot: &ReadLevel,
+        gen_actual: u64,
+        present: &mut usize,
+        absent: &mut usize,
+        fallos: &mut usize,
+    ) {
+        match slot {
+            ReadLevel::Present(_) => *present += 1,
+            ReadLevel::Absent(g) if *g == gen_actual => *absent += 1,
+            _ => *fallos += 1,
+        }
+    }
+
+    #[test]
+    fn tensorp2a_lecturas_cached_bit_a_bit() {
+        const N_COINS: usize = 3;
+        const KEYS: [&str; 16] = [
+            "k0",
+            "k1",
+            "k2",
+            "k3",
+            "k4",
+            "k5",
+            "k6",
+            "k7",
+            "k8",
+            "k9",
+            "k10",
+            "k11",
+            "k12",
+            "k13",
+            "k14",
+            "clave_larga_para_superar_el_buffer_de_noventa_y_seis_bytes_en_format_scoped_key_y_coin_key_0123456789",
+        ];
+        const SYMS: [&str; 3] = ["BTCUSDT", "ETHUSDT", ""];
+        const DEFAULTS: [f64; 5] = [0.0, -0.0, f64::NAN, f64::INFINITY, -7.25];
+        const ESPECIALES: [f64; 7] = [
+            f64::NAN,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            1.5,
+            -2.25,
+        ];
+
+        let r_viejo = OmniscientRegistry::new();
+        let r_nuevo = OmniscientRegistry::new();
+        r_viejo.update_event_time(1_700_000_000_000);
+        r_nuevo.update_event_time(1_700_000_000_000);
+
+        let mut c_slots_v = vec![vec![ReadLevel::Empty; KEYS.len()]; N_COINS];
+        let mut c_slots_n = vec![vec![ReadLevel::Empty; KEYS.len()]; N_COINS];
+        let mut s_slots_v = vec![vec![ReadLevel::Empty; KEYS.len()]; SYMS.len()];
+        let mut s_slots_n = vec![vec![ReadLevel::Empty; KEYS.len()]; SYMS.len()];
+        let mut g_slots_v = vec![ReadLevel::Empty; KEYS.len()];
+        let mut g_slots_n = vec![ReadLevel::Empty; KEYS.len()];
+
+        let mut state: u64 = 0x5851f42d4c957f2d;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+
+        let mut present_hits = 0usize;
+        let mut absent_hits = 0usize;
+        let mut fallos = 0usize;
+        let mut ops = 0usize;
+        let mut gen_anterior = r_nuevo.generation();
+        let mut subidas_gen = 0usize;
+
+        for step in 0..3600u64 {
+            match step {
+                800 => {
+                    r_viejo.set(KEYS[10], -0.0);
+                    r_nuevo.set(KEYS[10], -0.0);
+                    ops += 1;
+                }
+                1400 => {
+                    r_viejo.set_for_coin(1, KEYS[11], 77.5);
+                    r_nuevo.set_for_coin(1, KEYS[11], 77.5);
+                    ops += 1;
+                }
+                2000 => {
+                    r_viejo.set_scoped(SYMS[0], KEYS[12], f64::NAN);
+                    r_nuevo.set_scoped(SYMS[0], KEYS[12], f64::NAN);
+                    ops += 1;
+                }
+                2600 => {
+                    r_viejo.set_scoped(SYMS[0], KEYS[12], 88.25);
+                    r_nuevo.set_scoped(SYMS[0], KEYS[12], 88.25);
+                    ops += 1;
+                }
+                2900 => {
+                    r_viejo.set_for_coin(0, KEYS[15], -0.0);
+                    r_nuevo.set_for_coin(0, KEYS[15], -0.0);
+                    ops += 1;
+                }
+                _ => {}
+            }
+
+            let op = next() % 10;
+            let val = if next() % 4 == 0 {
+                ESPECIALES[(next() as usize) % ESPECIALES.len()]
+            } else {
+                let unit = (next() as f64) / ((1u64 << 53) as f64);
+                unit * 200.0 - 100.0
+            };
+
+            match op {
+                0 => {
+                    let k = KEYS[(next() as usize) % 10];
+                    r_viejo.set(k, val);
+                    r_nuevo.set(k, val);
+                }
+                1 => {
+                    let cid = (next() as usize) % N_COINS;
+                    let k = KEYS[(next() as usize) % 10];
+                    r_viejo.set_for_coin(cid, k, val);
+                    r_nuevo.set_for_coin(cid, k, val);
+                }
+                2 => {
+                    let sym = SYMS[(next() as usize) % SYMS.len()];
+                    let k = KEYS[(next() as usize) % 10];
+                    r_viejo.set_scoped(sym, k, val);
+                    r_nuevo.set_scoped(sym, k, val);
+                }
+                3 => {
+                    let reg_name = format!("reg_p2a_{step}");
+                    assert!(r_viejo
+                        .register(Parameter::new_with_ts(
+                            &reg_name,
+                            ParameterKind::Adaptive,
+                            val,
+                            "p2a",
+                            step as i64,
+                        ))
+                        .is_ok());
+                    assert!(r_nuevo
+                        .register(Parameter::new_with_ts(
+                            &reg_name,
+                            ParameterKind::Adaptive,
+                            val,
+                            "p2a",
+                            step as i64,
+                        ))
+                        .is_ok());
+                }
+                4..=5 => {
+                    let cid = (next() as usize) % N_COINS;
+                    let k_idx = (next() as usize) % KEYS.len();
+                    let k = KEYS[k_idx];
+                    let default = DEFAULTS[(next() as usize) % DEFAULTS.len()];
+                    clasificar_lectura_p2a(
+                        &c_slots_n[cid][k_idx],
+                        r_nuevo.generation(),
+                        &mut present_hits,
+                        &mut absent_hits,
+                        &mut fallos,
+                    );
+                    let viejo = get_for_coin_or_cached_antiguo_p2a(
+                        &r_viejo,
+                        cid,
+                        k,
+                        default,
+                        &mut c_slots_v[cid][k_idx],
+                        &mut g_slots_v[k_idx],
+                    );
+                    let nuevo = r_nuevo.get_for_coin_or_cached(
+                        cid,
+                        k,
+                        default,
+                        &mut c_slots_n[cid][k_idx],
+                        &mut g_slots_n[k_idx],
+                    );
+                    assert_eq!(
+                        viejo.to_bits(),
+                        nuevo.to_bits(),
+                        "step {step} coin_or {cid} {k}"
+                    );
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        r_nuevo.get_for_coin_or(cid, k, default).to_bits(),
+                        "step {step} coin_or parity {cid} {k}"
+                    );
+                    assert_read_level_eq(
+                        &c_slots_v[cid][k_idx],
+                        &c_slots_n[cid][k_idx],
+                        &format!("step {step} coin_slot {cid} {k}"),
+                    );
+                    assert_read_level_eq(
+                        &g_slots_v[k_idx],
+                        &g_slots_n[k_idx],
+                        &format!("step {step} global_slot {k}"),
+                    );
+                }
+                6..=7 => {
+                    let cid = (next() as usize) % N_COINS;
+                    let k_idx = (next() as usize) % KEYS.len();
+                    let k = KEYS[k_idx];
+                    let default = DEFAULTS[(next() as usize) % DEFAULTS.len()];
+                    clasificar_lectura_p2a(
+                        &c_slots_n[cid][k_idx],
+                        r_nuevo.generation(),
+                        &mut present_hits,
+                        &mut absent_hits,
+                        &mut fallos,
+                    );
+                    let viejo = get_for_coin_strict_or_cached_antiguo_p2a(
+                        &r_viejo,
+                        cid,
+                        k,
+                        default,
+                        &mut c_slots_v[cid][k_idx],
+                    );
+                    let nuevo = r_nuevo.get_for_coin_strict_or_cached(
+                        cid,
+                        k,
+                        default,
+                        &mut c_slots_n[cid][k_idx],
+                    );
+                    assert_eq!(
+                        viejo.to_bits(),
+                        nuevo.to_bits(),
+                        "step {step} coin_strict_or {cid} {k}"
+                    );
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        r_nuevo.get_for_coin_strict_or(cid, k, default).to_bits(),
+                        "step {step} coin_strict_or parity {cid} {k}"
+                    );
+                    assert_read_level_eq(
+                        &c_slots_v[cid][k_idx],
+                        &c_slots_n[cid][k_idx],
+                        &format!("step {step} strict coin_slot {cid} {k}"),
+                    );
+                }
+                _ => {
+                    let sym_idx = (next() as usize) % SYMS.len();
+                    let k_idx = (next() as usize) % KEYS.len();
+                    let sym = SYMS[sym_idx];
+                    let k = KEYS[k_idx];
+                    let default = DEFAULTS[(next() as usize) % DEFAULTS.len()];
+                    clasificar_lectura_p2a(
+                        &s_slots_n[sym_idx][k_idx],
+                        r_nuevo.generation(),
+                        &mut present_hits,
+                        &mut absent_hits,
+                        &mut fallos,
+                    );
+                    let viejo = get_scoped_value_or_cached_antiguo_p2a(
+                        &r_viejo,
+                        sym,
+                        k,
+                        default,
+                        &mut s_slots_v[sym_idx][k_idx],
+                        &mut g_slots_v[k_idx],
+                    );
+                    let nuevo = r_nuevo.get_scoped_value_or_cached(
+                        sym,
+                        k,
+                        default,
+                        &mut s_slots_n[sym_idx][k_idx],
+                        &mut g_slots_n[k_idx],
+                    );
+                    assert_eq!(
+                        viejo.to_bits(),
+                        nuevo.to_bits(),
+                        "step {step} scoped_or {sym} {k}"
+                    );
+                    assert_eq!(
+                        nuevo.to_bits(),
+                        r_nuevo.get_scoped_value_or(sym, k, default).to_bits(),
+                        "step {step} scoped_or parity {sym} {k}"
+                    );
+                    assert_read_level_eq(
+                        &s_slots_v[sym_idx][k_idx],
+                        &s_slots_n[sym_idx][k_idx],
+                        &format!("step {step} sym_slot {sym} {k}"),
+                    );
+                    assert_read_level_eq(
+                        &g_slots_v[k_idx],
+                        &g_slots_n[k_idx],
+                        &format!("step {step} scoped global_slot {k}"),
+                    );
+                }
+            }
+            ops += 1;
+            let gen_act = r_nuevo.generation();
+            assert_eq!(
+                r_viejo.generation(),
+                gen_act,
+                "generacion debe coincidir entre registros gemelos en step {step}"
+            );
+            if gen_act > gen_anterior {
+                subidas_gen += 1;
+                gen_anterior = gen_act;
+            }
+        }
+
+        assert!(
+            ops >= 3000,
+            "se requieren >= 3000 operaciones, fueron {ops}"
+        );
+        assert!(subidas_gen > 0, "debe ejercitar subidas de generacion");
+        assert!(present_hits > 0, "debe ejercitar lecturas Present");
+        assert!(absent_hits > 0, "debe ejercitar lecturas Absent");
+        assert!(fallos > 0, "debe ejercitar lecturas con fallo");
+    }
+
+    #[test]
+    fn tensorp2a_hot_hasher_equivalencia_10k() {
+        let mut std_map: HashMap<Box<str>, HotEntry> = HashMap::new();
+        let mut fast_map: HashMap<Box<str>, HotEntry, HotBuildHasher> =
+            HashMap::with_hasher(HotBuildHasher);
+
+        let mut keys: Vec<String> = Vec::with_capacity(12_050);
+        for extra in [
+            "",
+            "a",
+            "\0",
+            "\0\0",
+            "a\0",
+            "1234567",
+            "12345678",
+            "123456789",
+            "0123456789abcdef",
+            "0123456789abcdefg",
+            "senal_alpha_beta_utf8_clave",
+            "clave_larga_mas_de_noventa_y_seis_bytes_para_hasher_hot_sin_truncamiento_y_con_varios_bloques_de_ocho_bytes_0123456789",
+        ] {
+            keys.push(extra.to_string());
+        }
+        for i in 0..12_000usize {
+            let k = match i % 3 {
+                0 => format!("c{}:metric_{i}", i % 19),
+                1 => format!("SYM{}_metric_{i}", i % 11),
+                _ => format!("global_metric_{i}"),
+            };
+            keys.push(k);
+        }
+
+        let especiales = [f64::NAN, -0.0, f64::INFINITY, f64::NEG_INFINITY, 0.0, 3.25];
+        for (idx, k) in keys.iter().enumerate() {
+            let val = especiales[idx % especiales.len()];
+            let p = if idx % 7 == 0 {
+                None
+            } else {
+                Some(Arc::new(Parameter::new_with_ts(
+                    k,
+                    ParameterKind::Adaptive,
+                    val,
+                    "p2a_hash",
+                    idx as i64,
+                )))
+            };
+            let gen = (idx as u64) / 3;
+            std_map.insert(
+                k.as_str().into(),
+                HotEntry {
+                    param: p.clone(),
+                    gen,
+                },
+            );
+            fast_map.insert(k.as_str().into(), HotEntry { param: p, gen });
+        }
+
+        assert_eq!(std_map.len(), fast_map.len());
+        assert!(fast_map.len() >= 10_000);
+
+        for (idx, k) in keys.iter().enumerate().step_by(9) {
+            let gen = 100_000 + idx as u64;
+            let p = Some(Arc::new(Parameter::new_with_ts(
+                k,
+                ParameterKind::Fixed,
+                -(idx as f64) - 0.5,
+                "p2a_hash_upd",
+                gen as i64,
+            )));
+            std_map.insert(
+                k.as_str().into(),
+                HotEntry {
+                    param: p.clone(),
+                    gen,
+                },
+            );
+            fast_map.insert(k.as_str().into(), HotEntry { param: p, gen });
+        }
+
+        for k in &keys {
+            let a = std_map.get(k.as_str());
+            let b = fast_map.get(k.as_str());
+            match (a, b) {
+                (Some(ea), Some(eb)) => {
+                    assert_eq!(ea.gen, eb.gen, "gen discrepa para {k}");
+                    match (&ea.param, &eb.param) {
+                        (None, None) => {}
+                        (Some(pa), Some(pb)) => {
+                            assert_eq!(
+                                pa.get_value().to_bits(),
+                                pb.get_value().to_bits(),
+                                "valor discrepa para {k}"
+                            );
+                        }
+                        _ => panic!("Some vs None en HotEntry para {k}"),
+                    }
+                }
+                _ => panic!("clave faltante para {k}"),
+            }
+        }
+
+        for i in 0..2_000usize {
+            let ausente = format!("no_existe_p2a_{i}");
+            assert!(!std_map.contains_key(ausente.as_str()));
+            assert!(!fast_map.contains_key(ausente.as_str()));
+        }
+
+        let bh1 = HotBuildHasher;
+        let bh2 = HotBuildHasher;
+        assert_eq!(bh1.hash_one(""), bh2.hash_one(""));
+
+        assert_ne!(bh1.hash_one(""), bh1.hash_one("\0"));
+        assert_ne!(bh1.hash_one("\0"), bh1.hash_one("\0\0"));
+        assert_ne!(bh1.hash_one("a"), bh1.hash_one("a\0"));
+
+        let reg = OmniscientRegistry::new();
+        for i in 0..256usize {
+            let k = format!("hot_reg_{i}");
+            let v = if i % 4 == 0 { -0.0 } else { i as f64 * 0.125 };
+            reg.set(&k, v);
+            assert_eq!(reg.get_value_raw(&k).map(f64::to_bits), Some(v.to_bits()));
+            assert_eq!(reg.get_value_fast(&k).map(f64::to_bits), Some(v.to_bits()));
+        }
     }
 }
