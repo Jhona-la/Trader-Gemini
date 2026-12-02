@@ -4850,22 +4850,27 @@ impl GodEngineCore {
                     // #623 (Ola 44 & Antigravity) & Ola Ω146 / LG8-146-05: CONSENSO ESPECTRAL INTEGRAL (15 MOTORES):
                     // Todos los 15 motores con voto_espectral() componen en el consenso espectral
                     // (media ponderada por escala, normalizada) mapeados explícitamente a sus constantes MOTOR_*.
-                    let mut votos_espectrales = [signal_engine::voto_espectral::VotoEspectral::default(); signal_engine::skill_motores::MOTORES];
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_SOMBRA] = voto_sombra;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_SOLITON] = voto_soliton;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_SHOCK] = voto_shock;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_RESONANCIA] = voto_res;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_COAXIAL] = voto_coax;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_HAWKES] = voto_hawkes;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_NASH] = voto_nash;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_FLOW] = voto_flow;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_PERCEPTRON] = voto_perceptron;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_CONFORMAL] = voto_conformal;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_CONFLUENCIA] = voto_confluence;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_TREND_RUNNER] = voto_tr;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_ENTROPIA] = voto_entropy;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_NAVIER_STOKES] = voto_navier;
-                    votos_espectrales[signal_engine::skill_motores::MOTOR_FEYNMAN] = voto_feynman;
+                    // DEPTH2/P2 — literal de array: Rust evalúa los elementos
+                    // de izquierda a derecha (orden i=0..14, el mismo de las
+                    // 15 asignaciones anteriores); un solo slot por motor,
+                    // sin la doble inicialización con default()+sobrescritura.
+                    let votos_espectrales = [
+                        voto_sombra,
+                        voto_soliton,
+                        voto_shock,
+                        voto_res,
+                        voto_coax,
+                        voto_hawkes,
+                        voto_nash,
+                        voto_flow,
+                        voto_perceptron,
+                        voto_conformal,
+                        voto_confluence,
+                        voto_tr,
+                        voto_entropy,
+                        voto_navier,
+                        voto_feynman,
+                    ];
 
                     // #626 (Ola 47, reconciliado con AGY 13/13) & Ola Ω146 (15/15) — PESOS POR
                     // HABILIDAD: el score ocurre AL CIERRE en el camino
@@ -4882,29 +4887,37 @@ impl GodEngineCore {
                                 .re_amar_con_votos(escala, &votos_espectrales);
                         }
                     }
-                    let mut pesos = if coin_id < self.skill_motores.len() {
-                        self.skill_motores[coin_id].pesos()
-                    } else {
-                        [[signal_engine::skill_motores::PISO_EXPLORACION; 32];
-                            signal_engine::skill_motores::MOTORES]
-                    };
-                    // #648/H1 (Ola 48) + F1-018 (Ola Ω150/Ω151) — GATE DE OBSERVABILIDAD BANDA SIMÉTRICA (D-742/CL-32):
-                    // Las escalas por debajo de la resolución efectiva (su masa es copia del último evento)
-                    // Y las escalas seculares superiores a TAU_ANCHOR_SLOW_MS (12 h) votan con peso 0 —
-                    // la composición vale 0 ahí y el dominante las salta.
-                    let (excluidas_inf, excluidas_sup) =
-                        signal_engine::skill_motores::aplicar_gate_observabilidad_banda(
-                            &mut pesos,
-                            spec.resolucion_efectiva_ms(),
-                            quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
-                        );
+                    // DEPTH2/P1 — consenso con gate de observabilidad de banda
+                    // en una sola pasada: con SkillMotores lee cached_pesos por
+                    // referencia (sin copia ni gate mutante); sin él, matriz piso
+                    // + gate + consenso_por_escala como antes.
+                    let (consenso_espectral, excluidas_inf, excluidas_sup) =
+                        if coin_id < self.skill_motores.len() {
+                            self.skill_motores[coin_id].consenso_gateado(
+                                &votos_espectrales,
+                                spec.resolucion_efectiva_ms(),
+                                quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
+                            )
+                        } else {
+                            let mut pesos = [[signal_engine::skill_motores::PISO_EXPLORACION; 32];
+                                signal_engine::skill_motores::MOTORES];
+                            let (ei, es) =
+                                signal_engine::skill_motores::aplicar_gate_observabilidad_banda(
+                                    &mut pesos,
+                                    spec.resolucion_efectiva_ms(),
+                                    quantum_arena::temporal_spectrum::TAU_ANCHOR_SLOW_MS,
+                                );
+                            (
+                                signal_engine::voto_espectral::VotoEspectral::consenso_por_escala(
+                                    &votos_espectrales,
+                                    &pesos,
+                                ),
+                                ei,
+                                es,
+                            )
+                        };
                     let excluidas = excluidas_inf + excluidas_sup;
                     regc!(self, coin_id, "qo_648_esc_excluidas", excluidas as f64);
-                    let consenso_espectral =
-                        signal_engine::voto_espectral::VotoEspectral::consenso_por_escala(
-                            &votos_espectrales,
-                            &pesos,
-                        );
                     if coin_id < self.skill_motores.len() {
                         let (maduros, pmax) = self.skill_motores[coin_id].diagnostico_banda();
                         regc!(self, coin_id, "qo_626_maduros", maduros as f64);

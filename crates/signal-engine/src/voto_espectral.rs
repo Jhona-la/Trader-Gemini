@@ -182,6 +182,53 @@ impl VotoEspectral {
         }
         Self { por_escala }
     }
+
+    /// DEPTH2/P1 — CONSENSO CON GATE DE OBSERVABILIDAD DE BANDA sin copia
+    /// de la matriz de pesos ni pasada de gate separada. Produce el MISMO
+    /// resultado que `aplicar_gate_observabilidad_banda` seguido de
+    /// `consenso_por_escala`: la escala excluida se trata como peso 0.0 en
+    /// todos los motores (misma comparación `!w.is_finite() || w <= 0.0`,
+    /// mismo orden de suma por (k, m)). Devuelve
+    /// `(consenso, excluidas_rapidas, excluidas_lentas)`.
+    pub fn consenso_por_escala_gateado(
+        votos: &[VotoEspectral],
+        pesos: &[[f64; ESCALAS_VOTO]],
+        resolucion_efectiva_ms: f64,
+        tau_max_observable_ms: f64,
+    ) -> (VotoEspectral, usize, usize) {
+        let gate_rapido = resolucion_efectiva_ms.is_finite() && resolucion_efectiva_ms > 0.0;
+        let gate_lento = tau_max_observable_ms.is_finite() && tau_max_observable_ms > 0.0;
+        let mut excluidas_rapidas = 0usize;
+        let mut excluidas_lentas = 0usize;
+        let mut excluida = [false; ESCALAS_VOTO];
+        for (k, flag) in excluida.iter_mut().enumerate() {
+            let tau = quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS[k];
+            let rapida = gate_rapido && tau < resolucion_efectiva_ms;
+            let lenta = gate_lento && tau > tau_max_observable_ms;
+            *flag = rapida || lenta;
+            excluidas_rapidas += usize::from(rapida);
+            excluidas_lentas += usize::from(lenta);
+        }
+        let mut por_escala = [0.0; ESCALAS_VOTO];
+        for (k, salida) in por_escala.iter_mut().enumerate() {
+            let mut suma_w = 0.0f64;
+            let mut suma_wv = 0.0f64;
+            for (v, fila) in votos.iter().zip(pesos.iter()) {
+                let w = if excluida[k] { 0.0 } else { fila[k] };
+                if !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                suma_w += w;
+                suma_wv += w * v.en_escala(k);
+            }
+            *salida = if suma_w > 1e-12 {
+                (suma_wv / suma_w).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        (Self { por_escala }, excluidas_rapidas, excluidas_lentas)
+    }
 }
 
 #[cfg(test)]
@@ -275,5 +322,13 @@ impl VotoEspectral {
             };
         }
         Self { por_escala: arr }
+    }
+
+    /// DEPTH2 — constructor crudo sólo para pruebas: permite votos con
+    /// NaN/±inf/−0.0 para verificar la equivalencia bit a bit de
+    /// `consenso_por_escala_gateado` contra la ruta antigua.
+    #[cfg(test)]
+    pub(crate) fn desde_crudo_test(por_escala: [f64; ESCALAS_VOTO]) -> Self {
+        Self { por_escala }
     }
 }
