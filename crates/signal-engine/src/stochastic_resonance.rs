@@ -611,3 +611,209 @@ mod tensor1_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal de la funcion de evaluacion tal como era en
+    /// 33fad8e8e (padre de 1fc4abc1), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &StochasticResonanceEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        if !engine.params.es_valido() {
+            return 0.0;
+        }
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let registry = match engine.registry.as_ref() {
+            Some(r) => r,
+            None => return 0.0,
+        };
+        let weak_signal = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "weak_alpha_signal",
+                "StochasticResonanceEngine",
+            )
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_imbalance",
+                    "StochasticResonanceEngine",
+                )
+            })
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "alpha_signal",
+                    "StochasticResonanceEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        let noise_variance = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "microstructure_noise_variance",
+                "StochasticResonanceEngine",
+            )
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "tick_variance",
+                    "StochasticResonanceEngine",
+                )
+            })
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "atr_pct",
+                    "StochasticResonanceEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0001);
+
+        if !weak_signal.is_finite() || !noise_variance.is_finite() {
+            return 0.0;
+        }
+
+        let peak_gain = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "stochastic_res_peak_gain",
+                "StochasticResonanceEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.peak_gain);
+        let q_sharpness = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "stochastic_res_q",
+                "StochasticResonanceEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.q_sharpness);
+        let mut active_params = engine.params;
+        let peak_candidate = StochasticResonanceParams {
+            peak_gain,
+            ..active_params
+        };
+        if peak_candidate.es_valido() {
+            active_params = peak_candidate;
+        }
+        let q_candidate = StochasticResonanceParams {
+            q_sharpness,
+            ..active_params
+        };
+        if q_candidate.es_valido() {
+            active_params = q_candidate;
+        }
+
+        StochasticResonanceEngine::amplify_signal_with_params(
+            weak_signal,
+            noise_variance,
+            &active_params,
+        )
+        .clamp(-1.0, 1.0)
+    }
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = StochasticResonanceEngine::new();
+        engine.init(registry.clone()).unwrap();
+
+        // LCG (Numerical Recipes) para Ambitos y valores, incl. -0.0 y NaN.
+        let mut estado: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut prox = move || {
+            estado = estado
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            estado >> 11
+        };
+        let valor = |x: u64| -> f64 {
+            match x % 32 {
+                0 => -0.0,
+                1 => f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                _ => ((x % 2001) as f64 - 1000.0) / 97.0,
+            }
+        };
+        let valor_grande = |x: u64| -> f64 { (x % 4_000_003) as f64 - 2_000_000.0 };
+
+        const MONEDAS: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (11usize, "SOLUSDT"),
+            (5usize, ""),
+            (3usize, "ETHUSDT"),
+        ];
+        const CASOS: usize = 4096;
+
+        let paso = |engine: &StochasticResonanceEngine| {
+            for &(cid, sym) in MONEDAS {
+                let nuevo = engine.evaluate_for_coin(cid, sym).to_bits();
+                let viejo = evaluate_for_coin_antiguo(engine, cid, sym).to_bits();
+                assert_eq!(nuevo, viejo, "cid={cid} sym={sym:?}");
+            }
+        };
+
+        // Arranque en frio, registro vacio.
+        paso(&engine);
+
+        // alpha_signal y atr_pct quedan ausentes. Modo 0: global+scoped; 1: solo scoped BTCUSDT/coin3;
+        // 2: solo global (claves que TENSOR3 fijo como globales).
+        const CLAVES: &[(&str, u8)] = &[
+            ("weak_alpha_signal", 1),
+            ("order_flow_imbalance", 0),
+            ("microstructure_noise_variance", 1),
+            ("tick_variance", 0),
+            ("stochastic_res_peak_gain", 2),
+            ("stochastic_res_q", 0),
+        ];
+
+        for i in 0..CASOS {
+            let x = prox();
+            let v = if i % 11 == 0 {
+                valor_grande(prox())
+            } else {
+                valor(x)
+            };
+            let (clave, modo) = CLAVES[i % CLAVES.len()];
+            let ambito = (i / CLAVES.len()) % 3;
+            match (modo, ambito) {
+                (2, _) => registry.set(clave, v),
+                (0, 0) => registry.set(clave, v),
+                (_, 1) => registry.set_scoped("BTCUSDT", clave, v),
+                (_, 2) => registry.set_for_coin(3usize, clave, v),
+                _ => {}
+            }
+            paso(&engine);
+        }
+    }
+}

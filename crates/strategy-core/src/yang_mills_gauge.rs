@@ -1803,3 +1803,230 @@ mod tensor2_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal de la funcion de evaluacion tal como era en
+    /// 33fad8e8e (padre de 1fc4abc1), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &YangMillsGaugeEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        evaluate_operable_for_coin_antiguo(engine, coin_id, symbol).0
+    }
+    fn evaluate_operable_for_coin_antiguo(
+        engine: &YangMillsGaugeEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> (f64, bool) {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        // R6-C11 / OLA Ω42: Preservar el ámbito por coin_id independientemente de si symbol está vacío,
+        // evitando que caiga al ámbito global ("") sujeto a condición de carrera del último escritor.
+        let cid_opt = Some(coin_id);
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return (0.0, false),
+        };
+
+        let current_opt = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value());
+
+        let current = match current_opt {
+            Some(v) if v.is_finite() => v,
+            _ => return (0.0, false),
+        };
+
+        // Corriente gauge restauradora J_i:
+        // Si J_i > 0, fuerza restauradora alcista; si J_i < 0, fuerza bajista.
+        let voto = current.clamp(-1.0, 1.0);
+        if voto.abs() > 1e-9 {
+            return (voto, true);
+        }
+
+        // G8-OMEGA-05 / LG8-145-01: En producción `engine.num_assets` se inicializa a la capacidad (30);
+        // exigir `active_triangles >= 1.0` garantiza que en replay monoactivo o con < 3 precios
+        // frescos (donde active_triangles == 0.0) Yang-Mills se declare inoperable y no diluya.
+        if engine.num_assets < 3 {
+            return (voto, false);
+        }
+
+        let absent = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current_absent",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0)
+            > 0.5;
+        if absent {
+            return (voto, false);
+        }
+
+        let active_triangles = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_active_triangles",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        (voto, active_triangles >= 1.0)
+    }
+    fn is_operable_for_coin_antiguo(
+        engine: &YangMillsGaugeEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> bool {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = Some(coin_id);
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return false,
+        };
+        let absent = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current_absent",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0)
+            > 0.5;
+        if absent {
+            return false;
+        }
+        let active_triangles = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_active_triangles",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let has_current = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "yang_mills_current",
+                "YangMillsGaugeEngine",
+            )
+            .map(|p| p.get_value())
+            .filter(|v| v.is_finite())
+            .is_some();
+        engine.num_assets >= 3 && has_current && active_triangles >= 1.0
+    }
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = YangMillsGaugeEngine::new(30);
+        engine.init(registry.clone()).unwrap();
+
+        // LCG (Numerical Recipes) para Ambitos y valores, incl. -0.0 y NaN.
+        let mut estado: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut prox = move || {
+            estado = estado
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            estado >> 11
+        };
+        let valor = |x: u64| -> f64 {
+            match x % 32 {
+                0 => -0.0,
+                1 => f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                _ => ((x % 2001) as f64 - 1000.0) / 97.0,
+            }
+        };
+        let valor_grande = |x: u64| -> f64 { (x % 4_000_003) as f64 - 2_000_000.0 };
+
+        const MONEDAS: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (11usize, "SOLUSDT"),
+            (5usize, ""),
+            (3usize, "ETHUSDT"),
+        ];
+        const CASOS: usize = 4096;
+
+        let paso = |engine: &YangMillsGaugeEngine| {
+            for &(cid, sym) in MONEDAS {
+                let (v_nuevo, op_nuevo) = engine.evaluate_operable_for_coin(cid, sym);
+                let (v_viejo, op_viejo) = evaluate_operable_for_coin_antiguo(engine, cid, sym);
+                assert_eq!(
+                    v_nuevo.to_bits(),
+                    v_viejo.to_bits(),
+                    "eval_op v cid={cid} sym={sym:?}"
+                );
+                assert_eq!(op_nuevo, op_viejo, "eval_op op cid={cid} sym={sym:?}");
+                assert_eq!(
+                    engine.evaluate_for_coin(cid, sym).to_bits(),
+                    evaluate_for_coin_antiguo(engine, cid, sym).to_bits(),
+                    "eval cid={cid} sym={sym:?}"
+                );
+                assert_eq!(
+                    engine.is_operable_for_coin(cid, sym),
+                    is_operable_for_coin_antiguo(engine, cid, sym),
+                    "is_op cid={cid} sym={sym:?}"
+                );
+            }
+        };
+
+        // Arranque en frio, registro vacio.
+        paso(&engine);
+
+        // current=0.0 periodico ejercita la rama de triangulos. modo 0 permite escritura global; modo 1 no.
+        // ambito 0: global (solo modo 0), 1: scoped BTCUSDT, 2: coin 3.
+        const CLAVES: &[(&str, u8)] = &[
+            ("yang_mills_current", 0),
+            ("yang_mills_current_absent", 0),
+            ("yang_mills_active_triangles", 1),
+        ];
+
+        for i in 0..CASOS {
+            let x = prox();
+            let v = if i % 11 == 0 {
+                valor_grande(prox())
+            } else {
+                valor(x)
+            };
+            let (clave, modo) = CLAVES[i % CLAVES.len()];
+            let ambito = (i / CLAVES.len()) % 3;
+            match (modo, ambito) {
+                (2, _) => registry.set(clave, v),
+                (0, 0) => registry.set(clave, v),
+                (_, 1) => registry.set_scoped("BTCUSDT", clave, v),
+                (_, 2) => registry.set_for_coin(3usize, clave, v),
+                _ => {}
+            }
+            paso(&engine);
+        }
+    }
+}

@@ -503,3 +503,148 @@ mod tensor2_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal de la funcion de evaluacion tal como era en
+    /// 33fad8e8e (padre de 1fc4abc1), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &ProyeccionEspectralEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        evaluate_operable_for_coin_antiguo(engine, coin_id, symbol).0
+    }
+    fn evaluate_operable_for_coin_antiguo(
+        engine: &ProyeccionEspectralEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> (f64, bool) {
+        let Some(masa) = engine.lee(coin_id, symbol, "espectral_masa_resuelta") else {
+            return (0.0, false);
+        };
+
+        // F1-124: Uso directo de engine.params (erradicadas sondas inertes de masa_minima/plena sin escritor)
+        let weight = engine.params.compute_weight(masa);
+        if weight <= 0.0 {
+            return (0.0, false);
+        }
+
+        let (Some(senal), Some(conc)) = (
+            engine.lee(coin_id, symbol, "espectral_senal_proyectada"),
+            engine.lee(coin_id, symbol, "espectral_concentracion"),
+        ) else {
+            return (0.0, true);
+        };
+        if !senal.is_finite() || !conc.is_finite() {
+            return (0.0, true);
+        }
+        (
+            (senal * conc.clamp(0.0, 1.0) * weight).clamp(-1.0, 1.0),
+            true,
+        )
+    }
+    fn is_operable_for_coin_antiguo(
+        engine: &ProyeccionEspectralEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> bool {
+        let Some(masa) = engine.lee(coin_id, symbol, "espectral_masa_resuelta") else {
+            return false;
+        };
+        engine.params.compute_weight(masa) > 0.0
+    }
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = ProyeccionEspectralEngine::new();
+        engine.init(registry.clone()).unwrap();
+
+        // LCG (Numerical Recipes) para Ambitos y valores, incl. -0.0 y NaN.
+        let mut estado: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut prox = move || {
+            estado = estado
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            estado >> 11
+        };
+        let valor = |x: u64| -> f64 {
+            match x % 32 {
+                0 => -0.0,
+                1 => f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                _ => ((x % 2001) as f64 - 1000.0) / 97.0,
+            }
+        };
+        let valor_grande = |x: u64| -> f64 { (x % 4_000_003) as f64 - 2_000_000.0 };
+
+        const MONEDAS: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (11usize, "SOLUSDT"),
+            (5usize, ""),
+            (3usize, "ETHUSDT"),
+        ];
+        const CASOS: usize = 4096;
+
+        let paso = |engine: &ProyeccionEspectralEngine| {
+            for &(cid, sym) in MONEDAS {
+                let (v_nuevo, op_nuevo) = engine.evaluate_operable_for_coin(cid, sym);
+                let (v_viejo, op_viejo) = evaluate_operable_for_coin_antiguo(engine, cid, sym);
+                assert_eq!(
+                    v_nuevo.to_bits(),
+                    v_viejo.to_bits(),
+                    "eval_op v cid={cid} sym={sym:?}"
+                );
+                assert_eq!(op_nuevo, op_viejo, "eval_op op cid={cid} sym={sym:?}");
+                assert_eq!(
+                    engine.evaluate_for_coin(cid, sym).to_bits(),
+                    evaluate_for_coin_antiguo(engine, cid, sym).to_bits(),
+                    "eval cid={cid} sym={sym:?}"
+                );
+                assert_eq!(
+                    engine.is_operable_for_coin(cid, sym),
+                    is_operable_for_coin_antiguo(engine, cid, sym),
+                    "is_op cid={cid} sym={sym:?}"
+                );
+            }
+        };
+
+        // Arranque en frio, registro vacio.
+        paso(&engine);
+
+        // masa solo scoped: el resto de ambitos ejercita la salida (0.0,false). modo 0 permite escritura global; modo 1 no.
+        // ambito 0: global (solo modo 0), 1: scoped BTCUSDT, 2: coin 3.
+        const CLAVES: &[(&str, u8)] = &[
+            ("espectral_masa_resuelta", 1),
+            ("espectral_senal_proyectada", 0),
+            ("espectral_concentracion", 0),
+        ];
+
+        for i in 0..CASOS {
+            let x = prox();
+            let v = if i % 11 == 0 {
+                valor_grande(prox())
+            } else {
+                valor(x)
+            };
+            let (clave, modo) = CLAVES[i % CLAVES.len()];
+            let ambito = (i / CLAVES.len()) % 3;
+            match (modo, ambito) {
+                (2, _) => registry.set(clave, v),
+                (0, 0) => registry.set(clave, v),
+                (_, 1) => registry.set_scoped("BTCUSDT", clave, v),
+                (_, 2) => registry.set_for_coin(3usize, clave, v),
+                _ => {}
+            }
+            paso(&engine);
+        }
+    }
+}
