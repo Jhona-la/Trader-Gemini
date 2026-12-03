@@ -45,6 +45,8 @@ pub struct OmsSession {
     /// DEMO-B: la guarda de perdida diaria del perfil `demo-testnet` (una vez). Veta aperturas en
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
+    /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
+    ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
 }
 
 /// DEMO-B (especificacion Demo §B.3): la guarda de perdida diaria de una cuenta, compartida por
@@ -1275,6 +1277,36 @@ pub enum SnapshotStatus {
     Stale,
 }
 
+/// KILL1-b / LOCK1: resumen compacto del ultimo snapshot de reconciliacion no `Stale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumenReconciliacion {
+    pub status: SnapshotStatus,
+    pub open_positions: usize,
+    pub unresolved: usize,
+    pub orphan_orders: usize,
+    pub unresolved_orders: usize,
+    pub pending_regular_orders: usize,
+    pub actualizado_mono: std::time::Instant,
+}
+
+impl ResumenReconciliacion {
+    /// KILL1-b: reconciliacion `Ready`, posterior al disparo, sin ordenes huerfanas,
+    /// sin resolver ni pendientes.
+    pub fn es_listo_sin_pendientes(&self, desde_mono: std::time::Instant) -> bool {
+        self.status == SnapshotStatus::Ready
+            && self.actualizado_mono >= desde_mono
+            && self.unresolved == 0
+            && self.orphan_orders == 0
+            && self.unresolved_orders == 0
+            && self.pending_regular_orders == 0
+    }
+
+    /// LOCK1: reconciliacion `Ready`, posterior al disparo, con 0 posiciones y 0 ordenes.
+    pub fn es_limpio_y_listo(&self, desde_mono: std::time::Instant) -> bool {
+        self.es_listo_sin_pendientes(desde_mono) && self.open_positions == 0
+    }
+}
+
 #[derive(Debug)]
 pub struct SnapshotOutcome {
     pub status: SnapshotStatus,
@@ -1420,7 +1452,35 @@ impl OmsSession {
             refresh_serial: tokio::sync::Mutex::new(()),
             al_cierre_externo: std::sync::OnceLock::new(),
             guarda_diaria: std::sync::OnceLock::new(),
+            ultimo_resumen: Mutex::new(None),
         }
+    }
+
+    /// KILL1-b / LOCK1: ultimo resumen de reconciliacion no `Stale`.
+    pub fn ultimo_resumen(&self) -> Option<ResumenReconciliacion> {
+        *self
+            .ultimo_resumen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn registrar_resumen(&self, outcome: &SnapshotOutcome, open_positions: usize) {
+        if outcome.status == SnapshotStatus::Stale {
+            return;
+        }
+        let mut guard = self
+            .ultimo_resumen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ResumenReconciliacion {
+            status: outcome.status,
+            open_positions,
+            unresolved: outcome.unresolved,
+            orphan_orders: outcome.orphan_orders,
+            unresolved_orders: outcome.unresolved_orders,
+            pending_regular_orders: outcome.pending_regular_orders,
+            actualizado_mono: std::time::Instant::now(),
+        });
     }
 
     /// CAPITAL-UNICO V4H (INV-G): vincula la accion del host ante un cierre externo (una vez).
@@ -1818,6 +1878,31 @@ impl OmsSession {
         arena: &GlobalArena,
         now_ms: u64,
     ) -> SnapshotOutcome {
+        let mut open_positions = usize::MAX;
+        let outcome = self.apply_snapshot_inner(
+            token,
+            positions,
+            orders,
+            fees,
+            arena,
+            now_ms,
+            &mut open_positions,
+        );
+        self.registrar_resumen(&outcome, open_positions);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_snapshot_inner(
+        &self,
+        token: &SessionToken,
+        positions: Result<Vec<PositionRiskEntry>, String>,
+        orders: Result<Vec<OrderAck>, String>,
+        fees: Result<FeeSchedule, String>,
+        arena: &GlobalArena,
+        now_ms: u64,
+        open_positions: &mut usize,
+    ) -> SnapshotOutcome {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.token_is_current(state.generation, token) {
             return SnapshotOutcome::empty(SnapshotStatus::Stale);
@@ -1838,6 +1923,7 @@ impl OmsSession {
             return outcome;
         }
         if token.executor.is_paper_trading() {
+            *open_positions = 0;
             self.reset_fee_requirement(arena, true);
             self.ready.store(true, Ordering::Release);
             return SnapshotOutcome::empty(SnapshotStatus::Ready);
@@ -1868,6 +1954,10 @@ impl OmsSession {
             outcome.error = Some("OMS_FEES_INCOMPLETE_OR_WRONG_SESSION".into());
             return outcome;
         }
+        *open_positions = positions
+            .iter()
+            .filter(|p| !p.position_amt.is_finite() || p.position_amt.abs() > 0.0)
+            .count();
         // Publish this session's complete symbol schedule before authorization. Global legacy
         // maker/taker scalars are not evidence that every symbol has those account rates.
         arena.config.live_fee_schedule.store(Some(Arc::new(fees)));
@@ -2952,5 +3042,43 @@ mod pruebas_ab8 {
         let r = reinicio(cuenta, &ruta);
         assert!(r.is_ok(), "control: reinicio permitido ({r:?})");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill1b_lock1_resumen_reconciliacion_exige_ready_sin_pendientes_y_post_disparo() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(50);
+        let limpio = ResumenReconciliacion {
+            status: SnapshotStatus::Ready,
+            open_positions: 0,
+            unresolved: 0,
+            orphan_orders: 0,
+            unresolved_orders: 0,
+            pending_regular_orders: 0,
+            actualizado_mono: t1,
+        };
+        assert!(limpio.es_listo_sin_pendientes(t0));
+        assert!(limpio.es_limpio_y_listo(t0));
+        // Anterior al disparo -> no cuenta.
+        assert!(!limpio.es_listo_sin_pendientes(t1 + std::time::Duration::from_millis(1)));
+        // Con orden pendiente regular -> tampoco cuenta.
+        let con_pendiente = ResumenReconciliacion {
+            pending_regular_orders: 1,
+            ..limpio
+        };
+        assert!(!con_pendiente.es_listo_sin_pendientes(t0));
+        assert!(!con_pendiente.es_limpio_y_listo(t0));
+        // Con posicion abierta -> valido solo si es 0 para LOCK1.
+        let con_pos = ResumenReconciliacion {
+            open_positions: 1,
+            ..limpio
+        };
+        assert!(!con_pos.es_limpio_y_listo(t0));
+        // Con Blocked -> nunca cuenta.
+        let bloqueado = ResumenReconciliacion {
+            status: SnapshotStatus::Blocked,
+            ..limpio
+        };
+        assert!(!bloqueado.es_listo_sin_pendientes(t0));
     }
 }

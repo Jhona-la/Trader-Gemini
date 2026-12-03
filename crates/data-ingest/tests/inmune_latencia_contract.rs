@@ -35,8 +35,8 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     let h = compacto(HOST);
     let t = tramo(&h, "letstalled=quantum_arena::feed_health::is_stalled();", "letlat_breach=latency_strikes>=3;");
     assert!(
-        t.contains("letciclo=data_ingest::edad_feed::ciclo_strikes(red,espera_local,lat_thresh,stalled,!feed_avanza,);"),
-        "los strikes deben salir de ciclo_strikes con red+reloj, la espera local, el stall y la frescura del feed"
+        t.contains("letciclo=data_ingest::edad_feed::ciclo_strikes_con_edad_actual(red,espera_local,lat_thresh,stalled,!feed_avanza,edad_actual_ms,);"),
+        "los strikes deben salir de ciclo_strikes_con_edad_actual con red+reloj, la espera local, el stall, la frescura del feed y la edad actual"
     );
     assert!(t.contains("letstrikes_previos=latency_strikes;latency_strikes=ciclo.aplicar(strikes_previos);"));
     assert!(t.contains("letred=arena_imm.last_ws_red_reloj_ms.load(Ordering::Relaxed);"));
@@ -54,6 +54,10 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     assert!(t.contains("letconserva=ciclo==data_ingest::edad_feed::CicloStrikes::Conserva;"));
     assert!(t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0{"));
     assert!(t.contains("ifconserva&&feed_avanza&&!stalled{"));
+    assert!(
+        h.contains(".last_ws_event_time_ms.store(0,Ordering::Relaxed);"),
+        "al reconectar el WS debe invalidarse la muestra previa"
+    );
 }
 
 #[test]

@@ -1564,13 +1564,35 @@ fn corr_b4_10_cableado_del_host() {
     );
     // AB8 (H1): la rama `latched` pasa por `vuelta_del_inmune_disparado` (retiro y reintento) antes
     // de su `continue`, sin otro `continue` entre la condicion y la llamada.
+    // KILL1+LOCK1 r3: entre el `.await` de la vuelta y el `continue` de la rama corre la atencion
+    // del candado del operador y del rearme por latencia; ese tramo no salta ni corta la rama.
     let latched = p
         .find("                    if latched {\n")
         .expect("rama latched");
     let vuelta = p.find("quantum_engine::host_oms::vuelta_del_inmune_disparado(&mut productor_diario_imm, async {").expect("vuelta disparada");
-    let sigue = p[vuelta..].find("})\n                        .await;\n                        continue;\n                    }").map(|i| vuelta + i).expect("continue tras la vuelta");
+    let fin_vuelta = p[vuelta..]
+        .find("})\n                        .await;\n")
+        .map(|i| vuelta + i)
+        .expect("await de la vuelta");
+    let sigue = p[fin_vuelta..]
+        .find("                        continue;\n                    }")
+        .map(|i| fin_vuelta + i)
+        .expect("continue tras la vuelta");
+    let tramo = &p[fin_vuelta..sigue];
     assert!(
-        reg < latched && latched < vuelta && vuelta < sigue && sigue < paso,
+        tramo.contains("if hay_candado_operador() {"),
+        "el candado del operador se atiende tras la vuelta"
+    );
+    assert!(
+        !tramo.contains("continue;") && !tramo.contains("break") && !tramo.contains("return"),
+        "nada corta la rama entre la vuelta y su continue"
+    );
+    assert!(
+        reg < latched
+            && latched < vuelta
+            && vuelta < fin_vuelta
+            && fin_vuelta < sigue
+            && sigue < paso,
         "orden del lazo del inmune"
     );
     assert!(

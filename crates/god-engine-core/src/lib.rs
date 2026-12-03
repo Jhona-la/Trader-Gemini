@@ -10755,6 +10755,7 @@ impl GodEngineCore {
 
                 // Zero phantom equity check: si el capital fue liquidado, detener inmediatamente
                 if current_cap <= 0.0 {
+                    self.arena.latch_capital_cero.store(true, Ordering::SeqCst);
                     self.arena.kill_switch_active.store(true, Ordering::SeqCst);
                     return (
                         MultiEventEmissions {

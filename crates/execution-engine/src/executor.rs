@@ -349,6 +349,9 @@ pub struct OrderExecutor {
     max_orders_10s: AtomicUsize,
     max_orders_1m: AtomicUsize,
     kill_switch: AtomicBool,
+    /// KILL1-b: latch exclusivo de latencia; permite rearmar en demo/testnet
+    /// sin tocar otras causas armadas en `kill_switch`.
+    kill_switch_latencia: AtomicBool,
     /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente `mcT_`) de cada padre maker, por su
     /// identidad: el host atribuye padre e hija por su evidencia terminal, sin inferirla.
     hijas_maker: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -535,6 +538,7 @@ impl OrderExecutor {
             max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
             max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
+            kill_switch_latencia: AtomicBool::new(false),
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
@@ -629,8 +633,11 @@ impl OrderExecutor {
             previo.registry(),
             Some(Arc::clone(&arena)),
         );
-        if previo.is_kill_switch_active() {
+        if previo.tiene_latch_no_latencia() {
             nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
         }
         if nuevo.client.get_base_url() != previo.client.get_base_url() {
             return (nuevo, HerenciaDeCuota::OtraUrl);
@@ -661,8 +668,11 @@ impl OrderExecutor {
         mut nuevo: Self,
         arena: std::sync::Arc<quantum_arena::GlobalArena>,
     ) -> (Self, HerenciaDeCuota) {
-        if previo.is_kill_switch_active() {
+        if previo.tiene_latch_no_latencia() {
             nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
         }
         if nuevo.client.get_base_url() != previo.client.get_base_url() {
             return (nuevo, HerenciaDeCuota::OtraUrl);
@@ -1935,15 +1945,54 @@ impl OrderExecutor {
         self.kill_switch.store(false, Ordering::SeqCst);
     }
 
+    /// KILL1-b: arma el latch propio del ejecutor exclusivamente por latencia
+    /// (sin tocar `self.kill_switch`, reservado a causas fijas o patrimoniales).
+    pub fn trigger_kill_switch_por_latencia(&self) {
+        self.kill_switch_latencia.store(true, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: suelta unicamente el latch por latencia de este ejecutor tras
+    /// verificacion de recuperacion; nunca suelta `self.kill_switch`.
+    pub fn soltar_latch_latencia(&self) {
+        self.kill_switch_latencia.store(false, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: `true` si este ejecutor tiene armado un latch no perteneciente
+    /// a latencia (operador, X-009, patrimonial, shutdown o disparo directo).
+    pub fn tiene_latch_fijo_propio(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+    }
+
+    fn tiene_latch_no_latencia(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+            || self.arena.load_full().is_some_and(|arena| {
+                arena.kill_switch_active.load(Ordering::Acquire)
+                    && (!arena.latch_latencia.load(Ordering::Acquire)
+                        || arena.latch_global_fijo.load(Ordering::Acquire)
+                        || arena.latch_degradacion.load(Ordering::Acquire)
+                        || arena.latch_capital_cero.load(Ordering::Acquire)
+                        || arena.latch_patrimonial.load(Ordering::Acquire) != 0)
+            })
+    }
+
+    fn tiene_latch_latencia(&self) -> bool {
+        self.kill_switch_latencia.load(Ordering::Acquire)
+            || self
+                .arena
+                .load_full()
+                .is_some_and(|arena| arena.latch_latencia.load(Ordering::Acquire))
+    }
+
     /// N58: el latch que frena las entradas. Es el de este ejecutor o el de su
     /// arena (`GlobalArena::kill_switch_active`), leído en cada consulta. Así un
     /// latch que la arena recibe después de construir el ejecutor también lo
     /// frena: el sistema inmune durante un cambio en caliente, el núcleo con el
     /// capital agotado o la degradación del demonio de evolución. Ninguno se
-    /// desarma hasta reiniciar.
+    /// desarma hasta reiniciar (salvo `kill_switch_latencia` bajo KILL1-b en demo).
     #[inline(always)]
     fn latch_armado(&self) -> bool {
         self.kill_switch.load(Ordering::Relaxed)
+            || self.kill_switch_latencia.load(Ordering::Relaxed)
             || self
                 .arena
                 .load_full()
@@ -9914,6 +9963,26 @@ mod tests_n26 {
         // Cualquier ejecutor con esa arena, no sólo el sucesor.
         let otro = previo_con(&arena);
         assert!(otro.is_kill_switch_active());
+    }
+
+    #[test]
+    fn kill1b_latch_latencia_cruza_relevo_y_se_suelta_sin_tocar_otra_causa() {
+        let t = T0 + 1;
+        let arena = self::arena();
+        let previo = previo_con(&arena);
+        arena.latch_latencia.store(true, Ordering::SeqCst);
+        arena.kill_switch_active.store(true, Ordering::SeqCst);
+        previo.trigger_kill_switch_por_latencia();
+        let nuevo = sucesor(&previo, &arena);
+        assert!(nuevo.is_kill_switch_active());
+        assert!(!nuevo.tiene_latch_fijo_propio());
+        assert!(matches!(nuevo.check_rate_limits(t), Err(ref e) if e.starts_with("KILL SWITCH")));
+
+        // Si otra causa fija también disparó (`trigger_kill_switch()`), soltar latencia no la desarma.
+        nuevo.trigger_kill_switch();
+        nuevo.soltar_latch_latencia();
+        assert!(nuevo.tiene_latch_fijo_propio());
+        assert!(nuevo.is_kill_switch_active());
     }
 
     /// El limitador local de entradas y las cachés son de cada ejecutor: el

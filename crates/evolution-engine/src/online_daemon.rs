@@ -1563,23 +1563,31 @@ impl LiveEvolutionDaemon {
                         t_stat_opt = Some(t);
                         t_stat_degraded = t <= -2.0;
                     } else if evidence.is_constant_loss() {
+                        self.arena.latch_degradacion.store(true, Ordering::SeqCst);
                         let _ = latch_degradation(&self.arena.kill_switch_active, true);
-                        eprintln!("[ROLLBACK EVIDENCE] Pérdidas constantes detectadas tras 20 operaciones: activando degradación y kill-switch.");
+                        eprintln!(
+                            "[ROLLBACK EVIDENCE] Pérdidas constantes detectadas tras 20 operaciones: activando degradación y kill-switch."
+                        );
                         t_stat_degraded = true;
                     }
                 }
                 Err(error) => {
-                    eprintln!("[ROLLBACK EVIDENCE] Lote inválido: {error:?}; no se inventa un t-stat.");
+                    eprintln!(
+                        "[ROLLBACK EVIDENCE] Lote inválido: {error:?}; no se inventa un t-stat."
+                    );
                 }
             }
         } else if self.post_promo_returns.len() >= 5 {
             // Protección temprana contra pérdidas constantes severas (>= 5 pérdidas consecutivas)
-            if let Ok(evidence) = summarize_returns(&self.post_promo_returns) {
-                if evidence.is_constant_loss() {
-                    let _ = latch_degradation(&self.arena.kill_switch_active, true);
-                    eprintln!("[ROLLBACK EVIDENCE] Racha inicial de pérdidas constantes detectada: activando degradación temprana.");
-                    t_stat_degraded = true;
-                }
+            if let Ok(evidence) = summarize_returns(&self.post_promo_returns)
+                && evidence.is_constant_loss()
+            {
+                self.arena.latch_degradacion.store(true, Ordering::SeqCst);
+                let _ = latch_degradation(&self.arena.kill_switch_active, true);
+                eprintln!(
+                    "[ROLLBACK EVIDENCE] Racha inicial de pérdidas constantes detectada: activando degradación temprana."
+                );
+                t_stat_degraded = true;
             }
         }
 
@@ -1657,7 +1665,9 @@ impl LiveEvolutionDaemon {
             Err(error) => {
                 *self.state.shadow_return_evidence.write() = None;
                 *self.state.shadow_sharpe_ratio.write() = f64::NAN;
-                eprintln!("[EVOLUTION EVIDENCE] Lote inválido: {error:?}; sin búsqueda ni promoción.");
+                eprintln!(
+                    "[EVOLUTION EVIDENCE] Lote inválido: {error:?}; sin búsqueda ni promoción."
+                );
                 return;
             }
         };
@@ -1672,29 +1682,48 @@ impl LiveEvolutionDaemon {
             return;
         }
         let Some(current_shadow_sharpe) = evidence.studentized() else {
-            if evidence.n >= 25 && latch_degradation(&self.arena.kill_switch_active, evidence.is_constant_loss()) {
-                eprintln!("[DRIFT EVIDENCE] Pérdidas constantes observadas: kill-switch armado. No es un p-valor ni un Sharpe.");
+            if evidence.n >= 25 {
+                let degradado = evidence.is_constant_loss();
+                if degradado {
+                    self.arena.latch_degradacion.store(true, Ordering::SeqCst);
+                }
+                if latch_degradation(&self.arena.kill_switch_active, degradado) {
+                    eprintln!(
+                        "[DRIFT EVIDENCE] Pérdidas constantes observadas: kill-switch armado. No es un p-valor ni un Sharpe."
+                    );
+                }
             }
             return; // Zero dispersion cannot feed a fabricated promotion score.
         };
         println!(
             "[ONLINE EVOLUTION] {} deltas de PnL observados; media studentizada descriptiva: {:.2}",
-            self.returns_history.len(), current_shadow_sharpe
+            self.returns_history.len(),
+            current_shadow_sharpe
         );
         // FMT-055/056: smooth only NEW observation revisions. Overlapping windows
         // are not independent evidence; this threshold is a policy, not a p-value.
         if self.returns_history.len() >= 25 {
             if let Err(error) = self.drift_evidence.observe(
-                self.return_observation_revision, current_shadow_sharpe, 0.1,
+                self.return_observation_revision,
+                current_shadow_sharpe,
+                0.1,
             ) {
                 eprintln!("[DRIFT EVIDENCE] Suavizado rechazado: {error:?}");
                 return;
             }
-            self.ewma_sharpe = self.drift_evidence.value().expect("valid evidence initialized EWMA");
-            if latch_degradation(&self.arena.kill_switch_active, self.ewma_sharpe < -1.50) {
+            self.ewma_sharpe = self
+                .drift_evidence
+                .value()
+                .expect("valid evidence initialized EWMA");
+            let degradado = self.ewma_sharpe < -1.50;
+            if degradado {
+                self.arena.latch_degradacion.store(true, Ordering::SeqCst);
+            }
+            if latch_degradation(&self.arena.kill_switch_active, degradado) {
                 println!(
                     "[DRIFT POLICY] EWMA del score {:.2} sobre {} deltas. Kill-switch armado; rearme requiere la autoridad de seguridad.",
-                    self.ewma_sharpe, self.returns_history.len()
+                    self.ewma_sharpe,
+                    self.returns_history.len()
                 );
                 return;
             }

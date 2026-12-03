@@ -3474,6 +3474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rt_handle_for_thread = rt_handle.clone();
         let shutdown_flag = Arc::clone(&shutdown_requested);
         let estado_cola = Arc::clone(&estado_cola);
+        let wake_imm = tx_events.clone();
         move || {
         if let Some(core_ids) = core_affinity::get_core_ids() {
             if core_ids.len() > 1 {
@@ -3636,6 +3637,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
             let buzon_imm = Arc::clone(&buzon_espacio_pico);
             let flujos_imm = Arc::clone(&flujos_externos);
+            let oms_imm = Arc::clone(&oms_session);
+            let demo_imm = is_demo_mode;
+            let rt_rearme_imm = rt_handle.clone();
+            let shutdown_imm = Arc::clone(&shutdown_requested);
             // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
             // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
             let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
@@ -3749,6 +3754,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // I-3a (Línea I): frescura de la edad medida y avisos estrangulados.
                 let reloj_imm = std::time::Instant::now();
                 let mut eventos_publicos_previos: u64 = 0;
+                let mut ultima_recepcion_feed_ms: Option<u64> = None;
+                let mut reconexion_feed_previo_ms: i64 = 0;
                 let mut red_negativa_seguida: u32 = 0;
                 let mut primer_strike_ms: u64 = 0;
                 let mut motivo_ultimo_strike = "";
@@ -3765,6 +3772,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut autoria_del_latch: Option<execution_engine::aplanado_inmune::AutoriaDelDisparo> = None;
                 let mut aviso_aplanado_frenado =
                     telemetry_server::estrangulador::Estrangulador::new(60_000);
+                // KILL1-b: estado del rearme verificado tras LATENCIA (solo demo/testnet).
+                let mut gestor_rearme =
+                    execution_engine::aplanado_inmune::GestorRearmeLatencia::nuevo();
+                let mut disparo_latencia_mono: Option<std::time::Instant> = None;
+                let rearme_refresh_en_curso = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut motivo_latencia_activo = String::new();
+                // LOCK1: apagado ordenado tras STOP_TRADING.LOCK y aplanado confirmado.
+                let mut lock_apagado_pendiente = false;
+                let mut lock_apagado_solicitado = false;
+                let mut lock_disparo_mono: Option<std::time::Instant> = None;
+                let mut ultimo_aviso_lock_apagado: Option<std::time::Instant> = None;
+                let lock_refresh_en_curso = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS,
@@ -3785,6 +3804,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // primer ciclo tras rearmar volvía a aplanar con una sola
                         // muestra lenta, o con un stall puro, que CERT-M4-H04 excluye.
                         latency_strikes = 0;
+                        gestor_rearme.reiniciar_manual();
+                        disparo_latencia_mono = None;
+                        motivo_latencia_activo.clear();
                         // I-10 (N19): el operador toma el control; si el
                         // disparador sigue, el inmune vuelve a aplanar.
                         let aplanado_pendiente = reintento_aplanado.pendiente();
@@ -3879,6 +3901,180 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         })
                         .await;
+                        if hay_candado_operador() {
+                            let ex_lock = exec_imm.load_full();
+                            execution_engine::aplanado_inmune::marcar_lock_fijo(
+                                &arena_imm,
+                                &ex_lock,
+                            );
+                            gestor_rearme.escalar_a_causa_fija();
+                            disparo_latencia_mono = None;
+                            if !lock_apagado_pendiente {
+                                lock_apagado_pendiente = true;
+                                lock_disparo_mono = Some(std::time::Instant::now());
+                            }
+                        } else if gestor_rearme.activo_por_latencia() {
+                            let habilitado = execution_engine::aplanado_inmune::rearme_latencia_habilitado(
+                                demo_imm,
+                                std::env::var("TG_REARME_LATENCIA").ok().as_deref(),
+                            );
+                            let ex_rearme = exec_imm.load_full();
+                            if !habilitado
+                                || otra_causa_sobrevenida_en_latch(
+                                    &puente_imm,
+                                    &arena_imm,
+                                    &buzon_imm,
+                                    &flujos_imm,
+                                    &mut pico_imm,
+                                    &ex_rearme,
+                                )
+                            {
+                                gestor_rearme.escalar_a_causa_fija();
+                                disparo_latencia_mono = None;
+                            } else if let Some(t_disp) = disparo_latencia_mono {
+                                if !reintento_aplanado.pendiente()
+                                    && oms_imm
+                                        .ultimo_resumen()
+                                        .is_none_or(|r| !r.es_listo_sin_pendientes(t_disp))
+                                    && !oms_imm.ocupada(&arena_imm)
+                                    && !rearme_refresh_en_curso.swap(true, Ordering::AcqRel)
+                                {
+                                    let oms_r = Arc::clone(&oms_imm);
+                                    let arena_r = Arc::clone(&arena_imm);
+                                    let busy_r = Arc::clone(&rearme_refresh_en_curso);
+                                    rt_rearme_imm.spawn(async move {
+                                        let _ = oms_r.refresh(&arena_r).await;
+                                        busy_r.store(false, Ordering::Release);
+                                    });
+                                }
+                                let lat_thresh_rearme = arena_imm
+                                    .config
+                                    .latency_ms_panic_threshold
+                                    .load(Ordering::Relaxed)
+                                    .max(50.0) as u64;
+                                let ciclo_sano = ciclo_latencia_sano_para_rearme(
+                                    &arena_imm,
+                                    lat_thresh_rearme,
+                                    &mut eventos_publicos_previos,
+                                );
+                                let reconciliacion_lista = !reintento_aplanado.pendiente()
+                                    && !oms_imm.ocupada(&arena_imm)
+                                    && oms_imm
+                                        .ultimo_resumen()
+                                        .is_some_and(|r| r.es_listo_sin_pendientes(t_disp));
+                                let ahora_ciclo_ms = reloj_imm.elapsed().as_millis() as u64;
+                                let ntp_en_reloj_ms = SINCRONIZADOR_NTP
+                                    .ultimo_acepte_mono()
+                                    .and_then(|t_ntp| t_ntp.checked_duration_since(reloj_imm))
+                                    .map(|d| d.as_millis() as u64);
+                                let ntp_ok = execution_engine::aplanado_inmune::es_ntp_actualizado_en_periodo(
+                                    ahora_ciclo_ms,
+                                    gestor_rearme.ultimo_disparo_ms(),
+                                    ntp_en_reloj_ms,
+                                );
+                                let sin_otra_causa =
+                                    !execution_engine::aplanado_inmune::hay_otra_causa_activa(
+                                        &arena_imm,
+                                        &ex_rearme,
+                                    );
+                                if let Some(ciclos_ok) = gestor_rearme.evaluar_ciclo(
+                                    habilitado,
+                                    ciclo_sano,
+                                    reconciliacion_lista,
+                                    ntp_ok,
+                                    sin_otra_causa,
+                                ) {
+                                    let rearmado = puente_imm.con_equity_del_freno(|_| {
+                                        let ex_actual = exec_imm.load_full();
+                                        if execution_engine::aplanado_inmune::hay_otra_causa_activa(
+                                            &arena_imm,
+                                            &ex_actual,
+                                        ) {
+                                            false
+                                        } else {
+                                            execution_engine::aplanado_inmune::rearmar_solo_latencia(
+                                                &arena_imm,
+                                                &ex_actual,
+                                            )
+                                        }
+                                    });
+                                    if rearmado {
+                                        latched = false;
+                                        autoria_del_latch = None;
+                                        reintento_aplanado.olvidar();
+                                        latency_strikes = 0;
+                                        red_negativa_seguida = 0;
+                                        primer_strike_ms = 0;
+                                        disparo_latencia_mono = None;
+                                        quantum_arena::feed_health::clear();
+                                        gestor_rearme.confirmar_rearme();
+                                        telemetry_server::telemetry_log!(
+                                            "🛡️ [SISTEMA INMUNE] REARME VERIFICADO tras LATENCIA: {} ({} ciclos sanos)",
+                                            motivo_latencia_activo,
+                                            ciclos_ok
+                                        );
+                                        motivo_latencia_activo.clear();
+                                    } else {
+                                        gestor_rearme.escalar_a_causa_fija();
+                                        disparo_latencia_mono = None;
+                                    }
+                                }
+                            }
+                        }
+                        if lock_apagado_pendiente && !lock_apagado_solicitado {
+                            if let Some(t_lock) = lock_disparo_mono {
+                                if !reintento_aplanado.pendiente()
+                                    && !oms_imm.ocupada(&arena_imm)
+                                    && oms_imm
+                                        .ultimo_resumen()
+                                        .is_none_or(|r| !r.es_limpio_y_listo(t_lock))
+                                    && !lock_refresh_en_curso.swap(true, Ordering::AcqRel)
+                                {
+                                    let oms_l = Arc::clone(&oms_imm);
+                                    let arena_l = Arc::clone(&arena_imm);
+                                    let busy_l = Arc::clone(&lock_refresh_en_curso);
+                                    rt_rearme_imm.spawn(async move {
+                                        let _ = oms_l.refresh(&arena_l).await;
+                                        busy_l.store(false, Ordering::Release);
+                                    });
+                                }
+                                let recon_cero = oms_imm
+                                    .ultimo_resumen()
+                                    .is_some_and(|r| r.es_limpio_y_listo(t_lock));
+                                if execution_engine::aplanado_inmune::debe_pedir_apagado_lock(
+                                    true,
+                                    reintento_aplanado.pendiente(),
+                                    recon_cero,
+                                ) {
+                                    lock_apagado_solicitado = true;
+                                    telemetry_server::telemetry_log!(
+                                        "🔒 [LOCK] apagado ordenado solicitado tras aplanado"
+                                    );
+                                    shutdown_imm.store(true, Ordering::SeqCst);
+                                    let _ = wake_imm.try_send(
+                                        data_ingest::cola_ws::MensajeWs::recibido_ahora(vec![0xFF]),
+                                    );
+                                } else {
+                                    // ESTRANGULADO: un aviso por ventana derivada de la
+                                    // cadencia existente TECHO_ESPERA_MS (60 s = 12 ciclos
+                                    // inmune); nunca un numero suelto.
+                                    let ventana = std::time::Duration::from_millis(
+                                        execution_engine::aplanado_inmune::TECHO_ESPERA_MS,
+                                    );
+                                    if ultimo_aviso_lock_apagado
+                                        .is_none_or(|t| t.elapsed() >= ventana)
+                                    {
+                                        ultimo_aviso_lock_apagado =
+                                            Some(std::time::Instant::now());
+                                        telemetry_server::telemetry_log!(
+                                            "🔒 [LOCK] activo: aplanado aun no confirmado (pendiente={}, reconciliacion_lista={}); el proceso sigue vivo con el kill armado reintentando el aplanado",
+                                            reintento_aplanado.pendiente(),
+                                            recon_cero
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
 
@@ -3989,12 +4185,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let feed_avanza = eventos_publicos != eventos_publicos_previos;
                     eventos_publicos_previos = eventos_publicos;
                     let ahora_imm = reloj_imm.elapsed().as_millis() as u64;
-                    let ciclo = data_ingest::edad_feed::ciclo_strikes(
+                    // KILL1-r2 (M1): referencia monotona local de la ultima
+                    // recepcion publica. Sirve de respaldo cuando la proyeccion
+                    // NTP no existe (feed ciego sin ancla NTP). Con NTP presente
+                    // la edad se sigue midiendo como en r1 (bit a bit).
+                    let reconexion_ms =
+                        arena_imm.last_ws_reconexion_srv_ms.load(Ordering::Relaxed);
+                    if feed_avanza {
+                        ultima_recepcion_feed_ms = Some(ahora_imm);
+                    }
+                    if reconexion_ms != reconexion_feed_previo_ms {
+                        reconexion_feed_previo_ms = reconexion_ms;
+                        ultima_recepcion_feed_ms = Some(ahora_imm);
+                    }
+                    let edad_actual_ms = if !feed_avanza {
+                        let ultimo_evento_ms =
+                            arena_imm.last_ws_event_time_ms.load(Ordering::Relaxed);
+                        let referencia_ms = if ultimo_evento_ms > 0 {
+                            ultimo_evento_ms
+                        } else {
+                            reconexion_ms
+                        };
+                        let edad_ntp = if referencia_ms > 0 {
+                            let corr_ntp =
+                                arena_imm.server_time_correction_ms.load(Ordering::Relaxed);
+                            SINCRONIZADOR_NTP.proyeccion_ahora_ms(corr_ntp).map(|ahora_srv| {
+                                u64::try_from(ahora_srv.saturating_sub(referencia_ms))
+                                    .unwrap_or(0)
+                            })
+                        } else {
+                            None
+                        };
+                        edad_ntp.or_else(|| {
+                            ultima_recepcion_feed_ms
+                                .map(|t| ahora_imm.saturating_sub(t))
+                        })
+                    } else {
+                        None
+                    };
+                    let ciclo = data_ingest::edad_feed::ciclo_strikes_con_edad_actual(
                         red,
                         espera_local,
                         lat_thresh,
                         stalled,
                         !feed_avanza,
+                        edad_actual_ms,
                     );
                     let strikes_previos = latency_strikes;
                     latency_strikes = ciclo.aplicar(strikes_previos);
@@ -4121,6 +4356,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // no la exporta al sucesor; el reintento solo corre en el ambito del disparo.
                         let patrimonial = !operator_lock && !lat_breach;
                         let Some((executor, autoria)) = puente_imm.con_equity_del_freno(|_| {
+                            execution_engine::aplanado_inmune::marcar_causa_del_disparo(
+                                &arena_imm,
+                                operator_lock,
+                                insolvent,
+                                dd_breach,
+                                lat_breach,
+                            );
                             execution_engine::aplanado_inmune::comprometer_disparo(
                                 &arena_imm,
                                 || exec_imm.load_full(),
@@ -4205,6 +4447,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await;
                         latched = true;
+                        let ahora_disp_mono = std::time::Instant::now();
+                        let ahora_disp_ms = reloj_imm.elapsed().as_millis() as u64;
+                        let solo_latencia_efectivo = lat_breach
+                            && !operator_lock
+                            && !insolvent
+                            && !dd_breach
+                            && !pico_imm.pico_ilegible
+                            && !execution_engine::aplanado_inmune::hay_otra_causa_activa(
+                                &arena_imm,
+                                &executor,
+                            );
+                        if let Some((conteo, limite)) =
+                            gestor_rearme.registrar_disparo(solo_latencia_efectivo, ahora_disp_ms)
+                        {
+                            execution_engine::aplanado_inmune::marcar_lock_fijo(
+                                &arena_imm,
+                                &executor,
+                            );
+                            telemetry_server::telemetry_log!(
+                                "🚨 [SISTEMA INMUNE] Limite de disparos por LATENCIA alcanzado ({}/{} en {} min): rearme automatico bloqueado hasta reiniciar.",
+                                conteo,
+                                limite,
+                                execution_engine::aplanado_inmune::VENTANA_LIMITE_LATENCIA_MS
+                                    / 60_000,
+                            );
+                        }
+                        if solo_latencia_efectivo && !gestor_rearme.bloqueado_por_limite() {
+                            disparo_latencia_mono = Some(ahora_disp_mono);
+                            motivo_latencia_activo = reason;
+                        } else {
+                            disparo_latencia_mono = None;
+                            motivo_latencia_activo.clear();
+                        }
+                        if operator_lock && !lock_apagado_pendiente {
+                            lock_apagado_pendiente = true;
+                            lock_disparo_mono = Some(ahora_disp_mono);
+                            if !reintento_aplanado.pendiente()
+                                && !oms_imm.ocupada(&arena_imm)
+                                && !lock_refresh_en_curso.swap(true, Ordering::AcqRel)
+                            {
+                                let oms_l = Arc::clone(&oms_imm);
+                                let arena_l = Arc::clone(&arena_imm);
+                                let busy_l = Arc::clone(&lock_refresh_en_curso);
+                                rt_rearme_imm.spawn(async move {
+                                    let _ = oms_l.refresh(&arena_l).await;
+                                    busy_l.store(false, Ordering::Release);
+                                });
+                            }
+                        }
                     }
                 }
             });
@@ -5993,6 +6284,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let centinela_perdido = estado_cola.tomar_reconexion_perdida();
             if es_centinela || centinela_perdido {
                 telemetry_server::telemetry_log!("🧹 [AUTO-HEALING] Reconnect signal received. Resetting feed sequence state (preserving warm multi-scale K-line/ATR estimators)...");
+                // KILL1-a: al reconectar el WS se invalida la muestra previa de latencia/edad
+                // para que un valor congelado anterior al corte no dispare strikes falsos.
+                engine_real
+                    .arena
+                    .last_ws_red_reloj_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_espera_local_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_latency_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_event_time_ms
+                    .store(0, Ordering::Relaxed);
+                let corr_reconn = engine_real
+                    .arena
+                    .server_time_correction_ms
+                    .load(Ordering::Relaxed);
+                let ahora_reconn = Instant::now();
+                let trans_reconn = i64::try_from(
+                    ahora_reconn
+                        .saturating_duration_since(instant_baseline)
+                        .as_millis(),
+                )
+                .unwrap_or(i64::MAX);
+                let now_reconn_ms = epoch_baseline_ms
+                    .saturating_add(corr_reconn)
+                    .saturating_add(trans_reconn);
+                engine_real
+                    .arena
+                    .last_ws_reconexion_srv_ms
+                    .store(now_reconn_ms, Ordering::Relaxed);
                 engine_real.reset_engines();
                 // CERT-M1-H02: resetear el guard de secuencia del libro —
                 // sin esto, cada símbolo descartaba hasta 50 mensajes depth
@@ -6233,6 +6560,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .arena
                     .last_ws_espera_local_ms
                     .store(edad.espera_local_ms.max(0) as u64, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_event_time_ms
+                    .store(event_time, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_reconexion_srv_ms
+                    .store(0, Ordering::Relaxed);
                 engine_real
                     .arena
                     .ws_eventos_publicos
@@ -8156,6 +8491,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     arena_clone.kill_switch_active.store(true, Ordering::SeqCst);
                                                     // V4L (L-F6): causa global (posicion desnuda): cruza relevos (N58).
                                                     arena_clone.latch_global.store(true, Ordering::SeqCst);
+                                                    arena_clone.latch_global_fijo.store(true, Ordering::SeqCst);
                                                     // CL-44 (ADR-0015): el latch no abandona
                                                     // la posición. El vigilante la audita en
                                                     // 5 s: re-bracket o, con rechazos
@@ -8934,6 +9270,88 @@ fn operator_lock_exists() -> bool {
         std::path::Path::new(""),
         exe.as_deref().and_then(std::path::Path::parent),
     )
+}
+
+fn hay_candado_operador() -> bool {
+    operator_lock_exists()
+}
+
+/// KILL1-b: evalua si el ciclo actual del feed publico es sano para contar hacia el rearme
+/// (nuevas muestras publicas, sin stall ni atraso, con `red+reloj` y edad bajo umbral).
+fn ciclo_latencia_sano_para_rearme(
+    arena: &quantum_arena::GlobalArena,
+    lat_thresh: u64,
+    eventos_publicos_previos: &mut u64,
+) -> bool {
+    let red = arena.last_ws_red_reloj_ms.load(Ordering::Relaxed);
+    let espera_local = arena.last_ws_espera_local_ms.load(Ordering::Relaxed);
+    let eventos_publicos = arena.ws_eventos_publicos.load(Ordering::Relaxed);
+    let feed_avanza = eventos_publicos != *eventos_publicos_previos;
+    *eventos_publicos_previos = eventos_publicos;
+    let stall_activo = quantum_arena::feed_health::is_stalled();
+    let ciclo = data_ingest::edad_feed::ciclo_strikes_con_edad_actual(
+        red,
+        espera_local,
+        lat_thresh,
+        stall_activo,
+        !feed_avanza,
+        None,
+    );
+    if !feed_avanza || ciclo != data_ingest::edad_feed::CicloStrikes::Reinicia {
+        return false;
+    }
+    let ultimo_evento_ms = arena.last_ws_event_time_ms.load(Ordering::Relaxed);
+    if ultimo_evento_ms > 0 {
+        let corr_ntp = arena.server_time_correction_ms.load(Ordering::Relaxed);
+        if let Some(ahora_srv) = SINCRONIZADOR_NTP.proyeccion_ahora_ms(corr_ntp) {
+            let edad_viva_ms =
+                u64::try_from(ahora_srv.saturating_sub(ultimo_evento_ms)).unwrap_or(0);
+            if edad_viva_ms > lat_thresh {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// KILL1-b: comprueba durante el latch por latencia si aparecio candado del operador,
+/// insolvencia, drawdown o pico ilegible. Devuelve `true` si aparecio otra causa.
+fn otra_causa_sobrevenida_en_latch(
+    puente: &execution_engine::puente_cuenta::PuenteCuenta,
+    arena: &quantum_arena::GlobalArena,
+    buzon: &std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>,
+    flujos: &std::sync::Mutex<risk_engine::drawdown::FlujosExternos>,
+    pico: &mut quantum_engine::host_oms::PicoDelInmune,
+    ejecutor: &Arc<execution_engine::executor::OrderExecutor>,
+) -> bool {
+    let paso = quantum_engine::host_oms::paso_del_freno_del_inmune(
+        puente,
+        arena,
+        buzon,
+        flujos,
+        pico,
+        aplicar_arranque_pico,
+    );
+    let freno = risk_engine::drawdown::freno_duro(arena, paso.pico, paso.cap);
+    let insolvent = paso.cap <= 0.0;
+    let dd_breach = freno.echado();
+    if insolvent || dd_breach {
+        let ambito = paso.ambito;
+        let _ = puente.con_equity_del_freno(|_| {
+            execution_engine::aplanado_inmune::marcar_causa_del_disparo(
+                arena, false, insolvent, dd_breach, false,
+            );
+            execution_engine::aplanado_inmune::comprometer_disparo(
+                arena,
+                || Arc::clone(ejecutor),
+                Some(ambito),
+            )
+        });
+        return true;
+    }
+    pico.pico_ilegible
+        || hay_candado_operador()
+        || execution_engine::aplanado_inmune::hay_otra_causa_activa(arena, ejecutor)
 }
 
 /// X-016: tau legible para telemetría (ms → s/min/h/d legible).
@@ -9966,6 +10384,44 @@ mod tests {
             assert_eq!(usos_que_deciden(&p, "CONTADORES_DEMO"), Vec::<String>::new());
             let mutado = format!("{p}\nlet exec_leverage = contar_bootstrap(&CONTADORES_DEMO, operable) as u32;\n");
             assert_eq!(usos_que_deciden(&mutado, "CONTADORES_DEMO").len(), 1);
+        }
+
+        #[test]
+        fn kill1b_rearme_verificado_y_ciclo_latencia_en_host() {
+            let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+            quantum_arena::feed_health::clear();
+            let mut prev = 0_u64;
+            // Sin avance de eventos publicos -> no es ciclo sano para rearme.
+            assert!(!ciclo_latencia_sano_para_rearme(&arena, 3_141, &mut prev));
+            // Con evento publico nuevo y red+reloj bajo umbral -> ciclo sano.
+            arena.last_ws_red_reloj_ms.store(250, Ordering::Relaxed);
+            arena.last_ws_espera_local_ms.store(40, Ordering::Relaxed);
+            arena.ws_eventos_publicos.fetch_add(1, Ordering::Relaxed);
+            assert!(ciclo_latencia_sano_para_rearme(&arena, 3_141, &mut prev));
+            // Con evento nuevo pero red+reloj sobre umbral -> ciclo no sano.
+            arena.last_ws_red_reloj_ms.store(4_000, Ordering::Relaxed);
+            arena.ws_eventos_publicos.fetch_add(1, Ordering::Relaxed);
+            assert!(!ciclo_latencia_sano_para_rearme(&arena, 3_141, &mut prev));
+
+            let p = produccion();
+            assert!(p.contains("execution_engine::aplanado_inmune::marcar_causa_del_disparo("));
+            assert!(p.contains("execution_engine::aplanado_inmune::rearmar_solo_latencia("));
+            assert!(p.contains("[SISTEMA INMUNE] REARME VERIFICADO tras LATENCIA:"));
+            assert!(p.contains("arena_clone.latch_global_fijo.store(true, Ordering::SeqCst);"));
+        }
+
+        #[test]
+        fn lock1_apagado_ordenado_cableado_al_lazo_real() {
+            let p = produccion();
+            assert!(p.contains("execution_engine::aplanado_inmune::debe_pedir_apagado_lock("));
+            assert!(p.contains("es_limpio_y_listo(t_lock)"));
+            assert!(p.contains("[LOCK] apagado ordenado solicitado tras aplanado"));
+            assert!(p.contains("shutdown_imm.store(true, Ordering::SeqCst);"));
+            assert!(p.contains("wake_imm.try_send("));
+            let cierre = tramo("if shutdown_flag.load(", "std::process::exit(0);");
+            assert!(cierre.contains("status=ORDERLY_SHUTDOWN"));
+            assert!(cierre.contains("Estado persistido"));
+            assert!(cierre.contains("Flatten-all"));
         }
     }
 }
