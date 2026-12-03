@@ -2771,6 +2771,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             telemetry_server::telemetry_log!("{}", linea);
         }
+        // CARTERA-3b (F1 sombra): CARTERA_UPDATE tras las líneas [CARTERA].
+        let srv_arr = *srv_margin_cartera.lock().unwrap_or_else(|e| e.into_inner());
+        emitir_cartera_update_tel(&puente_cuenta, obs_cartera.as_ref(), &cat, srv_arr, "REST");
     }
 
     // Inject Dynamic Capital into Institutional Telemetry Projections
@@ -3769,6 +3772,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "{}",
                                     linea_cartera_60s(obs_60.as_ref(), srv)
                                 );
+                                // CARTERA-3b (F1 sombra): CARTERA_UPDATE en el
+                                // mismo ciclo de 60 s (fuente WS: estado vivo
+                                // del puente alimentado por el stream).
+                                let cat_tel = catalogo_rs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                emitir_cartera_update_tel(
+                                    &puente_rs,
+                                    obs_60.as_ref(),
+                                    &cat_tel,
+                                    srv,
+                                    "WS",
+                                );
                             }
                             let d = puente_rs.tomar_diagnostico();
                             let rechazos: Vec<String> = d.rechazos.iter().map(|(f, m, n)| format!("{f}/{m}={n}")).collect();
@@ -3848,6 +3864,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     telemetry_server::telemetry_log!(
                                         "🔄 [CARTERA] cartera resincronizada por REST: {}",
                                         linea_cartera_60s(obs_rc.as_ref(), srv)
+                                    );
+                                    // CARTERA-3b (F1 sombra): CARTERA_UPDATE
+                                    // tras la resincronización aceptada.
+                                    let cat_tel = catalogo_rs
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    emitir_cartera_update_tel(
+                                        &puente_rs,
+                                        obs_rc.as_ref(),
+                                        &cat_tel,
+                                        srv,
+                                        "REST",
                                     );
                                 }
                                 Err(e) => telemetry_server::telemetry_log!(
@@ -9820,6 +9848,61 @@ fn linea_cartera_60s(
     format!(
         "[CARTERA] 60 s · mando=USDT_F1 estado={estado} · eq={eq} saldo={saldo} libre={libre} usdt={usdt} otros={otros} upnl={upnl} · trading={trading} reval={reval} flujo={flujo} · div_ws_rest=N/D div_srv={div_srv}"
     )
+}
+
+/// CARTERA-3b (F1 sombra): emite `DEMO_TEL event=CARTERA_UPDATE` con la
+/// observación de cartera vigente. Función de enlace (sin lógica nueva): los
+/// campos salen de `ObservacionCartera` + catálogo + ticket del puente; lo que
+/// falta viaja `N/D`. `fuente` la declara el llamador (REST en arranque y
+/// resincronización aceptada, WS en el pulso periódico de 60 s).
+fn emitir_cartera_update_tel(
+    puente: &execution_engine::puente_cuenta::PuenteCuenta,
+    obs: Option<&execution_engine::puente_cuenta::ObservacionCartera>,
+    catalogo: &execution_engine::colateral_index::CatalogoColateral,
+    srv_margin: Option<f64>,
+    fuente: &'static str,
+) {
+    use execution_engine::puente_cuenta::ObservacionCartera;
+    let vacio = ObservacionCartera {
+        equity: None,
+        completa: false,
+        techo: None,
+        activos: Vec::new(),
+        pnl_trading_acum: f64::NAN,
+        reval_colateral_acum: f64::NAN,
+        flujo_externo_acum: f64::NAN,
+        residuo_acum: None,
+        t0_ms: None,
+        saldo_cartera: None,
+        margen_libre_cartera: None,
+    };
+    let o = obs.unwrap_or(&vacio);
+    let (usdt, otros, upnl, _) = cartera_agregados(o);
+    let ticket = puente.ticket();
+    let marca_idx_ms = catalogo.filas().map(|f| f.marca_exchange_ms).max();
+    let marca_ms = o.activos.iter().filter_map(|a| a.marca_ms).max();
+    let cu = quantum_engine::demo_tel::CarteraUpdate {
+        ts_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        equity_cartera: o.equity.filter(|v| v.is_finite()),
+        saldo_cartera: o.saldo_cartera.filter(|v| v.is_finite()),
+        wallet_usdt: obs.map(|_| usdt).filter(|v| v.is_finite()),
+        otros_usdt: obs.map(|_| otros).filter(|v| v.is_finite()),
+        total_upnl: obs.map(|_| upnl).filter(|v| v.is_finite()),
+        pnl_trading_acum: o.pnl_trading_acum,
+        reval_colateral_acum: o.reval_colateral_acum,
+        flujo_externo_acum: o.flujo_externo_acum,
+        completa: obs.map(|x| x.completa).unwrap_or(false),
+        fuente,
+        era: Some(ticket.era()),
+        socket: Some(ticket.socket()),
+        marca_ms,
+        marca_idx_ms,
+        div_srv_pct: cartera_div_srv_pct(o.equity, srv_margin),
+    };
+    quantum_engine::demo_tel::emitir_cartera_update(&cu);
 }
 
 #[cfg(test)]

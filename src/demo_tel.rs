@@ -274,3 +274,199 @@ impl AccountSink for CapitalBridgeSink {
     }
     fn on_bracket_close(&self, _c: &execution_engine::trade_accounting::BracketClose) {}
 }
+
+// ---------------------------------------------------------------------------
+// CARTERA-3b (F1 sombra): `DEMO_TEL event=CARTERA_UPDATE`, línea hermana de
+// CAPITAL_UPDATE. La emite el host en el ciclo de 60 s, al arranque y tras una
+// resincronización de cartera aceptada (nunca por tick). CAPITAL_UPDATE queda
+// intacto: este evento es la única vía del desglose multi-activo.
+// ---------------------------------------------------------------------------
+
+/// Los campos de `DEMO_TEL event=CARTERA_UPDATE` (diseño (E) 3 y 5 de
+/// `diseno_cartera.txt`, nombres exactos de la tabla de campos). Los `Option`
+/// ausentes se escriben `N/D`; los acumulados de atribución CARTERA-2b son
+/// `f64` y también salen `N/D` si no son finitos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarteraUpdate {
+    pub ts_ms: u64,
+    pub equity_cartera: Option<f64>,
+    pub saldo_cartera: Option<f64>,
+    pub wallet_usdt: Option<f64>,
+    pub otros_usdt: Option<f64>,
+    pub total_upnl: Option<f64>,
+    pub pnl_trading_acum: f64,
+    pub reval_colateral_acum: f64,
+    pub flujo_externo_acum: f64,
+    /// `true` = COMPLETA, `false` = INCOMPLETA.
+    pub completa: bool,
+    /// `REST` o `WS`: de dónde salió la observación de cartera.
+    pub fuente: &'static str,
+    pub era: Option<u64>,
+    pub socket: Option<u64>,
+    pub marca_ms: Option<u64>,
+    pub marca_idx_ms: Option<u64>,
+    pub div_srv_pct: Option<f64>,
+}
+
+/// Número para CARTERA_UPDATE: `N/D` si no es finito; si no, decimal plano
+/// (el lector `decimal_finito` de `report_demo_run` no admite notación
+/// científica). Se recorta a 6 decimales (10 bajo 1e-4 para no redondear a 0
+/// un valor pequeño no nulo). Un f64 desbordado sale largo y el logger
+/// acotado lo corta: queda diagnóstico de cobertura, nunca un número falso.
+fn cartera_update_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "N/D".to_string();
+    }
+    let s = if v.abs() != 0.0 && v.abs() < 1e-4 {
+        format!("{v:.10}")
+    } else {
+        format!("{v:.6}")
+    };
+    let t = s.trim_end_matches('0').trim_end_matches('.');
+    match t {
+        "" | "-" | "-0" => "0".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+fn cartera_update_opt(v: Option<f64>) -> String {
+    match v {
+        Some(x) => cartera_update_num(x),
+        None => "N/D".to_string(),
+    }
+}
+
+/// La línea `DEMO_TEL event=CARTERA_UPDATE` de una observación de cartera.
+/// Función pura de formato (sin I/O) para que el contrato la pruebe sin red.
+pub fn linea_cartera_update(c: &CarteraUpdate) -> String {
+    format!(
+        "DEMO_TEL event=CARTERA_UPDATE ts={} equity_cartera={} saldo_cartera={} wallet_usdt={} otros_usdt={} total_upnl={} pnl_trading_acum={} reval_colateral_acum={} flujo_externo_acum={} estado_cartera={} fuente={} era={} socket={} marca_ms={} marca_idx_ms={} div_srv_pct={}",
+        c.ts_ms,
+        cartera_update_opt(c.equity_cartera),
+        cartera_update_opt(c.saldo_cartera),
+        cartera_update_opt(c.wallet_usdt),
+        cartera_update_opt(c.otros_usdt),
+        cartera_update_opt(c.total_upnl),
+        cartera_update_num(c.pnl_trading_acum),
+        cartera_update_num(c.reval_colateral_acum),
+        cartera_update_num(c.flujo_externo_acum),
+        if c.completa { "COMPLETA" } else { "INCOMPLETA" },
+        c.fuente,
+        o_nd(c.era),
+        o_nd(c.socket),
+        o_nd(c.marca_ms),
+        o_nd(c.marca_idx_ms),
+        cartera_update_opt(c.div_srv_pct),
+    )
+}
+
+/// El emisor del host: encola la línea en el logger acotado, igual que el
+/// resto de eventos DEMO_TEL de este módulo.
+pub fn emitir_cartera_update(c: &CarteraUpdate) {
+    emitir(linea_cartera_update(c));
+}
+
+#[cfg(test)]
+mod tests_cartera_update {
+    use super::*;
+
+    fn fixture() -> CarteraUpdate {
+        CarteraUpdate {
+            ts_ms: 1794494600000,
+            equity_cartera: Some(100.5),
+            saldo_cartera: Some(95.25),
+            wallet_usdt: Some(90.0),
+            otros_usdt: Some(5.5),
+            total_upnl: Some(-1.25),
+            pnl_trading_acum: 0.5,
+            reval_colateral_acum: -0.75,
+            flujo_externo_acum: 0.0,
+            completa: true,
+            fuente: "REST",
+            era: Some(3),
+            socket: Some(7),
+            marca_ms: Some(1794494599000),
+            marca_idx_ms: None,
+            div_srv_pct: Some(0.125),
+        }
+    }
+
+    #[test]
+    fn cartera_update_nombres_exactos_y_orden() {
+        let l = linea_cartera_update(&fixture());
+        assert_eq!(
+            l,
+            "DEMO_TEL event=CARTERA_UPDATE ts=1794494600000 equity_cartera=100.5 saldo_cartera=95.25 wallet_usdt=90 otros_usdt=5.5 total_upnl=-1.25 pnl_trading_acum=0.5 reval_colateral_acum=-0.75 flujo_externo_acum=0 estado_cartera=COMPLETA fuente=REST era=3 socket=7 marca_ms=1794494599000 marca_idx_ms=N/D div_srv_pct=0.125"
+        );
+    }
+
+    #[test]
+    fn cartera_update_ausentes_son_nd_y_estado_incompleta() {
+        let mut c = fixture();
+        c.equity_cartera = None;
+        c.saldo_cartera = None;
+        c.wallet_usdt = None;
+        c.otros_usdt = None;
+        c.total_upnl = None;
+        c.pnl_trading_acum = f64::NAN;
+        c.era = None;
+        c.socket = None;
+        c.marca_ms = None;
+        c.div_srv_pct = None;
+        c.completa = false;
+        c.fuente = "WS";
+        let l = linea_cartera_update(&c);
+        assert!(l.contains("equity_cartera=N/D"), "{l}");
+        assert!(l.contains("saldo_cartera=N/D"), "{l}");
+        assert!(l.contains("wallet_usdt=N/D"), "{l}");
+        assert!(l.contains("otros_usdt=N/D"), "{l}");
+        assert!(l.contains("total_upnl=N/D"), "{l}");
+        assert!(l.contains("pnl_trading_acum=N/D"), "{l}");
+        assert!(l.contains("estado_cartera=INCOMPLETA"), "{l}");
+        assert!(l.contains("fuente=WS"), "{l}");
+        assert!(
+            l.contains("era=N/D socket=N/D marca_ms=N/D marca_idx_ms=N/D"),
+            "{l}"
+        );
+        assert!(l.contains("div_srv_pct=N/D"), "{l}");
+    }
+
+    #[test]
+    fn cartera_update_valores_extremos_caben_en_el_logger() {
+        // Valores extremos pero representables: el formato es decimal plano
+        // acotado (nunca notación científica, que el lector rechaza). La cota
+        // real del escritor es MAX_LOG_LEN; el diseño pedía ~260 B pero las
+        // etiquetas solas pesan ~234 B (ver informe CARTERA-3b).
+        let c = CarteraUpdate {
+            ts_ms: u64::MAX,
+            equity_cartera: Some(-999999999999.999999),
+            saldo_cartera: Some(999999999999.999999),
+            wallet_usdt: Some(0.0000001),
+            otros_usdt: Some(-0.0000001),
+            total_upnl: Some(123456789.123456),
+            pnl_trading_acum: -987654321.987654,
+            reval_colateral_acum: 555555555.555555,
+            flujo_externo_acum: -1e-7,
+            completa: false,
+            fuente: "WS",
+            era: Some(u64::MAX),
+            socket: Some(u64::MAX),
+            marca_ms: Some(u64::MAX),
+            marca_idx_ms: Some(u64::MAX),
+            div_srv_pct: Some(-99999.9999),
+        };
+        let l = linea_cartera_update(&c);
+        assert!(
+            l.len() + 32 <= telemetry_server::macros::MAX_LOG_LEN,
+            "línea de {} B + prefijo [ts=] no cabe en MAX_LOG_LEN={}",
+            l.len(),
+            telemetry_server::macros::MAX_LOG_LEN
+        );
+        // Y el evento parsea contra el esquema real del lector.
+        let amb = telemetry_server::report_demo_run::Ambito::new("binance", "demo");
+        let lec = telemetry_server::report_demo_run::parse_demo_tel(&l, "test", &amb);
+        assert_eq!(lec.eventos.len(), 1, "{:?}", lec.diagnosticos);
+        assert_eq!(lec.eventos[0].tipo, "CARTERA_UPDATE");
+        assert!(lec.diagnosticos.is_empty(), "{:?}", lec.diagnosticos);
+    }
+}
