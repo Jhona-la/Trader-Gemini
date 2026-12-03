@@ -860,19 +860,18 @@ impl SpectralForecastBank {
     /// bate al nulo más exigente (climatología Y persistencia) en las anclas maduras?
     /// (media de las que ya puntúan). Sin muestras devuelve `None` — el llamador no debe usarlo.
     pub fn habilidad_volatilidad(&self) -> Option<f64> {
-        let maduras: Vec<&HorizonForecaster> = self
-            .varianza
-            .iter()
-            .filter(|f| f.score.n >= MUESTRAS_MADURAS)
-            .collect();
-        if maduras.is_empty() {
+        let mut s = 0.0;
+        let mut n = 0usize;
+        for f in &self.varianza {
+            if f.score.n >= MUESTRAS_MADURAS {
+                s += f.score.skill_vs_best_null();
+                n += 1;
+            }
+        }
+        if n == 0 {
             return None;
         }
-        let s: f64 = maduras
-            .iter()
-            .map(|f| f.score.skill_vs_best_null())
-            .sum();
-        Some(s / maduras.len() as f64)
+        Some(s / n as f64)
     }
 
     pub fn anclas_ms(&self) -> &[f64] {
@@ -1001,5 +1000,45 @@ mod tests {
         // El caso que el filtro existe para cubrir sí se produce: un ancla
         // sin puntuar YA emite un número (que antes salía al arena).
         assert!(hubo_numero_sin_evidencia);
+    }
+
+    fn habilidad_volatilidad_antigua(varianza: &[HorizonForecaster]) -> Option<f64> {
+        let maduras: Vec<&HorizonForecaster> = varianza
+            .iter()
+            .filter(|f| f.score.n >= MUESTRAS_MADURAS)
+            .collect();
+        if maduras.is_empty() {
+            return None;
+        }
+        let s: f64 = maduras.iter().map(|f| f.score.skill_vs_best_null()).sum();
+        Some(s / maduras.len() as f64)
+    }
+
+    #[test]
+    fn caliente2_spectral_habilidad_bit_a_bit_contra_antigua() {
+        let mut bank = SpectralForecastBank::new();
+        assert_eq!(bank.habilidad_volatilidad(), None);
+        assert_eq!(habilidad_volatilidad_antigua(&bank.varianza), None);
+
+        let mut ts = 0u64;
+        for i in 0..50_000 {
+            ts += 10;
+            bank.on_trade(ts, 100.0 + (i % 7) as f64 * 0.01, 1.0, i % 2 == 0);
+            if i % 1000 == 0 && i > 0 {
+                let nueva = bank.habilidad_volatilidad();
+                let antigua = habilidad_volatilidad_antigua(&bank.varianza);
+                match (nueva, antigua) {
+                    (Some(n), Some(a)) => assert_eq!(
+                        n.to_bits(),
+                        a.to_bits(),
+                        "habilidad_volatilidad diverge en trade {i}: nueva={n}, antigua={a}"
+                    ),
+                    (None, None) => {}
+                    (n, a) => panic!(
+                        "habilidad_volatilidad divergencia Some/None en trade {i}: nueva={n:?}, antigua={a:?}"
+                    ),
+                }
+            }
+        }
     }
 }

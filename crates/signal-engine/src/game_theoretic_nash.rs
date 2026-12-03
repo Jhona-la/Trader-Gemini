@@ -154,48 +154,24 @@ impl QuantumStrategy for GameTheoreticNashEngine {
         };
 
         let ofi = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "order_book_imbalance",
-                "GameTheoreticNashEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "order_book_imbalance", false)
             .or_else(|| {
-                r.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_imbalance",
-                    "GameTheoreticNashEngine",
-                )
+                r.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
 
         let long_payoff = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "game_theory_long_payoff",
-                "GameTheoreticNashEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "game_theory_long_payoff", false)
             .unwrap_or_else(|| ofi.max(0.0));
         let short_payoff = r
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "game_theory_short_payoff",
-                "GameTheoreticNashEngine",
-            )
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "game_theory_short_payoff", false)
             .unwrap_or_else(|| (-ofi).max(0.0));
         // N10 / CL-175 (censo C-F7b): la presión adversarial es el VPIN medido
         // (`cvpin`), la probabilidad de operar contra informados. Sale
         // `game_theory_adversarial_pressure`, que nunca tuvo escritor y sólo
         // podía tapar el cvpin medido.
         let adversarial = r
-            .get_scoped_parameter(sym_opt, cid_opt, "cvpin", "GameTheoreticNashEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "cvpin", false)
             .unwrap_or(0.1);
 
         if !long_payoff.is_finite() || !short_payoff.is_finite() || !adversarial.is_finite() {
@@ -316,5 +292,118 @@ mod qo_618_tests {
         // Payoff nulo ⇒ voto 0 (sin juego no hay equilibrio).
         let cero = GameTheoreticNashEngine::voto_espectral(&[0.0; ESCALAS_VOTO], 0.5);
         assert_eq!(cero.dominante(), None);
+    }
+}
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal del evaluate_for_coin anterior (sondas con
+    /// get_scoped_parameter y clone del Arc), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &GameTheoreticNashEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return 0.0,
+        };
+        let ofi = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "order_book_imbalance",
+                "GameTheoreticNashEngine",
+            )
+            .or_else(|| {
+                r.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_imbalance",
+                    "GameTheoreticNashEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let long_payoff = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "game_theory_long_payoff",
+                "GameTheoreticNashEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or_else(|| ofi.max(0.0));
+        let short_payoff = r
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "game_theory_short_payoff",
+                "GameTheoreticNashEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or_else(|| (-ofi).max(0.0));
+        let adversarial = r
+            .get_scoped_parameter(sym_opt, cid_opt, "cvpin", "GameTheoreticNashEngine")
+            .map(|p| p.get_value())
+            .unwrap_or(0.1);
+        if !long_payoff.is_finite() || !short_payoff.is_finite() || !adversarial.is_finite() {
+            return 0.0;
+        }
+        GameTheoreticNashEngine::compute_minimax_strategy(long_payoff, short_payoff, adversarial)
+    }
+
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = GameTheoreticNashEngine::new();
+        engine.init(registry.clone()).unwrap();
+        let monedas: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (3usize, ""),
+        ];
+        let paso = |engine: &GameTheoreticNashEngine| {
+            for &(cid, sym) in monedas {
+                let nuevo = engine.evaluate_for_coin(cid, sym).to_bits();
+                let viejo = evaluate_for_coin_antiguo(engine, cid, sym).to_bits();
+                assert_eq!(nuevo, viejo, "cid={cid} sym={sym:?}");
+            }
+        };
+        // 1. Arranque frio.
+        paso(&engine);
+        // 2. Globales de payoff.
+        registry.set("game_theory_long_payoff", 0.7);
+        registry.set("game_theory_short_payoff", 0.2);
+        paso(&engine);
+        // 3. cvpin global.
+        registry.set("cvpin", 0.4);
+        paso(&engine);
+        // 4. Scoped tardio por simbolo.
+        registry.set_scoped("BTCUSDT", "game_theory_long_payoff", 0.9);
+        paso(&engine);
+        // 5. Scoped tardio por moneda con NaN.
+        registry.set_for_coin(7usize, "cvpin", f64::NAN);
+        paso(&engine);
+        // 6. Fallback order_flow_imbalance scoped + Inf global en payoff.
+        registry.set_scoped("ETHUSDT", "order_flow_imbalance", 0.3);
+        registry.set("game_theory_short_payoff", f64::INFINITY);
+        paso(&engine);
+        // 7. NaN en payoff scoped de simbolo.
+        registry.set_scoped("BTCUSDT", "game_theory_short_payoff", f64::NAN);
+        paso(&engine);
     }
 }

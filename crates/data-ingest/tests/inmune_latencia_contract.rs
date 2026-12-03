@@ -35,8 +35,8 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     let h = compacto(HOST);
     let t = tramo(&h, "letstalled=quantum_arena::feed_health::is_stalled();", "letlat_breach=latency_strikes>=3;");
     assert!(
-        t.contains("letciclo=data_ingest::edad_feed::ciclo_strikes(red,espera_local,lat_thresh,stalled,!feed_avanza,);"),
-        "los strikes deben salir de ciclo_strikes con red+reloj, la espera local, el stall y la frescura del feed"
+        t.contains("letciclo=data_ingest::edad_feed::ciclo_strikes_con_edad_actual(red,espera_local,lat_thresh,stalled,!feed_avanza,edad_actual_ms,);"),
+        "los strikes deben salir de ciclo_strikes_con_edad_actual con red+reloj, la espera local, el stall, la frescura del feed y la edad actual"
     );
     assert!(t.contains("letstrikes_previos=latency_strikes;latency_strikes=ciclo.aplicar(strikes_previos);"));
     assert!(t.contains("letred=arena_imm.last_ws_red_reloj_ms.load(Ordering::Relaxed);"));
@@ -54,13 +54,35 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     assert!(t.contains("letconserva=ciclo==data_ingest::edad_feed::CicloStrikes::Conserva;"));
     assert!(t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0{"));
     assert!(t.contains("ifconserva&&feed_avanza&&!stalled{"));
+    assert!(
+        h.contains(".last_ws_event_time_ms.store(0,Ordering::Release);"),
+        "al reconectar el WS debe invalidarse la muestra previa"
+    );
 }
 
 #[test]
 fn i3a_los_eventos_publicos_alimentan_la_frescura() {
     let h = compacto(HOST);
     let t = tramo(&h, "ifevent_time>0&&(is_trade||is_depth){", "quantum_arena::feed_health::clear();");
-    assert!(t.contains(".ws_eventos_publicos.fetch_add(1,Ordering::Relaxed);"));
+    let muestra = t
+        .find(".last_ws_event_time_ms.store(event_time,Ordering::Relaxed);")
+        .expect("publica la muestra");
+    let publica = t
+        .find(".ws_eventos_publicos.fetch_add(1,Ordering::Release);")
+        .expect("publica el avance");
+    assert!(muestra < publica);
+    let rearme = tramo(
+        &h,
+        "fnciclo_latencia_sano_para_rearme(",
+        "fnotra_causa_sobrevenida_en_latch(",
+    );
+    let avance = rearme
+        .find(".ws_eventos_publicos.load(Ordering::Acquire);")
+        .expect("lee avance");
+    let evento = rearme
+        .find(".last_ws_event_time_ms.load(Ordering::Acquire);")
+        .expect("lee muestra");
+    assert!(avance < evento);
 }
 
 #[test]

@@ -59,6 +59,44 @@ pub struct Position {
     /// entrada (horizonte continuo VIVO — el atributo real de la posición,
     /// no una etiqueta binaria). 0 = espectro sin opinión aún.
     pub entry_tau_ms: AtomicU64,
+    /// D147 (EN SOMBRA) — valor esperado NETO ex ante de la orden que abrió
+    /// esta posición, en fracción del precio de entrada (`p·TP − (1−p)·SL − C`,
+    /// calculado por risk-engine con la `win_probability` del SignalIntent).
+    /// NaN = `sin_ev` (p ausente o no usable). Lo escribe el núcleo tras la
+    /// apertura y lo lee el cierre para acumular el resultado neto por
+    /// cohorte EV. Ninguna decisión lo consulta.
+    pub ev_ex_ante: AtomicF64,
+    /// D149 (EN SOMBRA) — DIARIO POR OPERACIÓN. Los cinco campos de la
+    /// orden que abrió esta posición, escritos UNA vez por el núcleo en el
+    /// mismo punto donde toma `ev_ex_ante` y reseteados en cada apertura:
+    /// `diario_rama` = etiqueta de rama (u8, 255 = sin etiqueta válida);
+    /// `diario_p_ganar` = `win_probability` usable del SignalIntent (NaN =
+    /// sin p calibrada); `diario_tp`/`diario_sl` = `expected_win`/
+    /// `expected_loss` en fracción del precio de entrada; `diario_coste` =
+    /// `roundtrip_fee`. Con ellos y `ev_ex_ante` se cumple
+    /// EV = p·TP − (1−p)·SL − C fila a fila. Ninguna decisión los lee.
+    pub diario_rama: std::sync::atomic::AtomicU8,
+    pub diario_p_ganar: AtomicF64,
+    pub diario_tp: AtomicF64,
+    pub diario_sl: AtomicF64,
+    pub diario_coste: AtomicF64,
+    /// D150 (EN SOMBRA) — `p_final` de la calibración por rama
+    /// (`g_r` + contracción con `n_r`, `k`, `p_base_r`) y su EV neto
+    /// ex ante, calculados por risk-engine en la misma evaluación que
+    /// `diario_*`. NaN = rama sin calibrar o sin p usable. Con el flag
+    /// `TG_P_FINAL_CALIBRADO` apagado (defecto) ninguna decisión los
+    /// lee: viajan sólo al diario por operación.
+    pub diario_p_cal: AtomicF64,
+    pub diario_ev_cal: AtomicF64,
+    /// D149 (EN SOMBRA) — PnL NETO del último cierre de esta ranura y la
+    /// generación del ocupante que cerró. Los escribe el núcleo en los
+    /// mismos puntos donde D147 acumula el neto por cohorte; el arnés los
+    /// lee al ver la transición Some->None (o cambio de generación) para
+    /// emitir la fila CLOSE del diario. NO se resetean en la apertura: un
+    /// cierre+apertura en el mismo tick debe poder leerlos, y
+    /// `ultimo_pnl_gen` impide atribuir un neto viejo a otra generación.
+    pub ultimo_pnl_neto: AtomicF64,
+    pub ultimo_pnl_gen: AtomicU64,
     /// B3.14 — ¿la entrada EXISTE en el exchange? La posición local nace
     /// en el core ANTES de la ejecución asíncrona; si esa entrada fue
     /// vetada (envolvente/margen/breaker) o rechazada, todo round-trip
@@ -119,6 +157,16 @@ impl Default for Position {
             confidence: AtomicF64::new(0.0),
             entry_fee: AtomicF64::new(0.0),
             entry_tau_ms: AtomicU64::new(0),
+            ev_ex_ante: AtomicF64::new(f64::NAN),
+            diario_rama: std::sync::atomic::AtomicU8::new(u8::MAX),
+            diario_p_ganar: AtomicF64::new(f64::NAN),
+            diario_tp: AtomicF64::new(f64::NAN),
+            diario_sl: AtomicF64::new(f64::NAN),
+            diario_coste: AtomicF64::new(f64::NAN),
+            diario_p_cal: AtomicF64::new(f64::NAN),
+            diario_ev_cal: AtomicF64::new(f64::NAN),
+            ultimo_pnl_neto: AtomicF64::new(f64::NAN),
+            ultimo_pnl_gen: AtomicU64::new(0),
             exchange_confirmed: AtomicBool::new(false),
             confirmacion_consumida: AtomicBool::new(false),
             last_close_confirmed: AtomicBool::new(false),
@@ -319,6 +367,20 @@ impl Position {
         // Se almacena ANTES de publicar is_open(true), eliminando la ventana de carrera ABA
         // donde lectores observaban entry_tau_ms == 0.
         self.entry_tau_ms.store(entry_tau_ms, Ordering::Relaxed);
+        // D147: el EV ex ante de la ocupante anterior no se hereda; el núcleo
+        // lo escribe tras esta apertura con el de la orden que la abrió.
+        self.ev_ex_ante.store(f64::NAN, Ordering::Relaxed);
+        // D149: el diario de la ocupante anterior tampoco se hereda; el
+        // núcleo lo escribe tras esta apertura con el de la orden que la
+        // abrió. `ultimo_pnl_*` NO se toca aquí (ver el campo): debe
+        // sobrevivir al cierre+apertura del mismo tick.
+        self.diario_rama.store(u8::MAX, Ordering::Relaxed);
+        self.diario_p_ganar.store(f64::NAN, Ordering::Relaxed);
+        self.diario_tp.store(f64::NAN, Ordering::Relaxed);
+        self.diario_sl.store(f64::NAN, Ordering::Relaxed);
+        self.diario_coste.store(f64::NAN, Ordering::Relaxed);
+        self.diario_p_cal.store(f64::NAN, Ordering::Relaxed);
+        self.diario_ev_cal.store(f64::NAN, Ordering::Relaxed);
         // B3.14: toda apertura nace SIN confirmación de exchange — el host
         // la setea sólo tras el fill real (o la adopción FASE 5).
         self.exchange_confirmed.store(false, Ordering::Relaxed);
@@ -688,6 +750,14 @@ impl Position {
                 entry_tau_ms: self.entry_tau_ms.load(Ordering::Relaxed),
                 confidence: self.confidence.load(Ordering::Relaxed),
                 ml_prediction: self.ml_prediction.load(Ordering::Relaxed),
+                ev_ex_ante: self.ev_ex_ante.load(Ordering::Relaxed),
+                diario_rama: self.diario_rama.load(Ordering::Relaxed),
+                diario_p_ganar: self.diario_p_ganar.load(Ordering::Relaxed),
+                diario_tp: self.diario_tp.load(Ordering::Relaxed),
+                diario_sl: self.diario_sl.load(Ordering::Relaxed),
+                diario_coste: self.diario_coste.load(Ordering::Relaxed),
+                diario_p_cal: self.diario_p_cal.load(Ordering::Relaxed),
+                diario_ev_cal: self.diario_ev_cal.load(Ordering::Relaxed),
             };
             // Sin transición durante la lectura y sigue abierta ⇒ coherente.
             if self.generation.load(Ordering::Acquire) == seq_before
@@ -723,6 +793,19 @@ pub struct PositionSnapshot {
     pub entry_tau_ms: u64,
     pub confidence: f64,
     pub ml_prediction: f64,
+    /// D149: diario por operación (ver `Position::diario_*` y
+    /// `ultimo_pnl_*`). `diario_rama` = u8::MAX sin etiqueta válida;
+    /// NaN en los f64 = sin medición.
+    pub ev_ex_ante: f64,
+    pub diario_rama: u8,
+    pub diario_p_ganar: f64,
+    pub diario_tp: f64,
+    pub diario_sl: f64,
+    pub diario_coste: f64,
+    /// D150: `p_final` calibrado por rama y su EV neto ex ante (NaN = sin
+    /// calibración). Ver `Position::diario_p_cal`/`diario_ev_cal`.
+    pub diario_p_cal: f64,
+    pub diario_ev_cal: f64,
 }
 
 pub const MAX_SPECTRAL_SLOTS: usize = 3;
@@ -1629,5 +1712,66 @@ mod tests {
             assert_eq!(slot.snapshot().map(|v| v.entry_tau_ms), Some(tau));
         }
         assert_eq!(pm.open_positions_count(), 3);
+    }
+
+    /// D149: el diario por operación viaja en el snapshot con los valores
+    /// que el núcleo guardó al abrir, y una reapertura resetea los campos
+    /// de la ocupante anterior (`ultimo_pnl_*` se conserva a propósito).
+    #[test]
+    fn d149_diario_campos_salen_iguales_en_snapshot() {
+        let pos = Position::default();
+        assert!(pos.open_with_fee(
+            true,
+            100.0,
+            0.13,
+            2.6,
+            1_700_000_000_000,
+            101.0,
+            99.0,
+            PositionHorizon::Continuous,
+            0.6,
+            0.7,
+            0.0,
+        ));
+        // Lo que el núcleo escribe tras la apertura (mismo punto que ev_ex_ante).
+        pos.diario_rama.store(20, Ordering::Relaxed);
+        pos.diario_p_ganar.store(0.62, Ordering::Relaxed);
+        pos.diario_tp.store(0.012, Ordering::Relaxed);
+        pos.diario_sl.store(0.008, Ordering::Relaxed);
+        pos.diario_coste.store(0.001, Ordering::Relaxed);
+        pos.ev_ex_ante.store(0.0039, Ordering::Relaxed);
+        let snap = pos.snapshot().expect("posición abierta");
+        assert_eq!(snap.diario_rama, 20);
+        assert_eq!(snap.diario_p_ganar, 0.62);
+        assert_eq!(snap.diario_tp, 0.012);
+        assert_eq!(snap.diario_sl, 0.008);
+        assert_eq!(snap.diario_coste, 0.001);
+        assert_eq!(snap.ev_ex_ante, 0.0039);
+        // Reapertura: los campos de la ocupante anterior no se heredan.
+        pos.ultimo_pnl_neto.store(-1.25, Ordering::Relaxed);
+        pos.ultimo_pnl_gen.store(snap.generation, Ordering::Relaxed);
+        assert!(pos.open_with_fee(
+            false,
+            101.0,
+            0.13,
+            2.6,
+            1_700_000_000_001,
+            100.0,
+            102.0,
+            PositionHorizon::Continuous,
+            0.6,
+            0.7,
+            0.0,
+        ));
+        let snap2 = pos.snapshot().expect("posición reabierta");
+        assert_eq!(snap2.diario_rama, u8::MAX);
+        assert!(snap2.diario_p_ganar.is_nan());
+        assert!(snap2.diario_tp.is_nan());
+        assert!(snap2.diario_sl.is_nan());
+        assert!(snap2.diario_coste.is_nan());
+        assert!(snap2.ev_ex_ante.is_nan());
+        // El último cierre sobrevive a la reapertura (lo lee el arnés).
+        assert_eq!(pos.ultimo_pnl_neto.load(Ordering::Relaxed), -1.25);
+        assert_eq!(pos.ultimo_pnl_gen.load(Ordering::Relaxed), snap.generation);
     }
 }

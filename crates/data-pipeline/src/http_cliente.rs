@@ -58,6 +58,8 @@ pub fn cliente_compartido() -> Option<Arc<reqwest::Client>> {
         .pool_idle_timeout(IDLE_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        // CORR-A2 (N1 CODEX2, hallazgo A2): los pollers omni del host no siguen 3xx.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(cliente) => {

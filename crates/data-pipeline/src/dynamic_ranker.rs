@@ -62,20 +62,33 @@ pub struct SelectedAsset {
     pub volatility: f64,
 }
 
+/// CORR-A1: base REST del clasificador para el venue sellado (la misma que usa
+/// `fetch_dynamic_universe`; el plan de transportes del perfil la enumera).
+pub fn base_universo(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    }
+}
+
+/// CORR-A2 (N1 CODEX2, hallazgo A2): el cliente del clasificador. No sigue 3xx; un fallo del
+/// builder es un error (sin respaldo).
+pub fn cliente_universo() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 pub async fn fetch_dynamic_universe(
     limit: usize,
     is_testnet: bool,
 ) -> Result<Vec<SymbolSpec>, String> {
-    let base_url = if is_testnet {
-        "https://testnet.binancefuture.com"
-    } else {
-        "https://fapi.binance.com"
-    };
+    let base_url = base_universo(is_testnet);
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = cliente_universo()?;
 
     // 1. Fetch Tickers for Ranking
     let ticker_url = format!("{}/fapi/v1/ticker/24hr", base_url);

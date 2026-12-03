@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::f64;
 
@@ -17,7 +16,9 @@ pub struct LeadLagAlphaEngine {
     btc_buf: VecDeque<(f64, f64)>,
     eth_buf: VecDeque<(f64, f64)>,
     /// Historia del OFI de cada altcoin consultado: coin_id → (ts_ms, ofi).
-    alt_bufs: HashMap<usize, VecDeque<(f64, f64)>>,
+    /// LEADLAG1: indexado por `coin_id` en un Vec (crece con resize si hace
+    /// falta), sin depender de MAX_COINS ni del hashing del HashMap.
+    alt_bufs: Vec<Option<VecDeque<(f64, f64)>>>,
     /// Ventana de historia por serie (en MUESTRAS; la edad la corta
     /// MAX_EDAD_MS).
     max_window: usize,
@@ -62,7 +63,7 @@ impl LeadLagAlphaEngine {
         Self {
             btc_buf: VecDeque::with_capacity(max_window.max(20)),
             eth_buf: VecDeque::with_capacity(max_window.max(20)),
-            alt_bufs: HashMap::new(),
+            alt_bufs: Vec::new(),
             max_window: max_window.max(20),
             ultimo_lag_btc_ms: 0.0,
             ultimo_lag_eth_ms: 0.0,
@@ -96,16 +97,19 @@ impl LeadLagAlphaEngine {
         if !ofi.is_finite() || !ts_ms.is_finite() {
             return;
         }
-        let buf = self
-            .alt_bufs
-            .entry(coin_id)
-            .or_insert_with(|| VecDeque::with_capacity(self.max_window));
+        // LEADLAG1 (a): mismo contrato que el HashMap, indexado en Vec.
+        // resize cubre cualquier coin_id sin depender de MAX_COINS.
+        if coin_id >= self.alt_bufs.len() {
+            self.alt_bufs.resize(coin_id + 1, None);
+        }
+        let max_window = self.max_window;
+        let buf = self.alt_bufs[coin_id].get_or_insert_with(|| VecDeque::with_capacity(max_window));
         if let Some(&(last_ts, _)) = buf.back() {
             if ts_ms < last_ts {
                 return;
             }
         }
-        if buf.len() >= self.max_window {
+        if buf.len() >= max_window {
             buf.pop_front();
         }
         buf.push_back((ts_ms, ofi));
@@ -114,6 +118,12 @@ impl LeadLagAlphaEngine {
     /// Correlación de Pearson líder(t) vs alt(t+lag) sobre la ventana
     /// común muestreada por los eventos del LÍDER (interpolando el alt).
     /// Devuelve (rho, n). Cero trabajo si no hay ventana común.
+    ///
+    /// LEADLAG1 (b): los ts de leader y alt son NO DECRECIENTES
+    /// (update_leader/push_alt rechazan ts < last_ts), así que los targets
+    /// t + lag también lo son y un puntero que solo avanza encuentra los
+    /// MISMOS vecinos lo/hi que el barrido de interp_lineal, con la misma
+    /// fórmula y las sumas en el mismo orden.
     fn rho_con_lag(
         leader: &VecDeque<(f64, f64)>,
         alt: &VecDeque<(f64, f64)>,
@@ -135,13 +145,41 @@ impl LeadLagAlphaEngine {
         let mut syy = 0.0;
         let mut sxy = 0.0;
         let mut n = 0usize;
+        // LEADLAG1 (b): dos punteros. `hi_idx` es el índice de la primera
+        // muestra con ts > target; `lo` es la última con ts <= target.
+        // Ambos avanzan en un solo sentido porque target no decrece.
+        let alt_len = alt.len();
+        let mut hi_idx = 0usize;
+        let mut lo: Option<(f64, f64)> = None;
         for &(t, x) in leader.iter() {
             if t < ahora_ms - MAX_EDAD_MS {
                 continue;
             }
             let target = t + lag_ms;
-            // Interpolación lineal del alt en target (vecinos por ts).
-            let y = match interp_lineal(alt, target) {
+            // Interpolación lineal del alt en target (vecinos por ts),
+            // idéntica a interp_lineal pero sin reiniciar el barrido.
+            while hi_idx < alt_len && alt[hi_idx].0 <= target {
+                lo = Some(alt[hi_idx]);
+                hi_idx += 1;
+            }
+            let hi = if hi_idx < alt_len {
+                Some(alt[hi_idx])
+            } else {
+                None
+            };
+            let y = match (lo, hi) {
+                (Some((t0, v0)), Some((t1, v1))) => {
+                    let dt = t1 - t0;
+                    if dt <= 0.0 {
+                        Some(v0)
+                    } else {
+                        Some(v0 + (v1 - v0) * ((target - t0) / dt))
+                    }
+                }
+                (Some((_, v0)), None) => Some(v0),
+                _ => None,
+            };
+            let y = match y {
                 Some(v) => v,
                 None => continue,
             };
@@ -233,7 +271,8 @@ impl LeadLagAlphaEngine {
         }
         self.push_alt(coin_id, alt_ofi, ts_ms);
         let leader_momentum = self.momentum_lider(ts_ms);
-        let alt = match self.alt_bufs.get(&coin_id) {
+        // LEADLAG1 (a): índice directo en el Vec (push_alt ya creó el slot).
+        let alt = match self.alt_bufs.get(coin_id).and_then(|b| b.as_ref()) {
             Some(b) => b,
             None => return (leader_momentum, 0.0),
         };
@@ -275,7 +314,8 @@ impl LeadLagAlphaEngine {
         // auto-referencia ETH del compuesto. La divergencia vive a
         // escala plena: tanh(0.8·(B−E))·rho_btc.
         let leader_momentum = self.momentum_btc_puro(ts_ms);
-        let alt = match self.alt_bufs.get(&coin_id) {
+        // LEADLAG1 (a): índice directo en el Vec (push_alt ya creó el slot).
+        let alt = match self.alt_bufs.get(coin_id).and_then(|b| b.as_ref()) {
             Some(b) => b,
             None => return (leader_momentum, 0.0),
         };
@@ -292,34 +332,6 @@ impl LeadLagAlphaEngine {
     }
 }
 
-/// Interpolación lineal de (ts, v) en t objetivo; None fuera del rango.
-fn interp_lineal(buf: &VecDeque<(f64, f64)>, t: f64) -> Option<f64> {
-    if buf.len() < 2 {
-        return None;
-    }
-    let mut lo = None;
-    let mut hi = None;
-    for &(ts, v) in buf.iter() {
-        if ts <= t {
-            lo = Some((ts, v));
-        } else {
-            hi = Some((ts, v));
-            break;
-        }
-    }
-    match (lo, hi) {
-        (Some((t0, v0)), Some((t1, v1))) => {
-            let dt = t1 - t0;
-            if dt <= 0.0 {
-                return Some(v0);
-            }
-            Some(v0 + (v1 - v0) * ((t - t0) / dt))
-        }
-        (Some((_, v0)), None) => Some(v0),
-        _ => None,
-    }
-}
-
 impl Default for LeadLagAlphaEngine {
     fn default() -> Self {
         Self::new(120)
@@ -329,6 +341,9 @@ impl Default for LeadLagAlphaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tupla (leader, alt, ahora) de los casos aleatorios reproducibles.
+    type LeaderAltAhora = (VecDeque<(f64, f64)>, VecDeque<(f64, f64)>, f64);
 
     /// #658: el líder que ADELANTA produce divergencia escalada por ρ;
     /// el líder contemporáneo o rezagado, no. Frescura: sin muestras
@@ -525,8 +540,8 @@ mod tests {
             e.push_alt(9, alt_vals[i], t + 1000.0);
         }
 
-        // Consultar lag óptimo
-        let alt_buf = e.alt_bufs.get(&9).unwrap();
+        // Consultar lag óptimo (LEADLAG1: slot del Vec, no HashMap).
+        let alt_buf = e.alt_bufs[9].as_ref().unwrap();
         let (lag, rho) = e.lag_optimo(&e.btc_buf, alt_buf, t0 + 12.0 * 500.0);
         // Debe ser 0.0 porque la correlación muestral pequeña no supera el umbral de significancia t-Student
         assert_eq!(
@@ -538,5 +553,384 @@ mod tests {
         // La divergencia debe ser 0.0 (abstención en ruido)
         let (_, div) = e.predict_altcoin_impulse_con_reloj(9, 0.0, t0 + 12.0 * 500.0);
         assert_eq!(div, 0.0, "La divergencia en ruido debe ser exactamente 0.0");
+    }
+
+    // ================= LEADLAG1: oráculo y equivalencia =================
+
+    /// Copia LITERAL de `interp_lineal` del código anterior (LEADLAG1).
+    /// El prefijo `_antiguo` evita el choque de nombres con producción.
+    fn interp_lineal_antiguo(buf: &VecDeque<(f64, f64)>, t: f64) -> Option<f64> {
+        if buf.len() < 2 {
+            return None;
+        }
+        let mut lo = None;
+        let mut hi = None;
+        for &(ts, v) in buf.iter() {
+            if ts <= t {
+                lo = Some((ts, v));
+            } else {
+                hi = Some((ts, v));
+                break;
+            }
+        }
+        match (lo, hi) {
+            (Some((t0, v0)), Some((t1, v1))) => {
+                let dt = t1 - t0;
+                if dt <= 0.0 {
+                    return Some(v0);
+                }
+                Some(v0 + (v1 - v0) * ((t - t0) / dt))
+            }
+            (Some((_, v0)), None) => Some(v0),
+            _ => None,
+        }
+    }
+
+    /// Copia LITERAL de `rho_con_lag` anterior (barrido del alt reiniciado
+    /// en CADA muestra del líder: O(lags · líder · alt)). Es el oráculo.
+    fn rho_con_lag_antiguo(
+        leader: &VecDeque<(f64, f64)>,
+        alt: &VecDeque<(f64, f64)>,
+        lag_ms: f64,
+        ahora_ms: f64,
+    ) -> (f64, usize) {
+        let n_usable = alt
+            .iter()
+            .filter(|&&(ts, _)| ts > ahora_ms - MAX_EDAD_MS)
+            .count();
+        if n_usable < N_MIN || leader.len() < N_MIN {
+            return (0.0, 0);
+        }
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut sxx = 0.0;
+        let mut syy = 0.0;
+        let mut sxy = 0.0;
+        let mut n = 0usize;
+        for &(t, x) in leader.iter() {
+            if t < ahora_ms - MAX_EDAD_MS {
+                continue;
+            }
+            let target = t + lag_ms;
+            let y = match interp_lineal_antiguo(alt, target) {
+                Some(v) => v,
+                None => continue,
+            };
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+            n += 1;
+        }
+        if n < N_MIN {
+            return (0.0, n);
+        }
+        let nf = n as f64;
+        let cov = sxy / nf - (sx / nf) * (sy / nf);
+        let vx = (sxx / nf - (sx / nf) * (sx / nf)).max(0.0);
+        let vy = (syy / nf - (sy / nf) * (sy / nf)).max(0.0);
+        let denom = vx.sqrt() * vy.sqrt();
+        if denom <= 1e-12 {
+            return (0.0, n);
+        }
+        ((cov / denom).clamp(-1.0, 1.0), n)
+    }
+
+    /// Réplica del `lag_optimo` anterior sobre el oráculo (misma regla de
+    /// desempate: primer lag de la rejilla con ρ estrictamente mayor).
+    fn lag_optimo_antiguo(
+        leader: &VecDeque<(f64, f64)>,
+        alt: &VecDeque<(f64, f64)>,
+        ahora_ms: f64,
+    ) -> (f64, f64) {
+        let mut mejor = (0.0f64, 0.0f64);
+        for &lag in LAGS_MS.iter() {
+            let (rho, n) = rho_con_lag_antiguo(leader, alt, lag, ahora_ms);
+            let rho_umbral = rho_critico_adaptativo(n);
+            if rho >= rho_umbral && rho > mejor.1 {
+                mejor = (lag, rho);
+            }
+        }
+        mejor
+    }
+
+    /// Compara (rho, n) nuevos vs. oráculo, bit a bit, para cada lag.
+    /// Devuelve cuántas parejas (caso, lag) se compararon.
+    fn comparar_rho(
+        leader: &VecDeque<(f64, f64)>,
+        alt: &VecDeque<(f64, f64)>,
+        ahora_ms: f64,
+        lags: &[f64],
+        contexto: &str,
+    ) -> usize {
+        for &lag in lags {
+            let (rho_nuevo, n_nuevo) = LeadLagAlphaEngine::rho_con_lag(leader, alt, lag, ahora_ms);
+            let (rho_antiguo, n_antiguo) = rho_con_lag_antiguo(leader, alt, lag, ahora_ms);
+            assert_eq!(
+                n_nuevo, n_antiguo,
+                "{contexto}: n distinto a lag {lag}: nuevo={n_nuevo} antiguo={n_antiguo}"
+            );
+            assert_eq!(
+                rho_nuevo.to_bits(),
+                rho_antiguo.to_bits(),
+                "{contexto}: rho distinto a lag {lag}: nuevo={rho_nuevo:?} antiguo={rho_antiguo:?}"
+            );
+        }
+        lags.len()
+    }
+
+    /// LCG determinista de 64 bits (sin dependencias): mismos casos en cada
+    /// ejecución y en cualquier máquina.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(
+                seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(0xD1B5_4A32_D192_ED03),
+            )
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+        fn next_f64(&mut self) -> f64 {
+            // 53 bits de mantisa ⇒ uniforme en [0, 1).
+            ((self.next_u64() >> 11) as f64) * (1.0 / (1u64 << 53) as f64)
+        }
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            debug_assert!(hi >= lo);
+            lo + (self.next_u64() % ((hi - lo + 1) as u64)) as i64
+        }
+        fn pick(&mut self, xs: &[f64]) -> f64 {
+            xs[(self.next_u64() % xs.len() as u64) as usize]
+        }
+    }
+
+    /// Serie con ts NO DECRECIENTES (invariante de update_leader/push_alt),
+    /// con empates por repetición o salto 0, y saltos grandes opcionales.
+    fn serie_lcg(
+        rng: &mut Lcg,
+        n: usize,
+        t0: f64,
+        empates: bool,
+        saltos: &[f64],
+    ) -> VecDeque<(f64, f64)> {
+        let mut out = VecDeque::with_capacity(n.max(1));
+        let mut t = t0;
+        for i in 0..n {
+            if i > 0 && !(empates && rng.next_u64().is_multiple_of(4)) {
+                t += rng.pick(saltos);
+            }
+            out.push_back((t, rng.next_f64() * 4.0 - 2.0));
+        }
+        out
+    }
+
+    /// Caso aleatorio reproducible: longitudes variables (0..70), empates,
+    /// huecos de hasta 25 s y `ahora` barriendo desde antes del inicio
+    /// hasta muy por delante del final (muestras frescas, caducadas y
+    /// objetivos fuera del rango del alt).
+    fn caso_lcg(seed: u64) -> LeaderAltAhora {
+        let mut rng = Lcg::new(seed);
+        let t0 = 1_000_000.0f64;
+        let saltos = [
+            0.0, 0.0, 1.0, 7.0, 53.0, 250.0, 500.0, 1_000.0, 2_000.0, 9_000.0, 25_000.0,
+        ];
+        let n_alt = match rng.range(0, 9) {
+            0 => rng.range(0, 3),
+            1 => rng.range(4, 11),
+            _ => rng.range(12, 70),
+        } as usize;
+        let n_leader = match rng.range(0, 9) {
+            0 => rng.range(0, 3),
+            1 => rng.range(4, 11),
+            _ => rng.range(12, 70),
+        } as usize;
+        let alt = serie_lcg(&mut rng, n_alt, t0, true, &saltos);
+        let leader = serie_lcg(&mut rng, n_leader, t0, true, &saltos);
+        let fin_alt = alt.back().map(|&(t, _)| t).unwrap_or(t0);
+        let fin_leader = leader.back().map(|&(t, _)| t).unwrap_or(t0);
+        let fin = fin_alt.max(fin_leader);
+        let ahora = t0 - 30_000.0 + rng.next_f64() * (fin - t0 + 60_000.0);
+        (leader, alt, ahora)
+    }
+
+    /// LEADLAG1 (b): 256 escenarios × 13 lags = 3328 comparaciones de ρ
+    /// bit a bit (más 256 del lag elegido). Cubre empates de ts, huecos
+    /// grandes, ventanas caducadas y objetivos fuera del rango del alt.
+    #[test]
+    fn leadlag1_rho_bit_a_bit_3328_casos_lcg() {
+        let lags = [
+            500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, // rejilla oficial
+            0.0, 1.0, 250.0, 750.0, 1_500.0, 3_000.0, 7_000.0, 12_345.0, // borde
+        ];
+        let e = LeadLagAlphaEngine::new(120);
+        let mut comparaciones = 0usize;
+        let mut con_ventana = 0usize;
+        for seed in 0..256u64 {
+            let (leader, alt, ahora) = caso_lcg(seed);
+            comparaciones += comparar_rho(&leader, &alt, ahora, &lags, "lcg");
+            if LeadLagAlphaEngine::rho_con_lag(&leader, &alt, 1_000.0, ahora).1 > 0 {
+                con_ventana += 1;
+            }
+            let (lag_nuevo, rho_nuevo) = e.lag_optimo(&leader, &alt, ahora);
+            let (lag_antiguo, rho_antiguo) = lag_optimo_antiguo(&leader, &alt, ahora);
+            assert_eq!(
+                lag_nuevo.to_bits(),
+                lag_antiguo.to_bits(),
+                "lag elegido distinto (seed {seed}): nuevo={lag_nuevo} antiguo={lag_antiguo}"
+            );
+            assert_eq!(
+                rho_nuevo.to_bits(),
+                rho_antiguo.to_bits(),
+                "rho del lag elegido distinto (seed {seed})"
+            );
+        }
+        assert_eq!(comparaciones, 256 * 13);
+        assert!(
+            comparaciones >= 2000,
+            "casos insuficientes: {comparaciones}"
+        );
+        // 92/256 casos conservan ventana común con lag 1000 (el resto cae
+        // fuera del rango del alt o tiene el alt caducado); ≥50 garantiza
+        // que la equivalencia NO se limita a las salidas tempranas.
+        assert!(
+            con_ventana >= 50,
+            "pocos casos con ventana común real: {con_ventana}"
+        );
+    }
+
+    /// LEADLAG1 (b): ts duplicados exactos, hueco de 7.5 s y muestras
+    /// caducadas. El `lo` debe ser el ÚLTIMO duplicado ≤ target y el `hi`
+    /// el primero estrictamente mayor, igual que el barrido anterior.
+    #[test]
+    fn leadlag1_empates_huecos_y_caducidad() {
+        let mut alt = VecDeque::new();
+        for &(ts, v) in &[
+            (0.0, 1.0),
+            (0.0, 2.0),
+            (0.0, 3.0),
+            (500.0, -1.0),
+            (500.0, -2.0),
+            (1_000.0, 0.5),
+            (1_000.0, 0.7),
+            (1_000.0, 0.9),
+            (1_500.0, -0.3),
+            (9_000.0, 1.5),
+            (9_000.0, 1.7),
+        ] {
+            alt.push_back((ts, v));
+        }
+        for i in 0..14 {
+            let ts = 10_500.0 + i as f64 * 500.0; // 10_500 .. 17_000
+            alt.push_back((ts, ((i as f64) * 0.9).cos()));
+        }
+        let mut leader = VecDeque::new();
+        for i in 0..40 {
+            let ts = 250.0 + i as f64 * 500.0; // 250 .. 19_750
+            leader.push_back((ts, ((i as f64) * 0.7).sin()));
+        }
+        // ahora = 17_500: caducan leader < 9_500 y alt ≤ 9_500; la ventana
+        // común conserva 14 muestras del alt. Varios targets t+10_000 caen
+        // más allá del último alt (se usa el último valor conocido).
+        let ahora = 17_500.0;
+        let lags = [
+            0.0, 250.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 7_000.0, 10_000.0, 12_345.0,
+        ];
+        comparar_rho(&leader, &alt, ahora, &lags, "empates/huecos/caducidad");
+        // Target exacto sobre duplicados: lo = (1_000, 0.9), hi = (1_500, -0.3)
+        // ⇒ (target - t0) = 0 y el valor es exactamente 0.9.
+        let y = interp_lineal_antiguo(&alt, 1_000.0).unwrap();
+        assert_eq!(y.to_bits(), 0.9f64.to_bits());
+    }
+
+    /// LEADLAG1 (b): alt vacío, de 1..11 muestras o íntegramente caducado.
+    /// Todos deben devolver (0.0, 0), como el prechequeo anterior.
+    #[test]
+    fn leadlag1_alt_corto_vacio_o_caducado() {
+        let mut leader = VecDeque::new();
+        for i in 0..30 {
+            leader.push_back((1_000.0 + i as f64 * 100.0, i as f64 - 15.0));
+        }
+        let lags = [0.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0];
+        for n_alt in 0..12usize {
+            let mut alt = VecDeque::new();
+            for i in 0..n_alt {
+                alt.push_back((2_000.0 + i as f64 * 100.0, (i as f64).sin()));
+            }
+            comparar_rho(&leader, &alt, 2_500.0, &lags, "alt corto");
+            let (rho, n) = LeadLagAlphaEngine::rho_con_lag(&leader, &alt, 1_000.0, 2_500.0);
+            assert_eq!((rho.to_bits(), n), (0.0f64.to_bits(), 0));
+        }
+        let mut alt_viejo = VecDeque::new();
+        for i in 0..12 {
+            alt_viejo.push_back((1_000.0 + i as f64, i as f64));
+        }
+        comparar_rho(&leader, &alt_viejo, 60_000.0, &lags, "alt caducado");
+        let (rho, n) = LeadLagAlphaEngine::rho_con_lag(&leader, &alt_viejo, 1_000.0, 60_000.0);
+        assert_eq!((rho.to_bits(), n), (0.0f64.to_bits(), 0));
+    }
+
+    /// LEADLAG1 (a): el slot del Vec se crea bajo demanda para coin_id
+    /// alto (45), conserva la capacidad de `max_window`, aplica el reloj
+    /// monotónico y la ventana, y no toca los demás slots.
+    #[test]
+    fn leadlag1_vec_por_coin_id_45_sin_hashmap() {
+        let mut e = LeadLagAlphaEngine::new(20);
+        assert!(e.alt_bufs.is_empty());
+        e.push_alt(45, 1.25, 1_000.0);
+        assert_eq!(e.alt_bufs.len(), 46);
+        assert!(e.alt_bufs[..45].iter().all(|s| s.is_none()));
+        let cap = {
+            let b45 = e.alt_bufs[45].as_ref().unwrap();
+            assert_eq!(b45.len(), 1);
+            assert_eq!(b45[0], (1_000.0, 1.25));
+            assert!(b45.capacity() >= 20);
+            b45.capacity()
+        };
+        e.push_alt(45, -0.5, 1_000.0); // empate de ts: aceptado
+        e.push_alt(45, 9.9, 999.0); // retrógrado: rechazado
+        let b45 = e.alt_bufs[45].as_ref().unwrap();
+        assert_eq!(b45.len(), 2);
+        assert_eq!(b45.capacity(), cap);
+        assert_eq!(b45.back().unwrap().1, -0.5);
+        // Ventana: max_window = 20 ⇒ expulsa el frente más viejo.
+        for i in 0..25 {
+            e.push_alt(45, i as f64, 1_000.0 + i as f64);
+        }
+        let b45 = e.alt_bufs[45].as_ref().unwrap();
+        assert_eq!(b45.len(), 20);
+        assert_eq!(b45.front().unwrap().0, 1_005.0); // quedan 1_005..1_024
+                                                     // Otro coin_id no toca el slot 45 ni alarga el Vec de más.
+        e.push_alt(7, 0.1, 2_000.0);
+        assert_eq!(e.alt_bufs.len(), 46);
+        assert_eq!(e.alt_bufs[7].as_ref().unwrap().len(), 1);
+        // La ruta pública usa el slot correcto sin entrar en pánico.
+        let (_mom, div) = e.predict_altcoin_impulse_con_reloj(45, 0.0, 2_100.0);
+        assert!(div.is_finite());
+    }
+
+    /// LEADLAG1 (b): premisa mecanizada — ambos relojes rechazan
+    /// retrocesos y aceptan empates. Si esto cambia, los dos punteros
+    /// dejan de ser equivalentes y este test debe fallar.
+    #[test]
+    fn leadlag1_reloj_monotonico_es_la_premisa_de_los_dos_punteros() {
+        let mut e = LeadLagAlphaEngine::new(50);
+        e.update_leader(true, 1.0, 10_000.0);
+        e.update_leader(true, 2.0, 9_999.0); // rechazado
+        assert_eq!(e.btc_buf.len(), 1);
+        assert_eq!(e.btc_buf[0], (10_000.0, 1.0));
+        e.update_leader(true, 3.0, 10_000.0); // empate: aceptado
+        assert_eq!(e.btc_buf.len(), 2);
+        e.push_alt(11, 0.5, 20_000.0);
+        e.push_alt(11, 0.6, 19_999.0); // rechazado
+        let alt = e.alt_bufs[11].as_ref().unwrap();
+        assert_eq!(alt.len(), 1);
+        assert_eq!(alt[0], (20_000.0, 0.5));
     }
 }

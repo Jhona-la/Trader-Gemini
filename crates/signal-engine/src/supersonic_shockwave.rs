@@ -206,35 +206,20 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
             Some(r) => r,
             None => return 0.0,
         };
+        // TENSORG1 (P1.2): misma cadena de ambitos y Some(NaN) conservado,
+        // leida con get_scoped_parameter_value (sin clonar Arc).
         let speed = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "order_flow_speed",
-                "SupersonicShockwaveEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_speed", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "order_flow_velocity",
-                    "SupersonicShockwaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_velocity", false)
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "price_velocity",
-                    "SupersonicShockwaveEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "price_velocity", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
 
         let mid_price = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "mid_price", "SupersonicShockwaveEngine")
-            .map(|p| p.get_value())
+            .get_scoped_parameter_value(sym_opt, cid_opt, "mid_price", false)
             .unwrap_or(0.0);
 
         // AGY-AUD-P13: Homogeneizar dimensionalmente velocidad y velocidad del sonido
@@ -256,14 +241,18 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
         // en velocidad-por-segundo del rango ATR es ÷√60, no ÷60 (drift).
         // ÷60 subrestimaba la velocidad del sonido 7.75× ⇒ Mach inflado.
         const BARRA_S: f64 = 7.7459666924; // √60
-        let has_spread_sound = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "spread_speed_of_sound",
-                "SupersonicShockwaveEngine",
-            )
-            .is_some();
+
+        // GEOM2 (DQ-2): una sola lectura de `spread_speed_of_sound`; la guarda
+        // y el valor comparten el mismo Option<Arc<Parameter>>. Entre ambas
+        // sólo hay un `return` temprano puro: ninguna escritura posible al
+        // registro, así que el valor es idéntico por construcción.
+        let spread_sound = registry.get_scoped_parameter(
+            sym_opt,
+            cid_opt,
+            "spread_speed_of_sound",
+            "SupersonicShockwaveEngine",
+        );
+        let has_spread_sound = spread_sound.is_some();
         if !has_spread_sound && mid_price <= 1e-8 {
             // R5-C1 (R4-C5): con spread_speed_of_sound ausente, el fallback es atr_pct (fracción/s).
             // Sin mid_price (>1e-8), speed no se puede normalizar a fracción/s y permanece en dólares/s.
@@ -272,13 +261,7 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
             return 0.0;
         }
 
-        let sound_segundo = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "spread_speed_of_sound",
-                "SupersonicShockwaveEngine",
-            )
+        let sound_segundo = spread_sound
             .map(|p| {
                 let v = p.get_value();
                 if mid_price > 1e-8 && v.is_finite() {
@@ -288,13 +271,9 @@ impl QuantumStrategy for SupersonicShockwaveEngine {
                 }
             })
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "atr_pct",
-                    "SupersonicShockwaveEngine",
-                )
-                .map(|p| p.get_value() / BARRA_S)
+                registry
+                    .get_scoped_parameter_value(sym_opt, cid_opt, "atr_pct", false)
+                    .map(|v| v / BARRA_S)
             })
             .unwrap_or(0.001);
         // R5-C1 resuelto arriba por Ω21 (guarda previa al sonido — el
@@ -481,3 +460,251 @@ mod qo_666_tests {
     }
 }
 
+#[cfg(test)]
+mod geom2_tests {
+    use super::*;
+
+    // GEOM2 DQ-2: version anterior (9b3941db) de evaluate_for_coin, copiada
+    // verbatim salvo `self` -> `engine` para compararla bit a bit.
+    fn evaluate_for_coin_antiguo(
+        engine: &SupersonicShockwaveEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let registry = match engine.registry.as_ref() {
+            Some(r) => r,
+            None => return 0.0,
+        };
+        let speed = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "order_flow_speed",
+                "SupersonicShockwaveEngine",
+            )
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "order_flow_velocity",
+                    "SupersonicShockwaveEngine",
+                )
+            })
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "price_velocity",
+                    "SupersonicShockwaveEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        let mid_price = registry
+            .get_scoped_parameter(sym_opt, cid_opt, "mid_price", "SupersonicShockwaveEngine")
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+
+        // AGY-AUD-P13: Homogeneizar dimensionalmente velocidad y velocidad del sonido
+        // de forma universal e invariante a la escala de precios nominales.
+        let speed_norm = if mid_price > 1e-8 && speed.abs() > 1e-12 {
+            speed / mid_price
+        } else {
+            speed
+        };
+        // #664 (G2-8): la unidad se decide por la FUENTE del parámetro,
+        // no por su magnitud — el umbral `sound > 1.0` clasificaba mal
+        // el sonido de tokens sub-dólar (precio/s < 1) como «por barra»
+        // y el Mach quedaba inflado cientos de × (el defecto #650
+        // reaparecía para DOGE/PEPE).
+        // `spread_speed_of_sound` (escritor del core) es precio/s ⇒ se
+        // normaliza por mid_price; `atr_pct` es fracción POR BARRA de
+        // 60 s ⇒ se convierte a fracción/segundo aquí.
+        // #666 (H2-5): bajo difusión, E[rango_60s] = σ√60 — el análogo
+        // en velocidad-por-segundo del rango ATR es ÷√60, no ÷60 (drift).
+        // ÷60 subrestimaba la velocidad del sonido 7.75× ⇒ Mach inflado.
+        const BARRA_S: f64 = 7.7459666924; // √60
+        let has_spread_sound = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "spread_speed_of_sound",
+                "SupersonicShockwaveEngine",
+            )
+            .is_some();
+        if !has_spread_sound && mid_price <= 1e-8 {
+            // R5-C1 (R4-C5): con spread_speed_of_sound ausente, el fallback es atr_pct (fracción/s).
+            // Sin mid_price (>1e-8), speed no se puede normalizar a fracción/s y permanece en dólares/s.
+            // Mezclar dólares/s con fracción/s rompe unidades físicas (Mach ×mid_price).
+            // Por coherencia dimensional estricta, el motor se abstiene devolviendo 0.0.
+            return 0.0;
+        }
+
+        let sound_segundo = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "spread_speed_of_sound",
+                "SupersonicShockwaveEngine",
+            )
+            .map(|p| {
+                let v = p.get_value();
+                if mid_price > 1e-8 && v.is_finite() {
+                    v / mid_price
+                } else {
+                    v
+                }
+            })
+            .or_else(|| {
+                registry
+                    .get_scoped_parameter(sym_opt, cid_opt, "atr_pct", "SupersonicShockwaveEngine")
+                    .map(|p| p.get_value() / BARRA_S)
+            })
+            .unwrap_or(0.001);
+        // R5-C1 resuelto arriba por Ω21 (guarda previa al sonido — el
+        // auto-merge duplicó esta segunda guarda de la Ola 71; retirada).
+        let sound_norm = sound_segundo;
+
+        if !speed.is_finite() || !sound_norm.is_finite() || sound_norm <= 0.0 {
+            return 0.0;
+        }
+
+        let mach = SupersonicShockwaveEngine::compute_mach_number(speed_norm.abs(), sound_norm);
+        let jump = SupersonicShockwaveEngine::compute_shockwave_jump_with_threshold(
+            mach,
+            engine.params.mach_threshold,
+        );
+        // #659 (F2-A11): firma CONTINUA del flujo (familia tanh del
+        // solitón #657 — sin escalón de signum en speed=0).
+        // R4-C2 & OLA Ω123: firma a la ESCALA DEL ESTADÍSTICO desacoplada
+        let scale =
+            if engine.params.signature_scale.is_finite() && engine.params.signature_scale > 0.0 {
+                engine.params.signature_scale
+            } else {
+                2.0
+            };
+        (speed_norm / sound_norm / scale).tanh() * jump
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            1e-12,
+            -1e-12,
+            1e-8,
+            -1e-8,
+            1e-3,
+            -1e-3,
+            0.5,
+            -0.5,
+            2.0,
+            42.0,
+            -7.25,
+            1e6,
+            -1e6,
+            1e-20,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    #[test]
+    fn dq2_spread_speed_of_sound_mismo_valor_2000_casos() {
+        let mut engine = SupersonicShockwaveEngine::new();
+        let vals = pool();
+        // PRNG determinista (xorshift64) para reproducibilidad.
+        let mut state: u64 = 0x9E3779B97F4A7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let sym = "GEOM2TESTUSDT";
+        let cid = 7usize;
+        let mut casos = 0usize;
+        while casos < 2200 {
+            // Registro nuevo por caso: aisla claves presentes/ausentes.
+            let registry = Arc::new(OmniscientRegistry::new());
+            registry.set_scoped(
+                sym,
+                "order_flow_speed",
+                vals[(next() as usize) % vals.len()],
+            );
+            if next() % 2 == 0 {
+                registry.set_scoped(
+                    sym,
+                    "order_flow_velocity",
+                    vals[(next() as usize) % vals.len()],
+                );
+            }
+            if next() % 3 == 0 {
+                registry.set_scoped(sym, "price_velocity", vals[(next() as usize) % vals.len()]);
+            }
+            if next() % 2 == 0 {
+                registry.set_scoped(sym, "mid_price", vals[(next() as usize) % vals.len()]);
+            }
+            let spread = next() % 3;
+            if spread == 0 {
+                registry.set_scoped(
+                    sym,
+                    "spread_speed_of_sound",
+                    vals[(next() as usize) % vals.len()],
+                );
+            } else if spread == 1 {
+                registry.set_scoped(sym, "atr_pct", vals[(next() as usize) % vals.len()]);
+            }
+            engine.registry = Some(registry);
+            let nuevo = engine.evaluate_for_coin(cid, sym);
+            let viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            assert_eq!(
+                nuevo.to_bits(),
+                viejo.to_bits(),
+                "caso {}: nuevo={} viejo={} bits_n={:#x} bits_v={:#x}",
+                casos,
+                nuevo,
+                viejo,
+                nuevo.to_bits(),
+                viejo.to_bits()
+            );
+            casos += 1;
+        }
+        // Casos con simbolo vacio (ambito global) y sin registro.
+        for i in 0..60 {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let p = pool();
+            reg.set("order_flow_speed", p[i % p.len()]);
+            reg.set("mid_price", p[(i * 7 + 3) % p.len()]);
+            reg.set("spread_speed_of_sound", p[(i * 11 + 5) % p.len()]);
+            if i % 2 == 0 {
+                reg.set("atr_pct", p[(i * 13 + 1) % p.len()]);
+            }
+            let mut e2 = SupersonicShockwaveEngine::new();
+            e2.registry = Some(reg);
+            assert_eq!(
+                e2.evaluate_for_coin(3, "").to_bits(),
+                evaluate_for_coin_antiguo(&e2, 3, "").to_bits(),
+                "global caso {}",
+                i
+            );
+        }
+        let mut e3 = SupersonicShockwaveEngine::new();
+        e3.registry = None;
+        assert_eq!(
+            e3.evaluate_for_coin(1, "X").to_bits(),
+            evaluate_for_coin_antiguo(&e3, 1, "X").to_bits()
+        );
+    }
+}

@@ -9,14 +9,18 @@
 use execution_engine::vigilante::{BaseDeRechazos, Cierre, Lecturas, ReintentoLectura};
 use std::collections::HashSet;
 
-/// La fuente del host sin los comentarios de línea completa, compacta.
-fn host() -> String {
-    include_str!("../../../src/bin/god_engine.rs")
+/// La fuente sin los comentarios de línea completa, compacta.
+fn codigo(fuente: &str) -> String {
+    fuente
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<String>()
         .split_whitespace()
         .collect()
+}
+
+fn host() -> String {
+    codigo(include_str!("../../../src/bin/god_engine.rs"))
 }
 
 /// El texto entre `desde` y la primera aparición de `hasta` tras él.
@@ -238,14 +242,66 @@ fn i14_n34_la_purga_de_huerfanas_usa_el_listado_previo_y_anota_lo_que_sigue_abie
     .ends_with("purgados.insert((symbol,is_long));}"));
     assert_eq!(reintenta.matches("purgados.insert(").count(), 1);
     assert!(reintenta.ends_with("purgados}"));
-    let apagado = tramo(
-        &h,
-        "UnifiedEventLoopsafelyterminated",
-        "std::process::exit(0)",
+}
+
+#[test]
+fn i14_n34_el_apagado_purga_con_lecturas_y_sale_con_el_recibo() {
+    let h = host();
+    let apagado = tramo(&h, "UnifiedEventLoopsafelyterminated", "lectoreslanzadospara");
+    let (antes_de_salir, salida) = apagado
+        .split_once("std::process::exit(")
+        .expect("el apagado termina el proceso");
+    assert!(salida.starts_with("recibo.codigo());"));
+    let aplanado = antes_de_salir
+        .find(concat!(
+            "ifinmune_quieto&&vigilante_quieto{conteos=recibo.registrar(",
+            "\"aplanadoverificado\",rt_handle_for_thread.block_on(",
+            "quantum_engine::host_oms::completar_aplanado(",
+            "||oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),",
+        ))
+        .expect("el aplanado verificado pasa al recibo");
+    let cierre_local = antes_de_salir
+        .find("recibo.finalizar_parte_local(conteos.is_some(),")
+        .expect("el recibo confirma el cierre local");
+    assert!(aplanado < cierre_local);
+    assert!(antes_de_salir.ends_with("telemetry_server::macros::vaciar_telemetria();"));
+
+    let oms = codigo(include_str!("../../../src/host_oms.rs"));
+    let operacion = tramo(
+        &oms,
+        "pubasyncfnaplanar_y_confirmar_apagado(",
+        "pubasyncfnrefresh(",
     );
-    assert!(apagado.contains(
-        "letlistado=rt_handle_for_thread.block_on(executor.fetch_all_open_algo_orders());match(listado,rt_handle_for_thread.block_on(executor.fetch_position_risk())){(Ok(piernas),Ok(positions))=>{letnuevas=rt_handle_for_thread.block_on(purge_orphan_legs(&executor,&piernas,&positions));ifnuevas>0{"
-    ));
+    let (_, confirmacion) = operacion
+        .split_once("executor.flatten_all_positions().await?;")
+        .expect("el error del ejecutor llega al recibo");
+    assert!(
+        confirmacion.contains(concat!(
+            "letcondicionales=executor.fetch_all_open_algo_orders().await?;",
+            "letregulares=executor.fetch_all_open_orders().await?;",
+            "letpositions=executor.fetch_position_risk().await?;",
+            "if!exposicion_plana(",
+        )),
+        "la confirmación final lee ambos libros antes de posición y propaga cada error"
+    );
+    assert_eq!(confirmacion.matches("fetch_position_risk(").count(), 1);
+
+    let ejecutor = codigo(include_str!("../src/executor.rs"));
+    let barrido = tramo(
+        &ejecutor,
+        "asyncfnpurgar_ordenes_de_cuenta_plana(",
+        "asyncfnaplanar_cuenta(",
+    );
+    let (lecturas, _) = barrido
+        .split_once(".cancel_symbol_orders_and_brackets(")
+        .expect("el barrido cancela por los símbolos leídos");
+    assert!(lecturas.contains(concat!(
+        "letregulares=self.fetch_all_open_orders().await?;",
+        "letcondicionales=self.fetch_all_open_algo_orders().await?;",
+        "ifself.fetch_position_risk().await?.iter().any(|p|p.position_amt!=0.0){",
+        "returnErr(\"SHUTDOWN_POSICIONES_RESIDUALES\".into());}",
+        "letsimbolos=simbolos_con_ordenes(regulares,condicionales);",
+    )));
 }
 
 /// RED en la quinta versión de I-14: con positionRisk sin la posición recién

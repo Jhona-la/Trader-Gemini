@@ -44,7 +44,7 @@ fn ciclo_inmune(h: &str) -> &str {
     tramo(
         h,
         "letruta_rearme=",
-        "letoperator_lock=operator_lock_exists();",
+        "letpaso_del_freno=quantum_engine::host_oms::paso_del_freno_del_inmune(",
     )
 }
 
@@ -91,8 +91,8 @@ fn i10_con_el_cerrojo_puesto_el_inmune_reintenta_el_aplanado_pendiente() {
 }
 
 /// RED antes de I-10: el resultado del aplanado sólo se registraba en el log.
-/// El primer intento barre las huérfanas y los reintentos no; el intento se
-/// anota con el instante en que termina.
+/// El disparo y los reintentos conservan la purga en el mismo aplanado.
+/// El intento se anota con el instante en que termina.
 #[test]
 fn i10_cada_intento_del_aplanado_anota_su_resultado() {
     let h = compacto();
@@ -102,8 +102,9 @@ fn i10_cada_intento_del_aplanado_anota_su_resultado() {
         "asyncfnensure_position_protected(",
     );
     assert!(!f.is_empty(), "función del aplanado inmune en el host");
+    assert!(!f.contains("flatten_open_positions("));
     let primero = f
-        .find("ifreintento.intentos()==0{executor.flatten_all_positions().await}else{executor.flatten_open_positions().await}")
+        .find("executor.flatten_all_positions().await")
         .unwrap_or(usize::MAX);
     let reloj = f
         .find("letahora_ms=reloj.elapsed().as_millis()asu64;")
@@ -151,7 +152,7 @@ fn i10_el_apagado_y_el_reintento_del_inmune_no_se_solapan() {
     let apagado = tramo(
         &h,
         "UnifiedEventLoopsafelyterminated",
-        "std::process::exit(0)",
+        "std::process::exit(recibo.codigo())",
     );
     let se_anuncia = apagado
         .find("APAGANDO.store(true,Ordering::SeqCst);")

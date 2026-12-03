@@ -405,6 +405,21 @@ pub struct ReplayStats {
     /// XLVIII·A — panel ex-post de la meta re-encuadrada (CAGR, Sharpe/
     /// Sortino anualizados, Calmar, MaxDD, CVaR95, turnover, WR, PF).
     pub metrics: crate::metrics::ExPostMetrics,
+    /// D147 (EN SOMBRA) — entradas abiertas por motivo de EV ex ante
+    /// (`ev_ex_ante` de la orden validada: >0 positivo, <=0 no positivo,
+    /// None sin_ev). Espejo de los contadores del núcleo.
+    pub ev_positivo: u64,
+    pub ev_no_positivo: u64,
+    pub ev_sin_ev: u64,
+    /// D147 (EN SOMBRA) — cierres y PnL neto acumulado por cohorte EV:
+    /// `pos` = EV > 0, `neg` = EV <= 0, `sin` = sin_ev. Permite sumar el
+    /// resultado neto de las operaciones con EV <= 0 frente a EV > 0.
+    pub ev_cierres_pos: u64,
+    pub ev_cierres_neg: u64,
+    pub ev_cierres_sin: u64,
+    pub ev_neto_pos: f64,
+    pub ev_neto_neg: f64,
+    pub ev_neto_sin: f64,
 }
 
 impl ReplayStats {
@@ -1032,6 +1047,16 @@ fn run_booktick_replay_inner(
         executed_last_ts.saturating_sub(ticks[0].ts_ms),
     );
     stats.omni_neutral = omni.is_none();
+    // D147 (EN SOMBRA): contadores de entrada y netos por cohorte EV ex ante.
+    stats.ev_positivo = core.d147_ev_positivo;
+    stats.ev_no_positivo = core.d147_ev_no_positivo;
+    stats.ev_sin_ev = core.d147_ev_sin_ev;
+    stats.ev_cierres_pos = core.d147_ev_cierres_pos;
+    stats.ev_cierres_neg = core.d147_ev_cierres_neg;
+    stats.ev_cierres_sin = core.d147_ev_cierres_sin;
+    stats.ev_neto_pos = core.d147_ev_neto_pos;
+    stats.ev_neto_neg = core.d147_ev_neto_neg;
+    stats.ev_neto_sin = core.d147_ev_neto_sin;
     Ok(stats)
 }
 

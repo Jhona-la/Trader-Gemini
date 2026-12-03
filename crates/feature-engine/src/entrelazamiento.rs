@@ -88,36 +88,93 @@ fn filtrar_finitos(rets: &[f64]) -> (Vec<f64>, usize) {
 }
 
 /// Mediana de una serie NO vacía (promedio de los dos centrales si par).
+/// `select_nth_unstable_by` es O(n) frente al sort O(n log n) y devuelve el
+/// MISMO estadístico de orden en la posición mid (y mid−1 en n par). Con
+/// datos finitos el comparador es total salvo empates de ±0.0, que
+/// comparan Equal y dan el mismo bit de comparación `r > m` aguas abajo;
+/// `m` solo se usa como umbral interno (`_umbral` se descarta).
 fn mediana(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
     let n = v.len();
+    let mid = n / 2;
+    v.select_nth_unstable_by(mid, cmp);
     if n % 2 == 1 {
-        v[n / 2]
+        v[mid]
     } else {
-        0.5 * (v[n / 2 - 1] + v[n / 2])
+        // El estadístico mid−1 es el máximo del prefijo ya particionado:
+        // una segunda selección sobre v[..mid] lo sitúa en mid−1.
+        v[..mid].select_nth_unstable_by(mid - 1, cmp);
+        0.5 * (v[mid - 1] + v[mid])
     }
 }
 
-/// Bits de la serie bajo el modo elegido. Devuelve la serie de bits y el
-/// umbral efectivo usado (0.0 en signo; la mediana en mediana — o error si
-/// la serie es constante).
-fn binarizar(
-    rets: &[f64],
+/// Umbral de binarización de una serie YA filtrada de finitos: `Signo` ⇒
+/// 0.0 (la comparación `r > 0.0` original, literal); `Mediana` ⇒ la
+/// mediana — o `MedianaDegenerada` si la serie es constante (ausencia
+/// honesta: la mediana no separa nada). El bit de cada retorno es
+/// `r > umbral`, el MISMO predicado que aplicaba `binarizar` elemento a
+/// elemento, así la secuencia de bits es idéntica sin materializar el
+/// Vec<bool>.
+fn umbral_binarizacion(
+    limpios: &[f64],
     modo: ModoBinarizacion,
-) -> Result<(Vec<bool>, f64), EntrelazamientoError> {
+) -> Result<f64, EntrelazamientoError> {
     match modo {
-        ModoBinarizacion::Signo => Ok((rets.iter().map(|&r| r > 0.0).collect(), 0.0)),
+        ModoBinarizacion::Signo => Ok(0.0),
         ModoBinarizacion::Mediana => {
-            let m = mediana(rets);
+            let m = mediana(limpios);
             // Serie constante ⇒ todos los bits iguales por >: sin información
             // y el umbral es arbitrario — ausencia honesta.
-            if rets.iter().all(|&r| r == rets[0]) {
+            if limpios.iter().all(|&r| r == limpios[0]) {
                 return Err(EntrelazamientoError::MedianaDegenerada);
             }
-            Ok((rets.iter().map(|&r| r > m).collect(), m))
+            Ok(m)
         }
     }
+}
+
+/// Núcleo de `estado_empirico` sobre una serie YA filtrada de finitos.
+/// Recorre las ventanas con índice deslizante O(1): el bit del retorno más
+/// antiguo es el más significativo de `idx`; al avanzar una ventana se
+/// desplaza a la izquierda enmascarado a `l` bits y entra como LSB el bit
+/// del retorno más reciente. La secuencia de `idx` —y por tanto las
+/// cuentas y ψ— es IDÉNTICA a la del bucle `for b in &bits[i..i+l]`:
+/// mismas ventanas, mismos bits y mismo orden de acumulación. `cuentas`
+/// vive en pila ([u64; 2^MPS_MAX_L], cota de `l` ya verificada por las
+/// envolturas): sin Vec por disparo. Devuelve (ψ, ventanas).
+fn estado_empirico_limpios(
+    limpios: &[f64],
+    l: usize,
+    modo: ModoBinarizacion,
+) -> Result<(Vec<f64>, usize), EntrelazamientoError> {
+    if limpios.len() < l {
+        return Err(EntrelazamientoError::RetornosInsuficientes {
+            recibidos: limpios.len(),
+            necesarios: l,
+        });
+    }
+    let umbral = umbral_binarizacion(limpios, modo)?;
+    let dim = 1usize << l;
+    let n_ventanas = limpios.len() + 1 - l;
+    let mut cuentas = [0u64; 1 << MPS_MAX_L];
+    let mut idx = 0usize;
+    for &r in &limpios[..l] {
+        idx = (idx << 1) | ((r > umbral) as usize);
+    }
+    cuentas[idx] += 1;
+    for i in 1..n_ventanas {
+        idx = ((idx << 1) & (dim - 1)) | ((limpios[i + l - 1] > umbral) as usize);
+        cuentas[idx] += 1;
+    }
+    let total = n_ventanas as f64;
+    let mut psi = vec![0.0f64; dim];
+    for (c, k) in cuentas[..dim].iter().zip(psi.iter_mut()) {
+        if *c > 0 {
+            *k = (*c as f64 / total).sqrt();
+        }
+    }
+    Ok((psi, n_ventanas))
 }
 
 /// Estado empírico ψ = √p̂ sobre las 2^L configuraciones de ventanas
@@ -134,30 +191,7 @@ pub fn estado_empirico(
         return Err(EntrelazamientoError::LongitudInvalida { l });
     }
     let (limpios, descartados) = filtrar_finitos(rets);
-    if limpios.len() < l {
-        return Err(EntrelazamientoError::RetornosInsuficientes {
-            recibidos: limpios.len(),
-            necesarios: l,
-        });
-    }
-    let (bits, _umbral) = binarizar(&limpios, modo)?;
-    let dim = 1usize << l;
-    let mut cuentas = vec![0u64; dim];
-    let n_ventanas = bits.len() + 1 - l;
-    for i in 0..n_ventanas {
-        let mut idx = 0usize;
-        for b in &bits[i..i + l] {
-            idx = (idx << 1) | (*b as usize);
-        }
-        cuentas[idx] += 1;
-    }
-    let total = n_ventanas as f64;
-    let mut psi = vec![0.0f64; dim];
-    for (c, k) in cuentas.iter().zip(psi.iter_mut()) {
-        if *c > 0 {
-            *k = (*c as f64 / total).sqrt();
-        }
-    }
+    let (psi, n_ventanas) = estado_empirico_limpios(&limpios, l, modo)?;
     Ok((psi, n_ventanas, descartados))
 }
 
@@ -186,7 +220,14 @@ pub fn entrelazamiento_neto(
     l: usize,
     modo: ModoBinarizacion,
 ) -> Result<MedidaEntrelazamiento, EntrelazamientoError> {
-    let (psi, ventanas, descartados) = estado_empirico(rets, l, modo)?;
+    if l == 0 || l > MPS_MAX_L {
+        return Err(EntrelazamientoError::LongitudInvalida { l });
+    }
+    // UNA sola filtrada: la serie limpia alimenta el estado empírico y, ya
+    // permutada, el nulo — mismo contenido que la doble filtrada original
+    // (determinista), un Vec menos por disparo.
+    let (limpios, descartados) = filtrar_finitos(rets);
+    let (psi, ventanas) = estado_empirico_limpios(&limpios, l, modo)?;
     if ventanas == 0 {
         return Err(EntrelazamientoError::SinVentanas);
     }
@@ -194,10 +235,9 @@ pub fn entrelazamiento_neto(
     let s = mps::entrelazamiento_corte(&psi, l, corte)
         .map_err(|_| EntrelazamientoError::NucleoDegenerado)?;
     // Nulo: misma marginal, orden destruido — determinista y reproducible.
-    let (limpios, _) = filtrar_finitos(rets);
     let mut perm = limpios;
     permutacion_determinista(&mut perm);
-    let (psi_nulo, _, _) = estado_empirico(&perm, l, modo)?;
+    let (psi_nulo, _) = estado_empirico_limpios(&perm, l, modo)?;
     let s_nulo = mps::entrelazamiento_corte(&psi_nulo, l, corte)
         .map_err(|_| EntrelazamientoError::NucleoDegenerado)?;
     Ok(MedidaEntrelazamiento {
@@ -380,6 +420,10 @@ pub struct EntrelazamientoStreaming {
     /// Retornos no finitos vistos desde la última medición (recuento honesto).
     descartados_desde_medida: usize,
     descartados_totales: usize,
+    /// Tramo temporal reutilizable entre mediciones: `medir_q` lo rellena
+    /// desde el ring y lo pasa al pipeline — la capacidad se amortiza tras
+    /// la primera medición (un Vec menos por disparo, contenido idéntico).
+    scratch: Vec<f64>,
 }
 
 impl Default for EntrelazamientoStreaming {
@@ -392,6 +436,7 @@ impl Default for EntrelazamientoStreaming {
             n: 0,
             descartados_desde_medida: 0,
             descartados_totales: 0,
+            scratch: Vec::new(),
         }
     }
 }
@@ -422,6 +467,7 @@ impl EntrelazamientoStreaming {
             n: 0,
             descartados_desde_medida: 0,
             descartados_totales: 0,
+            scratch: Vec::with_capacity(capacidad),
         })
     }
 
@@ -460,12 +506,17 @@ impl EntrelazamientoStreaming {
         }
     }
 
-    /// Contenido actual en orden temporal (los últimos `n` retornos).
-    fn contenido(&self) -> Vec<f64> {
+    /// Rellena `scratch` con el contenido actual en orden temporal (los
+    /// últimos `n` retornos) — mismo contenido que el antiguo `contenido`,
+    /// sin asignar un Vec nuevo por medición.
+    fn volcar_contenido(&mut self) {
         let cap = self.buffer.len();
-        (0..self.n)
-            .map(|i| self.buffer[(self.cabeza + i) % cap])
-            .collect()
+        let n = self.n;
+        let cabeza = self.cabeza;
+        let buffer = &self.buffer;
+        let scratch = &mut self.scratch;
+        scratch.clear();
+        scratch.extend((0..n).map(|i| buffer[(cabeza + i) % cap]));
     }
 
     /// Mide el entrelazamiento temporal neto del tramo actual (von Neumann,
@@ -484,10 +535,10 @@ impl EntrelazamientoStreaming {
     /// del engine (Átomo 4.1 de AGY: una llamada cambia el contraste).
     /// Guardas: `QInvalido` para q≤0/NaN/Inf; recuento por tramo idéntico.
     pub fn medir_q(&mut self, q: f64) -> Result<MedidaEntrelazamiento, EntrelazamientoError> {
-        let tramo = self.contenido();
+        self.volcar_contenido();
         let desc = self.descartados_desde_medida;
         self.descartados_desde_medida = 0;
-        let m = entrelazamiento_neto_q(&tramo, self.l, self.modo, q)?;
+        let m = entrelazamiento_neto_q(&self.scratch, self.l, self.modo, q)?;
         Ok(MedidaEntrelazamiento {
             descartados: desc,
             ..m
@@ -554,7 +605,12 @@ pub fn entrelazamiento_neto_q(
     if (q - 1.0).abs() < 1e-12 {
         return entrelazamiento_neto(rets, l, modo);
     }
-    let (psi, ventanas, descartados) = estado_empirico(rets, l, modo)?;
+    if l == 0 || l > MPS_MAX_L {
+        return Err(EntrelazamientoError::LongitudInvalida { l });
+    }
+    // UNA sola filtrada (misma justificación que `entrelazamiento_neto`).
+    let (limpios, descartados) = filtrar_finitos(rets);
+    let (psi, ventanas) = estado_empirico_limpios(&limpios, l, modo)?;
     if ventanas == 0 {
         return Err(EntrelazamientoError::SinVentanas);
     }
@@ -562,10 +618,9 @@ pub fn entrelazamiento_neto_q(
     let s = entrelazamiento_tsallis(&psi, l, corte, q)?;
     // Nulo: misma marginal, orden destruido — determinista y reproducible
     // (misma semilla que el pipeline q=1).
-    let (limpios, _) = filtrar_finitos(rets);
     let mut perm = limpios;
     permutacion_determinista(&mut perm);
-    let (psi_nulo, _, _) = estado_empirico(&perm, l, modo)?;
+    let (psi_nulo, _) = estado_empirico_limpios(&perm, l, modo)?;
     let s_nulo = entrelazamiento_tsallis(&psi_nulo, l, corte, q)?;
     Ok(MedidaEntrelazamiento {
         s,
@@ -574,4 +629,320 @@ pub fn entrelazamiento_neto_q(
         ventanas,
         descartados,
     })
+}
+
+#[cfg(test)]
+mod features2_pruebas {
+    //! FEATURES2 — paridad bit a bit del pipeline de entrelazamiento:
+    //! mediana por select_nth_unstable, umbral sin Vec<bool>, ventanas
+    //! deslizantes O(1), cuentas en pila, una sola filtrada y scratch del
+    //! ring. Copias LITERALES `*_antiguo` + LCG determinista, >=3000 pasos.
+    //! `neto_antiguo` usa `mps::entrelazamiento_corte` vigente: la paridad
+    //! de ESE eslabón la prueban los tests `features2_*` de mps.rs.
+    use super::*;
+    use crate::mps;
+    use crate::mps::MPS_MAX_L;
+
+    /// Copia literal de la mediana ANTERIOR (sort_by completo).
+    fn mediana_antiguo(vals: &[f64]) -> f64 {
+        let mut v = vals.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            0.5 * (v[n / 2 - 1] + v[n / 2])
+        }
+    }
+
+    /// Copia literal de `binarizar` ANTERIOR.
+    fn binarizar_antiguo(
+        rets: &[f64],
+        modo: ModoBinarizacion,
+    ) -> Result<(Vec<bool>, f64), EntrelazamientoError> {
+        match modo {
+            ModoBinarizacion::Signo => Ok((rets.iter().map(|&r| r > 0.0).collect(), 0.0)),
+            ModoBinarizacion::Mediana => {
+                let m = mediana_antiguo(rets);
+                if rets.iter().all(|&r| r == rets[0]) {
+                    return Err(EntrelazamientoError::MedianaDegenerada);
+                }
+                Ok((rets.iter().map(|&r| r > m).collect(), m))
+            }
+        }
+    }
+
+    /// Copia literal de `estado_empirico` ANTERIOR (bucle O(n·L)).
+    fn estado_empirico_antiguo(
+        rets: &[f64],
+        l: usize,
+        modo: ModoBinarizacion,
+    ) -> Result<(Vec<f64>, usize, usize), EntrelazamientoError> {
+        if l == 0 || l > MPS_MAX_L {
+            return Err(EntrelazamientoError::LongitudInvalida { l });
+        }
+        let (limpios, descartados) = filtrar_finitos(rets);
+        if limpios.len() < l {
+            return Err(EntrelazamientoError::RetornosInsuficientes {
+                recibidos: limpios.len(),
+                necesarios: l,
+            });
+        }
+        let (bits, _umbral) = binarizar_antiguo(&limpios, modo)?;
+        let dim = 1usize << l;
+        let mut cuentas = vec![0u64; dim];
+        let n_ventanas = bits.len() + 1 - l;
+        for i in 0..n_ventanas {
+            let mut idx = 0usize;
+            for b in &bits[i..i + l] {
+                idx = (idx << 1) | (*b as usize);
+            }
+            cuentas[idx] += 1;
+        }
+        let total = n_ventanas as f64;
+        let mut psi = vec![0.0f64; dim];
+        for (c, k) in cuentas.iter().zip(psi.iter_mut()) {
+            if *c > 0 {
+                *k = (*c as f64 / total).sqrt();
+            }
+        }
+        Ok((psi, n_ventanas, descartados))
+    }
+
+    /// Réplica del `entrelazamiento_neto` ANTERIOR (doble filtrada +
+    /// estado_empirico_antiguo + el `entrelazamiento_corte` vigente, cuya
+    /// paridad bit está probada en mps.rs).
+    fn entrelazamiento_neto_antiguo(
+        rets: &[f64],
+        l: usize,
+        modo: ModoBinarizacion,
+    ) -> Result<MedidaEntrelazamiento, EntrelazamientoError> {
+        let (psi, ventanas, descartados) = estado_empirico_antiguo(rets, l, modo)?;
+        if ventanas == 0 {
+            return Err(EntrelazamientoError::SinVentanas);
+        }
+        let corte = l / 2;
+        let s = mps::entrelazamiento_corte(&psi, l, corte)
+            .map_err(|_| EntrelazamientoError::NucleoDegenerado)?;
+        let (limpios, _) = filtrar_finitos(rets);
+        let mut perm = limpios;
+        permutacion_determinista(&mut perm);
+        let (psi_nulo, _, _) = estado_empirico_antiguo(&perm, l, modo)?;
+        let s_nulo = mps::entrelazamiento_corte(&psi_nulo, l, corte)
+            .map_err(|_| EntrelazamientoError::NucleoDegenerado)?;
+        Ok(MedidaEntrelazamiento {
+            s,
+            s_nulo,
+            delta: s - s_nulo,
+            ventanas,
+            descartados,
+        })
+    }
+
+    /// LCG determinista (xorshift64*) -> f64 en [0,1).
+    fn lcg(estado: &mut u64) -> f64 {
+        *estado ^= *estado >> 12;
+        *estado ^= *estado << 25;
+        *estado ^= *estado >> 27;
+        (((*estado).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn bits_psi(
+        v: &Result<(Vec<f64>, usize, usize), EntrelazamientoError>,
+    ) -> Option<(Vec<u64>, usize, usize)> {
+        v.as_ref()
+            .ok()
+            .map(|(psi, n, d)| (psi.iter().map(|x| x.to_bits()).collect(), *n, *d))
+    }
+
+    fn bits_medida(
+        v: &Result<MedidaEntrelazamiento, EntrelazamientoError>,
+    ) -> Option<(u64, u64, u64, usize, usize)> {
+        v.as_ref().ok().map(|m| {
+            (
+                m.s.to_bits(),
+                m.s_nulo.to_bits(),
+                m.delta.to_bits(),
+                m.ventanas,
+                m.descartados,
+            )
+        })
+    }
+
+    /// Serie LCG de `pasos` retornos con impurezas: NaN/Inf ocasionales,
+    /// valores repetidos (empates), tramos constantes (ceros relativos) y
+    /// ventanas no llenas al principio.
+    fn serie_lcg(pasos: usize, semilla: &mut u64) -> Vec<f64> {
+        let mut v = Vec::with_capacity(pasos);
+        for i in 0..pasos {
+            let u = lcg(semilla);
+            let r = match i % 97 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => -f64::INFINITY,
+                3..=5 => 0.0,
+                _ => (u - 0.5) * (if i.is_multiple_of(11) { 1e-9 } else { 0.02 }),
+            };
+            v.push(r);
+        }
+        // Meseta central de valores repetidos (empates en la mediana;
+        // MedianaDegenerada requiere toda la serie limpia constante).
+        let c = pasos / 2;
+        for r in v[c..(c + 8).min(pasos)].iter_mut() {
+            *r = 0.25;
+        }
+        v
+    }
+
+    #[test]
+    fn features2_estado_empirico_paridad_3000() {
+        let mut semilla = 0x1234_5678_9ABC_DEF0u64;
+        for paso in 0..3000usize {
+            // Longitudes variadas: ventana sin llenar (l..l+20), medias y
+            // largas (hasta 300).
+            let len = match paso % 4 {
+                0 => 8 + (paso % 13),
+                1 => 30 + (paso % 40),
+                2 => 120,
+                _ => 256,
+            };
+            let rets = serie_lcg(len, &mut semilla);
+            for modo in [ModoBinarizacion::Signo, ModoBinarizacion::Mediana] {
+                for l in [4usize, 6, 8] {
+                    let a = estado_empirico_antiguo(&rets, l, modo);
+                    let b = estado_empirico(&rets, l, modo);
+                    assert_eq!(
+                        bits_psi(&a),
+                        bits_psi(&b),
+                        "paso {paso} len {len} l {l} modo {modo:?}: estado difiere"
+                    );
+                    if let (Err(e1), Err(e2)) = (a, b) {
+                        assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn features2_entrelazamiento_neto_paridad_3000() {
+        let mut semilla = 0x0F1E_2D3C_4B5A_6978u64;
+        for paso in 0..3000usize {
+            let len = 40 + (paso % 120);
+            let rets = serie_lcg(len, &mut semilla);
+            for modo in [ModoBinarizacion::Signo, ModoBinarizacion::Mediana] {
+                let a = entrelazamiento_neto_antiguo(&rets, 8, modo);
+                let b = entrelazamiento_neto(&rets, 8, modo);
+                assert_eq!(
+                    bits_medida(&a),
+                    bits_medida(&b),
+                    "paso {paso} len {len} modo {modo:?}: medida difiere"
+                );
+                if let (Err(e1), Err(e2)) = (a, b) {
+                    assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+                }
+            }
+        }
+        // Casos limite: serie constante (MedianaDegenerada), mezcla -0.0/+0.0
+        // en mediana y l invalido en ambas envolturas.
+        let constante = vec![0.25f64; 32];
+        assert_eq!(
+            bits_medida(&entrelazamiento_neto_antiguo(
+                &constante,
+                8,
+                ModoBinarizacion::Mediana
+            )),
+            bits_medida(&entrelazamiento_neto(
+                &constante,
+                8,
+                ModoBinarizacion::Mediana
+            ))
+        );
+        assert_eq!(
+            entrelazamiento_neto(&constante, 8, ModoBinarizacion::Mediana),
+            Err(EntrelazamientoError::MedianaDegenerada)
+        );
+        let ceros_mix = [
+            -0.2, -0.0, 0.0, -0.0, 0.0, 0.2, -0.1, 0.1, -0.0, 0.0, 0.3, -0.3,
+        ];
+        for l in [4usize, 8] {
+            assert_eq!(
+                bits_psi(&estado_empirico_antiguo(
+                    &ceros_mix,
+                    l,
+                    ModoBinarizacion::Mediana
+                )),
+                bits_psi(&estado_empirico(&ceros_mix, l, ModoBinarizacion::Mediana))
+            );
+            assert_eq!(
+                bits_medida(&entrelazamiento_neto_antiguo(
+                    &ceros_mix,
+                    l,
+                    ModoBinarizacion::Mediana
+                )),
+                bits_medida(&entrelazamiento_neto(
+                    &ceros_mix,
+                    l,
+                    ModoBinarizacion::Mediana
+                ))
+            );
+        }
+        let rets = serie_lcg(64, &mut semilla);
+        assert!(entrelazamiento_neto(&rets, 0, ModoBinarizacion::Signo).is_err());
+        assert!(entrelazamiento_neto(&rets, 13, ModoBinarizacion::Signo).is_err());
+    }
+
+    #[test]
+    fn features2_streaming_paridad_lote() {
+        // El ring con scratch debe dar la MISMA medida que el batch sobre
+        // el mismo contenido: espejo manual de los últimos `capacidad`
+        // retornos finitos empujados.
+        let mut semilla = 0xAAAA_BBBB_CCCC_DDDDu64;
+        let cap = 64usize;
+        let mut st = EntrelazamientoStreaming::new(6, ModoBinarizacion::Mediana, cap).unwrap();
+        let mut espejo: Vec<f64> = Vec::new();
+        for paso in 0..3000usize {
+            let u = lcg(&mut semilla);
+            let r = match paso % 89 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                _ => {
+                    if paso.is_multiple_of(7) {
+                        0.5 // empates
+                    } else {
+                        (u - 0.5) * 0.01
+                    }
+                }
+            };
+            st.push(r);
+            if r.is_finite() {
+                espejo.push(r);
+                if espejo.len() > cap {
+                    espejo.remove(0);
+                }
+            }
+            if paso.is_multiple_of(13) {
+                let m_st = st.medir();
+                let m_batch = entrelazamiento_neto(&espejo, 6, ModoBinarizacion::Mediana);
+                // `descartados` difiere por diseño (el ring cuenta desde la
+                // última medición; el batch cuenta en la ventana): se
+                // comparan s, s_nulo, delta y ventanas.
+                let clave = |m: &Result<MedidaEntrelazamiento, EntrelazamientoError>| {
+                    m.as_ref().ok().map(|x| {
+                        (
+                            x.s.to_bits(),
+                            x.s_nulo.to_bits(),
+                            x.delta.to_bits(),
+                            x.ventanas,
+                        )
+                    })
+                };
+                assert_eq!(
+                    clave(&m_st),
+                    clave(&m_batch),
+                    "paso {paso}: streaming != lote"
+                );
+            }
+        }
+    }
 }

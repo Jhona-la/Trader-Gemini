@@ -127,11 +127,7 @@ fn nucleo(con_bosque: bool) -> (Arc<GlobalArena>, GodEngineCore) {
         // CL-95 (cl85-2): sin bosque también en el almacén global. Lo dejaba
         // ahí la prueba anterior que pidió bosque (el almacén es del
         // proceso), y el resultado de esta prueba dependía del orden.
-        god_engine_core::ml_inference::GLOBAL_FORESTS.rcu(|m| {
-            let mut m = (**m).clone();
-            m.remove("BTCUSDT_MOTOR");
-            m
-        });
+        god_engine_core::ml_inference::NanoForest::remove_global("BTCUSDT_MOTOR");
     }
     let arena = GlobalArena::build_in_own_stack(1_000.0);
     let mut core = GodEngineCore::new(arena.clone());

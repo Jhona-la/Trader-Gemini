@@ -796,6 +796,57 @@ pub struct GlobalArena {
     /// CL-133 (B2) — el pico guardado es ilegible: no entran posiciones
     /// nuevas hasta que el operador repare o retire el archivo.
     pub pico_ilegible: AtomicBool,
+    /// CAPITAL-UNICO V4K (F2): revision comun del plano del freno (la equity del puente en
+    /// `capital_exchange` y `pico_capital`). Impar: un escritor esta a mitad; par: estable. Los
+    /// escritores la suben antes y despues de escribir (`drawdown::escribir_plano_del_freno`) y
+    /// Risk lee los dos con la misma revision par (`drawdown::vista_del_freno`).
+    pub plano_freno_rev: AtomicU64,
+    /// CAPITAL-UNICO V4K (F6): el ambito del pico esta preparado pero su pico persistido aun no se
+    /// restauro (arranque o relevo a otra cuenta/venue): ninguna equity es evidencia lista; el
+    /// freno la ve ausente y Risk no admite entradas hasta la restauracion.
+    pub pico_pendiente: AtomicBool,
+    /// CAPITAL-UNICO V4K (F6): ambito del plano del freno; sube con cada cambio de ambito del pico.
+    /// Una decision formada con la evidencia de un ambito no aplica sus efectos en otro.
+    pub ambito_del_plano: AtomicU64,
+    /// CAPITAL-UNICO V4L (L-F2/F5): escritor unico del plano del freno. Lo toma el escritor mas
+    /// externo (`drawdown::EscrituraDelPlano`) durante toda su revision: arranque, relevo, lazo del
+    /// inmune y observador del puente quedan serializados aunque alguno corra fuera del mutex del
+    /// puente (el callback temprano del observador antes de que exista un lector de Risk).
+    pub plano_freno_escritor: std::sync::Mutex<()>,
+    /// CAPITAL-UNICO V4L (L-F6): ambito + 1 del plano cuya causa PATRIMONIAL (insolvencia o
+    /// drawdown) armo el kill-switch del inmune; 0: ninguna. Una causa de otro ambito no se exporta
+    /// al sucesor (`execution_engine::aplanado_inmune::relevar_causa_patrimonial`).
+    pub latch_patrimonial: AtomicU64,
+    /// CAPITAL-UNICO V4L (L-F6): una causa GLOBAL (candado del operador, latencia, X-009) armo el
+    /// kill-switch: cruza cualquier relevo (N58).
+    pub latch_global: AtomicBool,
+    /// KILL1-b: el latch del inmune se armo por causa LATENCIA (susceptible de
+    /// rearme verificado en demo/testnet).
+    pub latch_latencia: AtomicBool,
+    /// KILL1-b: una causa global irreversible hasta reiniciar (STOP_TRADING.LOCK,
+    /// escalada X-009 o disparo global directo) armo el kill-switch.
+    pub latch_global_fijo: AtomicBool,
+    /// KILL1-b: el nucleo armo el kill-switch por capital agotado (`current_cap <= 0.0`).
+    pub latch_capital_cero: AtomicBool,
+    /// KILL1-r2: el daemon de evolucion armo el kill-switch por degradacion
+    /// de evidencia (perdidas constantes o EWMA negativo). Causa global
+    /// irreversible hasta reiniciar: `hay_otra_causa_activa` la lee y el
+    /// rearme por latencia la respeta.
+    pub latch_degradacion: AtomicBool,
+    /// KILL1-b: marca efimera consumida por `comprometer_disparo` bajo el mutex
+    /// del puente para distinguir disparo exclusivo por latencia sin alterar firmas.
+    pub disparo_pendiente_solo_latencia: AtomicBool,
+    /// CAPITAL-UNICO V3 (P1.2/P1.3) — el puente de la cuenta no tiene saldo
+    /// vigente de su era o su equity está incompleta: no entran posiciones
+    /// nuevas (el riesgo y el OMS lo vetan). Los cierres no lo consultan. Nace
+    /// en alse (backtest y simulación no tienen puente); el host lo vincula
+    /// al puente antes de operar.
+    pub capital_incompleto: AtomicBool,
+    /// CAPITAL-UNICO V4B (solo medida): entradas que `capital_incompleto`
+    /// vetó en el riesgo y en el OMS. El host las escribe y pone a cero cada
+    /// 60 s en una línea `[CAPITAL]`. No decide nada.
+    pub vetos_capital_riesgo: AtomicU64,
+    pub vetos_capital_oms: AtomicU64,
     pub tick_counter: AtomicU64,
     pub kill_switch_active: AtomicBool,
     pub last_ws_latency_ms: AtomicU64,
@@ -812,6 +863,12 @@ pub struct GlobalArena {
     /// I-3a (Línea I): eventos públicos procesados por el bucle. El inmune
     /// comprueba que avance entre ciclos antes de fiarse de la edad medida.
     pub ws_eventos_publicos: AtomicU64,
+    /// KILL1-a: sello de emisión `E` (ms servidor) del último evento público
+    /// medido (0 = sin muestra o invalidado al reconectar el WS).
+    pub last_ws_event_time_ms: std::sync::atomic::AtomicI64,
+    /// KILL1-a: instante proyectado del servidor tras una reconexión del WS
+    /// mientras aún no llega el primer evento público (0 = no pendiente).
+    pub last_ws_reconexion_srv_ms: std::sync::atomic::AtomicI64,
     pub server_time_offset_ms: std::sync::atomic::AtomicI64,
     /// I-5 (Línea I, GLM-173): corrección del reloj del servidor contra la
     /// PROYECCIÓN MONÓTONA anclada por el sincronizador NTP (0 = sin
@@ -917,6 +974,20 @@ impl GlobalArena {
             // ausencia de saldo exchange (backtest/offline) de un cero real observado (0.0).
             capital_exchange: AtomicF64::new(f64::NAN),
             pico_ilegible: AtomicBool::new(false),
+            plano_freno_rev: AtomicU64::new(0),
+            pico_pendiente: AtomicBool::new(false),
+            ambito_del_plano: AtomicU64::new(0),
+            plano_freno_escritor: std::sync::Mutex::new(()),
+            latch_patrimonial: AtomicU64::new(0),
+            latch_global: AtomicBool::new(false),
+            latch_latencia: AtomicBool::new(false),
+            latch_global_fijo: AtomicBool::new(false),
+            latch_capital_cero: AtomicBool::new(false),
+            latch_degradacion: AtomicBool::new(false),
+            disparo_pendiente_solo_latencia: AtomicBool::new(false),
+            capital_incompleto: AtomicBool::new(false),
+            vetos_capital_riesgo: AtomicU64::new(0),
+            vetos_capital_oms: AtomicU64::new(0),
             tick_counter: AtomicU64::new(0),
             kill_switch_active: AtomicBool::new(false),
             last_ws_latency_ms: AtomicU64::new(0),
@@ -924,6 +995,8 @@ impl GlobalArena {
             last_ws_espera_local_ms: AtomicU64::new(0),
             deriva_reloj_pared_ms: std::sync::atomic::AtomicI64::new(0),
             ws_eventos_publicos: AtomicU64::new(0),
+            last_ws_event_time_ms: std::sync::atomic::AtomicI64::new(0),
+            last_ws_reconexion_srv_ms: std::sync::atomic::AtomicI64::new(0),
             server_time_offset_ms: std::sync::atomic::AtomicI64::new(0),
             server_time_correction_ms: std::sync::atomic::AtomicI64::new(0),
             market_regime: std::sync::atomic::AtomicU8::new(0),

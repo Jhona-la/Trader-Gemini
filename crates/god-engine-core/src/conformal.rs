@@ -82,8 +82,31 @@ pub struct ConformalGuardado {
     pub adapt_errors: u64,
 }
 
+/// Observaciones con que la ventana conformal se declara caliente. WB-4c la
+/// reusa como mínimo por grupo del Brier (`calibration::MIN_OBS_BRIER`).
+pub const MIN_CALIBRACION: usize = 30;
+
+/// Resultado de evaluación conformal-gauge para una dirección.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConformalGaugeOutcome {
+    pub p_value: f64,
+    pub accepts: bool,
+    pub alpha_gauge: f64,
+    pub j_align: f64,
+}
+
+/// Resultado conjunto Long/Short calculado en una sola pasada sobre `scores`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConformalGaugeDual {
+    pub long: ConformalGaugeOutcome,
+    pub short: ConformalGaugeOutcome,
+}
+
 pub struct ConformalCalibrator {
-    scores: VecDeque<f64>,
+    /// Arreglo ordenado ascendente para conteo binario de `scores >= x`.
+    scores_sorted: Vec<f64>,
+    /// Buffer circular FIFO con orden de insercion para desalojo y serializacion.
+    fifo_order: VecDeque<f64>,
     window: usize,
     min_calibration: usize,
     /// Nivel objetivo, procedente del gen `conformal_alpha`.
@@ -100,9 +123,10 @@ pub struct ConformalCalibrator {
 impl ConformalCalibrator {
     pub fn new() -> Self {
         Self {
-            scores: VecDeque::with_capacity(256),
+            scores_sorted: Vec::with_capacity(256),
+            fifo_order: VecDeque::with_capacity(256),
             window: 200,
-            min_calibration: 30,
+            min_calibration: MIN_CALIBRACION,
             target_alpha: 0.10,
             effective_alpha: 0.10,
             adapt_steps: 0,
@@ -112,9 +136,10 @@ impl ConformalCalibrator {
     }
 
     /// F1-057: Exporta el estado del calibrador para persistencia en disco.
+    /// El orden guardado sigue siendo FIFO (orden de insercion).
     pub fn snapshot(&self) -> ConformalGuardado {
         ConformalGuardado {
-            scores: self.scores.iter().copied().collect(),
+            scores: self.fifo_order.iter().copied().collect(),
             effective_alpha: self.effective_alpha,
             adapt_steps: self.adapt_steps,
             adapt_errors: self.adapt_errors,
@@ -122,13 +147,15 @@ impl ConformalCalibrator {
     }
 
     /// F1-057: Restaura el estado desde un guardado, preservando calibración y ACI.
+    /// Reconstruye `scores_sorted` desde el orden FIFO restaurado.
     pub fn restaurar(&mut self, g: &ConformalGuardado) {
-        self.scores.clear();
+        self.fifo_order.clear();
+        self.scores_sorted.clear();
         for &s in &g.scores {
-            if s.is_finite() && (0.0..=1.0).contains(&s) {
-                if self.scores.len() < self.window {
-                    self.scores.push_back(s);
-                }
+            if s.is_finite() && (0.0..=1.0).contains(&s) && self.fifo_order.len() < self.window {
+                self.fifo_order.push_back(s);
+                let idx = self.scores_sorted.partition_point(|&x| x < s);
+                self.scores_sorted.insert(idx, s);
             }
         }
         if g.effective_alpha.is_finite() {
@@ -151,7 +178,7 @@ impl ConformalCalibrator {
 
     #[inline]
     pub fn is_warm(&self) -> bool {
-        self.scores.len() >= self.min_calibration
+        self.fifo_order.len() >= self.min_calibration
     }
 
     /// Nivel objetivo del genoma. Mientras no haya habido adaptación, el nivel
@@ -203,8 +230,9 @@ impl ConformalCalibrator {
             return 1.0;
         }
         let s_new = Self::nonconformity(p_hat, won_label);
-        let ge = self.scores.iter().filter(|&&s| s >= s_new).count();
-        (1.0 + ge as f64) / (self.scores.len() as f64 + 1.0)
+        let idx = self.scores_sorted.partition_point(|&x| x < s_new);
+        let ge = self.scores_sorted.len() - idx;
+        (1.0 + ge as f64) / (self.fifo_order.len() as f64 + 1.0)
     }
 
     /// p-valor de la etiqueta «gana» (compatibilidad y telemetría).
@@ -213,7 +241,7 @@ impl ConformalCalibrator {
     }
 
     /// F1-057 (Ola Ω169): Evaluación unificada de p-valor y regla selectiva
-    /// en una sola pasada lineal sobre `scores` (reduciendo un 66% las comparaciones).
+    /// sobre `scores_sorted` mediante búsqueda binaria (O(log n)).
     /// Devuelve `(p_valor_gana, acepta_operar)`.
     #[inline(always)]
     pub fn eval_prediction(&self, p_hat: f64) -> (f64, bool) {
@@ -226,17 +254,11 @@ impl ConformalCalibrator {
         let a = self.effective_alpha.clamp(1e-4, 0.5);
         let s_win = Self::nonconformity(p_hat, true);
         let s_lose = Self::nonconformity(p_hat, false);
-        let mut ge_win = 0;
-        let mut ge_lose = 0;
-        for &s in &self.scores {
-            if s >= s_win {
-                ge_win += 1;
-            }
-            if s >= s_lose {
-                ge_lose += 1;
-            }
-        }
-        let denom = self.scores.len() as f64 + 1.0;
+        let idx_win = self.scores_sorted.partition_point(|&x| x < s_win);
+        let ge_win = self.scores_sorted.len() - idx_win;
+        let idx_lose = self.scores_sorted.partition_point(|&x| x < s_lose);
+        let ge_lose = self.scores_sorted.len() - idx_lose;
+        let denom = self.fifo_order.len() as f64 + 1.0;
         let p_val_win = (1.0 + ge_win as f64) / denom;
         let p_val_lose = (1.0 + ge_lose as f64) / denom;
         let accepts = p_val_win > a && p_val_lose <= a;
@@ -295,22 +317,187 @@ impl ConformalCalibrator {
 
         let s_win = Self::nonconformity(p_hat, true);
         let s_lose = Self::nonconformity(p_hat, false);
-        let mut ge_win = 0;
-        let mut ge_lose = 0;
-        for &s in &self.scores {
-            if s >= s_win {
-                ge_win += 1;
-            }
-            if s >= s_lose {
-                ge_lose += 1;
-            }
-        }
-        let denom = self.scores.len() as f64 + 1.0;
+        let idx_win = self.scores_sorted.partition_point(|&x| x < s_win);
+        let ge_win = self.scores_sorted.len() - idx_win;
+        let idx_lose = self.scores_sorted.partition_point(|&x| x < s_lose);
+        let ge_lose = self.scores_sorted.len() - idx_lose;
+        let denom = self.fifo_order.len() as f64 + 1.0;
         let p_val_win = (1.0 + ge_win as f64) / denom;
         let p_val_lose = (1.0 + ge_lose as f64) / denom;
 
         let accepts = p_val_win > a_gauge && p_val_lose <= a_gauge;
         (p_val_win, accepts, a_gauge, j_align)
+    }
+
+    /// Evaluación conjunta Long y Short con modulación Yang-Mills en una sola
+    /// pasada lineal sobre `scores`, equivalente bit a bit a dos llamadas a
+    /// `eval_prediction_gauge`.
+    #[inline]
+    pub fn eval_prediction_gauge_dual(
+        &self,
+        p_hat_long: f64,
+        p_hat_short: f64,
+        holonomy_density: f64,
+        restoring_current: f64,
+    ) -> ConformalGaugeDual {
+        let valid_long = Self::valid_probability(p_hat_long);
+        let valid_short = Self::valid_probability(p_hat_short);
+        if !valid_long && !valid_short {
+            let invalid = ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            };
+            return ConformalGaugeDual {
+                long: invalid,
+                short: invalid,
+            };
+        }
+
+        let j_cur = if restoring_current.is_nan() {
+            0.0
+        } else {
+            restoring_current.clamp(-1.0, 1.0)
+        };
+        let j_align_long = j_cur;
+        let j_align_short = -j_cur;
+
+        let h = if holonomy_density.is_nan() || holonomy_density < 0.0 {
+            0.0
+        } else {
+            holonomy_density.min(1.0)
+        };
+
+        let a_gauge = (self.effective_alpha * (1.0 + 0.5 * h)).clamp(1e-4, 0.5);
+        let veto_long = j_align_long < -0.70;
+        let veto_short = j_align_short < -0.70;
+
+        if !self.is_warm() {
+            let long = if !valid_long {
+                ConformalGaugeOutcome {
+                    p_value: 0.0,
+                    accepts: false,
+                    alpha_gauge: self.effective_alpha,
+                    j_align: 0.0,
+                }
+            } else {
+                ConformalGaugeOutcome {
+                    p_value: 1.0,
+                    accepts: !veto_long,
+                    alpha_gauge: a_gauge,
+                    j_align: j_align_long,
+                }
+            };
+            let short = if !valid_short {
+                ConformalGaugeOutcome {
+                    p_value: 0.0,
+                    accepts: false,
+                    alpha_gauge: self.effective_alpha,
+                    j_align: 0.0,
+                }
+            } else {
+                ConformalGaugeOutcome {
+                    p_value: 1.0,
+                    accepts: !veto_short,
+                    alpha_gauge: a_gauge,
+                    j_align: j_align_short,
+                }
+            };
+            return ConformalGaugeDual { long, short };
+        }
+
+        let s_win_l = if valid_long {
+            Self::nonconformity(p_hat_long, true)
+        } else {
+            0.0
+        };
+        let s_lose_l = if valid_long && !veto_long {
+            Self::nonconformity(p_hat_long, false)
+        } else {
+            0.0
+        };
+        let s_win_s = if valid_short {
+            Self::nonconformity(p_hat_short, true)
+        } else {
+            0.0
+        };
+        let s_lose_s = if valid_short && !veto_short {
+            Self::nonconformity(p_hat_short, false)
+        } else {
+            0.0
+        };
+
+        let ge_win_l = if valid_long {
+            self.scores_sorted.len() - self.scores_sorted.partition_point(|&x| x < s_win_l)
+        } else {
+            0
+        };
+        let ge_lose_l = if valid_long && !veto_long {
+            self.scores_sorted.len() - self.scores_sorted.partition_point(|&x| x < s_lose_l)
+        } else {
+            0
+        };
+        let ge_win_s = if valid_short {
+            self.scores_sorted.len() - self.scores_sorted.partition_point(|&x| x < s_win_s)
+        } else {
+            0
+        };
+        let ge_lose_s = if valid_short && !veto_short {
+            self.scores_sorted.len() - self.scores_sorted.partition_point(|&x| x < s_lose_s)
+        } else {
+            0
+        };
+
+        let denom = self.fifo_order.len() as f64 + 1.0;
+
+        let long = if !valid_long {
+            ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            }
+        } else {
+            let p_val_win = (1.0 + ge_win_l as f64) / denom;
+            let accepts = if veto_long {
+                false
+            } else {
+                let p_val_lose = (1.0 + ge_lose_l as f64) / denom;
+                p_val_win > a_gauge && p_val_lose <= a_gauge
+            };
+            ConformalGaugeOutcome {
+                p_value: p_val_win,
+                accepts,
+                alpha_gauge: a_gauge,
+                j_align: j_align_long,
+            }
+        };
+
+        let short = if !valid_short {
+            ConformalGaugeOutcome {
+                p_value: 0.0,
+                accepts: false,
+                alpha_gauge: self.effective_alpha,
+                j_align: 0.0,
+            }
+        } else {
+            let p_val_win = (1.0 + ge_win_s as f64) / denom;
+            let accepts = if veto_short {
+                false
+            } else {
+                let p_val_lose = (1.0 + ge_lose_s as f64) / denom;
+                p_val_win > a_gauge && p_val_lose <= a_gauge
+            };
+            ConformalGaugeOutcome {
+                p_value: p_val_win,
+                accepts,
+                alpha_gauge: a_gauge,
+                j_align: j_align_short,
+            }
+        };
+
+        ConformalGaugeDual { long, short }
     }
 
     /// Regla selectiva: se acepta operar si el conjunto de predicción al nivel
@@ -357,14 +544,21 @@ impl ConformalCalibrator {
             }
         }
         let s = Self::nonconformity(p_hat, won);
-        if self.scores.len() == self.window {
-            self.scores.pop_front();
+        if self.fifo_order.len() == self.window
+            && let Some(old) = self.fifo_order.pop_front()
+        {
+            let idx = self.scores_sorted.partition_point(|&x| x < old);
+            if idx < self.scores_sorted.len() && self.scores_sorted[idx] == old {
+                self.scores_sorted.remove(idx);
+            }
         }
-        self.scores.push_back(s);
+        self.fifo_order.push_back(s);
+        let idx = self.scores_sorted.partition_point(|&x| x < s);
+        self.scores_sorted.insert(idx, s);
     }
 
     pub fn observations(&self) -> usize {
-        self.scores.len()
+        self.fifo_order.len()
     }
 }
 
@@ -567,5 +761,406 @@ mod tests {
         assert!(c_dislocated.last_gamma() > c_flat.last_gamma());
         // En consecuencia, effective_alpha reduce más ante el error bajo dislocación
         assert!(c_dislocated.effective_alpha() < c_flat.effective_alpha());
+    }
+
+    #[test]
+    fn recorte_5_eval_prediction_gauge_dual_bit_a_bit() {
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_unit_f64(state: &mut u64) -> f64 {
+            (next_u64(state) >> 11) as f64 / ((1u64 << 53) as f64)
+        }
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        let especiales_p = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.01,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            1.01,
+        ];
+        let especiales_h = [f64::NAN, f64::INFINITY, -0.5, 0.0, 0.5, 1.0, 1.8];
+        let especiales_j = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.2,
+            -0.71,
+            -0.70,
+            -0.69,
+            0.0,
+            0.69,
+            0.70,
+            0.71,
+            1.2,
+        ];
+
+        let mut c = ConformalCalibrator::new();
+        for caso in 0..2500usize {
+            if caso % 50 == 0 {
+                c = ConformalCalibrator::new();
+                c.set_target_alpha(0.01 + 0.29 * next_unit_f64(&mut seed));
+                let n_init = (next_u64(&mut seed) % 210) as usize;
+                for _ in 0..n_init {
+                    let p_obs = next_unit_f64(&mut seed);
+                    let won = (next_u64(&mut seed) & 1) == 0;
+                    c.update_with_gauge(p_obs, won, next_unit_f64(&mut seed) * 2.0);
+                }
+            } else {
+                let p_obs = next_unit_f64(&mut seed);
+                let won = (next_u64(&mut seed) & 1) == 0;
+                c.update_with_gauge(p_obs, won, next_unit_f64(&mut seed) * 2.0);
+            }
+
+            let p_long = if caso < 81 {
+                especiales_p[caso % especiales_p.len()]
+            } else {
+                next_unit_f64(&mut seed)
+            };
+            let p_short = if caso < 81 {
+                especiales_p[(caso / especiales_p.len()) % especiales_p.len()]
+            } else {
+                next_unit_f64(&mut seed)
+            };
+            let hol = if caso < 120 {
+                especiales_h[caso % especiales_h.len()]
+            } else {
+                next_unit_f64(&mut seed) * 1.5 - 0.1
+            };
+            let curr = if caso < 120 {
+                especiales_j[caso % especiales_j.len()]
+            } else {
+                next_unit_f64(&mut seed) * 2.4 - 1.2
+            };
+
+            let antiguo_long = c.eval_prediction_gauge(p_long, hol, curr, true);
+            let antiguo_short = c.eval_prediction_gauge(p_short, hol, curr, false);
+            let dual = c.eval_prediction_gauge_dual(p_long, p_short, hol, curr);
+
+            assert_eq!(dual.long.p_value.to_bits(), antiguo_long.0.to_bits());
+            assert_eq!(dual.long.accepts, antiguo_long.1);
+            assert_eq!(dual.long.alpha_gauge.to_bits(), antiguo_long.2.to_bits());
+            assert_eq!(dual.long.j_align.to_bits(), antiguo_long.3.to_bits());
+
+            assert_eq!(dual.short.p_value.to_bits(), antiguo_short.0.to_bits());
+            assert_eq!(dual.short.accepts, antiguo_short.1);
+            assert_eq!(dual.short.alpha_gauge.to_bits(), antiguo_short.2.to_bits());
+            assert_eq!(dual.short.j_align.to_bits(), antiguo_short.3.to_bits());
+        }
+    }
+
+    fn p_value_for_antiguo(scores: &VecDeque<f64>, p_hat: f64, won_label: bool) -> f64 {
+        if !p_hat.is_finite() || !(0.0..=1.0).contains(&p_hat) {
+            return 0.0;
+        }
+        if scores.len() < MIN_CALIBRACION {
+            return 1.0;
+        }
+        let s_new = if won_label { 1.0 - p_hat } else { p_hat };
+        let ge = scores.iter().filter(|&&s| s >= s_new).count();
+        (1.0 + ge as f64) / (scores.len() as f64 + 1.0)
+    }
+
+    fn eval_prediction_gauge_antiguo(
+        scores: &VecDeque<f64>,
+        effective_alpha: f64,
+        p_hat: f64,
+        holonomy_density: f64,
+        restoring_current: f64,
+        is_long: bool,
+    ) -> (f64, bool, f64, f64) {
+        if !p_hat.is_finite() || !(0.0..=1.0).contains(&p_hat) {
+            return (0.0, false, effective_alpha, 0.0);
+        }
+        let j_cur = if restoring_current.is_nan() {
+            0.0
+        } else {
+            restoring_current.clamp(-1.0, 1.0)
+        };
+        let j_align = if is_long { j_cur } else { -j_cur };
+        let h = if holonomy_density.is_nan() || holonomy_density < 0.0 {
+            0.0
+        } else {
+            holonomy_density.min(1.0)
+        };
+        let a_gauge = (effective_alpha * (1.0 + 0.5 * h)).clamp(1e-4, 0.5);
+        if j_align < -0.70 {
+            let p_val = p_value_for_antiguo(scores, p_hat, true);
+            return (p_val, false, a_gauge, j_align);
+        }
+        if scores.len() < MIN_CALIBRACION {
+            return (1.0, true, a_gauge, j_align);
+        }
+        let s_win = 1.0 - p_hat;
+        let s_lose = p_hat;
+        let mut ge_win = 0;
+        let mut ge_lose = 0;
+        for &s in scores.iter() {
+            if s >= s_win {
+                ge_win += 1;
+            }
+            if s >= s_lose {
+                ge_lose += 1;
+            }
+        }
+        let denom = scores.len() as f64 + 1.0;
+        let p_val_win = (1.0 + ge_win as f64) / denom;
+        let p_val_lose = (1.0 + ge_lose as f64) / denom;
+        let accepts = p_val_win > a_gauge && p_val_lose <= a_gauge;
+        (p_val_win, accepts, a_gauge, j_align)
+    }
+
+    #[test]
+    fn caliente2_conformal_bit_a_bit_contra_antiguo() {
+        let mut nuevo = ConformalCalibrator::new();
+        let mut viejo_scores = VecDeque::with_capacity(200);
+        let mut viejo_effective_alpha = 0.10_f64;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+
+        for paso in 0..6000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            let p_hat = if paso % 7 == 0 {
+                0.7
+            } else {
+                0.5 + 0.4 * (u - 0.5)
+            };
+            let won = u < 0.7;
+
+            nuevo.update_with_gauge(p_hat, won, 0.0);
+            if viejo_scores.len() >= MIN_CALIBRACION {
+                let a = viejo_effective_alpha.clamp(1e-4, 0.5);
+                let realized_in_set = p_value_for_antiguo(&viejo_scores, p_hat, won) > a;
+                let err = if realized_in_set { 0.0 } else { 1.0 };
+                let gamma_0 = 1.0 / 200.0;
+                let gamma = gamma_0 * (1.0 + 0.0_f64.tanh());
+                viejo_effective_alpha =
+                    (viejo_effective_alpha + gamma * (0.10 - err)).clamp(1e-4, 0.5);
+            }
+            if viejo_scores.len() == 200 {
+                viejo_scores.pop_front();
+            }
+            viejo_scores.push_back(if won { 1.0 - p_hat } else { p_hat });
+            assert_eq!(
+                nuevo.effective_alpha().to_bits(),
+                viejo_effective_alpha.to_bits(),
+                "effective_alpha diverge en paso {paso}"
+            );
+
+            if paso % 10 == 0 && nuevo.is_warm() {
+                let p_nuevo = nuevo.p_value_for(p_hat, true);
+                let p_viejo = p_value_for_antiguo(&viejo_scores, p_hat, true);
+                assert_eq!(
+                    p_nuevo.to_bits(),
+                    p_viejo.to_bits(),
+                    "p_value_for diverge en paso {paso}"
+                );
+
+                let p_nuevo_lose = nuevo.p_value_for(p_hat, false);
+                let p_viejo_lose = p_value_for_antiguo(&viejo_scores, p_hat, false);
+                assert_eq!(
+                    p_nuevo_lose.to_bits(),
+                    p_viejo_lose.to_bits(),
+                    "p_value_for(lose) diverge en paso {paso}"
+                );
+
+                let (ep_n, eacc_n) = nuevo.eval_prediction(p_hat);
+                let a_cmp = viejo_effective_alpha.clamp(1e-4, 0.5);
+                let ep_v = p_value_for_antiguo(&viejo_scores, p_hat, true);
+                let eacc_v =
+                    ep_v > a_cmp && p_value_for_antiguo(&viejo_scores, p_hat, false) <= a_cmp;
+                assert_eq!(ep_n.to_bits(), ep_v.to_bits());
+                assert_eq!(eacc_n, eacc_v);
+
+                let is_long = (paso / 10) % 2 == 0;
+                let h = 0.3;
+                let j = 0.2;
+                let (p_n, acc_n, a_n, j_n) = nuevo.eval_prediction_gauge(p_hat, h, j, is_long);
+                let (p_v, acc_v, a_v, j_v) = eval_prediction_gauge_antiguo(
+                    &viejo_scores,
+                    viejo_effective_alpha,
+                    p_hat,
+                    h,
+                    j,
+                    is_long,
+                );
+                assert_eq!(p_n.to_bits(), p_v.to_bits());
+                assert_eq!(acc_n, acc_v);
+                assert_eq!(a_n.to_bits(), a_v.to_bits());
+                assert_eq!(j_n.to_bits(), j_v.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn caliente2_conformal_empates_ventana_llena() {
+        let mut c = ConformalCalibrator::new();
+        for _ in 0..200 {
+            c.update(0.5, true);
+        }
+        assert_eq!(c.observations(), 200);
+        assert_eq!(
+            c.p_value_for(0.5, true).to_bits(),
+            ((1.0 + 200.0) / (200.0 + 1.0_f64)).to_bits()
+        );
+        assert_eq!(
+            c.p_value_for(0.6, true).to_bits(),
+            ((1.0 + 200.0) / (200.0 + 1.0_f64)).to_bits()
+        );
+        assert_eq!(
+            c.p_value_for(0.4, true).to_bits(),
+            (1.0 / 201.0_f64).to_bits()
+        );
+
+        for i in 0..50 {
+            c.update(if i % 2 == 0 { 0.5 } else { 0.8 }, true);
+        }
+        assert_eq!(c.observations(), 200);
+        assert_eq!(
+            c.p_value_for(0.5, true).to_bits(),
+            ((1.0 + 175.0) / 201.0_f64).to_bits()
+        );
+        assert_eq!(
+            c.p_value_for(0.6, true).to_bits(),
+            ((1.0 + 175.0) / 201.0_f64).to_bits()
+        );
+        assert_eq!(
+            c.p_value_for(0.85, true).to_bits(),
+            (201.0 / 201.0_f64).to_bits()
+        );
+    }
+
+    #[test]
+    fn caliente2_conformal_snapshot_restaurar_orden_fifo() {
+        let mut c = ConformalCalibrator::new();
+        for i in 0..50 {
+            c.update(0.5 + (i as f64 * 0.01), i % 2 == 0);
+        }
+        let snap = c.snapshot();
+        assert_eq!(snap.scores.len(), 50);
+
+        let mut c2 = ConformalCalibrator::new();
+        c2.restaurar(&snap);
+        assert_eq!(c2.observations(), 50);
+        assert_eq!(
+            c2.fifo_order.iter().copied().collect::<Vec<_>>(),
+            snap.scores
+        );
+        let mut sorted_check = snap.scores.clone();
+        sorted_check.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(c2.scores_sorted, sorted_check);
+        assert_eq!(
+            c.p_value_for(0.7, true).to_bits(),
+            c2.p_value_for(0.7, true).to_bits()
+        );
+    }
+
+    #[test]
+    fn caliente2_conformal_window_cero_sin_panico() {
+        let mut c = ConformalCalibrator::new();
+        c.window = 0;
+        c.update(0.75, true);
+        assert_eq!(c.observations(), 1);
+        assert_eq!(c.scores_sorted.len(), 1);
+        assert_eq!(c.scores_sorted[0].to_bits(), 0.25_f64.to_bits());
+        c.update(0.80, false);
+        assert_eq!(c.observations(), 2);
+        assert_eq!(c.scores_sorted.len(), 2);
+        assert_eq!(c.scores_sorted[0].to_bits(), 0.25_f64.to_bits());
+        assert_eq!(c.scores_sorted[1].to_bits(), 0.80_f64.to_bits());
+    }
+
+    #[test]
+    fn caliente2_conformal_window_pos_identico_a_r10() {
+        for window in [1usize, 8, 40, 200] {
+            let mut r11 = ConformalCalibrator::new();
+            r11.window = window;
+            r11.last_gamma = 1.0 / window as f64;
+
+            let mut r10_sorted: Vec<f64> = Vec::with_capacity(window);
+            let mut r10_fifo: VecDeque<f64> = VecDeque::with_capacity(window);
+            let mut r10_alpha = 0.10_f64;
+            let mut seed = 0x517C_C1B7_2722_0A95u64 ^ (window as u64);
+
+            for paso in 0..250 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                let p_hat = if paso % 5 == 0 { 0.65 } else { 0.2 + 0.7 * u };
+                let won = paso % 3 != 0;
+
+                r11.update_with_gauge(p_hat, won, 0.25);
+
+                if r10_fifo.len() >= MIN_CALIBRACION {
+                    let a = r10_alpha.clamp(1e-4, 0.5);
+                    let s_real = if won { 1.0 - p_hat } else { p_hat };
+                    let idx_r = r10_sorted.partition_point(|&x| x < s_real);
+                    let ge_r = r10_sorted.len() - idx_r;
+                    let p_real = (1.0 + ge_r as f64) / (r10_fifo.len() as f64 + 1.0);
+                    let err = if p_real > a { 0.0 } else { 1.0 };
+                    let gamma = (1.0 / window as f64) * (1.0 + 0.25_f64.tanh());
+                    r10_alpha = (r10_alpha + gamma * (0.10 - err)).clamp(1e-4, 0.5);
+                }
+                let s = if won { 1.0 - p_hat } else { p_hat };
+                if r10_fifo.len() == window {
+                    let old = r10_fifo.pop_front().unwrap();
+                    let idx = r10_sorted.partition_point(|&x| x < old);
+                    if idx < r10_sorted.len() && r10_sorted[idx] == old {
+                        r10_sorted.remove(idx);
+                    }
+                }
+                r10_fifo.push_back(s);
+                let idx = r10_sorted.partition_point(|&x| x < s);
+                r10_sorted.insert(idx, s);
+
+                assert_eq!(r11.effective_alpha().to_bits(), r10_alpha.to_bits());
+                assert_eq!(r11.fifo_order.len(), r10_fifo.len());
+                for (a, b) in r11.fifo_order.iter().zip(r10_fifo.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                for (a, b) in r11.scores_sorted.iter().zip(r10_sorted.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+
+                let p_r11 = r11.p_value_for(p_hat, true);
+                let p_r10 = if r10_fifo.len() < MIN_CALIBRACION {
+                    1.0
+                } else {
+                    let s_w = 1.0 - p_hat;
+                    let ge = r10_sorted.len() - r10_sorted.partition_point(|&x| x < s_w);
+                    (1.0 + ge as f64) / (r10_fifo.len() as f64 + 1.0)
+                };
+                assert_eq!(p_r11.to_bits(), p_r10.to_bits());
+
+                let (ep_r11, acc_r11) = r11.eval_prediction(p_hat);
+                let (ep_r10, acc_r10) = if r10_fifo.len() < MIN_CALIBRACION {
+                    (1.0, true)
+                } else {
+                    let a_eff = r10_alpha.clamp(1e-4, 0.5);
+                    let s_w = 1.0 - p_hat;
+                    let s_l = p_hat;
+                    let ge_w = r10_sorted.len() - r10_sorted.partition_point(|&x| x < s_w);
+                    let ge_l = r10_sorted.len() - r10_sorted.partition_point(|&x| x < s_l);
+                    let denom = r10_fifo.len() as f64 + 1.0;
+                    let pw = (1.0 + ge_w as f64) / denom;
+                    let pl = (1.0 + ge_l as f64) / denom;
+                    (pw, pw > a_eff && pl <= a_eff)
+                };
+                assert_eq!(ep_r11.to_bits(), ep_r10.to_bits());
+                assert_eq!(acc_r11, acc_r10);
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 pub mod adaptive_quantum_veto;
 pub mod asymptotic_safety_reuter;
 pub mod bekenstein_mukhanov_quantization;
+pub mod calibracion_rama;
 pub mod capital_regime;
 pub mod chern_simons_berry_phase;
 pub mod copulas_store;
@@ -8,9 +9,38 @@ pub mod correlation_guard;
 pub mod cramer_lundberg;
 pub mod dirac_monopole_chern_bundle;
 pub mod drawdown;
+/// V4N-ANEXO (revision de nivel 1 de M, R:861): solo para pruebas, con la feature
+/// `barrera-de-la-decision` (la activan las dev-dependencies del host; el binario no la lleva).
+/// Fija en ESTE hilo una barrera determinista que corre dentro de `evaluate_quantum_order`, despues
+/// de adquirir la vista del plano y antes de validar y de las guardas: un escritor que gana aqui
+/// cambia el plano (y su revision) entre la adquisicion y la evaluacion.
+#[cfg(feature = "barrera-de-la-decision")]
+#[doc(hidden)]
+pub mod barrera_de_la_decision {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BARRERA: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Fija (o quita, con `None`) la barrera de este hilo.
+    pub fn fijar(barrera: Option<Box<dyn Fn()>>) {
+        BARRERA.with(|b| *b.borrow_mut() = barrera);
+    }
+
+    pub(crate) fn correr() {
+        BARRERA.with(|b| {
+            if let Some(f) = b.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+}
 pub mod drgt_massive_gravity;
 pub mod envio;
 pub mod evidence;
+// DEMO-B: perdida diaria derivada (presupuesto puro, ancla del dia y latch).
+pub mod perdida_diaria;
 pub mod fisher_rao_amari_manifold;
 pub mod freno_estrategia;
 pub mod gromov_symplectic_barrier;
@@ -19,6 +49,8 @@ pub mod hayden_preskill_scrambling;
 pub mod hodge;
 pub mod holographic_lloyd_complexity;
 pub mod kelly;
+// WB-5 (OBL-4): el Kelly legado, intacto; `kelly` lo reexporta.
+pub mod kelly_legado;
 pub mod kelly_envelope;
 pub mod kerr_newman_black_hole;
 pub mod leverage_matrix;
@@ -26,6 +58,7 @@ pub mod lindblad_master_decoherence;
 pub mod medida_sombra;
 pub mod orchestrator;
 pub mod page_curve_island_risk;
+pub mod penrose_cosmic_censorship;
 pub mod polyakov_schwarzschild_horizon;
 pub mod quantum_extremal_surface;
 pub mod quantum_no_arbitrage_conformal;
@@ -95,6 +128,10 @@ pub use lindblad_master_decoherence::{
 };
 pub use page_curve_island_risk::{
     PageCurveIslandConfig, PageCurveIslandReport, PageCurveIslandRiskEngine, MAX_PORTFOLIO_ASSETS,
+};
+pub use penrose_cosmic_censorship::{
+    PenroseCosmicCensorshipConfig, PenroseCosmicCensorshipEngine, PenroseCosmicCensorshipReport,
+    PCC_HISTORY_CAPACITY,
 };
 pub use polyakov_schwarzschild_horizon::{
     PolyakovSchwarzschildHorizonEngine, PolyakovSchwarzschildParams, PolyakovSchwarzschildReport,
@@ -230,6 +267,107 @@ impl ValidatedOrder {
             tau_ms: 0.0,
         }
     }
+}
+
+/// D147 (EN SOMBRA) — VALOR ESPERADO NETO EX ANTE DE UNA ORDEN.
+///
+/// `EV = p·TP − (1−p)·SL − C`, todo en fracción del precio de entrada. TP y
+/// SL son las barreras QUE LA ORDEN LLEVA (las `expected_win`/`expected_loss`
+/// ya resueltas con los objetivos explícitos de la intención, no las del
+/// horizonte) y C la fricción de ida y vuelta modelada por
+/// `tp_sl::roundtrip_friction` (2·taker + 2·deslizamiento). `p` es
+/// `win_probability` del SignalIntent —la probabilidad calibrada adjunta a la
+/// intención— y NO la confianza heurística ni el respaldo bayesiano de la
+/// puerta D-751: si p falta o no es usable la función devuelve `None` y la
+/// entrada se cuenta `sin_ev`. El umbral es `EV > 0`; esta función sólo mide.
+#[inline]
+pub fn ev_ex_ante_neto(p: f64, tp: f64, sl: f64, costo: f64) -> Option<f64> {
+    if !(p.is_finite() && p > 0.0 && p < 1.0)
+        || !(tp.is_finite() && tp > 0.0)
+        || !(sl.is_finite() && sl > 0.0)
+        || !(costo.is_finite() && costo >= 0.0)
+    {
+        return None;
+    }
+    let ev = p * tp - (1.0 - p) * sl - costo;
+    ev.is_finite().then_some(ev)
+}
+
+/// D149 (EN SOMBRA) — RAMA DE LA ORDEN COMO u8 PARA EL DIARIO.
+///
+/// La etiqueta de rama viaja en `SignalIntent::volume_flow_rate` (canal
+/// D-752, entero 0..=31; `N_RAMAS` del núcleo). Se acepta sólo un entero
+/// finito en ese rango; cualquier otro valor (NaN, fracción, fuera de
+/// rango) se registra como `u8::MAX` = sin etiqueta válida, nunca se
+/// inventa una rama.
+#[inline]
+pub fn rama_diario_u8(etiqueta: f64) -> u8 {
+    if etiqueta.is_finite() && etiqueta >= 0.0 && etiqueta.fract() == 0.0 && etiqueta <= 31.0 {
+        etiqueta as u8
+    } else {
+        u8::MAX
+    }
+}
+
+/// D149 (EN SOMBRA) — `win_probability` usable para el diario: el mismo
+/// filtro que `ev_ex_ante_neto` aplica a `p` (finita, en (0,1)). Fuera de
+/// eso la fila sale con p vacía (NaN), no con un número inventado.
+#[inline]
+pub fn p_ganar_diario(p: f64) -> f64 {
+    if p.is_finite() && p > 0.0 && p < 1.0 {
+        p
+    } else {
+        f64::NAN
+    }
+}
+
+/// D150 — LA p QUE USA LA COMPUERTA EV.
+///
+/// Con el flag apagado (defecto) devuelve `p_ganar` tal cual: la decisión
+/// es bit a bit la de antes del parche aunque exista `p_final`. Encendido,
+/// prefiere `p_final` de la calibración por rama cuando la rama está en el
+/// JSON; si no hay `p_final` conserva `p_ganar` (la rama sin calibrar
+/// sigue en sombra con su p de siempre).
+#[inline]
+fn p_para_compuerta(p_ganar: Option<f64>, p_final: Option<f64>, usar_p_final: bool) -> Option<f64> {
+    if usar_p_final {
+        p_final.or(p_ganar)
+    } else {
+        p_ganar
+    }
+}
+
+/// D149 (EN SOMBRA) — MEDICIÓN EX ANTE COMPLETA DE LA ORDEN VALIDADA.
+///
+/// Los mismos ingredientes con los que D147 calculó el EV, más la rama y
+/// la p que los produjeron, para que el diario por operación pueda
+/// reconstruir `EV = p·TP − (1−p)·SL − C` fila a fila y calibrar
+/// `p_ganar` contra el PnL neto realizado. Sólo se escribe: ninguna
+/// decisión la lee.
+#[derive(Debug, Clone, Copy)]
+pub struct ExAnteOrden {
+    /// Etiqueta de rama u8 (255 = sin etiqueta válida; ver
+    /// `rama_diario_u8`).
+    pub rama: u8,
+    /// `win_probability` usable del SignalIntent; NaN = sin p calibrada.
+    pub p_ganar: f64,
+    /// `expected_win` en fracción del precio de entrada.
+    pub tp: f64,
+    /// `expected_loss` en fracción del precio de entrada.
+    pub sl: f64,
+    /// `roundtrip_fee` (fricción de ida y vuelta modelada).
+    pub costo: f64,
+    /// EV neto ex ante (`ev_ex_ante_neto`); NaN = `sin_ev`.
+    pub ev: f64,
+    /// D150 (EN SOMBRA): `p_final` de la calibración por rama
+    /// (`g_r` + contracción con `n_r`, `k`, `p_base_r` del JSON del
+    /// script). NaN = rama sin calibrar o sin p usable; NUNCA la usa la
+    /// decisión con el flag apagado.
+    pub p_cal: f64,
+    /// D150 (EN SOMBRA): EV neto ex ante calculado con `p_cal`
+    /// (`ev_ex_ante_neto`); NaN = sin calibración. Comparte fórmula con
+    /// `ev` para que el diario reconstruya ambas cohortes.
+    pub ev_cal: f64,
 }
 
 // Symbol constraints and size limits have been removed to allow purely dynamic and infinite asset discovery.
@@ -408,6 +546,34 @@ pub struct RiskEngine {
     /// que la evaluación en curso prometió. Se borra al empezar cada
     /// evaluación; ninguna decisión la lee.
     promesa_evaluada: Option<(usize, f64)>,
+    /// D147+D149 (EN SOMBRA): moneda y medición ex ante COMPLETA de la
+    /// última orden validada (`ExAnteOrden`: rama, p, TP, SL, coste y EV
+    /// neto con la `win_probability` del SignalIntent; NaN donde no hay
+    /// medición ⇒ `sin_ev`/`sin_p`). El núcleo la toma al abrir la
+    /// posición (`tomar_ex_ante`) y la guarda con ella para el diario por
+    /// operación y las cohortes EV. Se borra al empezar cada evaluación;
+    /// ninguna decisión la lee.
+    ex_ante_sombra: Option<(usize, ExAnteOrden)>,
+    /// D150 (EN SOMBRA): parámetros de calibración por rama leídos del
+    /// JSON que sólo escribe `scripts/calibracion_diario.py`, con recarga
+    /// por cadencia. `p_final` se calcula y se guarda en `ExAnteOrden`
+    /// (`p_cal`/`ev_cal`) en cada evaluación; sólo lo lee la compuerta EV
+    /// cuando `usar_p_final_calibrado` está encendido.
+    calibracion_ramas: calibracion_rama::CalibracionRamas,
+    /// D150: flag de la compuerta. APAGADO por defecto (también si la
+    /// variable de entorno no está): `p_efectiva` es `p_ganar` y la
+    /// decisión es bit a bit la de antes del parche. Se enciende por
+    /// `TG_P_FINAL_CALIBRADO` sólo cuando una rama pase las métricas
+    /// fuera de muestra del script.
+    usar_p_final_calibrado: bool,
+    /// CAPITAL-UNICO V4H (INV-F): el saldo dimensionable con el que dimensiono la evaluacion en
+    /// curso (el mayor de sus lecturas de `unified_capital`). El nucleo lo revalida bajo la
+    /// puerta al reservar: si el dimensionable bajo, la propuesta se descarta. Se borra al
+    /// empezar cada evaluacion.
+    capital_evaluado: Option<f64>,
+    /// CAPITAL-UNICO V4K (F2): la vista del plano del freno (equity, pico y revision comun) con
+    /// la que decidio la ultima evaluacion con el libro derivado. Se borra al empezar cada una.
+    vista_del_freno: Option<crate::drawdown::VistaDelFreno>,
 }
 
 /// CL-131 (R2 de la revisión del PR #62) — lo que una orden validada aporta
@@ -439,7 +605,23 @@ impl RiskEngine {
             medida_pendiente: None,
             geometria_evaluada: None,
             promesa_evaluada: None,
+            ex_ante_sombra: None,
+            calibracion_ramas: calibracion_rama::CalibracionRamas::desde_config_dir(),
+            usar_p_final_calibrado: std::env::var("TG_P_FINAL_CALIBRADO").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "si" | "on"
+                )
+            }),
+            capital_evaluado: None,
+            vista_del_freno: None,
         }
+    }
+
+    /// D150: fija el flag de la compuerta (pruebas y arnes; en producción
+    /// lo decide `TG_P_FINAL_CALIBRADO` al construir el motor).
+    pub fn fijar_p_final_calibrado(&mut self, activo: bool) {
+        self.usar_p_final_calibrado = activo;
     }
 
     /// CL-134 — el motor empieza de cero con `initial_capital`: el pico, el
@@ -450,6 +632,21 @@ impl RiskEngine {
         self.medida_pendiente = None;
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        self.ex_ante_sombra = None;
+        self.capital_evaluado = None;
+        self.vista_del_freno = None;
+    }
+
+    /// CAPITAL-UNICO V4H (INV-F): el dimensionable que uso la ultima evaluacion (`None` si no
+    /// llego a leerlo o lo rechazo por invalido).
+    pub fn capital_evaluado(&self) -> Option<f64> {
+        self.capital_evaluado
+    }
+
+    /// CAPITAL-UNICO V4K (F2): la vista del plano del freno con la que decidio la ultima
+    /// evaluacion (libro derivado); `None` sin libro derivado o si no llego a leerla.
+    pub fn vista_del_freno(&self) -> Option<crate::drawdown::VistaDelFreno> {
+        self.vista_del_freno
     }
 
     /// CL-131/CL-135 — la medida de la última orden validada de `coin_id`,
@@ -467,6 +664,22 @@ impl RiskEngine {
         let m = self.medida_pendiente.filter(|m| m.coin_id == coin_id)?;
         self.medida_pendiente = None;
         Some(m)
+    }
+
+    /// D147+D149 (EN SOMBRA) — la medición ex ante COMPLETA de la última
+    /// orden validada de `coin_id`, que deja de estar pendiente. `ev` NaN
+    /// = `sin_ev` (p del SignalIntent ausente o no usable); `p_ganar` NaN
+    /// = sin p calibrada; `rama` = 255 sin etiqueta válida. `None` = no
+    /// hay medición de esa moneda (la entrada también se cuenta
+    /// `sin_ev`). El núcleo la guarda con la posición al abrirla y la lee
+    /// al cerrarla para el diario por operación y las cohortes EV.
+    pub fn tomar_ex_ante(&mut self, coin_id: usize) -> Option<ExAnteOrden> {
+        let ex = self
+            .ex_ante_sombra
+            .filter(|(c, _)| *c == coin_id)
+            .map(|(_, ex)| ex)?;
+        self.ex_ante_sombra = None;
+        Some(ex)
     }
 
     /// CL-135 — lo medido de una operación entra en las medias de la cuenta
@@ -726,16 +939,54 @@ impl RiskEngine {
         // evaluación o ninguna.
         self.geometria_evaluada = None;
         self.promesa_evaluada = None;
+        // D147: el EV ex ante sombra es el de esta evaluación o ninguno.
+        self.ex_ante_sombra = None;
+        self.capital_evaluado = None;
+        self.vista_del_freno = None;
         if coin_id >= arena.coins.len() || intent.signal == SignalType::Flat {
             return rej(REJ_FLAT_COIN);
         }
 
+        // CAPITAL-UNICO V4E (P1-b, INV-5): el veto del puente se ADQUIERE antes
+        // de leer el saldo y la equity. El host publica el saldo dimensionable y
+        // después suelta el veto (`Release`) en el mismo paso: quien lo ve suelto
+        // ve también ese saldo. La decisión se sigue tomando abajo, en el mismo
+        // sitio y con el mismo rechazo; sólo cambia el orden de las cargas.
+        let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);
         let current_capital = arena.unified_capital.load(Ordering::Relaxed);
         // FMT-212: validate before clamps/comparisons can turn an unknown
         // probability, peak or configuration into permission (or a panic).
         let clamp_min = arena.config.kelly_clamp_min.load(Ordering::Relaxed);
         let clamp_max = arena.config.kelly_clamp_max.load(Ordering::Relaxed);
         let configured_dd = arena.config.global_max_drawdown.load(Ordering::Relaxed);
+        // CAPITAL-UNICO V4J (punto 5): con el libro derivado, la cache del pico es la del ambito
+        // vigente del arena ANTES de validar (una cache vieja no decide ni bloquea para siempre).
+        // V4L (L-F2): con el libro derivado la decision adquiere UNA vista del plano (equity, pico,
+        // ambito, readiness y pico ilegible de la misma revision par) antes de validar: la
+        // validacion preliminar del pico, el veto por pico ilegible y el freno usan esa misma
+        // revision, que queda como testigo de la decision (`vista_del_freno()`). Sin revision
+        // estable, o con la vista no lista (pico pendiente, equity ausente o pico no comparable), veta.
+        let vista_de_la_decision = if arena.config.dimensionable_derivado.load(Ordering::Acquire) {
+            let Some(vista) = crate::drawdown::vista_del_freno(arena) else {
+                self.vista_del_freno = None;
+                return rej(REJ_DRAWDOWN);
+            };
+            self.vista_del_freno = Some(vista);
+            // La cache del pico es SIEMPRE la del ambito vigente (tambien al vetar): una cache vieja
+            // no reintroduce el pico de otra cuenta (contrato V4J punto 5).
+            self.peak_capital = vista.pico;
+            if !vista.lista || vista.pico_ilegible {
+                return rej(REJ_DRAWDOWN);
+            }
+            Some(vista)
+        } else {
+            None
+        };
+        // V4N-ANEXO (revision de nivel 1 de M, R:861): barrera de prueba entre la adquisicion de la
+        // vista y el resto de la decision. Solo existe con la feature de pruebas; el binario de
+        // produccion no la compila.
+        #[cfg(feature = "barrera-de-la-decision")]
+        barrera_de_la_decision::correr();
         if !current_capital.is_finite()
             || current_capital <= 0.0
             || !self.peak_capital.is_finite()
@@ -759,6 +1010,8 @@ impl RiskEngine {
         {
             return rej(REJ_TARGET_GEOMETRY);
         }
+        // CAPITAL-UNICO V4H (INV-F): el dimensionable con el que se decide.
+        self.capital_evaluado = Some(current_capital);
 
         // CL-99 (LC-F4-10): el pico es el del arena, compartido con el
         // sistema inmune del host y guardado por él entre reinicios.
@@ -768,16 +1021,51 @@ impl RiskEngine {
         // conservador entre el arena y el exchange). Antes el riesgo subía el
         // pico con el arena: en papel sobre mainnet, ganar en papel se veía en
         // el host como una caída del saldo real.
+        // CAPITAL-UNICO V4J (punto 5): con el libro derivado, el freno mide la equity del
+        // puente (ver `capital_del_freno`) y el pico es el del ambito vigente, que escribe el
+        // host en el MISMO paso en que publica esa equity (bajo el mutex del puente, antes de la
+        // magnitud). Este motor solo lo LEE: su cache nunca reintroduce el pico de otra cuenta,
+        // venue o definicion, y no escribe un pico sin el testigo de ambito del host.
+        // V4K (F2): equity y pico se leen JUNTOS, con la misma revision del plano
+        // (`vista_del_freno`): nunca la equity de una observacion con el pico de otra. Sin una
+        // revision estable, no entra (fail-closed).
         let capital_freno = crate::drawdown::capital_del_freno(arena);
-        self.peak_capital = crate::drawdown::registrar_pico(
-            &arena.pico_capital,
-            capital_freno.max(self.peak_capital),
-        );
-        // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
+        let derivado = arena.config.dimensionable_derivado.load(Ordering::Acquire);
+        let capital_freno = if derivado {
+            // V4L (L-F2): la MISMA vista adquirida arriba (no una segunda lectura del plano).
+            let Some(vista) = vista_de_la_decision else {
+                self.vista_del_freno = None;
+                return rej(REJ_DRAWDOWN);
+            };
+            // V4K (F6): pico del ambito aun sin restaurar: no hay evidencia patrimonial lista.
+            if !vista.lista {
+                return rej(REJ_DRAWDOWN);
+            }
+            let capital_freno = vista.equity;
+            self.peak_capital = if capital_freno.is_finite() { vista.pico.max(capital_freno) } else { vista.pico };
+            capital_freno
+        } else {
+            self.peak_capital = crate::drawdown::registrar_pico(
+                &arena.pico_capital,
+                capital_freno.max(self.peak_capital),
+            );
+            capital_freno
+        };        // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
 
         // CL-133 (B2): con el pico guardado ilegible no se sabe cuánto se ha
         // caído; no entran posiciones nuevas (fail-closed, como CL-108f).
-        if arena.pico_ilegible.load(Ordering::Relaxed) {
+        // V4M (L-F2, dictamen V4L :88): con el libro derivado la guarda ya la aplico la vista de la
+        // decision (`vista.pico_ilegible`, misma revision que equity y pico); aqui solo el camino
+        // sin libro derivado, que no tiene vista. La guarda se conserva en los dos caminos.
+        if arena.pico_ilegible.load(Ordering::Relaxed) && !derivado {
+            return rej(REJ_DRAWDOWN);
+        }
+        // CAPITAL-UNICO V3 (P1.2/P1.3): sin saldo vigente de la era del puente
+        // de la cuenta, o con su equity incompleta, no se sabe cuánto capital
+        // hay ni cuánto se ha caído: no entran posiciones nuevas (fail-closed).
+        if capital_vetado {
+            // V4B: solo medida (el host lo escribe cada 60 s).
+            arena.vetos_capital_riesgo.fetch_add(1, Ordering::Relaxed);
             return rej(REJ_DRAWDOWN);
         }
         // FASE 3 DEFENSE-IN-DEPTH: Si el kill-switch del sistema inmune está armado
@@ -1103,6 +1391,8 @@ impl RiskEngine {
         // independencia ni borrar el conteo conservador.
         let is_long = intent.signal == SignalType::Long;
         let current_cap = arena.unified_capital.load(Ordering::Relaxed);
+        // CAPITAL-UNICO V4H (INV-F): si esta segunda lectura es mayor, es la que cuenta.
+        self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));
         let corr_thresh = arena
             .config
             .global_correlation_threshold
@@ -1755,7 +2045,24 @@ impl RiskEngine {
                 k_prior,
             ))
         };
-        let expected_value_pct = match p_ganar {
+        // D150 (EN SOMBRA): calibración por rama contra PnL neto.
+        // `p_final(rama, p_cruda)` aplica g_r (isotona/Platt del JSON que
+        // sólo escribe scripts/calibracion_diario.py) y la contracción
+        // (n_r·p_cal + k·p_base_r)/(n_r+k); `None` = rama sin calibrar,
+        // archivo ausente/corrupto o sin p usable. Se calcula SIEMPRE en
+        // sombra y se guarda en ExAnteOrden (`p_cal`/`ev_cal`); la
+        // compuerta sólo la usa con `usar_p_final_calibrado` encendido
+        // (TG_P_FINAL_CALIBRADO, apagado por defecto). Con el flag
+        // apagado `p_efectiva` es `p_ganar` y la decisión es bit a bit la
+        // de antes del parche.
+        let rama_orden = rama_diario_u8(intent.volume_flow_rate);
+        let p_final_sombra = self
+            .calibracion_ramas
+            .p_final(rama_orden, intent.win_probability);
+        let ev_cal_sombra = p_final_sombra
+            .and_then(|p| ev_ex_ante_neto(p, expected_win, expected_loss, roundtrip_fee));
+        let p_efectiva = p_para_compuerta(p_ganar, p_final_sombra, self.usar_p_final_calibrado);
+        let expected_value_pct = match p_efectiva {
             Some(p) => (p * expected_win) - ((1.0 - p) * expected_loss),
             // Sonda en arranque frío: EV neutral-conservador al 50 %, sólo
             // para atravesar los literales de abajo; el veto EV real no
@@ -1804,7 +2111,7 @@ impl RiskEngine {
             // EV en ese caso (fail-open). Hoy es inalcanzable —con
             // trade_count 0 la orden es sonda: resolve_max_cierres_sonda ≥ 1
             // y el SPRT exige n ≥ 2—, pero ya no depende de esa cadena.
-            if p_ganar.is_none() {
+            if p_efectiva.is_none() {
                 return rej(REJ_SIN_EVIDENCIA);
             }
             let ev_minimo_requerido = friccion_total * ev_fee_multiplier;
@@ -1946,12 +2253,10 @@ impl RiskEngine {
             && lh04_wr < 1.0
         {
             let n = lh04_n;
-            let z2 = z_lcb_lh04 * z_lcb_lh04;
-            let denom = 1.0 + z2 / n;
-            let centro = (lh04_wr + z2 / (2.0 * n)) / denom;
-            let radio =
-                z_lcb_lh04 * ((lh04_wr * (1.0 - lh04_wr) / n + z2 / (4.0 * n * n)).sqrt() / denom);
-            let p_lcb = (centro - radio).clamp(0.0, 1.0);
+            // WB-5 (§5.4.3): la cota de Wilson ÚNICA, la misma de la ruta
+            // nueva `kelly::kelly_con_encogimiento` (mismas operaciones que
+            // el cálculo en línea que había aquí: bit a bit igual).
+            let p_lcb = crate::evidence::wilson_lcb(lh04_wr, n, z_lcb_lh04);
             let b = lh04_pf * (1.0 - lh04_wr) / lh04_wr;
             let f_raw = half_kelly_lh04 * (p_lcb - (1.0 - p_lcb) / b).max(0.0);
             let q_lh04 = crate::ruin::conservative_loss_q(lh04_wr, lh04_n);
@@ -2419,11 +2724,19 @@ impl RiskEngine {
         let raw_regime = arena.market_regime.load(Ordering::Relaxed);
         let regime = crate::regime::MarketRegime::from(raw_regime);
 
-        if !orchestrator.allow_trade(
+        // D148: `allow_trade` volvería a calcular `available_margin_headroom`
+        // con los mismos argumentos (`bounded_exposure > 0.0`,
+        // `dynamic_min_notional`) y la misma cartera que `portfolio_headroom`
+        // de arriba: se reutiliza ese valor y se ahorra un segundo barrido
+        // completo de 30 monedas y 90 slots. Si la cartera cambiara entre
+        // ambas lecturas el resultado podría diferir, igual que ya ocurría
+        // entre dos llamadas consecutivas al registro.
+        if !orchestrator.allow_trade_with_headroom(
             bounded_exposure > 0.0,
             final_margin,
             regime,
             dynamic_min_notional,
+            portfolio_headroom,
         ) {
             return rej(REJ_ORCHESTRATOR);
         }
@@ -2502,6 +2815,31 @@ impl RiskEngine {
                 perdida_al_stop: sl_pct + roundtrip_fee,
             });
         }
+
+        // D147+D149 (EN SOMBRA): medición ex ante COMPLETA de la orden
+        // validada — EV neto con la p del SignalIntent y la fricción de
+        // ida y vuelta de la sonda, más rama, p, TP, SL y coste para el
+        // diario por operación. NaN ⇒ `sin_ev`/`sin_p`, rama 255 sin
+        // etiqueta. Sólo se escribe: no veta ni dimensiona.
+        self.ex_ante_sombra = Some((
+            coin_id,
+            ExAnteOrden {
+                rama: rama_orden,
+                p_ganar: p_ganar_diario(intent.win_probability),
+                tp: expected_win,
+                sl: expected_loss,
+                costo: roundtrip_fee,
+                ev: ev_ex_ante_neto(
+                    intent.win_probability,
+                    expected_win,
+                    expected_loss,
+                    roundtrip_fee,
+                )
+                .unwrap_or(f64::NAN),
+                p_cal: p_final_sombra.unwrap_or(f64::NAN),
+                ev_cal: ev_cal_sombra.unwrap_or(f64::NAN),
+            },
+        ));
 
         ValidatedOrder {
             signal: intent.signal,
@@ -2604,5 +2942,127 @@ mod reject_direction_tests {
         assert!((medio - 0.525).abs() < 1e-12);
         // La relajación micro nunca BAJA el umbral estándar (sólo sube).
         assert!(crate::capital_regime::lerp(0.20, 0.85, 0.5) > 0.20);
+    }
+}
+
+#[cfg(test)]
+mod d147_ev_ex_ante_tests {
+    use super::ev_ex_ante_neto;
+
+    /// EV positivo: p·TP − (1−p)·SL − C > 0 se devuelve tal cual.
+    #[test]
+    fn d147_ev_positivo() {
+        // 0.6·0.02 − 0.4·0.01 − 0.001 = 0.012 − 0.004 − 0.001 = 0.007
+        let ev = ev_ex_ante_neto(0.6, 0.02, 0.01, 0.001).expect("EV medible");
+        assert!((ev - 0.007).abs() < 1e-12);
+        assert!(ev > 0.0);
+    }
+
+    /// EV negativo: la misma geometría con p baja cruza a pérdida neta.
+    #[test]
+    fn d147_ev_negativo() {
+        // 0.3·0.02 − 0.7·0.01 − 0.001 = 0.006 − 0.007 − 0.001 = −0.002
+        let ev = ev_ex_ante_neto(0.3, 0.02, 0.01, 0.001).expect("EV medible");
+        assert!((ev - (-0.002)).abs() < 1e-12);
+        assert!(ev <= 0.0);
+    }
+
+    /// p ausente o no finita ⇒ sin_ev (None), nunca un número inventado.
+    #[test]
+    fn d147_p_no_finita_es_sin_ev() {
+        for p in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            1.0,
+            -0.5,
+            1.5,
+        ] {
+            assert_eq!(ev_ex_ante_neto(p, 0.02, 0.01, 0.001), None, "p={p}");
+        }
+    }
+
+    /// TP o SL nulos o no finitos ⇒ sin_ev; el coste negativo también.
+    #[test]
+    fn d147_geometria_o_coste_invalidos_son_sin_ev() {
+        assert_eq!(ev_ex_ante_neto(0.6, 0.0, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.0, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, -0.02, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, f64::NAN, 0.01, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, f64::INFINITY, 0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.01, -0.001), None);
+        assert_eq!(ev_ex_ante_neto(0.6, 0.02, 0.01, f64::NAN), None);
+        // Coste cero es válido: EV = esperanza bruta.
+        let ev = ev_ex_ante_neto(0.5, 0.02, 0.01, 0.0).expect("coste cero medible");
+        assert!((ev - 0.005).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod d149_diario_tests {
+    use super::{p_ganar_diario, rama_diario_u8};
+
+    /// D149: la rama que entra (etiqueta entera 0..=31) sale igual en u8;
+    /// todo lo demás se registra como 255, nunca inventado.
+    #[test]
+    fn d149_rama_valida_pasa_y_el_resto_es_255() {
+        for v in [0.0, 1.0, 7.0, 15.0, 20.0, 24.0, 31.0] {
+            assert_eq!(rama_diario_u8(v), v as u8, "etiqueta {v}");
+        }
+        for v in [f64::NAN, f64::INFINITY, -1.0, 31.5, 32.0, 20.5, 1e9] {
+            assert_eq!(rama_diario_u8(v), u8::MAX, "etiqueta {v}");
+        }
+    }
+
+    /// D149: la p usable es la misma que alimenta el EV; el resto NaN.
+    #[test]
+    fn d149_p_ganar_mismo_filtro_que_el_ev() {
+        assert_eq!(p_ganar_diario(0.62), 0.62);
+        for p in [f64::NAN, f64::INFINITY, 0.0, 1.0, -0.1, 1.1] {
+            assert!(p_ganar_diario(p).is_nan(), "p={p}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod d150_calibracion_tests {
+    use super::p_para_compuerta;
+
+    /// D150: con el flag APAGADO la p de la compuerta es `p_ganar` en
+    /// todos los casos — exista o no `p_final`— así que la decisión es
+    /// idéntica bit a bit a la de antes del parche. Con el flag encendido
+    /// una rama calibrada sustituye a `p_ganar` y la sin calibrar cae a
+    /// `p_ganar` (sigue en sombra).
+    #[test]
+    fn d150_flag_apagado_decision_identica() {
+        // Conjunto de "intents de prueba": (p_ganar, p_final) cubriendo
+        // calibrada, sin calibrar y arranque en frío.
+        let casos: [(Option<f64>, Option<f64>); 6] = [
+            (Some(0.62), Some(0.55)),
+            (Some(0.40), Some(0.48)),
+            (Some(0.71), None),
+            (None, Some(0.50)),
+            (None, None),
+            (Some(0.55), Some(0.55)),
+        ];
+        for (p_ganar, p_final) in casos {
+            assert_eq!(
+                p_para_compuerta(p_ganar, p_final, false),
+                p_ganar,
+                "flag apagado debe ignorar p_final (p_ganar={p_ganar:?}, p_final={p_final:?})"
+            );
+        }
+    }
+
+    /// D150: con el flag encendido `p_final` manda cuando existe; sin
+    /// `p_final` (rama sin calibrar o archivo ausente/corrupto) se conserva
+    /// `p_ganar`.
+    #[test]
+    fn d150_flag_encendido_prefiere_p_final() {
+        assert_eq!(p_para_compuerta(Some(0.62), Some(0.55), true), Some(0.55));
+        assert_eq!(p_para_compuerta(Some(0.62), None, true), Some(0.62));
+        assert_eq!(p_para_compuerta(None, Some(0.50), true), Some(0.50));
+        assert_eq!(p_para_compuerta(None, None, true), None);
     }
 }

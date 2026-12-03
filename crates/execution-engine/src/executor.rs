@@ -311,6 +311,20 @@ pub trait ExecutionProvider: Send + Sync {
 
     async fn fetch_account_balance(&self) -> Result<f64, String>;
 
+    /// CAPITAL-UNICO V2 — lectura de la cuenta para el puente
+    /// ([`crate::puente_cuenta`]): SALDO y, aparte, el PnL no realizado por
+    /// posición (EQUITY). Por defecto (simulador): el saldo, sin posiciones.
+    async fn fetch_account_lectura(&self) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
+        let saldo = self.fetch_account_balance().await?;
+        Ok(crate::puente_cuenta::LecturaCuenta {
+            saldo,
+            tiempo_saldo_ms: None,
+            posiciones: Some(std::collections::HashMap::new()),
+            rechazo_arranque: None,
+            upnl_del_activo: None,
+        })
+    }
+
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String>;
 
     async fn fetch_commission_rate(&self, symbol: &str) -> Result<(f64, f64), String>;
@@ -335,6 +349,12 @@ pub struct OrderExecutor {
     max_orders_10s: AtomicUsize,
     max_orders_1m: AtomicUsize,
     kill_switch: AtomicBool,
+    /// KILL1-b: latch exclusivo de latencia; permite rearmar en demo/testnet
+    /// sin tocar otras causas armadas en `kill_switch`.
+    kill_switch_latencia: AtomicBool,
+    /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente `mcT_`) de cada padre maker, por su
+    /// identidad: el host atribuye padre e hija por su evidencia terminal, sin inferirla.
+    hijas_maker: std::sync::Mutex<std::collections::HashMap<String, String>>,
     active_leverage: ArcSwap<std::collections::HashMap<String, u32>>,
     is_paper_trading: bool,
     /// F1.5: memoria del ciclo de vida de órdenes — compartida con el
@@ -354,6 +374,13 @@ pub struct OrderExecutor {
     pub arena: Arc<ArcSwapOption<quantum_arena::GlobalArena>>,
     pub ws: std::sync::Arc<crate::ws_executor::WsExecutor>,
     pub is_hedge_mode: AtomicBool,
+    /// DINERO-EXACTO r1e: (generacion, cuerpo crudo) de la ultima GET
+    /// /fapi/v2/account cuya respuesta llego. `fetch_account_lectura` suma 1
+    /// a la generacion y guarda el texto en CADA lectura que llega;
+    /// `fetch_saldo_venue` toma el texto solo si la generacion avanzo desde
+    /// antes de su llamada, para no duplicar la peticion al venue ni usar el
+    /// cuerpo de una lectura anterior.
+    ultimo_texto_cuenta: std::sync::Mutex<(u64, String)>,
 }
 
 /// FIX M4-C01 (quinta ola, CRITICAL): resultado del lazo de confirmación de
@@ -454,12 +481,55 @@ pub fn inexistencia_probada(creada_ms: u64, consulta_ms: u64) -> bool {
     creada_ms > 0 && edad >= EDAD_MINIMA_INEXISTENCIA_MS && edad < HORIZONTE_CONSULTA_ORDEN_MS
 }
 
+/// DINERO-EXACTO r1e: toma el cuerpo del hueco `ultimo_texto_cuenta` solo si
+/// su generacion es MAYOR que `generacion_antes`, es decir, solo si una
+/// lectura guardo su texto despues de que esta peticion empezo. Si la
+/// generacion no avanzo (la peticion fallo antes de guardar, o el texto ya
+/// fue tomado) devuelve `None`: nunca el cuerpo de una lectura anterior.
+/// Pura: no llama a `get_payload_account` ni a nada de `self`, y el lock no
+/// se mantiene a traves de ningun `.await`. Con el lock envenenado no hay
+/// panico: se entra al dato envenenado, que solo contiene `(u64, String)`.
+fn tomar_texto_si_nuevo(
+    hueco: &std::sync::Mutex<(u64, String)>,
+    generacion_antes: u64,
+) -> Option<String> {
+    let mut slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.0 > generacion_antes && !slot.1.is_empty() {
+        Some(std::mem::take(&mut slot.1))
+    } else {
+        None
+    }
+}
+
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
-        let reloj = Arc::new(ArcSwapOption::empty());
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        )
+    }
+
+    /// CORR-A2: el UNICO armado del ejecutor, con el cliente HTTP ya construido por el llamante
+    /// (heredado: `BinanceClient::new`; perfil sellado: `BinanceClient::try_new`). Los
+    /// constructores estrictos (`try_new`, `try_sucesor_de`) llegan aqui sin pasar por los
+    /// heredados.
+    fn armar(
+        cliente: BinanceClient,
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+        order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
+        arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
+    ) -> Self {
+        let reloj = Arc::new(ArcSwapOption::new(arena));
         Self {
             api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
+            client: cliente.con_reloj(Arc::clone(&reloj)),
             rate_limit_counter: AtomicUsize::new(0),
             last_reset_timestamp: AtomicU64::new(0),
             uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
@@ -468,9 +538,11 @@ impl OrderExecutor {
             max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
             max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
+            kill_switch_latencia: AtomicBool::new(false),
+            hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
-            order_registry: std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            order_registry,
             symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
             negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
             espera_exchange_info: std::sync::Mutex::new(None),
@@ -479,6 +551,7 @@ impl OrderExecutor {
                 api_key, api_secret, is_testnet,
             )),
             is_hedge_mode: AtomicBool::new(true),
+            ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
         }
     }
 
@@ -493,30 +566,15 @@ impl OrderExecutor {
         order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
         arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
     ) -> Self {
-        let reloj = Arc::new(ArcSwapOption::new(arena));
-        Self {
-            api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
-            rate_limit_counter: AtomicUsize::new(0),
-            last_reset_timestamp: AtomicU64::new(0),
-            uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
-            // LG-12: los límites documentados del exchange.
-            max_weight_1m: AtomicUsize::new(crate::binance_api::LIMITE_PESO_1M),
-            max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
-            max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
-            kill_switch: AtomicBool::new(false),
-            active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            is_paper_trading: false,
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
             order_registry,
-            symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
-            espera_exchange_info: std::sync::Mutex::new(None),
-            arena: reloj,
-            ws: std::sync::Arc::new(crate::ws_executor::WsExecutor::new(
-                api_key, api_secret, is_testnet,
-            )),
-            is_hedge_mode: AtomicBool::new(true),
-        }
+            arena,
+        )
     }
 
     /// N26 (I-13, fila del censo C-F7b): el ejecutor que sustituye a `previo` en
@@ -575,8 +633,11 @@ impl OrderExecutor {
             previo.registry(),
             Some(Arc::clone(&arena)),
         );
-        if previo.is_kill_switch_active() {
+        if previo.tiene_latch_no_latencia() {
             nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
         }
         if nuevo.client.get_base_url() != previo.client.get_base_url() {
             return (nuevo, HerenciaDeCuota::OtraUrl);
@@ -594,6 +655,85 @@ impl OrderExecutor {
         nuevo.arena = Arc::clone(&previo.arena);
         nuevo.uso_exchange = Arc::clone(&previo.uso_exchange);
         (nuevo, HerenciaDeCuota::Compartida)
+    }
+
+    /// CORR-A2: la MISMA herencia del relevo que `sucesor_de` (kill-switch, freno 429/418 y uso
+    /// del exchange), linea a linea, sobre un sucesor ya armado con el cliente del perfil sellado.
+    /// La usa `try_sucesor_de` para no pasar por los constructores heredados. `sucesor_de` conserva
+    /// su cuerpo (el contrato N26 lo fija por texto); la igualdad la fijan
+    /// `a8_sucesor_sellado_hereda_como_el_heredado_y_rechaza_cabecera_invalida` y
+    /// `corr_t1_2_el_sucesor_estricto_nace_armado_y_no_envia`.
+    fn sucesor_con(
+        previo: &OrderExecutor,
+        mut nuevo: Self,
+        arena: std::sync::Arc<quantum_arena::GlobalArena>,
+    ) -> (Self, HerenciaDeCuota) {
+        if previo.tiene_latch_no_latencia() {
+            nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
+        }
+        if nuevo.client.get_base_url() != previo.client.get_base_url() {
+            return (nuevo, HerenciaDeCuota::OtraUrl);
+        }
+        if !previo
+            .arena
+            .load_full()
+            .is_some_and(|propia| Arc::ptr_eq(&propia, &arena))
+        {
+            return (nuevo, HerenciaDeCuota::OtraArena);
+        }
+        if !nuevo.client.adoptar_freno_de(&previo.client, &previo.arena) {
+            return (nuevo, HerenciaDeCuota::RelojAjeno);
+        }
+        nuevo.arena = Arc::clone(&previo.arena);
+        nuevo.uso_exchange = Arc::clone(&previo.uso_exchange);
+        (nuevo, HerenciaDeCuota::Compartida)
+    }
+
+    /// DEMO-A (A7): el ejecutor del perfil sellado. El cliente HTTP se construye con
+    /// `BinanceClient::try_new`: builder (TLS incluido) o cabecera de la llave invalidos
+    /// devuelven el error, sin respaldo a `Client::new()` ni cabecera vacia, y sin seguir 3xx.
+    pub fn try_new(
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+    ) -> Result<Self, crate::client::FalloConstruccionCliente> {
+        // CORR-A2: armado directo con el cliente estricto (sin `Self::new` ni `BinanceClient::new`).
+        let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
+        Ok(Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        ))
+    }
+
+    /// DEMO-A (A7/A8): `sucesor_de` con el cliente del perfil sellado (sin respaldo). Con la
+    /// herencia compartida, el cliente nuevo adopta el mismo freno 429/418 que adopto el sucesor.
+    #[must_use = "la herencia dice si el sucesor estrenó freno y uso; el host la registra"]
+    pub fn try_sucesor_de(
+        previo: &OrderExecutor,
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+        arena: std::sync::Arc<quantum_arena::GlobalArena>,
+    ) -> Result<(Self, HerenciaDeCuota), crate::client::FalloConstruccionCliente> {
+        // CORR-A2: el sucesor se arma con el cliente estricto y recibe la MISMA herencia que
+        // `sucesor_de` (`sucesor_con`), sin pasar por `new_with_shared` ni `BinanceClient::new`.
+        let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
+        let nuevo = Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            previo.registry(),
+            Some(Arc::clone(&arena)),
+        );
+        Ok(Self::sucesor_con(previo, nuevo, arena))
     }
 
     /// Registro de órdenes (F1.5) — para spawn del user-data stream y queries.
@@ -808,6 +948,15 @@ impl OrderExecutor {
         &self.client
     }
 
+    /// CAPITAL-UNICO V4J (punto 1): cruce de la frontera del transporte de una orden con su
+    /// intencion ya registrada. Retenida (la entrega ya no vale), la intencion se cierra como un
+    /// rechazo local: la orden nunca salio.
+    fn cruzar_frontera(&self, client_order_id: &str, timestamp: u64) -> Result<(), String> {
+        quantum_arena::dimensionable::cruzar_frontera_de_envio().inspect_err(|_| {
+            self.order_registry.mark_local_reject(client_order_id, timestamp);
+        })
+    }
+
     #[cfg(any(test, feature = "loopback-contract"))]
     pub fn con_base_de_prueba(mut self, base: &str) -> Self {
         self.client = self.client.clone().con_base_de_prueba(base);
@@ -1003,19 +1152,46 @@ impl OrderExecutor {
         (cancelled, all_purged)
     }
 
-    /// FASE 13: Emergency Flatten All. Cierra todas las posiciones y además
-    /// purga las órdenes de los símbolos sin posición (`aplanar_cuenta`).
+    /// Cierra las posiciones y cancela las ordenes remotas que sigan abiertas.
     pub async fn flatten_all_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(true).await
     }
 
-    /// I-10 (N19): el mismo aplanado sin el barrido de huérfanas, para los
-    /// reintentos del sistema inmune. El barrido recorre todos los símbolos
-    /// sin posición de positionRisk (dos cancelaciones cada uno) y el primer
-    /// intento ya lo hizo; repetirlo en cada reintento alargaba el intento, y
-    /// con él el tiempo en que el vigilante no puede auditar.
+    /// Cierra posiciones y sus protecciones confirmadas, sin buscar ordenes huerfanas.
     pub async fn flatten_open_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(false).await
+    }
+
+    /// Purga los simbolos que tienen ordenes abiertas una vez confirmada la cuenta plana.
+    async fn purgar_ordenes_de_cuenta_plana(&self) -> Result<usize, String> {
+        if self.is_paper_trading {
+            return Ok(0);
+        }
+        // I-14 (N34): el listado precede a la lectura de posiciones que
+        // autoriza el barrido. Un error en cualquier lectura impide purgar.
+        let regulares = self.fetch_all_open_orders().await?;
+        let condicionales = self.fetch_all_open_algo_orders().await?;
+        if self
+            .fetch_position_risk()
+            .await?
+            .iter()
+            .any(|p| p.position_amt != 0.0)
+        {
+            return Err("SHUTDOWN_POSICIONES_RESIDUALES".into());
+        }
+        let simbolos = simbolos_con_ordenes(regulares, condicionales);
+        let api_secret = self.api_secret.load();
+        let mut canceladas = 0;
+        for simbolo in simbolos {
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(&simbolo, &api_secret)
+                .await;
+            if !purgada {
+                return Err(format!("SHUTDOWN_PURGA_PENDIENTE: {simbolo}"));
+            }
+            canceladas += cantidad;
+        }
+        Ok(canceladas)
     }
 
     /// F1-027 (Protocolo X-009): Cierra PRIMERO cada posición abierta para que la protección
@@ -1081,16 +1257,11 @@ impl OrderExecutor {
 
         let entries = self.fetch_position_risk().await?;
         let open_positions: Vec<_> = entries.iter().filter(|p| p.is_open()).cloned().collect();
-        let sin_posicion = if barrer_huerfanas {
-            simbolos_sin_posicion(&entries)
-        } else {
-            Vec::new()
-        };
-
         let mut closed = 0usize;
         let mut cancelled = 0usize;
         let mut unclosed_symbols = Vec::new();
         let mut unpurged_symbols = Vec::new();
+        let mut cerrados_con_ordenes = std::collections::BTreeSet::new();
 
         // 1) Cerrar PRIMERO cada posición abierta.
         for p in &open_positions {
@@ -1444,35 +1615,24 @@ impl OrderExecutor {
 
             if position_closed {
                 closed += 1;
-                // F1-027: Sólo purgar brackets de ESTE símbolo una vez que el cierre aterrizó
-                let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(&p.symbol, &api_secret).await;
-                cancelled += sym_canc;
-                if !purged {
-                    unpurged_symbols.push(p.symbol.clone());
-                    quantum_arena::protection_health::mark_dirty();
-                }
+                cerrados_con_ordenes.insert(p.symbol.as_str());
             } else {
                 // F1-027: Si el cierre falló, NO purgar protección (evitar posición desnuda)
                 unclosed_symbols.push(p.symbol.clone());
             }
         }
 
-        // Purgar brackets de símbolos sin posiciones abiertas (órdenes huérfanas)
-        // N5 (CL-179): el barrido es limpieza, no protección: cada símbolo pasa
-        // por el tramo de lectura antes de sus dos cancelaciones críticas, para
-        // que no gaste la franja reservada a cierres y protección. Lo que no
-        // entra queda sin purgar y marca la protección sucia.
-        for sym in &sin_posicion {
-            if let Err(e) = self.check_exit_rate_limits(self.get_synced_timestamp(), Tramo::Lectura) {
-                println!("⚠️ [FLATTEN] barrido de huérfanas sin cuota en {}: {}", sym, e);
-                unpurged_symbols.push(sym.clone());
-                quantum_arena::protection_health::mark_dirty();
+        // En hedge las dos piernas comparten simbolo; conservar sus brackets si alguna sigue viva.
+        for simbolo in cerrados_con_ordenes {
+            if unclosed_symbols.iter().any(|abierto| abierto == simbolo) {
                 continue;
             }
-            let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(sym, &api_secret).await;
-            cancelled += sym_canc;
-            if !purged {
-                unpurged_symbols.push(sym.clone());
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(simbolo, &api_secret)
+                .await;
+            cancelled += cantidad;
+            if !purgada {
+                unpurged_symbols.push(simbolo.to_string());
                 quantum_arena::protection_health::mark_dirty();
             }
         }
@@ -1485,14 +1645,15 @@ impl OrderExecutor {
             );
         }
 
-        if !unclosed_symbols.is_empty() {
-            Err(format!(
-                "FLATTEN_INCOMPLETE: {} posiciones no pudieron cerrarse: {:?}",
-                unclosed_symbols.len(),
-                unclosed_symbols
-            ))
-        } else {
+        if unclosed_symbols.is_empty() && unpurged_symbols.is_empty() {
+            if barrer_huerfanas {
+                cancelled += self.purgar_ordenes_de_cuenta_plana().await?;
+            }
             Ok((cancelled, closed))
+        } else {
+            Err(format!(
+                "FLATTEN_INCOMPLETE: posiciones abiertas={unclosed_symbols:?}, purga pendiente={unpurged_symbols:?}"
+            ))
         }
     }
 
@@ -1546,16 +1707,63 @@ impl OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
+                let legado = serde_json::from_str(&body).map_err(|e| {
                     format!(
                         "INCOME_PARSE: {} body={}",
                         e,
                         crate::order_types::truncate(&body, 200)
                     )
-                })
+                });
+                // DINERO-EXACTO r1 (Anexo F): filas exactas del MISMO body, para la caja
+                // del certificado de ciclos (el parseo legado que alimenta el freno sigue
+                // igual). Solo con body que el legado acepto: un body rechazado no es
+                // evidencia. No es el camino de ordenes: es un cuerpo REST ya descargado.
+                if legado.is_ok() {
+                    crate::fuente_caja::registrar_body(&body);
+                }
+                legado
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// DINERO-EXACTO r1 (Anexo F): el `walletBalance` del activo de margen con
+    /// su TEXTO decimal exacto, para el saldo de borde del certificado de
+    /// ciclos. El `Err` exterior es fallo de peticion/schema; el interior, el
+    /// importe N/D con su causa. Paper no tiene venue: saldo N/D (fail-closed,
+    /// nunca un cero inventado). La lectura legada en f64 no cambia.
+    pub async fn fetch_saldo_venue(
+        &self,
+    ) -> Result<
+        Result<crate::importe_venue::ImporteVenue, crate::importe_venue::CausaImporteNd>,
+        String,
+    > {
+        if self.is_paper_trading {
+            return Ok(Err(crate::importe_venue::CausaImporteNd::Ausente));
+        }
+        // DINERO-EXACTO r1e: el texto sale de la MISMA peticion que la lectura
+        // legada. `fetch_account_lectura` vuelve a contener la peticion entera
+        // (cupo `check_exit_rate_limits` con `Tramo::Lectura`, firma y
+        // `get_payload_account`, como exigen las guardas de estructura) y, si
+        // el cuerpo llega, sube la generacion del hueco y lo guarda. La
+        // generacion se lee ANTES de llamar: si la peticion falla antes de
+        // guardar (cupo, firma, red, HTTP) la generacion no avanza y el texto
+        // de una lectura periodica anterior NUNCA se toma como saldo; se
+        // propaga el error de la lectura o se falla cerrado. Carrera aceptada:
+        // si otra lectura concurrente guarda DESPUES de leer la generacion, su
+        // cuerpo llego despues del inicio de esta peticion y vale.
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await;
+        let Some(text) = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes) else {
+            return Err(lectura.err().unwrap_or_else(|| {
+                "ACCOUNT_EVIDENCE_INVALID: /fapi/v2/account sin cuerpo".to_string()
+            }));
+        };
+        crate::execution_evidence::parse_saldo_venue(&text)
     }
 
     /// Bounded numbered traversal with a fixed inclusive interval. A short/empty
@@ -1597,10 +1805,13 @@ impl OrderExecutor {
         income_types: &[&str],
         start_ms: u64,
         max_pages: u32,
-    ) -> Result<Vec<crate::order_types::IncomeEntry>, String> {
-        self.fetch_income_window(income_types, start_ms, self.get_synced_timestamp(), max_pages)
-            .await?
+    ) -> Result<crate::income_evidence::IngresosAgotados, String> {
+        // CAPITAL-UNICO V4M (D2): las filas sin identidad nativa viajan aparte (no se pierden).
+        let ventana = self.fetch_income_window(income_types, start_ms, self.get_synced_timestamp(), max_pages).await?;
+        let sin_identidad = ventana.sin_identidad();
+        ventana
             .into_exhausted_entries()
+            .map(|entries| crate::income_evidence::IngresosAgotados { entries, sin_identidad })
             .map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
     }
 
@@ -1728,8 +1939,60 @@ impl OrderExecutor {
     /// del host. El vigilante de protección ya no lo mira (CL-44), y el latch
     /// nunca frena salidas ni protección (ADR-0015). Ver `latch_armado`.
     #[inline(always)]
+    /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente) ligada a un padre maker, si se envio.
+    pub fn hija_del_maker(&self, padre: &str) -> Option<String> {
+        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).get(padre).cloned()
+    }
+
     pub fn is_kill_switch_active(&self) -> bool {
         self.latch_armado()
+    }
+
+    /// CAPITAL-UNICO V4L (L-F6): suelta el latch PROPIO de este ejecutor sucesor cuando lo heredo
+    /// (N58) solo por una causa patrimonial de OTRO ambito (otra cuenta o venue). Lo llama
+    /// unicamente `aplanado_inmune::relevar_causa_patrimonial`, bajo el mutex del relevo y despues de
+    /// comprobar que ninguna causa global (operador, latencia, X-009) lo armo. El latch de la arena
+    /// y las causas globales siguen las reglas de N58.
+    pub fn soltar_latch_patrimonial_heredado(&self) {
+        self.kill_switch.store(false, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: arma el latch propio del ejecutor exclusivamente por latencia
+    /// (sin tocar `self.kill_switch`, reservado a causas fijas o patrimoniales).
+    pub fn trigger_kill_switch_por_latencia(&self) {
+        self.kill_switch_latencia.store(true, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: suelta unicamente el latch por latencia de este ejecutor tras
+    /// verificacion de recuperacion; nunca suelta `self.kill_switch`.
+    pub fn soltar_latch_latencia(&self) {
+        self.kill_switch_latencia.store(false, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: `true` si este ejecutor tiene armado un latch no perteneciente
+    /// a latencia (operador, X-009, patrimonial, shutdown o disparo directo).
+    pub fn tiene_latch_fijo_propio(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+    }
+
+    fn tiene_latch_no_latencia(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+            || self.arena.load_full().is_some_and(|arena| {
+                arena.kill_switch_active.load(Ordering::Acquire)
+                    && (!arena.latch_latencia.load(Ordering::Acquire)
+                        || arena.latch_global_fijo.load(Ordering::Acquire)
+                        || arena.latch_degradacion.load(Ordering::Acquire)
+                        || arena.latch_capital_cero.load(Ordering::Acquire)
+                        || arena.latch_patrimonial.load(Ordering::Acquire) != 0)
+            })
+    }
+
+    fn tiene_latch_latencia(&self) -> bool {
+        self.kill_switch_latencia.load(Ordering::Acquire)
+            || self
+                .arena
+                .load_full()
+                .is_some_and(|arena| arena.latch_latencia.load(Ordering::Acquire))
     }
 
     /// N58: el latch que frena las entradas. Es el de este ejecutor o el de su
@@ -1737,10 +2000,11 @@ impl OrderExecutor {
     /// latch que la arena recibe después de construir el ejecutor también lo
     /// frena: el sistema inmune durante un cambio en caliente, el núcleo con el
     /// capital agotado o la degradación del demonio de evolución. Ninguno se
-    /// desarma hasta reiniciar.
+    /// desarma hasta reiniciar (salvo `kill_switch_latencia` bajo KILL1-b en demo).
     #[inline(always)]
     fn latch_armado(&self) -> bool {
         self.kill_switch.load(Ordering::Relaxed)
+            || self.kill_switch_latencia.load(Ordering::Relaxed)
             || self
                 .arena
                 .load_full()
@@ -2174,6 +2438,80 @@ impl OrderExecutor {
             }
         }
         res
+    }
+
+    /// CARTERA-1 (F1 sombra): lectura pública de `GET /fapi/v1/assetIndex`,
+    /// el índice de colateral del Multi-Assets Mode. Mismo patrón, firma y
+    /// manejo de errores que la lectura de cuenta (`fetch_account_lectura`):
+    /// sello de reloj sincronizado, cupo del tramo `Lectura`, URL armada en
+    /// `ZeroAllocBuffer`, firma HMAC y `get_payload_account` con su
+    /// reintento readmitido. NO se llama desde ningún camino de decisión:
+    /// en F1 es sombra y CARTERA-2 lo cablea. Devuelve las filas parseadas
+    /// (`crate::colateral_index::PrecioColateral`); el catálogo con sus
+    /// ventanas de frescura lo arma quien lo consuma.
+    pub async fn obtener_asset_index(
+        &self,
+    ) -> Result<Vec<crate::colateral_index::PrecioColateral>, String> {
+        let timestamp = self.get_synced_timestamp();
+
+        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
+
+        let mut buf = ZeroAllocBuffer::new();
+        buf.push_str(self.client.get_base_url());
+        buf.push_str("/fapi/v1/assetIndex?");
+        let payload_start = buf.as_str().len();
+
+        buf.push_str("timestamp=");
+        buf.push_u64(timestamp);
+
+        let mut sig_buf = [0u8; 64];
+        let payload = &buf.as_str()[payload_start..];
+        let api_secret = self.api_secret.load();
+        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
+        // La firma HMAC son 64 dígitos hex ASCII: UTF-8 válido siempre; si
+        // aun así fallara, es error de firma, no un pánico (RB-P1).
+        let signature =
+            std::str::from_utf8(&sig_buf).map_err(|_| "firma HMAC no UTF-8".to_string())?;
+        buf.push_str("&signature=");
+        buf.push_str(signature);
+
+        match self.get_payload_account(buf.as_str(), &cupo).await {
+            Ok((limits, text)) => {
+                self.update_limits(&limits);
+                crate::colateral_index::parsear_asset_index_rest(&text)
+                    .map_err(|e| format!("{e}. Response /fapi/v1/assetIndex: {text}"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// CARTERA-3a (F1 sombra): UNA sola petición `GET /fapi/v2/account` de la
+    /// que salen las dos lecturas: la operativa (`LecturaCuenta`, la de
+    /// siempre) y la completa de cartera (`CuentaCartera`, parseada del
+    /// MISMO cuerpo crudo que `fetch_account_lectura` guarda en
+    /// `ultimo_texto_cuenta`). Misma guarda de generación que
+    /// `fetch_saldo_venue`: el texto sólo se toma si esta llamada lo renovó.
+    /// La cartera es `Option`: si el cuerpo no está o no parsea, la lectura
+    /// operativa sigue siendo válida y la sombra queda INCOMPLETA (nunca se
+    /// tumba el arranque por la sombra).
+    pub async fn fetch_account_cartera_completa(
+        &self,
+    ) -> Result<
+        (
+            crate::puente_cuenta::LecturaCuenta,
+            Option<crate::execution_evidence::CuentaCartera>,
+        ),
+        String,
+    > {
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await?;
+        let cartera = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes)
+            .and_then(|text| crate::execution_evidence::parse_account_cartera(&text).ok());
+        Ok((lectura, cartera))
     }
 
     /// N41 b (CL-204): la URL firmada `url` con `timestamp` = `ahora` y su
@@ -2985,6 +3323,7 @@ impl OrderExecutor {
         }
 
         // F1.5: registrar la intención antes del envío. CL-47: después de la
+
         // última salida previa al envío, como la IOC (CL-39b): un buffer
         // desbordado no deja una intención huérfana.
         self.order_registry.register_intent(
@@ -3010,6 +3349,8 @@ impl OrderExecutor {
                 .to_str()
                 .unwrap_or("")
                 .to_string();
+            // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
+            self.cruzar_frontera(&client_order_id, timestamp)?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -3048,6 +3389,10 @@ impl OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera del transporte en el ultimo instante antes de la
+        // entrega al cliente HTTP (intencion registrada y firma hechas; ninguna espera entre el
+        // cruce y la entrega). Retenida, la intencion se cierra (la orden nunca salio).
+        self.cruzar_frontera(&client_order_id, timestamp)?;
         let res = self.client.execute_order_payload_typed(buf.as_str()).await;
         match &res {
             Ok((limits, ack)) => {
@@ -3489,6 +3834,7 @@ impl ExecutionProvider for OrderExecutor {
             .await
     }
 
+
     #[inline(always)]
     async fn execute_raw_qty_with_client_id(
         &self,
@@ -3575,6 +3921,7 @@ impl ExecutionProvider for OrderExecutor {
         }
 
         let mut sig_buf = [0u8; 64];
+
         let payload = &buf.as_str()[payload_start..];
         let api_secret = self.api_secret.load();
 
@@ -3587,6 +3934,8 @@ impl ExecutionProvider for OrderExecutor {
                 .to_str()
                 .unwrap_or("")
                 .to_string();
+            // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
+            quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -3619,6 +3968,8 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match &res {
             Ok(limits) => {
@@ -3769,6 +4120,8 @@ impl ExecutionProvider for OrderExecutor {
         let micros_str = itoa_buf.format(micros);
         id_buf[4..4 + micros_str.len()].copy_from_slice(micros_str.as_bytes());
         let remnant_id = std::str::from_utf8(&id_buf[..4 + micros_str.len()]).unwrap_or("mcT_0");
+        // V4M (L-A1H): la hija queda ligada a su padre ANTES de enviarse.
+        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).insert(client_order_id.to_string(), remnant_id.to_string());
         // CL-46b: el host no resuelve esta orden hija consultando la padre.
         self.execute_raw_qty_with_client_id(symbol, is_long, remaining, step_size, remnant_id)
             .await
@@ -3853,6 +4206,7 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str(signature);
 
         // CL-39: la intención queda referenciada por clientOrderId justo antes
+
         // del envío, como en MARKET (F1.5): si la respuesta se pierde, la
         // reconciliación la resuelve por consulta.
         self.order_registry.register_intent(
@@ -3874,6 +4228,9 @@ impl ExecutionProvider for OrderExecutor {
         // ejecución > 0 ⇒ Ok; terminal sin ejecución ⇒ IOC_UNFILLED (el host
         // revierte); sin evidencia terminal ⇒ AMBIGUOUS (el host conserva la
         // reserva y reconcilia).
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega;
+        // retenida, la intencion se cierra (la orden nunca salio).
+        self.cruzar_frontera(client_order_id, timestamp)?;
         match self.client.execute_order_payload_body(buf.as_str()).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
@@ -3971,6 +4328,7 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_u64(timestamp);
 
         let mut sig_buf = [0u8; 64];
+
         let payload = &buf.as_str()[payload_start..];
         let api_secret = self.api_secret.load();
         sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
@@ -3978,6 +4336,8 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match res {
             Ok(limits) => {
@@ -4719,6 +5079,16 @@ impl ExecutionProvider for OrderExecutor {
     }
 
     async fn fetch_account_balance(&self) -> Result<f64, String> {
+        // CAPITAL-UNICO V2: el SALDO de la misma lectura que usa el puente.
+        // V3: el cero de 3a llega al puente, pero aquí sigue fallando cerrado.
+        let l = self.fetch_account_lectura().await?;
+        match l.rechazo_arranque {
+            Some(e) => Err(e),
+            None => Ok(l.saldo),
+        }
+    }
+
+    async fn fetch_account_lectura(&self) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
         let timestamp = self.get_synced_timestamp();
 
         let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
@@ -4742,12 +5112,35 @@ impl ExecutionProvider for OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
+                // DINERO-EXACTO r1e: cada respuesta que llega sube la
+                // generacion y guarda el cuerpo crudo para el saldo exacto
+                // del certificado. `fetch_saldo_venue` llama a esta misma
+                // lectura y toma este texto solo si la generacion avanzo:
+                // una sola peticion al venue y nunca un cuerpo viejo.
+                {
+                    let mut slot = self
+                        .ultimo_texto_cuenta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.0 = slot.0.wrapping_add(1);
+                    slot.1 = text.clone();
+                }
 
-                // CL-8: patrimonio (`totalWalletBalance`), no `availableBalance`
-                // (ya neto del margen que la adopción vuelve a reservar).
-                crate::execution_evidence::parse_account_equity(&text).map_err(|e| {
-                    format!("{e}. Response /fapi/v2/account: {text}")
-                })
+                // CL-8: saldo de la cartera, no `availableBalance` (ya neto del
+                // margen que la adopción vuelve a reservar). CAPITAL-UNICO: el
+                // del activo de margen (USDT), el mismo que publica el stream.
+                // V2: la EQUITY (saldo + PnL no realizado de las posiciones con
+                // margen en USDT) va aparte, para el freno; no siembra el arena.
+                crate::execution_evidence::parse_account_lectura(&text)
+                    .map(|(c, lectura)| {
+                        let aviso = c.aviso();
+                        if let Some(a) = &aviso {
+                            println!("⚠️ {a}");
+                        }
+                        crate::execution_evidence::publicar_aviso_capital(aviso);
+                        lectura
+                    })
+                    .map_err(|e| format!("{e}. Response /fapi/v2/account: {text}"))
             }
             Err(e) => Err(e),
         }
@@ -4784,6 +5177,10 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str("&signature=");
         buf.push_str(signature);
 
+        // CAPITAL-UNICO V4J (punto 1): el cambio de apalancamiento que acompana una apertura
+        // guardada cruza la misma frontera (sin espera hasta la entrega). Fuera de una entrada
+        // guardada cruza siempre.
+        quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.post_payload(buf.as_str()).await;
         match res {
             Ok((limits, text)) => {
@@ -4932,24 +5329,15 @@ fn tras_ack_de_cierre(ack: &OrderAck, cantidad: f64) -> TrasCierre {
     }
 }
 
-/// N5 (CL-178): símbolos de positionRisk sin ninguna fila abierta, cada uno
-/// UNA vez y en el orden en que aparecen. En hedge la respuesta trae una fila
-/// LONG y otra SHORT por símbolo: antes el barrido de huérfanas purgaba dos
-/// veces cada símbolo plano (dos DELETE y dos cancelaciones algo de más).
-fn simbolos_sin_posicion(
-    entries: &[crate::reconciliation::PositionRiskEntry],
-) -> Vec<String> {
-    let abiertos: std::collections::HashSet<&str> = entries
-        .iter()
-        .filter(|p| p.is_open())
-        .map(|p| p.symbol.as_str())
-        .collect();
-    let mut vistos = std::collections::HashSet::new();
-    entries
-        .iter()
-        .map(|p| p.symbol.as_str())
-        .filter(|s| !abiertos.contains(s) && vistos.insert(*s))
-        .map(str::to_owned)
+/// Cada simbolo con una orden observada se cancela una sola vez, incluso si tiene ambos tipos.
+fn simbolos_con_ordenes(
+    regulares: Vec<OrderAck>,
+    condicionales: Vec<crate::order_types::OpenAlgoOrder>,
+) -> std::collections::BTreeSet<String> {
+    regulares
+        .into_iter()
+        .map(|orden| orden.symbol)
+        .chain(condicionales.into_iter().map(|orden| orden.symbol))
         .collect()
 }
 
@@ -5037,8 +5425,12 @@ impl MuestraUso {
 /// timeouts del cliente (client.rs) y de un sello de reloj de pared, y la
 /// alineación de las ventanas del exchange no está comprobada (censo C-F7b,
 /// fila N22).
+///
+/// PUERTA-REST P1: `pub(crate)` para que la puerta REST única
+/// (`binance_gateway::VentanaUso`) herede esta misma lógica de cabeceras en
+/// lugar de duplicarla.
 #[derive(Clone, Debug, Default)]
-struct ContadorExchange {
+pub(crate) struct ContadorExchange {
     muestras: std::collections::VecDeque<MuestraUso>,
 }
 
@@ -5052,7 +5444,7 @@ impl ContadorExchange {
     const MAX_MUESTRAS: usize = 2
         * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
 
-    fn observar(&mut self, uso: usize, ahora_ms: u64, ventana_ms: u64) {
+    pub(crate) fn observar(&mut self, uso: usize, ahora_ms: u64, ventana_ms: u64) {
         // CL-180: una muestra llegó a lo sumo ahora. Con un reloj que
         // retrocede, un sello futuro alargaría su vida más allá de su ventana
         // y ninguna respuesta la corregiría; se acota a ahora (conserva el
@@ -5087,7 +5479,7 @@ impl ContadorExchange {
         self.muestras.push_back(MuestraUso { uso, sello_ms: ahora_ms });
     }
 
-    fn vigente(&self, ahora_ms: u64, ventana_ms: u64) -> usize {
+    pub(crate) fn vigente(&self, ahora_ms: u64, ventana_ms: u64) -> usize {
         self.muestras
             .iter()
             .map(|m| m.vigente(ahora_ms, ventana_ms))
@@ -5695,30 +6087,24 @@ mod tests_n5b {
         assert!(!brazo.contains("position_closed = true"), "el error no cierra la posición");
     }
 
-    fn fila(simbolo: &str, lado: &str, cantidad: &str) -> String {
-        format!(r#"{{"symbol":"{simbolo}","positionSide":"{lado}","positionAmt":"{cantidad}"}}"#)
-    }
-
-    /// RED antes de CL-178: en hedge positionRisk trae una fila por lado y el
-    /// barrido de huérfanas purgaba dos veces cada símbolo plano.
     #[test]
-    fn n5b_barrido_sin_duplicados() {
-        let json = format!(
-            "[{},{},{},{},{},{}]",
-            fila("BTCUSDT", "LONG", "0"),
-            fila("BTCUSDT", "SHORT", "0"),
-            fila("ETHUSDT", "LONG", "0.5"),
-            fila("ETHUSDT", "SHORT", "0"),
-            fila("SOLUSDT", "BOTH", "0"),
-            fila("ADAUSDT", "BOTH", "-3"),
-        );
-        let entries: Vec<crate::reconciliation::PositionRiskEntry> =
-            serde_json::from_str(&json).unwrap_or_default();
-        assert_eq!(entries.len(), 6);
+    fn kill2r2_purga_solo_simbolos_con_ordenes_remotas_y_sin_duplicados() {
+        let regular = |symbol: &str| OrderAck {
+            symbol: symbol.to_string(),
+            ..OrderAck::default()
+        };
+        let algo = |symbol: &str| crate::order_types::OpenAlgoOrder {
+            symbol: symbol.to_string(),
+            ..serde_json::from_str("{}").expect("fixture de orden condicional")
+        };
+        let regulares = vec![regular("BTCUSDT"), regular("BTCUSDT")];
+        let condicionales = vec![algo("BTCUSDT"), algo("SOLUSDT")];
+        let objetivos = simbolos_con_ordenes(regulares, condicionales);
         assert_eq!(
-            simbolos_sin_posicion(&entries),
-            vec!["BTCUSDT".to_string(), "SOLUSDT".to_string()]
+            objetivos.into_iter().collect::<Vec<_>>(),
+            ["BTCUSDT".to_string(), "SOLUSDT".to_string()]
         );
+        assert!(simbolos_con_ordenes(Vec::new(), Vec::new()).is_empty());
     }
 
     /// El freno de CL-178 es el mismo que ya aplicaban las salidas: el
@@ -5974,7 +6360,8 @@ mod tests_n5c {
             "fetch_income_page",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             "fetch_commission_rate",
             "check_rate_limits",
             "fetch_hedge_mode",
@@ -6000,14 +6387,13 @@ mod tests_n5c {
 
         let aplanado = cuerpo("aplanar_cuenta");
         assert_eq!(aplanado.matches("Tramo::Critica(crate::binance_api::COSTE_ORDEN)").count(), 2);
-        let barrido = aplanado.split("for sym in &sin_posicion {").nth(1).unwrap_or("");
-        assert!(
-            barrido
-                .split("self.cancel_symbol_orders_and_brackets(")
-                .next()
-                .is_some_and(|antes| antes.contains("Tramo::Lectura")),
-            "el barrido pasa por el tramo de lectura"
-        );
+        assert!(aplanado.contains("self.purgar_ordenes_de_cuenta_plana().await?"));
+        let barrido = cuerpo("purgar_ordenes_de_cuenta_plana");
+        assert!(barrido.contains("fetch_all_open_orders()"));
+        assert!(barrido.contains("fetch_all_open_algo_orders()"));
+        assert!(barrido.contains("simbolos_con_ordenes(regulares, condicionales)"));
+        assert!(!barrido.contains("sin_posicion"));
+        assert!(barrido.contains("cancel_symbol_orders_and_brackets"));
 
         let oco = cuerpo("execute_oco_order");
         let suelta = oco.find("drop(cupo);").unwrap_or(usize::MAX);
@@ -6451,7 +6837,8 @@ mod tests_m4_c02 {
             "cancel_order",
             "execute_reduce_only_market",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             // CL-20: piernas protectoras (reductoras por construcción).
             "place_algo_leg",
             "execute_oco_order",
@@ -6737,10 +7124,13 @@ pub(crate) mod tests_n20 {
             "aplanar_cuenta",
             "fetch_income_page",
             "fetch_position_risk",
+            // CARTERA-1: GET /fapi/v1/assetIndex (catalogo de colateral).
+            "obtener_asset_index",
             "fetch_open_algo_orders_inner",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            "fetch_account_balance",
+            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
+            "fetch_account_lectura",
             "fetch_commission_rate",
         ];
         // RV16-T: cada envío lleva su propio freno (entre el envío anterior, o
@@ -7885,7 +8275,7 @@ mod tests_n23 {
         assert!(!c.contains("check_backoff("), "readmitir ya mira el freno");
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
         let llamadas = produccion.matches("self.get_payload_account(").count();
-        assert_eq!(llamadas, 10);
+        assert_eq!(llamadas, 11);
         assert_eq!(produccion.matches("self.get_payload_account(buf.as_str(), &cupo)").count(), llamadas);
     }
 
@@ -8418,11 +8808,10 @@ mod tests_lote18 {
         wires: Vec<String>,
         hedge: bool,
     ) -> (Option<Result<(usize, usize), String>>, Vec<String>) {
-        aplanar_con(wires, hedge, true).await
+        aplanar_con(wires, hedge, false).await
     }
 
-    /// Como `aplanar`; sin `barrer`, el aplanado de los reintentos del
-    /// inmune (`flatten_open_positions`).
+    /// Las pruebas de ACK se limitan a las posiciones. La purga posterior se prueba aparte.
     async fn aplanar_con(
         wires: Vec<String>,
         hedge: bool,
@@ -8730,37 +9119,74 @@ mod tests_lote18 {
         );
     }
 
-    /// I-10: el aplanado de los reintentos del inmune cierra y purga como el
-    /// total, pero no barre los símbolos sin posición.
     #[tokio::test]
-    async fn i10_el_aplanado_de_los_reintentos_no_barre_los_simbolos_planos() {
-        let wires = || {
-            let mut w = vec![
-                modo(false),
-                ok(concat!(
-                    r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.010"},"#,
-                    r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
-                )),
-                llenada("SELL", "0.010"),
-                purgada(),
-                purgada(),
-            ];
-            w.extend((0..4).map(|_| purgada()));
-            w
+    async fn kill2r2_aplanado_repite_la_purga_fallida_sin_cancelar_simbolos_planos() {
+        let planas = || {
+            ok(concat!(
+                r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0"},"#,
+                r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
+            ))
         };
-        let (r, lineas) = aplanar_con(wires(), false, true).await;
-        assert!(matches!(r, Some(Ok((4, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 7, "{lineas:#?}");
+        let ordenes = || {
+            ok(r#"[{"orderId":7,"clientOrderId":"pendiente","symbol":"BTCUSDT","status":"NEW"}]"#)
+        };
+        let intento = |cancelacion| {
+            [
+                modo(false),
+                planas(),
+                ordenes(),
+                ok("[]"),
+                planas(),
+                cancelacion,
+                purgada(),
+            ]
+        };
+        let wires = intento(respuesta(
+            "400 Bad Request",
+            "Content-Type: application/json\r\n",
+            r#"{"code":-2010,"msg":"fallo local de cancelacion"}"#,
+        ))
+        .into_iter()
+        .chain(intento(purgada()))
+        .collect();
+        let (base, bitacora, servidor) = servidor(wires).await.expect("servidor local");
+        let ex = ejecutor(&base, false);
+        let ambos = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::aplanado_inmune::TECHO_ESPERA_MS),
+            async {
+                let primero = ex.flatten_all_positions().await;
+                let segundo = ex.flatten_all_positions().await;
+                (primero, segundo)
+            },
+        )
+        .await;
+        servidor.abort();
+        let _ = servidor.await;
+        let (primero, segundo) = ambos.expect("plazo");
+        assert!(matches!(primero, Err(e) if e.contains("SHUTDOWN_PURGA_PENDIENTE: BTCUSDT")));
+        assert_eq!(segundo, Ok((2, 0)));
+        let lineas = bitacora.lock().expect("bitacora");
+        let borrados: Vec<_> = lineas
+            .iter()
+            .filter(|linea| linea.starts_with("DELETE "))
+            .collect();
+        assert_eq!(borrados.len(), 4, "{lineas:#?}");
         assert!(
-            lineas[5].contains("symbol=ETHUSDT") && lineas[6].contains("symbol=ETHUSDT"),
-            "el aplanado total barre ETHUSDT: {lineas:#?}"
+            borrados
+                .iter()
+                .all(|linea| linea.contains("symbol=BTCUSDT")),
+            "{lineas:#?}"
         );
-        let (r, lineas) = aplanar_con(wires(), false, false).await;
-        assert!(matches!(r, Some(Ok((2, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 5, "{lineas:#?}");
-        assert!(
-            lineas.iter().all(|l| !l.contains("ETHUSDT")),
-            "sin barrido: {lineas:#?}"
+        assert_eq!(
+            lineas.iter().filter(|l| l.contains("/openOrders?")).count(),
+            2
+        );
+        assert_eq!(
+            lineas
+                .iter()
+                .filter(|l| l.contains("/openAlgoOrders?"))
+                .count(),
+            2
         );
     }
 
@@ -8836,16 +9262,14 @@ mod tests_lote18 {
             rechazo_2022(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.015")]),
             llenada("BUY", "0.015"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, registrado).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 10, "ni un envío de más: {lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 8, "un barrido por simbolo: {lineas:#?}");
         let reenvio = &lineas[4];
         assert!(reenvio.contains("/fapi/v1/order?"), "{reenvio}");
         assert!(
@@ -8861,7 +9285,7 @@ mod tests_lote18 {
             "hedge no lleva reduceOnly: {reenvio}"
         );
         assert!(
-            lineas[7].contains("side=SELL&positionSide=LONG"),
+            lineas[5].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }
@@ -9067,16 +9491,14 @@ mod tests_lote18 {
             inexistente(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.020")]),
             llenada("BUY", "0.020"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, true).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 11, "{lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 9, "{lineas:#?}");
         let reenvio = &lineas[5];
         assert!(reenvio.contains("side=BUY&positionSide=SHORT"), "{reenvio}");
         assert!(
@@ -9084,7 +9506,7 @@ mod tests_lote18 {
             "{reenvio}"
         );
         assert!(
-            lineas[8].contains("side=SELL&positionSide=LONG"),
+            lineas[6].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }
@@ -9693,6 +10115,26 @@ mod tests_n26 {
         assert!(otro.is_kill_switch_active());
     }
 
+    #[test]
+    fn kill1b_latch_latencia_cruza_relevo_y_se_suelta_sin_tocar_otra_causa() {
+        let t = T0 + 1;
+        let arena = self::arena();
+        let previo = previo_con(&arena);
+        arena.latch_latencia.store(true, Ordering::SeqCst);
+        arena.kill_switch_active.store(true, Ordering::SeqCst);
+        previo.trigger_kill_switch_por_latencia();
+        let nuevo = sucesor(&previo, &arena);
+        assert!(nuevo.is_kill_switch_active());
+        assert!(!nuevo.tiene_latch_fijo_propio());
+        assert!(matches!(nuevo.check_rate_limits(t), Err(ref e) if e.starts_with("KILL SWITCH")));
+
+        // Si otra causa fija también disparó (`trigger_kill_switch()`), soltar latencia no la desarma.
+        nuevo.trigger_kill_switch();
+        nuevo.soltar_latch_latencia();
+        assert!(nuevo.tiene_latch_fijo_propio());
+        assert!(nuevo.is_kill_switch_active());
+    }
+
     /// El limitador local de entradas y las cachés son de cada ejecutor: el
     /// sucesor nunca los hereda.
     #[test]
@@ -9800,5 +10242,51 @@ mod tests_n26 {
             uso.is_some_and(|i| i > adopta),
             "el uso sólo tras adoptar el freno"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_dinero_r1e {
+    use super::tomar_texto_si_nuevo;
+    use std::sync::Mutex;
+
+    /// (a) Un texto de una generacion anterior no se toma: la generacion no
+    /// avanzo desde generacion_antes, asi que el cuerpo viejo queda intacto.
+    #[test]
+    fn r1e_texto_de_generacion_anterior_no_se_toma() {
+        let hueco = Mutex::new((7u64, "cuerpo viejo".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 7);
+        assert_eq!(slot.1, "cuerpo viejo");
+    }
+
+    /// (b) Un texto nuevo se toma una vez y la segunda llamada da None: el
+    /// take deja el cuerpo vacio aunque la generacion siga mayor.
+    #[test]
+    fn r1e_texto_nuevo_se_toma_una_sola_vez() {
+        let hueco = Mutex::new((8u64, "cuerpo nuevo".to_string()));
+        assert_eq!(
+            tomar_texto_si_nuevo(&hueco, 7),
+            Some("cuerpo nuevo".to_string())
+        );
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 8);
+        assert!(slot.1.is_empty());
+    }
+
+    /// (c) Con el lock envenenado no hay panico: se entra al dato y la
+    /// decision por generacion sigue valiendo.
+    #[test]
+    fn r1e_lock_envenenado_no_paniquea() {
+        let hueco = Mutex::new((3u64, "poison".to_string()));
+        let envenenado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guardia = hueco.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("envenenar a proposito");
+        }));
+        assert!(envenenado.is_err());
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 2), Some("poison".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 3), None);
     }
 }

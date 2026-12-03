@@ -5,7 +5,9 @@
 //!    ante activación de `kill_switch_active` en `GlobalArena`.
 //! 2. `test_fase3_circuit_breaker_drawdown_breach_and_stops_window`: Disparo de `freno_duro` ante
 //!    dislocación de capital y acumulación de caídas en stops, y rearme limpio no absorbente.
-//! 3. `test_fase3_ultra_low_latency_hot_path_zero_alloc`: Validación de rendimiento nanosegundo en hot path.
+//! 3. Oráculo estructural del hot path (`test_fase3_hot_path_signal_y_volume_oraculo_estructural`)
+//!    y cota de latencia en prueba propia de perfil (`test_fase3_ultra_low_latency_hot_path_zero_alloc`,
+//!    solo con `--features latencia-perf --profile perf`).
 
 use quantum_arena::GlobalArena;
 use risk_engine::{
@@ -14,6 +16,7 @@ use risk_engine::{
 };
 use signal_engine::{SignalIntent, SignalType};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+#[cfg(feature = "latencia-perf")]
 use std::time::Instant;
 
 fn fixture(capital: f64) -> (std::sync::Arc<GlobalArena>, SignalIntent) {
@@ -176,6 +179,34 @@ fn test_fase3_circuit_breaker_drawdown_breach_and_stops_window() {
 }
 
 #[test]
+fn test_fase3_hot_path_signal_y_volume_oraculo_estructural() {
+    let (arena, intent) = fixture(13.0);
+    let mut engine = RiskEngine::new(13.0);
+
+    // Calentamiento de caché L1 de instrucciones
+    for _ in 0..100 {
+        let _ = engine.evaluate_quantum_order(0, &intent, &arena);
+    }
+
+    // Oráculo estructural del hot path, sin cota de tiempo (la latencia solo se
+    // mide en la prueba de perfil `perf`, feature `latencia-perf`): cada
+    // evaluación debe producir la misma decisión y un volumen positivo.
+    let iterations = 10_000;
+    for _ in 0..iterations {
+        let out = engine.evaluate_quantum_order(0, &intent, &arena);
+        assert_eq!(out.signal, SignalType::Long, "El hot path debe emitir Long");
+        assert!(
+            out.volume_usd > 0.0,
+            "El volumen debe ser positivo: {}",
+            out.volume_usd
+        );
+        // Black-box side effect para evitar que el compilador optimice el bucle entero
+        std::hint::black_box(out);
+    }
+}
+
+#[cfg(feature = "latencia-perf")]
+#[test]
 fn test_fase3_ultra_low_latency_hot_path_zero_alloc() {
     let (arena, intent) = fixture(13.0);
     let mut engine = RiskEngine::new(13.0);
@@ -200,11 +231,12 @@ fn test_fase3_ultra_low_latency_hot_path_zero_alloc() {
         iterations, elapsed, avg_ns
     );
 
-    // Garantía estricta de ultra-baja latencia en el hot path: < 5000 ns (5 µs)
-    // En release suele ser < 150 ns.
+    // Cota de latencia del hot path: < 10 µs (10_000 ns) con el perfil `perf`.
+    // Solo corre con `--features latencia-perf --profile perf`; en la suite
+    // normal la misma ruta se verifica con el oráculo estructural.
     assert!(
         avg_ns < 10_000.0,
-        "Latencia en hot path debe ser menor a 10 µs en debug (fue {:.2} ns)",
+        "Latencia en hot path debe ser menor a 10 µs en el perfil perf (fue {:.2} ns)",
         avg_ns
     );
 }
