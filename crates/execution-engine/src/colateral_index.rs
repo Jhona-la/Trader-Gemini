@@ -177,6 +177,20 @@ impl CatalogoColateral {
         self.filas.get(simbolo)
     }
 
+    /// CARTERA-3a: fila vigente de un activo de cartera (`BTC` → `BTCUSD`,
+    /// `USDT` → `USDTUSD`); envoltura pública de la búsqueda interna para
+    /// las líneas de arranque del host.
+    pub fn fila_activo(&self, activo: &str) -> Option<&PrecioColateral> {
+        self.fila_de_activo(activo)
+    }
+
+    /// CARTERA-3a: frescura pública de una fila (misma regla monotónica que
+    /// aplica `valor_usdt` por dentro), para el `estado_precio` de las
+    /// líneas `[CARTERA]` del host.
+    pub fn es_fresca(&self, fila: &PrecioColateral, ahora: Instant) -> bool {
+        self.fresca(fila, ahora)
+    }
+
     /// La fila vigente del activo (`BTC` → `BTCUSD`, `USDT` → `USDTUSD`);
     /// si el nombre ya viene como símbolo índice se acepta tal cual.
     fn fila_de_activo(&self, activo: &str) -> Option<&PrecioColateral> {

@@ -2665,11 +2665,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flujos_externos = Arc::new(std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default()));
     let buzon_espacio_pico: Arc<std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let (initial_capital, initial_equity) = loop {
+    let (initial_capital, initial_equity, cuenta_cartera_arranque) = loop {
         // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
         let token_arranque = oms_session.snapshot_token();
         let ticket = puente_cuenta.ticket();
-        let lectura = token_arranque.executor().fetch_account_lectura().await.and_then(|l| {
+        // CARTERA-3a (F1 sombra): UNA petición; la misma respuesta alimenta la
+        // lectura operativa y la cartera completa (`parse_account_cartera`).
+        let lectura_cartera = token_arranque
+            .executor()
+            .fetch_account_cartera_completa()
+            .await;
+        let cartera_cuenta = lectura_cartera.as_ref().ok().and_then(|(_, c)| c.clone());
+        let lectura = lectura_cartera.and_then(|(l, _)| {
             let obs = puente_cuenta
                 .observar_rest_de_sesion(ticket, token_arranque.generation(), &l)
                 .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: {e}"));
@@ -2700,7 +2707,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(aviso) = &aviso {
                     telemetry_server::telemetry_log!("⚠️ [CAPITAL] {}", aviso);
                 }
-                break (bal, obs.equity);
+                break (bal, obs.equity, cartera_cuenta);
             }
             Err(e) => {
                 telemetry_server::telemetry_log!("⚠️ [CRITICAL] Failed to fetch balance from API (Testnet/Mainnet): {}. Retrying in 5s to enforce 100% Reality Parity...", e);
@@ -2708,6 +2715,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+
+    // CARTERA-3a (F1 sombra): catálogo vivo del host, lectura REST de
+    // arranque y líneas `[CARTERA]` junto a `[CAPITAL]`. Nada de esto
+    // decide: el mando sigue siendo USDT_F1 y el plano USDT/EMBUDO/CAPITAL
+    // intacto. (E) 1 (diseno_cartera.txt:267): cada línea nueva < 260 B.
+    // La ventana WS toma el suelo de T_ws (50 ms, colateral_index.rs:39):
+    // T_inmune (PERIODO_CICLO_INMUNE_MS = 5000 ms) domina el max() de la
+    // ventana en cualquier caso realista, así que el catálogo no depende
+    // del genoma en este punto del arranque.
+    let catalogo_cartera = Arc::new(std::sync::Mutex::new(
+        execution_engine::colateral_index::CatalogoColateral::con_ventanas(
+            execution_engine::colateral_index::CatalogoColateral::ventana_frescura_ws(0.0),
+            execution_engine::colateral_index::CatalogoColateral::ventana_frescura_rest(),
+        ),
+    ));
+    // `totalMarginBalance` de la última lectura REST de cuenta; lo usa la
+    // línea `[CARTERA] 60 s` para `div_srv` (N/D si no hay lectura).
+    let srv_margin_cartera: Arc<std::sync::Mutex<Option<f64>>> = Arc::new(std::sync::Mutex::new(
+        cuenta_cartera_arranque
+            .as_ref()
+            .and_then(|c| c.total_margin_balance),
+    ));
+    // Respaldo REST del catálogo: UN GET /fapi/v1/assetIndex al arranque;
+    // si falla, la cartera queda INCOMPLETA y el arranque sigue igual.
+    {
+        let token_idx = oms_session.snapshot_token();
+        let exec_idx = Arc::clone(token_idx.executor());
+        match exec_idx.obtener_asset_index().await {
+            Ok(filas) => {
+                if let Ok(mut cat) = catalogo_cartera.lock() {
+                    for f in filas {
+                        cat.insertar(f);
+                    }
+                }
+            }
+            Err(e) => telemetry_server::telemetry_log!(
+                "⚠️ [CARTERA] arranque: GET /fapi/v1/assetIndex falló ({}); la cartera puede quedar INCOMPLETA",
+                e.chars().take(160).collect::<String>()
+            ),
+        }
+    }
+    // Lectura de arranque sobre el MISMO cuerpo del GET de cuenta que ya se
+    // hizo arriba (ningún GET extra): `observacion_cartera` + líneas (E) 2.
+    if let Some(cuenta) = cuenta_cartera_arranque.as_ref() {
+        puente_cuenta.observar_cartera_rest(
+            &execution_engine::puente_cuenta::LecturaCartera::from(cuenta),
+        );
+    }
+    {
+        let cat = catalogo_cartera.lock().unwrap_or_else(|e| e.into_inner());
+        let obs_cartera = puente_cuenta.observacion_cartera(&cat);
+        for linea in
+            lineas_cartera_arranque(cuenta_cartera_arranque.as_ref(), obs_cartera.as_ref(), &cat)
+        {
+            telemetry_server::telemetry_log!("{}", linea);
+        }
+    }
 
     // Inject Dynamic Capital into Institutional Telemetry Projections
     audit_engine::telemetry::update_dynamic_capital(initial_capital);
@@ -3676,6 +3740,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let oms_rs = Arc::clone(&oms_session);
                 let saldo_rs = Arc::clone(&exchange_capital_imm);
                 let arena_rs = Arc::clone(&arena_imm);
+                // CARTERA-3a (F1 sombra): catálogo y margen REST compartidos.
+                let catalogo_rs = Arc::clone(&catalogo_cartera);
+                let srv_margin_rs = Arc::clone(&srv_margin_cartera);
                 rt_handle.spawn(async move {
                     let mut pausa = execution_engine::resincronizar_cuenta::Pausa::nueva();
                     // V4B (solo medida): cada 60 s, entradas que vetó el puente,
@@ -3685,6 +3752,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tokio::time::sleep(pausa.actual()).await;
                         if ultima_medida.elapsed() >= std::time::Duration::from_secs(60) {
                             ultima_medida = std::time::Instant::now();
+                            // CARTERA-3a: línea hermana `[CARTERA] 60 s` junto a
+                            // la de veto; en F1 `div_ws_rest` es N/D (la
+                            // cartera aún no tiene fuente WS propia).
+                            {
+                                let obs_60 = {
+                                    let cat = catalogo_rs
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    puente_rs.observacion_cartera(&cat)
+                                };
+                                let srv = *srv_margin_rs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                telemetry_server::telemetry_log!(
+                                    "{}",
+                                    linea_cartera_60s(obs_60.as_ref(), srv)
+                                );
+                            }
                             let d = puente_rs.tomar_diagnostico();
                             let rechazos: Vec<String> = d.rechazos.iter().map(|(f, m, n)| format!("{f}/{m}={n}")).collect();
                             telemetry_server::telemetry_log!(
@@ -3696,6 +3781,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 rechazos.join(" "),
                                 d.ultimo_rechazo.as_deref().unwrap_or("-")
                             );
+                        }
+                        // CARTERA-3a (F1 sombra): resincronización ACOPLADA de la
+                        // cartera en el MISMO lazo del resincronizador. La
+                        // lectura USDT no espera ni cambia de orden: esta
+                        // pasada es independiente y sombra (sólo repara la
+                        // evidencia multi-activo del puente).
+                        if puente_rs.cartera_necesita_resincronizar() {
+                            let token_c = oms_rs.snapshot_token();
+                            let exec_c = Arc::clone(token_c.executor());
+                            let exec_c2 = Arc::clone(token_c.executor());
+                            let srv_margin_c = Arc::clone(&srv_margin_rs);
+                            // La futura de cuenta deja el `totalMarginBalance`
+                            // fresco en el slot compartido (para `div_srv`).
+                            let lectura_cuenta_c = async move {
+                                match exec_c.fetch_account_cartera_completa().await {
+                                    Ok((_, Some(c))) => {
+                                        if let Ok(mut s) = srv_margin_c.lock() {
+                                            *s = c.total_margin_balance;
+                                        }
+                                        Ok(c)
+                                    }
+                                    Ok((_, None)) => Err(
+                                        "ACCOUNT_EVIDENCE_INVALID: /fapi/v2/account sin cuerpo para cartera"
+                                            .to_string(),
+                                    ),
+                                    Err(e) => Err(e),
+                                }
+                            };
+                            // El catálogo se trabaja sobre una copia: el GET
+                            // (hasta el tope) no bloquea al WS `!assetIndex@arr`
+                            // que sigue alimentando el compartido; al aceptar,
+                            // las filas nuevas se funden por monotonía.
+                            let mut cat_c = {
+                                catalogo_rs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                            };
+                            let lectura_index_c = async move { exec_c2.obtener_asset_index().await };
+                            let rc = execution_engine::resincronizar_cuenta::resincronizar_cartera_una_vez(
+                                &puente_rs,
+                                token_c.generation(),
+                                lectura_cuenta_c,
+                                Some(lectura_index_c),
+                                &mut cat_c,
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await;
+                            match &rc {
+                                Ok(()) => {
+                                    if let Ok(mut cat) = catalogo_rs.lock() {
+                                        for f in cat_c.filas() {
+                                            cat.insertar(f.clone());
+                                        }
+                                    }
+                                    let obs_rc = {
+                                        let cat = catalogo_rs
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        puente_rs.observacion_cartera(&cat)
+                                    };
+                                    let srv = *srv_margin_rs
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    telemetry_server::telemetry_log!(
+                                        "🔄 [CARTERA] cartera resincronizada por REST: {}",
+                                        linea_cartera_60s(obs_rc.as_ref(), srv)
+                                    );
+                                }
+                                Err(e) => telemetry_server::telemetry_log!(
+                                    "⚠️ [CARTERA] resincronización de cartera sin aplicar ({}); la cartera sigue INCOMPLETA; reintento en el próximo ciclo",
+                                    e.chars().take(200).collect::<String>()
+                                ),
+                            }
                         }
                         if !puente_rs.necesita_resincronizar() {
                             pausa.exito();
@@ -5199,6 +5358,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                        // CARTERA-3a (F1 sombra): el mismo income alimenta la
+                        // cartera por activo con el tranId real del exchange
+                        // (sin tranId no hay identidad: no se inventa, igual
+                        // que en `registrar_flujos_externos_de_era`). El puente
+                        // deduplica por tranId; no toca el plano USDT.
+                        for e in flujos_de_la_consulta.iter().filter(|e| {
+                            e.tran_id != 0 && risk_engine::drawdown::es_flujo_externo(&e.income_type)
+                        }) {
+                            puente_brk.registrar_flujo_externo(
+                                &e.asset,
+                                e.income,
+                                Some(e.time),
+                                &e.tran_id.to_string(),
+                            );
+                        }
                     }
                     // GLM-214 (H2): publicar la VERDAD DEL EXCHANGE de la
                     // ventana para el display financiero (seqlock del
@@ -6375,6 +6549,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(reason) => {
                         if let Some(n) = aviso_liquidacion.admitir(instant_baseline.elapsed().as_millis() as u64) {
                             telemetry_server::telemetry_log!("[LIQUIDATION REJECT] frame reason={:?} (+{} rechazos sin aviso desde el anterior)", reason, n);
+                        }
+                    }
+                }
+                msg_count += 1;
+                continue;
+            }
+
+            // CARTERA-3a (F1 sombra): `!assetIndex@arr` del socket de mercado.
+            // Rama propia y barata: un memmem por mensaje (sin asignaciones);
+            // el parseo y la inserción sólo ocurren en el frame del índice
+            // (~1/s), nunca en el camino de los trades.
+            if !is_trade
+                && !is_kline
+                && !is_depth
+                && !is_force_order
+                && memchr::memmem::find(&msg_bytes, b"assetIndex").is_some()
+            {
+                if let Ok(msg) = std::str::from_utf8(&msg_bytes) {
+                    if let Ok(filas) =
+                        execution_engine::colateral_index::parsear_asset_index_ws(msg)
+                    {
+                        if let Ok(mut cat) = catalogo_cartera.try_lock() {
+                            for f in filas {
+                                cat.insertar(f);
+                            }
                         }
                     }
                 }
@@ -9394,6 +9593,235 @@ fn persistir_evidencia_demo_en_modo(
     quantum_engine::host_oms::persistir_evidencia_demo_en_modo(is_demo_mode, ruta, cierres, bruto, fees, wins)
 }
 
+// ---------------------------------------------------------------------------
+// CARTERA-3a (F1 sombra): líneas `[CARTERA]` de visibilidad. Funciones puras
+// (sin I/O) para que el formato se pruebe sin red ni cuenta.
+// (E) 1 (diseno_cartera.txt:264-270): el escritor del log recorta cada línea
+// alrededor de ~482 B, así que cada línea `[CARTERA]` se mantiene < 260 B.
+// ---------------------------------------------------------------------------
+
+/// Número acotado para las líneas `[CARTERA]`: `N/D` si no es finito (nunca
+/// un 0 inventado); notación fija hasta 1e15 (<= ~25 B) y científica fuera de
+/// ese rango para que un f64 de ancho máximo no reviente el tope de línea.
+fn cartera_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "N/D".to_string();
+    }
+    let a = v.abs();
+    if a != 0.0 && (a < 1e-6 || a >= 1e15) {
+        return format!("{v:.6e}");
+    }
+    let s = format!("{v:.8}");
+    let t = s.trim_end_matches('0').trim_end_matches('.');
+    match t {
+        "" | "-" | "-0" => "0".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+/// `Option<f64>` -> `cartera_num` o `N/D`.
+fn cartera_opt(v: Option<f64>) -> String {
+    match v {
+        Some(x) => cartera_num(x),
+        None => "N/D".to_string(),
+    }
+}
+
+/// Activo con actividad para las líneas de arranque: saldo o upnl distinto
+/// de cero (misma regla de (E) 2 para elegir las líneas por activo).
+fn cartera_activo_con_actividad(a: &execution_engine::puente_cuenta::ActivoCarteraObs) -> bool {
+    a.saldo != 0.0 || a.upnl != 0.0
+}
+
+/// Agregados USDT-eq de la observación de cartera para las líneas `[CARTERA]`:
+/// `usdt` (valor del activo USDT), `otros` (resto de elegibles), `upnl`
+/// (suma de upnl por precio efectivo) y `sin_precio` (activos con actividad
+/// sin `valor_usdt`).
+fn cartera_agregados(
+    obs: &execution_engine::puente_cuenta::ObservacionCartera,
+) -> (f64, f64, f64, usize) {
+    let mut usdt = 0.0;
+    let mut otros = 0.0;
+    let mut upnl = 0.0;
+    let mut sin_precio = 0usize;
+    for a in &obs.activos {
+        if cartera_activo_con_actividad(a) && a.valor_usdt.is_none() {
+            sin_precio += 1;
+        }
+        match a.valor_usdt {
+            Some(v) if v.is_finite() => {
+                if a.activo == "USDT" {
+                    usdt += v;
+                } else {
+                    otros += v;
+                }
+            }
+            _ => {}
+        }
+        if let (Some(px), true) = (a.precio_efectivo, a.upnl.is_finite()) {
+            if let Some(u) = px.is_finite().then_some(a.upnl * px) {
+                upnl += u;
+            }
+        }
+    }
+    (usdt, otros, upnl, sin_precio)
+}
+
+/// Divergencia relativa (%) entre `eq` y `srv` (`totalMarginBalance`): valor
+/// absoluto sobre `|srv|`; `None` si falta alguno o `srv == 0` (nunca 0
+/// inventado).
+fn cartera_div_srv_pct(eq: Option<f64>, srv: Option<f64>) -> Option<f64> {
+    match (eq, srv) {
+        (Some(e), Some(s)) if e.is_finite() && s.is_finite() && s != 0.0 => {
+            Some((e - s).abs() / s.abs() * 100.0)
+        }
+        _ => None,
+    }
+}
+
+/// Líneas `[CARTERA]` de arranque (E) 2: cabecera + una por activo con
+/// actividad + cierre con cuadre contra el servidor. Cada una < 260 B.
+fn lineas_cartera_arranque(
+    cuenta: Option<&execution_engine::execution_evidence::CuentaCartera>,
+    obs: Option<&execution_engine::puente_cuenta::ObservacionCartera>,
+    catalogo: &execution_engine::colateral_index::CatalogoColateral,
+) -> Vec<String> {
+    let modo = match cuenta.and_then(|c| c.multi_assets_margin) {
+        Some(true) => "multi",
+        _ => "single",
+    };
+    let estado = match obs {
+        Some(o) if o.completa => "COMPLETA",
+        _ => "INCOMPLETA",
+    };
+    let ahora = std::time::Instant::now();
+    let activos: Vec<&execution_engine::puente_cuenta::ActivoCarteraObs> = obs
+        .map(|o| {
+            o.activos
+                .iter()
+                .filter(|a| cartera_activo_con_actividad(a))
+                .collect()
+        })
+        .unwrap_or_default();
+    let elegibles = activos.iter().filter(|a| a.valor_usdt.is_some()).count();
+    let equity_total = obs.and_then(|o| o.equity);
+    let mut lineas = Vec::with_capacity(activos.len() + 2);
+    lineas.push(format!(
+        "[CARTERA] arranque modo={modo} estado={estado} mando=USDT_F1 activos_act={} elegibles={}",
+        activos.len(),
+        elegibles
+    ));
+    for a in &activos {
+        let fila = catalogo.fila_activo(&a.activo);
+        let estado_precio = match fila {
+            None => "SIN_PRECIO",
+            Some(f) if !catalogo.es_fresca(f, ahora) => "CADUCADO",
+            Some(_) => "OK",
+        };
+        let descuento_pct = fila.map(|f| f.bid_buffer * 100.0);
+        let upnl_usdt = match (a.upnl.is_finite(), a.precio_efectivo) {
+            (true, Some(px)) if px.is_finite() => Some(a.upnl * px),
+            _ => None,
+        };
+        let peso_pct = match (a.valor_usdt, equity_total) {
+            (Some(v), Some(e)) if v.is_finite() && e.is_finite() && e != 0.0 => Some(v / e * 100.0),
+            _ => None,
+        };
+        lineas.push(format!(
+            "[CARTERA] activo={} saldo={} precio_usdt={} descuento_pct={} valor_usdt={} upnl_usdt={} peso_pct={} colateral={} estado_precio={}",
+            a.activo,
+            cartera_num(a.saldo),
+            cartera_opt(a.precio_efectivo),
+            cartera_opt(descuento_pct),
+            cartera_opt(a.valor_usdt),
+            cartera_opt(upnl_usdt),
+            cartera_opt(peso_pct),
+            if a.valor_usdt.is_some() { "si" } else { "no" },
+            estado_precio,
+        ));
+    }
+    let (usdt, otros_elegibles, upnl, no_elegibles) =
+        obs.map(cartera_agregados)
+            .unwrap_or((f64::NAN, f64::NAN, f64::NAN, 0));
+    let (equity, saldo, srv_margin) = match (obs, cuenta) {
+        (Some(o), Some(c)) => (
+            cartera_opt(o.equity),
+            cartera_opt(o.saldo_cartera),
+            cartera_opt(c.total_margin_balance),
+        ),
+        (Some(o), None) => (
+            cartera_opt(o.equity),
+            cartera_opt(o.saldo_cartera),
+            "N/D".to_string(),
+        ),
+        _ => (
+            "N/D".to_string(),
+            "N/D".to_string(),
+            cartera_opt(cuenta.and_then(|c| c.total_margin_balance)),
+        ),
+    };
+    lineas.push(format!(
+        "[CARTERA] total equity={} saldo={} usdt={} otros_elegibles={} no_elegibles={} upnl={} srv_margin={} div_srv_pct={}",
+        equity,
+        saldo,
+        cartera_num(usdt),
+        cartera_num(otros_elegibles),
+        no_elegibles,
+        cartera_num(upnl),
+        srv_margin,
+        cartera_opt(cartera_div_srv_pct(
+            obs.and_then(|o| o.equity),
+            cuenta.and_then(|c| c.total_margin_balance),
+        )),
+    ));
+    lineas
+}
+
+/// Línea hermana `[CARTERA] 60 s` (E) 4: misma cadencia que `[EMBUDO]` y
+/// `[CAPITAL] veto del puente, 60 s`. `mando=USDT_F1` en F1; los valores
+/// ausentes salen `N/D` (nunca 0 inventado). En F1 `div_ws_rest` es N/D: la
+/// cartera aún no tiene una segunda fuente WS que comparar.
+fn linea_cartera_60s(
+    obs: Option<&execution_engine::puente_cuenta::ObservacionCartera>,
+    srv_margin: Option<f64>,
+) -> String {
+    let estado = match obs {
+        Some(o) if o.completa => "COMPLETA",
+        _ => "INCOMPLETA",
+    };
+    let (eq, saldo, libre, usdt, otros, upnl, trading, reval, flujo) = match obs {
+        Some(o) => {
+            let (u, ot, up, _) = cartera_agregados(o);
+            (
+                cartera_opt(o.equity),
+                cartera_opt(o.saldo_cartera),
+                cartera_opt(o.margen_libre_cartera),
+                cartera_num(u),
+                cartera_num(ot),
+                cartera_num(up),
+                cartera_num(o.pnl_trading_acum),
+                cartera_num(o.reval_colateral_acum),
+                cartera_num(o.flujo_externo_acum),
+            )
+        }
+        None => (
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+            "N/D".to_string(),
+        ),
+    };
+    let div_srv = cartera_opt(cartera_div_srv_pct(obs.and_then(|o| o.equity), srv_margin));
+    format!(
+        "[CARTERA] 60 s · mando=USDT_F1 estado={estado} · eq={eq} saldo={saldo} libre={libre} usdt={usdt} otros={otros} upnl={upnl} · trading={trading} reval={reval} flujo={flujo} · div_ws_rest=N/D div_srv={div_srv}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10422,6 +10850,284 @@ mod tests {
             assert!(cierre.contains("status=ORDERLY_SHUTDOWN"));
             assert!(cierre.contains("Estado persistido"));
             assert!(cierre.contains("Flatten-all"));
+        }
+    }
+
+    /// CARTERA-3a (F1 sombra): contrato de cableado por texto del host y
+    /// prueba del formato de las líneas `[CARTERA]` (< 260 B, N/D para
+    /// ausentes). Mismo patrón que `cableado_v7`: fuente propia con CRLF
+    /// normalizado y código de producción antes de `#[cfg(test)]`.
+    mod cableado_cartera {
+        use super::*;
+        use crate::{linea_cartera_60s, lineas_cartera_arranque};
+
+        const FUENTE_HOST: &str = include_str!("god_engine.rs");
+
+        fn fuente() -> String {
+            FUENTE_HOST.replace("\r\n", "\n")
+        }
+
+        /// Código de producción del host (sin el módulo de pruebas).
+        fn produccion() -> String {
+            let f = fuente();
+            f.split_once("#[cfg(test)]\nmod tests {")
+                .map(|(p, _)| p.to_string())
+                .unwrap_or(f)
+        }
+
+        /// Texto entre la primera aparición de `desde` y la siguiente de `hasta`.
+        fn tramo(desde: &str, hasta: &str) -> String {
+            let f = produccion();
+            let a = f
+                .split_once(desde)
+                .unwrap_or_else(|| panic!("ancla ausente: {desde}"))
+                .1;
+            a.split_once(hasta)
+                .unwrap_or_else(|| panic!("ancla ausente: {hasta}"))
+                .0
+                .to_string()
+        }
+
+        #[test]
+        fn cartera3a_suscripcion_asset_index_en_socket_mercado() {
+            // La suscripción vive en `streams_del_host` (data-ingest): el host
+            // consume `urls_feed` y despacha el frame en el lazo del consumidor.
+            let rutas =
+                include_str!("../../crates/data-ingest/src/rutas_feed.rs").replace("\r\n", "\n");
+            assert!(
+                rutas.contains("streams.push(STREAM_ASSET_INDEX.to_string())"),
+                "!assetIndex@arr suscrito en la lista del host"
+            );
+            let p = produccion();
+            assert!(
+                p.contains("urls_feed("),
+                "el host arma las URLs del feed con urls_feed"
+            );
+            // Despacho del frame en el lazo del consumidor de mercado.
+            let despacho = tramo(
+                "CARTERA-3a (F1 sombra): `!assetIndex@arr` del socket de mercado.",
+                "let mut parsed_sym_opt = None;",
+            );
+            assert!(despacho.contains("assetIndex"));
+            assert!(despacho.contains("parsear_asset_index_ws"));
+            assert!(despacho.contains("catalogo_cartera.try_lock()"));
+            assert!(despacho.contains("cat.insertar(f)"));
+        }
+
+        #[test]
+        fn cartera3a_arranque_sobre_el_mismo_cuerpo_get_cuenta() {
+            let p = produccion();
+            assert!(
+                p.contains("fetch_account_cartera_completa()"),
+                "una sola petición de cuenta para las dos lecturas"
+            );
+            // `parse_account_cartera` corre dentro de esa misma petición
+            // (executor.rs); el host observa la cartera con la lectura
+            // adaptada y emite las líneas de arranque.
+            assert!(p.contains("LecturaCartera::from(cuenta)"));
+            assert!(p.contains("observar_cartera_rest"));
+            assert!(p.contains("lineas_cartera_arranque"));
+            // La lectura de cartera sale del MISMO cuerpo: no hay un segundo
+            // GET de cuenta para la sombra.
+            let arranque = tramo(
+                "let lectura_cartera = token_arranque",
+                "break (bal, obs.equity, cartera_cuenta);",
+            );
+            assert_eq!(
+                arranque.matches("fetch_account_cartera_completa").count(),
+                1,
+                "una sola llamada por intento de arranque"
+            );
+            assert!(
+                !arranque.contains("fapi/v2/account?"),
+                "el host no arma otro GET de cuenta para la cartera"
+            );
+        }
+
+        #[test]
+        fn cartera3a_resinc_acoplada_en_el_lazo_del_resincronizador() {
+            let p = produccion();
+            let lazo = tramo("RESINCRONIZADOR del puente", "resincronizar_una_vez(");
+            assert!(lazo.contains("cartera_necesita_resincronizar()"));
+            assert!(lazo.contains("resincronizar_cartera_una_vez"));
+            assert!(lazo.contains("cartera_rs") || lazo.contains("catalogo_rs"));
+            // La resinc USDT sigue existiendo y no espera a la de cartera.
+            let despues = tramo("resincronizar_una_vez(", "match &r {");
+            assert!(despues.contains("resincronizar_una_vez"));
+        }
+
+        #[test]
+        fn cartera3a_flujos_externos_con_tranid_real() {
+            let p = produccion();
+            let bloque = tramo(
+                "CARTERA-3a (F1 sombra): el mismo income alimenta la",
+                "// GLM-214 (H2)",
+            );
+            assert!(bloque.contains("es_flujo_externo"));
+            assert!(bloque.contains("e.tran_id != 0"));
+            assert!(bloque.contains("registrar_flujo_externo"));
+            assert!(bloque.contains("&e.tran_id.to_string()"));
+            assert!(bloque.contains("Some(e.time)"));
+        }
+
+        #[test]
+        fn cartera3a_linea_60s_junto_a_veto_y_embudo_sin_tocarlos() {
+            let p = produccion();
+            assert!(p.contains("fn linea_cartera_60s("));
+            // La línea hermana se emite en el mismo ciclo de 60 s que el veto.
+            let ciclo = tramo(
+                "if ultima_medida.elapsed() >= std::time::Duration::from_secs(60)",
+                "let d = puente_rs.tomar_diagnostico();",
+            );
+            assert!(ciclo.contains("linea_cartera_60s"));
+            // El literal de la línea vive en la función de formato.
+            assert!(p.contains("\"[CARTERA] 60 s · mando=USDT_F1"));
+            // [CAPITAL] veto y [EMBUDO] conservan su texto intacto.
+            assert!(p.contains("[CAPITAL] veto del puente, 60 s"));
+        }
+
+        fn obs_cartera_prueba() -> execution_engine::puente_cuenta::ObservacionCartera {
+            use execution_engine::puente_cuenta::{ActivoCarteraObs, ObservacionCartera};
+            ObservacionCartera {
+                equity: Some(123_456_789.12345678),
+                completa: true,
+                techo: Some(123_456_789.12345678),
+                activos: vec![
+                    ActivoCarteraObs {
+                        activo: "USDT".to_string(),
+                        saldo: 100_000.12345678,
+                        upnl: -1_234.5,
+                        equity_nativa: 98_765.62345678,
+                        valor_usdt: Some(98_765.62345678),
+                        precio_efectivo: Some(1.0),
+                        marca_ms: Some(1_700_000_000_000),
+                    },
+                    ActivoCarteraObs {
+                        activo: "BTC".to_string(),
+                        saldo: 0.00000001,
+                        upnl: f64::NAN,
+                        equity_nativa: 0.00000001,
+                        valor_usdt: Some(1.23456789e300),
+                        precio_efectivo: Some(f64::INFINITY),
+                        marca_ms: None,
+                    },
+                ],
+                pnl_trading_acum: -987_654.321,
+                reval_colateral_acum: 1.5e-9,
+                flujo_externo_acum: 42.0,
+                residuo_acum: Some(0.0),
+                t0_ms: Some(1_700_000_000_000),
+                saldo_cartera: Some(99_999.99999999),
+                margen_libre_cartera: Some(88_888.88888888),
+            }
+        }
+
+        fn cuenta_cartera_prueba() -> execution_engine::execution_evidence::CuentaCartera {
+            use execution_engine::execution_evidence::{
+                ActivoCartera, CuentaCartera, PosicionCartera,
+            };
+            CuentaCartera {
+                activos: vec![ActivoCartera {
+                    activo: "USDT".to_string(),
+                    wallet_balance: Some(100_000.0),
+                    unrealized_profit: Some(-1_234.5),
+                    margin_balance: Some(99_000.0),
+                    available_balance: Some(50_000.0),
+                    margin_available: Some(40_000.0),
+                    update_time: Some(1_700_000_000_000),
+                }],
+                posiciones: Some(vec![PosicionCartera {
+                    simbolo: "BTCUSDT".to_string(),
+                    position_side: Some("BOTH".to_string()),
+                    position_amt: Some(0.5),
+                    unrealized_profit: Some(-1_234.5),
+                    margin_asset: Some("USDT".to_string()),
+                    update_time: Some(1_700_000_000_000),
+                }]),
+                available_balance: Some(50_000.0),
+                total_margin_balance: Some(123_400.0),
+                total_wallet_balance: Some(100_000.0),
+                multi_assets_margin: Some(true),
+            }
+        }
+
+        #[test]
+        fn cartera3a_formato_lineas_acotadas_y_nombres_exactos() {
+            let catalogo = execution_engine::colateral_index::CatalogoColateral::con_ventanas(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(30),
+            );
+            let obs = obs_cartera_prueba();
+            let cuenta = cuenta_cartera_prueba();
+            // Ancho máximo: f64 grandes, negativos, NaN e infinito -> N/D.
+            let lineas = lineas_cartera_arranque(Some(&cuenta), Some(&obs), &catalogo);
+            assert!(lineas.len() >= 3, "cabecera + activos + total");
+            assert!(lineas[0].starts_with(
+                "[CARTERA] arranque modo=multi estado=COMPLETA mando=USDT_F1 activos_act="
+            ));
+            assert!(lineas[0].contains("elegibles="));
+            for l in &lineas {
+                assert!(l.len() < 260, "línea {l} excede 260 B: {} B", l.len());
+            }
+            let por_activo: Vec<&String> = lineas
+                .iter()
+                .filter(|l| l.contains("[CARTERA] activo="))
+                .collect();
+            assert_eq!(por_activo.len(), 2);
+            assert!(por_activo[0].contains("estado_precio=SIN_PRECIO"));
+            assert!(por_activo[0].contains("colateral=si"));
+            assert!(por_activo[1].contains("upnl_usdt=N/D"), "NaN -> N/D");
+            assert!(por_activo[1].contains("precio_usdt=N/D"), "infinito -> N/D");
+            let total = lineas.last().unwrap();
+            assert!(total.starts_with("[CARTERA] total equity="));
+            for campo in [
+                "saldo=",
+                "usdt=",
+                "otros_elegibles=",
+                "no_elegibles=",
+                "upnl=",
+                "srv_margin=",
+                "div_srv_pct=",
+            ] {
+                assert!(total.contains(campo), "falta {campo} en {total}");
+            }
+            // Sin observación ni cuenta: todo N/D, nunca 0 inventado.
+            let vacias = lineas_cartera_arranque(None, None, &catalogo);
+            assert!(vacias[0].contains("estado=INCOMPLETA"));
+            assert!(vacias[0].contains("modo=single"));
+            assert!(vacias.last().unwrap().contains("equity=N/D"));
+            assert!(vacias.last().unwrap().contains("div_srv_pct=N/D"));
+            for l in &vacias {
+                assert!(l.len() < 260);
+            }
+        }
+
+        #[test]
+        fn cartera3a_linea_60s_acotada_y_nombres_exactos() {
+            let obs = obs_cartera_prueba();
+            let l = linea_cartera_60s(Some(&obs), Some(123_400.0));
+            assert!(l.starts_with("[CARTERA] 60 s · mando=USDT_F1 estado=COMPLETA"));
+            for campo in [
+                "eq=",
+                "saldo=",
+                "libre=",
+                "usdt=",
+                "otros=",
+                "upnl=",
+                "trading=",
+                "reval=",
+                "flujo=",
+                "div_ws_rest=N/D",
+                "div_srv=",
+            ] {
+                assert!(l.contains(campo), "falta {campo} en {l}");
+            }
+            assert!(l.len() < 260, "{} B", l.len());
+            let vacia = linea_cartera_60s(None, None);
+            assert!(vacia.contains("estado=INCOMPLETA"));
+            assert!(vacia.contains("eq=N/D"));
+            assert!(vacia.contains("div_srv=N/D"));
+            assert!(vacia.len() < 260);
         }
     }
 }

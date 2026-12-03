@@ -2473,6 +2473,35 @@ impl OrderExecutor {
         }
     }
 
+    /// CARTERA-3a (F1 sombra): UNA sola petición `GET /fapi/v2/account` de la
+    /// que salen las dos lecturas: la operativa (`LecturaCuenta`, la de
+    /// siempre) y la completa de cartera (`CuentaCartera`, parseada del
+    /// MISMO cuerpo crudo que `fetch_account_lectura` guarda en
+    /// `ultimo_texto_cuenta`). Misma guarda de generación que
+    /// `fetch_saldo_venue`: el texto sólo se toma si esta llamada lo renovó.
+    /// La cartera es `Option`: si el cuerpo no está o no parsea, la lectura
+    /// operativa sigue siendo válida y la sombra queda INCOMPLETA (nunca se
+    /// tumba el arranque por la sombra).
+    pub async fn fetch_account_cartera_completa(
+        &self,
+    ) -> Result<
+        (
+            crate::puente_cuenta::LecturaCuenta,
+            Option<crate::execution_evidence::CuentaCartera>,
+        ),
+        String,
+    > {
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await?;
+        let cartera = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes)
+            .and_then(|text| crate::execution_evidence::parse_account_cartera(&text).ok());
+        Ok((lectura, cartera))
+    }
+
     /// N41 b (CL-204): la URL firmada `url` con `timestamp` = `ahora` y su
     /// firma nueva. El reintento de get_payload_account salía con la misma
     /// URL: tras un plazo de 5 s agotado, su hora ya había pasado el

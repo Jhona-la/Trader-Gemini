@@ -156,13 +156,13 @@ pub struct UrlsFeed {
 
 /// Streams que suscribe el host, en orden: por símbolo `@trade`, `@depth5` y
 /// `@kline_1m` (en minúsculas), y al final las liquidaciones de todo el
-/// mercado.
+/// mercado y el índice de colateral (CARTERA-3a, F1 sombra).
 pub fn streams_del_host(simbolos: &[String]) -> Result<Vec<String>, ErrorRutas> {
     if simbolos.is_empty() {
         return Err(ErrorRutas::UniversoVacio);
     }
     let mut vistos: Vec<String> = Vec::with_capacity(simbolos.len());
-    let mut streams = Vec::with_capacity(simbolos.len() * 3 + 1);
+    let mut streams = Vec::with_capacity(simbolos.len() * 3 + 2);
     for s in simbolos {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(ErrorRutas::SimboloInvalido(s.clone()));
@@ -177,6 +177,9 @@ pub fn streams_del_host(simbolos: &[String]) -> Result<Vec<String>, ErrorRutas> 
         vistos.push(bajo);
     }
     streams.push(STREAM_LIQUIDACIONES.to_string());
+    // CARTERA-3a (F1 sombra): `!assetIndex@arr` en el socket de MERCADO, la
+    // misma conexión de las velas y las liquidaciones (ver `categoria`).
+    streams.push(STREAM_ASSET_INDEX.to_string());
     Ok(streams)
 }
 
@@ -323,7 +326,7 @@ mod tests {
         );
         assert_eq!(
             u.mercado,
-            "wss://fstream.binance.com/market/stream?streams=btcusdt@kline_1m/1000shibusdt@kline_1m/!forceOrder@arr"
+            "wss://fstream.binance.com/market/stream?streams=btcusdt@kline_1m/1000shibusdt@kline_1m/!forceOrder@arr/!assetIndex@arr"
         );
     }
 
