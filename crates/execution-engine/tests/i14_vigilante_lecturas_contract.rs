@@ -247,7 +247,11 @@ fn i14_n34_la_purga_de_huerfanas_usa_el_listado_previo_y_anota_lo_que_sigue_abie
 #[test]
 fn i14_n34_el_apagado_purga_con_lecturas_y_sale_con_el_recibo() {
     let h = host();
-    let apagado = tramo(&h, "UnifiedEventLoopsafelyterminated", "lectoreslanzadospara");
+    let apagado = tramo(
+        &h,
+        "UnifiedEventLoopsafelyterminated",
+        "lectoreslanzadospara",
+    );
     let (antes_de_salir, salida) = apagado
         .split_once("std::process::exit(")
         .expect("el apagado termina el proceso");
