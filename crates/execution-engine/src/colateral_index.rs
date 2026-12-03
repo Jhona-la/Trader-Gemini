@@ -255,7 +255,7 @@ fn u64_campo(v: Option<&serde_json::Value>) -> Option<u64> {
     }
 }
 
-fn texto_campo<'a>(v: Option<&'a serde_json::Value>) -> Option<&'a str> {
+fn texto_campo(v: Option<&serde_json::Value>) -> Option<&str> {
     v?.as_str()
 }
 
@@ -266,6 +266,9 @@ fn activo_de_simbolo(simbolo: &str) -> String {
     simbolo.strip_suffix("USD").unwrap_or(simbolo).to_string()
 }
 
+// Los 7 campos de la fila de assetIndex + su origen, en el orden del
+// exchange; agruparlos en otra estructura solo duplicaria PrecioColateral.
+#[allow(clippy::too_many_arguments)]
 fn fila_desde_campos(
     simbolo: String,
     marca_exchange_ms: u64,
@@ -424,11 +427,11 @@ mod tests {
     fn cartera1_valor_usdt_posicion_y_deuda_contra_formula() {
         let c = catalogo_con_usdt();
         // Positiva: equity * bid_rate_BTC / index_USDTUSD, escrita a mano.
-        let esperado_pos = 2.0 * 57_000.0 / 0.99888;
+        let esperado_pos: f64 = 2.0 * 57_000.0 / 0.99888;
         let v = c.valor_usdt("BTC", 2.0).unwrap();
         assert_eq!(v.to_bits(), esperado_pos.to_bits());
         // Negativa: equity * ask_rate_BTC / index_USDTUSD (deuda más negativa).
-        let esperado_neg = -1.5 * 63_000.0 / 0.99888;
+        let esperado_neg: f64 = -1.5 * 63_000.0 / 0.99888;
         let v = c.valor_usdt("BTC", -1.5).unwrap();
         assert_eq!(v.to_bits(), esperado_neg.to_bits());
     }
@@ -448,9 +451,9 @@ mod tests {
         // bid_buffer >= 1 (y negativo).
         let mut bad = fila_ok("ETHUSD", 2_000, 3_000.0, 2_900.0, 3_100.0);
         bad.bid_buffer = 1.0;
-        assert!(!c.insertar(bad));
+        assert!(!c.insertar(bad.clone()));
         bad.bid_buffer = -0.1;
-        assert!(!c.insertar(bad));
+        assert!(!c.insertar(bad.clone()));
         // ask_buffer negativo.
         bad.bid_buffer = 0.0;
         bad.ask_buffer = -0.1;

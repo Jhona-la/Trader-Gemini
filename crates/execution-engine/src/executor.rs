@@ -7116,6 +7116,8 @@ pub(crate) mod tests_n20 {
             "aplanar_cuenta",
             "fetch_income_page",
             "fetch_position_risk",
+            // CARTERA-1: GET /fapi/v1/assetIndex (catalogo de colateral).
+            "obtener_asset_index",
             "fetch_open_algo_orders_inner",
             "fetch_open_orders_inner",
             "fetch_open_positions",
@@ -8231,7 +8233,7 @@ mod tests_n23 {
         assert!(!c.contains("check_backoff("), "readmitir ya mira el freno");
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
         let llamadas = produccion.matches("self.get_payload_account(").count();
-        assert_eq!(llamadas, 10);
+        assert_eq!(llamadas, 11);
         assert_eq!(produccion.matches("self.get_payload_account(buf.as_str(), &cupo)").count(), llamadas);
     }
 

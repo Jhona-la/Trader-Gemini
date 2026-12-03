@@ -644,15 +644,34 @@ fn demo_tel_immune_trigger() {
     ]);
 }
 
-/// Las once lineas mas el testigo ORDER_RESULT (T2), y ninguna otra.
+/// Las once lineas mas el testigo ORDER_RESULT (T2) y CARTERA_UPDATE (CARTERA-3b, F1 sombra), y ninguna otra.
 #[test]
 fn demo_tel_son_once_lineas() {
-    let n: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD].iter().map(|s| texto(s).matches("\"DEMO_TEL event=").count()).sum();
-    assert_eq!(n, 12);
-    let eventos = ["ORDER_SEND", "FILL", "TRADE_FEE", "FUNDING", "UNREALIZED_PNL", "CAPITAL_UPDATE", "DECISION_MID",
-        "TRADE_CLOSE", "AUDIT_SUMMARY", "SYMBOL_SPEC", "IMMUNE_TRIGGER", "ORDER_RESULT"];
+    let n: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD]
+        .iter()
+        .map(|s| texto(s).matches("\"DEMO_TEL event=").count())
+        .sum();
+    assert_eq!(n, 13);
+    let eventos = [
+        "ORDER_SEND",
+        "FILL",
+        "TRADE_FEE",
+        "FUNDING",
+        "UNREALIZED_PNL",
+        "CAPITAL_UPDATE",
+        "DECISION_MID",
+        "TRADE_CLOSE",
+        "AUDIT_SUMMARY",
+        "SYMBOL_SPEC",
+        "IMMUNE_TRIGGER",
+        "ORDER_RESULT",
+        "CARTERA_UPDATE",
+    ];
     for ev in eventos {
-        let k: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD].iter().map(|s| texto(s).matches(&format!("\"DEMO_TEL event={ev} ")).count()).sum();
+        let k: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD]
+            .iter()
+            .map(|s| texto(s).matches(&format!("\"DEMO_TEL event={ev} ")).count())
+            .sum();
         assert_eq!(k, 1, "{ev}");
     }
 }

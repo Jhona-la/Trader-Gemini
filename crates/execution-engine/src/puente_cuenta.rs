@@ -251,8 +251,11 @@ pub struct LecturaCartera {
 /// ([`parse_account_cartera`](crate::execution_evidence::parse_account_cartera))
 /// a [`LecturaCartera`]. `marginBalance`/`availableBalance` de la fila no
 /// entran en la sombra (el equity por activo es walletBalance + upnl).
-impl From<&crate::execution_evidence::CuentaCartera> for LecturaCartera {
-    fn from(c: &crate::execution_evidence::CuentaCartera) -> Self {
+// Rutas con `::execution_engine::` (alias `extern crate self` de lib.rs):
+// los contratos capital_* montan este archivo suelto con #[path] y alli
+// `crate::` es la prueba, no esta biblioteca.
+impl From<&::execution_engine::execution_evidence::CuentaCartera> for LecturaCartera {
+    fn from(c: &::execution_engine::execution_evidence::CuentaCartera) -> Self {
         LecturaCartera {
             activos: c
                 .activos
@@ -275,7 +278,9 @@ impl From<&crate::execution_evidence::CuentaCartera> for LecturaCartera {
                     .map(|p| FilaPosicionCartera {
                         clave: (
                             p.simbolo.clone(),
-                            p.position_side.clone().unwrap_or_else(|| "BOTH".to_string()),
+                            p.position_side
+                                .clone()
+                                .unwrap_or_else(|| "BOTH".to_string()),
                         ),
                         margin_asset: p.margin_asset.clone(),
                         cantidad: p.position_amt,
@@ -581,6 +586,10 @@ struct FlujoExternoCartera {
     activo: String,
     /// Importe en unidades NATIVAS del activo (signo: + entra, - sale).
     importe: f64,
+    /// Marca del exchange del flujo: F1 la guarda y no la lee (ordenar los
+    /// flujos dentro del paso es de F2); sin esto el aviso dead_code rompe
+    /// la puerta de los trenes.
+    #[allow(dead_code)]
     marca_ms: Option<u64>,
 }
 
@@ -2057,7 +2066,7 @@ impl PuenteCuenta {
     /// sola. No toca el plano operativo.
     pub fn observacion_cartera(
         &self,
-        catalogo: &crate::colateral_index::CatalogoColateral,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
     ) -> Option<ObservacionCartera> {
         let mut e = self.estado();
         if e.saldos_activo.is_empty() {
@@ -2399,7 +2408,7 @@ pub fn margen_en_activo(simbolo: &str, ma: Option<&str>, activo: &str) -> bool {
 #[cfg(test)]
 mod cartera2a_tests {
     use super::*;
-    use crate::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+    use ::execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
     use std::time::{Duration, Instant};
 
     fn catalogo_vacio() -> CatalogoColateral {
@@ -2543,34 +2552,12 @@ mod cartera2a_tests {
         let obs2 = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
         assert!(obs2.activos.iter().all(|a| a.activo != "BTC"));
     }
-
-    /// Cuenta 100 % USDT: EQUITY_CARTERA == equity USDT de hoy (to_bits).
-    #[test]
-    fn cartera_identidad_usdt_to_bits() {
-        let p = PuenteCuenta::new();
-        // Plano operativo: saldo 1000, sin posiciones.
-        let ticket = p.ticket();
-        let lectura_ops = crate::execution_evidence::parse_account_lectura(
-            r#"{"assets":[{"asset":"USDT","walletBalance":"1000","updateTime":1700000000000}],"positions":[],"totalWalletBalance":"1000","multiAssetsMargin":false}"#,
-        )
-        .expect("lectura ops");
-        let equity_ops = p
-            .observar_rest(ticket, &lectura_ops.1)
-            .expect("rest ops")
-            .equity;
-
-        p.observar_cartera_rest(&lectura(1_000.0, None));
-        let obs = p.observacion_cartera(&catalogo_vacio()).expect("obs");
-        let eq_cartera = equity_de(&obs);
-        assert!(obs.completa);
-        assert_eq!(eq_cartera.to_bits(), equity_ops.to_bits());
-    }
 }
 
 #[cfg(test)]
 mod cartera2b_tests {
     use super::*;
-    use crate::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+    use ::execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
     use std::time::{Duration, Instant};
 
     fn catalogo_vacio() -> CatalogoColateral {
@@ -2721,7 +2708,6 @@ mod cartera2b_tests {
         let cur = [(0.55, 0.0, 48_000.0), (1_100.0, 0.0, 1.0)];
         suma_terminos += suma_terminos_paso(&prev, &cur, &[]);
         pasos += 1;
-        prev = cur;
 
         let o = obs(&p, &cat);
         assert!(o.completa);
@@ -2825,7 +2811,7 @@ mod cartera2b_tests {
 #[cfg(test)]
 mod cartera2c_tests {
     use super::*;
-    use crate::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+    use ::execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
     use std::time::{Duration, Instant};
 
     fn catalogo_vacio() -> CatalogoColateral {

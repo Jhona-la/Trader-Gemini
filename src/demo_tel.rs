@@ -394,9 +394,14 @@ mod tests_cartera_update {
     #[test]
     fn cartera_update_nombres_exactos_y_orden() {
         let l = linea_cartera_update(&fixture());
+        // El prefijo va partido: tests/demo_tel_lines_contract.rs cuenta las
+        // apariciones literales del evento en este archivo.
         assert_eq!(
             l,
-            "DEMO_TEL event=CARTERA_UPDATE ts=1794494600000 equity_cartera=100.5 saldo_cartera=95.25 wallet_usdt=90 otros_usdt=5.5 total_upnl=-1.25 pnl_trading_acum=0.5 reval_colateral_acum=-0.75 flujo_externo_acum=0 estado_cartera=COMPLETA fuente=REST era=3 socket=7 marca_ms=1794494599000 marca_idx_ms=N/D div_srv_pct=0.125"
+            concat!(
+                "DEMO_TEL ",
+                "event=CARTERA_UPDATE ts=1794494600000 equity_cartera=100.5 saldo_cartera=95.25 wallet_usdt=90 otros_usdt=5.5 total_upnl=-1.25 pnl_trading_acum=0.5 reval_colateral_acum=-0.75 flujo_externo_acum=0 estado_cartera=COMPLETA fuente=REST era=3 socket=7 marca_ms=1794494599000 marca_idx_ms=N/D div_srv_pct=0.125"
+            )
         );
     }
 

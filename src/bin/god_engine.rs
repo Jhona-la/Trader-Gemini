@@ -2633,6 +2633,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     risk_engine::drawdown::fijar_espacio_pico(&espacio_pico);
     telemetry_server::telemetry_log!("🛡️ [IMMUNE] espacio del pico: {}", espacio_pico);
+    // CARTERA-3a (F1 sombra): la cartera de la lectura REST de arranque sale
+    // del bucle del capital por su propia variable; la tupla del capital queda
+    // como antes (contrato capital_v4f_qra_aceptacion, p1a).
+    let cuenta_cartera_arranque;
 
     // CAPITAL-UNICO V2 (decisión 1 del coordinador; P1.1 y P1.4 de Codex QRA):
     // un solo puente de la cuenta por proceso, compartido con el user-data
@@ -2665,7 +2669,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flujos_externos = Arc::new(std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default()));
     let buzon_espacio_pico: Arc<std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let (initial_capital, initial_equity, cuenta_cartera_arranque) = loop {
+    let (initial_capital, initial_equity) = loop {
         // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
         let token_arranque = oms_session.snapshot_token();
         let ticket = puente_cuenta.ticket();
@@ -2707,7 +2711,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(aviso) = &aviso {
                     telemetry_server::telemetry_log!("⚠️ [CAPITAL] {}", aviso);
                 }
-                break (bal, obs.equity, cartera_cuenta);
+                cuenta_cartera_arranque = cartera_cuenta;
+                break (bal, obs.equity);
             }
             Err(e) => {
                 telemetry_server::telemetry_log!("⚠️ [CRITICAL] Failed to fetch balance from API (Testnet/Mainnet): {}. Retrying in 5s to enforce 100% Reality Parity...", e);
@@ -10941,7 +10946,6 @@ mod tests {
     /// ausentes). Mismo patrón que `cableado_v7`: fuente propia con CRLF
     /// normalizado y código de producción antes de `#[cfg(test)]`.
     mod cableado_cartera {
-        use super::*;
         use crate::{linea_cartera_60s, lineas_cartera_arranque};
 
         const FUENTE_HOST: &str = include_str!("god_engine.rs");
@@ -11014,12 +11018,16 @@ mod tests {
             // GET de cuenta para la sombra.
             let arranque = tramo(
                 "let lectura_cartera = token_arranque",
-                "break (bal, obs.equity, cartera_cuenta);",
+                "break (bal, obs.equity);",
             );
             assert_eq!(
                 arranque.matches("fetch_account_cartera_completa").count(),
                 1,
                 "una sola llamada por intento de arranque"
+            );
+            assert!(
+                !arranque.contains("fetch_account_lectura"),
+                "el arranque debe usar el mismo GET de cuenta para cartera y saldo"
             );
             assert!(
                 !arranque.contains("fapi/v2/account?"),
@@ -11034,14 +11042,28 @@ mod tests {
             assert!(lazo.contains("cartera_necesita_resincronizar()"));
             assert!(lazo.contains("resincronizar_cartera_una_vez"));
             assert!(lazo.contains("cartera_rs") || lazo.contains("catalogo_rs"));
-            // La resinc USDT sigue existiendo y no espera a la de cartera.
+            // La resinc USDT sigue existiendo en el mismo lazo, DESPUES de la
+            // pasada de cartera, y usa el mismo puente (no espera a la cartera).
+            let inicio = p
+                .find("RESINCRONIZADOR del puente")
+                .expect("ancla del lazo");
+            let lazo_entero = &p[inicio..];
+            let cartera = lazo_entero
+                .find("resincronizar_cartera_una_vez(")
+                .expect("resinc de cartera en el lazo");
+            let usdt = lazo_entero
+                .find("resincronizar_una_vez(")
+                .expect("resinc USDT en el lazo");
+            assert!(cartera < usdt, "la resinc USDT va despues de la de cartera");
             let despues = tramo("resincronizar_una_vez(", "match &r {");
-            assert!(despues.contains("resincronizar_una_vez"));
+            assert!(
+                despues.contains("&puente_rs"),
+                "la resinc USDT usa el mismo puente"
+            );
         }
 
         #[test]
         fn cartera3a_flujos_externos_con_tranid_real() {
-            let p = produccion();
             let bloque = tramo(
                 "CARTERA-3a (F1 sombra): el mismo income alimenta la",
                 "// GLM-214 (H2)",

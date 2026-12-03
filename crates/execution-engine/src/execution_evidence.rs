@@ -727,3 +727,46 @@ pub fn terminal_maker_executed_quantity(
     }
     Ok(ack.executed_qty)
 }
+
+#[cfg(test)]
+mod cartera_identidad_tests {
+    // Movida desde puente_cuenta.rs (cartera2a_tests): usa el parser de este
+    // modulo y los contratos capital_* montan puente_cuenta.rs suelto con
+    // #[path], donde este modulo no existe.
+    use crate::colateral_index::CatalogoColateral;
+    use crate::puente_cuenta::{FilaSaldoActivo, LecturaCartera, PuenteCuenta};
+    use std::time::Duration;
+
+    /// Cuenta 100 % USDT: EQUITY_CARTERA == equity USDT de hoy (to_bits).
+    #[test]
+    fn cartera_identidad_usdt_to_bits() {
+        let p = PuenteCuenta::new();
+        // Plano operativo: saldo 1000, sin posiciones.
+        let ticket = p.ticket();
+        let lectura_ops = super::parse_account_lectura(
+            r#"{"assets":[{"asset":"USDT","walletBalance":"1000","updateTime":1700000000000}],"positions":[],"totalWalletBalance":"1000","multiAssetsMargin":false}"#,
+        )
+        .expect("lectura ops");
+        let equity_ops = p
+            .observar_rest(ticket, &lectura_ops.1)
+            .expect("rest ops")
+            .equity;
+
+        p.observar_cartera_rest(&LecturaCartera {
+            activos: vec![(
+                "USDT".to_string(),
+                FilaSaldoActivo {
+                    wallet_balance: Some(1_000.0),
+                    ..FilaSaldoActivo::default()
+                },
+            )],
+            posiciones: Some(Vec::new()),
+        });
+        let catalogo =
+            CatalogoColateral::con_ventanas(Duration::from_secs(60), Duration::from_secs(60));
+        let obs = p.observacion_cartera(&catalogo).expect("obs");
+        let eq_cartera = obs.equity.expect("observacion_cartera sin equity");
+        assert!(obs.completa);
+        assert_eq!(eq_cartera.to_bits(), equity_ops.to_bits());
+    }
+}

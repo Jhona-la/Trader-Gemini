@@ -286,9 +286,12 @@ mod tests {
         for s in [STREAM_ASSET_INDEX, "btcusdt@assetIndex"] {
             assert_eq!(categoria(s), Some(Categoria::Mercado), "{s}");
         }
-        let streams = universo(&["BTCUSDT"]);
-        let mut con_indice = streams.clone();
-        con_indice.push(STREAM_ASSET_INDEX.to_string());
+        // Streams reales del host (no simbolos sueltos): desde CARTERA-3a ya
+        // traen el indice; si no lo traen, se anade una sola vez.
+        let mut con_indice = streams_del_host(&universo(&["BTCUSDT"])).unwrap();
+        if !con_indice.iter().any(|s| s == STREAM_ASSET_INDEX) {
+            con_indice.push(STREAM_ASSET_INDEX.to_string());
+        }
         let u = urls_para("fstream.binance.com", &con_indice).unwrap();
         assert!(u.mercado.contains(STREAM_ASSET_INDEX), "{}", u.mercado);
         assert!(!u.publica.contains("assetIndex"), "{}", u.publica);

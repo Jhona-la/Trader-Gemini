@@ -1,3 +1,9 @@
+// Alias de la propia biblioteca: puente_cuenta.rs nombra colateral_index y
+// execution_evidence con `::execution_engine::...` para compilar tambien
+// cuando los contratos capital_* lo montan suelto con #[path] (alli
+// `crate::` es la prueba, no esta biblioteca).
+extern crate self as execution_engine;
+
 pub mod adversarial_gate;
 pub mod aplanado_inmune;
 pub mod binance_api;
