@@ -337,7 +337,7 @@ fn corr_b2_3_cableado_del_inmune_sin_espera_diaria() {
         .find("let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);")
         .expect("freno");
     let decision = p[freno..]
-        .find("if operator_lock || insolvent || dd_breach || lat_breach {")
+        .find("if insolvent || dd_breach || lat_breach {")
         .map(|i| freno + i)
         .expect("decision");
     let tramo = &p[freno..decision];
@@ -845,8 +845,8 @@ impl AlmacenDiario for AlmacenFallos {
     }
 }
 
-/// Dia abierto, escrito y acreditado sobre `almacen`, con el persistidor REAL lanzado.
-fn dia_con_persistidor(
+/// Dia abierto, escrito y acreditado sobre `almacen`.
+fn dia_abierto(
     cuenta: u64,
     dir: &std::path::Path,
     corte: u64,
@@ -868,9 +868,19 @@ fn dia_con_persistidor(
         matches!(t, Transicion::DiaAbierto(_)) && p.is_ok() && g.acreditado(),
         "{t:?}"
     );
-    assert!(g.iniciar_persistidor(Box::new(|_| {})), "persistidor");
     let e = g.estado().expect("dia");
     (g, ruta, e.e0 - e.b_d)
+}
+
+fn dia_con_persistidor(
+    cuenta: u64,
+    dir: &std::path::Path,
+    corte: u64,
+    almacen: Arc<dyn AlmacenDiario>,
+) -> (Arc<GuardaDiariaHost>, std::path::PathBuf, f64) {
+    let (guarda, ruta, umbral) = dia_abierto(cuenta, dir, corte, almacen);
+    assert!(guarda.iniciar_persistidor(Box::new(|_| {})), "persistidor");
+    (guarda, ruta, umbral)
 }
 
 /// El arranque siguiente del mismo dia (disco real, objeto nuevo): escribe primero lo recuperado
@@ -1408,6 +1418,113 @@ fn corr_b4_7_recibo_completo_de_otra_generacion_no_habilita() {
     }
 }
 
+#[test]
+fn kill2_lock_cierre_real_sella_guarda_y_reporta_fallos() {
+    use quantum_engine::host_oms::{PicoDelInmune, ReciboApagado};
+
+    let _s = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = carpeta("kill2_recibo");
+    let cuenta = 122;
+    let corte = 20_942 * MS_POR_DIA_UTC;
+    let (guarda, ruta, _) = dia_con_persistidor(cuenta, &dir, corte, AlmacenFallos::nuevo());
+    let mut pico = PicoDelInmune {
+        pico_ilegible: false,
+        marca_pendiente: true,
+        ruta_pico: dir.join("pico.txt"),
+        ruta_marca: dir.join("pico.definicion"),
+        pico_guardado: 0.0,
+    };
+    // El pico se guarda, la marca falla. El mismo valor debe poder reintentarse.
+    std::fs::create_dir(&pico.ruta_marca).expect("bloquear el reemplazo de marca");
+    let mut fallido = ReciboApagado::default();
+    let _ = fallido.registrar("pico", pico.confirmar_pico(100.0));
+    for paso in ["estado aprendido", "diario", "aplanado verificado"] {
+        fallido.confirmar(paso, false);
+    }
+    assert!(!fallido.completo());
+    assert_ne!(fallido.codigo(), 0);
+    assert!(!guarda.cierre_confirmado());
+    std::fs::remove_dir(&pico.ruta_marca).expect("desbloquear marca propia");
+
+    let mut recibo = ReciboApagado::default();
+    let _ = recibo.registrar("pico", pico.confirmar_pico(100.0));
+    let _ = recibo.registrar("guarda", guarda.cerrar_limpio(LARGO));
+    assert!(recibo.completo(), "{:?}", recibo.errores());
+    assert!(guarda.cierre_confirmado());
+    assert_eq!(recibo.codigo(), 0);
+    assert!(reinicio(cuenta, &ruta).is_ok());
+}
+
+#[test]
+fn kill2r3_recibo_sella_guarda_con_estado_bloqueado_y_sin_primer_pico() {
+    use god_engine_core::estado_aprendido::{cargar, Arranque};
+    use god_engine_core::GodEngineCore;
+    use quantum_engine::host_oms::{PicoDelInmune, ReciboApagado};
+
+    let _s = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    for (estado, cuenta_plana, error_real) in [
+        ("bloqueado", true, false),
+        ("bloqueado_con_posicion", false, false),
+        ("error_de_escritura", true, true),
+    ] {
+        let dir = carpeta(&format!("kill2r3_{estado}"));
+        let cuenta = 122;
+        let corte = 20_942 * MS_POR_DIA_UTC;
+        let (guarda, ruta, _) = dia_abierto(cuenta, &dir, corte, AlmacenFallos::nuevo());
+        let archivo_estado = dir.join("estado_aprendido.json");
+        let contenido = b"estado deliberadamente ilegible";
+        if !error_real {
+            std::fs::write(&archivo_estado, contenido).expect("fixture de estado");
+        }
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        let mut motor = GodEngineCore::new_auxiliar(arena);
+        let arranque = motor.arrancar_con_estado(cargar(&archivo_estado));
+        assert_eq!(matches!(&arranque, Arranque::Bloqueado(_)), !error_real);
+        let mut pico = PicoDelInmune {
+            pico_ilegible: false,
+            marca_pendiente: true,
+            ruta_pico: dir.join("pico.txt"),
+            ruta_marca: dir.join("pico.definicion"),
+            pico_guardado: 0.0,
+        };
+        let mut recibo = ReciboApagado::default();
+        assert_eq!(
+            recibo.registrar("pico", pico.confirmar_pico_al_apagar(0.0)),
+            Some(false)
+        );
+        assert!(!pico.ruta_pico.exists() && !pico.ruta_marca.exists());
+        recibo.confirmar("aplanado verificado", cuenta_plana);
+        recibo.finalizar_parte_local(
+            cuenta_plana,
+            Some(guarda.as_ref()),
+            LARGO,
+            arranque
+                .permite_guardar()
+                .then_some(|| std::fs::write(&dir, contenido)),
+        );
+
+        assert_eq!(recibo.codigo() == 0, cuenta_plana && !error_real);
+        assert_eq!(guarda.cierre_confirmado(), cuenta_plana);
+        if !error_real {
+            assert_eq!(
+                std::fs::read(&archivo_estado).expect("archivo original"),
+                contenido
+            );
+        }
+        if cuenta_plana {
+            assert!(reinicio(cuenta, &ruta).is_ok());
+        } else {
+            retenido(reinicio(cuenta, &ruta), "exposicion residual");
+        }
+        if error_real {
+            assert!(recibo
+                .errores()
+                .iter()
+                .any(|e| e.starts_with("guardar estado aprendido:")));
+        }
+    }
+}
+
 /// Migracion y consumo: recibo legado sin marca, marca truncada, registro ausente, registro sin
 /// confirmar, lectura dudosa del registro: retienen. La aceptacion es de un solo uso.
 #[test]
@@ -1564,8 +1681,8 @@ fn corr_b4_10_cableado_del_host() {
     );
     // AB8 (H1): la rama `latched` pasa por `vuelta_del_inmune_disparado` (retiro y reintento) antes
     // de su `continue`, sin otro `continue` entre la condicion y la llamada.
-    // KILL1+LOCK1 r3: entre el `.await` de la vuelta y el `continue` de la rama corre la atencion
-    // del candado del operador y del rearme por latencia; ese tramo no salta ni corta la rama.
+    // El rearme por latencia corre entre la vuelta y el continue de la rama.
+    // El vigilante del candado trabaja fuera de esa vuelta.
     let latched = p
         .find("                    if latched {\n")
         .expect("rama latched");
@@ -1579,10 +1696,26 @@ fn corr_b4_10_cableado_del_host() {
         .map(|i| fin_vuelta + i)
         .expect("continue tras la vuelta");
     let tramo = &p[fin_vuelta..sigue];
-    assert!(
-        tramo.contains("if hay_candado_operador() {"),
-        "el candado del operador se atiende tras la vuelta"
-    );
+    let vigilante = p
+        .split_once("while !shutdown_lock.load(Ordering::SeqCst) {")
+        .expect("vigilante del operador")
+        .1
+        .split_once("let productor_diario_imm")
+        .expect("el vigilante precede al lazo del inmune")
+        .0;
+    let candado = vigilante
+        .find("if hay_candado_operador() {")
+        .expect("candado");
+    let latch = vigilante
+        .find("aplanado_inmune::marcar_lock_fijo(")
+        .expect("latch fijo");
+    let solicita = vigilante
+        .find("shutdown_lock.store(true, Ordering::SeqCst);")
+        .expect("solicita cierre");
+    let despierta = vigilante
+        .find("wake_imm.try_send(")
+        .expect("despierta el host");
+    assert!(candado < latch && latch < solicita && solicita < despierta);
     assert!(
         !tramo.contains("continue;") && !tramo.contains("break") && !tramo.contains("return"),
         "nada corta la rama entre la vuelta y su continue"
@@ -1629,19 +1762,23 @@ fn corr_b4_10_cableado_del_host() {
         cuerpo.contains("if !self.acreditado() && self.avisar_cambio()"),
         "sin persistencia acreditada avisa y sigue, sin E/S en el hilo del llamante"
     );
-    // Apagado (r1 NO porta la reestructuracion): el binario de r1 no llama `apagado_del_host` ni
-    // `cerrar_limpio`; la maquinaria de cierre limpio existe en el host y la ejercitan las pruebas
-    // AB8 de abajo con la guarda y el almacen reales.
-    assert_eq!(
-        p.matches("apagado_del_host(").count(),
-        0,
-        "r1 no reestructura el apagado del binario"
-    );
-    assert_eq!(
-        p.matches("cerrar_limpio(").count(),
-        0,
-        "r1 no cablea el cierre limpio en el binario"
-    );
+    // KILL2: el binario acredita el cierre diario antes de publicar el recibo.
+    let cierre_local = p
+        .find("recibo.finalizar_parte_local(")
+        .expect("cierre local");
+    let publica = p
+        .find("linea_recibo_apagado(&recibo, conteos, epoch_ms_host())")
+        .expect("recibo");
+    assert!(cierre_local < publica);
+    let oms = include_str!("../src/host_oms.rs");
+    let sella = oms
+        .split_once("pub fn finalizar_parte_local(")
+        .expect("cierre local")
+        .1;
+    let sella = sella.split_once("pub fn ").expect("fin del cierre local").0;
+    assert!(sella.contains("guarda.filter(|_| cuenta_plana)"));
+    assert!(sella.contains("guarda.cerrar_limpio(plazo)"));
+    assert!(p.contains("std::process::exit(recibo.codigo());"));
     assert!(!p.contains("invalidar_cierre"), "sin invalidacion final");
 }
 

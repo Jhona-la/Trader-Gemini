@@ -325,6 +325,61 @@ mod cartera2b_tests {
         assert_eq!(e_usdt_despues.map(|e| e.to_bits()), Some(e_usdt.to_bits()));
     }
 
+    #[tokio::test]
+    async fn kill2_cartera_sombra_lenta_no_demora_resinc_usdt() {
+        let puente = PuenteCuenta::new();
+        let era = puente.era();
+        let sesion = puente.ticket().sesion();
+        assert!(puente.perdida_socket(era).is_ok());
+        assert!(puente.abrir_socket(era).is_ok());
+        let cuerpo = cuenta_json("900", "0.5");
+        let cartera = parse_account_cartera(&cuerpo).expect("fixture cartera");
+        let operativa = crate::execution_evidence::parse_account_lectura(
+            r#"{"assets":[{"asset":"USDT","walletBalance":"900","updateTime":1700000000100}],"positions":[],"totalWalletBalance":"900","multiAssetsMargin":false}"#,
+        ).expect("fixture USDT").1;
+        let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
+        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+        let mut catalogo = CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            Pausa::MAXIMA,
+        );
+        let sombra = resincronizar_cartera_una_vez(
+            &puente,
+            sesion,
+            std::future::ready(Ok(cartera)),
+            Some(async {
+                let _ = inicio_tx.send(());
+                let _ = fin_rx.await;
+                Err("indice sin respuesta".to_string())
+            }),
+            &mut catalogo,
+            Pausa::PRIMER_FALLO,
+        );
+        let operativo = async {
+            assert!(inicio_rx.await.is_ok());
+            let obs = resincronizar_una_vez(
+                &puente,
+                sesion,
+                std::future::ready(Ok(operativa)),
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .expect("USDT aceptado mientras el indice sigue pendiente");
+            assert_eq!(obs.saldo, 900.0);
+            assert!(!puente.necesita_resincronizar());
+            assert!(puente.cartera_necesita_resincronizar());
+            let _ = fin_tx.send(());
+        };
+        let (resultado, ()) = tokio::join!(sombra, operativo);
+        assert!(resultado.is_err());
+        let mut pausa_sombra = Pausa::nueva();
+        let pausa_usdt = Pausa::nueva();
+        pausa_sombra.fallo();
+        assert_eq!(pausa_sombra.actual(), Pausa::PRIMER_FALLO);
+        assert_eq!(pausa_usdt.actual(), Pausa::REPOSO);
+    }
+
     /// Con precios frescos ya en el catálogo (WS !assetIndex@arr), la
     /// lectura acoplada NO pide el assetIndex REST (futura None).
     #[tokio::test]

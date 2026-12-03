@@ -22,10 +22,8 @@
 //! caída) la espera se dobla desde un ciclo hasta la cadencia nominal del
 //! vigilante: cada intento lee el modo y las posiciones y vuelve a enviar los
 //! cierres, y un rechazo que se repite no debe comerse la cuota de las
-//! salidas. La espera cuenta desde el FINAL del intento, y los reintentos
-//! usan `OrderExecutor::flatten_open_positions`, sin el barrido de órdenes
-//! huérfanas que el primer intento ya hizo: un intento largo no encadena el
-//! siguiente ni deja al vigilante sin auditar.
+//! salidas. La espera cuenta desde el final del intento. Cada reintento
+//! comprueba posiciones y ordenes observadas para resolver cualquier purga pendiente.
 //!
 //! Un cierre con llenado parcial tampoco cierra la posición: el aplanado lo
 //! lleva a X-026 en vez de darlo por cerrado y purgar sus brackets.

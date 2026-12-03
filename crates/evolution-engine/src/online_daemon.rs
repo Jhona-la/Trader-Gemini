@@ -4,6 +4,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use crate::return_evidence::{EvidenceEwma, ReturnEvidence, latch_degradation, summarize_returns};
 
+const MIN_DELTAS_PERDIDA_INICIAL: usize = 5;
+const MIN_DELTAS_STUDENT: usize = 20;
+
+fn aviso_perdida_constante_postpromocion(evidencia: ReturnEvidence) -> Option<String> {
+    (evidencia.n >= MIN_DELTAS_PERDIDA_INICIAL && evidencia.is_constant_loss()).then(|| {
+        let fase = if evidencia.n < MIN_DELTAS_STUDENT {
+            "inicial"
+        } else {
+            "vigilado"
+        };
+        format!(
+            "[ROLLBACK EVIDENCE] Lote {fase} postpromocion de deltas iguales y negativos (n={}): activando degradacion y kill-switch.",
+            evidencia.n
+        )
+    })
+}
+
 /// Estructura atómica que reside en la memoria compartida entre el Motor de Evolución y el Motor de Ejecución
 #[derive(Clone)]
 pub struct QuantumHotSwapState {
@@ -1556,18 +1573,16 @@ impl LiveEvolutionDaemon {
         let mut t_stat_opt: Option<f64> = None;
         let mut t_stat_degraded = false;
 
-        if self.post_promo_returns.len() >= 20 {
+        if self.post_promo_returns.len() >= MIN_DELTAS_STUDENT {
             match summarize_returns(&self.post_promo_returns) {
                 Ok(evidence) => {
                     if let Some(t) = evidence.studentized() {
                         t_stat_opt = Some(t);
                         t_stat_degraded = t <= -2.0;
-                    } else if evidence.is_constant_loss() {
+                    } else if let Some(aviso) = aviso_perdida_constante_postpromocion(evidence) {
                         self.arena.latch_degradacion.store(true, Ordering::SeqCst);
                         let _ = latch_degradation(&self.arena.kill_switch_active, true);
-                        eprintln!(
-                            "[ROLLBACK EVIDENCE] Pérdidas constantes detectadas tras 20 operaciones: activando degradación y kill-switch."
-                        );
+                        eprintln!("{aviso}");
                         t_stat_degraded = true;
                     }
                 }
@@ -1577,18 +1592,15 @@ impl LiveEvolutionDaemon {
                     );
                 }
             }
-        } else if self.post_promo_returns.len() >= 5 {
-            // Protección temprana contra pérdidas constantes severas (>= 5 pérdidas consecutivas)
-            if let Ok(evidence) = summarize_returns(&self.post_promo_returns)
-                && evidence.is_constant_loss()
-            {
-                self.arena.latch_degradacion.store(true, Ordering::SeqCst);
-                let _ = latch_degradation(&self.arena.kill_switch_active, true);
-                eprintln!(
-                    "[ROLLBACK EVIDENCE] Racha inicial de pérdidas constantes detectada: activando degradación temprana."
-                );
-                t_stat_degraded = true;
-            }
+        } else if self.post_promo_returns.len() >= MIN_DELTAS_PERDIDA_INICIAL
+            && let Ok(evidence) = summarize_returns(&self.post_promo_returns)
+            && let Some(aviso) = aviso_perdida_constante_postpromocion(evidence)
+        {
+            // Los deltas de PnL pueden agregar cierres y coexistir en el mismo sondeo.
+            self.arena.latch_degradacion.store(true, Ordering::SeqCst);
+            let _ = latch_degradation(&self.arena.kill_switch_active, true);
+            eprintln!("{aviso}");
+            t_stat_degraded = true;
         }
 
         if t_stat_degraded || ville_degraded {
@@ -2178,6 +2190,25 @@ mod evidence_regressions {
         let base = summarize_returns(&returns).unwrap().studentized().unwrap();
         let scaled = summarize_returns(&tiny).unwrap().studentized().unwrap();
         assert!((base - scaled).abs() < 1e-12, "base={base}, scaled={scaled}");
+    }
+
+    #[test]
+    fn kill2_degradacion_etiqueta_deltas_de_un_sondeo_sin_contar_trades() {
+        // Deltas que podria aportar un solo sondeo sobre varias monedas.
+        let lote = [-0.1; MIN_DELTAS_PERDIDA_INICIAL];
+        let evidencia = summarize_returns(&lote).expect("fixture");
+        let mensaje = aviso_perdida_constante_postpromocion(evidencia).expect("aviso");
+        assert!(mensaje.contains("deltas iguales y negativos"));
+        assert!(mensaje.contains(&format!("n={}", lote.len())));
+        assert!(!mensaje.contains("operaciones"));
+        for distinto in [
+            vec![-0.1; MIN_DELTAS_PERDIDA_INICIAL - 1],
+            vec![0.0; MIN_DELTAS_PERDIDA_INICIAL],
+            vec![-0.1, -0.1, -0.1, -0.1, -0.2],
+        ] {
+            let evidencia = summarize_returns(&distinto).expect("fixture");
+            assert!(aviso_perdida_constante_postpromocion(evidencia).is_none());
+        }
     }
 
     #[test]

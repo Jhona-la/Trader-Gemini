@@ -119,6 +119,29 @@ pub struct CatalogoColateral {
 }
 
 impl CatalogoColateral {
+    /// Despacha un frame identificado sin esperar el mutex y conserva la hora del lector.
+    pub fn aplicar_frame_ws(
+        catalogo: &std::sync::Mutex<Self>,
+        bytes: &[u8],
+        recibido_mono: Instant,
+    ) -> bool {
+        let Ok(mensaje) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        let Ok(filas) = parsear_asset_index_ws(mensaje) else {
+            return false;
+        };
+        let Ok(mut catalogo) = catalogo.try_lock() else {
+            return false;
+        };
+        let mut aplicado = false;
+        for mut fila in filas {
+            fila.recibido_mono = recibido_mono;
+            aplicado |= catalogo.insertar(fila);
+        }
+        aplicado
+    }
+
     /// Ventana de frescura de una fila vinda del stream `!assetIndex@arr`:
     /// `max(C_IDX + T_ws, T_inmune)`, con `t_ws_panic_ms` el umbral de
     /// pánico del transporte WS del genoma (suelo 50 ms).
@@ -537,6 +560,48 @@ mod tests {
         assert_eq!(f2[0].index, 1663.82);
         // JSON que no es arreglo: error, no pánico.
         assert!(parsear_asset_index_rest("{}").is_err());
+    }
+
+    #[test]
+    fn kill2_cartera_frame_encolado_caduca_desde_recepcion_y_try_lock_descarta() {
+        let ventana = CatalogoColateral::ventana_frescura_ws(0.0);
+        let catalogo = std::sync::Mutex::new(CatalogoColateral::con_ventanas(
+            ventana,
+            CatalogoColateral::ventana_frescura_rest(),
+        ));
+        let frame = |marca| {
+            format!(
+                r#"{{"data":[{{"e":"assetIndexUpdate","E":{marca},"s":"BTCUSD","i":10,"b":0.01,"a":0.01,"B":9,"A":11}}]}}"#
+            )
+        };
+        let ahora = Instant::now();
+        let viejo = ahora.checked_sub(ventana * 2).expect("clock fixture");
+        let retenido = catalogo.lock().expect("fixture");
+        assert!(!CatalogoColateral::aplicar_frame_ws(
+            &catalogo,
+            frame(1).as_bytes(),
+            viejo
+        ));
+        assert!(retenido.obtener("BTCUSD").is_none());
+        drop(retenido);
+        assert!(CatalogoColateral::aplicar_frame_ws(
+            &catalogo,
+            frame(1).as_bytes(),
+            viejo
+        ));
+        {
+            let cat = catalogo.lock().expect("fixture");
+            let fila = cat.obtener("BTCUSD").expect("frame antiguo aplicado");
+            assert_eq!(fila.recibido_mono, viejo);
+            assert!(!cat.es_fresca(fila, ahora));
+        }
+        assert!(CatalogoColateral::aplicar_frame_ws(
+            &catalogo,
+            frame(2).as_bytes(),
+            ahora
+        ));
+        let cat = catalogo.lock().expect("fixture");
+        assert!(cat.es_fresca(cat.obtener("BTCUSD").expect("frame nuevo"), ahora));
     }
 
     #[test]

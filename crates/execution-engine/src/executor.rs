@@ -1152,19 +1152,44 @@ impl OrderExecutor {
         (cancelled, all_purged)
     }
 
-    /// FASE 13: Emergency Flatten All. Cierra todas las posiciones y además
-    /// purga las órdenes de los símbolos sin posición (`aplanar_cuenta`).
+    /// Cierra las posiciones y cancela las ordenes remotas que sigan abiertas.
     pub async fn flatten_all_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(true).await
     }
 
-    /// I-10 (N19): el mismo aplanado sin el barrido de huérfanas, para los
-    /// reintentos del sistema inmune. El barrido recorre todos los símbolos
-    /// sin posición de positionRisk (dos cancelaciones cada uno) y el primer
-    /// intento ya lo hizo; repetirlo en cada reintento alargaba el intento, y
-    /// con él el tiempo en que el vigilante no puede auditar.
+    /// Cierra posiciones y sus protecciones confirmadas, sin buscar ordenes huerfanas.
     pub async fn flatten_open_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(false).await
+    }
+
+    /// Purga los simbolos que tienen ordenes abiertas una vez confirmada la cuenta plana.
+    async fn purgar_ordenes_de_cuenta_plana(&self) -> Result<usize, String> {
+        if self.is_paper_trading {
+            return Ok(0);
+        }
+        if self
+            .fetch_position_risk()
+            .await?
+            .iter()
+            .any(|p| p.position_amt != 0.0)
+        {
+            return Err("SHUTDOWN_POSICIONES_RESIDUALES".into());
+        }
+        let regulares = self.fetch_all_open_orders().await?;
+        let condicionales = self.fetch_all_open_algo_orders().await?;
+        let simbolos = simbolos_con_ordenes(regulares, condicionales);
+        let api_secret = self.api_secret.load();
+        let mut canceladas = 0;
+        for simbolo in simbolos {
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(&simbolo, &api_secret)
+                .await;
+            if !purgada {
+                return Err(format!("SHUTDOWN_PURGA_PENDIENTE: {simbolo}"));
+            }
+            canceladas += cantidad;
+        }
+        Ok(canceladas)
     }
 
     /// F1-027 (Protocolo X-009): Cierra PRIMERO cada posición abierta para que la protección
@@ -1230,16 +1255,11 @@ impl OrderExecutor {
 
         let entries = self.fetch_position_risk().await?;
         let open_positions: Vec<_> = entries.iter().filter(|p| p.is_open()).cloned().collect();
-        let sin_posicion = if barrer_huerfanas {
-            simbolos_sin_posicion(&entries)
-        } else {
-            Vec::new()
-        };
-
         let mut closed = 0usize;
         let mut cancelled = 0usize;
         let mut unclosed_symbols = Vec::new();
         let mut unpurged_symbols = Vec::new();
+        let mut cerrados_con_ordenes = std::collections::BTreeSet::new();
 
         // 1) Cerrar PRIMERO cada posición abierta.
         for p in &open_positions {
@@ -1593,35 +1613,24 @@ impl OrderExecutor {
 
             if position_closed {
                 closed += 1;
-                // F1-027: Sólo purgar brackets de ESTE símbolo una vez que el cierre aterrizó
-                let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(&p.symbol, &api_secret).await;
-                cancelled += sym_canc;
-                if !purged {
-                    unpurged_symbols.push(p.symbol.clone());
-                    quantum_arena::protection_health::mark_dirty();
-                }
+                cerrados_con_ordenes.insert(p.symbol.as_str());
             } else {
                 // F1-027: Si el cierre falló, NO purgar protección (evitar posición desnuda)
                 unclosed_symbols.push(p.symbol.clone());
             }
         }
 
-        // Purgar brackets de símbolos sin posiciones abiertas (órdenes huérfanas)
-        // N5 (CL-179): el barrido es limpieza, no protección: cada símbolo pasa
-        // por el tramo de lectura antes de sus dos cancelaciones críticas, para
-        // que no gaste la franja reservada a cierres y protección. Lo que no
-        // entra queda sin purgar y marca la protección sucia.
-        for sym in &sin_posicion {
-            if let Err(e) = self.check_exit_rate_limits(self.get_synced_timestamp(), Tramo::Lectura) {
-                println!("⚠️ [FLATTEN] barrido de huérfanas sin cuota en {}: {}", sym, e);
-                unpurged_symbols.push(sym.clone());
-                quantum_arena::protection_health::mark_dirty();
+        // En hedge las dos piernas comparten simbolo; conservar sus brackets si alguna sigue viva.
+        for simbolo in cerrados_con_ordenes {
+            if unclosed_symbols.iter().any(|abierto| abierto == simbolo) {
                 continue;
             }
-            let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(sym, &api_secret).await;
-            cancelled += sym_canc;
-            if !purged {
-                unpurged_symbols.push(sym.clone());
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(simbolo, &api_secret)
+                .await;
+            cancelled += cantidad;
+            if !purgada {
+                unpurged_symbols.push(simbolo.to_string());
                 quantum_arena::protection_health::mark_dirty();
             }
         }
@@ -1634,14 +1643,15 @@ impl OrderExecutor {
             );
         }
 
-        if !unclosed_symbols.is_empty() {
-            Err(format!(
-                "FLATTEN_INCOMPLETE: {} posiciones no pudieron cerrarse: {:?}",
-                unclosed_symbols.len(),
-                unclosed_symbols
-            ))
-        } else {
+        if unclosed_symbols.is_empty() && unpurged_symbols.is_empty() {
+            if barrer_huerfanas {
+                cancelled += self.purgar_ordenes_de_cuenta_plana().await?;
+            }
             Ok((cancelled, closed))
+        } else {
+            Err(format!(
+                "FLATTEN_INCOMPLETE: posiciones abiertas={unclosed_symbols:?}, purga pendiente={unpurged_symbols:?}"
+            ))
         }
     }
 
@@ -5305,24 +5315,15 @@ fn tras_ack_de_cierre(ack: &OrderAck, cantidad: f64) -> TrasCierre {
     }
 }
 
-/// N5 (CL-178): símbolos de positionRisk sin ninguna fila abierta, cada uno
-/// UNA vez y en el orden en que aparecen. En hedge la respuesta trae una fila
-/// LONG y otra SHORT por símbolo: antes el barrido de huérfanas purgaba dos
-/// veces cada símbolo plano (dos DELETE y dos cancelaciones algo de más).
-fn simbolos_sin_posicion(
-    entries: &[crate::reconciliation::PositionRiskEntry],
-) -> Vec<String> {
-    let abiertos: std::collections::HashSet<&str> = entries
-        .iter()
-        .filter(|p| p.is_open())
-        .map(|p| p.symbol.as_str())
-        .collect();
-    let mut vistos = std::collections::HashSet::new();
-    entries
-        .iter()
-        .map(|p| p.symbol.as_str())
-        .filter(|s| !abiertos.contains(s) && vistos.insert(*s))
-        .map(str::to_owned)
+/// Cada simbolo con una orden observada se cancela una sola vez, incluso si tiene ambos tipos.
+fn simbolos_con_ordenes(
+    regulares: Vec<OrderAck>,
+    condicionales: Vec<crate::order_types::OpenAlgoOrder>,
+) -> std::collections::BTreeSet<String> {
+    regulares
+        .into_iter()
+        .map(|orden| orden.symbol)
+        .chain(condicionales.into_iter().map(|orden| orden.symbol))
         .collect()
 }
 
@@ -6072,30 +6073,24 @@ mod tests_n5b {
         assert!(!brazo.contains("position_closed = true"), "el error no cierra la posición");
     }
 
-    fn fila(simbolo: &str, lado: &str, cantidad: &str) -> String {
-        format!(r#"{{"symbol":"{simbolo}","positionSide":"{lado}","positionAmt":"{cantidad}"}}"#)
-    }
-
-    /// RED antes de CL-178: en hedge positionRisk trae una fila por lado y el
-    /// barrido de huérfanas purgaba dos veces cada símbolo plano.
     #[test]
-    fn n5b_barrido_sin_duplicados() {
-        let json = format!(
-            "[{},{},{},{},{},{}]",
-            fila("BTCUSDT", "LONG", "0"),
-            fila("BTCUSDT", "SHORT", "0"),
-            fila("ETHUSDT", "LONG", "0.5"),
-            fila("ETHUSDT", "SHORT", "0"),
-            fila("SOLUSDT", "BOTH", "0"),
-            fila("ADAUSDT", "BOTH", "-3"),
-        );
-        let entries: Vec<crate::reconciliation::PositionRiskEntry> =
-            serde_json::from_str(&json).unwrap_or_default();
-        assert_eq!(entries.len(), 6);
+    fn kill2r2_purga_solo_simbolos_con_ordenes_remotas_y_sin_duplicados() {
+        let regular = |symbol: &str| OrderAck {
+            symbol: symbol.to_string(),
+            ..OrderAck::default()
+        };
+        let algo = |symbol: &str| crate::order_types::OpenAlgoOrder {
+            symbol: symbol.to_string(),
+            ..serde_json::from_str("{}").expect("fixture de orden condicional")
+        };
+        let regulares = vec![regular("BTCUSDT"), regular("BTCUSDT")];
+        let condicionales = vec![algo("BTCUSDT"), algo("SOLUSDT")];
+        let objetivos = simbolos_con_ordenes(regulares, condicionales);
         assert_eq!(
-            simbolos_sin_posicion(&entries),
-            vec!["BTCUSDT".to_string(), "SOLUSDT".to_string()]
+            objetivos.into_iter().collect::<Vec<_>>(),
+            ["BTCUSDT".to_string(), "SOLUSDT".to_string()]
         );
+        assert!(simbolos_con_ordenes(Vec::new(), Vec::new()).is_empty());
     }
 
     /// El freno de CL-178 es el mismo que ya aplicaban las salidas: el
@@ -6378,14 +6373,13 @@ mod tests_n5c {
 
         let aplanado = cuerpo("aplanar_cuenta");
         assert_eq!(aplanado.matches("Tramo::Critica(crate::binance_api::COSTE_ORDEN)").count(), 2);
-        let barrido = aplanado.split("for sym in &sin_posicion {").nth(1).unwrap_or("");
-        assert!(
-            barrido
-                .split("self.cancel_symbol_orders_and_brackets(")
-                .next()
-                .is_some_and(|antes| antes.contains("Tramo::Lectura")),
-            "el barrido pasa por el tramo de lectura"
-        );
+        assert!(aplanado.contains("self.purgar_ordenes_de_cuenta_plana().await?"));
+        let barrido = cuerpo("purgar_ordenes_de_cuenta_plana");
+        assert!(barrido.contains("fetch_all_open_orders()"));
+        assert!(barrido.contains("fetch_all_open_algo_orders()"));
+        assert!(barrido.contains("simbolos_con_ordenes(regulares, condicionales)"));
+        assert!(!barrido.contains("sin_posicion"));
+        assert!(barrido.contains("cancel_symbol_orders_and_brackets"));
 
         let oco = cuerpo("execute_oco_order");
         let suelta = oco.find("drop(cupo);").unwrap_or(usize::MAX);
@@ -8766,11 +8760,10 @@ mod tests_lote18 {
         wires: Vec<String>,
         hedge: bool,
     ) -> (Option<Result<(usize, usize), String>>, Vec<String>) {
-        aplanar_con(wires, hedge, true).await
+        aplanar_con(wires, hedge, false).await
     }
 
-    /// Como `aplanar`; sin `barrer`, el aplanado de los reintentos del
-    /// inmune (`flatten_open_positions`).
+    /// Las pruebas de ACK se limitan a las posiciones. La purga posterior se prueba aparte.
     async fn aplanar_con(
         wires: Vec<String>,
         hedge: bool,
@@ -9078,37 +9071,74 @@ mod tests_lote18 {
         );
     }
 
-    /// I-10: el aplanado de los reintentos del inmune cierra y purga como el
-    /// total, pero no barre los símbolos sin posición.
     #[tokio::test]
-    async fn i10_el_aplanado_de_los_reintentos_no_barre_los_simbolos_planos() {
-        let wires = || {
-            let mut w = vec![
-                modo(false),
-                ok(concat!(
-                    r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.010"},"#,
-                    r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
-                )),
-                llenada("SELL", "0.010"),
-                purgada(),
-                purgada(),
-            ];
-            w.extend((0..4).map(|_| purgada()));
-            w
+    async fn kill2r2_aplanado_repite_la_purga_fallida_sin_cancelar_simbolos_planos() {
+        let planas = || {
+            ok(concat!(
+                r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0"},"#,
+                r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
+            ))
         };
-        let (r, lineas) = aplanar_con(wires(), false, true).await;
-        assert!(matches!(r, Some(Ok((4, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 7, "{lineas:#?}");
+        let ordenes = || {
+            ok(r#"[{"orderId":7,"clientOrderId":"pendiente","symbol":"BTCUSDT","status":"NEW"}]"#)
+        };
+        let intento = |cancelacion| {
+            [
+                modo(false),
+                planas(),
+                planas(),
+                ordenes(),
+                ok("[]"),
+                cancelacion,
+                purgada(),
+            ]
+        };
+        let wires = intento(respuesta(
+            "400 Bad Request",
+            "Content-Type: application/json\r\n",
+            r#"{"code":-2010,"msg":"fallo local de cancelacion"}"#,
+        ))
+        .into_iter()
+        .chain(intento(purgada()))
+        .collect();
+        let (base, bitacora, servidor) = servidor(wires).await.expect("servidor local");
+        let ex = ejecutor(&base, false);
+        let ambos = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::aplanado_inmune::TECHO_ESPERA_MS),
+            async {
+                let primero = ex.flatten_all_positions().await;
+                let segundo = ex.flatten_all_positions().await;
+                (primero, segundo)
+            },
+        )
+        .await;
+        servidor.abort();
+        let _ = servidor.await;
+        let (primero, segundo) = ambos.expect("plazo");
+        assert!(matches!(primero, Err(e) if e.contains("SHUTDOWN_PURGA_PENDIENTE: BTCUSDT")));
+        assert_eq!(segundo, Ok((2, 0)));
+        let lineas = bitacora.lock().expect("bitacora");
+        let borrados: Vec<_> = lineas
+            .iter()
+            .filter(|linea| linea.starts_with("DELETE "))
+            .collect();
+        assert_eq!(borrados.len(), 4, "{lineas:#?}");
         assert!(
-            lineas[5].contains("symbol=ETHUSDT") && lineas[6].contains("symbol=ETHUSDT"),
-            "el aplanado total barre ETHUSDT: {lineas:#?}"
+            borrados
+                .iter()
+                .all(|linea| linea.contains("symbol=BTCUSDT")),
+            "{lineas:#?}"
         );
-        let (r, lineas) = aplanar_con(wires(), false, false).await;
-        assert!(matches!(r, Some(Ok((2, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 5, "{lineas:#?}");
-        assert!(
-            lineas.iter().all(|l| !l.contains("ETHUSDT")),
-            "sin barrido: {lineas:#?}"
+        assert_eq!(
+            lineas.iter().filter(|l| l.contains("/openOrders?")).count(),
+            2
+        );
+        assert_eq!(
+            lineas
+                .iter()
+                .filter(|l| l.contains("/openAlgoOrders?"))
+                .count(),
+            2
         );
     }
 
@@ -9184,16 +9214,14 @@ mod tests_lote18 {
             rechazo_2022(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.015")]),
             llenada("BUY", "0.015"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, registrado).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 10, "ni un envío de más: {lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 8, "un barrido por simbolo: {lineas:#?}");
         let reenvio = &lineas[4];
         assert!(reenvio.contains("/fapi/v1/order?"), "{reenvio}");
         assert!(
@@ -9209,7 +9237,7 @@ mod tests_lote18 {
             "hedge no lleva reduceOnly: {reenvio}"
         );
         assert!(
-            lineas[7].contains("side=SELL&positionSide=LONG"),
+            lineas[5].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }
@@ -9415,16 +9443,14 @@ mod tests_lote18 {
             inexistente(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.020")]),
             llenada("BUY", "0.020"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, true).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 11, "{lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 9, "{lineas:#?}");
         let reenvio = &lineas[5];
         assert!(reenvio.contains("side=BUY&positionSide=SHORT"), "{reenvio}");
         assert!(
@@ -9432,7 +9458,7 @@ mod tests_lote18 {
             "{reenvio}"
         );
         assert!(
-            lineas[8].contains("side=SELL&positionSide=LONG"),
+            lineas[6].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }

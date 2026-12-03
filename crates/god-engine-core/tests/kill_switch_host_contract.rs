@@ -73,10 +73,8 @@ fn cl44_x009_arma_el_latch_y_despierta_la_re_proteccion() {
 
 /// Si el aplanado del sistema inmune falla, la posición queda viva con el
 /// latch armado: el vigilante debe auditarla ya, no a los 60 s.
-/// CL-44b: también cuando devuelve Ok. `flatten_all_positions` sólo devuelve
-/// Err si falla la lectura inicial (nada cancelado); si un cierre falla tras
-/// purgar las piernas de su símbolo devuelve Ok con la posición desnuda.
-/// Antes el aviso sólo estaba en el brazo Err.
+/// CL-44b: tambien cuando devuelve Ok. La proteccion vuelve a auditar
+/// despues de un intento del inmune, incluso si la purga queda pendiente.
 #[test]
 fn cl44_un_aplanado_fallido_del_sistema_inmune_despierta_al_vigilante() {
     let h = host();
@@ -111,15 +109,26 @@ fn cl44b_el_aplanado_inmune_consume_las_confirmaciones_antes_de_aplanar() {
 fn cl44b_los_aplanados_y_el_vigilante_no_se_solapan() {
     let h = host();
     let inmune = aplanado_inmune(&h);
-    let apagado = tramo(&h, "UnifiedEventLoopsafelyterminated", "std::process::exit(0)");
-    for (nombre, t) in [("inmune", inmune), ("apagado", apagado)] {
+    let apagado = tramo(
+        &h,
+        "UnifiedEventLoopsafelyterminated",
+        "std::process::exit(recibo.codigo())",
+    );
+    for (nombre, t, llamada) in [
+        ("inmune", inmune, "flatten_all_positions()"),
+        (
+            "apagado",
+            apagado,
+            "oms_session.aplanar_y_confirmar_apagado(",
+        ),
+    ] {
         let anuncio = t
             .find("protection_health::begin_flatten()")
             .unwrap_or_else(|| panic!("el aplanado {nombre} se anuncia"));
         let espera = t
             .find("esperar_auditoria_en_curso()")
             .unwrap_or_else(|| panic!("el aplanado {nombre} espera la auditoría en curso"));
-        let aplanado = t.find("flatten_all_positions()").unwrap();
+        let aplanado = t.find(llamada).expect("llamada del aplanado");
         assert!(anuncio < espera && espera < aplanado, "orden: anunciar, esperar, aplanar ({nombre})");
     }
     let vigilante = tramo(
@@ -138,10 +147,34 @@ fn cl44b_los_aplanados_y_el_vigilante_no_se_solapan() {
 #[test]
 fn cl44b_el_apagado_purga_las_piernas_huerfanas_antes_de_salir() {
     let h = host();
-    let apagado = tramo(&h, "UnifiedEventLoopsafelyterminated", "std::process::exit(0)");
-    let aplanado = apagado.find("flatten_all_positions()").unwrap();
-    let purga = apagado
-        .find("purge_orphan_legs(")
-        .expect("el apagado purga las piernas huérfanas");
-    assert!(aplanado < purga, "la purga va después del aplanado");
+    let apagado = tramo(
+        &h,
+        "UnifiedEventLoopsafelyterminated",
+        "std::process::exit(recibo.codigo())",
+    );
+    assert!(apagado.contains("oms_session.aplanar_y_confirmar_apagado("));
+    let oms = include_str!("../../../src/host_oms.rs")
+        .split_whitespace()
+        .collect::<String>();
+    let operacion = tramo(
+        &oms,
+        "pubasyncfnaplanar_y_confirmar_apagado(",
+        "pubasyncfnrefresh(",
+    );
+    let aplanado = operacion
+        .find("flatten_all_positions().await")
+        .expect("aplanado con purga");
+    let ejecutor = include_str!("../../execution-engine/src/executor.rs")
+        .split_whitespace()
+        .collect::<String>();
+    let cuenta = tramo(&ejecutor, "asyncfnaplanar_cuenta(", "fnfetch_income_page(");
+    let cierra = cuenta.find("forpin&open_positions{").expect("cerrar");
+    let purga = cuenta
+        .find("self.purgar_ordenes_de_cuenta_plana().await?")
+        .expect("purga");
+    assert!(cierra < purga);
+    let confirmacion = operacion
+        .find("fetch_all_open_algo_orders().await")
+        .expect("confirmacion");
+    assert!(aplanado < confirmacion);
 }
