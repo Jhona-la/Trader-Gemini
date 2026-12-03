@@ -133,9 +133,62 @@ impl OperacionReal {
     }
 }
 
+/// CARTERA-3b (F1 sombra): las líneas `[CARTERA]` que el host escribe hoy
+/// (arranque de 3a, `activo=`, `total`, `60 s` y resincronización). Se guardan
+/// las líneas representativas tal cual (cada una < 260 B por (E) 1) y los
+/// contadores; nada se inventa.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarteraReal {
+    /// Todas las líneas `[CARTERA]` vistas.
+    pub lineas: usize,
+    /// `[CARTERA] arranque modo=.. estado=..` (la primera).
+    pub arranque: Option<String>,
+    /// Líneas `[CARTERA] activo=` (una por activo con actividad).
+    pub activos: usize,
+    /// `[CARTERA] total equity=..` (la primera).
+    pub total: Option<String>,
+    /// Última línea `[CARTERA] 60 s` o `cartera resincronizada por REST`.
+    pub ultima_60s: Option<String>,
+    /// Ventanas `[CARTERA] 60 s` contadas.
+    pub ventanas_60s: usize,
+    /// Resincronizaciones de cartera aceptadas.
+    pub resyncs: usize,
+    /// Líneas `[CARTERA]` con `estado=INCOMPLETA`.
+    pub incompletas: usize,
+}
+
+impl CarteraReal {
+    fn ver(&mut self, linea: &str) {
+        self.lineas += 1;
+        let l = linea.trim();
+        if l.contains("estado=INCOMPLETA") {
+            self.incompletas += 1;
+        }
+        if l.contains("[CARTERA] arranque") {
+            if self.arranque.is_none() {
+                self.arranque = Some(l.to_string());
+            }
+        } else if l.contains("[CARTERA] activo=") {
+            self.activos += 1;
+        } else if l.contains("[CARTERA] total ") {
+            if self.total.is_none() {
+                self.total = Some(l.to_string());
+            }
+        } else if l.contains("cartera resincronizada por REST") {
+            self.resyncs += 1;
+            self.ultima_60s = Some(l.to_string());
+        } else if l.contains("[CARTERA] 60 s") {
+            self.ventanas_60s += 1;
+            self.ultima_60s = Some(l.to_string());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InformeReal {
     pub ops: Vec<OperacionReal>,
+    /// CARTERA-3b: líneas `[CARTERA]` del host (F1 sombra).
+    pub cartera: CarteraReal,
     /// Totales por compuerta leídos de las líneas `[EMBUDO] 60 s`.
     pub embudo: BTreeMap<String, u64>,
     /// Número de ventanas `[EMBUDO] 60 s` contadas.
@@ -388,6 +441,12 @@ pub fn build_report_real(log: &str) -> InformeReal {
 
     for (i, linea) in lineas.iter().enumerate() {
         let n = i + 1;
+        // CARTERA-3b: las líneas `[CARTERA]` alimentan el bloque
+        // CARTERA MULTI-ACTIVO; no son líneas de operación ni piden hora.
+        if linea.contains("[CARTERA]") {
+            informe.cartera.ver(linea);
+            continue;
+        }
         let etiqueta = if linea.contains("[OPEN TRACE]") {
             "OPEN TRACE"
         } else if linea.contains("[OCO GUARD]") {
@@ -733,6 +792,7 @@ pub fn render_report_real(r: &InformeReal) -> String {
         r.sin_marca
     ));
     s.push_str(&render_funnel_real(r));
+    s.push_str(&render_cartera_real(r));
     s.push_str("\nAVISOS\n");
     s.push_str("  * trade_id: N/D — este lector no lee DEMO_TEL; los FILL con trade_id nativo los une demo_report (ver HOST_WIRING_PENDING.md).\n");
     s.push_str("  * comisión/funding/neto del exchange: N/D aquí — este lector no lee el income; el host lo exporta a outputs/income_demo.jsonl (pasada del FEE-BREAKER, sin cobertura acreditada) y lo concilia demo_report --income. El dinero mostrado viene SÓLO del log del host.\n");
@@ -753,6 +813,91 @@ pub fn render_funnel_real(r: &InformeReal) -> String {
     }
     for (g, v) in &r.embudo {
         s.push_str(&format!("  {:52} {}\n", g, v));
+    }
+    s
+}
+
+/// CARTERA-3b: bloque "CARTERA MULTI-ACTIVO" con las líneas `[CARTERA]` del
+/// host (arranque, último 60 s, trading vs reval colateral, incompletas).
+/// Los valores salen de las líneas tal cual; lo que no viajó queda N/D.
+pub fn render_cartera_real(r: &InformeReal) -> String {
+    let c = &r.cartera;
+    let mut s = String::new();
+    s.push_str(
+        "\nCARTERA MULTI-ACTIVO (arranque, ultimo 60 s, trading vs reval colateral, incompletas)\n",
+    );
+    s.push_str(&format!(
+        "  líneas [CARTERA]: {} (por activo: {} · ventanas 60 s: {} · resincronizadas: {} · con estado INCOMPLETA: {})\n",
+        c.lineas, c.activos, c.ventanas_60s, c.resyncs, c.incompletas
+    ));
+    if c.lineas == 0 {
+        s.push_str("  (sin líneas [CARTERA] en el recorte)\n");
+        return s;
+    }
+    match &c.arranque {
+        Some(l) => {
+            let campo_l = |k: &str| campo(l, k).unwrap_or("N/D").to_string();
+            s.push_str(&format!(
+                "  arranque: modo={} estado={} mando={} activos_act={} elegibles={}\n",
+                campo_l("modo"),
+                campo_l("estado"),
+                campo_l("mando"),
+                campo_l("activos_act"),
+                campo_l("elegibles"),
+            ));
+        }
+        None => s.push_str("  arranque: N/D\n"),
+    }
+    match &c.total {
+        Some(l) => {
+            let fo = |k: &str| campo(l, k).unwrap_or("N/D").to_string();
+            let ff = |k: &str, d: usize| {
+                campo_f64(l, k)
+                    .map(|x| format!("{:.*}", d, x))
+                    .unwrap_or_else(|| "N/D".to_string())
+            };
+            s.push_str(&format!(
+                "  total arranque: equity={} saldo={} usdt={} otros_elegibles={} no_elegibles={} upnl={} srv_margin={} div_srv_pct={}\n",
+                fo("equity"),
+                fo("saldo"),
+                ff("usdt", 6),
+                ff("otros_elegibles", 6),
+                fo("no_elegibles"),
+                ff("upnl", 6),
+                ff("srv_margin", 6),
+                ff("div_srv_pct", 4),
+            ));
+        }
+        None => s.push_str("  total arranque: N/D\n"),
+    }
+    match &c.ultima_60s {
+        Some(l) => {
+            let campo_l = |k: &str| campo(l, k).unwrap_or("N/D").to_string();
+            let fnum = |k: &str| {
+                campo_f64(l, k)
+                    .map(|x| format!("{x:.6}"))
+                    .unwrap_or_else(|| "N/D".to_string())
+            };
+            s.push_str(&format!(
+                "  ultimo 60 s: estado={} eq={} saldo={} libre={} usdt={} otros={} upnl={}\n",
+                campo_l("estado"),
+                fnum("eq"),
+                fnum("saldo"),
+                fnum("libre"),
+                fnum("usdt"),
+                fnum("otros"),
+                fnum("upnl"),
+            ));
+            s.push_str(&format!(
+                "  atribucion (ultimo 60 s): trading={} reval={} flujo={} div_srv={} div_ws_rest={}\n",
+                fnum("trading"),
+                fnum("reval"),
+                fnum("flujo"),
+                campo(l, "div_srv").unwrap_or("N/D"),
+                campo(l, "div_ws_rest").unwrap_or("N/D"),
+            ));
+        }
+        None => s.push_str("  ultimo 60 s: N/D\n"),
     }
     s
 }
@@ -1004,5 +1149,56 @@ mod tests_report_demo_real {
         // CABLEADOV7-P5: el productor de income ya existe; la declaración dice dónde.
         assert!(DECLARACION_HOST.contains("outputs/income_demo.jsonl"));
         assert!(DECLARACION_HOST.contains("NO implementado"), "el punto 1 sigue pendiente");
+    }
+
+    // ---- CARTERA-3b (F1 sombra): bloque CARTERA MULTI-ACTIVO ----
+
+    /// Log mínimo con las líneas `[CARTERA]` de CARTERA-3a (formatos exactos
+    /// de `lineas_cartera_arranque` / `linea_cartera_60s` en god_engine.rs).
+    const LOG_CARTERA: &str = "\
+[CARTERA] arranque modo=multi estado=COMPLETA mando=USDT_F1 activos_act=2 elegibles=2
+[CARTERA] activo=BTC saldo=0.5 precio_usdt=60000 descuento_pct=5 valor_usdt=30000 upnl_usdt=0 peso_pct=30 colateral=si estado_precio=OK
+[CARTERA] total equity=100000 saldo=50 usdt=90000 otros_elegibles=10000 no_elegibles=1 upnl=-50 srv_margin=100000 div_srv_pct=0
+[CARTERA] 60 s · mando=USDT_F1 estado=INCOMPLETA · eq=95000 saldo=50 libre=40 usdt=90000 otros=10000 upnl=-50 · trading=10 reval=-2 flujo=0 · div_ws_rest=N/D div_srv=0.1
+[CARTERA] 60 s · mando=USDT_F1 estado=COMPLETA · eq=100000 saldo=50 libre=40 usdt=90000 otros=10000 upnl=-50 · trading=12 reval=-1 flujo=0 · div_ws_rest=N/D div_srv=0.1
+[ts=1794494600000] 🔄 [CARTERA] cartera resincronizada por REST: [CARTERA] 60 s · mando=USDT_F1 estado=COMPLETA · eq=100000 saldo=50 libre=40 usdt=90000 otros=10000 upnl=-50 · trading=12 reval=-1 flujo=0 · div_ws_rest=N/D div_srv=0.1
+";
+
+    #[test]
+    fn cartera_real_bloque_multi_activo_desde_log_minimo() {
+        let r = build_report_real(LOG_CARTERA);
+        let c = &r.cartera;
+        assert_eq!(c.lineas, 6, "{:?}", c);
+        assert_eq!(c.activos, 1);
+        assert_eq!(c.ventanas_60s, 2);
+        assert_eq!(c.resyncs, 1);
+        assert_eq!(
+            c.incompletas, 1,
+            "sólo la primera ventana 60 s es INCOMPLETA"
+        );
+        assert!(c.arranque.as_deref().unwrap_or("").contains("modo=multi"));
+        assert!(
+            c.ultima_60s
+                .as_deref()
+                .unwrap_or("")
+                .contains("resincronizada")
+        );
+        let texto = render_report_real(&r);
+        assert!(texto.contains("CARTERA MULTI-ACTIVO"), "{texto}");
+        assert!(texto.contains("ventanas 60 s: 2"), "{texto}");
+        assert!(texto.contains("resincronizadas: 1"), "{texto}");
+        assert!(texto.contains("trading=12.000000"), "{texto}");
+        assert!(texto.contains("reval=-1.000000"), "{texto}");
+        assert!(texto.contains("estado=COMPLETA"), "{texto}");
+        // La tabla por operación no cambia: sin líneas de operación.
+        assert!(texto.contains("sin operaciones"));
+    }
+
+    #[test]
+    fn cartera_real_sin_lineas_bloque_nd() {
+        let r = build_report_real("[ts=1] nada que ver\n");
+        assert_eq!(r.cartera.lineas, 0);
+        let texto = render_report_real(&r);
+        assert!(texto.contains("sin líneas [CARTERA]"), "{texto}");
     }
 }
