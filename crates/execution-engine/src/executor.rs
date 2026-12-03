@@ -2428,6 +2428,51 @@ impl OrderExecutor {
         res
     }
 
+    /// CARTERA-1 (F1 sombra): lectura pública de `GET /fapi/v1/assetIndex`,
+    /// el índice de colateral del Multi-Assets Mode. Mismo patrón, firma y
+    /// manejo de errores que la lectura de cuenta (`fetch_account_lectura`):
+    /// sello de reloj sincronizado, cupo del tramo `Lectura`, URL armada en
+    /// `ZeroAllocBuffer`, firma HMAC y `get_payload_account` con su
+    /// reintento readmitido. NO se llama desde ningún camino de decisión:
+    /// en F1 es sombra y CARTERA-2 lo cablea. Devuelve las filas parseadas
+    /// (`crate::colateral_index::PrecioColateral`); el catálogo con sus
+    /// ventanas de frescura lo arma quien lo consuma.
+    pub async fn obtener_asset_index(
+        &self,
+    ) -> Result<Vec<crate::colateral_index::PrecioColateral>, String> {
+        let timestamp = self.get_synced_timestamp();
+
+        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
+
+        let mut buf = ZeroAllocBuffer::new();
+        buf.push_str(self.client.get_base_url());
+        buf.push_str("/fapi/v1/assetIndex?");
+        let payload_start = buf.as_str().len();
+
+        buf.push_str("timestamp=");
+        buf.push_u64(timestamp);
+
+        let mut sig_buf = [0u8; 64];
+        let payload = &buf.as_str()[payload_start..];
+        let api_secret = self.api_secret.load();
+        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
+        // La firma HMAC son 64 dígitos hex ASCII: UTF-8 válido siempre; si
+        // aun así fallara, es error de firma, no un pánico (RB-P1).
+        let signature =
+            std::str::from_utf8(&sig_buf).map_err(|_| "firma HMAC no UTF-8".to_string())?;
+        buf.push_str("&signature=");
+        buf.push_str(signature);
+
+        match self.get_payload_account(buf.as_str(), &cupo).await {
+            Ok((limits, text)) => {
+                self.update_limits(&limits);
+                crate::colateral_index::parsear_asset_index_rest(&text)
+                    .map_err(|e| format!("{e}. Response /fapi/v1/assetIndex: {text}"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// N41 b (CL-204): la URL firmada `url` con `timestamp` = `ahora` y su
     /// firma nueva. El reintento de get_payload_account salía con la misma
     /// URL: tras un plazo de 5 s agotado, su hora ya había pasado el

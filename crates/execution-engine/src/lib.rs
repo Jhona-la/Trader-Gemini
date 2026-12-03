@@ -3,6 +3,7 @@ pub mod aplanado_inmune;
 pub mod binance_api;
 pub mod binance_gateway;
 pub mod client;
+pub mod colateral_index;
 pub mod dynamic_symbols;
 pub mod entry_dispatch;
 pub mod execution_evidence;

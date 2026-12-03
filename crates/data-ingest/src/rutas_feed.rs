@@ -45,6 +45,10 @@ pub const MAX_STREAMS_POR_CONEXION: usize = 200;
 /// Stream global de liquidaciones de todo el mercado.
 pub const STREAM_LIQUIDACIONES: &str = "!forceOrder@arr";
 
+/// Stream público de índices de colateral (CARTERA-1, F1 sombra): todos los
+/// activos del Multi-Assets Mode en un solo frame `assetIndexUpdate`.
+pub const STREAM_ASSET_INDEX: &str = "!assetIndex@arr";
+
 /// Cadencias de actualización que Binance admite como sufijo de profundidad.
 const CADENCIAS_PROFUNDIDAD: [&str; 3] = ["100ms", "250ms", "500ms"];
 
@@ -52,7 +56,7 @@ const CADENCIAS_PROFUNDIDAD: [&str; 3] = ["100ms", "250ms", "500ms"];
 /// medida: en la ruta equivocada un stream calla sin dar error, así que el host
 /// no debe suscribir uno cuya categoría no conoce.
 pub fn categoria(stream: &str) -> Option<Categoria> {
-    if stream == STREAM_LIQUIDACIONES {
+    if stream == STREAM_LIQUIDACIONES || stream == STREAM_ASSET_INDEX {
         return Some(Categoria::Mercado);
     }
     let (simbolo, resto) = stream.split_once('@')?;
@@ -72,6 +76,7 @@ pub fn categoria(stream: &str) -> Option<Categoria> {
             Some(_) => None,
         },
         t if cadencia.is_none() && es_vela(t) => Some(Categoria::Mercado),
+        "assetIndex" if cadencia.is_none() => Some(Categoria::Mercado),
         _ => None,
     }
 }
@@ -269,6 +274,21 @@ mod tests {
         for s in ["btcusdt@kline_1m", "btcusdt@aggTrade", STREAM_LIQUIDACIONES] {
             assert_eq!(categoria(s), Some(Categoria::Mercado), "{s}");
         }
+    }
+
+    #[test]
+    fn cartera1_asset_index_es_mercado() {
+        // CARTERA-1: el índice de colateral va por la conexión de mercado,
+        // igual que las velas y las liquidaciones.
+        for s in [STREAM_ASSET_INDEX, "btcusdt@assetIndex"] {
+            assert_eq!(categoria(s), Some(Categoria::Mercado), "{s}");
+        }
+        let streams = universo(&["BTCUSDT"]);
+        let mut con_indice = streams.clone();
+        con_indice.push(STREAM_ASSET_INDEX.to_string());
+        let u = urls_para("fstream.binance.com", &con_indice).unwrap();
+        assert!(u.mercado.contains(STREAM_ASSET_INDEX), "{}", u.mercado);
+        assert!(!u.publica.contains("assetIndex"), "{}", u.publica);
     }
 
     #[test]
