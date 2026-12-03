@@ -5,12 +5,15 @@
 //! 2. Densidad de Wigner Surmise para GUE ($\beta = 2$): $P_{\text{GUE}}(s) = \frac{32}{\pi^2} s^2 \exp(-\frac{4}{\pi} s^2)$.
 //! 3. Discriminación entre colapso degenerado (contagio sistémico, $\langle r \rangle \to 0$) y repulsión GUE en la línea crítica $\Re(s) = \frac{1}{2}$.
 //! 4. Inmunidad ante NaN/Inf y continuidad $C^1$ Hermite.
-//! 5. Latencia determinista zero-alloc en stack ($< 25\text{ }\mu\text{s}$).
+//! 5. Oráculo estructural zero-alloc en stack (`c5_zero_alloc_stack_oraculo_estructural`) y cota
+//!    de latencia en prueba propia de perfil (`c5_zero_alloc_stack_latency_under_25_microseconds`,
+//!    solo con `--features latencia-perf --profile perf`).
 
 use risk_engine::riemann_zeta_gue::{
     hermite_smoothstep_c1, montgomery_odlyzko_pair_correlation, wigner_gue_density,
     RiemannZetaGueEngine, GUE_RIEMANN_GAP_RATIO_MEAN, POISSON_GAP_RATIO_MEAN,
 };
+#[cfg(feature = "latencia-perf")]
 use std::time::Instant;
 
 #[test]
@@ -129,6 +132,32 @@ fn c4_nan_immunity_and_c1_hermite_continuity() {
 }
 
 #[test]
+fn c5_zero_alloc_stack_oraculo_estructural() {
+    let mut engine = RiemannZetaGueEngine::new();
+    let sample_zeros = [
+        14.134725, 21.022040, 25.010858, 30.424876, 32.935062, 37.586178, 40.918719, 43.327073,
+        48.005151, 49.773832, 52.970321, 56.446248, 59.347044, 60.831779, 65.112544, 67.079811,
+    ];
+
+    // Oráculo estructural, sin cota de tiempo (la latencia solo se mide en la
+    // prueba de perfil `perf`, feature `latencia-perf`): cada observación debe
+    // producir una modulación de convicción finita y positiva.
+    let iterations = 1_000_u32;
+    let mut acc = 0.0_f64;
+    for i in 0..iterations {
+        let lvl = sample_zeros[(i as usize) % sample_zeros.len()] + (i as f64) * 1e-6;
+        let st = engine.observe_energy_level(lvl);
+        assert!(
+            st.gue_conviction_modulation.is_finite() && st.gue_conviction_modulation > 0.0,
+            "La modulación de convicción debe ser finita y positiva en cada nivel"
+        );
+        acc += st.gue_conviction_modulation;
+    }
+    assert!(acc.is_finite() && acc > 0.0);
+}
+
+#[cfg(feature = "latencia-perf")]
+#[test]
 fn c5_zero_alloc_stack_latency_under_25_microseconds() {
     let mut engine = RiemannZetaGueEngine::new();
     let sample_zeros = [
@@ -137,6 +166,9 @@ fn c5_zero_alloc_stack_latency_under_25_microseconds() {
         59.347044, 60.831779, 65.112544, 67.079811,
     ];
 
+    // Cota de latencia: < 25 µs (25,000 ns) por evaluación con el perfil `perf`.
+    // Solo corre con `--features latencia-perf --profile perf`; en la suite
+    // normal la misma ruta se verifica con el oráculo estructural.
     let iterations = 1_000_u32;
     let t0 = Instant::now();
     let mut acc = 0.0_f64;
@@ -152,6 +184,7 @@ fn c5_zero_alloc_stack_latency_under_25_microseconds() {
         "La latencia por evaluación RiemannZetaGueEngine debe ser < 25 µs (25,000 ns), medida: {:.1} ns",
         elapsed_ns
     );
+    eprintln!("D32 Riemann c5 elapsed_ns={elapsed_ns}");
 }
 
 #[test]

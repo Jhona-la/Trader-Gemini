@@ -20,7 +20,9 @@ use risk_engine::drawdown::{
     RADIO_VECINO_FRENO_DURO, VENTAJA_H0_FRENO_DURO_R,
 };
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "latencia-perf")]
+use std::time::Instant;
 
 static SERIAL_TEST: Mutex<()> = Mutex::new(());
 
@@ -46,23 +48,20 @@ fn en_frio_sin_vecinos_el_umbral_es_el_exacto_y_no_queda_pendiente() {
 }
 
 #[test]
-fn con_un_vecino_la_respuesta_es_inmediata_conservadora_y_luego_exacta() {
+fn con_un_vecino_la_respuesta_es_conservadora_y_luego_exacta() {
     let _g = SERIAL_TEST.lock().unwrap_or_else(|e| e.into_inner());
     // Región w ≈ 3,00.
     let k_vecino = caida_alfa_freno_duro(3.00, 1.00).expect("umbral del vecino");
     assert!(freno_duro_esperar_pendientes(espera()));
     // Geometría a un paso (0,02) del vecino: todavía no calculada.
-    let t0 = Instant::now();
+    // Oráculo estructural: la respuesta es el K del vecino (mínimo de los
+    // vecinos, conservador), nunca el exacto; la cota de tiempo (< 250 ms)
+    // vive en la prueba de perfil `perf` (feature `latencia-perf`).
     let k_rapido = caida_alfa_freno_duro(3.00 + PASO_CACHE_FRENO_DURO, 1.00);
-    let tardo = t0.elapsed();
     assert_eq!(
         k_rapido,
         Some(k_vecino),
         "con un único vecino el respaldo es su K (mínimo de los vecinos)"
-    );
-    assert!(
-        tardo < Duration::from_millis(250),
-        "la ruta con vecino no corre el Monte Carlo en el hilo del evento: tardó {tardo:?}"
     );
     // El exacto llega por detrás y sustituye al respaldo.
     assert!(
@@ -111,4 +110,28 @@ fn geometrias_no_finitas_no_tienen_umbral() {
     assert_eq!(caida_alfa_freno_duro(f64::NAN, 1.0), None);
     assert_eq!(caida_alfa_freno_duro(1.0, f64::INFINITY), None);
     assert_eq!(caida_alfa_freno_duro(f64::NEG_INFINITY, 1.0), None);
+}
+
+/// Cota de tiempo de la ruta con vecino: la respuesta no corre el Monte Carlo
+/// en el hilo del evento (< 250 ms). Solo corre con
+/// `--features latencia-perf --profile perf`; la suite normal verifica el
+/// oráculo estructural (el respaldo es el K del vecino). Región w ≈ 7,00,
+/// separada ≥ 0,30 stops de las demás pruebas del archivo.
+#[cfg(feature = "latencia-perf")]
+#[test]
+fn con_un_vecino_la_respuesta_no_bloquea_el_hilo_evento() {
+    let _g = SERIAL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let k_vecino = caida_alfa_freno_duro(7.00, 1.00).expect("umbral del vecino");
+    assert!(freno_duro_esperar_pendientes(espera()));
+    let t0 = Instant::now();
+    let k_rapido = caida_alfa_freno_duro(7.00 + PASO_CACHE_FRENO_DURO, 1.00);
+    let tardo = t0.elapsed();
+    assert_eq!(k_rapido, Some(k_vecino));
+    assert!(
+        tardo < Duration::from_millis(250),
+        "la ruta con vecino no corre el Monte Carlo en el hilo del evento: tardó {tardo:?}"
+    );
+    assert!(freno_duro_esperar_pendientes(espera()));
+    assert_eq!(freno_duro_calculos_pendientes(), 0);
+    eprintln!("D32 fable tardo={tardo:?}");
 }

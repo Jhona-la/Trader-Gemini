@@ -42,6 +42,8 @@ fn test_template_generation_and_immune_system() {
     };
 
     let _ = engine.immune_system.record_trauma(&trauma).unwrap();
+    // PARCHE r1: la escritura del trauma es de fondo; drenar antes de leer.
+    metacortex_engine::immune_system::drenar_traumas();
     let immune_tests = engine.immune_system.generate_immune_tests().unwrap();
     assert_eq!(immune_tests.len(), 1);
     assert!(immune_tests[0].exists());

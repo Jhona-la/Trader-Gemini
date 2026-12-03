@@ -3,7 +3,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use futures_util::StreamExt;
 use quantum_engine::parsers;
-use std::env;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
@@ -26,13 +25,16 @@ use telemetry_engine::telemetry;
 /// Loading is not statistical promotion; errors must remain visible and retryable.
 fn refresh_ml_models(tracker: &mut god_engine_core::model_reload::ModelReloadTracker) {
     let scan = tracker.scan(std::path::Path::new("models"), |key, path| {
-        let source = path.to_str().ok_or_else(|| "model path is not UTF-8".to_string())?;
+        let source = path
+            .to_str()
+            .ok_or_else(|| "model path is not UTF-8".to_string())?;
         god_engine_core::ml_inference::NanoForest::load_global_from_source(key, source)
             .map_err(|error| error.to_string())
     });
     match scan {
-        Ok(events) => for event in events {
-            match event.result {
+        Ok(events) => {
+            for event in events {
+                match event.result {
                 Ok(()) => telemetry_server::telemetry_log!(
                     "🧠 [ML-RELOAD] Loaded {} (requested path: {})", event.key, event.path.display()),
                 // CL-141: el reintento sigue cada 10 s; el aviso sólo cuando
@@ -42,7 +44,8 @@ fn refresh_ml_models(tracker: &mut god_engine_core::model_reload::ModelReloadTra
                     "⚠️ [ML-RELOAD] Rejected {} (requested path: {}): {} (will retry; no se repite mientras no cambie)",
                     event.key, event.path.display(), error),
             }
-        },
+            }
+        }
         Err(error) => {
             let error = error.to_string();
             if tracker.error_de_escaneo_nuevo(&error) {
@@ -125,6 +128,246 @@ fn agrupar_cierres(mut registros: Vec<(u64, f64)>, separacion_ms: u64) -> Vec<Ci
     out
 }
 
+// CABLEADOV7 §2 (pedido CABLEADO HOST v7): productor de `outputs/income_demo.jsonl`.
+// Exporta TODAS las filas de income de la pasada del FEE-BREAKER, antes de la
+// partición por activo y del filtro por símbolo, sin mutarlas ni consultar otra
+// vez el exchange. Es solo E/S: ninguna decisión lee este archivo. No acredita
+// cobertura del exchange ni conciliación: los campos salen como llegaron
+// (`trade_id` vacío y `tran_id` 0 se exportan así, sin fabricarlos).
+const INCOME_DEMO_DIR: &str = "outputs";
+const INCOME_DEMO_ARCHIVO: &str = "income_demo.jsonl";
+const MS_POR_DIA_UTC: u64 = 86_400_000;
+
+/// Publica `bytes` en `destino`: temporal propio en la misma carpeta, `sync_all`
+/// y renombrado sobre el final. Si algo falla solo se retira el temporal propio;
+/// el archivo final anterior queda como estaba.
+fn publicar_archivo_atomico(destino: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let nombre = destino
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporal = destino.with_file_name(format!(".{nombre}.tmp-{}", std::process::id()));
+    let escrito = (|| {
+        let mut f = std::fs::File::create(&temporal)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    let publicado = escrito.and_then(|()| std::fs::rename(&temporal, destino));
+    if publicado.is_err() {
+        let _ = std::fs::remove_file(&temporal);
+    }
+    publicado
+}
+
+/// Una fila con el contrato de `parse_income_jsonl` (`report_demo_run.rs`):
+/// `symbol`, `income_type`, `income`, `time_ms`, `trade_id`, `tran_id`, `asset`.
+fn fila_income_jsonl(e: &execution_engine::order_types::IncomeEntry) -> String {
+    serde_json::json!({
+        "symbol": e.symbol,
+        "income_type": e.income_type,
+        "income": e.income,
+        "time_ms": e.time,
+        "trade_id": e.trade_id,
+        "tran_id": e.tran_id,
+        "asset": e.asset,
+    })
+    .to_string()
+}
+
+/// Día UTC `AAAAMMDD` de una marca epoch-ms (nombre del histórico rotado).
+fn dia_utc(epoch_ms: u64) -> String {
+    i64::try_from(epoch_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| d.format("%Y%m%d").to_string())
+        .unwrap_or_else(|| format!("dia{}", epoch_ms / MS_POR_DIA_UTC))
+}
+
+/// Rotación diaria: si el final es de otro día UTC (por su fecha de
+/// modificación), se renombra a `income_demo.<AAAAMMDD>[.n].jsonl` sin pisar un
+/// histórico existente. Nunca borra.
+fn rotar_income_si_cambio_el_dia(
+    final_income: &std::path::Path,
+    ahora_ms: u64,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let meta = match std::fs::metadata(final_income) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let modificado_ms = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if modificado_ms / MS_POR_DIA_UTC == ahora_ms / MS_POR_DIA_UTC {
+        return Ok(None);
+    }
+    let dir = final_income.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dia = dia_utc(modificado_ms);
+    for n in 0..u32::MAX {
+        let nombre = if n == 0 {
+            format!("income_demo.{dia}.jsonl")
+        } else {
+            format!("income_demo.{dia}.{n}.jsonl")
+        };
+        let destino = dir.join(nombre);
+        if !destino.exists() {
+            std::fs::rename(final_income, &destino)?;
+            return Ok(Some(destino));
+        }
+    }
+    Err(std::io::Error::other("sin nombre libre para el histórico de income"))
+}
+
+/// Escribe las filas de la pasada en `dir/income_demo.jsonl` (unión con lo ya
+/// publicado ese día; una fila idéntica byte a byte no se repite). Devuelve
+/// cuántas filas nuevas añadió. Las líneas previas se conservan tal cual.
+fn escribir_income_jsonl(
+    dir: &std::path::Path,
+    entries: &[execution_engine::order_types::IncomeEntry],
+    ahora_ms: u64,
+) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let final_income = dir.join(INCOME_DEMO_ARCHIVO);
+    rotar_income_si_cambio_el_dia(&final_income, ahora_ms)?;
+    // Un final ilegible (no UTF-8) devuelve error y no se reescribe.
+    let previo = match std::fs::read_to_string(&final_income) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let filas: Vec<String> = entries.iter().map(fila_income_jsonl).collect();
+    let mut vistas: std::collections::HashSet<&str> =
+        previo.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut salida = previo.clone();
+    if !salida.is_empty() && !salida.ends_with('\n') {
+        salida.push('\n');
+    }
+    let mut nuevas = 0usize;
+    for f in &filas {
+        if vistas.insert(f.as_str()) {
+            salida.push_str(f);
+            salida.push('\n');
+            nuevas += 1;
+        }
+    }
+    if nuevas == 0 && final_income.exists() {
+        return Ok(0);
+    }
+    publicar_archivo_atomico(&final_income, salida.as_bytes())?;
+    Ok(nuevas)
+}
+
+// CABLEADOV7 §3: embudo del host (`FunnelCounter` de telemetry-server). Mide; no
+// decide: ninguna rama del motor lee este contador.
+/// Cubo horario de la clave del embudo: `epoch-ms / 3_600_000` (convención de `FunnelKey`).
+const EMBUDO_MS_POR_CUBO: u64 = 3_600_000;
+/// Clave agregada del aplanado inmune: `flatten_*` devuelve un conteo sin símbolos,
+/// así que no se atribuye a ninguno.
+const EMBUDO_CLAVE_APLANADO_INMUNE: &str = "AGREGADO_APLANADO_INMUNE";
+/// Retención de la deduplicación FLATTEN: el tope de la ventana rodante del
+/// FEE-BREAKER (`window_ms`, acotada a 48 h). Un cierre más viejo ya no vuelve en
+/// ninguna pasada.
+const EMBUDO_RETENCION_FLATTEN_MS: u64 = 48 * 3_600_000;
+const EMBUDO_DEMO_DIR: &str = "outputs";
+const EMBUDO_DEMO_ARCHIVO: &str = "funnel_demo.json";
+
+/// Contador del embudo del proceso.
+static EMBUDO_HOST: std::sync::LazyLock<telemetry_server::funnel::FunnelCounter> =
+    std::sync::LazyLock::new(telemetry_server::funnel::FunnelCounter::new);
+
+fn epoch_ms_host() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Posiciones cerradas por un intento del aplanado: el SEGUNDO componente de
+/// `Ok((cancelaciones, cerradas))` (`executor.rs`, `aplanar_cuenta`). Un `Err` no
+/// aporta un conteo observado (puede haber efectos parciales): `None`, no cero.
+fn cierres_del_aplanado(resultado: &Result<(usize, usize), String>) -> Option<u64> {
+    match resultado {
+        Ok((_cancelaciones, cerradas)) => u64::try_from(*cerradas).ok(),
+        Err(_) => None,
+    }
+}
+
+/// Suma al embudo (`IMMUNE_SYSTEM`) los cierres observados de un intento, bajo la
+/// clave agregada y el cubo horario de `epoch_ms` (reloj de pared del host al
+/// terminar el intento). Devuelve lo sumado.
+fn registrar_aplanado_inmune_en_embudo(
+    contador: &telemetry_server::funnel::FunnelCounter,
+    resultado: &Result<(usize, usize), String>,
+    epoch_ms: u64,
+) -> Option<u64> {
+    let cerradas = cierres_del_aplanado(resultado)?;
+    contador.record_immune_veto(EMBUDO_CLAVE_APLANADO_INMUNE, epoch_ms / EMBUDO_MS_POR_CUBO, cerradas);
+    Some(cerradas)
+}
+
+/// Cierres agrupados de una pasada del FEE-BREAKER al embudo (`FLATTEN`), una vez
+/// por `(símbolo, t_ms)` aunque la ventana rodante los traiga en varias pasadas.
+/// Mide cierres agrupados del breaker; no prueba que los causara el inmune.
+fn registrar_flatten_en_embudo(
+    contador: &telemetry_server::funnel::FunnelCounter,
+    vistos: &mut std::collections::HashSet<(String, u64)>,
+    simbolo: &str,
+    cierres: &[CierreAgregado],
+    ahora_ms: u64,
+) -> u64 {
+    let desde = ahora_ms.saturating_sub(EMBUDO_RETENCION_FLATTEN_MS);
+    vistos.retain(|(_, t)| *t >= desde);
+    let mut nuevos = 0u64;
+    for c in cierres {
+        if vistos.insert((simbolo.to_string(), c.t_ms)) {
+            contador.record_death(telemetry_server::funnel::FunnelGate::Flatten, simbolo, c.t_ms / EMBUDO_MS_POR_CUBO);
+            nuevos += 1;
+        }
+    }
+    nuevos
+}
+
+/// Vuelca los totales por compuerta (`funnel_totals_by_gate`, mapa de cadenas) a
+/// `dir/funnel_demo.json`, publicación temporal + final. Es lo que lee `--funnel`.
+fn volcar_embudo_json(
+    contador: &telemetry_server::funnel::FunnelCounter,
+    dir: &std::path::Path,
+) -> std::io::Result<std::collections::BTreeMap<String, u64>> {
+    std::fs::create_dir_all(dir)?;
+    let mapa = telemetry_server::report_demo_run::funnel_totals_by_gate(contador);
+    let texto = serde_json::to_string_pretty(&mapa).map_err(std::io::Error::other)?;
+    publicar_archivo_atomico(&dir.join(EMBUDO_DEMO_ARCHIVO), texto.as_bytes())?;
+    Ok(mapa)
+}
+
+// CABLEADOV7 §4: banco de contadores de la sección C (`demo_counters`). Mide; no
+// decide: ninguna rama del motor lee estos contadores. Se publica con
+// `render_registry` al apagar.
+static CONTADORES_DEMO: std::sync::LazyLock<telemetry_server::demo_counters::ContadoresDemo> =
+    std::sync::LazyLock::new(telemetry_server::demo_counters::ContadoresDemo::new);
+/// Motivo de cierre de las piernas del bracket (`trade_accounting`, `trigger_kind`).
+const MOTIVO_CIERRE_BRACKET: &str = "BRACKET_EXCHANGE";
+
+/// Una entrada dimensionada por la rama bootstrap de la envolvente (sin
+/// evidencia: `posterior.n() < 30`). `!operable` = la envolvente la habría vetado.
+/// Cuenta la entrada preparada en bootstrap, no una orden confirmada por el exchange.
+fn contar_bootstrap(contadores: &telemetry_server::demo_counters::ContadoresDemo, operable: bool) -> u64 {
+    contadores.registrar_bootstrap(!operable)
+}
+
+/// Un cierre bracket CONTABILIZADO (no el suprimido por la deduplicación con el
+/// core), con su neto ya admitido por `checked_numeric_net_pnl`. Es dinero del
+/// host, no conciliado con el income del exchange.
+fn contar_cierre_bracket(
+    contadores: &telemetry_server::demo_counters::ContadoresDemo,
+    net_bc: f64,
+) -> Result<u64, telemetry_server::demo_counters::ErrorContador> {
+    contadores.registrar_cierre(MOTIVO_CIERRE_BRACKET, net_bc)
+}
+
 /// P(X ≤ k) con X ~ Binomial(n, p), sumando en espacio logarítmico.
 fn cola_binomial_izquierda(n: usize, k: usize, p: f64) -> f64 {
     if !(p.is_finite() && p > 0.0 && p < 1.0) || k >= n {
@@ -156,7 +399,11 @@ fn decision_fee_breaker(
         return None;
     }
     let bruto: f64 = cierres.iter().map(|c| c.bruto).sum();
-    let bruto_ganador: f64 = cierres.iter().filter(|c| c.bruto > 0.0).map(|c| c.bruto).sum();
+    let bruto_ganador: f64 = cierres
+        .iter()
+        .filter(|c| c.bruto > 0.0)
+        .map(|c| c.bruto)
+        .sum();
     let ganadoras = cierres.iter().filter(|c| c.bruto > 0.0).count();
     let neto = bruto + if funding.is_finite() { funding } else { 0.0 } - fees;
     if !(neto < 0.0 && fees > bruto_ganador) {
@@ -271,6 +518,7 @@ struct ProtectionAudit {
     /// Gap TP/SL restante tras el intento de top-up (unidades del activo).
     tp_gap: f64,
     sl_gap: f64,
+    evidence_unknown: bool,
 }
 
 /// I-9 (N15b del censo C-F7b): las piernas de (símbolo, lado) siguen vivas
@@ -418,6 +666,79 @@ async fn esperar_aplanado_inmune_en_curso() {
     );
 }
 
+/// CAPITAL-UNICO V3 (opción A pura) — aplica al arena el arranque del pico de
+/// un espacio (`drawdown::decidir_arranque_pico`, que sólo lee). Con
+/// `cambio_de_espacio` (transición que cambió de verdad la cuenta o el venue)
+/// el pico en memoria del espacio anterior se descarta primero. Devuelve
+/// (pico ilegible, marca de la definición pendiente).
+fn aplicar_arranque_pico(
+    arena: &quantum_arena::GlobalArena,
+    rutas: &risk_engine::drawdown::RutasPico,
+    cambio_de_espacio: bool,
+) -> (bool, bool) {
+    let arranque = risk_engine::drawdown::decidir_arranque_pico(rutas);
+    for aviso in &arranque.avisos {
+        telemetry_server::telemetry_log!("⚠️ [IMMUNE] {}", aviso);
+    }
+    // CAPITAL-UNICO V4J (punto 5): con el libro derivado el pico es el de la equity del puente:
+    // nace vacio (sin foto no se escribe) salvo el pico persistido compatible de este espacio.
+    if !cambio_de_espacio && arena.config.dimensionable_derivado.load(Ordering::Acquire) {
+        arena.pico_capital.store(0.0, Ordering::Release);
+    }
+    if cambio_de_espacio {
+        arena.pico_capital.store(0.0, Ordering::Release);
+        arena.pico_ilegible.store(false, Ordering::Release);
+        telemetry_server::telemetry_log!(
+            "🛡️ [IMMUNE] la cuenta o el venue cambiaron: el pico pasa a {}",
+            rutas.pico.display()
+        );
+    }
+    // V4J (punto 5): una marca de otra magnitud (legado) se reescribe con la vigente tras el
+    // primer pico guardado de esta magnitud.
+    let mut marca_pendiente = !risk_engine::drawdown::marca_vigente(&rutas.marca);
+    let mut ilegible = false;
+    match arranque.carga {
+        risk_engine::drawdown::CargaPico::Ausente if !arranque.rearmar_stops => {
+            telemetry_server::telemetry_log!(
+                "🛡️ [IMMUNE] Pico nuevo en {} (espacio sin pico propio): nace vacío, el primer ciclo guarda el capital actual; el freno duro en stops se conserva.",
+                rutas.pico.display()
+            );
+        }
+        risk_engine::drawdown::CargaPico::Leido(guardado) => {
+            let pico = risk_engine::drawdown::registrar_pico(&arena.pico_capital, guardado);
+            telemetry_server::telemetry_log!(
+                "🛡️ [IMMUNE] pico del capital restaurado: ${:.4} (guardado ${:.4})",
+                pico,
+                guardado
+            );
+        }
+        risk_engine::drawdown::CargaPico::Ilegible(m) => {
+            ilegible = true;
+            marca_pendiente = false;
+            arena.pico_ilegible.store(true, Ordering::Relaxed);
+            telemetry_server::telemetry_log!(
+                "🚨 [IMMUNE] pico del capital ILEGIBLE ({}): no entran posiciones nuevas y el archivo no se sobrescribe hasta que el operador lo repare o lo retire.",
+                m
+            );
+        }
+        risk_engine::drawdown::CargaPico::Ausente => {
+            // F1-011: pico retirado por el operador (hay marca de la
+            // definición) -> rearme limpio de contadores en stops sin
+            // destruir el estado aprendido de los modelos.
+            arena.resultado_en_stops.store(0.0, Ordering::Relaxed);
+            arena.pico_en_stops.store(0.0, Ordering::Relaxed);
+            arena.reset_ventana_stops();
+            telemetry_server::telemetry_log!(
+                "🛡️ [IMMUNE] Archivo de pico retirado por el operador: freno duro de stops rearmado a 0.0"
+            );
+        }
+    }
+    // CAPITAL-UNICO V4K (F6): el pico persistido de este ambito ya esta aplicado (o vetado por
+    // ilegible): desde aqui la equity del puente vuelve a ser evidencia lista del freno y de Risk.
+    risk_engine::drawdown::pico_restaurado(arena);
+    (ilegible, marca_pendiente)
+}
+
 /// I-10 (N19): un intento del aplanado del sistema inmune, el del disparo o
 /// un reintento. Lo anota en `reintento`, que decide cuándo toca el
 /// siguiente si no se completó. `reloj` es el reloj monótono del inmune: el
@@ -441,7 +762,17 @@ async fn aplanado_inmune(
     // Sin consumir su confirmación, un SL o TP local posterior se aprendía
     // como cierre real a un precio inventado. En un reintento consume las
     // que se hayan confirmado desde el intento anterior.
-    let consumidas = arena.consume_exchange_confirmations();
+    // CAPITAL-UNICO V4L (L-F6): el consumo queda ordenado con el relevo (candado de escritor del
+    // plano): tras un relevo a otro ambito, las ranuras son del sucesor y no se consumen.
+    let consumidas = match execution_engine::aplanado_inmune::permiso_de_consumo(arena) {
+        Some(_permiso) => arena.consume_exchange_confirmations(),
+        None => {
+            telemetry_server::telemetry_log!(
+                "🛡️ [SISTEMA INMUNE] aplanado de un ambito patrimonial anterior: no consume confirmaciones del sucesor; opera solo sobre su ejecutor."
+            );
+            0
+        }
+    };
     let resultado = {
         // CL-44b: el vigilante no audita mientras se aplana (re-armaba
         // piernas que quedaban huérfanas).
@@ -458,14 +789,19 @@ async fn aplanado_inmune(
     };
     let ahora_ms = reloj.elapsed().as_millis() as u64;
     let tras = reintento.registrar(&resultado, ahora_ms);
+    // CABLEADOV7 §3: cierres del intento (segundo componente de Ok) al embudo,
+    // observados por referencia; un Err no aporta conteo. El reintento y su
+    // manejo de errores siguen igual.
+    let _ = registrar_aplanado_inmune_en_embudo(&EMBUDO_HOST, &resultado, epoch_ms_host());
     let intento = reintento.intentos();
     match &resultado {
         Ok((cancelaciones, positions)) => telemetry_server::telemetry_log!(
-            "🧹 [SISTEMA INMUNE] Aplanado (intento {}): {} cancelaciones de órdenes, {} posiciones cerradas, {} ranuras dejan de contar como reales. Rearme manual: si fue por drawdown, reiniciar no basta (el pico se guarda); hay que retirar pico_capital.txt del entorno, que acepta el capital actual como nuevo pico.",
+            "🧹 [SISTEMA INMUNE] Aplanado (intento {}): {} cancelaciones de órdenes, {} posiciones cerradas, {} ranuras dejan de contar como reales. Rearme manual: si fue por drawdown, reiniciar no basta (el pico se guarda); hay que retirar {} del entorno, que acepta el capital actual como nuevo pico.",
             intento,
             cancelaciones,
             positions,
-            consumidas
+            consumidas,
+            quantum_arena::paths::env_data_path(&risk_engine::drawdown::archivo_pico())
         ),
         Err(e) if tras == TrasAplanado::Frenado => {
             // Un baneo 418 puede durar minutos: un aviso por minuto, no uno
@@ -509,18 +845,30 @@ async fn ensure_position_protected(
     entry_tau_ms: u64,
     tag: &str,
 ) -> ProtectionAudit {
-    let legs = executor.fetch_open_algo_orders(symbol).await.unwrap_or_default();
+    let legs = match executor.fetch_open_algo_orders(symbol).await {
+        Ok(legs) => legs,
+        Err(e) => {
+            quantum_arena::protection_health::mark_dirty();
+            telemetry_server::telemetry_log!(
+                "⚠️ [{}] {} cobertura DESCONOCIDA ({}): cero nuevas piernas hasta reconciliación",
+                tag,
+                symbol,
+                e
+            );
+            return ProtectionAudit {
+                tp_gap: 0.0,
+                sl_gap: 0.0,
+                evidence_unknown: true,
+            };
+        }
+    };
     let want_side = if is_long { "LONG" } else { "SHORT" };
     let mut tp_covered = 0.0f64;
     let mut sl_covered = 0.0f64;
     for a in &legs {
-        let side_ok = a.position_side == want_side
-            || a.position_side == "BOTH"
-            || a.position_side.is_empty();
-        let live = matches!(
-            a.algo_status.as_str(),
-            "NEW" | "TRIGGERING" | "TRIGGERED"
-        );
+        let side_ok =
+            a.position_side == want_side || a.position_side == "BOTH" || a.position_side.is_empty();
+        let live = matches!(a.algo_status.as_str(), "NEW" | "TRIGGERING" | "TRIGGERED");
         if !side_ok || !live {
             continue;
         }
@@ -535,6 +883,7 @@ async fn ensure_position_protected(
         return ProtectionAudit {
             tp_gap: pos_qty - tp_covered,
             sl_gap: pos_qty - sl_covered,
+            evidence_unknown: false,
         };
     };
     let tp_gap = (pos_qty - tp_covered).max(0.0);
@@ -543,6 +892,7 @@ async fn ensure_position_protected(
         return ProtectionAudit {
             tp_gap: 0.0,
             sl_gap: 0.0,
+            evidence_unknown: false,
         }; // protegida
     }
     if entry_price <= 0.0 {
@@ -554,6 +904,7 @@ async fn ensure_position_protected(
         return ProtectionAudit {
             tp_gap,
             sl_gap,
+            evidence_unknown: false,
         };
     }
     let (tp_price, sl_price) =
@@ -565,6 +916,7 @@ async fn ensure_position_protected(
     let mut audit = ProtectionAudit {
         tp_gap,
         sl_gap,
+        evidence_unknown: false,
     };
     // Precio VIVO del arena para el reintento -2021: cuando la posición
     // deriva más allá del nivel del genoma calculado desde el ENTRY, el
@@ -603,40 +955,50 @@ async fn ensure_position_protected(
                 Ok(()) => {
                     telemetry_server::telemetry_log!(
                         "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag, symbol, tp_gap, trig, tp_covered, pos_qty
+                        tag,
+                        symbol,
+                        tp_gap,
+                        trig,
+                        tp_covered,
+                        pos_qty
                     );
                     audit.tp_gap = 0.0;
                     break;
                 }
-                Err(e) if intent == 0 && e.contains("-2021") => {
-                    match live_price {
-                        Some(cur) => {
-                            trig = if is_long {
-                                cur * (1.0 + frac_tp)
-                            } else {
-                                cur * (1.0 - frac_tp)
-                            };
-                            telemetry_server::telemetry_log!(
-                                "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                                tag, symbol, tp_price, trig
-                            );
-                        }
-                        None => {
-                            telemetry_server::telemetry_log!(
-                                "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
-                                tag, symbol, e
-                            );
-                            break;
-                        }
+                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
+                    Some(cur) => {
+                        trig = if is_long {
+                            cur * (1.0 + frac_tp)
+                        } else {
+                            cur * (1.0 - frac_tp)
+                        };
+                        telemetry_server::telemetry_log!(
+                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
+                            tag,
+                            symbol,
+                            tp_price,
+                            trig
+                        );
                     }
-                }
+                    None => {
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
+                            tag,
+                            symbol,
+                            e
+                        );
+                        break;
+                    }
+                },
                 Err(e) => {
                     // B3.5b: evidencia positiva de rechazo para el
                     // escalado (los fallos de red no cuentan).
                     let _ = quantum_arena::protection_health::note_rejection(symbol, &e);
                     telemetry_server::telemetry_log!(
                         "⚠️ [{}] top-up TP {} falló: {}",
-                        tag, symbol, e
+                        tag,
+                        symbol,
+                        e
                     );
                     break;
                 }
@@ -664,40 +1026,50 @@ async fn ensure_position_protected(
                 Ok(()) => {
                     telemetry_server::telemetry_log!(
                         "🛡️ [{}] SL re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag, symbol, sl_gap, trig, sl_covered, pos_qty
+                        tag,
+                        symbol,
+                        sl_gap,
+                        trig,
+                        sl_covered,
+                        pos_qty
                     );
                     audit.sl_gap = 0.0;
                     break;
                 }
-                Err(e) if intent == 0 && e.contains("-2021") => {
-                    match live_price {
-                        Some(cur) => {
-                            trig = if is_long {
-                                cur * (1.0 - frac_sl)
-                            } else {
-                                cur * (1.0 + frac_sl)
-                            };
-                            telemetry_server::telemetry_log!(
-                                "↪️ [{}] SL de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                                tag, symbol, sl_price, trig
-                            );
-                        }
-                        None => {
-                            telemetry_server::telemetry_log!(
-                                "⚠️ [{}] top-up SL {} falló (-2021 sin precio vivo): {}",
-                                tag, symbol, e
-                            );
-                            break;
-                        }
+                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
+                    Some(cur) => {
+                        trig = if is_long {
+                            cur * (1.0 - frac_sl)
+                        } else {
+                            cur * (1.0 + frac_sl)
+                        };
+                        telemetry_server::telemetry_log!(
+                            "↪️ [{}] SL de {} reposicionado al precio vivo ({:.4} → {:.4})",
+                            tag,
+                            symbol,
+                            sl_price,
+                            trig
+                        );
                     }
-                }
+                    None => {
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [{}] top-up SL {} falló (-2021 sin precio vivo): {}",
+                            tag,
+                            symbol,
+                            e
+                        );
+                        break;
+                    }
+                },
                 Err(e) => {
                     // B3.5b: evidencia positiva de rechazo para el
                     // escalado (los fallos de red no cuentan).
                     let _ = quantum_arena::protection_health::note_rejection(symbol, &e);
                     telemetry_server::telemetry_log!(
                         "⚠️ [{}] top-up SL {} falló: {}",
-                        tag, symbol, e
+                        tag,
+                        symbol,
+                        e
                     );
                     break;
                 }
@@ -720,11 +1092,138 @@ static SYMBOL_SUSPENDED_UNTIL: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// CAPITAL-UNICO V4E (P1-b, INV-5; P1-c, INV-6): el publicador del puente de
+/// la cuenta. Corre bajo el mutex del puente (orden de candados: puente y
+/// después la sesión OMS, el mismo de la transición) y no vuelve a entrar en él.
+///
+/// - Con `veta`: el veto de entradas se alza.
+/// - En el alza (`saldo`): si el testigo vigente del OMS es de la sesión de la
+///   era (`p.sesion`), `publish_current_balance` publica el saldo dimensionable
+///   (arena y espejo del freno) y DESPUÉS, en este mismo paso, se suelta el veto
+///   (`Release`; Risk lo adquiere antes de leer el saldo). Si la sesión ya no es
+///   esa, nada se publica y el veto sigue.
+/// - CAPITAL-UNICO V4G (INV-B): sin `veta`, en CADA cambio (también con la
+///   admisión ya abierta), el saldo aceptado vigente (`p.vigente`) llega al
+///   saldo dimensionable en este mismo paso: el libro del arena
+///   ([`quantum_arena::dimensionable::LibroDimensionable`], bajo la puerta de
+///   publicación) deriva `unified_capital = saldo aceptado - reservas que el
+///   exchange aún no refleja`. Si no puede llegar (la sesión OMS ya no es la de
+///   la era), la admisión se veta y el puente lo vuelve a ofrecer.
+///   Orden de candados: puente, sesión OMS, puerta.
+/// - V4G (RED de Codex `red_risk_no_admite_saldo_anterior_si_publicador_espera_puerta`):
+///   mientras el saldo ya aceptado espera la puerta, la admisión queda vetada;
+///   el espejo del freno se escribe después del libro.
+fn publicar_capital_de_sesion(
+    oms: &quantum_engine::host_oms::OmsSession,
+    arena: &quantum_arena::GlobalArena,
+    espejo: &AtomicU64,
+    p: &execution_engine::puente_cuenta::Publicacion,
+) -> bool {
+    // V4H (INV-G): un veto del puente posterior a un cierre externo habilita que el saldo que
+    // entregue al soltar (una REST pedida despues) suelte el veto del libro.
+    if p.veta {
+        arena
+            .config
+            .entry_publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .veto_del_puente();
+    }
+    let suelto = match (p.veta, p.vigente) {
+        (true, _) | (false, None) => false,
+        (false, Some((saldo, marca))) => {
+            arena.capital_incompleto.store(true, Ordering::Release);
+            let token = oms.snapshot_token();
+            token.generation() == p.sesion
+                && oms.publish_current_balance(&token, saldo, |balance| {
+                    let mut libro = arena
+                        .config
+                        .entry_publication_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // V4H (INV-D): el orden por marca vale dentro de la era y la sesion.
+                    libro.fijar_alcance(p.era, p.sesion);
+                    libro.saldo_aceptado(arena, balance, marca);
+                    drop(libro);
+                    espejo.store(balance.to_bits(), Ordering::Relaxed);
+                })
+        }
+    };
+    arena.capital_incompleto.store(!suelto, Ordering::Release);
+    suelto
+}
+
 fn suspend_symbol_until(symbol: &str, until_ms: u64) {
     SYMBOL_SUSPENDED_UNTIL
         .lock()
         .unwrap()
         .insert(symbol.to_string(), until_ms);
+}
+
+/// DEMO-B: la evidencia del roster que la guarda diaria congela al abrir el dia. El host tiene UNA
+/// envolvente para la cuenta (no una por simbolo): el roster es esa entrada (win rate medio del
+/// posterior y n neto). Sin guarda (otros perfiles) no hace nada.
+fn publicar_evidencia_diaria(
+    guarda: &Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>>,
+    envolvente: &risk_engine::kelly_envelope::RiskEnvelope,
+) {
+    if let Some(g) = guarda {
+        g.publicar_evidencia(vec![(envolvente.posterior.mean(), envolvente.posterior.n())]);
+    }
+}
+
+/// CAPITAL-UNICO V4I (INV-D): identidad estable de la cuenta del ejecutor (venue y clave publica;
+/// nunca el secreto). El libro del dimensionable empieza de cero si cambia: nada leido en otra
+/// cuenta ordena ni prueba inclusion en esta.
+fn identidad_de_cuenta(testnet: bool, clave_publica: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    testnet.hash(&mut h);
+    clave_publica.hash(&mut h);
+    h.finish()
+}
+
+/// CAPITAL-UNICO V4I (INV-D): el libro entro en un suelo sin marca (o espera la evidencia de un
+/// cierre externo): se pide evidencia perdida al puente (veta hasta una REST pedida despues) fuera
+/// de su mutex, en un hilo aparte, porque el publicador corre dentro de el.
+fn pedir_evidencia_si_espera(arena: &quantum_arena::GlobalArena, puente: &std::sync::Weak<execution_engine::puente_cuenta::PuenteCuenta>) {
+    let espera = arena
+        .config
+        .entry_publication_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .espera_evidencia();
+    if espera {
+        if let Some(puente) = puente.upgrade() {
+            std::thread::spawn(move || {
+                let _ = puente.evidencia_perdida(puente.era());
+            });
+        }
+    }
+}
+
+/// CORR-T1 (N1 CODEX2, T1): veto previo al envío de una entrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VetoPrevioAlEnvio {
+    /// Apalancamiento 0: la envolvente bayesiana no sostiene el riesgo mínimo.
+    Envolvente,
+    /// B3.6: el símbolo está suspendido por el breaker de fees.
+    FeeBreaker,
+}
+
+/// CORR-T1: los dos primeros vetos previos al envío, en su orden (antes en línea en la decisión
+/// de envío; la purga pendiente sigue en línea después, contrato I-9). Sólo nuevas entradas:
+/// posiciones vivas y sus brackets no pasan por aquí.
+fn veto_previo_al_envio(exec_leverage: u32, simbolo: &str) -> Option<VetoPrevioAlEnvio> {
+    if exec_leverage == 0 {
+        return Some(VetoPrevioAlEnvio::Envolvente);
+    }
+    // B3.6 — veto del breaker de fees: el símbolo demostró (contabilidad del exchange) que no
+    // paga su propia fricción.
+    if is_symbol_suspended(simbolo) {
+        return Some(VetoPrevioAlEnvio::FeeBreaker);
+    }
+    None
 }
 
 fn is_symbol_suspended(symbol: &str) -> bool {
@@ -949,12 +1448,180 @@ struct RecoveredContext {
     age_hours: f64,
 }
 
+// ── PARCHE r1 (escrituras de fondo): 0 escrituras síncronas a disco en el
+// camino de órdenes. Copia el patrón vigente del repo (trade-fills-io en
+// crates/execution-engine/src/trade_accounting.rs:221-271 y
+// dark-alpha-dataset-writer en crates/god-engine-core/src/dataset_recorder.rs):
+// canal acotado, try_send no bloqueante, contador de descartes y hilo
+// escritor propio. DURABILIDAD: las posiciones tras una caída se restauran del
+// EXCHANGE (FASE 5, reconcile con positionRisk); el diario sólo recupera τ/ml
+// y sin él la re-protección cae al piso espectral conservador (ancla rápida),
+// así que una línea pendiente en el canal degrada el contexto, no la posición.
+const DIARIO_COLA_CAPACIDAD: usize = 1024;
+
+/// Mensaje del escritor de fondo: una línea para una ruta, o el comprobante
+/// de drenado del apagado.
+enum DiarioMsg {
+    Linea {
+        ruta: std::path::PathBuf,
+        linea: String,
+    },
+    Volcar(std::sync::mpsc::Sender<()>),
+}
+
+/// Líneas descartadas por canal lleno o escritor muerto (nunca se bloquea el
+/// hilo de órdenes por el diario).
+static DIARIO_DESCARTADAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marca (ms de reloj) del último aviso de descarte: máx. 1 aviso por minuto.
+static DIARIO_ULTIMO_AVISO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static DIARIO_TX: std::sync::LazyLock<std::sync::mpsc::SyncSender<DiarioMsg>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DiarioMsg>(DIARIO_COLA_CAPACIDAD);
+        // Hilo demonio por diseño: el proceso vive mientras el motor viva.
+        let spawned = std::thread::Builder::new()
+            .name("position-journal-io".to_string())
+            .spawn(move || drenar_diario_en_hilo(rx));
+        if let Err(ref e) = spawned {
+            telemetry_server::telemetry_log!(
+                "⚠️ [DIARIO] no se pudo lanzar el hilo position-journal-io ({}): las líneas del diario se descartan contadas",
+                e
+            );
+        }
+        tx
+    });
+
+/// Bucle del escritor de fondo: handle de archivo abierto UNA vez por ruta y
+/// `write_all` por línea, SIN BufWriter: el lector vivo
+/// `last_journal_entry_px` (trade_accounting.rs:384) firma el archivo por
+/// (mtime, len) y un búfer retrasaría esa firma.
+fn drenar_diario_en_hilo(rx: std::sync::mpsc::Receiver<DiarioMsg>) {
+    use std::io::Write;
+    let mut handles: std::collections::HashMap<std::path::PathBuf, std::fs::File> =
+        std::collections::HashMap::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            DiarioMsg::Linea { ruta, linea } => {
+                let escrito = handles
+                    .get_mut(&ruta)
+                    .is_some_and(|f| f.write_all(linea.as_bytes()).is_ok());
+                if !escrito {
+                    // Primera línea de la ruta, o handle podrido (disco caído
+                    // y vuelto): abrir una vez más y reintentar esa línea.
+                    if let Some(dir) = ruta.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Ok(f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&ruta)
+                    {
+                        handles.insert(ruta.clone(), f);
+                        if let Some(f) = handles.get_mut(&ruta) {
+                            let _ = f.write_all(linea.as_bytes());
+                        }
+                    }
+                }
+            }
+            DiarioMsg::Volcar(ack) => {
+                // File::write_all ya está en el SO; el ack certifica que el
+                // canal quedó procesado hasta este punto.
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Encola una línea al escritor de fondo. `try_send`: nunca bloquea el hilo de
+/// órdenes; canal lleno o muerto ⇒ descarte contado y aviso (máx. 1/min).
+fn encolar_linea_diario(
+    tx: &std::sync::mpsc::SyncSender<DiarioMsg>,
+    ruta: &std::path::Path,
+    linea: String,
+) -> bool {
+    match tx.try_send(DiarioMsg::Linea {
+        ruta: ruta.to_path_buf(),
+        linea,
+    }) {
+        Ok(()) => true,
+        Err(_) => {
+            let n = DIARIO_DESCARTADAS.fetch_add(1, Ordering::Relaxed) + 1;
+            aviso_diario_limitado(n);
+            false
+        }
+    }
+}
+
+/// Aviso de descartes del diario, como máximo una vez por minuto.
+fn aviso_diario_limitado(n: u64) {
+    let ahora_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let ultimo = DIARIO_ULTIMO_AVISO_MS.load(Ordering::Relaxed);
+    if ahora_ms.saturating_sub(ultimo) >= 60_000
+        && DIARIO_ULTIMO_AVISO_MS
+            .compare_exchange(ultimo, ahora_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        telemetry_server::telemetry_log!(
+            "⚠️ [DIARIO] canal del escritor lleno o muerto: {} líneas descartadas; el arranque reconcilia con el exchange y el contexto espectral cae al piso conservador",
+            n
+        );
+    }
+}
+
+/// Drenado del diario para el apagado ordenado y la compactación del arranque:
+/// encola un comprobante detrás de todo lo pendiente y espera el ack. Acotado
+/// (5 s de reintento + 5 s de ack): nunca cuelga el cierre.
+fn drenar_diario_de_posicion() -> bool {
+    let tx = &*DIARIO_TX;
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    let plazo = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < plazo {
+        match tx.try_send(DiarioMsg::Volcar(ack_tx.clone())) {
+            Ok(()) => {
+                return ack_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    false
+}
+
 /// B2.7 — DIARIO DE CONTEXTO de una entrada confirmada: la τ con la que se
 /// dimensionó la ranura y el ml que la motivó, para re-protegerla con rigor
 /// espectral tras un reinicio (`recover_position_context`). CL-45b: con la
 /// cantidad llenada y la τ de la ranura de ESTA reserva; antes, la cantidad
 /// pedida y la τ de la primera ranura abierta del lado.
 fn anotar_diario_de_posicion(
+    arena: &quantum_arena::GlobalArena,
+    reserva: &god_engine_core::entry_reservation::EntryReservation,
+    symbol: &str,
+    is_long: bool,
+    qty: f64,
+    px: f64,
+) {
+    let ruta = quantum_arena::paths::env_data_path("position_journal.jsonl");
+    anotar_diario_de_posicion_en(
+        std::path::Path::new(&ruta),
+        arena,
+        reserva,
+        symbol,
+        is_long,
+        qty,
+        px,
+    );
+}
+
+fn anotar_diario_de_posicion_en(
+    ruta: &std::path::Path,
     arena: &quantum_arena::GlobalArena,
     reserva: &god_engine_core::entry_reservation::EntryReservation,
     symbol: &str,
@@ -982,11 +1649,9 @@ fn anotar_diario_de_posicion(
             .as_millis(),
         symbol, is_long, qty, px, tau_ms, ml
     );
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(quantum_arena::paths::env_data_path("position_journal.jsonl"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, jr.as_bytes()));
+    // PARCHE r1: la syscall de disco (open+write_all por entrada) sale del
+    // hilo de órdenes; el escritor de fondo abre el archivo UNA vez por ruta.
+    let _ = encolar_linea_diario(&DIARIO_TX, ruta, jr);
 }
 
 /// B2.7: lee el position_journal.jsonl del entorno (CL-48) y devuelve el ÚLTIMO registro que
@@ -994,9 +1659,10 @@ fn anotar_diario_de_posicion(
 /// entrada. Tolerante a diario ausente/corrupto (None ⇒ el llamador usa el
 /// piso espectral conservador).
 fn recover_position_context(symbol: &str, is_long: bool) -> Option<RecoveredContext> {
-    let content =
-        std::fs::read_to_string(quantum_arena::paths::env_data_path("position_journal.jsonl"))
-            .ok()?;
+    let content = std::fs::read_to_string(quantum_arena::paths::env_data_path(
+        "position_journal.jsonl",
+    ))
+    .ok()?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1068,12 +1734,18 @@ fn record_emergency_close(
     // Shared direction convention: a long gains when exit > entry.
     // This remains a local estimate, NOT fill-confirmed accounting evidence.
     let pnl_gross = match execution_engine::trade_accounting::checked_gross_pnl(
-        was_long, entry_price, exit_price, qty,
+        was_long,
+        entry_price,
+        exit_price,
+        qty,
     ) {
         Ok(pnl) => pnl,
         Err(reason) => {
             quantum_arena::protection_health::mark_dirty();
-            telemetry_engine::telemetry_err!("[EMERGENCY ACCOUNTING] numeric evidence unavailable: {:?}; no fabricated outcome", reason);
+            telemetry_engine::telemetry_err!(
+                "[EMERGENCY ACCOUNTING] numeric evidence unavailable: {:?}; no fabricated outcome",
+                reason
+            );
             return;
         }
     };
@@ -1098,6 +1770,9 @@ fn record_emergency_close(
 }
 
 fn compact_position_journal() {
+    // PARCHE r1: drenar el escritor de fondo antes de leer, para no compactar
+    // por encima de líneas aún pendientes en el canal.
+    let _ = drenar_diario_de_posicion();
     const COMPACT_THRESHOLD: usize = 500;
     let path = quantum_arena::paths::env_data_path("position_journal.jsonl");
     let Ok(content) = std::fs::read_to_string(&path) else {
@@ -1116,7 +1791,10 @@ fn compact_position_journal() {
             continue;
         };
         let key = (
-            v.get("sym").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            v.get("sym")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             v.get("long").and_then(|x| x.as_bool()).unwrap_or(false),
         );
         let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -1149,10 +1827,299 @@ fn compact_position_journal() {
     }
 }
 
+// ── D110 (DEMO V2, PARCHE r1): productor del ambito de arranque y del certificado de ciclos ──
+// La Demo en Testnet fija la identidad con que el arranque de Produccion compara el recibo v2
+// (ambito_arranque.json) y, al cerrar la ventana, produce el recibo (evidencia_ciclos_v2.json).
+
+/// D110: duracion de la ventana de certificacion de la Demo en Testnet, fijada por el encargo
+/// del productor del ambito y del certificador de 30 ciclos (90 minutos). Es la ventana que el
+/// ambito declara y a la que el recibo debe cuadrar exacto.
+const VENTANA_CERTIFICACION_DEMO_MS: u64 = 90 * 60 * 1_000;
+
+/// D110: SHA256 de unos bytes, en hex lowercase (el mismo formato que `hash_de` del recibo).
+fn sha256_de_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// D110: SHA256 del binario en ejecucion, leyendo `current_exe` (patron del medidor del camino
+/// caliente). Sin binario legible no hay ambito (fail-closed), nunca un hash parcial.
+fn sha256_del_ejecutable() -> Option<String> {
+    std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| sha256_de_bytes(&b))
+}
+
+/// D110: cantidad del venue (f64 del transporte) a la escala de cantidad 1e-8, SOLO si el valor
+/// es exactamente representable en esa escala. La reconstruccion de ciclos no admite una cantidad
+/// redondeada: si no cabe, `None` (N/D), nunca un cero a ojo.
+fn e8_exacto(x: f64) -> Option<i64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let escalado = x * 1e8;
+    let redondeado = escalado.round();
+    if redondeado >= i64::MAX as f64 || redondeado <= i64::MIN as f64 {
+        return None;
+    }
+    let e8 = redondeado as i64;
+    (e8 as f64 / 1e8 == x).then_some(e8)
+}
+
+/// D110: foto de borde de positionRisk por simbolo. En hedge el venue trae una fila por pierna y
+/// la SHORT con signo negativo: se guarda su magnitud. Una fila con lado desconocido, signo
+/// inconsistente o cantidad fuera de la escala invalida la FOTO ENTERA (`None`:
+/// `FotoBordeAusente`), nunca esa pierna a cero: la foto incompleta no prueba el plano.
+fn foto_de_position_risk(
+    filas: &[execution_engine::reconciliation::PositionRiskEntry],
+) -> Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> {
+    let mut fotos: std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto> =
+        std::collections::BTreeMap::new();
+    for f in filas {
+        if f.symbol.is_empty() {
+            return None;
+        }
+        let foto = fotos.entry(f.symbol.clone()).or_default();
+        match f.position_side.as_str() {
+            "BOTH" => foto.both_e8 = e8_exacto(f.position_amt)?,
+            "LONG" => {
+                let q = e8_exacto(f.position_amt)?;
+                if q < 0 {
+                    return None;
+                }
+                foto.long_e8 = q;
+            }
+            "SHORT" => {
+                let q = e8_exacto(f.position_amt)?;
+                if q > 0 {
+                    return None;
+                }
+                foto.short_e8 = -q;
+            }
+            _ => return None,
+        }
+    }
+    Some(fotos)
+}
+
+/// D110 (parche r1) + DINERO-EXACTO r1 (Anexo F): `EntradaCiclos` de la Demo en
+/// Testnet al cerrar la ventana, con el dinero del venue como TEXTO DECIMAL EXACTO:
+/// - CAJA: filas exactas de `fuente_caja` (registradas por `fetch_income_page` desde el
+///   body crudo de /fapi/v1/income). El importe viaja como `DecimalExacto` con su causa
+///   N/D si el venue mando un numero JSON sin texto (CICLOS-3 C6), nunca un f64.
+/// - FILLS: fuente por fill con identidad (simbolo, orderId, tradeId) e importes exactos
+///   (`fuente_fills`: `on_order_trade_update` solo ENCOLA, r1b D1; registra un hilo de fondo
+///   y `ventana` drena antes de leer). Canal WS:
+///   `cobertura_fills_completa` sigue false en r1 (la reconciliacion REST de fills que
+///   acredita continuidad/paginacion es el paso siguiente), asi que sin esa acreditacion
+///   el recibo sigue N/D: fail-closed, nunca cobertura inventada.
+/// - SALDOS: `walletBalance` de borde con su texto exacto (`fetch_saldo_venue` sobre
+///   /fapi/v2/account): T0 se captura al fijar la ventana (junto a la foto T0) y T1 aqui.
+///
+/// El estado ND se escribe igual como diagnostico y la puerta sigue cerrada; VALIDO solo con
+/// cuadratura exacta.
+async fn entrada_ciclos_de_la_demo(
+    esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
+    foto_t0: Option<&std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>>,
+    saldo_t0: Option<quantum_engine::ciclos_completos::SaldoVenue>,
+    window_start: u64,
+    executor: &execution_engine::executor::OrderExecutor,
+) -> quantum_engine::ciclos_completos::EntradaCiclos {
+    let desde = esperado.ventana_desde_ms;
+    let hasta = esperado.ventana_hasta_ms;
+    let mut caja: Vec<quantum_engine::ciclos_completos::CajaVenue> = Vec::new();
+    for f in execution_engine::fuente_caja::ventana(desde, hasta) {
+        let tipo = match f.income_type.as_str() {
+            "REALIZED_PNL" => quantum_engine::ciclos_completos::TipoCaja::RealizedPnl,
+            "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
+            "FUNDING_FEE" => quantum_engine::ciclos_completos::TipoCaja::Funding,
+            "INSURANCE_CLEAR" => quantum_engine::ciclos_completos::TipoCaja::CargoForzoso,
+            t if risk_engine::drawdown::es_flujo_externo(t) => quantum_engine::ciclos_completos::TipoCaja::Externo,
+            // Tipo sin mapeo en r1: la fila no entra en la caja. Sin cobertura de fills
+            // acreditada el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el
+            // inventario completo de tipos del venue queda para el paso siguiente.
+            _ => continue,
+        };
+        let libro = quantum_engine::ciclos_completos::Libro {
+            entorno: esperado.ambito.entorno.clone(),
+            venue: esperado.ambito.venue.clone(),
+            cuenta: esperado.ambito.cuenta.clone(),
+            simbolo: f.symbol.clone(),
+        };
+        caja.push(quantum_engine::ciclos_completos::CajaVenue {
+            libro,
+            tipo,
+            tran_id: f.tran_id,
+            trade_id: f.trade_id.trim().parse().ok().filter(|t| *t != 0),
+            tiempo_ms: f.time,
+            asset: f.asset.clone(),
+            importe: f.importe,
+            tramo: None,
+        });
+    }
+    let foto_t1 = match executor.fetch_position_risk().await {
+        Ok(filas) => foto_de_position_risk(&filas),
+        Err(e) => {
+            telemetry_server::telemetry_log!("⚠️ [D110] foto T1 de positionRisk no disponible: {e}");
+            None
+        }
+    };
+    let saldo_t1 = match executor.fetch_saldo_venue().await {
+        Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+            asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+            importe,
+        }),
+        Err(e) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] saldo T1 de /fapi/v2/account no disponible: {e}"
+            );
+            None
+        }
+    };
+    // Fills WS de la ventana, con identidad e importes exactos. Un fill con pierna
+    // irreconocible se descarta con su aviso (evidencia degradada, no fabricada).
+    let fills: Vec<quantum_engine::ciclos_completos::FillVenue> =
+        execution_engine::fuente_fills::ventana(desde, hasta)
+            .into_iter()
+            .filter_map(|fill| fill_venue_de_ws(esperado, fill))
+            .collect();
+    quantum_engine::ciclos_completos::EntradaCiclos {
+        ambito: esperado.ambito.clone(),
+        // El pre-flight garantiza hedge (ensure_hedge_mode): fuera de el toda orden falla con
+        // -4061, asi que los fills de la ventana solo pueden ser hedge.
+        modo: quantum_engine::ciclos_completos::ModoPosicion::Hedge,
+        ventana_desde_ms: desde,
+        ventana_hasta_ms: hasta,
+        fills,
+        caja,
+        foto_t0: foto_t0.cloned(),
+        foto_t1,
+        // r1 no acredita paginacion ni continuidad de fills: la fuente es WS y no hay
+        // bitacora de cobertura (`CoberturaFillsIncompleta`, fail-closed).
+        cobertura_fills_completa: false,
+        // El funding si, cuando la pasada agotada del income (IngresosAgotados de esta misma
+        // iteracion) empieza antes que la ventana de certificacion: su ausencia queda acreditada.
+        cobertura_funding_completa: window_start <= desde,
+        saldo_t0,
+        saldo_t1,
+    }
+}
+
+/// DINERO-EXACTO r1: mapea un `FillExacto` de la fuente WS al `FillVenue` del
+/// certificado. Cantidad y precio van a la escala de cantidades (1e-8) SOLO si el
+/// exacto cabe sin redondeo (`en_unidades`); `rp` viaja como importe exacto; un
+/// importe ilegible llega con su causa N/D. Pierna (`ps`) irreconocible: el fill
+/// se descarta con aviso (no se fabrica una pierna).
+fn fill_venue_de_ws(
+    esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
+    fill: execution_engine::fuente_fills::FillExacto,
+) -> Option<quantum_engine::ciclos_completos::FillVenue> {
+    let lado = match fill.lado.as_str() {
+        "BUY" => Some(quantum_engine::ciclos_completos::Lado::Compra),
+        "SELL" => Some(quantum_engine::ciclos_completos::Lado::Venta),
+        _ => None,
+    };
+    let pierna = match fill.pierna.as_str() {
+        "BOTH" => quantum_engine::ciclos_completos::Pierna::Both,
+        "LONG" => quantum_engine::ciclos_completos::Pierna::Long,
+        "SHORT" => quantum_engine::ciclos_completos::Pierna::Short,
+        otro => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] fill {} (orden {}, trade {}) con positionSide irreconocible '{otro}': se descarta de la fuente por fill",
+                fill.simbolo,
+                fill.order_id,
+                fill.trade_id
+            );
+            return None;
+        }
+    };
+    let en_e8 = |r: &Result<
+        execution_engine::importe_venue::ImporteVenue,
+        execution_engine::importe_venue::CausaImporteNd,
+    >|
+     -> Option<i64> {
+        r.as_ref()
+            .ok()
+            .and_then(|i| i.valor.en_unidades(8))
+            .and_then(|v| i64::try_from(v).ok())
+    };
+    Some(quantum_engine::ciclos_completos::FillVenue {
+        libro: quantum_engine::ciclos_completos::Libro {
+            entorno: esperado.ambito.entorno.clone(),
+            venue: esperado.ambito.venue.clone(),
+            cuenta: esperado.ambito.cuenta.clone(),
+            simbolo: fill.simbolo.clone(),
+        },
+        trade_id: fill.trade_id,
+        order_id: fill.order_id,
+        lado,
+        pierna,
+        qty_e8: en_e8(&fill.qty),
+        precio_e8: en_e8(&fill.precio),
+        tiempo_ms: fill.tiempo_ms,
+        rp: fill.rp,
+        canal: quantum_engine::ciclos_completos::Canal::Ws,
+        causa: quantum_engine::ciclos_completos::CausaSalida::Normal,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 🛠️ [BOOTLOADER] Inicializar el entorno desde .env
-    dotenvy::dotenv().ok();
+    // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
+    // <perfil>` hace la verificacion previa (sin red, sin estado, sin ordenes) e imprime la
+    // tabla completa sin valores; si no, se evalua proceso + `.env` en memoria contra la
+    // lista blanca del perfil y solo lo blanqueado se publica al proceso despues de sellar.
+    let args_arranque: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(codigo) = quantum_engine::arranque_entorno::verificacion_previa(&args_arranque) {
+        std::process::exit(codigo);
+    }
+    let evaluacion_entorno = quantum_engine::arranque_entorno::evaluar_proceso();
+
+    // DEMO-A (contrato de arranque, especificacion Demo §A.2): perfil explicito, USE_TESTNET
+    // con lectura tolerante (D138), al menos una pareja de llaves de la familia del perfil y feed canonico, validados AQUI,
+    // antes del logger, de cualquier cliente, socket, OMS, puente, feed o pre-flight hedge. Un
+    // rechazo es UNA linea en stderr (campo y motivo, nunca valores) y codigo 2, sin transporte.
+    // ENTORNO v2: si rechaza, ademas se imprime la tabla entera (todos los conflictos, no solo
+    // el primero), nunca con valores.
+    let contexto_arranque = match &evaluacion_entorno.resultado {
+        Ok(ctx) => ctx.clone(),
+        Err(rechazo) => {
+            eprintln!("{}", rechazo.linea());
+            eprintln!("{}", evaluacion_entorno.tabla());
+            std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
+        }
+    };
+    // Lo que el `.env` trae y NO esta en la lista blanca del perfil se ignora: una linea de
+    // registro por nombre, nunca el valor.
+    for nombre in &evaluacion_entorno.ignoradas {
+        // El literal del estado de tabla (`ESTADO_IGNORADA`) es la misma raiz del
+        // mensaje: codigo, filtro y pruebas no divergen.
+        eprintln!(
+            "INFO {}_POR_PERFIL nombre={nombre}",
+            quantum_engine::arranque_entorno::ESTADO_IGNORADA
+        );
+    }
+    quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
+    // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
+    // (el proceso manda: dotenv nunca lo pisa, y aqui tampoco).
+    for (k, v) in evaluacion_entorno.exportaciones() {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(&k, v);
+        }
+    }
+    // D138: un flag booleano que ya trae el proceso se reescribe con su literal unico (mismo
+    // valor de verdad): los lectores del motor solo entienden "true"/"false".
+    for nombre in
+        std::iter::once("USE_TESTNET").chain(quantum_engine::arranque_entorno::FLAGS_AUXILIARES)
+    {
+        if let Some(v) = std::env::var_os(nombre) {
+            if let Ok(b) =
+                quantum_engine::arranque_entorno::booleano_tolerante(&v.to_string_lossy())
+            {
+                std::env::set_var(nombre, if b { "true" } else { "false" });
+            }
+        }
+    }
 
     // LG-11 (Línea G): `telemetry_log!` encola en vez de imprimir en el hilo
     // del bucle vivo (≈8,5 MB de cola; el consumidor duerme si está vacía).
@@ -1208,7 +2175,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TIENE PRIORIDAD sobre el .env real. Identidad demo: si se detecta,
     // telemetría roja — jamás debe llegar a mainnet (para producción:
     // LAUNCH_PRODUCTION.bat sin ese script).
-    if env::var("BINANCE_API_KEY").unwrap_or_default() == "shadow" {
+    // DEMO-A: la llave es la del contexto sellado (en Demo, BINANCE_API_KEY ya se rechazo).
+    if contexto_arranque.llave() == "shadow" {
         eprintln!("\x1b[31m🔴 [HOST-012][SHADOW-KEY] BINANCE_API_KEY=='shadow' detectada tras dotenvy — CLAVE 'shadow' CON PRIORIDAD SOBRE .env (identidad demo inyectada por run_god_engine.ps1). ESTE ENTORNO NO ES PRODUCCIÓN. NUNCA usar para mainnet: usar LAUNCH_PRODUCTION.bat sin ese script.\x1b[0m");
         telemetry_server::telemetry_log!(
             "🔴 [HOST-012][SHADOW-KEY] BINANCE_API_KEY=='shadow' tiene prioridad sobre .env — entorno DEMO inyectado por run_god_engine.ps1. NUNCA usar para mainnet: usar LAUNCH_PRODUCTION.bat sin ese script."
@@ -1216,44 +2184,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     telemetry_server::telemetry_log!("\n========================================================");
-    let args: Vec<String> = env::args().collect();
-    // FASE 28 + F5.2: El calentamiento cuántico es obligatorio. Siempre inicia en
-    // Demo/Testnet salvo --force-live CON armado humano explícito.
-    //
-    // PUERTA HUMANA DE MAINNET (Plan Maestro 7.4): --force-live solo activa
-    // producción si EXISTE el archivo físico `config_dir/MAINNET_ARMED`
-    // (creado a mano por el operador tras la certificación demo) y NO existe
-    // STOP_TRADING.LOCK. Un flag de CLI jamás volverá a ser suficiente para
-    // tocar capital real — el audit halló mainnet alcanzable tras 120 ticks.
-    let requested_live = args.contains(&"--force-live".to_string());
-    // H-2: MAINNET_ARMED con path centralizado (antes relativo al CWD —
-    // lanzar desde otro directorio degradaba silenciosamente a mainnet-sin-lock)
-    let mainnet_armed = std::path::Path::new(
-        &quantum_arena::paths::data_join("../../config_dir/MAINNET_ARMED")
-            .replace("data/../../", ""),
-    )
-    .exists()
-        || std::path::Path::new("config_dir/MAINNET_ARMED").exists();
-    let emergency_lock = operator_lock_exists();
-    let is_demo_mode = if requested_live && mainnet_armed && !emergency_lock {
+    // FASE 28 + F5.2 + PUERTA HUMANA DE MAINNET (Plan Maestro 7.4), DEMO-A: el modo sale del
+    // perfil sellado. `mainnet-live` exige `--force-live` una vez, `config_dir/MAINNET_ARMED` en la
+    // ruta canonica y ningun STOP_TRADING.LOCK; cualquier otra combinacion ya se rechazo arriba
+    // (antes caia en silencio a Demo).
+    let is_demo_mode = contexto_arranque.modo_demo();
+    if is_demo_mode {
         telemetry_server::telemetry_log!(
-            "🔴 [MODO PRODUCCION ARMADO] MAINNET_ARMED presente — fuego real AUTORIZADO por el operador."
+            "🧪 [ARRANQUE] perfil {}: modo Demo",
+            contexto_arranque.perfil().nombre()
         );
-        false
-    } else if requested_live {
-        if emergency_lock {
-            telemetry_server::telemetry_log!(
-                "🛑 [PUERTA MAINNET] STOP_TRADING.LOCK activo — --force-live IGNORADO. Modo demo."
-            );
-        } else {
-            telemetry_server::telemetry_log!(
-                "🛑 [PUERTA MAINNET] --force-live sin config_dir/MAINNET_ARMED — capital real PROHIBIDO hasta certificación (Plan 7.4). Cayendo a DEMO."
-            );
-        }
-        true
     } else {
-        true
-    };
+        telemetry_server::telemetry_log!(
+            "🔴 [MODO PRODUCCION ARMADO] perfil mainnet-live con MAINNET_ARMED — fuego real AUTORIZADO por el operador."
+        );
+    }
 
     // E3 — ENTORNO DE GENOMA por modo de operación: demo y producción
     // mantienen linajes SEPARADOS (y separados del backtest). Sin esto, el
@@ -1277,14 +2222,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // la puerta DemoVerify→ProductionMainnet permanece CERRADA (fail-closed):
     // nunca más transición inmediata sin métrica.
     if !is_demo_mode {
-        let ruta = quantum_arena::paths::env_data_path_for(true, "evidencia_demo.json");
-        let evidencia = std::fs::read_to_string(&ruta).ok().and_then(|txt| {
-            serde_json::from_str::<god_engine_core::orchestrator::EvidenciaDemo>(&txt).ok()
-        });
-        match evidencia {
-            Some(ev) => {
+        // CICLOS-2 (pedido 20261118-0535-cicloscompletos): la puerta solo consume el recibo v2 de
+        // CICLOS COMPLETOS, con version, ambito Testnet, estado y revocacion validos. El legado por
+        // filas (`evidencia_demo.json`) ya no autoriza: solo se anota como diagnostico.
+        let ruta_legado = quantum_arena::paths::env_data_path_for(true, "evidencia_demo.json");
+        if std::path::Path::new(&ruta_legado).exists() {
+            telemetry_server::telemetry_log!(
+                "📋 [ORCHESTRATOR] certificado legado por filas presente ({}): solo diagnostico, no autoriza Producción",
+                ruta_legado
+            );
+        }
+        let ruta = quantum_arena::paths::env_data_path_for(true, quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2);
+        match quantum_engine::ciclos_completos::cargar_evidencia_ciclos_v2(
+            std::path::Path::new(&ruta),
+            quantum_engine::ciclos_completos::AmbitoEsperado::del_arranque().as_ref(),
+        ) {
+            Ok(ev) => {
                 telemetry_server::telemetry_log!(
-                    "📋 [ORCHESTRATOR] certificado demo cargado: {} cierres, EV neto {:+.6} USDT/trade (mínimo {} cierres y EV > 0 para Producción)",
+                    "📋 [ORCHESTRATOR] certificado de ciclos v2 cargado: {} ciclos completos, EV neto {:+.6} USDT/ciclo (mínimo {} ciclos y EV > 0 para Producción)",
                     ev.cierres,
                     ev.ev_neto_por_trade,
                     god_engine_core::orchestrator::MIN_CIERRES_PARA_PROD
@@ -1294,10 +2249,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|e| e.into_inner())
                     .set_evidencia_demo(Some(ev));
             }
-            None => {
+            Err(motivo) => {
                 telemetry_server::telemetry_log!(
-                    "🔒 [ORCHESTRATOR] SIN certificado demo ({}): la puerta a Producción permanecerá cerrada — correr Demo primero",
-                    ruta
+                    "🔒 [ORCHESTRATOR] SIN certificado de ciclos v2 ({}: {:?}): la puerta a Producción permanecerá cerrada — correr Demo primero",
+                    ruta,
+                    motivo
                 );
             }
         }
@@ -1344,6 +2300,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|s| quantum_arena::symbol_registry::get_official_binance_spec(&s.to_uppercase()))
         .collect();
+    // DEMO_TEL (T1): antes de que `update_registry` consuma el vector.
+    // T2: la fuente es la semilla local `get_official_binance_spec` (tabla del
+    // registro), no `exchangeInfo`: `exchange_info=N/D` hasta que haya esa lectura.
+    for spec in &boot_specs {
+        telemetry_server::telemetry_log!(
+            "DEMO_TEL event=SYMBOL_SPEC symbol={} min_notional={:.4} tick_size={:.8} step_size={:.8} fuente=SEMILLA_LOCAL exchange_info=N/D",
+            spec.symbol, spec.min_notional, spec.tick_size, spec.step_size
+        );
+    }
     quantum_arena::symbol_registry::update_registry(boot_specs);
     telemetry_server::telemetry_log!(
         "🧬 [B3.38] Identidad registrada: {} símbolos del bootloader en orden de slot (core≡handler)",
@@ -1384,7 +2349,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     */
 
-
     // I-1b (Línea I): los streams del feed y sus URLs salen de
     // `data_ingest::rutas_feed` (fuente única): por símbolo `@trade` y
     // `@depth5` (categoría pública) y `@kline_1m` (mercado), más
@@ -1413,78 +2377,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (`Url::parse(..).expect`). Se valida aquí y, si no sirve, se ignora y
     // decide la selección por latencia. Sólo un host (con puerto opcional):
     // vacío, con esquema, ruta, consulta o credenciales no es un host.
-    let ws_env_valido = env::var("BEST_WS_ENDPOINT")
-        .ok()
-        .map(|ep| ep.trim().to_string())
-        .filter(|ep| {
-            let host = ep.split(':').next().unwrap_or("");
-            let valido = !host.is_empty()
-                && !ep.contains(['/', '?', '#', '@', ' ', '\\'])
-                && url::Url::parse(&format!("wss://{ep}/stream"))
-                    .map(|u| u.host_str() == Some(host))
-                    .unwrap_or(false);
-            if !valido {
-                telemetry_server::telemetry_log!(
-                    "⚠️ [WS] BEST_WS_ENDPOINT «{}» no es un host válido; se ignora",
-                    ep
-                );
-            }
-            valido
-        });
-    let initial_ws_host = if let Some(ep) = ws_env_valido {
-        ep
-    } else {
-        let is_env_testnet = env::var("USE_TESTNET")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            == "true";
-        if is_env_testnet {
-            "stream.binancefuture.com".to_string()
-        } else {
-            // CL-54 (hallazgo forense #202): sólo hosts USDⓈ-M. La lista
-            // incluía `dstream.binance.com` (COIN-M): si ganaba por latencia,
-            // los streams `<par>usdt@...` no existen allí, no llegaba ningún
-            // tick y el calentamiento no terminaba nunca. Misma lista que
-            // `data_pipeline::ws_client`.
-            let endpoints = vec!["fstream.binance.com", "fstream-auth.binance.com"];
-            let mut best_host = "fstream.binance.com".to_string();
-            let mut best_latency = u128::MAX;
-
-            let mut best_ip = String::new();
-            for ep in endpoints {
-                if let Ok(addrs) = tokio::net::lookup_host((ep, 443)).await {
-                    for addr in addrs {
-                        let start = tokio::time::Instant::now();
-                        if let Ok(_) = tokio::time::timeout(
-                            tokio::time::Duration::from_millis(500),
-                            tokio::net::TcpStream::connect(addr),
-                        )
-                        .await
-                        {
-                            let latency = start.elapsed().as_millis();
-                            if latency < best_latency {
-                                best_latency = latency;
-                                best_host = ep.to_string();
-                                best_ip = addr.ip().to_string();
-                            }
-                        }
-                    }
-                }
-            }
-            if !best_ip.is_empty() {
-                telemetry_server::telemetry_log!(
-                    "🚀 [LATENCY ACCELERATOR] Selected WS IP {} (Host: {}) with {}ms latency",
-                    best_ip,
-                    best_host,
-                    best_latency
-                );
-                best_host
-            } else {
-                best_host
-            }
-        }
-    };
+    // DEMO-A (A5): el host del feed es el canonico del perfil sellado (`BEST_WS_ENDPOINT`, si
+    // vino, ya se valido contra ese mismo literal antes de nada). Ya no hay seleccion por
+    // latencia ni un host elegido por sintaxis: CL-54 (solo USDⓈ-M) queda cumplido por
+    // construccion.
+    let initial_ws_host = contexto_arranque.host_feed().to_string();
     // I-1b (Línea I): una URL por categoría. La URL heredada sin categoría
     // (`wss://{host}/stream?streams=…`) sólo recibe en producción la
     // categoría pública: medido el 2026-10-24, cero velas y cero
@@ -1549,6 +2446,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         telemetry_server::telemetry_log!(
                             "🛑 [SHUTDOWN] Segundo ^C — salida forzada."
                         );
+                        // PARCHE r1: mejor esfuerzo de drenado de los
+                        // escritores de fondo antes de la salida forzada; los
+                        // drenados son acotados y no cuelgan la salida.
+                        let _ = drenar_diario_de_posicion();
+                        let _ = metacortex_engine::immune_system::drenar_traumas();
+                        let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
+                        // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+                        let _ = execution_engine::fuente_fills::drenar(
+                            execution_engine::fuente_fills::TOPE_DRENE,
+                        );
                         telemetry_server::macros::vaciar_telemetria(); // LG-11
                         std::process::exit(130);
                     }
@@ -1556,7 +2463,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "🛑 [SHUTDOWN] ^C recibido — drenando posiciones y estado..."
                     );
                     // despierta el event loop
-                    let _ = wake.try_send(data_ingest::cola_ws::MensajeWs::recibido_ahora(vec![0xFF]));
+                    let _ =
+                        wake.try_send(data_ingest::cola_ws::MensajeWs::recibido_ahora(vec![0xFF]));
                 }
             }
         });
@@ -1592,36 +2500,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
         if let Err(e) = lanzado {
-            telemetry_server::telemetry_log!("⚠️ [COLA-WS] monitor de contrapresión no lanzado: {}", e);
+            telemetry_server::telemetry_log!(
+                "⚠️ [COLA-WS] monitor de contrapresión no lanzado: {}",
+                e
+            );
         }
     }
 
     // FASE 3A: FETCH CLAVES Y CONEXIÓN API REST PARA CHEQUEO DE COMISIONES Y CAPITAL ANTES DEL WARMUP Y ENTRENAMIENTO
-    let mut testnet_key = env::var("TESTNET_API_KEY").unwrap_or_default();
-    let mut testnet_secret = env::var("TESTNET_SECRET_KEY").unwrap_or_default();
-    let mut mainnet_key = env::var("MAINNET_API_KEY").unwrap_or_default();
-    let mut mainnet_secret = env::var("MAINNET_SECRET_KEY").unwrap_or_default();
+    // DEMO-A (A3): las llaves salen SOLO del contexto sellado: una pareja completa de la familia
+    // del perfil (papel: ninguna). La otra familia queda vacia: el relevo no puede cambiar de
+    // venue ni de cuenta. Sin auto-mapeo entre nombres ni aviso de «ambas familias».
+    let (testnet_key, testnet_secret, mainnet_key, mainnet_secret) = if contexto_arranque.testnet() {
+        (
+            contexto_arranque.llave().to_string(),
+            contexto_arranque.secreto().to_string(),
+            String::new(),
+            String::new(),
+        )
+    } else {
+        (
+            String::new(),
+            String::new(),
+            contexto_arranque.llave().to_string(),
+            contexto_arranque.secreto().to_string(),
+        )
+    };
 
-    // Auto-map TESTNET keys
-    if testnet_key.is_empty() {
-        testnet_key = env::var("BINANCE_TESTNET_API_KEY").unwrap_or_default();
-        testnet_secret = env::var("BINANCE_TESTNET_SECRET_KEY").unwrap_or_default();
-    }
-    // Auto-map MAINNET keys from .env
-    if mainnet_key.is_empty() {
-        mainnet_key = env::var("BINANCE_API_KEY").unwrap_or_default();
-        mainnet_secret = env::var("BINANCE_SECRET_KEY").unwrap_or_default();
-    }
-
-    if testnet_key.is_empty() || mainnet_key.is_empty() {
-        telemetry_server::telemetry_log!("⚠️ [WARNING] TESTNET_API_KEY or MAINNET_API_KEY not found. Ensure both are set for seamless transition.");
-    }
-
-    let is_env_testnet = env::var("USE_TESTNET")
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase()
-        == "true";
+    let is_env_testnet = contexto_arranque.testnet();
     let (active_key, active_secret, is_testnet) = if is_env_testnet {
         telemetry_server::telemetry_log!(
             "🌐 [ENV DETECTED] Using BINANCE TESTNET for API connections."
@@ -1634,8 +2540,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (mainnet_key.clone(), mainnet_secret.clone(), false)
     };
 
-    let mut order_executor =
-        execution_engine::executor::OrderExecutor::new(active_key, active_secret, is_testnet);
+    // CAPITAL-UNICO V4I (INV-D): identidad de la cuenta de arranque (sin el secreto).
+    let cuenta_de_arranque = identidad_de_cuenta(is_testnet, &active_key);
+    // DEMO-A (A7): sin respaldo a `Client::new()` ni cabecera vacia: un cliente que no se puede
+    // construir con lo sellado es un rechazo del arranque (antes del primer transporte).
+    let mut order_executor = match execution_engine::executor::OrderExecutor::try_new(active_key, active_secret, is_testnet) {
+        Ok(ejecutor) => ejecutor,
+        Err(fallo) => {
+            let campo = match fallo {
+                execution_engine::client::FalloConstruccionCliente::ClienteHttp => "cliente_http",
+                execution_engine::client::FalloConstruccionCliente::CabeceraLlave => "cabecera_llave",
+            };
+            telemetry_server::macros::vaciar_telemetria();
+            eprintln!("{} campo={} motivo=INVALIDO perfil={}", quantum_engine::arranque_entorno::PREFIJO_RECHAZO, campo, contexto_arranque.perfil().nombre());
+            std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
+        }
+    };
     // D-700 (DÉCIMA OLA · auditoría integral): LA PUERTA HUMANA GOBIERNA EL
     // FUEGO REAL DESDE EL PRIMER EJECUTOR.
     //
@@ -1651,26 +2571,136 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ortogonal, sino la MISMA puerta de capital que decide `is_demo_mode`: en
     // testnet se opera nativamente contra su API; en mainnet sin armado humano,
     // papel local.
-    order_executor.set_paper_trading(is_demo_mode && !is_env_testnet);
-    if is_demo_mode && !is_env_testnet {
+    // DEMO-A: el papel es del perfil (`paper-testnet` y `paper-mainnet`), no una deduccion.
+    order_executor.set_paper_trading(contexto_arranque.papel());
+    if contexto_arranque.papel() {
         telemetry_server::telemetry_log!(
-            "🧻 [PUERTA MAINNET] Ejecutor en PAPEL local: sin MAINNET_ARMED no sale ninguna orden a la cuenta real."
+            "🧻 [PUERTA MAINNET] Ejecutor en PAPEL local (perfil {}): no sale ninguna orden a ninguna cuenta.",
+            contexto_arranque.perfil().nombre()
         );
     }
+    // DEMO-A: recibo sellado del arranque (sin valores de credenciales).
+    telemetry_server::telemetry_log!(
+        "{} cuenta={:016x}",
+        contexto_arranque.recibo(),
+        cuenta_de_arranque
+    );
     let exec = Arc::new(arc_swap::ArcSwap::from_pointee(order_executor));
     let oms_session = Arc::new(quantum_engine::host_oms::OmsSession::new(
         Arc::clone(&exec),
         Arc::clone(&oms_reconciled),
     ));
+    // DEMO-B (perdida diaria, especificacion Demo §B): solo en `demo-testnet`. Estado por cuenta
+    // (venue Testnet + identidad de la cuenta) y dia UTC, recuperado al arrancar (mismo dia: misma
+    // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
+    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
+        if contexto_arranque.es_demo_testnet() {
+            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
+                true,
+                &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
+            ));
+            let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
+                cuenta_de_arranque,
+                ruta,
+                quantum_engine::host_oms::reloj_utc_ms,
+            ));
+            let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
+            // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
+            let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
+                telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
+            }));
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] persistidor diario lanzado: {}",
+                persistidor
+            );
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
+                g.estado().is_some()
+            );
+            Some(g)
+        } else {
+            None
+        };
 
-    let initial_capital = loop {
-        match exec.load().fetch_account_balance().await {
-            Ok(bal) => {
+    // CAPITAL-UNICO V3 (P1.4, opción A pura): el espacio del pico es venue +
+    // cuenta (huella de la clave API) + definición. Ningún pico ajeno se adopta.
+    let espacio_pico = {
+        let clave = exec.load().client().api_key.load();
+        risk_engine::drawdown::espacio_pico(
+            is_testnet,
+            &risk_engine::drawdown::huella_cuenta(clave.as_bytes()),
+        )
+    };
+    risk_engine::drawdown::fijar_espacio_pico(&espacio_pico);
+    telemetry_server::telemetry_log!("🛡️ [IMMUNE] espacio del pico: {}", espacio_pico);
+
+    // CAPITAL-UNICO V2 (decisión 1 del coordinador; P1.1 y P1.4 de Codex QRA):
+    // un solo puente de la cuenta por proceso, compartido con el user-data
+    // stream. SALDO (walletBalance de USDT) siembra el arena y el tamaño;
+    // EQUITY (saldo + PnL no realizado de las posiciones con margen en USDT)
+    // es la observación del freno. V3: cada componente con su marca; el cero
+    // explícito de 3a llega al puente (plano de seguridad) aunque el arranque
+    // lo rechace como capital con que operar.
+    // CAPITAL-UNICO V4E (P1-c): la era 1 queda ligada a la sesión OMS vigente.
+    let puente_cuenta = Arc::new(execution_engine::puente_cuenta::PuenteCuenta::con_sesion(
+        oms_session.snapshot_token().generation(),
+    ));
+    // CAPITAL-UNICO V4F (P1-c): testigo de la sesión OMS. Toda escritura del
+    // puente lo comprueba bajo el mutex del puente, en el mismo paso: tras un
+    // relevo del OMS nada de la sesión anterior escribe saldo, equity ni espejo.
+    {
+        let oms_testigo = Arc::clone(&oms_session);
+        puente_cuenta.vincular_testigo_de_sesion(move || oms_testigo.snapshot_token().generation());
+    }
+    // V4E (P1-a, dictamen de Codex QRA sobre V4D): sin socket privado desde que
+    // nace la era, antes del GET y del streamer (no solo desde el primer poll de
+    // `start`). La REST de arranque llega al freno; las entradas esperan al
+    // primer handshake y a una REST posterior. Los cierres no lo leen.
+    if let Err(e) = puente_cuenta.sin_socket(puente_cuenta.era()) {
+        telemetry_server::telemetry_log!("🔌 [CAPITAL] arranque sin socket ignorado por el puente: {}", e);
+    }
+    // CAPITAL-UNICO V3 (P1.4): rutas del pico de un espacio nuevo, que la
+    // transición deja al inmune si cambia de verdad la cuenta o el venue.
+    // CAPITAL-UNICO V4J (F8): flujos externos vistos en el ambito vigente del pico.
+    let flujos_externos = Arc::new(std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default()));
+    let buzon_espacio_pico: Arc<std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (initial_capital, initial_equity) = loop {
+        // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
+        let token_arranque = oms_session.snapshot_token();
+        let ticket = puente_cuenta.ticket();
+        let lectura = token_arranque.executor().fetch_account_lectura().await.and_then(|l| {
+            let obs = puente_cuenta
+                .observar_rest_de_sesion(ticket, token_arranque.generation(), &l)
+                .map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: {e}"));
+            // DEMO_TEL T3 (T3-1): la revisión REST que el puente aceptó, al log (sólo registro).
+            if let Ok(aceptada) = &obs {
+                quantum_engine::demo_tel::capital_rest_aceptado(&ticket, &l, aceptada);
+            }
+            match l.rechazo_arranque {
+                Some(rechazo) => Err(rechazo),
+                None => obs,
+            }
+        });
+        match lectura {
+            Ok(obs) => {
+                let bal = obs.saldo;
                 telemetry_server::telemetry_log!(
                     "🌍 [OMNI-AWARENESS] API Real Balance Extracted: ${:.4}",
                     bal
                 );
-                break bal;
+                telemetry_server::telemetry_log!(
+                    "🧮 [CAPITAL] saldo USDT ${:.4} (arena y tamaño) · equity ${:.4} (saldo + PnL no realizado USDT, freno)",
+                    obs.saldo,
+                    obs.equity
+                );
+                // CAPITAL-UNICO: saldo fuera de USDT o modo multi-activo, dicho
+                // en el arranque en vez de resolverlo en silencio.
+                let aviso = execution_engine::execution_evidence::tomar_aviso_capital();
+                if let Some(aviso) = &aviso {
+                    telemetry_server::telemetry_log!("⚠️ [CAPITAL] {}", aviso);
+                }
+                break (bal, obs.equity);
             }
             Err(e) => {
                 telemetry_server::telemetry_log!("⚠️ [CRITICAL] Failed to fetch balance from API (Testnet/Mainnet): {}. Retrying in 5s to enforce 100% Reality Parity...", e);
@@ -1714,7 +2744,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // En producción (is_demo_mode == false), es estrictamente obligatorio contar con un
     // GenomeEnvelope activo y certificado en config_dir/genomes/prod/active.json.
     // Se prohíbe operar dinero real con genomas huérfanos o fallbacks crudos sin envelope.
-    let initial_genome = if !is_demo_mode {
+    // D110 (parche r1): el ambito de arranque necesita la generacion del genoma (estrategia);
+    // se captura aqui, en la misma carga que alimenta al arena.
+    let (initial_genome, generacion_del_genoma) = if !is_demo_mode {
         match quantum_arena::genome_store::GenomeEnvelope::load_active() {
             Some(envelope) => {
                 telemetry_server::telemetry_log!(
@@ -1724,7 +2756,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     envelope.parent_generation,
                     envelope.promotion_reason
                 );
-                envelope.genome
+                (envelope.genome, Some(envelope.generation))
             }
             None => {
                 telemetry_server::telemetry_log!(
@@ -1744,13 +2776,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     envelope.parent_generation,
                     envelope.promotion_reason
                 );
-                envelope.genome
+                (envelope.genome, Some(envelope.generation))
             }
             None => {
                 telemetry_server::telemetry_log!(
                     "⚠️ [INIT] No active GenomeEnvelope for 'demo'; falling back to sanitized baseline/champion."
                 );
-                quantum_arena::genome::SuperGenotype::load_or_baseline(live_maker, live_taker)
+                (
+                    quantum_arena::genome::SuperGenotype::load_or_baseline(live_maker, live_taker),
+                    None,
+                )
             }
         }
     };
@@ -1760,15 +2795,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // CL-156 (G021): el calentamiento REST usa el venue del ejecutor, no el modo demo.
     let historical_klines = god_engine_core::bootloader::SystemDiagnostics::execute_phase_3_warmup(
-        is_testnet,
-        &symbols,
+        is_testnet, &symbols,
     )
     .await;
 
     let global_learning_rate = 0.001 * (1.0 + initial_genome.quantum_mutation_rate);
     let training_epochs = (10.0 * (1.0 + initial_genome.quantum_mutation_rate)).max(5.0) as usize;
 
-    let training_produjo_modelo =
+    let entrenamiento_fase4 =
         god_engine_core::bootloader::SystemDiagnostics::execute_phase_4_training(
             &symbols,
             &historical_klines,
@@ -1776,6 +2810,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             training_epochs,
         )
         .await;
+    match &entrenamiento_fase4 {
+        Some(r) => {
+            let skill_txt = match r.skill_brier {
+                Some(s) => format!("{s:.6}"),
+                None => "None".to_string(),
+            };
+            telemetry_server::telemetry_log!(
+                "[IGNICION] fase 4: brier_oos = {:.6}, brier_referencia = {:.6}, skill_brier = {}, n_validacion = {}, n_train = {}, particion = {}, embargo = {} muestras",
+                r.metrica,
+                r.brier_referencia,
+                skill_txt,
+                r.muestras_validacion,
+                r.muestras_entrenamiento,
+                r.particion,
+                r.embargo_muestras
+            )
+        }
+        None => telemetry_server::telemetry_log!(
+            "[IGNICION] fase 4: sin datos suficientes para entrenar; metrica None honesta"
+        ),
+    }
 
     // F1-067 (Ω173): El sniffer perpetuo a Hyperliquid DEX WS operaba como arista muerta
     // sin consumidor decisorio y generaba reconexiones espurias en runtime Tokio.
@@ -1806,15 +2861,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // holgura configurable del host, no un literal de aprobación.
         minimo_klines_por_simbolo: 500,
         venue: venue_evidencia,
-        // El training NO-OP de BOOT:292-293 aún no produce epochs ni
-        // métrica: la evidencia lo declara HONESTO (epochs=0) y el
-        // contrato lo rechaza — hasta que BOOT cuente de verdad.
-        epochs_entrenamiento_efectivas: if training_produjo_modelo.is_some() {
-            training_epochs as u32
-        } else {
-            0
-        },
-        metrica_entrenamiento: None, // BOOT aún no produce métrica; None = honesto
+        epochs_entrenamiento_efectivas: entrenamiento_fase4
+            .as_ref()
+            .map(|r| r.epochs_efectivas)
+            .unwrap_or(0),
+        metrica_entrenamiento: entrenamiento_fase4.as_ref().map(|r| r.metrica),
         oms_reconciled: oms_reconciled.load(Ordering::Relaxed),
     };
     match evidencia.aprueba_darwin() {
@@ -1880,7 +2931,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let count = std::fs::read_to_string(&dynamic_config_json_path)
                             .ok()
                             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                            .and_then(|v| v.get("symbols").and_then(|arr| arr.as_array().map(|a| a.len())))
+                            .and_then(|v| {
+                                v.get("symbols")
+                                    .and_then(|arr| arr.as_array().map(|a| a.len()))
+                            })
                             .unwrap_or(0);
                         telemetry_server::telemetry_log!("👀 [HOT-RELOAD] dynamic_config.json changed on disk ({} proposed symbols). Changes will apply on next restart.", count);
                     }
@@ -1933,6 +2987,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared Atomic Capital Pool (Dynamically scaled from API extraction)
     // Axiom V: Unified Cross-Margin Pool
     let unified_capital = Arc::new(AtomicU64::new(initial_capital.to_bits()));
+    // CAPITAL-UNICO V2: espejo de la EQUITY del exchange, aparte del saldo,
+    // para lectores del host; el freno la lee del puente (coherente con el saldo).
+    let equity_exchange = Arc::new(AtomicU64::new(initial_equity.to_bits()));
 
     // F412/F413/F271 (Sol, censo C-F7b §3): canal INDEPENDIENTE del Auditor
     // Interno. El productor es el hilo del user-data stream (fills del
@@ -1980,14 +3037,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut restored_positions = Vec::new();
 
     if exec.load().is_paper_trading() {
-        telemetry_server::telemetry_log!("⚠️ [PAPER LOCAL] Ignorando posiciones REST — no hay cuenta viva que reconciliar.");
+        telemetry_server::telemetry_log!(
+            "⚠️ [PAPER LOCAL] Ignorando posiciones REST — no hay cuenta viva que reconciliar."
+        );
         positions_snapshot_ok = true;
     } else {
         match exec.load().fetch_open_positions().await {
             Ok(pos) => {
                 restored_positions = pos;
                 positions_snapshot_ok = true;
-                telemetry_server::telemetry_log!("🔍 [BOOT_OMS] fetch_open_positions exitoso: {} posiciones recibidas.", restored_positions.len());
+                telemetry_server::telemetry_log!(
+                    "🔍 [BOOT_OMS] fetch_open_positions exitoso: {} posiciones recibidas.",
+                    restored_positions.len()
+                );
             }
             Err(e) => {
                 telemetry_server::telemetry_log!(
@@ -2004,7 +3066,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2-5× (falsa escasez ⇒ vetos de entrada contra capital que sí
     // existe). El leverage vivo por símbolo vive en positionRisk. Fallback
     // conservador 10× (comportamiento anterior) si el fetch falla.
-    let restore_lev_map: std::collections::HashMap<String, f64> = if exec.load().is_paper_trading() {
+    let restore_lev_map: std::collections::HashMap<String, f64> = if exec.load().is_paper_trading()
+    {
         std::collections::HashMap::new()
     } else {
         exec.load()
@@ -2024,7 +3087,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // El motor envía positionSide=LONG/SHORT siempre; si la cuenta está en
     // one-way, TODA orden falla con -4061. Verificar/activar antes de operar.
     // B1.2-fix: también en testnet (cuenta viva), no solo mainnet.
-    if !exec.load().is_paper_trading() {
+    // ARRANQUE C3-6: este pre-flight (POST firmado dualSidePosition=true, muta la
+    // cuenta) corre SOLO con venue Testnet. En mainnet no-papel el modo lo verifica
+    // y garantiza la ruta OMS (OmsSession::refresh, host_oms.rs, fail-closed
+    // OMS_MODE_UNCONFIRMED), que no se toca. En papel no corre ninguno de los dos.
+    if is_testnet && !exec.load().is_paper_trading() {
         match exec.load().ensure_hedge_mode().await {
             Ok(true) => {
                 telemetry_server::telemetry_log!("🔀 [PRE-FLIGHT] Cuenta migrada a modo HEDGE")
@@ -2090,36 +3157,137 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // ── D110 (DEMO V2, PARCHE r1): AMBITO DE ARRANQUE DE LA DEMO EN TESTNET ──
+    // La Demo en Testnet fija la identidad con que el arranque de Produccion comparara el recibo
+    // v2 (`AmbitoEsperado::del_arranque` lee ambito_arranque.json): cuenta = huella FNV-1a de la
+    // clave publica (estable entre binarios, a diferencia de identidad_de_cuenta/DefaultHasher),
+    // sesion = generacion OMS, estrategia = generacion del genoma activo, roster = universo
+    // vigente, SHA256 del binario en ejecucion (current_exe) y SHA256 de la configuracion
+    // resuelta, mas la ventana de certificacion. SOLO en demo-testnet: en Produccion, papel y
+    // cualquier otro perfil no se escribe y `del_arranque` devuelve None (puerta cerrada).
+    // Fail-closed: falta cualquier campo y no hay ambito.
+    let es_demo_testnet_arranque = contexto_arranque.es_demo_testnet();
+    let (estrategia_del_arranque, sha_binario_arranque, sha_config_arranque) = if es_demo_testnet_arranque {
+        (
+            generacion_del_genoma.map(|g| g.to_string()),
+            sha256_del_ejecutable(),
+            serde_json::to_vec(&config).ok().map(|b| sha256_de_bytes(&b)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let mut foto_t0_del_arranque: Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> =
+        None;
+    // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su texto exacto, capturado al
+    // fijar la ventana (el mismo borde que la foto T0).
+    let mut saldo_t0_del_arranque: Option<quantum_engine::ciclos_completos::SaldoVenue> = None;
+    let ambito_del_arranque: Option<quantum_engine::ciclos_completos::AmbitoEsperado> = match (
+        es_demo_testnet_arranque,
+        estrategia_del_arranque,
+        sha_binario_arranque,
+        sha_config_arranque,
+    ) {
+        (false, _, _, _) => None,
+        (true, None, _, _) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin GenomeEnvelope activo en la demo: sin generacion acreditada de la estrategia no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, _, None, _) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin SHA256 del binario en ejecucion: no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, _, _, None) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] sin SHA256 de la configuracion resuelta: no hay ambito de arranque (fail-closed)."
+            );
+            None
+        }
+        (true, Some(estrategia), Some(sha_binario), Some(sha_config)) => {
+            let clave_publica = exec.load().client().api_key.load();
+            let ventana_desde_ms = quantum_engine::host_oms::reloj_utc_ms();
+            let ventana_hasta_ms = ventana_desde_ms.saturating_add(VENTANA_CERTIFICACION_DEMO_MS);
+            let esperado = quantum_engine::ciclos_completos::AmbitoEsperado {
+                ambito: quantum_engine::ciclos_completos::AmbitoCertificado {
+                    entorno: quantum_engine::ciclos_completos::ENTORNO_TESTNET.to_string(),
+                    venue: quantum_engine::ciclos_completos::VENUE_USDM.to_string(),
+                    cuenta: risk_engine::drawdown::huella_cuenta(clave_publica.as_bytes()),
+                    sesion: oms_session.snapshot_token().generation().to_string(),
+                    estrategia,
+                    sha_binario,
+                    sha_config,
+                    roster: quantum_arena::symbols::get_active_universe(),
+                },
+                ventana_desde_ms,
+                ventana_hasta_ms,
+            };
+            // Foto de borde T0: la misma verdad del exchange que la reconciliacion (positionRisk).
+            foto_t0_del_arranque = match exec.load().fetch_position_risk().await {
+                Ok(filas) => foto_de_position_risk(&filas),
+                Err(e) => {
+                    telemetry_server::telemetry_log!("⚠️ [D110] foto T0 de positionRisk no disponible: {e}");
+                    None
+                }
+            };
+            // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su TEXTO exacto (el
+            // importe ilegible viaja como causa N/D; sin saldo no hay cuadratura).
+            saldo_t0_del_arranque = match exec.load().fetch_saldo_venue().await {
+                Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+                    asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+                    importe,
+                }),
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] saldo T0 de /fapi/v2/account no disponible: {e}"
+                    );
+                    None
+                }
+            };
+            let ruta_ambito = quantum_arena::paths::env_data_path_for(
+                true,
+                quantum_engine::ciclos_completos::ARCHIVO_AMBITO_ARRANQUE,
+            );
+            if let Some(dir) = std::path::Path::new(&ruta_ambito).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match quantum_engine::ciclos_completos::escribir_ambito_arranque(
+                std::path::Path::new(&ruta_ambito),
+                &esperado,
+            ) {
+                Ok(()) => {
+                    telemetry_server::telemetry_log!(
+                        "🧾 [D110] ambito de arranque de la Demo escrito ({ruta_ambito}): cuenta={} sesion={} estrategia={} roster={} ventana {}..{} ms (recibo al cerrar)",
+                        esperado.ambito.cuenta,
+                        esperado.ambito.sesion,
+                        esperado.ambito.estrategia,
+                        esperado.ambito.roster.len(),
+                        ventana_desde_ms,
+                        ventana_hasta_ms
+                    );
+                    Some(esperado)
+                }
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] ambito de arranque NO escrito ({ruta_ambito}): {e}"
+                    );
+                    None
+                }
+            }
+        }
+    };
+
     // ── F1.6 USER-DATA STREAM (fills en tiempo real) ─────────────────────────
     // ORDER_TRADE_UPDATE → OrderRegistry; ACCOUNT_UPDATE → puente de capital.
     // La adopción de posiciones al arena es dueño el mapa de estado (F4.9);
     // aquí garantizamos que el capital dinámico refleje la verdad del exchange.
-    struct CapitalBridgeSink {
-        unified_capital: Arc<AtomicU64>,
-    }
-    impl execution_engine::user_data_stream::AccountSink for CapitalBridgeSink {
-        fn on_capital(&self, usdt: f64) {
-            audit_engine::telemetry::update_dynamic_capital(usdt);
-            // F2: permite propagar 0.0 observado de la cuenta real al puente de capital
-            if usdt >= 0.0 && usdt.is_finite() {
-                self.unified_capital
-                    .store(usdt.to_bits(), Ordering::Relaxed);
-            }
-        }
-        fn on_positions(&self, positions: &[execution_engine::user_data_stream::RemotePosition]) {
-            if !positions.is_empty() {
-                let summary: Vec<String> = positions
-                    .iter()
-                    .map(|p| format!("{} {}", p.symbol, p.position_amt))
-                    .collect();
-                telemetry_server::telemetry_log!(
-                    "📡 [USER-DATA] Posiciones vivas: {}",
-                    summary.join(", ")
-                );
-            }
-        }
-        fn on_bracket_close(&self, _c: &execution_engine::trade_accounting::BracketClose) {}
-    }
+    // CAPITAL-UNICO V2: `on_capital` es el SALDO (sin PnL no realizado) y
+    // `on_equity` la EQUITY; las dos salen del puente de la cuenta.
+    // DEMO_TEL T2: el sink vive en `quantum_engine::demo_tel` (mismo
+    // comportamiento) para que su CAPITAL_UPDATE por revisión tenga prueba real.
+    use quantum_engine::demo_tel::CapitalBridgeSink;
 
     /// F412/F413/F271 (Sol, censo C-F7b §3): puente del cierre confirmado por
     /// el exchange hacia el canal independiente del Auditor Interno. El
@@ -2171,6 +3339,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fn on_capital(&self, usdt: f64) {
             self.capital.on_capital(usdt);
         }
+        fn on_capital_aceptado(&self, usdt: f64, revision: &execution_engine::user_data_stream::RevisionSaldo) {
+            self.capital.on_capital_aceptado(usdt, revision);
+        }
+        fn on_equity(&self, usdt: f64) {
+            self.capital.on_equity(usdt);
+        }
         fn on_positions(&self, positions: &[execution_engine::user_data_stream::RemotePosition]) {
             self.capital.on_positions(positions);
         }
@@ -2189,12 +3363,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_sink(std::sync::Arc::new(SinkHost {
         capital: CapitalBridgeSink {
             unified_capital: Arc::clone(&unified_capital),
+            equity_exchange: Arc::clone(&equity_exchange),
         },
         // F412/F413/F271: canal independiente del Auditor Interno.
         auditor: AuditorCloseSink {
             fills_tx: fills_indep_tx.clone(),
         },
     }))
+    // CAPITAL-UNICO V2: el mismo puente que sembró el REST del arranque.
+    .with_puente(Arc::clone(&puente_cuenta))
     // D-702 (DÉCIMA OLA · auditoría integral): este streamer nace ANTES que el
     // arena (que se construye dentro del hilo del núcleo, con pila de 32 MiB por
     // D-684), así que no puede recibirlo; el de la era de producción sí lo
@@ -2267,13 +3444,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
     {
+        // CORR-A1: los pollers omni reciben el venue del contexto sellado (no releen USE_TESTNET).
+        let venue_omni = contexto_arranque.testnet();
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_macro_rest_poller(st).await;
+            data_pipeline::omni_multiplexer::run_macro_rest_poller_en(st, venue_omni).await;
         });
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller(st).await;
+            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller_en(st, venue_omni).await;
         });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
@@ -2307,6 +3486,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Axiom XIV: Superposición Cuántica - Mentes Aisladas (Scalp vs Swing)
         let arena_real = Arc::new(quantum_arena::GlobalArena::new(initial_capital));
+        // CAPITAL-UNICO V3 (P1.2/P1.3): sin saldo vigente de la era o con la
+        // equity incompleta, el puente veta las entradas (riesgo y OMS) por
+        // esta bandera, escrita bajo el mutex del puente. Los cierres no la leen.
+        // V4E (P1-b, INV-5): la escribe sólo el publicador del puente, que suelta
+        // el veto DESPUÉS de publicar el saldo dimensionable de la sesión
+        // vigente, en el mismo paso (`publicar_capital_de_sesion`).
+        // V4G (INV-A): el saldo dimensionable del arena vivo se DERIVA del saldo
+        // aceptado por el puente menos las reservas que el exchange aún no refleja
+        // (libro bajo la puerta de publicación). Se activa antes de vincular el
+        // publicador: desde aquí el cierre local y la reconciliación no lo suben.
+        arena_real
+            .config
+            .entry_publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activar(&arena_real);
+        // V4I (INV-D): la cuenta del ejecutor de arranque.
+        arena_real
+            .config
+            .entry_publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fijar_cuenta(&arena_real, cuenta_de_arranque);
+        // V4J (punto 5): el puente sabe de que cuenta es cada era (la equity de otra cuenta no
+        // queda como evidencia del freno).
+        puente_cuenta.anunciar_cuenta(cuenta_de_arranque);
+        // CAPITAL-UNICO V4K (F6): el ambito del pico se prepara ANTES de vincular el observador del
+        // freno: hasta que el inmune restaure el pico persistido compatible
+        // (`aplicar_arranque_pico`), ninguna equity es evidencia lista (ni escribe pico ni admite).
+        risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);
+        // CAPITAL-UNICO V4J (punto 5): la magnitud del freno (equity conservadora del puente) y su
+        // pico se publican en el mismo paso en que el puente acepta cada observacion (bajo su
+        // mutex): Risk decide con la vista vigente, no con la del ultimo ciclo del inmune.
+        {
+            let arena_freno = Arc::clone(&arena_real);
+            puente_cuenta.vincular_freno(move |equity| {
+                risk_engine::drawdown::publicar_equity_del_freno(&arena_freno, equity);
+            });
+        }
+        // V4H (INV-G): un cierre externo que detecte el OMS pide evidencia perdida al puente
+        // (veta hasta una REST pedida despues); ese saldo suelta el veto del libro.
+        {
+            let puente_cierre = Arc::clone(&puente_cuenta);
+            oms_session.vincular_cierre_externo(move || {
+                let _ = puente_cierre.evidencia_perdida(puente_cierre.era());
+            });
+        }
+        {
+            let arena_veto = Arc::clone(&arena_real);
+            let oms_veto = Arc::clone(&oms_session);
+            let espejo_veto = Arc::clone(&unified_capital);
+            let puente_evidencia = Arc::downgrade(&puente_cuenta);
+            puente_cuenta.vincular_publicador(move |p| {
+                let suelto = publicar_capital_de_sesion(&oms_veto, &arena_veto, &espejo_veto, p);
+                // V4I (INV-D): del suelo sin marca solo se sale con evidencia positiva.
+                if !p.veta {
+                    pedir_evidencia_si_espera(&arena_veto, &puente_evidencia);
+                }
+                suelto
+            });
+        }
         oms_session.initialize_arena(&arena_real);
         // X-020 (REHAB-6): arena_shadow ELIMINADA — 40+MB VirtualLock muertos. Jamás procesó un tick (todas sus referencias eran init-only) y su canal tx_shadow encolaba modelos NN eternamente. La "mente sombra" real vive en shadow_forest + ShadowForest del online_daemon.
 
@@ -2355,7 +3595,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // para el disparo por STOP_TRADING.LOCK o por latencia. Para el de
         // drawdown no (CL-99, CL-108): el pico y lo medido se guardan, y tras
         // el reinicio la misma caída vuelve a disparar. Para rearmarlo hay que
-        // retirar `pico_capital.txt` del entorno, que es aceptar el capital
+        // retirar el archivo del pico de este venue y definición
+        // (`drawdown::archivo_pico()`) del entorno, que es aceptar el capital
         // actual como el nuevo pico (T1-07 de la Línea G).
         {
             let arena_imm = Arc::clone(&arena_real);
@@ -2366,6 +3607,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // exchange real) — antes solo leía el arena: en live el funding/
             // slippage real invisibilizaban el drawdown contable verdadero.
             let exchange_capital_imm = Arc::clone(&unified_capital);
+            // CAPITAL-UNICO V2: el freno mide con la EQUITY del puente (saldo +
+            // PnL no realizado USDT), no con el saldo: sigue viendo las
+            // pérdidas abiertas. Tras una reconexión del stream, el inmune
+            // resincroniza el puente por REST (con ticket de frescura).
+            let puente_imm = Arc::clone(&puente_cuenta);
             // CL-99 (LC-F4-10, LC-F0-10): el pico del capital es uno, el del
             // arena, compartido con el veto de entradas del riesgo, y se
             // guarda por entorno para que un reinicio no borre la caída
@@ -2376,70 +3622,129 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // `pico_en_stops`), y su caída no depende del capital, así que
             // un retiro no la cambia (PR70-INT-12 de la Línea G).
             // CL-133 (R5 de la revisión del PR #62): un archivo por venue.
-            // Testnet y papel de mainnet comparten `data/demo` (CL-61), y el
-            // pico de 5 000 USDT de testnet bloqueaba la sesión de papel con
-            // 13 USD reales (caída del 99,7 % ≥ d*). El archivo sin venue
-            // de antes se adopta una vez, si este venue no tiene el suyo, y
-            // se renombra para que el otro venue no lo vuelva a adoptar.
             // CL-133 (B2): un pico ilegible no es un pico ausente: no entran
             // posiciones nuevas y no se sobrescribe, como el estado (CL-108f).
-            let ruta_pico = std::path::PathBuf::from(quantum_arena::paths::env_data_path(
-                &risk_engine::drawdown::archivo_pico(),
-            ));
-            let ruta_pico_sin_venue = std::path::PathBuf::from(quantum_arena::paths::env_data_path(
-                risk_engine::drawdown::ARCHIVO_PICO_SIN_VENUE,
-            ));
-            let mut pico_ilegible = false;
-            let carga_pico = match risk_engine::drawdown::leer_pico(&ruta_pico) {
-                risk_engine::drawdown::CargaPico::Ausente => {
-                    let antigua = risk_engine::drawdown::leer_pico(&ruta_pico_sin_venue);
-                    if matches!(antigua, risk_engine::drawdown::CargaPico::Leido(_)) {
-                        let adoptado = ruta_pico_sin_venue.with_extension("txt.adoptado");
-                        if let Err(e) = std::fs::rename(&ruta_pico_sin_venue, &adoptado) {
+            //
+            // CAPITAL-UNICO V3 (opción A pura, decisión 4 del coordinador): el
+            // espacio del pico es venue + cuenta + definición
+            // (`pico_capital_{venue}_{cuenta}_usdt.txt`). El pico de un espacio
+            // nuevo nace vacío SIEMPRE: ningún archivo de otra definición o de
+            // otro espacio se adopta, se borra ni se renombra (una línea de
+            // aviso). Un pico ausente rearma los stops sólo si existe la marca
+            // de la definición del espacio (lo retiró el operador). Si una
+            // transición cambia de verdad la cuenta o el venue, el host deja
+            // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
+            let buzon_imm = Arc::clone(&buzon_espacio_pico);
+            let flujos_imm = Arc::clone(&flujos_externos);
+            // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
+            // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
+            let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
+            let rutas_pico = risk_engine::drawdown::RutasPico::del_espacio(&espacio_pico, |n| {
+                std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
+            });
+            // CAPITAL-UNICO V4L (L-F2/F5 y L-F6, cambio 3 de la adenda): el primer arranque del pico
+            // corre en el MISMO orden de escritor unico que el resto del plano: bajo el mutex del
+            // puente y dentro de una escritura del plano. El observador del freno (que ya puede estar
+            // publicando la primera foto) no se intercala entre restaurar y publicar, y la vista no
+            // queda lista hasta que haya equity comparable del ambito (`vista_del_freno`).
+            let (pico_ilegible, marca_pendiente) = puente_imm.con_equity_del_freno(|_| {
+                let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
+                aplicar_arranque_pico(&arena_imm, &rutas_pico, false)
+            });
+            // CAPITAL-UNICO V4N (F2/F5): el estado del pico del lazo del inmune (antes, cinco
+            // variables locales) es el que recibe el paso de host_oms.
+            let mut pico_imm = quantum_engine::host_oms::PicoDelInmune {
+                pico_ilegible,
+                marca_pendiente,
+                ruta_pico: rutas_pico.pico.clone(),
+                ruta_marca: rutas_pico.marca.clone(),
+                pico_guardado: 0.0,
+            };
+            // CAPITAL-UNICO V3 (P1.2/P1.3): RESINCRONIZADOR del puente, fuera
+            // del lazo que protege posiciones. Mientras el puente vete entradas
+            // (era nueva sin saldo, reconexión, evidencia incompleta), pide
+            // `/fapi/v2/account` con ticket de su era y reintenta los fallos
+            // (5 s, doblando hasta 30 s). Cada GET con tope de 15 s. El inmune
+            // no lo espera: sólo lee el puente.
+            {
+                let puente_rs = Arc::clone(&puente_cuenta);
+                let oms_rs = Arc::clone(&oms_session);
+                let saldo_rs = Arc::clone(&exchange_capital_imm);
+                let arena_rs = Arc::clone(&arena_imm);
+                rt_handle.spawn(async move {
+                    let mut pausa = execution_engine::resincronizar_cuenta::Pausa::nueva();
+                    // V4B (solo medida): cada 60 s, entradas que vetó el puente,
+                    // el motivo del veto y los rechazos con fuente, T, E y motivo.
+                    let mut ultima_medida = std::time::Instant::now();
+                    loop {
+                        tokio::time::sleep(pausa.actual()).await;
+                        if ultima_medida.elapsed() >= std::time::Duration::from_secs(60) {
+                            ultima_medida = std::time::Instant::now();
+                            let d = puente_rs.tomar_diagnostico();
+                            let rechazos: Vec<String> = d.rechazos.iter().map(|(f, m, n)| format!("{f}/{m}={n}")).collect();
                             telemetry_server::telemetry_log!(
-                                "⚠️ [IMMUNE] no se pudo renombrar {}: {}",
-                                ruta_pico_sin_venue.display(),
-                                e
+                                "[CAPITAL] veto del puente, 60 s: entradas vetadas riesgo={} oms={}; veto={} motivo={}; rechazos [{}]; ultimo: {}",
+                                arena_rs.vetos_capital_riesgo.swap(0, Ordering::Relaxed),
+                                arena_rs.vetos_capital_oms.swap(0, Ordering::Relaxed),
+                                if d.veta { "si" } else { "no" },
+                                d.motivo_veto.unwrap_or("-"),
+                                rechazos.join(" "),
+                                d.ultimo_rechazo.as_deref().unwrap_or("-")
                             );
                         }
+                        if !puente_rs.necesita_resincronizar() {
+                            pausa.exito();
+                            continue;
+                        }
+                        // V4E (P1-c, INV-6): ejecutor y sesión del mismo testigo
+                        // del OMS; el puente rechaza la lectura si la sesión no
+                        // es la de su era, y el saldo y el veto los publica el
+                        // publicador del puente (`publicar_capital_de_sesion`).
+                        let token = oms_rs.snapshot_token();
+                        let executor = Arc::clone(token.executor());
+                        // DEMO_TEL T3 (T3-1): testigo de la lectura (devuelve lo mismo) para
+                        // registrar la revisión REST aceptada; no cambia la pasada.
+                        let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();
+                        let r = execution_engine::resincronizar_cuenta::resincronizar_una_vez(
+                            &puente_rs,
+                            token.generation(),
+                            rest_anotada.anotar(
+                                &puente_rs,
+                                executor.fetch_account_lectura(),
+                            ),
+                            std::time::Duration::from_secs(15),
+                            |obs| saldo_rs.store(obs.saldo.to_bits(), Ordering::Relaxed),
+                        )
+                        .await;
+                        if let Some(aviso) = execution_engine::execution_evidence::tomar_aviso_capital() {
+                            telemetry_server::telemetry_log!("⚠️ [CAPITAL] {}", aviso);
+                        }
+                        match &r {
+                            Ok(obs) => {
+                                pausa.exito();
+                                rest_anotada.registrar(obs);
+                                telemetry_server::telemetry_log!(
+                                    "🔄 [CAPITAL] puente resincronizado por REST: saldo ${:.4} · equity ${:.4}",
+                                    obs.saldo,
+                                    obs.equity
+                                );
+                            }
+                            Err(e) => {
+                                pausa.fallo();
+                                telemetry_server::telemetry_log!(
+                                    "⚠️ [CAPITAL] resincronización REST sin aplicar ({}); entradas vetadas, cierres disponibles; reintento en {} s",
+                                    e.chars().take(300).collect::<String>(),
+                                    pausa.actual().as_secs()
+                                );
+                            }
+                        }
                     }
-                    antigua
-                }
-                otra => otra,
-            };
-            match carga_pico {
-                risk_engine::drawdown::CargaPico::Leido(guardado) => {
-                    let pico =
-                        risk_engine::drawdown::registrar_pico(&arena_imm.pico_capital, guardado);
-                    telemetry_server::telemetry_log!(
-                        "🛡️ [IMMUNE] pico del capital restaurado: ${:.4} (guardado ${:.4})",
-                        pico,
-                        guardado
-                    );
-                }
-                risk_engine::drawdown::CargaPico::Ilegible(m) => {
-                    pico_ilegible = true;
-                    arena_imm.pico_ilegible.store(true, Ordering::Relaxed);
-                    telemetry_server::telemetry_log!(
-                        "🚨 [IMMUNE] pico del capital ILEGIBLE ({}): no entran posiciones nuevas y el archivo no se sobrescribe hasta que el operador lo repare o lo retire.",
-                        m
-                    );
-                }
-                risk_engine::drawdown::CargaPico::Ausente => {
-                    // F1-011: Pico ausente o retirado por el operador -> rearme limpio de contadores
-                    // en stops sin destruir el estado aprendido de los modelos.
-                    arena_imm.resultado_en_stops.store(0.0, Ordering::Relaxed);
-                    arena_imm.pico_en_stops.store(0.0, Ordering::Relaxed);
-                    arena_imm.reset_ventana_stops();
-                    telemetry_server::telemetry_log!(
-                        "🛡️ [IMMUNE] Archivo de pico ausente: freno duro de stops rearmado a 0.0"
-                    );
-                }
+                });
             }
             rt_handle.spawn(async move {
+                let mut productor_diario_imm = productor_diario_imm;
                 let mut latched = false;
-                // 0 ⇒ el primer ciclo guarda el pico aunque no haya subido.
-                let mut pico_guardado = 0.0_f64;
+                // 0 ⇒ el primer ciclo guarda el pico aunque no haya subido (`pico_imm.pico_guardado`).
                 let mut latency_strikes: u32 = 0;
                 // I-3a (Línea I): frescura de la edad medida y avisos estrangulados.
                 let reloj_imm = std::time::Instant::now();
@@ -2456,6 +3761,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // reintenta mientras el inmune siga disparado.
                 let mut reintento_aplanado =
                     execution_engine::aplanado_inmune::ReintentoAplanado::nuevo();
+                // V4L (L-F6): autoria del latch vigente (causa y ambito del disparo).
+                let mut autoria_del_latch: Option<execution_engine::aplanado_inmune::AutoriaDelDisparo> = None;
                 let mut aviso_aplanado_frenado =
                     telemetry_server::estrangulador::Estrangulador::new(60_000);
                 loop {
@@ -2463,6 +3770,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS,
                     ))
                     .await;
+
 
                     // F1-011: Comando de rearme explícito por archivo: rearme_frenos.txt
                     let ruta_rearme = std::path::PathBuf::from(quantum_arena::paths::env_data_path("rearme_frenos.txt"));
@@ -2497,14 +3805,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
 
+                    // CAPITAL-UNICO V3 (P1.4): la transición cambió de verdad la
+                    // cuenta o el venue: el pico pasa al espacio nuevo (nace
+                    // vacío si no tiene el suyo; nada ajeno se adopta).
+                    // V4J (punto 5): el cambio de espacio se aplica bajo el mutex del puente (el mismo
+                    // paso que el relevo y que cada observacion aceptada).
+                    puente_imm.con_equity_del_freno(|_| {
+                        let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
+                        let espacio_nuevo = buzon_imm.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        if let Some(rutas) = espacio_nuevo {
+                            // V4J (punto 5): nada del ambito anterior mide el pico nuevo.
+                            arena_imm.capital_exchange.store(f64::NAN, Ordering::Release);
+                            *flujos_imm.lock().unwrap_or_else(|p| p.into_inner()) =
+                                risk_engine::drawdown::FlujosExternos::default();
+                            (pico_imm.pico_ilegible, pico_imm.marca_pendiente) = aplicar_arranque_pico(&arena_imm, &rutas, true);
+                            pico_imm.ruta_pico = rutas.pico.clone();
+                            pico_imm.ruta_marca = rutas.marca.clone();
+                            pico_imm.pico_guardado = 0.0;
+                        }                    });
+
+                    // CAPITAL-UNICO V4L (L-F6): un latch patrimonial de un ambito que ya no es el
+                    // vigente (relevo a otra cuenta o venue) no bloquea al sucesor ni se reintenta
+                    // sobre el: el ciclo evalua al sucesor con su propia evidencia. Las causas
+                    // globales y el mismo ambito conservan su latch y su reintento.
+                    if latched && autoria_del_latch.is_some_and(|a| !a.vigente(&arena_imm)) {
+                        let pendiente = reintento_aplanado.pendiente();
+                        reintento_aplanado.olvidar();
+                        autoria_del_latch = None;
+                        latched = false;
+                        telemetry_server::telemetry_log!(
+                            "🛡️ [IMMUNE] latch patrimonial del ambito anterior relevado: el sucesor se evalua con su evidencia.{}",
+                            if pendiente { " El aplanado pendiente del ambito anterior no se reintenta sobre el sucesor." } else { "" }
+                        );
+                    }
                     if latched {
+                        // AB8 (H1): `host_oms::vuelta_del_inmune_disparado` atiende primero el retiro
+                        // diario pedido por el cierre (el productor se suelta; lo encolado lo drena el
+                        // cierre) y despues corre este reintento, igual que antes. El latch no cambia.
+                        quantum_engine::host_oms::vuelta_del_inmune_disparado(&mut productor_diario_imm, async {
                         // I-10 (N19): antes el aplanado que no se completó no
                         // se volvía a intentar. Frenado, se reintenta en cada
                         // ciclo (no envía cierres); tras otro error, con la
                         // espera doble de `ReintentoAplanado`.
                         let ahora_reintento = reloj_imm.elapsed().as_millis() as u64;
                         if reintento_aplanado.toca(ahora_reintento) {
-                            let executor = exec_imm.load_full();
+                            // CAPITAL-UNICO V4M (F6): vigencia de la autoria y toma del ejecutor en
+                            // UN paso bajo el mutex del relevo. Si el relevo gano antes, el reintento
+                            // del ambito anterior no toca al sucesor.
+                            let sujeto = execution_engine::aplanado_inmune::sujeto_del_reintento(
+                                &puente_imm,
+                                &arena_imm,
+                                &exec_imm,
+                                autoria_del_latch,
+                            );
+                            if sujeto.is_none() {
+                                reintento_aplanado.olvidar();
+                                autoria_del_latch = None;
+                                latched = false;
+                                telemetry_server::telemetry_log!(
+                                    "🛡️ [IMMUNE] reintento patrimonial del ambito anterior descartado: el relevo gano antes de tomar el ejecutor; el sucesor no recibe el aplanado."
+                                );
+                            }
+                            if let Some(executor) = sujeto {
                             aplanado_inmune(
                                 &executor,
                                 &arena_imm,
@@ -2513,7 +3875,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &mut aviso_aplanado_frenado,
                             )
                             .await;
+                            }
                         }
+                        })
+                        .await;
                         continue;
                     }
 
@@ -2530,25 +3895,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // dos planos). Antes el riesgo subía el pico con el arena y
                     // el host medía con el mínimo: en papel sobre mainnet,
                     // ganar en papel se veía como una caída del saldo real.
-                    let cap_exchange =
-                        f64::from_bits(exchange_capital_imm.load(Ordering::Relaxed));
-                    arena_imm.capital_exchange.store(
-                        if cap_exchange.is_finite() {
-                            cap_exchange
-                        } else {
-                            f64::NAN
-                        },
-                        Ordering::Relaxed,
+                    // CAPITAL-UNICO V3 (P1.3): el lazo del inmune NO espera un GET:
+                    // la resincronización REST corre en su propia tarea
+                    // (`resincronizador`, arriba). Aquí sólo se lee el puente.
+                    // Con la evidencia incompleta, el freno ve la equity
+                    // conservada (las pérdidas pasan, las ganancias esperan); sin
+                    // saldo de esta era, la última de la era anterior.
+                    // V4J (punto 5): lectura de la equity, publicacion de la magnitud y escritura del
+                    // pico en UN paso bajo el mutex del puente: un relevo o un cambio de espacio no se
+                    // intercala entre la lectura y la escritura. La ruta que se persiste es la del
+                    // mismo paso (la escritura del archivo, fuera del mutex).
+                    // CAPITAL-UNICO V4N (F2/F5, dictamen V4L :83 y :118): este paso (adopcion del
+                    // espacio nuevo, magnitud, pico y revision del plano en UN paso bajo el mutex del
+                    // puente; persistencia del pico y de la marca fuera de el) es
+                    // `host_oms::paso_del_freno_del_inmune`, la MISMA funcion que ejercitan las pruebas.
+                    let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(
+                        &puente_imm,
+                        &arena_imm,
+                        &buzon_imm,
+                        &flujos_imm,
+                        &mut pico_imm,
+                        aplicar_arranque_pico,
                     );
-                    let cap = risk_engine::drawdown::capital_del_freno(&arena_imm);
-                    let peak_capital =
-                        risk_engine::drawdown::registrar_pico(&arena_imm.pico_capital, cap);
-                    if !pico_ilegible
-                        && peak_capital > pico_guardado
-                        && risk_engine::drawdown::guardar_pico(&ruta_pico, peak_capital).is_ok()
-                    {
-                        pico_guardado = peak_capital;
+                    if let Some(e) = &paso_del_freno.error_de_marca {
+                        telemetry_server::telemetry_log!("⚠️ [IMMUNE] no se pudo escribir la marca {}", e);
                     }
+                    let (cap, peak_capital, revision_de_la_evidencia, ambito_de_la_evidencia) =
+                        (paso_del_freno.cap, paso_del_freno.pico, paso_del_freno.revision, paso_del_freno.ambito);
                     // CL-106 → CL-130 (R1 de la revisión del PR #62): el MISMO
                     // freno duro que el veto de entradas del riesgo. Dispara
                     // cuando la caída de los cierres, contada en stops de SUS
@@ -2559,6 +3932,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // que encoge en una racha perdedora (LH-04): disparaba tras
                     // 13 SL en vez de 31.
                     let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);
+                    // DEMO-B: la guarda diaria observa la MISMA equity y pico de este paso del freno
+                    // (abre el dia en el corte UTC y enclava el latch). No toca el freno duro.
+                    // CORR-B2: la observacion se ENTREGA al persistidor y el lazo sigue: STOP, freno
+                    // duro, kill-switch y aplanado no esperan al mutex diario ni al disco.
+                    // CORR-B4: un turno del productor registrado (cupo antes de leer la fase; si el
+                    // cierre pidio el retiro, publica este ultimo turno y se suelta). Es
+                    // `host_oms::paso_diario_del_inmune`, la MISMA funcion que ejercitan las pruebas.
+                    let _ = quantum_engine::host_oms::paso_diario_del_inmune(
+                        &mut productor_diario_imm,
+                        cap,
+                        peak_capital,
+                        arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
+                    );
                     // Una cuenta liquidada (cap <= 0) debe DISPARAR el sistema
                     // inmune, no desarmarlo: el guard `cap > 0.0` anterior
                     // dejaba todos los frenos apagados exactamente en el único
@@ -2699,7 +4085,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 cap
                             )
                         } else if dd_breach {
-                            format!("drawdown: {freno}")
+                            // V4J (F8): sin politica de ajuste por flujos, un retiro no se
+                            // etiqueta como perdida de mercado: la linea lo atribuye.
+                            let flujos = flujos_imm.lock().unwrap_or_else(|p| p.into_inner());
+                            match flujos.origen_de_la_caida() {
+                                risk_engine::drawdown::OrigenDeLaCaida::Patrimonio => format!("drawdown: {freno}"),
+                                risk_engine::drawdown::OrigenDeLaCaida::FlujoIncierto => format!(
+                                    "drawdown: {freno}; atribucion: {} flujo(s) externo(s) incierto(s), neto {:.8} USDT, sin politica de ajuste (no se etiqueta como perdida de mercado; pico y freno se conservan)",
+                                    flujos.cantidad(),
+                                    flujos.neto_incierto()
+                                ),
+                            }
                         } else {
                             format!(
                                 "{} strikes de latencia en {} s, el último por {} (red+reloj {}ms, umbral {}ms, edad total {}ms, cola local {}ms, deriva del reloj {}ms)",
@@ -2713,13 +4109,91 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 deriva
                             )
                         };
+                        // V4K (F6): una decision PATRIMONIAL (insolvencia o drawdown) formada con la
+                        // evidencia de un ambito no aplica sus efectos en otro: si entre la captura
+                        // (arriba, bajo el mutex del puente) y aqui un relevo cambio de cuenta o venue,
+                        // se descarta y el ciclo siguiente decide con la evidencia del sucesor. El
+                        // candado del operador y la latencia no dependen del ambito.
+                        // V4L (L-F6): la autoria se encapsula y sus EFECTOS locales (kill-switch de la
+                        // arena y del ejecutor, causa registrada) se comprometen en el mismo paso que
+                        // la comprobacion del ambito, bajo el mutex del relevo
+                        // (`aplanado_inmune::comprometer_disparo`): un relevo posterior ve la causa y
+                        // no la exporta al sucesor; el reintento solo corre en el ambito del disparo.
+                        let patrimonial = !operator_lock && !lat_breach;
+                        let Some((executor, autoria)) = puente_imm.con_equity_del_freno(|_| {
+                            execution_engine::aplanado_inmune::comprometer_disparo(
+                                &arena_imm,
+                                || exec_imm.load_full(),
+                                patrimonial.then_some(ambito_de_la_evidencia),
+                            )
+                        }) else {
+                            telemetry_server::telemetry_log!(
+                                "🛡️ [IMMUNE] decision patrimonial del ambito anterior descartada tras un relevo ({}): se reevalua con la evidencia del sucesor.",
+                                reason
+                            );
+                            continue;
+                        };
+                        // V4L (L-F6): la linea ACTIVADO sale tras adquirir el efecto.
                         telemetry_server::telemetry_log!(
-                            "🚨 [SISTEMA INMUNE] ACTIVADO: {}. Kill-switch ARMADO + aplanado total.",
-                            reason
+                            "🚨 [SISTEMA INMUNE] ACTIVADO: {}. Kill-switch ARMADO + aplanado total.{}",
+                            reason,
+                            match autoria.ambito_patrimonial {
+                                Some(a) => format!(" Causa patrimonial del ambito {a} (evidencia de la revision {revision_de_la_evidencia} del plano): no se exporta a otra cuenta o venue."),
+                                None => String::new(),
+                            }
                         );
-                        arena_imm.kill_switch_active.store(true, Ordering::Relaxed);
-                        let executor = exec_imm.load_full();
-                        executor.trigger_kill_switch();
+                        // DEMO_TEL (T1, IMMUNE_TRIGGER): solo registro; el freno y el pico no
+                        // se tocan (T7). T2: cada dato con su nombre real y su plano, todos
+                        // calculados ANTES de la decisión de este ciclo (sin relecturas del
+                        // arena ni del puente, sin búsqueda de símbolo). El
+                        // disparo es de cuenta (`alcance=CUENTA`); la equity del freno ausente
+                        // queda AUSENTE (no se sustituye por otro plano); la revisión de esa
+                        // equity no está en alcance aquí: N/D.
+                        // C3 (decisión del coordinador D1-D3): la línea sale SOLO con el disparo
+                        // ya comprometido por `aplanado_inmune::comprometer_disparo` (arriba, bajo
+                        // el mutex del puente), junto a la línea ACTIVADO; si un relevo descarta la
+                        // decisión (`continue`), no hay ACTIVADO ni IMMUNE_TRIGGER. El host ya no
+                        // arma el kill-switch: el emisor sólo usa valores ya capturados.
+                        let ts_imm = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        let motivo_imm = if operator_lock {
+                            "OPERATOR_LOCK"
+                        } else if insolvent {
+                            "INSOLVENTE"
+                        } else if dd_breach {
+                            "DRAWDOWN"
+                        } else {
+                            "LATENCIA"
+                        };
+                        // T3 (T3-5): el mismo emisor que prueba `demo_tel_lines_contract.rs`
+                        // (`quantum_engine::demo_tel::emitir_immune_trigger`): planos con código
+                        // corto y dominio acotado, para que la línea entera quepa en el logger
+                        // acotado. La equity del freno no finita sigue siendo AUSENTE (NaN).
+                        // C3 (D3): en V4 el `cap` del paso ES la equity del puente publicada como
+                        // magnitud del freno: `host_oms::paso_del_freno_del_inmune` (host_oms.rs
+                        // :1463-1471) guarda `equity` del puente en `capital_exchange` y toma
+                        // `cap = capital_del_freno(arena)` en el mismo paso bajo el mutex. Con el
+                        // libro derivado (`dimensionable_derivado`) es esa equity tal cual
+                        // (drawdown.rs:421-428); sin él, `capital_del_freno` la acota por
+                        // `unified_capital`. No hay otra lectura del puente para la telemetría.
+                        let equity_del_freno_imm = if cap.is_finite() { cap } else { f64::NAN };
+                        quantum_engine::demo_tel::emitir_immune_trigger(&quantum_engine::demo_tel::DisparoInmune {
+                            ts_ms: ts_imm,
+                            motivo: motivo_imm,
+                            freno_capital: cap,
+                            peak_capital,
+                            equity_del_freno: equity_del_freno_imm,
+                            caida_capital_pct: freno.caida_capital * 100.0,
+                            tope_capital_pct: freno.tope_capital * 100.0,
+                            operator_lock,
+                            insolvent,
+                            dd_breach,
+                            lat_breach,
+                            latency_strikes,
+                        });
+                        autoria_del_latch = Some(autoria);
                         // I-10 (N19): el aplanado (CL-44b) en `aplanado_inmune`,
                         // que deja anotado si hay que reintentarlo.
                         aplanado_inmune(
@@ -2740,7 +4214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         arena_real.config.live_maker_fee.store(live_maker, Ordering::Relaxed);
         arena_real.config.live_taker_fee.store(live_taker, Ordering::Relaxed);
         arena_real.server_time_offset_ms.store(ntp_offset_ms, Ordering::Relaxed);
-        
+
         // Inject arena into OrderExecutor
         exec.load().arena.store(Some(Arc::clone(&arena_real)));
 
@@ -2754,12 +4228,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         // C-02 (Ola Ω57): Feed Spot-Futuro en vivo para StatArb y SDE continua OU
-        data_pipeline::start_spot_feed_sync(
+        // CORR-A1: la decision Spot es la del perfil sellado (`transportes_perfil`): en Testnet no
+        // arranca (sin host Spot canonico; el nucleo se abstiene sin spot).
+        let arranque_spot = data_pipeline::start_spot_feed_sync(
             &rt_handle_for_thread,
             Arc::clone(&arena_real),
             Arc::clone(&omni_state_hot),
             symbols_clone.clone(),
+            quantum_engine::transportes_perfil::decision_spot_del_perfil(&contexto_arranque),
         );
+        telemetry_server::telemetry_log!("📡 [SPOT-FEED] {:?}", arranque_spot);
 
         // Reality Physics: Shadow Simulator uses identical dynamic fees extracted from exchange
 
@@ -3168,10 +4646,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 telemetry_server::telemetry_log!("🔄 [RECONCILIATION-LOOP] Iniciando bucle periódico de reconciliación (60s)...");
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // DINERO-EXACTO r1b (M2): ultima cifra publicada de contadores que nadie
+                // leia (fills descartados o sin marca, filas de caja descartadas, eventos
+                // descartados por un importe ilegible).
+                let mut fuentes_publicadas = (0u64, 0u64, 0u64, 0u64);
                 loop {
                     interval.tick().await;
                     let outcome = oms_reconcile.refresh(&arena_reconcile).await;
                     telemetry_server::telemetry_log!("🔄 [RECONCILIATION] {:?}", outcome);
+                    // Una linea por minuto, solo si algun contador cambio.
+                    let fuentes = (
+                        execution_engine::fuente_fills::descartados(),
+                        execution_engine::fuente_fills::sin_marca(),
+                        execution_engine::fuente_caja::descartados(),
+                        execution_engine::user_data_stream::eventos_con_importe_ilegible(),
+                    );
+                    if fuentes != fuentes_publicadas {
+                        fuentes_publicadas = fuentes;
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [D110] fuentes exactas: fills_descartados={} fills_sin_marca={} caja_descartadas={} eventos_importe_ilegible={}",
+                            fuentes.0,
+                            fuentes.1,
+                            fuentes.2,
+                            fuentes.3
+                        );
+                    }
                 }
             });
         }
@@ -3189,12 +4688,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // reinicios del motor. Una mañana mala ahora cuesta el día entero,
         // no un arranque.
         {
+            // V4I (punto 5b): el testigo de era del funding (ver el bucle).
+            let puente_brk = Arc::clone(&puente_cuenta);
+            let flujos_brk = Arc::clone(&flujos_externos);
+            let guarda_diaria_brk = guarda_diaria.clone();
             let exec_brk = Arc::clone(&exec);
             let arena_brk = Arc::clone(&arena_real);
             // GLM-219 (bloqueante #3): el breaker Prod→Demo se alimenta aquí,
             // con el desempeño REAL del income de la cuenta de Producción.
             let orch_brk = Arc::clone(&orchestrator);
             let prod_breaker = !is_demo_mode;
+            // D110 (DEMO V2, PARCHE r1): ambito de arranque y foto T0 de la Demo en Testnet para
+            // el certificador de ciclos (sin ambito no hay certificado: fail-closed).
+            let ambito_brk = ambito_del_arranque;
+            let foto_t0_brk = foto_t0_del_arranque;
+            let saldo_t0_brk = saldo_t0_del_arranque;
+            let es_demo_testnet_brk = es_demo_testnet_arranque;
             rt_handle.spawn(async move {
                 let now0 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -3243,8 +4752,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await; // primer tick inmediato: alinear al ciclo de 5 min
+                // D110: el recibo v2 de la ventana se emite UNA vez por proceso (la ventana
+                // nace con el ambito de arranque; un reinicio escribe otro ambito y otra ventana).
+                let mut certificado_v2_emitido = false;
+                // CABLEADOV7 §3: cierres agrupados ya sumados al embudo FLATTEN, entre pasadas.
+                let mut flatten_vistos: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
                 loop {
                     tick.tick().await;
+                    // V4I (punto 5b): la era se toma ANTES que el ejecutor; la respuesta solo
+                    // escribe el libro si esa era (y su sesion OMS) siguen vigentes al aplicarla.
+                    let era_brk = puente_brk.era();
                     let executor = exec_brk.load_full();
                     if executor.is_kill_switch_active() {
                         continue;
@@ -3286,6 +4803,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
+                    // CABLEADOV7 §2: income de TODA la pasada, antes de la partición y del
+                    // filtro de abajo. Solo E/S: un fallo se anota y la pasada sigue igual.
+                    if let Err(e) = escribir_income_jsonl(std::path::Path::new(INCOME_DEMO_DIR), &entries, now_breaker) {
+                        telemetry_server::telemetry_log!("[INCOME-JSONL] {}/{} no publicado: {}", INCOME_DEMO_DIR, INCOME_DEMO_ARCHIVO, e);
+                    }
                     // No FX conversion: quarantine only the affected symbol's
                     // fee evidence; this is not an instruction to clear its veto.
                     let fee_partition = execution_engine::income_evidence::partition_legacy_fee_evidence(&entries);
@@ -3307,6 +4829,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let a = per.entry(e.symbol.clone()).or_default();
+                        // DEMO_TEL (T1): la fila FUNDING_FEE de esta pasada (el brazo del match
+                        // queda intacto: lo anclan los contratos de capital).
+                        // T2: con su alcance (pasada rodante del FEE-BREAKER, ya filtrada por
+                        // mismo activo y símbolo no vacío, hasta 4 páginas) y sin deducir
+                        // cobertura: `cobertura=N/D`. tranId 0 = AUSENTE.
+                        if e.income_type == "FUNDING_FEE" {
+                            let tran_id_funding = if e.tran_id == 0 { "AUSENTE".to_string() } else { e.tran_id.to_string() };
+                            telemetry_server::telemetry_log!(
+                                "DEMO_TEL event=FUNDING ts={} symbol={} income={:.8} asset={} tran_id={} income_type=FUNDING_FEE alcance=FEE_BREAKER_VENTANA_RODANTE ventana_desde_ms={} ventana_hasta_ms={} filtro=MISMO_ACTIVO_Y_SIMBOLO_NO_VACIO paginas_max=4 cobertura=N/D",
+                                e.time, e.symbol, e.income, e.asset, tran_id_funding, window_start, now_breaker
+                            );
+                        }
                         match e.income_type.as_str() {
                             "REALIZED_PNL" => a.registros.push((e.time, e.income)),
                             "FUNDING_FEE" => a.funding += e.income,
@@ -3318,6 +4852,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => {}
                         }
                     }
+                    // CAPITAL-UNICO V4H (INV-G): funding PAGADO visto en el historial de
+                    // ingresos y aun no reflejado en el saldo vigente: resta del dimensionable
+                    // hasta un saldo con marca posterior. El cobrado no suma.
+                    // V4I (punto 5b): testigo y candado en el mismo paso (mutex del puente, era y
+                    // sesion vigentes; despues la puerta). Una respuesta de la sesion anterior que
+                    // llega despues del relevo no escribe el libro.
+                    let _ = puente_brk.con_era_vigente(era_brk, |_| {
+                        let mut libro = arena_brk
+                            .config
+                            .entry_publication_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for e in fee_partition.same_asset_by_symbol.values().flatten() {
+                            if e.income_type == "FUNDING_FEE" && e.income < 0.0 {
+                                // Identidad: tranId del exchange (o simbolo y hora si falta).
+                                let id = if e.tran_id != 0 {
+                                    e.tran_id
+                                } else {
+                                    e.symbol.bytes().fold(e.time, |h, b| h.rotate_left(5) ^ u64::from(b))
+                                };
+                                libro.debito_funding(&arena_brk, id, -e.income, e.time);
+                            }
+                        }
+                    });
+                    // CAPITAL-UNICO V4J (F8): flujos externos de la cuenta por su tranId y la era
+                    // en que se vieron; un replay no cuenta otra vez. Solo atribucion: no ajustan
+                    // pico ni freno (no hay politica de transferencias).
+                    // Testigo de era: una respuesta de la sesion anterior no registra nada; el ambito
+                    // es la cuenta vigente del libro y el activo, el de cada movimiento.
+                    // V4K (F8): el registro vive en `host_oms::registrar_flujos_externos_de_era` (el
+                    // contrato lo atraviesa con el relevo); aqui solo la linea de cada flujo nuevo.
+                    // CAPITAL-UNICO V4M (D2): con las filas sin identidad nativa que el transporte
+                    // separa (incertidumbre sin cifra ni deduplicacion; no entran en ningun agregado).
+                    let flujos_de_la_consulta = entries.con_sin_identidad();
+                    if let Some(registros) = quantum_engine::host_oms::registrar_flujos_externos_de_era(
+                        &puente_brk,
+                        era_brk,
+                        &arena_brk,
+                        &flujos_brk,
+                        &flujos_de_la_consulta,
+                    ) {
+                        let externos = flujos_de_la_consulta.iter().filter(|e| risk_engine::drawdown::es_flujo_externo(&e.income_type));
+                        for (e, (id, r)) in externos.zip(registros) {
+                            if matches!(r, risk_engine::drawdown::RegistroDeFlujo::Nuevo | risk_engine::drawdown::RegistroDeFlujo::OtroActivo | risk_engine::drawdown::RegistroDeFlujo::SinIdentidad) {
+                                telemetry_server::telemetry_log!("[CAPITAL] flujo externo {} {:.8} {} (tranId {}, era {}): incierto, sin ajuste de pico ni freno", e.income_type, e.income, e.asset, id, era_brk);
+                            }
+                        }
+                        // DEMO-B: el ledger propio de la perdida diaria (F_D), con la misma
+                        // respuesta vigente: una vez por tranId; sin identidad u otro activo, N/D.
+                        if let Some(g) = &guarda_diaria_brk {
+                            for e in flujos_de_la_consulta.iter().filter(|e| risk_engine::drawdown::es_flujo_externo(&e.income_type)) {
+                                if let Err(causa) = g.registrar_flujo(e.time, e.tran_id, &e.asset, e.income) {
+                                    telemetry_server::telemetry_log!("🛡️ [DIA-UTC] flujo externo tranId {}: {}", e.tran_id, causa);
+                                }
+                            }
+                        }
+                    }
                     // GLM-214 (H2): publicar la VERDAD DEL EXCHANGE de la
                     // ventana para el display financiero (seqlock del
                     // profiler). El contador interno sólo suma receipts de
@@ -3325,63 +4916,129 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // con el exchange cobrando de verdad; con closes > 0 el
                     // único escritor del seqlock prefiere estos valores.
                     {
-                        let mut x_gross = 0.0;
-                        let mut x_fees = 0.0;
-                        let mut x_closes: u64 = 0;
-                        let mut x_wins: u64 = 0;
-                        for a in per.values() {
-                            x_fees += a.fees + a.funding;
-                            for (_, pnl) in &a.registros {
-                                x_closes += 1;
-                                if *pnl > 0.0 {
-                                    x_wins += 1;
-                                }
-                                x_gross += pnl;
-                            }
-                        }
+                        // SIGNO-COMISION: `x_fees` es el FLUJO firmado (funding - costo de
+                        // comision; negativo = gasto), el que leen profiler, breaker y certificado.
+                        let (x_gross, x_fees, x_closes, x_wins) = quantum_engine::host_oms::agregado_income_de_cuenta(
+                            per.values().map(|a| (a.registros.as_slice(), a.funding, a.fees)),
+                        );
+                        // CAPITAL-UNICO V4L (L-F8): la respuesta se aplica con el MISMO testigo con el
+                        // que se capturo la consulta (era y sesion del puente, tomadas antes del
+                        // ejecutor). Los agregados se prepararon fuera; los efectos que consumen el
+                        // profiler y el breaker se comprometen bajo el mutex del puente (el del
+                        // relevo), sin sostenerlo durante la red. Una respuesta caducada (llega tras el
+                        // relevo) no muta el sucesor: ni profiler, ni breaker, ni certificado, ni
+                        // suspensiones.
+                        let aplicada = puente_brk.con_era_vigente(era_brk, |_| {
                         telemetry_server::profiler::record_exchange_income(
                             x_gross, x_fees, x_closes, x_wins,
                         );
                         // GLM-219 (bloqueante #3 del A1): en Producción, el
                         // freno evalúa el desempeño real de la cuenta con
-                        // cada refresh del income — EV neto ≤ 0 con cierres
-                        // suficientes devuelve el sistema a DemoVerify y
-                        // exige re-certificación (evidencia limpiada).
-                        if prod_breaker && x_closes > 0 && x_gross.is_finite() && x_fees.is_finite() {
+                        // cada refresh del income — EV neto ≤ 0 o no finito
+                        // con cierres suficientes devuelve el sistema a DemoVerify
+                        // y exige re-certificación (evidencia limpiada).
+                        (prod_breaker && x_closes > 0).then(|| {
+                                let mut orch = orch_brk.write().unwrap_or_else(|e| e.into_inner());
+                                registrar_breaker_ingreso(&mut *orch, x_closes, x_gross, x_fees)
+                        })
+                        });
+                        let Some(disparo_del_breaker) = aplicada else {
+                            telemetry_server::telemetry_log!(
+                                "🛡️ [FEE-BREAKER] respuesta de income de la era {} caducada (relevo durante la consulta): sin efectos en el sucesor",
+                                era_brk
+                            );
+                            continue;
+                        };
+                        if prod_breaker && x_closes > 0 {
                             let ev_prod = (x_gross + x_fees) / x_closes as f64;
-                            let disparo = orch_brk
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .registrar_desempeno_prod(x_closes, ev_prod);
+                            let disparo = disparo_del_breaker.unwrap_or(false);
                             if disparo {
                                 telemetry_server::telemetry_log!(
                                     "🛑 [BREAKER Prod→Demo] disparado por income real: EV {ev_prod:+.6} con {x_closes} cierres — operativa bloqueada, re-certificar en Demo"
                                 );
+                                // CICLOS-2: la revocacion del recibo v2 persiste en disco (sobrevive al reinicio).
+                                let ruta_v2 = quantum_arena::paths::env_data_path_for(true, quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2);
+                                if let Err(e) = quantum_engine::ciclos_completos::revocar_certificado_v2(std::path::Path::new(&ruta_v2), "BREAKER_PROD_DEMO") {
+                                    telemetry_server::telemetry_log!("⚠️ [ORCHESTRATOR] revocacion del recibo v2 no persistida ({ruta_v2}): {e}");
+                                }
                             }
                         }
                         // GLM-216 (bloqueante #2): en demo, persistir el
                         // certificado de rentabilidad que la puerta a
                         // Producción exige (cierres ≥ 30 y EV neto > 0).
-                        if x_closes > 0 && x_gross.is_finite() && x_fees.is_finite() {
-                            let ev = god_engine_core::orchestrator::EvidenciaDemo {
-                                cierres: x_closes,
-                                ev_neto_por_trade: (x_gross + x_fees) / x_closes as f64,
-                                wins: x_wins,
-                            };
-                            let ruta =
-                                quantum_arena::paths::env_data_path_for(true, "evidencia_demo.json");
-                            match serde_json::to_string_pretty(&ev) {
-                                Ok(txt) => {
-                                    if std::fs::write(&ruta, txt).is_err() {
+                        // CICLOS-2: el recibo por filas queda como diagnostico con otro nombre, para que un
+                        // binario anterior (que lee `evidencia_demo.json`) no se autorice con el.
+                        let ruta = quantum_arena::paths::env_data_path_for(true, "evidencia_filas_diagnostico.json");
+                        // CAPITAL-UNICO V4M (F8): el certificado se publica con el testigo de la
+                        // consulta (`era_brk`), bajo el mutex del relevo; un relevo posterior a la
+                        // guarda del profiler ya no deja escribir la evidencia de la cuenta anterior.
+                        match quantum_engine::host_oms::certificado_demo_de_era(
+                            &puente_brk,
+                            era_brk,
+                            is_demo_mode,
+                            std::path::Path::new(&ruta),
+                            x_closes,
+                            x_gross,
+                            x_fees,
+                            x_wins,
+                        ) {
+                            Some(Err(e)) => telemetry_server::telemetry_log!(
+                                "⚠️ [ORCHESTRATOR] certificado demo no persistido ({ruta:?}): {e}"
+                            ),
+                            None => telemetry_server::telemetry_log!(
+                                "🛡️ [ORCHESTRATOR] certificado demo de la era {} descartado: relevo durante la evaluacion",
+                                era_brk
+                            ),
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                    // D110 (DEMO V2, PARCHE r1): CERTIFICADOR DE 30 CICLOS. Cerrada la ventana de
+                    // la Demo en Testnet (90 minutos desde el arranque), construir EntradaCiclos y
+                    // escribir el recibo v2 en data/demo/evidencia_ciclos_v2.json. El estado ND
+                    // tambien se escribe (diagnostico: cuenta filas y publica las causas) y la
+                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. El dinero ya viaja
+                    // como texto decimal exacto (DINERO-EXACTO r1, Anexo F); el recibo sigue ND
+                    // mientras no se acredite la cobertura de fills (ver entrada_ciclos_de_la_demo).
+                    // Una sola emision por proceso; si la escritura falla, reintenta en la proxima
+                    // pasada (la ventana y sus datos no cambian).
+                    if es_demo_testnet_brk && !certificado_v2_emitido {
+                        if let Some(esperado_brk) = &ambito_brk {
+                            if now_breaker >= esperado_brk.ventana_hasta_ms {
+                                let entrada = entrada_ciclos_de_la_demo(
+                                    esperado_brk,
+                                    foto_t0_brk.as_ref(),
+                                    saldo_t0_brk.clone(),
+                                    window_start,
+                                    &executor,
+                                )
+                                .await;
+                                let cert = quantum_engine::ciclos_completos::certificar_ciclos(&entrada);
+                                let ruta_v2 = quantum_arena::paths::env_data_path_for(
+                                    true,
+                                    quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2,
+                                );
+                                if let Some(dir) = std::path::Path::new(&ruta_v2).parent() {
+                                    let _ = std::fs::create_dir_all(dir);
+                                }
+                                match quantum_engine::ciclos_completos::escribir_certificado_v2(
+                                    std::path::Path::new(&ruta_v2),
+                                    &cert,
+                                ) {
+                                    Ok(()) => {
+                                        certificado_v2_emitido = true;
                                         telemetry_server::telemetry_log!(
-                                            "⚠️ [ORCHESTRATOR] certificado demo no persistido ({ruta:?}): la puerta a Producción no abrirá tras un reinicio"
+                                            "🧾 [D110] recibo v2 de ciclos completos escrito ({ruta_v2}): estado={} ciclos_validos={} filas_realized_pnl={} causas_nd={:?}",
+                                            cert.estado,
+                                            cert.n_ciclos_validos,
+                                            cert.filas_realized_pnl,
+                                            cert.causas_nd
                                         );
                                     }
-                                }
-                                Err(e) => {
-                                    telemetry_server::telemetry_log!(
-                                        "⚠️ [ORCHESTRATOR] certificado demo no serializable: {e}"
-                                    );
+                                    Err(e) => {
+                                        telemetry_server::telemetry_log!(
+                                            "⚠️ [D110] recibo v2 de ciclos completos no escrito ({ruta_v2}): {e} (reintenta en la proxima pasada)"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3404,6 +5061,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         };
                         let cierres = agrupar_cierres(a.registros, 1_000);
+                        // CABLEADOV7 §3: cada cierre agrupado (símbolo, t_ms) una sola vez al embudo.
+                        let _ = registrar_flatten_en_embudo(&EMBUDO_HOST, &mut flatten_vistos, &sym, &cierres, now_breaker);
                         let bruto: f64 = cierres.iter().map(|c| c.bruto).sum();
                         let gross_pos: f64 = cierres.iter().filter(|c| c.bruto > 0.0).map(|c| c.bruto).sum();
                         let net = bruto + a.funding - a.fees;
@@ -3432,7 +5091,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // LG-8: hasta que el cierre más antiguo de la
                             // evidencia sale de la ventana.
                             let suspend_hours = (until_ms - now_breaker) as f64 / 3_600_000.0;
-                            suspend_symbol_until(&sym, until_ms);
+                            // V4L (L-F8): la suspension tambien se compromete con el testigo de la
+                            // consulta; si un relevo gano entretanto, el sucesor no la recibe.
+                            if puente_brk.con_era_vigente(era_brk, |_| suspend_symbol_until(&sym, until_ms)).is_none() {
+                                telemetry_server::telemetry_log!(
+                                    "🛡️ [FEE-BREAKER] suspension de {} de la era {} descartada: relevo durante la evaluacion",
+                                    sym, era_brk
+                                );
+                                break;
+                            }
                             // B3.6b — persistir (atómico, purga expirados): la
                             // suspensión sobrevive reinicios del motor.
                             persist_fee_breaker(now_breaker);
@@ -3462,16 +5129,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(i, s)| (s.to_uppercase(), i))
                 .collect();
             rt_handle.spawn(async move {
-                let is_testnet = EnvManager::is_demo_env();
+                // DEMO-A (A10): el venue del OI es el del contexto sellado (antes `is_demo_env`,
+                // que SHADOW_MODE o BINANCE_USE_DEMO podian contradecir), sin cliente de respaldo
+                // y sin seguir 3xx: si el cliente no se construye, no hay poller (OI ausente).
+                let is_testnet = quantum_engine::arranque_entorno::venue_testnet_auxiliar();
                 let base_url = if is_testnet {
-                    "https://testnet.binancefuture.com"
+                    execution_engine::client::BINANCE_TESTNET_URL
                 } else {
-                    "https://fapi.binance.com"
+                    execution_engine::client::BINANCE_BASE_URL
                 };
-                let client = reqwest::Client::builder()
+                let client = match reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(8))
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        telemetry_server::telemetry_log!("⚠️ [OI-POLLER] cliente no construible: OI ausente en esta sesión (sin respaldo)");
+                        return;
+                    }
+                };
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(120));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 telemetry_server::telemetry_log!(
@@ -3683,7 +5360,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "WATCHDOG",
                         )
                         .await;
+                        if prot.evidence_unknown {
+                            quantum_arena::protection_health::mark_dirty();
+                            telemetry_server::telemetry_log!(
+                                "⚠️ [WATCHDOG] {} cobertura desconocida: no se contabiliza gap ni se escala; reconciliación pendiente",
+                                p.symbol
+                            );
+                            continue;
+                        }
                         let (g_tp, g_sl) = (prot.tp_gap, prot.sl_gap);
+                        quantum_engine::host_oms::release_confirmed_side(
+                            &arena_wd,
+                            &p.symbol,
+                            is_long,
+                            g_tp <= 0.0 && g_sl <= 0.0,
+                        );
                         // CL-17 — sólo un gap de STOP deja la posición
                         // desnuda. Un TP ausente con el SL completo no es
                         // riesgo: se re-intenta en cada auditoría, pero nunca
@@ -3939,6 +5630,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "🧬 [KELLY] Sin envolvente previa — posterior fresco de Jeffreys (HOST-005)"
             );
         }
+        // DEMO-B: la guarda diaria congela al abrir el dia la evidencia que publica el nucleo (aqui,
+        // tras restaurar la envolvente, y tras cada cierre que la actualiza).
+        publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
         // CL-108 (C-F8, decisión del dueño «Guardar todo»): el estado
         // aprendido (cierres y evidencia por moneda, calibradores, freno de la
         // estrategia, riesgo y geometría medidos) se restaura antes de operar
@@ -4228,6 +5922,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut cadencia_espectro = telemetry_server::estrangulador::Estrangulador::new(60_000);
         // CL-139b: el kill switch avisa al entrar en pánico, no en cada racha.
         let mut aviso_kill_switch = telemetry_server::estrangulador::Estrangulador::new(60_000);
+        // RB-E2: embudo vivo. Una línea por minuto con lo que detiene cada
+        // entrada (ticks bloqueados por causa, escudos, ranura, riesgo por
+        // motivo, consejo, ML-GATE, margen y fase) y su cuello de botella; cada
+        // 60 ventanas, el informe completo de `direction_diag`. Sólo lee
+        // contadores: ninguna decisión depende de ellos.
+        let mut embudo_vivo = god_engine_core::embudo_vivo::EmbudoVivo::new(60_000);
+        let mut ventanas_embudo: u64 = 0;
+        let mut ordenes_sin_permiso_de_fase: u64 = 0;
 
         // FASE 6 (EVENT LOOP)
         god_engine_core::bootloader::SystemDiagnostics::execute_phase_6_hft();
@@ -4689,15 +6391,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // CL-140c: generación de cada ranura abierta antes del evento;
                 // la traza de una ranura que el núcleo cierre en él da su TCE.
                 let ranuras_antes = ranuras_abiertas(&engine_real.arena, coin_id);
-                let (mut new_order, closed_order) = engine_real.process_event(
+                let emissions = engine_real.process_event_multi(
                     coin_id, is_trade, is_kline_closed, is_depth,
                     current_price, qty, dbp, dap, eff_dbq, eff_daq,
                     depth_obi, depth_micro_div, event_time as u64, latency_panic, &omni_features_hot,
                     is_buyer_maker,
                 );
-
-                // Capture identity before later ticks/async work can reuse the slot.
-                let entry_reservation = new_order.and_then(|_| engine_real.entry_reservation(coin_id));
+                let mut entry_orders = emissions.entries;
+                let closed_order = emissions.closed_order;
 
                 // L-0 + X-018 (REHAB-6): los 10 universos sombra con omni real
                 // (D100) pero MUESTREADOS 1-in-10 — antes: 11 evaluaciones
@@ -4798,6 +6499,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if newly_transitioned {
                     has_transitioned = true;
                 }
+                // RB-E2: la orden que el núcleo propuso y la fase no deja salir
+                // (auditoría del orquestador o refresco del OMS en curso).
+                // Con varias entradas por evento (F28) cuenta cada orden de entrada.
+                if !is_trading_allowed && !entry_orders.is_empty() {
+                    ordenes_sin_permiso_de_fase =
+                        ordenes_sin_permiso_de_fase.saturating_add(entry_orders.len() as u64);
+                }
+                let ahora_embudo_ms =
+                    ahora_mono.saturating_duration_since(instant_baseline).as_millis() as u64;
+                if embudo_vivo.toca(ahora_embudo_ms) {
+                    let instantanea = god_engine_core::embudo_vivo::Instantanea::de(
+                        &engine_real,
+                        ordenes_sin_permiso_de_fase,
+                    );
+                    telemetry_server::telemetry_log!(
+                        "{} · fase {:?}",
+                        embudo_vivo.cerrar(instantanea, ahora_embudo_ms),
+                        current_phase
+                    );
+                    ventanas_embudo = ventanas_embudo.saturating_add(1);
+                    if ventanas_embudo.is_multiple_of(60) {
+                        telemetry_server::telemetry_log!(
+                            "{}",
+                            engine_real.diag_dir.report()
+                        );
+                    }
+                }
 
                 // M6-H02 (CIERRE 2026-09-24) — CIERRES POR BRACKET:
                 // contabilidad + aprendizaje, INCONDICIONAL. Este bloque
@@ -4848,12 +6576,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // HOST-005 / F1-059: persistir el posterior tras cada
                                 // cierre limpio contabilizado sin bloquear el bucle de eventos.
                                 persist_kelly_envelope_async(&rt_handle, &risk_envelope);
+                                publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
                                 total_gross_pnl += bc.pnl_gross;
                                 total_net_pnl += net_bc;
                                 total_fees += bc.fees;
                                 total_trades += 1;
                                 if net_bc > 0.0 { total_wins += 1; }
                                 last_bracket_close_ms.insert(bc.symbol.clone(), bc.ts_ms);
+                                // CABLEADOV7 §4: el cierre contabilizado (no el suprimido de arriba).
+                                let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
                             }
                         }
                         telemetry!(
@@ -4876,13 +6607,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !is_trading_allowed {
                     // Readiness revocation applies to new exposure. Refund only the exact
                     // unsent reservation; confirmed/reducing closes below remain dispatchable.
-                    if let Some(ref reservation) = entry_reservation {
-                        if let Err(reason) = reservation.cancel(&engine_real.arena) {
+                    for reserved in &entry_orders {
+                        if let Err(reason) = reserved.reservation.cancel(&engine_real.arena) {
                             quantum_arena::protection_health::mark_dirty();
                             telemetry_engine::telemetry_err!("[ENTRY OMS VETO] reserva no cancelable: {:?}", reason);
                         }
                     }
-                    new_order = None;
+                    entry_orders.clear();
                 }
                 if !is_trading_allowed && closed_order.is_none() {
                     if msg_count > 0 && msg_count.is_multiple_of(5000) {
@@ -4899,17 +6630,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // ejecutor: con ella `replace_executor` rehusaba siempre, y la transición
                         // se aplazaba mientras el núcleo siguiera proponiendo entradas. Mientras
                         // tanto, cada mensaje construía otro ejecutor y encolaba otro refresco.
-                        if new_order.is_some() && entry_reservation.is_none() {
-                            quantum_arena::protection_health::mark_dirty();
-                            telemetry_engine::telemetry_err!("[OMS TRANSITION] entrada sin identidad de reserva en el tick de la transición: no se envía; reconciliar el estado local");
+                        for reserved in &entry_orders {
+                            if let Err(reason) = reserved.reservation.cancel(&engine_real.arena) {
+                                quantum_arena::protection_health::mark_dirty();
+                                telemetry_engine::telemetry_err!("[OMS TRANSITION] reserva no cancelable: {:?}", reason);
+                            }
                         }
-                        new_order = None;
+                        entry_orders.clear();
+                        // CAPITAL-UNICO V4F (P1-c, dictamen de Codex QRA sobre V4E): el
+                        // relevo del OMS y la era nueva del puente van en un solo paso,
+                        // bajo el mutex del puente (orden de candados: puente y después
+                        // la sesión OMS, el del publicador). Un GET o un evento de la
+                        // sesión anterior espera al mutex y después encuentra otra era:
+                        // no hay ventana entre publicar el ejecutor y cambiar de era.
+                        let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {
                         let paso = oms_session.paso_transicion(
                             &arena_real,
-                            entry_reservation.as_ref(),
+                            None,
                             &reintento_transicion,
                             || {
-                                let is_env_testnet = std::env::var("USE_TESTNET").unwrap_or_default().trim().to_lowercase() == "true";
+                                // DEMO-A (A8): el relevo consume la instantanea sellada del arranque:
+                                // ni el entorno mutable ni otra familia de llaves abren otro perfil.
+                                let is_env_testnet = contexto_arranque.testnet();
                                 let (target_key, target_secret, target_is_testnet) = if is_env_testnet {
                                     (testnet_key.clone(), testnet_secret.clone(), true)
                                 } else {
@@ -4924,17 +6666,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // arranque, así que no compartir es una anomalía. El kill-switch del
                                 // vigente cruza siempre (N58): el latch dura hasta reiniciar.
                                 let previo = exec.load_full();
-                                let (mut mainnet_executor, herencia) = execution_engine::executor::OrderExecutor::sucesor_de(
+                                // DEMO-A (A7/A8): sin respaldo a `Client::new()`. Si el cliente
+                                // sellado no se puede construir, se vuelve a publicar el ejecutor
+                                // vigente (transporte ya acreditado: cancelaciones y reducciones
+                                // siguen disponibles) y ningun cliente sin comprobar recibe permiso.
+                                let (mut mainnet_executor, herencia) = match execution_engine::executor::OrderExecutor::try_sucesor_de(
                                     &previo,
                                     target_key,
                                     target_secret,
                                     target_is_testnet,
                                     Arc::clone(&arena_real),
-                                );
+                                ) {
+                                    Ok(par) => par,
+                                    Err(fallo) => {
+                                        telemetry_engine::telemetry_err!("[OMS TRANSITION] ENTORNO_RECHAZADO campo=cliente_relevo motivo={:?}: se conserva el ejecutor vigente", fallo);
+                                        return previo;
+                                    }
+                                };
                                 if let Some(motivo) = herencia.motivo_sin_herencia() {
                                     telemetry_engine::telemetry_err!("[OMS TRANSITION] el ejecutor nuevo estrena freno 429/418 y uso del exchange ({}): puede enviar dentro del Retry-After o del ban del anterior", motivo);
                                 }
-                                if is_env_testnet {
+                                if contexto_arranque.papel() {
+                                    mainnet_executor.set_paper_trading(true);
+                                } else if is_env_testnet {
                                     mainnet_executor.set_paper_trading(false);
                                 } else {
                                     mainnet_executor.set_paper_trading(is_paper_trading);
@@ -4942,15 +6696,107 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Arc::new(mainnet_executor)
                             },
                         );
+                        let sesion_publicada = match &paso.resultado {
+                            quantum_engine::host_oms::ResultadoTransicion::Publicada { generacion, .. } => Some(*generacion),
+                            _ => None,
+                        };
+                        // V4I (INV-D): el relevo puede cambiar de cuenta (testnet o mainnet): con
+                        // otra cuenta el libro empieza sin saldo, antes de la era nueva y bajo el
+                        // mutex del puente (orden puente, puerta).
+                        if sesion_publicada.is_some() {
+                            // DEMO-A (A8): el rotulo de la cuenta del relevo sale del contexto sellado.
+                            let testnet_del_relevo = contexto_arranque.testnet();
+                            let cuenta_del_relevo = if testnet_del_relevo {
+                                identidad_de_cuenta(true, &testnet_key)
+                            } else {
+                                identidad_de_cuenta(false, &mainnet_key)
+                            };
+                            // V4J (punto 5): la era que abre este relevo es de esta cuenta; con
+                            // otra cuenta, la equity del freno pasa a ausencia en el mismo paso (ni
+                            // el inmune ni Risk escriben el pico sucesor con la de la anterior).
+                            puente_cuenta.anunciar_cuenta(cuenta_del_relevo);
+                            let mut libro_relevo = arena_real
+                                .config
+                                .entry_publication_gate
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let mut ambito_relevado = false;
+                            if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {
+                                // V4L (L-F2/F5, L4 del dictamen): la ausencia, el pico vacio y el ambito
+                                // nuevo se escriben en UNA revision del plano (escritor unico): ningun
+                                // lector ve la equity anulada con el ambito anterior.
+                                risk_engine::drawdown::escribir_plano_del_freno(&arena_real, || {
+                                    arena_real.capital_exchange.store(f64::NAN, Ordering::Release);
+                                    arena_real.pico_capital.store(0.0, Ordering::Release);
+                                    // V4K (F6): ambito nuevo con el pico pendiente de restaurar (lo
+                                    // restaura el inmune desde el buzon); ninguna equity es lista antes.
+                                    risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);
+                                });
+                                ambito_relevado = true;
+                            }
+                            libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);
+                            drop(libro_relevo);
+                            // CAPITAL-UNICO V3 (P1.4) y V4J (punto 5): si la transicion cambio de verdad
+                            // la cuenta o el venue, el pico pasa a su espacio EN ESTE MISMO PASO (bajo el
+                            // mutex del puente, antes de la era nueva y de su primera foto).
+                            if let quantum_engine::host_oms::ResultadoTransicion::Publicada { ejecutor, .. } = &paso.resultado {
+                                // CAPITAL-UNICO V4L (L-F6): una causa patrimonial del ambito anterior
+                                // (latch de la arena y el que el sucesor heredo, N58) no se exporta
+                                // al ambito nuevo. Las causas globales cruzan. Mismo mutex del relevo.
+                                if ambito_relevado
+                                    && execution_engine::aplanado_inmune::relevar_causa_patrimonial(
+                                        &arena_real,
+                                        ejecutor,
+                                        risk_engine::drawdown::ambito_del_plano(&arena_real),
+                                    )
+                                {
+                                    telemetry_server::telemetry_log!(
+                                        "🛡️ [IMMUNE] relevo a otra cuenta o venue: el kill-switch patrimonial del ambito anterior no se exporta al sucesor (las causas globales se conservan)."
+                                    );
+                                }
+                                let clave = ejecutor.client().api_key.load();
+                                let testnet = ejecutor
+                                    .client()
+                                    .is_testnet
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                let espacio = risk_engine::drawdown::espacio_pico(
+                                    testnet,
+                                    &risk_engine::drawdown::huella_cuenta(clave.as_bytes()),
+                                );
+                                // V4K (F6): con el pico pendiente (otra cuenta en este relevo) las rutas
+                                // del espacio se encolan siempre, tambien al volver al espacio original.
+                                let pico_pendiente_del_relevo = arena_real.pico_pendiente.load(Ordering::Acquire);
+                                if espacio == espacio_pico && pico_pendiente_del_relevo {
+                                    *buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(risk_engine::drawdown::RutasPico::del_espacio(&espacio, |n| {
+                                            std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
+                                        }));
+                                }
+                                if espacio != espacio_pico {
+                                    risk_engine::drawdown::fijar_espacio_pico(&espacio);
+                                    *buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(risk_engine::drawdown::RutasPico::del_espacio(&espacio, |n| {
+                                            std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
+                                        }));
+                                    telemetry_server::telemetry_log!(
+                                        "🛡️ [IMMUNE] la transición cambia el espacio del pico: {} → {}",
+                                        espacio_pico,
+                                        espacio
+                                    );
+                                }
+                            }
+                        }
+                        (paso, sesion_publicada)
+                        });
                         if let Some(motivo) = paso.reserva_no_cancelable {
                             telemetry_engine::telemetry_err!("[OMS TRANSITION] reserva del tick no cancelable: {:?}", motivo);
                         }
                         // Revoke before publishing a new executor; in-flight observations from
                         // the previous generation cannot mutate the arena or reauthorize it.
-                        let new_exec_arc = match paso.resultado {
+                        let (sesion_mainnet, new_exec_arc) = match paso.resultado {
                             quantum_engine::host_oms::ResultadoTransicion::Publicada { generacion, ejecutor } => {
                                 telemetry_server::telemetry_log!("✅ [WARMUP COMPLETE] System state synchronized & Darwin Approved. Transitioning to {:?} (sesión OMS {})", current_phase, generacion);
-                                ejecutor
+                                (generacion, ejecutor)
                             }
                             quantum_engine::host_oms::ResultadoTransicion::Esperando => {
                                 has_transitioned = false;
@@ -4980,6 +6826,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                         };
+                        // CAPITAL-UNICO V3 (P1.2): era nueva del puente ANTES de
+                        // encolar el refresco del OMS y de crear el streamer de
+                        // mainnet. Desde aquí el puente veta las entradas (bandera
+                        // del arena, que leen el riesgo y `check_entry`) hasta una
+                        // lectura aceptada de ESTA era, aunque el OMS quede Ready.
+                        // Lo que llegue aún de la era demo se rechaza. Los cierres
+                        // siguen disponibles.
+                        // V4E (P1-c): la era nueva queda ligada a la sesión OMS que
+                        // acaba de publicar el ejecutor; una lectura de un ejecutor
+                        // de otra sesión no la toca.
+                        // V4E (P1-a): la era nueva nace sin socket privado, antes de
+                        // encolar el GET, el refresco del OMS y el streamer.
+                        // V4F (P1-c): las dos cosas las hizo `relevar_sesion`, en el
+                        // mismo paso que el relevo del OMS.
+                        let Some(era_mainnet) = era_del_relevo else {
+                            telemetry_engine::telemetry_err!("[OMS TRANSITION] sesión OMS {} publicada sin era del puente: entradas vetadas", sesion_mainnet);
+                            has_transitioned = false;
+                            continue;
+                        };
+                        telemetry_server::telemetry_log!(
+                            "🔌 [CAPITAL] puente de la cuenta: era {} (mainnet); entradas vetadas hasta el saldo de esta era",
+                            era_mainnet
+                        );
+                        // CAPITAL-UNICO V3 (P1.4): el cambio de espacio del pico ya se hizo dentro del
+                        // relevo (V4J, punto 5: mismo paso que la era nueva).
                         {
                             let oms_transition = Arc::clone(&oms_session);
                             let arena_transition = Arc::clone(&arena_real);
@@ -4988,15 +6859,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 telemetry_server::telemetry_log!("🧾 [OMS TRANSITION] {:?}", outcome);
                             });
                         }
-
                         // D-178: Re-spawn UserDataStreamer con las credenciales y cliente de Mainnet
                         let mainnet_streamer = execution_engine::user_data_stream::UserDataStreamer::new(
                             new_exec_arc.client().clone(),
                             new_exec_arc.registry(),
                         )
+                        .with_puente(Arc::clone(&puente_cuenta))
                         .with_sink(std::sync::Arc::new(SinkHost {
                             capital: CapitalBridgeSink {
                                 unified_capital: Arc::clone(&unified_capital),
+                                equity_exchange: Arc::clone(&equity_exchange),
                             },
                             // F412/F413/F271: mismo canal independiente — la
                             // era mainnet es la que tiene cierres reales.
@@ -5041,17 +6913,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let oms_balance = Arc::clone(&oms_session);
                         let db_tx_clone = db_tx.clone();
                         let arena_real_clone = Arc::clone(&engine_real.arena);
+                        let puente_transicion = Arc::clone(&puente_cuenta);
+                        let saldo_transicion = Arc::clone(&unified_capital);
                         rt_handle.spawn(async move {
-                            if let Ok(bal) = balance_executor.fetch_account_balance().await {
-                                if oms_balance.publish_current_balance(&balance_token, bal, |balance| {
-                                    arena_real_clone.unified_capital.store(balance, Ordering::Relaxed);
-                                    arena_real_clone.config.base_capital.store(balance, Ordering::Relaxed);
-                                    let _ = db_tx_clone.try_send((balance, 0.0));
-                                }) {
-                                    telemetry_server::telemetry_log!("🌍 [TRANSITION] Balance de sesión vigente publicado: ${:.4}", bal);
-                                } else {
-                                    telemetry_server::telemetry_log!("[TRANSITION] Balance inválido u obsoleto: observación descartada sin mutar capital");
+                            // CAPITAL-UNICO V3 (P1.2): el MISMO token de cuenta y
+                            // era para la era nueva, el GET, el reintento y la
+                            // publicación. Se reintenta hasta una lectura de esta
+                            // era (o hasta que la era o la sesión OMS cambien). La
+                            // publicación al arena va bajo el mutex del puente y con
+                            // el testigo de la sesión OMS. El saldo publicado es el
+                            // VIGENTE del puente: si el stream de esta era ya trajo
+                            // algo más nuevo (un cero confirmado, p. ej.), gana.
+                            let mut intento: u32 = 0;
+                            loop {
+                                intento += 1;
+                                let Some(ticket) = puente_transicion.ticket_de_era(era_mainnet) else {
+                                    telemetry_server::telemetry_log!("[TRANSITION] era {} superada: lectura de la cuenta abandonada", era_mainnet);
+                                    break;
+                                };
+                                let lectura = match tokio::time::timeout(
+                                    std::time::Duration::from_secs(15),
+                                    balance_executor.fetch_account_lectura(),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => Err("GET sin respuesta en 15 s".to_string()),
+                                };
+                                // Revisión independiente 1(b): el aviso de esta lectura
+                                // se escribe aquí en vez de quedar viejo en el buzón.
+                                if let Some(aviso) = execution_engine::execution_evidence::tomar_aviso_capital() {
+                                    telemetry_server::telemetry_log!("⚠️ [CAPITAL] [TRANSITION] {}", aviso);
                                 }
+                                let aceptada = match &lectura {
+                                    Ok(l) => match puente_transicion.observar_rest_de_sesion(ticket, balance_token.generation(), l) {
+                                        Ok(aceptada_rest) => {
+                                            // DEMO_TEL T3 (T3-1): la revisión REST aceptada, al log (sólo registro).
+                                            quantum_engine::demo_tel::capital_rest_aceptado(&ticket, l, &aceptada_rest);
+                                            true
+                                        }
+                                        Err(execution_engine::puente_cuenta::Rechazo::OtraEra) => break,
+                                        // V4E (P1-c): el token ya no es de la sesión de esta era.
+                                        Err(execution_engine::puente_cuenta::Rechazo::OtraSesion { .. }) => break,
+                                        Err(e) => {
+                                            // Atrasada o contradictoria: el puente ya
+                                            // tiene algo de esta era (del stream).
+                                            telemetry_server::telemetry_log!("[TRANSITION] Lectura de la cuenta descartada por el puente: fuente=rest T={} E=N/D motivo={}: {}", l.tiempo_saldo_ms.map_or_else(|| "N/D".to_string(), |t| t.to_string()), e.motivo(), e);
+                                            puente_transicion.observacion().is_some()
+                                        }
+                                    },
+                                    Err(e) => {
+                                        telemetry_server::telemetry_log!("[TRANSITION] Lectura de la cuenta fallida (intento {}): {}", intento, e.chars().take(300).collect::<String>());
+                                        false
+                                    }
+                                };
+                                if aceptada {
+                                    // 3a: el cero explícito ya está en el puente (plano de
+                                    // seguridad), pero no siembra el arena ni el tamaño.
+                                    if let Some(Some(rechazo)) = lectura.as_ref().ok().map(|l| l.rechazo_arranque.clone()) {
+                                        telemetry_server::telemetry_log!("🚨 [TRANSITION] {}: el cero llega al freno, el arena no se siembra", rechazo);
+                                        break;
+                                    }
+                                    let publicado = puente_transicion.con_era_vigente(era_mainnet, |vigente| {
+                                        let bal = vigente.map_or(f64::NAN, |o| o.saldo);
+                                        oms_balance
+                                            .publish_current_balance(&balance_token, bal, |balance| {
+                                                saldo_transicion.store(balance.to_bits(), Ordering::Relaxed);
+                                                // V4G: el saldo dimensionable ya lo entrego el
+                                                // publicador al aceptarse esta REST (un solo
+                                                // camino). `base_capital` es la referencia de
+                                                // tamano de Risk, no el dimensionable.
+                                                arena_real_clone.config.base_capital.store(balance, Ordering::Relaxed);
+                                                let _ = db_tx_clone.try_send((balance, 0.0));
+                                            })
+                                            .then_some(bal)
+                                    });
+                                    match publicado {
+                                        Some(Some(bal)) => telemetry_server::telemetry_log!("🌍 [TRANSITION] Balance de sesión vigente publicado: ${:.4} (era {})", bal, era_mainnet),
+                                        _ => telemetry_server::telemetry_log!("[TRANSITION] Balance inválido u obsoleto: observación descartada sin mutar capital"),
+                                    }
+                                    break;
+                                }
+                                // Reintento: el GET fallido no deja la era sin saldo
+                                // para siempre (el resincronizador también lo cubre).
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             }
 
                             if let Ok(real_positions) = balance_executor.fetch_open_positions().await {
@@ -5253,6 +7198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // HOST-005 / F1-059: persistir el posterior tras cada cierre
                         // limpio contabilizado sin bloquear el bucle de eventos.
                         persist_kelly_envelope_async(&rt_handle, &risk_envelope);
+                        publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
                         if let Some(receipt) = accounting {
                             total_gross_pnl += receipt.gross_pnl;
                             total_fees += receipt.total_fees();
@@ -5305,20 +7251,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             let close_res = exec_clone
                                 .load()
-                                .execute_reduce_only_market(&parsed_sym_str, is_long_close, qty, sym_filter.step_size)
+                                .execute_reduce_only_market_with_reconciliation(
+                                    &parsed_sym_str,
+                                    is_long_close,
+                                    qty,
+                                    sym_filter.step_size,
+                                )
                                 .await;
-                            let close_res = match close_res {
-                                Ok(()) => Ok(()),
-                                Err(e1) => {
-                                    // Retry único: glitches transitorios de red.
-                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                    exec_clone
-                                        .load()
-                                        .execute_reduce_only_market(&parsed_sym_str, is_long_close, qty, sym_filter.step_size)
-                                        .await
-                                        .map_err(|e2| format!("{} / retry: {}", e1, e2))
-                                }
-                            };
                             match close_res {
                                 Ok(()) => {
                                     // Posición plana en el exchange: purgar los
@@ -5348,33 +7287,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // BUG-617: Veto de nuevas entradas por pánico de memoria RAM (>85% en OS-Guardian)
                     let is_mem_panic = engine_real.arena.panic_memory_dump.load(Ordering::Relaxed);
-                    if (is_mem_panic || engine_real.drift_entry_veto()) && new_order.is_some() {
-                        // XXXVII: late veto cancels only this captured reservation.
-                        if let Some(reservation) = &entry_reservation {
-                            if let Err(reason) = reservation.cancel(&engine_real.arena) {
+                    if (is_mem_panic || engine_real.drift_entry_veto()) && !entry_orders.is_empty() {
+                        for reserved in &entry_orders {
+                            if let Err(reason) = reserved.reservation.cancel(&engine_real.arena) {
                                 quantum_arena::protection_health::mark_dirty();
                                 telemetry_engine::telemetry_err!("[ENTRY VETO] cancellation requires reconciliation: {:?}", reason);
                             }
-                        } else {
-                            quantum_arena::protection_health::mark_dirty();
-                            telemetry_engine::telemetry_err!("[ENTRY VETO] missing reservation identity; no asset-wide rollback");
                         }
-                        new_order = None;
+                        entry_orders.clear();
                     }
-
-                    let mut order_tp_price = 0.0;
-                    let mut order_sl_price = 0.0;
-                    let mut is_high_confidence = false;
-                    let mut exec_leverage = 1;
-                    let mut tesis_de_trayectoria: Option<(bool, f64, f64, f64, u64)> = None;
 
                     // F5.1 & BUG-598: Margen libre real = equity - margen total retenido en posiciones vivas
                     let total_margin_used: f64 = engine_real.arena.coins.iter().map(|c| {
                         c.positions.total_margin_used()
                     }).sum();
                     let cap_now = (engine_real.arena.unified_capital.load(Ordering::Relaxed) - total_margin_used).max(0.0);
+                    let mut prepared_entries = Vec::with_capacity(entry_orders.len());
 
-                    if let Some((is_long, entry_price, _qty, core_tp, core_sl)) = new_order {
+                    for reserved_entry in &entry_orders {
+                        let (is_long, entry_price, _qty, core_tp, core_sl) = reserved_entry.order;
+                        let entry_reservation = &reserved_entry.reservation;
+                        let mut order_tp_price = 0.0;
+                        let mut order_sl_price = 0.0;
+                        let mut is_high_confidence = false;
+                        let exec_leverage;
                         // D-442: Usar la distancia de stop real de la orden (core_sl) para dimensionar la envolvente de riesgo
                         let stop_pct = if core_sl > 0.0 && entry_price > 0.0 {
                             ((entry_price - core_sl).abs() / entry_price).max(0.0015)
@@ -5423,17 +7359,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Sin esto: deadlock (0 trades → 0 evidencia → 0 trades).
                         // Es epsilon-greedy estándar: exploración forzada inicial.
                         let envelope_n = risk_envelope.posterior.n();
-                        let apalancamiento_validado = if let Some(r) = &entry_reservation {
-                            let ranura = engine_real.arena.coins[coin_id].positions.get_slot(r.slot);
-                            let margen = ranura.margin_used.load(Ordering::Relaxed);
-                            let nocional = ranura.quantity.load(Ordering::Relaxed).abs()
-                                * ranura.entry_price.load(Ordering::Relaxed);
-                            risk_engine::envio::apalancamiento_validado(nocional, margen)
-                        } else {
-                            None
-                        };
+                        let ranura = engine_real.arena.coins[coin_id]
+                            .positions
+                            .get_slot(entry_reservation.slot);
+                        let margen = ranura.margin_used.load(Ordering::Relaxed);
+                        let nocional = ranura.quantity.load(Ordering::Relaxed).abs()
+                            * ranura.entry_price.load(Ordering::Relaxed);
+                        let apalancamiento_validado =
+                            risk_engine::envio::apalancamiento_validado(nocional, margen);
 
                         if envelope_n < 30.0 {
+                            // CABLEADOV7 §4: una observación por entrada dimensionada en bootstrap.
+                            let _ = contar_bootstrap(&CONTADORES_DEMO, operable);
                             // F4-H2 / R5-H3 (BOOTSTRAP MICRO): acumular evidencia con el apalancamiento
                             // validado por el core/arena, garantizando que el nocional mínimo de Binance
                             // ($5 USDT) no consuma más del margen presupuestado en una cuenta micro ($13 USDT).
@@ -5512,11 +7449,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .filter(|a| a.is_finite() && *a > 0.0)
                                 .unwrap_or(0.0);
                             let Some((_, taker_fee_entry)) = engine_real.arena.config.fee_rates_for(coin_id) else {
-                                if let Some(ref reservation) = entry_reservation {
-                                    if let Err(reason) = reservation.cancel(&engine_real.arena) {
-                                        quantum_arena::protection_health::mark_dirty();
-                                        telemetry_engine::telemetry_err!("[ENTRY] fee desconocida, reserva no cancelable: {:?}", reason);
-                                    }
+                                if let Err(reason) = entry_reservation.cancel(&engine_real.arena) {
+                                    quantum_arena::protection_health::mark_dirty();
+                                    telemetry_engine::telemetry_err!("[ENTRY] fee desconocida, reserva no cancelable: {:?}", reason);
                                 }
                                 telemetry_engine::telemetry_err!("[ENTRY] {} sin fee observada para su símbolo/sesión: entrada retenida", parsed_sym);
                                 continue;
@@ -5543,21 +7478,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .base_duration_ms
                             .load(Ordering::Relaxed)
                             .max(1.0) as u64;
-                        tesis_de_trayectoria = Some((
+                        let tesis_de_trayectoria = Some((
                             is_long,
                             entry_price,
                             ((core_tp - entry_price) / entry_price).abs(),
                             _qty.abs() * entry_price,
                             dur_ms,
                         ));
+                        prepared_entries.push((
+                            reserved_entry.clone(),
+                            order_tp_price,
+                            order_sl_price,
+                            is_high_confidence,
+                            exec_leverage,
+                            tesis_de_trayectoria,
+                        ));
                     }
 
-                    if let Some((final_is_long, _entry_price, final_qty, _, _)) = new_order {
-                        let Some(reservation) = entry_reservation else {
-                            quantum_arena::protection_health::mark_dirty();
-                            telemetry_engine::telemetry_err!("[ENTRY] missing reservation identity: submission withheld; reconcile local state");
-                            continue;
-                        };
+                    for (
+                        reserved_entry,
+                        order_tp_price,
+                        order_sl_price,
+                        is_high_confidence,
+                        exec_leverage,
+                        tesis_de_trayectoria,
+                    ) in prepared_entries {
+                        let (final_is_long, _entry_price, final_qty, _, _) = reserved_entry.order;
+                        let reservation = reserved_entry.reservation;
                         let parsed_sym_str = parsed_sym.to_string();
                         let entry_oms = Arc::clone(&oms_session);
                         let entry_session = entry_oms.snapshot_token();
@@ -5640,9 +7587,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let rejected_reservation = reservation.clone();
                         let rollback_positions = move |arena: &Arc<quantum_arena::GlobalArena>| {
-                            if let Err(reason) = rejected_reservation.cancel(arena) {
-                                quantum_arena::protection_health::mark_dirty();
-                                telemetry_engine::telemetry_err!("[ENTRY ROLLBACK] exact reservation not cancellable: {:?}; other slots untouched", reason);
+                            match rejected_reservation.cancel(arena) {
+                                Ok(()) => true,
+                                Err(reason) => {
+                                    quantum_arena::protection_health::mark_dirty();
+                                    telemetry_engine::telemetry_err!("[ENTRY ROLLBACK] exact reservation not cancellable: {:?}; other slots untouched", reason);
+                                    false
+                                }
                             }
                         };
 
@@ -5653,23 +7604,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // núcleo se intercala con el reajuste. El spawn sólo hace
                         // la E/S con el exchange.
                         let decision_envio: Option<u32> = 'envio: {
-                            if exec_leverage == 0 {
-                                telemetry_engine::telemetry!(
-                                    "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
-                                );
-                                rollback_positions(&engine_real.arena);
-                                break 'envio None;
-                            }
-
-                            // B3.6 — veto del breaker de fees: el símbolo
-                            // demostró (contabilidad del exchange) que no
-                            // paga su propia fricción. Posiciones vivas y
-                            // sus brackets NO se tocan; sólo nuevas entradas.
-                            if is_symbol_suspended(&parsed_sym_str) {
-                                telemetry_engine::telemetry!(
-                                    "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
-                                    parsed_sym_str
-                                );
+                            // CORR-T1: los dos primeros vetos previos al envío (envolvente y
+                            // FEE-BREAKER), en su orden, en `veto_previo_al_envio` (probada en este
+                            // binario). Cualquiera revierte la reserva y NO envía.
+                            if let Some(veto) = veto_previo_al_envio(exec_leverage, &parsed_sym_str) {
+                                match veto {
+                                    VetoPrevioAlEnvio::Envolvente => telemetry_engine::telemetry!(
+                                        "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
+                                    ),
+                                    VetoPrevioAlEnvio::FeeBreaker => telemetry_engine::telemetry!(
+                                        "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
+                                        parsed_sym_str
+                                    ),
+                                }
                                 rollback_positions(&engine_real.arena);
                                 break 'envio None;
                             }
@@ -5764,10 +7711,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let Some(effective_leverage) = decision_envio else {
                                 return;
                             };
+                            let _settlement = quantum_engine::host_oms::EntrySettlement::acquire(
+                                reservation.clone(),
+                                final_is_long,
+                            )
+                            .await;
 
                             if let Err(reason) = entry_oms.check_entry(&entry_session, &arena_clone) {
                                 telemetry_engine::telemetry_err!("[ENTRY] {}: {}", parsed_sym_str, reason);
-                                rollback_positions(&arena_clone);
+                                if rollback_positions(&arena_clone) {
+                                    quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                }
                                 return;
                             }
                             let entry_executor = Arc::clone(entry_session.executor());
@@ -5780,7 +7734,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "❌ [ENTRY] {} abortada: {} — Rollback de posición local.",
                                         parsed_sym_str, e
                                     );
-                                    rollback_positions(&arena_clone);
+                                    if rollback_positions(&arena_clone) {
+                                        quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                    }
                                     return;
                                 }
                             };
@@ -5834,9 +7790,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     EntryRoute::Market
                                 }
                             };
-                            // CL-45: sólo la IOC responde con su estado terminal
-                            // (RESULT); MARKET responde ACK, sin la ejecución.
-                            let ruta_ioc = matches!(route, EntryRoute::Ioc { .. });
                             let entry_request = EntryRequest {
                                 symbol: &parsed_sym_str,
                                 is_long: final_is_long,
@@ -5847,104 +7800,115 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 client_order_id: &client_id,
                                 route,
                             };
-                            let entry_result = entry_oms.dispatch_entry(
+                            // DEMO_TEL (T1): intento de envío de entrada, una vez por orden (no por tick).
+                            // T2: declarado como INTENTO (sale antes de la revalidación y de la
+                            // entrega; cantidad y ruta solicitadas, no el paquete final).
+                            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                            telemetry_server::telemetry_log!(
+                                "DEMO_TEL event=ORDER_SEND tipo=INTENTO ts={} symbol={} is_long={} qty={:.6} client_order_id={} lev={} route={:?}",
+                                ts, parsed_sym_str, final_is_long, final_qty, client_id, effective_leverage, route
+                            );
+                            // V4H (INV-F): el guardia revalida la reserva contra el libro
+                            // justo antes de cada llamada al exchange.
+                            let entry_result = entry_oms.dispatch_entry_reservada(
                                 &entry_session, entry_executor.as_ref(), &entry_request, &arena_clone,
+                                Some(reservation.clave()),
                             ).await;
+                            // DEMO_TEL T2: testigo del resultado del despacho (solo registro; las
+                            // ramas de abajo deciden igual que antes). AMBIGUA = las mismas dos
+                            // marcas que el primer brazo del match.
+                            let resultado_envio = match &entry_result {
+                                Ok(()) => "ENTREGADA",
+                                Err(e) if e.starts_with("AMBIGUOUS") || e.starts_with("MAKER_CHASE_UNVERIFIED") => "AMBIGUA",
+                                Err(_) => "RECHAZADA",
+                            };
+                            telemetry_server::telemetry_log!(
+                                "DEMO_TEL event=ORDER_RESULT ts={} symbol={} client_order_id={} resultado={}",
+                                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                                parsed_sym_str, client_id, resultado_envio
+                            );
 
-                            match entry_result {
-                                Err(e) if e.starts_with("AMBIGUOUS")
-                                    || e.starts_with("MAKER_CHASE_UNVERIFIED") =>
-                                {
-                                    // XXVIII / FMT-222: aggregate position presence
-                                    // or absence does not identify this intent. Keep
-                                    // the reservation without fabricating a fill or
-                                    // rolling back other slots. Reuse the dispatcher
-                                    // instance; do not reload a different executor.
-                                    // Mark protection dirty BEFORE a possibly slow
-                                    // read. This is containment, not an exactly-once
-                                    // recovery ledger or a completed protection plan.
-                                    quantum_arena::protection_health::mark_dirty();
-                                    let observation = entry_executor
-                                        .resolve_via_rest(&parsed_sym_str, &client_id).await;
-                                    // CL-46: la consulta decide la reserva. Antes sólo
-                                    // se registraba: un terminal sin ejecución dejaba
-                                    // una posición que sólo existía en el arena, y uno
-                                    // con ejecución quedaba sin confirmar (su cierre
-                                    // contaba como papel). La reserva es la de ESTA
-                                    // intención (generación); un terminal del padre no
-                                    // resuelve hijos maker, y Accepted con la orden
-                                    // aún NEW no es un llenado: ambos se conservan.
-                                    use execution_engine::ioc_evidence::{destino_tras_consulta, DestinoReserva};
-                                    let orden = entry_executor.registry().get(&client_id);
-                                    match destino_tras_consulta(&e, observation, orden.as_ref()) {
-                                        DestinoReserva::Revertir => {
-                                            telemetry_engine::telemetry!(
-                                                "❌ [ENTRY] {} id={} envío={} consulta={:?}: terminal sin ejecución — Rollback de la reserva.",
-                                                parsed_sym_str, client_id, e, observation
-                                            );
-                                            rollback_positions(&arena_clone);
-                                        }
-                                        DestinoReserva::Confirmar { ejecutada } => {
-                                            telemetry_engine::telemetry!(
-                                                "✅ [ENTRY] {} id={} envío={} consulta={:?}: ejecutada {:.8} — reserva confirmada; protección por el vigilante.",
-                                                parsed_sym_str, client_id, e, observation, ejecutada
-                                            );
-                                            if let Err(reason) = reservation.confirmar_llenado(&arena_clone, Some(ejecutada)) {
-                                                telemetry_engine::telemetry_err!("[ENTRY CONFIRM] stale/mismatched reservation: {:?}; reconcile fill, do not confirm another slot", reason);
-                                            } else {
-                                                // CL-46b: el diario B2.7 también aquí; sin él,
-                                                // un reinicio re-protegía la posición con la τ
-                                                // de una entrada anterior del mismo lado.
-                                                anotar_diario_de_posicion(
-                                                    &arena_clone,
-                                                    &reservation,
-                                                    &parsed_sym_str,
-                                                    final_is_long,
-                                                    ejecutada.min(final_qty.abs()),
-                                                    _entry_price,
-                                                );
-                                            }
-                                            quantum_arena::protection_health::mark_dirty();
-                                        }
-                                        DestinoReserva::Conservar => {
-                                            telemetry_engine::telemetry_err!(
-                                                "⏳ [ENTRY PENDING RECONCILIATION] {} id={} envío={} consulta={:?}. Reserva conservada; NO se certifica fill ni se hace rollback. Resolver atribución de orden/fills/protección.",
-                                                parsed_sym_str, client_id, e, observation
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(e) => {
+                            // CAPITAL-UNICO V4M (D1, L-A1H): el host ejecuta la MISMA resolucion que
+                            // prueba la bateria (`host_oms::resolver_resultado_de_entrada`, con su
+                            // reserva y su settlement reales): consulta de esta identidad sin reenvio
+                            // ante un envio ambiguo, reversion exacta una vez ante un rechazo firme
+                            // sin ejecucion, borde de A2, padre e hija maker por su evidencia
+                            // terminal y confirmacion con la marca terminal.
+                            let envio_descrito = match &entry_result {
+                                Ok(()) => "Ok".to_string(),
+                                Err(e) => e.clone(),
+                            };
+                            let desenlace = quantum_engine::host_oms::resolver_resultado_de_entrada(
+                                entry_result,
+                                &entry_oms,
+                                &entry_session,
+                                &arena_clone,
+                                &entry_executor,
+                                &reservation,
+                                &client_id,
+                                final_qty.abs(),
+                                execution_engine::entry_dispatch::ENTRY_RECOVERY_DEADLINE,
+                            )
+                            .await;
+                            use quantum_engine::host_oms::DesenlaceDeEntrada;
+                            let ejecutada = match desenlace {
+                                DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: false } => ejecutada,
+                                DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: true } => {
                                     telemetry_engine::telemetry!(
-                                        "❌ [ENTRY] {} rechazada: {} — Ejecutando Rollback de posición local.",
-                                        parsed_sym_str, e
+                                        "✅ [ENTRY] {} id={} envío={}: ejecutada {:.8} — reserva confirmada; protección por el vigilante.",
+                                        parsed_sym_str, client_id, envio_descrito, ejecutada
                                     );
-                                    rollback_positions(&arena_clone);
-                                }
-                                Ok(()) => {
-                                    // B3.14 — la entrada EXISTE en el exchange:
-                                    // los cierres de esta posición contabilizan
-                                    // (los vetados/rechazados son papel).
-                                    // CL-45: con lo EJECUTADO. Una IOC parcial
-                                    // confirmaba antes la cantidad, el margen y la
-                                    // comisión de la orden completa.
-                                    let ejecutada = if ruta_ioc {
-                                        execution_engine::ioc_evidence::cantidad_ejecutada_terminal(
-                                            entry_executor.registry().get(&client_id).as_ref(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    if let Err(reason) = reservation.confirmar_llenado(&arena_clone, ejecutada) {
-                                        quantum_arena::protection_health::mark_dirty();
-                                        telemetry_engine::telemetry_err!("[ENTRY CONFIRM] stale/mismatched reservation: {:?}; reconcile fill, do not confirm another slot", reason);
+                                    // CL-46b: el diario B2.7 también aquí.
+                                    anotar_diario_de_posicion(
+                                        &arena_clone,
+                                        &reservation,
+                                        &parsed_sym_str,
+                                        final_is_long,
+                                        ejecutada.min(final_qty.abs()),
+                                        _entry_price,
+                                    );
+                                    if order_tp_price <= 0.0 || order_sl_price <= 0.0 {
+                                        quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
                                     }
+                                    quantum_arena::protection_health::mark_dirty();
+                                    return;
+                                }
+                                DesenlaceDeEntrada::Revertida => {
+                                    telemetry_engine::telemetry!(
+                                        "❌ [ENTRY] {} id={} envío={}: rechazo o terminal sin ejecución — Rollback exacto de la reserva.",
+                                        parsed_sym_str, client_id, envio_descrito
+                                    );
+                                    return;
+                                }
+                                DesenlaceDeEntrada::ReversionImposible => {
+                                    telemetry_engine::telemetry_err!("[ENTRY ROLLBACK] {} id={}: reserva exacta no cancelable; otras ranuras intactas", parsed_sym_str, client_id);
+                                    return;
+                                }
+                                DesenlaceDeEntrada::ConfirmacionRechazada => {
+                                    telemetry_engine::telemetry_err!("[ENTRY CONFIRM] {} id={}: stale/mismatched reservation; reconcile fill, do not confirm another slot", parsed_sym_str, client_id);
+                                    return;
+                                }
+                                DesenlaceDeEntrada::CanceladaPorDeadline => {
+                                    telemetry_engine::telemetry_err!(
+                                        "⏰ [ENTRY RECOVERY DEADLINE] {} id={}: admisión revocada; cancelación local sin certificar fill ni OCO",
+                                        parsed_sym_str, client_id
+                                    );
+                                    return;
+                                }
+                                DesenlaceDeEntrada::Conservada => {
+                                    telemetry_engine::telemetry_err!(
+                                        "⏳ [ENTRY PENDING RECONCILIATION] {} id={} envío={}. Reserva, cargo y settlement conservados; NO se certifica fill ni se hace rollback.",
+                                        parsed_sym_str, client_id, envio_descrito
+                                    );
+                                    return;
+                                }
+                            };
+                            {
                                     // CL-45b: lo llenado (≤ lo pedido) dimensiona el
                                     // bracket y el diario. Con la cantidad pedida, un
                                     // parcial apilado sobre otra ranura del mismo lado
                                     // ponía TP/SL de esta ranura sobre la ajena.
-                                    let cantidad_llenada =
-                                        ejecutada.map_or(final_qty.abs(), |q| q.min(final_qty.abs()));
+                                    let cantidad_llenada = ejecutada.min(final_qty.abs());
                                     if order_tp_price > 0.0 && order_sl_price > 0.0 {
                                         let tag = if is_high_confidence { "🎯 [OCO TENSOR]" } else { "🛡️ [OCO GUARD]" };
                                         telemetry_engine::telemetry!(
@@ -5968,53 +7932,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         // 350ms minimiza esa ventana.
                                         tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
                                         let mut oco_success = false;
+                                        let mut position_evidence_unknown = false;
                                         // I-8 (N18): los rechazos de cada intento,
                                         // para distinguir el freno temporal del
                                         // exchange de un bracket inaplicable.
                                         let mut errores_bracket: Vec<String> = Vec::with_capacity(3);
                                         for retry in 1..=3 {
-                                            // CERT-M4-H03: verificar que la posición SIGUE ABIERTA
-                                            // antes de cada retry — si el TP bracket llenó mientras
-                                            // el entry task estaba entre ack y OCO, colocar brackets
-                                            // sobre posición flat genera -2022 → retry ×3 → X-009
-                                            // emergency-close sobre nada → falsa escalada.
                                             {
-                                                let still_open = entry_executor
-                                                    .fetch_position_risk()
-                                                    .await
-                                                    .map(|ps| {
-                                                        // CL-12: el lado de ESTA entrada.
+                                                let still_open = match entry_executor.fetch_position_risk().await {
+                                                    Ok(ps) => {
                                                         execution_engine::reconciliation::cantidad_abierta_del_lado(
                                                             &ps, &parsed_sym_str, final_is_long,
                                                         )
                                                         .is_some()
-                                                    })
-                                                    .unwrap_or(true); // si fetch falla, no bloquear
+                                                    }
+                                                    Err(e) => {
+                                                        position_evidence_unknown = true;
+                                                        errores_bracket.push(format!("POSITION_EVIDENCE_UNKNOWN: {e}"));
+                                                        quantum_arena::protection_health::mark_dirty();
+                                                        telemetry_engine::telemetry_err!(
+                                                            "⚠️ [OCO UNKNOWN] {} positionRisk falló ({}): cero OCO; cantidad desconocida y reconciliación pendiente",
+                                                            parsed_sym_str, e
+                                                        );
+                                                        break;
+                                                    }
+                                                };
                                                 if !still_open {
                                                     telemetry_engine::telemetry!(
                                                         "✅ [OCO-SKIP] {} posición ya cerrada antes de bracket retry {}/3 — TP llenó durante entry task",
                                                         parsed_sym_str, retry
                                                     );
-                                                    oco_success = true; // no más retries
+                                                    oco_success = true;
                                                     break;
                                                 }
                                             }
                                             let qty_intent = cantidad_llenada;
-                                            let qty_bracket = entry_executor
-                                                .fetch_position_risk()
-                                                .await
-                                                .ok()
-                                                .and_then(|ps| {
-                                                    // HEDGE: DOS registros por símbolo
-                                                    // (LONG/SHORT). CL-12: el del lado de
-                                                    // esta entrada, no el primero abierto.
-                                                    execution_engine::reconciliation::cantidad_abierta_del_lado(
+                                            let qty_bracket = match entry_executor.fetch_position_risk().await {
+                                                Ok(ps) => {
+                                                    match execution_engine::reconciliation::cantidad_abierta_del_lado(
                                                         &ps, &parsed_sym_str, final_is_long,
-                                                    )
-                                                })
-                                                .filter(|a| *a > 0.0)
-                                                .map(|real| real.min(qty_intent))
-                                                .unwrap_or(qty_intent);
+                                                    ) {
+                                                        Some(real) if real > 0.0 => real.min(qty_intent),
+                                                        _ => {
+                                                            telemetry_engine::telemetry!(
+                                                                "✅ [OCO-SKIP] {} posición ya cerrada antes de bracket retry {}/3 — TP llenó durante entry task",
+                                                                parsed_sym_str, retry
+                                                            );
+                                                            oco_success = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    position_evidence_unknown = true;
+                                                    errores_bracket.push(format!("POSITION_EVIDENCE_UNKNOWN: {e}"));
+                                                    quantum_arena::protection_health::mark_dirty();
+                                                    telemetry_engine::telemetry_err!(
+                                                        "⚠️ [OCO UNKNOWN] {} positionRisk falló ({}): cero OCO; cantidad desconocida y reconciliación pendiente",
+                                                        parsed_sym_str, e
+                                                    );
+                                                    break;
+                                                }
+                                            };
                                             if qty_bracket < qty_intent {
                                                 telemetry_engine::telemetry!(
                                                     "⏳ [OCO] {} posición real {:.4} < intent {:.4} — bracketeando lo existente (intento {}/3)",
@@ -6059,7 +8038,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 }
                                             }
                                         }
-                                        if !oco_success
+                                        if position_evidence_unknown {
+                                            quantum_arena::protection_health::mark_dirty();
+                                            telemetry_engine::telemetry_err!(
+                                                "⚠️ [OCO UNKNOWN] {} queda sin nuevas órdenes ni cierre teórico; sólo reconciliación",
+                                                parsed_sym_str
+                                            );
+                                        } else if !oco_success
                                             && execution_engine::freno_temporal::tras_bracket_fallido(&errores_bracket)
                                                 == execution_engine::freno_temporal::TrasBracketFallido::DiferirAlVigilante
                                         {
@@ -6105,41 +8090,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // OCO-F2: cerrar la posición REAL del exchange,
                                             // no la qty teórica (reduceOnly con qty > posición
                                             // ⇒ rechazo -2022 y posición naked).
-                                            let close_qty = entry_executor
-                                                .fetch_position_risk()
-                                                .await
-                                                .ok()
-                                                .and_then(|ps| {
-                                                    // CL-12: la posición del lado que se
-                                                    // cierra (hedge: dos registros).
-                                                    execution_engine::reconciliation::cantidad_abierta_del_lado(
+                                            'close_with_known_quantity: {
+                                            let close_qty = match entry_executor.fetch_position_risk().await {
+                                                Ok(ps) => {
+                                                    match execution_engine::reconciliation::cantidad_abierta_del_lado(
                                                         &ps, &parsed_sym_str, is_long_close,
-                                                    )
-                                                })
-                                                .filter(|a| *a > 0.0)
-                                                .unwrap_or(final_qty.abs());
-                                            let close_res = entry_executor
-                                                .execute_reduce_only_market(&parsed_sym_str, is_long_close, close_qty, dyn_step_size)
-                                                .await;
-                                            let close_res = match close_res {
-                                                Ok(()) => Ok(()),
-                                                Err(e1) => {
-                                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                                    entry_executor
-                                                        .execute_reduce_only_market(&parsed_sym_str, is_long_close, close_qty, dyn_step_size)
-                                                        .await
-                                                        .map_err(|e2| format!("{} / retry: {}", e1, e2))
+                                                    ) {
+                                                        Some(quantity) if quantity > 0.0 => quantity,
+                                                        _ => break 'close_with_known_quantity,
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    quantum_arena::protection_health::mark_dirty();
+                                                    telemetry_engine::telemetry_err!(
+                                                        "⚠️ [EMERGENCY UNKNOWN] POSITION_EVIDENCE_UNKNOWN {}: {}; cero cierre/purga con cantidad teórica; sólo reconciliación",
+                                                        parsed_sym_str, e
+                                                    );
+                                                    break 'close_with_known_quantity;
                                                 }
                                             };
-                                            // Purgar órdenes restantes (haya cerrado o no:
-                                            // si no cerró, reduceOnly sigue siendo válida).
-                                            // CL-12: sólo las del LADO cerrado; la purga
-                                            // de todo el símbolo borraba el TP/SL de la
-                                            // posición del lado contrario.
-                                            if let Err(ce) = entry_executor.cancel_position_oco_orders(&parsed_sym_str, is_long_close).await {
-                                                telemetry_engine::telemetry_err!("⚠️ [EMERGENCY] Purga de órdenes de {} falló: {}", parsed_sym_str, ce);
-                                                // I-9 (N15b): pendiente hasta que el vigilante la purgue.
-                                                anotar_purga_pendiente(&parsed_sym_str, is_long_close);
+                                            let close_res = entry_executor
+                                                .execute_reduce_only_market_with_reconciliation(
+                                                    &parsed_sym_str,
+                                                    is_long_close,
+                                                    close_qty,
+                                                    dyn_step_size,
+                                                )
+                                                .await;
+                                            // La purga sólo sigue a un cierre completo o
+                                            // a una posición plana comprobada, nunca a un
+                                            // residual/unknown ni a un fallo de snapshot.
+                                            if close_res.is_ok() {
+                                                if let Err(ce) = entry_executor.cancel_position_oco_orders(&parsed_sym_str, is_long_close).await {
+                                                    telemetry_engine::telemetry_err!("⚠️ [EMERGENCY] Purga de órdenes de {} falló: {}", parsed_sym_str, ce);
+                                                    anotar_purga_pendiente(&parsed_sym_str, is_long_close);
+                                                }
                                             }
                                             match close_res {
                                                 Ok(()) => {
@@ -6157,6 +8142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     // Keep accounting until execution/reconciliation resolves
                                                     // the exit; never refund entry fees as a rejected order.
                                                     quantum_arena::protection_health::mark_dirty();
+                                                    quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
                                                 }
                                                 Err(es) => {
                                                     // ESCALADA X-009: posición viva en el
@@ -6168,6 +8154,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     );
                                                     entry_executor.trigger_kill_switch();
                                                     arena_clone.kill_switch_active.store(true, Ordering::SeqCst);
+                                                    // V4L (L-F6): causa global (posicion desnuda): cruza relevos (N58).
+                                                    arena_clone.latch_global.store(true, Ordering::SeqCst);
                                                     // CL-44 (ADR-0015): el latch no abandona
                                                     // la posición. El vigilante la audita en
                                                     // 5 s: re-bracket o, con rechazos
@@ -6178,10 +8166,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     // posición que el exchange aún sostiene.
                                                 }
                                             }
+                                            }
                                         }
+                                        if oco_success {
+                                            quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                        }
+                                    } else {
+                                        quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
                                     }
                                 }
-                            }
                         });
                     }
                 }
@@ -6248,6 +8241,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         total_unrealized_pnl += coin.metrics.pnl_unrealized.load(Ordering::Relaxed);
                     }
                 }
+                // DEMO_TEL (T1): dentro del bloque de cada 100 mensajes, no por tick.
+                let open_positions = engine_real.arena.coins.iter().filter(|c| c.positions.is_any_open()).count();
+                let ts_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                telemetry_server::telemetry_log!(
+                    "DEMO_TEL event=UNREALIZED_PNL ts={} total_upnl={:.6} open_positions={}",
+                    ts_now, total_unrealized_pnl, open_positions
+                );
 
                 let win_rate = if total_trades > 0 { (total_wins as f64 / total_trades as f64) * 100.0 } else { 0.0 };
 
@@ -6403,11 +8403,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match rt_handle_for_thread.block_on(executor.flatten_all_positions()) {
                 // I-10: el primer número son cancelaciones de órdenes, no
                 // posiciones (el aviso decía «cerradas» y «ya planas»).
-                Ok((cancelaciones, cerradas)) => telemetry_server::telemetry_log!(
-                    "🛑 [SHUTDOWN] Flatten-all completado: {} posiciones cerradas, {} cancelaciones de órdenes.",
-                    cerradas,
-                    cancelaciones
-                ),
+                Ok((cancelaciones, cerradas)) => {
+                    telemetry_server::telemetry_log!(
+                        "🛑 [SHUTDOWN] Flatten-all completado: {} posiciones cerradas, {} cancelaciones de órdenes.",
+                        cerradas,
+                        cancelaciones
+                    );
+                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    telemetry_server::telemetry_log!(
+                        "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
+                        ts, cerradas, cancelaciones
+                    );
+                }
                 Err(e) => telemetry_server::telemetry_log!(
                     "🛑 [SHUTDOWN] Flatten-all con error: {:?} — el arranque próximo reconciliará.",
                     e
@@ -6419,6 +8426,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt_handle_for_thread.block_on(purge_orphan_legs(&executor, &positions));
             }
             persist_kelly_envelope(&risk_envelope);
+            // PARCHE r1: drenado completo de los escritores de fondo (diario
+            // de posiciones, traumas y fills) antes de salir; cada drenado es
+            // acotado (5 s + 5 s) y no puede colgar el cierre.
+            let _ = drenar_diario_de_posicion();
+            let _ = metacortex_engine::immune_system::drenar_traumas();
+            let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
             // CL-120 (T2-4): la última foto del estado aprendido, y se espera
             // a que el escritor la deje en disco antes de salir.
             if guardar_estado {
@@ -6428,8 +8441,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(escritor) = escritor_estado {
                 let _ = escritor.join();
             }
+            // CABLEADOV7 §3: volcado del embudo con el lazo detenido, después del
+            // aplanado final y de persistir el estado (fuera del apagado caliente).
+            match volcar_embudo_json(&EMBUDO_HOST, std::path::Path::new(EMBUDO_DEMO_DIR)) {
+                Ok(mapa) => telemetry_server::telemetry_log!(
+                    "[EMBUDO-HOST] {}/{} publicado: {:?}",
+                    EMBUDO_DEMO_DIR,
+                    EMBUDO_DEMO_ARCHIVO,
+                    mapa
+                ),
+                Err(e) => telemetry_server::telemetry_log!(
+                    "[EMBUDO-HOST] {}/{} no publicado: {}",
+                    EMBUDO_DEMO_DIR,
+                    EMBUDO_DEMO_ARCHIVO,
+                    e
+                ),
+            }
+            // CABLEADOV7 §4: registry de los contadores de la sección C.
+            telemetry_server::telemetry_log!("{}", CONTADORES_DEMO.render_registry());
             telemetry_server::telemetry_log!(
                 "🛑 [SHUTDOWN] Estado persistido. Cierre limpio completo."
+            );
+            // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+            let _ = execution_engine::fuente_fills::drenar(
+                execution_engine::fuente_fills::TOPE_DRENE,
             );
             telemetry_server::macros::vaciar_telemetria(); // LG-11
             std::process::exit(0);
@@ -6464,29 +8499,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rx_events_dropper = rx_events_dropper.clone();
         let estado_cola = Arc::clone(&estado_cola);
         let consumidor_listo_rx = consumidor_listo_rx.clone();
-        let lanzado = std::thread::Builder::new().name("ws-reader".to_string()).spawn(move || {
-            if let Some(core_ids) = core_affinity::get_core_ids() {
-                if core_ids.len() > 2 {
-                    core_affinity::set_for_current(core_ids[2]);
-                    telemetry_server::telemetry_log!("🔒 [CPU PINNING] WS Reader pinned to CPU Core {}", core_ids[2].id);
+        let lanzado = std::thread::Builder::new()
+            .name("ws-reader".to_string())
+            .spawn(move || {
+                if let Some(core_ids) = core_affinity::get_core_ids() {
+                    if core_ids.len() > 2 {
+                        core_affinity::set_for_current(core_ids[2]);
+                        telemetry_server::telemetry_log!(
+                            "🔒 [CPU PINNING] WS Reader pinned to CPU Core {}",
+                            core_ids[2].id
+                        );
+                    }
                 }
-            }
-            os_guardian::set_current_thread_time_critical();
-            esperar_consumidor(&consumidor_listo_rx);
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(bucle_lector_ws(
-                    lector_publico,
-                    tx_events,
-                    rx_events_dropper,
-                    estado_cola,
-                    Some(rx_ws_control),
-                )),
-                Err(e) => {
-                    telemetry_server::telemetry_log!("❌ [WS:publico] runtime no disponible: {}; feed de decisión caído", e);
-                    quantum_arena::feed_health::stall();
+                os_guardian::set_current_thread_time_critical();
+                esperar_consumidor(&consumidor_listo_rx);
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(bucle_lector_ws(
+                        lector_publico,
+                        tx_events,
+                        rx_events_dropper,
+                        estado_cola,
+                        Some(rx_ws_control),
+                    )),
+                    Err(e) => {
+                        telemetry_server::telemetry_log!(
+                            "❌ [WS:publico] runtime no disponible: {}; feed de decisión caído",
+                            e
+                        );
+                        quantum_arena::feed_health::stall();
+                    }
                 }
-            }
-        });
+            });
         if let Err(e) = lanzado {
             telemetry_server::telemetry_log!("❌ [WS:publico] no se pudo lanzar el lector: {}. Sin feed no se opera: salida ordenada.", e);
             telemetry_server::macros::vaciar_telemetria();
@@ -6494,22 +8540,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     {
-        let lanzado = std::thread::Builder::new().name("ws-reader-mercado".to_string()).spawn(move || {
-            esperar_consumidor(&consumidor_listo_rx);
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(bucle_lector_ws(
-                    lector_mercado,
-                    tx_events,
-                    rx_events_dropper,
-                    estado_cola,
-                    None,
-                )),
-                Err(e) => telemetry_server::telemetry_log!(
+        let lanzado = std::thread::Builder::new()
+            .name("ws-reader-mercado".to_string())
+            .spawn(move || {
+                esperar_consumidor(&consumidor_listo_rx);
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(bucle_lector_ws(
+                        lector_mercado,
+                        tx_events,
+                        rx_events_dropper,
+                        estado_cola,
+                        None,
+                    )),
+                    Err(e) => telemetry_server::telemetry_log!(
                     "❌ [WS:mercado] runtime no disponible: {}; sin velas ni liquidaciones en vivo",
                     e
                 ),
-            }
-        });
+                }
+            });
         if let Err(e) = lanzado {
             telemetry_server::telemetry_log!(
                 "❌ [WS:mercado] no se pudo lanzar el lector: {}; sin velas ni liquidaciones en vivo",
@@ -6575,7 +8626,8 @@ async fn bucle_lector_ws(
     // `client_async_tls` no tenían timeout: un handshake TLS colgado (TCP
     // aceptado, servidor mudo) dejaba el feed mudo para siempre SIN
     // disparar el stall, porque el watchdog sólo vigilaba tras conectar.
-    let is_testnet_cfg = std::env::var("USE_TESTNET").unwrap_or_default().trim().to_lowercase() == "true";
+    // DEMO-A (A9): el venue del lector es el del contexto sellado, no el entorno mutable.
+    let is_testnet_cfg = quantum_engine::arranque_entorno::venue_testnet_auxiliar();
     let watchdog_secs: u64 = std::env::var("BINANCE_WS_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -6596,11 +8648,29 @@ async fn bucle_lector_ws(
         let url = match url::Url::parse(&current_url) {
             Ok(url) => url,
             Err(e) => {
-                telemetry_server::telemetry_log!("❌ [WS] URL inválida «{}»: {}; reintento", current_url, e);
+                telemetry_server::telemetry_log!(
+                    "❌ [WS] URL inválida «{}»: {}; reintento",
+                    current_url,
+                    e
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(5_000)).await;
                 continue;
             }
         };
+        // DEMO-A (A9): cada conexion y reconexion valida la URL efectiva contra el feed del
+        // contexto sellado: otro host, esquema, puerto o usuario no se conecta (cero conexiones
+        // al host indebido, cero frames y cero permisos derivados de ellos).
+        if !quantum_engine::arranque_entorno::sellado()
+            .is_none_or(|ctx| ctx.url_de_feed_admitida(&current_url))
+        {
+            telemetry_server::telemetry_log!(
+                "🛑 [WS:{}] FEED_BLOQUEADO: la URL de conexión no es el feed canónico del perfil sellado; no se conecta",
+                cfg.nombre
+            );
+            // Misma pausa que la URL invalida de arriba (LG-28).
+            tokio::time::sleep(std::time::Duration::from_millis(5_000)).await;
+            continue;
+        }
         let host = url.host_str().unwrap_or("stream.binancefuture.com");
         let port = url.port_or_known_default().unwrap_or(443);
 
@@ -6610,20 +8680,32 @@ async fn bucle_lector_ws(
         // I-6b: DNS acotado por la misma política de espera (timeout =
         // vec vacío → sigue la ruta de IPs por ENV/fallback, como un fallo
         // de resolución).
-        let mut resolved_addrs = match tokio::time::timeout(to_conexion, tokio::net::lookup_host(&host_port)).await {
-            Ok(Ok(addrs)) => addrs.collect::<Vec<std::net::SocketAddr>>(),
-            Ok(Err(e)) => {
-                telemetry_server::telemetry_log!("⚠️ [WS] DNS Resolution failed for {}: {}", host_port, e);
-                vec![]
-            }
-            Err(_) => {
-                telemetry_server::telemetry_log!("⚠️ [WS:{}] DNS sin responder en {}s (I-6b): reintento", cfg.nombre, watchdog_secs);
-                vec![]
-            }
-        };
+        let mut resolved_addrs =
+            match tokio::time::timeout(to_conexion, tokio::net::lookup_host(&host_port)).await {
+                Ok(Ok(addrs)) => addrs.collect::<Vec<std::net::SocketAddr>>(),
+                Ok(Err(e)) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [WS] DNS Resolution failed for {}: {}",
+                        host_port,
+                        e
+                    );
+                    vec![]
+                }
+                Err(_) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [WS:{}] DNS sin responder en {}s (I-6b): reintento",
+                        cfg.nombre,
+                        watchdog_secs
+                    );
+                    vec![]
+                }
+            };
 
         // Allow manual IP injection via ENV to bypass DNS if desired
-        if let Ok(env_ips) = std::env::var("BINANCE_WS_IPS") {
+        // DEMO-A (A9): con perfil sellado no hay IPs inyectadas (el contrato rechaza la variable).
+        if let Ok(env_ips) = std::env::var("BINANCE_WS_IPS").map_err(|_| ()).and_then(|v| {
+            if quantum_engine::arranque_entorno::sellado().is_some() { Err(()) } else { Ok(v) }
+        }) {
             for ip_str in env_ips.split(',') {
                 if let Ok(addr) = ip_str.trim().parse::<std::net::SocketAddr>() {
                     if !resolved_addrs.contains(&addr) {
@@ -6638,13 +8720,18 @@ async fn bucle_lector_ws(
             if let Ok(fallback) = format!("{}:{}", host, port).parse::<std::net::SocketAddr>() {
                 resolved_addrs.push(fallback);
             } else {
-                telemetry_server::telemetry_log!("❌ [WS] No IPs could be resolved or parsed. Retrying...");
+                telemetry_server::telemetry_log!(
+                    "❌ [WS] No IPs could be resolved or parsed. Retrying..."
+                );
                 tokio::time::sleep(espera.fallo(None)).await;
                 continue;
             }
         }
 
-        telemetry_server::telemetry_log!("🔄 [WS] Parallel TCP Connection Race (Happy Eyeballs) to {} endpoints...", resolved_addrs.len());
+        telemetry_server::telemetry_log!(
+            "🔄 [WS] Parallel TCP Connection Race (Happy Eyeballs) to {} endpoints...",
+            resolved_addrs.len()
+        );
 
         let mut tasks = Vec::new();
         for addr in resolved_addrs.iter() {
@@ -6683,25 +8770,44 @@ async fn bucle_lector_ws(
         let target_addr = match tcp_stream.peer_addr() {
             Ok(addr) => addr,
             Err(e) => {
-                telemetry_server::telemetry_log!("⚠️ [WS] conexión cortada antes de usarla: {}; reconecto", e);
+                telemetry_server::telemetry_log!(
+                    "⚠️ [WS] conexión cortada antes de usarla: {}; reconecto",
+                    e
+                );
                 tokio::time::sleep(espera.fallo(None)).await;
                 continue;
             }
         };
-        telemetry_server::telemetry_log!("✅ [WS] Fast-Lane TCP Connection established to {}...", target_addr);
+        telemetry_server::telemetry_log!(
+            "✅ [WS] Fast-Lane TCP Connection established to {}...",
+            target_addr
+        );
 
         // FASE 22: Conexión directa TCP con Zero-Nagle para latencia nula.
         // I-1b: un fallo se registra (antes `let _ =` lo descartaba).
         if let Err(e) = tcp_stream.set_nodelay(true) {
-            telemetry_server::telemetry_log!("⚠️ [WS:{}] TCP_NODELAY no aplicado: {}", cfg.nombre, e);
+            telemetry_server::telemetry_log!(
+                "⚠️ [WS:{}] TCP_NODELAY no aplicado: {}",
+                cfg.nombre,
+                e
+            );
         }
 
         // I-6b: timeout de HANDSHAKE — un TLS colgado (TCP aceptado pero
         // servidor mudo) ya no deja el feed mudo sin stall: se abandona el
         // intento tras watchdog_secs y se reintenta.
-        match tokio::time::timeout(to_conexion, tokio_tungstenite::client_async_tls(url, tcp_stream)).await {
+        match tokio::time::timeout(
+            to_conexion,
+            tokio_tungstenite::client_async_tls(url, tcp_stream),
+        )
+        .await
+        {
             Err(_) => {
-                telemetry_server::telemetry_log!("⚠️ [WS:{}] handshake TLS sin completar en {}s (I-6b): reintento", cfg.nombre, watchdog_secs);
+                telemetry_server::telemetry_log!(
+                    "⚠️ [WS:{}] handshake TLS sin completar en {}s (I-6b): reintento",
+                    cfg.nombre,
+                    watchdog_secs
+                );
                 tokio::time::sleep(espera.fallo(None)).await;
                 continue;
             }
@@ -6719,7 +8825,10 @@ async fn bucle_lector_ws(
                 continue;
             }
             Ok(Ok((ws_stream, _))) => {
-                telemetry_server::telemetry_log!("✅ [WS] WebSocket TLS Connected with TCP_NODELAY. ({})", cfg.nombre);
+                telemetry_server::telemetry_log!(
+                    "✅ [WS] WebSocket TLS Connected with TCP_NODELAY. ({})",
+                    cfg.nombre
+                );
                 if conexiones.establecida() {
                     data_ingest::cola_ws::encolar(
                         &tx_events,
@@ -6810,21 +8919,21 @@ fn ranuras_abiertas(
     coin_id: usize,
 ) -> [Option<u64>; audit_engine::trajectory_auditor::RANURAS] {
     match arena.coins.get(coin_id) {
-        Some(coin) => coin.positions.slots().map(|p| p.snapshot().map(|s| s.generation)),
+        Some(coin) => coin
+            .positions
+            .slots()
+            .map(|p| p.snapshot().map(|s| s.generation)),
         None => [None; audit_engine::trajectory_auditor::RANURAS],
     }
 }
 
 fn operator_lock_exists() -> bool {
-    if std::path::Path::new("STOP_TRADING.LOCK").exists() {
-        return true;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("STOP_TRADING.LOCK").exists();
-        }
-    }
-    false
+    // CORR-B2 (T1): la misma regla, en `host_oms::candado_del_operador` (probada funcionalmente).
+    let exe = std::env::current_exe().ok();
+    quantum_engine::host_oms::candado_del_operador(
+        std::path::Path::new(""),
+        exe.as_deref().and_then(std::path::Path::parent),
+    )
 }
 
 /// X-016: tau legible para telemetría (ms → s/min/h/d legible).
@@ -6844,11 +8953,429 @@ fn format_tau(tau_ms: f64) -> String {
     }
 }
 
+
+fn registrar_breaker_ingreso(
+    orch: &mut god_engine_core::orchestrator::PhaseOrchestrator,
+    cierres: u64,
+    bruto: f64,
+    fees: f64,
+) -> bool {
+    // SIGNO-COMISION: la logica vive en host_oms (probada sin red con el agregado de cuenta).
+    quantum_engine::host_oms::breaker_de_ingreso(orch, cierres, bruto, fees)
+}
+
+fn persistir_evidencia_demo_en_modo(
+    is_demo_mode: bool,
+    ruta: &std::path::Path,
+    cierres: u64,
+    bruto: f64,
+    fees: f64,
+    wins: u64,
+) -> Result<bool, String> {
+    // CAPITAL-UNICO V4M (F8): la logica vive en host_oms (la misma que publica con testigo de era).
+    quantum_engine::host_oms::persistir_evidencia_demo_en_modo(is_demo_mode, ruta, cierres, bruto, fees, wins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
+    /// suspendido (la decisión de envío del host revierte y hace `break 'envio None`), sólo
+    /// mientras dura la suspensión, y respeta el orden de los vetos.
+    #[test]
+    fn corr_t1_fee_breaker_veta_la_entrada_del_simbolo_suspendido() {
+        let simbolo = "T1FEEBREAKERUSDT";
+        let ahora = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "sin suspensión: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora + 60_000);
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            Some(VetoPrevioAlEnvio::FeeBreaker)
+        );
+        assert_eq!(
+            veto_previo_al_envio(0, simbolo),
+            Some(VetoPrevioAlEnvio::Envolvente),
+            "orden: envolvente primero"
+        );
+        assert_eq!(
+            veto_previo_al_envio(10, "OTROSIMBOLOUSDT"),
+            None,
+            "sólo el símbolo suspendido"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora.saturating_sub(1));
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "suspensión vencida: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL.lock().unwrap().remove(simbolo);
+    }
+
+    struct UniverseGuard {
+        previous: Vec<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for UniverseGuard {
+        fn drop(&mut self) {
+            quantum_arena::symbols::update_dynamic_universe(std::mem::take(&mut self.previous));
+        }
+    }
+
+    fn universe_guard() -> UniverseGuard {
+        let lock = UNIVERSE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = quantum_arena::symbols::get_active_universe();
+        UniverseGuard {
+            previous,
+            _lock: lock,
+        }
+    }
+
+    struct DirectorioCertificado {
+        raiz: std::path::PathBuf,
+    }
+
+    impl DirectorioCertificado {
+        fn nuevo(etiqueta: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("reloj del fixture")
+                .as_nanos();
+            let raiz = std::env::temp_dir().join(format!(
+                "god-engine-certificado-{etiqueta}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&raiz).expect("directorio temporal del certificado");
+            Self { raiz }
+        }
+
+        fn ruta(&self) -> std::path::PathBuf {
+            self.raiz.join("evidencia_demo.json")
+        }
+    }
+
+    impl Drop for DirectorioCertificado {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.raiz);
+        }
+    }
+
+    #[test]
+    fn evidencia_demo_produccion_no_toca_bytes_ni_timestamp() {
+        let fixture = DirectorioCertificado::nuevo("produccion");
+        let ruta = fixture.ruta();
+        let originales = b"certificado-demo-independiente";
+        std::fs::write(&ruta, originales).expect("fixture del certificado");
+        let timestamp = std::fs::metadata(&ruta)
+            .and_then(|m| m.modified())
+            .expect("timestamp inicial");
+
+        let escribio = persistir_evidencia_demo_en_modo(false, &ruta, 10, 12.0, -1.0, 7)
+            .expect("ruta Producción sin error de E/S");
+        let bytes = std::fs::read(&ruta).expect("bytes posteriores");
+        let timestamp_despues = std::fs::metadata(&ruta)
+            .and_then(|m| m.modified())
+            .expect("timestamp posterior");
+
+        assert_eq!(
+            bytes, originales,
+            "Producción sobrescribió el certificado: escribio={escribio}"
+        );
+        assert_eq!(timestamp_despues, timestamp);
+        assert!(!escribio);
+    }
+
+    #[test]
+    fn evidencia_demo_demo_si_escribe_segun_politica() {
+        let fixture = DirectorioCertificado::nuevo("demo");
+        let ruta = fixture.ruta();
+        assert!(persistir_evidencia_demo_en_modo(true, &ruta, 30, 10.0, -1.0, 20).unwrap());
+
+        let evidencia: god_engine_core::orchestrator::EvidenciaDemo = serde_json::from_str(
+            &std::fs::read_to_string(&ruta).expect("certificado Demo escrito"),
+        )
+        .expect("certificado Demo válido");
+        assert_eq!(evidencia.cierres, 30);
+        assert_eq!(evidencia.wins, 20);
+        assert!((evidencia.ev_neto_por_trade - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn evidencia_demo_no_finita_no_escribe() {
+        let fixture = DirectorioCertificado::nuevo("no-finita");
+        let ruta = fixture.ruta();
+        let originales = b"certificado-independiente";
+        for (bruto, fees) in [
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+            (0.0, f64::NEG_INFINITY),
+            (f64::MAX, f64::MAX),
+        ] {
+            std::fs::write(&ruta, originales).expect("fixture por caso");
+            let timestamp = std::fs::metadata(&ruta)
+                .and_then(|m| m.modified())
+                .expect("timestamp por caso");
+            assert!(!persistir_evidencia_demo_en_modo(true, &ruta, 10, bruto, fees, 5).unwrap());
+            assert_eq!(std::fs::read(&ruta).unwrap(), originales);
+            let despues = std::fs::metadata(&ruta)
+                .and_then(|m| m.modified())
+                .expect("timestamp posterior por caso");
+            assert_eq!(despues, timestamp);
+        }
+
+        let inexistente = fixture.raiz.join("inexistente.json");
+        assert!(
+            !persistir_evidencia_demo_en_modo(true, &inexistente, 10, f64::NAN, 0.0, 0).unwrap()
+        );
+        assert!(!inexistente.exists());
+    }
+
+    #[test]
+    fn cl45_cl46_diario_usa_llenado_y_tau_de_esta_reserva() {
+        let previous = quantum_arena::symbols::get_active_universe();
+        let failed = std::panic::catch_unwind(|| {
+            let _universe = universe_guard();
+            quantum_arena::symbols::update_dynamic_universe(vec!["RESFUSDT".into()]);
+            panic!("fallo deliberado: la guarda debe restaurar el universo");
+        });
+        assert!(failed.is_err());
+        assert_eq!(quantum_arena::symbols::get_active_universe(), previous);
+
+        let _universe = universe_guard();
+        quantum_arena::symbols::update_dynamic_universe(vec!["RESFUSDT".into()]);
+        let fixture = DirectorioCertificado::nuevo("diario-posicion");
+        let ruta = fixture.raiz.join("position_journal.jsonl");
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+        ]);
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        for (slot, tau_ms) in [(0, 30_000), (2, 90_000)] {
+            assert!(arena.coins[0]
+                .positions
+                .get_slot(slot)
+                .open_with_tau_and_fee(
+                    true,
+                    100.0,
+                    1.0,
+                    10.0,
+                    1_000,
+                    101.0,
+                    99.0,
+                    quantum_arena::position::PositionHorizon::Continuous,
+                    0.6,
+                    0.7,
+                    0.25,
+                    tau_ms,
+                ));
+        }
+        arena.used_margin.store(20.0, Ordering::Relaxed);
+        arena.unified_capital.store(99.5, Ordering::Relaxed);
+        let symbol = quantum_arena::symbol_registry::try_symbol(0)
+            .expect("el slot de la reserva tiene símbolo");
+        let reserva = god_engine_core::entry_reservation::EntryReservation {
+            coin_id: 0,
+            slot: 0,
+            generation: arena.coins[0]
+                .positions
+                .slot_0
+                .generation
+                .load(Ordering::Acquire),
+            symbol: symbol.clone(),
+        };
+        reserva
+            .confirmar_llenado(&arena, Some(0.4))
+            .expect("la reserva propia confirma su llenado parcial");
+
+        anotar_diario_de_posicion_en(&ruta, &arena, &reserva, &symbol, true, 0.4, 100.0);
+        // PARCHE r1: el diario se escribe en el hilo de fondo; el drenado
+        // espera el ack del escritor antes de leer el archivo.
+        assert!(drenar_diario_de_posicion());
+
+        let contenido = std::fs::read_to_string(&ruta).expect("diario escrito");
+        let registro: serde_json::Value =
+            serde_json::from_str(contenido.lines().next().expect("una línea de diario"))
+                .expect("diario JSON válido");
+        assert_eq!(registro["qty"].as_f64(), Some(0.4));
+        assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
+        assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
+    }
+
+    /// PARCHE r1, prueba (a): N escrituras por el canal llegan TODAS y en
+    /// orden al archivo tras el drenado del escritor de fondo.
+    #[test]
+    fn r1_diario_de_fondo_llega_todo_y_en_orden() {
+        let _universe = universe_guard();
+        quantum_arena::symbol_registry::update_registry(vec![
+            quantum_arena::symbol_registry::get_official_binance_spec("BTCUSDT"),
+        ]);
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let symbol = quantum_arena::symbol_registry::try_symbol(0).expect("símbolo del slot 0");
+        let reserva = god_engine_core::entry_reservation::EntryReservation {
+            coin_id: 0,
+            slot: 0,
+            generation: arena.coins[0]
+                .positions
+                .slot_0
+                .generation
+                .load(Ordering::Acquire),
+            symbol: symbol.clone(),
+        };
+        let fixture = DirectorioCertificado::nuevo("diario-fondo-r1");
+        let ruta = fixture.raiz.join("position_journal.jsonl");
+        let n = 64u32;
+        for i in 0..n {
+            anotar_diario_de_posicion_en(
+                &ruta,
+                &arena,
+                &reserva,
+                &symbol,
+                true,
+                0.4,
+                100.0 + i as f64,
+            );
+        }
+        assert!(
+            drenar_diario_de_posicion(),
+            "el escritor confirma el drenado"
+        );
+        let contenido = std::fs::read_to_string(&ruta).expect("diario escrito tras el drenado");
+        let lineas: Vec<&str> = contenido.lines().collect();
+        assert_eq!(lineas.len(), n as usize, "llegan todas las líneas");
+        let mut px_prev: Option<f64> = None;
+        for linea in lineas {
+            let v: serde_json::Value = serde_json::from_str(linea).expect("diario JSON válido");
+            let px = v["px"].as_f64().expect("px");
+            assert!(
+                px_prev.map(|p| px > p).unwrap_or(true),
+                "orden FIFO del canal: px={px} tras {:?}",
+                px_prev
+            );
+            px_prev = Some(px);
+        }
+    }
+
+    /// PARCHE r1, prueba (b): con el canal lleno y el escritor parado,
+    /// try_send no bloquea (vuelve en < 1 ms) y el contador de descartes sube.
+    #[test]
+    fn r1_diario_try_send_no_bloquea_con_canal_lleno() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<DiarioMsg>(2);
+        // Escritor parado: nadie consume _rx. Se llena el canal a mano.
+        for l in ["a\n", "b\n"] {
+            let _ = tx.try_send(DiarioMsg::Linea {
+                ruta: std::path::PathBuf::from("fixture_no_usado"),
+                linea: l.to_string(),
+            });
+        }
+        let antes = DIARIO_DESCARTADAS.load(Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        let aceptado = encolar_linea_diario(
+            &tx,
+            std::path::Path::new("fixture_no_usado"),
+            "c\n".to_string(),
+        );
+        let duracion = t0.elapsed();
+        assert!(
+            !aceptado,
+            "canal lleno: la línea se descarta, nunca bloquea"
+        );
+        assert!(
+            duracion < std::time::Duration::from_millis(1),
+            "try_send vuelve en < 1 ms (tardó {duracion:?})"
+        );
+        assert_eq!(
+            DIARIO_DESCARTADAS.load(Ordering::Relaxed),
+            antes + 1,
+            "el contador de descartes sube"
+        );
+    }
+
+    fn fase_produccion_para_breaker() -> god_engine_core::orchestrator::PhaseOrchestrator {
+        let approval = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let oms = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut p =
+            god_engine_core::orchestrator::PhaseOrchestrator::new_with_oms(1, false, approval, oms);
+        p.set_evidencia_demo(Some(god_engine_core::orchestrator::EvidenciaDemo {
+            cierres: 30,
+            ev_neto_por_trade: 0.001,
+            wins: 20,
+        }));
+        for _ in 0..4 {
+            p.on_tick();
+        }
+        assert_eq!(
+            p.current_phase,
+            god_engine_core::orchestrator::SystemPhase::ProductionMainnet
+        );
+        assert!(p.is_trading_allowed());
+        p
+    }
+
+    #[test]
+    fn breaker_ingreso_no_finito_cierra_trading() {
+        let mut fallos = Vec::new();
+        for (bruto, fees) in [
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+            (0.0, f64::NEG_INFINITY),
+            (f64::MAX, f64::MAX),
+            (f64::MIN, f64::MIN),
+        ] {
+            let mut p = fase_produccion_para_breaker();
+            if !registrar_breaker_ingreso(&mut p, 10, bruto, fees) {
+                fallos.push(format!("bruto={bruto}, fees={fees}: no disparó"));
+            }
+            if p.current_phase != god_engine_core::orchestrator::SystemPhase::DemoVerify {
+                fallos.push(format!("bruto={bruto}, fees={fees}: fase insegura"));
+            }
+            if p.is_trading_allowed() {
+                fallos.push(format!("bruto={bruto}, fees={fees}: trading autorizado"));
+            }
+            if p.evidencia_demo.is_some() {
+                fallos.push(format!("bruto={bruto}, fees={fees}: evidencia favorable"));
+            }
+
+            p.set_evidencia_demo(Some(god_engine_core::orchestrator::EvidenciaDemo {
+                cierres: 30,
+                ev_neto_por_trade: 0.002,
+                wins: 21,
+            }));
+            p.on_tick();
+            if p.current_phase != god_engine_core::orchestrator::SystemPhase::ProductionMainnet
+                || !p.is_trading_allowed()
+            {
+                fallos.push(format!(
+                    "bruto={bruto}, fees={fees}: no recuperó con evidencia válida"
+                ));
+            }
+        }
+        assert!(fallos.is_empty(), "{fallos:?}");
+    }
 
     /// I-11 (N56): un servidor que acepta el WS y corta sin enviar datos no
     /// se reintenta cada 100 ms: la espera crece (0; 0,1; 0,3; 0,7; 1,5;
@@ -6907,7 +9434,11 @@ mod tests {
         use execution_engine::entry_dispatch::admite_iceberg;
         assert!(!execution_engine::binance_api::SUPPORTS_NATIVE_ICEBERG);
         for nocional in [5.1, 600.0, 10_001.0, 1e9] {
-            assert!(!admite_iceberg(execution_engine::binance_api::SUPPORTS_NATIVE_ICEBERG, nocional, 500.0));
+            assert!(!admite_iceberg(
+                execution_engine::binance_api::SUPPORTS_NATIVE_ICEBERG,
+                nocional,
+                500.0
+            ));
         }
         assert!(admite_iceberg(true, 600.0, 500.0));
         assert!(!admite_iceberg(true, 400.0, 500.0));
@@ -6919,18 +9450,35 @@ mod tests {
     /// 0,27 > α) y la falsa suspensión con esperanza positiva queda ≤ α.
     #[test]
     fn lg8_el_fee_breaker_exige_evidencia_y_cuenta_operaciones() {
-        let c = agrupar_cierres(vec![(1_000, -0.4), (1_300, -0.3), (1_900, -0.2), (60_000, 0.5)], 1_000);
+        let c = agrupar_cierres(
+            vec![(1_000, -0.4), (1_300, -0.3), (1_900, -0.2), (60_000, 0.5)],
+            1_000,
+        );
         assert_eq!(c.len(), 2, "tres llenados a ≤ 1 s son un cierre: {c:?}");
         assert!((c[0].bruto + 0.9).abs() < 1e-12);
         // Antes bastaban 3 cierres perdedores: ahora no hay evidencia.
-        let perdedores: Vec<CierreAgregado> =
-            (0..3).map(|i| CierreAgregado { t_ms: 1_000 + i * 60_000, bruto: -0.5 }).collect();
-        assert_eq!(decision_fee_breaker(&perdedores, 0.0, 0.3, 0.35, 0.05, 3_600_000), None);
+        let perdedores: Vec<CierreAgregado> = (0..3)
+            .map(|i| CierreAgregado {
+                t_ms: 1_000 + i * 60_000,
+                bruto: -0.5,
+            })
+            .collect();
+        assert_eq!(
+            decision_fee_breaker(&perdedores, 0.0, 0.3, 0.35, 0.05, 3_600_000),
+            None
+        );
         // Con 8 perdedores la cola es 0,65⁸ ≈ 0,032 ≤ α: suspende hasta que el
         // más antiguo sale de la ventana.
-        let ocho: Vec<CierreAgregado> =
-            (0..8).map(|i| CierreAgregado { t_ms: 1_000 + i * 60_000, bruto: -0.5 }).collect();
-        assert_eq!(decision_fee_breaker(&ocho, 0.0, 0.3, 0.35, 0.05, 3_600_000), Some(1_000 + 3_600_000));
+        let ocho: Vec<CierreAgregado> = (0..8)
+            .map(|i| CierreAgregado {
+                t_ms: 1_000 + i * 60_000,
+                bruto: -0.5,
+            })
+            .collect();
+        assert_eq!(
+            decision_fee_breaker(&ocho, 0.0, 0.3, 0.35, 0.05, 3_600_000),
+            Some(1_000 + 3_600_000)
+        );
         // Monte Carlo: p = 0,40 > p* = 0,35 (esperanza positiva), ventanas de 3 a
         // 12 cierres. La tasa de falsas suspensiones queda ≤ α.
         let mut estado = 0x2545_f491_4f6c_dd1du64;
@@ -6948,7 +9496,10 @@ mod tests {
                 estado ^= estado << 17;
                 let u = (estado >> 11) as f64 / (1u64 << 53) as f64;
                 let bruto = if u < 0.40 { 2.25 } else { -1.0 };
-                cierres.push(CierreAgregado { t_ms: 1 + j * 1_000, bruto });
+                cierres.push(CierreAgregado {
+                    t_ms: 1 + j * 1_000,
+                    bruto,
+                });
             }
             let fees = 0.12 * n as f64;
             if decision_fee_breaker(&cierres, 0.0, fees, 0.35, 0.05, 3_600_000).is_some() {
@@ -6999,20 +9550,32 @@ mod tests {
     #[test]
     fn omega14_g0_5_genome_protection_prices_usa_fuente_unica_curva() {
         let arena = quantum_arena::GlobalArena::build_in_own_stack(13.0);
-        
+
         // Mutamos las curvas continuas en caliente para verificar que genome_protection_prices
         // responde a la curva activa y no a las anclas fijas obsoletas.
         // Curva TP: a = ln(0.04), b = 0.0 (plana en 4%)
         // Curva SL: a = ln(0.02), b = 0.0 (plana en 2%)
-        arena.config.tp_curve_a.store(0.04f64.ln(), Ordering::Relaxed);
+        arena
+            .config
+            .tp_curve_a
+            .store(0.04f64.ln(), Ordering::Relaxed);
         arena.config.tp_curve_b.store(0.0, Ordering::Relaxed);
-        arena.config.sl_curve_a.store(0.02f64.ln(), Ordering::Relaxed);
+        arena
+            .config
+            .sl_curve_a
+            .store(0.02f64.ln(), Ordering::Relaxed);
         arena.config.sl_curve_b.store(0.0, Ordering::Relaxed);
 
         // Sin fricción artificial para aislar la paridad geométrica
         arena.config.live_taker_fee.store(0.0001, Ordering::Relaxed);
-        arena.config.base_slippage_floor.store(0.00001, Ordering::Relaxed);
-        arena.config.latency_penalty_ms.store(0.0, Ordering::Relaxed);
+        arena
+            .config
+            .base_slippage_floor
+            .store(0.00001, Ordering::Relaxed);
+        arena
+            .config
+            .latency_penalty_ms
+            .store(0.0, Ordering::Relaxed);
 
         let entry_price = 50_000.0;
         let tau_test_ms = 120_000; // 2 minutos
@@ -7023,17 +9586,33 @@ mod tests {
         let expected_sl_frac = arena.config.sl_at_tau(tau_test_ms as f64);
 
         // Verificamos que las curvas entreguen exactamente los valores mutados
-        assert!((expected_tp_frac - 0.04).abs() < 1e-6, "expected_tp_frac debe ser 0.04");
-        assert!((expected_sl_frac - 0.02).abs() < 1e-6, "expected_sl_frac debe ser 0.02");
+        assert!(
+            (expected_tp_frac - 0.04).abs() < 1e-6,
+            "expected_tp_frac debe ser 0.04"
+        );
+        assert!(
+            (expected_sl_frac - 0.02).abs() < 1e-6,
+            "expected_sl_frac debe ser 0.02"
+        );
 
         // Verificamos que TP > entry_price y SL < entry_price para long
-        assert!(tp > entry_price, "TP debe ser superior al precio de entrada");
-        assert!(sl < entry_price, "SL debe ser inferior al precio de entrada");
+        assert!(
+            tp > entry_price,
+            "TP debe ser superior al precio de entrada"
+        );
+        assert!(
+            sl < entry_price,
+            "SL debe ser inferior al precio de entrada"
+        );
 
         // Calculamos paridad esperada considerando posibles friction_floors
         let fee_rt = risk_engine::tp_sl::roundtrip_friction(0.0001, 0.00001, 0.0, 0.0);
         let (expected_sl_floor, expected_tp_floor) =
-            quantum_arena::genome::SuperGenotype::friction_floors(fee_rt, expected_sl_frac, expected_tp_frac);
+            quantum_arena::genome::SuperGenotype::friction_floors(
+                fee_rt,
+                expected_sl_frac,
+                expected_tp_frac,
+            );
 
         let expected_tp = entry_price * (1.0 + expected_tp_floor);
         let expected_sl = entry_price * (1.0 - expected_sl_floor);
@@ -7059,15 +9638,334 @@ mod tests {
 
         // Caso tau degenerada / no inicializada (0 ms) -> debe clamar a TAU_ANCHOR_FAST_MS
         let (tp_fast, sl_fast) = genome_protection_prices(&arena, "ETHUSDT", true, entry_price, 0);
-        let (tp_anchor_fast, sl_anchor_fast) = genome_protection_prices(&arena, "ETHUSDT", true, entry_price, TAU_ANCHOR_FAST_MS as u64);
-        assert_eq!(tp_fast, tp_anchor_fast, "Tau = 0 debe colapsar a ancla rápida");
-        assert_eq!(sl_fast, sl_anchor_fast, "Tau = 0 debe colapsar a ancla rápida");
+        let (tp_anchor_fast, sl_anchor_fast) = genome_protection_prices(
+            &arena,
+            "ETHUSDT",
+            true,
+            entry_price,
+            TAU_ANCHOR_FAST_MS as u64,
+        );
+        assert_eq!(
+            tp_fast, tp_anchor_fast,
+            "Tau = 0 debe colapsar a ancla rápida"
+        );
+        assert_eq!(
+            sl_fast, sl_anchor_fast,
+            "Tau = 0 debe colapsar a ancla rápida"
+        );
 
         // Caso tau degenerada cósmica (146 años) -> debe clamar a TAU_ANCHOR_SLOW_MS
-        let (tp_slow, sl_slow) = genome_protection_prices(&arena, "ETHUSDT", true, entry_price, 4_611_686_018_427);
-        let (tp_anchor_slow, sl_anchor_slow) = genome_protection_prices(&arena, "ETHUSDT", true, entry_price, TAU_ANCHOR_SLOW_MS as u64);
-        assert_eq!(tp_slow, tp_anchor_slow, "Tau cósmica debe colapsar a ancla lenta");
-        assert_eq!(sl_slow, sl_anchor_slow, "Tau cósmica debe colapsar a ancla lenta");
+        let (tp_slow, sl_slow) =
+            genome_protection_prices(&arena, "ETHUSDT", true, entry_price, 4_611_686_018_427);
+        let (tp_anchor_slow, sl_anchor_slow) = genome_protection_prices(
+            &arena,
+            "ETHUSDT",
+            true,
+            entry_price,
+            TAU_ANCHOR_SLOW_MS as u64,
+        );
+        assert_eq!(
+            tp_slow, tp_anchor_slow,
+            "Tau cósmica debe colapsar a ancla lenta"
+        );
+        assert_eq!(
+            sl_slow, sl_anchor_slow,
+            "Tau cósmica debe colapsar a ancla lenta"
+        );
+    }
+
+    /// CABLEADOV7 (pedido CABLEADO HOST v7): income, embudo y contadores del host.
+    /// Fixtures sin exchange, sin credenciales y sin arrancar el motor.
+    mod cableado_v7 {
+        use super::*;
+        use execution_engine::order_types::IncomeEntry;
+
+        const FUENTE_HOST: &str = include_str!("god_engine.rs");
+
+        fn fuente() -> String {
+            FUENTE_HOST.replace("\r\n", "\n")
+        }
+
+        /// Texto entre la primera aparición de `desde` y la siguiente de `hasta`.
+        fn tramo(desde: &str, hasta: &str) -> String {
+            let f = fuente();
+            let a = f
+                .split_once(desde)
+                .unwrap_or_else(|| panic!("ancla ausente: {desde}"))
+                .1;
+            a.split_once(hasta)
+                .unwrap_or_else(|| panic!("ancla ausente: {hasta}"))
+                .0
+                .to_string()
+        }
+
+        fn carpeta(nombre: &str) -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!("tg_cablev7_{nombre}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        fn fila(
+            symbol: &str,
+            income_type: &str,
+            income: f64,
+            asset: &str,
+            time: u64,
+            tran_id: u64,
+            trade_id: &str,
+        ) -> IncomeEntry {
+            IncomeEntry {
+                symbol: symbol.to_string(),
+                income_type: income_type.to_string(),
+                income,
+                asset: asset.to_string(),
+                time,
+                tran_id,
+                trade_id: trade_id.to_string(),
+            }
+        }
+
+        fn ahora_ms() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        }
+
+        #[test]
+        fn income_jsonl_se_escribe_rotado_y_atomico() {
+            use telemetry_server::report_demo_run::{parse_income_jsonl, parse_income_jsonl_auditado, Ambito};
+            let dir = carpeta("income");
+            let out = dir.join("outputs");
+            let hoy = ahora_ms();
+            let pasada = vec![
+                fila("VETUSDT", "REALIZED_PNL", 0.0199, "USDT", hoy - 5_000, 9001, "777"),
+                // Sin identidad nativa: trade_id vacío y tran_id 0 salen así.
+                fila("VETUSDT", "COMMISSION", -0.0051, "USDT", hoy - 5_000, 0, ""),
+                // El filtro del breaker (mismo activo) la excluiría: la exportación no la pierde.
+                fila("VETUSDT", "COMMISSION", -0.0002, "BNB", hoy - 4_000, 9003, "778"),
+                // Símbolo vacío: el bucle del breaker la salta; aquí también se exporta.
+                fila("", "FUNDING_FEE", 0.0001, "USDT", hoy - 3_000, 9004, ""),
+            ];
+            assert_eq!(escribir_income_jsonl(&out, &pasada, hoy).unwrap(), 4);
+            let final_income = out.join(INCOME_DEMO_ARCHIVO);
+            let texto = std::fs::read_to_string(&final_income).unwrap();
+            let filas = parse_income_jsonl(&texto);
+            assert_eq!(filas.len(), 4, "toda la colección de la pasada: {texto}");
+            assert_eq!(
+                (filas[0].symbol.as_str(), filas[0].income_type.as_str(), filas[0].trade_id.as_str(), filas[0].tran_id),
+                ("VETUSDT", "REALIZED_PNL", "777", 9001)
+            );
+            assert_eq!(filas[0].income, 0.0199);
+            assert_eq!(filas[0].time_ms, hoy - 5_000);
+            assert_eq!((filas[1].trade_id.as_str(), filas[1].tran_id), ("", 0), "no se fabrica identidad");
+            assert!(filas.iter().any(|f| f.asset == "BNB"), "la fila de otro activo sigue ahí");
+            let ambito = Ambito { venue: "binance-testnet".to_string(), cuenta: "demo".to_string() };
+            let leido = parse_income_jsonl_auditado(&texto, &ambito);
+            assert_eq!(leido.filas.len(), 3, "{:?}", leido.diagnosticos);
+            assert_eq!(leido.diagnosticos.len(), 1, "la fila sin símbolo queda como diagnóstico");
+
+            // Segunda pasada: la ventana solapa y trae una fila nueva. Lo publicado se conserva.
+            let mut pasada2 = pasada.clone();
+            pasada2.push(fila("VETUSDT", "FUNDING_FEE", -0.0003, "USDT", hoy - 1_000, 9005, ""));
+            assert_eq!(escribir_income_jsonl(&out, &pasada2, hoy).unwrap(), 1);
+            let texto2 = std::fs::read_to_string(&final_income).unwrap();
+            assert!(texto2.starts_with(&texto), "las líneas previas se conservan tal cual");
+            assert_eq!(texto2.lines().count(), 5, "sin duplicar lo ya publicado");
+            let nombres: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(nombres, vec![INCOME_DEMO_ARCHIVO.to_string()], "sin temporales tras publicar");
+
+            // Rotación diaria: el final es de ayer; pasa a histórico sin perder un byte.
+            let ayer_ms = hoy - MS_POR_DIA_UTC;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&final_income)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ayer_ms))
+                .unwrap();
+            assert_eq!(escribir_income_jsonl(&out, &pasada[..1], hoy).unwrap(), 1);
+            let historico = out.join(format!("income_demo.{}.jsonl", dia_utc(ayer_ms)));
+            assert_eq!(dia_utc(ayer_ms).len(), 8);
+            assert_eq!(std::fs::read_to_string(&historico).unwrap(), texto2, "histórico íntegro");
+            assert_eq!(std::fs::read_to_string(&final_income).unwrap().lines().count(), 1);
+
+            // Fallos del sistema de archivos: no se pisa ni se borra nada.
+            let ilegible = vec![0xffu8, 0xfe, b'\n'];
+            std::fs::write(&final_income, &ilegible).unwrap();
+            assert!(escribir_income_jsonl(&out, &pasada, hoy).is_err(), "un final ilegible no se reescribe");
+            assert_eq!(std::fs::read(&final_income).unwrap(), ilegible);
+            let ocupado = dir.join("ocupado");
+            std::fs::write(&ocupado, b"x").unwrap();
+            assert!(escribir_income_jsonl(&ocupado, &pasada, hoy).is_err(), "la carpeta destino es un archivo");
+            assert_eq!(std::fs::read(&ocupado).unwrap(), b"x");
+
+            // Sitio: sobre `entries`, antes de la partición y fuera del filtro posterior.
+            let antes = tramo(".fetch_income_paged(&[], window_start, 4)", "partition_legacy_fee_evidence(&entries)");
+            assert!(
+                antes.contains("escribir_income_jsonl(std::path::Path::new(INCOME_DEMO_DIR), &entries, now_breaker)"),
+                "el productor va antes de la partición"
+            );
+            assert!(!tramo("partition_legacy_fee_evidence(&entries)", "struct Agg {").contains("escribir_income_jsonl"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn embudo_cuenta_inmune_y_flatten_y_se_vuelca() {
+            use telemetry_server::funnel::{FunnelCounter, FunnelGate};
+            let c = FunnelCounter::new();
+            let t = 1_794_494_603_627u64;
+            // Inmune: cuenta el SEGUNDO componente (cerradas), no las cancelaciones.
+            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Ok((5, 2)), t), Some(2));
+            assert_eq!(c.deaths_by_gate(FunnelGate::ImmuneSystem), 2, "5 cancelaciones no son cierres");
+            assert_eq!(
+                c.deaths(FunnelGate::ImmuneSystem, EMBUDO_CLAVE_APLANADO_INMUNE, t / EMBUDO_MS_POR_CUBO),
+                2,
+                "clave agregada y cubo epoch-ms / 3_600_000"
+            );
+            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Err("418".to_string()), t), None);
+            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Ok((3, 0)), t), Some(0));
+            assert_eq!(c.deaths_by_gate(FunnelGate::ImmuneSystem), 2, "un Err no se cuenta como conteo");
+            assert_eq!(cierres_del_aplanado(&Ok((7, 4))), Some(4));
+            assert_eq!(cierres_del_aplanado(&Err("x".to_string())), None);
+
+            // FLATTEN: cierres agrupados únicos por (símbolo, t_ms) entre pasadas.
+            let mut vistos = std::collections::HashSet::new();
+            let pasada1 = agrupar_cierres(vec![(t, -0.4), (t + 300, -0.3), (t + 60_000, 0.5)], 1_000);
+            assert_eq!(pasada1.len(), 2);
+            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &pasada1, t + 120_000), 2);
+            let pasada2 = agrupar_cierres(vec![(t, -0.4), (t + 300, -0.3), (t + 60_000, 0.5), (t + 300_000, 0.1)], 1_000);
+            assert_eq!(
+                registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &pasada2, t + 360_000),
+                1,
+                "la ventana rodante repite dos cierres: no se vuelven a sumar"
+            );
+            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "BTCUSDT", &pasada1, t + 360_000), 2, "otro símbolo");
+            assert_eq!(c.deaths_by_gate(FunnelGate::Flatten), 5);
+            assert_eq!(c.deaths(FunnelGate::Flatten, "VETUSDT", t / EMBUDO_MS_POR_CUBO), 3);
+            // Retención: pasada la ventana máxima del breaker se olvidan.
+            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &[], t + EMBUDO_RETENCION_FLATTEN_MS + 400_000), 0);
+            assert!(vistos.is_empty(), "retención acotada por la ventana real: {vistos:?}");
+
+            // Volcado: mapa de cadenas, el que consume `demo_report --funnel`.
+            let dir = carpeta("embudo");
+            let mapa = volcar_embudo_json(&c, &dir).unwrap();
+            let leido: std::collections::BTreeMap<String, u64> =
+                serde_json::from_str(&std::fs::read_to_string(dir.join(EMBUDO_DEMO_ARCHIVO)).unwrap()).unwrap();
+            assert_eq!(leido, mapa);
+            assert_eq!(leido.get("FLATTEN"), Some(&5));
+            assert_eq!(leido.get("IMMUNE_SYSTEM"), Some(&2));
+            assert_eq!(leido.len(), 2, "solo compuertas con muertes: {leido:?}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "sin temporales");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // Sitios de producción.
+            assert!(
+                tramo("let tras = reintento.registrar(&resultado, ahora_ms);", "match &resultado {")
+                    .contains("registrar_aplanado_inmune_en_embudo(&EMBUDO_HOST, &resultado, epoch_ms_host())"),
+                "el inmune se registra al terminar el intento, por referencia"
+            );
+            assert!(
+                tramo("let cierres = agrupar_cierres(a.registros, 1_000);", "let decision = decision_fee_breaker(")
+                    .contains("registrar_flatten_en_embudo(&EMBUDO_HOST, &mut flatten_vistos, &sym, &cierres, now_breaker)"),
+                "FLATTEN tras agrupar_cierres, con el sym del llamador"
+            );
+            assert!(
+                tramo("fee_breaker.json corrupto", "let era_brk = puente_brk.era();")
+                    .contains("let mut flatten_vistos: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();\n                loop {"),
+                "estado de deduplicación entre pasadas, declarado fuera del lazo del breaker"
+            );
+            assert!(
+                tramo("if let Ok(escritor) = escritor_estado {", "std::process::exit(0);")
+                    .contains("volcar_embudo_json(&EMBUDO_HOST, std::path::Path::new(EMBUDO_DEMO_DIR))"),
+                "volcado tras detener el lazo y persistir, fuera del aplanado"
+            );
+        }
+
+        /// Código de producción del host (sin el módulo de pruebas).
+        fn produccion() -> String {
+            let f = fuente();
+            f.split_once("#[cfg(test)]\nmod tests {").map(|(p, _)| p.to_string()).unwrap_or(f)
+        }
+
+        #[test]
+        fn contadores_bootstrap_y_cierres_sobre_el_lazo_real() {
+            use telemetry_server::demo_counters::ContadoresDemo;
+            let c = ContadoresDemo::new();
+            // Bootstrap: una entrada con la envolvente que vetaba y otra que no.
+            assert_eq!(contar_bootstrap(&c, false), 1);
+            assert_eq!(contar_bootstrap(&c, true), 2);
+            // Bracket contabilizado con el neto C-VERDE (0.0148 USDT = 1 centavo).
+            assert_eq!(contar_cierre_bracket(&c, 0.0148).ok(), Some(1));
+            let s = c.snapshot();
+            assert_eq!(s.get("bootstrap_orders_sent").copied(), Some(2));
+            assert_eq!(s.get("bootstrap_orders_sent_envolvente_vetaba").copied(), Some(1));
+            assert_eq!(s.get("exit_reason_counts.BRACKET_EXCHANGE").copied(), Some(1));
+            assert_eq!(s.get("exit_pnl_net_by_reason.BRACKET_EXCHANGE.centavos").copied(), Some(1));
+            assert_eq!(s.get("exit_reason_counts.TP").copied(), Some(0), "sin neto acreditado del core no se registra");
+            assert_eq!(s.get("exit_reason_counts.IMMUNE_FLATTEN").copied(), Some(0), "un conteo agregado no es neto por cierre");
+            assert_eq!(s.get("_cableado").copied(), Some(1));
+
+            // Sitios reales del lazo (lógica en línea: se anclan con el texto de la fuente).
+            let p = produccion();
+            assert_eq!(p.matches("contar_bootstrap(&CONTADORES_DEMO, operable)").count(), 1, "una sola observación");
+            assert!(
+                tramo("if envelope_n < 30.0 {", "} else if operable {").contains("contar_bootstrap(&CONTADORES_DEMO, operable)"),
+                "en la rama bootstrap, con el operable de max_leverage_spectral"
+            );
+            let bracket = tramo("if core_ts > 0\n", "🎯 [BRACKET CLOSE]");
+            let (suprimida, contabilizada) = bracket.split_once("} else {").unwrap();
+            assert!(suprimida.contains("ya contabilizado por cierre del core"));
+            assert!(!suprimida.contains("contar_"), "el bracket suprimido no suma");
+            let neto = contabilizada.find("risk_envelope.record_net_pnl(net_bc);").unwrap();
+            let cuenta = contabilizada.find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)").unwrap();
+            assert!(neto < cuenta, "se cuenta donde el cierre se contabiliza");
+            assert!(!p.contains("CONTADORES_DEMO.registrar_cierre"), "cierres del core e inmune sin neto acreditado: no se registran");
+            assert!(
+                tramo("if let Ok(escritor) = escritor_estado {", "std::process::exit(0);").contains("CONTADORES_DEMO.render_registry()"),
+                "publicación del registry al apagar"
+            );
+        }
+
+        /// Usos de `nombre` en producción que podrían intervenir en una decisión:
+        /// todo lo que no sea su definición, un comentario, un resultado
+        /// descartado (`let _ =`), el volcado del apagado o una línea de log.
+        fn usos_que_deciden(produccion: &str, nombre: &str) -> Vec<String> {
+            produccion
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains(nombre))
+                .filter(|l| {
+                    !(l.starts_with("//")
+                        || l.starts_with("static ")
+                        || l.starts_with("let _ = ")
+                        || l.starts_with("match volcar_embudo_json(&EMBUDO_HOST")
+                        || l.starts_with("telemetry_server::telemetry_log!("))
+                })
+                .map(str::to_string)
+                .collect()
+        }
+
+        #[test]
+        fn embudo_no_altera_la_decision() {
+            let p = produccion();
+            assert!(p.contains("EMBUDO_HOST"));
+            assert_eq!(usos_que_deciden(&p, "EMBUDO_HOST"), Vec::<String>::new());
+            // Control: un uso que decide se detecta.
+            let mutado = format!("{p}\nif registrar_flatten_en_embudo(&EMBUDO_HOST, &mut v, s, &c, 0) > 0 {{ continue; }}\n");
+            assert_eq!(usos_que_deciden(&mutado, "EMBUDO_HOST").len(), 1);
+        }
+
+        #[test]
+        fn contadores_no_alteran_decisiones() {
+            let p = produccion();
+            assert!(p.contains("CONTADORES_DEMO"));
+            assert_eq!(usos_que_deciden(&p, "CONTADORES_DEMO"), Vec::<String>::new());
+            let mutado = format!("{p}\nlet exec_leverage = contar_bootstrap(&CONTADORES_DEMO, operable) as u32;\n");
+            assert_eq!(usos_que_deciden(&mutado, "CONTADORES_DEMO").len(), 1);
+        }
     }
 }
-

@@ -5,10 +5,14 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 lazy_static::lazy_static! {
     pub static ref GLOBAL_FORESTS: ArcSwap<HashMap<String, Arc<NanoForest>>> = ArcSwap::from_pointee(HashMap::new());
 }
+/// Contador de generacion global para invalidacion de caches por `coin_id`.
+/// Las escrituras usan `Ordering::Release`; los lectores `Ordering::Acquire`.
+pub static GLOBAL_FORESTS_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NanoForestData {
@@ -317,6 +321,29 @@ impl NanoForest {
             next.insert(key.clone(), Arc::clone(&forest));
             Arc::new(next)
         });
+        GLOBAL_FORESTS_GEN.fetch_add(1, Ordering::Release);
+    }
+
+    /// Reemplaza el mapa global completo de bosques e incrementa la generacion.
+    pub fn replace_global_map(map: Arc<HashMap<String, Arc<NanoForest>>>) {
+        GLOBAL_FORESTS.store(map);
+        GLOBAL_FORESTS_GEN.fetch_add(1, Ordering::Release);
+    }
+
+    /// Elimina una entrada del mapa global e incrementa la generacion.
+    pub fn remove_global(key: &str) {
+        GLOBAL_FORESTS.rcu(|current| {
+            let mut next = (**current).clone();
+            next.remove(key);
+            Arc::new(next)
+        });
+        GLOBAL_FORESTS_GEN.fetch_add(1, Ordering::Release);
+    }
+
+    /// Devuelve la generacion global actual de `GLOBAL_FORESTS` (`Acquire`).
+    #[inline(always)]
+    pub fn global_generation() -> u64 {
+        GLOBAL_FORESTS_GEN.load(Ordering::Acquire)
     }
 
     /// Predicts using a specific global forest.
@@ -502,6 +529,7 @@ mod tests {
 
     #[test]
     fn test_nano_forest_global_cache_and_clone() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
         let data = NanoForestData {
             children_left: vec![1, -1, -1],
             children_right: vec![2, -1, -1],
@@ -513,11 +541,11 @@ mod tests {
         };
         let forest = NanoForest::from_data(data).unwrap();
 
-        // Store directly in GLOBAL_FORESTS
+        // Store directly in GLOBAL_FORESTS updating generation
         let current_map = GLOBAL_FORESTS.load();
         let mut new_map = (**current_map).clone();
         new_map.insert("TEST_MODEL".to_string(), Arc::new(forest));
-        GLOBAL_FORESTS.store(Arc::new(new_map));
+        NanoForest::replace_global_map(Arc::new(new_map));
 
         let retrieved = NanoForest::get_global("TEST_MODEL");
         assert!(retrieved.is_some());
@@ -672,5 +700,46 @@ mod tests {
         let mut nan_omni = [0.0f64; 54];
         nan_omni[24] = f64::NAN;
         assert_eq!(macro_ml_features(&nan_omni)[0], 0.0);
+    }
+
+    #[test]
+    fn caliente2_global_forests_generacion_invalida_cache() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        let data = NanoForestData {
+            children_left: vec![1, -1, -1],
+            children_right: vec![2, -1, -1],
+            feature: vec![0, -1, -1],
+            threshold: vec![0.5, 0.0, 0.0],
+            value: vec![0.0, -3.0, 3.0],
+            tree_offsets: vec![0, 3],
+            init_score: 0.0,
+        };
+        let forest_v1 = NanoForest::from_data(data.clone()).unwrap();
+        let forest_v2 = NanoForest::from_data(NanoForestData {
+            value: vec![0.0, 3.0, -3.0],
+            ..data
+        })
+        .unwrap();
+
+        let mut map_v1 = HashMap::new();
+        map_v1.insert("TEST_GEN_MOTOR".to_string(), Arc::new(forest_v1));
+        NanoForest::replace_global_map(Arc::new(map_v1));
+        let gen1 = NanoForest::global_generation();
+        let f1 = NanoForest::get_global("TEST_GEN_MOTOR").unwrap();
+        assert!(f1.predict(&[0.9]).unwrap() > 0.5);
+
+        let mut map_v2 = HashMap::new();
+        map_v2.insert("TEST_GEN_MOTOR".to_string(), Arc::new(forest_v2));
+        NanoForest::replace_global_map(Arc::new(map_v2));
+        let gen2 = NanoForest::global_generation();
+        assert_eq!(gen2, gen1 + 1);
+        let f2 = NanoForest::get_global("TEST_GEN_MOTOR").unwrap();
+        assert!(!Arc::ptr_eq(&f1, &f2));
+        assert!(f2.predict(&[0.9]).unwrap() < 0.5);
+
+        NanoForest::remove_global("TEST_GEN_MOTOR");
+        let gen3 = NanoForest::global_generation();
+        assert_eq!(gen3, gen2 + 1);
+        assert!(NanoForest::get_global("TEST_GEN_MOTOR").is_none());
     }
 }

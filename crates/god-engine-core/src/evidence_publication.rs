@@ -64,13 +64,29 @@ pub fn publicar_coherencia(
     let ic = escala_opt
         .and_then(|escala_dom| multiactivo.coherencia_media_con_todas(coin_id, escala_dom));
     publicar_finito(registry, coin_id, "qo_613_rho_tau", ic, -1.0);
+}
 
-    // F1-078: Telemetría de diagnóstico — número de pares con madurez estadística (n >= 30)
-    // bloqueados en el gate de veto por no haber alcanzado aún el umbral de capital de Ville.
-    if let Some(escala_dom) = escala_opt {
-        let cerrados = multiactivo.pares_cerrados_por_capital(coin_id, escala_dom);
-        registry.set_for_coin(coin_id, "qo_613_gate_cerrado_capital", cerrados as f64);
-    }
+/// SETREG1: [`publicar_coherencia`] con el handle de `qo_613_rho_tau`
+/// cacheado por moneda (REG1). Misma clave, mismo valor y mismo ámbito;
+/// la telemetría `qo_613_gate_cerrado_capital` se retiró por no tener
+/// lectores en todo el workspace.
+pub(crate) fn publicar_coherencia_cached(
+    registry: &OmniscientRegistry,
+    multiactivo: &EspectralMultiactivo,
+    coin_id: usize,
+    tau_dom: f64,
+    caches: &mut crate::RegCaches,
+) {
+    let escala_opt = escala_espectral_mas_cercana(tau_dom);
+    let ic = escala_opt
+        .and_then(|escala_dom| multiactivo.coherencia_media_con_todas(coin_id, escala_dom));
+    crate::reg_set_c(
+        registry,
+        caches,
+        coin_id,
+        "qo_613_rho_tau",
+        ic.filter(|v| v.is_finite()).unwrap_or(-1.0),
+    );
 }
 
 /// Nodo de `SPECTRUM_SCALES_MS` más cercano a `tau_ms` en ln τ; `None` si τ

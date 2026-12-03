@@ -263,26 +263,25 @@ impl strategy_core::QuantumStrategy for FlowImpulseEngine {
     }
 
     fn evaluate(&self) -> f64 {
+        // TENSORG1 (P1.2): get_value_raw devuelve el mismo valor bit a bit
+        // que get(...).map(|p| p.get_value()) sin clonar el Arc.
         let obi = self
             .registry
             .as_ref()
             .and_then(|r| {
-                r.get("order_book_imbalance", "FlowImpulseEngine")
-                    .or_else(|| r.get("orderbook_imbalance", "FlowImpulseEngine"))
+                r.get_value_raw("order_book_imbalance")
+                    .or_else(|| r.get_value_raw("orderbook_imbalance"))
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
         let ofi = self
             .registry
             .as_ref()
-            .and_then(|r| r.get("order_flow_imbalance", "FlowImpulseEngine"))
-            .map(|p| p.get_value())
+            .and_then(|r| r.get_value_raw("order_flow_imbalance"))
             .unwrap_or(0.0);
         let hawkes = self
             .registry
             .as_ref()
-            .and_then(|r| r.get("hawkes_intensity", "FlowImpulseEngine"))
-            .map(|p| p.get_value())
+            .and_then(|r| r.get_value_raw("hawkes_intensity"))
             .unwrap_or(1.0);
 
         Self::vote(obi, ofi, hawkes)
@@ -456,6 +455,91 @@ mod tests {
             v > 0.0,
             "SOL debe votar con SU flujo alcista, no con el global vendedor ({v})"
         );
+    }
+
+    /// TENSORG1 (P1.2): copia literal del `evaluate` anterior (lecturas con
+    /// `get(...).map(|p| p.get_value())`) para comparacion bit a bit.
+    fn evaluate_antiguo(engine: &FlowImpulseEngine) -> f64 {
+        let obi = engine
+            .registry
+            .as_ref()
+            .and_then(|r| {
+                r.get("order_book_imbalance", "FlowImpulseEngine")
+                    .or_else(|| r.get("orderbook_imbalance", "FlowImpulseEngine"))
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let ofi = engine
+            .registry
+            .as_ref()
+            .and_then(|r| r.get("order_flow_imbalance", "FlowImpulseEngine"))
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let hawkes = engine
+            .registry
+            .as_ref()
+            .and_then(|r| r.get("hawkes_intensity", "FlowImpulseEngine"))
+            .map(|p| p.get_value())
+            .unwrap_or(1.0);
+
+        FlowImpulseEngine::vote(obi, ofi, hawkes)
+    }
+
+    #[test]
+    fn tensorg1_flow_impulse_lectura_bit_a_bit() {
+        let reg_viejo = std::sync::Arc::new(omniscient_registry::OmniscientRegistry::new());
+        let reg_nuevo = std::sync::Arc::new(omniscient_registry::OmniscientRegistry::new());
+        let mut state: u64 = 0x243f6a8885a308d3;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        let claves = [
+            "order_book_imbalance",
+            "orderbook_imbalance",
+            "order_flow_imbalance",
+            "hawkes_intensity",
+        ];
+        let mut eng_viejo = FlowImpulseEngine::default();
+        let mut eng_nuevo = FlowImpulseEngine::default();
+        assert!(strategy_core::QuantumStrategy::init(&mut eng_viejo, reg_viejo.clone()).is_ok());
+        assert!(strategy_core::QuantumStrategy::init(&mut eng_nuevo, reg_nuevo.clone()).is_ok());
+        let mut no_cero = 0usize;
+        for i in 0..600u64 {
+            let clave = claves[(i as usize) % claves.len()];
+            let unit = (next() as f64) / ((1u64 << 53) as f64);
+            let v = match i % 7 {
+                0 => f64::NAN,
+                1 => -0.0,
+                2 => f64::INFINITY,
+                _ if clave == "hawkes_intensity" => unit * 5.0,
+                _ => unit * 4.0 - 2.0,
+            };
+            match i % 3 {
+                0 => {
+                    reg_viejo.set(clave, v);
+                    reg_nuevo.set(clave, v);
+                }
+                1 => {
+                    reg_viejo.set_scoped("AAA", clave, v);
+                    reg_nuevo.set_scoped("AAA", clave, v);
+                }
+                _ => {
+                    let cid = (i % 5) as usize;
+                    reg_viejo.set_for_coin(cid, clave, v);
+                    reg_nuevo.set_for_coin(cid, clave, v);
+                }
+            }
+            let viejo = evaluate_antiguo(&eng_viejo);
+            let nuevo = strategy_core::QuantumStrategy::evaluate(&eng_nuevo);
+            if nuevo != 0.0 {
+                no_cero += 1;
+            }
+            assert_eq!(nuevo.to_bits(), viejo.to_bits(), "iter {i} clave {clave}");
+        }
+        assert!(no_cero > 0, "debe ejercitar votos no nulos de FlowImpulse");
     }
 
     /// U-ERR-1: la identidad que el motor publica al registro no contiene

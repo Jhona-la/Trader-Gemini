@@ -102,7 +102,8 @@ impl<'a> PortfolioOrchestrator<'a> {
             escasez,
         );
         // F1-083: manifold continuo C1 sin acantilado ni piso muerto .max(0.05)
-        let exposure_limit = Self::continuous_exposure_limit(cushion, directional_max, systemic_pressure);
+        let exposure_limit =
+            Self::continuous_exposure_limit(cushion, directional_max, systemic_pressure);
 
         let max_capital = capital * exposure_limit;
 
@@ -133,21 +134,16 @@ impl<'a> PortfolioOrchestrator<'a> {
         gross_headroom.min(dir_headroom)
     }
 
-    /// Evalúa si el portafolio permite la apertura de una nueva posición direccional
+    /// D148: guarda común de `allow_trade` hasta el cálculo del headroom.
+    /// Devuelve `false` exactamente en los mismos casos que la primera
+    /// mitad de `allow_trade` (margen, capital, drawdown y vetos de
+    /// régimen); no calcula exposición.
     #[inline(always)]
-    pub fn allow_trade(
+    fn admision_previa(
         &self,
         intent_is_long: bool,
         required_margin: f64,
         regime: crate::regime::MarketRegime,
-        // D-750 — NOCIONAL MÍNIMO DEL SÍMBOLO QUE SE PRETENDE ABRIR.
-        //
-        // La escasez de capital que estrecha el colchón de margen se medía
-        // contra `arena.config.min_notional`, literal 5,0 que nadie escribe
-        // nunca. El mínimo real lo publica el exchange por símbolo y el
-        // evaluador ya lo tiene resuelto cuando llega aquí: se lo pasa, en vez
-        // de que esta capa vuelva a leer el número congelado.
-        min_notional_simbolo: f64,
     ) -> bool {
         if !required_margin.is_finite() || required_margin <= 0.0 {
             return false;
@@ -179,8 +175,7 @@ impl<'a> PortfolioOrchestrator<'a> {
         // F1-119: En producción viva, el símplex continuo (p_crash >= 0.90) gobierna el veto duro.
         // fallback_discrete_veto actúa como red de seguridad para fixtures de prueba y arranque en frío
         // donde p_crash aún no ha sido inicializado por el pipeline continuo (p_crash <= 0.0).
-        let fallback_discrete_veto = p_crash <= 0.0
-            && regime == crate::regime::MarketRegime::Crash;
+        let fallback_discrete_veto = p_crash <= 0.0 && regime == crate::regime::MarketRegime::Crash;
         if (systemic_crash_veto || fallback_discrete_veto) && intent_is_long {
             return false; // Bloqueo absoluto de compras en caída libre sistémica.
         }
@@ -189,7 +184,53 @@ impl<'a> PortfolioOrchestrator<'a> {
         if systemic_squeeze_veto && !intent_is_long {
             return false; // Bloqueo absoluto de ventas en euforia sistémica.
         }
+        true
+    }
 
+    /// D148: idéntico a `allow_trade` pero reutiliza un `headroom` ya
+    /// calculado por el llamador con los MISMOS argumentos
+    /// (`intent_is_long`, `min_notional_simbolo`). Evita recomputar
+    /// `available_margin_headroom` cuando el evaluador ya lo midió en la
+    /// misma evaluación. Si el headroom recibido es el que devolvería la
+    /// función en ese instante, el veredicto es bit a bit el mismo.
+    #[inline(always)]
+    pub fn allow_trade_with_headroom(
+        &self,
+        intent_is_long: bool,
+        required_margin: f64,
+        regime: crate::regime::MarketRegime,
+        min_notional_simbolo: f64,
+        headroom: f64,
+    ) -> bool {
+        if !self.admision_previa(intent_is_long, required_margin, regime) {
+            return false;
+        }
+        let _ = min_notional_simbolo;
+        if !headroom.is_finite() || headroom <= 0.0 {
+            return false;
+        }
+        required_margin <= headroom + 1e-9
+    }
+
+    /// Evalúa si el portafolio permite la apertura de una nueva posición direccional
+    #[inline(always)]
+    pub fn allow_trade(
+        &self,
+        intent_is_long: bool,
+        required_margin: f64,
+        regime: crate::regime::MarketRegime,
+        // D-750 — NOCIONAL MÍNIMO DEL SÍMBOLO QUE SE PRETENDE ABRIR.
+        //
+        // La escasez de capital que estrecha el colchón de margen se medía
+        // contra `arena.config.min_notional`, literal 5,0 que nadie escribe
+        // nunca. El mínimo real lo publica el exchange por símbolo y el
+        // evaluador ya lo tiene resuelto cuando llega aquí: se lo pasa, en vez
+        // de que esta capa vuelva a leer el número congelado.
+        min_notional_simbolo: f64,
+    ) -> bool {
+        if !self.admision_previa(intent_is_long, required_margin, regime) {
+            return false;
+        }
         let headroom = self.available_margin_headroom(intent_is_long, min_notional_simbolo);
         if !headroom.is_finite() || headroom <= 0.0 {
             return false;

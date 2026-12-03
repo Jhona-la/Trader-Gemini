@@ -480,7 +480,40 @@ pub async fn run_okx_ws(state: Arc<OmniState>, symbol: String) {
 /// MISMO transporte y los mismos cierres que `macro_history_sync` usa para
 /// entrenar. DXY/US10Y/OIL siguen intentando FRED: dims sin uso actual
 /// (los árboles no parten por series constantes en el entrenamiento).
+/// CORR-A1: base pública de Binance USDⓈ-M de los pollers omni (PAXG, funding, OI) para el venue
+/// dado. El host la recibe del contexto sellado (`run_*_en`); el plan de transportes del perfil
+/// enumera la misma.
+pub fn base_binance_publica(usa_testnet: bool) -> &'static str {
+    if usa_testnet {
+        "https://testnet.binancefuture.com"
+    } else {
+        "https://fapi.binance.com"
+    }
+}
+
+/// Hosts de terceros (sin cuenta ni venue de trading) que consultan los pollers omni del host.
+pub const URL_MACRO_YAHOO: &str = "https://query1.finance.yahoo.com/v8/finance/chart/";
+pub const URL_SENTIMIENTO_FNG: &str = "https://api.alternative.me/fng/";
+
+/// Venue heredado de los supervisores que no reciben el contexto sellado (lee `USE_TESTNET`).
+#[deprecated(note = "Heredado (lee USE_TESTNET): usar las variantes _en con el venue sellado")]
+fn venue_del_entorno() -> bool {
+    std::env::var("USE_TESTNET")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        == "true"
+}
+
+/// Heredado: el venue sale de `USE_TESTNET`. El host usa [`run_macro_rest_poller_en`].
+#[deprecated(note = "Heredado: usar run_macro_rest_poller_en (venue sellado del perfil)")]
+#[allow(deprecated)]
 pub async fn run_macro_rest_poller(state: Arc<OmniState>) {
+    run_macro_rest_poller_en(state, venue_del_entorno()).await
+}
+
+/// CORR-A1: el poller macro con el venue del perfil sellado.
+pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) {
     let mut ticker = interval(Duration::from_secs(60));
     // F1-090: cliente compartido del proceso (pool único, tcp_nodelay, keep-alive).
     let Some(client) = crate::http_cliente::cliente_compartido() else {
@@ -505,9 +538,7 @@ pub async fn run_macro_rest_poller(state: Arc<OmniState>) {
     // La última barra de Yahoo se actualiza intradía y haría la distribución
     // de inferencia un día más fresca que la de entrenamiento.
     async fn yahoo_last_close(symbol: &str) -> Option<f64> {
-        let url = format!(
-            "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d"
-        );
+        let url = format!("{URL_MACRO_YAHOO}{symbol}?range=5d&interval=1d");
         let out = tokio::process::Command::new("curl")
             .args(["-s", "-m", "20", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", &url])
             .output()
@@ -563,17 +594,8 @@ pub async fn run_macro_rest_poller(state: Arc<OmniState>) {
             }
         }
 
-        // Oro on-chain: PAXG/USDT (público, sin firma).
-        let is_testnet = std::env::var("USE_TESTNET")
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase()
-            == "true";
-        let base = if is_testnet {
-            "https://testnet.binancefuture.com"
-        } else {
-            "https://fapi.binance.com"
-        };
+        // Oro on-chain: PAXG/USDT (público, sin firma). CORR-A1: venue recibido.
+        let base = base_binance_publica(usa_testnet);
         if let Ok(res) = client
             .get(format!("{}/fapi/v1/ticker/price?symbol=PAXGUSDT", base))
             .send()
@@ -625,24 +647,23 @@ pub async fn run_macro_rest_poller(state: Arc<OmniState>) {
     }
 }
 
+/// Heredado: el venue sale de `USE_TESTNET`. El host usa [`run_sentiment_onchain_poller_en`].
+#[deprecated(note = "Heredado: usar run_sentiment_onchain_poller_en (venue sellado del perfil)")]
+#[allow(deprecated)]
 pub async fn run_sentiment_onchain_poller(state: Arc<OmniState>) {
+    run_sentiment_onchain_poller_en(state, venue_del_entorno()).await
+}
+
+/// CORR-A1: el poller de sentimiento/on-chain con el venue del perfil sellado.
+pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet: bool) {
     let mut ticker = interval(Duration::from_secs(120));
     // F1-090: mismo cliente compartido que el resto de pollers.
     let Some(client) = crate::http_cliente::cliente_compartido() else {
         eprintln!("⚠️ [OMNI] sin transporte HTTP; el poller de sentimiento/on-chain no arranca");
         return;
     };
-    let fear_url = "https://api.alternative.me/fng/";
-    let is_testnet = std::env::var("USE_TESTNET")
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase()
-        == "true";
-    let base_url = if is_testnet {
-        "https://testnet.binancefuture.com"
-    } else {
-        "https://fapi.binance.com"
-    };
+    let fear_url = URL_SENTIMIENTO_FNG;
+    let base_url = base_binance_publica(usa_testnet);
     let funding_url = format!("{}/fapi/v1/premiumIndex?symbol=BTCUSDT", base_url);
     // P-3 (PREDICTORES): OPEN INTEREST — el dinero apalancado dentro del
     // mercado. omni[12] llevaba sin productor desde el origen. BTC como
@@ -872,6 +893,11 @@ impl OmniDataHub {
         }
     }
 
+    /// Via LEGACY: los pasos 3 y 4 (macro REST y sentimiento) siguen por los wrappers heredados
+    /// [`run_macro_rest_poller`] y [`run_sentiment_onchain_poller`], que leen el venue de
+    /// `USE_TESTNET`. Solo el host con perfil sellado usa las variantes `_en` con el venue del
+    /// contexto del perfil.
+    #[allow(deprecated)]
     pub fn start_feeds(&self, target_symbol: String) {
         let state = Arc::clone(&self.omni_state);
         let symbol = target_symbol.clone();

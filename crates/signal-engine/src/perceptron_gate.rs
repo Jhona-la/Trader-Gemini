@@ -220,30 +220,14 @@ impl QuantumStrategy for PerceptronGateEngine {
         // F1-124: Erradicada lectura inerte de 'perceptron_candidate_signal' (sin escritor en producción),
         // consultando directamente 'order_flow_imbalance' y fallback a 'alpha_signal'.
         let signal_score = registry
-            .get_scoped_parameter(
-                sym_opt,
-                cid_opt,
-                "order_flow_imbalance",
-                "PerceptronGateEngine",
-            )
+            .get_scoped_parameter_value(sym_opt, cid_opt, "order_flow_imbalance", false)
             .or_else(|| {
-                registry.get_scoped_parameter(
-                    sym_opt,
-                    cid_opt,
-                    "alpha_signal",
-                    "PerceptronGateEngine",
-                )
+                registry.get_scoped_parameter_value(sym_opt, cid_opt, "alpha_signal", false)
             })
-            .map(|p| p.get_value())
             .unwrap_or(0.0);
         // F1-098: Leer peso Hebbiano con aislamiento estricto por moneda/símbolo (hebbian_weight),
         // sin caer a la clave global compartida perceptron_hebbian_weight que mezclaba el PnL de activos ajenos.
-        let weight = registry.get_scoped_val_strict_or(
-            sym_opt,
-            cid_opt,
-            "hebbian_weight",
-            1.0,
-        );
+        let weight = registry.get_scoped_val_strict_or(sym_opt, cid_opt, "hebbian_weight", 1.0);
         if !signal_score.is_finite() || !weight.is_finite() {
             return 0.0;
         }
@@ -251,8 +235,7 @@ impl QuantumStrategy for PerceptronGateEngine {
         // F1-124: Resolución dinámica de ganancia si existe; min_exploration_floor proviene de self.params
         // (erradicando la sonda inerte de 'perceptron_min_exploration_floor' sin escritor).
         let custom_ganancia = registry
-            .get_scoped_parameter(sym_opt, cid_opt, "perceptron_ganancia", "PerceptronGateEngine")
-            .map(|p| p.get_value())
+            .get_value_raw("perceptron_ganancia")
             .unwrap_or(self.params.ganancia);
 
         let effective_params = if custom_ganancia.is_finite() && custom_ganancia > 0.0 {
@@ -417,5 +400,112 @@ mod qo_620_tests {
         assert!(out_01 < out_03, "monotonía 0.1 < 0.3: {out_01} vs {out_03}");
         assert!(out_03 < out_06, "monotonía 0.3 < 0.6: {out_03} vs {out_06}");
         assert!(out_06 < out_09, "monotonía 0.6 < 0.9: {out_06} vs {out_09}");
+    }
+}
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal del evaluate_for_coin anterior (sondas con
+    /// get_scoped_parameter y clone del Arc), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(
+        engine: &PerceptronGateEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+        let registry = match engine.registry.as_ref() {
+            Some(r) => r,
+            None => return 0.0,
+        };
+        let signal_score = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "order_flow_imbalance",
+                "PerceptronGateEngine",
+            )
+            .or_else(|| {
+                registry.get_scoped_parameter(
+                    sym_opt,
+                    cid_opt,
+                    "alpha_signal",
+                    "PerceptronGateEngine",
+                )
+            })
+            .map(|p| p.get_value())
+            .unwrap_or(0.0);
+        let weight = registry.get_scoped_val_strict_or(sym_opt, cid_opt, "hebbian_weight", 1.0);
+        if !signal_score.is_finite() || !weight.is_finite() {
+            return 0.0;
+        }
+        let custom_ganancia = registry
+            .get_scoped_parameter(
+                sym_opt,
+                cid_opt,
+                "perceptron_ganancia",
+                "PerceptronGateEngine",
+            )
+            .map(|p| p.get_value())
+            .unwrap_or(engine.params.ganancia);
+        let effective_params = if custom_ganancia.is_finite() && custom_ganancia > 0.0 {
+            PerceptronGateParams {
+                ganancia: custom_ganancia,
+                ..engine.params
+            }
+        } else {
+            engine.params
+        };
+        PerceptronGateEngine::infer_with_params(signal_score, weight, &effective_params)
+    }
+
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = PerceptronGateEngine::new();
+        engine.init(registry.clone()).unwrap();
+        let monedas: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (3usize, ""),
+        ];
+        let paso = |engine: &PerceptronGateEngine| {
+            for &(cid, sym) in monedas {
+                let nuevo = engine.evaluate_for_coin(cid, sym).to_bits();
+                let viejo = evaluate_for_coin_antiguo(engine, cid, sym).to_bits();
+                assert_eq!(nuevo, viejo, "cid={cid} sym={sym:?}");
+            }
+        };
+        // 1. Arranque frio.
+        paso(&engine);
+        // 2. Globales de señal y peso.
+        registry.set("order_flow_imbalance", 0.4);
+        registry.set_for_coin(3usize, "hebbian_weight", 1.2);
+        paso(&engine);
+        // 3. perceptron_ganancia global (solo existe como global).
+        registry.set("perceptron_ganancia", 3.0);
+        paso(&engine);
+        // 4. Scoped tardio por simbolo.
+        registry.set_scoped("BTCUSDT", "order_flow_imbalance", -0.6);
+        registry.set_scoped("BTCUSDT", "hebbian_weight", 0.8);
+        paso(&engine);
+        // 5. NaN/Inf.
+        registry.set("alpha_signal", f64::NAN);
+        registry.set("perceptron_ganancia", f64::INFINITY);
+        paso(&engine);
+        // 6. Scoped NaN en moneda.
+        registry.set_for_coin(7usize, "order_flow_imbalance", f64::NAN);
+        paso(&engine);
     }
 }

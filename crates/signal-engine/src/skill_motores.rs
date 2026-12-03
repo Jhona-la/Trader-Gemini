@@ -306,6 +306,27 @@ impl SkillMotores {
         self.cached_pesos
     }
 
+    /// DEPTH2/P1 — consenso con gate de observabilidad de banda leyendo
+    /// `cached_pesos` por referencia: sin la copia de la matriz de 3840 B
+    /// de `pesos()` ni la pasada de gate separada que la mutaba. Devuelve
+    /// `(consenso, excluidas_rapidas, excluidas_lentas)`; bit a bit
+    /// equivalente a `pesos()` + `aplicar_gate_observabilidad_banda` +
+    /// `VotoEspectral::consenso_por_escala`.
+    #[inline]
+    pub fn consenso_gateado(
+        &self,
+        votos: &[VotoEspectral],
+        resolucion_efectiva_ms: f64,
+        tau_max_observable_ms: f64,
+    ) -> (VotoEspectral, usize, usize) {
+        VotoEspectral::consenso_por_escala_gateado(
+            votos,
+            &self.cached_pesos,
+            resolucion_efectiva_ms,
+            tau_max_observable_ms,
+        )
+    }
+
     /// Diagnóstico de banda: (pares motor×escala por encima del piso,
     /// peso máximo observado). Telemetría de adopción para el forense.
     /// F1-124: Retorno O(1) de tupla cacheada sin recorrer 480 pares en cada tick.
@@ -618,5 +639,115 @@ mod tests {
                 assert_eq!(fila[k], 0.0, "escala ultra-lenta {k} queda a 0");
             }
         }
+    }
+
+    /// DEPTH2/P1 — la ruta nueva reproduce BIT A BIT la ruta vieja:
+    /// copia literal de `pesos()` por valor + `aplicar_gate_observabilidad_banda`
+    /// y `VotoEspectral::consenso_por_escala` frente a
+    /// `VotoEspectral::consenso_por_escala_gateado` (matriz arbitraria) y a
+    /// `SkillMotores::consenso_gateado` (matriz cacheada real). 32 escalas
+    /// por `to_bits` (NaN y -0.0 incluidos) y ambos contadores, sobre
+    /// al menos 2000 casos de un LCG fijo que cubren NaN, -0.0, +-inf en votos y
+    /// pesos, pesos 0.0 y negativos, banda vacía, banda completa y
+    /// resolucion/tau exactamente en los bordes de la malla.
+    #[test]
+    fn depth2_consenso_bit_a_bit_contra_antiguo() {
+        fn lcg_next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *state >> 11
+        }
+
+        fn f64_lcg(state: &mut u64) -> f64 {
+            let x = lcg_next(state);
+            match x % 8 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f64::NAN,
+                3 => f64::INFINITY,
+                4 => f64::NEG_INFINITY,
+                5 => ((x >> 8) as f64 / 9007199254740992.0) * 2.0 - 1.0,
+                6 => ((x >> 8) as f64 / 9007199254740992.0) * 2.0e6 - 1.0e6,
+                _ => (x >> 8) as f64 / 9007199254740992.0,
+            }
+        }
+
+        fn borde_o_caso(state: &mut u64) -> f64 {
+            match lcg_next(state) % 6 {
+                0 => f64::NAN,
+                1 => 0.0,
+                2 => -1.0,
+                3 => f64::INFINITY,
+                // Exactamente una tau de la malla: el gate usa < y >
+                // estrictos, así que el borde NO excluye.
+                4 => {
+                    quantum_arena::temporal_spectrum::SPECTRUM_SCALES_MS
+                        [(lcg_next(state) % 32) as usize]
+                }
+                _ => f64_lcg(state) * 200_000.0,
+            }
+        }
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut desajustes = 0usize;
+        let mut desacuerdos_sm = 0usize;
+        let sm = SkillMotores::new();
+
+        for _ in 0..2_000u64 {
+            let res = borde_o_caso(&mut state);
+            let tau = borde_o_caso(&mut state);
+
+            let mut votos = [VotoEspectral::default(); MOTORES];
+            let mut pesos = [[0.0f64; ESCALAS_VOTO]; MOTORES];
+            for (m, fila_p) in pesos.iter_mut().enumerate() {
+                for slot in fila_p.iter_mut() {
+                    *slot = f64_lcg(&mut state);
+                }
+                let mut arr = [0.0f64; ESCALAS_VOTO];
+                for slot in arr.iter_mut() {
+                    *slot = f64_lcg(&mut state);
+                }
+                votos[m] = VotoEspectral::desde_crudo_test(arr);
+            }
+
+            // Ruta VIEJA literal: copia de la matriz + gate mutante +
+            // consenso por escala.
+            let mut w_viejo = pesos;
+            let (ei_v, es_v) = aplicar_gate_observabilidad_banda(&mut w_viejo, res, tau);
+            let viejo = VotoEspectral::consenso_por_escala(&votos, &w_viejo);
+            let (nuevo, ei_n, es_n) =
+                VotoEspectral::consenso_por_escala_gateado(&votos, &pesos, res, tau);
+
+            if ei_v != ei_n || es_v != es_n {
+                desajustes += 1;
+            }
+            for k in 0..ESCALAS_VOTO {
+                if viejo.en_escala(k).to_bits() != nuevo.en_escala(k).to_bits() {
+                    desajustes += 1;
+                }
+            }
+
+            // Ruta vieja con la matriz cacheada real de SkillMotores.
+            let mut w_sm = sm.pesos();
+            let (ei_s, es_s) = aplicar_gate_observabilidad_banda(&mut w_sm, res, tau);
+            let viejo_sm = VotoEspectral::consenso_por_escala(&votos, &w_sm);
+            let (nuevo_sm, ri_s, rs_s) = sm.consenso_gateado(&votos, res, tau);
+
+            if ei_s != ri_s || es_s != rs_s {
+                desacuerdos_sm += 1;
+            }
+            for k in 0..ESCALAS_VOTO {
+                if viejo_sm.en_escala(k).to_bits() != nuevo_sm.en_escala(k).to_bits() {
+                    desacuerdos_sm += 1;
+                }
+            }
+        }
+
+        assert_eq!(desajustes, 0, "matriz arbitraria diverge de la ruta vieja");
+        assert_eq!(
+            desacuerdos_sm, 0,
+            "consenso_gateado diverge de pesos()+gate+consenso_por_escala"
+        );
     }
 }

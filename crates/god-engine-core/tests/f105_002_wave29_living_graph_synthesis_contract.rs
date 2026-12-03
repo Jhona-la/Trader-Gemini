@@ -7,12 +7,25 @@
 
 use feature_engine::HeteroticE8CalabiYauConfig;
 use god_engine_core::omniscient_living_graph::OmniscientLivingGraphOrchestrator;
-use risk_engine::KerrNewmanConfig;
+use risk_engine::{KerrNewmanConfig, WheelerFeynmanAbsorberConfig, WheelerFeynmanAbsorberEngine};
 use signal_engine::quantum_slot_orchestrator::{
     QuantumSlotOrchestrator, QuantumSlotOrchestratorParams,
 };
 use signal_engine::FractonTopologicalConfig;
 use strategy_core::{AssetColorState, SignalType};
+
+/// Integracion origin/main (W31): el salto de precio de estos fixtures tambien dispara el veto
+/// Dirac de Wheeler-Feynman (ola 31), que encabeza la cadena de etiquetas. Se apaga ese motor
+/// para que cada caso mida solo el veto de la ola 29; la decision de vetar no cambia.
+fn aislar_de_la_ola_31(orchestrator: &mut OmniscientLivingGraphOrchestrator) {
+    orchestrator.wheeler_feynman_engines[0] =
+        WheelerFeynmanAbsorberEngine::new(WheelerFeynmanAbsorberConfig {
+            radiation_damping_coupling: 0.0,
+            max_absorber_deficit: 1.0,
+            max_runaway_jerk_threshold: f64::MAX,
+            ..Default::default()
+        });
+}
 
 #[test]
 fn test_c1_wave29_triad_holistic_orchestration() {
@@ -90,6 +103,7 @@ fn test_c1_wave29_triad_holistic_orchestration() {
 #[test]
 fn test_c2_wave29_heterotic_e8_anomaly_cancellation_veto_propagation() {
     let mut orchestrator = OmniscientLivingGraphOrchestrator::new(1);
+    aislar_de_la_ola_31(&mut orchestrator);
     let mut slot_orchestrator =
         QuantumSlotOrchestrator::new(QuantumSlotOrchestratorParams::default());
 
@@ -97,6 +111,17 @@ fn test_c2_wave29_heterotic_e8_anomaly_cancellation_veto_propagation() {
     orchestrator.heterotic_e8_engines[0] =
         feature_engine::HeteroticE8CalabiYauEngine::new(HeteroticE8CalabiYauConfig {
             anomaly_threshold: 0.000001,
+            ..Default::default()
+        });
+
+    // Aísla el absorbedor de Wheeler-Feynman (W31 §111): el salto final del precio (~1 %) tras
+    // el calentamiento da un jerk ≈ 9 con F_rad·v ≈ 59 (> 5), dispara su veto de fuga de Dirac y
+    // su etiqueta, que va antes en la cadena, taparía la que verifica este contrato.
+    orchestrator.wheeler_feynman_engines[0] =
+        risk_engine::WheelerFeynmanAbsorberEngine::new(risk_engine::WheelerFeynmanAbsorberConfig {
+            radiation_damping_coupling: 0.0,
+            max_absorber_deficit: f64::INFINITY,
+            max_runaway_jerk_threshold: f64::INFINITY,
             ..Default::default()
         });
 
@@ -181,6 +206,7 @@ fn test_c2_wave29_heterotic_e8_anomaly_cancellation_veto_propagation() {
 #[test]
 fn test_c3_wave29_fracton_topological_collapse_veto_propagation() {
     let mut orchestrator = OmniscientLivingGraphOrchestrator::new(1);
+    aislar_de_la_ola_31(&mut orchestrator);
     let mut slot_orchestrator =
         QuantumSlotOrchestrator::new(QuantumSlotOrchestratorParams::default());
 
@@ -188,6 +214,17 @@ fn test_c3_wave29_fracton_topological_collapse_veto_propagation() {
     orchestrator.fracton_topological_engines[0] =
         signal_engine::FractonTopologicalOrderEngine::new(FractonTopologicalConfig {
             topological_entropy_threshold: 5.0,
+            ..Default::default()
+        });
+
+    // Aísla el absorbedor de Wheeler-Feynman (W31 §111): el salto final del precio (~1 %) tras
+    // el calentamiento da un jerk ≈ 9 con F_rad·v ≈ 59 (> 5), dispara su veto de fuga de Dirac y
+    // su etiqueta, que va antes en la cadena, taparía la que verifica este contrato.
+    orchestrator.wheeler_feynman_engines[0] =
+        risk_engine::WheelerFeynmanAbsorberEngine::new(risk_engine::WheelerFeynmanAbsorberConfig {
+            radiation_damping_coupling: 0.0,
+            max_absorber_deficit: f64::INFINITY,
+            max_runaway_jerk_threshold: f64::INFINITY,
             ..Default::default()
         });
 
@@ -269,6 +306,7 @@ fn test_c3_wave29_fracton_topological_collapse_veto_propagation() {
 #[test]
 fn test_c4_wave29_kerr_newman_naked_singularity_veto_propagation() {
     let mut orchestrator = OmniscientLivingGraphOrchestrator::new(1);
+    aislar_de_la_ola_31(&mut orchestrator);
     let mut slot_orchestrator =
         QuantumSlotOrchestrator::new(QuantumSlotOrchestratorParams::default());
 
@@ -276,6 +314,17 @@ fn test_c4_wave29_kerr_newman_naked_singularity_veto_propagation() {
     orchestrator.kerr_newman_engines[0] =
         risk_engine::KerrNewmanBlackHoleEngine::new(KerrNewmanConfig {
             cosmic_censorship_margin: 1000.0,
+            ..Default::default()
+        });
+
+    // Aísla el absorbedor de Wheeler-Feynman (W31 §111): el salto final del precio (~1 %) tras
+    // el calentamiento da un jerk ≈ 9 con F_rad·v ≈ 59 (> 5), dispara su veto de fuga de Dirac y
+    // su etiqueta, que va antes en la cadena, taparía la que verifica este contrato.
+    orchestrator.wheeler_feynman_engines[0] =
+        risk_engine::WheelerFeynmanAbsorberEngine::new(risk_engine::WheelerFeynmanAbsorberConfig {
+            radiation_damping_coupling: 0.0,
+            max_absorber_deficit: f64::INFINITY,
+            max_runaway_jerk_threshold: f64::INFINITY,
             ..Default::default()
         });
 

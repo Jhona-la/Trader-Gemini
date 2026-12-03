@@ -549,8 +549,13 @@ impl QuantumStrategy for FlowExcitationConfluenceEngine {
         let is_iceberg_active =
             r.get_scoped_val_or(sym_opt, cid_opt, "is_iceberg_active", 0.0) > 0.5;
 
+        // TENSORG1 (P4): no existe escritor scoped ni por moneda de
+        // "hidden_liquidity_weight" en crates/, asi que la lectura global cruda
+        // equivale a get_scoped_val_or: los ambitos scoped/coin siempre fallan
+        // y el global decide. Some(NaN) e Some(inf) caen en la misma guarda
+        // is_finite/rango de abajo.
         let hidden_liq_weight = {
-            let v = r.get_scoped_val_or(sym_opt, cid_opt, "hidden_liquidity_weight", 0.30);
+            let v = r.get_value_raw("hidden_liquidity_weight").unwrap_or(0.30);
             if v.is_finite() && (0.0..=1.0).contains(&v) {
                 v
             } else {
@@ -816,6 +821,79 @@ impl QuantumStrategy for FlowExcitationConfluenceEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TENSORG1 (P4): la lectura de `hidden_liquidity_weight` cambio de
+    /// `get_scoped_val_or` (scoped -> coin -> global, filtro is_finite) a
+    /// `get_value_raw` global. La equivalencia se sostiene porque no hay
+    /// escritor scoped ni por moneda de esa clave en crates/: los ambitos
+    /// scoped/coin siempre fallan. Esta prueba reproduce el bloque viejo y
+    /// el nuevo sobre el mismo estado del registro y los compara por to_bits
+    /// (NaN y -0.0 incluidos).
+    #[test]
+    fn tensorg1_hidden_liquidity_weight_bit_a_bit() {
+        let mut r_viejo = OmniscientRegistry::new();
+        let mut r_nuevo = OmniscientRegistry::new();
+        let mut state: u64 = 0xdeadbeefcafebabe;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        let peso_nuevo = |r: &OmniscientRegistry| {
+            let val = r.get_value_raw("hidden_liquidity_weight").unwrap_or(0.30);
+            if val.is_finite() && (0.0..=1.0).contains(&val) {
+                val
+            } else {
+                0.30
+            }
+        };
+        let peso_viejo = |r: &OmniscientRegistry, sym_opt: Option<&str>, cid_opt: Option<usize>| {
+            let v = r.get_scoped_val_or(sym_opt, cid_opt, "hidden_liquidity_weight", 0.30);
+            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                v
+            } else {
+                0.30
+            }
+        };
+        let mut pesos_normales = 0usize;
+        let mut casos_ausentes = 0usize;
+        for i in 0..600u64 {
+            let unit = (next() as f64) / ((1u64 << 53) as f64);
+            let v = match i % 8 {
+                0 => f64::NAN,
+                1 => -0.0,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 2.5,
+                _ => unit * 1.4 - 0.1,
+            };
+            if i % 11 == 0 {
+                r_viejo = OmniscientRegistry::new();
+                r_nuevo = OmniscientRegistry::new();
+                casos_ausentes += 1;
+            } else {
+                r_viejo.set("hidden_liquidity_weight", v);
+                r_nuevo.set("hidden_liquidity_weight", v);
+            }
+            let sym = if i % 2 == 0 { Some("AAA") } else { None };
+            let cid = if i % 3 == 0 {
+                Some((i % 7) as usize)
+            } else {
+                None
+            };
+            let nuevo = peso_nuevo(&r_nuevo);
+            let viejo = peso_viejo(&r_viejo, sym, cid);
+            if nuevo.is_normal() && nuevo.to_bits() != 0.30_f64.to_bits() {
+                pesos_normales += 1;
+            }
+            assert_eq!(nuevo.to_bits(), viejo.to_bits(), "iter {i}");
+        }
+        assert!(
+            pesos_normales > 0 && casos_ausentes > 0,
+            "debe ejercitar pesos normales distintos de 0.30 y casos ausentes"
+        );
+    }
 
     #[test]
     fn evalua_confluencia_desde_el_registro() {

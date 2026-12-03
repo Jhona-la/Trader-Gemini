@@ -179,14 +179,72 @@ pub fn aplicar_tick_de_spot(
     );
 }
 
+/// CORR-A1 (N1 CODEX2, hallazgo A1): la decisión del feed Spot para el venue del perfil sellado.
+///
+/// En un perfil Testnet el Spot NO arranca. Motivo (quién consume el dato): el spot solo alimenta
+/// la base futuro-spot de StatArb, el sesgo del spread y el z VECM del núcleo
+/// (`god-engine-core/src/lib.rs`, CL-79 y F1-050), que tratan el spot ausente como «sin dato»
+/// (abstención, igual que el backtest, que no tiene spot). El Spot de producción está prohibido en
+/// Testnet (ningún transporte del perfil sale a un host de producción), y el Spot de Testnet es un
+/// libro sandbox sin relación de precio con el libro USDⓈ-M de Testnet: emparejarlos fabricaría
+/// una base F−S falsa. Por eso no hay host canónico Spot para Testnet: se desactiva.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionSpot {
+    /// Arranca REST y WS contra estas bases (sin barra final).
+    Activo { rest: String, ws: String },
+    /// No arranca ninguna de las dos tareas.
+    Desactivado { motivo: &'static str },
+}
+
+/// Motivo de la desactivación en Testnet (recibo y pruebas).
+pub const SPOT_DESACTIVADO_TESTNET: &str =
+    "SPOT_DESACTIVADO perfil Testnet: sin host Spot canonico (spot de produccion prohibido; el spot sandbox no es par del USD-M Testnet)";
+
+/// La decisión del feed Spot para el venue sellado del proceso.
+pub fn decision_spot(usa_testnet: bool) -> DecisionSpot {
+    if usa_testnet {
+        DecisionSpot::Desactivado {
+            motivo: SPOT_DESACTIVADO_TESTNET,
+        }
+    } else {
+        DecisionSpot::Activo {
+            rest: BINANCE_SPOT_REST_BASE.to_string(),
+            ws: BINANCE_SPOT_WS_BASE.to_string(),
+        }
+    }
+}
+
+/// Lo que hizo `start_spot_feed_sync`: los destinos efectivos de las dos tareas, o por qué no
+/// arrancó ninguna.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArranqueSpot {
+    /// Tareas lanzadas: la URL REST de la consulta agrupada y la URL WS.
+    Iniciado { rest: String, ws: String },
+    /// Decisión del perfil: ninguna tarea.
+    Desactivado { motivo: &'static str },
+    /// Sin símbolos: ninguna tarea.
+    SinSimbolos,
+}
+
 /// Inicia la sincronización en vivo del feed spot de Binance usando un bucle híbrido
 /// (WebSocket de baja latencia + Sondeo REST de alta fiabilidad).
+///
+/// CORR-A1: los destinos salen de `decision` (la del perfil sellado, [`decision_spot`]); con
+/// `Desactivado` no se lanza ninguna tarea. Devuelve los destinos efectivos.
 pub fn start_spot_feed_sync(
     rt_handle: &tokio::runtime::Handle,
     arena: Arc<GlobalArena>,
     omni_state: Arc<crate::omni_multiplexer::OmniState>,
     symbols: Vec<String>,
-) {
+    decision: DecisionSpot,
+) -> ArranqueSpot {
+    let (base_rest, base_ws) = match decision {
+        DecisionSpot::Activo { rest, ws } => (rest, ws),
+        DecisionSpot::Desactivado { motivo } => {
+            println!("📡 [SPOT-FEED] {motivo}: StatArb/VECM sin spot (abstencion)");
+            return ArranqueSpot::Desactivado { motivo };
+        }
+    };
     let mut symbol_to_coin_id: HashMap<String, DestinoSpot> = HashMap::new();
     let mut valid_spot_symbols = Vec::new();
 
@@ -200,11 +258,13 @@ pub fn start_spot_feed_sync(
     }
 
     if valid_spot_symbols.is_empty() {
-        return;
+        return ArranqueSpot::SinSimbolos;
     }
 
     let symbol_map = Arc::new(symbol_to_coin_id);
     let spot_symbols = Arc::new(valid_spot_symbols);
+    let query_url = url_rest_agrupada(&base_rest, &spot_symbols);
+    let ws_url = url_ws_combinada(&base_ws, &spot_symbols);
 
     // 1. Tarea REST de fondo: Sondeo garantizado cada 1000 ms
     {
@@ -212,9 +272,11 @@ pub fn start_spot_feed_sync(
         let omni_cloned = Arc::clone(&omni_state);
         let sym_map = Arc::clone(&symbol_map);
         let sym_list = Arc::clone(&spot_symbols);
+        let base = base_rest.clone();
+        let url = query_url.clone();
 
         rt_handle.spawn(async move {
-            run_spot_rest_poller(arena_cloned, omni_cloned, sym_map, sym_list).await;
+            run_spot_rest_poller(arena_cloned, omni_cloned, sym_map, sym_list, base, url).await;
         });
     }
 
@@ -223,10 +285,10 @@ pub fn start_spot_feed_sync(
         let arena_cloned = Arc::clone(&arena);
         let omni_cloned = Arc::clone(&omni_state);
         let sym_map = Arc::clone(&symbol_map);
-        let sym_list = Arc::clone(&spot_symbols);
+        let url = ws_url.clone();
 
         rt_handle.spawn(async move {
-            run_spot_ws_streamer(arena_cloned, omni_cloned, sym_map, sym_list).await;
+            run_spot_ws_streamer(arena_cloned, omni_cloned, sym_map, url).await;
         });
     }
 
@@ -234,6 +296,40 @@ pub fn start_spot_feed_sync(
         "📡 [SPOT-FEED] Sincronización Spot-Futuro activada para {} símbolos (WS + REST fallback)",
         spot_symbols.len()
     );
+    ArranqueSpot::Iniciado {
+        rest: query_url,
+        ws: ws_url,
+    }
+}
+
+/// URL de la consulta REST agrupada de `symbols` sobre `base`.
+pub fn url_rest_agrupada(base: &str, symbols: &[String]) -> String {
+    let syms_json = serde_json::to_string(symbols).unwrap_or_default();
+    format!(
+        "{}/api/v3/ticker/bookTicker?symbols={}",
+        base,
+        urlencoding_simple(&syms_json)
+    )
+}
+
+/// URL del WS combinado `@bookTicker` de `symbols` sobre `base`.
+pub fn url_ws_combinada(base: &str, symbols: &[String]) -> String {
+    let streams: Vec<String> = symbols
+        .iter()
+        .map(|s| format!("{}@bookTicker", s.to_ascii_lowercase()))
+        .collect();
+    format!("{}/stream?streams={}", base, streams.join("/"))
+}
+
+/// CORR-A2 (N1 CODEX2, hallazgo A2): el cliente del poller Spot. No sigue 3xx; un fallo del
+/// builder es un error (antes caia a `Client::new()`, que si las sigue).
+pub fn cliente_spot_rest() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 async fn run_spot_rest_poller(
@@ -241,20 +337,20 @@ async fn run_spot_rest_poller(
     omni_state: Arc<crate::omni_multiplexer::OmniState>,
     symbol_map: Arc<HashMap<String, DestinoSpot>>,
     symbols: Arc<Vec<String>>,
+    base_rest: String,
+    query_url: String,
 ) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1500))
-        .tcp_keepalive(Some(Duration::from_secs(60)))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    // Construir la URL con parámetros si son pocos símbolos para reducir carga
-    let syms_json = serde_json::to_string(&*symbols).unwrap_or_default();
-    let query_url = format!(
-        "{}/api/v3/ticker/bookTicker?symbols={}",
-        BINANCE_SPOT_REST_BASE,
-        urlencoding_simple(&syms_json)
-    );
+    // CORR-A2: sin respaldo y sin seguir 3xx; sin cliente no hay poller (spot ausente: el nucleo
+    // se abstiene).
+    let client = match cliente_spot_rest() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "⚠️ [SPOT-FEED] cliente REST no construible ({e}): sin poller REST (sin respaldo)"
+            );
+            return;
+        }
+    };
 
     let mut tick_timer = interval(Duration::from_millis(SPOT_REST_POLL_INTERVAL_MS));
     tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -284,10 +380,8 @@ async fn run_spot_rest_poller(
             Ok(_) | Err(_) => {
                 // Si la consulta agrupada falla (ej. algún símbolo no es par spot), intentar individualmente
                 for sym in symbols.iter() {
-                    let single_url = format!(
-                        "{}/api/v3/ticker/bookTicker?symbol={}",
-                        BINANCE_SPOT_REST_BASE, sym
-                    );
+                    let single_url =
+                        format!("{}/api/v3/ticker/bookTicker?symbol={}", base_rest, sym);
                     if let Ok(resp) = client.get(&single_url).send().await {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
@@ -318,15 +412,8 @@ async fn run_spot_ws_streamer(
     arena: Arc<GlobalArena>,
     omni_state: Arc<crate::omni_multiplexer::OmniState>,
     symbol_map: Arc<HashMap<String, DestinoSpot>>,
-    symbols: Arc<Vec<String>>,
+    ws_url: String,
 ) {
-    let mut streams_vec = Vec::new();
-    for s in symbols.iter() {
-        streams_vec.push(format!("{}@bookTicker", s.to_ascii_lowercase()));
-    }
-    let streams_param = streams_vec.join("/");
-    let ws_url = format!("{}/stream?streams={}", BINANCE_SPOT_WS_BASE, streams_param);
-
     // I-11 (N56): espera creciente entre reconexiones; vuelve a cero con el
     // primer mensaje recibido. Antes, tras el corte de una conexión hecha, se
     // reconectaba sin esperar nada (un servidor que acepta y corta abría

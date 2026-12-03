@@ -1,12 +1,14 @@
-//! CERTIFICACIÓN RB-V1a (local, `#[ignore]`): los vetos posteriores al riesgo,
-//! juzgados en sombra sobre una cinta real con el núcleo de producción.
+//! CERTIFICACIÓN RB-V1a/RB-V1b (local, `#[ignore]`): los vetos posteriores al
+//! riesgo y los rechazos del riesgo posteriores a la geometría, juzgados en
+//! sombra sobre una cinta real con el núcleo de producción.
 //!
 //! QUÉ: reproduce la cinta con `run_booktick_replay_with_observer` (el mismo
 //! camino de entrada que el vivo) y lee, antes de cada evento, el libro
-//! `sombra_vetos` del núcleo. Al final escribe, por fuente (consejo, ML-GATE sin
-//! modelo, ML-GATE sin ventaja), las intenciones resueltas, el R neto de
-//! fricción, el radio de Hoeffding y el veredicto; y el resultado financiero
-//! del replay con ROI, PnL y WR antes y después de comisiones y el periodo.
+//! `sombra_vetos` del núcleo. Al final escribe, por fuente (las ocho puertas
+//! juzgables del riesgo, el consejo y el ML-GATE sin modelo o sin ventaja), las
+//! intenciones resueltas, el R neto de fricción, la evidencia de Ville contra
+//! «no paga» y «no pierde» y el veredicto; y el resultado financiero del
+//! replay con ROI, PnL y WR antes y después de comisiones y el periodo.
 //! POR QUÉ: el mandato prohíbe dar por terminado lo que sólo compila. Esta es
 //! la prueba de conducta del libro sobre microestructura real: registra, avanza
 //! y resuelve intenciones de verdad.
@@ -19,7 +21,8 @@
 mod cinta_real;
 
 use backtest_engine::booktick_replay::run_booktick_replay_with_observer;
-use god_engine_core::sombra_vetos::{DELTA_COLA, FUENTES};
+use god_engine_core::embudo_vivo::{linea, Instantanea};
+use god_engine_core::sombra_vetos::{ALFA_COLA, FUENTES};
 
 #[test]
 #[ignore = "certificación local: necesita RB_V1A_CINTA con una cinta real de data/ (no versionada)"]
@@ -33,8 +36,11 @@ fn rb_v1a_sombra_de_los_vetos_sobre_cinta_real() {
     let mut veredictos = [None; FUENTES.len()];
     let mut libro = (0usize, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut embudo = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // RB-E2: el embudo vivo acumulado, igual que lo resume el host.
+    let mut embudo_vivo = Instantanea::default();
     let t0 = std::time::Instant::now();
     let s = run_booktick_replay_with_observer(&ticks, &genoma, None, &cfg, |_, core| {
+        embudo_vivo = Instantanea::de(core, 0);
         embudo = (
             core.diag_sin_conviccion,
             core.diag_council_vetoes,
@@ -101,15 +107,25 @@ fn rb_v1a_sombra_de_los_vetos_sobre_cinta_real() {
             e.n,
             "{nombre}: toda resolución tiene un motivo"
         );
+        let (paga, pierde) = e.log_evidencia();
         println!(
-            "  sombra {nombre}: {} resueltas (TP {} · SL {} · τ {}) · R neto medio {} ± {} (Hoeffding, δ {DELTA_COLA:.4}/cola) → {veredicto:?}",
+            "  sombra {nombre}: {} resueltas (TP {} · SL {} · τ {}) · R neto medio {} · evidencia de Ville: paga e^{paga:.2}, pierde e^{pierde:.2} (umbral e^{:.2}, α {ALFA_COLA:.5}/cola) → {veredicto:?}",
             e.n,
             e.tp,
             e.sl,
             e.vencidas,
             e.media_r().map_or("—".to_string(), |m| format!("{m:+.3}")),
-            e.radio_hoeffding(DELTA_COLA).map_or("—".to_string(), |r| format!("{r:.3}")),
+            (1.0 / ALFA_COLA).ln(),
         );
+        if let (Some(promesa), Some(brecha)) = (e.promesa_media_r(), e.brecha_media_r()) {
+            println!(
+                "    promesa del riesgo {promesa:+.3} R frente a {:+.3} R realizado en {} (brecha {brecha:+.3} R; evidencia de promesa de más e^{:.2}) → {:?}",
+                promesa + brecha,
+                e.n_promesa,
+                e.log_evidencia_promesa().1,
+                e.veredicto_promesa(ALFA_COLA)
+            );
+        }
         if e.n > 0 {
             assert!(
                 e.media_r().is_some_and(f64::is_finite),
@@ -126,5 +142,20 @@ fn rb_v1a_sombra_de_los_vetos_sobre_cinta_real() {
         "  embudo del núcleo: sin convicción {sin_conviccion} · vetos del consejo {consejo} · vetos del ML-GATE {ml} · sin margen {margen} · aperturas {aperturas}"
     );
     println!("  rechazos del riesgo: {}", risk_engine::reject_report());
+    println!(
+        "  {}",
+        linea(&embudo_vivo, &embudo_vivo, hasta.saturating_sub(desde))
+    );
+    // RB-E2: conservación del embudo con el libro plano. Cada intención que
+    // supera los escudos tiene dirección y busca ranura: o no la encuentra o
+    // el riesgo la evalúa. Ninguna desaparece sin contarse.
+    let plano = embudo_vivo.nucleo.libro_plano;
+    let superan =
+        embudo_vivo.intenciones.iter().sum::<u64>() - embudo_vivo.escudos.iter().sum::<u64>();
+    assert_eq!(
+        superan,
+        plano.sin_ranura.iter().sum::<u64>() + plano.riesgo_aceptadas + plano.rechazos(),
+        "el embudo con el libro plano se conserva: {embudo_vivo:?}"
+    );
     assert!(s.executed_ticks > 0, "el replay no ejecutó ningún tick");
 }

@@ -346,12 +346,23 @@ impl QuantumStrategy for StatArbEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
-        let sym_opt = if symbol.is_empty() { None } else { Some(symbol) };
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
+
+    // TENSOR2 (Propuesta 1): una sola pasada reutiliza `statarb_ou_zscore` y
+    // `statarb_half_life_ms` entre voto y operabilidad (mismo tick, sin
+    // escrituras al registro entre medias).
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
         let is_scoped = !symbol.is_empty() || coin_id > 0;
         let cid_opt = if is_scoped { Some(coin_id) } else { None };
         let r = match self.registry.as_ref() {
             Some(reg) => reg,
-            None => return 0.0,
+            None => return (0.0, false),
         };
 
         // CL-97 (F3.7-02, v2): el voto sale SÓLO de la prueba de reversión
@@ -365,49 +376,50 @@ impl QuantumStrategy for StatArbEngine {
         // ESTRICTA (clave de la moneda o del símbolo, nunca la global).
         let leer = |k: &str| {
             if is_scoped {
-                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
             } else {
-                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
             }
         };
-        let own_z = leer("statarb_ou_zscore").map(|p| p.get_value());
-
+        let own_z = leer("statarb_ou_zscore");
         let z = match own_z {
-            Some(z) if z.is_finite() => {
-                // Guarda espectral: t½ publicada (CL-97 y C-F5b: la cota τ_k
-                // de la prueba, ∞ sin demostración) contra τ* dominante de la
-                // moneda. Si la reversión no está demostrada por debajo del
-                // doble del ciclo dominante, la base puede ser deriva: veto.
-                let t_half_ms = leer("statarb_half_life_ms")
-                    .map(|p| p.get_value())
-                    .unwrap_or(f64::INFINITY);
-                let tau_dom_ms = leer("dominant_tau_ms")
-                    .map(|p| p.get_value())
-                    .unwrap_or(DEFAULT_DOMINANT_TAU_MS);
-                // Fail-closed: NaN en cualquiera de las dos cotas ⇒ veto.
-                if !(t_half_ms <= 2.0 * tau_dom_ms) {
-                    return 0.0;
-                }
-                z
-            }
-            // Clave presente pero venenosa (NaN/Inf), o ausente: abstención.
-            _ => return 0.0,
+            Some(z) if z.is_finite() => z,
+            // Clave presente pero venenosa (NaN/Inf), o ausente: abstención inoperable.
+            _ => return (0.0, false),
         };
+        if z.abs() <= 1e-12 {
+            return (0.0, false);
+        }
 
-        if !z.is_finite() {
-            return 0.0;
+        let t_half_opt = leer("statarb_half_life_ms");
+        let t_half_operable = t_half_opt.filter(|v| v.is_finite() && *v > 0.0).is_some();
+
+        let thresh = self.z_score_threshold.max(0.5);
+        if z.abs() <= thresh {
+            return (0.0, t_half_operable);
+        }
+
+        let t_half_ms = match t_half_opt {
+            Some(v) if v.is_nan() => return (0.0, false),
+            Some(v) => v,
+            None => f64::INFINITY,
+        };
+        let tau_dom_ms = leer("dominant_tau_ms").unwrap_or(DEFAULT_DOMINANT_TAU_MS);
+        // Fail-closed: NaN en cualquiera de las dos cotas ⇒ veto.
+        let bound = 2.0 * tau_dom_ms;
+        if t_half_ms.is_nan() || bound.is_nan() || t_half_ms > bound {
+            return (0.0, t_half_operable);
         }
 
         // Activación suave y continua:
         // z > thresh => Short (voto negativo hacia reversión), z < -thresh => Long (voto positivo)
-        let thresh = self.z_score_threshold.max(0.5);
-        if z.abs() > thresh {
-            let excess = z.abs() - thresh;
-            let norm_signal = -z.signum() * (excess / thresh).tanh();
-            norm_signal.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        }
+        let excess = z.abs() - thresh;
+        let norm_signal = -z.signum() * (excess / thresh).tanh();
+        let voto = norm_signal.clamp(-1.0, 1.0);
+        (
+            voto,
+            voto.is_finite() && (voto.abs() > 1e-9 || t_half_operable),
+        )
     }
 
     fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
@@ -420,9 +432,9 @@ impl QuantumStrategy for StatArbEngine {
         };
         let leer = |k: &str| {
             if is_scoped {
-                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, true)
             } else {
-                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+                r.get_scoped_parameter_value(sym_opt, cid_opt, k, false)
             }
         };
         // LG8-145-02: Cuando el spot caduca (> TTL) o no existe par spot-futuro, el núcleo
@@ -430,11 +442,9 @@ impl QuantumStrategy for StatArbEngine {
         // garantiza que el spot caducado sea inoperable (no diluya), mientras que un spot
         // fresco con `0 < |z| <= thresh` (abstención informada) sí sea operable.
         leer("statarb_ou_zscore")
-            .map(|p| p.get_value())
             .filter(|v| v.is_finite() && v.abs() > 1e-12)
             .is_some()
             && leer("statarb_half_life_ms")
-                .map(|p| p.get_value())
                 .filter(|v| v.is_finite() && *v > 0.0 && !v.is_infinite())
                 .is_some()
     }
@@ -775,5 +785,458 @@ mod tests {
         reg.set("statarb_ou_zscore", 0.0);
         reg.set("vecm_zscore", 2.5);
         assert_eq!(engine.evaluate(), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tensor2_tests {
+    use super::*;
+
+    // TENSOR2: version anterior (BASE) de evaluate_for_coin,
+    // copiada verbatim salvo `self` -> `engine`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn evaluate_for_coin_antiguo(engine: &StatArbEngine, coin_id: usize, symbol: &str) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let is_scoped = !symbol.is_empty() || coin_id > 0;
+        let cid_opt = if is_scoped { Some(coin_id) } else { None };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return 0.0,
+        };
+
+        let leer = |k: &str| {
+            if is_scoped {
+                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+            } else {
+                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+            }
+        };
+        let own_z = leer("statarb_ou_zscore").map(|p| p.get_value());
+
+        let z = match own_z {
+            Some(z) if z.is_finite() => {
+                let t_half_ms = leer("statarb_half_life_ms")
+                    .map(|p| p.get_value())
+                    .unwrap_or(f64::INFINITY);
+                let tau_dom_ms = leer("dominant_tau_ms")
+                    .map(|p| p.get_value())
+                    .unwrap_or(DEFAULT_DOMINANT_TAU_MS);
+                if !(t_half_ms <= 2.0 * tau_dom_ms) {
+                    return 0.0;
+                }
+                z
+            }
+            _ => return 0.0,
+        };
+
+        if !z.is_finite() {
+            return 0.0;
+        }
+
+        let thresh = engine.z_score_threshold.max(0.5);
+        if z.abs() > thresh {
+            let excess = z.abs() - thresh;
+            let norm_signal = -z.signum() * (excess / thresh).tanh();
+            norm_signal.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            -0.0,
+            1e-13,
+            -1e-13,
+            1e-12,
+            -1e-12,
+            2e-12,
+            -2e-12,
+            1e-9,
+            -1e-9,
+            0.49,
+            0.5,
+            0.5 + 1e-15,
+            -(0.5 + 1e-15),
+            0.51,
+            -0.51,
+            1.49,
+            1.5,
+            1.5 + 1e-15,
+            -(1.5 + 1e-15),
+            1.51,
+            -1.51,
+            2.5,
+            -2.5,
+            -5.0,
+            10.0,
+            60_000.0,
+            1_200_000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    fn escribir_en_ambito(
+        reg: &OmniscientRegistry,
+        sym: &str,
+        cid: usize,
+        clave: &str,
+        val: f64,
+        modo: u64,
+    ) {
+        if sym.is_empty() {
+            match modo % 3 {
+                0 => reg.set_for_coin(cid, clave, val),
+                1 => reg.set(clave, val),
+                _ => {}
+            }
+        } else {
+            match modo % 4 {
+                0 => reg.set_scoped(sym, clave, val),
+                1 => reg.set_for_coin(cid, clave, val),
+                2 => reg.set(clave, val),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn t2_stat_arb_voto_y_operable_bit_a_bit_2442_casos() {
+        let mut state: u64 = 0xC6A4_A793_5BD1_E995;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let vals = pool();
+        let thresh_pool = [0.2, 0.5, 1.5, 2.5];
+        let sym = "TENSOR2STATUSDT";
+        let cid = 7usize;
+
+        for caso in 0..2200usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "statarb_ou_zscore",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "statarb_half_life_ms",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                sym,
+                cid,
+                "dominant_tau_ms",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let th = thresh_pool[(next() as usize) % thresh_pool.len()];
+            let mut engine = StatArbEngine::new(30, th);
+            assert!(engine.init(reg).is_ok());
+
+            let (voto, operable) = engine.evaluate_operable_for_coin(cid, sym);
+            let voto_viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            let operable_esperado = voto_viejo.is_finite()
+                && (voto_viejo.abs() > 1e-9 || engine.is_operable_for_coin(cid, sym));
+            assert_eq!(
+                voto.to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: voto={voto} viejo={voto_viejo}"
+            );
+            assert_eq!(
+                engine.evaluate_for_coin(cid, sym).to_bits(),
+                voto_viejo.to_bits(),
+                "caso {caso}: evaluate_for_coin"
+            );
+            assert_eq!(
+                operable, operable_esperado,
+                "caso {caso}: operable={operable} esperado={operable_esperado}"
+            );
+        }
+
+        // Simbolo vacio con coin_id > 0 (estricto) y coin_id == 0 (global)
+        for i in 0..240usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let c_test = if i < 120 { 3usize } else { 0usize };
+            let m0 = next();
+            let m1 = next();
+            let m2 = next();
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "statarb_ou_zscore",
+                vals[(next() as usize) % vals.len()],
+                m0,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "statarb_half_life_ms",
+                vals[(next() as usize) % vals.len()],
+                m1,
+            );
+            escribir_en_ambito(
+                &reg,
+                "",
+                c_test,
+                "dominant_tau_ms",
+                vals[(next() as usize) % vals.len()],
+                m2,
+            );
+            let mut engine = StatArbEngine::new(30, thresh_pool[i % thresh_pool.len()]);
+            assert!(engine.init(reg).is_ok());
+
+            let (v, o) = engine.evaluate_operable_for_coin(c_test, "");
+            let vv = evaluate_for_coin_antiguo(&engine, c_test, "");
+            assert_eq!(v.to_bits(), vv.to_bits(), "sin sym caso {i}");
+            assert_eq!(
+                engine.evaluate_for_coin(c_test, "").to_bits(),
+                vv.to_bits(),
+                "sin sym evaluate_for_coin {i}"
+            );
+            assert_eq!(
+                o,
+                vv.is_finite() && (vv.abs() > 1e-9 || engine.is_operable_for_coin(c_test, "")),
+                "sin sym op {i}"
+            );
+        }
+
+        // Registro ausente
+        let engine_sin_reg = StatArbEngine::new(30, 1.5);
+        for (cid_t, sym_t) in [(0usize, ""), (7usize, sym)] {
+            let (v, o) = engine_sin_reg.evaluate_operable_for_coin(cid_t, sym_t);
+            assert_eq!(
+                v.to_bits(),
+                evaluate_for_coin_antiguo(&engine_sin_reg, cid_t, sym_t).to_bits()
+            );
+            assert!(!o);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tensor3_bit_a_bit {
+    use super::*;
+
+    /// TENSOR3: copia literal de la funcion de evaluacion tal como era en
+    /// 33fad8e8e (padre de 1fc4abc1), solo para contraste to_bits.
+    fn evaluate_for_coin_antiguo(engine: &StatArbEngine, coin_id: usize, symbol: &str) -> f64 {
+        evaluate_operable_for_coin_antiguo(engine, coin_id, symbol).0
+    }
+    fn evaluate_operable_for_coin_antiguo(
+        engine: &StatArbEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> (f64, bool) {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let is_scoped = !symbol.is_empty() || coin_id > 0;
+        let cid_opt = if is_scoped { Some(coin_id) } else { None };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return (0.0, false),
+        };
+
+        // CL-97 (F3.7-02, v2): el voto sale SÓLO de la prueba de reversión
+        // que el núcleo hace sobre la base futuro-spot (`statarb_ou_zscore`,
+        // `statarb_half_life_ms`). Sin esas claves la moneda no tiene pares
+        // spot-futuro y StatArb se abstiene: ya no cae a `vecm_zscore`, que
+        // votaba reversión sin haberla demostrado y es el escalar que vota
+        // VECM (F3.7-05). Un 0,0 publicado es abstención: sin reversión
+        // demostrada o con el spot caducado.
+        // CL-80 (F3.7-04, LC-F1-07) & LG8-145-08: con símbolo o coin_id > 0, lectura
+        // ESTRICTA (clave de la moneda o del símbolo, nunca la global).
+        let leer = |k: &str| {
+            if is_scoped {
+                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+            } else {
+                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+            }
+        };
+        let own_z = leer("statarb_ou_zscore").map(|p| p.get_value());
+        let z = match own_z {
+            Some(z) if z.is_finite() => z,
+            // Clave presente pero venenosa (NaN/Inf), o ausente: abstención inoperable.
+            _ => return (0.0, false),
+        };
+        if z.abs() <= 1e-12 {
+            return (0.0, false);
+        }
+
+        let t_half_opt = leer("statarb_half_life_ms").map(|p| p.get_value());
+        let t_half_operable = t_half_opt.filter(|v| v.is_finite() && *v > 0.0).is_some();
+
+        let thresh = engine.z_score_threshold.max(0.5);
+        if z.abs() <= thresh {
+            return (0.0, t_half_operable);
+        }
+
+        let t_half_ms = match t_half_opt {
+            Some(v) if v.is_nan() => return (0.0, false),
+            Some(v) => v,
+            None => f64::INFINITY,
+        };
+        let tau_dom_ms = leer("dominant_tau_ms")
+            .map(|p| p.get_value())
+            .unwrap_or(DEFAULT_DOMINANT_TAU_MS);
+        // Fail-closed: NaN en cualquiera de las dos cotas ⇒ veto.
+        let bound = 2.0 * tau_dom_ms;
+        if t_half_ms.is_nan() || bound.is_nan() || t_half_ms > bound {
+            return (0.0, t_half_operable);
+        }
+
+        // Activación suave y continua:
+        // z > thresh => Short (voto negativo hacia reversión), z < -thresh => Long (voto positivo)
+        let excess = z.abs() - thresh;
+        let norm_signal = -z.signum() * (excess / thresh).tanh();
+        let voto = norm_signal.clamp(-1.0, 1.0);
+        (
+            voto,
+            voto.is_finite() && (voto.abs() > 1e-9 || t_half_operable),
+        )
+    }
+    fn is_operable_for_coin_antiguo(engine: &StatArbEngine, coin_id: usize, symbol: &str) -> bool {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let is_scoped = !symbol.is_empty() || coin_id > 0;
+        let cid_opt = if is_scoped { Some(coin_id) } else { None };
+        let r = match engine.registry.as_ref() {
+            Some(reg) => reg,
+            None => return false,
+        };
+        let leer = |k: &str| {
+            if is_scoped {
+                r.get_scoped_parameter_strict(sym_opt, cid_opt, k, "StatArbEngine")
+            } else {
+                r.get_scoped_parameter(sym_opt, cid_opt, k, "StatArbEngine")
+            }
+        };
+        leer("statarb_ou_zscore")
+            .map(|p| p.get_value())
+            .filter(|v| v.is_finite() && v.abs() > 1e-12)
+            .is_some()
+            && leer("statarb_half_life_ms")
+                .map(|p| p.get_value())
+                .filter(|v| v.is_finite() && *v > 0.0 && !v.is_infinite())
+                .is_some()
+    }
+    #[test]
+    fn tensor3_secuencia_bit_a_bit() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = StatArbEngine::new(10, 1.5);
+        engine.init(registry.clone()).unwrap();
+
+        // LCG (Numerical Recipes) para Ambitos y valores, incl. -0.0 y NaN.
+        let mut estado: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut prox = move || {
+            estado = estado
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            estado >> 11
+        };
+        let valor = |x: u64| -> f64 {
+            match x % 32 {
+                0 => -0.0,
+                1 => f64::NAN,
+                2 => f64::INFINITY,
+                3 => f64::NEG_INFINITY,
+                4 => 0.0,
+                _ => ((x % 2001) as f64 - 1000.0) / 97.0,
+            }
+        };
+        let valor_grande = |x: u64| -> f64 { (x % 4_000_003) as f64 - 2_000_000.0 };
+
+        const MONEDAS: &[(usize, &str)] = &[
+            (0usize, ""),
+            (3usize, ""),
+            (3usize, "BTCUSDT"),
+            (7usize, "BTCUSDT"),
+            (7usize, "ETHUSDT"),
+            (11usize, "SOLUSDT"),
+            (5usize, ""),
+            (3usize, "ETHUSDT"),
+        ];
+        const CASOS: usize = 4096;
+
+        let paso = |engine: &StatArbEngine| {
+            for &(cid, sym) in MONEDAS {
+                let (v_nuevo, op_nuevo) = engine.evaluate_operable_for_coin(cid, sym);
+                let (v_viejo, op_viejo) = evaluate_operable_for_coin_antiguo(engine, cid, sym);
+                assert_eq!(
+                    v_nuevo.to_bits(),
+                    v_viejo.to_bits(),
+                    "eval_op v cid={cid} sym={sym:?}"
+                );
+                assert_eq!(op_nuevo, op_viejo, "eval_op op cid={cid} sym={sym:?}");
+                assert_eq!(
+                    engine.evaluate_for_coin(cid, sym).to_bits(),
+                    evaluate_for_coin_antiguo(engine, cid, sym).to_bits(),
+                    "eval cid={cid} sym={sym:?}"
+                );
+                assert_eq!(
+                    engine.is_operable_for_coin(cid, sym),
+                    is_operable_for_coin_antiguo(engine, cid, sym),
+                    "is_op cid={cid} sym={sym:?}"
+                );
+            }
+        };
+
+        // Arranque en frio, registro vacio.
+        paso(&engine);
+
+        // lectura estricta en ambito: half_life ausente fuera de BTC/coin3. modo 0 permite escritura global; modo 1 no.
+        // ambito 0: global (solo modo 0), 1: scoped BTCUSDT, 2: coin 3.
+        const CLAVES: &[(&str, u8)] = &[
+            ("statarb_ou_zscore", 0),
+            ("statarb_half_life_ms", 1),
+            ("dominant_tau_ms", 0),
+        ];
+
+        for i in 0..CASOS {
+            let x = prox();
+            let v = if i % 11 == 0 {
+                valor_grande(prox())
+            } else {
+                valor(x)
+            };
+            let (clave, modo) = CLAVES[i % CLAVES.len()];
+            let ambito = (i / CLAVES.len()) % 3;
+            match (modo, ambito) {
+                (2, _) => registry.set(clave, v),
+                (0, 0) => registry.set(clave, v),
+                (_, 1) => registry.set_scoped("BTCUSDT", clave, v),
+                (_, 2) => registry.set_for_coin(3usize, clave, v),
+                _ => {}
+            }
+            paso(&engine);
+        }
     }
 }

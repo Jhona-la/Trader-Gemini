@@ -30,11 +30,20 @@ pub const MPS_MAX_L: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MpsError {
-    LongitudInvalida { l: usize },
-    BondInvalido { d: usize },
-    EstadoLongitud { esperado: usize, recibido: usize },
+    LongitudInvalida {
+        l: usize,
+    },
+    BondInvalido {
+        d: usize,
+    },
+    EstadoLongitud {
+        esperado: usize,
+        recibido: usize,
+    },
     /// Norma/entrada degenerada: ausencia honesta (CL-15), jamás clamp.
-    NormaDegenerada { valor: f64 },
+    NormaDegenerada {
+        valor: f64,
+    },
     EntradaNoFinita,
 }
 
@@ -65,10 +74,8 @@ impl Mps {
                                 continue;
                             }
                             for fs in 0..MPS_D_FIS {
-                                let a = self.tensores[l]
-                                    [((i * MPS_D_FIS + fs) * dnext) + j];
-                                let ap = self.tensores[l]
-                                    [((ip * MPS_D_FIS + fs) * dnext) + jp];
+                                let a = self.tensores[l][((i * MPS_D_FIS + fs) * dnext) + j];
+                                let ap = self.tensores[l][((ip * MPS_D_FIS + fs) * dnext) + jp];
                                 s_total += e * a * ap;
                             }
                         }
@@ -106,10 +113,8 @@ impl Mps {
                                 continue;
                             }
                             for fs in 0..MPS_D_FIS {
-                                let a = self.tensores[l]
-                                    [((ia * MPS_D_FIS + fs) * dna) + ja];
-                                let b = otro.tensores[l]
-                                    [((ib * MPS_D_FIS + fs) * dnb) + jb];
+                                let a = self.tensores[l][((ia * MPS_D_FIS + fs) * dna) + ja];
+                                let b = otro.tensores[l][((ib * MPS_D_FIS + fs) * dnb) + jb];
                                 s_total += e * a * b;
                             }
                         }
@@ -166,7 +171,14 @@ impl Mps {
 
 /// Jacobi cíclico simétrico (n ≤ 256), devuelve el espectro o None.
 fn jacobi_simetrico(a: &[f64], n: usize, tolerancia: f64) -> Option<Vec<f64>> {
-    let mut m = a.to_vec();
+    jacobi_simetrico_vec(a.to_vec(), n, tolerancia)
+}
+
+/// Variante por propiedad de `jacobi_simetrico`: consume la matriz de
+/// trabajo (el llamador ya la tiene en un Vec) y evita la copia `to_vec`
+/// del camino caliente. MISMO algoritmo, MISMO orden de rotaciones p<q,
+/// mismos acumuladores — el espectro es bit a bit idéntico.
+fn jacobi_simetrico_vec(mut m: Vec<f64>, n: usize, tolerancia: f64) -> Option<Vec<f64>> {
     const MAX_SWEEPS: usize = 64;
     for _ in 0..=MAX_SWEEPS {
         let mut off = 0.0f64;
@@ -269,7 +281,9 @@ fn autovectores_jacobi(a: &[f64], n: usize, k: usize) -> Option<(Vec<f64>, Vec<f
     }
     let mut idx: Vec<usize> = (0..n).collect();
     idx.sort_by(|&i, &j| {
-        m[j * n + j].partial_cmp(&m[i * n + i]).unwrap_or(std::cmp::Ordering::Equal)
+        m[j * n + j]
+            .partial_cmp(&m[i * n + i])
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut out_v = vec![0.0; n * k];
     let mut out_l = vec![0.0; k];
@@ -301,7 +315,10 @@ pub fn mps_desde_estado(
     }
     let esperado = 1usize << l;
     if estado.len() != esperado {
-        return Err(MpsError::EstadoLongitud { esperado, recibido: estado.len() });
+        return Err(MpsError::EstadoLongitud {
+            esperado,
+            recibido: estado.len(),
+        });
     }
     if estado.iter().any(|v| !v.is_finite()) {
         return Err(MpsError::EntradaNoFinita);
@@ -320,11 +337,10 @@ pub fn mps_desde_estado(
     let mut error_total = 0.0f64;
 
     for sitio in 0..l {
-        let fisicas = if sitio == 0 { 1 } else { MPS_D_FIS };
         // Reshape M: (dl·fisicas... para sitio 0 la física s_0 son los bits
         // más significativos del estado: M = psi.reshape(d, d^{L-1}).
         // Para sitios >0: M[(i,s), k] = resto[i, s·(cols/2) + k].
-        let m_cols = if sitio == 0 { resto_cols / MPS_D_FIS } else { resto_cols / MPS_D_FIS };
+        let m_cols = resto_cols / MPS_D_FIS;
         let m_filas = dl * MPS_D_FIS;
         let mut m = vec![0.0; m_filas * m_cols];
         for i in 0..dl {
@@ -335,7 +351,6 @@ pub fn mps_desde_estado(
                 }
             }
         }
-        let _ = fisicas;
         if sitio == l - 1 {
             // A[L-1] = M con D_L = 1: m_cols == 1 garantizado.
             tensores.push(m);
@@ -397,8 +412,14 @@ pub fn mps_desde_estado(
         resto_cols = m_cols;
     }
 
-    Ok((Mps { tensores, dims, largo: l }, error_total)
-    )
+    Ok((
+        Mps {
+            tensores,
+            dims,
+            largo: l,
+        },
+        error_total,
+    ))
 }
 
 /// Espectro de Schmidt NORMALIZADO del corte: p = autovalores de
@@ -406,34 +427,55 @@ pub fn mps_desde_estado(
 /// Consumido por `entrelazamiento_corte` (von Neumann) y por la familia
 /// Tsallis S_q del 158 — UNA sola diagonalización, entropías intercambiables.
 /// Solución conocida: producto ⇒ {1}; GHZ ⇒ {½, ½}.
-pub fn espectro_schmidt(
-    estado: &[f64],
-    l: usize,
-    corte: usize,
-) -> Result<Vec<f64>, MpsError> {
+pub fn espectro_schmidt(estado: &[f64], l: usize, corte: usize) -> Result<Vec<f64>, MpsError> {
     if l == 0 || l > MPS_MAX_L || corte == 0 || corte >= l {
         return Err(MpsError::LongitudInvalida { l });
     }
     let esperado = 1usize << l;
     if estado.len() != esperado {
-        return Err(MpsError::EstadoLongitud { esperado, recibido: estado.len() });
+        return Err(MpsError::EstadoLongitud {
+            esperado,
+            recibido: estado.len(),
+        });
     }
     if estado.iter().any(|v| !v.is_finite()) {
         return Err(MpsError::EntradaNoFinita);
     }
     let filas = 1usize << corte;
     let cols = esperado >> corte;
+    // G = M·Mᵀ con saltos de productos ±0.0 EXACTOS: si estado[i·cols+k]
+    // o estado[j·cols+k] es cero (cualquier signo), el producto es ±0.0 y
+    // sumarlo no cambia `s` (s arranca en +0.0 y x + (±0.0) = x para todo
+    // x ≠ −0.0; s jamás llega a −0.0). Las máscaras nz marcan los k con
+    // elemento ≠ 0.0 por fila; la suma recorre la INTERSECCIÓN en k
+    // ascendente — mismo orden de acumulación que el bucle completo,
+    // mismos operandos, mismos bits. NaN/Inf ya fueron rechazados arriba,
+    // así 0·finito = ±0.0 siempre.
+    let words = cols.div_ceil(64);
+    let mut nz = vec![0u64; filas * words];
+    for i in 0..filas {
+        for k in 0..cols {
+            if estado[i * cols + k] != 0.0 {
+                nz[i * words + k / 64] |= 1u64 << (k % 64);
+            }
+        }
+    }
     let mut g = vec![0.0; filas * filas];
     for i in 0..filas {
         for j in 0..filas {
             let mut s = 0.0;
-            for k in 0..cols {
-                s += estado[i * cols + k] * estado[j * cols + k];
+            for w in 0..words {
+                let mut bits = nz[i * words + w] & nz[j * words + w];
+                while bits != 0 {
+                    let k = w * 64 + bits.trailing_zeros() as usize;
+                    s += estado[i * cols + k] * estado[j * cols + k];
+                    bits &= bits - 1;
+                }
             }
             g[i * filas + j] = s;
         }
     }
-    let espectro = jacobi_simetrico(&g, filas, 1e-24)
+    let espectro = jacobi_simetrico_vec(g, filas, 1e-24)
         .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
     let traza: f64 = espectro.iter().sum();
     if !(traza.is_finite() && traza > 1e-300) {
@@ -495,7 +537,15 @@ impl MpoIsing {
         // Local (s,s'): I=δ, Z=diag(1,−1), X=antidiag(1,1).
         for s in 0..MPS_D_FIS {
             for sp in 0..MPS_D_FIS {
-                let z = if s == sp { if s == 0 { 1.0 } else { -1.0 } } else { 0.0 };
+                let z = if s == sp {
+                    if s == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                } else {
+                    0.0
+                };
                 let x = if s != sp { 1.0 } else { 0.0 };
                 // (0→0)=I transporta; (0→2)=−hσˣ añade el campo UNA vez por
                 // sitio (fix 153: en la fila 2 se acumulaba multiplicativa-
@@ -556,14 +606,22 @@ pub fn dmrg_ising(
         // Matriz 2×2 en orden de filas: (0, 1) es el índice 1 y (1, 0) el 2.
         h1[1] = -h;
         h1[2] = -h;
-        let espectro = jacobi_simetrico(&h1, 2, 1e-18)
-            .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
+        let espectro =
+            jacobi_simetrico(&h1, 2, 1e-18).ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
         let energia = espectro.iter().cloned().fold(f64::INFINITY, f64::min);
         let neg: Vec<f64> = h1.iter().map(|x| -x).collect();
-        let (v, _) = autovectores_jacobi(&neg, 2, 1)
-            .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
-        let mps = Mps { tensores: vec![vec![v[0], v[1]]], dims: vec![1, 1], largo: 1 };
-        return Ok(DmrgResultado { energia, mps, sweeps: sweeps.max(2) });
+        let (v, _) =
+            autovectores_jacobi(&neg, 2, 1).ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
+        let mps = Mps {
+            tensores: vec![vec![v[0], v[1]]],
+            dims: vec![1, 1],
+            largo: 1,
+        };
+        return Ok(DmrgResultado {
+            energia,
+            mps,
+            sweeps: sweeps.max(2),
+        });
     }
     let hpo = MpoIsing { largo: l, j, h };
     let mpos: Vec<Vec<f64>> = (0..l).map(|i| hpo.tensor(i)).collect();
@@ -575,7 +633,11 @@ pub fn dmrg_ising(
         tensores.push(vec![1.0, 0.0]);
     }
     let dims: Vec<usize> = vec![1; l + 1];
-    let mut mps = Mps { tensores, dims, largo: l };
+    let mut mps = Mps {
+        tensores,
+        dims,
+        largo: l,
+    };
 
     let dw = 3usize;
     let mut energia = 0.0f64;
@@ -604,8 +666,14 @@ pub fn dmrg_ising(
     if !energia.is_finite() {
         return Err(MpsError::NormaDegenerada { valor: energia });
     }
-    Ok(DmrgResultado { energia, mps, sweeps: sweeps.max(2) })
+    Ok(DmrgResultado {
+        energia,
+        mps,
+        sweeps: sweeps.max(2),
+    })
 }
+
+type ParOptimizado = (f64, Vec<f64>, Vec<f64>, Vec<usize>);
 
 /// Optimiza el par (`par`, `par`+1): contrae L (sitios < par), W_par·W_{par+1}
 /// precontraído sobre el canal MPO intermedio y R (sitios > par+1) al
@@ -631,7 +699,7 @@ fn optimizar_par(
     bond_max: usize,
     dw: usize,
     hacia_izquierda: bool,
-) -> Result<(f64, Vec<f64>, Vec<f64>, Vec<usize>), MpsError> {
+) -> Result<ParOptimizado, MpsError> {
     let l = mps.largo;
     let dl = mps.dims[par];
     let dr = mps.dims[par + 2];
@@ -639,9 +707,8 @@ fn optimizar_par(
     let mut env_l: Vec<f64> = vec![1.0];
     let mut dim_l_mps = 1usize;
     let mut dim_l_mpo = 1usize;
-    for s in 0..par {
+    for (s, w) in mpos.iter().enumerate().take(par) {
         let a = &mps.tensores[s];
-        let w = &mpos[s];
         env_l = contraer_entorno_izq(&env_l, dim_l_mps, dim_l_mpo, w, a, dw);
         dim_l_mps = mps.dims[s + 1];
         dim_l_mpo = dw;
@@ -650,7 +717,7 @@ fn optimizar_par(
     // Seed en delta del canal COMPLETADO (wd=2) — fix del 153 vigente: el
     // MPO abre en wu=0 (izquierda) y cierra en wd=2 (derecha).
     let mut env_r: Vec<f64> = vec![0.0; dw];
-    env_r[(2 * 1 + 0) * 1 + 0] = 1.0; // índice (wd=2, b=0, bp=0)
+    env_r[2] = 1.0; // índice (wd=2, b=0, bp=0)
     let mut dim_r_mps = 1usize;
     let mut dim_r_mpo = dw;
     for s in ((par + 2)..l).rev() {
@@ -686,13 +753,11 @@ fn optimizar_par(
                             let col = (fsp * MPS_D_FIS + fsp1) * dw + wd;
                             let mut acc = 0.0;
                             for wm in 0..dw {
-                                let wa = w_a
-                                    [((wu * MPS_D_FIS + fs) * MPS_D_FIS + fsp) * dw + wm];
+                                let wa = w_a[((wu * MPS_D_FIS + fs) * MPS_D_FIS + fsp) * dw + wm];
                                 if wa == 0.0 {
                                     continue;
                                 }
-                                let wb = w_b
-                                    [((wm * MPS_D_FIS + fs1) * MPS_D_FIS + fsp1) * dw + wd];
+                                let wb = w_b[((wm * MPS_D_FIS + fs1) * MPS_D_FIS + fsp1) * dw + wd];
                                 if wb == 0.0 {
                                     continue;
                                 }
@@ -723,11 +788,9 @@ fn optimizar_par(
                             let fbase = (fsp * MPS_D_FIS + fsp1) * dw;
                             for ib in 0..dr {
                                 for ipb in 0..dr {
-                                    let fila =
-                                        ((ia * MPS_D_FIS + fs) * MPS_D_FIS + fs1) * dr + ib;
-                                    let col = ((ipa * MPS_D_FIS + fsp) * MPS_D_FIS + fsp1)
-                                        * dr
-                                        + ipb;
+                                    let fila = ((ia * MPS_D_FIS + fs) * MPS_D_FIS + fs1) * dr + ib;
+                                    let col =
+                                        ((ipa * MPS_D_FIS + fsp) * MPS_D_FIS + fsp1) * dr + ipb;
                                     let mut acc = 0.0;
                                     for wu in 0..dim_l_mpo {
                                         let lv = env_l[(wu * dl + ia) * dl + ipa];
@@ -756,12 +819,12 @@ fn optimizar_par(
     }
     // Mínimo autovalor por Jacobi (Heff simétrico por H†=H) + autovector
     // del mínimo vía −Heff (autovectores_jacobi con k=1 da el MÁXIMO).
-    let espectro = jacobi_simetrico(&heff, n, 1e-18)
-        .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
+    let espectro =
+        jacobi_simetrico(&heff, n, 1e-18).ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
     let min_e = espectro.iter().cloned().fold(f64::INFINITY, f64::min);
     let neg: Vec<f64> = heff.iter().map(|x| -x).collect();
-    let (v, _) = autovectores_jacobi(&neg, n, 1)
-        .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
+    let (v, _) =
+        autovectores_jacobi(&neg, n, 1).ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
     // theta como matriz (dl·d, d·dr): fila = (a,σ) del sitio par,
     // columna = (σ₁,b) del sitio par+1.
     let filas = dl * MPS_D_FIS;
@@ -771,8 +834,8 @@ fn optimizar_par(
         for fs in 0..MPS_D_FIS {
             for fs1 in 0..MPS_D_FIS {
                 for b in 0..dr {
-                    theta[(a * MPS_D_FIS + fs) * cols + (fs1 * dr + b)] = v
-                        [((a * MPS_D_FIS + fs) * MPS_D_FIS + fs1) * dr + b];
+                    theta[(a * MPS_D_FIS + fs) * cols + (fs1 * dr + b)] =
+                        v[((a * MPS_D_FIS + fs) * MPS_D_FIS + fs1) * dr + b];
                 }
             }
         }
@@ -949,7 +1012,12 @@ fn svp_truncado(m: &[f64], filas: usize, cols: usize, b: usize) -> Option<(Vec<f
     let (u, lambdas) = autovectores_jacobi(&g, filas, filas.min(b))?;
     let k = lambdas.len();
     let lam_max = lambdas.iter().cloned().fold(0.0f64, f64::max);
-    let d_bond = lambdas.iter().filter(|&&x| x > lam_max * 1e-24).count().max(1).min(b);
+    let d_bond = lambdas
+        .iter()
+        .filter(|&&x| x > lam_max * 1e-24)
+        .count()
+        .max(1)
+        .min(b);
     let mut out_u = vec![0.0; filas * d_bond];
     for f in 0..filas {
         for alfa in 0..d_bond {
@@ -957,4 +1025,259 @@ fn svp_truncado(m: &[f64], filas: usize, cols: usize, b: usize) -> Option<(Vec<f
         }
     }
     Some((out_u, lambdas))
+}
+
+#[cfg(test)]
+mod features2_pruebas {
+    //! FEATURES2 — paridad bit a bit del recorte de `espectro_schmidt`
+    //! (G = M·Mᵀ con intersección de no-ceros + `jacobi_simetrico_vec`).
+    //! Copias LITERALES del código anterior (`*_antiguo`) y secuencias
+    //! deterministas LCG: to_bits de todas las salidas en >=3000 pasos.
+    use super::*;
+
+    /// Copia literal del Jacobi cíclico ANTERIOR (por referencia + to_vec).
+    fn jacobi_simetrico_antiguo(a: &[f64], n: usize, tolerancia: f64) -> Option<Vec<f64>> {
+        let mut m = a.to_vec();
+        const MAX_SWEEPS: usize = 64;
+        for _ in 0..=MAX_SWEEPS {
+            let mut off = 0.0f64;
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    off += m[i * n + j] * m[i * n + j];
+                }
+            }
+            if off <= tolerancia {
+                break;
+            }
+            for p in 0..n {
+                for q in (p + 1)..n {
+                    let apq = m[p * n + q];
+                    if apq.abs() < 1e-300 {
+                        continue;
+                    }
+                    let app = m[p * n + p];
+                    let aqq = m[q * n + q];
+                    let theta = (aqq - app) / (2.0 * apq);
+                    let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                    let c = 1.0 / (t * t + 1.0).sqrt();
+                    let s = t * c;
+                    for k in 0..n {
+                        let mpk = m[p * n + k];
+                        let mqk = m[q * n + k];
+                        m[p * n + k] = c * mpk - s * mqk;
+                        m[q * n + k] = s * mpk + c * mqk;
+                    }
+                    for k in 0..n {
+                        let mkp = m[k * n + p];
+                        let mkq = m[k * n + q];
+                        m[k * n + p] = c * mkp - s * mkq;
+                        m[k * n + q] = s * mkp + c * mkq;
+                    }
+                }
+            }
+        }
+        let espectro: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
+        if espectro.iter().any(|v| !v.is_finite()) {
+            None
+        } else {
+            Some(espectro)
+        }
+    }
+
+    /// Copia literal del `espectro_schmidt` ANTERIOR (G completo sin
+    /// máscaras, Jacobi por referencia).
+    fn espectro_schmidt_antiguo(
+        estado: &[f64],
+        l: usize,
+        corte: usize,
+    ) -> Result<Vec<f64>, MpsError> {
+        if l == 0 || l > MPS_MAX_L || corte == 0 || corte >= l {
+            return Err(MpsError::LongitudInvalida { l });
+        }
+        let esperado = 1usize << l;
+        if estado.len() != esperado {
+            return Err(MpsError::EstadoLongitud {
+                esperado,
+                recibido: estado.len(),
+            });
+        }
+        if estado.iter().any(|v| !v.is_finite()) {
+            return Err(MpsError::EntradaNoFinita);
+        }
+        let filas = 1usize << corte;
+        let cols = esperado >> corte;
+        let mut g = vec![0.0; filas * filas];
+        for i in 0..filas {
+            for j in 0..filas {
+                let mut s = 0.0;
+                for k in 0..cols {
+                    s += estado[i * cols + k] * estado[j * cols + k];
+                }
+                g[i * filas + j] = s;
+            }
+        }
+        let espectro = jacobi_simetrico_antiguo(&g, filas, 1e-24)
+            .ok_or(MpsError::NormaDegenerada { valor: f64::NAN })?;
+        let traza: f64 = espectro.iter().sum();
+        if !(traza.is_finite() && traza > 1e-300) {
+            return Err(MpsError::NormaDegenerada { valor: traza });
+        }
+        Ok(espectro.iter().map(|lam| lam / traza).collect())
+    }
+
+    /// Copia literal del `entrelazamiento_corte` ANTERIOR.
+    fn entrelazamiento_corte_antiguo(
+        estado: &[f64],
+        l: usize,
+        corte: usize,
+    ) -> Result<f64, MpsError> {
+        let espectro = espectro_schmidt_antiguo(estado, l, corte)?;
+        let mut entropia = 0.0f64;
+        for p in espectro {
+            if p > 1e-15 {
+                entropia -= p * p.ln();
+            }
+        }
+        if !entropia.is_finite() {
+            return Err(MpsError::NormaDegenerada { valor: entropia });
+        }
+        Ok(entropia)
+    }
+
+    /// LCG determinista (xorshift64*) -> f64 en [0,1).
+    fn lcg(estado: &mut u64) -> f64 {
+        *estado ^= *estado >> 12;
+        *estado ^= *estado << 25;
+        *estado ^= *estado >> 27;
+        (((*estado).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn bits_vec(v: &Result<Vec<f64>, MpsError>) -> Option<Vec<u64>> {
+        v.as_ref()
+            .ok()
+            .map(|xs| xs.iter().map(|x| x.to_bits()).collect())
+    }
+
+    fn bits_opt(v: &Result<f64, MpsError>) -> Option<u64> {
+        v.as_ref().ok().map(|x| x.to_bits())
+    }
+
+    #[test]
+    fn features2_espectro_schmidt_paridad_3000() {
+        let mut semilla = 0x9E37_79B9_7F4A_7C15u64;
+        // l=8 (estado de 256), cortes variados; familias: denso LCG,
+        // esparso con ceros exactos y -0.0/+0.0, empates, media ventana
+        // en cero y escalas extremas.
+        for paso in 0..3000u64 {
+            let l = 8usize;
+            let corte = [1usize, 3, 4, 5][(paso % 4) as usize];
+            let mut estado = vec![0.0f64; 1usize << l];
+            match paso % 6 {
+                0 => {
+                    for v in estado.iter_mut() {
+                        *v = (lcg(&mut semilla) - 0.5) * 4.0;
+                    }
+                }
+                1 => {
+                    for v in estado.iter_mut() {
+                        let u = lcg(&mut semilla);
+                        *v = if u < 0.25 {
+                            if u < 0.125 {
+                                0.0
+                            } else {
+                                -0.0
+                            }
+                        } else if u < 0.375 {
+                            1.5
+                        } else {
+                            (lcg(&mut semilla) - 0.5) * 0.01
+                        };
+                    }
+                }
+                2 => {
+                    for v in estado.iter_mut() {
+                        *v = [0.0, -1.0, 2.0, 0.5][(lcg(&mut semilla) * 4.0) as usize % 4];
+                    }
+                }
+                3 => {
+                    let mitad = estado.len() / 2;
+                    for (i, v) in estado.iter_mut().enumerate() {
+                        *v = if i < mitad {
+                            lcg(&mut semilla) - 0.5
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                4 => {
+                    for v in estado.iter_mut() {
+                        *v = (lcg(&mut semilla) - 0.5) * 1e-6;
+                    }
+                }
+                _ => {
+                    for v in estado.iter_mut() {
+                        *v = (lcg(&mut semilla) - 0.5) * 1e6;
+                    }
+                }
+            }
+            let a = espectro_schmidt_antiguo(&estado, l, corte);
+            let b = espectro_schmidt(&estado, l, corte);
+            assert_eq!(
+                a.is_ok(),
+                b.is_ok(),
+                "paso {paso}: Ok/Err difiere (corte {corte})"
+            );
+            assert_eq!(
+                bits_vec(&a),
+                bits_vec(&b),
+                "paso {paso}: espectro difiere (corte {corte})"
+            );
+            if let (Err(e1), Err(e2)) = (a, b) {
+                assert_eq!(
+                    std::mem::discriminant(&e1),
+                    std::mem::discriminant(&e2),
+                    "paso {paso}: variante de error difiere"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn features2_entrelazamiento_corte_paridad_3000() {
+        let mut semilla = 0xDEAD_BEEF_CAFE_F00Du64;
+        for paso in 0..3000u64 {
+            let l = 8usize;
+            let corte = l / 2;
+            let mut estado = vec![0.0f64; 1usize << l];
+            for v in estado.iter_mut() {
+                let u = lcg(&mut semilla);
+                *v = if u < 0.3 { 0.0 } else { u.sqrt() };
+            }
+            let a = entrelazamiento_corte_antiguo(&estado, l, corte);
+            let b = entrelazamiento_corte(&estado, l, corte);
+            assert_eq!(bits_opt(&a), bits_opt(&b), "paso {paso}: entropia difiere");
+            if paso.is_multiple_of(500) {
+                let z = vec![0.0f64; 1usize << l];
+                assert_eq!(
+                    bits_opt(&entrelazamiento_corte_antiguo(&z, l, corte)),
+                    bits_opt(&entrelazamiento_corte(&z, l, corte))
+                );
+            }
+        }
+        // Error paths: largo incorrecto y NaN.
+        let ok = vec![0.5f64; 256];
+        assert_eq!(
+            bits_vec(&espectro_schmidt_antiguo(&ok[..255], 8, 4)),
+            bits_vec(&espectro_schmidt(&ok[..255], 8, 4))
+        );
+        let nan = {
+            let mut v = ok.clone();
+            v[7] = f64::NAN;
+            v
+        };
+        assert_eq!(
+            std::mem::discriminant(&espectro_schmidt_antiguo(&nan, 8, 4).unwrap_err()),
+            std::mem::discriminant(&espectro_schmidt(&nan, 8, 4).unwrap_err())
+        );
+    }
 }

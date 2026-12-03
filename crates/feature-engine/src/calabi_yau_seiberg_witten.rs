@@ -132,6 +132,17 @@ pub struct CalabiYauSeibergWittenReport {
     pub event_time_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateParams {
+    pub price_ret: f64,
+    pub instantaneous_vol: f64,
+    pub obi: f64,
+    pub ofi: f64,
+    pub spread_bps: f64,
+    pub depth_imbalance: f64,
+    pub event_time_ms: u64,
+}
+
 /// Motor de Auto-Regulación Cuántica por Invariantes de Calabi-Yau y Fibraciones de Seiberg-Witten.
 #[derive(Debug, Clone)]
 pub struct CalabiYauSeibergWittenEngine {
@@ -155,27 +166,18 @@ impl CalabiYauSeibergWittenEngine {
     }
 
     /// Actualiza el estado de microestructura y calcula los invariantes geométricos en $O(1)$ stack.
-    pub fn update_and_evaluate(
-        &mut self,
-        price_ret: f64,
-        instantaneous_vol: f64,
-        obi: f64,
-        ofi: f64,
-        spread_bps: f64,
-        depth_imbalance: f64,
-        event_time_ms: u64,
-    ) -> CalabiYauSeibergWittenReport {
-        self.last_event_time_ms = event_time_ms;
+    pub fn update_and_evaluate(&mut self, params: UpdateParams) -> CalabiYauSeibergWittenReport {
+        self.last_event_time_ms = params.event_time_ms;
 
         // 1. Mapeo a las 3 coordenadas complejas en $\mathbb{C}^3$
         let z1 = ComplexCoord::new(
-            (price_ret * 100.0).clamp(-10.0, 10.0),
-            (instantaneous_vol * 100.0).clamp(0.0, 10.0),
+            (params.price_ret * 100.0).clamp(-10.0, 10.0),
+            (params.instantaneous_vol * 100.0).clamp(0.0, 10.0),
         );
-        let z2 = ComplexCoord::new(obi.clamp(-1.0, 1.0), ofi.clamp(-1.0, 1.0));
+        let z2 = ComplexCoord::new(params.obi.clamp(-1.0, 1.0), params.ofi.clamp(-1.0, 1.0));
         let z3 = ComplexCoord::new(
-            (spread_bps * 0.1).clamp(0.0, 10.0),
-            depth_imbalance.clamp(-1.0, 1.0),
+            (params.spread_bps * 0.1).clamp(0.0, 10.0),
+            params.depth_imbalance.clamp(-1.0, 1.0),
         );
         let current_state = [z1, z2, z3];
 
@@ -197,12 +199,9 @@ impl CalabiYauSeibergWittenEngine {
         let factor2 = 1.0 + 2.0 * kappa * r_sq;
         let kaehler_volume = (factor1 * factor1 * factor2).max(self.params.epsilon);
 
-        // 5. Desviación de Ricci-Flatness de Calabi-Yau $\Delta_{CY}$
-        // En una variedad Calabi-Yau perfecta, $\mathcal{R}_{j\bar{k}} = 0$.
-        // La deformación métrica induce una curvatura escalar proporcional a $\frac{2\kappa R^2}{1 + 2\kappa R^2}$.
-        // GLM-217 / AGY: la forma anterior (kR^2)/(1+2kR^2) estaba acotada por 1/2 ASINTÓTICAMENTE —
-        // los umbrales del propio diseño (default 0.85, stress 0.50) eran inalcanzables.
-        // Re-escalado normalizado 2kR^2/(1+2kR^2): la desviación cubre ahora [0,1) como el clamp y los umbrales declaran.
+        // 5. Índice normalizado de deformación respecto de la condición Ricci-flat.
+        // Con q = κR², 2q/(1+2q) es monótono, vale 0 en q=0 y tiende a 1 al
+        // crecer la deformación; no representa por sí solo el escalar de Ricci completo.
         let ricci_flatness_deviation = ((2.0 * kappa * r_sq) / factor2).clamp(0.0, 1.0);
 
         // 6. Monopolos de Seiberg-Witten sobre el fibrado espinorial
@@ -259,7 +258,7 @@ impl CalabiYauSeibergWittenEngine {
             hodge_euler_characteristic,
             conifold_singularity_detected,
             slot_scaling_factor,
-            event_time_ms,
+            event_time_ms: params.event_time_ms,
         }
     }
 }
