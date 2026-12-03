@@ -319,11 +319,14 @@ pub struct ActivoCarteraObs {
 /// CARTERA-2a: lectura de la cartera completa (sombra F1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservacionCartera {
-    /// `max(0, suma valor_usdt)`. `None` si no hay ningún activo valorado.
+    /// `max(0, suma valor_usdt)` cuando esta completa; si esta incompleta,
+    /// `min(techo, max(0, estimacion))` o el `techo` (`None` si no hay
+    /// estimacion ni completa previa).
     pub equity: Option<f64>,
     /// `false` si falta precio fresco de algún activo o hay una posición
-    /// inválida/ausente: `equity` es entonces el techo conservado (o la
-    /// parte conocida, la menor), nunca un 0 inventado.
+    /// inválida/ausente: `equity` es entonces la estimación con el valor
+    /// fresco o el de la última completa, acotada por el techo conservado
+    /// (o el techo si no hay estimación), nunca un 0 inventado.
     pub completa: bool,
     /// Última equity completa observada (techo; sólo baja con pérdidas
     /// observables).
@@ -668,6 +671,10 @@ struct Estado {
     /// Última EQUITY_CARTERA completa (techo; sólo baja con pérdidas
     /// observables mientras la evidencia esté incompleta).
     techo_cartera: Option<f64>,
+    /// CARTERA-2c: activo → `valor_usdt` de la última observación
+    /// COMPLETA. Conserva la cota de los activos que pierden precio
+    /// fresco; se reemplaza entero al cerrar cada completa.
+    valores_ultima_completa: HashMap<String, f64>,
     // ---- CARTERA-2b (F1 sombra): resinc acoplada y atribución ----
     /// El socket privado se cortó o reconectó: la cartera queda INCOMPLETA
     /// (con su techo) hasta la lectura acoplada account + assetIndex.
@@ -2044,9 +2051,10 @@ impl PuenteCuenta {
     /// activo (equity nativo = walletBalance + upnl de sus posiciones).
     /// `completa = false` si falta precio fresco de algún activo, hay una
     /// posición inválida o una posición cuyo margen no tiene saldo
-    /// cacheado: entonces `equity` es la parte conocida acotada por el
-    /// techo (la última completa; sólo baja con pérdidas observables) y
-    /// nunca un 0 inventado. No toca el plano operativo.
+    /// cacheado: entonces `equity` es la estimación con el valor fresco o
+    /// el de la última observación completa por activo (CARTERA-2c),
+    /// acotada por el techo, y nunca un 0 inventado ni la parte conocida
+    /// sola. No toca el plano operativo.
     pub fn observacion_cartera(
         &self,
         catalogo: &crate::colateral_index::CatalogoColateral,
@@ -2057,24 +2065,39 @@ impl PuenteCuenta {
         }
         // PnL no realizado por activo de margen.
         let mut upnl_por_activo: HashMap<String, f64> = HashMap::new();
+        let mut con_posicion: HashSet<String> = HashSet::new();
+        let mut pos_invalida_activo: HashSet<String> = HashSet::new();
         let mut invalida = e.cartera_evidencia_incompleta;
         for (clave, p) in &e.posiciones_cartera {
             let cerrada = p.cantidad == Some(0.0);
-            if p.cantidad.is_none() || (!cerrada && p.upnl.is_none()) {
+            let cant_valida = p.cantidad.is_some_and(|c| c.is_finite());
+            if !cant_valida || (!cerrada && p.upnl.is_none()) {
                 invalida = true;
             }
             if cerrada {
                 continue;
             }
+            let margen = self
+                .cartera_activo_de_margen(&e, &clave.0, p.margin_asset.as_deref())
+                .filter(|a| e.saldos_activo.contains_key(a));
+            if let Some(ref a) = margen {
+                con_posicion.insert(a.clone());
+                if !cant_valida {
+                    pos_invalida_activo.insert(a.clone());
+                }
+            }
             let Some(upnl) = p.upnl.filter(|u| u.is_finite()) else {
                 invalida = true;
+                if let Some(a) = margen {
+                    pos_invalida_activo.insert(a);
+                }
                 continue;
             };
-            match self.cartera_activo_de_margen(&e, &clave.0, p.margin_asset.as_deref()) {
-                Some(a) if e.saldos_activo.contains_key(&a) => {
+            match margen {
+                Some(a) => {
                     *upnl_por_activo.entry(a).or_insert(0.0) += upnl;
                 }
-                _ => invalida = true,
+                None => invalida = true,
             }
         }
         let mut nombres: Vec<&String> = e.saldos_activo.keys().collect();
@@ -2082,7 +2105,10 @@ impl PuenteCuenta {
         let mut activos_obs = Vec::with_capacity(nombres.len());
         let mut suma = 0.0;
         let mut completo = !invalida && !e.cartera_corte;
-        let mut alguno = false;
+        // CARTERA-2c (subcaso 2c): activos en cero sin margen; valen 0.0
+        // sin cotización y se omiten del snapshot de atribución (sus
+        // términos son 0).
+        let mut cero_sin_cotizacion: HashSet<String> = HashSet::new();
         // CARTERA-2b: FX_i(t) por activo y E USDT-eq cruda (suma eq*FX),
         // para la atribución sombra. No toca `suma`/`equity` de arriba.
         let mut fx_por_activo: HashMap<String, f64> = HashMap::new();
@@ -2100,12 +2126,22 @@ impl PuenteCuenta {
             };
             let upnl = upnl_por_activo.get(nombre).copied().unwrap_or(0.0);
             let equity_nativa = wb + upnl;
-            let valor = catalogo.valor_usdt(nombre, equity_nativa);
+            // CARTERA-2c (subcaso 2c): `wb == 0.0` exacto y sin posiciones
+            // abiertas con margen en el activo: vale 0.0 sin pedir
+            // cotización y NO invalida la cartera.
+            let en_cero = wb == 0.0 && !con_posicion.contains(nombre);
+            let valor = if en_cero {
+                cero_sin_cotizacion.insert(nombre.clone());
+                Some(0.0)
+            } else if pos_invalida_activo.contains(nombre) {
+                None
+            } else {
+                catalogo.valor_usdt(nombre, equity_nativa)
+            };
             if valor.is_none() {
                 completo = false;
             }
             if let Some(v) = valor {
-                alguno = true;
                 if v.is_finite() {
                     suma += v;
                 } else {
@@ -2117,21 +2153,25 @@ impl PuenteCuenta {
                 _ => None,
             };
             // CARTERA-2b: FX_i(t) = el factor de `valor_usdt` para el signo
-            // de (wb + upnl); USDT con equity >= 0 vale 1.0 exacto.
-            let signo = if equity_nativa < 0.0 { -1.0 } else { 1.0 };
-            match catalogo.valor_usdt(nombre, signo) {
-                Some(v) => {
-                    let f = v / signo;
-                    if f.is_finite() {
-                        fx_por_activo.insert(nombre.clone(), f);
-                        if equity_nativa.is_finite() {
-                            e_bruta += equity_nativa * f;
+            // de (wb + upnl); USDT con equity >= 0 vale 1.0 exacto. El
+            // activo en cero del subcaso 2c se omite: sus términos son 0
+            // y no puede invalidar la cartera.
+            if !en_cero {
+                let signo = if equity_nativa < 0.0 { -1.0 } else { 1.0 };
+                match catalogo.valor_usdt(nombre, signo) {
+                    Some(v) => {
+                        let f = v / signo;
+                        if f.is_finite() {
+                            fx_por_activo.insert(nombre.clone(), f);
+                            if equity_nativa.is_finite() {
+                                e_bruta += equity_nativa * f;
+                            }
+                        } else {
+                            completo = false;
                         }
-                    } else {
-                        completo = false;
                     }
+                    None => completo = false,
                 }
-                None => completo = false,
             }
             activos_obs.push(ActivoCarteraObs {
                 activo: nombre.clone(),
@@ -2143,20 +2183,54 @@ impl PuenteCuenta {
                 marca_ms: saldo.marca_ms,
             });
         }
+        // CARTERA-2c: valores frescos por activo (sólo finitos), para la
+        // estimación de la observación incompleta.
+        let valores_actuales: HashMap<String, f64> = activos_obs
+            .iter()
+            .filter_map(|a| {
+                a.valor_usdt
+                    .filter(|v| v.is_finite())
+                    .map(|v| (a.activo.clone(), v))
+            })
+            .collect();
+        if !suma.is_finite() || !e_bruta.is_finite() {
+            completo = false;
+        }
         let equity = if completo {
             let eq = suma.max(0.0);
             e.techo_cartera = Some(eq);
+            // CARTERA-2c: al cerrar cada observación COMPLETA se guarda el
+            // mapa activo -> valor_usdt de los activos valorados (los
+            // `cero_sin_cotizacion` no tuvieron cotización real).
+            e.valores_ultima_completa = activos_obs
+                .iter()
+                .filter(|a| !cero_sin_cotizacion.contains(&a.activo))
+                .filter_map(|a| a.valor_usdt.map(|v| (a.activo.clone(), v)))
+                .collect();
             Some(eq)
         } else {
-            let parcial = if alguno && suma.is_finite() {
-                suma
-            } else {
-                0.0
-            };
-            match e.techo_cartera {
-                Some(t) => Some(t.min(parcial)),
-                None if alguno => Some(parcial),
-                None => None,
+            // CARTERA-2c: la incompleta NO publica la parte conocida (caída
+            // falsa): estima con el valor fresco del activo o, si no lo
+            // tiene, con el de la última completa. Si algún activo sin
+            // precio fresco tampoco tiene valor previo no hay estimación:
+            // equity = techo (o None), nunca un 0 inventado.
+            let mut estimacion = Some(0.0);
+            for nombre in e.saldos_activo.keys() {
+                match valores_actuales
+                    .get(nombre)
+                    .or_else(|| e.valores_ultima_completa.get(nombre))
+                {
+                    Some(v) => estimacion = estimacion.map(|s| s + *v),
+                    None => {
+                        estimacion = None;
+                        break;
+                    }
+                }
+            }
+            match (estimacion.filter(|s| s.is_finite()), e.techo_cartera) {
+                (Some(est), Some(t)) => Some(t.min(est.max(0.0))),
+                (Some(est), None) => Some(est.max(0.0)),
+                (None, t) => t,
             }
         };
         // CARTERA-2b: paso de atribución sólo entre dos completas
@@ -2192,6 +2266,9 @@ impl PuenteCuenta {
         for a in &activos_obs {
             match fx_por_activo.get(&a.activo) {
                 Some(fx) => saldo_cartera = saldo_cartera.map(|s| s + a.saldo * fx),
+                // CARTERA-2c: el activo en cero no trae FX pero su término
+                // (wb * FX = 0) es 0 igualmente.
+                None if cero_sin_cotizacion.contains(&a.activo) => {}
                 None => {
                     saldo_cartera = None;
                     break;
@@ -2742,5 +2819,311 @@ mod cartera2b_tests {
             "pnl {} dif {dif} cota {cota}",
             o.pnl_trading_acum
         );
+    }
+}
+
+#[cfg(test)]
+mod cartera2c_tests {
+    use super::*;
+    use crate::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+    use std::time::{Duration, Instant};
+
+    fn catalogo_vacio() -> CatalogoColateral {
+        CatalogoColateral::con_ventanas(Duration::from_secs(60), Duration::from_secs(60))
+    }
+
+    fn precio(simbolo: &str, activo: &str, index: f64) -> PrecioColateral {
+        PrecioColateral {
+            simbolo: simbolo.to_string(),
+            activo: activo.to_string(),
+            index,
+            bid_buffer: 0.0,
+            ask_buffer: 0.0,
+            bid_rate: index,
+            ask_rate: index,
+            marca_exchange_ms: 1,
+            recibido_mono: Instant::now(),
+            origen: OrigenPrecio::Mercado,
+        }
+    }
+
+    fn catalogo_con_pares() -> CatalogoColateral {
+        let mut c = catalogo_vacio();
+        c.insertar(precio("BTCUSD", "BTC", 50_000.0));
+        c.insertar(precio("USDTUSD", "USDT", 1.0));
+        c
+    }
+
+    fn catalogo_solo_usdt() -> CatalogoColateral {
+        let mut c = catalogo_vacio();
+        c.insertar(precio("USDTUSD", "USDT", 1.0));
+        c
+    }
+
+    fn saldo(wb: f64) -> FilaSaldoActivo {
+        FilaSaldoActivo {
+            wallet_balance: Some(wb),
+            ..FilaSaldoActivo::default()
+        }
+    }
+
+    fn lectura(usdt: f64, btc: Option<f64>) -> LecturaCartera {
+        let mut activos = vec![("USDT".to_string(), saldo(usdt))];
+        if let Some(b) = btc {
+            activos.push(("BTC".to_string(), saldo(b)));
+        }
+        LecturaCartera {
+            activos,
+            posiciones: Some(Vec::new()),
+        }
+    }
+
+    fn equity_de(o: &ObservacionCartera) -> f64 {
+        o.equity.expect("observacion_cartera sin equity")
+    }
+
+    /// CARTERA-2c: con la cartera INCOMPLETA por un activo sin precio
+    /// fresco, la equity usa el valor de la última completa para ese
+    /// activo: ni la parte conocida sola ni un 0 inventado.
+    #[test]
+    fn cartera_incompleta_btc_sin_precio_tras_completa() {
+        let p = PuenteCuenta::new();
+        p.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let completa = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(completa.completa);
+        let techo = equity_de(&completa);
+        // USDT 1000 + BTC 0.5 * 50000 = 26 000 USDT.
+        assert!(mismo_saldo(techo, 26_000.0));
+
+        // Segunda lectura: BTC sigue en cartera, pero el catálogo ya no
+        // trae BTCUSD fresco.
+        p.observar_cartera_rest(&lectura(900.0, Some(0.5)));
+        let obs = p.observacion_cartera(&catalogo_solo_usdt()).expect("obs");
+        assert!(!obs.completa, "BTC sin precio deja la cartera incompleta");
+        assert_eq!(obs.techo, Some(techo));
+        let eq = equity_de(&obs);
+        // estimación = USDT fresco 900 + BTC previo 25000 = 25900, bajo el
+        // techo 26000; NO la parte USDT sola (900) ni 0.
+        assert!(
+            mismo_saldo(eq, 25_900.0),
+            "equity {eq} debia ser 25900 (USDT fresco + BTC previo)"
+        );
+        assert!(!mismo_saldo(eq, 900.0), "no la parte USDT sola: {eq}");
+        assert!(eq > 0.0);
+        assert!(
+            eq <= techo,
+            "la incompleta no supera el techo {techo}: {eq}"
+        );
+    }
+
+    /// CARTERA-2c: si ningún activo sin precio tiene valor previo útil,
+    /// no hay estimación y la equity conserva el techo (nunca 0); sin
+    /// completa previa ni techo, es None.
+    #[test]
+    fn cartera_incompleta_sin_ningun_precio_conserva_techo() {
+        // Completa previa: fija techo y valores previos de USDT y BTC.
+        let p = PuenteCuenta::new();
+        p.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let completa = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(completa.completa);
+        let techo = equity_de(&completa);
+
+        // Nuevo activo ETH sin precio y sin valor previo; el catálogo
+        // queda vacío de precios no-USDT: no hay estimación posible.
+        let mut l = lectura(1_000.0, Some(0.5));
+        l.activos.push(("ETH".to_string(), saldo(5.0)));
+        p.observar_cartera_rest(&l);
+        let obs = p.observacion_cartera(&catalogo_vacio()).expect("obs");
+        assert!(!obs.completa);
+        let eq = equity_de(&obs);
+        // equity = techo conservado, nunca un 0 inventado ni la parte
+        // conocida.
+        assert!(
+            mismo_saldo(eq, techo),
+            "sin estimacion la equity conserva el techo {techo}: {eq}"
+        );
+        assert!(eq > 0.0);
+
+        // Puente sin completa previa: tampoco hay estimación (BTC sin
+        // precio ni previo) ni techo -> equity None, nunca 0.
+        let p2 = PuenteCuenta::new();
+        p2.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let o2 = p2.observacion_cartera(&catalogo_vacio()).expect("obs");
+        assert!(!o2.completa);
+        assert!(
+            o2.equity.is_none(),
+            "sin techo ni estimacion la equity es None: {:?}",
+            o2.equity
+        );
+    }
+
+    /// CARTERA-2c (subcaso 2c): un activo con walletBalance == 0.0 exacto
+    /// y sin posiciones con margen vale 0.0 sin cotización y NO invalida
+    /// la cartera.
+    #[test]
+    fn cartera_activo_en_cero_sin_cotizacion_no_invalida() {
+        let p = PuenteCuenta::new();
+        let mut l = lectura(1_000.0, None);
+        // DAI en cero exacto, sin posiciones, y sin DAIUSD en el catálogo.
+        l.activos.push(("DAI".to_string(), saldo(0.0)));
+        p.observar_cartera_rest(&l);
+        let obs = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(
+            obs.completa,
+            "el activo en cero sin cotizacion no debe invalidar: {:?}",
+            obs.activos
+        );
+        assert!(mismo_saldo(equity_de(&obs), 1_000.0));
+        assert!(obs.saldo_cartera.is_some_and(|s| mismo_saldo(s, 1_000.0)));
+        let dai = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "DAI")
+            .expect("DAI en desglose");
+        assert_eq!(dai.valor_usdt, Some(0.0));
+    }
+
+    /// CARTERA-2c: el mismo activo con saldo > 0 y sin cotización SÍ
+    /// invalida la cartera.
+    #[test]
+    fn cartera_activo_con_saldo_sin_cotizacion_invalida() {
+        let p = PuenteCuenta::new();
+        let mut l = lectura(1_000.0, None);
+        l.activos.push(("DAI".to_string(), saldo(5.0)));
+        p.observar_cartera_rest(&l);
+        let obs = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(
+            !obs.completa,
+            "DAI con saldo y sin cotizacion debe invalidar la cartera"
+        );
+        let dai = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "DAI")
+            .expect("DAI en desglose");
+        assert_eq!(dai.valor_usdt, None);
+        // Sin completa previa ni valor previo de DAI no hay estimación ni
+        // techo: equity None, nunca un 0 inventado.
+        assert!(
+            obs.equity.is_none(),
+            "equity sin estimacion ni techo es None: {:?}",
+            obs.equity
+        );
+    }
+
+    /// CARTERA-2c: `wb == 0.0` con posicion abierta (incluida `upnl` ausente
+    /// o `NaN`) NO es subcaso 2c: exige cotizacion y no pisa el valor previo
+    /// con `0.0` inventado ni con `wb + 0.0`.
+    #[test]
+    fn cartera_activo_en_cero_con_posicion_abierta_o_upnl_invalido() {
+        let p = PuenteCuenta::new();
+        let mut l = lectura(1_000.0, None);
+        l.activos.push(("DAI".to_string(), saldo(0.0)));
+        l.posiciones = Some(vec![FilaPosicionCartera {
+            clave: ("BTCDAI".to_string(), "BOTH".to_string()),
+            margin_asset: Some("DAI".to_string()),
+            cantidad: Some(1.0),
+            upnl: Some(0.0),
+            marca_ms: None,
+        }]);
+        p.observar_cartera_rest(&l);
+        let obs = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(!obs.completa);
+        let dai = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "DAI")
+            .expect("DAI en desglose");
+        assert_eq!(dai.valor_usdt, None);
+        assert!(obs.equity.is_none());
+
+        // Completa previa con USDT=0.0 + uPnL=500.0 + BTC=0.5 (techo=25500).
+        let p2 = PuenteCuenta::new();
+        let mut lc = lectura(0.0, Some(0.5));
+        lc.posiciones = Some(vec![FilaPosicionCartera {
+            clave: ("BTCUSDT".to_string(), "BOTH".to_string()),
+            margin_asset: Some("USDT".to_string()),
+            cantidad: Some(1.0),
+            upnl: Some(500.0),
+            marca_ms: None,
+        }]);
+        p2.observar_cartera_rest(&lc);
+        let c = p2.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(c.completa);
+        assert!(mismo_saldo(equity_de(&c), 25_500.0));
+
+        // Si BTCUSDT llega con upnl=None, USDT=0.0 no activa en_cero ni cae
+        // a 25000.
+        let mut li = lectura(0.0, Some(0.5));
+        li.posiciones = Some(vec![FilaPosicionCartera {
+            clave: ("BTCUSDT".to_string(), "BOTH".to_string()),
+            margin_asset: Some("USDT".to_string()),
+            cantidad: Some(1.0),
+            upnl: None,
+            marca_ms: None,
+        }]);
+        p2.observar_cartera_rest(&li);
+        let obs2 = p2.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(!obs2.completa);
+        assert!(mismo_saldo(equity_de(&obs2), 25_500.0));
+    }
+
+    /// CARTERA-2c: casos limite (activo que estaba en `en_cero` y pasa a
+    /// saldo > 0 sin precio; activo retirado en REST; techo como cota
+    /// superior cuando la estimacion sube; `wb` no finito).
+    #[test]
+    fn cartera_incompleta_casos_limite_retiro_cero_techo_y_nan() {
+        // 1) DAI estaba en cero sin cotizacion al cerrar la completa; luego
+        // USDT baja a 0 y DAI sube a 1000 sin DAIUSD: conserva techo (1000),
+        // nunca cae a 0.
+        let p = PuenteCuenta::new();
+        let mut l0 = lectura(1_000.0, None);
+        l0.activos.push(("DAI".to_string(), saldo(0.0)));
+        p.observar_cartera_rest(&l0);
+        assert!(
+            p.observacion_cartera(&catalogo_con_pares())
+                .expect("obs")
+                .completa
+        );
+        let mut l1 = lectura(0.0, None);
+        l1.activos.push(("DAI".to_string(), saldo(1_000.0)));
+        p.observar_cartera_rest(&l1);
+        let o1 = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(!o1.completa);
+        assert!(mismo_saldo(equity_de(&o1), 1_000.0));
+
+        // 2) Activo retirado en REST durante una incompleta no suma su valor
+        // viejo; estimacion > techo se acota al techo; wb NaN usa el previo.
+        let p2 = PuenteCuenta::new();
+        let mut cat = catalogo_con_pares();
+        cat.insertar(precio("ETHUSD", "ETH", 3_000.0));
+        let mut l2 = lectura(1_000.0, Some(0.5));
+        l2.activos.push(("ETH".to_string(), saldo(1.0)));
+        p2.observar_cartera_rest(&l2);
+        let comp = p2.observacion_cartera(&cat).expect("obs");
+        assert!(mismo_saldo(equity_de(&comp), 29_000.0));
+
+        let mut l_sin_btc = lectura(1_000.0, None);
+        l_sin_btc.activos.push(("ETH".to_string(), saldo(1.0)));
+        p2.observar_cartera_rest(&l_sin_btc);
+        let o_ret = p2.observacion_cartera(&catalogo_solo_usdt()).expect("obs");
+        assert!(!o_ret.completa);
+        assert!(mismo_saldo(equity_de(&o_ret), 4_000.0));
+
+        // Estimacion por encima del techo y wb NaN.
+        let p3 = PuenteCuenta::new();
+        p3.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        assert!(
+            p3.observacion_cartera(&catalogo_con_pares())
+                .expect("obs")
+                .completa
+        );
+        p3.observar_cartera_rest(&lectura(2_000.0, Some(0.5)));
+        let o_techo = p3.observacion_cartera(&catalogo_solo_usdt()).expect("obs");
+        assert!(mismo_saldo(equity_de(&o_techo), 26_000.0));
+        p3.observar_cartera_rest(&lectura(1_000.0, Some(f64::NAN)));
+        let o_nan = p3.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(!o_nan.completa);
+        assert!(mismo_saldo(equity_de(&o_nan), 26_000.0));
     }
 }
