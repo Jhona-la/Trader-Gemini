@@ -166,6 +166,7 @@ fn test_c2_wave27_connes_kreimer_divergence_veto_propagation() {
         &open_is_long,
     );
 
+    assert!(!report.fracton_topological_report.fracton_collapse_veto);
     assert!(
         report.connes_kreimer_report.connes_kreimer_divergence_veto,
         "Divergencia ultravioleta debe detonar CONNES_KREIMER_DIVERGENCE_VETO"
@@ -245,6 +246,7 @@ fn test_c3_wave27_donaldson_thomas_wall_crossing_veto_propagation() {
         &open_is_long,
     );
 
+    assert!(!report.fracton_topological_report.fracton_collapse_veto);
     assert!(
         report
             .donaldson_thomas_report
@@ -329,6 +331,7 @@ fn test_c4_wave27_asymptotic_safety_singularity_veto_propagation() {
         &open_is_long,
     );
 
+    assert!(!report.fracton_topological_report.fracton_collapse_veto);
     assert!(
         report
             .asymptotic_safety_report
