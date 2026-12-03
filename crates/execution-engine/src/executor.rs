@@ -349,6 +349,9 @@ pub struct OrderExecutor {
     max_orders_10s: AtomicUsize,
     max_orders_1m: AtomicUsize,
     kill_switch: AtomicBool,
+    /// KILL1-b: latch exclusivo de latencia; permite rearmar en demo/testnet
+    /// sin tocar otras causas armadas en `kill_switch`.
+    kill_switch_latencia: AtomicBool,
     /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente `mcT_`) de cada padre maker, por su
     /// identidad: el host atribuye padre e hija por su evidencia terminal, sin inferirla.
     hijas_maker: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -535,6 +538,7 @@ impl OrderExecutor {
             max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
             max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
+            kill_switch_latencia: AtomicBool::new(false),
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
@@ -629,8 +633,11 @@ impl OrderExecutor {
             previo.registry(),
             Some(Arc::clone(&arena)),
         );
-        if previo.is_kill_switch_active() {
+        if previo.tiene_latch_no_latencia() {
             nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
         }
         if nuevo.client.get_base_url() != previo.client.get_base_url() {
             return (nuevo, HerenciaDeCuota::OtraUrl);
@@ -661,8 +668,11 @@ impl OrderExecutor {
         mut nuevo: Self,
         arena: std::sync::Arc<quantum_arena::GlobalArena>,
     ) -> (Self, HerenciaDeCuota) {
-        if previo.is_kill_switch_active() {
+        if previo.tiene_latch_no_latencia() {
             nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if previo.tiene_latch_latencia() {
+            nuevo.kill_switch_latencia.store(true, Ordering::SeqCst);
         }
         if nuevo.client.get_base_url() != previo.client.get_base_url() {
             return (nuevo, HerenciaDeCuota::OtraUrl);
@@ -1142,19 +1152,46 @@ impl OrderExecutor {
         (cancelled, all_purged)
     }
 
-    /// FASE 13: Emergency Flatten All. Cierra todas las posiciones y además
-    /// purga las órdenes de los símbolos sin posición (`aplanar_cuenta`).
+    /// Cierra las posiciones y cancela las ordenes remotas que sigan abiertas.
     pub async fn flatten_all_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(true).await
     }
 
-    /// I-10 (N19): el mismo aplanado sin el barrido de huérfanas, para los
-    /// reintentos del sistema inmune. El barrido recorre todos los símbolos
-    /// sin posición de positionRisk (dos cancelaciones cada uno) y el primer
-    /// intento ya lo hizo; repetirlo en cada reintento alargaba el intento, y
-    /// con él el tiempo en que el vigilante no puede auditar.
+    /// Cierra posiciones y sus protecciones confirmadas, sin buscar ordenes huerfanas.
     pub async fn flatten_open_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(false).await
+    }
+
+    /// Purga los simbolos que tienen ordenes abiertas una vez confirmada la cuenta plana.
+    async fn purgar_ordenes_de_cuenta_plana(&self) -> Result<usize, String> {
+        if self.is_paper_trading {
+            return Ok(0);
+        }
+        // I-14 (N34): el listado precede a la lectura de posiciones que
+        // autoriza el barrido. Un error en cualquier lectura impide purgar.
+        let regulares = self.fetch_all_open_orders().await?;
+        let condicionales = self.fetch_all_open_algo_orders().await?;
+        if self
+            .fetch_position_risk()
+            .await?
+            .iter()
+            .any(|p| p.position_amt != 0.0)
+        {
+            return Err("SHUTDOWN_POSICIONES_RESIDUALES".into());
+        }
+        let simbolos = simbolos_con_ordenes(regulares, condicionales);
+        let api_secret = self.api_secret.load();
+        let mut canceladas = 0;
+        for simbolo in simbolos {
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(&simbolo, &api_secret)
+                .await;
+            if !purgada {
+                return Err(format!("SHUTDOWN_PURGA_PENDIENTE: {simbolo}"));
+            }
+            canceladas += cantidad;
+        }
+        Ok(canceladas)
     }
 
     /// F1-027 (Protocolo X-009): Cierra PRIMERO cada posición abierta para que la protección
@@ -1220,16 +1257,11 @@ impl OrderExecutor {
 
         let entries = self.fetch_position_risk().await?;
         let open_positions: Vec<_> = entries.iter().filter(|p| p.is_open()).cloned().collect();
-        let sin_posicion = if barrer_huerfanas {
-            simbolos_sin_posicion(&entries)
-        } else {
-            Vec::new()
-        };
-
         let mut closed = 0usize;
         let mut cancelled = 0usize;
         let mut unclosed_symbols = Vec::new();
         let mut unpurged_symbols = Vec::new();
+        let mut cerrados_con_ordenes = std::collections::BTreeSet::new();
 
         // 1) Cerrar PRIMERO cada posición abierta.
         for p in &open_positions {
@@ -1583,35 +1615,24 @@ impl OrderExecutor {
 
             if position_closed {
                 closed += 1;
-                // F1-027: Sólo purgar brackets de ESTE símbolo una vez que el cierre aterrizó
-                let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(&p.symbol, &api_secret).await;
-                cancelled += sym_canc;
-                if !purged {
-                    unpurged_symbols.push(p.symbol.clone());
-                    quantum_arena::protection_health::mark_dirty();
-                }
+                cerrados_con_ordenes.insert(p.symbol.as_str());
             } else {
                 // F1-027: Si el cierre falló, NO purgar protección (evitar posición desnuda)
                 unclosed_symbols.push(p.symbol.clone());
             }
         }
 
-        // Purgar brackets de símbolos sin posiciones abiertas (órdenes huérfanas)
-        // N5 (CL-179): el barrido es limpieza, no protección: cada símbolo pasa
-        // por el tramo de lectura antes de sus dos cancelaciones críticas, para
-        // que no gaste la franja reservada a cierres y protección. Lo que no
-        // entra queda sin purgar y marca la protección sucia.
-        for sym in &sin_posicion {
-            if let Err(e) = self.check_exit_rate_limits(self.get_synced_timestamp(), Tramo::Lectura) {
-                println!("⚠️ [FLATTEN] barrido de huérfanas sin cuota en {}: {}", sym, e);
-                unpurged_symbols.push(sym.clone());
-                quantum_arena::protection_health::mark_dirty();
+        // En hedge las dos piernas comparten simbolo; conservar sus brackets si alguna sigue viva.
+        for simbolo in cerrados_con_ordenes {
+            if unclosed_symbols.iter().any(|abierto| abierto == simbolo) {
                 continue;
             }
-            let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(sym, &api_secret).await;
-            cancelled += sym_canc;
-            if !purged {
-                unpurged_symbols.push(sym.clone());
+            let (cantidad, purgada) = self
+                .cancel_symbol_orders_and_brackets(simbolo, &api_secret)
+                .await;
+            cancelled += cantidad;
+            if !purgada {
+                unpurged_symbols.push(simbolo.to_string());
                 quantum_arena::protection_health::mark_dirty();
             }
         }
@@ -1624,14 +1645,15 @@ impl OrderExecutor {
             );
         }
 
-        if !unclosed_symbols.is_empty() {
-            Err(format!(
-                "FLATTEN_INCOMPLETE: {} posiciones no pudieron cerrarse: {:?}",
-                unclosed_symbols.len(),
-                unclosed_symbols
-            ))
-        } else {
+        if unclosed_symbols.is_empty() && unpurged_symbols.is_empty() {
+            if barrer_huerfanas {
+                cancelled += self.purgar_ordenes_de_cuenta_plana().await?;
+            }
             Ok((cancelled, closed))
+        } else {
+            Err(format!(
+                "FLATTEN_INCOMPLETE: posiciones abiertas={unclosed_symbols:?}, purga pendiente={unpurged_symbols:?}"
+            ))
         }
     }
 
@@ -1935,15 +1957,54 @@ impl OrderExecutor {
         self.kill_switch.store(false, Ordering::SeqCst);
     }
 
+    /// KILL1-b: arma el latch propio del ejecutor exclusivamente por latencia
+    /// (sin tocar `self.kill_switch`, reservado a causas fijas o patrimoniales).
+    pub fn trigger_kill_switch_por_latencia(&self) {
+        self.kill_switch_latencia.store(true, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: suelta unicamente el latch por latencia de este ejecutor tras
+    /// verificacion de recuperacion; nunca suelta `self.kill_switch`.
+    pub fn soltar_latch_latencia(&self) {
+        self.kill_switch_latencia.store(false, Ordering::SeqCst);
+    }
+
+    /// KILL1-b: `true` si este ejecutor tiene armado un latch no perteneciente
+    /// a latencia (operador, X-009, patrimonial, shutdown o disparo directo).
+    pub fn tiene_latch_fijo_propio(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+    }
+
+    fn tiene_latch_no_latencia(&self) -> bool {
+        self.kill_switch.load(Ordering::Acquire)
+            || self.arena.load_full().is_some_and(|arena| {
+                arena.kill_switch_active.load(Ordering::Acquire)
+                    && (!arena.latch_latencia.load(Ordering::Acquire)
+                        || arena.latch_global_fijo.load(Ordering::Acquire)
+                        || arena.latch_degradacion.load(Ordering::Acquire)
+                        || arena.latch_capital_cero.load(Ordering::Acquire)
+                        || arena.latch_patrimonial.load(Ordering::Acquire) != 0)
+            })
+    }
+
+    fn tiene_latch_latencia(&self) -> bool {
+        self.kill_switch_latencia.load(Ordering::Acquire)
+            || self
+                .arena
+                .load_full()
+                .is_some_and(|arena| arena.latch_latencia.load(Ordering::Acquire))
+    }
+
     /// N58: el latch que frena las entradas. Es el de este ejecutor o el de su
     /// arena (`GlobalArena::kill_switch_active`), leído en cada consulta. Así un
     /// latch que la arena recibe después de construir el ejecutor también lo
     /// frena: el sistema inmune durante un cambio en caliente, el núcleo con el
     /// capital agotado o la degradación del demonio de evolución. Ninguno se
-    /// desarma hasta reiniciar.
+    /// desarma hasta reiniciar (salvo `kill_switch_latencia` bajo KILL1-b en demo).
     #[inline(always)]
     fn latch_armado(&self) -> bool {
         self.kill_switch.load(Ordering::Relaxed)
+            || self.kill_switch_latencia.load(Ordering::Relaxed)
             || self
                 .arena
                 .load_full()
@@ -2379,6 +2440,80 @@ impl OrderExecutor {
         res
     }
 
+    /// CARTERA-1 (F1 sombra): lectura pública de `GET /fapi/v1/assetIndex`,
+    /// el índice de colateral del Multi-Assets Mode. Mismo patrón, firma y
+    /// manejo de errores que la lectura de cuenta (`fetch_account_lectura`):
+    /// sello de reloj sincronizado, cupo del tramo `Lectura`, URL armada en
+    /// `ZeroAllocBuffer`, firma HMAC y `get_payload_account` con su
+    /// reintento readmitido. NO se llama desde ningún camino de decisión:
+    /// en F1 es sombra y CARTERA-2 lo cablea. Devuelve las filas parseadas
+    /// (`crate::colateral_index::PrecioColateral`); el catálogo con sus
+    /// ventanas de frescura lo arma quien lo consuma.
+    pub async fn obtener_asset_index(
+        &self,
+    ) -> Result<Vec<crate::colateral_index::PrecioColateral>, String> {
+        let timestamp = self.get_synced_timestamp();
+
+        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
+
+        let mut buf = ZeroAllocBuffer::new();
+        buf.push_str(self.client.get_base_url());
+        buf.push_str("/fapi/v1/assetIndex?");
+        let payload_start = buf.as_str().len();
+
+        buf.push_str("timestamp=");
+        buf.push_u64(timestamp);
+
+        let mut sig_buf = [0u8; 64];
+        let payload = &buf.as_str()[payload_start..];
+        let api_secret = self.api_secret.load();
+        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
+        // La firma HMAC son 64 dígitos hex ASCII: UTF-8 válido siempre; si
+        // aun así fallara, es error de firma, no un pánico (RB-P1).
+        let signature =
+            std::str::from_utf8(&sig_buf).map_err(|_| "firma HMAC no UTF-8".to_string())?;
+        buf.push_str("&signature=");
+        buf.push_str(signature);
+
+        match self.get_payload_account(buf.as_str(), &cupo).await {
+            Ok((limits, text)) => {
+                self.update_limits(&limits);
+                crate::colateral_index::parsear_asset_index_rest(&text)
+                    .map_err(|e| format!("{e}. Response /fapi/v1/assetIndex: {text}"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// CARTERA-3a (F1 sombra): UNA sola petición `GET /fapi/v2/account` de la
+    /// que salen las dos lecturas: la operativa (`LecturaCuenta`, la de
+    /// siempre) y la completa de cartera (`CuentaCartera`, parseada del
+    /// MISMO cuerpo crudo que `fetch_account_lectura` guarda en
+    /// `ultimo_texto_cuenta`). Misma guarda de generación que
+    /// `fetch_saldo_venue`: el texto sólo se toma si esta llamada lo renovó.
+    /// La cartera es `Option`: si el cuerpo no está o no parsea, la lectura
+    /// operativa sigue siendo válida y la sombra queda INCOMPLETA (nunca se
+    /// tumba el arranque por la sombra).
+    pub async fn fetch_account_cartera_completa(
+        &self,
+    ) -> Result<
+        (
+            crate::puente_cuenta::LecturaCuenta,
+            Option<crate::execution_evidence::CuentaCartera>,
+        ),
+        String,
+    > {
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await?;
+        let cartera = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes)
+            .and_then(|text| crate::execution_evidence::parse_account_cartera(&text).ok());
+        Ok((lectura, cartera))
+    }
+
     /// N41 b (CL-204): la URL firmada `url` con `timestamp` = `ahora` y su
     /// firma nueva. El reintento de get_payload_account salía con la misma
     /// URL: tras un plazo de 5 s agotado, su hora ya había pasado el
@@ -2627,6 +2762,15 @@ impl OrderExecutor {
         // 3. Descarga de exchangeInfo y actualización de caché positiva
         let descarga = self.fetch_all_symbol_filters().await;
         let frenada = matches!(&descarga, Err(e) if Self::descarga_frenada(e));
+        // I-14: el error del paso 5 empieza por el del freno que paró esta
+        // descarga: su rechazo local (RATE_BRAKE, RATE_LIMIT_COOLDOWN) o el
+        // 429/418 de la propia respuesta. La cuota no la para (CL-184). Sin
+        // él, el vigilante tomaba una descarga frenada por un fallo de
+        // lectura y doblaba su espera.
+        let freno = match &descarga {
+            Err(e) if crate::freno_temporal::es_freno_temporal(e) => Some(e.clone()),
+            _ => None,
+        };
         if let Ok(filters) = descarga {
             let res = filters.get(symbol).copied();
             self.symbol_filters.store(Arc::new(filters));
@@ -2672,10 +2816,14 @@ impl OrderExecutor {
             }
         }
 
-        Err(format!(
+        let desconocido = format!(
             "filtro de precisión desconocido para {symbol}: ni exchangeInfo ni el \
              registro de símbolos lo aportan; no se opera con los pasos de otro símbolo"
-        ))
+        );
+        match freno {
+            Some(e) => Err(format!("{e}; {desconocido}")),
+            None => Err(desconocido),
+        }
     }
 
     /// N20 (CL-195): la descarga de exchangeInfo de esta llamada la paró el
@@ -4779,7 +4927,6 @@ impl ExecutionProvider for OrderExecutor {
         symbol: &str,
         is_long: bool,
     ) -> Result<usize, String> {
-        let pos_side = if is_long { "LONG" } else { "SHORT" };
         let open_algo = self.fetch_open_algo_orders(symbol).await?;
         let hedge = self.is_hedge_mode.load(Ordering::SeqCst);
         let mut canceled = 0;
@@ -4789,9 +4936,9 @@ impl ExecutionProvider for OrderExecutor {
             // exchange no lo informa y sólo existe una posición por símbolo, así
             // que la pierna es nuestra; en modo hedge un vacío es DESCONOCIDO y
             // cancelarlo podía dejar desnuda la posición del lado contrario.
-            let matches_side = a.position_side == pos_side
-                || a.position_side == "BOTH"
-                || (a.position_side.is_empty() && !hedge);
+            // I-14 (N34): el vigilante usa el mismo predicado para saber qué
+            // piernas canceló una purga pendiente.
+            let matches_side = crate::vigilante::pierna_del_lado(&a.position_side, is_long, hedge);
             if a.position_side.is_empty() && hedge {
                 fallidas.push(format!(
                     "{} sin positionSide en modo hedge (algoId {}) — no se cancela a ciegas",
@@ -5182,24 +5329,15 @@ fn tras_ack_de_cierre(ack: &OrderAck, cantidad: f64) -> TrasCierre {
     }
 }
 
-/// N5 (CL-178): símbolos de positionRisk sin ninguna fila abierta, cada uno
-/// UNA vez y en el orden en que aparecen. En hedge la respuesta trae una fila
-/// LONG y otra SHORT por símbolo: antes el barrido de huérfanas purgaba dos
-/// veces cada símbolo plano (dos DELETE y dos cancelaciones algo de más).
-fn simbolos_sin_posicion(
-    entries: &[crate::reconciliation::PositionRiskEntry],
-) -> Vec<String> {
-    let abiertos: std::collections::HashSet<&str> = entries
-        .iter()
-        .filter(|p| p.is_open())
-        .map(|p| p.symbol.as_str())
-        .collect();
-    let mut vistos = std::collections::HashSet::new();
-    entries
-        .iter()
-        .map(|p| p.symbol.as_str())
-        .filter(|s| !abiertos.contains(s) && vistos.insert(*s))
-        .map(str::to_owned)
+/// Cada simbolo con una orden observada se cancela una sola vez, incluso si tiene ambos tipos.
+fn simbolos_con_ordenes(
+    regulares: Vec<OrderAck>,
+    condicionales: Vec<crate::order_types::OpenAlgoOrder>,
+) -> std::collections::BTreeSet<String> {
+    regulares
+        .into_iter()
+        .map(|orden| orden.symbol)
+        .chain(condicionales.into_iter().map(|orden| orden.symbol))
         .collect()
 }
 
@@ -5949,30 +6087,24 @@ mod tests_n5b {
         assert!(!brazo.contains("position_closed = true"), "el error no cierra la posición");
     }
 
-    fn fila(simbolo: &str, lado: &str, cantidad: &str) -> String {
-        format!(r#"{{"symbol":"{simbolo}","positionSide":"{lado}","positionAmt":"{cantidad}"}}"#)
-    }
-
-    /// RED antes de CL-178: en hedge positionRisk trae una fila por lado y el
-    /// barrido de huérfanas purgaba dos veces cada símbolo plano.
     #[test]
-    fn n5b_barrido_sin_duplicados() {
-        let json = format!(
-            "[{},{},{},{},{},{}]",
-            fila("BTCUSDT", "LONG", "0"),
-            fila("BTCUSDT", "SHORT", "0"),
-            fila("ETHUSDT", "LONG", "0.5"),
-            fila("ETHUSDT", "SHORT", "0"),
-            fila("SOLUSDT", "BOTH", "0"),
-            fila("ADAUSDT", "BOTH", "-3"),
-        );
-        let entries: Vec<crate::reconciliation::PositionRiskEntry> =
-            serde_json::from_str(&json).unwrap_or_default();
-        assert_eq!(entries.len(), 6);
+    fn kill2r2_purga_solo_simbolos_con_ordenes_remotas_y_sin_duplicados() {
+        let regular = |symbol: &str| OrderAck {
+            symbol: symbol.to_string(),
+            ..OrderAck::default()
+        };
+        let algo = |symbol: &str| crate::order_types::OpenAlgoOrder {
+            symbol: symbol.to_string(),
+            ..serde_json::from_str("{}").expect("fixture de orden condicional")
+        };
+        let regulares = vec![regular("BTCUSDT"), regular("BTCUSDT")];
+        let condicionales = vec![algo("BTCUSDT"), algo("SOLUSDT")];
+        let objetivos = simbolos_con_ordenes(regulares, condicionales);
         assert_eq!(
-            simbolos_sin_posicion(&entries),
-            vec!["BTCUSDT".to_string(), "SOLUSDT".to_string()]
+            objetivos.into_iter().collect::<Vec<_>>(),
+            ["BTCUSDT".to_string(), "SOLUSDT".to_string()]
         );
+        assert!(simbolos_con_ordenes(Vec::new(), Vec::new()).is_empty());
     }
 
     /// El freno de CL-178 es el mismo que ya aplicaban las salidas: el
@@ -6255,14 +6387,13 @@ mod tests_n5c {
 
         let aplanado = cuerpo("aplanar_cuenta");
         assert_eq!(aplanado.matches("Tramo::Critica(crate::binance_api::COSTE_ORDEN)").count(), 2);
-        let barrido = aplanado.split("for sym in &sin_posicion {").nth(1).unwrap_or("");
-        assert!(
-            barrido
-                .split("self.cancel_symbol_orders_and_brackets(")
-                .next()
-                .is_some_and(|antes| antes.contains("Tramo::Lectura")),
-            "el barrido pasa por el tramo de lectura"
-        );
+        assert!(aplanado.contains("self.purgar_ordenes_de_cuenta_plana().await?"));
+        let barrido = cuerpo("purgar_ordenes_de_cuenta_plana");
+        assert!(barrido.contains("fetch_all_open_orders()"));
+        assert!(barrido.contains("fetch_all_open_algo_orders()"));
+        assert!(barrido.contains("simbolos_con_ordenes(regulares, condicionales)"));
+        assert!(!barrido.contains("sin_posicion"));
+        assert!(barrido.contains("cancel_symbol_orders_and_brackets"));
 
         let oco = cuerpo("execute_oco_order");
         let suelta = oco.find("drop(cupo);").unwrap_or(usize::MAX);
@@ -6993,6 +7124,8 @@ pub(crate) mod tests_n20 {
             "aplanar_cuenta",
             "fetch_income_page",
             "fetch_position_risk",
+            // CARTERA-1: GET /fapi/v1/assetIndex (catalogo de colateral).
+            "obtener_asset_index",
             "fetch_open_algo_orders_inner",
             "fetch_open_orders_inner",
             "fetch_open_positions",
@@ -7202,6 +7335,40 @@ pub(crate) mod tests_n20 {
         let r = ex.get_symbol_filter("CL195SINSPECUSDT").now_or_never();
         assert!(matches!(r, Some(Err(_))), "{r:?}");
         assert_eq!(ex.negative_symbol_cache_len(), 1, "el mapa guardado prueba la ausencia");
+    }
+
+    /// RED antes de I-14 (cuarta revisión): sin spec en el registro y sin
+    /// exchangeInfo guardado, la descarga que para el freno daba el texto
+    /// genérico del paso 5, y el vigilante lo contaba como un fallo de
+    /// lectura (espera doblada) y no como el freno que se libera solo. El
+    /// error empieza ahora por el del freno, también tras un 429 respondido.
+    #[tokio::test]
+    async fn i14_el_filtro_frenado_conserva_el_texto_del_freno() {
+        for error in [
+            "HTTP_418_IP_BANNED retry_after=300",
+            "HTTP_429_RATE_LIMITED retry_after=30",
+        ] {
+            let ex = ex();
+            ex.handle_rate_limit_error(error);
+            let r = ex.get_symbol_filter("I14SINSPECUSDT").now_or_never();
+            assert!(
+                matches!(&r, Some(Err(e)) if crate::freno_temporal::es_freno_temporal(e)
+                    && e.contains("filtro de precisión desconocido para I14SINSPECUSDT")),
+                "{error}: {r:?}"
+            );
+            let Some(Err(e)) = r else { return };
+            let mut lecturas = crate::vigilante::Lecturas::new();
+            lecturas.error("I14SINSPECUSDT", &e);
+            let mut reintento = crate::vigilante::ReintentoLectura::new();
+            assert_eq!(
+                reintento.cerrar(1, 0, &lecturas),
+                crate::vigilante::Cierre::Frenada {
+                    seguidas: 1,
+                    fallo: None
+                },
+                "{e}"
+            );
+        }
     }
 
     /// CL-195: los prefijos que `descarga_frenada` reconoce (el freno, la
@@ -8108,7 +8275,7 @@ mod tests_n23 {
         assert!(!c.contains("check_backoff("), "readmitir ya mira el freno");
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
         let llamadas = produccion.matches("self.get_payload_account(").count();
-        assert_eq!(llamadas, 10);
+        assert_eq!(llamadas, 11);
         assert_eq!(produccion.matches("self.get_payload_account(buf.as_str(), &cupo)").count(), llamadas);
     }
 
@@ -8641,11 +8808,10 @@ mod tests_lote18 {
         wires: Vec<String>,
         hedge: bool,
     ) -> (Option<Result<(usize, usize), String>>, Vec<String>) {
-        aplanar_con(wires, hedge, true).await
+        aplanar_con(wires, hedge, false).await
     }
 
-    /// Como `aplanar`; sin `barrer`, el aplanado de los reintentos del
-    /// inmune (`flatten_open_positions`).
+    /// Las pruebas de ACK se limitan a las posiciones. La purga posterior se prueba aparte.
     async fn aplanar_con(
         wires: Vec<String>,
         hedge: bool,
@@ -8953,37 +9119,74 @@ mod tests_lote18 {
         );
     }
 
-    /// I-10: el aplanado de los reintentos del inmune cierra y purga como el
-    /// total, pero no barre los símbolos sin posición.
     #[tokio::test]
-    async fn i10_el_aplanado_de_los_reintentos_no_barre_los_simbolos_planos() {
-        let wires = || {
-            let mut w = vec![
-                modo(false),
-                ok(concat!(
-                    r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.010"},"#,
-                    r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
-                )),
-                llenada("SELL", "0.010"),
-                purgada(),
-                purgada(),
-            ];
-            w.extend((0..4).map(|_| purgada()));
-            w
+    async fn kill2r2_aplanado_repite_la_purga_fallida_sin_cancelar_simbolos_planos() {
+        let planas = || {
+            ok(concat!(
+                r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0"},"#,
+                r#"{"symbol":"ETHUSDT","positionSide":"BOTH","positionAmt":"0"}]"#
+            ))
         };
-        let (r, lineas) = aplanar_con(wires(), false, true).await;
-        assert!(matches!(r, Some(Ok((4, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 7, "{lineas:#?}");
+        let ordenes = || {
+            ok(r#"[{"orderId":7,"clientOrderId":"pendiente","symbol":"BTCUSDT","status":"NEW"}]"#)
+        };
+        let intento = |cancelacion| {
+            [
+                modo(false),
+                planas(),
+                ordenes(),
+                ok("[]"),
+                planas(),
+                cancelacion,
+                purgada(),
+            ]
+        };
+        let wires = intento(respuesta(
+            "400 Bad Request",
+            "Content-Type: application/json\r\n",
+            r#"{"code":-2010,"msg":"fallo local de cancelacion"}"#,
+        ))
+        .into_iter()
+        .chain(intento(purgada()))
+        .collect();
+        let (base, bitacora, servidor) = servidor(wires).await.expect("servidor local");
+        let ex = ejecutor(&base, false);
+        let ambos = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::aplanado_inmune::TECHO_ESPERA_MS),
+            async {
+                let primero = ex.flatten_all_positions().await;
+                let segundo = ex.flatten_all_positions().await;
+                (primero, segundo)
+            },
+        )
+        .await;
+        servidor.abort();
+        let _ = servidor.await;
+        let (primero, segundo) = ambos.expect("plazo");
+        assert!(matches!(primero, Err(e) if e.contains("SHUTDOWN_PURGA_PENDIENTE: BTCUSDT")));
+        assert_eq!(segundo, Ok((2, 0)));
+        let lineas = bitacora.lock().expect("bitacora");
+        let borrados: Vec<_> = lineas
+            .iter()
+            .filter(|linea| linea.starts_with("DELETE "))
+            .collect();
+        assert_eq!(borrados.len(), 4, "{lineas:#?}");
         assert!(
-            lineas[5].contains("symbol=ETHUSDT") && lineas[6].contains("symbol=ETHUSDT"),
-            "el aplanado total barre ETHUSDT: {lineas:#?}"
+            borrados
+                .iter()
+                .all(|linea| linea.contains("symbol=BTCUSDT")),
+            "{lineas:#?}"
         );
-        let (r, lineas) = aplanar_con(wires(), false, false).await;
-        assert!(matches!(r, Some(Ok((2, 1)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 5, "{lineas:#?}");
-        assert!(
-            lineas.iter().all(|l| !l.contains("ETHUSDT")),
-            "sin barrido: {lineas:#?}"
+        assert_eq!(
+            lineas.iter().filter(|l| l.contains("/openOrders?")).count(),
+            2
+        );
+        assert_eq!(
+            lineas
+                .iter()
+                .filter(|l| l.contains("/openAlgoOrders?"))
+                .count(),
+            2
         );
     }
 
@@ -9059,16 +9262,14 @@ mod tests_lote18 {
             rechazo_2022(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.015")]),
             llenada("BUY", "0.015"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, registrado).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 10, "ni un envío de más: {lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 8, "un barrido por simbolo: {lineas:#?}");
         let reenvio = &lineas[4];
         assert!(reenvio.contains("/fapi/v1/order?"), "{reenvio}");
         assert!(
@@ -9084,7 +9285,7 @@ mod tests_lote18 {
             "hedge no lleva reduceOnly: {reenvio}"
         );
         assert!(
-            lineas[7].contains("side=SELL&positionSide=LONG"),
+            lineas[5].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }
@@ -9290,16 +9491,14 @@ mod tests_lote18 {
             inexistente(),
             filas(&[("LONG", "0.010"), ("SHORT", "-0.020")]),
             llenada("BUY", "0.020"),
-            purgada(),
-            purgada(),
             llenada("SELL", "0.010"),
             purgada(),
             purgada(),
         ];
         wires.extend((0..3).map(|_| llenada("SELL", "0.010")));
         let (r, lineas) = aplanar(wires, true).await;
-        assert!(matches!(r, Some(Ok((4, 2)))), "{r:?} {lineas:#?}");
-        assert_eq!(lineas.len(), 11, "{lineas:#?}");
+        assert!(matches!(r, Some(Ok((2, 2)))), "{r:?} {lineas:#?}");
+        assert_eq!(lineas.len(), 9, "{lineas:#?}");
         let reenvio = &lineas[5];
         assert!(reenvio.contains("side=BUY&positionSide=SHORT"), "{reenvio}");
         assert!(
@@ -9307,7 +9506,7 @@ mod tests_lote18 {
             "{reenvio}"
         );
         assert!(
-            lineas[8].contains("side=SELL&positionSide=LONG"),
+            lineas[6].contains("side=SELL&positionSide=LONG"),
             "{lineas:#?}"
         );
     }
@@ -9914,6 +10113,26 @@ mod tests_n26 {
         // Cualquier ejecutor con esa arena, no sólo el sucesor.
         let otro = previo_con(&arena);
         assert!(otro.is_kill_switch_active());
+    }
+
+    #[test]
+    fn kill1b_latch_latencia_cruza_relevo_y_se_suelta_sin_tocar_otra_causa() {
+        let t = T0 + 1;
+        let arena = self::arena();
+        let previo = previo_con(&arena);
+        arena.latch_latencia.store(true, Ordering::SeqCst);
+        arena.kill_switch_active.store(true, Ordering::SeqCst);
+        previo.trigger_kill_switch_por_latencia();
+        let nuevo = sucesor(&previo, &arena);
+        assert!(nuevo.is_kill_switch_active());
+        assert!(!nuevo.tiene_latch_fijo_propio());
+        assert!(matches!(nuevo.check_rate_limits(t), Err(ref e) if e.starts_with("KILL SWITCH")));
+
+        // Si otra causa fija también disparó (`trigger_kill_switch()`), soltar latencia no la desarma.
+        nuevo.trigger_kill_switch();
+        nuevo.soltar_latch_latencia();
+        assert!(nuevo.tiene_latch_fijo_propio());
+        assert!(nuevo.is_kill_switch_active());
     }
 
     /// El limitador local de entradas y las cachés son de cada ejecutor: el

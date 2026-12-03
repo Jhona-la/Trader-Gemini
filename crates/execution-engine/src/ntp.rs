@@ -202,6 +202,7 @@ pub struct EstadoReloj {
     proyeccion: NtpKalmanFilter,
     ancla: Option<(i64, Instant)>,
     rechazadas_seguidas: u64,
+    ultimo_acepte_mono: Option<Instant>,
 }
 
 impl Default for EstadoReloj {
@@ -217,6 +218,7 @@ impl EstadoReloj {
             proyeccion: NtpKalmanFilter::new(),
             ancla: None,
             rechazadas_seguidas: 0,
+            ultimo_acepte_mono: None,
         }
     }
 
@@ -227,6 +229,24 @@ impl EstadoReloj {
     pub fn fijar_ancla(&mut self, ancla_srv_ms: i64, ancla_mono: Instant) {
         self.ancla = Some((ancla_srv_ms, ancla_mono));
         self.proyeccion = NtpKalmanFilter::new();
+    }
+
+    /// Proyección monótona de la hora actual del servidor (ms) usando el ancla
+    /// y la corrección filtrada vigente.
+    pub fn proyeccion_ahora_ms(&self, correccion_ms: i64, ahora: Instant) -> Option<i64> {
+        self.ancla.map(|(ancla_srv, ancla_mono)| {
+            let transcurrido_ms =
+                i64::try_from(ahora.saturating_duration_since(ancla_mono).as_millis())
+                    .unwrap_or(i64::MAX);
+            ancla_srv
+                .saturating_add(correccion_ms)
+                .saturating_add(transcurrido_ms)
+        })
+    }
+
+    /// Instante monótono de la última corrección aceptada (KILL1-b).
+    pub fn ultimo_acepte_mono(&self) -> Option<Instant> {
+        self.ultimo_acepte_mono
     }
 
     /// Procesa una medición. `t0` y `t1` son el reloj de pared local (ms Unix)
@@ -263,6 +283,9 @@ impl EstadoReloj {
             self.proyeccion
                 .update_contra_proyeccion(rtt_monotono, cruda)
         });
+        if aceptada && correccion_ms.is_some() {
+            self.ultimo_acepte_mono = Some(recibido);
+        }
         Some(MuestraNtp {
             aceptadas: self.pared.sample_count,
             aceptada,
@@ -328,6 +351,25 @@ impl SincronizadorUnico {
             Err(envenenado) => envenenado.into_inner(),
         };
         reloj.fijar_ancla(ancla_srv_ms, ancla_mono);
+    }
+
+    /// Hora actual proyectada del servidor (ms) usando el ancla del host y
+    /// `correccion_ms` (KILL1-a).
+    pub fn proyeccion_ahora_ms(&self, correccion_ms: i64) -> Option<i64> {
+        let reloj = match self.estado.lock() {
+            Ok(guardia) => guardia,
+            Err(envenenado) => envenenado.into_inner(),
+        };
+        reloj.proyeccion_ahora_ms(correccion_ms, Instant::now())
+    }
+
+    /// Instante monótono de la última corrección NTP aceptada (KILL1-b).
+    pub fn ultimo_acepte_mono(&self) -> Option<Instant> {
+        let reloj = match self.estado.lock() {
+            Ok(guardia) => guardia,
+            Err(envenenado) => envenenado.into_inner(),
+        };
+        reloj.ultimo_acepte_mono()
     }
 }
 
@@ -494,5 +536,32 @@ mod tests {
         // El filtro debió rechazar la medición y mantener el estado previo (100ms)
         assert_eq!(outlier_offset, Some(100));
         assert_eq!(kf.current_offset(), Some(100));
+    }
+
+    #[test]
+    fn kill1a_proyeccion_ahora_y_ultimo_acepte_se_actualizan() {
+        let sync = SincronizadorUnico::new();
+        assert_eq!(sync.proyeccion_ahora_ms(0), None);
+        assert!(sync.ultimo_acepte_mono().is_none());
+
+        let t0_mono = Instant::now();
+        sync.fijar_ancla(1_000_000, t0_mono);
+        assert!(sync.proyeccion_ahora_ms(25).is_some_and(|v| v >= 1_000_025));
+
+        let mut reloj = EstadoReloj::new();
+        reloj.fijar_ancla(1_000_000, t0_mono);
+        let t1_mono = t0_mono + Duration::from_millis(20);
+        let muestra = reloj
+            .procesar(500, 520, 1_000_010, t0_mono, t1_mono)
+            .expect("muestra valida");
+        assert!(muestra.aceptada);
+        assert_eq!(reloj.ultimo_acepte_mono(), Some(t1_mono));
+        let proy = reloj
+            .proyeccion_ahora_ms(
+                muestra.correccion_ms.unwrap_or(0),
+                t1_mono + Duration::from_millis(100),
+            )
+            .expect("proyeccion disponible");
+        assert!(proy >= 1_000_120);
     }
 }

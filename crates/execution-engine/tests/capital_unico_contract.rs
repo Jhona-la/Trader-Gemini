@@ -242,7 +242,7 @@ fn pico_contrato_de_fuente_del_host() {
     // del inmune de host_oms (`paso_del_freno_del_inmune`), que el bin llama.
     let oms = include_str!("../../../src/host_oms.rs");
     assert!(host.contains("quantum_engine::host_oms::paso_del_freno_del_inmune("));
-    assert!(oms.contains("risk_engine::drawdown::guardar_marca_definicion(&estado.ruta_marca)"));
+    assert!(oms.contains("risk_engine::drawdown::guardar_marca_definicion(&self.ruta_marca)"));
     assert!(!host.contains("unidades_coinciden"), "V3: la inferencia de unidades salió");
     assert!(!host.contains("capital_operativo"), "el tope salió de esta rama");
     // 7e: el aplanado nombra el archivo real, no `pico_capital.txt`.

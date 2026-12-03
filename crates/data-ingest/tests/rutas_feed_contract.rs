@@ -61,11 +61,27 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
         .collect::<String>()
         .split_whitespace()
         .collect();
+    let bloque_publico = "ifevent_time>0&&(is_trade||is_depth){";
+    let fin_bloque = "quantum_arena::feed_health::clear();}";
     assert!(
-        compacto.contains(
-            "ifevent_time>0&&(is_trade||is_depth){engine_real.arena.last_ws_latency_ms.store(latency_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.last_ws_red_reloj_ms.store(edad.red_reloj_ms,Ordering::Relaxed);engine_real.arena.last_ws_espera_local_ms.store(edad.espera_local_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.ws_eventos_publicos.fetch_add(1,Ordering::Relaxed);quantum_arena::feed_health::clear();}"
-        ),
+        compacto.contains(&format!(
+            "{bloque_publico}engine_real.arena.last_ws_latency_ms.store(latency_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.last_ws_red_reloj_ms.store(edad.red_reloj_ms,Ordering::Relaxed);engine_real.arena.last_ws_espera_local_ms.store(edad.espera_local_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.last_ws_event_time_ms.store(event_time,Ordering::Relaxed);engine_real.arena.last_ws_reconexion_srv_ms.store(0,Ordering::Relaxed);engine_real.arena.ws_eventos_publicos.fetch_add(1,Ordering::Release);{fin_bloque}"
+        )),
         "la salud del feed debe escribirse sólo con eventos públicos"
+    );
+    // KILL1: la marca de tiempo del último evento público también vive dentro
+    // del mismo bloque; si saliera, un evento de mercado la refrescaría.
+    let inicio = compacto.find(bloque_publico).unwrap_or(usize::MAX);
+    let escritura = compacto
+        .find("last_ws_event_time_ms.store(event_time,Ordering::Relaxed);")
+        .unwrap_or(usize::MAX);
+    let cierre = compacto[inicio..]
+        .find(fin_bloque)
+        .map(|i| inicio + i)
+        .unwrap_or(usize::MAX);
+    assert!(
+        inicio < escritura && escritura < cierre,
+        "last_ws_event_time_ms debe escribirse dentro del bloque de eventos públicos"
     );
 }
 

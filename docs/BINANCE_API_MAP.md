@@ -33,6 +33,7 @@
 | `/fapi/v1/allOpenOrders` | DELETE | 1 ✔ | Purga de órdenes normales de un símbolo | cancel_all_symbol_orders, aplanado |
 | `/fapi/v1/openOrders` | GET | 1 con símbolo / 40 sin él ✔ | Reconciliación OMS cada 60 s (`OmsSession::refresh`, sin símbolo) | fetch_all_open_orders, fetch_open_orders_inner |
 | `/fapi/v1/positionSide/dual` | GET 30 ✔ / POST 1 ✔ (antes figuraba 1 para los dos) | Modo hedge (arranque, OmsSession::refresh cada 60 s, aplanado) | ensure_hedge_mode, fetch_hedge_mode |
+| `/fapi/v1/assetIndex` | GET | 1 con símbolo / 10 sin él ✔ (doc oficial USD-M Market Data, consultada 2026-12-02) | Índice de colateral Multi-Assets Mode (CARTERA-1, F1 sombra; HTTP 200 con 27 entradas en Testnet 2026-12-01) | executor.rs obtener_asset_index |
 
 ### Corte F0 de A4: comportamiento instalado frente a candidato
 
