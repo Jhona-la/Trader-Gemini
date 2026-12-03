@@ -646,15 +646,6 @@ pub fn dependency_exposure(
     threshold: f64,
 ) -> Option<DependencyExposure> {
     let candidate = arena.coins.get(candidate_id)?;
-    // OLA Ω194 (Zero-Alloc Hot Path / F1-091): Stack buffers para ticks
-    let mut candidate_ticks = [quantum_arena::state::CompactTick::default(); MAX_TICKS_MUESTRA];
-    let candidate_n = candidate
-        .tick_ring
-        .snapshot_recent_into(MAX_TICKS_MUESTRA, &mut candidate_ticks);
-    let candidate_slice = &candidate_ticks[..candidate_n];
-
-    let mut other_ticks = [quantum_arena::state::CompactTick::default(); MAX_TICKS_MUESTRA];
-
     let mut result = DependencyExposure::default();
     // XLVI·D: correlación PnL de cada miembro del grupo same-bet contra la
     // candidata (None = no medida) — para la ρ efectiva del grupo.
@@ -671,89 +662,112 @@ pub fn dependency_exposure(
     // fracción del capital unificado — el veto agregará estos, no una
     // escala única supuesta.
     let capital = arena.unified_capital.load(std::sync::atomic::Ordering::Relaxed);
-    for (asset_id, coin) in arena.coins.iter().enumerate() {
-        // XLVI·E / OLA Ω98 (Zero-Alloc Hot Path): slots() devuelve [&Position; 3] en stack.
-        // Inspección in-situ sin reservar ningún Vec en heap por moneda en cada tick.
-        let mut slots = [(false, None); 3];
-        let mut has_open = false;
-        for (i, p) in coin.positions.slots().iter().enumerate() {
-            let open = p.is_open();
-            if open {
-                has_open = true;
-                slots[i] = (true, p.snapshot());
+    // D148: los dos buffers de MAX_TICKS_MUESTRA (≈40 KB de pila) y el
+    // recorrido completo de slots sólo hacen falta cuando hay alguna
+    // posición abierta. Sin ninguna, el resultado es idéntico: contadores
+    // a cero y los arrays de miembros vacíos.
+    if arena.coins.iter().any(|c| c.positions.is_any_open()) {
+        // OLA Ω194 (Zero-Alloc Hot Path / F1-091): Stack buffers para ticks
+        let mut candidate_ticks = [quantum_arena::state::CompactTick::default(); MAX_TICKS_MUESTRA];
+        let candidate_n = candidate
+            .tick_ring
+            .snapshot_recent_into(MAX_TICKS_MUESTRA, &mut candidate_ticks);
+        let candidate_slice = &candidate_ticks[..candidate_n];
+
+        let mut other_ticks = [quantum_arena::state::CompactTick::default(); MAX_TICKS_MUESTRA];
+
+        for (asset_id, coin) in arena.coins.iter().enumerate() {
+            // XLVI·E / OLA Ω98 (Zero-Alloc Hot Path): slots() devuelve [&Position; 3] en stack.
+            // Inspección in-situ sin reservar ningún Vec en heap por moneda en cada tick.
+            let mut slots = [(false, None); 3];
+            let mut has_open = false;
+            for (i, p) in coin.positions.slots().iter().enumerate() {
+                let open = p.is_open();
+                if open {
+                    has_open = true;
+                    slots[i] = (true, p.snapshot());
+                }
             }
-        }
-        if !has_open {
-            continue;
-        }
-        let price_rho = if asset_id == candidate_id {
-            Some(1.0)
-        } else {
-            let other_n = coin
-                .tick_ring
-                .snapshot_recent_into(MAX_TICKS_MUESTRA, &mut other_ticks);
-            let other_slice = &other_ticks[..other_n];
-            let raw_rho = hayashi_yoshida_correlation(candidate_slice, other_slice).or_else(|| {
-                correlacion_de_retornos(candidate_slice, other_slice, threshold)
-            });
-            // AGY-AUD-P06: Excitación de contagio Hawkes cruzado:
-            // Si el activo es un seguidor neto recibiendo contagio fuerte (net_role < -3.0):
-            // se amplifica la correlación observada mediante amplificar_por_contagio.
-            let net_role = arena.registry.get_for_coin_or(asset_id, "hawkes_contagion_net_role", 0.0);
-            let z_contagio = if net_role < -3.0 { Some(-net_role) } else { None };
-            CorrelationGuardEngine::amplificar_por_contagio(raw_rho, z_contagio)
-        };
-        for (open, snap_opt) in &slots {
-            // Ranura cerrada: no cuenta (semántica original del flatten).
-            if !*open {
+            if !has_open {
                 continue;
             }
-            result.open_positions += 1;
-            let side = snap_opt.as_ref().map(|x| x.is_long);
-            let pnl_rho = side.and_then(|long| {
-                price_rho
-                    .filter(|r| r.is_finite() && (-1.0..=1.0).contains(r))
-                    .map(|r| if long == candidate_long { r } else { -r })
-            });
-            if pnl_rho.is_none() {
-                result.unknown_positions += 1;
-            }
-            if CorrelationGuardEngine::es_la_misma_apuesta(pnl_rho, threshold) {
-                result.same_bet_positions += 1;
-                if num_rhos_same_bet < MAX_SAME_BET_SLOTS {
-                    rhos_same_bet[num_rhos_same_bet] = pnl_rho;
-                    num_rhos_same_bet += 1;
+            let price_rho = if asset_id == candidate_id {
+                Some(1.0)
+            } else {
+                let other_n = coin
+                    .tick_ring
+                    .snapshot_recent_into(MAX_TICKS_MUESTRA, &mut other_ticks);
+                let other_slice = &other_ticks[..other_n];
+                let raw_rho = hayashi_yoshida_correlation(candidate_slice, other_slice)
+                    .or_else(|| correlacion_de_retornos(candidate_slice, other_slice, threshold));
+                // AGY-AUD-P06: Excitación de contagio Hawkes cruzado:
+                // Si el activo es un seguidor neto recibiendo contagio fuerte (net_role < -3.0):
+                // se amplifica la correlación observada mediante amplificar_por_contagio.
+                let net_role =
+                    arena
+                        .registry
+                        .get_for_coin_or(asset_id, "hawkes_contagion_net_role", 0.0);
+                let z_contagio = if net_role < -3.0 {
+                    Some(-net_role)
+                } else {
+                    None
+                };
+                CorrelationGuardEngine::amplificar_por_contagio(raw_rho, z_contagio)
+            };
+            for (open, snap_opt) in &slots {
+                // Ranura cerrada: no cuenta (semántica original del flatten).
+                if !*open {
+                    continue;
                 }
-                if num_same_bet_assets < quantum_arena::state::MAX_COINS {
-                    same_bet_assets[num_same_bet_assets] = asset_id;
-                    num_same_bet_assets += 1;
-                }
-                // XLVI·E: riesgo real al stop si el snapshot lo sostiene.
-                // Bits 0 = no medido (sin stop utilizable, lado del stop
-                // inconsistente con la dirección, o capital inválido).
-                let r = side.and_then(|long| {
-                    let snap = snap_opt.as_ref()?;
-                    let sl_ok = if long {
-                        snap.sl_price > 0.0 && snap.sl_price < snap.entry_price
-                    } else {
-                        snap.sl_price > snap.entry_price
-                    };
-                    if !sl_ok
-                        || snap.entry_price <= 0.0
-                        || snap.quantity <= 0.0
-                        || !capital.is_finite()
-                        || capital <= 0.0
-                    {
-                        return None;
-                    }
-                    let r = snap.quantity * (snap.entry_price - snap.sl_price).abs() / capital;
-                    if r.is_finite() && r > 0.0 {
-                        Some(r)
-                    } else {
-                        None
-                    }
+                result.open_positions += 1;
+                let side = snap_opt.as_ref().map(|x| x.is_long);
+                let pnl_rho = side.and_then(|long| {
+                    price_rho
+                        .filter(|r| r.is_finite() && (-1.0..=1.0).contains(r))
+                        .map(|r| if long == candidate_long { r } else { -r })
                 });
-                result.same_bet_riesgos_bits.push(r.map(|v| v.to_bits()).unwrap_or(0));
+                if pnl_rho.is_none() {
+                    result.unknown_positions += 1;
+                }
+                if CorrelationGuardEngine::es_la_misma_apuesta(pnl_rho, threshold) {
+                    result.same_bet_positions += 1;
+                    if num_rhos_same_bet < MAX_SAME_BET_SLOTS {
+                        rhos_same_bet[num_rhos_same_bet] = pnl_rho;
+                        num_rhos_same_bet += 1;
+                    }
+                    if num_same_bet_assets < quantum_arena::state::MAX_COINS {
+                        same_bet_assets[num_same_bet_assets] = asset_id;
+                        num_same_bet_assets += 1;
+                    }
+                    // XLVI·E: riesgo real al stop si el snapshot lo sostiene.
+                    // Bits 0 = no medido (sin stop utilizable, lado del stop
+                    // inconsistente con la dirección, o capital inválido).
+                    let r = side.and_then(|long| {
+                        let snap = snap_opt.as_ref()?;
+                        let sl_ok = if long {
+                            snap.sl_price > 0.0 && snap.sl_price < snap.entry_price
+                        } else {
+                            snap.sl_price > snap.entry_price
+                        };
+                        if !sl_ok
+                            || snap.entry_price <= 0.0
+                            || snap.quantity <= 0.0
+                            || !capital.is_finite()
+                            || capital <= 0.0
+                        {
+                            return None;
+                        }
+                        let r = snap.quantity * (snap.entry_price - snap.sl_price).abs() / capital;
+                        if r.is_finite() && r > 0.0 {
+                            Some(r)
+                        } else {
+                            None
+                        }
+                    });
+                    result
+                        .same_bet_riesgos_bits
+                        .push(r.map(|v| v.to_bits()).unwrap_or(0));
+                }
             }
         }
     }

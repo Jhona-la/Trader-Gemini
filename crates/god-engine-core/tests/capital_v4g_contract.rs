@@ -73,17 +73,24 @@ fn anclas_del_adaptador() {
         "let marca = executor.registry().marca_terminal(client_id);",
         "reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca)",
     ]);
-    orden(NUCLEO, &[
-        "let mut _publication = publication_arena.config.entry_publication_gate",
-        "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);",
-        "if !target_pos.open_with_tau_and_fee(",
-        "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
-    ]);
-    orden(NUCLEO, &[
-        "let net_realized_pnl = gross_pnl - close_fee;",
-        "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
-        ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
-    ]);
+    let nucleo: String = NUCLEO.split_whitespace().collect();
+    orden(
+        &nucleo,
+        &[
+            "letmut_publication=publication_arena.config.entry_publication_gate.lock()",
+            "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);",
+            "if!target_pos.open_with_tau_and_fee(",
+            "_publication.cancelar(&self.arena,clave_reserva,fee_paid);",
+        ],
+    );
+    orden(
+        NUCLEO,
+        &[
+            "let net_realized_pnl = gross_pnl - close_fee;",
+            "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
+            ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
+        ],
+    );
 }
 
 /// El host activa el dimensionable del arena vivo antes de vincular el publicador.

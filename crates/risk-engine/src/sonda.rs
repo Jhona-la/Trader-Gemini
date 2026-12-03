@@ -225,6 +225,12 @@ pub fn en_fase_de_sonda(arena: &GlobalArena, coin_id: usize) -> bool {
         None => return false,
     };
     let count = coin.metrics.trade_count.load(Ordering::Relaxed);
+    // D148: `resolve_max_cierres_sonda` clampea a [1, 50], así que con 50+
+    // cierres el recuento siempre supera el techo y la respuesta es `false`
+    // sin consultar el registro (mismo resultado, menos lecturas).
+    if count >= 50 {
+        return false;
+    }
     let max_cierres = resolve_max_cierres_sonda(arena, coin_id);
 
     if count >= max_cierres {

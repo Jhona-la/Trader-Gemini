@@ -127,7 +127,14 @@ async fn demo_day_loss_b4_cruce_del_suelo_antes_del_post_retiene_la_apertura() {
     let otro = Espia::default();
     assert!(sesion.dispatch_entry(&token, &otro, &pedido(), &arena).await.is_err());
     assert_eq!((otro.configurado.load(Ordering::SeqCst), otro.enviado.load(Ordering::SeqCst)), (0, 0));
-    // El latch quedo persistido: un reinicio en el mismo dia lo recupera.
+    // CORR-B1: el OMS no hace E/S bajo su candado; el latch lo escribe el reintento (en el host,
+    // el lazo del inmune). Escrito, un reinicio en el mismo dia lo recupera.
+    assert!(
+        !g.acreditado(),
+        "el latch puesto en la frontera aun no esta escrito"
+    );
+    assert!(g.persistir_pendiente().is_ok());
+    assert!(g.acreditado());
     RELOJ.store(corte + 12 * 3_600_000, Ordering::SeqCst);
     let reinicio = GuardaDiariaHost::recuperar(41, r.clone(), reloj);
     assert_eq!(reinicio.estado().map(|e| e.bloqueado), Some(true));
@@ -173,11 +180,13 @@ async fn demo_day_loss_b4_sin_ancla_o_equity_invalida_retiene_y_sin_guarda_no_ve
 #[test]
 fn demo_day_loss_b4_cableado_del_binario() {
     let h = include_str!("../src/bin/god_engine.rs").replace("\r\n", "\n");
-    let nace = h.find("if contexto_arranque.es_demo_testnet() {\n        let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(").expect("solo demo-testnet");
+    let nace = h.find("if contexto_arranque.es_demo_testnet() {\n            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(").expect("solo demo-testnet");
     let vincula = h.find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));").expect("vinculada");
     assert!(nace < vincula);
     let freno = h.find("let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);").expect("freno");
-    let observa = h.find("g.observar_con_aviso(\n                            cap,\n                            peak_capital,").expect("observa");
+    // CORR-B2/B4: la observacion se entrega al persistidor sin esperar (misma equity y pico), en un
+    // turno del productor registrado del inmune.
+    let observa = h.find("quantum_engine::host_oms::paso_diario_del_inmune(\n                        &mut productor_diario_imm,\n                        cap,\n                        peak_capital,").expect("observa");
     assert!(freno < observa, "la misma equity y pico del paso del freno");
     assert!(h.contains("g.registrar_flujo(e.time, e.tran_id, &e.asset, e.income)"));
     assert_eq!(h.matches("publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);").count(), 3, "tras restaurar y tras cada cierre");

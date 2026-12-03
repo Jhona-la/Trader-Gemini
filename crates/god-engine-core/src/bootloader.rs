@@ -19,13 +19,27 @@ fn parse_warmup_kline(kline: &[Value]) -> Option<[f64; 5]> {
         .then_some(bar)
 }
 
+/// CORR-A2 (N1 CODEX2, hallazgo A2): el cliente HTTP del calentamiento. No sigue 3xx y un fallo
+/// del builder es un error (sin respaldo a `Client::new()`).
+pub fn cliente_de_calentamiento() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// CL-156 (G021 de Línea G) — URL de las K-lines REST del calentamiento en
 /// el venue del proceso: testnet si el host eligió testnet para el cliente
 /// REST y el ejecutor (`USE_TESTNET=true`), mainnet si no. Misma base que el
 /// ejecutor (`executor.rs`); el WS de testnet es `stream.binancefuture.com`.
 /// Antes el calentamiento vivo fijaba `fapi.binance.com` y en testnet
 /// sembraba Hurst, FFT, multifractal y σ̂ con la serie de otro mercado.
-fn warmup_klines_url(usa_testnet: bool, symbol: &str, limit: usize) -> String {
+///
+/// CORR-A1: pública para que el plan de transportes del perfil
+/// (`quantum_engine::transportes_perfil`) enumere el MISMO destino que usa el calentamiento.
+pub fn warmup_klines_url(usa_testnet: bool, symbol: &str, limit: usize) -> String {
     let base = if usa_testnet {
         "https://testnet.binancefuture.com"
     } else {
@@ -129,6 +143,154 @@ pub const ROSTER: &[&str] = &[
     "UNIUSDT", "XLMUSDT", "NEARUSDT", "ICPUSDT", "FILUSDT", "VETUSDT", "AVAXUSDT",
     "OPUSDT", "APTUSDT", "ARBUSDT", "RENDERUSDT", "LDOUSDT",
 ];
+
+/// Resultado medido de la fase 4 de arranque: Brier fuera de muestra sobre
+/// los klines reales del warmup, con el numero real de pasadas completadas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResultadoEntrenamientoFase4 {
+    pub metrica: f64,
+    pub epochs_efectivas: u32,
+    pub muestras_entrenamiento: usize,
+    pub muestras_validacion: usize,
+    pub particion: &'static str,
+    pub embargo_muestras: usize,
+    /// Fraccion de y = 1 en train_z (tasa base del train).
+    pub tasa_base_train: f64,
+    /// Brier de la prediccion climatologica (constante = tasa_base_train)
+    /// sobre la MISMA validacion que `metrica`.
+    pub brier_referencia: f64,
+    /// Skill = 1 - brier_oos / brier_referencia; None si la referencia no es
+    /// finita o no es > 0 (p. ej. validacion sin positivos).
+    pub skill_brier: Option<f64>,
+}
+
+const FASE4_LOOKBACK: usize = 2;
+/// Horizonte de la etiqueta: `y` compara el cierre de la barra `i + horizonte`
+/// con el de la barra `i` (hoy 1 barra).
+const FASE4_HORIZONTE_ETIQUETA: usize = 1;
+/// Embargo entre train y validacion, en muestras. La ultima muestra de train
+/// usa como etiqueta la barra `i + horizonte`, que es la primera barra de
+/// retorno (`r1`) de la primera muestra de validacion: sin embargo ambas
+/// compartian 1 barra. Se descartan las primeras `FASE4_LOOKBACK +
+/// FASE4_HORIZONTE_ETIQUETA` muestras del bloque de validacion para que ningun
+/// par train/validacion comparta barras.
+const FASE4_EMBARGO: usize = FASE4_LOOKBACK + FASE4_HORIZONTE_ETIQUETA;
+const FASE4_PARTICION: &str = "mitad_temporal_por_simbolo_con_embargo";
+
+#[derive(Clone, Copy)]
+struct MuestraFase4 {
+    x: [f64; 3],
+    y: f64,
+}
+
+// Orden de velas verificado: `historical_klines` se llena en
+// `execute_phase_3_warmup` (este archivo) desde klines REST con layout
+// `[openTime, open, high, low, close, volume, ...]` (comentario en el bucle de
+// parseo) a traves de `parse_warmup_kline` (linea 5), que produce
+// `[f64; 5] = [open, high, low, close, volume]`. Por tanto `b[1]` = high,
+// `b[2]` = low y `b[3]` = close: el uso de abajo es correcto y no se toca.
+fn fase4_muestras_simbolo(barras: &[[f64; 5]]) -> Vec<MuestraFase4> {
+    let mut out = Vec::new();
+    let n = barras.len();
+    if n < FASE4_LOOKBACK + FASE4_HORIZONTE_ETIQUETA + 1 {
+        return out;
+    }
+    for i in FASE4_LOOKBACK..n.saturating_sub(FASE4_HORIZONTE_ETIQUETA) {
+        let (Some(b0), Some(b1), Some(b2), Some(bn)) = (
+            barras.get(i),
+            barras.get(i - 1),
+            barras.get(i - 2),
+            barras.get(i + FASE4_HORIZONTE_ETIQUETA),
+        ) else {
+            continue;
+        };
+        let (c0, c1, c2, cn) = (b0[3], b1[3], b2[3], bn[3]);
+        if !(c0.is_finite() && c1.is_finite() && c2.is_finite() && cn.is_finite())
+            || c0 <= 0.0
+            || c1 <= 0.0
+            || c2 <= 0.0
+            || cn <= 0.0
+        {
+            continue;
+        }
+        let r1 = (c0 / c1).ln();
+        let r2 = (c1 / c2).ln();
+        let rango = (b0[1] - b0[2]) / c0;
+        if !(r1.is_finite() && r2.is_finite() && rango.is_finite()) {
+            continue;
+        }
+        out.push(MuestraFase4 {
+            x: [r1, r2, rango],
+            y: if cn > c0 { 1.0 } else { 0.0 },
+        });
+    }
+    out
+}
+
+fn fase4_orden_simbolos(
+    symbols: &[String],
+    historical_klines: &std::collections::HashMap<String, Vec<[f64; 5]>>,
+) -> Vec<String> {
+    let mut orden = Vec::new();
+    let mut vistos = std::collections::HashSet::new();
+    for s in symbols {
+        if historical_klines.contains_key(s) && vistos.insert(s.clone()) {
+            orden.push(s.clone());
+        }
+    }
+    let mut extras: Vec<String> = historical_klines
+        .keys()
+        .filter(|k| !vistos.contains(k.as_str()))
+        .cloned()
+        .collect();
+    extras.sort();
+    orden.extend(extras);
+    orden
+}
+
+fn fase4_media_escala(train: &[MuestraFase4]) -> Option<([f64; 3], [f64; 3])> {
+    if train.is_empty() {
+        return None;
+    }
+    let n = train.len() as f64;
+    let mut suma = [0.0; 3];
+    let mut suma2 = [0.0; 3];
+    for m in train {
+        for j in 0..3 {
+            let x = m.x[j];
+            suma[j] += x;
+            suma2[j] += x * x;
+        }
+    }
+    let mut media = [0.0; 3];
+    let mut escala = [1.0; 3];
+    for j in 0..3 {
+        let mu = suma[j] / n;
+        let var = (suma2[j] / n - mu * mu).max(0.0);
+        let sd = var.sqrt();
+        media[j] = mu;
+        if sd.is_finite() && sd > 0.0 {
+            escala[j] = sd;
+        }
+    }
+    Some((media, escala))
+}
+
+fn fase4_normalizar(m: &MuestraFase4, media: &[f64; 3], escala: &[f64; 3]) -> Option<[f64; 3]> {
+    let mut z = [0.0; 3];
+    for j in 0..3 {
+        let v = (m.x[j] - media[j]) / escala[j];
+        if !v.is_finite() {
+            return None;
+        }
+        z[j] = v;
+    }
+    Some(z)
+}
+
+fn fase4_sigmoid(z: f64) -> f64 {
+    1.0 / (1.0 + (-z).exp())
+}
 
 // --- LEGACY SYSTEM DIAGNOSTICS FOR MAIN ENGINE COMPATIBILITY ---
 pub struct SystemDiagnostics;
@@ -247,11 +409,17 @@ impl SystemDiagnostics {
         symbols: &[String],
     ) -> std::collections::HashMap<String, Vec<[f64; 5]>> {
         let mut map = std::collections::HashMap::new();
-        let client = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .timeout(tokio::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // CORR-A2: sin respaldo a `Client::new()` (que sigue 3xx) y sin seguir redirecciones; si
+        // el cliente no se construye no hay calentamiento REST (series frias, sin otro cliente).
+        let client = match cliente_de_calentamiento() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "Warmup: cliente REST no construible ({e}); sin calentamiento (sin respaldo)."
+                );
+                return map;
+            }
+        };
         let limit = 1000;
 
         for symbol in symbols {
@@ -284,18 +452,274 @@ impl SystemDiagnostics {
         map
     }
 
+    /// FASE 4: entrenza una regresion logistica pequena sobre las muestras de
+    /// direccion del warmup y mide Brier fuera de muestra. Devuelve None
+    /// (honesto) si no hay datos suficientes o la metrica no es finita.
     pub async fn execute_phase_4_training(
-        _symbols: &[String],
-        _historical_klines: &std::collections::HashMap<String, Vec<[f64; 5]>>,
-        _lr: f64,
-        _epochs: usize,
-    ) -> Option<()> {
-        Some(())
+        symbols: &[String],
+        historical_klines: &std::collections::HashMap<String, Vec<[f64; 5]>>,
+        lr: f64,
+        epochs: usize,
+    ) -> Option<ResultadoEntrenamientoFase4> {
+        if epochs == 0 || !lr.is_finite() || lr <= 0.0 || historical_klines.is_empty() {
+            return None;
+        }
+
+        let mut train: Vec<MuestraFase4> = Vec::new();
+        let mut validacion: Vec<MuestraFase4> = Vec::new();
+        for sym in fase4_orden_simbolos(symbols, historical_klines) {
+            let Some(barras) = historical_klines.get(&sym) else {
+                continue;
+            };
+            let muestras = fase4_muestras_simbolo(barras);
+            let mitad = muestras.len() / 2;
+            // Embargo: las primeras FASE4_EMBARGO muestras del bloque de
+            // validacion se descartan (ver constante FASE4_EMBARGO).
+            let inicio_validacion = mitad.saturating_add(FASE4_EMBARGO);
+            for (idx, m) in muestras.into_iter().enumerate() {
+                if idx < mitad {
+                    train.push(m);
+                } else if idx >= inicio_validacion {
+                    validacion.push(m);
+                }
+            }
+        }
+        if train.len() < crate::calibration::MIN_OBS_BRIER
+            || validacion.len() < crate::calibration::MIN_OBS_BRIER
+        {
+            return None;
+        }
+        let (media, escala) = fase4_media_escala(&train)?;
+        let train_z: Vec<([f64; 3], f64)> = train
+            .iter()
+            .filter_map(|m| fase4_normalizar(m, &media, &escala).map(|z| (z, m.y)))
+            .collect();
+        let val_z: Vec<([f64; 3], f64)> = validacion
+            .iter()
+            .filter_map(|m| fase4_normalizar(m, &media, &escala).map(|z| (z, m.y)))
+            .collect();
+        if train_z.len() < crate::calibration::MIN_OBS_BRIER
+            || val_z.len() < crate::calibration::MIN_OBS_BRIER
+        {
+            return None;
+        }
+
+        let mut pesos = [0.0; 3];
+        let mut sesgo = 0.0;
+        for _ in 0..epochs {
+            for (x, y) in &train_z {
+                let z = sesgo
+                    + pesos
+                        .iter()
+                        .zip(x.iter())
+                        .map(|(w, xi)| w * xi)
+                        .sum::<f64>();
+                let err = fase4_sigmoid(z) - *y;
+                for (w, xi) in pesos.iter_mut().zip(x.iter()) {
+                    *w -= lr * err * xi;
+                }
+                sesgo -= lr * err;
+            }
+            if !(pesos.iter().all(|w| w.is_finite()) && sesgo.is_finite()) {
+                return None;
+            }
+        }
+
+        let mut pares = Vec::with_capacity(val_z.len());
+        for (x, y) in &val_z {
+            let z = sesgo
+                + pesos
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(w, xi)| w * xi)
+                    .sum::<f64>();
+            let p = fase4_sigmoid(z);
+            if p.is_finite() {
+                pares.push((p, *y));
+            }
+        }
+        let (metrica, n_validas) = crate::calibration::brier_score(&pares);
+        if n_validas < crate::calibration::MIN_OBS_BRIER || !metrica.is_finite() {
+            return None;
+        }
+
+        // Referencia y skill: la tasa base es la fraccion de y = 1 en train_z
+        // y el Brier de referencia es el de la prediccion constante igual a
+        // esa tasa sobre la MISMA validacion (mismos pares y de val_z).
+        let tasa_base_train = if train_z.is_empty() {
+            0.0
+        } else {
+            train_z.iter().filter(|(_, y)| *y == 1.0).count() as f64 / train_z.len() as f64
+        };
+        let pares_referencia: Vec<(f64, f64)> =
+            val_z.iter().map(|(_, y)| (tasa_base_train, *y)).collect();
+        let (brier_referencia, _) = crate::calibration::brier_score(&pares_referencia);
+        let skill_brier = if brier_referencia.is_finite() && brier_referencia > 0.0 {
+            Some(1.0 - metrica / brier_referencia)
+        } else {
+            None
+        };
+
+        Some(ResultadoEntrenamientoFase4 {
+            metrica,
+            epochs_efectivas: epochs.min(u32::MAX as usize) as u32,
+            muestras_entrenamiento: train_z.len(),
+            muestras_validacion: n_validas,
+            particion: FASE4_PARTICION,
+            embargo_muestras: FASE4_EMBARGO,
+            tasa_base_train,
+            brier_referencia,
+            skill_brier,
+        })
     }
 
     pub fn execute_phase_6_hft() {
         println!(
             "🚀 [HFT IGNITION] SystemDiagnostics::execute_phase_6_hft called. Ignition sequence started."
         );
+    }
+}
+
+#[cfg(test)]
+mod fase4_tests {
+    use super::*;
+    use crate::evidencia_ignicion::{EvidenciaIgnicion, Venue, VeredictoDarwin};
+
+    fn mapa_planas(
+        n: usize,
+    ) -> (
+        Vec<String>,
+        std::collections::HashMap<String, Vec<[f64; 5]>>,
+    ) {
+        let symbols = vec!["TESTUSDT".to_string()];
+        let mut map = std::collections::HashMap::new();
+        map.insert("TESTUSDT".to_string(), vec![[1.0, 1.0, 1.0, 1.0, 1.0]; n]);
+        (symbols, map)
+    }
+
+    /// Serie sintetica con patron predecible: los cierres alternan subida y
+    /// bajada de la misma proporcion, asi que la direccion de la barra
+    /// siguiente es la contraria a `r1`. Las velas OHLCV se construyen
+    /// coherentes (open = cierre anterior, high/low = max/min).
+    fn mapa_alternante(
+        n: usize,
+    ) -> (
+        Vec<String>,
+        std::collections::HashMap<String, Vec<[f64; 5]>>,
+    ) {
+        let symbols = vec!["ALTUSDT".to_string()];
+        let mut cierres = Vec::with_capacity(n);
+        let mut cierre = 100.0f64;
+        cierres.push(cierre);
+        for i in 1..n {
+            let signo = if i % 2 == 0 { -1.0 } else { 1.0 };
+            cierre *= 1.0 + signo * 0.01;
+            cierres.push(cierre);
+        }
+        let mut barras = Vec::with_capacity(n);
+        let mut apertura_previa: Option<f64> = None;
+        for &cierre in &cierres {
+            let apertura = apertura_previa.unwrap_or(cierre);
+            apertura_previa = Some(cierre);
+            let (high, low) = if apertura >= cierre {
+                (apertura, cierre)
+            } else {
+                (cierre, apertura)
+            };
+            barras.push([apertura, high, low, cierre, 1.0]);
+        }
+        let mut map = std::collections::HashMap::new();
+        map.insert("ALTUSDT".to_string(), barras);
+        (symbols, map)
+    }
+
+    #[tokio::test]
+    async fn fase4_brier_coincide_con_la_formula_en_datos_constantes() {
+        let n_barras = 600;
+        let (symbols, map) = mapa_planas(n_barras);
+        let res = SystemDiagnostics::execute_phase_4_training(&symbols, &map, 1e-300, 3)
+            .await
+            .expect("fase4 con datos suficientes");
+        assert_eq!(res.metrica.to_bits(), 0.25f64.to_bits());
+        assert_eq!(res.epochs_efectivas, 3);
+        // Embargo: con n_barras, muestras = barras - lookback - horizonte;
+        // validacion = muestras - mitad - FASE4_EMBARGO (todo con constantes).
+        let n_muestras = n_barras - FASE4_LOOKBACK - FASE4_HORIZONTE_ETIQUETA;
+        let mitad = n_muestras / 2;
+        assert_eq!(res.muestras_entrenamiento, mitad);
+        assert_eq!(res.muestras_validacion, n_muestras - mitad - FASE4_EMBARGO);
+        assert_eq!(res.embargo_muestras, FASE4_EMBARGO);
+        assert_eq!(res.particion, FASE4_PARTICION);
+        // Referencia en datos constantes: todas las y = 0, la tasa base es 0
+        // y el Brier de referencia es 0, asi que skill es None (la formula
+        // no divide por una referencia nula).
+        assert_eq!(res.tasa_base_train.to_bits(), 0.0f64.to_bits());
+        assert_eq!(res.brier_referencia.to_bits(), 0.0f64.to_bits());
+        assert!(res.skill_brier.is_none());
+
+        let ev = EvidenciaIgnicion {
+            klines_warmup_por_simbolo: 600,
+            minimo_klines_por_simbolo: 500,
+            venue: Venue::CuentaViva,
+            epochs_entrenamiento_efectivas: res.epochs_efectivas,
+            metrica_entrenamiento: Some(res.metrica),
+            oms_reconciled: true,
+        };
+        assert_eq!(ev.aprueba_darwin(), VeredictoDarwin::Aprobado);
+    }
+
+    #[tokio::test]
+    async fn fase4_aprende_patron_predecible_con_skill_positiva() {
+        let (symbols, map) = mapa_alternante(200);
+        // lr y epochs con la formula de god_engine.rs
+        // (0.001 * (1 + m) y 10 * (1 + m) con m = 0 en la prueba).
+        let m = 0.0f64;
+        let lr = 0.001 * (1.0 + m);
+        let epochs = (10.0 * (1.0 + m)).max(5.0) as usize;
+        let res = SystemDiagnostics::execute_phase_4_training(&symbols, &map, lr, epochs)
+            .await
+            .expect("fase4 con serie alternante");
+        assert!(res.brier_referencia.is_finite() && res.brier_referencia > 0.0);
+        assert!(res.metrica < res.brier_referencia);
+        let skill = res.skill_brier.expect("skill definida con referencia > 0");
+        assert!(skill > 0.0);
+    }
+
+    #[tokio::test]
+    async fn fase4_datos_insuficientes_devuelve_none_y_darwin_rechaza() {
+        let (symbols, map) = mapa_planas(40);
+        let res = SystemDiagnostics::execute_phase_4_training(&symbols, &map, 0.001, 3).await;
+        assert!(res.is_none());
+
+        let ev = EvidenciaIgnicion {
+            klines_warmup_por_simbolo: 40,
+            minimo_klines_por_simbolo: 30,
+            venue: Venue::CuentaViva,
+            epochs_entrenamiento_efectivas: 0,
+            metrica_entrenamiento: None,
+            oms_reconciled: true,
+        };
+        assert_eq!(
+            ev.aprueba_darwin(),
+            VeredictoDarwin::Rechazado("training_no_op")
+        );
+    }
+
+    #[tokio::test]
+    async fn fase4_es_determinista_para_los_mismos_datos() {
+        let (symbols, map) = mapa_planas(200);
+        let a = SystemDiagnostics::execute_phase_4_training(&symbols, &map, 0.001, 4)
+            .await
+            .expect("fase4 determinista a");
+        let b = SystemDiagnostics::execute_phase_4_training(&symbols, &map, 0.001, 4)
+            .await
+            .expect("fase4 determinista b");
+        assert_eq!(a.metrica.to_bits(), b.metrica.to_bits());
+        assert_eq!(a.epochs_efectivas, b.epochs_efectivas);
+        assert_eq!(a.muestras_entrenamiento, b.muestras_entrenamiento);
+        assert_eq!(a.muestras_validacion, b.muestras_validacion);
+        assert_eq!(a.tasa_base_train.to_bits(), b.tasa_base_train.to_bits());
+        assert_eq!(a.brier_referencia.to_bits(), b.brier_referencia.to_bits());
+        assert_eq!(a.skill_brier, b.skill_brier);
     }
 }

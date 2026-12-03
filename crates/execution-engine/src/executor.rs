@@ -371,6 +371,13 @@ pub struct OrderExecutor {
     pub arena: Arc<ArcSwapOption<quantum_arena::GlobalArena>>,
     pub ws: std::sync::Arc<crate::ws_executor::WsExecutor>,
     pub is_hedge_mode: AtomicBool,
+    /// DINERO-EXACTO r1e: (generacion, cuerpo crudo) de la ultima GET
+    /// /fapi/v2/account cuya respuesta llego. `fetch_account_lectura` suma 1
+    /// a la generacion y guarda el texto en CADA lectura que llega;
+    /// `fetch_saldo_venue` toma el texto solo si la generacion avanzo desde
+    /// antes de su llamada, para no duplicar la peticion al venue ni usar el
+    /// cuerpo de una lectura anterior.
+    ultimo_texto_cuenta: std::sync::Mutex<(u64, String)>,
 }
 
 /// FIX M4-C01 (quinta ola, CRITICAL): resultado del lazo de confirmación de
@@ -471,12 +478,55 @@ pub fn inexistencia_probada(creada_ms: u64, consulta_ms: u64) -> bool {
     creada_ms > 0 && edad >= EDAD_MINIMA_INEXISTENCIA_MS && edad < HORIZONTE_CONSULTA_ORDEN_MS
 }
 
+/// DINERO-EXACTO r1e: toma el cuerpo del hueco `ultimo_texto_cuenta` solo si
+/// su generacion es MAYOR que `generacion_antes`, es decir, solo si una
+/// lectura guardo su texto despues de que esta peticion empezo. Si la
+/// generacion no avanzo (la peticion fallo antes de guardar, o el texto ya
+/// fue tomado) devuelve `None`: nunca el cuerpo de una lectura anterior.
+/// Pura: no llama a `get_payload_account` ni a nada de `self`, y el lock no
+/// se mantiene a traves de ningun `.await`. Con el lock envenenado no hay
+/// panico: se entra al dato envenenado, que solo contiene `(u64, String)`.
+fn tomar_texto_si_nuevo(
+    hueco: &std::sync::Mutex<(u64, String)>,
+    generacion_antes: u64,
+) -> Option<String> {
+    let mut slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.0 > generacion_antes && !slot.1.is_empty() {
+        Some(std::mem::take(&mut slot.1))
+    } else {
+        None
+    }
+}
+
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
-        let reloj = Arc::new(ArcSwapOption::empty());
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        )
+    }
+
+    /// CORR-A2: el UNICO armado del ejecutor, con el cliente HTTP ya construido por el llamante
+    /// (heredado: `BinanceClient::new`; perfil sellado: `BinanceClient::try_new`). Los
+    /// constructores estrictos (`try_new`, `try_sucesor_de`) llegan aqui sin pasar por los
+    /// heredados.
+    fn armar(
+        cliente: BinanceClient,
+        api_key: String,
+        api_secret: String,
+        is_testnet: bool,
+        order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
+        arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
+    ) -> Self {
+        let reloj = Arc::new(ArcSwapOption::new(arena));
         Self {
             api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
+            client: cliente.con_reloj(Arc::clone(&reloj)),
             rate_limit_counter: AtomicUsize::new(0),
             last_reset_timestamp: AtomicU64::new(0),
             uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
@@ -488,7 +538,7 @@ impl OrderExecutor {
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
             active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
-            order_registry: std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            order_registry,
             symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
             negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
             espera_exchange_info: std::sync::Mutex::new(None),
@@ -497,6 +547,7 @@ impl OrderExecutor {
                 api_key, api_secret, is_testnet,
             )),
             is_hedge_mode: AtomicBool::new(true),
+            ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
         }
     }
 
@@ -511,31 +562,15 @@ impl OrderExecutor {
         order_registry: std::sync::Arc<crate::order_registry::OrderRegistry>,
         arena: Option<std::sync::Arc<quantum_arena::GlobalArena>>,
     ) -> Self {
-        let reloj = Arc::new(ArcSwapOption::new(arena));
-        Self {
-            api_secret: ArcSwap::from_pointee(api_secret.clone()),
-            client: BinanceClient::new(api_key.clone(), is_testnet).con_reloj(Arc::clone(&reloj)),
-            rate_limit_counter: AtomicUsize::new(0),
-            last_reset_timestamp: AtomicU64::new(0),
-            uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
-            // LG-12: los límites documentados del exchange.
-            max_weight_1m: AtomicUsize::new(crate::binance_api::LIMITE_PESO_1M),
-            max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
-            max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
-            kill_switch: AtomicBool::new(false),
-            hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
-            active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            is_paper_trading: false,
+        let cliente = BinanceClient::new(api_key.clone(), is_testnet);
+        Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
             order_registry,
-            symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
-            negative_symbol_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
-            espera_exchange_info: std::sync::Mutex::new(None),
-            arena: reloj,
-            ws: std::sync::Arc::new(crate::ws_executor::WsExecutor::new(
-                api_key, api_secret, is_testnet,
-            )),
-            is_hedge_mode: AtomicBool::new(true),
-        }
+            arena,
+        )
     }
 
     /// N26 (I-13, fila del censo C-F7b): el ejecutor que sustituye a `previo` en
@@ -615,6 +650,38 @@ impl OrderExecutor {
         (nuevo, HerenciaDeCuota::Compartida)
     }
 
+    /// CORR-A2: la MISMA herencia del relevo que `sucesor_de` (kill-switch, freno 429/418 y uso
+    /// del exchange), linea a linea, sobre un sucesor ya armado con el cliente del perfil sellado.
+    /// La usa `try_sucesor_de` para no pasar por los constructores heredados. `sucesor_de` conserva
+    /// su cuerpo (el contrato N26 lo fija por texto); la igualdad la fijan
+    /// `a8_sucesor_sellado_hereda_como_el_heredado_y_rechaza_cabecera_invalida` y
+    /// `corr_t1_2_el_sucesor_estricto_nace_armado_y_no_envia`.
+    fn sucesor_con(
+        previo: &OrderExecutor,
+        mut nuevo: Self,
+        arena: std::sync::Arc<quantum_arena::GlobalArena>,
+    ) -> (Self, HerenciaDeCuota) {
+        if previo.is_kill_switch_active() {
+            nuevo.kill_switch.store(true, Ordering::SeqCst);
+        }
+        if nuevo.client.get_base_url() != previo.client.get_base_url() {
+            return (nuevo, HerenciaDeCuota::OtraUrl);
+        }
+        if !previo
+            .arena
+            .load_full()
+            .is_some_and(|propia| Arc::ptr_eq(&propia, &arena))
+        {
+            return (nuevo, HerenciaDeCuota::OtraArena);
+        }
+        if !nuevo.client.adoptar_freno_de(&previo.client, &previo.arena) {
+            return (nuevo, HerenciaDeCuota::RelojAjeno);
+        }
+        nuevo.arena = Arc::clone(&previo.arena);
+        nuevo.uso_exchange = Arc::clone(&previo.uso_exchange);
+        (nuevo, HerenciaDeCuota::Compartida)
+    }
+
     /// DEMO-A (A7): el ejecutor del perfil sellado. El cliente HTTP se construye con
     /// `BinanceClient::try_new`: builder (TLS incluido) o cabecera de la llave invalidos
     /// devuelven el error, sin respaldo a `Client::new()` ni cabecera vacia, y sin seguir 3xx.
@@ -623,10 +690,16 @@ impl OrderExecutor {
         api_secret: String,
         is_testnet: bool,
     ) -> Result<Self, crate::client::FalloConstruccionCliente> {
+        // CORR-A2: armado directo con el cliente estricto (sin `Self::new` ni `BinanceClient::new`).
         let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
-        let mut nuevo = Self::new(api_key, api_secret, is_testnet);
-        nuevo.client = cliente.con_reloj(Arc::clone(&nuevo.arena));
-        Ok(nuevo)
+        Ok(Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            std::sync::Arc::new(crate::order_registry::OrderRegistry::new()),
+            None,
+        ))
     }
 
     /// DEMO-A (A7/A8): `sucesor_de` con el cliente del perfil sellado (sin respaldo). Con la
@@ -639,16 +712,18 @@ impl OrderExecutor {
         is_testnet: bool,
         arena: std::sync::Arc<quantum_arena::GlobalArena>,
     ) -> Result<(Self, HerenciaDeCuota), crate::client::FalloConstruccionCliente> {
+        // CORR-A2: el sucesor se arma con el cliente estricto y recibe la MISMA herencia que
+        // `sucesor_de` (`sucesor_con`), sin pasar por `new_with_shared` ni `BinanceClient::new`.
         let cliente = BinanceClient::try_new(api_key.clone(), is_testnet)?;
-        let (mut nuevo, mut herencia) = Self::sucesor_de(previo, api_key, api_secret, is_testnet, arena);
-        let mut cliente = cliente.con_reloj(Arc::clone(&nuevo.arena));
-        if matches!(herencia, HerenciaDeCuota::Compartida)
-            && !cliente.adoptar_freno_de(&previo.client, &previo.arena)
-        {
-            herencia = HerenciaDeCuota::RelojAjeno;
-        }
-        nuevo.client = cliente;
-        Ok((nuevo, herencia))
+        let nuevo = Self::armar(
+            cliente,
+            api_key,
+            api_secret,
+            is_testnet,
+            previo.registry(),
+            Some(Arc::clone(&arena)),
+        );
+        Ok(Self::sucesor_con(previo, nuevo, arena))
     }
 
     /// Registro de órdenes (F1.5) — para spawn del user-data stream y queries.
@@ -1610,16 +1685,63 @@ impl OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
+                let legado = serde_json::from_str(&body).map_err(|e| {
                     format!(
                         "INCOME_PARSE: {} body={}",
                         e,
                         crate::order_types::truncate(&body, 200)
                     )
-                })
+                });
+                // DINERO-EXACTO r1 (Anexo F): filas exactas del MISMO body, para la caja
+                // del certificado de ciclos (el parseo legado que alimenta el freno sigue
+                // igual). Solo con body que el legado acepto: un body rechazado no es
+                // evidencia. No es el camino de ordenes: es un cuerpo REST ya descargado.
+                if legado.is_ok() {
+                    crate::fuente_caja::registrar_body(&body);
+                }
+                legado
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// DINERO-EXACTO r1 (Anexo F): el `walletBalance` del activo de margen con
+    /// su TEXTO decimal exacto, para el saldo de borde del certificado de
+    /// ciclos. El `Err` exterior es fallo de peticion/schema; el interior, el
+    /// importe N/D con su causa. Paper no tiene venue: saldo N/D (fail-closed,
+    /// nunca un cero inventado). La lectura legada en f64 no cambia.
+    pub async fn fetch_saldo_venue(
+        &self,
+    ) -> Result<
+        Result<crate::importe_venue::ImporteVenue, crate::importe_venue::CausaImporteNd>,
+        String,
+    > {
+        if self.is_paper_trading {
+            return Ok(Err(crate::importe_venue::CausaImporteNd::Ausente));
+        }
+        // DINERO-EXACTO r1e: el texto sale de la MISMA peticion que la lectura
+        // legada. `fetch_account_lectura` vuelve a contener la peticion entera
+        // (cupo `check_exit_rate_limits` con `Tramo::Lectura`, firma y
+        // `get_payload_account`, como exigen las guardas de estructura) y, si
+        // el cuerpo llega, sube la generacion del hueco y lo guarda. La
+        // generacion se lee ANTES de llamar: si la peticion falla antes de
+        // guardar (cupo, firma, red, HTTP) la generacion no avanza y el texto
+        // de una lectura periodica anterior NUNCA se toma como saldo; se
+        // propaga el error de la lectura o se falla cerrado. Carrera aceptada:
+        // si otra lectura concurrente guarda DESPUES de leer la generacion, su
+        // cuerpo llego despues del inicio de esta peticion y vale.
+        let generacion_antes = self
+            .ultimo_texto_cuenta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        let lectura = self.fetch_account_lectura().await;
+        let Some(text) = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes) else {
+            return Err(lectura.err().unwrap_or_else(|| {
+                "ACCOUNT_EVIDENCE_INVALID: /fapi/v2/account sin cuerpo".to_string()
+            }));
+        };
+        crate::execution_evidence::parse_saldo_venue(&text)
     }
 
     /// Bounded numbered traversal with a fixed inclusive interval. A short/empty
@@ -4843,6 +4965,19 @@ impl ExecutionProvider for OrderExecutor {
         match self.get_payload_account(buf.as_str(), &cupo).await {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
+                // DINERO-EXACTO r1e: cada respuesta que llega sube la
+                // generacion y guarda el cuerpo crudo para el saldo exacto
+                // del certificado. `fetch_saldo_venue` llama a esta misma
+                // lectura y toma este texto solo si la generacion avanzo:
+                // una sola peticion al venue y nunca un cuerpo viejo.
+                {
+                    let mut slot = self
+                        .ultimo_texto_cuenta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.0 = slot.0.wrapping_add(1);
+                    slot.1 = text.clone();
+                }
 
                 // CL-8: saldo de la cartera, no `availableBalance` (ya neto del
                 // margen que la adopción vuelve a reservar). CAPITAL-UNICO: el
@@ -9888,5 +10023,51 @@ mod tests_n26 {
             uso.is_some_and(|i| i > adopta),
             "el uso sólo tras adoptar el freno"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_dinero_r1e {
+    use super::tomar_texto_si_nuevo;
+    use std::sync::Mutex;
+
+    /// (a) Un texto de una generacion anterior no se toma: la generacion no
+    /// avanzo desde generacion_antes, asi que el cuerpo viejo queda intacto.
+    #[test]
+    fn r1e_texto_de_generacion_anterior_no_se_toma() {
+        let hueco = Mutex::new((7u64, "cuerpo viejo".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 7);
+        assert_eq!(slot.1, "cuerpo viejo");
+    }
+
+    /// (b) Un texto nuevo se toma una vez y la segunda llamada da None: el
+    /// take deja el cuerpo vacio aunque la generacion siga mayor.
+    #[test]
+    fn r1e_texto_nuevo_se_toma_una_sola_vez() {
+        let hueco = Mutex::new((8u64, "cuerpo nuevo".to_string()));
+        assert_eq!(
+            tomar_texto_si_nuevo(&hueco, 7),
+            Some("cuerpo nuevo".to_string())
+        );
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 7), None);
+        let slot = hueco.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(slot.0, 8);
+        assert!(slot.1.is_empty());
+    }
+
+    /// (c) Con el lock envenenado no hay panico: se entra al dato y la
+    /// decision por generacion sigue valiendo.
+    #[test]
+    fn r1e_lock_envenenado_no_paniquea() {
+        let hueco = Mutex::new((3u64, "poison".to_string()));
+        let envenenado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guardia = hueco.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("envenenar a proposito");
+        }));
+        assert!(envenenado.is_err());
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 2), Some("poison".to_string()));
+        assert_eq!(tomar_texto_si_nuevo(&hueco, 3), None);
     }
 }

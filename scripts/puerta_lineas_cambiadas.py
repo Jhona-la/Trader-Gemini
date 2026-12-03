@@ -224,6 +224,22 @@ def parsear_fmt(stdout: str, stderr: str, raiz: Path) -> tuple[list[TramoFmt], l
     return tramos, errores
 
 
+def _rustfmt_stdout(texto: str, ruta: Path) -> str:
+    try:
+        p = subprocess.run(
+            ["rustfmt", "--emit", "stdout", "--edition", "2024"],
+            input=texto,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{ruta}: rustfmt no se pudo ejecutar: {exc}") from exc
+    if p.returncode != 0:
+        raise RuntimeError(f"{ruta}: rustfmt falló: {p.stderr.strip()}")
+    return p.stdout
+
 def medir_fmt(raiz: Path, cargo: str) -> tuple[list[TramoFmt], list[Hallazgo]]:
     # `--emit json` no escribe archivos: sólo vuelca los tramos por stdout.
     r = subprocess.run(
@@ -380,8 +396,22 @@ def main(argv: list[str] | None = None) -> int:
                     destino = raiz / ruta
                     with open(destino, encoding="utf-8", newline="") as f:
                         original = f.read()
+                    candidato = aplicar_tramos(original, ts)
+                    try:
+                        completo = _rustfmt_stdout(original, destino)
+                        validado = _rustfmt_stdout(candidato, destino)
+                    except (OSError, RuntimeError) as exc:
+                        print(f"::error title=puerta rota::{exc}")
+                        return 2
+                    if completo != validado:
+                        print(
+                            "::error title=puerta rota::"
+                            f"{destino}: el resultado de aplicar tramos de rustfmt "
+                            "no coincide con el archivo formateado completo"
+                        )
+                        return 2
                     with open(destino, "w", encoding="utf-8", newline="") as f:
-                        f.write(aplicar_tramos(original, ts))
+                        f.write(candidato)
                     print(f"  arreglado {ruta}: {len(ts)} tramos")
                 # Las líneas del archivo se movieron: se recalcula el diff.
                 cambios = lineas_cambiadas(raiz, a.base)

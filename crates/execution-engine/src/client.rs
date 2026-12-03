@@ -527,15 +527,23 @@ impl BinanceClient {
 
     /// Constructor heredado (herramientas y pruebas fuera del perfil sellado). `god_engine`
     /// usa [`try_with_timeout`](Self::try_with_timeout).
+    ///
+    /// CORR-A2 (N1 CODEX2, hallazgo A2): sin respaldo. Antes un builder fallido caia a
+    /// `Client::new()` (que SIGUE redirecciones) y una llave invalida a una cabecera vacia. Ahora
+    /// es el mismo cliente que `try_with_timeout` (sin seguir 3xx) y un fallo de construccion
+    /// termina el proceso con su causa, nunca un cliente distinto del pedido.
     pub fn with_timeout(api_key: String, is_testnet: bool, timeout: Duration) -> Self {
-        // FIX #1497: Construcción resiliente de cliente HTTP reqwest HFT sin expect
-        let http = Self::builder_http(timeout)
-            .build()
-            .unwrap_or_else(|_| Client::new());
-
-        let header_val =
-            HeaderValue::from_str(&api_key).unwrap_or_else(|_| HeaderValue::from_static(""));
-        Self::armar(http, header_val, is_testnet)
+        // CL-191: sin `panic!` en el cliente. Un fallo de construccion termina el proceso con su
+        // causa en stderr; ningun constructor del perfil sellado pasa por aqui (`try_*`).
+        match Self::try_with_timeout(api_key, is_testnet, timeout) {
+            Ok(cliente) => cliente,
+            Err(causa) => {
+                eprintln!(
+                    "BinanceClient no construible ({causa:?}): sin respaldo (ni cliente por defecto ni cabecera vacia); el proceso termina"
+                );
+                std::process::abort()
+            }
+        }
     }
 
     /// N20 (CL-188): un freno nuevo con el reloj del ejecutor (el mismo Arc

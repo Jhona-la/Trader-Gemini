@@ -55,4 +55,92 @@ pub trait QuantumStrategy: Send + Sync {
     fn is_operable_for_coin(&self, _coin_id: usize, _symbol: &str) -> bool {
         true
     }
+
+    /// GEOM2 (DQ-1): voto y operabilidad contextual en una sola evaluación.
+    /// Permite a las estrategias reusar las lecturas del registro entre
+    /// `evaluate_for_coin` e `is_operable_for_coin` dentro del mismo tick,
+    /// sin lecturas duplicadas ni cambio de ámbito. La implementación por
+    /// defecto reproduce exactamente la semántica del orquestador: el voto
+    /// se evalúa siempre y `is_operable_for_coin` sólo se consulta cuando
+    /// la salida es finita y |voto| <= 1e-9.
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
+        let output = self.evaluate_for_coin(coin_id, symbol);
+        if !output.is_finite() {
+            return (output, false);
+        }
+        let operable = output.abs() > 1e-9 || self.is_operable_for_coin(coin_id, symbol);
+        (output, operable)
+    }
+}
+
+#[cfg(test)]
+mod geom2_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // GEOM2 DQ-1: la implementacion por defecto de
+    // `evaluate_operable_for_coin` debe reproducir exactamente la semantica
+    // del orquestador anterior: voto = evaluate_for_coin; si |voto|>1e-9 es
+    // voto activo (operable sin consultar); si no, operable =
+    // is_operable_for_coin; salida no finita => (voto, false) sin consultar.
+    struct Mock {
+        voto: f64,
+        operable: bool,
+        consultas: AtomicU32,
+    }
+
+    impl QuantumStrategy for Mock {
+        fn name(&self) -> &str {
+            "MockGeom2"
+        }
+        fn init(&mut self, _registry: Arc<OmniscientRegistry>) -> Result<(), String> {
+            Ok(())
+        }
+        fn evaluate(&self) -> f64 {
+            self.voto
+        }
+        fn is_operable_for_coin(&self, _coin_id: usize, _symbol: &str) -> bool {
+            self.consultas.fetch_add(1, Ordering::Relaxed);
+            self.operable
+        }
+    }
+
+    #[test]
+    fn dq1_default_reproduce_semantica_orquestador() {
+        let votos = [
+            0.0,
+            1e-9,
+            -1e-9,
+            1e-10,
+            0.5,
+            -0.5,
+            1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for voto in votos {
+            for operable in [true, false] {
+                let m = Mock {
+                    voto,
+                    operable,
+                    consultas: AtomicU32::new(0),
+                };
+                let (v, o) = m.evaluate_operable_for_coin(1, "X");
+                assert_eq!(v.to_bits(), voto.to_bits(), "voto {voto}");
+                let esperado = if voto.is_finite() {
+                    voto.abs() > 1e-9 || operable
+                } else {
+                    false
+                };
+                assert_eq!(o, esperado, "operable voto={voto} operable={operable}");
+                let consultas_esperadas = u32::from(voto.is_finite() && voto.abs() <= 1e-9);
+                assert_eq!(
+                    m.consultas.load(Ordering::Relaxed),
+                    consultas_esperadas,
+                    "consultas voto={voto}"
+                );
+            }
+        }
+    }
 }

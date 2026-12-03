@@ -23,6 +23,19 @@ fn sin_espacios(fuente: &str) -> String {
     lineas(fuente).concat().split_whitespace().collect()
 }
 
+/// Clave literal de una línea de la tabla de índices de REG1 con la forma
+/// exacta `"sombra_wb5_<nombre>" => Some(<n>),`; `None` para otra forma.
+fn indice_wb5(uso: &str) -> Option<&str> {
+    let t = uso.trim_start();
+    t.strip_prefix("\"sombra_wb5_")?;
+    let fin = t.find("\" => Some(")?;
+    let cola = t[fin + "\" => Some(".len()..].strip_suffix("),")?;
+    if cola.is_empty() || !cola.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(&t[..fin + 1])
+}
+
 /// El núcleo sólo ESCRIBE en el libro de decisiones (y lee su diagnóstico
 /// para la telemetría dentro del propio módulo).
 #[test]
@@ -33,7 +46,8 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
         ("libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),", 1),
         ("if self.libro_decisiones.observar(", 1),
         ("self.libro_decisiones.avisar(self.trazas_diagnosticas);", 2),
-        ("let _ = self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(", 2),
+        ("let _ = self.libro_decisiones.registrar_vetada(", 2),
+        ("libro_decisiones::Decision::desde_geometria(", 2),
         ("self.libro_decisiones.alimentar_ejecutada(", 1),
         ("libro_decisiones::fuente_vetada(", 1),
     ];
@@ -53,6 +67,11 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
     // Nada del libro llega a la p de la orden: la p calibrada sale de los
     // calibradores vivos, como en C3.
     let nucleo = sin_espacios(NUCLEO);
+    assert_eq!(
+        nucleo.matches("let_=self.libro_decisiones.registrar_vetada(libro_decisiones::Decision::desde_geometria(").count(),
+        2,
+        "registrar_vetada debe recibir Decision::desde_geometria directamente"
+    );
     assert!(nucleo.contains(
         "self.calibrator_by_coin[coin_id].calibrate_at(raw_confidence_score,event_time_ms)"
     ));
@@ -84,8 +103,27 @@ fn wb5_el_f_encogido_solo_se_registra() {
     assert!(legado < guarda && guarda < sombra, "la sombra va después de guardar el legado");
     assert_eq!(nucleo.matches("kelly_con_encogimiento(").count(), 1);
     assert_eq!(nucleo.matches(".kelly_fraction.store(").count(), 1, "un solo escritor de kelly_fraction");
-    // `sombra_wb5` y `f_sombra_wb5` sólo van al registro y al log.
-    for uso in lineas(NUCLEO).iter().filter(|l| l.contains("sombra_wb5")) {
+    // `sombra_wb5` y `f_sombra_wb5` sólo van al registro y al log. Las
+    // líneas de la tabla de índices de REG1 (`"sombra_wb5_<n>" => Some(<i>),`)
+    // sólo asocian cada clave a su posición fija; se admiten exactamente
+    // las 5 claves esperadas y ninguna otra forma.
+    const INDICES_WB5: [&str; 5] = [
+        "\"sombra_wb5_b_lcb\"",
+        "\"sombra_wb5_f\"",
+        "\"sombra_wb5_n\"",
+        "\"sombra_wb5_p_lcb\"",
+        "\"sombra_wb5_s\"",
+    ];
+    let lineas_nucleo = lineas(NUCLEO);
+    let mut indices_wb5: Vec<&str> = Vec::new();
+    for uso in lineas_nucleo.iter().filter(|l| l.contains("sombra_wb5")) {
+        if uso.trim_start().starts_with("//") {
+            continue;
+        }
+        if let Some(nombre) = indice_wb5(uso) {
+            indices_wb5.push(nombre);
+            continue;
+        }
         let permitido = uso.starts_with("let sombra_wb5 = risk_engine::kelly::kelly_con_encogimiento(")
             || uso.starts_with("let f_sombra_wb5 = sombra_wb5.f_ajustada * koopman_dampener;")
             || uso.starts_with("(\"sombra_wb5_")
@@ -93,6 +131,12 @@ fn wb5_el_f_encogido_solo_se_registra() {
             || uso.starts_with("f_sombra_wb5,");
         assert!(permitido, "uso de la sombra WB-5 no permitido: `{uso}`");
     }
+    indices_wb5.sort_unstable();
+    assert_eq!(
+        indices_wb5.as_slice(),
+        INDICES_WB5.as_slice(),
+        "la tabla de índices WB-5 debe tener exactamente las 5 claves esperadas"
+    );
     for fuente in [NUCLEO, RIESGO] {
         let f = sin_espacios(fuente);
         assert!(!f.contains("get_for_coin_strict(coin_id,\"sombra_wb5"), "nadie lee sombra_wb5_*");

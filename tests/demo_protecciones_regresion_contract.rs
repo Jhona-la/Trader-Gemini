@@ -51,8 +51,19 @@ fn proteccion_stop_fee_breaker_y_d382_siguen_en_el_camino_vivo() {
     // Fee breaker: veta la entrada del simbolo suspendido antes del envio.
     let envio = p.find("let decision_envio: Option<u32> = 'envio: {").expect("decision de envio");
     let tramo = &p[envio..];
-    let fee = tramo.find("if is_symbol_suspended(&parsed_sym_str) {").expect("fee breaker");
-    let d382 = tramo.find("risk_engine::envio::apalancamiento_de_envio(").expect("D-382");
+    // CORR-T1: los vetos previos (FEE-BREAKER incluido) viven en `veto_previo_al_envio`, que la
+    // decision de envio llama primero; su efecto (revertir y `break 'envio None`) lo fija
+    // `demo_t1_funcional_contract` y su veto la prueba del binario `corr_t1_fee_breaker_*`.
+    let fee = tramo
+        .find("if let Some(veto) = veto_previo_al_envio(exec_leverage, &parsed_sym_str) {")
+        .expect("fee breaker");
+    assert!(
+        p.contains("if is_symbol_suspended(simbolo) {"),
+        "el FEE-BREAKER sigue en los vetos previos"
+    );
+    let d382 = tramo
+        .find("risk_engine::envio::apalancamiento_de_envio(")
+        .expect("D-382");
     let spawn = tramo.find("rt_handle.spawn(async move {").expect("envio");
     assert!(fee < d382 && d382 < spawn, "fee breaker y D-382 antes del envio");
     // D-382 funcional: subordinado al validado, veto de margen y de la envolvente.

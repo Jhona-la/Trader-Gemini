@@ -429,6 +429,14 @@ impl QuantumStrategy for FeynmanPropagatorEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
+
+    // GEOM2 (DQ-1): una sola pasada reutiliza `consenso_espectral_tau` y
+    // `consenso_espectral_dominante` para el voto y la operabilidad (mismas
+    // claves, mismo sym/cid/ámbito, sin escritura posible al registro entre
+    // ambas: sólo hay retornos tempranos puros).
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
         let sym_opt = if symbol.is_empty() { None } else { Some(symbol) };
         let cid_opt = if symbol.is_empty() { None } else { Some(coin_id) };
 
@@ -449,12 +457,18 @@ impl QuantumStrategy for FeynmanPropagatorEngine {
             Some(r) => r.get_scoped_val_or(sym_opt, cid_opt, "consenso_espectral_tau", 0.0),
             None => 0.0,
         };
+        // Misma condición que `is_operable_for_coin`, con las lecturas ya
+        // hechas en esta pasada.
+        let operable = tau_dom.is_finite()
+            && tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS
+            && dominant_v.is_finite()
+            && dominant_v.abs() > 1e-9;
         if !(tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS) {
-            return 0.0;
+            return (0.0, operable);
         }
 
         if !coherence.is_finite() || !dominant_v.is_finite() {
-            return 0.0;
+            return (0.0, operable);
         }
 
         let safe_coh = coherence.clamp(0.0, 1.0);
@@ -470,9 +484,9 @@ impl QuantumStrategy for FeynmanPropagatorEngine {
         if safe_coh > thresh {
             let u = ((safe_coh - thresh) / range).clamp(0.0, 1.0);
             let transmission = u * u * (3.0 - 2.0 * u);
-            (safe_v * transmission).clamp(-1.0, 1.0)
+            ((safe_v * transmission).clamp(-1.0, 1.0), operable)
         } else {
-            0.0
+            (0.0, operable)
         }
     }
 
@@ -495,5 +509,181 @@ impl QuantumStrategy for FeynmanPropagatorEngine {
             && tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS
             && dominant_v.is_finite()
             && dominant_v.abs() > 1e-9
+    }
+}
+
+#[cfg(test)]
+mod geom2_tests {
+    use super::*;
+
+    // GEOM2 DQ-1: version anterior (9b3941db) de evaluate_for_coin,
+    // copiada verbatim salvo `self` -> `engine`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn evaluate_for_coin_antiguo(
+        engine: &FeynmanPropagatorEngine,
+        coin_id: usize,
+        symbol: &str,
+    ) -> f64 {
+        let sym_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(symbol)
+        };
+        let cid_opt = if symbol.is_empty() {
+            None
+        } else {
+            Some(coin_id)
+        };
+
+        let coherence = match engine.registry.as_ref() {
+            Some(r) => r.get_scoped_val_or(sym_opt, cid_opt, "feynman_coherence", 0.50),
+            None => 0.50,
+        };
+
+        let dominant_v = match engine.registry.as_ref() {
+            Some(r) => r.get_scoped_val_or(sym_opt, cid_opt, "consenso_espectral_dominante", 0.0),
+            None => 0.0,
+        };
+
+        // #652/H2: con la escala dominante por debajo de la banda operable el
+        // orquestador no consume el veredicto espectral y su consenso escalar
+        // debe quedar bit a bit. Reinyectarlo aquí lo saltaría (CL-59).
+        let tau_dom = match engine.registry.as_ref() {
+            Some(r) => r.get_scoped_val_or(sym_opt, cid_opt, "consenso_espectral_tau", 0.0),
+            None => 0.0,
+        };
+        if !(tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS) {
+            return 0.0;
+        }
+
+        if !coherence.is_finite() || !dominant_v.is_finite() {
+            return 0.0;
+        }
+
+        let safe_coh = coherence.clamp(0.0, 1.0);
+        let safe_v = dominant_v.clamp(-1.0, 1.0);
+
+        // OLA Ω122: Transmisión C¹ suave via smoothstep cúbico Hermite adaptativa
+        let thresh = if engine.params.coherence_threshold.is_finite() {
+            engine.params.coherence_threshold.clamp(0.01, 0.90)
+        } else {
+            0.20
+        };
+        let range = (1.0 - thresh).max(0.01);
+        if safe_coh > thresh {
+            let u = ((safe_coh - thresh) / range).clamp(0.0, 1.0);
+            let transmission = u * u * (3.0 - 2.0 * u);
+            (safe_v * transmission).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn pool() -> Vec<f64> {
+        vec![
+            0.0,
+            1e-9,
+            -1e-9,
+            1e-10,
+            -1e-10,
+            0.05,
+            0.2,
+            0.5,
+            0.9,
+            1.0,
+            -0.5,
+            -1.0,
+            0.3,
+            2.0,
+            30000.0,
+            29999.0,
+            60000.0,
+            1e6,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+    }
+
+    #[test]
+    fn dq1_voto_y_operable_mismo_valor_2000_casos() {
+        let mut state: u64 = 0x2545D1B54A32D192;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let vals = pool();
+        let sym = "GEOM2FEYNUSDT";
+        let cid = 13usize;
+        for caso in 0..2200usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            if next() % 3 != 0 {
+                reg.set_scoped(
+                    sym,
+                    "feynman_coherence",
+                    vals[(next() as usize) % vals.len()],
+                );
+            }
+            if next() % 3 != 0 {
+                reg.set_scoped(
+                    sym,
+                    "consenso_espectral_dominante",
+                    vals[(next() as usize) % vals.len()],
+                );
+            }
+            if next() % 3 != 0 {
+                reg.set_scoped(
+                    sym,
+                    "consenso_espectral_tau",
+                    vals[(next() as usize) % vals.len()],
+                );
+            }
+            let mut engine = FeynmanPropagatorEngine::new();
+            engine.registry = Some(reg);
+            let (voto, operable) = engine.evaluate_operable_for_coin(cid, sym);
+            let voto_viejo = evaluate_for_coin_antiguo(&engine, cid, sym);
+            // Semantica del orquestador anterior: |voto|>1e-9 es voto activo;
+            // si no, se consulta is_operable_for_coin (sin cambios).
+            let operable_esperado =
+                voto_viejo.abs() > 1e-9 || engine.is_operable_for_coin(cid, sym);
+            assert_eq!(
+                voto.to_bits(),
+                voto_viejo.to_bits(),
+                "caso {} voto: nuevo={} viejo={}",
+                caso,
+                voto,
+                voto_viejo
+            );
+            assert_eq!(
+                operable, operable_esperado,
+                "caso {} operable: nuevo={} esperado={}",
+                caso, operable, operable_esperado
+            );
+        }
+        // Simbolo vacio (ambito global) y registro ausente.
+        for i in 0..40usize {
+            let reg = Arc::new(OmniscientRegistry::new());
+            let p = pool();
+            reg.set("feynman_coherence", p[i % p.len()]);
+            reg.set("consenso_espectral_dominante", p[(i * 5 + 1) % p.len()]);
+            reg.set("consenso_espectral_tau", p[(i * 7 + 2) % p.len()]);
+            let mut e = FeynmanPropagatorEngine::new();
+            e.registry = Some(reg);
+            let (v, o) = e.evaluate_operable_for_coin(2, "");
+            let vv = evaluate_for_coin_antiguo(&e, 2, "");
+            assert_eq!(v.to_bits(), vv.to_bits(), "global caso {}", i);
+            assert_eq!(
+                o,
+                vv.abs() > 1e-9 || e.is_operable_for_coin(2, ""),
+                "global op {}",
+                i
+            );
+        }
+        let e = FeynmanPropagatorEngine::new();
+        let (v, o) = e.evaluate_operable_for_coin(1, "X");
+        assert_eq!(v.to_bits(), evaluate_for_coin_antiguo(&e, 1, "X").to_bits());
+        assert!(!o);
     }
 }

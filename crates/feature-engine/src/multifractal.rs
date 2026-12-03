@@ -141,7 +141,11 @@ impl MultifractalSpectrumEngine {
         }
         let c2 = (n2 as f64) * (1.0 - 2.0 / (n as f64));
         let var2 = (s2 / c2.max(1.0)).max(1e-16);
-        let h2 = 0.5 * (var2 / var1).ln() / std::f64::consts::LN_2;
+        // y1 = (var2/var1).ln() se calcula UNA vez y se reutiliza en h2 y en
+        // la regresión conjunta — misma expresión, mismos operandos y orden:
+        // `0.5 * y1 / LN_2` ≡ `0.5 * (var2/var1).ln() / LN_2` bit a bit.
+        let y1 = (var2 / var1).ln();
+        let h2 = 0.5 * y1 / std::f64::consts::LN_2;
 
         let (h_raw, multifractal_width) = if n >= 16 {
             // Varianza escala 4 (4 ticks acumulados)
@@ -153,11 +157,10 @@ impl MultifractalSpectrumEngine {
             }
             let c4 = (n4 as f64) * (1.0 - 4.0 / (n as f64));
             let var4 = (s4 / c4.max(1.0)).max(1e-16);
-            let h4 = 0.5 * (var4 / var1).ln() / (2.0 * std::f64::consts::LN_2);
+            let y2 = (var4 / var1).ln();
+            let h4 = 0.5 * y2 / (2.0 * std::f64::consts::LN_2);
 
             // Regresión conjunta multiescala (k=2, k=4): H = (y1 + 2*y2) / (10 * ln 2)
-            let y1 = (var2 / var1).ln();
-            let y2 = (var4 / var1).ln();
             let h_reg = (y1 + 2.0 * y2) / (10.0 * std::f64::consts::LN_2);
             let width = (h2 - h4).abs().clamp(0.0, 1.0);
             (h_reg, width)
@@ -231,9 +234,13 @@ impl MultifractalSpectrumEngine {
         // canónica: τ(q) = +pendiente — para la medida uniforme
         // ln Z = (1−q)ln n + (q−1)ln b ⇒ τ(q) = q−1 (τ(0) = −D₀ = −1).
         let nb = B.len() as f64;
+        // ln b por escala, calculado UNA vez: el bucle de q lo reutiliza
+        // (mismo valor `(b as f64).ln()`, mismos bits).
+        let mut lb_b = [0.0f64; 3];
         let (mut sx, mut sxx) = (0.0, 0.0);
-        for &b in &B {
+        for (bi, &b) in B.iter().enumerate() {
             let lb = (b as f64).ln();
+            lb_b[bi] = lb;
             sx += lb;
             sxx += lb * lb;
         }
@@ -241,20 +248,33 @@ impl MultifractalSpectrumEngine {
         if !(denom.is_finite() && denom.abs() > 1e-12) {
             return None;
         }
+        // Masas de caja pc(b,c) = Σ_{t<b} p[c·b+t] precalculadas FUERA del
+        // bucle de q: dependen solo de (b,c), no de q. Misma suma, mismo
+        // orden de acumulación ascendente ⇒ mismos bits que el cálculo
+        // inline original. En pila ([f64; 50] por escala; cajas = n/b ≤ n
+        // ≤ 50 pues count ∈ [32,50]).
+        let mut masas = [[0.0f64; 50]; 3];
+        let mut cajas_b = [0usize; 3];
+        for (bi, &b) in B.iter().enumerate() {
+            let cajas = n / b;
+            if cajas < 1 {
+                return None;
+            }
+            cajas_b[bi] = cajas;
+            for (c, slot) in masas[bi].iter_mut().enumerate().take(cajas) {
+                let mut pc = 0.0f64;
+                for &value in p.iter().skip(c * b).take(b) {
+                    pc += value;
+                }
+                *slot = pc;
+            }
+        }
         let mut tau = [0.0f64; 7];
         for (k, &q) in Q.iter().enumerate() {
             let (mut sy, mut sxy) = (0.0, 0.0);
-            for &b in &B {
-                let cajas = n / b;
-                if cajas < 1 {
-                    return None;
-                }
+            for bi in 0..B.len() {
                 let mut z = 0.0f64;
-                for c in 0..cajas {
-                    let mut pc = 0.0f64;
-                    for &value in p.iter().skip(c * b).take(b) {
-                        pc += value;
-                    }
+                for &pc in masas[bi].iter().take(cajas_b[bi]) {
                     // q < 0: las cajas vacías no son soporte de la medida.
                     if q < 0.0 && pc <= 0.0 {
                         continue;
@@ -262,15 +282,25 @@ impl MultifractalSpectrumEngine {
                     if pc <= 0.0 && q >= 0.0 {
                         continue;
                     }
-                    z += pc.powf(q);
+                    // Casos exactos de la rejilla Q ∈ {−2,…,2}:
+                    // pc.powf(0.0) = 1.0 y pc.powf(1.0) = pc para pc > 0
+                    // finito (aquí pc ∈ (0,1] por construcción: p normalizado
+                    // y las cajas vacías ya se saltaron) — idéntico bit a
+                    // bit, sin la llamada a powf.
+                    z += if q == 0.0 {
+                        1.0
+                    } else if q == 1.0 {
+                        pc
+                    } else {
+                        pc.powf(q)
+                    };
                 }
                 if !(z.is_finite() && z > 0.0) {
                     return None;
                 }
-                let lb = (b as f64).ln();
                 let lz = z.ln();
                 sy += lz;
-                sxy += lb * lz;
+                sxy += lb_b[bi] * lz;
             }
             let slope = (sxy - sx * sy / nb) / denom;
             if !slope.is_finite() {
@@ -874,5 +904,359 @@ mod tests {
             resultado.is_none(),
             "un count mayor que la capacidad debe rechazar el estado completo: {resultado:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod features2_pruebas {
+    //! FEATURES2 — paridad bit a bit de `update_with_prior_k` (ln
+    //! reutilizados) y `espectro_f_alpha` (masas de caja y ln b
+    //! precalculados; powf(0)/powf(1) como casos exactos). Copias
+    //! LITERALES `*_antiguo` + LCG determinista, >=3000 pasos, con
+    //! empates, ceros (retorno exacto 0.0), tramos constantes y ventanas
+    //! sin llenar.
+    use super::*;
+
+    impl MultifractalSpectrumEngine {
+        /// Copia literal del `update_with_prior_k` ANTERIOR (ln duplicados).
+        fn update_with_prior_k_antiguo(&mut self, price: f64, prior_k: f64) -> (f64, f64) {
+            if price <= 0.0 || !price.is_finite() {
+                return (0.50, 0.0);
+            }
+
+            if self.last_price == 0.0 {
+                self.last_price = price;
+                return (0.50, 0.0);
+            }
+
+            let ret = (price / self.last_price).ln();
+            self.last_price = price;
+
+            if self.count >= self.window_size {
+                let old_ret = self.returns_history[self.head];
+                self.sum_q1 -= old_ret.abs();
+                self.sum_q2 -= old_ret * old_ret;
+            } else {
+                self.count += 1;
+            }
+
+            self.returns_history[self.head] = ret;
+            self.head = (self.head + 1) % self.window_size;
+
+            let abs_ret = ret.abs();
+            self.sum_q1 = (self.sum_q1 + abs_ret).max(0.0);
+            self.sum_q2 = (self.sum_q2 + ret * ret).max(0.0);
+
+            self.drift_recompute_counter += 1;
+            if self.drift_recompute_counter >= self.window_size {
+                self.drift_recompute_counter = 0;
+                let n = self.count.min(self.window_size);
+                let mut exact_q1 = 0.0f64;
+                let mut exact_q2 = 0.0f64;
+                for i in 0..n {
+                    let idx = (self.head + self.window_size - n + i) % self.window_size;
+                    let r = self.returns_history[idx];
+                    exact_q1 += r.abs();
+                    exact_q2 += r * r;
+                }
+                self.sum_q1 = exact_q1.max(0.0);
+                self.sum_q2 = exact_q2.max(0.0);
+            }
+
+            if self.count < 10 {
+                return (0.50, 0.0);
+            }
+
+            let n = self.count.min(self.window_size);
+            let start_idx = (self.head + self.window_size - n) % self.window_size;
+
+            let mut rets = [0.0f64; 50];
+            let mut mean_r = 0.0f64;
+            for (i, slot) in rets.iter_mut().enumerate().take(n) {
+                let r = self.returns_history[(start_idx + i) % self.window_size];
+                *slot = r;
+                mean_r += r;
+            }
+            mean_r /= n as f64;
+
+            let mut s1 = 0.0f64;
+            for &r in rets.iter().take(n) {
+                let d = r - mean_r;
+                s1 += d * d;
+            }
+            if s1 < 1e-14 {
+                return (0.50, 0.0);
+            }
+            let var1 = (s1 / (n - 1) as f64).max(1e-16);
+
+            let mut s2 = 0.0f64;
+            let n2 = n - 1;
+            for i in 1..n {
+                let d = (rets[i] + rets[i - 1]) - 2.0 * mean_r;
+                s2 += d * d;
+            }
+            let c2 = (n2 as f64) * (1.0 - 2.0 / (n as f64));
+            let var2 = (s2 / c2.max(1.0)).max(1e-16);
+            let h2 = 0.5 * (var2 / var1).ln() / std::f64::consts::LN_2;
+
+            let (h_raw, multifractal_width) = if n >= 16 {
+                let mut s4 = 0.0f64;
+                let n4 = n - 3;
+                for i in 3..n {
+                    let d = (rets[i] + rets[i - 1] + rets[i - 2] + rets[i - 3]) - 4.0 * mean_r;
+                    s4 += d * d;
+                }
+                let c4 = (n4 as f64) * (1.0 - 4.0 / (n as f64));
+                let var4 = (s4 / c4.max(1.0)).max(1e-16);
+                let h4 = 0.5 * (var4 / var1).ln() / (2.0 * std::f64::consts::LN_2);
+
+                let y1 = (var2 / var1).ln();
+                let y2 = (var4 / var1).ln();
+                let h_reg = (y1 + 2.0 * y2) / (10.0 * std::f64::consts::LN_2);
+                let width = (h2 - h4).abs().clamp(0.0, 1.0);
+                (h_reg, width)
+            } else {
+                let width = (h2 - 0.50).abs().clamp(0.0, 1.0);
+                (h2, width)
+            };
+
+            let k = if prior_k.is_finite() && prior_k >= 0.1 {
+                prior_k
+            } else {
+                12.0
+            };
+            let w = n as f64 / (n as f64 + k);
+            let h_bayes = 0.50 + w * (h_raw - 0.50);
+            let dynamic_hurst = h_bayes.clamp(0.05, 0.95);
+
+            (dynamic_hurst, multifractal_width)
+        }
+
+        /// Copia literal del `espectro_f_alpha` ANTERIOR (masas inline en
+        /// el bucle de q, ln b repetido, powf siempre).
+        fn espectro_f_alpha_antiguo(&self) -> Option<EspectroFAlpha> {
+            const Q: [f64; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0];
+            const B: [usize; 3] = [1, 2, 4];
+            if !(32..=self.returns_history.len()).contains(&self.count) {
+                return None;
+            }
+            let n = self.count;
+            let mut p = [0.0f64; 50];
+            let mut total = 0.0;
+            for (i, slot) in p.iter_mut().enumerate().take(n) {
+                let idx = (self.head + self.window_size - n + i) % self.window_size;
+                let m = self.returns_history[idx].abs();
+                *slot = m;
+                total += m;
+            }
+            if !(total.is_finite() && total > 0.0) {
+                return None;
+            }
+            for v in p.iter_mut().take(n) {
+                *v /= total;
+            }
+            let nb = B.len() as f64;
+            let (mut sx, mut sxx) = (0.0, 0.0);
+            for &b in &B {
+                let lb = (b as f64).ln();
+                sx += lb;
+                sxx += lb * lb;
+            }
+            let denom = sxx - sx * sx / nb;
+            if !(denom.is_finite() && denom.abs() > 1e-12) {
+                return None;
+            }
+            let mut tau = [0.0f64; 7];
+            for (k, &q) in Q.iter().enumerate() {
+                let (mut sy, mut sxy) = (0.0, 0.0);
+                for &b in &B {
+                    let cajas = n / b;
+                    if cajas < 1 {
+                        return None;
+                    }
+                    let mut z = 0.0f64;
+                    for c in 0..cajas {
+                        let mut pc = 0.0f64;
+                        for &value in p.iter().skip(c * b).take(b) {
+                            pc += value;
+                        }
+                        if q < 0.0 && pc <= 0.0 {
+                            continue;
+                        }
+                        if pc <= 0.0 && q >= 0.0 {
+                            continue;
+                        }
+                        z += pc.powf(q);
+                    }
+                    if !(z.is_finite() && z > 0.0) {
+                        return None;
+                    }
+                    let lb = (b as f64).ln();
+                    let lz = z.ln();
+                    sy += lz;
+                    sxy += lb * lz;
+                }
+                let slope = (sxy - sx * sy / nb) / denom;
+                if !slope.is_finite() {
+                    return None;
+                }
+                tau[k] = slope;
+            }
+            let mut a_min = f64::INFINITY;
+            let mut a_max = f64::NEG_INFINITY;
+            for k in 1..Q.len() - 1 {
+                let alpha = (tau[k + 1] - tau[k - 1]) / (Q[k + 1] - Q[k - 1]);
+                if !alpha.is_finite() {
+                    continue;
+                }
+                let f = Q[k] * alpha - tau[k];
+                if f < -0.25 {
+                    continue;
+                }
+                a_min = a_min.min(alpha);
+                a_max = a_max.max(alpha);
+            }
+            if !(a_min.is_finite() && a_max.is_finite() && a_max >= a_min) {
+                return None;
+            }
+            let d0 = (-tau[2]).clamp(0.0, 1.0);
+            if !d0.is_finite() {
+                return None;
+            }
+            Some(EspectroFAlpha {
+                a_min,
+                a_max,
+                ancho: (a_max - a_min).max(0.0),
+                d0,
+            })
+        }
+    }
+
+    /// LCG determinista (xorshift64*) -> f64 en [0,1).
+    fn lcg(estado: &mut u64) -> f64 {
+        *estado ^= *estado >> 12;
+        *estado ^= *estado << 25;
+        *estado ^= *estado >> 27;
+        (((*estado).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn bits_espectro(v: &Option<EspectroFAlpha>) -> Option<(u64, u64, u64, u64)> {
+        v.as_ref().map(|e| {
+            (
+                e.a_min.to_bits(),
+                e.a_max.to_bits(),
+                e.ancho.to_bits(),
+                e.d0.to_bits(),
+            )
+        })
+    }
+
+    #[test]
+    fn features2_update_paridad_3000() {
+        let mut semilla = 0xFEED_FACE_1234_5678u64;
+        let mut e10_n = MultifractalSpectrumEngine::new(10);
+        let mut e10_a = MultifractalSpectrumEngine::new(10);
+        let mut e25_n = MultifractalSpectrumEngine::new(25);
+        let mut e25_a = MultifractalSpectrumEngine::new(25);
+        let mut e50_n = MultifractalSpectrumEngine::new(50);
+        let mut e50_a = MultifractalSpectrumEngine::new(50);
+        let mut precio = 100.0f64;
+        for paso in 0..3200usize {
+            // Retornos LCG con: ceros exactos (precio repetido), empates,
+            // tramos constantes (quietud => ret 0.0), algún no finito y
+            // colas pesadas ocasionales.
+            let u = lcg(&mut semilla);
+            let r = match paso % 211 {
+                0 => f64::NAN,
+                1 => -3.0,
+                2..=4 => 0.0,
+                _ => {
+                    if paso.is_multiple_of(13) {
+                        0.0
+                    } else if paso.is_multiple_of(17) {
+                        (u - 0.5) * 0.2
+                    } else {
+                        (u - 0.5) * 0.004
+                    }
+                }
+            };
+            precio *= 1.0 + r;
+            if !precio.is_finite() || precio <= 0.0 {
+                precio = 100.0;
+            }
+            let p = if paso.is_multiple_of(211) {
+                f64::NAN
+            } else {
+                precio
+            };
+            let a10 = e10_a.update_with_prior_k_antiguo(p, 7.0);
+            let b10 = e10_n.update_with_prior_k(p, 7.0);
+            let a25 = e25_a.update_with_prior_k_antiguo(p, 12.0);
+            let b25 = e25_n.update_with_prior_k(p, 12.0);
+            let a50 = e50_a.update_with_prior_k_antiguo(p, 12.0);
+            let b50 = e50_n.update_with_prior_k(p, 12.0);
+            assert_eq!(
+                (a10.0.to_bits(), a10.1.to_bits()),
+                (b10.0.to_bits(), b10.1.to_bits()),
+                "paso {paso}: engine10 difiere"
+            );
+            assert_eq!(
+                (a25.0.to_bits(), a25.1.to_bits()),
+                (b25.0.to_bits(), b25.1.to_bits()),
+                "paso {paso}: engine25 difiere"
+            );
+            assert_eq!(
+                (a50.0.to_bits(), a50.1.to_bits()),
+                (b50.0.to_bits(), b50.1.to_bits()),
+                "paso {paso}: engine50 difiere"
+            );
+            // Espectro f(alpha): solo el motor de 50 llega a >=32 muestras,
+            // pero se compara en TODOS los pasos (None == None temprano).
+            assert_eq!(
+                bits_espectro(&e50_a.espectro_f_alpha_antiguo()),
+                bits_espectro(&e50_n.espectro_f_alpha()),
+                "paso {paso}: espectro difiere"
+            );
+        }
+    }
+
+    #[test]
+    fn features2_espectro_casos_extremos() {
+        // Serie constante total => total = 0 => None en ambos.
+        let mut plano = MultifractalSpectrumEngine::new(50);
+        let mut plano2 = MultifractalSpectrumEngine::new(50);
+        for _ in 0..60 {
+            plano.update_with_prior_k_antiguo(50.0, 12.0);
+            plano2.update_with_prior_k(50.0, 12.0);
+        }
+        assert_eq!(
+            bits_espectro(&plano.espectro_f_alpha_antiguo()),
+            bits_espectro(&plano2.espectro_f_alpha())
+        );
+        // Soporte con huecos reales (retornos 0.0 => |r| = 0 => pc = 0).
+        let mut huecos = MultifractalSpectrumEngine::new(50);
+        let mut huecos2 = MultifractalSpectrumEngine::new(50);
+        let mut p = 10.0f64;
+        let mut semilla = 0x7777_8888_9999_AAAAu64;
+        for i in 0..400usize {
+            let r = if i.is_multiple_of(3) {
+                0.0
+            } else {
+                (lcg(&mut semilla) - 0.5) * 0.01
+            };
+            p *= 1.0 + r;
+            huecos.update_with_prior_k_antiguo(p, 12.0);
+            huecos2.update_with_prior_k(p, 12.0);
+        }
+        for _ in 0..40 {
+            let r = (lcg(&mut semilla) - 0.5) * 0.01;
+            p *= 1.0 + r;
+            huecos.update_with_prior_k_antiguo(p, 12.0);
+            huecos2.update_with_prior_k(p, 12.0);
+            assert_eq!(
+                bits_espectro(&huecos.espectro_f_alpha_antiguo()),
+                bits_espectro(&huecos2.espectro_f_alpha())
+            );
+        }
     }
 }

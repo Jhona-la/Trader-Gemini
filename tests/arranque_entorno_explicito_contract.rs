@@ -66,8 +66,17 @@ const ARMADO: Marcadores = Marcadores { armado_canonico: true, armado_cwd: false
 
 fn validar(a: &[&str], e: &HashMap<String, String>, m: Marcadores) -> Result<ContextoSellado, Rechazo> {
     let a = args(a);
+    // ENTORNO v2: el mapa de la prueba hace de entorno del PROCESO; el `.env` queda vacio.
     let lector = |k: &str| e.get(k).cloned();
-    ae::validar(&Instantanea { args: &a, entorno: &lector, marcadores: m })
+    let sin_archivo = |_: &str| None;
+    let sin_nombres = || Vec::new();
+    ae::validar(&Instantanea {
+        args: &a,
+        proceso: &lector,
+        archivo: &sin_archivo,
+        nombres_archivo: &sin_nombres,
+        marcadores: m,
+    })
 }
 
 fn rechazo(r: Result<ContextoSellado, Rechazo>) -> (&'static str, Motivo) {
@@ -128,10 +137,34 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
     let mut e = entorno_demo();
     e.remove("USE_TESTNET");
     assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Ausente));
-    for invalido in ["TRUE", "True", "", "1", " true", "true ", "yes", "0"] {
+    for invalido in ["", "2", "verdadero", "\"true"] {
         let mut e = entorno_demo();
         e.insert("USE_TESTNET".into(), invalido.into());
         assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Invalido), "{invalido:?}");
+    }
+    // D138: lectura tolerante; las variantes booleanas aceptadas seleccionan igual.
+    for tolerado in [
+        "TRUE",
+        "True",
+        "1",
+        " true",
+        "true ",
+        "yes",
+        "\"true\"",
+        "true # demo",
+    ] {
+        let mut e = entorno_demo();
+        e.insert("USE_TESTNET".into(), tolerado.into());
+        assert!(validar(&DEMO, &e, m).is_ok(), "{tolerado:?}");
+    }
+    for falso in ["0", "Off", "no"] {
+        let mut e = entorno_demo();
+        e.insert("USE_TESTNET".into(), falso.into());
+        assert_eq!(
+            rechazo(validar(&DEMO, &e, m)),
+            ("USE_TESTNET", Motivo::Conflicto),
+            "{falso:?}"
+        );
     }
     let mut e = entorno_demo();
     e.insert("USE_TESTNET".into(), "false".into());
@@ -178,7 +211,12 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         }
         e
     };
-    assert_eq!(rechazo(validar(&DEMO, &base(), m)), ("TESTNET_API_KEY", Motivo::Ausente));
+    // ENTORNO v2 r2: demo-testnet exige AL MENOS UNA pareja completa; el nombre del
+    // FALTA es la primera pareja en el orden de preferencia de `api_client`.
+    assert_eq!(
+        rechazo(validar(&DEMO, &base(), m)),
+        ("BINANCE_TESTNET_API_KEY", Motivo::Ausente)
+    );
     assert_eq!(
         rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", CANARIO_LLAVE)]), m)),
         ("TESTNET_SECRET_KEY", Motivo::ParejaIncompleta)
@@ -195,18 +233,22 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         )),
         ("TESTNET_API_KEY", Motivo::ParejaCruzada)
     );
+    // ENTORNO v2 r2: dos parejas Testnet completas YA NO son "ambas": la regla es
+    // "al menos una" y gana la primera en el orden de `api_client` (BINANCE_TESTNET_*).
+    let ctx = validar(
+        &DEMO,
+        &con(&[
+            ("TESTNET_API_KEY", CANARIO_LLAVE),
+            ("TESTNET_SECRET_KEY", CANARIO_SECRETO),
+            ("BINANCE_TESTNET_API_KEY", CANARIO_LLAVE),
+            ("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO),
+        ]),
+        m,
+    )
+    .expect("dos parejas Testnet completas");
     assert_eq!(
-        rechazo(validar(
-            &DEMO,
-            &con(&[
-                ("TESTNET_API_KEY", CANARIO_LLAVE),
-                ("TESTNET_SECRET_KEY", CANARIO_SECRETO),
-                ("BINANCE_TESTNET_API_KEY", CANARIO_LLAVE),
-                ("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO),
-            ]),
-            m
-        )),
-        ("TESTNET_API_KEY", Motivo::AmbasParejas)
+        ctx.credenciales().map(|c| c.nombre_llave),
+        Some("BINANCE_TESTNET_API_KEY")
     );
     assert_eq!(
         rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", ""), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)]), m)),
@@ -292,6 +334,12 @@ fn a4_force_live_armado_y_parada() {
         assert_eq!(rechazo(validar(&live, &em2, ARMADO)), (flag, Motivo::Conflicto), "{flag} en produccion");
         let mut ed = entorno_demo();
         ed.insert(flag.to_string(), "TRUE".to_string());
+        assert!(
+            validar(&DEMO, &ed, Marcadores::default()).is_ok(),
+            "{flag} tolerante en Demo"
+        );
+        let mut ed = entorno_demo();
+        ed.insert(flag.to_string(), "quizas".to_string());
         assert_eq!(rechazo(validar(&DEMO, &ed, Marcadores::default())), (flag, Motivo::Invalido));
     }
     let mut ed = entorno_demo();
@@ -400,9 +448,16 @@ fn a7_cliente_sin_respaldo_y_cabecera_invalida() {
         execution_engine::executor::OrderExecutor::try_new("llave\u{7f}".into(), "s".into(), true).err(),
         Some(FalloConstruccionCliente::CabeceraLlave)
     );
-    // Control: el constructor heredado sigue con su respaldo (cabecera vacia), fuera del perfil.
-    let heredado = BinanceClient::new("llave\ncon salto".into(), true);
-    assert_eq!(heredado.api_key.load().as_bytes(), b"");
+    // CORR-A2: el constructor heredado ya no tiene respaldo (antes: cabecera vacia). Una llave
+    // invalida termina el proceso con su causa (lo prueba en un proceso hijo
+    // `demo_clientes_sin_respaldo_contract::corr_a2_1`); aqui, su cuerpo es el del perfil sellado.
+    let cliente = produccion(include_str!("../crates/execution-engine/src/client.rs"));
+    let i = cliente.find("pub fn with_timeout(").expect("heredado");
+    let cuerpo = &cliente[i..i + cliente[i..].find("\n    }\n").expect("fin")];
+    assert!(
+        cuerpo.contains("Self::try_with_timeout(") && !cuerpo.contains("from_static(\"\")"),
+        "el heredado no fabrica una cabecera vacia"
+    );
     let bueno = BinanceClient::try_new(CANARIO_LLAVE.into(), true).expect("llave valida");
     assert_eq!(bueno.api_key.load().as_bytes(), CANARIO_LLAVE.as_bytes());
 }
@@ -450,8 +505,14 @@ fn a8_a10_hedge_la_validacion_precede_a_todo_efecto_del_arranque() {
     let h = host();
     let main = h.find("async fn main(").expect("main");
     let cuerpo = &h[main..];
-    let validacion = cuerpo.find("arranque_entorno::validar_proceso()").expect("validacion en main");
-    let salida = cuerpo.find("std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO)").expect("codigo 2");
+    // ENTORNO v2: el arranque evalua con `evaluar_proceso` (proceso + `.env` en memoria +
+    // lista blanca por perfil) en lugar de `validar_proceso`.
+    let validacion = cuerpo
+        .find("arranque_entorno::evaluar_proceso()")
+        .expect("validacion en main");
+    let salida = cuerpo
+        .find("std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO)")
+        .expect("codigo 2");
     assert!(validacion < salida);
     for efecto in [
         "init_telemetry_logger",
@@ -627,7 +688,24 @@ fn assert_rechazo_de_proceso(argumentos: &[&str], entorno: &[(&str, &str)], line
     let (codigo, stdout, stderr, creados) = lanzar(argumentos, entorno);
     assert_eq!(codigo, Some(2), "codigo de salida; stderr={stderr:?}");
     let lineas: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lineas, vec![linea], "una sola linea en stderr");
+    // ENTORNO v2: la primera linea sigue siendo el rechazo unico; detras va la tabla completa
+    // de verificacion (sin valores), que el contrato nuevo exige imprimir entera.
+    assert_eq!(
+        lineas.first().copied(),
+        Some(linea),
+        "primera linea de stderr: {stderr:?}"
+    );
+    assert!(
+        lineas.len() > 1,
+        "la tabla de verificacion debe acompañar al rechazo"
+    );
+    assert!(
+        lineas[1].contains("nombre")
+            && lineas[1].contains("estado")
+            && lineas[1].contains("origen"),
+        "segunda linea = cabecera de la tabla: {:?}",
+        lineas.get(1)
+    );
     assert!(stdout.trim().is_empty(), "nada en stdout (ni logger ni arranque): {stdout:?}");
     assert_eq!(creados, 0, "ningun archivo creado en la carpeta de trabajo");
     for canario in [CANARIO_LLAVE, CANARIO_SECRETO, CANARIO_PROD] {
@@ -645,10 +723,14 @@ fn a1_proceso_sin_perfil_sale_con_codigo_2_sin_efectos() {
 }
 
 #[test]
-fn a2_proceso_use_testnet_en_mayusculas_sale_con_codigo_2() {
+fn a2_proceso_use_testnet_ilegible_sale_con_codigo_2() {
     assert_rechazo_de_proceso(
         &DEMO,
-        &[("USE_TESTNET", "TRUE"), ("TESTNET_API_KEY", CANARIO_LLAVE), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)],
+        &[
+            ("USE_TESTNET", "verdadero"),
+            ("TESTNET_API_KEY", CANARIO_LLAVE),
+            ("TESTNET_SECRET_KEY", CANARIO_SECRETO),
+        ],
         "ENTORNO_RECHAZADO campo=USE_TESTNET motivo=INVALIDO perfil=demo-testnet",
     );
 }

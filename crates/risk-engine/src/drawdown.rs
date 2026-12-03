@@ -974,7 +974,11 @@ pub fn freno_duro(arena: &quantum_arena::GlobalArena, pico: f64, capital: f64) -
     };
     // F1-010: Respetar gen/config global_max_drawdown vivo acotando tope_capital
     let configured_dd = arena.config.global_max_drawdown.load(Relaxed);
-    let tope_d3 = drawdown_de_falsacion(FRACCION_KELLY_MAXIMA, ALFA_FALSACION);
+    // D148: los dos argumentos son constantes del módulo; el cuantil se
+    // calcula una sola vez por proceso (mismo f64, mismo orden de ops).
+    static TOPE_D3: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let tope_d3 =
+        *TOPE_D3.get_or_init(|| drawdown_de_falsacion(FRACCION_KELLY_MAXIMA, ALFA_FALSACION));
     let tope_capital = if configured_dd.is_finite() && configured_dd > 0.0 && configured_dd < 1.0 {
         configured_dd.min(tope_d3)
     } else {

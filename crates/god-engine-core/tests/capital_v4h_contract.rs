@@ -52,65 +52,92 @@ fn orden(fuente: &str, pasos: &[&str]) {
 // ============================ ADAPTADOR (V4H) ============================
 
 fn anclas_del_adaptador() {
-    orden(HOST, &[
-        "fn publicar_capital_de_sesion(",
-        "if p.veta {",
-        ".veto_del_puente();",
-        "arena.capital_incompleto.store(true, Ordering::Release);",
-        "token.generation() == p.sesion",
-        ".entry_publication_gate",
-        "libro.fijar_alcance(p.era, p.sesion);",
-        "libro.saldo_aceptado(arena, balance, marca);",
-        "espejo.store(balance.to_bits(), Ordering::Relaxed);",
-        "arena.capital_incompleto.store(!suelto, Ordering::Release);",
-    ]);
-    orden(NUCLEO, &[
-        "let capital_de_la_decision = self.risk_engine.capital_evaluado();",
-        "let mut _publication = publication_arena.config.entry_publication_gate",
-        "|| !_publication.admite(&publication_arena, capital_de_la_decision) {",
-        "continue;",
-        "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);",
-        "if !target_pos.open_with_tau_and_fee(",
-        "_publication.cancelar(&self.arena, clave_reserva, fee_paid);",
-    ]);
-    orden(NUCLEO, &[
-        "let was_exchange_confirmed =",
-        "let net_realized_pnl = gross_pnl - close_fee;",
-        "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
-        ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
-        "} else if was_exchange_confirmed && net_realized_pnl < 0.0 {",
-        ".debito_cierre_local(",
-        "slot: slot_idx,",
-        "generation: position_generation,",
-        "-net_realized_pnl,",
-    ]);
-    orden(RISK, &[
-        "let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);",
-        "let current_capital = arena.unified_capital.load(Ordering::Relaxed);",
-        "self.capital_evaluado = Some(current_capital);",
-        "let current_cap = arena.unified_capital.load(Ordering::Relaxed);",
-        "self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));",
-    ]);
-    orden(STREAM, &[
-        "#[serde(rename = \"R\", default)]",
-        "#[serde(rename = \"rp\", default, deserialize_with = \"crate::order_types::string_or_f64\")]",
-        "if new_fill && (o.reduce_only || close_kind.is_some() || o.realized_profit != 0.0) {",
-        "update.commission_asset.eq_ignore_ascii_case(\"USDT\")",
-        "let externo = coid.starts_with(\"autoclose\") || coid.starts_with(\"adl_autoclose\");",
-        "OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired",
-        "libro.fill_de_cierre(",
-        "comision_usdt - o.realized_profit,",
-        "update.trade_time_ms,",
-        "if externo {",
-        "libro.cierre_externo(arena);",
-        "drop(libro);",
-        "let _ = self.puente.evidencia_perdida(self.era);",
-    ]);
-    orden(HOST, &[
-        "\"FUNDING_FEE\" => a.funding += e.income,",
-        "if e.income_type == \"FUNDING_FEE\" && e.income < 0.0 {",
-        "libro.debito_funding(&arena_brk, id, -e.income, e.time);",
-    ]);
+    orden(
+        HOST,
+        &[
+            "fn publicar_capital_de_sesion(",
+            "if p.veta {",
+            ".veto_del_puente();",
+            "arena.capital_incompleto.store(true, Ordering::Release);",
+            "token.generation() == p.sesion",
+            ".entry_publication_gate",
+            "libro.fijar_alcance(p.era, p.sesion);",
+            "libro.saldo_aceptado(arena, balance, marca);",
+            "espejo.store(balance.to_bits(), Ordering::Relaxed);",
+            "arena.capital_incompleto.store(!suelto, Ordering::Release);",
+        ],
+    );
+    let nucleo: String = NUCLEO.split_whitespace().collect();
+    orden(
+        &nucleo,
+        &[
+            "letcapital_de_la_decision=self.risk_engine.capital_evaluado();",
+            "letmut_publication=publication_arena.config.entry_publication_gate.lock()",
+            "||!_publication.admite(&publication_arena,capital_de_la_decision){continue;",
+            "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);",
+            "if!target_pos.open_with_tau_and_fee(",
+            "_publication.cancelar(&self.arena,clave_reserva,fee_paid);",
+        ],
+    );
+    orden(
+        NUCLEO,
+        &[
+            "let was_exchange_confirmed =",
+            "let net_realized_pnl = gross_pnl - close_fee;",
+            "if !self.arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
+            ".fetch_add(net_realized_pnl, Ordering::Relaxed);",
+            "} else if was_exchange_confirmed && net_realized_pnl < 0.0 {",
+            ".debito_cierre_local(",
+            "slot: slot_idx,",
+            "generation: position_generation,",
+            "-net_realized_pnl,",
+        ],
+    );
+    orden(
+        RISK,
+        &[
+            "let capital_vetado = arena.capital_incompleto.load(Ordering::Acquire);",
+            "let current_capital = arena.unified_capital.load(Ordering::Relaxed);",
+            "self.capital_evaluado = Some(current_capital);",
+            "let current_cap = arena.unified_capital.load(Ordering::Relaxed);",
+            "self.capital_evaluado = self.capital_evaluado.map(|c| c.max(current_cap));",
+        ],
+    );
+    orden(
+        STREAM,
+        &[
+            "#[serde(rename = \"R\", default)]",
+            // DINERO-EXACTO r1: `rp` y `L` ya no pasan por `string_or_f64`: viajan como
+            // `Value` crudo y el f64 del libro sale de `numero_del_evento` (misma conversion).
+            // r1b (M1): presente e ilegible descarta el evento (nunca 0.0 inventado).
+            "#[serde(rename = \"rp\", default)]",
+            "realized_profit: Option<serde_json::Value>,",
+            "let Some(rp_f64) = numero_o_ausente(o.realized_profit.as_ref()) else {",
+            // Fuente por fill con identidad e importes exactos (Anexo F, r1).
+            "if update.execution_type.eq_ignore_ascii_case(\"TRADE\") {",
+            // r1b (D1): el hilo de ordenes solo encola; registra un hilo de fondo (sin cerrojo).
+            "crate::fuente_fills::encolar(fill);",
+            "if new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {",
+            "update.commission_asset.eq_ignore_ascii_case(\"USDT\")",
+            "let externo = coid.starts_with(\"autoclose\") || coid.starts_with(\"adl_autoclose\");",
+            "OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired",
+            "libro.fill_de_cierre(",
+            "comision_usdt - rp_f64,",
+            "update.trade_time_ms,",
+            "if externo {",
+            "libro.cierre_externo(arena);",
+            "drop(libro);",
+            "let _ = self.puente.evidencia_perdida(self.era);",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "\"FUNDING_FEE\" => a.funding += e.income,",
+            "if e.income_type == \"FUNDING_FEE\" && e.income < 0.0 {",
+            "libro.debito_funding(&arena_brk, id, -e.income, e.time);",
+        ],
+    );
     orden(OMS, &[
         "let mut _publication = arena",
         "let arena_report = reconciliation::reconcile_arena_checked(&positions, arena, now_ms);",
@@ -254,8 +281,10 @@ fn fijar_alcance(libro: &mut quantum_arena::dimensionable::LibroDimensionable, e
 }
 
 /// Modo unico: lo que el nucleo llama al reservar y la unica escritura del libro activo.
-const RESERVA_DEL_NUCLEO: &str = "_publication.reservar_con_base(&self.arena, clave_reserva, fee_paid, capital_de_la_decision);";
-const ESCRITURA_DEL_LIBRO_ACTIVO: &str = "if!self.derivado{return;}ifletSome(d)=self.dimensionable(){arena.";
+const RESERVA_DEL_NUCLEO: &str =
+    "_publication.reservar_con_base(&self.arena,clave_reserva,fee_paid,capital_de_la_decision,);";
+const ESCRITURA_DEL_LIBRO_ACTIVO: &str =
+    "if!self.derivado{return;}ifletSome(d)=self.dimensionable(){arena.";
 
 /// INV-E: el alcance con el que el libro registro la reserva.
 fn alcance_de(arena: &GlobalArena, clave: ClaveReserva) -> Option<(u64, u64)> {
@@ -981,7 +1010,14 @@ fn v4h_modo_unico_las_seis_escrituras_no_ocurren_en_modo_derivado() {
     // libro; el cierre local (:5632-5634) solo con el modo apagado.
     let (n, sin) = escrituras_sin_guarda(&nucleo, &["if!self.arena.config.dimensionable_derivado.load(Ordering::Acquire){self.arena."]);
     assert_eq!((n, sin.clone()), (1, Vec::<String>::new()), "nucleo: escrituras {n}, sin guarda {sin:?}");
-    orden(&nucleo, &[RESERVA_DEL_NUCLEO, "_publication.cancelar(&self.arena, clave_reserva, fee_paid);"]);
+    let nucleo_compacto: String = nucleo.split_whitespace().collect();
+    orden(
+        &nucleo_compacto,
+        &[
+            RESERVA_DEL_NUCLEO,
+            "_publication.cancelar(&self.arena,clave_reserva,fee_paid);",
+        ],
+    );
     // entry_reservation.rs (:53, :86 en V4F): ninguna escritura directa.
     let (n, sin) = escrituras_sin_guarda(&reserva, &[]);
     assert_eq!(n, 0, "la reserva vuelve a escribir el campo: {sin:?}");

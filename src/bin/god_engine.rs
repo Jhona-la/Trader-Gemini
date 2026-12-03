@@ -1202,6 +1202,30 @@ fn pedir_evidencia_si_espera(arena: &quantum_arena::GlobalArena, puente: &std::s
     }
 }
 
+/// CORR-T1 (N1 CODEX2, T1): veto previo al envío de una entrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VetoPrevioAlEnvio {
+    /// Apalancamiento 0: la envolvente bayesiana no sostiene el riesgo mínimo.
+    Envolvente,
+    /// B3.6: el símbolo está suspendido por el breaker de fees.
+    FeeBreaker,
+}
+
+/// CORR-T1: los dos primeros vetos previos al envío, en su orden (antes en línea en la decisión
+/// de envío; la purga pendiente sigue en línea después, contrato I-9). Sólo nuevas entradas:
+/// posiciones vivas y sus brackets no pasan por aquí.
+fn veto_previo_al_envio(exec_leverage: u32, simbolo: &str) -> Option<VetoPrevioAlEnvio> {
+    if exec_leverage == 0 {
+        return Some(VetoPrevioAlEnvio::Envolvente);
+    }
+    // B3.6 — veto del breaker de fees: el símbolo demostró (contabilidad del exchange) que no
+    // paga su propia fricción.
+    if is_symbol_suspended(simbolo) {
+        return Some(VetoPrevioAlEnvio::FeeBreaker);
+    }
+    None
+}
+
 fn is_symbol_suspended(symbol: &str) -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1878,56 +1902,58 @@ fn foto_de_position_risk(
     Some(fotos)
 }
 
-/// D110 (parche r1): `EntradaCiclos` de la Demo en Testnet al cerrar la ventana. Es fail-closed
-/// con lo que el host acredita HOY:
-/// - CAJA: las filas de income de la ventana. El importe llega como `f64` (el texto exacto del
-///   venue se pierde en `order_types::string_or_f64`): CICLOS-3 C6 manda `NumeroJsonSinTexto`
-///   (N/D), nunca un decimal fabricado desde el `f64`. El recibo cuenta las filas y publica las
-///   causas; el texto exacto por fila es el paso siguiente.
-/// - FILLS: sin fuente por-fill con identidad (el registry agrega por orden y el `AccountSink`
-///   no ve ORDER_TRADE_UPDATE). Sin fills acreditados las filas quedan como diagnostico
-///   (`CajaSinFill`); la fuente por-fill es el paso siguiente.
-/// - SALDOS: `walletBalance` tambien llega como `f64` (LecturaCuenta): sin texto exacto no hay
-///   saldo de borde y la cuadratura queda N/D (fail-closed, nunca una cuadratura inventada).
+/// D110 (parche r1) + DINERO-EXACTO r1 (Anexo F): `EntradaCiclos` de la Demo en
+/// Testnet al cerrar la ventana, con el dinero del venue como TEXTO DECIMAL EXACTO:
+/// - CAJA: filas exactas de `fuente_caja` (registradas por `fetch_income_page` desde el
+///   body crudo de /fapi/v1/income). El importe viaja como `DecimalExacto` con su causa
+///   N/D si el venue mando un numero JSON sin texto (CICLOS-3 C6), nunca un f64.
+/// - FILLS: fuente por fill con identidad (simbolo, orderId, tradeId) e importes exactos
+///   (`fuente_fills`: `on_order_trade_update` solo ENCOLA, r1b D1; registra un hilo de fondo
+///   y `ventana` drena antes de leer). Canal WS:
+///   `cobertura_fills_completa` sigue false en r1 (la reconciliacion REST de fills que
+///   acredita continuidad/paginacion es el paso siguiente), asi que sin esa acreditacion
+///   el recibo sigue N/D: fail-closed, nunca cobertura inventada.
+/// - SALDOS: `walletBalance` de borde con su texto exacto (`fetch_saldo_venue` sobre
+///   /fapi/v2/account): T0 se captura al fijar la ventana (junto a la foto T0) y T1 aqui.
 ///
 /// El estado ND se escribe igual como diagnostico y la puerta sigue cerrada; VALIDO solo con
 /// cuadratura exacta.
 async fn entrada_ciclos_de_la_demo(
     esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
     foto_t0: Option<&std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>>,
-    filas_income: &[execution_engine::order_types::IncomeEntry],
+    saldo_t0: Option<quantum_engine::ciclos_completos::SaldoVenue>,
     window_start: u64,
     executor: &execution_engine::executor::OrderExecutor,
 ) -> quantum_engine::ciclos_completos::EntradaCiclos {
     let desde = esperado.ventana_desde_ms;
     let hasta = esperado.ventana_hasta_ms;
     let mut caja: Vec<quantum_engine::ciclos_completos::CajaVenue> = Vec::new();
-    for e in filas_income.iter().filter(|e| e.time >= desde && e.time < hasta) {
-        let tipo = match e.income_type.as_str() {
+    for f in execution_engine::fuente_caja::ventana(desde, hasta) {
+        let tipo = match f.income_type.as_str() {
             "REALIZED_PNL" => quantum_engine::ciclos_completos::TipoCaja::RealizedPnl,
             "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
             "FUNDING_FEE" => quantum_engine::ciclos_completos::TipoCaja::Funding,
             "INSURANCE_CLEAR" => quantum_engine::ciclos_completos::TipoCaja::CargoForzoso,
             t if risk_engine::drawdown::es_flujo_externo(t) => quantum_engine::ciclos_completos::TipoCaja::Externo,
-            // Tipo sin mapeo en r1: la fila no entra en la caja. Con los saldos de borde en N/D
-            // el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el inventario
-            // completo de tipos del venue queda para el paso siguiente.
+            // Tipo sin mapeo en r1: la fila no entra en la caja. Sin cobertura de fills
+            // acreditada el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el
+            // inventario completo de tipos del venue queda para el paso siguiente.
             _ => continue,
         };
         let libro = quantum_engine::ciclos_completos::Libro {
             entorno: esperado.ambito.entorno.clone(),
             venue: esperado.ambito.venue.clone(),
             cuenta: esperado.ambito.cuenta.clone(),
-            simbolo: e.symbol.clone(),
+            simbolo: f.symbol.clone(),
         };
         caja.push(quantum_engine::ciclos_completos::CajaVenue {
             libro,
             tipo,
-            tran_id: e.tran_id,
-            trade_id: e.trade_id.trim().parse().ok().filter(|t| *t != 0),
-            tiempo_ms: e.time,
-            asset: e.asset.clone(),
-            importe: Err(execution_engine::importe_venue::CausaImporteNd::NumeroJsonSinTexto),
+            tran_id: f.tran_id,
+            trade_id: f.trade_id.trim().parse().ok().filter(|t| *t != 0),
+            tiempo_ms: f.time,
+            asset: f.asset.clone(),
+            importe: f.importe,
             tramo: None,
         });
     }
@@ -1938,6 +1964,25 @@ async fn entrada_ciclos_de_la_demo(
             None
         }
     };
+    let saldo_t1 = match executor.fetch_saldo_venue().await {
+        Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+            asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+            importe,
+        }),
+        Err(e) => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] saldo T1 de /fapi/v2/account no disponible: {e}"
+            );
+            None
+        }
+    };
+    // Fills WS de la ventana, con identidad e importes exactos. Un fill con pierna
+    // irreconocible se descarta con su aviso (evidencia degradada, no fabricada).
+    let fills: Vec<quantum_engine::ciclos_completos::FillVenue> =
+        execution_engine::fuente_fills::ventana(desde, hasta)
+            .into_iter()
+            .filter_map(|fill| fill_venue_de_ws(esperado, fill))
+            .collect();
     quantum_engine::ciclos_completos::EntradaCiclos {
         ambito: esperado.ambito.clone(),
         // El pre-flight garantiza hedge (ensure_hedge_mode): fuera de el toda orden falla con
@@ -1945,39 +1990,136 @@ async fn entrada_ciclos_de_la_demo(
         modo: quantum_engine::ciclos_completos::ModoPosicion::Hedge,
         ventana_desde_ms: desde,
         ventana_hasta_ms: hasta,
-        fills: Vec::new(),
+        fills,
         caja,
         foto_t0: foto_t0.cloned(),
         foto_t1,
-        // r1 no acredita paginacion ni continuidad de fills: no hay fuente por-fill ni bitacora
-        // de cobertura (`CoberturaFillsIncompleta`, fail-closed).
+        // r1 no acredita paginacion ni continuidad de fills: la fuente es WS y no hay
+        // bitacora de cobertura (`CoberturaFillsIncompleta`, fail-closed).
         cobertura_fills_completa: false,
         // El funding si, cuando la pasada agotada del income (IngresosAgotados de esta misma
         // iteracion) empieza antes que la ventana de certificacion: su ausencia queda acreditada.
         cobertura_funding_completa: window_start <= desde,
-        // Sin texto exacto del venue no hay saldo de borde: la cuadratura queda N/D.
-        saldo_t0: None,
-        saldo_t1: None,
+        saldo_t0,
+        saldo_t1,
     }
+}
+
+/// DINERO-EXACTO r1: mapea un `FillExacto` de la fuente WS al `FillVenue` del
+/// certificado. Cantidad y precio van a la escala de cantidades (1e-8) SOLO si el
+/// exacto cabe sin redondeo (`en_unidades`); `rp` viaja como importe exacto; un
+/// importe ilegible llega con su causa N/D. Pierna (`ps`) irreconocible: el fill
+/// se descarta con aviso (no se fabrica una pierna).
+fn fill_venue_de_ws(
+    esperado: &quantum_engine::ciclos_completos::AmbitoEsperado,
+    fill: execution_engine::fuente_fills::FillExacto,
+) -> Option<quantum_engine::ciclos_completos::FillVenue> {
+    let lado = match fill.lado.as_str() {
+        "BUY" => Some(quantum_engine::ciclos_completos::Lado::Compra),
+        "SELL" => Some(quantum_engine::ciclos_completos::Lado::Venta),
+        _ => None,
+    };
+    let pierna = match fill.pierna.as_str() {
+        "BOTH" => quantum_engine::ciclos_completos::Pierna::Both,
+        "LONG" => quantum_engine::ciclos_completos::Pierna::Long,
+        "SHORT" => quantum_engine::ciclos_completos::Pierna::Short,
+        otro => {
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] fill {} (orden {}, trade {}) con positionSide irreconocible '{otro}': se descarta de la fuente por fill",
+                fill.simbolo,
+                fill.order_id,
+                fill.trade_id
+            );
+            return None;
+        }
+    };
+    let en_e8 = |r: &Result<
+        execution_engine::importe_venue::ImporteVenue,
+        execution_engine::importe_venue::CausaImporteNd,
+    >|
+     -> Option<i64> {
+        r.as_ref()
+            .ok()
+            .and_then(|i| i.valor.en_unidades(8))
+            .and_then(|v| i64::try_from(v).ok())
+    };
+    Some(quantum_engine::ciclos_completos::FillVenue {
+        libro: quantum_engine::ciclos_completos::Libro {
+            entorno: esperado.ambito.entorno.clone(),
+            venue: esperado.ambito.venue.clone(),
+            cuenta: esperado.ambito.cuenta.clone(),
+            simbolo: fill.simbolo.clone(),
+        },
+        trade_id: fill.trade_id,
+        order_id: fill.order_id,
+        lado,
+        pierna,
+        qty_e8: en_e8(&fill.qty),
+        precio_e8: en_e8(&fill.precio),
+        tiempo_ms: fill.tiempo_ms,
+        rp: fill.rp,
+        canal: quantum_engine::ciclos_completos::Canal::Ws,
+        causa: quantum_engine::ciclos_completos::CausaSalida::Normal,
+    })
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 🛠️ [BOOTLOADER] Inicializar el entorno desde .env
-    dotenvy::dotenv().ok();
+    // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
+    // <perfil>` hace la verificacion previa (sin red, sin estado, sin ordenes) e imprime la
+    // tabla completa sin valores; si no, se evalua proceso + `.env` en memoria contra la
+    // lista blanca del perfil y solo lo blanqueado se publica al proceso despues de sellar.
+    let args_arranque: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(codigo) = quantum_engine::arranque_entorno::verificacion_previa(&args_arranque) {
+        std::process::exit(codigo);
+    }
+    let evaluacion_entorno = quantum_engine::arranque_entorno::evaluar_proceso();
 
     // DEMO-A (contrato de arranque, especificacion Demo §A.2): perfil explicito, USE_TESTNET
-    // literal, una sola pareja de llaves de la familia del perfil y feed canonico, validados AQUI,
+    // con lectura tolerante (D138), al menos una pareja de llaves de la familia del perfil y feed canonico, validados AQUI,
     // antes del logger, de cualquier cliente, socket, OMS, puente, feed o pre-flight hedge. Un
     // rechazo es UNA linea en stderr (campo y motivo, nunca valores) y codigo 2, sin transporte.
-    let contexto_arranque = match quantum_engine::arranque_entorno::validar_proceso() {
-        Ok(ctx) => ctx,
+    // ENTORNO v2: si rechaza, ademas se imprime la tabla entera (todos los conflictos, no solo
+    // el primero), nunca con valores.
+    let contexto_arranque = match &evaluacion_entorno.resultado {
+        Ok(ctx) => ctx.clone(),
         Err(rechazo) => {
             eprintln!("{}", rechazo.linea());
+            eprintln!("{}", evaluacion_entorno.tabla());
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
+    // Lo que el `.env` trae y NO esta en la lista blanca del perfil se ignora: una linea de
+    // registro por nombre, nunca el valor.
+    for nombre in &evaluacion_entorno.ignoradas {
+        // El literal del estado de tabla (`ESTADO_IGNORADA`) es la misma raiz del
+        // mensaje: codigo, filtro y pruebas no divergen.
+        eprintln!(
+            "INFO {}_POR_PERFIL nombre={nombre}",
+            quantum_engine::arranque_entorno::ESTADO_IGNORADA
+        );
+    }
     quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
+    // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
+    // (el proceso manda: dotenv nunca lo pisa, y aqui tampoco).
+    for (k, v) in evaluacion_entorno.exportaciones() {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(&k, v);
+        }
+    }
+    // D138: un flag booleano que ya trae el proceso se reescribe con su literal unico (mismo
+    // valor de verdad): los lectores del motor solo entienden "true"/"false".
+    for nombre in
+        std::iter::once("USE_TESTNET").chain(quantum_engine::arranque_entorno::FLAGS_AUXILIARES)
+    {
+        if let Some(v) = std::env::var_os(nombre) {
+            if let Ok(b) =
+                quantum_engine::arranque_entorno::booleano_tolerante(&v.to_string_lossy())
+            {
+                std::env::set_var(nombre, if b { "true" } else { "false" });
+            }
+        }
+    }
 
     // LG-11 (Línea G): `telemetry_log!` encola en vez de imprimir en el hilo
     // del bucle vivo (≈8,5 MB de cola; el consumidor duerme si está vacía).
@@ -2310,6 +2452,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = drenar_diario_de_posicion();
                         let _ = metacortex_engine::immune_system::drenar_traumas();
                         let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
+                        // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+                        let _ = execution_engine::fuente_fills::drenar(
+                            execution_engine::fuente_fills::TOPE_DRENE,
+                        );
                         telemetry_server::macros::vaciar_telemetria(); // LG-11
                         std::process::exit(130);
                     }
@@ -2447,25 +2593,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DEMO-B (perdida diaria, especificacion Demo §B): solo en `demo-testnet`. Estado por cuenta
     // (venue Testnet + identidad de la cuenta) y dia UTC, recuperado al arrancar (mismo dia: misma
     // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
-    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> = if contexto_arranque.es_demo_testnet() {
-        let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
-            true,
-            &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
-        ));
-        let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
-            cuenta_de_arranque,
-            ruta,
-            quantum_engine::host_oms::reloj_utc_ms,
-        ));
-        let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
-        telemetry_server::telemetry_log!(
-            "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
-            g.estado().is_some()
-        );
-        Some(g)
-    } else {
-        None
-    };
+    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
+        if contexto_arranque.es_demo_testnet() {
+            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
+                true,
+                &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
+            ));
+            let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
+                cuenta_de_arranque,
+                ruta,
+                quantum_engine::host_oms::reloj_utc_ms,
+            ));
+            let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
+            // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
+            let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
+                telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
+            }));
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] persistidor diario lanzado: {}",
+                persistidor
+            );
+            telemetry_server::telemetry_log!(
+                "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
+                g.estado().is_some()
+            );
+            Some(g)
+        } else {
+            None
+        };
 
     // CAPITAL-UNICO V3 (P1.4, opción A pura): el espacio del pico es venue +
     // cuenta (huella de la clave API) + definición. Ningún pico ajeno se adopta.
@@ -2647,7 +2802,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let global_learning_rate = 0.001 * (1.0 + initial_genome.quantum_mutation_rate);
     let training_epochs = (10.0 * (1.0 + initial_genome.quantum_mutation_rate)).max(5.0) as usize;
 
-    let training_produjo_modelo =
+    let entrenamiento_fase4 =
         god_engine_core::bootloader::SystemDiagnostics::execute_phase_4_training(
             &symbols,
             &historical_klines,
@@ -2655,6 +2810,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             training_epochs,
         )
         .await;
+    match &entrenamiento_fase4 {
+        Some(r) => {
+            let skill_txt = match r.skill_brier {
+                Some(s) => format!("{s:.6}"),
+                None => "None".to_string(),
+            };
+            telemetry_server::telemetry_log!(
+                "[IGNICION] fase 4: brier_oos = {:.6}, brier_referencia = {:.6}, skill_brier = {}, n_validacion = {}, n_train = {}, particion = {}, embargo = {} muestras",
+                r.metrica,
+                r.brier_referencia,
+                skill_txt,
+                r.muestras_validacion,
+                r.muestras_entrenamiento,
+                r.particion,
+                r.embargo_muestras
+            )
+        }
+        None => telemetry_server::telemetry_log!(
+            "[IGNICION] fase 4: sin datos suficientes para entrenar; metrica None honesta"
+        ),
+    }
 
     // F1-067 (Ω173): El sniffer perpetuo a Hyperliquid DEX WS operaba como arista muerta
     // sin consumidor decisorio y generaba reconexiones espurias en runtime Tokio.
@@ -2685,15 +2861,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // holgura configurable del host, no un literal de aprobación.
         minimo_klines_por_simbolo: 500,
         venue: venue_evidencia,
-        // El training NO-OP de BOOT:292-293 aún no produce epochs ni
-        // métrica: la evidencia lo declara HONESTO (epochs=0) y el
-        // contrato lo rechaza — hasta que BOOT cuente de verdad.
-        epochs_entrenamiento_efectivas: if training_produjo_modelo.is_some() {
-            training_epochs as u32
-        } else {
-            0
-        },
-        metrica_entrenamiento: None, // BOOT aún no produce métrica; None = honesto
+        epochs_entrenamiento_efectivas: entrenamiento_fase4
+            .as_ref()
+            .map(|r| r.epochs_efectivas)
+            .unwrap_or(0),
+        metrica_entrenamiento: entrenamiento_fase4.as_ref().map(|r| r.metrica),
         oms_reconciled: oms_reconciled.load(Ordering::Relaxed),
     };
     match evidencia.aprueba_darwin() {
@@ -3006,6 +3178,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut foto_t0_del_arranque: Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> =
         None;
+    // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su texto exacto, capturado al
+    // fijar la ventana (el mismo borde que la foto T0).
+    let mut saldo_t0_del_arranque: Option<quantum_engine::ciclos_completos::SaldoVenue> = None;
     let ambito_del_arranque: Option<quantum_engine::ciclos_completos::AmbitoEsperado> = match (
         es_demo_testnet_arranque,
         estrategia_del_arranque,
@@ -3054,6 +3229,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(filas) => foto_de_position_risk(&filas),
                 Err(e) => {
                     telemetry_server::telemetry_log!("⚠️ [D110] foto T0 de positionRisk no disponible: {e}");
+                    None
+                }
+            };
+            // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su TEXTO exacto (el
+            // importe ilegible viaja como causa N/D; sin saldo no hay cuadratura).
+            saldo_t0_del_arranque = match exec.load().fetch_saldo_venue().await {
+                Ok(importe) => Some(quantum_engine::ciclos_completos::SaldoVenue {
+                    asset: quantum_engine::ciclos_completos::ACTIVO_DE_CUENTA.to_string(),
+                    importe,
+                }),
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] saldo T0 de /fapi/v2/account no disponible: {e}"
+                    );
                     None
                 }
             };
@@ -3255,13 +3444,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
     {
+        // CORR-A1: los pollers omni reciben el venue del contexto sellado (no releen USE_TESTNET).
+        let venue_omni = contexto_arranque.testnet();
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_macro_rest_poller(st).await;
+            data_pipeline::omni_multiplexer::run_macro_rest_poller_en(st, venue_omni).await;
         });
         let st = Arc::clone(&omni_state_live);
         tokio::spawn(async move {
-            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller(st).await;
+            data_pipeline::omni_multiplexer::run_sentiment_onchain_poller_en(st, venue_omni).await;
         });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
@@ -3445,7 +3636,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
             let buzon_imm = Arc::clone(&buzon_espacio_pico);
             let flujos_imm = Arc::clone(&flujos_externos);
-            let guarda_diaria_imm = guarda_diaria.clone();
+            // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
+            // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
+            let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
             let rutas_pico = risk_engine::drawdown::RutasPico::del_espacio(&espacio_pico, |n| {
                 std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
             });
@@ -3549,6 +3742,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             rt_handle.spawn(async move {
+                let mut productor_diario_imm = productor_diario_imm;
                 let mut latched = false;
                 // 0 ⇒ el primer ciclo guarda el pico aunque no haya subido (`pico_imm.pico_guardado`).
                 let mut latency_strikes: u32 = 0;
@@ -3645,6 +3839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     if latched {
+                        // AB8 (H1): `host_oms::vuelta_del_inmune_disparado` atiende primero el retiro
+                        // diario pedido por el cierre (el productor se suelta; lo encolado lo drena el
+                        // cierre) y despues corre este reintento, igual que antes. El latch no cambia.
+                        quantum_engine::host_oms::vuelta_del_inmune_disparado(&mut productor_diario_imm, async {
                         // I-10 (N19): antes el aplanado que no se completó no
                         // se volvía a intentar. Frenado, se reintenta en cada
                         // ciclo (no envía cierres); tras otro error, con la
@@ -3679,6 +3877,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                             }
                         }
+                        })
+                        .await;
                         continue;
                     }
 
@@ -3734,15 +3934,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);
                     // DEMO-B: la guarda diaria observa la MISMA equity y pico de este paso del freno
                     // (abre el dia en el corte UTC y enclava el latch). No toca el freno duro.
-                    if let Some(g) = &guarda_diaria_imm {
-                        if let Some(linea) = g.observar_con_aviso(
-                            cap,
-                            peak_capital,
-                            arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
-                        ) {
-                            telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
-                        }
-                    }
+                    // CORR-B2: la observacion se ENTREGA al persistidor y el lazo sigue: STOP, freno
+                    // duro, kill-switch y aplanado no esperan al mutex diario ni al disco.
+                    // CORR-B4: un turno del productor registrado (cupo antes de leer la fase; si el
+                    // cierre pidio el retiro, publica este ultimo turno y se suelta). Es
+                    // `host_oms::paso_diario_del_inmune`, la MISMA funcion que ejercitan las pruebas.
+                    let _ = quantum_engine::host_oms::paso_diario_del_inmune(
+                        &mut productor_diario_imm,
+                        cap,
+                        peak_capital,
+                        arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
+                    );
                     // Una cuenta liquidada (cap <= 0) debe DISPARAR el sistema
                     // inmune, no desarmarlo: el guard `cap > 0.0` anterior
                     // dejaba todos los frenos apagados exactamente en el único
@@ -4026,12 +4228,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         // C-02 (Ola Ω57): Feed Spot-Futuro en vivo para StatArb y SDE continua OU
-        data_pipeline::start_spot_feed_sync(
+        // CORR-A1: la decision Spot es la del perfil sellado (`transportes_perfil`): en Testnet no
+        // arranca (sin host Spot canonico; el nucleo se abstiene sin spot).
+        let arranque_spot = data_pipeline::start_spot_feed_sync(
             &rt_handle_for_thread,
             Arc::clone(&arena_real),
             Arc::clone(&omni_state_hot),
             symbols_clone.clone(),
+            quantum_engine::transportes_perfil::decision_spot_del_perfil(&contexto_arranque),
         );
+        telemetry_server::telemetry_log!("📡 [SPOT-FEED] {:?}", arranque_spot);
 
         // Reality Physics: Shadow Simulator uses identical dynamic fees extracted from exchange
 
@@ -4440,10 +4646,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 telemetry_server::telemetry_log!("🔄 [RECONCILIATION-LOOP] Iniciando bucle periódico de reconciliación (60s)...");
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // DINERO-EXACTO r1b (M2): ultima cifra publicada de contadores que nadie
+                // leia (fills descartados o sin marca, filas de caja descartadas, eventos
+                // descartados por un importe ilegible).
+                let mut fuentes_publicadas = (0u64, 0u64, 0u64, 0u64);
                 loop {
                     interval.tick().await;
                     let outcome = oms_reconcile.refresh(&arena_reconcile).await;
                     telemetry_server::telemetry_log!("🔄 [RECONCILIATION] {:?}", outcome);
+                    // Una linea por minuto, solo si algun contador cambio.
+                    let fuentes = (
+                        execution_engine::fuente_fills::descartados(),
+                        execution_engine::fuente_fills::sin_marca(),
+                        execution_engine::fuente_caja::descartados(),
+                        execution_engine::user_data_stream::eventos_con_importe_ilegible(),
+                    );
+                    if fuentes != fuentes_publicadas {
+                        fuentes_publicadas = fuentes;
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [D110] fuentes exactas: fills_descartados={} fills_sin_marca={} caja_descartadas={} eventos_importe_ilegible={}",
+                            fuentes.0,
+                            fuentes.1,
+                            fuentes.2,
+                            fuentes.3
+                        );
+                    }
                 }
             });
         }
@@ -4475,6 +4702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // el certificador de ciclos (sin ambito no hay certificado: fail-closed).
             let ambito_brk = ambito_del_arranque;
             let foto_t0_brk = foto_t0_del_arranque;
+            let saldo_t0_brk = saldo_t0_del_arranque;
             let es_demo_testnet_brk = es_demo_testnet_arranque;
             rt_handle.spawn(async move {
                 let now0 = std::time::SystemTime::now()
@@ -4768,8 +4996,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // la Demo en Testnet (90 minutos desde el arranque), construir EntradaCiclos y
                     // escribir el recibo v2 en data/demo/evidencia_ciclos_v2.json. El estado ND
                     // tambien se escribe (diagnostico: cuenta filas y publica las causas) y la
-                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. Con lo que el host
-                    // acredita en r1 el recibo sale ND con sus causas (ver entrada_ciclos_de_la_demo).
+                    // puerta sigue cerrada; VALIDO solo con cuadratura exacta. El dinero ya viaja
+                    // como texto decimal exacto (DINERO-EXACTO r1, Anexo F); el recibo sigue ND
+                    // mientras no se acredite la cobertura de fills (ver entrada_ciclos_de_la_demo).
                     // Una sola emision por proceso; si la escritura falla, reintenta en la proxima
                     // pasada (la ventana y sus datos no cambian).
                     if es_demo_testnet_brk && !certificado_v2_emitido {
@@ -4778,7 +5007,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let entrada = entrada_ciclos_de_la_demo(
                                     esperado_brk,
                                     foto_t0_brk.as_ref(),
-                                    &entries,
+                                    saldo_t0_brk.clone(),
                                     window_start,
                                     &executor,
                                 )
@@ -7375,23 +7604,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // núcleo se intercala con el reajuste. El spawn sólo hace
                         // la E/S con el exchange.
                         let decision_envio: Option<u32> = 'envio: {
-                            if exec_leverage == 0 {
-                                telemetry_engine::telemetry!(
-                                    "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
-                                );
-                                rollback_positions(&engine_real.arena);
-                                break 'envio None;
-                            }
-
-                            // B3.6 — veto del breaker de fees: el símbolo
-                            // demostró (contabilidad del exchange) que no
-                            // paga su propia fricción. Posiciones vivas y
-                            // sus brackets NO se tocan; sólo nuevas entradas.
-                            if is_symbol_suspended(&parsed_sym_str) {
-                                telemetry_engine::telemetry!(
-                                    "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
-                                    parsed_sym_str
-                                );
+                            // CORR-T1: los dos primeros vetos previos al envío (envolvente y
+                            // FEE-BREAKER), en su orden, en `veto_previo_al_envio` (probada en este
+                            // binario). Cualquiera revierte la reserva y NO envía.
+                            if let Some(veto) = veto_previo_al_envio(exec_leverage, &parsed_sym_str) {
+                                match veto {
+                                    VetoPrevioAlEnvio::Envolvente => telemetry_engine::telemetry!(
+                                        "🛡️ [ENVOLVENTE] Entrada bloqueada: evidencia insuficiente o capital no sostiene el riesgo mínimo (Kelly bayesiano). Ejecutando Rollback de estado."
+                                    ),
+                                    VetoPrevioAlEnvio::FeeBreaker => telemetry_engine::telemetry!(
+                                        "🛑 [FEE-BREAKER] Entrada de {} vetada (símbolo suspendido — fees > bruto ganador). Rollback de estado.",
+                                        parsed_sym_str
+                                    ),
+                                }
                                 rollback_positions(&engine_real.arena);
                                 break 'envio None;
                             }
@@ -8237,6 +8462,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             telemetry_server::telemetry_log!(
                 "🛑 [SHUTDOWN] Estado persistido. Cierre limpio completo."
             );
+            // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
+            let _ = execution_engine::fuente_fills::drenar(
+                execution_engine::fuente_fills::TOPE_DRENE,
+            );
             telemetry_server::macros::vaciar_telemetria(); // LG-11
             std::process::exit(0);
         }
@@ -8699,15 +8928,12 @@ fn ranuras_abiertas(
 }
 
 fn operator_lock_exists() -> bool {
-    if std::path::Path::new("STOP_TRADING.LOCK").exists() {
-        return true;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("STOP_TRADING.LOCK").exists();
-        }
-    }
-    false
+    // CORR-B2 (T1): la misma regla, en `host_oms::candado_del_operador` (probada funcionalmente).
+    let exe = std::env::current_exe().ok();
+    quantum_engine::host_oms::candado_del_operador(
+        std::path::Path::new(""),
+        exe.as_deref().and_then(std::path::Path::parent),
+    )
 }
 
 /// X-016: tau legible para telemetría (ms → s/min/h/d legible).
@@ -8757,6 +8983,51 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
+    /// suspendido (la decisión de envío del host revierte y hace `break 'envio None`), sólo
+    /// mientras dura la suspensión, y respeta el orden de los vetos.
+    #[test]
+    fn corr_t1_fee_breaker_veta_la_entrada_del_simbolo_suspendido() {
+        let simbolo = "T1FEEBREAKERUSDT";
+        let ahora = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "sin suspensión: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora + 60_000);
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            Some(VetoPrevioAlEnvio::FeeBreaker)
+        );
+        assert_eq!(
+            veto_previo_al_envio(0, simbolo),
+            Some(VetoPrevioAlEnvio::Envolvente),
+            "orden: envolvente primero"
+        );
+        assert_eq!(
+            veto_previo_al_envio(10, "OTROSIMBOLOUSDT"),
+            None,
+            "sólo el símbolo suspendido"
+        );
+        SYMBOL_SUSPENDED_UNTIL
+            .lock()
+            .unwrap()
+            .insert(simbolo.to_string(), ahora.saturating_sub(1));
+        assert_eq!(
+            veto_previo_al_envio(10, simbolo),
+            None,
+            "suspensión vencida: se envía"
+        );
+        SYMBOL_SUSPENDED_UNTIL.lock().unwrap().remove(simbolo);
+    }
 
     struct UniverseGuard {
         previous: Vec<String>,
