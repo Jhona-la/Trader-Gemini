@@ -466,6 +466,139 @@ pub fn parse_account_equity(text: &str) -> Result<f64, String> {
     parse_account_capital(text).map(|c| c.capital)
 }
 
+// ---------------------------------------------------------------------
+// CARTERA-2a (F1 sombra): lectura multiactivo de /fapi/v2/account.
+// No sustituye a parse_account_capital ni a parse_account_lectura: ésas
+// siguen siendo la evidencia del plano operativo USDT. Aquí se lee la
+// cartera COMPLETA para el estado sombra del puente.
+// ---------------------------------------------------------------------
+
+/// Una fila de `assets[]` de /fapi/v2/account. Campo ausente -> `None`
+/// (nunca un 0 inventado).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivoCartera {
+    pub activo: String,
+    pub wallet_balance: Option<f64>,
+    pub unrealized_profit: Option<f64>,
+    pub margin_balance: Option<f64>,
+    pub available_balance: Option<f64>,
+    pub margin_available: Option<f64>,
+    pub update_time: Option<u64>,
+}
+
+/// Una fila de `positions[]` de /fapi/v2/account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PosicionCartera {
+    pub simbolo: String,
+    pub position_side: Option<String>,
+    pub position_amt: Option<f64>,
+    pub unrealized_profit: Option<f64>,
+    /// `marginAsset` si viene; si no, el puente aplica la regla del sufijo
+    /// (`puente_cuenta::margen_en_activo`) como hoy.
+    pub margin_asset: Option<String>,
+    pub update_time: Option<u64>,
+}
+
+/// La cartera completa de /fapi/v2/account (sombra F1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CuentaCartera {
+    pub activos: Vec<ActivoCartera>,
+    /// `None` si la respuesta no trae `positions[]` (equity incompleta).
+    pub posiciones: Option<Vec<PosicionCartera>>,
+    pub available_balance: Option<f64>,
+    pub total_margin_balance: Option<f64>,
+    pub total_wallet_balance: Option<f64>,
+    pub multi_assets_margin: Option<bool>,
+}
+
+fn texto_o_numero(v: Option<&serde_json::Value>) -> Option<String> {
+    match v? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn u64_de_cuenta(v: Option<&serde_json::Value>) -> Option<u64> {
+    match v? {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse::<u64>().ok(),
+        _ => None,
+    }
+    .filter(|t| *t > 0)
+}
+
+/// CARTERA-2a: parsea `/fapi/v2/account` COMPLETO para la sombra de
+/// cartera. A diferencia de [`parse_account_lectura`], no se limita al
+/// activo de margen ni descarta filas: cada activo de `assets[]` llega con
+/// sus campos (`walletBalance`, `unrealizedProfit`, `marginBalance`,
+/// `availableBalance`, `marginAvailable`, `updateTime`), cada posición con
+/// su `marginAsset` si viene, y los totales de cuenta. Un campo ausente es
+/// `None`; un número no finito también (nunca un 0 inventado). Falla sólo
+/// si el JSON no es objeto o `assets[]` no es un array.
+pub fn parse_account_cartera(text: &str) -> Result<CuentaCartera, String> {
+    let account: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("ACCOUNT_EVIDENCE_INVALID: schema: {e}"))?;
+    if !account.is_object() {
+        return Err("ACCOUNT_EVIDENCE_INVALID: schema: la cuenta no es un objeto".to_string());
+    }
+    let finito = |v: Option<f64>| v.filter(|x| x.is_finite());
+    let activos = match account.get("assets") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(filas)) => filas
+            .iter()
+            .map(|f| ActivoCartera {
+                activo: f
+                    .get("asset")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                wallet_balance: finito(numero_cuenta(f.get("walletBalance"))),
+                unrealized_profit: finito(numero_cuenta(f.get("unrealizedProfit"))),
+                margin_balance: finito(numero_cuenta(f.get("marginBalance"))),
+                available_balance: finito(numero_cuenta(f.get("availableBalance"))),
+                margin_available: finito(numero_cuenta(f.get("marginAvailable"))),
+                update_time: u64_de_cuenta(f.get("updateTime")),
+            })
+            .collect(),
+        _ => return Err("ACCOUNT_EVIDENCE_INVALID: schema: assets[] no es un array".to_string()),
+    };
+    let posiciones = match account.get("positions") {
+        None => None,
+        Some(serde_json::Value::Array(filas)) => Some(
+            filas
+                .iter()
+                .map(|p| PosicionCartera {
+                    simbolo: p
+                        .get("symbol")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    position_side: p
+                        .get("positionSide")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string()),
+                    position_amt: finito(numero_cuenta(p.get("positionAmt"))),
+                    unrealized_profit: finito(numero_cuenta(p.get("unrealizedProfit"))),
+                    margin_asset: texto_o_numero(p.get("marginAsset")),
+                    update_time: u64_de_cuenta(p.get("updateTime")),
+                })
+                .collect(),
+        ),
+        _ => {
+            return Err("ACCOUNT_EVIDENCE_INVALID: schema: positions[] no es un array".to_string())
+        }
+    };
+    Ok(CuentaCartera {
+        activos,
+        posiciones,
+        available_balance: finito(numero_cuenta(account.get("availableBalance"))),
+        total_margin_balance: finito(numero_cuenta(account.get("totalMarginBalance"))),
+        total_wallet_balance: finito(numero_cuenta(account.get("totalWalletBalance"))),
+        multi_assets_margin: account.get("multiAssetsMargin").and_then(|v| v.as_bool()),
+    })
+}
+
 // Deserialize directly from the wire so repeated recognized keys remain errors.
 // Unknown venue fields (such as rpiCommissionRate) are intentionally allowed.
 #[derive(Deserialize)]

@@ -201,6 +201,137 @@ pub struct EventoStream {
     pub posiciones: Vec<(ClavePosicion, DatoPosicion)>,
 }
 
+// ---------------------------------------------------------------------
+// CARTERA-2a (F1 sombra): estado por activo de la cartera. NO alimenta el
+// plano operativo (saldo/equity USDT, freno, sizing): es una observación
+// aparte que el host puede leer con `observacion_cartera`.
+// ---------------------------------------------------------------------
+
+/// CARTERA-2a: la fila de saldo de UN activo (de `B[]` del stream o de
+/// `assets[]` de REST). Un campo ausente es `None`, nunca 0 inventado.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FilaSaldoActivo {
+    pub wallet_balance: Option<f64>,
+    /// `marginAvailable` (REST) o `mb`/`ma` equivalentes si vienen.
+    pub margin_available: Option<f64>,
+    /// `cw` (cross wallet) del stream, si viene.
+    pub cross_wallet: Option<f64>,
+    /// `bc` (balance change) del stream, si viene.
+    pub balance_change: Option<f64>,
+    /// Marca del exchange: `updateTime` de la fila (REST) o `T` del evento.
+    pub marca_ms: Option<u64>,
+}
+
+/// CARTERA-2a: una posición de la cartera con su margen. `cantidad` o
+/// `upnl` ausentes = evidencia inválida (la cartera queda incompleta).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilaPosicionCartera {
+    pub clave: ClavePosicion,
+    /// `marginAsset` si viene; si no, la regla del sufijo decide.
+    pub margin_asset: Option<String>,
+    pub cantidad: Option<f64>,
+    pub upnl: Option<f64>,
+    pub marca_ms: Option<u64>,
+}
+
+/// CARTERA-2a: lectura REST completa de la cartera (`assets[]` +
+/// `positions[]` + totales). La construye
+/// [`parse_account_cartera`](crate::execution_evidence::parse_account_cartera)
+/// y la adapta el llamador; `posiciones: None` = la respuesta no trajo
+/// `positions[]` (la cartera queda incompleta, no cerrada).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LecturaCartera {
+    /// (activo, fila). El REST completo actualiza Y cierra: un activo
+    /// cacheado que no aparece aquí se retira.
+    pub activos: Vec<(String, FilaSaldoActivo)>,
+    pub posiciones: Option<Vec<FilaPosicionCartera>>,
+}
+
+/// CARTERA-2a: adapta la lectura REST completa
+/// ([`parse_account_cartera`](crate::execution_evidence::parse_account_cartera))
+/// a [`LecturaCartera`]. `marginBalance`/`availableBalance` de la fila no
+/// entran en la sombra (el equity por activo es walletBalance + upnl).
+impl From<&crate::execution_evidence::CuentaCartera> for LecturaCartera {
+    fn from(c: &crate::execution_evidence::CuentaCartera) -> Self {
+        LecturaCartera {
+            activos: c
+                .activos
+                .iter()
+                .map(|a| {
+                    (
+                        a.activo.clone(),
+                        FilaSaldoActivo {
+                            wallet_balance: a.wallet_balance,
+                            margin_available: a.margin_available,
+                            cross_wallet: None,
+                            balance_change: None,
+                            marca_ms: a.update_time,
+                        },
+                    )
+                })
+                .collect(),
+            posiciones: c.posiciones.as_ref().map(|ps| {
+                ps.iter()
+                    .map(|p| FilaPosicionCartera {
+                        clave: (
+                            p.simbolo.clone(),
+                            p.position_side.clone().unwrap_or_else(|| "BOTH".to_string()),
+                        ),
+                        margin_asset: p.margin_asset.clone(),
+                        cantidad: p.position_amt,
+                        upnl: p.unrealized_profit,
+                        marca_ms: p.update_time,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+}
+
+/// CARTERA-2a: `ACCOUNT_UPDATE` completo (TODOS los `B[]` y `P[]`), para la
+/// sombra. Regla de Binance: `B[]` sólo trae los activos que cambiaron; un
+/// activo ausente CONSERVA su cache.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EventoCartera {
+    pub tiempo_ms: Option<u64>,
+    pub activos: Vec<(String, FilaSaldoActivo)>,
+    pub posiciones: Vec<FilaPosicionCartera>,
+}
+
+/// CARTERA-2a: desglose de un activo en [`ObservacionCartera`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivoCarteraObs {
+    pub activo: String,
+    /// `walletBalance` cacheado.
+    pub saldo: f64,
+    /// Suma del PnL no realizado de las posiciones con margen en el activo.
+    pub upnl: f64,
+    /// saldo + upnl, en unidades del activo.
+    pub equity_nativa: f64,
+    /// `CatalogoColateral::valor_usdt` del equity nativo (`None` = sin
+    /// precio fresco o dato inválido: la cartera queda INCOMPLETA).
+    pub valor_usdt: Option<f64>,
+    /// `valor_usdt / equity_nativa` cuando ambos existen y equity != 0.
+    pub precio_efectivo: Option<f64>,
+    pub marca_ms: Option<u64>,
+}
+
+/// CARTERA-2a: lectura de la cartera completa (sombra F1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObservacionCartera {
+    /// `max(0, suma valor_usdt)`. `None` si no hay ningún activo valorado.
+    pub equity: Option<f64>,
+    /// `false` si falta precio fresco de algún activo o hay una posición
+    /// inválida/ausente: `equity` es entonces el techo conservado (o la
+    /// parte conocida, la menor), nunca un 0 inventado.
+    pub completa: bool,
+    /// Última equity completa observada (techo; sólo baja con pérdidas
+    /// observables).
+    pub techo: Option<f64>,
+    /// Desglose por activo, ordenado por nombre.
+    pub activos: Vec<ActivoCarteraObs>,
+}
+
 /// Se toma ANTES de pedir la lectura REST: ata la lectura a la era, al socket
 /// del stream y al orden de adquisición (generación).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +612,19 @@ struct Estado {
     /// Por qué está incompleta (diagnóstico).
     motivo: Option<&'static str>,
     diag: Diagnostico,
+    // ---- CARTERA-2a (F1 sombra): estado por activo. Nunca alimenta el
+    // plano operativo (saldo, equity USDT, veto, freno, sizing).
+    /// Cache por activo: (activo → fila de saldo). El stream sólo trae en
+    /// `B[]` los activos que cambiaron: un activo ausente CONSERVA su cache;
+    /// el REST completo sí actualiza y cierra (un activo ausente se retira).
+    saldos_activo: HashMap<String, FilaSaldoActivo>,
+    /// Posiciones de la cartera por (símbolo, positionSide), con su margen.
+    posiciones_cartera: HashMap<ClavePosicion, FilaPosicionCartera>,
+    /// La última evidencia de posiciones fue parcial o inválida.
+    cartera_evidencia_incompleta: bool,
+    /// Última EQUITY_CARTERA completa (techo; sólo baja con pérdidas
+    /// observables mientras la evidencia esté incompleta).
+    techo_cartera: Option<f64>,
 }
 
 impl Estado {
@@ -1620,6 +1764,251 @@ impl PuenteCuenta {
             ultimo_rechazo: e.diag.ultimo.take(),
         }
     }
+
+    // ---- CARTERA-2a (F1 sombra) ----
+    // Estas entradas y la lectura actualizan SÓLO el estado por activo. No
+    // tocan saldo, equity, marcas, vetos ni publicadores del plano
+    // operativo: la observación USDT de hoy queda bit a bit igual.
+
+    /// Aplica una fila de saldo de activo si su marca no es más vieja que
+    /// la cacheada (empate: aplica; el valor idéntico es inocuo).
+    fn cartera_saldo_reciente(
+        &self,
+        guardado: Option<&FilaSaldoActivo>,
+        marca: Option<u64>,
+    ) -> bool {
+        match (marca, guardado.and_then(|g| g.marca_ms)) {
+            (Some(n), Some(v)) => n >= v,
+            _ => true,
+        }
+    }
+
+    /// Fusiona una fila de saldo sobre la cache del activo: los campos
+    /// `None` de la fila NO borran lo cacheado (un `B[]` parcial sólo trae
+    /// lo que cambió).
+    fn cartera_fusionar_saldo(
+        previo: Option<&FilaSaldoActivo>,
+        fila: &FilaSaldoActivo,
+    ) -> FilaSaldoActivo {
+        let base = previo.cloned().unwrap_or_default();
+        FilaSaldoActivo {
+            wallet_balance: fila.wallet_balance.or(base.wallet_balance),
+            margin_available: fila.margin_available.or(base.margin_available),
+            cross_wallet: fila.cross_wallet.or(base.cross_wallet),
+            balance_change: fila.balance_change.or(base.balance_change),
+            marca_ms: fila.marca_ms.or(base.marca_ms),
+        }
+    }
+
+    /// CARTERA-2a: lectura REST COMPLETA de la cartera (assets[] +
+    /// positions[]). A diferencia del stream, el REST sí cierra: un activo
+    /// cacheado que no aparece en `activos` se retira, y `posiciones:
+    /// None` (respuesta sin positions[]) deja la evidencia incompleta.
+    /// No devuelve nada ni publica: es estado sombra.
+    pub fn observar_cartera_rest(&self, lectura: &LecturaCartera) {
+        let mut e = self.estado();
+        e.saldos_activo.clear();
+        for (activo, fila) in &lectura.activos {
+            if activo.is_empty() {
+                continue;
+            }
+            e.saldos_activo.insert(activo.clone(), fila.clone());
+        }
+        match &lectura.posiciones {
+            Some(filas) => {
+                e.posiciones_cartera.clear();
+                let mut invalida = false;
+                for f in filas {
+                    if f.cantidad.is_none()
+                        || (f.cantidad != Some(0.0) && f.upnl.is_none())
+                        || f.clave.0.is_empty()
+                    {
+                        invalida = true;
+                    }
+                    if f.cantidad == Some(0.0) {
+                        continue; // cierre explícito: no queda posición
+                    }
+                    e.posiciones_cartera.insert(f.clave.clone(), f.clone());
+                }
+                e.cartera_evidencia_incompleta = invalida;
+            }
+            None => e.cartera_evidencia_incompleta = true,
+        }
+    }
+
+    /// CARTERA-2a: `ACCOUNT_UPDATE` completo del stream (TODOS los `B[]` y
+    /// `P[]`). Sólo actualiza lo que el evento trae: un activo ausente
+    /// CONSERVA su cache. Valida era y socket como el evento operativo
+    /// (`socket` = el del socket que entregó el evento); un rechazo no
+    /// toca nada. No publica nada (sombra F1).
+    pub fn observar_cartera_stream(
+        &self,
+        era: u64,
+        socket: u64,
+        ev: &EventoCartera,
+    ) -> Result<(), Rechazo> {
+        let mut e = self.estado();
+        self.vigente(&e, era)?;
+        if socket != e.socket || e.socket_cerrado {
+            return Err(Rechazo::OtroSocket {
+                socket,
+                vigente: e.socket,
+            });
+        }
+        for (activo, fila) in &ev.activos {
+            if activo.is_empty() {
+                continue;
+            }
+            let marca = fila.marca_ms.or(ev.tiempo_ms);
+            if !self.cartera_saldo_reciente(e.saldos_activo.get(activo), marca) {
+                continue;
+            }
+            let mut fusionada = Self::cartera_fusionar_saldo(e.saldos_activo.get(activo), fila);
+            fusionada.marca_ms = marca.or(fusionada.marca_ms);
+            e.saldos_activo.insert(activo.clone(), fusionada);
+        }
+        for f in &ev.posiciones {
+            if f.cantidad.is_none()
+                || (f.cantidad != Some(0.0) && f.upnl.is_none())
+                || f.clave.0.is_empty()
+            {
+                e.cartera_evidencia_incompleta = true;
+            }
+            if f.cantidad == Some(0.0) {
+                e.posiciones_cartera.remove(&f.clave);
+            } else {
+                e.posiciones_cartera.insert(f.clave.clone(), f.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// CARTERA-2a: activo de margen efectivo de una posición de la
+    /// cartera: `marginAsset` si viene; si no, el activo cacheado cuyo
+    /// nombre es el sufijo del símbolo (misma regla que
+    /// [`margen_en_activo`]).
+    fn cartera_activo_de_margen(
+        &self,
+        e: &Estado,
+        simbolo: &str,
+        margin_asset: Option<&str>,
+    ) -> Option<String> {
+        match margin_asset {
+            Some(m) if !m.is_empty() => Some(m.to_string()),
+            _ => e
+                .saldos_activo
+                .keys()
+                .find(|a| margen_en_activo(simbolo, None, a))
+                .cloned(),
+        }
+    }
+
+    /// CARTERA-2a: observación de la cartera completa. `equity` =
+    /// `max(0, suma valor_usdt)` de `CatalogoColateral::valor_usdt` por
+    /// activo (equity nativo = walletBalance + upnl de sus posiciones).
+    /// `completa = false` si falta precio fresco de algún activo, hay una
+    /// posición inválida o una posición cuyo margen no tiene saldo
+    /// cacheado: entonces `equity` es la parte conocida acotada por el
+    /// techo (la última completa; sólo baja con pérdidas observables) y
+    /// nunca un 0 inventado. No toca el plano operativo.
+    pub fn observacion_cartera(
+        &self,
+        catalogo: &crate::colateral_index::CatalogoColateral,
+    ) -> Option<ObservacionCartera> {
+        let mut e = self.estado();
+        if e.saldos_activo.is_empty() {
+            return None;
+        }
+        // PnL no realizado por activo de margen.
+        let mut upnl_por_activo: HashMap<String, f64> = HashMap::new();
+        let mut invalida = e.cartera_evidencia_incompleta;
+        for (clave, p) in &e.posiciones_cartera {
+            let cerrada = p.cantidad == Some(0.0);
+            if p.cantidad.is_none() || (!cerrada && p.upnl.is_none()) {
+                invalida = true;
+            }
+            if cerrada {
+                continue;
+            }
+            let Some(upnl) = p.upnl.filter(|u| u.is_finite()) else {
+                invalida = true;
+                continue;
+            };
+            match self.cartera_activo_de_margen(&e, &clave.0, p.margin_asset.as_deref()) {
+                Some(a) if e.saldos_activo.contains_key(&a) => {
+                    *upnl_por_activo.entry(a).or_insert(0.0) += upnl;
+                }
+                _ => invalida = true,
+            }
+        }
+        let mut nombres: Vec<&String> = e.saldos_activo.keys().collect();
+        nombres.sort();
+        let mut activos_obs = Vec::with_capacity(nombres.len());
+        let mut suma = 0.0;
+        let mut completo = !invalida;
+        let mut alguno = false;
+        for nombre in nombres {
+            let Some(saldo) = e.saldos_activo.get(nombre) else {
+                continue;
+            };
+            let wb = match saldo.wallet_balance {
+                Some(w) if w.is_finite() => w,
+                _ => {
+                    completo = false;
+                    continue;
+                }
+            };
+            let upnl = upnl_por_activo.get(nombre).copied().unwrap_or(0.0);
+            let equity_nativa = wb + upnl;
+            let valor = catalogo.valor_usdt(nombre, equity_nativa);
+            if valor.is_none() {
+                completo = false;
+            }
+            if let Some(v) = valor {
+                alguno = true;
+                if v.is_finite() {
+                    suma += v;
+                } else {
+                    completo = false;
+                }
+            }
+            let precio_efectivo = match (valor, equity_nativa) {
+                (Some(v), eq) if eq != 0.0 && eq.is_finite() => Some(v / eq),
+                _ => None,
+            };
+            activos_obs.push(ActivoCarteraObs {
+                activo: nombre.clone(),
+                saldo: wb,
+                upnl,
+                equity_nativa,
+                valor_usdt: valor,
+                precio_efectivo,
+                marca_ms: saldo.marca_ms,
+            });
+        }
+        let equity = if completo {
+            let eq = suma.max(0.0);
+            e.techo_cartera = Some(eq);
+            Some(eq)
+        } else {
+            let parcial = if alguno && suma.is_finite() {
+                suma
+            } else {
+                0.0
+            };
+            match e.techo_cartera {
+                Some(t) => Some(t.min(parcial)),
+                None if alguno => Some(parcial),
+                None => None,
+            }
+        };
+        Some(ObservacionCartera {
+            equity,
+            completa: completo,
+            techo: e.techo_cartera,
+            activos: activos_obs,
+        })
+    }
 }
 
 /// Activo de margen de una posición del stream: el campo `ma` si viene; si
@@ -1628,5 +2017,176 @@ pub fn margen_en_activo(simbolo: &str, ma: Option<&str>, activo: &str) -> bool {
     match ma {
         Some(m) if !m.is_empty() => m == activo,
         _ => simbolo.ends_with(activo),
+    }
+}
+
+#[cfg(test)]
+mod cartera2a_tests {
+    use super::*;
+    use crate::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+    use std::time::{Duration, Instant};
+
+    fn catalogo_vacio() -> CatalogoColateral {
+        CatalogoColateral::con_ventanas(Duration::from_secs(60), Duration::from_secs(60))
+    }
+
+    fn precio(simbolo: &str, activo: &str, index: f64) -> PrecioColateral {
+        PrecioColateral {
+            simbolo: simbolo.to_string(),
+            activo: activo.to_string(),
+            index,
+            bid_buffer: 0.0,
+            ask_buffer: 0.0,
+            bid_rate: index,
+            ask_rate: index,
+            marca_exchange_ms: 1,
+            recibido_mono: Instant::now(),
+            origen: OrigenPrecio::Mercado,
+        }
+    }
+
+    fn catalogo_con_pares() -> CatalogoColateral {
+        let mut c = catalogo_vacio();
+        c.insertar(precio("BTCUSD", "BTC", 50_000.0));
+        c.insertar(precio("USDTUSD", "USDT", 1.0));
+        c
+    }
+
+    fn saldo(wb: f64) -> FilaSaldoActivo {
+        FilaSaldoActivo {
+            wallet_balance: Some(wb),
+            ..FilaSaldoActivo::default()
+        }
+    }
+
+    fn lectura(usdt: f64, btc: Option<f64>) -> LecturaCartera {
+        let mut activos = vec![("USDT".to_string(), saldo(usdt))];
+        if let Some(b) = btc {
+            activos.push(("BTC".to_string(), saldo(b)));
+        }
+        LecturaCartera {
+            activos,
+            posiciones: Some(Vec::new()),
+        }
+    }
+
+    fn equity_de(o: &ObservacionCartera) -> f64 {
+        o.equity.expect("observacion_cartera sin equity")
+    }
+
+    /// REST y stream con las mismas marcas y precios dan la misma
+    /// EQUITY_CARTERA dentro de `mismo_saldo`.
+    #[test]
+    fn cartera_rest_ws_coherencia_contract() {
+        let catalogo = catalogo_con_pares();
+        let p_rest = PuenteCuenta::new();
+        p_rest.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let e_rest = equity_de(&p_rest.observacion_cartera(&catalogo).expect("obs"));
+
+        let p_ws = PuenteCuenta::new();
+        let ev = EventoCartera {
+            tiempo_ms: Some(1_700_000_000_000),
+            activos: vec![
+                ("USDT".to_string(), saldo(1_000.0)),
+                ("BTC".to_string(), saldo(0.5)),
+            ],
+            posiciones: Vec::new(),
+        };
+        p_ws.observar_cartera_stream(1, 0, &ev)
+            .expect("stream aceptado");
+        let e_ws = equity_de(&p_ws.observacion_cartera(&catalogo).expect("obs"));
+
+        assert!(mismo_saldo(e_rest, e_ws), "REST {e_rest} vs WS {e_ws}");
+        // USDT 1000 + BTC 0.5 * 50000 = 26 000 USDT.
+        assert!(mismo_saldo(e_rest, 26_000.0));
+    }
+
+    /// Un activo no USDT sin assetIndex fresco deja la cartera INCOMPLETA:
+    /// el techo se conserva y la equity nunca es un 0 inventado.
+    #[test]
+    fn cartera_sin_precio_o_descuento_incompleta_contract() {
+        // Primero completa: USDT + BTC con precio -> techo = equity completa.
+        let p = PuenteCuenta::new();
+        p.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let completa = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(completa.completa);
+        let techo = equity_de(&completa);
+
+        // Ahora entra un activo nuevo (ETH) sin precio en el catálogo.
+        let mut l2 = lectura(1_000.0, Some(0.5));
+        l2.activos.push(("ETH".to_string(), saldo(2.0)));
+        p.observar_cartera_rest(&l2);
+        let obs = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(
+            !obs.completa,
+            "ETH sin precio debe dejar la cartera incompleta"
+        );
+        let eq = equity_de(&obs);
+        assert!(eq > 0.0, "nunca un 0 inventado: {eq}");
+        assert!(
+            eq <= techo,
+            "la equity incompleta no supera el techo {techo}: {eq}"
+        );
+        assert_eq!(obs.techo, Some(techo));
+        // El desglose muestra ETH sin valor USDT.
+        let eth = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "ETH")
+            .expect("ETH en desglose");
+        assert_eq!(eth.valor_usdt, None);
+    }
+
+    /// Un ACCOUNT_UPDATE con sólo USDT en B[] no borra el BTC de la cache.
+    #[test]
+    fn cartera_b_parcial_conserva_cache() {
+        let p = PuenteCuenta::new();
+        p.observar_cartera_rest(&lectura(1_000.0, Some(0.5)));
+        let ev = EventoCartera {
+            tiempo_ms: Some(1_700_000_000_001),
+            activos: vec![("USDT".to_string(), saldo(900.0))],
+            posiciones: Vec::new(),
+        };
+        p.observar_cartera_stream(1, 0, &ev)
+            .expect("stream aceptado");
+        let obs = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        let btc = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "BTC")
+            .expect("BTC conservado");
+        assert!(mismo_saldo(btc.saldo, 0.5), "BTC wb={}", btc.saldo);
+        let usdt = obs
+            .activos
+            .iter()
+            .find(|a| a.activo == "USDT")
+            .expect("USDT");
+        assert!(mismo_saldo(usdt.saldo, 900.0));
+        // Y el REST posterior sí cierra: sin BTC en la lectura, sale de la cache.
+        p.observar_cartera_rest(&lectura(900.0, None));
+        let obs2 = p.observacion_cartera(&catalogo_con_pares()).expect("obs");
+        assert!(obs2.activos.iter().all(|a| a.activo != "BTC"));
+    }
+
+    /// Cuenta 100 % USDT: EQUITY_CARTERA == equity USDT de hoy (to_bits).
+    #[test]
+    fn cartera_identidad_usdt_to_bits() {
+        let p = PuenteCuenta::new();
+        // Plano operativo: saldo 1000, sin posiciones.
+        let ticket = p.ticket();
+        let lectura_ops = crate::execution_evidence::parse_account_lectura(
+            r#"{"assets":[{"asset":"USDT","walletBalance":"1000","updateTime":1700000000000}],"positions":[],"totalWalletBalance":"1000","multiAssetsMargin":false}"#,
+        )
+        .expect("lectura ops");
+        let equity_ops = p
+            .observar_rest(ticket, &lectura_ops.1)
+            .expect("rest ops")
+            .equity;
+
+        p.observar_cartera_rest(&lectura(1_000.0, None));
+        let obs = p.observacion_cartera(&catalogo_vacio()).expect("obs");
+        let eq_cartera = equity_de(&obs);
+        assert!(obs.completa);
+        assert_eq!(eq_cartera.to_bits(), equity_ops.to_bits());
     }
 }

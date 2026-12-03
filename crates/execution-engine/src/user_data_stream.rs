@@ -1070,6 +1070,15 @@ impl UserDataStreamer {
             #[serde(rename = "wb")]
             #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
             wallet_balance: Option<f64>,
+            /// CARTERA-2a: `cw` (cross wallet balance) y `bc` (balance
+            /// change) si vienen; la sombra los conserva, el plano
+            /// operativo no los usa.
+            #[serde(rename = "cw")]
+            #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
+            cross_wallet: Option<f64>,
+            #[serde(rename = "bc")]
+            #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
+            balance_change: Option<f64>,
         }
         #[derive(Deserialize)]
         struct Position {
@@ -1210,6 +1219,60 @@ impl UserDataStreamer {
                     e.motivo()
                 );
             }
+        }
+
+        // CARTERA-2a (F1 sombra): TODOS los B[] y P[] del evento van al
+        // canal de cartera del puente. No pasa por el filtro USDT ni por
+        // on_capital/on_equity: ésos quedan exactamente igual. Un rechazo
+        // de la sombra (otra era/socket) no afecta al plano operativo.
+        {
+            use crate::puente_cuenta::{EventoCartera, FilaPosicionCartera, FilaSaldoActivo};
+            let activos_cartera =
+                ev.a.balances
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.asset.clone(),
+                            FilaSaldoActivo {
+                                wallet_balance: b.wallet_balance,
+                                margin_available: None,
+                                cross_wallet: b.cross_wallet,
+                                balance_change: b.balance_change,
+                                marca_ms: None,
+                            },
+                        )
+                    })
+                    .collect();
+            let posiciones_cartera =
+                ev.a.positions
+                    .iter()
+                    .map(|p| {
+                        let lado = if p.position_side.is_empty() {
+                            "BOTH".to_string()
+                        } else {
+                            p.position_side.clone()
+                        };
+                        FilaPosicionCartera {
+                            clave: (p.symbol.clone(), lado),
+                            margin_asset: p.margin_asset.clone(),
+                            cantidad: numero_del_evento(p.position_amt.as_ref()),
+                            upnl: numero_del_evento(p.unrealized_pnl.as_ref()),
+                            marca_ms: None,
+                        }
+                    })
+                    .collect();
+            let evento_cartera = EventoCartera {
+                tiempo_ms: ev.transaction_time.or(ev.event_time).filter(|t| *t > 0),
+                activos: activos_cartera,
+                posiciones: posiciones_cartera,
+            };
+            let socket_cartera = match self.socket.load(Ordering::Acquire) {
+                SIN_SOCKET => self.puente.socket(),
+                s => s,
+            };
+            let _ = self
+                .puente
+                .observar_cartera_stream(self.era, socket_cartera, &evento_cartera);
         }
 
         if !ev.a.positions.is_empty() {
