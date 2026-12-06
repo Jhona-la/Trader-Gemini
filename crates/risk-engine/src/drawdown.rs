@@ -286,9 +286,33 @@ pub fn archivo_marca_definicion() -> String {
 pub const MARCA_DEFINICION: &str =
     "capital = equity USDT conservadora del puente; pico de esa magnitud (CAPITAL-UNICO V4J)\n";
 
+/// CAPITAL-UNICO V2: marca anterior a V4J (`walletBalance` de USDT). Se distingue
+/// de una corrupcion de disco: un pico previo sin marca vigente o con esta marca
+/// pertenece a un espacio aun no migrado, nunca se adopta por coincidencia
+/// numerica y tampoco bloquea el arranque sobre el patrimonio real actual.
+const MARCA_DEFINICION_V2: &str = "capital = walletBalance de USDT (CAPITAL-UNICO V2)\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstadoMarca {
+    Ausente,
+    LegadoV2,
+    Vigente,
+    Corrupta,
+}
+
+fn clasificar_marca(ruta: &std::path::Path) -> EstadoMarca {
+    match std::fs::read_to_string(ruta) {
+        Ok(texto) if texto == MARCA_DEFINICION => EstadoMarca::Vigente,
+        Ok(texto) if texto == MARCA_DEFINICION_V2 => EstadoMarca::LegadoV2,
+        Ok(_) => EstadoMarca::Corrupta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EstadoMarca::Ausente,
+        Err(_) => EstadoMarca::Corrupta,
+    }
+}
+
 /// V4J (punto 5): la marca existe y nombra la magnitud vigente.
 pub fn marca_vigente(ruta: &std::path::Path) -> bool {
-    std::fs::read_to_string(ruta).is_ok_and(|t| t == MARCA_DEFINICION)
+    clasificar_marca(ruta) == EstadoMarca::Vigente
 }
 
 /// Escribe la marca de la definición (temporal y renombrado, como el pico).
@@ -345,30 +369,46 @@ pub struct ArranquePico {
     pub avisos: Vec<String>,
 }
 
-/// CAPITAL-UNICO V3 (opción A pura) — decide el pico del arranque. Sólo lee.
+/// CAPITAL-UNICO V3 / V4J: decide el pico del arranque. Sólo lee.
 ///
-/// - El pico del espacio manda si existe (legible o ilegible, CL-133 B2).
-/// - Si falta y hay marca, lo retiró el operador: se rearman los stops (F1-011).
-/// - Si falta y no hay marca, el espacio es nuevo: el pico nace vacío y los
-///   stops se conservan (7a).
+/// - Si el pico existe y es legible CON la marca vigente ([`MARCA_DEFINICION`]),
+///   se restaura ([`CargaPico::Leido`]).
+/// - Si el archivo de pico está corrupto ([`CargaPico::Ilegible`]) o la marca
+///   `.definicion` existe con contenido corrupto o irreconocible, falla cerrado
+///   ([`CargaPico::Ilegible`], CL-133 B2).
+/// - Si existe un pico numérico legible pero falta `.definicion` o conserva la
+///   marca anterior de V2, NO se adopta la cifra ni se bloquea el arranque como
+///   ilegible: devuelve [`CargaPico::Ausente`] (sin rearmar stops) para que el
+///   host inicialice el pico desde el patrimonio real de la cuenta.
+/// - Si falta el pico y la marca vigente existe, lo retiró el operador: se
+///   rearman los stops (F1-011).
+/// - Si falta y no hay marca vigente, el espacio es nuevo: el pico nace vacío
+///   y los stops se conservan (7a).
 /// - Ningún archivo ajeno se adopta, escribe, borra ni renombra; los que
 ///   existan se nombran en una sola línea de aviso.
 pub fn decidir_arranque_pico(rutas: &RutasPico) -> ArranquePico {
-    let avisos = aviso_picos_ignorados(&rutas.ajenos).into_iter().collect();
-    let carga = match leer_pico(&rutas.pico) {
-        // V4J (punto 5): un pico legible sin la marca de la magnitud vigente es
-        // de procedencia incierta (un pico legado del mínimo con la capacidad, o
-        // sin marca). Se trata como ilegible: no entran posiciones nuevas y el
-        // archivo no se sobrescribe hasta que el operador lo migre (marca
-        // vigente tras verificarlo) o lo retire. Nunca se adopta por su cifra.
-        CargaPico::Leido(p) if !marca_vigente(&rutas.marca) => CargaPico::Ilegible(format!(
-            "{}: pico {p} de procedencia incierta (sin la marca de la magnitud vigente en {}); migrarlo o retirarlo",
-            rutas.pico.display(),
+    let mut avisos: Vec<String> = aviso_picos_ignorados(&rutas.ajenos).into_iter().collect();
+    let estado_marca = clasificar_marca(&rutas.marca);
+    let carga = match (leer_pico(&rutas.pico), estado_marca) {
+        (CargaPico::Ilegible(m), _) => CargaPico::Ilegible(m),
+        (_, EstadoMarca::Corrupta) => CargaPico::Ilegible(format!(
+            "{}: marca de definicion corrupta o irreconocible",
             rutas.marca.display()
         )),
-        otra => otra,
+        (CargaPico::Leido(p), EstadoMarca::Ausente | EstadoMarca::LegadoV2) => {
+            avisos.push(format!(
+                "{}: pico previo ({p}) sin marca vigente en {}; se ignora sin adoptar y se inicializa desde el patrimonio real",
+                rutas.pico.display(),
+                rutas.marca.display()
+            ));
+            CargaPico::Ausente
+        }
+        (CargaPico::Leido(p), EstadoMarca::Vigente) => CargaPico::Leido(p),
+        (CargaPico::Ausente, EstadoMarca::Ausente | EstadoMarca::LegadoV2 | EstadoMarca::Vigente) => {
+            CargaPico::Ausente
+        }
     };
-    let rearmar_stops = matches!(carga, CargaPico::Ausente) && rutas.marca.exists();
+    let rearmar_stops = matches!(carga, CargaPico::Ausente) && estado_marca == EstadoMarca::Vigente;
     ArranquePico {
         carga,
         rearmar_stops,
@@ -1139,5 +1179,172 @@ mod tests {
         assert!((r1 - 0.05).abs() < 1e-12);
         let r2 = actualizar_riesgo_ewma(r1, 0.50, 20.0);
         assert!(r2 > 0.05 && r2 < 0.10, "{r2}");
+    }
+
+    fn dir_temporal_pico(caso: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tg_drawdown_{caso}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir temporal");
+        dir
+    }
+
+    fn preparar_arena_plano(
+        equity: f64,
+        arranque: &ArranquePico,
+    ) -> std::sync::Arc<quantum_arena::GlobalArena> {
+        use std::sync::atomic::Ordering;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(equity);
+        arena.config.dimensionable_derivado.store(true, Ordering::Release);
+        arena.capital_incompleto.store(false, Ordering::Release);
+        arena.unified_capital.store(equity, Ordering::Relaxed);
+        preparar_ambito_del_pico(&arena);
+        let mut ilegible = false;
+        match arranque.carga {
+            CargaPico::Leido(p) => {
+                registrar_pico(&arena.pico_capital, p);
+            }
+            CargaPico::Ilegible(_) => {
+                ilegible = true;
+                arena.pico_ilegible.store(true, Ordering::Release);
+            }
+            CargaPico::Ausente => {}
+        }
+        pico_restaurado(&arena);
+        if !ilegible {
+            publicar_equity_del_freno(&arena, Some(equity));
+        }
+        arena
+    }
+
+    fn intencion_larga() -> signal_engine::SignalIntent {
+        signal_engine::SignalIntent {
+            signal: signal_engine::SignalType::Long,
+            confidence: 0.9,
+            win_probability: 0.9,
+            expected_duration_ms: 60_000,
+            ..signal_engine::SignalIntent::default()
+        }
+    }
+
+    #[test]
+    fn arranque_sin_marca_ignora_pico_sin_definicion_e_inicializa_desde_patrimonio_real() {
+        let dir = dir_temporal_pico("sin_marca");
+        let rutas = RutasPico::del_espacio("prueba_sin_marca", |n| dir.join(n));
+        let equity_real = 1655.85291116;
+
+        let limpio = decidir_arranque_pico(&rutas);
+        assert_eq!(limpio.carga, CargaPico::Ausente);
+        assert!(!limpio.rearmar_stops);
+
+        guardar_pico(&rutas.pico, 7323.93).expect("escribir pico sin definicion");
+        let mut ultimo_arranque = None;
+        for marca in [None, Some(MARCA_DEFINICION_V2)] {
+            match marca {
+                Some(txt) => std::fs::write(&rutas.marca, txt).expect("escribir marca V2"),
+                None => {
+                    let _ = std::fs::remove_file(&rutas.marca);
+                }
+            }
+            let arranque = decidir_arranque_pico(&rutas);
+            assert_eq!(arranque.carga, CargaPico::Ausente, "marca={marca:?}");
+            assert!(!arranque.rearmar_stops, "marca={marca:?}");
+            assert!(!marca_vigente(&rutas.marca));
+            assert!(
+                !arranque.avisos.is_empty(),
+                "debe registrar aviso del pico previo ignorado"
+            );
+            ultimo_arranque = Some(arranque);
+        }
+
+        let arena = preparar_arena_plano(equity_real, ultimo_arranque.as_ref().expect("arranque"));
+        let vista = vista_del_freno(&arena).expect("vista lista al publicar equity real");
+        assert!(vista.lista);
+        assert!(!vista.pico_ilegible);
+        assert!((vista.pico - equity_real).abs() < 1e-9, "pico={}", vista.pico);
+        assert!((vista.equity - equity_real).abs() < 1e-9, "eq={}", vista.equity);
+        assert!(!freno_duro(&arena, vista.pico, vista.equity).echado());
+
+        let mut riesgo = crate::RiskEngine::new(equity_real);
+        let _ = riesgo.evaluate_quantum_order(0, &intencion_larga(), &arena);
+        assert_ne!(crate::ultimo_rechazo(), Some(crate::REJ_DRAWDOWN));
+        assert!((riesgo.peak_capital - equity_real).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marca_valida_conserva_pico_y_veta_con_drawdown_real() {
+        let dir = dir_temporal_pico("marca_valida");
+        let rutas = RutasPico::del_espacio("prueba_marca_valida", |n| dir.join(n));
+        let equity_arranque = 1655.85291116;
+        let pico_guardado = 2000.0;
+        let equity_caida = 700.0;
+
+        // Arranque previo sin marca V4J (en M bloqueaba con Ilegible); inicializa y persiste marca vigente tras ganancia.
+        guardar_pico(&rutas.pico, 7323.93).expect("escribir pico previo sin marca");
+        let arranque_inicial = decidir_arranque_pico(&rutas);
+        assert_eq!(arranque_inicial.carga, CargaPico::Ausente);
+        let arena_inicial = preparar_arena_plano(equity_arranque, &arranque_inicial);
+        publicar_equity_del_freno(&arena_inicial, Some(pico_guardado));
+        let pico_subido = vista_del_freno(&arena_inicial).expect("vista tras ganancia").pico;
+        assert!((pico_subido - pico_guardado).abs() < 1e-9);
+        guardar_pico(&rutas.pico, pico_subido).expect("persistir pico valido");
+        guardar_marca_definicion(&rutas.marca).expect("persistir marca vigente");
+
+        // Reinicio con marca valida y drawdown real: conserva pico 2000.0 y veta en RiskEngine.
+        let arranque = decidir_arranque_pico(&rutas);
+        assert_eq!(arranque.carga, CargaPico::Leido(pico_guardado));
+        assert!(!arranque.rearmar_stops);
+        assert!(marca_vigente(&rutas.marca));
+
+        let arena = preparar_arena_plano(equity_caida, &arranque);
+        let vista = vista_del_freno(&arena).expect("vista lista con marca valida");
+        assert!(vista.lista);
+        assert!(!vista.pico_ilegible);
+        assert!((vista.pico - pico_guardado).abs() < 1e-9);
+        assert!((vista.equity - equity_caida).abs() < 1e-9);
+        assert!(freno_duro(&arena, vista.pico, vista.equity).por_capital());
+
+        let mut riesgo = crate::RiskEngine::new(equity_caida);
+        let ord = riesgo.evaluate_quantum_order(0, &intencion_larga(), &arena);
+        assert_eq!(ord.signal, signal_engine::SignalType::Flat);
+        assert_eq!(crate::ultimo_rechazo(), Some(crate::REJ_DRAWDOWN));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marca_corrupta_o_pico_ilegible_veta_fail_closed() {
+        let dir = dir_temporal_pico("corrupta");
+        let rutas = RutasPico::del_espacio("prueba_corrupta", |n| dir.join(n));
+
+        // Sin archivo de pico y con .definicion corrupta: en M devolvia Ausente y rearmar_stops=true; debe fallar cerrado.
+        std::fs::write(&rutas.marca, "definicion corrupta\n").expect("escribir marca corrupta");
+        let def_corrupta_sin_pico = decidir_arranque_pico(&rutas);
+        assert!(matches!(def_corrupta_sin_pico.carga, CargaPico::Ilegible(_)));
+        assert!(!def_corrupta_sin_pico.rearmar_stops);
+
+        guardar_pico(&rutas.pico, 1655.80).expect("escribir pico");
+        let def_corrupta = decidir_arranque_pico(&rutas);
+        assert!(matches!(def_corrupta.carga, CargaPico::Ilegible(_)));
+        assert!(!def_corrupta.rearmar_stops);
+
+        guardar_marca_definicion(&rutas.marca).expect("escribir marca vigente");
+        std::fs::write(&rutas.pico, "no_es_numero\n").expect("escribir pico corrupto");
+        let pico_corrupto = decidir_arranque_pico(&rutas);
+        assert!(matches!(pico_corrupto.carga, CargaPico::Ilegible(_)));
+        assert!(!pico_corrupto.rearmar_stops);
+
+        for arranque in [&def_corrupta_sin_pico, &def_corrupta, &pico_corrupto] {
+            let arena = preparar_arena_plano(1655.85, arranque);
+            let mut riesgo = crate::RiskEngine::new(1655.85);
+            let ord = riesgo.evaluate_quantum_order(0, &intencion_larga(), &arena);
+            assert_eq!(ord.signal, signal_engine::SignalType::Flat);
+            assert_eq!(crate::ultimo_rechazo(), Some(crate::REJ_DRAWDOWN));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
