@@ -34,16 +34,17 @@ fn tramo<'a>(h: &'a str, desde: &str, hasta: &str) -> &'a str {
 fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     let h = compacto(HOST);
     let t = tramo(&h, "letstalled=quantum_arena::feed_health::is_stalled();", "letlat_breach=latency_strikes>=3;");
+    assert!(t.contains("letciclo=iflatencia_publica_inmune.is_some(){"));
     assert!(
-        t.contains("data_ingest::edad_feed::ciclo_strikes(red,espera_local,lat_thresh,stalled,!feed_avanza,)"),
-        "los strikes deben salir de ciclo_strikes con red+reloj, la espera local, el stall y la frescura del feed"
+        t.contains("data_ingest::edad_feed::ciclo_strikes_con_edad_actual(red,espera_local,lat_thresh,stalled,!feed_avanza,edad_actual_ms,)"),
+        "sin muestra pública los strikes deben salir de ciclo_strikes_con_edad_actual con red+reloj, la espera local, el stall, la frescura del feed y la edad actual"
     );
     assert!(t.contains("data_ingest::edad_feed::ciclo_strikes_acotado(edad_acotada,lat_thresh,stalled,!feed_avanza,)"));
     assert!(t.contains("muestra.edad_vigente(actual,Instant::now())"));
     assert!(t.contains("letstrikes_previos=latency_strikes;latency_strikes=ciclo.aplicar(strikes_previos);"));
     assert!(t.contains("letred=arena_imm.last_ws_red_reloj_ms.load(Ordering::Relaxed);"));
     assert!(t.contains("letespera_local=arena_imm.last_ws_espera_local_ms.load(Ordering::Relaxed);"));
-    assert!(t.contains("leteventos_publicos=arena_imm.ws_eventos_publicos.load(Ordering::Relaxed);"));
+    assert!(t.contains("leteventos_publicos=arena_imm.ws_eventos_publicos.load(Ordering::Acquire);"));
     assert!(
         t.contains("letfeed_avanza=eventos_publicos!=eventos_publicos_previos;eventos_publicos_previos=eventos_publicos;"),
         "sin actualizar el contador previo, el feed parecería avanzar siempre"
@@ -60,6 +61,14 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     assert!(
         t.contains("ifconserva&&feed_avanza&&!stalled&&!reloj_sin_evidencia&&!posible_red_media{")
     );
+    assert!(
+        h.contains(".last_ws_event_time_ms.store(0,Ordering::Release);"),
+        "al reconectar el WS debe invalidarse la muestra previa"
+    );
+
+    use data_ingest::edad_feed::{ciclo_strikes_con_edad_actual, CicloStrikes};
+    assert_eq!(ciclo_strikes_con_edad_actual(100, 0, 200, true, true, None), CicloStrikes::Conserva);
+    assert_eq!(ciclo_strikes_con_edad_actual(100, 0, 200, true, true, Some(201)), CicloStrikes::SumaFeedCiego);
 }
 
 #[test]
@@ -70,7 +79,28 @@ fn i3a_los_eventos_publicos_alimentan_la_frescura() {
         "letmuestra_publica=ifevent_time>0&&es_publico{",
         "quantum_arena::feed_health::clear();",
     );
-    assert!(t.contains(".ws_eventos_publicos.fetch_add(1,Ordering::Relaxed).wrapping_add(1);"));
+    let muestra = t
+        .find(".last_ws_event_time_ms.store(event_time,Ordering::Relaxed);")
+        .expect("publica la muestra");
+    let publica = t
+        .find(".ws_eventos_publicos.fetch_add(1,Ordering::Release).wrapping_add(1);")
+        .expect("publica el avance");
+    assert!(muestra < publica);
+    let rearme = tramo(
+        &h,
+        "fnciclo_latencia_sano_para_rearme(",
+        "fnotra_causa_sobrevenida_en_latch(",
+    );
+    let avance = rearme
+        .find(".ws_eventos_publicos.load(Ordering::Acquire);")
+        .expect("lee avance");
+    let evento = rearme
+        .find(".last_ws_event_time_ms.load(Ordering::Acquire);")
+        .expect("lee muestra");
+    assert!(avance < evento);
+
+    use data_ingest::edad_feed::{ciclo_strikes_con_edad_actual, CicloStrikes};
+    assert_eq!(ciclo_strikes_con_edad_actual(25, 0, 200, false, false, None), CicloStrikes::Reinicia);
 }
 
 #[test]
@@ -104,7 +134,9 @@ fn i3a_premisa_el_nucleo_bloquea_entradas_con_la_edad_total() {
 #[test]
 fn i3b_el_rearme_reinicia_los_strikes_de_latencia() {
     let h = compacto(HOST);
-    let t = tramo(&h, "ifruta_rearme.exists(){", "iflatched{");
+    let inicio = h.find("if!candado.enclavado()&&ruta_rearme.exists(){").expect("bloque de rearme");
+    let fin = h.find("ifks_armado{\"Elkill-switch").expect("aviso de kill armado");
+    let t = &h[inicio..fin];
     assert!(t.contains("latched=false;"));
     assert!(t.contains("latency_strikes=0;"), "el rearme debe reiniciar los strikes");
     assert!(t.contains("letks_armado=arena_imm.kill_switch_active.load(Ordering::Relaxed);"));

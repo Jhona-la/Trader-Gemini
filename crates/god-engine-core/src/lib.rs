@@ -870,6 +870,14 @@ pub const N_RAMAS: usize = 32;
 
 use crate::stateful_engine::StatefulEngine;
 use quantum_arena::GlobalArena;
+fn enclavar_por_capacidad_agotada(arena: &GlobalArena, unified: f64) {
+    let patrimonio = risk_engine::drawdown::capital_del_freno(arena);
+    if !patrimonio.is_finite() || patrimonio <= 0.0 || unified <= 0.0 {
+        arena.latch_capital_cero.store(true, Ordering::SeqCst);
+        arena.kill_switch_active.store(true, Ordering::SeqCst);
+    }
+}
+
 use risk_engine::RiskEngine;
 use signal_engine::{MakerEngine, MakerQuote, SignalIntent, SignalType};
 use std::sync::Arc;
@@ -10753,9 +10761,9 @@ impl GodEngineCore {
                     .load(Ordering::Relaxed)
                     .clamp(1.0, 50.0);
 
-                // Zero phantom equity check: si el capital fue liquidado, detener inmediatamente
+                // La capacidad agotada veta la entrada. Sin patrimonio acreditado, enclava por seguridad.
                 if current_cap <= 0.0 {
-                    self.arena.kill_switch_active.store(true, Ordering::SeqCst);
+                    enclavar_por_capacidad_agotada(&self.arena, current_cap);
                     return (
                         MultiEventEmissions {
                             entries,
@@ -17841,5 +17849,53 @@ mod reg3_dedup_tests {
             core_nuevo.reg_caches.dedup_skips > skips_tras_dirigido,
             "reggc! y regs! deben producir saltos en Fase LCG"
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_kill2_insolvencia {
+    use super::*;
+
+    #[test]
+    fn capacidad_agotada_con_patrimonio_acreditado_positivo_arma_kill() {
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        arena.config.dimensionable_derivado.store(true, Ordering::Relaxed);
+        arena.unified_capital.store(0.0, Ordering::Relaxed);
+        arena.capital_exchange.store(100.0, Ordering::Release);
+
+        enclavar_por_capacidad_agotada(&arena, 0.0);
+        assert!(arena.latch_capital_cero.load(Ordering::Acquire));
+        assert!(arena.kill_switch_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn capacidad_agotada_enclava_con_patrimonio_ausente_o_no_positivo() {
+        for patrimonio in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let arena = GlobalArena::build_in_own_stack(100.0);
+            arena.config.dimensionable_derivado.store(true, Ordering::Relaxed);
+            arena.unified_capital.store(0.0, Ordering::Relaxed);
+            arena.capital_exchange.store(patrimonio, Ordering::Release);
+
+            enclavar_por_capacidad_agotada(&arena, 0.0);
+            assert!(arena.latch_capital_cero.load(Ordering::Acquire), "{patrimonio}");
+            assert!(arena.kill_switch_active.load(Ordering::Acquire), "{patrimonio}");
+        }
+    }
+
+    #[test]
+    fn capacidad_agotada_usa_la_misma_lectura_del_gate() {
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        arena.config.dimensionable_derivado.store(true, Ordering::Relaxed);
+        arena.unified_capital.store(0.0, Ordering::Relaxed);
+        arena.capital_exchange.store(100.0, Ordering::Release);
+
+        enclavar_por_capacidad_agotada(&arena, 100.0);
+        assert!(!arena.latch_capital_cero.load(Ordering::Acquire));
+        assert!(!arena.kill_switch_active.load(Ordering::Acquire));
+
+        arena.unified_capital.store(100.0, Ordering::Relaxed);
+        enclavar_por_capacidad_agotada(&arena, 0.0);
+        assert!(arena.latch_capital_cero.load(Ordering::Acquire));
+        assert!(arena.kill_switch_active.load(Ordering::Acquire));
     }
 }

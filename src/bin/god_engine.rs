@@ -513,12 +513,39 @@ fn genome_protection_prices(
     (tp, sl)
 }
 
+/// La posición viva cuya cobertura TP/SL audita `ensure_position_protected`.
+struct PosicionAProteger<'a> {
+    symbol: &'a str,
+    is_long: bool,
+    /// Cantidad de la posición, en valor absoluto (unidades del activo).
+    qty: f64,
+    entry_price: f64,
+    /// τ de entrada que recuerda el arena; 0 si no la conoce (ancla rápida).
+    entry_tau_ms: u64,
+}
+
+/// La foto de positionRisk puede llegar antes que la posición recién abierta.
+fn omitir_bracket_si_plana(posicion_abierta: bool) -> bool {
+    if !posicion_abierta {
+        quantum_arena::protection_health::mark_dirty();
+    }
+    !posicion_abierta
+}
+
 /// Resultado de una auditoría de cobertura (B1.3 + HOST-024).
 struct ProtectionAudit {
     /// Gap TP/SL restante tras el intento de top-up (unidades del activo).
     tp_gap: f64,
     sl_gap: f64,
-    evidence_unknown: bool,
+    /// I-14 (N44): el error del filtro del símbolo si no se pudo leer. Las
+    /// piernas sí se leyeron y los huecos cuentan como antes, pero no se
+    /// colocó nada y la auditoría del vigilante no está completa.
+    sin_filtro: Option<String>,
+    /// I-14 (N44): el error de la primera pierna cuya colocación no dejaron
+    /// salir el freno temporal o la cuota crítica agotada
+    /// (`freno_temporal`). La auditoría del vigilante se repite en el ciclo
+    /// siguiente; antes cerraba completa y la pierna esperaba a la nominal.
+    colocacion_frenada: Option<String>,
 }
 
 /// I-9 (N15b del censo C-F7b): las piernas de (símbolo, lado) siguen vivas
@@ -531,20 +558,41 @@ fn anotar_purga_pendiente(symbol: &str, is_long: bool) {
     quantum_arena::protection_health::mark_dirty();
 }
 
+/// I-14 (N34): la huérfana que el vigilante no pudo cancelar queda como purga
+/// pendiente (I-9). Sólo despierta al vigilante si es nueva: una que ya estaba
+/// pendiente se reintenta igual, y marcarla en cada auditoría la adelantaría
+/// sin fin. Devuelve si marcó la bandera (un evento terminal más).
+fn anotar_huerfana_pendiente(symbol: &str, is_long: bool) -> bool {
+    let nueva = execution_engine::purga_pendiente::PURGAS_PENDIENTES.anotar(symbol, is_long);
+    if nueva {
+        quantum_arena::protection_health::mark_dirty();
+    }
+    nueva
+}
+
 /// I-9: el vigilante reintenta las purgas pendientes con la foto de
 /// posiciones de su auditoría, antes de la purga de huérfanas.
+///
+/// I-14 (N34): devuelve las posiciones (símbolo, lado) purgadas. El listado de
+/// huérfanas de la auditoría se tomó antes que el reintento, y las piernas
+/// que canceló cada purga no se juzgan en esta auditoría
+/// (`vigilante::quitar_las_purgadas`); en hedge, las del otro lado sí.
 async fn reintentar_purgas_pendientes(
     executor: &execution_engine::executor::OrderExecutor,
     positions: &[execution_engine::PositionRiskEntry],
-) {
+) -> std::collections::HashSet<(String, bool)> {
     use execution_engine::purga_pendiente::{Reintento, PURGAS_PENDIENTES};
+    let mut purgados = std::collections::HashSet::new();
     for ((symbol, is_long), r) in PURGAS_PENDIENTES.reintentar(executor, positions).await {
         let lado = if is_long { "LONG" } else { "SHORT" };
         match r {
-            Reintento::Purgada(n) => telemetry_server::telemetry_log!(
-                "🧹 [PURGA-PENDIENTE] {} {}: {} pierna(s) cancelada(s); el símbolo vuelve a admitir entradas",
-                symbol, lado, n
-            ),
+            Reintento::Purgada(n) => {
+                telemetry_server::telemetry_log!(
+                    "🧹 [PURGA-PENDIENTE] {} {}: {} pierna(s) cancelada(s); el símbolo vuelve a admitir entradas",
+                    symbol, lado, n
+                );
+                purgados.insert((symbol, is_long));
+            }
             Reintento::Aplazada => telemetry_engine::telemetry_err!(
                 "🧹 [PURGA-PENDIENTE] {} {}: hay una posición abierta que sus piernas podrían proteger; no se purga a ciegas y el símbolo sigue sin entradas",
                 symbol, lado
@@ -555,74 +603,178 @@ async fn reintentar_purgas_pendientes(
             ),
         }
     }
+    purgados
 }
 
 /// B2.6 / D-698 — purga las piernas TP/SL sin posición debajo (en hedge,
 /// sin posición de su lado). Las usan el vigilante en cada auditoría y el
 /// apagado tras el aplanado final (CL-44b).
+///
+/// I-14 (N34): recibe el listado (`openAlgoOrders` sin símbolo), que quien
+/// llama lee ANTES de `positions`. Juzgado con posiciones anteriores, una
+/// entrada que colocaba su bracket entre las dos lecturas lo veía cancelado
+/// como huérfano. Antes el error del listado se tragaba (`if let Ok`) y la
+/// auditoría limpiaba la bandera sin haber visto las piernas. Una huérfana
+/// cuya cancelación falla queda como purga pendiente (I-9): el símbolo no
+/// admite entradas hasta que el vigilante la purgue, porque una reentrada
+/// abriría con ella armada encima y la contaría como su protección. Antes de
+/// anotarla se releen las piernas de su símbolo: una pierna que disparó o se
+/// canceló tras el listado ya no existe y su cancelación falla, pero no queda
+/// nada que purgar (`vigilante::sigue_abierta`). Devuelve cuántas marcas hizo
+/// en la bandera (purgas pendientes nuevas).
 async fn purge_orphan_legs(
     executor: &execution_engine::executor::OrderExecutor,
+    all_legs: &[execution_engine::order_types::OpenAlgoOrder],
     positions: &[execution_engine::PositionRiskEntry],
-) {
+) -> u64 {
+    use execution_engine::vigilante::{es_huerfana, lado_de_la_purga, sigue_abierta};
     // B2.6 — PURGA DE PIERNAS HUÉRFANAS: piernas TP/SL cuya
     // posición ya cerró disparan al vacío (REJECTED benigno
     // que quema slots algo y ensucia el stream). Cancelarlas.
-    if let Ok(all_legs) = executor.fetch_all_open_algo_orders().await {
-        for leg in &all_legs {
-            // D-698 (DÉCIMA OLA · auditoría integral): `positionSide`
-            // vacío es DESCONOCIDO, no «no coincide». Con el
-            // predicado anterior, una pierna sin ese campo —el mismo
-            // que ya llegó vacío con `algoStatus` (B1.3-fix)— daba
-            // `side_open = false` para toda posición LARGA viva, y el
-            // watchdog purgaba su TP y su SL dejándola desnuda.
-            let side_unknown = leg.position_side.is_empty();
-            let side_open = positions.iter().any(|p| {
-                p.symbol == leg.symbol
-                    && p.position_amt.abs() > 0.0
-                    && (leg.position_side == "BOTH"
-                        || side_unknown
-                        || (p.position_amt > 0.0) == (leg.position_side == "LONG"))
-            });
-            if !side_open {
-                // D-698: se cancela por `algoId` y el fallo se
-                // reporta: una pierna que sobrevive a la purga
-                // dispara sobre la posición siguiente.
-                match executor
-                    .cancel_algo_order_ids(
-                        &leg.symbol,
-                        leg.algo_id,
-                        &leg.client_algo_id,
-                    )
-                    .await
-                {
-                    Ok(()) => telemetry_server::telemetry_log!(
-                        "🧹 [PROTECTION-WATCHDOG] Pierna huérfana purgada: {} {} algoId {} (posición ya cerrada)",
-                        leg.symbol, leg.order_type, leg.algo_id
-                    ),
-                    Err(e) => telemetry_engine::telemetry_err!(
-                        "🚨 [PROTECTION-WATCHDOG] Pierna huérfana VIVA: {} {} algoId {} no se pudo cancelar: {}",
+    let mut marcas = 0u64;
+    for leg in all_legs {
+        // D-698 (DÉCIMA OLA · auditoría integral): `positionSide` vacío es
+        // DESCONOCIDO, no «no coincide» (`vigilante::es_huerfana`). Con el
+        // predicado anterior, una pierna sin ese campo —el mismo que ya llegó
+        // vacío con `algoStatus` (B1.3-fix)— daba `side_open = false` para
+        // toda posición LARGA viva, y el watchdog purgaba su TP y su SL
+        // dejándola desnuda.
+        if !es_huerfana(leg, positions) {
+            continue;
+        }
+        // D-698: se cancela por `algoId` y el fallo se reporta: una pierna
+        // que sobrevive a la purga dispara sobre la posición siguiente.
+        match executor
+            .cancel_algo_order_ids(&leg.symbol, leg.algo_id, &leg.client_algo_id)
+            .await
+        {
+            Ok(()) => telemetry_server::telemetry_log!(
+                "🧹 [PROTECTION-WATCHDOG] Pierna huérfana purgada: {} {} algoId {} (posición ya cerrada)",
+                leg.symbol, leg.order_type, leg.algo_id
+            ),
+            Err(e) => {
+                let releida = executor.fetch_open_algo_orders(&leg.symbol).await;
+                if !sigue_abierta(leg, &releida) {
+                    telemetry_server::telemetry_log!(
+                        "🧹 [PROTECTION-WATCHDOG] Pierna huérfana {} {} algoId {}: la cancelación falló ({}) pero ya no está abierta (disparó o se canceló tras el listado)",
                         leg.symbol, leg.order_type, leg.algo_id, e
-                    ),
+                    );
+                    continue;
+                }
+                telemetry_engine::telemetry_err!(
+                    "🚨 [PROTECTION-WATCHDOG] Pierna huérfana VIVA: {} {} algoId {} no se pudo cancelar: {}; queda como purga pendiente y, mientras el proceso siga, el símbolo no admite entradas hasta purgarla",
+                    leg.symbol, leg.order_type, leg.algo_id, e
+                );
+                if anotar_huerfana_pendiente(&leg.symbol, lado_de_la_purga(leg)) {
+                    marcas += 1;
                 }
             }
         }
     }
+    marcas
+}
+
+/// El listado es anterior al reintento. No se cancelan de nuevo sus piernas.
+async fn purgar_con_foto_vigilante(
+    executor: &execution_engine::executor::OrderExecutor,
+    listado: Result<Vec<execution_engine::order_types::OpenAlgoOrder>, String>,
+    posiciones: &[execution_engine::PositionRiskEntry],
+    lecturas: &mut execution_engine::vigilante::Lecturas,
+) -> u64 {
+    let purgados = reintentar_purgas_pendientes(executor, posiciones).await;
+    match listado {
+        Ok(mut piernas) => {
+            execution_engine::vigilante::quitar_las_purgadas(
+                &mut piernas,
+                &purgados,
+                executor.is_hedge_mode.load(Ordering::SeqCst),
+            );
+            purge_orphan_legs(executor, &piernas, posiciones).await
+        }
+        Err(e) => {
+            lecturas.error("openAlgoOrders", &e);
+            0
+        }
+    }
+}
+
+/// I-14 (N34, N44): cierra las lecturas de una auditoría del vigilante y
+/// dice si se completaron. Con alguna fallida o frenada la bandera no se
+/// limpia y la relectura la decide `ReintentoLectura`. `eventos` son los
+/// terminales al empezar la auditoría más sus propias marcas: un evento ajeno
+/// que llegue durante ella adelanta la relectura, uno suyo no. No vuelve a
+/// marcar la bandera: `mark_dirty` cuenta un evento y la adelantaría en cada
+/// ciclo.
+fn cerrar_lecturas_del_vigilante(
+    reintento: &mut execution_engine::vigilante::ReintentoLectura,
+    ciclo: u32,
+    eventos: u64,
+    lecturas: &execution_engine::vigilante::Lecturas,
+) -> bool {
+    use execution_engine::vigilante::{Cierre, CICLOS_NOMINALES};
+    let cierre = reintento.cerrar(ciclo, eventos, lecturas);
+    match &cierre {
+        Cierre::Completa {
+            incompletas_previas,
+            frenadas_previas,
+        } => {
+            if *incompletas_previas > 0 || *frenadas_previas > 0 {
+                telemetry_server::telemetry_log!(
+                    "🐕 [PROTECTION-WATCHDOG] Lecturas completas de nuevo tras {} auditoría(s) sin completar: {} con fallo o sin cuota y {} frenada(s)",
+                    incompletas_previas.saturating_add(*frenadas_previas),
+                    incompletas_previas,
+                    frenadas_previas
+                );
+            }
+        }
+        Cierre::Fallida {
+            error,
+            espera_ciclos,
+        } => telemetry_engine::telemetry_err!(
+            "⚠️ [PROTECTION-WATCHDOG] Auditoría sin completar ({}): no se coloca ni se purga sobre lo no leído; se relee en {} s como mucho",
+            error,
+            u64::from(*espera_ciclos) * 5
+        ),
+        Cierre::PorCuota { espera_ciclos } => telemetry_server::telemetry_log!(
+            "🐕 [PROTECTION-WATCHDOG] Auditoría sin la cuota de lectura: no se coloca ni se purga sobre lo no leído; se relee en {} s como mucho",
+            u64::from(*espera_ciclos) * 5
+        ),
+        // Un baneo 418 puede durar minutos: un aviso al empezar y otro por
+        // minuto, no uno cada 5 s. Un fallo de la misma auditoría se avisa
+        // siempre.
+        Cierre::Frenada { seguidas, fallo } => {
+            if *seguidas == 1 || *seguidas % CICLOS_NOMINALES == 0 {
+                telemetry_server::telemetry_log!(
+                    "🐕 [PROTECTION-WATCHDOG] Auditoría frenada (un 429/418, su freno o la cuota crítica agotada, en una lectura o una colocación; {} seguida(s)): se relee en cada ciclo hasta que se libere",
+                    seguidas
+                );
+            }
+            if let Some(error) = fallo {
+                telemetry_engine::telemetry_err!(
+                    "⚠️ [PROTECTION-WATCHDOG] Auditoría frenada y además con una lectura fallida ({}): no se coloca ni se purga sobre lo no leído; se relee en el ciclo siguiente",
+                    error
+                );
+            }
+        }
+    }
+    cierre.completa()
 }
 
 /// CL-44b (ADR-0015): antes de un aplanado total espera a que acabe la
 /// auditoría del vigilante que estuviera en curso; las nuevas no empiezan
 /// mientras el aplanado está anunciado. Tope de 10 s: el vigilante sólo
 /// coloca piernas reductoras y el aplanado no espera indefinidamente.
-async fn esperar_auditoria_en_curso() {
+async fn esperar_auditoria_en_curso() -> bool {
     for _ in 0..200 {
         if quantum_arena::protection_health::audits_in_progress() == 0 {
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     telemetry_server::telemetry_log!(
         "⚠️ [APLANADO] La auditoría del vigilante sigue en curso tras 10 s: se aplana igual."
     );
+    false
 }
 
 /// I-10 (N19): el apagado y un reintento del aplanado inmune no se solapan.
@@ -654,16 +806,17 @@ impl Drop for AplanadoInmuneEnCurso {
 /// I-10: el apagado espera al intento del aplanado inmune en curso. Tope de
 /// 30 s (cada petición del aplanado tiene su propio plazo): el apagado no
 /// espera indefinidamente.
-async fn esperar_aplanado_inmune_en_curso() {
+async fn esperar_aplanado_inmune_en_curso() -> bool {
     for _ in 0..600 {
         if !APLANADO_INMUNE_EN_CURSO.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     telemetry_server::telemetry_log!(
         "⚠️ [SHUTDOWN] El aplanado del sistema inmune sigue en curso tras 30 s: se aplana igual."
     );
+    false
 }
 
 /// CAPITAL-UNICO V3 (opción A pura) — aplica al arena el arranque del pico de
@@ -778,14 +931,7 @@ async fn aplanado_inmune(
         // piernas que quedaban huérfanas).
         let _aplanado = quantum_arena::protection_health::begin_flatten();
         esperar_auditoria_en_curso().await;
-        // I-10: el primer intento barre además las órdenes huérfanas; los
-        // reintentos no lo repiten (el barrido recorre todos los símbolos sin
-        // posición y alargaba cada intento).
-        if reintento.intentos() == 0 {
-            executor.flatten_all_positions().await
-        } else {
-            executor.flatten_open_positions().await
-        }
+        executor.flatten_all_positions().await
     };
     let ahora_ms = reloj.elapsed().as_millis() as u64;
     let tras = reintento.registrar(&resultado, ahora_ms);
@@ -835,65 +981,63 @@ async fn aplanado_inmune(
 /// lado con shortfall — un OCO completo sobre-protegería el sano y el
 /// exchange rechaza por qty > posición). Devuelve el estado de la
 /// cobertura tras el intento. `tag` identifica el llamador en telemetría.
+///
+/// I-14 (N44): devuelve Err si no pudo leer las piernas, sin colocar nada.
+/// Antes las leía con `unwrap_or_default`: un error (5xx, red, cuerpo
+/// ilegible, cuota) era «ninguna pierna» y colocaba TP y SL encima de las
+/// que quizá seguían vivas. Sin el filtro del símbolo tampoco coloca nada,
+/// pero devuelve los huecos leídos (`sin_filtro`), como antes.
 async fn ensure_position_protected(
     executor: &execution_engine::executor::OrderExecutor,
     arena: &quantum_arena::GlobalArena,
-    symbol: &str,
-    is_long: bool,
-    pos_qty: f64,
-    entry_price: f64,
-    entry_tau_ms: u64,
+    posicion: PosicionAProteger<'_>,
     tag: &str,
-) -> ProtectionAudit {
-    let legs = match executor.fetch_open_algo_orders(symbol).await {
-        Ok(legs) => legs,
-        Err(e) => {
-            quantum_arena::protection_health::mark_dirty();
-            telemetry_server::telemetry_log!(
-                "⚠️ [{}] {} cobertura DESCONOCIDA ({}): cero nuevas piernas hasta reconciliación",
-                tag,
-                symbol,
-                e
-            );
-            return ProtectionAudit {
-                tp_gap: 0.0,
-                sl_gap: 0.0,
-                evidence_unknown: true,
-            };
-        }
-    };
-    let want_side = if is_long { "LONG" } else { "SHORT" };
-    let mut tp_covered = 0.0f64;
-    let mut sl_covered = 0.0f64;
-    for a in &legs {
-        let side_ok =
-            a.position_side == want_side || a.position_side == "BOTH" || a.position_side.is_empty();
-        let live = matches!(a.algo_status.as_str(), "NEW" | "TRIGGERING" | "TRIGGERED");
-        if !side_ok || !live {
-            continue;
-        }
-        if a.order_type.contains("TAKE_PROFIT") {
-            tp_covered += a.quantity;
-        } else {
-            // STOP_MARKET y TRAILING_STOP_MARKET cuentan como cobertura de pérdida.
-            sl_covered += a.quantity;
-        }
-    }
-    let Ok(f) = executor.get_symbol_filter(symbol).await else {
-        return ProtectionAudit {
-            tp_gap: pos_qty - tp_covered,
-            sl_gap: pos_qty - sl_covered,
-            evidence_unknown: false,
-        };
-    };
+) -> Result<ProtectionAudit, String> {
+    let PosicionAProteger {
+        symbol,
+        is_long,
+        qty: pos_qty,
+        entry_price,
+        entry_tau_ms,
+    } = posicion;
+    // B1.3: STOP_MARKET y TRAILING_STOP_MARKET cuentan como cobertura de
+    // pérdida (`vigilante::cobertura_leida`). Los errores se devuelven tal
+    // cual: el vigilante los clasifica con `freno_temporal`.
+    let (tp_covered, sl_covered) = execution_engine::vigilante::cobertura_leida(
+        executor.fetch_open_algo_orders(symbol).await,
+        is_long,
+    )?;
     let tp_gap = (pos_qty - tp_covered).max(0.0);
     let sl_gap = (pos_qty - sl_covered).max(0.0);
-    if tp_gap < f.step_size && sl_gap < f.step_size {
-        return ProtectionAudit {
+    // I-14 (N44): cubierta del todo, sin el filtro. Antes lo pedía igual, y
+    // un símbolo cuyo filtro no se podía leer dejaba incompleta cada
+    // auditoría de una posición que no necesitaba nada.
+    if tp_gap <= 0.0 && sl_gap <= 0.0 {
+        return Ok(ProtectionAudit {
             tp_gap: 0.0,
             sl_gap: 0.0,
-            evidence_unknown: false,
-        }; // protegida
+            sin_filtro: None,
+            colocacion_frenada: None,
+        });
+    }
+    let f = match executor.get_symbol_filter(symbol).await {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(ProtectionAudit {
+                tp_gap,
+                sl_gap,
+                sin_filtro: Some(e),
+                colocacion_frenada: None,
+            })
+        }
+    };
+    if tp_gap < f.step_size && sl_gap < f.step_size {
+        return Ok(ProtectionAudit {
+            tp_gap: 0.0,
+            sl_gap: 0.0,
+            sin_filtro: None,
+            colocacion_frenada: None,
+        }); // protegida
     }
     if entry_price <= 0.0 {
         telemetry_server::telemetry_log!(
@@ -901,11 +1045,12 @@ async fn ensure_position_protected(
             tag,
             symbol
         );
-        return ProtectionAudit {
+        return Ok(ProtectionAudit {
             tp_gap,
             sl_gap,
-            evidence_unknown: false,
-        };
+            sin_filtro: None,
+            colocacion_frenada: None,
+        });
     }
     let (tp_price, sl_price) =
         genome_protection_prices(arena, symbol, is_long, entry_price, entry_tau_ms);
@@ -916,7 +1061,8 @@ async fn ensure_position_protected(
     let mut audit = ProtectionAudit {
         tp_gap,
         sl_gap,
-        evidence_unknown: false,
+        sin_filtro: None,
+        colocacion_frenada: None,
     };
     // Precio VIVO del arena para el reintento -2021: cuando la posición
     // deriva más allá del nivel del genoma calculado desde el ENTRY, el
@@ -934,149 +1080,87 @@ async fn ensure_position_protected(
     // -4164 exceptúa las reduce-only. Si el exchange la rechaza,
     // `note_rejection` lo cuenta y el watchdog escala con EVIDENCIA (B3.5b),
     // no con una suposición; si la acepta, la posición queda cubierta.
-    if tp_gap >= f.step_size {
-        let mut trig = tp_price;
-        let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
-        for intent in 0..2 {
-            let id = format!("wdTP_{}_{}", micros, intent);
+    for (etiqueta, tipo, precio, cobertura, gap, sube) in [
+        ("TP", "TAKE_PROFIT_MARKET", tp_price, tp_covered, &mut audit.tp_gap, is_long),
+        ("SL", "STOP_MARKET", sl_price, sl_covered, &mut audit.sl_gap, !is_long),
+    ] {
+        if *gap < f.step_size {
+            continue;
+        }
+        let mut trigger = precio;
+        let fraccion = ((precio - entry_price).abs() / entry_price).max(0.0015);
+        for intento in 0..2 {
+            let id = format!("wd{etiqueta}_{micros}_{intento}");
             match executor
-                .place_algo_leg(
-                    symbol,
-                    is_long,
-                    "TAKE_PROFIT_MARKET",
-                    tp_gap,
-                    trig,
-                    f.step_size,
-                    f.tick_size,
-                    &id,
-                )
+                .place_algo_leg(symbol, is_long, tipo, *gap, trigger, f.step_size, f.tick_size, &id)
                 .await
             {
                 Ok(()) => {
                     telemetry_server::telemetry_log!(
-                        "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag,
-                        symbol,
-                        tp_gap,
-                        trig,
-                        tp_covered,
-                        pos_qty
+                        "🛡️ [{}] {} re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
+                        tag, etiqueta, symbol, *gap, trigger, cobertura, pos_qty
                     );
-                    audit.tp_gap = 0.0;
+                    *gap = 0.0;
                     break;
                 }
-                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
-                    Some(cur) => {
-                        trig = if is_long {
-                            cur * (1.0 + frac_tp)
-                        } else {
-                            cur * (1.0 - frac_tp)
-                        };
+                Err(e) if intento == 0 && e.contains("-2021") => {
+                    let Some(actual) = live_price else {
                         telemetry_server::telemetry_log!(
-                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                            tag,
-                            symbol,
-                            tp_price,
-                            trig
-                        );
-                    }
-                    None => {
-                        telemetry_server::telemetry_log!(
-                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
-                            tag,
-                            symbol,
-                            e
+                            "⚠️ [{}] top-up {} {} falló (-2021 sin precio vivo): {}",
+                            tag, etiqueta, symbol, e
                         );
                         break;
-                    }
-                },
-                Err(e) => {
-                    // B3.5b: evidencia positiva de rechazo para el
-                    // escalado (los fallos de red no cuentan).
-                    let _ = quantum_arena::protection_health::note_rejection(symbol, &e);
+                    };
+                    trigger = if sube { actual * (1.0 + fraccion) } else { actual * (1.0 - fraccion) };
                     telemetry_server::telemetry_log!(
-                        "⚠️ [{}] top-up TP {} falló: {}",
-                        tag,
-                        symbol,
+                        "↪️ [{}] {} de {} reposicionado al precio vivo ({:.4} → {:.4})",
+                        tag, etiqueta, symbol, precio, trigger
+                    );
+                }
+                Err(e) => {
+                    let rechazo = quantum_arena::protection_health::note_rejection(symbol, is_long, &e);
+                    let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [{}] top-up {} {} falló ({}): {}",
+                        tag, etiqueta, symbol,
+                        if rechazo {
+                            "rechazo del exchange"
+                        } else if frenada {
+                            "frenada: se reintenta en el ciclo siguiente"
+                        } else {
+                            "no cuenta como rechazo"
+                        },
                         e
                     );
+                    if frenada && audit.colocacion_frenada.is_none() {
+                        audit.colocacion_frenada = Some(e);
+                    }
                     break;
                 }
             }
         }
     }
-    if sl_gap >= f.step_size {
-        let mut trig = sl_price;
-        let frac_sl = ((sl_price - entry_price).abs() / entry_price).max(0.0015);
-        for intent in 0..2 {
-            let id = format!("wdSL_{}_{}", micros, intent);
-            match executor
-                .place_algo_leg(
-                    symbol,
-                    is_long,
-                    "STOP_MARKET",
-                    sl_gap,
-                    trig,
-                    f.step_size,
-                    f.tick_size,
-                    &id,
-                )
-                .await
-            {
-                Ok(()) => {
-                    telemetry_server::telemetry_log!(
-                        "🛡️ [{}] SL re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag,
-                        symbol,
-                        sl_gap,
-                        trig,
-                        sl_covered,
-                        pos_qty
-                    );
-                    audit.sl_gap = 0.0;
-                    break;
-                }
-                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
-                    Some(cur) => {
-                        trig = if is_long {
-                            cur * (1.0 - frac_sl)
-                        } else {
-                            cur * (1.0 + frac_sl)
-                        };
-                        telemetry_server::telemetry_log!(
-                            "↪️ [{}] SL de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                            tag,
-                            symbol,
-                            sl_price,
-                            trig
-                        );
-                    }
-                    None => {
-                        telemetry_server::telemetry_log!(
-                            "⚠️ [{}] top-up SL {} falló (-2021 sin precio vivo): {}",
-                            tag,
-                            symbol,
-                            e
-                        );
-                        break;
-                    }
-                },
-                Err(e) => {
-                    // B3.5b: evidencia positiva de rechazo para el
-                    // escalado (los fallos de red no cuentan).
-                    let _ = quantum_arena::protection_health::note_rejection(symbol, &e);
-                    telemetry_server::telemetry_log!(
-                        "⚠️ [{}] top-up SL {} falló: {}",
-                        tag,
-                        symbol,
-                        e
-                    );
-                    break;
-                }
-            }
-        }
+    Ok(audit)
+}
+
+/// RESTORE está fuera de la auditoría periódica y debe despertarla si falta evidencia.
+async fn restaurar_proteccion(
+    executor: &execution_engine::executor::OrderExecutor,
+    arena: &quantum_arena::GlobalArena,
+    posicion: PosicionAProteger<'_>,
+) {
+    let symbol = posicion.symbol;
+    let is_long = posicion.is_long;
+    if let Ok(ProtectionAudit { sin_filtro: Some(e), .. })
+    | Ok(ProtectionAudit { colocacion_frenada: Some(e), .. })
+    | Err(e) = ensure_position_protected(executor, arena, posicion, "RESTORE").await
+    {
+        telemetry_engine::telemetry_err!(
+            "⚠️ [RESTORE] {} {}: protección sin re-armar ({}); la audita el vigilante",
+            symbol, if is_long { "LONG" } else { "SHORT" }, e
+        );
+        quantum_arena::protection_health::mark_dirty();
     }
-    audit
 }
 
 /// B3.6 — CIRCUIT BREAKER POR SÍMBOLO (anti-horno de comisiones).
@@ -3712,6 +3796,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
             let buzon_imm = Arc::clone(&buzon_espacio_pico);
             let flujos_imm = Arc::clone(&flujos_externos);
+            let oms_imm = Arc::clone(&oms_session);
+            let demo_imm = is_demo_mode;
+            let rt_rearme_imm = rt_handle.clone();
             // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
             // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
             let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
@@ -3825,11 +3912,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             rt_handle.spawn(async move {
                 let mut productor_diario_imm = productor_diario_imm;
                 let mut latched = false;
+                let mut candado = execution_engine::aplanado_inmune::CandadoOperador::default();
                 // 0 ⇒ el primer ciclo guarda el pico aunque no haya subido (`pico_imm.pico_guardado`).
                 let mut latency_strikes: u32 = 0;
                 // I-3a (Línea I): frescura de la edad medida y avisos estrangulados.
                 let reloj_imm = std::time::Instant::now();
                 let mut eventos_publicos_previos: u64 = 0;
+                let mut ultima_recepcion_feed_ms: Option<u64> = None;
+                let mut reconexion_feed_previo_ms: i64 = 0;
                 let mut red_negativa_seguida: u32 = 0;
                 let mut primer_strike_ms: u64 = 0;
                 let mut motivo_ultimo_strike = "";
@@ -3846,6 +3936,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut autoria_del_latch: Option<execution_engine::aplanado_inmune::AutoriaDelDisparo> = None;
                 let mut aviso_aplanado_frenado =
                     telemetry_server::estrangulador::Estrangulador::new(60_000);
+                // KILL1-b: estado del rearme verificado tras LATENCIA (solo demo/testnet).
+                let mut gestor_rearme =
+                    execution_engine::aplanado_inmune::GestorRearmeLatencia::nuevo();
+                let mut disparo_latencia_mono: Option<std::time::Instant> = None;
+                let refrescos_rearme = quantum_engine::host_oms::ReintentoTransicion::new();
+                let mut motivo_latencia_activo = String::new();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS,
@@ -3853,9 +3949,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await;
 
 
+                    if APAGANDO.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let operator_lock = operator_lock_exists();
+                    let nuevo_candado = candado.observar(operator_lock);
                     // F1-011: Comando de rearme explícito por archivo: rearme_frenos.txt
                     let ruta_rearme = std::path::PathBuf::from(quantum_arena::paths::env_data_path("rearme_frenos.txt"));
-                    if ruta_rearme.exists() {
+                    if !candado.enclavado() && ruta_rearme.exists() {
                         let _ = std::fs::remove_file(&ruta_rearme);
                         arena_imm.resultado_en_stops.store(0.0, Ordering::Relaxed);
                         arena_imm.pico_en_stops.store(0.0, Ordering::Relaxed);
@@ -3866,6 +3967,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // primer ciclo tras rearmar volvía a aplanar con una sola
                         // muestra lenta, o con un stall puro, que CERT-M4-H04 excluye.
                         latency_strikes = 0;
+                        gestor_rearme.reiniciar_manual();
+                        disparo_latencia_mono = None;
+                        motivo_latencia_activo.clear();
                         // I-10 (N19): el operador toma el control; si el
                         // disparador sigue, el inmune vuelve a aplanar.
                         let aplanado_pendiente = reintento_aplanado.pendiente();
@@ -3919,6 +4023,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if pendiente { " El aplanado pendiente del ambito anterior no se reintenta sobre el sucesor." } else { "" }
                         );
                     }
+                    if nuevo_candado {
+                        latched = false;
+                        reintento_aplanado.olvidar();
+                    }
                     if latched {
                         // AB8 (H1): `host_oms::vuelta_del_inmune_disparado` atiende primero el retiro
                         // diario pedido por el cierre (el productor se suelta; lo encolado lo drena el
@@ -3956,15 +4064,139 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &mut aviso_aplanado_frenado,
                             )
                             .await;
+                            // El rearme necesita una lectura posterior al ultimo reintento.
+                            disparo_latencia_mono =
+                                disparo_latencia_mono.map(|_| std::time::Instant::now());
                             }
                         }
                         })
                         .await;
+                        if gestor_rearme.activo_por_latencia() && !APAGANDO.load(Ordering::SeqCst) {
+                            let habilitado = execution_engine::aplanado_inmune::rearme_latencia_habilitado(
+                                demo_imm,
+                                std::env::var("TG_REARME_LATENCIA").ok().as_deref(),
+                            );
+                            let ex_rearme = exec_imm.load_full();
+                            if !habilitado
+                                || otra_causa_sobrevenida_en_latch(
+                                    &puente_imm,
+                                    &arena_imm,
+                                    &buzon_imm,
+                                    &flujos_imm,
+                                    &mut pico_imm,
+                                    &ex_rearme,
+                                )
+                            {
+                                gestor_rearme.escalar_a_causa_fija();
+                                disparo_latencia_mono = None;
+                            } else if let Some(t_disp) = disparo_latencia_mono {
+                                let requiere_refresco = !reintento_aplanado.pendiente()
+                                    && oms_imm
+                                        .ultimo_resumen()
+                                        .is_none_or(|r| !r.es_listo_sin_pendientes(t_disp))
+                                    && !oms_imm.ocupada(&arena_imm);
+                                let testigo = if requiere_refresco {
+                                    refrescos_rearme.tomar_refresco()
+                                } else {
+                                    None
+                                };
+                                if let Some(testigo) = testigo {
+                                    let oms_r = Arc::clone(&oms_imm);
+                                    let arena_r = Arc::clone(&arena_imm);
+                                    rt_rearme_imm.spawn(async move {
+                                        let _testigo = testigo;
+                                        let _ = oms_r.refresh(&arena_r).await;
+                                    });
+                                }
+                                let lat_thresh_rearme = arena_imm
+                                    .config
+                                    .latency_ms_panic_threshold
+                                    .load(Ordering::Relaxed)
+                                    .max(50.0) as u64;
+                                let ciclo_sano = ciclo_latencia_sano_para_rearme(
+                                    &arena_imm,
+                                    lat_thresh_rearme,
+                                    &mut eventos_publicos_previos,
+                                    || {
+                                        let correccion = arena_imm
+                                            .server_time_correction_ms
+                                            .load(Ordering::Relaxed);
+                                        SINCRONIZADOR_NTP.proyeccion_ahora_ms(correccion)
+                                    },
+                                );
+                                let reconciliacion_lista = !reintento_aplanado.pendiente()
+                                    && !oms_imm.ocupada(&arena_imm)
+                                    && oms_imm
+                                        .ultimo_resumen()
+                                        .is_some_and(|r| r.es_listo_sin_pendientes(t_disp));
+                                let ahora_ciclo_ms = reloj_imm.elapsed().as_millis() as u64;
+                                let ntp_en_reloj_ms = SINCRONIZADOR_NTP
+                                    .ultimo_acepte_mono()
+                                    .and_then(|t_ntp| t_ntp.checked_duration_since(reloj_imm))
+                                    .map(|d| d.as_millis() as u64);
+                                let ntp_ok = execution_engine::aplanado_inmune::es_ntp_actualizado_en_periodo(
+                                    ahora_ciclo_ms,
+                                    gestor_rearme.ultimo_disparo_ms(),
+                                    ntp_en_reloj_ms,
+                                );
+                                let sin_otra_causa =
+                                    !execution_engine::aplanado_inmune::hay_otra_causa_activa(
+                                        &arena_imm,
+                                        &ex_rearme,
+                                    );
+                                if let Some(ciclos_ok) = gestor_rearme.evaluar_ciclo(
+                                    habilitado,
+                                    ciclo_sano,
+                                    reconciliacion_lista,
+                                    ntp_ok,
+                                    sin_otra_causa,
+                                ) {
+                                    let rearmado = puente_imm.con_equity_del_freno(|_| {
+                                        if !APAGANDO.load(Ordering::SeqCst)
+                                            && !operator_lock_exists()
+                                            && oms_imm
+                                                .ultimo_resumen()
+                                            .is_some_and(|r| r.es_listo_sin_pendientes(t_disp))
+                                        {
+                                            let ex_actual = exec_imm.load_full();
+                                            Some(execution_engine::aplanado_inmune::rearmar_solo_latencia(
+                                                &arena_imm,
+                                                &ex_actual,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if rearmado == Some(true) {
+                                        latched = false;
+                                        autoria_del_latch = None;
+                                        reintento_aplanado.olvidar();
+                                        latency_strikes = 0;
+                                        red_negativa_seguida = 0;
+                                        primer_strike_ms = 0;
+                                        disparo_latencia_mono = None;
+                                        quantum_arena::feed_health::clear();
+                                        gestor_rearme.confirmar_rearme();
+                                        telemetry_server::telemetry_log!(
+                                            "🛡️ [SISTEMA INMUNE] REARME VERIFICADO tras LATENCIA: {} ({} ciclos sanos)",
+                                            motivo_latencia_activo,
+                                            ciclos_ok
+                                        );
+                                        motivo_latencia_activo.clear();
+                                    } else if rearmado == Some(false) {
+                                        gestor_rearme.escalar_a_causa_fija();
+                                        disparo_latencia_mono = None;
+                                    } else {
+                                        // Perder la foto reinicia la racha, no convierte el motivo en fijo.
+                                        let _ = gestor_rearme.evaluar_ciclo(
+                                            habilitado, ciclo_sano, false, ntp_ok, sin_otra_causa,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
-
-                    // (1) El operador manda: el archivo existe ⇒ parar TODO.
-                    let operator_lock = operator_lock_exists();
 
                     // (2) Drawdown sobre pico observado (muestreo 5s).
                     // X-013: mínimo entre plano arena y plano exchange — el
@@ -4066,7 +4298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let red = arena_imm.last_ws_red_reloj_ms.load(Ordering::Relaxed);
                     let espera_local = arena_imm.last_ws_espera_local_ms.load(Ordering::Relaxed);
                     let deriva = arena_imm.deriva_reloj_pared_ms.load(Ordering::Relaxed);
-                    let eventos_publicos = arena_imm.ws_eventos_publicos.load(Ordering::Relaxed);
+                    let eventos_publicos = arena_imm.ws_eventos_publicos.load(Ordering::Acquire);
                     let muestra_publica = latencia_publica_inmune.as_ref().and_then(|muestra| {
                         *muestra.lock().unwrap_or_else(|e| e.into_inner())
                     });
@@ -4082,6 +4314,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let feed_avanza = eventos_publicos != eventos_publicos_previos;
                     eventos_publicos_previos = eventos_publicos;
                     let ahora_imm = reloj_imm.elapsed().as_millis() as u64;
+                    // KILL1-r2 (M1): referencia monotona local de la ultima
+                    // recepcion publica. Sirve de respaldo cuando la proyeccion
+                    // NTP no existe (feed ciego sin ancla NTP). Con NTP presente
+                    // la edad se sigue midiendo como en r1 (bit a bit).
+                    let reconexion_ms =
+                        arena_imm.last_ws_reconexion_srv_ms.load(Ordering::Relaxed);
+                    if feed_avanza {
+                        ultima_recepcion_feed_ms = Some(ahora_imm);
+                    }
+                    if reconexion_ms != reconexion_feed_previo_ms {
+                        reconexion_feed_previo_ms = reconexion_ms;
+                        ultima_recepcion_feed_ms = Some(ahora_imm);
+                    }
+                    let edad_actual_ms = if !feed_avanza {
+                        let ultimo_evento_ms =
+                            arena_imm.last_ws_event_time_ms.load(Ordering::Relaxed);
+                        let referencia_ms = if ultimo_evento_ms > 0 {
+                            ultimo_evento_ms
+                        } else {
+                            reconexion_ms
+                        };
+                        let corr_ntp = arena_imm.server_time_correction_ms.load(Ordering::Relaxed);
+                        let ahora_srv = SINCRONIZADOR_NTP.proyeccion_ahora_ms(corr_ntp);
+                        edad_feed_silencioso(
+                            ahora_srv,
+                            referencia_ms,
+                            ahora_imm,
+                            ultima_recepcion_feed_ms,
+                        )
+                    } else {
+                        None
+                    };
                     let ciclo = if latencia_publica_inmune.is_some() {
                         data_ingest::edad_feed::ciclo_strikes_acotado(
                             edad_acotada,
@@ -4090,12 +4354,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             !feed_avanza,
                         )
                     } else {
-                        data_ingest::edad_feed::ciclo_strikes(
+                        data_ingest::edad_feed::ciclo_strikes_con_edad_actual(
                             red,
                             espera_local,
                             lat_thresh,
                             stalled,
                             !feed_avanza,
+                            edad_actual_ms,
                         )
                     };
                     let (red, espera_local, lat) = edad_acotada.map_or(
@@ -4243,6 +4508,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // no la exporta al sucesor; el reintento solo corre en el ambito del disparo.
                         let patrimonial = !operator_lock && !lat_breach;
                         let Some((executor, autoria)) = puente_imm.con_equity_del_freno(|_| {
+                            execution_engine::aplanado_inmune::marcar_causa_del_disparo(
+                                &arena_imm, operator_lock, insolvent, dd_breach, lat_breach,
+                            );
                             execution_engine::aplanado_inmune::comprometer_disparo(
                                 &arena_imm,
                                 || exec_imm.load_full(),
@@ -4327,6 +4595,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await;
                         latched = true;
+                        let ahora_disp_mono = std::time::Instant::now();
+                        let ahora_disp_ms = reloj_imm.elapsed().as_millis() as u64;
+                        let solo_latencia_efectivo = lat_breach
+                            && !operator_lock
+                            && !insolvent
+                            && !dd_breach
+                            && !pico_imm.pico_ilegible
+                            && !execution_engine::aplanado_inmune::hay_otra_causa_activa(
+                                &arena_imm,
+                                &executor,
+                            );
+                        if let Some((conteo, limite)) =
+                            gestor_rearme.registrar_disparo(solo_latencia_efectivo, ahora_disp_ms)
+                        {
+                            execution_engine::aplanado_inmune::marcar_lock_fijo(
+                                &arena_imm,
+                                &executor,
+                            );
+                            telemetry_server::telemetry_log!(
+                                "🚨 [SISTEMA INMUNE] Limite de disparos por LATENCIA alcanzado ({}/{} en {} min): rearme automatico bloqueado hasta reiniciar.",
+                                conteo,
+                                limite,
+                                execution_engine::aplanado_inmune::VENTANA_LIMITE_LATENCIA_MS
+                                    / 60_000,
+                            );
+                        }
+                        if solo_latencia_efectivo && !gestor_rearme.bloqueado_por_limite() {
+                            disparo_latencia_mono = Some(ahora_disp_mono);
+                            motivo_latencia_activo = reason;
+                        } else {
+                            disparo_latencia_mono = None;
+                            motivo_latencia_activo.clear();
+                        }
                     }
                 }
             });
@@ -4512,17 +4813,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let recovered_tau = ctx.as_ref().map(|c| c.tau_ms).unwrap_or(0);
 
                     rt_handle.spawn(async move {
-                        let _ = ensure_position_protected(
+                        restaurar_proteccion(
                             &exec_oco.load(),
                             &arena_restore,
-                            &pos_sym,
-                            pos_is_long,
-                            pos_qty,
-                            pos_entry,
-                            recovered_tau,
-                            "RESTORE",
-                        )
-                        .await;
+                            PosicionAProteger {
+                                symbol: &pos_sym,
+                                is_long: pos_is_long,
+                                qty: pos_qty,
+                                entry_price: pos_entry,
+                                entry_tau_ms: recovered_tau,
+                            },
+                        ).await;
                     });
                 } else {
                     // LG-28: una posición del exchange sin ranura (símbolo fuera
@@ -5397,11 +5698,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // ACOTADA en vez de riesgo desnudo ilimitado. Umbral 3
                 // absorbe los estados transitorios (bracket en vuelo tras
                 // una entrada, 1 auditoría).
-                let mut naked_streak: std::collections::HashMap<String, u32> =
+                // I-14 (N42): por posición, (símbolo, lado). Con la racha por
+                // símbolo, en hedge el lado cubierto la borraba en cada
+                // auditoría y el lado desnudo no llegaba nunca a 3.
+                let mut naked_streak: std::collections::HashMap<(String, bool), u32> =
                     std::collections::HashMap::new();
-                // B3.5b — snapshot de rechazos por símbolo entre auditorías.
-                let mut naked_rejections: std::collections::HashMap<String, u64> =
-                    std::collections::HashMap::new();
+                // B3.5b — base de rechazos por posición entre auditorías.
+                // I-14 (N42): ya no se borra al quedar la posición cubierta o
+                // cerrada; se fija al acumulado de ese momento.
+                let mut naked_rejections = execution_engine::vigilante::BaseDeRechazos::new();
+                // I-14 (N34, N44): espera entre relecturas tras una auditoría
+                // con lecturas fallidas.
+                let mut reintento_lectura = execution_engine::vigilante::ReintentoLectura::new();
                 const NAKED_ESCALATION_LIMIT: u32 = 3;
                 loop {
                     fast.tick().await;
@@ -5416,7 +5724,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let events_at_start = quantum_arena::protection_health::terminal_events_seen();
                     // Cadencia: reactiva si hay señal terminal; nominal cada
                     // 12 ticks de 5s (=60s, alineado con la reconciliación).
-                    if !dirty && ticks % 12 != 0 {
+                    // I-14: tras una auditoría incompleta decide
+                    // `ReintentoLectura`. Tras un fallo de lectura o sin la
+                    // cuota de lectura relee 1, 2, 4, 8 y luego 12 disparos de
+                    // este intervalo después del disparo en que empezó la
+                    // auditoría: como mucho 5, 10, 20, 40 y 60 s tras acabar
+                    // ella (`Skip` pierde los disparos que caen durante una
+                    // auditoría larga). Tras un 429/418, su freno o la cuota
+                    // crítica agotada, en una lectura o una colocación, en el
+                    // disparo siguiente. Aparte de la auditoría nominal, sólo
+                    // un evento terminal ajeno adelanta la relectura.
+                    let nominal = ticks.is_multiple_of(execution_engine::vigilante::CICLOS_NOMINALES);
+                    if !nominal && !reintento_lectura.toca(ticks, events_at_start, dirty) {
                         continue;
                     }
                     // CL-44b (ADR-0015): no audita durante un aplanado total.
@@ -5433,27 +5752,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // re-bracket ni cierre de escalada. Todo lo que hace aquí
                     // reduce riesgo: piernas protectoras (CL-20), purga de
                     // huérfanas y cierre reduce-only (CL-3).
-                    let Ok(positions) = executor.fetch_position_risk().await else {
-                        continue;
+                    let mut lecturas = execution_engine::vigilante::Lecturas::new();
+                    // I-14: las marcas de la bandera que hace esta auditoría
+                    // (purgas pendientes nuevas) no adelantan su relectura.
+                    let mut marcas_propias = 0u64;
+                    // I-14 (N34): el listado de piernas va antes que las
+                    // posiciones, y las huérfanas se juzgan con posiciones
+                    // leídas después. Con la foto anterior, el bracket que una
+                    // entrada colocaba entre las dos lecturas salía huérfano y
+                    // se cancelaba.
+                    let listado = executor.fetch_all_open_algo_orders().await;
+                    let positions = match executor.fetch_position_risk().await {
+                        Ok(positions) => positions,
+                        Err(e) => {
+                            if let Err(el) = &listado {
+                                lecturas.error("openAlgoOrders", el);
+                            }
+                            lecturas.error("positionRisk", &e);
+                            cerrar_lecturas_del_vigilante(
+                                &mut reintento_lectura,
+                                ticks,
+                                events_at_start + marcas_propias,
+                                &lecturas,
+                            );
+                            continue;
+                        }
                     };
-                    // B3.5b (auditoría) — símbolos con posición ABIERTA en esta
-                    // auditoría: al salir del loop, el streak y el snapshot de
-                    // rechazos de símbolos YA CERRADOS se purgan. Sin esto, un
-                    // streak=2 sobrevivía al cierre de la posición (TP/manual)
-                    // y una RE-ENTRADA horas después heredaba el conteo: 1
-                    // rechazo nuevo → streak 3 → CIERRE DE EMERGENCIA de una
-                    // posición sana cuyo bracket apenas estaba en vuelo.
-                    let mut open_syms: std::collections::HashSet<String> =
+                    // B3.5b (auditoría) — posiciones (símbolo, lado) ABIERTAS
+                    // en esta auditoría: al salir del loop se purga el streak
+                    // de las YA CERRADAS y su base de rechazos se fija al
+                    // acumulado de ahora (I-14, N42). Sin esto, un streak=2
+                    // sobrevivía al cierre de la posición (TP/manual) y una
+                    // RE-ENTRADA horas después heredaba el conteo: 1 rechazo
+                    // nuevo → streak 3 → CIERRE DE EMERGENCIA de una posición
+                    // sana cuyo bracket apenas estaba en vuelo.
+                    let mut abiertas: std::collections::HashSet<(String, bool)> =
                         std::collections::HashSet::new();
-                    reintentar_purgas_pendientes(&executor, &positions).await;
-                    purge_orphan_legs(&executor, &positions).await;
+                    marcas_propias += purgar_con_foto_vigilante(&executor, listado, &positions, &mut lecturas).await;
                     let mut naked_total = 0usize;
+                    let mut sin_leer = 0usize;
                     for p in positions
                         .iter()
                         .filter(|p| p.is_open() && p.position_amt.abs() > 0.0)
                     {
-                        open_syms.insert(p.symbol.clone());
                         let is_long = p.position_amt > 0.0;
+                        let clave = (p.symbol.clone(), is_long);
+                        abiertas.insert(clave.clone());
+                        // I-14 (N42): la primera mirada a la posición siembra
+                        // su base con el acumulado de ahora, antes de colocar
+                        // nada: los rechazos anotados antes (los de un RESTORE
+                        // que ya terminó) no son de esta racha. Los de un
+                        // RESTORE que termina después cuentan como nuevos
+                        // (N44c).
+                        naked_rejections.sembrar(
+                            &p.symbol,
+                            is_long,
+                            quantum_arena::protection_health::rejections_of(&p.symbol, is_long),
+                        );
                         let qty = p.position_amt.abs();
                         // τ de entrada: la que recuerda el arena local si el
                         // símbolo está mapeado; si no, ancla rápida.
@@ -5472,24 +5827,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     })
                             })
                             .unwrap_or(0);
-                        let prot = ensure_position_protected(
+                        let prot = match ensure_position_protected(
                             &executor,
                             &arena_wd,
-                            &p.symbol,
-                            is_long,
-                            qty,
-                            p.entry_price,
-                            tau,
+                            PosicionAProteger {
+                                symbol: &p.symbol,
+                                is_long,
+                                qty,
+                                entry_price: p.entry_price,
+                                entry_tau_ms: tau,
+                            },
                             "WATCHDOG",
                         )
-                        .await;
-                        if prot.evidence_unknown {
-                            quantum_arena::protection_health::mark_dirty();
-                            telemetry_server::telemetry_log!(
-                                "⚠️ [WATCHDOG] {} cobertura desconocida: no se contabiliza gap ni se escala; reconciliación pendiente",
-                                p.symbol
-                            );
-                            continue;
+                        .await
+                        {
+                            Ok(prot) => prot,
+                            Err(e) => {
+                                // I-14 (N44): sin las piernas no se coloca nada
+                                // ni cambia la racha de la posición, y su base
+                                // de rechazos sólo se siembra si era nueva; se
+                                // relee.
+                                sin_leer += 1;
+                                lecturas.error(&p.symbol, &e);
+                                continue;
+                            }
+                        };
+                        if let Some(e) = &prot.sin_filtro {
+                            // I-14 (N44): sin el filtro no se colocó nada; los
+                            // huecos leídos cuentan para la escalada como antes,
+                            // pero la auditoría no está completa.
+                            lecturas.error(&p.symbol, e);
+                        }
+                        if prot.colocacion_frenada.is_some() {
+                            // I-14 (N44): la pierna no salió; se reintenta en el
+                            // ciclo siguiente, no en la auditoría nominal.
+                            lecturas.colocacion_frenada();
                         }
                         let (g_tp, g_sl) = (prot.tp_gap, prot.sl_gap);
                         quantum_engine::host_oms::release_confirmed_side(
@@ -5522,10 +5894,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // ahora se envían y su rechazo, si llega, es la
                             // evidencia.
                             let rejections_now =
-                                quantum_arena::protection_health::rejections_of(&p.symbol);
+                                quantum_arena::protection_health::rejections_of(&p.symbol, is_long);
                             let rejections_prev =
-                                naked_rejections.get(&p.symbol).copied().unwrap_or(0);
-                            naked_rejections.insert(p.symbol.clone(), rejections_now);
+                                naked_rejections.tomar(&p.symbol, is_long, rejections_now);
                             if rejections_now <= rejections_prev {
                                 telemetry_server::telemetry_log!(
                                     "🐕 [WATCHDOG] {} con gap pero sin rechazos nuevos — no escala (¿red?)",
@@ -5534,7 +5905,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                             let streak = naked_streak
-                                .entry(p.symbol.clone())
+                                .entry(clave.clone())
                                 .and_modify(|c| *c += 1)
                                 .or_insert(1);
                             if *streak >= NAKED_ESCALATION_LIMIT {
@@ -5619,8 +5990,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             close_sym, e
                                                         );
                                                         anotar_purga_pendiente(&close_sym, close_long);
+                                                        marcas_propias += 1;
                                                     }
-                                                    naked_streak.remove(&close_sym);
+                                                    naked_streak.remove(&clave);
                                                     // B3.19 — la emergencia también
                                                     // alimenta la contabilidad y el
                                                     // posterior de Kelly (antes sólo
@@ -5661,39 +6033,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // con la posición abierta. I-9 (N15b):
                                             // queda pendiente para el vigilante y el
                                             // símbolo no admite entradas hasta purgarla.
-                                            naked_streak.remove(&close_sym);
+                                            naked_streak.remove(&clave);
                                             anotar_purga_pendiente(&close_sym, close_long);
+                                            marcas_propias += 1;
                                         }
                                     }
                                 }
                             }
                         } else {
-                            naked_streak.remove(&p.symbol);
-                            naked_rejections.remove(&p.symbol);
+                            naked_streak.remove(&clave);
+                            // I-14 (N42): cubierta, la base pasa al acumulado de
+                            // ahora; antes se borraba y el hueco siguiente
+                            // contaba los rechazos viejos como nuevos.
+                            naked_rejections.fijar(
+                                &p.symbol,
+                                is_long,
+                                quantum_arena::protection_health::rejections_of(&p.symbol, is_long),
+                            );
                         }
                     }
-                    // B3.5b (auditoría) — purga de estado de símbolos SIN
-                    // posición: streak/snapshot heredados por una re-entrada
-                    // futura eran la receta del falso positivo de escalado.
-                    naked_streak.retain(|k, _| open_syms.contains(k));
-                    naked_rejections.retain(|k, _| open_syms.contains(k));
+                    // B3.5b (auditoría) — posiciones cerradas: el streak
+                    // heredado por una re-entrada futura era la receta del
+                    // falso positivo de escalado y se purga; su base de
+                    // rechazos se fija al acumulado de ahora (I-14, N42), así
+                    // que la re-entrada sólo cuenta rechazos nuevos.
+                    naked_streak.retain(|k, _| abiertas.contains(k));
+                    naked_rejections.fijar_los_cerrados(
+                        &abiertas,
+                        quantum_arena::protection_health::rejections_of,
+                    );
+                    let completa = cerrar_lecturas_del_vigilante(
+                        &mut reintento_lectura,
+                        ticks,
+                        events_at_start + marcas_propias,
+                        &lecturas,
+                    );
                     if dirty {
-                        if naked_total == 0 {
+                        if sin_leer > 0 {
                             telemetry_server::telemetry_log!(
-                                "🐕 [PROTECTION-WATCHDOG] Auditoría reactiva: todas las posiciones cubiertas"
+                                "⚠️ [PROTECTION-WATCHDOG] {} posición(es) sin leer su protección: nada se coloca sobre ellas; se releen",
+                                sin_leer
                             );
-                        } else {
+                        }
+                        if naked_total > 0 {
                             telemetry_server::telemetry_log!(
                                 "⚠️ [PROTECTION-WATCHDOG] {} posición(es) con gap de protección residual",
                                 naked_total
+                            );
+                        } else if sin_leer == 0 {
+                            telemetry_server::telemetry_log!(
+                                "🐕 [PROTECTION-WATCHDOG] Auditoría reactiva: todas las posiciones cubiertas"
                             );
                         }
                         // B3.5b (auditoría) — sólo limpiar la bandera si NO
                         // llegó un evento terminal NUEVO durante esta
                         // auditoría (generación estable); si llegó, dejarla
                         // sucia para re-auditar en 5s, no en 60s.
-                        if quantum_arena::protection_health::terminal_events_seen()
-                            == events_at_start
+                        // I-14 (N34, N44): ni con una lectura fallida.
+                        if completa
+                            && quantum_arena::protection_health::terminal_events_seen()
+                                == events_at_start
                         {
                             quantum_arena::protection_health::clear_dirty();
                         }
@@ -6117,6 +6516,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let centinela_perdido = estado_cola.tomar_reconexion_perdida();
             if es_centinela || centinela_perdido {
                 telemetry_server::telemetry_log!("🧹 [AUTO-HEALING] Reconnect signal received. Resetting feed sequence state (preserving warm multi-scale K-line/ATR estimators)...");
+                // KILL1-a: al reconectar el WS se invalida la muestra previa de latencia/edad
+                // para que un valor congelado anterior al corte no dispare strikes falsos.
+                engine_real.arena.last_ws_event_time_ms.store(0, Ordering::Release);
+                engine_real
+                    .arena
+                    .last_ws_red_reloj_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_espera_local_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_latency_ms
+                    .store(0, Ordering::Relaxed);
+                let corr_reconn = engine_real
+                    .arena
+                    .server_time_correction_ms
+                    .load(Ordering::Relaxed);
+                let ahora_reconn = Instant::now();
+                let trans_reconn = i64::try_from(
+                    ahora_reconn
+                        .saturating_duration_since(instant_baseline)
+                        .as_millis(),
+                )
+                .unwrap_or(i64::MAX);
+                let now_reconn_ms = epoch_baseline_ms
+                    .saturating_add(corr_reconn)
+                    .saturating_add(trans_reconn);
+                engine_real
+                    .arena
+                    .last_ws_reconexion_srv_ms
+                    .store(now_reconn_ms, Ordering::Relaxed);
                 engine_real.reset_engines();
                 // CERT-M1-H02: resetear el guard de secuencia del libro —
                 // sin esto, cada símbolo descartaba hasta 50 mensajes depth
@@ -6386,8 +6818,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .store(edad.espera_local_ms.max(0) as u64, Ordering::Relaxed);
                 let secuencia = engine_real
                     .arena
+                    .last_ws_event_time_ms
+                    .store(event_time, Ordering::Relaxed);
+                engine_real
+                    .arena
+                    .last_ws_reconexion_srv_ms
+                    .store(0, Ordering::Relaxed);
+                engine_real
+                    .arena
                     .ws_eventos_publicos
-                    .fetch_add(1, Ordering::Relaxed)
+                    .fetch_add(1, Ordering::Release)
                     .wrapping_add(1);
                 Some(MuestraPublicaLatencia { secuencia, acotada: edad_acotada })
             } else {
@@ -8254,9 +8694,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         break;
                                                     }
                                                 };
-                                                if !still_open {
+                                                if omitir_bracket_si_plana(still_open) {
+                                                    // I-14 (N34): la fila plana puede ser un
+                                                    // cierre (el SL local, el aplanado inmune,
+                                                    // un TP de un intento anterior) o una
+                                                    // posición que positionRisk aún no muestra.
+                                                    // La bandera sucia hace que el vigilante
+                                                    // audite en su disparo siguiente, no en la
+                                                    // nominal. Si positionRisk sigue sin
+                                                    // mostrarla entonces, esa auditoría tampoco
+                                                    // la ve y la protección espera a la nominal
+                                                    // (N34c, abierto).
                                                     telemetry_engine::telemetry!(
-                                                        "✅ [OCO-SKIP] {} posición ya cerrada antes de bracket retry {}/3 — TP llenó durante entry task",
+                                                        "✅ [OCO-SKIP] {} sin posición abierta en positionRisk antes de bracket retry {}/3 (cerrada o aún sin mostrar) — la audita el vigilante",
                                                         parsed_sym_str, retry
                                                     );
                                                     oco_success = true;
@@ -8271,11 +8721,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     ) {
                                                         Some(real) if real > 0.0 => real.min(qty_intent),
                                                         _ => {
+                                                            // I-14 (N34): la misma fila plana que
+                                                            // arriba, ahora en la segunda lectura:
+                                                            // un cierre o una posición que
+                                                            // positionRisk aún no muestra. Sin la
+                                                            // bandera, el vigilante no la audita
+                                                            // hasta la nominal.
                                                             telemetry_engine::telemetry!(
-                                                                "✅ [OCO-SKIP] {} posición ya cerrada antes de bracket retry {}/3 — TP llenó durante entry task",
+                                                                "✅ [OCO-SKIP] {} sin posición abierta en positionRisk antes de bracket retry {}/3 (cerrada o aún sin mostrar) — la audita el vigilante",
                                                                 parsed_sym_str, retry
                                                             );
-                                                            oco_success = true;
+                                                            oco_success = omitir_bracket_si_plana(false);
                                                             break;
                                                         }
                                                     }
@@ -8453,6 +8909,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     arena_clone.kill_switch_active.store(true, Ordering::SeqCst);
                                                     // V4L (L-F6): causa global (posicion desnuda): cruza relevos (N58).
                                                     arena_clone.latch_global.store(true, Ordering::SeqCst);
+                                                    arena_clone.latch_global_fijo.store(true, Ordering::SeqCst);
                                                     // CL-44 (ADR-0015): el latch no abandona
                                                     // la posición. El vigilante la audita en
                                                     // 5 s: re-bracket o, con rechazos
@@ -8692,59 +9149,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // (El bucle normal nunca termina: sólo se llega aquí por shutdown.)
         {
             let executor = exec.load_full();
-            engine_real
-                .arena
-                .kill_switch_active
-                .store(true, Ordering::SeqCst);
-            executor.trigger_kill_switch();
             // I-10: un reintento del aplanado inmune en curso termina antes
             // del aplanado final, y no empieza otro después.
             APAGANDO.store(true, Ordering::SeqCst);
-            rt_handle_for_thread.block_on(esperar_aplanado_inmune_en_curso());
-            // CL-44b (ADR-0015): el vigilante no audita durante el aplanado
-            // final. La guarda no se suelta: el proceso sale con ella puesta.
+            execution_engine::aplanado_inmune::marcar_lock_fijo(&engine_real.arena, &executor);
+            let inmune_quieto = rt_handle_for_thread.block_on(esperar_aplanado_inmune_en_curso());
             let _aplanado = quantum_arena::protection_health::begin_flatten();
-            rt_handle_for_thread.block_on(esperar_auditoria_en_curso());
-            match rt_handle_for_thread.block_on(executor.flatten_all_positions()) {
-                // I-10: el primer número son cancelaciones de órdenes, no
-                // posiciones (el aviso decía «cerradas» y «ya planas»).
-                Ok((cancelaciones, cerradas)) => {
-                    telemetry_server::telemetry_log!(
-                        "🛑 [SHUTDOWN] Flatten-all completado: {} posiciones cerradas, {} cancelaciones de órdenes.",
-                        cerradas,
-                        cancelaciones
-                    );
-                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    telemetry_server::telemetry_log!(
-                        "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
-                        ts, cerradas, cancelaciones
-                    );
-                }
-                Err(e) => telemetry_server::telemetry_log!(
-                    "🛑 [SHUTDOWN] Flatten-all con error: {:?} — el arranque próximo reconciliará.",
-                    e
-                ),
-            }
-            // CL-44b: tras salir no queda auditoría que purgue; una pierna sin
-            // posición debajo dispararía sobre la siguiente posición del lado.
-            if let Ok(positions) = rt_handle_for_thread.block_on(executor.fetch_position_risk()) {
-                rt_handle_for_thread.block_on(purge_orphan_legs(&executor, &positions));
+            let vigilante_quieto = rt_handle_for_thread.block_on(esperar_auditoria_en_curso());
+            let mut recibo = quantum_engine::host_oms::ReciboApagado::default();
+            let conteos = rt_handle_for_thread.block_on(recibo.aplanar(
+                inmune_quieto,
+                vigilante_quieto,
+                || oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),
+            ));
+            // Tras salir no queda un vigilante. Si el aplanado falló, todavía
+            // se pueden purgar las huérfanas acreditadas sin desnudar una posición.
+            if conteos.is_none() {
+                let respaldo = rt_handle_for_thread.block_on(async {
+                    let piernas = executor.fetch_all_open_algo_orders().await?;
+                    let posiciones = executor.fetch_position_risk().await?;
+                    purge_orphan_legs(&executor, &piernas, &posiciones).await;
+                    Ok::<(), String>(())
+                });
+                let _ = recibo.registrar("lecturas para purga de respaldo", respaldo);
             }
             persist_kelly_envelope(&risk_envelope);
             // PARCHE r1: drenado completo de los escritores de fondo (diario
             // de posiciones, traumas y fills) antes de salir; cada drenado es
             // acotado (5 s + 5 s) y no puede colgar el cierre.
-            let _ = drenar_diario_de_posicion();
-            let _ = metacortex_engine::immune_system::drenar_traumas();
-            let _ = execution_engine::trade_accounting::drenar_diario_de_fills();
-            // CL-120 (T2-4): la última foto del estado aprendido, y se espera
-            // a que el escritor la deje en disco antes de salir.
-            if guardar_estado {
-                enviar_estado_aprendido(&tx_estado, &ruta_estado, engine_real.estado_aprendido());
-            }
+            recibo.confirmar("drenar diario de posicion", drenar_diario_de_posicion());
+            recibo.confirmar("drenar traumas", metacortex_engine::immune_system::drenar_traumas());
+            recibo.confirmar("drenar diario de fills", execution_engine::trade_accounting::drenar_diario_de_fills());
             drop(tx_estado);
             if let Ok(escritor) = escritor_estado {
-                let _ = escritor.join();
+                recibo.confirmar("juntar escritor de estado", escritor.join().is_ok());
+            }
+            if guardar_estado {
+                let _ = recibo.registrar(
+                    "guardar estado aprendido",
+                    god_engine_core::estado_aprendido::guardar(
+                        &ruta_estado, &engine_real.estado_aprendido(),
+                    ),
+                );
             }
             // CABLEADOV7 §3: volcado del embudo con el lazo detenido, después del
             // aplanado final y de persistir el estado (fuera del apagado caliente).
@@ -8764,14 +9210,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // CABLEADOV7 §4: registry de los contadores de la sección C.
             telemetry_server::telemetry_log!("{}", CONTADORES_DEMO.render_registry());
-            telemetry_server::telemetry_log!(
-                "🛑 [SHUTDOWN] Estado persistido. Cierre limpio completo."
-            );
+
             // DINERO-EXACTO r1b (D1): drena lo encolado del registro exacto de fills.
-            let _ = execution_engine::fuente_fills::drenar(
+            recibo.confirmar("drenar fuente de fills", execution_engine::fuente_fills::drenar(
                 execution_engine::fuente_fills::TOPE_DRENE,
-            );
+            ));
+            if recibo.completo() {
+                if let Some(guarda) = guarda_diaria.as_deref() {
+                    let plazo = std::time::Duration::from_millis(
+                        quantum_engine::host_oms::PLAZO_CIERRE_DIARIO_MS,
+                    );
+                    let _ = recibo.registrar("sellar guarda diaria", guarda.cerrar_limpio(plazo));
+                }
+            }
+            if recibo.completo() {
+                if let Some((canceladas, cerradas)) = conteos {
+                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    telemetry_server::telemetry_log!(
+                        "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
+                        ts, cerradas, canceladas
+                    );
+                    if guardar_estado {
+                        telemetry_server::telemetry_log!("[SHUTDOWN] Estado persistido. Cierre limpio completo.");
+                    } else {
+                        telemetry_server::telemetry_log!("[SHUTDOWN] Cierre limpio completo con la escritura de estado bloqueada.");
+                    }
+                }
+            } else {
+                telemetry_server::telemetry_log!("[SHUTDOWN] Cierre sin confirmar: {:?}", recibo.errores());
+            }
             telemetry_server::macros::vaciar_telemetria(); // LG-11
+            if !recibo.completo() {
+                std::process::exit(recibo.codigo());
+            }
             std::process::exit(0);
         }
         }
@@ -9239,6 +9710,93 @@ fn operator_lock_exists() -> bool {
         std::path::Path::new(""),
         exe.as_deref().and_then(std::path::Path::parent),
     )
+}
+
+/// Edad del ultimo dato cuando no llegan eventos. Un sello futuro no acredita una edad.
+fn edad_feed_silencioso(
+    ahora_srv: Option<i64>,
+    referencia_srv: i64,
+    ahora_mono: u64,
+    ultima_recepcion_mono: Option<u64>,
+) -> Option<u64> {
+    ahora_srv
+        .filter(|_| referencia_srv > 0)
+        .and_then(|ahora| u64::try_from(ahora.saturating_sub(referencia_srv)).ok())
+        .or_else(|| ultima_recepcion_mono.and_then(|recibido| ahora_mono.checked_sub(recibido)))
+}
+
+/// KILL1-b: evalua si el ciclo actual del feed publico es sano para contar hacia el rearme
+/// (nuevas muestras publicas, sin stall ni atraso, con `red+reloj` y edad bajo umbral).
+fn ciclo_latencia_sano_para_rearme(
+    arena: &quantum_arena::GlobalArena,
+    lat_thresh: u64,
+    eventos_publicos_previos: &mut u64,
+    proyectar_ahora_srv: impl FnOnce() -> Option<i64>,
+) -> bool {
+    let eventos_publicos = arena.ws_eventos_publicos.load(Ordering::Acquire);
+    let feed_avanza = eventos_publicos != *eventos_publicos_previos;
+    *eventos_publicos_previos = eventos_publicos;
+    let ultimo_evento_ms = arena.last_ws_event_time_ms.load(Ordering::Acquire);
+    if !feed_avanza || ultimo_evento_ms <= 0 {
+        return false;
+    }
+    let red = arena.last_ws_red_reloj_ms.load(Ordering::Relaxed);
+    let espera_local = arena.last_ws_espera_local_ms.load(Ordering::Relaxed);
+    let ciclo = data_ingest::edad_feed::ciclo_strikes_con_edad_actual(
+        red,
+        espera_local,
+        lat_thresh,
+        quantum_arena::feed_health::is_stalled(),
+        false,
+        None,
+    );
+    let Some(ahora_srv) = proyectar_ahora_srv() else {
+        return false;
+    };
+    ciclo == data_ingest::edad_feed::CicloStrikes::Reinicia
+        && u64::try_from(ahora_srv.saturating_sub(ultimo_evento_ms))
+            .is_ok_and(|edad_viva_ms| edad_viva_ms <= lat_thresh)
+        && arena.last_ws_event_time_ms.load(Ordering::Acquire) > 0
+}
+
+/// KILL1-b: comprueba durante el latch por latencia si aparecio candado del operador,
+/// insolvencia, drawdown o pico ilegible. Devuelve `true` si aparecio otra causa.
+fn otra_causa_sobrevenida_en_latch(
+    puente: &execution_engine::puente_cuenta::PuenteCuenta,
+    arena: &quantum_arena::GlobalArena,
+    buzon: &std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>,
+    flujos: &std::sync::Mutex<risk_engine::drawdown::FlujosExternos>,
+    pico: &mut quantum_engine::host_oms::PicoDelInmune,
+    ejecutor: &Arc<execution_engine::executor::OrderExecutor>,
+) -> bool {
+    let paso = quantum_engine::host_oms::paso_del_freno_del_inmune(
+        puente,
+        arena,
+        buzon,
+        flujos,
+        pico,
+        aplicar_arranque_pico,
+    );
+    let freno = risk_engine::drawdown::freno_duro(arena, paso.pico, paso.cap);
+    let insolvent = paso.cap <= 0.0;
+    let dd_breach = freno.echado();
+    if insolvent || dd_breach {
+        let ambito = paso.ambito;
+        let _ = puente.con_equity_del_freno(|_| {
+            execution_engine::aplanado_inmune::marcar_causa_del_disparo(
+                arena, false, insolvent, dd_breach, false,
+            );
+            execution_engine::aplanado_inmune::comprometer_disparo(
+                arena,
+                || Arc::clone(ejecutor),
+                Some(ambito),
+            )
+        });
+        return true;
+    }
+    pico.pico_ilegible
+        || operator_lock_exists()
+        || execution_engine::aplanado_inmune::hay_otra_causa_activa(arena, ejecutor)
 }
 
 /// X-016: tau legible para telemetría (ms → s/min/h/d legible).
@@ -10394,3 +10952,221 @@ mod tests {
 #[cfg(test)]
 #[path = "god_engine/reloj_latencia_fixture.rs"]
 mod reloj_latencia_fixture;
+
+#[cfg(test)]
+mod pruebas_vigilante_kill2 {
+    use super::*;
+    use execution_engine::executor::OrderExecutor;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Los fixtures observan el método y la ruta HTTP, sin conservar query strings.
+    async fn respuestas(
+        guion: &'static [(&'static str, &'static str)],
+    ) -> (OrderExecutor, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let servidor = tokio::spawn(async move {
+            for &(ruta, cuerpo) in guion {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut peticion = String::new();
+                socket.read_line(&mut peticion).await.unwrap();
+                let (metodo, destino) = ruta.split_once(' ').unwrap();
+                let (ruta, parametro) = destino.split_once('?').unwrap_or((destino, ""));
+                let mut partes = peticion.split_whitespace();
+                assert_eq!(partes.next(), Some(metodo));
+                let destino = partes.next().unwrap();
+                let (ruta_real, query) = destino.split_once('?').unwrap_or((destino, ""));
+                assert_eq!(ruta_real, ruta);
+                if !parametro.is_empty() {
+                    assert!(query.split('&').any(|valor| valor == parametro));
+                }
+                loop {
+                    let mut linea = String::new();
+                    if socket.read_line(&mut linea).await.unwrap() == 0 || linea == "\r\n" {
+                        break;
+                    }
+                }
+                let respuesta = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+                    cuerpo.len()
+                );
+                socket.get_mut().write_all(respuesta.as_bytes()).await.unwrap();
+            }
+        });
+        let executor = OrderExecutor::new(String::new(), "solo-loopback".into(), true)
+            .con_base_de_prueba(&base);
+        (executor, servidor)
+    }
+
+    #[tokio::test]
+    async fn restore_con_listado_ilegible_devuelve_error_sin_colocar_ni_pedir_filtro() {
+        let (executor, servidor) = respuestas(&[("GET /fapi/v1/openAlgoOrders", "{}")]).await;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let resultado = ensure_position_protected(
+            &executor,
+            &arena,
+            PosicionAProteger {
+                symbol: "BTCUSDT",
+                is_long: true,
+                qty: 1.0,
+                entry_price: 100.0,
+                entry_tau_ms: 0,
+            },
+            "RESTORE",
+        ).await;
+        assert!(matches!(resultado, Err(e) if e.starts_with("OPEN_ALGO_PARSE:")));
+        servidor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_reactiva_la_auditoria_cuando_no_leyo_las_piernas() {
+        let (executor, servidor) = respuestas(&[("GET /fapi/v1/openAlgoOrders", "{}")]).await;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let antes = quantum_arena::protection_health::terminal_events_seen();
+        restaurar_proteccion(
+            &executor, &arena,
+            PosicionAProteger {
+                symbol: "BTCUSDT", is_long: true, qty: 1.0, entry_price: 100.0, entry_tau_ms: 0,
+            },
+        ).await;
+        assert!(quantum_arena::protection_health::terminal_events_seen() > antes);
+        servidor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn coloca_una_pierna_por_tipo_incluso_bajo_el_nocional_minimo() {
+        let (executor, servidor) = respuestas(&[
+            ("GET /fapi/v1/openAlgoOrders", "[]"),
+            ("GET /fapi/v1/exchangeInfo",
+             r#"{"symbols":[{"symbol":"I14TESTUSDT","filters":[{"filterType":"LOT_SIZE","stepSize":"0.1"},{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"MIN_NOTIONAL","notional":"1000"}]}]}"#),
+            ("POST /fapi/v1/algoOrder?type=TAKE_PROFIT_MARKET", r#"{"algoId":1,"algoStatus":"NEW"}"#),
+            ("POST /fapi/v1/algoOrder?type=STOP_MARKET", r#"{"algoId":2,"algoStatus":"NEW"}"#),
+        ]).await;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let auditoria = ensure_position_protected(
+            &executor, &arena,
+            PosicionAProteger {
+                symbol: "I14TESTUSDT", is_long: true, qty: 1.0, entry_price: 100.0, entry_tau_ms: 0,
+            },
+            "WATCHDOG",
+        ).await.unwrap();
+        assert_eq!((auditoria.tp_gap, auditoria.sl_gap), (0.0, 0.0));
+        servidor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn la_purga_pendiente_cancela_una_sola_vez_la_huerfana_de_la_foto() {
+        use execution_engine::purga_pendiente::PURGAS_PENDIENTES;
+        use execution_engine::vigilante::Lecturas;
+
+        const PIERNA: &str = r#"[{"symbol":"I14PURGAUSDT","algoId":7,"orderType":"STOP_MARKET","algoStatus":"NEW","positionSide":"BOTH","quantity":"1"}]"#;
+        let (executor, servidor) = respuestas(&[
+            ("GET /fapi/v1/openAlgoOrders?symbol=I14PURGAUSDT", PIERNA),
+            ("DELETE /fapi/v1/algoOrder?algoId=7", "{}"),
+        ]).await;
+        executor.is_hedge_mode.store(false, Ordering::Release);
+        assert!(PURGAS_PENDIENTES.anotar("I14PURGAUSDT", true));
+        let mut lecturas = Lecturas::new();
+        let marcas = purgar_con_foto_vigilante(
+            &executor, serde_json::from_str(PIERNA).map_err(|e| e.to_string()), &[], &mut lecturas,
+        ).await;
+        let bloqueada = PURGAS_PENDIENTES.bloquea_entrada("I14PURGAUSDT");
+        PURGAS_PENDIENTES.resolver("I14PURGAUSDT", true);
+        assert!(!bloqueada);
+        assert!(lecturas.completas());
+        assert_eq!(marcas, 0);
+        servidor.await.unwrap();
+    }
+
+    #[test]
+    fn un_aplanado_activo_impide_el_inicio_de_una_auditoria() {
+        use quantum_arena::protection_health::{begin_flatten, try_begin_audit};
+        let guarda = begin_flatten();
+        assert!(try_begin_audit().is_none());
+        drop(guarda);
+        assert!(try_begin_audit().is_some());
+    }
+
+    #[test]
+    fn omitir_el_bracket_de_una_posicion_plana_despierta_al_vigilante() {
+        use quantum_arena::protection_health::terminal_events_seen;
+
+        let antes = terminal_events_seen();
+        assert!(!omitir_bracket_si_plana(true));
+        assert!(omitir_bracket_si_plana(false));
+        assert!(terminal_events_seen() > antes);
+    }
+
+    #[tokio::test]
+    async fn apagado_quieto_acredita_cuenta_plana_con_recibo_exitoso() {
+        let (executor, servidor) = respuestas(&[
+            ("GET /fapi/v1/positionSide/dual", r#"{"dualSidePosition":false}"#),
+            ("GET /fapi/v2/positionRisk", "[]"),
+            ("GET /fapi/v1/openOrders", "[]"),
+            ("GET /fapi/v1/openAlgoOrders", "[]"),
+            ("GET /fapi/v2/positionRisk", "[]"),
+            ("GET /fapi/v1/openAlgoOrders", "[]"),
+            ("GET /fapi/v1/openOrders", "[]"),
+            ("GET /fapi/v2/positionRisk", "[]"),
+        ]).await;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let session = quantum_engine::host_oms::OmsSession::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(executor)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let mut recibo = quantum_engine::host_oms::ReciboApagado::default();
+        assert_eq!(
+            recibo.aplanar(true, true, || session.aplanar_y_confirmar_apagado(&arena)).await,
+            Some((0, 0)),
+        );
+        assert!(recibo.errores().is_empty());
+        assert_eq!(recibo.codigo(), 0);
+        servidor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apagado_sin_quietud_aplana_y_verifica_el_listado_antes_de_la_posicion() {
+        // Barrido de cuenta plana y verificación final leen la exposición
+        // otra vez. La última foto aún muestra una posición.
+        let (executor, servidor) = respuestas(&[
+            ("GET /fapi/v1/positionSide/dual", r#"{"dualSidePosition":false}"#),
+            ("GET /fapi/v2/positionRisk", "[]"),
+            ("GET /fapi/v1/openOrders", "[]"),
+            ("GET /fapi/v1/openAlgoOrders", "[]"),
+            ("GET /fapi/v2/positionRisk", "[]"),
+            ("GET /fapi/v1/openAlgoOrders", "[]"),
+            ("GET /fapi/v1/openOrders", "[]"),
+            ("GET /fapi/v2/positionRisk", r#"[{"symbol":"BTCUSDT","positionAmt":"1.0","entryPrice":"100.0","positionSide":"BOTH"}]"#),
+        ]).await;
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let session = quantum_engine::host_oms::OmsSession::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(executor)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let mut recibo = quantum_engine::host_oms::ReciboApagado::default();
+        let mut primera_pasada = true;
+        let cuenta = recibo.aplanar(false, false, || {
+            let llamar_al_oms = std::mem::take(&mut primera_pasada);
+            let session = &session;
+            let arena = &arena;
+            async move {
+                if llamar_al_oms {
+                    assert_eq!(
+                        session.aplanar_y_confirmar_apagado(arena).await,
+                        Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into())
+                    );
+                    Err("exposicion residual observada".into())
+                } else {
+                    Ok((0, 0))
+                }
+            }
+        }).await;
+        assert!(cuenta.is_some());
+        assert!(!primera_pasada);
+        assert_eq!(recibo.errores(), ["aplanado inmune sin quietud", "vigilante sin quietud"]);
+        assert_eq!(recibo.codigo(), 1);
+        servidor.await.unwrap();
+    }
+}

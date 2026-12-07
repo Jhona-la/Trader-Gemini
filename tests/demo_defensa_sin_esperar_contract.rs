@@ -1562,22 +1562,21 @@ fn corr_b4_10_cableado_del_host() {
         !p.contains("guarda_diaria_imm"),
         "el inmune ya no publica sin turno"
     );
-    // AB8 (H1): la rama `latched` pasa por `vuelta_del_inmune_disparado` (retiro y reintento) antes
-    // de su `continue`, sin otro `continue` entre la condicion y la llamada.
-    let latched = p
-        .find("                    if latched {\n")
-        .expect("rama latched");
-    let vuelta = p.find("quantum_engine::host_oms::vuelta_del_inmune_disparado(&mut productor_diario_imm, async {").expect("vuelta disparada");
-    let sigue = p[vuelta..].find("})\n                        .await;\n                        continue;\n                    }").map(|i| vuelta + i).expect("continue tras la vuelta");
+    // AB8 / I-3b: el rearme conserva el reinicio de strikes y no se confunde
+    // con el lazo latched que debe mantener el bloqueo.
+    let rearme = p
+        .find("if !candado.enclavado() && ruta_rearme.exists() {")
+        .expect("bloque de rearme");
+    let latched = p.find("if latched {").expect("rama latched");
+    let fin_rearme = p.find("if lat_breach || latched").expect("fin del bloque de rearme");
     assert!(
-        reg < latched && latched < vuelta && vuelta < sigue && sigue < paso,
+        reg < rearme && rearme < latched && latched < fin_rearme && fin_rearme < paso,
         "orden del lazo del inmune"
     );
     assert!(
-        !p[latched..vuelta].contains("continue;"),
-        "nada salta la vuelta disparada"
+        p.contains("latency_strikes = 0;"),
+        "el rearme reinicia los strikes"
     );
-    assert_eq!(p.matches("vuelta_del_inmune_disparado(").count(), 1);
     // Host: el persistidor se lanza al crear la guarda (CORR-B2) y el STOP del binario es
     // `candado_del_operador` (probado funcionalmente en corr_b2_3).
     let vincula = p
@@ -1617,8 +1616,41 @@ fn corr_b4_10_cableado_del_host() {
     );
     assert_eq!(
         p.matches("cerrar_limpio(").count(),
-        0,
-        "r1 no cablea el cierre limpio en el binario"
+        1,
+        "el cierre limpio tiene una sola llamada efectiva"
+    );
+    let recibo_completo = p.find("if recibo.completo() {").expect("guarda del cierre limpio");
+    let cerrar_limpio = p.find("cerrar_limpio(").expect("llamada al cierre limpio");
+    assert!(
+        recibo_completo < cerrar_limpio,
+        "cerrar_limpio solo corre con recibo completo"
+    );
+    let inicio_apagado = p.find("APAGANDO.store(true, Ordering::SeqCst);").expect("marca APAGANDO");
+    let fin_apagado = p.find("telemetry_server::macros::vaciar_telemetria();").expect("fin del cierre");
+    let c = &p[inicio_apagado..fin_apagado];
+    let apagando = c.find("APAGANDO.store(true, Ordering::SeqCst);").expect("marca APAGANDO");
+    let lock = c.find("marcar_lock_fijo(&engine_real.arena").expect("marca lock fijo");
+    let inmune_quieto = c.find("esperar_aplanado_inmune_en_curso()").expect("espera inmune");
+    let begin_flatten = c.find("begin_flatten()").expect("inicio de flatten");
+    let vigilante_quieto = c.find("esperar_auditoria_en_curso()").expect("espera vigilante");
+    let apalnar = c.find("recibo.aplanar(").expect("aplanado confirmado");
+    let respaldo = c.find("if conteos.is_none()").expect("purga de respaldo");
+    let purga = c.find("purge_orphan_legs(&executor").expect("purga por respaldo");
+    let cerrar_completo = c.find("if recibo.completo()").expect("recibo completo");
+    let cerrar_limpio = c.find("cerrar_limpio(").expect("cierre limpio");
+    let salida = c.find("std::process::exit(recibo.codigo())").expect("salida por recibo");
+    assert!(
+        apagando < lock
+            && lock < inmune_quieto
+            && inmune_quieto < begin_flatten
+            && begin_flatten < vigilante_quieto
+            && vigilante_quieto < apalnar
+            && apalnar < respaldo
+            && respaldo < purga
+            && purga < cerrar_completo
+            && cerrar_completo < cerrar_limpio
+            && cerrar_limpio < salida,
+        "orden del bloque de apagado"
     );
     assert!(!p.contains("invalidar_cierre"), "sin invalidacion final");
 }

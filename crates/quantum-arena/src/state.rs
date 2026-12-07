@@ -820,6 +820,22 @@ pub struct GlobalArena {
     /// CAPITAL-UNICO V4L (L-F6): una causa GLOBAL (candado del operador, latencia, X-009) armo el
     /// kill-switch: cruza cualquier relevo (N58).
     pub latch_global: AtomicBool,
+    /// KILL1-b: el latch del inmune se armo por causa LATENCIA (susceptible de
+    /// rearme verificado en demo/testnet).
+    pub latch_latencia: AtomicBool,
+    /// KILL1-b: una causa global irreversible hasta reiniciar (STOP_TRADING.LOCK,
+    /// escalada X-009 o disparo global directo) armo el kill-switch.
+    pub latch_global_fijo: AtomicBool,
+    /// KILL1-b: el nucleo armo el kill-switch por capital agotado (`current_cap <= 0.0`).
+    pub latch_capital_cero: AtomicBool,
+    /// KILL1-r2: el daemon de evolucion armo el kill-switch por degradacion
+    /// de evidencia (perdidas constantes o EWMA negativo). Causa global
+    /// irreversible hasta reiniciar: `hay_otra_causa_activa` la lee y el
+    /// rearme por latencia la respeta.
+    pub latch_degradacion: AtomicBool,
+    /// KILL1-b: marca efimera consumida por `comprometer_disparo` bajo el mutex
+    /// del puente para distinguir disparo exclusivo por latencia sin alterar firmas.
+    pub disparo_pendiente_solo_latencia: AtomicBool,
     /// CAPITAL-UNICO V3 (P1.2/P1.3) — el puente de la cuenta no tiene saldo
     /// vigente de su era o su equity está incompleta: no entran posiciones
     /// nuevas (el riesgo y el OMS lo vetan). Los cierres no lo consultan. Nace
@@ -847,6 +863,12 @@ pub struct GlobalArena {
     /// I-3a (Línea I): eventos públicos procesados por el bucle. El inmune
     /// comprueba que avance entre ciclos antes de fiarse de la edad medida.
     pub ws_eventos_publicos: AtomicU64,
+    /// KILL1-a: sello de emisión `E` (ms servidor) del último evento público
+    /// medido (0 = sin muestra o invalidado al reconectar el WS).
+    pub last_ws_event_time_ms: std::sync::atomic::AtomicI64,
+    /// KILL1-a: instante proyectado del servidor tras una reconexión del WS
+    /// mientras aún no llega el primer evento público (0 = no pendiente).
+    pub last_ws_reconexion_srv_ms: std::sync::atomic::AtomicI64,
     pub server_time_offset_ms: std::sync::atomic::AtomicI64,
     /// I-5 (Línea I, GLM-173): corrección del reloj del servidor contra la
     /// PROYECCIÓN MONÓTONA anclada por el sincronizador NTP (0 = sin
@@ -958,6 +980,11 @@ impl GlobalArena {
             plano_freno_escritor: std::sync::Mutex::new(()),
             latch_patrimonial: AtomicU64::new(0),
             latch_global: AtomicBool::new(false),
+            latch_latencia: AtomicBool::new(false),
+            latch_global_fijo: AtomicBool::new(false),
+            latch_capital_cero: AtomicBool::new(false),
+            latch_degradacion: AtomicBool::new(false),
+            disparo_pendiente_solo_latencia: AtomicBool::new(false),
             capital_incompleto: AtomicBool::new(false),
             vetos_capital_riesgo: AtomicU64::new(0),
             vetos_capital_oms: AtomicU64::new(0),
@@ -968,6 +995,8 @@ impl GlobalArena {
             last_ws_espera_local_ms: AtomicU64::new(0),
             deriva_reloj_pared_ms: std::sync::atomic::AtomicI64::new(0),
             ws_eventos_publicos: AtomicU64::new(0),
+            last_ws_event_time_ms: std::sync::atomic::AtomicI64::new(0),
+            last_ws_reconexion_srv_ms: std::sync::atomic::AtomicI64::new(0),
             server_time_offset_ms: std::sync::atomic::AtomicI64::new(0),
             server_time_correction_ms: std::sync::atomic::AtomicI64::new(0),
             market_regime: std::sync::atomic::AtomicU8::new(0),

@@ -145,7 +145,7 @@ fn anclas_del_adaptador() {
         "_publication.cierre_externo(arena);",
         "for &coin_id in &arena_report.monedas_planas {",
         "cierre_externo |= _publication.moneda_plana(arena, coin_id);",
-        "let outcome = self.apply_snapshot(&token, positions, orders, fees, arena, now_ms());",
+        "let outcome = self.aplicar_y_resumir(&token, positions, orders, fees, arena, now_ms());",
         "if outcome.cierre_externo {",
         "if let Some(f) = self.al_cierre_externo.get() {",
     ]);

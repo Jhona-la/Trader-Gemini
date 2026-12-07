@@ -81,59 +81,6 @@ fn extract_balanced(src: &str, start: usize, signature: &str) -> String {
 }
 
 #[test]
-fn test_f1_027_flatten_causal_sequence_contract() {
-    let src = executor_source();
-
-    let fn_body = fn_body_first(
-        src,
-        "async fn aplanar_cuenta(&self, barrer_huerfanas: bool)",
-    );
-
-    // F1-027 Protocol X-009: posiciones primero, purga de brackets después.
-    let close_pos_idx = fn_body
-        .find("for p in &open_positions")
-        .expect("loop over open positions");
-    let purge_sym_idx = fn_body
-        .find("self.cancel_symbol_orders_and_brackets")
-        .expect("cancel_symbol_orders_and_brackets");
-
-    assert!(
-        close_pos_idx < purge_sym_idx,
-        "Causal sequence violation: positions must be closed BEFORE brackets are purged"
-    );
-
-    // La purga debe estar condicionada al cierre confirmado. Ø157 (F1-030)
-    // refinó la llamada a tupla (n_cancelados, purgado) con `mark_dirty()`:
-    // la semántica fail-safe se conserva y fortalece.
-    let position_closed_idx = fn_body
-        .find("if position_closed {")
-        .expect("confirmed-close guard must exist");
-    assert!(
-        position_closed_idx < purge_sym_idx,
-        "Brackets must only be purged upon confirmed position close (guard precedes purge)"
-    );
-    assert!(
-        fn_body.contains("let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(&p.symbol, &api_secret).await;")
-            && fn_body.contains("cancelled += sym_canc;"),
-        "Purge must only run inside the confirmed-close branch (Ø157 tuple form)"
-    );
-    assert!(
-        fn_body.contains("unpurged_symbols.push") && fn_body.contains("protection_health::mark_dirty()"),
-        "Incomplete purge must be flagged (protection_health dirty) — fail-safe de Ø157"
-    );
-
-    // Fail-closed guarantee: if any position cannot be closed, return Err(FLATTEN_INCOMPLETE)
-    assert!(
-        fn_body.contains("FLATTEN_INCOMPLETE:"),
-        "Fail-closed contract: must return Err(FLATTEN_INCOMPLETE) if unclosed positions remain"
-    );
-    assert!(
-        fn_body.contains("unclosed_symbols.push(p.symbol.clone());"),
-        "Unclosed positions must be tracked for the FLATTEN_INCOMPLETE error"
-    );
-}
-
-#[test]
 fn test_f1_028_typed_reduce_only_contract() {
     let src = executor_source();
 

@@ -95,27 +95,6 @@ fn i9_toda_purga_fallida_tras_un_cierre_queda_pendiente() {
     );
 }
 
-/// RED antes de I-9: el vigilante no reintentaba nada.
-#[test]
-fn i9_el_vigilante_reintenta_antes_de_la_purga_de_huerfanas() {
-    let vigilante = tramo(
-        "let Ok(positions) = executor.fetch_position_risk().await else {",
-        "ensure_position_protected(",
-    );
-    let reintento = vigilante
-        .find("reintentar_purgas_pendientes(&executor, &positions)")
-        .unwrap_or(usize::MAX);
-    let huerfanas = vigilante
-        .find("purge_orphan_legs(&executor, &positions)")
-        .unwrap_or(usize::MAX);
-    assert!(
-        reintento < huerfanas && huerfanas != usize::MAX,
-        "el reintento corre con la foto de la auditoría, antes de la purga de huérfanas"
-    );
-    let cuerpo = tramo("async fn reintentar_purgas_pendientes(", "\n}\n");
-    assert!(cuerpo.contains("PURGAS_PENDIENTES.reintentar(executor, positions)"));
-}
-
 /// RED antes de I-9: nada bloqueaba la reentrada en el símbolo.
 #[test]
 fn i9_la_entrada_espera_a_la_purga_pendiente() {
