@@ -1804,8 +1804,27 @@ impl OrderExecutor {
         start_ms: u64,
         max_pages: u32,
     ) -> Result<crate::income_evidence::IngresosAgotados, String> {
-        // CAPITAL-UNICO V4M (D2): las filas sin identidad nativa viajan aparte (no se pierden).
-        let ventana = self.fetch_income_window(income_types, start_ms, self.get_synced_timestamp(), max_pages).await?;
+        self.fetch_income_paged_hasta(
+            income_types,
+            start_ms,
+            self.get_synced_timestamp(),
+            max_pages,
+        )
+        .await
+    }
+
+    /// Paginacion agotada con los dos limites explicitos del ledger.
+    pub async fn fetch_income_paged_hasta(
+        &self,
+        income_types: &[&str],
+        start_ms: u64,
+        end_ms: u64,
+        max_pages: u32,
+    ) -> Result<crate::income_evidence::IngresosAgotados, String> {
+        // CAPITAL-UNICO V4M (D2): las filas sin identidad nativa viajan aparte.
+        let ventana = self
+            .fetch_income_window(income_types, start_ms, end_ms, max_pages)
+            .await?;
         let sin_identidad = ventana.sin_identidad();
         ventana
             .into_exhausted_entries()

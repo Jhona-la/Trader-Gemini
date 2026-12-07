@@ -177,6 +177,13 @@ impl DecisionDiaria {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct FlujoNativo {
+    activo: String,
+    importe: f64,
+    marca_ms: u64,
+}
+
 /// El estado de un dia de una cuenta: ancla, presupuesto congelado, flujos y latch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EstadoDiario {
@@ -188,6 +195,7 @@ pub struct EstadoDiario {
     pub b_d: f64,
     /// Flujos externos del dia valorados en USDT por identidad del venue (`tranId`).
     pub flujos: BTreeMap<u64, f64>,
+    flujos_nativos: BTreeMap<u64, FlujoNativo>,
     pub bloqueado: bool,
     /// Un flujo que no se pudo clasificar deja el dia en N/D (aperturas retenidas).
     pub nd: Option<CausaNd>,
@@ -195,7 +203,14 @@ pub struct EstadoDiario {
 
 impl EstadoDiario {
     /// Abre el dia con su ancla y congela el presupuesto. `B_D = 0` bloquea desde ya.
-    pub fn abrir(cuenta: u64, dia: u64, e0: f64, p0: f64, q_d: f64, global_max_drawdown: f64) -> Result<(Self, PresupuestoDiario), CausaNd> {
+    pub fn abrir(
+        cuenta: u64,
+        dia: u64,
+        e0: f64,
+        p0: f64,
+        q_d: f64,
+        global_max_drawdown: f64,
+    ) -> Result<(Self, PresupuestoDiario), CausaNd> {
         let p = presupuesto_diario(e0, p0, q_d, global_max_drawdown)?;
         Ok((
             Self {
@@ -206,6 +221,7 @@ impl EstadoDiario {
                 d_d: p.d_d,
                 b_d: p.b_d,
                 flujos: BTreeMap::new(),
+                flujos_nativos: BTreeMap::new(),
                 bloqueado: p.b_d <= 0.0,
                 nd: None,
             },
@@ -280,6 +296,39 @@ impl EstadoDiario {
     }
 
     /// Decide con la equity de ahora. El latch, una vez puesto, no se levanta en el dia.
+    fn registrar_flujo_v5(
+        &mut self,
+        marca_ms: u64,
+        flujo: FlujoExterno<'_>,
+        fx: Option<&FxPorActivo>,
+    ) -> Result<(), CausaNd> {
+        if let Some(previo) = self.flujos_nativos.get(&flujo.id) {
+            if previo.activo.eq_ignore_ascii_case(flujo.activo)
+                && previo.importe.to_bits() == flujo.importe.to_bits()
+                && previo.marca_ms == marca_ms
+            {
+                return Ok(());
+            }
+            self.nd.get_or_insert(CausaNd::FlujoContradictorio);
+            return Err(CausaNd::FlujoContradictorio);
+        }
+        if flujo.id != 0
+            && (flujo.activo.is_empty() || !flujo.activo.bytes().all(|c| c.is_ascii_alphanumeric()))
+        {
+            self.nd.get_or_insert(CausaNd::FlujoInvalido);
+            return Err(CausaNd::FlujoInvalido);
+        }
+        let id = flujo.id;
+        let nativo = FlujoNativo {
+            activo: flujo.activo.to_ascii_uppercase(),
+            importe: flujo.importe,
+            marca_ms,
+        };
+        self.registrar_flujo_valorado(flujo, fx)?;
+        self.flujos_nativos.insert(id, nativo);
+        Ok(())
+    }
+
     pub fn evaluar(&mut self, equity: f64) -> DecisionDiaria {
         if self.bloqueado {
             return DecisionDiaria::DayLossLocked;
@@ -313,6 +362,15 @@ impl EstadoDiario {
         s.push_str(&format!("bloqueado={}\n", u8::from(self.bloqueado)));
         s.push_str(&format!("nd={}\n", self.nd.map_or("-", CausaNd::nombre)));
         for (id, v) in &self.flujos {
+            if unidad == UnidadPico::CarteraV5 {
+                if let Some(nativo) = self.flujos_nativos.get(id) {
+                    s.push_str(&format!(
+                        "flujo={id}:{:016x}:{}:{:016x}:{}\n",
+                        v.to_bits(), nativo.activo, nativo.importe.to_bits(), nativo.marca_ms
+                    ));
+                    continue;
+                }
+            }
             s.push_str(&format!("flujo={id}:{:016x}\n", v.to_bits()));
         }
         s
@@ -332,6 +390,7 @@ impl EstadoDiario {
         let (mut cuenta, mut dia, mut e0, mut p0, mut d_d, mut b_d, mut bloqueado, mut nd) =
             (None, None, None, None, None, None, None, None);
         let mut flujos = BTreeMap::new();
+        let mut flujos_nativos = BTreeMap::new();
         for l in lineas {
             let (k, v) = l.split_once('=').ok_or(ilegible)?;
             match k {
@@ -366,9 +425,31 @@ impl EstadoDiario {
                     })
                 }
                 "flujo" => {
-                    let (id, f) = v.split_once(':').ok_or(ilegible)?;
+                    let (id, dato) = v.split_once(':').ok_or(ilegible)?;
                     let id = id.parse::<u64>().map_err(|_| ilegible)?;
-                    if flujos.insert(id, bits(f)?).is_some() {
+                    let valor = if let Some((valor, nativo)) = dato.split_once(':') {
+                        if unidad != UnidadPico::CarteraV5 || id == 0 {
+                            return Err(ilegible);
+                        }
+                        let (activo, nativo) = nativo.split_once(':').ok_or(ilegible)?;
+                        let (importe, marca_ms) = nativo.split_once(':').ok_or(ilegible)?;
+                        let importe = bits(importe)?;
+                        let marca_ms = marca_ms.parse::<u64>().map_err(|_| ilegible)?;
+                        if activo.is_empty() || !activo.bytes().all(|c| c.is_ascii_alphanumeric())
+                            || !importe.is_finite() || importe == 0.0
+                        {
+                            return Err(ilegible);
+                        }
+                        flujos_nativos.insert(id, FlujoNativo {
+                            activo: activo.to_ascii_uppercase(),
+                            importe,
+                            marca_ms,
+                        });
+                        valor
+                    } else {
+                        dato
+                    };
+                    if flujos.insert(id, bits(valor)?).is_some() {
                         return Err(ilegible);
                     }
                 }
@@ -383,11 +464,19 @@ impl EstadoDiario {
             d_d: d_d.ok_or(ilegible)?,
             b_d: b_d.ok_or(ilegible)?,
             flujos,
+            flujos_nativos,
             bloqueado: bloqueado.ok_or(ilegible)?,
             nd: nd.ok_or(ilegible)?,
         };
         let finitos = [estado.e0, estado.p0, estado.d_d, estado.b_d].iter().all(|v| v.is_finite());
-        if !finitos || estado.e0 <= 0.0 || estado.b_d < 0.0 || estado.flujos.values().any(|v| !v.is_finite()) {
+        if !finitos
+            || estado.e0 <= 0.0
+            || estado.b_d < 0.0
+            || estado.flujos.values().any(|v| !v.is_finite())
+            || estado.flujos_nativos.values().any(|f| {
+                dia_utc(f.marca_ms) != estado.dia || f.marca_ms <= estado.dia * MS_POR_DIA_UTC
+            })
+        {
             return Err(ilegible);
         }
         Ok(estado)
@@ -463,6 +552,13 @@ pub enum Transicion {
     RelojRegresivo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuenteEquityDiaria {
+    Completa,
+    Defensiva,
+    RespaldoRest,
+}
+
 /// La guarda de una cuenta: el dia vigente, la ultima observacion del lazo y la ultima evidencia
 /// del roster publicada por el nucleo.
 #[derive(Debug, Clone)]
@@ -519,7 +615,35 @@ impl GuardaDiaria {
 
     /// Una observacion del inmune: equity y pico del mismo paso y unidad de la guarda. Abre el dia
     /// si esta observacion y la anterior bracketean el corte; despues evalua el latch.
-    pub fn observar(&mut self, ahora_ms: u64, equity: f64, pico: f64, global_max_drawdown: f64) -> Transicion {
+    pub fn observar(
+        &mut self,
+        ahora_ms: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> Transicion {
+        self.observar_con_fuente(
+            ahora_ms,
+            equity,
+            pico,
+            global_max_drawdown,
+            FuenteEquityDiaria::Completa,
+        )
+    }
+
+    pub fn observar_con_fuente(
+        &mut self,
+        ahora_ms: u64,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
+    ) -> Transicion {
+        let equity_ancla = if fuente == FuenteEquityDiaria::Completa {
+            equity
+        } else {
+            f64::NAN
+        };
         if let Some((t_previo, _)) = self.ultima {
             if ahora_ms < t_previo {
                 return Transicion::RelojRegresivo;
@@ -536,10 +660,10 @@ impl GuardaDiaria {
                 (_, true) => Transicion::SinAncla(CausaNd::EstadoIlegible),
                 (None, false) => Transicion::SinAncla(CausaNd::SinAncla),
                 (Some((_, e_previa)), false) => {
-                    if !equity.is_finite() {
+                    if !equity_ancla.is_finite() {
                         Transicion::SinAncla(CausaNd::EquityInvalida)
                     } else {
-                        let e0 = e_previa.max(equity);
+                        let e0 = e_previa.max(equity_ancla);
                         match self
                             .evidencia
                             .as_deref()
@@ -557,7 +681,7 @@ impl GuardaDiaria {
                 }
             };
         }
-        self.ultima = Some((ahora_ms, equity));
+        self.ultima = Some((ahora_ms, equity_ancla));
         if let Some(estado) = self.estado.as_mut() {
             let antes = estado.bloqueado;
             if estado.evaluar(equity) == DecisionDiaria::DayLossLocked && !antes && transicion == Transicion::Nada {
@@ -606,7 +730,11 @@ impl GuardaDiaria {
     ) -> Result<(), CausaNd> {
         match self.estado.as_mut() {
             Some(e) if tiempo_ms > e.dia * MS_POR_DIA_UTC && dia_utc(tiempo_ms) == e.dia => {
-                e.registrar_flujo_valorado(flujo, fx)
+                if self.unidad == UnidadPico::CarteraV5 {
+                    e.registrar_flujo_v5(tiempo_ms, flujo, fx)
+                } else {
+                    e.registrar_flujo_valorado(flujo, fx)
+                }
             }
             _ => Ok(()),
         }

@@ -125,6 +125,17 @@ impl CatalogoColateral {
         bytes: &[u8],
         recibido_mono: Instant,
     ) -> bool {
+        Self::aplicar_frame_ws_y_observar(catalogo, bytes, recibido_mono, || (), |_, ()| {})
+    }
+
+    /// Mantiene la guardia del observador durante la insercion del frame.
+    pub fn aplicar_frame_ws_y_observar<G>(
+        catalogo: &std::sync::Mutex<Self>,
+        bytes: &[u8],
+        recibido_mono: Instant,
+        tomar_guardia: impl FnOnce() -> G,
+        observar: impl FnOnce(&Self, G),
+    ) -> bool {
         let Ok(mensaje) = std::str::from_utf8(bytes) else {
             return false;
         };
@@ -134,10 +145,14 @@ impl CatalogoColateral {
         let Ok(mut catalogo) = catalogo.try_lock() else {
             return false;
         };
+        let guardia = tomar_guardia();
         let mut aplicado = false;
         for mut fila in filas {
             fila.recibido_mono = recibido_mono;
             aplicado |= catalogo.insertar(fila);
+        }
+        if aplicado {
+            observar(&catalogo, guardia);
         }
         aplicado
     }
