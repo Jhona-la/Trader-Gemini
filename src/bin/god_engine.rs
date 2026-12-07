@@ -2150,6 +2150,160 @@ fn registrar_muestra_latencia(histograma: &flight_recorder::LzcntLogHistogram, l
     );
 }
 
+fn abrir_cinta_diagnostico(
+    ruta: &std::path::Path,
+    tope: u64,
+) -> std::io::Result<(tick_tape::logica::Transporte, usize)> {
+    use sha2::{Digest, Sha256};
+    use std::fs::File;
+    use std::io::{self, Read};
+    use tick_tape::logica::{ruta_tgb, Transporte};
+    use tick_tape::tgb::{
+        restituir_tgb, ErrorTgb, FalloTgb, Presupuesto, MAGIA_TGB, MINIMO_CONTENEDOR,
+    };
+
+    let verificar_tope = |bytes| {
+        if bytes > tope {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ErrorTgb {
+                    fallo: FalloTgb::Presupuesto,
+                    detalle: format!("{bytes} B > presupuesto de {tope} B"),
+                },
+            ));
+        }
+        Ok(())
+    };
+
+    let mut archivo = match File::open(ruta) {
+        Ok(bin) => {
+            let bytes = bin.metadata()?.len();
+            verificar_tope(bytes)?;
+            let len = usize::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+            // SAFETY: como en la apertura logica del paquete, el BIN se mapea en solo lectura.
+            // El diagnostico no accede a los bytes mapeados.
+            let mapa = unsafe { memmap2::MmapOptions::new().len(len).map(&bin)? };
+            return Ok((Transporte::Bin, mapa.len()));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => File::open(ruta_tgb(ruta))?,
+        Err(error) => return Err(error),
+    };
+
+    let bytes_contenedor = archivo.metadata()?.len();
+    verificar_tope(bytes_contenedor)?;
+    if bytes_contenedor < MINIMO_CONTENEDOR as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ErrorTgb {
+                fallo: FalloTgb::Cortado,
+                detalle: "contenedor incompleto".into(),
+            },
+        ));
+    }
+
+    // TGB00001: magia seguida del largo original como u64 little endian (tick-tape, tgb.rs).
+    let mut magia = [0; MAGIA_TGB.len()];
+    archivo.read_exact(&mut magia)?;
+    if &magia != MAGIA_TGB {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ErrorTgb {
+                fallo: FalloTgb::Magia,
+                detalle: "no empieza por TGB00001".into(),
+            },
+        ));
+    }
+    let mut largo_original = 0_u64.to_le_bytes();
+    archivo.read_exact(&mut largo_original)?;
+    verificar_tope(u64::from_le_bytes(largo_original))?;
+
+    // El mismo descriptor y un buffer de largo fijo acotan la lectura si cambia el archivo.
+    let len = usize::try_from(bytes_contenedor).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut contenedor = Vec::new();
+    contenedor
+        .try_reserve_exact(len)
+        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+    contenedor.extend_from_slice(&magia);
+    contenedor.extend_from_slice(&largo_original);
+    let prefijo = contenedor.len();
+    contenedor.resize(len, 0);
+    archivo.read_exact(&mut contenedor[prefijo..])?;
+    if archivo.metadata()?.len() != bytes_contenedor {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "el contenedor cambio de tamano",
+        ));
+    }
+
+    let original = restituir_tgb(&contenedor, Presupuesto::hasta(tope))?;
+    Ok((
+        Transporte::Tgb {
+            bytes_contenedor,
+            sha256_contenedor: Sha256::digest(&contenedor).into(),
+            modo: original.modo(),
+        },
+        original.len(),
+    ))
+}
+
+fn diagnosticar_datos_locales(
+    raiz_cache: Option<&std::path::Path>,
+    pares_cache: Option<&str>,
+    cinta: Option<&std::path::Path>,
+    tope_cinta: Option<&str>,
+) -> Vec<String> {
+    let mut lineas = Vec::new();
+    match (
+        raiz_cache,
+        pares_cache.filter(|pares| !pares.trim().is_empty()),
+    ) {
+        (None, _) => lineas.push("WARN [CACHE-COLUMNAS] falta TG_DIAG_CACHE_COLUMNAS_RAIZ".into()),
+        (_, None) => lineas.push("WARN [CACHE-COLUMNAS] falta TG_DIAG_CACHE_COLUMNAS_PARES".into()),
+        (Some(raiz), Some(pares)) => {
+            for par in pares.split(',') {
+                let Some((fuente, simbolo)) = par.split_once(':') else {
+                    lineas.push("WARN [CACHE-COLUMNAS] se esperaba un par fuente:simbolo".into());
+                    continue;
+                };
+                let (fuente, simbolo) = (fuente.trim(), simbolo.trim());
+                if fuente.is_empty() || simbolo.is_empty() || simbolo.contains(':') {
+                    lineas.push("WARN [CACHE-COLUMNAS] se esperaba un par fuente:simbolo".into());
+                    continue;
+                }
+                let estado = match cache_columnas::lector::rango_pub(raiz, fuente, simbolo) {
+                    Ok(Some((min, max))) => format!(
+                        "INFO [CACHE-COLUMNAS] fuente={fuente:?} simbolo={simbolo:?} pub_min_ms={min} pub_max_ms={max}"
+                    ),
+                    Ok(None) => format!(
+                        "WARN [CACHE-COLUMNAS] fuente={fuente:?} simbolo={simbolo:?} sin rango publicado"
+                    ),
+                    Err(_) => format!(
+                        "WARN [CACHE-COLUMNAS] fuente={fuente:?} simbolo={simbolo:?} error al leer el manifiesto"
+                    ),
+                };
+                lineas.push(estado);
+            }
+        }
+    }
+
+    let tope_cinta = tope_cinta.and_then(|tope| tope.trim().parse::<std::num::NonZeroU64>().ok());
+    lineas.push(match (cinta, tope_cinta) {
+        (None, _) => "WARN [TICK-TAPE] falta TG_DIAG_TICK_TAPE".into(),
+        (_, None) => "WARN [TICK-TAPE] TG_DIAG_TICK_TAPE_MAX_BYTES debe ser positivo".into(),
+        (Some(ruta), Some(tope)) => match abrir_cinta_diagnostico(ruta, tope.get()) {
+            Ok((transporte, bytes)) => {
+                format!("INFO [TICK-TAPE] transporte={transporte:?} bytes_original={bytes}")
+            }
+            Err(error) => format!(
+                "WARN [TICK-TAPE] error al abrir la cinta tipo={:?} causa_tgb={:?}",
+                error.kind(),
+                tick_tape::tgb::fallo_de(&error)
+            ),
+        },
+    });
+    lineas
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
@@ -2160,6 +2314,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(codigo) = quantum_engine::arranque_entorno::verificacion_previa(&args_arranque) {
         std::process::exit(codigo);
     }
+    // Guarda los resultados hasta que el log este conectado.
+    let diagnostico_local = {
+        let raiz = std::env::var_os("TG_DIAG_CACHE_COLUMNAS_RAIZ").filter(|ruta| !ruta.is_empty());
+        let pares = std::env::var("TG_DIAG_CACHE_COLUMNAS_PARES").ok();
+        let cinta = std::env::var_os("TG_DIAG_TICK_TAPE").filter(|ruta| !ruta.is_empty());
+        let tope = std::env::var("TG_DIAG_TICK_TAPE_MAX_BYTES").ok();
+        diagnosticar_datos_locales(
+            raiz.as_deref().map(std::path::Path::new),
+            pares.as_deref(),
+            cinta.as_deref().map(std::path::Path::new),
+            tope.as_deref(),
+        )
+    };
     let evaluacion_entorno = quantum_engine::arranque_entorno::evaluar_proceso();
 
     // DEMO-A (contrato de arranque, especificacion Demo §A.2): perfil explicito, USE_TESTNET
@@ -2246,6 +2413,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         telemetry_server::telemetry_log!(
             "⚠️ [TELEMETRY] telemetry_engine ya tenía un destino; no se cambia"
         );
+    }
+
+    for linea in diagnostico_local {
+        telemetry_engine::telemetry!("{linea}");
     }
 
     telemetry_engine::telemetry!("========================================================");
@@ -11850,6 +12021,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "god_engine/diagnostico_datos_tests.rs"]
+mod diagnostico_datos_tests;
 
 #[cfg(test)]
 #[path = "god_engine/reloj_latencia_fixture.rs"]
