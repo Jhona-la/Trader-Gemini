@@ -152,7 +152,7 @@ fn i11_5_el_user_stream_reinicia_con_datos_no_con_el_listen_key() {
         !listen_key.is_empty() && !listen_key.contains("datos_recibidos"),
         "obtener el listenKey (REST) no prueba que el WS funcione"
     );
-    let texto = tramo(&u, "Message::Text(text))=>{", "self.route_event(&text);");
+    let texto = tramo(&u, "Message::Text(text))=>{", "self.route_event_con_captura(&text,captura.as_mut());");
     assert!(
         texto.contains("espera.datos_recibidos();"),
         "un evento reinicia la escalera"

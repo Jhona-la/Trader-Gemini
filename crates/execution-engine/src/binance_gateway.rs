@@ -648,6 +648,12 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         // :35 «GET 30 ✔ / POST 1 ✔»
         fila(Get, "/fapi/v1/positionSide/dual", Unico, verificado(30, 0)),
         fila(Post, "/fapi/v1/positionSide/dual", Unico, verificado(1, 0)),
+        // :36 «1 con símbolo / 10 sin él ✔ (doc oficial USD-M Market Data,
+        // consultada 2026-12-02)». CARTERA-1: índice de colateral
+        // Multi-Assets Mode; la llamada de CARTERA-1 va sin `symbol`
+        // (catálogo completo), así que consume el peso sin símbolo.
+        fila(Get, "/fapi/v1/assetIndex", ConSimbolo, verificado(1, 0)),
+        fila(Get, "/fapi/v1/assetIndex", SinSimbolo, verificado(10, 0)),
     ]
 };
 

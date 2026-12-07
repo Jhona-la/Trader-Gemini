@@ -117,7 +117,7 @@ pub fn significado_plano(campo: &str, valor: &str) -> Option<String> {
 /// el emisor iba antes de `arena_imm.kill_switch_active.store` en el host).
 pub fn ruta_del_disparo(host: &str) -> Result<(), String> {
     en_orden(host, &[
-        "if operator_lock || insolvent || dd_breach || lat_breach {",
+        "if insolvent || dd_breach || lat_breach {",
         "execution_engine::aplanado_inmune::comprometer_disparo(",
         "🚨 [SISTEMA INMUNE] ACTIVADO",
         "quantum_engine::demo_tel::emitir_immune_trigger(&quantum_engine::demo_tel::DisparoInmune {",

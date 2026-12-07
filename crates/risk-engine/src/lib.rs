@@ -535,8 +535,52 @@ pub fn reject_report() -> String {
     )
 }
 
+thread_local! {
+    static RIESGO_FORENSE: std::cell::Cell<Option<RiesgoForense>> = const { std::cell::Cell::new(None) };
+}
+
+/// Configuracion de riesgo fijada antes de empezar un lote forense.
+#[derive(Clone)]
+pub struct RiesgoForense {
+    calibracion: calibracion_rama::CalibracionRamas,
+    usar_p_final_calibrado: bool,
+}
+
+impl RiesgoForense {
+    pub fn cargar() -> Self {
+        Self {
+            calibracion: calibracion_rama::CalibracionRamas::desde_config_dir().congelada(),
+            usar_p_final_calibrado: usar_p_final_calibrado(),
+        }
+    }
+
+    /// Inyecta esta configuracion en el siguiente RiskEngine::new del
+    /// hilo actual. Permite construirlo por medio de GodEngineCore::new.
+    pub fn construir<T>(&self, construir: impl FnOnce() -> T) -> T {
+        struct Restaurar(Option<RiesgoForense>);
+        impl Drop for Restaurar {
+            fn drop(&mut self) {
+                RIESGO_FORENSE.set(self.0.take());
+            }
+        }
+
+        let _restaurar = Restaurar(RIESGO_FORENSE.replace(Some(self.clone())));
+        construir()
+    }
+}
+
+fn usar_p_final_calibrado() -> bool {
+    std::env::var("TG_P_FINAL_CALIBRADO").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "si" | "on"
+        )
+    })
+}
+
 pub struct RiskEngine {
     pub peak_capital: f64,
+    cache_freno_duro: drawdown::CacheFrenoDuro,
     /// CL-107 — freno de la estrategia (proceso e de Ville sobre la R de cada
     /// cierre, H0 = +0,30 R). Echado, no se admiten entradas nuevas.
     pub freno_estrategia: freno_estrategia::FrenoEstrategia,
@@ -608,20 +652,29 @@ pub struct MedidaOrden {
 
 impl RiskEngine {
     pub fn new(initial_capital: f64) -> Self {
+        let (cache_freno_duro, calibracion_ramas, usar_p_final_calibrado) =
+            match RIESGO_FORENSE.take() {
+                Some(forense) => (
+                    drawdown::CacheFrenoDuro::default(),
+                    forense.calibracion,
+                    forense.usar_p_final_calibrado,
+                ),
+                None => (
+                    drawdown::cache_freno_duro_host().clone(),
+                    calibracion_rama::CalibracionRamas::desde_config_dir(),
+                    usar_p_final_calibrado(),
+                ),
+            };
         Self {
             peak_capital: initial_capital,
+            cache_freno_duro,
             freno_estrategia: freno_estrategia::FrenoEstrategia::new(),
             medida_pendiente: None,
             geometria_evaluada: None,
             promesa_evaluada: None,
             ex_ante_sombra: None,
-            calibracion_ramas: calibracion_rama::CalibracionRamas::desde_config_dir(),
-            usar_p_final_calibrado: std::env::var("TG_P_FINAL_CALIBRADO").is_ok_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "si" | "on"
-                )
-            }),
+            calibracion_ramas,
+            usar_p_final_calibrado,
             capital_evaluado: None,
             vista_del_freno: None,
             tope_exposicion: tope_exposicion::TopeExposicion::desde_entorno(),
@@ -1109,7 +1162,14 @@ impl RiskEngine {
         // tolerancia micro (D-641). Hasta CL-130 la caída se medía en USD y
         // se dividía por la EWMA del riesgo de las últimas órdenes, que
         // encoge en una racha perdedora (LH-04): disparaba tras 13 SL.
-        if crate::drawdown::freno_duro(arena, self.peak_capital, capital_freno).echado() {
+        if crate::drawdown::freno_duro_con_cache(
+            &self.cache_freno_duro,
+            arena,
+            self.peak_capital,
+            capital_freno,
+        )
+        .echado()
+        {
             return rej(REJ_DRAWDOWN);
         }
 

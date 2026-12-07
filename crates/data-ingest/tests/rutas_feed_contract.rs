@@ -55,7 +55,8 @@ fn i1b_el_host_abre_un_lector_por_categoria_y_solo_el_publico_reinicia_el_libro(
 fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
     // Con dos lectores, una vela del lector de mercado no puede borrar la
     // marca de stall del público ni refrescar su latencia.
-    let compacto: String = HOST
+    let produccion = HOST.split("#[cfg(test)]").next().unwrap_or("");
+    let compacto: String = produccion
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<String>()
@@ -71,7 +72,17 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
         .0;
     let edad_total = ".last_ws_latency_ms.store(";
     assert!(veto.contains(edad_total));
-    assert_eq!(compacto.matches(edad_total).count(), 1);
+    let reconexion = compacto
+        .split_once("ifes_centinela||centinela_perdido{")
+        .unwrap()
+        .1
+        .split_once("engine_real.reset_engines();")
+        .unwrap()
+        .0;
+    assert!(reconexion.contains(
+        ".last_ws_latency_ms.store(ifventana_rtt_min{u64::MAX}else{0},Ordering::Relaxed);"
+    ));
+    assert_eq!(compacto.matches(edad_total).count(), 2);
 
     let cuerpo = compacto
         .split_once("letmuestra_publica=ifevent_time>0&&es_publico{")
@@ -81,8 +92,10 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
         .unwrap()
         .0;
     for publicacion in [
-        ".last_ws_red_reloj_ms.store(",
-        ".last_ws_espera_local_ms.store(",
+        ".last_ws_red_reloj_ms.store(edad.red_reloj_ms,Ordering::Relaxed);",
+        ".last_ws_espera_local_ms.store(edad.espera_local_ms.max(0)asu64,Ordering::Relaxed);",
+        ".last_ws_event_time_ms.store(event_time,Ordering::Relaxed);",
+        ".last_ws_reconexion_srv_ms.store(0,Ordering::Relaxed);",
         ".ws_eventos_publicos.fetch_add(",
         "Some(MuestraPublicaLatencia{secuencia,acotada:edad_acotada})",
         "MuestraPublicaLatencia::publicar(publica,es_publico,muestra_publica);",
@@ -98,6 +111,13 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
             "publicación duplicada: {publicacion}"
         );
     }
+    let sello = cuerpo
+        .find(".last_ws_event_time_ms.store(event_time,Ordering::Relaxed);")
+        .expect("publica la muestra");
+    let avance = cuerpo
+        .find(".ws_eventos_publicos.fetch_add(1,Ordering::Release).wrapping_add(1);")
+        .expect("publica el avance");
+    assert!(sello < avance);
 }
 
 #[test]

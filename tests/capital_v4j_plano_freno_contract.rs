@@ -59,19 +59,24 @@ fn anclas_del_inmune() {
         "let insolvent = cap <= 0.0;",
     ]);
     // V4N (F2/F5): el orden del paso, en la funcion productiva.
-    orden(OMS, &[
-        "pub fn paso_del_freno_del_inmune(",
-        "puente.con_equity_del_freno(|equity| {",
-        "let plano = risk_engine::drawdown::EscrituraDelPlano::abrir(arena);",
-        "let espacio_nuevo = buzon.lock().unwrap_or_else(|p| p.into_inner()).take();",
-        "let cap_exchange = equity.unwrap_or(f64::NAN);",
-        "arena.capital_exchange.store(",
-        "let cap = risk_engine::drawdown::capital_del_freno(arena);",
-        "let pico = risk_engine::drawdown::registrar_pico(&arena.pico_capital, cap);",
-        "revision = plano.revision_al_cerrar();",
-        "risk_engine::drawdown::guardar_pico(&ruta_del_pico, pico)",
-        "risk_engine::drawdown::guardar_marca_definicion(&estado.ruta_marca)",
-    ]);
+    orden(
+        OMS,
+        &[
+            "pub fn paso_del_freno_del_inmune(",
+            "puente.con_equity_del_freno(|equity| {",
+            "let plano = risk_engine::drawdown::EscrituraDelPlano::abrir(arena);",
+            "let espacio_nuevo = buzon.lock().unwrap_or_else(|p| p.into_inner()).take();",
+            "let cap_exchange = equity.unwrap_or(f64::NAN);",
+            "arena.capital_exchange.store(",
+            "let cap = risk_engine::drawdown::capital_del_freno(arena);",
+            "let pico = risk_engine::drawdown::registrar_pico(&arena.pico_capital, cap);",
+            "revision = plano.revision_al_cerrar();",
+            "estado.persistir_pico(pico)",
+            "fn persistir_pico(",
+            "risk_engine::drawdown::guardar_pico(&self.ruta_pico, pico)",
+            "risk_engine::drawdown::guardar_marca_definicion(&self.ruta_marca)",
+        ],
+    );
     // Relevo: dentro del cierre de `relevar_sesion` (mutex del puente), antes de la era nueva.
     orden(HOST, &[
         "let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {",
@@ -586,6 +591,15 @@ fn ciclo_del_inmune_k(m: &Montaje) -> (f64, f64, drawdown::FrenoDuro, u64, u64) 
 }
 
 fn anclas_v4k() {
+    orden(
+        HOST,
+        &[
+            "while !shutdown_lock.load(Ordering::SeqCst) {",
+            "if hay_candado_operador() {",
+            "execution_engine::aplanado_inmune::marcar_lock_fijo(",
+            "shutdown_lock.store(true, Ordering::SeqCst);",
+        ],
+    );
     orden(HOST, &[
         // V4N (F2/F5): anclas adaptadas. El paso ya no esta en linea: el bin llama a la funcion que
         // estas pruebas ejecutan (`PasoReal::correr`); se ata la llamada y el uso del resultado.
@@ -593,7 +607,7 @@ fn anclas_v4k() {
         "&mut pico_imm,",
         "(paso_del_freno.cap, paso_del_freno.pico, paso_del_freno.revision, paso_del_freno.ambito);",
         "let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);",
-        "let patrimonial = !operator_lock && !lat_breach;",
+        "let patrimonial = !lat_breach;",
         // V4L (L-F6): anclas adaptadas. La comprobacion del ambito, la toma del ejecutor y los
         // efectos locales (kill-switch de arena y ejecutor) pasan a `comprometer_disparo`, en el
         // mismo paso bajo el mutex del puente (antes: comprobacion bajo el mutex y efectos fuera).
