@@ -2139,7 +2139,9 @@ fn abrir_cinta_diagnostico(
     use std::fs::File;
     use std::io::{self, Read};
     use tick_tape::logica::{ruta_tgb, Transporte};
-    use tick_tape::tgb::{restituir_tgb, ErrorTgb, FalloTgb, Presupuesto, MAGIA_TGB, MINIMO_CONTENEDOR};
+    use tick_tape::tgb::{
+        restituir_tgb, ErrorTgb, FalloTgb, Presupuesto, MAGIA_TGB, MINIMO_CONTENEDOR,
+    };
 
     let verificar_tope = |bytes| {
         if bytes > tope {
@@ -2173,7 +2175,10 @@ fn abrir_cinta_diagnostico(
     if bytes_contenedor < MINIMO_CONTENEDOR as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            ErrorTgb { fallo: FalloTgb::Cortado, detalle: "contenedor incompleto".into() },
+            ErrorTgb {
+                fallo: FalloTgb::Cortado,
+                detalle: "contenedor incompleto".into(),
+            },
         ));
     }
 
@@ -2183,7 +2188,10 @@ fn abrir_cinta_diagnostico(
     if &magia != MAGIA_TGB {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            ErrorTgb { fallo: FalloTgb::Magia, detalle: "no empieza por TGB00001".into() },
+            ErrorTgb {
+                fallo: FalloTgb::Magia,
+                detalle: "no empieza por TGB00001".into(),
+            },
         ));
     }
     let mut largo_original = 0_u64.to_le_bytes();
@@ -2193,14 +2201,19 @@ fn abrir_cinta_diagnostico(
     // El mismo descriptor y un buffer de largo fijo acotan la lectura si cambia el archivo.
     let len = usize::try_from(bytes_contenedor).map_err(|_| io::ErrorKind::InvalidData)?;
     let mut contenedor = Vec::new();
-    contenedor.try_reserve_exact(len).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+    contenedor
+        .try_reserve_exact(len)
+        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
     contenedor.extend_from_slice(&magia);
     contenedor.extend_from_slice(&largo_original);
     let prefijo = contenedor.len();
     contenedor.resize(len, 0);
     archivo.read_exact(&mut contenedor[prefijo..])?;
     if archivo.metadata()?.len() != bytes_contenedor {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "el contenedor cambio de tamano"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "el contenedor cambio de tamano",
+        ));
     }
 
     let original = restituir_tgb(&contenedor, Presupuesto::hasta(tope))?;
@@ -2221,7 +2234,10 @@ fn diagnosticar_datos_locales(
     tope_cinta: Option<&str>,
 ) -> Vec<String> {
     let mut lineas = Vec::new();
-    match (raiz_cache, pares_cache.filter(|pares| !pares.trim().is_empty())) {
+    match (
+        raiz_cache,
+        pares_cache.filter(|pares| !pares.trim().is_empty()),
+    ) {
         (None, _) => lineas.push("WARN [CACHE-COLUMNAS] falta TG_DIAG_CACHE_COLUMNAS_RAIZ".into()),
         (_, None) => lineas.push("WARN [CACHE-COLUMNAS] falta TG_DIAG_CACHE_COLUMNAS_PARES".into()),
         (Some(raiz), Some(pares)) => {
@@ -2255,18 +2271,16 @@ fn diagnosticar_datos_locales(
     lineas.push(match (cinta, tope_cinta) {
         (None, _) => "WARN [TICK-TAPE] falta TG_DIAG_TICK_TAPE".into(),
         (_, None) => "WARN [TICK-TAPE] TG_DIAG_TICK_TAPE_MAX_BYTES debe ser positivo".into(),
-        (Some(ruta), Some(tope)) => {
-            match abrir_cinta_diagnostico(ruta, tope.get()) {
-                Ok((transporte, bytes)) => format!(
-                    "INFO [TICK-TAPE] transporte={transporte:?} bytes_original={bytes}"
-                ),
-                Err(error) => format!(
-                    "WARN [TICK-TAPE] error al abrir la cinta tipo={:?} causa_tgb={:?}",
-                    error.kind(),
-                    tick_tape::tgb::fallo_de(&error)
-                ),
+        (Some(ruta), Some(tope)) => match abrir_cinta_diagnostico(ruta, tope.get()) {
+            Ok((transporte, bytes)) => {
+                format!("INFO [TICK-TAPE] transporte={transporte:?} bytes_original={bytes}")
             }
-        }
+            Err(error) => format!(
+                "WARN [TICK-TAPE] error al abrir la cinta tipo={:?} causa_tgb={:?}",
+                error.kind(),
+                tick_tape::tgb::fallo_de(&error)
+            ),
+        },
     });
     lineas
 }

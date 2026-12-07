@@ -100,9 +100,8 @@ fn tick_tape_publica_transporte_y_respeta_presupuesto() {
     let contenedor = tick_tape::tgb::empaquetar(&original).unwrap();
     assert!(contenedor.len() < original.len());
     let tope = original.len().to_string();
-    let diagnosticar = |ruta: &std::path::Path, tope| {
-        diagnosticar_datos_locales(None, None, Some(ruta), tope)
-    };
+    let diagnosticar =
+        |ruta: &std::path::Path, tope| diagnosticar_datos_locales(None, None, Some(ruta), tope);
     fs::write(&tgb, &contenedor).unwrap();
 
     let lineas = diagnosticar(&ruta, Some(tope.as_str()));
@@ -117,8 +116,10 @@ fn tick_tape_publica_transporte_y_respeta_presupuesto() {
     let tope_insuficiente = (original.len() - 1).to_string();
     assert!(diagnosticar(&ruta, Some(tope_insuficiente.as_str()))[1]
         .ends_with("causa_tgb=Some(Presupuesto)"));
-    assert!(diagnosticar(&fixture.0.join("ausente.bin"), Some(tope.as_str()))[1]
-        .contains("tipo=NotFound"));
+    assert!(
+        diagnosticar(&fixture.0.join("ausente.bin"), Some(tope.as_str()))[1]
+            .contains("tipo=NotFound")
+    );
     assert!(diagnosticar(&ruta, None)[1].contains("TG_DIAG_TICK_TAPE_MAX_BYTES"));
 
     fs::write(&ruta, &original).unwrap();
@@ -139,10 +140,10 @@ fn tick_tape_omite_contenedor_y_original_sobre_el_tope() {
     let contenedor = tick_tape::tgb::empaquetar(original).unwrap();
     assert!(contenedor.len() > original.len());
     fs::write(&tgb, &contenedor).unwrap();
-    let diagnosticar = |tope: usize| {
-        diagnosticar_datos_locales(None, None, Some(&ruta), Some(&tope.to_string()))
-    };
-    let aviso = "WARN [TICK-TAPE] error al abrir la cinta tipo=InvalidData causa_tgb=Some(Presupuesto)";
+    let diagnosticar =
+        |tope: usize| diagnosticar_datos_locales(None, None, Some(&ruta), Some(&tope.to_string()));
+    let aviso =
+        "WARN [TICK-TAPE] error al abrir la cinta tipo=InvalidData causa_tgb=Some(Presupuesto)";
     assert_eq!(diagnosticar(original.len())[1], aviso);
     assert!(diagnosticar(contenedor.len())[1].starts_with("INFO [TICK-TAPE] transporte=Tgb"));
 
