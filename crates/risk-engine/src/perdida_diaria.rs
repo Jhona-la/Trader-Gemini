@@ -11,7 +11,8 @@
 //! - `d_unidad = 1 - (1 - d_duro)^(1/h)`, `d_restante = max(0, 1 - P0 (1 - d_duro) / E0)`,
 //!   `d_D = min(f_sizing, d_unidad, d_restante)`, `B_D = E0 d_D`.
 //! - Perdida observada: `L_D(t) = max(0, E0 - (E(t) - F_D(t)))`, con `F_D` la suma de flujos
-//!   externos USDT del dia (deposito +, retiro -), una vez por identidad del venue.
+//!   externos del dia (deposito +, retiro -), una vez por identidad del venue. En cartera V5
+//!   los flujos no USDT se convierten con el FX aplicable al flujo que entrega el llamador.
 //! - `L_D >= B_D` (inclusive) enclava `DAY_LOSS_LOCKED` hasta el siguiente dia UTC acreditado:
 //!   rebote, deposito, reinicio, cambio de llave o reloj regresivo no lo rearman. `B_D = 0`
 //!   bloquea desde que se publica el dia.
@@ -22,7 +23,10 @@
 //! proceso arranco despues del corte sin estado persistido de hoy, o la ultima observacion era
 //! invalida) el dia queda `DAY_EQUITY_ND`: aperturas retenidas hasta el siguiente corte acreditado.
 
-use crate::drawdown::{drawdown_de_falsacion, ALFA_FALSACION, FRACCION_KELLY_MAXIMA};
+use crate::drawdown::{
+    drawdown_de_falsacion, fx_del_activo, FlujoExterno, FxPorActivo, UnidadPico, ALFA_FALSACION,
+    FRACCION_KELLY_MAXIMA,
+};
 use crate::ruin::{clamp_ruin, conservative_loss_q, expected_loss_streak};
 use std::collections::BTreeMap;
 
@@ -182,7 +186,7 @@ pub struct EstadoDiario {
     pub p0: f64,
     pub d_d: f64,
     pub b_d: f64,
-    /// Flujos externos USDT del dia por identidad del venue (`tranId`).
+    /// Flujos externos del dia valorados en USDT por identidad del venue (`tranId`).
     pub flujos: BTreeMap<u64, f64>,
     pub bloqueado: bool,
     /// Un flujo que no se pudo clasificar deja el dia en N/D (aperturas retenidas).
@@ -225,29 +229,54 @@ impl EstadoDiario {
     /// Un flujo externo del dia. Misma identidad y mismo importe: idempotente. Identidad
     /// reutilizada con otro importe, sin identidad, otro activo o importe invalido: N/D.
     pub fn registrar_flujo(&mut self, id: u64, activo: &str, importe: f64) -> Result<(), CausaNd> {
-        let causa = if id == 0 {
-            Some(CausaNd::FlujoSinIdentidad)
-        } else if !activo.eq_ignore_ascii_case(ACTIVO_DE_LA_CUENTA) {
-            Some(CausaNd::FlujoOtroActivo)
-        } else if !(importe.is_finite() && importe != 0.0) {
-            Some(CausaNd::FlujoInvalido)
+        self.registrar_flujo_valorado(
+            FlujoExterno {
+                id,
+                activo,
+                importe,
+            },
+            None,
+        )
+    }
+
+    fn registrar_flujo_valorado(
+        &mut self,
+        flujo: FlujoExterno<'_>,
+        fx: Option<&FxPorActivo>,
+    ) -> Result<(), CausaNd> {
+        use std::collections::btree_map::Entry;
+
+        let FlujoExterno {
+            id,
+            activo,
+            importe,
+        } = flujo;
+        let valor = if id == 0 {
+            Err(CausaNd::FlujoSinIdentidad)
+        } else if activo.eq_ignore_ascii_case(ACTIVO_DE_LA_CUENTA) {
+            Ok(importe)
         } else {
-            match self.flujos.get(&id) {
-                Some(previo) if previo.to_bits() == importe.to_bits() => return Ok(()),
-                Some(_) => Some(CausaNd::FlujoContradictorio),
-                None => {
-                    self.flujos.insert(id, importe);
-                    return Ok(());
+            fx.and_then(|fx| fx_del_activo(activo, fx))
+                .map(|tasa| importe * tasa)
+                .ok_or(CausaNd::FlujoOtroActivo)
+        };
+        let resultado = valor.and_then(|valor| {
+            if !(valor.is_finite() && valor != 0.0) {
+                return Err(CausaNd::FlujoInvalido);
+            }
+            match self.flujos.entry(id) {
+                Entry::Occupied(previo) if previo.get().to_bits() == valor.to_bits() => Ok(()),
+                Entry::Occupied(_) => Err(CausaNd::FlujoContradictorio),
+                Entry::Vacant(entrada) => {
+                    entrada.insert(valor);
+                    Ok(())
                 }
             }
-        };
-        match causa {
-            Some(c) => {
-                self.nd.get_or_insert(c);
-                Err(c)
-            }
-            None => Ok(()),
+        });
+        if let Err(causa) = resultado {
+            self.nd.get_or_insert(causa);
         }
+        resultado
     }
 
     /// Decide con la equity de ahora. El latch, una vez puesto, no se levanta en el dia.
@@ -270,7 +299,12 @@ impl EstadoDiario {
 
     /// Texto persistido: una clave por linea; los f64 por sus bits (ida y vuelta exacta).
     pub fn serializar(&self) -> String {
-        let mut s = String::from("perdida_diaria v1\n");
+        self.serializar_con_unidad(UnidadPico::UsdtV4J)
+    }
+
+    pub fn serializar_con_unidad(&self, unidad: UnidadPico) -> String {
+        let mut s = String::from(cabecera_estado(unidad));
+        s.push('\n');
         s.push_str(&format!("cuenta={:016x}\n", self.cuenta));
         s.push_str(&format!("dia={}\n", self.dia));
         for (k, v) in [("e0", self.e0), ("p0", self.p0), ("d_d", self.d_d), ("b_d", self.b_d)] {
@@ -285,9 +319,13 @@ impl EstadoDiario {
     }
 
     pub fn deserializar(texto: &str) -> Result<Self, CausaNd> {
+        Self::deserializar_con_unidad(texto, UnidadPico::UsdtV4J)
+    }
+
+    pub fn deserializar_con_unidad(texto: &str, unidad: UnidadPico) -> Result<Self, CausaNd> {
         let ilegible = CausaNd::EstadoIlegible;
         let mut lineas = texto.lines();
-        if lineas.next() != Some("perdida_diaria v1") {
+        if lineas.next() != Some(cabecera_estado(unidad)) {
             return Err(ilegible);
         }
         let bits = |v: &str| u64::from_str_radix(v, 16).map(f64::from_bits).map_err(|_| ilegible);
@@ -356,25 +394,51 @@ impl EstadoDiario {
     }
 }
 
+fn cabecera_estado(unidad: UnidadPico) -> &'static str {
+    match unidad {
+        UnidadPico::UsdtV4J => "perdida_diaria v1",
+        UnidadPico::CarteraV5 => "perdida_diaria cartera v5",
+    }
+}
+
 /// Escritura atomica e idempotente: temporal en la misma carpeta y renombrado. El mismo estado
 /// produce los mismos bytes.
 pub fn guardar_estado(ruta: &std::path::Path, estado: &EstadoDiario) -> std::io::Result<()> {
+    guardar_estado_con_unidad(ruta, estado, UnidadPico::UsdtV4J)
+}
+
+/// Guarda el estado en la ruta que el llamador reserva para su unidad.
+pub fn guardar_estado_con_unidad(
+    ruta: &std::path::Path,
+    estado: &EstadoDiario,
+    unidad: UnidadPico,
+) -> std::io::Result<()> {
     if let Some(dir) = ruta.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = ruta.with_extension("tmp");
-    std::fs::write(&tmp, estado.serializar())?;
+    std::fs::write(&tmp, estado.serializar_con_unidad(unidad))?;
     std::fs::rename(&tmp, ruta)
 }
 
 /// Lo que hay en disco para esta cuenta y este dia. Otra cuenta u otro dia nunca se adoptan.
 pub fn cargar_estado(ruta: &std::path::Path, cuenta: u64, dia: u64) -> Result<Option<EstadoDiario>, CausaNd> {
+    cargar_estado_con_unidad(ruta, cuenta, dia, UnidadPico::UsdtV4J)
+}
+
+/// Lee el estado de esa cuenta y dia. Una cabecera de otra unidad deja el estado ilegible.
+pub fn cargar_estado_con_unidad(
+    ruta: &std::path::Path,
+    cuenta: u64,
+    dia: u64,
+    unidad: UnidadPico,
+) -> Result<Option<EstadoDiario>, CausaNd> {
     let texto = match std::fs::read_to_string(ruta) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(CausaNd::EstadoIlegible),
     };
-    let estado = EstadoDiario::deserializar(&texto)?;
+    let estado = EstadoDiario::deserializar_con_unidad(&texto, unidad)?;
     if estado.cuenta != cuenta {
         return Err(CausaNd::CuentaDistinta);
     }
@@ -408,6 +472,7 @@ pub struct GuardaDiaria {
     /// El estado guardado de hoy era ilegible: el dia queda N/D (no se sobrescribe hasta el
     /// siguiente corte acreditado).
     pub ilegible_hoy: Option<u64>,
+    unidad: UnidadPico,
     ultima: Option<(u64, f64)>,
     evidencia: Option<Vec<(f64, f64)>>,
 }
@@ -415,14 +480,36 @@ pub struct GuardaDiaria {
 impl GuardaDiaria {
     /// Recupera el estado de hoy de esta cuenta (reinicio a mitad del dia: misma base y latch).
     pub fn recuperar(cuenta: u64, ruta: &std::path::Path, ahora_ms: u64) -> Self {
+        Self::recuperar_con_unidad(cuenta, ruta, ahora_ms, UnidadPico::UsdtV4J)
+    }
+
+    /// Abre la guarda para una unidad fija. Equity, pico y estado persistido deben usarla.
+    pub fn recuperar_con_unidad(
+        cuenta: u64,
+        ruta: &std::path::Path,
+        ahora_ms: u64,
+        unidad: UnidadPico,
+    ) -> Self {
         let dia = dia_utc(ahora_ms);
-        let (estado, ilegible_hoy) = match cargar_estado(ruta, cuenta, dia) {
+        let (estado, ilegible_hoy) = match cargar_estado_con_unidad(ruta, cuenta, dia, unidad) {
             Ok(e) => (e, None),
             // Otra cuenta en la ruta de esta: nada se adopta y el dia queda sin ancla.
             Err(CausaNd::CuentaDistinta) => (None, None),
             Err(_) => (None, Some(dia)),
         };
-        Self { cuenta, estado, ilegible_hoy, ultima: None, evidencia: None }
+        Self {
+            cuenta,
+            estado,
+            ilegible_hoy,
+            unidad,
+            ultima: None,
+            evidencia: None,
+        }
+    }
+
+    /// Unidad fija con la que se recupero y opera esta guarda.
+    pub fn unidad(&self) -> UnidadPico {
+        self.unidad
     }
 
     /// Evidencia del roster (win rate, n) publicada por el nucleo; se congela al abrir el dia.
@@ -430,7 +517,7 @@ impl GuardaDiaria {
         self.evidencia = Some(evidencia);
     }
 
-    /// Una observacion del lazo del inmune: equity del freno y pico del mismo paso. Abre el dia
+    /// Una observacion del inmune: equity y pico del mismo paso y unidad de la guarda. Abre el dia
     /// si esta observacion y la anterior bracketean el corte; despues evalua el latch.
     pub fn observar(&mut self, ahora_ms: u64, equity: f64, pico: f64, global_max_drawdown: f64) -> Transicion {
         if let Some((t_previo, _)) = self.ultima {
@@ -482,16 +569,50 @@ impl GuardaDiaria {
 
     /// Un flujo externo de la cuenta con su instante. Los del corte o anteriores pertenecen al
     /// ancla; sin dia vigente no hay ledger que ajustar.
-    pub fn registrar_flujo(&mut self, tiempo_ms: u64, id: u64, activo: &str, importe: f64) -> Result<(), CausaNd> {
+    pub fn registrar_flujo(
+        &mut self,
+        tiempo_ms: u64,
+        id: u64,
+        activo: &str,
+        importe: f64,
+    ) -> Result<(), CausaNd> {
+        self.registrar_flujo_valorado(
+            tiempo_ms,
+            FlujoExterno {
+                id,
+                activo,
+                importe,
+            },
+            None,
+        )
+    }
+
+    /// Aplica el FX del flujo a los activos no USDT si la guarda mide cartera V5.
+    pub fn registrar_flujo_con_fx(
+        &mut self,
+        tiempo_ms: u64,
+        flujo: FlujoExterno<'_>,
+        fx: &FxPorActivo,
+    ) -> Result<(), CausaNd> {
+        let fx_cartera = (self.unidad == UnidadPico::CarteraV5).then_some(fx);
+        self.registrar_flujo_valorado(tiempo_ms, flujo, fx_cartera)
+    }
+
+    fn registrar_flujo_valorado(
+        &mut self,
+        tiempo_ms: u64,
+        flujo: FlujoExterno<'_>,
+        fx: Option<&FxPorActivo>,
+    ) -> Result<(), CausaNd> {
         match self.estado.as_mut() {
             Some(e) if tiempo_ms > e.dia * MS_POR_DIA_UTC && dia_utc(tiempo_ms) == e.dia => {
-                e.registrar_flujo(id, activo, importe)
+                e.registrar_flujo_valorado(flujo, fx)
             }
             _ => Ok(()),
         }
     }
 
-    /// La decision para una apertura ahora, con la equity de ahora. Enclava si toca el suelo.
+    /// La decision para una apertura, con la equity actual en la unidad de la guarda. Enclava si toca el suelo.
     pub fn permite_apertura(&mut self, ahora_ms: u64, equity: f64) -> DecisionDiaria {
         let dia = dia_utc(ahora_ms);
         match self.estado.as_mut() {

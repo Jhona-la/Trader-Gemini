@@ -232,11 +232,16 @@ fn cl106_host_y_riesgo_usan_el_mismo_umbral() {
     };
     let host = codigo(include_str!("../../../src/bin/god_engine.rs"));
     let riesgo = codigo(include_str!("../src/lib.rs"));
+    let drawdown = codigo(include_str!("../src/drawdown.rs"));
     assert!(host.contains("letfreno=risk_engine::drawdown::freno_duro(&arena_imm,peak_capital,cap);"));
     assert!(host.contains("letdd_breach=freno.echado();"));
-    assert!(riesgo.contains(
-        "ifcrate::drawdown::freno_duro(arena,self.peak_capital,capital_freno).echado(){returnrej(REJ_DRAWDOWN);}"
-    ));
+    assert!(riesgo.contains("drawdown::cache_freno_duro_host().clone()"));
+    assert!(drawdown.contains("freno_duro_con_cache(cache_freno_duro_host(),arena,pico,capital)"));
+    assert!(riesgo.contains(concat!(
+        "ifcrate::drawdown::freno_duro_con_cache(",
+        "&self.cache_freno_duro,arena,self.peak_capital,capital_freno,",
+        ").echado(){returnrej(REJ_DRAWDOWN);}",
+    )));
 }
 
 /// CL-106b → CL-130 (T1-02 de la Línea G; R1 de la revisión del PR #62): el

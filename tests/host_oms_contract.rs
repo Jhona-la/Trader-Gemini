@@ -1,5 +1,5 @@
 //! Actual host authorization, reconciliation and dispatch functions with synthetic observations.
-//! No REST requests, live credentials, training, tapes or model loading.
+//! Synthetic observations and REST fixtures on loopback; no live account or model.
 use arc_swap::ArcSwap;
 use execution_engine::{
     entry_dispatch::{EntryRequest, EntryRoute, EntryTransport},
@@ -1844,6 +1844,131 @@ mod f28_oco_roundtrip {
             .await
             .expect("loopback response");
         socket.shutdown().await.expect("loopback close");
+    }
+
+    #[tokio::test]
+    async fn kill2r3_oms_rechaza_posicion_y_algo_residuales_tras_purgar() {
+        use serde_json::json;
+
+        let _universe = universe();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        let simbolos = quantum_arena::symbols::get_active_universe_ref();
+        let planas = json!(simbolos
+            .iter()
+            .map(|s| { json!({"symbol":s,"positionSide":"BOTH","positionAmt":"0"}) })
+            .collect::<Vec<_>>());
+        let modo = json!({"dualSidePosition": true});
+        let nada = json!([]);
+        let posicion = json!([{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.01"}]);
+        let regular = json!([{
+            "orderId": 7, "clientOrderId": "huerfana", "symbol": "BTCUSDT",
+            "status": "NEW", "origQty": "0.01", "executedQty": "0",
+            "avgPrice": "0", "side": "BUY", "type": "LIMIT"
+        }]);
+        let algo = json!([{
+            "algoId": 8, "clientAlgoId": "residual", "symbol": "BTCUSDT",
+            "algoStatus": "NEW", "orderType": "STOP_MARKET", "positionSide": "LONG"
+        }]);
+        let mut respuestas = vec![("GET /fapi/v1/positionSide/dual?", modo.clone())];
+        respuestas.extend(simbolos.iter().map(|symbol| (
+            "GET /fapi/v1/commissionRate?",
+            json!({"symbol":symbol, "makerCommissionRate":"0.0002", "takerCommissionRate":"0.0004"}),
+        )));
+        respuestas.extend([
+            ("GET /fapi/v2/positionRisk?", planas.clone()),
+            ("GET /fapi/v1/openOrders?", nada.clone()),
+        ]);
+
+        let mut aplanado = |por_purgar: serde_json::Value,
+                            posicion_final: serde_json::Value,
+                            algo_final: serde_json::Value| {
+            let cancelar = por_purgar != nada;
+            respuestas.extend([
+                ("GET /fapi/v1/positionSide/dual?", modo.clone()),
+                ("GET /fapi/v2/positionRisk?", planas.clone()),
+                ("GET /fapi/v2/positionRisk?", planas.clone()),
+                ("GET /fapi/v1/openOrders?", por_purgar),
+                ("GET /fapi/v1/openAlgoOrders?", nada.clone()),
+            ]);
+            if cancelar {
+                respuestas.extend([
+                    (
+                        "DELETE /fapi/v1/allOpenOrders?",
+                        json!({"code":200,"msg":"cancelada"}),
+                    ),
+                    (
+                        "DELETE /fapi/v1/algoOpenOrders?",
+                        json!({"code":200,"msg":"canceladas"}),
+                    ),
+                ]);
+            }
+            respuestas.extend([
+                ("GET /fapi/v2/positionRisk?", posicion_final),
+                ("GET /fapi/v1/openOrders?", nada.clone()),
+                ("GET /fapi/v1/openAlgoOrders?", algo_final),
+            ]);
+        };
+        aplanado(regular.clone(), posicion, nada.clone());
+        aplanado(regular, planas.clone(), algo);
+        aplanado(nada.clone(), planas.clone(), nada.clone());
+
+        let mut servidor = tokio::spawn(async move {
+            for (esperada, body) in respuestas {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let peticion = read_request(&mut socket).await;
+                assert!(
+                    peticion.line.starts_with(esperada),
+                    "{} != {esperada}",
+                    peticion.line
+                );
+                if esperada.starts_with("DELETE ") {
+                    assert_eq!(
+                        peticion.params.get("symbol").map(String::as_str),
+                        Some("BTCUSDT")
+                    );
+                }
+                respond(socket, "200 OK", body.to_string()).await;
+            }
+        });
+        let executor = OrderExecutor::new(String::new(), "offline-contract".into(), true)
+            .con_base_de_prueba(&base);
+        let sesion = OmsSession::new(
+            Arc::new(ArcSwap::from_pointee(executor)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        let prueba = tokio::time::timeout(
+            std::time::Duration::from_millis(execution_engine::aplanado_inmune::TECHO_ESPERA_MS),
+            async {
+                tokio::join!(
+                    async {
+                        let previa = sesion.refresh(&arena).await.status;
+                        let posicion = sesion.aplanar_y_confirmar_apagado(&arena).await;
+                        let algo = sesion.aplanar_y_confirmar_apagado(&arena).await;
+                        let limpia = sesion.aplanar_y_confirmar_apagado(&arena).await;
+                        (previa, posicion, algo, limpia)
+                    },
+                    &mut servidor
+                )
+            },
+        )
+        .await;
+        if prueba.is_err() {
+            servidor.abort();
+            let _ = servidor.await;
+        }
+        let ((previa, posicion, algo, limpia), servido) = prueba.expect("plazo loopback");
+        servido.expect("transporte local");
+        assert_eq!(previa, SnapshotStatus::Ready);
+        assert_eq!(posicion, Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into()));
+        assert_eq!(algo, Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into()));
+        assert_eq!(limpia, Ok((0, 0)));
     }
 
     #[tokio::test]

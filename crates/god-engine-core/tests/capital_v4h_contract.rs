@@ -138,38 +138,60 @@ fn anclas_del_adaptador() {
             "libro.debito_funding(&arena_brk, id, -e.income, e.time);",
         ],
     );
-    orden(OMS, &[
-        "let mut _publication = arena",
-        "let arena_report = reconciliation::reconcile_arena_checked(&positions, arena, now_ms);",
-        "let mut cierre_externo = arena_report.cierres_externos > 0;",
-        "_publication.cierre_externo(arena);",
-        "for &coin_id in &arena_report.monedas_planas {",
-        "cierre_externo |= _publication.moneda_plana(arena, coin_id);",
-        "let outcome = self.apply_snapshot(&token, positions, orders, fees, arena, now_ms());",
-        "if outcome.cierre_externo {",
-        "if let Some(f) = self.al_cierre_externo.get() {",
-    ]);
-    orden(HOST, &[
-        "oms_session.vincular_cierre_externo(move || {",
-        "let _ = puente_cierre.evidencia_perdida(puente_cierre.era());",
-    ]);
-    orden(OMS, &[
-        "fn revalidar_capital(&self) -> Result<(), String> {",
-        ".envio_valido_en(self.arena, clave);",
-        "async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {",
-        "let _permit = self.session.admit_transport(self.token, self.arena)?;",
-        "self.revalidar_capital()?;",
-        "self.transport.submit_entry(request).await",
-    ]);
-    orden(HOST, &[
-        "entry_oms.dispatch_entry_reservada(",
-        "Some(reservation.clave()),",
-    ]);
-    orden(RECONCILIACION, &[
-        "report.monedas_planas.push(coin_idx);",
-        "for slot in local_open {",
-        "report.cierres_externos += 1;",
-    ]);
+    orden(
+        OMS,
+        &[
+            "let mut _publication = arena",
+            "let arena_report = reconciliation::reconcile_arena_checked(&positions, arena, now_ms);",
+            "let mut cierre_externo = arena_report.cierres_externos > 0;",
+            "_publication.cierre_externo(arena);",
+            "for &coin_id in &arena_report.monedas_planas {",
+            "cierre_externo |= _publication.moneda_plana(arena, coin_id);",
+            "let inicio_exposicion_mono = std::time::Instant::now();",
+            "let positions = token.executor.fetch_position_risk().await;",
+            "let orders = token.executor.fetch_all_open_orders().await;",
+            "let outcome = self.aplicar_y_resumir(",
+            "posiciones: positions,",
+            "ordenes: orders,",
+            "comisiones: fees,",
+            "inicio_mono: Some(inicio_exposicion_mono)",
+            "if outcome.cierre_externo {",
+            "if let Some(f) = self.al_cierre_externo.get() {",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "oms_session.vincular_cierre_externo(move || {",
+            "let _ = puente_cierre.evidencia_perdida(puente_cierre.era());",
+        ],
+    );
+    orden(
+        OMS,
+        &[
+            "fn revalidar_capital(&self) -> Result<(), String> {",
+            ".envio_valido_en(self.arena, clave);",
+            "async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {",
+            "let _permit = self.session.admit_transport(self.token, self.arena)?;",
+            "self.revalidar_capital()?;",
+            "self.transport.submit_entry(request).await",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "entry_oms.dispatch_entry_reservada(",
+            "Some(reservation.clave()),",
+        ],
+    );
+    orden(
+        RECONCILIACION,
+        &[
+            "report.monedas_planas.push(coin_idx);",
+            "for slot in local_open {",
+            "report.cierres_externos += 1;",
+        ],
+    );
 }
 
 fn activar(arena: &GlobalArena) {

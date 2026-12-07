@@ -15,7 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use crate::genome::SuperGenotype;
 
@@ -120,6 +121,25 @@ pub fn current_env() -> Result<String, String> {
     Ok(env)
 }
 
+fn normalizar_entorno(raw: &str) -> Result<String, String> {
+    let env = raw.trim().to_lowercase();
+    if !KNOWN_ENVS.contains(&env.as_str()) {
+        return Err(format!("entorno '{raw}' no reconocido"));
+    }
+    Ok(env)
+}
+
+fn promotion_operator() -> Result<String, String> {
+    if !std::env::var("TG_GENOME_PROMOTE_ARMED").is_ok_and(|v| v.trim() == "1") {
+        return Err("promocion bloqueada: se exige TG_GENOME_PROMOTE_ARMED=1".to_string());
+    }
+    std::env::var("TG_GENOME_PROMOTE_OPERATOR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "promocion bloqueada: se exige TG_GENOME_PROMOTE_OPERATOR".to_string())
+}
+
 fn env_root() -> String {
     match current_env() {
         Ok(env) => format!("{}/genomes/{}", crate::paths::config_root(), env),
@@ -180,6 +200,60 @@ pub struct GenomeEnvelope {
     pub genome: SuperGenotype,
 }
 
+/// Resultado de la comparacion de los sobres activos.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Coherencia {
+    Coherente,
+    Incoherente { detalle: String },
+    SoloUno,
+}
+
+/// Compara un sobre binario decodificado con el JSON, si existe.
+pub fn comparar_par(
+    json: Option<&GenomeEnvelope>,
+    bin: &GenomeEnvelope,
+    cabecera: &BinaryGenomeHeader,
+) -> Coherencia {
+    let Some(json) = json else {
+        return Coherencia::SoloUno;
+    };
+    let diferencia = if cabecera.generation != bin.generation || json.generation != bin.generation {
+        Some("generation")
+    } else if cabecera.created_ms != bin.created_ms || json.created_ms != bin.created_ms {
+        Some("created_ms")
+    } else if !bincode::serialize(bin)
+        .is_ok_and(|bytes| compute_sha256(&bytes) == cabecera.checksum)
+    {
+        Some("SHA256")
+    } else {
+        // serde_json puede redondear un flotante al leerlo. Proyectar el binario
+        // a la misma lectura evita marcar como distintos dos sobres recien escritos.
+        let payloads = serde_json::to_vec(bin)
+            .and_then(|bytes| serde_json::from_slice::<GenomeEnvelope>(&bytes))
+            .ok()
+            .and_then(|proyeccion| {
+                Some((
+                    bincode::serialize(json).ok()?,
+                    bincode::serialize(&proyeccion).ok()?,
+                ))
+            });
+        match payloads {
+            Some((json, bin)) if json == bin => None,
+            Some(_) => Some("payload"),
+            None => Some("payload no comparable"),
+        }
+    };
+    match diferencia {
+        Some(campo) => Coherencia::Incoherente {
+            detalle: format!(
+                "{campo}: json_gen={} bin_gen={}",
+                json.generation, bin.generation
+            ),
+        },
+        None => Coherencia::Coherente,
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -208,8 +282,8 @@ impl GenomeEnvelope {
     /// contradecía de forma directa el docstring del módulo, que declara que
     /// producción exige promoción EXPLÍCITA humana.
     ///
-    /// Ahora: se carga el active.json del entorno, o NADA. Cruzar la frontera
-    /// entre entornos requiere `promote_across_env()`, que exige armado
+    /// Se prefiere active.bin y se recurre al JSON del mismo entorno.
+    /// Cruzar la frontera entre entornos requiere `promote_across_env()`, que exige armado
     /// humano vía TG_GENOME_PROMOTE_ARMED.
     pub fn load_active() -> Option<GenomeEnvelope> {
         let env = match current_env() {
@@ -220,13 +294,32 @@ impl GenomeEnvelope {
             }
         };
 
-        // 1. Intento de carga binaria zero-copy rápida (< 5 µs con SHA-256)
-        let bin_p = active_bin_path();
-        if std::path::Path::new(&bin_p).exists() {
+        let root = env_root();
+        let dir = Path::new(&root);
+        let bin_p = format!("{root}/active.bin");
+        let json_p = dir.join("active.json");
+        // El binario valido conserva la prioridad sobre el JSON.
+        if Path::new(&bin_p).exists() {
             match std::fs::read(&bin_p) {
-                Ok(bytes) => match Self::from_binary_bytes(&bytes) {
-                    Ok(envelope) => {
-                        return Some(envelope);
+                Ok(bytes) => match Self::decode_binary(&bytes) {
+                    Ok((cabecera, envelope)) => {
+                        let json = std::fs::read_to_string(&json_p)
+                            .ok()
+                            .and_then(|data| serde_json::from_str::<Self>(&data).ok())
+                            .filter(|json| {
+                                matches!(
+                                    comparar_par(Some(json), &envelope, &cabecera),
+                                    Coherencia::Incoherente { .. }
+                                )
+                            });
+                        if let Some(json) = json {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "[GENOMA] INCOHERENTE entorno={env} json_gen={} bin_gen={} manda=bin",
+                                json.generation, envelope.generation
+                            );
+                        }
+                        return Some(envelope.normalizado());
                     }
                     Err(e) => {
                         eprintln!(
@@ -242,7 +335,7 @@ impl GenomeEnvelope {
         }
 
         // 2. Fallback a JSON canónico
-        match std::fs::read_to_string(active_path()) {
+        match std::fs::read_to_string(&json_p) {
             // F4-H3: el genoma activo sale normalizado (ver `desde_json`).
             Ok(data) => match Self::desde_json(&data) {
                 Ok(envelope) => {
@@ -262,14 +355,25 @@ impl GenomeEnvelope {
                             .create_new(true)
                             .open(&hist_path)
                             .and_then(|mut f| {
-                                use std::io::Write;
                                 f.write_all(data.as_bytes())?;
                                 f.sync_all()
                             });
                     }
-                    // Auto-generación de active.bin para acelerar próximos arranques
-                    if let Ok(bin_bytes) = envelope.to_binary_bytes() {
-                        let _ = atomic_write_bytes(&bin_p, &bin_bytes);
+                    // No regenerar un binario a partir de un JSON que ya cambio.
+                    let guard = open_active_lock(dir)
+                        .ok()
+                        .filter(|file| file.try_lock().is_ok());
+                    if let Some(_guard) = guard {
+                        let json_vigente =
+                            std::fs::read_to_string(&json_p).is_ok_and(|actual| actual == data);
+                        let bin_valido = std::fs::read(&bin_p)
+                            .is_ok_and(|bytes| Self::decode_binary(&bytes).is_ok());
+                        let bytes = (json_vigente && !bin_valido)
+                            .then(|| envelope.to_binary_bytes())
+                            .and_then(Result::ok);
+                        if let Some(bytes) = bytes {
+                            let _ = atomic_write_bytes(Path::new(&bin_p), &bytes);
+                        }
                     }
                     Some(envelope)
                 }
@@ -342,6 +446,10 @@ impl GenomeEnvelope {
 
     /// Deserializa el sobre desde bytes binarios validando magic, schema_version y checksum SHA-256
     pub fn from_binary_bytes(bytes: &[u8]) -> io::Result<GenomeEnvelope> {
+        Self::decode_binary(bytes).map(|(_, envelope)| envelope.normalizado())
+    }
+
+    fn decode_binary(bytes: &[u8]) -> io::Result<(BinaryGenomeHeader, Self)> {
         let header = BinaryGenomeHeader::from_bytes(bytes)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Bytes insuficientes para cabecera binaria de genoma"))?;
         if header.magic != BINARY_MAGIC {
@@ -356,14 +464,19 @@ impl GenomeEnvelope {
                 format!("Versión binaria no soportada: {} (esperada {})", header.schema_version, BINARY_SCHEMA_VERSION),
             ));
         }
-        let total_expected = BinaryGenomeHeader::SIZE + header.payload_len as usize;
-        if bytes.len() != total_expected {
+        let payload = bytes
+            .get(BinaryGenomeHeader::SIZE..)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        if u64::try_from(payload.len()) != Ok(header.payload_len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Longitud de archivo binario corrupta: {} bytes (esperados {})", bytes.len(), total_expected),
+                format!(
+                    "Longitud de payload binario corrupta: {} bytes (esperados {})",
+                    payload.len(),
+                    header.payload_len
+                ),
             ));
         }
-        let payload = &bytes[BinaryGenomeHeader::SIZE..];
         let actual_checksum = compute_sha256(payload);
         if actual_checksum != header.checksum {
             return Err(io::Error::new(
@@ -371,10 +484,18 @@ impl GenomeEnvelope {
                 "Fallo de integridad criptográfica: el checksum SHA-256 del genoma binario no coincide (corrupción de disco detectada)",
             ));
         }
-        let mut envelope: GenomeEnvelope = bincode::deserialize(payload)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Error al deserializar payload bincode: {e}")))?;
-        envelope.genome = SuperGenotype::from_vector(&envelope.genome.to_vector());
-        Ok(envelope)
+        let envelope = bincode::deserialize(payload).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Error al deserializar payload bincode: {e}"),
+            )
+        })?;
+        Ok((header, envelope))
+    }
+
+    fn normalizado(mut self) -> Self {
+        self.genome = SuperGenotype::from_vector(&self.genome.to_vector());
+        self
     }
 
     /// Sobre leído de JSON tal como lo entrega `load_active`. F4-H3:
@@ -382,9 +503,7 @@ impl GenomeEnvelope {
     /// evolutivas e invariantes de curva (clamp, enforce_curve_rr,
     /// normalize_sl_curve_friction_floor).
     pub fn desde_json(texto: &str) -> serde_json::Result<GenomeEnvelope> {
-        let mut envelope = serde_json::from_str::<GenomeEnvelope>(texto)?;
-        envelope.genome = SuperGenotype::from_vector(&envelope.genome.to_vector());
-        Ok(envelope)
+        serde_json::from_str::<Self>(texto).map(Self::normalizado)
     }
 
     /// CL-53b — el sobre tal como lo cargarán de `active.json` los
@@ -396,54 +515,106 @@ impl GenomeEnvelope {
         Self::desde_json(&serde_json::to_string_pretty(self)?)
     }
 
-    /// Única vía para cruzar la frontera entre entornos. Exige armado humano
-    /// explícito — misma filosofía que MAINNET_ARMED (D-651).
-    ///
-    /// `TG_GENOME_PROMOTE_ARMED` debe valer "1" y `TG_GENOME_PROMOTE_OPERATOR`
-    /// debe identificar a quien autoriza: ambos quedan escritos en el motivo
-    /// de promoción, de modo que el linaje registra QUIÉN cruzó la frontera.
+    /// Inspecciona los activos del entorno sin regenerar ni escribir archivos.
+    pub fn comprobar_entorno(env: &str) -> Result<Coherencia, String> {
+        let env = normalizar_entorno(env)?;
+        let dir = Path::new(&crate::paths::config_root())
+            .join("genomes")
+            .join(env);
+        ParActivo::leer(&dir)
+            .and_then(|par| par.coherencia())
+            .map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    /// Promueve desde un entorno con par coherente y autorizacion explicita.
     pub fn promote_across_env(from_env: &str, reason: &str) -> Result<GenomeEnvelope, String> {
         let to_env = current_env()?;
-        let from = from_env.trim().to_lowercase();
-        if !KNOWN_ENVS.contains(&from.as_str()) {
-            return Err(format!("entorno origen '{from_env}' no reconocido"));
-        }
+        let from = normalizar_entorno(from_env)?;
         if from == to_env {
             return Err(format!("origen y destino son el mismo entorno ('{from}')"));
         }
-        if std::env::var("TG_GENOME_PROMOTE_ARMED")
-            .unwrap_or_default()
-            .trim()
-            != "1"
+        let operator = promotion_operator()?;
+        let root = PathBuf::from(crate::paths::config_root());
+        let dir = root.join("genomes").join(&from);
+        let pair = ParActivo::leer(&dir).map_err(|e| format!("origen {from}: {e}"))?;
+        match pair
+            .coherencia()
+            .map_err(|e| format!("origen {from}: {e}"))?
         {
-            return Err(format!(
-                "promoción {from} → {to_env} BLOQUEADA: exporta                  TG_GENOME_PROMOTE_ARMED=1 para autorizarla explícitamente."
-            ));
+            Coherencia::Incoherente { detalle } => {
+                return Err(format!("origen {from}: Incoherente ({detalle})"));
+            }
+            Coherencia::SoloUno => return Err(format!("origen {from}: SoloUno")),
+            Coherencia::Coherente => {}
         }
-        let operator = std::env::var("TG_GENOME_PROMOTE_OPERATOR")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                "promoción BLOQUEADA: TG_GENOME_PROMOTE_OPERATOR debe                  identificar a quien autoriza el cruce de entorno."
-                    .to_string()
-            })?;
-
-        let src = format!("{}/genomes/{from}/active.json", crate::paths::config_root());
-        let data =
-            std::fs::read_to_string(&src).map_err(|e| format!("no se puede leer {src}: {e}"))?;
-        let src_env: GenomeEnvelope =
-            serde_json::from_str(&data).map_err(|e| format!("{src} no parsea: {e}"))?;
-
-        Self::promote(
-            src_env.genome,
+        let (_, src) = pair
+            .bin
+            .ok_or_else(|| format!("origen {from}: falta active.bin"))?;
+        Self::promote_in_env(
+            src.genome,
             &format!("cross_env:{from}->{to_env}"),
             &format!(
-                "promoción manual {from} → {to_env} autorizada por '{operator}'                  (gen origen {}) — motivo: {reason}",
-                src_env.generation
+                "promocion manual {from} -> {to_env} autorizada por '{operator}' (gen origen {}) - motivo: {reason}",
+                src.generation
             ),
+            &root,
+            &to_env,
         )
-        .map_err(|e| format!("promoción rechazada por el gate de validación: {e}"))
+    }
+
+    /// Promueve un SuperGenotype JSON elegido con las guardas de cruce.
+    pub fn promote_from_file(path: &Path, reason: &str) -> Result<GenomeEnvelope, String> {
+        let env = current_env()?;
+        let operator = promotion_operator()?;
+        Self::promote_file_in_env(
+            path,
+            reason,
+            &operator,
+            Path::new(&crate::paths::config_root()),
+            &env,
+        )
+    }
+
+    fn promote_file_in_env(
+        path: &Path,
+        reason: &str,
+        operator: &str,
+        root: &Path,
+        env: &str,
+    ) -> Result<GenomeEnvelope, String> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("--motivo debe contener texto".to_string());
+        }
+        let data =
+            std::fs::read(path).map_err(|e| format!("no se puede leer {}: {e}", path.display()))?;
+        let genome = serde_json::from_slice(&data)
+            .map_err(|e| format!("{} no es un SuperGenotype JSON: {e}", path.display()))?;
+        Self::promote_in_env(
+            genome,
+            "manual:archivo",
+            &format!(
+                "promocion a {env} autorizada por '{operator}' desde '{}' - motivo: {reason}",
+                path.display()
+            ),
+            root,
+            env,
+        )
+    }
+
+    fn promote_in_env(
+        genome: SuperGenotype,
+        source: &str,
+        reason: &str,
+        root: &Path,
+        env: &str,
+    ) -> Result<GenomeEnvelope, String> {
+        let dir = root.join("genomes").join(env);
+        let mirror = root
+            .join("genotypes")
+            .join(format!("active_genome.{env}.json"));
+        Self::promote_in(genome, source, reason, &dir, Some(&mirror))
+            .map_err(|e| format!("promocion a {env} fallida: {e}"))
     }
 
     /// FASE 3 — Gate de validación pre-promoción. Rechaza genomas que no
@@ -522,6 +693,24 @@ impl GenomeEnvelope {
         source: &str,
         reason: &str,
     ) -> io::Result<GenomeEnvelope> {
+        let root = env_root();
+        let mirror = legacy_mirror();
+        Self::promote_in(
+            genome,
+            source,
+            reason,
+            Path::new(&root),
+            mirror.as_deref().map(Path::new),
+        )
+    }
+
+    fn promote_in(
+        genome: SuperGenotype,
+        source: &str,
+        reason: &str,
+        dir: &Path,
+        mirror: Option<&Path>,
+    ) -> io::Result<Self> {
         // FASE 3: todo genoma pasa por el gate ANTES de tocar disco. Un error
         // aquí es promoción rechazada, nunca promoción parcial.
         if let Err(violation) = Self::validate(&genome) {
@@ -533,25 +722,22 @@ impl GenomeEnvelope {
                 ),
             ));
         }
-        std::fs::create_dir_all(history_dir())?;
+        let history = dir.join("history");
+        std::fs::create_dir_all(&history)?;
+        let guard = open_active_lock(dir)?;
+        guard.lock()?;
+        let parent = ParActivo::leer(dir)?.generation();
 
-        let parent = if let Ok(data) = std::fs::read_to_string(active_path()) {
-            serde_json::from_str::<GenomeEnvelope>(&data)
-                .map(|e| e.generation)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        // F1-072: Reclamar la generación con create_new (O_EXCL) sobre gen_{N+1}.json
-        // y reintentar con N+2 si existe (el archivo de historia ES el lock atómico
-        // frente a promotores concurrentes).
-        let mut candidate_gen = parent + 1;
+        // F1-072: reservar por create_new y respetar las generaciones historicas.
+        // Si publish_pair falla despues, gen_N.json queda escrito y N ocupado: es
+        // intencional (no se reutiliza); la siguiente promocion toma el siguiente
+        // numero libre a partir de N+1.
+        let mut candidate_gen = next_generation(parent)?;
         let mut claimed_file = None;
-        let mut claimed_path = String::new();
+        let mut claimed_path = PathBuf::new();
 
         for _ in 0..10_000 {
-            let hist_path = format!("{}/gen_{:06}.json", history_dir(), candidate_gen);
+            let hist_path = history.join(format!("gen_{candidate_gen:06}.json"));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -563,7 +749,7 @@ impl GenomeEnvelope {
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    candidate_gen += 1;
+                    candidate_gen = next_generation(candidate_gen)?;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -591,7 +777,6 @@ impl GenomeEnvelope {
         let hist_json = serde_json::to_string_pretty(&envelope)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         {
-            use std::io::Write;
             if let Err(e) = hist_file
                 .write_all(hist_json.as_bytes())
                 .and_then(|_| hist_file.sync_all())
@@ -602,22 +787,21 @@ impl GenomeEnvelope {
         }
         drop(hist_file);
 
-        // 1b) Generación de bytes binarios para publicación active.bin
-        let bin_bytes = envelope.to_binary_bytes().ok();
+        let bin_bytes = envelope.to_binary_bytes()?;
+        let previous_bin = read_active(&dir.join("active.bin"), |bytes| Ok(bytes.to_vec()))?;
+        publish_pair(
+            dir,
+            hist_json.as_bytes(),
+            &bin_bytes,
+            previous_bin.as_deref(),
+        )?;
 
-        // 2) Active atómico (tmp único + fsync + rename sin remove previo) y
-        // MONÓTONO (F1-072b, Sol): un promotor con generación menor no puede
-        // sobrescribir a uno mayor. Ver `publicar_active_monotono`.
-        publicar_active_monotono(&envelope, &hist_json, bin_bytes.as_deref())?;
-
-        // 3) Espejo legacy: solo el genoma crudo (compat con loaders/watchers viejos).
-        let legacy_json = serde_json::to_string_pretty(&envelope.genome)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        {
-            // Espejo legacy solo en entorno compartido (ver legacy_mirror).
-            if let Some(mirror) = legacy_mirror() {
-                atomic_write(&mirror, &legacy_json)?;
-            }
+        // Espejo legacy: se publica dentro del mismo cerrojo que el par. Si el espejo
+        // falla, el par ya quedo publicado: el error no revierte la promocion.
+        if let Some(mirror) = mirror {
+            let legacy_json = serde_json::to_vec_pretty(&envelope.genome)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            atomic_write_bytes(mirror, &legacy_json)?;
         }
 
         Ok(envelope)
@@ -676,157 +860,152 @@ impl GenomeEnvelope {
     }
 }
 
-/// F1-072b (Sol, 2026-10-20): PUBLICACIÓN MONÓTONA de `active.json`.
-///
-/// Reclamar generaciones con O_EXCL ya garantiza unicidad, pero escribir
-/// `active.json` sin orden permitía que un hilo con generación MENOR
-/// sobrescribiera a uno mayor: con 8 promotores concurrentes el contrato
-/// veía `active.generation = 5` con 8 generaciones en el historial (carrera
-/// real detectada 3 veces en CI, no flaky).
-///
-/// Sección crítica con lock O_EXCL (`active.json.lock`) + escritura SÓLO si
-/// la generación nueva es mayor: `active` pasa a ser el máximo monótono de
-/// lo promocionado. Un lock obsoleto (>5 s, proceso muerto) se recupera para
-/// no bloquear nunca la promoción. `promote` no está en el hot path: el
-/// coste de un lock de archivo es aceptable y sólo ocurre al promocionar.
-fn publicar_active_monotono(
-    envelope: &GenomeEnvelope,
-    hist_json: &str,
-    bin_bytes: Option<&[u8]>,
+struct ParActivo {
+    json: Option<GenomeEnvelope>,
+    bin: Option<(BinaryGenomeHeader, GenomeEnvelope)>,
+}
+
+impl ParActivo {
+    fn leer(dir: &Path) -> io::Result<Self> {
+        let json = read_active(&dir.join("active.json"), |bytes| {
+            serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })?;
+        let bin = read_active(&dir.join("active.bin"), GenomeEnvelope::decode_binary)?;
+        Ok(Self { json, bin })
+    }
+
+    fn generation(&self) -> u64 {
+        let json = self.json.as_ref().map_or(0, |e| e.generation);
+        let bin = self
+            .bin
+            .as_ref()
+            .map_or(0, |(_, envelope)| envelope.generation);
+        json.max(bin)
+    }
+
+    fn coherencia(&self) -> io::Result<Coherencia> {
+        match &self.bin {
+            Some((header, bin)) => Ok(comparar_par(self.json.as_ref(), bin, header)),
+            None if self.json.is_some() => Ok(Coherencia::SoloUno),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no existen active.json ni active.bin",
+            )),
+        }
+    }
+}
+
+fn read_active<T>(
+    path: &Path,
+    decode: impl FnOnce(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let result = match std::fs::read(path) {
+        Ok(bytes) => decode(&bytes).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+fn next_generation(previous: u64) -> io::Result<u64> {
+    previous
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("se agoto el contador de generaciones"))
+}
+
+// El sistema operativo libera el cerrojo al cerrar el descriptor o proceso.
+fn open_active_lock(dir: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("active.pair.lock"))
+}
+
+// Llamar con el cerrojo del entorno. Si falla el binario, el JSON sigue intacto.
+// Entre el renombrado de active.bin y el de active.json un lector concurrente puede
+// ver solo el binario (primera publicacion, sin aviso) o un par incoherente
+// (load_active registra [GENOMA] INCOHERENTE y devuelve el bin).
+fn publish_pair(
+    dir: &Path,
+    json: &[u8],
+    bin: &[u8],
+    previous_bin: Option<&[u8]>,
 ) -> io::Result<()> {
-    static TOKEN_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let active = active_path();
-    let lock = format!("{active}.lock");
-    let token = format!(
-        "{}.{}",
-        std::process::id(),
-        TOKEN_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let inicio = std::time::Instant::now();
-    loop {
-        match std::fs::OpenOptions::new()
+    let json_path = dir.join("active.json");
+    let bin_path = dir.join("active.bin");
+    let staged_json = StagedWrite::new(&json_path, json)?;
+    let staged_bin = StagedWrite::new(&bin_path, bin)?;
+    let backup = previous_bin
+        .map(|bytes| StagedWrite::new(&bin_path, bytes))
+        .transpose()?;
+
+    staged_bin.publish(&bin_path)?;
+    if let Err(error) = staged_json.publish(&json_path) {
+        let rollback = match backup {
+            Some(previous) => previous.publish(&bin_path),
+            None => std::fs::remove_file(&bin_path),
+        };
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(restore) => Err(io::Error::new(
+                restore.kind(),
+                format!(
+                    "fallo al publicar active.json ({error}) y al restaurar active.bin ({restore})"
+                ),
+            )),
+        };
+    }
+    Ok(())
+}
+
+struct StagedWrite(PathBuf);
+
+impl StagedWrite {
+    fn new(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{pid}.{}.{nonce}.tmp", now_ms()));
+        let path = PathBuf::from(name);
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&lock)
-        {
-            Ok(mut guard) => {
-                // Confirmación por token: si otro hilo borró el lock entre
-                // nuestro create y nuestra escritura, el contenido no es el
-                // nuestro y NO tenemos la sección crítica.
-                {
-                    use std::io::Write;
-                    let _ = guard.write_all(token.as_bytes());
-                }
-                let leido = std::fs::read_to_string(&lock).unwrap_or_default();
-                if leido != token {
-                    drop(guard);
-                    continue;
-                }
-                let resultado = (|| -> io::Result<()> {
-                    let actual = std::fs::read_to_string(&active)
-                        .ok()
-                        .and_then(|d| serde_json::from_str::<GenomeEnvelope>(&d).ok())
-                        .map(|e| e.generation)
-                        .unwrap_or(0);
-                    if envelope.generation > actual {
-                        atomic_write(&active, hist_json)?;
-                        if let Some(bytes) = bin_bytes {
-                            let _ = atomic_write_bytes(&active_bin_path(), bytes);
-                        }
-                    }
-                    Ok(())
-                })();
-                drop(guard);
-                let _ = std::fs::remove_file(&lock);
-                return resultado;
+            .open(&path)?;
+        let staged = Self(path);
+        let result = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        result.map(|()| staged)
+    }
+
+    fn publish(self, dest: &Path) -> io::Result<()> {
+        let mut result = std::fs::rename(&self.0, dest);
+        // Reintento existente para handles transitorios en Windows.
+        for _ in 0..5 {
+            if result.is_ok() {
+                break;
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    || e.kind() == io::ErrorKind::PermissionDenied =>
-            {
-                // En Windows, create_new sobre un lock ABIERTO devuelve
-                // PermissionDenied (5), no AlreadyExists: es contención, no
-                // fallo. Un lock huérfano (proceso muerto) se recupera a los 5 s.
-                if inicio.elapsed() > std::time::Duration::from_secs(5) {
-                    let _ = std::fs::remove_file(&lock);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            Err(e) => return Err(e),
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            result = std::fs::rename(&self.0, dest);
         }
+        result
     }
 }
 
-fn atomic_write_bytes(path: &str, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        let _ = std::fs::create_dir_all(parent);
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    static TMP_BIN_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let nonce = TMP_BIN_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = format!("{path}.{pid}.{nonce}.tmp");
-
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    let mut rename_res = std::fs::rename(&tmp, path);
-    if rename_res.is_err() {
-        for _ in 0..5 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            rename_res = std::fs::rename(&tmp, path);
-            if rename_res.is_ok() {
-                break;
-            }
-        }
-    }
-    if let Err(e) = rename_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
-fn atomic_write(path: &str, contents: &str) -> io::Result<()> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let nonce = TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = format!("{path}.{pid}.{nonce}.tmp");
-
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-    }
-
-    // F1-072: En Windows (MoveFileExW MOVEFILE_REPLACE_EXISTING) y POSIX moderno,
-    // rename reemplaza atómicamente si el destino existe.
-    // NUNCA llamar a remove_file(path) antes de rename, pues abre una ventana de carrera
-    // donde active.json no existe para procesos o hilos concurrentes.
-    // Se incluye reintento defensivo ante cierres transitorios de handles en Windows NTFS.
-    let mut rename_res = std::fs::rename(&tmp, path);
-    if rename_res.is_err() {
-        for _ in 0..5 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            rename_res = std::fs::rename(&tmp, path);
-            if rename_res.is_ok() {
-                break;
-            }
-        }
-    }
-    if let Err(e) = rename_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    StagedWrite::new(path, bytes)?.publish(path)
 }
 
 #[cfg(test)]
@@ -1301,5 +1480,206 @@ mod tests {
             "quantum_champion.json debe pasar el gate de promoción: {:?}",
             validation.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod promo1_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CarpetaTemporal(PathBuf);
+
+    impl CarpetaTemporal {
+        fn nueva() -> io::Result<Self> {
+            static NONCE: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "tg_promo1_{}_{}_{}",
+                std::process::id(),
+                now_ms(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for CarpetaTemporal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn baseline() -> SuperGenotype {
+        // Las mismas comisiones del fixture test_n06_baseline_passes_promotion_gate.
+        SuperGenotype::new_baseline(0.0002, 0.0005)
+    }
+
+    fn sobre(generation: u64) -> GenomeEnvelope {
+        GenomeEnvelope {
+            schema_version: SCHEMA_VERSION,
+            generation,
+            created_ms: now_ms(),
+            source: "prueba".to_string(),
+            parent_generation: generation.saturating_sub(1),
+            promotion_reason: "prueba de coherencia".to_string(),
+            genome: baseline(),
+        }
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn escribir_json(dir: &Path, envelope: &GenomeEnvelope) -> TestResult {
+        std::fs::write(
+            dir.join("active.json"),
+            serde_json::to_vec_pretty(envelope)?,
+        )?;
+        Ok(())
+    }
+
+    fn escribir_bin(dir: &Path, envelope: &GenomeEnvelope) -> io::Result<()> {
+        std::fs::write(dir.join("active.bin"), envelope.to_binary_bytes()?)
+    }
+
+    #[test]
+    fn coherencia_par_igual() -> TestResult {
+        let dir = CarpetaTemporal::nueva()?;
+        let envelope = sobre(1);
+        escribir_json(&dir.0, &envelope)?;
+        assert_eq!(ParActivo::leer(&dir.0)?.coherencia()?, Coherencia::SoloUno);
+        escribir_bin(&dir.0, &envelope)?;
+        assert_eq!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Coherente
+        );
+
+        let mut distinto = envelope.clone();
+        distinto.created_ms += 1;
+        escribir_json(&dir.0, &distinto)?;
+        assert!(matches!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Incoherente { detalle } if detalle.starts_with("created_ms")
+        ));
+        distinto.created_ms = envelope.created_ms;
+        distinto.genome.global_leverage += 1.0;
+        escribir_json(&dir.0, &distinto)?;
+        assert!(matches!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Incoherente { detalle } if detalle.starts_with("payload")
+        ));
+
+        let corrupcion = envelope.to_binary_bytes()?;
+        let (mut cabecera, bin) = GenomeEnvelope::decode_binary(&corrupcion)?;
+        cabecera.checksum = compute_sha256(&[]);
+        let json = serde_json::from_slice(&serde_json::to_vec_pretty(&envelope)?)?;
+        assert!(matches!(
+            comparar_par(Some(&json), &bin, &cabecera),
+            Coherencia::Incoherente { detalle } if detalle.starts_with("SHA256")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn coherencia_json_gen1_bin_gen5_incoherente() -> TestResult {
+        let dir = CarpetaTemporal::nueva()?;
+        escribir_json(&dir.0, &sobre(1))?;
+        escribir_bin(&dir.0, &sobre(5))?;
+        assert!(matches!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Incoherente { detalle } if detalle.contains("json_gen=1 bin_gen=5")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn promocion_falla_bin_no_adelanta_json() -> TestResult {
+        let dir = CarpetaTemporal::nueva()?;
+        escribir_json(&dir.0, &sobre(1))?;
+        let json_path = dir.0.join("active.json");
+        let bin_path = dir.0.join("active.bin");
+        let antes = std::fs::read(&json_path)?;
+        std::fs::create_dir(&bin_path)?;
+        let new = sobre(2);
+
+        let result = publish_pair(
+            &dir.0,
+            &serde_json::to_vec_pretty(&new)?,
+            &new.to_binary_bytes()?,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&json_path)?, antes);
+        assert!(bin_path.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn promocion_falla_json_restaura_bin() -> TestResult {
+        let dir = CarpetaTemporal::nueva()?;
+        escribir_bin(&dir.0, &sobre(1))?;
+        let bin_path = dir.0.join("active.bin");
+        let antes = std::fs::read(&bin_path)?;
+        std::fs::create_dir(dir.0.join("active.json"))?;
+        let new = sobre(2);
+
+        let result = publish_pair(
+            &dir.0,
+            &serde_json::to_vec_pretty(&new)?,
+            &new.to_binary_bytes()?,
+            Some(&antes),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&bin_path)?, antes);
+        Ok(())
+    }
+
+    #[test]
+    fn promocion_monotonia_contra_par() -> TestResult {
+        let dir = CarpetaTemporal::nueva()?;
+        escribir_json(&dir.0, &sobre(1))?;
+        escribir_bin(&dir.0, &sobre(5))?;
+        let first = GenomeEnvelope::promote_in(baseline(), "prueba", "bin mayor", &dir.0, None)?;
+        assert_eq!((first.parent_generation, first.generation), (5, 6));
+        assert_eq!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Coherente
+        );
+
+        escribir_json(&dir.0, &sobre(9))?;
+        let second = GenomeEnvelope::promote_in(baseline(), "prueba", "JSON mayor", &dir.0, None)?;
+        assert_eq!((second.parent_generation, second.generation), (9, 10));
+        assert_eq!(
+            ParActivo::leer(&dir.0)?.coherencia()?,
+            Coherencia::Coherente
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn promocion_desde_archivo_elegido() -> TestResult {
+        let root = CarpetaTemporal::nueva()?;
+        let archivo = root.0.join("candidato_A.json");
+        let candidato = baseline();
+        let candidato_bytes = serde_json::to_vec_pretty(&candidato)?;
+        std::fs::write(&archivo, &candidato_bytes)?;
+        let promoted = GenomeEnvelope::promote_file_in_env(
+            &archivo,
+            "validado",
+            "operador-prueba",
+            &root.0,
+            "demo",
+        )?;
+        let candidato_leido: SuperGenotype = serde_json::from_slice(&candidato_bytes)?;
+        assert_eq!(
+            bincode::serialize(&promoted.genome)?,
+            bincode::serialize(&candidato_leido)?
+        );
+        assert_eq!(promoted.source, "manual:archivo");
+        assert!(promoted.promotion_reason.contains("operador-prueba"));
+        assert!(promoted.promotion_reason.contains("validado"));
+        let dest = root.0.join("genomes").join("demo");
+        assert_eq!(ParActivo::leer(&dest)?.coherencia()?, Coherencia::Coherente);
+        assert!(!root.0.join("genomes").join("prod").exists());
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-﻿//! C-F5 · T1-04 y T1-05 de la revisión de la Línea G (Línea C, CL-115):
+//! C-F5 · T1-04 y T1-05 de la revisión de la Línea G (Línea C, CL-115):
 //! qué cierres alimentan el freno de la estrategia.
 //!
 //! El freno contrasta H0 «la estrategia tiene +0,30 R por operación» con la
@@ -152,7 +152,16 @@ fn cl120_el_host_guarda_el_estado_en_un_hilo_aparte() {
     assert!(host.contains("escribir_estado_aprendido(&ruta,&foto);"), "y lo llama el hilo escritor");
     assert!(!host.contains(".expect(\"hilo escritor"), "sin hilo escritor no se cae: se escribe en el bucle");
     assert!(
-        host.contains("drop(tx_estado);ifletOk(escritor)=escritor_estado{let_=escritor.join();}"),
-        "al apagar se espera al escritor"
+        host.contains("drop(tx_estado);ifletOk(escritor)=escritor_estado{recibo.confirmar(\"juntarescritordeestado\",escritor.join().is_ok());}"),
+        "al apagar se espera al escritor y se acredita el resultado"
     );
+    let junta = host.find("drop(tx_estado);").expect("apaga escritor");
+    let guardado = host[junta..]
+        .find("guardar_estado.then_some(||{escribir_estado_aprendido(&ruta_estado,&engine_real.estado_aprendido())})")
+        .map(|i| junta + i)
+        .expect("el cierre pide la ultima escritura al escritor unico");
+    let publica = host
+        .find("linea_recibo_apagado(&recibo,conteos,epoch_ms_host())")
+        .expect("publica recibo");
+    assert!(junta < guardado && guardado < publica);
 }
