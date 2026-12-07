@@ -404,9 +404,10 @@ pub fn decidir_arranque_pico(rutas: &RutasPico) -> ArranquePico {
             CargaPico::Ausente
         }
         (CargaPico::Leido(p), EstadoMarca::Vigente) => CargaPico::Leido(p),
-        (CargaPico::Ausente, EstadoMarca::Ausente | EstadoMarca::LegadoV2 | EstadoMarca::Vigente) => {
-            CargaPico::Ausente
-        }
+        (
+            CargaPico::Ausente,
+            EstadoMarca::Ausente | EstadoMarca::LegadoV2 | EstadoMarca::Vigente,
+        ) => CargaPico::Ausente,
     };
     let rearmar_stops = matches!(carga, CargaPico::Ausente) && estado_marca == EstadoMarca::Vigente;
     ArranquePico {
@@ -1184,10 +1185,8 @@ mod tests {
     fn dir_temporal_pico(caso: &str) -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "tg_drawdown_{caso}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tg_drawdown_{caso}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("crear dir temporal");
         dir
@@ -1199,7 +1198,10 @@ mod tests {
     ) -> std::sync::Arc<quantum_arena::GlobalArena> {
         use std::sync::atomic::Ordering;
         let arena = quantum_arena::GlobalArena::build_in_own_stack(equity);
-        arena.config.dimensionable_derivado.store(true, Ordering::Release);
+        arena
+            .config
+            .dimensionable_derivado
+            .store(true, Ordering::Release);
         arena.capital_incompleto.store(false, Ordering::Release);
         arena.unified_capital.store(equity, Ordering::Relaxed);
         preparar_ambito_del_pico(&arena);
@@ -1265,8 +1267,16 @@ mod tests {
         let vista = vista_del_freno(&arena).expect("vista lista al publicar equity real");
         assert!(vista.lista);
         assert!(!vista.pico_ilegible);
-        assert!((vista.pico - equity_real).abs() < 1e-9, "pico={}", vista.pico);
-        assert!((vista.equity - equity_real).abs() < 1e-9, "eq={}", vista.equity);
+        assert!(
+            (vista.pico - equity_real).abs() < 1e-9,
+            "pico={}",
+            vista.pico
+        );
+        assert!(
+            (vista.equity - equity_real).abs() < 1e-9,
+            "eq={}",
+            vista.equity
+        );
         assert!(!freno_duro(&arena, vista.pico, vista.equity).echado());
 
         let mut riesgo = crate::RiskEngine::new(equity_real);
@@ -1290,7 +1300,9 @@ mod tests {
         assert_eq!(arranque_inicial.carga, CargaPico::Ausente);
         let arena_inicial = preparar_arena_plano(equity_arranque, &arranque_inicial);
         publicar_equity_del_freno(&arena_inicial, Some(pico_guardado));
-        let pico_subido = vista_del_freno(&arena_inicial).expect("vista tras ganancia").pico;
+        let pico_subido = vista_del_freno(&arena_inicial)
+            .expect("vista tras ganancia")
+            .pico;
         assert!((pico_subido - pico_guardado).abs() < 1e-9);
         guardar_pico(&rutas.pico, pico_subido).expect("persistir pico valido");
         guardar_marca_definicion(&rutas.marca).expect("persistir marca vigente");
@@ -1324,7 +1336,10 @@ mod tests {
         // Sin archivo de pico y con .definicion corrupta: en M devolvia Ausente y rearmar_stops=true; debe fallar cerrado.
         std::fs::write(&rutas.marca, "definicion corrupta\n").expect("escribir marca corrupta");
         let def_corrupta_sin_pico = decidir_arranque_pico(&rutas);
-        assert!(matches!(def_corrupta_sin_pico.carga, CargaPico::Ilegible(_)));
+        assert!(matches!(
+            def_corrupta_sin_pico.carga,
+            CargaPico::Ilegible(_)
+        ));
         assert!(!def_corrupta_sin_pico.rearmar_stops);
 
         guardar_pico(&rutas.pico, 1655.80).expect("escribir pico");

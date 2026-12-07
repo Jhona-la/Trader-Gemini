@@ -501,13 +501,22 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
             None => std::fs::remove_file(&rutas.marca).unwrap(),
         }
         let a = drawdown::decidir_arranque_pico(&rutas);
-        assert_eq!(a.carga, CargaPico::Ausente, "legado {legado:?}: adoptado o bloqueado ({:?})", a.carga);
+        assert_eq!(
+            a.carga,
+            CargaPico::Ausente,
+            "legado {legado:?}: adoptado o bloqueado ({:?})",
+            a.carga
+        );
         assert!(!a.rearmar_stops, "legado {legado:?}: rearmo los stops");
         assert!(!drawdown::marca_vigente(&rutas.marca));
     }
     std::fs::write(&rutas.marca, "marca de definicion corrupta\n").unwrap();
     let corrupta = drawdown::decidir_arranque_pico(&rutas);
-    assert!(matches!(corrupta.carga, CargaPico::Ilegible(_)), "marca corrupta no fallo cerrado: {:?}", corrupta.carga);
+    assert!(
+        matches!(corrupta.carga, CargaPico::Ilegible(_)),
+        "marca corrupta no fallo cerrado: {:?}",
+        corrupta.carga
+    );
     assert!(!corrupta.rearmar_stops, "marca corrupta: rearmo los stops");
     // Con el pico ilegible, Risk no admite entradas (veto) aunque el capital sea el mismo.
     m.arena.pico_ilegible.store(true, Ordering::Relaxed);
