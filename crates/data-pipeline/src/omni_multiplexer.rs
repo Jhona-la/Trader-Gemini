@@ -914,6 +914,14 @@ pub enum FundingNoPublicado {
     Adelantada { adelanto_ms: u64 },
 }
 
+fn texto(c: &[u8]) -> Option<&str> {
+    std::str::from_utf8(c).ok()
+}
+
+fn columnas(f: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+    f.split(|&b| b == b',')
+}
+
 /// Tasa (`funding_rate`) de la fila de funding más reciente de `csv`, si está
 /// dentro de la ventana de frescura.
 ///
@@ -925,7 +933,6 @@ pub enum FundingNoPublicado {
 /// cabecera deja el archivo en [`FundingNoPublicado::Ilegible`]: no se
 /// publica una tasa dudosa ni se cae a una fila anterior.
 pub fn funding_okx_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, FundingNoPublicado> {
-    let texto = |c: &[u8]| std::str::from_utf8(c).ok();
     let mut filas = csv
         .split(|&b| b == b'\n')
         .map(|f| f.strip_suffix(b"\r").unwrap_or(f));
@@ -1091,8 +1098,6 @@ pub fn carpeta_externas() -> PathBuf {
 /// trae las cuatro columnas de la cabecera: la última línea sin salto es una
 /// fila a medias y todavía no cuenta.
 pub fn dvol_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, DvolNoPublicado> {
-    let columnas = |fila: &[u8]| fila.split(|&b| b == b',');
-    let texto = |c: &[u8]| std::str::from_utf8(c).ok();
     let mut filas = csv
         .split(|&b| b == b'\n')
         .map(|f| f.strip_suffix(b"\r").unwrap_or(f));
