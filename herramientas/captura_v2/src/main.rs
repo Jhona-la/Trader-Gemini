@@ -10,6 +10,7 @@ mod gate;
 mod inyeccion;
 mod l2;
 mod public_l2;
+mod retorno_tgll;
 mod salidafallo;
 mod store;
 // The standalone CLI uses the sequential decoder only.
@@ -2714,29 +2715,34 @@ fn finish_capture<D: Disk>(p: FinishParts, disk: &D) {
     ctl.fin_listo(code, incomplete_close);
 }
 
+fn decode_tgll2_strict(input: impl Read, output: impl Write) -> io::Result<tgll2::Report> {
+    // Keep the decoder's read-ahead available for the EOF check.
+    let mut input = BufReader::new(input);
+    let r = tgll2::decode_buffered(&mut input, output)?;
+    let mut extra = [0; 1];
+    loop {
+        match input.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TGLL0002: datos despues de la cola",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(r)
+}
+
 fn decode_cli_input(mut input: impl Read, output: impl Write) -> io::Result<(u64, u64, String)> {
     let mut magic = [0; tgll2::MAGIC.len()];
     input.read_exact(&mut magic)?;
     // Replay the header so each decoder validates the complete stream.
     let input = magic.as_slice().chain(input);
     if &magic == tgll2::MAGIC {
-        // Keep the decoder's read-ahead available for the EOF check.
-        let mut input = BufReader::new(input);
-        let r = tgll2::decode_buffered(&mut input, output)?;
-        let mut extra = [0; 1];
-        loop {
-            match input.read(&mut extra) {
-                Ok(0) => break,
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TGLL0002: datos despues de la cola",
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        let r = decode_tgll2_strict(input, output)?;
         Ok((r.lines, r.raw_bytes, r.raw_sha256))
     } else {
         // Keep the legacy decoder's diagnostic for an unknown header.
@@ -2744,6 +2750,40 @@ fn decode_cli_input(mut input: impl Read, output: impl Write) -> io::Result<(u64
         Ok((r.lines, r.raw_bytes, r.raw_sha256))
     }
 }
+
+fn cli_retorno_tgll(args: &[String]) -> CaptureResult<()> {
+    let [input, output, level, window, block] = args else {
+        return Err(io::Error::other(RETORNO_TGLL_USAGE).into());
+    };
+    if !level.starts_with("zstd_level=")
+        || !window.starts_with("window_log=")
+        || !block.starts_with("block_raw_bytes=")
+    {
+        return Err(io::Error::other(RETORNO_TGLL_USAGE).into());
+    }
+    let p = codec_params(&args[2..])?;
+    if p.block_raw_bytes == 0 {
+        return Err(io::Error::other("block_raw_bytes debe ser mayor que cero").into());
+    }
+    let r = retorno_tgll::convert(Path::new(input), Path::new(output), p)?;
+    println!(
+        "{}",
+        json!({
+            "input": input,
+            "output": output,
+            "rows": r.lines,
+            "raw_bytes": r.raw_bytes,
+            "raw_sha256": r.raw_sha256,
+            "zstd_level": p.zstd_level,
+            "window_log": p.window_log,
+            "block_raw_bytes": p.block_raw_bytes,
+        })
+    );
+    Ok(())
+}
+
+const RETORNO_TGLL_USAGE: &str =
+    "usage: captura_v2 retorno-tgll1 <in.tgll2> <out.tgll> zstd_level=N window_log=N block_raw_bytes=N";
 
 fn cli_codec(cmd: &str, args: &[String]) -> CaptureResult<()> {
     match (cmd, args) {
@@ -2796,7 +2836,8 @@ fn main() -> std::process::ExitCode {
     let result = match args.get(1).map(String::as_str) {
         Some("capture") => return run_capture(&args[2..]),
         Some(cmd @ ("encode" | "decode" | "verify")) => cli_codec(cmd, &args[2..]).map(|_| 0u8),
-        _ => Err(io::Error::other("usage: captura_v2 <capture|encode|decode|verify> ...").into()),
+        Some("retorno-tgll1") => cli_retorno_tgll(&args[2..]).map(|_| 0u8),
+        _ => Err(io::Error::other("usage: captura_v2 <capture|encode|decode|verify|retorno-tgll1> ...").into()),
     };
     match result {
         Ok(code) => std::process::ExitCode::from(code),
