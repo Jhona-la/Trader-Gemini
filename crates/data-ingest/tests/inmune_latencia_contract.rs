@@ -54,14 +54,22 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     assert_eq!(asignaciones, 1, "latency_strikes sólo cambia por ciclo.aplicar en el tramo");
     // Los avisos de «conservados» sólo salen cuando el ciclo conserva.
     assert!(t.contains("letconserva=ciclo==data_ingest::edad_feed::CicloStrikes::Conserva;"));
-    assert!(t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0&&!reloj_sin_evidencia{"));
-    assert!(t.contains("ifconserva&&feed_avanza&&!stalled&&!reloj_sin_evidencia&&!posible_red_media{"));
+    assert!(
+        t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0&&!reloj_sin_evidencia{")
+    );
+    assert!(
+        t.contains("ifconserva&&feed_avanza&&!stalled&&!reloj_sin_evidencia&&!posible_red_media{")
+    );
 }
 
 #[test]
 fn i3a_los_eventos_publicos_alimentan_la_frescura() {
     let h = compacto(HOST);
-    let t = tramo(&h, "letmuestra_publica=ifevent_time>0&&es_publico{", "quantum_arena::feed_health::clear();");
+    let t = tramo(
+        &h,
+        "letmuestra_publica=ifevent_time>0&&es_publico{",
+        "quantum_arena::feed_health::clear();",
+    );
     assert!(t.contains(".ws_eventos_publicos.fetch_add(1,Ordering::Relaxed).wrapping_add(1);"));
 }
 

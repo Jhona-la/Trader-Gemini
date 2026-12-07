@@ -192,7 +192,11 @@ impl EdadAcotada {
         espera_local: Duration,
     ) -> Option<Self> {
         let medir = |correccion| {
-            EdadEvento::medir(sello_ms, proyeccion_ms.saturating_add(correccion), espera_local)
+            EdadEvento::medir(
+                sello_ms,
+                proyeccion_ms.saturating_add(correccion),
+                espera_local,
+            )
         };
         let maxima = medir(*correcciones.end());
         let minima = medir(*correcciones.start());

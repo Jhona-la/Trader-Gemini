@@ -8,11 +8,19 @@
 
 use data_ingest::edad_feed::{decidir_freno_latencia, DecisionFrenoLatencia, RACHA_KILL_SWITCH};
 
-const HOST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/bin/god_engine.rs"));
+const HOST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src/bin/god_engine.rs"
+));
 
 /// Copia del lazo en línea de main (`consecutive_slow_ticks` como i64).
 /// Devuelve (latency_panic, racha, aviso KILL_SWITCH, aviso LATENCY_PANIC).
-fn regla_de_main(event_time: i64, latency_ms: i64, panic_threshold: i64, racha: i64) -> (bool, i64, bool, bool) {
+fn regla_de_main(
+    event_time: i64,
+    latency_ms: i64,
+    panic_threshold: i64,
+    racha: i64,
+) -> (bool, i64, bool, bool) {
     let mut consecutive_slow_ticks = racha;
     let mut latency_panic = false;
     let mut aviso_ks = false;
@@ -44,7 +52,10 @@ fn t3_con_latencia_real_alta_veta() {
     assert!(d.vetar_entradas, "un dato de 12 s no abre posiciones");
     assert!(d.evento_lento);
     assert_eq!(d.racha, 1);
-    assert!(!d.armar_kill_switch, "un solo evento no arma el kill-switch");
+    assert!(
+        !d.armar_kill_switch,
+        "un solo evento no arma el kill-switch"
+    );
     // Un ms por encima del umbral ya veta; el umbral exacto no (estricto).
     assert!(decidir_freno_latencia(true, Some(UMBRAL + 1), UMBRAL, 0).vetar_entradas);
     assert!(!decidir_freno_latencia(true, Some(UMBRAL), UMBRAL, 0).vetar_entradas);
@@ -56,7 +67,12 @@ fn t3_con_latencia_sana_no_veta() {
         let d = decidir_freno_latencia(true, Some(edad), UMBRAL, 0);
         assert_eq!(
             d,
-            DecisionFrenoLatencia { vetar_entradas: false, racha: 0, armar_kill_switch: false, evento_lento: false },
+            DecisionFrenoLatencia {
+                vetar_entradas: false,
+                racha: 0,
+                armar_kill_switch: false,
+                evento_lento: false
+            },
             "edad {edad} ms"
         );
     }
@@ -92,7 +108,10 @@ fn t3_el_rearme_queda_como_hoy() {
     assert_eq!(sano.racha, 0);
     assert!(!sano.vetar_entradas);
     // Y vuelve a contar desde 1.
-    assert_eq!(decidir_freno_latencia(true, Some(8_000), UMBRAL, sano.racha).racha, 1);
+    assert_eq!(
+        decidir_freno_latencia(true, Some(8_000), UMBRAL, sano.racha).racha,
+        1
+    );
 }
 
 #[test]
@@ -107,7 +126,23 @@ fn t3_la_cola_local_veta_por_edad_total() {
 #[test]
 fn t3_barrido_identico_a_la_regla_de_main() {
     let umbrales = [0_i64, 50, 3_141, UMBRAL, 10_000];
-    let edades = [i64::MIN, -10_000, -1, 0, 1, 49, 50, 51, 3_141, 3_142, 6_945, 6_946, 9_999, 10_001, i64::MAX];
+    let edades = [
+        i64::MIN,
+        -10_000,
+        -1,
+        0,
+        1,
+        49,
+        50,
+        51,
+        3_141,
+        3_142,
+        6_945,
+        6_946,
+        9_999,
+        10_001,
+        i64::MAX,
+    ];
     let rachas = [0_u32, 1, 8, 9, 10, 11, 1_000];
     for &u in &umbrales {
         for &e in &edades {

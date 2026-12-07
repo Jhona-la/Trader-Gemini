@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 
 const PERIODO: u64 = 15_000;
 const S0: i64 = 1_794_000_000_000;
-const HOST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/bin/god_engine.rs"));
+const HOST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src/bin/god_engine.rs"
+));
 
 /// Mundo sintético: el monótono avanza igual que el servidor; desde la
 /// muestra `salto_desde` el reloj del servidor salta `salto_ms`.
@@ -37,11 +40,20 @@ struct Mundo {
 
 impl Mundo {
     fn nuevo(salto_desde: u64, salto_ms: i64) -> Self {
-        Self { base: Instant::now() + Duration::from_secs(1), salto_desde, salto_ms }
+        Self {
+            base: Instant::now() + Duration::from_secs(1),
+            salto_desde,
+            salto_ms,
+        }
     }
 
     fn servidor_en(&self, t_ms: u64, k: u64) -> i64 {
-        S0 + t_ms as i64 + if k >= self.salto_desde { self.salto_ms } else { 0 }
+        S0 + t_ms as i64
+            + if k >= self.salto_desde {
+                self.salto_ms
+            } else {
+                0
+            }
     }
 
     /// Muestra `k` del sincronizador con ida y vuelta `rtt`.
@@ -58,7 +70,13 @@ impl Mundo {
         let medio = self.base + Duration::from_millis(t);
         let mitad = Duration::from_millis(rtt / 2);
         let pared = (srv - 270) as u64;
-        match e.procesar(pared - rtt / 2, pared + rtt / 2, srv as u64, medio - mitad, medio + mitad) {
+        match e.procesar(
+            pared - rtt / 2,
+            pared + rtt / 2,
+            srv as u64,
+            medio - mitad,
+            medio + mitad,
+        ) {
             Some(m) => m,
             None => panic!("muestra representable (k = {k})"),
         }
@@ -116,12 +134,18 @@ fn r2_salto_en_caliente_de_7s_con_red_sana_se_corrige_en_2_min() {
     // Dentro de la ventana manda la mejor muestra; a igual RTT, la última: 1 muestra basta.
     c = m.medir(&mut e, 480, 200).correccion_ms.unwrap_or(c);
     let rr = m.red_reloj(ancla, 480, c, 200);
-    assert!((0..=200).contains(&rr), "15 s después del salto: red+reloj {rr} ms");
+    assert!(
+        (0..=200).contains(&rr),
+        "15 s después del salto: red+reloj {rr} ms"
+    );
     for k in 481..=488 {
         c = m.medir(&mut e, k, 200).correccion_ms.unwrap_or(c);
     }
     let rr = m.red_reloj(ancla, 488, c, 200);
-    assert!((0..=200).contains(&rr), "2 min después del salto: red+reloj {rr} ms");
+    assert!(
+        (0..=200).contains(&rr),
+        "2 min después del salto: red+reloj {rr} ms"
+    );
 }
 
 #[test]
@@ -139,7 +163,10 @@ fn r3_wifi_con_rtt_400_sostenido_no_congela_el_reloj() {
     }
     // Ventana renovada (8 muestras de 400 ms): la corrección sigue al servidor.
     let rr = m.red_reloj(ancla, 48, c, 400);
-    assert!((0..=400).contains(&rr), "2 min con RTT 400 tras el salto: red+reloj {rr} ms");
+    assert!(
+        (0..=400).contains(&rr),
+        "2 min con RTT 400 tras el salto: red+reloj {rr} ms"
+    );
 }
 
 #[test]
@@ -148,19 +175,39 @@ fn r4_un_pico_de_rtt_no_mueve_la_correccion_si_hay_una_muestra_mejor() {
     let mut reloj = con_ventana();
     reloj.fijar_ancla(S0, m.base);
     assert!(reloj.evidencia_proyeccion().is_none());
-    assert_eq!(m.medir_con_sesgo(&mut reloj, 1, 200, -10).correccion_ms, Some(-10));
+    assert_eq!(
+        m.medir_con_sesgo(&mut reloj, 1, 200, -10).correccion_ms,
+        Some(-10)
+    );
     // El intervalo del pico aún es compatible con la medición de mejor RTT.
-    assert_eq!(m.medir_con_sesgo(&mut reloj, 2, 9_000, 4_400).correccion_ms, Some(-10));
-    assert_eq!(m.medir_con_sesgo(&mut reloj, 3, 200, -12).correccion_ms, Some(-12));
+    assert_eq!(
+        m.medir_con_sesgo(&mut reloj, 2, 9_000, 4_400).correccion_ms,
+        Some(-10)
+    );
+    assert_eq!(
+        m.medir_con_sesgo(&mut reloj, 3, 200, -12).correccion_ms,
+        Some(-12)
+    );
 
     reloj.activar_ventana_rtt_min(2);
     m.medir_con_sesgo(&mut reloj, 4, 100, 1);
-    assert_eq!(m.medir_en(&mut reloj, 5, PERIODO * 4 + 1_000, 300, 2).correccion_ms, Some(1));
-    assert_eq!(m.medir_en(&mut reloj, 6, PERIODO * 4 + 2_000, 300, 3).correccion_ms, Some(3));
+    assert_eq!(
+        m.medir_en(&mut reloj, 5, PERIODO * 4 + 1_000, 300, 2)
+            .correccion_ms,
+        Some(1)
+    );
+    assert_eq!(
+        m.medir_en(&mut reloj, 6, PERIODO * 4 + 2_000, 300, 3)
+            .correccion_ms,
+        Some(3)
+    );
 
     reloj.activar_ventana_rtt_min(0);
     m.medir_con_sesgo(&mut reloj, 7, 6, 5);
-    assert_eq!(m.medir_con_sesgo(&mut reloj, 8, 50, 6).correccion_ms, Some(6));
+    assert_eq!(
+        m.medir_con_sesgo(&mut reloj, 8, 50, 6).correccion_ms,
+        Some(6)
+    );
 }
 
 #[test]
@@ -197,11 +244,22 @@ fn r5_apagada_es_identica_al_kalman_de_main() {
         let antes = pared.sample_count;
         let off = pared.update(pared_ms - rtt / 2, pared_ms + rtt / 2, srv as u64);
         let medio = m.base + Duration::from_millis(t);
-        let proyeccion = execution_engine::ntp::proyeccion_srv(ancla, medio.saturating_duration_since(ancla_mono));
+        let proyeccion = execution_engine::ntp::proyeccion_srv(
+            ancla,
+            medio.saturating_duration_since(ancla_mono),
+        );
         let cruda = execution_engine::ntp::correccion_vs_proyeccion(srv, proyeccion) as f64;
         let corr = proy.update_contra_proyeccion(rtt, cruda);
-        assert_eq!(real.offset_pared_ms, off.unwrap_or(i64::MIN), "pared, k = {k}");
-        assert_eq!(real.aceptada, pared.sample_count > antes, "aceptada, k = {k}");
+        assert_eq!(
+            real.offset_pared_ms,
+            off.unwrap_or(i64::MIN),
+            "pared, k = {k}"
+        );
+        assert_eq!(
+            real.aceptada,
+            pared.sample_count > antes,
+            "aceptada, k = {k}"
+        );
         assert_eq!(real.correccion_ms, corr, "corrección, k = {k}");
     }
 }
@@ -219,13 +277,24 @@ fn r6_apagada_el_salto_en_caliente_sigue_como_en_main() {
         c = m.medir(&mut e, k, 200).correccion_ms.unwrap_or(c);
     }
     let rr = m.red_reloj(S0, 488, c, 200);
-    assert!(rr > 6_000, "con el Kalman de main el salto sigue en la edad: {rr} ms");
+    assert!(
+        rr > 6_000,
+        "con el Kalman de main el salto sigue en la edad: {rr} ms"
+    );
 }
 
 #[test]
 fn r7_la_variable_solo_se_enciende_con_1_o_true() {
     assert_eq!(ENV_RELOJ_VENTANA_RTT_MIN, "TG_RELOJ_VENTANA_RTT_MIN");
-    for apagado in [None, Some(""), Some("0"), Some("false"), Some("si"), Some("yes"), Some("2")] {
+    for apagado in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("si"),
+        Some("yes"),
+        Some("2"),
+    ] {
         assert!(!ventana_rtt_min_pedida(apagado), "{apagado:?}");
     }
     for encendido in [Some("1"), Some("true"), Some(" TRUE "), Some("True")] {
@@ -258,7 +327,10 @@ fn r9_fijar_ancla_vacia_la_ventana() {
         Some(Duration::from_millis(100)),
     );
     // Ancla nueva 500 ms adelantada: las crudas viejas eran contra otra ancla.
-    e.fijar_ancla(S0 + PERIODO as i64 * 4 + 500, m.base + Duration::from_millis(PERIODO * 4));
+    e.fijar_ancla(
+        S0 + PERIODO as i64 * 4 + 500,
+        m.base + Duration::from_millis(PERIODO * 4),
+    );
     assert!(e.evidencia_proyeccion().is_none());
     let c = m.medir(&mut e, 5, 300).correccion_ms;
     assert_eq!(c, Some(-500), "la primera muestra tras el reanclaje manda");
@@ -281,6 +353,8 @@ fn r10_el_host_solo_la_enciende_con_la_variable() {
         1,
         "un solo sitio la enciende, dentro del if"
     );
-    assert!(h.contains("ifventana_rtt_min&&execution_engine::ntp::merece_linea_por_minuto(muestras_vistas)"));
+    assert!(h.contains(
+        "ifventana_rtt_min&&execution_engine::ntp::merece_linea_por_minuto(muestras_vistas)"
+    ));
     assert!(HOST.contains("[RELOJ-VIVO] generación {}: corrección de la proyección {} ms"));
 }

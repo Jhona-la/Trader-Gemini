@@ -88,8 +88,15 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
         "MuestraPublicaLatencia::publicar(publica,es_publico,muestra_publica);",
         "ifmuestra_publica.is_some(){",
     ] {
-        assert!(cuerpo.contains(publicacion), "{publicacion} requiere un evento público");
-        assert_eq!(compacto.matches(publicacion).count(), 1, "publicación duplicada: {publicacion}");
+        assert!(
+            cuerpo.contains(publicacion),
+            "{publicacion} requiere un evento público"
+        );
+        assert_eq!(
+            compacto.matches(publicacion).count(),
+            1,
+            "publicación duplicada: {publicacion}"
+        );
     }
 }
 

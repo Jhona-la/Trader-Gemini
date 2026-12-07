@@ -314,16 +314,27 @@ impl VentanaRttMin {
     }
 
     fn empujar(&mut self, muestra: MuestraProyeccion, enviado: Instant) -> Option<i64> {
-        if self.muestras.back().is_some_and(|ultima| enviado < ultima.recibido) {
+        if self
+            .muestras
+            .back()
+            .is_some_and(|ultima| enviado < ultima.recibido)
+        {
             return None;
         }
-        let horizonte =
-            PERIODO_SINCRONIZACION.saturating_mul(u32::try_from(self.capacidad).unwrap_or(u32::MAX));
+        let horizonte = PERIODO_SINCRONIZACION
+            .saturating_mul(u32::try_from(self.capacidad).unwrap_or(u32::MAX));
         self.muestras.retain(|anterior| {
-            muestra.recibido.saturating_duration_since(anterior.recibido) < horizonte
+            muestra
+                .recibido
+                .saturating_duration_since(anterior.recibido)
+                < horizonte
         });
         // Una respuesta incompatible invalida las estimaciones de la época anterior.
-        if self.muestras.iter().any(|anterior| !muestra.compatible(*anterior)) {
+        if self
+            .muestras
+            .iter()
+            .any(|anterior| !muestra.compatible(*anterior))
+        {
             self.vaciar();
         }
         if self.muestras.is_empty() {
@@ -440,18 +451,21 @@ impl EstadoReloj {
                     let minima_ms = correccion_vs_proyeccion(
                         servidor,
                         proyeccion_srv(ancla_srv, recibido.checked_duration_since(ancla_mono)?),
-                    ).saturating_sub(1);
-                    let maxima_ms = correccion_vs_proyeccion(
-                        servidor,
-                        proyeccion_srv(ancla_srv, desde_ancla),
-                    ).saturating_add(1);
-                    v.empujar(MuestraProyeccion {
-                        recibido,
-                        rtt: hasta_recibo,
-                        correccion_ms: cruda_ms,
-                        minima_ms,
-                        maxima_ms,
-                    }, enviado)
+                    )
+                    .saturating_sub(1);
+                    let maxima_ms =
+                        correccion_vs_proyeccion(servidor, proyeccion_srv(ancla_srv, desde_ancla))
+                            .saturating_add(1);
+                    v.empujar(
+                        MuestraProyeccion {
+                            recibido,
+                            rtt: hasta_recibo,
+                            correccion_ms: cruda_ms,
+                            minima_ms,
+                            maxima_ms,
+                        },
+                        enviado,
+                    )
                 }
                 None => filtro.update_contra_proyeccion(rtt_monotono, cruda_ms as f64),
             }

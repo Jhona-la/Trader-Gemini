@@ -1,5 +1,6 @@
 use data_ingest::edad_feed::{
-    ciclo_strikes, ciclo_strikes_acotado, decidir_freno_latencia, EdadAcotada, EdadEvento, RACHA_KILL_SWITCH,
+    ciclo_strikes, ciclo_strikes_acotado, decidir_freno_latencia, EdadAcotada, EdadEvento,
+    RACHA_KILL_SWITCH,
 };
 use execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS;
 use execution_engine::ntp::{
@@ -35,9 +36,18 @@ fn medir(
     let transcurrido = PERIODO_SINCRONIZACION * turno;
     let enviado = base + transcurrido;
     let recibido = enviado + Duration::from_millis(ida + vuelta);
-    let servidor = proyeccion_srv(EPOCH, transcurrido + Duration::from_millis(ida)) + correccion_real;
+    let servidor =
+        proyeccion_srv(EPOCH, transcurrido + Duration::from_millis(ida)) + correccion_real;
     // RTT de pared nulo para que una cota tomada de ese reloj falle.
-    reloj.procesar(EPOCH as u64, EPOCH as u64, servidor as u64, enviado, recibido).unwrap();
+    reloj
+        .procesar(
+            EPOCH as u64,
+            EPOCH as u64,
+            servidor as u64,
+            enviado,
+            recibido,
+        )
+        .unwrap();
     recibido
 }
 
@@ -70,15 +80,24 @@ fn comprobar_asimetria(ida: u64, vuelta: u64, exceso_real: i64) {
     assert_eq!(evidencia.antiguedad_ultima(recibido), Some(Duration::ZERO));
     let red_real = UMBRAL + exceso_real;
     let puntual_r1 = red_real + evidencia.correccion_ms();
-    assert!(puntual_r1 <= UMBRAL, "el punto sin cota del r1 clasifica el dato atrasado como sano");
-    assert_eq!(ciclo_strikes(puntual_r1, 0, UMBRAL as u64, false, false).aplicar(0), 0);
+    assert!(
+        puntual_r1 <= UMBRAL,
+        "el punto sin cota del r1 clasifica el dato atrasado como sano"
+    );
+    assert_eq!(
+        ciclo_strikes(puntual_r1, 0, UMBRAL as u64, false, false).aplicar(0),
+        0
+    );
 
     let mut strikes = 0;
     let mut racha = 0;
     for ciclo in 0..STRIKES_PARA_LATCH {
         let ahora = recibido + Duration::from_millis(PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
         let edad = edad_ws(evidencia, base, ahora, 0, red_real);
-        assert!(edad.maxima.red_reloj_ms >= red_real, "el RTT de pared no acota la asimetría");
+        assert!(
+            edad.maxima.red_reloj_ms >= red_real,
+            "el RTT de pared no acota la asimetría"
+        );
         assert!(edad.red_minima_ms <= red_real);
         assert!(evidencia.compatible_en(reloj.evidencia_proyeccion().unwrap(), ahora));
         for _ in 0..RACHA_KILL_SWITCH {
@@ -123,12 +142,20 @@ fn salto_con_muestra_vieja_preferida_no_dispara_latch_con_feed_sano() {
         let ahora = recibido + Duration::from_millis(PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
         let edad = edad_ws(nueva, base, ahora, salto, RED_SANA);
         assert!(edad.maxima.red_reloj_ms >= RED_SANA);
-        assert!(!decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, 0).vetar_entradas);
+        assert!(
+            !decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, 0).vetar_entradas
+        );
         strikes = ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(strikes);
         strikes_r1 = ciclo_strikes(puntual_r1, 0, UMBRAL as u64, false, false).aplicar(strikes_r1);
     }
-    assert_eq!(strikes, 0, "la muestra nueva acota el feed sano durante la recuperación");
-    assert_eq!(strikes_r1, STRIKES_PARA_LATCH, "la menor RTT histórica disparaba el latch");
+    assert_eq!(
+        strikes, 0,
+        "la muestra nueva acota el feed sano durante la recuperación"
+    );
+    assert_eq!(
+        strikes_r1, STRIKES_PARA_LATCH,
+        "la menor RTT histórica disparaba el latch"
+    );
 }
 
 #[test]
@@ -138,7 +165,9 @@ fn reloj_ausente_o_vencido_veta_y_conserva_strikes_hasta_evidencia_sana() {
     let recibido = medir(&mut reloj, base, 0, 110, 110, 0);
     let vieja = reloj.evidencia_proyeccion().unwrap();
     let vencimiento = recibido + PERIODO_SINCRONIZACION;
-    assert!(vieja.correcciones_vigentes(vencimiento - Duration::from_millis(1)).is_some());
+    assert!(vieja
+        .correcciones_vigentes(vencimiento - Duration::from_millis(1))
+        .is_some());
     assert_eq!(vieja.correcciones_vigentes(vencimiento), None);
     assert!(!vieja.compatible_en(vieja, vencimiento));
     for con_sello in [false, true] {
@@ -148,16 +177,25 @@ fn reloj_ausente_o_vencido_veta_y_conserva_strikes_hasta_evidencia_sana() {
         assert!(!freno.armar_kill_switch);
     }
     let previos = STRIKES_PARA_LATCH - 1;
-    assert_eq!(ciclo_strikes_acotado(None, UMBRAL as u64, true, false).aplicar(previos), previos);
+    assert_eq!(
+        ciclo_strikes_acotado(None, UMBRAL as u64, true, false).aplicar(previos),
+        previos
+    );
     let recibido = medir(&mut reloj, base, 1, 110, 110, 0);
     let nueva = reloj.evidencia_proyeccion().unwrap();
-    assert!(!vieja.compatible_en(nueva, recibido), "la respuesta actual no renueva el evento");
+    assert!(
+        !vieja.compatible_en(nueva, recibido),
+        "la respuesta actual no renueva el evento"
+    );
     let edad = edad_ws(nueva, base, recibido, 0, RED_SANA);
     assert!(
         !decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, RACHA_KILL_SWITCH)
             .vetar_entradas
     );
-    assert_eq!(ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(previos), 0);
+    assert_eq!(
+        ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(previos),
+        0
+    );
 }
 
 #[test]
@@ -166,7 +204,12 @@ fn un_intervalo_que_admite_red_lenta_arma_el_latch_con_feed_sano() {
     // El Consejo acepta el aplanado al cruzar el umbral en estos tres casos.
     let escenarios = [
         ("INTERVALO_CRUZA_UMBRAL_FEED_SANO", 450, UMBRAL - 400, 0),
-        ("SALTO_YA_OBSERVADO_FEED_SANO_CERCA_UMBRAL", 115, UMBRAL - 50, SALTO_PROYECCION_MS),
+        (
+            "SALTO_YA_OBSERVADO_FEED_SANO_CERCA_UMBRAL",
+            115,
+            UMBRAL - 50,
+            SALTO_PROYECCION_MS,
+        ),
         ("AMPLIO_AUTOR", 4_500, RED_SANA, 0),
     ];
     for (caso, tramo_rtt, red_real, correccion_real) in escenarios {
@@ -183,11 +226,18 @@ fn un_intervalo_que_admite_red_lenta_arma_el_latch_con_feed_sano() {
 
         let mut strikes = 0;
         for ciclo in 0..STRIKES_PARA_LATCH {
-            let ahora = recibido + Duration::from_millis(PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
+            let ahora =
+                recibido + Duration::from_millis(PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
             let edad = edad_ws(evidencia, base, ahora, correccion_real, red_real);
-            assert!(edad.red_minima_ms <= red_real && edad.maxima.red_reloj_ms > UMBRAL, "{caso}");
-            assert!(decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, 0).vetar_entradas);
-            strikes = ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(strikes);
+            assert!(
+                edad.red_minima_ms <= red_real && edad.maxima.red_reloj_ms > UMBRAL,
+                "{caso}"
+            );
+            assert!(
+                decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, 0).vetar_entradas
+            );
+            strikes =
+                ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(strikes);
             assert_eq!(strikes, ciclo + 1, "{caso}: costo aceptado por el Consejo");
         }
         assert_eq!(strikes, STRIKES_PARA_LATCH, "{caso}: latch armado");
@@ -201,7 +251,13 @@ fn salto_antes_de_la_respuesta_conserva_el_latch_de_m() {
     kalman.fijar_ancla(EPOCH, base);
     let recibido = medir(&mut ventana, base, 0, 110, 110, 0);
     let punto_m = kalman
-        .procesar(EPOCH as u64, EPOCH as u64, (EPOCH + 110) as u64, base, recibido)
+        .procesar(
+            EPOCH as u64,
+            EPOCH as u64,
+            (EPOCH + 110) as u64,
+            base,
+            recibido,
+        )
         .unwrap()
         .correccion_ms
         .unwrap();
@@ -212,7 +268,8 @@ fn salto_antes_de_la_respuesta_conserva_el_latch_de_m() {
     let mut strikes_m = 0;
     let mut strikes = 0;
     for ciclo in 0..STRIKES_PARA_LATCH {
-        let ahora = recibido + Duration::from_millis(1 + PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
+        let ahora =
+            recibido + Duration::from_millis(1 + PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
         let proyectada = proyeccion_srv(EPOCH, ahora.duration_since(base));
         let sello = proyectada + salto - RED_SANA;
         let edad_m = EdadEvento::medir(sello, proyectada + punto_m, Duration::ZERO);
@@ -226,11 +283,15 @@ fn salto_antes_de_la_respuesta_conserva_el_latch_de_m() {
         assert!(anterior.compatible_en(ventana.evidencia_proyeccion().unwrap(), ahora));
         assert!(decidir_freno_latencia(true, Some(edad_m.total_ms), UMBRAL, 0).vetar_entradas);
         assert!(decidir_freno_latencia(true, Some(edad.maxima.total_ms), UMBRAL, 0).vetar_entradas);
-        strikes_m = ciclo_strikes(edad_m.red_reloj_ms, 0, UMBRAL as u64, false, false).aplicar(strikes_m);
+        strikes_m =
+            ciclo_strikes(edad_m.red_reloj_ms, 0, UMBRAL as u64, false, false).aplicar(strikes_m);
         strikes = ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(strikes);
         assert_eq!((strikes_m, strikes), (ciclo + 1, ciclo + 1));
     }
-    assert_eq!((strikes_m, strikes), (STRIKES_PARA_LATCH, STRIKES_PARA_LATCH));
+    assert_eq!(
+        (strikes_m, strikes),
+        (STRIKES_PARA_LATCH, STRIKES_PARA_LATCH)
+    );
 
     let detectado = medir(&mut ventana, base, 1, 110, 110, salto);
     let nueva = ventana.evidencia_proyeccion().unwrap();
@@ -251,7 +312,13 @@ fn salto_antes_de_la_respuesta_en_el_umbral_de_m_veta_y_arma_el_latch() {
     kalman.fijar_ancla(EPOCH, base);
     let recibido = medir(&mut ventana, base, 0, 110, 110, 0);
     let punto_m = kalman
-        .procesar(EPOCH as u64, EPOCH as u64, (EPOCH + 110) as u64, base, recibido)
+        .procesar(
+            EPOCH as u64,
+            EPOCH as u64,
+            (EPOCH + 110) as u64,
+            base,
+            recibido,
+        )
         .unwrap()
         .correccion_ms
         .unwrap();
@@ -262,7 +329,8 @@ fn salto_antes_de_la_respuesta_en_el_umbral_de_m_veta_y_arma_el_latch() {
     let mut strikes = 0;
     let mut racha = 0;
     for ciclo in 0..STRIKES_PARA_LATCH {
-        let ahora = recibido + Duration::from_millis(1 + PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
+        let ahora =
+            recibido + Duration::from_millis(1 + PERIODO_CICLO_INMUNE_MS * u64::from(ciclo));
         let proyectada = proyeccion_srv(EPOCH, ahora.duration_since(base));
         let sello = proyectada + salto - RED_SANA;
         let edad_m = EdadEvento::medir(sello, proyectada + punto_m, Duration::ZERO);
@@ -278,7 +346,8 @@ fn salto_antes_de_la_respuesta_en_el_umbral_de_m_veta_y_arma_el_latch() {
             assert!(freno.vetar_entradas);
             racha = freno.racha;
         }
-        strikes_m = ciclo_strikes(edad_m.red_reloj_ms, 0, UMBRAL as u64, false, false).aplicar(strikes_m);
+        strikes_m =
+            ciclo_strikes(edad_m.red_reloj_ms, 0, UMBRAL as u64, false, false).aplicar(strikes_m);
         strikes = ciclo_strikes_acotado(Some(edad), UMBRAL as u64, false, false).aplicar(strikes);
         assert_eq!((strikes_m, strikes), (0, ciclo + 1));
     }

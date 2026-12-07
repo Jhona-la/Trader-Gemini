@@ -9137,17 +9137,22 @@ mod tests {
     #[test]
     fn publico_sin_sello_tras_snapshot_consumido_veta_y_conserva_strikes() {
         use data_ingest::edad_feed::{ciclo_strikes_acotado, decidir_freno_latencia, EdadAcotada};
-        use execution_engine::ntp::{EstadoReloj, VENTANA_RTT_MIN_POR_DEFECTO};
         use std::time::Duration;
 
         const EPOCH: i64 = 1_794_000_000_000;
         const UMBRAL: u64 = 3_141;
         let base = Instant::now();
         let recibido = base + Duration::from_millis(220);
-        let mut reloj = EstadoReloj::new();
-        reloj.fijar_ancla(EPOCH, base);
-        reloj.activar_ventana_rtt_min(VENTANA_RTT_MIN_POR_DEFECTO);
-        reloj.procesar(EPOCH as u64, EPOCH as u64, (EPOCH + 110) as u64, base, recibido).unwrap();
+        let mut reloj = reloj_latencia_fixture::reloj_con_ventana_min(EPOCH, base);
+        reloj
+            .procesar(
+                EPOCH as u64,
+                EPOCH as u64,
+                (EPOCH + 110) as u64,
+                base,
+                recibido,
+            )
+            .unwrap();
         let evidencia = reloj.evidencia_proyeccion().unwrap();
         let anterior = EdadAcotada::medir(
             EPOCH - 4_000,
@@ -9157,39 +9162,75 @@ mod tests {
         )
         .unwrap();
         let publica = Mutex::new(None);
-        let muestra = MuestraPublicaLatencia { secuencia: 1, acotada: Some((anterior, evidencia)) };
+        let muestra = MuestraPublicaLatencia {
+            secuencia: 1,
+            acotada: Some((anterior, evidencia)),
+        };
         MuestraPublicaLatencia::publicar(&publica, true, Some(muestra));
         let consumida = publica.lock().unwrap().unwrap();
-        let previos = ciclo_strikes_acotado(consumida.edad_vigente(evidencia, recibido), UMBRAL, false, false).aplicar(1);
+        let previos = ciclo_strikes_acotado(
+            consumida.edad_vigente(evidencia, recibido),
+            UMBRAL,
+            false,
+            false,
+        )
+        .aplicar(1);
         assert_eq!(previos, 2, "el snapshot anterior ya se consumio");
 
-        let despues = recibido + Duration::from_millis(execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS);
+        let despues = recibido
+            + Duration::from_millis(execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS);
         MuestraPublicaLatencia::publicar(&publica, false, None);
-        assert!(publica.lock().unwrap().unwrap().edad_vigente(evidencia, despues).is_some());
+        assert!(publica
+            .lock()
+            .unwrap()
+            .unwrap()
+            .edad_vigente(evidencia, despues)
+            .is_some());
 
         let sin_sello = EdadAcotada::medir(
-            0, EPOCH + 220, evidencia.correcciones_vigentes(despues).unwrap(), Duration::ZERO,
+            0,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
         );
-        let freno = decidir_freno_latencia(false, sin_sello.map(|edad| edad.maxima.total_ms), UMBRAL as i64, 0);
+        let freno = decidir_freno_latencia(
+            false,
+            sin_sello.map(|edad| edad.maxima.total_ms),
+            UMBRAL as i64,
+            0,
+        );
         assert!(freno.vetar_entradas);
         MuestraPublicaLatencia::publicar(&publica, true, None);
         let ultima = publica.lock().unwrap().unwrap();
         let sin_eventos_nuevos = ultima.secuencia == consumida.secuencia;
         assert!(sin_eventos_nuevos);
         let edad = ultima.edad_vigente(evidencia, despues);
-        let strikes = ciclo_strikes_acotado(edad, UMBRAL, false, sin_eventos_nuevos).aplicar(previos);
-        assert_eq!(strikes, 2, "reutilizar el snapshot lento sumaria el tercer strike");
+        let strikes =
+            ciclo_strikes_acotado(edad, UMBRAL, false, sin_eventos_nuevos).aplicar(previos);
+        assert_eq!(
+            strikes, 2,
+            "reutilizar el snapshot lento sumaria el tercer strike"
+        );
 
         let sana = EdadAcotada::medir(
-            EPOCH + 110, EPOCH + 220, evidencia.correcciones_vigentes(despues).unwrap(), Duration::ZERO,
+            EPOCH + 110,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
         )
         .unwrap();
-        let nueva = MuestraPublicaLatencia { secuencia: 2, acotada: Some((sana, evidencia)) };
+        let nueva = MuestraPublicaLatencia {
+            secuencia: 2,
+            acotada: Some((sana, evidencia)),
+        };
         MuestraPublicaLatencia::publicar(&publica, true, Some(nueva));
         let ultima = publica.lock().unwrap().unwrap();
         let edad = ultima.edad_vigente(evidencia, despues);
-        assert_eq!(ciclo_strikes_acotado(edad, UMBRAL, false, ultima.secuencia == consumida.secuencia)
-            .aplicar(strikes), 0);
+        assert_eq!(
+            ciclo_strikes_acotado(edad, UMBRAL, false, ultima.secuencia == consumida.secuencia)
+                .aplicar(strikes),
+            0
+        );
     }
 
     /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
@@ -10177,3 +10218,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "god_engine/reloj_latencia_fixture.rs"]
+mod reloj_latencia_fixture;
