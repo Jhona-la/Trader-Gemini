@@ -35,9 +35,11 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     let h = compacto(HOST);
     let t = tramo(&h, "letstalled=quantum_arena::feed_health::is_stalled();", "letlat_breach=latency_strikes>=3;");
     assert!(
-        t.contains("letciclo=data_ingest::edad_feed::ciclo_strikes(red,espera_local,lat_thresh,stalled,!feed_avanza,);"),
+        t.contains("data_ingest::edad_feed::ciclo_strikes(red,espera_local,lat_thresh,stalled,!feed_avanza,)"),
         "los strikes deben salir de ciclo_strikes con red+reloj, la espera local, el stall y la frescura del feed"
     );
+    assert!(t.contains("data_ingest::edad_feed::ciclo_strikes_acotado(edad_acotada,lat_thresh,stalled,!feed_avanza,)"));
+    assert!(t.contains("muestra.edad_vigente(actual,Instant::now())"));
     assert!(t.contains("letstrikes_previos=latency_strikes;latency_strikes=ciclo.aplicar(strikes_previos);"));
     assert!(t.contains("letred=arena_imm.last_ws_red_reloj_ms.load(Ordering::Relaxed);"));
     assert!(t.contains("letespera_local=arena_imm.last_ws_espera_local_ms.load(Ordering::Relaxed);"));
@@ -52,15 +54,15 @@ fn i3a_el_inmune_cuenta_strikes_con_red_y_reloj() {
     assert_eq!(asignaciones, 1, "latency_strikes sólo cambia por ciclo.aplicar en el tramo");
     // Los avisos de «conservados» sólo salen cuando el ciclo conserva.
     assert!(t.contains("letconserva=ciclo==data_ingest::edad_feed::CicloStrikes::Conserva;"));
-    assert!(t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0{"));
-    assert!(t.contains("ifconserva&&feed_avanza&&!stalled{"));
+    assert!(t.contains("ifconserva&&!feed_avanza&&!stalled&&eventos_publicos>0&&!reloj_sin_evidencia{"));
+    assert!(t.contains("ifconserva&&feed_avanza&&!stalled&&!reloj_sin_evidencia&&!posible_red_media{"));
 }
 
 #[test]
 fn i3a_los_eventos_publicos_alimentan_la_frescura() {
     let h = compacto(HOST);
-    let t = tramo(&h, "ifevent_time>0&&(is_trade||is_depth){", "quantum_arena::feed_health::clear();");
-    assert!(t.contains(".ws_eventos_publicos.fetch_add(1,Ordering::Relaxed);"));
+    let t = tramo(&h, "letmuestra_publica=ifevent_time>0&&es_publico{", "quantum_arena::feed_health::clear();");
+    assert!(t.contains(".ws_eventos_publicos.fetch_add(1,Ordering::Relaxed).wrapping_add(1);"));
 }
 
 #[test]
@@ -68,7 +70,8 @@ fn i3a_premisa_el_nucleo_bloquea_entradas_con_la_edad_total() {
     // Host: la cifra de decisión es la edad total y es la que llega al arena.
     let h = compacto(HOST);
     assert!(h.contains("letlatency_ms=edad.total_ms;"));
-    assert!(h.contains(".last_ws_latency_ms.store(latency_ms.max(0)asu64,Ordering::Relaxed);"));
+    assert!(h.contains("letedad_para_freno=ifventana_rtt_min{edad_acotada.map(|(edad,_)|edad.maxima.total_ms)}else{Some(latency_ms)};"));
+    assert!(h.contains(".last_ws_latency_ms.store(edad_para_freno.map_or(u64::MAX,|ms|ms.max(0)asu64),Ordering::Relaxed);"));
     // Núcleo: el interlock lee ese campo y bloquea entradas con él.
     let n = compacto(NUCLEO);
     let t = tramo(&n, "letlatency_ms=self.arena.last_ws_latency_ms.load(Ordering::Relaxed);", "ifis_latency_panic{");

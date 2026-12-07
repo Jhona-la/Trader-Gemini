@@ -202,6 +202,152 @@ pub struct EstadoReloj {
     proyeccion: NtpKalmanFilter,
     ancla: Option<(i64, Instant)>,
     rechazadas_seguidas: u64,
+    /// Pedido 20261111-1540: `None` = corrección por Kalman (lo de siempre).
+    /// `Some` = la corrección publicada es la cruda de la muestra de MENOR RTT
+    /// de las últimas N (ver [`VentanaRttMin`]).
+    ventana: Option<VentanaRttMin>,
+}
+
+/// Variable de entorno que enciende la corrección por ventana de menor RTT.
+/// Apagada (ausente, vacía o distinta de `1`/`true`) el reloj se comporta
+/// exactamente como antes.
+pub const ENV_RELOJ_VENTANA_RTT_MIN: &str = "TG_RELOJ_VENTANA_RTT_MIN";
+
+/// Muestras de la ventana por defecto: 8 a 15 s = 2 min.
+pub const VENTANA_RTT_MIN_POR_DEFECTO: usize = 8;
+
+/// Muestras por minuto a la cadencia de [`PERIODO_SINCRONIZACION`] (4).
+pub const MUESTRAS_POR_MINUTO: u64 = {
+    let n = 60_000 / (PERIODO_SINCRONIZACION.as_millis() as u64);
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+};
+
+/// ¿Pide el entorno la ventana de menor RTT? Sólo `1` o `true` (sin
+/// distinguir mayúsculas) la encienden.
+pub fn ventana_rtt_min_pedida(valor: Option<&str>) -> bool {
+    matches!(valor.map(str::trim), Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Medición contra el ancla, con el intervalo del sello entre envío y recepción.
+#[derive(Debug, Clone, Copy)]
+struct MuestraProyeccion {
+    recibido: Instant,
+    rtt: Duration,
+    correccion_ms: i64,
+    minima_ms: i64,
+    maxima_ms: i64,
+}
+
+impl MuestraProyeccion {
+    fn compatible(self, otra: Self) -> bool {
+        self.minima_ms <= otra.maxima_ms && otra.minima_ms <= self.maxima_ms
+    }
+}
+
+/// La ventana elige el punto de menor RTT. La respuesta más reciente aporta
+/// la cota para las decisiones, aunque haya ganado una muestra anterior.
+#[derive(Debug, Clone, Copy)]
+pub struct EvidenciaProyeccion {
+    epoca: Instant,
+    elegida: MuestraProyeccion,
+    ultima: MuestraProyeccion,
+}
+
+impl EvidenciaProyeccion {
+    pub fn correccion_ms(self) -> i64 {
+        self.elegida.correccion_ms
+    }
+
+    pub fn antiguedad_elegida(self, ahora: Instant) -> Option<Duration> {
+        ahora.checked_duration_since(self.elegida.recibido)
+    }
+
+    pub fn antiguedad_ultima(self, ahora: Instant) -> Option<Duration> {
+        ahora.checked_duration_since(self.ultima.recibido)
+    }
+
+    pub fn rtt_elegida(self) -> Duration {
+        self.elegida.rtt
+    }
+
+    pub fn rtt_ultima(self) -> Duration {
+        self.ultima.rtt
+    }
+
+    /// Intervalo de corrección para los frenos. Caduca al vencer el turno
+    /// nominal de la última respuesta válida.
+    pub fn correcciones_vigentes(self, ahora: Instant) -> Option<std::ops::RangeInclusive<i64>> {
+        (self.antiguedad_ultima(ahora)? < PERIODO_SINCRONIZACION)
+            .then_some(self.ultima.minima_ms..=self.ultima.maxima_ms)
+    }
+
+    /// Un evento pendiente pertenece a la misma época y conserva evidencia
+    /// propia vigente. Una medición nueva jamás vuelve a fechar el evento.
+    pub fn compatible_en(self, actual: Self, ahora: Instant) -> bool {
+        self.epoca == actual.epoca
+            && self.ultima.compatible(actual.ultima)
+            && self.correcciones_vigentes(ahora).is_some()
+            && actual.correcciones_vigentes(ahora).is_some()
+    }
+}
+
+/// Ventana de las últimas correcciones compatibles dentro de su horizonte.
+#[derive(Debug, Clone)]
+struct VentanaRttMin {
+    capacidad: usize,
+    muestras: std::collections::VecDeque<MuestraProyeccion>,
+    epoca: Option<Instant>,
+}
+
+impl VentanaRttMin {
+    fn new(capacidad: usize) -> Self {
+        let capacidad = capacidad.max(1);
+        Self {
+            capacidad,
+            muestras: std::collections::VecDeque::with_capacity(capacidad),
+            epoca: None,
+        }
+    }
+
+    fn empujar(&mut self, muestra: MuestraProyeccion, enviado: Instant) -> Option<i64> {
+        if self.muestras.back().is_some_and(|ultima| enviado < ultima.recibido) {
+            return None;
+        }
+        let horizonte =
+            PERIODO_SINCRONIZACION.saturating_mul(u32::try_from(self.capacidad).unwrap_or(u32::MAX));
+        self.muestras.retain(|anterior| {
+            muestra.recibido.saturating_duration_since(anterior.recibido) < horizonte
+        });
+        // Una respuesta incompatible invalida las estimaciones de la época anterior.
+        if self.muestras.iter().any(|anterior| !muestra.compatible(*anterior)) {
+            self.vaciar();
+        }
+        if self.muestras.is_empty() {
+            self.epoca = Some(muestra.recibido);
+        }
+        if self.muestras.len() == self.capacidad {
+            self.muestras.pop_front();
+        }
+        self.muestras.push_back(muestra);
+        self.evidencia().map(EvidenciaProyeccion::correccion_ms)
+    }
+
+    fn evidencia(&self) -> Option<EvidenciaProyeccion> {
+        Some(EvidenciaProyeccion {
+            epoca: self.epoca?,
+            elegida: *self.muestras.iter().rev().min_by_key(|m| m.rtt)?,
+            ultima: *self.muestras.back()?,
+        })
+    }
+
+    fn vaciar(&mut self) {
+        self.muestras.clear();
+        self.epoca = None;
+    }
 }
 
 impl Default for EstadoReloj {
@@ -217,7 +363,24 @@ impl EstadoReloj {
             proyeccion: NtpKalmanFilter::new(),
             ancla: None,
             rechazadas_seguidas: 0,
+            ventana: None,
         }
+    }
+
+    /// Pedido 20261111-1540: enciende la corrección por ventana de menor RTT
+    /// con `muestras` muestras (mínimo 1). Sólo la llama el host si
+    /// [`ENV_RELOJ_VENTANA_RTT_MIN`] lo pide; sin llamarla nada cambia.
+    pub fn activar_ventana_rtt_min(&mut self, muestras: usize) {
+        self.ventana = Some(VentanaRttMin::new(muestras));
+    }
+
+    /// ¿Está encendida la ventana de menor RTT?
+    pub fn ventana_rtt_min_activa(&self) -> bool {
+        self.ventana.is_some()
+    }
+
+    pub fn evidencia_proyeccion(&self) -> Option<EvidenciaProyeccion> {
+        self.ventana.as_ref().and_then(VentanaRttMin::evidencia)
     }
 
     /// Fija (o vuelve a fijar) el ancla contra la que se mide la corrección:
@@ -227,13 +390,15 @@ impl EstadoReloj {
     pub fn fijar_ancla(&mut self, ancla_srv_ms: i64, ancla_mono: Instant) {
         self.ancla = Some((ancla_srv_ms, ancla_mono));
         self.proyeccion = NtpKalmanFilter::new();
+        if let Some(v) = self.ventana.as_mut() {
+            v.vaciar();
+        }
     }
 
     /// Procesa una medición. `t0` y `t1` son el reloj de pared local (ms Unix)
     /// al pedir y al recibir la hora `servidor_ms`; `enviado` y `recibido`,
-    /// los instantes monótonos de lo mismo. El servidor estampa su hora en el
-    /// punto medio del viaje, así que la proyección se evalúa en el punto
-    /// medio MONÓTONO (inmune a un salto de la pared durante la petición).
+    /// los instantes monótonos de lo mismo. El punto medio estima la hora;
+    /// el sello del servidor puede corresponder a cualquier instante del viaje.
     /// Sin ancla del host no hay corrección que publicar. `None` si la
     /// medición no es representable.
     pub fn procesar(
@@ -253,15 +418,43 @@ impl EstadoReloj {
             self.rechazadas_seguidas.saturating_add(1)
         };
         let rtt_ms = t1.saturating_sub(t0);
+        let ventana = &mut self.ventana;
+        let filtro = &mut self.proyeccion;
         let correccion_ms = self.ancla.and_then(|(ancla_srv, ancla_mono)| {
             let viaje = recibido.saturating_duration_since(enviado);
             let medio = enviado.checked_add(viaje / 2).unwrap_or(recibido);
             let proyeccion = proyeccion_srv(ancla_srv, medio.saturating_duration_since(ancla_mono));
             let servidor = i64::try_from(servidor_ms).unwrap_or(i64::MAX);
-            let cruda = correccion_vs_proyeccion(servidor, proyeccion) as f64;
+            let cruda_ms = correccion_vs_proyeccion(servidor, proyeccion);
             let rtt_monotono = u64::try_from(viaje.as_millis()).unwrap_or(u64::MAX);
-            self.proyeccion
-                .update_contra_proyeccion(rtt_monotono, cruda)
+            match ventana.as_mut() {
+                Some(v) => {
+                    if servidor_ms == 0 {
+                        return None;
+                    }
+                    // Los endpoints acotan la asimetría; el margen de un ms
+                    // por lado cubre el truncado del sello y de la proyección.
+                    let desde_ancla = enviado.checked_duration_since(ancla_mono)?;
+                    let hasta_recibo = recibido.checked_duration_since(enviado)?;
+                    let servidor = i64::try_from(servidor_ms).ok()?;
+                    let minima_ms = correccion_vs_proyeccion(
+                        servidor,
+                        proyeccion_srv(ancla_srv, recibido.checked_duration_since(ancla_mono)?),
+                    ).saturating_sub(1);
+                    let maxima_ms = correccion_vs_proyeccion(
+                        servidor,
+                        proyeccion_srv(ancla_srv, desde_ancla),
+                    ).saturating_add(1);
+                    v.empujar(MuestraProyeccion {
+                        recibido,
+                        rtt: hasta_recibo,
+                        correccion_ms: cruda_ms,
+                        minima_ms,
+                        maxima_ms,
+                    }, enviado)
+                }
+                None => filtro.update_contra_proyeccion(rtt_monotono, cruda_ms as f64),
+            }
         });
         Some(MuestraNtp {
             aceptadas: self.pared.sample_count,
@@ -329,6 +522,33 @@ impl SincronizadorUnico {
         };
         reloj.fijar_ancla(ancla_srv_ms, ancla_mono);
     }
+
+    /// Pedido 20261111-1540: enciende la ventana de menor RTT en el estado
+    /// común (idempotente: si ya está activa, no la vacía).
+    pub fn activar_ventana_rtt_min(&self, muestras: usize) {
+        let mut reloj = match self.estado.lock() {
+            Ok(guardia) => guardia,
+            Err(envenenado) => envenenado.into_inner(),
+        };
+        if !reloj.ventana_rtt_min_activa() {
+            reloj.activar_ventana_rtt_min(muestras);
+        }
+    }
+
+    /// Punto y cota en una lectura del estado, ambos contra la misma ancla.
+    pub fn evidencia_proyeccion(&self) -> Option<EvidenciaProyeccion> {
+        let reloj = match self.estado.lock() {
+            Ok(guardia) => guardia,
+            Err(envenenado) => envenenado.into_inner(),
+        };
+        reloj.evidencia_proyeccion()
+    }
+}
+
+/// Pedido 20261111-1540: con la ventana encendida, una línea de log por
+/// minuto con el offset vivo. `n` es el número de muestra procesada (1, 2…).
+pub fn merece_linea_por_minuto(n: u64) -> bool {
+    n > 0 && n.is_multiple_of(MUESTRAS_POR_MINUTO)
 }
 
 /// Cómo terminó un sincronizador gobernado por [`SincronizadorUnico`].

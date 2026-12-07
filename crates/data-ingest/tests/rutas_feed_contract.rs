@@ -61,12 +61,36 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
         .collect::<String>()
         .split_whitespace()
         .collect();
-    assert!(
-        compacto.contains(
-            "ifevent_time>0&&(is_trade||is_depth){engine_real.arena.last_ws_latency_ms.store(latency_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.last_ws_red_reloj_ms.store(edad.red_reloj_ms,Ordering::Relaxed);engine_real.arena.last_ws_espera_local_ms.store(edad.espera_local_ms.max(0)asu64,Ordering::Relaxed);engine_real.arena.ws_eventos_publicos.fetch_add(1,Ordering::Relaxed);quantum_arena::feed_health::clear();}"
-        ),
-        "la salud del feed debe escribirse sólo con eventos públicos"
-    );
+    assert!(compacto.contains("letes_publico=is_trade||is_depth;"));
+    let veto = compacto
+        .split_once("ifes_publico&&(event_time>0||ventana_rtt_min){")
+        .unwrap()
+        .1
+        .split_once("letmuestra_publica=")
+        .unwrap()
+        .0;
+    let edad_total = ".last_ws_latency_ms.store(";
+    assert!(veto.contains(edad_total));
+    assert_eq!(compacto.matches(edad_total).count(), 1);
+
+    let cuerpo = compacto
+        .split_once("letmuestra_publica=ifevent_time>0&&es_publico{")
+        .unwrap()
+        .1
+        .split_once("quantum_arena::feed_health::clear();}")
+        .unwrap()
+        .0;
+    for publicacion in [
+        ".last_ws_red_reloj_ms.store(",
+        ".last_ws_espera_local_ms.store(",
+        ".ws_eventos_publicos.fetch_add(",
+        "Some(MuestraPublicaLatencia{secuencia,acotada:edad_acotada})",
+        "MuestraPublicaLatencia::publicar(publica,es_publico,muestra_publica);",
+        "ifmuestra_publica.is_some(){",
+    ] {
+        assert!(cuerpo.contains(publicacion), "{publicacion} requiere un evento público");
+        assert_eq!(compacto.matches(publicacion).count(), 1, "publicación duplicada: {publicacion}");
+    }
 }
 
 #[test]
