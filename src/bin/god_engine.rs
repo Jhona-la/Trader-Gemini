@@ -3535,6 +3535,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 backoff = (backoff * 2).min(300);
             }
         });
+        // DVOL: desde el CSV local de Deribit (sin red); publica sólo si la fila es fresca.
+        let st = Arc::clone(&omni_state_live);
+        tokio::spawn(async move {
+            data_pipeline::omni_multiplexer::run_dvol_csv_poller(st).await;
+        });
+        // FUNDING OKX: desde el CSV local de OKX (sin red); publica sólo si la fila es fresca.
+        let st = Arc::clone(&omni_state_live);
+        tokio::spawn(async move {
+            data_pipeline::omni_multiplexer::run_funding_okx_csv_poller(st).await;
+        });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
         );
