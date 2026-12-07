@@ -16,12 +16,17 @@ fn world_bank_host_arranque_pasa_y_mutacion_falla() {
         "data_pipeline::omni_multiplexer::run_world_bank_poller(Arc::clone(&st)).await;",
         "// call removido por mutacion",
     );
-    assert!(!arranca_world_bank(&mutacion), "la mutacion sin arranque debe fallar");
+    assert!(
+        !arranca_world_bank(&mutacion),
+        "la mutacion sin arranque debe fallar"
+    );
 }
 
 #[test]
 fn world_bank_host_no_cambia_decisiones_vecinas() {
-    let inicio = HOST.find("let mut backoff = 30u64").expect("bloque World Bank");
+    let inicio = HOST
+        .find("let mut backoff = 30u64")
+        .expect("bloque World Bank");
     let bloque = &HOST[inicio..inicio + 700];
     assert!(!bloque.contains("close_position"));
     assert!(!bloque.contains("kill_switch"));
