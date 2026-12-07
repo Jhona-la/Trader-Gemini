@@ -3,7 +3,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use futures_util::StreamExt;
 use quantum_engine::parsers;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
@@ -1380,10 +1380,44 @@ fn restore_kelly_envelope(env: &mut risk_engine::kelly_envelope::RiskEnvelope) -
 static SINCRONIZADOR_NTP: execution_engine::ntp::SincronizadorUnico =
     execution_engine::ntp::SincronizadorUnico::new();
 
+#[derive(Clone, Copy)]
+struct MuestraPublicaLatencia {
+    secuencia: u64,
+    acotada: Option<(
+        data_ingest::edad_feed::EdadAcotada,
+        execution_engine::ntp::EvidenciaProyeccion,
+    )>,
+}
+
+impl MuestraPublicaLatencia {
+    fn publicar(destino: &Mutex<Option<Self>>, es_publico: bool, muestra: Option<Self>) {
+        if !es_publico {
+            return;
+        }
+        let mut ultima = destino.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(muestra) = muestra {
+            *ultima = Some(muestra);
+        } else if let Some(anterior) = ultima.as_mut() {
+            // Un evento sin sello retira la evidencia y conserva la secuencia.
+            anterior.acotada = None;
+        }
+    }
+
+    fn edad_vigente(
+        self,
+        actual: execution_engine::ntp::EvidenciaProyeccion,
+        ahora: Instant,
+    ) -> Option<data_ingest::edad_feed::EdadAcotada> {
+        let (edad, reloj) = self.acotada?;
+        reloj.compatible_en(actual, ahora).then_some(edad)
+    }
+}
+
 fn spawn_ntp_synchronizer(
     handle: &tokio::runtime::Handle,
     client: Arc<execution_engine::client::BinanceClient>,
     arena: Arc<quantum_arena::GlobalArena>,
+    ventana_rtt_min: bool,
 ) {
     let generacion = SINCRONIZADOR_NTP.reclamar();
     if generacion > 1 {
@@ -1392,8 +1426,35 @@ fn spawn_ntp_synchronizer(
             generacion
         );
     }
+    if ventana_rtt_min {
+        SINCRONIZADOR_NTP
+            .activar_ventana_rtt_min(execution_engine::ntp::VENTANA_RTT_MIN_POR_DEFECTO);
+        telemetry_server::telemetry_log!(
+            "🕐 [RELOJ-VIVO] {}=1: la corrección del reloj es la muestra de menor RTT de las últimas {} (una cada 15 s)",
+            execution_engine::ntp::ENV_RELOJ_VENTANA_RTT_MIN,
+            execution_engine::ntp::VENTANA_RTT_MIN_POR_DEFECTO
+        );
+    }
     handle.spawn(async move {
+        let mut muestras_vistas: u64 = 0;
         let observador = move |m: execution_engine::ntp::MuestraNtp| {
+            muestras_vistas = muestras_vistas.saturating_add(1);
+            if ventana_rtt_min && execution_engine::ntp::merece_linea_por_minuto(muestras_vistas) {
+                if let Some(reloj) = SINCRONIZADOR_NTP.evidencia_proyeccion() {
+                    let ahora = Instant::now();
+                    telemetry_server::telemetry_log!(
+                        "🕐 [RELOJ-VIVO] generación {}: corrección de la proyección {} ms (RTT monótono elegido {:?}, antigüedad {:?}; RTT monótono último {:?}, antigüedad {:?}; intervalo vigente {:?} ms), offset de pared {} ms",
+                        generacion,
+                        reloj.correccion_ms(),
+                        reloj.rtt_elegida(),
+                        reloj.antiguedad_elegida(ahora),
+                        reloj.rtt_ultima(),
+                        reloj.antiguedad_ultima(ahora),
+                        reloj.correcciones_vigentes(ahora),
+                        m.offset_pared_ms
+                    );
+                }
+            }
             if !execution_engine::ntp::merece_aviso(&m) {
                 return;
             }
@@ -3486,6 +3547,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Axiom XIV: Superposición Cuántica - Mentes Aisladas (Scalp vs Swing)
         let arena_real = Arc::new(quantum_arena::GlobalArena::new(initial_capital));
+        let ventana_rtt_min = execution_engine::ntp::ventana_rtt_min_pedida(
+            std::env::var(execution_engine::ntp::ENV_RELOJ_VENTANA_RTT_MIN)
+                .ok()
+                .as_deref(),
+        );
+        let latencia_publica_acotada =
+            ventana_rtt_min.then(|| Arc::new(Mutex::new(None::<MuestraPublicaLatencia>)));
         // CAPITAL-UNICO V3 (P1.2/P1.3): sin saldo vigente de la era o con la
         // equity incompleta, el puente veta las entradas (riesgo y OMS) por
         // esta bandera, escrita bajo el mutex del puente. Los cierres no la leen.
@@ -3600,6 +3668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // actual como el nuevo pico (T1-07 de la Línea G).
         {
             let arena_imm = Arc::clone(&arena_real);
+            let latencia_publica_inmune = latencia_publica_acotada.clone();
             let exec_imm = Arc::clone(&exec);
             // X-013 (REHAB-4): plano de capital del EXCHANGE (CapitalBridgeSink
             // lo escribe desde ACCOUNT_UPDATE). El inmune mide el drawdown
@@ -3991,15 +4060,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let espera_local = arena_imm.last_ws_espera_local_ms.load(Ordering::Relaxed);
                     let deriva = arena_imm.deriva_reloj_pared_ms.load(Ordering::Relaxed);
                     let eventos_publicos = arena_imm.ws_eventos_publicos.load(Ordering::Relaxed);
+                    let muestra_publica = latencia_publica_inmune.as_ref().and_then(|muestra| {
+                        *muestra.lock().unwrap_or_else(|e| e.into_inner())
+                    });
+                    let edad_acotada = muestra_publica.and_then(|muestra| {
+                        let actual = SINCRONIZADOR_NTP.evidencia_proyeccion()?;
+                        muestra.edad_vigente(actual, Instant::now())
+                    });
+                    let eventos_publicos = if latencia_publica_inmune.is_some() {
+                        muestra_publica.map_or(0, |muestra| muestra.secuencia)
+                    } else {
+                        eventos_publicos
+                    };
                     let feed_avanza = eventos_publicos != eventos_publicos_previos;
                     eventos_publicos_previos = eventos_publicos;
                     let ahora_imm = reloj_imm.elapsed().as_millis() as u64;
-                    let ciclo = data_ingest::edad_feed::ciclo_strikes(
-                        red,
-                        espera_local,
-                        lat_thresh,
-                        stalled,
-                        !feed_avanza,
+                    let ciclo = if latencia_publica_inmune.is_some() {
+                        data_ingest::edad_feed::ciclo_strikes_acotado(
+                            edad_acotada,
+                            lat_thresh,
+                            stalled,
+                            !feed_avanza,
+                        )
+                    } else {
+                        data_ingest::edad_feed::ciclo_strikes(
+                            red,
+                            espera_local,
+                            lat_thresh,
+                            stalled,
+                            !feed_avanza,
+                        )
+                    };
+                    let (red, espera_local, lat) = edad_acotada.map_or(
+                        (red, espera_local, lat),
+                        |edad| {
+                            let maxima = edad.maxima;
+                            (maxima.red_reloj_ms, maxima.espera_local_ms.max(0) as u64, maxima.total_ms.max(0) as u64)
+                        },
                     );
                     let strikes_previos = latency_strikes;
                     latency_strikes = ciclo.aplicar(strikes_previos);
@@ -4023,7 +4120,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if stalled && latency_strikes == 0 {
+                    let reloj_sin_evidencia = latencia_publica_inmune.is_some() && edad_acotada.is_none();
+                    if reloj_sin_evidencia {
+                        if let Some(n) = aviso_feed_quieto.admitir(ahora_imm) {
+                            telemetry_server::telemetry_log!(
+                                "⚠️ [IMMUNE] Reloj sin evidencia vigente para el último evento público: {} strikes conservados. (+{} avisos suprimidos)",
+                                latency_strikes,
+                                n
+                            );
+                        }
+                    }
+                    if !reloj_sin_evidencia && stalled && latency_strikes == 0 {
                         // stall puro: warning sin strike (transport, no datos)
                         if let Some(n) = aviso_stall.admitir(ahora_imm) {
                             telemetry_server::telemetry_log!(
@@ -4033,7 +4140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if conserva && !feed_avanza && !stalled && eventos_publicos > 0 {
+                    if conserva && !feed_avanza && !stalled && eventos_publicos > 0 && !reloj_sin_evidencia {
                         if let Some(n) = aviso_feed_quieto.admitir(ahora_imm) {
                             telemetry_server::telemetry_log!(
                                 "⚠️ [IMMUNE] Sin eventos públicos nuevos en 5 s: la edad medida es la del último evento (red+reloj {}ms, cola local {}ms); {} strikes conservados. (+{} avisos suprimidos)",
@@ -4044,7 +4151,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if conserva && feed_avanza && !stalled {
+                    let posible_red_media = edad_acotada.is_some_and(|edad| {
+                        u64::try_from(edad.maxima.red_reloj_ms).unwrap_or(0) > lat_thresh / 2
+                    });
+                    if conserva && feed_avanza && !stalled && !reloj_sin_evidencia && !posible_red_media {
                         // Con el feed avanzando y sin stall, conservar sólo
                         // ocurre con la edad por encima del umbral y red+reloj
                         // por debajo de su mitad: el exceso es de la cola local.
@@ -4063,7 +4173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Una red negativa es físicamente imposible: delata error de
                     // reloj, que hasta I-5 sube en silencio el umbral efectivo.
-                    red_negativa_seguida = if feed_avanza && red < 0 {
+                    red_negativa_seguida = if !reloj_sin_evidencia && feed_avanza && red < 0 {
                         red_negativa_seguida.saturating_add(1)
                     } else {
                         0
@@ -4230,6 +4340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &rt_handle_for_thread,
             Arc::new(exec.load().client().clone()),
             Arc::clone(&arena_real),
+            ventana_rtt_min,
         );
 
         // C-02 (Ola Ω57): Feed Spot-Futuro en vivo para StatArb y SDE continua OU
@@ -5916,7 +6027,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // D-610: guardia de secuencia del libro, un estado por símbolo del
         // universo (misma indexación que `symbol_to_id`).
         let mut book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
-        let mut consecutive_slow_ticks = 0;
+        let mut consecutive_slow_ticks: u32 = 0;
         // CL-139 (C-F6): avisos con tope por tiempo, no por evento. Sin él,
         // LATENCY_PANIC escribía una línea por evento lento (≈ 3,7 GB/día a
         // 500 ev/s), LIQUIDATION REJECT una por liquidación rechazada y el
@@ -6194,10 +6305,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // sesión entraba en red+reloj como +2000 ms fantasma (mezcla de
             // épocas). El offset de pared (server_time_offset_ms) sigue
             // usándolo la firma de órdenes, que SÍ quiere la pared corregida.
-            let correccion_proyeccion = engine_real
-                .arena
-                .server_time_correction_ms
-                .load(Ordering::Relaxed);
+            let reloj = if ventana_rtt_min {
+                SINCRONIZADOR_NTP.evidencia_proyeccion()
+            } else {
+                None
+            };
+            let correccion_proyeccion = reloj.map_or_else(
+                || engine_real.arena.server_time_correction_ms.load(Ordering::Relaxed),
+                execution_engine::ntp::EvidenciaProyeccion::correccion_ms,
+            );
             // I-2b (Línea I): un solo instante para la edad total y para la
             // espera local; la edad se descompone en red+reloj y cola local.
             // Las decisiones de entrada siguen con la edad TOTAL: un dato
@@ -6212,6 +6328,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ahora_mono.saturating_duration_since(recibido_ws),
             );
             let latency_ms = edad.total_ms;
+            let edad_acotada = reloj.and_then(|reloj| {
+                let correcciones = reloj.correcciones_vigentes(ahora_mono)?;
+                let proyeccion = execution_engine::ntp::proyeccion_srv(
+                    epoch_baseline_ms,
+                    ahora_mono.saturating_duration_since(instant_baseline),
+                );
+                let edad = data_ingest::edad_feed::EdadAcotada::medir(
+                    event_time,
+                    proyeccion,
+                    correcciones,
+                    ahora_mono.saturating_duration_since(recibido_ws),
+                )?;
+                Some((edad, reloj))
+            });
+            let edad_para_freno = if ventana_rtt_min {
+                edad_acotada.map(|(edad, _)| edad.maxima.total_ms)
+            } else {
+                Some(latency_ms)
+            };
             estado_cola.registrar_espera_local(edad.espera_local_ms.max(0) as u64);
             let mut latency_panic = false;
 
@@ -6225,11 +6360,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // escriben sólo los eventos públicos (libro y trades). Con un lector
             // por categoría, una vela del lector de mercado borraría la marca de
             // stall que pone el lector público y ocultaría su corte.
-            if event_time > 0 && (is_trade || is_depth) {
+            let es_publico = is_trade || is_depth;
+            if es_publico && (event_time > 0 || ventana_rtt_min) {
                 engine_real
                     .arena
                     .last_ws_latency_ms
-                    .store(latency_ms.max(0) as u64, Ordering::Relaxed);
+                    .store(edad_para_freno.map_or(u64::MAX, |ms| ms.max(0) as u64), Ordering::Relaxed);
+            }
+            let muestra_publica = if event_time > 0 && es_publico {
                 engine_real
                     .arena
                     .last_ws_red_reloj_ms
@@ -6238,35 +6376,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .arena
                     .last_ws_espera_local_ms
                     .store(edad.espera_local_ms.max(0) as u64, Ordering::Relaxed);
-                engine_real
+                let secuencia = engine_real
                     .arena
                     .ws_eventos_publicos
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                Some(MuestraPublicaLatencia { secuencia, acotada: edad_acotada })
+            } else {
+                None
+            };
+            if let Some(publica) = &latencia_publica_acotada {
+                MuestraPublicaLatencia::publicar(publica, es_publico, muestra_publica);
+            }
+            if muestra_publica.is_some() {
                 quantum_arena::feed_health::clear();
             }
 
             let panic_threshold = engine_real.arena.config.latency_ms_panic_threshold.load(std::sync::atomic::Ordering::Relaxed) as i64;
 
             // Phase 4: Synthetic Volatility Kill Switch
-            if event_time > 0 && latency_ms > panic_threshold {
-                consecutive_slow_ticks += 1;
-            } else if event_time > 0 {
-                consecutive_slow_ticks = 0;
-            }
+            // T-3 (pedido 20261111-1540): la decisión vive en una función
+            // pura con pruebas (`edad_feed::decidir_freno_latencia`); misma
+            // regla de siempre: edad TOTAL contra el gen, racha de 10.
+            let freno = data_ingest::edad_feed::decidir_freno_latencia(
+                event_time > 0,
+                edad_para_freno,
+                panic_threshold,
+                consecutive_slow_ticks,
+            );
+            consecutive_slow_ticks = freno.racha;
+            latency_panic |= freno.vetar_entradas;
 
-            if consecutive_slow_ticks >= 10 {
-                latency_panic = true;
-                if consecutive_slow_ticks == 10 {
-                    if let Some(n) = aviso_kill_switch.admitir(instant_baseline.elapsed().as_millis() as u64) {
-                        telemetry_server::telemetry_log!("🚨 [KILL_SWITCH] Latencia > {}ms detectada por 10 ticks (última: red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Volatilidad Sintética activada. SCALP DESACTIVADO. (+{} rachas sin aviso desde el anterior)", panic_threshold, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
-                    }
+            if freno.armar_kill_switch {
+                if let Some(n) = aviso_kill_switch.admitir(instant_baseline.elapsed().as_millis() as u64) {
+                    telemetry_server::telemetry_log!("🚨 [KILL_SWITCH] Latencia > {}ms detectada por 10 ticks (última: red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Volatilidad Sintética activada. SCALP DESACTIVADO. (+{} rachas sin aviso desde el anterior)", panic_threshold, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
                 }
             }
 
-            if event_time > 0 && latency_ms > panic_threshold {
-                latency_panic = true;
+            if freno.evento_lento {
                 if let Some(n) = aviso_latencia.admitir(instant_baseline.elapsed().as_millis() as u64) {
-                    telemetry_server::telemetry_log!("⚠️ [LATENCY_PANIC] Delta = {}ms (>{panic_threshold}ms limit; red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Skiping O(1) Scalp execution. (+{} eventos lentos sin aviso desde el anterior)", latency_ms, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
+                    telemetry_server::telemetry_log!("⚠️ [LATENCY_PANIC] Delta = {}ms (>{panic_threshold}ms limit; red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Skiping O(1) Scalp execution. (+{} eventos lentos sin aviso desde el anterior)", edad_para_freno.unwrap_or(latency_ms), edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
                 }
             }
 
@@ -6905,6 +7054,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &rt_handle,
                             Arc::new(new_exec_arc.client().clone()),
                             Arc::clone(&arena_real),
+                            ventana_rtt_min,
                         );
 
                         // CL-50b: la transición ya no re-suscribe el WS. Relee
@@ -8989,6 +9139,105 @@ mod tests {
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    fn publico_sin_sello_tras_snapshot_consumido_veta_y_conserva_strikes() {
+        use data_ingest::edad_feed::{ciclo_strikes_acotado, decidir_freno_latencia, EdadAcotada};
+        use std::time::Duration;
+
+        const EPOCH: i64 = 1_794_000_000_000;
+        const UMBRAL: u64 = 3_141;
+        let base = Instant::now();
+        let recibido = base + Duration::from_millis(220);
+        let mut reloj = reloj_latencia_fixture::reloj_con_ventana_min(EPOCH, base);
+        reloj
+            .procesar(
+                EPOCH as u64,
+                EPOCH as u64,
+                (EPOCH + 110) as u64,
+                base,
+                recibido,
+            )
+            .unwrap();
+        let evidencia = reloj.evidencia_proyeccion().unwrap();
+        let anterior = EdadAcotada::medir(
+            EPOCH - 4_000,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(recibido).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let publica = Mutex::new(None);
+        let muestra = MuestraPublicaLatencia {
+            secuencia: 1,
+            acotada: Some((anterior, evidencia)),
+        };
+        MuestraPublicaLatencia::publicar(&publica, true, Some(muestra));
+        let consumida = publica.lock().unwrap().unwrap();
+        let previos = ciclo_strikes_acotado(
+            consumida.edad_vigente(evidencia, recibido),
+            UMBRAL,
+            false,
+            false,
+        )
+        .aplicar(1);
+        assert_eq!(previos, 2, "el snapshot anterior ya se consumio");
+
+        let despues = recibido
+            + Duration::from_millis(execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS);
+        MuestraPublicaLatencia::publicar(&publica, false, None);
+        assert!(publica
+            .lock()
+            .unwrap()
+            .unwrap()
+            .edad_vigente(evidencia, despues)
+            .is_some());
+
+        let sin_sello = EdadAcotada::medir(
+            0,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
+        );
+        let freno = decidir_freno_latencia(
+            false,
+            sin_sello.map(|edad| edad.maxima.total_ms),
+            UMBRAL as i64,
+            0,
+        );
+        assert!(freno.vetar_entradas);
+        MuestraPublicaLatencia::publicar(&publica, true, None);
+        let ultima = publica.lock().unwrap().unwrap();
+        let sin_eventos_nuevos = ultima.secuencia == consumida.secuencia;
+        assert!(sin_eventos_nuevos);
+        let edad = ultima.edad_vigente(evidencia, despues);
+        let strikes =
+            ciclo_strikes_acotado(edad, UMBRAL, false, sin_eventos_nuevos).aplicar(previos);
+        assert_eq!(
+            strikes, 2,
+            "reutilizar el snapshot lento sumaria el tercer strike"
+        );
+
+        let sana = EdadAcotada::medir(
+            EPOCH + 110,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let nueva = MuestraPublicaLatencia {
+            secuencia: 2,
+            acotada: Some((sana, evidencia)),
+        };
+        MuestraPublicaLatencia::publicar(&publica, true, Some(nueva));
+        let ultima = publica.lock().unwrap().unwrap();
+        let edad = ultima.edad_vigente(evidencia, despues);
+        assert_eq!(
+            ciclo_strikes_acotado(edad, UMBRAL, false, ultima.secuencia == consumida.secuencia)
+                .aplicar(strikes),
+            0
+        );
+    }
+
     /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
     /// suspendido (la decisión de envío del host revierte y hace `break 'envio None`), sólo
     /// mientras dura la suspensión, y respeta el orden de los vetos.
@@ -9974,3 +10223,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "god_engine/reloj_latencia_fixture.rs"]
+mod reloj_latencia_fixture;

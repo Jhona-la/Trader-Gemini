@@ -176,6 +176,129 @@ pub fn strikes_latencia(
     ciclo_strikes(red_reloj_ms, espera_local_ms, umbral_ms, stalled, sin_eventos_nuevos).aplicar(previos)
 }
 
+/// Edad compatible con el reloj. El veto usa el máximo total y el inmune
+/// usa ambas cotas de red para aplicar I-3a.
+#[derive(Debug, Clone, Copy)]
+pub struct EdadAcotada {
+    pub maxima: EdadEvento,
+    pub red_minima_ms: i64,
+}
+
+impl EdadAcotada {
+    pub fn medir(
+        sello_ms: i64,
+        proyeccion_ms: i64,
+        correcciones: std::ops::RangeInclusive<i64>,
+        espera_local: Duration,
+    ) -> Option<Self> {
+        let medir = |correccion| {
+            EdadEvento::medir(
+                sello_ms,
+                proyeccion_ms.saturating_add(correccion),
+                espera_local,
+            )
+        };
+        let maxima = medir(*correcciones.end());
+        let minima = medir(*correcciones.start());
+        // Red negativa incluso en el extremo superior: sello y reloj incompatibles.
+        (sello_ms > 0 && maxima.red_reloj_ms >= 0).then_some(Self {
+            maxima,
+            red_minima_ms: minima.red_reloj_ms,
+        })
+    }
+}
+
+/// Aplica I-3a a la cota superior de edad vigente. Si permite red lenta,
+/// el Consejo acepta sumar aun cuando el intervalo también admite un feed sano.
+/// Las ramas de red media requieren que la cota inferior acredite red media.
+pub fn ciclo_strikes_acotado(
+    edad_acotada: Option<EdadAcotada>,
+    umbral_ms: u64,
+    stalled: bool,
+    sin_eventos_nuevos: bool,
+) -> CicloStrikes {
+    edad_acotada.map_or(CicloStrikes::Conserva, |edad| {
+        let ciclo = ciclo_strikes(
+            edad.maxima.red_reloj_ms,
+            u64::try_from(edad.maxima.espera_local_ms).unwrap_or(0),
+            umbral_ms,
+            stalled,
+            sin_eventos_nuevos,
+        );
+        if matches!(ciclo, CicloStrikes::SumaRedLenta | CicloStrikes::Reinicia)
+            || u64::try_from(edad.red_minima_ms).unwrap_or(0) > umbral_ms / 2
+        {
+            ciclo
+        } else {
+            CicloStrikes::Conserva
+        }
+    })
+}
+
+/// T-3 (pedido 20261111-1540): eventos lentos seguidos que arman el aviso
+/// `KILL_SWITCH` del host («Volatilidad Sintética activada»).
+pub const RACHA_KILL_SWITCH: u32 = 10;
+
+/// T-3: lo que el lazo de latencia del host decide en un evento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionFrenoLatencia {
+    /// `latency_panic` del host: el núcleo no genera entradas con este evento
+    /// (`allow_entries = !latency_panic`). Las salidas no se tocan.
+    pub vetar_entradas: bool,
+    /// Racha de eventos lentos después de este evento.
+    pub racha: u32,
+    /// La racha llegó a [`RACHA_KILL_SWITCH`] justo ahora: aviso `KILL_SWITCH`.
+    pub armar_kill_switch: bool,
+    /// Este evento supera el umbral: aviso `LATENCY_PANIC`.
+    pub evento_lento: bool,
+}
+
+/// T-3: decisión pura del lazo de latencia del host (`god_engine.rs`, FASE
+/// 23), extraída sin cambiar su conducta.
+///
+/// - `con_sello`: el evento trae hora de emisión `E` (`event_time > 0`). Un
+///   evento sin sello ni suma ni rearma la racha.
+/// - `edad_total_ms`: edad TOTAL (red+reloj + cola local, I-2b). Con la
+///   ventana activa es una cota superior; `None` veta y conserva la racha.
+/// - `umbral_ms`: gen `latency_ms_panic_threshold` truncado a entero; la
+///   comparación es estricta, como en el host.
+/// - `racha_previa`: eventos lentos seguidos hasta el anterior.
+///
+/// Rearme: el primer evento con sello y edad dentro del umbral pone la racha
+/// en 0; el veto de ese evento ya es `false`. La racha satura en `u32::MAX`
+/// (el `i32` inferido del host habría desbordado tras 2^31 eventos lentos).
+#[inline]
+pub fn decidir_freno_latencia(
+    con_sello: bool,
+    edad_total_ms: Option<i64>,
+    umbral_ms: i64,
+    racha_previa: u32,
+) -> DecisionFrenoLatencia {
+    let Some(edad_total_ms) = edad_total_ms else {
+        return DecisionFrenoLatencia {
+            vetar_entradas: true,
+            racha: racha_previa,
+            armar_kill_switch: false,
+            evento_lento: false,
+        };
+    };
+    let evento_lento = con_sello && edad_total_ms > umbral_ms;
+    let racha = if evento_lento {
+        racha_previa.saturating_add(1)
+    } else if con_sello {
+        0
+    } else {
+        racha_previa
+    };
+    let en_racha = racha >= RACHA_KILL_SWITCH;
+    DecisionFrenoLatencia {
+        vetar_entradas: en_racha || evento_lento,
+        racha,
+        armar_kill_switch: racha == RACHA_KILL_SWITCH,
+        evento_lento,
+    }
+}
+
 /// I-3c (Línea I, GLM-174): ¿le toca evaluar al bosque sombra en ESTE
 /// mensaje? El bosque corre en el mismo hilo que el núcleo: si la cola
 /// local está atrasada (este evento esperó más que el umbral), evaluar
