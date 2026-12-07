@@ -2116,7 +2116,9 @@ mod tensor1_tests {
         let after = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
         assert!(before.net_confidence > 0.0);
         assert!(misma_decision(&before, &after));
-        assert!(candidate.censo_snapshot().contains(&("KahlerHodgeEngine", 1, 0)));
+        assert!(candidate
+            .censo_snapshot()
+            .contains(&("KahlerHodgeEngine", 1, 0)));
 
         base.actualizar_hedge_con_realizacion(0.5);
         candidate.actualizar_hedge_con_realizacion(0.5);
@@ -2143,7 +2145,9 @@ mod tensor1_tests {
         let fixture = |with_kahler| {
             let arena = arena_t1(0.5);
             arena.registry.set("hedge_eta", 0.05);
-            arena.registry.set_for_coin(0, "kahler_restoring_current", 0.5);
+            arena
+                .registry
+                .set_for_coin(0, "kahler_restoring_current", 0.5);
             let mut orch = TensorVoteOrchestrator::new(arena);
             orch.add_strategy(Box::new(RmtTestVoice {
                 name: "kahler_rmt_first",
@@ -2170,7 +2174,11 @@ mod tensor1_tests {
         let stride = RMT_SAMPLE_STRIDE as usize;
         let ticks = RMT_MIN_SAMPLES * stride;
         for tick in 0..ticks {
-            let value = if (tick / stride).is_multiple_of(2) { -0.75 } else { 0.75 };
+            let value = if (tick / stride).is_multiple_of(2) {
+                -0.75
+            } else {
+                0.75
+            };
             vote.store(value, Ordering::Relaxed);
             base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
             candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
@@ -2181,7 +2189,9 @@ mod tensor1_tests {
             .expect("two correlated voices");
         assert!((ratio - 0.5).abs() < 1e-12);
         assert_eq!(
-            candidate.calibrar_rmt_apuestas_efectivas().map(f64::to_bits),
+            candidate
+                .calibrar_rmt_apuestas_efectivas()
+                .map(f64::to_bits),
             Some(ratio.to_bits())
         );
         for key in [
