@@ -485,7 +485,9 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
     let (_, pico_r) = m.riesgo();
     assert_eq!((cap, pico, pico_r), (50.0, 50.0, 50.0));
 
-    // Reinicio: pico compatible (marca vigente) restaurado; legado o sin marca, ilegible (veto).
+    // Reinicio: pico compatible (marca vigente) restaurado; legado V2 o sin marca se ignoran sin
+    // adoptar la cifra anterior (Ausente para inicializar desde el patrimonio real); marca corrupta,
+    // ilegible (veto fail-closed).
     let dir = std::env::temp_dir().join(format!("tg_v4j_f6_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -499,10 +501,23 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
             None => std::fs::remove_file(&rutas.marca).unwrap(),
         }
         let a = drawdown::decidir_arranque_pico(&rutas);
-        assert!(matches!(a.carga, CargaPico::Ilegible(_)), "legado {legado:?}: adoptado por su cifra ({:?})", a.carga);
+        assert_eq!(
+            a.carga,
+            CargaPico::Ausente,
+            "legado {legado:?}: adoptado o bloqueado ({:?})",
+            a.carga
+        );
         assert!(!a.rearmar_stops, "legado {legado:?}: rearmo los stops");
         assert!(!drawdown::marca_vigente(&rutas.marca));
     }
+    std::fs::write(&rutas.marca, "marca de definicion corrupta\n").unwrap();
+    let corrupta = drawdown::decidir_arranque_pico(&rutas);
+    assert!(
+        matches!(corrupta.carga, CargaPico::Ilegible(_)),
+        "marca corrupta no fallo cerrado: {:?}",
+        corrupta.carga
+    );
+    assert!(!corrupta.rearmar_stops, "marca corrupta: rearmo los stops");
     // Con el pico ilegible, Risk no admite entradas (veto) aunque el capital sea el mismo.
     m.arena.pico_ilegible.store(true, Ordering::Relaxed);
     let intento = SignalIntent { signal: SignalType::Long, confidence: 0.9, win_probability: 0.9, expected_duration_ms: 60_000, ..Default::default() };
