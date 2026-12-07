@@ -3651,6 +3651,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
                 aplicar_arranque_pico(&arena_imm, &rutas_pico, false)
             });
+            if !pico_ilegible {
+                puente_imm.con_equity_del_freno(|equity| {
+                    risk_engine::drawdown::publicar_equity_del_freno(&arena_imm, equity);
+                });
+            }
             // CAPITAL-UNICO V4N (F2/F5): el estado del pico del lazo del inmune (antes, cinco
             // variables locales) es el que recibe el paso de host_oms.
             let mut pico_imm = quantum_engine::host_oms::PicoDelInmune {
