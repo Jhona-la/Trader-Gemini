@@ -250,7 +250,7 @@ fn pico_contrato_de_fuente_del_host() {
     assert!(!host.contains("retirar `pico_capital.txt`"));
     let aplanado = host
         .split("Rearme manual: si fue por drawdown")
-        .nth(1)
+        .nth(2)
         .expect("mensaje del aplanado");
     let args = &aplanado[..aplanado.find("),").expect("fin del mensaje")];
     assert!(args.contains("drawdown::archivo_pico()"), "{args}");

@@ -2813,8 +2813,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
-    let guarda_diaria = guarda_por_unidad.map(|g| {
-        let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
+    let guarda_diaria = guarda_por_unidad.inspect(|g| {
+        let _ = oms_session.vincular_guarda_diaria(Arc::clone(g));
         // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
         let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
             telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
@@ -2827,7 +2827,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
             g.estado().is_some()
         );
-        g
     });
 
     // CAPITAL-UNICO V3 (P1.4, opción A pura): el espacio del pico es venue +
