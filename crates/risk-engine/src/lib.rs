@@ -72,6 +72,7 @@ pub mod ryu_takayanagi_entanglement;
 pub mod selection_stats;
 pub mod sonda;
 pub mod tensor_network_mps_dmrg;
+pub mod tope_exposicion;
 pub mod toric_code_stabilizer;
 pub mod tp_sl;
 pub mod umegaki_relative_entropy;
@@ -386,7 +387,7 @@ pub struct ExAnteOrden {
 /// correlación, y el suelo TP/SL y la confianza el 4 con el EV: la telemetría
 /// no podía decir qué compuerta rechazaba.
 use std::sync::atomic::AtomicU64;
-pub const REJECT_SLOTS: usize = 19;
+pub const REJECT_SLOTS: usize = 20;
 pub const REJ_FLAT_COIN: usize = 0;
 pub const REJ_EXPOSURE_ZERO: usize = 1;
 pub const REJ_CORRELATION: usize = 2;
@@ -416,6 +417,10 @@ pub const REJ_SONDA_OCUPADA: usize = 17;
 /// CL-107 — el freno de la estrategia rechazó H0 (proceso e de Ville sobre R,
 /// `freno_estrategia.rs`): no se admiten entradas nuevas.
 pub const REJ_ESTRATEGIA_FALSADA: usize = 18;
+/// ARRANQUE-FRIO (arreglo 2) - `TG_APALANCAMIENTO_MAX_TAMANO`: la orden nueva
+/// recortada al tope de exposicion (y su lote ejecutable) queda bajo la orden
+/// minima del simbolo, o el valor de la variable es invalido (falla cerrado).
+pub const REJ_TOPE_EXPOSICION: usize = 19;
 
 /// CL-100 — umbral del veto de primer toque R-15, que ahora sólo se publica
 /// (`r15_vetaria` por moneda): P(SL antes que TP) por encima de él habría
@@ -497,6 +502,7 @@ pub const REJECT_NAMES: [&str; REJECT_SLOTS] = [
     "geometria_invalida",
     "sonda_ocupada",
     "estrategia_falsada",
+    "tope_exposicion",
 ];
 
 fn format_reject_counters(counters: &[AtomicU64; REJECT_SLOTS]) -> String {
@@ -574,6 +580,9 @@ pub struct RiskEngine {
     /// CAPITAL-UNICO V4K (F2): la vista del plano del freno (equity, pico y revision comun) con
     /// la que decidio la ultima evaluacion con el libro derivado. Se borra al empezar cada una.
     vista_del_freno: Option<crate::drawdown::VistaDelFreno>,
+    /// ARRANQUE-FRIO (arreglo 2) - tope de la suma de nocionales,
+    /// `TG_APALANCAMIENTO_MAX_TAMANO`, leido en `new`. Apagado por defecto.
+    tope_exposicion: tope_exposicion::TopeExposicion,
 }
 
 /// CL-131 (R2 de la revisión del PR #62) — lo que una orden validada aporta
@@ -615,7 +624,20 @@ impl RiskEngine {
             }),
             capital_evaluado: None,
             vista_del_freno: None,
+            tope_exposicion: tope_exposicion::TopeExposicion::desde_entorno(),
         }
+    }
+
+    /// ARRANQUE-FRIO (arreglo 2) - fija el tope de exposicion sin pasar por
+    /// el entorno (pruebas y llamadores que ya lo leyeron).
+    pub fn con_tope_exposicion(mut self, tope: tope_exposicion::TopeExposicion) -> Self {
+        self.tope_exposicion = tope;
+        self
+    }
+
+    /// El tope de exposicion vigente de este motor.
+    pub fn tope_exposicion(&self) -> tope_exposicion::TopeExposicion {
+        self.tope_exposicion
     }
 
     /// D150: fija el flag de la compuerta (pruebas y arnes; en producción
@@ -2739,6 +2761,30 @@ impl RiskEngine {
             portfolio_headroom,
         ) {
             return rej(REJ_ORCHESTRATOR);
+        }
+
+        // ARRANQUE-FRIO (arreglo 2) - TOPE EXPLICITO DE EXPOSICION
+        // (`tope_exposicion.rs`, `TG_APALANCAMIENTO_MAX_TAMANO` = L). Va DESPUES
+        // de todas las compuertas: solo recorta (alineado al lote a `current_price`)
+        // o veta una orden que ya paso. Con `Apagado` omite lectura y calculo
+        // por completo para conservar identidad bit a bit con M.
+        if self.tope_exposicion != tope_exposicion::TopeExposicion::Apagado {
+            match tope_exposicion::decidir_con_lote(
+                self.tope_exposicion,
+                final_margin * dynamic_leverage,
+                tope_exposicion::nocional_abierto(arena),
+                allocated_capital,
+                current_price,
+                spec.step_size,
+                spec.min_qty,
+                safe_min_notional,
+            ) {
+                tope_exposicion::DecisionTope::SinCambio => {}
+                tope_exposicion::DecisionTope::Recortar(nocional) => {
+                    final_margin = nocional / dynamic_leverage;
+                }
+                tope_exposicion::DecisionTope::Vetar => return rej(REJ_TOPE_EXPOSICION),
+            }
         }
 
         // Reuse the prices evaluated above, including explicit intent targets.

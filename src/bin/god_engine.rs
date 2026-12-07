@@ -2208,6 +2208,13 @@ fn fill_venue_de_ws(
     })
 }
 
+fn registrar_muestra_latencia(histograma: &flight_recorder::LzcntLogHistogram, latencia_ns: u128) {
+    flight_recorder::LzcntLogHistogram::record(
+        histograma,
+        u64::try_from(latencia_ns).unwrap_or(u64::MAX),
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
@@ -6423,6 +6430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // LG-2: precio del último tick descartado por el filtro de salto, por moneda.
         let mut salto_pendiente: Vec<f64> = vec![0.0; quantum_arena::state::MAX_COINS];
         let mut msg_count: u64 = 0;
+        let histograma_latencia = flight_recorder::LzcntLogHistogram::new();
         // D-610: guardia de secuencia del libro, un estado por símbolo del
         // universo (misma indexación que `symbol_to_id`).
         let mut book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
@@ -7963,6 +7971,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let apalancamiento_validado =
                             risk_engine::envio::apalancamiento_validado(nocional, margen);
 
+                        let mut techo_envolvente: Option<f64> = None;
                         if envelope_n < 30.0 {
                             // CABLEADOV7 §4: una observación por entrada dimensionada en bootstrap.
                             let _ = contar_bootstrap(&CONTADORES_DEMO, operable);
@@ -7971,6 +7980,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // ($5 USDT) no consuma más del margen presupuestado en una cuenta micro ($13 USDT).
                             exec_leverage = apalancamiento_validado.unwrap_or(5).clamp(1, 10);
                         } else if operable {
+                            let mut raw_techo_env = env_lev * cap_now;
+                            if raw_techo_env.is_finite()
+                                && raw_techo_env >= env_min_notional * (1.0 - 1e-12)
+                                && raw_techo_env < env_min_notional
+                            {
+                                raw_techo_env = env_min_notional;
+                            }
+                            techo_envolvente = Some(raw_techo_env);
                             // F1-061 (Ola Ω170): Unificación de autoridad de dimensionamiento.
                             // La cantidad (notional / qty) y margen son autoritativos del RiskEngine del core.
                             // La envolvente bayesiana (LCB + shrinkage + guard de ruina) actúa como supervisor
@@ -8087,6 +8104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             is_high_confidence,
                             exec_leverage,
                             tesis_de_trayectoria,
+                            techo_envolvente,
                         ));
                     }
 
@@ -8097,8 +8115,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         is_high_confidence,
                         exec_leverage,
                         tesis_de_trayectoria,
+                        techo_envolvente,
                     ) in prepared_entries {
-                        let (final_is_long, _entry_price, final_qty, _, _) = reserved_entry.order;
+                        let (final_is_long, reserve_entry_price, final_qty, _, _) = reserved_entry.order;
                         let reservation = reserved_entry.reservation;
                         let parsed_sym_str = parsed_sym.to_string();
                         let entry_oms = Arc::clone(&oms_session);
@@ -8156,8 +8175,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let iceberg_threshold = engine_real.arena.config.iceberg_volume_threshold.load(Ordering::Relaxed);
                         let iceberg_slices = engine_real.arena.config.iceberg_slice_count.load(Ordering::Relaxed).max(2.0);
-                        let notional_volume = final_qty.abs() * current_price;
-                        let final_qty = final_qty.abs();
+                        let mut notional_volume = final_qty.abs() * current_price;
+                        let mut final_qty = final_qty.abs();
                         let entry_atr_pct = engine_real
                             .arena
                             .coins
@@ -8198,6 +8217,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // entrada ya ve el margen del exchange y ningún cierre del
                         // núcleo se intercala con el reajuste. El spawn sólo hace
                         // la E/S con el exchange.
+                        let mut tope_spawn_guard: Option<(
+                            risk_engine::tope_exposicion::TopeExposicion,
+                            f64,
+                            f64,
+                            f64,
+                            f64,
+                        )> = None;
                         let decision_envio: Option<u32> = 'envio: {
                             // CORR-T1: los dos primeros vetos previos al envío (envolvente y
                             // FEE-BREAKER), en su orden, en `veto_previo_al_envio` (probada en este
@@ -8228,6 +8254,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                                 rollback_positions(&engine_real.arena);
                                 break 'envio None;
+                            }
+
+                            let tope_exp = engine_real.risk_engine.tope_exposicion();
+                            if tope_exp != risk_engine::tope_exposicion::TopeExposicion::Apagado {
+                                let Some(spec) = quantum_arena::symbol_registry::try_spec(coin_id) else {
+                                    rollback_positions(&engine_real.arena);
+                                    break 'envio None;
+                                };
+                                let nocional_abierto =
+                                    risk_engine::tope_exposicion::nocional_abierto_sin_ranura(
+                                        &engine_real.arena,
+                                        coin_id,
+                                        reservation.slot,
+                                    );
+                                let capital_tope =
+                                    engine_real.arena.unified_capital.load(Ordering::Relaxed);
+                                let precio_entrada =
+                                    if reserve_entry_price.is_finite() && reserve_entry_price > 0.0 {
+                                        reserve_entry_price
+                                    } else {
+                                        current_price
+                                    };
+                                let min_notional_sym =
+                                    risk_engine::capital_regime::effective_min_notional(
+                                        spec.min_notional,
+                                    );
+                                match risk_engine::tope_exposicion::acotar_cantidad_envio_decimal(
+                                    risk_engine::tope_exposicion::RestriccionEnvio {
+                                        tope: tope_exp,
+                                        capital: capital_tope,
+                                        nocional_abierto,
+                                        qty_reservada: final_qty,
+                                        precio_riesgo: current_price,
+                                        precio_entrada,
+                                        techo_envolvente,
+                                        step_size: spec.step_size,
+                                        min_qty: spec.min_qty,
+                                        min_notional: min_notional_sym,
+                                    },
+                                    execution_engine::fixed_filter::try_count_decimals(spec.step_size),
+                                ) {
+                                    risk_engine::tope_exposicion::DecisionCantidad::SinCambio => {}
+                                    risk_engine::tope_exposicion::DecisionCantidad::Recortar(q_acotada) => {
+                                        final_qty = q_acotada;
+                                        notional_volume = final_qty * current_price;
+                                        engine_real.arena.coins[coin_id]
+                                            .positions
+                                            .get_slot(reservation.slot)
+                                            .quantity
+                                            .store(final_qty, Ordering::Relaxed);
+                                    }
+                                    risk_engine::tope_exposicion::DecisionCantidad::Vetar => {
+                                        telemetry_server::telemetry_err!(
+                                            "[TOPE-HOST] Entrada {} vetada antes del envio: excede cota/envolvente o cae bajo minimo ejecutable.",
+                                            parsed_sym_str
+                                        );
+                                        rollback_positions(&engine_real.arena);
+                                        break 'envio None;
+                                    }
+                                }
+                                tope_spawn_guard = Some((
+                                    tope_exp,
+                                    capital_tope,
+                                    nocional_abierto,
+                                    spec.min_qty,
+                                    precio_entrada,
+                                ));
                             }
 
                             // Sincronización Binance Leverage con Core Sizing y protección -2019 (D-382).
@@ -8285,6 +8378,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let (Some(_), Some((t_long, t_precio, t_magnitud, t_nocional, t_dur_ms))) =
                             (decision_envio, tesis_de_trayectoria)
                         {
+                            let nocional_audit = if tope_spawn_guard.is_some() {
+                                final_qty * t_precio
+                            } else {
+                                t_nocional
+                            };
                             trajectory_auditor.record_entry(
                                 coin_id,
                                 reservation.slot,
@@ -8293,7 +8391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 t_precio,
                                 event_time as u64,
                                 t_magnitud,
-                                t_nocional,
+                                nocional_audit,
                                 t_dur_ms,
                             );
                         }
@@ -8337,6 +8435,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             let dyn_step_size = sym_filter.step_size;
                             let dyn_tick_size = sym_filter.tick_size;
+                            if let Some((
+                                tope_exp,
+                                capital_tope,
+                                nocional_abierto,
+                                spec_min_qty,
+                                precio_entrada,
+                            )) = tope_spawn_guard
+                            {
+                                let min_notional_vivo =
+                                    risk_engine::capital_regime::effective_min_notional(
+                                        sym_filter.min_notional,
+                                    );
+                                match risk_engine::tope_exposicion::acotar_cantidad_envio_decimal(
+                                    risk_engine::tope_exposicion::RestriccionEnvio {
+                                        tope: tope_exp,
+                                        capital: capital_tope,
+                                        nocional_abierto,
+                                        qty_reservada: final_qty,
+                                        precio_riesgo: current_price,
+                                        precio_entrada,
+                                        techo_envolvente,
+                                        step_size: dyn_step_size,
+                                        min_qty: spec_min_qty,
+                                        min_notional: min_notional_vivo,
+                                    },
+                                    execution_engine::fixed_filter::try_count_decimals(dyn_step_size),
+                                ) {
+                                    risk_engine::tope_exposicion::DecisionCantidad::SinCambio => {}
+                                    risk_engine::tope_exposicion::DecisionCantidad::Recortar(q_viva) => {
+                                        final_qty = q_viva;
+                                        notional_volume = final_qty * current_price;
+                                    }
+                                    risk_engine::tope_exposicion::DecisionCantidad::Vetar => {
+                                        telemetry_server::telemetry_err!(
+                                            "[TOPE-HOST] Entrada {} vetada tras filtro vivo: excede cota/envolvente o cae bajo minimo ejecutable.",
+                                            parsed_sym_str
+                                        );
+                                        if rollback_positions(&arena_clone) {
+                                            quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
 
                             // FMT-220/221: one named request and identity for every entry route.
                             // The dispatcher confirms leverage (including 1x) before submission;
@@ -8460,7 +8602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &parsed_sym_str,
                                         final_is_long,
                                         ejecutada.min(final_qty.abs()),
-                                        _entry_price,
+                                        reserve_entry_price,
                                     );
                                     if order_tp_price <= 0.0 || order_sl_price <= 0.0 {
                                         quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
@@ -8638,7 +8780,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         &parsed_sym_str,
                                                         final_is_long,
                                                         cantidad_llenada,
-                                                        _entry_price,
+                                                        reserve_entry_price,
                                                     );
                                                     break;
                                                 }
@@ -8685,7 +8827,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 &parsed_sym_str,
                                                 final_is_long,
                                                 cantidad_llenada,
-                                                _entry_price,
+                                                reserve_entry_price,
                                             );
                                             quantum_arena::protection_health::mark_dirty();
                                         } else if !oco_success {
@@ -8927,7 +9069,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // FASE 8: Legacy process respawn removed in favor of in-memory Hot-Swap via PhaseOrchestrator.
             }
             if msg_count.is_multiple_of(5000) {
-                telemetry_server::telemetry_log!("⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns", total_fees, start.elapsed().as_nanos());
+                let latencia_ns = start.elapsed().as_nanos();
+                registrar_muestra_latencia(&histograma_latencia, latencia_ns);
+                telemetry_server::telemetry_log!(
+                    "⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns. Flight recorder: samples={} p99_est_ns={}",
+                    total_fees,
+                    latencia_ns,
+                    histograma_latencia.sample_count(),
+                    histograma_latencia.percentile(0.99),
+                );
 
                 // I-7: primero CONSUMIR las respuestas del borde anterior
                 // (aplicación diferida, sin bloquear: try_recv y nada más).
@@ -9696,6 +9846,23 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn flight_recorder_cuenta_muestras_de_telemetria() {
+        let histograma = flight_recorder::LzcntLogHistogram::new();
+        assert_eq!(histograma.sample_count(), 0);
+
+        registrar_muestra_latencia(&histograma, 0);
+        registrar_muestra_latencia(&histograma, 128);
+
+        assert_eq!(histograma.sample_count(), 2);
+        assert_eq!(histograma.max_latency_ns(), 128);
+
+        registrar_muestra_latencia(&histograma, u128::from(u64::MAX) + 1);
+
+        assert_eq!(histograma.sample_count(), 3);
+        assert_eq!(histograma.max_latency_ns(), u64::MAX);
+    }
 
     #[test]
     fn publico_sin_sello_tras_snapshot_consumido_veta_y_conserva_strikes() {
