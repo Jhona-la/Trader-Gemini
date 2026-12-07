@@ -4355,6 +4355,7 @@ dependencies = [
  "evolution-engine",
  "execution-engine",
  "feature-engine",
+ "flight-recorder",
  "futures-util",
  "god-engine-core",
  "graph-architecture",
