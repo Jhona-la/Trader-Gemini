@@ -75,7 +75,7 @@ pub const RMT_MIN_SAMPLES: usize = 16;
 /// autocorrelacionados; muestrear cada tick inflaría T nominal sobre el T efectivo y
 /// estrecharía artificialmente la banda de Marchenko-Pastur.
 pub const RMT_SAMPLE_STRIDE: u64 = 16;
-/// Columna sin seguimiento (fuente número 33 en adelante).
+/// Columna sin seguimiento (sólo censo o capacidad agotada).
 const RMT_SIN_COLUMNA: usize = usize::MAX;
 
 /// F20-001 / MUE-02: ventana circular de vectores de voto CON SIGNO por fuente única.
@@ -293,9 +293,8 @@ pub struct TensorVoteOrchestrator {
     rmt_columna: Vec<usize>,
     /// F20-001: número de columnas (fuentes únicas) asignadas, ≤ `RMT_MAX_SOURCES`.
     rmt_n_columnas: usize,
-    /// TENSORG1 (P4): precalculado en `try_add_strategy` (unico sitio que
-    /// muta `rmt_columna`/`strategies`): equivale a
-    /// `rmt_columna.len() == strategies.len() && todas < RMT_MAX_SOURCES`.
+    /// TENSORG1 (P4): todas las voces que pueden votar tienen columna RMT.
+    /// Las voces sólo de censo conservan su posición en los vectores paralelos.
     todas_con_columna_rmt: bool,
     /// F20-001: contador global de evaluaciones para el diezmado del muestreo.
     rmt_evaluaciones: AtomicU64,
@@ -446,17 +445,25 @@ impl TensorVoteOrchestrator {
         // CL-145: internado, uno por nombre distinto y no por registro.
         let nombre = nombre_internado(strategy.name());
         // F20-001: misma fuente ⇒ misma columna RMT (los clones no son voces nuevas).
-        let columna = match self.nombres.iter().position(|n| std::ptr::eq(*n, nombre)) {
-            Some(previa) => self
-                .rmt_columna
-                .get(previa)
-                .copied()
-                .unwrap_or(RMT_SIN_COLUMNA),
-            None if self.rmt_n_columnas < RMT_MAX_SOURCES => {
-                self.rmt_n_columnas += 1;
-                self.rmt_n_columnas - 1
+        let participa_calibracion = strategy.participates_in_ensemble_calibration();
+        let columna = if participa_calibracion {
+            let previa = self
+                .nombres
+                .iter()
+                .zip(self.rmt_columna.iter().copied())
+                .find_map(|(n, col)| {
+                    (std::ptr::eq(*n, nombre) && col < RMT_MAX_SOURCES).then_some(col)
+                });
+            match previa {
+                Some(col) => col,
+                None if self.rmt_n_columnas < RMT_MAX_SOURCES => {
+                    self.rmt_n_columnas += 1;
+                    self.rmt_n_columnas - 1
+                }
+                None => RMT_SIN_COLUMNA,
             }
-            None => RMT_SIN_COLUMNA,
+        } else {
+            RMT_SIN_COLUMNA
         };
         self.rmt_columna.push(columna);
         self.nombres.push(nombre);
@@ -466,11 +473,8 @@ impl TensorVoteOrchestrator {
         self.voto_ancla_hedge.push(AtomicF64::new(0.0));
         self.pesos_hedge.push(AtomicF64::new(1.0));
         self.strategies.push(strategy);
-        // TENSORG1 (P4): `rmt_columna` y `strategies` crecen juntas en este
-        // unico sitio de mutacion; el flag reproduce el predicado que antes
-        // se evaluaba por tick en evaluate_continuous_consensus_for_coin.
-        self.todas_con_columna_rmt &=
-            columna < RMT_MAX_SOURCES && self.rmt_columna.len() == self.strategies.len();
+        self.todas_con_columna_rmt &= (!participa_calibracion || columna < RMT_MAX_SOURCES)
+            && self.rmt_columna.len() == self.strategies.len();
         Ok(())
     }
 
@@ -569,7 +573,12 @@ impl TensorVoteOrchestrator {
         }
         let dir = direccion_realizada.clamp(-1.0, 1.0);
         let mut suma = 0.0f64;
+        let mut n_hedge = 0;
         for (idx, voto_referencia) in votos_referencia[..n].iter().enumerate() {
+            if !self.strategies[idx].participates_in_ensemble_calibration() {
+                continue;
+            }
+            n_hedge += 1;
             let w = self.pesos_hedge[idx].load(Ordering::Relaxed);
             if w <= 0.0 {
                 continue;
@@ -587,9 +596,15 @@ impl TensorVoteOrchestrator {
         }
         // Renormalización suave a media 1.0: aciertos persistentes no
         // explotan (techo 20), errores persistentes no mueren (piso 0.05).
-        let media = suma / n as f64;
+        if n_hedge == 0 {
+            return;
+        }
+        let media = suma / n_hedge as f64;
         if media > 1e-9 && (media - 1.0).abs() > 1e-9 {
-            for w in &self.pesos_hedge {
+            for (strategy, w) in self.strategies.iter().zip(&self.pesos_hedge) {
+                if !strategy.participates_in_ensemble_calibration() {
+                    continue;
+                }
                 let v = w.load(Ordering::Relaxed);
                 if v > 0.0 {
                     w.store(v / media, Ordering::Relaxed);
@@ -706,13 +721,12 @@ impl TensorVoteOrchestrator {
         // TENSOR1 (Propuesta 4b): `rmt_columna` es paralela a `strategies`
         // y fija desde `try_add_strategy`; `nombre_internado` deduplica
         // por contenido, así que cada columna identifica una fuente
-        // única. Cuando ninguna estrategia quedó sin columna
-        // (`RMT_SIN_COLUMNA`, p.ej. más de `RMT_MAX_SOURCES` fuentes
-        // únicas) se indexa por columna — sin la llamada virtual
+        // única. Si todas las voces que pueden votar tienen columna se
+        // indexa por columna, sin la llamada virtual
         // `name()` ni la búsqueda lineal por tick — y `col_a_slot`
         // traduce columna al slot de `fuentes` guardando el orden de
         // primer encuentro: el orden de la suma f64 es EXACTAMENTE el
-        // mismo. Si falta alguna columna se usa la vía antigua.
+        // mismo. Si faltó capacidad para una voz, se agrupa por nombre.
         let columnas_rmt = self.todas_con_columna_rmt;
         let mut col_a_slot = [usize::MAX; RMT_MAX_SOURCES];
         // F20-001 / MUE-02 — muestreo diezmado del vector de votos por fuente para la
@@ -2010,6 +2024,25 @@ mod tensor1_tests {
         }
     }
 
+    struct RmtTestVoice {
+        name: &'static str,
+        vote: Arc<AtomicF64>,
+    }
+
+    impl QuantumStrategy for RmtTestVoice {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn init(&mut self, _registry: Arc<OmniscientRegistry>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn evaluate(&self) -> f64 {
+            self.vote.load(Ordering::Relaxed)
+        }
+    }
+
     fn arena_t1(min_conf: f64) -> Arc<quantum_arena::GlobalArena> {
         let arena = quantum_arena::GlobalArena::build_in_own_stack(13.0);
         arena
@@ -2049,6 +2082,154 @@ mod tensor1_tests {
             }));
         }
         orch
+    }
+
+    #[test]
+    fn kahler_inoperable_no_diluye_consenso_ni_hedge() {
+        let fixture = || {
+            let orch = orch_t1(
+                &[
+                    ("kahler_contract_long", 0.75, true),
+                    ("kahler_contract_short", -0.25, true),
+                ],
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+            );
+            orch.arena
+                .registry
+                .set_for_coin(0, "kahler_restoring_current", 0.5);
+            orch.arena.registry.set("hedge_eta", 0.05);
+            orch
+        };
+        let base = fixture();
+        let mut candidate = fixture();
+        candidate.add_strategy(Box::new(strategy_core::KahlerHodgeEngine::default()));
+
+        let kahler = candidate.strategies.last().unwrap();
+        assert_eq!(kahler.evaluate(), 0.0);
+        assert_eq!(kahler.evaluate_for_coin(0, "BTCUSDT"), 0.0);
+        assert!(!kahler.is_operable_for_coin(0, "BTCUSDT"));
+
+        let before = base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        let after = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        assert!(before.net_confidence > 0.0);
+        assert!(misma_decision(&before, &after));
+        assert!(candidate
+            .censo_snapshot()
+            .contains(&("KahlerHodgeEngine", 1, 0)));
+
+        base.actualizar_hedge_con_realizacion(0.5);
+        candidate.actualizar_hedge_con_realizacion(0.5);
+        let before_hedge = base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        let after_hedge = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        assert_ne!(
+            before.net_confidence.to_bits(),
+            before_hedge.net_confidence.to_bits()
+        );
+        assert!(misma_decision(&before_hedge, &after_hedge));
+
+        candidate.add_strategy(Box::new(MockT1 {
+            name: "kahler_contract_abstention",
+            value: 0.0,
+            operable: true,
+        }));
+        let abstention = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        assert!(abstention.net_confidence < after_hedge.net_confidence);
+    }
+
+    #[test]
+    fn kahler_inoperable_no_desplaza_ultima_columna_rmt() {
+        let vote = Arc::new(AtomicF64::new(0.0));
+        let fixture = |with_kahler| {
+            let arena = arena_t1(0.5);
+            arena.registry.set("hedge_eta", 0.05);
+            arena
+                .registry
+                .set_for_coin(0, "kahler_restoring_current", 0.5);
+            let mut orch = TensorVoteOrchestrator::new(arena);
+            orch.add_strategy(Box::new(RmtTestVoice {
+                name: "kahler_rmt_first",
+                vote: Arc::clone(&vote),
+            }));
+            for i in 0..(RMT_MAX_SOURCES - 2) {
+                orch.add_strategy(Box::new(MockT1 {
+                    name: nombre_internado(&format!("kahler_rmt_mute_{i}")),
+                    value: 0.0,
+                    operable: false,
+                }));
+            }
+            if with_kahler {
+                orch.add_strategy(Box::new(strategy_core::KahlerHodgeEngine::default()));
+            }
+            orch.add_strategy(Box::new(RmtTestVoice {
+                name: "kahler_rmt_last",
+                vote: Arc::clone(&vote),
+            }));
+            orch
+        };
+        let base = fixture(false);
+        let candidate = fixture(true);
+        let stride = RMT_SAMPLE_STRIDE as usize;
+        let ticks = RMT_MIN_SAMPLES * stride;
+        for tick in 0..ticks {
+            let value = if (tick / stride).is_multiple_of(2) {
+                -0.75
+            } else {
+                0.75
+            };
+            vote.store(value, Ordering::Relaxed);
+            base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+            candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        }
+
+        let ratio = base
+            .calibrar_rmt_apuestas_efectivas()
+            .expect("two correlated voices");
+        assert!((ratio - 0.5).abs() < 1e-12);
+        assert_eq!(
+            candidate
+                .calibrar_rmt_apuestas_efectivas()
+                .map(f64::to_bits),
+            Some(ratio.to_bits())
+        );
+        for key in [
+            "rmt_effective_bets_ratio",
+            "rmt_effective_bets_measured",
+            "rmt_mp_upper_edge",
+            "rmt_active_sources_measured",
+            "rmt_window_samples",
+        ] {
+            let base_value = base
+                .arena
+                .registry
+                .get_value_raw(key)
+                .expect("published RMT metric");
+            let candidate_value = candidate.arena.registry.get_value_raw(key);
+            assert_eq!(
+                candidate_value.map(f64::to_bits),
+                Some(base_value.to_bits()),
+                "{key}"
+            );
+        }
+        assert!(candidate
+            .censo_snapshot()
+            .contains(&("KahlerHodgeEngine", ticks as u64, 0)));
+
+        let before = base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        let after = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        assert!(before.net_confidence > 0.0);
+        assert!(misma_decision(&before, &after));
+
+        base.actualizar_hedge_con_realizacion(0.5);
+        candidate.actualizar_hedge_con_realizacion(0.5);
+        let mut candidate_weights = candidate.pesos_hedge_snapshot();
+        candidate_weights.retain(|&(name, _)| name != "KahlerHodgeEngine");
+        assert_eq!(base.pesos_hedge_snapshot(), candidate_weights);
+        let before = base.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        let after = candidate.evaluate_continuous_consensus_for_coin(0, "BTCUSDT");
+        assert!(misma_decision(&before, &after));
     }
 
     #[test]

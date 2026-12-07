@@ -13,7 +13,12 @@ use crate::client::BinanceClient;
 use crate::order_registry::{OrderRegistry, OrderStatus, TradeUpdate};
 use futures_util::StreamExt;
 use serde::Deserialize;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::connect_async;
 use url::Url;
 
@@ -207,6 +212,8 @@ impl UserDataStreamer {
             "wss://fstream.binance.com/ws"
         };
 
+        let mut captura = CapturaUds::desde_entorno(is_testnet);
+
         // I-11 (N56): la espera entre reconexiones vuelve a cero con el primer
         // mensaje recibido, no al obtener el listenKey (REST): antes, un WS que
         // fallaba con el REST sano se reabría cada 500 ms.
@@ -340,7 +347,7 @@ impl UserDataStreamer {
                 match msg {
                     Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
                         espera.datos_recibidos();
-                        self.route_event(&text);
+                        self.route_event_con_captura(&text, captura.as_mut());
                         // D-198: Salida inmediata tras procesar listenKeyExpired para no colgar en read.next()
                         if self.expired_flag.swap(false, Ordering::Relaxed) {
                             println!("🔄 [USER-STREAM] listenKeyExpired recibido y procesado: cerrando WebSocket inmediatamente para renovación.");
@@ -442,6 +449,10 @@ impl UserDataStreamer {
 
     /// Rutea según el campo `e` (tipo de evento).
     pub(crate) fn route_event(&self, text: &str) {
+        self.route_event_con_captura(text, None);
+    }
+
+    fn route_event_con_captura(&self, text: &str, captura: Option<&mut CapturaUds>) {
         #[derive(Deserialize)]
         struct EventType {
             #[serde(default)]
@@ -452,7 +463,12 @@ impl UserDataStreamer {
         };
         match ev.e.as_str() {
             "ORDER_TRADE_UPDATE" => self.on_order_trade_update(text),
-            "ACCOUNT_UPDATE" => self.on_account_update(text),
+            "ACCOUNT_UPDATE" => {
+                if let Some(captura) = captura {
+                    captura.registrar(text);
+                }
+                self.on_account_update(text);
+            }
             "ALGO_UPDATE" => self.on_algo_update(text),
             "listenKeyExpired" => self.on_listen_key_expired(),
             _ => {}
@@ -1070,6 +1086,15 @@ impl UserDataStreamer {
             #[serde(rename = "wb")]
             #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
             wallet_balance: Option<f64>,
+            /// CARTERA-2a: `cw` (cross wallet balance) y `bc` (balance
+            /// change) si vienen; la sombra los conserva, el plano
+            /// operativo no los usa.
+            #[serde(rename = "cw")]
+            #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
+            cross_wallet: Option<f64>,
+            #[serde(rename = "bc")]
+            #[serde(deserialize_with = "crate::order_types::string_or_f64_opt", default)]
+            balance_change: Option<f64>,
         }
         #[derive(Deserialize)]
         struct Position {
@@ -1212,6 +1237,60 @@ impl UserDataStreamer {
             }
         }
 
+        // CARTERA-2a (F1 sombra): TODOS los B[] y P[] del evento van al
+        // canal de cartera del puente. No pasa por el filtro USDT ni por
+        // on_capital/on_equity: ésos quedan exactamente igual. Un rechazo
+        // de la sombra (otra era/socket) no afecta al plano operativo.
+        {
+            use crate::puente_cuenta::{EventoCartera, FilaPosicionCartera, FilaSaldoActivo};
+            let activos_cartera =
+                ev.a.balances
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.asset.clone(),
+                            FilaSaldoActivo {
+                                wallet_balance: b.wallet_balance,
+                                margin_available: None,
+                                cross_wallet: b.cross_wallet,
+                                balance_change: b.balance_change,
+                                marca_ms: None,
+                            },
+                        )
+                    })
+                    .collect();
+            let posiciones_cartera =
+                ev.a.positions
+                    .iter()
+                    .map(|p| {
+                        let lado = if p.position_side.is_empty() {
+                            "BOTH".to_string()
+                        } else {
+                            p.position_side.clone()
+                        };
+                        FilaPosicionCartera {
+                            clave: (p.symbol.clone(), lado),
+                            margin_asset: p.margin_asset.clone(),
+                            cantidad: numero_del_evento(p.position_amt.as_ref()),
+                            upnl: numero_del_evento(p.unrealized_pnl.as_ref()),
+                            marca_ms: None,
+                        }
+                    })
+                    .collect();
+            let evento_cartera = EventoCartera {
+                tiempo_ms: ev.transaction_time.or(ev.event_time).filter(|t| *t > 0),
+                activos: activos_cartera,
+                posiciones: posiciones_cartera,
+            };
+            let socket_cartera = match self.socket.load(Ordering::Acquire) {
+                SIN_SOCKET => self.puente.socket(),
+                s => s,
+            };
+            let _ = self
+                .puente
+                .observar_cartera_stream(self.era, socket_cartera, &evento_cartera);
+        }
+
         if !ev.a.positions.is_empty() {
             let positions: Vec<RemotePosition> = ev
                 .a
@@ -1295,6 +1374,183 @@ static EVENTOS_CON_IMPORTE_ILEGIBLE: std::sync::atomic::AtomicU64 =
 /// M1 (r1b): eventos descartados desde el arranque por `L` o `rp` ilegible.
 pub fn eventos_con_importe_ilegible() -> u64 {
     EVENTOS_CON_IMPORTE_ILEGIBLE.load(Ordering::Relaxed)
+}
+
+// La primera muestra acredita A-CONF-5. Varias dejan evidencia si llegan
+// actualizaciones distintas al arrancar, sin convertir el UDS en un diario.
+const CAPTURA_UDS_EVENTOS: usize = 8;
+// Cota de la copia diagnostica por evento. El ruteo conserva el frame original
+// incluso si la copia supera el limite.
+const CAPTURA_UDS_BYTES_POR_EVENTO: usize = 256 * 1024;
+const SEGUNDOS_POR_MINUTO: u64 = 60;
+const MINUTOS_POR_HORA: u128 = 60;
+const HORAS_POR_DIA: u128 = 24;
+
+#[derive(serde::Serialize)]
+struct EventoCapturaUds {
+    recibido_unix_ms: u128,
+    texto: String,
+}
+
+struct CapturaUds {
+    // None como mensaje marca un frame demasiado grande, sin copiar su texto.
+    emisor: Option<SyncSender<Option<EventoCapturaUds>>>,
+    restantes: usize,
+}
+
+impl CapturaUds {
+    fn desde_entorno(is_testnet: bool) -> Option<Self> {
+        if !is_testnet {
+            return None;
+        }
+        let carpeta = std::env::var_os("DEMO_CAPTURA_UDS")?;
+        let carpeta = std::path::PathBuf::from(carpeta);
+        if !carpeta.is_absolute() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[CAPTURA-UDS] DEMO_CAPTURA_UDS requiere una carpeta absoluta."
+            );
+            return None;
+        }
+        let (captura, receptor) = Self::canal();
+        let escritor = std::thread::Builder::new()
+            .name("captura-uds".into())
+            .spawn(move || {
+                if let Err(error) = guardar_captura_uds(&carpeta, receptor) {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "[CAPTURA-UDS] Error de escritura ({:?}).",
+                        error.kind()
+                    );
+                }
+            });
+        if let Err(error) = escritor {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[CAPTURA-UDS] Error al iniciar el escritor ({:?}).",
+                error.kind()
+            );
+            return None;
+        }
+        Some(captura)
+    }
+
+    fn canal() -> (Self, Receiver<Option<EventoCapturaUds>>) {
+        let (emisor, receptor) = mpsc::sync_channel(CAPTURA_UDS_EVENTOS);
+        (
+            Self {
+                emisor: Some(emisor),
+                restantes: CAPTURA_UDS_EVENTOS,
+            },
+            receptor,
+        )
+    }
+
+    fn registrar(&mut self, texto: &str) {
+        let Some(emisor) = &self.emisor else {
+            return;
+        };
+        let evento = (texto.len() <= CAPTURA_UDS_BYTES_POR_EVENTO).then(|| EventoCapturaUds {
+            recibido_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duracion| duracion.as_millis()),
+            texto: texto.to_owned(),
+        });
+        // Un solo productor y tantos lugares como eventos: la cola nunca
+        // necesita esperar a que el escritor libere espacio.
+        self.restantes -= 1;
+        if emisor.try_send(evento).is_err() || self.restantes == 0 {
+            self.emisor = None;
+        }
+    }
+}
+
+fn guardar_captura_uds(
+    carpeta: &Path,
+    receptor: Receiver<Option<EventoCapturaUds>>,
+) -> io::Result<()> {
+    let mut eventos = receptor.into_iter().filter_map(|evento| {
+        if evento.is_none() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[CAPTURA-UDS] ACCOUNT_UPDATE supera la cota de {} bytes.",
+                CAPTURA_UDS_BYTES_POR_EVENTO
+            );
+        }
+        evento
+    });
+    let Some(primero) = eventos.next() else {
+        return Ok(());
+    };
+    let minutos = primero.recibido_unix_ms / Duration::from_secs(SEGUNDOS_POR_MINUTO).as_millis();
+    let hora = (minutos / MINUTOS_POR_HORA) % HORAS_POR_DIA;
+    let minuto = minutos % MINUTOS_POR_HORA;
+    let ruta = carpeta.join(format!("aconf5_account_update_{hora:02}{minuto:02}.jsonl"));
+    let mut archivo = File::create_new(ruta)?;
+    for evento in std::iter::once(primero).chain(eventos) {
+        escribir_linea_captura_uds(&mut archivo, &evento)?;
+    }
+    Ok(())
+}
+
+fn escribir_linea_captura_uds(
+    archivo: &mut impl Write,
+    evento: &EventoCapturaUds,
+) -> io::Result<()> {
+    let mut linea = serde_json::to_vec(evento).map_err(io::Error::other)?;
+    linea.push(b'\n');
+    archivo.write_all(&linea)
+}
+
+#[cfg(test)]
+mod pruebas_captura_uds {
+    use super::*;
+
+    #[test]
+    fn cola_captura_los_primeros_eventos_en_orden_sin_consumidor() {
+        let (mut captura, receptor) = CapturaUds::canal();
+        for numero in 0..=CAPTURA_UDS_EVENTOS {
+            captura.registrar(&numero.to_string());
+        }
+        let eventos: Vec<_> = receptor
+            .try_iter()
+            .flatten()
+            .map(|evento| evento.texto)
+            .collect();
+        let esperados: Vec<_> = (0..CAPTURA_UDS_EVENTOS)
+            .map(|numero| numero.to_string())
+            .collect();
+        assert_eq!(eventos, esperados);
+        assert!(captura.emisor.is_none());
+    }
+
+    #[test]
+    fn descarta_frame_grande_y_conserva_texto_y_hora_en_una_linea(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut captura, receptor) = CapturaUds::canal();
+        captura.registrar(&"x".repeat(CAPTURA_UDS_BYTES_POR_EVENTO + 1));
+        assert!(receptor.try_recv()?.is_none());
+
+        let texto = " {\n  \"e\": \"ACCOUNT_UPDATE\", \"a\": {\"B\": [], \"P\": []}\n} ";
+        captura.registrar(texto);
+        let evento = receptor.try_recv()?.ok_or("falta ACCOUNT_UPDATE")?;
+        let mut salida = Vec::new();
+        escribir_linea_captura_uds(&mut salida, &evento)?;
+        assert_eq!(salida.split(|&byte| byte == b'\n').count(), 2);
+        assert_eq!(salida.last(), Some(&b'\n'));
+        let linea: serde_json::Value = serde_json::from_slice(&salida)?;
+        assert_eq!(
+            linea.get("texto").and_then(serde_json::Value::as_str),
+            Some(texto)
+        );
+        assert_eq!(
+            linea
+                .get("recibido_unix_ms")
+                .and_then(serde_json::Value::as_u64),
+            Some(u64::try_from(evento.recibido_unix_ms)?)
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

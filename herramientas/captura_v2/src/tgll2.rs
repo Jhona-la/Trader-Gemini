@@ -2314,6 +2314,22 @@ pub fn encode(input: impl BufRead, output: impl Write) -> io::Result<Report> {
     encode_bloques(input, output, LINEAS_POR_BLOQUE)
 }
 
+#[cfg(test)]
+pub(super) fn encode_two_blocks_for_return_bank(raw: &[u8], first_rows: usize) -> (Vec<u8>, usize) {
+    use std::mem::size_of;
+
+    let mut packed = Vec::new();
+    let report = encode_bloques(raw, &mut packed, first_rows as u64).unwrap();
+    assert_eq!(report.lines as usize, first_rows + 1);
+    // A table entry stores the block offset, two UTC stamps and its SHA-256.
+    let entry_size = size_of::<u64>() + size_of::<[i64; 2]>() + size_of::<[u8; 32]>();
+    let mut last_entry = &packed[packed.len() - entry_size..];
+    let mut position = 0;
+    let second_block = usize::try_from(leer_u64(&mut last_entry, &mut position).unwrap()).unwrap();
+    assert!(second_block > MAGIC.len() + 1 && second_block + 1 < packed.len());
+    (packed, second_block)
+}
+
 /// encode con el tamano de bloque elegido (las pruebas usan bloques
 /// pequenos); el publico usa LINEAS_POR_BLOQUE.
 fn encode_bloques(

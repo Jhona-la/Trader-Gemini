@@ -139,7 +139,7 @@ impl ParametrosRama {
 
 /// Firma del archivo ya cargado: (mtime, len). Solo se compara; el stat
 /// ocurre una vez por [`RECARGA_CADA_LLAMADAS`] llamadas, nunca por evento.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct FirmaArchivo {
     modificacion: Option<SystemTime>,
     largo: u64,
@@ -151,6 +151,7 @@ struct FirmaArchivo {
 /// asignacion. Un archivo ausente, corrupto o con la rama ausente deja la
 /// entrada correspondiente en `None` (comportamiento identico al de antes
 /// del parche).
+#[derive(Clone)]
 pub struct CalibracionRamas {
     rutas: Vec<PathBuf>,
     ramas: Vec<(u8, ParametrosRama)>,
@@ -175,6 +176,12 @@ impl CalibracionRamas {
             ],
         };
         Self::con_rutas(rutas, RECARGA_CADA_LLAMADAS)
+    }
+
+    /// Conserva los parametros cargados y elimina la recarga desde disco.
+    pub(crate) fn congelada(mut self) -> Self {
+        self.rutas.clear();
+        self
     }
 
     /// Constructor con rutas y cadencia explicitas (pruebas y arnes).
@@ -204,9 +211,11 @@ impl CalibracionRamas {
         if rama == u8::MAX {
             return None;
         }
-        self.llamadas += 1;
-        if self.llamadas.is_multiple_of(self.recarga_cada) {
-            self.recargar_si_cambio();
+        if !self.rutas.is_empty() {
+            self.llamadas += 1;
+            if self.llamadas.is_multiple_of(self.recarga_cada) {
+                self.recargar_si_cambio();
+            }
         }
         if !(p_cruda.is_finite() && p_cruda > 0.0 && p_cruda < 1.0) {
             return None;
@@ -247,6 +256,9 @@ impl CalibracionRamas {
     /// ninguno existe se vacian los parametros. Un JSON corrupto o con la
     /// rama ausente equivale a "sin calibracion" (fail-closed a sombra).
     fn recargar_si_cambio(&mut self) {
+        if self.rutas.is_empty() {
+            return;
+        }
         let mut encontrado = None;
         for ruta in &self.rutas {
             if let Ok(meta) = std::fs::metadata(ruta) {
@@ -430,6 +442,7 @@ mod tests {
         // Cadencia 2: la carga inicial ya trae la rama 7.
         let mut cal = CalibracionRamas::con_rutas(vec![ruta.clone()], 2);
         assert!(cal.parametros(7).is_some());
+        let mut congelada = cal.clone().congelada();
         // Reescribir con otra rama y esperar a la siguiente cadencia.
         escribir(
             &ruta,
@@ -441,6 +454,9 @@ mod tests {
         // Llamada 2: 2 % 2 == 0 -> stat + recarga -> rama 11.
         assert!(cal.p_final(11, 0.4).is_some());
         assert_eq!(cal.p_final(7, 0.4), None);
+        congelada.recargar();
+        assert!(congelada.p_final(7, 0.4).is_some());
+        assert_eq!(congelada.p_final(11, 0.4), None);
         let _ = std::fs::remove_file(ruta);
     }
 

@@ -45,6 +45,7 @@ use std::f64;
 use std::sync::Arc;
 
 pub const MAX_KAHLER_ASSETS: usize = 32;
+const KAHLER_HODGE_OPERABLE: bool = false;
 
 /// 🌌 OLA Ω139: Parámetros configurables y desacoplados para la variedad Kähleriana
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -455,6 +456,27 @@ impl KahlerHodgeEngine {
 
         (metrics, currents)
     }
+
+    fn read_registry_vote(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
+        let Some(registry) = self.registry.as_ref() else {
+            return (0.0, false);
+        };
+        let symbol = (!symbol.is_empty()).then_some(symbol);
+        let coin_id = Some(coin_id);
+        // El productor distingue la ausencia explícita de una corriente observada de cero.
+        if registry
+            .get_scoped_parameter_strict(symbol, coin_id, "kahler_current_absent", self.name())
+            .is_some_and(|absent| absent.get_value() != 0.0)
+        {
+            return (0.0, false);
+        }
+        let current = registry
+            .get_scoped_parameter_strict(symbol, coin_id, "kahler_restoring_current", self.name())
+            .map(|parameter| parameter.get_value())
+            .filter(|current| current.is_finite());
+
+        current.map_or((0.0, false), |current| (current.clamp(-1.0, 1.0), true))
+    }
 }
 
 impl QuantumStrategy for KahlerHodgeEngine {
@@ -472,23 +494,74 @@ impl QuantumStrategy for KahlerHodgeEngine {
     }
 
     fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
-        let sym_opt = if symbol.is_empty() { None } else { Some(symbol) };
-        let cid_opt = Some(coin_id);
-        let r = match self.registry.as_ref() {
-            Some(reg) => reg,
-            None => return 0.0,
-        };
+        self.evaluate_operable_for_coin(coin_id, symbol).0
+    }
 
-        let current = r
-            .get_scoped_parameter(sym_opt, cid_opt, "kahler_restoring_current", "KahlerHodgeEngine")
-            .map(|p| p.get_value())
-            .unwrap_or(0.0);
+    fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
+        self.evaluate_operable_for_coin(coin_id, symbol).1
+    }
 
-        if !current.is_finite() {
-            return 0.0;
+    fn participates_in_ensemble_calibration(&self) -> bool {
+        KAHLER_HODGE_OPERABLE
+    }
+
+    fn evaluate_operable_for_coin(&self, coin_id: usize, symbol: &str) -> (f64, bool) {
+        if !KAHLER_HODGE_OPERABLE {
+            return (0.0, false);
         }
+        self.read_registry_vote(coin_id, symbol)
+    }
+}
 
-        current.clamp(-1.0, 1.0)
+#[cfg(test)]
+mod vote_tests {
+    use super::*;
+
+    #[test]
+    fn finite_registry_vote_is_bounded() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = KahlerHodgeEngine::default();
+        engine.init(Arc::clone(&registry)).unwrap();
+
+        for (input, expected) in [(2.0, 1.0), (-2.0, -1.0), (0.5, 0.5), (0.0, 0.0)] {
+            registry.set_for_coin(1, "kahler_restoring_current", input);
+            assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (expected, true));
+        }
+    }
+
+    #[test]
+    fn registry_vote_requires_current_for_requested_asset() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = KahlerHodgeEngine::default();
+        engine.init(Arc::clone(&registry)).unwrap();
+        registry.set("kahler_restoring_current", 0.5);
+        registry.set_for_coin(0, "kahler_restoring_current", 0.5);
+        registry.set_scoped("BTCUSDT", "kahler_restoring_current", 0.5);
+
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+        registry.set_for_coin(1, "kahler_restoring_current", f64::NAN);
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+
+        registry.set_scoped("ETHUSDT", "kahler_restoring_current", 0.0);
+        registry.set("kahler_current_absent", 1.0);
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, true));
+        registry.set_scoped("ETHUSDT", "kahler_current_absent", 1.0);
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+    }
+
+    #[test]
+    fn absent_or_nonfinite_registry_vote_fails_closed() {
+        let registry = Arc::new(OmniscientRegistry::new());
+        let mut engine = KahlerHodgeEngine::default();
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+
+        engine.init(Arc::clone(&registry)).unwrap();
+        assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+
+        for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            registry.set_for_coin(1, "kahler_restoring_current", input);
+            assert_eq!(engine.read_registry_vote(1, "ETHUSDT"), (0.0, false));
+        }
     }
 }
 

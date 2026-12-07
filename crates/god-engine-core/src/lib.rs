@@ -870,6 +870,15 @@ pub const N_RAMAS: usize = 32;
 
 use crate::stateful_engine::StatefulEngine;
 use quantum_arena::GlobalArena;
+
+fn marcar_insolvencia_si_acreditada(arena: &GlobalArena) {
+    let patrimonio = risk_engine::drawdown::capital_del_freno(arena);
+    if patrimonio.is_finite() && patrimonio <= 0.0 {
+        arena.latch_capital_cero.store(true, Ordering::SeqCst);
+        arena.kill_switch_active.store(true, Ordering::SeqCst);
+    }
+}
+
 use risk_engine::RiskEngine;
 use signal_engine::{MakerEngine, MakerQuote, SignalIntent, SignalType};
 use std::sync::Arc;
@@ -2574,6 +2583,7 @@ impl GodEngineCore {
         tensor_orchestrator.add_strategy(Box::new(
             strategy_core::yang_mills_gauge::YangMillsGaugeEngine::new(n_coins),
         ));
+        tensor_orchestrator.add_strategy(Box::new(strategy_core::KahlerHodgeEngine::new(n_coins)));
         // REV-5: Registrar NavierStokesManifoldEngine y FeynmanPropagatorEngine en el orquestador central
         tensor_orchestrator.add_strategy(Box::new(
             signal_engine::navier_stokes_manifold::NavierStokesManifoldEngine::new(),
@@ -10949,9 +10959,9 @@ impl GodEngineCore {
                     .load(Ordering::Relaxed)
                     .clamp(1.0, 50.0);
 
-                // Zero phantom equity check: si el capital fue liquidado, detener inmediatamente
+                // Capacidad agotada veta este intento. Solo el patrimonio acreditado arma el latch.
                 if current_cap <= 0.0 {
-                    self.arena.kill_switch_active.store(true, Ordering::SeqCst);
+                    marcar_insolvencia_si_acreditada(&self.arena);
                     return (
                         MultiEventEmissions {
                             entries,
@@ -18037,5 +18047,30 @@ mod reg3_dedup_tests {
             core_nuevo.reg_caches.dedup_skips > skips_tras_dirigido,
             "reggc! y regs! deben producir saltos en Fase LCG"
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_kill2_insolvencia {
+    use super::*;
+
+    #[test]
+    fn kill2_kill_capacidad_cero_con_equity_positiva_veta_sin_enclavar() {
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        arena
+            .config
+            .dimensionable_derivado
+            .store(true, Ordering::Relaxed);
+        arena.unified_capital.store(0.0, Ordering::Relaxed);
+        for patrimonio in [100.0, f64::NAN] {
+            arena.capital_exchange.store(patrimonio, Ordering::Release);
+            marcar_insolvencia_si_acreditada(&arena);
+            assert!(!arena.latch_capital_cero.load(Ordering::Acquire));
+            assert!(!arena.kill_switch_active.load(Ordering::Acquire));
+        }
+        arena.capital_exchange.store(0.0, Ordering::Release);
+        marcar_insolvencia_si_acreditada(&arena);
+        assert!(arena.latch_capital_cero.load(Ordering::Acquire));
+        assert!(arena.kill_switch_active.load(Ordering::Acquire));
     }
 }

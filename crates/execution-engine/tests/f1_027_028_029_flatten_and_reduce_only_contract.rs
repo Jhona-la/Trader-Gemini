@@ -94,7 +94,7 @@ fn test_f1_027_flatten_causal_sequence_contract() {
         .find("for p in &open_positions")
         .expect("loop over open positions");
     let purge_sym_idx = fn_body
-        .find("self.cancel_symbol_orders_and_brackets")
+        .find(".cancel_symbol_orders_and_brackets(")
         .expect("cancel_symbol_orders_and_brackets");
 
     assert!(
@@ -112,11 +112,16 @@ fn test_f1_027_flatten_causal_sequence_contract() {
         position_closed_idx < purge_sym_idx,
         "Brackets must only be purged upon confirmed position close (guard precedes purge)"
     );
+    let cerrado = fn_body
+        .find("cerrados_con_ordenes.insert(p.symbol.as_str());")
+        .expect("agregar solo los simbolos cerrados");
+    let filtro_hedge = fn_body
+        .find("unclosed_symbols.iter().any")
+        .expect("conservar la proteccion si queda otra pierna");
     assert!(
-        fn_body.contains("let (sym_canc, purged) = self.cancel_symbol_orders_and_brackets(&p.symbol, &api_secret).await;")
-            && fn_body.contains("cancelled += sym_canc;"),
-        "Purge must only run inside the confirmed-close branch (Ø157 tuple form)"
+        position_closed_idx < cerrado && cerrado < filtro_hedge && filtro_hedge < purge_sym_idx
     );
+    assert!(fn_body.contains("cancelled += cantidad;"));
     assert!(
         fn_body.contains("unpurged_symbols.push") && fn_body.contains("protection_health::mark_dirty()"),
         "Incomplete purge must be flagged (protection_health dirty) — fail-safe de Ø157"

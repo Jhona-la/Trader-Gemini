@@ -236,12 +236,12 @@ pub fn fijar_espacio_pico(espacio: &str) {
 
 /// Nombre del archivo del pico del espacio `espacio`.
 pub fn archivo_pico_del_espacio(espacio: &str) -> String {
-    format!("pico_capital_{espacio}_usdt.txt")
+    UnidadPico::UsdtV4J.archivo_pico(espacio)
 }
 
 /// Marca de la definición del espacio `espacio` (ver [`archivo_marca_definicion`]).
 pub fn archivo_marca_del_espacio(espacio: &str) -> String {
-    format!("pico_capital_{espacio}_usdt.definicion")
+    UnidadPico::UsdtV4J.archivo_marca(espacio)
 }
 
 /// Archivo del pico del espacio vigente ([`fijar_espacio_pico`]); sin espacio
@@ -286,6 +286,41 @@ pub fn archivo_marca_definicion() -> String {
 pub const MARCA_DEFINICION: &str =
     "capital = equity USDT conservadora del puente; pico de esa magnitud (CAPITAL-UNICO V4J)\n";
 
+/// Marca de la equity conservadora de cartera.
+pub const MARCA_DEFINICION_CARTERA: &str =
+    "capital = EQUITY_CARTERA conservadora del puente (assetIndex bidRate/askRate); pico de esa magnitud (CARTERA V5)\n";
+
+/// Magnitud de la equity con la que se registra y se compara el pico.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnidadPico {
+    UsdtV4J,
+    CarteraV5,
+}
+
+impl UnidadPico {
+    fn sufijo(self) -> &'static str {
+        match self {
+            Self::UsdtV4J => "usdt",
+            Self::CarteraV5 => "cartera",
+        }
+    }
+
+    fn archivo_pico(self, espacio: &str) -> String {
+        format!("pico_capital_{espacio}_{}.txt", self.sufijo())
+    }
+
+    fn archivo_marca(self, espacio: &str) -> String {
+        format!("pico_capital_{espacio}_{}.definicion", self.sufijo())
+    }
+
+    fn marca(self) -> &'static str {
+        match self {
+            Self::UsdtV4J => MARCA_DEFINICION,
+            Self::CarteraV5 => MARCA_DEFINICION_CARTERA,
+        }
+    }
+}
+
 /// CAPITAL-UNICO V2: marca anterior a V4J (`walletBalance` de USDT). Se distingue
 /// de una corrupcion de disco: un pico previo sin marca vigente o con esta marca
 /// pertenece a un espacio aun no migrado, nunca se adopta por coincidencia
@@ -300,10 +335,12 @@ enum EstadoMarca {
     Corrupta,
 }
 
-fn clasificar_marca(ruta: &std::path::Path) -> EstadoMarca {
+fn clasificar_marca(ruta: &std::path::Path, unidad: UnidadPico) -> EstadoMarca {
     match std::fs::read_to_string(ruta) {
-        Ok(texto) if texto == MARCA_DEFINICION => EstadoMarca::Vigente,
-        Ok(texto) if texto == MARCA_DEFINICION_V2 => EstadoMarca::LegadoV2,
+        Ok(texto) if texto == unidad.marca() => EstadoMarca::Vigente,
+        Ok(texto) if unidad == UnidadPico::UsdtV4J && texto == MARCA_DEFINICION_V2 => {
+            EstadoMarca::LegadoV2
+        }
         Ok(_) => EstadoMarca::Corrupta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => EstadoMarca::Ausente,
         Err(_) => EstadoMarca::Corrupta,
@@ -312,16 +349,29 @@ fn clasificar_marca(ruta: &std::path::Path) -> EstadoMarca {
 
 /// V4J (punto 5): la marca existe y nombra la magnitud vigente.
 pub fn marca_vigente(ruta: &std::path::Path) -> bool {
-    clasificar_marca(ruta) == EstadoMarca::Vigente
+    marca_vigente_con_unidad(ruta, UnidadPico::UsdtV4J)
+}
+
+/// Comprueba la marca de la misma unidad que se usa para medir la equity.
+pub fn marca_vigente_con_unidad(ruta: &std::path::Path, unidad: UnidadPico) -> bool {
+    clasificar_marca(ruta, unidad) == EstadoMarca::Vigente
 }
 
 /// Escribe la marca de la definición (temporal y renombrado, como el pico).
 pub fn guardar_marca_definicion(ruta: &std::path::Path) -> std::io::Result<()> {
+    guardar_marca_definicion_con_unidad(ruta, UnidadPico::UsdtV4J)
+}
+
+/// Persiste la marca de la unidad con la que se guardo el pico.
+pub fn guardar_marca_definicion_con_unidad(
+    ruta: &std::path::Path,
+    unidad: UnidadPico,
+) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = ruta.with_extension("definicion.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(MARCA_DEFINICION.as_bytes())?;
+        f.write_all(unidad.marca().as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, ruta)
@@ -342,6 +392,15 @@ pub struct RutasPico {
 impl RutasPico {
     /// Las rutas del espacio `espacio`; `ruta` pone el directorio de datos.
     pub fn del_espacio(espacio: &str, ruta: impl Fn(&str) -> std::path::PathBuf) -> Self {
+        Self::del_espacio_con_unidad(espacio, UnidadPico::UsdtV4J, ruta)
+    }
+
+    /// Rutas del espacio para la unidad elegida. El pico V4J es ajeno en V5.
+    pub fn del_espacio_con_unidad(
+        espacio: &str,
+        unidad: UnidadPico,
+        ruta: impl Fn(&str) -> std::path::PathBuf,
+    ) -> Self {
         let venue = espacio.split('_').next().unwrap_or("");
         let mut ajenos = vec![
             ruta(&format!("pico_capital_{venue}.txt")),
@@ -349,9 +408,15 @@ impl RutasPico {
             ruta(&format!("pico_capital_{venue}_usdt.txt")),
         ];
         ajenos.dedup();
+        if unidad == UnidadPico::CarteraV5 {
+            let usdt = ruta(&archivo_pico_del_espacio(espacio));
+            if !ajenos.contains(&usdt) {
+                ajenos.push(usdt);
+            }
+        }
         Self {
-            pico: ruta(&archivo_pico_del_espacio(espacio)),
-            marca: ruta(&archivo_marca_del_espacio(espacio)),
+            pico: ruta(&unidad.archivo_pico(espacio)),
+            marca: ruta(&unidad.archivo_marca(espacio)),
             ajenos,
         }
     }
@@ -387,10 +452,23 @@ pub struct ArranquePico {
 /// - Ningún archivo ajeno se adopta, escribe, borra ni renombra; los que
 ///   existan se nombran en una sola línea de aviso.
 pub fn decidir_arranque_pico(rutas: &RutasPico) -> ArranquePico {
+    decidir_arranque_pico_con_unidad(rutas, UnidadPico::UsdtV4J)
+}
+
+/// Decide el arranque con las rutas y la marca de la unidad que va a usar el freno.
+/// En Cartera V5, un pico presente sin marca se trata como ilegible.
+pub fn decidir_arranque_pico_con_unidad(rutas: &RutasPico, unidad: UnidadPico) -> ArranquePico {
     let mut avisos: Vec<String> = aviso_picos_ignorados(&rutas.ajenos).into_iter().collect();
-    let estado_marca = clasificar_marca(&rutas.marca);
+    let estado_marca = clasificar_marca(&rutas.marca, unidad);
     let carga = match (leer_pico(&rutas.pico), estado_marca) {
         (CargaPico::Ilegible(m), _) => CargaPico::Ilegible(m),
+        (CargaPico::Leido(p), EstadoMarca::Ausente) if unidad == UnidadPico::CarteraV5 => {
+            CargaPico::Ilegible(format!(
+                "{}: pico {p} de procedencia incierta (sin la marca de la magnitud vigente en {}); migrarlo o retirarlo",
+                rutas.pico.display(),
+                rutas.marca.display()
+            ))
+        }
         (_, EstadoMarca::Corrupta) => CargaPico::Ilegible(format!(
             "{}: marca de definicion corrupta o irreconocible",
             rutas.marca.display()
@@ -719,21 +797,26 @@ pub const PASO_CACHE_FRENO_DURO: f64 = 0.02;
 /// respaldo conservador mientras llega el exacto (0,10 stops: el umbral de
 /// los vecinos difiere del exacto en pocos puntos porcentuales).
 pub const RADIO_VECINO_FRENO_DURO: i64 = 5;
-/// Capacidad máxima de `exactos` en la caché estática para acotar memoria en daemons largos.
+/// Capacidad máxima de `exactos` por caché para acotar memoria en daemons largos.
 pub const MAX_ENTRADAS_CACHE_FRENO_DURO: usize = 4096;
 
-struct CacheFrenoDuro {
+#[derive(Default)]
+struct UmbralesFrenoDuro {
     exactos: std::collections::HashMap<(i64, i64), Option<f64>>,
     pendientes: std::collections::HashSet<(i64, i64)>,
 }
 
-fn cache_freno_duro() -> &'static std::sync::Mutex<CacheFrenoDuro> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheFrenoDuro>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        std::sync::Mutex::new(CacheFrenoDuro {
-            exactos: std::collections::HashMap::new(),
-            pendientes: std::collections::HashSet::new(),
-        })
+#[derive(Clone, Default)]
+pub(crate) struct CacheFrenoDuro {
+    umbrales: std::sync::Arc<std::sync::Mutex<UmbralesFrenoDuro>>,
+    calculo_en_fondo: bool,
+}
+
+pub(crate) fn cache_freno_duro_host() -> &'static CacheFrenoDuro {
+    static CACHE: std::sync::OnceLock<CacheFrenoDuro> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| CacheFrenoDuro {
+        calculo_en_fondo: true,
+        ..CacheFrenoDuro::default()
     })
 }
 
@@ -756,16 +839,18 @@ fn k_exacto_de_clave(clave: (i64, i64)) -> Option<f64> {
     )
 }
 
-fn insertar_k_exacto(clave: (i64, i64), k: Option<f64>) {
-    let mut c = cache_freno_duro()
+fn insertar_k_exacto(cache: &CacheFrenoDuro, clave: (i64, i64), k: Option<f64>) {
+    let mut c = cache
+        .umbrales
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.exactos.len() >= MAX_ENTRADAS_CACHE_FRENO_DURO && !c.exactos.contains_key(&clave) {
-        if let Some(&lejana) = c
-            .exactos
-            .keys()
-            .max_by_key(|&&(kw, kl)| (kw - clave.0).saturating_abs().saturating_add((kl - clave.1).saturating_abs()))
-        {
+        let lejana = c.exactos.keys().copied().max_by_key(|&vecino| {
+            let distancia = distancia_claves(vecino, clave).min(i64::MAX as u64);
+            // En replay, desempatar igual en todos los procesos.
+            (distancia, (!cache.calculo_en_fondo).then_some(vecino))
+        });
+        if let Some(lejana) = lejana {
             c.exactos.remove(&lejana);
         }
     }
@@ -773,14 +858,19 @@ fn insertar_k_exacto(clave: (i64, i64), k: Option<f64>) {
     c.pendientes.remove(&clave);
 }
 
+fn distancia_claves(a: (i64, i64), b: (i64, i64)) -> u64 {
+    a.0.abs_diff(b.0).saturating_add(a.1.abs_diff(b.1))
+}
+
 /// Lanza el Monte Carlo exacto de `clave` en un hilo de fondo. Si el sistema
 /// no concede el hilo, lo calcula aquí mismo (una vez; nunca queda pendiente).
-fn lanzar_calculo_fondo(clave: (i64, i64)) {
+fn lanzar_calculo_fondo(cache: &CacheFrenoDuro, clave: (i64, i64)) {
+    let destino = cache.clone();
     let lanzado = std::thread::Builder::new()
         .name("freno-duro-mc".into())
-        .spawn(move || insertar_k_exacto(clave, k_exacto_de_clave(clave)));
+        .spawn(move || insertar_k_exacto(&destino, clave, k_exacto_de_clave(clave)));
     if lanzado.is_err() {
-        insertar_k_exacto(clave, k_exacto_de_clave(clave));
+        insertar_k_exacto(cache, clave, k_exacto_de_clave(clave));
     }
 }
 
@@ -802,9 +892,14 @@ fn lanzar_calculo_fondo(clave: (i64, i64)) {
 /// cuándo se calcula. La asignación del hilo ocurre sólo en el caso 2, que es
 /// raro (una vez por cada 0,02 stops de deriva de la geometría).
 pub fn caida_alfa_freno_duro(w: f64, l: f64) -> Option<f64> {
+    caida_alfa_freno_duro_con_cache(cache_freno_duro_host(), w, l)
+}
+
+fn caida_alfa_freno_duro_con_cache(cache: &CacheFrenoDuro, w: f64, l: f64) -> Option<f64> {
     let clave = clave_freno_duro(w, l)?;
     let (respaldo, lanzar) = {
-        let mut c = cache_freno_duro()
+        let mut c = cache
+            .umbrales
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(k) = c.exactos.get(&clave) {
@@ -816,7 +911,7 @@ pub fn caida_alfa_freno_duro(w: f64, l: f64) -> Option<f64> {
         let max_vecinos = (2 * radio * (radio + 1) + 1) as usize;
         if c.exactos.len() <= max_vecinos {
             for (ck, kv) in c.exactos.iter() {
-                if (ck.0 - clave.0).abs() + (ck.1 - clave.1).abs() <= radio {
+                if distancia_claves(*ck, clave) <= radio as u64 {
                     hay_vecino = true;
                     if let Some(k) = kv {
                         minimo = Some(minimo.map_or(*k, |m: f64| m.min(*k)));
@@ -827,7 +922,8 @@ pub fn caida_alfa_freno_duro(w: f64, l: f64) -> Option<f64> {
             for dw in -radio..=radio {
                 let rem = radio - dw.abs();
                 for dl in -rem..=rem {
-                    if let Some(kv) = c.exactos.get(&(clave.0 + dw, clave.1 + dl)) {
+                    let vecino = clave.0.checked_add(dw).zip(clave.1.checked_add(dl));
+                    if let Some(kv) = vecino.and_then(|v| c.exactos.get(&v)) {
                         hay_vecino = true;
                         if let Some(k) = kv {
                             minimo = Some(minimo.map_or(*k, |m: f64| m.min(*k)));
@@ -843,15 +939,21 @@ pub fn caida_alfa_freno_duro(w: f64, l: f64) -> Option<f64> {
         }
     };
     match respaldo {
-        Some(k_vecino) => {
+        Some(k_vecino) if cache.calculo_en_fondo => {
             if lanzar {
-                lanzar_calculo_fondo(clave);
+                lanzar_calculo_fondo(cache, clave);
             }
+            k_vecino
+        }
+        Some(k_vecino) => {
+            // El replay devuelve el respaldo en la primera consulta y el
+            // exacto desde la siguiente, independientemente del planificador.
+            insertar_k_exacto(cache, clave, k_exacto_de_clave(clave));
             k_vecino
         }
         None => {
             let k = k_exacto_de_clave(clave);
-            insertar_k_exacto(clave, k);
+            insertar_k_exacto(cache, clave, k);
             k
         }
     }
@@ -859,7 +961,12 @@ pub fn caida_alfa_freno_duro(w: f64, l: f64) -> Option<f64> {
 
 /// Número de geometrías cuyo K exacto se está calculando en segundo plano.
 pub fn freno_duro_calculos_pendientes() -> usize {
-    cache_freno_duro()
+    calculos_pendientes(cache_freno_duro_host())
+}
+
+fn calculos_pendientes(cache: &CacheFrenoDuro) -> usize {
+    cache
+        .umbrales
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .pendientes
@@ -870,14 +977,80 @@ pub fn freno_duro_calculos_pendientes() -> usize {
 /// Devuelve `true` si la caché quedó al día. Para diagnósticos y pruebas; el
 /// camino caliente nunca espera.
 pub fn freno_duro_esperar_pendientes(limite: std::time::Duration) -> bool {
+    esperar_pendientes(cache_freno_duro_host(), limite)
+}
+
+fn esperar_pendientes(cache: &CacheFrenoDuro, limite: std::time::Duration) -> bool {
     let inicio = std::time::Instant::now();
-    while freno_duro_calculos_pendientes() > 0 {
+    while calculos_pendientes(cache) > 0 {
         if inicio.elapsed() >= limite {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     true
+}
+
+#[cfg(test)]
+mod pruebas_cache_freno_duro {
+    use super::*;
+    use crate::{RiesgoForense, RiskEngine};
+
+    #[test]
+    fn una_geometria_vecina_no_contamina_otro_motor() {
+        let condiciones = RiesgoForense::cargar();
+        let a = condiciones.construir(|| RiskEngine::new(1.0));
+        let b = condiciones.construir(|| RiskEngine::new(1.0));
+        let b_fria = condiciones.construir(|| RiskEngine::new(1.0));
+        // Escalar ambos stops conserva p y cambia la escala del K exacto.
+        let base = 1.0;
+        let vecina = base + PASO_CACHE_FRENO_DURO;
+        let k_a = caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, base, base);
+        let k_b = caida_alfa_freno_duro_con_cache(&b.cache_freno_duro, vecina, vecina);
+        let k_frio = caida_alfa_freno_duro_con_cache(&b_fria.cache_freno_duro, vecina, vecina);
+        assert!(k_a.is_some() && k_b.is_some());
+        assert_ne!(k_a, k_b);
+        assert_eq!(k_b, k_frio);
+        assert_eq!(calculos_pendientes(&b.cache_freno_duro), 0);
+        assert_eq!(
+            caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, vecina, vecina),
+            k_a
+        );
+        assert_eq!(
+            caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, vecina, vecina),
+            k_b
+        );
+    }
+
+    #[test]
+    fn el_calculo_de_fondo_publica_en_su_motor() {
+        let condiciones = RiesgoForense::cargar();
+        let mut a = condiciones.construir(|| RiskEngine::new(1.0));
+        a.cache_freno_duro.calculo_en_fondo = true;
+        let b = condiciones.construir(|| RiskEngine::new(1.0));
+        let base = 1.0;
+        let vecina = base + PASO_CACHE_FRENO_DURO;
+        let k_a = caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, base, base);
+        assert_eq!(
+            caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, vecina, vecina),
+            k_a,
+        );
+        assert!(esperar_pendientes(
+            &a.cache_freno_duro,
+            std::time::Duration::from_secs(10),
+        ));
+        let k_exacto = caida_alfa_en_stops(vecina, vecina, VENTAJA_H0_FRENO_DURO_R, ALFA_FALSACION);
+        assert_eq!(
+            caida_alfa_freno_duro_con_cache(&a.cache_freno_duro, vecina, vecina),
+            k_exacto,
+        );
+        let c = b
+            .cache_freno_duro
+            .umbrales
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(c.exactos.is_empty() && c.pendientes.is_empty());
+    }
 }
 
 /// CL-130 (R1 de la revisión del PR #62) — un cierre suma su resultado en
@@ -1000,11 +1173,20 @@ impl std::fmt::Display for FrenoDuro {
 /// cerrado: las pérdidas abiertas las acotan los stops de las posiciones y
 /// d* sobre el capital, que incluye lo que el host mide del exchange.
 pub fn freno_duro(arena: &quantum_arena::GlobalArena, pico: f64, capital: f64) -> FrenoDuro {
+    freno_duro_con_cache(cache_freno_duro_host(), arena, pico, capital)
+}
+
+pub(crate) fn freno_duro_con_cache(
+    cache: &CacheFrenoDuro,
+    arena: &quantum_arena::GlobalArena,
+    pico: f64,
+    capital: f64,
+) -> FrenoDuro {
     use std::sync::atomic::Ordering::Relaxed;
     let w = arena.ganancia_en_stops.load(Relaxed);
     let l = arena.perdida_en_stops.load(Relaxed);
     let umbral_en_stops = if w > 0.0 && l > 0.0 {
-        caida_alfa_freno_duro(w, l).filter(|k| k.is_finite() && *k > 0.0)
+        caida_alfa_freno_duro_con_cache(cache, w, l).filter(|k| k.is_finite() && *k > 0.0)
     } else {
         None
     };
@@ -1046,7 +1228,7 @@ pub struct FlujosExternos {
     ambito: Option<u64>,
     vistos: std::collections::HashMap<u64, (f64, u64)>,
     neto_incierto: f64,
-    /// Flujos en otro activo: inciertos para el USDT, sin cifra en USDT.
+    /// Flujos en otro activo sin valoracion acreditada.
     otros_activos: usize,
     /// V4L (L-F8): flujos sin identidad nativa (sin `tranId`): la atribucion queda incierta, sin
     /// cifra ni deduplicacion inferidas por coincidencia de tipo y hora.
@@ -1063,7 +1245,7 @@ pub enum RegistroDeFlujo {
     Invalido,
     /// De otra cuenta (una respuesta retenida de la sesión anterior): no se mezcla.
     OtroAmbito,
-    /// En otro activo: queda como incierto, sin sumarse como USDT.
+    /// En otro activo sin FX utilizable: queda como incierto, sin sumarse.
     OtroActivo,
     /// V4L (L-F8): sin identidad nativa: atribucion incierta retenida, sin sumar ni deduplicar.
     SinIdentidad,
@@ -1079,9 +1261,75 @@ pub enum OrigenDeLaCaida {
     FlujoIncierto,
 }
 
+/// Importe nativo de un flujo externo con identidad del venue.
+#[derive(Debug, Clone, Copy)]
+pub struct FlujoExterno<'a> {
+    pub id: u64,
+    pub activo: &'a str,
+    pub importe: f64,
+}
+
+/// Cotizaciones por simbolo ASCII en mayusculas, en USDT por unidad de activo.
+/// El llamador entrega el FX aplicable al flujo en su instante.
+pub type FxPorActivo = std::collections::HashMap<String, f64>;
+
+pub(crate) fn fx_del_activo(activo: &str, fx: &FxPorActivo) -> Option<f64> {
+    let tasa = if activo.bytes().any(|b| b.is_ascii_lowercase()) {
+        fx.get(&activo.to_ascii_uppercase())
+    } else {
+        fx.get(activo)
+    };
+    tasa.copied().filter(|t| t.is_finite() && *t > 0.0)
+}
+
 impl FlujosExternos {
     /// `ambito`: la cuenta vigente del libro; `revision`: la era del puente en que se vio.
-    pub fn registrar(&mut self, ambito: u64, id: u64, activo: &str, importe: f64, revision: u64) -> RegistroDeFlujo {
+    pub fn registrar(
+        &mut self,
+        ambito: u64,
+        id: u64,
+        activo: &str,
+        importe: f64,
+        revision: u64,
+    ) -> RegistroDeFlujo {
+        self.registrar_valorado(
+            ambito,
+            FlujoExterno {
+                id,
+                activo,
+                importe,
+            },
+            revision,
+            None,
+        )
+    }
+
+    /// Registra un flujo con el FX del llamador para cartera. La atribucion no ajusta el pico.
+    pub fn registrar_con_fx(
+        &mut self,
+        ambito: u64,
+        flujo: FlujoExterno<'_>,
+        revision: u64,
+        fx: &FxPorActivo,
+    ) -> RegistroDeFlujo {
+        if flujo.id == 0 {
+            return self.registrar_sin_identidad(ambito, flujo.importe);
+        }
+        self.registrar_valorado(ambito, flujo, revision, Some(fx))
+    }
+
+    fn registrar_valorado(
+        &mut self,
+        ambito: u64,
+        flujo: FlujoExterno<'_>,
+        revision: u64,
+        fx: Option<&FxPorActivo>,
+    ) -> RegistroDeFlujo {
+        let FlujoExterno {
+            id,
+            activo,
+            importe,
+        } = flujo;
         if self.ambito.is_some_and(|a| a != ambito) {
             return RegistroDeFlujo::OtroAmbito;
         }
@@ -1093,8 +1341,15 @@ impl FlujosExternos {
         }
         self.ambito = Some(ambito);
         self.vistos.insert(id, (importe, revision));
-        if activo.eq_ignore_ascii_case("USDT") {
-            self.neto_incierto += importe;
+        let valor = if activo.eq_ignore_ascii_case("USDT") {
+            Some(importe)
+        } else {
+            fx.and_then(|fx| fx_del_activo(activo, fx))
+                .map(|tasa| importe * tasa)
+                .filter(|v| v.is_finite() && *v != 0.0)
+        };
+        if let Some(valor) = valor {
+            self.neto_incierto += valor;
             RegistroDeFlujo::Nuevo
         } else {
             self.otros_activos += 1;

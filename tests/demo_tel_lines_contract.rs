@@ -468,15 +468,19 @@ fn demo_tel_trade_close() {
 
 #[test]
 fn demo_tel_audit_summary() {
-    orden(HOST, &[
-        "Ok((cancelaciones, cerradas)) => {",
-        "🛑 [SHUTDOWN] Flatten-all completado",
-        "DEMO_TEL event=AUDIT_SUMMARY",
-        "🛑 [SHUTDOWN] Flatten-all con error",
-    ]);
+    orden(
+        HOST,
+        &[
+            "recibo.finalizar_parte_local(",
+            "linea_recibo_apagado(&recibo, conteos, epoch_ms_host())",
+            "[SHUTDOWN] Estado persistido. Cierre limpio completo.",
+            "[SHUTDOWN] Cierre sin confirmar:",
+            "std::process::exit(recibo.codigo())",
+        ],
+    );
     let linea = demo_tel!(
         HOST,
-        "ts, cerradas, cancelaciones",
+        "ts, cerradas, canceladas",
         "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
         1_763_000_000_000u64, 2usize, 5usize
     );
@@ -530,14 +534,14 @@ fn demo_tel_immune_trigger() {
     // Antes (T3): `cap_exchange = puente_imm.equity_del_freno()`, `cap = capital_del_freno`,
     // `registrar_pico`, ACTIVADO, emisor, `arena_imm.kill_switch_active.store`, `trigger_kill_switch`.
     orden(HOST, &[
-        "let operator_lock = operator_lock_exists();",
+        "let mut latched = false;",
         "let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(",
         "(paso_del_freno.cap, paso_del_freno.pico, paso_del_freno.revision, paso_del_freno.ambito);",
         "let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);",
         "let insolvent = cap <= 0.0;",
         "let dd_breach = freno.echado();",
         "let lat_breach = latency_strikes >= 3;",
-        "if operator_lock || insolvent || dd_breach || lat_breach {",
+        "if insolvent || dd_breach || lat_breach {",
         "let Some((executor, autoria)) = puente_imm.con_equity_del_freno(|_| {",
         "execution_engine::aplanado_inmune::comprometer_disparo(",
         "continue;",
@@ -549,7 +553,11 @@ fn demo_tel_immune_trigger() {
     ]);
     // C3 (D1): el host ya no arma el kill-switch ni toma el ejecutor fuera de `comprometer_disparo`.
     assert!(!texto(HOST).contains("arena_imm.kill_switch_active.store"), "el host vuelve a armar la arena del inmune");
-    let rama = tramo(HOST, "if operator_lock || insolvent || dd_breach || lat_breach {", "latched = true;");
+    let rama = tramo(
+        HOST,
+        "if insolvent || dd_breach || lat_breach {",
+        "latched = true;",
+    );
     assert!(!rama.contains("trigger_kill_switch"), "el host vuelve a armar el ejecutor del inmune");
     assert!(!rama.contains("kill_switch_active"), "el host vuelve a tocar el kill-switch de la arena");
     assert_eq!(rama.matches("exec_imm.load_full()").count(), 1, "el ejecutor solo se toma dentro de comprometer_disparo");
@@ -561,21 +569,21 @@ fn demo_tel_immune_trigger() {
     assert!(!descarte.contains("emitir_immune_trigger"), "IMMUNE_TRIGGER antes de comprometer el disparo");
     assert_eq!(texto(HOST).matches("emitir_immune_trigger(").count(), 1, "un solo IMMUNE_TRIGGER en el host");
     // C3 (D3): sin `cap_exchange` en el host del inmune; la equity del freno es el `cap` del paso.
-    let inmune = tramo(HOST, "let operator_lock = operator_lock_exists();", "latched = true;");
+    let inmune = tramo(HOST, "let mut latched = false;", "latched = true;");
     assert!(!inmune.contains("cap_exchange"), "el host inventa una equity del freno distinta del paso");
     // T2 (desviacion 5): el motivo sigue la MISMA precedencia que el texto `reason` del disparo.
-    orden(HOST, &[
-        "let reason = if operator_lock {",
-        "} else if insolvent {",
-        "} else if dd_breach {",
-        "let motivo_imm = if operator_lock {",
-        "\"OPERATOR_LOCK\"",
-        "} else if insolvent {",
-        "\"INSOLVENTE\"",
-        "} else if dd_breach {",
-        "\"DRAWDOWN\"",
-        "\"LATENCIA\"",
-    ]);
+    orden(
+        HOST,
+        &[
+            "let reason = if insolvent {",
+            "} else if dd_breach {",
+            "let motivo_imm = if insolvent {",
+            "\"INSOLVENTE\"",
+            "} else if dd_breach {",
+            "\"DRAWDOWN\"",
+            "\"LATENCIA\"",
+        ],
+    );
     // Sin relecturas del arena ni del puente, sin busqueda de simbolo y sin E/S entre la linea
     // ACTIVADO (efecto ya comprometido) y el registro del latch, con el emisor en medio.
     // C3: el tramo termina en `autoria_del_latch = Some(autoria);` (antes, en el store del host).
@@ -596,7 +604,7 @@ fn demo_tel_immune_trigger() {
         "quantum_engine::demo_tel::emitir_immune_trigger(&quantum_engine::demo_tel::DisparoInmune {",
         "ts_ms: ts_imm,", "motivo: motivo_imm,", "freno_capital: cap,", "peak_capital,",
         "equity_del_freno: equity_del_freno_imm,", "caida_capital_pct: freno.caida_capital * 100.0,",
-        "tope_capital_pct: freno.tope_capital * 100.0,", "operator_lock,", "insolvent,", "dd_breach,", "lat_breach,",
+        "tope_capital_pct: freno.tope_capital * 100.0,", "operator_lock: false,", "insolvent,", "dd_breach,", "lat_breach,",
         "latency_strikes,", "autoria_del_latch = Some(autoria);",
     ]);
     assert!(!texto(HOST).contains("\"DEMO_TEL event=IMMUNE_TRIGGER"), "un solo texto de la línea, en el emisor compartido");
@@ -644,15 +652,34 @@ fn demo_tel_immune_trigger() {
     ]);
 }
 
-/// Las once lineas mas el testigo ORDER_RESULT (T2), y ninguna otra.
+/// Las once lineas mas el testigo ORDER_RESULT (T2) y CARTERA_UPDATE (CARTERA-3b, F1 sombra), y ninguna otra.
 #[test]
 fn demo_tel_son_once_lineas() {
-    let n: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD].iter().map(|s| texto(s).matches("\"DEMO_TEL event=").count()).sum();
-    assert_eq!(n, 12);
-    let eventos = ["ORDER_SEND", "FILL", "TRADE_FEE", "FUNDING", "UNREALIZED_PNL", "CAPITAL_UPDATE", "DECISION_MID",
-        "TRADE_CLOSE", "AUDIT_SUMMARY", "SYMBOL_SPEC", "IMMUNE_TRIGGER", "ORDER_RESULT"];
+    let n: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD]
+        .iter()
+        .map(|s| texto(s).matches("\"DEMO_TEL event=").count())
+        .sum();
+    assert_eq!(n, 13);
+    let eventos = [
+        "ORDER_SEND",
+        "FILL",
+        "TRADE_FEE",
+        "FUNDING",
+        "UNREALIZED_PNL",
+        "CAPITAL_UPDATE",
+        "DECISION_MID",
+        "TRADE_CLOSE",
+        "AUDIT_SUMMARY",
+        "SYMBOL_SPEC",
+        "IMMUNE_TRIGGER",
+        "ORDER_RESULT",
+        "CARTERA_UPDATE",
+    ];
     for ev in eventos {
-        let k: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD].iter().map(|s| texto(s).matches(&format!("\"DEMO_TEL event={ev} ")).count()).sum();
+        let k: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD]
+            .iter()
+            .map(|s| texto(s).matches(&format!("\"DEMO_TEL event={ev} ")).count())
+            .sum();
         assert_eq!(k, 1, "{ev}");
     }
 }
