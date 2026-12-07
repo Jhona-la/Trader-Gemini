@@ -3515,6 +3515,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             data_pipeline::omni_multiplexer::run_sentiment_onchain_poller_en(st, venue_omni).await;
         });
+        let st = Arc::clone(&omni_state_live);
+        tokio::spawn(async move {
+            let mut backoff = 30u64;
+            loop {
+                data_pipeline::omni_multiplexer::run_world_bank_poller(Arc::clone(&st)).await;
+                telemetry_server::telemetry_log!(
+                    "⚠️ [OMNI] World Bank Poller reiniciando en {}s...",
+                    backoff
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(300);
+            }
+        });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
         );
