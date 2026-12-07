@@ -50,7 +50,7 @@ use std::thread;
 // ---------- Constantes con nombre y motivo ----------
 
 /// Magic de cabecera: la version del formato va en el propio magic.
-const MAGIC: &[u8; 8] = b"TGLL0002";
+pub(super) const MAGIC: &[u8; 8] = b"TGLL0002";
 /// Version del modelo: 3 (mezcla de contextos del laboratorio r3). decode
 /// rechaza cualquier otra despues del magic.
 const VERSION_MODELO: u8 = 3;
@@ -3286,8 +3286,12 @@ fn decodificar_un_bloque(
 /// Verifica version, numero de bloques, tabla de bloques (offset, utc y
 /// SHA256 por bloque, con el numero del bloque que falle), lineas, bytes y
 /// SHA256 contra la cola: cualquier diferencia es error.
-pub fn decode(input: impl Read, mut output: impl Write) -> io::Result<Report> {
-    let mut rd = io::BufReader::new(input);
+pub fn decode(input: impl Read, output: impl Write) -> io::Result<Report> {
+    decode_buffered(io::BufReader::new(input), output)
+}
+
+// The caller can lend its buffer and inspect any unread bytes afterwards.
+pub(super) fn decode_buffered(mut rd: impl BufRead, mut output: impl Write) -> io::Result<Report> {
     let mut sal = BufWriter::new(&mut output);
     let mut pos = 0u64;
     let mut magic = [0u8; 8];

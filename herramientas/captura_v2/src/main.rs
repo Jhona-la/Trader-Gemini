@@ -12,6 +12,9 @@ mod l2;
 mod public_l2;
 mod salidafallo;
 mod store;
+// The standalone CLI uses the sequential decoder only.
+#[allow(dead_code)]
+mod tgll2;
 
 use salidafallo::{Admision, Clase, Control};
 
@@ -2711,6 +2714,37 @@ fn finish_capture<D: Disk>(p: FinishParts, disk: &D) {
     ctl.fin_listo(code, incomplete_close);
 }
 
+fn decode_cli_input(mut input: impl Read, output: impl Write) -> io::Result<(u64, u64, String)> {
+    let mut magic = [0; tgll2::MAGIC.len()];
+    input.read_exact(&mut magic)?;
+    // Replay the header so each decoder validates the complete stream.
+    let input = magic.as_slice().chain(input);
+    if &magic == tgll2::MAGIC {
+        // Keep the decoder's read-ahead available for the EOF check.
+        let mut input = BufReader::new(input);
+        let r = tgll2::decode_buffered(&mut input, output)?;
+        let mut extra = [0; 1];
+        loop {
+            match input.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TGLL0002: datos despues de la cola",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((r.lines, r.raw_bytes, r.raw_sha256))
+    } else {
+        // Keep the legacy decoder's diagnostic for an unknown header.
+        let r = codec::decode(input, output)?;
+        Ok((r.lines, r.raw_bytes, r.raw_sha256))
+    }
+}
+
 fn cli_codec(cmd: &str, args: &[String]) -> CaptureResult<()> {
     match (cmd, args) {
         ("encode", [input, output, rest @ ..]) => {
@@ -2741,13 +2775,14 @@ fn cli_codec(cmd: &str, args: &[String]) -> CaptureResult<()> {
         }
         ("decode", [input, output]) => {
             let w = BufWriter::new(new_file(Path::new(output))?);
-            let r = codec::decode(BufReader::new(File::open(input)?), w)?;
-            println!("{}", json!({"rows":r.lines,"raw_bytes":r.raw_bytes,"raw_sha256":r.raw_sha256}));
+            let (lines, raw_bytes, raw_sha256) = decode_cli_input(BufReader::new(File::open(input)?), w)?;
+            println!("{}", json!({"rows":lines,"raw_bytes":raw_bytes,"raw_sha256":raw_sha256}));
             Ok(())
         }
         ("verify", [input]) => {
-            let r = codec::decode(BufReader::new(File::open(input)?), io::sink())?;
-            println!("{}", json!({"rows":r.lines,"raw_bytes":r.raw_bytes,"raw_sha256":r.raw_sha256,"ok":true}));
+            let (lines, raw_bytes, raw_sha256) =
+                decode_cli_input(BufReader::new(File::open(input)?), io::sink())?;
+            println!("{}", json!({"rows":lines,"raw_bytes":raw_bytes,"raw_sha256":raw_sha256,"ok":true}));
             Ok(())
         }
         _ => Err(io::Error::other("usage: captura_v2 encode <in.jsonl[.gz]> <out.tgll> [zstd_level=N] | decode <in.tgll> <out.jsonl> | verify <in.tgll>").into()),
