@@ -875,6 +875,162 @@ use signal_engine::{MakerEngine, MakerQuote, SignalIntent, SignalType};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+const CHROMODYNAMIC_GAUGE_SU3_OPERABLE: bool = false;
+const DONALDSON_THOMAS_QUANTUM_OPERABLE: bool = false;
+const KITAEV_QUANTUM_DOUBLE_OPERABLE: bool = false;
+
+fn c3_reader_value(
+    registry: &Option<Arc<omniscient_registry::OmniscientRegistry>>,
+    coin_id: usize,
+    symbol: &str,
+    key: &str,
+) -> Option<f64> {
+    let sym = if symbol.is_empty() { None } else { Some(symbol) };
+    registry.as_ref().and_then(|r| {
+        r.get_scoped_parameter_value(sym, Some(coin_id), key, false)
+            .filter(|value| value.is_finite())
+    })
+}
+
+#[derive(Default)]
+pub struct ChromodynamicGaugeSu3Reader {
+    registry: Option<Arc<omniscient_registry::OmniscientRegistry>>,
+}
+
+impl strategy_core::QuantumStrategy for ChromodynamicGaugeSu3Reader {
+    fn name(&self) -> &str { "ChromodynamicGaugeSu3Engine" }
+    fn init(&mut self, registry: Arc<omniscient_registry::OmniscientRegistry>) -> Result<(), String> {
+        self.registry = Some(registry);
+        Ok(())
+    }
+    fn evaluate(&self) -> f64 { 0.0 }
+    fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        if !CHROMODYNAMIC_GAUGE_SU3_OPERABLE {
+            return 0.0;
+        }
+        c3_reader_value(&self.registry, coin_id, symbol, "chromodynamic_gauge_su3_alpha")
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0)
+    }
+    fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
+        CHROMODYNAMIC_GAUGE_SU3_OPERABLE
+            && c3_reader_value(&self.registry, coin_id, symbol, "chromodynamic_gauge_su3_alpha")
+                .is_some()
+    }
+}
+
+#[derive(Default)]
+pub struct DonaldsonThomasQuantumReader {
+    registry: Option<Arc<omniscient_registry::OmniscientRegistry>>,
+}
+
+impl strategy_core::QuantumStrategy for DonaldsonThomasQuantumReader {
+    fn name(&self) -> &str { "DonaldsonThomasQuantumEngine" }
+    fn init(&mut self, registry: Arc<omniscient_registry::OmniscientRegistry>) -> Result<(), String> {
+        self.registry = Some(registry);
+        Ok(())
+    }
+    fn evaluate(&self) -> f64 { 0.0 }
+    fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        if !DONALDSON_THOMAS_QUANTUM_OPERABLE {
+            return 0.0;
+        }
+        let veto = c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "donaldson_thomas_wall_crossing_veto",
+        )
+        .unwrap_or(1.0);
+        if veto > 0.5 {
+            return 0.0;
+        }
+        c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "donaldson_thomas_directional_conviction",
+        )
+        .unwrap_or(0.0)
+        .clamp(-1.0, 1.0)
+    }
+    fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
+        if !DONALDSON_THOMAS_QUANTUM_OPERABLE {
+            return false;
+        }
+        c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "donaldson_thomas_directional_conviction",
+        )
+        .is_some()
+            && c3_reader_value(
+                &self.registry,
+                coin_id,
+                symbol,
+                "donaldson_thomas_wall_crossing_veto",
+            )
+            .unwrap_or(1.0) <= 0.5
+    }
+}
+
+#[derive(Default)]
+pub struct KitaevQuantumDoubleReader {
+    registry: Option<Arc<omniscient_registry::OmniscientRegistry>>,
+}
+
+impl strategy_core::QuantumStrategy for KitaevQuantumDoubleReader {
+    fn name(&self) -> &str { "KitaevQuantumDoubleEngine" }
+    fn init(&mut self, registry: Arc<omniscient_registry::OmniscientRegistry>) -> Result<(), String> {
+        self.registry = Some(registry);
+        Ok(())
+    }
+    fn evaluate(&self) -> f64 { 0.0 }
+    fn evaluate_for_coin(&self, coin_id: usize, symbol: &str) -> f64 {
+        if !KITAEV_QUANTUM_DOUBLE_OPERABLE {
+            return 0.0;
+        }
+        let veto = c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "kitaev_quantum_double_deconfinement_veto",
+        )
+        .unwrap_or(1.0);
+        if veto > 0.5 {
+            return 0.0;
+        }
+        c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "kitaev_quantum_double_directional_signal",
+        )
+        .unwrap_or(0.0)
+        .clamp(-1.0, 1.0)
+    }
+    fn is_operable_for_coin(&self, coin_id: usize, symbol: &str) -> bool {
+        if !KITAEV_QUANTUM_DOUBLE_OPERABLE {
+            return false;
+        }
+        c3_reader_value(
+            &self.registry,
+            coin_id,
+            symbol,
+            "kitaev_quantum_double_directional_signal",
+        )
+        .is_some()
+            && c3_reader_value(
+                &self.registry,
+                coin_id,
+                symbol,
+                "kitaev_quantum_double_deconfinement_veto",
+            )
+            .unwrap_or(1.0) <= 0.5
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReservedEntryOrder {
     pub order: (bool, f64, f64, f64, f64),
@@ -2387,6 +2543,15 @@ impl GodEngineCore {
         ));
         tensor_orchestrator.add_strategy(Box::new(
             signal_engine::feynman_propagator::FeynmanPropagatorEngine::new(),
+        ));
+        tensor_orchestrator.add_strategy(Box::new(
+            crate::ChromodynamicGaugeSu3Reader::default(),
+        ));
+        tensor_orchestrator.add_strategy(Box::new(
+            crate::DonaldsonThomasQuantumReader::default(),
+        ));
+        tensor_orchestrator.add_strategy(Box::new(
+            crate::KitaevQuantumDoubleReader::default(),
         ));
 
         // F1-106 (Ola Ω164): El constructor del núcleo NO carga modelos de disco (doctrina LG-23).
