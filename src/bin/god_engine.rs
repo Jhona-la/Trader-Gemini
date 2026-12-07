@@ -2124,6 +2124,13 @@ fn fill_venue_de_ws(
     })
 }
 
+fn registrar_muestra_latencia(histograma: &flight_recorder::LzcntLogHistogram, latencia_ns: u128) {
+    flight_recorder::LzcntLogHistogram::record(
+        histograma,
+        u64::try_from(latencia_ns).unwrap_or(u64::MAX),
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ENTORNO v2 (D128): el `.env` YA NO se exporta entero al proceso. `--verificar-entorno
@@ -6024,6 +6031,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // LG-2: precio del último tick descartado por el filtro de salto, por moneda.
         let mut salto_pendiente: Vec<f64> = vec![0.0; quantum_arena::state::MAX_COINS];
         let mut msg_count: u64 = 0;
+        let histograma_latencia = flight_recorder::LzcntLogHistogram::new();
         // D-610: guardia de secuencia del libro, un estado por símbolo del
         // universo (misma indexación que `symbol_to_id`).
         let mut book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
@@ -8470,7 +8478,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // FASE 8: Legacy process respawn removed in favor of in-memory Hot-Swap via PhaseOrchestrator.
             }
             if msg_count.is_multiple_of(5000) {
-                telemetry_server::telemetry_log!("⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns", total_fees, start.elapsed().as_nanos());
+                let latencia_ns = start.elapsed().as_nanos();
+                registrar_muestra_latencia(&histograma_latencia, latencia_ns);
+                telemetry_server::telemetry_log!(
+                    "⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns. Flight recorder: samples={} p99_est_ns={}",
+                    total_fees,
+                    latencia_ns,
+                    histograma_latencia.sample_count(),
+                    histograma_latencia.percentile(0.99),
+                );
 
                 // I-7: primero CONSUMIR las respuestas del borde anterior
                 // (aplicación diferida, sin bloquear: try_recv y nada más).
@@ -9138,6 +9154,23 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn flight_recorder_cuenta_muestras_de_telemetria() {
+        let histograma = flight_recorder::LzcntLogHistogram::new();
+        assert_eq!(histograma.sample_count(), 0);
+
+        registrar_muestra_latencia(&histograma, 0);
+        registrar_muestra_latencia(&histograma, 128);
+
+        assert_eq!(histograma.sample_count(), 2);
+        assert_eq!(histograma.max_latency_ns(), 128);
+
+        registrar_muestra_latencia(&histograma, u128::from(u64::MAX) + 1);
+
+        assert_eq!(histograma.sample_count(), 3);
+        assert_eq!(histograma.max_latency_ns(), u64::MAX);
+    }
 
     #[test]
     fn publico_sin_sello_tras_snapshot_consumido_veta_y_conserva_strikes() {
