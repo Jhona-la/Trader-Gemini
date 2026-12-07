@@ -1,5 +1,7 @@
 use futures_util::StreamExt;
 use serde_json::Value;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
@@ -876,6 +878,190 @@ pub async fn run_world_bank_poller(state: Arc<OmniState>) {
     }
 }
 
+/// Carpeta de la cinta externa donde los guiones de PC-Turbo dejan sus CSV
+/// (`170_dvol_deribit`, `172_externas_diarias`), relativa al perfil del usuario.
+pub const EXTERNAS_CINTA_SUBDIR: &str = "cinta_datos/externas";
+
+/// Índice del CSV que alimenta `dvol_index`: el DVOL de Deribit es el de BTC. El
+/// archivo intercala `ethdvol_usdc` y no debe mezclarse en el mismo slot.
+pub const DVOL_INDICE: &str = "btcdvol_usdc";
+
+/// Antigüedad máxima de la fila de DVOL que se publica.
+pub const DVOL_MAX_ANTIGUEDAD_MS: u64 = 30 * 60 * 1000;
+
+/// Por qué una pasada del productor de DVOL no publicó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DvolNoPublicado {
+    /// La carpeta o el CSV mensual no existen (todavía).
+    SinArchivo,
+    /// El archivo existe pero no se pudo leer (escritor con cerrojo, permisos).
+    Ilegible,
+    /// No hay ninguna fila completa del índice DVOL que se pueda leer.
+    SinFila,
+    /// La última fila del índice DVOL tiene más de `DVOL_MAX_ANTIGUEDAD_MS`.
+    Vieja { edad_ms: u64 },
+    /// La última fila del índice DVOL adelanta el reloj en más de `DVOL_MAX_ANTIGUEDAD_MS`.
+    Adelantada { adelanto_ms: u64 },
+}
+
+/// Carpeta de la cinta externa según lo que diga el entorno: `externas` es
+/// `TG_EXTERNAS_DIR` si trae algo y `perfil` el perfil del usuario.
+/// shortcut: la cinta externa vive fuera de `data_root()` (apuntar TGM_DATA_DIR
+/// ahí movería `data/demo` y `data/prod`); unificar cuando la cinta tenga raíz propia.
+pub fn carpeta_externas_for(externas: Option<&OsStr>, perfil: Option<&OsStr>) -> PathBuf {
+    if let Some(dir) = externas.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    perfil
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(EXTERNAS_CINTA_SUBDIR)
+}
+
+/// Carpeta de la cinta externa que ve este proceso.
+pub fn carpeta_externas() -> PathBuf {
+    carpeta_externas_for(
+        std::env::var_os("TG_EXTERNAS_DIR").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+/// Valor de la última fila completa del índice DVOL, si está dentro de la
+/// ventana de frescura.
+///
+/// Sólo interpreta las tres primeras columnas (`utc_ms_local,indice,valor`); la
+/// cuarta no se lee. Una fila es completa cuando termina en salto de línea y
+/// trae las cuatro columnas de la cabecera: la última línea sin salto es una
+/// fila a medias y todavía no cuenta.
+pub fn dvol_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, DvolNoPublicado> {
+    let columnas = |fila: &[u8]| fila.split(|&b| b == b',');
+    let texto = |c: &[u8]| std::str::from_utf8(c).ok();
+    let mut filas = csv
+        .split(|&b| b == b'\n')
+        .map(|f| f.strip_suffix(b"\r").unwrap_or(f));
+    if !csv.ends_with(b"\n") {
+        filas.next_back();
+    }
+    let Some(ultima) = filas
+        .filter(|f| columnas(f).nth(1) == Some(DVOL_INDICE.as_bytes()))
+        .next_back()
+    else {
+        return Err(DvolNoPublicado::SinFila);
+    };
+    let mut c = columnas(ultima);
+    let fila_ms = c.next().and_then(texto).and_then(|v| v.parse::<u64>().ok());
+    // La segunda columna es el índice: se consume antes del valor.
+    let indice = c.next();
+    let valor = c.next().and_then(texto).and_then(|v| v.parse::<f64>().ok());
+    let cuatro_campos = c.next().is_some() && c.next().is_none();
+    let (Some(fila_ms), Some(indice), Some(valor), true) = (fila_ms, indice, valor, cuatro_campos)
+    else {
+        return Err(DvolNoPublicado::SinFila);
+    };
+    if indice != DVOL_INDICE.as_bytes() {
+        return Err(DvolNoPublicado::SinFila);
+    }
+    if !valor.is_finite() || valor <= 0.0 {
+        return Err(DvolNoPublicado::SinFila);
+    }
+    let edad_ms = ahora_ms.saturating_sub(fila_ms);
+    let adelanto_ms = fila_ms.saturating_sub(ahora_ms);
+    if edad_ms > DVOL_MAX_ANTIGUEDAD_MS {
+        return Err(DvolNoPublicado::Vieja { edad_ms });
+    }
+    if adelanto_ms > DVOL_MAX_ANTIGUEDAD_MS {
+        return Err(DvolNoPublicado::Adelantada { adelanto_ms });
+    }
+    Ok(valor)
+}
+
+/// El CSV mensual más nuevo del guion 170 (`deribit_dvol_AAAAMM.csv`).
+fn csv_dvol_mas_reciente(carpeta: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(carpeta)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(es_csv_dvol_mensual)
+        })
+        .max()
+}
+
+/// `true` sólo para `deribit_dvol_AAAAMM.csv` con mes de 01 a 12. Un archivo
+/// con el mismo prefijo y el mismo sufijo (por ejemplo `deribit_dvol_backup.csv`)
+/// ordena después de cualquier mes y no debe desplazar al mensual.
+fn es_csv_dvol_mensual(nombre: &str) -> bool {
+    let Some(fecha) = nombre
+        .strip_prefix("deribit_dvol_")
+        .and_then(|r| r.strip_suffix(".csv"))
+    else {
+        return false;
+    };
+    fecha.len() == 6
+        && fecha.bytes().all(|b| b.is_ascii_digit())
+        && matches!(fecha[4..].parse::<u32>(), Ok(1..=12))
+}
+
+/// Una pasada del productor: lee la última fila del CSV más nuevo de `carpeta` y
+/// publica `dvol_index` sólo si es fresca y legible. Si no, no toca el slot.
+pub fn publicar_dvol(
+    state: &OmniState,
+    carpeta: &Path,
+    ahora_ms: u64,
+) -> Result<f64, DvolNoPublicado> {
+    let Some(csv) = csv_dvol_mas_reciente(carpeta) else {
+        return Err(DvolNoPublicado::SinArchivo);
+    };
+    // shortcut: lee el CSV mensual entero (1.9 MB en 202611); pasar a cola si crece.
+    let bytes = std::fs::read(&csv).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DvolNoPublicado::SinArchivo
+        } else {
+            DvolNoPublicado::Ilegible
+        }
+    })?;
+    let valor = dvol_de_csv(&bytes, ahora_ms)?;
+    state.dvol_index.store(valor.to_bits(), Ordering::Relaxed);
+    Ok(valor)
+}
+
+/// Productor vivo de `dvol_index` desde el CSV local de Deribit (guion 170). No
+/// llama a ninguna API: cada 60 s lee la última fila del índice y la publica si
+/// es fresca; si tiene más de 30 min o no se puede leer, no publica y lo deja
+/// dicho en el registro.
+pub async fn run_dvol_csv_poller(state: Arc<OmniState>) {
+    let mut ticker = interval(Duration::from_secs(60));
+    let carpeta = carpeta_externas();
+    let mut publicados: u64 = 0;
+    let mut fallos: u64 = 0;
+
+    loop {
+        ticker.tick().await;
+        let ahora_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match publicar_dvol(&state, &carpeta, ahora_ms) {
+            Ok(valor) => {
+                publicados += 1;
+                fallos = 0;
+                if publicados == 1 || publicados % 60 == 0 {
+                    println!("📊 [DVOL] publicado {valor:.2} desde {}", carpeta.display());
+                }
+            }
+            Err(motivo) => {
+                fallos += 1;
+                if fallos == 1 || fallos % 15 == 0 {
+                    println!("⚠️ [DVOL] no publica ({motivo:?}); el slot conserva su último valor");
+                }
+            }
+        }
+    }
+}
+
 pub struct OmniDataHub {
     pub omni_state: Arc<OmniState>,
 }
@@ -1122,5 +1308,211 @@ mod tests {
         assert_eq!(state.macro_staleness_ms(1700000005000), 5000);
         assert!(state.is_macro_fresh(1700000005000, 10_000));
         assert!(!state.is_macro_fresh(1700000005000, 2_000));
+    }
+
+    /// Carpeta temporal propia de la prueba, con un CSV mensual ya escrito.
+    struct CsvDvol(PathBuf);
+
+    impl CsvDvol {
+        fn nueva(prueba: &str, filas: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tg_dvol_{}_{prueba}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("carpeta temporal de la prueba");
+            let cabecera = "utc_ms_local,indice,valor,utc_ms_respuesta\r\n";
+            std::fs::write(
+                dir.join("deribit_dvol_202612.csv"),
+                cabecera.to_string() + filas,
+            )
+            .expect("csv de prueba");
+            Self(dir)
+        }
+    }
+
+    impl Drop for CsvDvol {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const AHORA_MS: u64 = 1_700_000_000_000;
+
+    /// Fila del índice DVOL con CRLF, como las escribe el guion 170.
+    fn fila_dvol(fila_ms: u64, valor: &str) -> String {
+        format!("{fila_ms},{DVOL_INDICE},{valor},0\r\n")
+    }
+
+    #[test]
+    fn dvol_fila_fresca_publica() {
+        // La última fila del archivo es de ETH: el slot toma la última de BTC.
+        let filas = fila_dvol(AHORA_MS - 60_000, "88.27")
+            + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000);
+        let csv = CsvDvol::nueva("fresca", &filas);
+        let state = OmniState::new();
+        assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
+        assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
+    }
+
+    #[test]
+    fn dvol_fila_vieja_no_publica() {
+        let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "88.27");
+        let csv = CsvDvol::nueva("vieja", &filas);
+        let state = OmniState::new();
+        assert_eq!(
+            publicar_dvol(&state, &csv.0, AHORA_MS),
+            Err(DvolNoPublicado::Vieja {
+                edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+            })
+        );
+        assert_eq!(
+            state.get_features()[40].to_bits(),
+            50.0_f64.to_bits(),
+            "el slot conserva su valor"
+        );
+        // Límite aplicable: 30 min exactos todavía publica; un milisegundo más, no.
+        let limite = AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS;
+        assert_eq!(
+            dvol_de_csv(fila_dvol(limite, "88.27").as_bytes(), AHORA_MS),
+            Ok(88.27)
+        );
+        assert_eq!(
+            dvol_de_csv(fila_dvol(limite - 1, "88.27").as_bytes(), AHORA_MS),
+            Err(DvolNoPublicado::Vieja {
+                edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+            })
+        );
+    }
+
+    #[test]
+    fn dvol_archivo_ausente_no_rompe() {
+        let state = OmniState::new();
+        let vacia = std::env::temp_dir().join(format!("tg_dvol_{}_ausente", std::process::id()));
+        std::fs::create_dir_all(&vacia).expect("carpeta temporal de la prueba");
+        assert_eq!(
+            publicar_dvol(&state, &vacia, AHORA_MS),
+            Err(DvolNoPublicado::SinArchivo)
+        );
+        assert_eq!(
+            publicar_dvol(&state, &vacia.join("no_existe"), AHORA_MS),
+            Err(DvolNoPublicado::SinArchivo)
+        );
+        let _ = std::fs::remove_dir_all(&vacia);
+        assert_eq!(state.get_features()[40].to_bits(), 50.0_f64.to_bits());
+    }
+
+    #[test]
+    fn dvol_fila_ilegible_no_publica() {
+        let casos = [
+            ("valor_no_numerico", fila_dvol(AHORA_MS, "n/a")),
+            ("valor_cero", fila_dvol(AHORA_MS, "0")),
+            ("valor_nan", fila_dvol(AHORA_MS, "NaN")),
+            (
+                "sin_cuarta_columna",
+                format!("{AHORA_MS},{DVOL_INDICE},88.27\r\n"),
+            ),
+            ("solo_cabecera", String::new()),
+        ];
+        for (nombre, filas) in casos {
+            let csv = CsvDvol::nueva(nombre, &filas);
+            let state = OmniState::new();
+            assert_eq!(
+                publicar_dvol(&state, &csv.0, AHORA_MS),
+                Err(DvolNoPublicado::SinFila),
+                "{nombre}"
+            );
+            assert_eq!(
+                state.get_features()[40].to_bits(),
+                50.0_f64.to_bits(),
+                "{nombre}"
+            );
+        }
+        // Última fila a medias (el escritor no cerró la línea): todavía no es fila
+        // y vale la anterior completa.
+        let a_medias =
+            fila_dvol(AHORA_MS - 60_000, "88.27") + &format!("{AHORA_MS},{DVOL_INDICE},88");
+        assert_eq!(dvol_de_csv(a_medias.as_bytes(), AHORA_MS), Ok(88.27));
+    }
+
+    #[test]
+    fn dvol_fila_adelantada_no_publica() {
+        let adelantada = AHORA_MS + DVOL_MAX_ANTIGUEDAD_MS + 1;
+        assert_eq!(
+            dvol_de_csv(fila_dvol(adelantada, "88.27").as_bytes(), AHORA_MS),
+            Err(DvolNoPublicado::Adelantada {
+                adelanto_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+            })
+        );
+        // Un reloj que retrocedió dentro de la ventana no bloquea la fila.
+        assert_eq!(
+            dvol_de_csv(fila_dvol(AHORA_MS + 1_000, "88.27").as_bytes(), AHORA_MS),
+            Ok(88.27)
+        );
+    }
+
+    #[test]
+    fn dvol_toma_el_csv_mensual_mas_reciente() {
+        let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "70.00");
+        let csv = CsvDvol::nueva("mensual", &filas);
+        std::fs::write(csv.0.join("dvol.lock"), "5").expect("cerrojo del guion");
+        std::fs::write(
+            csv.0.join("deribit_dvol_202701.csv"),
+            fila_dvol(AHORA_MS - 1_000, "88.27"),
+        )
+        .expect("csv del mes siguiente");
+        assert_eq!(
+            publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
+            Ok(88.27)
+        );
+    }
+
+    #[test]
+    fn dvol_carpeta_externas_respeta_la_variable_y_sino_el_perfil() {
+        let perfil = OsStr::new("C:/Users/operador");
+        assert_eq!(
+            carpeta_externas_for(Some(OsStr::new("C:/tmp/externas")), Some(perfil)),
+            PathBuf::from("C:/tmp/externas")
+        );
+        assert_eq!(
+            carpeta_externas_for(Some(OsStr::new("")), Some(perfil)),
+            PathBuf::from("C:/Users/operador").join(EXTERNAS_CINTA_SUBDIR)
+        );
+        assert_eq!(
+            carpeta_externas_for(None, None),
+            PathBuf::from(EXTERNAS_CINTA_SUBDIR)
+        );
+    }
+
+    #[test]
+    fn dvol_filas_intercaladas_publican_la_btc() {
+        // BTC y ETH alternados, como el CSV real. La última línea (BTC) está a
+        // medias y todavía no cuenta: vale la última fila completa de BTC.
+        let filas = fila_dvol(AHORA_MS - 120_000, "70.00")
+            + &format!("{},ethdvol_usdc,60.00,0\r\n", AHORA_MS - 119_000)
+            + &fila_dvol(AHORA_MS - 60_000, "88.27")
+            + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000)
+            + &format!("{AHORA_MS},{DVOL_INDICE},99");
+        let csv = CsvDvol::nueva("intercaladas", &filas);
+        let state = OmniState::new();
+        assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
+        assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
+    }
+
+    #[test]
+    fn dvol_archivo_extra_no_desplaza_al_mensual() {
+        let csv = CsvDvol::nueva("extra", &fila_dvol(AHORA_MS - 60_000, "88.27"));
+        // Mismo prefijo y sufijo, o fechas que no son un mes: ordenan antes o
+        // después del mensual y no deben ganarle.
+        for nombre in [
+            "deribit_dvol_backup.csv",
+            "deribit_dvol_20261.csv",
+            "deribit_dvol_202613.csv",
+        ] {
+            std::fs::write(csv.0.join(nombre), fila_dvol(AHORA_MS, "70.00")).expect("csv extra");
+            assert!(!es_csv_dvol_mensual(nombre), "{nombre}");
+        }
+        assert_eq!(
+            publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
+            Ok(88.27)
+        );
+        assert!(es_csv_dvol_mensual("deribit_dvol_202612.csv"));
+        assert!(es_csv_dvol_mensual("deribit_dvol_202701.csv"));
     }
 }
