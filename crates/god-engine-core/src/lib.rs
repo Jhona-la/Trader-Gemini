@@ -3443,10 +3443,13 @@ impl GodEngineCore {
         // poller) · omni[14] fear&greed (alternative.me) · omni[21-24]
         // VIX/SP500/DXY/NASDAQ (Yahoo B3.23) · omni[26] gold (PAXG
         // Binance). OJO: los defaults del constructor del multiplexer
-        // (us10y=4.2, oil=80, fed=5.5…) son NO-cero, así que el guard
-        // `> 0.0` los dejaba pasar por la rama "con datos" — por eso las
-        // muertas se zeran aquí incondicionalmente. Para re-activar un
-        // canal: cablear su productor y restaurar la lectura del slot.
+        // (fed=5.5…; antes también us10y=4.2 y oil=80) son NO-cero, así que
+        // el guard `> 0.0` los dejaba pasar por la rama "con datos" — por
+        // eso las muertas se zeran aquí incondicionalmente. Para re-activar
+        // un canal: cablear su productor y restaurar la lectura del slot.
+        // omni[25] (us10Y) y omni[27] (WTI) ya tienen productor y arrancan
+        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 (fed_rate)
+        // sigue muerto.
         let mut combined = [0.0; 54];
         for j in 0..34 {
             combined[j] = stateful_feats[j] as f64;
@@ -3493,10 +3496,15 @@ impl GodEngineCore {
         } else {
             0.0
         };
-        // [45] MUERTA (us10Y): omni[25] no tiene productor — el slot carga
-        // el literal 4.2 del constructor y el guard `> 0.0` lo servía como
-        // dato real (1.05 plausible). Cero incondicional.
-        combined[45] = 0.0;
+        // [45] us10Y: VIVA vía Yahoo ^TNX (omni[25], series lentas del poller
+        // macro). Lectura original del slot; 0.0 si falta o no es finito.
+        combined[45] =
+            if omni_features.len() > 25 && omni_features[25].is_finite() && omni_features[25] > 0.0
+            {
+                (omni_features[25] / 4.0).clamp(0.1, 5.0)
+            } else {
+                0.0
+            };
         // [46] gold: VIVA vía PAXG Binance (omni[26]). El fallback pasa a
         // 0.0: si PAXG aún no entregó, "sin dato" — no el 1.0 de antes.
         combined[46] = if omni_features.len() > 26 && omni_features[26] > 0.0 {
@@ -3504,9 +3512,15 @@ impl GodEngineCore {
         } else {
             0.0
         };
-        // [47] MUERTA (oil WTI): omni[27] sin productor — literal 80.0 del
-        // constructor servido como 1.00 plausible. Cero incondicional.
-        combined[47] = 0.0;
+        // [47] oil WTI: VIVA vía Yahoo CL=F (omni[27], series lentas del
+        // poller macro). Lectura original del slot; 0.0 si falta o no es finito.
+        combined[47] =
+            if omni_features.len() > 27 && omni_features[27].is_finite() && omni_features[27] > 0.0
+            {
+                (omni_features[27] / 80.0).clamp(0.2, 3.0)
+            } else {
+                0.0
+            };
         combined[48] = if omni_features.len() > 11 {
             (omni_features[11] * 1000.0).clamp(-5.0, 5.0)
         } else {
@@ -15412,10 +15426,13 @@ mod ml1_recortes_bit_a_bit_tests {
         // poller) · omni[14] fear&greed (alternative.me) · omni[21-24]
         // VIX/SP500/DXY/NASDAQ (Yahoo B3.23) · omni[26] gold (PAXG
         // Binance). OJO: los defaults del constructor del multiplexer
-        // (us10y=4.2, oil=80, fed=5.5…) son NO-cero, así que el guard
-        // `> 0.0` los dejaba pasar por la rama "con datos" — por eso las
-        // muertas se zeran aquí incondicionalmente. Para re-activar un
-        // canal: cablear su productor y restaurar la lectura del slot.
+        // (fed=5.5…; antes también us10y=4.2 y oil=80) son NO-cero, así que
+        // el guard `> 0.0` los dejaba pasar por la rama "con datos" — por
+        // eso las muertas se zeran aquí incondicionalmente. Para re-activar
+        // un canal: cablear su productor y restaurar la lectura del slot.
+        // omni[25] (us10Y) y omni[27] (WTI) ya tienen productor y arrancan
+        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 (fed_rate)
+        // sigue muerto.
         let stateful_feats = core.feature_engines[coin_id].get_universal_features();
         let mut combined = [0.0; 54];
         for j in 0..34 {
@@ -15463,10 +15480,15 @@ mod ml1_recortes_bit_a_bit_tests {
         } else {
             0.0
         };
-        // [45] MUERTA (us10Y): omni[25] no tiene productor — el slot carga
-        // el literal 4.2 del constructor y el guard `> 0.0` lo servía como
-        // dato real (1.05 plausible). Cero incondicional.
-        combined[45] = 0.0;
+        // [45] us10Y: VIVA vía Yahoo ^TNX (omni[25], series lentas del poller
+        // macro). Lectura original del slot; 0.0 si falta o no es finito.
+        combined[45] =
+            if omni_features.len() > 25 && omni_features[25].is_finite() && omni_features[25] > 0.0
+            {
+                (omni_features[25] / 4.0).clamp(0.1, 5.0)
+            } else {
+                0.0
+            };
         // [46] gold: VIVA vía PAXG Binance (omni[26]). El fallback pasa a
         // 0.0: si PAXG aún no entregó, "sin dato" — no el 1.0 de antes.
         combined[46] = if omni_features.len() > 26 && omni_features[26] > 0.0 {
@@ -15474,9 +15496,15 @@ mod ml1_recortes_bit_a_bit_tests {
         } else {
             0.0
         };
-        // [47] MUERTA (oil WTI): omni[27] sin productor — literal 80.0 del
-        // constructor servido como 1.00 plausible. Cero incondicional.
-        combined[47] = 0.0;
+        // [47] oil WTI: VIVA vía Yahoo CL=F (omni[27], series lentas del
+        // poller macro). Lectura original del slot; 0.0 si falta o no es finito.
+        combined[47] =
+            if omni_features.len() > 27 && omni_features[27].is_finite() && omni_features[27] > 0.0
+            {
+                (omni_features[27] / 80.0).clamp(0.2, 3.0)
+            } else {
+                0.0
+            };
         combined[48] = if omni_features.len() > 11 {
             (omni_features[11] * 1000.0).clamp(-5.0, 5.0)
         } else {
@@ -15740,7 +15768,7 @@ mod ml1_recortes_bit_a_bit_tests {
             fe.update_macro_features(obi, 0.0, ts);
 
             let mut omni = [0.0f64; 54];
-            for slot in [11usize, 14, 21, 22, 23, 24, 26, 30, 31, 33] {
+            for slot in [11usize, 14, 21, 22, 23, 24, 25, 26, 27, 30, 31, 33] {
                 omni[slot] = if caso < 80 {
                     especiales[(caso + slot) % especiales.len()]
                 } else {
@@ -15833,6 +15861,72 @@ mod ml1_recortes_bit_a_bit_tests {
                 assert_eq!(ml_btc.to_bits(), p_ref.to_bits());
             }
         }
+    }
+
+    /// Slots 45 (us10Y) y 47 (WTI): el tensor lee omni[25] y omni[27] con la
+    /// lectura original de cada slot y sirve 0.0 estricto si el dato falta, no
+    /// es positivo o no es finito. El armado y su copia de paridad coinciden
+    /// bit a bit; los vecinos y el slot 49 (fed_rate, sin productor) no cambian.
+    #[test]
+    fn macro_slots_45_y_47_llegan_al_tensor_presente_ausente_y_no_finito() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        let core = GodEngineCore::new_with_outcome_context(
+            arena,
+            outcome_context::OutcomeContext::IsolatedSimulation,
+        );
+
+        // Tensor del armado, tras comprobar que la copia de paridad da los
+        // mismos bits. Vecinos y slot 49 cargados para ver que no se mueven.
+        let ambas = |us10y: f64, wti: f64| -> [f64; 54] {
+            let mut omni = [0.0f64; 54];
+            omni[25] = us10y;
+            omni[27] = wti;
+            omni[29] = 5.5;
+            omni[24] = 20.0;
+            omni[26] = 2500.0;
+            let nuevo = core.build_54d_tensor(0, 10.0, 10.0, 100.0, &omni);
+            let antiguo = build_54d_tensor_antiguo(&core, 0, 10.0, 10.0, 100.0, &omni);
+            for (a, b) in nuevo.iter().zip(antiguo.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "omni[25]={us10y} omni[27]={wti}");
+            }
+            nuevo
+        };
+
+        // Dato presente: lectura original de cada serie (4.3 / 4.0 y 72 / 80).
+        let t = ambas(4.3, 72.0);
+        assert!((t[45] - 1.075).abs() < 1e-9, "tensor[45]={}", t[45]);
+        assert!((t[47] - 0.9).abs() < 1e-9, "tensor[47]={}", t[47]);
+
+        // Dato presente con recorte del slot: 40 / 4 = 10 recortado a 5 y
+        // 4 / 80 = 0.05 recortado a 0.2.
+        let t = ambas(40.0, 4.0);
+        assert!((t[45] - 5.0).abs() < 1e-9, "tensor[45]={}", t[45]);
+        assert!((t[47] - 0.2).abs() < 1e-9, "tensor[47]={}", t[47]);
+
+        // Dato ausente, no positivo o no finito en una serie: ese slot vale
+        // 0.0 estricto y el otro conserva el suyo.
+        for valor in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let t = ambas(valor, 80.0);
+            assert_eq!(t[45].to_bits(), 0.0f64.to_bits(), "omni[25]={valor}");
+            assert!((t[47] - 1.0).abs() < 1e-9, "omni[25]={valor}");
+
+            let t = ambas(4.0, valor);
+            assert!((t[45] - 1.0).abs() < 1e-9, "omni[27]={valor}");
+            assert_eq!(t[47].to_bits(), 0.0f64.to_bits(), "omni[27]={valor}");
+        }
+
+        // Vecinos y slot 49 sin cambio (20 / 20, 2500 / 2500 y fed_rate muerto).
+        let t = ambas(4.3, 72.0);
+        assert!((t[44] - 1.0).abs() < 1e-9, "tensor[44]={}", t[44]);
+        assert!((t[46] - 1.0).abs() < 1e-9, "tensor[46]={}", t[46]);
+        assert_eq!(
+            t[49].to_bits(),
+            0.0f64.to_bits(),
+            "el slot 49 sigue sin productor"
+        );
     }
 
     #[test]
