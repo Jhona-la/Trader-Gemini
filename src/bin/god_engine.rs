@@ -9851,8 +9851,12 @@ fn ciclo_latencia_sano_para_rearme(
                 let actual = SINCRONIZADOR_NTP.evidencia_proyeccion()?;
                 muestra.edad_vigente(actual, Instant::now())
             });
-        if data_ingest::edad_feed::ciclo_strikes_acotado(edad_acotada, lat_thresh, stall_activo, false)
-            != data_ingest::edad_feed::CicloStrikes::Reinicia
+        if data_ingest::edad_feed::ciclo_strikes_acotado(
+            edad_acotada,
+            lat_thresh,
+            stall_activo,
+            false,
+        ) != data_ingest::edad_feed::CicloStrikes::Reinicia
         {
             return false;
         }
