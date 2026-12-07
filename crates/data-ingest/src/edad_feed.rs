@@ -97,6 +97,9 @@ pub enum CicloStrikes {
     /// red+reloj por encima de la mitad del umbral con la edad por encima del
     /// umbral (el núcleo está en LATENCY PANIC).
     SumaRedMediaConDatosViejos,
+    /// KILL1-a: sin eventos públicos nuevos desde el ciclo anterior y con la
+    /// edad actual del último dato (`ahora - ultimo_evento`) por encima del umbral.
+    SumaFeedCiego,
     /// Sin prueba de que el feed esté sano: stall, sin eventos públicos nuevos
     /// o edad por encima del umbral por la cola local.
     Conserva,
@@ -109,9 +112,10 @@ impl CicloStrikes {
     #[inline]
     pub fn aplicar(self, previos: u32) -> u32 {
         match self {
-            Self::SumaRedLenta | Self::SumaRedMediaConStall | Self::SumaRedMediaConDatosViejos => {
-                previos.saturating_add(1)
-            }
+            Self::SumaRedLenta
+            | Self::SumaRedMediaConStall
+            | Self::SumaRedMediaConDatosViejos
+            | Self::SumaFeedCiego => previos.saturating_add(1),
             Self::Conserva => previos,
             Self::Reinicia => 0,
         }
@@ -125,26 +129,38 @@ impl CicloStrikes {
             Self::SumaRedMediaConDatosViejos => {
                 "red+reloj por encima de la mitad del umbral con la edad del dato por encima del umbral"
             }
+            Self::SumaFeedCiego => "sin eventos nuevos: edad actual del ultimo dato por encima del umbral",
             Self::Conserva => "feed sin muestra nueva o cola local atrasada",
             Self::Reinicia => "feed sano",
         }
     }
 }
 
-/// Clasifica un ciclo del inmune (I-3a). Las comparaciones son estrictas,
-/// como las de CERT-M4-H04.
+/// Clasifica un ciclo del inmune (KILL1-a sobre I-3a). Las comparaciones son
+/// estrictas, como las de CERT-M4-H04.
 ///
-/// La edad es `red_reloj + espera_local` (la edad total que el núcleo compara
-/// con el mismo umbral para bloquear entradas). Un red+reloj negativo (error
-/// de reloj, ver `EdadEvento`) cuenta como 0 ms de red y nunca suma un strike.
+/// Con eventos nuevos (`!sin_eventos_nuevos`), evalúa `red_reloj_ms` y
+/// `espera_local_ms`. Sin eventos nuevos (`sin_eventos_nuevos`), ignora el
+/// `red_reloj_ms` congelado de la muestra vieja y evalúa únicamente
+/// `edad_actual_ms` (`ahora_srv - hora_ultimo_evento`, con la corrección NTP):
+/// si supera `umbral_ms`, suma strike (`SumaFeedCiego`); en caso contrario (o
+/// si la muestra fue invalidada tras reconectar), conserva strikes.
 #[inline]
-pub fn ciclo_strikes(
+pub fn ciclo_strikes_con_edad_actual(
     red_reloj_ms: i64,
     espera_local_ms: u64,
     umbral_ms: u64,
     stalled: bool,
     sin_eventos_nuevos: bool,
+    edad_actual_ms: Option<u64>,
 ) -> CicloStrikes {
+    if sin_eventos_nuevos {
+        return if edad_actual_ms.is_some_and(|e| e > umbral_ms) {
+            CicloStrikes::SumaFeedCiego
+        } else {
+            CicloStrikes::Conserva
+        };
+    }
     let red = u64::try_from(red_reloj_ms).unwrap_or(0);
     let edad = i128::from(red_reloj_ms) + i128::from(espera_local_ms);
     let datos_viejos = edad > i128::from(umbral_ms);
@@ -155,11 +171,57 @@ pub fn ciclo_strikes(
         CicloStrikes::SumaRedMediaConStall
     } else if datos_viejos && red_media {
         CicloStrikes::SumaRedMediaConDatosViejos
-    } else if stalled || sin_eventos_nuevos || datos_viejos {
+    } else if stalled || datos_viejos {
         CicloStrikes::Conserva
     } else {
         CicloStrikes::Reinicia
     }
+}
+
+/// Clasifica un ciclo del inmune (I-3a, firma pública preservada).
+///
+/// Sin eventos nuevos (`sin_eventos_nuevos == true`) y sin medida de edad
+/// actual explícita, conserva strikes en vez de re-sumar una muestra congelada.
+/// Para evaluar feed ciego en producción usar [`ciclo_strikes_con_edad_actual`].
+#[inline]
+pub fn ciclo_strikes(
+    red_reloj_ms: i64,
+    espera_local_ms: u64,
+    umbral_ms: u64,
+    stalled: bool,
+    sin_eventos_nuevos: bool,
+) -> CicloStrikes {
+    ciclo_strikes_con_edad_actual(
+        red_reloj_ms,
+        espera_local_ms,
+        umbral_ms,
+        stalled,
+        sin_eventos_nuevos,
+        None,
+    )
+}
+
+/// KILL1-a: strikes de latencia tras un ciclo usando la edad actual cuando no
+/// hay eventos nuevos. Ver [`ciclo_strikes_con_edad_actual`].
+#[inline]
+pub fn strikes_latencia_con_edad_actual(
+    previos: u32,
+    red_reloj_ms: i64,
+    espera_local_ms: u64,
+    umbral_ms: u64,
+    stalled: bool,
+    sin_eventos_nuevos: bool,
+    edad_actual_ms: Option<u64>,
+) -> u32 {
+    ciclo_strikes_con_edad_actual(
+        red_reloj_ms,
+        espera_local_ms,
+        umbral_ms,
+        stalled,
+        sin_eventos_nuevos,
+        edad_actual_ms,
+    )
+    .aplicar(previos)
 }
 
 /// I-3a (Línea I): strikes de latencia del sistema inmune tras un ciclo.
@@ -440,8 +502,103 @@ mod tests {
             s = strikes_latencia(s, 1_600, 0, 3_141, false, true);
         }
         assert_eq!(s, 2);
-        // Una red congelada por encima del umbral sí suma, como antes.
-        assert_eq!(strikes_latencia(2, 3_500, 0, 3_141, false, true), 3);
+        // KILL1-a: una red congelada sin eventos nuevos ya NO suma desde el valor
+        // congelado (sólo suma por edad actual en `ciclo_strikes_con_edad_actual`).
+        assert_eq!(strikes_latencia(2, 3_500, 0, 3_141, false, true), 2);
+    }
+
+    /// Copia literal del código antiguo de `ciclo_strikes` (previo a KILL1-a).
+    fn ciclo_strikes_antiguo(
+        red_reloj_ms: i64,
+        espera_local_ms: u64,
+        umbral_ms: u64,
+        stalled: bool,
+        sin_eventos_nuevos: bool,
+    ) -> CicloStrikes {
+        let red = u64::try_from(red_reloj_ms).unwrap_or(0);
+        let edad = i128::from(red_reloj_ms) + i128::from(espera_local_ms);
+        let datos_viejos = edad > i128::from(umbral_ms);
+        let red_media = red > umbral_ms / 2;
+        if red > umbral_ms {
+            CicloStrikes::SumaRedLenta
+        } else if stalled && red_media {
+            CicloStrikes::SumaRedMediaConStall
+        } else if datos_viejos && red_media {
+            CicloStrikes::SumaRedMediaConDatosViejos
+        } else if stalled || sin_eventos_nuevos || datos_viejos {
+            CicloStrikes::Conserva
+        } else {
+            CicloStrikes::Reinicia
+        }
+    }
+
+    #[test]
+    fn kill1a_muestra_lenta_congelada_sin_eventos_nuevos_no_suma_tres_strikes() {
+        // Caso (1): tras 1 muestra lenta (strike 1), sin eventos nuevos y con
+        // edad actual sana o invalidada tras reconectar, NO suma 3 strikes aunque
+        // el red+reloj previo congelado estuviera muy por encima del umbral.
+        let s1 = strikes_latencia_con_edad_actual(0, 21_424, 0, 3_141, false, false, None);
+        assert_eq!(s1, 1);
+        let mut s = s1;
+        for _ in 0..5 {
+            s = strikes_latencia_con_edad_actual(s, 21_424, 0, 3_141, false, true, Some(1_500));
+            // También tras invalidar muestra al reconectar (`edad_actual_ms = None`).
+            s = strikes_latencia_con_edad_actual(s, 21_424, 0, 3_141, true, true, None);
+        }
+        assert_eq!(s, 1, "la misma muestra congelada no suma strikes repetidos");
+        assert_eq!(strikes_latencia(0, 21_424, 0, 3_141, false, true), 0);
+    }
+
+    #[test]
+    fn kill1a_latencia_lenta_sostenida_con_muestras_nuevas_dispara_como_antiguo() {
+        // Caso (2): con muestras nuevas (`sin_eventos_nuevos = false`) debe
+        // disparar igual que el código antiguo, bit a bit.
+        let mut s_nuevo = 0u32;
+        let mut s_viejo = 0u32;
+        for _ in 0..3 {
+            let c_nuevo = ciclo_strikes_con_edad_actual(4_200, 10, 3_141, false, false, None);
+            let c_viejo = ciclo_strikes_antiguo(4_200, 10, 3_141, false, false);
+            assert_eq!(c_nuevo, c_viejo);
+            s_nuevo = c_nuevo.aplicar(s_nuevo);
+            s_viejo = c_viejo.aplicar(s_viejo);
+            assert_eq!((s_nuevo as f64).to_bits(), (s_viejo as f64).to_bits());
+        }
+        assert_eq!(s_nuevo, 3);
+
+        // Paridad completa sobre malla cuando hay eventos nuevos.
+        for &u in &[500_u64, 3_141, 10_000] {
+            for &r in &[-500_i64, 0, 250, 1_571, 3_141, 3_142, 21_424] {
+                for &e in &[0_u64, 700, 3_142] {
+                    for &stalled in &[false, true] {
+                        let cn =
+                            ciclo_strikes_con_edad_actual(r, e, u, stalled, false, Some(99_999));
+                        let cv = ciclo_strikes_antiguo(r, e, u, stalled, false);
+                        assert_eq!(cn, cv);
+                        let sn = cn.aplicar(1) as f64;
+                        let sv = cv.aplicar(1) as f64;
+                        assert_eq!(sn.to_bits(), sv.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kill1a_feed_ciego_sin_eventos_mas_alla_del_umbral_dispara_por_edad() {
+        // Caso (3): aunque red_reloj previa fuera sana (150 ms), si no llegan
+        // eventos nuevos y la edad actual supera el umbral, suma strikes y dispara.
+        let mut s = 0u32;
+        for edad in [4_000_u64, 9_000, 14_000] {
+            let c = ciclo_strikes_con_edad_actual(150, 0, 3_141, false, true, Some(edad));
+            assert_eq!(c, CicloStrikes::SumaFeedCiego);
+            s = c.aplicar(s);
+        }
+        assert_eq!(s, 3);
+        // Límite estricto: edad igual al umbral conserva.
+        assert_eq!(
+            ciclo_strikes_con_edad_actual(150, 0, 3_141, false, true, Some(3_141)),
+            CicloStrikes::Conserva
+        );
     }
 
     #[test]
@@ -521,5 +678,33 @@ mod tests {
         assert_eq!(strikes_latencia(5, -10_000, 0, 3_141, false, false), 0);
         assert_eq!(strikes_latencia(u32::MAX, i64::MAX, 0, 3_141, false, false), u32::MAX);
         assert_eq!(strikes_latencia(1, i64::MIN, u64::MAX, 3_141, true, true), 1);
+    }
+
+    #[test]
+    fn kill1r2_b1d_reconexion_muestra_vieja_no_suma_y_retraso_real_si() {
+        // B1(d) a nivel de ciclo del inmune: tras una reconexion la muestra
+        // previa queda invalidada y la edad actual se mide desde la
+        // reconexion (o la ultima recepcion), joven. Aunque el red+reloj
+        // congelado de la muestra vieja este muy por encima del umbral, el
+        // ciclo sin eventos nuevos NO suma strikes con ella. Cuando llega un
+        // evento nuevo con E vieja (retraso real medido por la muestra
+        // nueva), el strike si cuenta, igual que antes.
+        let umbral = 3_141_u64;
+        // Ciclo tras reconexion: sin eventos nuevos, edad actual joven
+        // (medida desde la reconexion o la ultima recepcion monotona).
+        let tras_reconexion =
+            ciclo_strikes_con_edad_actual(60_000, 0, umbral, false, true, Some(500));
+        assert_eq!(tras_reconexion, CicloStrikes::Conserva);
+        assert_eq!(tras_reconexion.aplicar(2), 2, "la muestra vieja no suma");
+        // Un salto NTP que dispare la edad actual por encima del umbral si
+        // suma (feed ciego con edad real).
+        let salto_ntp =
+            ciclo_strikes_con_edad_actual(60_000, 0, umbral, false, true, Some(umbral + 1));
+        assert_eq!(salto_ntp, CicloStrikes::SumaFeedCiego);
+        assert_eq!(salto_ntp.aplicar(2), 3);
+        // Evento nuevo con E vieja: retraso real medido por la muestra nueva.
+        let evento_e_vieja = ciclo_strikes_con_edad_actual(60_000, 0, umbral, false, false, None);
+        assert_eq!(evento_e_vieja, CicloStrikes::SumaRedLenta);
+        assert_eq!(evento_e_vieja.aplicar(0), 1, "el retraso real si suma");
     }
 }

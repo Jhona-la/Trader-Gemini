@@ -45,6 +45,8 @@ pub struct OmsSession {
     /// DEMO-B: la guarda de perdida diaria del perfil `demo-testnet` (una vez). Veta aperturas en
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
+    /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
+    ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
 }
 
 /// DEMO-B (especificacion Demo §B.3): la guarda de perdida diaria de una cuenta, compartida por
@@ -529,6 +531,90 @@ pub async fn vuelta_del_income<'p, F: std::future::Future>(
     }
     *turno = Some(p.turno());
     true
+}
+
+/// Reintento acotado de una pasada completa: aplanar y verificar despues de la ultima mutacion.
+pub async fn completar_aplanado<F, Fut>(mut intentar: F) -> Result<(usize, usize), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(usize, usize), String>>,
+{
+    use execution_engine::aplanado_inmune::{PERIODO_CICLO_INMUNE_MS, TECHO_ESPERA_MS};
+    let hasta = tokio::time::Instant::now() + std::time::Duration::from_millis(TECHO_ESPERA_MS);
+    loop {
+        match tokio::time::timeout_at(hasta, intentar()).await {
+            Ok(Ok(conteos)) => return Ok(conteos),
+            Ok(Err(e)) => {
+                let siguiente = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(PERIODO_CICLO_INMUNE_MS);
+                if siguiente >= hasta {
+                    return Err(e);
+                }
+                tokio::time::sleep_until(siguiente).await;
+            }
+            Err(_) => return Err("SHUTDOWN_APLANADO_SIN_CONFIRMAR_EN_PLAZO".into()),
+        }
+    }
+}
+
+/// Acumula los resultados que debe comprobar el guion antes de aceptar el cierre.
+#[derive(Default)]
+pub struct ReciboApagado {
+    errores: Vec<String>,
+}
+
+impl ReciboApagado {
+    pub fn registrar<T, E: std::fmt::Display>(
+        &mut self,
+        paso: &str,
+        resultado: Result<T, E>,
+    ) -> Option<T> {
+        match resultado {
+            Ok(valor) => Some(valor),
+            Err(error) => {
+                self.errores.push(format!("{paso}: {error}"));
+                None
+            }
+        }
+    }
+
+    pub fn confirmar(&mut self, paso: &str, confirmado: bool) {
+        if !confirmado {
+            self.errores.push(paso.to_string());
+        }
+    }
+
+    /// Las esperas informan el recibo. El intento de aplanar corre aunque venzan.
+    pub async fn aplanar<F, Fut>(
+        &mut self,
+        inmune_quieto: bool,
+        vigilante_quieto: bool,
+        intentar: F,
+    ) -> Option<(usize, usize)>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(usize, usize), String>>,
+    {
+        self.confirmar("aplanado inmune sin quietud", inmune_quieto);
+        self.confirmar("vigilante sin quietud", vigilante_quieto);
+        self.registrar("aplanado verificado", completar_aplanado(intentar).await)
+    }
+
+    pub fn errores(&self) -> &[String] {
+        &self.errores
+    }
+
+    pub fn completo(&self) -> bool {
+        self.errores.is_empty()
+    }
+
+    pub fn codigo(&self) -> i32 {
+        if self.completo() {
+            0
+        } else {
+            1
+        }
+    }
 }
 
 /// AB8 (H2): el tramo final del apagado del host, la MISMA funcion que llama el binario: el
@@ -1275,6 +1361,35 @@ pub enum SnapshotStatus {
     Stale,
 }
 
+/// KILL1-b / LOCK1: resumen compacto del ultimo snapshot de reconciliacion no `Stale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumenReconciliacion {
+    pub status: SnapshotStatus,
+    pub unresolved: usize,
+    pub orphan_orders: usize,
+    pub unresolved_orders: usize,
+    pub pending_regular_orders: usize,
+    generacion: u64,
+    inicio_exposicion_mono: Option<std::time::Instant>,
+}
+
+impl ResumenReconciliacion {
+    /// KILL1-b: reconciliacion `Ready`, posterior al disparo, sin ordenes huerfanas,
+    /// sin resolver ni pendientes.
+    pub fn es_listo_sin_pendientes(&self, desde_mono: std::time::Instant) -> bool {
+        self.status == SnapshotStatus::Ready
+            && self
+                .inicio_exposicion_mono
+                .is_some_and(|inicio| inicio >= desde_mono)
+            && self.unresolved == 0
+            && self.orphan_orders == 0
+            && self.unresolved_orders == 0
+            && self.pending_regular_orders == 0
+    }
+
+
+}
+
 #[derive(Debug)]
 pub struct SnapshotOutcome {
     pub status: SnapshotStatus,
@@ -1319,7 +1434,7 @@ pub struct ReintentoTransicion {
 /// Testigo de un refresco de reintento en curso. La tarea que corre el refresco lo retiene;
 /// al soltarse (al terminar, o si la tarea se cancela o falla) habilita el siguiente intento.
 #[derive(Debug)]
-#[must_use = "soltar el testigo habilita el siguiente intento de transición"]
+#[must_use = "soltar el testigo habilita el siguiente refresco"]
 pub struct RefrescoDeReintento {
     refresco_en_curso: Arc<AtomicBool>,
 }
@@ -1340,7 +1455,8 @@ impl ReintentoTransicion {
         self.refresco_en_curso.load(Ordering::Acquire)
     }
 
-    fn tomar_refresco(&self) -> Option<RefrescoDeReintento> {
+    /// Reserva un refresco. El testigo libera la reserva incluso al cancelar la tarea.
+    pub fn tomar_refresco(&self) -> Option<RefrescoDeReintento> {
         (!self.refresco_en_curso.swap(true, Ordering::AcqRel)).then(|| RefrescoDeReintento {
             refresco_en_curso: Arc::clone(&self.refresco_en_curso),
         })
@@ -1404,6 +1520,13 @@ pub struct PasoDeTransicion {
     pub reserva_no_cancelable: Option<ReservationError>,
 }
 
+struct LecturasExposicion {
+    posiciones: Result<Vec<PositionRiskEntry>, String>,
+    ordenes: Result<Vec<OrderAck>, String>,
+    comisiones: Result<FeeSchedule, String>,
+    inicio_mono: Option<std::time::Instant>,
+}
+
 impl OmsSession {
     pub fn new(executors: Arc<ArcSwap<OrderExecutor>>, ready: Arc<AtomicBool>) -> Self {
         // Demo/Testnet is a live exchange session. Only explicit local paper needs no REST proof.
@@ -1420,7 +1543,46 @@ impl OmsSession {
             refresh_serial: tokio::sync::Mutex::new(()),
             al_cierre_externo: std::sync::OnceLock::new(),
             guarda_diaria: std::sync::OnceLock::new(),
+            ultimo_resumen: Mutex::new(None),
         }
+    }
+
+    /// Ultimo resumen de una reconciliacion de la sesion vigente.
+    pub fn ultimo_resumen(&self) -> Option<ResumenReconciliacion> {
+        let estado = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let resumen = *self
+            .ultimo_resumen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        resumen.filter(|resumen| resumen.generacion == estado.generation)
+    }
+
+    fn registrar_resumen(
+        &self,
+        token: &SessionToken,
+        outcome: &SnapshotOutcome,
+        inicio_exposicion_mono: Option<std::time::Instant>,
+    ) {
+        if outcome.status == SnapshotStatus::Stale {
+            return;
+        }
+        let estado = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.token_is_current(estado.generation, token) {
+            return;
+        }
+        let mut guard = self
+            .ultimo_resumen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ResumenReconciliacion {
+            status: outcome.status,
+            unresolved: outcome.unresolved,
+            orphan_orders: outcome.orphan_orders,
+            unresolved_orders: outcome.unresolved_orders,
+            pending_regular_orders: outcome.pending_regular_orders,
+            generacion: token.generation(),
+            inicio_exposicion_mono,
+        });
     }
 
     /// CAPITAL-UNICO V4H (INV-G): vincula la accion del host ante un cierre externo (una vez).
@@ -1818,6 +1980,47 @@ impl OmsSession {
         arena: &GlobalArena,
         now_ms: u64,
     ) -> SnapshotOutcome {
+        self.aplicar_y_resumir(
+            token,
+            LecturasExposicion {
+                posiciones: positions,
+                ordenes: orders,
+                comisiones: fees,
+                inicio_mono: None,
+            },
+            arena,
+            now_ms,
+        )
+    }
+
+    fn aplicar_y_resumir(
+        &self,
+        token: &SessionToken,
+        lecturas: LecturasExposicion,
+        arena: &GlobalArena,
+        now_ms: u64,
+    ) -> SnapshotOutcome {
+        let outcome = self.apply_snapshot_inner(
+            token,
+            lecturas.posiciones,
+            lecturas.ordenes,
+            lecturas.comisiones,
+            arena,
+            now_ms,
+        );
+        self.registrar_resumen(token, &outcome, lecturas.inicio_mono);
+        outcome
+    }
+
+    fn apply_snapshot_inner(
+        &self,
+        token: &SessionToken,
+        positions: Result<Vec<PositionRiskEntry>, String>,
+        orders: Result<Vec<OrderAck>, String>,
+        fees: Result<FeeSchedule, String>,
+        arena: &GlobalArena,
+        now_ms: u64,
+    ) -> SnapshotOutcome {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.token_is_current(state.generation, token) {
             return SnapshotOutcome::empty(SnapshotStatus::Stale);
@@ -1976,6 +2179,50 @@ impl OmsSession {
         }
     }
 
+    /// Intenta cerrar incluso si aún queda transporte. La confirmación exige
+    /// una sesión vigente, sin transporte ni exposición después de la última mutación.
+    pub async fn aplanar_y_confirmar_apagado(
+        &self,
+        arena: &GlobalArena,
+    ) -> Result<(usize, usize), String> {
+        let refresh = self.refresh_serial.try_lock();
+        let token = self.snapshot_token();
+        let admision_congelada = self.begin_refresh(&token, arena);
+        let executor = token.executor();
+        let conteos = executor.flatten_all_positions().await?;
+        let _refresh = refresh.map_err(|_| "SHUTDOWN_OMS_REFRESCO_EN_CURSO".to_string())?;
+        if !admision_congelada {
+            return Err("SHUTDOWN_OMS_SESION_CAMBIO".into());
+        }
+        if !executor.is_paper_trading() {
+            let registro = executor.registry();
+            if !registro.active_orders().is_empty() {
+                let regulares = executor.fetch_all_open_orders().await?;
+                executor
+                    .resolver_intenciones_ausentes(&regulares, MAX_CONSULTAS_INTENCIONES_AUSENTES)
+                    .await;
+                if !registro.active_orders().is_empty() {
+                    return Err("SHUTDOWN_OMS_INTENCIONES_SIN_RESOLVER".into());
+                }
+            }
+            // Una orden que llene durante los listados debe verse en positionRisk.
+            let condicionales = executor.fetch_all_open_algo_orders().await?;
+            let regulares = executor.fetch_all_open_orders().await?;
+            let posiciones = executor.fetch_position_risk().await?;
+            if !regulares.is_empty()
+                || !condicionales.is_empty()
+                || posiciones.iter().any(|p| p.position_amt != 0.0)
+            {
+                return Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into());
+            }
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.token_is_current(state.generation, &token) || state.in_flight != 0 {
+            return Err("SHUTDOWN_OMS_SESION_O_TRANSPORTE_CAMBIO".into());
+        }
+        Ok(conteos)
+    }
+
     pub async fn refresh(&self, arena: &GlobalArena) -> SnapshotOutcome {
         // Boot/periodic/transition refreshes must not overlap and publish a ready flag
         // while another pass still holds an older exposure snapshot.
@@ -1985,11 +2232,14 @@ impl OmsSession {
             return SnapshotOutcome::empty(SnapshotStatus::Stale);
         }
         if token.executor.is_paper_trading() {
-            return self.apply_snapshot(
+            return self.aplicar_y_resumir(
                 &token,
-                Ok(Vec::new()),
-                Ok(Vec::new()),
-                Err("local paper scenario".into()),
+                LecturasExposicion {
+                    posiciones: Ok(Vec::new()),
+                    ordenes: Ok(Vec::new()),
+                    comisiones: Err("local paper scenario".into()),
+                    inicio_mono: Some(std::time::Instant::now()),
+                },
                 arena,
                 now_ms(),
             );
@@ -2039,6 +2289,9 @@ impl OmsSession {
                 now_ms(),
             );
         }
+        // La hora de la primera lectura de exposicion impide acreditar una foto vieja
+        // aunque la publicacion espere consultas posteriores o un cerrojo del OMS.
+        let inicio_exposicion_mono = std::time::Instant::now();
         let positions = token.executor.fetch_position_risk().await;
         if positions.is_err() {
             return self.apply_snapshot(&token, positions, Ok(Vec::new()), fees, arena, now_ms());
@@ -2053,7 +2306,17 @@ impl OmsSession {
                 .resolver_intenciones_ausentes(abiertas, MAX_CONSULTAS_INTENCIONES_AUSENTES)
                 .await;
         }
-        let outcome = self.apply_snapshot(&token, positions, orders, fees, arena, now_ms());
+        let outcome = self.aplicar_y_resumir(
+            &token,
+            LecturasExposicion {
+                posiciones: positions,
+                ordenes: orders,
+                comisiones: fees,
+                inicio_mono: Some(inicio_exposicion_mono),
+            },
+            arena,
+            now_ms(),
+        );
         // V4H (INV-G): fuera de los candados del OMS y de la puerta (orden puente, sesion, puerta).
         if outcome.cierre_externo {
             if let Some(f) = self.al_cierre_externo.get() {

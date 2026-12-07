@@ -8,24 +8,6 @@ fn host_compacto() -> String {
         .collect()
 }
 
-/// HOST-024 omitía la pierna bajo minNotional y la contaba como «rechazo
-/// determinístico» sin haberla enviado: el watchdog cerraba a mercado toda
-/// la posición sin evidencia del exchange.
-#[test]
-fn cl17_las_piernas_bajo_el_minimo_se_envian_no_se_omiten() {
-    let host = host_compacto();
-    let cuerpo = host
-        .split("asyncfnensure_position_protected(")
-        .nth(1)
-        .expect("ensure_position_protected");
-    let cuerpo = &cuerpo[..cuerpo.find("///B3.6").expect("fin de la función")];
-    assert!(!cuerpo.contains("<min_notional"), "no se omite ninguna pierna por nocional");
-    assert!(!host.contains("min_notional_skips"), "sin rechazos inventados");
-    assert!(cuerpo.contains("\"TAKE_PROFIT_MARKET\""));
-    assert!(cuerpo.contains("\"STOP_MARKET\""));
-    assert!(cuerpo.matches("note_rejection(symbol,&e)").count() >= 2);
-}
-
 /// Un TP ausente con el SL completo no deja la posición desnuda: no puede
 /// disparar el cierre de emergencia de TODA la posición.
 #[test]

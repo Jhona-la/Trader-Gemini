@@ -469,14 +469,15 @@ fn demo_tel_trade_close() {
 #[test]
 fn demo_tel_audit_summary() {
     orden(HOST, &[
-        "Ok((cancelaciones, cerradas)) => {",
-        "🛑 [SHUTDOWN] Flatten-all completado",
+        "if let Some((canceladas, cerradas)) = conteos",
+        "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
+        "ts, cerradas, canceladas",
         "DEMO_TEL event=AUDIT_SUMMARY",
-        "🛑 [SHUTDOWN] Flatten-all con error",
+        "[SHUTDOWN] Cierre sin confirmar:",
     ]);
     let linea = demo_tel!(
         HOST,
-        "ts, cerradas, cancelaciones",
+        "ts, cerradas, canceladas",
         "DEMO_TEL event=AUDIT_SUMMARY ts={} status=ORDERLY_SHUTDOWN closed_positions={} cancelled_orders={}",
         1_763_000_000_000u64, 2usize, 5usize
     );

@@ -148,11 +148,14 @@ fn cl120_el_host_guarda_el_estado_en_un_hilo_aparte() {
     assert!(host.contains(
         "let(tx_estado,rx_estado)=std::sync::mpsc::channel::<god_engine_core::estado_aprendido::EstadoAprendido>();"
     ));
-    assert_eq!(host.matches("estado_aprendido::guardar(").count(), 1, "un solo sitio escribe el estado");
+    assert_eq!(host.matches("estado_aprendido::guardar(").count(), 2, "host y apagado persisten el estado");
     assert!(host.contains("escribir_estado_aprendido(&ruta,&foto);"), "y lo llama el hilo escritor");
     assert!(!host.contains(".expect(\"hilo escritor"), "sin hilo escritor no se cae: se escribe en el bucle");
     assert!(
-        host.contains("drop(tx_estado);ifletOk(escritor)=escritor_estado{let_=escritor.join();}"),
+        host.contains("recibo.confirmar(\"juntar escritor de estado\",escritor.join().is_ok());"),
         "al apagar se espera al escritor"
     );
+    let drop_estado = host.find("drop(tx_estado);").expect("cierra el canal");
+    let juntar_escritor = host.find("recibo.confirmar(\"juntar escritor de estado\",escritor.join().is_ok());").expect("espera al escritor");
+    assert!(drop_estado < juntar_escritor, "el canal se cierra antes del join");
 }

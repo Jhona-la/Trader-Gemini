@@ -98,6 +98,20 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
             "publicación duplicada: {publicacion}"
         );
     }
+    // KILL1: la marca de tiempo del último evento público también vive dentro
+    // del mismo bloque, antes de publicar el avance del feed; si saliera, un
+    // evento de mercado la refrescaría.
+    let muestra = cuerpo
+        .find(".last_ws_event_time_ms.store(event_time,Ordering::Relaxed);")
+        .expect("publica la muestra");
+    let publica = cuerpo
+        .find(".ws_eventos_publicos.fetch_add(1,Ordering::Release)")
+        .expect("publica el avance");
+    assert!(muestra < publica);
+
+    use data_ingest::edad_feed::{ciclo_strikes_con_edad_actual, CicloStrikes};
+    assert_eq!(ciclo_strikes_con_edad_actual(300, 0, 200, false, true, None), CicloStrikes::Conserva);
+    assert_eq!(ciclo_strikes_con_edad_actual(300, 0, 200, false, false, None), CicloStrikes::SumaRedLenta);
 }
 
 #[test]

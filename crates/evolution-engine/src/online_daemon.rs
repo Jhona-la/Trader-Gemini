@@ -1563,7 +1563,7 @@ impl LiveEvolutionDaemon {
                         t_stat_opt = Some(t);
                         t_stat_degraded = t <= -2.0;
                     } else if evidence.is_constant_loss() {
-                        let _ = latch_degradation(&self.arena.kill_switch_active, true);
+                        let _ = enclavar_degradacion(&self.arena, true);
                         eprintln!("[ROLLBACK EVIDENCE] Pérdidas constantes detectadas tras 20 operaciones: activando degradación y kill-switch.");
                         t_stat_degraded = true;
                     }
@@ -1576,7 +1576,7 @@ impl LiveEvolutionDaemon {
             // Protección temprana contra pérdidas constantes severas (>= 5 pérdidas consecutivas)
             if let Ok(evidence) = summarize_returns(&self.post_promo_returns) {
                 if evidence.is_constant_loss() {
-                    let _ = latch_degradation(&self.arena.kill_switch_active, true);
+                    let _ = enclavar_degradacion(&self.arena, true);
                     eprintln!("[ROLLBACK EVIDENCE] Racha inicial de pérdidas constantes detectada: activando degradación temprana.");
                     t_stat_degraded = true;
                 }
@@ -1672,7 +1672,7 @@ impl LiveEvolutionDaemon {
             return;
         }
         let Some(current_shadow_sharpe) = evidence.studentized() else {
-            if evidence.n >= 25 && latch_degradation(&self.arena.kill_switch_active, evidence.is_constant_loss()) {
+            if evidence.n >= 25 && enclavar_degradacion(&self.arena, evidence.is_constant_loss()) {
                 eprintln!("[DRIFT EVIDENCE] Pérdidas constantes observadas: kill-switch armado. No es un p-valor ni un Sharpe.");
             }
             return; // Zero dispersion cannot feed a fabricated promotion score.
@@ -1691,7 +1691,7 @@ impl LiveEvolutionDaemon {
                 return;
             }
             self.ewma_sharpe = self.drift_evidence.value().expect("valid evidence initialized EWMA");
-            if latch_degradation(&self.arena.kill_switch_active, self.ewma_sharpe < -1.50) {
+            if enclavar_degradacion(&self.arena, self.ewma_sharpe < -1.50) {
                 println!(
                     "[DRIFT POLICY] EWMA del score {:.2} sobre {} deltas. Kill-switch armado; rearme requiere la autoridad de seguridad.",
                     self.ewma_sharpe, self.returns_history.len()
@@ -2671,5 +2671,29 @@ mod tests {
         assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(g_before, g_after, "wf_real_coin_ids no debe alterar la generacion del registry");
         assert!(quantum_arena::symbol_registry::try_index("WFD0").is_none());
+    }
+}
+
+/// Una degradación confirmada impide soltar el kill aunque la latencia se recupere.
+fn enclavar_degradacion(arena: &quantum_arena::GlobalArena, degradado: bool) -> bool {
+    if degradado {
+        arena.latch_degradacion.store(true, Ordering::SeqCst);
+    }
+    latch_degradation(&arena.kill_switch_active, degradado)
+}
+
+#[cfg(test)]
+mod pruebas_kill2_degradacion {
+    use super::*;
+
+    #[test]
+    fn la_degradacion_se_enclava_aunque_ya_estuviera_armado_el_kill() {
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        assert!(!enclavar_degradacion(&arena, false));
+        assert!(!arena.latch_degradacion.load(Ordering::Acquire));
+        arena.kill_switch_active.store(true, Ordering::Release);
+        enclavar_degradacion(&arena, true);
+        assert!(arena.latch_degradacion.load(Ordering::Acquire));
+        assert!(arena.kill_switch_active.load(Ordering::Acquire));
     }
 }
