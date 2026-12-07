@@ -3,7 +3,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use futures_util::StreamExt;
 use quantum_engine::parsers;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
@@ -1380,10 +1380,44 @@ fn restore_kelly_envelope(env: &mut risk_engine::kelly_envelope::RiskEnvelope) -
 static SINCRONIZADOR_NTP: execution_engine::ntp::SincronizadorUnico =
     execution_engine::ntp::SincronizadorUnico::new();
 
+#[derive(Clone, Copy)]
+struct MuestraPublicaLatencia {
+    secuencia: u64,
+    acotada: Option<(
+        data_ingest::edad_feed::EdadAcotada,
+        execution_engine::ntp::EvidenciaProyeccion,
+    )>,
+}
+
+impl MuestraPublicaLatencia {
+    fn publicar(destino: &Mutex<Option<Self>>, es_publico: bool, muestra: Option<Self>) {
+        if !es_publico {
+            return;
+        }
+        let mut ultima = destino.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(muestra) = muestra {
+            *ultima = Some(muestra);
+        } else if let Some(anterior) = ultima.as_mut() {
+            // Un evento sin sello retira la evidencia y conserva la secuencia.
+            anterior.acotada = None;
+        }
+    }
+
+    fn edad_vigente(
+        self,
+        actual: execution_engine::ntp::EvidenciaProyeccion,
+        ahora: Instant,
+    ) -> Option<data_ingest::edad_feed::EdadAcotada> {
+        let (edad, reloj) = self.acotada?;
+        reloj.compatible_en(actual, ahora).then_some(edad)
+    }
+}
+
 fn spawn_ntp_synchronizer(
     handle: &tokio::runtime::Handle,
     client: Arc<execution_engine::client::BinanceClient>,
     arena: Arc<quantum_arena::GlobalArena>,
+    ventana_rtt_min: bool,
 ) {
     let generacion = SINCRONIZADOR_NTP.reclamar();
     if generacion > 1 {
@@ -1392,8 +1426,35 @@ fn spawn_ntp_synchronizer(
             generacion
         );
     }
+    if ventana_rtt_min {
+        SINCRONIZADOR_NTP
+            .activar_ventana_rtt_min(execution_engine::ntp::VENTANA_RTT_MIN_POR_DEFECTO);
+        telemetry_server::telemetry_log!(
+            "🕐 [RELOJ-VIVO] {}=1: la corrección del reloj es la muestra de menor RTT de las últimas {} (una cada 15 s)",
+            execution_engine::ntp::ENV_RELOJ_VENTANA_RTT_MIN,
+            execution_engine::ntp::VENTANA_RTT_MIN_POR_DEFECTO
+        );
+    }
     handle.spawn(async move {
+        let mut muestras_vistas: u64 = 0;
         let observador = move |m: execution_engine::ntp::MuestraNtp| {
+            muestras_vistas = muestras_vistas.saturating_add(1);
+            if ventana_rtt_min && execution_engine::ntp::merece_linea_por_minuto(muestras_vistas) {
+                if let Some(reloj) = SINCRONIZADOR_NTP.evidencia_proyeccion() {
+                    let ahora = Instant::now();
+                    telemetry_server::telemetry_log!(
+                        "🕐 [RELOJ-VIVO] generación {}: corrección de la proyección {} ms (RTT monótono elegido {:?}, antigüedad {:?}; RTT monótono último {:?}, antigüedad {:?}; intervalo vigente {:?} ms), offset de pared {} ms",
+                        generacion,
+                        reloj.correccion_ms(),
+                        reloj.rtt_elegida(),
+                        reloj.antiguedad_elegida(ahora),
+                        reloj.rtt_ultima(),
+                        reloj.antiguedad_ultima(ahora),
+                        reloj.correcciones_vigentes(ahora),
+                        m.offset_pared_ms
+                    );
+                }
+            }
             if !execution_engine::ntp::merece_aviso(&m) {
                 return;
             }
@@ -2061,6 +2122,13 @@ fn fill_venue_de_ws(
         canal: quantum_engine::ciclos_completos::Canal::Ws,
         causa: quantum_engine::ciclos_completos::CausaSalida::Normal,
     })
+}
+
+fn registrar_muestra_latencia(histograma: &flight_recorder::LzcntLogHistogram, latencia_ns: u128) {
+    flight_recorder::LzcntLogHistogram::record(
+        histograma,
+        u64::try_from(latencia_ns).unwrap_or(u64::MAX),
+    );
 }
 
 #[tokio::main]
@@ -3454,6 +3522,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             data_pipeline::omni_multiplexer::run_sentiment_onchain_poller_en(st, venue_omni).await;
         });
+        let st = Arc::clone(&omni_state_live);
+        tokio::spawn(async move {
+            let mut backoff = 30u64;
+            loop {
+                data_pipeline::omni_multiplexer::run_world_bank_poller(Arc::clone(&st)).await;
+                telemetry_server::telemetry_log!(
+                    "⚠️ [OMNI] World Bank Poller reiniciando en {}s...",
+                    backoff
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(300);
+            }
+        });
         telemetry_server::telemetry_log!(
             "🌐 [OMNI] Features macro REALES cableadas al swing NN (FRED/PAXG + sentiment, 60s/120s)"
         );
@@ -3486,6 +3567,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Axiom XIV: Superposición Cuántica - Mentes Aisladas (Scalp vs Swing)
         let arena_real = Arc::new(quantum_arena::GlobalArena::new(initial_capital));
+        let ventana_rtt_min = execution_engine::ntp::ventana_rtt_min_pedida(
+            std::env::var(execution_engine::ntp::ENV_RELOJ_VENTANA_RTT_MIN)
+                .ok()
+                .as_deref(),
+        );
+        let latencia_publica_acotada =
+            ventana_rtt_min.then(|| Arc::new(Mutex::new(None::<MuestraPublicaLatencia>)));
         // CAPITAL-UNICO V3 (P1.2/P1.3): sin saldo vigente de la era o con la
         // equity incompleta, el puente veta las entradas (riesgo y OMS) por
         // esta bandera, escrita bajo el mutex del puente. Los cierres no la leen.
@@ -3600,6 +3688,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // actual como el nuevo pico (T1-07 de la Línea G).
         {
             let arena_imm = Arc::clone(&arena_real);
+            let latencia_publica_inmune = latencia_publica_acotada.clone();
             let exec_imm = Arc::clone(&exec);
             // X-013 (REHAB-4): plano de capital del EXCHANGE (CapitalBridgeSink
             // lo escribe desde ACCOUNT_UPDATE). El inmune mide el drawdown
@@ -3651,6 +3740,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
                 aplicar_arranque_pico(&arena_imm, &rutas_pico, false)
             });
+            if !pico_ilegible {
+                puente_imm.con_equity_del_freno(|equity| {
+                    risk_engine::drawdown::publicar_equity_del_freno(&arena_imm, equity);
+                });
+            }
             // CAPITAL-UNICO V4N (F2/F5): el estado del pico del lazo del inmune (antes, cinco
             // variables locales) es el que recibe el paso de host_oms.
             let mut pico_imm = quantum_engine::host_oms::PicoDelInmune {
@@ -3986,15 +4080,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let espera_local = arena_imm.last_ws_espera_local_ms.load(Ordering::Relaxed);
                     let deriva = arena_imm.deriva_reloj_pared_ms.load(Ordering::Relaxed);
                     let eventos_publicos = arena_imm.ws_eventos_publicos.load(Ordering::Relaxed);
+                    let muestra_publica = latencia_publica_inmune.as_ref().and_then(|muestra| {
+                        *muestra.lock().unwrap_or_else(|e| e.into_inner())
+                    });
+                    let edad_acotada = muestra_publica.and_then(|muestra| {
+                        let actual = SINCRONIZADOR_NTP.evidencia_proyeccion()?;
+                        muestra.edad_vigente(actual, Instant::now())
+                    });
+                    let eventos_publicos = if latencia_publica_inmune.is_some() {
+                        muestra_publica.map_or(0, |muestra| muestra.secuencia)
+                    } else {
+                        eventos_publicos
+                    };
                     let feed_avanza = eventos_publicos != eventos_publicos_previos;
                     eventos_publicos_previos = eventos_publicos;
                     let ahora_imm = reloj_imm.elapsed().as_millis() as u64;
-                    let ciclo = data_ingest::edad_feed::ciclo_strikes(
-                        red,
-                        espera_local,
-                        lat_thresh,
-                        stalled,
-                        !feed_avanza,
+                    let ciclo = if latencia_publica_inmune.is_some() {
+                        data_ingest::edad_feed::ciclo_strikes_acotado(
+                            edad_acotada,
+                            lat_thresh,
+                            stalled,
+                            !feed_avanza,
+                        )
+                    } else {
+                        data_ingest::edad_feed::ciclo_strikes(
+                            red,
+                            espera_local,
+                            lat_thresh,
+                            stalled,
+                            !feed_avanza,
+                        )
+                    };
+                    let (red, espera_local, lat) = edad_acotada.map_or(
+                        (red, espera_local, lat),
+                        |edad| {
+                            let maxima = edad.maxima;
+                            (maxima.red_reloj_ms, maxima.espera_local_ms.max(0) as u64, maxima.total_ms.max(0) as u64)
+                        },
                     );
                     let strikes_previos = latency_strikes;
                     latency_strikes = ciclo.aplicar(strikes_previos);
@@ -4018,7 +4140,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if stalled && latency_strikes == 0 {
+                    let reloj_sin_evidencia = latencia_publica_inmune.is_some() && edad_acotada.is_none();
+                    if reloj_sin_evidencia {
+                        if let Some(n) = aviso_feed_quieto.admitir(ahora_imm) {
+                            telemetry_server::telemetry_log!(
+                                "⚠️ [IMMUNE] Reloj sin evidencia vigente para el último evento público: {} strikes conservados. (+{} avisos suprimidos)",
+                                latency_strikes,
+                                n
+                            );
+                        }
+                    }
+                    if !reloj_sin_evidencia && stalled && latency_strikes == 0 {
                         // stall puro: warning sin strike (transport, no datos)
                         if let Some(n) = aviso_stall.admitir(ahora_imm) {
                             telemetry_server::telemetry_log!(
@@ -4028,7 +4160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if conserva && !feed_avanza && !stalled && eventos_publicos > 0 {
+                    if conserva && !feed_avanza && !stalled && eventos_publicos > 0 && !reloj_sin_evidencia {
                         if let Some(n) = aviso_feed_quieto.admitir(ahora_imm) {
                             telemetry_server::telemetry_log!(
                                 "⚠️ [IMMUNE] Sin eventos públicos nuevos en 5 s: la edad medida es la del último evento (red+reloj {}ms, cola local {}ms); {} strikes conservados. (+{} avisos suprimidos)",
@@ -4039,7 +4171,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    if conserva && feed_avanza && !stalled {
+                    let posible_red_media = edad_acotada.is_some_and(|edad| {
+                        u64::try_from(edad.maxima.red_reloj_ms).unwrap_or(0) > lat_thresh / 2
+                    });
+                    if conserva && feed_avanza && !stalled && !reloj_sin_evidencia && !posible_red_media {
                         // Con el feed avanzando y sin stall, conservar sólo
                         // ocurre con la edad por encima del umbral y red+reloj
                         // por debajo de su mitad: el exceso es de la cola local.
@@ -4058,7 +4193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Una red negativa es físicamente imposible: delata error de
                     // reloj, que hasta I-5 sube en silencio el umbral efectivo.
-                    red_negativa_seguida = if feed_avanza && red < 0 {
+                    red_negativa_seguida = if !reloj_sin_evidencia && feed_avanza && red < 0 {
                         red_negativa_seguida.saturating_add(1)
                     } else {
                         0
@@ -4225,6 +4360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &rt_handle_for_thread,
             Arc::new(exec.load().client().clone()),
             Arc::clone(&arena_real),
+            ventana_rtt_min,
         );
 
         // C-02 (Ola Ω57): Feed Spot-Futuro en vivo para StatArb y SDE continua OU
@@ -5908,10 +6044,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // LG-2: precio del último tick descartado por el filtro de salto, por moneda.
         let mut salto_pendiente: Vec<f64> = vec![0.0; quantum_arena::state::MAX_COINS];
         let mut msg_count: u64 = 0;
+        let histograma_latencia = flight_recorder::LzcntLogHistogram::new();
         // D-610: guardia de secuencia del libro, un estado por símbolo del
         // universo (misma indexación que `symbol_to_id`).
         let mut book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
-        let mut consecutive_slow_ticks = 0;
+        let mut consecutive_slow_ticks: u32 = 0;
         // CL-139 (C-F6): avisos con tope por tiempo, no por evento. Sin él,
         // LATENCY_PANIC escribía una línea por evento lento (≈ 3,7 GB/día a
         // 500 ev/s), LIQUIDATION REJECT una por liquidación rechazada y el
@@ -6189,10 +6326,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // sesión entraba en red+reloj como +2000 ms fantasma (mezcla de
             // épocas). El offset de pared (server_time_offset_ms) sigue
             // usándolo la firma de órdenes, que SÍ quiere la pared corregida.
-            let correccion_proyeccion = engine_real
-                .arena
-                .server_time_correction_ms
-                .load(Ordering::Relaxed);
+            let reloj = if ventana_rtt_min {
+                SINCRONIZADOR_NTP.evidencia_proyeccion()
+            } else {
+                None
+            };
+            let correccion_proyeccion = reloj.map_or_else(
+                || engine_real.arena.server_time_correction_ms.load(Ordering::Relaxed),
+                execution_engine::ntp::EvidenciaProyeccion::correccion_ms,
+            );
             // I-2b (Línea I): un solo instante para la edad total y para la
             // espera local; la edad se descompone en red+reloj y cola local.
             // Las decisiones de entrada siguen con la edad TOTAL: un dato
@@ -6207,6 +6349,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ahora_mono.saturating_duration_since(recibido_ws),
             );
             let latency_ms = edad.total_ms;
+            let edad_acotada = reloj.and_then(|reloj| {
+                let correcciones = reloj.correcciones_vigentes(ahora_mono)?;
+                let proyeccion = execution_engine::ntp::proyeccion_srv(
+                    epoch_baseline_ms,
+                    ahora_mono.saturating_duration_since(instant_baseline),
+                );
+                let edad = data_ingest::edad_feed::EdadAcotada::medir(
+                    event_time,
+                    proyeccion,
+                    correcciones,
+                    ahora_mono.saturating_duration_since(recibido_ws),
+                )?;
+                Some((edad, reloj))
+            });
+            let edad_para_freno = if ventana_rtt_min {
+                edad_acotada.map(|(edad, _)| edad.maxima.total_ms)
+            } else {
+                Some(latency_ms)
+            };
             estado_cola.registrar_espera_local(edad.espera_local_ms.max(0) as u64);
             let mut latency_panic = false;
 
@@ -6220,11 +6381,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // escriben sólo los eventos públicos (libro y trades). Con un lector
             // por categoría, una vela del lector de mercado borraría la marca de
             // stall que pone el lector público y ocultaría su corte.
-            if event_time > 0 && (is_trade || is_depth) {
+            let es_publico = is_trade || is_depth;
+            if es_publico && (event_time > 0 || ventana_rtt_min) {
                 engine_real
                     .arena
                     .last_ws_latency_ms
-                    .store(latency_ms.max(0) as u64, Ordering::Relaxed);
+                    .store(edad_para_freno.map_or(u64::MAX, |ms| ms.max(0) as u64), Ordering::Relaxed);
+            }
+            let muestra_publica = if event_time > 0 && es_publico {
                 engine_real
                     .arena
                     .last_ws_red_reloj_ms
@@ -6233,35 +6397,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .arena
                     .last_ws_espera_local_ms
                     .store(edad.espera_local_ms.max(0) as u64, Ordering::Relaxed);
-                engine_real
+                let secuencia = engine_real
                     .arena
                     .ws_eventos_publicos
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                Some(MuestraPublicaLatencia { secuencia, acotada: edad_acotada })
+            } else {
+                None
+            };
+            if let Some(publica) = &latencia_publica_acotada {
+                MuestraPublicaLatencia::publicar(publica, es_publico, muestra_publica);
+            }
+            if muestra_publica.is_some() {
                 quantum_arena::feed_health::clear();
             }
 
             let panic_threshold = engine_real.arena.config.latency_ms_panic_threshold.load(std::sync::atomic::Ordering::Relaxed) as i64;
 
             // Phase 4: Synthetic Volatility Kill Switch
-            if event_time > 0 && latency_ms > panic_threshold {
-                consecutive_slow_ticks += 1;
-            } else if event_time > 0 {
-                consecutive_slow_ticks = 0;
-            }
+            // T-3 (pedido 20261111-1540): la decisión vive en una función
+            // pura con pruebas (`edad_feed::decidir_freno_latencia`); misma
+            // regla de siempre: edad TOTAL contra el gen, racha de 10.
+            let freno = data_ingest::edad_feed::decidir_freno_latencia(
+                event_time > 0,
+                edad_para_freno,
+                panic_threshold,
+                consecutive_slow_ticks,
+            );
+            consecutive_slow_ticks = freno.racha;
+            latency_panic |= freno.vetar_entradas;
 
-            if consecutive_slow_ticks >= 10 {
-                latency_panic = true;
-                if consecutive_slow_ticks == 10 {
-                    if let Some(n) = aviso_kill_switch.admitir(instant_baseline.elapsed().as_millis() as u64) {
-                        telemetry_server::telemetry_log!("🚨 [KILL_SWITCH] Latencia > {}ms detectada por 10 ticks (última: red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Volatilidad Sintética activada. SCALP DESACTIVADO. (+{} rachas sin aviso desde el anterior)", panic_threshold, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
-                    }
+            if freno.armar_kill_switch {
+                if let Some(n) = aviso_kill_switch.admitir(instant_baseline.elapsed().as_millis() as u64) {
+                    telemetry_server::telemetry_log!("🚨 [KILL_SWITCH] Latencia > {}ms detectada por 10 ticks (última: red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Volatilidad Sintética activada. SCALP DESACTIVADO. (+{} rachas sin aviso desde el anterior)", panic_threshold, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
                 }
             }
 
-            if event_time > 0 && latency_ms > panic_threshold {
-                latency_panic = true;
+            if freno.evento_lento {
                 if let Some(n) = aviso_latencia.admitir(instant_baseline.elapsed().as_millis() as u64) {
-                    telemetry_server::telemetry_log!("⚠️ [LATENCY_PANIC] Delta = {}ms (>{panic_threshold}ms limit; red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Skiping O(1) Scalp execution. (+{} eventos lentos sin aviso desde el anterior)", latency_ms, edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
+                    telemetry_server::telemetry_log!("⚠️ [LATENCY_PANIC] Delta = {}ms (>{panic_threshold}ms limit; red+reloj {} ms, cola local {} ms, deriva del reloj {} ms). Skiping O(1) Scalp execution. (+{} eventos lentos sin aviso desde el anterior)", edad_para_freno.unwrap_or(latency_ms), edad.red_reloj_ms, edad.espera_local_ms, deriva_reloj_ms, n);
                 }
             }
 
@@ -6900,6 +7075,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &rt_handle,
                             Arc::new(new_exec_arc.client().clone()),
                             Arc::clone(&arena_real),
+                            ventana_rtt_min,
                         );
 
                         // CL-50b: la transición ya no re-suscribe el WS. Relee
@@ -7368,6 +7544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let apalancamiento_validado =
                             risk_engine::envio::apalancamiento_validado(nocional, margen);
 
+                        let mut techo_envolvente: Option<f64> = None;
                         if envelope_n < 30.0 {
                             // CABLEADOV7 §4: una observación por entrada dimensionada en bootstrap.
                             let _ = contar_bootstrap(&CONTADORES_DEMO, operable);
@@ -7376,6 +7553,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // ($5 USDT) no consuma más del margen presupuestado en una cuenta micro ($13 USDT).
                             exec_leverage = apalancamiento_validado.unwrap_or(5).clamp(1, 10);
                         } else if operable {
+                            let mut raw_techo_env = env_lev * cap_now;
+                            if raw_techo_env.is_finite()
+                                && raw_techo_env >= env_min_notional * (1.0 - 1e-12)
+                                && raw_techo_env < env_min_notional
+                            {
+                                raw_techo_env = env_min_notional;
+                            }
+                            techo_envolvente = Some(raw_techo_env);
                             // F1-061 (Ola Ω170): Unificación de autoridad de dimensionamiento.
                             // La cantidad (notional / qty) y margen son autoritativos del RiskEngine del core.
                             // La envolvente bayesiana (LCB + shrinkage + guard de ruina) actúa como supervisor
@@ -7492,6 +7677,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             is_high_confidence,
                             exec_leverage,
                             tesis_de_trayectoria,
+                            techo_envolvente,
                         ));
                     }
 
@@ -7502,8 +7688,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         is_high_confidence,
                         exec_leverage,
                         tesis_de_trayectoria,
+                        techo_envolvente,
                     ) in prepared_entries {
-                        let (final_is_long, _entry_price, final_qty, _, _) = reserved_entry.order;
+                        let (final_is_long, reserve_entry_price, final_qty, _, _) = reserved_entry.order;
                         let reservation = reserved_entry.reservation;
                         let parsed_sym_str = parsed_sym.to_string();
                         let entry_oms = Arc::clone(&oms_session);
@@ -7561,8 +7748,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let iceberg_threshold = engine_real.arena.config.iceberg_volume_threshold.load(Ordering::Relaxed);
                         let iceberg_slices = engine_real.arena.config.iceberg_slice_count.load(Ordering::Relaxed).max(2.0);
-                        let notional_volume = final_qty.abs() * current_price;
-                        let final_qty = final_qty.abs();
+                        let mut notional_volume = final_qty.abs() * current_price;
+                        let mut final_qty = final_qty.abs();
                         let entry_atr_pct = engine_real
                             .arena
                             .coins
@@ -7603,6 +7790,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // entrada ya ve el margen del exchange y ningún cierre del
                         // núcleo se intercala con el reajuste. El spawn sólo hace
                         // la E/S con el exchange.
+                        let mut tope_spawn_guard: Option<(
+                            risk_engine::tope_exposicion::TopeExposicion,
+                            f64,
+                            f64,
+                            f64,
+                            f64,
+                        )> = None;
                         let decision_envio: Option<u32> = 'envio: {
                             // CORR-T1: los dos primeros vetos previos al envío (envolvente y
                             // FEE-BREAKER), en su orden, en `veto_previo_al_envio` (probada en este
@@ -7633,6 +7827,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                                 rollback_positions(&engine_real.arena);
                                 break 'envio None;
+                            }
+
+                            let tope_exp = engine_real.risk_engine.tope_exposicion();
+                            if tope_exp != risk_engine::tope_exposicion::TopeExposicion::Apagado {
+                                let Some(spec) = quantum_arena::symbol_registry::try_spec(coin_id) else {
+                                    rollback_positions(&engine_real.arena);
+                                    break 'envio None;
+                                };
+                                let nocional_abierto =
+                                    risk_engine::tope_exposicion::nocional_abierto_sin_ranura(
+                                        &engine_real.arena,
+                                        coin_id,
+                                        reservation.slot,
+                                    );
+                                let capital_tope =
+                                    engine_real.arena.unified_capital.load(Ordering::Relaxed);
+                                let precio_entrada =
+                                    if reserve_entry_price.is_finite() && reserve_entry_price > 0.0 {
+                                        reserve_entry_price
+                                    } else {
+                                        current_price
+                                    };
+                                let min_notional_sym =
+                                    risk_engine::capital_regime::effective_min_notional(
+                                        spec.min_notional,
+                                    );
+                                match risk_engine::tope_exposicion::acotar_cantidad_envio_decimal(
+                                    risk_engine::tope_exposicion::RestriccionEnvio {
+                                        tope: tope_exp,
+                                        capital: capital_tope,
+                                        nocional_abierto,
+                                        qty_reservada: final_qty,
+                                        precio_riesgo: current_price,
+                                        precio_entrada,
+                                        techo_envolvente,
+                                        step_size: spec.step_size,
+                                        min_qty: spec.min_qty,
+                                        min_notional: min_notional_sym,
+                                    },
+                                    execution_engine::fixed_filter::try_count_decimals(spec.step_size),
+                                ) {
+                                    risk_engine::tope_exposicion::DecisionCantidad::SinCambio => {}
+                                    risk_engine::tope_exposicion::DecisionCantidad::Recortar(q_acotada) => {
+                                        final_qty = q_acotada;
+                                        notional_volume = final_qty * current_price;
+                                        engine_real.arena.coins[coin_id]
+                                            .positions
+                                            .get_slot(reservation.slot)
+                                            .quantity
+                                            .store(final_qty, Ordering::Relaxed);
+                                    }
+                                    risk_engine::tope_exposicion::DecisionCantidad::Vetar => {
+                                        telemetry_server::telemetry_err!(
+                                            "[TOPE-HOST] Entrada {} vetada antes del envio: excede cota/envolvente o cae bajo minimo ejecutable.",
+                                            parsed_sym_str
+                                        );
+                                        rollback_positions(&engine_real.arena);
+                                        break 'envio None;
+                                    }
+                                }
+                                tope_spawn_guard = Some((
+                                    tope_exp,
+                                    capital_tope,
+                                    nocional_abierto,
+                                    spec.min_qty,
+                                    precio_entrada,
+                                ));
                             }
 
                             // Sincronización Binance Leverage con Core Sizing y protección -2019 (D-382).
@@ -7690,6 +7951,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let (Some(_), Some((t_long, t_precio, t_magnitud, t_nocional, t_dur_ms))) =
                             (decision_envio, tesis_de_trayectoria)
                         {
+                            let nocional_audit = if tope_spawn_guard.is_some() {
+                                final_qty * t_precio
+                            } else {
+                                t_nocional
+                            };
                             trajectory_auditor.record_entry(
                                 coin_id,
                                 reservation.slot,
@@ -7698,7 +7964,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 t_precio,
                                 event_time as u64,
                                 t_magnitud,
-                                t_nocional,
+                                nocional_audit,
                                 t_dur_ms,
                             );
                         }
@@ -7742,6 +8008,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             let dyn_step_size = sym_filter.step_size;
                             let dyn_tick_size = sym_filter.tick_size;
+                            if let Some((
+                                tope_exp,
+                                capital_tope,
+                                nocional_abierto,
+                                spec_min_qty,
+                                precio_entrada,
+                            )) = tope_spawn_guard
+                            {
+                                let min_notional_vivo =
+                                    risk_engine::capital_regime::effective_min_notional(
+                                        sym_filter.min_notional,
+                                    );
+                                match risk_engine::tope_exposicion::acotar_cantidad_envio_decimal(
+                                    risk_engine::tope_exposicion::RestriccionEnvio {
+                                        tope: tope_exp,
+                                        capital: capital_tope,
+                                        nocional_abierto,
+                                        qty_reservada: final_qty,
+                                        precio_riesgo: current_price,
+                                        precio_entrada,
+                                        techo_envolvente,
+                                        step_size: dyn_step_size,
+                                        min_qty: spec_min_qty,
+                                        min_notional: min_notional_vivo,
+                                    },
+                                    execution_engine::fixed_filter::try_count_decimals(dyn_step_size),
+                                ) {
+                                    risk_engine::tope_exposicion::DecisionCantidad::SinCambio => {}
+                                    risk_engine::tope_exposicion::DecisionCantidad::Recortar(q_viva) => {
+                                        final_qty = q_viva;
+                                        notional_volume = final_qty * current_price;
+                                    }
+                                    risk_engine::tope_exposicion::DecisionCantidad::Vetar => {
+                                        telemetry_server::telemetry_err!(
+                                            "[TOPE-HOST] Entrada {} vetada tras filtro vivo: excede cota/envolvente o cae bajo minimo ejecutable.",
+                                            parsed_sym_str
+                                        );
+                                        if rollback_positions(&arena_clone) {
+                                            quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
 
                             // FMT-220/221: one named request and identity for every entry route.
                             // The dispatcher confirms leverage (including 1x) before submission;
@@ -7865,7 +8175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &parsed_sym_str,
                                         final_is_long,
                                         ejecutada.min(final_qty.abs()),
-                                        _entry_price,
+                                        reserve_entry_price,
                                     );
                                     if order_tp_price <= 0.0 || order_sl_price <= 0.0 {
                                         quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
@@ -8027,7 +8337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         &parsed_sym_str,
                                                         final_is_long,
                                                         cantidad_llenada,
-                                                        _entry_price,
+                                                        reserve_entry_price,
                                                     );
                                                     break;
                                                 }
@@ -8074,7 +8384,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 &parsed_sym_str,
                                                 final_is_long,
                                                 cantidad_llenada,
-                                                _entry_price,
+                                                reserve_entry_price,
                                             );
                                             quantum_arena::protection_health::mark_dirty();
                                         } else if !oco_success {
@@ -8315,7 +8625,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // FASE 8: Legacy process respawn removed in favor of in-memory Hot-Swap via PhaseOrchestrator.
             }
             if msg_count.is_multiple_of(5000) {
-                telemetry_server::telemetry_log!("⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns", total_fees, start.elapsed().as_nanos());
+                let latencia_ns = start.elapsed().as_nanos();
+                registrar_muestra_latencia(&histograma_latencia, latencia_ns);
+                telemetry_server::telemetry_log!(
+                    "⏱️ [TELEMETRY] Processed 5000 ticks/klines. Cumulative Fees: ${:.4}. Last tick: {} ns. Flight recorder: samples={} p99_est_ns={}",
+                    total_fees,
+                    latencia_ns,
+                    histograma_latencia.sample_count(),
+                    histograma_latencia.percentile(0.99),
+                );
 
                 // I-7: primero CONSUMIR las respuestas del borde anterior
                 // (aplicación diferida, sin bloquear: try_recv y nada más).
@@ -8983,6 +9301,122 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn flight_recorder_cuenta_muestras_de_telemetria() {
+        let histograma = flight_recorder::LzcntLogHistogram::new();
+        assert_eq!(histograma.sample_count(), 0);
+
+        registrar_muestra_latencia(&histograma, 0);
+        registrar_muestra_latencia(&histograma, 128);
+
+        assert_eq!(histograma.sample_count(), 2);
+        assert_eq!(histograma.max_latency_ns(), 128);
+
+        registrar_muestra_latencia(&histograma, u128::from(u64::MAX) + 1);
+
+        assert_eq!(histograma.sample_count(), 3);
+        assert_eq!(histograma.max_latency_ns(), u64::MAX);
+    }
+
+    #[test]
+    fn publico_sin_sello_tras_snapshot_consumido_veta_y_conserva_strikes() {
+        use data_ingest::edad_feed::{ciclo_strikes_acotado, decidir_freno_latencia, EdadAcotada};
+        use std::time::Duration;
+
+        const EPOCH: i64 = 1_794_000_000_000;
+        const UMBRAL: u64 = 3_141;
+        let base = Instant::now();
+        let recibido = base + Duration::from_millis(220);
+        let mut reloj = reloj_latencia_fixture::reloj_con_ventana_min(EPOCH, base);
+        reloj
+            .procesar(
+                EPOCH as u64,
+                EPOCH as u64,
+                (EPOCH + 110) as u64,
+                base,
+                recibido,
+            )
+            .unwrap();
+        let evidencia = reloj.evidencia_proyeccion().unwrap();
+        let anterior = EdadAcotada::medir(
+            EPOCH - 4_000,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(recibido).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let publica = Mutex::new(None);
+        let muestra = MuestraPublicaLatencia {
+            secuencia: 1,
+            acotada: Some((anterior, evidencia)),
+        };
+        MuestraPublicaLatencia::publicar(&publica, true, Some(muestra));
+        let consumida = publica.lock().unwrap().unwrap();
+        let previos = ciclo_strikes_acotado(
+            consumida.edad_vigente(evidencia, recibido),
+            UMBRAL,
+            false,
+            false,
+        )
+        .aplicar(1);
+        assert_eq!(previos, 2, "el snapshot anterior ya se consumio");
+
+        let despues = recibido
+            + Duration::from_millis(execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS);
+        MuestraPublicaLatencia::publicar(&publica, false, None);
+        assert!(publica
+            .lock()
+            .unwrap()
+            .unwrap()
+            .edad_vigente(evidencia, despues)
+            .is_some());
+
+        let sin_sello = EdadAcotada::medir(
+            0,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
+        );
+        let freno = decidir_freno_latencia(
+            false,
+            sin_sello.map(|edad| edad.maxima.total_ms),
+            UMBRAL as i64,
+            0,
+        );
+        assert!(freno.vetar_entradas);
+        MuestraPublicaLatencia::publicar(&publica, true, None);
+        let ultima = publica.lock().unwrap().unwrap();
+        let sin_eventos_nuevos = ultima.secuencia == consumida.secuencia;
+        assert!(sin_eventos_nuevos);
+        let edad = ultima.edad_vigente(evidencia, despues);
+        let strikes =
+            ciclo_strikes_acotado(edad, UMBRAL, false, sin_eventos_nuevos).aplicar(previos);
+        assert_eq!(
+            strikes, 2,
+            "reutilizar el snapshot lento sumaria el tercer strike"
+        );
+
+        let sana = EdadAcotada::medir(
+            EPOCH + 110,
+            EPOCH + 220,
+            evidencia.correcciones_vigentes(despues).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let nueva = MuestraPublicaLatencia {
+            secuencia: 2,
+            acotada: Some((sana, evidencia)),
+        };
+        MuestraPublicaLatencia::publicar(&publica, true, Some(nueva));
+        let ultima = publica.lock().unwrap().unwrap();
+        let edad = ultima.edad_vigente(evidencia, despues);
+        assert_eq!(
+            ciclo_strikes_acotado(edad, UMBRAL, false, ultima.secuencia == consumida.secuencia)
+                .aplicar(strikes),
+            0
+        );
+    }
 
     /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo
     /// suspendido (la decisión de envío del host revierte y hace `break 'envio None`), sólo
@@ -9969,3 +10403,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "god_engine/reloj_latencia_fixture.rs"]
+mod reloj_latencia_fixture;

@@ -48,6 +48,7 @@ data-pipeline = { path = "crates/data-pipeline" }
 evolution-engine = { path = "crates/evolution-engine" }
 dark-alpha-engine = { path = "crates/dark-alpha-engine" }
 telemetry-server = { path = "crates/telemetry-server" }
+flight-recorder = { path = "crates/flight-recorder" }
 graph-architecture = { version = "0.1.0", path = "crates/graph-architecture" }
 omniscient-registry = { path = "crates/omniscient-registry" }
 strategy-core = { path = "crates/strategy-core" }
