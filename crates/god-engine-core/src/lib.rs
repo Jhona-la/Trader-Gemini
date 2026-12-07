@@ -2574,6 +2574,7 @@ impl GodEngineCore {
         tensor_orchestrator.add_strategy(Box::new(
             strategy_core::yang_mills_gauge::YangMillsGaugeEngine::new(n_coins),
         ));
+        tensor_orchestrator.add_strategy(Box::new(strategy_core::KahlerHodgeEngine::new(n_coins)));
         // REV-5: Registrar NavierStokesManifoldEngine y FeynmanPropagatorEngine en el orquestador central
         tensor_orchestrator.add_strategy(Box::new(
             signal_engine::navier_stokes_manifold::NavierStokesManifoldEngine::new(),
