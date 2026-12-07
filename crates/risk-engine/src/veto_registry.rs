@@ -147,6 +147,18 @@ pub const REGISTRO_VETOS: &[EntradaVeto] = &[
         deuda: Some("CL-108 guarda el recuento de cierres y la evidencia por moneda entre reinicios (estado_aprendido.json). Ola Ω193 erradica la inalcanzabilidad del SPRT, invierte la regularización Bayesiana en k y elimina allocs en resolve_max_cierres_sonda"),
     },
     EntradaVeto {
+        id: "V-RISK-008",
+        nombre: "tope_exposicion",
+        causa: "ARRANQUE-FRIO (arreglo 2 r2): con TG_APALANCAMIENTO_MAX_TAMANO = L, la suma de nocionales abiertos mas la orden nueva no pasa de L*capital. RiskEngine recorta alineado al lote a precio de riesgo y veta bajo minimo antes de reservar; el host acota la cantidad enviada por min(reserva, cota disponible, techo de envolvente) considerando precio de riesgo y entrada, y veta con rollback si cae bajo el minimo ejecutable. Invalido o no Unicode: falla cerrado. Apagado: bit a bit identico a M en todo el flujo",
+        fuente_umbral: "configuración del operador (TG_APALANCAMIENTO_MAX_TAMANO, apagada por defecto); sin derivar",
+        datos: "|qty|*precio actual de posiciones abiertas (excluyendo ranura propia en host) + reserva + unified_capital + filtro de lote (stepSize, minQty, min_notional) y techo de envolvente",
+        responsable: "Autor agy (r2 sobre N1 codex, 20261206-2015-agy-fix-arranque-frio-r2), 2026-12-06",
+        clase: ClaseVeto::RiesgoDuro,
+        estado: EstadoVeto::Activo,
+        test: Some("tope_recortada_bajo_el_minimo_se_veta"),
+        deuda: Some("no lee precio de liquidacion del exchange ni ordenes en vuelo sin ranura"),
+    },
+    EntradaVeto {
         id: "V-LOGIC-001",
         nombre: "viabilidad (D-755)",
         causa: "σ(τ)−fricción no supera el spread: la geometría es inviable físicamente",
@@ -582,6 +594,7 @@ macro_rules! corpus_contratos {
         c.push_str(include_str!("../tests/cf4_sonda_unica.rs"));
         c.push_str(include_str!("../tests/cf4_freno_duro.rs"));
         c.push_str(include_str!("../tests/cf4_freno_estrategia.rs"));
+        c.push_str(include_str!("../tests/tope_exposicion_contract.rs"));
         c.push_str(include_str!("../../god-engine-core/tests/resonancia_simetrica_contract.rs"));
         c
     }};
