@@ -912,7 +912,7 @@ pub struct ChromodynamicGaugeSu3Reader {
 
 impl strategy_core::QuantumStrategy for ChromodynamicGaugeSu3Reader {
     fn name(&self) -> &str {
-        "ChromodynamicGaugeSu3Engine"
+        "ChromodynamicGaugeSu3Reader"
     }
     fn init(
         &mut self,
@@ -2592,6 +2592,9 @@ impl GodEngineCore {
             signal_engine::feynman_propagator::FeynmanPropagatorEngine::new(),
         ));
         tensor_orchestrator.add_strategy(Box::new(crate::ChromodynamicGaugeSu3Reader::default()));
+        tensor_orchestrator.add_strategy(Box::new(
+            strategy_core::chromodynamic_gauge_su3::ChromodynamicGaugeSu3Engine::default(),
+        ));
         tensor_orchestrator.add_strategy(Box::new(crate::DonaldsonThomasQuantumReader::default()));
         tensor_orchestrator.add_strategy(Box::new(crate::KitaevQuantumDoubleReader::default()));
 
