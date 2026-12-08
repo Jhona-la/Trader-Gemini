@@ -3481,9 +3481,12 @@ impl GodEngineCore {
         combined[37] = cur_obi;
         combined[38] = (combined[34] * 10.0).tanh();
         combined[39] = (combined[35] * 100.0).min(5.0);
-        // [40] MUERTA (segunda slot fear_greed sin productor) — era el
-        // literal 0.50: servía "neutralidad" inventada al NN.
-        combined[40] = 0.0;
+        // [40] DVOL de Deribit para BTC, desde omni[40].
+        combined[40] = if omni_features[40].is_finite() {
+            (omni_features[40] / 50.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
         // F1-038 (Ola Ω201): Erradicadas constantes plausibles de fallback (1.04, 1.02, 1.00, 0.75, 1.0);
         // se sirve 0.0 estricto (ausencia de dato) cumpliendo C-02 en lugar de inventar neutralidad macro.
         combined[41] = if omni_features.len() > 21 && omni_features[21] > 0.0 {
@@ -15470,9 +15473,12 @@ mod ml1_recortes_bit_a_bit_tests {
         combined[37] = cur_obi;
         combined[38] = (combined[34] * 10.0).tanh();
         combined[39] = (combined[35] * 100.0).min(5.0);
-        // [40] MUERTA (segunda slot fear_greed sin productor) — era el
-        // literal 0.50: servía "neutralidad" inventada al NN.
-        combined[40] = 0.0;
+        // [40] DVOL de Deribit para BTC, desde omni[40].
+        combined[40] = if omni_features[40].is_finite() {
+            (omni_features[40] / 50.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
         // F1-038 (Ola Ω201): Erradicadas constantes plausibles de fallback (1.04, 1.02, 1.00, 0.75, 1.0);
         // se sirve 0.0 estricto (ausencia de dato) cumpliendo C-02 en lugar de inventar neutralidad macro.
         combined[41] = if omni_features.len() > 21 && omni_features[21] > 0.0 {
@@ -15795,6 +15801,8 @@ mod ml1_recortes_bit_a_bit_tests {
                     (next_unit_f64(&mut seed) - 0.2) * 10000.0
                 };
             }
+
+            omni[40] = 60.0;
 
             let antiguo = build_54d_tensor_antiguo(&core, 0, bid_q, ask_q, price, &omni);
             let swing_feats = core.feature_engines[0].get_universal_features();

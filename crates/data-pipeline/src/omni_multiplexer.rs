@@ -139,7 +139,7 @@ impl OmniState {
             cme_gap_proximity: AtomicU64::new(0.0_f64.to_bits()),
             spot_futures_arb_spread: AtomicU64::new(0.0_f64.to_bits()),
             order_flow_imbalance: AtomicU64::new(0.0_f64.to_bits()),
-            dvol_index: AtomicU64::new(50.0_f64.to_bits()),
+            dvol_index: AtomicU64::new(0.0_f64.to_bits()),
             options_25_delta_skew: AtomicU64::new(0.0_f64.to_bits()),
             put_call_ratio: AtomicU64::new(0.8_f64.to_bits()),
             max_pain_price: AtomicU64::new(0.0_f64.to_bits()),
@@ -1293,32 +1293,42 @@ fn es_csv_dvol_mensual(nombre: &str) -> bool {
 }
 
 /// Una pasada del productor: lee la última fila del CSV más nuevo de `carpeta` y
-/// publica `dvol_index` sólo si es fresca y legible. Si no, no toca el slot.
+/// Publica el slot solo con dato fresco y legible; ante error lo limpia a cero.
 pub fn publicar_dvol(
     state: &OmniState,
     carpeta: &Path,
     ahora_ms: u64,
 ) -> Result<f64, DvolNoPublicado> {
-    let Some(csv) = csv_dvol_mas_reciente(carpeta) else {
-        return Err(DvolNoPublicado::SinArchivo);
-    };
-    // shortcut: lee el CSV mensual entero (1.9 MB en 202611); pasar a cola si crece.
-    let bytes = std::fs::read(&csv).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            DvolNoPublicado::SinArchivo
-        } else {
-            DvolNoPublicado::Ilegible
+    let resultado = (|| -> Result<f64, DvolNoPublicado> {
+        let Some(csv) = csv_dvol_mas_reciente(carpeta) else {
+            return Err(DvolNoPublicado::SinArchivo);
+        };
+        // shortcut: lee el CSV mensual entero (1.9 MB en 202611); pasar a cola si crece.
+        let bytes = std::fs::read(&csv).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DvolNoPublicado::SinArchivo
+            } else {
+                DvolNoPublicado::Ilegible
+            }
+        })?;
+        dvol_de_csv(&bytes, ahora_ms)
+    })();
+
+    match resultado {
+        Ok(valor) => {
+            state.dvol_index.store(valor.to_bits(), Ordering::Relaxed);
+            Ok(valor)
         }
-    })?;
-    let valor = dvol_de_csv(&bytes, ahora_ms)?;
-    state.dvol_index.store(valor.to_bits(), Ordering::Relaxed);
-    Ok(valor)
+        Err(error) => {
+            state.dvol_index.store(0.0_f64.to_bits(), Ordering::Relaxed);
+            Err(error)
+        }
+    }
 }
 
 /// Productor vivo de `dvol_index` desde el CSV local de Deribit (guion 170). No
-/// llama a ninguna API: cada 60 s lee la última fila del índice y la publica si
-/// es fresca; si tiene más de 30 min o no se puede leer, no publica y lo deja
-/// dicho en el registro.
+/// consulta API externa: cada 60 s lee la fila mas reciente del indice.
+/// Si no hay dato fresco, limpia el slot y registra el fallo.
 pub async fn run_dvol_csv_poller(state: Arc<OmniState>) {
     let mut ticker = interval(Duration::from_secs(60));
     let carpeta = carpeta_externas();
@@ -1342,7 +1352,7 @@ pub async fn run_dvol_csv_poller(state: Arc<OmniState>) {
             Err(motivo) => {
                 fallos += 1;
                 if fallos == 1 || fallos.is_multiple_of(15) {
-                    println!("⚠️ [DVOL] no publica ({motivo:?}); el slot conserva su último valor");
+                    println!("[DVOL] no publica ({motivo:?}); el slot vuelve a cero");
                 }
             }
         }
@@ -2159,7 +2169,9 @@ mod tests {
         fn dvol_fila_vieja_no_publica() {
             let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "88.27");
             let csv = CsvDvol::nueva("vieja", &filas);
+            let previa = CsvDvol::nueva("previa", &fila_dvol(AHORA_MS - 60_000, "88.27"));
             let state = OmniState::new();
+            assert_eq!(publicar_dvol(&state, &previa.0, AHORA_MS), Ok(88.27));
             assert_eq!(
                 publicar_dvol(&state, &csv.0, AHORA_MS),
                 Err(DvolNoPublicado::Vieja {
@@ -2168,8 +2180,8 @@ mod tests {
             );
             assert_eq!(
                 state.get_features()[40].to_bits(),
-                50.0_f64.to_bits(),
-                "el slot conserva su valor"
+                0.0_f64.to_bits(),
+                "sin fila fresca, el slot vuelve a cero"
             );
             // Límite aplicable: 30 min exactos todavía publica; un milisegundo más, no.
             let limite = AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS;
@@ -2200,7 +2212,7 @@ mod tests {
                 Err(DvolNoPublicado::SinArchivo)
             );
             let _ = std::fs::remove_dir_all(&vacia);
-            assert_eq!(state.get_features()[40].to_bits(), 50.0_f64.to_bits());
+            assert_eq!(state.get_features()[40].to_bits(), 0.0_f64.to_bits());
         }
 
         #[test]
@@ -2225,7 +2237,7 @@ mod tests {
                 );
                 assert_eq!(
                     state.get_features()[40].to_bits(),
-                    50.0_f64.to_bits(),
+                    0.0_f64.to_bits(),
                     "{nombre}"
                 );
             }
