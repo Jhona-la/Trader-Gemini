@@ -79,9 +79,13 @@ pub struct OmniState {
     pub taker_ratio_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
     /// Funding de OKX de BTC-USDT-SWAP desde el CSV local del guion
     /// `172_externas_diarias` (productor `run_funding_okx_csv_poller`). Es de
-    /// OTRO venue que `agg_funding_rate` (Binance): no entra en las 54 features
-    /// y ningún lector lo consume todavía. NaN = aún sin fila publicada.
-    pub okx_funding_rate: AtomicU64,
+    /// OTRO venue que `agg_funding_rate` (Binance): se sirve en el slot 13 de
+    /// `get_features` (antes `long_short_ratio`, muerto: sin productor ni
+    /// lector) sólo mientras la fila publicada siga dentro de
+    /// `FUNDING_MAX_ANTIGUEDAD_MS`.
+    /// La tasa y la hora de su fila están protegidas juntas para que el
+    /// consumidor no mezcle publicaciones. NaN y 0 = aún sin fila publicada.
+    pub okx_funding_slot: std::sync::RwLock<(u64, u64)>,
 }
 
 impl Default for OmniState {
@@ -154,7 +158,7 @@ impl OmniState {
             first_funding_sync: std::sync::atomic::AtomicBool::new(true),
             ls_account_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
             taker_ratio_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
-            okx_funding_rate: AtomicU64::new(f64::NAN.to_bits()),
+            okx_funding_slot: std::sync::RwLock::new((f64::NAN.to_bits(), 0)),
         }
     }
 
@@ -188,6 +192,7 @@ impl OmniState {
         // silenciosamente. El contrato lxxv... no, el contrato
         // xcv_dims_cross_exchange_muertas_por_contrato (tests/) fija este
         // comportamiento.
+        let (okx_funding_rate_bits, okx_funding_fila_ms) = *self.okx_funding_slot.read().unwrap();
         let mut feats = [
             0.0, // Referencia base Binance Spot (retorno relativo = 0.0)
             norm_spread(self.binance_futures.load(Ordering::Relaxed)),
@@ -202,7 +207,10 @@ impl OmniState {
             f64::from_bits(self.binance_liquidations.load(Ordering::Relaxed)),
             f64::from_bits(self.agg_funding_rate.load(Ordering::Relaxed)),
             f64::from_bits(self.agg_open_interest.load(Ordering::Relaxed)),
-            f64::from_bits(self.long_short_ratio.load(Ordering::Relaxed)),
+            // [13] funding de OKX: el slot era `long_short_ratio`, muerto (sin
+            // productor ni lector); sirve la tasa de OTRO venue con la guarda
+            // de frescura del poller. Ver `funding_okx_en_slot`.
+            funding_okx_en_slot(okx_funding_rate_bits, okx_funding_fila_ms, ms_desde_epoca()),
             f64::from_bits(self.fear_greed_index.load(Ordering::Relaxed)),
             f64::from_bits(self.altcoin_dominance.load(Ordering::Relaxed)),
             f64::from_bits(self.mempool_congestion.load(Ordering::Relaxed)),
@@ -601,7 +609,14 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
     async fn yahoo_last_close(symbol: &str) -> Option<(u64, f64)> {
         let url = url_chart_yahoo(symbol);
         let out = tokio::process::Command::new("curl")
-            .args(["-s", "-m", "20", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", &url])
+            .args([
+                "-s",
+                "-m",
+                "20",
+                "-A",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                &url,
+            ])
             .output()
             .await
             .ok()?;
@@ -1008,6 +1023,16 @@ fn columnas(f: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
 /// cabecera deja el archivo en [`FundingNoPublicado::Ilegible`]: no se
 /// publica una tasa dudosa ni se cae a una fila anterior.
 pub fn funding_okx_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, FundingNoPublicado> {
+    funding_okx_de_csv_con_fila(csv, ahora_ms).map(|(_, tasa)| tasa)
+}
+
+/// Igual que [`funding_okx_de_csv`], pero devuelve además la hora de la fila
+/// publicada: es la magnitud que mide [`FUNDING_MAX_ANTIGUEDAD_MS`] y la que
+/// sella en `okx_funding_slot`.
+fn funding_okx_de_csv_con_fila(
+    csv: &[u8],
+    ahora_ms: u64,
+) -> Result<(u64, f64), FundingNoPublicado> {
     let mut filas = csv
         .split(|&b| b == b'\n')
         .map(|f| f.strip_suffix(b"\r").unwrap_or(f));
@@ -1051,12 +1076,12 @@ pub fn funding_okx_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, FundingNoPub
     if edad_ms > FUNDING_MAX_ANTIGUEDAD_MS {
         return Err(FundingNoPublicado::Vieja { edad_ms });
     }
-    Ok(valor)
+    Ok((fila_ms, valor))
 }
 
 /// Una pasada del productor: lee el CSV del instrumento bajo
-/// `carpeta/okx_funding` y publica `okx_funding_rate` sólo si la fila más
-/// reciente es fresca y legible. Si no, no toca el átomo.
+/// `carpeta/okx_funding` y publica la pareja de `okx_funding_slot` sólo si la
+/// fila más reciente es fresca y legible. Si no, no cambia la pareja.
 pub fn publicar_funding_okx(
     state: &OmniState,
     carpeta: &Path,
@@ -1073,14 +1098,36 @@ pub fn publicar_funding_okx(
             FundingNoPublicado::Ilegible
         }
     })?;
-    let valor = funding_okx_de_csv(&bytes, ahora_ms)?;
-    state
-        .okx_funding_rate
-        .store(valor.to_bits(), Ordering::Relaxed);
+    let (fila_ms, valor) = funding_okx_de_csv_con_fila(&bytes, ahora_ms)?;
+    *state.okx_funding_slot.write().unwrap() = (valor.to_bits(), fila_ms);
     Ok(valor)
 }
 
-/// Productor vivo de `okx_funding_rate` desde el CSV local de OKX (guion
+/// Reloj del proceso en milisegundos desde la época. 0 sólo si el reloj no se
+/// puede leer (antes de 1970): sin reloj no se acredita frescura.
+fn ms_desde_epoca() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Valor que el slot de funding de OKX sirve en `get_features`: los bits de la
+/// tasa, o `0.0` (ausencia) si no son finitos, si no hay fila sellada o si la
+/// fila tiene más de [`FUNDING_MAX_ANTIGUEDAD_MS`]. La ventana es la MISMA del
+/// poller: el slot no inventa una frescura distinta.
+fn funding_okx_en_slot(valor_bits: u64, fila_ms: u64, ahora_ms: u64) -> f64 {
+    let valor = f64::from_bits(valor_bits);
+    if !valor.is_finite() || fila_ms == 0 || ahora_ms == 0 {
+        return 0.0;
+    }
+    if ahora_ms.saturating_sub(fila_ms) > FUNDING_MAX_ANTIGUEDAD_MS {
+        return 0.0;
+    }
+    valor
+}
+
+/// Productor vivo del slot de OKX desde el CSV local (guion
 /// `172_externas_diarias`). No llama a ninguna API: cada 60 s lee la fila más
 /// reciente y la publica si tiene a lo sumo 9 h; si es más vieja, está
 /// adelantada o no se puede leer, no publica y lo deja dicho en el registro.
@@ -1110,7 +1157,7 @@ pub async fn run_funding_okx_csv_poller(state: Arc<OmniState>) {
             Err(motivo) => {
                 fallos += 1;
                 if fallos == 1 || fallos.is_multiple_of(15) {
-                    println!("⚠️ [FUNDING OKX] no publica ({motivo:?}); el átomo conserva su último valor");
+                    println!("⚠️ [FUNDING OKX] no publica ({motivo:?}); la pareja conserva su último valor");
                 }
             }
         }
@@ -1753,7 +1800,7 @@ mod tests {
                 Ok(-0.0001071829808715)
             );
             assert_eq!(
-                state.okx_funding_rate.load(Ordering::Relaxed),
+                state.okx_funding_slot.read().unwrap().0,
                 (-0.0001071829808715_f64).to_bits()
             );
         }
@@ -1770,8 +1817,8 @@ mod tests {
                 })
             );
             assert!(
-                f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan(),
-                "el átomo sigue sin publicar"
+                f64::from_bits(state.okx_funding_slot.read().unwrap().0).is_nan(),
+                "la pareja sigue sin publicar"
             );
             // Límite aplicable: 9 h exactas todavía publica; un milisegundo más, no.
             let limite = AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS;
@@ -1809,7 +1856,7 @@ mod tests {
                 Err(FundingNoPublicado::SinArchivo)
             );
             let _ = std::fs::remove_dir_all(&vacia);
-            assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
+            assert!(f64::from_bits(state.okx_funding_slot.read().unwrap().0).is_nan());
         }
 
         #[test]
@@ -1820,7 +1867,7 @@ mod tests {
                 publicar_funding_okx(&state, &csv.0, AHORA_MS),
                 Err(FundingNoPublicado::Adelantada { adelanto_ms: 1 })
             );
-            assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
+            assert!(f64::from_bits(state.okx_funding_slot.read().unwrap().0).is_nan());
             // Límite aplicable: una fila que vence justo ahora todavía publica.
             assert_eq!(
                 funding_okx_de_csv(
@@ -1859,7 +1906,7 @@ mod tests {
                     "{nombre}"
                 );
                 assert!(
-                    f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan(),
+                    f64::from_bits(state.okx_funding_slot.read().unwrap().0).is_nan(),
                     "{nombre}"
                 );
             }
@@ -1910,6 +1957,153 @@ mod tests {
                 Err(FundingNoPublicado::Vieja {
                     edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
                 })
+            );
+        }
+
+        /// El funding de OKX llega al slot 13 de `get_features` sólo con la
+        /// fila fresca: sin fila, vieja o no finita el slot sirve 0.0 y los
+        /// otros 53 slots no cambian.
+        #[test]
+        fn funding_okx_llega_al_slot_13_solo_con_fila_fresca() {
+            const SLOT: usize = 13;
+            let state = OmniState::new();
+            let base = state.get_features();
+            assert_eq!(
+                base[SLOT].to_bits(),
+                0.0_f64.to_bits(),
+                "sin fila el slot es 0.0"
+            );
+
+            // El productor sella la hora de la FILA, no la del sondeo.
+            let fila_ms = AHORA_MS - 3 * 3_600_000;
+            let tasa = -0.0001071829808715_f64;
+            let csv = CsvFundingOkx::nueva(
+                "slot_fresco",
+                &fila_funding_okx(fila_ms, "-0.0001071829808715"),
+            );
+            assert_eq!(publicar_funding_okx(&state, &csv.0, AHORA_MS), Ok(tasa));
+            assert_eq!(
+                state.okx_funding_slot.read().unwrap().1,
+                fila_ms,
+                "el sello es la hora de la fila"
+            );
+
+            // Fresco: una fila de hace 3 h está dentro de la ventana del poller.
+            let ahora = ms_desde_epoca();
+            assert!(ahora > 0, "reloj del proceso");
+            assert_eq!(
+                funding_okx_en_slot(tasa.to_bits(), ahora - 3 * 3_600_000, ahora).to_bits(),
+                tasa.to_bits(),
+                "con dato fresco el slot lo trae"
+            );
+            // Viejo: un milisegundo más que la ventana del poller: 0.0.
+            assert_eq!(
+                funding_okx_en_slot(tasa.to_bits(), ahora - FUNDING_MAX_ANTIGUEDAD_MS - 1, ahora)
+                    .to_bits(),
+                0.0_f64.to_bits(),
+                "viejo: 0.0"
+            );
+            // Borde: la ventana es la misma del poller, inclusive.
+            assert_eq!(
+                funding_okx_en_slot(tasa.to_bits(), ahora - FUNDING_MAX_ANTIGUEDAD_MS, ahora)
+                    .to_bits(),
+                tasa.to_bits(),
+                "el límite se sirve"
+            );
+            // Sin sello y no finito: ausencia, no un cero con forma de dato.
+            assert_eq!(
+                funding_okx_en_slot(tasa.to_bits(), 0, ahora).to_bits(),
+                0.0_f64.to_bits()
+            );
+            assert_eq!(
+                funding_okx_en_slot(f64::NAN.to_bits(), ahora, ahora).to_bits(),
+                0.0_f64.to_bits()
+            );
+
+            // En el vector: con sello fresco sólo cambia el slot 13.
+            let tasa_bits = state.okx_funding_slot.read().unwrap().0;
+            *state.okx_funding_slot.write().unwrap() = (tasa_bits, ms_desde_epoca());
+            let con_fila = state.get_features();
+            assert_eq!(con_fila[SLOT].to_bits(), tasa.to_bits());
+            let distintos: Vec<usize> = (0..con_fila.len())
+                .filter(|&i| con_fila[i].to_bits() != base[i].to_bits())
+                .collect();
+            assert_eq!(distintos, vec![SLOT], "sólo el slot de funding cambia");
+        }
+
+        #[test]
+        fn get_features_never_serves_expired_rate_with_fresh_seal() {
+            const SLOT: usize = 13;
+            const ITERATIONS: usize = 10_000;
+            let ahora_ms = ms_desde_epoca();
+            let fila_vencida_ms = ahora_ms.saturating_sub(FUNDING_MAX_ANTIGUEDAD_MS + 1);
+            assert!(fila_vencida_ms > 0, "reloj del proceso");
+            let tasa_vencida = -0.0007_f64;
+            let tasa_fresca = -0.0002_f64;
+            let fila_fresca_ms = ahora_ms;
+            let state = Arc::new(OmniState::new());
+            *state.okx_funding_slot.write().unwrap() = (tasa_vencida.to_bits(), fila_vencida_ms);
+            let csv = CsvFundingOkx::nueva(
+                "intercalado_concurrente",
+                &fila_funding_okx(fila_fresca_ms, "-0.0002"),
+            );
+            let inicio = Arc::new(std::sync::Barrier::new(3));
+            let primera_lectura = Arc::new(std::sync::Barrier::new(2));
+            let lecturas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (terminado, lector_terminado) = std::sync::mpsc::channel();
+
+            let lector_state = Arc::clone(&state);
+            let lector_inicio = Arc::clone(&inicio);
+            let lector_primera_lectura = Arc::clone(&primera_lectura);
+            let lector_lecturas = Arc::clone(&lecturas);
+            let lector = std::thread::spawn(move || {
+                lector_inicio.wait();
+                assert_eq!(
+                    lector_state.get_features()[SLOT].to_bits(),
+                    0.0_f64.to_bits()
+                );
+                lector_primera_lectura.wait();
+                while matches!(
+                    lector_terminado.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
+                    let tasa = lector_state.get_features()[SLOT];
+                    lector_lecturas.fetch_add(1, Ordering::Relaxed);
+                    assert!(
+                        tasa.to_bits() == 0.0_f64.to_bits()
+                            || tasa.to_bits() == tasa_fresca.to_bits(),
+                        "tasa vencida servida con sello fresco: {tasa}"
+                    );
+                }
+            });
+
+            let escritor_state = Arc::clone(&state);
+            let escritor_inicio = Arc::clone(&inicio);
+            let escritor_primera_lectura = Arc::clone(&primera_lectura);
+            let ruta_csv = csv.0.clone();
+            let escritor = std::thread::spawn(move || {
+                escritor_inicio.wait();
+                escritor_primera_lectura.wait();
+                for _ in 0..ITERATIONS {
+                    *escritor_state.okx_funding_slot.write().unwrap() =
+                        (tasa_vencida.to_bits(), fila_vencida_ms);
+                    std::thread::yield_now();
+                    assert_eq!(
+                        publicar_funding_okx(&escritor_state, &ruta_csv, ahora_ms),
+                        Ok(tasa_fresca)
+                    );
+                }
+                terminado.send(()).expect("lector de terminación");
+            });
+
+            inicio.wait();
+            let resultado_escritor = escritor.join();
+            let resultado_lector = lector.join();
+            resultado_escritor.expect("publicador se une");
+            resultado_lector.expect("lector se une");
+            assert!(
+                lecturas.load(Ordering::Relaxed) > 0,
+                "el lector observa publicaciones"
             );
         }
 
