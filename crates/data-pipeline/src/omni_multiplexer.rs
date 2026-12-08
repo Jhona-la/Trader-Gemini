@@ -192,7 +192,10 @@ impl OmniState {
         // silenciosamente. El contrato lxxv... no, el contrato
         // xcv_dims_cross_exchange_muertas_por_contrato (tests/) fija este
         // comportamiento.
-        let (okx_funding_rate_bits, okx_funding_fila_ms) = *self.okx_funding_slot.read().unwrap();
+        let (okx_funding_rate_bits, okx_funding_fila_ms) = *self
+            .okx_funding_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut feats = [
             0.0, // Referencia base Binance Spot (retorno relativo = 0.0)
             norm_spread(self.binance_futures.load(Ordering::Relaxed)),
@@ -1099,7 +1102,10 @@ pub fn publicar_funding_okx(
         }
     })?;
     let (fila_ms, valor) = funding_okx_de_csv_con_fila(&bytes, ahora_ms)?;
-    *state.okx_funding_slot.write().unwrap() = (valor.to_bits(), fila_ms);
+    *state
+        .okx_funding_slot
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = (valor.to_bits(), fila_ms);
     Ok(valor)
 }
 
