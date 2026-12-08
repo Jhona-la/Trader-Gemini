@@ -37,6 +37,9 @@ pub struct Position {
     pub quantity: AtomicF64,
     pub margin_used: AtomicF64,
     pub entry_time_ms: AtomicU64,
+    /// Marca de ejecución del venue de la generación actual, si se acreditó.
+    pub marca_fill_entrada_ms: AtomicU64,
+    pub sesion_fill_entrada: AtomicU64,
     pub trailing_phase: std::sync::atomic::AtomicU8,
     pub mfe_atr: AtomicF64,
     pub max_pnl_pct: AtomicF64,
@@ -145,6 +148,8 @@ impl Default for Position {
             quantity: AtomicF64::new(0.0),
             margin_used: AtomicF64::new(0.0),
             entry_time_ms: AtomicU64::new(0),
+            marca_fill_entrada_ms: AtomicU64::new(0),
+            sesion_fill_entrada: AtomicU64::new(0),
             trailing_phase: std::sync::atomic::AtomicU8::new(0),
             mfe_atr: AtomicF64::new(0.0),
             max_pnl_pct: AtomicF64::new(0.0),
@@ -354,6 +359,8 @@ impl Position {
         self.quantity.store(safe_qty, Ordering::Relaxed);
         self.margin_used.store(safe_margin, Ordering::Relaxed);
         self.entry_time_ms.store(current_time_ms, Ordering::Relaxed);
+        self.marca_fill_entrada_ms.store(0, Ordering::Relaxed);
+        self.sesion_fill_entrada.store(0, Ordering::Relaxed);
         self.trailing_phase.store(0, Ordering::Relaxed);
         self.mfe_atr.store(0.0, Ordering::Relaxed);
         self.max_pnl_pct.store(0.0, Ordering::Relaxed);
@@ -614,6 +621,21 @@ impl Position {
         result
     }
 
+    /// Acredita el margen de una generación ya confirmada. Hasta entonces F2 lo retiene.
+    pub fn acreditar_margen_generation(&self, generation: u64, marca: u64, sesion: u64) {
+        self.lock_transition();
+        if marca > 0
+            && self.generation.load(Ordering::Acquire) == generation
+            && self.is_open.load(Ordering::Acquire)
+            && self.exchange_confirmed.load(Ordering::Acquire)
+            && self.marca_fill_entrada_ms.load(Ordering::Relaxed) == 0
+        {
+            self.sesion_fill_entrada.store(sesion, Ordering::Relaxed);
+            self.marca_fill_entrada_ms.store(marca, Ordering::Release);
+        }
+        self.unlock_transition();
+    }
+
     /// CL-44b (ADR-0015): un aplanado total cerró en el exchange la ocupante
     /// sin pasar por esta ranura. Retira su confirmación bajo el cerrojo de
     /// transición, para que el cierre local posterior sea papel (no aprende)
@@ -685,6 +707,8 @@ impl Position {
         self.margin_used.store(0.0, Ordering::Relaxed);
         self.entry_fee.store(0.0, Ordering::Relaxed);
         self.entry_time_ms.store(0, Ordering::Relaxed);
+        self.marca_fill_entrada_ms.store(0, Ordering::Relaxed);
+        self.sesion_fill_entrada.store(0, Ordering::Relaxed);
         self.trailing_phase.store(0, Ordering::Relaxed);
         self.mfe_atr.store(0.0, Ordering::Relaxed);
         self.max_pnl_pct.store(0.0, Ordering::Relaxed);

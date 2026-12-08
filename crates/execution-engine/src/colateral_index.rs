@@ -108,12 +108,52 @@ impl fmt::Display for ErrorColateral {
 
 impl std::error::Error for ErrorColateral {}
 
+/// Varianza online (Welford) de retornos logaritmicos por raiz de segundo.
+#[derive(Debug, Clone)]
+struct VolatilidadIndice {
+    marca_ms: u64,
+    ultima_recepcion: Instant,
+    ultimo: f64,
+    n: u64,
+    media: f64,
+    m2: f64,
+}
+
+impl VolatilidadIndice {
+    fn observar(&mut self, fila: &PrecioColateral) {
+        let dt = Duration::from_millis(fila.marca_exchange_ms.saturating_sub(self.marca_ms));
+        if dt.is_zero() {
+            return;
+        }
+        let cambio = (fila.index.ln() - self.ultimo.ln()) / dt.as_secs_f64().sqrt();
+        self.marca_ms = fila.marca_exchange_ms;
+        self.ultima_recepcion = self.ultima_recepcion.max(fila.recibido_mono);
+        self.ultimo = fila.index;
+        if cambio.is_finite() {
+            self.n = self.n.saturating_add(1);
+            let delta = cambio - self.media;
+            self.media += delta / self.n as f64;
+            self.m2 += delta * (cambio - self.media);
+        }
+    }
+
+    fn sigma(&self) -> Option<f64> {
+        let grados = self.n.checked_sub(1)?;
+        if grados == 0 {
+            return None;
+        }
+        let s = (self.m2 / grados as f64).sqrt();
+        s.is_finite().then_some(s)
+    }
+}
+
 /// Catálogo de colateral por símbolo índice (`BTCUSD`, `USDTUSD`…).
 /// Actualiza una fila sólo si `marca_exchange_ms` es estrictamente más
 /// nueva (monotonía): un frame atrasado nunca pisa al vigente.
 #[derive(Debug, Clone)]
 pub struct CatalogoColateral {
     filas: HashMap<String, PrecioColateral>,
+    volatilidad: Option<HashMap<String, VolatilidadIndice>>,
     ventana_ws: Duration,
     ventana_rest: Duration,
 }
@@ -176,6 +216,7 @@ impl CatalogoColateral {
     pub fn con_ventanas(ventana_ws: Duration, ventana_rest: Duration) -> Self {
         Self {
             filas: HashMap::new(),
+            volatilidad: None,
             ventana_ws,
             ventana_rest,
         }
@@ -199,11 +240,69 @@ impl CatalogoColateral {
         match self.filas.get(&fila.simbolo) {
             Some(vigente) if fila.marca_exchange_ms <= vigente.marca_exchange_ms => false,
             _ => {
+                if let Some(series) = self
+                    .volatilidad
+                    .as_mut()
+                    .filter(|_| fila.origen == OrigenPrecio::Mercado)
+                {
+                    series
+                        .entry(fila.simbolo.clone())
+                        .and_modify(|v| v.observar(&fila))
+                        .or_insert(VolatilidadIndice {
+                            marca_ms: fila.marca_exchange_ms,
+                            ultima_recepcion: fila.recibido_mono,
+                            ultimo: fila.index,
+                            n: 0,
+                            media: 0.0,
+                            m2: 0.0,
+                        });
+                }
                 self.filas.insert(fila.simbolo.clone(), fila);
                 true
             }
         }
     }
+
+    /// Acumula volatilidad WS solo en el perfil de prueba con control F1.
+    pub fn habilitar_control_f1(&mut self) {
+        self.volatilidad.get_or_insert_with(HashMap::new);
+    }
+
+    /// Cadencia nominal de las cotizaciones usadas por el control.
+    pub const CADENCIA_INDICE: Duration = Duration::from_millis(CADENCIA_INDICE_MS);
+
+    /// Precio efectivo desde un snapshot, con la frescura del instante muestreado.
+    pub fn precio_efectivo_control(
+        &self,
+        activo: &str,
+        nativo: f64,
+        ahora: Instant,
+    ) -> Option<f64> {
+        if activo == "USDT" && nativo >= 0.0 {
+            return Some(1.0);
+        }
+        let fila = self.fila_de_activo(activo)?;
+        let usdt = self.obtener(SIMBOLO_INDICE_USDT)?;
+        if !self.es_fresca_en(fila, ahora) || !self.es_fresca_en(usdt, ahora) {
+            return None;
+        }
+        let tasa = if nativo >= 0.0 {
+            fila.bid_rate
+        } else {
+            fila.ask_rate
+        };
+        let precio = tasa / usdt.index;
+        precio.is_finite().then_some(precio)
+    }
+
+    /// Volatilidad de las filas WS vivas. El respaldo REST no renueva la muestra.
+    pub fn sigma_indice_ws(&self, fila: &PrecioColateral, ahora: Instant) -> Option<f64> {
+        (fila.origen == OrigenPrecio::Mercado && self.es_fresca_en(fila, ahora)).then_some(())?;
+        let serie = self.volatilidad.as_ref()?.get(&fila.simbolo)?;
+        (serie.ultima_recepcion <= ahora).then_some(())?;
+        serie.sigma()
+    }
+
 
     /// Filas del catálogo (en orden arbitrario de HashMap).
     pub fn filas(&self) -> impl Iterator<Item = &PrecioColateral> {
@@ -229,6 +328,18 @@ impl CatalogoColateral {
         self.fresca(fila, ahora)
     }
 
+    /// Frescura causal al instante de la observación. Incluye el extremo de la
+    /// ventana y rechaza una fila recibida después de `ahora`: la foto de un
+    /// sello no se valora con cotizaciones posteriores a su sello.
+    pub fn es_fresca_en(&self, fila: &PrecioColateral, ahora: Instant) -> bool {
+        if ahora < fila.recibido_mono {
+            return false;
+        }
+        ahora
+            .checked_duration_since(fila.recibido_mono)
+            .is_some_and(|edad| edad <= self.ventana_de(fila.origen))
+    }
+
     /// La fila vigente del activo (`BTC` → `BTCUSD`, `USDT` → `USDTUSD`);
     /// si el nombre ya viene como símbolo índice se acepta tal cual.
     fn fila_de_activo(&self, activo: &str) -> Option<&PrecioColateral> {
@@ -247,6 +358,12 @@ impl CatalogoColateral {
         edad <= self.ventana_de(fila.origen)
     }
 
+    /// Indice USD de USDT, solo mientras siga acreditado por el catalogo.
+    pub fn indice_usdt_fresco(&self) -> Option<f64> {
+        let fila = self.obtener(SIMBOLO_INDICE_USDT)?;
+        self.fresca(fila, Instant::now()).then_some(fila.index)
+    }
+
     /// Valor en USDT de `equity_nativa` unidades del activo `i`, con la
     /// fórmula del diseño (A): USDT con equity >= 0 vale `equity * 1.0`
     /// exacto; cualquier otro caso usa `bid_rate` (equity >= 0) o `ask_rate`
@@ -254,16 +371,29 @@ impl CatalogoColateral {
     /// si falta la fila del activo, falta `USDTUSD` o alguno no está
     /// fresco: nunca 0 ni 1 inventados.
     pub fn valor_usdt(&self, activo: &str, equity_nativa: f64) -> Option<f64> {
+        let ahora = Instant::now();
+        self.valor_usdt_con(activo, equity_nativa, |fila| self.fresca(fila, ahora))
+    }
+
+    pub fn valor_usdt_en(&self, activo: &str, equity_nativa: f64, ahora: Instant) -> Option<f64> {
+        self.valor_usdt_con(activo, equity_nativa, |fila| self.es_fresca_en(fila, ahora))
+    }
+
+    fn valor_usdt_con(
+        &self,
+        activo: &str,
+        equity_nativa: f64,
+        fresca: impl Fn(&PrecioColateral) -> bool,
+    ) -> Option<f64> {
         if !equity_nativa.is_finite() {
             return None;
         }
         if activo == "USDT" && equity_nativa >= 0.0 {
             return Some(equity_nativa * 1.0);
         }
-        let ahora = Instant::now();
         let fila = self.fila_de_activo(activo)?;
         let usdt = self.obtener(SIMBOLO_INDICE_USDT)?;
-        if !self.fresca(fila, ahora) || !self.fresca(usdt, ahora) {
+        if !fresca(fila) || !fresca(usdt) {
             return None;
         }
         let tasa = if equity_nativa >= 0.0 {
@@ -523,6 +653,27 @@ mod tests {
         c.insertar(vieja);
         c.insertar(fila_ok("USDTUSD", 1_000, 0.99888, 0.99878, 0.99898));
         assert_eq!(c.valor_usdt("BTC", 1.0), None);
+    }
+
+    #[test]
+    fn cartera1_foto_antigua_no_toma_cotizacion_posterior_al_sello() {
+        // Contraejemplo del recibo 0535 (:975): la foto pedida de nuevo con
+        // el mismo sello, tras insertar una cotización posterior, no debe
+        // valorar el activo que antes quedó sin cotización.
+        let sello = Instant::now() + Duration::from_secs(60);
+        let posterior = sello + Duration::from_nanos(1);
+        let mut c = CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
+        );
+        let mut usdt = fila_ok("USDTUSD", 1_000, 1.0, 1.0, 1.0);
+        usdt.recibido_mono = sello;
+        assert!(c.insertar(usdt));
+        let mut futura = fila_ok("BTCUSD", 2_000, 10.0, 10.0, 10.0);
+        futura.recibido_mono = posterior;
+        assert!(c.insertar(futura));
+        assert_eq!(c.valor_usdt_en("BTC", 0.0, sello), None);
+        assert_eq!(c.valor_usdt_en("BTC", 0.0, posterior), Some(0.0));
     }
 
     #[test]

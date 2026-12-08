@@ -4,16 +4,21 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const PERIODO_MS: u64 = Duration::from_secs(60).as_millis() as u64; // god_engine.rs:3756
+#[path = "evaluar_cartera_f1/r2.rs"]
+mod r2;
+
+const PERIODO_MS: u64 = Duration::from_secs(60).as_millis() as u64; // god_engine.rs:3922
 const MIN_VENTANAS: u64 = 100; // diseno_cartera.txt:361
 const MAX_DIVERGENCIAS_REST_WS: u64 = 0; // diseno_cartera.txt:362
 const MIN_DENTRO_SRV_PCT: u128 = 99; // diseno_cartera.txt:363
 const TOPE_INCOMPLETAS_PCT: u128 = 1; // diseno_cartera.txt:365
 const PORCENTAJE: u128 = 100; // conversion de fraccion a porcentaje
-const MAX_LOG_LEN: usize = 512; // crates/telemetry-server/src/macros.rs:11
+const MAX_LOG_LEN: usize = 512; // crates/telemetry-server/src/macros.rs:10
 const TOPE_LINEA: usize = MAX_LOG_LEN + b"\r\n".len();
-const MEDIA_UNIDAD_FIJA: f64 = 0.5e-8; // god_engine.rs:9642, salida .8
-const DECIMALES_CIENTIFICA: i32 = 6; // god_engine.rs:9640, salida .6e
+const MEDIA_UNIDAD_FIJA: f64 = 0.5e-8; // god_engine.rs:9684, salida .8
+                                       // Diecisiete cifras significativas restituyen todo f64 finito.
+const DECIMALES_CONTROL: usize = 16; // cartera_f1_control/mod.rs:306
+const DECIMALES_CIENTIFICA: i32 = 6; // god_engine.rs:9682, salida .6e
 
 const PULSO: &str = "[CARTERA] 60 s ";
 const EVENTO: &str = "DEMO_TEL event=CARTERA_UPDATE ";
@@ -81,6 +86,13 @@ struct Importe {
 fn importe(campos: &Campos<'_>, clave: &str) -> Option<Importe> {
     let valor = campos.numero(clave)??;
     let media_unidad = match campos.valor(clave)?.split_once('e') {
+        Some((m, _))
+            if m.split_once('.')
+                .is_some_and(|(_, decimales)| decimales.len() == DECIMALES_CONTROL) =>
+        {
+            0.0
+        }
+        Some(_) if valor == 0.0 => 0.0,
         Some((_, exp)) => {
             let exp = exp.parse::<i32>().ok()?;
             0.5 * 10_f64.powi(exp.saturating_sub(DECIMALES_CIENTIFICA))
@@ -91,6 +103,16 @@ fn importe(campos: &Campos<'_>, clave: &str) -> Option<Importe> {
         valor,
         media_unidad,
     })
+}
+
+impl Importe {
+    fn incertidumbre(self) -> f64 {
+        if self.media_unidad == 0.0 {
+            0.0
+        } else {
+            self.media_unidad + f64::EPSILON * self.valor.abs()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -122,7 +144,7 @@ impl Muestra {
             .zip(&base.importes)
             .map(|(a, b)| a.valor - b.valor);
         let delta_equity = deltas.next()?;
-        let error = (delta_equity - deltas.sum::<f64>()).abs();
+        let error = delta_equity - deltas.sum::<f64>();
         let redondeo = self
             .importes
             .iter()
@@ -147,8 +169,23 @@ struct Ventana {
     servidor: Option<bool>,
 }
 
-fn comparar(a: Option<f64>, b: Option<f64>, cota: Option<f64>) -> Option<bool> {
-    Some((a? - b?).abs() <= cota?)
+fn dentro_de_cota(error: f64, cota: f64, incertidumbre: f64) -> Option<bool> {
+    if error + incertidumbre <= cota {
+        Some(true)
+    } else if error - incertidumbre > cota {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn comparar(a: Option<Importe>, b: Option<Importe>, cota: Option<f64>) -> Option<bool> {
+    let (a, b) = (a?, b?);
+    dentro_de_cota(
+        (a.valor - b.valor).abs(),
+        cota?,
+        a.incertidumbre() + b.incertidumbre(),
+    )
 }
 
 impl Ventana {
@@ -177,13 +214,13 @@ impl Ventana {
         // S8 no emite los operandos de comparacion. Se aceptan solo si
         // figuran juntos en el pulso, con la tolerancia en las mismas unidades.
         let rest_ws = comparar(
-            campos.numero("equity_rest").flatten(),
-            campos.numero("equity_ws").flatten(),
+            importe(&campos, "equity_rest"),
+            importe(&campos, "equity_ws"),
             campos.positivo_o_cero("tol_mov"),
         );
         let servidor = comparar(
-            campos.numero("eq").flatten(),
-            campos.numero("srv_margin").flatten(),
+            importe(&campos, "eq"),
+            importe(&campos, "srv_margin"),
             campos.positivo_o_cero("tol_srv"),
         );
         let cierre = if estado == Estado::Completa {
@@ -209,6 +246,7 @@ enum Fuente {
 
 struct Actualizacion {
     ts: u64,
+    era: Option<u64>,
     estado: Estado,
     fuente: Fuente,
 }
@@ -239,12 +277,17 @@ impl Actualizacion {
         for clave in ["era", "socket", "marca_ms", "marca_idx_ms"] {
             let _ = campos.entero(clave)?;
         }
-        Some(Self { ts, estado, fuente })
+        Some(Self {
+            ts,
+            estado,
+            fuente,
+            era: campos.entero("era")?,
+        })
     }
 }
 
 fn prefijo_ts(linea: &str) -> (&str, Option<u64>) {
-    let linea = linea.trim().trim_start_matches('\u{feff}');
+    let linea = linea.trim_start().trim_start_matches('\u{feff}');
     if let Some((ts, texto)) = linea.strip_prefix("[ts=").and_then(|l| l.split_once(']')) {
         return (texto.trim_start(), ts.parse().ok());
     }
@@ -292,6 +335,7 @@ impl Cierre {
         let Some((error, redondeo)) = muestra.residuo(base) else {
             return;
         };
+        let error = error.abs();
         self.mayor_residuo = Some(self.mayor_residuo.map_or(error, |prev| prev.max(error)));
         self.mayor_redondeo = self.mayor_redondeo.max(redondeo);
         if let Some(cota) = muestra.cota(base) {
@@ -327,6 +371,9 @@ struct Estadisticas {
     servidor: Comparaciones,
     cierre: Cierre,
     pendiente: Option<Ventana>,
+    control: r2::Control,
+    evidencia: r2::Evidencia,
+    arbol_probado: Option<String>,
 }
 
 impl Estadisticas {
@@ -338,11 +385,9 @@ impl Estadisticas {
         if ventana.estado == Estado::Incompleta {
             self.incompletas += 1;
         }
-        let ts = ventana.ts.or_else(|| {
-            // S8 emite un solo WS desde el mismo pulso (god_engine.rs:3771-3787).
-            let ev = update?;
-            (matches!(ev.fuente, Fuente::Ws) && ev.estado == ventana.estado).then_some(ev.ts)
-        });
+        let update =
+            update.filter(|ev| matches!(ev.fuente, Fuente::Ws) && ev.estado == ventana.estado);
+        let ts = update.map(|ev| ev.ts).or(ventana.ts);
         if let Some(ts) = ts {
             if let Some((anterior, indice)) = self.ultimo_ts {
                 if ts <= anterior {
@@ -380,8 +425,11 @@ impl Estadisticas {
         }
     }
 
-    fn observar(&mut self, linea: &str) {
-        let (texto, ts) = prefijo_ts(linea);
+    fn observar(&mut self, linea: &str, termina_en_lf: bool) {
+        let (texto, ts) = prefijo_ts(linea.trim_end());
+        if self.control.observar(texto, termina_en_lf) {
+            return;
+        }
         if let Some(campos) = texto.strip_prefix(PULSO) {
             self.cerrar_pulso(None);
             self.pendiente = Ventana::leer(campos, ts);
@@ -392,12 +440,13 @@ impl Estadisticas {
             let update = Actualizacion::leer(campos);
             match update.as_ref().map(|e| e.fuente) {
                 Some(Fuente::Rest) => self.updates_rest += 1,
-                Some(Fuente::Ws) => self.updates_ws += 1,
+                Some(Fuente::Ws) => {
+                    self.updates_ws += 1;
+                    self.cerrar_pulso(update);
+                }
                 None => self.updates_invalidos += 1,
             }
-            self.cerrar_pulso(update);
         } else if texto.contains(RESYNC) {
-            self.cerrar_pulso(None);
             self.resync += 1;
         } else if texto.starts_with("[CARTERA] arranque modo=") {
             self.cerrar_pulso(None);
@@ -420,17 +469,24 @@ impl Estadisticas {
             if n == 0 {
                 break;
             }
-            if n == TOPE_LINEA && !datos.ends_with(b"\n") {
-                lector.skip_until(b'\n')?;
-            }
-            let texto = datos.strip_suffix(b"\n").unwrap_or(&datos);
-            let texto = texto.strip_suffix(b"\r").unwrap_or(texto);
-            if texto.len() > MAX_LOG_LEN {
-                estadisticas.no_reconocidas += 1;
-            } else if let Ok(linea) = std::str::from_utf8(texto) {
-                estadisticas.observar(linea);
+            let termina_en_lf = datos.ends_with(b"\n");
+            let truncada = n == TOPE_LINEA && !termina_en_lf;
+            let texto = if truncada {
+                datos.as_slice()
             } else {
-                estadisticas.no_reconocidas += 1;
+                let texto = datos.strip_suffix(b"\n").unwrap_or(&datos);
+                texto.strip_suffix(b"\r").unwrap_or(texto)
+            };
+            match std::str::from_utf8(texto) {
+                Ok(linea) if !truncada && texto.len() <= MAX_LOG_LEN => {
+                    estadisticas.observar(linea, termina_en_lf);
+                }
+                _ => {
+                    estadisticas.no_reconocidas += 1;
+                    estadisticas
+                        .control
+                        .observar_linea_corrupta(texto, truncada, &mut lector)?;
+                }
             }
         }
         estadisticas.cerrar_pulso(None);
@@ -519,11 +575,7 @@ impl Estadisticas {
         let sin_dato_srv = self.ventanas - self.servidor.total();
         let meta_srv = u128::from(self.ventanas) * MIN_DENTRO_SRV_PCT;
         let dentro_srv = u128::from(self.servidor.dentro);
-        let coherencia = if self.servidor.total() == 0 {
-            Resultado::Nd
-        } else if dentro_srv * PORCENTAJE >= meta_srv {
-            Resultado::Pasa
-        } else if (dentro_srv + u128::from(sin_dato_srv)) * PORCENTAJE < meta_srv {
+        let coherencia = if (dentro_srv + u128::from(sin_dato_srv)) * PORCENTAJE < meta_srv {
             Resultado::NoPasa
         } else {
             Resultado::Nd
@@ -540,7 +592,7 @@ impl Estadisticas {
             Resultado::Nd
         };
 
-        let disponibilidad = if self.ventanas == 0 {
+        let disponibilidad = if self.ventanas == 0 || self.resync > 0 {
             Resultado::Nd
         } else if u128::from(self.incompletas) * PORCENTAJE
             < u128::from(self.ventanas) * TOPE_INCOMPLETAS_PCT
@@ -550,7 +602,7 @@ impl Estadisticas {
             Resultado::NoPasa
         };
 
-        [
+        let mut filas = [
             Fila {
                 criterio: "A_CONF",
                 resultado: Resultado::Nd,
@@ -574,7 +626,7 @@ impl Estadisticas {
                     self.arranque,
                 ),
                 umbral: format!(">={MIN_VENTANAS} ventanas continuas y 0 huecos"),
-                fuente: "diseno_cartera.txt:361; src/bin/god_engine.rs:3756",
+                fuente: "diseno_cartera.txt:361; src/bin/god_engine.rs:3922",
                 nota: "La compuerta confirma apertura/cierre y reconexion controlada",
             },
             Fila {
@@ -587,7 +639,7 @@ impl Estadisticas {
                     self.ventanas - self.rest_ws.total(),
                 ),
                 umbral: format!("<={MAX_DIVERGENCIAS_REST_WS} fuera de tol_mov"),
-                fuente: "diseno_cartera.txt:362; src/bin/god_engine.rs:9849",
+                fuente: "diseno_cartera.txt:362; src/bin/god_engine.rs:9891",
                 nota: "S8 emite div_ws_rest=N/D. Se requieren equity_rest, equity_ws y tol_mov en el mismo pulso",
             },
             Fila {
@@ -600,7 +652,7 @@ impl Estadisticas {
                     porcentaje(self.servidor.dentro + sin_dato_srv, self.ventanas),
                 ),
                 umbral: format!(">={MIN_DENTRO_SRV_PCT}% con abs(eq - totalMarginBalance) <= tol_srv"),
-                fuente: "diseno_cartera.txt:363; src/bin/god_engine.rs:9701",
+                fuente: "diseno_cartera.txt:363; src/bin/god_engine.rs:9743",
                 nota: "Se requieren srv_margin y tol_srv por ventana. La compuerta verifica sesgo y buffers",
             },
             Fila {
@@ -617,7 +669,7 @@ impl Estadisticas {
                     self.cierre.completas_sin_muestra,
                 ),
                 umbral: "abs(delta_equity - delta_trading - delta_reval - delta_flujo) <= tol_fp * delta_num_pasos".into(),
-                fuente: "diseno_cartera.txt:364; crates/execution-engine/src/puente_cuenta.rs:2269,2715; src/bin/god_engine.rs:9634",
+                fuente: "diseno_cartera.txt:364; crates/execution-engine/src/puente_cuenta.rs:2408,2461",
                 nota: "Base en la primera ventana completa. S8 requiere que la compuerta coteje cota y pasos internos",
             },
             Fila {
@@ -636,7 +688,10 @@ impl Estadisticas {
                 fuente: "diseno_cartera.txt:366",
                 nota: VALIDAR_EXTERNAMENTE,
             },
-        ]
+        ];
+        self.control
+            .resumir(&self.evidencia, self.arbol_probado.as_deref(), &mut filas);
+        filas
     }
 
     fn informar(&self, mut tsv: impl Write, mut resumen: impl Write) -> io::Result<ExitCode> {
@@ -656,6 +711,10 @@ impl Estadisticas {
                 Resultado::Nd => nd += 1,
             }
         }
+        let promocion = filas
+            .iter()
+            .filter(|fila| fila.criterio != "A_CONF")
+            .all(|fila| fila.resultado == Resultado::Pasa);
         tsv.flush()?;
         writeln!(
             resumen,
@@ -666,9 +725,9 @@ impl Estadisticas {
             self.updates_rest,
             self.updates_ws,
             self.updates_invalidos,
-            if fallan == 0 { "PENDIENTE_COMPUERTA" } else { "RETENER_F1" },
+            if promocion { "PENDIENTE_A_CONF" } else { "RETENER_F1" },
         )?;
-        Ok(if fallan == 0 {
+        Ok(if promocion {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -676,23 +735,40 @@ impl Estadisticas {
     }
 }
 
-fn ejecutar() -> io::Result<ExitCode> {
-    let mut args = env::args_os().skip(1);
-    let ruta = args
-        .next()
-        .filter(|_| args.next().is_none())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Uso: evaluar_cartera_f1 <stdout-testnet>",
-            )
-        })?;
-    let estadisticas = Estadisticas::leer(BufReader::new(File::open(ruta)?))?;
-    estadisticas.informar(io::stdout().lock(), io::stderr().lock())
+fn ejecutar(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    tsv: impl Write,
+    resumen: impl Write,
+) -> io::Result<ExitCode> {
+    let uso = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Uso: evaluar_cartera_f1 <stdout-testnet> [--evidencia <ruta>] [--arbol-probado <git-tree>]",
+        )
+    };
+    let ruta = args.next().ok_or_else(uso)?;
+    let mut estadisticas = Estadisticas::leer(BufReader::new(File::open(ruta)?))?;
+    let mut cargada = false;
+    while let Some(opcion) = args.next() {
+        let valor = args.next().ok_or_else(uso)?;
+        if opcion == "--evidencia" && !cargada {
+            estadisticas.evidencia = r2::Evidencia::leer(BufReader::new(File::open(valor)?))?;
+            cargada = true;
+        } else if opcion == "--arbol-probado" && estadisticas.arbol_probado.is_none() {
+            estadisticas.arbol_probado = Some(valor.into_string().map_err(|_| uso())?);
+        } else {
+            return Err(uso());
+        }
+    }
+    estadisticas.informar(tsv, resumen)
 }
 
 fn main() -> ExitCode {
-    match ejecutar() {
+    match ejecutar(
+        env::args_os().skip(1),
+        io::stdout().lock(),
+        io::stderr().lock(),
+    ) {
         Ok(codigo) => codigo,
         Err(error) => {
             let _ = writeln!(
@@ -765,13 +841,13 @@ mod tests {
     }
 
     #[test]
-    fn s8_pasan_las_medidas_disponibles() -> io::Result<()> {
+    fn s8_conserva_diagnosticos_y_retiene_f1() -> io::Result<()> {
         let datos = medir(&log(MIN_VENTANAS, 0, false, false))?;
         let mut tsv = Vec::new();
         let mut resumen = Vec::new();
-        assert_eq!(datos.informar(&mut tsv, &mut resumen)?, ExitCode::SUCCESS);
-        assert_eq!(dictamen(&datos, "VENTANAS_60S"), Some(Resultado::Pasa));
-        assert_eq!(dictamen(&datos, "INCOMPLETA"), Some(Resultado::Pasa));
+        assert_eq!(datos.informar(&mut tsv, &mut resumen)?, ExitCode::FAILURE);
+        assert_eq!(dictamen(&datos, "VENTANAS_60S"), Some(Resultado::Nd));
+        assert_eq!(dictamen(&datos, "INCOMPLETA"), Some(Resultado::Nd));
         assert_eq!(dictamen(&datos, "REST_WS"), Some(Resultado::Nd));
         assert_eq!(
             dictamen(&datos, "TOTAL_MARGIN_BALANCE"),
@@ -779,16 +855,20 @@ mod tests {
         );
         assert_eq!(dictamen(&datos, "CIERRE_CONTABLE"), Some(Resultado::Nd));
         assert_eq!(datos.cierre.mayor_residuo, Some(0.0));
-        assert!(String::from_utf8_lossy(&resumen).contains("promocion=PENDIENTE_COMPUERTA"));
+        assert!(String::from_utf8_lossy(&resumen).contains("promocion=RETENER_F1"));
         Ok(())
     }
 
     #[test]
-    fn pasan_comparaciones_y_cierre_con_cotas_explicitas() -> io::Result<()> {
+    fn paridad_y_cierre_historicos_son_diagnosticos() -> io::Result<()> {
         let datos = medir(&log(MIN_VENTANAS, 0, true, false))?;
-        for criterio in ["REST_WS", "TOTAL_MARGIN_BALANCE", "CIERRE_CONTABLE"] {
-            assert_eq!(dictamen(&datos, criterio), Some(Resultado::Pasa));
+        for criterio in ["REST_WS", "CIERRE_CONTABLE"] {
+            assert_eq!(dictamen(&datos, criterio), Some(Resultado::Nd));
         }
+        assert_eq!(
+            dictamen(&datos, "TOTAL_MARGIN_BALANCE"),
+            Some(Resultado::Nd)
+        );
         Ok(())
     }
 
@@ -812,7 +892,7 @@ mod tests {
         assert_eq!(datos.servidor.dentro, MIN_VENTANAS - 1);
         assert_eq!(
             dictamen(&datos, "TOTAL_MARGIN_BALANCE"),
-            Some(Resultado::Pasa)
+            Some(Resultado::Nd)
         );
 
         let fuera = al_limite
@@ -875,6 +955,22 @@ mod tests {
         assert_eq!(datos.intervalos_cortos, MIN_VENTANAS - 1);
         assert_eq!(dictamen(&datos, "VENTANAS_60S"), Some(Resultado::Nd));
         Ok(())
+    }
+
+    #[test]
+    fn compara_redondeo_historico_sin_invalidar_igualdad_exacta() {
+        let redondeado = Campos("a=100.00000001 b=100");
+        let a = importe(&redondeado, "a");
+        let b = importe(&redondeado, "b");
+        assert_eq!(comparar(a, b, Some(1e-8)), None);
+        assert_eq!(comparar(a, b, Some(1.0)), Some(true));
+        assert_eq!(comparar(a, b, Some(0.0)), None);
+
+        let exacto = Campos("a=1.2500000000000000e0 b=1.0000000000000000e0");
+        let a = importe(&exacto, "a");
+        let b = importe(&exacto, "b");
+        assert_eq!(comparar(a, b, Some(0.25)), Some(true));
+        assert_eq!(comparar(a, b, Some(0.24)), Some(false));
     }
 
     #[test]

@@ -2343,6 +2343,7 @@ pub struct GodEngineCore {
     /// F1-054 (Ola Ω168): órdenes aprobadas por Consejo y ML descartadas por falta de margen libre,
     /// por no alcanzar el notional mínimo o por exceder el colchón de capital.
     pub diag_margin_drops: u64,
+    pub diag_cartera_margen_sin_evidencia: u64,
     /// MOD2/7-010 (DEC-14): declarados, exportados al backtest de evolución
     /// y JAMÁS incrementados — telemetría estructuralmente falsa (siempre 0).
     /// Conservados por compatibilidad del struct; su eliminación pertenece
@@ -2767,6 +2768,7 @@ impl GodEngineCore {
             d147_ev_neto_neg: 0.0,
             d147_ev_neto_sin: 0.0,
             diag_margin_drops: 0,
+            diag_cartera_margen_sin_evidencia: 0,
             diag_close_wins: 0,
             diag_close_total: 0,
             diag_notional_sum: 0.0,
@@ -12148,6 +12150,24 @@ impl GodEngineCore {
                                     || !_publication.admite(&publication_arena, capital_de_la_decision)
                                     {
                                         continue;
+                                    }
+                                    if publication_arena.cartera_uso.load(Ordering::Acquire) {
+                                        let minimo = quantum_arena::symbol_registry::try_spec(coin_id)
+                                            .map(|s| s.min_notional);
+                                        let cartera_admite = minimo.is_some_and(|minimo| {
+                                            let margen = risk_engine::orchestrator::PortfolioOrchestrator::new(&publication_arena)
+                                                .available_margin_headroom(is_long, minimo);
+                                            margin_req > 0.0 && margin_req <= margen
+                                        });
+                                        if !cartera_admite {
+                                            self.diag_margin_drops += 1;
+                                            if minimo.is_none()
+                                                || publication_arena.margen_cartera_publicado().is_none()
+                                            {
+                                                self.diag_cartera_margen_sin_evidencia += 1;
+                                            }
+                                            continue;
+                                        }
                                     }
                                     let expected_generation = target_pos
                                         .generation
