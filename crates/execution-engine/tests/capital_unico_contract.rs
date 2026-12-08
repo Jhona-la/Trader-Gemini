@@ -249,7 +249,7 @@ fn pico_contrato_de_fuente_del_host() {
     assert!(!host.contains("retirar pico_capital.txt"));
     assert!(!host.contains("retirar `pico_capital.txt`"));
     let aplanado = host
-        .split("Rearme manual: si fue por drawdown")
+        .split("Historico) => telemetry_server::telemetry_log!")
         .nth(1)
         .expect("mensaje del aplanado");
     let args = &aplanado[..aplanado.find("),").expect("fin del mensaje")];
@@ -509,11 +509,11 @@ fn v2_contrato_de_fuente_del_host() {
     // V4E (P1-c): la era nueva va ligada a la sesion OMS publicada.
     // V4F (P1-c): en el mismo paso que el relevo del OMS.
     assert!(host.contains("puente_cuenta.relevar_sesion("));
-    assert!(host.contains("puente_rs.necesita_resincronizar()"));
-    assert!(!host.contains(".fetch_account_balance()"), "el host lee la cuenta por fetch_account_lectura");
+    assert!(host.contains("puente_rs.plan_rest_f1("));
+    assert!(!host.contains(".fetch_account_balance()"), "el host usa la lectura de cuenta con testigo");
     // V4E (P1-c): con el testigo de la sesion del ejecutor.
-    assert!(host.matches("observar_rest_de_sesion(ticket,").count() >= 2, "arranque y transición");
-    assert!(host.contains("resincronizar_cuenta::resincronizar_una_vez("), "y el resincronizador");
+    assert!(host.contains("observar_rest_de_sesion(ticket, token_arranque.generation(), &l)"));
+    assert!(host.contains("resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket("));
     let stream = include_str!("../src/user_data_stream.rs");
     // V4B: con su socket y la hora del evento E.
     assert!(stream.contains("self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento"));

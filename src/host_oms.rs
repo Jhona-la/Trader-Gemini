@@ -1486,6 +1486,40 @@ impl GuardaDiariaHost {
     }
 }
 
+pub fn comprobar_margen_cartera(
+    arena: &GlobalArena,
+    clave: quantum_arena::dimensionable::ClaveReserva,
+    capital: execution_engine::puente_cuenta::CapitalCartera,
+) -> Result<(), String> {
+    let moneda = arena
+        .coins
+        .get(clave.coin_id)
+        .ok_or("CARTERA_RESERVA_NO_ACREDITADA")?;
+    let posicion = moneda
+        .positions
+        .slots()
+        .get(clave.slot)
+        .copied()
+        .filter(|p| p.is_open() && p.generation.load(Ordering::Acquire) == clave.generation)
+        .ok_or("CARTERA_RESERVA_NO_ACREDITADA")?;
+    let margen = posicion.margin_used.load(Ordering::Acquire);
+    let especificacion = quantum_arena::symbol_registry::try_spec(clave.coin_id)
+        .ok_or("CARTERA_MIN_NOTIONAL_NO_ACREDITADO")?;
+    let libre = risk_engine::orchestrator::PortfolioOrchestrator::new(arena)
+        .margen_cartera_para_orden(
+            posicion.is_long.load(Ordering::Acquire),
+            especificacion.min_notional,
+            Some(clave),
+            capital.disponible.ok_or("CARTERA_MARGEN_NO_ACREDITADO")?,
+            capital.corte_margen_ms,
+            capital.sesion,
+        );
+    if !margen.is_finite() || margen <= 0.0 || margen > libre {
+        return Err("CARTERA_MARGEN_INSUFICIENTE".into());
+    }
+    Ok(())
+}
+
 struct SessionState {
     generation: u64,
     approved_universe: Option<Arc<Vec<String>>>,
@@ -2088,12 +2122,27 @@ impl OmsSession {
         arena: &GlobalArena,
         reserva: Option<quantum_arena::dimensionable::ClaveReserva>,
     ) -> Result<(), String> {
-        if let Some(freno) = self.freno_cartera.get() {
-            return freno.con_equity_para_entrada(arena, |equity| {
-                self.entrega_vigente_con_equity(token, arena, reserva, Some(equity))
+        if arena.cartera_uso.load(Ordering::Acquire) {
+            let freno = self
+                .freno_cartera
+                .get()
+                .ok_or("CARTERA_PUBLICADOR_NO_VINCULADO")?;
+            return freno.con_uso_para_entrada(arena, |capital| {
+                self.entrega_vigente_con_equity(
+                    token,
+                    arena,
+                    reserva,
+                    Some(capital.equity),
+                    Some(capital),
+                )
             });
         }
-        self.entrega_vigente_con_equity(token, arena, reserva, None)
+        if let Some(freno) = self.freno_cartera.get() {
+            return freno.con_equity_para_entrada(arena, |equity| {
+                self.entrega_vigente_con_equity(token, arena, reserva, Some(equity), None)
+            });
+        }
+        self.entrega_vigente_con_equity(token, arena, reserva, None, None)
     }
 
     fn entrega_vigente_con_equity(
@@ -2102,6 +2151,7 @@ impl OmsSession {
         arena: &GlobalArena,
         reserva: Option<quantum_arena::dimensionable::ClaveReserva>,
         equity_f2: Option<f64>,
+        capital_cartera: Option<execution_engine::puente_cuenta::CapitalCartera>,
     ) -> Result<(), String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.token_is_current(state.generation, token) {
@@ -2133,6 +2183,13 @@ impl OmsSession {
             if !libro.envio_valido_en(arena, clave) {
                 return Err("capital revision changed since the decision".into());
             }
+        }
+        if let Some(capital) = capital_cartera {
+            let clave = reserva.ok_or("CARTERA_RESERVA_NO_ACREDITADA")?;
+            if !libro.saldo_cartera_sigue_cubierto(capital.saldo_bruto) {
+                return Err("CARTERA_SALDO_CAMBIO".into());
+            }
+            comprobar_margen_cartera(arena, clave, capital)?;
         }
         // CAPITAL-UNICO V4L (L-A1): en el compromiso local (el cliente HTTP, con la solicitud ya
         // construida) la aceptacion se registra AQUI, con la sesion y la puerta aun tomadas: es el
@@ -2842,6 +2899,7 @@ pub async fn resolver_resultado_de_entrada(
     // hija ni al reves: cada una se resuelve por SU identidad y su evidencia terminal; solo con las
     // dos terminales se confirma lo ejecutado acreditado (padre + hija). Si alguna sigue sin
     // evidencia (ACK de la hija perdido sin terminal, activa o plazo vencido), se conserva todo.
+    let mut marca_margen_compuesto = None;
     if !executor.is_paper_trading() {
         // Una hija retenida en la frontera nunca salio (rechazo local: sin orderId ni ejecucion):
         // el remanente quedo retenido y la resolucion previa (conservar) se mantiene.
@@ -2856,7 +2914,14 @@ pub async fn resolver_resultado_de_entrada(
                 execution_engine::entry_dispatch::resolve_terminal_entry_until(executor, &reservation.symbol, &id, motivo, plazo).await
             };
             let padre = consultar(client_id.to_string(), "AMBIGUOUS: MAKER_PARENT_TERMINAL").await;
-            let hijo = consultar(hija, "AMBIGUOUS: MAKER_CHILD_TERMINAL").await;
+            let hijo = consultar(hija.clone(), "AMBIGUOUS: MAKER_CHILD_TERMINAL").await;
+            if arena.cartera_uso.load(Ordering::Acquire) {
+                marca_margen_compuesto = Some(
+                    executor.registry().marca_terminal(client_id)
+                        .zip(executor.registry().marca_terminal(&hija))
+                        .map(|(padre, hija)| padre.max(hija)),
+                );
+            }
             let ejecutada = |d: DestinoReserva| match d {
                 DestinoReserva::Confirmar { ejecutada } => Some(ejecutada),
                 DestinoReserva::Revertir => Some(0.0),
@@ -2883,7 +2948,13 @@ pub async fn resolver_resultado_de_entrada(
         }
         DestinoReserva::Confirmar { ejecutada } => {
             let marca = executor.registry().marca_terminal(client_id);
-            match reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca) {
+            let confirmacion = reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca);
+            if confirmacion.is_ok() && arena.cartera_uso.load(Ordering::Acquire) {
+                if let Some(marca) = marca_margen_compuesto.unwrap_or(marca) {
+                    let _ = reservation.acreditar_margen_confirmado(arena, marca, token.generation());
+                }
+            }
+            match confirmacion {
                 Ok(()) => DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo },
                 Err(_) => {
                     quantum_arena::protection_health::mark_dirty();
