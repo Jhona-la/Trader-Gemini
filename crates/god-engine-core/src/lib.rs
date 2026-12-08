@@ -15977,7 +15977,12 @@ mod ml1_recortes_bit_a_bit_tests {
 
         // -1,3e-5 x 10.000 = -0,13 exacto en el slot 49.
         let t = ambas(-1.3e-5);
-        assert_eq!(t[49].to_bits(), (-0.13f64).to_bits(), "tensor[49]={}", t[49]);
+        assert_eq!(
+            t[49].to_bits(),
+            (-0.13f64).to_bits(),
+            "tensor[49]={}",
+            t[49]
+        );
         // Sin dato: 0.0 estricto.
         assert_eq!(ambas(0.0)[49].to_bits(), 0.0f64.to_bits());
         // No finito: 0.0 estricto, sin propagar NaN ni infinito.
