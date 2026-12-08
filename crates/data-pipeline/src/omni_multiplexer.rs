@@ -531,7 +531,7 @@ fn series_diarias_lentas(state: &OmniState) -> [(&'static str, &AtomicU64); 2] {
 /// Ciclo del poller macro en que se consultan las series lentas: el primero y
 /// luego cada [`SERIE_LENTA_CADA_CICLOS`].
 fn ciclo_de_serie_lenta(ciclos: u64) -> bool {
-    ciclos % SERIE_LENTA_CADA_CICLOS == 0
+    ciclos.is_multiple_of(SERIE_LENTA_CADA_CICLOS)
 }
 
 /// URL del chart v8 de Yahoo para `symbol`: las series rápidas y las lentas
@@ -550,7 +550,9 @@ fn publicar_serie_diaria(slot: &AtomicU64, cierre: Option<(u64, f64)>, ahora_ms:
         slot.store(0.0_f64.to_bits(), Ordering::Relaxed);
         return false;
     };
-    if !valor.is_finite() || valor <= 0.0 || barra_ms > ahora_ms
+    if !valor.is_finite()
+        || valor <= 0.0
+        || barra_ms > ahora_ms
         || ahora_ms - barra_ms > MAX_ANTIGUEDAD_SERIE_DIARIA_MS
     {
         slot.store(0.0_f64.to_bits(), Ordering::Relaxed);
