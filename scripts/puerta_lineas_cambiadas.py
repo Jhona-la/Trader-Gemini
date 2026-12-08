@@ -41,12 +41,18 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 CABECERA_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 UBICACION = re.compile(r"-->\s+(.+?\.rs):(\d+)(?::\d+)*\s*$")
+
+# Patrones legacy mantenidos por compatibilidad
+EDICION_PATTERN = re.compile(r'^\s*edition\s*=\s*"([^"]+)"')
+EDICION_WORKSPACE_PATTERN = re.compile(r'^\s*edition\.workspace\s*=\s*true')
+WORKSPACE_PACKAGE_EDICION_PATTERN = re.compile(r'^\s*edition\s*=\s*"([^"]+)"')
 
 
 class PuertaRota(Exception):
@@ -224,10 +230,130 @@ def parsear_fmt(stdout: str, stderr: str, raiz: Path) -> tuple[list[TramoFmt], l
     return tramos, errores
 
 
-def _rustfmt_stdout(texto: str, ruta: Path) -> str:
+def _leer_edicion_cargo_toml(ruta_cargo: Path) -> tuple[str | None, bool, str | None, bool]:
+    """Lee edition, edition.workspace y workspace.package.edition de un Cargo.toml.
+    Returns: (package_edition, edition_workspace_true, workspace_package_edition, package_section_found)
+    """
+    try:
+        texto = ruta_cargo.read_text(encoding="utf-8")
+    except OSError:
+        return None, False, None, False
+
+    try:
+        data = tomllib.loads(texto)
+    except tomllib.TOMLDecodeError as e:
+        raise PuertaRota(f"{ruta_cargo}: {e}") from e
+
+    package_edition = None
+    edition_workspace = False
+    workspace_package_edition = None
+    package_section_found = False
+
+    # package.edition
+    if "package" in data and isinstance(data["package"], dict):
+        package_section_found = True
+        edition_val = data["package"].get("edition")
+        if isinstance(edition_val, str):
+            package_edition = edition_val
+        elif isinstance(edition_val, dict):
+            # edition.workspace = true
+            if edition_val.get("workspace") is True:
+                edition_workspace = True
+                package_edition = None  # No hay edition explícita, se usa workspace
+
+    # workspace.package.edition
+    if "workspace" in data and isinstance(data["workspace"], dict):
+        if "package" in data["workspace"] and isinstance(data["workspace"]["package"], dict):
+            if "edition" in data["workspace"]["package"]:
+                workspace_package_edition = data["workspace"]["package"]["edition"]
+
+    return package_edition, edition_workspace, workspace_package_edition, package_section_found
+
+
+def _edicion_paquete(archivo: Path, raiz: Path) -> str:
+    """Obtiene la edición del paquete dueño del archivo.
+    Sube hasta encontrar un Cargo.toml con [package].
+    Si edition.workspace = true, usa [workspace.package] de la raíz.
+    Si el paquete no declara edición, default 2015 (sin seguir subiendo).
+    """
+    actual = archivo.parent
+    while actual != actual.parent:
+        cargo_toml = actual / "Cargo.toml"
+        if cargo_toml.exists():
+            package_edition, edition_workspace, workspace_pkg_edition, package_section_found = _leer_edicion_cargo_toml(cargo_toml)
+            if package_edition is not None:
+                return package_edition
+            if edition_workspace:
+                # Usar workspace.package.edition del mismo Cargo.toml si existe
+                if workspace_pkg_edition is not None:
+                    return workspace_pkg_edition
+                # Si no, buscar en la raíz del workspace
+                raiz_workspace = raiz
+                while raiz_workspace != raiz_workspace.parent:
+                    cargo_root = raiz_workspace / "Cargo.toml"
+                    if cargo_root.exists():
+                        _, _, ws_pkg_edition, _ = _leer_edicion_cargo_toml(cargo_root)
+                        if ws_pkg_edition is not None:
+                            return ws_pkg_edition
+                        break
+                    raiz_workspace = raiz_workspace.parent
+                return "2015"  # default si no hay edition en workspace.package
+            if package_section_found:
+                # Encontramos [package] pero sin edition ni edition.workspace:
+                # el default de Cargo es 2015, no seguimos subiendo al padre.
+                return "2015"
+        actual = actual.parent
+    return "2015"  # default de Cargo
+
+
+def _rustfmt_por_paquete(raiz: Path, cargo: str, paquetes: list[str]) -> tuple[list[TramoFmt], list[Hallazgo]]:
+    """Ejecuta cargo fmt -p <paquete> -- --emit json por cada paquete.
+    Evita error 206 (línea de órdenes larga) en Windows.
+    """
+    todos_tramos: list[TramoFmt] = []
+    todos_errores: list[Hallazgo] = []
+    for paquete in paquetes:
+        r = subprocess.run(
+            [cargo, "fmt", "-p", paquete, "--", "--emit", "json"],
+            cwd=raiz, capture_output=True, text=True, encoding="utf-8",
+        )
+        if r.returncode != 0 and not r.stdout.strip():
+            raise PuertaRota(f"cargo fmt -p {paquete} falló ({r.returncode}) sin salida: {r.stderr.strip()[:400]}")
+        tramos, errores = parsear_fmt(r.stdout, r.stderr, raiz)
+        todos_tramos.extend(tramos)
+        todos_errores.extend(errores)
+    return todos_tramos, todos_errores
+
+
+def _rustfmt_por_archivo(raiz: Path, archivos: list[Path]) -> tuple[list[TramoFmt], list[Hallazgo]]:
+    """Ejecuta rustfmt --emit json por archivo individual con su edición.
+    Para archivos que no pertenecen a un paquete o cuando cargo fmt -p no aplica.
+    """
+    todos_tramos: list[TramoFmt] = []
+    todos_errores: list[Hallazgo] = []
+    for archivo in archivos:
+        edicion = _edicion_paquete(archivo, raiz)
+        try:
+            r = subprocess.run(
+                ["rustfmt", "--emit", "json", "--edition", edicion, str(archivo)],
+                cwd=raiz, capture_output=True, text=True, encoding="utf-8", timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            todos_errores.append(Hallazgo(str(archivo.relative_to(raiz)), 0, 0, "rustfmt", str(e)))
+            continue
+        if r.returncode != 0:
+            todos_errores.append(Hallazgo(str(archivo.relative_to(raiz)), 0, 0, "rustfmt", r.stderr.strip()))
+            continue
+        tramos, errores = parsear_fmt(r.stdout, r.stderr, raiz)
+        todos_tramos.extend(tramos)
+        todos_errores.extend(errores)
+    return todos_tramos, todos_errores
+
+
+def _rustfmt_stdout(texto: str, ruta: Path, edicion: str) -> str:
     try:
         p = subprocess.run(
-            ["rustfmt", "--emit", "stdout", "--edition", "2024"],
+            ["rustfmt", "--emit", "stdout", "--edition", edicion],
             input=texto,
             text=True,
             capture_output=True,
@@ -240,15 +366,61 @@ def _rustfmt_stdout(texto: str, ruta: Path) -> str:
         raise RuntimeError(f"{ruta}: rustfmt falló: {p.stderr.strip()}")
     return p.stdout
 
-def medir_fmt(raiz: Path, cargo: str) -> tuple[list[TramoFmt], list[Hallazgo]]:
-    # `--emit json` no escribe archivos: sólo vuelca los tramos por stdout.
-    r = subprocess.run(
-        [cargo, "fmt", "--all", "--", "--emit", "json"],
-        cwd=raiz, capture_output=True, text=True, encoding="utf-8",
-    )
-    if r.returncode != 0 and not r.stdout.strip():
-        raise PuertaRota(f"cargo fmt falló ({r.returncode}) sin salida: {r.stderr.strip()[:400]}")
-    return parsear_fmt(r.stdout, r.stderr, raiz)
+
+def medir_fmt(raiz: Path, cargo: str, cambios: dict[str, set[int]] | None = None) -> tuple[list[TramoFmt], list[Hallazgo]]:
+    """Mide fmt. Si hay cambios (modo --arreglar), usa cargo fmt -p por paquete.
+    Si no hay cambios (modo CI), usa cargo fmt --all pero con edición correcta por paquete.
+    """
+    if cambios:
+        # Modo --arreglar: agrupar archivos por paquete
+        paquetes_archivos: dict[str, list[Path]] = {}
+        for ruta_rel in cambios:
+            ruta_abs = raiz / ruta_rel
+            # Encontrar paquete
+            actual = ruta_abs.parent
+            paquete_encontrado = None
+            while actual != actual.parent:
+                cargo_toml = actual / "Cargo.toml"
+                if cargo_toml.exists():
+                    try:
+                        texto = cargo_toml.read_text(encoding="utf-8")
+                        for linea in texto.splitlines():
+                            if linea.strip().startswith("name ="):
+                                paquete_encontrado = linea.split("=")[1].strip().strip('"')
+                                break
+                    except OSError:
+                        pass
+                    if paquete_encontrado:
+                        break
+                actual = actual.parent
+            if paquete_encontrado:
+                paquetes_archivos.setdefault(paquete_encontrado, []).append(ruta_abs)
+            else:
+                paquetes_archivos.setdefault("_sueltos_", []).append(ruta_abs)
+
+        todos_tramos: list[TramoFmt] = []
+        todos_errores: list[Hallazgo] = []
+        for paquete, archivos in paquetes_archivos.items():
+            if paquete == "_sueltos_":
+                tramos, errores = _rustfmt_por_archivo(raiz, archivos)
+            else:
+                tramos, errores = _rustfmt_por_paquete(raiz, cargo, [paquete])
+            todos_tramos.extend(tramos)
+            todos_errores.extend(errores)
+        return todos_tramos, todos_errores
+    else:
+        # Modo CI: usar cargo fmt --all pero parsear con edición correcta
+        # Nota: cargo fmt --all no permite pasar --edition por paquete.
+        # La solución: seguir usando cargo fmt --all -- --emit json
+        # y los errores de edición se capturan en parsear_fmt.
+        # Para la edición correcta en --arreglar, usamos _rustfmt_stdout con edición por archivo.
+        r = subprocess.run(
+            [cargo, "fmt", "--all", "--", "--emit", "json"],
+            cwd=raiz, capture_output=True, text=True, encoding="utf-8",
+        )
+        if r.returncode != 0 and not r.stdout.strip():
+            raise PuertaRota(f"cargo fmt falló ({r.returncode}) sin salida: {r.stderr.strip()[:400]}")
+        return parsear_fmt(r.stdout, r.stderr, raiz)
 
 
 def ubicar(span: dict, raiz: Path) -> tuple[str, int, int] | None:
@@ -385,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         hallazgos: list[Hallazgo] = []
         if a.solo in (None, "fmt"):
-            tramos, errores_fmt = medir_fmt(raiz, a.cargo)
+            tramos, errores_fmt = medir_fmt(raiz, a.cargo, cambios if a.arreglar else None)
             mios = [t for t in tramos if tramo_toca(t, cambios)]
             print(f"fmt: deuda total {len(tramos)} tramos en {len({t.ruta for t in tramos})} archivos; en líneas cambiadas {len(mios)}")
             if a.arreglar and mios:
@@ -398,8 +570,9 @@ def main(argv: list[str] | None = None) -> int:
                         original = f.read()
                     candidato = aplicar_tramos(original, ts)
                     try:
-                        completo = _rustfmt_stdout(original, destino)
-                        validado = _rustfmt_stdout(candidato, destino)
+                        edicion = _edicion_paquete(destino, raiz)
+                        completo = _rustfmt_stdout(original, destino, edicion)
+                        validado = _rustfmt_stdout(candidato, destino, edicion)
                     except (OSError, RuntimeError) as exc:
                         print(f"::error title=puerta rota::{exc}")
                         return 2
@@ -415,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  arreglado {ruta}: {len(ts)} tramos")
                 # Las líneas del archivo se movieron: se recalcula el diff.
                 cambios = lineas_cambiadas(raiz, a.base)
-                tramos, errores_fmt = medir_fmt(raiz, a.cargo)
+                tramos, errores_fmt = medir_fmt(raiz, a.cargo, cambios)
                 mios = [t for t in tramos if tramo_toca(t, cambios)]
             for t in mios:
                 hallazgos.append(Hallazgo(t.ruta, t.inicio, max(t.inicio, t.fin), "rustfmt", "rustfmt reformatearía este tramo; corre la puerta con --solo fmt --arreglar"))
