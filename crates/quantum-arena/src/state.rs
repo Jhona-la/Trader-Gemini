@@ -1216,6 +1216,9 @@ impl GlobalArena {
             const TAU_FLUJO_AGG_S: f64 = 60.0;
             let coin = &self.coins[coin_id];
             let prev_ts = coin.last_agg_trade_ms.load(Ordering::Relaxed);
+            if ts_ms < prev_ts {
+                return;
+            }
             let decay = if prev_ts > 0 && ts_ms > prev_ts {
                 let dt_s = ((ts_ms - prev_ts) as f64 / 1000.0).min(3600.0);
                 (-(dt_s / TAU_FLUJO_AGG_S)).exp()
@@ -1286,15 +1289,25 @@ mod qo_660_tests {
         let v2 = arena.coins[0].agg_buy_vol.load(Ordering::Relaxed);
         assert!((v2 - (esperado + 5.0)).abs() < 1e-6, "mismo ms no decae: {v2}");
 
-        // Retrógrado: el reloj guarda el máximo; el volumen no cambia por
-        // un ts menor (factor 1.0).
-        arena.update_agg_trade(0, false, 0.0, 50_000);
+        // Retrógrado con cantidad positiva: no debe cambiar volumen ni reloj.
+        let buy_before_retrograde = arena.coins[0].agg_buy_vol.load(Ordering::Relaxed);
+        let sell_before_retrograde = arena.coins[0].agg_sell_vol.load(Ordering::Relaxed);
+        let clock_before_retrograde = arena.coins[0].last_agg_trade_ms.load(Ordering::Relaxed);
+        arena.update_agg_trade(0, true, 7.0, 50_000);
         assert_eq!(
             arena.coins[0].last_agg_trade_ms.load(Ordering::Relaxed),
-            61_000,
-            "reloj monotónico"
+            clock_before_retrograde,
+            "el retrógrado no modifica el reloj"
         );
-        let v3 = arena.coins[0].agg_buy_vol.load(Ordering::Relaxed);
-        assert!((v3 - v2).abs() < 1e-9, "retrógrado no decae: {v3} vs {v2}");
+        assert_eq!(
+            arena.coins[0].agg_buy_vol.load(Ordering::Relaxed),
+            buy_before_retrograde,
+            "el retrógrado no modifica buy"
+        );
+        assert_eq!(
+            arena.coins[0].agg_sell_vol.load(Ordering::Relaxed),
+            sell_before_retrograde,
+            "el retrógrado no modifica sell"
+        );
     }
 }
