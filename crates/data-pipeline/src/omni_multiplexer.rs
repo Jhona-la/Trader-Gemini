@@ -1179,9 +1179,7 @@ pub fn dvol_de_csv(csv: &[u8], ahora_ms: u64) -> Result<f64, DvolNoPublicado> {
     if !csv.ends_with(b"\n") {
         filas.next_back();
     }
-    let Some(ultima) = filas
-        .rfind(|f| columnas(f).nth(1) == Some(DVOL_INDICE.as_bytes()))
-    else {
+    let Some(ultima) = filas.rfind(|f| columnas(f).nth(1) == Some(DVOL_INDICE.as_bytes())) else {
         return Err(DvolNoPublicado::SinFila);
     };
     let mut c = columnas(ultima);
@@ -1697,429 +1695,431 @@ mod tests {
         let omni = state.get_features();
         assert_eq!(omni[25].to_bits(), 0.0f64.to_bits());
         assert_eq!(omni[27].to_bits(), 0.0f64.to_bits());
-
     }
     mod dvol_funding_tests {
         use super::*;
 
-    /// CSV de funding de OKX como lo escribe el guion 172: cabecera y filas.
-    fn csv_funding_okx(filas: &str) -> String {
-        format!("{FUNDING_OKX_CABECERA}\r\n{filas}")
-    }
-
-    /// Carpeta temporal propia de la prueba, con el CSV de funding ya escrito.
-    struct CsvFundingOkx(PathBuf);
-
-    impl CsvFundingOkx {
-        fn nueva(prueba: &str, filas: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("tg_funding_okx_{}_{prueba}", std::process::id()));
-            std::fs::create_dir_all(dir.join(FUNDING_OKX_SUBDIR)).expect("carpeta temporal");
-            std::fs::write(
-                dir.join(FUNDING_OKX_SUBDIR)
-                    .join(format!("{FUNDING_OKX_INST_ID}.csv")),
-                csv_funding_okx(filas),
-            )
-            .expect("csv de prueba");
-            Self(dir)
+        /// CSV de funding de OKX como lo escribe el guion 172: cabecera y filas.
+        fn csv_funding_okx(filas: &str) -> String {
+            format!("{FUNDING_OKX_CABECERA}\r\n{filas}")
         }
-    }
 
-    impl Drop for CsvFundingOkx {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+        /// Carpeta temporal propia de la prueba, con el CSV de funding ya escrito.
+        struct CsvFundingOkx(PathBuf);
+
+        impl CsvFundingOkx {
+            fn nueva(prueba: &str, filas: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("tg_funding_okx_{}_{prueba}", std::process::id()));
+                std::fs::create_dir_all(dir.join(FUNDING_OKX_SUBDIR)).expect("carpeta temporal");
+                std::fs::write(
+                    dir.join(FUNDING_OKX_SUBDIR)
+                        .join(format!("{FUNDING_OKX_INST_ID}.csv")),
+                    csv_funding_okx(filas),
+                )
+                .expect("csv de prueba");
+                Self(dir)
+            }
         }
-    }
 
-    /// Fila del CSV de funding de OKX con CRLF, como las escribe el guion 172.
-    /// La tercera columna (`realized_rate`) lleva OTRO valor: en el CSV real es
-    /// igual a `funding_rate`, así que sólo así se detecta leer la columna
-    /// equivocada.
-    fn fila_funding_okx(fila_ms: u64, tasa: &str) -> String {
-        format!("{fila_ms},{tasa},9.8765432109,current_period\r\n")
-    }
+        impl Drop for CsvFundingOkx {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
 
-    #[test]
-    fn funding_okx_fila_fresca_publica() {
-        // Forma real del archivo: bloques de tres filas en orden descendente,
-        // así que la fila más reciente NO es la última línea del CSV.
-        let filas = fila_funding_okx(AHORA_MS - 26 * 3_600_000, "0.0000157136352002")
-            + &fila_funding_okx(AHORA_MS - 27 * 3_600_000, "0.0000291336015472")
-            + &fila_funding_okx(AHORA_MS - 28 * 3_600_000, "0.0000129728568923")
-            + &fila_funding_okx(AHORA_MS - 3 * 3_600_000, "-0.0001071829808715")
-            + &fila_funding_okx(AHORA_MS - 11 * 3_600_000, "0.0000157136352002")
-            + &fila_funding_okx(AHORA_MS - 19 * 3_600_000, "-0.0000546715101211");
-        let csv = CsvFundingOkx::nueva("fresca", &filas);
-        let state = OmniState::new();
-        assert_eq!(
-            publicar_funding_okx(&state, &csv.0, AHORA_MS),
-            Ok(-0.0001071829808715)
-        );
-        assert_eq!(
-            state.okx_funding_rate.load(Ordering::Relaxed),
-            (-0.0001071829808715_f64).to_bits()
-        );
-    }
+        /// Fila del CSV de funding de OKX con CRLF, como las escribe el guion 172.
+        /// La tercera columna (`realized_rate`) lleva OTRO valor: en el CSV real es
+        /// igual a `funding_rate`, así que sólo así se detecta leer la columna
+        /// equivocada.
+        fn fila_funding_okx(fila_ms: u64, tasa: &str) -> String {
+            format!("{fila_ms},{tasa},9.8765432109,current_period\r\n")
+        }
 
-    #[test]
-    fn funding_okx_fila_vieja_no_publica() {
-        let filas = fila_funding_okx(AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS - 1, "0.0001");
-        let csv = CsvFundingOkx::nueva("vieja", &filas);
-        let state = OmniState::new();
-        assert_eq!(
-            publicar_funding_okx(&state, &csv.0, AHORA_MS),
-            Err(FundingNoPublicado::Vieja {
-                edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-        assert!(
-            f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan(),
-            "el átomo sigue sin publicar"
-        );
-        // Límite aplicable: 9 h exactas todavía publica; un milisegundo más, no.
-        let limite = AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS;
-        assert_eq!(
-            funding_okx_de_csv(
-                csv_funding_okx(&fila_funding_okx(limite, "0.0001")).as_bytes(),
-                AHORA_MS
-            ),
-            Ok(0.0001)
-        );
-        assert_eq!(
-            funding_okx_de_csv(
-                csv_funding_okx(&fila_funding_okx(limite - 1, "0.0001")).as_bytes(),
-                AHORA_MS
-            ),
-            Err(FundingNoPublicado::Vieja {
-                edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-    }
-
-    #[test]
-    fn funding_okx_archivo_ausente_no_rompe() {
-        let state = OmniState::new();
-        let vacia =
-            std::env::temp_dir().join(format!("tg_funding_okx_{}_ausente", std::process::id()));
-        std::fs::create_dir_all(&vacia).expect("carpeta temporal");
-        // Carpeta de la cinta sin la subcarpeta okx_funding, y ruta inexistente.
-        assert_eq!(
-            publicar_funding_okx(&state, &vacia, AHORA_MS),
-            Err(FundingNoPublicado::SinArchivo)
-        );
-        assert_eq!(
-            publicar_funding_okx(&state, &vacia.join("no_existe"), AHORA_MS),
-            Err(FundingNoPublicado::SinArchivo)
-        );
-        let _ = std::fs::remove_dir_all(&vacia);
-        assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
-    }
-
-    #[test]
-    fn funding_okx_fila_adelantada_no_publica() {
-        let csv = CsvFundingOkx::nueva("adelantada", &fila_funding_okx(AHORA_MS + 1, "0.0001"));
-        let state = OmniState::new();
-        assert_eq!(
-            publicar_funding_okx(&state, &csv.0, AHORA_MS),
-            Err(FundingNoPublicado::Adelantada { adelanto_ms: 1 })
-        );
-        assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
-        // Límite aplicable: una fila que vence justo ahora todavía publica.
-        assert_eq!(
-            funding_okx_de_csv(
-                csv_funding_okx(&fila_funding_okx(AHORA_MS, "0.0001")).as_bytes(),
-                AHORA_MS
-            ),
-            Ok(0.0001)
-        );
-    }
-
-    #[test]
-    fn funding_okx_fila_ilegible_no_publica() {
-        let casos = [
-            ("tasa_no_numerica", fila_funding_okx(AHORA_MS, "n/a")),
-            ("tasa_nan", fila_funding_okx(AHORA_MS, "NaN")),
-            ("tasa_inf", fila_funding_okx(AHORA_MS, "inf")),
-            (
-                "tiempo_no_numerico",
-                "ayer,0.0001,0.0001,current_period\r\n".to_string(),
-            ),
-            (
-                "tres_columnas",
-                format!("{AHORA_MS},0.0001,current_period\r\n"),
-            ),
-            (
-                "cinco_columnas",
-                format!("{AHORA_MS},0.0001,0.0001,current_period,0\r\n"),
-            ),
-        ];
-        for (nombre, filas) in casos {
-            let csv = CsvFundingOkx::nueva(nombre, &filas);
+        #[test]
+        fn funding_okx_fila_fresca_publica() {
+            // Forma real del archivo: bloques de tres filas en orden descendente,
+            // así que la fila más reciente NO es la última línea del CSV.
+            let filas = fila_funding_okx(AHORA_MS - 26 * 3_600_000, "0.0000157136352002")
+                + &fila_funding_okx(AHORA_MS - 27 * 3_600_000, "0.0000291336015472")
+                + &fila_funding_okx(AHORA_MS - 28 * 3_600_000, "0.0000129728568923")
+                + &fila_funding_okx(AHORA_MS - 3 * 3_600_000, "-0.0001071829808715")
+                + &fila_funding_okx(AHORA_MS - 11 * 3_600_000, "0.0000157136352002")
+                + &fila_funding_okx(AHORA_MS - 19 * 3_600_000, "-0.0000546715101211");
+            let csv = CsvFundingOkx::nueva("fresca", &filas);
             let state = OmniState::new();
             assert_eq!(
                 publicar_funding_okx(&state, &csv.0, AHORA_MS),
-                Err(FundingNoPublicado::Ilegible),
-                "{nombre}"
+                Ok(-0.0001071829808715)
+            );
+            assert_eq!(
+                state.okx_funding_rate.load(Ordering::Relaxed),
+                (-0.0001071829808715_f64).to_bits()
+            );
+        }
+
+        #[test]
+        fn funding_okx_fila_vieja_no_publica() {
+            let filas = fila_funding_okx(AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS - 1, "0.0001");
+            let csv = CsvFundingOkx::nueva("vieja", &filas);
+            let state = OmniState::new();
+            assert_eq!(
+                publicar_funding_okx(&state, &csv.0, AHORA_MS),
+                Err(FundingNoPublicado::Vieja {
+                    edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
+                })
             );
             assert!(
                 f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan(),
-                "{nombre}"
+                "el átomo sigue sin publicar"
+            );
+            // Límite aplicable: 9 h exactas todavía publica; un milisegundo más, no.
+            let limite = AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS;
+            assert_eq!(
+                funding_okx_de_csv(
+                    csv_funding_okx(&fila_funding_okx(limite, "0.0001")).as_bytes(),
+                    AHORA_MS
+                ),
+                Ok(0.0001)
+            );
+            assert_eq!(
+                funding_okx_de_csv(
+                    csv_funding_okx(&fila_funding_okx(limite - 1, "0.0001")).as_bytes(),
+                    AHORA_MS
+                ),
+                Err(FundingNoPublicado::Vieja {
+                    edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
+                })
             );
         }
-        // Sólo cabecera: no hay fila que publicar.
-        let csv = CsvFundingOkx::nueva("solo_cabecera", "");
-        assert_eq!(
-            publicar_funding_okx(&OmniState::new(), &csv.0, AHORA_MS),
-            Err(FundingNoPublicado::SinFila)
-        );
-        // Cabecera distinta de la del guion 172: no se interpreta el archivo.
-        let otro_esquema = format!(
-            "utc_ms,rate,realized,metodo\r\n{}",
-            fila_funding_okx(AHORA_MS, "0.0001")
-        );
-        assert_eq!(
-            funding_okx_de_csv(otro_esquema.as_bytes(), AHORA_MS),
-            Err(FundingNoPublicado::Ilegible)
-        );
-        // La fila más reciente es ilegible aunque haya una anterior sana: no se
-        // cae a la anterior.
-        let dudosa =
-            fila_funding_okx(AHORA_MS - 60_000, "0.0001") + &fila_funding_okx(AHORA_MS, "n/a");
-        assert_eq!(
-            funding_okx_de_csv(csv_funding_okx(&dudosa).as_bytes(), AHORA_MS),
-            Err(FundingNoPublicado::Ilegible)
-        );
-        // Última fila a medias (el escritor no cerró la línea): todavía no es
-        // fila y vale la completa anterior.
-        let a_medias =
-            fila_funding_okx(AHORA_MS - 60_000, "0.0001") + &format!("{},0.0002", AHORA_MS);
-        assert_eq!(
-            funding_okx_de_csv(csv_funding_okx(&a_medias).as_bytes(), AHORA_MS),
-            Ok(0.0001)
-        );
-    }
 
-    #[test]
-    fn funding_okx_solo_lee_el_csv_del_instrumento() {
-        let filas = fila_funding_okx(AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS - 1, "0.0001");
-        let csv = CsvFundingOkx::nueva("instrumento", &filas);
-        std::fs::write(
-            csv.0.join(FUNDING_OKX_SUBDIR).join("ETH-USDT-SWAP.csv"),
-            csv_funding_okx(&fila_funding_okx(AHORA_MS, "0.0009")),
-        )
-        .expect("csv de otro instrumento");
-        assert_eq!(
-            publicar_funding_okx(&OmniState::new(), &csv.0, AHORA_MS),
-            Err(FundingNoPublicado::Vieja {
-                edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-    }
+        #[test]
+        fn funding_okx_archivo_ausente_no_rompe() {
+            let state = OmniState::new();
+            let vacia =
+                std::env::temp_dir().join(format!("tg_funding_okx_{}_ausente", std::process::id()));
+            std::fs::create_dir_all(&vacia).expect("carpeta temporal");
+            // Carpeta de la cinta sin la subcarpeta okx_funding, y ruta inexistente.
+            assert_eq!(
+                publicar_funding_okx(&state, &vacia, AHORA_MS),
+                Err(FundingNoPublicado::SinArchivo)
+            );
+            assert_eq!(
+                publicar_funding_okx(&state, &vacia.join("no_existe"), AHORA_MS),
+                Err(FundingNoPublicado::SinArchivo)
+            );
+            let _ = std::fs::remove_dir_all(&vacia);
+            assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
+        }
 
-    /// Carpeta temporal propia de la prueba, con un CSV mensual ya escrito.
-    struct CsvDvol(PathBuf);
+        #[test]
+        fn funding_okx_fila_adelantada_no_publica() {
+            let csv = CsvFundingOkx::nueva("adelantada", &fila_funding_okx(AHORA_MS + 1, "0.0001"));
+            let state = OmniState::new();
+            assert_eq!(
+                publicar_funding_okx(&state, &csv.0, AHORA_MS),
+                Err(FundingNoPublicado::Adelantada { adelanto_ms: 1 })
+            );
+            assert!(f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan());
+            // Límite aplicable: una fila que vence justo ahora todavía publica.
+            assert_eq!(
+                funding_okx_de_csv(
+                    csv_funding_okx(&fila_funding_okx(AHORA_MS, "0.0001")).as_bytes(),
+                    AHORA_MS
+                ),
+                Ok(0.0001)
+            );
+        }
 
-    impl CsvDvol {
-        fn nueva(prueba: &str, filas: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("tg_dvol_{}_{prueba}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("carpeta temporal de la prueba");
-            let cabecera = "utc_ms_local,indice,valor,utc_ms_respuesta\r\n";
+        #[test]
+        fn funding_okx_fila_ilegible_no_publica() {
+            let casos = [
+                ("tasa_no_numerica", fila_funding_okx(AHORA_MS, "n/a")),
+                ("tasa_nan", fila_funding_okx(AHORA_MS, "NaN")),
+                ("tasa_inf", fila_funding_okx(AHORA_MS, "inf")),
+                (
+                    "tiempo_no_numerico",
+                    "ayer,0.0001,0.0001,current_period\r\n".to_string(),
+                ),
+                (
+                    "tres_columnas",
+                    format!("{AHORA_MS},0.0001,current_period\r\n"),
+                ),
+                (
+                    "cinco_columnas",
+                    format!("{AHORA_MS},0.0001,0.0001,current_period,0\r\n"),
+                ),
+            ];
+            for (nombre, filas) in casos {
+                let csv = CsvFundingOkx::nueva(nombre, &filas);
+                let state = OmniState::new();
+                assert_eq!(
+                    publicar_funding_okx(&state, &csv.0, AHORA_MS),
+                    Err(FundingNoPublicado::Ilegible),
+                    "{nombre}"
+                );
+                assert!(
+                    f64::from_bits(state.okx_funding_rate.load(Ordering::Relaxed)).is_nan(),
+                    "{nombre}"
+                );
+            }
+            // Sólo cabecera: no hay fila que publicar.
+            let csv = CsvFundingOkx::nueva("solo_cabecera", "");
+            assert_eq!(
+                publicar_funding_okx(&OmniState::new(), &csv.0, AHORA_MS),
+                Err(FundingNoPublicado::SinFila)
+            );
+            // Cabecera distinta de la del guion 172: no se interpreta el archivo.
+            let otro_esquema = format!(
+                "utc_ms,rate,realized,metodo\r\n{}",
+                fila_funding_okx(AHORA_MS, "0.0001")
+            );
+            assert_eq!(
+                funding_okx_de_csv(otro_esquema.as_bytes(), AHORA_MS),
+                Err(FundingNoPublicado::Ilegible)
+            );
+            // La fila más reciente es ilegible aunque haya una anterior sana: no se
+            // cae a la anterior.
+            let dudosa =
+                fila_funding_okx(AHORA_MS - 60_000, "0.0001") + &fila_funding_okx(AHORA_MS, "n/a");
+            assert_eq!(
+                funding_okx_de_csv(csv_funding_okx(&dudosa).as_bytes(), AHORA_MS),
+                Err(FundingNoPublicado::Ilegible)
+            );
+            // Última fila a medias (el escritor no cerró la línea): todavía no es
+            // fila y vale la completa anterior.
+            let a_medias =
+                fila_funding_okx(AHORA_MS - 60_000, "0.0001") + &format!("{},0.0002", AHORA_MS);
+            assert_eq!(
+                funding_okx_de_csv(csv_funding_okx(&a_medias).as_bytes(), AHORA_MS),
+                Ok(0.0001)
+            );
+        }
+
+        #[test]
+        fn funding_okx_solo_lee_el_csv_del_instrumento() {
+            let filas = fila_funding_okx(AHORA_MS - FUNDING_MAX_ANTIGUEDAD_MS - 1, "0.0001");
+            let csv = CsvFundingOkx::nueva("instrumento", &filas);
             std::fs::write(
-                dir.join("deribit_dvol_202612.csv"),
-                cabecera.to_string() + filas,
+                csv.0.join(FUNDING_OKX_SUBDIR).join("ETH-USDT-SWAP.csv"),
+                csv_funding_okx(&fila_funding_okx(AHORA_MS, "0.0009")),
             )
-            .expect("csv de prueba");
-            Self(dir)
+            .expect("csv de otro instrumento");
+            assert_eq!(
+                publicar_funding_okx(&OmniState::new(), &csv.0, AHORA_MS),
+                Err(FundingNoPublicado::Vieja {
+                    edad_ms: FUNDING_MAX_ANTIGUEDAD_MS + 1
+                })
+            );
         }
-    }
 
-    impl Drop for CsvDvol {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+        /// Carpeta temporal propia de la prueba, con un CSV mensual ya escrito.
+        struct CsvDvol(PathBuf);
+
+        impl CsvDvol {
+            fn nueva(prueba: &str, filas: &str) -> Self {
+                let dir =
+                    std::env::temp_dir().join(format!("tg_dvol_{}_{prueba}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("carpeta temporal de la prueba");
+                let cabecera = "utc_ms_local,indice,valor,utc_ms_respuesta\r\n";
+                std::fs::write(
+                    dir.join("deribit_dvol_202612.csv"),
+                    cabecera.to_string() + filas,
+                )
+                .expect("csv de prueba");
+                Self(dir)
+            }
         }
-    }
 
-    const AHORA_MS: u64 = 1_700_000_000_000;
+        impl Drop for CsvDvol {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
 
-    /// Fila del índice DVOL con CRLF, como las escribe el guion 170.
-    fn fila_dvol(fila_ms: u64, valor: &str) -> String {
-        format!("{fila_ms},{DVOL_INDICE},{valor},0\r\n")
-    }
+        const AHORA_MS: u64 = 1_700_000_000_000;
 
-    #[test]
-    fn dvol_fila_fresca_publica() {
-        // La última fila del archivo es de ETH: el slot toma la última de BTC.
-        let filas = fila_dvol(AHORA_MS - 60_000, "88.27")
-            + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000);
-        let csv = CsvDvol::nueva("fresca", &filas);
-        let state = OmniState::new();
-        assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
-        assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
-    }
+        /// Fila del índice DVOL con CRLF, como las escribe el guion 170.
+        fn fila_dvol(fila_ms: u64, valor: &str) -> String {
+            format!("{fila_ms},{DVOL_INDICE},{valor},0\r\n")
+        }
 
-    #[test]
-    fn dvol_fila_vieja_no_publica() {
-        let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "88.27");
-        let csv = CsvDvol::nueva("vieja", &filas);
-        let state = OmniState::new();
-        assert_eq!(
-            publicar_dvol(&state, &csv.0, AHORA_MS),
-            Err(DvolNoPublicado::Vieja {
-                edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-        assert_eq!(
-            state.get_features()[40].to_bits(),
-            50.0_f64.to_bits(),
-            "el slot conserva su valor"
-        );
-        // Límite aplicable: 30 min exactos todavía publica; un milisegundo más, no.
-        let limite = AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS;
-        assert_eq!(
-            dvol_de_csv(fila_dvol(limite, "88.27").as_bytes(), AHORA_MS),
-            Ok(88.27)
-        );
-        assert_eq!(
-            dvol_de_csv(fila_dvol(limite - 1, "88.27").as_bytes(), AHORA_MS),
-            Err(DvolNoPublicado::Vieja {
-                edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-    }
+        #[test]
+        fn dvol_fila_fresca_publica() {
+            // La última fila del archivo es de ETH: el slot toma la última de BTC.
+            let filas = fila_dvol(AHORA_MS - 60_000, "88.27")
+                + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000);
+            let csv = CsvDvol::nueva("fresca", &filas);
+            let state = OmniState::new();
+            assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
+            assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
+        }
 
-    #[test]
-    fn dvol_archivo_ausente_no_rompe() {
-        let state = OmniState::new();
-        let vacia = std::env::temp_dir().join(format!("tg_dvol_{}_ausente", std::process::id()));
-        std::fs::create_dir_all(&vacia).expect("carpeta temporal de la prueba");
-        assert_eq!(
-            publicar_dvol(&state, &vacia, AHORA_MS),
-            Err(DvolNoPublicado::SinArchivo)
-        );
-        assert_eq!(
-            publicar_dvol(&state, &vacia.join("no_existe"), AHORA_MS),
-            Err(DvolNoPublicado::SinArchivo)
-        );
-        let _ = std::fs::remove_dir_all(&vacia);
-        assert_eq!(state.get_features()[40].to_bits(), 50.0_f64.to_bits());
-    }
-
-    #[test]
-    fn dvol_fila_ilegible_no_publica() {
-        let casos = [
-            ("valor_no_numerico", fila_dvol(AHORA_MS, "n/a")),
-            ("valor_cero", fila_dvol(AHORA_MS, "0")),
-            ("valor_nan", fila_dvol(AHORA_MS, "NaN")),
-            (
-                "sin_cuarta_columna",
-                format!("{AHORA_MS},{DVOL_INDICE},88.27\r\n"),
-            ),
-            ("solo_cabecera", String::new()),
-        ];
-        for (nombre, filas) in casos {
-            let csv = CsvDvol::nueva(nombre, &filas);
+        #[test]
+        fn dvol_fila_vieja_no_publica() {
+            let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "88.27");
+            let csv = CsvDvol::nueva("vieja", &filas);
             let state = OmniState::new();
             assert_eq!(
                 publicar_dvol(&state, &csv.0, AHORA_MS),
-                Err(DvolNoPublicado::SinFila),
-                "{nombre}"
+                Err(DvolNoPublicado::Vieja {
+                    edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+                })
             );
             assert_eq!(
                 state.get_features()[40].to_bits(),
                 50.0_f64.to_bits(),
-                "{nombre}"
+                "el slot conserva su valor"
+            );
+            // Límite aplicable: 30 min exactos todavía publica; un milisegundo más, no.
+            let limite = AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS;
+            assert_eq!(
+                dvol_de_csv(fila_dvol(limite, "88.27").as_bytes(), AHORA_MS),
+                Ok(88.27)
+            );
+            assert_eq!(
+                dvol_de_csv(fila_dvol(limite - 1, "88.27").as_bytes(), AHORA_MS),
+                Err(DvolNoPublicado::Vieja {
+                    edad_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+                })
             );
         }
-        // Última fila a medias (el escritor no cerró la línea): todavía no es fila
-        // y vale la anterior completa.
-        let a_medias =
-            fila_dvol(AHORA_MS - 60_000, "88.27") + &format!("{AHORA_MS},{DVOL_INDICE},88");
-        assert_eq!(dvol_de_csv(a_medias.as_bytes(), AHORA_MS), Ok(88.27));
-    }
 
-    #[test]
-    fn dvol_fila_adelantada_no_publica() {
-        let adelantada = AHORA_MS + DVOL_MAX_ANTIGUEDAD_MS + 1;
-        assert_eq!(
-            dvol_de_csv(fila_dvol(adelantada, "88.27").as_bytes(), AHORA_MS),
-            Err(DvolNoPublicado::Adelantada {
-                adelanto_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
-            })
-        );
-        // Un reloj que retrocedió dentro de la ventana no bloquea la fila.
-        assert_eq!(
-            dvol_de_csv(fila_dvol(AHORA_MS + 1_000, "88.27").as_bytes(), AHORA_MS),
-            Ok(88.27)
-        );
-    }
-
-    #[test]
-    fn dvol_toma_el_csv_mensual_mas_reciente() {
-        let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "70.00");
-        let csv = CsvDvol::nueva("mensual", &filas);
-        std::fs::write(csv.0.join("dvol.lock"), "5").expect("cerrojo del guion");
-        std::fs::write(
-            csv.0.join("deribit_dvol_202701.csv"),
-            fila_dvol(AHORA_MS - 1_000, "88.27"),
-        )
-        .expect("csv del mes siguiente");
-        assert_eq!(
-            publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
-            Ok(88.27)
-        );
-    }
-
-    #[test]
-    fn dvol_carpeta_externas_respeta_la_variable_y_sino_el_perfil() {
-        let perfil = OsStr::new("C:/Users/operador");
-        assert_eq!(
-            carpeta_externas_for(Some(OsStr::new("C:/tmp/externas")), Some(perfil)),
-            PathBuf::from("C:/tmp/externas")
-        );
-        assert_eq!(
-            carpeta_externas_for(Some(OsStr::new("")), Some(perfil)),
-            PathBuf::from("C:/Users/operador").join(EXTERNAS_CINTA_SUBDIR)
-        );
-        assert_eq!(
-            carpeta_externas_for(None, None),
-            PathBuf::from(EXTERNAS_CINTA_SUBDIR)
-        );
-    }
-
-    #[test]
-    fn dvol_filas_intercaladas_publican_la_btc() {
-        // BTC y ETH alternados, como el CSV real. La última línea (BTC) está a
-        // medias y todavía no cuenta: vale la última fila completa de BTC.
-        let filas = fila_dvol(AHORA_MS - 120_000, "70.00")
-            + &format!("{},ethdvol_usdc,60.00,0\r\n", AHORA_MS - 119_000)
-            + &fila_dvol(AHORA_MS - 60_000, "88.27")
-            + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000)
-            + &format!("{AHORA_MS},{DVOL_INDICE},99");
-        let csv = CsvDvol::nueva("intercaladas", &filas);
-        let state = OmniState::new();
-        assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
-        assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
-    }
-
-    #[test]
-    fn dvol_archivo_extra_no_desplaza_al_mensual() {
-        let csv = CsvDvol::nueva("extra", &fila_dvol(AHORA_MS - 60_000, "88.27"));
-        // Mismo prefijo y sufijo, o fechas que no son un mes: ordenan antes o
-        // después del mensual y no deben ganarle.
-        for nombre in [
-            "deribit_dvol_backup.csv",
-            "deribit_dvol_20261.csv",
-            "deribit_dvol_202613.csv",
-        ] {
-            std::fs::write(csv.0.join(nombre), fila_dvol(AHORA_MS, "70.00")).expect("csv extra");
-            assert!(!es_csv_dvol_mensual(nombre), "{nombre}");
+        #[test]
+        fn dvol_archivo_ausente_no_rompe() {
+            let state = OmniState::new();
+            let vacia =
+                std::env::temp_dir().join(format!("tg_dvol_{}_ausente", std::process::id()));
+            std::fs::create_dir_all(&vacia).expect("carpeta temporal de la prueba");
+            assert_eq!(
+                publicar_dvol(&state, &vacia, AHORA_MS),
+                Err(DvolNoPublicado::SinArchivo)
+            );
+            assert_eq!(
+                publicar_dvol(&state, &vacia.join("no_existe"), AHORA_MS),
+                Err(DvolNoPublicado::SinArchivo)
+            );
+            let _ = std::fs::remove_dir_all(&vacia);
+            assert_eq!(state.get_features()[40].to_bits(), 50.0_f64.to_bits());
         }
-        assert_eq!(
-            publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
-            Ok(88.27)
-        );
-        assert!(es_csv_dvol_mensual("deribit_dvol_202612.csv"));
-        assert!(es_csv_dvol_mensual("deribit_dvol_202701.csv"));
-    }
+
+        #[test]
+        fn dvol_fila_ilegible_no_publica() {
+            let casos = [
+                ("valor_no_numerico", fila_dvol(AHORA_MS, "n/a")),
+                ("valor_cero", fila_dvol(AHORA_MS, "0")),
+                ("valor_nan", fila_dvol(AHORA_MS, "NaN")),
+                (
+                    "sin_cuarta_columna",
+                    format!("{AHORA_MS},{DVOL_INDICE},88.27\r\n"),
+                ),
+                ("solo_cabecera", String::new()),
+            ];
+            for (nombre, filas) in casos {
+                let csv = CsvDvol::nueva(nombre, &filas);
+                let state = OmniState::new();
+                assert_eq!(
+                    publicar_dvol(&state, &csv.0, AHORA_MS),
+                    Err(DvolNoPublicado::SinFila),
+                    "{nombre}"
+                );
+                assert_eq!(
+                    state.get_features()[40].to_bits(),
+                    50.0_f64.to_bits(),
+                    "{nombre}"
+                );
+            }
+            // Última fila a medias (el escritor no cerró la línea): todavía no es fila
+            // y vale la anterior completa.
+            let a_medias =
+                fila_dvol(AHORA_MS - 60_000, "88.27") + &format!("{AHORA_MS},{DVOL_INDICE},88");
+            assert_eq!(dvol_de_csv(a_medias.as_bytes(), AHORA_MS), Ok(88.27));
+        }
+
+        #[test]
+        fn dvol_fila_adelantada_no_publica() {
+            let adelantada = AHORA_MS + DVOL_MAX_ANTIGUEDAD_MS + 1;
+            assert_eq!(
+                dvol_de_csv(fila_dvol(adelantada, "88.27").as_bytes(), AHORA_MS),
+                Err(DvolNoPublicado::Adelantada {
+                    adelanto_ms: DVOL_MAX_ANTIGUEDAD_MS + 1
+                })
+            );
+            // Un reloj que retrocedió dentro de la ventana no bloquea la fila.
+            assert_eq!(
+                dvol_de_csv(fila_dvol(AHORA_MS + 1_000, "88.27").as_bytes(), AHORA_MS),
+                Ok(88.27)
+            );
+        }
+
+        #[test]
+        fn dvol_toma_el_csv_mensual_mas_reciente() {
+            let filas = fila_dvol(AHORA_MS - DVOL_MAX_ANTIGUEDAD_MS - 1, "70.00");
+            let csv = CsvDvol::nueva("mensual", &filas);
+            std::fs::write(csv.0.join("dvol.lock"), "5").expect("cerrojo del guion");
+            std::fs::write(
+                csv.0.join("deribit_dvol_202701.csv"),
+                fila_dvol(AHORA_MS - 1_000, "88.27"),
+            )
+            .expect("csv del mes siguiente");
+            assert_eq!(
+                publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
+                Ok(88.27)
+            );
+        }
+
+        #[test]
+        fn dvol_carpeta_externas_respeta_la_variable_y_sino_el_perfil() {
+            let perfil = OsStr::new("C:/Users/operador");
+            assert_eq!(
+                carpeta_externas_for(Some(OsStr::new("C:/tmp/externas")), Some(perfil)),
+                PathBuf::from("C:/tmp/externas")
+            );
+            assert_eq!(
+                carpeta_externas_for(Some(OsStr::new("")), Some(perfil)),
+                PathBuf::from("C:/Users/operador").join(EXTERNAS_CINTA_SUBDIR)
+            );
+            assert_eq!(
+                carpeta_externas_for(None, None),
+                PathBuf::from(EXTERNAS_CINTA_SUBDIR)
+            );
+        }
+
+        #[test]
+        fn dvol_filas_intercaladas_publican_la_btc() {
+            // BTC y ETH alternados, como el CSV real. La última línea (BTC) está a
+            // medias y todavía no cuenta: vale la última fila completa de BTC.
+            let filas = fila_dvol(AHORA_MS - 120_000, "70.00")
+                + &format!("{},ethdvol_usdc,60.00,0\r\n", AHORA_MS - 119_000)
+                + &fila_dvol(AHORA_MS - 60_000, "88.27")
+                + &format!("{},ethdvol_usdc,86.23,0\r\n", AHORA_MS - 59_000)
+                + &format!("{AHORA_MS},{DVOL_INDICE},99");
+            let csv = CsvDvol::nueva("intercaladas", &filas);
+            let state = OmniState::new();
+            assert_eq!(publicar_dvol(&state, &csv.0, AHORA_MS), Ok(88.27));
+            assert_eq!(state.get_features()[40].to_bits(), 88.27_f64.to_bits());
+        }
+
+        #[test]
+        fn dvol_archivo_extra_no_desplaza_al_mensual() {
+            let csv = CsvDvol::nueva("extra", &fila_dvol(AHORA_MS - 60_000, "88.27"));
+            // Mismo prefijo y sufijo, o fechas que no son un mes: ordenan antes o
+            // después del mensual y no deben ganarle.
+            for nombre in [
+                "deribit_dvol_backup.csv",
+                "deribit_dvol_20261.csv",
+                "deribit_dvol_202613.csv",
+            ] {
+                std::fs::write(csv.0.join(nombre), fila_dvol(AHORA_MS, "70.00"))
+                    .expect("csv extra");
+                assert!(!es_csv_dvol_mensual(nombre), "{nombre}");
+            }
+            assert_eq!(
+                publicar_dvol(&OmniState::new(), &csv.0, AHORA_MS),
+                Ok(88.27)
+            );
+            assert!(es_csv_dvol_mensual("deribit_dvol_202612.csv"));
+            assert!(es_csv_dvol_mensual("deribit_dvol_202701.csv"));
+        }
     }
 }
