@@ -1,4 +1,4 @@
-use dark_alpha_engine::DarkAlphaEngine;
+use dark_alpha_engine::{DarkAlphaEngine, Scaler};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
@@ -47,6 +47,36 @@ fn shuffle(indices: &mut [usize], prng: &mut XorShift) {
         let j = (prng.next() as usize) % (i + 1);
         indices.swap(i, j);
     }
+}
+
+fn fit_scaler(inputs: &[Vec<f64>], train_size: usize) -> Option<Scaler> {
+    let training_inputs = inputs.get(..train_size)?;
+    let dim = training_inputs.first()?.len();
+    if dim == 0
+        || training_inputs
+            .iter()
+            .any(|row| row.len() != dim || row.iter().any(|value| !value.is_finite()))
+    {
+        return None;
+    }
+
+    let sample_count = training_inputs.len() as f64;
+    let mut mean = vec![0.0; dim];
+    for row in training_inputs {
+        for (mean, value) in mean.iter_mut().zip(row) {
+            *mean += *value / sample_count;
+        }
+    }
+
+    let mut variance = vec![0.0; dim];
+    for row in training_inputs {
+        for ((variance, value), mean) in variance.iter_mut().zip(row).zip(&mean) {
+            *variance += (*value - *mean).powi(2) / sample_count;
+        }
+    }
+
+    let scaler = Scaler::new(mean, variance.into_iter().map(f64::sqrt).collect());
+    scaler.valid_for(dim).then_some(scaler)
 }
 
 fn main() {
@@ -144,9 +174,19 @@ fn main() {
         // inferencia. Y: holdout 10% temporal + gate de promoción — el modelo
         // solo se guarda si MEJORA la pérdida de validación (antes se
         // sobrescribía cada 30s incondicionalmente, pudiendo regresar).
-        let scaler_clone = engine.scaler.clone();
         let val_size = (num_samples / 10).max(1);
         let train_size = num_samples - val_size;
+        let previous_scaler = engine.scaler.clone();
+        let scaler = match fit_scaler(&inputs, train_size) {
+            Some(scaler) => scaler,
+            None => {
+                println!("No valid training partition before holdout. Skipping generation.");
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                continue;
+            }
+        };
+        engine.scaler = Some(scaler);
+        let scaler_clone = engine.scaler.clone();
         let val_inputs = inputs[train_size..].to_vec();
         let val_targets = targets[train_size..].to_vec();
         let inputs = &inputs[..train_size];
@@ -382,6 +422,7 @@ fn main() {
             engine.layer1 = snap_l1;
             engine.layer2 = snap_l2;
             engine.layer3 = snap_l3;
+            engine.scaler = previous_scaler;
             println!("💤 Sleeping 30s before next training generation...");
             std::thread::sleep(std::time::Duration::from_secs(30));
             continue;
@@ -407,5 +448,28 @@ fn main() {
 
         println!("💤 Sleeping 30s before next training generation...");
         std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_scaler_uses_train_variance_and_ignores_holdout() {
+        let old_scaler = Scaler::new(vec![2.0], vec![0.0]);
+        let train_size = 2;
+        let inputs_a = vec![vec![1.0], vec![3.0], vec![5.0]];
+        let inputs_b = vec![vec![1.0], vec![3.0], vec![500.0]];
+
+        let scaler_a = fit_scaler(&inputs_a, train_size).expect("training split is non-empty");
+        let scaler_b = fit_scaler(&inputs_b, train_size).expect("training split is non-empty");
+
+        assert_eq!(old_scaler.std_dev[0], 0.0);
+        assert!(scaler_a.std_dev[0] > 1e-6);
+        assert_eq!(scaler_a.mean, vec![2.0]);
+        assert_eq!(scaler_a.std_dev, vec![1.0]);
+        assert_eq!(scaler_a.mean, scaler_b.mean);
+        assert_eq!(scaler_a.std_dev, scaler_b.std_dev);
     }
 }
