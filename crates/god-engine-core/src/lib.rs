@@ -3458,8 +3458,8 @@ impl GodEngineCore {
         // eso las muertas se zeran aquí incondicionalmente. Para re-activar
         // un canal: cablear su productor y restaurar la lectura del slot.
         // omni[25] (us10Y) y omni[27] (WTI) ya tienen productor y arrancan
-        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 (fed_rate)
-        // sigue muerto.
+        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 lee el
+        // funding de OKX (omni[13]).
         let mut combined = [0.0; 54];
         for j in 0..34 {
             combined[j] = stateful_feats[j] as f64;
@@ -3536,9 +3536,14 @@ impl GodEngineCore {
         } else {
             0.0
         };
-        // [49] MUERTA (fed_rate): omni[29] sin productor — literal 5.5 del
-        // constructor servido como ~1.05 plausible. Cero incondicional.
-        combined[49] = 0.0;
+        // [49] funding de OKX: VIVA vía el poller del CSV externo (omni[13],
+        // tasa por fracción, fila de 8 h). Escala x10.000 como el 48 usa
+        // x1.000 sobre omni[11]; mismo recorte y 0.0 si no es finito (C-02).
+        combined[49] = if omni_features.len() > 13 && omni_features[13].is_finite() {
+            (omni_features[13] * 10_000.0).clamp(-5.0, 5.0)
+        } else {
+            0.0
+        };
         combined[50] = if omni_features.len() > 14 && omni_features[14] > 0.0 {
             (omni_features[14] / 50.0).clamp(0.0, 2.0)
         } else {
@@ -15441,8 +15446,8 @@ mod ml1_recortes_bit_a_bit_tests {
         // eso las muertas se zeran aquí incondicionalmente. Para re-activar
         // un canal: cablear su productor y restaurar la lectura del slot.
         // omni[25] (us10Y) y omni[27] (WTI) ya tienen productor y arrancan
-        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 (fed_rate)
-        // sigue muerto.
+        // en 0.0: lectura restaurada en los slots 45 y 47; el 49 lee el
+        // funding de OKX (omni[13]).
         let stateful_feats = core.feature_engines[coin_id].get_universal_features();
         let mut combined = [0.0; 54];
         for j in 0..34 {
@@ -15520,9 +15525,14 @@ mod ml1_recortes_bit_a_bit_tests {
         } else {
             0.0
         };
-        // [49] MUERTA (fed_rate): omni[29] sin productor — literal 5.5 del
-        // constructor servido como ~1.05 plausible. Cero incondicional.
-        combined[49] = 0.0;
+        // [49] funding de OKX: VIVA vía el poller del CSV externo (omni[13],
+        // tasa por fracción, fila de 8 h). Escala x10.000 como el 48 usa
+        // x1.000 sobre omni[11]; mismo recorte y 0.0 si no es finito (C-02).
+        combined[49] = if omni_features.len() > 13 && omni_features[13].is_finite() {
+            (omni_features[13] * 10_000.0).clamp(-5.0, 5.0)
+        } else {
+            0.0
+        };
         combined[50] = if omni_features.len() > 14 && omni_features[14] > 0.0 {
             (omni_features[14] / 50.0).clamp(0.0, 2.0)
         } else {
@@ -15937,6 +15947,54 @@ mod ml1_recortes_bit_a_bit_tests {
             0.0f64.to_bits(),
             "el slot 49 sigue sin productor"
         );
+    }
+
+    /// Slot 49: el funding de OKX (omni[13], tasa por fracción) llega al
+    /// tensor con la escala x10.000 del slot 48 y 0.0 estricto si no es
+    /// finito; el armado y su copia de paridad coinciden bit a bit.
+    #[test]
+    fn funding_okx_slot_49_escala_y_paridad_bit_a_bit() {
+        let _model_guard = crate::GlobalModelTestGuard::new();
+        let baseline = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let genome = quantum_arena::genome::SuperGenotype::from_vector(&baseline.to_vector());
+        let arena = GlobalArena::from_genome_in_own_stack(1_000.0, &genome);
+        let core = GodEngineCore::new_with_outcome_context(
+            arena,
+            outcome_context::OutcomeContext::IsolatedSimulation,
+        );
+
+        // Las dos vías con el mismo omni: bits iguales en los 54 slots.
+        let ambas = |tasa: f64| -> [f64; 54] {
+            let mut omni = [0.0f64; 54];
+            omni[13] = tasa;
+            let nuevo = core.build_54d_tensor(0, 10.0, 10.0, 100.0, &omni);
+            let antiguo = build_54d_tensor_antiguo(&core, 0, 10.0, 10.0, 100.0, &omni);
+            for (a, b) in nuevo.iter().zip(antiguo.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "omni[13]={tasa}");
+            }
+            nuevo
+        };
+
+        // -1,3e-5 x 10.000 = -0,13 exacto en el slot 49.
+        let t = ambas(-1.3e-5);
+        assert_eq!(
+            t[49].to_bits(),
+            (-0.13f64).to_bits(),
+            "tensor[49]={}",
+            t[49]
+        );
+        // Sin dato: 0.0 estricto.
+        assert_eq!(ambas(0.0)[49].to_bits(), 0.0f64.to_bits());
+        // No finito: 0.0 estricto, sin propagar NaN ni infinito.
+        for valor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                ambas(valor)[49].to_bits(),
+                0.0f64.to_bits(),
+                "omni[13]={valor}"
+            );
+        }
+        // El vecino 48 (funding de Binance) no se mueve.
+        assert_eq!(ambas(-1.3e-5)[48].to_bits(), 0.0f64.to_bits());
     }
 
     #[test]
