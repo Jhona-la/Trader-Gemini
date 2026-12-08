@@ -2956,7 +2956,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let oms_cierre = Arc::clone(&oms_session);
         puente_cuenta.vincular_testigo_cierre_v5(move || oms_cierre.intentar_generacion());
     }
-// totalMarginBalance de la ultima lectura REST de cuenta; lo usa la
+    // totalMarginBalance de la ultima lectura REST de cuenta; lo usa la
     // línea `[CARTERA] 60 s` para `div_srv` (N/D si no hay lectura).
     let srv_margin_cartera: Arc<std::sync::Mutex<Option<f64>>> = Arc::new(std::sync::Mutex::new(
         cuenta_cartera_arranque
@@ -10723,9 +10723,17 @@ mod tests {
         }
         let publicar = |productor, cap, cartera| {
             publicar_diario_del_inmune(
-                productor, cap, 1_000.0, DRAWDOWN, cartera, |mut productor| {
+                productor,
+                cap,
+                1_000.0,
+                DRAWDOWN,
+                cartera,
+                |mut productor| {
                     let _ = quantum_engine::host_oms::paso_diario_del_inmune(
-                        &mut productor, cap, 1_000.0, DRAWDOWN,
+                        &mut productor,
+                        cap,
+                        1_000.0,
+                        DRAWDOWN,
                     );
                     productor
                 },
@@ -10793,10 +10801,9 @@ mod tests {
                 cierre.join().unwrap().expect("persistidor drenado");
             });
 
-            let estado = diaria::cargar_estado_con_unidad(
-                &ruta, CUENTA, diaria::dia_utc(CORTE), unidad,
-            )
-            .unwrap();
+            let estado =
+                diaria::cargar_estado_con_unidad(&ruta, CUENTA, diaria::dia_utc(CORTE), unidad)
+                    .unwrap();
             if fuente == Completa {
                 let estado = estado.expect("dia acreditado");
                 assert_eq!(estado.e0, 1_000.0);

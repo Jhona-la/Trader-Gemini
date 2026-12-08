@@ -366,7 +366,10 @@ impl EstadoDiario {
                 if let Some(nativo) = self.flujos_nativos.get(id) {
                     s.push_str(&format!(
                         "flujo={id}:{:016x}:{}:{:016x}:{}\n",
-                        v.to_bits(), nativo.activo, nativo.importe.to_bits(), nativo.marca_ms
+                        v.to_bits(),
+                        nativo.activo,
+                        nativo.importe.to_bits(),
+                        nativo.marca_ms
                     ));
                     continue;
                 }
@@ -435,16 +438,21 @@ impl EstadoDiario {
                         let (importe, marca_ms) = nativo.split_once(':').ok_or(ilegible)?;
                         let importe = bits(importe)?;
                         let marca_ms = marca_ms.parse::<u64>().map_err(|_| ilegible)?;
-                        if activo.is_empty() || !activo.bytes().all(|c| c.is_ascii_alphanumeric())
-                            || !importe.is_finite() || importe == 0.0
+                        if activo.is_empty()
+                            || !activo.bytes().all(|c| c.is_ascii_alphanumeric())
+                            || !importe.is_finite()
+                            || importe == 0.0
                         {
                             return Err(ilegible);
                         }
-                        flujos_nativos.insert(id, FlujoNativo {
-                            activo: activo.to_ascii_uppercase(),
-                            importe,
-                            marca_ms,
-                        });
+                        flujos_nativos.insert(
+                            id,
+                            FlujoNativo {
+                                activo: activo.to_ascii_uppercase(),
+                                importe,
+                                marca_ms,
+                            },
+                        );
                         valor
                     } else {
                         dato

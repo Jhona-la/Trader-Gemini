@@ -1167,7 +1167,8 @@ fn cartera4b_r4_el_maximo_ws_sobrevive_a_la_contencion_y_al_retroceso() {
                 let frame = format!(
                     r#"{{"data":[{{"e":"assetIndexUpdate","E":{marca},"s":"BTCUSD","i":{valor},"b":0,"a":0,"B":{valor},"A":{valor}}}]}}"#
                 );
-                m.freno.aplicar_indice_de_mercado(frame.as_bytes(), Instant::now());
+                m.freno
+                    .aplicar_indice_de_mercado(frame.as_bytes(), Instant::now());
             } else {
                 let evento = EventoCartera {
                     tiempo_ms: Some(marca),
@@ -1180,7 +1181,9 @@ fn cartera4b_r4_el_maximo_ws_sobrevive_a_la_contencion_y_al_retroceso() {
                     )],
                     posiciones: Vec::new(),
                 };
-                m.puente.observar_cartera_stream(era, socket, &evento).unwrap();
+                m.puente
+                    .observar_cartera_stream(era, socket, &evento)
+                    .unwrap();
             }
         };
 

@@ -3173,7 +3173,11 @@ pub fn registrar_flujos_externos_con_fx_de_era(
                     let vacia = risk_engine::drawdown::FxPorActivo::new();
                     flujos.registrar_con_fx(
                         cuenta,
-                        risk_engine::drawdown::FlujoExterno { id, activo: &e.asset, importe: e.income },
+                        risk_engine::drawdown::FlujoExterno {
+                            id,
+                            activo: &e.asset,
+                            importe: e.income,
+                        },
                         era,
                         tasas.get(&id).unwrap_or(&vacia),
                     )
@@ -3321,9 +3325,13 @@ impl PicoDelInmune {
                     risk_engine::drawdown::guardar_marca_definicion(&self.ruta_marca)
                 }
                 risk_engine::drawdown::UnidadPico::CarteraV5 => {
-                    risk_engine::drawdown::guardar_marca_definicion_con_unidad(&self.ruta_marca, unidad)
+                    risk_engine::drawdown::guardar_marca_definicion_con_unidad(
+                        &self.ruta_marca,
+                        unidad,
+                    )
                 }
-            }.map_err(|e| format!("{}: {e}", self.ruta_marca.display()))?;
+            }
+            .map_err(|e| format!("{}: {e}", self.ruta_marca.display()))?;
             self.marca_pendiente = false;
         }
         Ok(())

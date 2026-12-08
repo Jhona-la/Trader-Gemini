@@ -2585,7 +2585,8 @@ impl PuenteCuenta {
             // precio fresco tampoco tiene valor previo no hay estimación:
             // equity = techo (o None), nunca un 0 inventado.
             let mut estimacion = Some(if e.cartera_relevo {
-                e.valores_ultima_completa.iter()
+                e.valores_ultima_completa
+                    .iter()
                     .filter(|(nombre, _)| !e.saldos_activo.contains_key(*nombre))
                     .map(|(_, valor)| *valor)
                     .sum()
@@ -2624,7 +2625,10 @@ impl PuenteCuenta {
                 })
                 .collect();
             let marcas = if e.cartera_v5 {
-                activos_obs.iter().filter_map(|a| a.marca_ms.map(|m| (a.activo.clone(), m))).collect()
+                activos_obs
+                    .iter()
+                    .filter_map(|a| a.marca_ms.map(|m| (a.activo.clone(), m)))
+                    .collect()
             } else {
                 HashMap::new()
             };
@@ -2735,7 +2739,9 @@ impl PuenteCuenta {
         }
         // Misma lectura otra vez: no hay PnL ni reval nuevos.
         if a.prev.len() == cur.len()
-            && cur.iter().all(|(n, v)| a.prev.get(n).is_some_and(|p| *p == *v))
+            && cur
+                .iter()
+                .all(|(n, v)| a.prev.get(n).is_some_and(|p| *p == *v))
         {
             a.e_actual = e_actual;
             if e.cartera_v5 {
