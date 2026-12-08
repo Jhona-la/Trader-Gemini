@@ -56,6 +56,12 @@ pub trait QuantumStrategy: Send + Sync {
         true
     }
 
+    /// Admisión fija a la calibración RMT y HEDGE. Sólo devuelve `false` para
+    /// una voz de censo que permanece inoperable en todos los activos y ticks.
+    fn participates_in_ensemble_calibration(&self) -> bool {
+        true
+    }
+
     /// GEOM2 (DQ-1): voto y operabilidad contextual en una sola evaluación.
     /// Permite a las estrategias reusar las lecturas del registro entre
     /// `evaluate_for_coin` e `is_operable_for_coin` dentro del mismo tick,

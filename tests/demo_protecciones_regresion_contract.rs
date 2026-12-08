@@ -45,8 +45,16 @@ fn proteccion_kill_switch_es_latch_y_cruza_el_relevo() {
 #[test]
 fn proteccion_stop_fee_breaker_y_d382_siguen_en_el_camino_vivo() {
     let p = produccion();
-    // STOP del operador: el lazo del inmune lo lee en cada ciclo.
-    assert!(p.contains("let operator_lock = operator_lock_exists();"));
+    // STOP del operador: el sondeo arma el latch antes de solicitar el drenaje.
+    let candado = p
+        .find("if hay_candado_operador() {")
+        .expect("sondeo de STOP");
+    let rama = &p[candado..];
+    let armado = rama.find("marcar_lock_fijo(").expect("latch de STOP");
+    let solicitud = rama
+        .find("shutdown_lock.store(true, Ordering::SeqCst);")
+        .expect("apagado");
+    assert!(armado < solicitud);
     assert!(p.contains("fn operator_lock_exists() -> bool {"));
     // Fee breaker: veta la entrada del simbolo suspendido antes del envio.
     let envio = p.find("let decision_envio: Option<u32> = 'envio: {").expect("decision de envio");

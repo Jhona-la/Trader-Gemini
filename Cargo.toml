@@ -162,6 +162,10 @@ name = "evolution"
 path = "src/bin/evolution.rs"
 
 [[bin]]
+name = "promover_genoma"
+path = "src/bin/promover_genoma.rs"
+
+[[bin]]
 name = "walkforward_evolver"
 path = "src/bin/walkforward_evolver.rs"
 
@@ -260,8 +264,16 @@ name = "tape_spread_fix"
 path = "src/bin/tape_spread_fix.rs"
 
 [[bin]]
+name = "captura_cuenta"
+path = "src/bin/captura_cuenta.rs"
+
+[[bin]]
 name = "ml_path_probe"
 path = "src/bin/ml_path_probe.rs"
+
+[[bin]]
+name = "evaluar_cartera_f1"
+path = "src/bin/evaluar_cartera_f1.rs"
 
 [[bin]]
 name = "backtest_windows"

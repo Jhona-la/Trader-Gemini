@@ -512,6 +512,29 @@ fn esquema_tel(tipo: &str) -> Option<(&'static [&'static str], Option<&'static s
             &["ts", "wallet_balance", "fuente", "era", "socket", "marca_ms", "hora_evento_ms"],
             None,
         ),
+        // CARTERA-3b (F1 sombra): evento hermano de CAPITAL_UPDATE con el
+        // desglose multi-activo. CAPITAL_UPDATE no cambia.
+        "CARTERA_UPDATE" => (
+            &[
+                "ts",
+                "equity_cartera",
+                "saldo_cartera",
+                "wallet_usdt",
+                "otros_usdt",
+                "total_upnl",
+                "pnl_trading_acum",
+                "reval_colateral_acum",
+                "flujo_externo_acum",
+                "estado_cartera",
+                "fuente",
+                "era",
+                "socket",
+                "marca_ms",
+                "marca_idx_ms",
+                "div_srv_pct",
+            ],
+            None,
+        ),
         "UNREALIZED_PNL" => (&["ts", "total_upnl", "open_positions"], None),
         "TRADE_CLOSE" => (
             &["ts", "close_id", "symbol", "slot", "dir", "entry_price", "exit_price", "gross_pnl", "reason"],
@@ -536,11 +559,36 @@ const DECIMALES: &[&str] = &[
     "min_notional", "tick_size", "step_size", "mid", "bid", "ask", "qty", "price", "cum_qty", "fee", "income",
     "wallet_balance", "total_upnl", "entry_price", "exit_price", "gross_pnl", "freno_capital", "peak_capital",
     "equity_del_freno", "caida_capital_pct", "tope_capital_pct",
+    // CARTERA-3b: decimales de CARTERA_UPDATE (total_upnl ya estaba).
+    "equity_cartera",
+    "saldo_cartera",
+    "wallet_usdt",
+    "otros_usdt",
+    "pnl_trading_acum",
+    "reval_colateral_acum",
+    "flujo_externo_acum",
+    "div_srv_pct",
 ];
 const ENTEROS: &[&str] = &[
-    "ts", "signal_id", "slot", "lev", "trade_id", "tran_id", "era", "socket", "marca_ms", "hora_evento_ms",
-    "open_positions", "close_id", "latency_strikes", "closed_positions", "cancelled_orders", "ventana_desde_ms",
-    "ventana_hasta_ms", "paginas_max",
+    "ts",
+    "signal_id",
+    "slot",
+    "lev",
+    "trade_id",
+    "tran_id",
+    "era",
+    "socket",
+    "marca_ms",
+    "hora_evento_ms",
+    "open_positions",
+    "close_id",
+    "latency_strikes",
+    "closed_positions",
+    "cancelled_orders",
+    "ventana_desde_ms",
+    "ventana_hasta_ms",
+    "paginas_max",
+    "marca_idx_ms",
 ];
 /// (tipo, campo) que puede valer `AUSENTE` o `N/D` (ausencia explícita).
 fn admite_ausencia(tipo: &str, campo: &str) -> bool {
@@ -553,6 +601,12 @@ fn admite_ausencia(tipo: &str, campo: &str) -> bool {
             | ("SYMBOL_SPEC", "exchange_info")
             | ("CAPITAL_UPDATE", "marca_ms")
             | ("CAPITAL_UPDATE", "hora_evento_ms")
+            // CARTERA-3b: ausencias explícitas de CARTERA_UPDATE.
+            | ("CARTERA_UPDATE", "era")
+            | ("CARTERA_UPDATE", "socket")
+            | ("CARTERA_UPDATE", "marca_ms")
+            | ("CARTERA_UPDATE", "marca_idx_ms")
+            | ("CARTERA_UPDATE", "div_srv_pct")
             | ("IMMUNE_TRIGGER", "equity_del_freno")
             | ("IMMUNE_TRIGGER", "revision")
     )
@@ -714,6 +768,20 @@ fn validar_dominios(tipo: &str, campos: &BTreeMap<String, String>) -> Result<(),
             }
             if !matches!(v("motivo"), "OPERATOR_LOCK" | "INSOLVENTE" | "DRAWDOWN" | "LATENCIA") {
                 return Err(fuera_de_dominio(tipo, "motivo", v("motivo"), "OPERATOR_LOCK, INSOLVENTE, DRAWDOWN, LATENCIA"));
+            }
+        }
+        // CARTERA-3b: dominios cerrados de CARTERA_UPDATE.
+        "CARTERA_UPDATE" => {
+            if !matches!(v("estado_cartera"), "COMPLETA" | "INCOMPLETA") {
+                return Err(fuera_de_dominio(
+                    tipo,
+                    "estado_cartera",
+                    v("estado_cartera"),
+                    "COMPLETA, INCOMPLETA",
+                ));
+            }
+            if !matches!(v("fuente"), "REST" | "WS") {
+                return Err(fuera_de_dominio(tipo, "fuente", v("fuente"), "REST, WS"));
             }
         }
         _ => {}
@@ -1565,6 +1633,121 @@ pub fn render_informe_mixto(i: &InformeMixto) -> String {
     s
 }
 
+/// CARTERA-3b (F1 sombra): bloque "CARTERA MULTI-ACTIVO" del resumen de la
+/// corrida demo. Lee SÓLO los eventos `CARTERA_UPDATE` válidos de las
+/// lecturas (equity min/max/final, pnl_trading vs reval vs flujo al final,
+/// ventana de tiempo y episodios INCOMPLETA). Sin eventos no inventa nada.
+pub fn render_cartera_multi_activo(lecturas: &[LecturaTel]) -> String {
+    let mut s = String::from("CARTERA MULTI-ACTIVO (DEMO_TEL CARTERA_UPDATE)\n");
+    // (fuente de la lectura, evento) en orden de llegada.
+    let evs: Vec<(&str, &EventoTel)> = lecturas
+        .iter()
+        .flat_map(|l| l.eventos.iter().map(move |e| (l.fuente.as_str(), e)))
+        .filter(|(_, e)| e.tipo == "CARTERA_UPDATE")
+        .collect();
+    if evs.is_empty() {
+        s.push_str("  (sin eventos CARTERA_UPDATE)\n");
+        return s;
+    }
+    let num = |e: &EventoTel, k: &str| -> Option<f64> {
+        e.campos
+            .get(k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|x| x.is_finite())
+    };
+    // "Final" = mayor ts_evento; en empate, el último en orden de llegada.
+    let final_ev: Option<&EventoTel> = evs
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, (_, e))| (e.ts_evento, *i))
+        .map(|(_, (_, e))| *e);
+    let mut min_eq = f64::INFINITY;
+    let mut max_eq = f64::NEG_INFINITY;
+    let mut hay_eq = false;
+    for &(_, e) in &evs {
+        if let Some(x) = num(e, "equity_cartera") {
+            hay_eq = true;
+            min_eq = min_eq.min(x);
+            max_eq = max_eq.max(x);
+        }
+    }
+    let fmt_f = |v: Option<f64>| -> String {
+        v.map(|x| format!("{x:.6}"))
+            .unwrap_or_else(|| "N/D".to_string())
+    };
+    s.push_str(&format!("  eventos: {}\n", evs.len()));
+    let mut fuentes: Vec<&str> = Vec::new();
+    for &(f, _) in &evs {
+        if !fuentes.contains(&f) {
+            fuentes.push(f);
+        }
+    }
+    fuentes.sort_unstable();
+    s.push_str(&format!("  fuentes: {}\n", fuentes.join(", ")));
+    s.push_str(&format!(
+        "  equity_cartera: min={} max={} final={}\n",
+        if hay_eq {
+            format!("{min_eq:.6}")
+        } else {
+            "N/D".to_string()
+        },
+        if hay_eq {
+            format!("{max_eq:.6}")
+        } else {
+            "N/D".to_string()
+        },
+        final_ev
+            .and_then(|e| num(e, "equity_cartera"))
+            .map(|x| format!("{x:.6}"))
+            .unwrap_or_else(|| "N/D".to_string()),
+    ));
+    if let Some(fe) = final_ev {
+        s.push_str(&format!(
+            "  al final: pnl_trading_acum={} reval_colateral_acum={} flujo_externo_acum={} estado={} fuente={}\n",
+            fmt_f(num(fe, "pnl_trading_acum")),
+            fmt_f(num(fe, "reval_colateral_acum")),
+            fmt_f(num(fe, "flujo_externo_acum")),
+            fe.campos.get("estado_cartera").map(String::as_str).unwrap_or("N/D"),
+            fe.campos.get("fuente").map(String::as_str).unwrap_or("N/D"),
+        ));
+    }
+    let t0 = evs.iter().filter_map(|(_, e)| e.ts_evento).min();
+    let t1 = evs.iter().filter_map(|(_, e)| e.ts_evento).max();
+    match (t0, t1) {
+        (Some(a), Some(b)) => s.push_str(&format!(
+            "  ventana ts: {}..{} ms ({} s)\n",
+            a,
+            b,
+            b.saturating_sub(a) as f64 / 1000.0
+        )),
+        _ => s.push_str("  ventana ts: N/D\n"),
+    }
+    // Episodios INCOMPLETA: tramos consecutivos (en orden de ts/llegada) con
+    // estado_cartera=INCOMPLETA.
+    let mut ordenados: Vec<&EventoTel> = evs.iter().map(|(_, e)| *e).collect();
+    ordenados.sort_by_key(|e| (e.ts_evento, e.linea));
+    let mut episodios = 0usize;
+    let mut en_incompleta = false;
+    let mut eventos_incompletos = 0usize;
+    for e in ordenados {
+        let inc = e.campos.get("estado_cartera").map(String::as_str) == Some("INCOMPLETA");
+        if inc {
+            eventos_incompletos += 1;
+            if !en_incompleta {
+                episodios += 1;
+                en_incompleta = true;
+            }
+        } else {
+            en_incompleta = false;
+        }
+    }
+    s.push_str(&format!(
+        "  episodios INCOMPLETA: {} (eventos INCOMPLETA: {})\n",
+        episodios, eventos_incompletos
+    ));
+    s
+}
+
 fn fmt_ms(v: Option<u128>) -> String {
     match v {
         Some(x) => x.to_string(),
@@ -1761,6 +1944,8 @@ pub fn cli_main() {
     };
     let mixto = build_report_mixto_con(&log_ops, &lecturas, &ambito, &leido.filas, ventana, &ev);
     println!("{}", render_informe_mixto(&mixto));
+    // CARTERA-3b: bloque CARTERA MULTI-ACTIVO del resumen (sólo CARTERA_UPDATE).
+    println!("{}", render_cartera_multi_activo(&lecturas));
 
     if let Some(fp) = funnel_path {
         match std::fs::read_to_string(&fp) {
@@ -2000,5 +2185,71 @@ DEMO FILL   symbol=BCHUSDT trade_id=a3b-c1 price=0.012345
             );
             assert!(!largo.contains("puente.equity_del_freno"), "plano {k} ({largo}) imputa una lectura directa del puente");
         }
+    }
+
+    // ---- CARTERA-3b (F1 sombra): CARTERA_UPDATE en esquema y bloque ----
+
+    /// Línea CARTERA_UPDATE válida con el formato exacto del emisor
+    /// (`src/demo_tel.rs::linea_cartera_update`).
+    fn fixture_cartera_update(ts: u64, equity: &str, estado: &str) -> String {
+        format!(
+            "DEMO_TEL event=CARTERA_UPDATE ts={} equity_cartera={} saldo_cartera=95.25 wallet_usdt=90 otros_usdt=5.5 total_upnl=-1.25 pnl_trading_acum=0.5 reval_colateral_acum=-0.75 flujo_externo_acum=0 estado_cartera={} fuente=REST era=N/D socket=N/D marca_ms=N/D marca_idx_ms=N/D div_srv_pct=N/D",
+            ts, equity, estado
+        )
+    }
+
+    #[test]
+    fn cartera_update_valida_convive_con_capital_update() {
+        let log = format!(
+            "{}\n{}\nDEMO_TEL event=CAPITAL_UPDATE ts=900 wallet_balance=50 fuente=REST era=1 socket=2 marca_ms=N/D hora_evento_ms=N/D\n",
+            fixture_cartera_update(1000, "100.5", "COMPLETA"),
+            fixture_cartera_update(2000, "90.25", "INCOMPLETA"),
+        );
+        let amb = Ambito::new("binance", "demo");
+        let lec = parse_demo_tel(&log, "fixture", &amb);
+        assert_eq!(lec.eventos.len(), 3, "{:?}", lec.diagnosticos);
+        assert!(lec.diagnosticos.is_empty(), "{:?}", lec.diagnosticos);
+        let tipos: Vec<&str> = lec.eventos.iter().map(|e| e.tipo.as_str()).collect();
+        assert_eq!(
+            tipos,
+            ["CARTERA_UPDATE", "CARTERA_UPDATE", "CAPITAL_UPDATE"]
+        );
+        let bloque = render_cartera_multi_activo(&[lec]);
+        assert!(bloque.contains("CARTERA MULTI-ACTIVO"));
+        assert!(bloque.contains("eventos: 2"));
+        assert!(bloque.contains("min=90.250000"), "{bloque}");
+        assert!(bloque.contains("max=100.500000"), "{bloque}");
+        assert!(bloque.contains("final=90.250000"), "{bloque}");
+        assert!(bloque.contains("episodios INCOMPLETA: 1"), "{bloque}");
+        assert!(bloque.contains("ventana ts: 1000..2000 ms"), "{bloque}");
+    }
+
+    #[test]
+    fn cartera_update_rechaza_campo_fuera_de_esquema() {
+        let log = format!(
+            "{} intruso=1\n",
+            fixture_cartera_update(1000, "100.5", "COMPLETA")
+        );
+        let amb = Ambito::new("binance", "demo");
+        let lec = parse_demo_tel(&log, "fixture", &amb);
+        assert!(lec.eventos.is_empty(), "{:?}", lec.eventos);
+        assert_eq!(lec.diagnosticos.len(), 1);
+        assert!(
+            lec.diagnosticos[0].mensaje.contains("fuera de esquema"),
+            "{:?}",
+            lec.diagnosticos
+        );
+    }
+
+    #[test]
+    fn cartera_update_sin_eventos_bloque_honesto() {
+        let amb = Ambito::new("binance", "demo");
+        let lec = parse_demo_tel(
+            "DEMO_TEL event=CAPITAL_UPDATE ts=1 wallet_balance=1 fuente=REST era=1 socket=1 marca_ms=N/D hora_evento_ms=N/D\n",
+            "fixture",
+            &amb,
+        );
+        let bloque = render_cartera_multi_activo(&[lec]);
+        assert!(bloque.contains("(sin eventos CARTERA_UPDATE)"), "{bloque}");
     }
 }
