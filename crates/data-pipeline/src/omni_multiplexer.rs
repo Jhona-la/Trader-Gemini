@@ -111,9 +111,11 @@ impl OmniState {
             sp500: AtomicU64::new(5100.0_f64.to_bits()),
             nasdaq: AtomicU64::new(18000.0_f64.to_bits()),
             vix: AtomicU64::new(15.0_f64.to_bits()),
-            us10y: AtomicU64::new(4.2_f64.to_bits()),
+            // us10y y oil_wti arrancan ausentes (C-02): el tensor ya los lee en
+            // los slots 45 y 47 y un literal plausible contaminaría la inferencia.
+            us10y: AtomicU64::new(0.0_f64.to_bits()),
             gold: AtomicU64::new(2300.0_f64.to_bits()),
-            oil_wti: AtomicU64::new(80.0_f64.to_bits()),
+            oil_wti: AtomicU64::new(0.0_f64.to_bits()),
             econ_calendar_impact: AtomicU64::new(0.0_f64.to_bits()),
             fed_interest_rate: AtomicU64::new(5.5_f64.to_bits()),
             spot_cvd: AtomicU64::new(0.0_f64.to_bits()),
@@ -512,6 +514,54 @@ pub async fn run_macro_rest_poller(state: Arc<OmniState>) {
     run_macro_rest_poller_en(state, venue_del_entorno()).await
 }
 
+/// Antigüedad máxima de una serie diaria lenta para publicarla: la misma
+/// ventana que se pide a Yahoo (`range=5d`). Una barra más vieja es una serie
+/// detenida y se sirve como ausente.
+const MAX_ANTIGUEDAD_SERIE_DIARIA_MS: u64 = 5 * 86_400_000;
+
+/// Cada cuántos ciclos del poller macro (60 s) se consultan las series lentas.
+const SERIE_LENTA_CADA_CICLOS: u64 = 15;
+
+/// Series diarias lentas del poller macro: cierre t-1 de Yahoo v8, sin API
+/// nueva. `fed_interest_rate` (omni[29]) NO está: solo FRED la trae.
+fn series_diarias_lentas(state: &OmniState) -> [(&'static str, &AtomicU64); 2] {
+    [("^TNX", &state.us10y), ("CL=F", &state.oil_wti)]
+}
+
+/// Ciclo del poller macro en que se consultan las series lentas: el primero y
+/// luego cada [`SERIE_LENTA_CADA_CICLOS`].
+fn ciclo_de_serie_lenta(ciclos: u64) -> bool {
+    ciclos.is_multiple_of(SERIE_LENTA_CADA_CICLOS)
+}
+
+/// URL del chart v8 de Yahoo para `symbol`: las series rápidas y las lentas
+/// salen por el mismo host ([`URL_MACRO_YAHOO`]).
+fn url_chart_yahoo(symbol: &str) -> String {
+    format!("{URL_MACRO_YAHOO}{symbol}?range=5d&interval=1d")
+}
+
+/// Guarda de frescura de una serie diaria: publica en `slot` el `cierre`
+/// (inicio de barra en ms, valor) sólo si la barra no es futura y tiene a lo
+/// sumo [`MAX_ANTIGUEDAD_SERIE_DIARIA_MS`]. Un dato ausente, viejo, adelantado
+/// o no finito, no positivo, viejo o adelantado limpia el átomo. Devuelve `true` si publicó.
+// shortcut: sin sello por serie, el slot no vence por reloj entre sondeos.
+fn publicar_serie_diaria(slot: &AtomicU64, cierre: Option<(u64, f64)>, ahora_ms: u64) -> bool {
+    let Some((barra_ms, valor)) = cierre else {
+        slot.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        return false;
+    };
+    if !valor.is_finite()
+        || valor <= 0.0
+        || barra_ms > ahora_ms
+        || ahora_ms - barra_ms > MAX_ANTIGUEDAD_SERIE_DIARIA_MS
+    {
+        slot.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        return false;
+    }
+    slot.store(valor.to_bits(), Ordering::Relaxed);
+    true
+}
+
 /// CORR-A1: el poller macro con el venue del perfil sellado.
 pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) {
     let mut ticker = interval(Duration::from_secs(60));
@@ -522,6 +572,7 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
     };
     let mut fail_count: u64 = 0;
     let mut cycle_count: u64 = 0;
+    let mut ciclos: u64 = 0;
 
     // MOD1/4-005 (INFORME 14): aquí seguía un `fred_series` con 6 series que,
     // DESPUÉS del ciclo de Yahoo, sobrescribía los mismos slots (`sp500`,
@@ -537,8 +588,10 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
     // el cierre t-1 (pureza de labels); el vivo ahora usa el MISMO corte.
     // La última barra de Yahoo se actualiza intradía y haría la distribución
     // de inferencia un día más fresca que la de entrenamiento.
-    async fn yahoo_last_close(symbol: &str) -> Option<f64> {
-        let url = format!("{URL_MACRO_YAHOO}{symbol}?range=5d&interval=1d");
+    // Devuelve (inicio de barra en ms, cierre): la guarda de frescura de las
+    // series lentas necesita la fecha de la barra.
+    async fn yahoo_last_close(symbol: &str) -> Option<(u64, f64)> {
+        let url = url_chart_yahoo(symbol);
         let out = tokio::process::Command::new("curl")
             .args(["-s", "-m", "20", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", &url])
             .output()
@@ -562,18 +615,17 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
             .as_millis() as u64;
         let day_start = now_ms - (now_ms % 86_400_000);
         // Último cierre cuya barra pertenece a un día ANTERIOR al actual.
-        ts.iter()
-            .zip(closes.iter())
-            .rev()
-            .find_map(|(t, c)| {
-                let bar_day = t.as_u64()? * 1000;
-                let close = c.as_f64()?;
-                (bar_day < day_start && close.is_finite() && close > 0.0).then_some(close)
-            })
+        ts.iter().zip(closes.iter()).rev().find_map(|(t, c)| {
+            let bar_day = t.as_u64()? * 1000;
+            let close = c.as_f64()?;
+            (bar_day < day_start && close.is_finite() && close > 0.0).then_some((bar_day, close))
+        })
     }
 
     loop {
         ticker.tick().await;
+        let serie_lenta = ciclo_de_serie_lenta(ciclos);
+        ciclos += 1;
         let mut updated = 0usize;
 
         // Paridad de SERIES con el trainer: ^VIX/^GSPC/^IXIC cierran igual
@@ -588,7 +640,7 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
             ("DX-Y.NYB", &state.dxy),
         ];
         for (sym, slot) in &yahoo_index {
-            if let Some(last) = yahoo_last_close(sym).await {
+            if let Some((_, last)) = yahoo_last_close(sym).await {
                 slot.store(last.to_bits(), Ordering::Relaxed);
                 updated += 1;
             }
@@ -643,6 +695,29 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
                     "⚠️ [MACRO] Yahoo/PAXG sin datos utilizables (fallo #{fail_count}) — features macro con staleness creciente"
                 );
             }
+        }
+
+        // Series diarias lentas (^TNX, CL=F): cierre t-1 por la misma vía de
+        // Yahoo, cada SERIE_LENTA_CADA_CICLOS para no subir el ritmo del host.
+        // No cuentan en `updated`: el sello macro sigue midiendo las series
+        // rápidas y PAXG.
+        if serie_lenta {
+            let ahora_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let mut publicadas = 0usize;
+            for (simbolo, slot) in series_diarias_lentas(&state) {
+                if publicar_serie_diaria(slot, yahoo_last_close(simbolo).await, ahora_ms) {
+                    publicadas += 1;
+                }
+            }
+            println!(
+                "🌍 [MACRO] series lentas: US10Y={:.2} OIL_WTI={:.2} · publicadas este ciclo: {}/2",
+                f64::from_bits(state.us10y.load(Ordering::Relaxed)),
+                f64::from_bits(state.oil_wti.load(Ordering::Relaxed)),
+                publicadas
+            );
         }
     }
 }
@@ -1122,5 +1197,158 @@ mod tests {
         assert_eq!(state.macro_staleness_ms(1700000005000), 5000);
         assert!(state.is_macro_fresh(1700000005000, 10_000));
         assert!(!state.is_macro_fresh(1700000005000, 2_000));
+    }
+
+    // Series diarias lentas: la guarda de frescura decide con los bits del
+    // átomo, no con floats, para no depender de una comparación aproximada.
+    const AHORA_MS: u64 = 1_790_000_000_000;
+    const DIA_MS: u64 = 86_400_000;
+
+    #[test]
+    fn serie_diaria_fresca_publica() {
+        let slot = AtomicU64::new(4.2_f64.to_bits());
+        let publico = publicar_serie_diaria(&slot, Some((AHORA_MS - DIA_MS, 5.014)), AHORA_MS);
+        assert!(publico);
+        assert_eq!(slot.load(Ordering::Relaxed), 5.014_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_vieja_no_publica() {
+        // Serie detenida: su última barra tiene 6 días, más que la ventana de 5.
+        let slot = AtomicU64::new(4.2_f64.to_bits());
+        let publico = publicar_serie_diaria(&slot, Some((AHORA_MS - 6 * DIA_MS, 9.876)), AHORA_MS);
+        assert!(!publico);
+        assert_eq!(slot.load(Ordering::Relaxed), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_ausente_no_rompe() {
+        let slot = AtomicU64::new(80.0_f64.to_bits());
+        let publico = publicar_serie_diaria(&slot, None, AHORA_MS);
+        assert!(!publico);
+        assert_eq!(slot.load(Ordering::Relaxed), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_ausencia_limpia_publicacion_previa() {
+        let state = OmniState::new();
+        assert!(publicar_serie_diaria(
+            &state.us10y,
+            Some((AHORA_MS - DIA_MS, 4.2)),
+            AHORA_MS
+        ));
+        assert!(publicar_serie_diaria(
+            &state.oil_wti,
+            Some((AHORA_MS - DIA_MS, 80.0)),
+            AHORA_MS
+        ));
+        let publicadas = state.get_features();
+        assert_eq!(publicadas[25].to_bits(), 4.2_f64.to_bits());
+        assert_eq!(publicadas[27].to_bits(), 80.0_f64.to_bits());
+        assert!(!publicar_serie_diaria(&state.us10y, None, AHORA_MS));
+        assert!(!publicar_serie_diaria(&state.oil_wti, None, AHORA_MS));
+        assert_eq!(state.us10y.load(Ordering::Relaxed), 0.0_f64.to_bits());
+        assert_eq!(state.oil_wti.load(Ordering::Relaxed), 0.0_f64.to_bits());
+        let ausentes = state.get_features();
+        assert_eq!(ausentes[25].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(ausentes[27].to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_limite_de_cinco_dias() {
+        let justo = AtomicU64::new(0.0_f64.to_bits());
+        assert!(publicar_serie_diaria(
+            &justo,
+            Some((AHORA_MS - 5 * DIA_MS, 82.13)),
+            AHORA_MS
+        ));
+        assert_eq!(justo.load(Ordering::Relaxed), 82.13_f64.to_bits());
+
+        let pasado = AtomicU64::new(0.0_f64.to_bits());
+        assert!(!publicar_serie_diaria(
+            &pasado,
+            Some((AHORA_MS - 5 * DIA_MS - 1, 82.13)),
+            AHORA_MS
+        ));
+        assert_eq!(pasado.load(Ordering::Relaxed), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_adelantada_no_publica() {
+        // Reloj del origen por delante: sin la guarda, la resta daría vuelta.
+        let slot = AtomicU64::new(4.2_f64.to_bits());
+        assert!(!publicar_serie_diaria(
+            &slot,
+            Some((AHORA_MS + 1, 5.014)),
+            AHORA_MS
+        ));
+        assert_eq!(slot.load(Ordering::Relaxed), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn serie_diaria_no_positiva_no_publica() {
+        for valor in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let slot = AtomicU64::new(80.0_f64.to_bits());
+            assert!(
+                !publicar_serie_diaria(&slot, Some((AHORA_MS - DIA_MS, valor)), AHORA_MS),
+                "valor {valor} no debe publicarse"
+            );
+            assert_eq!(slot.load(Ordering::Relaxed), 0.0_f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn series_diarias_lentas_apuntan_a_us10y_y_oil_wti() {
+        let state = OmniState::new();
+        // Valores distintos por serie: un mapa cruzado se detecta.
+        state.us10y.store(1.11_f64.to_bits(), Ordering::Relaxed);
+        state.oil_wti.store(2.22_f64.to_bits(), Ordering::Relaxed);
+        let series = series_diarias_lentas(&state);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].0, "^TNX");
+        assert_eq!(series[0].1.load(Ordering::Relaxed), 1.11_f64.to_bits());
+        assert_eq!(series[1].0, "CL=F");
+        assert_eq!(series[1].1.load(Ordering::Relaxed), 2.22_f64.to_bits());
+        assert_eq!(
+            state.fed_interest_rate.load(Ordering::Relaxed),
+            5.5_f64.to_bits(),
+            "la tasa Fed sigue sin productor"
+        );
+    }
+
+    #[test]
+    fn poller_series_lentas_cada_15_ciclos() {
+        assert_eq!(SERIE_LENTA_CADA_CICLOS, 15);
+        // Con el intervalo de 60 s del poller: el primer ciclo y luego cada
+        // 15 ciclos (15 minutos); ninguno de los 14 intermedios.
+        let lentos: Vec<u64> = (0..46).filter(|c| ciclo_de_serie_lenta(*c)).collect();
+        assert_eq!(lentos, [0u64, 15, 30, 45]);
+    }
+
+    #[test]
+    fn poller_series_lentas_mismo_host_yahoo() {
+        const HOST_YAHOO: &str = "https://query1.finance.yahoo.com/v8/finance/chart/";
+        let state = OmniState::new();
+        for (simbolo, _) in series_diarias_lentas(&state) {
+            let url = url_chart_yahoo(simbolo);
+            assert!(url.starts_with(HOST_YAHOO), "{url}");
+            let cola = format!("{simbolo}?range=5d&interval=1d");
+            assert!(url.ends_with(&cola), "{url}");
+        }
+        // Las series rápidas arman su URL con la misma función: un solo host.
+        for rapida in ["^VIX", "^GSPC", "^IXIC", "DX-Y.NYB"] {
+            assert!(url_chart_yahoo(rapida).starts_with(HOST_YAHOO));
+        }
+    }
+
+    #[test]
+    fn series_lentas_arrancan_ausentes_para_el_tensor() {
+        // Sin publicación el vector lleva 0.0 en omni[25] y omni[27]: el tensor
+        // lee esos dos slots y un literal plausible (4.2, 80.0) contaminaría la
+        // inferencia mientras Yahoo no responda (C-02).
+        let state = OmniState::new();
+        let omni = state.get_features();
+        assert_eq!(omni[25].to_bits(), 0.0f64.to_bits());
+        assert_eq!(omni[27].to_bits(), 0.0f64.to_bits());
     }
 }
