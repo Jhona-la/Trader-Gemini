@@ -270,7 +270,7 @@ impl OmniSynth {
         // 11..30 — sentiment/tasas/macro dinámicos del retorno PREVIO
         omni[11] = (prev_ret * 0.005).clamp(-0.001, 0.001); // funding
         omni[12] = (self.ewma_turnover[coin_id] / 1.0e6).clamp(0.0, 100.0); // OI proxy
-        omni[13] = (1.0 + prev_ret * 5.0).clamp(0.5, 2.5); // long/short
+        omni[13] = 0.0; // SOL-F9-4: el examen no tiene cinta de funding de OKX.
         omni[14] = (50.0 + prev_ret * 500.0).clamp(10.0, 90.0); // fear&greed
         omni[18] = cvd_unit.clamp(-5.0, 5.0); // exchange inflows
         omni[19] = (-cvd_unit).clamp(-5.0, 5.0); // exchange outflows
