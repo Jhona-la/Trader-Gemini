@@ -45,26 +45,37 @@ fn test_f1_038_build_54d_tensor_zero_fill_for_missing_macro_features() {
 
     // Contrato C-02: slots sin datos NUNCA deben inventar neutralidad (1.04, 1.02, 1.00, 0.75, 1.0)
     // Deben ser 0.0 estricto
+    assert_eq!(
+        tensor[40], 0.0,
+        "Slot 40 (DVOL) debe ser 0.0 ante ausencia de datos"
+    );
     assert_eq!(tensor[41], 0.0, "Slot 41 (VIX) debe ser 0.0 ante ausencia de datos");
     assert_eq!(tensor[42], 0.0, "Slot 42 (SP500) debe ser 0.0 ante ausencia de datos");
     assert_eq!(tensor[43], 0.0, "Slot 43 (DXY) debe ser 0.0 ante ausencia de datos");
     assert_eq!(tensor[44], 0.0, "Slot 44 (NASDAQ) debe ser 0.0 ante ausencia de datos");
     assert_eq!(tensor[50], 0.0, "Slot 50 (Fear&Greed) debe ser 0.0 ante ausencia de datos");
 
-    // Ahora verificamos con macro-features válidos
+    // Ahora verificamos macro-features y DVOL válidos
     let mut active_omni = [0.0; 54];
     active_omni[21] = 20.0; // VIX = 20.0 => 20 / 100 = 0.20 => clamp(0.5, 2.0) = 0.5
     active_omni[22] = 5500.0; // SP500 = 5500 => 5500 / 5000 = 1.1 => clamp(0.5, 2.0) = 1.1
     active_omni[23] = 18000.0; // DXY / 18000 = 1.0 => clamp(0.5, 2.0) = 1.0
     active_omni[24] = 25.0; // NASDAQ / 20 = 1.25 => clamp(0.1, 5.0) = 1.25
     active_omni[14] = 60.0; // Fear&Greed = 60 / 50 = 1.2 => clamp(0.0, 2.0) = 1.2
+    active_omni[40] = 60.0; // DVOL = 60 / 50 = 1.2
 
     let tensor_active = core.build_54d_tensor(0, 10.0, 10.0, 60000.0, &active_omni);
+    assert!((tensor_active[40] - 1.20).abs() < 1e-9);
     assert!((tensor_active[41] - 0.50).abs() < 1e-9);
     assert!((tensor_active[42] - 1.10).abs() < 1e-9);
     assert!((tensor_active[43] - 1.00).abs() < 1e-9);
     assert!((tensor_active[44] - 1.25).abs() < 1e-9);
     assert!((tensor_active[50] - 1.20).abs() < 1e-9);
+
+    let mut nan_omni = [0.0; 54];
+    nan_omni[40] = f64::NAN;
+    let tensor_nan = core.build_54d_tensor(0, 10.0, 10.0, 60000.0, &nan_omni);
+    assert_eq!(tensor_nan[40], 0.0, "DVOL NaN debe convertirse en cero");
 }
 
 #[test]
