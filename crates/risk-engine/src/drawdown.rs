@@ -659,6 +659,23 @@ impl<'a> EscrituraDelPlano<'a> {
         Self { arena, escritor }
     }
 
+    /// El cierre necesita acreditar la foto sin esperar a otro escritor.
+    pub fn intentar_abrir(arena: &'a quantum_arena::GlobalArena) -> Option<Self> {
+        let externo = PROFUNDIDAD_PLANO.with(|p| p.get() == 0);
+        let escritor = if externo {
+            Some(arena.plano_freno_escritor.try_lock().ok()?)
+        } else {
+            None
+        };
+        PROFUNDIDAD_PLANO.with(|p| p.set(p.get() + 1));
+        if externo {
+            arena
+                .plano_freno_rev
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Some(Self { arena, escritor })
+    }
+
     /// V4L (L-F2): la revision par que deja esta escritura al cerrarse (si es la externa): el
     /// testigo con el que el host etiqueta su paso. Dentro de otra escritura, la de la externa.
     pub fn revision_al_cerrar(&self) -> u64 {

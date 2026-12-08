@@ -13,9 +13,11 @@
 
 use crate::colateral_index::{CatalogoColateral, PrecioColateral};
 use crate::execution_evidence::CuentaCartera;
-use crate::puente_cuenta::{LecturaCartera, LecturaCuenta, Observacion, PuenteCuenta};
+use crate::puente_cuenta::{
+    LecturaCartera, LecturaCuenta, MargenRestV5, Observacion, PuenteCuenta, Ticket,
+};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Una pasada de resincronización. `Err` con el motivo; el puente sólo cambia
 /// si la lectura se acepta.
@@ -84,7 +86,62 @@ where
     F: Future<Output = Result<CuentaCartera, String>>,
     G: Future<Output = Result<Vec<PrecioColateral>, String>>,
 {
-    let ticket = puente.ticket();
+    resincronizar_cartera(
+        puente,
+        sesion,
+        lectura_cuenta,
+        lectura_index,
+        catalogo,
+        tope,
+        false,
+    )
+    .await
+}
+
+/// El puente valida el ticket original al guardar y al consumir el respaldo V5.
+pub async fn resincronizar_cartera_v5<F, G>(
+    puente: &PuenteCuenta,
+    sesion: u64,
+    lectura_cuenta: F,
+    lectura_index: Option<G>,
+    catalogo: &mut CatalogoColateral,
+    tope: Duration,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<CuentaCartera, String>>,
+    G: Future<Output = Result<Vec<PrecioColateral>, String>>,
+{
+    resincronizar_cartera(
+        puente,
+        sesion,
+        lectura_cuenta,
+        lectura_index,
+        catalogo,
+        tope,
+        true,
+    )
+    .await
+}
+
+async fn resincronizar_cartera<F, G>(
+    puente: &PuenteCuenta,
+    sesion: u64,
+    lectura_cuenta: F,
+    lectura_index: Option<G>,
+    catalogo: &mut CatalogoColateral,
+    tope: Duration,
+    v5: bool,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<CuentaCartera, String>>,
+    G: Future<Output = Result<Vec<PrecioColateral>, String>>,
+{
+    let (ticket, orden) = if v5 {
+        let (ticket, orden) = puente.iniciar_rest_cartera_v5();
+        (ticket, Some(orden))
+    } else {
+        (puente.ticket(), None)
+    };
     let cuenta = match tokio::time::timeout(tope, lectura_cuenta).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return Err(format!("GET account fallido: {e}")),
@@ -95,6 +152,13 @@ where
             ))
         }
     };
+    // La respuesta de cuenta se ordena antes de esperar el indice. Puede
+    // revocar el respaldo aunque el indice no responda o se complete despues.
+    if let Some(orden) = orden {
+        if !puente.guardar_margen_rest_v5(orden, evidencia_margen_v5(ticket, sesion, &cuenta)) {
+            return Err("lectura cartera rechazada: respuesta REST fuera de orden o sesion".into());
+        }
+    }
     let lectura = LecturaCartera::from(&cuenta);
     // Activos que necesitan precio fresco: los que tienen saldo (wb != 0;
     // wb ausente se trata como con saldo, por conservador) y los que son
@@ -130,7 +194,7 @@ where
     };
     if falta_precio(catalogo) {
         let Some(fut) = lectura_index else {
-            return Err("assetIndex necesario y no provisto".to_string());
+            return Err("assetIndex necesario y no provisto".into());
         };
         let filas = match tokio::time::timeout(tope, fut).await {
             Ok(Ok(f)) => f,
@@ -139,7 +203,7 @@ where
                 return Err(format!(
                     "GET assetIndex sin respuesta en {} ms",
                     tope.as_millis()
-                ))
+                ));
             }
         };
         for fila in filas {
@@ -149,11 +213,61 @@ where
     // Sólo con precio fresco de todos los necesarios la cartera puede
     // volver a COMPLETA; si falta, se deja INCOMPLETA (nunca un 0).
     if falta_precio(catalogo) {
-        return Err("assetIndex no cubrió todos los activos con saldo".to_string());
+        return Err("assetIndex no cubrió todos los activos con saldo".into());
     }
-    puente
-        .aceptar_cartera_rest(ticket, sesion, &lectura)
-        .map_err(|e| format!("lectura cartera rechazada: {e}"))
+    let aceptada = match orden {
+        Some(orden) => puente.aceptar_cartera_rest_con_orden(ticket, sesion, &lectura, Some(orden)),
+        None => puente.aceptar_cartera_rest(ticket, sesion, &lectura),
+    };
+    aceptada.map_err(|e| format!("lectura cartera rechazada: {e}"))
+}
+
+fn evidencia_margen_v5(ticket: Ticket, sesion: u64, cuenta: &CuentaCartera) -> MargenRestV5 {
+    let marca_ms = cuenta
+        .activos
+        .iter()
+        .filter_map(|a| a.update_time)
+        .chain(
+            cuenta
+                .posiciones
+                .iter()
+                .flatten()
+                .filter_map(|p| p.update_time),
+        )
+        .max()
+        .unwrap_or_default();
+    MargenRestV5 {
+        ticket,
+        sesion,
+        total_usd: (marca_ms > 0)
+            .then(|| total_multiactivo_usd(cuenta))
+            .flatten(),
+        marca_ms,
+        recibido: Instant::now(),
+    }
+}
+
+fn total_multiactivo_usd(cuenta: &CuentaCartera) -> Option<f64> {
+    // Se normaliza el total agregado en USD con USDTUSD al consumirlo.
+    let total_usd = cuenta.total_margin_balance.filter(|v| v.is_finite())?;
+    let posiciones = cuenta.posiciones.as_ref()?;
+    let mut activos = std::collections::HashSet::new();
+    if cuenta.multi_assets_margin != Some(true)
+        || cuenta.activos.is_empty()
+        || cuenta.activos.iter().any(|a| {
+            a.activo.is_empty()
+                || !activos.insert(a.activo.to_ascii_uppercase())
+                || !a.wallet_balance.is_some_and(f64::is_finite)
+        })
+        || posiciones.iter().any(|p| {
+            p.simbolo.is_empty()
+                || !p.position_amt.is_some_and(f64::is_finite)
+                || (p.position_amt != Some(0.0) && !p.unrealized_profit.is_some_and(f64::is_finite))
+        })
+    {
+        return None;
+    }
+    Some(total_usd)
 }
 
 /// Espera entre pasadas: 1 s en reposo; tras un fallo 5 s, doblando hasta 30 s.
@@ -230,6 +344,38 @@ mod cartera2b_tests {
     /// nuevo se rechaza (OtroSocket); la lectura acoplada aceptada repara
     /// un B[] perdido durante el corte y vuelve COMPLETA; con el assetIndex
     /// fallando sigue INCOMPLETA y el capital USDT es bit a bit el mismo.
+    #[test]
+    fn cartera4b_r3_margen_toma_la_marca_de_posicion_y_valida_sus_unidades() {
+        let puente = PuenteCuenta::new();
+        let ticket = puente.ticket();
+        let mut cuenta = parse_account_cartera(
+            r#"{"assets":[{"asset":"USDT","walletBalance":"100","updateTime":10}],"positions":[{"symbol":"BTCUSDT","positionAmt":"1","unrealizedProfit":"2","updateTime":11}],"totalMarginBalance":"102","multiAssetsMargin":true}"#,
+        ).expect("cuenta multiactivo del fixture");
+        let muestra = |cuenta: &CuentaCartera| evidencia_margen_v5(ticket, ticket.sesion(), cuenta);
+        assert_eq!(muestra(&cuenta).marca_ms, 11);
+        assert_eq!(muestra(&cuenta).total_usd, Some(102.0));
+
+        let mut duplicada = cuenta.activos[0].clone();
+        duplicada.activo.make_ascii_lowercase();
+        cuenta.activos.push(duplicada);
+        assert_eq!(muestra(&cuenta).total_usd, None);
+        let _ = cuenta.activos.pop();
+
+        let posiciones = cuenta.posiciones.as_mut().unwrap();
+        posiciones[0].position_amt = Some(f64::NAN);
+        assert_eq!(muestra(&cuenta).total_usd, None);
+        let posiciones = cuenta.posiciones.as_mut().unwrap();
+        posiciones[0].position_amt = Some(1.0);
+        posiciones[0].unrealized_profit = Some(f64::INFINITY);
+        assert_eq!(muestra(&cuenta).total_usd, None);
+
+        cuenta.posiciones = None;
+        cuenta.activos[0].update_time = None;
+        let sin_marca = muestra(&cuenta);
+        assert_eq!(sin_marca.marca_ms, 0);
+        assert_eq!(sin_marca.total_usd, None);
+    }
+
     #[tokio::test]
     async fn cartera_reconexion_privada_y_asset_index_contract() {
         let p = PuenteCuenta::new();

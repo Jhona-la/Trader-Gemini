@@ -2,6 +2,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use futures_util::StreamExt;
+use quantum_engine::host_oms::cartera::{self, FaseCartera, FrenoCartera};
 use quantum_engine::parsers;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -743,6 +744,100 @@ fn aplicar_arranque_pico(
     (ilegible, marca_pendiente)
 }
 
+fn ruta_pico_del_host(nombre: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(quantum_arena::paths::env_data_path(nombre))
+}
+
+fn mando_cartera(fase: FaseCartera, linea: String) -> String {
+    match fase {
+        FaseCartera::F1 => linea,
+        FaseCartera::F2 => linea.replace("mando=USDT_F1", "mando=FRENO_CARTERA_F2"),
+    }
+}
+
+fn aplicar_arranque_pico_cartera(
+    arena: &quantum_arena::GlobalArena,
+    rutas: &risk_engine::drawdown::RutasPico,
+    cambio_de_espacio: bool,
+) -> (bool, bool) {
+    let (carga, avisos, marca_pendiente) = cartera::aplicar_pico_cartera(arena, rutas);
+    for aviso in avisos {
+        telemetry_server::telemetry_log!("[CARTERA] {}", aviso);
+    }
+    if cambio_de_espacio {
+        telemetry_server::telemetry_log!(
+            "[CARTERA] cambio de espacio del pico V5 a {}",
+            rutas.pico.display()
+        );
+    }
+    let ilegible = matches!(&carga, risk_engine::drawdown::CargaPico::Ilegible(_));
+    match carga {
+        risk_engine::drawdown::CargaPico::Leido(pico) => {
+            telemetry_server::telemetry_log!(
+                "[CARTERA] fase=F2 pico_v5=cargado equity={:.8}",
+                pico
+            );
+        }
+        risk_engine::drawdown::CargaPico::Ausente => {
+            telemetry_server::telemetry_log!(
+                "[CARTERA] fase=F2 pico_v5=pendiente_de_primera_cartera_completa"
+            );
+        }
+        risk_engine::drawdown::CargaPico::Ilegible(motivo) => {
+            telemetry_server::telemetry_log!("[CARTERA] fase=F2 pico_v5=ilegible {}", motivo);
+        }
+    }
+    (ilegible, marca_pendiente)
+}
+
+fn informar_pico_v5_creado(paso: &cartera::PasoCartera) {
+    if paso.pico_creado {
+        telemetry_server::telemetry_log!(
+            "[CARTERA] fase=F2 pico_v5=creado equity={:.8}",
+            paso.freno.pico
+        );
+    }
+}
+
+#[derive(Default)]
+enum RearmePicoInmune {
+    #[default]
+    Historico,
+    Cartera(std::path::PathBuf),
+    SinPico,
+}
+
+struct AvisosAplanadoInmune {
+    frenado: telemetry_server::estrangulador::Estrangulador,
+    rearme: RearmePicoInmune,
+}
+
+impl RearmePicoInmune {
+    fn para_disparo(fase: FaseCartera, por_capital: bool, ruta: &std::path::Path) -> Self {
+        match (fase, por_capital) {
+            (FaseCartera::F1, _) => Self::Historico,
+            (FaseCartera::F2, true) => Self::Cartera(ruta.to_path_buf()),
+            (FaseCartera::F2, false) => Self::SinPico,
+        }
+    }
+
+    fn acreditar_capital_sobrevenido(&mut self, por_capital: bool, ruta: &std::path::Path) {
+        if por_capital && matches!(self, Self::SinPico) {
+            *self = Self::para_disparo(FaseCartera::F2, true, ruta);
+        }
+    }
+
+    fn mensaje_v5(&self) -> String {
+        match self {
+            Self::Cartera(ruta) => format!(
+                " Rearme manual: si fue por drawdown, reiniciar no basta (el pico se guarda); hay que retirar {} del entorno, que acepta el capital actual como nuevo pico.",
+                ruta.display()
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
 /// I-10 (N19): un intento del aplanado del sistema inmune, el del disparo o
 /// un reintento. Lo anota en `reintento`, que decide cuándo toca el
 /// siguiente si no se completó. `reloj` es el reloj monótono del inmune: el
@@ -753,7 +848,7 @@ async fn aplanado_inmune(
     arena: &quantum_arena::GlobalArena,
     reintento: &mut execution_engine::aplanado_inmune::ReintentoAplanado,
     reloj: std::time::Instant,
-    aviso_frenado: &mut telemetry_server::estrangulador::Estrangulador,
+    avisos: &mut AvisosAplanadoInmune,
 ) {
     use execution_engine::aplanado_inmune::TrasAplanado;
     let _en_curso = AplanadoInmuneEnCurso::anunciar();
@@ -794,7 +889,7 @@ async fn aplanado_inmune(
     let _ = registrar_aplanado_inmune_en_embudo(&EMBUDO_HOST, &resultado, epoch_ms_host());
     let intento = reintento.intentos();
     match &resultado {
-        Ok((cancelaciones, positions)) => telemetry_server::telemetry_log!(
+        Ok((cancelaciones, positions)) if matches!(avisos.rearme, RearmePicoInmune::Historico) => telemetry_server::telemetry_log!(
             "🧹 [SISTEMA INMUNE] Aplanado (intento {}): {} cancelaciones de órdenes, {} posiciones cerradas, {} ranuras dejan de contar como reales. Rearme manual: si fue por drawdown, reiniciar no basta (el pico se guarda); hay que retirar {} del entorno, que acepta el capital actual como nuevo pico.",
             intento,
             cancelaciones,
@@ -802,10 +897,18 @@ async fn aplanado_inmune(
             consumidas,
             quantum_arena::paths::env_data_path(&risk_engine::drawdown::archivo_pico())
         ),
+        Ok((cancelaciones, positions)) => telemetry_server::telemetry_log!(
+            "🧹 [SISTEMA INMUNE] Aplanado (intento {}): {} cancelaciones de órdenes, {} posiciones cerradas, {} ranuras dejan de contar como reales.{}",
+            intento,
+            cancelaciones,
+            positions,
+            consumidas,
+            avisos.rearme.mensaje_v5()
+        ),
         Err(e) if tras == TrasAplanado::Frenado => {
             // Un baneo 418 puede durar minutos: un aviso por minuto, no uno
             // por ciclo.
-            if let Some(n) = aviso_frenado.admitir(ahora_ms) {
+            if let Some(n) = avisos.frenado.admitir(ahora_ms) {
                 telemetry_engine::telemetry_err!(
                     "⏸️ [SISTEMA INMUNE] Aplanado (intento {}) frenado por el exchange, sin enviar cierres: {}. Se reintenta en cada ciclo del inmune hasta que acabe el freno; mientras tanto el vigilante mantiene la protección. (+{} avisos suprimidos)",
                     intento,
@@ -2354,6 +2457,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
+    let (fase_cartera, fase_cartera_invalida) =
+        FaseCartera::de_arranque(std::env::var_os("CARTERA_FASE").as_deref());
     // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
     // (el proceso manda: dotenv nunca lo pisa, y aqui tampoco).
     for (k, v) in evaluacion_entorno.exportaciones() {
@@ -2851,34 +2956,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DEMO-B (perdida diaria, especificacion Demo §B): solo en `demo-testnet`. Estado por cuenta
     // (venue Testnet + identidad de la cuenta) y dia UTC, recuperado al arrancar (mismo dia: misma
     // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
-    let guarda_diaria: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
-        if contexto_arranque.es_demo_testnet() {
+    let guarda_por_unidad: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
+        if fase_cartera == FaseCartera::F2 {
+            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
+                contexto_arranque.es_demo_testnet(),
+                &fase_cartera.archivo_diario(cuenta_de_arranque),
+            ));
+            Some(Arc::new(
+                quantum_engine::host_oms::GuardaDiariaHost::recuperar_cartera(
+                    cuenta_de_arranque,
+                    ruta,
+                    quantum_engine::host_oms::reloj_utc_ms,
+                ),
+            ))
+        } else if contexto_arranque.es_demo_testnet() {
             let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
                 true,
                 &format!("perdida_diaria_{:016x}.txt", cuenta_de_arranque),
             ));
-            let g = Arc::new(quantum_engine::host_oms::GuardaDiariaHost::recuperar(
-                cuenta_de_arranque,
-                ruta,
-                quantum_engine::host_oms::reloj_utc_ms,
-            ));
-            let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));
-            // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
-            let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
-                telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
-            }));
-            telemetry_server::telemetry_log!(
-                "🛡️ [DIA-UTC] persistidor diario lanzado: {}",
-                persistidor
-            );
-            telemetry_server::telemetry_log!(
-                "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
-                g.estado().is_some()
-            );
-            Some(g)
+            Some(Arc::new(
+                quantum_engine::host_oms::GuardaDiariaHost::recuperar(
+                    cuenta_de_arranque,
+                    ruta,
+                    quantum_engine::host_oms::reloj_utc_ms,
+                ),
+            ))
         } else {
             None
         };
+    let guarda_diaria = guarda_por_unidad.inspect(|g| {
+        let _ = oms_session.vincular_guarda_diaria(Arc::clone(g));
+        // CORR-B2: la persistencia diaria corre en su propio hilo: el inmune no espera al disco.
+        let persistidor = g.iniciar_persistidor(Box::new(|linea: String| {
+            telemetry_server::telemetry_log!("🛡️ [DIA-UTC] {}", linea);
+        }));
+        telemetry_server::telemetry_log!(
+            "🛡️ [DIA-UTC] persistidor diario lanzado: {}",
+            persistidor
+        );
+        telemetry_server::telemetry_log!(
+            "🛡️ [DIA-UTC] guarda de perdida diaria activa (estado de hoy recuperado: {})",
+            g.estado().is_some()
+        );
+    });
 
     // CAPITAL-UNICO V3 (P1.4, opción A pura): el espacio del pico es venue +
     // cuenta (huella de la clave API) + definición. Ningún pico ajeno se adopta.
@@ -2993,7 +3113,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             execution_engine::colateral_index::CatalogoColateral::ventana_frescura_rest(),
         ),
     ));
-    // `totalMarginBalance` de la última lectura REST de cuenta; lo usa la
+    if let Some(linea) = fase_cartera.linea_arranque(fase_cartera_invalida) {
+        telemetry_server::telemetry_log!("{}", linea);
+    }
+    let freno_cartera = (fase_cartera == FaseCartera::F2).then(|| {
+        Arc::new(FrenoCartera::nuevo(
+            &puente_cuenta,
+            Arc::clone(&catalogo_cartera),
+        ))
+    });
+    if let Some(freno) = &freno_cartera {
+        let _ = oms_session.vincular_freno_cartera(Arc::clone(freno));
+        let oms_cierre = Arc::clone(&oms_session);
+        puente_cuenta.vincular_testigo_cierre_v5(move || oms_cierre.intentar_generacion());
+    }
+    // totalMarginBalance de la ultima lectura REST de cuenta; lo usa la
     // línea `[CARTERA] 60 s` para `div_srv` (N/D si no hay lectura).
     let srv_margin_cartera: Arc<std::sync::Mutex<Option<f64>>> = Arc::new(std::sync::Mutex::new(
         cuenta_cartera_arranque
@@ -3032,7 +3166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for linea in
             lineas_cartera_arranque(cuenta_cartera_arranque.as_ref(), obs_cartera.as_ref(), &cat)
         {
-            telemetry_server::telemetry_log!("{}", linea);
+            telemetry_server::telemetry_log!("{}", mando_cartera(fase_cartera, linea));
         }
         // CARTERA-3b (F1 sombra): CARTERA_UPDATE tras las líneas [CARTERA].
         let srv_arr = *srv_margin_cartera.lock().unwrap_or_else(|e| e.into_inner());
@@ -3870,7 +4004,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // CAPITAL-UNICO V4J (punto 5): la magnitud del freno (equity conservadora del puente) y su
         // pico se publican en el mismo paso en que el puente acepta cada observacion (bajo su
         // mutex): Risk decide con la vista vigente, no con la del ultimo ciclo del inmune.
-        {
+        if fase_cartera == FaseCartera::F1 {
             let arena_freno = Arc::clone(&arena_real);
             puente_cuenta.vincular_freno(move |equity| {
                 risk_engine::drawdown::publicar_equity_del_freno(&arena_freno, equity);
@@ -3986,6 +4120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // las rutas del espacio nuevo en `buzon_imm` y el inmune las adopta.
             let buzon_imm = Arc::clone(&buzon_espacio_pico);
             let flujos_imm = Arc::clone(&flujos_externos);
+            let freno_cartera_imm = freno_cartera.clone();
             let oms_imm = Arc::clone(&oms_session);
             let demo_imm = is_demo_mode;
             let rt_rearme_imm = rt_handle.clone();
@@ -4019,9 +4154,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // CORR-B4: el inmune es un productor registrado de la guarda diaria: el cierre no se
             // confirma mientras viva, y se retira solo tras publicar su ultimo turno.
             let productor_diario_imm = guarda_diaria.as_ref().and_then(|g| g.productor());
-            let rutas_pico = risk_engine::drawdown::RutasPico::del_espacio(&espacio_pico, |n| {
-                std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
-            });
+            let rutas_pico = match fase_cartera {
+                FaseCartera::F1 => risk_engine::drawdown::RutasPico::del_espacio(&espacio_pico, ruta_pico_del_host),
+                FaseCartera::F2 => fase_cartera.rutas_pico(&espacio_pico, ruta_pico_del_host),
+            };
             // CAPITAL-UNICO V4L (L-F2/F5 y L-F6, cambio 3 de la adenda): el primer arranque del pico
             // corre en el MISMO orden de escritor unico que el resto del plano: bajo el mutex del
             // puente y dentro de una escritura del plano. El observador del freno (que ya puede estar
@@ -4029,7 +4165,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // queda lista hasta que haya equity comparable del ambito (`vista_del_freno`).
             let (pico_ilegible, marca_pendiente) = puente_imm.con_equity_del_freno(|_| {
                 let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
-                aplicar_arranque_pico(&arena_imm, &rutas_pico, false)
+                match fase_cartera {
+                    FaseCartera::F1 => aplicar_arranque_pico(&arena_imm, &rutas_pico, false),
+                    FaseCartera::F2 => aplicar_arranque_pico_cartera(&arena_imm, &rutas_pico, false),
+                }
             });
             if !pico_ilegible {
                 puente_imm.con_equity_del_freno(|equity| {
@@ -4043,7 +4182,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 marca_pendiente,
                 ruta_pico: rutas_pico.pico.clone(),
                 ruta_marca: rutas_pico.marca.clone(),
-                pico_guardado: 0.0,
+                pico_guardado: match fase_cartera {
+                    FaseCartera::F1 => 0.0,
+                    FaseCartera::F2 => arena_imm.pico_capital.load(Ordering::Acquire),
+                },
             };
             // CAPITAL-UNICO V3 (P1.2/P1.3): RESINCRONIZADOR del puente, fuera
             // del lazo que protege posiciones. Mientras el puente vete entradas
@@ -4065,11 +4207,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let oms_rs = Arc::clone(&oms_rs);
                     let catalogo_rs = Arc::clone(&catalogo_rs);
                     let srv_margin_rs = Arc::clone(&srv_margin_rs);
+                    let freno_cartera_rs = freno_cartera.clone();
                     rt_handle.spawn(async move {
                         let mut pausa_cartera = execution_engine::resincronizar_cuenta::Pausa::nueva();
                         loop {
                             tokio::time::sleep(pausa_cartera.actual()).await;
-                            if !puente_rs.cartera_necesita_resincronizar() {
+                            if fase_cartera == FaseCartera::F2 && APAGANDO.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if !puente_rs.cartera_necesita_resincronizar()
+                                && !freno_cartera_rs.as_deref().is_some_and(FrenoCartera::incompleta)
+                            {
                                 pausa_cartera.exito();
                                 continue;
                             }
@@ -4101,51 +4249,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .clone()
                             };
                             let lectura_index_c = async move { exec_c2.obtener_asset_index().await };
-                            let rc = execution_engine::resincronizar_cuenta::resincronizar_cartera_una_vez(
-                                &puente_rs,
-                                token_c.generation(),
-                                lectura_cuenta_c,
-                                Some(lectura_index_c),
-                                &mut cat_c,
-                                std::time::Duration::from_secs(15),
-                            )
-                            .await;
+                            let tope = std::time::Duration::from_secs(15);
+                            let rc = if freno_cartera_rs.is_some() {
+                                execution_engine::resincronizar_cuenta::resincronizar_cartera_v5(
+                                    &puente_rs, token_c.generation(), lectura_cuenta_c,
+                                    Some(lectura_index_c), &mut cat_c, tope,
+                                ).await
+                            } else {
+                                execution_engine::resincronizar_cuenta::resincronizar_cartera_una_vez(
+                                    &puente_rs, token_c.generation(), lectura_cuenta_c,
+                                    Some(lectura_index_c), &mut cat_c, tope,
+                                ).await
+                            };
+                            if fase_cartera == FaseCartera::F2 && APAGANDO.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some(cartera) = &freno_cartera_rs {
+                                cartera.fundir_catalogo_rest(&cat_c);
+                            }
                             match &rc {
                                 Ok(()) => {
                                     pausa_cartera.exito();
                                     if let Some(margen) = margen_candidato {
                                         *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner()) = margen;
                                     }
-                                    if let Ok(mut cat) = catalogo_rs.lock() {
-                                        for f in cat_c.filas() {
-                                            cat.insertar(f.clone());
+                                    if fase_cartera == FaseCartera::F1 {
+                                        if let Ok(mut cat) = catalogo_rs.lock() {
+                                            for f in cat_c.filas() {
+                                                cat.insertar(f.clone());
+                                            }
                                         }
                                     }
-                                    let obs_rc = {
-                                        let cat = catalogo_rs
+                                    if fase_cartera == FaseCartera::F2 {
+                                        let foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
+                                        let srv = *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some((obs, ticket, marca_idx_ms)) = foto {
+                                            telemetry_server::telemetry_log!(
+                                                "🔄 [CARTERA] cartera resincronizada por REST: {}",
+                                                mando_cartera(fase_cartera, linea_cartera_60s(obs.as_ref(), srv))
+                                            );
+                                            emitir_cartera_update_capturada(obs.as_ref(), ticket, marca_idx_ms, srv, "REST");
+                                        }
+                                    } else {
+                                        let obs_rc = {
+                                            let cat = catalogo_rs
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            puente_rs.observacion_cartera(&cat)
+                                        };
+                                        let srv = *srv_margin_rs
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        puente_rs.observacion_cartera(&cat)
-                                    };
-                                    let srv = *srv_margin_rs
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    telemetry_server::telemetry_log!(
-                                        "🔄 [CARTERA] cartera resincronizada por REST: {}",
-                                        linea_cartera_60s(obs_rc.as_ref(), srv)
-                                    );
-                                    // CARTERA-3b (F1 sombra): CARTERA_UPDATE
-                                    // tras la resincronización aceptada.
-                                    let cat_tel = catalogo_rs
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    emitir_cartera_update_tel(
-                                        &puente_rs,
-                                        obs_rc.as_ref(),
-                                        &cat_tel,
-                                        srv,
-                                        "REST",
-                                    );
+                                        telemetry_server::telemetry_log!(
+                                            "🔄 [CARTERA] cartera resincronizada por REST: {}",
+                                            mando_cartera(fase_cartera, linea_cartera_60s(obs_rc.as_ref(), srv))
+                                        );
+                                        // CARTERA-3b (F1 sombra): CARTERA_UPDATE
+                                        // tras la resincronización aceptada.
+                                        let cat_tel = catalogo_rs
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        emitir_cartera_update_tel(
+                                            &puente_rs,
+                                            obs_rc.as_ref(),
+                                            &cat_tel,
+                                            srv,
+                                            "REST",
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     pausa_cartera.fallo();
@@ -4172,32 +4343,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // la de veto; en F1 `div_ws_rest` es N/D (la
                             // cartera aún no tiene fuente WS propia).
                             {
-                                let obs_60 = {
-                                    let cat = catalogo_rs
+                                if fase_cartera == FaseCartera::F2 {
+                                    let foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
+                                    let srv = *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some((obs, ticket, marca_idx_ms)) = foto {
+                                        telemetry_server::telemetry_log!(
+                                            "{}",
+                                            mando_cartera(fase_cartera, linea_cartera_60s(obs.as_ref(), srv))
+                                        );
+                                        emitir_cartera_update_capturada(obs.as_ref(), ticket, marca_idx_ms, srv, "WS");
+                                    }
+                                } else {
+                                    let obs_60 = {
+                                        let cat = catalogo_rs
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        puente_rs.observacion_cartera(&cat)
+                                    };
+                                    let srv = *srv_margin_rs
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    puente_rs.observacion_cartera(&cat)
-                                };
-                                let srv = *srv_margin_rs
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                telemetry_server::telemetry_log!(
-                                    "{}",
-                                    linea_cartera_60s(obs_60.as_ref(), srv)
-                                );
-                                // CARTERA-3b (F1 sombra): CARTERA_UPDATE en el
-                                // mismo ciclo de 60 s (fuente WS: estado vivo
-                                // del puente alimentado por el stream).
-                                let cat_tel = catalogo_rs
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                emitir_cartera_update_tel(
-                                    &puente_rs,
-                                    obs_60.as_ref(),
-                                    &cat_tel,
-                                    srv,
-                                    "WS",
-                                );
+                                    telemetry_server::telemetry_log!(
+                                        "{}",
+                                        mando_cartera(fase_cartera, linea_cartera_60s(obs_60.as_ref(), srv))
+                                    );
+                                    // CARTERA-3b (F1 sombra): CARTERA_UPDATE en el
+                                    // mismo ciclo de 60 s (fuente WS: estado vivo
+                                    // del puente alimentado por el stream).
+                                    let cat_tel = catalogo_rs
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    emitir_cartera_update_tel(
+                                        &puente_rs,
+                                        obs_60.as_ref(),
+                                        &cat_tel,
+                                        srv,
+                                        "WS",
+                                    );
+                                }
                             }
                             let d = puente_rs.tomar_diagnostico();
                             let rechazos: Vec<String> = d.rechazos.iter().map(|(f, m, n)| format!("{f}/{m}={n}")).collect();
@@ -4284,8 +4467,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     execution_engine::aplanado_inmune::ReintentoAplanado::nuevo();
                 // V4L (L-F6): autoria del latch vigente (causa y ambito del disparo).
                 let mut autoria_del_latch: Option<execution_engine::aplanado_inmune::AutoriaDelDisparo> = None;
-                let mut aviso_aplanado_frenado =
-                    telemetry_server::estrangulador::Estrangulador::new(60_000);
+                let mut aviso_aplanado_frenado = AvisosAplanadoInmune {
+                    frenado: telemetry_server::estrangulador::Estrangulador::new(60_000),
+                    rearme: RearmePicoInmune::default(),
+                };
                 // KILL1-b: estado del rearme verificado tras LATENCIA (solo demo/testnet).
                 let mut gestor_rearme =
                     execution_engine::aplanado_inmune::GestorRearmeLatencia::nuevo();
@@ -4344,19 +4529,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // vacío si no tiene el suyo; nada ajeno se adopta).
                     // V4J (punto 5): el cambio de espacio se aplica bajo el mutex del puente (el mismo
                     // paso que el relevo y que cada observacion aceptada).
-                    puente_imm.con_equity_del_freno(|_| {
-                        let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
-                        let espacio_nuevo = buzon_imm.lock().unwrap_or_else(|p| p.into_inner()).take();
-                        if let Some(rutas) = espacio_nuevo {
-                            // V4J (punto 5): nada del ambito anterior mide el pico nuevo.
-                            arena_imm.capital_exchange.store(f64::NAN, Ordering::Release);
-                            *flujos_imm.lock().unwrap_or_else(|p| p.into_inner()) =
-                                risk_engine::drawdown::FlujosExternos::default();
-                            (pico_imm.pico_ilegible, pico_imm.marca_pendiente) = aplicar_arranque_pico(&arena_imm, &rutas, true);
-                            pico_imm.ruta_pico = rutas.pico.clone();
-                            pico_imm.ruta_marca = rutas.marca.clone();
-                            pico_imm.pico_guardado = 0.0;
-                        }                    });
+                    if fase_cartera == FaseCartera::F2 {
+                        cartera::adoptar_cartera_del_relevo(
+                            &puente_imm, &arena_imm, &buzon_imm, &flujos_imm,
+                            &mut pico_imm, aplicar_arranque_pico_cartera,
+                        );
+                    } else {
+                        puente_imm.con_equity_del_freno(|_| {
+                            let _plano = risk_engine::drawdown::EscrituraDelPlano::abrir(&arena_imm);
+                            let espacio_nuevo = buzon_imm.lock().unwrap_or_else(|p| p.into_inner()).take();
+                            if let Some(rutas) = espacio_nuevo {
+                                // V4J (punto 5): nada del ambito anterior mide el pico nuevo.
+                                arena_imm.capital_exchange.store(f64::NAN, Ordering::Release);
+                                *flujos_imm.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    risk_engine::drawdown::FlujosExternos::default();
+                                (pico_imm.pico_ilegible, pico_imm.marca_pendiente) = aplicar_arranque_pico(&arena_imm, &rutas, true);
+                                pico_imm.ruta_pico = rutas.pico.clone();
+                                pico_imm.ruta_marca = rutas.marca.clone();
+                                pico_imm.pico_guardado = 0.0;
+                            }
+                        });
+                    }
 
                     // CAPITAL-UNICO V4L (L-F6): un latch patrimonial de un ambito que ya no es el
                     // vigente (relevo a otra cuenta o venue) no bloquea al sucesor ni se reintenta
@@ -4401,6 +4594,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             if let Some(executor) = sujeto {
+                            if matches!(aviso_aplanado_frenado.rearme, RearmePicoInmune::SinPico)
+                                && otra_causa_sobrevenida_en_latch(
+                                    &puente_imm,
+                                    &arena_imm,
+                                    &buzon_imm,
+                                    &flujos_imm,
+                                    &mut pico_imm,
+                                    freno_cartera_imm.as_deref().map(|cartera| {
+                                        (cartera, &mut aviso_aplanado_frenado.rearme)
+                                    }),
+                                    (&executor, &exec_imm),
+                                )
+                            {
+                                gestor_rearme.escalar_a_causa_fija();
+                                disparo_latencia_mono = None;
+                            }
                             aplanado_inmune(
                                 &executor,
                                 &arena_imm,
@@ -4429,7 +4638,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &buzon_imm,
                                     &flujos_imm,
                                     &mut pico_imm,
-                                    &ex_rearme,
+                                    freno_cartera_imm.as_deref().map(|cartera| {
+                                        (cartera, &mut aviso_aplanado_frenado.rearme)
+                                    }),
+                                    (&ex_rearme, &exec_imm),
                                 )
                             {
                                 gestor_rearme.escalar_a_causa_fija();
@@ -4566,14 +4778,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // espacio nuevo, magnitud, pico y revision del plano en UN paso bajo el mutex del
                     // puente; persistencia del pico y de la marca fuera de el) es
                     // `host_oms::paso_del_freno_del_inmune`, la MISMA funcion que ejercitan las pruebas.
-                    let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(
-                        &puente_imm,
-                        &arena_imm,
-                        &buzon_imm,
-                        &flujos_imm,
-                        &mut pico_imm,
-                        aplicar_arranque_pico,
-                    );
+                    let (paso_del_freno, atribucion_cartera) = if let Some(cartera) = &freno_cartera_imm {
+                        let paso = cartera.paso(
+                            &puente_imm, &arena_imm, &buzon_imm, &flujos_imm, &mut pico_imm,
+                            aplicar_arranque_pico_cartera,
+                        );
+                        informar_pico_v5_creado(&paso);
+                        (paso.freno, Some((paso.completa, paso.respaldo_rest, paso.desglose)))
+                    } else {
+                        let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(
+                            &puente_imm,
+                            &arena_imm,
+                            &buzon_imm,
+                            &flujos_imm,
+                            &mut pico_imm,
+                            aplicar_arranque_pico,
+                        );
+                        (paso_del_freno, None)
+                    };
                     if let Some(e) = &paso_del_freno.error_de_marca {
                         telemetry_server::telemetry_log!("⚠️ [IMMUNE] no se pudo escribir la marca {}", e);
                     }
@@ -4596,11 +4818,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // CORR-B4: un turno del productor registrado (cupo antes de leer la fase; si el
                     // cierre pidio el retiro, publica este ultimo turno y se suelta). Es
                     // `host_oms::paso_diario_del_inmune`, la MISMA funcion que ejercitan las pruebas.
-                    let _ = quantum_engine::host_oms::paso_diario_del_inmune(
+                    let limite_diario = arena_imm.config.global_max_drawdown.load(Ordering::Relaxed);
+                    productor_diario_imm = publicar_diario_del_inmune(
+                        productor_diario_imm,
+                        cap,
+                        peak_capital,
+                        limite_diario,
+                        atribucion_cartera.map(|(completa, respaldo_rest, _)| (completa, respaldo_rest)),
+                        |mut productor_diario_imm| {
+                            // Conserva el literal que comprueban CORR-B4 y DEMO-B.
+                            #[rustfmt::skip]
+                            let _ = quantum_engine::host_oms::paso_diario_del_inmune(
                         &mut productor_diario_imm,
                         cap,
                         peak_capital,
-                        arena_imm.config.global_max_drawdown.load(Ordering::Relaxed),
+                        limite_diario,
+                            );
+                            productor_diario_imm
+                        },
                     );
                     // Una cuenta liquidada (cap <= 0) debe DISPARAR el sistema
                     // inmune, no desarmarlo: el guard `cap > 0.0` anterior
@@ -4882,6 +5117,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 None => String::new(),
                             }
                         );
+                        if let Some((_, respaldo, desglose)) = atribucion_cartera.filter(|_| insolvent || dd_breach) {
+                            let origen = if respaldo && (insolvent || freno.por_capital()) {
+                                "REST_TOTAL_MARGIN_BREACH"
+                            } else {
+                                "EQUITY_CARTERA"
+                            };
+                            if let Some(d) = desglose {
+                                let pnl = if d.pnl_trading.is_finite() {
+                                    format!("{:.8}", d.pnl_trading)
+                                } else {
+                                    "N/D".to_string()
+                                };
+                                telemetry_server::telemetry_log!(
+                                    "[CARTERA] IMMUNE_TRIGGER origen={} pnl_trading={} reval_colateral={:.8} flujo_externo={:.8}",
+                                    origen, pnl, d.reval_colateral, d.flujo_externo
+                                );
+                            } else {
+                                telemetry_server::telemetry_log!("[CARTERA] IMMUNE_TRIGGER origen={}", origen);
+                            }
+                        }
                         // DEMO_TEL (T1, IMMUNE_TRIGGER): solo registro; el freno y el pico no
                         // se tocan (T7). T2: cada dato con su nombre real y su plano, todos
                         // calculados ANTES de la decisión de este ciclo (sin relecturas del
@@ -4932,6 +5187,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             latency_strikes,
                         });
                         autoria_del_latch = Some(autoria);
+                        aviso_aplanado_frenado.rearme = RearmePicoInmune::para_disparo(
+                            fase_cartera, insolvent || freno.por_capital(), &paso_del_freno.ruta_del_pico,
+                        );
                         // I-10 (N19): el aplanado (CL-44b) en `aplanado_inmune`,
                         // que deja anotado si hay que reintentarlo.
                         aplanado_inmune(
@@ -5463,6 +5721,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // V4I (punto 5b): el testigo de era del funding (ver el bucle).
             let puente_brk = Arc::clone(&puente_cuenta);
             let flujos_brk = Arc::clone(&flujos_externos);
+            let freno_cartera_brk = freno_cartera.clone();
             let guarda_diaria_brk = guarda_diaria.clone();
             let exec_brk = Arc::clone(&exec);
             let arena_brk = Arc::clone(&arena_real);
@@ -5565,10 +5824,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .clamp(30_000.0, 43_200_000.0);
                     let window_ms = (24.0 * tau_scale).clamp(3_600_000.0, 48.0 * 3_600_000.0) as u64;
                     let window_start = now_breaker.saturating_sub(window_ms);
-                    let entries = match executor
-                        .fetch_income_paged(&[], window_start, 4)
-                        .await
-                    {
+                    let hasta_cartera = freno_cartera_brk.as_ref()
+                        .map(|_| executor.get_synced_timestamp());
+                    let consulta = if let Some(hasta) = hasta_cartera {
+                        executor.fetch_income_paged_hasta(&[], window_start, hasta, 4).await
+                    } else {
+                        executor.fetch_income_paged(&[], window_start, 4).await
+                    };
+                    let entries = match consulta {
                         Ok(entries) => entries,
                         Err(reason) => {
                             telemetry_server::telemetry_log!("[FEE-BREAKER] evidencia no utilizable: {}; sin nueva evaluación ni liberación explícita de suspensiones", reason);
@@ -5658,13 +5921,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // CAPITAL-UNICO V4M (D2): con las filas sin identidad nativa que el transporte
                     // separa (incertidumbre sin cifra ni deduplicacion; no entran en ningun agregado).
                     let flujos_de_la_consulta = entries.con_sin_identidad();
-                    if let Some(registros) = quantum_engine::host_oms::registrar_flujos_externos_de_era(
-                        &puente_brk,
-                        era_brk,
-                        &arena_brk,
-                        &flujos_brk,
-                        &flujos_de_la_consulta,
-                    ) {
+                    let fx_cartera = freno_cartera_brk.as_ref().map(|cartera| {
+                        flujos_de_la_consulta.iter()
+                            .filter(|e| e.tran_id != 0 && risk_engine::drawdown::es_flujo_externo(&e.income_type))
+                            .map(|e| (e.tran_id, cartera.fx_del_flujo(&e.asset, e.income, e.time)))
+                            .collect::<std::collections::HashMap<_, _>>()
+                    });
+                    let registros = if let Some(fx) = &fx_cartera {
+                        quantum_engine::host_oms::registrar_flujos_externos_con_fx_de_era(
+                            &puente_brk, era_brk, &arena_brk, &flujos_brk, &flujos_de_la_consulta,
+                            Some(fx), hasta_cartera.map(|hasta| (window_start, hasta)),
+                        )
+                    } else {
+                        quantum_engine::host_oms::registrar_flujos_externos_de_era(
+                            &puente_brk,
+                            era_brk,
+                            &arena_brk,
+                            &flujos_brk,
+                            &flujos_de_la_consulta,
+                        )
+                    };
+                    if let Some(registros) = registros {
                         let externos = flujos_de_la_consulta.iter().filter(|e| risk_engine::drawdown::es_flujo_externo(&e.income_type));
                         for (e, (id, r)) in externos.zip(registros) {
                             if matches!(r, risk_engine::drawdown::RegistroDeFlujo::Nuevo | risk_engine::drawdown::RegistroDeFlujo::OtroActivo | risk_engine::drawdown::RegistroDeFlujo::SinIdentidad) {
@@ -5675,7 +5952,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // respuesta vigente: una vez por tranId; sin identidad u otro activo, N/D.
                         if let Some(g) = &guarda_diaria_brk {
                             for e in flujos_de_la_consulta.iter().filter(|e| risk_engine::drawdown::es_flujo_externo(&e.income_type)) {
-                                if let Err(causa) = g.registrar_flujo(e.time, e.tran_id, &e.asset, e.income) {
+                                let registrado = if let Some(tasas) = &fx_cartera {
+                                    let vacia = risk_engine::drawdown::FxPorActivo::new();
+                                    puente_brk.con_era_vigente(era_brk, |_| {
+                                        g.registrar_flujo_cartera(
+                                            e.time,
+                                            risk_engine::drawdown::FlujoExterno { id: e.tran_id, activo: &e.asset, importe: e.income },
+                                            tasas.get(&e.tran_id).unwrap_or(&vacia),
+                                        )
+                                    }).unwrap_or(Ok(()))
+                                } else {
+                                    g.registrar_flujo(e.time, e.tran_id, &e.asset, e.income)
+                                };
+                                if let Err(causa) = registrado {
                                     telemetry_server::telemetry_log!("🛡️ [DIA-UTC] flujo externo tranId {}: {}", e.tran_id, causa);
                                 }
                             }
@@ -5685,15 +5974,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // (sin tranId no hay identidad: no se inventa, igual
                         // que en `registrar_flujos_externos_de_era`). El puente
                         // deduplica por tranId; no toca el plano USDT.
-                        for e in flujos_de_la_consulta.iter().filter(|e| {
-                            e.tran_id != 0 && risk_engine::drawdown::es_flujo_externo(&e.income_type)
-                        }) {
-                            puente_brk.registrar_flujo_externo(
-                                &e.asset,
-                                e.income,
-                                Some(e.time),
-                                &e.tran_id.to_string(),
-                            );
+                        if freno_cartera_brk.is_none() {
+                            for e in flujos_de_la_consulta.iter().filter(|e| {
+                                e.tran_id != 0 && risk_engine::drawdown::es_flujo_externo(&e.income_type)
+                            }) {
+                                puente_brk.registrar_flujo_externo(
+                                    &e.asset,
+                                    e.income,
+                                    Some(e.time),
+                                    &e.tran_id.to_string(),
+                                );
+                            }
                         }
                     }
                     // GLM-214 (H2): publicar la VERDAD DEL EXCHANGE de la
@@ -6889,11 +7180,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && !is_force_order
                 && memchr::memmem::find(&msg_bytes, b"assetIndex").is_some()
             {
-                execution_engine::colateral_index::CatalogoColateral::aplicar_frame_ws(
-                    &catalogo_cartera,
-                    &msg_bytes,
-                    recibido_ws,
-                );
+                if let Some(cartera) = &freno_cartera {
+                    cartera.aplicar_indice_de_mercado(&msg_bytes, recibido_ws);
+                } else {
+                    execution_engine::colateral_index::CatalogoColateral::aplicar_frame_ws(
+                        &catalogo_cartera,
+                        &msg_bytes,
+                        recibido_ws,
+                    );
+                }
                 msg_count += 1;
                 continue;
             }
@@ -7657,16 +7952,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let pico_pendiente_del_relevo = arena_real.pico_pendiente.load(Ordering::Acquire);
                                 if espacio == espacio_pico && pico_pendiente_del_relevo {
                                     *buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        Some(risk_engine::drawdown::RutasPico::del_espacio(&espacio, |n| {
-                                            std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
-                                        }));
+                                        Some(fase_cartera.rutas_pico(&espacio, ruta_pico_del_host));
                                 }
                                 if espacio != espacio_pico {
                                     risk_engine::drawdown::fijar_espacio_pico(&espacio);
                                     *buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        Some(risk_engine::drawdown::RutasPico::del_espacio(&espacio, |n| {
-                                            std::path::PathBuf::from(quantum_arena::paths::env_data_path(n))
-                                        }));
+                                        Some(fase_cartera.rutas_pico(&espacio, ruta_pico_del_host));
                                     telemetry_server::telemetry_log!(
                                         "🛡️ [IMMUNE] la transición cambia el espacio del pico: {} → {}",
                                         espacio_pico,
@@ -9424,6 +9715,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &exec.load_full(),
             );
             APAGANDO.store(true, Ordering::SeqCst);
+            if fase_cartera == FaseCartera::F2 {
+                puente_cuenta.retirar_observadores_cartera_v5();
+            }
             let mut recibo = quantum_engine::host_oms::ReciboApagado::default();
             let inmune_quieto =
                 rt_handle_for_thread.block_on(esperar_aplanado_inmune_en_curso());
@@ -9451,24 +9745,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let plazo = std::time::Duration::from_millis(
                 quantum_engine::host_oms::PLAZO_CIERRE_DIARIO_MS,
             );
+            let inicio_retiro_pico_v5 = freno_cartera.as_ref().map(|_| std::time::Instant::now());
             if let Some(mut pico) = recibo.registrar(
                 "retirar productor del pico",
                 pico_apagado_rx.recv_timeout(plazo),
             ) {
-                let paso = quantum_engine::host_oms::paso_del_freno_del_inmune(
-                    &puente_cuenta,
-                    &engine_real.arena,
-                    &buzon_espacio_pico,
-                    &flujos_externos,
-                    &mut pico,
-                    aplicar_arranque_pico,
-                );
-                if let Some(error) = paso.error_de_marca {
-                    let _ = recibo.registrar::<(), _>("escribir pico o marca", Err(error));
-                } else if recibo.registrar(
-                    "confirmar pico o marca",
-                    pico.confirmar_pico_al_apagar(paso.pico),
-                ) == Some(false) {
+                let confirmacion_pico = if let Some((cartera, inicio)) =
+                    freno_cartera.as_ref().zip(inicio_retiro_pico_v5)
+                {
+                    let restante = plazo.saturating_sub(inicio.elapsed());
+                    let confirmacion = cartera.paso_final_con_plazo(
+                        &puente_cuenta, &engine_real.arena, &buzon_espacio_pico,
+                        &flujos_externos, &mut pico, restante,
+                    ).map_err(str::to_owned).and_then(|paso| {
+                        informar_pico_v5_creado(&paso);
+                        match paso.freno.error_de_marca.as_ref() {
+                            Some(error) => Err(error.clone()),
+                            None => cartera::confirmar_pico_cartera(&mut pico, &paso),
+                        }
+                    });
+                    recibo.registrar("confirmar pico o marca", confirmacion)
+                } else {
+                    let paso = quantum_engine::host_oms::paso_del_freno_del_inmune(
+                        &puente_cuenta,
+                        &engine_real.arena,
+                        &buzon_espacio_pico,
+                        &flujos_externos,
+                        &mut pico,
+                        aplicar_arranque_pico,
+                    );
+                    if let Some(error) = paso.error_de_marca {
+                        let _ = recibo.registrar::<(), _>("escribir pico o marca", Err(error));
+                        None
+                    } else {
+                        recibo.registrar("confirmar pico o marca", pico.confirmar_pico_al_apagar(paso.pico))
+                    }
+                };
+                if confirmacion_pico == Some(false) {
                     telemetry_server::telemetry_log!("[SHUTDOWN] Sin pico valido en la corrida, no se guardo.");
                 }
             }
@@ -10070,22 +10383,44 @@ fn otra_causa_sobrevenida_en_latch(
     buzon: &std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>,
     flujos: &std::sync::Mutex<risk_engine::drawdown::FlujosExternos>,
     pico: &mut quantum_engine::host_oms::PicoDelInmune,
-    ejecutor: &Arc<execution_engine::executor::OrderExecutor>,
+    cartera: Option<(&FrenoCartera, &mut RearmePicoInmune)>,
+    ejecutores: (
+        &Arc<execution_engine::executor::OrderExecutor>,
+        &arc_swap::ArcSwap<execution_engine::executor::OrderExecutor>,
+    ),
 ) -> bool {
-    let paso = quantum_engine::host_oms::paso_del_freno_del_inmune(
-        puente,
-        arena,
-        buzon,
-        flujos,
-        pico,
-        aplicar_arranque_pico,
-    );
+    let (ejecutor, vigente) = ejecutores;
+    let paso = if let Some((cartera, _)) = cartera.as_ref() {
+        let paso = cartera.paso(
+            puente,
+            arena,
+            buzon,
+            flujos,
+            pico,
+            aplicar_arranque_pico_cartera,
+        );
+        informar_pico_v5_creado(&paso);
+        paso.freno
+    } else {
+        quantum_engine::host_oms::paso_del_freno_del_inmune(
+            puente,
+            arena,
+            buzon,
+            flujos,
+            pico,
+            aplicar_arranque_pico,
+        )
+    };
     let freno = risk_engine::drawdown::freno_duro(arena, paso.pico, paso.cap);
     let insolvent = paso.cap <= 0.0;
     let dd_breach = freno.echado();
     if insolvent || dd_breach {
         let ambito = paso.ambito;
-        let _ = puente.con_equity_del_freno(|_| {
+        let comprometido = puente.con_equity_del_freno(|_| {
+            // En F2, la foto no acredita el aviso para un ejecutor relevado.
+            if cartera.is_some() && !Arc::ptr_eq(ejecutor, &vigente.load_full()) {
+                return None;
+            }
             execution_engine::aplanado_inmune::marcar_causa_del_disparo(
                 arena, false, insolvent, dd_breach, false,
             );
@@ -10095,6 +10430,12 @@ fn otra_causa_sobrevenida_en_latch(
                 Some(ambito),
             )
         });
+        if let Some((_, rearme)) = cartera {
+            rearme.acreditar_capital_sobrevenido(
+                comprometido.is_some() && (insolvent || freno.por_capital()),
+                &paso.ruta_del_pico,
+            );
+        }
         return true;
     }
     pico.pico_ilegible
@@ -10383,6 +10724,46 @@ fn emitir_cartera_update_tel(
     srv_margin: Option<f64>,
     fuente: &'static str,
 ) {
+    emitir_cartera_update_con_metadatos(obs, srv_margin, fuente, || {
+        (
+            puente.ticket(),
+            catalogo.filas().map(|f| f.marca_exchange_ms).max(),
+        )
+    });
+}
+
+type FotoCarteraTel = (
+    Option<execution_engine::puente_cuenta::ObservacionCartera>,
+    execution_engine::puente_cuenta::Ticket,
+    Option<u64>,
+);
+
+fn capturar_cartera_tel(
+    puente: &execution_engine::puente_cuenta::PuenteCuenta,
+    catalogo: &std::sync::Mutex<execution_engine::colateral_index::CatalogoColateral>,
+) -> Option<FotoCarteraTel> {
+    let catalogo = catalogo.try_lock().ok()?;
+    let (obs, ticket) = puente.observacion_cartera_para_telemetria(&catalogo)?;
+    let marca_idx_ms = catalogo.filas().map(|f| f.marca_exchange_ms).max();
+    Some((obs, ticket, marca_idx_ms))
+}
+
+fn emitir_cartera_update_capturada(
+    obs: Option<&execution_engine::puente_cuenta::ObservacionCartera>,
+    ticket: execution_engine::puente_cuenta::Ticket,
+    marca_idx_ms: Option<u64>,
+    srv_margin: Option<f64>,
+    fuente: &'static str,
+) {
+    emitir_cartera_update_con_metadatos(obs, srv_margin, fuente, || (ticket, marca_idx_ms));
+}
+
+fn emitir_cartera_update_con_metadatos(
+    obs: Option<&execution_engine::puente_cuenta::ObservacionCartera>,
+    srv_margin: Option<f64>,
+    fuente: &'static str,
+    metadatos: impl FnOnce() -> (execution_engine::puente_cuenta::Ticket, Option<u64>),
+) {
     use execution_engine::puente_cuenta::ObservacionCartera;
     let vacio = ObservacionCartera {
         equity: None,
@@ -10399,8 +10780,7 @@ fn emitir_cartera_update_tel(
     };
     let o = obs.unwrap_or(&vacio);
     let (usdt, otros, upnl, _) = cartera_agregados(o);
-    let ticket = puente.ticket();
-    let marca_idx_ms = catalogo.filas().map(|f| f.marca_exchange_ms).max();
+    let (ticket, marca_idx_ms) = metadatos();
     let marca_ms = o.activos.iter().filter_map(|a| a.marca_ms).max();
     let cu = quantum_engine::demo_tel::CarteraUpdate {
         ts_ms: std::time::SystemTime::now()
@@ -10426,11 +10806,269 @@ fn emitir_cartera_update_tel(
     quantum_engine::demo_tel::emitir_cartera_update(&cu);
 }
 
+/// Publica un solo turno diario con la evidencia del paso del freno.
+fn publicar_diario_del_inmune(
+    mut productor_diario_imm: Option<quantum_engine::host_oms::ProductorDiario>,
+    cap: f64,
+    peak_capital: f64,
+    global_max_drawdown: f64,
+    cartera: Option<(bool, bool)>,
+    historico: impl FnOnce(
+        Option<quantum_engine::host_oms::ProductorDiario>,
+    ) -> Option<quantum_engine::host_oms::ProductorDiario>,
+) -> Option<quantum_engine::host_oms::ProductorDiario> {
+    if let Some((completa, respaldo_rest)) = cartera {
+        use risk_engine::perdida_diaria::FuenteEquityDiaria;
+        let fuente = if completa {
+            FuenteEquityDiaria::Completa
+        } else if respaldo_rest {
+            FuenteEquityDiaria::RespaldoRest
+        } else {
+            FuenteEquityDiaria::Defensiva
+        };
+        let _ = quantum_engine::host_oms::paso_diario_cartera_del_inmune(
+            &mut productor_diario_imm,
+            cap,
+            peak_capital,
+            global_max_drawdown,
+            fuente,
+        );
+        return productor_diario_imm;
+    }
+    historico(productor_diario_imm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cartera4b_r2_h8_telemetria_puede_retener_su_foto_sin_retener_el_catalogo() {
+        use execution_engine::{colateral_index::CatalogoColateral, puente_cuenta::PuenteCuenta};
+        let catalogo = std::sync::Mutex::new(CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
+        ));
+        let puente = PuenteCuenta::new();
+        puente.activar_cartera_v5();
+        let foto = capturar_cartera_tel(&puente, &catalogo).expect("foto copiada");
+        let ocupado = catalogo
+            .try_lock()
+            .expect("catalogo libre mientras se emite");
+        assert!(capturar_cartera_tel(&puente, &catalogo).is_none());
+        drop(ocupado);
+        puente.retirar_observadores_cartera_v5();
+        assert!(capturar_cartera_tel(&puente, &catalogo).is_none());
+        assert_eq!(foto.1.era(), puente.era());
+    }
+
+    #[test]
+    fn cartera4b_r2_h10_aviso_del_reintento_conserva_ruta_y_unidad_original() {
+        let destino = std::env::temp_dir();
+        let f1 = FaseCartera::F1.rutas_pico("origen", |n| destino.join(n));
+        let v5 = FaseCartera::F2.rutas_pico("origen", |n| destino.join(n));
+        let sucesor = FaseCartera::F2.rutas_pico("sucesor", |n| destino.join(n));
+        let aviso = RearmePicoInmune::para_disparo(FaseCartera::F2, true, &v5.pico);
+        for _ in 0..2 {
+            let mensaje = aviso.mensaje_v5();
+            assert!(mensaje.contains(v5.pico.to_string_lossy().as_ref()));
+            assert!(!mensaje.contains(f1.pico.to_string_lossy().as_ref()));
+            assert!(!mensaje.contains(sucesor.pico.to_string_lossy().as_ref()));
+        }
+        assert!(
+            RearmePicoInmune::para_disparo(FaseCartera::F2, false, &v5.pico)
+                .mensaje_v5()
+                .is_empty()
+        );
+        assert!(matches!(
+            RearmePicoInmune::para_disparo(FaseCartera::F1, true, &f1.pico),
+            RearmePicoInmune::Historico
+        ));
+    }
+
+    #[test]
+    fn cartera4b_r4_el_inmune_publica_un_solo_turno_diario_y_respeta_el_retiro() {
+        use quantum_engine::host_oms::{GuardaDiariaHost, PLAZO_CIERRE_DIARIO_MS};
+        use risk_engine::{
+            drawdown::UnidadPico,
+            perdida_diaria::{self as diaria, FuenteEquityDiaria::*},
+        };
+
+        const CUENTA: u64 = 125;
+        const CORTE: u64 = diaria::MS_POR_DIA_UTC * 20_943;
+        const DRAWDOWN: f64 = 0.20;
+        static HORA: AtomicU64 = AtomicU64::new(CORTE);
+        static TURNOS: AtomicU64 = AtomicU64::new(0);
+        fn ahora() -> u64 {
+            TURNOS.fetch_add(1, Ordering::SeqCst);
+            HORA.load(Ordering::SeqCst)
+        }
+        let publicar = |productor, cap, cartera| {
+            publicar_diario_del_inmune(
+                productor,
+                cap,
+                1_000.0,
+                DRAWDOWN,
+                cartera,
+                |mut productor| {
+                    let _ = quantum_engine::host_oms::paso_diario_del_inmune(
+                        &mut productor,
+                        cap,
+                        1_000.0,
+                        DRAWDOWN,
+                    );
+                    productor
+                },
+            )
+        };
+
+        for (cartera, fuente) in [
+            (None, Completa),
+            (Some((false, false)), Defensiva),
+            (Some((false, true)), RespaldoRest),
+            (Some((true, false)), Completa),
+        ] {
+            let sufijo = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let ruta = std::env::temp_dir().join(format!(
+                "cartera4b_r4_diario_{}_{sufijo}.txt",
+                std::process::id()
+            ));
+            HORA.store(CORTE - 1, Ordering::SeqCst);
+            let (diario, unidad) = if cartera.is_some() {
+                (
+                    GuardaDiariaHost::recuperar_cartera(CUENTA, ruta.clone(), ahora),
+                    UnidadPico::CarteraV5,
+                )
+            } else {
+                (
+                    GuardaDiariaHost::recuperar(CUENTA, ruta.clone(), ahora),
+                    UnidadPico::UsdtV4J,
+                )
+            };
+            let diario = Arc::new(diario);
+            diario.publicar_evidencia(vec![(0.0, 0.0)]);
+            assert!(diario.iniciar_persistidor(Box::new(|_| {})));
+            let completa = cartera.map(|_| (true, false));
+            let productor = publicar(diario.productor(), 1_000.0, completa);
+            assert!(productor.is_some());
+
+            // El reloj se lee al observar en el turno real, una vez por entrega.
+            TURNOS.store(0, Ordering::SeqCst);
+            HORA.store(CORTE + 1, Ordering::SeqCst);
+            let productor = publicar(productor, 1_000.0, cartera);
+            assert_eq!(TURNOS.load(Ordering::SeqCst), 1, "{cartera:?} {fuente:?}");
+            assert!(productor.is_some());
+
+            let plazo = Duration::from_millis(PLAZO_CIERRE_DIARIO_MS);
+            std::thread::scope(|scope| {
+                let cierre = scope.spawn(|| diario.cerrar_limpio(plazo));
+                let inicio = Instant::now();
+                while !productor.as_ref().unwrap().retiro_solicitado() {
+                    assert!(inicio.elapsed() < plazo, "el cierre no pidio el retiro");
+                    std::thread::yield_now();
+                }
+
+                TURNOS.store(0, Ordering::SeqCst);
+                HORA.store(CORTE + 2, Ordering::SeqCst);
+                let respaldo = cartera.map(|_| (false, true));
+                let productor = publicar(productor, 500.0, respaldo);
+                assert_eq!(TURNOS.load(Ordering::SeqCst), 1, "ultimo turno");
+                assert!(productor.is_none());
+                let productor = publicar(productor, 500.0, respaldo);
+                assert_eq!(TURNOS.load(Ordering::SeqCst), 1, "turno tras el retiro");
+                assert!(productor.is_none());
+                cierre.join().unwrap().expect("persistidor drenado");
+            });
+
+            let estado =
+                diaria::cargar_estado_con_unidad(&ruta, CUENTA, diaria::dia_utc(CORTE), unidad)
+                    .unwrap();
+            if fuente == Completa {
+                let estado = estado.expect("dia acreditado");
+                assert_eq!(estado.e0, 1_000.0);
+                assert!(estado.bloqueado);
+            } else {
+                assert!(estado.is_none(), "la fuente {fuente:?} no abre el dia");
+            }
+        }
+    }
+
+    #[test]
+    fn cartera4b_r3_capital_sobrevenido_acredita_la_ruta_del_reintento() {
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        arena
+            .config
+            .global_max_drawdown
+            .store(0.2, Ordering::Relaxed);
+        let ejecutor = Arc::new(execution_engine::executor::OrderExecutor::new(
+            String::new(),
+            "offline-cartera-reintento".into(),
+            true,
+        ));
+        let vigente = arc_swap::ArcSwap::from(Arc::clone(&ejecutor));
+        let puente = Arc::new(execution_engine::puente_cuenta::PuenteCuenta::new());
+        let catalogo = Arc::new(std::sync::Mutex::new(
+            execution_engine::colateral_index::CatalogoColateral::con_ventanas(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ),
+        ));
+        let cartera = FrenoCartera::nuevo(&puente, catalogo);
+        let r = FaseCartera::F2.rutas_pico("reintento", |nombre| std::env::temp_dir().join(nombre));
+        let mut pico = quantum_engine::host_oms::PicoDelInmune {
+            pico_ilegible: false,
+            marca_pendiente: false,
+            ruta_pico: r.pico.clone(),
+            ruta_marca: r.marca,
+            pico_guardado: 100.0,
+        };
+        let buzon = std::sync::Mutex::new(None);
+        let flujos = std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default());
+        let mut rearme = RearmePicoInmune::para_disparo(FaseCartera::F2, false, &r.pico);
+        assert!(rearme.mensaje_v5().is_empty());
+        let evaluar = |saldo,
+                       pico: &mut quantum_engine::host_oms::PicoDelInmune,
+                       rearme: &mut RearmePicoInmune| {
+            puente.observar_cartera_rest(&execution_engine::puente_cuenta::LecturaCartera {
+                activos: vec![(
+                    "USDT".into(),
+                    execution_engine::puente_cuenta::FilaSaldoActivo {
+                        wallet_balance: Some(saldo),
+                        ..Default::default()
+                    },
+                )],
+                posiciones: Some(Vec::new()),
+            });
+            otra_causa_sobrevenida_en_latch(
+                &puente,
+                &arena,
+                &buzon,
+                &flujos,
+                pico,
+                Some((&cartera, rearme)),
+                (&ejecutor, &vigente),
+            )
+        };
+        arena.pico_capital.store(100.0, Ordering::Release);
+        assert!(evaluar(0.0, &mut pico, &mut rearme));
+        assert!(arena.kill_switch_active.load(Ordering::Acquire));
+        assert!(rearme
+            .mensaje_v5()
+            .contains(r.pico.to_string_lossy().as_ref()));
+        let sucesor = r.pico.with_extension("sucesor");
+        rearme.acreditar_capital_sobrevenido(true, &sucesor);
+        assert!(rearme
+            .mensaje_v5()
+            .contains(r.pico.to_string_lossy().as_ref()));
+        assert!(!rearme
+            .mensaje_v5()
+            .contains(sucesor.to_string_lossy().as_ref()));
+    }
 
     static UNIVERSE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

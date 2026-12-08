@@ -4,6 +4,8 @@
 //! Session replacement and snapshot application share a short synchronous lock; no network
 //! future holds that lock. Admission is checked immediately before each entry transport stage.
 //! Revocation cannot retract a request already admitted to the transport or an exchange fill.
+pub mod cartera;
+
 use arc_swap::ArcSwap;
 use execution_engine::{
     entry_dispatch::{self, EntryRequest, EntryTransport},
@@ -15,10 +17,11 @@ use execution_engine::{
 use god_engine_core::close_accounting::LocalCloseAccounting;
 use god_engine_core::entry_reservation::{EntryReservation, ReservationError};
 use quantum_arena::{FeeSchedule, GlobalArena, SymbolFees};
+use risk_engine::perdida_diaria::FuenteEquityDiaria;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 use tokio::sync::Notify;
 
@@ -45,6 +48,7 @@ pub struct OmsSession {
     /// DEMO-B: la guarda de perdida diaria del perfil `demo-testnet` (una vez). Veta aperturas en
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
+    freno_cartera: std::sync::OnceLock<Arc<cartera::FrenoCartera>>,
     /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
     ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
 }
@@ -81,6 +85,7 @@ pub struct OmsSession {
 ///   generacion. Toda la E/S del recibo y del registro pasa por `AlmacenDiario`.
 pub struct GuardaDiariaHost {
     guarda: Mutex<risk_engine::perdida_diaria::GuardaDiaria>,
+    unidad: risk_engine::drawdown::UnidadPico,
     ruta: std::path::PathBuf,
     cuenta: u64,
     reloj_ms: fn() -> u64,
@@ -205,6 +210,22 @@ impl AlmacenDiario for AlmacenDisco {
     }
 }
 
+struct AlmacenCartera;
+
+impl AlmacenDiario for AlmacenCartera {
+    fn guardar(
+        &self,
+        ruta: &std::path::Path,
+        estado: &risk_engine::perdida_diaria::EstadoDiario,
+    ) -> std::io::Result<()> {
+        risk_engine::perdida_diaria::guardar_estado_con_unidad(
+            ruta,
+            estado,
+            risk_engine::drawdown::UnidadPico::CarteraV5,
+        )
+    }
+}
+
 /// CORR-B4: el registro de ejecucion (una linea).
 fn registro_de_ejecucion(cuenta: u64, generacion: &str, confirmada: bool) -> String {
     let estado = if confirmada { "CONFIRMADA" } else { "ACTIVA" };
@@ -234,12 +255,13 @@ fn recibo_de_cierre(
     e: &risk_engine::perdida_diaria::EstadoDiario,
     generacion: &str,
     version: u64,
+    unidad: risk_engine::drawdown::UnidadPico,
 ) -> String {
     format!(
         "TG_CIERRE_DIARIO v1 cuenta={:016x} dia={} generacion={generacion} version={version}\n{}",
         e.cuenta,
         e.dia,
-        e.serializar()
+        e.serializar_con_unidad(unidad)
     )
 }
 
@@ -248,6 +270,7 @@ fn recibo_valido(
     bytes: &[u8],
     e: &risk_engine::perdida_diaria::EstadoDiario,
     generacion: &str,
+    unidad: risk_engine::drawdown::UnidadPico,
 ) -> bool {
     let Ok(texto) = std::str::from_utf8(bytes) else {
         return false;
@@ -269,7 +292,7 @@ fn recibo_valido(
         && campos[3] == format!("dia={}", e.dia)
         && campos[4] == format!("generacion={generacion}")
         && version_ok
-        && cuerpo == e.serializar()
+        && cuerpo == e.serializar_con_unidad(unidad)
 }
 
 /// CORR-B4: una generacion nueva, distinta de la anterior.
@@ -293,6 +316,7 @@ pub enum MensajeDiario {
         equity: f64,
         pico: f64,
         global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
     },
     /// Hay un cambio sin acreditar (latch de la frontera, flujo): escribirlo.
     Persistir,
@@ -426,13 +450,28 @@ pub struct TurnoDiario<'a> {
 impl TurnoDiario<'_> {
     /// La observacion del inmune, sin esperar (como `GuardaDiariaHost::observar_sin_esperar`).
     pub fn observar_sin_esperar(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> bool {
+        self.observar_cartera_sin_esperar(
+            equity,
+            pico,
+            global_max_drawdown,
+            FuenteEquityDiaria::Completa,
+        )
+    }
+
+    fn observar_cartera_sin_esperar(
+        &self,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
+    ) -> bool {
         let ahora_ms = (self.g.reloj_ms)();
         if !self.adm.abierta {
             self.g.rechazos.fetch_add(1, Ordering::SeqCst);
             return false;
         }
         self.g
-            .entregar_observacion(ahora_ms, equity, pico, global_max_drawdown)
+            .entregar_observacion(ahora_ms, equity, pico, global_max_drawdown, fuente)
     }
 
     /// Un flujo externo del income dentro del turno de su pasada.
@@ -473,11 +512,30 @@ pub fn paso_diario_del_inmune(
     pico: f64,
     global_max_drawdown: f64,
 ) -> bool {
+    paso_diario_cartera_del_inmune(
+        productor,
+        equity,
+        pico,
+        global_max_drawdown,
+        FuenteEquityDiaria::Completa,
+    )
+}
+
+pub fn paso_diario_cartera_del_inmune(
+    productor: &mut Option<ProductorDiario>,
+    equity: f64,
+    pico: f64,
+    global_max_drawdown: f64,
+    fuente: FuenteEquityDiaria,
+) -> bool {
     let Some(p) = productor.as_ref() else {
         return false;
     };
     let g = p.turno();
-    let entregada = g.observar_sin_esperar(equity, pico, global_max_drawdown);
+    let entregada = match fuente {
+        FuenteEquityDiaria::Completa => g.observar_sin_esperar(equity, pico, global_max_drawdown),
+        _ => g.observar_cartera_sin_esperar(equity, pico, global_max_drawdown, fuente),
+    };
     let retirar = g.retiro_solicitado();
     g.completar();
     if retirar {
@@ -651,23 +709,49 @@ impl GuardaDiariaHost {
         Self::recuperar_con_almacen(cuenta, ruta, reloj_ms, Arc::new(AlmacenDisco))
     }
 
-    /// `recuperar` con el almacen dado (pruebas de disco detenido, roto o parcial).
+    pub fn recuperar_cartera(cuenta: u64, ruta: std::path::PathBuf, reloj_ms: fn() -> u64) -> Self {
+        Self::recuperar_con_unidad(
+            cuenta,
+            ruta,
+            reloj_ms,
+            Arc::new(AlmacenCartera),
+            risk_engine::drawdown::UnidadPico::CarteraV5,
+        )
+    }
+
+    /// recuperar con el almacen dado (pruebas de disco detenido, roto o parcial).
     pub fn recuperar_con_almacen(
         cuenta: u64,
         ruta: std::path::PathBuf,
         reloj_ms: fn() -> u64,
         almacen: Arc<dyn AlmacenDiario>,
     ) -> Self {
+        Self::recuperar_con_unidad(
+            cuenta,
+            ruta,
+            reloj_ms,
+            almacen,
+            risk_engine::drawdown::UnidadPico::UsdtV4J,
+        )
+    }
+
+    fn recuperar_con_unidad(
+        cuenta: u64,
+        ruta: std::path::PathBuf,
+        reloj_ms: fn() -> u64,
+        almacen: Arc<dyn AlmacenDiario>,
+        unidad: risk_engine::drawdown::UnidadPico,
+    ) -> Self {
         use risk_engine::perdida_diaria as pd;
         let ahora = reloj_ms();
         let dia = pd::dia_utc(ahora);
-        let mut guarda = pd::GuardaDiaria::recuperar(cuenta, &ruta, ahora);
+        let mut guarda = pd::GuardaDiaria::recuperar_con_unidad(cuenta, &ruta, ahora, unidad);
         let tmp = ruta.with_extension("tmp");
         let cierre = ruta.with_extension("cierre");
         let registro = ruta.with_extension("generacion");
         // CORR-B1: un renombrado fallido deja el estado nuevo en el temporal. Si es de hoy, de esta
         // cuenta y trae el latch, manda (el latch nunca se pierde por un renombrado).
-        if let Ok(Some(t)) = pd::cargar_estado(&tmp, cuenta, dia) {
+        if let Ok(Some(t)) = pd::cargar_estado_con_unidad(&tmp, cuenta, dia, unidad) {
             if t.bloqueado && !guarda.estado.as_ref().is_some_and(|e| e.bloqueado) {
                 guarda.estado = Some(t);
             }
@@ -691,7 +775,7 @@ impl GuardaDiariaHost {
                 let sin_temporal = matches!(almacen.existe(&tmp), Ok(false));
                 let limpio = sin_temporal
                     && confirmada.as_deref().is_some_and(|gen| {
-                        matches!(almacen.leer(&cierre), Ok(Some(b)) if recibo_valido(&b, e, gen))
+                        matches!(almacen.leer(&cierre), Ok(Some(b)) if recibo_valido(&b, e, gen, unidad))
                     });
                 if !limpio {
                     reinicio_sin_acreditar = Some(dia);
@@ -717,6 +801,7 @@ impl GuardaDiariaHost {
         let version = u64::from(guarda.estado.is_some());
         Self {
             guarda: Mutex::new(guarda),
+            unidad,
             ruta,
             cuenta,
             reloj_ms,
@@ -815,6 +900,7 @@ impl GuardaDiariaHost {
                         equity,
                         pico,
                         global_max_drawdown,
+                        fuente,
                     }) => {
                         // CORR-B4: una observacion de la cola ya tenia admision: se aplica aunque
                         // la admision se haya cerrado despues (drenaje).
@@ -823,6 +909,7 @@ impl GuardaDiariaHost {
                             equity,
                             pico,
                             global_max_drawdown,
+                            fuente,
                         );
                         // CORR-B2b: aplicada (y su escritura intentada): deja de estar pendiente.
                         guarda.pendientes.fetch_sub(1, Ordering::SeqCst);
@@ -859,7 +946,13 @@ impl GuardaDiariaHost {
             adm.rechazar();
             return false;
         }
-        let entregada = self.entregar_observacion(ahora_ms, equity, pico, global_max_drawdown);
+        let entregada = self.entregar_observacion(
+            ahora_ms,
+            equity,
+            pico,
+            global_max_drawdown,
+            FuenteEquityDiaria::Completa,
+        );
         adm.completar();
         entregada
     }
@@ -871,6 +964,7 @@ impl GuardaDiariaHost {
         equity: f64,
         pico: f64,
         global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
     ) -> bool {
         match self.persistidor.get() {
             Some(tx) => {
@@ -881,6 +975,7 @@ impl GuardaDiariaHost {
                         equity,
                         pico,
                         global_max_drawdown,
+                        fuente,
                     })
                     .is_ok();
                 if !entregada {
@@ -1077,7 +1172,7 @@ impl GuardaDiariaHost {
             self.almacen
                 .publicar(
                     &self.ruta.with_extension("cierre"),
-                    recibo_de_cierre(&e, &self.generacion, version).as_bytes(),
+                    recibo_de_cierre(&e, &self.generacion, version, self.unidad).as_bytes(),
                 )
                 .map_err(|e| format!("cierre diario no escrito ({e}); sin cierre limpio"))?;
         }
@@ -1132,7 +1227,13 @@ impl GuardaDiariaHost {
                 )),
             );
         }
-        let r = self.observar_aplicando(ahora, equity, pico, global_max_drawdown);
+        let r = self.observar_aplicando(
+            ahora,
+            equity,
+            pico,
+            global_max_drawdown,
+            FuenteEquityDiaria::Completa,
+        );
         adm.completar();
         r
     }
@@ -1144,14 +1245,21 @@ impl GuardaDiariaHost {
         equity: f64,
         pico: f64,
         global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
     ) -> (risk_engine::perdida_diaria::Transicion, Result<(), String>) {
-        let t = self.cambiar(|g| g.observar(ahora, equity, pico, global_max_drawdown));
+        let t = self
+            .cambiar(|g| g.observar_con_fuente(ahora, equity, pico, global_max_drawdown, fuente));
         let persistido = self.persistir_pendiente();
         (t, persistido)
     }
 
     /// `observar` y la linea de telemetria si el estado cambio (una por cambio, no por ciclo).
-    pub fn observar_con_aviso(&self, equity: f64, pico: f64, global_max_drawdown: f64) -> Option<String> {
+    pub fn observar_con_aviso(
+        &self,
+        equity: f64,
+        pico: f64,
+        global_max_drawdown: f64,
+    ) -> Option<String> {
         let adm = self.admitir();
         let ahora = (self.reloj_ms)();
         if !adm.abierta {
@@ -1160,7 +1268,13 @@ impl GuardaDiariaHost {
                 "{CAUSA_ADMISION_CERRADA}: observacion con el cierre diario en curso"
             ));
         }
-        let l = self.observar_aplicando_con_aviso(ahora, equity, pico, global_max_drawdown);
+        let l = self.observar_aplicando_con_aviso(
+            ahora,
+            equity,
+            pico,
+            global_max_drawdown,
+            FuenteEquityDiaria::Completa,
+        );
         adm.completar();
         l
     }
@@ -1171,9 +1285,11 @@ impl GuardaDiariaHost {
         equity: f64,
         pico: f64,
         global_max_drawdown: f64,
+        fuente: FuenteEquityDiaria,
     ) -> Option<String> {
         use risk_engine::perdida_diaria::Transicion;
-        let (t, persistido) = self.observar_aplicando(ahora, equity, pico, global_max_drawdown);
+        let (t, persistido) =
+            self.observar_aplicando(ahora, equity, pico, global_max_drawdown, fuente);
         let linea = match &t {
             Transicion::DiaAbierto(p) => Some(format!(
                 "DIA_ABIERTO q_D={:.6} h={:.6} f_sizing={:.6} d_duro={:.6} d_unidad={:.10} d_restante={:.10} d_D={:.10} B_D={:.8} USDT",
@@ -1226,6 +1342,25 @@ impl GuardaDiariaHost {
         r
     }
 
+    pub fn registrar_flujo_cartera(
+        &self,
+        tiempo_ms: u64,
+        flujo: risk_engine::drawdown::FlujoExterno<'_>,
+        fx: &risk_engine::drawdown::FxPorActivo,
+    ) -> Result<(), String> {
+        let adm = self.admitir();
+        if !adm.abierta {
+            adm.rechazar();
+            return Err(format!(
+                "{CAUSA_ADMISION_CERRADA}: flujo {} con el cierre diario en curso",
+                flujo.id
+            ));
+        }
+        let r = self.persistir_cambio_flujo(|g| g.registrar_flujo_con_fx(tiempo_ms, flujo, fx));
+        adm.completar();
+        r
+    }
+
     fn registrar_flujo_admitido(
         &self,
         tiempo_ms: u64,
@@ -1233,7 +1368,16 @@ impl GuardaDiariaHost {
         activo: &str,
         importe: f64,
     ) -> Result<(), String> {
-        let r = self.cambiar(|g| g.registrar_flujo(tiempo_ms, id, activo, importe));
+        self.persistir_cambio_flujo(|g| g.registrar_flujo(tiempo_ms, id, activo, importe))
+    }
+
+    fn persistir_cambio_flujo(
+        &self,
+        cambiar: impl FnOnce(
+            &mut risk_engine::perdida_diaria::GuardaDiaria,
+        ) -> Result<(), risk_engine::perdida_diaria::CausaNd>,
+    ) -> Result<(), String> {
+        let r = self.cambiar(cambiar);
         // CORR-B2: con persistidor, el lazo del income (que tambien evalua el FEE-BREAKER) no
         // espera al disco: avisa y sigue; las aperturas quedan retenidas hasta acreditar.
         if !self.acreditado() && self.avisar_cambio() {
@@ -1252,6 +1396,14 @@ impl GuardaDiariaHost {
     /// CORR-B4: con cupo de admision, desde antes de leer la fase hasta terminar `cambiar`. Con la
     /// admision cerrada la apertura se veta sin cambiar el estado y el rechazo se cuenta.
     pub fn permite_apertura(&self, arena: &GlobalArena) -> Result<(), String> {
+        self.permite_apertura_con_equity(arena, None)
+    }
+
+    fn permite_apertura_con_equity(
+        &self,
+        arena: &GlobalArena,
+        equity_actual: Option<f64>,
+    ) -> Result<(), String> {
         let adm = self.admitir();
         let ahora = (self.reloj_ms)();
         if !adm.abierta {
@@ -1275,7 +1427,8 @@ impl GuardaDiariaHost {
         // CORR-B2b: la cola se lee ANTES de decidir. Si estaba vacia, toda observacion entregada
         // antes ya esta aplicada en el estado que se evalua; si no, la apertura se retiene.
         let pendientes = self.observaciones_pendientes();
-        let equity = arena.capital_exchange.load(Ordering::Acquire);
+        let equity =
+            equity_actual.unwrap_or_else(|| arena.capital_exchange.load(Ordering::Acquire));
         // CORR-B1: sin E/S aqui (corre bajo el candado de la sesion OMS). Un latch puesto aqui sube
         // la version: queda en memoria (veta ya) y lo escribe el siguiente reintento.
         let decision = self.cambiar(|g| g.permite_apertura(ahora, equity));
@@ -1556,6 +1709,7 @@ impl OmsSession {
             refresh_serial: tokio::sync::Mutex::new(()),
             al_cierre_externo: std::sync::OnceLock::new(),
             guarda_diaria: std::sync::OnceLock::new(),
+            freno_cartera: std::sync::OnceLock::new(),
             ultimo_resumen: Mutex::new(None),
         }
     }
@@ -1610,12 +1764,37 @@ impl OmsSession {
         self.guarda_diaria.set(guarda).is_ok()
     }
 
+    pub fn vincular_freno_cartera(&self, freno: Arc<cartera::FrenoCartera>) -> bool {
+        self.freno_cartera.set(freno).is_ok()
+    }
+
+    fn equity_cartera_entrada(&self, arena: &GlobalArena) -> Result<Option<f64>, String> {
+        self.freno_cartera
+            .get()
+            .map(|f| f.equity_para_entrada(arena))
+            .transpose()
+            .map_err(|motivo| format!("OMS_ENTRY_WITHHELD: {motivo}"))
+    }
+
     /// DEMO-B: el veto de la guarda diaria para una apertura (sin guarda: no veta).
     fn veto_diario(&self, arena: &GlobalArena) -> Result<(), String> {
         match self.guarda_diaria.get() {
             Some(g) => g.permite_apertura(arena),
             None => Ok(()),
         }
+    }
+
+    fn veto_diario_cartera(&self, arena: &GlobalArena, equity: f64) -> Result<(), String> {
+        let guarda = self
+            .guarda_diaria
+            .get()
+            .filter(|g| g.unidad == risk_engine::drawdown::UnidadPico::CarteraV5)
+            .ok_or("CARTERA_GUARDA_NO_VINCULADA")?;
+        guarda.permite_apertura_con_equity(arena, Some(equity))
+    }
+
+    pub fn intentar_generacion(&self) -> Option<u64> {
+        self.state.try_lock().ok().map(|estado| estado.generation)
     }
 
     pub fn snapshot_token(&self) -> SessionToken {
@@ -1773,8 +1952,9 @@ impl OmsSession {
     }
 
     pub fn check_entry(&self, token: &SessionToken, arena: &GlobalArena) -> Result<(), String> {
+        let equity_f2 = self.equity_cartera_entrada(arena)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.check_entry_locked(&mut state, token, arena)
+        self.check_entry_locked(&mut state, token, arena, equity_f2)
     }
 
     fn check_entry_locked(
@@ -1782,14 +1962,18 @@ impl OmsSession {
         state: &mut SessionState,
         token: &SessionToken,
         arena: &GlobalArena,
+        equity_f2: Option<f64>,
     ) -> Result<(), String> {
         if !self.token_is_current(state.generation, token) {
             return Err("OMS_ENTRY_WITHHELD: stale executor session".into());
         }
         // DEMO-B: perdida diaria (DAY_LOSS_LOCKED / DAY_EQUITY_ND), antes de cualquier etapa de
         // la apertura. Los cierres no pasan por aqui.
-        self.veto_diario(arena)
-            .map_err(|motivo| format!("OMS_ENTRY_WITHHELD: {motivo}"))?;
+        let diario = match equity_f2 {
+            Some(equity) => self.veto_diario_cartera(arena, equity),
+            None => self.veto_diario(arena),
+        };
+        diario.map_err(|motivo| format!("OMS_ENTRY_WITHHELD: {motivo}"))?;
         // CAPITAL-UNICO V3 (P1.2): ninguna entrada hasta tener saldo vigente de
         // la era del puente de la cuenta (y equity completa). Sólo entradas:
         // los cierres no pasan por aquí.
@@ -1904,6 +2088,21 @@ impl OmsSession {
         arena: &GlobalArena,
         reserva: Option<quantum_arena::dimensionable::ClaveReserva>,
     ) -> Result<(), String> {
+        if let Some(freno) = self.freno_cartera.get() {
+            return freno.con_equity_para_entrada(arena, |equity| {
+                self.entrega_vigente_con_equity(token, arena, reserva, Some(equity))
+            });
+        }
+        self.entrega_vigente_con_equity(token, arena, reserva, None)
+    }
+
+    fn entrega_vigente_con_equity(
+        &self,
+        token: &SessionToken,
+        arena: &GlobalArena,
+        reserva: Option<quantum_arena::dimensionable::ClaveReserva>,
+        equity_f2: Option<f64>,
+    ) -> Result<(), String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !self.token_is_current(state.generation, token) {
             return Err("stale executor session".into());
@@ -1918,7 +2117,10 @@ impl OmsSession {
         }
         // DEMO-B: la perdida diaria se revalida en cada cruce de la frontera del transporte, con
         // la equity de ese instante (un cruce del suelo en el mismo poll retiene el POST).
-        self.veto_diario(arena)?;
+        match equity_f2 {
+            Some(equity) => self.veto_diario_cartera(arena, equity),
+            None => self.veto_diario(arena),
+        }?;
         let mut libro = arena
             .config
             .entry_publication_gate
@@ -1949,8 +2151,9 @@ impl OmsSession {
         token: &SessionToken,
         arena: &GlobalArena,
     ) -> Result<TransportPermit<'a>, String> {
+        let equity_f2 = self.equity_cartera_entrada(arena)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.check_entry_locked(&mut state, token, arena)?;
+        self.check_entry_locked(&mut state, token, arena, equity_f2)?;
         state.in_flight = state
             .in_flight
             .checked_add(1)
@@ -1965,8 +2168,9 @@ impl OmsSession {
         token: &SessionToken,
         arena: &GlobalArena,
     ) -> Result<OwnedEntryPermit, String> {
+        let equity_f2 = self.equity_cartera_entrada(arena)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.check_entry_locked(&mut state, token, arena)?;
+        self.check_entry_locked(&mut state, token, arena, equity_f2)?;
         state.in_flight = state
             .in_flight
             .checked_add(1)
@@ -2934,7 +3138,19 @@ pub fn registrar_flujos_externos_de_era(
     flujos: &std::sync::Mutex<risk_engine::drawdown::FlujosExternos>,
     entries: &[execution_engine::order_types::IncomeEntry],
 ) -> Option<Vec<(u64, risk_engine::drawdown::RegistroDeFlujo)>> {
-    puente.con_era_vigente(era, |_| {
+    registrar_flujos_externos_con_fx_de_era(puente, era, arena, flujos, entries, None, None)
+}
+
+pub fn registrar_flujos_externos_con_fx_de_era(
+    puente: &execution_engine::puente_cuenta::PuenteCuenta,
+    era: u64,
+    arena: &GlobalArena,
+    flujos: &Mutex<risk_engine::drawdown::FlujosExternos>,
+    entries: &[execution_engine::order_types::IncomeEntry],
+    tasas: Option<&std::collections::HashMap<u64, risk_engine::drawdown::FxPorActivo>>,
+    cobertura: Option<(u64, u64)>,
+) -> Option<Vec<(u64, risk_engine::drawdown::RegistroDeFlujo)>> {
+    let registrar = || {
         let cuenta = arena
             .config
             .entry_publication_gate
@@ -2953,11 +3169,44 @@ pub fn registrar_flujos_externos_de_era(
                     continue;
                 }
                 let id = e.tran_id;
-                registros.push((id, flujos.registrar(cuenta, id, &e.asset, e.income, era)));
+                let registro = if let Some(tasas) = tasas {
+                    let vacia = risk_engine::drawdown::FxPorActivo::new();
+                    flujos.registrar_con_fx(
+                        cuenta,
+                        risk_engine::drawdown::FlujoExterno {
+                            id,
+                            activo: &e.asset,
+                            importe: e.income,
+                        },
+                        era,
+                        tasas.get(&id).unwrap_or(&vacia),
+                    )
+                } else {
+                    flujos.registrar(cuenta, id, &e.asset, e.income, era)
+                };
+                registros.push((id, registro));
             }
         }
         registros
-    })
+    };
+    if tasas.is_some() {
+        let externos = entries
+            .iter()
+            .filter(|e| risk_engine::drawdown::es_flujo_externo(&e.income_type));
+        let cobertura = cobertura.filter(|_| {
+            !externos
+                .clone()
+                .any(|e| e.tran_id == 0 || e.asset.is_empty() || !e.income.is_finite())
+        });
+        puente.con_flujos_cartera_v5_de_era(
+            era,
+            externos.map(|e| (e.asset.as_str(), e.income, e.time, e.tran_id)),
+            cobertura,
+            registrar,
+        )
+    } else {
+        puente.con_era_vigente(era, |_| registrar())
+    }
 }
 
 /// CAPITAL-UNICO V4N (F2/F5): el estado del pico que el lazo del inmune lleva de un ciclo al
@@ -3051,6 +3300,14 @@ impl PicoDelInmune {
     /// Mantiene el pico anterior cuando falla la escritura y vuelve a intentar la marca
     /// aunque el valor del pico no cambie en el proximo ciclo.
     fn persistir_pico(&mut self, pico: f64) -> Result<(), String> {
+        self.persistir_pico_con_unidad(pico, risk_engine::drawdown::UnidadPico::UsdtV4J)
+    }
+
+    fn persistir_pico_con_unidad(
+        &mut self,
+        pico: f64,
+        unidad: risk_engine::drawdown::UnidadPico,
+    ) -> Result<(), String> {
         if self.pico_ilegible {
             return Err(format!("PICO_ILEGIBLE: {}", self.ruta_pico.display()));
         }
@@ -3063,8 +3320,18 @@ impl PicoDelInmune {
             self.pico_guardado = pico;
         }
         if self.marca_pendiente {
-            risk_engine::drawdown::guardar_marca_definicion(&self.ruta_marca)
-                .map_err(|e| format!("{}: {e}", self.ruta_marca.display()))?;
+            match unidad {
+                risk_engine::drawdown::UnidadPico::UsdtV4J => {
+                    risk_engine::drawdown::guardar_marca_definicion(&self.ruta_marca)
+                }
+                risk_engine::drawdown::UnidadPico::CarteraV5 => {
+                    risk_engine::drawdown::guardar_marca_definicion_con_unidad(
+                        &self.ruta_marca,
+                        unidad,
+                    )
+                }
+            }
+            .map_err(|e| format!("{}: {e}", self.ruta_marca.display()))?;
             self.marca_pendiente = false;
         }
         Ok(())

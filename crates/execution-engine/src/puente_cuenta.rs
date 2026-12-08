@@ -73,7 +73,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// (símbolo, `positionSide`).
 pub type ClavePosicion = (String, String);
@@ -364,6 +364,7 @@ pub struct Ticket {
     sesion: u64,
     socket: u64,
     generacion: u64,
+    revision_cartera: u64,
 }
 
 impl Ticket {
@@ -586,10 +587,7 @@ struct FlujoExternoCartera {
     activo: String,
     /// Importe en unidades NATIVAS del activo (signo: + entra, - sale).
     importe: f64,
-    /// Marca del exchange del flujo: F1 la guarda y no la lee (ordenar los
-    /// flujos dentro del paso es de F2); sin esto el aviso dead_code rompe
-    /// la puerta de los trenes.
-    #[allow(dead_code)]
+    /// Marca del exchange que ubica el flujo en su intervalo V5.
     marca_ms: Option<u64>,
 }
 
@@ -599,6 +597,7 @@ struct FlujoExternoCartera {
 struct AtribucionCartera {
     /// Última completa: activo → (walletBalance, upnl, FX_i(t)).
     prev: HashMap<String, (f64, f64, f64)>,
+    marca_prev: Option<u64>,
     /// Marca de la primera completa (t0).
     t0_ms: Option<u64>,
     /// E USDT-eq de la primera completa (`suma equity_nativa * FX_i`).
@@ -608,6 +607,30 @@ struct AtribucionCartera {
     pnl_trading_acum: f64,
     reval_colateral_acum: f64,
     flujo_externo_acum: f64,
+}
+
+#[derive(Debug)]
+struct IntervaloCartera {
+    activo: String,
+    desde_ms: u64,
+    hasta_ms: u64,
+    fx_anterior: f64,
+    pendiente: bool,
+}
+
+#[derive(Debug, Default)]
+struct ConciliacionCartera {
+    inicio_por_activo: HashMap<String, u64>,
+    marcas: HashMap<String, u64>,
+    intervalos: Vec<IntervaloCartera>,
+    cobertura: Option<(u64, u64)>,
+    incierta: bool,
+}
+
+impl ConciliacionCartera {
+    fn tiene_pendientes(&self) -> bool {
+        self.incierta || self.intervalos.iter().any(|i| i.pendiente)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -688,12 +711,31 @@ struct Estado {
     /// El socket privado se cortó o reconectó: la cartera queda INCOMPLETA
     /// (con su techo) hasta la lectura acoplada account + assetIndex.
     cartera_corte: bool,
+    cartera_v5: bool,
+    cartera_relevo: bool,
+    pico_completo_v5: Option<f64>,
+    revision_cartera: u64,
+    orden_solicitud_rest_v5: u64,
+    orden_respuesta_rest_v5: u64,
+    margen_rest_v5: Option<MargenRestV5>,
     /// Acumuladores y última completa de la atribución sombra.
     cartera_atrib: Option<AtribucionCartera>,
+    cartera_conciliacion: ConciliacionCartera,
     /// Flujos externos registrados pendientes del siguiente paso completo.
     cartera_flujos: Vec<FlujoExternoCartera>,
     /// `tranId` ya contados (un repetido no cuenta dos veces).
     cartera_tranids: HashSet<String>,
+}
+
+/// Muestra agregada en USD del modo multiactivo y ticket de la peticion.
+#[derive(Debug)]
+pub(crate) struct MargenRestV5 {
+    pub(crate) ticket: Ticket,
+    pub(crate) sesion: u64,
+    /// None indica una respuesta de cuenta mas nueva sin unidad acreditada.
+    pub(crate) total_usd: Option<f64>,
+    pub(crate) marca_ms: u64,
+    pub(crate) recibido: std::time::Instant,
 }
 
 impl Estado {
@@ -975,6 +1017,7 @@ type Observador = Box<dyn Fn(bool) + Send + Sync>;
 type Publicador = Box<dyn Fn(&Publicacion) -> bool + Send + Sync>;
 /// V4F (P1-c): la generación vigente del `SessionToken` del OMS.
 type Testigo = Box<dyn Fn() -> u64 + Send + Sync>;
+type TestigoCierreV5 = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// V4E (P1-b, INV-5): lo que el puente entrega a su publicador tras cada
 /// cambio, bajo su mutex.
@@ -1016,6 +1059,9 @@ pub struct PuenteCuenta {
     /// V4F (P1-c): testigo de la sesión OMS vigente. Se consulta bajo el mutex
     /// del puente, en el mismo paso que cada escritura ([`Self::vigente`]).
     testigo: OnceLock<Testigo>,
+    testigo_cierre_v5: OnceLock<TestigoCierreV5>,
+    catalogo_cartera_v5:
+        OnceLock<Weak<Mutex<::execution_engine::colateral_index::CatalogoColateral>>>,
     /// V4E: el publicador soltó el veto en su última llamada (sólo se escribe
     /// bajo el mutex de `estado`).
     admitido: AtomicBool,
@@ -1023,6 +1069,7 @@ pub struct PuenteCuenta {
     /// para la era siguiente). Una era de OTRA cuenta no hereda la equity
     /// anterior para el freno. Candado propio (se toma después de `estado`).
     cuentas: Mutex<(Option<u64>, Option<u64>)>,
+    observadores_cartera_retirados: AtomicBool,
     /// V4J (punto 5): observador de la equity del freno (la de esta era o la conservada de la
     /// anterior de la MISMA cuenta), llamado bajo el mutex en cada cambio: el host publica la
     /// magnitud del freno y su pico en el mismo paso que el puente la acepta.
@@ -1061,8 +1108,11 @@ impl PuenteCuenta {
             veto: OnceLock::new(),
             publicador: OnceLock::new(),
             testigo: OnceLock::new(),
+            testigo_cierre_v5: OnceLock::new(),
+            catalogo_cartera_v5: OnceLock::new(),
             admitido: AtomicBool::new(false),
             cuentas: Mutex::new((None, None)),
+            observadores_cartera_retirados: AtomicBool::new(false),
             freno: OnceLock::new(),
         }
     }
@@ -1265,18 +1315,28 @@ impl PuenteCuenta {
         let era = e.era + 1;
         // V4J (punto 5): la equity de la era anterior solo vale como evidencia
         // conservada para el freno de la MISMA cuenta.
-        let misma_cuenta = {
+        let (misma_cuenta, misma_cuenta_acreditada) = {
             let mut c = self.cuentas.lock().unwrap_or_else(|p| p.into_inner());
             let misma = c.0.is_none() || c.1.is_none() || c.0 == c.1;
+            let acreditada = c.0.is_some() && c.0 == c.1;
             if c.1.is_some() {
                 c.0 = c.1;
             }
-            misma
+            (misma, acreditada)
         };
         let anterior = if misma_cuenta {
             e.observacion().map(|o| o.equity).or(e.anterior)
         } else {
             None
+        };
+        let cartera_v5 = e.cartera_v5;
+        let conservar_cartera = cartera_v5 && misma_cuenta_acreditada;
+        let techo_cartera = e.techo_cartera.filter(|_| conservar_cartera);
+        let pico_completo_v5 = e.pico_completo_v5.filter(|_| conservar_cartera);
+        let valores_ultima_completa = if conservar_cartera {
+            std::mem::take(&mut e.valores_ultima_completa)
+        } else {
+            HashMap::new()
         };
         // El número de socket sigue subiendo: nada de la era anterior coincide.
         let socket = e.socket + 1;
@@ -1286,6 +1346,12 @@ impl PuenteCuenta {
             socket,
             completa: false,
             anterior,
+            cartera_v5,
+            cartera_relevo: conservar_cartera,
+            cartera_corte: cartera_v5,
+            techo_cartera,
+            valores_ultima_completa,
+            pico_completo_v5,
             ..Estado::default()
         };
         self.notificar(e);
@@ -1294,13 +1360,23 @@ impl PuenteCuenta {
 
     /// Ticket de la era vigente: tomarlo ANTES de pedir la lectura.
     pub fn ticket(&self) -> Ticket {
-        let e = self.estado();
+        Self::ticket_bajo(&self.estado())
+    }
+
+    fn ticket_bajo(e: &Estado) -> Ticket {
         Ticket {
             era: e.era,
             sesion: e.sesion,
             socket: e.socket,
             generacion: e.generacion,
+            revision_cartera: e.revision_cartera,
         }
+    }
+
+    pub(crate) fn iniciar_rest_cartera_v5(&self) -> (Ticket, u64) {
+        let mut e = self.estado();
+        e.orden_solicitud_rest_v5 = e.orden_solicitud_rest_v5.saturating_add(1);
+        (Self::ticket_bajo(&e), e.orden_solicitud_rest_v5)
     }
 
     /// Ticket de `era`, si sigue vigente.
@@ -1311,6 +1387,7 @@ impl PuenteCuenta {
             sesion: e.sesion,
             socket: e.socket,
             generacion: e.generacion,
+            revision_cartera: e.revision_cartera,
         })
     }
 
@@ -1915,6 +1992,10 @@ impl PuenteCuenta {
     pub fn observar_cartera_rest(&self, lectura: &LecturaCartera) {
         let mut e = self.estado();
         Self::cartera_aplicar_rest(&mut e, lectura);
+        if e.cartera_v5 {
+            e.revision_cartera = e.revision_cartera.wrapping_add(1);
+            e.margen_rest_v5 = None;
+        }
     }
 
     /// CARTERA-2b: lectura REST ACOPLADA de la cartera (account + assetIndex
@@ -1929,6 +2010,16 @@ impl PuenteCuenta {
         ticket: Ticket,
         sesion: u64,
         lectura: &LecturaCartera,
+    ) -> Result<(), Rechazo> {
+        self.aceptar_cartera_rest_con_orden(ticket, sesion, lectura, None)
+    }
+
+    pub(crate) fn aceptar_cartera_rest_con_orden(
+        &self,
+        ticket: Ticket,
+        sesion: u64,
+        lectura: &LecturaCartera,
+        orden: Option<u64>,
     ) -> Result<(), Rechazo> {
         let mut e = self.estado();
         if ticket.era != e.era {
@@ -1947,9 +2038,84 @@ impl PuenteCuenta {
                 vigente: e.socket,
             });
         }
+        if e.cartera_v5
+            && (ticket.revision_cartera != e.revision_cartera
+                || orden.is_some_and(|orden| orden != e.orden_respuesta_rest_v5)
+                || self.observadores_cartera_retirados.load(Ordering::Acquire))
+        {
+            return Err(Rechazo::SinOrden {
+                componente: "cartera REST".into(),
+            });
+        }
         Self::cartera_aplicar_rest(&mut e, lectura);
+        if e.cartera_v5 {
+            e.revision_cartera = e.revision_cartera.wrapping_add(1);
+            e.margen_rest_v5 = None;
+            if !e.cartera_evidencia_incompleta {
+                e.cartera_relevo = false;
+            }
+        }
         e.cartera_corte = false;
         Ok(())
+    }
+
+    pub fn activar_cartera_v5(&self) {
+        self.estado().cartera_v5 = true;
+    }
+
+    pub fn vincular_catalogo_cartera_v5(
+        &self,
+        catalogo: &Arc<Mutex<::execution_engine::colateral_index::CatalogoColateral>>,
+    ) {
+        let _ = self.catalogo_cartera_v5.set(Arc::downgrade(catalogo));
+    }
+
+    pub(crate) fn guardar_margen_rest_v5(&self, orden: u64, mut muestra: MargenRestV5) -> bool {
+        let mut e = self.estado();
+        let ticket = muestra.ticket;
+        if !e.cartera_v5
+            || self.observadores_cartera_retirados.load(Ordering::Acquire)
+            || self.vigente(&e, ticket.era).is_err()
+            || e.sesion != ticket.sesion
+            || e.sesion != muestra.sesion
+            || e.socket != ticket.socket
+            || e.socket_cerrado
+            || e.revision_cartera != ticket.revision_cartera
+            || orden <= e.orden_respuesta_rest_v5
+        {
+            return false;
+        }
+        // Incluso un duplicado avanza el orden de respuesta, pero no su frescura.
+        e.orden_respuesta_rest_v5 = orden;
+        let previa = e.margen_rest_v5.as_ref().filter(|previa| {
+            previa.ticket.socket == ticket.socket
+                && previa.ticket.revision_cartera == ticket.revision_cartera
+        });
+        if muestra.total_usd.is_some()
+            && (previa.is_some_and(|previa| previa.marca_ms > muestra.marca_ms)
+                || e.saldos_activo
+                    .values()
+                    .filter_map(|fila| fila.marca_ms)
+                    .chain(
+                        e.posiciones_cartera
+                            .values()
+                            .filter_map(|fila| fila.marca_ms),
+                    )
+                    .any(|marca| marca > muestra.marca_ms))
+        {
+            return false;
+        }
+        if let Some(previa) = previa {
+            if previa.marca_ms == muestra.marca_ms
+                && previa.total_usd.map(f64::to_bits) == muestra.total_usd.map(f64::to_bits)
+            {
+                return true;
+            }
+            // Conserva la marca acreditada si la invalidacion no trae updateTime.
+            muestra.marca_ms = muestra.marca_ms.max(previa.marca_ms);
+        }
+        e.margen_rest_v5 = Some(muestra);
+        true
     }
 
     /// CARTERA-2b: `true` mientras la cartera deba resincronizarse de forma
@@ -1988,6 +2154,45 @@ impl PuenteCuenta {
         true
     }
 
+    /// Registra el lote nativo y sus efectos bajo el mismo testigo de era.
+    pub fn con_flujos_cartera_v5_de_era<'a, R>(
+        &self,
+        era: u64,
+        flujos: impl IntoIterator<Item = (&'a str, f64, u64, u64)>,
+        cobertura: Option<(u64, u64)>,
+        publicar: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut e = self.estado();
+        self.vigente(&e, era).ok()?;
+        if !e.cartera_v5 {
+            return None;
+        }
+        for (activo, importe, marca_ms, id) in flujos {
+            if id != 0
+                && !activo.is_empty()
+                && importe.is_finite()
+                && e.cartera_tranids.insert(id.to_string())
+            {
+                e.cartera_flujos.push(FlujoExternoCartera {
+                    activo: activo.to_ascii_uppercase(),
+                    importe,
+                    marca_ms: Some(marca_ms),
+                });
+            }
+        }
+        if let Some((desde, hasta)) = cobertura.filter(|(desde, hasta)| desde <= hasta) {
+            let actual = &mut e.cartera_conciliacion.cobertura;
+            if actual.is_none_or(|(_, anterior)| hasta >= anterior) {
+                *actual = Some((desde, hasta));
+            }
+        }
+        if let Some(mut a) = e.cartera_atrib.take() {
+            Self::conciliar_cartera(&mut e, &mut a);
+            e.cartera_atrib = Some(a);
+        }
+        Some(publicar())
+    }
+
     /// CARTERA-2a: `ACCOUNT_UPDATE` completo del stream (TODOS los `B[]` y
     /// `P[]`). Sólo actualiza lo que el evento trae: un activo ausente
     /// CONSERVA su cache. Valida era y socket como el evento operativo
@@ -1999,6 +2204,14 @@ impl PuenteCuenta {
         socket: u64,
         ev: &EventoCartera,
     ) -> Result<(), Rechazo> {
+        // El freno y el mercado toman los candados en este mismo orden.
+        // Esperar antes de aceptar el evento conserva la version que se valora.
+        let catalogo = self
+            .catalogo_cartera_v5
+            .get()
+            .filter(|_| !self.observadores_cartera_retirados.load(Ordering::Acquire))
+            .and_then(Weak::upgrade);
+        let catalogo = catalogo.as_ref().and_then(|c| c.lock().ok());
         let mut e = self.estado();
         self.vigente(&e, era)?;
         if socket != e.socket || e.socket_cerrado {
@@ -2032,7 +2245,45 @@ impl PuenteCuenta {
                 e.posiciones_cartera.insert(f.clave.clone(), f.clone());
             }
         }
+        if e.cartera_v5 {
+            e.revision_cartera = e.revision_cartera.wrapping_add(1);
+            e.margen_rest_v5 = None;
+            if let Some(catalogo) = catalogo.as_deref() {
+                if !self.observadores_cartera_retirados.load(Ordering::Acquire) {
+                    let _ = self.observacion_cartera_bajo(&mut e, catalogo);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Inserta y valora el frame antes de soltar el catalogo y el puente.
+    pub fn observar_indice_cartera_stream(
+        &self,
+        catalogo: &Mutex<::execution_engine::colateral_index::CatalogoColateral>,
+        bytes: &[u8],
+        recibido: std::time::Instant,
+    ) {
+        use ::execution_engine::colateral_index::CatalogoColateral;
+        CatalogoColateral::aplicar_frame_ws_y_observar(
+            catalogo,
+            bytes,
+            recibido,
+            || {
+                (!self.observadores_cartera_retirados.load(Ordering::Acquire))
+                    .then(|| self.estado())
+            },
+            |catalogo, estado| {
+                if let Some(mut e) = estado {
+                    if e.cartera_v5
+                        && !self.observadores_cartera_retirados.load(Ordering::Acquire)
+                        && self.sesion_v5_sin_espera(&e)
+                    {
+                        let _ = self.observacion_cartera_bajo(&mut e, catalogo);
+                    }
+                }
+            },
+        );
     }
 
     /// CARTERA-2a: activo de margen efectivo de una posición de la
@@ -2069,7 +2320,114 @@ impl PuenteCuenta {
         catalogo: &::execution_engine::colateral_index::CatalogoColateral,
     ) -> Option<ObservacionCartera> {
         let mut e = self.estado();
-        if e.saldos_activo.is_empty() {
+        self.observacion_cartera_bajo(&mut e, catalogo)
+    }
+
+    /// Vincula la lectura que permite al cierre comprobar la sesion sin bloquear.
+    pub fn vincular_testigo_cierre_v5(&self, f: impl Fn() -> Option<u64> + Send + Sync + 'static) {
+        let _ = self.testigo_cierre_v5.set(Box::new(f));
+    }
+
+    /// Inhibe las publicaciones de resinc y telemetria sin esperar a su E/S.
+    pub fn retirar_observadores_cartera_v5(&self) {
+        self.observadores_cartera_retirados
+            .store(true, Ordering::Release);
+    }
+
+    pub fn observacion_cartera_para_telemetria(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+    ) -> Option<(Option<ObservacionCartera>, Ticket)> {
+        let mut e = self.estado.try_lock().ok()?;
+        if self.observadores_cartera_retirados.load(Ordering::Acquire)
+            || !self.sesion_v5_sin_espera(&e)
+        {
+            return None;
+        }
+        let ticket = Ticket {
+            era: e.era,
+            sesion: e.sesion,
+            socket: e.socket,
+            generacion: e.generacion,
+            revision_cartera: e.revision_cartera,
+        };
+        Some((self.observacion_cartera_bajo(&mut e, catalogo), ticket))
+    }
+
+    /// Lee y publica la evidencia patrimonial bajo el mismo candado que el relevo.
+    /// El llamador toma primero el catalogo y la funcion no debe reentrar en el puente.
+    pub fn con_cartera_del_freno<R>(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        f: impl FnOnce(Option<ObservacionCartera>, Option<f64>, Option<f64>) -> R,
+    ) -> R {
+        let mut e = self.estado();
+        if self.vigente(&e, e.era).is_err() {
+            return f(None, None, None);
+        }
+        self.cartera_del_freno_bajo(&mut e, catalogo, f)
+    }
+
+    pub fn intentar_con_cartera_del_freno<R>(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        f: impl FnOnce(Option<ObservacionCartera>, Option<f64>, Option<f64>) -> R,
+    ) -> Option<R> {
+        let mut e = self.estado.try_lock().ok()?;
+        if !self.sesion_v5_sin_espera(&e) {
+            return None;
+        }
+        Some(self.cartera_del_freno_bajo(&mut e, catalogo, f))
+    }
+
+    fn sesion_v5_sin_espera(&self, e: &Estado) -> bool {
+        self.testigo.get().is_none()
+            || self.testigo_cierre_v5.get().and_then(|intentar| intentar()) == Some(e.sesion)
+    }
+
+    fn cartera_del_freno_bajo<R>(
+        &self,
+        e: &mut Estado,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        f: impl FnOnce(Option<ObservacionCartera>, Option<f64>, Option<f64>) -> R,
+    ) -> R {
+        let observacion = self.observacion_cartera_bajo(e, catalogo);
+        let respaldo = e.margen_rest_v5.as_ref().filter(|m| {
+            m.ticket.socket == e.socket && !e.socket_cerrado
+                && m.ticket.revision_cartera == e.revision_cartera
+                && m.recibido.elapsed()
+                    <= ::execution_engine::colateral_index::CatalogoColateral::ventana_frescura_rest()
+        }).and_then(|m| {
+            let usdt = catalogo.fila_activo("USDT")?;
+            if !catalogo.es_fresca(usdt, std::time::Instant::now()) {
+                return None;
+            }
+            let equity = m.total_usd? / usdt.index;
+            equity.is_finite().then_some(equity.max(0.0))
+        });
+        f(observacion, e.pico_completo_v5, respaldo)
+    }
+
+    /// Lado bid/ask de la ultima cartera completa al valorar un flujo posterior.
+    pub fn signo_para_flujo(&self, activo: &str, marca_flujo: u64) -> Option<f64> {
+        let estado = self.estado();
+        let atribucion = estado.cartera_atrib.as_ref()?;
+        if atribucion.marca_prev? > marca_flujo {
+            return None;
+        }
+        let (saldo, upnl, _) = atribucion.prev.get(activo)?;
+        let patrimonio = saldo + upnl;
+        patrimonio
+            .is_finite()
+            .then_some(if patrimonio < 0.0 { -1.0 } else { 1.0 })
+    }
+
+    fn observacion_cartera_bajo(
+        &self,
+        e: &mut Estado,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+    ) -> Option<ObservacionCartera> {
+        if e.saldos_activo.is_empty() && !e.cartera_relevo {
             return None;
         }
         // PnL no realizado por activo de margen.
@@ -2087,7 +2445,7 @@ impl PuenteCuenta {
                 continue;
             }
             let margen = self
-                .cartera_activo_de_margen(&e, &clave.0, p.margin_asset.as_deref())
+                .cartera_activo_de_margen(e, &clave.0, p.margin_asset.as_deref())
                 .filter(|a| e.saldos_activo.contains_key(a));
             if let Some(ref a) = margen {
                 con_posicion.insert(a.clone());
@@ -2113,7 +2471,7 @@ impl PuenteCuenta {
         nombres.sort();
         let mut activos_obs = Vec::with_capacity(nombres.len());
         let mut suma = 0.0;
-        let mut completo = !invalida && !e.cartera_corte;
+        let mut completo = !invalida && !e.cartera_corte && !e.cartera_relevo;
         // CARTERA-2c (subcaso 2c): activos en cero sin margen; valen 0.0
         // sin cotización y se omiten del snapshot de atribución (sus
         // términos son 0).
@@ -2208,6 +2566,9 @@ impl PuenteCuenta {
         let equity = if completo {
             let eq = suma.max(0.0);
             e.techo_cartera = Some(eq);
+            if e.cartera_v5 {
+                e.pico_completo_v5 = Some(e.pico_completo_v5.map_or(eq, |pico| pico.max(eq)));
+            }
             // CARTERA-2c: al cerrar cada observación COMPLETA se guarda el
             // mapa activo -> valor_usdt de los activos valorados (los
             // `cero_sin_cotizacion` no tuvieron cotización real).
@@ -2223,7 +2584,15 @@ impl PuenteCuenta {
             // tiene, con el de la última completa. Si algún activo sin
             // precio fresco tampoco tiene valor previo no hay estimación:
             // equity = techo (o None), nunca un 0 inventado.
-            let mut estimacion = Some(0.0);
+            let mut estimacion = Some(if e.cartera_relevo {
+                e.valores_ultima_completa
+                    .iter()
+                    .filter(|(nombre, _)| !e.saldos_activo.contains_key(*nombre))
+                    .map(|(_, valor)| *valor)
+                    .sum()
+            } else {
+                0.0
+            });
             for nombre in e.saldos_activo.keys() {
                 match valores_actuales
                     .get(nombre)
@@ -2255,12 +2624,24 @@ impl PuenteCuenta {
                         .map(|f| (a.activo.clone(), a.saldo, a.upnl, *f))
                 })
                 .collect();
-            Self::cartera_paso(&mut e, &snap, e_bruta, marca);
+            let marcas = if e.cartera_v5 {
+                activos_obs
+                    .iter()
+                    .filter_map(|a| a.marca_ms.map(|m| (a.activo.clone(), m)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            Self::cartera_paso(e, &snap, e_bruta, marca, marcas);
         }
         let (pnl_t, reval, flujo, t0) =
             e.cartera_atrib.as_ref().map_or((0.0, 0.0, 0.0, None), |a| {
                 (
-                    a.pnl_trading_acum,
+                    if e.cartera_v5 && e.cartera_conciliacion.tiene_pendientes() {
+                        f64::NAN
+                    } else {
+                        a.pnl_trading_acum
+                    },
                     a.reval_colateral_acum,
                     a.flujo_externo_acum,
                     a.t0_ms,
@@ -2327,13 +2708,19 @@ impl PuenteCuenta {
         snap: &[(String, f64, f64, f64)],
         e_actual: f64,
         marca: Option<u64>,
+        marcas: HashMap<String, u64>,
     ) {
         let Some(mut a) = e.cartera_atrib.take() else {
+            if e.cartera_v5 {
+                e.cartera_conciliacion.inicio_por_activo = marcas.clone();
+                e.cartera_conciliacion.marcas = marcas;
+            }
             e.cartera_atrib = Some(AtribucionCartera {
                 prev: snap
                     .iter()
                     .map(|(n, w, u, f)| (n.clone(), (*w, *u, *f)))
                     .collect(),
+                marca_prev: marca,
                 t0_ms: marca,
                 e0: e_actual,
                 e_actual,
@@ -2347,26 +2734,34 @@ impl PuenteCuenta {
             .iter()
             .map(|(n, w, u, f)| (n.clone(), (*w, *u, *f)))
             .collect();
-        // Misma lectura otra vez: no hay paso nuevo.
+        if e.cartera_v5 {
+            Self::registrar_intervalos_cartera(e, &a.prev, &cur, marcas);
+        }
+        // Misma lectura otra vez: no hay PnL ni reval nuevos.
         if a.prev.len() == cur.len()
             && cur
                 .iter()
                 .all(|(n, v)| a.prev.get(n).is_some_and(|p| *p == *v))
         {
             a.e_actual = e_actual;
+            if e.cartera_v5 {
+                Self::conciliar_cartera(e, &mut a);
+            }
             e.cartera_atrib = Some(a);
             return;
         }
-        // Flujos externos pendientes por activo (se consumen en ESTE paso).
         let mut flujos: HashMap<String, f64> = HashMap::new();
-        e.cartera_flujos.retain(|f| {
-            if a.prev.contains_key(&f.activo) || cur.contains_key(&f.activo) {
-                *flujos.entry(f.activo.clone()).or_insert(0.0) += f.importe;
-                false
-            } else {
-                true
-            }
-        });
+        if !e.cartera_v5 {
+            // La sombra F1 conserva su atribucion historica.
+            e.cartera_flujos.retain(|f| {
+                if a.prev.contains_key(&f.activo) || cur.contains_key(&f.activo) {
+                    *flujos.entry(f.activo.clone()).or_insert(0.0) += f.importe;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let mut nombres: Vec<&String> = a.prev.keys().chain(cur.keys()).collect();
         nombres.sort();
         nombres.dedup();
@@ -2392,7 +2787,92 @@ impl PuenteCuenta {
         a.flujo_externo_acum += flujo;
         a.e_actual = e_actual;
         a.prev = cur;
+        a.marca_prev = marca;
+        if e.cartera_v5 {
+            Self::conciliar_cartera(e, &mut a);
+        }
         e.cartera_atrib = Some(a);
+    }
+
+    fn registrar_intervalos_cartera(
+        e: &mut Estado,
+        anterior: &HashMap<String, (f64, f64, f64)>,
+        actual: &HashMap<String, (f64, f64, f64)>,
+        marcas: HashMap<String, u64>,
+    ) {
+        let c = &mut e.cartera_conciliacion;
+        for (activo, &(saldo, _, fx)) in anterior {
+            let actual = actual.get(activo);
+            let cambio = actual.map_or(0.0, |a| a.0) != saldo;
+            let intervalo = c.marcas.get(activo).zip(marcas.get(activo));
+            match intervalo {
+                Some((&desde_ms, &hasta_ms)) if desde_ms < hasta_ms => {
+                    c.intervalos.push(IntervaloCartera {
+                        activo: activo.clone(),
+                        desde_ms,
+                        hasta_ms,
+                        fx_anterior: fx,
+                        pendiente: cambio,
+                    });
+                }
+                _ if cambio => c.incierta = true,
+                _ => {}
+            }
+        }
+        if actual
+            .iter()
+            .any(|(activo, a)| !anterior.contains_key(activo) && a.0 != 0.0)
+        {
+            c.incierta = true;
+        }
+        c.marcas = marcas;
+    }
+
+    fn conciliar_cartera(e: &mut Estado, a: &mut AtribucionCartera) {
+        let c = &mut e.cartera_conciliacion;
+        e.cartera_flujos.retain(|f| {
+            let Some(marca) = f.marca_ms else {
+                c.incierta = true;
+                return false;
+            };
+            if c.inicio_por_activo
+                .get(&f.activo)
+                .is_some_and(|inicio| marca <= *inicio)
+            {
+                return false;
+            }
+            if let Some(i) = c
+                .intervalos
+                .iter()
+                .find(|i| i.activo == f.activo && i.desde_ms < marca && marca <= i.hasta_ms)
+            {
+                let valor = f.importe * i.fx_anterior;
+                if valor.is_finite() {
+                    a.pnl_trading_acum -= valor;
+                    a.flujo_externo_acum += valor;
+                } else {
+                    c.incierta = true;
+                }
+                return false;
+            }
+            if c.cobertura.is_some_and(|(desde, _)| marca < desde) {
+                c.incierta = true;
+                return false;
+            }
+            true
+        });
+        if let Some((desde, hasta)) = c.cobertura {
+            for i in &mut c.intervalos {
+                if desde <= i.desde_ms && i.hasta_ms <= hasta {
+                    i.pendiente = false;
+                }
+            }
+            c.incierta |= c
+                .intervalos
+                .iter()
+                .any(|i| i.hasta_ms < desde && i.pendiente);
+            c.intervalos.retain(|i| i.hasta_ms >= desde);
+        }
     }
 }
 
@@ -2813,6 +3293,70 @@ mod cartera2c_tests {
     use super::*;
     use ::execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cartera4b_r2_h5_respaldo_caducado_o_repetido_no_se_renueva() {
+        let p = PuenteCuenta::new();
+        p.activar_cartera_v5();
+        let marca_ms = 1;
+        let mut cat = catalogo_vacio();
+        assert!(cat.insertar(precio("USDTUSD", "USDT", 1.0)));
+        let anterior = Instant::now()
+            .checked_sub(CatalogoColateral::ventana_frescura_rest() + Duration::from_secs(1))
+            .expect("reloj monotono del fixture");
+        for recibido in [anterior, Instant::now()] {
+            let (ticket, orden) = p.iniciar_rest_cartera_v5();
+            assert!(p.guardar_margen_rest_v5(
+                orden,
+                MargenRestV5 {
+                    ticket,
+                    sesion: ticket.sesion(),
+                    total_usd: Some(100.0),
+                    marca_ms,
+                    recibido,
+                },
+            ));
+            assert_eq!(
+                p.con_cartera_del_freno(&cat, |_, _, respaldo| respaldo),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn cartera4b_r3_margen_no_retrocede_marca_ni_cruza_cuenta() {
+        let p = PuenteCuenta::new();
+        p.activar_cartera_v5();
+        p.anunciar_cuenta(7);
+        let mut cat = catalogo_vacio();
+        assert!(cat.insertar(precio("USDTUSD", "USDT", 1.0)));
+        let guardar = |(ticket, orden): (Ticket, u64), marca_ms, total_usd| {
+            p.guardar_margen_rest_v5(
+                orden,
+                MargenRestV5 {
+                    ticket,
+                    sesion: ticket.sesion(),
+                    total_usd,
+                    marca_ms,
+                    recibido: Instant::now(),
+                },
+            )
+        };
+        let margen = || p.con_cartera_del_freno(&cat, |_, _, respaldo| respaldo);
+        let previa = p.iniciar_rest_cartera_v5();
+        assert!(guardar(previa, 2, Some(500.0)));
+        assert!(!guardar(p.iniciar_rest_cartera_v5(), 1, Some(1.0)));
+        assert_eq!(margen(), Some(500.0));
+        assert!(guardar(p.iniciar_rest_cartera_v5(), 0, None));
+        assert!(!guardar(p.iniciar_rest_cartera_v5(), 1, Some(1.0)));
+        assert!(margen().is_none());
+        let antigua = p.iniciar_rest_cartera_v5();
+        p.anunciar_cuenta(8);
+        p.nueva_era();
+        assert!(guardar(p.iniciar_rest_cartera_v5(), 3, Some(300.0)));
+        assert!(!guardar(antigua, 3, None));
+        assert_eq!(margen(), Some(300.0));
+    }
 
     fn catalogo_vacio() -> CatalogoColateral {
         CatalogoColateral::con_ventanas(Duration::from_secs(60), Duration::from_secs(60))
