@@ -1,4 +1,4 @@
-use super::{EstadoSombra, ObservacionCartera, RevisionCarteraF1, numero};
+use super::{numero, EstadoSombra, ObservacionCartera, RevisionCarteraF1};
 use execution_engine::colateral_index::CatalogoColateral;
 use execution_engine::income_evidence::IngresosAgotados;
 use std::collections::BTreeMap;
@@ -357,11 +357,9 @@ mod pruebas {
         let b = foto(2, 120.0, 1.0, 200);
         let c = foto(3, 120.0, 2.0, 300);
         let mut cobertura = Cobertura::default();
-        assert!(
-            Acumulados::default()
-                .paso(&a, &b, Some(&cobertura))
-                .is_none()
-        );
+        assert!(Acumulados::default()
+            .paso(&a, &b, Some(&cobertura))
+            .is_none());
         cobertura.rangos.push((100, 300));
         cobertura.flujos.insert(
             8,

@@ -9,10 +9,10 @@ use execution_engine::puente_cuenta::{
     FilaPosicionCartera, FilaSaldoActivo, LecturaCartera, PuenteCuenta,
 };
 
-#[path = "../src/bin/cartera_f1_control/pulso.rs"]
-mod productor_r4;
 #[path = "../src/bin/cartera_f1_control/mod.rs"]
 mod productor;
+#[path = "../src/bin/cartera_f1_control/pulso.rs"]
+mod productor_r4;
 
 const BASE: &str = "0d1c5e97dbdfc924792f90ab9b398415519b869d";
 const ARBOL: &str = match option_env!("CARTERA_F1_ARBOL_FIXTURE") {
@@ -164,12 +164,21 @@ fn retenido(output: &Output, criterio: &str, estado: &str) {
 }
 
 fn acta_del_escritor(log: &str) -> String {
-    let corrida = log.lines().next().unwrap().split_whitespace()
-        .find_map(|campo| campo.strip_prefix("corrida=")).unwrap();
-    let corte = log.lines().find(|l| {
-        l.contains(" f1 enlace ") && l.contains("tipo=privado fase=corte")
-    }).unwrap();
-    let id = corte.split_whitespace().find_map(|s| s.strip_prefix("id=")).unwrap();
+    let corrida = log
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .find_map(|campo| campo.strip_prefix("corrida="))
+        .unwrap();
+    let corte = log
+        .lines()
+        .find(|l| l.contains(" f1 enlace ") && l.contains("tipo=privado fase=corte"))
+        .unwrap();
+    let id = corte
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("id="))
+        .unwrap();
     let mut evidencia = format!("arbol {BASE} {ARBOL}\ninduccion {corrida} {id} privado\n");
     for contrato in MANIFIESTO.lines() {
         evidencia.push_str(&format!("contrato {contrato} PASA\n"));
@@ -181,14 +190,25 @@ fn acta_del_escritor(log: &str) -> String {
 async fn cierre_f1_del_puente_hasta_el_cli() {
     use productor::CasoCierreF1::*;
     let archivos = Archivos::crear();
-    for caso in [Nominal, Duplicado, FxTardio, SinIngresos, ConsultaFallida, Relevo, Cola] {
+    for caso in [
+        Nominal,
+        Duplicado,
+        FxTardio,
+        SinIngresos,
+        ConsultaFallida,
+        Relevo,
+        Cola,
+    ] {
         let log = productor::muestra_cierre_f1(ARBOL, N, caso).await;
         let acta = acta_del_escritor(&log);
         let salida = archivos.evaluar(log.as_bytes(), &acta, ARBOL);
         let fin = log.lines().last().unwrap();
         assert!(fin.contains(" f1 fin "), "{fin}");
         assert!(!log.contains(" f1 invalida "), "{log}");
-        assert!(fin.contains(&format!("fotos={}", N - 1 + u64::from(caso == Relevo))), "{fin}");
+        assert!(
+            fin.contains(&format!("fotos={}", N - 1 + u64::from(caso == Relevo))),
+            "{fin}"
+        );
         match caso {
             Nominal | Duplicado | FxTardio => {
                 fila(&salida, "CIERRE_CONTABLE", "PASA");
@@ -200,10 +220,14 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                 let tsv = std::str::from_utf8(&salida.stdout).unwrap();
                 let cifra = if caso == FxTardio {
                     assert!(log.lines().any(|l| l.contains(" f1 pulso ")
-                        && l.contains("seq=1 ") && l.contains("causa=otra")));
+                        && l.contains("seq=1 ")
+                        && l.contains("causa=otra")));
                     format!("incompletas=1 evaluables={N} excluidas=0 confirmadas=1")
                 } else {
-                    format!("incompletas=0 evaluables={} excluidas=1 confirmadas=0", N - 1)
+                    format!(
+                        "incompletas=0 evaluables={} excluidas=1 confirmadas=0",
+                        N - 1
+                    )
                 };
                 assert!(tsv.contains(&cifra), "{tsv}");
                 fila(&salida, "CONTRATOS_F1", "PASA");
@@ -211,12 +235,21 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                     assert!(log.contains("causa=observado duplicados=1"));
                     assert!(fin.contains("lotes=2"));
                 }
-                let corrida = log.lines().next().unwrap().split_whitespace()
-                    .find_map(|s| s.strip_prefix("corrida=")).unwrap();
+                let corrida = log
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix("corrida="))
+                    .unwrap();
                 let huerfana = format!("{acta}induccion {corrida} {} privado\n", u64::MAX);
                 let observado = archivos.evaluar(log.as_bytes(), &huerfana, ARBOL);
                 fila(&observado, "CONTRATOS_F1", "N/D");
-                retenido(&observado, "INCOMPLETA", if caso == FxTardio { "NO PASA" } else { "N/D" });
+                retenido(
+                    &observado,
+                    "INCOMPLETA",
+                    if caso == FxTardio { "NO PASA" } else { "N/D" },
+                );
                 if caso == Nominal {
                     let (cuerpo, fin) = log.strip_suffix('\n').unwrap().rsplit_once('\n').unwrap();
                     assert!(cuerpo
@@ -254,9 +287,13 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                     }
                     let truncada = archivos.evaluar(cuerpo.as_bytes(), &acta, ARBOL);
                     retenido(&truncada, "CIERRE_CONTABLE", "N/D");
-                    let sin_foto = log.lines()
-                        .filter(|l| !(l.contains(" f1 cierre ") && l.contains(&format!(" seq={N} "))))
-                        .collect::<Vec<_>>().join("\n");
+                    let sin_foto = log
+                        .lines()
+                        .filter(|l| {
+                            !(l.contains(" f1 cierre ") && l.contains(&format!(" seq={N} ")))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     let truncada = archivos.evaluar(sin_foto.as_bytes(), &acta, ARBOL);
                     retenido(&truncada, "CIERRE_CONTABLE", "N/D");
                     cotejar_oid_r6(&archivos, &log, &acta);
@@ -265,10 +302,14 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
             SinIngresos | ConsultaFallida | Relevo | Cola => {
                 retenido(&salida, "CIERRE_CONTABLE", "N/D");
                 match caso {
-                    SinIngresos => assert!(log.contains("cobertura=pendiente causa=sin_ingresos")
-                        && fin.contains("lotes=0")),
-                    ConsultaFallida => assert!(log.contains("causa=consulta_fallida")
-                        && log.contains("cobertura=pendiente causa=sin_ingresos")),
+                    SinIngresos => assert!(
+                        log.contains("cobertura=pendiente causa=sin_ingresos")
+                            && fin.contains("lotes=0")
+                    ),
+                    ConsultaFallida => assert!(
+                        log.contains("causa=consulta_fallida")
+                            && log.contains("cobertura=pendiente causa=sin_ingresos")
+                    ),
                     Relevo => {
                         assert!(log.contains("sesion=1 causa=relevo"));
                         assert!(log.contains("sesion=1 causa=observado"));
@@ -276,8 +317,11 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                             && l.contains(&format!("seq={} ", N + 1))
                             && l.ends_with("causa=sin_ingresos")));
                     }
-                    Cola => assert!(log.contains("drop ") && fin.contains("descartes=1")
-                        && log.contains("causa=cola_incompleta")),
+                    Cola => assert!(
+                        log.contains("drop ")
+                            && fin.contains("descartes=1")
+                            && log.contains("causa=cola_incompleta")
+                    ),
                     _ => unreachable!(),
                 }
             }
@@ -310,7 +354,11 @@ fn f1_formato_fin_exige_procedencia() {
     let corto = fin.split_once(" fotos=").unwrap().0;
     let sin_marca = cuerpo.replacen("formato_fin=multipaso ", "", 1);
     let desconocida = cuerpo.replacen("formato_fin=multipaso", "formato_fin=futuro", 1);
-    let ambigua = cuerpo.replacen("formato_fin=multipaso", "formato_fin=multipaso formato_fin", 1);
+    let ambigua = cuerpo.replacen(
+        "formato_fin=multipaso",
+        "formato_fin=multipaso formato_fin",
+        1,
+    );
     let padre = sin_marca.replacen(ARBOL, ARBOL_MULTIPASO_SIN_VERSION, 1);
     let acta_padre = acta_candidata.replacen(ARBOL, ARBOL_MULTIPASO_SIN_VERSION, 1);
     let historica = sin_marca.replacen(ARBOL, ARBOL_FIN_CORTO, 1);
@@ -319,7 +367,13 @@ fn f1_formato_fin_exige_procedencia() {
     let acta_desconocida = acta_candidata.replacen(ARBOL, BASE, 1);
     for (inicio, evidencia, probado, estricto, corto_permitido) in [
         (cuerpo, acta_candidata.as_str(), ARBOL, true, false),
-        (&padre, &acta_padre, ARBOL_MULTIPASO_SIN_VERSION, true, false),
+        (
+            &padre,
+            &acta_padre,
+            ARBOL_MULTIPASO_SIN_VERSION,
+            true,
+            false,
+        ),
         (&sin_marca, &acta_candidata, ARBOL, false, false),
         (&desconocida, &acta_candidata, ARBOL, false, false),
         (&ambigua, &acta_candidata, ARBOL, false, false),
@@ -389,9 +443,10 @@ fn f1_acta_identidad_invalida_no_se_recupera() {
     let evidencia = acta();
     let (cuerpo, fin) = log.strip_suffix('\n').unwrap().rsplit_once('\n').unwrap();
     let corto = fin.split_once(" fotos=").unwrap().0;
-    let historico = cuerpo
-        .replacen("formato_fin=multipaso ", "", 1)
-        .replacen(ARBOL, ARBOL_FIN_CORTO, 1);
+    let historico =
+        cuerpo
+            .replacen("formato_fin=multipaso ", "", 1)
+            .replacen(ARBOL, ARBOL_FIN_CORTO, 1);
     let captura_historica = format!("{historico}\n{corto}");
     let acta_historica = evidencia.replacen(ARBOL, ARBOL_FIN_CORTO, 1);
 
@@ -416,7 +471,11 @@ fn f1_acta_identidad_invalida_no_se_recupera() {
         }
         for acta in ["", filas] {
             let salida = archivos.evaluar(captura.as_bytes(), acta, probado);
-            fila(&salida, "CIERRE_CONTABLE", if historica { "N/D" } else { "PASA" });
+            fila(
+                &salida,
+                "CIERRE_CONTABLE",
+                if historica { "N/D" } else { "PASA" },
+            );
             fila(&salida, "CONTRATOS_F1", "N/D");
         }
         let salida = archivos.evaluar(captura.as_bytes(), genuina, probado);
@@ -435,12 +494,23 @@ fn f1_primer_fin_ambiguo_no_presta_denominador() {
     let ambiguo = format!("{fin} corrida={corrida_ajena}");
     let ajeno = fin.replacen(CORRIDA, corrida_ajena, 1);
     let (antes_mono, despues_mono) = fin.split_once(" mono=").unwrap();
-    let mono_invalido = format!("{antes_mono} mono=roto {}", despues_mono.split_once(' ').unwrap().1);
+    let mono_invalido = format!(
+        "{antes_mono} mono=roto {}",
+        despues_mono.split_once(' ').unwrap().1
+    );
     let truncado = format!("{antes_mono} mono={}", &despues_mono[..1]);
     let sin_campos = "[ts=42] [CARTERA] f1 fin";
-    let residuo = cuerpo.replacen("seq=2 rev=2 tol=0 r=0 pub=0", "seq=2 rev=2 tol=0 r=1 pub=0", 1);
+    let residuo = cuerpo.replacen(
+        "seq=2 rev=2 tol=0 r=0 pub=0",
+        "seq=2 rev=2 tol=0 r=1 pub=0",
+        1,
+    );
     let pulso = format!("seq=2 mono={} estado=COMPLETA", 2 * PERIODO);
-    let tasa = cuerpo.replacen(&pulso, &pulso.replace("COMPLETA", "INCOMPLETA causa=otra"), 1);
+    let tasa = cuerpo.replacen(
+        &pulso,
+        &pulso.replace("COMPLETA", "INCOMPLETA causa=otra"),
+        1,
+    );
     assert_ne!(residuo, cuerpo);
     assert_ne!(tasa, cuerpo);
 
@@ -458,7 +528,10 @@ fn f1_primer_fin_ambiguo_no_presta_denominador() {
                 let tsv = std::str::from_utf8(&salida.stdout).unwrap();
                 assert!(tsv.contains("declaradas=N/D"), "{tsv}");
                 assert!(tsv.contains("evaluables=N/D"), "{tsv}");
-                assert!(tsv.contains(&format!("confirmadas={confirmadas} ")), "{tsv}");
+                assert!(
+                    tsv.contains(&format!("confirmadas={confirmadas} ")),
+                    "{tsv}"
+                );
             }
         }
     }
@@ -838,10 +911,7 @@ fn f1_cli_no_excluye_mixta_y_conserva_tardia_con_otro_episodio_abierto() {
             PERIODO + 1
         ),
     );
-    let incompleta = tardia.replace(
-        &fin,
-        &format!("{corte}[ts=42] {}", fin_multipaso(N, 7)),
-    );
+    let incompleta = tardia.replace(&fin, &format!("{corte}[ts=42] {}", fin_multipaso(N, 7)));
     let salida = archivos.evaluar(incompleta.as_bytes(), &acta, ARBOL);
     retenido(&salida, "INCOMPLETA", "NO PASA");
     assert!(String::from_utf8_lossy(&salida.stdout).contains("tardia=true"));
@@ -900,9 +970,30 @@ fn f1_cli_conserva_pulso_mixto_sin_episodio_de_mercado() {
     let posterior = sello + tic;
     for (nombre, saldo, posicion, usdt, marca_btc, mixta) in [
         ("BTC neto cero ausente", 1.0, true, true, None, true),
-        ("BTC neto cero caduco", 1.0, true, true, Some(borde - tic), true),
-        ("BTC neto cero fresco al límite", 1.0, true, true, Some(borde), false),
-        ("BTC neto cero con FX futuro", 1.0, true, true, Some(posterior), true),
+        (
+            "BTC neto cero caduco",
+            1.0,
+            true,
+            true,
+            Some(borde - tic),
+            true,
+        ),
+        (
+            "BTC neto cero fresco al límite",
+            1.0,
+            true,
+            true,
+            Some(borde),
+            false,
+        ),
+        (
+            "BTC neto cero con FX futuro",
+            1.0,
+            true,
+            true,
+            Some(posterior),
+            true,
+        ),
         ("BTC vivo ausente", 1.0, false, true, None, true),
         ("BTC vivo caduco", 1.0, false, true, Some(borde - tic), true),
         ("BTC vivo fresco", 1.0, false, true, Some(borde), false),
@@ -939,10 +1030,8 @@ fn f1_cli_conserva_pulso_mixto_sin_episodio_de_mercado() {
         puente.observar_cartera_rest(&lectura);
         let era = puente.era();
         puente.perdida_socket(era).unwrap();
-        let mut catalogo = CatalogoColateral::con_ventanas(
-            ventana,
-            CatalogoColateral::ventana_frescura_rest(),
-        );
+        let mut catalogo =
+            CatalogoColateral::con_ventanas(ventana, CatalogoColateral::ventana_frescura_rest());
         if usdt {
             assert!(catalogo.insertar(cotizacion("USDT", sello, 1.0)));
         }
@@ -988,24 +1077,28 @@ fn f1_cli_conserva_pulso_mixto_sin_episodio_de_mercado() {
                     evidencia_incompleta: false,
                 },
             );
-            assert!(restaurado.campos(2, PERIODO + 1).ends_with("estado=COMPLETA"));
+            assert!(restaurado
+                .campos(2, PERIODO + 1)
+                .ends_with("estado=COMPLETA"));
             assert_eq!(clasificado.campos(1, PERIODO), campos);
         }
 
-        let mut catalogo_productor = CatalogoColateral::con_ventanas(
-            ventana,
-            CatalogoColateral::ventana_frescura_rest(),
-        );
+        let mut catalogo_productor =
+            CatalogoColateral::con_ventanas(ventana, CatalogoColateral::ventana_frescura_rest());
         if usdt {
             assert!(catalogo_productor.insertar(cotizacion("USDT", sello, 1.0)));
         }
         if let Some(marca) = marca_btc {
             assert!(catalogo_productor.insertar(cotizacion("BTC", marca, 10.0)));
         }
-        let fx_tardio = (nombre == "BTC neto cero ausente")
-            .then(|| cotizacion("BTC", posterior, 10.0));
+        let fx_tardio =
+            (nombre == "BTC neto cero ausente").then(|| cotizacion("BTC", posterior, 10.0));
         let desde_productor = productor::pulso_desde_puente_fixture(
-            &lectura, catalogo_productor, sello, PERIODO, fx_tardio,
+            &lectura,
+            catalogo_productor,
+            sello,
+            PERIODO,
+            fx_tardio,
         );
         assert_eq!(desde_productor, campos, "{nombre}");
         let log = plantilla.replacen(&pulso, &desde_productor, 1);
@@ -1015,7 +1108,10 @@ fn f1_cli_conserva_pulso_mixto_sin_episodio_de_mercado() {
             format!("incompletas=1 evaluables={N} excluidas=0 confirmadas=1")
         } else {
             fila(&salida, "INCOMPLETA", "PASA");
-            format!("incompletas=0 evaluables={} excluidas=1 confirmadas=0", N - 1)
+            format!(
+                "incompletas=0 evaluables={} excluidas=1 confirmadas=0",
+                N - 1
+            )
         };
         let tsv = String::from_utf8_lossy(&salida.stdout);
         assert!(tsv.contains(&cifra), "{nombre}: {tsv}");
@@ -1105,9 +1201,17 @@ fn f1_cli_candidato_exacto_duplicado_y_tres_oid_historicos() {
     fila(&salida, "CONTRATOS_F1", "PASA");
     fila(&salida, "INCOMPLETA", "PASA");
 
-    let foranea = acta.replacen(&format!("arbol {BASE} {ARBOL}"), &format!("arbol {BASE} {BASE}"), 1);
+    let foranea = acta.replacen(
+        &format!("arbol {BASE} {ARBOL}"),
+        &format!("arbol {BASE} {BASE}"),
+        1,
+    );
     let duplicada = format!("{acta}{}\n", acta.lines().last().unwrap());
-    let faltante = acta.lines().take(acta.lines().count() - 1).collect::<Vec<_>>().join("\n");
+    let faltante = acta
+        .lines()
+        .take(acta.lines().count() - 1)
+        .collect::<Vec<_>>()
+        .join("\n");
     let corrida_ajena = acta.replace(CORRIDA, "00000000000000000000000000000002");
     for acta_invalida in [&foranea, &duplicada, &faltante, &corrida_ajena] {
         let salida = archivos.evaluar(log.as_bytes(), acta_invalida, ARBOL);
@@ -1123,12 +1227,24 @@ fn f1_cli_candidato_exacto_duplicado_y_tres_oid_historicos() {
 fn cotejar_oid_r6(archivos: &Archivos, log: &str, acta: &str) {
     // OID de la evidencia r6, una sustitución por ejecución.
     for (ruta, viejo) in [
-        ("crates/god-engine-core/tests/capital_v4h_contract.rs", "59911d2b85760844853d9bdd369853bed7410bca"),
-        ("tests/capital_v4j_plano_freno_contract.rs", "77915219c2e3d71e0bf745847a10b3dba0cf715d"),
-        ("tests/demo_tel_lines_contract.rs", "778493b53be55f15c5aebbc71cec05bccb696b40"),
+        (
+            "crates/god-engine-core/tests/capital_v4h_contract.rs",
+            "59911d2b85760844853d9bdd369853bed7410bca",
+        ),
+        (
+            "tests/capital_v4j_plano_freno_contract.rs",
+            "77915219c2e3d71e0bf745847a10b3dba0cf715d",
+        ),
+        (
+            "tests/demo_tel_lines_contract.rs",
+            "778493b53be55f15c5aebbc71cec05bccb696b40",
+        ),
     ] {
         // El manifiesto separa ruta y OID con tabulador (r2.rs:204).
-        let linea = acta.lines().find(|l| l.starts_with(&format!("contrato {ruta}\t"))).unwrap();
+        let linea = acta
+            .lines()
+            .find(|l| l.starts_with(&format!("contrato {ruta}\t")))
+            .unwrap();
         let obsoleta = acta.replacen(linea, &format!("contrato {ruta} {viejo} PASA"), 1);
         let salida = archivos.evaluar(log.as_bytes(), &obsoleta, ARBOL);
         retenido(&salida, "CONTRATOS_F1", "NO PASA");

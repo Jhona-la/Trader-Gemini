@@ -116,20 +116,48 @@ fn comprobar_camino_real() -> Result<(), String> {
         "ResultadoTransicion::Publicada { generacion, ejecutor }",
         "let Some(era_mainnet) = era_del_relevo else {"])?;
     // V4G (ancla adaptada): el publicador entrega el saldo vigente (`p.vigente`).
-    orden(HOST, &["fn publicar_capital_de_sesion(", "(false, Some((saldo, marca)))",
-        "oms.snapshot_token()", "token.generation() == p.sesion",
-        "oms.publish_current_balance(&token, saldo", "arena.capital_incompleto.store(!suelto"])?;
-    let (_, trabajador) = HOST.split_once("let token = oms_rs.snapshot_token();").ok_or("trabajador F1")?;
-    let (trabajador, _) = trabajador.split_once("let mut productor_diario_imm =").ok_or("fin de trabajador F1")?;
-    orden(trabajador, &["puente_rs.plan_rest_f1(", "token.generation(),",
-        "executor.fetch_account_cartera_con_recepcion()", "|_| {},"])?;
-    assert!(!trabajador.contains("saldo_rs.store("), "el callback REST no elude el veto del publicador");
+    orden(
+        HOST,
+        &[
+            "fn publicar_capital_de_sesion(",
+            "(false, Some((saldo, marca)))",
+            "oms.snapshot_token()",
+            "token.generation() == p.sesion",
+            "oms.publish_current_balance(&token, saldo",
+            "arena.capital_incompleto.store(!suelto",
+        ],
+    )?;
+    let (_, trabajador) = HOST
+        .split_once("let token = oms_rs.snapshot_token();")
+        .ok_or("trabajador F1")?;
+    let (trabajador, _) = trabajador
+        .split_once("let mut productor_diario_imm =")
+        .ok_or("fin de trabajador F1")?;
+    orden(
+        trabajador,
+        &[
+            "puente_rs.plan_rest_f1(",
+            "token.generation(),",
+            "executor.fetch_account_cartera_con_recepcion()",
+            "|_| {},",
+        ],
+    )?;
+    assert!(
+        !trabajador.contains("saldo_rs.store("),
+        "el callback REST no elude el veto del publicador"
+    );
     assert!(HOST.contains("publicar_capital_de_sesion(&oms_veto, &arena_veto, &espejo_veto, p)"));
-    orden(RESYNC, &["pub async fn resincronizar_una_vez_f1_con_ticket", "ticket: Ticket,",
-        "tokio::time::timeout(tope, lectura).await",
-        "puente.observar_rest_de_sesion_con_ticket(",
-        "ticket, sesion, &l, cuerpo_f1_completo,",
-        ".con_era_vigente(ticket.era(), |vigente| publicar("])
+    orden(
+        RESYNC,
+        &[
+            "pub async fn resincronizar_una_vez_f1_con_ticket",
+            "ticket: Ticket,",
+            "tokio::time::timeout(tope, lectura).await",
+            "puente.observar_rest_de_sesion_con_ticket(",
+            "ticket, sesion, &l, cuerpo_f1_completo,",
+            ".con_era_vigente(ticket.era(), |vigente| publicar(",
+        ],
+    )
 }
 
 #[derive(Debug, PartialEq)]

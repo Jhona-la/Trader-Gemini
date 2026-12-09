@@ -95,11 +95,12 @@ impl IncomeWindow {
     pub fn into_ingresos_agotados(self) -> Result<IngresosAgotados, IncomeEvidenceError> {
         let sin_identidad = self.sin_identidad();
         let intervalo = Some((self.start_ms, self.end_ms, self.quarantined.is_empty()));
-        self.into_exhausted_entries().map(|entries| IngresosAgotados {
-            entries,
-            sin_identidad,
-            intervalo,
-        })
+        self.into_exhausted_entries()
+            .map(|entries| IngresosAgotados {
+                entries,
+                sin_identidad,
+                intervalo,
+            })
     }
 
     /// CAPITAL-UNICO V4M (D2): registros en cuarentena SOLO por falta de identidad nativa (`tranId`

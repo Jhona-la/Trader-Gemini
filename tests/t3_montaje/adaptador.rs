@@ -70,18 +70,24 @@ fn en_orden(fuente: &str, pasos: &[&str]) -> Result<(), String> {
 
 /// El host de este pin llama a lo mismo que este adaptador (montaje con rutas reales).
 pub fn ruta_rest_del_host(host: &str) -> Result<(), String> {
-    en_orden(host, &[
-        ".observar_rest_de_sesion(ticket, token_arranque.generation(), &l)",
-        "quantum_engine::demo_tel::capital_rest_aceptado(&ticket, &l, aceptada);",
-    ])?;
-    en_orden(host, &[
-        "puente_rs.plan_rest_f1(",
-        "let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();",
-        "resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(",
-        "executor.fetch_account_cartera_con_recepcion()",
-        "rest_anotada.anotar(",
-        "rest_anotada.registrar(obs);",
-    ])
+    en_orden(
+        host,
+        &[
+            ".observar_rest_de_sesion(ticket, token_arranque.generation(), &l)",
+            "quantum_engine::demo_tel::capital_rest_aceptado(&ticket, &l, aceptada);",
+        ],
+    )?;
+    en_orden(
+        host,
+        &[
+            "puente_rs.plan_rest_f1(",
+            "let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();",
+            "resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(",
+            "executor.fetch_account_cartera_con_recepcion()",
+            "rest_anotada.anotar(",
+            "rest_anotada.registrar(obs);",
+        ],
+    )
 }
 
 fn disparo(c: &super::CasoInmune) -> quantum_engine::demo_tel::DisparoInmune {

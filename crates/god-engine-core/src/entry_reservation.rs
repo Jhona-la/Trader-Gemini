@@ -126,9 +126,13 @@ impl EntryReservation {
 
     /// Evidencia de margen F2 separada de la marca histórica del libro.
     pub fn acreditar_margen_confirmado(
-        &self, arena: &GlobalArena, marca: u64, sesion: u64,
+        &self,
+        arena: &GlobalArena,
+        marca: u64,
+        sesion: u64,
     ) -> Result<(), ReservationError> {
-        self.position(arena)?.acreditar_margen_generation(self.generation, marca, sesion);
+        self.position(arena)?
+            .acreditar_margen_generation(self.generation, marca, sesion);
         Ok(())
     }
 

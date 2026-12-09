@@ -30,7 +30,10 @@ pub enum DatoCarteraF1 {
         recibida: Instant,
         margen: Option<f64>,
     },
-    Restaura { lectura: LecturaCartera, completa: bool },
+    Restaura {
+        lectura: LecturaCartera,
+        completa: bool,
+    },
 }
 
 pub struct CambioCarteraF1 {
@@ -40,7 +43,10 @@ pub struct CambioCarteraF1 {
 
 impl PuenteCuenta {
     /// El publicador debe ser no bloqueante y no llamar de vuelta al puente.
-    pub fn vincular_sombra_f1(&self, publicar: impl Fn(CambioCarteraF1) + Send + Sync + 'static) -> bool {
+    pub fn vincular_sombra_f1(
+        &self,
+        publicar: impl Fn(CambioCarteraF1) + Send + Sync + 'static,
+    ) -> bool {
         let _e = self.estado();
         self.sombra_f1.set(Box::new(publicar)).is_ok()
     }
@@ -57,7 +63,10 @@ impl PuenteCuenta {
                 sesion: e.sesion,
                 mono: Instant::now(),
             };
-            publicar(CambioCarteraF1 { revision, dato: dato() });
+            publicar(CambioCarteraF1 {
+                revision,
+                dato: dato(),
+            });
         }
     }
 
@@ -80,14 +89,11 @@ impl PuenteCuenta {
         {
             return;
         }
-        self.publicar_sombra_f1(
-            &mut e,
-            || DatoCarteraF1::RestOperativa {
-                lectura: LecturaCartera::from(cuenta),
-                recibida,
-                margen: cuenta.total_margin_balance,
-            },
-        );
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::RestOperativa {
+            lectura: LecturaCartera::from(cuenta),
+            recibida,
+            margen: cuenta.total_margin_balance,
+        });
     }
 }
 
@@ -149,7 +155,8 @@ impl LibroCarteraF1 {
                 self.rest = None;
             }
             DatoCarteraF1::Stream(evento) => {
-                self.modelo.cartera_aplicar_stream(&mut self.ws, &evento, false);
+                self.modelo
+                    .cartera_aplicar_stream(&mut self.ws, &evento, false);
                 for (activo, saldo) in evento.activos {
                     let marca = saldo.marca_ms.or(evento.tiempo_ms);
                     if marca.is_some()
@@ -166,10 +173,15 @@ impl LibroCarteraF1 {
                         self.ws_posiciones.remove(&p.clave);
                     } else if p.cantidad.is_some_and(f64::is_finite)
                         && p.upnl.is_some_and(f64::is_finite)
-                        && self.ws.posiciones_cartera.get(&p.clave).is_some_and(|fila| {
-                            fila.marca_ms.is_some()
-                                && fila.cantidad == p.cantidad && fila.upnl == p.upnl
-                        })
+                        && self
+                            .ws
+                            .posiciones_cartera
+                            .get(&p.clave)
+                            .is_some_and(|fila| {
+                                fila.marca_ms.is_some()
+                                    && fila.cantidad == p.cantidad
+                                    && fila.upnl == p.upnl
+                            })
                     {
                         self.ws_posiciones.insert(p.clave);
                     }
@@ -256,9 +268,9 @@ impl LibroCarteraF1 {
             return None;
         }
         let recibida = rest.recibida;
-        let obs = self
-            .modelo
-            .observacion_cartera_bajo_en(&mut rest.estado, catalogo, Some(recibida))?;
+        let obs =
+            self.modelo
+                .observacion_cartera_bajo_en(&mut rest.estado, catalogo, Some(recibida))?;
         obs.completa.then_some((obs, rest.recibida, rest.margen))
     }
 }

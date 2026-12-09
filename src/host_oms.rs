@@ -2917,7 +2917,9 @@ pub async fn resolver_resultado_de_entrada(
             let hijo = consultar(hija.clone(), "AMBIGUOUS: MAKER_CHILD_TERMINAL").await;
             if arena.cartera_uso.load(Ordering::Acquire) {
                 marca_margen_compuesto = Some(
-                    executor.registry().marca_terminal(client_id)
+                    executor
+                        .registry()
+                        .marca_terminal(client_id)
                         .zip(executor.registry().marca_terminal(&hija))
                         .map(|(padre, hija)| padre.max(hija)),
                 );
@@ -2948,10 +2950,12 @@ pub async fn resolver_resultado_de_entrada(
         }
         DestinoReserva::Confirmar { ejecutada } => {
             let marca = executor.registry().marca_terminal(client_id);
-            let confirmacion = reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca);
+            let confirmacion =
+                reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca);
             if confirmacion.is_ok() && arena.cartera_uso.load(Ordering::Acquire) {
                 if let Some(marca) = marca_margen_compuesto.unwrap_or(marca) {
-                    let _ = reservation.acreditar_margen_confirmado(arena, marca, token.generation());
+                    let _ =
+                        reservation.acreditar_margen_confirmado(arena, marca, token.generation());
                 }
             }
             match confirmacion {

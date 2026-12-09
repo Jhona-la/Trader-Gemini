@@ -2563,7 +2563,10 @@ impl OrderExecutor {
     pub async fn fetch_account_uso_cartera(
         &self,
     ) -> Result<crate::execution_evidence::CuentaUsoCartera, ErrorCuentaUso> {
-        let (texto, _) = self.fetch_account_texto().await.map_err(ErrorCuentaUso::SinCuerpo)?;
+        let (texto, _) = self
+            .fetch_account_texto()
+            .await
+            .map_err(ErrorCuentaUso::SinCuerpo)?;
         crate::execution_evidence::parse_account_cartera_uso(&texto).map_err(ErrorCuentaUso::Cuerpo)
     }
 
@@ -8693,16 +8696,24 @@ mod tests_lote18 {
             }
             let cuerpo = serde_json::to_string(&filas).unwrap();
             let (base, bitacora, tarea) = servidor(vec![respuesta("200 OK", "", &cuerpo)])
-                .await.expect("servidor local");
-            let executor = OrderExecutor::new("k".into(), "s".into(), true).con_base_de_prueba(&base);
+                .await
+                .expect("servidor local");
+            let executor =
+                OrderExecutor::new("k".into(), "s".into(), true).con_base_de_prueba(&base);
             let resultado = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 executor.fetch_income_paged_hasta(&[], inicio, fin, 1),
-            ).await;
+            )
+            .await;
             tarea.abort();
 
-            let agotada = resultado.expect("plazo de loopback").expect("consulta agotada");
-            assert_eq!(agotada.intervalo_observado(), Some((inicio, fin, !con_huerfana)));
+            let agotada = resultado
+                .expect("plazo de loopback")
+                .expect("consulta agotada");
+            assert_eq!(
+                agotada.intervalo_observado(),
+                Some((inicio, fin, !con_huerfana))
+            );
             assert_eq!(agotada.entries.len(), 1);
             assert_eq!(agotada.entries[0].tran_id, 1);
             assert_eq!(agotada.sin_identidad.len(), con_huerfana as usize);

@@ -12155,8 +12155,9 @@ impl GodEngineCore {
                                         continue;
                                     }
                                     if publication_arena.cartera_uso.load(Ordering::Acquire) {
-                                        let minimo = quantum_arena::symbol_registry::try_spec(coin_id)
-                                            .map(|s| s.min_notional);
+                                        let minimo =
+                                            quantum_arena::symbol_registry::try_spec(coin_id)
+                                                .map(|s| s.min_notional);
                                         let cartera_admite = minimo.is_some_and(|minimo| {
                                             let margen = risk_engine::orchestrator::PortfolioOrchestrator::new(&publication_arena)
                                                 .available_margin_headroom(is_long, minimo);
@@ -12165,7 +12166,9 @@ impl GodEngineCore {
                                         if !cartera_admite {
                                             self.diag_margin_drops += 1;
                                             if minimo.is_none()
-                                                || publication_arena.margen_cartera_publicado().is_none()
+                                                || publication_arena
+                                                    .margen_cartera_publicado()
+                                                    .is_none()
                                             {
                                                 self.diag_cartera_margen_sin_evidencia += 1;
                                             }

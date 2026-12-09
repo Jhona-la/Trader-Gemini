@@ -303,7 +303,6 @@ impl CatalogoColateral {
         serie.sigma()
     }
 
-
     /// Filas del catálogo (en orden arbitrario de HashMap).
     pub fn filas(&self) -> impl Iterator<Item = &PrecioColateral> {
         self.filas.values()

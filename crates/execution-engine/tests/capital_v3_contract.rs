@@ -295,13 +295,25 @@ fn p12_contrato_de_fuente_de_la_transicion() {
     assert!(!antes[antes.rfind("ResultadoTransicion::Publicada").unwrap()..].contains("oms_transition.refresh"), "la era cambia ANTES del refresco del OMS");
     assert!(refresco > 0);
     let transicion = &tr[..tr.find("let unified_cap =").expect("fin de TRANSITION")];
-    assert!(!transicion.contains("fetch_account"), "TRANSITION delega toda lectura de cuenta");
-    let rs = host.split("RESINCRONIZADOR del puente").nth(1).expect("productor único");
+    assert!(
+        !transicion.contains("fetch_account"),
+        "TRANSITION delega toda lectura de cuenta"
+    );
+    let rs = host
+        .split("RESINCRONIZADOR del puente")
+        .nth(1)
+        .expect("productor único");
     let rs = &rs[..rs.find("let mut latched = false;").unwrap()];
-    assert!(rs.contains("puente_rs.plan_rest_f1("), "el GET va atado a la era");
+    assert!(
+        rs.contains("puente_rs.plan_rest_f1("),
+        "el GET va atado a la era"
+    );
     assert!(rs.contains("resincronizar_una_vez_f1_con_ticket("));
     assert!(rs.contains("pausa.fallo()"), "los fallos se reintentan");
-    let publicacion = host.split("puente_cuenta.vincular_relevo_f1(").nth(1).unwrap();
+    let publicacion = host
+        .split("puente_cuenta.vincular_relevo_f1(")
+        .nth(1)
+        .unwrap();
     let publicacion = &publicacion[..publicacion.find("let puente_evidencia").unwrap()];
     assert!(publicacion.contains("token.generation() == ticket.sesion()"));
     assert!(publicacion.contains("publish_current_balance(&token, obs.saldo,"));
@@ -435,7 +447,10 @@ fn p13_el_lazo_inmune_no_espera_un_get() {
     let host = include_str!("../../../src/bin/god_engine.rs");
     let inicio = host.find("let mut latched = false;").expect("lazo inmune");
     let fin = inicio + host[inicio..].find("freno_duro(&arena_imm").expect("freno");
-    assert!(!host[inicio..fin].contains("fetch_account"), "el lazo del inmune espera un GET");
+    assert!(
+        !host[inicio..fin].contains("fetch_account"),
+        "el lazo del inmune espera un GET"
+    );
     // V4J (punto 5): la lectura de la equity del freno se hace bajo el mutex del puente.
     assert!(host[inicio..fin].contains("puente_imm.con_equity_del_freno("));
     // El resincronizador es otra tarea, con tope por GET.

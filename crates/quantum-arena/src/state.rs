@@ -903,9 +903,13 @@ pub struct MargenCarteraPublicado {
 
 impl GlobalArena {
     pub fn publicar_margen_cartera(&self, margen: Option<MargenCarteraPublicado>) {
-        let mut actual = self.margen_cartera.lock().unwrap_or_else(|p| p.into_inner());
+        let mut actual = self
+            .margen_cartera
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         *actual = margen.filter(|m| m.disponible.is_finite() && m.corte_ms > 0);
-        self.capital_incompleto.store(actual.is_none(), Ordering::Release);
+        self.capital_incompleto
+            .store(actual.is_none(), Ordering::Release);
     }
 
     pub fn margen_cartera_publicado(&self) -> Option<MargenCarteraPublicado> {

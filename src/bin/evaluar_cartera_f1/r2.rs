@@ -52,14 +52,17 @@ impl Fin {
     fn leer(c: &Campos<'_>, termina_en_lf: bool) -> Option<Self> {
         if entero(c, "descartes") != Some(0)
             || c.0.split_whitespace().any(|campo| {
-                matches!(campo, "seq" | "ev" | "mono" | "descartes" | "fotos" | "lotes" | "causa")
+                matches!(
+                    campo,
+                    "seq" | "ev" | "mono" | "descartes" | "fotos" | "lotes" | "causa"
+                )
             })
         {
             return None;
         }
-        let tiene_conteos = c.0.split_whitespace().any(|campo| {
-            matches!(campo.split('=').next(), Some("fotos" | "lotes" | "causa"))
-        });
+        let tiene_conteos =
+            c.0.split_whitespace()
+                .any(|campo| matches!(campo.split('=').next(), Some("fotos" | "lotes" | "causa")));
         let conteos = if tiene_conteos {
             if c.valor("causa") != Some("drenada") {
                 return None;
@@ -186,7 +189,10 @@ impl Evidencia {
 
     fn identifica(&self, probado: Option<&str>) -> bool {
         !self.identidad_invalida
-            && self.identidad.as_ref().is_some_and(|(_, arbol)| Some(arbol.as_str()) == probado)
+            && self
+                .identidad
+                .as_ref()
+                .is_some_and(|(_, arbol)| Some(arbol.as_str()) == probado)
     }
 
     fn contratos(&self, arbol: Option<&str>, probado: Option<&str>) -> (Resultado, String) {
@@ -419,9 +425,9 @@ impl Control {
             } else {
                 self.corrida = Some(corrida.into());
                 self.arbol = c.valor("arbol").filter(|s| sha(s)).map(str::to_owned);
-                let mut marcas = datos.split_whitespace().filter(|campo| {
-                    campo.split('=').next() == Some("formato_fin")
-                });
+                let mut marcas = datos
+                    .split_whitespace()
+                    .filter(|campo| campo.split('=').next() == Some("formato_fin"));
                 self.marca_fin = match (marcas.next(), marcas.next()) {
                     (None, None) => MarcaFin::Ausente,
                     (Some("formato_fin=multipaso"), None) => MarcaFin::Multipaso,
@@ -499,17 +505,26 @@ impl Control {
         if (multipaso && (!fin.termina_en_lf || fin.conteos.is_none()))
             || self.ventanas.keys().any(|(_, seq)| *seq > fin.ventanas)
             || self.eventos.len() as u64 != fin.eventos
-            || self.eventos.values().any(|(_, datos)| {
-                entero(&Campos(datos), "mono").is_none_or(|mono| mono > fin.mono)
-            })
+            || self
+                .eventos
+                .values()
+                .any(|(_, datos)| entero(&Campos(datos), "mono").is_none_or(|mono| mono > fin.mono))
         {
             return None;
         }
         if let Some((fotos, lotes)) = fin.conteos {
-            let cierres = self.ventanas.iter().filter(|((tipo, _), datos)| {
-                tipo == "cierre" && Campos(datos).valor("causa") != Some("sin_foto")
-            }).count() as u64;
-            let ingresos = self.eventos.values().filter(|(tipo, _)| tipo == "ingreso").count() as u64;
+            let cierres = self
+                .ventanas
+                .iter()
+                .filter(|((tipo, _), datos)| {
+                    tipo == "cierre" && Campos(datos).valor("causa") != Some("sin_foto")
+                })
+                .count() as u64;
+            let ingresos = self
+                .eventos
+                .values()
+                .filter(|(tipo, _)| tipo == "ingreso")
+                .count() as u64;
             if fotos != cierres || lotes != ingresos {
                 return None;
             }
@@ -614,9 +629,10 @@ impl Control {
         let arbol = self.arbol.as_deref();
         let identidad_compatible = !evidencia.identidad_invalida
             && probado.is_none_or(|esperado| arbol == Some(esperado))
-            && evidencia.identidad.as_ref().is_none_or(|(_, declarado)| {
-                arbol == Some(declarado.as_str())
-            });
+            && evidencia
+                .identidad
+                .as_ref()
+                .is_none_or(|(_, declarado)| arbol == Some(declarado.as_str()));
         let continuidad = fin
             .filter(|_| identidad_compatible)
             .and_then(|fin| self.continuidad(fin));
@@ -668,9 +684,7 @@ impl Control {
             let Some(pulso) = self.ventana("pulso", seq) else {
                 continue;
             };
-            let Some(mono) = entero(&pulso, "mono")
-                .filter(|m| *m > 0)
-            else {
+            let Some(mono) = entero(&pulso, "mono").filter(|m| *m > 0) else {
                 continue;
             };
             vistas_pulso += 1;
@@ -879,11 +893,7 @@ impl Control {
             } else {
                 (a.0, a.1) == (b.0, b.1) && b.2 >= a.2
             };
-            if inicio == 0
-                || reabierto < inicio
-                || completo < reabierto
-                || b != c
-                || !avance_valido
+            if inicio == 0 || reabierto < inicio || completo < reabierto || b != c || !avance_valido
             {
                 inconsistente = true;
                 continue;
@@ -892,8 +902,7 @@ impl Control {
                 inicio,
                 reabierto,
                 completo,
-                inducida: acta_util
-                    && evidencia.inducidas.contains(&(corrida.clone(), id, tipo)),
+                inducida: acta_util && evidencia.inducidas.contains(&(corrida.clone(), id, tipo)),
             });
         }
         let inducidas = evidencia.inducidas.len();

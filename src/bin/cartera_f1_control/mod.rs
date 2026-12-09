@@ -1,8 +1,8 @@
 //! El control F1 consume las revisiones publicadas por las rutas existentes.
 //! La cola de evidencia no interviene en el envio ni en el veto.
 
-mod pulso;
 mod atribucion;
+mod pulso;
 
 use pulso::{Enlaces, PulsoF1};
 
@@ -100,11 +100,22 @@ impl Canal {
     ) {
         // El host toma el ticket del mismo ejecutor antes de la consulta.
         // El callback encola bajo el mismo mutex que publica el cambio de era.
-        if puente.con_era_vigente(ticket.era(), |_| {
-            let resultado = datos.map_or(Ingreso::Fallo, Ingreso::Respuesta);
-            self.intentar(|| Mensaje::Ingreso { ticket, sello, resultado });
-        }).is_none() {
-            self.intentar(|| Mensaje::Ingreso { ticket, sello, resultado: Ingreso::Relevo });
+        if puente
+            .con_era_vigente(ticket.era(), |_| {
+                let resultado = datos.map_or(Ingreso::Fallo, Ingreso::Respuesta);
+                self.intentar(|| Mensaje::Ingreso {
+                    ticket,
+                    sello,
+                    resultado,
+                });
+            })
+            .is_none()
+        {
+            self.intentar(|| Mensaje::Ingreso {
+                ticket,
+                sello,
+                resultado: Ingreso::Relevo,
+            });
         }
     }
 
@@ -161,7 +172,9 @@ impl Canal {
     }
 }
 
-fn canal(capacidad: usize) -> (
+fn canal(
+    capacidad: usize,
+) -> (
     Arc<Canal>,
     mpsc::Receiver<Mensaje>,
     watch::Receiver<Option<FinCola>>,
@@ -269,10 +282,14 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         Self {
             emitir,
             corrida: (nanos << u32::BITS) | u128::from(std::process::id()),
-            arbol: arbol.filter(|s| {
-                s.len() == BASE.len()
-                    && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            }).unwrap_or("N/D").to_owned(),
+            arbol: arbol
+                .filter(|s| {
+                    s.len() == BASE.len()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+                .unwrap_or("N/D")
+                .to_owned(),
             inicio: None,
             secuencia: 0,
             evento: 0,
@@ -331,12 +348,30 @@ impl<S: FnMut(String)> EstadoSombra<S> {
                     format!("formato_fin=multipaso mono=0 base={BASE} arbol={arbol}"),
                 );
             }
-            Mensaje::Pulso { seq, sello, foto, catalogo, privado_en_corte, evidencia_incompleta } => {
-                self.pulso(seq, sello, foto.as_ref(), &catalogo, privado_en_corte, evidencia_incompleta);
+            Mensaje::Pulso {
+                seq,
+                sello,
+                foto,
+                catalogo,
+                privado_en_corte,
+                evidencia_incompleta,
+            } => {
+                self.pulso(
+                    seq,
+                    sello,
+                    foto.as_ref(),
+                    &catalogo,
+                    privado_en_corte,
+                    evidencia_incompleta,
+                );
             }
             Mensaje::Cuenta(cambio) => self.cambio(cambio),
             Mensaje::Mercado(abierto, t) => self.marcar_enlace("mercado", abierto, t),
-            Mensaje::Ingreso { ticket, sello, resultado } => self.ingreso(ticket, sello, resultado),
+            Mensaje::Ingreso {
+                ticket,
+                sello,
+                resultado,
+            } => self.ingreso(ticket, sello, resultado),
         }
     }
 
@@ -349,16 +384,21 @@ impl<S: FnMut(String)> EstadoSombra<S> {
             Ingreso::Respuesta(datos) => datos.intervalo_observado(),
             Ingreso::Fallo | Ingreso::Relevo => None,
         };
-        let rango = rango.map_or_else(|| "N/D".into(), |(desde, hasta, _)| format!("{desde}.{hasta}"));
+        let rango = rango.map_or_else(
+            || "N/D".into(),
+            |(desde, hasta, _)| format!("{desde}.{hasta}"),
+        );
         let (causa, repetidos) = match resultado {
             Ingreso::Respuesta(datos) => self.ingresos.observar(era, sesion, datos),
             Ingreso::Fallo => ("consulta_fallida", 0),
             Ingreso::Relevo => ("relevo", 0),
         };
         self.lotes += 1;
-        self.evento("ingreso", sello, format!(
-            "era={era} sesion={sesion} causa={causa} duplicados={repetidos} rango={rango}"
-        ));
+        self.evento(
+            "ingreso",
+            sello,
+            format!("era={era} sesion={sesion} causa={causa} duplicados={repetidos} rango={rango}"),
+        );
     }
 
     fn cambio(&mut self, cambio: CambioCarteraF1) {
@@ -476,7 +516,9 @@ impl<S: FnMut(String)> EstadoSombra<S> {
 
     fn completar_enlace(&mut self, tipo: &str, sello: Instant) {
         let enlace = self.enlace(tipo);
-        let Some((id, _)) = enlace.episodio.zip(enlace.reabierto) else { return };
+        let Some((id, _)) = enlace.episodio.zip(enlace.reabierto) else {
+            return;
+        };
         enlace.episodio = None;
         enlace.reabierto = None;
         self.fase_enlace(tipo, id, "completa", sello);
@@ -502,14 +544,21 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         self.drops(seq.saturating_sub(1));
         self.secuencia = seq;
         if let Some(reapertura) = self.mercado.reabierto {
-            let fx_ws = |activo| catalogo.fila_activo(activo).is_some_and(|f| {
-                f.origen == OrigenPrecio::Mercado && f.recibido_mono >= reapertura
-                    && catalogo.es_fresca_en(f, sello)
-            });
+            let fx_ws = |activo| {
+                catalogo.fila_activo(activo).is_some_and(|f| {
+                    f.origen == OrigenPrecio::Mercado
+                        && f.recibido_mono >= reapertura
+                        && catalogo.es_fresca_en(f, sello)
+                })
+            };
             // Ante un cero ambiguo se pide la fila WS. La valoración r4 decide el pulso.
-            if foto.is_some_and(|obs| obs.completa && obs.activos.iter().all(|a| {
-                (a.activo == "USDT" && a.equity_nativa >= 0.0) || (fx_ws(&a.activo) && fx_ws("USDT"))
-            })) {
+            if foto.is_some_and(|obs| {
+                obs.completa
+                    && obs.activos.iter().all(|a| {
+                        (a.activo == "USDT" && a.equity_nativa >= 0.0)
+                            || (fx_ws(&a.activo) && fx_ws("USDT"))
+                    })
+            }) {
                 self.completar_enlace("mercado", sello);
             }
         }
@@ -542,7 +591,8 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         if let Some(obs) = foto.filter(|_| clasificado.completa()) {
             self.foto_cierre(seq, revision, sello, obs, catalogo);
         }
-        let (medidas, causa) = self.conciliar(foto.filter(|_| clasificado.completa()), catalogo, sello);
+        let (medidas, causa) =
+            self.conciliar(foto.filter(|_| clasificado.completa()), catalogo, sello);
         if let Some((eq_rest, margen, par, srv)) = medidas {
             if let Some(par) = par {
                 self.linea(
@@ -583,16 +633,31 @@ impl<S: FnMut(String)> EstadoSombra<S> {
     ) {
         let (era, sesion) = (revision.era, revision.sesion);
         let clave = (era, sesion);
-        let origen = self.origenes.get(&clave).copied().unwrap_or(self.evento + 1);
-        let Some(foto) = atribucion::Foto::tomar(seq, revision, origen, obs, catalogo, sello) else {
+        let origen = self
+            .origenes
+            .get(&clave)
+            .copied()
+            .unwrap_or(self.evento + 1);
+        let Some(foto) = atribucion::Foto::tomar(seq, revision, origen, obs, catalogo, sello)
+        else {
             let rev = revision.orden;
             self.primera_foto_ausente.entry(clave).or_insert(seq);
-            self.linea("cierre", format!("seq={seq} rev={rev} cobertura=pendiente causa=sin_foto"));
+            self.linea(
+                "cierre",
+                format!("seq={seq} rev={rev} cobertura=pendiente causa=sin_foto"),
+            );
             return;
         };
         if origen > self.evento {
             let eq = numero(obs.equity);
-            if self.evento("base", sello, format!("seq={seq} era={era} sesion={sesion} eq={eq}")).is_none() {
+            if self
+                .evento(
+                    "base",
+                    sello,
+                    format!("seq={seq} era={era} sesion={sesion} eq={eq}"),
+                )
+                .is_none()
+            {
                 return;
             }
             self.origenes.insert(clave, origen);
@@ -630,8 +695,14 @@ impl<S: FnMut(String)> EstadoSombra<S> {
     }
 
     fn fin(&mut self, fin: FinCola) -> bool {
-        let Some(mono) = self.mono(fin.sello) else { return false };
-        let FinCola { secuencia: seq, descartes, .. } = fin;
+        let Some(mono) = self.mono(fin.sello) else {
+            return false;
+        };
+        let FinCola {
+            secuencia: seq,
+            descartes,
+            ..
+        } = fin;
         self.drops(seq);
         let fotos = std::mem::take(&mut self.fotos);
         let total_fotos = fotos.len();
@@ -783,9 +854,13 @@ pub(super) fn pulso_desde_puente_fixture(
     puente.abrir_socket(era).unwrap();
     puente.observar_cartera_rest(lectura);
     puente.perdida_socket(era).unwrap();
-    puente.observacion_cartera_f1_en_y_emitir(&catalogo, || sello, |sello, foto, corte, incompleta| {
-        canal.pulso_en(sello, foto, &catalogo, corte, incompleta);
-    });
+    puente.observacion_cartera_f1_en_y_emitir(
+        &catalogo,
+        || sello,
+        |sello, foto, corte, incompleta| {
+            canal.pulso_en(sello, foto, &catalogo, corte, incompleta);
+        },
+    );
     if let Some(fila) = fx_tardio {
         assert!(catalogo.insertar(fila));
     }
@@ -801,14 +876,17 @@ pub(super) fn pulso_desde_puente_fixture(
     lineas
         .iter()
         .find_map(|linea| {
-            linea.strip_prefix("[CARTERA] f1 pulso corrida=")?
-                .split_once(' ').map(|(_, campos)| campos.to_owned())
+            linea
+                .strip_prefix("[CARTERA] f1 pulso corrida=")?
+                .split_once(' ')
+                .map(|(_, campos)| campos.to_owned())
         })
         .expect("pulso emitido por el escritor F1")
 }
 
 #[cfg(test)]
-#[allow(unused_imports)] // Consumido por el test de integracion que incluye este modulo por #[path].
+#[allow(unused_imports)]
+// Consumido por el test de integracion que incluye este modulo por #[path].
 pub(super) use prueba_cierre::{muestra as muestra_cierre_f1, Caso as CasoCierreF1};
 
 #[cfg(test)]
@@ -818,7 +896,9 @@ mod prueba_cierre {
     use execution_engine::execution_evidence::{ActivoCartera, CuentaCartera, PosicionCartera};
     use execution_engine::income_evidence::{IncomeCoverage, IncomeWindow};
     use execution_engine::order_types::IncomeEntry;
-    use execution_engine::puente_cuenta::{EventoCartera, FilaPosicionCartera, LecturaCartera, LecturaCuenta};
+    use execution_engine::puente_cuenta::{
+        EventoCartera, FilaPosicionCartera, LecturaCartera, LecturaCuenta,
+    };
     use execution_engine::resincronizar_cuenta::{
         rescatar_cartera_f1, resincronizar_una_vez_f1, CuentaAdmitidaF1,
     };
@@ -872,7 +952,11 @@ mod prueba_cierre {
         }
     }
 
-    async fn rest(puente: &PuenteCuenta, cuenta: CuentaCartera, recibido: Instant) -> CuentaAdmitidaF1 {
+    async fn rest(
+        puente: &PuenteCuenta,
+        cuenta: CuentaCartera,
+        recibido: Instant,
+    ) -> CuentaAdmitidaF1 {
         let saldo = &cuenta.activos[0];
         let lectura = LecturaCuenta {
             saldo: saldo.wallet_balance.unwrap(),
@@ -882,9 +966,14 @@ mod prueba_cierre {
             upnl_del_activo: saldo.unrealized_profit,
         };
         let (_, evidencia) = resincronizar_una_vez_f1(
-            puente, puente.sesion(), async { Ok((lectura, Some(cuenta), recibido)) },
-            Pausa::PRIMER_FALLO, |_| {},
-        ).await.unwrap();
+            puente,
+            puente.sesion(),
+            async { Ok((lectura, Some(cuenta), recibido)) },
+            Pausa::PRIMER_FALLO,
+            |_| {},
+        )
+        .await
+        .unwrap();
         evidencia.expect("cuerpo y ticket F1 admitidos")
     }
 
@@ -906,11 +995,20 @@ mod prueba_cierre {
         }));
     }
 
-    fn pulso(puente: &PuenteCuenta, canal: &Canal, catalogo: &Mutex<CatalogoColateral>, sello: Instant) {
+    fn pulso(
+        puente: &PuenteCuenta,
+        canal: &Canal,
+        catalogo: &Mutex<CatalogoColateral>,
+        sello: Instant,
+    ) {
         let cat = catalogo.lock().unwrap();
-        puente.observacion_cartera_f1_en_y_emitir(&cat, || sello, |sello, foto, corte, incompleta| {
-            canal.pulso_en(sello, foto, &cat, corte, incompleta);
-        });
+        puente.observacion_cartera_f1_en_y_emitir(
+            &cat,
+            || sello,
+            |sello, foto, corte, incompleta| {
+                canal.pulso_en(sello, foto, &cat, corte, incompleta);
+            },
+        );
     }
 
     fn lote(n: u64) -> IngresosAgotados {
@@ -930,18 +1028,30 @@ mod prueba_cierre {
             quarantined: Vec::new(),
             exact_duplicates_dropped: 0,
             transport_error: None,
-        }.into_ingresos_agotados().unwrap()
+        }
+        .into_ingresos_agotados()
+        .unwrap()
     }
 
-    async fn reabrir(puente: &PuenteCuenta, catalogo: &Mutex<CatalogoColateral>, cuenta: CuentaCartera) {
+    async fn reabrir(
+        puente: &PuenteCuenta,
+        catalogo: &Mutex<CatalogoColateral>,
+        cuenta: CuentaCartera,
+    ) {
         puente.abrir_socket(puente.era()).unwrap();
         let recibida = Instant::now();
         let admitida = rest(puente, cuenta, recibida).await;
         rescatar_cartera_f1(
-            puente, &admitida, catalogo,
+            puente,
+            &admitida,
+            catalogo,
             async { panic!("el catalogo del fixture cubre la restauracion") },
-            Pausa::PRIMER_FALLO, || true, |_| {},
-        ).await.unwrap();
+            Pausa::PRIMER_FALLO,
+            || true,
+            |_| {},
+        )
+        .await
+        .unwrap();
     }
 
     async fn muestra_pulso(
@@ -956,11 +1066,17 @@ mod prueba_cierre {
         for activo in &cuenta.activos {
             fx(catalogo, &activo.activo, marca, sello);
         }
-        puente.observar_cartera_stream(puente.era(), puente.socket(), &EventoCartera {
-            tiempo_ms: Some(marca),
-            activos: lectura.activos,
-            posiciones: lectura.posiciones.unwrap(),
-        }).unwrap();
+        puente
+            .observar_cartera_stream(
+                puente.era(),
+                puente.socket(),
+                &EventoCartera {
+                    tiempo_ms: Some(marca),
+                    activos: lectura.activos,
+                    posiciones: lectura.posiciones.unwrap(),
+                },
+            )
+            .unwrap();
         rest(puente, cuenta, sello).await;
         pulso(puente, canal, catalogo, sello);
     }
@@ -972,7 +1088,8 @@ mod prueba_cierre {
         assert!(vincular(&puente, &canal));
         let ventana = CatalogoColateral::ventana_frescura_ws(0.0);
         let catalogo = Mutex::new(CatalogoColateral::con_ventanas(
-            ventana, CatalogoColateral::ventana_frescura_rest(),
+            ventana,
+            CatalogoColateral::ventana_frescura_rest(),
         ));
         catalogo.lock().unwrap().habilitar_control_f1();
         let tic = Duration::from_nanos(1);
@@ -984,17 +1101,23 @@ mod prueba_cierre {
         let inicial = cuenta(SALDO, MARCA_INICIAL, mixto);
         puente.observar_cartera_rest(&LecturaCartera::from(&inicial));
         for (marca, cantidad) in [(1, 1.0), (2, 0.0)] {
-            puente.observar_cartera_stream(era, socket, &EventoCartera {
-                tiempo_ms: Some(marca),
-                activos: Vec::new(),
-                posiciones: vec![FilaPosicionCartera {
-                    clave: ("SOLUSDT".into(), "BOTH".into()),
-                    cantidad: Some(cantidad),
-                    upnl: Some(0.0),
-                    margin_asset: Some("USDT".into()),
-                    marca_ms: Some(marca),
-                }],
-            }).unwrap();
+            puente
+                .observar_cartera_stream(
+                    era,
+                    socket,
+                    &EventoCartera {
+                        tiempo_ms: Some(marca),
+                        activos: Vec::new(),
+                        posiciones: vec![FilaPosicionCartera {
+                            clave: ("SOLUSDT".into(), "BOTH".into()),
+                            cantidad: Some(cantidad),
+                            upnl: Some(0.0),
+                            margin_asset: Some("USDT".into()),
+                            marca_ms: Some(marca),
+                        }],
+                    },
+                )
+                .unwrap();
         }
         puente.perdida_socket(era).unwrap();
         let mut sello = Instant::now();
@@ -1007,9 +1130,17 @@ mod prueba_cierre {
         let testigo = puente.ticket();
         for seq in 2..=n {
             sello += PERIODO_PULSO;
-            let saldo = SALDO + if seq >= 3 { TRANSFERENCIA } else { 0.0 }
+            let saldo = SALDO
+                + if seq >= 3 { TRANSFERENCIA } else { 0.0 }
                 + if seq >= 4 { TRADING } else { 0.0 };
-            muestra_pulso(&puente, &canal, &catalogo, cuenta(saldo, MARCA_INICIAL + seq, mixto), sello).await;
+            muestra_pulso(
+                &puente,
+                &canal,
+                &catalogo,
+                cuenta(saldo, MARCA_INICIAL + seq, mixto),
+                sello,
+            )
+            .await;
         }
         match caso {
             Caso::SinIngresos => {}
@@ -1026,7 +1157,14 @@ mod prueba_cierre {
             reabrir(&puente, &catalogo, cuenta(SALDO, MARCA_INICIAL, false)).await;
             sello += PERIODO_PULSO;
             // El precio de USDT ya llevaba una marca mas alta de la era anterior.
-            muestra_pulso(&puente, &canal, &catalogo, cuenta(SALDO, MARCA_INICIAL + n + 1, false), sello).await;
+            muestra_pulso(
+                &puente,
+                &canal,
+                &catalogo,
+                cuenta(SALDO, MARCA_INICIAL + n + 1, false),
+                sello,
+            )
+            .await;
         }
         if caso == Caso::Cola {
             while canal.tx.capacity() > 0 {

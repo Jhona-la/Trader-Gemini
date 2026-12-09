@@ -305,7 +305,10 @@ fn v4e_p1c_contrato_de_fuente_host_resincronizador_y_publicador() {
     // V4F (ancla adaptada): la era de la sesion publicada la abre el relevo.
     assert!(host.contains("let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {"));
     assert!(host.contains("let Some(era_mainnet) = era_del_relevo else {"));
-    let transicion = host.split("let Some(era_mainnet) = era_del_relevo else {").nth(1).unwrap();
+    let transicion = host
+        .split("let Some(era_mainnet) = era_del_relevo else {")
+        .nth(1)
+        .unwrap();
     let transicion = &transicion[..transicion.find("let unified_cap =").unwrap()];
     assert!(!transicion.contains("fetch_account"));
     assert!(host.contains("token.generation() == ticket.sesion()"));

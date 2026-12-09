@@ -290,8 +290,13 @@ mod qra_capital_v4d_publicacion {
     }
 
     #[test]
-    fn qra_publicacion_control_host_3a_sin_siembra_y_cero_vacio_admitido_como_saldo() -> Result<(), String> {
-        let transicion = bloque(HOST, "puente_cuenta.vincular_relevo_f1(", "let puente_evidencia")?;
+    fn qra_publicacion_control_host_3a_sin_siembra_y_cero_vacio_admitido_como_saldo(
+    ) -> Result<(), String> {
+        let transicion = bloque(
+            HOST,
+            "puente_cuenta.vincular_relevo_f1(",
+            "let puente_evidencia",
+        )?;
         let caso_3a = bloque(transicion, "if rechazo_arranque {", "let token =")?;
         let rama_3a = punto(transicion, "if rechazo_arranque {")?;
         let testigo = punto(transicion, "token.generation() == ticket.sesion()")?;
@@ -299,13 +304,20 @@ mod qra_capital_v4d_publicacion {
         assert!(rama_3a < testigo && testigo < publica);
         assert!(caso_3a.contains("return true;") && !caso_3a.contains(".store("));
         let espejo = punto(transicion, "saldo_relevo.store(balance.to_bits(),")?;
-        let siembra = punto(transicion, "arena_relevo.config.base_capital.store(balance,")?;
+        let siembra = punto(
+            transicion,
+            "arena_relevo.config.base_capital.store(balance,",
+        )?;
         let db = punto(transicion, "db_relevo.try_send((balance, 0.0))")?;
         assert!(publica < espejo && espejo < siembra && siembra < db);
         assert!(!transicion.contains("unified_capital.store("));
         assert!(!transicion.contains("saldo_aceptado("));
         let puente = include_str!("../src/puente_cuenta.rs");
-        let admision = bloque(puente, "pub(crate) fn observar_rest_de_sesion_con_ticket", "/// Evento del stream")?;
+        let admision = bloque(
+            puente,
+            "pub(crate) fn observar_rest_de_sesion_con_ticket",
+            "/// Evento del stream",
+        )?;
         let rechazo = punto(admision, "e.rechazo_3a = l.rechazo_arranque.is_some()")?;
         let freno = rechazo + punto(&admision[rechazo..], "self.notificar(&e);")?;
         let relevo = punto(admision, "self.completar_relevo_f1(&mut e);")?;
@@ -416,7 +428,11 @@ mod qra_capital_v4d_sesion {
                 ".await;",
             ],
         )?;
-        let helper = tramo(RESINCRONIZADOR, "pub async fn resincronizar_una_vez_f1_con_ticket", "pub struct RestauracionF1")?;
+        let helper = tramo(
+            RESINCRONIZADOR,
+            "pub async fn resincronizar_una_vez_f1_con_ticket",
+            "pub struct RestauracionF1",
+        )?;
         en_orden(
             helper,
             &[

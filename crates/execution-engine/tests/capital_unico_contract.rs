@@ -510,7 +510,10 @@ fn v2_contrato_de_fuente_del_host() {
     // V4F (P1-c): en el mismo paso que el relevo del OMS.
     assert!(host.contains("puente_cuenta.relevar_sesion("));
     assert!(host.contains("puente_rs.plan_rest_f1("));
-    assert!(!host.contains(".fetch_account_balance()"), "el host usa la lectura de cuenta con testigo");
+    assert!(
+        !host.contains(".fetch_account_balance()"),
+        "el host usa la lectura de cuenta con testigo"
+    );
     // V4E (P1-c): con el testigo de la sesion del ejecutor.
     assert!(host.contains("observar_rest_de_sesion(ticket, token_arranque.generation(), &l)"));
     assert!(host.contains("resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket("));

@@ -615,7 +615,9 @@ pub fn datos_margen_rest_v5(cuenta: &CuentaCartera) -> (u64, Option<f64>) {
         )
         .max()
         .unwrap_or_default();
-    let total = (marca_ms > 0).then(|| total_multiactivo_usd(cuenta)).flatten();
+    let total = (marca_ms > 0)
+        .then(|| total_multiactivo_usd(cuenta))
+        .flatten();
     (marca_ms, total)
 }
 

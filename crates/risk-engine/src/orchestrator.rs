@@ -77,7 +77,11 @@ impl<'a> PortfolioOrchestrator<'a> {
         min_notional_simbolo: f64,
     ) -> f64 {
         if self.arena.cartera_uso.load(Ordering::Acquire) {
-            return self.margen_cartera_publicado_para_orden(intent_is_long, min_notional_simbolo, None);
+            return self.margen_cartera_publicado_para_orden(
+                intent_is_long,
+                min_notional_simbolo,
+                None,
+            );
         }
         self.calcular_margen(intent_is_long, min_notional_simbolo, None)
     }
@@ -88,9 +92,16 @@ impl<'a> PortfolioOrchestrator<'a> {
         min_notional_simbolo: f64,
         propia: Option<quantum_arena::dimensionable::ClaveReserva>,
     ) -> f64 {
-        let Some(margen) = self.arena.margen_cartera_publicado() else { return 0.0 };
+        let Some(margen) = self.arena.margen_cartera_publicado() else {
+            return 0.0;
+        };
         self.margen_cartera_para_orden(
-            intent_is_long, min_notional_simbolo, propia, margen.disponible, margen.corte_ms, margen.sesion,
+            intent_is_long,
+            min_notional_simbolo,
+            propia,
+            margen.disponible,
+            margen.corte_ms,
+            margen.sesion,
         )
     }
 
@@ -173,7 +184,8 @@ impl<'a> PortfolioOrchestrator<'a> {
             for (slot, pos) in coin.positions.slots().into_iter().enumerate() {
                 if pos.is_open() {
                     if cartera.as_ref().and_then(|c| c.propia).is_some_and(|r| {
-                        r.coin_id == coin_id && r.slot == slot
+                        r.coin_id == coin_id
+                            && r.slot == slot
                             && r.generation == pos.generation.load(Ordering::Acquire)
                     }) {
                         continue;
@@ -187,7 +199,8 @@ impl<'a> PortfolioOrchestrator<'a> {
                             return true;
                         }
                         let fill_ms = pos.marca_fill_entrada_ms.load(Ordering::Acquire);
-                        fill_ms == 0 || fill_ms >= c.corte_margen_ms
+                        fill_ms == 0
+                            || fill_ms >= c.corte_margen_ms
                             || pos.sesion_fill_entrada.load(Ordering::Acquire) != c.sesion
                     }) {
                         no_reflejado += margin;

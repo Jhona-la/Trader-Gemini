@@ -49,7 +49,11 @@ impl PulsoF1 {
     }
 
     pub(super) fn campos(&self, seq: u64, mono: u64) -> String {
-        let estado = if self.completa { "COMPLETA" } else { "INCOMPLETA" };
+        let estado = if self.completa {
+            "COMPLETA"
+        } else {
+            "INCOMPLETA"
+        };
         let causa = if self.otra { " causa=otra" } else { "" };
         format!("seq={seq} mono={mono} estado={estado}{causa}")
     }

@@ -9,7 +9,8 @@ use execution_engine::{
     },
 };
 use quantum_arena::{
-    dimensionable::ClaveReserva, position::PositionHorizon, state::MargenCarteraPublicado, GlobalArena,
+    dimensionable::ClaveReserva, position::PositionHorizon, state::MargenCarteraPublicado,
+    GlobalArena,
 };
 use quantum_engine::host_oms::{
     cartera::FrenoCartera, comprobar_margen_cartera, GuardaDiariaHost, OmsSession, PasoDelFreno,
@@ -182,8 +183,15 @@ fn cartera5_f2_colateral_siembra_core_y_descuenta_reservas() {
     puente.activar_uso_cartera();
     puente.abrir_socket(puente.era()).expect("handshake");
     puente.activar_cartera_v5();
-    recibir_en(&puente, token.generation(), &cuenta, MARCA, MARCA, Some(MARCA))
-        .expect("REST");
+    recibir_en(
+        &puente,
+        token.generation(),
+        &cuenta,
+        MARCA,
+        MARCA,
+        Some(MARCA),
+    )
+    .expect("REST");
     let motor = FrenoCartera::nuevo(&puente, Arc::new(Mutex::new(c)));
     let espejo = AtomicU64::new(0);
     assert!(motor.publicar_uso_cartera(&oms, &arena, &espejo));
@@ -219,14 +227,17 @@ fn cartera5_f2_incompleta_veta_y_rechaza_una_rest_obsoleta() {
     puente.activar_uso_cartera();
     puente.activar_cartera_v5();
     puente.abrir_socket(puente.era()).expect("handshake");
-    recibir_en(&puente, 0, &cuenta, MARCA, MARCA, Some(MARCA))
-        .expect("REST autorizada");
+    recibir_en(&puente, 0, &cuenta, MARCA, MARCA, Some(MARCA)).expect("REST autorizada");
     assert!(puente.con_capital_cartera(&catalogo(true), |_, _, c| c.is_some()));
     let mut siguiente = cuenta.clone();
     siguiente.corte_cuenta_ms = Some(MARCA + 1);
     let anterior = puente
         .registrar_respuesta_uso_cartera(
-            puente.ticket_uso_cartera(|| MARCA + 1), 0, &siguiente, MARCA + 1, Some(MARCA + 1),
+            puente.ticket_uso_cartera(|| MARCA + 1),
+            0,
+            &siguiente,
+            MARCA + 1,
+            Some(MARCA + 1),
         )
         .expect("registrada antes del corte");
     puente.perdida_socket(puente.era()).expect("corte");
@@ -373,7 +384,11 @@ fn recibir_en(
 ) -> Result<(), String> {
     let ticket = puente.ticket_uso_cartera(|| solicitud);
     let respuesta = puente.registrar_respuesta_uso_cartera(
-        ticket, sesion, cuenta, recepcion, corte_simulado,
+        ticket,
+        sesion,
+        cuenta,
+        recepcion,
+        corte_simulado,
     )?;
     puente.aceptar_uso_cartera(respuesta)
 }
@@ -389,8 +404,18 @@ fn cartera5_r2_h2_retiene_fill_posterior_al_get_hasta_su_imagen_y_sesion() {
     let sesion = 1;
     let a = arena.coins[0].positions.slots()[0];
     assert!(a.open_with_tau_and_fee(
-        true, 100.0, 1.0, margen, MARCA, 101.0, 99.0,
-        PositionHorizon::Continuous, 0.6, 0.7, 1.0, 30_000,
+        true,
+        100.0,
+        1.0,
+        margen,
+        MARCA,
+        101.0,
+        99.0,
+        PositionHorizon::Continuous,
+        0.6,
+        0.7,
+        1.0,
+        30_000,
     ));
     let generation = a.generation.load(Ordering::Acquire);
     let spec = quantum_arena::symbol_registry::try_spec(0).expect("spec");
@@ -407,7 +432,11 @@ fn cartera5_r2_h2_retiene_fill_posterior_al_get_hasta_su_imagen_y_sesion() {
     assert_eq!(libre(corte, sesion), 0.0);
     assert_eq!(libre(fill, sesion), 0.0, "igual marca no acredita el cargo");
     assert_eq!(libre(nueva_imagen, sesion + 1), 0.0, "otra sesión");
-    assert_eq!(libre(nueva_imagen, sesion), margen, "imagen siguiente en la misma sesión");
+    assert_eq!(
+        libre(nueva_imagen, sesion),
+        margen,
+        "imagen siguiente en la misma sesión"
+    );
 }
 
 #[test]
@@ -420,17 +449,23 @@ fn cartera5_r2_h3_el_cuerpo_viejo_preserva_la_perdida_incluso_con_ticket_del_soc
     let viejo = cuenta_en_corte(&leer(1_000.0, 0.0, false, true, Some(900.0), 0.0), MARCA);
     recibir(&puente, 0, &viejo, MARCA + 1).expect("foto inicial");
     let marca_ws = MARCA + 2;
-    puente.observar_cartera_stream(era, socket, &EventoCartera {
-        tiempo_ms: Some(marca_ws),
-        activos: vec![],
-        posiciones: vec![FilaPosicionCartera {
-            clave: ("BTCUSDT".into(), "LONG".into()),
-            margin_asset: Some("USDT".into()),
-            cantidad: Some(1.0),
-            upnl: Some(-10.0),
-            marca_ms: Some(marca_ws),
-        }],
-    }).expect("pérdida de WS");
+    puente
+        .observar_cartera_stream(
+            era,
+            socket,
+            &EventoCartera {
+                tiempo_ms: Some(marca_ws),
+                activos: vec![],
+                posiciones: vec![FilaPosicionCartera {
+                    clave: ("BTCUSDT".into(), "LONG".into()),
+                    margin_asset: Some("USDT".into()),
+                    cantidad: Some(1.0),
+                    upnl: Some(-10.0),
+                    marca_ms: Some(marca_ws),
+                }],
+            },
+        )
+        .expect("pérdida de WS");
     let c = catalogo(false);
     assert_eq!(puente.observacion_cartera(&c).unwrap().equity, Some(990.0));
     assert_eq!(
@@ -443,7 +478,8 @@ fn cartera5_r2_h3_el_cuerpo_viejo_preserva_la_perdida_incluso_con_ticket_del_soc
     puente.abrir_socket(era).expect("socket nuevo");
     assert!(recibir(&puente, 0, &viejo, marca_ws + 2).is_err());
     let mut correcta = cuenta_en_corte(
-        &leer(1_000.0, 0.0, false, true, Some(890.0), -10.0), marca_ws + 1,
+        &leer(1_000.0, 0.0, false, true, Some(890.0), -10.0),
+        marca_ws + 1,
     );
     correcta["positions"][0]["updateTime"] = json!(marca_ws);
     let mut sin_corte = correcta.clone();
@@ -453,19 +489,28 @@ fn cartera5_r2_h3_el_cuerpo_viejo_preserva_la_perdida_incluso_con_ticket_del_soc
     futura["updateTime"] = json!(marca_ws + 3);
     assert!(recibir(&puente, 0, &futura, marca_ws + 2).is_err());
     recibir(&puente, 0, &correcta, marca_ws + 2).expect("imagen reconciliada");
-    assert_eq!(puente.con_capital_cartera(&c, |_, _, cap| cap.unwrap().equity), 990.0);
+    assert_eq!(
+        puente.con_capital_cartera(&c, |_, _, cap| cap.unwrap().equity),
+        990.0
+    );
     let vigente = puente.socket();
-    puente.observar_cartera_stream(era, vigente, &EventoCartera {
-        tiempo_ms: Some(marca_ws + 1),
-        activos: vec![],
-        posiciones: vec![FilaPosicionCartera {
-            clave: ("BTCUSDT".into(), "LONG".into()),
-            margin_asset: Some("USDT".into()),
-            cantidad: Some(1.0),
-            upnl: Some(-20.0),
-            marca_ms: Some(marca_ws + 1),
-        }],
-    }).expect("evento a la misma marca del cuerpo");
+    puente
+        .observar_cartera_stream(
+            era,
+            vigente,
+            &EventoCartera {
+                tiempo_ms: Some(marca_ws + 1),
+                activos: vec![],
+                posiciones: vec![FilaPosicionCartera {
+                    clave: ("BTCUSDT".into(), "LONG".into()),
+                    margin_asset: Some("USDT".into()),
+                    cantidad: Some(1.0),
+                    upnl: Some(-20.0),
+                    marca_ms: Some(marca_ws + 1),
+                }],
+            },
+        )
+        .expect("evento a la misma marca del cuerpo");
     assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
 }
 
@@ -485,7 +530,11 @@ fn cartera5_r2_h4_wallet_sigue_al_bid_si_la_equity_nativa_cruza_a_negativa() {
     assert_eq!(inicial.saldo_bruto, 1_000.0);
     assert_eq!(despues.saldo_bruto, inicial.saldo_bruto);
     perdida["positions"][0]["unrealizedProfit"] = json!("20");
-    let recortada = arrancar(&parse_account_cartera_uso(&perdida.to_string()).unwrap(), &c).unwrap();
+    let recortada = arrancar(
+        &parse_account_cartera_uso(&perdida.to_string()).unwrap(),
+        &c,
+    )
+    .unwrap();
     assert_eq!(recortada.saldo_bruto, recortada.equity);
     assert_eq!(recortada.equity, 20.0);
 }
@@ -544,8 +593,18 @@ fn cartera5_r2_h6_cargo_nativo_requiere_marca_del_activo_y_deduplica() {
     assert!(operable());
     puente.observar_comision_nativa_uso(era, socket, "BTC", trade, Some(0.25), Some(fill));
     assert!(operable(), "repetición ya incluida");
-    puente.observar_comision_nativa_uso(era, socket, "BTC", ("BTCUSDT", 2, 2), Some(0.25), Some(fill + 3));
-    assert!(!operable(), "cargo de cierre capturado por la misma ruta de TRADE");
+    puente.observar_comision_nativa_uso(
+        era,
+        socket,
+        "BTC",
+        ("BTCUSDT", 2, 2),
+        Some(0.25),
+        Some(fill + 3),
+    );
+    assert!(
+        !operable(),
+        "cargo de cierre capturado por la misma ruta de TRADE"
+    );
 }
 
 #[test]
@@ -591,7 +650,14 @@ fn cartera5_r2_h6_cargo_inelegible_veta_solo_cuando_puede_reducir_la_base() {
     puente.observar_comision_nativa_uso(era, socket, "BTC", id, Some(0.75), Some(fill));
     puente.observar_comision_nativa_uso(era, socket, "btc", id, Some(0.75), Some(fill));
     assert!(operable(), "crédito excluido y un solo cargo");
-    puente.observar_comision_nativa_uso(era, socket, "BTC", ("BTCUSDT", 2, 2), Some(0.5), Some(fill));
+    puente.observar_comision_nativa_uso(
+        era,
+        socket,
+        "BTC",
+        ("BTCUSDT", 2, 2),
+        Some(0.5),
+        Some(fill),
+    );
     assert!(!operable(), "los cargos distintos sí pueden crear deuda");
 }
 
@@ -602,8 +668,8 @@ fn cartera5_r3_m06_reconexion_exige_anterioridad_del_ticket_y_origen() {
     puente.activar_cartera_v5();
     let era = puente.era();
     puente.abrir_socket(era).unwrap();
-    let mut cuenta = parse_account_cartera_uso(&leer(1_000.0, 0.0, false, true, Some(900.0), 0.0))
-        .unwrap();
+    let mut cuenta =
+        parse_account_cartera_uso(&leer(1_000.0, 0.0, false, true, Some(900.0), 0.0)).unwrap();
     recibir_en(&puente, 0, &cuenta, MARCA, MARCA, Some(MARCA)).unwrap();
     puente.perdida_socket(era).unwrap();
     puente.abrir_socket(era).unwrap();
@@ -612,11 +678,17 @@ fn cartera5_r3_m06_reconexion_exige_anterioridad_del_ticket_y_origen() {
     let viejo = MARCA + 2;
     cuenta.corte_cuenta_ms = Some(viejo);
     let rechazo = Err("CARTERA_REST_CORTE_NO_ACREDITADO".into());
-    assert_eq!(recibir_en(&puente, 0, &cuenta, solicitud, recepcion, Some(viejo)), rechazo);
+    assert_eq!(
+        recibir_en(&puente, 0, &cuenta, solicitud, recepcion, Some(viejo)),
+        rechazo
+    );
     cuenta.corte_cuenta_ms = Some(solicitud);
     let c = catalogo(false);
     for origen in [None, Some(recepcion)] {
-        assert_eq!(recibir_en(&puente, 0, &cuenta, solicitud, recepcion, origen), rechazo);
+        assert_eq!(
+            recibir_en(&puente, 0, &cuenta, solicitud, recepcion, origen),
+            rechazo
+        );
         assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
     }
     recibir_en(&puente, 0, &cuenta, solicitud, recepcion, Some(solicitud)).unwrap();
@@ -646,7 +718,13 @@ fn cartera5_r3_m08_veto_y_mutacion_en_empate() {
     puente.rechazar_respuesta_uso_cartera(&rechazo_vigente, 0);
     assert_eq!(recibir(&puente, 0, &siguiente, MARCA + 5), rechazo);
     assert!(!operable());
-    recibir(&puente, 0, &cuenta_en_corte(&cuerpo.to_string(), MARCA + 6), MARCA + 6).unwrap();
+    recibir(
+        &puente,
+        0,
+        &cuenta_en_corte(&cuerpo.to_string(), MARCA + 6),
+        MARCA + 6,
+    )
+    .unwrap();
     assert!(operable());
 }
 
@@ -666,21 +744,30 @@ fn cartera5_r3_m09_incompleta_aplica_pasivo_inelegible() {
     let sin_posicion = puente.observacion_cartera(&c).unwrap();
     assert!(!sin_posicion.completa);
     assert_eq!(sin_posicion.equity, Some(300.0));
-    puente.observar_cartera_stream(era, socket, &EventoCartera {
-        tiempo_ms: Some(MARCA + 3),
-        activos: vec![],
-        posiciones: vec![FilaPosicionCartera {
-            clave: ("BTCUSD".into(), "LONG".into()),
-            margin_asset: Some("BTC".into()),
-            cantidad: Some(1.0),
-            upnl: Some(-2.0),
-            marca_ms: None,
-        }],
-    }).unwrap();
+    puente
+        .observar_cartera_stream(
+            era,
+            socket,
+            &EventoCartera {
+                tiempo_ms: Some(MARCA + 3),
+                activos: vec![],
+                posiciones: vec![FilaPosicionCartera {
+                    clave: ("BTCUSD".into(), "LONG".into()),
+                    margin_asset: Some("BTC".into()),
+                    cantidad: Some(1.0),
+                    upnl: Some(-2.0),
+                    marca_ms: None,
+                }],
+            },
+        )
+        .unwrap();
     let parcial = puente.observacion_cartera(&c).unwrap();
     assert!(!parcial.completa);
     assert_eq!(parcial.equity, Some(100.0));
-    assert_eq!(puente.observacion_cartera(&catalogo(false)).unwrap().equity, None);
+    assert_eq!(
+        puente.observacion_cartera(&catalogo(false)).unwrap().equity,
+        None
+    );
     assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
 }
 
@@ -705,8 +792,10 @@ fn cartera5_r3_m12_ws_sin_reloj_conserva_perdida_y_t_cero_usa_e() {
         let c = catalogo(false);
         assert_eq!(puente.observacion_cartera(&c).unwrap().equity, Some(800.0));
         let streamer = UserDataStreamer::new(
-            BinanceClient::new(String::new(), true), Arc::new(OrderRegistry::new()),
-        ).with_puente(Arc::clone(&puente));
+            BinanceClient::new(String::new(), true),
+            Arc::new(OrderRegistry::new()),
+        )
+        .with_puente(Arc::clone(&puente));
         let mut evento = marcas;
         evento["e"] = json!("ACCOUNT_UPDATE");
         evento["a"] = json!({
@@ -727,17 +816,38 @@ fn cartera5_r3_m03_lectura_coherente_con_publicacion_intercalada() {
     registrar_spec_del_slot_cero();
     let arena = arena();
     arena.cartera_uso.store(true, Ordering::Release);
-    let anterior = MargenCarteraPublicado { disponible: 20.0, corte_ms: MARCA + 2, sesion: 1 };
-    let sucesora = MargenCarteraPublicado { disponible: 0.0, corte_ms: MARCA + 5, sesion: 1 };
+    let anterior = MargenCarteraPublicado {
+        disponible: 20.0,
+        corte_ms: MARCA + 2,
+        sesion: 1,
+    };
+    let sucesora = MargenCarteraPublicado {
+        disponible: 0.0,
+        corte_ms: MARCA + 5,
+        sesion: 1,
+    };
     let pos = arena.coins[0].positions.slots()[0];
     assert!(pos.open_with_tau_and_fee(
-        true, 100.0, 1.0, anterior.disponible, MARCA, 101.0, 99.0,
-        PositionHorizon::Continuous, 0.6, 0.7, 1.0, 30_000,
+        true,
+        100.0,
+        1.0,
+        anterior.disponible,
+        MARCA,
+        101.0,
+        99.0,
+        PositionHorizon::Continuous,
+        0.6,
+        0.7,
+        1.0,
+        30_000,
     ));
     let generation = pos.generation.load(Ordering::Acquire);
-    pos.confirmar_llenado_generation(generation, 1.0, &arena.used_margin).unwrap();
+    pos.confirmar_llenado_generation(generation, 1.0, &arena.used_margin)
+        .unwrap();
     pos.acreditar_margen_generation(generation, MARCA + 3, anterior.sesion);
-    let minimo = quantum_arena::symbol_registry::try_spec(0).unwrap().min_notional;
+    let minimo = quantum_arena::symbol_registry::try_spec(0)
+        .unwrap()
+        .min_notional;
     arena.publicar_margen_cartera(Some(anterior));
     let leido = Barrier::new(2);
     let publicado = Barrier::new(2);
@@ -749,9 +859,17 @@ fn cartera5_r3_m03_lectura_coherente_con_publicacion_intercalada() {
             assert_eq!(muestra, Some(anterior));
             let muestra = muestra.unwrap();
             let orq = PortfolioOrchestrator::new(&arena);
-            assert_eq!(orq.margen_cartera_para_orden(
-                true, minimo, None, muestra.disponible, muestra.corte_ms, muestra.sesion,
-            ), 0.0);
+            assert_eq!(
+                orq.margen_cartera_para_orden(
+                    true,
+                    minimo,
+                    None,
+                    muestra.disponible,
+                    muestra.corte_ms,
+                    muestra.sesion,
+                ),
+                0.0
+            );
             assert_eq!(orq.available_margin_headroom(true, minimo), 0.0);
         });
         leido.wait();
@@ -759,7 +877,10 @@ fn cartera5_r3_m03_lectura_coherente_con_publicacion_intercalada() {
         publicado.wait();
     });
     let orq = PortfolioOrchestrator::new(&arena);
-    arena.publicar_margen_cartera(Some(MargenCarteraPublicado { disponible: 20.0, ..sucesora }));
+    arena.publicar_margen_cartera(Some(MargenCarteraPublicado {
+        disponible: 20.0,
+        ..sucesora
+    }));
     assert_eq!(orq.available_margin_headroom(true, minimo), 20.0);
     arena.publicar_margen_cartera(None);
     assert_eq!(orq.available_margin_headroom(true, minimo), 0.0);
@@ -771,13 +892,14 @@ fn cartera5_r3_m14_semilla_fija_barrera_sin_acreditar_margen() {
     puente.activar_uso_cartera();
     puente.activar_cartera_v5();
     let c = catalogo(false);
-    let mut cuenta = parse_account_cartera_uso(&leer(100.0, 0.0, false, true, Some(80.0), 0.0)).unwrap();
+    let mut cuenta =
+        parse_account_cartera_uso(&leer(100.0, 0.0, false, true, Some(80.0), 0.0)).unwrap();
     for fila in &mut cuenta.cuenta.activos {
         fila.update_time = Some(MARCA / 2);
     }
-    let semilla = puente.aceptar_semilla_uso_cartera(
-        puente.ticket_uso_cartera(|| MARCA), 0, &cuenta, MARCA, &c,
-    ).unwrap();
+    let semilla = puente
+        .aceptar_semilla_uso_cartera(puente.ticket_uso_cartera(|| MARCA), 0, &cuenta, MARCA, &c)
+        .unwrap();
     assert_eq!((semilla.disponible, semilla.corte_margen_ms), (None, 0));
     puente.abrir_socket(puente.era()).unwrap();
     assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
@@ -1097,7 +1219,10 @@ fn cartera5_r5_primera_foto_sin_elegibilidad_no_acredita_cero() {
     puente.activar_cartera_v5();
     puente.abrir_socket(puente.era()).unwrap();
     let mut cuerpo = cuenta_en_corte(&leer(300.0, 0.0, false, true, Some(100.0), 0.0), MARCA);
-    cuerpo["assets"][0].as_object_mut().unwrap().remove("marginAvailable");
+    cuerpo["assets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("marginAvailable");
     recibir(&puente, 0, &cuerpo, MARCA).unwrap();
     let c = catalogo(false);
     let obs = puente.observacion_cartera(&c).unwrap();
@@ -1125,16 +1250,29 @@ fn cartera5_r5_elegibilidad_ausente_en_activo_acreditado_no_mide_cero() {
         );
 
         cuerpo["updateTime"] = json!(MARCA + 1);
-        cuerpo["assets"][fila].as_object_mut().unwrap().remove("marginAvailable");
+        cuerpo["assets"][fila]
+            .as_object_mut()
+            .unwrap()
+            .remove("marginAvailable");
         recibir(&puente, 0, &cuerpo, MARCA + 1).unwrap();
         let parcial = puente.observacion_cartera(&c).unwrap();
         assert_eq!(
-            (parcial.completa, parcial.techo, parcial.equity, parcial.saldo_cartera),
+            (
+                parcial.completa,
+                parcial.techo,
+                parcial.equity,
+                parcial.saldo_cartera
+            ),
             (false, Some(300.0), None, None)
         );
         let activo = cuerpo["assets"][fila]["asset"].as_str().unwrap();
         assert_eq!(
-            parcial.activos.iter().find(|a| a.activo == activo).unwrap().valor_usdt,
+            parcial
+                .activos
+                .iter()
+                .find(|a| a.activo == activo)
+                .unwrap()
+                .valor_usdt,
             None
         );
         assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
@@ -1176,7 +1314,10 @@ fn cartera5_r5_elegible_con_deuda_o_perdida_exige_fx_actual() {
             puente.perdida_socket(era).unwrap();
             let socket = puente.abrir_socket(era).unwrap();
             let sin_fx = catalogo(false);
-            assert_eq!(puente.observacion_cartera(&sin_fx).unwrap().equity, Some(300.0));
+            assert_eq!(
+                puente.observacion_cartera(&sin_fx).unwrap().equity,
+                Some(300.0)
+            );
 
             let mut evento = EventoCartera {
                 tiempo_ms: Some(MARCA + 1),
@@ -1184,10 +1325,13 @@ fn cartera5_r5_elegible_con_deuda_o_perdida_exige_fx_actual() {
                 posiciones: vec![],
             };
             if deuda {
-                evento.activos.push(("BTC".into(), FilaSaldoActivo {
-                    wallet_balance: Some(-2.0),
-                    ..Default::default()
-                }));
+                evento.activos.push((
+                    "BTC".into(),
+                    FilaSaldoActivo {
+                        wallet_balance: Some(-2.0),
+                        ..Default::default()
+                    },
+                ));
             } else {
                 evento.posiciones.push(FilaPosicionCartera {
                     clave: ("BTCUSD".into(), "LONG".into()),
@@ -1197,7 +1341,9 @@ fn cartera5_r5_elegible_con_deuda_o_perdida_exige_fx_actual() {
                     marca_ms: None,
                 });
             }
-            puente.observar_cartera_stream(era, socket, &evento).unwrap();
+            puente
+                .observar_cartera_stream(era, socket, &evento)
+                .unwrap();
             let obs = puente.observacion_cartera(&sin_fx).unwrap();
             assert_eq!(
                 (obs.completa, obs.equity, obs.techo),
@@ -1205,7 +1351,10 @@ fn cartera5_r5_elegible_con_deuda_o_perdida_exige_fx_actual() {
                 "BTC inicial={btc}, deuda={deuda}"
             );
             let esperada = usdt + (if deuda { -2.0 } else { btc - 2.0 }) * 100.0;
-            assert_eq!(puente.observacion_cartera(&c).unwrap().equity, Some(esperada));
+            assert_eq!(
+                puente.observacion_cartera(&c).unwrap().equity,
+                Some(esperada)
+            );
             assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
         }
     }
@@ -1229,17 +1378,23 @@ fn cartera5_r5_elegible_con_importe_invalido_no_usa_el_techo_aun_con_fx() {
             recibir(&puente, 0, &cuerpo, MARCA).unwrap();
             let c = catalogo_con_bid_btc(Some(100.0));
             assert_eq!(puente.observacion_cartera(&c).unwrap().equity, Some(300.0));
-            puente.observar_cartera_stream(era, socket, &EventoCartera {
-                tiempo_ms: Some(MARCA + 1),
-                activos: vec![],
-                posiciones: vec![FilaPosicionCartera {
-                    clave: (simbolo.into(), "LONG".into()),
-                    margin_asset: Some(activo.into()),
-                    cantidad,
-                    upnl,
-                    marca_ms: None,
-                }],
-            }).unwrap();
+            puente
+                .observar_cartera_stream(
+                    era,
+                    socket,
+                    &EventoCartera {
+                        tiempo_ms: Some(MARCA + 1),
+                        activos: vec![],
+                        posiciones: vec![FilaPosicionCartera {
+                            clave: (simbolo.into(), "LONG".into()),
+                            margin_asset: Some(activo.into()),
+                            cantidad,
+                            upnl,
+                            marca_ms: None,
+                        }],
+                    },
+                )
+                .unwrap();
             let obs = puente.observacion_cartera(&c).unwrap();
             assert_eq!(
                 (obs.completa, obs.equity, obs.techo, obs.saldo_cartera),
@@ -1264,21 +1419,35 @@ fn cartera5_r5_elegible_con_wallet_invalido_deja_saldo_y_equity_indeterminados()
         let c = catalogo_con_bid_btc(Some(100.0));
         assert_eq!(puente.observacion_cartera(&c).unwrap().equity, Some(300.0));
         if let Some(wb) = wallet {
-            puente.observar_cartera_stream(era, socket, &EventoCartera {
-                tiempo_ms: Some(MARCA + 1),
-                activos: vec![("BTC".into(), FilaSaldoActivo {
-                    wallet_balance: Some(wb),
-                    ..Default::default()
-                })],
-                posiciones: vec![],
-            }).unwrap();
+            puente
+                .observar_cartera_stream(
+                    era,
+                    socket,
+                    &EventoCartera {
+                        tiempo_ms: Some(MARCA + 1),
+                        activos: vec![(
+                            "BTC".into(),
+                            FilaSaldoActivo {
+                                wallet_balance: Some(wb),
+                                ..Default::default()
+                            },
+                        )],
+                        posiciones: vec![],
+                    },
+                )
+                .unwrap();
         } else {
             // Un WS parcial conserva el campo previo. La semilla sí sustituye la fila.
             let mut sin_wallet = cuerpo;
-            sin_wallet["assets"][1].as_object_mut().unwrap().remove("walletBalance");
+            sin_wallet["assets"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("walletBalance");
             let cuenta = parse_account_cartera_uso(&sin_wallet.to_string()).unwrap();
             let ticket = puente.ticket_uso_cartera(|| MARCA + 1);
-            assert!(puente.aceptar_semilla_uso_cartera(ticket, 0, &cuenta, MARCA + 1, &c).is_err());
+            assert!(puente
+                .aceptar_semilla_uso_cartera(ticket, 0, &cuenta, MARCA + 1, &c)
+                .is_err());
         }
         let obs = puente.observacion_cartera(&c).unwrap();
         assert_eq!(
@@ -1350,7 +1519,10 @@ fn cartera5_r5_ef3_publicacion_guarda_libro_margen_y_veto_secuencial() {
     arena.pico_capital.store(EQUITY, Ordering::Release);
     arena.pico_pendiente.store(false, Ordering::Release);
     arena.pico_ilegible.store(false, Ordering::Release);
-    arena.config.global_max_drawdown.store(DRAWDOWN, Ordering::Release);
+    arena
+        .config
+        .global_max_drawdown
+        .store(DRAWDOWN, Ordering::Release);
     let freno = Arc::new(FrenoCartera::nuevo(
         &puente,
         Arc::new(Mutex::new(catalogo(false))),
@@ -1360,11 +1532,17 @@ fn cartera5_r5_ef3_publicacion_guarda_libro_margen_y_veto_secuencial() {
     puente.vincular_uso_cartera(move || arena_veto.publicar_margen_cartera(None));
     let era = puente.era();
     puente.abrir_socket(era).unwrap();
-    let cuerpo = cuenta_en_corte(&leer(EQUITY, 0.0, false, true, Some(DISPONIBLE), 0.0), MARCA);
+    let cuerpo = cuenta_en_corte(
+        &leer(EQUITY, 0.0, false, true, Some(DISPONIBLE), 0.0),
+        MARCA,
+    );
     recibir(&puente, token.generation(), &cuerpo, MARCA).unwrap();
     let espejo = AtomicU64::new(0);
     assert!(freno.publicar_uso_cartera(&oms, &arena, &espejo));
-    assert_eq!(arena.margen_cartera_publicado().unwrap().disponible, DISPONIBLE);
+    assert_eq!(
+        arena.margen_cartera_publicado().unwrap().disponible,
+        DISPONIBLE
+    );
 
     let pos = arena.coins[0].positions.slots()[0];
     assert!(pos.open_with_tau_and_fee(
@@ -1405,7 +1583,9 @@ fn cartera5_r5_ef3_publicacion_guarda_libro_margen_y_veto_secuencial() {
     let dir = std::env::temp_dir().join(format!("cartera5_ef3_{}_{sufijo}", std::process::id()));
     std::fs::create_dir(&dir).expect("directorio privado del fixture EF-3");
     let guarda = Arc::new(GuardaDiariaHost::recuperar_cartera(
-        7, dir.join("diaria.txt"), reloj_diario,
+        7,
+        dir.join("diaria.txt"),
+        reloj_diario,
     ));
     guarda.publicar_evidencia(vec![(0.0, 0.0)]);
     guarda.observar(EQUITY, EQUITY, DRAWDOWN).1.unwrap();
@@ -1415,14 +1595,18 @@ fn cartera5_r5_ef3_publicacion_guarda_libro_margen_y_veto_secuencial() {
     persistencia.unwrap();
     assert!(oms.vincular_guarda_diaria(guarda));
 
-    let clave_ajena = ClaveReserva { generation: generation + 1, ..clave };
+    let clave_ajena = ClaveReserva {
+        generation: generation + 1,
+        ..clave
+    };
     assert_eq!(
         oms.entrega_vigente(&token, &arena, Some(clave_ajena)),
         Err("capital revision changed since the decision".into())
     );
     assert_eq!(oms.entrega_vigente(&token, &arena, Some(clave)), Ok(()));
     // Conserva la reserva y encarece la orden por encima del margen publicado.
-    pos.margin_used.store(DISPONIBLE + MARGEN, Ordering::Release);
+    pos.margin_used
+        .store(DISPONIBLE + MARGEN, Ordering::Release);
     assert_eq!(
         oms.entrega_vigente(&token, &arena, Some(clave)),
         Err("CARTERA_MARGEN_INSUFICIENTE".into())
@@ -1474,7 +1658,10 @@ fn cartera5_r6_elegibilidad_ausente_con_credito_upnl_no_mide_cero() {
             MARCA
         };
         let fila = if activo == "BTC" { 1 } else { 0 };
-        cuerpo["assets"][fila].as_object_mut().unwrap().remove("marginAvailable");
+        cuerpo["assets"][fila]
+            .as_object_mut()
+            .unwrap()
+            .remove("marginAvailable");
         cuerpo["updateTime"] = json!(marca);
         recibir(&puente, 0, &cuerpo, marca).unwrap();
 
@@ -1486,7 +1673,11 @@ fn cartera5_r6_elegibilidad_ausente_con_credito_upnl_no_mide_cero() {
                 "activo {activo}, previa {con_previa}"
             );
             assert_eq!(
-                obs.activos.iter().find(|a| a.activo == activo).unwrap().valor_usdt,
+                obs.activos
+                    .iter()
+                    .find(|a| a.activo == activo)
+                    .unwrap()
+                    .valor_usdt,
                 None
             );
             assert!(puente.con_capital_cartera(&catalogo, |_, _, cap| cap.is_none()));
@@ -1533,19 +1724,27 @@ fn cartera5_r6_credito_sin_permiso_en_activo_previo_cero_o_nuevo_no_mide_cero() 
                 fila["updateTime"] = json!(marca);
             }
             if permiso.is_none() {
-                foto["assets"][1].as_object_mut().unwrap().remove("marginAvailable");
+                foto["assets"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("marginAvailable");
             }
             recibir(&puente, 0, &foto, marca).unwrap();
             let obs = puente.observacion_cartera(&c).unwrap();
             assert_eq!(
-                (obs.equity, obs.saldo_cartera), (equity, saldo),
+                (obs.equity, obs.saldo_cartera),
+                (equity, saldo),
                 "USDT {usdt}, BTC {btc}, PnL {pnl}, permiso {permiso:?}, bid {bid:?}"
             );
             if permiso.is_none() {
                 assert!(!obs.completa);
                 assert_eq!(obs.techo, Some(300.0));
                 assert_eq!(
-                    obs.activos.iter().find(|a| a.activo == "BTC").unwrap().valor_usdt,
+                    obs.activos
+                        .iter()
+                        .find(|a| a.activo == "BTC")
+                        .unwrap()
+                        .valor_usdt,
                     None
                 );
                 assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
@@ -1592,7 +1791,10 @@ fn cartera5_r6_ws_activo_nuevo_distingue_wallet_y_upnl() {
             .map(|(activo, wallet)| {
                 (
                     activo.into(),
-                    FilaSaldoActivo { wallet_balance: Some(wallet), ..Default::default() },
+                    FilaSaldoActivo {
+                        wallet_balance: Some(wallet),
+                        ..Default::default()
+                    },
                 )
             })
             .collect();
@@ -1600,7 +1802,11 @@ fn cartera5_r6_ws_activo_nuevo_distingue_wallet_y_upnl() {
             .observar_cartera_stream(
                 era,
                 socket,
-                &EventoCartera { tiempo_ms: Some(MARCA + 1), activos, posiciones },
+                &EventoCartera {
+                    tiempo_ms: Some(MARCA + 1),
+                    activos,
+                    posiciones,
+                },
             )
             .unwrap();
         let obs = puente.observacion_cartera(&c).unwrap();
@@ -1609,7 +1815,11 @@ fn cartera5_r6_ws_activo_nuevo_distingue_wallet_y_upnl() {
             (false, Some(300.0), None, saldo)
         );
         assert_eq!(
-            obs.activos.iter().find(|a| a.activo == "USDC").unwrap().valor_usdt,
+            obs.activos
+                .iter()
+                .find(|a| a.activo == "USDC")
+                .unwrap()
+                .valor_usdt,
             None
         );
         assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
@@ -1960,7 +2170,10 @@ fn cartera5_r7_foto_completa_renueva_juntas_las_referencias() {
         (MARCA + 3, 400.0, Some(500.0), Some(400.0)),
     ] {
         let mut foto = cartera5_r7_foto(usdt, 1.0, 100.0, marca);
-        foto["assets"][1].as_object_mut().unwrap().remove("marginAvailable");
+        foto["assets"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("marginAvailable");
         recibir(&puente, 0, &foto, marca).unwrap();
         let obs = puente.observacion_cartera(&c).unwrap();
         assert_eq!(

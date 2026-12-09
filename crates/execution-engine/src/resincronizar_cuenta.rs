@@ -14,7 +14,8 @@
 use crate::colateral_index::{CatalogoColateral, PrecioColateral};
 use crate::execution_evidence::CuentaCartera;
 use crate::puente_cuenta::{
-    LecturaCartera, LecturaCuenta, MargenRestV5, Observacion, ObservacionCartera, PuenteCuenta, Ticket,
+    LecturaCartera, LecturaCuenta, MargenRestV5, Observacion, ObservacionCartera, PuenteCuenta,
+    Ticket,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -81,7 +82,8 @@ pub async fn resincronizar_una_vez_f1<F>(
 where
     F: Future<Output = Result<(LecturaCuenta, Option<CuentaCartera>, Instant), String>>,
 {
-    resincronizar_una_vez_f1_con_ticket(puente, puente.ticket(), sesion, lectura, tope, publicar).await
+    resincronizar_una_vez_f1_con_ticket(puente, puente.ticket(), sesion, lectura, tope, publicar)
+        .await
 }
 
 /// Ejecuta el plan F1 con el ticket fijado al decidir que hacía falta el GET.
@@ -103,9 +105,9 @@ where
     };
     // El cero explícito de 3a también entra: es el plano de seguridad.
     // V4B: el motivo sale con la fuente y la marca del saldo (REST no trae E).
-    let cuerpo_f1_completo = cuenta.as_ref().is_some_and(|cuenta| {
-        exposicion_f1(&LecturaCartera::from(cuenta)).is_some()
-    });
+    let cuerpo_f1_completo = cuenta
+        .as_ref()
+        .is_some_and(|cuenta| exposicion_f1(&LecturaCartera::from(cuenta)).is_some());
     // Conserva las anclas literales de capital_v4d/v4e/v4f.
     #[rustfmt::skip]
     let (obs, sello) = puente.observar_rest_de_sesion_con_ticket(
@@ -118,8 +120,11 @@ where
     puente
         .con_era_vigente(ticket.era(), |vigente| publicar(&vigente.unwrap_or(obs)))
         .ok_or_else(|| "la era cambió durante la lectura".to_string())?;
-    let evidencia = sello.zip(cuenta)
-        .map(|(sello, cuenta)| CuentaAdmitidaF1 { sello, cuenta, recibido });
+    let evidencia = sello.zip(cuenta).map(|(sello, cuenta)| CuentaAdmitidaF1 {
+        sello,
+        cuenta,
+        recibido,
+    });
     if let Some(evidencia) = evidencia.as_ref() {
         puente.incorporar_rest_operativa_f1(evidencia.sello, &evidencia.cuenta, evidencia.recibido);
     }
@@ -139,7 +144,11 @@ fn exposicion_f1(lectura: &LecturaCartera) -> Option<BTreeMap<&str, (f64, bool)>
     let mut exposicion = BTreeMap::new();
     for (activo, fila) in &lectura.activos {
         let wallet = fila.wallet_balance.filter(|w| w.is_finite())?;
-        if activo.is_empty() || exposicion.insert(activo.as_str(), (wallet, wallet != 0.0)).is_some() {
+        if activo.is_empty()
+            || exposicion
+                .insert(activo.as_str(), (wallet, wallet != 0.0))
+                .is_some()
+        {
             return None;
         }
     }
@@ -156,7 +165,11 @@ fn exposicion_f1(lectura: &LecturaCartera) -> Option<BTreeMap<&str, (f64, bool)>
         }
         let upnl = fila.upnl.filter(|v| v.is_finite())?;
         let mut margenes = exposicion.iter_mut().filter(|(activo, _)| {
-            crate::puente_cuenta::margen_en_activo(&fila.clave.0, fila.margin_asset.as_deref(), activo)
+            crate::puente_cuenta::margen_en_activo(
+                &fila.clave.0,
+                fila.margin_asset.as_deref(),
+                activo,
+            )
         });
         let (_, (saldo, necesita_fx)) = margenes.next()?;
         if margenes.next().is_some() {
@@ -176,14 +189,17 @@ fn cubre_f1(
     catalogo: &CatalogoColateral,
     ahora: Instant,
 ) -> bool {
-    exposicion.iter().try_fold(0.0, |suma, (activo, (nativo, necesario))| {
-        if !*necesario {
-            return Some(suma);
-        }
-        let valor = catalogo.valor_usdt_en(activo, *nativo, ahora)?;
-        let total = suma + valor;
-        total.is_finite().then_some(total)
-    }).is_some()
+    exposicion
+        .iter()
+        .try_fold(0.0, |suma, (activo, (nativo, necesario))| {
+            if !*necesario {
+                return Some(suma);
+            }
+            let valor = catalogo.valor_usdt_en(activo, *nativo, ahora)?;
+            let total = suma + valor;
+            total.is_finite().then_some(total)
+        })
+        .is_some()
 }
 
 /// Consume un candidato admitido. La única futura de red aquí es el índice.
@@ -202,8 +218,10 @@ where
     let lectura = LecturaCartera::from(&evidencia.cuenta);
     let exposicion = exposicion_f1(&lectura).ok_or("evidencia B/P incompleta")?;
     let vigente_en = |ahora: Instant| {
-        sigue_host() && ahora.checked_duration_since(evidencia.recibido)
-            .is_some_and(|edad| edad <= Pausa::MAXIMA)
+        sigue_host()
+            && ahora
+                .checked_duration_since(evidencia.recibido)
+                .is_some_and(|edad| edad <= Pausa::MAXIMA)
     };
     if !vigente_en(Instant::now()) || !puente.admite_candidato_rest_f1(evidencia.sello, &lectura) {
         return Err("sello F1 superado antes del índice".into());
@@ -226,17 +244,24 @@ where
             return Err("índice incompleto para el cuerpo admitido".into());
         }
         let margen = evidencia.cuenta.total_margin_balance;
-        let (observacion, ticket) = puente.aceptar_candidato_rest_f1(
-            evidencia.sello,
-            &lectura,
-            &mut actual,
-            con_rest,
-            ahora,
-            || vigente_en(Instant::now()),
-        ).ok_or("sello F1 superado al comprometer el rescate")?;
+        let (observacion, ticket) = puente
+            .aceptar_candidato_rest_f1(
+                evidencia.sello,
+                &lectura,
+                &mut actual,
+                con_rest,
+                ahora,
+                || vigente_en(Instant::now()),
+            )
+            .ok_or("sello F1 superado al comprometer el rescate")?;
         publicar_margen(margen);
         let marca_indice_ms = actual.filas().map(|f| f.marca_exchange_ms).max();
-        Ok(RestauracionF1 { observacion, ticket, marca_indice_ms, margen })
+        Ok(RestauracionF1 {
+            observacion,
+            ticket,
+            marca_indice_ms,
+            margen,
+        })
     };
     {
         let actual = catalogo.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,7 +270,8 @@ where
             return confirmar(actual, None, ahora);
         }
     }
-    let filas = tokio::time::timeout(tope, lectura_index).await
+    let filas = tokio::time::timeout(tope, lectura_index)
+        .await
         .map_err(|_| "assetIndex sin respuesta dentro del tope")??;
     let actual = catalogo.lock().unwrap_or_else(|e| e.into_inner());
     confirmar(actual, Some(filas), Instant::now())
@@ -425,7 +451,13 @@ where
 
 fn evidencia_margen_v5(ticket: Ticket, sesion: u64, cuenta: &CuentaCartera) -> MargenRestV5 {
     let (marca_ms, total_usd) = crate::execution_evidence::datos_margen_rest_v5(cuenta);
-    MargenRestV5 { ticket, sesion, total_usd, marca_ms, recibido: Instant::now() }
+    MargenRestV5 {
+        ticket,
+        sesion,
+        total_usd,
+        marca_ms,
+        recibido: Instant::now(),
+    }
 }
 
 /// Espera entre pasadas: 1 s en reposo; tras un fallo 5 s, doblando hasta 30 s.
@@ -759,10 +791,7 @@ mod r_rest_f1_tests {
             .collect()
     }
 
-    async fn restaurar_h2(
-        puente: &PuenteCuenta,
-        texto: &str,
-    ) -> Result<RestauracionF1, String> {
+    async fn restaurar_h2(puente: &PuenteCuenta, texto: &str) -> Result<RestauracionF1, String> {
         reconectar(puente);
         let (_, evidencia) = resincronizar_una_vez_f1(
             puente,
@@ -803,20 +832,23 @@ mod r_rest_f1_tests {
     async fn r_rest_f1_h2a_posicion_ws_conserva_la_marca_real() {
         for (marca, cantidad, admite) in [(20, "2", true), (9, "1", false)] {
             let puente = PuenteCuenta::new();
-            let mut previa = LecturaCartera::from(&parse_account_cartera(&cuenta("90", 10)).unwrap());
+            let mut previa =
+                LecturaCartera::from(&parse_account_cartera(&cuenta("90", 10)).unwrap());
             let mut posiciones = previa.posiciones.replace(Vec::new()).unwrap();
             posiciones[0].marca_ms = None;
             puente.observar_cartera_rest(&previa);
             let vigente = puente.ticket();
-            puente.observar_cartera_stream(
-                vigente.era(),
-                vigente.socket(),
-                &crate::puente_cuenta::EventoCartera {
-                    tiempo_ms: Some(10),
-                    activos: Vec::new(),
-                    posiciones,
-                },
-            ).unwrap();
+            puente
+                .observar_cartera_stream(
+                    vigente.era(),
+                    vigente.socket(),
+                    &crate::puente_cuenta::EventoCartera {
+                        tiempo_ms: Some(10),
+                        activos: Vec::new(),
+                        posiciones,
+                    },
+                )
+                .unwrap();
 
             let cuerpo = cuenta("90", marca).replace(
                 r#""positionAmt":"1""#,
@@ -840,9 +872,20 @@ mod r_rest_f1_tests {
         assert_eq!(previa.activos[1].update_time, None);
         puente.observar_cartera_rest(&LecturaCartera::from(&previa));
         let nueva = cuenta("90", 20).replace(r#""walletBalance":"0""#, r#""walletBalance":"0.5""#);
-        let foto = restaurar_h2(&puente, &nueva).await.unwrap().observacion.unwrap();
+        let foto = restaurar_h2(&puente, &nueva)
+            .await
+            .unwrap()
+            .observacion
+            .unwrap();
         assert!(foto.completa);
-        assert_eq!(foto.activos.iter().find(|a| a.activo == "BTC").unwrap().saldo, 0.5);
+        assert_eq!(
+            foto.activos
+                .iter()
+                .find(|a| a.activo == "BTC")
+                .unwrap()
+                .saldo,
+            0.5
+        );
     }
 
     #[tokio::test]
@@ -852,8 +895,24 @@ mod r_rest_f1_tests {
             ("cantidad", 10, "2", "BTC", "0", false, false),
             ("colateral", 10, "1", "USDT", "0", false, false),
             ("wallet", 10, "1", "BTC", "0.5", false, false),
-            ("sin marca y cambia cantidad", 0, "2", "BTC", "0", false, false),
-            ("regresiva con cantidad igual", 9, "1", "BTC", "0", false, false),
+            (
+                "sin marca y cambia cantidad",
+                0,
+                "2",
+                "BTC",
+                "0",
+                false,
+                false,
+            ),
+            (
+                "regresiva con cantidad igual",
+                9,
+                "1",
+                "BTC",
+                "0",
+                false,
+                false,
+            ),
             ("sin P[]", 10, "1", "BTC", "0", true, false),
         ] {
             let puente = PuenteCuenta::new();
@@ -874,7 +933,14 @@ mod r_rest_f1_tests {
             if let Ok(foto) = resultado {
                 let foto = foto.observacion.unwrap();
                 assert!(foto.completa);
-                assert_eq!(foto.activos.iter().find(|a| a.activo == "BTC").unwrap().upnl, -2.5);
+                assert_eq!(
+                    foto.activos
+                        .iter()
+                        .find(|a| a.activo == "BTC")
+                        .unwrap()
+                        .upnl,
+                    -2.5
+                );
             }
         }
     }
@@ -913,7 +979,10 @@ mod r_rest_f1_tests {
         assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora - tick_fixture), None);
         assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora), Some(10.0));
         assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora + ventana), Some(10.0));
-        assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora + ventana + tick_fixture), None);
+        assert_eq!(
+            cat.valor_usdt_en("BTC", 1.0, ahora + ventana + tick_fixture),
+            None
+        );
     }
 
     #[tokio::test]
@@ -932,7 +1001,9 @@ mod r_rest_f1_tests {
                 CatalogoColateral::ventana_frescura_ws(0.0),
                 CatalogoColateral::ventana_frescura_rest(),
             ));
-            let pulso_en = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+            let pulso_en = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap();
             if ws {
                 for fila in filas(OrigenPrecio::Mercado, pulso_en) {
                     assert!(catalogo.lock().unwrap().insertar(fila));
@@ -941,7 +1012,11 @@ mod r_rest_f1_tests {
             let (pulso, _) = puente.observacion_cartera_f1_en(&catalogo.lock().unwrap(), pulso_en);
             let pulso = pulso.expect("pulso del corte");
             let btc = |o: &ObservacionCartera| {
-                o.activos.iter().find(|a| a.activo == "BTC").unwrap().valor_usdt
+                o.activos
+                    .iter()
+                    .find(|a| a.activo == "BTC")
+                    .unwrap()
+                    .valor_usdt
             };
             assert!(!pulso.completa);
             assert_eq!(btc(&pulso), ws.then_some(0.0));
@@ -958,7 +1033,9 @@ mod r_rest_f1_tests {
                 },
                 Pausa::PRIMER_FALLO,
                 |_| {},
-            ).await.expect("cuenta operativa admitida");
+            )
+            .await
+            .expect("cuenta operativa admitida");
             let candidato = candidato.expect("sello F1");
             let rc = rescatar_cartera_f1(
                 &puente,
@@ -978,7 +1055,8 @@ mod r_rest_f1_tests {
                 Pausa::PRIMER_FALLO,
                 || true,
                 |margen| margen_publicado.set(margen),
-            ).await;
+            )
+            .await;
 
             assert_eq!(cuenta_get.get(), 1);
             assert_eq!(indice_get.get(), indice_esperado);
@@ -994,10 +1072,15 @@ mod r_rest_f1_tests {
                     assert_eq!(cat.valor_usdt_en("BTC", 1.0, pulso_en), None);
                 }
                 let duplicado = rescatar_cartera_f1(
-                    &puente, &candidato, &catalogo,
+                    &puente,
+                    &candidato,
+                    &catalogo,
                     async { panic!("el duplicado no consulta índice") },
-                    Pausa::PRIMER_FALLO, || true, |_| panic!("doble restauración"),
-                ).await;
+                    Pausa::PRIMER_FALLO,
+                    || true,
+                    |_| panic!("doble restauración"),
+                )
+                .await;
                 assert!(duplicado.is_err());
             } else {
                 assert_eq!(catalogo.lock().unwrap().valor_usdt("BTC", 1.0), None);
@@ -1012,7 +1095,8 @@ mod r_rest_f1_tests {
         let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
         let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
         let vieja = resincronizar_una_vez_f1(
-            &puente, puente.ticket().sesion(),
+            &puente,
+            puente.ticket().sesion(),
             async {
                 let propia = respuesta(&cuenta("100", 10));
                 inicio_tx.send(()).unwrap();
@@ -1026,11 +1110,14 @@ mod r_rest_f1_tests {
             inicio_rx.await.unwrap();
             reconectar(&puente);
             let (obs, nueva) = resincronizar_una_vez_f1(
-                &puente, puente.ticket().sesion(),
+                &puente,
+                puente.ticket().sesion(),
                 async { Ok(respuesta(&cuenta("90", 20))) },
                 Pausa::PRIMER_FALLO,
                 |_| {},
-            ).await.expect("cuenta del socket vigente");
+            )
+            .await
+            .expect("cuenta del socket vigente");
             assert_eq!(obs.saldo, 90.0);
             fin_tx.send(()).unwrap();
             nueva.expect("evidencia de la cuenta vigente")
@@ -1043,10 +1130,16 @@ mod r_rest_f1_tests {
             CatalogoColateral::ventana_frescura_rest(),
         ));
         let foto = rescatar_cartera_f1(
-            &puente, &nueva, &cat,
+            &puente,
+            &nueva,
+            &cat,
             async { Ok(filas(OrigenPrecio::Rest, Instant::now())) },
-            Pausa::PRIMER_FALLO, || true, |_| {},
-        ).await.expect("solo restaura la nueva");
+            Pausa::PRIMER_FALLO,
+            || true,
+            |_| {},
+        )
+        .await
+        .expect("solo restaura la nueva");
         assert_eq!(foto.margen, Some(90.0));
     }
 
@@ -1057,7 +1150,8 @@ mod r_rest_f1_tests {
         let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
         let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
         let retrasada = resincronizar_una_vez_f1(
-            &puente, puente.ticket().sesion(),
+            &puente,
+            puente.ticket().sesion(),
             async {
                 let cuerpo = cuenta("90", 20).replace(
                     r#""totalMarginBalance":"90""#,
@@ -1073,17 +1167,29 @@ mod r_rest_f1_tests {
         let admitida_primero = async {
             inicio_rx.await.unwrap();
             let (_, candidata) = resincronizar_una_vez_f1(
-                &puente, puente.ticket().sesion(),
+                &puente,
+                puente.ticket().sesion(),
                 async { Ok(respuesta(&cuenta("90", 20))) },
                 Pausa::PRIMER_FALLO,
                 |_| {},
-            ).await.expect("primera aceptación");
+            )
+            .await
+            .expect("primera aceptación");
             fin_tx.send(()).unwrap();
-            assert_eq!(candidata.expect("sello vigente").cuenta.total_margin_balance, Some(90.0));
+            assert_eq!(
+                candidata
+                    .expect("sello vigente")
+                    .cuenta
+                    .total_margin_balance,
+                Some(90.0)
+            );
         };
         let (resultado, ()) = tokio::join!(retrasada, admitida_primero);
         let (_, candidata) = resultado.expect("el plano USDT admite un saldo idéntico");
-        assert!(candidata.is_none(), "un GET anterior no obtiene un sello F1 nuevo");
+        assert!(
+            candidata.is_none(),
+            "un GET anterior no obtiene un sello F1 nuevo"
+        );
     }
 
     fn abrir_relevo_h3(puente: &PuenteCuenta, sesion: u64) -> u64 {
@@ -1097,7 +1203,13 @@ mod r_rest_f1_tests {
     async fn r_rest_f1_hlog1_hlog2_solo_la_segunda_foto_sella_y_siembra() {
         use std::sync::Arc;
 
-        for caso in ["P omitida", "P inválida USDT", "P inválida BTC", "B inválida", "socket cerrado"] {
+        for caso in [
+            "P omitida",
+            "P inválida USDT",
+            "P inválida BTC",
+            "B inválida",
+            "socket cerrado",
+        ] {
             let puente = PuenteCuenta::new();
             let efectos = Arc::new(Mutex::new((None, None, Vec::new())));
             let espejo = Arc::clone(&efectos);
@@ -1129,12 +1241,16 @@ mod r_rest_f1_tests {
             }
             let mut primera: serde_json::Value = serde_json::from_str(&cuenta("90", 20)).unwrap();
             match caso {
-                "P omitida" => { primera.as_object_mut().unwrap().remove("positions"); }
+                "P omitida" => {
+                    primera.as_object_mut().unwrap().remove("positions");
+                }
                 "P inválida USDT" => {
                     primera["positions"][0]["symbol"] = "BTCUSDT".into();
                     primera["positions"][0]["positionAmt"] = serde_json::Value::Null;
                 }
-                "P inválida BTC" => primera["positions"][0]["positionAmt"] = serde_json::Value::Null,
+                "P inválida BTC" => {
+                    primera["positions"][0]["positionAmt"] = serde_json::Value::Null
+                }
                 "B inválida" => primera["assets"][1]["walletBalance"] = serde_json::Value::Null,
                 "socket cerrado" => {}
                 _ => unreachable!(),
@@ -1143,11 +1259,18 @@ mod r_rest_f1_tests {
             let (ticket, falta_cartera) = puente.plan_rest_f1(sesion, None).unwrap();
             assert!(falta_cartera);
             let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
-                &puente, ticket, sesion,
-                async { Ok(respuesta(&primera.to_string())) }, Pausa::PRIMER_FALLO, |_| {},
-            ).await.unwrap();
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&primera.to_string())) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
             if let Some(evidencia) = evidencia {
-                tx.send(Some(evidencia)).unwrap_or_else(|_| panic!("canal F1 sin receptor"));
+                tx.send(Some(evidencia))
+                    .unwrap_or_else(|_| panic!("canal F1 sin receptor"));
             }
             assert_eq!(obs.saldo, 90.0, "{caso}");
             assert_eq!(puente.equity_del_freno(), Some(90.0), "{caso}");
@@ -1159,24 +1282,51 @@ mod r_rest_f1_tests {
             }
             let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
             let (_, evidencia) = resincronizar_una_vez_f1_con_ticket(
-                &puente, ticket, sesion,
-                async { Ok(respuesta(&cuenta("150", 30))) }, Pausa::PRIMER_FALLO, |_| {},
-            ).await.unwrap();
-            tx.send(evidencia).unwrap_or_else(|_| panic!("canal F1 sin receptor"));
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&cuenta("150", 30))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            tx.send(evidencia)
+                .unwrap_or_else(|_| panic!("canal F1 sin receptor"));
             assert!(rx.has_changed().unwrap());
-            assert_eq!(rx.borrow().as_ref().unwrap().cuenta.total_margin_balance, Some(150.0));
+            assert_eq!(
+                rx.borrow().as_ref().unwrap().cuenta.total_margin_balance,
+                Some(150.0)
+            );
             assert_eq!(
                 *efectos.lock().unwrap(),
-                (Some(150.0), Some(150.0), vec![("publicador", None, 150.0), ("siembra", Some(150.0), 150.0)]),
+                (
+                    Some(150.0),
+                    Some(150.0),
+                    vec![("publicador", None, 150.0), ("siembra", Some(150.0), 150.0)]
+                ),
                 "{caso}: QRA conserva el orden freno/publicador antes de siembra (H-LOG-4)"
             );
             let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
             resincronizar_una_vez_f1_con_ticket(
-                &puente, ticket, sesion,
-                async { Ok(respuesta(&cuenta("150", 30))) }, Pausa::PRIMER_FALLO, |_| {},
-            ).await.unwrap();
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&cuenta("150", 30))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
             let estado = efectos.lock().unwrap();
-            assert_eq!(estado.2.iter().filter(|(paso, _, _)| *paso == "siembra").count(), 1);
+            assert_eq!(
+                estado
+                    .2
+                    .iter()
+                    .filter(|(paso, _, _)| *paso == "siembra")
+                    .count(),
+                1
+            );
         }
     }
 
@@ -1188,29 +1338,52 @@ mod r_rest_f1_tests {
         posiciones[0].upnl = Some(2.0);
         puente.observar_cartera_rest(&previa);
         let vigente = puente.ticket();
-        puente.observar_cartera_stream(
-            vigente.era(), vigente.socket(),
-            &crate::puente_cuenta::EventoCartera { tiempo_ms: Some(10), activos: Vec::new(), posiciones },
-        ).unwrap();
+        puente
+            .observar_cartera_stream(
+                vigente.era(),
+                vigente.socket(),
+                &crate::puente_cuenta::EventoCartera {
+                    tiempo_ms: Some(10),
+                    activos: Vec::new(),
+                    posiciones,
+                },
+            )
+            .unwrap();
         let ventana = CatalogoColateral::ventana_frescura_rest();
         let mut catalogo = CatalogoColateral::con_ventanas(ventana, ventana);
         for fila in filas(OrigenPrecio::Mercado, Instant::now()) {
             assert!(catalogo.insertar(fila));
         }
         let (antes, _) = puente.observacion_cartera_f1_en(&catalogo, Instant::now());
-        assert_eq!(antes.unwrap().activos.iter().find(|a| a.activo == "BTC").unwrap().upnl, 2.0);
+        assert_eq!(
+            antes
+                .unwrap()
+                .activos
+                .iter()
+                .find(|a| a.activo == "BTC")
+                .unwrap()
+                .upnl,
+            2.0
+        );
         let mut nueva: serde_json::Value = serde_json::from_str(&cuenta("90", 20)).unwrap();
         nueva["positions"] = serde_json::json!([]);
-        let foto = restaurar_h2(&puente, &nueva.to_string()).await.unwrap().observacion.unwrap();
+        let foto = restaurar_h2(&puente, &nueva.to_string())
+            .await
+            .unwrap()
+            .observacion
+            .unwrap();
         assert!(foto.completa);
         // Caracteriza H-LOG-5: la ausencia en un array válido elimina la posición previa.
-        assert!(foto.activos.iter().all(|a| a.activo != "BTC" || a.upnl == 0.0));
+        assert!(foto
+            .activos
+            .iter()
+            .all(|a| a.activo != "BTC" || a.upnl == 0.0));
     }
 
     #[tokio::test]
     async fn r_rest_f1_h3_mismo_cuerpo_en_los_tres_intercalados() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
 
         for orden in ["TRC", "RCT", "RTC"] {
             for ws_fresco in [false, true] {
@@ -1244,15 +1417,25 @@ mod r_rest_f1_tests {
                     match turno {
                         'T' => assert_eq!(puente.sesion(), sesion),
                         'R' => {
-                            let (ticket, falta_cartera) = puente.plan_rest_f1(sesion, None).unwrap();
+                            let (ticket, falta_cartera) =
+                                puente.plan_rest_f1(sesion, None).unwrap();
                             assert!(falta_cartera);
                             let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
-                                &puente, ticket, sesion,
-                                async { cuentas.set(cuentas.get() + 1); Ok(respuesta(&cuenta("90", 20))) },
-                                Pausa::PRIMER_FALLO, |obs| usdt.set(Some(obs.saldo)),
-                            ).await.unwrap();
+                                &puente,
+                                ticket,
+                                sesion,
+                                async {
+                                    cuentas.set(cuentas.get() + 1);
+                                    Ok(respuesta(&cuenta("90", 20)))
+                                },
+                                Pausa::PRIMER_FALLO,
+                                |obs| usdt.set(Some(obs.saldo)),
+                            )
+                            .await
+                            .unwrap();
                             assert_eq!(usdt.get(), Some(obs.saldo));
-                            let evidencia = Arc::new(evidencia.expect("sello y cuerpo del mismo GET"));
+                            let evidencia =
+                                Arc::new(evidencia.expect("sello y cuerpo del mismo GET"));
                             assert!(tx.send(Some(evidencia)).is_ok());
                             sellos.set(sellos.get() + 1);
                         }
@@ -1262,39 +1445,67 @@ mod r_rest_f1_tests {
                             std::thread::scope(|scope| {
                                 for _ in 0..2 {
                                     scope.spawn(|| {
-                                        assert!(puente.plan_rest_f1(sesion, Some(evidencia.sello())).is_none());
+                                        assert!(puente
+                                            .plan_rest_f1(sesion, Some(evidencia.sello()))
+                                            .is_none());
                                         descartados.fetch_add(1, Ordering::Relaxed);
                                     });
                                 }
                             });
                             assert_eq!(descartados.load(Ordering::Relaxed), 2);
-                            assert_eq!(usdt.get(), Some(90.0), "USDT ya publicado antes del índice");
+                            assert_eq!(
+                                usdt.get(),
+                                Some(90.0),
+                                "USDT ya publicado antes del índice"
+                            );
                             let foto = rescatar_cartera_f1(
-                                &puente, &evidencia, &catalogo,
+                                &puente,
+                                &evidencia,
+                                &catalogo,
                                 async {
                                     indices.set(indices.get() + 1);
                                     Ok(filas(OrigenPrecio::Rest, Instant::now()))
                                 },
-                                Pausa::PRIMER_FALLO, || true,
+                                Pausa::PRIMER_FALLO,
+                                || true,
                                 |margen| {
                                     assert_eq!(margen, Some(90.0));
                                     restauraciones.set(restauraciones.get() + 1);
                                 },
-                            ).await.unwrap();
+                            )
+                            .await
+                            .unwrap();
                             assert_eq!(foto.margen, evidencia.cuenta.total_margin_balance);
                             assert!(rescatar_cartera_f1(
-                                &puente, &evidencia, &catalogo,
+                                &puente,
+                                &evidencia,
+                                &catalogo,
                                 async { panic!("el sello consumido no consulta índice") },
-                                Pausa::PRIMER_FALLO, || true, |_| panic!("doble restauración"),
-                            ).await.is_err());
+                                Pausa::PRIMER_FALLO,
+                                || true,
+                                |_| panic!("doble restauración"),
+                            )
+                            .await
+                            .is_err());
                         }
                         _ => unreachable!(),
                     }
                 }
-                assert_eq!((cuentas.get(), indices.get(), sellos.get(), restauraciones.get()),
-                           (1, u8::from(!ws_fresco), 1, 1), "{orden}");
+                assert_eq!(
+                    (
+                        cuentas.get(),
+                        indices.get(),
+                        sellos.get(),
+                        restauraciones.get()
+                    ),
+                    (1, u8::from(!ws_fresco), 1, 1),
+                    "{orden}"
+                );
                 assert_eq!(*siembras.lock().unwrap(), [90.0]);
-                assert!(puente.plan_rest_f1(sesion, None).is_none(), "sin necesidad no hay GET");
+                assert!(
+                    puente.plan_rest_f1(sesion, None).is_none(),
+                    "sin necesidad no hay GET"
+                );
             }
         }
     }
@@ -1307,7 +1518,10 @@ mod r_rest_f1_tests {
         let efectos = Arc::new(Mutex::new(Vec::new()));
         let registro = Arc::clone(&efectos);
         puente.vincular_relevo_f1(move |ticket, obs, rechazo| {
-            registro.lock().unwrap().push((ticket.sesion(), obs.saldo, rechazo));
+            registro
+                .lock()
+                .unwrap()
+                .push((ticket.sesion(), obs.saldo, rechazo));
             true
         });
         let vieja_sesion = puente.sesion() + 1;
@@ -1316,13 +1530,16 @@ mod r_rest_f1_tests {
         let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
         let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
         let vieja = resincronizar_una_vez_f1_con_ticket(
-            &puente, ticket, vieja_sesion,
+            &puente,
+            ticket,
+            vieja_sesion,
             async {
                 inicio_tx.send(()).unwrap();
                 fin_rx.await.unwrap();
                 Ok(respuesta(&cuenta("200", 10)))
             },
-            Pausa::PRIMER_FALLO, |_| panic!("la otra era no publica"),
+            Pausa::PRIMER_FALLO,
+            |_| panic!("la otra era no publica"),
         );
         let nueva_sesion = vieja_sesion + 1;
         let relevo = async {
@@ -1337,19 +1554,33 @@ mod r_rest_f1_tests {
         assert!(puente.observacion().is_none());
         let (ticket, _) = puente.plan_rest_f1(nueva_sesion, None).unwrap();
         let (_, evidencia) = resincronizar_una_vez_f1_con_ticket(
-            &puente, ticket, nueva_sesion,
-            async { Ok(respuesta(&cuenta("90", 20))) }, Pausa::PRIMER_FALLO, |_| {},
-        ).await.unwrap();
+            &puente,
+            ticket,
+            nueva_sesion,
+            async { Ok(respuesta(&cuenta("90", 20))) },
+            Pausa::PRIMER_FALLO,
+            |_| {},
+        )
+        .await
+        .unwrap();
         let evidencia = evidencia.unwrap();
         let ultima_sesion = nueva_sesion + 1;
         abrir_relevo_h3(&puente, ultima_sesion);
         let catalogo = Mutex::new(CatalogoColateral::con_ventanas(
-            CatalogoColateral::ventana_frescura_ws(0.0), CatalogoColateral::ventana_frescura_rest(),
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
         ));
         assert!(rescatar_cartera_f1(
-            &puente, &evidencia, &catalogo, async { panic!("la otra era no pide índice") },
-            Pausa::PRIMER_FALLO, || true, |_| panic!("la otra era no restaura"),
-        ).await.is_err());
+            &puente,
+            &evidencia,
+            &catalogo,
+            async { panic!("la otra era no pide índice") },
+            Pausa::PRIMER_FALLO,
+            || true,
+            |_| panic!("la otra era no restaura"),
+        )
+        .await
+        .is_err());
         assert_eq!(*efectos.lock().unwrap(), [(nueva_sesion, 90.0, false)]);
     }
 
@@ -1376,9 +1607,15 @@ mod r_rest_f1_tests {
             assert_eq!(lectura.rechazo_arranque.is_some(), rechazo);
             let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
             let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
-                &puente, ticket, sesion,
-                async { Ok((lectura, cuerpo, recibido)) }, Pausa::PRIMER_FALLO, |_| {},
-            ).await.unwrap();
+                &puente,
+                ticket,
+                sesion,
+                async { Ok((lectura, cuerpo, recibido)) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
             assert!(evidencia.is_some(), "P[] vacía es evidencia completa");
             assert_eq!(obs.saldo, 0.0);
             assert_eq!(puente.veta_entradas(), rechazo);

@@ -646,7 +646,10 @@ impl UserDataStreamer {
         if o.execution_type.eq_ignore_ascii_case("TRADE")
             && comision_leida.is_none_or(|importe| importe > 0.0)
         {
-            if let Some(activo) = o.commission_asset.as_deref().map(str::trim)
+            if let Some(activo) = o
+                .commission_asset
+                .as_deref()
+                .map(str::trim)
                 .filter(|activo| !activo.is_empty() && !activo.eq_ignore_ascii_case("USDT"))
             {
                 let socket = match self.socket.load(Ordering::Acquire) {
@@ -654,8 +657,12 @@ impl UserDataStreamer {
                     socket => socket,
                 };
                 self.puente.observar_comision_nativa_uso(
-                    self.era, socket, activo, (&o.symbol, o.order_id, o.trade_id),
-                    comision_leida, marca_fill,
+                    self.era,
+                    socket,
+                    activo,
+                    (&o.symbol, o.order_id, o.trade_id),
+                    comision_leida,
+                    marca_fill,
                 );
             }
         }
@@ -1296,7 +1303,9 @@ impl UserDataStreamer {
                     })
                     .collect();
             let tiempo_ms = if self.puente.uso_cartera_activo() {
-                ev.transaction_time.filter(|t| *t > 0).or(ev.event_time.filter(|t| *t > 0))
+                ev.transaction_time
+                    .filter(|t| *t > 0)
+                    .or(ev.event_time.filter(|t| *t > 0))
             } else {
                 ev.transaction_time.or(ev.event_time).filter(|t| *t > 0)
             };
