@@ -1221,3 +1221,79 @@ fn cartera4b_r4_el_maximo_ws_sobrevive_a_la_contencion_y_al_retroceso() {
         assert_eq!(paso.freno.pico, 1_100.0, "mercado={desde_mercado}");
     }
 }
+
+#[test]
+fn cartera4b_r3_fuente_diaria_llega_al_persistidor_sin_doble_publicacion() {
+    use diaria::FuenteEquityDiaria::{Completa, Defensiva, RespaldoRest};
+    use quantum_engine::host_oms::{paso_diario_cartera_del_inmune, paso_diario_del_inmune};
+    static HORA: AtomicU64 = AtomicU64::new(DENTRO_DEL_DIA);
+    fn ahora() -> u64 {
+        HORA.load(Ordering::SeqCst)
+    }
+
+    for fuente in [Defensiva, RespaldoRest, Completa] {
+        let dir = directorio("productor_diario");
+        let ruta = dir.join(FaseCartera::F2.archivo_diario(CUENTA));
+        HORA.store(DENTRO_DEL_DIA - 1, Ordering::SeqCst);
+        let diario = Arc::new(GuardaDiariaHost::recuperar_cartera(
+            CUENTA,
+            ruta.clone(),
+            ahora,
+        ));
+        diario.publicar_evidencia(vec![(0.0, 0.0)]);
+        assert!(diario.iniciar_persistidor(Box::new(|_| {})));
+        let mut productor = diario.productor();
+        assert!(paso_diario_cartera_del_inmune(
+            &mut productor,
+            1_000.0,
+            1_000.0,
+            DRAWDOWN,
+            Completa
+        ));
+
+        HORA.store(DENTRO_DEL_DIA + 1, Ordering::SeqCst);
+        assert!(paso_diario_cartera_del_inmune(
+            &mut productor,
+            1_000.0,
+            1_000.0,
+            DRAWDOWN,
+            fuente
+        ));
+        let reservado = productor.take();
+        assert!(!paso_diario_del_inmune(
+            &mut productor,
+            1_000.0,
+            1_000.0,
+            DRAWDOWN
+        ));
+        productor = reservado;
+        HORA.store(DENTRO_DEL_DIA + 2, Ordering::SeqCst);
+        assert!(paso_diario_cartera_del_inmune(
+            &mut productor,
+            500.0,
+            1_000.0,
+            DRAWDOWN,
+            RespaldoRest
+        ));
+        drop(productor);
+        diario
+            .cerrar_limpio(std::time::Duration::from_millis(
+                quantum_engine::host_oms::PLAZO_CIERRE_DIARIO_MS,
+            ))
+            .expect("persistidor drenado");
+        let estado = diaria::cargar_estado_con_unidad(
+            &ruta,
+            CUENTA,
+            diaria::dia_utc(DENTRO_DEL_DIA),
+            UnidadPico::CarteraV5,
+        )
+        .unwrap();
+        if fuente == Completa {
+            let estado = estado.expect("dia acreditado");
+            assert_eq!(estado.e0, 1_000.0);
+            assert!(estado.bloqueado);
+        } else {
+            assert!(estado.is_none());
+        }
+    }
+}

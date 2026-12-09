@@ -8,6 +8,13 @@ pub struct PortfolioOrchestrator<'a> {
     arena: &'a GlobalArena,
 }
 
+struct CapacidadCartera {
+    propia: Option<quantum_arena::dimensionable::ClaveReserva>,
+    disponible: f64,
+    corte_margen_ms: u64,
+    sesion: u64,
+}
+
 impl<'a> PortfolioOrchestrator<'a> {
     pub fn new(arena: &'a GlobalArena) -> Self {
         Self { arena }
@@ -69,6 +76,58 @@ impl<'a> PortfolioOrchestrator<'a> {
         intent_is_long: bool,
         min_notional_simbolo: f64,
     ) -> f64 {
+        if self.arena.cartera_uso.load(Ordering::Acquire) {
+            return self.margen_cartera_publicado_para_orden(intent_is_long, min_notional_simbolo, None);
+        }
+        self.calcular_margen(intent_is_long, min_notional_simbolo, None)
+    }
+
+    pub fn margen_cartera_publicado_para_orden(
+        &self,
+        intent_is_long: bool,
+        min_notional_simbolo: f64,
+        propia: Option<quantum_arena::dimensionable::ClaveReserva>,
+    ) -> f64 {
+        let Some(margen) = self.arena.margen_cartera_publicado() else { return 0.0 };
+        self.margen_cartera_para_orden(
+            intent_is_long, min_notional_simbolo, propia, margen.disponible, margen.corte_ms, margen.sesion,
+        )
+    }
+
+    pub fn margen_cartera_para_orden(
+        &self,
+        intent_is_long: bool,
+        min_notional_simbolo: f64,
+        propia: Option<quantum_arena::dimensionable::ClaveReserva>,
+        disponible: f64,
+        corte_margen_ms: u64,
+        sesion: u64,
+    ) -> f64 {
+        if self.arena.capital_incompleto.load(Ordering::Acquire)
+            || !disponible.is_finite()
+            || disponible <= 0.0
+            || corte_margen_ms == 0
+        {
+            return 0.0;
+        }
+        self.calcular_margen(
+            intent_is_long,
+            min_notional_simbolo,
+            Some(CapacidadCartera {
+                propia,
+                disponible,
+                corte_margen_ms,
+                sesion,
+            }),
+        )
+    }
+
+    fn calcular_margen(
+        &self,
+        intent_is_long: bool,
+        min_notional_simbolo: f64,
+        cartera: Option<CapacidadCartera>,
+    ) -> f64 {
         let capital = self.arena.unified_capital.load(Ordering::Relaxed);
         if !capital.is_finite() || capital <= 0.0 {
             return 0.0;
@@ -109,12 +168,29 @@ impl<'a> PortfolioOrchestrator<'a> {
 
         let mut total_long_margin = 0.0;
         let mut total_short_margin = 0.0;
-        for coin in self.arena.coins.iter() {
-            for pos in coin.positions.slots() {
+        let mut no_reflejado = 0.0;
+        for (coin_id, coin) in self.arena.coins.iter().enumerate() {
+            for (slot, pos) in coin.positions.slots().into_iter().enumerate() {
                 if pos.is_open() {
+                    if cartera.as_ref().and_then(|c| c.propia).is_some_and(|r| {
+                        r.coin_id == coin_id && r.slot == slot
+                            && r.generation == pos.generation.load(Ordering::Acquire)
+                    }) {
+                        continue;
+                    }
                     let margin = pos.margin_used.load(Ordering::Relaxed);
                     if !margin.is_finite() || margin < 0.0 {
                         return 0.0;
+                    }
+                    if cartera.as_ref().is_some_and(|c| {
+                        if !pos.exchange_confirmed.load(Ordering::Acquire) {
+                            return true;
+                        }
+                        let fill_ms = pos.marca_fill_entrada_ms.load(Ordering::Acquire);
+                        fill_ms == 0 || fill_ms >= c.corte_margen_ms
+                            || pos.sesion_fill_entrada.load(Ordering::Acquire) != c.sesion
+                    }) {
+                        no_reflejado += margin;
                     }
                     if pos.is_long.load(Ordering::Relaxed) {
                         total_long_margin += margin;
@@ -131,7 +207,12 @@ impl<'a> PortfolioOrchestrator<'a> {
         } else {
             (max_capital - total_short_margin).max(0.0)
         };
-        gross_headroom.min(dir_headroom)
+        let disponible_local = gross_headroom.min(dir_headroom);
+        if let Some(cartera) = cartera {
+            disponible_local.min((cartera.disponible - no_reflejado).max(0.0))
+        } else {
+            disponible_local
+        }
     }
 
     /// D148: guarda común de `allow_trade` hasta el cálculo del headroom.

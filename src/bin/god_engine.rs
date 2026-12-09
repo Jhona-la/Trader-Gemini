@@ -11,6 +11,7 @@ use tokio::time::{sleep, Duration};
 use god_engine_core::orchestrator::PhaseOrchestrator;
 
 use execution_engine::executor::ExecutionProvider;
+mod cartera_f1_control;
 use redb::{Database, ReadableTable, TableDefinition};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -748,6 +749,14 @@ fn ruta_pico_del_host(nombre: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(quantum_arena::paths::env_data_path(nombre))
 }
 
+fn catalogo_cartera_del_host() -> execution_engine::colateral_index::CatalogoColateral {
+    use execution_engine::colateral_index::CatalogoColateral;
+    CatalogoColateral::con_ventanas(
+        CatalogoColateral::ventana_frescura_ws(0.0),
+        CatalogoColateral::ventana_frescura_rest(),
+    )
+}
+
 fn mando_cartera(fase: FaseCartera, linea: String) -> String {
     match fase {
         FaseCartera::F1 => linea,
@@ -1253,6 +1262,46 @@ fn publicar_capital_de_sesion(
     };
     arena.capital_incompleto.store(!suelto, Ordering::Release);
     suelto
+}
+
+type ResultadoRestF1 = Result<execution_engine::puente_cuenta::Ticket, ()>;
+
+struct ConfirmacionRestF1 {
+    sello: execution_engine::puente_cuenta::Ticket,
+    resultado: tokio::sync::oneshot::Receiver<ResultadoRestF1>,
+}
+
+enum EstadoEntregaF1 {
+    EnCurso(execution_engine::puente_cuenta::Ticket),
+    Terminada,
+    Reintentar,
+}
+
+impl ConfirmacionRestF1 {
+    fn revisar(
+        &mut self,
+        puente: &execution_engine::puente_cuenta::PuenteCuenta,
+        pausa: &mut execution_engine::resincronizar_cuenta::Pausa,
+    ) -> EstadoEntregaF1 {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        match self.resultado.try_recv() {
+            Ok(Ok(ticket)) => {
+                if puente.ticket_rest_f1_vigente(ticket) {
+                    pausa.exito();
+                }
+                EstadoEntregaF1::Terminada
+            }
+            Ok(Err(())) | Err(TryRecvError::Closed) if puente.ticket_rest_f1_vigente(self.sello) => {
+                pausa.fallo();
+                EstadoEntregaF1::Reintentar
+            }
+            Err(TryRecvError::Empty) if puente.ticket_rest_f1_vigente(self.sello) => {
+                EstadoEntregaF1::EnCurso(self.sello)
+            }
+            _ => EstadoEntregaF1::Terminada,
+        }
+    }
 }
 
 fn suspend_symbol_until(symbol: &str, until_ms: u64) {
@@ -3027,6 +3076,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let puente_cuenta = Arc::new(execution_engine::puente_cuenta::PuenteCuenta::con_sesion(
         oms_session.snapshot_token().generation(),
     ));
+    let enlace_control_f1 = if is_testnet && fase_cartera == FaseCartera::F1 {
+        cartera_f1_control::iniciar(&puente_cuenta)
+    } else {
+        None
+    };
     // CAPITAL-UNICO V4F (P1-c): testigo de la sesión OMS. Toda escritura del
     // puente lo comprueba bajo el mutex del puente, en el mismo paso: tras un
     // relevo del OMS nada de la sesión anterior escribe saldo, equity ni espejo.
@@ -3047,10 +3101,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flujos_externos = Arc::new(std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default()));
     let buzon_espacio_pico: Arc<std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let mut catalogo_arranque_f2 = None;
+    if fase_cartera == FaseCartera::F2 {
+        puente_cuenta.activar_uso_cartera();
+    }
     let (initial_capital, initial_equity) = loop {
         // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
         let token_arranque = oms_session.snapshot_token();
         let ticket = puente_cuenta.ticket();
+        if fase_cartera == FaseCartera::F2 {
+            let executor = token_arranque.executor();
+            let ticket_uso = puente_cuenta.ticket_uso_cartera(|| executor.get_synced_timestamp());
+            let semilla = async {
+                let cuenta = executor.fetch_account_uso_cartera().await.map_err(|e| e.to_string())?;
+                let recepcion_ms = executor.get_synced_timestamp();
+                let mut catalogo = catalogo_cartera_del_host();
+                match executor.obtener_asset_index().await {
+                    Ok(filas) => {
+                        for fila in filas {
+                            catalogo.insertar(fila);
+                        }
+                    }
+                    Err(e) => telemetry_server::telemetry_log!(
+                        "[CARTERA] indice de arranque no acreditado: {}",
+                        e.chars().take(160).collect::<String>()
+                    ),
+                }
+                let capital = puente_cuenta
+                    .aceptar_semilla_uso_cartera(
+                        ticket_uso,
+                        token_arranque.generation(),
+                        &cuenta,
+                        recepcion_ms,
+                        &catalogo,
+                    )?;
+                Ok::<_, String>((cuenta.cuenta, catalogo, capital))
+            }
+            .await;
+            match semilla {
+                Ok((cuenta, catalogo, capital)) => {
+                    telemetry_server::telemetry_log!(
+                        "[CARTERA] saldo_operable_arranque={:.8} equity={:.8} (USDT-eq)",
+                        capital.saldo_bruto,
+                        capital.equity
+                    );
+                    cuenta_cartera_arranque = Some(cuenta);
+                    catalogo_arranque_f2 = Some(catalogo);
+                    break (capital.saldo_bruto, capital.equity);
+                }
+                Err(e) => {
+                    telemetry_server::telemetry_log!(
+                        "[CARTERA] arranque pendiente: {}",
+                        e.chars().take(220).collect::<String>()
+                    );
+                    tokio::time::sleep(execution_engine::resincronizar_cuenta::Pausa::PRIMER_FALLO)
+                        .await;
+                    continue;
+                }
+            }
+        }
         // CARTERA-3a (F1 sombra): UNA petición; la misma respuesta alimenta la
         // lectura operativa y la cartera completa (`parse_account_cartera`).
         let lectura_cartera = token_arranque
@@ -3108,11 +3217,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ventana en cualquier caso realista, así que el catálogo no depende
     // del genoma en este punto del arranque.
     let catalogo_cartera = Arc::new(std::sync::Mutex::new(
-        execution_engine::colateral_index::CatalogoColateral::con_ventanas(
-            execution_engine::colateral_index::CatalogoColateral::ventana_frescura_ws(0.0),
-            execution_engine::colateral_index::CatalogoColateral::ventana_frescura_rest(),
-        ),
+        catalogo_arranque_f2.unwrap_or_else(catalogo_cartera_del_host),
     ));
+    let mercado_control_f1 = enlace_control_f1.as_ref().map(|canal| {
+        catalogo_cartera.lock().unwrap_or_else(|e| e.into_inner()).habilitar_control_f1();
+        (Arc::clone(canal), Arc::clone(&catalogo_cartera))
+    });
     if let Some(linea) = fase_cartera.linea_arranque(fase_cartera_invalida) {
         telemetry_server::telemetry_log!("{}", linea);
     }
@@ -3134,9 +3244,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .and_then(|c| c.total_margin_balance),
     ));
-    // Respaldo REST del catálogo: UN GET /fapi/v1/assetIndex al arranque;
-    // si falla, la cartera queda INCOMPLETA y el arranque sigue igual.
-    {
+    // El respaldo de arranque depende del mismo cuerpo y del FX que requiere.
+    let falta_fx_arranque = fase_cartera == FaseCartera::F1
+        && cuenta_cartera_arranque.as_ref().is_some_and(|cuenta| {
+            let cat = catalogo_cartera.lock().unwrap_or_else(|e| e.into_inner());
+            execution_engine::resincronizar_cuenta::arranque_f1_requiere_indice(cuenta, &cat)
+        });
+    if falta_fx_arranque {
         let token_idx = oms_session.snapshot_token();
         let exec_idx = Arc::clone(token_idx.executor());
         match exec_idx.obtener_asset_index().await {
@@ -3155,7 +3269,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Lectura de arranque sobre el MISMO cuerpo del GET de cuenta que ya se
     // hizo arriba (ningún GET extra): `observacion_cartera` + líneas (E) 2.
-    if let Some(cuenta) = cuenta_cartera_arranque.as_ref() {
+    if let Some(cuenta) = cuenta_cartera_arranque
+        .as_ref()
+        .filter(|_| fase_cartera == FaseCartera::F1)
+    {
         puente_cuenta.observar_cartera_rest(
             &execution_engine::puente_cuenta::LecturaCartera::from(cuenta),
         );
@@ -3796,18 +3913,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// Un streamer acepta un sink; este wrapper enruta cada evento a su puente
     /// sin que ninguno conozca al otro.
     struct SinkHost {
+        fase: FaseCartera,
         capital: CapitalBridgeSink,
         auditor: AuditorCloseSink,
     }
     impl execution_engine::user_data_stream::AccountSink for SinkHost {
         fn on_capital(&self, usdt: f64) {
-            self.capital.on_capital(usdt);
+            if self.fase == FaseCartera::F1 {
+                self.capital.on_capital(usdt);
+            }
         }
-        fn on_capital_aceptado(&self, usdt: f64, revision: &execution_engine::user_data_stream::RevisionSaldo) {
-            self.capital.on_capital_aceptado(usdt, revision);
+        fn on_capital_aceptado(
+            &self,
+            usdt: f64,
+            revision: &execution_engine::user_data_stream::RevisionSaldo,
+        ) {
+            if self.fase == FaseCartera::F1 {
+                self.capital.on_capital_aceptado(usdt, revision);
+            }
         }
         fn on_equity(&self, usdt: f64) {
-            self.capital.on_equity(usdt);
+            if self.fase == FaseCartera::F1 {
+                self.capital.on_equity(usdt);
+            }
         }
         fn on_positions(&self, positions: &[execution_engine::user_data_stream::RemotePosition]) {
             self.capital.on_positions(positions);
@@ -3825,6 +3953,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         exec.load().registry(),
     )
     .with_sink(std::sync::Arc::new(SinkHost {
+        fase: fase_cartera,
         capital: CapitalBridgeSink {
             unified_capital: Arc::clone(&unified_capital),
             equity_exchange: Arc::clone(&equity_exchange),
@@ -3962,6 +4091,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let shutdown_flag = Arc::clone(&shutdown_requested);
         let estado_cola = Arc::clone(&estado_cola);
         let wake_imm = tx_events.clone();
+        let enlace_control_f1 = enlace_control_f1.clone();
         move || {
         if let Some(core_ids) = core_affinity::get_core_ids() {
             if core_ids.len() > 1 {
@@ -4028,10 +4158,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = puente_cierre.evidencia_perdida(puente_cierre.era());
             });
         }
-        {
+        if fase_cartera == FaseCartera::F2 {
+            arena_real.cartera_uso.store(true, Ordering::Release);
+            arena_real.publicar_margen_cartera(None);
+            let arena_veto = Arc::clone(&arena_real);
+            puente_cuenta.vincular_uso_cartera(move || {
+                arena_veto.publicar_margen_cartera(None);
+            });
+        } else {
             let arena_veto = Arc::clone(&arena_real);
             let oms_veto = Arc::clone(&oms_session);
             let espejo_veto = Arc::clone(&unified_capital);
+            let arena_relevo = Arc::clone(&arena_real);
+            let oms_relevo = Arc::clone(&oms_session);
+            let saldo_relevo = Arc::clone(&unified_capital);
+            let db_relevo = db_tx.clone();
+            puente_cuenta.vincular_relevo_f1(move |ticket, obs, rechazo_arranque| {
+                // El cero 3a ya llegó al freno. El relevo se resuelve sin siembra.
+                if rechazo_arranque {
+                    telemetry_server::telemetry_log!("🚨 [TRANSITION] cero 3a en el freno, el arena no se siembra (era {})", ticket.era());
+                    return true;
+                }
+                let token = oms_relevo.snapshot_token();
+                let publicado = token.generation() == ticket.sesion()
+                    && oms_relevo.publish_current_balance(&token, obs.saldo, |balance| {
+                        saldo_relevo.store(balance.to_bits(), Ordering::Relaxed);
+                        arena_relevo.config.base_capital.store(balance, Ordering::Relaxed);
+                        let _ = db_relevo.try_send((balance, 0.0));
+                    });
+                if publicado {
+                    telemetry_server::telemetry_log!("🌍 [TRANSITION] Balance de sesión vigente publicado: ${:.4} (era {})", obs.saldo, ticket.era());
+                }
+                publicado
+            });
             let puente_evidencia = Arc::downgrade(&puente_cuenta);
             puente_cuenta.vincular_publicador(move |p| {
                 let suelto = publicar_capital_de_sesion(&oms_veto, &arena_veto, &espejo_veto, p);
@@ -4211,142 +4370,126 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // CARTERA-3a (F1 sombra): catálogo y margen REST compartidos.
                 let catalogo_rs = Arc::clone(&catalogo_cartera);
                 let srv_margin_rs = Arc::clone(&srv_margin_cartera);
-                // CARTERA-3a: la sombra tiene su propia tarea y su propio retroceso.
-                {
+                // El trabajador F1 conserva la evidencia admitida más reciente.
+                let (tx_lectura_f1, mut rx_lectura_f1) = tokio::sync::watch::channel::<Option<(
+                    Arc<execution_engine::resincronizar_cuenta::CuentaAdmitidaF1>,
+                    Arc<execution_engine::executor::OrderExecutor>,
+                    Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<ResultadoRestF1>>>>,
+                )>>(None);
+                if fase_cartera == FaseCartera::F1 {
+                    let puente_rs = Arc::clone(&puente_rs);
+                    let catalogo_rs = Arc::clone(&catalogo_rs);
+                    let srv_margin_rs = Arc::clone(&srv_margin_rs);
+                    rt_handle.spawn(async move {
+                        while rx_lectura_f1.changed().await.is_ok() {
+                            let candidato = (*rx_lectura_f1.borrow_and_update()).clone();
+                            let Some((evidencia, executor, confirmar)) = candidato else {
+                                continue;
+                            };
+                            let Some(confirmar) = confirmar.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                                continue;
+                            };
+                            if APAGANDO.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let restauracion = execution_engine::resincronizar_cuenta::rescatar_cartera_f1(
+                                &puente_rs,
+                                &evidencia,
+                                &catalogo_rs,
+                                async { executor.obtener_asset_index().await },
+                                std::time::Duration::from_secs(15),
+                                || !APAGANDO.load(Ordering::Acquire),
+                                |margen| *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner()) = margen,
+                            ).await;
+                            let _ = confirmar.send(restauracion.as_ref().map(|foto| foto.ticket).map_err(|_| ()));
+                            match restauracion {
+                                Ok(foto) => {
+                                    telemetry_server::telemetry_log!(
+                                        "🔄 [CARTERA] cartera resincronizada por REST: {}",
+                                        linea_cartera_60s(foto.observacion.as_ref(), foto.margen)
+                                    );
+                                    emitir_cartera_update_capturada(
+                                        foto.observacion.as_ref(), foto.ticket, foto.marca_indice_ms,
+                                        foto.margen, "REST",
+                                    );
+                                }
+                                Err(e) => telemetry_server::telemetry_log!(
+                                    "[CARTERA] resinc sin aplicar ({})",
+                                    e.chars().take(200).collect::<String>()
+                                ),
+                            }
+                        }
+                    });
+                }
+                if let Some(freno) = freno_cartera.clone() {
                     let puente_rs = Arc::clone(&puente_rs);
                     let oms_rs = Arc::clone(&oms_rs);
                     let catalogo_rs = Arc::clone(&catalogo_rs);
                     let srv_margin_rs = Arc::clone(&srv_margin_rs);
-                    let freno_cartera_rs = freno_cartera.clone();
+                    let arena_uso = Arc::clone(&arena_rs);
+                    let saldo_uso = Arc::clone(&saldo_rs);
                     rt_handle.spawn(async move {
+                        let mut ultima_lectura_uso: Option<Instant> = None;
                         let mut pausa_cartera = execution_engine::resincronizar_cuenta::Pausa::nueva();
                         loop {
                             tokio::time::sleep(pausa_cartera.actual()).await;
                             if fase_cartera == FaseCartera::F2 && APAGANDO.load(Ordering::Acquire) {
                                 break;
                             }
-                            if !puente_rs.cartera_necesita_resincronizar()
-                                && !freno_cartera_rs.as_deref().is_some_and(FrenoCartera::incompleta)
+                            use execution_engine::resincronizar_cuenta::Pausa;
+                            let periodo_rest = execution_engine::colateral_index::CatalogoColateral::ventana_frescura_rest()
+                                .saturating_sub(Pausa::PRIMER_FALLO);
+                            if puente_rs.cartera_necesita_resincronizar()
+                                || freno.incompleta()
+                                || ultima_lectura_uso.is_none_or(|t| t.elapsed() >= periodo_rest)
                             {
-                                pausa_cartera.exito();
-                                continue;
-                            }
-                            let token_c = oms_rs.snapshot_token();
-                            let exec_c = Arc::clone(token_c.executor());
-                            let exec_c2 = Arc::clone(token_c.executor());
-                            let mut margen_candidato = None;
-                            let lectura_cuenta_c = async {
-                                match exec_c.fetch_account_cartera_completa().await {
-                                    Ok((_, Some(c))) => {
-                                        margen_candidato = Some(c.total_margin_balance);
-                                        Ok(c)
-                                    }
-                                    Ok((_, None)) => Err(
-                                        "ACCOUNT_EVIDENCE_INVALID: /fapi/v2/account sin cuerpo para cartera"
-                                            .to_string(),
-                                    ),
-                                    Err(e) => Err(e),
+                                let inicio = Instant::now();
+                                let rc = freno.refrescar_uso_cartera(&oms_rs, std::time::Duration::from_secs(15)).await;
+                                if APAGANDO.load(Ordering::Acquire) {
+                                    break;
                                 }
-                            };
-                            // El catálogo se trabaja sobre una copia: el GET
-                            // (hasta el tope) no bloquea al WS `!assetIndex@arr`
-                            // que sigue alimentando el compartido; al aceptar,
-                            // las filas nuevas se funden por monotonía.
-                            let mut cat_c = {
-                                catalogo_rs
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone()
-                            };
-                            let lectura_index_c = async move { exec_c2.obtener_asset_index().await };
-                            let tope = std::time::Duration::from_secs(15);
-                            let rc = if freno_cartera_rs.is_some() {
-                                execution_engine::resincronizar_cuenta::resincronizar_cartera_v5(
-                                    &puente_rs, token_c.generation(), lectura_cuenta_c,
-                                    Some(lectura_index_c), &mut cat_c, tope,
-                                ).await
-                            } else {
-                                execution_engine::resincronizar_cuenta::resincronizar_cartera_una_vez(
-                                    &puente_rs, token_c.generation(), lectura_cuenta_c,
-                                    Some(lectura_index_c), &mut cat_c, tope,
-                                ).await
-                            };
-                            if fase_cartera == FaseCartera::F2 && APAGANDO.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if let Some(cartera) = &freno_cartera_rs {
-                                cartera.fundir_catalogo_rest(&cat_c);
-                            }
-                            match &rc {
-                                Ok(()) => {
-                                    pausa_cartera.exito();
-                                    if let Some(margen) = margen_candidato {
+                                match rc {
+                                    Ok(margen) => {
+                                        ultima_lectura_uso = Some(inicio);
                                         *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner()) = margen;
-                                    }
-                                    if fase_cartera == FaseCartera::F1 {
-                                        if let Ok(mut cat) = catalogo_rs.lock() {
-                                            for f in cat_c.filas() {
-                                                cat.insertar(f.clone());
-                                            }
-                                        }
-                                    }
-                                    if fase_cartera == FaseCartera::F2 {
+                                        pausa_cartera.exito();
                                         let foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
-                                        let srv = *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner());
                                         if let Some((obs, ticket, marca_idx_ms)) = foto {
                                             telemetry_server::telemetry_log!(
                                                 "🔄 [CARTERA] cartera resincronizada por REST: {}",
-                                                mando_cartera(fase_cartera, linea_cartera_60s(obs.as_ref(), srv))
+                                                mando_cartera(fase_cartera, linea_cartera_60s(obs.as_ref(), margen))
                                             );
-                                            emitir_cartera_update_capturada(obs.as_ref(), ticket, marca_idx_ms, srv, "REST");
+                                            emitir_cartera_update_capturada(obs.as_ref(), ticket, marca_idx_ms, margen, "REST");
                                         }
-                                    } else {
-                                        let obs_rc = {
-                                            let cat = catalogo_rs
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            puente_rs.observacion_cartera(&cat)
-                                        };
-                                        let srv = *srv_margin_rs
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
+                                    }
+                                    Err(e) => {
+                                        pausa_cartera.fallo();
                                         telemetry_server::telemetry_log!(
-                                            "🔄 [CARTERA] cartera resincronizada por REST: {}",
-                                            mando_cartera(fase_cartera, linea_cartera_60s(obs_rc.as_ref(), srv))
-                                        );
-                                        // CARTERA-3b (F1 sombra): CARTERA_UPDATE
-                                        // tras la resincronización aceptada.
-                                        let cat_tel = catalogo_rs
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        emitir_cartera_update_tel(
-                                            &puente_rs,
-                                            obs_rc.as_ref(),
-                                            &cat_tel,
-                                            srv,
-                                            "REST",
+                                            "[CARTERA] lectura operativa no aplicada: {}",
+                                            e.chars().take(200).collect::<String>()
                                         );
                                     }
                                 }
-                                Err(e) => {
-                                    pausa_cartera.fallo();
-                                    telemetry_server::telemetry_log!(
-                                        "[CARTERA] resinc sin aplicar ({}); proximo intento en {} s",
-                                        e.chars().take(200).collect::<String>(),
-                                        pausa_cartera.actual().as_secs()
-                                    );
-                                }
                             }
+                            freno.publicar_uso_cartera(&oms_rs, &arena_uso, &saldo_uso);
                         }
                     });
                 }
+                let control_pulso_f1 = enlace_control_f1.clone();
                 rt_handle.spawn(async move {
-                    let mut pausa = execution_engine::resincronizar_cuenta::Pausa::nueva();
+                    use execution_engine::resincronizar_cuenta::Pausa;
+                    let mut pausa = Pausa::nueva();
+                    let mut espera = Pausa::REPOSO;
+                    let mut entrega_f1: Option<ConfirmacionRestF1> = None;
                     // V4B (solo medida): cada 60 s, entradas que vetó el puente,
                     // el motivo del veto y los rechazos con fuente, T, E y motivo.
                     let mut ultima_medida = std::time::Instant::now();
+                    if let Some(canal) = &control_pulso_f1 {
+                        canal.abrir_corrida(ultima_medida);
+                    }
                     loop {
-                        tokio::time::sleep(pausa.actual()).await;
+                        tokio::time::sleep(espera).await;
+                        espera = Pausa::REPOSO;
                         if ultima_medida.elapsed() >= std::time::Duration::from_secs(60) {
                             ultima_medida = std::time::Instant::now();
                             // CARTERA-3a: línea hermana `[CARTERA] 60 s` junto a
@@ -4364,15 +4507,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         emitir_cartera_update_capturada(obs.as_ref(), ticket, marca_idx_ms, srv, "WS");
                                     }
                                 } else {
-                                    let obs_60 = {
-                                        let cat = catalogo_rs
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        puente_rs.observacion_cartera(&cat)
+                                    let cat = catalogo_rs.lock().unwrap_or_else(|e| e.into_inner());
+                                    let (obs_60, ticket, pulso_en) = if let Some(canal) = &control_pulso_f1 {
+                                        puente_rs.observacion_cartera_f1_en_y_emitir(&cat, Instant::now, |sello, foto, corte, incompleta| {
+                                            canal.pulso_en(sello, foto, &cat, corte, incompleta);
+                                        })
+                                    } else {
+                                        let pulso_en = Instant::now();
+                                        let (obs, ticket) = puente_rs.observacion_cartera_f1_en(&cat, pulso_en);
+                                        (obs, ticket, pulso_en)
                                     };
-                                    let srv = *srv_margin_rs
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let srv = *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner());
+                                    let marca_indice_ms = cat.filas()
+                                        .filter(|fila| fila.recibido_mono <= pulso_en)
+                                        .map(|fila| fila.marca_exchange_ms)
+                                        .max();
+                                    drop(cat);
                                     telemetry_server::telemetry_log!(
                                         "{}",
                                         mando_cartera(fase_cartera, linea_cartera_60s(obs_60.as_ref(), srv))
@@ -4380,17 +4530,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     // CARTERA-3b (F1 sombra): CARTERA_UPDATE en el
                                     // mismo ciclo de 60 s (fuente WS: estado vivo
                                     // del puente alimentado por el stream).
-                                    let cat_tel = catalogo_rs
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    emitir_cartera_update_tel(
-                                        &puente_rs,
-                                        obs_60.as_ref(),
-                                        &cat_tel,
-                                        srv,
-                                        "WS",
+                                    emitir_cartera_update_capturada(
+                                        obs_60.as_ref(), ticket, marca_indice_ms, srv, "WS",
                                     );
                                 }
+                            }
+                            if fase_cartera == FaseCartera::F2 {
+                                let cartera = risk_engine::orchestrator::PortfolioOrchestrator::new(&arena_rs);
+                                let minimo = arena_rs.config.min_notional.load(Ordering::Relaxed);
+                                telemetry_server::telemetry_log!(
+                                    "[CARTERA] operativa 60 s saldo_operable={:.8} margen_largo={:.8} margen_corto={:.8}",
+                                    arena_rs.unified_capital.load(Ordering::Acquire),
+                                    cartera.available_margin_headroom(true, minimo),
+                                    cartera.available_margin_headroom(false, minimo),
+                                );
                             }
                             let d = puente_rs.tomar_diagnostico();
                             let rechazos: Vec<String> = d.rechazos.iter().map(|(f, m, n)| format!("{f}/{m}={n}")).collect();
@@ -4404,7 +4557,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 d.ultimo_rechazo.as_deref().unwrap_or("-")
                             );
                         }
-                        if !puente_rs.necesita_resincronizar() {
+                        if fase_cartera == FaseCartera::F2 {
                             pausa.exito();
                             continue;
                         }
@@ -4414,26 +4567,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // publicador del puente (`publicar_capital_de_sesion`).
                         let token = oms_rs.snapshot_token();
                         let executor = Arc::clone(token.executor());
+                        let en_entrega = match entrega_f1.as_mut()
+                            .map(|entrega| entrega.revisar(&puente_rs, &mut pausa))
+                        {
+                            Some(EstadoEntregaF1::EnCurso(sello)) => Some(sello),
+                            Some(EstadoEntregaF1::Reintentar) => {
+                                entrega_f1 = None;
+                                espera = pausa.actual();
+                                continue;
+                            }
+                            _ => {
+                                entrega_f1 = None;
+                                None
+                            }
+                        };
+                        let Some((ticket, falta_cartera)) = puente_rs.plan_rest_f1(
+                            token.generation(),
+                            en_entrega,
+                        ) else {
+                            if en_entrega.is_none() {
+                                pausa.exito();
+                            }
+                            continue;
+                        };
                         // DEMO_TEL T3 (T3-1): testigo de la lectura (devuelve lo mismo) para
                         // registrar la revisión REST aceptada; no cambia la pasada.
                         let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();
-                        let r = execution_engine::resincronizar_cuenta::resincronizar_una_vez(
+                        let resultado = execution_engine::resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(
                             &puente_rs,
+                            ticket,
                             token.generation(),
-                            rest_anotada.anotar(
-                                &puente_rs,
-                                executor.fetch_account_lectura(),
-                            ),
+                            async {
+                                let (lectura, cartera, recibido) =
+                                    executor.fetch_account_cartera_con_recepcion().await?;
+                                let lectura = rest_anotada.anotar(
+                                    &puente_rs, std::future::ready(Ok(lectura)),
+                                ).await?;
+                                Ok((lectura, cartera, recibido))
+                            },
                             std::time::Duration::from_secs(15),
-                            |obs| saldo_rs.store(obs.saldo.to_bits(), Ordering::Relaxed),
-                        )
-                        .await;
+                            // El publicador del puente ya escribe el espejo con el testigo y el veto.
+                            |_| {},
+                        ).await;
+                        let r = resultado.map(|(obs, evidencia)| {
+                            match evidencia {
+                                Some(evidencia) if falta_cartera => {
+                                    let sello = evidencia.sello();
+                                    let (confirmar, resultado) = tokio::sync::oneshot::channel();
+                                    let entrega = (
+                                        Arc::new(evidencia),
+                                        Arc::clone(&executor),
+                                        Arc::new(std::sync::Mutex::new(Some(confirmar))),
+                                    );
+                                    if tx_lectura_f1.send(Some(entrega)).is_ok() {
+                                        entrega_f1 = Some(ConfirmacionRestF1 { sello, resultado });
+                                    } else {
+                                        pausa.fallo();
+                                        espera = pausa.actual();
+                                        telemetry_server::telemetry_log!(
+                                            "[CARTERA] evidencia REST admitida sin consumidor F1"
+                                        );
+                                    }
+                                }
+                                Some(_) => pausa.exito(),
+                                None => {
+                                    pausa.fallo();
+                                    espera = pausa.actual();
+                                }
+                            }
+                            obs
+                        });
                         if let Some(aviso) = execution_engine::execution_evidence::tomar_aviso_capital() {
                             telemetry_server::telemetry_log!("⚠️ [CAPITAL] {}", aviso);
                         }
                         match &r {
                             Ok(obs) => {
-                                pausa.exito();
                                 rest_anotada.registrar(obs);
                                 telemetry_server::telemetry_log!(
                                     "🔄 [CAPITAL] puente resincronizado por REST: saldo ${:.4} · equity ${:.4}",
@@ -4443,6 +4651,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Err(e) => {
                                 pausa.fallo();
+                                espera = pausa.actual();
                                 telemetry_server::telemetry_log!(
                                     "⚠️ [CAPITAL] resincronización REST sin aplicar ({}); entradas vetadas, cierres disponibles; reintento en {} s",
                                     e.chars().take(300).collect::<String>(),
@@ -5732,6 +5941,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let puente_brk = Arc::clone(&puente_cuenta);
             let flujos_brk = Arc::clone(&flujos_externos);
             let freno_cartera_brk = freno_cartera.clone();
+            let control_brk_f1 = enlace_control_f1.as_ref().map(|canal| {
+                (Arc::clone(canal), Arc::clone(&oms_session))
+            });
             let guarda_diaria_brk = guarda_diaria.clone();
             let exec_brk = Arc::clone(&exec);
             let arena_brk = Arc::clone(&arena_real);
@@ -5804,6 +6016,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // escribe el libro si esa era (y su sesion OMS) siguen vigentes al aplicarla.
                     let era_brk = puente_brk.era();
                     let executor = exec_brk.load_full();
+                    let ingreso_f1 = control_brk_f1.as_ref().and_then(|(canal, oms)| {
+                        let ticket = puente_brk.ticket_de_era(era_brk)?;
+                        let token = oms.snapshot_token();
+                        (ticket.sesion() == token.generation()
+                            && Arc::ptr_eq(&executor, token.executor()))
+                            .then_some((canal, ticket))
+                    });
                     if executor.is_kill_switch_active() {
                         continue;
                     }
@@ -5841,6 +6060,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         executor.fetch_income_paged(&[], window_start, 4).await
                     };
+                    if let Some((canal, ticket)) = ingreso_f1 {
+                        canal.ingresos(&puente_brk, ticket, Instant::now(), consulta.as_ref().ok().cloned());
+                    }
                     let entries = match consulta {
                         Ok(entries) => entries,
                         Err(reason) => {
@@ -7018,6 +7240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // contadores: ninguna decisión depende de ellos.
         let mut embudo_vivo = god_engine_core::embudo_vivo::EmbudoVivo::new(60_000);
         let mut ventanas_embudo: u64 = 0;
+        let mut margen_cartera_sin_evidencia_anterior = 0;
         let mut ordenes_sin_permiso_de_fase: u64 = 0;
 
         // FASE 6 (EVENT LOOP)
@@ -7707,11 +7930,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &engine_real,
                         ordenes_sin_permiso_de_fase,
                     );
-                    telemetry_server::telemetry_log!(
-                        "{} · fase {:?}",
-                        embudo_vivo.cerrar(instantanea, ahora_embudo_ms),
-                        current_phase
-                    );
+                    if fase_cartera == FaseCartera::F2 {
+                        let capital = engine_real.arena.unified_capital.load(Ordering::Acquire);
+                        let base = if engine_real.arena.margen_cartera_publicado().is_none() || !capital.is_finite() {
+                            "N/D".to_string()
+                        } else {
+                            format!("{capital:.8}")
+                        };
+                        let acumulado = engine_real.diag_cartera_margen_sin_evidencia;
+                        let sin_evidencia = acumulado.saturating_sub(margen_cartera_sin_evidencia_anterior);
+                        margen_cartera_sin_evidencia_anterior = acumulado;
+                        telemetry_server::telemetry_log!(
+                            "{} · fase {:?} · capital_unificado_usdt_eq={} · margen_sin_evidencia={}",
+                            embudo_vivo.cerrar(instantanea, ahora_embudo_ms),
+                            current_phase,
+                            base,
+                            sin_evidencia
+                        );
+                    } else {
+                        telemetry_server::telemetry_log!(
+                            "{} · fase {:?}",
+                            embudo_vivo.cerrar(instantanea, ahora_embudo_ms),
+                            current_phase
+                        );
+                    }
                     ventanas_embudo = ventanas_embudo.saturating_add(1);
                     if ventanas_embudo.is_multiple_of(60) {
                         telemetry_server::telemetry_log!(
@@ -8056,6 +8298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .with_puente(Arc::clone(&puente_cuenta))
                         .with_sink(std::sync::Arc::new(SinkHost {
+                            fase: fase_cartera,
                             capital: CapitalBridgeSink {
                                 unified_capital: Arc::clone(&unified_capital),
                                 equity_exchange: Arc::clone(&equity_exchange),
@@ -8099,97 +8342,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // reconexión (y con ella `reset_engines` y la pérdida
                         // del calentamiento) y en mainnet abandonaba el host
                         // elegido por latencia o por BEST_WS_ENDPOINT.
+                        // La tarea periódica F1 produce la lectura de cuenta de la era
+                        // nueva. TRANSITION deja pendiente sólo su publicación de relevo.
                         let balance_token = oms_session.snapshot_token();
                         let balance_executor = Arc::clone(balance_token.executor());
-                        let oms_balance = Arc::clone(&oms_session);
-                        let db_tx_clone = db_tx.clone();
-                        let arena_real_clone = Arc::clone(&engine_real.arena);
-                        let puente_transicion = Arc::clone(&puente_cuenta);
-                        let saldo_transicion = Arc::clone(&unified_capital);
                         rt_handle.spawn(async move {
-                            // CAPITAL-UNICO V3 (P1.2): el MISMO token de cuenta y
-                            // era para la era nueva, el GET, el reintento y la
-                            // publicación. Se reintenta hasta una lectura de esta
-                            // era (o hasta que la era o la sesión OMS cambien). La
-                            // publicación al arena va bajo el mutex del puente y con
-                            // el testigo de la sesión OMS. El saldo publicado es el
-                            // VIGENTE del puente: si el stream de esta era ya trajo
-                            // algo más nuevo (un cero confirmado, p. ej.), gana.
-                            let mut intento: u32 = 0;
-                            loop {
-                                intento += 1;
-                                let Some(ticket) = puente_transicion.ticket_de_era(era_mainnet) else {
-                                    telemetry_server::telemetry_log!("[TRANSITION] era {} superada: lectura de la cuenta abandonada", era_mainnet);
-                                    break;
-                                };
-                                let lectura = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(15),
-                                    balance_executor.fetch_account_lectura(),
-                                )
-                                .await
-                                {
-                                    Ok(r) => r,
-                                    Err(_) => Err("GET sin respuesta en 15 s".to_string()),
-                                };
-                                // Revisión independiente 1(b): el aviso de esta lectura
-                                // se escribe aquí en vez de quedar viejo en el buzón.
-                                if let Some(aviso) = execution_engine::execution_evidence::tomar_aviso_capital() {
-                                    telemetry_server::telemetry_log!("⚠️ [CAPITAL] [TRANSITION] {}", aviso);
-                                }
-                                let aceptada = match &lectura {
-                                    Ok(l) => match puente_transicion.observar_rest_de_sesion(ticket, balance_token.generation(), l) {
-                                        Ok(aceptada_rest) => {
-                                            // DEMO_TEL T3 (T3-1): la revisión REST aceptada, al log (sólo registro).
-                                            quantum_engine::demo_tel::capital_rest_aceptado(&ticket, l, &aceptada_rest);
-                                            true
-                                        }
-                                        Err(execution_engine::puente_cuenta::Rechazo::OtraEra) => break,
-                                        // V4E (P1-c): el token ya no es de la sesión de esta era.
-                                        Err(execution_engine::puente_cuenta::Rechazo::OtraSesion { .. }) => break,
-                                        Err(e) => {
-                                            // Atrasada o contradictoria: el puente ya
-                                            // tiene algo de esta era (del stream).
-                                            telemetry_server::telemetry_log!("[TRANSITION] Lectura de la cuenta descartada por el puente: fuente=rest T={} E=N/D motivo={}: {}", l.tiempo_saldo_ms.map_or_else(|| "N/D".to_string(), |t| t.to_string()), e.motivo(), e);
-                                            puente_transicion.observacion().is_some()
-                                        }
-                                    },
-                                    Err(e) => {
-                                        telemetry_server::telemetry_log!("[TRANSITION] Lectura de la cuenta fallida (intento {}): {}", intento, e.chars().take(300).collect::<String>());
-                                        false
-                                    }
-                                };
-                                if aceptada {
-                                    // 3a: el cero explícito ya está en el puente (plano de
-                                    // seguridad), pero no siembra el arena ni el tamaño.
-                                    if let Some(Some(rechazo)) = lectura.as_ref().ok().map(|l| l.rechazo_arranque.clone()) {
-                                        telemetry_server::telemetry_log!("🚨 [TRANSITION] {}: el cero llega al freno, el arena no se siembra", rechazo);
-                                        break;
-                                    }
-                                    let publicado = puente_transicion.con_era_vigente(era_mainnet, |vigente| {
-                                        let bal = vigente.map_or(f64::NAN, |o| o.saldo);
-                                        oms_balance
-                                            .publish_current_balance(&balance_token, bal, |balance| {
-                                                saldo_transicion.store(balance.to_bits(), Ordering::Relaxed);
-                                                // V4G: el saldo dimensionable ya lo entrego el
-                                                // publicador al aceptarse esta REST (un solo
-                                                // camino). `base_capital` es la referencia de
-                                                // tamano de Risk, no el dimensionable.
-                                                arena_real_clone.config.base_capital.store(balance, Ordering::Relaxed);
-                                                let _ = db_tx_clone.try_send((balance, 0.0));
-                                            })
-                                            .then_some(bal)
-                                    });
-                                    match publicado {
-                                        Some(Some(bal)) => telemetry_server::telemetry_log!("🌍 [TRANSITION] Balance de sesión vigente publicado: ${:.4} (era {})", bal, era_mainnet),
-                                        _ => telemetry_server::telemetry_log!("[TRANSITION] Balance inválido u obsoleto: observación descartada sin mutar capital"),
-                                    }
-                                    break;
-                                }
-                                // Reintento: el GET fallido no deja la era sin saldo
-                                // para siempre (el resincronizador también lo cubre).
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            }
-
                             if let Ok(real_positions) = balance_executor.fetch_open_positions().await {
                                 telemetry_server::telemetry_log!("🔍 [TRUTH-SYNC] Reconciling Mainnet API Positions...");
                                 for pos in real_positions {
@@ -8202,6 +8359,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     let unified_cap = f64::from_bits(unified_capital.load(Ordering::Relaxed));
+                    let unified_cap = if fase_cartera == FaseCartera::F2 {
+                        engine_real.arena.unified_capital.load(Ordering::Acquire)
+                    } else {
+                        unified_cap
+                    };
 
                     if let Some((is_long, pnl, qty)) = closed_order {
                         // CL-108: un cierre aprendido cambia el estado (salvo
@@ -8493,6 +8655,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         c.positions.total_margin_used()
                     }).sum();
                     let cap_now = (engine_real.arena.unified_capital.load(Ordering::Relaxed) - total_margin_used).max(0.0);
+                    let cap_now = if fase_cartera == FaseCartera::F2 {
+                        engine_real.arena.unified_capital.load(Ordering::Acquire)
+                    } else {
+                        cap_now
+                    };
                     let mut prepared_entries = Vec::with_capacity(entry_orders.len());
 
                     for reserved_entry in &entry_orders {
@@ -8920,6 +9087,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 engine_real.arena.used_margin.load(Ordering::Relaxed),
                                 margen_propio,
                             );
+                            let free_margin = if fase_cartera == FaseCartera::F2 {
+                                let is_long = final_is_long;
+                                let arena = &engine_real.arena;
+                                quantum_arena::symbol_registry::try_spec(reservation.coin_id).map_or(0.0, |spec| {
+                                    risk_engine::orchestrator::PortfolioOrchestrator::new(arena).margen_cartera_publicado_para_orden(
+                                        is_long, spec.min_notional, Some(reservation.clave()),
+                                    )
+                                })
+                            } else {
+                                free_margin
+                            };
                             let effective_leverage = match risk_engine::envio::apalancamiento_de_envio(
                                 exec_leverage,
                                 apalancamiento_validado,
@@ -9844,6 +10022,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 telemetry_server::telemetry_log!("[SHUTDOWN] Cierre sin confirmar: {:?}", recibo.errores());
             }
+            if let Some(canal) = &enlace_control_f1 {
+                if !rt_handle_for_thread.block_on(canal.finalizar()) {
+                    telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
+                }
+            }
             telemetry_server::macros::vaciar_telemetria();
             std::process::exit(recibo.codigo());
         }
@@ -9865,12 +10048,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         url: Arc::clone(&ws_url),
         anuncia_reconexion: true,
         marca_stall: true,
+        control_f1: None,
     };
     let lector_mercado = LectorWs {
         nombre: "mercado",
         url: ws_url_mercado,
         anuncia_reconexion: false,
         marca_stall: false,
+        control_f1: mercado_control_f1,
     };
     {
         let tx_events = tx_events.clone();
@@ -9971,6 +10156,7 @@ struct LectorWs {
     /// Sólo el público marca el feed como caído: el inmune y el interlock de
     /// entradas vigilan el feed de decisión.
     marca_stall: bool,
+    control_f1: Option<(Arc<cartera_f1_control::Canal>, Arc<std::sync::Mutex<execution_engine::colateral_index::CatalogoColateral>>)>,
 }
 
 /// Espera una orden de reconexión del canal de control. Sin canal, o con el
@@ -10203,6 +10389,9 @@ async fn bucle_lector_ws(
                 continue;
             }
             Ok(Ok((ws_stream, _))) => {
+                if let Some((canal, catalogo)) = &cfg.control_f1 {
+                    canal.mercado(true, catalogo);
+                }
                 telemetry_server::telemetry_log!(
                     "✅ [WS] WebSocket TLS Connected with TCP_NODELAY. ({})",
                     cfg.nombre
@@ -10271,6 +10460,9 @@ async fn bucle_lector_ws(
                             break;
                         }
                     }
+                }
+                if let Some((canal, catalogo)) = &cfg.control_f1 {
+                    canal.mercado(false, catalogo);
                 }
                 telemetry_server::telemetry_log!("⚠️ [WS] Reconnecting... ({})", cfg.nombre);
             }
@@ -10853,6 +11045,237 @@ mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn r_rest_f1_loopback_429_fallo_tardio_y_normalizacion() {
+        use execution_engine::colateral_index::CatalogoColateral;
+        use execution_engine::executor::OrderExecutor;
+        use execution_engine::puente_cuenta::PuenteCuenta;
+        use execution_engine::resincronizar_cuenta::{
+            rescatar_cartera_f1, resincronizar_una_vez_f1_con_ticket, Pausa,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::oneshot;
+
+        const CUENTA: &str = "/fapi/v2/account";
+        const INDICE: &str = "/fapi/v1/assetIndex";
+        const FOTO: &str = r#"{"assets":[{"asset":"USDT","walletBalance":"90","updateTime":20},{"asset":"BTC","walletBalance":"0.5","updateTime":20}],"positions":[],"multiAssetsMargin":true}"#;
+        const SIN_P: &str = r#"{"assets":[{"asset":"USDT","walletBalance":"90","updateTime":20}]}"#;
+        const FX: &str = concat!(
+            r#"[{"symbol":"BTCUSD","time":20,"index":"10","bidBuffer":"0","askBuffer":"0","bidRate":"10","askRate":"10"},"#,
+            r#"{"symbol":"USDTUSD","time":20,"index":"1","bidBuffer":"0","askBuffer":"0","bidRate":"1","askRate":"1"}]"#,
+        );
+        const OK: &str = "200 OK";
+        let guion = [
+            (CUENTA, OK, FOTO), (INDICE, "429 Too Many Requests", "{}"),
+            (CUENTA, OK, SIN_P),
+            (CUENTA, OK, FOTO), (INDICE, OK, "[]"),
+            (CUENTA, OK, FOTO), (INDICE, OK, "[]"),
+            (CUENTA, OK, FOTO), (INDICE, OK, "[]"),
+            (CUENTA, OK, FOTO), (INDICE, OK, FX),
+        ];
+        let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", oyente.local_addr().unwrap());
+        let servidor = async {
+            let mut vistos = Vec::new();
+            for (ruta, estado, cuerpo) in guion {
+                let (mut conexion, _) = oyente.accept().await.unwrap();
+                let mut lector = BufReader::new(&mut conexion);
+                let mut linea = String::new();
+                lector.read_line(&mut linea).await.unwrap();
+                let peticion = linea.split_whitespace().nth(1).unwrap();
+                assert!(linea.starts_with("GET "));
+                assert_eq!(peticion.split('?').next(), Some(ruta));
+                vistos.push(ruta);
+                loop {
+                    linea.clear();
+                    assert_ne!(lector.read_line(&mut linea).await.unwrap(), 0);
+                    if linea == "\r\n" {
+                        break;
+                    }
+                }
+                let wire = format!(
+                    "HTTP/1.1 {estado}\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{cuerpo}",
+                    cuerpo.len(),
+                );
+                conexion.write_all(wire.as_bytes()).await.unwrap();
+                conexion.shutdown().await.unwrap();
+            }
+            vistos
+        };
+        let prueba = async {
+            let executor = OrderExecutor::new(String::new(), "offline-contract".into(), true)
+                .con_base_de_prueba(&base);
+            let puente = PuenteCuenta::new();
+            let sesion = puente.sesion() + 1;
+            let (_, era) = puente.relevar_sesion(|| ((), Some(sesion)));
+            puente.abrir_socket(era.unwrap()).unwrap();
+            let ventana = CatalogoColateral::ventana_frescura_rest();
+            let catalogo = std::sync::Mutex::new(CatalogoColateral::con_ventanas(ventana, ventana));
+            let mut pausa = Pausa::nueva();
+            for segundos in [5, 10, 20, 30] {
+                let (ticket, falta_cartera) = puente.plan_rest_f1(sesion, None).unwrap();
+                assert!(falta_cartera);
+                let (_, evidencia) = resincronizar_una_vez_f1_con_ticket(
+                    &puente, ticket, sesion, executor.fetch_account_cartera_con_recepcion(),
+                    Pausa::PRIMER_FALLO, |_| {},
+                ).await.unwrap();
+                if let Some(evidencia) = evidencia {
+                    let sello = evidencia.sello();
+                    let (confirmar, resultado) = oneshot::channel();
+                    let mut entrega = super::ConfirmacionRestF1 { sello, resultado };
+                    assert!(matches!(entrega.revisar(&puente, &mut pausa),
+                        super::EstadoEntregaF1::EnCurso(t) if t == sello));
+                    assert!(puente.plan_rest_f1(sesion, Some(sello)).is_none());
+                    let rescate = rescatar_cartera_f1(
+                        &puente, &evidencia, &catalogo, executor.obtener_asset_index(),
+                        Pausa::PRIMER_FALLO, || true, |_| panic!("un índice fallido no publica"),
+                    ).await;
+                    let error = rescate.err().expect("índice fallido");
+                    if segundos == Pausa::PRIMER_FALLO.as_secs() {
+                        assert!(error.contains("HTTP_429_RATE_LIMITED"), "{error}");
+                    } else {
+                        assert!(error.contains("índice incompleto"), "{error}");
+                    }
+                    confirmar.send(Err(())).unwrap();
+                    assert!(matches!(entrega.revisar(&puente, &mut pausa), super::EstadoEntregaF1::Reintentar));
+                } else {
+                    assert_eq!(segundos, 10, "solo la foto sin P omite la entrega al índice");
+                    pausa.fallo();
+                }
+                assert_eq!(pausa.actual(), std::time::Duration::from_secs(segundos));
+                assert!(pausa.actual() > Pausa::REPOSO);
+            }
+
+            let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
+            let (_, vieja) = resincronizar_una_vez_f1_con_ticket(
+                &puente, ticket, sesion, executor.fetch_account_cartera_con_recepcion(),
+                Pausa::PRIMER_FALLO, |_| {},
+            ).await.unwrap();
+            let vieja = vieja.unwrap();
+            let (confirmar_vieja, resultado_viejo) = oneshot::channel();
+            let mut entrega_vieja = super::ConfirmacionRestF1 { sello: vieja.sello(), resultado: resultado_viejo };
+            let (llego_indice, esperando_indice) = oneshot::channel();
+            let (abrir_paso, esperar_relevo) = oneshot::channel();
+            let consume_vieja = async {
+                let rescate = rescatar_cartera_f1(
+                    &puente, &vieja, &catalogo,
+                    async {
+                        let respuesta = executor.obtener_asset_index().await;
+                        assert!(respuesta.as_ref().is_ok_and(Vec::is_empty));
+                        llego_indice.send(()).unwrap();
+                        esperar_relevo.await.unwrap();
+                        respuesta
+                    },
+                    Pausa::PRIMER_FALLO, || true, |_| panic!("un índice antiguo no publica"),
+                ).await;
+                assert!(rescate.is_err());
+                confirmar_vieja.send(Err(())).unwrap();
+            };
+            let cambiar_ticket = async {
+                esperando_indice.await.unwrap();
+                let nueva_sesion = sesion + 1;
+                let (_, era) = puente.relevar_sesion(|| ((), Some(nueva_sesion)));
+                puente.abrir_socket(era.unwrap()).unwrap();
+                let (ticket, _) = puente.plan_rest_f1(nueva_sesion, Some(vieja.sello())).unwrap();
+                let (_, nueva) = resincronizar_una_vez_f1_con_ticket(
+                    &puente, ticket, nueva_sesion, executor.fetch_account_cartera_con_recepcion(),
+                    Pausa::PRIMER_FALLO, |_| {},
+                ).await.unwrap();
+                abrir_paso.send(()).unwrap();
+                nueva.unwrap()
+            };
+            let ((), nueva) = tokio::join!(consume_vieja, cambiar_ticket);
+            assert!(matches!(entrega_vieja.revisar(&puente, &mut pausa), super::EstadoEntregaF1::Terminada));
+            assert_eq!(pausa.actual(), Pausa::MAXIMA);
+            let (confirmar, resultado) = oneshot::channel();
+            let mut entrega = super::ConfirmacionRestF1 { sello: nueva.sello(), resultado };
+            assert!(matches!(entrega.revisar(&puente, &mut pausa), super::EstadoEntregaF1::EnCurso(_)));
+            let foto = rescatar_cartera_f1(
+                &puente, &nueva, &catalogo, executor.obtener_asset_index(),
+                Pausa::PRIMER_FALLO, || true, |_| {},
+            ).await.unwrap();
+            assert!(foto.observacion.unwrap().completa);
+            confirmar.send(Ok(foto.ticket)).unwrap();
+            assert!(matches!(entrega.revisar(&puente, &mut pausa), super::EstadoEntregaF1::Terminada));
+            assert_eq!(pausa.actual(), Pausa::REPOSO);
+            assert!(puente.plan_rest_f1(puente.sesion(), None).is_none());
+        };
+        let (vistos, ()) = tokio::time::timeout(Pausa::MAXIMA, async { tokio::join!(servidor, prueba) })
+            .await.expect("guion HTTP completado");
+        assert_eq!(vistos.iter().filter(|ruta| **ruta == CUENTA).count(), 6);
+        assert_eq!(vistos.iter().filter(|ruta| **ruta == INDICE).count(), 5);
+    }
+
+    #[test]
+    fn r_rest_f1_pulso_libre_comparte_sello_y_conserva_la_foto_emitida() {
+        use execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
+        use execution_engine::puente_cuenta::{FilaSaldoActivo, LecturaCartera, PuenteCuenta};
+
+        let w = CatalogoColateral::ventana_frescura_rest();
+        let tick = std::time::Duration::from_nanos(1);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + w;
+        let mut catalogo = CatalogoColateral::con_ventanas(w, w);
+        let lectura = LecturaCartera {
+            activos: vec![("BTC".into(), FilaSaldoActivo {
+                wallet_balance: Some(1.0),
+                margin_available: Some(0.5),
+                ..FilaSaldoActivo::default()
+            })],
+            posiciones: Some(Vec::new()),
+        };
+
+        let f1 = PuenteCuenta::new();
+        f1.observar_cartera_rest(&lectura);
+        let (antes, _) = f1.observacion_cartera_f1_en(&catalogo, t0);
+        let antes = antes.expect("foto previa a FX");
+        let emitida = linea_cartera_60s(Some(&antes), None);
+        assert!(emitida.contains(" libre=N/D "));
+
+        for (simbolo, activo, index) in [("BTCUSD", "BTC", 10.0), ("USDTUSD", "USDT", 1.0)] {
+            assert!(catalogo.insertar(PrecioColateral {
+                simbolo: simbolo.into(),
+                activo: activo.into(),
+                index,
+                bid_buffer: 0.0,
+                ask_buffer: 0.0,
+                bid_rate: index,
+                ask_rate: index,
+                marca_exchange_ms: 1,
+                recibido_mono: t1,
+                origen: OrigenPrecio::Rest,
+            }));
+        }
+
+        let f2 = PuenteCuenta::new();
+        f2.activar_cartera_v5();
+        f2.activar_uso_cartera();
+        f2.observar_cartera_rest(&lectura);
+        // El reloj anterior del catálogo trata una recepción futura como edad cero.
+        let (f2, _) = f2.observacion_cartera_para_telemetria(&catalogo).expect("ticket F2");
+        let f2 = f2.expect("foto F2");
+        assert_eq!(f2.margen_libre_cartera, Some(5.0));
+        assert!(linea_cartera_60s(Some(&f2), None).contains(" libre=5 "));
+
+        for (sello, libre, valor_btc, campo) in [
+            (t0, None, None, " libre=N/D "),
+            (t1 - tick, None, None, " libre=N/D "),
+            (t1, Some(5.0), Some(10.0), " libre=5 "),
+            (t1 + w, Some(5.0), Some(10.0), " libre=5 "),
+            (t1 + w + tick, None, None, " libre=N/D "),
+        ] {
+            let (foto, _) = f1.observacion_cartera_f1_en(&catalogo, sello);
+            let foto = foto.expect("BTC presente");
+            assert_eq!(foto.margen_libre_cartera, libre);
+            assert_eq!(foto.activos[0].valor_usdt, valor_btc);
+            assert_eq!(foto.completa, valor_btc.is_some());
+            assert!(linea_cartera_60s(Some(&foto), None).contains(campo));
+        }
+        assert_eq!(antes.margen_libre_cartera, None);
+        assert_eq!(antes.activos[0].valor_usdt, None);
+        assert_eq!(linea_cartera_60s(Some(&antes), None), emitida);
+    }
 
     #[test]
     fn cartera4b_r2_h8_telemetria_puede_retener_su_foto_sin_retener_el_catalogo() {
@@ -11627,6 +12050,7 @@ mod tests {
                 ))),
                 anuncia_reconexion: false,
                 marca_stall: false,
+                control_f1: None,
             };
             let estado = Arc::new(data_ingest::cola_ws::EstadoCola::new());
             let lector = tokio::spawn(bucle_lector_ws(cfg, tx, rx, estado, None));
@@ -12458,22 +12882,30 @@ mod tests {
         #[test]
         fn cartera3a_resinc_acoplada_en_su_propia_tarea() {
             let sombra = tramo(
-                "la sombra tiene su propia tarea",
-                "let mut pausa = execution_engine::resincronizar_cuenta::Pausa::nueva();",
+                "El trabajador F1 conserva",
+                "if let Some(freno) = freno_cartera.clone()",
             );
             assert!(sombra.contains("rt_handle.spawn(async move"));
-            assert!(sombra.contains("cartera_necesita_resincronizar()"));
-            assert!(sombra.contains("resincronizar_cartera_una_vez"));
-            assert!(sombra.contains("pausa_cartera.fallo()"));
+            assert!(sombra.contains("rescatar_cartera_f1("));
+            assert!(sombra.contains("executor.obtener_asset_index().await"));
+            assert!(sombra.contains("confirmar.send(restauracion.as_ref()"));
+            assert!(!sombra.contains("fetch_account"));
             let operativo = tramo("let mut pausa = ", "let mut productor_diario_imm =");
-            assert!(operativo.contains("resincronizar_una_vez("));
+            assert!(operativo.contains("resincronizar_una_vez_f1_con_ticket("));
+            assert!(operativo.contains("tx_lectura_f1.send("));
+            let confirmacion = tramo("impl ConfirmacionRestF1 {", "fn suspend_symbol_until");
+            assert!(confirmacion.contains("puente.ticket_rest_f1_vigente(self.sello)"));
+            assert!(confirmacion.contains("pausa.fallo();"));
+            let reintento = tramo("Some(EstadoEntregaF1::Reintentar) =>", "puente_rs.plan_rest_f1(");
+            assert!(reintento.contains("espera = pausa.actual();"));
+            assert!(reintento.contains("continue;"));
             assert!(!operativo.contains("resincronizar_cartera_una_vez("));
         }
 
         #[test]
         fn kill2_cartera_emite_solo_en_arranque_pulso_y_resinc_aceptada() {
             let p = produccion();
-            assert_eq!(p.matches("emitir_cartera_update_tel(").count(), 4);
+            assert_eq!(p.matches("emitir_cartera_update_tel(").count(), 2);
             let arranque = tramo("let srv_arr =", "emitir_cartera_update_tel(&puente_cuenta");
             assert!(arranque.contains("srv_margin_cartera"));
             let pulso = tramo(
@@ -12481,11 +12913,11 @@ mod tests {
                 "let d = puente_rs.tomar_diagnostico()",
             );
             assert!(pulso.contains("Duration::from_secs(60)"));
-            assert_eq!(pulso.matches("emitir_cartera_update_tel(").count(), 1);
+            assert!(pulso.contains("observacion_cartera_f1_en("));
+            assert_eq!(pulso.matches("emitir_cartera_update_capturada(").count(), 2);
             assert!(pulso.contains("linea_cartera_60s"));
-            let aceptada = tramo("match &rc {", "pausa_cartera.fallo()");
-            assert!(aceptada.contains("Ok(())"));
-            assert_eq!(aceptada.matches("emitir_cartera_update_tel(").count(), 1);
+            let aceptada = tramo("Ok(foto) => {", "Err(e) => telemetry_server");
+            assert_eq!(aceptada.matches("emitir_cartera_update_capturada(").count(), 1);
             assert!(aceptada.contains("linea_cartera_60s"));
             let tick = tramo("CARTERA-3a (F1 sombra):", "let mut parsed_sym_opt = None;");
             let rama = tick
