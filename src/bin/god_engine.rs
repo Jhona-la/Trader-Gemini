@@ -2237,6 +2237,55 @@ fn sha256_del_ejecutable() -> Option<String> {
     std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| sha256_de_bytes(&b))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CamposAmbitoArranque {
+    estrategia: String,
+    sha_binario: String,
+    sha_config: String,
+}
+
+/// D110: resuelve la estrategia del ambito de arranque en `demo-testnet`.
+/// Con GenomeEnvelope activo mantiene su generacion; sin envelope en Demo
+/// deriva `"baseline-<sha256>"` del genoma baseline serializado. Fuera de
+/// `demo-testnet` devuelve `None`.
+fn resolver_estrategia_ambito(
+    es_demo_testnet: bool,
+    estrategia_genoma: Option<String>,
+    genoma_baseline: &quantum_arena::genome::SuperGenotype,
+) -> Option<String> {
+    if !es_demo_testnet {
+        return None;
+    }
+    estrategia_genoma.or_else(|| {
+        serde_json::to_vec(genoma_baseline)
+            .ok()
+            .map(|b| format!("baseline-{}", sha256_de_bytes(&b)))
+    })
+}
+
+/// D110: exige estrategia, SHA del binario y SHA de configuracion para emitir
+/// el ambito en `demo-testnet` (fail-closed ante cualquier campo faltante).
+fn validar_campos_ambito_arranque(
+    es_demo_testnet: bool,
+    estrategia: Option<String>,
+    sha_binario: Option<String>,
+    sha_config: Option<String>,
+) -> Result<Option<CamposAmbitoArranque>, &'static str> {
+    match (es_demo_testnet, estrategia, sha_binario, sha_config) {
+        (false, _, _, _) => Ok(None),
+        (true, None, _, _) => Err("sin_estrategia"),
+        (true, _, None, _) => Err("sin_sha_binario"),
+        (true, _, _, None) => Err("sin_sha_config"),
+        (true, Some(estrategia), Some(sha_binario), Some(sha_config)) => {
+            Ok(Some(CamposAmbitoArranque {
+                estrategia,
+                sha_binario,
+                sha_config,
+            }))
+        }
+    }
+}
+
 /// D110: cantidad del venue (f64 del transporte) a la escala de cantidad 1e-8, SOLO si el valor
 /// es exactamente representable en esa escala. La reconstruccion de ciclos no admite una cantidad
 /// redondeada: si no cabe, `None` (N/D), nunca un cero a ojo.
@@ -2848,8 +2897,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("⚠️ [CRITICAL] Fallo en la Secuencia de Lanzamiento: {}. El sistema no puede operar a ciegas sin datos de red o símbolos. Abortando.", e);
     });
 
-    quantum_arena::symbols::update_dynamic_universe(symbols.clone());
-
     // B3.38 — IDENTIDAD coin_id↔símbolo. El registry arranca VACÍO
     // (get_default_specs = []) y nada lo poblaba con la lista del
     // bootloader: el primer update_registry en correr era el del daemon
@@ -2881,28 +2928,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "🧬 [B3.38] Identidad registrada: {} símbolos del bootloader en orden de slot (core≡handler)",
         symbols.len()
     );
-
-    let dynamic_config_bin_path = EnvManager::data_path("dynamic_config.bin");
-    let dynamic_config_json_path = EnvManager::data_path("dynamic_config.json");
-    let config_bytes = std::fs::read(&dynamic_config_bin_path).unwrap_or_default();
-    let mut config: TensorConfig = bincode::deserialize(&config_bytes).unwrap_or_else(|_| {
-        let config_str =
-            std::fs::read_to_string(&dynamic_config_json_path).unwrap_or_else(|_| "".to_string());
-        serde_json::from_str(&config_str).unwrap_or_else(|_| TensorConfig {
-            symbols: symbols.clone(),
-            is_testnet: false, // We always use mainnet data, paper trading intercepts execution
-        })
-    });
-    // F1-064 (Ola Ω172): Sincronizar y persistir config atómicamente con los símbolos autoritativos
-    if config.symbols != symbols {
-        config.symbols = symbols.clone();
-        if let Ok(encoded) = bincode::serialize(&config) {
-            let _ = std::fs::write(&dynamic_config_bin_path, encoded);
-        }
-        if let Ok(json_str) = serde_json::to_string_pretty(&config) {
-            let _ = std::fs::write(&dynamic_config_json_path, json_str);
-        }
-    }
 
     let (telemetry_tx, _) = tokio::sync::broadcast::channel(100);
 
@@ -2947,52 +2972,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DEMO-A (A5): el host del feed es el canonico del perfil sellado (`BEST_WS_ENDPOINT`, si
     // vino, ya se valido contra ese mismo literal antes de nada). Ya no hay seleccion por
     // latencia ni un host elegido por sintaxis: CL-54 (solo USDⓈ-M) queda cumplido por
-    // construccion.
-    let initial_ws_host = contexto_arranque.host_feed().to_string();
-    // I-1b (Línea I): una URL por categoría. La URL heredada sin categoría
-    // (`wss://{host}/stream?streams=…`) sólo recibe en producción la
-    // categoría pública: medido el 2026-10-24, cero velas y cero
-    // liquidaciones en 40 s mientras `/market` entregaba 122 velas y 5
-    // liquidaciones (docs/audit/linea_i/SONDAS_WS_2026-10-24.md). En testnet
-    // la ruta heredada sí lo entregaba todo: demo y producción divergían.
-    let urls_del_feed = match data_ingest::rutas_feed::urls_feed(&initial_ws_host, &symbols) {
-        Ok(urls) => urls,
-        Err(e) => {
-            telemetry_server::telemetry_log!(
-                "❌ [WS] No se pudieron armar las URLs del feed: {}. Sin feed no se opera: salida ordenada.",
-                e
-            );
-            telemetry_server::macros::vaciar_telemetria();
-            std::process::exit(1);
-        }
-    };
-    telemetry_server::telemetry_log!(
-        "🔗 [WS] Feed por categoría en {}: /public (libro y trades) y /market (velas y liquidaciones)",
-        initial_ws_host
-    );
-    let ws_url = Arc::new(arc_swap::ArcSwap::from_pointee(urls_del_feed.publica));
-    let ws_url_mercado = Arc::new(arc_swap::ArcSwap::from_pointee(urls_del_feed.mercado));
-
-    let (tx_ws_control, rx_ws_control) = tokio::sync::mpsc::channel::<()>(1);
-
-    // Spawn Dynamic Symbol Manager (Top 10 Evolver)
-    // QO-U1b — UNIVERSO FANTASMA: el WS jamás re-suscribía al rotar el
-    // universo — los símbolos rotados entraban al arena/registry pero
-    // NUNCA recibían ticks (streams congelados al arranque). Ahora el
-    // daemon recibe el ArcSwap de la URL del WS y el canal de control:
-    // al rotar, re-construye la lista de streams y fuerza re-conexión.
-    {
-        let ws_url_for_sm = Arc::clone(&ws_url);
-        let ws_ctrl_for_sm = tx_ws_control.clone();
-        tokio::spawn(async move {
-            quantum_engine::symbol_manager::evolve_symbols_daemon_with_resubscribe(
-                ws_url_for_sm,
-                ws_ctrl_for_sm,
-            )
-            .await;
-        });
-    }
-
+    // construccion. La publicacion final de `DYNAMIC_UNIVERSE`, config y URLs WS ocurre tras
+    // el warmup para excluir simbolos no listados o estancados (>10 min) en Testnet.
     let (tx_events, rx_events) = crossbeam_channel::bounded::<data_ingest::cola_ws::MensajeWs>(
         data_ingest::cola_ws::CAPACIDAD_COLA_WS,
     );
@@ -3540,6 +3521,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
 
+    let (symbols, excluidos_testnet) =
+        god_engine_core::bootloader::filtrar_roster_operativo_testnet(
+            is_testnet,
+            &symbols,
+            &historical_klines,
+        );
+    if !excluidos_testnet.is_empty() {
+        telemetry_server::telemetry_log!(
+            "🧹 [BOOT][TESTNET] {} fuera del roster operativo y sonda ({} activos): {:?}",
+            excluidos_testnet.len(),
+            symbols.len(),
+            excluidos_testnet
+        );
+    }
+    if symbols.is_empty() {
+        telemetry_server::telemetry_log!(
+            "🛑 [BOOT] Sin simbolos operativos validos tras warmup: salida fail-closed."
+        );
+        telemetry_server::macros::vaciar_telemetria();
+        std::process::exit(1);
+    }
+
+    quantum_arena::symbols::update_dynamic_universe(symbols.clone());
+
+    let dynamic_config_bin_path = EnvManager::data_path("dynamic_config.bin");
+    let dynamic_config_json_path = EnvManager::data_path("dynamic_config.json");
+    let config_bytes = std::fs::read(&dynamic_config_bin_path).unwrap_or_default();
+    let mut config: TensorConfig = bincode::deserialize(&config_bytes).unwrap_or_else(|_| {
+        let config_str =
+            std::fs::read_to_string(&dynamic_config_json_path).unwrap_or_else(|_| "".to_string());
+        serde_json::from_str(&config_str).unwrap_or_else(|_| TensorConfig {
+            symbols: symbols.clone(),
+            is_testnet: false, // We always use mainnet data, paper trading intercepts execution
+        })
+    });
+    // F1-064 (Ola Ω172): sincronizar y persistir config con los simbolos autoritativos.
+    if config.symbols != symbols {
+        config.symbols = symbols.clone();
+        if let Ok(encoded) = bincode::serialize(&config) {
+            let _ = std::fs::write(&dynamic_config_bin_path, encoded);
+        }
+        if let Ok(json_str) = serde_json::to_string_pretty(&config) {
+            let _ = std::fs::write(&dynamic_config_json_path, json_str);
+        }
+    }
+
+    let initial_ws_host = contexto_arranque.host_feed().to_string();
+    let urls_del_feed = match data_ingest::rutas_feed::urls_feed(&initial_ws_host, &symbols) {
+        Ok(urls) => urls,
+        Err(e) => {
+            telemetry_server::telemetry_log!(
+                "❌ [WS] Error al armar URLs del feed ({}); salida ordenada.",
+                e
+            );
+            telemetry_server::macros::vaciar_telemetria();
+            std::process::exit(1);
+        }
+    };
+    telemetry_server::telemetry_log!(
+        "🔗 [WS] Feed por categoria en {}: /public (libro/trades) y /market (velas/liq)",
+        initial_ws_host
+    );
+    let ws_url = Arc::new(arc_swap::ArcSwap::from_pointee(urls_del_feed.publica));
+    let ws_url_mercado = Arc::new(arc_swap::ArcSwap::from_pointee(urls_del_feed.mercado));
+
+    let (tx_ws_control, rx_ws_control) = tokio::sync::mpsc::channel::<()>(1);
+    {
+        let ws_url_for_sm = Arc::clone(&ws_url);
+        let ws_ctrl_for_sm = tx_ws_control.clone();
+        tokio::spawn(async move {
+            quantum_engine::symbol_manager::evolve_symbols_daemon_with_resubscribe(
+                ws_url_for_sm,
+                ws_ctrl_for_sm,
+            )
+            .await;
+        });
+    }
+
     let global_learning_rate = 0.001 * (1.0 + initial_genome.quantum_mutation_rate);
     let training_epochs = (10.0 * (1.0 + initial_genome.quantum_mutation_rate)).max(5.0) as usize;
 
@@ -3937,32 +3996,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su texto exacto, capturado al
     // fijar la ventana (el mismo borde que la foto T0).
     let mut saldo_t0_del_arranque: Option<quantum_engine::ciclos_completos::SaldoVenue> = None;
-    let ambito_del_arranque: Option<quantum_engine::ciclos_completos::AmbitoEsperado> = match (
+    let estrategia_es_baseline = es_demo_testnet_arranque && generacion_del_genoma.is_none();
+    let estrategia_del_arranque = resolver_estrategia_ambito(
+        es_demo_testnet_arranque,
+        estrategia_del_arranque,
+        &initial_genome,
+    );
+    let validacion_ambito = validar_campos_ambito_arranque(
         es_demo_testnet_arranque,
         estrategia_del_arranque,
         sha_binario_arranque,
         sha_config_arranque,
-    ) {
-        (false, _, _, _) => None,
-        (true, None, _, _) => {
+    );
+    let ambito_del_arranque: Option<_> = match validacion_ambito {
+        Ok(None) => None,
+        Err("sin_estrategia") => {
             telemetry_server::telemetry_log!(
-                "⚠️ [D110] sin GenomeEnvelope activo en la demo: sin generacion acreditada de la estrategia no hay ambito de arranque (fail-closed)."
+                "⚠️ [D110] {} (fail-closed).",
+                "sin estrategia ni baseline serializable en la demo: sin ambito de arranque"
             );
             None
         }
-        (true, _, None, _) => {
+        Err("sin_sha_binario") => {
             telemetry_server::telemetry_log!(
-                "⚠️ [D110] sin SHA256 del binario en ejecucion: no hay ambito de arranque (fail-closed)."
+                "⚠️ [D110] {} (fail-closed).",
+                "sin SHA256 del binario en ejecucion: no hay ambito de arranque"
             );
             None
         }
-        (true, _, _, None) => {
+        Err(_) => {
             telemetry_server::telemetry_log!(
-                "⚠️ [D110] sin SHA256 de la configuracion resuelta: no hay ambito de arranque (fail-closed)."
+                "⚠️ [D110] {} (fail-closed).",
+                "sin SHA256 de la configuracion resuelta: no hay ambito de arranque"
             );
             None
         }
-        (true, Some(estrategia), Some(sha_binario), Some(sha_config)) => {
+        Ok(Some(CamposAmbitoArranque {
+            estrategia,
+            sha_binario,
+            sha_config,
+        })) => {
+            if estrategia_es_baseline {
+                telemetry_server::telemetry_log!(
+                    "🧬 [D110] {}: {}",
+                    "demo sin envelope activo; estrategia fijada por baseline",
+                    estrategia
+                );
+            }
             let clave_publica = exec.load().client().api_key.load();
             let ventana_desde_ms = quantum_engine::host_oms::reloj_utc_ms();
             let ventana_hasta_ms = ventana_desde_ms.saturating_add(VENTANA_CERTIFICACION_DEMO_MS);
@@ -12105,6 +12185,66 @@ mod tests {
             "suspensión vencida: se envía"
         );
         SYMBOL_SUSPENDED_UNTIL.lock().unwrap().remove(simbolo);
+    }
+
+    #[test]
+    fn d110_baseline_identidad_honesta_y_fail_closed_por_campos() {
+        let base_a = quantum_arena::genome::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let mut base_b = base_a.clone();
+        base_b.global_leverage += 1.0;
+
+        let est_a = resolver_estrategia_ambito(true, None, &base_a)
+            .expect("demo sin envelope deriva baseline");
+        let est_a2 = resolver_estrategia_ambito(true, None, &base_a)
+            .expect("hash determinista del baseline");
+        let est_b = resolver_estrategia_ambito(true, None, &base_b)
+            .expect("genoma distinto produce otro hash");
+        assert!(est_a.starts_with("baseline-"), "{est_a}");
+        assert_eq!(est_a.len(), "baseline-".len() + 64);
+        assert_eq!(est_a, est_a2);
+        assert_ne!(est_a, est_b);
+
+        // Con envelope activo mantiene la generacion intacta; fuera de demo-testnet es None.
+        assert_eq!(
+            resolver_estrategia_ambito(true, Some("42".to_string()), &base_a),
+            Some("42".to_string())
+        );
+        assert_eq!(resolver_estrategia_ambito(false, None, &base_a), None);
+        assert_eq!(
+            resolver_estrategia_ambito(false, Some("42".to_string()), &base_a),
+            None
+        );
+
+        // Otros campos faltantes siguen cerrando el ambito (fail-closed).
+        assert_eq!(
+            validar_campos_ambito_arranque(true, None, Some("b".into()), Some("c".into())),
+            Err("sin_estrategia")
+        );
+        assert_eq!(
+            validar_campos_ambito_arranque(true, Some(est_a.clone()), None, Some("c".into())),
+            Err("sin_sha_binario")
+        );
+        assert_eq!(
+            validar_campos_ambito_arranque(true, Some(est_a.clone()), Some("b".into()), None),
+            Err("sin_sha_config")
+        );
+        assert_eq!(
+            validar_campos_ambito_arranque(false, None, None, None),
+            Ok(None)
+        );
+        assert_eq!(
+            validar_campos_ambito_arranque(
+                true,
+                Some(est_a.clone()),
+                Some("b".into()),
+                Some("c".into()),
+            ),
+            Ok(Some(CamposAmbitoArranque {
+                estrategia: est_a,
+                sha_binario: "b".into(),
+                sha_config: "c".into(),
+            }))
+        );
     }
 
     struct UniverseGuard {
