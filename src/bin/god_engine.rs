@@ -3596,19 +3596,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         god_engine_core::evidencia_ignicion::Venue::PapelLocal
     };
-    let evidencia = god_engine_core::evidencia_ignicion::EvidenciaIgnicion {
-        klines_warmup_por_simbolo: klines_por_simbolo,
-        // A1 midió BOOT:255 con limit=1000; el mínimo 500 es la mitad —
-        // holgura configurable del host, no un literal de aprobación.
-        minimo_klines_por_simbolo: 500,
-        venue: venue_evidencia,
-        epochs_entrenamiento_efectivas: entrenamiento_fase4
-            .as_ref()
-            .map(|r| r.epochs_efectivas)
-            .unwrap_or(0),
-        metrica_entrenamiento: entrenamiento_fase4.as_ref().map(|r| r.metrica),
-        oms_reconciled: oms_reconciled.load(Ordering::Relaxed),
-    };
+    // IGN-01: la evidencia se construye en una función reutilizable para
+    // que la reevaluación tras el primer `oms_session.refresh` del arranque
+    // (hilo unificado, más abajo) aplique la MISMA política: mismo
+    // `aprueba_darwin`, mismo mínimo 500 y mismas métricas de fase 4, sin
+    // duplicar la construcción ni tocar el bypass auditable.
+    fn construir_evidencia_ignicion(
+        klines: u32,
+        venue: god_engine_core::evidencia_ignicion::Venue,
+        entrenamiento: Option<god_engine_core::bootloader::ResultadoEntrenamientoFase4>,
+        oms_ok: bool,
+    ) -> god_engine_core::evidencia_ignicion::EvidenciaIgnicion {
+        god_engine_core::evidencia_ignicion::EvidenciaIgnicion {
+            klines_warmup_por_simbolo: klines,
+            // A1 midió BOOT:255 con limit=1000; el mínimo 500 es la mitad —
+            // holgura configurable del host, no un literal de aprobación.
+            minimo_klines_por_simbolo: 500,
+            venue,
+            epochs_entrenamiento_efectivas: entrenamiento.map(|r| r.epochs_efectivas).unwrap_or(0),
+            metrica_entrenamiento: entrenamiento.map(|r| r.metrica),
+            oms_reconciled: oms_ok,
+        }
+    }
+    let evidencia = construir_evidencia_ignicion(
+        klines_por_simbolo,
+        venue_evidencia,
+        entrenamiento_fase4,
+        oms_reconciled.load(Ordering::Relaxed),
+    );
     match evidencia.aprueba_darwin() {
         god_engine_core::evidencia_ignicion::VeredictoDarwin::Aprobado => {
             telemetry_server::telemetry_log!(
@@ -4252,6 +4267,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let estado_cola = Arc::clone(&estado_cola);
         let wake_imm = tx_events.clone();
         let enlace_control_f1 = enlace_control_f1.clone();
+        let darwin_approved_ignicion = Arc::clone(&darwin_approved);
+        let oms_reconciled_ignicion = Arc::clone(&oms_reconciled);
         move || {
         if let Some(core_ids) = core_affinity::get_core_ids() {
             if core_ids.len() > 1 {
@@ -5861,6 +5878,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // No positions-only shortcut can authorize a live session.
         let boot_oms = rt_handle.block_on(oms_session.refresh(&arena_real));
         telemetry_server::telemetry_log!("🧾 [BOOT_OMS] Resultado de snapshot conjunto: {:?}", boot_oms);
+
+        // IGN-01: la evidencia de ignición se construyó antes del primer
+        // snapshot OMS, así que en cuenta viva `oms_reconciled` era false y
+        // el veredicto inicial rechaza con `oms_no_reconciliado` aunque el
+        // resto de la evidencia esté completa. Ahora que `refresh` ya corrió,
+        // si Darwin sigue sin aprobar se reevalúa con la MISMA función de
+        // evidencia y el MISMO `aprueba_darwin` (mínimo 500, métricas de
+        // fase 4); el bypass auditable queda sólo en la evaluación inicial.
+        // En `paper-mainnet` (`PapelLocal`), `OmsSession` mantiene
+        // `oms_reconciled=true` y `aprueba_darwin` sigue rechazando con
+        // `papel_local_no_reconcilia`: la política y el flag no cambian.
+        if !darwin_approved_ignicion.load(Ordering::Relaxed) {
+            let evidencia_oms = construir_evidencia_ignicion(
+                klines_por_simbolo,
+                venue_evidencia,
+                entrenamiento_fase4,
+                oms_reconciled_ignicion.load(Ordering::Relaxed),
+            );
+            match evidencia_oms.aprueba_darwin() {
+                god_engine_core::evidencia_ignicion::VeredictoDarwin::Aprobado => {
+                    telemetry_server::telemetry_log!(
+                        "✅ [IGNICIÓN] reevaluación tras el OMS: Darwin APROBADO por evidencia"
+                    );
+                    darwin_approved_ignicion.store(true, Ordering::Relaxed);
+                }
+                god_engine_core::evidencia_ignicion::VeredictoDarwin::Rechazado(razon) => {
+                    telemetry_server::telemetry_log!(
+                        "🛑 [IGNICIÓN] reevaluación tras el OMS: Darwin sigue RECHAZADO ({})",
+                        razon
+                    );
+                }
+            }
+        }
 
         let arena_telemetry = Arc::clone(&arena_real);
         let telemetry_tx_for_server = telemetry_tx.clone();
