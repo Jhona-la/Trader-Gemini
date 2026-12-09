@@ -358,7 +358,7 @@ fn corr_b2_3_cableado_del_inmune_sin_espera_diaria() {
         );
     }
     let vincula = p
-        .find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));")
+        .find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(g));")
         .expect("vincula");
     let lanza = p.find("g.iniciar_persistidor(").expect("persistidor");
     assert!(
@@ -1736,7 +1736,7 @@ fn corr_b4_10_cableado_del_host() {
     // Host: el persistidor se lanza al crear la guarda (CORR-B2) y el STOP del binario es
     // `candado_del_operador` (probado funcionalmente en corr_b2_3).
     let vincula = p
-        .find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));")
+        .find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(g));")
         .expect("vincula");
     let lanza = p.find("g.iniciar_persistidor(").expect("persistidor");
     assert!(
