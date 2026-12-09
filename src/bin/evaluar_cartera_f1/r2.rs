@@ -675,7 +675,7 @@ impl Control {
         let mut excluidas = 0;
         let mut incompletas_confirmadas = 0;
         let mut sin_episodio = false;
-        for ((tipo, seq), _) in &self.ventanas {
+        for (tipo, seq) in self.ventanas.keys() {
             // Las filas anteriores al fin aportan evidencia independiente de sus limites.
             if tipo != "pulso" {
                 continue;

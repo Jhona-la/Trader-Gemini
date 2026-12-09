@@ -246,6 +246,7 @@ enum Fuente {
 
 struct Actualizacion {
     ts: u64,
+    #[allow(dead_code)]
     era: Option<u64>,
     estado: Estado,
     fuente: Fuente,

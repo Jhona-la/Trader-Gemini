@@ -11,6 +11,7 @@ use execution_engine::puente_cuenta::{
 
 #[path = "../src/bin/cartera_f1_control/mod.rs"]
 mod productor;
+#[allow(clippy::duplicate_mod)]
 #[path = "../src/bin/cartera_f1_control/pulso.rs"]
 mod productor_r4;
 

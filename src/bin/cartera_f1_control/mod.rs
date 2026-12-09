@@ -172,6 +172,7 @@ impl Canal {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn canal(
     capacidad: usize,
 ) -> (
@@ -665,6 +666,7 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         self.fotos.push(foto);
     }
 
+    #[allow(clippy::type_complexity)]
     fn conciliar(
         &mut self,
         ws: Option<&ObservacionCartera>,
@@ -839,6 +841,7 @@ fn cuantil_bilateral(alfa: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn pulso_desde_puente_fixture(
     lectura: &execution_engine::puente_cuenta::LecturaCartera,
     mut catalogo: CatalogoColateral,
@@ -890,6 +893,7 @@ pub(super) fn pulso_desde_puente_fixture(
 pub(super) use prueba_cierre::{muestra as muestra_cierre_f1, Caso as CasoCierreF1};
 
 #[cfg(test)]
+#[allow(dead_code)]
 mod prueba_cierre {
     use super::*;
     use execution_engine::colateral_index::PrecioColateral;
