@@ -181,7 +181,7 @@ async fn demo_day_loss_b4_sin_ancla_o_equity_invalida_retiene_y_sin_guarda_no_ve
 fn demo_day_loss_b4_cableado_del_binario() {
     let h = include_str!("../src/bin/god_engine.rs").replace("\r\n", "\n");
     let nace = h.find("if contexto_arranque.es_demo_testnet() {\n            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(").expect("solo demo-testnet");
-    let vincula = h.find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(&g));").expect("vinculada");
+    let vincula = h.find("let _ = oms_session.vincular_guarda_diaria(Arc::clone(g));").expect("vinculada");
     assert!(nace < vincula);
     let freno = h.find("let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);").expect("freno");
     // CORR-B2/B4: la observacion se entrega al persistidor sin esperar (misma equity y pico), en un
