@@ -14,9 +14,12 @@
 use crate::colateral_index::{CatalogoColateral, PrecioColateral};
 use crate::execution_evidence::CuentaCartera;
 use crate::puente_cuenta::{
-    LecturaCartera, LecturaCuenta, MargenRestV5, Observacion, PuenteCuenta, Ticket,
+    LecturaCartera, LecturaCuenta, MargenRestV5, Observacion, ObservacionCartera, PuenteCuenta,
+    Ticket,
 };
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Una pasada de resincronización. `Err` con el motivo; el puente sólo cambia
@@ -54,6 +57,230 @@ where
         .con_era_vigente(ticket.era(), |vigente| publicar(&vigente.unwrap_or(obs)))
         .ok_or_else(|| "la era cambió durante la lectura".to_string())?;
     Ok(obs)
+}
+
+/// La evidencia lleva el sello de la aceptación del mismo GET operativo.
+pub struct CuentaAdmitidaF1 {
+    sello: Ticket,
+    cuenta: CuentaCartera,
+    recibido: Instant,
+}
+
+impl CuentaAdmitidaF1 {
+    pub fn sello(&self) -> Ticket {
+        self.sello
+    }
+}
+
+pub async fn resincronizar_una_vez_f1<F>(
+    puente: &PuenteCuenta,
+    sesion: u64,
+    lectura: F,
+    tope: Duration,
+    publicar: impl FnOnce(&Observacion),
+) -> Result<(Observacion, Option<CuentaAdmitidaF1>), String>
+where
+    F: Future<Output = Result<(LecturaCuenta, Option<CuentaCartera>, Instant), String>>,
+{
+    resincronizar_una_vez_f1_con_ticket(puente, puente.ticket(), sesion, lectura, tope, publicar)
+        .await
+}
+
+/// Ejecuta el plan F1 con el ticket fijado al decidir que hacía falta el GET.
+pub async fn resincronizar_una_vez_f1_con_ticket<F>(
+    puente: &PuenteCuenta,
+    ticket: Ticket,
+    sesion: u64,
+    lectura: F,
+    tope: Duration,
+    publicar: impl FnOnce(&Observacion),
+) -> Result<(Observacion, Option<CuentaAdmitidaF1>), String>
+where
+    F: Future<Output = Result<(LecturaCuenta, Option<CuentaCartera>, Instant), String>>,
+{
+    let (l, cuenta, recibido) = match tokio::time::timeout(tope, lectura).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => return Err(format!("GET fallido: {e}")),
+        Err(_) => return Err(format!("GET sin respuesta en {} ms", tope.as_millis())),
+    };
+    // El cero explícito de 3a también entra: es el plano de seguridad.
+    // V4B: el motivo sale con la fuente y la marca del saldo (REST no trae E).
+    let cuerpo_f1_completo = cuenta
+        .as_ref()
+        .is_some_and(|cuenta| exposicion_f1(&LecturaCartera::from(cuenta)).is_some());
+    // Conserva las anclas literales de capital_v4d/v4e/v4f.
+    #[rustfmt::skip]
+    let (obs, sello) = puente.observar_rest_de_sesion_con_ticket(
+        ticket, sesion, &l, cuerpo_f1_completo,
+    ).map_err(|e| {
+        let t = l.tiempo_saldo_ms.map_or_else(|| "N/D".to_string(), |t| t.to_string());
+        format!("fuente=rest T={t} E=N/D motivo={}: {e}", e.motivo())
+    })?;
+    // Se publica lo VIGENTE bajo el mutex (un evento pudo llegar en medio).
+    puente
+        .con_era_vigente(ticket.era(), |vigente| publicar(&vigente.unwrap_or(obs)))
+        .ok_or_else(|| "la era cambió durante la lectura".to_string())?;
+    let evidencia = sello.zip(cuenta).map(|(sello, cuenta)| CuentaAdmitidaF1 {
+        sello,
+        cuenta,
+        recibido,
+    });
+    if let Some(evidencia) = evidencia.as_ref() {
+        puente.incorporar_rest_operativa_f1(evidencia.sello, &evidencia.cuenta, evidencia.recibido);
+    }
+    Ok((obs, evidencia))
+}
+
+pub struct RestauracionF1 {
+    pub observacion: Option<ObservacionCartera>,
+    pub ticket: Ticket,
+    pub marca_indice_ms: Option<u64>,
+    pub margen: Option<f64>,
+}
+
+/// Valida B y P antes de pedir FX. Los ceros con posición conservan la
+/// dependencia de índice aunque la suma nativa sea cero.
+fn exposicion_f1(lectura: &LecturaCartera) -> Option<BTreeMap<&str, (f64, bool)>> {
+    let mut exposicion = BTreeMap::new();
+    for (activo, fila) in &lectura.activos {
+        let wallet = fila.wallet_balance.filter(|w| w.is_finite())?;
+        if activo.is_empty()
+            || exposicion
+                .insert(activo.as_str(), (wallet, wallet != 0.0))
+                .is_some()
+        {
+            return None;
+        }
+    }
+    if exposicion.is_empty() {
+        return None;
+    }
+    let mut vistas = HashSet::new();
+    for fila in lectura.posiciones.as_ref()? {
+        if fila.clave.0.is_empty() || !vistas.insert(&fila.clave) {
+            return None;
+        }
+        if fila.cantidad.filter(|v| v.is_finite())? == 0.0 {
+            continue;
+        }
+        let upnl = fila.upnl.filter(|v| v.is_finite())?;
+        let mut margenes = exposicion.iter_mut().filter(|(activo, _)| {
+            crate::puente_cuenta::margen_en_activo(
+                &fila.clave.0,
+                fila.margin_asset.as_deref(),
+                activo,
+            )
+        });
+        let (_, (saldo, necesita_fx)) = margenes.next()?;
+        if margenes.next().is_some() {
+            return None;
+        }
+        *saldo += upnl;
+        if !saldo.is_finite() {
+            return None;
+        }
+        *necesita_fx = true;
+    }
+    Some(exposicion)
+}
+
+fn cubre_f1(
+    exposicion: &BTreeMap<&str, (f64, bool)>,
+    catalogo: &CatalogoColateral,
+    ahora: Instant,
+) -> bool {
+    exposicion
+        .iter()
+        .try_fold(0.0, |suma, (activo, (nativo, necesario))| {
+            if !*necesario {
+                return Some(suma);
+            }
+            let valor = catalogo.valor_usdt_en(activo, *nativo, ahora)?;
+            let total = suma + valor;
+            total.is_finite().then_some(total)
+        })
+        .is_some()
+}
+
+/// Consume un candidato admitido. La única futura de red aquí es el índice.
+pub async fn rescatar_cartera_f1<G>(
+    puente: &PuenteCuenta,
+    evidencia: &CuentaAdmitidaF1,
+    catalogo: &Mutex<CatalogoColateral>,
+    lectura_index: G,
+    tope: Duration,
+    sigue_host: impl Fn() -> bool,
+    publicar_margen: impl FnOnce(Option<f64>),
+) -> Result<RestauracionF1, String>
+where
+    G: Future<Output = Result<Vec<PrecioColateral>, String>>,
+{
+    let lectura = LecturaCartera::from(&evidencia.cuenta);
+    let exposicion = exposicion_f1(&lectura).ok_or("evidencia B/P incompleta")?;
+    let vigente_en = |ahora: Instant| {
+        sigue_host()
+            && ahora
+                .checked_duration_since(evidencia.recibido)
+                .is_some_and(|edad| edad <= Pausa::MAXIMA)
+    };
+    if !vigente_en(Instant::now()) || !puente.admite_candidato_rest_f1(evidencia.sello, &lectura) {
+        return Err("sello F1 superado antes del índice".into());
+    }
+    // Los locks se toman en orden catálogo -> puente. El relevo y la
+    // revisión se comprueban en el mismo paso que escribe B/P e índice.
+    let confirmar = |mut actual: MutexGuard<'_, CatalogoColateral>,
+                     filas: Option<Vec<PrecioColateral>>,
+                     ahora: Instant| {
+        let con_rest = filas.map(|filas| {
+            let mut candidato = actual.clone();
+            for fila in filas {
+                if fila.origen == crate::colateral_index::OrigenPrecio::Rest {
+                    candidato.insertar(fila);
+                }
+            }
+            candidato
+        });
+        if !cubre_f1(&exposicion, con_rest.as_ref().unwrap_or(&actual), ahora) {
+            return Err("índice incompleto para el cuerpo admitido".into());
+        }
+        let margen = evidencia.cuenta.total_margin_balance;
+        let (observacion, ticket) = puente
+            .aceptar_candidato_rest_f1(
+                evidencia.sello,
+                &lectura,
+                &mut actual,
+                con_rest,
+                ahora,
+                || vigente_en(Instant::now()),
+            )
+            .ok_or("sello F1 superado al comprometer el rescate")?;
+        publicar_margen(margen);
+        let marca_indice_ms = actual.filas().map(|f| f.marca_exchange_ms).max();
+        Ok(RestauracionF1 {
+            observacion,
+            ticket,
+            marca_indice_ms,
+            margen,
+        })
+    };
+    {
+        let actual = catalogo.lock().unwrap_or_else(|e| e.into_inner());
+        let ahora = Instant::now();
+        if cubre_f1(&exposicion, &actual, ahora) {
+            return confirmar(actual, None, ahora);
+        }
+    }
+    let filas = tokio::time::timeout(tope, lectura_index)
+        .await
+        .map_err(|_| "assetIndex sin respuesta dentro del tope")??;
+    let actual = catalogo.lock().unwrap_or_else(|e| e.into_inner());
+    confirmar(actual, Some(filas), Instant::now())
+}
+
+/// El arranque reutiliza el cuerpo admitido y evita índice si ya cubre B/P.
+pub fn arranque_f1_requiere_indice(cuenta: &CuentaCartera, catalogo: &CatalogoColateral) -> bool {
+    exposicion_f1(&LecturaCartera::from(cuenta))
+        .is_some_and(|exposicion| !cubre_f1(&exposicion, catalogo, Instant::now()))
 }
 
 /// CARTERA-2b (F1 sombra): resincronización ACOPLADA de la cartera tras un
@@ -223,51 +450,14 @@ where
 }
 
 fn evidencia_margen_v5(ticket: Ticket, sesion: u64, cuenta: &CuentaCartera) -> MargenRestV5 {
-    let marca_ms = cuenta
-        .activos
-        .iter()
-        .filter_map(|a| a.update_time)
-        .chain(
-            cuenta
-                .posiciones
-                .iter()
-                .flatten()
-                .filter_map(|p| p.update_time),
-        )
-        .max()
-        .unwrap_or_default();
+    let (marca_ms, total_usd) = crate::execution_evidence::datos_margen_rest_v5(cuenta);
     MargenRestV5 {
         ticket,
         sesion,
-        total_usd: (marca_ms > 0)
-            .then(|| total_multiactivo_usd(cuenta))
-            .flatten(),
+        total_usd,
         marca_ms,
         recibido: Instant::now(),
     }
-}
-
-fn total_multiactivo_usd(cuenta: &CuentaCartera) -> Option<f64> {
-    // Se normaliza el total agregado en USD con USDTUSD al consumirlo.
-    let total_usd = cuenta.total_margin_balance.filter(|v| v.is_finite())?;
-    let posiciones = cuenta.posiciones.as_ref()?;
-    let mut activos = std::collections::HashSet::new();
-    if cuenta.multi_assets_margin != Some(true)
-        || cuenta.activos.is_empty()
-        || cuenta.activos.iter().any(|a| {
-            a.activo.is_empty()
-                || !activos.insert(a.activo.to_ascii_uppercase())
-                || !a.wallet_balance.is_some_and(f64::is_finite)
-        })
-        || posiciones.iter().any(|p| {
-            p.simbolo.is_empty()
-                || !p.position_amt.is_some_and(f64::is_finite)
-                || (p.position_amt != Some(0.0) && !p.unrealized_profit.is_some_and(f64::is_finite))
-        })
-    {
-        return None;
-    }
-    Some(total_usd)
 }
 
 /// Espera entre pasadas: 1 s en reposo; tras un fallo 5 s, doblando hasta 30 s.
@@ -553,5 +743,884 @@ mod cartera2b_tests {
         .await;
         assert!(r.is_ok(), "sin necesidad de index debe aceptar: {r:?}");
         assert!(p.observacion_cartera(&cat).expect("obs").completa);
+    }
+}
+
+#[cfg(test)]
+mod r_rest_f1_tests {
+    use super::*;
+    use crate::colateral_index::OrigenPrecio;
+    use crate::execution_evidence::{parse_account_cartera, parse_account_lectura};
+    use std::cell::Cell;
+
+    fn cuenta(saldo: &str, marca: u64) -> String {
+        format!(
+            r#"{{"assets":[{{"asset":"USDT","walletBalance":"{saldo}","updateTime":{marca}}},{{"asset":"BTC","walletBalance":"0","updateTime":{marca}}}],"positions":[{{"symbol":"BNBBTC","marginAsset":"BTC","positionAmt":"1","unrealizedProfit":"0","updateTime":{marca}}}],"totalMarginBalance":"{saldo}","multiAssetsMargin":true}}"#
+        )
+    }
+
+    fn respuesta(texto: &str) -> (LecturaCuenta, Option<CuentaCartera>, Instant) {
+        (
+            parse_account_lectura(texto).expect("operativa").1,
+            Some(parse_account_cartera(texto).expect("cartera")),
+            Instant::now(),
+        )
+    }
+
+    fn reconectar(puente: &PuenteCuenta) {
+        let era = puente.era();
+        puente.perdida_socket(era).expect("corte");
+        puente.abrir_socket(era).expect("socket vigente");
+    }
+
+    fn filas(origen: OrigenPrecio, desde: Instant) -> Vec<PrecioColateral> {
+        [("BTCUSD", "BTC", 10.0), ("USDTUSD", "USDT", 1.0)]
+            .into_iter()
+            .map(|(simbolo, activo, index)| PrecioColateral {
+                simbolo: simbolo.into(),
+                activo: activo.into(),
+                index,
+                bid_buffer: 0.0,
+                ask_buffer: 0.0,
+                bid_rate: index,
+                ask_rate: index,
+                marca_exchange_ms: 1,
+                recibido_mono: desde,
+                origen,
+            })
+            .collect()
+    }
+
+    async fn restaurar_h2(puente: &PuenteCuenta, texto: &str) -> Result<RestauracionF1, String> {
+        reconectar(puente);
+        let (_, evidencia) = resincronizar_una_vez_f1(
+            puente,
+            puente.ticket().sesion(),
+            async { Ok(respuesta(texto)) },
+            Pausa::PRIMER_FALLO,
+            |_| {},
+        )
+        .await
+        .expect("GET operativo admitido");
+        let Some(evidencia) = evidencia else {
+            assert!(puente.cartera_necesita_resincronizar());
+            return Err("foto sin sello F1".into());
+        };
+
+        let ventana = CatalogoColateral::ventana_frescura_rest();
+        let mut catalogo = CatalogoColateral::con_ventanas(ventana, ventana);
+        for fila in filas(OrigenPrecio::Mercado, Instant::now()) {
+            assert!(catalogo.insertar(fila));
+        }
+        let publicado = Cell::new(None);
+        let resultado = rescatar_cartera_f1(
+            puente,
+            &evidencia,
+            &Mutex::new(catalogo),
+            async { panic!("el catálogo WS cubre el fixture; no se pide índice") },
+            Pausa::PRIMER_FALLO,
+            || true,
+            |margen| publicado.set(margen),
+        )
+        .await;
+        assert_eq!(puente.cartera_necesita_resincronizar(), resultado.is_err());
+        assert_eq!(publicado.get(), resultado.is_ok().then_some(90.0));
+        resultado
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h2a_posicion_ws_conserva_la_marca_real() {
+        for (marca, cantidad, admite) in [(20, "2", true), (9, "1", false)] {
+            let puente = PuenteCuenta::new();
+            let mut previa =
+                LecturaCartera::from(&parse_account_cartera(&cuenta("90", 10)).unwrap());
+            let mut posiciones = previa.posiciones.replace(Vec::new()).unwrap();
+            posiciones[0].marca_ms = None;
+            puente.observar_cartera_rest(&previa);
+            let vigente = puente.ticket();
+            puente
+                .observar_cartera_stream(
+                    vigente.era(),
+                    vigente.socket(),
+                    &crate::puente_cuenta::EventoCartera {
+                        tiempo_ms: Some(10),
+                        activos: Vec::new(),
+                        posiciones,
+                    },
+                )
+                .unwrap();
+
+            let cuerpo = cuenta("90", marca).replace(
+                r#""positionAmt":"1""#,
+                &format!(r#""positionAmt":"{cantidad}""#),
+            );
+            // El wallet lleva otra marca para que solo discrimine la fila de posición.
+            let mut cuerpo: serde_json::Value = serde_json::from_str(&cuerpo).unwrap();
+            cuerpo["assets"][0]["updateTime"] = 20.into();
+            cuerpo["assets"][1]["updateTime"] = 20.into();
+            let resultado = restaurar_h2(&puente, &cuerpo.to_string()).await;
+            assert_eq!(resultado.is_ok(), admite, "marca de REST {marca}");
+        }
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h2b_activo_en_cero_admite_su_primera_marca() {
+        let puente = PuenteCuenta::new();
+        let mut previa: serde_json::Value = serde_json::from_str(&cuenta("90", 10)).unwrap();
+        previa["assets"][1]["updateTime"] = 0.into();
+        let previa = parse_account_cartera(&previa.to_string()).unwrap();
+        assert_eq!(previa.activos[1].update_time, None);
+        puente.observar_cartera_rest(&LecturaCartera::from(&previa));
+        let nueva = cuenta("90", 20).replace(r#""walletBalance":"0""#, r#""walletBalance":"0.5""#);
+        let foto = restaurar_h2(&puente, &nueva)
+            .await
+            .unwrap()
+            .observacion
+            .unwrap();
+        assert!(foto.completa);
+        assert_eq!(
+            foto.activos
+                .iter()
+                .find(|a| a.activo == "BTC")
+                .unwrap()
+                .saldo,
+            0.5
+        );
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h2c_empate_solo_admite_upnl_y_veta_foto_parcial() {
+        for (caso, marca, cantidad, activo, wallet, parcial, admite) in [
+            ("solo upnl", 10, "1", "BTC", "0", false, true),
+            ("cantidad", 10, "2", "BTC", "0", false, false),
+            ("colateral", 10, "1", "USDT", "0", false, false),
+            ("wallet", 10, "1", "BTC", "0.5", false, false),
+            (
+                "sin marca y cambia cantidad",
+                0,
+                "2",
+                "BTC",
+                "0",
+                false,
+                false,
+            ),
+            (
+                "regresiva con cantidad igual",
+                9,
+                "1",
+                "BTC",
+                "0",
+                false,
+                false,
+            ),
+            ("sin P[]", 10, "1", "BTC", "0", true, false),
+        ] {
+            let puente = PuenteCuenta::new();
+            let previa = parse_account_cartera(&cuenta("90", 10)).unwrap();
+            puente.observar_cartera_rest(&LecturaCartera::from(&previa));
+            let mut cuerpo: serde_json::Value = serde_json::from_str(&cuenta("90", 10)).unwrap();
+            cuerpo["assets"][1]["walletBalance"] = wallet.into();
+            let posicion = &mut cuerpo["positions"][0];
+            posicion["positionAmt"] = cantidad.into();
+            posicion["marginAsset"] = activo.into();
+            posicion["unrealizedProfit"] = "-2.5".into();
+            posicion["updateTime"] = marca.into();
+            if parcial {
+                cuerpo.as_object_mut().unwrap().remove("positions");
+            }
+            let resultado = restaurar_h2(&puente, &cuerpo.to_string()).await;
+            assert_eq!(resultado.is_ok(), admite, "{caso}");
+            if let Ok(foto) = resultado {
+                let foto = foto.observacion.unwrap();
+                assert!(foto.completa);
+                assert_eq!(
+                    foto.activos
+                        .iter()
+                        .find(|a| a.activo == "BTC")
+                        .unwrap()
+                        .upnl,
+                    -2.5
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h2_sin_marca_no_borra_el_orden_ya_acreditado() {
+        let puente = PuenteCuenta::new();
+        let previa = parse_account_cartera(&cuenta("90", 10)).unwrap();
+        puente.observar_cartera_rest(&LecturaCartera::from(&previa));
+
+        let mut cuerpo: serde_json::Value = serde_json::from_str(&cuenta("90", 10)).unwrap();
+        cuerpo["assets"][1]["updateTime"] = 0.into();
+        cuerpo["positions"][0]["updateTime"] = 0.into();
+        cuerpo["positions"][0]["unrealizedProfit"] = "-2.5".into();
+        assert!(restaurar_h2(&puente, &cuerpo.to_string()).await.is_ok());
+
+        cuerpo["assets"][1]["updateTime"] = 9.into();
+        cuerpo["assets"][1]["walletBalance"] = "0.5".into();
+        assert!(restaurar_h2(&puente, &cuerpo.to_string()).await.is_err());
+        cuerpo["assets"][1]["updateTime"] = 10.into();
+        cuerpo["assets"][1]["walletBalance"] = "0".into();
+        cuerpo["positions"][0]["updateTime"] = 9.into();
+        cuerpo["positions"][0]["positionAmt"] = "2".into();
+        assert!(restaurar_h2(&puente, &cuerpo.to_string()).await.is_err());
+    }
+
+    #[test]
+    fn r_rest_f1_frescura_inclusiva_y_no_retrospectiva() {
+        let ahora = Instant::now();
+        let ventana = CatalogoColateral::ventana_frescura_rest();
+        let tick_fixture = Duration::from_nanos(1);
+        let mut cat = CatalogoColateral::con_ventanas(ventana, ventana);
+        for fila in filas(OrigenPrecio::Rest, ahora) {
+            assert!(cat.insertar(fila));
+        }
+        assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora - tick_fixture), None);
+        assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora), Some(10.0));
+        assert_eq!(cat.valor_usdt_en("BTC", 1.0, ahora + ventana), Some(10.0));
+        assert_eq!(
+            cat.valor_usdt_en("BTC", 1.0, ahora + ventana + tick_fixture),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_cubre_btc_neto_cero_sin_reescribir_pulso() {
+        for (ws, parcial, relevo, indice_esperado, escribe) in [
+            (false, false, false, 1, true),
+            (true, false, false, 0, true),
+            (false, true, false, 1, false),
+            (false, false, true, 1, false),
+        ] {
+            let puente = PuenteCuenta::new();
+            let anterior = parse_account_cartera(&cuenta("100", 10)).unwrap();
+            puente.observar_cartera_rest(&LecturaCartera::from(&anterior));
+            reconectar(&puente);
+            let catalogo = Mutex::new(CatalogoColateral::con_ventanas(
+                CatalogoColateral::ventana_frescura_ws(0.0),
+                CatalogoColateral::ventana_frescura_rest(),
+            ));
+            let pulso_en = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap();
+            if ws {
+                for fila in filas(OrigenPrecio::Mercado, pulso_en) {
+                    assert!(catalogo.lock().unwrap().insertar(fila));
+                }
+            }
+            let (pulso, _) = puente.observacion_cartera_f1_en(&catalogo.lock().unwrap(), pulso_en);
+            let pulso = pulso.expect("pulso del corte");
+            let btc = |o: &ObservacionCartera| {
+                o.activos
+                    .iter()
+                    .find(|a| a.activo == "BTC")
+                    .unwrap()
+                    .valor_usdt
+            };
+            assert!(!pulso.completa);
+            assert_eq!(btc(&pulso), ws.then_some(0.0));
+
+            let cuenta_get = Cell::new(0);
+            let indice_get = Cell::new(0);
+            let margen_publicado = Cell::new(None);
+            let (_, candidato) = resincronizar_una_vez_f1(
+                &puente,
+                puente.ticket().sesion(),
+                async {
+                    cuenta_get.set(cuenta_get.get() + 1);
+                    Ok(respuesta(&cuenta("90", 20)))
+                },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .expect("cuenta operativa admitida");
+            let candidato = candidato.expect("sello F1");
+            let rc = rescatar_cartera_f1(
+                &puente,
+                &candidato,
+                &catalogo,
+                async {
+                    indice_get.set(indice_get.get() + 1);
+                    if relevo {
+                        puente.relevar_sesion(|| ((), Some(candidato.sello.sesion() + 1)));
+                    }
+                    let mut fx = filas(OrigenPrecio::Rest, Instant::now());
+                    if parcial {
+                        fx.pop(); // falte USDTUSD, aunque BTCUSD esté fresco
+                    }
+                    Ok(fx)
+                },
+                Pausa::PRIMER_FALLO,
+                || true,
+                |margen| margen_publicado.set(margen),
+            )
+            .await;
+
+            assert_eq!(cuenta_get.get(), 1);
+            assert_eq!(indice_get.get(), indice_esperado);
+            assert_eq!(rc.is_ok(), escribe);
+            assert_eq!(margen_publicado.get(), escribe.then_some(90.0));
+            assert_eq!(btc(&pulso), ws.then_some(0.0), "pulso ya materializado");
+            if let Ok(foto) = rc {
+                assert!(foto.observacion.as_ref().is_some_and(|o| o.completa));
+                assert_eq!(btc(foto.observacion.as_ref().unwrap()), Some(0.0));
+                assert!(!puente.cartera_necesita_resincronizar());
+                if !ws {
+                    let cat = catalogo.lock().unwrap();
+                    assert_eq!(cat.valor_usdt_en("BTC", 1.0, pulso_en), None);
+                }
+                let duplicado = rescatar_cartera_f1(
+                    &puente,
+                    &candidato,
+                    &catalogo,
+                    async { panic!("el duplicado no consulta índice") },
+                    Pausa::PRIMER_FALLO,
+                    || true,
+                    |_| panic!("doble restauración"),
+                )
+                .await;
+                assert!(duplicado.is_err());
+            } else {
+                assert_eq!(catalogo.lock().unwrap().valor_usdt("BTC", 1.0), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_respuesta_intercalada_rechaza_ticket_viejo() {
+        let puente = PuenteCuenta::new();
+        reconectar(&puente);
+        let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
+        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+        let vieja = resincronizar_una_vez_f1(
+            &puente,
+            puente.ticket().sesion(),
+            async {
+                let propia = respuesta(&cuenta("100", 10));
+                inicio_tx.send(()).unwrap();
+                fin_rx.await.unwrap();
+                Ok(propia)
+            },
+            Pausa::PRIMER_FALLO,
+            |_| panic!("la respuesta de otro socket no publica"),
+        );
+        let vigente = async {
+            inicio_rx.await.unwrap();
+            reconectar(&puente);
+            let (obs, nueva) = resincronizar_una_vez_f1(
+                &puente,
+                puente.ticket().sesion(),
+                async { Ok(respuesta(&cuenta("90", 20))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .expect("cuenta del socket vigente");
+            assert_eq!(obs.saldo, 90.0);
+            fin_tx.send(()).unwrap();
+            nueva.expect("evidencia de la cuenta vigente")
+        };
+        let (obsoleta, nueva) = tokio::join!(vieja, vigente);
+        assert!(obsoleta.is_err());
+        assert_eq!(nueva.cuenta.total_margin_balance, Some(90.0));
+        let cat = Mutex::new(CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
+        ));
+        let foto = rescatar_cartera_f1(
+            &puente,
+            &nueva,
+            &cat,
+            async { Ok(filas(OrigenPrecio::Rest, Instant::now())) },
+            Pausa::PRIMER_FALLO,
+            || true,
+            |_| {},
+        )
+        .await
+        .expect("solo restaura la nueva");
+        assert_eq!(foto.margen, Some(90.0));
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_no_sella_segunda_respuesta_de_la_misma_generacion() {
+        let puente = PuenteCuenta::new();
+        reconectar(&puente);
+        let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
+        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+        let retrasada = resincronizar_una_vez_f1(
+            &puente,
+            puente.ticket().sesion(),
+            async {
+                let cuerpo = cuenta("90", 20).replace(
+                    r#""totalMarginBalance":"90""#,
+                    r#""totalMarginBalance":"200""#,
+                );
+                inicio_tx.send(()).unwrap();
+                fin_rx.await.unwrap();
+                Ok(respuesta(&cuerpo))
+            },
+            Pausa::PRIMER_FALLO,
+            |_| {},
+        );
+        let admitida_primero = async {
+            inicio_rx.await.unwrap();
+            let (_, candidata) = resincronizar_una_vez_f1(
+                &puente,
+                puente.ticket().sesion(),
+                async { Ok(respuesta(&cuenta("90", 20))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .expect("primera aceptación");
+            fin_tx.send(()).unwrap();
+            assert_eq!(
+                candidata
+                    .expect("sello vigente")
+                    .cuenta
+                    .total_margin_balance,
+                Some(90.0)
+            );
+        };
+        let (resultado, ()) = tokio::join!(retrasada, admitida_primero);
+        let (_, candidata) = resultado.expect("el plano USDT admite un saldo idéntico");
+        assert!(
+            candidata.is_none(),
+            "un GET anterior no obtiene un sello F1 nuevo"
+        );
+    }
+
+    fn abrir_relevo_h3(puente: &PuenteCuenta, sesion: u64) -> u64 {
+        let (_, era) = puente.relevar_sesion(|| ((), Some(sesion)));
+        let era = era.expect("era publicada");
+        puente.abrir_socket(era).expect("socket de la era");
+        era
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_hlog1_hlog2_solo_la_segunda_foto_sella_y_siembra() {
+        use std::sync::Arc;
+
+        for caso in [
+            "P omitida",
+            "P inválida USDT",
+            "P inválida BTC",
+            "B inválida",
+            "socket cerrado",
+        ] {
+            let puente = PuenteCuenta::new();
+            let efectos = Arc::new(Mutex::new((None, None, Vec::new())));
+            let espejo = Arc::clone(&efectos);
+            puente.vincular_publicador(move |p| {
+                if let (false, Some((saldo, _))) = (p.veta, p.vigente) {
+                    let mut estado = espejo.lock().unwrap();
+                    let base_anterior = estado.0;
+                    estado.1 = Some(saldo);
+                    estado.2.push(("publicador", base_anterior, saldo));
+                    return true;
+                }
+                false
+            });
+            let siembra = Arc::clone(&efectos);
+            let sesion = puente.sesion() + 1;
+            puente.vincular_relevo_f1(move |ticket, obs, rechazo| {
+                assert_eq!(ticket.sesion(), sesion);
+                assert!(!rechazo);
+                let mut estado = siembra.lock().unwrap();
+                estado.0 = Some(obs.saldo);
+                estado.1 = Some(obs.saldo);
+                estado.2.push(("siembra", Some(obs.saldo), obs.saldo));
+                true
+            });
+            let (_, era) = puente.relevar_sesion(|| ((), Some(sesion)));
+            let era = era.unwrap();
+            if caso != "socket cerrado" {
+                puente.abrir_socket(era).unwrap();
+            }
+            let mut primera: serde_json::Value = serde_json::from_str(&cuenta("90", 20)).unwrap();
+            match caso {
+                "P omitida" => {
+                    primera.as_object_mut().unwrap().remove("positions");
+                }
+                "P inválida USDT" => {
+                    primera["positions"][0]["symbol"] = "BTCUSDT".into();
+                    primera["positions"][0]["positionAmt"] = serde_json::Value::Null;
+                }
+                "P inválida BTC" => {
+                    primera["positions"][0]["positionAmt"] = serde_json::Value::Null
+                }
+                "B inválida" => primera["assets"][1]["walletBalance"] = serde_json::Value::Null,
+                "socket cerrado" => {}
+                _ => unreachable!(),
+            }
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let (ticket, falta_cartera) = puente.plan_rest_f1(sesion, None).unwrap();
+            assert!(falta_cartera);
+            let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&primera.to_string())) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            if let Some(evidencia) = evidencia {
+                tx.send(Some(evidencia))
+                    .unwrap_or_else(|_| panic!("canal F1 sin receptor"));
+            }
+            assert_eq!(obs.saldo, 90.0, "{caso}");
+            assert_eq!(puente.equity_del_freno(), Some(90.0), "{caso}");
+            assert!(puente.veta_entradas(), "{caso}");
+            assert!(!rx.has_changed().unwrap(), "{caso}");
+            assert_eq!(*efectos.lock().unwrap(), (None, None, Vec::new()), "{caso}");
+            if caso == "socket cerrado" {
+                puente.abrir_socket(era).unwrap();
+            }
+            let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
+            let (_, evidencia) = resincronizar_una_vez_f1_con_ticket(
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&cuenta("150", 30))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            tx.send(evidencia)
+                .unwrap_or_else(|_| panic!("canal F1 sin receptor"));
+            assert!(rx.has_changed().unwrap());
+            assert_eq!(
+                rx.borrow().as_ref().unwrap().cuenta.total_margin_balance,
+                Some(150.0)
+            );
+            assert_eq!(
+                *efectos.lock().unwrap(),
+                (
+                    Some(150.0),
+                    Some(150.0),
+                    vec![("publicador", None, 150.0), ("siembra", Some(150.0), 150.0)]
+                ),
+                "{caso}: QRA conserva el orden freno/publicador antes de siembra (H-LOG-4)"
+            );
+            let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
+            resincronizar_una_vez_f1_con_ticket(
+                &puente,
+                ticket,
+                sesion,
+                async { Ok(respuesta(&cuenta("150", 30))) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let estado = efectos.lock().unwrap();
+            assert_eq!(
+                estado
+                    .2
+                    .iter()
+                    .filter(|(paso, _, _)| *paso == "siembra")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_hlog5_documenta_el_efecto_de_omitir_una_posicion_no_usdt() {
+        let puente = PuenteCuenta::new();
+        let mut previa = LecturaCartera::from(&parse_account_cartera(&cuenta("90", 10)).unwrap());
+        let mut posiciones = previa.posiciones.replace(Vec::new()).unwrap();
+        posiciones[0].upnl = Some(2.0);
+        puente.observar_cartera_rest(&previa);
+        let vigente = puente.ticket();
+        puente
+            .observar_cartera_stream(
+                vigente.era(),
+                vigente.socket(),
+                &crate::puente_cuenta::EventoCartera {
+                    tiempo_ms: Some(10),
+                    activos: Vec::new(),
+                    posiciones,
+                },
+            )
+            .unwrap();
+        let ventana = CatalogoColateral::ventana_frescura_rest();
+        let mut catalogo = CatalogoColateral::con_ventanas(ventana, ventana);
+        for fila in filas(OrigenPrecio::Mercado, Instant::now()) {
+            assert!(catalogo.insertar(fila));
+        }
+        let (antes, _) = puente.observacion_cartera_f1_en(&catalogo, Instant::now());
+        assert_eq!(
+            antes
+                .unwrap()
+                .activos
+                .iter()
+                .find(|a| a.activo == "BTC")
+                .unwrap()
+                .upnl,
+            2.0
+        );
+        let mut nueva: serde_json::Value = serde_json::from_str(&cuenta("90", 20)).unwrap();
+        nueva["positions"] = serde_json::json!([]);
+        let foto = restaurar_h2(&puente, &nueva.to_string())
+            .await
+            .unwrap()
+            .observacion
+            .unwrap();
+        assert!(foto.completa);
+        // Caracteriza H-LOG-5: la ausencia en un array válido elimina la posición previa.
+        assert!(foto
+            .activos
+            .iter()
+            .all(|a| a.activo != "BTC" || a.upnl == 0.0));
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h3_mismo_cuerpo_en_los_tres_intercalados() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        for orden in ["TRC", "RCT", "RTC"] {
+            for ws_fresco in [false, true] {
+                let puente = PuenteCuenta::new();
+                let siembras = Arc::new(Mutex::new(Vec::new()));
+                let registro = Arc::clone(&siembras);
+                let sesion = puente.sesion() + 1;
+                puente.vincular_relevo_f1(move |ticket, obs, rechazo| {
+                    assert_eq!(ticket.sesion(), sesion);
+                    assert!(!rechazo);
+                    registro.lock().unwrap().push(obs.saldo);
+                    true
+                });
+                // El relevo atómico abre la era antes de estos tres órdenes.
+                // T es el turno de TRANSITION que antes lanzaba otra cuenta.
+                abrir_relevo_h3(&puente, sesion);
+                let cuentas = Cell::new(0);
+                let indices = Cell::new(0);
+                let sellos = Cell::new(0);
+                let restauraciones = Cell::new(0);
+                let usdt = Cell::new(None);
+                let (tx, mut rx) = tokio::sync::watch::channel(None::<Arc<CuentaAdmitidaF1>>);
+                let ventana = CatalogoColateral::ventana_frescura_rest();
+                let catalogo = Mutex::new(CatalogoColateral::con_ventanas(ventana, ventana));
+                if ws_fresco {
+                    for fila in filas(OrigenPrecio::Mercado, Instant::now()) {
+                        assert!(catalogo.lock().unwrap().insertar(fila));
+                    }
+                }
+                for turno in orden.chars() {
+                    match turno {
+                        'T' => assert_eq!(puente.sesion(), sesion),
+                        'R' => {
+                            let (ticket, falta_cartera) =
+                                puente.plan_rest_f1(sesion, None).unwrap();
+                            assert!(falta_cartera);
+                            let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
+                                &puente,
+                                ticket,
+                                sesion,
+                                async {
+                                    cuentas.set(cuentas.get() + 1);
+                                    Ok(respuesta(&cuenta("90", 20)))
+                                },
+                                Pausa::PRIMER_FALLO,
+                                |obs| usdt.set(Some(obs.saldo)),
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(usdt.get(), Some(obs.saldo));
+                            let evidencia =
+                                Arc::new(evidencia.expect("sello y cuerpo del mismo GET"));
+                            assert!(tx.send(Some(evidencia)).is_ok());
+                            sellos.set(sellos.get() + 1);
+                        }
+                        'C' => {
+                            let evidencia = (*rx.borrow_and_update()).clone().unwrap();
+                            let descartados = AtomicUsize::new(0);
+                            std::thread::scope(|scope| {
+                                for _ in 0..2 {
+                                    scope.spawn(|| {
+                                        assert!(puente
+                                            .plan_rest_f1(sesion, Some(evidencia.sello()))
+                                            .is_none());
+                                        descartados.fetch_add(1, Ordering::Relaxed);
+                                    });
+                                }
+                            });
+                            assert_eq!(descartados.load(Ordering::Relaxed), 2);
+                            assert_eq!(
+                                usdt.get(),
+                                Some(90.0),
+                                "USDT ya publicado antes del índice"
+                            );
+                            let foto = rescatar_cartera_f1(
+                                &puente,
+                                &evidencia,
+                                &catalogo,
+                                async {
+                                    indices.set(indices.get() + 1);
+                                    Ok(filas(OrigenPrecio::Rest, Instant::now()))
+                                },
+                                Pausa::PRIMER_FALLO,
+                                || true,
+                                |margen| {
+                                    assert_eq!(margen, Some(90.0));
+                                    restauraciones.set(restauraciones.get() + 1);
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(foto.margen, evidencia.cuenta.total_margin_balance);
+                            assert!(rescatar_cartera_f1(
+                                &puente,
+                                &evidencia,
+                                &catalogo,
+                                async { panic!("el sello consumido no consulta índice") },
+                                Pausa::PRIMER_FALLO,
+                                || true,
+                                |_| panic!("doble restauración"),
+                            )
+                            .await
+                            .is_err());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(
+                    (
+                        cuentas.get(),
+                        indices.get(),
+                        sellos.get(),
+                        restauraciones.get()
+                    ),
+                    (1, u8::from(!ws_fresco), 1, 1),
+                    "{orden}"
+                );
+                assert_eq!(*siembras.lock().unwrap(), [90.0]);
+                assert!(
+                    puente.plan_rest_f1(sesion, None).is_none(),
+                    "sin necesidad no hay GET"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h3_relevo_doble_y_respuesta_tardia() {
+        use std::sync::Arc;
+
+        let puente = PuenteCuenta::new();
+        let efectos = Arc::new(Mutex::new(Vec::new()));
+        let registro = Arc::clone(&efectos);
+        puente.vincular_relevo_f1(move |ticket, obs, rechazo| {
+            registro
+                .lock()
+                .unwrap()
+                .push((ticket.sesion(), obs.saldo, rechazo));
+            true
+        });
+        let vieja_sesion = puente.sesion() + 1;
+        abrir_relevo_h3(&puente, vieja_sesion);
+        let (ticket, _) = puente.plan_rest_f1(vieja_sesion, None).unwrap();
+        let (inicio_tx, inicio_rx) = tokio::sync::oneshot::channel();
+        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+        let vieja = resincronizar_una_vez_f1_con_ticket(
+            &puente,
+            ticket,
+            vieja_sesion,
+            async {
+                inicio_tx.send(()).unwrap();
+                fin_rx.await.unwrap();
+                Ok(respuesta(&cuenta("200", 10)))
+            },
+            Pausa::PRIMER_FALLO,
+            |_| panic!("la otra era no publica"),
+        );
+        let nueva_sesion = vieja_sesion + 1;
+        let relevo = async {
+            inicio_rx.await.unwrap();
+            abrir_relevo_h3(&puente, nueva_sesion);
+            assert!(puente.plan_rest_f1(vieja_sesion, None).is_none());
+            fin_tx.send(()).unwrap();
+        };
+        let (retrasada, ()) = tokio::join!(vieja, relevo);
+        assert!(retrasada.is_err());
+        assert!(efectos.lock().unwrap().is_empty());
+        assert!(puente.observacion().is_none());
+        let (ticket, _) = puente.plan_rest_f1(nueva_sesion, None).unwrap();
+        let (_, evidencia) = resincronizar_una_vez_f1_con_ticket(
+            &puente,
+            ticket,
+            nueva_sesion,
+            async { Ok(respuesta(&cuenta("90", 20))) },
+            Pausa::PRIMER_FALLO,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let evidencia = evidencia.unwrap();
+        let ultima_sesion = nueva_sesion + 1;
+        abrir_relevo_h3(&puente, ultima_sesion);
+        let catalogo = Mutex::new(CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
+        ));
+        assert!(rescatar_cartera_f1(
+            &puente,
+            &evidencia,
+            &catalogo,
+            async { panic!("la otra era no pide índice") },
+            Pausa::PRIMER_FALLO,
+            || true,
+            |_| panic!("la otra era no restaura"),
+        )
+        .await
+        .is_err());
+        assert_eq!(*efectos.lock().unwrap(), [(nueva_sesion, 90.0, false)]);
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_h3_el_cero_3a_se_resuelve_sin_siembra() {
+        use std::sync::Arc;
+
+        for rechazo in [false, true] {
+            let puente = PuenteCuenta::new();
+            let efectos = Arc::new(Mutex::new(Vec::new()));
+            let registro = Arc::clone(&efectos);
+            puente.vincular_relevo_f1(move |_, obs, rechazo| {
+                registro.lock().unwrap().push((obs.saldo, rechazo));
+                true
+            });
+            let sesion = puente.sesion() + 1;
+            abrir_relevo_h3(&puente, sesion);
+            let mut texto: serde_json::Value = serde_json::from_str(&cuenta("0", 20)).unwrap();
+            texto["positions"] = serde_json::json!([]);
+            if !rechazo {
+                texto["multiAssetsMargin"] = false.into();
+            }
+            let (lectura, cuerpo, recibido) = respuesta(&texto.to_string());
+            assert_eq!(lectura.rechazo_arranque.is_some(), rechazo);
+            let (ticket, _) = puente.plan_rest_f1(sesion, None).unwrap();
+            let (obs, evidencia) = resincronizar_una_vez_f1_con_ticket(
+                &puente,
+                ticket,
+                sesion,
+                async { Ok((lectura, cuerpo, recibido)) },
+                Pausa::PRIMER_FALLO,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert!(evidencia.is_some(), "P[] vacía es evidencia completa");
+            assert_eq!(obs.saldo, 0.0);
+            assert_eq!(puente.veta_entradas(), rechazo);
+            let _ = puente.plan_rest_f1(sesion, None);
+            assert_eq!(*efectos.lock().unwrap(), [(0.0, rechazo)]);
+        }
     }
 }

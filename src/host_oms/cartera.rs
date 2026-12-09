@@ -1,9 +1,9 @@
 //! CARTERA-4b: politica de arranque y plano patrimonial V5 del host.
 
-use super::{PasoDelFreno, PicoDelInmune};
+use super::{OmsSession, PasoDelFreno, PicoDelInmune};
 use execution_engine::{
     colateral_index::CatalogoColateral,
-    puente_cuenta::{ObservacionCartera, PuenteCuenta},
+    puente_cuenta::{CapitalCartera, ObservacionCartera, PuenteCuenta},
 };
 use quantum_arena::GlobalArena;
 use risk_engine::drawdown::{self, CargaPico, FlujosExternos, FxPorActivo, RutasPico, UnidadPico};
@@ -21,7 +21,7 @@ pub enum FaseCartera {
 }
 
 impl FaseCartera {
-    /// Devuelve la fase efectiva y si el valor no reconocido merece un aviso.
+    /// Devuelve la fase efectiva y si la configuración era desconocida.
     pub fn de_arranque(valor: Option<&OsStr>) -> (Self, bool) {
         match valor {
             None => (Self::F1, false),
@@ -151,6 +151,135 @@ impl FrenoCartera {
                 return Err("CARTERA_FRENO_PATRIMONIAL".into());
             }
             f(equity)
+        })
+    }
+
+    /// Reutiliza las consultas de cuenta e indice. Las dos esperas quedan
+    /// fuera del puente y del catalogo compartido.
+    pub async fn refrescar_uso_cartera(
+        &self,
+        oms: &OmsSession,
+        plazo: std::time::Duration,
+    ) -> Result<Option<f64>, String> {
+        let puente = self.puente.upgrade().ok_or("CARTERA_PUENTE_RETIRADO")?;
+        let token = oms.snapshot_token();
+        let executor = token.executor();
+        let ticket = puente.ticket_uso_cartera(|| executor.get_synced_timestamp());
+        use execution_engine::executor::ErrorCuentaUso;
+        let cuenta = match tokio::time::timeout(plazo, executor.fetch_account_uso_cartera()).await {
+            Ok(Ok(cuenta)) => cuenta,
+            Ok(Err(ErrorCuentaUso::Cuerpo(motivo))) => {
+                puente.rechazar_respuesta_uso_cartera(&ticket, token.generation());
+                return Err(motivo);
+            }
+            Ok(Err(ErrorCuentaUso::SinCuerpo(motivo))) => return Err(motivo),
+            Err(_) => return Err("CARTERA_REST_CUENTA_SIN_RESPUESTA".into()),
+        };
+        let recepcion_ms = executor.get_synced_timestamp();
+        // E1-E3 y A-CONF-8 pendientes. El transporte aún carece de un corte
+        // de instantánea común y una unidad de disponible acreditados.
+        let respuesta = puente.registrar_respuesta_uso_cartera(
+            ticket,
+            token.generation(),
+            &cuenta,
+            recepcion_ms,
+            None,
+        );
+        // El catálogo sirve también a la valoración defensiva con margen vetado.
+        if let Ok(Ok(filas)) = tokio::time::timeout(plazo, executor.obtener_asset_index()).await {
+            let mut catalogo = self.catalogo.lock().unwrap_or_else(|p| p.into_inner());
+            for fila in filas {
+                catalogo.insertar(fila);
+            }
+        }
+        puente.aceptar_uso_cartera(respuesta?)?;
+        Ok(cuenta.cuenta.total_margin_balance)
+    }
+
+    /// Libro, margen operativo y espejo pertenecen a la misma publicacion F2.
+    pub fn publicar_uso_cartera(
+        &self,
+        oms: &OmsSession,
+        arena: &GlobalArena,
+        espejo: &std::sync::atomic::AtomicU64,
+    ) -> bool {
+        use quantum_arena::state::MargenCarteraPublicado;
+
+        let Some(puente) = self.puente.upgrade() else {
+            arena.publicar_margen_cartera(None);
+            return false;
+        };
+        let catalogo = self.catalogo.lock().unwrap_or_else(|p| p.into_inner());
+        let (publicado, pedir_evidencia) =
+            puente.con_capital_cartera(&catalogo, |era, sesion, valor| {
+                arena.publicar_margen_cartera(None);
+                let Some(capital) = valor else {
+                    return (false, None);
+                };
+                let token = oms.snapshot_token();
+                if token.generation() != sesion {
+                    return (false, None);
+                }
+                let mut pedir = None;
+                let mut suelto = false;
+                let _ = oms.publish_current_balance(&token, capital.saldo_bruto, |saldo| {
+                    let mut libro = arena
+                        .config
+                        .entry_publication_gate
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if libro.espera_evidencia() {
+                        libro.veto_del_puente();
+                        pedir = Some(era);
+                        return;
+                    }
+                    libro.cartera_aceptada(arena, era, sesion, saldo, capital.marca_saldo);
+                    let operable = libro.dimensionable().unwrap_or(0.0);
+                    arena.config.base_capital.store(operable, Ordering::Relaxed);
+                    espejo.store(operable.to_bits(), Ordering::Relaxed);
+                    if operable > 0.0 && !libro.vetado() && capital.corte_margen_ms > 0 {
+                        if let Some(disponible) = capital.disponible.filter(|v| v.is_finite()) {
+                            arena.publicar_margen_cartera(Some(MargenCarteraPublicado {
+                                disponible,
+                                corte_ms: capital.corte_margen_ms,
+                                sesion: capital.sesion,
+                            }));
+                            suelto = true;
+                        }
+                    }
+                });
+                (suelto, pedir)
+            });
+        drop(catalogo);
+        if let Some(era) = pedir_evidencia {
+            let _ = puente.evidencia_perdida(era);
+        }
+        publicado
+    }
+
+    /// Conserva el orden catalogo -> puente -> OMS -> libro hasta el compromiso.
+    pub(super) fn con_uso_para_entrada<R>(
+        &self,
+        arena: &GlobalArena,
+        efectuar: impl FnOnce(CapitalCartera) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let puente = self.puente.upgrade().ok_or("CARTERA_INCOMPLETA")?;
+        let catalogo = self.catalogo.try_lock().map_err(|_| "CARTERA_INCOMPLETA")?;
+        puente.con_capital_cartera(&catalogo, |_, _, valor| {
+            let capital = valor
+                .filter(|c| c.saldo_bruto > 0.0)
+                .ok_or("CARTERA_INCOMPLETA")?;
+            let pico = arena.pico_capital.load(Ordering::Acquire);
+            if arena.pico_pendiente.load(Ordering::Acquire)
+                || arena.pico_ilegible.load(Ordering::Acquire)
+                || !pico.is_finite()
+                || pico <= 0.0
+                || capital.equity <= 0.0
+                || drawdown::freno_duro(arena, pico, capital.equity).echado()
+            {
+                return Err("CARTERA_FRENO_PATRIMONIAL".into());
+            }
+            efectuar(capital)
         })
     }
 

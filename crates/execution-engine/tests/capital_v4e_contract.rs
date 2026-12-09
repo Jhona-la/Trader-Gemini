@@ -297,17 +297,27 @@ fn v4e_p1c_contrato_de_fuente_host_resincronizador_y_publicador() {
     let rs = &rs[..rs.find("match &r {").unwrap()];
     let token = rs.find("let token = oms_rs.snapshot_token();").unwrap();
     let ejecutor = rs.find("let executor = Arc::clone(token.executor());").unwrap();
-    let sesion = rs.find("token.generation(),").unwrap();
-    assert!(token < ejecutor && ejecutor < sesion);
+    let plan = rs.find("puente_rs.plan_rest_f1(").unwrap();
+    let lectura = rs.find("resincronizar_una_vez_f1_con_ticket(").unwrap();
+    assert!(token < ejecutor && ejecutor < plan && plan < lectura);
+    assert!(rs[lectura..].contains("token.generation(),"));
     assert!(host.contains("PuenteCuenta::con_sesion(\n        oms_session.snapshot_token().generation(),"));
     // V4F (ancla adaptada): la era de la sesion publicada la abre el relevo.
     assert!(host.contains("let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {"));
     assert!(host.contains("let Some(era_mainnet) = era_del_relevo else {"));
-    assert!(host.contains("observar_rest_de_sesion(ticket, balance_token.generation(), l)"));
+    let transicion = host
+        .split("let Some(era_mainnet) = era_del_relevo else {")
+        .nth(1)
+        .unwrap();
+    let transicion = &transicion[..transicion.find("let unified_cap =").unwrap()];
+    assert!(!transicion.contains("fetch_account"));
+    assert!(host.contains("token.generation() == ticket.sesion()"));
     assert!(host.contains("observar_rest_de_sesion(ticket, token_arranque.generation(), &l)"));
     let helper = include_str!("../src/resincronizar_cuenta.rs").replace("\r\n", "\n");
     let cuerpo = &helper[helper.find("pub async fn resincronizar_una_vez").unwrap()..];
     let cuerpo = &cuerpo[..cuerpo.find("pub struct Pausa").unwrap()];
     assert!(cuerpo.contains("puente.observar_rest_de_sesion(ticket, sesion, &l)"));
+    assert!(cuerpo.contains("puente.observar_rest_de_sesion_con_ticket("));
+    assert!(cuerpo.contains("ticket, sesion, &l, cuerpo_f1_completo,"));
     assert!(!cuerpo.contains("puente.observar_rest(ticket"));
 }

@@ -60,6 +60,7 @@ pub struct IncomeWindow {
 /// atribucion de flujos.
 #[derive(Debug, Clone, Default)]
 pub struct IngresosAgotados {
+    pub(crate) intervalo: Option<(u64, u64, bool)>,
     pub entries: Vec<IncomeEntry>,
     pub sin_identidad: Vec<IncomeEntry>,
 }
@@ -78,6 +79,11 @@ impl std::ops::DerefMut for IngresosAgotados {
 }
 
 impl IngresosAgotados {
+    /// Límites de la consulta agotada y si su cuarentena quedó vacía.
+    pub fn intervalo_observado(&self) -> Option<(u64, u64, bool)> {
+        self.intervalo
+    }
+
     /// Las filas con identidad seguidas de las filas sin identidad (para el registro de flujos del
     /// host, que trata `tranId` 0 como atribucion incierta sin cifra ni deduplicacion).
     pub fn con_sin_identidad(&self) -> Vec<IncomeEntry> {
@@ -85,6 +91,18 @@ impl IngresosAgotados {
     }
 }
 impl IncomeWindow {
+    /// Conserva el intervalo y la cuarentena de una consulta agotada.
+    pub fn into_ingresos_agotados(self) -> Result<IngresosAgotados, IncomeEvidenceError> {
+        let sin_identidad = self.sin_identidad();
+        let intervalo = Some((self.start_ms, self.end_ms, self.quarantined.is_empty()));
+        self.into_exhausted_entries()
+            .map(|entries| IngresosAgotados {
+                entries,
+                sin_identidad,
+                intervalo,
+            })
+    }
+
     /// CAPITAL-UNICO V4M (D2): registros en cuarentena SOLO por falta de identidad nativa (`tranId`
     /// 0) y validos en todo lo demas (importe finito, activo y tipo presentes, instante dentro de la
     /// ventana). Los demas motivos de cuarentena no cambian.

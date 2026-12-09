@@ -22,7 +22,7 @@ pub fn rest_inicial(puente: &PuenteCuenta, ticket: Ticket, sesion: u64, l: &Lect
 }
 
 /// La resincronización periódica del host: el GET envuelto por `LecturaRestAnotada`,
-/// `resincronizar_una_vez` real y el registro de la pasada aceptada.
+/// `resincronizar_una_vez_f1_con_ticket` real y el registro de la pasada aceptada.
 pub async fn resincronizar<F>(
     puente: &PuenteCuenta,
     sesion: u64,
@@ -33,14 +33,26 @@ where
     F: std::future::Future<Output = Result<LecturaCuenta, String>>,
 {
     let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();
-    let r = execution_engine::resincronizar_cuenta::resincronizar_una_vez(
+    let ticket = puente.ticket();
+    let r = execution_engine::resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(
         puente,
+        ticket,
         sesion,
-        rest_anotada.anotar(puente, lectura),
+        async {
+            let lectura = lectura.await?;
+            let cuerpo = serde_json::json!({
+                "assets": [{"asset": "USDT", "walletBalance": lectura.saldo, "updateTime": lectura.tiempo_saldo_ms}],
+                "positions": []
+            });
+            let cartera = execution_engine::execution_evidence::parse_account_cartera(&cuerpo.to_string())?;
+            let lectura = rest_anotada.anotar(puente, std::future::ready(Ok(lectura))).await?;
+            Ok((lectura, Some(cartera), std::time::Instant::now()))
+        },
         std::time::Duration::from_secs(5),
         publicar,
     )
-    .await;
+    .await
+    .map(|(obs, _)| obs);
     if let Ok(obs) = &r {
         rest_anotada.registrar(obs);
     }
@@ -58,21 +70,24 @@ fn en_orden(fuente: &str, pasos: &[&str]) -> Result<(), String> {
 
 /// El host de este pin llama a lo mismo que este adaptador (montaje con rutas reales).
 pub fn ruta_rest_del_host(host: &str) -> Result<(), String> {
-    en_orden(host, &[
-        ".observar_rest_de_sesion(ticket, token_arranque.generation(), &l)",
-        "quantum_engine::demo_tel::capital_rest_aceptado(&ticket, &l, aceptada);",
-    ])?;
-    en_orden(host, &[
-        "let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();",
-        "resincronizar_cuenta::resincronizar_una_vez(",
-        "rest_anotada.anotar(",
-        "executor.fetch_account_lectura(),",
-        "rest_anotada.registrar(obs);",
-    ])?;
-    en_orden(host, &[
-        "puente_transicion.observar_rest_de_sesion(ticket, balance_token.generation(), l)",
-        "quantum_engine::demo_tel::capital_rest_aceptado(&ticket, l, &aceptada_rest);",
-    ])
+    en_orden(
+        host,
+        &[
+            ".observar_rest_de_sesion(ticket, token_arranque.generation(), &l)",
+            "quantum_engine::demo_tel::capital_rest_aceptado(&ticket, &l, aceptada);",
+        ],
+    )?;
+    en_orden(
+        host,
+        &[
+            "puente_rs.plan_rest_f1(",
+            "let rest_anotada = quantum_engine::demo_tel::LecturaRestAnotada::default();",
+            "resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(",
+            "executor.fetch_account_cartera_con_recepcion()",
+            "rest_anotada.anotar(",
+            "rest_anotada.registrar(obs);",
+        ],
+    )
 }
 
 fn disparo(c: &super::CasoInmune) -> quantum_engine::demo_tel::DisparoInmune {

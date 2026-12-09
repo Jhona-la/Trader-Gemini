@@ -124,6 +124,18 @@ impl EntryReservation {
         Ok(())
     }
 
+    /// Evidencia de margen F2 separada de la marca histórica del libro.
+    pub fn acreditar_margen_confirmado(
+        &self,
+        arena: &GlobalArena,
+        marca: u64,
+        sesion: u64,
+    ) -> Result<(), ReservationError> {
+        self.position(arena)?
+            .acreditar_margen_generation(self.generation, marca, sesion);
+        Ok(())
+    }
+
     /// Bind caller-supplied confirmation to the exact slot, not a fixed legacy slot.
     pub fn confirm(&self, arena: &GlobalArena) -> Result<(), ReservationError> {
         self.confirmar_llenado_con_marca(arena, None, None)

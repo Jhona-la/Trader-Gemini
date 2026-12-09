@@ -501,6 +501,19 @@ fn tomar_texto_si_nuevo(
     }
 }
 
+pub enum ErrorCuentaUso {
+    SinCuerpo(String),
+    Cuerpo(String),
+}
+
+impl std::fmt::Display for ErrorCuentaUso {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SinCuerpo(motivo) | Self::Cuerpo(motivo) => f.write_str(motivo),
+        }
+    }
+}
+
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
         let cliente = BinanceClient::new(api_key.clone(), is_testnet);
@@ -1822,13 +1835,9 @@ impl OrderExecutor {
         max_pages: u32,
     ) -> Result<crate::income_evidence::IngresosAgotados, String> {
         // CAPITAL-UNICO V4M (D2): las filas sin identidad nativa viajan aparte.
-        let ventana = self
-            .fetch_income_window(income_types, start_ms, end_ms, max_pages)
-            .await?;
-        let sin_identidad = ventana.sin_identidad();
-        ventana
-            .into_exhausted_entries()
-            .map(|entries| crate::income_evidence::IngresosAgotados { entries, sin_identidad })
+        self.fetch_income_window(income_types, start_ms, end_ms, max_pages)
+            .await?
+            .into_ingresos_agotados()
             .map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
     }
 
@@ -2502,15 +2511,66 @@ impl OrderExecutor {
         }
     }
 
-    /// CARTERA-3a (F1 sombra): UNA sola petición `GET /fapi/v2/account` de la
-    /// que salen las dos lecturas: la operativa (`LecturaCuenta`, la de
-    /// siempre) y la completa de cartera (`CuentaCartera`, parseada del
-    /// MISMO cuerpo crudo que `fetch_account_lectura` guarda en
-    /// `ultimo_texto_cuenta`). Misma guarda de generación que
-    /// `fetch_saldo_venue`: el texto sólo se toma si esta llamada lo renovó.
-    /// La cartera es `Option`: si el cuerpo no está o no parsea, la lectura
-    /// operativa sigue siendo válida y la sombra queda INCOMPLETA (nunca se
-    /// tumba el arranque por la sombra).
+    async fn fetch_account_texto(&self) -> Result<(String, std::time::Instant), String> {
+        let timestamp = self.get_synced_timestamp();
+
+        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
+
+        let mut buf = ZeroAllocBuffer::new();
+        buf.push_str(self.client.get_base_url());
+        buf.push_str("/fapi/v2/account?");
+        let payload_start = buf.as_str().len();
+
+        buf.push_str("timestamp=");
+        buf.push_u64(timestamp);
+
+        let mut sig_buf = [0u8; 64];
+        let payload = buf
+            .as_str()
+            .get(payload_start..)
+            .ok_or("ACCOUNT_PAYLOAD_INVALIDO")?;
+        let api_secret = self.api_secret.load();
+        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
+        let signature = std::str::from_utf8(&sig_buf).map_err(|e| e.to_string())?;
+        buf.push_str("&signature=");
+        buf.push_str(signature);
+
+        match self.get_payload_account(buf.as_str(), &cupo).await {
+            Ok((limits, text)) => {
+                let recibido = std::time::Instant::now();
+                self.update_limits(&limits);
+                // DINERO-EXACTO r1e: cada respuesta que llega sube la
+                // generacion y guarda el cuerpo crudo para el saldo exacto
+                // del certificado. `fetch_saldo_venue` llama a esta misma
+                // lectura y toma este texto solo si la generacion avanzo:
+                // una sola peticion al venue y nunca un cuerpo viejo.
+                {
+                    let mut slot = self
+                        .ultimo_texto_cuenta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.0 = slot.0.wrapping_add(1);
+                    slot.1 = text.clone();
+                }
+
+                Ok((text, recibido))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Diferencia una consulta sin cuerpo de una respuesta recibida pero inelegible.
+    pub async fn fetch_account_uso_cartera(
+        &self,
+    ) -> Result<crate::execution_evidence::CuentaUsoCartera, ErrorCuentaUso> {
+        let (texto, _) = self
+            .fetch_account_texto()
+            .await
+            .map_err(ErrorCuentaUso::SinCuerpo)?;
+        crate::execution_evidence::parse_account_cartera_uso(&texto).map_err(ErrorCuentaUso::Cuerpo)
+    }
+
+    /// Una respuesta de cuenta de la que salen ambas lecturas.
     pub async fn fetch_account_cartera_completa(
         &self,
     ) -> Result<
@@ -2520,15 +2580,39 @@ impl OrderExecutor {
         ),
         String,
     > {
-        let generacion_antes = self
-            .ultimo_texto_cuenta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-        let lectura = self.fetch_account_lectura().await?;
-        let cartera = tomar_texto_si_nuevo(&self.ultimo_texto_cuenta, generacion_antes)
-            .and_then(|text| crate::execution_evidence::parse_account_cartera(&text).ok());
-        Ok((lectura, cartera))
+        self.fetch_account_cartera_con_recepcion()
+            .await
+            .map(|(lectura, cartera, _)| (lectura, cartera))
+    }
+
+    /// Devuelve el sello monotónico de la entrega que produjo ambas lecturas.
+    pub async fn fetch_account_cartera_con_recepcion(
+        &self,
+    ) -> Result<
+        (
+            crate::puente_cuenta::LecturaCuenta,
+            Option<crate::execution_evidence::CuentaCartera>,
+            std::time::Instant,
+        ),
+        String,
+    > {
+        let (texto, recibido) = self.fetch_account_texto().await?;
+        let operativa = Self::parsear_lectura_cuenta(&texto)?;
+        let cartera = crate::execution_evidence::parse_account_cartera(&texto).ok();
+        Ok((operativa, cartera, recibido))
+    }
+
+    fn parsear_lectura_cuenta(text: &str) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
+        crate::execution_evidence::parse_account_lectura(text)
+            .map(|(c, lectura)| {
+                let aviso = c.aviso();
+                if let Some(a) = &aviso {
+                    println!("⚠️ {a}");
+                }
+                crate::execution_evidence::publicar_aviso_capital(aviso);
+                lectura
+            })
+            .map_err(|e| format!("{e}. Response /fapi/v2/account: {text}"))
     }
 
     /// N41 b (CL-204): la URL firmada `url` con `timestamp` = `ahora` y su
@@ -5094,61 +5178,8 @@ impl ExecutionProvider for OrderExecutor {
     }
 
     async fn fetch_account_lectura(&self) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
-        let timestamp = self.get_synced_timestamp();
-
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Lectura)?;
-
-        let mut buf = ZeroAllocBuffer::new();
-        buf.push_str(self.client.get_base_url());
-        buf.push_str("/fapi/v2/account?");
-        let payload_start = buf.as_str().len();
-
-        buf.push_str("timestamp=");
-        buf.push_u64(timestamp);
-
-        let mut sig_buf = [0u8; 64];
-        let payload = &buf.as_str()[payload_start..];
-        let api_secret = self.api_secret.load();
-        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
-        let signature = unsafe { std::str::from_utf8_unchecked(&sig_buf) };
-        buf.push_str("&signature=");
-        buf.push_str(signature);
-
-        match self.get_payload_account(buf.as_str(), &cupo).await {
-            Ok((limits, text)) => {
-                self.update_limits(&limits);
-                // DINERO-EXACTO r1e: cada respuesta que llega sube la
-                // generacion y guarda el cuerpo crudo para el saldo exacto
-                // del certificado. `fetch_saldo_venue` llama a esta misma
-                // lectura y toma este texto solo si la generacion avanzo:
-                // una sola peticion al venue y nunca un cuerpo viejo.
-                {
-                    let mut slot = self
-                        .ultimo_texto_cuenta
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    slot.0 = slot.0.wrapping_add(1);
-                    slot.1 = text.clone();
-                }
-
-                // CL-8: saldo de la cartera, no `availableBalance` (ya neto del
-                // margen que la adopción vuelve a reservar). CAPITAL-UNICO: el
-                // del activo de margen (USDT), el mismo que publica el stream.
-                // V2: la EQUITY (saldo + PnL no realizado de las posiciones con
-                // margen en USDT) va aparte, para el freno; no siembra el arena.
-                crate::execution_evidence::parse_account_lectura(&text)
-                    .map(|(c, lectura)| {
-                        let aviso = c.aviso();
-                        if let Some(a) = &aviso {
-                            println!("⚠️ {a}");
-                        }
-                        crate::execution_evidence::publicar_aviso_capital(aviso);
-                        lectura
-                    })
-                    .map_err(|e| format!("{e}. Response /fapi/v2/account: {text}"))
-            }
-            Err(e) => Err(e),
-        }
+        let (text, _) = self.fetch_account_texto().await?;
+        Self::parsear_lectura_cuenta(&text)
     }
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String> {
@@ -6365,8 +6396,8 @@ mod tests_n5c {
             "fetch_income_page",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
-            "fetch_account_lectura",
+            // La misma peticion abastece la lectura USDT y la cartera operativa.
+            "fetch_account_texto",
             "fetch_commission_rate",
             "check_rate_limits",
             "fetch_hedge_mode",
@@ -6842,8 +6873,8 @@ mod tests_m4_c02 {
             "cancel_order",
             "execute_reduce_only_market",
             "fetch_open_positions",
-            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
-            "fetch_account_lectura",
+            // La misma peticion abastece la lectura USDT y la cartera operativa.
+            "fetch_account_texto",
             // CL-20: piernas protectoras (reductoras por construcción).
             "place_algo_leg",
             "execute_oco_order",
@@ -7134,8 +7165,8 @@ pub(crate) mod tests_n20 {
             "fetch_open_algo_orders_inner",
             "fetch_open_orders_inner",
             "fetch_open_positions",
-            // CAPITAL-UNICO V2: la petición vive en fetch_account_lectura.
-            "fetch_account_lectura",
+            // La misma peticion abastece la lectura USDT y la cartera operativa.
+            "fetch_account_texto",
             "fetch_commission_rate",
         ];
         // RV16-T: cada envío lleva su propio freno (entre el envío anterior, o
@@ -8646,6 +8677,56 @@ mod tests_lote18 {
             }
         });
         Some((base, bitacora, h))
+    }
+
+    #[tokio::test]
+    async fn r_rest_f1_intervalo_de_ingresos_con_fin_explicito_y_cuarentena() {
+        let inicio = 100;
+        let fin = 200;
+        for con_huerfana in [false, true] {
+            let mut filas = vec![serde_json::json!({
+                "asset": "USDT", "incomeType": "TRANSFER", "income": "1",
+                "time": inicio, "tranId": 1
+            })];
+            if con_huerfana {
+                filas.push(serde_json::json!({
+                    "asset": "USDT", "incomeType": "TRANSFER", "income": "2",
+                    "time": fin, "tranId": 0
+                }));
+            }
+            let cuerpo = serde_json::to_string(&filas).unwrap();
+            let (base, bitacora, tarea) = servidor(vec![respuesta("200 OK", "", &cuerpo)])
+                .await
+                .expect("servidor local");
+            let executor =
+                OrderExecutor::new("k".into(), "s".into(), true).con_base_de_prueba(&base);
+            let resultado = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                executor.fetch_income_paged_hasta(&[], inicio, fin, 1),
+            )
+            .await;
+            tarea.abort();
+
+            let agotada = resultado
+                .expect("plazo de loopback")
+                .expect("consulta agotada");
+            assert_eq!(
+                agotada.intervalo_observado(),
+                Some((inicio, fin, !con_huerfana))
+            );
+            assert_eq!(agotada.entries.len(), 1);
+            assert_eq!(agotada.entries[0].tran_id, 1);
+            assert_eq!(agotada.sin_identidad.len(), con_huerfana as usize);
+            assert_eq!(
+                agotada.sin_identidad.first().map(|fila| fila.tran_id),
+                con_huerfana.then_some(0),
+            );
+            let peticiones = bitacora.lock().unwrap();
+            assert_eq!(peticiones.len(), 1);
+            assert!(peticiones[0].starts_with(&format!(
+                "GET /fapi/v1/income?startTime={inicio}&endTime={fin}&page=1&"
+            )));
+        }
     }
 
     /// Una respuesta con `{COID}` recibe el id de la orden enviada o consultada.

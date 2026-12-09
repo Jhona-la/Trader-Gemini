@@ -290,25 +290,38 @@ mod qra_capital_v4d_publicacion {
     }
 
     #[test]
-    fn qra_publicacion_control_host_3a_sin_siembra_y_cero_vacio_admitido_como_saldo() -> Result<(), String> {
+    fn qra_publicacion_control_host_3a_sin_siembra_y_cero_vacio_admitido_como_saldo(
+    ) -> Result<(), String> {
         let transicion = bloque(
             HOST,
-            "let mut intento: u32 = 0;",
-            "if let Ok(real_positions) = balance_executor.fetch_open_positions().await",
+            "puente_cuenta.vincular_relevo_f1(",
+            "let puente_evidencia",
         )?;
-        // V4E (ancla adaptada): la lectura lleva el testigo de la sesion.
-        let observacion = punto(transicion, "puente_transicion.observar_rest_de_sesion(ticket, balance_token.generation(), l)")?;
-        let caso_3a = bloque(transicion, "|l| l.rechazo_arranque.clone()) {", "let publicado =")?;
-        let rama_3a = punto(transicion, "|l| l.rechazo_arranque.clone()) {")?;
-        let publica = punto(transicion, ".publish_current_balance(&balance_token, bal,")?;
-        assert!(observacion < rama_3a && rama_3a < publica);
-        assert!(caso_3a.contains("break;") && !caso_3a.contains("unified_capital.store("));
-        // V4G (ancla adaptada): el saldo dimensionable de la transicion lo entrega el publicador
-        // del puente al aceptarse la REST (un solo camino); la transicion ya no escribe el campo
-        // y su `base_capital` sigue detras de `publish_current_balance` con el testigo.
-        assert!(!caso_3a.contains("saldo_aceptado("));
-        assert!(!transicion.contains("unified_capital.store("), "la transicion no es un segundo camino del dimensionable");
-        assert!(publica < punto(transicion, "arena_real_clone.config.base_capital.store(balance,")?);
+        let caso_3a = bloque(transicion, "if rechazo_arranque {", "let token =")?;
+        let rama_3a = punto(transicion, "if rechazo_arranque {")?;
+        let testigo = punto(transicion, "token.generation() == ticket.sesion()")?;
+        let publica = punto(transicion, ".publish_current_balance(&token, obs.saldo,")?;
+        assert!(rama_3a < testigo && testigo < publica);
+        assert!(caso_3a.contains("return true;") && !caso_3a.contains(".store("));
+        let espejo = punto(transicion, "saldo_relevo.store(balance.to_bits(),")?;
+        let siembra = punto(
+            transicion,
+            "arena_relevo.config.base_capital.store(balance,",
+        )?;
+        let db = punto(transicion, "db_relevo.try_send((balance, 0.0))")?;
+        assert!(publica < espejo && espejo < siembra && siembra < db);
+        assert!(!transicion.contains("unified_capital.store("));
+        assert!(!transicion.contains("saldo_aceptado("));
+        let puente = include_str!("../src/puente_cuenta.rs");
+        let admision = bloque(
+            puente,
+            "pub(crate) fn observar_rest_de_sesion_con_ticket",
+            "/// Evento del stream",
+        )?;
+        let rechazo = punto(admision, "e.rechazo_3a = l.rechazo_arranque.is_some()")?;
+        let freno = rechazo + punto(&admision[rechazo..], "self.notificar(&e);")?;
+        let relevo = punto(admision, "self.completar_relevo_f1(&mut e);")?;
+        assert!(rechazo < freno && freno < relevo);
 
         let publicador = bloque(OMS, "pub fn publish_current_balance", "pub async fn await_quiescence")?;
         let token_y_dominio = punto(publicador, "self.token_is_current(state.generation, token) && balance.is_finite() && balance >= 0.0")?;
@@ -319,9 +332,9 @@ mod qra_capital_v4d_publicacion {
     #[test]
     fn qra_publicacion_background_rest_usa_publicador_de_saldo_de_sesion() -> Result<(), String> {
         let lectura = bloque(HOST, "let puente_rs = Arc::clone(&puente_cuenta);", "match &r {")?;
-        let llamada = punto(lectura, "resincronizar_una_vez(")?;
+        let llamada = punto(lectura, "resincronizar_una_vez_f1_con_ticket(")?;
         let ruta = &lectura[llamada..];
-        assert!(ruta.contains("executor.fetch_account_lectura()"));
+        assert!(ruta.contains("executor.fetch_account_cartera_con_recepcion()"));
         // El publicador compartido debe validar sesión y alcanzar el saldo de tamaño.
         // Adaptar este anclaje si la corrección encapsula esa operación en un helper.
         // V4E (anclaje adaptado, como pide la nota): la operacion vive en el
@@ -404,23 +417,29 @@ mod qra_capital_v4d_sesion {
         en_orden(
             trabajador,
             &[
-                "if !puente_rs.necesita_resincronizar()",
                 "let token = oms_rs.snapshot_token();",
                 "let executor = Arc::clone(token.executor());",
-                "resincronizar_cuenta::resincronizar_una_vez(",
+                "puente_rs.plan_rest_f1(",
+                "resincronizar_cuenta::resincronizar_una_vez_f1_con_ticket(",
                 "&puente_rs,",
+                "ticket,",
                 "token.generation(),",
-                "executor.fetch_account_lectura(),",
+                "executor.fetch_account_cartera_con_recepcion().await?",
                 ".await;",
             ],
         )?;
-        let helper = tramo(RESINCRONIZADOR, "pub async fn resincronizar_una_vez", "pub struct Pausa")?;
+        let helper = tramo(
+            RESINCRONIZADOR,
+            "pub async fn resincronizar_una_vez_f1_con_ticket",
+            "pub struct RestauracionF1",
+        )?;
         en_orden(
             helper,
             &[
-                "let ticket = puente.ticket();",
+                "ticket: Ticket,",
                 "tokio::time::timeout(tope, lectura).await",
-                "puente.observar_rest_de_sesion(ticket, sesion, &l)",
+                "puente.observar_rest_de_sesion_con_ticket(",
+                "ticket, sesion, &l, cuerpo_f1_completo,",
                 ".con_era_vigente(ticket.era()",
             ],
         )?;

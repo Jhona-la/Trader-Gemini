@@ -599,6 +599,103 @@ pub fn parse_account_cartera(text: &str) -> Result<CuentaCartera, String> {
     })
 }
 
+/// Marca nativa y total USD del respaldo defensivo de 4b.
+#[doc(hidden)]
+pub fn datos_margen_rest_v5(cuenta: &CuentaCartera) -> (u64, Option<f64>) {
+    let marca_ms = cuenta
+        .activos
+        .iter()
+        .filter_map(|a| a.update_time)
+        .chain(
+            cuenta
+                .posiciones
+                .iter()
+                .flatten()
+                .filter_map(|p| p.update_time),
+        )
+        .max()
+        .unwrap_or_default();
+    let total = (marca_ms > 0)
+        .then(|| total_multiactivo_usd(cuenta))
+        .flatten();
+    (marca_ms, total)
+}
+
+fn total_multiactivo_usd(cuenta: &CuentaCartera) -> Option<f64> {
+    // Se normaliza el total agregado en USD con USDTUSD al consumirlo.
+    let total_usd = cuenta.total_margin_balance.filter(|v| v.is_finite())?;
+    let posiciones = cuenta.posiciones.as_ref()?;
+    let mut activos = std::collections::HashSet::new();
+    if cuenta.multi_assets_margin != Some(true)
+        || cuenta.activos.is_empty()
+        || cuenta.activos.iter().any(|a| {
+            a.activo.is_empty()
+                || !activos.insert(a.activo.to_ascii_uppercase())
+                || !a.wallet_balance.is_some_and(f64::is_finite)
+        })
+        || posiciones.iter().any(|p| {
+            p.simbolo.is_empty()
+                || !p.position_amt.is_some_and(f64::is_finite)
+                || (p.position_amt != Some(0.0) && !p.unrealized_profit.is_some_and(f64::is_finite))
+        })
+    {
+        return None;
+    }
+    Some(total_usd)
+}
+
+/// Rechazo del plano operativo de cartera. El 3a historico conserva su texto.
+pub const RECHAZO_3A_CARTERA: &str = "ACCOUNT_EVIDENCE_INVALID: RECHAZO_3A_CARTERA";
+
+/// Cuenta y habilitacion de margen autentica. marginAvailable es un permiso,
+/// y availableBalance es un importe. El formato de la sombra F1 se conserva.
+#[derive(Debug, Clone)]
+pub struct CuentaUsoCartera {
+    pub cuenta: CuentaCartera,
+    /// Valor bruto de updateTime de la raiz. Su presencia no acredita un corte de instantanea.
+    pub corte_cuenta_ms: Option<u64>,
+    pub elegibilidad: std::collections::HashMap<String, bool>,
+}
+
+pub fn parse_account_cartera_uso(texto: &str) -> Result<CuentaUsoCartera, String> {
+    let cuenta = parse_account_cartera(texto)?;
+    let wire: serde_json::Value =
+        serde_json::from_str(texto).map_err(|e| format!("{RECHAZO_3A_CARTERA}: schema: {e}"))?;
+    let multi = cuenta
+        .multi_assets_margin
+        .ok_or_else(|| format!("{RECHAZO_3A_CARTERA}: multiAssetsMargin ausente"))?;
+    let filas = wire
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("{RECHAZO_3A_CARTERA}: assets ausente"))?;
+    let mut elegibilidad = std::collections::HashMap::new();
+    let mut vistos = std::collections::HashSet::new();
+    for (fila, activo) in filas.iter().zip(&cuenta.activos) {
+        if activo.activo.is_empty() || !vistos.insert(activo.activo.to_ascii_uppercase()) {
+            return Err(format!("{RECHAZO_3A_CARTERA}: activo ausente o duplicado"));
+        }
+        if multi {
+            // Una fila activa sin permiso no puede presumirse elegible ni ignorarse.
+            if let Some(permitido) = fila
+                .get("marginAvailable")
+                .and_then(serde_json::Value::as_bool)
+            {
+                elegibilidad.insert(activo.activo.clone(), permitido);
+            }
+        } else {
+            elegibilidad.insert(activo.activo.clone(), activo.activo == ACTIVO_DE_MARGEN);
+        }
+    }
+    if !cuenta.activos.iter().any(|a| a.activo == ACTIVO_DE_MARGEN) {
+        return Err(format!("{RECHAZO_3A_CARTERA}: falta la fila de USDT"));
+    }
+    Ok(CuentaUsoCartera {
+        cuenta,
+        corte_cuenta_ms: u64_de_cuenta(wire.get("updateTime")),
+        elegibilidad,
+    })
+}
+
 // Deserialize directly from the wire so repeated recognized keys remain errors.
 // Unknown venue fields (such as rpiCommissionRate) are intentionally allowed.
 #[derive(Deserialize)]

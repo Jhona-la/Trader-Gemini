@@ -490,6 +490,41 @@ impl LibroDimensionable {
         self.aceptar(arena, alcance, saldo, marca);
     }
 
+    /// Valoracion F2 ya ordenada por el puente. La cotizacion puede cambiar el
+    /// capital aunque no cambie la marca de cartera; esa marca sigue siendo la
+    /// unica prueba de que el exchange incluyo los cargos.
+    pub fn cartera_aceptada(
+        &mut self,
+        arena: &GlobalArena,
+        era: u64,
+        sesion: u64,
+        saldo: f64,
+        marca: Option<u64>,
+    ) {
+        if !saldo.is_finite() || saldo < 0.0 {
+            return;
+        }
+        let alcance = Some((era, sesion));
+        if self.alcance != alcance || self.saldo != Some(saldo) || self.marca != marca {
+            self.nueva_revision();
+        }
+        self.saldo = Some(saldo);
+        self.marca = marca;
+        self.marca_max = marca;
+        self.alcance = alcance;
+        self.suelo = None;
+        if self.veto == Some(true) {
+            self.veto = None;
+        }
+        self.retirar_incluidos();
+        self.publicar(arena);
+    }
+
+    pub fn saldo_cartera_sigue_cubierto(&self, saldo_bruto: f64) -> bool {
+        self.saldo
+            .is_some_and(|saldo| saldo_bruto.is_finite() && saldo_bruto >= saldo)
+    }
+
     /// El alcance (era, sesion) de la publicacion que llega. Un alcance nuevo empieza con su primer
     /// saldo: INV-D ordena por marca dentro de cada alcance.
     pub fn fijar_alcance(&mut self, era: u64, sesion: u64) {

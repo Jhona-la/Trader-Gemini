@@ -3,7 +3,7 @@ use crate::config::QuantumConfig;
 pub use omniscient_registry::OmniscientRegistry;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Axioma V: Cohesión Celular Absoluta.
 /// Los motores Scalp y Swing no se pisan porque operan en structs aislados,
@@ -888,9 +888,38 @@ pub struct GlobalArena {
     pub global_momentum_vector: AtomicF64,
     /// Generación monotónica del genoma actualmente aplicado en la arena viva (0 = baseline)
     pub applied_generation: AtomicU64,
+    /// Solo el host de F2 habilita esta ruta. Los backtests y F1 conservan sus formulas.
+    pub cartera_uso: AtomicBool,
+    margen_cartera: Mutex<Option<MargenCarteraPublicado>>,
+}
+
+/// Capacidad F2 en USDT equivalentes y testigos de la misma publicación.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MargenCarteraPublicado {
+    pub disponible: f64,
+    pub corte_ms: u64,
+    pub sesion: u64,
 }
 
 impl GlobalArena {
+    pub fn publicar_margen_cartera(&self, margen: Option<MargenCarteraPublicado>) {
+        let mut actual = self
+            .margen_cartera
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *actual = margen.filter(|m| m.disponible.is_finite() && m.corte_ms > 0);
+        self.capital_incompleto
+            .store(actual.is_none(), Ordering::Release);
+    }
+
+    pub fn margen_cartera_publicado(&self) -> Option<MargenCarteraPublicado> {
+        let actual = self.margen_cartera.lock().ok()?;
+        if self.capital_incompleto.load(Ordering::Acquire) {
+            return None;
+        }
+        *actual
+    }
+
     /// D-714 (DÉCIMA OLA · auditoría integral) — CONSTRUCCIÓN CON PILA SUFICIENTE,
     /// EN UN SOLO SITIO.
     ///
@@ -1009,6 +1038,8 @@ impl GlobalArena {
             global_covariance_tensor: AtomicF64::new(1.0), // Base variance multiplier
             global_momentum_vector: AtomicF64::new(0.0),   // Neutral momentum
             applied_generation: AtomicU64::new(0),
+            cartera_uso: AtomicBool::new(false),
+            margen_cartera: Mutex::new(None),
         }
     }
 }

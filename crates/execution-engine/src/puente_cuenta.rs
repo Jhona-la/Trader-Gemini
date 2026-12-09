@@ -74,6 +74,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 /// (símbolo, `positionSide`).
 pub type ClavePosicion = (String, String);
@@ -326,7 +327,8 @@ pub struct ActivoCarteraObs {
 pub struct ObservacionCartera {
     /// `max(0, suma valor_usdt)` cuando esta completa; si esta incompleta,
     /// `min(techo, max(0, estimacion))` o el `techo` (`None` si no hay
-    /// estimacion ni completa previa).
+    /// estimacion ni completa previa). En F2, `None` si falta elegibilidad
+    /// relevante o valoración actual de un pasivo o importe inválido.
     pub equity: Option<f64>,
     /// `false` si falta precio fresco de algún activo o hay una posición
     /// inválida/ausente: `equity` es entonces la estimación con el valor
@@ -349,11 +351,57 @@ pub struct ObservacionCartera {
     pub residuo_acum: Option<f64>,
     /// Marca de la primera observación completa (t0).
     pub t0_ms: Option<u64>,
-    /// `suma wb_i * FX_i` sobre activos con `walletBalance` finito.
+    /// `suma wb_i * FX_i` sobre activos con `walletBalance` finito. En F2
+    /// requiere los saldos y la elegibilidad de los créditos relevantes.
     pub saldo_cartera: Option<f64>,
     /// `suma margin_available_i * FX_i`; `None` si algún activo no lo trae.
     pub margen_libre_cartera: Option<f64>,
 }
+
+/// Base y capacidad de la fase de uso, en USDT equivalentes. El libro
+/// conserva la responsabilidad de descontar sus reservas y cargos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapitalCartera {
+    pub saldo_bruto: f64,
+    pub equity: f64,
+    pub disponible: Option<f64>,
+    pub marca_saldo: Option<u64>,
+    pub corte_margen_ms: u64,
+    pub sesion: u64,
+}
+
+pub struct TicketCarteraUso {
+    ticket: Ticket,
+    orden: u64,
+    solicitado: std::time::Instant,
+    solicitud_ms: u64,
+}
+
+/// Respuesta validada para este ticket y este cuerpo, incluso si se esperan índices.
+pub struct RespuestaUsoCartera<'a> {
+    puente: &'a PuenteCuenta,
+    lectura: TicketCarteraUso,
+    cuenta: &'a ::execution_engine::execution_evidence::CuentaUsoCartera,
+    corte: u64,
+}
+
+#[derive(Debug)]
+struct DatosUsoCartera {
+    elegibilidad: HashMap<String, bool>,
+    disponible: Option<f64>,
+    total: Option<f64>,
+    solicitado: std::time::Instant,
+    corte_margen_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CargoNativo {
+    importe: Option<f64>,
+    marca: Option<u64>,
+}
+
+// Activo, símbolo, orderId y tradeId del fill. El ámbito lo da Estado.
+type ClaveCargoNativo = (String, String, u64, u64);
 
 /// Se toma ANTES de pedir la lectura REST: ata la lectura a la era, al socket
 /// del stream y al orden de adquisición (generación).
@@ -511,6 +559,11 @@ fn mismo_saldo(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
+/// Cota de redondeo de cartera (diseno_cartera.txt:147,364).
+pub fn tolerancia_fp_cartera(primera: f64, ultima: f64) -> f64 {
+    1e-9 * primera.max(ultima).max(1.0)
+}
+
 fn maxima(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),
@@ -640,6 +693,12 @@ struct Diagnostico {
     ultimo: Option<String>,
 }
 
+#[derive(Debug)]
+struct ReferenciaWallet {
+    total: f64,
+    por_activo: HashMap<String, f64>,
+}
+
 #[derive(Debug, Default)]
 struct Estado {
     era: u64,
@@ -677,6 +736,8 @@ struct Estado {
     /// ([`LecturaCuenta::rechazo_arranque`]). Veta las entradas hasta una REST
     /// sin rechazo o un saldo positivo aplicado (el 3a exige saldo cero).
     rechazo_3a: bool,
+    /// La siembra del relevo F1 se resuelve una vez en la era nueva.
+    relevo_f1_pendiente: bool,
     /// Posiciones abiertas observadas: (cantidad, PnL no realizado).
     abiertas: HashMap<ClavePosicion, (f64, f64)>,
     /// Marca de cada posición observada (abierta o cerrada).
@@ -696,6 +757,14 @@ struct Estado {
     /// `B[]` los activos que cambiaron: un activo ausente CONSERVA su cache;
     /// el REST completo sí actualiza y cierra (un activo ausente se retira).
     saldos_activo: HashMap<String, FilaSaldoActivo>,
+    uso_cartera: Option<DatosUsoCartera>,
+    corte_rest_uso: u64,
+    barrera_arranque_uso: u64,
+    corte_stream_uso: u64,
+    uso_corte_indeterminado: bool,
+    posiciones_cerradas_uso: HashMap<ClavePosicion, u64>,
+    uso_pendiente_rest: bool,
+    cargos_nativos_pendientes: HashMap<ClaveCargoNativo, CargoNativo>,
     /// Posiciones de la cartera por (símbolo, positionSide), con su margen.
     posiciones_cartera: HashMap<ClavePosicion, FilaPosicionCartera>,
     /// La última evidencia de posiciones fue parcial o inválida.
@@ -707,6 +776,8 @@ struct Estado {
     /// COMPLETA. Conserva la cota de los activos que pierden precio
     /// fresco; se reemplaza entero al cerrar cada completa.
     valores_ultima_completa: HashMap<String, f64>,
+    /// Wallet valorado en el mismo corte que el techo F2, si su total es finito.
+    referencia_wallet: Option<ReferenciaWallet>,
     // ---- CARTERA-2b (F1 sombra): resinc acoplada y atribución ----
     /// El socket privado se cortó o reconectó: la cartera queda INCOMPLETA
     /// (con su techo) hasta la lectura acoplada account + assetIndex.
@@ -715,6 +786,7 @@ struct Estado {
     cartera_relevo: bool,
     pico_completo_v5: Option<f64>,
     revision_cartera: u64,
+    orden_sombra_f1: u64,
     orden_solicitud_rest_v5: u64,
     orden_respuesta_rest_v5: u64,
     margen_rest_v5: Option<MargenRestV5>,
@@ -1015,6 +1087,7 @@ pub struct DiagnosticoPuente {
 
 type Observador = Box<dyn Fn(bool) + Send + Sync>;
 type Publicador = Box<dyn Fn(&Publicacion) -> bool + Send + Sync>;
+type PublicadorRelevoF1 = Box<dyn Fn(Ticket, Observacion, bool) -> bool + Send + Sync>;
 /// V4F (P1-c): la generación vigente del `SessionToken` del OMS.
 type Testigo = Box<dyn Fn() -> u64 + Send + Sync>;
 type TestigoCierreV5 = Box<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -1046,16 +1119,24 @@ pub struct Publicacion {
     pub vigente: Option<(f64, Option<u64>)>,
 }
 
+#[path = "puente_cuenta/sombra_f1.rs"]
+mod sombra_f1;
+pub use sombra_f1::{CambioCarteraF1, DatoCarteraF1, LibroCarteraF1, RevisionCarteraF1};
+
 /// El puente. Un solo `Mutex`: las decisiones de REST y del stream se
 /// serializan, y lo publicado sale de la misma sección crítica.
 pub struct PuenteCuenta {
     estado: Mutex<Estado>,
+    sombra_f1: OnceLock<Box<dyn Fn(CambioCarteraF1) + Send + Sync>>,
+    veto_cartera: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    uso_cartera_activo: AtomicBool,
     /// V4E: observador de SOLO veto. Recibe `true` en cada cambio en que el
     /// puente veta y nunca `false`: soltar el veto exige publicar antes el
     /// saldo dimensionable (INV-5), y este observador no lo publica.
     veto: OnceLock<Observador>,
     /// V4E (P1-b): el publicador del saldo dimensionable y del veto.
     publicador: OnceLock<Publicador>,
+    publicador_relevo_f1: OnceLock<PublicadorRelevoF1>,
     /// V4F (P1-c): testigo de la sesión OMS vigente. Se consulta bajo el mutex
     /// del puente, en el mismo paso que cada escritura ([`Self::vigente`]).
     testigo: OnceLock<Testigo>,
@@ -1105,8 +1186,12 @@ impl PuenteCuenta {
                 completa: false,
                 ..Estado::default()
             }),
+            sombra_f1: OnceLock::new(),
             veto: OnceLock::new(),
+            veto_cartera: OnceLock::new(),
+            uso_cartera_activo: AtomicBool::new(false),
             publicador: OnceLock::new(),
+            publicador_relevo_f1: OnceLock::new(),
             testigo: OnceLock::new(),
             testigo_cierre_v5: OnceLock::new(),
             catalogo_cartera_v5: OnceLock::new(),
@@ -1209,20 +1294,47 @@ impl PuenteCuenta {
         let (r, sesion) = relevo();
         let era = sesion.map(|sesion| {
             let era = self.abrir_era(&mut e, sesion);
-            Self::cerrar_socket(&mut e, "SinSocket");
+            e.relevo_f1_pendiente = self.publicador_relevo_f1.get().is_some();
+            self.cerrar_socket(&mut e, "SinSocket");
             self.notificar(&e);
             era
         });
         (r, era)
     }
 
-    fn cerrar_socket(e: &mut Estado, motivo: &'static str) {
+    fn cerrar_socket(&self, e: &mut Estado, motivo: &'static str) {
         e.socket += 1;
         e.socket_cerrado = true;
         // CARTERA-2b: el corte pudo perder B[]/P[] de la cartera; queda
         // INCOMPLETA hasta la resinc acoplada account + assetIndex.
         e.cartera_corte = true;
+        self.cambio_de_cartera(e);
         e.anclar(motivo);
+        self.publicar_sombra_f1(e, || match motivo {
+            "SinSocket" => DatoCarteraF1::SinSocket,
+            _ => DatoCarteraF1::Corte,
+        });
+    }
+
+    /// El host F1 conserva los efectos del relevo bajo el mismo candado que
+    /// la observación y la era. El publicador no debe reentrar en el puente.
+    pub fn vincular_relevo_f1(
+        &self,
+        publicar: impl Fn(Ticket, Observacion, bool) -> bool + Send + Sync + 'static,
+    ) {
+        let _e = self.estado();
+        let _ = self.publicador_relevo_f1.set(Box::new(publicar));
+    }
+
+    fn completar_relevo_f1(&self, e: &mut Estado) {
+        if !e.relevo_f1_pendiente {
+            return;
+        }
+        if let (Some(publicar), Some(obs)) = (self.publicador_relevo_f1.get(), e.observacion()) {
+            if publicar(Self::ticket_bajo(e), obs, e.rechazo_3a) {
+                e.relevo_f1_pendiente = false;
+            }
+        }
     }
 
     fn notificar(&self, e: &Estado) {
@@ -1333,8 +1445,57 @@ impl PuenteCuenta {
         let conservar_cartera = cartera_v5 && misma_cuenta_acreditada;
         let techo_cartera = e.techo_cartera.filter(|_| conservar_cartera);
         let pico_completo_v5 = e.pico_completo_v5.filter(|_| conservar_cartera);
+        let corte_rest_uso = if conservar_cartera {
+            e.corte_rest_uso
+        } else {
+            0
+        };
+        let barrera_arranque_uso = if conservar_cartera {
+            e.barrera_arranque_uso
+        } else {
+            0
+        };
+        let corte_stream_uso = if conservar_cartera {
+            e.corte_stream_uso
+        } else {
+            0
+        };
+        let uso_corte_indeterminado = conservar_cartera && e.uso_corte_indeterminado;
+        let conservar_filas = conservar_cartera && self.uso_cartera_activo.load(Ordering::Acquire);
+        // En la misma cuenta, la elegibilidad sirve para valorar las filas
+        // conservadas. El disponible y su corte deben acreditarse en la era nueva.
+        let uso_cartera = if conservar_filas {
+            e.uso_cartera.take().map(|previo| DatosUsoCartera {
+                elegibilidad: previo.elegibilidad,
+                disponible: None,
+                total: None,
+                solicitado: previo.solicitado,
+                corte_margen_ms: 0,
+            })
+        } else {
+            None
+        };
+        let (saldos_activo, posiciones_cartera) = if conservar_filas {
+            (
+                std::mem::take(&mut e.saldos_activo),
+                std::mem::take(&mut e.posiciones_cartera),
+            )
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+        let posiciones_cerradas_uso = if conservar_cartera {
+            std::mem::take(&mut e.posiciones_cerradas_uso)
+        } else {
+            HashMap::new()
+        };
         let valores_ultima_completa = if conservar_cartera {
             std::mem::take(&mut e.valores_ultima_completa)
+        } else {
+            HashMap::new()
+        };
+        let referencia_wallet = e.referencia_wallet.take().filter(|_| conservar_cartera);
+        let cargos_nativos_pendientes = if conservar_cartera {
+            std::mem::take(&mut e.cargos_nativos_pendientes)
         } else {
             HashMap::new()
         };
@@ -1346,14 +1507,28 @@ impl PuenteCuenta {
             socket,
             completa: false,
             anterior,
+            orden_sombra_f1: e.orden_sombra_f1,
             cartera_v5,
             cartera_relevo: conservar_cartera,
             cartera_corte: cartera_v5,
             techo_cartera,
             valores_ultima_completa,
+            referencia_wallet,
             pico_completo_v5,
+            corte_rest_uso,
+            barrera_arranque_uso,
+            corte_stream_uso,
+            uso_corte_indeterminado,
+            uso_cartera,
+            uso_pendiente_rest: conservar_filas,
+            saldos_activo,
+            posiciones_cartera,
+            posiciones_cerradas_uso,
+            cargos_nativos_pendientes,
             ..Estado::default()
         };
+        self.cambio_de_cartera(e);
+        self.publicar_sombra_f1(e, || DatoCarteraF1::NuevaEra);
         self.notificar(e);
         era
     }
@@ -1427,6 +1602,17 @@ impl PuenteCuenta {
         sesion: u64,
         lectura: &L,
     ) -> Result<Observacion, Rechazo> {
+        self.observar_rest_de_sesion_con_ticket(ticket, sesion, lectura, false)
+            .map(|(obs, _)| obs)
+    }
+
+    pub(crate) fn observar_rest_de_sesion_con_ticket<L: FuenteRest + ?Sized>(
+        &self,
+        ticket: Ticket,
+        sesion: u64,
+        lectura: &L,
+        cuerpo_f1_completo: bool,
+    ) -> Result<(Observacion, Option<Ticket>), Rechazo> {
         let l = lectura.lectura_cuenta();
         let mut e = self.estado();
         if ticket.era != e.era {
@@ -1627,9 +1813,25 @@ impl PuenteCuenta {
         // despeja 3a si su ticket puede soltar el veto (posterior al último
         // anclaje y al último evento aceptado, socket abierto).
         e.rechazo_3a = l.rechazo_arranque.is_some() || (e.rechazo_3a && !anclada);
+        let ticket_exacto = Self::ticket_bajo(&e) == ticket;
+        let admite_f1 = anclada
+            && ticket_exacto
+            && e.completa
+            && cuerpo_f1_completo
+            && !e.cartera_v5
+            && !self.uso_cartera_activo();
+        if e.relevo_f1_pendiente && !admite_f1 && e.completa {
+            // El freno conserva la observación USDT; el publicador del saldo
+            // espera la foto que pueda resolver este relevo.
+            e.incompleta("EvidenciaInvalida");
+        }
         e.generacion += 1;
+        let sello_f1 = admite_f1.then(|| Self::ticket_bajo(&e));
         self.notificar(&e);
-        Ok(e.observacion().expect("saldo recién fijado"))
+        if admite_f1 {
+            self.completar_relevo_f1(&mut e);
+        }
+        Ok((e.observacion().expect("saldo recién fijado"), sello_f1))
     }
 
     /// Evento del stream de la era `era` (socket vigente, sin `E`). `Ok(None)`
@@ -1834,6 +2036,8 @@ impl PuenteCuenta {
         // sigue INCOMPLETA hasta la resinc acoplada.
         e.cartera_corte = true;
         e.anclar("Reconexion");
+        self.cambio_de_cartera(&mut e);
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Reabre);
         self.notificar(&e);
         Ok(e.socket)
     }
@@ -1845,7 +2049,7 @@ impl PuenteCuenta {
     pub fn perdida_socket(&self, era: u64) -> Result<(), Rechazo> {
         let mut e = self.estado();
         self.vigente(&e, era)?;
-        Self::cerrar_socket(&mut e, "PerdidaSocket");
+        self.cerrar_socket(&mut e, "PerdidaSocket");
         self.notificar(&e);
         Ok(())
     }
@@ -1858,7 +2062,7 @@ impl PuenteCuenta {
     pub fn sin_socket(&self, era: u64) -> Result<(), Rechazo> {
         let mut e = self.estado();
         self.vigente(&e, era)?;
-        Self::cerrar_socket(&mut e, "SinSocket");
+        self.cerrar_socket(&mut e, "SinSocket");
         self.notificar(&e);
         Ok(())
     }
@@ -1869,6 +2073,11 @@ impl PuenteCuenta {
         let mut e = self.estado();
         self.vigente(&e, era)?;
         e.anclar("EventoIlegible");
+        if self.uso_cartera_activo.load(Ordering::Acquire) {
+            e.cartera_corte = true;
+            self.cambio_de_cartera(&mut e);
+        }
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Ilegible);
         self.notificar(&e);
         Ok(())
     }
@@ -1876,6 +2085,28 @@ impl PuenteCuenta {
     /// `true` sin saldo observado en esta era o con la equity incompleta.
     pub fn necesita_resincronizar(&self) -> bool {
         self.estado().necesita_lectura()
+    }
+
+    /// Decide el próximo GET F1 y fija su ticket en un solo paso. Una entrega
+    /// pendiente del ticket actual ya alimenta al consumidor del índice.
+    pub fn plan_rest_f1(&self, sesion: u64, en_entrega: Option<Ticket>) -> Option<(Ticket, bool)> {
+        let e = self.estado();
+        if sesion != e.sesion || self.vigente(&e, e.era).is_err() {
+            return None;
+        }
+        let ticket = Self::ticket_bajo(&e);
+        let falta_usdt = e.necesita_lectura();
+        let falta_cartera = e.cartera_corte || e.cartera_evidencia_incompleta || e.cartera_relevo;
+        if en_entrega == Some(ticket) || !(falta_usdt || falta_cartera || e.relevo_f1_pendiente) {
+            return None;
+        }
+        Some((ticket, falta_cartera))
+    }
+
+    /// Comprueba el resultado de una entrega con el mismo testigo que las escrituras.
+    pub fn ticket_rest_f1_vigente(&self, ticket: Ticket) -> bool {
+        let e = self.estado();
+        self.vigente(&e, ticket.era).is_ok() && Self::ticket_bajo(&e) == ticket
     }
 
     /// Ninguna entrada nueva: sin saldo vigente de la era, saldo cero (V4D)
@@ -1915,6 +2146,35 @@ impl PuenteCuenta {
             rechazos,
             ultimo_rechazo: e.diag.ultimo.take(),
         }
+    }
+
+    /// Inserta y valora el frame antes de soltar el catalogo y el puente.
+    pub fn observar_indice_cartera_stream(
+        &self,
+        catalogo: &Mutex<::execution_engine::colateral_index::CatalogoColateral>,
+        bytes: &[u8],
+        recibido: std::time::Instant,
+    ) {
+        use ::execution_engine::colateral_index::CatalogoColateral;
+        CatalogoColateral::aplicar_frame_ws_y_observar(
+            catalogo,
+            bytes,
+            recibido,
+            || {
+                (!self.observadores_cartera_retirados.load(Ordering::Acquire))
+                    .then(|| self.estado())
+            },
+            |catalogo, estado| {
+                if let Some(mut e) = estado {
+                    if e.cartera_v5
+                        && !self.observadores_cartera_retirados.load(Ordering::Acquire)
+                        && self.sesion_v5_sin_espera(&e)
+                    {
+                        let _ = self.observacion_cartera_bajo(&mut e, catalogo);
+                    }
+                }
+            },
+        );
     }
 
     // ---- CARTERA-2a (F1 sombra) ----
@@ -1984,6 +2244,497 @@ impl PuenteCuenta {
         }
     }
 
+    /// La fase se elige antes de la primera lectura.
+    pub fn activar_uso_cartera(&self) {
+        self.uso_cartera_activo.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn uso_cartera_activo(&self) -> bool {
+        self.uso_cartera_activo.load(Ordering::Acquire)
+    }
+
+    /// Se vincula una sola vez al construir F2. F1 mantiene su publicador USDT.
+    pub fn vincular_uso_cartera(&self, vetar: impl Fn() + Send + Sync + 'static) {
+        let _ = self.veto_cartera.set(Box::new(vetar));
+    }
+
+    fn cambio_de_cartera(&self, e: &mut Estado) {
+        let operativa = self.uso_cartera_activo.load(Ordering::Acquire);
+        e.revision_cartera = e.revision_cartera.wrapping_add(1);
+        if operativa || e.cartera_v5 {
+            e.margen_rest_v5 = None;
+        }
+        if operativa {
+            if let Some(vetar) = self.veto_cartera.get() {
+                vetar();
+            }
+        }
+    }
+
+    fn registrar_corte_stream_uso(&self, e: &mut Estado, ev: &EventoCartera) {
+        if !self.uso_cartera_activo.load(Ordering::Acquire) {
+            return;
+        }
+        e.uso_pendiente_rest = true;
+        let marca = ev
+            .tiempo_ms
+            .into_iter()
+            .chain(ev.activos.iter().filter_map(|(_, fila)| fila.marca_ms))
+            .chain(ev.posiciones.iter().filter_map(|fila| fila.marca_ms))
+            .max();
+        if let Some(marca) = marca {
+            e.corte_stream_uso = e.corte_stream_uso.max(marca);
+        }
+    }
+
+    /// En F2 un débito de colateral veta hasta una marca posterior del wallet.
+    pub fn observar_comision_nativa_uso(
+        &self,
+        era: u64,
+        socket: u64,
+        activo: &str,
+        identidad: (&str, u64, u64),
+        importe: Option<f64>,
+        marca_fill: Option<u64>,
+    ) {
+        if !self.uso_cartera_activo.load(Ordering::Acquire) {
+            return;
+        }
+        let mut e = self.estado();
+        if self.vigente(&e, era).is_err() || socket != e.socket || e.socket_cerrado {
+            return;
+        }
+        let activo = activo.to_ascii_uppercase();
+        if e.saldos_activo
+            .get(&activo)
+            .and_then(|fila| fila.marca_ms)
+            .zip(marca_fill)
+            .is_some_and(|(saldo, fill)| saldo > fill)
+        {
+            return;
+        }
+        let (simbolo, orden, trade) = identidad;
+        let clave = (activo, simbolo.to_ascii_uppercase(), orden, trade);
+        let anterior = e.cargos_nativos_pendientes.get(&clave);
+        let cargo = anterior.map_or(
+            CargoNativo {
+                importe,
+                marca: marca_fill,
+            },
+            |anterior| CargoNativo {
+                importe: anterior.importe.zip(importe).map(|(a, b)| a.max(b)),
+                marca: anterior.marca.zip(marca_fill).map(|(a, b)| a.max(b)),
+            },
+        );
+        if anterior != Some(&cargo) {
+            e.cargos_nativos_pendientes.insert(clave, cargo);
+            if e.uso_cartera
+                .as_ref()
+                .is_none_or(|datos| Self::cargos_vetan(&e, datos))
+            {
+                self.cambio_de_cartera(&mut e);
+            }
+        }
+    }
+
+    fn conciliar_comisiones_nativas(e: &mut Estado) {
+        let saldos = &e.saldos_activo;
+        e.cargos_nativos_pendientes
+            .retain(|(activo, _, _, _), cargo| {
+                !saldos
+                    .get(activo)
+                    .and_then(|fila| fila.marca_ms)
+                    .zip(cargo.marca)
+                    .is_some_and(|(saldo, fill)| saldo > fill)
+            });
+    }
+
+    fn cargos_vetan(e: &Estado, datos: &DatosUsoCartera) -> bool {
+        let mut total: HashMap<&str, f64> = HashMap::new();
+        for ((activo, _, _, trade), cargo) in &e.cargos_nativos_pendientes {
+            if datos.elegibilidad.get(activo) != Some(&false) || *trade == 0 {
+                return true;
+            }
+            let Some(importe) = cargo.importe else {
+                return true;
+            };
+            let acumulado = total.entry(activo.as_str()).or_default();
+            *acumulado += importe;
+            // Créditos excluidos no cambian el operativo salvo que el débito alcance deuda.
+            if e.saldos_activo
+                .get(activo)
+                .and_then(|fila| fila.wallet_balance)
+                .is_none_or(|wallet| wallet < *acumulado)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn ticket_uso_cartera(
+        &self,
+        reloj_sincronizado_ms: impl FnOnce() -> u64,
+    ) -> TicketCarteraUso {
+        let (ticket, orden) = self.iniciar_rest_cartera_v5();
+        TicketCarteraUso {
+            ticket,
+            orden,
+            solicitado: std::time::Instant::now(),
+            // El ticket ya observa el socket que debe seguir vigente al recibir.
+            solicitud_ms: reloj_sincronizado_ms(),
+        }
+    }
+
+    fn ticket_uso_vigente(
+        &self,
+        e: &Estado,
+        lectura: &TicketCarteraUso,
+        sesion: u64,
+        arranque: bool,
+    ) -> bool {
+        let ticket = lectura.ticket;
+        self.vigente(e, ticket.era).is_ok()
+            && ticket.sesion == sesion
+            && sesion == e.sesion
+            && ticket.socket == e.socket
+            && e.revision_cartera == ticket.revision_cartera
+            && (arranque || !e.socket_cerrado)
+            && !self.observadores_cartera_retirados.load(Ordering::Acquire)
+    }
+
+    /// Una muestra inválida de la consulta vigente invalida también la publicación anterior.
+    pub fn rechazar_respuesta_uso_cartera(&self, lectura: &TicketCarteraUso, sesion: u64) {
+        let mut e = self.estado();
+        if self.ticket_uso_vigente(&e, lectura, sesion, false)
+            && lectura.orden >= e.orden_respuesta_rest_v5
+        {
+            self.vetar_respuesta_uso(&mut e);
+        }
+    }
+
+    fn vetar_respuesta_uso(&self, e: &mut Estado) {
+        e.uso_pendiente_rest = true;
+        self.cambio_de_cartera(e);
+    }
+
+    fn corte_uso_acreditado(
+        e: &Estado,
+        cuenta: &::execution_engine::execution_evidence::CuentaUsoCartera,
+        cartera: &LecturaCartera,
+        corte: u64,
+    ) -> bool {
+        let Some(posiciones) = cartera.posiciones.as_ref() else {
+            return false;
+        };
+        if e.uso_corte_indeterminado
+            || corte <= e.corte_rest_uso
+            || corte <= e.barrera_arranque_uso
+            || corte <= e.corte_stream_uso
+            || cuenta.cuenta.available_balance.is_none()
+            || cartera.activos.iter().any(|(nombre, fila)| {
+                fila.wallet_balance.is_none()
+                    || fila.marca_ms.is_some_and(|marca| marca > corte)
+                    || e.saldos_activo.get(nombre).is_some_and(|previa| {
+                        previa.marca_ms.is_some_and(|marca| {
+                            fila.marca_ms.is_some_and(|recibida| recibida < marca)
+                                || (fila.wallet_balance != previa.wallet_balance
+                                    && fila.marca_ms.is_none_or(|recibida| recibida <= marca))
+                        })
+                    })
+            })
+        {
+            return false;
+        }
+        // La ausencia sola no acredita un cierre ni la desaparición de un pasivo de wallet.
+        if e.saldos_activo.iter().any(|(activo, previa)| {
+            previa.wallet_balance != Some(0.0)
+                && !cartera.activos.iter().any(|(nombre, _)| nombre == activo)
+        }) {
+            return false;
+        }
+        let mut claves = HashSet::new();
+        for fila in posiciones {
+            if fila.clave.0.is_empty()
+                || !claves.insert(fila.clave.clone())
+                || fila.cantidad.is_none()
+                || (fila.cantidad != Some(0.0) && fila.upnl.is_none())
+                || fila.marca_ms.is_some_and(|marca| marca > corte)
+            {
+                return false;
+            }
+            if fila.cantidad != Some(0.0)
+                && e.posiciones_cerradas_uso
+                    .get(&fila.clave)
+                    .is_some_and(|cierre| fila.marca_ms.is_none_or(|marca| marca <= *cierre))
+            {
+                return false;
+            }
+            if let Some(previa) = e.posiciones_cartera.get(&fila.clave) {
+                if previa.marca_ms.is_some_and(|marca| {
+                    fila.marca_ms.is_some_and(|recibida| recibida < marca)
+                        || (fila.cantidad != previa.cantidad
+                            && fila.marca_ms.is_none_or(|recibida| recibida <= marca))
+                }) {
+                    return false;
+                }
+            }
+        }
+        e.posiciones_cartera
+            .keys()
+            .all(|clave| claves.contains(clave))
+    }
+
+    /// Registra el respaldo de 4b en el orden de recepción de cuenta, antes del GET de índices.
+    /// El corte acreditado debe proceder de evidencia del origen: instantánea común de
+    /// B, P y disponible. El campo updateTime del cuerpo no acredita por sí solo su semántica.
+    pub fn registrar_respuesta_uso_cartera<'a>(
+        &'a self,
+        lectura: TicketCarteraUso,
+        sesion: u64,
+        cuenta: &'a ::execution_engine::execution_evidence::CuentaUsoCartera,
+        recepcion_ms: u64,
+        corte_snapshot_acreditado_ms: Option<u64>,
+    ) -> Result<RespuestaUsoCartera<'a>, String> {
+        let cartera = LecturaCartera::from(&cuenta.cuenta);
+        let recibido = Instant::now();
+        let (marca_ms, total_usd) =
+            ::execution_engine::execution_evidence::datos_margen_rest_v5(&cuenta.cuenta);
+        let mut e = self.estado();
+        if !self.ticket_uso_vigente(&e, &lectura, sesion, false)
+            || lectura.orden <= e.orden_respuesta_rest_v5
+        {
+            return Err("CARTERA_REST_OBSOLETA".into());
+        }
+        let recepcion_vigente = lectura.solicitud_ms > 0 && recepcion_ms >= lectura.solicitud_ms;
+        let corte = corte_snapshot_acreditado_ms.filter(|&corte| {
+            recepcion_vigente
+                && cuenta.corte_cuenta_ms == Some(corte)
+                && (lectura.solicitud_ms..=recepcion_ms).contains(&corte)
+                && Self::corte_uso_acreditado(&e, cuenta, &cartera, corte)
+        });
+        let muestra = MargenRestV5 {
+            ticket: lectura.ticket,
+            sesion,
+            total_usd,
+            marca_ms,
+            recibido,
+        };
+        let Some(corte) = corte else {
+            // El respaldo 4b autorizado por marcas de filas sólo actúa sobre
+            // la defensa. Un cuerpo sin corte acreditado nunca reemplaza B/P.
+            if corte_snapshot_acreditado_ms.is_none()
+                && recepcion_vigente
+                && marca_ms <= recepcion_ms
+                && self.guardar_margen_rest_v5_bajo(&mut e, lectura.orden, muestra)
+            {
+                self.retener_publicacion_uso(&mut e);
+            } else {
+                self.vetar_respuesta_uso(&mut e);
+            }
+            return Err("CARTERA_REST_CORTE_NO_ACREDITADO".into());
+        };
+        if !self.guardar_margen_rest_v5_bajo(&mut e, lectura.orden, muestra) {
+            self.vetar_respuesta_uso(&mut e);
+            return Err("CARTERA_REST_OBSOLETA".into());
+        }
+        self.retener_publicacion_uso(&mut e);
+        Ok(RespuestaUsoCartera {
+            puente: self,
+            lectura,
+            cuenta,
+            corte,
+        })
+    }
+
+    fn retener_publicacion_uso(&self, e: &mut Estado) {
+        e.uso_pendiente_rest = true;
+        if let Some(vetar) = self.veto_cartera.get() {
+            vetar();
+        }
+    }
+
+    /// Aplica la misma respuesta acreditada si sigue vigente al terminar los índices.
+    pub fn aceptar_uso_cartera(&self, respuesta: RespuestaUsoCartera<'_>) -> Result<(), String> {
+        let RespuestaUsoCartera {
+            puente,
+            lectura,
+            cuenta,
+            corte,
+        } = respuesta;
+        let mut e = self.estado();
+        if !std::ptr::eq(self, puente)
+            || !self.ticket_uso_vigente(&e, &lectura, lectura.ticket.sesion, false)
+            || lectura.orden != e.orden_respuesta_rest_v5
+        {
+            return Err("CARTERA_REST_OBSOLETA".into());
+        }
+        self.aplicar_uso_cartera_bajo(&mut e, &lectura, cuenta, Some(corte));
+        Ok(())
+    }
+
+    /// El cuerpo inicial siembra la defensa. Su marca sólo fija una barrera de rechazo.
+    pub fn aceptar_semilla_uso_cartera(
+        &self,
+        lectura: TicketCarteraUso,
+        sesion: u64,
+        cuenta: &::execution_engine::execution_evidence::CuentaUsoCartera,
+        recepcion_ms: u64,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+    ) -> Result<CapitalCartera, String> {
+        use ::execution_engine::execution_evidence::RECHAZO_3A_CARTERA;
+        let mut e = self.estado();
+        if !self.ticket_uso_vigente(&e, &lectura, sesion, true) {
+            return Err("CARTERA_REST_OBSOLETA".into());
+        }
+        if let Some(barrera) = cuenta
+            .corte_cuenta_ms
+            .filter(|&marca| marca <= recepcion_ms)
+        {
+            e.barrera_arranque_uso = e.barrera_arranque_uso.max(barrera);
+        }
+        self.aplicar_uso_cartera_bajo(&mut e, &lectura, cuenta, None);
+        let obs = self.observacion_cartera_bajo(&mut e, catalogo);
+        let valor = Self::base_operativa(&e, obs.as_ref(), catalogo);
+        e.cartera_corte = true;
+        e.uso_pendiente_rest = true;
+        valor.ok_or_else(|| format!(
+            "{RECHAZO_3A_CARTERA}: valoracion incompleta o colateral operable sin acreditar (total={})",
+            cuenta.cuenta.total_wallet_balance.map_or_else(|| "N/D".into(), |t| t.to_string())
+        ))
+    }
+
+    fn aplicar_uso_cartera_bajo(
+        &self,
+        e: &mut Estado,
+        lectura: &TicketCarteraUso,
+        cuenta: &::execution_engine::execution_evidence::CuentaUsoCartera,
+        corte: Option<u64>,
+    ) {
+        let cartera = LecturaCartera::from(&cuenta.cuenta);
+        let respaldo = e.margen_rest_v5.take();
+        self.cambio_de_cartera(e);
+        if let Some(corte) = corte {
+            for fila in cartera.posiciones.iter().flatten() {
+                if fila.cantidad == Some(0.0) && e.posiciones_cartera.contains_key(&fila.clave) {
+                    e.posiciones_cerradas_uso
+                        .insert(fila.clave.clone(), fila.marca_ms.unwrap_or(corte));
+                }
+            }
+            e.corte_rest_uso = corte;
+        }
+        Self::cartera_aplicar_rest(e, &cartera);
+        Self::conciliar_comisiones_nativas(e);
+        e.uso_cartera = Some(DatosUsoCartera {
+            elegibilidad: cuenta.elegibilidad.clone(),
+            disponible: corte.and(cuenta.cuenta.available_balance),
+            total: cuenta.cuenta.total_wallet_balance,
+            solicitado: lectura.solicitado,
+            corte_margen_ms: corte.map_or(0, |corte| corte.min(lectura.solicitud_ms)),
+        });
+        e.uso_pendiente_rest = false;
+        e.cartera_corte = false;
+        if !e.cartera_evidencia_incompleta {
+            e.cartera_relevo = false;
+        }
+        // Sigue siendo un respaldo defensivo, con la edad de recepción de 4b.
+        e.margen_rest_v5 = respaldo.map(|mut muestra| {
+            muestra.ticket = Self::ticket_bajo(e);
+            muestra
+        });
+    }
+
+    /// Toma la valoracion y entrega la publicacion sin soltar el orden del puente.
+    /// El llamador toma primero el catalogo y no reentra en el puente.
+    pub fn con_capital_cartera<R>(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        publicar: impl FnOnce(u64, u64, Option<CapitalCartera>) -> R,
+    ) -> R {
+        let mut e = self.estado();
+        let era = e.era;
+        let sesion = e.sesion;
+        let capital = if self.vigente(&e, era).is_ok()
+            && !e.socket_cerrado
+            && !self.observadores_cartera_retirados.load(Ordering::Acquire)
+        {
+            let obs = self.observacion_cartera_bajo(&mut e, catalogo);
+            Self::base_operativa(&e, obs.as_ref(), catalogo)
+        } else {
+            None
+        };
+        publicar(era, sesion, capital)
+    }
+
+    fn base_operativa(
+        e: &Estado,
+        obs: Option<&ObservacionCartera>,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+    ) -> Option<CapitalCartera> {
+        use ::execution_engine::colateral_index::CatalogoColateral;
+        const POLVO_3A: f64 = 0.01; // mismo umbral del 3a USDT
+        let datos = e.uso_cartera.as_ref()?;
+        if e.uso_pendiente_rest
+            || datos.solicitado.elapsed() > CatalogoColateral::ventana_frescura_rest()
+        {
+            return None;
+        }
+        if Self::cargos_vetan(e, datos) {
+            return None;
+        }
+        let obs = obs.filter(|o| o.completa)?;
+        let saldo = obs.saldo_cartera.filter(|v| v.is_finite())?;
+        let equity = obs.equity.filter(|v| v.is_finite())?;
+        let usdt = e.saldos_activo.get("USDT")?.wallet_balance?;
+        // A-CONF-6: sin evidencia del umbral de auto-exchange no se abre con deuda USDT.
+        if usdt < 0.0 {
+            return None;
+        }
+        let saldo_bruto = saldo.min(equity).max(0.0);
+        if saldo_bruto == 0.0 {
+            let vacia = datos.total.is_some_and(|total| total <= POLVO_3A)
+                && e.saldos_activo
+                    .values()
+                    .all(|a| a.wallet_balance == Some(0.0))
+                && e.posiciones_cartera.is_empty();
+            if !vacia {
+                return None;
+            }
+        }
+        let normalizar = obs.activos.iter().any(|a| {
+            a.activo != "USDT"
+                && (a.valor_usdt.is_some_and(|v| v < 0.0)
+                    || (datos.elegibilidad.get(&a.activo) == Some(&true)
+                        && a.valor_usdt.is_some()
+                        && (a.saldo != 0.0 || a.equity_nativa != 0.0)))
+        });
+        let disponible = datos.disponible.and_then(|v| {
+            let denominador = if normalizar {
+                catalogo.indice_usdt_fresco()?.max(1.0)
+            } else {
+                1.0
+            };
+            Some((v / denominador).max(0.0))
+        });
+        // Solo una marca de saldo aceptada prueba inclusion de cargos. El indice no da esa prueba.
+        let marca_saldo = obs
+            .activos
+            .iter()
+            .filter(|a| a.valor_usdt.is_some() && datos.elegibilidad.get(&a.activo) == Some(&true))
+            .try_fold(u64::MAX, |menor, a| {
+                a.marca_ms.map(|marca| menor.min(marca))
+            })
+            .filter(|marca| *marca != u64::MAX);
+        Some(CapitalCartera {
+            saldo_bruto,
+            equity,
+            disponible,
+            marca_saldo,
+            corte_margen_ms: datos.corte_margen_ms,
+            sesion: e.sesion,
+        })
+    }
+
     /// CARTERA-2a: lectura REST COMPLETA de la cartera (assets[] +
     /// positions[]). A diferencia del stream, el REST sí cierra: un activo
     /// cacheado que no aparece en `activos` se retira, y `posiciones:
@@ -1992,10 +2743,11 @@ impl PuenteCuenta {
     pub fn observar_cartera_rest(&self, lectura: &LecturaCartera) {
         let mut e = self.estado();
         Self::cartera_aplicar_rest(&mut e, lectura);
+        e.revision_cartera = e.revision_cartera.wrapping_add(1);
         if e.cartera_v5 {
-            e.revision_cartera = e.revision_cartera.wrapping_add(1);
             e.margen_rest_v5 = None;
         }
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Semilla(lectura.clone()));
     }
 
     /// CARTERA-2b: lectura REST ACOPLADA de la cartera (account + assetIndex
@@ -2059,6 +2811,100 @@ impl PuenteCuenta {
         Ok(())
     }
 
+    fn admite_rest_f1(&self, e: &Estado, sello: Ticket, lectura: &LecturaCartera) -> bool {
+        if self.uso_cartera_activo()
+            || e.cartera_v5
+            || self.vigente(e, sello.era).is_err()
+            || e.socket_cerrado
+            || Self::ticket_bajo(e) != sello
+            || !(e.cartera_corte || e.cartera_evidencia_incompleta || e.cartera_relevo)
+        {
+            return false;
+        }
+
+        // Una marca positiva inaugura el orden de una fila. Si ambas marcas
+        // son comparables, un cambio material exige avance estricto.
+        let admite = |anterior: Option<u64>, nueva: Option<u64>, igual: bool| match (
+            anterior.filter(|&t| t > 0),
+            nueva.filter(|&t| t > 0),
+        ) {
+            (Some(a), Some(n)) => n > a || (n == a && igual),
+            (None, Some(_)) => true,
+            (_, None) => igual,
+        };
+        lectura.activos.iter().all(|(activo, fila)| {
+            e.saldos_activo.get(activo).is_none_or(|previa| {
+                admite(
+                    previa.marca_ms,
+                    fila.marca_ms,
+                    previa.wallet_balance == fila.wallet_balance,
+                )
+            })
+        }) && lectura.posiciones.as_ref().is_some_and(|posiciones| {
+            posiciones.iter().all(|fila| {
+                e.posiciones_cartera.get(&fila.clave).is_none_or(|previa| {
+                    admite(
+                        previa.marca_ms,
+                        fila.marca_ms,
+                        // El precio de marca puede mover el uPnL sin mover la posición.
+                        previa.cantidad == fila.cantidad
+                            && previa.margin_asset == fila.margin_asset,
+                    )
+                })
+            })
+        })
+    }
+
+    pub(crate) fn admite_candidato_rest_f1(&self, sello: Ticket, lectura: &LecturaCartera) -> bool {
+        self.admite_rest_f1(&self.estado(), sello, lectura)
+    }
+
+    pub(crate) fn aceptar_candidato_rest_f1(
+        &self,
+        sello: Ticket,
+        lectura: &LecturaCartera,
+        catalogo: &mut ::execution_engine::colateral_index::CatalogoColateral,
+        catalogo_rest: Option<::execution_engine::colateral_index::CatalogoColateral>,
+        ahora: Instant,
+        vigente: impl FnOnce() -> bool,
+    ) -> Option<(Option<ObservacionCartera>, Ticket)> {
+        let mut e = self.estado();
+        if !self.admite_rest_f1(&e, sello, lectura) || !vigente() {
+            return None;
+        }
+        if let Some(nuevo) = catalogo_rest {
+            *catalogo = nuevo;
+        }
+        // Una confirmación sin marca no borra el orden ya acreditado.
+        let mut lectura = lectura.clone();
+        for (activo, fila) in &mut lectura.activos {
+            if fila.marca_ms.is_none_or(|t| t == 0) {
+                fila.marca_ms = e
+                    .saldos_activo
+                    .get(activo)
+                    .and_then(|previa| previa.marca_ms);
+            }
+        }
+        for fila in lectura.posiciones.iter_mut().flatten() {
+            if fila.marca_ms.is_none_or(|t| t == 0) {
+                fila.marca_ms = e
+                    .posiciones_cartera
+                    .get(&fila.clave)
+                    .and_then(|previa| previa.marca_ms);
+            }
+        }
+        Self::cartera_aplicar_rest(&mut e, &lectura);
+        e.cartera_corte = false;
+        e.cartera_relevo = false;
+        self.cambio_de_cartera(&mut e);
+        let obs = self.observacion_cartera_bajo_en(&mut e, catalogo, Some(ahora));
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Restaura {
+            lectura,
+            completa: obs.as_ref().is_some_and(|foto| foto.completa),
+        });
+        Some((obs, Self::ticket_bajo(&e)))
+    }
+
     pub fn activar_cartera_v5(&self) {
         self.estado().cartera_v5 = true;
     }
@@ -2070,12 +2916,20 @@ impl PuenteCuenta {
         let _ = self.catalogo_cartera_v5.set(Arc::downgrade(catalogo));
     }
 
-    pub(crate) fn guardar_margen_rest_v5(&self, orden: u64, mut muestra: MargenRestV5) -> bool {
-        let mut e = self.estado();
+    pub(crate) fn guardar_margen_rest_v5(&self, orden: u64, muestra: MargenRestV5) -> bool {
+        self.guardar_margen_rest_v5_bajo(&mut self.estado(), orden, muestra)
+    }
+
+    fn guardar_margen_rest_v5_bajo(
+        &self,
+        e: &mut Estado,
+        orden: u64,
+        mut muestra: MargenRestV5,
+    ) -> bool {
         let ticket = muestra.ticket;
         if !e.cartera_v5
             || self.observadores_cartera_retirados.load(Ordering::Acquire)
-            || self.vigente(&e, ticket.era).is_err()
+            || self.vigente(e, ticket.era).is_err()
             || e.sesion != ticket.sesion
             || e.sesion != muestra.sesion
             || e.socket != ticket.socket
@@ -2122,7 +2976,7 @@ impl PuenteCuenta {
     /// acoplada (socket privado cortado/reconectado o evidencia inválida).
     pub fn cartera_necesita_resincronizar(&self) -> bool {
         let e = self.estado();
-        e.cartera_corte || e.cartera_evidencia_incompleta
+        e.cartera_corte || e.cartera_evidencia_incompleta || e.uso_pendiente_rest
     }
 
     /// CARTERA-2b: registra un flujo externo de UN activo (income
@@ -2204,8 +3058,9 @@ impl PuenteCuenta {
         socket: u64,
         ev: &EventoCartera,
     ) -> Result<(), Rechazo> {
-        // El freno y el mercado toman los candados en este mismo orden.
-        // Esperar antes de aceptar el evento conserva la version que se valora.
+        // El freno y el mercado toman los candados en este mismo orden:
+        // esperar el catalogo antes de aceptar el evento conserva la
+        // version que se valora bajo contencion (CARTERA-4b).
         let catalogo = self
             .catalogo_cartera_v5
             .get()
@@ -2220,11 +3075,47 @@ impl PuenteCuenta {
                 vigente: e.socket,
             });
         }
+        let uso = self.uso_cartera_activo();
+        if uso {
+            match ev.tiempo_ms.filter(|&marca| marca > 0) {
+                Some(marca) if marca < e.corte_stream_uso || marca < e.corte_rest_uso => {
+                    return Ok(());
+                }
+                None if !ev.activos.is_empty() || !ev.posiciones.is_empty() => {
+                    // Sin reloj no se puede ordenar este lote ni usarlo para borrar pérdidas.
+                    e.cartera_evidencia_incompleta = true;
+                    e.cartera_corte = true;
+                    e.uso_corte_indeterminado = true;
+                    self.vetar_respuesta_uso(&mut e);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.cartera_aplicar_stream(&mut e, ev, uso);
+        self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Stream(ev.clone()));
+        Self::conciliar_comisiones_nativas(&mut e);
+        self.registrar_corte_stream_uso(&mut e, ev);
+        self.cambio_de_cartera(&mut e);
+        if e.cartera_v5 {
+            // El evento se valora antes de que otro ACCOUNT_UPDATE lo sustituya.
+            if let Some(catalogo) = catalogo.as_deref() {
+                if !self.observadores_cartera_retirados.load(Ordering::Acquire) {
+                    let _ = self.observacion_cartera_bajo(&mut e, catalogo);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cartera_aplicar_stream(&self, e: &mut Estado, ev: &EventoCartera, uso: bool) {
+        let marca_fila =
+            |marca: Option<u64>| marca.filter(|&marca| !uso || marca > 0).or(ev.tiempo_ms);
         for (activo, fila) in &ev.activos {
             if activo.is_empty() {
                 continue;
             }
-            let marca = fila.marca_ms.or(ev.tiempo_ms);
+            let marca = marca_fila(fila.marca_ms);
             if !self.cartera_saldo_reciente(e.saldos_activo.get(activo), marca) {
                 continue;
             }
@@ -2239,51 +3130,35 @@ impl PuenteCuenta {
             {
                 e.cartera_evidencia_incompleta = true;
             }
+            let marca = marca_fila(f.marca_ms);
+            if uso {
+                if e.posiciones_cartera
+                    .get(&f.clave)
+                    .and_then(|fila| fila.marca_ms)
+                    .or_else(|| e.posiciones_cerradas_uso.get(&f.clave).copied())
+                    .zip(marca)
+                    .is_some_and(|(anterior, nueva)| nueva < anterior)
+                {
+                    continue;
+                }
+                if let (Some(0.0), Some(marca)) = (f.cantidad, marca) {
+                    e.posiciones_cerradas_uso.insert(f.clave.clone(), marca);
+                }
+            }
             if f.cantidad == Some(0.0) {
                 e.posiciones_cartera.remove(&f.clave);
             } else {
-                e.posiciones_cartera.insert(f.clave.clone(), f.clone());
+                let mut fila = f.clone();
+                fila.marca_ms = if uso {
+                    marca
+                } else {
+                    f.marca_ms
+                        .filter(|&t| t > 0)
+                        .or(ev.tiempo_ms.filter(|&t| t > 0))
+                };
+                e.posiciones_cartera.insert(f.clave.clone(), fila);
             }
         }
-        if e.cartera_v5 {
-            e.revision_cartera = e.revision_cartera.wrapping_add(1);
-            e.margen_rest_v5 = None;
-            if let Some(catalogo) = catalogo.as_deref() {
-                if !self.observadores_cartera_retirados.load(Ordering::Acquire) {
-                    let _ = self.observacion_cartera_bajo(&mut e, catalogo);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Inserta y valora el frame antes de soltar el catalogo y el puente.
-    pub fn observar_indice_cartera_stream(
-        &self,
-        catalogo: &Mutex<::execution_engine::colateral_index::CatalogoColateral>,
-        bytes: &[u8],
-        recibido: std::time::Instant,
-    ) {
-        use ::execution_engine::colateral_index::CatalogoColateral;
-        CatalogoColateral::aplicar_frame_ws_y_observar(
-            catalogo,
-            bytes,
-            recibido,
-            || {
-                (!self.observadores_cartera_retirados.load(Ordering::Acquire))
-                    .then(|| self.estado())
-            },
-            |catalogo, estado| {
-                if let Some(mut e) = estado {
-                    if e.cartera_v5
-                        && !self.observadores_cartera_retirados.load(Ordering::Acquire)
-                        && self.sesion_v5_sin_espera(&e)
-                    {
-                        let _ = self.observacion_cartera_bajo(&mut e, catalogo);
-                    }
-                }
-            },
-        );
     }
 
     /// CARTERA-2a: activo de margen efectivo de una posición de la
@@ -2422,19 +3297,73 @@ impl PuenteCuenta {
             .then_some(if patrimonio < 0.0 { -1.0 } else { 1.0 })
     }
 
+    pub fn observacion_cartera_f1_en(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        ahora: Instant,
+    ) -> (Option<ObservacionCartera>, Ticket) {
+        let mut e = self.estado();
+        let obs = self.observacion_cartera_bajo_en(&mut e, catalogo, Some(ahora));
+        (obs, Self::ticket_bajo(&e))
+    }
+
+    /// Sella B/P, la foto y su envío a la cola en la misma sección crítica.
+    /// El host conserva el catálogo fijado durante esta llamada.
+    pub fn observacion_cartera_f1_en_y_emitir(
+        &self,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        reloj: impl FnOnce() -> Instant,
+        emitir: impl FnOnce(Instant, Option<&ObservacionCartera>, bool, bool),
+    ) -> (Option<ObservacionCartera>, Ticket, Instant) {
+        let mut e = self.estado();
+        let sello = reloj();
+        let obs = self.observacion_cartera_bajo_en(&mut e, catalogo, Some(sello));
+        emitir(
+            sello,
+            obs.as_ref(),
+            e.cartera_corte,
+            e.cartera_evidencia_incompleta,
+        );
+        (obs, Self::ticket_bajo(&e), sello)
+    }
+
     fn observacion_cartera_bajo(
         &self,
         e: &mut Estado,
         catalogo: &::execution_engine::colateral_index::CatalogoColateral,
     ) -> Option<ObservacionCartera> {
+        self.observacion_cartera_bajo_en(e, catalogo, None)
+    }
+
+    fn observacion_cartera_bajo_en(
+        &self,
+        e: &mut Estado,
+        catalogo: &::execution_engine::colateral_index::CatalogoColateral,
+        ahora_f1: Option<Instant>,
+    ) -> Option<ObservacionCartera> {
+        let valorar = |activo: &str, nativo| match ahora_f1 {
+            Some(t) => catalogo.valor_usdt_en(activo, nativo, t),
+            None => catalogo.valor_usdt(activo, nativo),
+        };
         if e.saldos_activo.is_empty() && !e.cartera_relevo {
             return None;
         }
         // PnL no realizado por activo de margen.
         let mut upnl_por_activo: HashMap<String, f64> = HashMap::new();
+        let mut pasivo_por_activo: HashMap<String, f64> = HashMap::new();
         let mut con_posicion: HashSet<String> = HashSet::new();
         let mut pos_invalida_activo: HashSet<String> = HashSet::new();
-        let mut invalida = e.cartera_evidencia_incompleta;
+        let uso = self.uso_cartera_activo.load(Ordering::Acquire);
+        let usa_activo = |activo: &str| -> Option<bool> {
+            if uso {
+                e.uso_cartera.as_ref()?.elegibilidad.get(activo).copied()
+            } else {
+                Some(true)
+            }
+        };
+        let cartera_sin_elegibilidad = uso && e.uso_cartera.is_none();
+        let mut invalida = e.cartera_evidencia_incompleta || cartera_sin_elegibilidad;
+        let mut pasivo_huerfano = false;
         for (clave, p) in &e.posiciones_cartera {
             let cerrada = p.cantidad == Some(0.0);
             let cant_valida = p.cantidad.is_some_and(|c| c.is_finite());
@@ -2447,13 +3376,20 @@ impl PuenteCuenta {
             let margen = self
                 .cartera_activo_de_margen(e, &clave.0, p.margin_asset.as_deref())
                 .filter(|a| e.saldos_activo.contains_key(a));
+            let upnl = p.upnl.filter(|u| u.is_finite());
+            if uso && margen.is_none() && (!cant_valida || upnl.is_none_or(|u| u < 0.0)) {
+                pasivo_huerfano = true;
+            }
             if let Some(ref a) = margen {
+                if usa_activo(a).is_none() {
+                    invalida = true;
+                }
                 con_posicion.insert(a.clone());
                 if !cant_valida {
                     pos_invalida_activo.insert(a.clone());
                 }
             }
-            let Some(upnl) = p.upnl.filter(|u| u.is_finite()) else {
+            let Some(upnl) = upnl else {
                 invalida = true;
                 if let Some(a) = margen {
                     pos_invalida_activo.insert(a);
@@ -2462,6 +3398,9 @@ impl PuenteCuenta {
             };
             match margen {
                 Some(a) => {
+                    if uso && upnl < 0.0 {
+                        *pasivo_por_activo.entry(a.clone()).or_insert(0.0) += upnl;
+                    }
                     *upnl_por_activo.entry(a).or_insert(0.0) += upnl;
                 }
                 None => invalida = true,
@@ -2472,6 +3411,11 @@ impl PuenteCuenta {
         let mut activos_obs = Vec::with_capacity(nombres.len());
         let mut suma = 0.0;
         let mut completo = !invalida && !e.cartera_corte && !e.cartera_relevo;
+        let mut credito_patrimonio_sin_permiso = false;
+        let mut credito_wallet_sin_permiso = false;
+        let mut patrimonio_sin_referencia = false;
+        let mut wallet_sin_referencia = false;
+        let mut falta_wallet = false;
         // CARTERA-2c (subcaso 2c): activos en cero sin margen; valen 0.0
         // sin cotización y se omiten del snapshot de atribución (sus
         // términos son 0).
@@ -2484,26 +3428,63 @@ impl PuenteCuenta {
             let Some(saldo) = e.saldos_activo.get(nombre) else {
                 continue;
             };
+            let efectivo = usa_activo(nombre);
+            if efectivo.is_none() && saldo.wallet_balance != Some(0.0) {
+                completo = false;
+            }
             let wb = match saldo.wallet_balance {
                 Some(w) if w.is_finite() => w,
                 _ => {
                     completo = false;
+                    falta_wallet = true;
                     continue;
                 }
             };
             let upnl = upnl_por_activo.get(nombre).copied().unwrap_or(0.0);
+            let pasivo = pasivo_por_activo.get(nombre).copied().unwrap_or(0.0);
+            let credito_wallet = efectivo.is_none() && wb > 0.0;
+            // En la misma fila se conserva el pasivo sin compensarlo con
+            // créditos de permiso desconocido. El wallet se evalúa aparte.
+            let credito_patrimonio = efectivo.is_none()
+                && wb >= 0.0
+                && pasivo == 0.0
+                && !pos_invalida_activo.contains(nombre)
+                && (credito_wallet || upnl > 0.0);
+            if credito_patrimonio {
+                credito_patrimonio_sin_permiso = true;
+                patrimonio_sin_referencia |= e.techo_cartera.is_none()
+                    || e.valores_ultima_completa
+                        .get(nombre)
+                        .is_some_and(|v| *v > 0.0);
+            }
+            if credito_wallet {
+                credito_wallet_sin_permiso = true;
+                wallet_sin_referencia |= e.referencia_wallet.as_ref().is_none_or(|referencia| {
+                    referencia.por_activo.get(nombre).is_some_and(|v| *v > 0.0)
+                });
+            }
             let equity_nativa = wb + upnl;
+            // Un activo no habilitado aporta los pasivos observados sin compensarlos
+            // con créditos de wallet o PnL que el venue no habilitó como colateral.
+            let nativa_valorada = if efectivo == Some(true) {
+                equity_nativa
+            } else {
+                wb.min(0.0) + pasivo
+            };
             // CARTERA-2c (subcaso 2c): `wb == 0.0` exacto y sin posiciones
             // abiertas con margen en el activo: vale 0.0 sin pedir
             // cotización y NO invalida la cartera.
-            let en_cero = wb == 0.0 && !con_posicion.contains(nombre);
+            let en_cero = !credito_patrimonio
+                && (wb == 0.0 || efectivo != Some(true))
+                && nativa_valorada == 0.0
+                && !con_posicion.contains(nombre);
             let valor = if en_cero {
                 cero_sin_cotizacion.insert(nombre.clone());
                 Some(0.0)
-            } else if pos_invalida_activo.contains(nombre) {
+            } else if credito_patrimonio || pos_invalida_activo.contains(nombre) {
                 None
             } else {
-                catalogo.valor_usdt(nombre, equity_nativa)
+                valorar(nombre, nativa_valorada)
             };
             if valor.is_none() {
                 completo = false;
@@ -2515,7 +3496,7 @@ impl PuenteCuenta {
                     completo = false;
                 }
             }
-            let precio_efectivo = match (valor, equity_nativa) {
+            let precio_efectivo = match (valor, nativa_valorada) {
                 (Some(v), eq) if eq != 0.0 && eq.is_finite() => Some(v / eq),
                 _ => None,
             };
@@ -2524,14 +3505,14 @@ impl PuenteCuenta {
             // activo en cero del subcaso 2c se omite: sus términos son 0
             // y no puede invalidar la cartera.
             if !en_cero {
-                let signo = if equity_nativa < 0.0 { -1.0 } else { 1.0 };
-                match catalogo.valor_usdt(nombre, signo) {
+                let signo = if nativa_valorada < 0.0 { -1.0 } else { 1.0 };
+                match valorar(nombre, signo) {
                     Some(v) => {
                         let f = v / signo;
                         if f.is_finite() {
                             fx_por_activo.insert(nombre.clone(), f);
                             if equity_nativa.is_finite() {
-                                e_bruta += equity_nativa * f;
+                                e_bruta += nativa_valorada * f;
                             }
                         } else {
                             completo = false;
@@ -2578,6 +3559,8 @@ impl PuenteCuenta {
                 .filter_map(|a| a.valor_usdt.map(|v| (a.activo.clone(), v)))
                 .collect();
             Some(eq)
+        } else if pasivo_huerfano || cartera_sin_elegibilidad || patrimonio_sin_referencia {
+            None
         } else {
             // CARTERA-2c: la incompleta NO publica la parte conocida (caída
             // falsa): estima con el valor fresco del activo o, si no lo
@@ -2593,7 +3576,27 @@ impl PuenteCuenta {
             } else {
                 0.0
             });
-            for nombre in e.saldos_activo.keys() {
+            let mut requiere_valoracion_actual = false;
+            for (nombre, saldo) in &e.saldos_activo {
+                if uso {
+                    let elegible = usa_activo(nombre) == Some(true);
+                    let upnl = upnl_por_activo.get(nombre).copied().unwrap_or(0.0);
+                    let requiere_valor_actual = !saldo.wallet_balance.is_some_and(|wb| {
+                        wb.is_finite() && wb >= 0.0 && (!elegible || (wb + upnl).is_finite())
+                    }) || pasivo_por_activo.contains_key(nombre)
+                        || pos_invalida_activo.contains(nombre);
+                    if !requiere_valor_actual && !elegible {
+                        continue;
+                    }
+                    if requiere_valor_actual {
+                        requiere_valoracion_actual = true;
+                        // Un valor anterior podría ser de antes de aparecer la deuda.
+                        if !valores_actuales.contains_key(nombre) {
+                            estimacion = None;
+                            break;
+                        }
+                    }
+                }
                 match valores_actuales
                     .get(nombre)
                     .or_else(|| e.valores_ultima_completa.get(nombre))
@@ -2601,27 +3604,81 @@ impl PuenteCuenta {
                     Some(v) => estimacion = estimacion.map(|s| s + *v),
                     None => {
                         estimacion = None;
-                        break;
+                        if !uso {
+                            break;
+                        }
                     }
                 }
             }
             match (estimacion.filter(|s| s.is_finite()), e.techo_cartera) {
+                // Un crédito en un activo nuevo o antes en cero puede explicar
+                // la diferencia. La parte conocida debe sostener el techo.
+                (Some(est), Some(t)) if credito_patrimonio_sin_permiso && est < t => None,
                 (Some(est), Some(t)) => Some(t.min(est.max(0.0))),
                 (Some(est), None) => Some(est.max(0.0)),
+                (None, _) if requiere_valoracion_actual || credito_patrimonio_sin_permiso => None,
                 (None, t) => t,
             }
         };
+        // En F2 el signo del wallet elige su propio lado, independiente del PnL.
+        let mut valores_wallet = (uso && completo).then(HashMap::new);
+        let saldo_cartera =
+            if uso && (cartera_sin_elegibilidad || wallet_sin_referencia || falta_wallet) {
+                None
+            } else {
+                activos_obs
+                    .iter()
+                    .try_fold(0.0, |suma, activo| {
+                        if uso {
+                            let valor = if activo.saldo == 0.0
+                                || (activo.saldo > 0.0 && usa_activo(&activo.activo) != Some(true))
+                            {
+                                0.0
+                            } else {
+                                catalogo.valor_usdt(&activo.activo, activo.saldo)?
+                            };
+                            if let Some(valores) = &mut valores_wallet {
+                                valores.insert(activo.activo.clone(), valor);
+                            }
+                            let total = suma + valor;
+                            return total.is_finite().then_some(total);
+                        }
+                        match fx_por_activo.get(&activo.activo) {
+                            Some(fx) => Some(suma + activo.saldo * fx),
+                            None if cero_sin_cotizacion.contains(&activo.activo) => Some(suma),
+                            None => None,
+                        }
+                    })
+                    .filter(|&saldo| {
+                        !credito_wallet_sin_permiso
+                            || e.referencia_wallet
+                                .as_ref()
+                                .is_some_and(|referencia| saldo >= referencia.total)
+                    })
+            };
         // CARTERA-2b: paso de atribución sólo entre dos completas
         // consecutivas (una incompleta no avanza: la siguiente completa
         // enlaza con la última guardada).
         if completo {
+            if uso {
+                e.referencia_wallet = saldo_cartera
+                    .zip(valores_wallet)
+                    .map(|(total, por_activo)| ReferenciaWallet { total, por_activo });
+            }
             let marca = activos_obs.iter().filter_map(|a| a.marca_ms).max();
             let snap: Vec<(String, f64, f64, f64)> = activos_obs
                 .iter()
                 .filter_map(|a| {
-                    fx_por_activo
-                        .get(&a.activo)
-                        .map(|f| (a.activo.clone(), a.saldo, a.upnl, *f))
+                    let fx = *fx_por_activo.get(&a.activo)?;
+                    let (saldo, pnl) = if usa_activo(&a.activo) == Some(false) {
+                        (
+                            a.saldo.min(0.0),
+                            pasivo_por_activo.get(&a.activo).copied().unwrap_or(0.0),
+                        )
+                    } else {
+                        (a.saldo, a.upnl)
+                    };
+                    Some((a.activo.clone(), saldo, pnl, fx))
                 })
                 .collect();
             let marcas = if e.cartera_v5 {
@@ -2650,26 +3707,11 @@ impl PuenteCuenta {
         let residuo_acum = e.cartera_atrib.as_ref().map(|a| {
             a.e_actual - a.e0 - (a.pnl_trading_acum + a.reval_colateral_acum + a.flujo_externo_acum)
         });
-        // SALDO_CARTERA = suma wb_i * FX_i (sólo activos con wb finito, que
-        // son los que entran en `activos_obs`).
-        let mut saldo_cartera = Some(0.0);
-        for a in &activos_obs {
-            match fx_por_activo.get(&a.activo) {
-                Some(fx) => saldo_cartera = saldo_cartera.map(|s| s + a.saldo * fx),
-                // CARTERA-2c: el activo en cero no trae FX pero su término
-                // (wb * FX = 0) es 0 igualmente.
-                None if cero_sin_cotizacion.contains(&a.activo) => {}
-                None => {
-                    saldo_cartera = None;
-                    break;
-                }
-            }
-        }
         // MARGEN_LIBRE_CARTERA = suma margin_available_i * FX_i (factor
         // positivo); `None` si algún activo cacheado no lo trae.
         let mut margen_libre_cartera = Some(0.0);
         for (nombre, fila) in &e.saldos_activo {
-            let aplica = match (fila.margin_available, catalogo.valor_usdt(nombre, 1.0)) {
+            let aplica = match (fila.margin_available, valorar(nombre, 1.0)) {
                 (Some(ma), Some(fx)) if ma.is_finite() && fx.is_finite() => {
                     margen_libre_cartera = margen_libre_cartera.map(|s| s + ma * fx);
                     true

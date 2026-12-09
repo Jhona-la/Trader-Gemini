@@ -641,6 +641,31 @@ impl UserDataStreamer {
         // V4J (punto 2): la marca del fill (T > 0) y su comision tal como llegaron.
         let marca_fill = o.trade_time_ms.filter(|t| *t > 0);
         let comision_leida = numero_del_evento(o.commission.as_ref());
+        // Se retiene antes de publicar el fill al registro de ejecución, tanto en
+        // entradas como en cierres. El libro USDT de F1 conserva su clasificación.
+        if o.execution_type.eq_ignore_ascii_case("TRADE")
+            && comision_leida.is_none_or(|importe| importe > 0.0)
+        {
+            if let Some(activo) = o
+                .commission_asset
+                .as_deref()
+                .map(str::trim)
+                .filter(|activo| !activo.is_empty() && !activo.eq_ignore_ascii_case("USDT"))
+            {
+                let socket = match self.socket.load(Ordering::Acquire) {
+                    u64::MAX => self.puente.socket(),
+                    socket => socket,
+                };
+                self.puente.observar_comision_nativa_uso(
+                    self.era,
+                    socket,
+                    activo,
+                    (&o.symbol, o.order_id, o.trade_id),
+                    comision_leida,
+                    marca_fill,
+                );
+            }
+        }
         // DINERO-EXACTO r1 (Anexo F): vistas f64 de `L` y `rp` desde el Value crudo. Es la
         // misma conversion (parse::<f64> del texto / as_f64 del numero) que hacia
         // `string_or_f64`: el camino de ordenes no cambia su costo ni su resultado con
@@ -1277,8 +1302,15 @@ impl UserDataStreamer {
                         }
                     })
                     .collect();
+            let tiempo_ms = if self.puente.uso_cartera_activo() {
+                ev.transaction_time
+                    .filter(|t| *t > 0)
+                    .or(ev.event_time.filter(|t| *t > 0))
+            } else {
+                ev.transaction_time.or(ev.event_time).filter(|t| *t > 0)
+            };
             let evento_cartera = EventoCartera {
-                tiempo_ms: ev.transaction_time.or(ev.event_time).filter(|t| *t > 0),
+                tiempo_ms,
                 activos: activos_cartera,
                 posiciones: posiciones_cartera,
             };
