@@ -1885,6 +1885,16 @@ mod f28_oco_roundtrip {
             ("GET /fapi/v1/openOrders?", nada.clone()),
         ]);
 
+        // La posición se hace visible tras el listado. El servidor espera la
+        // siguiente pasada sin aceptar un DELETE para esta exposición.
+        respuestas.extend([
+            ("GET /fapi/v1/positionSide/dual?", modo.clone()),
+            ("GET /fapi/v2/positionRisk?", planas.clone()),
+            ("GET /fapi/v1/openOrders?", regular.clone()),
+            ("GET /fapi/v1/openAlgoOrders?", algo.clone()),
+            ("GET /fapi/v2/positionRisk?", posicion.clone()),
+        ]);
+
         let mut aplanado = |por_purgar: serde_json::Value,
                             posicion_final: serde_json::Value,
                             algo_final: serde_json::Value| {
@@ -1892,9 +1902,9 @@ mod f28_oco_roundtrip {
             respuestas.extend([
                 ("GET /fapi/v1/positionSide/dual?", modo.clone()),
                 ("GET /fapi/v2/positionRisk?", planas.clone()),
-                ("GET /fapi/v2/positionRisk?", planas.clone()),
                 ("GET /fapi/v1/openOrders?", por_purgar),
                 ("GET /fapi/v1/openAlgoOrders?", nada.clone()),
+                ("GET /fapi/v2/positionRisk?", planas.clone()),
             ]);
             if cancelar {
                 respuestas.extend([
@@ -1909,13 +1919,16 @@ mod f28_oco_roundtrip {
                 ]);
             }
             respuestas.extend([
-                ("GET /fapi/v2/positionRisk?", posicion_final),
-                ("GET /fapi/v1/openOrders?", nada.clone()),
                 ("GET /fapi/v1/openAlgoOrders?", algo_final),
+                ("GET /fapi/v1/openOrders?", nada.clone()),
+                ("GET /fapi/v2/positionRisk?", posicion_final),
             ]);
         };
+        // Un llenado tras iniciar la confirmación deja los dos libros vacíos
+        // y aparece como posición viva en la última respuesta.
         aplanado(regular.clone(), posicion, nada.clone());
         aplanado(regular, planas.clone(), algo);
+        aplanado(nada.clone(), serde_json::Value::Null, nada.clone());
         aplanado(nada.clone(), planas.clone(), nada.clone());
 
         let mut servidor = tokio::spawn(async move {
@@ -1949,10 +1962,19 @@ mod f28_oco_roundtrip {
                 tokio::join!(
                     async {
                         let previa = sesion.refresh(&arena).await.status;
+                        let antes_de_purgar = sesion.aplanar_y_confirmar_apagado(&arena).await;
                         let posicion = sesion.aplanar_y_confirmar_apagado(&arena).await;
                         let algo = sesion.aplanar_y_confirmar_apagado(&arena).await;
+                        let lectura_invalida = sesion.aplanar_y_confirmar_apagado(&arena).await;
                         let limpia = sesion.aplanar_y_confirmar_apagado(&arena).await;
-                        (previa, posicion, algo, limpia)
+                        (
+                            previa,
+                            antes_de_purgar,
+                            posicion,
+                            algo,
+                            lectura_invalida,
+                            limpia,
+                        )
                     },
                     &mut servidor
                 )
@@ -1963,11 +1985,25 @@ mod f28_oco_roundtrip {
             servidor.abort();
             let _ = servidor.await;
         }
-        let ((previa, posicion, algo, limpia), servido) = prueba.expect("plazo loopback");
+        let ((previa, antes_de_purgar, posicion, algo, lectura_invalida, limpia), servido) =
+            prueba.expect("plazo loopback");
         servido.expect("transporte local");
         assert_eq!(previa, SnapshotStatus::Ready);
+        assert_eq!(
+            antes_de_purgar.as_ref().unwrap_err(),
+            "SHUTDOWN_POSICIONES_RESIDUALES"
+        );
         assert_eq!(posicion, Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into()));
         assert_eq!(algo, Err("SHUTDOWN_OMS_EXPOSICION_RESIDUAL".into()));
+        assert!(
+            matches!(&lectura_invalida, Err(error) if error.starts_with("POSITION_RISK_PARSE:"))
+        );
+        for fallo in [antes_de_purgar, posicion, algo, lectura_invalida] {
+            let mut recibo = quantum_engine::host_oms::ReciboApagado::default();
+            assert_eq!(recibo.registrar("aplanado verificado", fallo), None);
+            assert!(!recibo.completo());
+            assert_ne!(recibo.codigo(), 0);
+        }
         assert_eq!(limpia, Ok((0, 0)));
     }
 

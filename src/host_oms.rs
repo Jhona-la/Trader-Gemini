@@ -2487,9 +2487,10 @@ impl OmsSession {
                     return Err("SHUTDOWN_OMS_INTENCIONES_SIN_RESOLVER".into());
                 }
             }
-            let positions = executor.fetch_position_risk().await?;
-            let regulares = executor.fetch_all_open_orders().await?;
+            // Una orden que llene durante los listados debe verse en positionRisk.
             let condicionales = executor.fetch_all_open_algo_orders().await?;
+            let regulares = executor.fetch_all_open_orders().await?;
+            let positions = executor.fetch_position_risk().await?;
             if !exposicion_plana(
                 positions.iter().map(|p| p.position_amt),
                 &regulares,
