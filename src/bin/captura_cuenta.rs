@@ -98,8 +98,14 @@ enum Comando {
     Rest(Consulta),
     StreamIndice(Duration),
     Todo,
-    Maniobra { simbolo: String, nocional: f64 },
-    Reconexion,
+    Maniobra {
+        simbolo: String,
+        nocional: String,
+        autorizacion: PathBuf,
+    },
+    Reconexion {
+        autorizacion: PathBuf,
+    },
 }
 
 const CONSULTAS_TODO: &[Consulta] = &[
@@ -110,7 +116,7 @@ const CONSULTAS_TODO: &[Consulta] = &[
 ];
 const STREAM_INDICE: &str = "!assetIndex@arr";
 const NOMBRE_STREAM: &str = "stream-indice";
-const USO: &str = "Uso: captura_cuenta <cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT|reconexion> --salida CARPETA";
+const USO: &str = "Uso: captura_cuenta <cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
 
 fn argumentos() -> Resultado<(Comando, PathBuf)> {
     argumentos_de(env::args_os().skip(1))
@@ -148,14 +154,18 @@ fn argumentos_de(
                 .to_owned();
             let nocional = args
                 .next()
-                .as_deref()
-                .and_then(OsStr::to_str)
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0 && *v <= TOPE_NOCIONAL_USDT)
+                .and_then(|s| s.into_string().ok())
                 .ok_or("maniobra requiere un NOCIONAL_USDT mayor que 0 y no mayor que 10.")?;
-            Comando::Maniobra { simbolo, nocional }
+            validar_nocional(&nocional)?;
+            Comando::Maniobra {
+                simbolo,
+                nocional,
+                autorizacion: argumento_autorizacion(&mut args)?,
+            }
         }
-        Some("reconexion") => Comando::Reconexion,
+        Some("reconexion") => Comando::Reconexion {
+            autorizacion: argumento_autorizacion(&mut args)?,
+        },
         _ => return Err(USO),
     };
     if args.next().as_deref() != Some(OsStr::new("--salida")) {
@@ -166,6 +176,18 @@ fn argumentos_de(
         return Err(USO);
     }
     Ok((comando, PathBuf::from(salida)))
+}
+
+fn argumento_autorizacion(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Resultado<PathBuf> {
+    if args.next().as_deref() != Some(OsStr::new("--autorizacion")) {
+        return Err(USO);
+    }
+    args.next()
+        .filter(|ruta| !ruta.is_empty())
+        .map(PathBuf::from)
+        .ok_or(USO)
 }
 
 fn nombre_archivo(nombre: &str, hora: DateTime<Utc>) -> String {
@@ -528,13 +550,182 @@ fn imprimir_hora(hora: Option<u64>) -> Resultado<()> {
 // ejecutar), una sola vez por carpeta (reclamo atomico antes de cualquier orden), tope de
 // nocional y ningun reintento a ciegas (ante respuesta ambigua consulta por clientOrderId).
 
-const TOPE_NOCIONAL_USDT: f64 = 10.0;
-const HOLGURA_PRECIO: f64 = 1.02;
+const TOPE_NOCIONAL_USDT: u64 = 10;
+const NOCIONAL_DECIMALES: u32 = 12;
 const NOMBRE_RECLAMO: &str = "maniobra.reclamo";
 const NOMBRE_RECLAMO_RECONEXION: &str = "reconexion.reclamo";
+const HUELLA_AUTORIZACION_ENV: &str = "TG_TESTNET_MANIOBRA_AUTORIZACION_SHA256";
 /// Recurso USER_STREAM de Binance (solo en la ruta; nunca se escribe en una salida).
 const RUTA_STREAM_USUARIO: &str = "listenKey";
 const RECV_WINDOW: &str = "recvWindow=5000";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermisoManiobra {
+    entorno: String,
+    cuenta_sha256: String,
+    simbolo: String,
+    nocional_usdt: String,
+    inicio_utc: String,
+    fin_utc: String,
+    autoriza_maniobra_y_reconexion: bool,
+}
+
+struct AutorizacionManiobra {
+    huella: String,
+    permiso: PermisoManiobra,
+    fin_utc: DateTime<Utc>,
+}
+
+fn validar_autorizacion(
+    bytes: &[u8],
+    huella_esperada: &str,
+    llave: &str,
+    ahora: DateTime<Utc>,
+) -> Resultado<AutorizacionManiobra> {
+    let huella = format!("{:x}", Sha256::digest(bytes));
+    if !huella.eq_ignore_ascii_case(huella_esperada) {
+        return Err("La huella del permiso no coincide con la autorizada por el integrador.");
+    }
+    let permiso: PermisoManiobra =
+        serde_json::from_slice(bytes).map_err(|_| "El permiso de maniobra no es valido.")?;
+    let inicio_utc = permiso
+        .inicio_utc
+        .parse::<DateTime<Utc>>()
+        .map_err(|_| "La hora de inicio del permiso no es valida.")?;
+    let fin_utc = permiso
+        .fin_utc
+        .parse::<DateTime<Utc>>()
+        .map_err(|_| "La hora de fin del permiso no es valida.")?;
+    if permiso.entorno != "testnet"
+        || !permiso.autoriza_maniobra_y_reconexion
+        || permiso.cuenta_sha256 != format!("{:x}", Sha256::digest(llave.as_bytes()))
+        || !simbolo_valido(&permiso.simbolo)
+        || !permiso.simbolo.ends_with("USDT")
+        || validar_nocional(&permiso.nocional_usdt).is_err()
+        || ahora < inicio_utc
+        || ahora >= fin_utc
+    {
+        return Err("El permiso no cubre esta cuenta, entorno o ventana de maniobra Testnet.");
+    }
+    Ok(AutorizacionManiobra {
+        huella,
+        permiso,
+        fin_utc,
+    })
+}
+
+fn leer_autorizacion(ruta: &Path, llave: &str) -> Resultado<AutorizacionManiobra> {
+    let huella = env::var(HUELLA_AUTORIZACION_ENV)
+        .map_err(|_| "El integrador debe fijar la huella del permiso Testnet.")?;
+    let bytes = fs::read(ruta).map_err(|_| "No se pudo leer el permiso de maniobra.")?;
+    validar_autorizacion(&bytes, &huella, llave, Utc::now())
+}
+
+struct EstadoManiobra {
+    cuenta: PathBuf,
+    autorizacion: PathBuf,
+    huella: String,
+}
+
+impl EstadoManiobra {
+    fn nuevo(raiz: &Path, autorizacion: &AutorizacionManiobra) -> Self {
+        let cuenta = raiz.join(&autorizacion.permiso.cuenta_sha256);
+        Self {
+            autorizacion: cuenta.join(&autorizacion.huella),
+            cuenta,
+            huella: autorizacion.huella.clone(),
+        }
+    }
+
+    fn de_sistema(autorizacion: &AutorizacionManiobra) -> Resultado<Self> {
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|ruta| ruta.is_absolute())
+            .ok_or("Falta una ruta local absoluta para el estado de Testnet.")?;
+        Ok(Self::nuevo(
+            &local.join("TraderGemini").join("maniobras-testnet"),
+            autorizacion,
+        ))
+    }
+
+    fn reservar(&self, salida: &Path, apertura: &str, cierre: &str) -> Resultado<()> {
+        let salida =
+            fs::canonicalize(salida).map_err(|_| "No se pudo fijar la carpeta de salida.")?;
+        let salida = salida
+            .to_str()
+            .ok_or("La carpeta de salida debe representarse en UTF-8.")?;
+        fs::create_dir_all(&self.cuenta)
+            .map_err(|_| "No se pudo preparar el estado de maniobra.")?;
+        escribir_nuevo(&self.cuenta.join("activa"), self.huella.as_bytes())
+            .map_err(|_| "La cuenta ya tiene una maniobra activa o pendiente de conciliacion.")?;
+        if fs::create_dir(&self.autorizacion).is_err() {
+            self.liberar()?;
+            return Err("El permiso ya se consumo o no se pudo reservar. No se envio la apertura.");
+        }
+        let reserva = serde_json::json!({
+            "salida": salida,
+            "id_apertura": apertura,
+            "id_cierre": cierre,
+            "permiso_sha256": self.huella,
+        });
+        escribir_nuevo(
+            &self.autorizacion.join("reserva.json"),
+            reserva.to_string().as_bytes(),
+        )
+    }
+
+    fn liberar(&self) -> Resultado<()> {
+        let ruta = self.cuenta.join("activa");
+        if fs::read_to_string(&ruta).ok().as_deref() != Some(self.huella.as_str()) {
+            return Err("El reclamo activo no corresponde al permiso.");
+        }
+        fs::remove_file(ruta).map_err(|_| "No se pudo liberar la maniobra activa.")
+    }
+
+    fn marcar_cierre(&self) -> Resultado<()> {
+        escribir_nuevo(
+            &self.autorizacion.join("cierre-confirmado"),
+            b"cierre-confirmado",
+        )
+    }
+
+    fn validar_cierre(&self, salida: &Path) -> Resultado<()> {
+        let ruta =
+            fs::canonicalize(salida).map_err(|_| "No se pudo fijar la carpeta de salida.")?;
+        let salida = ruta
+            .to_str()
+            .ok_or("La carpeta de salida debe representarse en UTF-8.")?;
+        let reserva = fs::read(self.autorizacion.join("reserva.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if fs::read_to_string(self.cuenta.join("activa"))
+            .ok()
+            .as_deref()
+            != Some(self.huella.as_str())
+            || fs::read(self.autorizacion.join("cierre-confirmado"))
+                .ok()
+                .as_deref()
+                != Some(b"cierre-confirmado".as_slice())
+            || reserva.as_ref().and_then(|v| v["salida"].as_str()) != Some(salida)
+        {
+            return Err("La reconexion requiere el cierre confirmado en la carpeta y permiso de la maniobra.");
+        }
+        Ok(())
+    }
+
+    fn reclamar_reconexion(&self, salida: &Path) -> Resultado<()> {
+        escribir_nuevo(
+            &self.autorizacion.join("reconexion-solicitada"),
+            self.huella.as_bytes(),
+        )
+        .map_err(|_| "La reconexion ya fue solicitada; revise el estado antes de continuar.")?;
+        escribir_nuevo(
+            &salida.join(NOMBRE_RECLAMO_RECONEXION),
+            self.huella.as_bytes(),
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModoPosicion {
@@ -552,18 +743,34 @@ impl ModoPosicion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pierna {
-    Apertura,
+enum Pierna<'a> {
+    Apertura { precio_limite: &'a str },
     Cierre,
 }
 
-#[derive(Debug, PartialEq)]
-struct ReglasSimbolo {
-    decimales: u32,
+#[derive(Debug, PartialEq, Eq)]
+struct FiltroEntero {
     paso: u64,
     minimo: u64,
     maximo: u64,
-    nocional_minimo: f64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReglasSimbolo {
+    decimales: u32,
+    lote: FiltroEntero,
+    mercado: FiltroEntero,
+    precio_decimales: u32,
+    precio: FiltroEntero,
+    nocional_minimo: u64,
+}
+
+impl ReglasSimbolo {
+    fn valida_cantidad_mercado(&self, cantidad: u64) -> bool {
+        cantidad >= self.mercado.minimo
+            && cantidad <= self.mercado.maximo
+            && cantidad.is_multiple_of(self.mercado.paso)
+    }
 }
 
 fn simbolo_valido(simbolo: &str) -> bool {
@@ -586,7 +793,7 @@ fn decimales_paso(paso: &str) -> Resultado<u32> {
         .map_or("", |(_, f)| f)
         .trim_end_matches('0');
     if fraccion.len() > 12 {
-        return Err("El paso de cantidad tiene demasiados decimales.");
+        return Err("El filtro tiene demasiados decimales.");
     }
     Ok(fraccion.len() as u32)
 }
@@ -631,6 +838,42 @@ fn de_unidades(unidades: u64, decimales: u32) -> String {
     )
 }
 
+fn formato_cantidad(unidades: u64, decimales: u32) -> String {
+    let texto = de_unidades(unidades, decimales);
+    if decimales == 0 {
+        return texto;
+    }
+    texto.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn campos_filtro<'a>(filtro: &'a Value, nombres: [&str; 3]) -> Resultado<[&'a str; 3]> {
+    let [paso, minimo, maximo] = nombres.map(|nombre| {
+        filtro
+            .get(nombre)
+            .and_then(Value::as_str)
+            .ok_or("Falta un campo del filtro del simbolo.")
+    });
+    Ok([paso?, minimo?, maximo?])
+}
+
+fn precision_filtro(campos: [&str; 3]) -> Resultado<u32> {
+    let [paso, minimo, maximo] = campos.map(decimales_paso);
+    Ok(paso?.max(minimo?).max(maximo?))
+}
+
+fn filtro_entero(campos: [&str; 3], decimales: u32) -> Resultado<FiltroEntero> {
+    let [paso, minimo, maximo] = campos.map(|campo| a_unidades(campo, decimales));
+    let (paso, minimo, maximo) = (paso?, minimo?, maximo?);
+    if paso == 0 || minimo == 0 || maximo < minimo || !minimo.is_multiple_of(paso) {
+        return Err("El paso o los limites del filtro del simbolo son invalidos.");
+    }
+    Ok(FiltroEntero {
+        paso,
+        minimo,
+        maximo,
+    })
+}
+
 fn reglas_simbolo(info: &Value, simbolo: &str) -> Resultado<ReglasSimbolo> {
     let fila = info
         .get("symbols")
@@ -644,6 +887,9 @@ fn reglas_simbolo(info: &Value, simbolo: &str) -> Resultado<ReglasSimbolo> {
     if fila.get("status").and_then(Value::as_str) != Some("TRADING") {
         return Err("El simbolo no esta en TRADING en Testnet.");
     }
+    if fila.get("quoteAsset").and_then(Value::as_str) != Some("USDT") {
+        return Err("La moneda cotizada del simbolo debe ser USDT.");
+    }
     let filtros = fila
         .get("filters")
         .and_then(Value::as_array)
@@ -653,75 +899,99 @@ fn reglas_simbolo(info: &Value, simbolo: &str) -> Resultado<ReglasSimbolo> {
             .iter()
             .find(|f| f.get("filterType").and_then(Value::as_str) == Some(tipo))
     };
-    let lote = filtro("MARKET_LOT_SIZE")
-        .or_else(|| filtro("LOT_SIZE"))
-        .ok_or("El simbolo no trae LOT_SIZE.")?;
-    let campo = |valor: &Value, nombre: &str| -> Resultado<String> {
-        valor
-            .get(nombre)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or("Falta un campo del filtro de cantidad.")
-    };
-    let paso_txt = campo(lote, "stepSize")?;
-    let decimales = decimales_paso(&paso_txt)?;
-    let paso = a_unidades(&paso_txt, decimales)?;
-    if paso == 0 {
-        return Err("El paso de cantidad es cero.");
-    }
+    let nombres_lote = ["stepSize", "minQty", "maxQty"];
+    let lote = campos_filtro(filtro("LOT_SIZE").ok_or("Falta LOT_SIZE.")?, nombres_lote)?;
+    let mercado = campos_filtro(
+        filtro("MARKET_LOT_SIZE").ok_or("Falta MARKET_LOT_SIZE.")?,
+        nombres_lote,
+    )?;
+    let precio = campos_filtro(
+        filtro("PRICE_FILTER").ok_or("Falta PRICE_FILTER.")?,
+        ["tickSize", "minPrice", "maxPrice"],
+    )?;
+    let decimales = precision_filtro(lote)?.max(precision_filtro(mercado)?);
+    let precio_decimales = precision_filtro(precio)?;
     let nocional_minimo = filtro("MIN_NOTIONAL")
         .and_then(|f| f.get("notional").or_else(|| f.get("minNotional")))
         .and_then(Value::as_str)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or("El simbolo no trae MIN_NOTIONAL.")?;
+    let nocional_minimo = a_unidades(nocional_minimo, NOCIONAL_DECIMALES)?;
+    if nocional_minimo == 0 {
+        return Err("MIN_NOTIONAL debe ser positivo.");
+    }
     Ok(ReglasSimbolo {
         decimales,
-        paso,
-        minimo: a_unidades(&campo(lote, "minQty")?, decimales)?,
-        maximo: a_unidades(&campo(lote, "maxQty")?, decimales)?,
+        lote: filtro_entero(lote, decimales)?,
+        mercado: filtro_entero(mercado, decimales)?,
+        precio_decimales,
+        precio: filtro_entero(precio, precio_decimales)?,
         nocional_minimo,
     })
 }
 
-fn precio_ticker(ticker: &Value) -> Resultado<f64> {
-    ticker
+fn precio_ticker(ticker: &Value) -> Resultado<&str> {
+    let precio = ticker
         .get("price")
         .and_then(Value::as_str)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .ok_or("El precio del simbolo no es valido.")
+        .ok_or("El precio del simbolo no es valido.")?;
+    if a_unidades(precio, decimales_paso(precio)?)? == 0 {
+        return Err("El precio del simbolo debe ser positivo.");
+    }
+    Ok(precio)
 }
 
-/// Cantidad multiplo del paso, >= minQty, con nocional entre MIN_NOTIONAL y el tope
-/// (con holgura por movimiento de precio). Devuelve unidades enteras.
-fn cantidad_orden(reglas: &ReglasSimbolo, precio: f64, nocional: f64) -> Resultado<u64> {
-    if !(nocional.is_finite() && nocional > 0.0 && nocional <= TOPE_NOCIONAL_USDT) {
-        return Err("El nocional pedido debe estar entre 0 y el tope de 10 USDT.");
+fn validar_nocional(nocional: &str) -> Resultado<u64> {
+    let unidades = a_unidades(nocional, NOCIONAL_DECIMALES)?;
+    if unidades == 0 || unidades > TOPE_NOCIONAL_USDT * 10u64.pow(NOCIONAL_DECIMALES) {
+        return Err("El nocional pedido debe ser positivo y no mayor que 10 USDT.");
     }
-    if nocional < reglas.nocional_minimo {
-        return Err("El nocional pedido es menor que MIN_NOTIONAL del simbolo.");
-    }
-    let escala = 10f64.powi(reglas.decimales as i32);
-    let valor_paso = reglas.paso as f64 / escala * precio;
-    // Epsilon contra el error de coma flotante (7 / 0.2 = 34.999...).
-    let mut cantidad = ((nocional / valor_paso + 1e-9).floor() as u64).saturating_mul(reglas.paso);
-    if cantidad < reglas.minimo {
-        cantidad = reglas.minimo.div_ceil(reglas.paso) * reglas.paso;
-    }
-    let nocional_de = |c: u64| c as f64 / escala * precio;
-    if nocional_de(cantidad) < reglas.nocional_minimo {
-        cantidad += reglas.paso;
-    }
-    if cantidad == 0 || cantidad > reglas.maximo {
-        return Err("La cantidad calculada queda fuera de los limites del simbolo.");
-    }
-    if nocional_de(cantidad) < reglas.nocional_minimo
-        || nocional_de(cantidad) * HOLGURA_PRECIO > TOPE_NOCIONAL_USDT
+    Ok(unidades)
+}
+
+/// Calcula un LIMIT IOC con holgura de precio de hasta 2 %. Redondea siempre hacia abajo.
+fn cantidad_orden(
+    reglas: &ReglasSimbolo,
+    precio: &str,
+    nocional: &str,
+) -> Resultado<(u64, String)> {
+    let nocional = validar_nocional(nocional)?;
+    let referencia = a_unidades(precio, reglas.precio_decimales)?;
+    let tick = reglas.precio.paso;
+    if referencia < reglas.precio.minimo
+        || referencia > reglas.precio.maximo
+        || !referencia.is_multiple_of(tick)
     {
-        return Err("No hay cantidad que cumpla MIN_NOTIONAL dentro del tope de 10 USDT.");
+        return Err("El precio de referencia no cumple PRICE_FILTER.");
     }
-    Ok(cantidad)
+    let con_holgura = (u128::from(referencia) * 102 / 100).min(u128::from(reglas.precio.maximo));
+    let precio_limite = u64::try_from(con_holgura).map_err(|_| "Precio limite fuera de rango.")?;
+    let precio_limite = precio_limite / tick * tick;
+
+    // Cualquier llenado parcial en pasos de LOT_SIZE debe poder cerrarse con MARKET.
+    if !reglas.valida_cantidad_mercado(reglas.lote.paso) {
+        return Err("Un llenado parcial podria incumplir MARKET_LOT_SIZE.");
+    }
+
+    let decimales_producto = reglas.decimales + reglas.precio_decimales;
+    let escala_comun = decimales_producto.max(NOCIONAL_DECIMALES);
+    let escala_producto = 10u128.pow(escala_comun - decimales_producto);
+    let escala_nocional = 10u128.pow(escala_comun - NOCIONAL_DECIMALES);
+    let precio_en_escala = u128::from(precio_limite) * escala_producto;
+    let presupuesto = u128::from(nocional) * escala_nocional;
+    let maximo = reglas.lote.maximo.min(reglas.mercado.maximo);
+    let cantidad = (presupuesto / precio_en_escala).min(u128::from(maximo));
+    let cantidad = u64::try_from(cantidad).map_err(|_| "Cantidad de apertura fuera de rango.")?;
+    let cantidad = cantidad / reglas.lote.paso * reglas.lote.paso;
+    let producto = precio_en_escala * u128::from(cantidad);
+    if cantidad < reglas.lote.minimo
+        || producto < u128::from(reglas.nocional_minimo) * escala_nocional
+    {
+        return Err("El nocional pedido no alcanza los minimos de la apertura.");
+    }
+    Ok((
+        cantidad,
+        formato_cantidad(precio_limite, reglas.precio_decimales),
+    ))
 }
 
 fn modo_posicion(cuerpo: &str) -> Resultado<ModoPosicion> {
@@ -734,27 +1004,30 @@ fn modo_posicion(cuerpo: &str) -> Resultado<ModoPosicion> {
     }
 }
 
-/// Parametros de cada pierna (N1 de junie, 21:55): apertura one-way sin positionSide ni
-/// reduceOnly; apertura hedge con positionSide=LONG; cierre one-way con reduceOnly=true;
-/// cierre hedge con positionSide=LONG y sin reduceOnly.
+/// Apertura BUY LIMIT IOC con precio maximo. Cierre SELL MARKET para reducir el largo.
 fn parametros(
-    pierna: Pierna,
+    pierna: Pierna<'_>,
     modo: ModoPosicion,
     simbolo: &str,
     cantidad: &str,
     id: &str,
 ) -> String {
-    let lado = match pierna {
-        Pierna::Apertura => "BUY",
-        Pierna::Cierre => "SELL",
+    let pos = if modo == ModoPosicion::Cobertura {
+        "&positionSide=LONG"
+    } else {
+        ""
     };
-    let extra = match (pierna, modo) {
-        (_, ModoPosicion::Cobertura) => "&positionSide=LONG",
-        (Pierna::Apertura, ModoPosicion::UnSentido) => "",
-        (Pierna::Cierre, ModoPosicion::UnSentido) => "&reduceOnly=true",
+    let orden = match pierna {
+        Pierna::Apertura { precio_limite } => {
+            format!("side=BUY&type=LIMIT&timeInForce=IOC&price={precio_limite}")
+        }
+        Pierna::Cierre if modo == ModoPosicion::UnSentido => {
+            "side=SELL&type=MARKET&reduceOnly=true".to_owned()
+        }
+        Pierna::Cierre => "side=SELL&type=MARKET".to_owned(),
     };
     format!(
-        "symbol={simbolo}&side={lado}&type=MARKET&quantity={cantidad}{extra}&newClientOrderId={id}&newOrderRespType=RESULT"
+        "symbol={simbolo}&{orden}&quantity={cantidad}{pos}&newClientOrderId={id}&newOrderRespType=RESULT"
     )
 }
 
@@ -765,6 +1038,8 @@ fn registro_solicitud(params: &str) -> Value {
         "symbol",
         "side",
         "type",
+        "price",
+        "timeInForce",
         "quantity",
         "positionSide",
         "reduceOnly",
@@ -779,13 +1054,23 @@ fn registro_solicitud(params: &str) -> Value {
 }
 
 /// Cantidad LONG abierta en el simbolo segun positionRisk, en unidades del paso.
-fn largo_observado(cuerpo: &str, modo: ModoPosicion, decimales: u32) -> Resultado<(u64, bool)> {
+fn largo_observado(
+    cuerpo: &str,
+    simbolo: &str,
+    modo: ModoPosicion,
+    decimales: u32,
+) -> Resultado<(u64, bool)> {
     let filas: Value =
         serde_json::from_str(cuerpo).map_err(|_| "positionRisk no es JSON valido.")?;
     let filas = filas.as_array().ok_or("positionRisk no es un arreglo.")?;
     let mut largo = 0u64;
     let mut otra = false;
+    let mut lado_principal = false;
+    let mut lado_corto = false;
     for fila in filas {
+        if fila.get("symbol").and_then(Value::as_str) != Some(simbolo) {
+            return Err("positionRisk corresponde a otro simbolo.");
+        }
         let texto = fila
             .get("positionAmt")
             .and_then(Value::as_str)
@@ -796,15 +1081,30 @@ fn largo_observado(cuerpo: &str, modo: ModoPosicion, decimales: u32) -> Resultad
             None => (false, texto),
         };
         let cantidad = a_unidades(absoluto, decimales)?;
-        if cantidad == 0 {
-            continue;
-        }
         let lado = fila.get("positionSide").and_then(Value::as_str);
-        match (modo, lado, negativa) {
-            (ModoPosicion::Cobertura, Some("LONG"), false) => largo += cantidad,
-            (ModoPosicion::UnSentido, Some("BOTH"), false) => largo += cantidad,
-            _ => otra = true,
+        match (modo, lado) {
+            (ModoPosicion::UnSentido, Some("BOTH")) if !lado_principal => {
+                lado_principal = true;
+                largo = if negativa { 0 } else { cantidad };
+                otra = negativa && cantidad > 0;
+            }
+            (ModoPosicion::Cobertura, Some("LONG"))
+                if !lado_principal && (!negativa || cantidad == 0) =>
+            {
+                lado_principal = true;
+                largo = cantidad;
+            }
+            (ModoPosicion::Cobertura, Some("SHORT"))
+                if !lado_corto && (negativa || cantidad == 0) =>
+            {
+                lado_corto = true;
+                otra = cantidad > 0;
+            }
+            _ => return Err("positionRisk tiene lados incompletos, duplicados o invalidos."),
         }
+    }
+    if !lado_principal || (modo == ModoPosicion::Cobertura && !lado_corto) {
+        return Err("positionRisk no acredita el estado de todos los lados del simbolo.");
     }
     Ok((largo, otra))
 }
@@ -943,23 +1243,27 @@ async fn peticion_firmada(
         Ok(cuerpo) => cuerpo,
         Err(_) => return Ok(Respuesta::Ambigua),
     };
-    filtrar_salida(
+    if let Err(error) = filtrar_salida(
         &cuerpo,
         &[
             credenciales.llave.as_str(),
             credenciales.secreto.as_str(),
             firma.as_str(),
         ],
-    )?;
+    ) {
+        return if post {
+            Ok(Respuesta::Ambigua)
+        } else {
+            Err(error)
+        };
+    }
     if estado.is_success() {
         return Ok(Respuesta::Exito(cuerpo));
     }
-    let codigo = serde_json::from_str::<Value>(&cuerpo)
-        .ok()
-        .and_then(|json| json.get("code").and_then(Value::as_i64));
-    if estado.is_server_error()
+    let codigo = codigo_binance(&cuerpo);
+    if !estado.is_client_error()
         || estado.as_u16() == 408
-        || matches!(codigo, Some(-1000 | -1006 | -1007))
+        || codigo.is_none_or(|codigo| matches!(codigo, -1000 | -1006 | -1007 | -4116))
     {
         return Ok(Respuesta::Ambigua);
     }
@@ -980,41 +1284,67 @@ async fn lectura_firmada(
     }
 }
 
-/// Resultado firme de una pierna: aceptada (la orden existe) o rechazada (no existe).
+/// Evidencia de una orden propia terminal o rechazo firme del envio inicial.
 enum Envio {
     Aceptada(String),
     Rechazada(String),
 }
 
-/// Envia una pierna y, si la respuesta es ambigua, consulta UNA vez por su clientOrderId.
-/// Err: sin resolver (nunca se repite la orden).
+fn respuesta_terminal(cuerpo: &str, simbolo: &str, id: &str, decimales: u32) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Orden<'a> {
+        symbol: &'a str,
+        #[serde(rename = "clientOrderId")]
+        client_order_id: &'a str,
+        #[serde(rename = "executedQty")]
+        executed_qty: &'a str,
+        status: &'a str,
+    }
+
+    let Ok(orden) = serde_json::from_str::<Orden<'_>>(cuerpo) else {
+        return false;
+    };
+    if orden.symbol != simbolo || orden.client_order_id != id {
+        return false;
+    }
+    let Ok(cantidad) = a_unidades(orden.executed_qty, decimales) else {
+        return false;
+    };
+    match orden.status {
+        "FILLED" => cantidad > 0,
+        "EXPIRED" | "CANCELED" | "EXPIRED_IN_MATCH" => true,
+        "REJECTED" => cantidad == 0,
+        _ => false,
+    }
+}
+
+/// Una respuesta sin evidencia terminal requiere una consulta por clientOrderId.
+/// Si la consulta tampoco confirma una orden terminal, queda sin resolver.
 async fn enviar_pierna(
     cliente: &BinanceClient,
     credenciales: &Credenciales,
     simbolo: &str,
     params: &str,
     id: &str,
+    decimales: u32,
 ) -> Resultado<Envio> {
     match peticion_firmada(cliente, credenciales, true, "/fapi/v1/order", params).await? {
-        Respuesta::Exito(cuerpo) => Ok(Envio::Aceptada(cuerpo)),
+        Respuesta::Exito(cuerpo) if respuesta_terminal(&cuerpo, simbolo, id, decimales) => {
+            return Ok(Envio::Aceptada(cuerpo));
+        }
         Respuesta::Rechazo(cuerpo) => {
             let _ = writeln!(io::stderr().lock(), "Orden rechazada por Binance: {cuerpo}");
-            Ok(Envio::Rechazada(cuerpo))
+            return Ok(Envio::Rechazada(cuerpo));
         }
-        Respuesta::Ambigua => {
-            let consulta = format!("symbol={simbolo}&origClientOrderId={id}");
-            match peticion_firmada(cliente, credenciales, false, "/fapi/v1/order", &consulta)
-                .await?
-            {
-                Respuesta::Exito(cuerpo) => Ok(Envio::Aceptada(cuerpo)),
-                Respuesta::Rechazo(cuerpo) if codigo_binance(&cuerpo) == Some(-2013) => {
-                    Ok(Envio::Rechazada(cuerpo))
-                }
-                _ => Err(
-                    "Respuesta AMBIGUA sin resolver: revise la cuenta Testnet antes de repetir.",
-                ),
-            }
+        Respuesta::Exito(_) | Respuesta::Ambigua => {}
+    }
+
+    let consulta = format!("symbol={simbolo}&origClientOrderId={id}");
+    match peticion_firmada(cliente, credenciales, false, "/fapi/v1/order", &consulta).await {
+        Ok(Respuesta::Exito(cuerpo)) if respuesta_terminal(&cuerpo, simbolo, id, decimales) => {
+            Ok(Envio::Aceptada(cuerpo))
         }
+        _ => Err("Respuesta AMBIGUA sin resolver: revise la cuenta Testnet antes de repetir."),
     }
 }
 
@@ -1118,7 +1448,7 @@ fn validar_aconf8(
                     && f.get("positionAmt")
                         .and_then(Value::as_str)
                         .and_then(|s| s.trim().parse::<f64>().ok())
-                        .is_some_and(|v| v != 0.0)
+                        .is_some_and(|v| v.is_finite() && v != 0.0)
             })
         });
     if !abierta {
@@ -1152,15 +1482,16 @@ fn validar_aconf8(
 async fn largo_actual(
     cliente: &BinanceClient,
     credenciales: &Credenciales,
-    riesgo: &str,
+    simbolo: &str,
     modo: ModoPosicion,
     decimales: u32,
     fallos: &mut Vec<&'static str>,
 ) -> Resultado<(u64, bool)> {
+    let riesgo = format!("symbol={simbolo}");
     let leer = || async {
-        lectura_firmada(cliente, credenciales, "/fapi/v2/positionRisk", riesgo)
+        lectura_firmada(cliente, credenciales, "/fapi/v2/positionRisk", &riesgo)
             .await
-            .and_then(|cuerpo| largo_observado(&cuerpo, modo, decimales))
+            .and_then(|cuerpo| largo_observado(&cuerpo, simbolo, modo, decimales))
     };
     match leer().await {
         Ok(valor) => Ok(valor),
@@ -1218,12 +1549,18 @@ fn json_o_nulo(cuerpo: Option<&str>) -> Value {
 
 async fn maniobra(
     simbolo: &str,
-    nocional: f64,
+    nocional: &str,
     salida: &Path,
     cliente: &BinanceClient,
     credenciales: &Credenciales,
+    autorizacion: &AutorizacionManiobra,
+    estado: &EstadoManiobra,
 ) -> Resultado<()> {
-    reclamar_salida(salida, NOMBRE_RECLAMO)?;
+    if simbolo != autorizacion.permiso.simbolo
+        || validar_nocional(nocional)? != validar_nocional(&autorizacion.permiso.nocional_usdt)?
+    {
+        return Err("El simbolo o el nocional no coincide con el permiso.");
+    }
     let base = cliente.get_base_url().to_owned();
     let info: Value =
         serde_json::from_str(&publica(&format!("{base}/fapi/v1/exchangeInfo")).await?)
@@ -1234,25 +1571,48 @@ async fn maniobra(
     )
     .map_err(|_| "El precio no es JSON valido.")?;
     let precio = precio_ticker(&ticker)?;
-    let cantidad_u = cantidad_orden(&reglas, precio, nocional)?;
-    let cantidad = de_unidades(cantidad_u, reglas.decimales);
+    let (cantidad_u, precio_limite) = cantidad_orden(&reglas, precio, nocional)?;
+    let cantidad = formato_cantidad(cantidad_u, reglas.decimales);
     let modo = modo_posicion(
         &lectura_firmada(cliente, credenciales, "/fapi/v1/positionSide/dual", "").await?,
     )?;
     let riesgo = format!("symbol={simbolo}");
     let (previa, otra) = largo_observado(
         &lectura_firmada(cliente, credenciales, "/fapi/v2/positionRisk", &riesgo).await?,
+        simbolo,
         modo,
         reglas.decimales,
     )?;
     if previa != 0 || otra {
         return Err("Ya hay posicion en ese simbolo (quiza del bot): elija otro simbolo.");
     }
+    let ordenes = lectura_firmada(cliente, credenciales, "/fapi/v1/openOrders", &riesgo).await?;
+    if !serde_json::from_str::<Value>(&ordenes)
+        .ok()
+        .and_then(|v| v.as_array().map(Vec::is_empty))
+        .unwrap_or(false)
+    {
+        return Err("Hay ordenes activas o una lectura invalida en el simbolo.");
+    }
 
     let sello = Utc::now();
-    let id_apertura = format!("tg_maniobra_{}_a", sello.format("%H%M%S"));
-    let id_cierre = format!("tg_maniobra_{}_c", sello.format("%H%M%S"));
-    let params_apertura = parametros(Pierna::Apertura, modo, simbolo, &cantidad, &id_apertura);
+    if sello >= autorizacion.fin_utc {
+        return Err("Vencio la ventana antes de enviar la apertura.");
+    }
+    let corrida = uuid::Uuid::now_v7().simple().to_string();
+    let id_apertura = format!("{corrida}-a");
+    let id_cierre = format!("{corrida}-c");
+    let params_apertura = parametros(
+        Pierna::Apertura {
+            precio_limite: &precio_limite,
+        },
+        modo,
+        simbolo,
+        &cantidad,
+        &id_apertura,
+    );
+    reclamar_salida(salida, NOMBRE_RECLAMO)?;
+    estado.reservar(salida, &id_apertura, &id_cierre)?;
     let utc_apertura = Utc::now().to_rfc3339();
     let apertura = enviar_pierna(
         cliente,
@@ -1260,6 +1620,7 @@ async fn maniobra(
         simbolo,
         &params_apertura,
         &id_apertura,
+        reglas.decimales,
     )
     .await;
     let base_registro = serde_json::json!({
@@ -1267,8 +1628,10 @@ async fn maniobra(
         "pid": std::process::id(),
         "simbolo": simbolo,
         "modo": modo.nombre(),
+        "permiso_sha256": autorizacion.huella,
         "cantidad_pedida": cantidad,
         "precio_referencia": precio,
+        "precio_limite": precio_limite,
         "tope_nocional_usdt": TOPE_NOCIONAL_USDT,
         "posicion_previa": de_unidades(previa, reglas.decimales),
     });
@@ -1290,6 +1653,7 @@ async fn maniobra(
             registro["posicion_final_cerrada"] = Value::Null;
             registro["fallos"] = serde_json::json!(["Apertura rechazada o inexistente."]);
             guardar_registro(salida, sello, &registro, credenciales)?;
+            estado.liberar()?;
             return Err(
                 "Apertura rechazada o inexistente: no hay posicion que cerrar (registro guardado).",
             );
@@ -1303,9 +1667,22 @@ async fn maniobra(
         .as_deref()
         .map(|c| ejecutada(c, reglas.decimales))
     {
-        Some(Ok(h)) if h > 0 => Some(h),
+        Some(Ok(h)) if h > 0 && h <= cantidad_u => Some(h),
+        Some(Ok(0)) => {
+            let mut registro = base_registro;
+            registro["apertura"] = serde_json::json!({
+                "utc": utc_apertura,
+                "solicitud": registro_solicitud(&params_apertura),
+                "respuesta": json_o_nulo(respuesta_apertura.as_deref()),
+                "resultado": "SIN EJECUCION",
+            });
+            registro["cierre"] = Value::Null;
+            guardar_registro(salida, sello, &registro, credenciales)?;
+            estado.liberar()?;
+            return Err("La apertura no reporto ejecucion (executedQty = 0).");
+        }
         Some(Ok(_)) => {
-            fallos.push("La apertura no reporto ejecucion (executedQty = 0).");
+            fallos.push("La cantidad ejecutada supera lo pedido; conciliacion pendiente.");
             None
         }
         Some(Err(error)) => {
@@ -1324,7 +1701,7 @@ async fn maniobra(
     let observada = largo_actual(
         cliente,
         credenciales,
-        &riesgo,
+        simbolo,
         modo,
         reglas.decimales,
         &mut fallos,
@@ -1342,18 +1719,28 @@ async fn maniobra(
         Pierna::Cierre,
         modo,
         simbolo,
-        &de_unidades(a_cerrar, reglas.decimales),
+        &formato_cantidad(a_cerrar, reglas.decimales),
         &id_cierre,
     );
     let mut cierre_hecho = 0u64;
-    if a_cerrar > 0 {
+    if a_cerrar > 0 && reglas.valida_cantidad_mercado(a_cerrar) {
         utc_cierre = Utc::now().to_rfc3339();
-        match enviar_pierna(cliente, credenciales, simbolo, &params_cierre, &id_cierre).await {
+        match enviar_pierna(
+            cliente,
+            credenciales,
+            simbolo,
+            &params_cierre,
+            &id_cierre,
+            reglas.decimales,
+        )
+        .await
+        {
             Ok(Envio::Aceptada(cuerpo)) => {
                 resultado_cierre = "ACEPTADA";
                 match ejecutada(&cuerpo, reglas.decimales) {
-                    Ok(h) if h > 0 => cierre_hecho = h,
-                    Ok(_) => fallos.push("El cierre no reporto ejecucion (executedQty = 0)."),
+                    Ok(h) if h > 0 && h <= a_cerrar => cierre_hecho = h,
+                    Ok(0) => fallos.push("El cierre no reporto ejecucion (executedQty = 0)."),
+                    Ok(_) => fallos.push("El cierre reporto una cantidad superior a la enviada."),
                     Err(error) => fallos.push(error),
                 }
                 respuesta_cierre = Some(cuerpo);
@@ -1368,13 +1755,15 @@ async fn maniobra(
                 fallos.push(error);
             }
         }
+    } else if a_cerrar > 0 {
+        fallos.push("Cantidad de cierre fuera de MARKET_LOT_SIZE: conciliacion pendiente.");
     } else {
         fallos.push("Sin cantidad de cierre confirmada: no se envio una orden ciega.");
     }
     let final_largo = largo_actual(
         cliente,
         credenciales,
-        &riesgo,
+        simbolo,
         modo,
         reglas.decimales,
         &mut fallos,
@@ -1384,7 +1773,7 @@ async fn maniobra(
     if matches!(final_largo, Ok((_, true))) {
         fallos.push("Queda otra posicion abierta en el simbolo.");
     }
-    let ciclo_completo = hecha.is_some() && cierre_hecho > 0 && cerrada;
+    let ciclo_completo = hecha == Some(cierre_hecho) && cierre_hecho > 0 && cerrada;
 
     let aconf8 = match &pareja {
         Some(pareja) => {
@@ -1397,7 +1786,7 @@ async fn maniobra(
         }
         None => Value::Null,
     };
-    let solicitud_cierre = if a_cerrar > 0 {
+    let solicitud_cierre = if !utc_cierre.is_empty() {
         registro_solicitud(&params_cierre)
     } else {
         Value::Null
@@ -1431,7 +1820,7 @@ async fn maniobra(
     if !fallos.is_empty() {
         return Err("Maniobra cerrada con fallos de captura o validacion: ver el campo fallos del registro.");
     }
-    Ok(())
+    estado.marcar_cierre()
 }
 
 /// Reconexion controlada del stream privado (autorizacion r18 campo 25; runbook r26:249,
@@ -1443,13 +1832,35 @@ async fn reconexion(
     salida: &Path,
     cliente: &BinanceClient,
     credenciales: &Credenciales,
+    autorizacion: &AutorizacionManiobra,
+    estado_maniobra: &EstadoManiobra,
 ) -> Resultado<()> {
-    reclamar_salida(salida, NOMBRE_RECLAMO_RECONEXION)?;
+    estado_maniobra.validar_cierre(salida)?;
+    let modo = modo_posicion(
+        &lectura_firmada(cliente, credenciales, "/fapi/v1/positionSide/dual", "").await?,
+    )?;
+    let mut fallos = Vec::new();
+    let final_posicion = largo_actual(
+        cliente,
+        credenciales,
+        &autorizacion.permiso.simbolo,
+        modo,
+        12,
+        &mut fallos,
+    )
+    .await;
+    if !posicion_cerrada(&final_posicion) {
+        return Err("La reconexion requiere verificar que el simbolo sigue sin posiciones.");
+    }
     let t_antes = cliente
         .fetch_server_time()
         .await
         .map_err(|_| "No se pudo leer serverTime antes de la reconexion.")?;
     let sello = Utc::now();
+    if sello >= autorizacion.fin_utc {
+        return Err("Vencio la ventana antes de solicitar la reconexion.");
+    }
+    estado_maniobra.reclamar_reconexion(salida)?;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(PERIODO_SINCRONIZACION)
@@ -1475,7 +1886,7 @@ async fn reconexion(
     if let Some(cuerpo) = &cuerpo {
         filtrar_salida(cuerpo, &privados)?;
     }
-    let exito = cuerpo.is_some() && estado.is_some_and(|e| (200..300).contains(&e));
+    let exito = cierre_stream_confirmado(estado, cuerpo.as_deref());
     let registro = serde_json::json!({
         "accion": "cierre del stream privado de usuario de la cuenta Testnet (USER_STREAM, metodo DELETE); el bot debe reconectar solo",
         "pid": std::process::id(),
@@ -1496,7 +1907,18 @@ async fn reconexion(
     if !exito {
         return Err("El cierre del stream privado no se confirmo: no repetir sin revisar el registro y avisar al Consejo.");
     }
-    Ok(())
+    estado_maniobra.liberar()
+}
+
+fn cierre_stream_confirmado(estado: Option<u16>, cuerpo: Option<&str>) -> bool {
+    estado == Some(200)
+        && cuerpo.is_some_and(|cuerpo| {
+            let cuerpo = cuerpo.trim();
+            cuerpo.is_empty()
+                || serde_json::from_str::<Value>(cuerpo)
+                    .ok()
+                    .is_some_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+        })
 }
 
 async fn ejecutar() -> Resultado<()> {
@@ -1538,17 +1960,34 @@ async fn ejecutar() -> Resultado<()> {
             }
             Ok(())
         }
-        Comando::Maniobra { simbolo, nocional } => {
+        Comando::Maniobra {
+            simbolo,
+            nocional,
+            autorizacion,
+        } => {
             let credenciales = credenciales
                 .as_ref()
                 .ok_or("Faltan credenciales Testnet.")?;
-            maniobra(&simbolo, nocional, &salida, &cliente, credenciales).await
+            let autorizacion = leer_autorizacion(&autorizacion, &credenciales.llave)?;
+            let estado = EstadoManiobra::de_sistema(&autorizacion)?;
+            maniobra(
+                &simbolo,
+                &nocional,
+                &salida,
+                &cliente,
+                credenciales,
+                &autorizacion,
+                &estado,
+            )
+            .await
         }
-        Comando::Reconexion => {
+        Comando::Reconexion { autorizacion } => {
             let credenciales = credenciales
                 .as_ref()
                 .ok_or("Faltan credenciales Testnet.")?;
-            reconexion(&salida, &cliente, credenciales).await
+            let autorizacion = leer_autorizacion(&autorizacion, &credenciales.llave)?;
+            let estado = EstadoManiobra::de_sistema(&autorizacion)?;
+            reconexion(&salida, &cliente, credenciales, &autorizacion, &estado).await
         }
     }
 }
@@ -1573,6 +2012,190 @@ mod tests {
     use super::*;
     use execution_engine::client::BINANCE_BASE_URL;
     use serde_json::json;
+
+    const ORDEN_EXPIRADA_LOCAL: &str =
+        r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"EXPIRED"}"#;
+
+    async fn orden_local(
+        post: Option<(u16, &'static str)>,
+        consulta: (u16, &'static str),
+    ) -> (Resultado<Envio>, Vec<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let oyente = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("escuchar en loopback");
+        let base = format!(
+            "http://{}",
+            oyente.local_addr().expect("direccion de prueba")
+        );
+        let (terminar, mut fin) = tokio::sync::oneshot::channel::<()>();
+        let servidor = tokio::spawn(async move {
+            let mut ordenes = Vec::new();
+            loop {
+                let canal = tokio::select! {
+                    _ = &mut fin => return ordenes,
+                    conexion = oyente.accept() => conexion.expect("conexion local").0,
+                };
+                let mut canal = BufReader::new(canal);
+                let mut ruta = String::new();
+                canal.read_line(&mut ruta).await.expect("ruta HTTP local");
+                let mut longitud = 0;
+                let mut linea = String::new();
+                loop {
+                    linea.clear();
+                    let n = canal
+                        .read_line(&mut linea)
+                        .await
+                        .expect("cabecera HTTP local");
+                    if n == 0 || linea == "\r\n" {
+                        break;
+                    }
+                    if let Some((_, valor)) = linea
+                        .split_once(':')
+                        .filter(|(nombre, _)| nombre.eq_ignore_ascii_case("content-length"))
+                    {
+                        longitud = valor.trim().parse().expect("longitud HTTP local");
+                    }
+                }
+                canal
+                    .read_exact(&mut vec![0; longitud])
+                    .await
+                    .expect("cuerpo HTTP local");
+                let respuesta = if ruta.starts_with("GET /fapi/v1/time ") {
+                    Some((200, r#"{"serverTime":1000}"#))
+                } else {
+                    let respuesta = if ruta.starts_with("POST ") {
+                        post
+                    } else {
+                        Some(consulta)
+                    };
+                    ordenes.push(ruta);
+                    respuesta
+                };
+                if let Some((estado, cuerpo)) = respuesta {
+                    let mensaje = format!(
+                        "HTTP/1.1 {estado} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+                        cuerpo.len()
+                    );
+                    canal
+                        .get_mut()
+                        .write_all(mensaje.as_bytes())
+                        .await
+                        .expect("respuesta HTTP local");
+                }
+            }
+        });
+        let credenciales = Credenciales {
+            llave: "llave-ficticia-local".to_owned(),
+            secreto: "secreto-ficticio-local".to_owned(),
+        };
+        let cliente =
+            BinanceClient::new(credenciales.llave.clone(), true).con_base_de_prueba(&base);
+        let resultado = enviar_pierna(
+            &cliente,
+            &credenciales,
+            "XRPUSDT",
+            "symbol=XRPUSDT&newClientOrderId=local_a",
+            "local_a",
+            2,
+        )
+        .await;
+        terminar.send(()).expect("detener servidor local");
+        (resultado, servidor.await.expect("servidor local"))
+    }
+
+    fn comprobar_consulta_orden(ordenes: &[String]) {
+        assert_eq!(ordenes.len(), 2, "un POST y una consulta, sin reenvio");
+        assert!(ordenes[0].starts_with("POST /fapi/v1/order "));
+        assert!(
+            ordenes[1].starts_with("GET /fapi/v1/order?symbol=XRPUSDT&origClientOrderId=local_a&")
+        );
+    }
+
+    #[tokio::test]
+    async fn maniobra_post_terminal_acredita_fill_parcial_sin_consulta() {
+        let cuerpo = r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"CANCELED"}"#;
+        let (resultado, ordenes) = orden_local(Some((200, cuerpo)), (500, "{}")).await;
+        let Ok(Envio::Aceptada(respuesta)) = resultado else {
+            panic!("la orden propia terminal debe reconocerse");
+        };
+        assert_eq!(ejecutada(&respuesta, 2), Ok(25));
+        assert_eq!(ordenes.len(), 1);
+        assert!(ordenes[0].starts_with("POST /fapi/v1/order "));
+    }
+
+    #[tokio::test]
+    async fn maniobra_consulta_una_vez_post_sin_evidencia_terminal() {
+        let casos = [
+            None,
+            Some((503, "{}")),
+            Some((200, "cuerpo ilegible")),
+            Some((200, r#"{"apiKey":"contaminada"}"#)),
+            Some((
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","status":"FILLED"}"#,
+            )),
+            Some((
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"ajena","executedQty":"0.25","status":"FILLED"}"#,
+            )),
+            Some((
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"ajena","clientOrderId":"local_a","executedQty":"0.25","status":"FILLED"}"#,
+            )),
+            Some((
+                200,
+                r#"{"symbol":"ETHUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"FILLED"}"#,
+            )),
+            Some((
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.001","status":"FILLED"}"#,
+            )),
+            Some((
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"PARTIALLY_FILLED"}"#,
+            )),
+        ];
+        for post in casos {
+            let (resultado, ordenes) = orden_local(post, (200, ORDEN_EXPIRADA_LOCAL)).await;
+            comprobar_consulta_orden(&ordenes);
+            let Ok(Envio::Aceptada(cuerpo)) = resultado else {
+                panic!("la unica consulta debe confirmar el fill parcial: {post:?}");
+            };
+            assert_eq!(cuerpo, ORDEN_EXPIRADA_LOCAL);
+            assert_eq!(ejecutada(&cuerpo, 2), Ok(25));
+        }
+    }
+
+    #[tokio::test]
+    async fn maniobra_get_sin_orden_o_terminal_queda_sin_resolver() {
+        let casos = [
+            (400, r#"{"code":-2013,"msg":"Order does not exist."}"#),
+            (
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"PARTIALLY_FILLED"}"#,
+            ),
+            (
+                200,
+                r#"{"symbol":"XRPUSDT","clientOrderId":"ajena","executedQty":"0.25","status":"EXPIRED"}"#,
+            ),
+        ];
+        for consulta in casos {
+            let (resultado, ordenes) = orden_local(Some((200, "{}")), consulta).await;
+            comprobar_consulta_orden(&ordenes);
+            assert!(matches!(resultado, Err(error) if error.contains("sin resolver")));
+        }
+    }
+
+    #[tokio::test]
+    async fn maniobra_rechazo_firme_del_post_no_consulta() {
+        let rechazo = r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#;
+        let (resultado, ordenes) = orden_local(Some((400, rechazo)), (500, "{}")).await;
+        assert!(matches!(resultado, Ok(Envio::Rechazada(cuerpo)) if cuerpo == rechazo));
+        assert_eq!(ordenes.len(), 1);
+        assert!(ordenes[0].starts_with("POST /fapi/v1/order "));
+    }
 
     #[test]
     fn guarda_rechaza_url_de_produccion() {
@@ -1649,29 +2272,52 @@ mod tests {
 
     // ===== Pruebas de la maniobra =====
 
-    fn reglas_xrp() -> ReglasSimbolo {
-        ReglasSimbolo {
-            decimales: 1,
-            paso: 1,
-            minimo: 1,
-            maximo: 10_000_000,
-            nocional_minimo: 5.0,
-        }
-    }
-
     #[test]
     fn maniobra_argumentos_validos_y_tope() {
         let args = |v: &[&str]| argumentos_de(v.iter().map(|s| std::ffi::OsString::from(*s)));
-        let (comando, salida) =
-            args(&["maniobra", "XRPUSDT", "7", "--salida", "C:/x"]).expect("valido");
+        let (comando, salida) = args(&[
+            "maniobra",
+            "XRPUSDT",
+            "7",
+            "--autorizacion",
+            "permiso.json",
+            "--salida",
+            "C:/x",
+        ])
+        .expect("valido");
         assert!(
-            matches!(comando, Comando::Maniobra { ref simbolo, nocional } if simbolo == "XRPUSDT" && nocional == 7.0)
+            matches!(comando, Comando::Maniobra { simbolo, nocional, autorizacion }
+                if simbolo == "XRPUSDT" && nocional == "7" && autorizacion == Path::new("permiso.json"))
         );
         assert_eq!(salida, PathBuf::from("C:/x"));
         for malo in [
-            vec!["maniobra", "xrpusdt", "7", "--salida", "C:/x"],
-            vec!["maniobra", "XRPUSDT", "10.5", "--salida", "C:/x"],
-            vec!["maniobra", "XRPUSDT", "0", "--salida", "C:/x"],
+            vec![
+                "maniobra",
+                "xrpusdt",
+                "7",
+                "--autorizacion",
+                "permiso.json",
+                "--salida",
+                "C:/x",
+            ],
+            vec![
+                "maniobra",
+                "XRPUSDT",
+                "10.5",
+                "--autorizacion",
+                "permiso.json",
+                "--salida",
+                "C:/x",
+            ],
+            vec![
+                "maniobra",
+                "XRPUSDT",
+                "0",
+                "--autorizacion",
+                "permiso.json",
+                "--salida",
+                "C:/x",
+            ],
             vec!["maniobra", "XRPUSDT", "--salida", "C:/x"],
             vec!["maniobra", "XRPUSDT", "7"],
         ] {
@@ -1681,49 +2327,46 @@ mod tests {
 
     #[test]
     fn maniobra_parametros_one_way_hedge() {
-        let a1 = parametros(
-            Pierna::Apertura,
-            ModoPosicion::UnSentido,
-            "XRPUSDT",
-            "3.0",
-            "id_a",
-        );
-        assert!(
-            !a1.contains("positionSide") && !a1.contains("reduceOnly") && a1.contains("side=BUY")
-        );
-        let c1 = parametros(
-            Pierna::Cierre,
-            ModoPosicion::UnSentido,
-            "XRPUSDT",
-            "3.0",
-            "id_c",
-        );
-        assert!(
-            c1.contains("reduceOnly=true")
-                && !c1.contains("positionSide")
-                && c1.contains("side=SELL")
-        );
-        let a2 = parametros(
-            Pierna::Apertura,
-            ModoPosicion::Cobertura,
-            "XRPUSDT",
-            "3.0",
-            "id_a",
-        );
-        assert!(a2.contains("positionSide=LONG") && !a2.contains("reduceOnly"));
-        let c2 = parametros(
-            Pierna::Cierre,
-            ModoPosicion::Cobertura,
-            "XRPUSDT",
-            "3.0",
-            "id_c",
-        );
-        assert!(
-            c2.contains("positionSide=LONG")
-                && !c2.contains("reduceOnly")
-                && c2.contains("side=SELL")
-        );
-        assert!(a1.contains("newClientOrderId=id_a") && c1.contains("newClientOrderId=id_c"));
+        for modo in [ModoPosicion::UnSentido, ModoPosicion::Cobertura] {
+            let apertura = parametros(
+                Pierna::Apertura {
+                    precio_limite: "2.04",
+                },
+                modo,
+                "XRPUSDT",
+                "3",
+                "id_a",
+            );
+            let apertura = registro_solicitud(&apertura);
+            assert_eq!(apertura["type"], "LIMIT");
+            assert_eq!(apertura["side"], "BUY");
+            assert_eq!(apertura["timeInForce"], "IOC");
+            assert_eq!(apertura["price"], "2.04");
+            assert_eq!(apertura["quantity"], "3");
+            assert_eq!(apertura["newClientOrderId"], "id_a");
+            assert!(apertura.get("reduceOnly").is_none());
+
+            let cierre =
+                registro_solicitud(&parametros(Pierna::Cierre, modo, "XRPUSDT", "3", "id_c"));
+            assert_eq!(cierre["type"], "MARKET");
+            assert_eq!(cierre["side"], "SELL");
+            assert_eq!(cierre["quantity"], "3");
+            assert_eq!(cierre["newClientOrderId"], "id_c");
+            assert!(cierre.get("timeInForce").is_none());
+            assert!(cierre.get("price").is_none());
+            match modo {
+                ModoPosicion::UnSentido => {
+                    assert!(apertura.get("positionSide").is_none());
+                    assert!(cierre.get("positionSide").is_none());
+                    assert_eq!(cierre["reduceOnly"], "true");
+                }
+                ModoPosicion::Cobertura => {
+                    assert_eq!(apertura["positionSide"], "LONG");
+                    assert_eq!(cierre["positionSide"], "LONG");
+                    assert!(cierre.get("reduceOnly").is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1744,21 +2387,63 @@ mod tests {
     #[test]
     fn maniobra_cantidad_redondeo_minimos_y_tope() {
         let reglas = reglas_xrp();
-        // 7 USDT a 2.0: 3.5 -> 3.5 exacto (paso 0.1).
-        assert_eq!(cantidad_orden(&reglas, 2.0, 7.0), Ok(35));
-        // Redondea hacia abajo al paso y sube un paso si queda bajo MIN_NOTIONAL.
-        assert_eq!(cantidad_orden(&reglas, 3.0, 5.0), Ok(17));
-        assert!(cantidad_orden(&reglas, 2.0, 10.5).is_err());
-        assert!(cantidad_orden(&reglas, 2.0, 4.0).is_err());
-        // Si el paso minimo ya excede el tope con holgura, no se opera.
-        let caro = ReglasSimbolo {
-            decimales: 0,
-            paso: 1,
-            minimo: 1,
-            maximo: 10,
-            nocional_minimo: 5.0,
-        };
-        assert!(cantidad_orden(&caro, 9.9, 9.9).is_err());
+        assert_eq!(
+            cantidad_orden(&reglas, "2.00", "7"),
+            Ok((34, "2.04".to_owned()))
+        );
+        assert_eq!(
+            cantidad_orden(&reglas, "2.00", "6.936"),
+            Ok((34, "2.04".to_owned()))
+        );
+        assert_eq!(
+            cantidad_orden(&reglas, "2.00", "6.935999999999"),
+            Ok((33, "2.04".to_owned()))
+        );
+        assert_eq!(
+            cantidad_orden(&reglas, "2.00", "10"),
+            Ok((49, "2.04".to_owned()))
+        );
+        assert!(cantidad_orden(&reglas, "2.00", "10.000000000001").is_err());
+        assert!(cantidad_orden(&reglas, "2.00", "4.00").is_err());
+        assert!(cantidad_orden(&reglas, "3.00", "5.00").is_err());
+        assert!(cantidad_orden(&reglas, "0", "7").is_err());
+        assert!(cantidad_orden(&reglas, "1.111", "7").is_err());
+        assert!(cantidad_orden(&reglas, "10.01", "7").is_err());
+        assert_eq!(
+            cantidad_orden(&reglas, "9.99", "10"),
+            Ok((10, "10".to_owned()))
+        );
+
+        assert_eq!(validar_nocional("10.000000000000"), Ok(10_000_000_000_000));
+        assert!(validar_nocional("9.9999999999999").is_err());
+        assert!(validar_nocional("NaN").is_err());
+        assert!(validar_nocional("0").is_err());
+    }
+
+    #[test]
+    fn maniobra_llenado_parcial_respeta_lote_de_mercado() {
+        let mut reglas = reglas_xrp();
+        assert!(reglas.valida_cantidad_mercado(1));
+        reglas.mercado.minimo = 2;
+        assert!(cantidad_orden(&reglas, "2", "7").is_err());
+        reglas.mercado.paso = 2;
+        reglas.mercado.minimo = 1;
+        assert!(cantidad_orden(&reglas, "2", "7").is_err());
+
+        reglas.lote.paso = 2;
+        reglas.lote.minimo = 2;
+        reglas.mercado.minimo = 2;
+        reglas.mercado.maximo = 27;
+        assert_eq!(
+            cantidad_orden(&reglas, "2.00", "10.00"),
+            Ok((26, "2.04".to_owned()))
+        );
+        assert!((2..=26)
+            .step_by(2)
+            .all(|q| reglas.valida_cantidad_mercado(q)));
+        assert!(!reglas.valida_cantidad_mercado(1));
+        assert!(!reglas.valida_cantidad_mercado(27));
+        assert!(!reglas.valida_cantidad_mercado(28));
     }
 
     #[test]
@@ -1776,43 +2461,48 @@ mod tests {
 
     #[test]
     fn maniobra_reglas_desde_exchange_info() {
-        let info = json!({"symbols": [{
-        "symbol": "XRPUSDT", "status": "TRADING",
-        "filters": [
-            {"filterType": "LOT_SIZE", "stepSize": "0.1", "minQty": "0.1", "maxQty": "1000000"},
-            {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.1", "minQty": "0.1", "maxQty": "200000"},
-            {"filterType": "MIN_NOTIONAL", "notional": "5"}
-        ]}]});
-        assert_eq!(
-            reglas_simbolo(&info, "XRPUSDT"),
-            Ok(ReglasSimbolo {
-                decimales: 1,
-                paso: 1,
-                minimo: 1,
-                maximo: 2_000_000,
-                nocional_minimo: 5.0
-            })
-        );
+        let mut info = exchange_info_xrp();
+        let reglas = reglas_simbolo(&info, "XRPUSDT").expect("filtros validos");
+        assert_eq!(reglas.decimales, 1);
+        assert_eq!(reglas.lote.paso, 1);
+        assert_eq!(reglas.mercado.maximo, 2_000_000);
+        assert_eq!(reglas.precio_decimales, 2);
+        assert_eq!(reglas.precio.paso, 1);
+        assert_eq!(reglas.nocional_minimo, 5_000_000_000_000);
+        assert_eq!(precio_ticker(&json!({"price": "2.010000"})), Ok("2.010000"));
+        assert!(precio_ticker(&json!({"price": "Infinity"})).is_err());
         assert!(reglas_simbolo(&info, "USDTUSDM").is_err());
+
+        info["symbols"][0]["filters"][2]["tickSize"] = json!("0");
+        assert!(reglas_simbolo(&info, "XRPUSDT").is_err());
+        let mut info = exchange_info_xrp();
+        info["symbols"][0]["filters"][1]["filterType"] = json!("DESCONOCIDO");
+        assert!(reglas_simbolo(&info, "XRPUSDT").is_err());
+        let mut info = exchange_info_xrp();
+        info["symbols"][0]["quoteAsset"] = json!("USDC");
+        assert!(reglas_simbolo(&info, "XRPUSDT").is_err());
     }
 
     #[test]
     fn maniobra_largo_observado_por_modo() {
         let one_way = r#"[{"symbol":"XRPUSDT","positionAmt":"3.5","positionSide":"BOTH"}]"#;
         assert_eq!(
-            largo_observado(one_way, ModoPosicion::UnSentido, 1),
+            largo_observado(one_way, "XRPUSDT", ModoPosicion::UnSentido, 1),
             Ok((35, false))
         );
         let corto = r#"[{"symbol":"XRPUSDT","positionAmt":"-1.0","positionSide":"BOTH"}]"#;
         assert_eq!(
-            largo_observado(corto, ModoPosicion::UnSentido, 1),
+            largo_observado(corto, "XRPUSDT", ModoPosicion::UnSentido, 1),
             Ok((0, true))
         );
-        let hedge = r#"[{"positionAmt":"2.0","positionSide":"LONG"},{"positionAmt":"0","positionSide":"SHORT"}]"#;
+        let hedge = r#"[{"symbol":"XRPUSDT","positionAmt":"2.0","positionSide":"LONG"},{"symbol":"XRPUSDT","positionAmt":"0","positionSide":"SHORT"}]"#;
         assert_eq!(
-            largo_observado(hedge, ModoPosicion::Cobertura, 1),
+            largo_observado(hedge, "XRPUSDT", ModoPosicion::Cobertura, 1),
             Ok((20, false))
         );
+        assert!(largo_observado(hedge, "BTCUSDT", ModoPosicion::Cobertura, 1).is_err());
+        assert!(largo_observado("[]", "XRPUSDT", ModoPosicion::UnSentido, 1).is_err());
+        assert!(largo_observado(one_way, "XRPUSDT", ModoPosicion::Cobertura, 1).is_err());
     }
 
     #[test]
@@ -1839,9 +2529,8 @@ mod tests {
     }
 
     fn carpeta_prueba(nombre: &str) -> PathBuf {
-        let ruta = env::temp_dir().join(format!("tg_maniobra_{nombre}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&ruta);
-        fs::create_dir_all(&ruta).expect("carpeta de prueba");
+        let ruta = env::temp_dir().join(format!("tg_maniobra_{nombre}_{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&ruta).expect("carpeta de prueba");
         ruta
     }
 
@@ -1851,15 +2540,9 @@ mod tests {
         assert!(reclamar_salida(&carpeta, NOMBRE_RECLAMO).is_ok());
         // Segunda ejecucion (otra hora, mismo proceso o concurrente): aborta.
         assert!(reclamar_salida(&carpeta, NOMBRE_RECLAMO).is_err());
-        // La reconexion tampoco reutiliza una carpeta de maniobra.
-        assert!(reclamar_salida(&carpeta, NOMBRE_RECLAMO_RECONEXION).is_err());
         let otra = carpeta_prueba("ocupada");
         fs::write(otra.join("aconf_cuenta_010203.json"), "{}").expect("captura previa");
         assert!(reclamar_salida(&otra, NOMBRE_RECLAMO).is_err());
-        let tercera = carpeta_prueba("reconexion");
-        assert!(reclamar_salida(&tercera, NOMBRE_RECLAMO_RECONEXION).is_ok());
-        assert!(reclamar_salida(&tercera, NOMBRE_RECLAMO).is_err());
-        let _ = fs::remove_dir_all(&tercera);
         let _ = fs::remove_dir_all(&carpeta);
         let _ = fs::remove_dir_all(&otra);
     }
@@ -1885,11 +2568,101 @@ mod tests {
     fn reconexion_argumentos() {
         let args = |v: &[&str]| argumentos_de(v.iter().map(|s| std::ffi::OsString::from(*s)));
         assert!(matches!(
-            args(&["reconexion", "--salida", "x"]),
-            Ok((Comando::Reconexion, _))
+            args(&[
+                "reconexion",
+                "--autorizacion",
+                "permiso.json",
+                "--salida",
+                "x"
+            ]),
+            Ok((Comando::Reconexion { .. }, _))
         ));
         assert!(args(&["reconexion", "extra", "--salida", "x"]).is_err());
         assert!(args(&["reconexion", "--salida"]).is_err());
+    }
+
+    fn permiso_prueba() -> (Value, DateTime<Utc>) {
+        let ahora = "2026-12-10T23:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("fecha fija");
+        let permiso = json!({
+            "entorno": "testnet",
+            "cuenta_sha256": format!("{:x}", Sha256::digest(b"llave-de-prueba")),
+            "simbolo": "XRPUSDT",
+            "nocional_usdt": "6.00",
+            "inicio_utc": "2026-12-10T22:00:00Z",
+            "fin_utc": "2026-12-11T00:00:00Z",
+            "autoriza_maniobra_y_reconexion": true,
+        });
+        (permiso, ahora)
+    }
+
+    #[test]
+    fn maniobra_requiere_permiso_vigente_fijado_y_de_la_cuenta() {
+        let (mut permiso, ahora) = permiso_prueba();
+        let bytes = permiso.to_string().into_bytes();
+        let huella = format!("{:x}", Sha256::digest(&bytes));
+        assert!(validar_autorizacion(&bytes, &huella, "llave-de-prueba", ahora).is_ok());
+        assert!(validar_autorizacion(&bytes, "otra-huella", "llave-de-prueba", ahora).is_err());
+        assert!(validar_autorizacion(&bytes, &huella, "otra-llave", ahora).is_err());
+        let vencida = ahora + chrono::Duration::hours(1);
+        assert!(validar_autorizacion(&bytes, &huella, "llave-de-prueba", vencida).is_err());
+        permiso["autoriza_maniobra_y_reconexion"] = json!(false);
+        let bytes = permiso.to_string().into_bytes();
+        let huella = format!("{:x}", Sha256::digest(&bytes));
+        assert!(validar_autorizacion(&bytes, &huella, "llave-de-prueba", ahora).is_err());
+    }
+
+    #[test]
+    fn maniobra_reclama_una_vez_por_permiso_y_concilia_antes_de_reconectar() {
+        let (permiso, ahora) = permiso_prueba();
+        let bytes = permiso.to_string().into_bytes();
+        let huella = format!("{:x}", Sha256::digest(&bytes));
+        let permiso = validar_autorizacion(&bytes, &huella, "llave-de-prueba", ahora)
+            .expect("autorizacion valida");
+        let raiz = carpeta_prueba("persistencia");
+        let salidas = [raiz.join("a"), raiz.join("b")];
+        for salida in &salidas {
+            fs::create_dir(salida).expect("salida de prueba");
+        }
+        let estado = EstadoManiobra::nuevo(&raiz, &permiso);
+        let barrera = std::sync::Barrier::new(2);
+        let aciertos = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrera.wait();
+                estado.reservar(&salidas[0], "id-a", "id-c").is_ok()
+            });
+            barrera.wait();
+            let b = estado.reservar(&salidas[1], "id-b", "id-d").is_ok();
+            [a.join().expect("hilo de prueba"), b]
+        });
+        assert_ne!(aciertos[0], aciertos[1]);
+        let ganador = usize::from(aciertos[1]);
+        let restaurado = EstadoManiobra::nuevo(&raiz, &permiso);
+        assert!(restaurado
+            .reservar(&salidas[1 - ganador], "nuevo-a", "nuevo-c")
+            .is_err());
+        assert!(restaurado.validar_cierre(&salidas[ganador]).is_err());
+        assert!(restaurado.marcar_cierre().is_ok());
+        assert!(restaurado.validar_cierre(&salidas[1 - ganador]).is_err());
+        assert!(restaurado.validar_cierre(&salidas[ganador]).is_ok());
+        assert!(restaurado.reclamar_reconexion(&salidas[ganador]).is_ok());
+        assert!(restaurado.reclamar_reconexion(&salidas[ganador]).is_err());
+        assert!(restaurado.liberar().is_ok());
+        assert!(restaurado
+            .reservar(&salidas[1 - ganador], "nuevo-a", "nuevo-c")
+            .is_err());
+        fs::remove_dir_all(&raiz).expect("retirar carpeta de prueba");
+    }
+
+    #[test]
+    fn reconexion_valida_respuesta_sin_datos() {
+        assert!(cierre_stream_confirmado(Some(200), Some(" ")));
+        assert!(cierre_stream_confirmado(Some(200), Some("{}")));
+        assert!(!cierre_stream_confirmado(Some(200), Some("<html>")));
+        assert!(!cierre_stream_confirmado(Some(200), Some(r#"{"code":-1}"#)));
+        assert!(!cierre_stream_confirmado(Some(200), None));
+        assert!(!cierre_stream_confirmado(Some(503), Some("{}")));
     }
 
     #[test]
@@ -1931,6 +2704,12 @@ mod tests {
         };
         let (_, fallos) = validar_aconf8(&mala, "XRPUSDT", Some(900), Some(1_200));
         assert_eq!(fallos.len(), 2);
+        let no_finita = ParejaAconf8 {
+            cuenta: buena.cuenta.replace("3.5", "NaN"),
+            ..buena
+        };
+        let (_, fallos) = validar_aconf8(&no_finita, "XRPUSDT", Some(900), Some(1_200));
+        assert_eq!(fallos.len(), 1);
         assert_eq!(
             hora_orden(r#"{"updateTime":1234,"executedQty":"3.5"}"#),
             Some(1234)
