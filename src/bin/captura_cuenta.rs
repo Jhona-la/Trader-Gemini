@@ -2512,6 +2512,22 @@ mod tests {
 
     // ===== Pruebas de la maniobra =====
 
+    fn exchange_info_xrp() -> Value {
+        json!({"symbols": [{
+            "symbol": "XRPUSDT", "status": "TRADING", "quoteAsset": "USDT",
+            "filters": [
+                {"filterType": "LOT_SIZE", "stepSize": "0.1", "minQty": "0.1", "maxQty": "1000000"},
+                {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.1", "minQty": "0.1", "maxQty": "200000"},
+                {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "10"},
+                {"filterType": "MIN_NOTIONAL", "notional": "5"}
+            ]
+        }]})
+    }
+
+    fn reglas_xrp() -> ReglasSimbolo {
+        reglas_simbolo(&exchange_info_xrp(), "XRPUSDT").expect("filtros validos")
+    }
+
     #[test]
     fn maniobra_argumentos_validos_y_tope() {
         let args = |v: &[&str]| argumentos_de(v.iter().map(|s| std::ffi::OsString::from(*s)));
