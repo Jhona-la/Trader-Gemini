@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -1991,12 +1991,16 @@ async fn reconexion(
     if !posicion_cerrada(&final_posicion) {
         return Err("La reconexion requiere verificar que el simbolo sigue sin posiciones.");
     }
+    let referencia_servidor = Instant::now();
     let t_antes = cliente
         .fetch_server_time()
         .await
         .map_err(|_| "No se pudo leer serverTime antes de la reconexion.")?;
-    let sello = Utc::now();
-    if !hay_tiempo_para_reconexion(sello, autorizacion.fin_utc) {
+    let hay_tiempo = |ahora| {
+        hora_conservadora(ahora, t_antes, referencia_servidor.elapsed())
+            .is_some_and(|referencia| hay_tiempo_para_reconexion(referencia, autorizacion.fin_utc))
+    };
+    if !hay_tiempo(Utc::now()) {
         return Err("La ventana no deja tiempo para solicitar la reconexion.");
     }
     estado_maniobra.reclamar_reconexion(salida)?;
@@ -2005,7 +2009,8 @@ async fn reconexion(
         .timeout(PERIODO_SINCRONIZACION)
         .build()
         .map_err(|_| "No se pudo construir el cliente HTTP de la reconexion.")?;
-    if !hay_tiempo_para_reconexion(Utc::now(), autorizacion.fin_utc) {
+    let sello = Utc::now();
+    if !hay_tiempo(sello) {
         return Err("Ventana insuficiente tras el reclamo de reconexion. No se envio la peticion.");
     }
     let envio = http
@@ -2039,17 +2044,23 @@ async fn reconexion(
         "respuesta_descartada": cuerpo.is_some() && cuerpo_filtrado.is_none(),
         "resultado": if exito { "ENVIADO" } else { "SIN CONFIRMAR" },
     });
-    let texto = serde_json::to_string_pretty(&registro)
-        .map_err(|_| "No se pudo componer el registro de la reconexion.")?;
-    filtrar_salida(&texto, &privados)?;
-    escribir_seguro(
-        salida,
-        &nombre_hhmm("reconexion_stream_privado", sello),
-        &texto,
-    )?;
+    let recibo = serde_json::to_string_pretty(&registro)
+        .map_err(|_| "No se pudo componer el registro de la reconexion.")
+        .and_then(|texto| {
+            filtrar_salida(&texto, &privados)?;
+            escribir_seguro(
+                salida,
+                &nombre_hhmm("reconexion_stream_privado", sello),
+                &texto,
+            )
+        });
     if !exito {
+        if recibo.is_err() {
+            return Err("El cierre del stream quedo sin confirmar y sin recibo. No repita; preserve el reclamo y concilie.");
+        }
         return Err("El cierre del stream privado no se confirmo: no repetir sin revisar el registro y avisar al Consejo.");
     }
+    recibo?;
     estado_maniobra.liberar()
 }
 
@@ -2068,6 +2079,16 @@ fn hay_tiempo_para_reconexion(ahora: DateTime<Utc>, fin: DateTime<Utc>) -> bool 
     fin.signed_duration_since(ahora)
         .to_std()
         .is_ok_and(|restante| restante >= PERIODO_SINCRONIZACION)
+}
+
+fn hora_conservadora(
+    local: DateTime<Utc>,
+    servidor_ms: u64,
+    transcurrido: Duration,
+) -> Option<DateTime<Utc>> {
+    let servidor = DateTime::from_timestamp_millis(i64::try_from(servidor_ms).ok()?)?;
+    let transcurrido = chrono::Duration::from_std(transcurrido).ok()?;
+    Some(local.max(servidor.checked_add_signed(transcurrido)?))
 }
 
 async fn ejecutar() -> Resultado<()> {
@@ -2936,6 +2957,20 @@ mod tests {
             ahora,
             ahora + chrono::Duration::minutes(1)
         ));
+    }
+
+    #[test]
+    fn reconexion_rechaza_ventana_segun_hora_servidor() {
+        let (_, ahora) = permiso_prueba();
+        let fin = ahora + chrono::Duration::minutes(1);
+        let servidor_ms = u64::try_from(fin.timestamp_millis()).expect("hora positiva");
+        let referencia =
+            hora_conservadora(ahora, servidor_ms, Duration::from_millis(1)).expect("hora valida");
+        assert!(!hay_tiempo_para_reconexion(referencia, fin));
+        let servidor_ms = u64::try_from(ahora.timestamp_millis()).expect("hora positiva");
+        let referencia =
+            hora_conservadora(ahora, servidor_ms, Duration::from_secs(1)).expect("hora valida");
+        assert!(hay_tiempo_para_reconexion(referencia, fin));
     }
 
     #[test]
