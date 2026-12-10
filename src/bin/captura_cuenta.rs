@@ -1125,6 +1125,15 @@ fn largo_observado(
     let filas: Value =
         serde_json::from_str(cuerpo).map_err(|_| "positionRisk no es JSON valido.")?;
     let filas = filas.as_array().ok_or("positionRisk no es un arreglo.")?;
+    posiciones_en_modo(filas.iter(), simbolo, modo, decimales)
+}
+
+fn posiciones_en_modo<'a>(
+    filas: impl Iterator<Item = &'a Value>,
+    simbolo: &str,
+    modo: ModoPosicion,
+    decimales: u32,
+) -> Resultado<(u64, bool)> {
     let mut largo = 0u64;
     let mut otra = false;
     let mut lado_principal = false;
@@ -1543,6 +1552,9 @@ fn validar_aconf8(
     simbolo: &str,
     apertura_ms: Option<u64>,
     cierre_ms: Option<u64>,
+    modo: ModoPosicion,
+    decimales: u32,
+    ejecutada_apertura: Option<u64>,
 ) -> (Value, Vec<&'static str>) {
     let mut fallos = Vec::new();
     let cuenta: Value = serde_json::from_str(&pareja.cuenta).unwrap_or(Value::Null);
@@ -1554,16 +1566,16 @@ fn validar_aconf8(
         .get("positions")
         .and_then(Value::as_array)
         .is_some_and(|filas| {
-            filas.iter().any(|f| {
-                f.get("symbol").and_then(Value::as_str) == Some(simbolo)
-                    && f.get("positionAmt")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .is_some_and(|v| v.is_finite() && v != 0.0)
-            })
+            let del_simbolo = filas
+                .iter()
+                .filter(|fila| fila.get("symbol").and_then(Value::as_str) == Some(simbolo));
+            matches!(
+                posiciones_en_modo(del_simbolo, simbolo, modo, decimales),
+                Ok((largo, false)) if largo > 0 && Some(largo) == ejecutada_apertura
+            )
         });
     if !abierta {
-        fallos.push("A-CONF-8: la cuenta capturada no muestra positionAmt != 0 en el simbolo.");
+        fallos.push("A-CONF-8: la captura no acredita la cantidad LONG ejecutada en el simbolo.");
     }
     let primera = pareja.t_cuenta.min(pareja.t_indice);
     let ultima = pareja.t_cuenta.max(pareja.t_indice);
@@ -1906,8 +1918,15 @@ async fn maniobra(
         Some(pareja) => {
             let apertura_ms = respuesta_apertura.as_deref().and_then(hora_orden);
             let cierre_ms = respuesta_cierre.as_deref().and_then(hora_orden);
-            let (resumen, mut fallos_aconf8) =
-                validar_aconf8(pareja, simbolo, apertura_ms, cierre_ms);
+            let (resumen, mut fallos_aconf8) = validar_aconf8(
+                pareja,
+                simbolo,
+                apertura_ms,
+                cierre_ms,
+                modo,
+                reglas.decimales,
+                hecha,
+            );
             fallos.append(&mut fallos_aconf8);
             resumen
         }
@@ -3008,32 +3027,45 @@ mod tests {
 
     #[test]
     fn maniobra_valida_aconf8() {
+        let validar = |pareja: &ParejaAconf8, apertura, cierre| {
+            validar_aconf8(
+                pareja,
+                "XRPUSDT",
+                apertura,
+                cierre,
+                ModoPosicion::UnSentido,
+                1,
+                Some(35),
+            )
+        };
         let buena = ParejaAconf8 {
             t_cuenta: 1_000,
             t_indice: 1_040,
-            cuenta: r#"{"multiAssetsMargin":true,"positions":[{"symbol":"XRPUSDT","positionAmt":"3.5"}]}"#.to_owned(),
+            cuenta: r#"{"multiAssetsMargin":true,"positions":[{"symbol":"XRPUSDT","positionSide":"BOTH","positionAmt":"3.5"}]}"#.to_owned(),
         };
-        let (resumen, fallos) = validar_aconf8(&buena, "XRPUSDT", Some(900), Some(1_200));
+        let (resumen, fallos) = validar(&buena, Some(900), Some(1_200));
         assert!(fallos.is_empty());
         assert_eq!(resumen["diferencia_ms"], 40);
         assert_eq!(resumen["en_ventana_apertura_cierre"], true);
-        let (_, fallos) = validar_aconf8(&buena, "XRPUSDT", Some(1_010), Some(1_200));
+        let (_, fallos) = validar(&buena, Some(1_010), Some(1_200));
         assert_eq!(fallos.len(), 1);
-        let (_, fallos) = validar_aconf8(&buena, "XRPUSDT", Some(900), None);
+        let (_, fallos) = validar(&buena, Some(900), None);
         assert_eq!(fallos.len(), 1);
         let mala = ParejaAconf8 {
             t_cuenta: 1_000,
             t_indice: 1_040,
-            cuenta: r#"{"multiAssetsMargin":false,"positions":[{"symbol":"XRPUSDT","positionAmt":"0"}]}"#.to_owned(),
+            cuenta: r#"{"multiAssetsMargin":false,"positions":[{"symbol":"XRPUSDT","positionSide":"BOTH","positionAmt":"0"}]}"#.to_owned(),
         };
-        let (_, fallos) = validar_aconf8(&mala, "XRPUSDT", Some(900), Some(1_200));
+        let (_, fallos) = validar(&mala, Some(900), Some(1_200));
         assert_eq!(fallos.len(), 2);
-        let no_finita = ParejaAconf8 {
-            cuenta: buena.cuenta.replace("3.5", "NaN"),
-            ..buena
-        };
-        let (_, fallos) = validar_aconf8(&no_finita, "XRPUSDT", Some(900), Some(1_200));
-        assert_eq!(fallos.len(), 1);
+        for invalida in ["NaN", "-3.5", "3.6"] {
+            let captura = ParejaAconf8 {
+                cuenta: buena.cuenta.replace("3.5", invalida),
+                ..buena
+            };
+            let (_, fallos) = validar(&captura, Some(900), Some(1_200));
+            assert_eq!(fallos.len(), 1);
+        }
         assert_eq!(
             hora_orden(r#"{"updateTime":1234,"executedQty":"3.5"}"#),
             Some(1234)
