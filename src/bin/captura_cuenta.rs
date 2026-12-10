@@ -557,7 +557,7 @@ const NOMBRE_RECLAMO_RECONEXION: &str = "reconexion.reclamo";
 const HUELLA_AUTORIZACION_ENV: &str = "TG_TESTNET_MANIOBRA_AUTORIZACION_SHA256";
 /// Recurso USER_STREAM de Binance (solo en la ruta; nunca se escribe en una salida).
 const RUTA_STREAM_USUARIO: &str = "listenKey";
-const RECV_WINDOW: &str = "recvWindow=5000";
+const RECV_WINDOW_MS: u64 = 5_000;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -569,6 +569,7 @@ struct PermisoManiobra {
     inicio_utc: String,
     fin_utc: String,
     autoriza_maniobra_y_reconexion: bool,
+    simbolo_aislado_del_bot: bool,
 }
 
 struct AutorizacionManiobra {
@@ -599,6 +600,7 @@ fn validar_autorizacion(
         .map_err(|_| "La hora de fin del permiso no es valida.")?;
     if permiso.entorno != "testnet"
         || !permiso.autoriza_maniobra_y_reconexion
+        || !permiso.simbolo_aislado_del_bot
         || permiso.cuenta_sha256 != format!("{:x}", Sha256::digest(llave.as_bytes()))
         || !simbolo_valido(&permiso.simbolo)
         || !permiso.simbolo.ends_with("USDT")
@@ -657,22 +659,78 @@ impl EstadoManiobra {
             .ok_or("La carpeta de salida debe representarse en UTF-8.")?;
         fs::create_dir_all(&self.cuenta)
             .map_err(|_| "No se pudo preparar el estado de maniobra.")?;
-        escribir_nuevo(&self.cuenta.join("activa"), self.huella.as_bytes())
-            .map_err(|_| "La cuenta ya tiene una maniobra activa o pendiente de conciliacion.")?;
-        if fs::create_dir(&self.autorizacion).is_err() {
-            self.liberar()?;
-            return Err("El permiso ya se consumo o no se pudo reservar. No se envio la apertura.");
+        let guardia = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.cuenta.join("guardia"))
+            .map_err(|_| "No se pudo abrir el cerrojo de cuenta.")?;
+        guardia
+            .try_lock()
+            .map_err(|_| "Otra ejecucion prepara una maniobra para esta cuenta.")?;
+
+        let activa = self.cuenta.join("activa");
+        if activa
+            .try_exists()
+            .map_err(|_| "No se pudo verificar el estado activo de la cuenta.")?
+        {
+            return Err("La cuenta ya tiene una maniobra activa o pendiente de conciliacion.");
         }
+        let intento = self.autorizacion.join("apertura-intentada");
+        if intento
+            .try_exists()
+            .map_err(|_| "No se pudo comprobar el uso previo del permiso.")?
+        {
+            return Err("El permiso ya se consumio. No se envio la apertura.");
+        }
+        self.preparar_reserva(salida, apertura, cierre)?;
+        escribir_nuevo(&intento, self.huella.as_bytes())?;
+
+        // Publicar el marcador completo en un solo paso. Una vez visible, un
+        // reinicio debe tratar la apertura como posible y conservar el reclamo.
+        fs::hard_link(intento, activa).map_err(|_| {
+            "No se pudo activar el reclamo. No se envio la apertura. Revise el permiso consumido."
+        })
+    }
+
+    fn preparar_reserva(&self, salida: &str, apertura: &str, cierre: &str) -> Resultado<()> {
+        fs::create_dir_all(&self.autorizacion)
+            .map_err(|_| "No se pudo preparar la carpeta del permiso.")?;
+        let ruta = self.autorizacion.join("reserva.json");
+        match fs::read(&ruta) {
+            Ok(bytes) => {
+                let preparada = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .is_some_and(|v| {
+                        v["fase"].as_str() == Some("preparada")
+                            && v["permiso_sha256"].as_str() == Some(self.huella.as_str())
+                    });
+                if !preparada {
+                    return Err("El permiso tiene una reserva anterior sin estado verificable.");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("No se pudo leer la reserva del permiso."),
+        }
+
         let reserva = serde_json::json!({
+            "fase": "preparada",
+            "pid": std::process::id(),
+            "utc_preparacion": Utc::now().to_rfc3339(),
             "salida": salida,
             "id_apertura": apertura,
             "id_cierre": cierre,
             "permiso_sha256": self.huella,
         });
-        escribir_nuevo(
-            &self.autorizacion.join("reserva.json"),
-            reserva.to_string().as_bytes(),
-        )
+        let temporal = self.autorizacion.join("reserva.preparando");
+        match fs::remove_file(&temporal) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("No se pudo recuperar la preparacion interrumpida."),
+        }
+        escribir_nuevo(&temporal, reserva.to_string().as_bytes())?;
+        fs::rename(temporal, ruta).map_err(|_| "No se pudo publicar la reserva del permiso.")
     }
 
     fn liberar(&self) -> Resultado<()> {
@@ -715,9 +773,13 @@ impl EstadoManiobra {
     }
 
     fn reclamar_reconexion(&self, salida: &Path) -> Resultado<()> {
+        let intencion = serde_json::json!({
+            "permiso_sha256": self.huella,
+            "utc_intencion": Utc::now().to_rfc3339(),
+        });
         escribir_nuevo(
             &self.autorizacion.join("reconexion-solicitada"),
-            self.huella.as_bytes(),
+            intencion.to_string().as_bytes(),
         )
         .map_err(|_| "La reconexion ya fue solicitada; revise el estado antes de continuar.")?;
         escribir_nuevo(
@@ -1118,6 +1180,7 @@ fn reclamar_salida(salida: &Path, nombre_reclamo: &str) -> Resultado<()> {
                 nombre == NOMBRE_RECLAMO
                     || nombre == NOMBRE_RECLAMO_RECONEXION
                     || nombre.starts_with("aconf")
+                    || nombre.starts_with("maniobra_f1_")
                     || nombre.starts_with("reconexion")
             }
             None => true,
@@ -1197,6 +1260,21 @@ enum Respuesta {
     Ambigua,
 }
 
+const APERTURA_VENCIDA: &str = "Vencio la ventana antes de enviar la apertura.";
+
+fn ventana_firmada(hora: u64, fin_apertura: Option<&DateTime<Utc>>) -> Resultado<u64> {
+    let Some(fin) = fin_apertura else {
+        return Ok(RECV_WINDOW_MS);
+    };
+    let fin_ms = u64::try_from(fin.timestamp_millis()).map_err(|_| APERTURA_VENCIDA)?;
+    // El ultimo milisegundo aceptable debe ser estrictamente anterior al fin del permiso.
+    let restante = fin_ms
+        .checked_sub(hora)
+        .filter(|restante| *restante > 1)
+        .ok_or(APERTURA_VENCIDA)?;
+    Ok((restante - 1).min(RECV_WINDOW_MS))
+}
+
 /// Peticion firmada propia (GET o POST), fuera del motor. Nunca registra la URL ni el cuerpo
 /// firmado. Toda respuesta pasa por filtrar_salida con llave, secreto y firma como privados.
 async fn peticion_firmada(
@@ -1205,15 +1283,17 @@ async fn peticion_firmada(
     post: bool,
     ruta: &str,
     params: &str,
+    fin_apertura: Option<&DateTime<Utc>>,
 ) -> Resultado<Respuesta> {
     let hora = cliente
         .fetch_server_time()
         .await
         .map_err(|_| "No se pudo leer la hora del servidor para firmar.")?;
+    let ventana = ventana_firmada(hora, fin_apertura)?;
     let consulta = if params.is_empty() {
-        format!("{RECV_WINDOW}&timestamp={hora}")
+        format!("recvWindow={ventana}&timestamp={hora}")
     } else {
-        format!("{params}&{RECV_WINDOW}&timestamp={hora}")
+        format!("{params}&recvWindow={ventana}&timestamp={hora}")
     };
     let firma = firmar(&consulta, &credenciales.secreto)?;
     let firmado = format!("{consulta}&signature={firma}");
@@ -1230,10 +1310,11 @@ async fn peticion_firmada(
     } else {
         http.get(format!("{url}?{firmado}"))
     };
-    let envio = peticion
-        .header("X-MBX-APIKEY", credenciales.llave.as_str())
-        .send()
-        .await;
+    let peticion = peticion.header("X-MBX-APIKEY", credenciales.llave.as_str());
+    if fin_apertura.is_some_and(|fin| Utc::now() >= *fin) {
+        return Err(APERTURA_VENCIDA);
+    }
+    let envio = peticion.send().await;
     let respuesta = match envio {
         Ok(respuesta) => respuesta,
         Err(_) => return Ok(Respuesta::Ambigua),
@@ -1276,7 +1357,7 @@ async fn lectura_firmada(
     ruta: &str,
     params: &str,
 ) -> Resultado<String> {
-    match peticion_firmada(cliente, credenciales, false, ruta, params).await? {
+    match peticion_firmada(cliente, credenciales, false, ruta, params, None).await? {
         Respuesta::Exito(cuerpo) => Ok(cuerpo),
         Respuesta::Rechazo(_) | Respuesta::Ambigua => {
             Err("Fallo una lectura firmada de la maniobra.")
@@ -1290,7 +1371,15 @@ enum Envio {
     Rechazada(String),
 }
 
-fn respuesta_terminal(cuerpo: &str, simbolo: &str, id: &str, decimales: u32) -> bool {
+struct OrdenEsperada<'a> {
+    simbolo: &'a str,
+    id: &'a str,
+    decimales: u32,
+    cantidad_maxima: u64,
+    fin_apertura: Option<DateTime<Utc>>,
+}
+
+fn respuesta_terminal(cuerpo: &str, esperada: &OrdenEsperada<'_>) -> bool {
     #[derive(serde::Deserialize)]
     struct Orden<'a> {
         symbol: &'a str,
@@ -1304,12 +1393,15 @@ fn respuesta_terminal(cuerpo: &str, simbolo: &str, id: &str, decimales: u32) -> 
     let Ok(orden) = serde_json::from_str::<Orden<'_>>(cuerpo) else {
         return false;
     };
-    if orden.symbol != simbolo || orden.client_order_id != id {
+    if orden.symbol != esperada.simbolo || orden.client_order_id != esperada.id {
         return false;
     }
-    let Ok(cantidad) = a_unidades(orden.executed_qty, decimales) else {
+    let Ok(cantidad) = a_unidades(orden.executed_qty, esperada.decimales) else {
         return false;
     };
+    if cantidad > esperada.cantidad_maxima {
+        return false;
+    }
     match orden.status {
         "FILLED" => cantidad > 0,
         "EXPIRED" | "CANCELED" | "EXPIRED_IN_MATCH" => true,
@@ -1323,13 +1415,20 @@ fn respuesta_terminal(cuerpo: &str, simbolo: &str, id: &str, decimales: u32) -> 
 async fn enviar_pierna(
     cliente: &BinanceClient,
     credenciales: &Credenciales,
-    simbolo: &str,
     params: &str,
-    id: &str,
-    decimales: u32,
+    esperada: OrdenEsperada<'_>,
 ) -> Resultado<Envio> {
-    match peticion_firmada(cliente, credenciales, true, "/fapi/v1/order", params).await? {
-        Respuesta::Exito(cuerpo) if respuesta_terminal(&cuerpo, simbolo, id, decimales) => {
+    match peticion_firmada(
+        cliente,
+        credenciales,
+        true,
+        "/fapi/v1/order",
+        params,
+        esperada.fin_apertura.as_ref(),
+    )
+    .await?
+    {
+        Respuesta::Exito(cuerpo) if respuesta_terminal(&cuerpo, &esperada) => {
             return Ok(Envio::Aceptada(cuerpo));
         }
         Respuesta::Rechazo(cuerpo) => {
@@ -1339,9 +1438,21 @@ async fn enviar_pierna(
         Respuesta::Exito(_) | Respuesta::Ambigua => {}
     }
 
-    let consulta = format!("symbol={simbolo}&origClientOrderId={id}");
-    match peticion_firmada(cliente, credenciales, false, "/fapi/v1/order", &consulta).await {
-        Ok(Respuesta::Exito(cuerpo)) if respuesta_terminal(&cuerpo, simbolo, id, decimales) => {
+    let consulta = format!(
+        "symbol={}&origClientOrderId={}",
+        esperada.simbolo, esperada.id
+    );
+    match peticion_firmada(
+        cliente,
+        credenciales,
+        false,
+        "/fapi/v1/order",
+        &consulta,
+        None,
+    )
+    .await
+    {
+        Ok(Respuesta::Exito(cuerpo)) if respuesta_terminal(&cuerpo, &esperada) => {
             Ok(Envio::Aceptada(cuerpo))
         }
         _ => Err("Respuesta AMBIGUA sin resolver: revise la cuenta Testnet antes de repetir."),
@@ -1534,11 +1645,7 @@ fn guardar_registro(
         &texto,
         &[credenciales.llave.as_str(), credenciales.secreto.as_str()],
     )?;
-    escribir_seguro(
-        salida,
-        &nombre_hhmm("aconf6_order_multimargin", sello),
-        &texto,
-    )
+    escribir_seguro(salida, &nombre_hhmm("maniobra_f1_orden", sello), &texto)
 }
 
 fn json_o_nulo(cuerpo: Option<&str>) -> Value {
@@ -1617,10 +1724,14 @@ async fn maniobra(
     let apertura = enviar_pierna(
         cliente,
         credenciales,
-        simbolo,
         &params_apertura,
-        &id_apertura,
-        reglas.decimales,
+        OrdenEsperada {
+            simbolo,
+            id: &id_apertura,
+            decimales: reglas.decimales,
+            cantidad_maxima: cantidad_u,
+            fin_apertura: Some(autorizacion.fin_utc),
+        },
     )
     .await;
     let base_registro = serde_json::json!({
@@ -1657,6 +1768,18 @@ async fn maniobra(
             return Err(
                 "Apertura rechazada o inexistente: no hay posicion que cerrar (registro guardado).",
             );
+        }
+        Err(APERTURA_VENCIDA) => {
+            let mut registro = base_registro;
+            registro["apertura"] = serde_json::json!({
+                "utc": utc_apertura,
+                "solicitud": registro_solicitud(&params_apertura),
+                "resultado": "NO ENVIADA",
+                "motivo": APERTURA_VENCIDA,
+            });
+            guardar_registro(salida, sello, &registro, credenciales)?;
+            estado.liberar()?;
+            return Err(APERTURA_VENCIDA);
         }
         Err(error) => {
             fallos.push(error);
@@ -1728,10 +1851,14 @@ async fn maniobra(
         match enviar_pierna(
             cliente,
             credenciales,
-            simbolo,
             &params_cierre,
-            &id_cierre,
-            reglas.decimales,
+            OrdenEsperada {
+                simbolo,
+                id: &id_cierre,
+                decimales: reglas.decimales,
+                cantidad_maxima: a_cerrar,
+                fin_apertura: None,
+            },
         )
         .await
         {
@@ -1808,19 +1935,31 @@ async fn maniobra(
     registro["posicion_final_cerrada"] = Value::Bool(cerrada);
     registro["ciclo_completo"] = Value::Bool(ciclo_completo);
     registro["fallos"] = serde_json::json!(fallos);
-    guardar_registro(salida, sello, &registro, credenciales)?;
-    if !cerrada {
-        return Err("ATENCION: la posicion de la maniobra NO quedo cerrada. Cierrela a mano en Testnet y avise al Consejo.");
-    }
+    let recibo = guardar_registro(salida, sello, &registro, credenciales);
     if !ciclo_completo {
+        if let Err(error) = recibo {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Fallo adicional del recibo de maniobra: {error}"
+            );
+        }
+        if !cerrada {
+            return Err(
+                "ATENCION: posible exposicion residual o estado final sin confirmar. Concilie la cuenta Testnet y avise al Consejo.",
+            );
+        }
         return Err(
-            "La maniobra no completo apertura y cierre con ejecucion real: ver el registro.",
+            "El simbolo se observo plano, pero el ciclo de ordenes sigue pendiente de conciliacion.",
         );
     }
+    recibo?;
+    estado.marcar_cierre()?;
     if !fallos.is_empty() {
-        return Err("Maniobra cerrada con fallos de captura o validacion: ver el campo fallos del registro.");
+        return Err(
+            "Cierre financiero confirmado. El dictamen de captura sigue pendiente: ver el campo fallos del registro.",
+        );
     }
-    estado.marcar_cierre()
+    Ok(())
 }
 
 /// Reconexion controlada del stream privado (autorizacion r18 campo 25; runbook r26:249,
@@ -1857,8 +1996,8 @@ async fn reconexion(
         .await
         .map_err(|_| "No se pudo leer serverTime antes de la reconexion.")?;
     let sello = Utc::now();
-    if sello >= autorizacion.fin_utc {
-        return Err("Vencio la ventana antes de solicitar la reconexion.");
+    if !hay_tiempo_para_reconexion(sello, autorizacion.fin_utc) {
+        return Err("La ventana no deja tiempo para solicitar la reconexion.");
     }
     estado_maniobra.reclamar_reconexion(salida)?;
     let http = reqwest::Client::builder()
@@ -1866,6 +2005,9 @@ async fn reconexion(
         .timeout(PERIODO_SINCRONIZACION)
         .build()
         .map_err(|_| "No se pudo construir el cliente HTTP de la reconexion.")?;
+    if !hay_tiempo_para_reconexion(Utc::now(), autorizacion.fin_utc) {
+        return Err("Ventana insuficiente tras el reclamo de reconexion. No se envio la peticion.");
+    }
     let envio = http
         .delete(format!(
             "{}/fapi/v1/{}",
@@ -1883,17 +2025,18 @@ async fn reconexion(
         Err(_) => (None, None),
     };
     let privados = [credenciales.llave.as_str(), credenciales.secreto.as_str()];
-    if let Some(cuerpo) = &cuerpo {
-        filtrar_salida(cuerpo, &privados)?;
-    }
-    let exito = cierre_stream_confirmado(estado, cuerpo.as_deref());
+    let cuerpo_filtrado = cuerpo
+        .as_deref()
+        .and_then(|texto| filtrar_salida(texto, &privados).ok());
+    let exito = cierre_stream_confirmado(estado, cuerpo_filtrado);
     let registro = serde_json::json!({
         "accion": "cierre del stream privado de usuario de la cuenta Testnet (USER_STREAM, metodo DELETE); el bot debe reconectar solo",
         "pid": std::process::id(),
         "utc_envio": sello.to_rfc3339(),
         "serverTime_ms_antes": t_antes,
         "estado_http": estado,
-        "respuesta": json_o_nulo(cuerpo.as_deref()),
+        "respuesta": json_o_nulo(cuerpo_filtrado),
+        "respuesta_descartada": cuerpo.is_some() && cuerpo_filtrado.is_none(),
         "resultado": if exito { "ENVIADO" } else { "SIN CONFIRMAR" },
     });
     let texto = serde_json::to_string_pretty(&registro)
@@ -1919,6 +2062,12 @@ fn cierre_stream_confirmado(estado: Option<u16>, cuerpo: Option<&str>) -> bool {
                     .ok()
                     .is_some_and(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
         })
+}
+
+fn hay_tiempo_para_reconexion(ahora: DateTime<Utc>, fin: DateTime<Utc>) -> bool {
+    fin.signed_duration_since(ahora)
+        .to_std()
+        .is_ok_and(|restante| restante >= PERIODO_SINCRONIZACION)
 }
 
 async fn ejecutar() -> Resultado<()> {
@@ -2015,10 +2164,22 @@ mod tests {
 
     const ORDEN_EXPIRADA_LOCAL: &str =
         r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"EXPIRED"}"#;
+    const ORDEN_EXCESIVA_LOCAL: &str =
+        r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"1.01","status":"FILLED"}"#;
 
     async fn orden_local(
         post: Option<(u16, &'static str)>,
         consulta: (u16, &'static str),
+    ) -> (Resultado<Envio>, Vec<String>) {
+        orden_local_con_ventana(post, consulta, None, 1_000, 1_000).await
+    }
+
+    async fn orden_local_con_ventana(
+        post: Option<(u16, &'static str)>,
+        consulta: (u16, &'static str),
+        fin_apertura: Option<DateTime<Utc>>,
+        hora_apertura: u64,
+        hora_consulta: u64,
     ) -> (Resultado<Envio>, Vec<String>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -2032,6 +2193,7 @@ mod tests {
         let (terminar, mut fin) = tokio::sync::oneshot::channel::<()>();
         let servidor = tokio::spawn(async move {
             let mut ordenes = Vec::new();
+            let mut horas = [hora_apertura, hora_consulta].into_iter();
             loop {
                 let canal = tokio::select! {
                     _ = &mut fin => return ordenes,
@@ -2058,18 +2220,23 @@ mod tests {
                         longitud = valor.trim().parse().expect("longitud HTTP local");
                     }
                 }
+                let mut solicitud = vec![0; longitud];
                 canal
-                    .read_exact(&mut vec![0; longitud])
+                    .read_exact(&mut solicitud)
                     .await
                     .expect("cuerpo HTTP local");
+                let respuesta_hora;
                 let respuesta = if ruta.starts_with("GET /fapi/v1/time ") {
-                    Some((200, r#"{"serverTime":1000}"#))
+                    let hora = horas.next().unwrap_or(hora_consulta);
+                    respuesta_hora = format!("{{\"serverTime\":{hora}}}");
+                    Some((200, respuesta_hora.as_str()))
                 } else {
                     let respuesta = if ruta.starts_with("POST ") {
                         post
                     } else {
                         Some(consulta)
                     };
+                    ruta.push_str(&String::from_utf8_lossy(&solicitud));
                     ordenes.push(ruta);
                     respuesta
                 };
@@ -2095,10 +2262,14 @@ mod tests {
         let resultado = enviar_pierna(
             &cliente,
             &credenciales,
-            "XRPUSDT",
-            "symbol=XRPUSDT&newClientOrderId=local_a",
-            "local_a",
-            2,
+            "symbol=XRPUSDT&quantity=1&newClientOrderId=local_a",
+            OrdenEsperada {
+                simbolo: "XRPUSDT",
+                id: "local_a",
+                decimales: 2,
+                cantidad_maxima: 100,
+                fin_apertura,
+            },
         )
         .await;
         terminar.send(()).expect("detener servidor local");
@@ -2132,6 +2303,7 @@ mod tests {
             Some((503, "{}")),
             Some((200, "cuerpo ilegible")),
             Some((200, r#"{"apiKey":"contaminada"}"#)),
+            Some((200, ORDEN_EXCESIVA_LOCAL)),
             Some((
                 200,
                 r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","status":"FILLED"}"#,
@@ -2172,6 +2344,7 @@ mod tests {
     async fn maniobra_get_sin_orden_o_terminal_queda_sin_resolver() {
         let casos = [
             (400, r#"{"code":-2013,"msg":"Order does not exist."}"#),
+            (200, ORDEN_EXCESIVA_LOCAL),
             (
                 200,
                 r#"{"symbol":"XRPUSDT","clientOrderId":"local_a","executedQty":"0.25","status":"PARTIALLY_FILLED"}"#,
@@ -2186,6 +2359,52 @@ mod tests {
             comprobar_consulta_orden(&ordenes);
             assert!(matches!(resultado, Err(error) if error.contains("sin resolver")));
         }
+    }
+
+    #[tokio::test]
+    async fn maniobra_permiso_vencido_no_envia_post_ni_consulta() {
+        let ahora = Utc::now();
+        let futuro = ahora + chrono::Duration::minutes(1);
+        let pasado = ahora - chrono::Duration::minutes(1);
+        for (fin_apertura, hora_servidor) in [
+            (futuro, u64::try_from(futuro.timestamp_millis()).unwrap()),
+            (
+                pasado,
+                u64::try_from(pasado.timestamp_millis()).unwrap() - 1_000,
+            ),
+        ] {
+            let (resultado, ordenes) = orden_local_con_ventana(
+                Some((200, ORDEN_EXPIRADA_LOCAL)),
+                (500, "{}"),
+                Some(fin_apertura),
+                hora_servidor,
+                hora_servidor,
+            )
+            .await;
+            assert!(matches!(resultado, Err(APERTURA_VENCIDA)));
+            assert!(
+                ordenes.is_empty(),
+                "no debe llegar ninguna solicitud de orden"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn maniobra_acota_recv_window_del_post_y_concilia_despues_del_fin() {
+        let fin_apertura = Utc::now() + chrono::Duration::minutes(1);
+        let fin_ms = u64::try_from(fin_apertura.timestamp_millis()).unwrap();
+        let (resultado, ordenes) = orden_local_con_ventana(
+            Some((200, ORDEN_EXCESIVA_LOCAL)),
+            (200, ORDEN_EXPIRADA_LOCAL),
+            Some(fin_apertura),
+            fin_ms - 1_000,
+            fin_ms + 1_000,
+        )
+        .await;
+        comprobar_consulta_orden(&ordenes);
+        assert!(ordenes[0].contains("&recvWindow=999&timestamp="));
+        assert!(ordenes[1].contains("&recvWindow=5000&timestamp="));
+        assert!(matches!(resultado, Ok(Envio::Aceptada(cuerpo)) if cuerpo == ORDEN_EXPIRADA_LOCAL));
     }
 
     #[tokio::test]
@@ -2551,8 +2770,8 @@ mod tests {
     fn maniobra_nombres_y_escritura_segura() -> Result<(), chrono::ParseError> {
         let hora = DateTime::parse_from_rfc3339("2026-12-10T23:41:05Z")?.with_timezone(&Utc);
         assert_eq!(
-            nombre_hhmm("aconf6_order_multimargin", hora),
-            "aconf6_order_multimargin_2341.json"
+            nombre_hhmm("maniobra_f1_orden", hora),
+            "maniobra_f1_orden_2341.json"
         );
         let carpeta = carpeta_prueba("escritura");
         assert!(escribir_seguro(&carpeta, "aconf8_cuenta_234105.json", "{}").is_ok());
@@ -2593,6 +2812,7 @@ mod tests {
             "inicio_utc": "2026-12-10T22:00:00Z",
             "fin_utc": "2026-12-11T00:00:00Z",
             "autoriza_maniobra_y_reconexion": true,
+            "simbolo_aislado_del_bot": true,
         });
         (permiso, ahora)
     }
@@ -2656,6 +2876,53 @@ mod tests {
     }
 
     #[test]
+    fn maniobra_recupera_preparacion_y_conserva_intento_tras_liberar() {
+        let (permiso, ahora) = permiso_prueba();
+        let bytes = permiso.to_string().into_bytes();
+        let huella = format!("{:x}", Sha256::digest(&bytes));
+        let permiso = validar_autorizacion(&bytes, &huella, "llave-de-prueba", ahora)
+            .expect("autorizacion valida");
+        let raiz = carpeta_prueba("preparacion_interrumpida");
+        let estado = EstadoManiobra::nuevo(&raiz, &permiso);
+        fs::create_dir_all(&estado.autorizacion).expect("directorio de estado");
+        fs::write(estado.autorizacion.join("reserva.preparando"), b"{")
+            .expect("simular escritura interrumpida");
+        estado
+            .preparar_reserva("salida anterior", "viejo-a", "viejo-c")
+            .expect("retomar preparacion interrumpida");
+        assert!(!estado.cuenta.join("activa").exists());
+        assert!(!estado.autorizacion.join("apertura-intentada").exists());
+
+        let salida = raiz.join("salida");
+        fs::create_dir(&salida).expect("salida de prueba");
+        estado
+            .reservar(&salida, "nuevo-a", "nuevo-c")
+            .expect("publicar intento despues del reinicio");
+        let reserva: Value = serde_json::from_slice(
+            &fs::read(estado.autorizacion.join("reserva.json")).expect("reserva durable"),
+        )
+        .expect("reserva JSON");
+        assert_eq!(reserva["id_apertura"], "nuevo-a");
+        assert_eq!(reserva["id_cierre"], "nuevo-c");
+        assert_eq!(
+            fs::read(estado.cuenta.join("activa"))
+                .expect("reclamo activo")
+                .as_slice(),
+            huella.as_bytes()
+        );
+        estado.liberar().expect("liberar cuenta conciliada");
+        assert!(!estado.cuenta.join("activa").exists());
+        assert_eq!(
+            fs::read(estado.autorizacion.join("apertura-intentada"))
+                .expect("intento persistente")
+                .as_slice(),
+            huella.as_bytes()
+        );
+        assert!(estado.reservar(&salida, "otro-a", "otro-c").is_err());
+        fs::remove_dir_all(&raiz).expect("retirar carpeta de prueba");
+    }
+
+    #[test]
     fn reconexion_valida_respuesta_sin_datos() {
         assert!(cierre_stream_confirmado(Some(200), Some(" ")));
         assert!(cierre_stream_confirmado(Some(200), Some("{}")));
@@ -2663,6 +2930,12 @@ mod tests {
         assert!(!cierre_stream_confirmado(Some(200), Some(r#"{"code":-1}"#)));
         assert!(!cierre_stream_confirmado(Some(200), None));
         assert!(!cierre_stream_confirmado(Some(503), Some("{}")));
+        let (_, ahora) = permiso_prueba();
+        assert!(!hay_tiempo_para_reconexion(ahora, ahora));
+        assert!(hay_tiempo_para_reconexion(
+            ahora,
+            ahora + chrono::Duration::minutes(1)
+        ));
     }
 
     #[test]
