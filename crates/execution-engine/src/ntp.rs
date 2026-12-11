@@ -799,4 +799,31 @@ mod tests {
             .expect("proyeccion disponible");
         assert!(proy >= 1_000_120);
     }
+
+    #[test]
+    fn reanclar_despues_de_aceptar_limpia_ultimo_acepte_mono() {
+        let mut reloj = EstadoReloj::new();
+        let t0_mono = Instant::now();
+        reloj.fijar_ancla(1_000_000, t0_mono);
+
+        let t1_mono = t0_mono + Duration::from_millis(20);
+        let muestra1 = reloj
+            .procesar(500, 520, 1_000_010, t0_mono, t1_mono)
+            .expect("primera muestra valida");
+        assert!(muestra1.aceptada);
+        assert!(muestra1.correccion_ms.is_some());
+        assert_eq!(reloj.ultimo_acepte_mono(), Some(t1_mono));
+
+        let t2_mono = t1_mono + Duration::from_millis(50);
+        reloj.fijar_ancla(1_000_100, t2_mono);
+        assert_eq!(reloj.ultimo_acepte_mono(), None);
+
+        let t3_mono = t2_mono + Duration::from_millis(20);
+        let muestra2 = reloj
+            .procesar(600, 620, 1_000_110, t2_mono, t3_mono)
+            .expect("muestra posterior al reanclaje valida");
+        assert!(muestra2.aceptada);
+        assert!(muestra2.correccion_ms.is_some());
+        assert_eq!(reloj.ultimo_acepte_mono(), Some(t3_mono));
+    }
 }

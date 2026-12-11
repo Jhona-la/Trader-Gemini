@@ -124,6 +124,24 @@ fn i3a_premisa_el_nucleo_bloquea_entradas_con_la_edad_total() {
 }
 
 #[test]
+fn i3a_el_ciclo_de_strikes_distingue_edad_y_recuperacion() {
+    use data_ingest::edad_feed::{ciclo_strikes_con_edad_actual, CicloStrikes};
+
+    assert_eq!(
+        ciclo_strikes_con_edad_actual(100, 0, 200, true, true, None),
+        CicloStrikes::Conserva
+    );
+    assert_eq!(
+        ciclo_strikes_con_edad_actual(100, 0, 200, true, true, Some(201)),
+        CicloStrikes::SumaFeedCiego
+    );
+    assert_eq!(
+        ciclo_strikes_con_edad_actual(25, 0, 200, false, false, None),
+        CicloStrikes::Reinicia
+    );
+}
+
+#[test]
 fn i3b_el_rearme_reinicia_los_strikes_de_latencia() {
     let h = compacto(HOST);
     let t = tramo(&h, "ifruta_rearme.exists(){", "iflatched{");
