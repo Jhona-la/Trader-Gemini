@@ -2471,11 +2471,28 @@ impl OmsSession {
     ) -> Result<(usize, usize), String> {
         let _refresh = self.refresh_serial.lock().await;
         let token = self.snapshot_token();
-        if !self.begin_refresh(&token, arena) || !self.await_quiescence(&token).await {
+        if !self.begin_refresh(&token, arena) {
             return Err("SHUTDOWN_OMS_SIN_QUIETUD".into());
         }
+        // Un envio que no termina no puede impedir los cierres: se espera un ciclo, se aplana igual
+        // y sin quietud la pasada devuelve error, asi que `completar_aplanado` la repite. Un testigo
+        // que ya no es de esta sesion no cierra nada: la pasada siguiente toma el vigente.
+        let espera = tokio::time::timeout(
+            std::time::Duration::from_millis(
+                execution_engine::aplanado_inmune::PERIODO_CICLO_INMUNE_MS,
+            ),
+            self.await_quiescence(&token),
+        );
+        let quieta = match espera.await {
+            Ok(false) => return Err("SHUTDOWN_OMS_SIN_QUIETUD".into()),
+            Ok(true) => true,
+            Err(_) => false,
+        };
         let executor = token.executor();
         let (canceladas, cerradas) = executor.flatten_all_positions().await?;
+        if !quieta {
+            return Err("SHUTDOWN_OMS_SIN_QUIETUD".into());
+        }
         if !executor.is_paper_trading() {
             let registro = executor.registry();
             if !registro.active_orders().is_empty() {
@@ -3671,6 +3688,32 @@ mod pruebas_ab8 {
         assert!(prueba.contains("fetch_all_open_orders"));
         assert!(prueba.contains("fetch_all_open_algo_orders"));
         assert!(prueba.contains("token_is_current"));
+    }
+
+    /// Con un envio que no termina, la pasada del apagado no se queda esperando: aplana, no
+    /// acredita y deja que se repita. Cuando el envio termina, la misma llamada si acredita.
+    #[tokio::test]
+    async fn apagado_con_un_envio_colgado_aplana_y_no_acredita() {
+        let mut ex = OrderExecutor::new(String::new(), String::new(), true);
+        ex.set_paper_trading(true);
+        let oms = OmsSession::new(
+            Arc::new(ArcSwap::from(Arc::new(ex))),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        let en_vuelo = |n| {
+            oms.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight = n
+        };
+        en_vuelo(1);
+        let tope = std::time::Duration::from_secs(20);
+        let pasada = tokio::time::timeout(tope, oms.aplanar_y_confirmar_apagado(&arena)).await;
+        assert_eq!(pasada, Ok(Err("SHUTDOWN_OMS_SIN_QUIETUD".to_string())));
+        en_vuelo(0);
+        let pasada = tokio::time::timeout(tope, oms.aplanar_y_confirmar_apagado(&arena)).await;
+        assert_eq!(pasada, Ok(Ok((0, 0))));
     }
 
     #[tokio::test]
