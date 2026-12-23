@@ -82,6 +82,18 @@ jobs:
             # (eran seis; graph-4d se retiró en RET-8, 2026-10-24).
             # Sin selectores: incluye lib, tests, bins y doctests del servidor.
             paquetes: -p telemetry-server
+          - grupo: motor-y-host
+            # Claude (2026-12-23): `replay-contracts` COMPILA el paquete raíz,
+            # pero nadie ejecutaba las pruebas del motor (`god_engine`), de la
+            # maniobra F1 (`captura_cuenta`), del evaluador de cartera ni de los
+            # contratos de `tests/`: un PR podía romperlas y salir en verde.
+            # `--test '*'` cubre también los contratos que se añadan después.
+            # Sin red: servidores en 127.0.0.1, entorno limpio y llaves ficticias.
+            paquetes: >-
+              -p trader-gemini-v5 --bin god_engine --bin captura_cuenta --bin evaluar_cartera_f1
+              --bin audit_forensic_backtest --bin auto_trainer_daemon --bin copulas_manifest
+              --bin evolver --bin feature_exporter --bin oco_probe --bin oi_history_sync
+              --bin train_dark_alpha --test '*'
     env:
       # QS-P3: los runners windows-2022 tienen 4 vCPU y 16 GB. Con 2 jobs la
       # compilación (casi todo el tiempo del job: 23–31 min en el PR #30)
