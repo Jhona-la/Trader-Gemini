@@ -5186,18 +5186,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     sin_otra_causa,
                                 ) {
                                     let rearmado = puente_imm.con_equity_del_freno(|_| {
-                                        if oms_imm
-                                            .ultimo_resumen()
-                                            .is_some_and(|r| r.es_listo_sin_pendientes(t_disp))
-                                        {
-                                            let ex_actual = exec_imm.load_full();
-                                            Some(execution_engine::aplanado_inmune::rearmar_solo_latencia(
-                                                &arena_imm,
-                                                &ex_actual,
-                                            ))
-                                        } else {
-                                            None
-                                        }
+                                        intentar_rearme_final_latencia(
+                                            shutdown_imm.as_ref(),
+                                            hay_candado_operador,
+                                            || {
+                                                oms_imm
+                                                    .ultimo_resumen()
+                                                    .is_some_and(|r| r.es_listo_sin_pendientes(t_disp))
+                                            },
+                                            || {
+                                                let ex_actual = exec_imm.load_full();
+                                                execution_engine::aplanado_inmune::rearmar_solo_latencia(
+                                                    &arena_imm,
+                                                    &ex_actual,
+                                                )
+                                            },
+                                        )
                                     });
                                     if rearmado == Some(true) {
                                         latched = false;
@@ -10960,6 +10964,19 @@ fn hay_candado_operador() -> bool {
     operator_lock_exists()
 }
 
+fn intentar_rearme_final_latencia(
+    shutdown: &std::sync::atomic::AtomicBool,
+    hay_candado: impl FnOnce() -> bool,
+    oms_lista: impl FnOnce() -> bool,
+    rearmar: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if !shutdown.load(Ordering::SeqCst) && !hay_candado() && oms_lista() {
+        Some(rearmar())
+    } else {
+        None
+    }
+}
+
 /// Edad del ultimo dato cuando no llegan eventos. Un sello futuro no acredita una edad.
 fn edad_feed_silencioso(
     ahora_srv: Option<i64>,
@@ -11495,6 +11512,129 @@ mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn veto_rearme_latencia_con_candado_tardio() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        let puente = execution_engine::puente_cuenta::PuenteCuenta::new();
+        let shutdown = AtomicBool::new(false);
+        // Proyección de la aptitud del mismo resumen OMS para el mismo t_disp.
+        let aptitud_del_resumen_oms = Some(true);
+
+        let intentar = |candado_tardio| {
+            let candado = Cell::new(false);
+            let leer_candado = || candado.get();
+            assert!(!leer_candado(), "candado ausente en el control preliminar");
+            assert_eq!(aptitud_del_resumen_oms, Some(true));
+            // Intercalado después del control preliminar y de la elegibilidad.
+            candado.set(candado_tardio);
+
+            let mut lecturas_oms = 0;
+            let mut llamadas = 0;
+            let resultado = puente.con_equity_del_freno(|_| {
+                intentar_rearme_final_latencia(
+                    &shutdown,
+                    leer_candado,
+                    || {
+                        lecturas_oms += 1;
+                        aptitud_del_resumen_oms.is_some_and(|apto| apto)
+                    },
+                    || {
+                        llamadas += 1;
+                        true
+                    },
+                )
+            });
+            (resultado, llamadas, lecturas_oms)
+        };
+
+        assert_eq!(intentar(false), (Some(true), 1, 1), "ciclo sano");
+        assert_eq!(intentar(true), (None, 0, 0), "candado tardío");
+    }
+
+    #[test]
+    fn veto_rearme_latencia_con_apagado_tardio() {
+        use std::sync::atomic::AtomicBool;
+
+        let puente = execution_engine::puente_cuenta::PuenteCuenta::new();
+        let shutdown = AtomicBool::new(false);
+
+        assert!(!shutdown.load(Ordering::SeqCst));
+        // Intercalado tras el control preliminar y antes del intento final.
+        shutdown.store(true, Ordering::SeqCst);
+
+        let mut lecturas_candado = 0;
+        let mut lecturas_oms = 0;
+        let mut llamadas_rearme = 0;
+        let resultado = puente.con_equity_del_freno(|_| {
+            intentar_rearme_final_latencia(
+                &shutdown,
+                || {
+                    lecturas_candado += 1;
+                    false
+                },
+                || {
+                    lecturas_oms += 1;
+                    true
+                },
+                || {
+                    llamadas_rearme += 1;
+                    true
+                },
+            )
+        });
+
+        assert_eq!(
+            (resultado, lecturas_candado, lecturas_oms, llamadas_rearme),
+            (None, 0, 0, 0),
+            "apagado tardio"
+        );
+    }
+
+    #[test]
+    fn veto_rearme_latencia_con_resumen_oms_ausente_o_no_apto() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        let puente = execution_engine::puente_cuenta::PuenteCuenta::new();
+        let shutdown = AtomicBool::new(false);
+
+        for (caso, aptitud_final) in [("resumen ausente", None), ("resumen no apto", Some(false))] {
+            // Proyeccion de la aptitud de cada resumen para el mismo t_disp.
+            let aptitud_del_resumen_oms = Cell::new(Some(true));
+            assert!(aptitud_del_resumen_oms.get().is_some_and(|apto| apto));
+            aptitud_del_resumen_oms.set(aptitud_final);
+
+            let mut lecturas_candado = 0;
+            let mut lecturas_oms = 0;
+            let mut llamadas_rearme = 0;
+            let resultado = puente.con_equity_del_freno(|_| {
+                intentar_rearme_final_latencia(
+                    &shutdown,
+                    || {
+                        lecturas_candado += 1;
+                        false
+                    },
+                    || {
+                        lecturas_oms += 1;
+                        aptitud_del_resumen_oms.get().is_some_and(|apto| apto)
+                    },
+                    || {
+                        llamadas_rearme += 1;
+                        true
+                    },
+                )
+            });
+
+            assert_eq!(
+                (resultado, lecturas_candado, lecturas_oms, llamadas_rearme),
+                (None, 1, 1, 0),
+                "{caso}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn r_rest_f1_loopback_429_fallo_tardio_y_normalizacion() {
