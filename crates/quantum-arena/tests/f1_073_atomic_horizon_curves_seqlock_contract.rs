@@ -8,7 +8,7 @@
 use quantum_arena::genome::SuperGenotype;
 use quantum_arena::state::GlobalArena;
 use quantum_arena::temporal_spectrum::HorizonCurve;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -50,6 +50,8 @@ fn test_f1_073_seqlock_eliminates_chimeras_during_rapid_hot_swaps() {
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     let stop_signal_clone = stop_signal.clone();
+    let reads = Arc::new(AtomicU64::new(0));
+    let reads_clone = reads.clone();
 
     // Reader thread: checks that NO chimera curve (a_new, b_old) is ever observed
     // and that (tp, sl) pairs are always from the same genome snapshot.
@@ -57,8 +59,6 @@ fn test_f1_073_seqlock_eliminates_chimeras_during_rapid_hot_swaps() {
 
     let reader_handle = thread::spawn(move || {
         let arena_ref = &arena_clone;
-        let mut read_count = 0u64;
-
         while !stop_signal_clone.load(Ordering::Relaxed) {
             // 1. Read TP curve
             let tp = arena_ref.config.tp_curve();
@@ -90,24 +90,29 @@ fn test_f1_073_seqlock_eliminates_chimeras_during_rapid_hot_swaps() {
                 tp_pair.a, tp_pair.b, sl_pair.a, sl_pair.b
             );
 
-            read_count += 1;
+            reads_clone.fetch_add(1, Ordering::Relaxed);
         }
-
-        read_count
     });
 
-    // Writer thread: rapidly alternates between genome A and genome B 10,000 times
-    let iterations = 10_000;
-    for i in 0..iterations {
+    // Alterna A y B al menos 10.000 veces y sigue hasta que el lector haya leido mas de 100: en una
+    // maquina cargada, las 10.000 escrituras podian acabar antes de que el lector tuviera nucleo.
+    let limite = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut i = 0u64;
+    while i < 10_000 || reads.load(Ordering::Relaxed) <= 100 {
         if i % 2 == 0 {
             genome_b.apply_to_arena(&arena);
         } else {
             genome_a.apply_to_arena(&arena);
         }
+        i += 1;
+        if reader_handle.is_finished() || std::time::Instant::now() >= limite {
+            break;
+        }
     }
 
     stop_signal.store(true, Ordering::Release);
-    let total_reads = reader_handle.join().expect("reader thread did not panic");
+    reader_handle.join().expect("reader thread did not panic");
+    let total_reads = reads.load(Ordering::Relaxed);
     assert!(total_reads > 100, "Reader must have executed at least 100 concurrent reads, got {total_reads}");
 }
 
