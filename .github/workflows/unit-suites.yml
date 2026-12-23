@@ -154,6 +154,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gawk
+      - name: Lista F1 al día con los contratos (evaluar_cartera_f1)
+        # El evaluador incluye estos blobs al compilar. Si un contrato cambia y la
+        # lista no, F1 daría NO PASA después de gastar la corrida.
+        run: |
+          mal=0
+          while IFS=$'\t' read -r ruta blob; do
+            [ "$(git rev-parse "HEAD:$ruta")" = "$blob" ] || { echo "desactualizado: $ruta"; mal=1; }
+          done < src/bin/evaluar_cartera_f1/capital_unico.tsv
+          exit $mal
       - name: Resource cleanup fail-closed contracts
         run: python3 scripts/tests/test_qra_resource_safety.py -v
       - name: Shared target cleanup regressions
