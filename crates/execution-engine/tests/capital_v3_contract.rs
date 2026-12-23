@@ -255,7 +255,8 @@ fn p12_evento_y_reconexion_tardios_de_la_era_anterior_no_tocan_la_vigente() {
     assert_eq!(p.con_era_vigente(era_vieja, |_| ()), None);
     assert!(p.con_era_vigente(era, |o| o.map(|o| o.saldo)).flatten() == Some(13.0));
     let stream = include_str!("../src/user_data_stream.rs");
-    assert!(stream.contains("self.puente.reconexion(self.era)"));
+    // F7 (ancla adaptada): la reconexión abre con la era y conserva el testigo.
+    assert!(stream.contains("let apertura = self.puente.abrir_socket_con_testigo(self.era);"));
     // V4B: el streamer publica con su socket y la hora del evento E.
     assert!(stream.contains("self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento"));
 }

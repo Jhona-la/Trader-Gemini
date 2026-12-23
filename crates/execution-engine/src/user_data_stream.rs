@@ -11,6 +11,7 @@
 
 use crate::client::BinanceClient;
 use crate::order_registry::{OrderRegistry, OrderStatus, TradeUpdate};
+use crate::puente_cuenta::TestigoAperturaSocket;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::fs::File;
@@ -74,6 +75,123 @@ where
     }
 }
 
+/// Vínculo emitido por el venue entre una protección Algo y la orden nacida
+/// en el motor de cruce. Un vínculo no acredita que la orden se haya ejecutado.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct VinculoOrdenAlgo {
+    #[serde(rename = "s", alias = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "caid", alias = "clientAlgoId")]
+    pub client_algo_id: String,
+    #[serde(
+        rename = "aid",
+        alias = "algoId",
+        deserialize_with = "id_nativo_positivo"
+    )]
+    pub algo_id: u64,
+    #[serde(
+        rename = "ai",
+        alias = "actualOrderId",
+        deserialize_with = "id_nativo_positivo"
+    )]
+    pub actual_order_id: u64,
+}
+
+impl VinculoOrdenAlgo {
+    /// Correlaciona la orden nativa. La cantidad y el estado se cotejan aparte.
+    pub fn coincide_con_orden(&self, symbol: &str, order_id: u64) -> bool {
+        self.symbol == symbol && self.actual_order_id == order_id
+    }
+}
+
+fn id_nativo_positivo<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Numero(u64),
+        Texto(String),
+    }
+
+    let id = match Id::deserialize(deserializer)? {
+        Id::Numero(numero) => Some(numero),
+        Id::Texto(texto)
+            if !texto.is_empty() && texto.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            texto.parse::<u64>().ok()
+        }
+        Id::Texto(_) => None,
+    };
+    id.filter(|&numero| numero != 0)
+        .ok_or_else(|| serde::de::Error::custom("identificador nativo ausente o inválido"))
+}
+
+fn parsear_vinculo_orden_algo(texto: &str) -> Option<VinculoOrdenAlgo> {
+    #[derive(Deserialize)]
+    struct Evento {
+        e: String,
+        #[serde(rename = "o")]
+        orden: VinculoOrdenAlgo,
+    }
+
+    // Se parsea el texto original. Deserialize rechaza una clave repetida o
+    // dos alias del mismo campo antes de que Value pueda perder el conflicto.
+    let evento = serde_json::from_str::<Evento>(texto).ok()?;
+    if evento.e != "ALGO_UPDATE"
+        || evento.orden.symbol.is_empty()
+        || evento.orden.client_algo_id.is_empty()
+        || evento.orden.symbol.chars().any(char::is_whitespace)
+        || evento.orden.client_algo_id.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(evento.orden)
+}
+
+/// Procedencia creada exclusivamente por un alta exitosa del reader privado.
+pub struct OrigenReaderF7 {
+    pid: u32,
+    apertura: TestigoAperturaSocket,
+}
+
+impl OrigenReaderF7 {
+    fn desde_apertura(apertura: TestigoAperturaSocket) -> Self {
+        Self {
+            pid: std::process::id(),
+            apertura,
+        }
+    }
+
+    /// Tupla (PID, era, sesión OMS, socket de la apertura).
+    pub fn partes(&self) -> (u32, u64, u64, u64) {
+        let (era, sesion, socket) = self.apertura.partes();
+        (self.pid, era, sesion, socket)
+    }
+}
+
+struct ReaderConOrigen<R> {
+    read: R,
+    origen: Option<OrigenReaderF7>,
+}
+
+fn abrir_y_dividir<S, W, R>(
+    stream: S,
+    alta: impl FnOnce() -> Option<TestigoAperturaSocket>,
+    dividir: impl FnOnce(S) -> (W, R),
+) -> (W, ReaderConOrigen<R>) {
+    let apertura = alta();
+    let (write, read) = dividir(stream);
+    (
+        write,
+        ReaderConOrigen {
+            read,
+            origen: apertura.map(OrigenReaderF7::desde_apertura),
+        },
+    )
+}
+
 /// Interfaz del host para eventos de cuenta. El motor implementa esto para
 /// actualizar su estado (capital, posiciones) con la verdad del exchange.
 pub trait AccountSink: Send + Sync {
@@ -98,6 +216,13 @@ pub trait AccountSink: Send + Sync {
     /// del núcleo (mismo bloque, mismo predicado), este registro nace del
     /// user-data stream con dedupe por trade_id en el OrderRegistry.
     fn on_bracket_close(&self, close: &crate::trade_accounting::BracketClose);
+    /// Sólo se informa cuando el evento trae el vínculo nativo inequívoco.
+    fn on_algo_order_link(&self, _vinculo: &VinculoOrdenAlgo) {}
+
+    /// Vínculo con procedencia de un reader. El sink legado recibe una sola vez.
+    fn on_algo_order_link_con_origen(&self, vinculo: &VinculoOrdenAlgo, _origen: &OrigenReaderF7) {
+        self.on_algo_order_link(vinculo);
+    }
 }
 
 /// DEMO_TEL T2: la revisión de un saldo aceptado por el puente: fuente, era y
@@ -275,19 +400,25 @@ impl UserDataStreamer {
             };
 
             println!("🔌 [USER-STREAM] Conectando a {}", ws_url);
-            let ws_stream = match connect_async(url.as_str()).await {
+            let (_write, mut reader) = match connect_async(url.as_str()).await {
                 Ok((stream, _)) => {
                     println!("✅ [USER-STREAM] Conectado. Escuchando fills y updates de cuenta.");
                     // MOD1/4-009 (DEC-14): tras RE-conectar hay un gap de
                     // eventos perdidos (fills, ACCOUNT_UPDATE, ALGO_UPDATE)
                     // que jamás llegarán por este stream — catch-up mínimo.
-                    if connected_once {
-                        self.reconcile_after_reconnect();
-                    } else {
-                        self.primer_socket_abierto();
-                    }
-                    connected_once = true;
-                    stream
+                    abrir_y_dividir(
+                        stream,
+                        || {
+                            let apertura = if connected_once {
+                                self.reconcile_after_reconnect()
+                            } else {
+                                self.primer_socket_abierto_con_testigo()
+                            };
+                            connected_once = true;
+                            apertura
+                        },
+                        |stream| stream.split(),
+                    )
                 }
                 Err(e) => {
                     // I-11: un 429/418 al abrir el WS trae Retry-After.
@@ -301,8 +432,6 @@ impl UserDataStreamer {
                     continue;
                 }
             };
-
-            let (mut _write, mut read) = ws_stream.split();
 
             // Tarea paralela de keepalive (PUT listenKey cada 25 min).
             let client_clone = self.client.clone();
@@ -320,7 +449,7 @@ impl UserDataStreamer {
             loop {
                 // V4E (socket abierto y mudo): sin un solo frame durante la
                 // vigencia de un listenKey, el socket cuenta como perdido.
-                let msg = match siguiente_frame(&mut read, VIGENCIA_LISTEN_KEY).await {
+                let msg = match siguiente_frame(&mut reader.read, VIGENCIA_LISTEN_KEY).await {
                     SiguienteFrame::Mensaje(m) => m,
                     SiguienteFrame::Fin => break,
                     SiguienteFrame::Mudo => {
@@ -347,7 +476,11 @@ impl UserDataStreamer {
                 match msg {
                     Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
                         espera.datos_recibidos();
-                        self.route_event_con_captura(&text, captura.as_mut());
+                        self.route_event_con_captura(
+                            &text,
+                            captura.as_mut(),
+                            reader.origen.as_ref(),
+                        );
                         // D-198: Salida inmediata tras procesar listenKeyExpired para no colgar en read.next()
                         if self.expired_flag.swap(false, Ordering::Relaxed) {
                             println!("🔄 [USER-STREAM] listenKeyExpired recibido y procesado: cerrando WebSocket inmediatamente para renovación.");
@@ -377,7 +510,7 @@ impl UserDataStreamer {
             // PERDER el socket, no al reconectar. Desde aquí hasta una REST
             // pedida después de abrir el socket nuevo, ninguna entrada pasa; una
             // REST del hueco aplica sus datos al freno pero no suelta el veto.
-            if let Err(e) = self.puente.perdida_socket(self.era) {
+            if let Err(e) = self.perdida_legacy_de_reader(&reader) {
                 println!("🔌 [UDS] Pérdida del socket de la era {} ignorada por el puente: {e}", self.era);
             }
             // I-11: tras el corte, la escalera (una conexión que no entregó
@@ -420,25 +553,46 @@ impl UserDataStreamer {
     /// nuevo y anclaje): una REST pedida antes no suelta el veto, y la
     /// siguiente REST completa, ya del socket abierto, sí.
     pub fn primer_socket_abierto(&self) {
-        match self.puente.abrir_socket(self.era) {
-            Ok(socket) => self.socket.store(socket, Ordering::Release),
+        let _ = self.primer_socket_abierto_con_testigo();
+    }
+
+    fn primer_socket_abierto_con_testigo(&self) -> Option<TestigoAperturaSocket> {
+        match self.puente.abrir_socket_con_testigo(self.era) {
+            Ok(apertura) => {
+                let (_, _, socket) = apertura.partes();
+                self.socket.store(socket, Ordering::Release);
+                Some(apertura)
+            }
             Err(e) => {
                 println!("🔌 [UDS] Apertura del primer socket de la era {} ignorada por el puente: {e}", self.era);
                 self.socket.store(self.puente.socket(), Ordering::Release);
+                None
             }
         }
     }
 
-    fn reconcile_after_reconnect(&self) {
+    fn perdida_legacy_de_reader<R>(
+        &self,
+        reader: &ReaderConOrigen<R>,
+    ) -> Result<(), crate::puente_cuenta::Rechazo> {
+        match reader.origen.as_ref() {
+            Some(origen) => self.puente.perdida_socket_de_apertura(&origen.apertura),
+            None => self.puente.perdida_socket(self.era),
+        }
+    }
+
+    fn reconcile_after_reconnect(&self) -> Option<TestigoAperturaSocket> {
         // V3 (P1.2): con la era de este streamer; la de una era vieja no
         // toca la caché de la vigente.
-        if let Err(e) = self.puente.reconexion(self.era) {
+        let apertura = self.puente.abrir_socket_con_testigo(self.era);
+        if let Err(e) = &apertura {
             println!("🔌 [UDS] Reconexión de la era {} ignorada por el puente: {e}", self.era);
         }
-        // V4B: los eventos de aquí en adelante son del socket nuevo.
+        // V4B: conservar el registro legacy. Esta muestra no da procedencia F7.
         self.socket.store(self.puente.socket(), Ordering::Release);
         quantum_arena::protection_health::mark_dirty();
         println!("🔄 [UDS] Reconectado — reconciliation pendiente: el watchdog de 60s cubrirá el gap (protection_dirty forzará auditoría en ≤5s)");
+        apertura.ok()
     }
 
     /// Rutea según bytes crudos del WebSocket.
@@ -449,10 +603,15 @@ impl UserDataStreamer {
 
     /// Rutea según el campo `e` (tipo de evento).
     pub(crate) fn route_event(&self, text: &str) {
-        self.route_event_con_captura(text, None);
+        self.route_event_con_captura(text, None, None);
     }
 
-    fn route_event_con_captura(&self, text: &str, captura: Option<&mut CapturaUds>) {
+    fn route_event_con_captura(
+        &self,
+        text: &str,
+        captura: Option<&mut CapturaUds>,
+        origen_reader: Option<&OrigenReaderF7>,
+    ) {
         #[derive(Deserialize)]
         struct EventType {
             #[serde(default)]
@@ -469,7 +628,7 @@ impl UserDataStreamer {
                 }
                 self.on_account_update(text);
             }
-            "ALGO_UPDATE" => self.on_algo_update(text),
+            "ALGO_UPDATE" => self.on_algo_update(text, origen_reader),
             "listenKeyExpired" => self.on_listen_key_expired(),
             _ => {}
         }
@@ -486,7 +645,7 @@ impl UserDataStreamer {
     ///
     /// Parseo defensivo por Value con alias corto/largo: el payload exacto
     /// del WS no está documentado inline y no se puede asumir el naming.
-    fn on_algo_update(&self, text: &str) {
+    fn on_algo_update(&self, text: &str, origen_reader: Option<&OrigenReaderF7>) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
             return;
         };
@@ -552,6 +711,12 @@ impl UserDataStreamer {
                 );
             }
             _ => {} // NEW y transiciones internas: silencio (spam por bracket)
+        }
+        if let Some(vinculo) = parsear_vinculo_orden_algo(text) {
+            match origen_reader {
+                Some(origen) => self.sink.on_algo_order_link_con_origen(&vinculo, origen),
+                None => self.sink.on_algo_order_link(&vinculo),
+            }
         }
     }
 
@@ -1535,6 +1700,151 @@ fn escribir_linea_captura_uds(
 }
 
 #[cfg(test)]
+mod pruebas_binding_reader_f7 {
+    use super::{abrir_y_dividir, OrigenReaderF7};
+    use crate::puente_cuenta::{PuenteCuenta, Rechazo};
+    use std::cell::Cell;
+
+    #[test]
+    fn conserva_lector_y_testigo_por_apertura() {
+        let sesion = 7;
+        let puente = PuenteCuenta::con_sesion(sesion);
+        let era = puente.era();
+        let inicial = puente.socket();
+        let conectar = |stream| {
+            let pasos = Cell::new(0);
+            let par = abrir_y_dividir(
+                stream,
+                || {
+                    assert_eq!(pasos.replace(1), 0);
+                    Some(puente.abrir_socket_con_testigo(era).expect("alta vigente"))
+                },
+                |partes| {
+                    assert_eq!(pasos.replace(2), 1);
+                    partes
+                },
+            );
+            assert_eq!(pasos.get(), 2);
+            par
+        };
+
+        let (write_a, lector_a) = conectar(("write-A", "frame-A"));
+        let (write_b, lector_b) = conectar(("write-B", "frame-B"));
+        let pid = std::process::id();
+        assert_eq!((write_a, lector_a.read), ("write-A", "frame-A"));
+        assert_eq!((write_b, lector_b.read), ("write-B", "frame-B"));
+        assert_eq!(
+            lector_a.origen.as_ref().map(OrigenReaderF7::partes),
+            Some((pid, era, sesion, inicial + 1)),
+        );
+        assert_eq!(
+            lector_b.origen.as_ref().map(OrigenReaderF7::partes),
+            Some((pid, era, sesion, inicial + 2)),
+        );
+        assert_eq!(puente.socket(), inicial + 2);
+    }
+
+    #[test]
+    fn fallback_conserva_reader_sin_reetiquetar() {
+        let puente = PuenteCuenta::con_sesion(7);
+        let era = puente.era();
+        let vigente = puente.abrir_socket(era).expect("alta legacy vigente");
+        let (write, lector) = abrir_y_dividir(
+            ("write-fallback", "frame-fallback"),
+            || match puente.abrir_socket_con_testigo(era + 1) {
+                Err(Rechazo::OtraEra) => None,
+                _ => panic!("el alta ajena debía devolver OtraEra"),
+            },
+            |partes| partes,
+        );
+        assert_eq!((write, lector.read), ("write-fallback", "frame-fallback"));
+        assert!(lector.origen.is_none());
+        assert_eq!(puente.socket(), vigente);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_vinculo_orden_algo {
+    use super::*;
+
+    #[derive(Default)]
+    struct Captura(std::sync::Mutex<Vec<VinculoOrdenAlgo>>);
+
+    impl AccountSink for Captura {
+        fn on_capital(&self, _: f64) {}
+        fn on_positions(&self, _: &[RemotePosition]) {}
+        fn on_bracket_close(&self, _: &crate::trade_accounting::BracketClose) {}
+
+        fn on_algo_order_link(&self, vinculo: &VinculoOrdenAlgo) {
+            self.0.lock().unwrap().push(vinculo.clone());
+        }
+    }
+
+    #[test]
+    fn algo_update_entrega_id_nativo_exacto_al_sink() {
+        let sink = Arc::new(Captura::default());
+        let streamer = UserDataStreamer::new(
+            BinanceClient::new("fixture".into(), true),
+            Arc::new(OrderRegistry::new()),
+        )
+        .with_sink(sink.clone());
+        streamer.dispatch(
+            br#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":2148719,"ai":"9007199254740993","X":"TRIGGERED"}}"#,
+        );
+        assert_eq!(
+            sink.0.lock().unwrap().as_slice(),
+            &[VinculoOrdenAlgo {
+                symbol: "BTCUSDT".into(),
+                client_algo_id: "bot_TP".into(),
+                algo_id: 2148719,
+                actual_order_id: 9007199254740993,
+            }]
+        );
+    }
+
+    #[test]
+    fn algo_update_omite_ausencias_y_no_infiere_desde_otro_id() {
+        for evento in [
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"X":"NEW"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","ai":"102"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":""}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":0}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":null}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"i":102}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","c":"bot_TP","aid":71,"ai":"102"}}"#,
+        ] {
+            assert!(parsear_vinculo_orden_algo(evento).is_none(), "{evento}");
+        }
+    }
+
+    #[test]
+    fn algo_update_rechaza_alias_conflictivos_y_claves_repetidas() {
+        for evento in [
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"algoId":72,"ai":"102"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":"102","actualOrderId":"103"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":"102","ai":"103"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":"18446744073709551616"}}"#,
+            r#"{"e":"ALGO_UPDATE","o":{"s":"BTCUSDT","caid":"bot_TP","aid":71,"ai":102.0}}"#,
+        ] {
+            assert!(parsear_vinculo_orden_algo(evento).is_none(), "{evento}");
+        }
+    }
+
+    #[test]
+    fn algo_update_solo_corresponde_a_la_orden_real_del_mismo_simbolo() {
+        let vinculo = parsear_vinculo_orden_algo(
+            r#"{"e":"ALGO_UPDATE","o":{"symbol":"BTCUSDT","clientAlgoId":"bot_TP","algoId":"71","actualOrderId":102}}"#,
+        )
+        .unwrap();
+
+        assert!(vinculo.coincide_con_orden("BTCUSDT", 102));
+        assert!(!vinculo.coincide_con_orden("BTCUSDT", 103));
+        assert!(!vinculo.coincide_con_orden("BTCUSDT", 71));
+        assert!(!vinculo.coincide_con_orden("ETHUSDT", 102));
+    }
+}
+
+#[cfg(test)]
 mod pruebas_captura_uds {
     use super::*;
 
@@ -1899,7 +2209,7 @@ mod tests {
         );
         assert_eq!(streamer.puente().posiciones_en_cache(), 2);
 
-        streamer.reconcile_after_reconnect();
+        let _ = streamer.reconcile_after_reconnect();
 
         // V3 (P1.3): la evidencia se conserva (marcada incompleta), no se borra.
         assert_eq!(
@@ -2059,5 +2369,101 @@ mod tests {
             assert_eq!(closes[0].fees, commission);
             assert!(closes[0].fees.is_finite());
         }
+    }
+}
+
+#[cfg(test)]
+mod regresiones_cierre_fallback_uds_f7 {
+    use super::{abrir_y_dividir, BinanceClient, OrderRegistry, UserDataStreamer};
+    use crate::puente_cuenta::{PuenteCuenta, Rechazo};
+    use std::sync::Arc;
+
+    fn streamer_local(puente: &Arc<PuenteCuenta>) -> UserDataStreamer {
+        UserDataStreamer::new(
+            BinanceClient::new("fixture".into(), true),
+            Arc::new(OrderRegistry::new()),
+        )
+        .with_puente(Arc::clone(puente))
+    }
+
+    /// El caso que motiva F7: el lector A termina tarde, con B ya abierto.
+    #[test]
+    fn perdida_tardia_de_un_reader_con_testigo_no_cierra_el_socket_nuevo() {
+        let puente = Arc::new(PuenteCuenta::con_sesion(7));
+        let streamer = streamer_local(&puente);
+        let conectar = || {
+            let alta = || streamer.primer_socket_abierto_con_testigo();
+            abrir_y_dividir((), alta, |()| ((), ())).1
+        };
+        let reader_a = conectar();
+        let socket_a = puente.socket();
+        let reader_b = conectar();
+        let socket_b = puente.socket();
+        assert!(reader_a.origen.is_some() && reader_b.origen.is_some());
+        assert_eq!(socket_b, socket_a + 1);
+
+        assert_eq!(
+            streamer.perdida_legacy_de_reader(&reader_a),
+            Err(Rechazo::OtroSocket {
+                socket: socket_a,
+                vigente: socket_b
+            })
+        );
+        assert_eq!(puente.socket(), socket_b, "B sigue siendo el vigente");
+
+        streamer
+            .perdida_legacy_de_reader(&reader_b)
+            .expect("la pérdida de B sí se aplica");
+        assert_eq!(puente.socket(), socket_b + 1);
+        assert!(puente.veta_entradas(), "sin socket no hay entradas");
+    }
+
+    #[test]
+    fn reader_sin_testigo_de_era_vigente_aplica_la_perdida_legacy() {
+        let puente = Arc::new(PuenteCuenta::con_sesion(7));
+        let streamer = streamer_local(&puente);
+        puente
+            .abrir_socket_con_testigo(puente.era())
+            .expect("socket abierto para la pérdida legacy");
+        let socket = puente.socket();
+        let (_, reader) = abrir_y_dividir((), || None, |()| ((), ()));
+        assert!(reader.origen.is_none());
+
+        streamer
+            .perdida_legacy_de_reader(&reader)
+            .expect("la pérdida legacy pertenece a la era vigente");
+        assert_eq!(puente.socket(), socket + 1);
+    }
+
+    #[test]
+    fn reader_sin_testigo_de_era_saliente_no_cierra_el_socket_nuevo() {
+        let puente = Arc::new(PuenteCuenta::con_sesion(7));
+        let saliente = streamer_local(&puente);
+        let era_saliente = puente.era();
+        let (_, era_nueva) = puente.relevar_sesion(|| ((), Some(8)));
+        let era_nueva = era_nueva.expect("relevo a una nueva era");
+        assert_ne!(era_nueva, era_saliente);
+        puente
+            .abrir_socket_con_testigo(era_nueva)
+            .expect("socket nuevo de la era vigente");
+        let socket_nuevo = puente.socket();
+
+        let (_, reader) = abrir_y_dividir(
+            (),
+            || {
+                assert!(matches!(
+                    puente.abrir_socket_con_testigo(era_saliente),
+                    Err(Rechazo::OtraEra)
+                ));
+                None
+            },
+            |()| ((), ()),
+        );
+        assert!(reader.origen.is_none());
+        assert!(matches!(
+            saliente.perdida_legacy_de_reader(&reader),
+            Err(Rechazo::OtraEra)
+        ));
+        assert_eq!(puente.socket(), socket_nuevo);
     }
 }
