@@ -149,7 +149,10 @@ mod qra_capital_v4d_primer_socket {
         assert!(HOST.contains("puente_cuenta.vincular_publicador"));
         assert!(HOST.contains("arena.capital_incompleto.store(!suelto, Ordering::Release)"));
         assert!(OMS.contains("if arena.capital_incompleto.load(Ordering::Acquire)"));
-        assert!(STREAM.contains("let ws_stream = match connect_async(url.as_str()).await"));
+        // F7 (ancla adaptada): el handshake entrega el reader con su testigo.
+        assert!(
+            STREAM.contains("let (_write, mut reader) = match connect_async(url.as_str()).await")
+        );
     }
 }
 

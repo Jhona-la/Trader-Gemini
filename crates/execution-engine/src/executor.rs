@@ -9703,12 +9703,26 @@ mod tests_lote19 {
 
     #[test]
     fn cl216_ningun_host_rest_escrito_a_mano_en_produccion() {
-        for (nombre, fuente) in [
-            ("executor.rs", include_str!("executor.rs")),
-            ("user_data_stream.rs", include_str!("user_data_stream.rs")),
+        // El corte debe dejar dentro lo último de producción: un módulo de
+        // pruebas intercalado antes dejaría el resto del archivo sin vigilar.
+        for (nombre, fuente, ultimo) in [
+            (
+                "executor.rs",
+                include_str!("executor.rs"),
+                "impl Drop for Cupo<",
+            ),
+            (
+                "user_data_stream.rs",
+                include_str!("user_data_stream.rs"),
+                "fn escribir_linea_captura_uds(",
+            ),
         ] {
             let prod = produccion(fuente);
             assert!(prod.len() < fuente.len(), "{nombre}: sin corte de pruebas");
+            assert!(
+                prod.contains(ultimo),
+                "{nombre}: pruebas antes de `{ultimo}`"
+            );
             for host in ["fapi.binance.com", "testnet.binancefuture.com"] {
                 let lineas: Vec<&str> = prod.lines().filter(|l| l.contains(host)).collect();
                 assert!(

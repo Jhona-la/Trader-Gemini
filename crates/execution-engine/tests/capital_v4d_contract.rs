@@ -177,8 +177,12 @@ fn v4d_p1a_fuente_start_marca_sin_socket_antes_de_esperar_y_el_handshake_lo_abre
     assert!(marca < espera, "antes de la primera espera");
     let rama = &start[start.find("if connected_once {").unwrap()..];
     let rama = &rama[..rama.find("connected_once = true;").unwrap()];
-    assert!(rama.contains("self.reconcile_after_reconnect();"));
-    assert!(rama.contains("self.primer_socket_abierto();"), "el primer handshake abre el socket en el puente");
+    // F7 (ancla adaptada): las dos ramas devuelven el testigo de su apertura.
+    assert!(rama.contains("self.reconcile_after_reconnect()"));
+    assert!(
+        rama.contains("self.primer_socket_abierto_con_testigo()"),
+        "el primer handshake abre el socket en el puente"
+    );
     let host = include_str!("../../../src/bin/god_engine.rs");
     assert_eq!(host.matches("streamer.start().await").count(), 2, "demo y mainnet arrancan por start()");
 }
@@ -213,9 +217,15 @@ fn v4d_p1a_deuda_socket_abierto_y_mudo_deberia_vetar() {
     // Fuente: el lazo real lee con esa vigencia, y un socket mudo sale del lazo y
     // marca la perdida antes de la pausa.
     let src = include_str!("../src/user_data_stream.rs").replace("\r\n", "\n");
-    let lazo = &src[src.find("let msg = match siguiente_frame(&mut read, VIGENCIA_LISTEN_KEY).await").expect("lazo con plazo")..];
-    let rama_mudo = lazo.find("SiguienteFrame::Mudo =>").expect("rama del socket mudo");
-    let perdida = lazo.find("self.puente.perdida_socket(self.era)").expect("perdida al salir del lazo");
+    let lazo = &src[src
+        .find("let msg = match siguiente_frame(&mut reader.read, VIGENCIA_LISTEN_KEY).await")
+        .expect("lazo con plazo")..];
+    let rama_mudo = lazo
+        .find("SiguienteFrame::Mudo =>")
+        .expect("rama del socket mudo");
+    let perdida = lazo
+        .find("self.perdida_legacy_de_reader(&reader)")
+        .expect("perdida al salir del lazo");
     let pausa = lazo.find("Desconectado. Reanudando").expect("pausa");
     assert!(rama_mudo < perdida && perdida < pausa);
     // Y la perdida veta las entradas.

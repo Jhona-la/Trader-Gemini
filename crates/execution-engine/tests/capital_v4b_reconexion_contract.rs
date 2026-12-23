@@ -355,14 +355,26 @@ fn v4b_contrato_de_fuente_del_streamer() {
     let src = include_str!("../src/user_data_stream.rs").replace("\r\n", "\n");
     // El veto empieza al perder el socket: antes de la pausa de reconexión.
     // V4E (ancla adaptada): el lazo de lectura ahora lee con plazo (socket mudo).
-    let lazo = &src[src.find("let msg = match siguiente_frame(&mut read, VIGENCIA_LISTEN_KEY).await").unwrap()..];
-    let perdida = lazo.find("self.puente.perdida_socket(self.era)").expect("pérdida al salir del lazo");
+    // F7 (ancla adaptada): la pérdida se aplica con el testigo del propio reader.
+    let lazo = &src[src
+        .find("let msg = match siguiente_frame(&mut reader.read, VIGENCIA_LISTEN_KEY).await")
+        .unwrap()..];
+    let perdida = lazo
+        .find("self.perdida_legacy_de_reader(&reader)")
+        .expect("pérdida al salir del lazo");
     let pausa = lazo.find("Desconectado. Reanudando").unwrap();
     assert!(perdida < pausa, "la pérdida se marca antes de la pausa");
+    // Con testigo, sólo cierra su apertura; sin testigo, la era del streamer.
+    let cierre = &src[src.find("fn perdida_legacy_de_reader<").unwrap()..];
+    let cierre = &cierre[..cierre.find("fn reconcile_after_reconnect").unwrap()];
+    assert!(
+        cierre.contains("Some(origen) => self.puente.perdida_socket_de_apertura(&origen.apertura)")
+    );
+    assert!(cierre.contains("None => self.puente.perdida_socket(self.era)"));
     // La reconexión abre un socket nuevo y el streamer lo adopta.
     let rec = &src[src.find("fn reconcile_after_reconnect").unwrap()..];
     let rec = &rec[..rec.find("pub fn dispatch").unwrap()];
-    assert!(rec.contains("self.puente.reconexion(self.era)"));
+    assert!(rec.contains("let apertura = self.puente.abrir_socket_con_testigo(self.era);"));
     assert!(rec.contains("self.socket.store(self.puente.socket()"));
     // T y E se conservan; el evento va con su socket.
     assert!(src.contains("let hora_evento = ev.event_time"));

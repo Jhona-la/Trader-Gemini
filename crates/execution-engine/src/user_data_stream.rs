@@ -83,9 +83,17 @@ pub struct VinculoOrdenAlgo {
     pub symbol: String,
     #[serde(rename = "caid", alias = "clientAlgoId")]
     pub client_algo_id: String,
-    #[serde(rename = "aid", alias = "algoId", deserialize_with = "id_nativo_positivo")]
+    #[serde(
+        rename = "aid",
+        alias = "algoId",
+        deserialize_with = "id_nativo_positivo"
+    )]
     pub algo_id: u64,
-    #[serde(rename = "ai", alias = "actualOrderId", deserialize_with = "id_nativo_positivo")]
+    #[serde(
+        rename = "ai",
+        alias = "actualOrderId",
+        deserialize_with = "id_nativo_positivo"
+    )]
     pub actual_order_id: u64,
 }
 
@@ -109,7 +117,9 @@ where
 
     let id = match Id::deserialize(deserializer)? {
         Id::Numero(numero) => Some(numero),
-        Id::Texto(texto) if !texto.is_empty() && texto.bytes().all(|byte| byte.is_ascii_digit()) => {
+        Id::Texto(texto)
+            if !texto.is_empty() && texto.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
             texto.parse::<u64>().ok()
         }
         Id::Texto(_) => None,
@@ -180,70 +190,6 @@ fn abrir_y_dividir<S, W, R>(
             origen: apertura.map(OrigenReaderF7::desde_apertura),
         },
     )
-}
-
-#[cfg(test)]
-mod pruebas_binding_reader_f7 {
-    use super::{abrir_y_dividir, OrigenReaderF7};
-    use crate::puente_cuenta::{PuenteCuenta, Rechazo};
-    use std::cell::Cell;
-
-    #[test]
-    fn conserva_lector_y_testigo_por_apertura() {
-        let sesion = 7;
-        let puente = PuenteCuenta::con_sesion(sesion);
-        let era = puente.era();
-        let inicial = puente.socket();
-        let conectar = |stream| {
-            let pasos = Cell::new(0);
-            let par = abrir_y_dividir(
-                stream,
-                || {
-                    assert_eq!(pasos.replace(1), 0);
-                    Some(puente.abrir_socket_con_testigo(era).expect("alta vigente"))
-                },
-                |partes| {
-                    assert_eq!(pasos.replace(2), 1);
-                    partes
-                },
-            );
-            assert_eq!(pasos.get(), 2);
-            par
-        };
-
-        let (write_a, lector_a) = conectar(("write-A", "frame-A"));
-        let (write_b, lector_b) = conectar(("write-B", "frame-B"));
-        let pid = std::process::id();
-        assert_eq!((write_a, lector_a.read), ("write-A", "frame-A"));
-        assert_eq!((write_b, lector_b.read), ("write-B", "frame-B"));
-        assert_eq!(
-            lector_a.origen.as_ref().map(OrigenReaderF7::partes),
-            Some((pid, era, sesion, inicial + 1)),
-        );
-        assert_eq!(
-            lector_b.origen.as_ref().map(OrigenReaderF7::partes),
-            Some((pid, era, sesion, inicial + 2)),
-        );
-        assert_eq!(puente.socket(), inicial + 2);
-    }
-
-    #[test]
-    fn fallback_conserva_reader_sin_reetiquetar() {
-        let puente = PuenteCuenta::con_sesion(7);
-        let era = puente.era();
-        let vigente = puente.abrir_socket(era).expect("alta legacy vigente");
-        let (write, lector) = abrir_y_dividir(
-            ("write-fallback", "frame-fallback"),
-            || match puente.abrir_socket_con_testigo(era + 1) {
-                Err(Rechazo::OtraEra) => None,
-                _ => panic!("el alta ajena debía devolver OtraEra"),
-            },
-            |partes| partes,
-        );
-        assert_eq!((write, lector.read), ("write-fallback", "frame-fallback"));
-        assert!(lector.origen.is_none());
-        assert_eq!(puente.socket(), vigente);
-    }
 }
 
 /// Interfaz del host para eventos de cuenta. El motor implementa esto para
@@ -530,7 +476,11 @@ impl UserDataStreamer {
                 match msg {
                     Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
                         espera.datos_recibidos();
-                        self.route_event_con_captura(&text, captura.as_mut(), reader.origen.as_ref());
+                        self.route_event_con_captura(
+                            &text,
+                            captura.as_mut(),
+                            reader.origen.as_ref(),
+                        );
                         // D-198: Salida inmediata tras procesar listenKeyExpired para no colgar en read.next()
                         if self.expired_flag.swap(false, Ordering::Relaxed) {
                             println!("🔄 [USER-STREAM] listenKeyExpired recibido y procesado: cerrando WebSocket inmediatamente para renovación.");
@@ -621,7 +571,10 @@ impl UserDataStreamer {
         }
     }
 
-    fn perdida_legacy_de_reader<R>(&self, reader: &ReaderConOrigen<R>) -> Result<(), crate::puente_cuenta::Rechazo> {
+    fn perdida_legacy_de_reader<R>(
+        &self,
+        reader: &ReaderConOrigen<R>,
+    ) -> Result<(), crate::puente_cuenta::Rechazo> {
         match reader.origen.as_ref() {
             Some(origen) => self.puente.perdida_socket_de_apertura(&origen.apertura),
             None => self.puente.perdida_socket(self.era),
@@ -1747,6 +1700,70 @@ fn escribir_linea_captura_uds(
 }
 
 #[cfg(test)]
+mod pruebas_binding_reader_f7 {
+    use super::{abrir_y_dividir, OrigenReaderF7};
+    use crate::puente_cuenta::{PuenteCuenta, Rechazo};
+    use std::cell::Cell;
+
+    #[test]
+    fn conserva_lector_y_testigo_por_apertura() {
+        let sesion = 7;
+        let puente = PuenteCuenta::con_sesion(sesion);
+        let era = puente.era();
+        let inicial = puente.socket();
+        let conectar = |stream| {
+            let pasos = Cell::new(0);
+            let par = abrir_y_dividir(
+                stream,
+                || {
+                    assert_eq!(pasos.replace(1), 0);
+                    Some(puente.abrir_socket_con_testigo(era).expect("alta vigente"))
+                },
+                |partes| {
+                    assert_eq!(pasos.replace(2), 1);
+                    partes
+                },
+            );
+            assert_eq!(pasos.get(), 2);
+            par
+        };
+
+        let (write_a, lector_a) = conectar(("write-A", "frame-A"));
+        let (write_b, lector_b) = conectar(("write-B", "frame-B"));
+        let pid = std::process::id();
+        assert_eq!((write_a, lector_a.read), ("write-A", "frame-A"));
+        assert_eq!((write_b, lector_b.read), ("write-B", "frame-B"));
+        assert_eq!(
+            lector_a.origen.as_ref().map(OrigenReaderF7::partes),
+            Some((pid, era, sesion, inicial + 1)),
+        );
+        assert_eq!(
+            lector_b.origen.as_ref().map(OrigenReaderF7::partes),
+            Some((pid, era, sesion, inicial + 2)),
+        );
+        assert_eq!(puente.socket(), inicial + 2);
+    }
+
+    #[test]
+    fn fallback_conserva_reader_sin_reetiquetar() {
+        let puente = PuenteCuenta::con_sesion(7);
+        let era = puente.era();
+        let vigente = puente.abrir_socket(era).expect("alta legacy vigente");
+        let (write, lector) = abrir_y_dividir(
+            ("write-fallback", "frame-fallback"),
+            || match puente.abrir_socket_con_testigo(era + 1) {
+                Err(Rechazo::OtraEra) => None,
+                _ => panic!("el alta ajena debía devolver OtraEra"),
+            },
+            |partes| partes,
+        );
+        assert_eq!((write, lector.read), ("write-fallback", "frame-fallback"));
+        assert!(lector.origen.is_none());
+        assert_eq!(puente.socket(), vigente);
+    }
+}
+
+#[cfg(test)]
 mod pruebas_vinculo_orden_algo {
     use super::*;
 
@@ -2355,7 +2372,6 @@ mod tests {
     }
 }
 
-// Insertar como módulo hijo de user_data_stream.rs en el candidato fijado.
 #[cfg(test)]
 mod regresiones_cierre_fallback_uds_f7 {
     use super::{abrir_y_dividir, BinanceClient, OrderRegistry, UserDataStreamer};
@@ -2368,6 +2384,38 @@ mod regresiones_cierre_fallback_uds_f7 {
             Arc::new(OrderRegistry::new()),
         )
         .with_puente(Arc::clone(puente))
+    }
+
+    /// El caso que motiva F7: el lector A termina tarde, con B ya abierto.
+    #[test]
+    fn perdida_tardia_de_un_reader_con_testigo_no_cierra_el_socket_nuevo() {
+        let puente = Arc::new(PuenteCuenta::con_sesion(7));
+        let streamer = streamer_local(&puente);
+        let conectar = || {
+            let alta = || streamer.primer_socket_abierto_con_testigo();
+            abrir_y_dividir((), alta, |()| ((), ())).1
+        };
+        let reader_a = conectar();
+        let socket_a = puente.socket();
+        let reader_b = conectar();
+        let socket_b = puente.socket();
+        assert!(reader_a.origen.is_some() && reader_b.origen.is_some());
+        assert_eq!(socket_b, socket_a + 1);
+
+        assert_eq!(
+            streamer.perdida_legacy_de_reader(&reader_a),
+            Err(Rechazo::OtroSocket {
+                socket: socket_a,
+                vigente: socket_b
+            })
+        );
+        assert_eq!(puente.socket(), socket_b, "B sigue siendo el vigente");
+
+        streamer
+            .perdida_legacy_de_reader(&reader_b)
+            .expect("la pérdida de B sí se aplica");
+        assert_eq!(puente.socket(), socket_b + 1);
+        assert!(puente.veta_entradas(), "sin socket no hay entradas");
     }
 
     #[test]

@@ -2047,7 +2047,10 @@ impl PuenteCuenta {
     }
 
     /// Abre exactamente una vez y devuelve la identidad bajo la misma guarda.
-    pub(crate) fn abrir_socket_con_testigo(&self, era: u64) -> Result<TestigoAperturaSocket, Rechazo> {
+    pub(crate) fn abrir_socket_con_testigo(
+        &self,
+        era: u64,
+    ) -> Result<TestigoAperturaSocket, Rechazo> {
         let mut e = self.estado();
         self.vigente(&e, era)?;
         e.socket += 1;
@@ -2086,10 +2089,16 @@ impl PuenteCuenta {
         let mut e = self.estado();
         self.vigente(&e, era)?;
         if e.sesion != sesion {
-            return Err(Rechazo::OtraSesion { sesion, vigente: e.sesion });
+            return Err(Rechazo::OtraSesion {
+                sesion,
+                vigente: e.sesion,
+            });
         }
         if e.socket != socket {
-            return Err(Rechazo::OtroSocket { socket, vigente: e.socket });
+            return Err(Rechazo::OtroSocket {
+                socket,
+                vigente: e.socket,
+            });
         }
         self.cerrar_socket(&mut e, "PerdidaSocket");
         self.notificar(&e);
@@ -4822,7 +4831,9 @@ mod pruebas_cierre_legacy_por_apertura {
             assert!(!estado.socket_cerrado);
         }
 
-        puente.perdida_socket_de_apertura(&b).expect("pérdida de B vigente");
+        puente
+            .perdida_socket_de_apertura(&b)
+            .expect("pérdida de B vigente");
         let estado = puente.estado();
         assert_eq!(estado.socket, socket_b + 1);
         assert!(estado.socket_cerrado);
@@ -4852,7 +4863,13 @@ mod regresiones_cierre_otra_sesion_f7 {
         let antes = {
             let estado = puente.estado();
             assert!(!estado.socket_cerrado);
-            (estado.era, estado.sesion, estado.socket, estado.generacion, estado.ancla)
+            (
+                estado.era,
+                estado.sesion,
+                estado.socket,
+                estado.generacion,
+                estado.ancla,
+            )
         };
 
         assert!(matches!(
@@ -4864,7 +4881,13 @@ mod regresiones_cierre_otra_sesion_f7 {
         ));
         let estado = puente.estado();
         assert_eq!(
-            (estado.era, estado.sesion, estado.socket, estado.generacion, estado.ancla),
+            (
+                estado.era,
+                estado.sesion,
+                estado.socket,
+                estado.generacion,
+                estado.ancla
+            ),
             antes
         );
         assert!(!estado.socket_cerrado);
