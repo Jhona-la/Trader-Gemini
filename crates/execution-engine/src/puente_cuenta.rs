@@ -438,6 +438,20 @@ impl Ticket {
     }
 }
 
+/// Identidad del nuevo socket registrada en la propia apertura del puente.
+pub(crate) struct TestigoAperturaSocket {
+    era: u64,
+    sesion: u64,
+    socket: u64,
+}
+
+impl TestigoAperturaSocket {
+    /// Tupla (era, sesión OMS, número del socket de esta apertura).
+    pub(crate) fn partes(&self) -> (u64, u64, u64) {
+        (self.era, self.sesion, self.socket)
+    }
+}
+
 /// Por qué no se aceptó una observación.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rechazo {
@@ -2028,6 +2042,12 @@ impl PuenteCuenta {
 
     /// Como [`reconexion`](Self::reconexion); devuelve el número del socket nuevo.
     pub fn abrir_socket(&self, era: u64) -> Result<u64, Rechazo> {
+        let (_, _, socket) = self.abrir_socket_con_testigo(era)?.partes();
+        Ok(socket)
+    }
+
+    /// Abre exactamente una vez y devuelve la identidad bajo la misma guarda.
+    pub(crate) fn abrir_socket_con_testigo(&self, era: u64) -> Result<TestigoAperturaSocket, Rechazo> {
         let mut e = self.estado();
         self.vigente(&e, era)?;
         e.socket += 1;
@@ -2039,7 +2059,11 @@ impl PuenteCuenta {
         self.cambio_de_cartera(&mut e);
         self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Reabre);
         self.notificar(&e);
-        Ok(e.socket)
+        Ok(TestigoAperturaSocket {
+            era: e.era,
+            sesion: e.sesion,
+            socket: e.socket,
+        })
     }
 
     /// V4B: el socket del stream de la era `era` se perdió (fin del lazo de
@@ -2049,6 +2073,24 @@ impl PuenteCuenta {
     pub fn perdida_socket(&self, era: u64) -> Result<(), Rechazo> {
         let mut e = self.estado();
         self.vigente(&e, era)?;
+        self.cerrar_socket(&mut e, "PerdidaSocket");
+        self.notificar(&e);
+        Ok(())
+    }
+
+    pub(crate) fn perdida_socket_de_apertura(
+        &self,
+        apertura: &TestigoAperturaSocket,
+    ) -> Result<(), Rechazo> {
+        let (era, sesion, socket) = apertura.partes();
+        let mut e = self.estado();
+        self.vigente(&e, era)?;
+        if e.sesion != sesion {
+            return Err(Rechazo::OtraSesion { sesion, vigente: e.sesion });
+        }
+        if e.socket != socket {
+            return Err(Rechazo::OtroSocket { socket, vigente: e.socket });
+        }
         self.cerrar_socket(&mut e, "PerdidaSocket");
         self.notificar(&e);
         Ok(())
@@ -3930,6 +3972,61 @@ pub fn margen_en_activo(simbolo: &str, ma: Option<&str>, activo: &str) -> bool {
 #[cfg(test)]
 mod cartera2a_tests {
     use super::*;
+
+    // Unidad candidata para el módulo existente puente_cuenta::cartera2a_tests.
+    #[test]
+    fn f7_testigo_no_sigue_socket_actual() {
+        use super::{PuenteCuenta, Rechazo};
+
+        let sesion = 7_u64;
+        let puente = PuenteCuenta::con_sesion(sesion);
+        let era = puente.era();
+        let inicial = puente.socket();
+
+        let primero = puente
+            .abrir_socket_con_testigo(era)
+            .expect("la primera apertura en su era debe entregar un testigo");
+        let esperado = (era, sesion, inicial + 1);
+        assert_eq!(primero.partes(), esperado);
+        {
+            let estado = puente.estado();
+            assert_eq!(estado.socket, inicial + 1);
+            assert!(!estado.socket_cerrado);
+            assert!(estado.cartera_corte);
+        }
+
+        let segundo = puente
+            .abrir_socket(era)
+            .expect("el wrapper legacy debe entregar el número de su apertura");
+        assert_eq!(segundo, inicial + 2);
+        assert_eq!(puente.socket(), segundo);
+        assert_eq!(primero.partes(), esperado);
+
+        let rechazo = puente.abrir_socket_con_testigo(era + 1);
+        assert!(matches!(rechazo, Err(Rechazo::OtraEra)));
+        assert_eq!(puente.socket(), segundo);
+        assert_eq!(primero.partes(), esperado);
+
+        puente
+            .perdida_socket(era)
+            .expect("el corte vigente debe cerrar el socket");
+        let cerrado = segundo + 1;
+        {
+            let estado = puente.estado();
+            assert_eq!(estado.socket, cerrado);
+            assert!(estado.socket_cerrado);
+        }
+        puente
+            .reconexion(era)
+            .expect("el wrapper legacy debe reabrir el socket");
+        {
+            let estado = puente.estado();
+            assert_eq!(estado.socket, cerrado + 1);
+            assert!(!estado.socket_cerrado);
+            assert!(estado.cartera_corte);
+        }
+        assert_eq!(primero.partes(), esperado);
+    }
     use ::execution_engine::colateral_index::{CatalogoColateral, OrigenPrecio, PrecioColateral};
     use std::time::{Duration, Instant};
 
@@ -4697,5 +4794,79 @@ mod cartera2c_tests {
         let o_nan = p3.observacion_cartera(&catalogo_con_pares()).expect("obs");
         assert!(!o_nan.completa);
         assert!(mismo_saldo(equity_de(&o_nan), 26_000.0));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_cierre_legacy_por_apertura {
+    use super::{PuenteCuenta, Rechazo};
+
+    #[test]
+    fn salida_tardia_de_a_no_cierra_b_en_misma_era() {
+        let puente = PuenteCuenta::con_sesion(7);
+        let era = puente.era();
+        let a = puente.abrir_socket_con_testigo(era).expect("apertura A");
+        let b = puente.abrir_socket_con_testigo(era).expect("apertura B");
+        let (_, _, socket_a) = a.partes();
+        let (_, _, socket_b) = b.partes();
+        assert_eq!(socket_b, socket_a + 1);
+
+        let tardio = puente.perdida_socket_de_apertura(&a);
+        assert!(matches!(
+            tardio,
+            Err(Rechazo::OtroSocket { socket, vigente }) if socket == socket_a && vigente == socket_b
+        ));
+        {
+            let estado = puente.estado();
+            assert_eq!(estado.socket, socket_b);
+            assert!(!estado.socket_cerrado);
+        }
+
+        puente.perdida_socket_de_apertura(&b).expect("pérdida de B vigente");
+        let estado = puente.estado();
+        assert_eq!(estado.socket, socket_b + 1);
+        assert!(estado.socket_cerrado);
+    }
+}
+
+// Insertar como módulo hijo de puente_cuenta.rs en el candidato fijado.
+#[cfg(test)]
+mod regresiones_cierre_otra_sesion_f7 {
+    use super::{PuenteCuenta, Rechazo};
+
+    #[test]
+    fn perdida_de_otra_sesion_no_cierra_el_socket_vigente() {
+        let puente = PuenteCuenta::con_sesion(7);
+        let otro_puente = PuenteCuenta::con_sesion(8);
+        let vigente = puente
+            .abrir_socket_con_testigo(puente.era())
+            .expect("apertura vigente");
+        let ajeno = otro_puente
+            .abrir_socket_con_testigo(otro_puente.era())
+            .expect("apertura de otra sesión");
+        let (era, sesion, socket) = vigente.partes();
+        let (era_ajena, sesion_ajena, socket_ajeno) = ajeno.partes();
+        assert_eq!((era_ajena, socket_ajeno), (era, socket));
+        assert_ne!(sesion_ajena, sesion);
+
+        let antes = {
+            let estado = puente.estado();
+            assert!(!estado.socket_cerrado);
+            (estado.era, estado.sesion, estado.socket, estado.generacion, estado.ancla)
+        };
+
+        assert!(matches!(
+            puente.perdida_socket_de_apertura(&ajeno),
+            Err(Rechazo::OtraSesion {
+                sesion: rechazada,
+                vigente: aceptada,
+            }) if rechazada == sesion_ajena && aceptada == sesion
+        ));
+        let estado = puente.estado();
+        assert_eq!(
+            (estado.era, estado.sesion, estado.socket, estado.generacion, estado.ancla),
+            antes
+        );
+        assert!(!estado.socket_cerrado);
     }
 }
