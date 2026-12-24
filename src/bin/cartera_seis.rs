@@ -1,0 +1,82 @@
+//! Lleva la cartera de los seis modelos en Testnet: decide cada cuatro horas con los precios de verdad y
+//! manda las órdenes a Testnet.
+//!
+//! cartera_seis MODELOS --mirar
+//! cartera_seis MODELOS ESTADO ALTO [PATRIMONIO]
+//! --mirar enseña lo que haría ahora mismo: sin claves, sin cuenta y sin órdenes.
+//! MODELOS es cartera_seis.bin; ESTADO, el diario del programa; ALTO, un archivo que no existe: cuando
+//! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
+//! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
+use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
+use risk_engine::perdida_diaria::dia_utc;
+use std::path::Path;
+use strategy_core::cartera_seis::Seis;
+
+const CLAVES: [(&str, &str); 3] = [
+    ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_SECRET_KEY"),
+    ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_SECRET_KEY"),
+    ("TESTNET_API_KEY", "TESTNET_SECRET_KEY"),
+];
+
+fn motor() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn leer(modelos: &str) -> Result<Seis, String> {
+    let bytes = std::fs::read(modelos).map_err(|e| format!("{modelos}: {e}"))?;
+    Seis::lee(&bytes).ok_or_else(|| "los modelos están dañados o son de otra versión".into())
+}
+
+fn arrancar() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [modelos, orden] = args.as_slice() {
+        if orden == "--mirar" {
+            return motor()?.block_on(mirar(&leer(modelos)?));
+        }
+    }
+    if std::env::var("TG_CARTERA_SEIS").as_deref() != Ok("1") {
+        return Err("apagada: falta TG_CARTERA_SEIS=1".into());
+    }
+    let [modelos, estado, alto, resto @ ..] = args.as_slice() else {
+        return Err("cartera_seis MODELOS ESTADO ALTO [PATRIMONIO]".into());
+    };
+    let seis = leer(modelos)?;
+    let referencia = match resto.first() {
+        None => None,
+        Some(x) => {
+            let usdt = x.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+            let ahora = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?;
+            Some((
+                dia_utc(ahora.as_millis() as u64),
+                usdt.ok_or("el patrimonio no es una cantidad")?,
+            ))
+        }
+    };
+    let (clave, secreto) = CLAVES
+        .iter()
+        .find_map(|(c, s)| Some((std::env::var(c).ok()?, std::env::var(s).ok()?)))
+        .ok_or("no hay una pareja de claves de Testnet")?;
+    let config = Configuracion {
+        activa: true,
+        base: TESTNET,
+        estado: Path::new(estado),
+        alto: Path::new(alto),
+        referencia,
+    };
+    motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
+    println!("FIN cuenta a cero");
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = arrancar() {
+        eprintln!("cartera_seis: {e}");
+        std::process::exit(1);
+    }
+}
