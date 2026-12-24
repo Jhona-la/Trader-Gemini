@@ -2416,14 +2416,34 @@ fn cartera_f2_casos_limite_entre_la_lectura_y_el_stream() {
         (
             "dos llenados con la misma marca y la lectura sólo traía el primero",
             lectura(&[]),
-            vec![evento(MARCA + 9, USDT, 27.0), evento(MARCA + 9, 1655.8, 37.0)],
+            vec![
+                evento(MARCA + 9, USDT, 27.0),
+                evento(MARCA + 9, 1655.8, 37.0),
+            ],
             false,
             lectura(&[(saldo, json!("1655.8")), (cantidad, json!("37"))]),
         ),
         (
+            "dos cambios de saldo con la misma marca y la lectura sólo traía el primero",
+            lectura(&[]),
+            vec![sin_posiciones(evento(MARCA + 9, 1655.8, 0.0))],
+            false,
+            lectura(&[(saldo, json!("1655.8"))]),
+        ),
+        (
+            "otra posición con la misma marca y el mismo saldo",
+            lectura(&[]),
+            vec![evento(MARCA + 9, USDT, 37.0)],
+            false,
+            lectura(&[(cantidad, json!("37"))]),
+        ),
+        (
             "dos llenados con la misma marca y la lectura ya traía los dos",
             lectura(&[]),
-            vec![evento(MARCA + 9, 1655.84428207, 17.0), evento(MARCA + 9, USDT, 27.0)],
+            vec![
+                evento(MARCA + 9, 1655.84428207, 17.0),
+                evento(MARCA + 9, USDT, 27.0),
+            ],
             false,
             lectura(&[]),
         ),
@@ -2443,7 +2463,10 @@ fn cartera_f2_casos_limite_entre_la_lectura_y_el_stream() {
             lectura(&[]),
             vec![sin_posiciones(evento(MARCA + 20, USDT - 0.01, 0.0))],
             false,
-            lectura(&[(saldo, json!("1655.83314355")), (marca_usdt, json!(MARCA + 20))]),
+            lectura(&[
+                (saldo, json!("1655.83314355")),
+                (marca_usdt, json!(MARCA + 20)),
+            ]),
         ),
         (
             "financiación que la lectura ya traía",
@@ -2470,8 +2493,15 @@ fn cartera_f2_casos_limite_entre_la_lectura_y_el_stream() {
             llega(&puente, ev);
         }
         assert_eq!(operable(), *queda, "{caso}");
-        recibir_en(&puente, sesion, siguiente, CORTE + 50, CORTE + 55, Some(CORTE + 50))
-            .expect(caso);
+        recibir_en(
+            &puente,
+            sesion,
+            siguiente,
+            CORTE + 50,
+            CORTE + 55,
+            Some(CORTE + 50),
+        )
+        .expect(caso);
         assert!(operable(), "{caso}: la lectura siguiente acredita");
     }
 
