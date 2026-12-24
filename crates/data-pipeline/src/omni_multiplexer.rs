@@ -71,12 +71,14 @@ pub struct OmniState {
     pub funding_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
     /// Bandera del primer sync (sólo log).
     pub first_funding_sync: std::sync::atomic::AtomicBool,
-    /// QO-U2 — SENTIMIENTO DE MASAS per-símbolo: long/short account ratio
-    /// (la MULTITUD: cuentas minoristas) y taker buy/sell ratio (flujo
-    /// agresivo real). Endpoints /futures/data/* SIN auth, 5m, 30d de
-    /// historia. Contrarian: multitud muy long = riesgo de squeeze.
-    pub ls_account_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
+    /// QO-U2 — taker buy/sell ratio per-símbolo (flujo agresivo real), de
+    /// /futures/data/* sin auth, 5m. El ratio de cuentas ya no se pide: en un año
+    /// y 38 monedas no acierta en el sentido en que el consejo lo castigaba
+    /// (INTERCONEXION_24DIC.md); sin publicar, el consejo usa su neutro, 1.0.
     pub taker_ratio_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
+    /// Monedas que opera el proceso, en mayúsculas. La fija el host una vez, antes
+    /// de arrancar los pollers. Sin ella no se pide el sentimiento por símbolo.
+    pub roster: std::sync::OnceLock<Vec<String>>,
     /// Funding de OKX de BTC-USDT-SWAP desde el CSV local del guion
     /// `172_externas_diarias` (productor `run_funding_okx_csv_poller`). Es de
     /// OTRO venue que `agg_funding_rate` (Binance): se sirve en el slot 13 de
@@ -156,8 +158,8 @@ impl OmniState {
             macro_last_success_ms: AtomicU64::new(0),
             funding_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
             first_funding_sync: std::sync::atomic::AtomicBool::new(true),
-            ls_account_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
             taker_ratio_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
+            roster: std::sync::OnceLock::new(),
             okx_funding_slot: std::sync::RwLock::new((f64::NAN.to_bits(), 0)),
         }
     }
@@ -755,6 +757,13 @@ pub async fn run_sentiment_onchain_poller(state: Arc<OmniState>) {
     run_sentiment_onchain_poller_en(state, venue_del_entorno()).await
 }
 
+/// Símbolos cuyo ratio de takers se pide en cada ciclo: los del roster, con el
+/// tope de 30 que ya tenía el poller.
+fn simbolos_de_multitud(state: &OmniState) -> &[String] {
+    let roster = state.roster.get().map_or(&[][..], Vec::as_slice);
+    &roster[..roster.len().min(30)]
+}
+
 /// CORR-A1: el poller de sentimiento/on-chain con el venue del perfil sellado.
 pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet: bool) {
     let mut ticker = interval(Duration::from_secs(120));
@@ -854,40 +863,11 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                 }
             }
         }
-        // QO-U2 — SENTIMIENTO DE MASAS: L/S account ratio + taker ratio
-        // para los símbolos del roster. Endpoints /futures/data/* SIN auth
-        // (5m, ~30d). La MULTITUD muy long = contrarian: riesgo de squeeze.
-        // Los símbolos se leen del mapa de funding (ya rotado por el
-        // universe manager): ~26 requests × 2 endpoints × peso 1 = barato.
-        let roster_syms: Vec<String> = state
-            .funding_by_symbol
-            .read()
-            .map(|m| m.keys().cloned().take(30).collect())
-            .unwrap_or_default();
-        for sym in &roster_syms {
-            let ls_url = format!(
-                "{}/futures/data/topLongShortAccountRatio?symbol={}&period=5m&limit=1",
-                base_url, sym
-            );
-            if let Ok(res) = client.get(&ls_url).send().await {
-                if let Ok(json) = res.json::<Value>().await {
-                    if let Some(arr) = json.as_array() {
-                        if let Some(last) = arr.last() {
-                            if let Some(ratio_str) =
-                                last.get("longShortRatio").and_then(|v| v.as_str())
-                            {
-                                if let Ok(r) = ratio_str.parse::<f64>() {
-                                    if r.is_finite() && r > 0.0 {
-                                        if let Ok(mut m) = state.ls_account_by_symbol.write() {
-                                            m.insert(sym.clone(), r.clamp(0.01, 20.0));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        // QO-U2 — taker ratio de los símbolos del roster (/futures/data/*, sin
+        // auth, 5m). Antes se pedía para 30 claves cualquiera del mapa de funding,
+        // que desde QO-U1c tiene TODO el mercado: el consejo casi nunca veía el
+        // dato de una moneda que opera.
+        for sym in simbolos_de_multitud(&state) {
             let tk_url = format!(
                 "{}/futures/data/takerlongshortRatio?symbol={}&period=5m&limit=1",
                 base_url, sym
@@ -1586,6 +1566,32 @@ mod tests {
         for (idx, &f) in feats.iter().enumerate() {
             assert!(f.is_finite(), "Feature {} debe ser finita", idx);
         }
+    }
+
+    /// El mapa de funding tiene todo el mercado: no sirve para saber qué se opera.
+    #[test]
+    fn la_multitud_se_pide_para_el_roster() {
+        let state = OmniState::new();
+        {
+            let mut m = state.funding_by_symbol.write().unwrap();
+            m.extend((0..600).map(|i| (format!("OTRA{i}USDT"), 0.0001)));
+        }
+        assert!(
+            simbolos_de_multitud(&state).is_empty(),
+            "sin roster no se pide nada"
+        );
+        let roster: Vec<String> = ["BTCUSDT", "SOLUSDT"].map(String::from).into();
+        state.roster.set(roster.clone()).unwrap();
+        assert_eq!(simbolos_de_multitud(&state), roster);
+
+        let grande = OmniState::new();
+        let muchos = (0..45).map(|i| format!("M{i}USDT")).collect();
+        grande.roster.set(muchos).unwrap();
+        assert_eq!(
+            simbolos_de_multitud(&grande).len(),
+            30,
+            "no sube el ritmo de peticiones"
+        );
     }
 
     #[test]
