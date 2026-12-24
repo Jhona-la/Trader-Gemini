@@ -1,7 +1,9 @@
 // Medidor de F2: dice si una corrida cumple los criterios 1 a 3 del paso a F3.
 // Un solo archivo, solo biblioteca estandar. Uso: evaluar_cartera_f2 <log>
+// El log es el stdout entero del motor (sin TG_LOG_FILE: con el, los FILL van a otro archivo).
 // Lee linea a linea (prefijo opcional "[ts=N] "), no guarda el log entero.
 // Criterios de diseno_cartera.txt:368-374 (F2 -> F3, criterios 1 a 3 medibles en log).
+// La validez de DEMO_TEL (validar_tel) la da report_demo_run, aparte.
 
 use std::collections::HashMap;
 use std::env;
@@ -13,6 +15,10 @@ use std::process::ExitCode;
 // de telemetria queda acotada a 512 bytes; una linea [CARTERA] mas larga esta cortada.
 const MAX_LOG_LEN: usize = 512;
 const TOPE_LINEA: usize = MAX_LOG_LEN + b"\r\n".len();
+// Al cortar, el escritor no parte un caracter de 4 bytes: una linea cortada mide de 509 a 512.
+const MIN_CORTADA: usize = MAX_LOG_LEN - 3;
+// Los pulsos van cada 60 s: mas de dos minutos entre dos es una ventana perdida.
+const MAX_HUECO_MS: u64 = 120_000;
 const MIN_PULSOS_F2: u64 = 100; // diseno_cartera.txt:361 (>=100 ventanas de 60 s)
                                 // qty viaja como texto decimal con 6 decimales ("qty={:.6}"). La tolerancia absorbe
                                 // el redondeo de parseo f64 y el de la sexta decimal sin admitir descuadres reales:
@@ -21,7 +27,10 @@ const TOL_SUMATORIO_QTY: f64 = 1e-9;
 
 const PULSO: &str = "[CARTERA] 60 s";
 const OPERATIVA: &str = "[CARTERA] operativa 60 s";
+const ARRANQUE: &str = "[CARTERA] arranque ";
 const IMMUNE: &str = "[CARTERA] IMMUNE_TRIGGER";
+const IMMUNE_TEL: &str = "DEMO_TEL event=IMMUNE_TRIGGER"; // todo disparo; el de arriba, solo por capital
+const RECONEXION: &str = "[UDS] Reconectado";
 const MANDO_F2: &str = "mando=FRENO_CARTERA_F2";
 const MANDO_F1: &str = "mando=USDT_F1";
 const ORDER_SEND: &str = "DEMO_TEL event=ORDER_SEND";
@@ -102,39 +111,33 @@ enum Lado {
     Corto,
 }
 
-// Pendiente de cierre de ciclo: ORDER_SEND visto, esperando su FILL de entrada.
-struct Pendiente {
-    simbolo: String,
-    client_order_id: String,
-    entrada_vista: bool,
-    lado_entrada: Option<String>,
-    operativa_ok: bool,
-    cerrado: bool,
+#[derive(Default)]
+struct Abierta {
+    qty: f64,
+    // La orden se envio con saldo operable y margen de su lado en la ultima operativa.
+    con_margen: bool,
 }
 
 #[derive(Default)]
 struct Estado {
     lineas_cartera: u64,
+    arranques: u64,
     pulsos_f2: u64,
     pulsos_f1: u64,
+    ultimo_pulso_ms: Option<u64>,
+    mayor_hueco_ms: u64,
     cortadas: u64,
-    immune: u64,
+    immune_capital: u64,
+    immune_tel: u64,
     primer_immune_ts: Option<u64>,
-    hubo_orden: bool,
+    reconexiones: u64,
     ordenes: u64,
     ciclo_ok: bool,
-    // Lado -> ya hubo una operativa 60 s previa con saldo_operable y margen > 0.
+    // Lado -> la ULTIMA operativa 60 s traia saldo_operable y margen > 0.
     operativa_ok: HashMap<Lado, bool>,
-    saldo_simbolo: HashMap<String, f64>,
-    pendientes: Vec<Pendiente>,
-}
-
-fn signo_fill(side: &str) -> Option<f64> {
-    match side {
-        "BUY" => Some(1.0),
-        "SELL" => Some(-1.0),
-        _ => None,
-    }
+    // client_order_id de cada entrada enviada -> lado y si tenia margen.
+    entradas: HashMap<String, (Lado, bool)>,
+    abiertas: HashMap<(String, Lado), Abierta>,
 }
 
 impl Estado {
@@ -143,97 +146,93 @@ impl Estado {
         if texto.starts_with("[CARTERA]") {
             self.lineas_cartera += 1;
         }
-        if let Some(resto) = texto.strip_prefix(PULSO) {
+        if texto.starts_with(ARRANQUE) {
+            self.arranques += 1;
+        } else if let Some(resto) = texto.strip_prefix(PULSO) {
             if resto.split_whitespace().any(|t| t == MANDO_F2) {
                 self.pulsos_f2 += 1;
             } else if resto.split_whitespace().any(|t| t == MANDO_F1) {
                 self.pulsos_f1 += 1;
             }
+            if let (Some(antes), Some(ahora)) = (self.ultimo_pulso_ms, ts) {
+                self.mayor_hueco_ms = self.mayor_hueco_ms.max(ahora.abs_diff(antes));
+            }
+            self.ultimo_pulso_ms = ts.or(self.ultimo_pulso_ms);
         } else if let Some(resto) = texto.strip_prefix(OPERATIVA) {
             if operativa_cortada(resto) {
                 self.cortadas += 1;
+                return;
+            }
+            let campos = Campos(resto);
+            let mayor_que_0 = |clave| campos.numero(clave).is_some_and(|v| v > 0.0);
+            for (lado, clave) in [(Lado::Largo, "margen_largo"), (Lado::Corto, "margen_corto")] {
+                self.operativa_ok
+                    .insert(lado, mayor_que_0("saldo_operable") && mayor_que_0(clave));
+            }
+        } else if texto.starts_with(IMMUNE) || texto.starts_with(IMMUNE_TEL) {
+            if texto.starts_with(IMMUNE) {
+                self.immune_capital += 1;
             } else {
-                let campos = Campos(resto);
-                let saldo = campos.numero("saldo_operable").unwrap_or(0.0) > 0.0;
-                for (lado, clave) in [(Lado::Largo, "margen_largo"), (Lado::Corto, "margen_corto")]
-                {
-                    if saldo && campos.numero(clave).unwrap_or(0.0) > 0.0 {
-                        *self.operativa_ok.entry(lado).or_insert(false) = true;
-                    }
-                }
+                self.immune_tel += 1;
             }
-        } else if texto.starts_with(IMMUNE) {
-            self.immune += 1;
-            if self.primer_immune_ts.is_none() {
-                self.primer_immune_ts = ts;
-            }
+            self.primer_immune_ts = self.primer_immune_ts.or(ts);
+        } else if texto.contains(RECONEXION) {
+            self.reconexiones += u64::from(self.pulsos_f2 > 0);
         } else if let Some(resto) = texto.strip_prefix(ORDER_SEND) {
-            self.hubo_orden = true;
             self.ordenes += 1;
-            let campos = Campos(resto);
-            let (Some(simbolo), Some(id), Some(is_long)) = (
-                campos.valor("symbol"),
-                campos.valor("client_order_id"),
-                campos.valor("is_long"),
-            ) else {
-                return;
-            };
-            let lado = if is_long == "true" {
-                Lado::Largo
-            } else {
-                Lado::Corto
-            };
-            self.pendientes.push(Pendiente {
-                simbolo: simbolo.to_string(),
-                client_order_id: id.to_string(),
-                entrada_vista: false,
-                lado_entrada: None,
-                operativa_ok: *self.operativa_ok.get(&lado).unwrap_or(&false),
-                cerrado: false,
-            });
+            if self.orden_enviada(&Campos(resto)).is_none() {
+                self.cortadas += 1;
+            }
         } else if let Some(resto) = texto.strip_prefix(FILL) {
-            let campos = Campos(resto);
-            let (Some(simbolo), Some(side), Some(qty_txt), Some(signo)) = (
-                campos.valor("symbol"),
-                campos.valor("side"),
-                campos.valor("qty"),
-                campos.valor("side").and_then(signo_fill),
-            ) else {
-                return;
-            };
-            let Ok(qty) = qty_txt.parse::<f64>() else {
-                return;
-            };
-            if !qty.is_finite() {
-                return;
-            }
-            let delta = signo * qty;
-            let saldo = self.saldo_simbolo.entry(simbolo.to_string()).or_insert(0.0);
-            *saldo += delta;
-            let neto = *saldo;
-            if let Some(id) = campos.valor("client_order_id") {
-                for p in self.pendientes.iter_mut() {
-                    if !p.entrada_vista
-                        && !p.cerrado
-                        && p.simbolo == simbolo
-                        && p.client_order_id == id
-                    {
-                        p.entrada_vista = true;
-                        p.lado_entrada = Some(side.to_string());
-                    }
-                }
-            }
-            for p in self.pendientes.iter_mut() {
-                if p.cerrado || p.simbolo != simbolo || !p.entrada_vista {
-                    continue;
-                }
-                let lado_contrario = p.lado_entrada.as_deref() != Some(side);
-                if lado_contrario && neto.abs() <= TOL_SUMATORIO_QTY && p.operativa_ok {
-                    p.cerrado = true;
-                    self.ciclo_ok = true;
-                }
+            if self.ejecucion(&Campos(resto)).is_none() {
+                self.cortadas += 1;
             }
         }
+    }
+
+    fn orden_enviada(&mut self, campos: &Campos) -> Option<()> {
+        let lado = match campos.valor("is_long")? {
+            "true" => Lado::Largo,
+            "false" => Lado::Corto,
+            _ => return None,
+        };
+        let con_margen = self.operativa_ok.get(&lado).copied().unwrap_or(false);
+        self.entradas.insert(
+            campos.valor("client_order_id")?.to_string(),
+            (lado, con_margen),
+        );
+        Some(())
+    }
+
+    // El FILL no dice positionSide y en HEDGE conviven un largo y un corto del mismo simbolo. Si su
+    // client_order_id es el de una entrada, abre; si no, SELL cierra el largo y BUY cierra el corto.
+    fn ejecucion(&mut self, campos: &Campos) -> Option<()> {
+        let simbolo = campos.valor("symbol")?.to_string();
+        let qty = campos.numero("qty").filter(|q| *q > 0.0)?;
+        let compra = match campos.valor("side")? {
+            "BUY" => true,
+            "SELL" => false,
+            _ => return None,
+        };
+        if let Some((lado, con_margen)) = campos
+            .valor("client_order_id")
+            .and_then(|id| self.entradas.get(id))
+        {
+            let a = self.abiertas.entry((simbolo, *lado)).or_default();
+            a.qty += qty;
+            a.con_margen |= *con_margen;
+            return Some(());
+        }
+        let lado = if compra { Lado::Corto } else { Lado::Largo };
+        // Lo que no abrio esta corrida (una posicion heredada) no cuenta como ciclo.
+        if let Some(a) = self.abiertas.get_mut(&(simbolo.clone(), lado)) {
+            a.qty -= qty;
+            if a.qty <= TOL_SUMATORIO_QTY {
+                self.ciclo_ok |= a.con_margen && a.qty >= -TOL_SUMATORIO_QTY;
+                self.abiertas.remove(&(simbolo, lado));
+            }
+        }
+        Some(())
     }
 }
 
@@ -247,23 +246,24 @@ fn evaluar(mut lector: impl BufRead) -> io::Result<Vec<Fila>> {
         if n == 0 {
             break;
         }
-        let truncada = n == TOPE_LINEA && !datos.ends_with(b"\n");
-        let texto = if truncada {
-            datos.as_slice()
-        } else {
-            let texto = datos.strip_suffix(b"\n").unwrap_or(&datos);
-            texto.strip_suffix(b"\r").unwrap_or(texto)
-        };
+        let entera = datos.ends_with(b"\n");
+        let larga = !entera && n == TOPE_LINEA;
+        if larga {
+            lector.skip_until(b'\n')?;
+        }
+        let texto = datos.strip_suffix(b"\n").unwrap_or(&datos);
+        let texto = texto.strip_suffix(b"\r").unwrap_or(texto);
+        let con_perdida = String::from_utf8_lossy(texto);
+        let contenido = prefijo_ts(&con_perdida).0;
+        let del_medidor = contenido.starts_with("[CARTERA]") || contenido.starts_with("DEMO_TEL");
+        if larga || (del_medidor && texto.len() >= MIN_CORTADA) {
+            estado.cortadas += u64::from(del_medidor);
+            continue;
+        }
         match std::str::from_utf8(texto) {
-            Ok(linea) if !truncada && texto.len() <= MAX_LOG_LEN => estado.observar(linea),
-            // Solo una linea [CARTERA] corrupta o cortada cuenta como cortada; puede llevar [ts=N].
-            _ if prefijo_ts(&String::from_utf8_lossy(texto))
-                .0
-                .starts_with("[CARTERA]") =>
-            {
-                estado.cortadas += 1
-            }
-            _ => {}
+            Ok(linea) if entera => estado.observar(linea),
+            // El archivo acaba a mitad de linea, o una linea danada que podia ser un FILL.
+            _ => estado.cortadas += 1,
         }
     }
     Ok(filas(&estado))
@@ -272,19 +272,28 @@ fn evaluar(mut lector: impl BufRead) -> io::Result<Vec<Fila>> {
 fn filas(e: &Estado) -> Vec<Fila> {
     let corrida = if e.lineas_cartera == 0 {
         Resultado::Nd
-    } else if e.pulsos_f1 > 0 || e.cortadas > 0 || e.pulsos_f2 < MIN_PULSOS_F2 {
+    } else if e.pulsos_f1 > 0
+        || e.cortadas > 0
+        || e.pulsos_f2 < MIN_PULSOS_F2
+        || e.arranques != 1
+        || e.mayor_hueco_ms > MAX_HUECO_MS
+    {
         Resultado::NoPasa
     } else {
         Resultado::Pasa
     };
+    let immune = e.immune_tel.max(e.immune_capital);
     let freno = if e.pulsos_f2 == 0 {
         Resultado::Nd
-    } else if e.immune == 0 {
-        Resultado::Pasa
-    } else {
+    } else if immune > 0 {
         Resultado::NoPasa
+    } else if e.reconexiones == 0 {
+        // El criterio pide 0 disparos CON cortes por medio: sin ninguno no se ha probado.
+        Resultado::Nd
+    } else {
+        Resultado::Pasa
     };
-    let ciclo = if !e.hubo_orden {
+    let ciclo = if e.ordenes == 0 {
         Resultado::Nd
     } else if e.ciclo_ok {
         Resultado::Pasa
@@ -296,23 +305,19 @@ fn filas(e: &Estado) -> Vec<Fila> {
             criterio: "CORRIDA_F2",
             resultado: corrida,
             cifra: format!(
-                "pulso_f2={} pulso_f1={} cortadas={} lineas_cartera={}",
-                e.pulsos_f2, e.pulsos_f1, e.cortadas, e.lineas_cartera
+                "pulso_f2={} pulso_f1={} cortadas={} arranques={} mayor_hueco_ms={}",
+                e.pulsos_f2, e.pulsos_f1, e.cortadas, e.arranques, e.mayor_hueco_ms
             ),
         },
         Fila {
             criterio: "FRENO",
             resultado: freno,
-            cifra: if e.immune == 0 {
-                "immune_trigger=0".to_string()
-            } else {
-                format!(
-                    "immune_trigger={} primero_ts={}",
-                    e.immune,
-                    e.primer_immune_ts
-                        .map_or("N/D".to_string(), |t| t.to_string())
-                )
-            },
+            cifra: format!(
+                "immune_trigger={immune} primero_ts={} reconexiones={}",
+                e.primer_immune_ts
+                    .map_or("N/D".to_string(), |t| t.to_string()),
+                e.reconexiones
+            ),
         },
         Fila {
             criterio: "CICLO_ORDEN",
@@ -422,14 +427,37 @@ mod tests {
         )
     }
 
+    const ARR: &str = "[ts=40] [CARTERA] arranque modo=multi estado=INCOMPLETA mando=FRENO_CARTERA_F2 activos_act=3 elegibles=3\n";
+    const RECON: &str = "🔄 [UDS] Reconectado — reconciliation pendiente\n";
+
+    fn pulsos(n: u64) -> String {
+        (1..=n).map(|i| pulso_f2(i * 60_000) + "\n").collect()
+    }
+
+    fn envio(id: &str, largo: bool) -> String {
+        format!("[ts=60] DEMO_TEL event=ORDER_SEND tipo=INTENTO ts=60 symbol=BTCUSDT is_long={largo} qty=1.000000 client_order_id={id} lev=10 route=Market\n")
+    }
+
+    fn fill(lado: &str, qty: &str, id: &str) -> String {
+        format!("DEMO_TEL event=FILL ts=61 symbol=BTCUSDT side={lado} price=100.000000 qty={qty} cum_qty={qty} client_order_id={id} trade_id=1 is_maker=false status=Filled\n")
+    }
+
+    // Lo que dice de cada criterio un log con una corrida F2 sana y `extra` en medio.
+    fn tres(extra: &str) -> [Resultado; 3] {
+        let f = filas_de(&format!(
+            "{ARR}{OPERATIVA_OK}\n{}{RECON}{extra}",
+            pulsos(100)
+        ));
+        ["CORRIDA_F2", "FRENO", "CICLO_ORDEN"].map(|c| *resultado(&f, c))
+    }
+
     const OPERATIVA_OK: &str =
         "[ts=50] [CARTERA] operativa 60 s saldo_operable=100.00000000 margen_largo=50.00000000 margen_corto=50.00000000";
 
     // Corrida buena: 100 pulsos F2, sin F1, sin cortadas, un ciclo completo.
     #[test]
     fn corrida_buena_tres_pasa() {
-        let mut log = String::from(OPERATIVA_OK);
-        log.push('\n');
+        let mut log = format!("{ARR}{OPERATIVA_OK}\n");
         log.push_str("[ts=60] DEMO_TEL event=ORDER_SEND tipo=INTENTO ts=60 symbol=BTCUSDT is_long=true qty=1.000000 client_order_id=c1 lev=10 route=HEDGE\n");
         log.push_str("[ts=61] DEMO_TEL event=FILL ts=61 symbol=BTCUSDT side=BUY price=100.000000 qty=1.000000 cum_qty=1.000000 client_order_id=c1 trade_id=1 is_maker=false status=Filled\n");
         log.push_str("[ts=62] DEMO_TEL event=FILL ts=62 symbol=BTCUSDT side=SELL price=101.000000 qty=1.000000 cum_qty=1.000000 client_order_id=c2 trade_id=2 is_maker=false status=Filled\n");
@@ -437,6 +465,7 @@ mod tests {
             log.push_str(&pulso_f2(100 + i));
             log.push('\n');
         }
+        log.push_str(RECON);
         let filas = filas_de(&log);
         assert_eq!(filas.len(), 5);
         assert_eq!(*resultado(&filas, "CORRIDA_F2"), Resultado::Pasa);
@@ -448,29 +477,15 @@ mod tests {
     // Una ventana con mando=USDT_F1 dentro de la corrida F2: NO PASA.
     #[test]
     fn ventana_f1_rompe_corrida() {
-        let mut log = String::new();
-        for i in 0..100u64 {
-            log.push_str(&pulso_f2(i));
-            log.push('\n');
-        }
-        log.push_str("[ts=200] [CARTERA] 60 s · mando=USDT_F1 estado=COMPLETA · eq=1 saldo=1 libre=1 usdt=1 otros=1 upnl=1 · trading=1 reval=0 flujo=0 · div_ws_rest=N/D div_srv=0.1\n");
-        let filas = filas_de(&log);
-        assert_eq!(*resultado(&filas, "CORRIDA_F2"), Resultado::NoPasa);
-        assert_eq!(codigo_salida(&filas), 1);
+        let f1 = "[ts=6060000] [CARTERA] 60 s · mando=USDT_F1 estado=COMPLETA · eq=1\n";
+        assert_eq!(tres(f1)[0], Resultado::NoPasa);
     }
 
     // Operativa cortada (falta margen_corto): cuenta como cortada, NO PASA.
     #[test]
     fn operativa_cortada_rompe_corrida() {
-        let mut log = String::new();
-        for i in 0..100u64 {
-            log.push_str(&pulso_f2(i));
-            log.push('\n');
-        }
-        log.push_str("[ts=300] [CARTERA] operativa 60 s saldo_operable=10.00000000 margen_largo=5.00000000\n");
-        let filas = filas_de(&log);
-        assert_eq!(*resultado(&filas, "CORRIDA_F2"), Resultado::NoPasa);
-        assert_eq!(codigo_salida(&filas), 1);
+        let cortada = "[ts=300] [CARTERA] operativa 60 s saldo_operable=10.00000000 margen_largo=5.00000000\n";
+        assert_eq!(tres(cortada)[0], Resultado::NoPasa);
     }
 
     // IMMUNE_TRIGGER presente: FRENO NO PASA con cifra de conteo y primer ts.
@@ -492,17 +507,8 @@ mod tests {
     // Orden enviada y con fill de entrada, pero sin fill de salida: NO PASA.
     #[test]
     fn orden_sin_cierre_no_pasa() {
-        let mut log = String::from(OPERATIVA_OK);
-        log.push('\n');
-        log.push_str("[ts=60] DEMO_TEL event=ORDER_SEND tipo=INTENTO ts=60 symbol=BTCUSDT is_long=true qty=1.000000 client_order_id=c1 lev=10 route=HEDGE\n");
-        log.push_str("[ts=61] DEMO_TEL event=FILL ts=61 symbol=BTCUSDT side=BUY price=100.000000 qty=1.000000 cum_qty=1.000000 client_order_id=c1 trade_id=1 is_maker=false status=Filled\n");
-        for i in 0..100u64 {
-            log.push_str(&pulso_f2(100 + i));
-            log.push('\n');
-        }
-        let filas = filas_de(&log);
-        assert_eq!(*resultado(&filas, "CICLO_ORDEN"), Resultado::NoPasa);
-        assert_eq!(codigo_salida(&filas), 1);
+        let abre = envio("c1", true) + &fill("BUY", "1.000000", "c1");
+        assert_eq!(tres(&abre)[2], Resultado::NoPasa);
     }
 
     // Sin lineas de cartera: CORRIDA_F2 N/D (no cuenta como aprobada).
@@ -519,12 +525,13 @@ mod tests {
     // Una linea [CARTERA] que llega al tope del escritor esta cortada, con [ts=N] delante o sin el.
     #[test]
     fn linea_al_tope_cuenta_como_cortada() {
+        // Tambien si pasa del tope: el resto de esa linea no se lee como otra.
         for prefijo in ["", "[ts=1] "] {
-            let log = format!("{prefijo}[CARTERA] 60 s {}\n", "x".repeat(600));
-            let filas = filas_de(&log);
-            assert!(filas[0].cifra.contains("cortadas="), "{}", filas[0].cifra);
-            assert!(!filas[0].cifra.contains("cortadas=0"), "{}", filas[0].cifra);
+            let larga = format!("{prefijo}[CARTERA] 60 s {}\n", "ñ".repeat(600));
+            assert_eq!(tres(&larga)[0], Resultado::NoPasa);
         }
+        let ajena = format!("🧬 otra linea {}{ARR}", "x".repeat(498));
+        assert_eq!(tres(&ajena)[0], Resultado::Pasa);
     }
 
     // Un ciclo de otra orden no cierra la nuestra si nunca se llenó.
@@ -541,6 +548,98 @@ mod tests {
         assert_eq!(
             *resultado(&filas_de(&log), "CICLO_ORDEN"),
             Resultado::NoPasa
+        );
+    }
+
+    #[test]
+    fn hedge_abrir_los_dos_lados_no_es_un_ciclo() {
+        use Resultado::{NoPasa, Pasa};
+        let abre = envio("c1", true) + &fill("BUY", "1.000000", "c1");
+        let corto = envio("c2", false) + &fill("SELL", "1.000000", "c2");
+        assert_eq!(tres(&format!("{abre}{corto}")), [Pasa, Pasa, NoPasa]);
+        // Cerrar despues cualquiera de los dos si lo es.
+        for cierre in [fill("SELL", "1.000000", "x"), fill("BUY", "1.000000", "x")] {
+            assert_eq!(tres(&format!("{abre}{corto}{cierre}")), [Pasa, Pasa, Pasa]);
+        }
+        // Un cierre por partes cuenta al llegar a cero; uno mayor que lo abierto, no.
+        let media = fill("SELL", "0.500000", "x");
+        assert_eq!(tres(&format!("{abre}{media}"))[2], NoPasa);
+        assert_eq!(tres(&format!("{abre}{media}{media}"))[2], Pasa);
+        assert_eq!(
+            tres(&format!("{abre}{}", fill("SELL", "2.000000", "x")))[2],
+            NoPasa
+        );
+        // Cerrar un corto heredado no cierra el largo que sigue abierto.
+        assert_eq!(
+            tres(&format!("{abre}{}", fill("BUY", "1.000000", "x")))[2],
+            NoPasa
+        );
+        // La posicion heredada de otra corrida tampoco.
+        assert_eq!(
+            tres(&format!(
+                "{}{}",
+                envio("c1", true),
+                fill("SELL", "1.000000", "x")
+            ))[2],
+            NoPasa
+        );
+    }
+
+    #[test]
+    fn solo_cuenta_el_margen_de_la_ultima_operativa() {
+        let sin = "[ts=55] [CARTERA] operativa 60 s saldo_operable=100.00000000 margen_largo=0.00000000 margen_corto=50.00000000\n";
+        let ciclo =
+            envio("c1", true) + &fill("BUY", "1.000000", "c1") + &fill("SELL", "1.000000", "x");
+        assert_eq!(tres(&ciclo)[2], Resultado::Pasa);
+        assert_eq!(tres(&format!("{sin}{ciclo}"))[2], Resultado::NoPasa);
+    }
+
+    #[test]
+    fn un_log_cortado_pegado_o_con_huecos_no_es_una_corrida() {
+        use Resultado::{NoPasa, Pasa};
+        assert_eq!(tres("")[0], Pasa);
+        let p = |extra: &str| tres(extra)[0];
+        assert_eq!(
+            p("[ts=6060000] [CARTERA] 60 s · mando=FRENO_CARTERA_F2 estado=COMP"),
+            NoPasa
+        );
+        assert_eq!(p(ARR), NoPasa);
+        assert_eq!(p(&(pulso_f2(100 * 60_000 + 120_000) + "\n")), Pasa);
+        assert_eq!(p(&(pulso_f2(100 * 60_000 + 120_001) + "\n")), NoPasa);
+        let ancha = |n: usize| {
+            let base = "[ts=6060000] [CARTERA] 60 s · mando=FRENO_CARTERA_F2 relleno=";
+            format!("{base}{}\n", "x".repeat(n - base.len()))
+        };
+        assert_eq!(
+            (p(&ancha(508)), p(&ancha(509)), p(&ancha(512))),
+            (Pasa, NoPasa, NoPasa)
+        );
+        let sin_arranque = filas_de(&format!("{OPERATIVA_OK}\n{}", pulsos(100)));
+        assert_eq!(*resultado(&sin_arranque, "CORRIDA_F2"), NoPasa);
+        // Un FILL danado puede ser el que falta para cuadrar.
+        let mut log = format!("{ARR}{}", pulsos(100)).into_bytes();
+        log.extend_from_slice(b"DEMO_TEL event=FILL ts=1 symbol=BTC\xff side=BUY\n");
+        let f = evaluar(Cursor::new(log)).expect("lector de prueba");
+        assert_eq!(*resultado(&f, "CORRIDA_F2"), NoPasa);
+        assert_eq!(
+            p("DEMO_TEL event=FILL ts=61 symbol=BTCUSDT side=BUY qty=nada\n"),
+            NoPasa
+        );
+        assert_eq!(p("DEMO_TEL event=ORDER_SEND symbol=BTCUSDT\n"), NoPasa);
+    }
+
+    #[test]
+    fn el_freno_cuenta_todo_disparo_y_exige_una_reconexion() {
+        use Resultado::{Nd, NoPasa, Pasa};
+        assert_eq!(tres("")[1], Pasa);
+        let latencia =
+            "[ts=9] DEMO_TEL event=IMMUNE_TRIGGER ts=9 motivo=LATENCIA lat_breach=true\n";
+        assert_eq!(tres(latencia)[1], NoPasa);
+        let f = filas_de(&format!("{ARR}{RECON}{}", pulsos(100)));
+        assert_eq!(
+            *resultado(&f, "FRENO"),
+            Nd,
+            "la reconexion del arranque no cuenta"
         );
     }
 }
