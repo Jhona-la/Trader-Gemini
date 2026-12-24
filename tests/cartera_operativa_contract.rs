@@ -2375,3 +2375,146 @@ async fn cartera_f2_un_evento_atrasado_que_la_lectura_no_traia_se_aplica_y_pide_
     assert!(!operable, "la lectura no lo traía: hay que pedir otra");
     assert!(tras_nuevo.unwrap() < saldo.unwrap() - 600.0);
 }
+
+/// Casos límite de la revisión del PR 253: ante la duda se retira el capital, y la lectura
+/// siguiente que sí cuadra con el stream lo devuelve.
+#[test]
+fn cartera_f2_casos_limite_entre_la_lectura_y_el_stream() {
+    const USDT: f64 = 1655.84314355;
+    const CORTE: u64 = MARCA + 100;
+    let mut c = catalogo(true);
+    for fila in execution_engine::colateral_index::parsear_asset_index_rest(INDICES).unwrap() {
+        c.insertar(fila);
+    }
+    let lectura = |cambios: &[(&str, serde_json::Value)]| {
+        let mut cuenta = cuenta_real();
+        for (campo, valor) in cambios {
+            *cuenta.pointer_mut(campo).unwrap() = valor.clone();
+        }
+        parse_account_cartera_uso(&cuenta.to_string()).unwrap()
+    };
+    let llega = |puente: &PuenteCuenta, ev: &EventoCartera| {
+        puente
+            .observar_cartera_stream(puente.era(), puente.socket(), ev)
+            .unwrap()
+    };
+    let sin_posiciones = |mut ev: EventoCartera| {
+        ev.posiciones.clear();
+        ev
+    };
+    let usdc = |marca, saldo| {
+        let mut ev = sin_posiciones(evento(marca, saldo, 0.0));
+        ev.activos[0].0 = "USDC".into();
+        ev
+    };
+    let (saldo, marca_usdt) = ("/assets/1/walletBalance", "/assets/1/updateTime");
+    let (cantidad, marca_trx) = ("/positions/0/positionAmt", "/positions/0/updateTime");
+    let marca_usdc = "/assets/2/updateTime";
+
+    // (caso, lectura, eventos que llegan después, ¿queda capital?, lectura siguiente)
+    let casos = [
+        (
+            "dos llenados con la misma marca y la lectura sólo traía el primero",
+            lectura(&[]),
+            vec![evento(MARCA + 9, USDT, 27.0), evento(MARCA + 9, 1655.8, 37.0)],
+            false,
+            lectura(&[(saldo, json!("1655.8")), (cantidad, json!("37"))]),
+        ),
+        (
+            "dos llenados con la misma marca y la lectura ya traía los dos",
+            lectura(&[]),
+            vec![evento(MARCA + 9, 1655.84428207, 17.0), evento(MARCA + 9, USDT, 27.0)],
+            false,
+            lectura(&[]),
+        ),
+        (
+            "cierre que la lectura no traía",
+            lectura(&[]),
+            vec![evento(MARCA + 20, USDT, 0.0)],
+            false,
+            lectura(&[
+                (marca_usdt, json!(MARCA + 20)),
+                (cantidad, json!("0")),
+                (marca_trx, json!(MARCA + 20)),
+            ]),
+        ),
+        (
+            "financiación que la lectura no traía",
+            lectura(&[]),
+            vec![sin_posiciones(evento(MARCA + 20, USDT - 0.01, 0.0))],
+            false,
+            lectura(&[(saldo, json!("1655.83314355")), (marca_usdt, json!(MARCA + 20))]),
+        ),
+        (
+            "financiación que la lectura ya traía",
+            lectura(&[(marca_usdt, json!(MARCA + 20))]),
+            vec![sin_posiciones(evento(MARCA + 20, USDT, 0.0))],
+            true,
+            lectura(&[(marca_usdt, json!(MARCA + 20))]),
+        ),
+        (
+            "activo sin marca en la lectura",
+            lectura(&[(marca_usdc, json!(0))]),
+            vec![usdc(MARCA + 5, 4999.0)],
+            false,
+            lectura(&[(marca_usdc, json!(MARCA + 6))]),
+        ),
+    ];
+    for (caso, primera, eventos, queda, siguiente) in &casos {
+        let puente = puente_f2();
+        let sesion = puente.sesion();
+        let operable = || puente.con_capital_cartera(&c, |_, _, cap| cap.is_some());
+        recibir_en(&puente, sesion, primera, CORTE, CORTE + 5, Some(CORTE)).expect(caso);
+        assert!(operable(), "{caso}: la primera lectura acredita");
+        for ev in eventos {
+            llega(&puente, ev);
+        }
+        assert_eq!(operable(), *queda, "{caso}");
+        recibir_en(&puente, sesion, siguiente, CORTE + 50, CORTE + 55, Some(CORTE + 50))
+            .expect(caso);
+        assert!(operable(), "{caso}: la lectura siguiente acredita");
+    }
+
+    // Un cierre ya visto no resucita con un evento anterior.
+    let puente = puente_f2();
+    let sesion = puente.sesion();
+    let operable = || puente.con_capital_cartera(&c, |_, _, cap| cap.is_some());
+    llega(&puente, &evento(MARCA + 30, USDT, 0.0));
+    let cerrada = lectura(&[
+        (marca_usdt, json!(MARCA + 30)),
+        (cantidad, json!("0")),
+        (marca_trx, json!(MARCA + 30)),
+    ]);
+    recibir_en(&puente, sesion, &cerrada, CORTE, CORTE + 5, Some(CORTE)).unwrap();
+    llega(&puente, &evento(MARCA + 25, USDT, 27.0));
+    assert!(operable(), "el evento anterior al cierre se descarta");
+
+    // La lectura de otra sesión no se registra.
+    let obsoleta = Err("CARTERA_REST_OBSOLETA".to_string());
+    let puente = puente_f2();
+    let sesion = puente.sesion();
+    let operable = || puente.con_capital_cartera(&c, |_, _, cap| cap.is_some());
+    let buena = lectura(&[]);
+    assert_eq!(
+        recibir_en(&puente, sesion + 1, &buena, CORTE, CORTE + 5, Some(CORTE)),
+        obsoleta
+    );
+    assert!(!operable(), "otra sesión");
+
+    // Un cambio entre registrar y aceptar anula la lectura.
+    let ticket = puente.ticket_uso_cartera(|| CORTE);
+    let en_vuelo = puente
+        .registrar_respuesta_uso_cartera(ticket, sesion, &buena, CORTE + 5, Some(CORTE))
+        .unwrap();
+    llega(&puente, &evento(MARCA + 20, USDT, 28.0));
+    assert_eq!(puente.aceptar_uso_cartera(en_vuelo), obsoleta);
+    assert!(!operable(), "evento entre registrar y aceptar");
+
+    // Con el margen por debajo del inicial, Binance recorta el disponible a cero: no cuadra.
+    assert!(buena.disponible_cuadra());
+    assert!(!lectura(&[
+        ("/totalInitialMargin", json!("7060")),
+        ("/availableBalance", json!("0")),
+    ])
+    .disponible_cuadra());
+}
