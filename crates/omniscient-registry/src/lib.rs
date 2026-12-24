@@ -102,10 +102,19 @@ impl Parameter {
 /// Los `Parameter` nunca se reemplazan ni se borran una vez insertados
 /// (toda escritura muta el valor atómico in situ), así que una entrada
 /// positiva sigue siendo la entrada viva del `SkipMap` para siempre.
-#[derive(Clone)]
 struct HotEntry {
     param: Option<Arc<Parameter>>,
-    gen: u64,
+    /// Atómica para renovar una ausencia caducada sin clonar la caché.
+    gen: AtomicU64,
+}
+
+impl Clone for HotEntry {
+    fn clone(&self) -> Self {
+        Self {
+            param: self.param.clone(),
+            gen: AtomicU64::new(self.gen.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// P2a.1: multiplicador impar de 64 bits estilo FxHash para dispersar la cache
@@ -317,7 +326,11 @@ impl OmniscientRegistry {
         match hot.get(name) {
             Some(e) => match &e.param {
                 Some(p) => HotLookup::Param(p.clone()),
-                None if e.gen == self.insert_gen.load(Ordering::Relaxed) => HotLookup::Absent,
+                None if e.gen.load(Ordering::Relaxed)
+                    == self.insert_gen.load(Ordering::Relaxed) =>
+                {
+                    HotLookup::Absent
+                }
                 None => HotLookup::Unknown,
             },
             None => HotLookup::Unknown,
@@ -328,7 +341,17 @@ impl OmniscientRegistry {
     /// el SkipMap. `gen` es la generación leída ANTES de la búsqueda: una
     /// ausencia sólo es válida si ninguna inserción la ha superado.
     fn hot_store(&self, name: &str, param: Option<Arc<Parameter>>, gen: u64) {
-        let mut map = (*self.hot.load_full()).clone();
+        let hot = self.hot.load_full();
+        if param.is_none() {
+            // Cada alta caduca todas las ausencias: volver a confirmar una no
+            // justifica copiar el mapa entero.
+            if let Some(e) = hot.get(name).filter(|e| e.param.is_none()) {
+                e.gen.fetch_max(gen, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut map = (*hot).clone();
+        let gen = AtomicU64::new(gen);
         map.insert(name.into(), HotEntry { param, gen });
         self.hot.store(Arc::new(map));
     }
@@ -601,7 +624,11 @@ impl OmniscientRegistry {
             match hot.get(name) {
                 Some(e) => match &e.param {
                     Some(p) => Hit::Val(p.get_value()),
-                    None if e.gen == self.insert_gen.load(Ordering::Relaxed) => Hit::Absent,
+                    None if e.gen.load(Ordering::Relaxed)
+                        == self.insert_gen.load(Ordering::Relaxed) =>
+                    {
+                        Hit::Absent
+                    }
                     None => Hit::Miss,
                 },
                 None => Hit::Miss,
@@ -1670,6 +1697,25 @@ mod tests {
         let _ = c_nan;
     }
 
+    /// Volver a confirmar una ausencia no copia la caché; el alta posterior de esa
+    /// misma clave sí se ve, también por el camino que lee sin clonar.
+    #[test]
+    fn una_ausencia_caducada_se_renueva_sin_copiar_la_cache() {
+        let r = OmniscientRegistry::new();
+        assert_eq!(r.get_value_raw("falta"), None);
+        for i in 0..50 {
+            r.set(&format!("alta_{i}"), 1.0);
+            let antes = r.hot.load_full();
+            assert!(matches!(r.hot_lookup("falta"), HotLookup::Unknown));
+            assert_eq!(r.get_value_raw("falta"), None);
+            assert!(r.get("falta", "prueba").is_none());
+            assert!(Arc::ptr_eq(&antes, &r.hot.load_full()), "alta {i}");
+            assert!(matches!(r.hot_lookup("falta"), HotLookup::Absent));
+        }
+        r.set("falta", 7.0);
+        assert_eq!(r.get_value_raw("falta"), Some(7.0));
+    }
+
     /// TENSORG1 (P1.1): copia literal del `get_value_fast` anterior a la
     /// delegacion en `get_value_raw`.
     fn get_value_fast_antiguo(reg: &OmniscientRegistry, name: &str) -> Option<f64> {
@@ -2273,10 +2319,16 @@ mod tests {
                 k.as_str().into(),
                 HotEntry {
                     param: p.clone(),
-                    gen,
+                    gen: gen.into(),
                 },
             );
-            fast_map.insert(k.as_str().into(), HotEntry { param: p, gen });
+            fast_map.insert(
+                k.as_str().into(),
+                HotEntry {
+                    param: p,
+                    gen: gen.into(),
+                },
+            );
         }
 
         assert_eq!(std_map.len(), fast_map.len());
@@ -2295,10 +2347,16 @@ mod tests {
                 k.as_str().into(),
                 HotEntry {
                     param: p.clone(),
-                    gen,
+                    gen: gen.into(),
                 },
             );
-            fast_map.insert(k.as_str().into(), HotEntry { param: p, gen });
+            fast_map.insert(
+                k.as_str().into(),
+                HotEntry {
+                    param: p,
+                    gen: gen.into(),
+                },
+            );
         }
 
         for k in &keys {
@@ -2306,7 +2364,11 @@ mod tests {
             let b = fast_map.get(k.as_str());
             match (a, b) {
                 (Some(ea), Some(eb)) => {
-                    assert_eq!(ea.gen, eb.gen, "gen discrepa para {k}");
+                    assert_eq!(
+                        ea.gen.load(Ordering::Relaxed),
+                        eb.gen.load(Ordering::Relaxed),
+                        "gen discrepa para {k}"
+                    );
                     match (&ea.param, &eb.param) {
                         (None, None) => {}
                         (Some(pa), Some(pb)) => {
