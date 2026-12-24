@@ -155,6 +155,14 @@ pub struct CarteraReal {
     pub resyncs: usize,
     /// Líneas `[CARTERA]` con `estado=INCOMPLETA`.
     pub incompletas: usize,
+    /// Ventanas operativas `[CARTERA] operativa 60 s` (F2).
+    pub operativas_60s: usize,
+    /// Última línea `[CARTERA] operativa 60 s` (F2).
+    pub ultima_operativa: Option<String>,
+    /// Líneas `[CARTERA] IMMUNE_TRIGGER` (F2), tal cual.
+    pub immune: Vec<String>,
+    /// Líneas F2 cortadas por el escritor del log.
+    pub truncadas: usize,
 }
 
 impl CarteraReal {
@@ -180,7 +188,38 @@ impl CarteraReal {
         } else if l.contains("[CARTERA] 60 s") {
             self.ventanas_60s += 1;
             self.ultima_60s = Some(l.to_string());
+        } else if l.contains("[CARTERA] operativa 60 s") {
+            self.operativas_60s += 1;
+            self.ultima_operativa = Some(l.to_string());
+            if linea_f2_cortada(l) {
+                self.truncadas += 1;
+            }
+        } else if l.contains("[CARTERA] IMMUNE_TRIGGER origen=") {
+            self.immune.push(l.to_string());
+            if linea_f2_cortada(l) {
+                self.truncadas += 1;
+            }
         }
+    }
+}
+
+/// El valor de `clave` termina en exactamente 8 decimales (el `{:.8}` del motor).
+fn campo_8_dec(linea: &str, clave: &str) -> bool {
+    campo(linea, clave)
+        .and_then(|v| v.rsplit_once('.'))
+        .is_some_and(|(_, d)| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// ¿La línea F2 (`operativa 60 s` o `IMMUNE_TRIGGER`) llegó cortada?
+/// La forma corta de IMMUNE_TRIGGER (sólo `origen=`) está completa.
+fn linea_f2_cortada(l: &str) -> bool {
+    if l.contains("[CARTERA] operativa 60 s") {
+        campo_f64(l, "saldo_operable").is_none()
+            || campo_f64(l, "margen_largo").is_none()
+            || !campo_8_dec(l, "margen_corto")
+    } else {
+        campo(l, "pnl_trading").is_some()
+            && (campo_f64(l, "reval_colateral").is_none() || !campo_8_dec(l, "flujo_externo"))
     }
 }
 
@@ -899,6 +938,28 @@ pub fn render_cartera_real(r: &InformeReal) -> String {
         }
         None => s.push_str("  ultimo 60 s: N/D\n"),
     }
+    if c.operativas_60s > 0 || !c.immune.is_empty() {
+        let ultima = c.ultima_operativa.as_deref().unwrap_or("");
+        let fo = |k: &str| campo(ultima, k).unwrap_or("N/D").to_string();
+        s.push_str(&format!(
+            "  F2 operativa 60 s: {} ventana(s) · saldo_operable={} margen_largo={} margen_corto={}\n",
+            c.operativas_60s,
+            fo("saldo_operable"),
+            fo("margen_largo"),
+            fo("margen_corto"),
+        ));
+        for l in &c.immune {
+            let fo2 = |k: &str| campo(l, k).unwrap_or("N/D").to_string();
+            s.push_str(&format!(
+                "  F2 IMMUNE_TRIGGER: origen={} pnl_trading={} reval_colateral={} flujo_externo={}\n",
+                fo2("origen"),
+                fo2("pnl_trading"),
+                fo2("reval_colateral"),
+                fo2("flujo_externo"),
+            ));
+        }
+        s.push_str(&format!("  F2 líneas cortadas: {}\n", c.truncadas));
+    }
     s
 }
 
@@ -1200,5 +1261,79 @@ mod tests_report_demo_real {
         assert_eq!(r.cartera.lineas, 0);
         let texto = render_report_real(&r);
         assert!(texto.contains("sin líneas [CARTERA]"), "{texto}");
+    }
+
+    // ---- F2: el informe lee las líneas que el motor escribe en F2 ----
+    // Formatos copiados de lineas_f2_del_motor.txt (god_engine.rs L4799 y
+    // L5613/L5617 en main 8db77b32): valores siempre con {:.8}; IMMUNE_TRIGGER
+    // tiene forma larga (con desglose) y forma corta (sólo origen=).
+
+    const LOG_F2: &str = "\
+[CARTERA] arranque modo=multi estado=COMPLETA mando=USDT_F1 activos_act=2 elegibles=2
+[CARTERA] operativa 60 s saldo_operable=100.12345678 margen_largo=50.00000001 margen_corto=-10.00000002
+[CARTERA] operativa 60 s saldo_operable=90.50000000 margen_largo=40.25000000 margen_corto=-9.75000000
+[CARTERA] IMMUNE_TRIGGER origen=REST_TOTAL_MARGIN_BREACH pnl_trading=12.50000000 reval_colateral=-3.25000000 flujo_externo=0.00000000
+";
+
+    #[test]
+    fn cartera_real_f2_corrida_completa() {
+        let r = build_report_real(LOG_F2);
+        let c = &r.cartera;
+        assert_eq!(c.operativas_60s, 2, "{:?}", c);
+        assert_eq!(c.ventanas_60s, 0, "una operativa no suma en ventanas_60s");
+        assert_eq!(c.immune.len(), 1);
+        assert_eq!(c.truncadas, 0);
+        assert!(
+            c.ultima_operativa
+                .as_deref()
+                .unwrap_or("")
+                .contains("margen_corto=-9.75000000"),
+            "{:?}",
+            c.ultima_operativa
+        );
+        let texto = render_report_real(&r);
+        assert!(texto.contains("F2 operativa 60 s: 2"), "{texto}");
+        assert!(texto.contains("saldo_operable=90.50000000"), "{texto}");
+        assert!(
+            texto.contains("origen=REST_TOTAL_MARGIN_BREACH pnl_trading=12.50000000"),
+            "{texto}"
+        );
+        assert!(texto.contains("F2 líneas cortadas: 0"), "{texto}");
+    }
+
+    const LOG_F2_CORTADAS: &str = "\
+[CARTERA] operativa 60 s saldo_operable=10.00000000 margen_largo=5.00000000
+[CARTERA] operativa 60 s saldo_operable=10.00000000 margen_largo=5.00000000 margen_corto=-1.0000000
+[CARTERA] IMMUNE_TRIGGER origen=EQUITY_CARTERA pnl_trading=N/D reval_colateral=-1.00000000
+[CARTERA] IMMUNE_TRIGGER origen=EQUITY_CARTERA pnl_trading=1.00000000 reval_colateral=-1.00000000 flujo_externo=0.5000000
+[CARTERA] IMMUNE_TRIGGER origen=REST_TOTAL_MARGIN_BREACH
+";
+
+    #[test]
+    fn cartera_real_f2_lineas_cortadas() {
+        let r = build_report_real(LOG_F2_CORTADAS);
+        let c = &r.cartera;
+        assert_eq!(c.operativas_60s, 2, "{:?}", c);
+        assert_eq!(c.immune.len(), 3, "{:?}", c.immune);
+        assert_eq!(
+            c.truncadas, 4,
+            "operativa sin tercer valor + operativa con 7 decimales + IMMUNE sin flujo_externo + IMMUNE con 7 decimales; la forma corta no cuenta"
+        );
+        let texto = render_report_real(&r);
+        assert!(texto.contains("F2 líneas cortadas: 4"), "{texto}");
+        assert!(texto.contains("origen=REST_TOTAL_MARGIN_BREACH"), "{texto}");
+    }
+
+    #[test]
+    fn cartera_real_f1_sin_lineas_f2() {
+        let r = build_report_real(LOG_CARTERA);
+        let c = &r.cartera;
+        assert_eq!(c.operativas_60s, 0, "{:?}", c);
+        assert!(c.immune.is_empty(), "{:?}", c.immune);
+        assert_eq!(c.truncadas, 0);
+        let texto = render_report_real(&r);
+        assert!(!texto.contains("IMMUNE_TRIGGER"), "{texto}");
+        assert!(!texto.contains("operativa 60 s"), "{texto}");
+        assert!(!texto.contains("F2 líneas cortadas"), "{texto}");
     }
 }
