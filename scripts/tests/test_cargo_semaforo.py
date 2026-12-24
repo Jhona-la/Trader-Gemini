@@ -508,5 +508,60 @@ class CargoSemaforoTests(unittest.TestCase):
                 self.assertIn("DISCO_LIBRE_GB=desconocida", r.stdout)
 
 
+    # ---- D19 v6: variables incrementales y debuginfo del semaforo --------
+
+    def test_variables_incrementales_por_defecto_se_exportan_y_registran(self):
+        # `None` BORRA la variable heredada; con las tres ausentes, ${VAR:-0}
+        # debe fijarlas a 0 y dejar constancia en ADQUIERE y LIBERA.
+        r = self.correr(
+            "check", SEMAFORO_SOLO_DECIDIR=1, CARGO_INCREMENTAL=None,
+            CARGO_PROFILE_DEV_DEBUG=None, CARGO_PROFILE_TEST_DEBUG=None,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        esperado = ("CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 "
+                    "CARGO_PROFILE_TEST_DEBUG=0")
+        self.assertIn(esperado, r.stdout)
+        log = self.bitacora.read_text(encoding="utf-8")
+        self.assertIn("ADQUIERE", log)
+        self.assertIn("LIBERA (solo decidir)", log)
+        self.assertEqual(log.count(esperado), 2, log)
+        self.assertFalse(self.cerrojo.exists(), "el cerrojo se libera al salir")
+
+    def test_escape_de_variables_incrementales_por_entorno(self):
+        # El llamador puede conservar otros valores; deben verse en stdout y
+        # dos veces en la bitacora (ADQUIERE y LIBERA).
+        r = self.correr(
+            "check", SEMAFORO_SOLO_DECIDIR=1, CARGO_INCREMENTAL="1",
+            CARGO_PROFILE_DEV_DEBUG="2", CARGO_PROFILE_TEST_DEBUG="2",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        esperado = ("CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=2 "
+                    "CARGO_PROFILE_TEST_DEBUG=2")
+        self.assertIn(esperado, r.stdout)
+        log = self.bitacora.read_text(encoding="utf-8")
+        self.assertEqual(log.count(esperado), 2, log)
+
+    def test_variables_incrementales_llegan_al_proceso_cargo(self):
+        # Ademas de registrarse, las variables deben heredarlas el hijo cargo.
+        traza = Path(tempfile.mkdtemp(prefix="semaforo-cargo-env-")) / "env.txt"
+        self.addCleanup(shutil.rmtree, traza.parent, True)
+        cuerpo_cargo = (
+            'printf "CARGO_INCREMENTAL=%s CARGO_PROFILE_DEV_DEBUG=%s '
+            'CARGO_PROFILE_TEST_DEBUG=%s\n" "$CARGO_INCREMENTAL" '
+            '"$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG" '
+            f'>> "{traza.as_posix()}"\nexit 0\n'
+        )
+        bin_dir = self.bin_aislado(df=self.df_falso(488281250), cargo=cuerpo_cargo)
+        r = self.correr_aislado(
+            bin_dir, "check", CARGO_INCREMENTAL="1",
+            CARGO_PROFILE_DEV_DEBUG="2", CARGO_PROFILE_TEST_DEBUG="2",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(
+            traza.read_text(encoding="utf-8").strip(),
+            "CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_TEST_DEBUG=2",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

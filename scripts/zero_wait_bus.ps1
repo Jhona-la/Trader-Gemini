@@ -575,7 +575,8 @@ switch ($Action) {
         foreach ($entry in $ignoreEntries) {
             if ($currentIgnore -notcontains $entry) { Add-Content -LiteralPath $gitignorePath -Value $entry }
         }
-        $env:SCCACHE_CACHE_SIZE = "100G"
+        # Let sccache read its environment and config file. The local default is 10 GiB in 0.19.0.
+        # A running server keeps the cache size it loaded at startup.
         if (Get-Command sccache -ErrorAction SilentlyContinue) {
             sccache --start-server 2>$null | Out-Null
             sccache --show-stats 2>$null | Out-Null

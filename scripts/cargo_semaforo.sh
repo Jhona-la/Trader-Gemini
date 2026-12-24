@@ -135,6 +135,15 @@ if [ "$sin_pdb" = "si" ]; then
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:+$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS }-C link-arg=/DEBUG:NONE"
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 fi
+
+# D19 v6 (alineacion con CI .github/workflows/puerta-lineas.yml:68-70):
+# Sin cache incremental ni debuginfo no solicitado en los procesos del
+# semaforo, para evitar nuevas escrituras en target/debug/incremental.
+# El escape por entorno usa ${VAR:-0}; los valores efectivos se anotan
+# en ADQUIERE y LIBERA. Esto no toca los artefactos ya escritos en target.
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
+export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
 bitacora="$raiz/logs/semaforo.log"
 registrar() { printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$agente" "$*" >> "$bitacora"; }
 
@@ -410,11 +419,11 @@ if [ -n "${SEMAFORO_PRUEBA_ROBO:-}" ]; then
   # Costura de prueba: otro agente toma el cerrojo mientras «compilamos».
   printf '%s\n' "$SEMAFORO_PRUEBA_ROBO" > "$cerrojo/dueno"
 fi
-registrar "ADQUIERE ram_libre=${ram_log} disco_libre=${disco_log} jobs=${CARGO_BUILD_JOBS:-todos}: cargo $*"
+registrar "ADQUIERE ram_libre=${ram_log} disco_libre=${disco_log} jobs=${CARGO_BUILD_JOBS:-todos} CARGO_INCREMENTAL=${CARGO_INCREMENTAL} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG} CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}: cargo $*"
 
 if [ "${SEMAFORO_SOLO_DECIDIR:-0}" = "1" ]; then
-  echo "[semaforo] turno concedido; CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-todos} CARGO_UNSTABLE_CHECKSUM_FRESHNESS=$CARGO_UNSTABLE_CHECKSUM_FRESHNESS DISCO_LIBRE_GB=${disco_ver} DISCO_MIN_GB=${disco_min} (GB decimal, 1 GB = 1e9 B) SIN_PDB=${sin_pdb} CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-}"
-  registrar "LIBERA (solo decidir) $(disco_al_liberar)"
+  echo "[semaforo] turno concedido; CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-todos} CARGO_UNSTABLE_CHECKSUM_FRESHNESS=$CARGO_UNSTABLE_CHECKSUM_FRESHNESS CARGO_INCREMENTAL=$CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG=$CARGO_PROFILE_TEST_DEBUG DISCO_LIBRE_GB=${disco_ver} DISCO_MIN_GB=${disco_min} (GB decimal, 1 GB = 1e9 B) SIN_PDB=${sin_pdb} CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-}"
+  registrar "LIBERA (solo decidir) $(disco_al_liberar) CARGO_INCREMENTAL=${CARGO_INCREMENTAL} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG} CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG}"
   exit 0
 fi
 
