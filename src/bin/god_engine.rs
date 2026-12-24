@@ -10498,11 +10498,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(canal) = &enlace_control_f1 {
                 let token = oms_session.snapshot_token();
-                let desde = epoch_ms_host().saturating_sub(3_600_000);
+                // Llega hasta la marca de la base, que es la del último cambio de saldo antes de
+                // arrancar: la consulta normal sólo mira unas horas atrás.
+                let desde = epoch_ms_host().saturating_sub(48 * 3_600_000);
                 rt_handle_for_thread.block_on(canal.ingresos_al_apagar(
                     &puente_cuenta,
                     token.generation(),
-                    || token.executor().fetch_income_paged(&[], desde, 4),
+                    || token.executor().fetch_income_paged(&[], desde, 10),
                 ));
                 if !rt_handle_for_thread.block_on(canal.finalizar()) {
                     telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
