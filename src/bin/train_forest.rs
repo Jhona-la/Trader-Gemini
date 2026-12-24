@@ -382,6 +382,9 @@ struct HarHistory {
     ignored_overlap: usize,
     invalid_prices: usize,
     seams: Vec<(u64, u64)>,
+    // Solo observado: intervalos contiguos por RUN/simbolo/epoca/generacion.
+    // Vacio en TGMTICK1; sus reglas de continuidad permanecen intactas.
+    observed_spans: Vec<(u64, u64)>,
 }
 
 impl HarHistory {
@@ -445,7 +448,73 @@ impl HarHistory {
         self.append_through(&raw, end)
     }
 
+    fn append_observed(
+        &mut self,
+        source: &backtest_engine::observed_events::history::CausalHistory,
+        end: u64,
+    ) -> Result<(), String> {
+        let marks = source.through(end).map_err(|e| e.to_string())?;
+        if marks.is_empty() {
+            return Err(
+                "HAR_NO_VIABLE: historial observado sin mids disponibles hasta el corte".into(),
+            );
+        }
+        // Cada rol conserva su propio pasado sellado, incluido su warmup.
+        // Nunca se enlazan precios de dos particiones observadas distintas.
+        let mut next = Self::default();
+        let mut previous: Option<&backtest_engine::observed_events::history::PriceMark> = None;
+        let mut sum = 0.0;
+        for mark in marks {
+            if !(mark.mid.is_finite() && mark.mid > 0.0) {
+                return Err("HAR_NO_VIABLE: mid observado no admisible en el prefijo".into());
+            }
+            if let Some(old) = previous.filter(|old| old.same_epoch(mark)) {
+                if mark.available_ms < old.available_ms || mark.ingest_seq <= old.ingest_seq {
+                    return Err("HAR_NO_VIABLE: orden causal observado invalido".into());
+                }
+                let r = (mark.mid - old.mid) / old.mid;
+                sum += r * r;
+                if let Some(span) = next.observed_spans.last_mut() {
+                    span.1 = mark.available_ms;
+                }
+            } else {
+                if let Some(old) = previous {
+                    next.seams.push((old.available_ms, mark.available_ms));
+                }
+                // Cada epoca tiene su propio prefijo: evita cancelacion por
+                // varianza acumulada en una epoca anterior ya desconectada.
+                sum = 0.0;
+                next.observed_spans
+                    .push((mark.available_ms, mark.available_ms));
+            }
+            if !sum.is_finite() {
+                return Err("HAR_NO_VIABLE: prefijo observado de varianza no finito".into());
+            }
+            if let Some(last) = next.points.last_mut().filter(|p| p.0 == mark.available_ms) {
+                last.1 = sum;
+            } else {
+                next.points.push((mark.available_ms, sum));
+            }
+            next.last_mid = Some(mark.mid);
+            previous = Some(mark);
+        }
+        *self = next;
+        Ok(())
+    }
+
     fn rv(&self, start: u64, end: u64) -> Option<f64> {
+        if !self.observed_spans.is_empty() {
+            // La epoca mas reciente disponible en end gobierna la ventana.
+            // Una frontera futura no retira historia pasada ya admitida.
+            let &(first, last) = self
+                .observed_spans
+                .iter()
+                .rev()
+                .find(|&&(first, _)| first <= end)?;
+            if start < first || end > last {
+                return None;
+            }
+        }
         if start >= end || start < self.points.first()?.0 || end > self.points.last()?.0 {
             return None;
         }
@@ -556,6 +625,9 @@ struct HarModel {
     windows: Vec<usize>,
     beta: Vec<f64>, // Intercepto seguido de pendientes, en unidades originales.
     ridge_lambda: f64,
+    trace_gram: f64,
+    p: usize,
+    rms_train: Vec<f64>,
 }
 
 impl HarModel {
@@ -648,6 +720,9 @@ fn har_ridge(x: &[Vec<f64>], y: &[f64], windows: Vec<usize>) -> Option<HarModel>
         windows,
         beta,
         ridge_lambda,
+        trace_gram: trace,
+        p,
+        rms_train: scales,
     })
 }
 
@@ -660,6 +735,17 @@ struct HarCalibration {
     model: Option<HarModel>,
     floor: Option<f64>,
     record: serde_json::Value,
+}
+
+impl HarCalibration {
+    // D11: publicar los valores del mismo ajuste, sin reconstruir Gram ni RMS.
+    fn record_observed_ridge(&mut self) {
+        let model = self.model.as_ref();
+        self.record["schema"] = serde_json::json!("har-rv-qlike-v2");
+        self.record["trace_gram"] = serde_json::json!(model.map(|m| m.trace_gram));
+        self.record["p"] = serde_json::json!(model.map(|m| m.p));
+        self.record["rms_train"] = serde_json::json!(model.map(|m| &m.rms_train));
+    }
 }
 
 fn fit_har(history: &HarHistory, ts: &[u64], y: &[f64], tau: u64) -> HarCalibration {
@@ -1666,10 +1752,48 @@ fn admitir_cinta_para_muestras(
 
 /// TGBG-5: las fuentes declaradas (train, `--val-in` y `--test-in`), TODAS admitidas antes de preparar una sola
 /// muestra. Un rechazo de cualquiera detiene el entrenador antes del primer build.
-struct FuentesAdmitidas {
-    train: quantum_engine::tgb_generation::CintaAdmitida,
-    seleccion: Option<quantum_engine::tgb_generation::CintaAdmitida>,
-    test: Option<quantum_engine::tgb_generation::CintaAdmitida>,
+#[allow(clippy::large_enum_variant)] // hay a lo sumo cuatro fuentes por ejecución
+enum FuenteMuestras {
+    Cinta(quantum_engine::tgb_generation::CintaAdmitida),
+    Observada(String),
+}
+
+impl FuenteMuestras {
+    fn append_har(
+        &self,
+        history: &mut HarHistory,
+        end: u64,
+        observed: Option<&backtest_engine::observed_events::training::ObservedSession>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Cinta(cinta) => history.append_admitted(cinta, end),
+            Self::Observada(path) => {
+                let session = observed.ok_or("HAR_NO_VIABLE: sesion observada ausente")?;
+                let source = session.history(path).map_err(|e| e.to_string())?;
+                history.append_observed(source, end)
+            }
+        }
+    }
+}
+
+fn admitir_early_stop(
+    path: &str,
+    observed: bool,
+    admitir: &dyn Fn(&str) -> Result<quantum_engine::tgb_generation::CintaAdmitida, String>,
+) -> Result<Option<FuenteMuestras>, String> {
+    if path.is_empty() {
+        Ok(None)
+    } else if observed {
+        Ok(Some(FuenteMuestras::Observada(path.into())))
+    } else {
+        admitir(path).map(|cinta| Some(FuenteMuestras::Cinta(cinta)))
+    }
+}
+
+struct FuentesAdmitidas<F = quantum_engine::tgb_generation::CintaAdmitida> {
+    train: F,
+    seleccion: Option<F>,
+    test: Option<F>,
 }
 
 fn admitir_fuentes(
@@ -1764,7 +1888,32 @@ fn salir_si_error<T, E: std::fmt::Display>(res: Result<T, E>, contexto: &str) ->
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--capabilities" {
+        let capabilities = salir_si_error(
+            backtest_engine::observed_events::training::capabilities(),
+            "identidad del binario",
+        );
+        println!("{capabilities}");
+        return;
+    }
+    let input_spec = salir_si_error(
+        backtest_engine::observed_events::contract::input_spec(&args),
+        "selector de entrada rechazado antes de E/S",
+    );
+    let observed = match input_spec {
+        backtest_engine::observed_events::contract::InputSpec::LegacyTicks => None,
+        backtest_engine::observed_events::contract::InputSpec::ObservedEventsV1
+        | backtest_engine::observed_events::contract::InputSpec::ObservedEventsV2 => {
+            Some(salir_si_error(
+                backtest_engine::observed_events::training::ObservedSession::prepare(
+                    &mut args,
+                    quantum_engine::orderbook::microestructura_mejor_nivel,
+                ),
+                "entrada observada rechazada; candidato conservado",
+            ))
+        }
+    };
     let symbol = if args.len() > 1 && !args[1].starts_with('-') {
         args[1].clone()
     } else {
@@ -1809,7 +1958,10 @@ fn main() {
     let test_in = arg("--test-in", "");
     require_promotion_holdout(promote, &test_in).expect("promotion contract rejected before I/O");
     // QS-2: libro de usos del holdout final y motivo declarado para reusarlo.
-    let holdout_ledger = arg("--holdout-ledger", model_manifest::DEFAULT_HOLDOUT_LEDGER);
+    let holdout_ledger = observed
+        .as_ref()
+        .map(|s| s.holdout_ledger())
+        .unwrap_or_else(|| arg("--holdout-ledger", model_manifest::DEFAULT_HOLDOUT_LEDGER));
     let test_reuse = arg("--test-reuse", "");
     // TGBG-5: --val-in se lee aqui (antes de admitir) y el indice revisado de generacion se carga con su pin.
     let val_in = arg("--val-in", "");
@@ -1936,28 +2088,37 @@ fn main() {
     // TGB-E: cinta lógica (`.bin`, o `.bin.tgb` verificado entero si el `.bin` no existe).
     // TGBG-5: train, selección y test ADMITIDOS por el puente común ANTES de construir una sola muestra; un
     // rechazo de cualquiera sale con su causa sin preparar nada.
-    let fuentes = admitir_fuentes(&in_path, &val_in, &test_in, &|p: &str| {
-        admitir_cinta_para_muestras(p, &lectores_generacion, indice_generacion.as_ref())
-    })
-    .unwrap_or_else(|e| {
-        eprintln!("❌ {e}");
-        std::process::exit(1);
-    });
-    // La fuente adicional tambien se admite antes del primer build.
-    let early_stop_source = if early_stop_in.is_empty() {
-        None
+    // El selector elige fuentes selladas observadas o cintas admitidas TGB.
+    // No se entrega un bundle observado al lector de cintas ni a su cache.
+    let fuentes: FuentesAdmitidas<FuenteMuestras> = if observed.is_some() {
+        FuentesAdmitidas {
+            train: FuenteMuestras::Observada(in_path.clone()),
+            seleccion: Some(FuenteMuestras::Observada(val_in.clone())),
+            test: Some(FuenteMuestras::Observada(test_in.clone())),
+        }
     } else {
-        Some(salir_si_error(
-            admitir_cinta_para_muestras(
-                &early_stop_in,
-                &lectores_generacion,
-                indice_generacion.as_ref(),
-            ),
-            "early-stop source rejected before samples",
-        ))
+        let fuentes = admitir_fuentes(&in_path, &val_in, &test_in, &|p: &str| {
+            admitir_cinta_para_muestras(p, &lectores_generacion, indice_generacion.as_ref())
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("❌ {e}");
+            std::process::exit(1);
+        });
+        FuentesAdmitidas {
+            train: FuenteMuestras::Cinta(fuentes.train),
+            seleccion: fuentes.seleccion.map(FuenteMuestras::Cinta),
+            test: fuentes.test.map(FuenteMuestras::Cinta),
+        }
     };
+    // La fuente early stop tambien esta sellada antes del primer build.
+    let early_stop_source = salir_si_error(
+        admitir_early_stop(&early_stop_in, observed.is_some(), &|path| {
+            admitir_cinta_para_muestras(path, &lectores_generacion, indice_generacion.as_ref())
+        }),
+        "early-stop source rejected before samples",
+    );
     // ── 1+2. Muestras: features+etiquetas desde ticks (reutilizable) ────
-    let build = |cinta: &quantum_engine::tgb_generation::CintaAdmitida| -> Samples {
+    let build_legacy_ticks = |cinta: &quantum_engine::tgb_generation::CintaAdmitida| -> Samples {
         // TGBG-5: se consume la instantánea ADMITIDA (los bytes analizados), con parseo LE seguro.
         let path_s = cinta.ruta_logica().display().to_string();
         let path: &str = &path_s;
@@ -2556,6 +2717,25 @@ fn main() {
         }
         Samples { feats, labels, persist, ts: sample_ts }
     };
+    let build = |fuente: &FuenteMuestras| -> Samples {
+        match fuente {
+            FuenteMuestras::Cinta(cinta) => build_legacy_ticks(cinta),
+            FuenteMuestras::Observada(path) => {
+                let Some(session) = observed.as_ref() else {
+                    eprintln!("❌ selector observado ya validado");
+                    std::process::exit(1)
+                };
+                // Arrays observados: volatilidad desde mids, sin WindowStats ni nocional L1.
+                let s = salir_si_error(session.samples(path), "particion observada no sellada");
+                Samples {
+                    feats: s.feats,
+                    labels: s.labels,
+                    persist: s.persist,
+                    ts: s.ts,
+                }
+            }
+        }
+    };
     let s_train = build(&fuentes.train);
     let (feats, labels, persist_all, sample_ts) =
         (s_train.feats, s_train.labels, s_train.persist, s_train.ts);
@@ -2647,12 +2827,29 @@ fn main() {
             "invalid train/early-stop/selection separation",
         );
         let retained_ts = train.intervals.iter().map(|v| v.start).collect();
+        let identity = match early_src {
+            FuenteMuestras::Cinta(cinta) => {
+                format!("sha256={}", cache_columnas::hex(&cinta.sha256_original()))
+            }
+            FuenteMuestras::Observada(path) => {
+                let Some(session) = observed.as_ref() else {
+                    eprintln!("❌ sesion observada sellada");
+                    std::process::exit(1)
+                };
+                format!(
+                    "contrato_sha256={}; bundle={}; admision={}",
+                    session.contract_sha256,
+                    path,
+                    session.evidence.display()
+                )
+            }
+        };
         println!(
-            "   early-stop independiente: {} filas, purga train={} (horizonte={}ms), sha256={}",
+            "   early-stop independiente: {} filas, purga train={} (horizonte={}ms), {}",
             early.labels.len(),
             purged,
             horizon_ms,
-            cache_columnas::hex(&early_src.sha256_original())
+            identity
         );
         (train.features, train.labels, retained_ts)
     } else {
@@ -2662,7 +2859,11 @@ fn main() {
     // de incorporar el tape de seleccion al historial de diagnostico.
     let har_calibration = if label_mode == "vol" {
         har_history = har_history.and_then(|mut h| {
-            h.append_admitted(&fuentes.train, tr_ts.last().copied().unwrap_or(0))?;
+            fuentes.train.append_har(
+                &mut h,
+                tr_ts.last().copied().unwrap_or(0),
+                observed.as_ref(),
+            )?;
             Ok(h)
         });
         let mut calibration = match &har_history {
@@ -2674,25 +2875,50 @@ fn main() {
             },
         };
         calibration.record["train_input"] = serde_json::json!(&in_path);
-        calibration.record["history_source"] =
-            serde_json::json!("instantanea CintaAdmitida; parseo LE comun; sin reabrir rutas");
-        calibration.record["train_admitted_sha256"] =
-            serde_json::json!(cache_columnas::hex(&fuentes.train.sha256_original()));
         calibration.record["selection_labels_used_for_fit"] = serde_json::json!(false);
-        // El linaje auxiliar identifica los mismos bytes admitidos, aunque la
-        // ruta logica cambie despues o solo exista su transporte .bin.tgb.
-        calibration.record["train_lineage"] = salir_si_error(
-            serde_json::to_value(model_manifest::InputRecord {
-                role: "train".into(),
-                path: in_path.clone(),
-                bytes: fuentes.train.bytes().len() as u64,
-                sha256: cache_columnas::hex(&fuentes.train.sha256_original()),
-                first_ts_ms: tr_ts.first().copied(),
-                last_ts_ms: tr_ts.last().copied(),
-                samples: Some(tr_ts.len()),
-            }),
-            "HAR train lineage JSON",
-        );
+        match &fuentes.train {
+            FuenteMuestras::Cinta(cinta) => {
+                calibration.record["history_source"] = serde_json::json!(
+                    "instantanea CintaAdmitida; parseo LE comun; sin reabrir rutas"
+                );
+                calibration.record["train_admitted_sha256"] =
+                    serde_json::json!(cache_columnas::hex(&cinta.sha256_original()));
+                // Linaje de los mismos bytes admitidos, tambien para .bin.tgb.
+                calibration.record["train_lineage"] = salir_si_error(
+                    serde_json::to_value(model_manifest::InputRecord {
+                        role: "train".into(),
+                        path: in_path.clone(),
+                        bytes: cinta.bytes().len() as u64,
+                        sha256: cache_columnas::hex(&cinta.sha256_original()),
+                        first_ts_ms: tr_ts.first().copied(),
+                        last_ts_ms: tr_ts.last().copied(),
+                        samples: Some(tr_ts.len()),
+                    }),
+                    "HAR train lineage JSON",
+                );
+            }
+            FuenteMuestras::Observada(path) => {
+                let Some(session) = observed.as_ref() else {
+                    eprintln!("❌ selector observado ya validado");
+                    std::process::exit(1)
+                };
+                calibration.record_observed_ridge();
+                calibration.record["history_source"] = serde_json::json!(format!(
+                    "{}: mids del replay sellado <= corte; particion aislada; fronteras RUN/simbolo/epoca/generacion",
+                    session.input_format()
+                ));
+                // Contrato y recibo identificados; no se inventa un hash de CintaAdmitida.
+                let status = calibration.record["status"].clone();
+                calibration.record["train_lineage"] = serde_json::json!({
+                    "status": status, "input_format": session.input_format(),
+                    "role": "train", "path": path,
+                    "contract_sha256": &session.contract_sha256,
+                    "admission_receipt": &session.evidence,
+                    "first_ts_ms": tr_ts.first(), "last_ts_ms": tr_ts.last(),
+                    "samples": tr_ts.len(),
+                });
+            }
+        }
         let bytes = salir_si_error(
             serde_json::to_vec_pretty(&calibration.record),
             "HAR calibration JSON",
@@ -2720,10 +2946,13 @@ fn main() {
     if har_calibration.is_some() {
         har_history = har_history.and_then(|mut h| {
             let end = va_ts.last().copied().unwrap_or(0);
-            // El sufijo purgado tambien es pasado legitimo para seleccion.
-            h.append_admitted(&fuentes.train, end)?;
+            // Legado: el sufijo purgado tambien es pasado legitimo para seleccion.
+            // Observado: cada rol usa su propio warmup sellado, sin unir RUN.
+            if observed.is_none() {
+                fuentes.train.append_har(&mut h, end, None)?;
+            }
             if let Some(cinta) = fuentes.seleccion.as_ref() {
-                h.append_admitted(cinta, end)?;
+                cinta.append_har(&mut h, end, observed.as_ref())?;
             }
             Ok(h)
         });
@@ -3011,39 +3240,51 @@ fn main() {
     // --test-in la evidencia es de selección y NO es apta para promoción
     // (`require_promotion_holdout` ya lo impidió al arrancar).
     let mut har_test = None;
-    let (test_ok, test_evidencia): (bool, Option<(f64, f64, model_manifest::InputRecord)>) = if test_in.is_empty() {
-        println!("   sin --test-in: evidencia de selección solamente; NO apta para promoción");
-        (true, None)
-    } else {
-        let Some(cinta_test) = fuentes.test.as_ref() else {
-            eprintln!("❌ --test-in sin admitir");
-            std::process::exit(1);
-        };
-        let s_test = build(cinta_test);
-        let test = como_intervalos(&s_test.feats, &s_test.labels, &s_test.ts, horizon_ms);
-        require_later_holdout(&test, evidence_end).expect("invalid final holdout");
-        let pred = serving_predictions(&model, &test.features).expect("invalid test predictions");
-        let constante = vec![init_score as f64; test.labels.len()];
-        if let Some((calibration, _, _, _)) = &har_calibration {
-            har_history = har_history.and_then(|mut h| {
-                let end = s_test.ts.last().copied().unwrap_or(0);
-                // Recupera tambien los sufijos disponibles que ahora son pasado.
-                h.append_admitted(&fuentes.train, end)?;
-                if let Some(cinta) = fuentes.seleccion.as_ref() { h.append_admitted(cinta, end)?; }
-                h.append_admitted(cinta_test, end)?;
-                Ok(h)
-            });
-            let report = match &har_history {
-                Ok(h) => compare_har(calibration, h, HarEvalSeries {
-                    ts: &s_test.ts,
-                    y: &test.labels,
-                    model: &pred,
-                    persist: &s_test.persist,
-                    mean: init_score as f64,
-                    tau: horizon_ms,
-                }),
-                Err(reason) => serde_json::json!({"status": "HAR_NO_VIABLE", "qlike_evidence": false, "reason": reason}),
+    let (test_ok, test_evidencia): (bool, Option<(f64, f64, model_manifest::InputRecord)>) =
+        if test_in.is_empty() {
+            println!("   sin --test-in: evidencia de selección solamente; NO apta para promoción");
+            (true, None)
+        } else {
+            let Some(cinta_test) = fuentes.test.as_ref() else {
+                eprintln!("❌ --test-in sin admitir");
+                std::process::exit(1);
             };
+            let s_test = build(cinta_test);
+            let test = como_intervalos(&s_test.feats, &s_test.labels, &s_test.ts, horizon_ms);
+            require_later_holdout(&test, evidence_end).expect("invalid final holdout");
+            let pred =
+                serving_predictions(&model, &test.features).expect("invalid test predictions");
+            let constante = vec![init_score as f64; test.labels.len()];
+            if let Some((calibration, _, _, _)) = &har_calibration {
+                har_history = har_history.and_then(|mut h| {
+                    let end = s_test.ts.last().copied().unwrap_or(0);
+                    // Legado recupera sufijos; observado usa solo la particion test.
+                    if observed.is_none() {
+                        fuentes.train.append_har(&mut h, end, None)?;
+                        if let Some(cinta) = fuentes.seleccion.as_ref() {
+                            cinta.append_har(&mut h, end, None)?;
+                        }
+                    }
+                    cinta_test.append_har(&mut h, end, observed.as_ref())?;
+                    Ok(h)
+                });
+                let report = match &har_history {
+                    Ok(h) => compare_har(
+                        calibration,
+                        h,
+                        HarEvalSeries {
+                            ts: &s_test.ts,
+                            y: &test.labels,
+                            model: &pred,
+                            persist: &s_test.persist,
+                            mean: init_score as f64,
+                            tau: horizon_ms,
+                        },
+                    ),
+                    Err(reason) => {
+                        serde_json::json!({"status": "HAR_NO_VIABLE", "qlike_evidence": false, "reason": reason})
+                    }
+                };
             println!("   HAR-RV/QLIKE test posterior: {report}");
             har_test = Some(report);
         }
@@ -3145,7 +3386,9 @@ fn main() {
         "oi" => "_OI",
         _ => "_MOTOR",
     };
-    let out = if promote {
+    let out = if let Some(session) = &observed {
+        salir_si_error(session.model_path(&symbol), "salida observada aislada")
+    } else if promote {
         format!("models/{}{}.json", symbol, suffix)
     } else {
         format!("models/{}{}_CANDIDATE.json", symbol, suffix)
@@ -3247,6 +3490,12 @@ fn main() {
         } else {
             println!("   HAR-RV/QLIKE: {directory}/{name}");
         }
+    }
+    if let Some(session) = &observed {
+        salir_si_error(
+            session.bind_model(std::path::Path::new(&out)),
+            "vinculo modelo/admisiones observadas",
+        );
     }
     // QS-2: toda consulta del test queda anotada, pase o no el gate y se
     // promueva o no: un intento fallido también es información usada.
@@ -4604,9 +4853,12 @@ mod har_qlike_tests {
     fn calibration(beta: Vec<f64>, windows: Vec<usize>, floor: Option<f64>) -> HarCalibration {
         HarCalibration {
             model: Some(HarModel {
+                p: windows.len(),
+                rms_train: vec![1.0; windows.len()],
                 beta,
                 windows,
                 ridge_lambda: 0.0,
+                trace_gram: 0.0,
             }),
             floor,
             record: serde_json::json!({}),
@@ -4631,6 +4883,9 @@ mod har_qlike_tests {
             windows: vec![1, 2, 3],
             beta: vec![0.0, 0.5, 0.25, 0.25],
             ridge_lambda: 0.0,
+            trace_gram: 0.0,
+            p: 3,
+            rms_train: vec![1.0; 3],
         };
         close(m.predict(&h, 41, 10).unwrap(), 3.625);
     }
@@ -4713,6 +4968,9 @@ mod har_qlike_tests {
             close(*b, 0.0);
         }
         close(m.ridge_lambda, 4.0 * f64::EPSILON.sqrt());
+        assert_eq!(m.trace_gram, 0.0);
+        assert_eq!(m.p, 3);
+        assert_eq!(m.rms_train, vec![1.0; 3]);
     }
 
     #[test]
@@ -4738,6 +4996,68 @@ mod har_qlike_tests {
     }
 
     #[test]
+    fn har_d11_observado_publica_traza_y_escalas_del_mismo_ajuste() {
+        let rows = [vec![0.0, 7.0], vec![2.0, 7.0], vec![4.0, 7.0]];
+        let model = har_ridge(&rows, &[1.0, 3.0, 5.0], vec![1, 2]).unwrap();
+        let rms = (8.0_f64 / 3.0).sqrt();
+        let z = 2.0 / rms;
+        let trace = z * z + z * z;
+        let lambda = f64::EPSILON.sqrt() * (trace / 2.0);
+        assert_eq!(model.rms_train[0].to_bits(), rms.to_bits());
+        assert_eq!(model.rms_train[1], 1.0);
+        assert_eq!(model.trace_gram.to_bits(), trace.to_bits());
+        assert_eq!(model.p, 2);
+        assert_eq!(model.ridge_lambda.to_bits(), lambda.to_bits());
+
+        let mut calibration = HarCalibration {
+            model: Some(model),
+            floor: Some(0.0001),
+            record: serde_json::json!({
+                "schema": "har-rv-qlike-v1", "status": "AJUSTADO",
+                "ridge_lambda": lambda, "fit_rows": rows.len(),
+            }),
+        };
+        calibration.record_observed_ridge();
+        assert_eq!(calibration.record["schema"], "har-rv-qlike-v2");
+        assert_eq!(calibration.record["status"], "AJUSTADO");
+        assert_eq!(calibration.record["p"].as_u64(), Some(2));
+        assert_eq!(
+            calibration.record["trace_gram"].as_f64().unwrap().to_bits(),
+            trace.to_bits()
+        );
+        assert_eq!(
+            calibration.record["ridge_lambda"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            lambda.to_bits()
+        );
+        assert_eq!(
+            calibration.record["rms_train"],
+            serde_json::json!([rms, 1.0])
+        );
+    }
+
+    #[test]
+    fn har_d11_observado_sin_ajuste_publica_nulos_sin_inventar_valores() {
+        let mut calibration = HarCalibration {
+            model: None,
+            floor: None,
+            record: serde_json::json!({"status": "HAR_NO_VIABLE", "reason": "fixture"}),
+        };
+        calibration.record_observed_ridge();
+        assert_eq!(calibration.record["schema"], "har-rv-qlike-v2");
+        assert_eq!(calibration.record["status"], "HAR_NO_VIABLE");
+        assert_eq!(calibration.record["reason"], "fixture");
+        for field in ["trace_gram", "p", "rms_train"] {
+            assert_eq!(
+                calibration.record.get(field),
+                Some(&serde_json::Value::Null)
+            );
+        }
+    }
+
+    #[test]
     fn har_ridge_rechaza_nan_e_infinito() {
         assert!(har_ridge(&[vec![f64::NAN], vec![1.0]], &[1.0, 2.0], vec![1]).is_none());
         assert!(har_ridge(&[vec![0.0], vec![1.0]], &[1.0, f64::INFINITY], vec![1]).is_none());
@@ -4749,6 +5069,10 @@ mod har_qlike_tests {
         let ts: Vec<_> = (11..=81).step_by(10).collect();
         let c = fit_har(&h, &ts, &[1.0, 2.0, 3.0, 4.0, 5.0, f64::NAN, 7.0, 8.0], 10);
         assert_eq!(c.record["fit_invalid_targets"], 1);
+        assert_eq!(c.record["schema"], "har-rv-qlike-v1");
+        for field in ["trace_gram", "p", "rms_train"] {
+            assert!(c.record.get(field).is_none());
+        }
         assert!(c.model.is_some());
         assert!(c.model.unwrap().beta.iter().all(|v| v.is_finite()));
     }
@@ -5022,6 +5346,297 @@ mod har_qlike_tests {
 }
 
 #[cfg(test)]
+mod observed_har_tests {
+    use super::*;
+    use backtest_engine::observed_events::history::{CausalHistory, PriceMark};
+
+    // Todos los valores de este modulo son fixtures, no decisiones del motor.
+    fn mark(i: u64, t: u64, mid: f64) -> PriceMark {
+        PriceMark {
+            available_ms: t,
+            mid,
+            symbol: "BTCUSDT".into(),
+            run: "train-fixture".into(),
+            epoch: 0,
+            generation: 1,
+            segment: "segment-fixture".into(),
+            tgll_sha256: "a".repeat(64),
+            row: i,
+            ingest_seq: i,
+            payload_sha256: "b".repeat(64),
+        }
+    }
+    fn observed(first: u64, n: usize) -> CausalHistory {
+        let mut source = CausalHistory::new(n);
+        for i in 0..n {
+            source.record(mark(
+                i as u64 + 1,
+                first + i as u64 * 10,
+                100.0 * 1.01_f64.powi(i as i32),
+            ));
+        }
+        source
+    }
+    fn fitted_train() -> HarCalibration {
+        let mut h = HarHistory::default();
+        h.append_observed(&observed(1, 9), 81).unwrap();
+        let ts: Vec<_> = (11..=81).step_by(10).collect();
+        let c = fit_har(&h, &ts, &vec![1.0; ts.len()], 10);
+        assert!(c.model.is_some());
+        c
+    }
+
+    #[test]
+    fn observed_har_never_reads_prices_or_boundaries_after_t() {
+        let source = observed(1, 9);
+        let mut changed = observed(1, 7);
+        let mut future = mark(8, 71, f64::NAN);
+        future.run = "test-fixture".into();
+        future.epoch = 7;
+        future.generation = 9;
+        // Presupuesto suficiente para el prefijo y el futuro perturbado.
+        let mut poisoned = CausalHistory::new(9);
+        for m in changed.through(61).unwrap() {
+            poisoned.record(m.clone());
+        }
+        poisoned.record(future);
+        poisoned.record(mark(9, 81, f64::MAX));
+        let mut a = HarHistory::default();
+        let mut b = HarHistory::default();
+        a.append_observed(&source, 61).unwrap();
+        b.append_observed(&poisoned, 61).unwrap();
+        assert_eq!(a.points, b.points);
+        assert_eq!(a.observed_spans, b.observed_spans);
+        assert_eq!(
+            a.features(61, 10, &[1, 2, 3]),
+            b.features(61, 10, &[1, 2, 3])
+        );
+        assert!(a.features(61, 10, &[1, 2, 3]).is_some());
+        assert!(b.append_observed(&poisoned, 71).is_err());
+        // Al evaluar muestras anteriores, tampoco participa un sufijo valido
+        // ya cargado para otras muestras de la misma fase.
+        let mut later_boundary = CausalHistory::new(9);
+        for m in changed.through(61).unwrap() {
+            later_boundary.record(m.clone());
+        }
+        for (i, t) in [(8, 71), (9, 81)] {
+            let mut m = mark(i, t, 10000.0);
+            m.epoch = 1;
+            later_boundary.record(m);
+        }
+        b.append_observed(&later_boundary, 81).unwrap();
+        assert_eq!(
+            a.features(61, 10, &[1, 2, 3]),
+            b.features(61, 10, &[1, 2, 3])
+        );
+        // El agotamiento futuro tampoco cambia el prefijo ya admitido.
+        changed.record(mark(8, 71, f64::MAX));
+        b.append_observed(&changed, 61).unwrap();
+        assert_eq!(a.points, b.points);
+    }
+
+    #[test]
+    fn observed_har_fit_uses_the_same_purged_train_as_the_forest() {
+        let ts: Vec<_> = (11..=81).step_by(10).collect();
+        let features = vec![vec![0.0]; ts.len()];
+        let mut labels = vec![1.0; ts.len()];
+        let selection_ts = [91, 101];
+        let selection_features = vec![vec![0.0]; selection_ts.len()];
+        let fit = |labels: &[f64], selection_y: &[f64]| {
+            let train = como_intervalos(&features, labels, &ts, 10);
+            let selection = como_intervalos(&selection_features, selection_y, &selection_ts, 10);
+            let (train, removed) = purge_training(train, &selection).unwrap();
+            assert_eq!(removed, 1);
+            let retained: Vec<_> = train.intervals.iter().map(|w| w.start).collect();
+            assert!(retained.iter().all(|t| t + 10 < selection_ts[0]));
+            let mut history = HarHistory::default();
+            history
+                .append_observed(&observed(1, 12), *retained.last().unwrap())
+                .unwrap();
+            let calibration = fit_har(&history, &retained, &train.labels, 10);
+            assert_eq!(calibration.record["train_rows_purged"], train.labels.len());
+            assert_eq!(
+                calibration.record["train_last_ms"],
+                *retained.last().unwrap()
+            );
+            calibration
+        };
+        let before = fit(&labels, &[1.0, 1.0]);
+        // t=81 termina en el primer instante de seleccion y no puede ajustar HAR.
+        *labels.last_mut().unwrap() = 0.000001;
+        let after = fit(&labels, &[f64::MAX, f64::MAX]);
+        assert!(before.model.is_some());
+        assert_eq!(before.model, after.model);
+        assert_eq!(before.floor, after.floor);
+        assert_eq!(before.record, after.record);
+    }
+
+    #[test]
+    fn observed_har_calibration_stays_frozen_during_selection_and_test() {
+        let c = fitted_train();
+        let before = serde_json::to_vec(&c.record).unwrap();
+        let model = c.model.clone();
+        let floor = c.floor;
+        let mut h = HarHistory::default();
+        for (first, ts, y) in [(101, [141, 151], [2.0, 3.0]), (201, [241, 251], [4.0, 5.0])] {
+            h.append_observed(&observed(first, 7), ts[1]).unwrap();
+            let report = compare_har(
+                &c,
+                &h,
+                HarEvalSeries {
+                    ts: &ts,
+                    y: &y,
+                    model: &y,
+                    persist: &[1.0, 1.0],
+                    mean: 1.0,
+                    tau: 10,
+                },
+            );
+            assert_eq!(report["rows_total"], ts.len());
+            assert_eq!(report["qlike_common_rows"], ts.len());
+            assert_eq!(c.model, model);
+            assert_eq!(c.floor, floor);
+            assert_eq!(serde_json::to_vec(&c.record).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn observed_qlike_compares_the_forest_timestamps_labels_and_persistence() {
+        let c = fitted_train();
+        let mut h = HarHistory::default();
+        h.append_observed(&observed(101, 7), 151).unwrap();
+        let ts = [141, 151];
+        let y = [1.0, 2.0];
+        let prediction = y;
+        let persistence = [0.75, 1.5];
+        let report = compare_har(
+            &c,
+            &h,
+            HarEvalSeries {
+                ts: &ts,
+                y: &y,
+                model: &prediction,
+                persist: &persistence,
+                mean: 1.0,
+                tau: 10,
+            },
+        );
+        assert_eq!(report["rows_total"], ts.len());
+        assert_eq!(report["mse_common_rows"], ts.len());
+        assert_eq!(report["qlike_common_rows"], ts.len());
+        assert_eq!(report["metrics"]["modelo"]["qlike"], 0.0);
+        assert!(report["metrics"]["persistencia"]["qlike"].as_f64().unwrap() > 0.0);
+        assert_eq!(report["status"], "COMPARABLE");
+        assert_eq!(report["gate_uses_qlike"], false);
+    }
+
+    #[test]
+    fn observed_har_insufficient_history_is_explicitly_nonviable() {
+        let mut h = HarHistory::default();
+        h.append_observed(&observed(31, 1), 31).unwrap();
+        let c = fit_har(&h, &[31, 41], &[1.0, 2.0], 10);
+        assert!(c.model.is_none());
+        assert_eq!(c.record["status"], "HAR_NO_VIABLE");
+        assert_eq!(c.record["fit_missing_history"], 2);
+        let report = compare_har(
+            &c,
+            &h,
+            HarEvalSeries {
+                ts: &[51],
+                y: &[1.0],
+                model: &[1.0],
+                persist: &[1.0],
+                mean: 1.0,
+                tau: 10,
+            },
+        );
+        assert_eq!(report["status"], "HAR_NO_VIABLE");
+        assert_eq!(report["qlike_evidence"], false);
+        assert_eq!(report["metrics"]["har"]["qlike"], serde_json::Value::Null);
+        let empty = CausalHistory::new(1);
+        assert!(h
+            .append_observed(&empty, 31)
+            .unwrap_err()
+            .contains("HAR_NO_VIABLE"));
+    }
+
+    #[test]
+    fn observed_har_windows_never_cross_run_epoch_symbol_or_generation() {
+        for field in ["run", "epoch", "symbol", "generation"] {
+            let mut source = CausalHistory::new(5);
+            source.record(mark(1, 1, 100.0));
+            source.record(mark(2, 11, 101.0));
+            for (i, t, mid) in [(3, 21, 10000.0), (4, 31, 10100.0)] {
+                let mut m = mark(i, t, mid);
+                match field {
+                    "run" => m.run = "other-run".into(),
+                    "epoch" => m.epoch = 1,
+                    "symbol" => m.symbol = "ETHUSDT".into(),
+                    _ => m.generation = 2,
+                }
+                source.record(m);
+            }
+            let mut h = HarHistory::default();
+            h.append_observed(&source, 31).unwrap();
+            assert!(h.features(31, 10, &[1]).is_some(), "{field}");
+            assert!(h.features(31, 10, &[1, 2]).is_none(), "{field}");
+            assert!(
+                h.features(11, 10, &[1]).is_some(),
+                "frontera futura: {field}"
+            );
+            assert!((h.rv(21, 31).unwrap() - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn observed_har_does_not_join_different_partition_histories() {
+        let mut h = HarHistory::default();
+        h.append_observed(&observed(1, 9), 81).unwrap();
+        let c = fitted_train();
+        h.append_observed(&observed(91, 2), 101).unwrap();
+        assert_eq!(h.points.first().unwrap().0, 91);
+        assert!(h.features(101, 10, &[1]).is_some());
+        assert!(h.features(101, 10, &[1, 2]).is_none());
+        assert!(h.features(81, 10, &[1]).is_none());
+        assert!(c.model.is_some());
+    }
+
+    #[test]
+    fn observed_har_preserves_all_returns_in_a_closed_timestamp_group() {
+        let mut source = CausalHistory::new(4);
+        for (i, t, mid) in [
+            (1, 1, 100.0),
+            (2, 11, 101.0),
+            (3, 11, 102.01),
+            (4, 21, 103.0301),
+        ] {
+            source.record(mark(i, t, mid));
+        }
+        let mut h = HarHistory::default();
+        h.append_observed(&source, 21).unwrap();
+        assert_eq!(h.points.len(), 3);
+        assert!((h.rv(1, 11).unwrap() - 2.0_f64.sqrt()).abs() < 1e-9);
+        assert!((h.rv(11, 21).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn observed_har_new_epoch_does_not_inherit_numeric_prefix_from_old_epoch() {
+        let mut source = CausalHistory::new(4);
+        source.record(mark(1, 1, 100.0));
+        source.record(mark(2, 11, 1e150));
+        for (i, t, mid) in [(3, 21, 100.0), (4, 31, 101.0)] {
+            let mut m = mark(i, t, mid);
+            m.epoch = 1;
+            source.record(m);
+        }
+        let mut h = HarHistory::default();
+        h.append_observed(&source, 31).unwrap();
+        assert!((h.rv(21, 31).unwrap() - 1.0).abs() < 1e-9);
+        assert!(h.rv(11, 21).is_none());
+    }
+}
+
+#[cfg(test)]
 mod early_stop_v1_tests {
     use super::*;
 
@@ -5128,5 +5743,58 @@ mod early_stop_v1_tests {
             retained.push((stop.best_rounds, (gate_y - prediction).powi(2)));
         }
         assert_eq!(retained, vec![(1, 1.0), (1, 16.0)]);
+    }
+}
+
+#[cfg(test)]
+mod observed_early_stop_v33_tests {
+    use super::*;
+
+    #[test]
+    fn observed_early_stop_source_never_enters_legacy_admission() {
+        let source = admitir_early_stop("sealed-early", true, &|_| {
+            panic!("TGB no debe recibir un bundle")
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(source, FuenteMuestras::Observada(path) if path == "sealed-early"));
+        assert!(
+            admitir_early_stop("", false, &|_| panic!("sin ruta no hay E/S"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_early_stop_keeps_its_admission_rejection() {
+        let result = admitir_early_stop("early.bin", false, &|path| {
+            assert_eq!(path, "early.bin");
+            Err("rechazo de admision sintetico".into())
+        });
+        assert!(matches!(result, Err(reason) if reason == "rechazo de admision sintetico"));
+    }
+
+    #[test]
+    fn observed_early_stop_purges_adjustment_before_har_without_gate_labels() {
+        let sample = |times: &[u64], labels: &[f64]| {
+            let mut samples = TrainingSamples::default();
+            for (&t, &label) in times.iter().zip(labels) {
+                samples.push(vec![t as f32], label, t, t + 10);
+            }
+            samples
+        };
+        let early = sample(&[40, 50], &[4.0, 5.0]);
+        let mut retained = Vec::new();
+        for gate_y in [1.0, 1e100] {
+            let train = sample(&[10, 20, 30], &[1.0, 2.0, 3.0]);
+            let selection = sample(&[61, 71], &[gate_y, gate_y]);
+            let (train, purged) = prepare_early_stop(train, &early, &selection).unwrap();
+            assert_eq!(purged, 1);
+            assert_eq!(train.labels, vec![1.0, 2.0]);
+            let timestamps: Vec<_> = train.intervals.iter().map(|v| v.start).collect();
+            // Este es el par timestamps/etiquetas que recibe fit_har en produccion.
+            retained.push((timestamps, train.labels));
+        }
+        assert_eq!(retained[0], retained[1]);
     }
 }

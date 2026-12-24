@@ -1,0 +1,26 @@
+{
+  "archive_order": "ingest_seq is global across UTC-hour segments; seq is per shard",
+  "origen": "sintetico",
+  "payload_encoding": "original UTF-8 text as a JSON string",
+  "public_redundancy": {
+    "depth_rows": 128
+  },
+  "schema": 2,
+  "shards": [
+    {
+      "route": "public",
+      "shard": 0,
+      "symbols": [
+        "L2TEST",
+        "OTROLIBRO"
+      ]
+    }
+  ],
+  "started_utc_ms": 3600000,
+  "symbols": [
+    "L2TEST",
+    "OTROLIBRO"
+  ],
+  "tool": "captura_v2",
+  "venue": "sintetico"
+}

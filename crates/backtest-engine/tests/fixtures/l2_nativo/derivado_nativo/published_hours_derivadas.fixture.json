@@ -1,0 +1,13 @@
+[
+  {
+    "allowed": [
+      "L2TEST"
+    ],
+    "auxiliaries": {},
+    "decision": "CON_PODA",
+    "excluded": {},
+    "hour_ms": 3600000,
+    "run": "run-gap-sintetico",
+    "segment": "hour-3600000-0003"
+  }
+]

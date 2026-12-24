@@ -1,0 +1,228 @@
+{
+  "horizonte_ms": 300000,
+  "embargo_ms": 300000,
+  "total_l2": 565934754,
+  "total_ctx": 445444,
+  "total_aux": 113894,
+  "horas": 80,
+  "fuente": "particiones_v2.json (20261123-2243-opencode-particionesv2)",
+  "nota_embargo": "Las filas que caen en el embargo [frontera-300000, frontera) las mide el runner a nivel de muestra; no se estiman aqui.",
+  "contrato_runner": "El embargo es semiabierto [frontera-300000, frontera) en ms. El runner lo aplica a nivel de muestra: excluye toda fila con t >= frontera-300000 && t < frontera. train_forest.rs no se modifica; la purga ocurre en el runner al cargar los datos.",
+  "alternativas": {
+    "A": {
+      "id": "A",
+      "proporcion": "60/20/20",
+      "train": {
+        "horas": 48,
+        "l2": 350006006,
+        "ctx": 270281,
+        "aux": 72286,
+        "primera_utc": 1795042800000,
+        "ultima_utc": 1795341600000,
+        "inicio_ms": 1795042800000,
+        "fin_ms": 1795345200000
+      },
+      "seleccion": {
+        "horas": 16,
+        "l2": 104704770,
+        "ctx": 97215,
+        "aux": 18234,
+        "primera_utc": 1795345200000,
+        "ultima_utc": 1795399200000,
+        "inicio_ms": 1795345200000,
+        "fin_ms": 1795402800000
+      },
+      "prueba_final": {
+        "horas": 16,
+        "l2": 111223978,
+        "ctx": 77948,
+        "aux": 23374,
+        "primera_utc": 1795402800000,
+        "ultima_utc": 1795471200000,
+        "inicio_ms": 1795402800000,
+        "fin_ms": 1795474800000
+      },
+      "fronteras": [
+        {
+          "de": "train",
+          "a": "seleccion",
+          "frontera_ms": 1795345200000,
+          "embargo_ms": [
+            1795344900000,
+            1795345200000
+          ],
+          "excluido_de": "train"
+        },
+        {
+          "de": "seleccion",
+          "a": "prueba_final",
+          "frontera_ms": 1795402800000,
+          "embargo_ms": [
+            1795402500000,
+            1795402800000
+          ],
+          "excluido_de": "seleccion"
+        }
+      ],
+      "purga_v2": {
+        "train_purgadas": 0,
+        "seleccion_purgadas": 0,
+        "train_horas_antes": 48,
+        "seleccion_horas_antes": 16
+      }
+    },
+    "B": {
+      "id": "B",
+      "proporcion": "70/15/15",
+      "train": {
+        "horas": 56,
+        "l2": 406179439,
+        "ctx": 320690,
+        "aux": 83383,
+        "primera_utc": 1795042800000,
+        "ultima_utc": 1795370400000,
+        "inicio_ms": 1795042800000,
+        "fin_ms": 1795374000000
+      },
+      "seleccion": {
+        "horas": 12,
+        "l2": 84372840,
+        "ctx": 72010,
+        "aux": 11738,
+        "primera_utc": 1795374000000,
+        "ultima_utc": 1795413600000,
+        "inicio_ms": 1795374000000,
+        "fin_ms": 1795417200000
+      },
+      "prueba_final": {
+        "horas": 12,
+        "l2": 75382475,
+        "ctx": 52744,
+        "aux": 18773,
+        "primera_utc": 1795417200000,
+        "ultima_utc": 1795471200000,
+        "inicio_ms": 1795417200000,
+        "fin_ms": 1795474800000
+      },
+      "fronteras": [
+        {
+          "de": "train",
+          "a": "seleccion",
+          "frontera_ms": 1795374000000,
+          "embargo_ms": [
+            1795373700000,
+            1795374000000
+          ],
+          "excluido_de": "train"
+        },
+        {
+          "de": "seleccion",
+          "a": "prueba_final",
+          "frontera_ms": 1795417200000,
+          "embargo_ms": [
+            1795416900000,
+            1795417200000
+          ],
+          "excluido_de": "seleccion"
+        }
+      ],
+      "purga_v2": {
+        "train_purgadas": 0,
+        "seleccion_purgadas": 0,
+        "train_horas_antes": 56,
+        "seleccion_horas_antes": 12
+      }
+    },
+    "C": {
+      "id": "C",
+      "proporcion": "80/10/10",
+      "train": {
+        "horas": 64,
+        "l2": 454710776,
+        "ctx": 367496,
+        "aux": 90520,
+        "primera_utc": 1795042800000,
+        "ultima_utc": 1795399200000,
+        "inicio_ms": 1795042800000,
+        "fin_ms": 1795402800000
+      },
+      "seleccion": {
+        "horas": 8,
+        "l2": 65904730,
+        "ctx": 46829,
+        "aux": 8626,
+        "primera_utc": 1795402800000,
+        "ultima_utc": 1795428000000,
+        "inicio_ms": 1795402800000,
+        "fin_ms": 1795431600000
+      },
+      "prueba_final": {
+        "horas": 8,
+        "l2": 45319248,
+        "ctx": 31119,
+        "aux": 14748,
+        "primera_utc": 1795431600000,
+        "ultima_utc": 1795471200000,
+        "inicio_ms": 1795431600000,
+        "fin_ms": 1795474800000
+      },
+      "fronteras": [
+        {
+          "de": "train",
+          "a": "seleccion",
+          "frontera_ms": 1795402800000,
+          "embargo_ms": [
+            1795402500000,
+            1795402800000
+          ],
+          "excluido_de": "train"
+        },
+        {
+          "de": "seleccion",
+          "a": "prueba_final",
+          "frontera_ms": 1795431600000,
+          "embargo_ms": [
+            1795431300000,
+            1795431600000
+          ],
+          "excluido_de": "seleccion"
+        }
+      ],
+      "purga_v2": {
+        "train_purgadas": 0,
+        "seleccion_purgadas": 0,
+        "train_horas_antes": 64,
+        "seleccion_horas_antes": 8
+      }
+    }
+  },
+  "verificacion": {
+    "A": {
+      "train_max_ts_lt_frontera_minus_H": true,
+      "seleccion_max_ts_lt_frontera_minus_H": true,
+      "require_later_holdout_pasa": true,
+      "purge_training_pasa": true,
+      "evidence_end_upper_bound_ms": 1795402799999,
+      "prueba_first_ms": 1795402800000,
+      "cota_estricta_post_embargo": true
+    },
+    "B": {
+      "train_max_ts_lt_frontera_minus_H": true,
+      "seleccion_max_ts_lt_frontera_minus_H": true,
+      "require_later_holdout_pasa": true,
+      "purge_training_pasa": true,
+      "evidence_end_upper_bound_ms": 1795417199999,
+      "prueba_first_ms": 1795417200000,
+      "cota_estricta_post_embargo": true
+    },
+    "C": {
+      "train_max_ts_lt_frontera_minus_H": true,
+      "seleccion_max_ts_lt_frontera_minus_H": true,
+      "require_later_holdout_pasa": true,
+      "purge_training_pasa": true,
+      "evidence_end_upper_bound_ms": 1795431599999,
+      "prueba_first_ms": 1795431600000,
+      "cota_estricta_post_embargo": true
+    }
+  }
+}

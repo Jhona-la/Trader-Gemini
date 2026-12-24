@@ -1,0 +1,41 @@
+{
+  "bytes": 860,
+  "continuity": {
+    "L2TEST": {
+      "last_agg_a": null,
+      "last_book_u": null,
+      "last_depth_final_u": 218,
+      "last_depth_first_U": 213,
+      "last_depth_pu": 212,
+      "stalls": 0
+    },
+    "OTROLIBRO": {
+      "last_agg_a": null,
+      "last_book_u": null,
+      "last_depth_final_u": 500,
+      "last_depth_first_U": 495,
+      "last_depth_pu": 494,
+      "stalls": 0
+    }
+  },
+  "file": "hour-3600000-0003.jsonl.gz",
+  "first_recv_utc_ms": 3601007,
+  "frames_by_route": {
+    "public": 5
+  },
+  "kinds": {
+    "depth_anchor": 1,
+    "depth_gap": 1,
+    "frame": 5,
+    "snapshot": 1
+  },
+  "last_recv_utc_ms": 3601014,
+  "rows": 8,
+  "schema": 2,
+  "sha256": "03ad1741944e035bdc93f29533dedc2a43d07d19332b0f6c5fc5eb29d8a3fc07",
+  "streams": {
+    "l2test@depth@100ms": 4,
+    "otrolibro@depth@100ms": 2
+  },
+  "utc_hour_ms": 3600000
+}

@@ -1,0 +1,96 @@
+{
+  "binary": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "bridge": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "calendar": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "calibration": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "capability": "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1",
+  "format": "observed-events-v2",
+  "infrastructure_kinds": [
+    "heartbeat"
+  ],
+  "instruments": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "limits": {
+    "block_bytes": 100000,
+    "dedup": 100,
+    "dictionary_bytes": 1000000,
+    "frame_bytes": 30000,
+    "io_bytes": 4096,
+    "levels": 16,
+    "line_bytes": 20000,
+    "manifest_bytes": 1000000,
+    "pending_depth": 16,
+    "pending_labels": 100,
+    "price_points": 100,
+    "samples": 100,
+    "sources": 8,
+    "spool_bytes": 1000000,
+    "zstd_window_log": 20
+  },
+  "macro_series": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "measurement": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "normalizer": {
+    "bytes": 1,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/PLACEHOLDER_SOLO_FIXTURE_control_reducido",
+    "sha256": "f1c55a7e5002b6e1995fde7447a2f8aa3a14c5e42532002ae11c83c008d5db27"
+  },
+  "parameters": {
+    "capital": 1000.0,
+    "context_ttl_ms": 10,
+    "depth": 2,
+    "first_sample_ms": 3,
+    "gate_margin": 0.01,
+    "horizon_ms": 2,
+    "lambda": 1.0,
+    "lr": 0.10000000000000001,
+    "max_attempts": 100,
+    "min_child": 1,
+    "patience": 1,
+    "quote_ttl_ms": 100,
+    "stride_ms": 2,
+    "trade_ttl_ms": 100,
+    "trees": 2,
+    "warmup_ms": 1
+  },
+  "quote_source": "snapshot_depth_l1",
+  "required_context": [],
+  "runs": [
+    "run-gap-sintetico"
+  ],
+  "selection": {
+    "bytes": 653,
+    "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/selection_reducida.fixture.json",
+    "sha256": "37fb83a248bcbcae63042c558751c7d8010ebd7e78f0195062f4b131f724c3b8"
+  },
+  "target": "L2TEST",
+  "universe": [
+    "L2TEST"
+  ]
+}

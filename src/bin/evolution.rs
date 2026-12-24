@@ -109,7 +109,13 @@ fn evolve_main() {
     }
 
     // LG-15: los registros empiezan tras la cabecera de 8 B del tape.
-    let (_origen, cuerpo) = backtest_engine::tick_replayer::cuerpo_de_ticks(&mmap);
+    let (_origen, cuerpo) = match backtest_engine::tick_replayer::try_cuerpo_de_ticks(&mmap) {
+        Ok(cinta) => cinta,
+        Err(e) => {
+            eprintln!("❌ cuerpo de ticks rechazado: {e}");
+            std::process::exit(1);
+        }
+    };
     let bytes_len = cuerpo.len();
     let tick_size = std::mem::size_of::<BinTick>();
     let original_len = bytes_len / tick_size;

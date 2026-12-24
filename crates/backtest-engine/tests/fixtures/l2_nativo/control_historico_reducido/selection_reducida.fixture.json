@@ -1,0 +1,20 @@
+[
+  {
+    "allowed": [
+      "L2TEST"
+    ],
+    "auxiliaries": {},
+    "decision": "CON_PODA",
+    "excluded": {},
+    "hour_ms": 3600000,
+    "published_hours": {
+      "bytes": 213,
+      "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/published_hours_reducidas.fixture.json",
+      "sha256": "93226e257d7275c4d8a4d4cd378dfdca8167ae4880fb85105e403bda74c2d1f3"
+    },
+    "published_record": 0,
+    "published_record_sha256": "bc7d44b4a89e1da9f179a18981fd88c63b03ced468381c3e8b20cc584e6085a5",
+    "run": "run-gap-sintetico",
+    "segment": "hour-3600000-0002"
+  }
+]

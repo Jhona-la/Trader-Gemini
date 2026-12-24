@@ -59,21 +59,33 @@ pub enum TickOrigin {
 /// y el flujo se ordenaba por cantidad, no por tiempo; el evolver promovía el
 /// genoma que mejor operaba esa basura. Devuelve el origen y los bytes de los
 /// registros, ya sin cabecera.
-pub fn cuerpo_de_ticks(bytes: &[u8]) -> (TickOrigin, &[u8]) {
-    let (origen, cabecera) = TickOrigin::from_header(bytes);
-    (origen, &bytes[cabecera.min(bytes.len())..])
+pub fn try_cuerpo_de_ticks(bytes: &[u8]) -> std::io::Result<(TickOrigin, &[u8])> {
+    let (origen, cabecera) = TickOrigin::try_from_header(bytes)?;
+    let cuerpo = &bytes[cabecera..];
+    validate_alignment(cuerpo.len(), Path::new("cuerpo_de_ticks"))?;
+    Ok((origen, cuerpo))
+}
+
+/// Compatibilidad fail-closed: un llamante antiguo tampoco acepta otro formato.
+pub fn cuerpo_de_ticks(bytes: &[u8]) -> std::io::Result<(TickOrigin, &[u8])> {
+    try_cuerpo_de_ticks(bytes)
 }
 
 impl TickOrigin {
     /// Lee el origen de los primeros bytes de un fichero de ticks.
-    pub fn from_header(bytes: &[u8]) -> (TickOrigin, usize) {
-        if bytes.len() >= 8 && &bytes[..8] == TICK_MAGIC_REAL {
+    pub fn try_from_header(bytes: &[u8]) -> std::io::Result<(TickOrigin, usize)> {
+        crate::input_format::require_tick_input(bytes)?;
+        Ok(if bytes.len() >= 8 && &bytes[..8] == TICK_MAGIC_REAL {
             (TickOrigin::Real, 8)
         } else if bytes.len() >= 8 && &bytes[..8] == TICK_MAGIC_SYNTH {
             (TickOrigin::Sintetico, 8)
         } else {
             (TickOrigin::LegadoSinCabecera, 0)
-        }
+        })
+    }
+
+    pub fn from_header(bytes: &[u8]) -> std::io::Result<(TickOrigin, usize)> {
+        Self::try_from_header(bytes)
     }
 
     pub fn descripcion(self) -> &'static str {
@@ -137,17 +149,17 @@ fn load_binary_ticks_with_limit(
     let tape = tick_tape::logica::open_logical_tape(path, tick_tape::tgb::Presupuesto::sin_tope())?;
     let bytes = tape.as_bytes();
     let tick_size = std::mem::size_of::<BinTick>();
+    let (_, header_len) = TickOrigin::try_from_header(bytes)?;
 
-    let (data_ptr, data_len, legacy): (usize, usize, bool) =
-        if bytes.len() >= 8 && TickOrigin::from_header(&bytes[..8]).1 == 8 {
-            // Formato versionado: header de 8 bytes + registros alineados.
-            validate_alignment(bytes.len() - 8, path)?;
-            (8, bytes.len() - 8, false)
-        } else {
-            // Legacy sin header (histórico pre-R2.4): compatible, advertido.
-            validate_alignment(bytes.len(), path)?;
-            (0, bytes.len(), true)
-        };
+    let (data_ptr, data_len, legacy): (usize, usize, bool) = if header_len == TICK_MAGIC.len() {
+        // Formato versionado: header de 8 bytes + registros alineados.
+        validate_alignment(bytes.len() - 8, path)?;
+        (8, bytes.len() - 8, false)
+    } else {
+        // Legacy sin header (histórico pre-R2.4): compatible, advertido.
+        validate_alignment(bytes.len(), path)?;
+        (0, bytes.len(), true)
+    };
 
     if legacy {
         eprintln!(
@@ -262,13 +274,13 @@ mod tests_lg15 {
         };
         let crudo: [u8; std::mem::size_of::<BinTick>()] = unsafe { std::mem::transmute(tick) };
         bytes.extend_from_slice(&crudo);
-        let (origen, cuerpo) = cuerpo_de_ticks(&bytes);
+        let (origen, cuerpo) = cuerpo_de_ticks(&bytes).unwrap();
         assert!(matches!(origen, TickOrigin::Sintetico));
         assert_eq!(cuerpo.len(), std::mem::size_of::<BinTick>());
         let leido: BinTick = unsafe { std::ptr::read_unaligned(cuerpo.as_ptr() as *const BinTick) };
         assert_eq!(leido.timestamp, 1_700_000_000_000);
         assert_eq!(leido.bid_price, 100.0);
-        let (origen_legado, todo) = cuerpo_de_ticks(&crudo);
+        let (origen_legado, todo) = cuerpo_de_ticks(&crudo).unwrap();
         assert!(matches!(origen_legado, TickOrigin::LegadoSinCabecera));
         assert_eq!(todo.len(), crudo.len());
     }

@@ -580,7 +580,8 @@ async fn run_forensic_backtest() -> Resultado<()> {
     )
     .map_err(|error| format!("No se pudo abrir {data_path}: {error}"))?;
     let bytes = tape.as_bytes();
-    let (origen, payload) = cuerpo_de_ticks(bytes);
+    let (origen, payload) =
+        cuerpo_de_ticks(bytes).map_err(|error| format!("{data_path}: {error}"))?;
     let (registros, resto) = payload.as_chunks::<{ std::mem::size_of::<RegistroTick>() }>();
     if !resto.is_empty() {
         return Err(format!("{data_path}: registro de tick incompleto"));

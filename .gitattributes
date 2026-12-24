@@ -14,3 +14,6 @@ docs/audit/EQUIVALENCIA_COMPILABLES_R4_POST_SI_2026-10-13.json -text
 docs/audit/CHECK_ALL_TARGETS_R4_2026-10-13.json -text
 docs/audit/REVISION_INDEPENDIENTE_R4_LH12_2026-10-13.json -text
 docs/audit/RECIBO_PUBLICACION_R4_2026-10-13.json -text
+
+# Eventos L2: los tests comparan el SHA-256 de cada byte.
+crates/backtest-engine/tests/fixtures/l2_nativo/** -text

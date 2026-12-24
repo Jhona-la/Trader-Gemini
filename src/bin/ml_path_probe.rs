@@ -23,7 +23,15 @@ async fn main() {
     )
     .expect("abrir ticks");
     let mmap = tape.as_bytes();
-    let header_off = if mmap.len() >= 8 && &mmap[..8] == b"TGMTICK1" { 8usize } else { 0 };
+    if let Err(e) = backtest_engine::input_format::require_tick_input(mmap) {
+        eprintln!("❌ entrada ajena al lector de ticks: {e}");
+        std::process::exit(1);
+    }
+    let header_off = if mmap.len() >= 8 && &mmap[..8] == b"TGMTICK1" {
+        8usize
+    } else {
+        0
+    };
     #[derive(Clone, Copy)]
     #[repr(C)]
     struct BinTick { ts: u64, bid: f64, ask: f64, bq: f64, aq: f64 }

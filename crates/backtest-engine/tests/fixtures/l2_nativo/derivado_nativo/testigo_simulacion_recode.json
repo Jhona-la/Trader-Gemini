@@ -1,0 +1,134 @@
+{
+  "alcance": "testigo_simulacion_recode_solo_fixture",
+  "ancla_depth_anchor": {
+    "bytes_con_lf": 698,
+    "bytes_payload_decodificado": 404,
+    "fila": 6,
+    "identica_byte_a_byte_con_cruce13": true,
+    "payload_sha256": "f53493aca89359329c82e32fb5110bd329889c30a3b2f3f2a08151a8fdab534c",
+    "raw_line_sha256": "21e19efdc436f487afea4416e144abc599e25b06d6e9b1b27b7560a8f35b09f9",
+    "terminador_lf": true
+  },
+  "autoridad_externa_reutilizada": false,
+  "ejecucion_cargo_rustc": false,
+  "ejecucion_tgll_real": false,
+  "encargo": "20261127-1107-agyapp-l2-fixture-nativo",
+  "filas_derivadas": [
+    {
+      "bytes_con_lf": 452,
+      "fila": 1,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 2,
+      "kind": "frame",
+      "seq": 5,
+      "sha256_con_lf": "aa97c81e14d895730cac03378bf5e5b36ba21970b64d144763a547f3207bbee1",
+      "symbol": "OTROLIBRO"
+    },
+    {
+      "bytes_con_lf": 318,
+      "fila": 2,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 3,
+      "kind": "depth_gap",
+      "seq": 6,
+      "sha256_con_lf": "6b95481e5b0b5fd9fbc1bab9ec7217466996943200478c9412eb06e01e189fea",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 442,
+      "fila": 3,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 4,
+      "kind": "frame",
+      "seq": 7,
+      "sha256_con_lf": "ba07e9a0e16c02d858fdfcdea1a0ac4565fdb26c0a9dcf7088fb1f5dbac367c4",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 450,
+      "fila": 4,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 5,
+      "kind": "snapshot",
+      "seq": 2,
+      "sha256_con_lf": "eb3f5deee543aef69dfa8a74211f765b8108e86bf75ac779f7ad203f31a652b2",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 442,
+      "fila": 5,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 6,
+      "kind": "frame",
+      "seq": 8,
+      "sha256_con_lf": "8c3b3d1ed61ea9a6936f192398a337e87f3ef0a65c101cfaf4b556307ed41237",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 698,
+      "fila": 6,
+      "identica_byte_a_byte_cruce13": true,
+      "ingest_seq": 7,
+      "kind": "depth_anchor",
+      "seq": 9,
+      "sha256_con_lf": "21e19efdc436f487afea4416e144abc599e25b06d6e9b1b27b7560a8f35b09f9",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 443,
+      "fila": 7,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 8,
+      "kind": "frame",
+      "seq": 10,
+      "sha256_con_lf": "88f1401010a5a1d37687de3693a5f24def1abf03521a34ee8395808e5375d34a",
+      "symbol": "L2TEST"
+    },
+    {
+      "bytes_con_lf": 453,
+      "fila": 8,
+      "identica_byte_a_byte_cruce13": false,
+      "ingest_seq": 9,
+      "kind": "frame",
+      "seq": 11,
+      "sha256_con_lf": "71ab24353b9f0141c747fbaf9734fb182b074ac04b06b3c2328b27503ea2d174",
+      "symbol": "OTROLIBRO"
+    }
+  ],
+  "precondiciones_codec_tgll": {
+    "bytes_cr": 0,
+    "bytes_nul": 0,
+    "max_digit_run": 7.0,
+    "raw_fallback_lines_esperado": 0,
+    "termina_en_lf": true
+  },
+  "promocionable": false,
+  "segmento_derivado": {
+    "gzip_bytes": 860,
+    "gzip_sha256": "03ad1741944e035bdc93f29533dedc2a43d07d19332b0f6c5fc5eb29d8a3fc07",
+    "manifest_bytes": 876,
+    "manifest_sha256": "48d3a4ba86304bac7103969770b647e5a2f3a28b1cc4840b11a53e1eb79133f9",
+    "raw_jsonl_bytes": 3698,
+    "raw_jsonl_sha256": "5855a30b846214db195c7c38543598fb3fe18a29f933e71cb17e4b01b409eed6",
+    "recibo_fixture_bytes": 999,
+    "recibo_fixture_sha256": "17be96bd59d3c556921fcf28ed5da30fb17ecc691012f1074c7bc5c3884afa2d",
+    "rows": 8,
+    "run_id": "run-gap-sintetico",
+    "run_manifest_bytes": 575,
+    "run_manifest_sha256": "01637a6b4e2740e0c86f6ab69da93c00cfcfabdad36bfad16d687c0a981f7155",
+    "segment": "hour-3600000-0003"
+  },
+  "tgll_real": {
+    "bytes": "N/D",
+    "contexts": "N/D",
+    "decode_verify_s": "N/D",
+    "encode_s": "N/D",
+    "sha256": "N/D",
+    "skeletons": "N/D"
+  },
+  "tgll_simulado_solo_fixture": {
+    "advertencia": "Digest sintetico determinista para vincular plantilla de recibo/bundle sin ejecutar tgll::encode. No es un binario TGLL0001 real.",
+    "bytes": 151,
+    "sha256": "c24f08b27925cc1fa5926e259e71e8daa4947b3f7119b0c614f357c55aeb9991"
+  }
+}

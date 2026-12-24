@@ -1,0 +1,2960 @@
+{
+  "version": "observed-events-v1",
+  "revision_descriptor": "formato-eventos-v3.4/d9b-run-temporal",
+  "naturaleza": "descriptor de formato derivado; no es un Bundle ni un Contract operativo ni define parametros numericos del motor",
+  "capacidad": "observed-events-v1/snapshot_depth_l1/group-close/vol",
+  "fuente": {
+    "documento": "docs/observed_events_v1.md",
+    "sha256": "3991542fe784675fa886e275f11009ae7bfa8f7e4c6d8250f03a48af559154af",
+    "base_solicitada": "e369ce381041d0489632267c785c92cb5462d57a",
+    "tipos_exactos": "Campos existentes conservados; extension v3.3 de Role, PartitionPlan, CLI, calendario y recibos de embargo. Revision v3.4 de la guarda temporal D9b sin cambios de campos ni tipos.",
+    "archivos_codigo": {
+      "contract.rs": {
+        "sha256": "838c185607ef6bb810ec01845cbbe4f2ad908180d2a86d04336f8757a34e3b5b"
+      },
+      "capture.rs": {
+        "sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+      },
+      "book.rs": {
+        "sha256": "574d5dd31f1bbf1ff5d99ddf884aabfb6ce37510bab79197fb2f6af62af18359"
+      },
+      "replay.rs": {
+        "sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+      },
+      "training.rs": {
+        "sha256": "e4ae76a74b05be7ff4c9dd87e46c84eafb142e2d8a98720179dd1d3056f6d1a1"
+      },
+      "core_path.rs": {
+        "sha256": "716498c0c64b589e2dff831e36fc2c53a07eae48c224f5c56e2a2c4bb05a1cd9"
+      }
+    },
+    "descriptor_recibido": {
+      "path": "formato_eventos.recibido.json",
+      "sha256": "ba55cbc9614cd12aaf907c01c3d1559a37be8866fc6d2e2b677431a94423b82f"
+    }
+  },
+  "magia": {
+    "bundle": {
+      "ascii": "TGMOBS01\n",
+      "hex": "54474d4f425330310a",
+      "encuadre": "prefijo exacto seguido de un objeto JSON Bundle UTF-8; no JSONL de ticks",
+      "documento_lineas": [
+        11
+      ],
+      "codigo": "contract.rs:393"
+    },
+    "shard": {
+      "ascii": "TGMEVT01",
+      "hex": "54474d4556543031",
+      "encuadre": "prefijo exacto, seguido de repeticiones [longitud u64 little-endian en bytes][Atom JSON UTF-8 de esa longitud]",
+      "documento_lineas": [
+        15
+      ],
+      "codigo": "capture.rs:621",
+      "longitud_codigo": "capture.rs:653"
+    },
+    "legado": {
+      "ascii": "TGMTICK1",
+      "tratamiento": "formato separado; nunca convertir eventos a BinTick ni aplicar su divisibilidad a bundles/shards",
+      "documento_lineas": [
+        31,
+        33
+      ],
+      "codigo": "mod.rs:1"
+    }
+  },
+  "campos": {
+    "Artifact": {
+      "campos": {
+        "path": {
+          "tipo_rust": "PathBuf",
+          "tipo": {
+            "json": "string",
+            "dominio": "PathBuf"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            9,
+            11,
+            15
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:16"
+        },
+        "sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            9,
+            11,
+            15
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:17"
+        },
+        "bytes": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            11,
+            15
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:18"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Limits": {
+      "campos": {
+        "block_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:92"
+        },
+        "line_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:93"
+        },
+        "dictionary_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:94"
+        },
+        "io_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:95"
+        },
+        "zstd_window_log": {
+          "tipo_rust": "u32",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u32",
+            "signo": "sin_signo"
+          },
+          "unidad": "logaritmo de ventana del codec; valor fijado por measurement",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:96"
+        },
+        "manifest_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:97"
+        },
+        "frame_bytes": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:98"
+        },
+        "spool_bytes": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:99"
+        },
+        "sources": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:100"
+        },
+        "levels": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:101"
+        },
+        "pending_depth": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:102"
+        },
+        "dedup": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:103"
+        },
+        "price_points": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:104"
+        },
+        "pending_labels": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:105"
+        },
+        "samples": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:106"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Parameters": {
+      "campos": {
+        "horizon_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:112"
+        },
+        "stride_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:113"
+        },
+        "warmup_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:114"
+        },
+        "first_sample_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:115"
+        },
+        "max_attempts": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:116"
+        },
+        "quote_ttl_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:117"
+        },
+        "trade_ttl_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:118"
+        },
+        "context_ttl_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos de duracion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:119"
+        },
+        "capital": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "capital declarado por calibracion; el documento no fija denominacion",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:120"
+        },
+        "trees": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:121"
+        },
+        "lr": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:122"
+        },
+        "depth": {
+          "tipo_rust": "u32",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u32",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:123"
+        },
+        "min_child": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:124"
+        },
+        "lambda": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:125"
+        },
+        "patience": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:126"
+        },
+        "gate_margin": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            7,
+            9,
+            25
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:127"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Instrument": {
+      "campos": {
+        "symbol": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:133"
+        },
+        "step_size": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "cantidad del activo base",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:134"
+        },
+        "tick_size": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "precio en moneda cotizada por unidad base",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:135"
+        },
+        "min_qty": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "cantidad del activo base",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:136"
+        },
+        "min_notional": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "moneda cotizada",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:137"
+        },
+        "max_leverage": {
+          "tipo_rust": "u32",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u32",
+            "signo": "sin_signo"
+          },
+          "unidad": "razon de apalancamiento sin unidad",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:138"
+        },
+        "maker_fee": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:139"
+        },
+        "taker_fee": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:140"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Evidence": {
+      "campos": {
+        "role": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:146"
+        },
+        "command": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:147"
+        },
+        "output": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:148"
+        },
+        "inputs": {
+          "tipo_rust": "Vec<Artifact>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "referencia": "Artifact"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:149"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "CalibratedParameters": {
+      "campos": {
+        "parameters": {
+          "tipo_rust": "Parameters",
+          "tipo": {
+            "referencia": "Parameters"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:167"
+        },
+        "evidence": {
+          "tipo_rust": "Evidence",
+          "tipo": {
+            "referencia": "Evidence"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:168"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "MeasuredLimits": {
+      "campos": {
+        "limits": {
+          "tipo_rust": "Limits",
+          "tipo": {
+            "referencia": "Limits"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:173"
+        },
+        "evidence": {
+          "tipo_rust": "Evidence",
+          "tipo": {
+            "referencia": "Evidence"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:174"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Contract": {
+      "campos": {
+        "format": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:180",
+          "valor_literal": "observed-events-v1"
+        },
+        "capability": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:181",
+          "valor_literal": "observed-events-v1/snapshot_depth_l1/group-close/vol"
+        },
+        "quote_source": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:182",
+          "valor_literal": "snapshot_depth_l1"
+        },
+        "target": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:183"
+        },
+        "universe": {
+          "tipo_rust": "Vec<String>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:184"
+        },
+        "runs": {
+          "tipo_rust": "Vec<String>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:185"
+        },
+        "normalizer": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:186"
+        },
+        "bridge": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:187"
+        },
+        "binary": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:188"
+        },
+        "calibration": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:189"
+        },
+        "measurement": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:190"
+        },
+        "calendar": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:191"
+        },
+        "selection": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:192"
+        },
+        "instruments": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:193"
+        },
+        "macro_series": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:194"
+        },
+        "required_context": {
+          "tipo_rust": "Vec<String>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:195"
+        },
+        "infrastructure_kinds": {
+          "tipo_rust": "Vec<String>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:196"
+        },
+        "parameters": {
+          "tipo_rust": "Parameters",
+          "tipo": {
+            "referencia": "Parameters"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:197"
+        },
+        "limits": {
+          "tipo_rust": "Limits",
+          "tipo": {
+            "referencia": "Limits"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            7,
+            9
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:198"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Source": {
+      "campos": {
+        "run": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:366"
+        },
+        "segment": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:367"
+        },
+        "hour_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:368"
+        },
+        "tgll": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:369"
+        },
+        "manifest": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:370"
+        },
+        "receipt": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:371"
+        },
+        "run_manifest": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:372"
+        },
+        "gzip": {
+          "tipo_rust": "Option<Artifact>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "referencia": "Artifact"
+            }
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:373"
+        },
+        "raw_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:374"
+        },
+        "raw_bytes": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "bytes de la unidad referenciada, sin intercambiar crudo, gzip y TGLL",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:375"
+        },
+        "rows": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:376"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Bundle": {
+      "campos": {
+        "format": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:382",
+          "valor_literal": "observed-events-v1"
+        },
+        "capability": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:383",
+          "valor_literal": "observed-events-v1/snapshot_depth_l1/group-close/vol"
+        },
+        "role": {
+          "tipo_rust": "Role",
+          "tipo": {
+            "json": "string",
+            "enum": [
+              "train",
+              "early_stop",
+              "selection",
+              "test"
+            ],
+            "codigo": "contract.rs:354",
+            "alias_deserializacion": {
+              "train_ajuste": "train",
+              "train_early_stop": "early_stop"
+            }
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:384"
+        },
+        "contract_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:385"
+        },
+        "symbol": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:386"
+        },
+        "score_start_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:387",
+          "semantica": "inicio incluido de t puntuable"
+        },
+        "score_end_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:388",
+          "semantica": "fin excluido de t; label_end <= fin y, ante rol posterior, label_end < frontera tras embargo"
+        },
+        "sources": {
+          "tipo_rust": "Vec<Source>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "referencia": "Source"
+            }
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            11
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:389"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "Selection": {
+      "campos": {
+        "run": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:108"
+        },
+        "segment": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:109"
+        },
+        "hour_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:110"
+        },
+        "decision": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:111"
+        },
+        "allowed": {
+          "tipo_rust": "Value",
+          "tipo": {
+            "json": "array de string u objeto vacio",
+            "codigo_validacion": "capture.rs:202"
+          },
+          "unidad": "lista de identidades; array de strings u objeto vacio",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:112"
+        },
+        "excluded": {
+          "tipo_rust": "Value",
+          "tipo": {
+            "json": "array de string u objeto vacio",
+            "codigo_validacion": "capture.rs:202"
+          },
+          "unidad": "lista de identidades; array de strings u objeto vacio",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:113"
+        },
+        "auxiliaries": {
+          "tipo_rust": "Value",
+          "tipo": {
+            "json": "array de string u objeto vacio",
+            "codigo_validacion": "capture.rs:202"
+          },
+          "unidad": "lista de identidades; array de strings u objeto vacio",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:114"
+        },
+        "published_hours": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:115"
+        },
+        "published_record": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:116"
+        },
+        "published_record_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            13
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:117"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+    },
+    "Origin": {
+      "campos": {
+        "run": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:19"
+        },
+        "segment": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:20"
+        },
+        "tgll_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:21"
+        },
+        "row": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:22"
+        },
+        "seq": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:23"
+        },
+        "recv": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:24"
+        },
+        "mono": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "nanosegundos del reloj monotono de captura; no UTC",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:25"
+        },
+        "capture_seq": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:26"
+        },
+        "route": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:27"
+        },
+        "stream": {
+          "tipo_rust": "Option<String>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:28"
+        },
+        "shard": {
+          "tipo_rust": "Option<u64>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "integer",
+              "dominio": "u64",
+              "signo": "sin_signo"
+            }
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:29"
+        },
+        "connection": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:30"
+        },
+        "payload_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:31"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+    },
+    "Trade": {
+      "campos": {
+        "id": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:35"
+        },
+        "price": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "precio en moneda cotizada por unidad base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:36"
+        },
+        "quantity": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "cantidad del activo base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:37"
+        },
+        "maker": {
+          "tipo_rust": "bool",
+          "tipo": {
+            "json": "boolean"
+          },
+          "unidad": "booleano",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:38"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+    },
+    "Mark": {
+      "campos": {
+        "price": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "precio en moneda cotizada por unidad base",
+          "documento_lineas": [
+            17,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:42"
+        },
+        "funding": {
+          "tipo_rust": "Option<f64>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "number",
+              "dominio": "f64",
+              "finito": true
+            }
+          },
+          "unidad": "escalar sin unidad; convencion y valor del contrato o payload original",
+          "documento_lineas": [
+            17,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:43"
+        },
+        "next_funding": {
+          "tipo_rust": "Option<u64>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "integer",
+              "dominio": "u64",
+              "signo": "sin_signo"
+            }
+          },
+          "unidad": "milisegundos UTC del proximo funding; no disponibilidad ni hora de trade",
+          "documento_lineas": [
+            17,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:44"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+    },
+    "Atom": {
+      "campos": {
+        "origin": {
+          "tipo_rust": "Origin",
+          "tipo": {
+            "referencia": "Origin"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:67"
+        },
+        "symbol": {
+          "tipo_rust": "Option<String>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "string",
+              "dominio": "String"
+            }
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:68"
+        },
+        "event_ms": {
+          "tipo_rust": "Option<u64>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "integer",
+              "dominio": "u64",
+              "signo": "sin_signo"
+            }
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:69"
+        },
+        "transaction_ms": {
+          "tipo_rust": "Option<u64>",
+          "tipo": {
+            "opcional_rust": true,
+            "admite_null": true,
+            "valor": {
+              "json": "integer",
+              "dominio": "u64",
+              "signo": "sin_signo"
+            }
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:70"
+        },
+        "keep": {
+          "tipo_rust": "bool",
+          "tipo": {
+            "json": "boolean"
+          },
+          "unidad": "booleano",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:71"
+        },
+        "event": {
+          "tipo_rust": "Event",
+          "tipo": {
+            "referencia": "Event"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            15,
+            17
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/capture.rs:72"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "7b120dc3cb2f0ede37ad71a64eb9a8c60a8202a7347b01d5af26bc9904ee910c"
+    },
+    "Quote": {
+      "campos": {
+        "bid": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "precio en moneda cotizada por unidad base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:87"
+        },
+        "ask": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "precio en moneda cotizada por unidad base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:88"
+        },
+        "bid_qty": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "cantidad del activo base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:89"
+        },
+        "ask_qty": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "cantidad del activo base",
+          "documento_lineas": [
+            19,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:90"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "574d5dd31f1bbf1ff5d99ddf884aabfb6ce37510bab79197fb2f6af62af18359"
+    },
+    "Delta": {
+      "campos": {
+        "generation": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:129"
+        },
+        "first": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:130"
+        },
+        "last": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:131"
+        },
+        "previous": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:132"
+        },
+        "bids": {
+          "tipo_rust": "Vec<(String, String)>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "array",
+              "tupla": [
+                "decimal_precio_string",
+                "decimal_cantidad_string"
+              ]
+            }
+          },
+          "unidad": "pares de strings decimales [precio en quote/base, cantidad absoluta base]",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:133"
+        },
+        "asks": {
+          "tipo_rust": "Vec<(String, String)>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "array",
+              "tupla": [
+                "decimal_precio_string",
+                "decimal_cantidad_string"
+              ]
+            }
+          },
+          "unidad": "pares de strings decimales [precio en quote/base, cantidad absoluta base]",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:134"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "574d5dd31f1bbf1ff5d99ddf884aabfb6ce37510bab79197fb2f6af62af18359"
+    },
+    "Snapshot": {
+      "campos": {
+        "generation": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:138"
+        },
+        "last": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:139"
+        },
+        "bids": {
+          "tipo_rust": "Vec<(String, String)>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "array",
+              "tupla": [
+                "decimal_precio_string",
+                "decimal_cantidad_string"
+              ]
+            }
+          },
+          "unidad": "pares de strings decimales [precio en quote/base, cantidad absoluta base]",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:140"
+        },
+        "asks": {
+          "tipo_rust": "Vec<(String, String)>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "array",
+              "tupla": [
+                "decimal_precio_string",
+                "decimal_cantidad_string"
+              ]
+            }
+          },
+          "unidad": "pares de strings decimales [precio en quote/base, cantidad absoluta base]",
+          "documento_lineas": [
+            19
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/book.rs:141"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "574d5dd31f1bbf1ff5d99ddf884aabfb6ce37510bab79197fb2f6af62af18359"
+    },
+    "MacroRow": {
+      "campos": {
+        "available_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            9,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:64"
+        },
+        "event_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            9,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:65"
+        },
+        "valid_until_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC desde epoch",
+          "documento_lineas": [
+            9,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:66"
+        },
+        "omni": {
+          "tipo_rust": "Vec<f64>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "number",
+              "dominio": "f64",
+              "finito": true
+            }
+          },
+          "unidad": "vector macro externo del motor; unidades por componente",
+          "documento_lineas": [
+            9,
+            21
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:67"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+    },
+    "Frozen": {
+      "campos": {
+        "t": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:167"
+        },
+        "label_end": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:168"
+        },
+        "epoch": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:169"
+        },
+        "run": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:170"
+        },
+        "cut_seq": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:171"
+        },
+        "baseline": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "volatilidad porcentual del entrenador",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:172"
+        },
+        "features": {
+          "tipo_rust": "Vec<f32>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "number",
+              "dominio": "f32",
+              "finito": true
+            }
+          },
+          "unidad": "vector ML del motor; dimensiones y unidades del camino del core, sin inventar escala comun",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:173"
+        },
+        "sanitized": {
+          "tipo_rust": "Vec<usize>",
+          "tipo": {
+            "json": "array",
+            "elemento": {
+              "json": "integer",
+              "dominio": "usize",
+              "signo": "sin_signo"
+            }
+          },
+          "unidad": "conteo o indice; valor calibrado/medido cuando es parametro o limite",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:174"
+        },
+        "row_payload_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:175"
+        },
+        "prefix_sha256": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "SHA256 hexadecimal canonico; no magnitud fisica",
+          "documento_lineas": [
+            17,
+            23,
+            35
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:176"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+    },
+    "Sample": {
+      "campos": {
+        "frozen": {
+          "tipo_rust": "Frozen",
+          "tipo": {
+            "referencia": "Frozen"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            17,
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:180"
+        },
+        "label": {
+          "tipo_rust": "f64",
+          "tipo": {
+            "json": "number",
+            "dominio": "f64",
+            "finito": true
+          },
+          "unidad": "volatilidad porcentual del entrenador",
+          "documento_lineas": [
+            17,
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:181"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+    },
+    "CoverageKey": {
+      "campos": {
+        "run": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:196"
+        },
+        "symbol": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "identidad, texto o ruta; sin unidad fisica",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:197"
+        },
+        "channel": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "objeto o lista tipada; unidades de sus campos",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:198"
+        },
+        "generation": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:199"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+    },
+    "CoverageSpan": {
+      "campos": {
+        "epoch": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "indice, identificador o contador; no tiempo",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:203"
+        },
+        "first": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:204"
+        },
+        "last": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64",
+            "signo": "sin_signo"
+          },
+          "unidad": "milisegundos UTC",
+          "documento_lineas": [
+            23
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/replay.rs:205"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "el tipo no declara deny_unknown_fields; no atribuir rechazo adicional",
+      "codigo_sha256": "c24c19487d143c8137421660096a546116bb91473bc70dad99aa8174c39cac54"
+    },
+    "PartitionPlan": {
+      "campos": {
+        "partitions_v4": {
+          "tipo_rust": "Artifact",
+          "tipo": {
+            "referencia": "Artifact"
+          },
+          "unidad": "referencia sellada a particiones_v4.json",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:436"
+        },
+        "alternative": {
+          "tipo_rust": "String",
+          "tipo": {
+            "json": "string",
+            "dominio": "String"
+          },
+          "unidad": "clave textual de alternativas",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:437"
+        },
+        "early_stop_start_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64"
+          },
+          "unidad": "milisegundos UTC; corte interno declarado, sin default",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/contract.rs:438"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "rechazados por deny_unknown_fields",
+      "codigo_sha256": "6246a08daa8a028202cb6574e335484e5656e4b204dc37b6bcca37ab6f0d50ae"
+    },
+    "EmbargoReceipt": {
+      "campos": {
+        "role": {
+          "tipo_rust": "Role",
+          "tipo": {
+            "referencia": "Role"
+          },
+          "unidad": "rol izquierdo",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:77"
+        },
+        "boundary_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64"
+          },
+          "unidad": "milisegundos UTC",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:78"
+        },
+        "embargo_start_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64"
+          },
+          "unidad": "milisegundos UTC incluidos",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:79"
+        },
+        "embargo_end_exclusive_ms": {
+          "tipo_rust": "u64",
+          "tipo": {
+            "json": "integer",
+            "dominio": "u64"
+          },
+          "unidad": "milisegundos UTC excluidos",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:80"
+        },
+        "before": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize"
+          },
+          "unidad": "muestras",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:81"
+        },
+        "excluded": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize"
+          },
+          "unidad": "muestras",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:82"
+        },
+        "retained": {
+          "tipo_rust": "usize",
+          "tipo": {
+            "json": "integer",
+            "dominio": "usize"
+          },
+          "unidad": "muestras",
+          "documento_lineas": [
+            48
+          ],
+          "codigo": "crates/backtest-engine/src/observed_events/training.rs:83"
+        }
+      },
+      "orden_campos_json": "sin significado semantico",
+      "campos_desconocidos": "solo serializacion; no es entrada de admision",
+      "codigo_sha256": "e4ae76a74b05be7ff4c9dd87e46c84eafb142e2d8a98720179dd1d3056f6d1a1"
+    }
+  },
+  "eventos": {
+    "representacion": "enum Rust Serde externamente etiquetado; Clock es string y los restantes son objetos de una clave con el nombre literal de variante",
+    "variantes": {
+      "Clock": {
+        "tipo": "string literal Clock",
+        "unidad": "avance de reloj/infraestructura"
+      },
+      "Boundary": {
+        "tipo": "string dentro de objeto Boundary",
+        "unidad": "motivo de frontera"
+      },
+      "BookTicker": {
+        "tipo": {
+          "quote": "Quote",
+          "id": "u64"
+        },
+        "uso": "auditoria; no fuente numerica L1"
+      },
+      "Depth": {
+        "tipo": "Delta",
+        "uso": "actualizacion absoluta de cantidades del libro"
+      },
+      "Snapshot": {
+        "tipo": "Snapshot",
+        "uso": "snapshot para generacion y puente"
+      },
+      "Trade": {
+        "tipo": "Trade",
+        "uso": "p/q/m una sola vez con libro previo vigente"
+      },
+      "Mark": {
+        "tipo": "Mark",
+        "uso": "contexto as-of; next_funding conserva T"
+      },
+      "Force": {
+        "tipo": {
+          "event_ms": "u64 UTC ms",
+          "trade_ms": "u64 UTC ms",
+          "buy": "bool",
+          "notional": "f64 quote"
+        },
+        "uso": "requiere permiso auxiliar !FORCEORDER y simbolo real del payload"
+      }
+    },
+    "documento_lineas": [
+      13,
+      17,
+      19,
+      21
+    ],
+    "codigo": "capture.rs:47"
+  },
+  "unidades_y_ausencias": {
+    "tiempo": "marcas *_ms y Origin.recv en UTC ms; Origin.mono en ns monotonos; ID/secuencia/generacion/epoca no son tiempos",
+    "decimal_libro": "precios y cantidades de niveles se conservan como strings; comparacion de precios decimal exacta; cantidades absolutas y cero retira nivel",
+    "volatilidad": "porcentaje del entrenador; baseline en la misma unidad; ventana sin observaciones ausente y retorno realmente nulo puede producir cero",
+    "ausente": "Option usa null/ausencia donde el tipo lo admite; no se inventan precios, etiquetas, defaults ni mercados futuros",
+    "metadatos": "denominacion de capital y escalas por componente del vector no especificadas en el documento; se heredan de artefactos y core verificados",
+    "documento_lineas": [
+      9,
+      17,
+      19,
+      23,
+      33
+    ]
+  },
+  "orden": [
+    {
+      "id": "O1",
+      "regla": "Resolver selector observado antes del constructor de ticks; contrastar contrato y parametros con calibracion.",
+      "documento_lineas": [
+        7,
+        9,
+        31
+      ],
+      "codigo": [
+        "contract.rs:497",
+        "contract.rs:534"
+      ]
+    },
+    {
+      "id": "O2",
+      "regla": "Admitir las fuentes y sellar todos los roles antes del primer core; no usar un candidato tras error del visitante/cotejos.",
+      "documento_lineas": [
+        15,
+        31
+      ],
+      "codigo": [
+        "capture.rs:660",
+        "training.rs:130"
+      ]
+    },
+    {
+      "id": "O3",
+      "regla": "Merge por indice de RUN en Contract.runs y Origin.seq, que procede de ingest_seq; secuencia local y global estrictamente creciente, sin deduplicarla como mercado.",
+      "documento_lineas": [
+        15
+      ],
+      "codigo": [
+        "capture.rs:445",
+        "capture.rs:638",
+        "capture.rs:789"
+      ]
+    },
+    {
+      "id": "O4",
+      "regla": "Disponibilidad = maximo acumulado de recv_utc_ms antes del filtro; conservar E/T y rechazar observacion futura; T de Mark solo proximo funding.",
+      "documento_lineas": [
+        17
+      ],
+      "codigo": [
+        "replay.rs:524",
+        "capture.rs:322"
+      ]
+    },
+    {
+      "id": "O5",
+      "regla": "Consumir grupo completo de igual disponibilidad antes de congelar X/ancla; etiquetas solo con mids posteriores al grupo, en (t,t+horizon_ms]; trade no agrega mid.",
+      "documento_lineas": [
+        17
+      ],
+      "codigo": [
+        "replay.rs:396",
+        "replay.rs:360"
+      ]
+    },
+    {
+      "id": "O6",
+      "regla": "Snapshot y puente deben compartir generacion; depth pasa cantidad trade cero, aggTrade cantidad observada y libro previo; FTM/WAVES solo contexto.",
+      "documento_lineas": [
+        19,
+        21,
+        33
+      ],
+      "codigo": [
+        "book.rs:160",
+        "replay.rs:736",
+        "core_path.rs:127"
+      ]
+    },
+    {
+      "id": "O7",
+      "regla": "Frontera invalida pendientes, libros, cobertura, contexto, retornos, puntos y core; exige nuevo calentamiento completo. Cambio de RUN vacia tambien deduplicacion, secuencia, disponibilidad, grupo y prefijo.",
+      "documento_lineas": [
+        23,
+        35,
+        37
+      ],
+      "codigo": [
+        "replay.rs:301",
+        "replay.rs:524",
+        "contract.rs:204"
+      ]
+    },
+    {
+      "id": "O8",
+      "regla": "Validar alternativa v4 y corte interno sellado; cuatro roles; embargo semiabierto por muestra en cada frontera declarada antes de arrays; nunca usar seleccion como early stop observado.",
+      "documento_lineas": [
+        48
+      ],
+      "codigo": [
+        "contract.rs:467",
+        "training.rs:97"
+      ]
+    }
+  ],
+  "reglas_rechazo": [
+    {
+      "id": "R1",
+      "regla": "Rechazar magia/version/capacidad o fuente numerica no soportadas; no hacer fallback de entrada observada a ticks.",
+      "documento_lineas": [
+        5,
+        7,
+        11,
+        31,
+        33
+      ],
+      "codigo": [
+        "contract.rs:211",
+        "contract.rs:393",
+        "contract.rs:497"
+      ]
+    },
+    {
+      "id": "R2",
+      "regla": "Rechazar campos desconocidos de Contract/Bundle/Source/Artifact/Parameters/Limits/Evidence/Selection; no atribuir esa politica a Atom u otros tipos sin deny_unknown_fields.",
+      "documento_lineas": [
+        9
+      ],
+      "codigo": [
+        "contract.rs:14",
+        "contract.rs:364",
+        "contract.rs:380",
+        "capture.rs:106"
+      ]
+    },
+    {
+      "id": "R3",
+      "regla": "Rechazar rutas no absolutas, partial, bytes/hash discrepantes, cambios al leer o unidad de hash equivocada entre gzip/TGLL/JSONL crudo.",
+      "documento_lineas": [
+        9,
+        15
+      ],
+      "codigo": [
+        "contract.rs:21",
+        "contract.rs:48",
+        "capture.rs:475"
+      ]
+    },
+    {
+      "id": "R4",
+      "regla": "Rechazar calibracion con entradas que no sean TGLL de train_ajuste; early_stop, seleccion y test no son fuentes de ajuste.",
+      "documento_lineas": [
+        9
+      ],
+      "codigo": [
+        "contract.rs:152",
+        "contract.rs:312",
+        "contract.rs:335"
+      ]
+    },
+    {
+      "id": "R5",
+      "regla": "D9b permite RUN compartido entre roles con fuentes distintas. Rechazar roles distintos de train/early_stop/selection/test en ese orden, solapes, pareja (RUN, segmento) repetida, SHA TGLL repetido, o fronteras exteriores e internas discrepantes del calendario/v4 sellados.",
+      "documento_lineas": [
+        11
+      ],
+      "codigo": [
+        "contract.rs:448",
+        "contract.rs:467"
+      ]
+    },
+    {
+      "id": "R6",
+      "regla": "Rechazar seleccion sin published_hours/record/hash, esquema de horas diferente de array o objeto con horas, o identidad/decision/vallas distintas. FUERA no abre TGLL.",
+      "documento_lineas": [
+        13
+      ],
+      "codigo": [
+        "capture.rs:105",
+        "capture.rs:120",
+        "capture.rs:202"
+      ]
+    },
+    {
+      "id": "R7",
+      "regla": "Rechazar secuencia repetida/desordenada; no tratarla como duplicado de mercado; hueco posterior cierra epoca.",
+      "documento_lineas": [
+        13,
+        15,
+        35
+      ],
+      "codigo": [
+        "capture.rs:638",
+        "capture.rs:793",
+        "replay.rs:524"
+      ]
+    },
+    {
+      "id": "R8",
+      "regla": "No admitir al core observaciones E/T futuras ni eventos sin libro vigente o cotizacion/cantidades/sumas/microestructura/features validos. La ausencia de libro omite el trade y lo contabiliza; no implica necesariamente abortar el bundle.",
+      "documento_lineas": [
+        17,
+        19,
+        21
+      ],
+      "codigo": [
+        "book.rs:93",
+        "replay.rs:708",
+        "core_path.rs:127"
+      ]
+    },
+    {
+      "id": "R9",
+      "regla": "No admitir etiquetas que cruzan frontera o carecen de soporte; reconstruir estado y exigir warmup tras perdida/vencimiento de canal obligatorio.",
+      "documento_lineas": [
+        23,
+        35,
+        37
+      ],
+      "codigo": [
+        "replay.rs:301",
+        "replay.rs:396",
+        "contract.rs:204"
+      ]
+    },
+    {
+      "id": "R10",
+      "regla": "Rechazar presupuesto excedido en fuentes/codec/linea/registro/spool/libro/deltas/merge/dedup/puntos/pendientes/muestras; son cotas logicas, no certificacion de RSS.",
+      "documento_lineas": [
+        25
+      ],
+      "codigo": [
+        "contract.rs:91",
+        "capture.rs:151",
+        "capture.rs:648"
+      ]
+    },
+    {
+      "id": "R11",
+      "regla": "Rechazar CLI observada sin selector/contrato/rutas nuevas absolutas y distintas; flags no soportados o duplicados; promocion, etiqueta distinta de vol, cache y generation-index; parametros presentes deben coincidir literalmente. --early-stop-in es obligatorio en modo observado y las rutas de los cuatro roles deben ser distintas.",
+      "documento_lineas": [
+        7,
+        31
+      ],
+      "codigo": [
+        "contract.rs:534",
+        "training.rs:130"
+      ]
+    },
+    {
+      "id": "R12",
+      "regla": "Rechazar warmup inferior al minimo compartido del motor y repetirlo en cada epoca; no sustituirlo por el reloj sintetico de pruebas.",
+      "documento_lineas": [
+        37
+      ],
+      "codigo": [
+        "contract.rs:204",
+        "replay.rs:269",
+        "core_path.rs:107"
+      ]
+    },
+    {
+      "id": "R13",
+      "regla": "Excluir t en [frontera-horizon_ms,frontera), incluida igualdad izquierda; rechazar ausencia de muestras, horizonte discrepante, desorden o fin informacional que alcance el rol siguiente. Los cortes proceden del calendario y del Artifact v4.",
+      "documento_lineas": [
+        48
+      ],
+      "codigo": [
+        "training.rs:97"
+      ]
+    }
+  ],
+  "parametros_y_limites": "Los valores efectivos provienen solo de calibration/measurement/calendar y evidencia sellada. Este descriptor no fija horizonte, stride, TTL, RAM, spool, arboles, paciencia, capital ni presupuestos.",
+  "limite_integracion": {
+    "roles_soportados": [
+      "train",
+      "early_stop",
+      "selection",
+      "test"
+    ],
+    "early_stop_in_en_cli_v33": true,
+    "nota": "Extension explicita del descriptor recibido; los campos y magias existentes se conservan. La ruta observada requiere los cuatro roles y partition_plan sellado.",
+    "codigo": [
+      "contract.rs:354",
+      "contract.rs:534",
+      "training.rs:86"
+    ],
+    "documento_lineas": [
+      48
+    ]
+  },
+  "alcance_verificacion": {
+    "estatica_sin_cargo": true,
+    "no_certifica": [
+      "tipos Rust",
+      "pruebas ejecutadas en compuerta",
+      "paridad sobre datos admitidos",
+      "RSS",
+      "entrenamiento",
+      "PnL",
+      "promocion"
+    ],
+    "documento_lineas": [
+      25,
+      27
+    ]
+  },
+  "calendario": {
+    "tipo": "objeto JSON",
+    "campos_obligatorios": {
+      "first_sample_ms": "u64 UTC ms",
+      "stride_ms": "u64 ms",
+      "partition_plan": "PartitionPlan"
+    },
+    "campos_desconocidos": "permitidos en el objeto calendario (serde_json::Value); PartitionPlan es estricto",
+    "codigo": [
+      "contract.rs:312",
+      "contract.rs:341"
+    ]
+  }
+}
