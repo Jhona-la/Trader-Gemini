@@ -692,16 +692,16 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         {
             return (None, "fuera_ventana");
         }
-        let Some((rest, recibida, margen)) = self.cuenta.rest_valorada(catalogo) else {
+        let Some((rest, recibida, margen)) = self.cuenta.rest_valorada(catalogo, pulso) else {
             return (None, "sin_cota");
         };
         // El servidor se compara siempre que haya lectura; la paridad, solo sobre la misma revision.
         let par = if self.cuenta.stream_coincide() {
-            calcular_paridad(ws, &rest, catalogo, catalogo, pulso, recibida).ok_or("sin_cota")
+            calcular_paridad(ws, &rest, catalogo, catalogo, pulso, pulso).ok_or("sin_cota")
         } else {
             Err("revision_distinta")
         };
-        let srv = calcular_servidor(&rest, margen, catalogo, recibida, self.cuantil);
+        let srv = calcular_servidor(&rest, margen, catalogo, recibida, pulso, self.cuantil);
         (Some((rest.equity, margen, par, srv)), "")
     }
 
@@ -788,11 +788,14 @@ fn calcular_paridad(
     (tol_mov.is_finite() && diferencia.is_finite()).then_some(Paridad { tol_mov })
 }
 
+/// La vigencia de los precios se mide en el pulso; la tolerancia, con el tiempo entre la lectura
+/// del servidor y el precio usado.
 fn calcular_servidor(
     obs: &ObservacionCartera,
     margen: Option<f64>,
     cat: &CatalogoColateral,
     recibida: Instant,
+    pulso: Instant,
     cuantil: f64,
 ) -> Servidor {
     let mut servidor = Servidor::default();
@@ -805,16 +808,16 @@ fn calcular_servidor(
             if valor == 0.0 {
                 continue;
             }
-            let fila = fila_vigente(cat, &a.activo, recibida)?;
+            let fila = fila_vigente(cat, &a.activo, pulso)?;
             buffers += valor * (fila.ask_buffer + fila.bid_buffer);
             separacion = separacion.max(distancia(recibida, fila.recibido_mono));
             if requiere_indice(a) {
                 separacion = separacion.max(distancia(
                     recibida,
-                    fila_vigente(cat, "USDT", recibida)?.recibido_mono,
+                    fila_vigente(cat, "USDT", pulso)?.recibido_mono,
                 ));
                 volatilidad = volatilidad
-                    .zip(cat.sigma_indice_ws(fila, recibida))
+                    .zip(cat.sigma_indice_ws(fila, pulso))
                     .map(|(suma, sigma)| suma + valor * sigma);
             }
         }
@@ -1229,6 +1232,16 @@ mod prueba_cierre {
         quieta.activos[1].unrealized_profit = Some(0.0);
         // 100 USDT y 1 BTC a 10 con descuento del 1 %, como valora el servidor.
         quieta.total_margin_balance = Some(SALDO + 9.9);
+        // Binance lista también activos que nunca tuvieron saldo, con updateTime=0.
+        quieta.activos.push(ActivoCartera {
+            activo: "FDUSD".into(),
+            wallet_balance: Some(0.0),
+            unrealized_profit: Some(0.0),
+            margin_balance: Some(0.0),
+            available_balance: None,
+            margin_available: None,
+            update_time: None,
+        });
         let mut sello = Instant::now();
         canal.abrir_corrida(sello - PERIODO_PULSO);
         for activo in ["USDT", "BTC"] {
@@ -1245,7 +1258,7 @@ mod prueba_cierre {
         for seq in 2..=n {
             sello += PERIODO_PULSO;
             for activo in ["USDT", "BTC"] {
-                fx(&catalogo, activo, MARCA_INICIAL + seq, sello);
+                fx(&catalogo, activo, MARCA_INICIAL + 2 * seq, sello);
             }
             let mut leida = quieta.clone();
             if caso == Quieta::EventoPerdido {
@@ -1277,9 +1290,14 @@ mod prueba_cierre {
                     llega
                 );
             }
-            pulso(&puente, &canal, &catalogo, sello);
+            // Entre la lectura y el pulso entra un precio nuevo: el índice llega cada segundo.
+            let tic = Duration::from_millis(1);
+            for activo in ["USDT", "BTC"] {
+                fx(&catalogo, activo, MARCA_INICIAL + 2 * seq + 1, sello + tic);
+            }
+            pulso(&puente, &canal, &catalogo, sello + 2 * tic);
         }
-        canal.sellar(|| sello + Duration::from_nanos(1));
+        canal.sellar(|| sello + Duration::from_millis(3));
         let mut lineas = Vec::new();
         let estado = EstadoSombra::nuevo(|linea| lineas.push(linea), Some(arbol));
         assert!(escribir(estado, rx, detener).await);

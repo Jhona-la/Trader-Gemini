@@ -210,21 +210,21 @@ impl LibroCarteraF1 {
             .map(|r| r.recibida)
     }
 
-    /// La ultima lectura REST valorada con los precios de su instante, y el total del servidor.
-    /// No depende del stream: sirve para comparar la valoracion propia con Binance.
+    /// La ultima lectura REST valorada con los precios del pulso, y el total del servidor. Se usa
+    /// el pulso y no la recepcion porque el catalogo guarda una fila por simbolo: un precio que
+    /// llega entre medias dejaria la lectura sin valorar. No depende del stream.
     pub fn rest_valorada(
         &mut self,
         catalogo: &CatalogoColateral,
+        pulso: Instant,
     ) -> Option<(ObservacionCartera, Instant, Option<f64>)> {
         let rest = self.rest.as_mut()?;
         if !self.revision?.mismo_enlace(rest.revision) {
             return None;
         }
-        let obs = self.modelo.observacion_cartera_bajo_en(
-            &mut rest.estado,
-            catalogo,
-            Some(rest.recibida),
-        )?;
+        let obs =
+            self.modelo
+                .observacion_cartera_bajo_en(&mut rest.estado, catalogo, Some(pulso))?;
         obs.completa.then_some((obs, rest.recibida, rest.margen))
     }
 
@@ -246,10 +246,12 @@ fn misma_revision(ws: &Estado, rest: &Estado) -> bool {
     let saldos_coinciden = ws.saldos_activo.len() == rest.saldos_activo.len()
         && ws.saldos_activo.iter().all(|(activo, saldo)| {
             rest.saldos_activo.get(activo).is_some_and(|r| {
-                saldo.marca_ms.is_some()
-                    && saldo.marca_ms == r.marca_ms
-                    && saldo.wallet_balance.is_some()
-                    && saldo.wallet_balance == r.wallet_balance
+                // Binance da updateTime=0, sin marca, a un activo que nunca tuvo saldo.
+                saldo.wallet_balance == r.wallet_balance
+                    && (saldo.wallet_balance == Some(0.0)
+                        || saldo.wallet_balance.is_some()
+                            && saldo.marca_ms.is_some()
+                            && saldo.marca_ms == r.marca_ms)
             })
         });
     saldos_coinciden

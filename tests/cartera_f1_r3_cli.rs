@@ -236,6 +236,10 @@ fn el_host_lee_la_cuenta_antes_de_cada_pulso() {
         .unwrap();
     let hasta = desde + host[desde..].find("canal.pulso_en(").unwrap();
     assert!(!host[desde..hasta].contains("loop {"));
+    let guarda = host[..desde]
+        .rfind("if control_pulso_f1.is_some()")
+        .unwrap();
+    assert_eq!(host[guarda..desde].matches("if ").count(), 2);
 }
 
 #[tokio::test]
