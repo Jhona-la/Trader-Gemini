@@ -182,22 +182,53 @@ impl Montaje {
 
 #[test]
 fn cartera4b_interruptor_exacto_y_defecto_f1() {
-    assert_eq!(FaseCartera::de_arranque(None), (FaseCartera::F1, false));
-    for (valor, esperado) in [
-        ("F1", (FaseCartera::F1, false)),
-        ("F2", (FaseCartera::F2, false)),
-        ("f2", (FaseCartera::F1, true)),
-        (" F2", (FaseCartera::F1, true)),
-        ("F2 ", (FaseCartera::F1, true)),
-        ("", (FaseCartera::F1, true)),
-        ("F3", (FaseCartera::F1, true)),
-    ] {
-        assert_eq!(
-            FaseCartera::de_arranque(Some(OsStr::new(valor))),
-            esperado,
-            "{valor}"
-        );
+    let invalida = Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_INVALIDA");
+    for testnet in [true, false] {
+        for (valor, esperado) in [
+            (None, (FaseCartera::F1, None)),
+            (Some("F1"), (FaseCartera::F1, None)),
+            (Some("f2"), (FaseCartera::F1, invalida)),
+            (Some(" F2"), (FaseCartera::F1, invalida)),
+            (Some("F2 "), (FaseCartera::F1, invalida)),
+            (Some(""), (FaseCartera::F1, invalida)),
+            (Some("F3"), (FaseCartera::F1, invalida)),
+        ] {
+            assert_eq!(
+                FaseCartera::de_arranque(valor.map(OsStr::new), testnet),
+                esperado,
+                "{valor:?} testnet={testnet}"
+            );
+        }
     }
+}
+
+/// F2 mueve el freno, el tamaño y el margen a la cartera: fuera de Testnet no se activa y se dice.
+#[test]
+fn cartera_f2_solo_se_activa_en_testnet() {
+    let f2 = Some(OsStr::new("F2"));
+    assert_eq!(
+        FaseCartera::de_arranque(f2, true),
+        (FaseCartera::F2, Some("[CARTERA] fase=F2"))
+    );
+    assert_eq!(
+        FaseCartera::de_arranque(f2, false),
+        (
+            FaseCartera::F1,
+            Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_F2_SOLO_TESTNET")
+        )
+    );
+}
+
+/// El interruptor recibe el venue del perfil sellado, no una variable suelta.
+#[test]
+fn cartera_el_host_pasa_el_perfil_sellado_a_la_fase() {
+    let host = include_str!("../src/bin/god_engine.rs");
+    let llamada = host
+        .split("FaseCartera::de_arranque(")
+        .nth(1)
+        .expect("el host decide la fase");
+    let argumentos = llamada.split(");").next().expect("llamada cerrada");
+    assert!(argumentos.contains("contexto_arranque.testnet()"));
 }
 
 #[test]
@@ -423,23 +454,6 @@ fn cartera4b_flujo_no_usdt_usa_indice_de_su_instante() {
         flujos.registrar_con_fx(CUENTA, flujo, m.puente.era(), &fx),
         drawdown::RegistroDeFlujo::Repetido
     );
-}
-
-#[test]
-fn cartera4b_r3_f1_historico_solo_avisa_valor_invalido() {
-    for (entrada, esperado) in [
-        (None, None),
-        (Some("F1"), None),
-        (Some("F2"), Some("[CARTERA] fase=F2")),
-        (
-            Some("f2"),
-            Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_INVALIDA"),
-        ),
-    ] {
-        let (fase, invalida) = FaseCartera::de_arranque(entrada.map(OsStr::new));
-        assert_eq!(fase.linea_arranque(invalida), esperado);
-        assert!(esperado.is_none_or(|linea| linea.lines().count() == 1));
-    }
 }
 
 #[test]

@@ -2710,8 +2710,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
-    let (fase_cartera, fase_cartera_invalida) =
-        FaseCartera::de_arranque(std::env::var_os("CARTERA_FASE").as_deref());
+    let (fase_cartera, linea_fase_cartera) = FaseCartera::de_arranque(
+        std::env::var_os("CARTERA_FASE").as_deref(),
+        contexto_arranque.testnet(),
+    );
     // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
     // (el proceso manda: dotenv nunca lo pisa, y aqui tampoco).
     for (k, v) in evaluacion_entorno.exportaciones() {
@@ -3364,7 +3366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .habilitar_control_f1();
         (Arc::clone(canal), Arc::clone(&catalogo_cartera))
     });
-    if let Some(linea) = fase_cartera.linea_arranque(fase_cartera_invalida) {
+    if let Some(linea) = linea_fase_cartera {
         telemetry_server::telemetry_log!("{}", linea);
     }
     let freno_cartera = (fase_cartera == FaseCartera::F2).then(|| {
