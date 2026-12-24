@@ -46,7 +46,9 @@ jobs:
     # workflow (CX, Codex) se conserva — sólo se le da aire.
     timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '2'
+      # Igual que unit-suites (QS-P3): el runner tiene 4 vCPU. Con 2, este job tardaba
+      # de 42 a 56 min y frenaba cada fusión.
+      CARGO_BUILD_JOBS: '4'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -179,7 +181,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '4'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
