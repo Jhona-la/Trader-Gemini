@@ -131,6 +131,31 @@ where
     Ok((obs, evidencia))
 }
 
+/// Lectura REST sólo para comparar en F1. Llega a la sombra y no toca saldo, veto ni pausas.
+/// `false` si no llegó: GET fallido, otra sesión, o la cuenta cambió durante el GET y el ticket
+/// ya no coincide.
+pub async fn comparar_rest_f1<F>(
+    puente: &PuenteCuenta,
+    sesion: u64,
+    lectura: F,
+    tope: Duration,
+) -> bool
+where
+    F: Future<Output = Result<(CuentaCartera, Instant), String>>,
+{
+    let ticket = puente.ticket();
+    // Una resincronización pendiente va primero: su lectura no espera a esta.
+    if ticket.sesion() != sesion || puente.plan_rest_f1(sesion, None).is_some() {
+        return false;
+    }
+    match tokio::time::timeout(tope, lectura).await {
+        Ok(Ok((cuenta, recibida))) => {
+            puente.incorporar_rest_operativa_f1(ticket, &cuenta, recibida)
+        }
+        _ => false,
+    }
+}
+
 pub struct RestauracionF1 {
     pub observacion: Option<ObservacionCartera>,
     pub ticket: Ticket,
@@ -1622,5 +1647,18 @@ mod r_rest_f1_tests {
             let _ = puente.plan_rest_f1(sesion, None);
             assert_eq!(*efectos.lock().unwrap(), [(0.0, rechazo)]);
         }
+    }
+
+    #[tokio::test]
+    async fn comparar_f1_no_lee_con_una_resincronizacion_pendiente() {
+        let puente = PuenteCuenta::con_sesion(1);
+        assert!(puente.plan_rest_f1(1, None).is_some());
+        let leida = std::cell::Cell::new(false);
+        let lectura = async {
+            leida.set(true);
+            Err("no debia leer".to_string())
+        };
+        assert!(!comparar_rest_f1(&puente, 1, lectura, Pausa::PRIMER_FALLO).await);
+        assert!(!leida.get(), "la lectura para comparar espera su turno");
     }
 }
