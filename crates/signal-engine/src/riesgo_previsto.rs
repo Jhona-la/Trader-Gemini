@@ -1,95 +1,188 @@
-//! Cuánto se va a mover cada moneda en las 24 horas siguientes. Regresión lineal sobre 38 medidas
-//! corrientes y siete de seis algoritmos que el motor tenía sin usar.
+//! Cuánto se va a mover cada moneda en la próxima hora, en las 5 y en las 20 siguientes. Regresión lineal
+//! sobre 42 medidas corrientes de sus velas de una hora y de las del mercado.
 //!
-//! En monedas y años que no vio (24 dic 2026) explica el 44 % de cuánto se movió cada una. La volatilidad
-//! de las últimas 24 horas, el 32 %, y la de 30 días, el 19 %. Entrenarla: scripts/riesgo_entrena.py.
+//! En 261 monedas y año y medio que no vio (24 dic 2026) explica el 49, 52 y 50 % de cuánto se movió cada
+//! una; la mejor medida suelta, el 40 %; estirar la última hora, el 27, el 1 y menos que nada. Entrenarla:
+//! scripts/riesgo_entrena.py.
 //!
-//! Sin memoria: sale entero de las últimas [`HORAS`] velas de una hora cerradas. Las medidas con las que
-//! se entrenó las calculó este mismo código ([`medidas`]), así que entrenar y operar no pueden diferir.
-
-use crate::fractional_rough_volatility::{
-    FractionalRoughVolatilityEngine, FractionalRoughVolatilityParams,
-};
-use crate::quantum_behavioral_field::QuantumBehavioralFieldEngine;
-use feature_engine::homological_mirror_symmetry::{
-    HomologicalMirrorSymmetryConfig, HomologicalMirrorSymmetryEngine,
-};
-use feature_engine::landauer_bec_hopfield::LandauerThermodynamicEngine;
-use feature_engine::spot_futures_abl_iceberg::AharonovBergmannLebowitzEngine;
-use feature_engine::voiculescu_jarzynski_svgd::VoiculescuFreeProbabilityEngine;
+//! Sin memoria: sale entero de las últimas [`HORAS`] velas cerradas. Las medidas con las que se entrenó
+//! las calculó este mismo código ([`medidas`]), así que entrenar y operar no pueden diferir.
 
 /// Velas de una hora que pide [`prevision`]. Caben en una sola petición a Binance (máximo 1500).
 pub const HORAS: usize = 1500;
 const EDAD: usize = 1440;
-const PROPIAS: usize = 20;
-const DORMIDAS: usize = 7;
+const PROPIAS: usize = 22;
+/// Seno y coseno de una, dos y tres vueltas al día.
+const HORA: usize = 6;
 /// Medidas propias cuya media entre monedas también entra: lo que pasa en todo el mercado.
-const DEL_MERCADO: [usize; 7] = [0, 1, 3, 5, 7, 9, 11];
-pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + 6 + 5 + DORMIDAS;
+const DEL_MERCADO: [usize; 8] = [0, 1, 3, 5, 7, 9, 11, 20];
+pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + 6 + HORA;
 
-/// Entrenado con 38 monedas, de julio de 2021 a junio de 2024 (scripts/riesgo_entrena.py). El último es la
-/// constante. En el año y medio que no vio al elegirse explica el 52,8 % de cuánto se movió cada moneda;
-/// sin los seis algoritmos, el 51,3 %.
+/// Uno por plazo. Entrenados con 299 monedas de Binance, también las retiradas, de julio de 2021 a junio
+/// de 2024. El último es la constante; ya lleva el ajuste para que el recorrido entre lo previsto tenga
+/// desviación 1.
 #[rustfmt::skip]
-const PESOS: [f64; MEDIDAS + 1] = [
-    0.00738807279,
-    0.00300656685,
-    0.0514770692,
-    0.102918315,
-    0.274055736,
-    0.113836512,
-    0.157473758,
-    0.0255219903,
-    0.0374176201,
-    0.0496578835,
-    0.0477514236,
-    -0.00559865436,
-    0.0378538895,
-    -0.0115757277,
-    -0.0503093819,
-    -0.0443013896,
-    0.00871489347,
-    0.00471204783,
-    0.00653155828,
-    -0.00963841929,
-    0.0144949191,
-    -0.0918342306,
-    0.10126275,
-    -0.119041616,
-    0.119433966,
-    -0.000951077211,
-    0.100972264,
-    -0.0322747208,
-    -0.0469209131,
-    -0.0356953688,
-    -0.0821448037,
-    -0.158841437,
-    -0.258253409,
-    -0.00545566195,
-    0.0130272918,
-    -0.00520474237,
-    -0.0542604282,
-    -0.0307372239,
-    -1.1409177,
-    0.413780095,
-    -136.955099,
-    -0.436149474,
-    -0.187764649,
-    -0.364939149,
-    -0.000408624678,
-    -1.35853443,
+const PESOS: [[f64; MEDIDAS + 1]; 3] = [
+    [
+        -0.0124980716,
+        0.048023825,
+        -0.0742835996,
+        0.0659829504,
+        0.136103249,
+        0.138172529,
+        0.0863006412,
+        0.0130198669,
+        0.129047014,
+        0.0810852881,
+        0.0563520617,
+        0.0375153268,
+        0.0303828348,
+        -0.0545122683,
+        -0.0260221593,
+        -0.0900126418,
+        0.00791864159,
+        0.0033270374,
+        0.00288900967,
+        -0.00696877121,
+        0.162946764,
+        0.100262446,
+        0.0328308268,
+        -0.0072951925,
+        0.125790389,
+        -0.170143245,
+        0.102648251,
+        -0.137297099,
+        0.0289922598,
+        0.119893894,
+        0.0271535108,
+        0.0373592778,
+        0.0362771594,
+        0.0225200726,
+        -0.00388533228,
+        -0.0578082919,
+        -0.00350843205,
+        -0.030528961,
+        0.0271579272,
+        0.0593635038,
+        -0.043049822,
+        0.0432068009,
+        0.0655517516,
+    ],
+    [
+        -0.0189590988,
+        0.0109990008,
+        0.0425398037,
+        -0.0484061955,
+        0.206171422,
+        0.137585484,
+        0.0416469229,
+        0.0852240215,
+        0.0328898784,
+        0.127260977,
+        0.115779322,
+        0.00927259698,
+        0.0480525564,
+        -0.0166572148,
+        -0.0354204751,
+        -0.12095818,
+        0.00794818946,
+        0.00457057642,
+        0.00393522019,
+        -0.00808241105,
+        0.0877695743,
+        0.0851525599,
+        0.0169758409,
+        0.0480498844,
+        0.0679796696,
+        -0.161854611,
+        0.0428768066,
+        -0.0113085947,
+        0.073513747,
+        0.0536012573,
+        0.0162269324,
+        0.0173933001,
+        0.0267558214,
+        0.00162100458,
+        -0.032517353,
+        -0.130100261,
+        0.00426204928,
+        -0.0545669496,
+        -0.0437378858,
+        0.0805007823,
+        -0.0601237818,
+        -0.0181970902,
+        0.757811652,
+    ],
+    [
+        -0.00841980966,
+        -0.0190424887,
+        0.0370093857,
+        -0.0497194712,
+        0.200419832,
+        0.100598331,
+        0.130450755,
+        0.00794586606,
+        0.0600244376,
+        0.176831255,
+        0.138422306,
+        -0.0207546175,
+        0.0712375622,
+        -0.0160231487,
+        -0.0443990305,
+        -0.0973292246,
+        0.00755222137,
+        0.00398782927,
+        0.00588637768,
+        -0.00862411691,
+        0.0452431464,
+        0.0428839463,
+        0.0147359962,
+        0.03343527,
+        0.103953029,
+        -0.192610773,
+        0.0665482397,
+        -0.0117517462,
+        0.12552407,
+        0.0223600278,
+        -0.0231365926,
+        -0.0226854124,
+        -0.0198290206,
+        -0.0607133946,
+        -0.112997329,
+        -0.205740799,
+        0.0346536774,
+        0.00187709071,
+        -0.0241398915,
+        0.0270649402,
+        -0.0124780994,
+        -0.010447341,
+        1.23309431,
+    ],
 ];
 
+/// Horas por delante que se prevén.
+pub const PLAZOS: [usize; 3] = [1, 5, 20];
+
 /// Una moneda en una rejilla horaria común; la última posición es la última vela cerrada y `NaN` es que
-/// no hay dato. `flujo` va de −1 (todo ventas) a 1 (todo compras).
+/// no hay dato.
 #[derive(Clone, Copy, Debug)]
 pub struct Velas<'a> {
     pub cierre: &'a [f64],
     pub alto: &'a [f64],
     pub bajo: &'a [f64],
     pub volumen_usdt: &'a [f64],
-    pub flujo: &'a [f64],
     pub prima: &'a [f64],
+}
+
+impl Velas<'static> {
+    /// Una moneda sin datos: no se prevé, y no cuenta para el mercado.
+    pub const VACIA: Self = Self {
+        cierre: &[],
+        alto: &[],
+        bajo: &[],
+        volumen_usdt: &[],
+        prima: &[],
+    };
 }
 
 fn cero(x: f64) -> f64 {
@@ -100,8 +193,8 @@ fn cero(x: f64) -> f64 {
     }
 }
 
-fn propias(v: &Velas) -> Option<[f64; PROPIAS + DORMIDAS]> {
-    let todas = [v.cierre, v.alto, v.bajo, v.volumen_usdt, v.flujo, v.prima];
+fn propias(v: &Velas) -> Option<[f64; PROPIAS]> {
+    let todas = [v.cierre, v.alto, v.bajo, v.volumen_usdt, v.prima];
     if todas.iter().any(|x| x.len() != HORAS)
         || !v.cierre[HORAS - 1].is_finite()
         || v.cierre.iter().filter(|x| x.is_finite()).count() < EDAD
@@ -140,9 +233,7 @@ fn propias(v: &Velas) -> Option<[f64; PROPIAS + DORMIDAS]> {
     let recorre = |k: usize| cero((v.cierre[HORAS - 1] / v.cierre[HORAS - 1 - k]).ln()).abs();
     let (mes, volumen) = (mueve(720), dinero(720));
     let prima: f64 = ultimas(24).map(|t| cero(v.prima[t])).sum::<f64>() / 24.0;
-    let d = dormidas(v, &r, &rango);
-    let mut x = [0.0; PROPIAS + DORMIDAS];
-    x[..PROPIAS].copy_from_slice(&[
+    Some([
         mueve(4),
         mueve(24),
         mueve(72),
@@ -163,73 +254,9 @@ fn propias(v: &Velas) -> Option<[f64; PROPIAS + DORMIDAS]> {
         recorre(168) / mes.exp(),
         prima.abs() * 1e3,
         volumen,
-    ]);
-    x[PROPIAS..].copy_from_slice(&d);
-    Some(x)
-}
-
-/// Las siete de los seis algoritmos. Reciben velas donde esperaban el libro, así que lo que miden aquí
-/// es: el ángulo entre el recorrido de la última hora y la agitación reciente, lo repartido que está el
-/// volumen de las últimas 8 y 16 horas, el último movimiento con las pérdidas pesando más y la rugosidad.
-fn dormidas(v: &Velas, r: &[f64], rango: &impl Fn(usize) -> f64) -> [f64; DORMIDAS] {
-    let mut espejo =
-        HomologicalMirrorSymmetryEngine::new(HomologicalMirrorSymmetryConfig::default());
-    let mut rugosa =
-        FractionalRoughVolatilityEngine::new(FractionalRoughVolatilityParams::default());
-    let (mut corta, mut larga, mut media_volumen) = (1e-4f64, 1e-4f64, f64::NAN);
-    let (mut z, mut w) = (vec![0.0; HORAS], vec![1.0; HORAS]);
-    let (mut t_re, mut yukawa, mut hurst) = (0.0, 0.0, 0.0);
-    for t in 1..HORAS {
-        if !v.cierre[t].is_finite() {
-            continue;
-        }
-        let sd = corta.sqrt().max(1e-5);
-        let volumen = cero(v.volumen_usdt[t]).max(1.0).ln();
-        if media_volumen.is_nan() {
-            media_volumen = volumen;
-        }
-        w[t] = ((volumen - media_volumen).clamp(-4.0, 4.0) / 2.0).exp();
-        z[t] = (r[t] / sd).clamp(-8.0, 8.0);
-        let agitacion = (sd / larga.sqrt().max(1e-5)).clamp(0.05, 20.0);
-        let recorrido = (rango(t) * 200.0).clamp(0.1, 50.0);
-        let e = espejo.update(
-            r[t],
-            cero(v.flujo[t]).clamp(-1.0, 1.0),
-            agitacion,
-            recorrido,
-        );
-        (t_re, yukawa) = (e.symplectic_kahler_modulus_re, e.instanton_yukawa_coupling);
-        hurst = rugosa
-            .update_and_evaluate(r[t], sd, t as u64 * 3_600_000)
-            .adaptive_hurst_estimate;
-        corta += (r[t] * r[t] - corta) / 168.0;
-        larga += (r[t] * r[t] - larga) / 2160.0;
-        media_volumen += (volumen - media_volumen) / 720.0;
-    }
-    let reparto = |k: usize| {
-        let s: f64 = w[HORAS - k..].iter().sum();
-        w[HORAS - k..].iter().map(|x| x / s).collect::<Vec<f64>>()
-    };
-    let ocho: [f64; 8] = reparto(8).try_into().unwrap_or([0.125; 8]);
-    let cuatro: [f64; 4] = reparto(4).try_into().unwrap_or([0.25; 4]);
-    let estado: [f64; 4] = std::array::from_fn(|i| z[HORAS - 4 + i]);
-    let agitacion = (corta.sqrt() / larga.sqrt().max(1e-5)).clamp(0.05, 20.0);
-    let ultimo = r[HORAS - 1];
-    [
-        t_re,
-        LandauerThermodynamicEngine::default()
-            .evaluate(&ocho, agitacion, ultimo.abs())
-            .info_entropy_bits,
-        VoiculescuFreeProbabilityEngine::default()
-            .evaluate(&reparto(16))
-            .kappa_2,
-        AharonovBergmannLebowitzEngine::default()
-            .evaluate_weak_measurement(&estado, &estado, &cuatro)
-            .weak_value_aw,
-        QuantumBehavioralFieldEngine::new().evaluate_prospect_value(ultimo),
-        hurst,
-        yukawa,
-    ]
+        ancho(1),
+        ancho(2),
+    ])
 }
 
 /// Las [`MEDIDAS`] de cada moneda, o `None` si le faltan datos. `ultima_ms` es la apertura de la última
@@ -238,32 +265,34 @@ pub fn medidas(velas: &[Velas], ultima_ms: u64) -> Vec<Option<[f64; MEDIDAS]>> {
     let x: Vec<_> = velas.iter().map(propias).collect();
     let vivas = x.iter().flatten().count().max(1) as f64;
     let mercado = DEL_MERCADO.map(|i| x.iter().flatten().map(|m| m[i]).sum::<f64>() / vivas);
-    // el modelo aprendió con la hora de cierre: lunes 0; la hora se da en tramos de cuatro
+    // el modelo aprendió con la hora de cierre: lunes 0
     let horas = ultima_ms / 3_600_000 + 1;
     let (dia, hora) = ((horas / 24 + 3) % 7, horas % 24);
     x.into_iter()
         .map(|m| {
             m.map(|m| {
                 let mut y = [0.0; MEDIDAS];
-                y[..PROPIAS].copy_from_slice(&m[..PROPIAS]);
-                y[PROPIAS..PROPIAS + 7].copy_from_slice(&mercado);
-                (0..6).for_each(|d| y[PROPIAS + 7 + d] = f64::from(u8::from(dia == d as u64)));
-                (0..5).for_each(|h| {
-                    y[PROPIAS + 13 + h] = f64::from(u8::from(hora == 4 * (h as u64 + 1)))
-                });
-                y[PROPIAS + 18..].copy_from_slice(&m[PROPIAS..]);
+                y[..PROPIAS].copy_from_slice(&m);
+                let (m1, m2) = (PROPIAS + mercado.len(), PROPIAS + mercado.len() + 6);
+                y[PROPIAS..m1].copy_from_slice(&mercado);
+                (0..6).for_each(|d| y[m1 + d] = f64::from(u8::from(dia == d as u64)));
+                for v in 0..HORA / 2 {
+                    let giro = std::f64::consts::TAU * (v + 1) as f64 * hora as f64 / 24.0;
+                    (y[m2 + 2 * v], y[m2 + 2 * v + 1]) = giro.sin_cos();
+                }
                 y
             })
         })
         .collect()
 }
 
-/// Movimiento típico por hora que se espera de cada moneda en las 24 horas siguientes, en tanto por uno.
+/// Desviación típica del recorrido de cada moneda en las próximas [`PLAZOS`] horas, en tanto por uno.
 /// `None` si a la moneda le faltan datos.
-pub fn prevision(velas: &[Velas], ultima_ms: u64) -> Vec<Option<f64>> {
+pub fn prevision(velas: &[Velas], ultima_ms: u64) -> Vec<Option<[f64; 3]>> {
     let suma = |m: [f64; MEDIDAS]| {
-        let x = m.iter().zip(&PESOS).map(|(a, b)| a * b).sum::<f64>() + PESOS[MEDIDAS];
-        x.is_finite().then(|| x.exp())
+        let y =
+            PESOS.map(|w| (m.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>() + w[MEDIDAS]).exp());
+        y.iter().all(|y| y.is_finite()).then_some(y)
     };
     medidas(velas, ultima_ms)
         .into_iter()
@@ -275,7 +304,7 @@ pub fn prevision(velas: &[Velas], ultima_ms: u64) -> Vec<Option<f64>> {
 mod tests {
     use super::*;
 
-    type Moneda = [Vec<f64>; 6];
+    type Moneda = [Vec<f64>; 5];
 
     /// Mercado de mentira: la moneda `i` se mueve `i + 1` veces 0,3 % por hora.
     fn mercado(n: usize) -> Vec<Moneda> {
@@ -299,7 +328,6 @@ mod tests {
                         alto,
                         bajo,
                         1e6 * (1.0 + azar()),
-                        azar() - 0.5,
                         1e-4 * (azar() - 0.5),
                     ]) {
                         s.push(v);
@@ -317,8 +345,7 @@ mod tests {
                 alto: &m[1],
                 bajo: &m[2],
                 volumen_usdt: &m[3],
-                flujo: &m[4],
-                prima: &m[5],
+                prima: &m[4],
             })
             .collect()
     }
@@ -327,16 +354,20 @@ mod tests {
     #[test]
     fn preve_lo_que_se_mueve_cada_una() {
         let m = mercado(5);
-        let p: Vec<f64> = prevision(&velas(&m), 0).into_iter().flatten().collect();
+        let p: Vec<_> = prevision(&velas(&m), 0).into_iter().flatten().collect();
         assert_eq!(p.len(), 5);
         for (i, p) in p.iter().enumerate() {
-            let verdad = 0.003 * (i + 1) as f64;
-            assert!(
-                (0.6..1.6).contains(&(p / verdad)),
-                "moneda {i}: {p}, y es {verdad}"
-            );
+            for (p, horas) in p.iter().zip(PLAZOS) {
+                let verdad = 0.003 * (i + 1) as f64 * (horas as f64).sqrt();
+                assert!(
+                    (0.6..1.6).contains(&(p / verdad)),
+                    "moneda {i} a {horas} h: {p}, y es {verdad}"
+                );
+            }
         }
-        assert!(p.windows(2).all(|w| w[0] < w[1]), "{p:?}");
+        for h in 0..3 {
+            assert!(p.windows(2).all(|w| w[0][h] < w[1][h]), "{p:?}");
+        }
     }
 
     #[test]
@@ -350,26 +381,14 @@ mod tests {
             m[0][3][t] *= 10.0;
         }
         let despues = prevision(&velas(&m), 0);
-        assert!(
-            despues[0] > antes[0].map(|p| p * 1.1),
-            "{antes:?} {despues:?}"
-        );
-    }
-
-    /// Los seis algoritmos dicen algo distinto de cada moneda y el modelo los usa.
-    #[test]
-    fn los_seis_algoritmos_cuentan() {
-        let m = mercado(3);
-        let x: Vec<_> = medidas(&velas(&m), 0).into_iter().flatten().collect();
-        for k in MEDIDAS - DORMIDAS..MEDIDAS {
-            assert!(x.iter().all(|x| x[k].is_finite()));
-            assert!(
-                x[0][k] != x[1][k] && x[1][k] != x[2][k],
-                "medida {k}: {}",
-                x[0][k]
-            );
-            assert!(PESOS[k] != 0.0);
+        let (antes, despues) = (antes[0].unwrap(), despues[0].unwrap());
+        for h in 0..3 {
+            assert!(despues[h] > 1.1 * antes[h], "{antes:?} {despues:?}");
         }
+        assert!(
+            despues[0] / antes[0] > despues[2] / antes[2],
+            "lo reciente pesa más en lo cercano"
+        );
     }
 
     #[test]
@@ -380,7 +399,7 @@ mod tests {
         let mut v = velas(&m);
         let p = prevision(&v, 0);
         assert!(p[0].is_some() && p[1].is_none() && p[2].is_none());
-        v[0].flujo = &m[0][4][1..];
+        v[0].prima = &m[0][4][1..];
         assert!(prevision(&v, 0)[0].is_none(), "una serie corta");
         assert!(prevision(&[], 0).is_empty());
     }
@@ -390,9 +409,9 @@ mod tests {
     fn el_dia_y_la_hora() {
         let m = mercado(1);
         let y = medidas(&velas(&m), (4 * 24 + 3) * 3_600_000)[0].unwrap();
-        assert_eq!(
-            y[PROPIAS + 7..PROPIAS + 18],
-            [1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.]
-        );
+        assert_eq!(y[PROPIAS + 8..PROPIAS + 14], [1., 0., 0., 0., 0., 0.]);
+        // las 4 de la mañana son un sexto de vuelta
+        let (seno, coseno) = (0.75f64.sqrt(), 0.5);
+        assert!((y[PROPIAS + 14] - seno).abs() < 1e-12 && (y[PROPIAS + 15] - coseno).abs() < 1e-12);
     }
 }

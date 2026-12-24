@@ -6777,6 +6777,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
+        // Movimiento previsto por moneda para las órdenes de más de una hora. Apagado por defecto.
+        if quantum_engine::sigma_prevista::encendida(
+            std::env::var("TG_SIGMA_PREVISTA").ok().as_deref(),
+        ) {
+            rt_handle.spawn(quantum_engine::sigma_prevista::cada_hora(
+                Arc::clone(&arena_real),
+                symbols_clone.iter().map(|s| s.to_uppercase()).collect(),
+                data_pipeline::omni_multiplexer::base_binance_publica(
+                    quantum_engine::arranque_entorno::venue_testnet_auxiliar(),
+                ),
+            ));
+        }
+
         // P-3b — POLLER DE OPEN INTEREST PER-SÍMBOLO: el dinero apalancado
         // DENTRO de cada moneda (/fapi/v1/openInterest, 120s, fuera del hot
         // path). Normalización log contra $100M de contratos abiertos por

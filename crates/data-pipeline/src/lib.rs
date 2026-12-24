@@ -19,6 +19,7 @@ pub mod omni_multiplexer;
 pub mod parser;
 pub mod spot_feed;
 pub mod validation;
+pub mod velas_hora;
 pub mod ws_client;
 
 // Re-exports principales

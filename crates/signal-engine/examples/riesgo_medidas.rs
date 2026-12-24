@@ -1,7 +1,7 @@
 //! Saca las medidas de `riesgo_previsto` sobre historia, para entrenar sus pesos (scripts/riesgo_entrena.py).
 //!
 //! `riesgo_medidas PANEL SALIDA`. PANEL: u64 monedas, horas, decisiones y hora de la primera vela (horas
-//! desde 1970); u64 por decisión; f64 [6][monedas][horas]: cierre, alto, bajo, volumen, flujo y prima.
+//! desde 1970); u64 por decisión; f64 [5][monedas][horas]: cierre, alto, bajo, volumen y prima.
 //! SALIDA: f32 [decisiones][monedas][MEDIDAS], `NaN` donde la moneda no entra.
 
 use signal_engine::riesgo_previsto::{medidas, Velas, HORAS, MEDIDAS};
@@ -14,7 +14,7 @@ fn main() -> std::io::Result<()> {
     let u = |i: usize| u64::from_le_bytes(ocho(i)) as usize;
     let (monedas, horas, decisiones, primera) = (u(0), u(1), u(2), u(3));
     let base = 4 + decisiones;
-    let d: Vec<f64> = (base..base + 6 * monedas * horas)
+    let d: Vec<f64> = (base..base + 5 * monedas * horas)
         .map(|i| f64::from_le_bytes(ocho(i)))
         .collect();
     let hilos = std::thread::available_parallelism().map_or(1, usize::from);
@@ -42,8 +42,7 @@ fn main() -> std::io::Result<()> {
                                     alto: x(1),
                                     bajo: x(2),
                                     volumen_usdt: x(3),
-                                    flujo: x(4),
-                                    prima: x(5),
+                                    prima: x(4),
                                 }
                             })
                             .collect();
