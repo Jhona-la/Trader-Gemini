@@ -2604,6 +2604,16 @@ impl OrderExecutor {
         Ok((operativa, cartera, recibido))
     }
 
+    /// Lectura de cartera sólo para comparar en la sombra F1: sin lectura operativa ni avisos.
+    pub async fn fetch_account_cartera_sombra(
+        &self,
+    ) -> Result<(crate::execution_evidence::CuentaCartera, std::time::Instant), String> {
+        let (texto, recibido) = self.fetch_account_texto().await?;
+        crate::execution_evidence::parse_account_cartera(&texto)
+            .map(|cartera| (cartera, recibido))
+            .map_err(|e| e.to_string())
+    }
+
     fn parsear_lectura_cuenta(text: &str) -> Result<crate::puente_cuenta::LecturaCuenta, String> {
         crate::execution_evidence::parse_account_lectura(text)
             .map(|(c, lectura)| {

@@ -131,6 +131,30 @@ where
     Ok((obs, evidencia))
 }
 
+/// Lectura REST sólo para comparar en F1. Llega a la sombra y no toca saldo, veto ni pausas.
+/// `false` si no llegó: GET fallido, otra sesión, o la cuenta cambió durante el GET y el ticket
+/// ya no coincide.
+pub async fn comparar_rest_f1<F>(
+    puente: &PuenteCuenta,
+    sesion: u64,
+    lectura: F,
+    tope: Duration,
+) -> bool
+where
+    F: Future<Output = Result<(CuentaCartera, Instant), String>>,
+{
+    let ticket = puente.ticket();
+    if ticket.sesion() != sesion {
+        return false;
+    }
+    match tokio::time::timeout(tope, lectura).await {
+        Ok(Ok((cuenta, recibida))) => {
+            puente.incorporar_rest_operativa_f1(ticket, &cuenta, recibida)
+        }
+        _ => false,
+    }
+}
+
 pub struct RestauracionF1 {
     pub observacion: Option<ObservacionCartera>,
     pub ticket: Ticket,

@@ -595,8 +595,8 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         let (medidas, causa) =
             self.conciliar(foto.filter(|_| clasificado.completa()), catalogo, sello);
         if let Some((eq_rest, margen, par, srv)) = medidas {
-            if let Some(par) = par {
-                self.linea(
+            match par {
+                Ok(par) => self.linea(
                     "par",
                     format!(
                         "{llave} ws={} rest={} tol={}",
@@ -604,9 +604,8 @@ impl<S: FnMut(String)> EstadoSombra<S> {
                         numero(eq_rest),
                         numero(Some(par.tol_mov))
                     ),
-                );
-            } else {
-                self.linea("par", format!("{llave} causa=sin_cota"));
+                ),
+                Err(causa) => self.linea("par", format!("{llave} causa={causa}")),
             }
             self.linea(
                 "srv",
@@ -673,7 +672,12 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         catalogo: &CatalogoColateral,
         pulso: Instant,
     ) -> (
-        Option<(Option<f64>, Option<f64>, Option<Paridad>, Servidor)>,
+        Option<(
+            Option<f64>,
+            Option<f64>,
+            Result<Paridad, &'static str>,
+            Servidor,
+        )>,
         &'static str,
     ) {
         let Some(ws) = ws else {
@@ -688,10 +692,15 @@ impl<S: FnMut(String)> EstadoSombra<S> {
         {
             return (None, "fuera_ventana");
         }
-        let Some((rest, recibida, margen)) = self.cuenta.rest_reconciliado(catalogo) else {
-            return (None, "revision_distinta");
+        let Some((rest, recibida, margen)) = self.cuenta.rest_valorada(catalogo) else {
+            return (None, "sin_cota");
         };
-        let par = calcular_paridad(ws, &rest, catalogo, catalogo, pulso, recibida);
+        // El servidor se compara siempre que haya lectura; la paridad, solo sobre la misma revision.
+        let par = if self.cuenta.stream_coincide() {
+            calcular_paridad(ws, &rest, catalogo, catalogo, pulso, recibida).ok_or("sin_cota")
+        } else {
+            Err("revision_distinta")
+        };
         let srv = calcular_servidor(&rest, margen, catalogo, recibida, self.cuantil);
         (Some((rest.equity, margen, par, srv)), "")
     }
@@ -890,7 +899,10 @@ pub(super) fn pulso_desde_puente_fixture(
 #[cfg(test)]
 #[allow(unused_imports)]
 // Consumido por el test de integracion que incluye este modulo por #[path].
-pub(super) use prueba_cierre::{muestra as muestra_cierre_f1, Caso as CasoCierreF1};
+pub(super) use prueba_cierre::{
+    muestra as muestra_cierre_f1, muestra_quieta as muestra_quieta_f1, Caso as CasoCierreF1,
+    Quieta as CasoQuietaF1,
+};
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -904,7 +916,7 @@ mod prueba_cierre {
         EventoCartera, FilaPosicionCartera, LecturaCartera, LecturaCuenta,
     };
     use execution_engine::resincronizar_cuenta::{
-        rescatar_cartera_f1, resincronizar_una_vez_f1, CuentaAdmitidaF1,
+        comparar_rest_f1, rescatar_cartera_f1, resincronizar_una_vez_f1, CuentaAdmitidaF1,
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -916,6 +928,23 @@ mod prueba_cierre {
         ConsultaFallida,
         Relevo,
         Cola,
+    }
+
+    /// Cuenta con varios activos y sin eventos del stream, como la de Testnet en reposo.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum Quieta {
+        /// El host lee la cuenta antes de cada pulso.
+        Comparada,
+        /// El host sólo lee al reabrir el socket, como hacía f0076b14.
+        SinLectura,
+        /// El servidor tiene un saldo que el stream no anunció.
+        EventoPerdido,
+        /// Llega un evento mientras el GET está en vuelo.
+        CambioEnVuelo,
+        /// El ejecutor pertenece a otra sesión.
+        OtraSesion,
+        /// Un pulso justo después de reabrir, con la misma lectura que instaló la base.
+        SoloBase,
     }
 
     const SALDO: f64 = 100.0;
@@ -1179,6 +1208,78 @@ mod prueba_cierre {
         }
         canal.sellar(|| sello + 3 * tic);
         assert!(!canal.intentar(|| panic!("el corte ya esta fijado")));
+        let mut lineas = Vec::new();
+        let estado = EstadoSombra::nuevo(|linea| lineas.push(linea), Some(arbol));
+        assert!(escribir(estado, rx, detener).await);
+        lineas.join("\n") + "\n"
+    }
+
+    pub(in super::super) async fn muestra_quieta(arbol: &str, n: u64, caso: Quieta) -> String {
+        let (canal, rx, detener, _confirmar) = canal(data_ingest::cola_ws::CAPACIDAD_COLA_WS);
+        let puente = PuenteCuenta::con_sesion(1);
+        puente.anunciar_cuenta(1);
+        assert!(vincular(&puente, &canal));
+        let catalogo = Mutex::new(CatalogoColateral::con_ventanas(
+            CatalogoColateral::ventana_frescura_ws(0.0),
+            CatalogoColateral::ventana_frescura_rest(),
+        ));
+        catalogo.lock().unwrap().habilitar_control_f1();
+        let mut quieta = cuenta(SALDO, MARCA_INICIAL, true);
+        quieta.posiciones = Some(Vec::new());
+        quieta.activos[1].unrealized_profit = Some(0.0);
+        // 100 USDT y 1 BTC a 10 con descuento del 1 %, como valora el servidor.
+        quieta.total_margin_balance = Some(SALDO + 9.9);
+        let mut sello = Instant::now();
+        canal.abrir_corrida(sello - PERIODO_PULSO);
+        for activo in ["USDT", "BTC"] {
+            fx(&catalogo, activo, MARCA_INICIAL, sello);
+        }
+        // El arranque real corta el primer socket y abre el definitivo.
+        puente.abrir_socket(puente.era()).unwrap();
+        puente.perdida_socket(puente.era()).unwrap();
+        pulso(&puente, &canal, &catalogo, sello);
+        reabrir(&puente, &catalogo, quieta.clone()).await;
+        if caso == Quieta::SoloBase {
+            pulso(&puente, &canal, &catalogo, Instant::now());
+        }
+        for seq in 2..=n {
+            sello += PERIODO_PULSO;
+            for activo in ["USDT", "BTC"] {
+                fx(&catalogo, activo, MARCA_INICIAL + seq, sello);
+            }
+            let mut leida = quieta.clone();
+            if caso == Quieta::EventoPerdido {
+                leida.activos[0].wallet_balance = Some(SALDO + TRADING);
+                leida.total_margin_balance = Some(SALDO + TRADING + 9.9);
+            }
+            if caso != Quieta::SinLectura {
+                let sesion = if caso == Quieta::OtraSesion { 2 } else { 1 };
+                let lectura = async {
+                    if caso == Quieta::CambioEnVuelo {
+                        let marca = Some(MARCA_INICIAL + seq);
+                        let mut activos = LecturaCartera::from(&quieta).activos;
+                        activos.retain(|(activo, _)| activo == "USDT");
+                        activos[0].1.marca_ms = marca;
+                        let evento = EventoCartera {
+                            tiempo_ms: marca,
+                            activos,
+                            posiciones: Vec::new(),
+                        };
+                        puente
+                            .observar_cartera_stream(puente.era(), puente.socket(), &evento)
+                            .unwrap();
+                    }
+                    Ok((leida, sello))
+                };
+                let llega = matches!(caso, Quieta::Comparada | Quieta::EventoPerdido);
+                assert_eq!(
+                    comparar_rest_f1(&puente, sesion, lectura, Pausa::PRIMER_FALLO).await,
+                    llega
+                );
+            }
+            pulso(&puente, &canal, &catalogo, sello);
+        }
+        canal.sellar(|| sello + Duration::from_nanos(1));
         let mut lineas = Vec::new();
         let estado = EstadoSombra::nuevo(|linea| lineas.push(linea), Some(arbol));
         assert!(escribir(estado, rx, detener).await);

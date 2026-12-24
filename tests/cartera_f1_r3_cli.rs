@@ -187,6 +187,57 @@ fn acta_del_escritor(log: &str) -> String {
     evidencia
 }
 
+/// Medido en Testnet el 23 dic 2026: con la cuenta quieta el stream no manda nada y f0076b14 no
+/// leia la cuenta, asi que REST_WS y TOTAL_MARGIN_BALANCE salian N/D en todas las ventanas.
+#[tokio::test]
+async fn cuenta_quieta_se_compara_con_el_servidor_en_cada_ventana() {
+    use productor::CasoQuietaF1::*;
+    let archivos = Archivos::crear();
+    let cuenta = |log: &str, tipo: &str, dato: &str| {
+        let prefijo = format!(" f1 {tipo} ");
+        log.lines()
+            .filter(|l| l.contains(&prefijo) && l.contains(dato))
+            .count() as u64
+    };
+    for (caso, servidor, paridad) in [
+        (Comparada, "PASA", "PASA"),
+        (SinLectura, "N/D", "N/D"),
+        (EventoPerdido, "PASA", "N/D"),
+        (CambioEnVuelo, "N/D", "N/D"),
+        (OtraSesion, "N/D", "N/D"),
+    ] {
+        let log = productor::muestra_quieta_f1(ARBOL, 2 * N, caso).await;
+        let salida = archivos.evaluar(log.as_bytes(), &acta_del_escritor(&log), ARBOL);
+        fila(&salida, "TOTAL_MARGIN_BALANCE", servidor);
+        fila(&salida, "REST_WS", paridad);
+        let (srv, par) = (cuenta(&log, "srv", " m="), cuenta(&log, "par", " ws="));
+        match caso {
+            // La primera ventana cae en el corte del arranque.
+            Comparada => assert_eq!((srv, par), (2 * N - 1, 2 * N - 1), "{log}"),
+            EventoPerdido => {
+                assert_eq!((srv, par), (2 * N - 1, 0), "{log}");
+                assert_eq!(cuenta(&log, "par", "causa=revision_distinta"), 2 * N - 1);
+            }
+            _ => assert_eq!((srv, par), (0, 0), "{log}"),
+        }
+    }
+    // La lectura que instala la base sirve para el servidor, pero no se compara consigo misma.
+    let log = productor::muestra_quieta_f1(ARBOL, 1, SoloBase).await;
+    assert_eq!(cuenta(&log, "srv", " m="), 1, "{log}");
+    assert_eq!(cuenta(&log, "par", "causa=revision_distinta"), 1, "{log}");
+}
+
+/// El host lee la cuenta antes de emitir cada pulso, en la misma vuelta del bucle.
+#[test]
+fn el_host_lee_la_cuenta_antes_de_cada_pulso() {
+    let host = include_str!("../src/bin/god_engine.rs");
+    let desde = host
+        .find("resincronizar_cuenta::comparar_rest_f1(")
+        .unwrap();
+    let hasta = desde + host[desde..].find("canal.pulso_en(").unwrap();
+    assert!(!host[desde..hasta].contains("loop {"));
+}
+
 #[tokio::test]
 async fn cierre_f1_del_puente_hasta_el_cli() {
     use productor::CasoCierreF1::*;

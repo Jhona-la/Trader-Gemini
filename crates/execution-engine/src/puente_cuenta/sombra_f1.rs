@@ -1,6 +1,5 @@
 use super::*;
 use ::execution_engine::colateral_index::CatalogoColateral;
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
 pub struct RevisionCarteraF1 {
@@ -76,9 +75,9 @@ impl PuenteCuenta {
         ticket: Ticket,
         cuenta: &::execution_engine::execution_evidence::CuentaCartera,
         recibida: Instant,
-    ) {
+    ) -> bool {
         if self.sombra_f1.get().is_none() {
-            return;
+            return false;
         }
         let mut e = self.estado();
         if self.vigente(&e, ticket.era).is_err()
@@ -87,13 +86,14 @@ impl PuenteCuenta {
             || e.socket_cerrado
             || Self::ticket_bajo(&e) != ticket
         {
-            return;
+            return false;
         }
         self.publicar_sombra_f1(&mut e, || DatoCarteraF1::RestOperativa {
             lectura: LecturaCartera::from(cuenta),
             recibida,
             margen: cuenta.total_margin_balance,
         });
+        true
     }
 }
 
@@ -112,8 +112,8 @@ pub struct LibroCarteraF1 {
     ws: Estado,
     rest: Option<Rest>,
     revision: Option<RevisionCarteraF1>,
-    ws_activos: BTreeSet<String>,
-    ws_posiciones: BTreeSet<ClavePosicion>,
+    /// Instante en que se instalo la base REST sobre la que corren los eventos del stream.
+    base: Option<Instant>,
     ilegible: bool,
 }
 
@@ -132,8 +132,7 @@ impl LibroCarteraF1 {
                 ..Estado::default()
             };
             self.rest = None;
-            self.ws_activos.clear();
-            self.ws_posiciones.clear();
+            self.base = None;
             self.ilegible = false;
         }
         self.revision = Some(rev);
@@ -150,42 +149,12 @@ impl LibroCarteraF1 {
             | DatoCarteraF1::SinSocket
             | DatoCarteraF1::Ilegible => {
                 self.ws.cartera_corte = true;
-                self.ws_activos.clear();
-                self.ws_posiciones.clear();
+                self.base = None;
                 self.rest = None;
             }
             DatoCarteraF1::Stream(evento) => {
                 self.modelo
                     .cartera_aplicar_stream(&mut self.ws, &evento, false);
-                for (activo, saldo) in evento.activos {
-                    let marca = saldo.marca_ms.or(evento.tiempo_ms);
-                    if marca.is_some()
-                        && saldo.wallet_balance.is_some()
-                        && self.ws.saldos_activo.get(&activo).is_some_and(|a| {
-                            a.marca_ms == marca && a.wallet_balance == saldo.wallet_balance
-                        })
-                    {
-                        self.ws_activos.insert(activo);
-                    }
-                }
-                for p in evento.posiciones {
-                    if p.cantidad == Some(0.0) {
-                        self.ws_posiciones.remove(&p.clave);
-                    } else if p.cantidad.is_some_and(f64::is_finite)
-                        && p.upnl.is_some_and(f64::is_finite)
-                        && self
-                            .ws
-                            .posiciones_cartera
-                            .get(&p.clave)
-                            .is_some_and(|fila| {
-                                fila.marca_ms.is_some()
-                                    && fila.cantidad == p.cantidad
-                                    && fila.upnl == p.upnl
-                            })
-                    {
-                        self.ws_posiciones.insert(p.clave);
-                    }
-                }
             }
             DatoCarteraF1::Semilla(lectura) => {
                 PuenteCuenta::cartera_aplicar_rest(&mut self.ws, &lectura)
@@ -194,8 +163,7 @@ impl LibroCarteraF1 {
                 self.ilegible = false;
                 PuenteCuenta::cartera_aplicar_rest(&mut self.ws, &lectura);
                 self.ws.cartera_corte = false;
-                self.ws_activos.clear();
-                self.ws_posiciones.clear();
+                self.base = Some(rev.mono);
             }
             DatoCarteraF1::RestOperativa {
                 lectura,
@@ -242,36 +210,35 @@ impl LibroCarteraF1 {
             .map(|r| r.recibida)
     }
 
-    pub fn rest_reconciliado(
+    /// La ultima lectura REST valorada con los precios de su instante, y el total del servidor.
+    /// No depende del stream: sirve para comparar la valoracion propia con Binance.
+    pub fn rest_valorada(
         &mut self,
         catalogo: &CatalogoColateral,
     ) -> Option<(ObservacionCartera, Instant, Option<f64>)> {
         let rest = self.rest.as_mut()?;
-        let revision = self.revision?;
-        if !revision.mismo_enlace(rest.revision)
-            || self.ws_activos.is_empty()
-            || self.ilegible
-            || self.ws.cartera_evidencia_incompleta
-            || self.ws.cartera_corte
-            || !self
-                .ws
-                .saldos_activo
-                .iter()
-                .all(|(n, saldo)| saldo.wallet_balance == Some(0.0) || self.ws_activos.contains(n))
-            || !self
-                .ws
-                .posiciones_cartera
-                .keys()
-                .all(|p| self.ws_posiciones.contains(p))
-            || !misma_revision(&self.ws, &rest.estado)
-        {
+        if !self.revision?.mismo_enlace(rest.revision) {
             return None;
         }
-        let recibida = rest.recibida;
-        let obs =
-            self.modelo
-                .observacion_cartera_bajo_en(&mut rest.estado, catalogo, Some(recibida))?;
+        let obs = self.modelo.observacion_cartera_bajo_en(
+            &mut rest.estado,
+            catalogo,
+            Some(rest.recibida),
+        )?;
         obs.completa.then_some((obs, rest.recibida, rest.margen))
+    }
+
+    /// El estado del stream y la ultima REST describen la misma revision de la cuenta. La lectura
+    /// debe ser posterior a la base: comparar la base consigo misma no probaria nada. Un activo
+    /// sin eventos vale lo que valia en la base, y la lectura nueva lo comprueba.
+    pub fn stream_coincide(&self) -> bool {
+        !self.ilegible
+            && !self.ws.cartera_evidencia_incompleta
+            && !self.ws.cartera_corte
+            && self.rest.as_ref().is_some_and(|rest| {
+                self.base.is_some_and(|base| rest.recibida > base)
+                    && misma_revision(&self.ws, &rest.estado)
+            })
     }
 }
 
