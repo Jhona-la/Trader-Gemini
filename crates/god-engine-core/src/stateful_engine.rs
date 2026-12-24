@@ -1,3 +1,8 @@
+// ADAPTADOR-V3: parametros existentes del motor, compartidos con el replay.
+pub const KLINE_INTERVAL_MS: u64 = 60000;
+pub const KLINE_MACRO_EMA_PERIOD: u64 = 720;
+pub const OBSERVED_WARMUP_MS: u64 = KLINE_INTERVAL_MS * KLINE_MACRO_EMA_PERIOD;
+
 use crate::math_kernels::{
     ContinuousVPIN, ExponentialDecayTensor, ObiAcceleration, RecursiveHurst,
     ShannonEntropy,
@@ -898,6 +903,35 @@ impl StatefulEngine {
         let _ = self.try_process_tick(price, _volume, event_time_ms);
     }
 
+    /// Preflight puro de la entrada observada antes de mutar arena/core.
+    /// Las guardas son las mismas que try_process_tick; el legado queda intacto.
+    pub fn preflight_observed_tick(
+        &self,
+        price: f64,
+        _volume: f64,
+        event_time_ms: u64,
+    ) -> Result<(), FeatureInputError> {
+        if price <= 0.0 || !price.is_finite() {
+            return Err(FeatureInputError::InvalidPrice);
+        }
+        if !_volume.is_finite() || _volume < 0.0 {
+            return Err(FeatureInputError::InvalidVolume);
+        }
+        if self.tick_count > 0 && event_time_ms < self.current_ts {
+            return Err(FeatureInputError::BackwardTimestamp);
+        }
+        if self.tick_count == u64::MAX {
+            return Err(FeatureInputError::CounterExhausted);
+        }
+        if !(price * _volume).is_finite()
+            || !(self.kline_volume + _volume).is_finite()
+            || (self.last_price > 0.0 && !((price - self.last_price) / self.last_price).is_finite())
+        {
+            return Err(FeatureInputError::NonFiniteDerivedValue);
+        }
+        Ok(())
+    }
+
     /// Validate before the first mutation. Equal timestamps preserve caller
     /// order; a zero timestamp is valid. Volume must be nonnegative and finite,
     /// but these checks cannot establish whether it is an observed trade size.
@@ -1301,7 +1335,7 @@ impl StatefulEngine {
             }
 
             // Generate 1-minute Kline internally (60,000 ms) and update True Range EMA & Trend EMAs
-            if event_time_ms.saturating_sub(self.kline_start_ms) >= 60000 {
+            if event_time_ms.saturating_sub(self.kline_start_ms) >= KLINE_INTERVAL_MS {
                 // D-615b (DÉCIMA OLA) — HURST MUESTREADO POR RELOJ.
                 //
                 // Se alimentaba en cada evento. Un estimador de memoria sobre
@@ -1335,7 +1369,7 @@ impl StatefulEngine {
                 let alpha_k_fast = 2.0 / (9.0 + 1.0);
                 let alpha_k_slow = 2.0 / (21.0 + 1.0);
                 let alpha_k_trend = 2.0 / (120.0 + 1.0);
-                let alpha_k_macro = 2.0 / (720.0 + 1.0);
+                let alpha_k_macro = 2.0 / (KLINE_MACRO_EMA_PERIOD as f64 + 1.0);
                 if self.kline_ema_fast == 0.0 {
                     self.kline_ema_fast = price;
                     self.kline_ema_slow = price;

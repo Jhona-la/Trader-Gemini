@@ -268,9 +268,11 @@ dependencies = [
  "risk-engine",
  "serde",
  "serde_json",
+ "sha2",
  "signal-engine",
  "tick-tape",
  "tokio",
+ "zstd 0.13.3",
 ]
 
 [[package]]

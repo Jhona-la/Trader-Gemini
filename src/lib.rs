@@ -1,3 +1,4 @@
+pub mod forest_l2_adapter;
 // DEMO-A: contrato de arranque del perfil explicito (contexto sellado del proceso).
 pub mod arranque_entorno;
 // CICLOS-2: ciclos completos y certificado v2 de la puerta de dinero real.

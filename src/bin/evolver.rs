@@ -318,7 +318,14 @@ async fn main() -> Result<(), String> {
         if let Ok(file) = File::open(&bin_path) {
             if let Ok(mmap) = unsafe { MmapOptions::new().map(&file) } {
                 // LG-15: saltar la cabecera de 8 B del tape (TGMSYNT1 / TGMTRAW…).
-                let (origen, cuerpo) = backtest_engine::tick_replayer::cuerpo_de_ticks(&mmap);
+                let (origen, cuerpo) =
+                    match backtest_engine::tick_replayer::try_cuerpo_de_ticks(&mmap) {
+                        Ok(cinta) => cinta,
+                        Err(e) => {
+                            eprintln!("❌ cuerpo de ticks rechazado: {e}");
+                            std::process::exit(1);
+                        }
+                    };
                 println!("   origen: {}", origen.descripcion());
                 tapes_reales &= origen.es_real();
                 tapes_cargados += 1;

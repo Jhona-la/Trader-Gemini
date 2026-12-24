@@ -212,6 +212,10 @@ fn run_backtest_from_args(args: &[String]) {
     let sz = std::mem::size_of::<BinTick>();
     // Los archivos con magic "TGMTICK1" tienen un header de 8 bytes antes
     // de los ticks estándar. Detectar y saltar.
+    if let Err(e) = backtest_engine::input_format::require_tick_input(mmap) {
+        eprintln!("❌ entrada ajena al lector de ticks: {e}");
+        std::process::exit(1);
+    }
     let header_off = if mmap.len() >= 8 && &mmap[..8] == b"TGMTICK1" {
         println!("   📎 Formato TGMTICK1 detectado (header 8 bytes saltado)");
         8usize

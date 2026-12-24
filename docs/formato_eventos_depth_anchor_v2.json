@@ -1,0 +1,70 @@
+{
+  "version": "observed-events-v2",
+  "revision_descriptor": "formato-eventos-v3.5/depth-anchor-v1",
+  "capacidad": "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1",
+  "hereda": {
+    "descriptor": "docs/formato_eventos.json",
+    "version": "observed-events-v1",
+    "capacidad": "observed-events-v1/snapshot_depth_l1/group-close/vol",
+    "aplica_a": "campos, tipos y validaciones historicas salvo los cambios expresos de este descriptor"
+  },
+  "descubrimiento": {
+    "argumento": "--capabilities",
+    "capabilities": [
+      "observed-events-v1/snapshot_depth_l1/group-close/vol",
+      "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1"
+    ],
+    "preflight": "cotejar identidad binaria y capacidad exacta requerida por Contract antes de entregar rutas al lector",
+    "selector": "--input-format observed-events-v2",
+    "contrato_y_bundle": "cada Bundle de la sesion debe coincidir con format, capability y contract_sha256 del Contract; la cabecera Bundle tambien debe concordar"
+  },
+  "magia": {
+    "bundle": {
+      "ascii": "TGMOBS02\n",
+      "encuadre": "prefijo exacto seguido del mismo objeto JSON Bundle UTF-8"
+    },
+    "shard": {
+      "ascii": "TGMEVT02",
+      "encuadre": "prefijo exacto seguido de repeticiones [longitud u64 little-endian][Atom JSON UTF-8]",
+      "seleccion": "todos los spools de un Bundle v2 usan TGMEVT02 incluso si una fuente carece de anclas; la cabecera se coteja antes del primer registro"
+    },
+    "captura": {
+      "ascii": "TGLL0001",
+      "recibo": "conserva identidad, SHA-256 crudo, bytes y filas; RUN, seleccion, recibo y manifiesto conservan sus guardas historicas"
+    }
+  },
+  "nueva_variante": {
+    "kind": "depth_anchor",
+    "representacion": "Atom.event = {\"DepthAnchor\": DepthAnchor}",
+    "envelope": {
+      "route": "public",
+      "stream": "ausente o null",
+      "connection": 0,
+      "witness_schema": 1,
+      "run_id": "RUN de la fuente",
+      "shard": "shard public del RUN que declara symbol",
+      "depth_generation": "u64 positivo conservado como generation",
+      "payload": "texto con un objeto JSON DepthAnchorEvidence; sin claves extras"
+    },
+    "payload": {
+      "snapshot": "objeto {seq, L, request_mono_ns, recv_mono_ns}, todos u64",
+      "apertura": "frame {seq, connection, recv_mono_ns, U, u, pu}, todos u64",
+      "depth_gap_seq": "u64 o null explicito",
+      "encaje": "frame con la misma estructura que apertura",
+      "frente": "frame con la misma estructura que apertura",
+      "espera": "null explicito o {resultado: adelantada_sin_hueco, frente: frame, observada_mono_ns: u64, observada_utc_ms: u64}",
+      "hueco_pendiente": "bool",
+      "cota_sucesores": "u64"
+    },
+    "validacion": "DepthAnchor::validate y verify_envelope_scope del candidato 0854; se rechazan witness_schema desconocidos y cualquier kind no previsto",
+    "raw_line_sha256": "SHA-256 hexadecimal minusculo de la linea JSONL original, incluido LF; se conserva en Atom durante el sellado, la mezcla y el prefijo de Replay",
+    "payload_sha256": "SHA-256 hexadecimal minusculo de los bytes del payload textual, en Atom.origin",
+    "v1": "depth_anchor se rechaza antes de interpretar el payload; TGMEVT01 admite exclusivamente las etiquetas historicas"
+  },
+  "recibo_sellado": {
+    "format": "TGMEVT02",
+    "capability": "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1",
+    "sources": "artefactos de spool con longitud y SHA-256"
+  },
+  "alcance": "el orden de mezcla existente por RUN declarado e ingest_seq se conserva; el formato y el recibo acreditan preservacion local sin inferir autoridad externa, existencia multisegmento ni calibracion de relojes"
+}

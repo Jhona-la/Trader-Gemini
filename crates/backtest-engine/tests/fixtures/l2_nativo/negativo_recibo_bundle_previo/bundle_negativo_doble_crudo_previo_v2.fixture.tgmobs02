@@ -1,0 +1,45 @@
+TGMOBS02
+{
+  "capability": "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1",
+  "contract_sha256": "6c28c6be180678e2ad7ab8e0163189aa5bc942558b6e4c8b07f8eb867eaf1090",
+  "format": "observed-events-v2",
+  "role": "train",
+  "score_end_ms": 7200000,
+  "score_start_ms": 3600000,
+  "sources": [
+    {
+      "gzip": {
+        "bytes": 860,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/run-gap-sintetico/hour-3600000-0003.jsonl.gz",
+        "sha256": "03ad1741944e035bdc93f29533dedc2a43d07d19332b0f6c5fc5eb29d8a3fc07"
+      },
+      "hour_ms": 3600000,
+      "manifest": {
+        "bytes": 876,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/run-gap-sintetico/hour-3600000-0003.manifest.json",
+        "sha256": "48d3a4ba86304bac7103969770b647e5a2f3a28b1cc4840b11a53e1eb79133f9"
+      },
+      "raw_bytes": 2663,
+      "raw_sha256": "d4fb8cf3713d17929a22380f55ac62159a36f04abd0ecae479ae0a6c7a63ae3a",
+      "receipt": {
+        "bytes": 1123,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/run-gap-sintetico/hour-3600000-0003.recode.json",
+        "sha256": "75d28e7a9fd11cafdcaac466d0c9dae628e838d6e98578bcc16e912a6a165d2e"
+      },
+      "rows": 8,
+      "run": "run-gap-sintetico",
+      "run_manifest": {
+        "bytes": 575,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/run-gap-sintetico/RUN.json",
+        "sha256": "01637a6b4e2740e0c86f6ab69da93c00cfcfabdad36bfad16d687c0a981f7155"
+      },
+      "segment": "hour-3600000-0003",
+      "tgll": {
+        "bytes": 151,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/derivado_nativo/run-gap-sintetico/hour-3600000-0003.tgll",
+        "sha256": "c24f08b27925cc1fa5926e259e71e8daa4947b3f7119b0c614f357c55aeb9991"
+      }
+    }
+  ],
+  "symbol": "L2TEST"
+}

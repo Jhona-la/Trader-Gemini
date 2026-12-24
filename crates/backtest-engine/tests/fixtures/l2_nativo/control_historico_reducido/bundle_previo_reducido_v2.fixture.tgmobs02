@@ -1,0 +1,45 @@
+TGMOBS02
+{
+  "capability": "observed-events-v2/snapshot_depth_l1/group-close/vol/depth-anchor-v1",
+  "contract_sha256": "8707062412e0b6b4b2dfa57504c3fbfdf9f26a7fbd09feb7a0c2eb62704ae7e9",
+  "format": "observed-events-v2",
+  "role": "train",
+  "score_end_ms": 7200000,
+  "score_start_ms": 3600000,
+  "sources": [
+    {
+      "gzip": {
+        "bytes": 648,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/run-gap-sintetico/hour-3600000-0002.jsonl.gz",
+        "sha256": "f04b8e7b6f4b9f606ddca43ea97f0305553d32902d3c288f0ae2bd5f711f7a61"
+      },
+      "hour_ms": 3600000,
+      "manifest": {
+        "bytes": 864,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/run-gap-sintetico/hour-3600000-0002.manifest.json",
+        "sha256": "e5738d983032fae46ba1b046fd15f9fe107c2a5d97b5804b172ad616c59cdcf3"
+      },
+      "raw_bytes": 2663,
+      "raw_sha256": "d4fb8cf3713d17929a22380f55ac62159a36f04abd0ecae479ae0a6c7a63ae3a",
+      "receipt": {
+        "bytes": 999,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/run-gap-sintetico/hour-3600000-0002.recode.json",
+        "sha256": "b118df7e58857012ee84176624bf0b7611d908f411002add8da10b63e31d993c"
+      },
+      "rows": 8,
+      "run": "run-gap-sintetico",
+      "run_manifest": {
+        "bytes": 509,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/run-gap-sintetico/RUN.json",
+        "sha256": "c87b523b60e180ef85fbf886e70c883682f68bb4cfc7d39cb3a2031c9f4cee70"
+      },
+      "segment": "hour-3600000-0002",
+      "tgll": {
+        "bytes": 151,
+        "path": "C:/Users/jhona/Desktop/PC-Turbo/agentes/salidas/20261127-1107-agyapp-l2-fixture-nativo/fixtures/control_historico_reducido/run-gap-sintetico/hour-3600000-0002.tgll",
+        "sha256": "5198ce6a3ceaff5cd1bc086e752d3386134564431779fc5f83a39b9e7ac9f666"
+      }
+    }
+  ],
+  "symbol": "L2TEST"
+}

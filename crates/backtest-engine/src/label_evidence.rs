@@ -34,6 +34,7 @@ pub struct Tape<'a> {
 }
 impl<'a> Tape<'a> {
     pub fn parse(bytes: &'a [u8], allow_legacy: bool) -> Result<Self, String> {
+        crate::input_format::require_tick_input(bytes).map_err(|e| e.to_string())?;
         let (payload, provenance) = if bytes.starts_with(b"TGMTICK1") {
             (&bytes[8..], Provenance::TradeDerivedUnverifiedBook)
         } else if bytes.starts_with(b"TGMSYNT1") {
