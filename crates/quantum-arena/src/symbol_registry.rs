@@ -38,6 +38,29 @@ pub(crate) fn nueva_generacion() {
     GENERACION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+/// CL-89/M2: caché de `try_spec` por `coin_id`. La generación y los specs
+/// viajan en el MISMO `Arc`: un lector que observa la generación vigente
+/// observa obligatoriamente los specs de esa generación, porque ambos se
+/// publican con un único `store` atómico y el objeto publicado es inmutable.
+/// (El r1 publicaba la generación en un `AtomicU64` ANTES que el `Arc` de
+/// specs: un lector podía ver la generación nueva con los specs viejos y
+/// devolverlos sin revalidar hasta el siguiente cambio.)
+struct TrySpecCache {
+    /// Generación bajo la que se construyó `specs` (0 = entrada vacía
+    /// inicial; `generacion()` nunca devuelve 0).
+    generacion: u64,
+    /// Un `Option` por slot `coin_id`, en el mismo orden que resuelve
+    /// `try_spec`: el universo si no está vacío, si no el registro.
+    specs: Vec<Option<SymbolSpec>>,
+}
+
+lazy_static! {
+    static ref TRY_SPEC_CACHE: ArcSwap<TrySpecCache> = ArcSwap::from_pointee(TrySpecCache {
+        generacion: 0,
+        specs: Vec::new(),
+    });
+}
+
 pub fn update_registry(new_specs: Vec<SymbolSpec>) {
     let current = DYNAMIC_REGISTRY.load();
     if current.is_empty() {
@@ -78,18 +101,46 @@ pub fn update_registry(new_specs: Vec<SymbolSpec>) {
 // registro, que entonces es el único espacio existente.
 #[inline(always)]
 pub fn try_spec(coin_id: usize) -> Option<SymbolSpec> {
-    // We clone the struct to avoid lifetime issues since it's accessed heavily.
-    // The struct is small enough that cloning is practically free.
+    // La generación y los specs viajan en el mismo Arc: si la generación
+    // cacheada es la vigente, los specs son los de ESA generación (un
+    // solo store los publica juntos; no existe la ventana
+    // generación-nueva/specs-viejos del r1). La ruta caliente no toma
+    // locks ni recorre el registro; devuelve un clon del spec igual que
+    // la ruta sin caché (SymbolSpec es pequeño y el clon es el mismo
+    // coste que tenía `try_spec` antes, que también clonaba).
+    let cache = TRY_SPEC_CACHE.load();
+    if cache.generacion == generacion() {
+        return cache.specs.get(coin_id).cloned().flatten();
+    }
+    // Reconstruir: mismo spec que el find original (el primero si hay
+    // nombres repetidos, comparando sin distinción de mayúsculas).
+    // `gen` se lee ANTES de cargar registro y universo: si la generación
+    // sube durante la reconstrucción, la entrada queda marcada con la
+    // generación vieja y la siguiente consulta la reconstruye — nunca se
+    // sirven specs etiquetados con una generación más nueva que la de
+    // sus datos.
+    let gen = generacion();
     let registry = DYNAMIC_REGISTRY.load();
     let universe = crate::symbols::get_active_universe_ref();
-    if universe.is_empty() {
-        return registry.get(coin_id).cloned();
-    }
-    let symbol = universe.get(coin_id)?;
-    registry
-        .iter()
-        .find(|s| s.symbol.eq_ignore_ascii_case(symbol))
-        .cloned()
+    let specs: Vec<Option<SymbolSpec>> = if universe.is_empty() {
+        registry.iter().map(|s| Some(s.clone())).collect()
+    } else {
+        universe
+            .iter()
+            .map(|symbol| {
+                registry
+                    .iter()
+                    .find(|s| s.symbol.eq_ignore_ascii_case(symbol))
+                    .cloned()
+            })
+            .collect()
+    };
+    let result = specs.get(coin_id).cloned().flatten();
+    TRY_SPEC_CACHE.store(Arc::new(TrySpecCache {
+        generacion: gen,
+        specs,
+    }));
+    result
 }
 
 /// CL-69: el tick del slot `coin_id`, con la misma resolución que `try_spec`
