@@ -363,6 +363,23 @@ fn cl85_la_escala_que_hablo_es_la_del_orquestador() {
     }
 }
 
+/// Con `TG_CONSENSO=voces` la escala dominante no decide la dirección, así que
+/// tampoco puede fijar cuánto vive la orden de la rama 11.
+#[test]
+fn con_las_voces_ninguna_escala_fija_la_vida() {
+    let _g = ENTORNO.lock().unwrap_or_else(|p| p.into_inner());
+    let (arena, mut core) = nucleo(false);
+    arena
+        .registry
+        .set_for_coin(0, "consenso_espectral_dominante", 0.9);
+    arena
+        .registry
+        .set_for_coin(0, "consenso_espectral_tau", 3_600_000.0);
+    assert_eq!(core.escala_que_hablo(0), Some(3_600_000));
+    core.tensor_orchestrator.fijar_solo_voces(true);
+    assert_eq!(core.escala_que_hablo(0), None);
+}
+
 /// CL-95 (cl85-2, revisión del #56). Verdad: `nucleo(false)` es un núcleo
 /// sin bosque, también en el almacén global de bosques, aunque una prueba
 /// anterior del mismo proceso haya pedido uno. Si no, el resultado de las

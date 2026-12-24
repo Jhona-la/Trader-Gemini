@@ -4,7 +4,7 @@
 use god_engine_core::pesos_de_voces;
 use omniscient_registry::OmniscientRegistry;
 use quantum_arena::GlobalArena;
-use signal_engine::orchestrator::{solo_voces_del_entorno, TensorVoteOrchestrator};
+use signal_engine::orchestrator::{TensorVoteOrchestrator, solo_voces_del_entorno};
 use std::sync::Arc;
 use strategy_core::{QuantumStrategy, SignalType};
 

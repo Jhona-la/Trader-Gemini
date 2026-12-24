@@ -3753,8 +3753,12 @@ impl GodEngineCore {
     /// y con la que escribe `expected_lifetime_ms` (#624); la paridad la fija
     /// `cl85_la_escala_que_hablo_es_la_del_orquestador`. Sin veredicto
     /// espectral (arranque frío, espectro plano o τ < 30 s), `None`: el
-    /// consenso escalar no tiene una escala propia.
+    /// consenso escalar no tiene una escala propia. Con `TG_CONSENSO=voces`
+    /// tampoco: deciden las voces y ninguna escala las sustituye.
     pub fn escala_que_hablo(&self, coin_id: usize) -> Option<u64> {
+        if self.tensor_orchestrator.solo_voces() {
+            return None;
+        }
         let reg = &self.arena.registry;
         let v_dom = reg.get_for_coin_or(coin_id, "consenso_espectral_dominante", 0.0);
         let tau = reg.get_for_coin_or(coin_id, "consenso_espectral_tau", 0.0);
