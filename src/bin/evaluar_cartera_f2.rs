@@ -27,7 +27,7 @@ const TOL_SUMATORIO_QTY: f64 = 1e-9;
 
 const PULSO: &str = "[CARTERA] 60 s";
 const OPERATIVA: &str = "[CARTERA] operativa 60 s";
-const ARRANQUE: &str = "[CARTERA] arranque ";
+const ARRANQUE: &str = "[CARTERA] arranque modo=";
 const IMMUNE: &str = "[CARTERA] IMMUNE_TRIGGER";
 const IMMUNE_TEL: &str = "DEMO_TEL event=IMMUNE_TRIGGER"; // todo disparo; el de arriba, solo por capital
 const RECONEXION: &str = "[UDS] Reconectado";
@@ -604,6 +604,11 @@ mod tests {
             NoPasa
         );
         assert_eq!(p(ARR), NoPasa);
+        // Un fallo pasajero de la lectura inicial no es un segundo arranque.
+        assert_eq!(
+            p("[ts=1] [CARTERA] arranque pendiente: sin respuesta\n"),
+            Pasa
+        );
         assert_eq!(p(&(pulso_f2(100 * 60_000 + 120_000) + "\n")), Pasa);
         assert_eq!(p(&(pulso_f2(100 * 60_000 + 120_001) + "\n")), NoPasa);
         let ancha = |n: usize| {
