@@ -246,6 +246,22 @@ pub fn compute_rmt_voter_effective_bets_ratio(
     Some((ratio, n_eff_rmt, mp_upper_edge))
 }
 
+/// `TG_CONSENSO=voces` enciende el consenso de las voces. Vacío o ausente: el
+/// de siempre. Cualquier otro valor se avisa y también deja el de siempre: un
+/// error de escritura no cambia quién decide.
+pub fn solo_voces_del_entorno(valor: Option<&str>) -> bool {
+    match valor.map(str::trim) {
+        None | Some("") => false,
+        Some("voces") => true,
+        Some(otro) => {
+            eprintln!(
+                "[CONSENSO] TG_CONSENSO={otro:?} no se reconoce: sigue el consenso de siempre"
+            );
+            false
+        }
+    }
+}
+
 pub struct TensorVoteOrchestrator {
     strategies: Vec<Box<dyn QuantumStrategy>>,
     arena: std::sync::Arc<quantum_arena::GlobalArena>,
@@ -261,6 +277,16 @@ pub struct TensorVoteOrchestrator {
     /// (#623). Telemetría de adopción: cuántas veces habló la escala
     /// dominante vs el total (publicada junto al censo, cadencia 1024).
     decisiones_espectrales: AtomicU64,
+    /// 24-DIC-2026 — CONSENSO DE LAS VOCES. Con `true` la escala dominante no
+    /// sustituye a las voces: decide el consenso de todas. Con `false`, el
+    /// comportamiento de siempre, bit a bit. Lo fija [`solo_voces_del_entorno`]
+    /// al nacer. Medido con el motor y libro real (17 horas de 5 días, 30
+    /// monedas): la escala dominante sustituía a las voces el 75,8 % del tiempo
+    /// con correlación negativa a 1, 5 y 15 minutos; las voces, positiva.
+    solo_voces: bool,
+    /// Consenso neto con signo por moneda, antes del corte. Sólo se escribe con
+    /// `solo_voces`.
+    consenso_neto: Vec<AtomicF64>,
     /// #652/H7 — distribución del dominante espectral: evaluaciones con
     /// clave publicada y las que superan el cutoff. La zona muerta de
     /// señales débiles unánimes sólo se recalibra con la distribución
@@ -330,6 +356,10 @@ impl TensorVoteOrchestrator {
             nombres: Vec::new(),
             consensos_desde_publicacion: AtomicU64::new(0),
             decisiones_espectrales: AtomicU64::new(0),
+            solo_voces: solo_voces_del_entorno(std::env::var("TG_CONSENSO").ok().as_deref()),
+            consenso_neto: (0..arena.coins.len())
+                .map(|_| AtomicF64::new(0.0))
+                .collect(),
             vdom_evaluados: AtomicU64::new(0),
             vdom_sobre_corte: AtomicU64::new(0),
             ultimo_voto: Vec::new(),
@@ -696,7 +726,8 @@ impl TensorVoteOrchestrator {
         // geometría a una escala que el sistema no opera).
         let tau_operable =
             tau_dom.is_finite() && tau_dom >= quantum_arena::temporal_spectrum::TAU_ANCHOR_FAST_MS;
-        let espectral_activo = v_dom.is_finite() && v_dom.abs() > 1e-9 && tau_operable;
+        let espectral_activo =
+            !self.solo_voces && v_dom.is_finite() && v_dom.abs() > 1e-9 && tau_operable;
         if espectral_activo {
             self.decisiones_espectrales.fetch_add(1, Ordering::Relaxed);
         }
@@ -965,6 +996,7 @@ impl TensorVoteOrchestrator {
             }
         }
         if active_weight == 0.0 && !espectral_activo {
+            self.publicar_consenso_neto(coin_id, 0.0);
             return TensorDecision {
                 signal: SignalType::Flat,
                 net_confidence: 0.0,
@@ -1027,6 +1059,7 @@ impl TensorVoteOrchestrator {
         } else {
             0.0
         };
+        self.publicar_consenso_neto(coin_id, net_confidence);
         // #652/H4 — override espectral con modulación INDEPENDIENTE: la
         // convicción neta es el voto de la escala dominante modulado por
         // la COHERENCIA INTER-ESPECTRAL — cuánto respalda el resto del
@@ -1149,6 +1182,33 @@ impl TensorVoteOrchestrator {
                 net_confidence: 0.0,
                 expected_volatility,
                 expected_lifetime_ms,
+            }
+        }
+    }
+
+    /// ¿Decide el consenso de las voces, sin sustituirlo por la escala dominante?
+    pub fn solo_voces(&self) -> bool {
+        self.solo_voces
+    }
+
+    /// Fija el modo sin pasar por el entorno (pruebas y repeticiones).
+    pub fn fijar_solo_voces(&mut self, activo: bool) {
+        self.solo_voces = activo;
+    }
+
+    /// Último consenso neto de `coin_id`, con signo y sin corte; 0 si el modo
+    /// está apagado, la moneda no existe o no hubo evidencia.
+    pub fn consenso_neto(&self, coin_id: usize) -> f64 {
+        self.consenso_neto
+            .get(coin_id)
+            .map_or(0.0, |v| v.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn publicar_consenso_neto(&self, coin_id: usize, valor: f64) {
+        if self.solo_voces {
+            if let Some(v) = self.consenso_neto.get(coin_id) {
+                v.store(valor, Ordering::Relaxed);
             }
         }
     }

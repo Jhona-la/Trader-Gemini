@@ -267,6 +267,22 @@ pub fn conviccion_de_rama(registro: &TasaAcierto, piso_por_magnitud: f64) -> f64
     conviccion_de_rama_en(registro, piso_por_magnitud, 0.5)
 }
 
+/// Reparto de la nota final cuando deciden las voces: (flujo, modelos, voces).
+/// El flujo baja a 0,1, el mínimo que ya admitía el gen `weight_obi`: las voces
+/// ya leen el desequilibrio y el flujo. Los modelos entran sólo con acierto
+/// demostrado: `z` es su habilidad de Brier sobre la tasa base, sin peso hasta
+/// 0 y con la mitad del resto al llegar a z95. Suma 1.
+pub fn pesos_de_voces(z: f64) -> (f64, f64, f64) {
+    const FLUJO: f64 = 0.1;
+    let acierto = if z.is_finite() {
+        (z / crate::diffusion::Z95).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let modelos = (1.0 - FLUJO) * 0.5 * acierto;
+    (FLUJO, modelos, 1.0 - FLUJO - modelos)
+}
+
 /// LG-1 — UNA INTENCIÓN SIN CONVICCIÓN NO ES UNA INTENCIÓN.
 ///
 /// QUÉ ESTABA MAL: [`conviccion_de_rama_en`] devuelve 0 cuando la cota
@@ -9017,6 +9033,19 @@ impl GodEngineCore {
             let w_frac_ml = (0.50 + 0.20 / (1.0 + (-skill_z).exp())).clamp(0.30, 0.70);
             let w_nn = remaining * w_frac_ml;
             let w_tensor = remaining * (1.0 - w_frac_ml);
+            // Consenso de las voces (TG_CONSENSO=voces): la nota usa su consenso neto,
+            // sin el corte de la rama 11, y los modelos sólo pesan si demuestran acierto.
+            // Apagado, los cuatro valores son los de arriba.
+            let (w_micro, w_nn, w_tensor, tensor_boost) = if self.tensor_orchestrator.solo_voces() {
+                let (flujo, modelos, voces) = pesos_de_voces(skill_z);
+                let neto = self
+                    .tensor_orchestrator
+                    .consenso_neto(coin_id)
+                    .clamp(-1.0, 1.0);
+                (flujo, modelos, voces, neto)
+            } else {
+                (w_micro, w_nn, w_tensor, tensor_boost)
+            };
             let raw_composite =
                 adaptive_micro_score * w_micro + nn_score * w_nn + tensor_boost * w_tensor;
             let composite_score: f64 = (raw_composite * hebbian_mult).clamp(-1.0, 1.0);
