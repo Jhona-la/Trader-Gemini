@@ -175,14 +175,15 @@ impl FrenoCartera {
             Err(_) => return Err("CARTERA_REST_CUENTA_SIN_RESPUESTA".into()),
         };
         let recepcion_ms = executor.get_synced_timestamp();
-        // E1-E3 y A-CONF-8 pendientes. El transporte aún carece de un corte
-        // de instantánea común y una unidad de disponible acreditados.
+        // A-CONF-8: un cuerpo que cuadra es una sola instantánea, y su corte es la hora
+        // de la petición. Si no cuadra, sólo sirve de respaldo defensivo.
+        let corte = cuenta.disponible_cuadra().then(|| ticket.solicitud_ms());
         let respuesta = puente.registrar_respuesta_uso_cartera(
             ticket,
             token.generation(),
             &cuenta,
             recepcion_ms,
-            None,
+            corte,
         );
         // El catálogo sirve también a la valoración defensiva con margen vetado.
         if let Ok(Ok(filas)) = tokio::time::timeout(plazo, executor.obtener_asset_index()).await {

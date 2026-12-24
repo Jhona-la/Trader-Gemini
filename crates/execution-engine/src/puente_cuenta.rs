@@ -377,6 +377,13 @@ pub struct TicketCarteraUso {
     solicitud_ms: u64,
 }
 
+impl TicketCarteraUso {
+    /// Hora sincronizada en que se pidió la lectura: el único corte que puede acreditarla.
+    pub fn solicitud_ms(&self) -> u64 {
+        self.solicitud_ms
+    }
+}
+
 /// Respuesta validada para este ticket y este cuerpo, incluso si se esperan índices.
 pub struct RespuestaUsoCartera<'a> {
     puente: &'a PuenteCuenta,
@@ -2537,8 +2544,10 @@ impl PuenteCuenta {
     }
 
     /// Registra el respaldo de 4b en el orden de recepción de cuenta, antes del GET de índices.
-    /// El corte acreditado debe proceder de evidencia del origen: instantánea común de
-    /// B, P y disponible. El campo updateTime del cuerpo no acredita por sí solo su semántica.
+    /// El corte acreditado es la hora de la petición, y sólo si el llamador comprobó que
+    /// saldos, posiciones y disponible son de la misma instantánea (`disponible_cuadra`).
+    /// Lo que cambió después de pedirla lleva una marca mayor y la rechaza. El updateTime
+    /// de la raíz no la acredita (Binance lo envía a 0); si llega, no puede ser posterior.
     pub fn registrar_respuesta_uso_cartera<'a>(
         &'a self,
         lectura: TicketCarteraUso,
@@ -2560,8 +2569,8 @@ impl PuenteCuenta {
         let recepcion_vigente = lectura.solicitud_ms > 0 && recepcion_ms >= lectura.solicitud_ms;
         let corte = corte_snapshot_acreditado_ms.filter(|&corte| {
             recepcion_vigente
-                && cuenta.corte_cuenta_ms == Some(corte)
-                && (lectura.solicitud_ms..=recepcion_ms).contains(&corte)
+                && corte == lectura.solicitud_ms
+                && cuenta.corte_cuenta_ms.is_none_or(|raiz| raiz <= corte)
                 && Self::corte_uso_acreditado(&e, cuenta, &cartera, corte)
         });
         let muestra = MargenRestV5 {
@@ -3129,7 +3138,12 @@ impl PuenteCuenta {
         let uso = self.uso_cartera_activo();
         if uso {
             match ev.tiempo_ms.filter(|&marca| marca > 0) {
-                Some(marca) if marca < e.corte_stream_uso || marca < e.corte_rest_uso => {
+                // Un evento atrasado sólo se descarta si la cartera ya lo refleja: si la
+                // lectura acreditada no lo traía, se aplica y se pide otra.
+                Some(marca)
+                    if (marca < e.corte_stream_uso || marca < e.corte_rest_uso)
+                        && !Self::cartera_no_refleja(&e, ev, marca) =>
+                {
                     return Ok(());
                 }
                 None if !ev.activos.is_empty() || !ev.posiciones.is_empty() => {
@@ -3157,6 +3171,24 @@ impl PuenteCuenta {
             }
         }
         Ok(())
+    }
+
+    /// Alguna fila del evento es más nueva que la guardada y trae otro valor.
+    fn cartera_no_refleja(e: &Estado, ev: &EventoCartera, marca: u64) -> bool {
+        ev.activos.iter().any(|(activo, fila)| {
+            fila.wallet_balance.is_some()
+                && e.saldos_activo.get(activo).is_none_or(|previa| {
+                    previa.marca_ms.is_none_or(|m| m < marca)
+                        && previa.wallet_balance != fila.wallet_balance
+                })
+        }) || ev.posiciones.iter().any(|fila| {
+            let previa = e.posiciones_cartera.get(&fila.clave);
+            previa
+                .and_then(|p| p.marca_ms)
+                .or_else(|| e.posiciones_cerradas_uso.get(&fila.clave).copied())
+                .is_none_or(|m| m < marca)
+                && previa.map_or(Some(0.0), |p| p.cantidad) != fila.cantidad
+        })
     }
 
     fn cartera_aplicar_stream(&self, e: &mut Estado, ev: &EventoCartera, uso: bool) {
