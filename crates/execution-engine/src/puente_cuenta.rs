@@ -3173,12 +3173,13 @@ impl PuenteCuenta {
         Ok(())
     }
 
-    /// Alguna fila del evento es más nueva que la guardada y trae otro valor.
+    /// Alguna fila del evento no es más vieja que la guardada y trae otro valor. Una orden
+    /// llenada en dos partes da dos eventos con la misma marca: con otro valor, se aplica.
     fn cartera_no_refleja(e: &Estado, ev: &EventoCartera, marca: u64) -> bool {
         ev.activos.iter().any(|(activo, fila)| {
             fila.wallet_balance.is_some()
                 && e.saldos_activo.get(activo).is_none_or(|previa| {
-                    previa.marca_ms.is_none_or(|m| m < marca)
+                    previa.marca_ms.is_none_or(|m| m <= marca)
                         && previa.wallet_balance != fila.wallet_balance
                 })
         }) || ev.posiciones.iter().any(|fila| {
@@ -3186,7 +3187,7 @@ impl PuenteCuenta {
             previa
                 .and_then(|p| p.marca_ms)
                 .or_else(|| e.posiciones_cerradas_uso.get(&fila.clave).copied())
-                .is_none_or(|m| m < marca)
+                .is_none_or(|m| m <= marca)
                 && previa.map_or(Some(0.0), |p| p.cantidad) != fila.cantidad
         })
     }

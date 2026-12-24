@@ -4775,7 +4775,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // cartera aún no tiene fuente WS propia).
                             {
                                 if fase_cartera == FaseCartera::F2 {
-                                    let foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
+                                    // La captura no espera candados. Un pulso perdido deja un hueco de
+                                    // dos periodos y tira la corrida: se reintenta un segundo.
+                                    let mut foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
+                                    for _ in 0..20 {
+                                        if foto.is_some() {
+                                            break;
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                        foto = capturar_cartera_tel(&puente_rs, &catalogo_rs);
+                                    }
                                     let srv = *srv_margin_rs.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some((obs, ticket, marca_idx_ms)) = foto {
                                         telemetry_server::telemetry_log!(
