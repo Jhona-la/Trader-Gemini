@@ -4750,12 +4750,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if ultima_medida.elapsed() >= std::time::Duration::from_secs(60) {
                             // El evaluador F1 pide una lectura del servidor en cada ventana y solo
                             // perdona una de cada cien: va justo antes del pulso, con un segundo
-                            // intento, y solo a la sombra. No toca saldo, veto ni pausas. Con una
-                            // resincronizacion pendiente no se lee: esa va primero.
-                            let token = oms_rs.snapshot_token();
-                            if control_pulso_f1.is_some()
-                                && puente_rs.plan_rest_f1(token.generation(), None).is_none()
-                            {
+                            // intento, y solo a la sombra. No toca saldo, veto ni pausas.
+                            if control_pulso_f1.is_some() {
+                                let token = oms_rs.snapshot_token();
                                 for _ in 0..2 {
                                     if execution_engine::resincronizar_cuenta::comparar_rest_f1(
                                         &puente_rs,
