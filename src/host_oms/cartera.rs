@@ -21,21 +21,20 @@ pub enum FaseCartera {
 }
 
 impl FaseCartera {
-    /// Devuelve la fase efectiva y si la configuración era desconocida.
-    pub fn de_arranque(valor: Option<&OsStr>) -> (Self, bool) {
-        match valor {
-            None => (Self::F1, false),
-            Some(v) if v == OsStr::new("F1") => (Self::F1, false),
-            Some(v) if v == OsStr::new("F2") => (Self::F2, false),
-            Some(_) => (Self::F1, true),
-        }
-    }
-
-    pub fn linea_arranque(self, invalida: bool) -> Option<&'static str> {
-        match (self, invalida) {
-            (Self::F1, true) => Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_INVALIDA"),
-            (Self::F1, false) => None,
-            (Self::F2, _) => Some("[CARTERA] fase=F2"),
+    /// Fase efectiva y la linea que la anuncia. F2 manda sobre dinero: solo en Testnet hasta que
+    /// exista el pre-vuelo de F3 (diseño de cartera, F.3). Lo que no se admite baja a F1.
+    pub fn de_arranque(valor: Option<&OsStr>, testnet: bool) -> (Self, Option<&'static str>) {
+        match valor.map(OsStr::to_str) {
+            None | Some(Some("F1")) => (Self::F1, None),
+            Some(Some("F2")) if testnet => (Self::F2, Some("[CARTERA] fase=F2")),
+            Some(Some("F2")) => (
+                Self::F1,
+                Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_F2_SOLO_TESTNET"),
+            ),
+            Some(_) => (
+                Self::F1,
+                Some("[CARTERA] fase=F1 motivo=CARTERA_FASE_INVALIDA"),
+            ),
         }
     }
 
