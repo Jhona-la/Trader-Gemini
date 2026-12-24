@@ -13,6 +13,7 @@ use execution_engine::puente_cuenta::{
     PuenteCuenta, RevisionCarteraF1, Ticket,
 };
 use execution_engine::resincronizar_cuenta::Pausa;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -53,6 +54,7 @@ struct Entrada {
     sellada: bool,
     secuencia: u64,
     descartes: u64,
+    ultimo_pulso: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +81,10 @@ impl Canal {
         if entrada.sellada {
             return false;
         }
-        entrada.secuencia += u64::from(pulso);
+        if pulso {
+            entrada.secuencia += 1;
+            entrada.ultimo_pulso = Some(Instant::now());
+        }
         let Ok(permiso) = self.tx.try_reserve() else {
             entrada.descartes += 1;
             return false;
@@ -117,6 +122,51 @@ impl Canal {
                 resultado: Ingreso::Relevo,
             });
         }
+    }
+
+    /// La consulta normal es cada 5 min. Lo operado después de la última, incluidos los cierres
+    /// del apagado, dejaría sin cobertura los pulsos siguientes: se consulta una vez más.
+    pub(super) async fn ingresos_al_apagar<F>(
+        &self,
+        puente: &PuenteCuenta,
+        sesion: u64,
+        consultar: impl Fn() -> F,
+    ) where
+        F: Future<Output = Result<IngresosAgotados, String>>,
+    {
+        let ticket = puente.ticket_de_era(puente.era());
+        if let Some(ticket) = ticket.filter(|t| t.sesion() == sesion) {
+            let mut datos = None;
+            for intento in 0..3 {
+                tokio::time::sleep(Pausa::REPOSO * intento).await;
+                datos = tokio::time::timeout(Pausa::PRIMER_FALLO, consultar())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if datos.is_some() {
+                    break;
+                }
+            }
+            self.ingresos(puente, ticket, Instant::now(), datos);
+        }
+        self.esperar_pulso().await;
+    }
+
+    /// El evaluador rechaza una corrida que acaba un periodo o más después de su último pulso. El
+    /// host pulsa cada periodo y pico, y antes lee la cuenta: si ya toca un pulso, se espera.
+    async fn esperar_pulso(&self) {
+        let toca = || {
+            let entrada = self.entrada.lock().unwrap_or_else(|e| e.into_inner());
+            entrada
+                .ultimo_pulso
+                .is_some_and(|t| t.elapsed() + 2 * Pausa::REPOSO >= PERIODO_PULSO)
+        };
+        let espera = async {
+            while toca() {
+                tokio::time::sleep(Pausa::REPOSO / 10).await;
+            }
+        };
+        let _ = tokio::time::timeout(PERIODO_PULSO / 2, espera).await;
     }
 
     pub(super) fn abrir_corrida(&self, inicio: Instant) {
@@ -931,6 +981,10 @@ mod prueba_cierre {
         ConsultaFallida,
         Relevo,
         Cola,
+        /// La última consulta normal es anterior al último cambio de saldo.
+        SinConsultaFinal,
+        /// Lo mismo, con la consulta del apagado. La primera respuesta falla.
+        ConsultaFinal,
     }
 
     /// Cuenta con varios activos y sin eventos del stream, como la de Testnet en reposo.
@@ -1181,7 +1235,40 @@ mod prueba_cierre {
         match caso {
             Caso::SinIngresos => {}
             Caso::ConsultaFallida => canal.ingresos(&puente, testigo, sello + tic, None),
+            Caso::SinConsultaFinal | Caso::ConsultaFinal => {
+                canal.ingresos(&puente, testigo, sello + tic, Some(lote(n - 1)));
+            }
             _ => canal.ingresos(&puente, testigo, sello + tic, Some(lote(n))),
+        }
+        if caso == Caso::ConsultaFinal {
+            let intentos = std::cell::Cell::new(0);
+            let consultar = || {
+                let intento = intentos.replace(intentos.get() + 1);
+                let datos = if intento == 0 {
+                    Err("corte de red".into())
+                } else {
+                    Ok(lote(n))
+                };
+                std::future::ready(datos)
+            };
+            canal.ingresos_al_apagar(&puente, 2, consultar).await;
+            assert_eq!(intentos.get(), 0, "otra sesión no consulta");
+            // Ya toca otro pulso: no devuelve el control hasta que llega.
+            let hace =
+                |t| canal.entrada.lock().unwrap().ultimo_pulso = Instant::now().checked_sub(t);
+            hace(PERIODO_PULSO);
+            let llego = std::cell::Cell::new(false);
+            let apagado = async {
+                canal.ingresos_al_apagar(&puente, 1, consultar).await;
+                assert!(llego.get(), "la corrida se sellaría sin su último pulso");
+            };
+            let pulso_tardio = async {
+                tokio::time::sleep(2 * Pausa::REPOSO).await;
+                llego.set(true);
+                hace(Duration::ZERO);
+            };
+            tokio::join!(apagado, pulso_tardio);
+            assert_eq!(intentos.get(), 2);
         }
         if caso == Caso::Duplicado {
             canal.ingresos(&puente, testigo, sello + tic, Some(lote(n)));

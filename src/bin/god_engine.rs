@@ -4751,11 +4751,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         espera = Pausa::REPOSO;
                         if ultima_medida.elapsed() >= std::time::Duration::from_secs(60) {
                             // El evaluador F1 pide una lectura del servidor en cada ventana y solo
-                            // perdona una de cada cien: va justo antes del pulso, con un segundo
-                            // intento, y solo a la sombra. No toca saldo, veto ni pausas.
+                            // perdona una de cada cien. Va justo antes del pulso y solo a la sombra:
+                            // no toca saldo, veto ni pausas. Una operación durante el GET lo anula;
+                            // con el motor operando, dos intentos no bastan.
                             if control_pulso_f1.is_some() {
                                 let token = oms_rs.snapshot_token();
-                                for _ in 0..2 {
+                                for _ in 0..5 {
                                     if execution_engine::resincronizar_cuenta::comparar_rest_f1(
                                         &puente_rs,
                                         token.generation(),
@@ -10496,6 +10497,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 telemetry_server::telemetry_log!("[SHUTDOWN] Cierre sin confirmar: {:?}", recibo.errores());
             }
             if let Some(canal) = &enlace_control_f1 {
+                let token = oms_session.snapshot_token();
+                // Llega hasta la marca de la base, que es la del último cambio de saldo antes de
+                // arrancar: la consulta normal sólo mira unas horas atrás.
+                let desde = epoch_ms_host().saturating_sub(48 * 3_600_000);
+                rt_handle_for_thread.block_on(canal.ingresos_al_apagar(
+                    &puente_cuenta,
+                    token.generation(),
+                    || token.executor().fetch_income_paged(&[], desde, 10),
+                ));
                 if !rt_handle_for_thread.block_on(canal.finalizar()) {
                     telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
                 }

@@ -242,6 +242,19 @@ fn el_host_lee_la_cuenta_antes_de_cada_pulso() {
     assert_eq!(host[guarda..desde].matches("if ").count(), 2);
 }
 
+/// La última consulta de ingresos va con las posiciones ya cerradas y antes de sellar la corrida.
+#[test]
+fn el_apagado_consulta_los_ingresos_despues_de_aplanar() {
+    let host = include_str!("../src/bin/god_engine.rs");
+    let lugar = |texto| {
+        assert_eq!(host.matches(texto).count(), 1, "{texto}");
+        host.find(texto).unwrap()
+    };
+    let aplanar = lugar("oms_session.aplanar_y_confirmar_apagado(");
+    let consulta = lugar("canal.ingresos_al_apagar(");
+    assert!(aplanar < consulta && consulta < lugar("canal.finalizar()"));
+}
+
 #[tokio::test]
 async fn cierre_f1_del_puente_hasta_el_cli() {
     use productor::CasoCierreF1::*;
@@ -254,6 +267,8 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
         ConsultaFallida,
         Relevo,
         Cola,
+        SinConsultaFinal,
+        ConsultaFinal,
     ] {
         let log = productor::muestra_cierre_f1(ARBOL, N, caso).await;
         let acta = acta_del_escritor(&log);
@@ -355,7 +370,11 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                     cotejar_oid_r6(&archivos, &log, &acta);
                 }
             }
-            SinIngresos | ConsultaFallida | Relevo | Cola => {
+            ConsultaFinal => {
+                fila(&salida, "CIERRE_CONTABLE", "PASA");
+                assert!(fin.contains("lotes=2"), "{fin}");
+            }
+            SinIngresos | ConsultaFallida | Relevo | Cola | SinConsultaFinal => {
                 retenido(&salida, "CIERRE_CONTABLE", "N/D");
                 match caso {
                     SinIngresos => assert!(
@@ -373,6 +392,12 @@ async fn cierre_f1_del_puente_hasta_el_cli() {
                             && l.contains(&format!("seq={} ", N + 1))
                             && l.ends_with("causa=sin_ingresos")));
                     }
+                    SinConsultaFinal => assert_eq!(
+                        log.matches("cobertura=pendiente causa=tramo_sin_evidencia")
+                            .count(),
+                        1,
+                        "sólo el pulso posterior a la última consulta"
+                    ),
                     Cola => assert!(
                         log.contains("drop ")
                             && fin.contains("descartes=1")
