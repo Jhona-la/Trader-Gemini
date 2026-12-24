@@ -91,6 +91,7 @@ jobs:
             # Sin red: servidores en 127.0.0.1, entorno limpio y llaves ficticias.
             paquetes: >-
               -p trader-gemini-v5 --bin god_engine --bin captura_cuenta --bin evaluar_cartera_f1
+              --bin evaluar_cartera_f2
               --bin audit_forensic_backtest --bin auto_trainer_daemon --bin copulas_manifest
               --bin evolver --bin feature_exporter --bin oco_probe --bin oi_history_sync
               --bin train_dark_alpha --test '*'
