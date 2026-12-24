@@ -276,6 +276,10 @@ name = "evaluar_cartera_f1"
 path = "src/bin/evaluar_cartera_f1.rs"
 
 [[bin]]
+name = "evaluar_cartera_f2"
+path = "src/bin/evaluar_cartera_f2.rs"
+
+[[bin]]
 name = "backtest_windows"
 path = "src/bin/backtest_windows.rs"
 
