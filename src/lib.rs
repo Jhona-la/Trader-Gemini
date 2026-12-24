@@ -14,6 +14,7 @@ pub mod model_manifest;
 pub mod orderbook;
 pub mod parsers;
 pub mod sa_params;
+pub mod sigma_prevista;
 pub mod symbol_manager;
 // CORR-A1: plan de transportes del perfil sellado (destino efectivo de cada familia).
 pub mod transportes_perfil;

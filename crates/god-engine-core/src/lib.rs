@@ -5413,19 +5413,21 @@ impl GodEngineCore {
                     // habilidad y los últimos σ quedaban congelados: el
                     // risk-engine seguía leyendo un pronóstico ya desautorizado.
                     let habilidad = bank.habilidad_volatilidad();
-                    let slots = &self.arena.coins[coin_id].sigma_forecast;
-                    if habilidad.map(|h| h > 0.0).unwrap_or(false) {
-                        let sigmas = bank.sigmas_en_anclas(event_time_ms);
-                        for (slot, s) in slots.iter().zip(sigmas.iter()) {
-                            slot.store(
-                                s.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
-                                Ordering::Relaxed,
-                            );
-                        }
+                    //
+                    // Donde el banco calla, las anclas de más de una hora toman la σ
+                    // prevista con velas (`sigma_prevista`), si el host la publica. Sin
+                    // ella quedan a cero, como siempre.
+                    let coin = &self.arena.coins[coin_id];
+                    let banco = if habilidad.is_some_and(|h| h > 0.0) {
+                        bank.sigmas_en_anclas(event_time_ms)
                     } else {
-                        for slot in slots.iter() {
-                            slot.store(0.0, Ordering::Relaxed);
-                        }
+                        [None; 7]
+                    };
+                    for (i, (slot, s)) in coin.sigma_forecast.iter().zip(banco).enumerate() {
+                        let sigma = s
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or_else(|| coin.sigma_prevista_en_ancla(i, event_time_ms));
+                        slot.store(sigma, Ordering::Relaxed);
                     }
                 }
                 self.arena.coins[coin_id]

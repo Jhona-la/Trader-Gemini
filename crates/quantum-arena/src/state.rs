@@ -181,6 +181,9 @@ impl Default for LockFreeTickRing {
     }
 }
 
+/// Vida de una σ prevista con velas de una hora: si faltan dos publicaciones seguidas, no se usa.
+pub const SIGMA_PREVISTA_VIDA_MS: u64 = 2 * 3_600_000 + 600_000;
+
 /// Estado aislado por moneda
 #[repr(C, align(64))]
 pub struct CoinArena {
@@ -200,6 +203,12 @@ pub struct CoinArena {
     /// de muestra frente a la climatología: un 0 significa «no hay pronóstico
     /// con evidencia», y el consumidor cae al ATR hacia atrás de siempre.
     pub sigma_forecast: [AtomicF64; 7],
+    /// σ del recorrido prevista con velas de una hora para las tres últimas anclas (73 min, 4,9 h y
+    /// 19,5 h), en fracción de precio. La publica el host cada hora; 0 es «no hay». El núcleo la usa
+    /// sólo donde el banco espectral todavía no ha madurado.
+    pub sigma_prevista: [AtomicF64; 3],
+    /// Marca (ms época) de la última publicación de `sigma_prevista`; 0 = nunca.
+    pub sigma_prevista_ts_ms: AtomicU64,
     /// D-745 — τ DOMINANTE MEDIDA del espectro temporal de esta moneda (ms).
     /// El núcleo la publica en cada tick; el risk-engine la usa como horizonte
     /// de la orden cuando la señal no declara duración propia. Antes ese
@@ -465,6 +474,29 @@ impl CoinArena {
         n.is_finite().then_some(n)
     }
 
+    /// Publica la σ prevista de las tres últimas anclas. Un valor no finito o no positivo no la cambia.
+    pub fn publicar_sigma_prevista(&self, sigma: [f64; 3], now_ms: u64) {
+        if now_ms == 0 || sigma.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
+            return;
+        }
+        for (slot, s) in self.sigma_prevista.iter().zip(sigma) {
+            slot.store(s, Ordering::Relaxed);
+        }
+        self.sigma_prevista_ts_ms.store(now_ms, Ordering::Release);
+    }
+
+    /// La σ prevista para el ancla `i` de `ANCLAS_PRONOSTICO`, o 0 si es de menos de 73 minutos, no se
+    /// ha publicado o tiene más de [`SIGMA_PREVISTA_VIDA_MS`].
+    pub fn sigma_prevista_en_ancla(&self, i: usize, now_ms: u64) -> f64 {
+        let ts = self.sigma_prevista_ts_ms.load(Ordering::Acquire);
+        if ts == 0 || now_ms.abs_diff(ts) > SIGMA_PREVISTA_VIDA_MS {
+            return 0.0;
+        }
+        i.checked_sub(4)
+            .and_then(|j| self.sigma_prevista.get(j))
+            .map_or(0.0, |s| s.load(Ordering::Relaxed))
+    }
+
     /// D-754 — σ PRONOSTICADA AL HORIZONTE τ, interpolada en log τ entre las
     /// anclas publicadas. Fuera del rango de anclas se toma la del extremo:
     /// extrapolar una ley de escala más allá de donde se ha medido es
@@ -505,10 +537,14 @@ impl CoinArena {
         }
         let (l0, l1) = (anclas[i].ln(), anclas[i + 1].ln());
         let (s0, s1) = (v[i], v[i + 1]);
+        let f = ((lt - l0) / (l1 - l0)).clamp(0.0, 1.0);
+        // Justo en un ancla (las τ del espectro lo están) basta la suya.
+        if f > 1.0 - 1e-9 && s1 > 0.0 {
+            return Some(s1);
+        }
         if !(s0 > 0.0 && s1 > 0.0) {
             return None;
         }
-        let f = ((lt - l0) / (l1 - l0)).clamp(0.0, 1.0);
         // Interpolación geométrica: σ escala como potencia de τ, de modo que
         // en log-log la recta es la ley de difusión y no una cuerda arbitraria.
         Some((s0.ln() * (1.0 - f) + s1.ln() * f).exp())
@@ -677,6 +713,8 @@ impl CoinArena {
                 AtomicF64::new(0.0),
                 AtomicF64::new(0.0),
             ],
+            sigma_prevista: std::array::from_fn(|_| AtomicF64::new(0.0)),
+            sigma_prevista_ts_ms: AtomicU64::new(0),
             hurst_exponent: AtomicF64::new(0.5),
             hurst_scale_matched: AtomicF64::new(0.5),
             spectral_coherence: AtomicF64::new(0.0),

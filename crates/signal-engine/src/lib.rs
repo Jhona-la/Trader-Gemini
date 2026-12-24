@@ -43,6 +43,7 @@ pub mod quantum_oscillator;
 pub mod quantum_slot_orchestrator;
 pub mod renyi_tsallis_entropy;
 pub mod riemann_burgers_shockwave;
+pub mod riesgo_previsto;
 pub mod ruelle_frobenius_transfer;
 pub mod skill_motores;
 pub mod soliton_wave;
