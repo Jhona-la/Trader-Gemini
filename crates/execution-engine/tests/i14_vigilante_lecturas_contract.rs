@@ -258,12 +258,18 @@ fn i14_n34_el_apagado_purga_con_lecturas_y_sale_con_el_recibo() {
     assert!(salida.starts_with("recibo.codigo());"));
     let aplanado = antes_de_salir
         .find(concat!(
-            "ifinmune_quieto&&vigilante_quieto{conteos=recibo.registrar(",
+            "letconteos=recibo.registrar(",
             "\"aplanadoverificado\",rt_handle_for_thread.block_on(",
             "quantum_engine::host_oms::completar_aplanado(",
             "||oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),",
+            ")),).filter(|_|inmune_quieto&&vigilante_quieto);",
         ))
-        .expect("el aplanado verificado pasa al recibo");
+        .expect("el aplanado se intenta siempre y sólo acredita la cuenta con quietud");
+    assert!(
+        !antes_de_salir.contains("ifinmune_quieto")
+            && !antes_de_salir.contains("ifvigilante_quieto"),
+        "la falta de quietud no impide el intento de aplanar"
+    );
     let cierre_local = antes_de_salir
         .find("recibo.finalizar_parte_local(conteos.is_some(),")
         .expect("el recibo confirma el cierre local");

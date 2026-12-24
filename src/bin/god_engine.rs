@@ -10365,15 +10365,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt_handle_for_thread.block_on(esperar_auditoria_en_curso());
             recibo.confirmar("aplanado inmune sin quietud", inmune_quieto);
             recibo.confirmar("vigilante sin quietud", vigilante_quieto);
-            let mut conteos = None;
-            if inmune_quieto && vigilante_quieto {
-                conteos = recibo.registrar(
+            // El aplanado se intenta siempre: salir sin intentarlo deja la posicion abierta sin
+            // proceso que la vigile. Un cierre que coincida con el del inmune no invierte (reduceOnly,
+            // o positionSide en hedge). Sin quietud no acredita: el recibo ya lleva su error.
+            let conteos = recibo
+                .registrar(
                     "aplanado verificado",
                     rt_handle_for_thread.block_on(quantum_engine::host_oms::completar_aplanado(
                         || oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),
                     )),
-                );
-            }
+                )
+                .filter(|_| inmune_quieto && vigilante_quieto);
             if let Some((canceladas, cerradas)) = conteos {
                 telemetry_server::telemetry_log!(
                     "[SHUTDOWN] Flatten-all confirmado: {} posiciones cerradas, {} cancelaciones.",
