@@ -654,7 +654,21 @@ pub struct CuentaUsoCartera {
     pub cuenta: CuentaCartera,
     /// Valor bruto de updateTime de la raiz. Su presencia no acredita un corte de instantanea.
     pub corte_cuenta_ms: Option<u64>,
+    pub margen_inicial_total: Option<f64>,
     pub elegibilidad: std::collections::HashMap<String, bool>,
+}
+
+impl CuentaUsoCartera {
+    /// Saldos, posiciones y disponible son de la misma instantánea:
+    /// `availableBalance = totalMarginBalance - totalInitialMargin`, los tres en USD
+    /// y con 8 decimales (cada uno aporta como mucho 1e-8 de redondeo).
+    pub fn disponible_cuadra(&self) -> bool {
+        let c = &self.cuenta;
+        matches!(
+            (c.available_balance, c.total_margin_balance, self.margen_inicial_total),
+            (Some(libre), Some(margen), Some(inicial)) if (margen - inicial - libre).abs() <= 3e-8
+        )
+    }
 }
 
 pub fn parse_account_cartera_uso(texto: &str) -> Result<CuentaUsoCartera, String> {
@@ -692,6 +706,8 @@ pub fn parse_account_cartera_uso(texto: &str) -> Result<CuentaUsoCartera, String
     Ok(CuentaUsoCartera {
         cuenta,
         corte_cuenta_ms: u64_de_cuenta(wire.get("updateTime")),
+        margen_inicial_total: numero_cuenta(wire.get("totalInitialMargin"))
+            .filter(|x| x.is_finite()),
         elegibilidad,
     })
 }

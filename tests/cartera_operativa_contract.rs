@@ -2183,3 +2183,195 @@ fn cartera5_r7_foto_completa_renueva_juntas_las_referencias() {
         assert!(puente.con_capital_cartera(&c, |_, _, cap| cap.is_none()));
     }
 }
+
+/// Cifras de la cuenta de Testnet con una posición abierta (23 dic 2026, 20:52 Bogotá);
+/// sólo cambian las marcas de tiempo.
+fn cuenta_real() -> serde_json::Value {
+    json!({
+        "multiAssetsMargin": true, "updateTime": 0,
+        "totalInitialMargin": "0.38387933", "totalWalletBalance": "7050.64010441",
+        "totalMarginBalance": "7050.64010441", "availableBalance": "7050.25622508",
+        "assets": [
+            {"asset":"BTC","walletBalance":"0.01000000","marginAvailable":true,"updateTime":MARCA},
+            {"asset":"USDT","walletBalance":"1655.84314355","marginAvailable":true,"updateTime":MARCA + 9},
+            {"asset":"USDC","walletBalance":"5000.00000000","marginAvailable":true,"updateTime":MARCA}
+        ],
+        "positions": [
+            {"symbol":"TRXUSDT","positionSide":"LONG","positionAmt":"27","unrealizedProfit":"0.00000000","updateTime":MARCA + 9},
+            {"symbol":"TRXUSDT","positionSide":"SHORT","positionAmt":"0","unrealizedProfit":"0.00000000","updateTime":0}
+        ]
+    })
+}
+
+const INDICES: &str = r#"[
+ {"symbol":"USDTUSD","time":1000,"index":"0.99893418","bidBuffer":"0.0001","askBuffer":"0.0001","bidRate":"0.99883428","askRate":"0.99903407"},
+ {"symbol":"BTCUSD","time":1000,"index":"47065.75497456","bidBuffer":"0.05","askBuffer":"0.05","bidRate":"44712.46722583","askRate":"49419.04272329"},
+ {"symbol":"USDCUSD","time":1000,"index":"0.99992011","bidBuffer":"0.01","askBuffer":"0.02","bidRate":"0.98992091","askRate":"1.01991851"}]"#;
+
+/// El camino del host entero: petición HTTP, lectura, corte y capital publicable.
+async fn refrescar_con(
+    puente: &Arc<PuenteCuenta>,
+    cuenta: &serde_json::Value,
+) -> (Result<Option<f64>, String>, Option<Option<f64>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let escucha = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", escucha.local_addr().unwrap());
+    let cuenta = cuenta.to_string();
+    let servidor = tokio::spawn(async move {
+        loop {
+            let (mut s, _) = escucha.accept().await.unwrap();
+            let mut pedido = vec![0; 8192];
+            let n = s.read(&mut pedido).await.unwrap();
+            let indices = String::from_utf8_lossy(&pedido[..n]).contains("/fapi/v1/assetIndex");
+            let cuerpo = if indices { INDICES } else { &cuenta };
+            let r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+                cuerpo.len()
+            );
+            s.write_all(r.as_bytes()).await.unwrap();
+        }
+    });
+    let ejecutor = OrderExecutor::new(String::new(), "offline-contract".into(), false)
+        .con_base_de_prueba(&base);
+    let oms = OmsSession::new(
+        Arc::new(arc_swap::ArcSwap::from_pointee(ejecutor)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let catalogo = Arc::new(Mutex::new(CatalogoColateral::con_ventanas(
+        CatalogoColateral::ventana_frescura_rest(),
+        CatalogoColateral::ventana_frescura_rest(),
+    )));
+    let freno = FrenoCartera::nuevo(puente, Arc::clone(&catalogo));
+    let r = freno
+        .refrescar_uso_cartera(&oms, std::time::Duration::from_secs(5))
+        .await;
+    servidor.abort();
+    let c = catalogo.lock().unwrap();
+    let capital = puente.con_capital_cartera(&c, |_, _, cap| cap.map(|c| c.disponible));
+    (r, capital)
+}
+
+fn puente_f2() -> Arc<PuenteCuenta> {
+    // Misma sesión que un OmsSession recién creado.
+    let oms = OmsSession::new(
+        Arc::new(arc_swap::ArcSwap::from_pointee(OrderExecutor::new(
+            String::new(),
+            "offline-contract".into(),
+            true,
+        ))),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let puente = Arc::new(PuenteCuenta::con_sesion(oms.snapshot_token().generation()));
+    puente.activar_uso_cartera();
+    puente.activar_cartera_v5();
+    puente.abrir_socket(puente.era()).unwrap();
+    puente
+}
+
+fn evento(marca: u64, usdt: f64, trx: f64) -> EventoCartera {
+    EventoCartera {
+        tiempo_ms: Some(marca),
+        activos: vec![(
+            "USDT".into(),
+            FilaSaldoActivo {
+                wallet_balance: Some(usdt),
+                margin_available: None,
+                cross_wallet: None,
+                balance_change: None,
+                marca_ms: None,
+            },
+        )],
+        posiciones: vec![FilaPosicionCartera {
+            clave: ("TRXUSDT".into(), "LONG".into()),
+            margin_asset: Some("USDT".into()),
+            cantidad: Some(trx),
+            upnl: Some(0.0),
+            marca_ms: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn cartera_f2_la_lectura_real_se_acredita_y_da_capital() {
+    let puente = puente_f2();
+    let (r, capital) = refrescar_con(&puente, &cuenta_real()).await;
+    assert_eq!(r, Ok(Some(7050.64010441)));
+    assert_eq!(capital, Some(Some(7050.25622508)));
+}
+
+#[tokio::test]
+async fn cartera_f2_solo_acredita_una_instantanea_que_cuadra_y_no_retrocede() {
+    let futuro = json!(u64::MAX / 2);
+    let casos: [(&str, &str, serde_json::Value); 6] = [
+        (
+            "disponible descuadrado",
+            "/availableBalance",
+            json!("7050.25622608"),
+        ),
+        ("sin margen inicial", "/totalInitialMargin", json!(null)),
+        (
+            "saldo cambiado tras la petición",
+            "/assets/1/updateTime",
+            futuro.clone(),
+        ),
+        (
+            "posición cambiada tras la petición",
+            "/positions/0/updateTime",
+            futuro.clone(),
+        ),
+        ("raíz posterior al corte", "/updateTime", futuro),
+        (
+            "saldo anterior al del stream",
+            "/assets/1/updateTime",
+            json!(MARCA + 8),
+        ),
+    ];
+    for (caso, campo, valor) in casos {
+        let puente = puente_f2();
+        puente
+            .observar_cartera_stream(
+                puente.era(),
+                puente.socket(),
+                &evento(MARCA + 9, 1655.84314355, 27.0),
+            )
+            .unwrap();
+        let mut cuenta = cuenta_real();
+        *cuenta.pointer_mut(campo).unwrap() = valor;
+        let (r, capital) = refrescar_con(&puente, &cuenta).await;
+        assert_eq!(r, Err("CARTERA_REST_CORTE_NO_ACREDITADO".into()), "{caso}");
+        assert_eq!(capital, None, "{caso}");
+        // La lectura buena que llega después sí se acredita.
+        let (r, capital) = refrescar_con(&puente, &cuenta_real()).await;
+        assert_eq!((r.is_ok(), capital.is_some()), (true, true), "{caso}");
+    }
+}
+
+#[tokio::test]
+async fn cartera_f2_un_evento_atrasado_que_la_lectura_no_traia_se_aplica_y_pide_otra() {
+    let puente = puente_f2();
+    refrescar_con(&puente, &cuenta_real()).await.0.unwrap();
+    let mut c = catalogo(true);
+    for fila in execution_engine::colateral_index::parsear_asset_index_rest(INDICES).unwrap() {
+        c.insertar(fila);
+    }
+    let ver = |ev: &EventoCartera| {
+        puente
+            .observar_cartera_stream(puente.era(), puente.socket(), ev)
+            .unwrap();
+        (
+            puente.observacion_cartera(&c).unwrap().saldo_cartera,
+            puente.con_capital_cartera(&c, |_, _, cap| cap.is_some()),
+        )
+    };
+    let (saldo, operable) = ver(&evento(MARCA + 9, 1655.84314355, 27.0));
+    assert!(operable, "la lectura ya traía este evento");
+    let (tras_viejo, operable) = ver(&evento(MARCA + 5, 1.0, 1.0));
+    assert_eq!(
+        (tras_viejo, operable),
+        (saldo, true),
+        "más viejo que la lectura"
+    );
+    let (tras_nuevo, operable) = ver(&evento(MARCA + 20, 1000.0, 27.0));
+    assert!(!operable, "la lectura no lo traía: hay que pedir otra");
+    assert!(tras_nuevo.unwrap() < saldo.unwrap() - 600.0);
+}
