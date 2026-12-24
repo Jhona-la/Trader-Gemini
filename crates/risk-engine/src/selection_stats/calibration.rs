@@ -94,7 +94,9 @@ fn validar_cota(x: usize, b: usize, eps: f64) -> Result<(), CausaNd> {
 fn suma_binomial(desde: usize, hasta: usize, b: usize, p: f64) -> f64 {
     let lp = p.ln();
     let lq = (-p).ln_1p();
-    let mut ln_c = (1..=desde).map(|i| ((b - desde + i) as f64).ln() - (i as f64).ln()).sum::<f64>();
+    let mut ln_c = (1..=desde)
+        .map(|i| ((b - desde + i) as f64).ln() - (i as f64).ln())
+        .sum::<f64>();
     let mut suma = 0.0;
     for i in desde..=hasta {
         if i > desde {
@@ -143,14 +145,19 @@ pub struct GeometriaDiseno {
 
 /// Decisión de suficiencia de la geometría (diseño v2:48).
 pub fn geometria_minima(t: usize, n: usize) -> Result<GeometriaDiseno, CausaNd> {
-    if t == 0 || t % S_BLOQUES_DISENO != 0 {
+    if t == 0 || !t.is_multiple_of(S_BLOQUES_DISENO) {
         return Err(CausaNd::GeometriaInvalida);
     }
     let m = t / S_BLOQUES_DISENO;
     if m < M_MINIMO_DISENO || n < N_MINIMO_DISENO {
         return Err(CausaNd::MuestraInsuficiente);
     }
-    Ok(GeometriaDiseno { t, s: S_BLOQUES_DISENO, m, n })
+    Ok(GeometriaDiseno {
+        t,
+        s: S_BLOQUES_DISENO,
+        m,
+        n,
+    })
 }
 
 /// Resultado de una réplica: una familia completa es UNA observación.
@@ -181,7 +188,13 @@ pub fn rejilla_reproducible(banco: &BancoCalibracion, k_splits: usize) -> Vec<Pa
     if k_splits == 0 {
         return Vec::new();
     }
-    let mut ds: Vec<f64> = banco.nulo.iter().chain(banco.efecto_pequeno.iter()).map(|r| r.d).filter(|d| d.is_finite()).collect();
+    let mut ds: Vec<f64> = banco
+        .nulo
+        .iter()
+        .chain(banco.efecto_pequeno.iter())
+        .map(|r| r.d)
+        .filter(|d| d.is_finite())
+        .collect();
     ds.sort_by(f64::total_cmp);
     ds.dedup();
     let mut cortes_dsr = vec![0.0];
@@ -219,7 +232,11 @@ fn validar_banco_calibracion(b: &BancoCalibracion) -> Result<(), CausaNd> {
 /// (falsas promociones bajo nulo, aciertos con la portadora) del par.
 fn contar(par: &ParCortes, b: &BancoCalibracion) -> (usize, usize) {
     let falsas = b.nulo.iter().filter(|r| promueve_con(par, r)).count();
-    let aciertos = b.efecto_pequeno.iter().filter(|r| r.porta_ventaja && promueve_con(par, r)).count();
+    let aciertos = b
+        .efecto_pequeno
+        .iter()
+        .filter(|r| r.porta_ventaja && promueve_con(par, r))
+        .count();
     (falsas, aciertos)
 }
 
@@ -251,7 +268,12 @@ pub fn ajustar_par(
         if !(falsa_promocion <= limite_fp && potencia >= pi_min) {
             continue;
         }
-        let candidato = ParAjustado { par: *par, banco_ajuste: banco.id, falsa_promocion, potencia };
+        let candidato = ParAjustado {
+            par: *par,
+            banco_ajuste: banco.id,
+            falsa_promocion,
+            potencia,
+        };
         let gana = match &mejor {
             None => true,
             Some(m) => potencia
@@ -308,11 +330,21 @@ pub fn confirmar_par(
     limite_fp: f64,
     pi_min: f64,
 ) -> Result<ParConfirmado, RechazoConfirmacion> {
-    let rechazo = |causa, u_nulo, l_pequeno| RechazoConfirmacion { causa, par: ajustado.par, u_nulo, l_pequeno };
+    let rechazo = |causa, u_nulo, l_pequeno| RechazoConfirmacion {
+        causa,
+        par: ajustado.par,
+        u_nulo,
+        l_pequeno,
+    };
     if ajustado.banco_ajuste != ajuste.id {
         return Err(rechazo(CausaNd::BancoAjeno, None, None));
     }
-    let familias_ajuste: Vec<u64> = ajuste.nulo.iter().chain(ajuste.efecto_pequeno.iter()).map(|r| r.familia).collect();
+    let familias_ajuste: Vec<u64> = ajuste
+        .nulo
+        .iter()
+        .chain(ajuste.efecto_pequeno.iter())
+        .map(|r| r.familia)
+        .collect();
     let solapa = confirmacion
         .nulo
         .iter()
@@ -324,14 +356,27 @@ pub fn confirmar_par(
     validar_banco_calibracion(confirmacion).map_err(|c| rechazo(c, None, None))?;
     // El par está congelado: se evalúa tal cual, sin reajuste (diseño v2:106).
     let (falsas, aciertos) = contar(&ajustado.par, confirmacion);
-    let u_nulo = cota_superior_cp(falsas, confirmacion.nulo.len(), eps_por_afirmacion).map_err(|c| rechazo(c, None, None))?;
+    let u_nulo = cota_superior_cp(falsas, confirmacion.nulo.len(), eps_por_afirmacion)
+        .map_err(|c| rechazo(c, None, None))?;
     if u_nulo > limite_fp {
-        return Err(rechazo(CausaNd::FalsaPromocionNoAcotada, Some(u_nulo), None));
+        return Err(rechazo(
+            CausaNd::FalsaPromocionNoAcotada,
+            Some(u_nulo),
+            None,
+        ));
     }
-    let l_pequeno = cota_inferior_cp(aciertos, confirmacion.efecto_pequeno.len(), eps_por_afirmacion)
-        .map_err(|c| rechazo(c, Some(u_nulo), None))?;
+    let l_pequeno = cota_inferior_cp(
+        aciertos,
+        confirmacion.efecto_pequeno.len(),
+        eps_por_afirmacion,
+    )
+    .map_err(|c| rechazo(c, Some(u_nulo), None))?;
     if l_pequeno < pi_min {
-        return Err(rechazo(CausaNd::PotenciaNoConfirmada, Some(u_nulo), Some(l_pequeno)));
+        return Err(rechazo(
+            CausaNd::PotenciaNoConfirmada,
+            Some(u_nulo),
+            Some(l_pequeno),
+        ));
     }
     Ok(ParConfirmado {
         par: ajustado.par,
@@ -346,7 +391,9 @@ pub fn confirmar_par(
 pub enum EstadoSombra {
     Nd(CausaNd),
     /// Evaluado con un par confirmado. Sigue sin efecto operativo.
-    Evaluado { supera: bool },
+    Evaluado {
+        supera: bool,
+    },
 }
 
 /// Decisión de sombra. `promueve` es siempre `false` en E1.
@@ -359,7 +406,11 @@ pub struct DecisionSombra {
 }
 
 /// Decisión pura de sombra a partir del par (si lo hay) y de las métricas.
-pub fn decidir_sombra(par: Option<&ParConfirmado>, pbo: Option<f64>, dsr: Option<&ResultadoDsr>) -> DecisionSombra {
+pub fn decidir_sombra(
+    par: Option<&ParConfirmado>,
+    pbo: Option<f64>,
+    dsr: Option<&ResultadoDsr>,
+) -> DecisionSombra {
     let evaluar = |corte: &ParCortes| -> Result<bool, CausaNd> {
         match (pbo, dsr) {
             (Some(p), Some(r)) => match decidir_dsr(r, corte.dsr_min) {
@@ -379,5 +430,9 @@ pub fn decidir_sombra(par: Option<&ParConfirmado>, pbo: Option<f64>, dsr: Option
         },
     };
     // SOMBRA: ningún resultado de E1 tiene efecto operativo.
-    DecisionSombra { estado, referencia_diagnostica, promueve: false }
+    DecisionSombra {
+        estado,
+        referencia_diagnostica,
+        promueve: false,
+    }
 }

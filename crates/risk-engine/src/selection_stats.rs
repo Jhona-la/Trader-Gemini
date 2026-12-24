@@ -366,7 +366,10 @@ pub mod estudio2 {
     impl MatrizRetornos {
         /// Series por política (N vectores de largo T) según la orientación.
         pub fn por_politica(&self) -> Result<Vec<Vec<f64>>, CausaNd> {
-            if self.filas == 0 || self.columnas == 0 || self.datos.len() != self.filas * self.columnas {
+            if self.filas == 0
+                || self.columnas == 0
+                || self.datos.len() != self.filas * self.columnas
+            {
                 return Err(CausaNd::GeometriaInvalida);
             }
             if self.datos.iter().any(|v| !v.is_finite()) {
@@ -374,11 +377,17 @@ pub mod estudio2 {
             }
             let series = match self.orientacion {
                 Orientacion::FilasSonTiempo => (0..self.columnas)
-                    .map(|j| (0..self.filas).map(|t| self.datos[t * self.columnas + j]).collect())
+                    .map(|j| {
+                        (0..self.filas)
+                            .map(|t| self.datos[t * self.columnas + j])
+                            .collect()
+                    })
                     .collect(),
-                Orientacion::FilasSonPoliticas => {
-                    self.datos.chunks(self.columnas).map(|fila| fila.to_vec()).collect()
-                }
+                Orientacion::FilasSonPoliticas => self
+                    .datos
+                    .chunks(self.columnas)
+                    .map(|fila| fila.to_vec())
+                    .collect(),
             };
             Ok(series)
         }
@@ -403,11 +412,13 @@ pub mod estudio2 {
     /// Máscaras de bloques IS de las combinaciones dirigidas de S/2 bloques,
     /// en orden ascendente; el OOS es el complemento (diseño v2:65).
     pub fn combinaciones_dirigidas(s: usize) -> Result<Vec<u32>, CausaNd> {
-        if s < 2 || s % 2 != 0 || s > S_MAXIMO {
+        if s < 2 || !s.is_multiple_of(2) || s > S_MAXIMO {
             return Err(CausaNd::GeometriaInvalida);
         }
         let mitad = (s / 2) as u32;
-        Ok((0u32..(1u32 << s)).filter(|m| m.count_ones() == mitad).collect())
+        Ok((0u32..(1u32 << s))
+            .filter(|m| m.count_ones() == mitad)
+            .collect())
     }
 
     /// Sharpe muestral (divisor T−1) o `None` si la varianza es degenerada.
@@ -477,7 +488,14 @@ pub mod estudio2 {
         let rango_oos = menores + (iguales + 1.0) / 2.0;
         let omega = rango_oos / (n as f64 + 1.0);
         let logit = (omega / (1.0 - omega)).ln();
-        Ok(EvalSplit { ganador, ganador_id: ids[ganador], empate_is, rango_oos, omega, logit })
+        Ok(EvalSplit {
+            ganador,
+            ganador_id: ids[ganador],
+            empate_is,
+            rango_oos,
+            omega,
+            logit,
+        })
     }
 
     /// Signo del logit decidido por el rango: inclusivo r ≤ (N+1)/2,
@@ -510,7 +528,11 @@ pub mod estudio2 {
     }
 
     /// CSCV con S bloques contiguos iguales y Sharpe de la unión (diseño v2:63-73).
-    pub fn cscv_pbo(matriz: &MatrizRetornos, ids: &[u32], s: usize) -> Result<ResultadoCscv, CausaNd> {
+    pub fn cscv_pbo(
+        matriz: &MatrizRetornos,
+        ids: &[u32],
+        s: usize,
+    ) -> Result<ResultadoCscv, CausaNd> {
         let series = matriz.por_politica()?;
         let n = series.len();
         if ids.len() != n {
@@ -545,15 +567,27 @@ pub mod estudio2 {
             let mut is = Vec::with_capacity(n);
             let mut oos = Vec::with_capacity(n);
             for serie in &series {
-                is.push(sharpe_muestral(&union(serie, mascara, true)).ok_or(CausaNd::VarianzaDegenerada)?);
-                oos.push(sharpe_muestral(&union(serie, mascara, false)).ok_or(CausaNd::VarianzaDegenerada)?);
+                is.push(
+                    sharpe_muestral(&union(serie, mascara, true))
+                        .ok_or(CausaNd::VarianzaDegenerada)?,
+                );
+                oos.push(
+                    sharpe_muestral(&union(serie, mascara, false))
+                        .ok_or(CausaNd::VarianzaDegenerada)?,
+                );
             }
-            splits.push(SplitCscv { mascara_is: mascara, eval: evaluar_split(&is, &oos, ids)? });
+            splits.push(SplitCscv {
+                mascara_is: mascara,
+                eval: evaluar_split(&is, &oos, ids)?,
+            });
         }
         let k = splits.len();
         let kf = k as f64;
         let contar = |inclusivo: bool| {
-            splits.iter().filter(|sp| lambda_no_positivo(sp.eval.rango_oos, n, inclusivo)).count() as f64
+            splits
+                .iter()
+                .filter(|sp| lambda_no_positivo(sp.eval.rango_oos, n, inclusivo))
+                .count() as f64
         };
         let mediana = splits
             .iter()
@@ -581,7 +615,10 @@ pub mod estudio2 {
     /// (Sharpe diario, σ× diaria) = (SR/√d, √(V/d)) (diseño v2:168).
     pub fn a_escala_diaria(e: &EscalaAnual) -> (f64, f64) {
         let d = e.dias_por_anio;
-        (e.sharpe_anual / d.sqrt(), (e.varianza_anual_sharpes / d).sqrt())
+        (
+            e.sharpe_anual / d.sqrt(),
+            (e.varianza_anual_sharpes / d).sqrt(),
+        )
     }
 
     /// SR₀(1) = 0; SR₀(n) = σ×[(1−γ)Φ⁻¹(1−1/n) + γΦ⁻¹(1−1/(e·n))] (diseño v2:84-87).
@@ -621,7 +658,14 @@ pub mod estudio2 {
     }
 
     /// DSR(n) = Φ((SR − SR₀(n))·√(T−1)/√q) (diseño v2:91).
-    pub fn dsr_publicado(sr: f64, sigma_x: f64, n: usize, t: usize, gamma3: f64, gamma4: f64) -> Result<Dsr, CausaNd> {
+    pub fn dsr_publicado(
+        sr: f64,
+        sigma_x: f64,
+        n: usize,
+        t: usize,
+        gamma3: f64,
+        gamma4: f64,
+    ) -> Result<Dsr, CausaNd> {
         if t < 2 {
             return Err(CausaNd::MuestraInsuficiente);
         }
@@ -635,7 +679,13 @@ pub mod estudio2 {
             return Err(CausaNd::QDegenerado);
         }
         let z = (sr - sr0) * ((t - 1) as f64).sqrt() / q.sqrt();
-        Ok(Dsr { n, sr0, z, q, prob: normal_cdf(z) })
+        Ok(Dsr {
+            n,
+            sr0,
+            z,
+            q,
+            prob: normal_cdf(z),
+        })
     }
 
     /// Momentos centrales con divisor T, curtosis de Pearson (diseño v2:77).
@@ -684,7 +734,16 @@ pub mod estudio2 {
             })
             .sum::<f64>()
             / tf;
-        Ok(MomentosPearson { t, media, s, sr, m2, gamma3, gamma4, q_identidad })
+        Ok(MomentosPearson {
+            t,
+            media,
+            s,
+            sr,
+            m2,
+            gamma3,
+            gamma4,
+            q_identidad,
+        })
     }
 
     /// q de una serie, N/D por degeneración bajo `Q_TOLERANCIA`.
@@ -717,7 +776,10 @@ pub mod estudio2 {
                 (c, norma)
             })
             .collect();
-        if centradas.iter().any(|(_, norma)| !(norma.is_finite() && *norma > 0.0)) {
+        if centradas
+            .iter()
+            .any(|(_, norma)| !(norma.is_finite() && *norma > 0.0))
+        {
             return Err(CausaNd::VarianzaDegenerada);
         }
         let mut suma = 0.0;
@@ -753,7 +815,11 @@ pub mod estudio2 {
         let mf = m as f64;
         let n_hat = rho + (1.0 - rho) * mf;
         let techo = (n_hat - TOL_TECHO_NEFF).ceil().clamp(1.0, mf);
-        Ok(NEfectivo { rho, n_hat, n_eff: techo as usize })
+        Ok(NEfectivo {
+            rho,
+            n_hat,
+            n_eff: techo as usize,
+        })
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -787,7 +853,8 @@ pub mod estudio2 {
     }
 
     pub fn evaluar_dsr(e: &EntradaDsr) -> ResultadoDsr {
-        let calcular = |n: usize, gamma4: f64| dsr_publicado(e.sr, e.sigma_x, n, e.t, e.gamma3, gamma4);
+        let calcular =
+            |n: usize, gamma4: f64| dsr_publicado(e.sr, e.sigma_x, n, e.t, e.gamma3, gamma4);
         let nominal = calcular(e.m, e.gamma4);
         let n_efectivo = numero_efectivo(e.rho, e.m);
         // Sin dependencia acreditada no se aplica descuento (diseño v2:95).
@@ -801,14 +868,26 @@ pub mod estudio2 {
         };
         // Escenario de Pearson γ₄ = 3 cuando la curtosis empírica es menor (v2:97).
         let sensibilidad = if e.gamma4 < 3.0 {
-            calcular(e.m, 3.0).ok().map(|nominal3| SensibilidadPearson3 {
-                nominal: nominal3,
-                efectivo: n_efectivo.as_ref().ok().and_then(|ne| calcular(ne.n_eff, 3.0).ok()),
-            })
+            calcular(e.m, 3.0)
+                .ok()
+                .map(|nominal3| SensibilidadPearson3 {
+                    nominal: nominal3,
+                    efectivo: n_efectivo
+                        .as_ref()
+                        .ok()
+                        .and_then(|ne| calcular(ne.n_eff, 3.0).ok()),
+                })
         } else {
             None
         };
-        ResultadoDsr { nominal, n_efectivo, efectivo, d, alta_dimension: e.m >= e.t, sensibilidad }
+        ResultadoDsr {
+            nominal,
+            n_efectivo,
+            efectivo,
+            d,
+            alta_dimension: e.m >= e.t,
+            sensibilidad,
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,7 +909,8 @@ pub mod estudio2 {
             Some(d) => d,
             None => return EstadoConjunto::Nd(CausaNd::DependenciaNoAcreditada),
         };
-        if !(d > d0) {
+        // Un NaN no supera nada.
+        if d.partial_cmp(&d0) != Some(std::cmp::Ordering::Greater) {
             return EstadoConjunto::NoSupera;
         }
         if let Some(sens) = &r.sensibilidad {
@@ -838,7 +918,7 @@ pub mod estudio2 {
                 Some(ef) => sens.nominal.prob.min(ef.prob),
                 None => return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis),
             };
-            if !(d3 > d0) {
+            if d3.partial_cmp(&d0) != Some(std::cmp::Ordering::Greater) {
                 return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis);
             }
         }
@@ -869,7 +949,11 @@ pub mod estudio2 {
     }
 
     /// Identidad, calendario, F, finitud, varianza y cardinalidades del banco.
-    pub fn validar_banco(b: &BancoSintetico, banco_esperado: u64, s: usize) -> Result<Cobertura, CausaNd> {
+    pub fn validar_banco(
+        b: &BancoSintetico,
+        banco_esperado: u64,
+        s: usize,
+    ) -> Result<Cobertura, CausaNd> {
         if b.id != banco_esperado {
             return Err(CausaNd::BancoAjeno);
         }
@@ -881,7 +965,10 @@ pub mod estudio2 {
         }
         let t = b.dias.len();
         let mut cardinalidades = [0usize; 2];
-        for (k, (matriz, ids)) in [(&b.cscv, &b.ids_politicas), (&b.dsr, &b.ids_dsr)].into_iter().enumerate() {
+        for (k, (matriz, ids)) in [(&b.cscv, &b.ids_politicas), (&b.dsr, &b.ids_dsr)]
+            .into_iter()
+            .enumerate()
+        {
             let series = matriz.por_politica()?;
             if series.len() != ids.len() || series.iter().any(|x| x.len() != t) {
                 return Err(CausaNd::GeometriaInvalida);
@@ -894,10 +981,16 @@ pub mod estudio2 {
             }
             cardinalidades[k] = series.len();
         }
-        if s == 0 || t % s != 0 {
+        if s == 0 || !t.is_multiple_of(s) {
             return Err(CausaNd::GeometriaInvalida);
         }
-        Ok(Cobertura { dias: t, bloques: s, n: cardinalidades[0], m: cardinalidades[1], completa: true })
+        Ok(Cobertura {
+            dias: t,
+            bloques: s,
+            n: cardinalidades[0],
+            m: cardinalidades[1],
+            completa: true,
+        })
     }
 
     /// σ× muestral (divisor M−1) de los Sharpes de las M columnas DSR.
@@ -958,7 +1051,10 @@ pub mod estudio2 {
         let cscv = cscv_pbo(&b.cscv, &b.ids_politicas, e.s_bloques);
         let momentos = match b.ids_dsr.iter().position(|&id| id == e.nominado) {
             None => Err(CausaNd::CandidatoAjeno),
-            Some(j) => b.dsr.por_politica().and_then(|series| momentos_pearson(&series[j])),
+            Some(j) => b
+                .dsr
+                .por_politica()
+                .and_then(|series| momentos_pearson(&series[j])),
         };
         let sigma_x = dispersion_transversal(&b.dsr);
         let dsr = match (&momentos, &sigma_x) {
@@ -976,7 +1072,14 @@ pub mod estudio2 {
         };
         let pbo = cscv.as_ref().ok().map(|c| c.pbo_inclusivo);
         let decision = calibration::decidir_sombra(par, pbo, dsr.as_ref());
-        ReciboSeleccion { cobertura, cscv, momentos, sigma_x, dsr, decision }
+        ReciboSeleccion {
+            cobertura,
+            cscv,
+            momentos,
+            sigma_x,
+            dsr,
+            decision,
+        }
     }
 
     // ---- Adaptador sintético en sombra (contrato 6, paridad del núcleo) ----
@@ -1039,12 +1142,20 @@ pub mod estudio2 {
         let _ = lector_f;
         let Some(observador) = observador else {
             // Observador desactivado: no se calcula nada y la decisión sale intacta.
-            return SalidaAdaptador { decision, recibo: None, fallo_observador: None };
+            return SalidaAdaptador {
+                decision,
+                recibo: None,
+                fallo_observador: None,
+            };
         };
         let recibo = calcular_recibo(&fuente.entrada(), par);
         // Un fallo, espera o saturación del observador se registra fuera de la decisión.
         let fallo_observador = observador.recibir(&recibo).err();
-        SalidaAdaptador { decision, recibo: Some(recibo), fallo_observador }
+        SalidaAdaptador {
+            decision,
+            recibo: Some(recibo),
+            fallo_observador,
+        }
     }
 
     /// Primer campo divergente entre la decisión sin y con observador.
@@ -1054,7 +1165,10 @@ pub mod estudio2 {
     }
 
     /// Paridad exacta; la primera divergencia aborta E2 (diseño v2:121).
-    pub fn verificar_paridad(sin: &DecisionVigente, con: &DecisionVigente) -> Result<(), Divergencia> {
+    pub fn verificar_paridad(
+        sin: &DecisionVigente,
+        con: &DecisionVigente,
+    ) -> Result<(), Divergencia> {
         let campo = if sin.nominado != con.nominado {
             "nominado"
         } else if sin.promueve != con.promueve {
