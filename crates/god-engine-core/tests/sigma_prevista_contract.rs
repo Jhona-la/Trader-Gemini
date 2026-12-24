@@ -1,9 +1,9 @@
 //! La σ prevista con velas de una hora llena las anclas de más de una hora sólo donde el banco espectral
 //! calla. Sin publicarla, el núcleo hace lo de siempre.
 use god_engine_core::GodEngineCore;
+use quantum_arena::GlobalArena;
 use quantum_arena::spectral_tape::ANCLAS_PRONOSTICO;
 use quantum_arena::state::SIGMA_PREVISTA_VIDA_MS;
-use quantum_arena::GlobalArena;
 use std::sync::atomic::Ordering::Relaxed;
 
 const T0: u64 = 1_700_000_000_000;

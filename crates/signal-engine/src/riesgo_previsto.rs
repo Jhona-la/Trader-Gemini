@@ -374,11 +374,14 @@ mod tests {
     fn un_susto_sube_la_prevision() {
         let mut m = mercado(5);
         let antes = prevision(&velas(&m), 0);
-        for t in HORAS - 3..HORAS {
-            for q in 0..3 {
-                m[0][q][t] *= if t % 2 == 0 { 1.05 } else { 0.95 };
+        for (q, serie) in m[0].iter_mut().take(4).enumerate() {
+            for (t, x) in serie.iter_mut().enumerate().skip(HORAS - 3) {
+                *x *= match (q, t % 2) {
+                    (3, _) => 10.0,
+                    (_, 0) => 1.05,
+                    _ => 0.95,
+                };
             }
-            m[0][3][t] *= 10.0;
         }
         let despues = prevision(&velas(&m), 0);
         let (antes, despues) = (antes[0].unwrap(), despues[0].unwrap());
