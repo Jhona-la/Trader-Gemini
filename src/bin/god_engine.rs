@@ -4293,6 +4293,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pesados quedan desconectados (documentado) — pero la mitad macro del
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
+    // El sentimiento por símbolo se pide para lo que se opera, no para todo el mercado.
+    let _ = omni_state_live
+        .roster
+        .set(symbols.iter().map(|s| s.to_uppercase()).collect());
     {
         // CORR-A1: los pollers omni reciben el venue del contexto sellado (no releen USE_TESTNET).
         let venue_omni = contexto_arranque.testnet();
@@ -6839,16 +6843,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    // QO-U2 — sentimiento de masas al registry (contrarian):
-                    // multitud muy long (L/S alto) o takers comprando
-                    // desesperadamente (ratio alto) = riesgo de squeeze.
-                    if let Ok(lsmap) = omni_for_funding.ls_account_by_symbol.read() {
-                        for (sym, _cid) in syms_oi.iter() {
-                            if let Some(r) = lsmap.get(sym) {
-                                arena_oi.registry.set_scoped(sym, "ls_account_ratio", *r);
-                            }
-                        }
-                    }
+                    // QO-U2 — takers comprando desesperadamente (ratio alto) al
+                    // registry (contrarian): riesgo de squeeze.
                     if let Ok(tkmap) = omni_for_funding.taker_ratio_by_symbol.read() {
                         for (sym, _cid) in syms_oi.iter() {
                             if let Some(r) = tkmap.get(sym) {
