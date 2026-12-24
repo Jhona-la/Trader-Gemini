@@ -269,6 +269,925 @@ pub fn edge_survives_multiplicity(returns: &[f64], n_trials: usize) -> Selection
     }
 }
 
+// ============================================================================
+// ESTUDIO 2 · CARRIL E1 · COMPUERTA PBO + SHARPE DEFLACTADO EN SOMBRA
+// ============================================================================
+// Diseño: `.agent_tx/diagnostics/auditoria_perdidas/codex_app_compuerta_pbo_dsr_v2.md`
+// (§2, líneas 63-97; contratos en 165-172). Pedido: `pedido_E1.md` §§2-7.
+//
+// Núcleo PURO: mismas entradas, mismas salidas. Sin I/O, sin reloj, sin azar
+// implícito, sin variables de entorno, sin estado global ni cachés. Todo entra
+// por parámetro o por estructuras inmutables. SOMBRA: nada de lo que sigue
+// bloquea, veta, dimensiona ni promueve; las protecciones contra la ruina y la
+// decisión vigente conservan su orden completo. El DSR heredado (arriba) no
+// cambia de semántica: de él sólo se reutilizan `normal_cdf`,
+// `inverse_normal_cdf` y `EULER_MASCHERONI`.
+
+/// Calibración pura del par de cortes (Clopper-Pearson, mínimos de diseño,
+/// ajuste y confirmación sobre bancos sintéticos inyectados).
+pub mod calibration;
+
+/// Cálculo del Estudio 2: CSCV/PBO, DSR publicado, momentos de Pearson, q,
+/// número efectivo, contrato de selección y adaptador sintético en sombra.
+pub mod estudio2 {
+    use super::calibration::{self, DecisionSombra, ParConfirmado};
+    use super::{inverse_normal_cdf, normal_cdf, EULER_MASCHERONI};
+
+    /// Causa estable de un resultado N/D. Un N/D nunca promueve.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CausaNd {
+        /// Dimensiones, orientación o bloques incompatibles.
+        GeometriaInvalida,
+        /// Algún retorno no es finito.
+        DatosNoFinitos,
+        /// Varianza nula o al límite de resolución.
+        VarianzaDegenerada,
+        /// Menos de dos candidatos comparables.
+        UnSoloCandidato,
+        /// Calendario con hueco, fecha repetida o desordenada.
+        HuecoCalendario,
+        /// La ventana toca o cruza la partición F sellada.
+        CruzaVentanaF,
+        /// El nominado no pertenece al banco.
+        CandidatoAjeno,
+        /// El banco no es el esperado (identidad o hash ajeno).
+        BancoAjeno,
+        /// q no es finito y positivo por encima de la tolerancia registrada.
+        QDegenerado,
+        /// Correlación media negativa: sin descuento, N/D conjunto.
+        DependenciaNegativa,
+        /// Dependencia no finita o fuera de [−1, 1].
+        DependenciaNoAcreditada,
+        /// La conjunción supera el corte sólo con la curtosis empírica < 3.
+        SensibilidadCurtosis,
+        /// Sin par de cortes confirmado por calibración.
+        SinParConfirmado,
+        /// Alguna métrica necesaria para la decisión es N/D.
+        MetricaNd,
+        /// Muestra por debajo del mínimo de diseño o del cálculo.
+        MuestraInsuficiente,
+        /// La cota superior de falsa promoción rebasa el límite.
+        FalsaPromocionNoAcotada,
+        /// La cota inferior de potencia no alcanza el mínimo.
+        PotenciaNoConfirmada,
+        /// Bancos de ajuste y confirmación no independientes.
+        BancosNoIndependientes,
+        /// Una familia aparece más de una vez en un banco.
+        FamiliaRepetida,
+        /// Ningún par de la rejilla cumple falsa promoción y potencia.
+        SinSolucionDeAjuste,
+    }
+
+    /// Tolerancia registrada para declarar q degenerado (diseño v2:97).
+    pub const Q_TOLERANCIA: f64 = 1e-12;
+    /// Tolerancia relativa de varianza degenerada: s ≤ TOL·|media| o s = 0.
+    pub const TOL_VARIANZA_RELATIVA: f64 = 1e-12;
+    /// Holgura del techo de n_eff frente al redondeo binario (diseño v2:82).
+    pub const TOL_TECHO_NEFF: f64 = 1e-9;
+
+    /// Orientación EXPLÍCITA de la matriz (diseño v2:57, QODER C3).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Orientacion {
+        /// Filas = observaciones diarias (T), columnas = políticas (N).
+        FilasSonTiempo,
+        /// Filas = políticas (N), columnas = observaciones diarias (T).
+        FilasSonPoliticas,
+    }
+
+    /// Matriz de retornos en orden de filas con su orientación declarada.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct MatrizRetornos {
+        pub datos: Vec<f64>,
+        pub filas: usize,
+        pub columnas: usize,
+        pub orientacion: Orientacion,
+    }
+
+    impl MatrizRetornos {
+        /// Series por política (N vectores de largo T) según la orientación.
+        pub fn por_politica(&self) -> Result<Vec<Vec<f64>>, CausaNd> {
+            if self.filas == 0
+                || self.columnas == 0
+                || self.datos.len() != self.filas * self.columnas
+            {
+                return Err(CausaNd::GeometriaInvalida);
+            }
+            if self.datos.iter().any(|v| !v.is_finite()) {
+                return Err(CausaNd::DatosNoFinitos);
+            }
+            let series = match self.orientacion {
+                Orientacion::FilasSonTiempo => (0..self.columnas)
+                    .map(|j| {
+                        (0..self.filas)
+                            .map(|t| self.datos[t * self.columnas + j])
+                            .collect()
+                    })
+                    .collect(),
+                Orientacion::FilasSonPoliticas => self
+                    .datos
+                    .chunks(self.columnas)
+                    .map(|fila| fila.to_vec())
+                    .collect(),
+            };
+            Ok(series)
+        }
+    }
+
+    /// Coeficiente binomial exacto en u64 (0 si k > n).
+    pub fn binomial(n: u64, k: u64) -> u64 {
+        if k > n {
+            return 0;
+        }
+        let k = k.min(n - k);
+        let mut acc: u128 = 1;
+        for i in 0..k {
+            acc = acc * u128::from(n - i) / u128::from(i + 1);
+        }
+        u64::try_from(acc).unwrap_or(u64::MAX)
+    }
+
+    /// Tope de bloques enumerables con máscaras de 32 bits.
+    pub const S_MAXIMO: usize = 30;
+
+    /// Máscaras de bloques IS de las combinaciones dirigidas de S/2 bloques,
+    /// en orden ascendente; el OOS es el complemento (diseño v2:65).
+    pub fn combinaciones_dirigidas(s: usize) -> Result<Vec<u32>, CausaNd> {
+        if s < 2 || !s.is_multiple_of(2) || s > S_MAXIMO {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let mitad = (s / 2) as u32;
+        Ok((0u32..(1u32 << s))
+            .filter(|m| m.count_ones() == mitad)
+            .collect())
+    }
+
+    /// Sharpe muestral (divisor T−1) o `None` si la varianza es degenerada.
+    fn sharpe_muestral(x: &[f64]) -> Option<f64> {
+        if x.len() < 2 {
+            return None;
+        }
+        let n = x.len() as f64;
+        let media = x.iter().sum::<f64>() / n;
+        let s = (x.iter().map(|v| (v - media) * (v - media)).sum::<f64>() / (n - 1.0)).sqrt();
+        if !s.is_finite() || s == 0.0 || s <= TOL_VARIANZA_RELATIVA * media.abs() {
+            return None;
+        }
+        Some(media / s)
+    }
+
+    /// Veces que cada bloque aparece en IS a lo largo de las combinaciones.
+    pub fn cobertura_de_bloques(s: usize) -> Result<Vec<u64>, CausaNd> {
+        let mut veces = vec![0u64; s];
+        for mascara in combinaciones_dirigidas(s)? {
+            for (b, v) in veces.iter_mut().enumerate() {
+                if (mascara >> b) & 1 == 1 {
+                    *v += 1;
+                }
+            }
+        }
+        Ok(veces)
+    }
+
+    /// Evaluación de un split: ganador IS y su rango OOS.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct EvalSplit {
+        pub ganador: usize,
+        pub ganador_id: u32,
+        pub empate_is: bool,
+        pub rango_oos: f64,
+        pub omega: f64,
+        pub logit: f64,
+    }
+
+    /// Ganador IS por máximo con desempate por ID ascendente; rango OOS de
+    /// peor a mejor con rango medio en empate; ω = r/(N+1), λ = ln(ω/(1−ω)).
+    pub fn evaluar_split(is: &[f64], oos: &[f64], ids: &[u32]) -> Result<EvalSplit, CausaNd> {
+        let n = ids.len();
+        if n < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        if is.len() != n || oos.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if is.iter().chain(oos.iter()).any(|v| !v.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let mut ganador = 0usize;
+        for j in 1..n {
+            let mejor = is[j] > is[ganador];
+            let empata_con_id_menor = is[j] == is[ganador] && ids[j] < ids[ganador];
+            if mejor || empata_con_id_menor {
+                ganador = j;
+            }
+        }
+        let empate_is = (0..n).any(|j| j != ganador && is[j] == is[ganador]);
+        let w = oos[ganador];
+        let menores = oos.iter().filter(|&&v| v < w).count() as f64;
+        let iguales = oos.iter().filter(|&&v| v == w).count() as f64;
+        // Rango de peor a mejor con rango medio: L + (E + 1)/2.
+        let rango_oos = menores + (iguales + 1.0) / 2.0;
+        let omega = rango_oos / (n as f64 + 1.0);
+        let logit = (omega / (1.0 - omega)).ln();
+        Ok(EvalSplit {
+            ganador,
+            ganador_id: ids[ganador],
+            empate_is,
+            rango_oos,
+            omega,
+            logit,
+        })
+    }
+
+    /// Signo del logit decidido por el rango: inclusivo r ≤ (N+1)/2,
+    /// estricto r < (N+1)/2 (diseño v2:73).
+    pub fn lambda_no_positivo(rango: f64, n: usize, inclusivo: bool) -> bool {
+        let doble = 2.0 * rango;
+        let centro = n as f64 + 1.0;
+        if inclusivo {
+            doble <= centro
+        } else {
+            doble < centro
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SplitCscv {
+        pub mascara_is: u32,
+        pub eval: EvalSplit,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ResultadoCscv {
+        pub k_esperado: usize,
+        pub k_valido: usize,
+        pub pbo_inclusivo: f64,
+        pub pbo_estricto: f64,
+        pub frecuencia_mediana: f64,
+        pub empates_is: usize,
+        pub splits: Vec<SplitCscv>,
+    }
+
+    /// CSCV con S bloques contiguos iguales y Sharpe de la unión (diseño v2:63-73).
+    pub fn cscv_pbo(
+        matriz: &MatrizRetornos,
+        ids: &[u32],
+        s: usize,
+    ) -> Result<ResultadoCscv, CausaNd> {
+        let series = matriz.por_politica()?;
+        let n = series.len();
+        if ids.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if n < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let mut ordenados = ids.to_vec();
+        ordenados.sort_unstable();
+        ordenados.dedup();
+        if ordenados.len() != n {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let t = series[0].len();
+        if s == 0 || t % s != 0 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let largo = t / s;
+        if largo * (s / 2) < 2 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        let mascaras = combinaciones_dirigidas(s)?;
+        let union = |serie: &[f64], mascara: u32, dentro: bool| -> Vec<f64> {
+            (0..s)
+                .filter(|&b| ((mascara >> b) & 1 == 1) == dentro)
+                .flat_map(|b| serie[b * largo..(b + 1) * largo].iter().copied())
+                .collect()
+        };
+        let mut splits = Vec::with_capacity(mascaras.len());
+        for &mascara in &mascaras {
+            let mut is = Vec::with_capacity(n);
+            let mut oos = Vec::with_capacity(n);
+            for serie in &series {
+                is.push(
+                    sharpe_muestral(&union(serie, mascara, true))
+                        .ok_or(CausaNd::VarianzaDegenerada)?,
+                );
+                oos.push(
+                    sharpe_muestral(&union(serie, mascara, false))
+                        .ok_or(CausaNd::VarianzaDegenerada)?,
+                );
+            }
+            splits.push(SplitCscv {
+                mascara_is: mascara,
+                eval: evaluar_split(&is, &oos, ids)?,
+            });
+        }
+        let k = splits.len();
+        let kf = k as f64;
+        let contar = |inclusivo: bool| {
+            splits
+                .iter()
+                .filter(|sp| lambda_no_positivo(sp.eval.rango_oos, n, inclusivo))
+                .count() as f64
+        };
+        let mediana = splits
+            .iter()
+            .filter(|sp| 2.0 * sp.eval.rango_oos == n as f64 + 1.0)
+            .count() as f64;
+        Ok(ResultadoCscv {
+            k_esperado: usize::try_from(binomial(s as u64, (s / 2) as u64)).unwrap_or(usize::MAX),
+            k_valido: k,
+            pbo_inclusivo: contar(true) / kf,
+            pbo_estricto: contar(false) / kf,
+            frecuencia_mediana: mediana / kf,
+            empates_is: splits.iter().filter(|sp| sp.eval.empate_is).count(),
+            splits,
+        })
+    }
+
+    /// Escala anual declarada de un caso del artículo.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct EscalaAnual {
+        pub sharpe_anual: f64,
+        pub varianza_anual_sharpes: f64,
+        pub dias_por_anio: f64,
+    }
+
+    /// (Sharpe diario, σ× diaria) = (SR/√d, √(V/d)) (diseño v2:168).
+    pub fn a_escala_diaria(e: &EscalaAnual) -> (f64, f64) {
+        let d = e.dias_por_anio;
+        (
+            e.sharpe_anual / d.sqrt(),
+            (e.varianza_anual_sharpes / d).sqrt(),
+        )
+    }
+
+    /// SR₀(1) = 0; SR₀(n) = σ×[(1−γ)Φ⁻¹(1−1/n) + γΦ⁻¹(1−1/(e·n))] (diseño v2:84-87).
+    pub fn sr0_esperado_max(n: usize, sigma_x: f64) -> Result<f64, CausaNd> {
+        if !sigma_x.is_finite() || sigma_x < 0.0 {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        match n {
+            0 => Err(CausaNd::GeometriaInvalida),
+            1 => Ok(0.0),
+            _ => {
+                let nf = n as f64;
+                let z1 = inverse_normal_cdf(1.0 - 1.0 / nf);
+                let z2 = inverse_normal_cdf(1.0 - 1.0 / (std::f64::consts::E * nf));
+                let sr0 = sigma_x * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2);
+                if sr0.is_finite() {
+                    Ok(sr0)
+                } else {
+                    Err(CausaNd::DatosNoFinitos)
+                }
+            }
+        }
+    }
+
+    /// q = 1 − γ₃·SR + (γ₄−1)/4·SR² (diseño v2:90).
+    pub fn q_desde_momentos(sr: f64, gamma3: f64, gamma4: f64) -> f64 {
+        1.0 - gamma3 * sr + (gamma4 - 1.0) / 4.0 * sr * sr
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Dsr {
+        pub n: usize,
+        pub sr0: f64,
+        pub z: f64,
+        pub q: f64,
+        pub prob: f64,
+    }
+
+    /// DSR(n) = Φ((SR − SR₀(n))·√(T−1)/√q) (diseño v2:91).
+    pub fn dsr_publicado(
+        sr: f64,
+        sigma_x: f64,
+        n: usize,
+        t: usize,
+        gamma3: f64,
+        gamma4: f64,
+    ) -> Result<Dsr, CausaNd> {
+        if t < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        if !(sr.is_finite() && gamma3.is_finite() && gamma4.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let sr0 = sr0_esperado_max(n, sigma_x)?;
+        let q = q_desde_momentos(sr, gamma3, gamma4);
+        // Sin piso de curtosis ni de q (diseño v2:23, v2:97).
+        if !(q.is_finite() && q > Q_TOLERANCIA) {
+            return Err(CausaNd::QDegenerado);
+        }
+        let z = (sr - sr0) * ((t - 1) as f64).sqrt() / q.sqrt();
+        Ok(Dsr {
+            n,
+            sr0,
+            z,
+            q,
+            prob: normal_cdf(z),
+        })
+    }
+
+    /// Momentos centrales con divisor T, curtosis de Pearson (diseño v2:77).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct MomentosPearson {
+        pub t: usize,
+        pub media: f64,
+        /// Desviación muestral con divisor T−1.
+        pub s: f64,
+        pub sr: f64,
+        pub m2: f64,
+        pub gamma3: f64,
+        pub gamma4: f64,
+        /// q por la identidad (1/T)Σ[z − SR/2·(z²−1)]² (diseño v2:97).
+        pub q_identidad: f64,
+    }
+
+    pub fn momentos_pearson(x: &[f64]) -> Result<MomentosPearson, CausaNd> {
+        if x.len() < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(CausaNd::DatosNoFinitos);
+        }
+        let t = x.len();
+        let tf = t as f64;
+        let media = x.iter().sum::<f64>() / tf;
+        let suma2: f64 = x.iter().map(|v| (v - media).powi(2)).sum();
+        let m2 = suma2 / tf;
+        let s = (suma2 / (tf - 1.0)).sqrt();
+        if !s.is_finite() || s == 0.0 || s <= TOL_VARIANZA_RELATIVA * media.abs() {
+            return Err(CausaNd::VarianzaDegenerada);
+        }
+        let m3 = x.iter().map(|v| (v - media).powi(3)).sum::<f64>() / tf;
+        let m4 = x.iter().map(|v| (v - media).powi(4)).sum::<f64>() / tf;
+        let gamma3 = m3 / m2.powf(1.5);
+        let gamma4 = m4 / (m2 * m2);
+        let sr = media / s;
+        let raiz_m2 = m2.sqrt();
+        let q_identidad = x
+            .iter()
+            .map(|v| {
+                let z = (v - media) / raiz_m2;
+                let u = z - 0.5 * sr * (z * z - 1.0);
+                u * u
+            })
+            .sum::<f64>()
+            / tf;
+        Ok(MomentosPearson {
+            t,
+            media,
+            s,
+            sr,
+            m2,
+            gamma3,
+            gamma4,
+            q_identidad,
+        })
+    }
+
+    /// q de una serie, N/D por degeneración bajo `Q_TOLERANCIA`.
+    pub fn q_de_serie(x: &[f64]) -> Result<f64, CausaNd> {
+        let m = momentos_pearson(x)?;
+        if m.q_identidad.is_finite() && m.q_identidad > Q_TOLERANCIA {
+            Ok(m.q_identidad)
+        } else {
+            Err(CausaNd::QDegenerado)
+        }
+    }
+
+    /// Correlación media de Pearson entre pares de columnas (diseño v2:80).
+    pub fn rho_medio(m: &MatrizRetornos) -> Result<f64, CausaNd> {
+        let series = m.por_politica()?;
+        let k = series.len();
+        if k < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let t = series[0].len();
+        if t < 2 {
+            return Err(CausaNd::MuestraInsuficiente);
+        }
+        let centradas: Vec<(Vec<f64>, f64)> = series
+            .iter()
+            .map(|x| {
+                let media = x.iter().sum::<f64>() / t as f64;
+                let c: Vec<f64> = x.iter().map(|v| v - media).collect();
+                let norma = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+                (c, norma)
+            })
+            .collect();
+        if centradas
+            .iter()
+            .any(|(_, norma)| !(norma.is_finite() && *norma > 0.0))
+        {
+            return Err(CausaNd::VarianzaDegenerada);
+        }
+        let mut suma = 0.0;
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let (a, na) = &centradas[i];
+                let (b, nb) = &centradas[j];
+                let cov: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                suma += cov / (na * nb);
+            }
+        }
+        Ok(2.0 * suma / (k * (k - 1)) as f64)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct NEfectivo {
+        pub rho: f64,
+        pub n_hat: f64,
+        pub n_eff: usize,
+    }
+
+    /// N̂ = ρ̄ + (1−ρ̄)M, n_eff = ⌈N̂⌉ (diseño v2:81-82).
+    pub fn numero_efectivo(rho: f64, m: usize) -> Result<NEfectivo, CausaNd> {
+        if m == 0 {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        if !rho.is_finite() || rho > 1.0 || rho < -1.0 {
+            return Err(CausaNd::DependenciaNoAcreditada);
+        }
+        if rho < 0.0 {
+            return Err(CausaNd::DependenciaNegativa);
+        }
+        let mf = m as f64;
+        let n_hat = rho + (1.0 - rho) * mf;
+        let techo = (n_hat - TOL_TECHO_NEFF).ceil().clamp(1.0, mf);
+        Ok(NEfectivo {
+            rho,
+            n_hat,
+            n_eff: techo as usize,
+        })
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct EntradaDsr {
+        pub sr: f64,
+        pub sigma_x: f64,
+        pub m: usize,
+        pub rho: f64,
+        pub t: usize,
+        pub gamma3: f64,
+        pub gamma4: f64,
+    }
+
+    /// Escenario de Pearson γ₄ = 3 cuando la curtosis empírica es menor.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SensibilidadPearson3 {
+        pub nominal: Dsr,
+        pub efectivo: Option<Dsr>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ResultadoDsr {
+        pub nominal: Result<Dsr, CausaNd>,
+        pub n_efectivo: Result<NEfectivo, CausaNd>,
+        pub efectivo: Option<Dsr>,
+        /// d = min(DSR(M), DSR(n_eff)) si ambos son válidos.
+        pub d: Option<f64>,
+        /// M ≥ T: alta dimensión, requiere justificación en calibración.
+        pub alta_dimension: bool,
+        pub sensibilidad: Option<SensibilidadPearson3>,
+    }
+
+    pub fn evaluar_dsr(e: &EntradaDsr) -> ResultadoDsr {
+        let calcular =
+            |n: usize, gamma4: f64| dsr_publicado(e.sr, e.sigma_x, n, e.t, e.gamma3, gamma4);
+        let nominal = calcular(e.m, e.gamma4);
+        let n_efectivo = numero_efectivo(e.rho, e.m);
+        // Sin dependencia acreditada no se aplica descuento (diseño v2:95).
+        let efectivo = match (&nominal, &n_efectivo) {
+            (Ok(_), Ok(ne)) => calcular(ne.n_eff, e.gamma4).ok(),
+            _ => None,
+        };
+        let d = match (&nominal, &efectivo) {
+            (Ok(a), Some(b)) => Some(a.prob.min(b.prob)),
+            _ => None,
+        };
+        // Escenario de Pearson γ₄ = 3 cuando la curtosis empírica es menor (v2:97).
+        let sensibilidad = if e.gamma4 < 3.0 {
+            calcular(e.m, 3.0)
+                .ok()
+                .map(|nominal3| SensibilidadPearson3 {
+                    nominal: nominal3,
+                    efectivo: n_efectivo
+                        .as_ref()
+                        .ok()
+                        .and_then(|ne| calcular(ne.n_eff, 3.0).ok()),
+                })
+        } else {
+            None
+        };
+        ResultadoDsr {
+            nominal,
+            n_efectivo,
+            efectivo,
+            d,
+            alta_dimension: e.m >= e.t,
+            sensibilidad,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EstadoConjunto {
+        Supera,
+        NoSupera,
+        Nd(CausaNd),
+    }
+
+    /// Conjunción d > d₀ con ambos DSR válidos y regla de sensibilidad (diseño v2:97).
+    pub fn decidir_dsr(r: &ResultadoDsr, d0: f64) -> EstadoConjunto {
+        if let Err(c) = r.nominal {
+            return EstadoConjunto::Nd(c);
+        }
+        if let Err(c) = r.n_efectivo {
+            return EstadoConjunto::Nd(c);
+        }
+        let d = match r.d {
+            Some(d) => d,
+            None => return EstadoConjunto::Nd(CausaNd::DependenciaNoAcreditada),
+        };
+        // Un NaN no supera nada.
+        if d.partial_cmp(&d0) != Some(std::cmp::Ordering::Greater) {
+            return EstadoConjunto::NoSupera;
+        }
+        if let Some(sens) = &r.sensibilidad {
+            let d3 = match sens.efectivo {
+                Some(ef) => sens.nominal.prob.min(ef.prob),
+                None => return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis),
+            };
+            if d3.partial_cmp(&d0) != Some(std::cmp::Ordering::Greater) {
+                return EstadoConjunto::Nd(CausaNd::SensibilidadCurtosis);
+            }
+        }
+        EstadoConjunto::Supera
+    }
+
+    /// Banco sintético inyectado: identidad, calendario UTC y matrices.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct BancoSintetico {
+        pub id: u64,
+        pub ids_politicas: Vec<u32>,
+        /// Días UTC consecutivos de la ventana D.
+        pub dias: Vec<u32>,
+        /// Primer día de la partición F sellada.
+        pub f_inicio: u32,
+        pub cscv: MatrizRetornos,
+        pub dsr: MatrizRetornos,
+        pub ids_dsr: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Cobertura {
+        pub dias: usize,
+        pub bloques: usize,
+        pub n: usize,
+        pub m: usize,
+        pub completa: bool,
+    }
+
+    /// Identidad, calendario, F, finitud, varianza y cardinalidades del banco.
+    pub fn validar_banco(
+        b: &BancoSintetico,
+        banco_esperado: u64,
+        s: usize,
+    ) -> Result<Cobertura, CausaNd> {
+        if b.id != banco_esperado {
+            return Err(CausaNd::BancoAjeno);
+        }
+        if b.dias.is_empty() || b.dias.windows(2).any(|w| w[0].checked_add(1) != Some(w[1])) {
+            return Err(CausaNd::HuecoCalendario);
+        }
+        if b.dias.iter().any(|&d| d >= b.f_inicio) {
+            return Err(CausaNd::CruzaVentanaF);
+        }
+        let t = b.dias.len();
+        let mut cardinalidades = [0usize; 2];
+        for (k, (matriz, ids)) in [(&b.cscv, &b.ids_politicas), (&b.dsr, &b.ids_dsr)]
+            .into_iter()
+            .enumerate()
+        {
+            let series = matriz.por_politica()?;
+            if series.len() != ids.len() || series.iter().any(|x| x.len() != t) {
+                return Err(CausaNd::GeometriaInvalida);
+            }
+            if series.len() < 2 {
+                return Err(CausaNd::UnSoloCandidato);
+            }
+            if series.iter().any(|x| sharpe_muestral(x).is_none()) {
+                return Err(CausaNd::VarianzaDegenerada);
+            }
+            cardinalidades[k] = series.len();
+        }
+        if s == 0 || !t.is_multiple_of(s) {
+            return Err(CausaNd::GeometriaInvalida);
+        }
+        Ok(Cobertura {
+            dias: t,
+            bloques: s,
+            n: cardinalidades[0],
+            m: cardinalidades[1],
+            completa: true,
+        })
+    }
+
+    /// σ× muestral (divisor M−1) de los Sharpes de las M columnas DSR.
+    fn dispersion_transversal(m: &MatrizRetornos) -> Result<f64, CausaNd> {
+        let series = m.por_politica()?;
+        if series.len() < 2 {
+            return Err(CausaNd::UnSoloCandidato);
+        }
+        let mut sharpes = Vec::with_capacity(series.len());
+        for x in &series {
+            sharpes.push(momentos_pearson(x)?.sr);
+        }
+        let k = sharpes.len() as f64;
+        let media = sharpes.iter().sum::<f64>() / k;
+        let var = sharpes.iter().map(|v| (v - media).powi(2)).sum::<f64>() / (k - 1.0);
+        let sx = var.sqrt();
+        if sx.is_finite() {
+            Ok(sx)
+        } else {
+            Err(CausaNd::DatosNoFinitos)
+        }
+    }
+
+    /// Entradas del contrato de selección (pedido_E1 §3.3).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntradaSeleccion {
+        pub banco: BancoSintetico,
+        pub banco_esperado: u64,
+        pub s_bloques: usize,
+        pub nominado: u32,
+    }
+
+    /// Salidas del contrato de selección (pedido_E1 §3.3).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ReciboSeleccion {
+        pub cobertura: Result<Cobertura, CausaNd>,
+        pub cscv: Result<ResultadoCscv, CausaNd>,
+        pub momentos: Result<MomentosPearson, CausaNd>,
+        pub sigma_x: Result<f64, CausaNd>,
+        pub dsr: Option<ResultadoDsr>,
+        pub decision: DecisionSombra,
+    }
+
+    /// Recibo puro del contrato de selección. Sin par confirmado: N/D.
+    pub fn calcular_recibo(e: &EntradaSeleccion, par: Option<&ParConfirmado>) -> ReciboSeleccion {
+        let b = &e.banco;
+        let cobertura = validar_banco(b, e.banco_esperado, e.s_bloques);
+        if let Err(c) = cobertura {
+            return ReciboSeleccion {
+                cobertura,
+                cscv: Err(c),
+                momentos: Err(c),
+                sigma_x: Err(c),
+                dsr: None,
+                decision: calibration::decidir_sombra(par, None, None),
+            };
+        }
+        let cscv = cscv_pbo(&b.cscv, &b.ids_politicas, e.s_bloques);
+        let momentos = match b.ids_dsr.iter().position(|&id| id == e.nominado) {
+            None => Err(CausaNd::CandidatoAjeno),
+            Some(j) => b
+                .dsr
+                .por_politica()
+                .and_then(|series| momentos_pearson(&series[j])),
+        };
+        let sigma_x = dispersion_transversal(&b.dsr);
+        let dsr = match (&momentos, &sigma_x) {
+            (Ok(mo), Ok(sx)) => Some(evaluar_dsr(&EntradaDsr {
+                sr: mo.sr,
+                sigma_x: *sx,
+                m: b.ids_dsr.len(),
+                // Una ρ̄ no calculable queda como dependencia no acreditada.
+                rho: rho_medio(&b.dsr).unwrap_or(f64::NAN),
+                t: mo.t,
+                gamma3: mo.gamma3,
+                gamma4: mo.gamma4,
+            })),
+            _ => None,
+        };
+        let pbo = cscv.as_ref().ok().map(|c| c.pbo_inclusivo);
+        let decision = calibration::decidir_sombra(par, pbo, dsr.as_ref());
+        ReciboSeleccion {
+            cobertura,
+            cscv,
+            momentos,
+            sigma_x,
+            dsr,
+            decision,
+        }
+    }
+
+    // ---- Adaptador sintético en sombra (contrato 6, paridad del núcleo) ----
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Publicacion {
+        Ninguna,
+        Publicar(u32),
+        Recargar,
+    }
+
+    /// Decisión vigente que el adaptador debe devolver intacta.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DecisionVigente {
+        pub nominado: Option<u32>,
+        pub promueve: bool,
+        pub vetos: Vec<&'static str>,
+        pub causas: Vec<&'static str>,
+        pub fallback: Option<u32>,
+        pub publicacion: Publicacion,
+    }
+
+    /// Fuente inyectada de la entrada del contrato (banco sintético).
+    pub trait FuenteSintetica {
+        fn entrada(&self) -> EntradaSeleccion;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FalloObservador {
+        Saturado,
+        Fallido,
+    }
+
+    /// Observador inyectado que recibe el recibo de sombra.
+    pub trait Observador {
+        fn recibir(&mut self, recibo: &ReciboSeleccion) -> Result<(), FalloObservador>;
+    }
+
+    /// Lector inyectado de la partición F. E1 nunca lo invoca: F está sellada.
+    pub trait LectorVentanaF {
+        fn leer(&self, dia: u32) -> Option<f64>;
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SalidaAdaptador {
+        pub decision: DecisionVigente,
+        pub recibo: Option<ReciboSeleccion>,
+        pub fallo_observador: Option<FalloObservador>,
+    }
+
+    /// Adjunta el recibo de sombra sin tocar la decisión vigente.
+    pub fn adaptador_sombra(
+        decision: DecisionVigente,
+        fuente: &dyn FuenteSintetica,
+        observador: Option<&mut dyn Observador>,
+        par: Option<&ParConfirmado>,
+        lector_f: &dyn LectorVentanaF,
+    ) -> SalidaAdaptador {
+        // F está sellada: el lector se recibe para atestiguar que no se usa.
+        let _ = lector_f;
+        let Some(observador) = observador else {
+            // Observador desactivado: no se calcula nada y la decisión sale intacta.
+            return SalidaAdaptador {
+                decision,
+                recibo: None,
+                fallo_observador: None,
+            };
+        };
+        let recibo = calcular_recibo(&fuente.entrada(), par);
+        // Un fallo, espera o saturación del observador se registra fuera de la decisión.
+        let fallo_observador = observador.recibir(&recibo).err();
+        SalidaAdaptador {
+            decision,
+            recibo: Some(recibo),
+            fallo_observador,
+        }
+    }
+
+    /// Primer campo divergente entre la decisión sin y con observador.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Divergencia {
+        pub campo: &'static str,
+    }
+
+    /// Paridad exacta; la primera divergencia aborta E2 (diseño v2:121).
+    pub fn verificar_paridad(
+        sin: &DecisionVigente,
+        con: &DecisionVigente,
+    ) -> Result<(), Divergencia> {
+        let campo = if sin.nominado != con.nominado {
+            "nominado"
+        } else if sin.promueve != con.promueve {
+            "promueve"
+        } else if sin.vetos != con.vetos {
+            "vetos"
+        } else if sin.causas != con.causas {
+            "causas"
+        } else if sin.fallback != con.fallback {
+            "fallback"
+        } else if sin.publicacion != con.publicacion {
+            "publicacion"
+        } else {
+            return Ok(());
+        };
+        Err(Divergencia { campo })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
