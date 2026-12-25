@@ -273,7 +273,8 @@ fn precio_y_lado_pasivo_identifican_la_ejecucion() {
     foto(&mut libro, 120, datos);
     let flujo = libro.leer(fin).unwrap().flujo;
     assert_eq!(flujo[0].unwrap().retirada, 6.0);
-    assert_eq!(flujo[1].unwrap().retirada, 4.0);
+    // Faltan 6: dos se ejecutan aquí y otra un milisegundo después de la foto anterior (con_cinta).
+    assert_eq!(flujo[1].unwrap().retirada, 3.0);
 }
 
 #[test]
