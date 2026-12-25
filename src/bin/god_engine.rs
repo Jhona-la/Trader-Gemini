@@ -686,6 +686,9 @@ fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
         "TG_OBJETIVO_PACIENTE",
         "TG_DIRECCION_SEIS",
         "TG_CONGELAR_DESCUADRE",
+        "TG_KELLY_PRECIO_REAL",
+        "TG_PUERTA_LIBRO",
+        "TG_PAREDES",
     ]
     .map(|n| {
         let v = valor(n).filter(|v| !v.is_empty()).unwrap_or("no".into());
@@ -1956,13 +1959,17 @@ struct CierreEnCurso {
 }
 
 impl CierreEnCurso {
-    /// Sólo para cierres inmediatos. Un objetivo en el libro necesita un final explícito.
+    /// Un cierre inmediato no tarda más. Un objetivo en el libro espera su final, pero tras un reinicio puede que
+    /// nadie lo cuente: a la semana vale lo que se llenó.
     const ESPERA_MS: u64 = 3_600_000;
+    const SEMANA_MS: u64 = 7 * 86_400_000;
 
     fn acabada(&self, ahora_ms: u64) -> bool {
-        self.llena
-            || (self.objetivo_paciente.is_none()
-                && ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS)
+        let espera = match self.objetivo_paciente {
+            Some(_) => Self::SEMANA_MS,
+            None => Self::ESPERA_MS,
+        };
+        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= espera
     }
 }
 
@@ -1975,6 +1982,19 @@ impl CierresContados {
         neto: Option<f64>,
         ahora_ms: u64,
     ) -> bool {
+        // Un aviso con número y sin hora se perdería por viejo, y uno con una hora que no ha llegado dejaría fuera
+        // todos los siguientes. Los dos cuentan como de ahora.
+        let corregido;
+        let sin_hora = c.ts_ms == 0 || c.ts_ms > ahora_ms.saturating_add(86_400_000);
+        let c = if sin_hora && c.id_orden != 0 && c.id_operacion != 0 {
+            corregido = execution_engine::trade_accounting::BracketClose {
+                ts_ms: ahora_ms,
+                ..c.clone()
+            };
+            &corregido
+        } else {
+            c
+        };
         let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
         let nueva = match neto {
             Some(_) => self.admitir(c),
@@ -12739,6 +12759,35 @@ mod tests {
         assert!(o.acabadas(tarde).is_empty());
     }
 
+    /// El caso que debe fallar: un aviso con la hora de dentro de un año no puede dejar fuera los de hoy.
+    #[test]
+    fn una_hora_que_falta_o_que_no_ha_llegado_no_deja_fuera_a_nadie() {
+        const DIA: u64 = 86_400_000;
+        let hoy = 20_000 * DIA;
+        let mut o = CierresContados::default();
+        assert!(o.apunta(&ejecucion(7, 1, hoy), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 2, 0), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 3, hoy + 365 * DIA), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 4, hoy), Some(1.0), hoy));
+        for i in 1..=4 {
+            assert!(
+                !o.apunta(&ejecucion(7, i, hoy), Some(1.0), hoy),
+                "{i} repetida"
+            );
+        }
+    }
+
+    #[test]
+    fn un_objetivo_del_que_nadie_sabe_el_final_cuenta_a_la_semana() {
+        const DIA: u64 = 86_400_000;
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        o.suma(&c, Some(0.4), 0);
+        assert!(o.acabadas(7 * DIA - 1).is_empty());
+        assert_eq!(o.acabadas(7 * DIA), [(0.4, false)]);
+    }
+
     #[test]
     fn un_objetivo_parcial_cancelado_aprende_solo_lo_ejecutado() {
         let mut o = CierresContados::default();
@@ -12779,7 +12828,8 @@ mod tests {
         assert_eq!(
             dice,
             "COBERTURA_VERIFICADA=no STOP_ANTES_DE_LIQUIDAR=no FILTRO_IOC=1 SIGMA_PREVISTA=no CONSENSO=voces \
-             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no"
+             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no KELLY_PRECIO_REAL=no PUERTA_LIBRO=no \
+             PAREDES=no"
         );
     }
 
