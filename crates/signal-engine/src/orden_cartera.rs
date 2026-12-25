@@ -221,6 +221,7 @@ mod tests {
         assert_eq!(q(Lado::Compra, 0, -0.5), Quiere::Fuera);
         assert_eq!(q(Lado::Venta, 0, -0.5), Quiere::Precio(101.0));
         assert_eq!(q(Lado::Compra, 1000, -0.01), Quiere::Fuera);
+        assert_eq!(q(Lado::Compra, 1000, 0.0), Quiere::Fuera, "ni a favor");
         assert_eq!(
             q(Lado::Compra, VENTANA_MS - 1000, 0.01),
             Quiere::Precio(99.0)
