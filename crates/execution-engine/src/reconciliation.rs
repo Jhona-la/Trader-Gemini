@@ -88,6 +88,15 @@ impl PositionRiskEntry {
     }
 }
 
+/// Una pierna abierta siempre exige margen positivo y una palanca entera observada.
+pub fn margen_de_posicion(cantidad: f64, precio: f64, palanca: f64) -> Option<f64> {
+    if !palanca.is_finite() || palanca < 1.0 || palanca.fract() != 0.0 {
+        return None;
+    }
+    let margen = cantidad.abs() * precio / palanca;
+    (margen.is_finite() && margen > 0.0).then_some(margen)
+}
+
 /// CL-12 — cantidad abierta del LADO pedido de un símbolo. En modo hedge
 /// `positionRisk` trae DOS registros por símbolo (LONG y SHORT); buscar sólo
 /// por símbolo podía devolver el del lado contrario: el protocolo de
@@ -443,16 +452,7 @@ fn remote_positions_by_side<'a>(
         };
         observed.insert(key);
         if row.position_amt != 0.0 {
-            if !row.entry_price.is_finite()
-                || row.entry_price <= 0.0
-                || !row.leverage.is_finite()
-                || row.leverage < 1.0
-            {
-                return Err(InvalidRemoteEvidence);
-            }
-            let notional = row.position_amt.abs() * row.entry_price;
-            let margin = notional / row.leverage;
-            if !notional.is_finite() || notional <= 0.0 || !margin.is_finite() || margin <= 0.0 {
+            if margen_de_posicion(row.position_amt, row.entry_price, row.leverage).is_none() {
                 return Err(InvalidRemoteEvidence);
             }
             if active.insert(key, *row).is_some() {
@@ -807,7 +807,13 @@ pub fn reconcile_arena_checked(
                         .used_margin
                         .fetch_add(margin, std::sync::atomic::Ordering::Relaxed);
                     adjustments += 1;
-                } else if arena_net_qty != remote_net_qty {
+                } else if arena_net_qty != remote_net_qty
+                    // Arranque sin palanca: al llegar la fila válida puede no variar la cantidad.
+                    || local_open.iter().any(|p| {
+                        p.exchange_confirmed.load(std::sync::atomic::Ordering::Relaxed)
+                            && p.margin_used.load(std::sync::atomic::Ordering::Relaxed) == 0.0
+                    })
+                {
                     // positionRisk aggregates same-side entries without slot/generation identity.
                     // A delta over multiple local allocations has no safe per-slot owner.
                     if local_open.len() != 1 {
@@ -855,7 +861,10 @@ pub fn reconcile_arena_checked(
                             CANONICAL_MICRO_LEVERAGE
                         }
                     };
-                    let computed_margin = if safe_price > 0.0 {
+                    let computed_margin = if old_margin == 0.0 {
+                        // La fila nueva acredita precio y palanca juntos.
+                        target_abs * remote_price / remote_leverage
+                    } else if safe_price > 0.0 {
                         (target_abs * safe_price) / lev_deriva
                     } else {
                         old_margin
@@ -906,6 +915,44 @@ mod tests {
             update_time: 1700000000000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn arranque_margen_exige_precio_y_palanca_del_simbolo() {
+        assert_eq!(margen_de_posicion(0.5, 100.0, 20.0), Some(2.5));
+        for dato in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(margen_de_posicion(0.5, dato, 5.0), None);
+            assert_eq!(margen_de_posicion(0.5, 100.0, dato), None);
+        }
+        assert_eq!(margen_de_posicion(0.5, 100.0, 1.5), None);
+        assert_eq!(margen_de_posicion(2.0, f64::MAX, 10.0), None);
+    }
+
+    #[test]
+    fn arranque_sin_palanca_adopta_y_completa_el_margen_una_sola_vez() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _universo = universe_guard();
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into()]);
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+        let mut fila = entry("BTCUSDT", -1e-9);
+        let cantidad = fila.position_amt.abs();
+        let margen = margen_de_posicion(cantidad, fila.entry_price, fila.leverage);
+        let posiciones = &arena.coins[0].positions;
+        assert!(margen.is_none());
+        let indice = adoptar_en_ranura_libre(
+            posiciones, fila.is_long(), fila.entry_price, cantidad, margen.unwrap_or_default(), 1000,
+        ).unwrap();
+        let pos = posiciones.get_slot(indice);
+        pos.exchange_confirmed.store(true, Relaxed);
+        let conciliar = |f: &PositionRiskEntry| reconcile_arena_checked(std::slice::from_ref(f), &arena, 2000);
+        assert!(!conciliar(&fila).unresolved.is_empty());
+        assert!(pos.is_open() && !pos.is_long.load(Relaxed));
+        assert_eq!(arena.used_margin.load(Relaxed), 0.0);
+        fila.leverage = 10.0;
+        assert_eq!(conciliar(&fila).adjustments, 1);
+        assert_eq!(conciliar(&fila).adjustments, 0);
+        assert_eq!(pos.margin_used.load(Relaxed), cantidad * fila.entry_price / 10.0);
+        assert_eq!(arena.used_margin.load(Relaxed), pos.margin_used.load(Relaxed));
     }
 
     #[test]

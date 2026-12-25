@@ -10,7 +10,7 @@ use tokio::time::{sleep, Duration};
 
 use god_engine_core::orchestrator::PhaseOrchestrator;
 
-use execution_engine::executor::ExecutionProvider;
+use execution_engine::executor::{ActivePosition, ExecutionProvider};
 mod cartera_f1_control;
 use redb::{Database, ReadableTable, TableDefinition};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -546,6 +546,27 @@ impl ControlLiquidacion {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k| abiertas.contains(k));
     }
+}
+
+fn posiciones_de_arranque(
+    primera: Option<Vec<ActivePosition>>,
+    respaldo: execution_engine::ReconciliationReport,
+) -> Vec<ActivePosition> {
+    // reconcile ya aplicó PositionRiskEntry::is_open, sin umbral de cantidad.
+    primera.unwrap_or_else(|| {
+        respaldo
+            .open_positions
+            .into_iter()
+            .map(|p| ActivePosition {
+                is_long: p.is_long(),
+                symbol: p.symbol,
+                qty: p.position_amt.abs(),
+                entry_price: p.entry_price,
+                leverage: p.leverage,
+                update_time: p.update_time,
+            })
+            .collect()
+    })
 }
 
 /// La posición viva cuya cobertura TP/SL audita `ensure_position_protected`.
@@ -4117,11 +4138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // que drena hacia GodEngineCore::registrar_fill_independiente_host.
     // Bounded (512) = buffer circular acotado: sin crecimiento de RAM ante
     // ráfagas; try_send en el productor = jamás bloquea el streamer.
-    //Fill perdido si el canal llena: el journal del auditor también está
-    // acotado (MAX_FILLS_INDEPENDIENTES) — la evidencia se reconstruye con
-    // los cierres siguientes, nunca con datos inventados.
-    let (fills_indep_tx, fills_indep_rx) =
-        crossbeam::channel::bounded::<audit_engine::auditor_interno::ExchangeFillRecord>(512);
+    let mut canal_auditor = audit_engine::auditor_interno::CanalAuditor::nuevo();
 
     // Non-blocking Zero-Copy persistence channel
     let (db_tx, mut db_rx) = mpsc::channel::<(f64, f64)>(5000);
@@ -4153,54 +4170,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 🔍 FETCH FORENSE DE POSICIONES ACTIVAS CON BINANCE API
     // B1.2-fix + QRA-BOOT-01: El estado de exposición remoto es DESCONOCIDO
     // si la consulta falla. Nunca fabricar un Vec vacío como ausencia de posiciones.
-    let mut positions_snapshot_ok = false;
-    let mut restored_positions = Vec::new();
-
-    if exec.load().is_paper_trading() {
+    let mut restored_positions = if exec.load().is_paper_trading() {
         telemetry_server::telemetry_log!(
             "⚠️ [PAPER LOCAL] Ignorando posiciones REST — no hay cuenta viva que reconciliar."
         );
-        positions_snapshot_ok = true;
+        Some(Vec::new())
     } else {
         match exec.load().fetch_open_positions().await {
             Ok(pos) => {
-                restored_positions = pos;
-                positions_snapshot_ok = true;
                 telemetry_server::telemetry_log!(
                     "🔍 [BOOT_OMS] fetch_open_positions exitoso: {} posiciones recibidas.",
-                    restored_positions.len()
+                    pos.len()
                 );
+                Some(pos)
             }
             Err(e) => {
                 telemetry_server::telemetry_log!(
                     "🚨 [BOOT_OMS] Error consultando fetch_open_positions en Binance API: {}. Exposición es DESCONOCIDA (fail-closed). Intentando vía positionRisk...",
                     e
                 );
+                None
             }
         }
-    }
-
-    // HOST-013 (informe decimocuarto) — LEVERAGE REAL para el margen de
-    // adopción de FASE 5: el código dividía el notional entre 10.0
-    // hardcodeado — en cuentas 20×/50× el margen adoptado quedaba inflado
-    // 2-5× (falsa escasez ⇒ vetos de entrada contra capital que sí
-    // existe). El leverage vivo por símbolo vive en positionRisk. Fallback
-    // conservador 10× (comportamiento anterior) si el fetch falla.
-    let restore_lev_map: std::collections::HashMap<String, f64> = if exec.load().is_paper_trading()
-    {
-        std::collections::HashMap::new()
-    } else {
-        exec.load()
-            .fetch_position_risk()
-            .await
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|e| e.leverage.is_finite() && e.leverage >= 1.0)
-                    .map(|e| (e.symbol.clone(), e.leverage))
-                    .collect()
-            })
-            .unwrap_or_default()
     };
 
     // ── F1.11 MODO HEDGE ─────────────────────────────────────────────────────
@@ -4251,25 +4242,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for s in &report.suspicious_active_orders {
                     telemetry_server::telemetry_log!("   ⚠️ ORDEN SOSPECHOSA: {}", s);
                 }
-                if !positions_snapshot_ok {
-                    for entry in &entries {
-                        let amt = entry.position_amt;
-                        if amt.abs() > 1e-8 {
-                            let entry_px = entry.entry_price;
-                            let lev = entry.leverage;
-                            restored_positions.push(execution_engine::executor::ActivePosition {
-                                symbol: entry.symbol.clone(),
-                                qty: amt,
-                                entry_price: entry_px,
-                                is_long: amt > 0.0,
-                                leverage: lev,
-                                update_time: entry.update_time,
-                            });
-                        }
-                    }
-                    positions_snapshot_ok = true;
-                    telemetry_server::telemetry_log!("🧾 [RECONCILIACIÓN ARRANQUE] Exposición reconstruida exitosamente vía positionRisk.");
+                if restored_positions.is_none() {
+                    telemetry_server::telemetry_log!("🧾 [RECONCILIACIÓN ARRANQUE] Exposición reconstruida vía positionRisk.");
                 }
+                restored_positions = Some(posiciones_de_arranque(restored_positions, report));
             }
             Err(e) => {
                 telemetry_server::telemetry_log!(
@@ -4440,18 +4416,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// evidencia ajena al cierre interno del núcleo que la puerta de
     /// discrepancia necesita para no ser tautológica.
     struct AuditorCloseSink {
-        fills_tx: crossbeam::channel::Sender<audit_engine::auditor_interno::ExchangeFillRecord>,
+        emisor: Arc<audit_engine::auditor_interno::EmisorAuditor>,
     }
     impl execution_engine::user_data_stream::AccountSink for AuditorCloseSink {
         fn on_capital(&self, _usdt: f64) {}
         fn on_positions(&self, _p: &[execution_engine::user_data_stream::RemotePosition]) {}
         fn on_bracket_close(&self, c: &execution_engine::trade_accounting::BracketClose) {
-            // La ausencia de contexto o de cotización tampoco es un resultado para el auditor.
-            if c.checked_numeric_net_pnl().is_err() {
-                return;
-            }
-            let Some(comisiones) = c.comisiones_usdt() else {
-                return;
+            // Un cierre sin contexto o con la comisión sin precio no enseña, pero cuenta como ausente: el
+            // canal lo apunta y el informe dice «muestra incompleta».
+            let comisiones = match c.checked_numeric_net_pnl() {
+                Ok(_) => c.comisiones_usdt().unwrap_or(f64::NAN),
+                Err(_) => f64::NAN,
             };
             let fill = audit_engine::auditor_interno::ExchangeFillRecord {
                 timestamp_ns: c.ts_ms.saturating_mul(1_000_000),
@@ -4468,9 +4443,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 realized_pnl: c.pnl_gross,
                 is_closed_position: true,
             };
-            // try_send: nunca bloquea el hilo del streamer. Canal lleno ⇒
-            // este cierre se reconstruye con los siguientes.
-            let _ = self.fills_tx.try_send(fill);
+            self.emisor.enviar(fill);
         }
     }
 
@@ -4525,7 +4498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         // F412/F413/F271: canal independiente del Auditor Interno.
         auditor: AuditorCloseSink {
-            fills_tx: fills_indep_tx.clone(),
+            emisor: Arc::clone(&canal_auditor.emisor),
         },
     }))
     // CAPITAL-UNICO V2: el mismo puente que sembró el REST del arranque.
@@ -6110,6 +6083,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // sólo necesita el ÚLTIMO registro por (símbolo, lado); sin compactar
         // el diario crece sin cota y cada reconexión lo re-lee entero.
         compact_position_journal();
+        let positions_snapshot_ok = restored_positions.is_some();
+        let restored_positions = restored_positions.unwrap_or_default();
         if !positions_snapshot_ok && !exec.load().is_paper_trading() {
             telemetry_server::telemetry_log!("🚨 [RECONCILIATION] Fallaron ambas consultas de posiciones iniciales. Exposición remota es DESCONOCIDA (fail-closed). oms_reconciled=FALSE. Trading BLOQUEADO hasta snapshot exitoso en segundo plano.");
         } else if restored_positions.is_empty() {
@@ -6129,38 +6104,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|&&i| i < arena_real.coins.len())
                 {
                     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-                    // D-726 + HOST-013: EL MARGEN SALE DEL APALANCAMIENTO REAL Y
-                    // SE RESERVA DE VERDAD.
-                    //
-                    // El margen se reconstruía dividiendo el nocional por el
-                    // literal 10 —una posición a 20x quedaba con el doble de
-                    // margen del real y una a 5x, con la mitad— y, peor, NUNCA se
-                    // sumaba a `arena.used_margin`: tras un reinicio con
-                    // posiciones abiertas, `free_margin = capital − used_margin`
-                    // devolvía el capital ENTERO como libre y el motor abría
-                    // posiciones nuevas como si no tuviera ninguna. La rama de
-                    // adopción de `reconcile_arena` sí reserva margen, pero exige
-                    // que la posición NO esté ya abierta en el arena, así que no
-                    // corregía ésta. El apalancamiento real viene de
-                    // `/fapi/v2/positionRisk`, por la posición misma o por el
-                    // mapa de HOST-013; si el exchange no lo informa se usa el del
-                    // genoma, nunca un literal.
-                    let lev_real = if pos.leverage.is_finite() && pos.leverage >= 1.0 {
-                        pos.leverage
-                    } else {
-                        restore_lev_map
-                            .get(&pos.symbol)
-                            .copied()
-                            .filter(|l| l.is_finite() && *l >= 1.0)
-                            .unwrap_or_else(|| {
-                                arena_real
-                                    .config
-                                    .global_leverage
-                                    .load(Ordering::Relaxed)
-                                    .clamp(1.0, 125.0)
-                            })
-                    };
-                    let calculated_margin = (pos.qty.abs() * pos.entry_price) / lev_real;
+                    // La palanca debe proceder de la misma fila que la exposición.
+                    let margen = execution_engine::reconciliation::margen_de_posicion(
+                        pos.qty, pos.entry_price, pos.leverage,
+                    );
                     // CL-16: cada pierna en su PROPIA ranura libre; el margen
                     // sólo se reserva si la apertura se aceptó. Antes se
                     // escribía siempre en `positions.position` (en hedge la
@@ -6171,7 +6118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pos.is_long,
                         pos.entry_price,
                         pos.qty.abs(),
-                        calculated_margin,
+                        margen.unwrap_or_default(),
                         // #595: edad honesta — updateTime del exchange (cota
                         // inferior), no el arranque del proceso. 0/desconocido
                         // o reloj adelantado → cae a now.
@@ -6182,10 +6129,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     );
                     if let Some(slot) = adopted_slot {
-                        arena_real
-                            .used_margin
-                            .fetch_add(calculated_margin, Ordering::Relaxed);
-                        telemetry_server::telemetry_log!("   ✅ Posición reconciliada en Arena para {} (ranura {}, margen: ${:.2} a {:.0}x — reservado en used_margin)", pos.symbol, slot, calculated_margin, lev_real);
+                        if let Some(calculated_margin) = margen {
+                            arena_real.used_margin.fetch_add(calculated_margin, Ordering::Relaxed);
+                            telemetry_server::telemetry_log!("   ✅ {} adoptada en ranura {}, margen reservado ${} a {}x", pos.symbol, slot, calculated_margin, pos.leverage);
+                        } else {
+                            quantum_arena::protection_health::mark_dirty();
+                            telemetry_engine::telemetry_err!("[FASE 5] {} adoptada en ranura {}, margen pendiente de positionRisk", pos.symbol, slot);
+                        }
                     } else {
                         all_positions_adopted = false;
                         quantum_arena::protection_health::mark_dirty();
@@ -8044,12 +7994,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            // F412/F413/F271 (Sol, censo C-F7b §3): drenaje del canal
-            // independiente — cierres confirmados por el exchange hacia el
-            // Auditor Interno del núcleo. try_recv: O(1), nunca bloquea el
-            // loop de mercado; el journal del auditor está acotado.
-            while let Ok(fill) = fills_indep_rx.try_recv() {
-                engine_real.registrar_fill_independiente_host(fill);
+            if let Some(cobertura) = engine_real.drenar_auditor(&mut canal_auditor) {
+                telemetry_engine::telemetry_err!(
+                    "[AUDITOR] muestra incompleta ({} sin entregar) {:?}",
+                    cobertura.faltan, cobertura
+                );
             }
             // CL-120 (T2-4): los ajustes de la reconciliación (otra tarea)
             // cambian el recuento sin pasar por un cierre del núcleo.
@@ -9094,7 +9043,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // F412/F413/F271: mismo canal independiente — la
                             // era mainnet es la que tiene cierres reales.
                             auditor: AuditorCloseSink {
-                                fills_tx: fills_indep_tx.clone(),
+                                emisor: Arc::clone(&canal_auditor.emisor),
                             },
                         }))
                         // D-702: el streamer de mainnet también necesita el arena
@@ -12013,6 +11962,41 @@ mod tests {
         assert_eq!(horizonte_del_lado(&posiciones, false), 3_600_000);
         posiciones.get_slot(1).close();
         assert_eq!(horizonte_del_lado(&posiciones, false), 0);
+    }
+
+    #[test]
+    fn arranque_respaldo_recupera_las_cuatro_exposiciones_diminutas() {
+        use execution_engine::{execution_evidence::parse_active_positions, reconcile, OrderRegistry};
+
+        let mut filas = serde_json::json!([
+            {"symbol":"A","positionSide":"BOTH","positionAmt":"0","entryPrice":"0","leverage":"5"},
+            {"symbol":"B","positionSide":"LONG","positionAmt":"0.000000001","entryPrice":"10","leverage":"5"},
+            {"symbol":"B","positionSide":"SHORT","positionAmt":"-0.000000001","entryPrice":"10","leverage":"5"},
+            {"symbol":"C","positionSide":"BOTH","positionAmt":"0.00000001","entryPrice":"10","leverage":"5"},
+            {"symbol":"D","positionSide":"BOTH","positionAmt":"-0.00000001","entryPrice":"10","leverage":"5"}
+        ]);
+        let esperadas = parse_active_positions(&filas.to_string()).unwrap();
+        filas[4].as_object_mut().unwrap().remove("leverage");
+        let primera = parse_active_positions(&filas.to_string());
+        assert!(primera.is_err());
+        let entradas: Vec<execution_engine::PositionRiskEntry> = serde_json::from_value(filas).unwrap();
+        let informe = reconcile(&entradas, &OrderRegistry::default());
+        let recuperadas = posiciones_de_arranque(primera.ok(), informe);
+        assert_eq!(recuperadas.len(), 4);
+        for (pos, real) in recuperadas.iter().zip(esperadas) {
+            assert_eq!((&pos.symbol, pos.qty, pos.is_long), (&real.symbol, real.qty, real.is_long));
+        }
+        assert_eq!(recuperadas[3].leverage, 0.0);
+    }
+
+    #[test]
+    fn arranque_no_sustituye_una_lectura_plana_valida() {
+        let mut informe = execution_engine::ReconciliationReport::default();
+        informe.open_positions.push(execution_engine::PositionRiskEntry {
+            position_amt: 1.0,
+            ..Default::default()
+        });
+        assert!(posiciones_de_arranque(Some(Vec::new()), informe).is_empty());
     }
 
     #[test]
