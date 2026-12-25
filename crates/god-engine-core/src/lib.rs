@@ -63,6 +63,7 @@ pub mod slippage_predictor;
 pub mod sombra_vetos;
 // WB-4a (EN SOMBRA): libro de decisiones con los contrafactuales de lo vetado.
 pub mod libro_decisiones;
+pub mod puerta_libro;
 pub mod stateful_engine;
 pub mod topological_metamorphosis;
 pub mod trailing;
@@ -2282,6 +2283,8 @@ pub struct GodEngineCore {
     pub topological_engines: Vec<quantum_arena::TopologicalPersistenceEngine>,
     /// OLA Ω220 (Átomo 4.3): Compuerta de defensa adversarial pre-trade determinista en tiempo real.
     pub red_team_gate: execution_engine::RedTeamPreTradeGate,
+    /// El host instala una comparación para un solo evento y la retira al volver.
+    pub puerta_libro: Option<puerta_libro::Comparacion>,
     /// OLA Ω53: Motor hidrodinámico de Navier-Stokes y número de Reynolds para flujos L2/L3
     pub navier_stokes_engines: Vec<feature_engine::NavierStokesReynoldsEngine>,
     pub latest_prices: Vec<f64>,
@@ -2786,6 +2789,7 @@ impl GodEngineCore {
                 .map(|_| quantum_arena::TopologicalPersistenceEngine::new())
                 .collect(),
             red_team_gate: execution_engine::RedTeamPreTradeGate::default(),
+            puerta_libro: None,
             navier_stokes_engines: (0..n_coins)
                 .map(|_| feature_engine::NavierStokesReynoldsEngine::new())
                 .collect(),
@@ -3680,6 +3684,7 @@ impl GodEngineCore {
             self.feature_engines[i].reset_on_reconnect();
         }
         self.ultimo_libro.fill(None);
+        self.puerta_libro = None;
         // CL-87 (spot_z-1): la serie de la base se corta en la reconexión.
         for z in self.base_z.iter_mut() {
             *z = base_z::BaseZ::new();
@@ -3707,6 +3712,7 @@ impl GodEngineCore {
             self.feature_engines[i] = StatefulEngine::new();
         }
         self.ultimo_libro.fill(None);
+        self.puerta_libro = None;
         for z in self.base_z.iter_mut() {
             *z = base_z::BaseZ::new();
         }
@@ -9160,7 +9166,7 @@ impl GodEngineCore {
             let cancellation_ratio = 0.15;
             let bbo_to_l2 = 1.2;
 
-            let red_team_long = self.red_team_gate.evaluate_order_topological(
+            let (puntos_compra, red_team_long) = self.red_team_gate.evaluar_con_puntuacion(
                 true,
                 spread_pct,
                 atr_pct,
@@ -9172,7 +9178,7 @@ impl GodEngineCore {
                 tda_void_risk,
                 shape_def,
             );
-            let red_team_short = self.red_team_gate.evaluate_order_topological(
+            let (puntos_venta, red_team_short) = self.red_team_gate.evaluar_con_puntuacion(
                 false,
                 spread_pct,
                 atr_pct,
@@ -12495,6 +12501,21 @@ impl GodEngineCore {
                                     else {
                                         continue;
                                     };
+                                    // Sin reservar margen ni publicar posición. Una abstención
+                                    // deja intacto el camino anterior, incluidos todos sus filtros.
+                                    if let Some(libro) = &mut self.puerta_libro {
+                                        let (hoy, veto) = if is_long {
+                                            (puntos_compra, red_team_long.is_err())
+                                        } else {
+                                            (puntos_venta, red_team_short.is_err())
+                                        };
+                                        if libro.decidir(
+                                            &self.red_team_gate, c_idx, is_long, qty, target_pos_slot,
+                                            hoy, veto, atr_pct, tda_void_risk, shape_def,
+                                        ) {
+                                            continue;
+                                        }
+                                    }
                                     // OMS must not scan an empty slot and then erase
                                     // a newly published reservation as a phantom.
                                     let publication_arena = Arc::clone(&self.arena);
@@ -12783,6 +12804,9 @@ impl GodEngineCore {
                                         generation: expected_generation,
                                         symbol: sym.to_string(),
                                     };
+                                    if let Some(libro) = &mut self.puerta_libro {
+                                        libro.reservada(c_idx, expected_generation);
+                                    }
                                     entries.push(ReservedEntryOrder {
                                         order,
                                         reservation: reservation.clone(),
@@ -15704,6 +15728,69 @@ mod f28_multi_e2e_tests {
             );
             assert!(emissions.entries.is_empty());
         }
+    }
+
+    #[test]
+    fn puerta_libro_sombra_conserva_bits_y_activa_no_publica_la_reserva() {
+        let _model_guard = ModelGuard::new();
+        let ms = 1_700_000_000_000;
+        let mut libro = puerta_libro::Libro::nuevo();
+        for i in 0..=120 {
+            let t = ms - 60_000 + 500 * i;
+            let compras = std::array::from_fn(|j| (106.4 - j as f64 * 0.01, 1.0));
+            let ventas = std::array::from_fn(|j| (106.42 + j as f64 * 0.01, 100.0));
+            libro.observar(t, t - 1, i + 1, Some(i), [compras, ventas]);
+        }
+        let lectura = libro.leer(ms).unwrap();
+        let ejecutar = |modo: Option<bool>| {
+            let mut core = fresh_core();
+            warm_without_entries(&mut core);
+            core.puerta_libro =
+                modo.map(|activa| puerta_libro::Comparacion::nueva(activa, Some(lectura)));
+            let (salida, _) = core.process_tick_dual_with_candidates(
+                0,
+                106.4,
+                106.42,
+                5.0,
+                5.0,
+                ms,
+                &[0.0; 54],
+                true,
+                orthogonal_longs(),
+                true,
+            );
+            let ordenes: Vec<_> = salida
+                .entries
+                .iter()
+                .map(|entrada| {
+                    let (lado, precio, cantidad, tp, sl) = entrada.order;
+                    (
+                        lado,
+                        [precio, cantidad, tp, sl].map(f64::to_bits),
+                        entrada.reservation.slot,
+                        entrada.reservation.generation,
+                    )
+                })
+                .collect();
+            let registro = [
+                "red_team_compound_risk",
+                "red_team_clearance_long",
+                "red_team_clearance_short",
+                "red_team_veto_long",
+                "red_team_veto_short",
+            ]
+            .map(|k| core.arena.registry.get_for_coin_or(0, k, -1.0).to_bits());
+            let margen = core.arena.used_margin.load(Ordering::Relaxed);
+            (ordenes, registro, margen.to_bits(), core.diag_opened)
+        };
+        let base = ejecutar(None);
+        assert_eq!(base.0.len(), 2);
+        assert_eq!(ejecutar(Some(false)), base);
+        let activa = ejecutar(Some(true));
+        assert!(activa.0.is_empty());
+        assert_eq!(activa.1, base.1);
+        assert_eq!(activa.2, 0.0_f64.to_bits());
+        assert_eq!(activa.3, 0);
     }
 
     #[test]

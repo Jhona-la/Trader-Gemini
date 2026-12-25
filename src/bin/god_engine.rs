@@ -8153,6 +8153,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // D-610: guardia de secuencia del libro, un estado por símbolo del
         // universo (misma indexación que `symbol_to_id`).
         let mut book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
+        use god_engine_core::puerta_libro::{Comparacion, Libro};
+        let puerta_activa = std::env::var("TG_PUERTA_LIBRO").as_deref() == Ok("1");
+        let mut libros_puerta: Vec<_> = (0..engine_real.arena.coins.len())
+            .map(|_| Libro::nuevo())
+            .collect();
+        let mut descartes_libro = estado_cola.descartados();
         let mut consecutive_slow_ticks: u32 = 0;
         // CL-139 (C-F6): avisos con tope por tiempo, no por evento. Sin él,
         // LATENCY_PANIC escribía una línea por evento lento (≈ 3,7 GB/día a
@@ -8231,6 +8237,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // la marca se publica justo después del descarte, así que en una
             // carrera el reinicio puede llegar unos mensajes tarde (ver
             // `EstadoCola::tomar_reconexion_perdida`).
+            let descartes = estado_cola.descartados();
+            if descartes != descartes_libro {
+                // La cola no identifica la moneda del mensaje perdido.
+                libros_puerta.iter_mut().for_each(Libro::reiniciar);
+                descartes_libro = descartes;
+            }
             let es_centinela = msg_bytes == data_ingest::cola_ws::CENTINELA_RECONEXION;
             let centinela_perdido = estado_cola.tomar_reconexion_perdida();
             if es_centinela || centinela_perdido {
@@ -8278,6 +8290,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // consecutivos tras la reconexión (>1300 actualizaciones de
                 // libro perdidas por reconnect con 26+ símbolos).
                 book_seq_guard = parsers::BookSequenceGuard::new(n_slots_libro);
+                libros_puerta.iter_mut().for_each(Libro::reiniciar);
                 telemetry_server::telemetry_log!("✅ [AUTO-HEALING] Book sequence guard and micro buffers reset. Multi-scale feature calibration preserved.");
 
                 let rx_rest = Arc::clone(&exec);
@@ -8375,14 +8388,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // entonces mutar — la mutación de los parsers preserva ASCII
             // (invariante documentada), la validez se mantiene. Inválido: fuera.
             if std::str::from_utf8(&msg_bytes).is_err() {
+                libros_puerta.iter_mut().for_each(Libro::reiniciar);
                 msg_count += 1;
                 continue;
             }
             let msg_str = unsafe { std::str::from_utf8_unchecked_mut(&mut msg_bytes) };
 
             let mut is_buyer_maker = false;
+            let mut foto_puerta = None;
+            let mut operacion_puerta = None;
             if is_trade {
-                if let Some((e, _, p, q, m, sym)) = parsers::parse_binance_trade(msg_str) {
+                if let Some((e, t, p, q, m, sym, id)) = parsers::parse_binance_trade_con_id(msg_str) {
+                    operacion_puerta = Some((id, if t > 0 && t <= e { t as u64 } else { 0 }));
                     event_time = e;
                     parsed_sym_opt = Some(sym);
                     current_price = p;
@@ -8404,8 +8421,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // simd_json, arrays del caller, zero-alloc).
                 let mut lvl_bids = [(0.0f64, 0.0f64); 5];
                 let mut lvl_asks = [(0.0f64, 0.0f64); 5];
-                if let Some((e, sym, update_id, n_lv)) =
-                    parsers::parse_binance_depth5_levels(msg_str, &mut lvl_bids, &mut lvl_asks)
+                if let Some((e, sym, update_id, n_lv, corte, previo)) =
+                    parsers::parse_binance_depth5_con_secuencia(msg_str, &mut lvl_bids, &mut lvl_asks)
                 {
                     let (bp, bq) = lvl_bids[0];
                     let (ap, aq) = lvl_asks[0];
@@ -8417,6 +8434,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match book_seq_guard.check(sym_id, update_id) {
                             parsers::SeqVerdict::Accept => {}
                             parsers::SeqVerdict::Stale => {
+                                if let Some(libro) = libros_puerta.get_mut(sym_id) {
+                                    libro.reiniciar();
+                                }
                                 if book_seq_guard.dropped.is_power_of_two() {
                                     telemetry_engine::telemetry_err!(
                                         "⚠️ [D-610 LIBRO] {} update_id {} no posterior al último aceptado: mensaje rancio, duplicado o fuera de orden descartado ({} descartes).",
@@ -8427,6 +8447,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                             parsers::SeqVerdict::Resync => {
+                                if let Some(libro) = libros_puerta.get_mut(sym_id) {
+                                    libro.reiniciar();
+                                }
                                 telemetry_engine::telemetry_err!(
                                     "🔄 [D-610 LIBRO] {} secuencia resincronizada en update_id {} tras {} descartes consecutivos (reinicio de secuencia del exchange).",
                                     sym, update_id, parsers::BookSequenceGuard::RESYNC_AFTER
@@ -8437,6 +8460,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     event_time = e;
                     parsed_sym_opt = Some(sym);
                     dbp = bp; dap = ap; dbq = bq; daq = aq;
+                    // El parser clásico compacta niveles defectuosos. Solo una foto completa
+                    // sirve para comparar L1 con L2–L5.
+                    if n_lv == 5 && update_id > 0 {
+                        foto_puerta = Some((corte, update_id as u64, previo, [lvl_bids, lvl_asks]));
+                    }
                     current_price = (bp + ap) * 0.5;
                     qty = (bq + aq) * 0.5;
                     // RET-45 (UNIFICAR): una sola fórmula, certificada bit a
@@ -8478,6 +8506,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+            }
+
+            if (is_depth || is_trade) && parsed_sym_opt.is_none() {
+                libros_puerta.iter_mut().for_each(Libro::reiniciar);
             }
 
             // FASE 23: QUANTUM LATENCY KILL-SWITCH (Optimized via TSC)
@@ -8683,6 +8715,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // --- SANITY CHECKS (DATA INTEGRITY & NORMALIZATION) ---
                 if current_price <= 0.0 || qty < 0.0 || current_price.is_nan() || qty.is_nan() {
+                    libros_puerta[coin_id].reiniciar();
                     continue; // Drop corrupt data
                 }
 
@@ -8704,6 +8737,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             *p = nuevo_pendiente;
                         }
                         if !aceptar {
+                            libros_puerta[coin_id].reiniciar();
                             let jump_pct = (current_price - prev_price).abs() / prev_price;
                             telemetry_server::telemetry_log!("⚠️ [DATA INTEGRITY] Dropping anomalous tick for {}! Jump: {:.2}%", parsed_sym, jump_pct * 100.0);
                             continue;
@@ -8751,12 +8785,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let financiacion = engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed);
                 let latencia_ws_ms = engine_real.arena.last_ws_latency_ms.load(Ordering::Relaxed);
                 let antes_parejo = AntesControl::leer(&engine_real.arena, coin_id, ranuras_antes);
+                let libro = &mut libros_puerta[coin_id];
+                let ms_libro = u64::try_from(event_time).unwrap_or_default();
+                let coincide = quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym);
+                if !coincide || !libro.vincular(parsed_sym) || ms_libro == 0 {
+                    libro.reiniciar();
+                } else if is_depth {
+                    if let Some((corte, u, pu, niveles)) = foto_puerta {
+                        libro.observar(ms_libro, corte, u, pu, niveles);
+                    } else {
+                        libro.reiniciar();
+                    }
+                } else if let Some((id, ms)) = operacion_puerta {
+                    libro.registrar_operacion(id, ms, current_price, qty, is_buyer_maker);
+                }
+                engine_real.puerta_libro = Some(Comparacion::nueva(puerta_activa, libro.leer(ms_libro)));
                 let emissions = engine_real.process_event_multi(
                     coin_id, is_trade, is_kline_closed, is_depth,
                     current_price, qty, dbp, dap, eff_dbq, eff_daq,
                     depth_obi, depth_micro_div, event_time as u64, latency_panic, &omni_features_hot,
                     is_buyer_maker,
                 );
+                if let Some(comparacion) = engine_real.puerta_libro.take() {
+                    comparacion.registrar(parsed_sym, ms_libro);
+                }
                 let mut entry_orders = emissions.entries;
                 let closed_order = emissions.closed_order;
 
@@ -10233,6 +10285,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 client_order_id: &client_id,
                                 route,
                             };
+                            // Mismo evento y misma reserva que PUERTA_LIBRO. La cantidad pudo
+                            // cambiar con los filtros del host. ORDER_SEND conserva su contrato.
+                            telemetry_server::telemetry_log!(
+                                "PUERTA_ENVIO ts={} symbol={} slot={} gen={} client_order_id={} qty={:e} paso={:e} tick={:e}",
+                                ms_libro, parsed_sym_str, reservation.slot, reservation.generation,
+                                client_id, final_qty, dyn_step_size, dyn_tick_size
+                            );
                             // DEMO_TEL (T1): intento de envío de entrada, una vez por orden (no por tick).
                             // T2: declarado como INTENTO (sale antes de la revalidación y de la
                             // entrega; cantidad y ruta solicitadas, no el paquete final).

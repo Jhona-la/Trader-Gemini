@@ -13,6 +13,16 @@ pub fn parse_binance_depth5_levels<'a>(
     bids_out: &mut [(f64, f64); 5],
     asks_out: &mut [(f64, f64); 5],
 ) -> Option<(i64, &'a str, i64, usize)> {
+    let (e, s, u, n, _, _) = parse_binance_depth5_con_secuencia(json_str, bids_out, asks_out)?;
+    Some((e, s, u, n))
+}
+
+/// Extrae también T y pu en el mismo parseo. Si faltan, no hay prueba de retiradas.
+pub fn parse_binance_depth5_con_secuencia<'a>(
+    json_str: &'a mut str,
+    bids_out: &mut [(f64, f64); 5],
+    asks_out: &mut [(f64, f64); 5],
+) -> Option<(i64, &'a str, i64, usize, u64, Option<u64>)> {
     let bytes: &'a mut [u8] = unsafe { json_str.as_bytes_mut() };
     let parsed = simd_json::to_borrowed_value(bytes).ok()?;
     let data = if let Some(d) = parsed.get("data") {
@@ -30,8 +40,10 @@ pub fn parse_binance_depth5_levels<'a>(
         if let Some(levels) = arr.as_array() {
             for lv in levels.iter().take(5) {
                 let Some(pair) = lv.as_array() else { continue };
-                let (Some(p), Some(q)) = (pair.get(0).and_then(|v| v.as_str()), pair.get(1).and_then(|v| v.as_str()))
-                else {
+                let (Some(p), Some(q)) = (
+                    pair.get(0).and_then(|v| v.as_str()),
+                    pair.get(1).and_then(|v| v.as_str()),
+                ) else {
                     continue;
                 };
                 let (Ok(p), Ok(q)) = (p.parse::<f64>(), q.parse::<f64>()) else {
@@ -57,7 +69,9 @@ pub fn parse_binance_depth5_levels<'a>(
     if bids_out[0].0 >= asks_out[0].0 {
         return None;
     }
-    Some((e, s, last_update_id, nb.min(na)))
+    let corte = data.get("T").and_then(|v| v.as_u64()).unwrap_or(0);
+    let previo = data.get("pu").and_then(|v| v.as_u64());
+    Some((e, s, last_update_id, nb.min(na), corte, previo))
 }
 
 /// Parses a Binance Trade JSON string.
@@ -65,6 +79,14 @@ pub fn parse_binance_depth5_levels<'a>(
 pub fn parse_binance_trade<'a>(
     json_str: &'a mut str,
 ) -> Option<(i64, i64, f64, f64, bool, &'a str)> {
+    let (e, t, p, q, m, s, _) = parse_binance_trade_con_id(json_str)?;
+    Some((e, t, p, q, m, s))
+}
+
+/// El identificador t pertenece a la cinta de operaciones, nunca a la secuencia u del libro.
+pub fn parse_binance_trade_con_id<'a>(
+    json_str: &'a mut str,
+) -> Option<(i64, i64, f64, f64, bool, &'a str, u64)> {
     let bytes: &'a mut [u8] = unsafe { json_str.as_bytes_mut() };
     let parsed = simd_json::to_borrowed_value(bytes).ok()?;
     let data = if let Some(d) = parsed.get("data") {
@@ -86,7 +108,8 @@ pub fn parse_binance_trade<'a>(
         return None;
     }
 
-    Some((e, t, p, q, m, s))
+    let id = data.get("t").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some((e, t, p, q, m, s, id))
 }
 
 pub type KlineData<'a> = (i64, &'a str, f64, f64, f64, f64, f64, bool);
@@ -212,6 +235,41 @@ impl BookSequenceGuard {
 mod tests {
     use super::*;
 
+    #[test]
+    fn secuencias_de_libro_y_operaciones_no_se_confunden() {
+        let mut mensaje = r#"{"data":{"E":501,"T":500,"s":"X","u":42,"pu":35,
+            "b":[["100","1"]],"a":[["101","2"]]}}"#
+            .to_owned();
+        let mut compras = [(0.0, 0.0); 5];
+        let mut ventas = compras;
+        let datos = parse_binance_depth5_con_secuencia(&mut mensaje, &mut compras, &mut ventas);
+        assert_eq!(datos, Some((501, "X", 42, 1, 500, Some(35))));
+        let mut operacion =
+            r#"{"E":506,"T":505,"s":"X","t":81,"p":"100","q":"2","m":true}"#.to_owned();
+        assert_eq!(
+            parse_binance_trade_con_id(&mut operacion),
+            Some((506, 505, 100.0, 2.0, true, "X", 81))
+        );
+    }
+
+    #[test]
+    fn metadatos_ausentes_conservan_el_parseo_anterior_sin_fabricar_secuencia() {
+        let mut mensaje = r#"{"E":501,"s":"X","u":42,
+            "b":[["100","1"],["99","NaN"]],"a":[["101","2"]]}"#
+            .to_owned();
+        let mut clasico = mensaje.clone();
+        let mut compras = [(0.0, 0.0); 5];
+        let mut ventas = compras;
+        assert_eq!(
+            parse_binance_depth5_levels(&mut clasico, &mut compras, &mut ventas),
+            Some((501, "X", 42, 1))
+        );
+        assert_eq!(
+            parse_binance_depth5_con_secuencia(&mut mensaje, &mut compras, &mut ventas),
+            Some((501, "X", 42, 1, 0, None))
+        );
+    }
+
     /// P-6 — el parser multi-nivel extrae TODOS los niveles del @depth5 en
     /// orden, con el mejor nivel en [0], y rechaza libros cruzados.
     #[test]
@@ -267,7 +325,11 @@ mod tests {
     fn d610_cada_simbolo_tiene_su_propia_secuencia() {
         let mut g = BookSequenceGuard::new(2);
         assert_eq!(g.check(0, 500), SeqVerdict::Accept);
-        assert_eq!(g.check(1, 10), SeqVerdict::Accept, "otro símbolo, otra secuencia");
+        assert_eq!(
+            g.check(1, 10),
+            SeqVerdict::Accept,
+            "otro símbolo, otra secuencia"
+        );
         assert_eq!(g.check(1, 9), SeqVerdict::Stale);
     }
 
@@ -278,7 +340,11 @@ mod tests {
         for i in 0..(BookSequenceGuard::RESYNC_AFTER - 1) {
             assert_eq!(g.check(0, 10 + i as i64), SeqVerdict::Stale);
         }
-        assert_eq!(g.check(0, 60), SeqVerdict::Resync, "no puede quedar ciego para siempre");
+        assert_eq!(
+            g.check(0, 60),
+            SeqVerdict::Resync,
+            "no puede quedar ciego para siempre"
+        );
         assert_eq!(g.check(0, 61), SeqVerdict::Accept);
         assert_eq!(g.resyncs, 1);
     }
