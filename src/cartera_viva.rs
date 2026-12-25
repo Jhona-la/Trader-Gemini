@@ -50,10 +50,10 @@ type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
 type Abiertas = BTreeMap<u64, String>;
 
-pub const TESTNET: &str = "https://demo-fapi.binance.com";
+pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 /// De aquí salen las velas, la prima, los pagos y el volumen: datos públicos, sin clave. En Testnet casi
 /// nadie negocia, y los modelos aprendieron con el mercado de verdad.
-const MERCADO: &str = "https://fapi.binance.com";
+use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const PESO: usize = 1200;
@@ -2878,7 +2878,8 @@ mod pruebas {
         for d in publicos.into_iter().chain(velas) {
             let p = Peticion::publica(d);
             let r = b.preparar(&p).unwrap().build().unwrap();
-            let real = r.url().host_str() == Some("fapi.binance.com");
+            let real = r.url().as_str().starts_with(MERCADO);
+            assert_ne!(real, r.url().as_str().starts_with(TESTNET));
             assert_eq!(real, de_senal(p.ruta), "{}", p.ruta);
             assert!(r.headers().get("X-MBX-APIKEY").is_none());
         }
@@ -2894,7 +2895,7 @@ mod pruebas {
         ] {
             let p = Peticion::privada(m, ruta, String::new()).unwrap();
             let r = b.preparar(&p).unwrap().build().unwrap();
-            assert_eq!(r.url().host_str(), Some("demo-fapi.binance.com"), "{ruta}");
+            assert!(r.url().as_str().starts_with(TESTNET), "{ruta}");
             assert!(r.headers().contains_key("X-MBX-APIKEY"));
         }
     }
@@ -2935,12 +2936,12 @@ mod pruebas {
         c.activa = true;
         assert_eq!(c.comprobar(), Ok(true));
         for base in [
-            "https://fapi.binance.com",
-            "https://demo-fapi.binance.com.ejemplo.org",
-            "https://demo-fapi.binance.com@ejemplo.org",
-            "http://demo-fapi.binance.com",
+            MERCADO.to_owned(),
+            format!("{TESTNET}.ejemplo.org"),
+            format!("{TESTNET}@ejemplo.org"),
+            TESTNET.replace("https", "http"),
         ] {
-            c.base = base;
+            c.base = base.leak();
             assert!(c.comprobar().is_err());
         }
     }
