@@ -3465,6 +3465,8 @@ impl OrderExecutor {
                     libre = libre.saturating_sub(resto);
                 }
             }
+            // Siempre en el mismo orden: qué objetivo sobra no puede depender de cómo los enumere Binance.
+            propias.sort_unstable_by_key(|(o, _)| o.order_id);
             let mut cancelada = false;
             for (orden, resto) in propias {
                 if resto <= libre && (orden.price - limite).abs() < filtro.tick_size / 2.0 {
@@ -9720,6 +9722,28 @@ mod tests_lote18 {
             assert_eq!(p.len(), 6);
             assert!(p.iter().all(|l| l.starts_with("GET ")), "{p:?}");
         }
+    }
+
+    /// Dos objetivos de 0,006 sobre 0,010, y cada lectura los trae en otro orden: sobra siempre el último.
+    #[tokio::test]
+    async fn paciente_un_exceso_se_quita_aunque_cambie_el_orden_de_la_lista() {
+        let uno = parcial("LONG")
+            .replace("0.004", "0.000")
+            .replace("PARTIALLY_FILLED", "NEW")
+            .replace("0.010", "0.006");
+        let otro = uno
+            .replace("\"orderId\":8", "\"orderId\":9")
+            .replace("1234567890123456", "1234567890123457");
+        let mut r = foto("LONG", "0.010", &format!("{uno},{otro}"));
+        r.extend(foto("LONG", "0.010", &format!("{otro},{uno}")));
+        r.push(purgada());
+        r.extend(foto("LONG", "0.010", &uno));
+        r.push(aceptada("LONG", "0.004", "60000.1"));
+        let (resultado, p) = conciliar(true, 60000.01, r).await;
+        assert_eq!(resultado, Ok(0.0));
+        assert_eq!(p.len(), 11);
+        assert!(p[6].starts_with("DELETE /fapi/v1/order?") && p[6].contains("1234567890123457"));
+        assert!(p[10].contains("timeInForce=GTX&quantity=0.004&"));
     }
 
     #[test]
