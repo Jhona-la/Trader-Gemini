@@ -52,6 +52,59 @@ pub struct PositionRiskEntry {
     pub update_time: u64,
 }
 
+/// Sólo el vigilante usa V3. El dato opcional nunca condiciona la protección.
+#[derive(Default)]
+pub(crate) struct ColaAdl(std::collections::HashMap<(String, bool), u64>);
+
+impl ColaAdl {
+    pub(crate) fn leer(
+        &mut self,
+        texto: &str,
+        mut avisar: impl FnMut(&PositionRiskEntry, u64),
+    ) -> Result<Vec<PositionRiskEntry>, String> {
+        #[derive(Deserialize)]
+        struct Fila {
+            #[serde(flatten)]
+            posicion: PositionRiskEntry,
+            #[serde(default)]
+            adl: serde_json::Value,
+        }
+        let filas: Vec<Fila> =
+            serde_json::from_str(texto).map_err(|e| format!("POSITION_RISK_V3: {e}"))?;
+        // Las mismas exigencias que la lectura V2: una fila rota no prueba que se haya cerrado.
+        let mut vistas = std::collections::HashMap::new();
+        for (i, fila) in filas.iter().enumerate() {
+            let p = &fila.posicion;
+            if !crate::execution_evidence::registrar_pierna(
+                &mut vistas,
+                &p.symbol,
+                &p.position_side,
+                p.position_amt,
+            ) {
+                return Err(format!("POSITION_RISK_V3: pierna inválida en fila {i}"));
+            }
+        }
+        let mut abiertas = std::collections::HashMap::new();
+        for fila in &filas {
+            let p = &fila.posicion;
+            if !p.is_open() {
+                continue;
+            }
+            let clave = (p.symbol.clone(), p.is_long());
+            let anterior = self.0.get(&clave).copied();
+            let actual = fila.adl.as_u64().filter(|q| *q <= 4);
+            if let Some(q) = actual.filter(|q| *q >= 3 && anterior.is_some_and(|a| a < *q)) {
+                avisar(p, q);
+            }
+            if let Some(q) = actual.or(anterior) {
+                abiertas.insert(clave, q);
+            }
+        }
+        self.0 = abiertas;
+        Ok(filas.into_iter().map(|f| f.posicion).collect())
+    }
+}
+
 /// Apalancamiento canónico del régimen micro ($13 USD / N <= 3 operaciones).
 /// Con nocional mínimo de ~$5.10 USDT, 5.0x apalancamiento requiere exactamente
 /// $1.02 de margen (7.85% de la cuenta), permitiendo hasta 2 posiciones concurrentes ($2.04)
@@ -1247,5 +1300,49 @@ mod tests {
             "slot margin must be 10.0, got {}",
             slot_margin
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_adl {
+    use super::*;
+
+    #[test]
+    fn margen_adl_por_pierna_solo_subidas_a_tres_o_cuatro() {
+        let mut cola = ColaAdl::default();
+        let mut avisos = Vec::new();
+        for (largo, corto) in [(2, 1), (3, 1), (3, 4), (4, 3), (3, 2), (4, 3)] {
+            let texto = format!(r#"[
+                {{"symbol":"X","positionSide":"LONG","positionAmt":"1","adl":{largo}}},
+                {{"symbol":"X","positionSide":"SHORT","positionAmt":"-1","adl":{corto}}}
+            ]"#);
+            cola.leer(&texto, |p, q| avisos.push((p.is_long(), q))).unwrap();
+        }
+        assert_eq!(avisos, [(true, 3), (false, 4), (true, 4), (true, 4), (false, 3)]);
+    }
+
+    #[test]
+    fn margen_adl_ilegible_no_pierde_la_posicion_y_el_cierre_borra_la_base() {
+        let mut cola = ColaAdl::default();
+        for valor in ["2", "null", "9", "\"?\"", "3", "3"] {
+            let texto = format!(r#"[{{"symbol":"X","positionSide":"BOTH","positionAmt":"1","adl":{valor}}}]"#);
+            let filas = cola.leer(&texto, |_, _| panic!("alerta sin subida")).unwrap();
+            assert!(filas[0].is_open());
+            if valor == "2" {
+                cola.leer("[]", |_, _| unreachable!()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn margen_v3_sin_cantidad_no_es_un_cierre_ni_borra_el_ultimo_cuantil() {
+        let mut cola = ColaAdl::default();
+        let fila = r#"[{"symbol":"X","positionSide":"LONG","positionAmt":"1","adl":2}]"#;
+        cola.leer(fila, |_, _| unreachable!()).unwrap();
+        let rota = r#"[{"symbol":"X","positionSide":"LONG","adl":4}]"#;
+        assert!(cola.leer(rota, |_, _| unreachable!()).is_err());
+        let mut avisos = Vec::new();
+        cola.leer(&fila.replace(":2", ":4"), |_, q| avisos.push(q)).unwrap();
+        assert_eq!(avisos, [4]);
     }
 }

@@ -735,6 +735,8 @@ struct Estado {
     /// V4B: generación del último anclaje. Una REST sólo suelta el veto con
     /// ticket de generación igual o mayor.
     ancla: u64,
+    ultimo_aviso_margen: Option<u64>,
+    fotos_margen_pendientes: u8,
     saldo: Option<f64>,
     marca_saldo: Option<u64>,
     ev_saldo: Evidencia,
@@ -859,11 +861,19 @@ impl Estado {
     /// Sin saldo observado en la era o con la equity incompleta: hace falta
     /// una REST (el caso 3a no la pide: es un dato completo).
     fn necesita_lectura(&self) -> bool {
-        self.saldo.is_none() || !self.completa
+        self.saldo.is_none() || !self.completa || self.fotos_margen_pendientes > 0
+    }
+
+    fn foto_de_margen(&mut self, holgada: bool) {
+        if self.fotos_margen_pendientes > 0 {
+            self.fotos_margen_pendientes = if holgada { self.fotos_margen_pendientes - 1 } else { 2 };
+        }
     }
 
     fn motivo_veto(&self) -> Option<&'static str> {
-        if self.saldo.is_none() {
+        if self.fotos_margen_pendientes > 0 {
+            Some("EsperandoHolgura")
+        } else if self.saldo.is_none() {
             Some("SinSaldo")
         } else if self.completa && self.rechazo_3a {
             Some("RechazoArranque")
@@ -876,6 +886,7 @@ impl Estado {
 
     /// Deja la equity incompleta con techo en la equity actual.
     fn incompleta(&mut self, motivo: &'static str) {
+        self.foto_de_margen(false);
         let actual = self.observacion().map(|o| o.equity);
         self.techo = match (self.techo, actual) {
             (Some(t), Some(a)) => Some(t.min(a)),
@@ -1528,6 +1539,8 @@ impl PuenteCuenta {
             socket,
             completa: false,
             anterior,
+            ultimo_aviso_margen: e.ultimo_aviso_margen.filter(|_| misma_cuenta),
+            fotos_margen_pendientes: if misma_cuenta && e.fotos_margen_pendientes > 0 { 2 } else { 0 },
             orden_sombra_f1: e.orden_sombra_f1,
             cartera_v5,
             cartera_relevo: conservar_cartera,
@@ -1623,7 +1636,7 @@ impl PuenteCuenta {
         sesion: u64,
         lectura: &L,
     ) -> Result<Observacion, Rechazo> {
-        self.observar_rest_de_sesion_con_ticket(ticket, sesion, lectura, false)
+        self.observar_rest_de_sesion_con_ticket(ticket, sesion, lectura, false, false)
             .map(|(obs, _)| obs)
     }
 
@@ -1633,6 +1646,7 @@ impl PuenteCuenta {
         sesion: u64,
         lectura: &L,
         cuerpo_f1_completo: bool,
+        margen_holgado: bool,
     ) -> Result<(Observacion, Option<Ticket>), Rechazo> {
         let l = lectura.lectura_cuenta();
         let mut e = self.estado();
@@ -1845,6 +1859,10 @@ impl PuenteCuenta {
             // El freno conserva la observación USDT; el publicador del saldo
             // espera la foto que pueda resolver este relevo.
             e.incompleta("EvidenciaInvalida");
+        }
+        if !self.uso_cartera_activo() {
+            let sana = admite_f1 && !e.rechazo_3a && margen_holgado;
+            e.foto_de_margen(sana);
         }
         e.generacion += 1;
         let sello_f1 = admite_f1.then(|| Self::ticket_bajo(&e));
@@ -2138,6 +2156,33 @@ impl PuenteCuenta {
         self.publicar_sombra_f1(&mut e, || DatoCarteraF1::Ilegible);
         self.notificar(&e);
         Ok(())
+    }
+
+    pub(crate) fn aviso_margen(&self, era: u64, socket: u64, hora: Option<u64>) -> bool {
+        let mut e = self.estado();
+        if self.vigente(&e, era).is_err() || socket != e.socket || e.socket_cerrado {
+            return false;
+        }
+        if let Some(hora) = hora {
+            if e.ultimo_aviso_margen.is_some_and(|anterior| hora <= anterior) {
+                return false;
+            }
+            e.ultimo_aviso_margen = Some(hora);
+        }
+        e.fotos_margen_pendientes = 2;
+        e.anclar("AvisoMargen");
+        if self.uso_cartera_activo() {
+            self.cambio_de_cartera(&mut e);
+        }
+        self.notificar(&e);
+        true
+    }
+
+    pub fn interrumpir_recuperacion_margen(&self, era: u64) {
+        let mut e = self.estado();
+        if e.era == era {
+            e.foto_de_margen(false);
+        }
     }
 
     /// `true` sin saldo observado en esta era o con la equity incompleta.
@@ -2657,6 +2702,7 @@ impl PuenteCuenta {
             return Err("CARTERA_REST_OBSOLETA".into());
         }
         self.aplicar_uso_cartera_bajo(&mut e, &lectura, cuenta, Some(corte));
+        e.foto_de_margen(cuenta.cuenta.margen_holgado);
         Ok(())
     }
 
@@ -2761,7 +2807,7 @@ impl PuenteCuenta {
         use ::execution_engine::colateral_index::CatalogoColateral;
         const POLVO_3A: f64 = 0.01; // mismo umbral del 3a USDT
         let datos = e.uso_cartera.as_ref()?;
-        if e.uso_pendiente_rest
+        if e.fotos_margen_pendientes > 0 || e.uso_pendiente_rest
             || datos.solicitado.elapsed() > CatalogoColateral::ventana_frescura_rest()
         {
             return None;
@@ -3067,7 +3113,7 @@ impl PuenteCuenta {
     /// acoplada (socket privado cortado/reconectado o evidencia inválida).
     pub fn cartera_necesita_resincronizar(&self) -> bool {
         let e = self.estado();
-        e.cartera_corte || e.cartera_evidencia_incompleta || e.uso_pendiente_rest
+        e.fotos_margen_pendientes > 0 || e.cartera_corte || e.cartera_evidencia_incompleta || e.uso_pendiente_rest
     }
 
     /// CARTERA-2b: registra un flujo externo de UN activo (income
