@@ -1,14 +1,16 @@
-//! Cómo se cumple una orden de la cartera: media hora para comprar o vender al mejor precio propio,
-//! puesta sólo mientras el oscilador acompaña. Reglas y prueba: PREREGISTRO_MINUTO.md (24 dic 2026).
+//! Cómo se cumple una orden de la cartera: una hora para comprar o vender al mejor precio propio, puesta sólo
+//! mientras el oscilador acompaña. Reglas y pruebas: PREREGISTRO_MINUTO.md (24 dic 2026) y
+//! PREREGISTRO_ESPERA_EN_LA_MARCA.md (25 dic 2026).
 //!
-//! Lógica pura: dice qué hacer y no manda nada. Medida en 422 horas de libro real y 38 monedas,
-//! cuesta 3,7 puntos básicos por lado; pegada sin mirar el oscilador, 4,6; cruzar el mercado, 6,8. El 3,5 %
-//! de las órdenes no se cumple a tiempo y acaba cruzando caro: el ahorro es de media, no de cada orden.
+//! Lógica pura: dice qué hacer y no manda nada. En las marcas de cuatro horas, que es cuando decide la cartera, cuesta
+//! 2,4 puntos básicos por lado (velas de un minuto, 38 monedas, enero a noviembre de 2026); con media hora, 2,7; pegada
+//! sin mirar el oscilador, 3,5. Una de cada cien no se cumple a tiempo y acaba cruzando caro: el ahorro es de media, no
+//! de cada orden. A cualquier otra hora el oscilador no ahorra nada.
 
 use crate::quantum_oscillator::QuantumOscillatorEngine;
 
 /// Tiempo para cumplir la orden esperando. Después se cruza lo que falte.
-pub const VENTANA_MS: u64 = 1_800_000;
+pub const VENTANA_MS: u64 = 3_600_000;
 /// Nota en contra que todavía se admite al empezar. Baja en línea recta hasta 0.
 pub const LISTON: f64 = 0.1;
 /// Una cotización más vieja que esto no sirve para decidir.
@@ -98,7 +100,7 @@ pub enum Quiere {
 }
 
 /// Decide un instante. Con `nota` en `NaN` la orden va pegada al mejor precio, que es lo que hace sin
-/// oscilador y cuesta 4,6 puntos básicos.
+/// oscilador y cuesta un punto básico más.
 pub fn quiere(lado: Lado, lleva_ms: u64, ahora_ms: u64, libro: Cotizacion, nota: f64) -> Quiere {
     let sirve = libro.compra.is_finite()
         && libro.venta.is_finite()
@@ -183,7 +185,7 @@ mod tests {
         ];
         for (lado, t0, segundos, precio) in esperado {
             let mut puesta: Option<f64> = None;
-            let fin = (1..=1800).find_map(|w| {
+            let fin = (1..=VENTANA_MS as usize / 1000).find_map(|w| {
                 let c = l[t0 + w];
                 let llena = |p: f64| match lado {
                     Lado::Compra => c.venta <= p,
