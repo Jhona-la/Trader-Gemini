@@ -1096,6 +1096,64 @@ pub fn live_evolution_armed_for_env() -> bool {
     std::env::var("TG_GENOME_ENV").map(|e| e.trim() == "demo").unwrap_or(false)
 }
 
+#[derive(Default)]
+struct CoberturaTelemetria {
+    interrumpida: bool,
+    en_curso: bool,
+    pendientes: usize,
+}
+
+impl CoberturaTelemetria {
+    fn completa(&self) -> bool {
+        !self.interrumpida && !self.en_curso
+    }
+
+    fn registrar(&mut self, lote: &storage_engine::mmap_bus::LoteTelemetria) {
+        use storage_engine::mmap_bus::{FRAME_PREDICTION_VS_REALITY, SUBSYSTEM_TENSOR_PREDICTOR};
+        self.en_curso = lote.en_curso;
+        if lote.reinicio || !lote.omitidas.is_empty() {
+            eprintln!(
+                "[TELEMETRY] Generación {}, reinicio {}, {} tramas omitidas {:?}. Se conserva el modelo de esta sesión.",
+                lote.generacion,
+                lote.reinicio,
+                lote.omitidas.len(),
+                lote.omitidas
+            );
+            self.interrumpida = true;
+        }
+        if self.interrumpida {
+            self.pendientes = 0;
+            return;
+        }
+        // F1-004: sólo son avisos. Las etiquetas siguen entrando por sample_realized_returns.
+        let avisos = lote
+            .tramas
+            .iter()
+            .filter(|f| {
+                f.subsystem_id == SUBSYSTEM_TENSOR_PREDICTOR
+                    && f.frame_type == FRAME_PREDICTION_VS_REALITY
+            })
+            .count();
+        self.pendientes = self.pendientes.saturating_add(avisos);
+    }
+
+    fn reentrenar(
+        &mut self,
+        observaciones: usize,
+        iteracion: usize,
+        entrenar: impl FnOnce() -> Result<(f64, f64), String>,
+    ) -> Option<(f64, f64)> {
+        if self.completa()
+            && ((observaciones >= 10 && iteracion % 20 == 0) || self.pendientes >= 10)
+        {
+            let resultado = entrenar().ok()?;
+            self.pendientes = 0;
+            return Some(resultado);
+        }
+        None
+    }
+}
+
 pub struct LiveEvolutionDaemon {
     pub state: QuantumHotSwapState,
     pub arena: Arc<GlobalArena>,
@@ -1110,6 +1168,7 @@ pub struct LiveEvolutionDaemon {
     drift_evidence: EvidenceEwma,
     return_observation_revision: u64,
     pub forest: crate::online_random_forest::TrueOnlineRandomForest,
+    cobertura: CoberturaTelemetria,
     /// F4.5: PnL realizado visto por coin en el ciclo anterior — para muestrear
     /// retornos de la ESTRATEGIA (deltas reales), no beta del mercado.
     pub last_realized_by_coin: std::collections::HashMap<usize, f64>,
@@ -1177,6 +1236,7 @@ impl LiveEvolutionDaemon {
             drift_evidence: EvidenceEwma::default(),
             return_observation_revision: 0,
             forest: crate::online_random_forest::TrueOnlineRandomForest::new(5000),
+            cobertura: CoberturaTelemetria::default(),
             last_realized_by_coin: std::collections::HashMap::new(),
             returns_history: Vec::with_capacity(1024),
             returns_by_coin: std::collections::HashMap::new(),
@@ -1229,11 +1289,15 @@ impl LiveEvolutionDaemon {
                     );
                 }
                 Ok(_) => {}
-                Err(e) => println!("⚠️ [TELEMETRY] skip_to_head falló ({e}); se intentará al leer"),
+                Err(e) => {
+                    self.cobertura.interrumpida = true;
+                    eprintln!(
+                        "⚠️ [TELEMETRY] Sin continuidad inicial ({e}). Se conserva el modelo."
+                    );
+                }
             }
         }
 
-        let mut pending_new_obs = 0;
         let mut telemetry_read_failed = false;
 
         loop {
@@ -1246,26 +1310,18 @@ impl LiveEvolutionDaemon {
             // Ingest Telemetry into the Shadow Forest
             if let Some(reader) = telemetry_reader.as_mut() {
                 match reader.read_latest_frames() {
-                    Ok(frames) => {
+                    Ok(lote) => {
                         if telemetry_read_failed {
                             println!("ℹ️ [TELEMETRY] lectura recuperada; continuidad histórica NO acreditada");
                             telemetry_read_failed = false;
                         }
-                        for f in frames {
-                            // SUBSYSTEM_TENSOR_PREDICTOR = 12, FRAME_PREDICTION_VS_REALITY = 30
-                            if f.subsystem_id == 12 && f.frame_type == 30 {
-                                // F1-004: Telemetría de diagnóstico / logging solamente.
-                                // La ingesta causal al Shadow Forest se realiza de forma única y libre de fuga temporal
-                                // en sample_realized_returns a través de take_last_closed_trade, eliminando
-                                // la doble contabilización y la divergencia semántica de rasgos.
-                                pending_new_obs += 1;
-                            }
-                        }
+                        self.cobertura.registrar(&lote);
                     }
                     Err(error) => {
                         if !telemetry_read_failed {
                             eprintln!("⚠️ [TELEMETRY] evidencia no disponible: {error}; no equivale a cero observaciones");
                         }
+                        self.cobertura.interrumpida = true;
                         telemetry_read_failed = true;
                     }
                 }
@@ -1278,16 +1334,18 @@ impl LiveEvolutionDaemon {
                 .read()
                 .map(|o| o.len())
                 .unwrap_or(0);
-            if (obs_count >= 10 && self.iteration_count % 20 == 0) || pending_new_obs >= 10 {
-                if let Ok((acc, mse)) = self.forest.retrain_models() {
-                    println!(
-                        "🌲 [SHADOW RANDOM FOREST] Reentrenado con éxito sobre {} observaciones! Accuracy: {:.2}%, MSE: {:.6}",
-                        obs_count,
-                        acc * 100.0,
-                        mse
-                    );
-                    pending_new_obs = 0;
-                }
+            if let Some((acc, mse)) =
+                self.cobertura
+                    .reentrenar(obs_count, self.iteration_count, || {
+                        self.forest.retrain_models()
+                    })
+            {
+                println!(
+                    "🌲 [SHADOW RANDOM FOREST] Reentrenado con éxito sobre {} observaciones! Accuracy: {:.2}%, MSE: {:.6}",
+                    obs_count,
+                    acc * 100.0,
+                    mse
+                );
             }
 
             // Aplicar thresholds óptimos del Shadow Forest a la Arena ÚNICAMENTE cuando está entrenado
@@ -1471,7 +1529,10 @@ impl LiveEvolutionDaemon {
                         // F1-004: Ingesta causal con rasgos fotografiados en la APERTURA.
                         // Erradica la fuga temporal post-hoc donde el bosque aprendía con microestructura
                         // post-movimiento leída del registro tras el cierre.
-                        if let Some(record) = coin.take_last_closed_trade() {
+                        if self.cobertura.interrumpida {
+                            // Ingerir un cierre también ajusta el GBDT en línea, aun sin reentreno.
+                            let _ = coin.take_last_closed_trade();
+                        } else if let Some(record) = coin.take_last_closed_trade() {
                             self.forest.shadow_evaluate_with_features_dir(
                                 record.entry_shadow_features,
                                 record.net_pnl_pct,
@@ -1658,7 +1719,7 @@ impl LiveEvolutionDaemon {
     /// Prepara el entorno y lanza la búsqueda evolutiva walk-forward en `tokio::task::spawn_blocking`
     /// sin bloquear el event loop de 500 ms de `run_online_learning_loop`.
     pub fn spawn_shadow_evaluation(&mut self) {
-        if self.eval_task.is_some() {
+        if self.eval_task.is_some() || !self.cobertura.completa() {
             return;
         }
 
@@ -2085,6 +2146,10 @@ impl LiveEvolutionDaemon {
 
         // D-746 — MULTIPLICIDAD ACUMULADA
         self.cumulative_trials = accumulated_trials(self.cumulative_trials, trials_ronda);
+        // La búsqueda pudo comenzar antes del salto. Conservar el recuento de ensayos.
+        if !self.cobertura.completa() {
+            return;
+        }
         let dsr_verdict = crate::selection_stats::edge_survives_multiplicity(
             &candidate_returns,
             self.cumulative_trials,
@@ -2174,6 +2239,80 @@ impl LiveEvolutionDaemon {
 mod evidence_regressions {
     use super::*;
     use crate::return_evidence::{EvidenceError, MeanStatistic};
+
+    #[test]
+    fn con_salto_ni_el_reloj_ni_diez_avisos_sustituyen_el_modelo() {
+        let mut cobertura = CoberturaTelemetria::default();
+        let aviso = storage_engine::TelemetryFrame {
+            subsystem_id: 12,
+            frame_type: 30,
+            ..Default::default()
+        };
+        let mut lote = storage_engine::mmap_bus::LoteTelemetria {
+            tramas: vec![aviso; 10],
+            ..Default::default()
+        };
+        let mut modelo = 1;
+        let mut entrenar = || {
+            modelo += 1;
+            Ok((1.0, 0.0))
+        };
+        cobertura.registrar(&lote);
+        assert!(cobertura.reentrenar(50, 1, &mut entrenar).is_some());
+        lote.omitidas = 10..11;
+        cobertura.registrar(&lote);
+        assert!(cobertura.reentrenar(50, 20, &mut entrenar).is_none());
+        lote.omitidas = 11..11;
+        cobertura.registrar(&lote);
+        assert!(cobertura.reentrenar(50, 40, &mut entrenar).is_none());
+        assert!(!cobertura.completa());
+        assert_eq!(modelo, 2);
+    }
+
+    #[test]
+    fn tras_un_salto_se_vigila_el_pnl_sin_actualizar_el_bosque() {
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        let mut d = LiveEvolutionDaemon::new(
+            QuantumHotSwapState::new(),
+            arena.clone(),
+            true,
+            ":memory:",
+            "",
+        );
+        let pnl = &arena.coins[0].metrics.pnl_realized;
+        d.sample_realized_returns();
+        pnl.store(1.0, Ordering::Relaxed);
+        d.sample_realized_returns();
+        assert_eq!(d.forest.observations.read().unwrap().len(), 1);
+        d.cobertura
+            .registrar(&storage_engine::mmap_bus::LoteTelemetria {
+                omitidas: 7..8,
+                ..Default::default()
+            });
+        pnl.store(2.0, Ordering::Relaxed);
+        d.sample_realized_returns();
+        assert_eq!(d.returns_history.len(), 2);
+        assert_eq!(d.forest.observations.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reserva_en_curso_espera_y_reinicio_invalida_la_sesion() {
+        let mut cobertura = CoberturaTelemetria::default();
+        let mut lote = storage_engine::mmap_bus::LoteTelemetria {
+            en_curso: true,
+            tramas: vec![Default::default(); 10],
+            ..Default::default()
+        };
+        cobertura.registrar(&lote);
+        assert!(!cobertura.completa());
+        lote.en_curso = false;
+        cobertura.registrar(&lote);
+        assert!(cobertura.completa());
+        assert_eq!(cobertura.pendientes, 0);
+        lote.reinicio = true;
+        cobertura.registrar(&lote);
+        assert!(!cobertura.completa());
+    }
 
     #[test]
     fn studentized_mean_uses_sqrt_n_with_sample_variance() {

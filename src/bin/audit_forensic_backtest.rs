@@ -561,7 +561,13 @@ async fn run_forensic_backtest() -> Resultado<()> {
     // ═══════════════════════════════════════════════════════════════════════
     // PASO 3: Cargar datos históricos de ticks
     // ═══════════════════════════════════════════════════════════════════════
-    let cli_sym = std::env::args().nth(1);
+    let mut argumentos: Vec<_> = std::env::args().collect();
+    let tope = backtest_engine::tope_cinta(&argumentos)?;
+    if let Some(i) = argumentos.iter().position(|a| a == "--max-records") {
+        argumentos.drain(i..i + 2);
+    }
+    let mut posicionales = argumentos.into_iter().skip(1);
+    let cli_sym = posicionales.next();
     let data_path = if let Some(sym) = cli_sym {
         if sym.ends_with(".bin") {
             sym
@@ -576,7 +582,7 @@ async fn run_forensic_backtest() -> Resultado<()> {
     // ningún expect; un fallo de apertura, de mapeo o de integridad TGB termina con su mensaje.
     let tape = tick_tape::logica::open_logical_tape(
         std::path::Path::new(&data_path),
-        tick_tape::tgb::Presupuesto::sin_tope(),
+        tick_tape::tgb::Presupuesto::hasta(tope),
     )
     .map_err(|error| format!("No se pudo abrir {data_path}: {error}"))?;
     let bytes = tape.as_bytes();
@@ -593,15 +599,15 @@ async fn run_forensic_backtest() -> Resultado<()> {
         );
     }
     let total_file_ticks = registros.len();
-    let max_ticks_env = std::env::args()
-        .nth(2)
+    let max_ticks_env = posicionales
+        .next()
         .and_then(|v| v.parse::<usize>().ok())
         .or_else(|| std::env::var("MAX_TICKS").ok().and_then(|v| v.parse::<usize>().ok()))
         .unwrap_or(total_file_ticks);
     // D-686: FORENSIC_START_TICK desplaza el inicio de la ventana, de modo que
     // las particiones de entrenamiento y validación se evalúan sin copiar datos.
-    let start_tick = std::env::args()
-        .nth(3)
+    let start_tick = posicionales
+        .next()
         .and_then(|v| v.parse::<usize>().ok())
         .or_else(|| std::env::var("FORENSIC_START_TICK").ok().and_then(|v| v.parse::<usize>().ok()))
         .unwrap_or(0)

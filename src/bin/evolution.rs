@@ -1,3 +1,4 @@
+use backtest_engine::booktick_replay::{medir_ventana, ReplayStats};
 use chrono::{DateTime, Utc};
 use god_engine_core::ml_inference::NanoForest;
 use quantum_arena::genome::SuperGenotype as Genotype;
@@ -40,21 +41,11 @@ fn main() {
     }
 }
 
-fn evolve_main() {
-    quantum_arena::symbol_registry::update_registry(vec![
-        quantum_arena::symbol_registry::SymbolSpec {
-            symbol: "BTCUSDT".to_string(),
-            min_notional: 5.0,
-            tick_size: 0.1,
-            step_size: 0.001,
-            max_leverage: 120,
-            maker_fee: 0.0002,
-            taker_fee: 0.0004,
-            min_qty: 0.001,
-            is_shadow: false,
-        },
-    ]);
+fn promovible(seleccion: &ReplayStats, validacion: &ReplayStats) -> bool {
+    seleccion.aprueba() && validacion.aprueba() && validacion.trades >= 15
+}
 
+fn evolve_main() {
     let args: Vec<String> = std::env::args().collect();
     let mut symbol = "BTCUSDT".to_string();
     let mut initial_capital = 0.0;
@@ -80,7 +71,12 @@ fn evolve_main() {
     println!("🌌 RUST QUANTUM EVOLUTION ENGINE (SIMULATED ANNEALING)");
     println!("============================================================");
 
-    let file_path = format!("data/{}_ticks.bin", symbol);
+    // --file admite directamente un tramo del conversor junto a su manifiesto L1.
+    let file_path = args
+        .windows(2)
+        .find(|p| p[0] == "--file")
+        .map(|p| p[1].clone())
+        .unwrap_or_else(|| format!("data/{}_ticks.bin", symbol));
     let file = match File::open(&file_path) {
         Ok(f) => f,
         Err(_) => {
@@ -215,10 +211,11 @@ fn evolve_main() {
         Some(_) => println!("   ✅ 6 series FRED cargadas — omni REAL por fecha en cada tick."),
         None => println!("   ⚠️ Sin red: omni NEUTRO documentado (stats.omni_neutral=true)."),
     }
+    let libro = backtest_engine::libro_observado(std::path::Path::new(&file_path), &symbol, &mmap);
     let replay_cfg = backtest_engine::booktick_replay::ReplayConfig {
         initial_capital,
         warmup_ticks: 200,
-        trade_only: true, // aggTrades: sin libro real, solo eventos de trade
+        trade_only: !libro,
         shift_atr_frac: 0.10, // histórico (DIV-1)
     };
     // El LLAMADOR registra specs del símbolo bajo evaluación (la función de
@@ -341,12 +338,16 @@ fn evolve_main() {
         // micro-ticks sintéticos. El motor sintético queda solo para
         // exploración rápida de otros bins; el SA QUE PROMUEVE evalúa honesto.
         // (train_replay/omni_hist/replay_cfg se preparan UNA vez antes del bucle.)
-        let rep = backtest_engine::booktick_replay::run_booktick_replay(
+        let Some(rep) = medir_ventana(
+            &format!("IS {i}"),
             &train_replay,
             &test_cfg,
             omni_hist.as_ref(),
             &replay_cfg,
-        );
+            libro,
+        ) else {
+            return;
+        };
         let _out_pnl: Vec<f64> = Vec::new();
         out_stats[0] = rep.wr_net();
         out_stats[1] = rep.trades as f64;
@@ -447,6 +448,10 @@ fn evolve_main() {
             score += rep.metrics.calmar.min(10.0) * 500.0;
         }
 
+        if !rep.aprueba() {
+            score = f64::NAN;
+        }
+
         if i % 20 == 0 {
             println!("🔄 Iter {}: Curr Score = {:.2} (Best: {:.2}) | IS Cap: {:.2}, Trades: {}, WinRate: {:.2} | Temp: {:.2}", i, score, selection.best_score().unwrap_or(f64::NEG_INFINITY), capital, trades, out_stats[0], temp);
         }
@@ -487,12 +492,16 @@ fn evolve_main() {
     let _best_out_pnl = vec![0.0; train_len];
     let mut best_out_stats = [0.0; 10];
     // X-006: reporte IS del campeón sobre el MOTOR HONESTO (ticks reales).
-    let best_rep = backtest_engine::booktick_replay::run_booktick_replay(
+    let Some(best_rep) = medir_ventana(
+        "IS campeón",
         &train_replay,
         &best_config,
         omni_hist.as_ref(),
         &replay_cfg,
-    );
+        libro,
+    ) else {
+        return;
+    };
     best_out_stats[0] = best_rep.wr_net();
     best_out_stats[1] = best_rep.trades as f64;
     best_out_stats[2] = best_rep.final_capital;
@@ -577,17 +586,19 @@ fn evolve_main() {
     let (oos_with_context, warmup_ticks) =
         backtest_engine::oos_context::prepend_is_context(&train_replay, &oos_replay, 50_000);
     let oos_cfg = backtest_engine::booktick_replay::ReplayConfig {
-        initial_capital,
         warmup_ticks, // sólo el prefijo IS realmente disponible (PnL no se cuenta)
-        trade_only: true,
-        shift_atr_frac: 0.10, // histórico (DIV-1)
+        ..replay_cfg
     };
-    let oos_rep = backtest_engine::booktick_replay::run_booktick_replay(
+    let Some(oos_rep) = medir_ventana(
+        "OOS",
         &oos_with_context,
         &best_config,
         omni_hist.as_ref(),
         &oos_cfg,
-    );
+        libro,
+    ) else {
+        return;
+    };
     out_stats_test[0] = oos_rep.wr_net();
     out_stats_test[1] = oos_rep.trades as f64;
     out_stats_test[2] = oos_rep.final_capital;
@@ -666,7 +677,7 @@ fn evolve_main() {
     // exportados a data/dynamic_config.json que NADIE leía en runtime — el
     // campeón moría con el proceso. Gate de honestidad: solo se promueve si
     // el OOS es positivo NETO (jamás promover un perdedor de walk-forward).
-    if oos_net_pnl > 0.0 && oos_trades >= 15.0 {
+    if promovible(&best_rep, &oos_rep) {
         match quantum_arena::genome_store::GenomeEnvelope::promote(
             best_config.clone(),
             "sa_evolver",
@@ -689,13 +700,16 @@ fn evolve_main() {
                     "explícita"
                 }
             ),
-            Err(e) => println!("❌ [X-014] Promoción al almacén falló: {}", e),
+            Err(e) => {
+                println!("❌ [X-014] Promoción al almacén falló: {}", e);
+                return;
+            }
         }
     } else {
         println!(
-            "🛡️ [X-014] Campeón NO promovido: OOS neto {:+.4} ({} trades) — walk-forward insuficiente o negativo.",
-            oos_net_pnl, oos_trades as u64
+            "🛡️ [X-014] Sin promoción ni exportación. Neto visible IS {best_is_net_pnl:+.4}, OOS {oos_net_pnl:+.4} ({oos_trades} cierres)."
         );
+        return;
     }
 
     // Read existing config to preserve fields we don't optimize (symbols, leverage)
@@ -727,4 +741,29 @@ fn evolve_main() {
     std::fs::write("data/dynamic_config.json", out_json)
         .expect("Unable to write dynamic_config.json");
     println!("💾 Exported to data/dynamic_config.json (all fields preserved).");
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn promocion_exige_ambos_netos_visibles_y_quince_cierres_oos() {
+        let bien = ReplayStats {
+            net_pnl: 1.0,
+            final_capital: 101.0,
+            trades: 15,
+            ..Default::default()
+        };
+        assert!(promovible(&bien, &bien));
+        assert!(!promovible(&bien, &ReplayStats { trades: 14, ..bien }));
+        for neto in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let mal = ReplayStats {
+                net_pnl: neto,
+                ..bien
+            };
+            assert!(!promovible(&mal, &bien));
+            assert!(!promovible(&bien, &mal));
+        }
+    }
 }
