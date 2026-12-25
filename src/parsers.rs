@@ -17,12 +17,15 @@ pub fn parse_binance_depth5_levels<'a>(
     Some((e, s, u, n))
 }
 
+/// Hora, moneda, última actualización, niveles, hora de la bolsa (T) y actualización anterior (pu).
+pub type ConSecuencia<'a> = (i64, &'a str, i64, usize, u64, Option<u64>);
+
 /// Extrae también T y pu en el mismo parseo. Si faltan, no hay prueba de retiradas.
 pub fn parse_binance_depth5_con_secuencia<'a>(
     json_str: &'a mut str,
     bids_out: &mut [(f64, f64); 5],
     asks_out: &mut [(f64, f64); 5],
-) -> Option<(i64, &'a str, i64, usize, u64, Option<u64>)> {
+) -> Option<ConSecuencia<'a>> {
     let bytes: &'a mut [u8] = unsafe { json_str.as_bytes_mut() };
     let parsed = simd_json::to_borrowed_value(bytes).ok()?;
     let data = if let Some(d) = parsed.get("data") {

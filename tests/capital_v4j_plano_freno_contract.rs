@@ -866,7 +866,7 @@ fn f8_flujo_identificado_y_retiro_incierto_no_rearman() {
         "el retiro se etiqueto como perdida de mercado"
     );
     assert!(
-        m.arena.capital_incompleto.load(Ordering::Acquire) == false,
+        !m.arena.capital_incompleto.load(Ordering::Acquire),
         "fixture: veto segun el estado del puente"
     );
     assert!(texto(HOST).contains("sin politica de ajuste (no se etiqueta como perdida de mercado; pico y freno se conservan)"));

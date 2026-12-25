@@ -741,6 +741,7 @@ pub struct ContextoEntrada<'a> {
     pub comision_usdt: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_entry_fill(
     ts_ms: u64,
     symbol: &str,
@@ -763,6 +764,7 @@ pub fn record_entry_fill(
 }
 
 /// Pure entry serializer; signed commission must already have a currency contract.
+#[allow(clippy::too_many_arguments)]
 pub fn entry_fill_journal_line(
     ts_ms: u64,
     symbol: &str,

@@ -171,6 +171,7 @@ impl RedTeamPreTradeGate {
 
     /// Conserva la puntuación real también en un veto. La validación numérica sigue primero.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluar_con_puntuacion(
         &self,
         is_buy: bool,

@@ -229,18 +229,19 @@ impl Libro {
             self.pendientes.pop_front();
             cambio = true;
         }
-        if cambio && self.pendientes.len() == 1 {
-            if let Some(l) = &mut self.lectura {
-                l.flujo = [0, 1].map(|lado| {
-                    let mut suma = Flujo::default();
-                    for m in &self.historia {
-                        let f = m.flujo[lado]?;
-                        suma.baja += f.baja;
-                        suma.retirada += f.retirada;
-                    }
-                    (suma.baja.is_finite() && suma.retirada.is_finite()).then_some(suma)
-                });
-            }
+        if cambio
+            && self.pendientes.len() == 1
+            && let Some(l) = &mut self.lectura
+        {
+            l.flujo = [0, 1].map(|lado| {
+                let mut suma = Flujo::default();
+                for m in &self.historia {
+                    let f = m.flujo[lado]?;
+                    suma.baja += f.baja;
+                    suma.retirada += f.retirada;
+                }
+                (suma.baja.is_finite() && suma.retirada.is_finite()).then_some(suma)
+            });
         }
     }
 
@@ -409,6 +410,7 @@ impl Comparacion {
     }
 
     /// Devuelve solo el veto añadido. Sin lectura o sin consenso de las cotas, se abstiene.
+    #[allow(clippy::too_many_arguments)]
     pub fn decidir(
         &mut self,
         puerta: &RedTeamPreTradeGate,

@@ -198,17 +198,17 @@ fn test_c5_god_engine_registry_tda_and_red_team_observables() {
     assert!(b0 >= 1.0, "Betti 0 debe ser >= 1.0: {}", b0);
     assert!(b1 >= 0.0, "Betti 1 debe ser >= 0.0: {}", b1);
     assert!(
-        entropy >= 0.0 && entropy <= 1.0,
+        (0.0..=1.0).contains(&entropy),
         "Entropía TDA debe estar en [0, 1]: {}",
         entropy
     );
     assert!(
-        void_risk >= 0.0 && void_risk <= 1.0,
+        (0.0..=1.0).contains(&void_risk),
         "Void risk debe estar en [0, 1]: {}",
         void_risk
     );
     assert!(
-        rt_comp >= 0.0 && rt_comp <= 1.0,
+        (0.0..=1.0).contains(&rt_comp),
         "Red-team compound risk debe estar en [0, 1]: {}",
         rt_comp
     );

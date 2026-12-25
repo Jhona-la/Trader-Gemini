@@ -1345,6 +1345,7 @@ impl RiskEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_single_intent(
         &mut self,
         coin_id: usize,

@@ -107,9 +107,9 @@ fn suma_cinco_niveles_y_concentra_solo_el_primero() {
     foto(&mut libro, 120, datos);
     let l = libro.leer(INICIO + MINUTO).unwrap();
     assert_eq!(l.profundidad, [200.0, 450.0]);
-    for lado in 0..2 {
-        let cola: f64 = datos[lado][1..].iter().map(|x| x.1).sum();
-        assert_eq!(l.concentracion[lado], datos[lado][0].1 / cola);
+    for (concentracion, lado) in l.concentracion.iter().zip(&datos) {
+        let cola: f64 = lado[1..].iter().map(|x| x.1).sum();
+        assert_eq!(*concentracion, lado[0].1 / cola);
     }
 }
 

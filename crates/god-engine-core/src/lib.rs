@@ -3238,37 +3238,37 @@ impl GodEngineCore {
                 .registry
                 .set_for_coin(coin_id, "sombra_wr_disc_mitad_b", s.disc_mitad_b);
         }
-        if let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id) {
-            if let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp) {
-                self.arena.registry.set_for_coin(
-                    coin_id,
-                    "sombra_friccion_real_menos_modelada_bp",
-                    f.media_bp,
-                );
-                self.arena
-                    .registry
-                    .set_for_coin(coin_id, "sombra_friccion_ee_bp", f.ee_bp);
-                // SOL (2026-10-20, §3-3): las mitades y el n que el contrato
-                // de consumo necesita para promover (o no) la corrección.
-                self.arena.registry.set_for_coin(
-                    coin_id,
-                    "sombra_friccion_mitad_a_bp",
-                    f.media_mitad_a_bp,
-                );
-                self.arena.registry.set_for_coin(
-                    coin_id,
-                    "sombra_friccion_mitad_b_bp",
-                    f.media_mitad_b_bp,
-                );
-                self.arena
-                    .registry
-                    .set_for_coin(coin_id, "sombra_friccion_n", f.n as f64);
-                // Observabilidad de la promo: cuánto se promovió al gate.
-                let promo = self.correccion_friccion_promovida_bp(coin_id, friccion_bp);
-                self.arena
-                    .registry
-                    .set_for_coin(coin_id, "friccion_promovida_bp", promo);
-            }
+        if let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id)
+            && let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp)
+        {
+            self.arena.registry.set_for_coin(
+                coin_id,
+                "sombra_friccion_real_menos_modelada_bp",
+                f.media_bp,
+            );
+            self.arena
+                .registry
+                .set_for_coin(coin_id, "sombra_friccion_ee_bp", f.ee_bp);
+            // SOL (2026-10-20, §3-3): las mitades y el n que el contrato
+            // de consumo necesita para promover (o no) la corrección.
+            self.arena.registry.set_for_coin(
+                coin_id,
+                "sombra_friccion_mitad_a_bp",
+                f.media_mitad_a_bp,
+            );
+            self.arena.registry.set_for_coin(
+                coin_id,
+                "sombra_friccion_mitad_b_bp",
+                f.media_mitad_b_bp,
+            );
+            self.arena
+                .registry
+                .set_for_coin(coin_id, "sombra_friccion_n", f.n as f64);
+            // Observabilidad de la promo: cuánto se promovió al gate.
+            let promo = self.correccion_friccion_promovida_bp(coin_id, friccion_bp);
+            self.arena
+                .registry
+                .set_for_coin(coin_id, "friccion_promovida_bp", promo);
         }
     }
 
@@ -15137,7 +15137,7 @@ mod tests_qo_593 {
         // co-despacho same-direction:
         let hueco = (60_000.0f64 / 30_000.0).ln();
         assert!(
-            hueco >= 0.60 && hueco < 0.80,
+            (0.60..0.80).contains(&hueco),
             "el caso de prueba debe estar en [0.60, 0.80): {hueco}"
         );
         assert!(
