@@ -6,10 +6,11 @@ use strategy_core::plazas::{coinbase, se_mira, upbit};
 
 /// Una petición a la vez en cada plaza, y por debajo de las diez por segundo que admiten.
 const TURNO: Duration = Duration::from_millis(150);
-/// Lo que se la deja en paz cuando dice basta.
+/// Lo que se la deja en paz cuando dice basta, o más si ella pide más.
 const CASTIGO: Duration = Duration::from_secs(600);
-/// Lo que se espera a una plaza en cada reparto. Lo que no llegue se pide en el siguiente.
-const PACIENCIA: Duration = Duration::from_secs(90);
+/// Se las pregunta mientras contesta Binance. Cuando Binance acaba, sólo se las espera esto: lo que no llegue se pide
+/// en el siguiente reparto.
+pub(super) const PACIENCIA: Duration = Duration::from_secs(30);
 /// Velas por petición, las que admite cada una: de cuatro horas en Upbit y de una hora en Coinbase.
 const PAGINA_UPBIT: u64 = 200;
 const PAGINA_COINBASE: u64 = 296 * HORA_MS;
@@ -58,7 +59,11 @@ impl Plazas {
             .map_err(|e| e.without_url().to_string())?;
         let estado = r.status().as_u16();
         if matches!(estado, 403 | 418 | 429) {
-            cola.proxima = Instant::now() + CASTIGO;
+            let pide = r.headers().get("Retry-After");
+            let pide = pide
+                .and_then(|h| h.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs);
+            cola.proxima = Instant::now() + CASTIGO.max(pide.unwrap_or_default());
         }
         if estado != 200 {
             return Err(format!("HTTP {estado}"));
@@ -106,7 +111,9 @@ pub(super) type Velas = Vec<(u64, Vela)>;
 
 fn mercados(plaza: usize, lista: &Value) -> Resultado<BTreeSet<String>> {
     let clave = ["market", "id"][plaza];
+    // Coinbase deja en la lista las que retiró
     let m: BTreeSet<_> = (filas(lista)?.iter())
+        .filter(|x| x["status"].as_str().is_none_or(|s| s == "online"))
         .filter_map(|x| x[clave].as_str().map(String::from))
         .collect();
     if m.len() < 100 {
@@ -124,13 +131,15 @@ fn fecha(ms: u64) -> String {
 
 fn rutas(plaza: usize, mercado: &str, desde: u64, hasta: u64) -> Vec<String> {
     if plaza == 0 {
-        // «to» no se incluye. Las dos velas más viejas de la primera vez no caben, y dos de ciento ochenta no se notan.
-        let n = ((hasta - desde) / PERIODO).clamp(1, PAGINA_UPBIT);
-        let ruta = format!(
-            "/candles/minutes/240?market={mercado}&to={}&count={n}",
-            fecha(hasta)
-        );
-        return vec![ruta];
+        // «to» no se incluye
+        let n = hasta.saturating_sub(desde) / PERIODO;
+        return (0..n)
+            .step_by(PAGINA_UPBIT as usize)
+            .map(|i| {
+                let (hasta, n) = (fecha(hasta - i * PERIODO), (n - i).min(PAGINA_UPBIT));
+                format!("/candles/minutes/240?market={mercado}&to={hasta}&count={n}")
+            })
+            .collect();
     }
     (desde..hasta)
         .step_by(PAGINA_COINBASE as usize)
@@ -180,7 +189,8 @@ fn ordena(plaza: usize, mut velas: Velas, veces: f64, desde: u64, hasta: u64) ->
     let mut juntas = BTreeMap::<u64, Vela>::new();
     for (t, [p, v]) in velas {
         let cierra = t / PERIODO * PERIODO + PERIODO;
-        let cerrada = t >= desde && t + dura <= hasta && cierra <= hasta;
+        // Una que no empieza a su hora caería en el bloque de antes, que aún no la había visto
+        let cerrada = t.is_multiple_of(dura) && t >= desde && t + dura <= hasta && cierra <= hasta;
         if cerrada && se_mira(plaza, cierra / 1000) {
             let j = juntas.entry(cierra).or_insert([0.0; 2]);
             *j = [p * veces, j[1] + v];
@@ -226,17 +236,32 @@ impl DeFuera {
     }
 }
 
-/// Pone al día las velas de una plaza para estas monedas. Lo que falla se queda como estaba y se dice una vez.
+/// Lo que hay que pedir a una plaza y desde cuándo. Si la vez anterior no dio tiempo a todas, primero las atrasadas.
+pub(super) fn faltan(
+    nombres: &[String],
+    plaza: usize,
+    corte: u64,
+    cache: &Mapa<Historia>,
+) -> Vec<(String, u64)> {
+    let nada = DeFuera::default();
+    let desde = |s| (cache.get(s).map_or(&nada, |h| &h.fuera[plaza])).desde(corte);
+    let mut v: Vec<_> = nombres.iter().map(|s| (s.clone(), desde(s))).collect();
+    v.sort_by_key(|x| x.1);
+    v
+}
+
+/// Pide las velas de una plaza para estas monedas y las va dejando en `hay`, por si se la corta a medias. Lo que falla
+/// se queda como estaba.
 pub(super) async fn trae(
     b: &impl Bolsa,
     plaza: usize,
     faltan: Vec<(String, u64)>,
     corte: u64,
-) -> Vec<(String, Velas)> {
-    let (empezo, mut fallos, mut hay) = (Instant::now(), 0, Vec::new());
-    let todas = faltan.len();
+    hay: &mut Vec<(String, Velas)>,
+) {
+    let mut fallos = 0;
     for (s, desde) in faltan {
-        if fallos >= 5 || empezo.elapsed() > PACIENCIA {
+        if fallos >= 5 {
             break;
         }
         match b.fuera(plaza, &s, desde, corte).await {
@@ -247,13 +272,6 @@ pub(super) async fn trae(
             }
         }
     }
-    let velas = hay.iter().filter(|(_, v)| !v.is_empty()).count();
-    println!(
-        "{} {velas} monedas con velas nuevas, {} de {todas} preguntadas",
-        NOMBRES[plaza].to_uppercase(),
-        hay.len()
-    );
-    hay
 }
 
 #[cfg(test)]
@@ -301,6 +319,23 @@ mod pruebas {
         );
     }
 
+    #[test]
+    fn una_vela_que_no_empieza_a_su_hora_no_se_mira() {
+        let tarde = |p: usize, x| ordena(p, vec![(T + x, [7.0, 1.0])], 1.0, T, T + 2 * PERIODO);
+        assert!(tarde(0, HORA_MS).is_empty() && tarde(1, 1).is_empty());
+        assert_eq!(tarde(0, 0).len(), 1);
+    }
+
+    #[test]
+    fn las_retiradas_de_coinbase_no_se_piden() {
+        let mut m: Vec<_> = (0..100)
+            .map(|i| json!({"id": format!("X{i}-USD"), "status": "online"}))
+            .collect();
+        m.push(json!({"id": "VIEJA-USD", "status": "delisted"}));
+        assert!(!mercados(1, &json!(m)).unwrap().contains("VIEJA-USD"));
+        assert!(mercados(1, &json!(m[1..])).is_err(), "le falta una");
+    }
+
     /// El caso que debe fallar: el lunes a las 00:00 Coinbase puede traer lo de toda la semana.
     #[test]
     fn el_primer_bloque_del_lunes_no_se_mira_en_coinbase() {
@@ -319,7 +354,10 @@ mod pruebas {
         assert_eq!(primera, T - VELAS as u64 * PERIODO);
         assert_eq!(
             rutas(0, "KRW-BTC", primera, T),
-            ["/candles/minutes/240?market=KRW-BTC&to=2026-12-20T00:00:00Z&count=200"]
+            [
+                "/candles/minutes/240?market=KRW-BTC&to=2026-12-20T00:00:00Z&count=200",
+                "/candles/minutes/240?market=KRW-BTC&to=2026-11-16T16:00:00Z&count=2"
+            ]
         );
         let r = rutas(1, "BTC-USD", primera, T);
         assert_eq!(r.len(), 3);

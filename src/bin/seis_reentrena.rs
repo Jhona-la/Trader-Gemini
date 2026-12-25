@@ -1499,7 +1499,9 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
         },
     )?;
     for (plaza, a) in FUERA.iter().zip(&alli) {
-        let hay = a.iter().filter(|v| !v.is_empty()).count();
+        let hay = (a.iter())
+            .filter(|v| v.iter().any(|v| v[0].is_finite()))
+            .count();
         eprintln!("{plaza}: velas de {hay} monedas");
         exige!(hay >= PUESTOS / 4, "sólo hay {hay} monedas en {plaza}");
     }

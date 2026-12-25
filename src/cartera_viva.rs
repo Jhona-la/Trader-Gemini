@@ -628,17 +628,20 @@ impl Objetivo {
     }
 }
 
-/// Pone al día lo que se ve de estas monedas en otras plazas. Si algo falla, esa medida se queda sin dato.
-async fn mira_fuera(b: &impl Bolsa, nombres: &[String], corte: u64, cache: &mut Mapa<Historia>) {
-    let faltan = |p: usize| {
-        let una = |s: &String| (s.clone(), cache[s].fuera[p].desde(corte));
-        nombres.iter().map(una).collect()
-    };
-    let (corea, eeuu) = tokio::join!(
-        fuera::trae(b, 0, faltan(0), corte),
-        fuera::trae(b, 1, faltan(1), corte)
-    );
-    for (p, llegan) in [corea, eeuu].into_iter().enumerate() {
+/// Pone al día lo que se ve de estas monedas en otras plazas con lo que ha llegado. Lo que no llegó se queda sin dato.
+fn mira_fuera(
+    nombres: &[String],
+    corte: u64,
+    cache: &mut Mapa<Historia>,
+    llegan: [Vec<(String, fuera::Velas)>; PLAZAS],
+) {
+    for (p, llegan) in llegan.into_iter().enumerate() {
+        println!(
+            "{} {} monedas con velas nuevas, {} preguntadas",
+            fuera::NOMBRES[p].to_uppercase(),
+            llegan.iter().filter(|(_, v)| !v.is_empty()).count(),
+            llegan.len()
+        );
         for (s, velas) in llegan {
             if let Some(h) = cache.get_mut(&s) {
                 h.fuera[p].pon(velas);
@@ -679,6 +682,51 @@ async fn calcular(
     });
     let nombres = mas_dinero(&b.datos(Dato::Volumen).await?, &reglas, ultima)?;
     cache.retain(|s, _| nombres.contains(s));
+    let fin = ultima + HORA_MS;
+    let [kr, us] = [0, 1].map(|p| fuera::faltan(&nombres, p, fin, cache));
+    let (mut corea, mut eeuu) = (Vec::new(), Vec::new());
+    let nombres = {
+        let plazas = async {
+            tokio::join!(
+                fuera::trae(b, 0, kr, fin, &mut corea),
+                fuera::trae(b, 1, us, fin, &mut eeuu)
+            )
+        };
+        let aqui = de_binance(b, nombres, &reglas, &libros, ultima, cache);
+        tokio::pin!(plazas, aqui);
+        tokio::select! {
+            _ = &mut plazas => aqui.await?,
+            r = &mut aqui => {
+                let nombres = r?;
+                let _ = tokio::time::timeout(fuera::PACIENCIA, plazas).await;
+                nombres
+            }
+        }
+    };
+    mira_fuera(&nombres, fin, cache, [corea, eeuu]);
+    if corte(b.ahora()) != ultima {
+        return Err("corte vencido".into());
+    }
+    let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
+    let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
+    let pesos = nombres
+        .into_iter()
+        .zip(pesos)
+        .zip(series)
+        .map(|((s, p), serie)| (s, (p, serie.cierre[HORAS - 1])))
+        .collect();
+    Ok(Objetivo { ultima, pesos })
+}
+
+/// Pone al día las velas de Binance de estas monedas. Devuelve las que sirven.
+async fn de_binance(
+    b: &impl Bolsa,
+    nombres: Vec<String>,
+    reglas: &Mapa<Reglas>,
+    libros: &Mapa<Cotizacion>,
+    ultima: u64,
+    cache: &mut Mapa<Historia>,
+) -> Resultado<Vec<String>> {
     let candidatas = nombres.len();
     let mut utiles = Vec::with_capacity(candidatas);
     let mut lejos = 0;
@@ -710,20 +758,7 @@ async fn calcular(
             utiles.len()
         ));
     }
-    let nombres = utiles;
-    mira_fuera(b, &nombres, ultima + HORA_MS, cache).await;
-    if corte(b.ahora()) != ultima {
-        return Err("corte vencido".into());
-    }
-    let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
-    let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
-    let pesos = nombres
-        .into_iter()
-        .zip(pesos)
-        .zip(series)
-        .map(|((s, p), serie)| (s, (p, serie.cierre[HORAS - 1])))
-        .collect();
-    Ok(Objetivo { ultima, pesos })
+    Ok(utiles)
 }
 
 // --- Decisiones puras. Una pérdida observada queda enclavada aunque el saldo rebote. ---
@@ -4040,9 +4075,41 @@ mod pruebas {
         monedas: Vec<&'static str>,
         paginas: Mutex<Vec<(u64, usize, bool)>>,
         pagos: Mutex<Vec<u64>>,
+        /// Lo que tarda cada plaza en contestar por una moneda
+        tarda: [Duration; PLAZAS],
+    }
+
+    /// El caso que debe fallar: una plaza lenta retrasa medio minuto y nada más. Lo que ya había contestado vale, y
+    /// la vez siguiente se empieza por las que se quedaron sin preguntar.
+    #[tokio::test(start_paused = true)]
+    async fn una_plaza_lenta_retrasa_medio_minuto_y_nada_mas() {
+        let b = MercadoSimulado {
+            monedas: vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"],
+            tarda: [Duration::from_secs(1), Duration::from_secs(11)],
+            ..Default::default()
+        };
+        let una = |s: &&str| (s.to_string(), reglas_prueba());
+        let reglas = b.monedas.iter().map(una).collect();
+        let (mut cache, empezo) = (Mapa::new(), Instant::now());
+        let _ = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+        assert_eq!(empezo.elapsed(), fuera::PACIENCIA);
+        let fin = corte(T) + HORA_MS;
+        let nombres: Vec<String> = b.monedas.iter().map(|s| s.to_string()).collect();
+        let al_dia = |p| fuera::faltan(&nombres, p, fin, &cache);
+        let cuantas = |p| al_dia(p).iter().filter(|x| x.1 == fin - PERIODO).count();
+        assert_eq!([cuantas(0), cuantas(1)], [10, 2]);
+        assert_eq!(
+            al_dia(1)[8..].iter().map(|x| &x.0).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
     }
 
     impl Bolsa for MercadoSimulado {
+        async fn fuera(&self, p: usize, _: &str, _: u64, fin: u64) -> Resultado<fuera::Velas> {
+            tokio::time::sleep(self.tarda[p]).await;
+            Ok(vec![(fin, [1.0, 1.0])])
+        }
+
         fn ahora(&self) -> u64 {
             T
         }

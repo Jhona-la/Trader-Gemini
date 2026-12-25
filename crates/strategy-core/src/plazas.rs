@@ -46,7 +46,10 @@ pub fn coinbase(simbolo: &str) -> Option<(String, f64)> {
     let b = match b {
         "CELO" => "CGLD",
         "DYDX" => "COSMOSDYDX",
-        "ZETA" => "ZETACHAIN",
+        // Nombres nuevos de 2026, comprobados por precio el 23 de diciembre
+        "BEAMX" => "BEAM",
+        "JUP" => "JUPITER",
+        "LIT" => "LIGHTER",
         _ => b,
     };
     Some((format!("{b}-USD"), n))
@@ -212,6 +215,8 @@ mod pruebas {
             Some(("BABYDOGE-USD".into(), 1e6))
         );
         assert_eq!(coinbase("CELOUSDT"), Some(("CGLD-USD".into(), 1.0)));
+        assert_eq!(coinbase("ZETAUSDT"), Some(("ZETA-USD".into(), 1.0)));
+        assert_eq!(coinbase("JUPUSDT"), Some(("JUPITER-USD".into(), 1.0)));
         assert_eq!(coinbase("1INCHUSDT"), Some(("1INCH-USD".into(), 1.0)));
         assert_eq!(nombre("BTCUSDC"), None);
     }
