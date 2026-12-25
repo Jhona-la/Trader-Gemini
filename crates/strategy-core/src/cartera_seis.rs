@@ -516,6 +516,50 @@ fn reparte(notas: &[f64], f: &Foto) -> Vec<f64> {
     w
 }
 
+/// Dólares de posición que hacen falta de media por moneda para que quepan las órdenes, de 5 como poco.
+const POR_MONEDA: f64 = 8.0;
+/// Entrar y salir cuesta: la que ya está dentro aguanta hasta caer a tantas veces el corte.
+const AGUANTE: f64 = 1.6;
+
+/// Cuántas monedas caben con `dinero` de posición: un número par, de diez a [`PUESTOS`].
+pub fn cuantas_caben(dinero: f64) -> usize {
+    let mitad = dinero / POR_MONEDA / 2.0;
+    2 * mitad.clamp(MINIMO as f64 / 2.0, PUESTOS as f64 / 2.0) as usize
+}
+
+/// Con poco dinero no caben cien monedas. Se queda con las de más peso, la mitad por lado, y les reparte lo de
+/// las demás. Si caben todas, no toca nada. Con 50 dólares a 3 veces el tamaño se empieza con 18 y la ganancia por
+/// unidad de riesgo es la misma: CRECIMIENTO_Y_DINERO.md (Consejo, 25 dic 2026).
+pub fn las_que_caben(objetivo: &[f64], actual: &[f64], cuantas: usize) -> Vec<f64> {
+    if objetivo.iter().filter(|x| **x != 0.0).count() <= cuantas {
+        return objetivo.to_vec();
+    }
+    let corte = cuantas / 2;
+    let mut quedan = vec![0.0; objetivo.len()];
+    for lado in [1.0, -1.0] {
+        let mut orden: Vec<_> = (0..objetivo.len())
+            .filter(|&i| objetivo[i] * lado > 0.0)
+            .collect();
+        orden.sort_by(|&a, &b| objetivo[b].abs().total_cmp(&objetivo[a].abs()));
+        let mut dentro: Vec<_> = (orden.iter().copied().enumerate())
+            .filter(|&(r, i)| (r as f64) < AGUANTE * corte as f64 && actual[i] * lado > 0.0)
+            .map(|(_, i)| i)
+            .collect();
+        let faltan = corte.saturating_sub(dentro.len());
+        let nuevas: Vec<_> = (orden.iter().copied())
+            .filter(|i| !dentro.contains(i))
+            .take(faltan)
+            .collect();
+        dentro.extend(nuevas);
+        let suma = |v: &[usize]| v.iter().map(|&i| objetivo[i].abs()).sum::<f64>();
+        let veces = suma(&orden) / suma(&dentro);
+        for i in dentro {
+            quedan[i] = objetivo[i] * veces;
+        }
+    }
+    quedan
+}
+
 /// Posición nueva desde la `actual`: sólo se mueve lo que se aparta más de [`BANDA`] veces el peso medio, y
 /// sólo hasta el borde. Una moneda sin objetivo se cierra entera. `None` si las dos listas no casan o traen
 /// algo que no es un número.
@@ -756,6 +800,42 @@ mod tests {
         assert_eq!(n, 4);
         assert!(p[2].is_nan());
         assert_eq!([p[0], p[1], p[3], p[4]], [3.5, 1.0, 3.5, 2.0]);
+    }
+
+    #[test]
+    fn con_poco_dinero_se_queda_con_las_de_mas_peso() {
+        let dinero = [0.0, 50.0, 150.0, 500.0, 1_600.0, 1e9];
+        assert_eq!(dinero.map(cuantas_caben), [10, 10, 18, 62, 100, 100]);
+        let objetivo = [0.4, 0.3, 0.2, 0.1, 0.0, -0.5, -0.3, -0.2];
+        let nada = [0.0; 8];
+        assert_eq!(las_que_caben(&objetivo, &nada, 7), objetivo, "caben todas");
+        // Dos por lado. La tercera de cada lado, que ya estaba dentro, gana a la segunda; una del otro lado no cuenta.
+        let actual = [0.0, -0.3, 0.2, 0.0, 0.5, 0.0, 0.0, -0.2];
+        for (tenia, bien) in [
+            (
+                nada,
+                [4.0 / 7.0, 3.0 / 7.0, 0.0, 0.0, 0.0, -0.625, -0.375, 0.0],
+            ),
+            (
+                actual,
+                [
+                    2.0 / 3.0,
+                    0.0,
+                    1.0 / 3.0,
+                    0.0,
+                    0.0,
+                    -5.0 / 7.0,
+                    0.0,
+                    -2.0 / 7.0,
+                ],
+            ),
+        ] {
+            let w = las_que_caben(&objetivo, &tenia, 4);
+            assert!(
+                w.iter().zip(bien).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{w:?}"
+            );
+        }
     }
 
     #[test]
