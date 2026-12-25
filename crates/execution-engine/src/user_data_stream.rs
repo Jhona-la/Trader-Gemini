@@ -261,6 +261,7 @@ pub struct UserDataStreamer {
     api_secret: Option<String>,
     expired_flag: Arc<AtomicBool>,
     arena: Option<Arc<quantum_arena::GlobalArena>>,
+    catalogo: Option<Arc<std::sync::Mutex<crate::colateral_index::CatalogoColateral>>>,
     /// X-011 (REHAB-4): bandera de apagado — sin ella, el streamer de la era
     /// demo seguía vivo tras la transición a mainnet y sus ACCOUNT_UPDATE de
     /// TESTNET pisaban el capital real del plano compartido.
@@ -281,6 +282,7 @@ impl UserDataStreamer {
             api_secret: None,
             expired_flag: Arc::new(AtomicBool::new(false)),
             arena: None,
+            catalogo: None,
             shutdown: None,
             socket: std::sync::atomic::AtomicU64::new(SIN_SOCKET),
         }
@@ -316,6 +318,13 @@ impl UserDataStreamer {
         &self.puente
     }
 
+    pub fn con_catalogo(
+        mut self,
+        catalogo: Arc<std::sync::Mutex<crate::colateral_index::CatalogoColateral>>,
+    ) -> Self {
+        self.catalogo = Some(catalogo);
+        self
+    }
     pub fn with_arena(mut self, arena: Arc<quantum_arena::GlobalArena>) -> Self {
         self.arena = Some(arena);
         self
@@ -742,7 +751,7 @@ impl UserDataStreamer {
             order_status: String,
             #[serde(rename = "x", default)]
             execution_type: String,
-            #[serde(rename = "i")]
+            #[serde(rename = "i", default)]
             order_id: u64,
             /// V4J (punto 2): `l` y `z` se leen como decimal (cadena de fills exacta en 1e-8).
             #[serde(rename = "l", default)]
@@ -906,7 +915,7 @@ impl UserDataStreamer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(o.trade_time_ms.unwrap_or(0));
-        let new_fill = self
+        let (new_fill, del_nucleo, recibo) = self
             .registry
             .apply_trade_update_for_accounting(&update, now);
         if new_fill {
@@ -940,9 +949,8 @@ impl UserDataStreamer {
         //
         // B3.7 (repro demo_v26): el servicio de Algo puede convertir la
         // pierna disparada en orden MARKET — el respaldo por clientOrderId
-        // firmado (wdTP_/wdSL_/<base>_TP/_SL/_TPR/_SLR) mantiene la
-        // detección. Los reduce-only de emergencia (UUID simple) NO son
-        // bracket: esos cierres los contabiliza el core.
+        // firmado (wdTP_/wdSL_/<base>_TP/_SL/_TPR/_SLR) mantiene la detección.
+        // El UUID de un MARKET por sí solo no prueba que lo enviara el núcleo.
         let close_kind = if new_fill {
             if crate::trade_accounting::is_closing_bracket_order(&update.order_type) {
                 Some(crate::trade_accounting::trigger_kind(&update.order_type))
@@ -952,40 +960,32 @@ impl UserDataStreamer {
         } else {
             None
         };
-        if let Some(trigger) = close_kind {
-            let was_long = update.side.eq_ignore_ascii_case("SELL"); // SELL cierra long
-            let (entry_price, entry_fee, entry_qty) = self
-                .arena
-                .as_deref()
-                .and_then(|arena| {
-                    quantum_arena::symbol_registry::try_index(&update.symbol)
-                        .and_then(|ci| arena.coins.get(ci))
-                })
-                .map(|c| {
-                    let maybe_p = c
-                        .positions
-                        .slots()
-                        .into_iter()
-                        .find(|p| p.is_open() && p.is_long.load(std::sync::atomic::Ordering::Relaxed) == was_long)
-                        .or_else(|| c.positions.slots().into_iter().find(|p| p.is_open()))
-                        .unwrap_or(c.positions.get_slot(0));
-                    (
-                        maybe_p.entry_price.load(std::sync::atomic::Ordering::Relaxed),
-                        maybe_p.entry_fee.load(std::sync::atomic::Ordering::Relaxed),
-                        maybe_p.quantity.load(std::sync::atomic::Ordering::Relaxed),
-                    )
-                })
-                .unwrap_or((0.0, 0.0, 0.0));
-            let qty = update.last_filled_qty;
-            // B3.21 — si la reconciliación consumió la posición local antes
-            // del fill (entry=0), el diario de contexto B3.1 carga la última
-            // entrada registrada del símbolo+lado.
-            let entry_price = if entry_price > 0.0 {
-                entry_price
+        if let Some(trigger) = close_kind.or((new_fill && del_nucleo).then_some("CORE")) {
+            let was_long = update.side.eq_ignore_ascii_case("SELL");
+            let pierna = update.position_side.as_str();
+            let lado_valido = (was_long || update.side.eq_ignore_ascii_case("BUY"))
+                && (pierna.is_empty()
+                    || pierna == "BOTH"
+                    || pierna == if was_long { "LONG" } else { "SHORT" });
+            let entrada = if !lado_valido {
+                None
+            } else if del_nucleo {
+                recibo // Un recibo ambiguo nunca se sustituye por una nueva ocupante.
             } else {
-                crate::trade_accounting::last_journal_entry_px(&update.symbol, was_long)
-                    .unwrap_or(0.0)
+                let posiciones = self.arena.as_ref().and_then(|arena| {
+                    let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
+                    Some(&arena.coins.get(i)?.positions)
+                });
+                crate::trade_accounting::entrada_de_cierre(
+                    posiciones,
+                    &update.symbol,
+                    was_long,
+                    limite_entrada(&update),
+                    &update.client_order_id,
+                )
             };
+            let entry_price = entrada.map_or(0.0, |e| e.precio);
+            let qty = update.last_filled_qty;
             // D-701: fuente única del PnL bruto. La fórmula que había aquí
             // —`(entrada − salida)·qty·signo` con `signo = +1` para el largo—
             // invertía el signo en AMBAS direcciones: cada TP se apuntaba como
@@ -1007,12 +1007,23 @@ impl UserDataStreamer {
             } else {
                 0.0
             };
-            let fees = update.commission
-                + if entry_qty > 0.0 {
-                    entry_fee * (qty / entry_qty)
-                } else {
-                    0.0
-                };
+            let activo_comision = update.commission_asset.trim().to_ascii_uppercase();
+            let cambio = match (&self.catalogo, activo_comision.as_str(), marca_fill) {
+                (_, "USDT" | "", _) => None,
+                (_, activo, Some(t)) if update.symbol.strip_suffix("USDT") == Some(activo) => {
+                    Some(crate::colateral_index::CambioComision {
+                        activo: activo.to_owned(),
+                        precio_usdt: update.last_filled_price,
+                        activo_ms: t,
+                        usdt_ms: None,
+                    })
+                }
+                (Some(cat), activo, Some(t)) => cat
+                    .try_lock()
+                    .ok()
+                    .and_then(|c| c.cambio_comision(activo, t)),
+                _ => None,
+            };
             let cierre = crate::trade_accounting::BracketClose {
                 ts_ms: update.trade_time_ms,
                 symbol: update.symbol.clone(),
@@ -1022,7 +1033,16 @@ impl UserDataStreamer {
                 exit_price: update.last_filled_price,
                 stop_price: o.stop_price,
                 pnl_gross,
-                fees,
+                id_orden: update.order_id,
+                id_operacion: update.trade_id,
+                orden_llena: update.status == OrderStatus::Filled,
+                reserva: entrada.and_then(|e| e.reserva),
+                comision: comision_leida,
+                activo_comision,
+                cambio,
+                comision_entrada_usdt: entrada
+                    .filter(|e| update.cumulative_filled_qty <= e.cantidad)
+                    .and_then(|e| e.prorrata(qty)),
                 trigger,
                 slippage_bps,
             };
@@ -1540,6 +1560,21 @@ fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
         frac.push('0');
     }
     entero.parse::<i64>().ok()?.checked_mul(100_000_000)?.checked_add(frac.parse::<i64>().ok()?)
+}
+
+/// Una protección no puede corresponder a una reapertura posterior a su creación.
+fn limite_entrada(u: &TradeUpdate) -> u64 {
+    let id = &u.client_order_id;
+    let creacion = ["wdTP_", "wdSL_"]
+        .into_iter()
+        .find_map(|prefijo| id.strip_prefix(prefijo))
+        .and_then(|s| s.split_once('_'))
+        // El host emite micros Unix. Los identificadores antiguos o ajenos no datan la entrada.
+        .filter(|(marca, _)| marca.len() == 16)
+        .and_then(|(micros, _)| micros.parse::<u64>().ok());
+    creacion.map_or(u.trade_time_ms, |micros| {
+        u.trade_time_ms.min(micros / 1_000)
+    })
 }
 
 fn numero_del_evento(v: Option<&serde_json::Value>) -> Option<f64> {
@@ -2269,10 +2304,68 @@ mod tests {
         streamer.dispatch(texto.as_bytes());
     }
 
+    #[test]
+    fn cuentas_clave_ws_independiente_del_cliente_y_precio_del_propio_par() {
+        use crate::trade_accounting::{drain_bracket_closes, TEST_QUEUE_LOCK};
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flujo = UserDataStreamer::new(
+            BinanceClient::new(String::new(), true),
+            Arc::new(OrderRegistry::new()),
+        );
+        let _ = drain_bracket_closes();
+        for (cliente, orden) in [("a_TP", 8), ("a_TP", 9), ("copia_TP", 8)] {
+            let ev = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":101,
+                "o":{"s":"BNBUSDT","c":cliente,"S":"BUY","ps":"SHORT","o":"MARKET",
+                "X":"PARTIALLY_FILLED","i":orden,"q":"2","l":"1","z":"1","L":"300",
+                "n":"0.01","N":"BNB","T":100,"t":7}});
+            flujo.dispatch(ev.to_string().as_bytes());
+        }
+        let filas = drain_bracket_closes();
+        assert_eq!(filas.iter().map(|c| c.id_orden).collect::<Vec<_>>(), [8, 9]);
+        assert_eq!(filas[0].comision_salida_usdt(), Some(3.0));
+        assert_eq!(filas[0].cambio.as_ref().unwrap().activo_ms, 100);
+    }
+
+    #[tokio::test]
+    async fn cuentas_el_recibo_local_espera_el_fill_y_admite_sus_parciales() {
+        use crate::trade_accounting::{EntradaCierre, TEST_QUEUE_LOCK};
+        let registro = Arc::new(OrderRegistry::new());
+        let entrada = EntradaCierre {
+            precio: 100.0,
+            cantidad: 2.0,
+            comision_usdt: Some(0.4),
+            reserva: Some((1, 7)),
+        };
+        crate::order_registry::CIERRE_LOCAL
+            .scope(Some(entrada), async {
+                registro.register_intent("local", "PARUSDT", "BUY", "SHORT", "MARKET", 2.0, 100);
+            })
+            .await;
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flujo = UserDataStreamer::new(BinanceClient::new(String::new(), true), registro);
+        for (id, ms, acumulado) in [(11, 110, 1), (12, 111, 2), (11, 5_111, 1)] {
+            let evento = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":ms,
+                "o":{"s":"PARUSDT","c":"local","S":"BUY","ps":"SHORT","o":"MARKET",
+                "X":"PARTIALLY_FILLED","i":9,"q":"2","l":"1","z":acumulado,"L":"99",
+                "n":"0.1","N":"USDT","T":ms,"t":id}});
+            flujo.dispatch(evento.to_string().as_bytes());
+        }
+        let cierres: Vec<_> = crate::trade_accounting::drain_bracket_closes()
+            .into_iter()
+            .filter(|c| c.symbol == "PARUSDT")
+            .collect();
+        assert_eq!(cierres.len(), 2);
+        for c in cierres {
+            assert_eq!(
+                (c.id_orden, c.reserva, c.trigger),
+                (9, Some((1, 7)), "CORE")
+            );
+            assert!((c.checked_numeric_net_pnl().unwrap() - 0.7).abs() < 1e-12);
+        }
+    }
     /// B3.7 repro demo_v26 (orden testnet 2643726644): el fill que cerró el
-    /// SHORT BNBUSDT era un MARKET reduce-only con UUID simple — el despacho
-    /// X-008 del propio host, NO una pierna de bracket. Ese cierre lo
-    /// contabiliza el core; el hook B3.7 NO debe encolarlo.
+    /// SHORT BNBUSDT era un MARKET reduce-only con UUID simple. Sin una
+    /// intención vinculada, por el UUID solo no se atribuye al núcleo.
     #[test]
     fn test_b37_repro_reduce_only_uuid_no_es_bracket() {
         let _guard = crate::trade_accounting::TEST_QUEUE_LOCK.lock();
@@ -2283,7 +2376,7 @@ mod tests {
         let drained = crate::trade_accounting::drain_bracket_closes();
         assert!(
             drained.iter().all(|bc| bc.symbol != "BNBUSDT"),
-            "un MARKET reduce-only con UUID simple NO es BracketClose (lo cuenta el core)"
+            "un UUID sin recibo no demuestra una salida del núcleo"
         );
     }
 
@@ -2333,7 +2426,8 @@ mod tests {
         assert_eq!(c.symbol, "BTCUSDT");
         assert!(c.was_long, "SELL cierra LONG");
         assert!((c.exit_price - 61000.0).abs() < 1e-9, "precio de salida del fill");
-        assert!((c.fees - 0.02).abs() < 1e-9, "comisión real del fill");
+        assert_eq!(c.comision_salida_usdt(), Some(0.02));
+        assert_eq!((c.id_orden, c.id_operacion), (99, 42));
         assert_eq!(c.trigger, "TP");
     }
 
@@ -2366,8 +2460,7 @@ mod tests {
             assert_eq!(order.total_commission, commission);
             let closes = sink.0.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(closes.len(), 1);
-            assert_eq!(closes[0].fees, commission);
-            assert!(closes[0].fees.is_finite());
+            assert_eq!(closes[0].comision_salida_usdt(), Some(commission));
         }
     }
 }

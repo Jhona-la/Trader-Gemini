@@ -309,7 +309,7 @@ fn v4e_p1c_contrato_de_fuente_host_resincronizador_y_publicador() {
         .split("let Some(era_mainnet) = era_del_relevo else {")
         .nth(1)
         .unwrap();
-    let transicion = &transicion[..transicion.find("let unified_cap =").unwrap()];
+    let transicion = &transicion[..transicion.find("let entrada_cierre = engine_real").unwrap()];
     assert!(!transicion.contains("fetch_account"));
     assert!(host.contains("token.generation() == ticket.sesion()"));
     assert!(host.contains("observar_rest_de_sesion(ticket, token_arranque.generation(), &l)"));

@@ -13,12 +13,41 @@ fn close() -> BracketClose {
         exit_price: 110.0,
         stop_price: 109.0,
         pnl_gross: 20.0,
-        fees: 0.5,
+        comision: Some(0.5),
+        activo_comision: "USDT".into(),
+        comision_entrada_usdt: Some(0.0),
         trigger: "TP",
         slippage_bps: -0.1,
+        ..Default::default()
     }
 }
 
+#[test]
+fn cuentas_comision_ausente_o_sin_moneda_no_equivale_a_cero() {
+    let mut c = close();
+    c.comision = None;
+    assert_eq!(c.checked_numeric_net_pnl(), Err(E::InvalidFees));
+    c.comision = Some(0.0);
+    assert_eq!(c.checked_numeric_net_pnl(), Ok(20.0));
+    c.activo_comision.clear();
+    assert_eq!(c.checked_numeric_net_pnl(), Err(E::InvalidFees));
+    c.activo_comision = "BNB".into();
+    c.comision = Some(0.01);
+    let v: serde_json::Value = serde_json::from_str(&c.journal_line().unwrap()).unwrap();
+    assert_eq!(v["comision"], 0.01);
+    assert_eq!(v["activo_comision"], "BNB");
+    assert!(v["fees"].is_null() && v["net"].is_null());
+    assert_eq!(c.checked_numeric_net_pnl(), Err(E::InvalidFees));
+}
+
+#[test]
+fn cuentas_sin_entrada_el_diario_no_publica_un_resultado() {
+    let mut c = close();
+    c.entry_price = 0.0;
+    let v: serde_json::Value = serde_json::from_str(&c.journal_line().unwrap()).unwrap();
+    assert!(v["entry"].is_null() && v["pnl_gross"].is_null() && v["net"].is_null());
+    assert_eq!(c.checked_numeric_net_pnl(), Err(E::InvalidEntryPrice));
+}
 #[test]
 fn legacy_pnl_does_not_export_infinite_entry() {
     assert_eq!(gross_pnl(true, f64::INFINITY, 110.0, 1.0), 0.0);
@@ -119,7 +148,7 @@ fn net_admission_rejects_invalid_fields_individually() {
             3 => c.exit_price = f64::NAN,
             4 => c.stop_price = -1.0,
             5 => c.pnl_gross = f64::NAN,
-            6 => c.fees = f64::INFINITY,
+            6 => c.comision = Some(f64::INFINITY),
             _ => c.slippage_bps = f64::NAN,
         }
         assert!(c.checked_numeric_net_pnl().is_err(), "case {i}");
@@ -133,9 +162,9 @@ fn zero_and_signed_fees_keep_their_arithmetic_meaning() {
     assert_eq!(c.checked_numeric_net_pnl(), Ok(19.5));
     c.exit_price = c.entry_price;
     c.pnl_gross = 0.0;
-    c.fees = 0.0;
+    c.comision = Some(0.0);
     assert_eq!(c.checked_numeric_net_pnl(), Ok(0.0));
-    c.fees = -0.5;
+    c.comision = Some(-0.5);
     assert_eq!(c.checked_numeric_net_pnl(), Ok(0.5));
 }
 
@@ -152,7 +181,7 @@ fn unknown_entry_can_be_journalled_but_cannot_be_used_as_numeric_outcome() {
 fn finite_operands_cannot_overflow_net_or_gross_learning_arithmetic() {
     let mut c = close();
     c.pnl_gross = f64::MAX;
-    c.fees = -f64::MAX;
+    c.comision = Some(-f64::MAX);
     assert_eq!(c.checked_numeric_net_pnl(), Err(E::NonFiniteCalculation));
     assert!(c.journal_line().is_err());
     c = close();
@@ -170,7 +199,7 @@ fn close_json_escapes_text_and_preserves_sub_micro_values() {
     c.entry_price = 1e-8;
     c.exit_price = 2e-8;
     c.pnl_gross = 1e-18;
-    c.fees = 2e-20;
+    c.comision = Some(2e-20);
     let line = c.journal_line().unwrap();
     assert_eq!(line.lines().count(), 1);
     let value: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -201,7 +230,7 @@ fn numeric_net_scales_with_money_units_and_is_stateless() {
     scaled.exit_price *= 100.0;
     scaled.stop_price *= 100.0;
     scaled.pnl_gross *= 100.0;
-    scaled.fees *= 100.0;
+    scaled.comision = scaled.comision.map(|c| c * 100.0);
     assert_eq!(
         scaled.checked_numeric_net_pnl().unwrap(),
         100.0 * c.checked_numeric_net_pnl().unwrap()

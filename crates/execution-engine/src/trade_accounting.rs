@@ -15,11 +15,8 @@
 //!      actualizar estadísticas. Saturación, contexto ausente o invalidez
 //!      pueden excluir evidencia; no se garantiza aprender de todos los cierres.
 //!
-//! HONESTIDAD: si el arena local no tiene la posición (adoptada tras
-//! reconexión), entry=0 y pnl_gross=0 — el registro queda como evidencia
-//! del disparo (slippage/fees reales) sin inventar PnL; la contabilidad
-//! neta del símbolo vive en el exchange (income, ya usada por el
-//! fee-breaker B3.6).
+//! Sin entrada propia o sin comisión valorable, el diario conserva el fill
+//! con neto nulo. El auditor y Kelly exigen el mismo neto comprobado.
 
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -43,7 +40,7 @@ fn crear_carpeta_de_fills() {
 }
 
 /// Un cierre por pierna de bracket, con todo el contexto disponible.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BracketClose {
     pub ts_ms: u64,
     pub symbol: String,
@@ -59,10 +56,19 @@ pub struct BracketClose {
     /// Gross PnL: (exit-entry)*qty for long, opposite for short.
     /// Zero may still mean unknown in legacy producers; use numeric validation.
     pub pnl_gross: f64,
-    /// Signed costs in one common currency: positive expense, negative rebate.
-    /// The record does not yet carry currency or conversion provenance.
-    pub fees: f64,
-    /// "TP" | "SL" | "TRAIL"
+    /// Identidad del exchange. Cero significa que falta esa parte.
+    pub id_orden: u64,
+    pub id_operacion: u64,
+    /// Con esta ejecución la orden quedó llena: no vendrán más.
+    pub orden_llena: bool,
+    /// Ranura y generación de la entrada, si se conocen.
+    pub reserva: Option<(usize, u64)>,
+    /// La comisión de salida conserva el signo y la moneda del evento.
+    pub comision: Option<f64>,
+    pub activo_comision: String,
+    pub cambio: Option<crate::colateral_index::CambioComision>,
+    pub comision_entrada_usdt: Option<f64>,
+    /// "TP" | "SL" | "TRAIL" | "CORE" o diagnóstico de emergencia.
     pub trigger: &'static str,
     /// Slippage del disparo en bps ADVERSOS (positivo = peor que el trigger).
     pub slippage_bps: f64,
@@ -123,12 +129,34 @@ pub fn checked_gross_pnl(was_long: bool, entry_price: f64, exit_price: f64, qty:
 }
 
 impl BracketClose {
-    /// Reject numeric corruption before statistics/learning. Missing entry (0)
-    /// is not breakeven. This does NOT establish provenance or deduplication.
+    pub fn comision_salida_usdt(&self) -> Option<f64> {
+        let importe = self.comision.filter(|c| c.is_finite())?;
+        if self.activo_comision.eq_ignore_ascii_case("USDT") {
+            return Some(importe);
+        }
+        let cambio = self.cambio.as_ref()?;
+        let coste = importe * cambio.precio_usdt;
+        (cambio.precio_usdt.is_finite()
+            && cambio.precio_usdt > 0.0
+            && !self.activo_comision.is_empty()
+            && cambio.activo == self.activo_comision
+            && cambio.activo_ms <= self.ts_ms
+            && cambio.usdt_ms.is_none_or(|t| t <= self.ts_ms)
+            && coste.is_finite()
+            && (coste != 0.0 || importe == 0.0))
+            .then_some(coste)
+    }
+
+    pub fn comisiones_usdt(&self) -> Option<f64> {
+        let total = self.comision_entrada_usdt? + self.comision_salida_usdt()?;
+        total.is_finite().then_some(total)
+    }
+
+    /// Una entrada desconocida o un coste sin valorar no acreditan un resultado.
     pub fn checked_numeric_net_pnl(&self) -> Result<f64, AccountingError> {
         self.validate_journal_fields()?;
         checked_gross_pnl(self.was_long, self.entry_price, self.exit_price, self.qty)?;
-        let net = self.pnl_gross - self.fees;
+        let net = self.pnl_gross - self.comisiones_usdt().ok_or(AccountingError::InvalidFees)?;
         if net.is_finite() { Ok(net) } else { Err(AccountingError::NonFiniteCalculation) }
     }
 
@@ -136,13 +164,32 @@ impl BracketClose {
         if self.symbol.trim().is_empty() { return Err(AccountingError::InvalidSymbol); }
         if !self.qty.is_finite() || self.qty <= 0.0 { return Err(AccountingError::InvalidQuantity); }
         // Zero entry retains diagnostic records from legacy unknown-context producers.
-        if !self.entry_price.is_finite() || self.entry_price < 0.0 { return Err(AccountingError::InvalidEntryPrice); }
-        if !self.exit_price.is_finite() || self.exit_price <= 0.0 { return Err(AccountingError::InvalidExitPrice); }
-        if !self.stop_price.is_finite() || self.stop_price < 0.0 { return Err(AccountingError::InvalidStopPrice); }
-        if !self.pnl_gross.is_finite() { return Err(AccountingError::InvalidGrossPnl); }
-        if !self.fees.is_finite() { return Err(AccountingError::InvalidFees); }
-        if !self.slippage_bps.is_finite() { return Err(AccountingError::InvalidSlippage); }
-        if !(self.pnl_gross - self.fees).is_finite() { return Err(AccountingError::NonFiniteCalculation); }
+        if !self.entry_price.is_finite() || self.entry_price < 0.0 {
+            return Err(AccountingError::InvalidEntryPrice);
+        }
+        if !self.exit_price.is_finite() || self.exit_price <= 0.0 {
+            return Err(AccountingError::InvalidExitPrice);
+        }
+        if !self.stop_price.is_finite() || self.stop_price < 0.0 {
+            return Err(AccountingError::InvalidStopPrice);
+        }
+        if !self.pnl_gross.is_finite() {
+            return Err(AccountingError::InvalidGrossPnl);
+        }
+        if self.comision.is_some_and(|c| !c.is_finite())
+            || self.comision_entrada_usdt.is_some_and(|c| !c.is_finite())
+        {
+            return Err(AccountingError::InvalidFees);
+        }
+        if !self.slippage_bps.is_finite() {
+            return Err(AccountingError::InvalidSlippage);
+        }
+        if self
+            .comisiones_usdt()
+            .is_some_and(|c| !(self.pnl_gross - c).is_finite())
+        {
+            return Err(AccountingError::NonFiniteCalculation);
+        }
         Ok(())
     }
 
@@ -150,12 +197,16 @@ impl BracketClose {
     /// Serialization is not durable persistence; zero entry is diagnostic-only.
     pub fn journal_line(&self) -> Result<String, AccountingError> {
         self.validate_journal_fields()?;
+        let bruto = (self.entry_price > 0.0).then_some(self.pnl_gross);
         let value = serde_json::json!({
             "ts": self.ts_ms, "sym": self.symbol, "trig": self.trigger,
-            "long": self.was_long, "qty": self.qty, "entry": self.entry_price,
+            "order_id": self.id_orden, "trade_id": self.id_operacion, "reserva": self.reserva,
+            "long": self.was_long, "qty": self.qty, "entry": bruto.map(|_| self.entry_price),
             "exit": self.exit_price, "stop": self.stop_price,
-            "pnl_gross": self.pnl_gross, "fees": self.fees,
-            "net": self.pnl_gross - self.fees, "slip_bps": self.slippage_bps
+            "comision": self.comision, "activo_comision": self.activo_comision,
+            "cambio": self.cambio, "comision_entrada_usdt": self.comision_entrada_usdt,
+            "pnl_gross": bruto, "fees": self.comisiones_usdt(),
+            "net": self.checked_numeric_net_pnl().ok(), "slip_bps": self.slippage_bps
         });
         serde_json::to_string(&value).map(|s| s + "\n").map_err(|_| AccountingError::Serialization)
     }
@@ -192,8 +243,8 @@ pub fn trigger_kind(order_type: &str) -> &'static str {
 ///   · watchdog top-up:  "wdTP_<micros>_<intent>" / "wdSL_<micros>_<intent>"
 ///   · OCO de entrada:   "<base>_TP" / "<base>_TPR" / "<base>_SL" / "<base>_SLR"
 /// Los ids de ENTRADA ("cL_", "cS_", "mc_", "iceberg_") y los reduce-only
-/// de emergencia (UUID simple, sin guiones bajos) NO matchean — sus cierres
-/// los contabiliza el core (o el despacho X-008), no este diario.
+/// de emergencia (UUID simple) no se identifican por su nombre. El núcleo
+/// asocia su recibo a cada intención antes de enviarla.
 pub fn bracket_close_kind_by_client_id(client_order_id: &str) -> Option<&'static str> {
     if client_order_id.starts_with("wdTP_") {
         Some("TP")
@@ -491,15 +542,125 @@ pub fn drain_bracket_closes_into(target: &mut Vec<BracketClose>) {
     }
 }
 
-/// B3.10 — FILL DE ENTRADA al diario (evidencia, sin cola): con el flag
-/// maker se mide la selección adversa de la ruta maker (¿los fills maker
-/// entran en peor precio relativo que los taker?) una vez que existan
-/// ambas poblaciones. `long` = dirección de la posición ABIERTA.
-/// B3.21 — FALLBACK DE CONTEXTO para cierres de bracket: la reconciliación
-/// (ciclo 60s) puede consumir la posición local — y poner entry_price=0 —
-/// ANTES de que el fill del bracket llegue al stream. El diario de entradas
-/// (position_journal.jsonl, B3.1) existe precisamente para cargar ese
-/// contexto: devuelve el ÚLTIMO px de entrada registrado para símbolo+lado.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub struct EntradaCierre {
+    #[serde(rename = "px")]
+    pub precio: f64,
+    #[serde(rename = "qty", default)]
+    pub cantidad: f64,
+    pub comision_usdt: Option<f64>,
+    pub reserva: Option<(usize, u64)>,
+}
+
+impl EntradaCierre {
+    pub fn prorrata(self, cantidad: f64) -> Option<f64> {
+        let total = self.comision_usdt?;
+        let coste = total * (cantidad / self.cantidad);
+        (cantidad > 0.0
+            && cantidad <= self.cantidad
+            && self.cantidad.is_finite()
+            && coste.is_finite()
+            && (total == 0.0 || coste != 0.0))
+            .then_some(coste)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct FilaEntrada {
+    sym: String,
+    long: bool,
+    ts: u64,
+    entrada_ms: Option<u64>,
+    oco: Option<String>,
+    #[serde(flatten)]
+    entrada: EntradaCierre,
+}
+
+fn buscar_entrada(
+    filas: &[FilaEntrada],
+    simbolo: &str,
+    largo: bool,
+    hasta: u64,
+    oco: Option<&str>,
+) -> Option<EntradaCierre> {
+    let mut ultima = None;
+    let mut marca = 0;
+    for f in filas.iter().filter(|f| {
+        f.sym == simbolo && f.long == largo && oco.is_none_or(|id| f.oco.as_deref() == Some(id))
+    }) {
+        let ms = f.entrada_ms.unwrap_or(f.ts);
+        if ms == 0 || ms > hasta || ms < marca {
+            continue;
+        }
+        // Dos reservas distintas con la misma marca no determinan una entrada.
+        ultima = if ms == marca { None } else { Some(f.entrada) };
+        marca = ms;
+    }
+    ultima.filter(|e| e.precio.is_finite() && e.precio > 0.0)
+}
+
+fn elegir_entrada(
+    posiciones: Option<&quantum_arena::PositionManager>,
+    largo: bool,
+    hasta: u64,
+    reserva: Option<(usize, u64)>,
+    diario: impl FnOnce() -> Option<EntradaCierre>,
+) -> Option<EntradaCierre> {
+    if hasta == 0 {
+        return None;
+    }
+    let mut entrada = None;
+    if let Some(posiciones) = posiciones {
+        for (ranura, p) in posiciones.slots().into_iter().enumerate() {
+            let Some(s) = p.snapshot() else { continue };
+            let marca = p
+                .marca_fill_entrada_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            if reserva.is_some_and(|r| r != (ranura, s.generation))
+                || s.is_long != largo
+                || s.entry_time_ms == 0
+                || s.entry_time_ms.max(marca) > hasta
+                || p.generation.load(std::sync::atomic::Ordering::Acquire) != s.generation
+            {
+                continue;
+            }
+            if entrada.is_some() {
+                return None;
+            }
+            entrada = Some(EntradaCierre {
+                precio: s.entry_price,
+                cantidad: s.quantity,
+                comision_usdt: Some(s.entry_fee),
+                reserva: Some((ranura, s.generation)),
+            });
+        }
+    }
+    entrada
+        .filter(|e| e.precio.is_finite() && e.precio > 0.0)
+        .or_else(diario)
+}
+
+pub fn entrada_de_cierre(
+    posiciones: Option<&quantum_arena::PositionManager>,
+    simbolo: &str,
+    largo: bool,
+    hasta: u64,
+    id: &str,
+) -> Option<EntradaCierre> {
+    let oco = id
+        .rsplit_once('_')
+        .map(|(base, _)| base)
+        .filter(|s| s.starts_with("CONT_oco_"));
+    if let Some(oco) = oco {
+        // Sólo esta pareja vincula la ejecución a una ranura concreta del mismo lado.
+        let e = entrada_diario(simbolo, largo, hasta, Some(oco))?;
+        return elegir_entrada(posiciones, largo, hasta, Some(e.reserva?), || Some(e));
+    }
+    elegir_entrada(posiciones, largo, hasta, None, || {
+        entrada_diario(simbolo, largo, hasta, None)
+    })
+}
+
 /// MOD1/4-012 (INFORME-14): caché del diario de contexto con firma
 /// (mtime, len). Antes, cada disparo de TP/SL re-leía y re-parseaba el
 /// position_journal.jsonl COMPLETO dentro del hilo del WebSocket — a 10k
@@ -509,8 +670,7 @@ pub fn drain_bracket_closes_into(target: &mut Vec<BracketClose>) {
 struct JournalCache {
     loaded: bool,
     sig: Option<(std::time::SystemTime, u64)>,
-    /// (sym, was_long, ts, px) en orden de archivo.
-    entries: Vec<(String, bool, u64, f64)>,
+    entries: Vec<FilaEntrada>,
 }
 
 static JOURNAL_CACHE: LazyLock<Mutex<JournalCache>> = LazyLock::new(|| {
@@ -521,7 +681,12 @@ static JOURNAL_CACHE: LazyLock<Mutex<JournalCache>> = LazyLock::new(|| {
     })
 });
 
-pub fn last_journal_entry_px(symbol: &str, was_long: bool) -> Option<f64> {
+fn entrada_diario(
+    symbol: &str,
+    was_long: bool,
+    hasta: u64,
+    oco: Option<&str>,
+) -> Option<EntradaCierre> {
     let sig = std::fs::metadata(POSITION_JOURNAL_PATH.as_str())
         .ok()
         .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
@@ -529,33 +694,15 @@ pub fn last_journal_entry_px(symbol: &str, was_long: bool) -> Option<f64> {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if !cache.loaded || cache.sig != sig {
-        let content = std::fs::read_to_string(POSITION_JOURNAL_PATH.as_str()).unwrap_or_default();
-        let mut entries = Vec::new();
-        for line in content.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let sym = v.get("sym").and_then(|x| x.as_str()).unwrap_or("");
-            let long = v.get("long").and_then(|x| x.as_bool()).unwrap_or(false);
-            let px = v.get("px").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
-            if px > 0.0 {
-                entries.push((sym.to_string(), long, ts, px));
-            }
-        }
+        let content = std::fs::read_to_string(POSITION_JOURNAL_PATH.as_str()).ok()?;
+        cache.entries = content
+            .lines()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect();
         cache.sig = sig;
-        cache.entries = entries;
         cache.loaded = true;
     }
-    // Último px por ts (empate → el más tardío en orden de archivo), idéntico
-    // a la semántica del escaneo .rev() original.
-    let mut best: Option<(u64, f64)> = None;
-    for (sym, long, ts, px) in cache.entries.iter() {
-        if sym == symbol && *long == was_long && best.map(|(b, _)| *ts >= b).unwrap_or(true) {
-            best = Some((*ts, *px));
-        }
-    }
-    best.map(|(_, px)| px)
+    buscar_entrada(&cache.entries, symbol, was_long, hasta, oco)
 }
 
 pub fn record_entry_fill(
@@ -592,6 +739,88 @@ pub fn entry_fill_journal_line(ts_ms: u64, symbol: &str, long: bool, qty: f64,
 mod tests {
     use super::*;
 
+    fn diario(texto: &str, hasta: u64) -> Option<EntradaCierre> {
+        let filas = texto
+            .lines()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect::<Vec<_>>();
+        buscar_entrada(&filas, "XUSDT", false, hasta, None)
+    }
+
+    #[test]
+    fn cuentas_corto_liberado_no_hereda_el_largo() {
+        let posiciones = quantum_arena::PositionManager::default();
+        posiciones
+            .slot_0
+            .open(true, 110.0, 1.0, 10.0, 5, 120.0, 90.0);
+        posiciones
+            .slot_1
+            .open(false, 100.0, 1.0, 10.0, 6, 90.0, 110.0);
+        let fila = r#"{"sym":"XUSDT","long":false,"ts":6,"px":100,"qty":1,"comision_usdt":0}"#;
+        let abierta = elegir_entrada(Some(&posiciones), false, 10, None, || None).unwrap();
+        assert_eq!(checked_gross_pnl(false, abierta.precio, 99.0, 1.0), Ok(1.0));
+        let _ = posiciones.slot_1.close_with_fee();
+        assert!(posiciones.slot_0.is_open() && !posiciones.slot_1.is_open());
+        let e = elegir_entrada(Some(&posiciones), false, 10, None, || diario(fila, 10)).unwrap();
+        assert_eq!(checked_gross_pnl(false, e.precio, 99.0, 1.0), Ok(1.0)); // Antes +11.
+    }
+
+    #[test]
+    fn cuentas_reapertura_posterior_y_diario_atrasado() {
+        let posiciones = quantum_arena::PositionManager::default();
+        posiciones
+            .slot_0
+            .open(false, 150.0, 1.0, 10.0, 11, 130.0, 160.0);
+        let filas = r#"{"sym":"XUSDT","long":false,"ts":11,"px":150,"qty":1}
+{"sym":"XUSDT","long":false,"ts":5,"px":100,"qty":1}
+{"sym":"XUSDT","long":true,"ts":8,"px":110,"qty":1}
+{"sym":"OTRO","long":false,"ts":9,"px":200,"qty":1}
+{"sym":"XUSDT","ts":10,"px":300,"qty":1}"#;
+        let e = elegir_entrada(Some(&posiciones), false, 10, None, || diario(filas, 10)).unwrap();
+        assert_eq!(e.precio, 100.0);
+        assert_eq!(e.prorrata(1.0), None); // El diario antiguo no prueba la comisión.
+        assert!(diario(filas, 4).is_none());
+    }
+
+    #[test]
+    fn cuentas_sin_pierna_o_con_dos_candidatas_no_adivina() {
+        let p = quantum_arena::PositionManager::default();
+        p.slot_0.open(true, 110.0, 1.0, 10.0, 5, 120.0, 90.0);
+        assert!(elegir_entrada(Some(&p), false, 10, None, || None).is_none());
+        p.slot_1.open(true, 120.0, 1.0, 10.0, 6, 130.0, 90.0);
+        assert!(elegir_entrada(Some(&p), true, 10, None, || None).is_none());
+    }
+
+    #[test]
+    fn cuentas_el_diario_exige_la_pareja_de_la_reserva() {
+        let filas = [("CONT_oco_1", 100, 1), ("CONT_oco_2", 150, 3)].map(|(id, px, g)| {
+            serde_json::from_value(serde_json::json!({
+                "sym":"XUSDT","long":false,"ts":g,"px":px,"qty":1,"oco":id,"reserva":[0,g]
+            }))
+            .unwrap()
+        });
+        let leer = |id: &str| buscar_entrada(&filas, "XUSDT", false, 5, Some(id));
+        let corta = leer("CONT_oco_1").unwrap();
+        assert_eq!((corta.precio, corta.reserva), (100.0, Some((0, 1))));
+        let p = quantum_arena::PositionManager::default();
+        p.slot_0.open(false, 100.0, 1.0, 10.0, 1, 90.0, 110.0);
+        let _ = p.slot_0.close_with_fee();
+        p.slot_0.open(false, 150.0, 1.0, 10.0, 3, 130.0, 160.0);
+        let original = elegir_entrada(Some(&p), false, 5, corta.reserva, || Some(corta)).unwrap();
+        assert_eq!(original.precio, 100.0);
+        assert!(leer("CONT_oco_3").is_none());
+    }
+
+    #[test]
+    fn cuentas_dos_parciales_prorratean_una_vez() {
+        let e = diario(
+            r#"{"sym":"XUSDT","long":false,"ts":2,"px":100,"qty":4,"comision_usdt":0.8}"#,
+            3,
+        )
+        .unwrap();
+        assert!((e.prorrata(1.0).unwrap() + e.prorrata(3.0).unwrap() - 0.8).abs() < 1e-12);
+        assert_eq!(e.prorrata(5.0), None);
+    }
     #[test]
     fn b3_7_clasifica_triggers_y_piernas() {
         assert!(is_closing_bracket_order("STOP_MARKET"));
@@ -654,9 +883,12 @@ mod tests {
             exit_price: 101.0,
             stop_price: 101.0,
             pnl_gross: 1.0,
-            fees: 0.1,
+            comision: Some(0.1),
+            activo_comision: "USDT".into(),
+            comision_entrada_usdt: Some(0.0),
             trigger: "TP",
             slippage_bps: 0.0,
+            ..Default::default()
         });
         let drained = drain_bracket_closes();
         assert_eq!(drained.len(), 1);
@@ -710,9 +942,12 @@ mod tests {
                 exit_price: 101.0,
                 stop_price: 101.0,
                 pnl_gross: 1.0,
-                fees: 0.1,
+                comision: Some(0.1),
+                activo_comision: "USDT".into(),
+                comision_entrada_usdt: Some(0.0),
                 trigger: "TP",
                 slippage_bps: 0.0,
+                ..Default::default()
             });
         }
         let descartados = cierres_descartados() - antes;

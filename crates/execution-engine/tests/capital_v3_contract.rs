@@ -295,7 +295,9 @@ fn p12_contrato_de_fuente_de_la_transicion() {
     let antes = &host[..host.find(ancla).unwrap()];
     assert!(!antes[antes.rfind("ResultadoTransicion::Publicada").unwrap()..].contains("oms_transition.refresh"), "la era cambia ANTES del refresco del OMS");
     assert!(refresco > 0);
-    let transicion = &tr[..tr.find("let unified_cap =").expect("fin de TRANSITION")];
+    let transicion = &tr[..tr
+        .find("let entrada_cierre = engine_real")
+        .expect("fin de TRANSITION")];
     assert!(
         !transicion.contains("fetch_account"),
         "TRANSITION delega toda lectura de cuenta"

@@ -2241,7 +2241,12 @@ pub struct GodEngineCore {
     pub reality: reality_physics::RealityPhysics,
     /// Last finite estimate by symbol; a different asset must never inherit it.
     reality_fee_history: Vec<Option<(String, f64, f64)>>,
-    local_close_accounting: Vec<Option<close_accounting::LocalCloseAccounting>>,
+    local_close_accounting: Vec<
+        Option<(
+            close_accounting::LocalCloseAccounting,
+            quantum_arena::dimensionable::ClaveReserva,
+        )>,
+    >,
     pub last_fast_intent: Vec<SignalIntent>,
     pub last_slow_intent: Vec<SignalIntent>,
     /// Compatibility/diagnostic mirror only. Learning requires a generation binding.
@@ -2503,8 +2508,24 @@ impl GodEngineCore {
     }
 
     /// Consume this tick's local accounting without reconstructing fees at current rates.
-    pub fn take_local_close_accounting(&mut self, coin_id: usize) -> Option<close_accounting::LocalCloseAccounting> {
-        self.local_close_accounting.get_mut(coin_id).and_then(Option::take)
+    pub fn take_local_close_accounting(
+        &mut self,
+        coin_id: usize,
+    ) -> Option<close_accounting::LocalCloseAccounting> {
+        self.tomar_cierre_con_reserva(coin_id)
+            .map(|(recibo, _)| recibo)
+    }
+
+    pub fn tomar_cierre_con_reserva(
+        &mut self,
+        coin_id: usize,
+    ) -> Option<(
+        close_accounting::LocalCloseAccounting,
+        quantum_arena::dimensionable::ClaveReserva,
+    )> {
+        self.local_close_accounting
+            .get_mut(coin_id)
+            .and_then(Option::take)
     }
 
     fn construir(
@@ -6625,10 +6646,22 @@ impl GodEngineCore {
 
                     let net_realized_pnl = gross_pnl - close_fee;
                     let net_trade_pnl = net_realized_pnl - entry_fee_paid;
-                    self.local_close_accounting[coin_id] = Some(close_accounting::LocalCloseAccounting {
-                        event_time_ms, quantity: qty, entry_price: closed_entry,
-                        exit_price, gross_pnl, entry_fee: entry_fee_paid, exit_fee: close_fee,
-                    });
+                    self.local_close_accounting[coin_id] = Some((
+                        close_accounting::LocalCloseAccounting {
+                            event_time_ms,
+                            quantity: qty,
+                            entry_price: closed_entry,
+                            exit_price,
+                            gross_pnl,
+                            entry_fee: entry_fee_paid,
+                            exit_fee: close_fee,
+                        },
+                        quantum_arena::dimensionable::ClaveReserva {
+                            coin_id,
+                            slot: slot_idx,
+                            generation: position_generation,
+                        },
+                    ));
 
                     // D-731: la rama `else` ponía el acumulador GLOBAL a cero
                     // —borrando el margen de las demás monedas— cuando el
