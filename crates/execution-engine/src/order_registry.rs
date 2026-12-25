@@ -239,12 +239,16 @@ pub struct RegistryStats {
     pub unknown_status: usize,
 }
 
+tokio::task_local! {
+    /// Sólo durante el despacho del cierre del núcleo y sus reintentos.
+    pub static CIERRE_LOCAL: Option<crate::trade_accounting::EntradaCierre>;
+}
 #[derive(Default)]
 struct RegistryState {
     by_client: HashMap<String, TrackedOrder>,
-    // For each WS trade with a fee observation, whether its price permitted journaling.
-    // REST observations do not consume either WS decision.
-    ws_trades: HashMap<String, HashMap<u64, bool>>,
+    // Clave Binance → cliente para la purga y si ya llegó precio por WS.
+    ws_trades: HashMap<(String, u64, u64), (String, bool)>,
+    entradas_cierre: HashMap<String, Option<crate::trade_accounting::EntradaCierre>>,
     // CAPITAL-UNICO V4I (INV-E): marca (T) del evento terminal de cada orden en el stream.
     // Cubre toda su ejecucion; el updateTime de un ACK acumulado no se guarda aqui.
     marcas_terminales: HashMap<String, u64>,
@@ -317,6 +321,10 @@ impl OrderRegistry {
                 last_fill_price: 0.0,
                 marca_fill_ms: 0,
             });
+        if let Ok(entrada) = CIERRE_LOCAL.try_with(|e| *e) {
+            map.entradas_cierre
+                .insert(client_order_id.to_owned(), entrada);
+        }
         drop(map);
         if let Some(f) = self.observador_de_intencion.get() {
             f(client_order_id);
@@ -478,17 +486,21 @@ impl OrderRegistry {
     /// Aplica un ORDER_TRADE_UPDATE del user-data stream.
     /// Los eventos WS llegan por fill: acumular comisión, no sobrescribirla.
     pub fn apply_trade_update(&self, u: &TradeUpdate, now_ms: u64) {
-        self.apply_trade_update_for_accounting(u, now_ms);
+        let _ = self.apply_trade_update_for_accounting(u, now_ms);
     }
 
-    /// Returns whether the stream should record this fill. A replay still
-    /// merges the order snapshot, but never books the same identified WS fill twice.
-    pub(crate) fn apply_trade_update_for_accounting(&self, u: &TradeUpdate, now_ms: u64) -> bool {
+    /// Fill nuevo, origen en el núcleo y recibo de la entrada atribuible.
+    pub(crate) fn apply_trade_update_for_accounting(
+        &self,
+        u: &TradeUpdate,
+        now_ms: u64,
+    ) -> (bool, bool, Option<crate::trade_accounting::EntradaCierre>) {
         let mut map = self.orders.write().unwrap_or_else(|p| p.into_inner());
         let RegistryState {
             by_client,
             ws_trades,
             marcas_terminales,
+            entradas_cierre,
         } = &mut *map;
         if matches!(u.status, OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired)
             && u.trade_time_ms > 0
@@ -528,6 +540,17 @@ impl OrderRegistry {
                 last_fill_price: 0.0,
                 marca_fill_ms: 0,
             });
+        let recibo = entradas_cierre.get(&u.client_order_id);
+        let entrada = recibo.copied().flatten().filter(|e| {
+            entry.symbol == u.symbol
+                && entry.side == u.side
+                && entry.order_type == u.order_type
+                && (entry.order_id == 0 || u.order_id == 0 || entry.order_id == u.order_id)
+                && u.orig_qty == entry.orig_qty
+                && entry.orig_qty <= e.cantidad
+                && u.last_filled_qty <= entry.orig_qty
+                && u.cumulative_filled_qty <= entry.orig_qty
+        });
         if entry.position_side.is_empty() {
             entry.position_side = pos_side;
         }
@@ -551,18 +574,17 @@ impl OrderRegistry {
         let priced_fill = u.last_filled_price.is_finite() && u.last_filled_price > 0.0;
         let (book_fee, new_fill) = if !valid_fee {
             (false, false)
-        } else if u.trade_id == 0 {
+        } else if u.trade_id == 0 || u.order_id == 0 {
             (true, priced_fill)
         } else {
-            let trades = ws_trades.entry(u.client_order_id.clone()).or_default();
-            match trades.entry(u.trade_id) {
+            match ws_trades.entry((u.symbol.clone(), u.order_id, u.trade_id)) {
                 Entry::Vacant(first) => {
-                    first.insert(priced_fill);
+                    first.insert((u.client_order_id.clone(), priced_fill));
                     (true, priced_fill)
                 }
                 Entry::Occupied(mut seen) => {
-                    let journal = priced_fill && !*seen.get();
-                    *seen.get_mut() |= priced_fill;
+                    let journal = priced_fill && !seen.get().1;
+                    seen.get_mut().1 |= priced_fill;
                     (false, journal)
                 }
             }
@@ -595,7 +617,7 @@ impl OrderRegistry {
         // R3.4: Monotonic status guard — impedir que actualizaciones WS desordenadas degraden estados terminales
         entry.status = entry.status.merge(u.status);
         entry.updated_ms = now_ms;
-        new_fill
+        (new_fill, recibo.is_some(), entrada)
     }
 
     /// CAPITAL-UNICO V4I (INV-E): la marca del evento terminal de la orden en el stream, la unica
@@ -670,10 +692,12 @@ impl OrderRegistry {
             by_client,
             ws_trades,
             marcas_terminales,
+            entradas_cierre,
         } = &mut *map;
         let before = by_client.len();
         by_client.retain(|_, o| o.status.is_active() || o.updated_ms >= cutoff_timestamp_ms);
-        ws_trades.retain(|client_id, _| by_client.contains_key(client_id));
+        ws_trades.retain(|_, (cliente, _)| by_client.contains_key(cliente));
+        entradas_cierre.retain(|cliente, _| by_client.contains_key(cliente));
         marcas_terminales.retain(|client_id, _| by_client.contains_key(client_id));
         before - by_client.len()
     }

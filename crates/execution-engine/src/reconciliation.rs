@@ -14,10 +14,10 @@ use serde::Deserialize;
 pub struct PositionRiskEntry {
     #[serde(default)]
     pub symbol: String,
+    // Sin valor por defecto: una cantidad ausente no es una posición cerrada.
     #[serde(
         rename = "positionAmt",
-        deserialize_with = "crate::order_types::string_or_f64",
-        default
+        deserialize_with = "crate::order_types::string_or_f64"
     )]
     pub position_amt: f64,
     #[serde(
@@ -38,6 +38,12 @@ pub struct PositionRiskEntry {
         default
     )]
     pub liquidation_price: f64,
+    #[serde(
+        rename = "markPrice",
+        deserialize_with = "crate::order_types::string_or_f64",
+        default
+    )]
+    pub precio_marca: f64,
     #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
     pub leverage: f64,
     #[serde(rename = "positionSide", default)]
@@ -96,6 +102,31 @@ pub fn cantidad_abierta_del_lado(
         .iter()
         .find(|p| p.symbol == symbol && p.is_open() && p.is_long() == is_long)
         .map(|p| p.position_amt.abs())
+}
+
+/// El OMS y la purga descuentan cada remanente una sola vez por símbolo y lado.
+pub fn objetivo_respaldado(
+    posiciones: &[PositionRiskEntry],
+    orden: &crate::order_types::OrderAck,
+    largo: bool,
+    usadas: &mut std::collections::HashMap<(String, bool), f64>,
+) -> bool {
+    let Some(p) = posiciones.iter().find(|p| {
+        p.symbol == orden.symbol
+            && p.is_open()
+            && p.position_side == orden.lado_posicion
+            && (p.position_amt > 0.0) == largo
+    }) else {
+        return false;
+    };
+    let usada = usadas.entry((orden.symbol.clone(), largo)).or_default();
+    // Binance da ocho decimales: 100000,001 − 100000 no es 0,0010000000038, y 0,006 + 0,003 no es más que 0,009.
+    let total = *usada + (orden.remaining_qty() * 1e8).round() / 1e8;
+    if total > p.position_amt.abs() * (1.0 + 1e-9) {
+        return false;
+    }
+    *usada = total;
+    true
 }
 
 /// CL-16 — adopción de una posición remota al arrancar en una ranura LIBRE.
@@ -296,6 +327,7 @@ impl ReconciliationReport {
                     commission_asset: "USDT".to_string(),
                     trade_id: 0,
                 }],
+                ..Default::default()
             };
             if registry.adopt_estimated_ack(&ack, imputed_commission, pos.update_time) {
                 adopted += 1;
@@ -335,6 +367,7 @@ impl ReconciliationReport {
                     order_type: o.order_type.clone(),
                     update_time: now_ms,
                     fills: Vec::new(),
+                    ..Default::default()
                 };
                 registry.apply_ack(&ack, now_ms);
                 purged += 1;
@@ -954,6 +987,7 @@ mod tests {
             entry_price: 150.0,
             unrealized_pnl: 10.0,
             liquidation_price: 250.0,
+            precio_marca: 148.0,
             leverage: 10.0,
             position_side: "SHORT".to_string(),
             update_time: 1700000000000,

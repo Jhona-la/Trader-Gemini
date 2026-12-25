@@ -28,6 +28,7 @@ fn test_f1_031_fill_report_from_ack_and_registry() {
             commission_asset: "USDT".to_string(),
             trade_id: 9991,
         }],
+        ..Default::default()
     };
 
     let report = FillReport::from_ack(&ack);

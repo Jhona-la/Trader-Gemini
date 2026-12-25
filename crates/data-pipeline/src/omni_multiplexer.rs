@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use quantum_arena::state::CoinArena;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ pub struct OmniState {
     pub deribit_options: AtomicU64,
     pub bitfinex_spot: AtomicU64,
     pub binance_liquidations: AtomicU64,
-    pub agg_funding_rate: AtomicU64,
+    pub agg_funding_rate: std::sync::RwLock<(f64, u64)>,
     pub agg_open_interest: AtomicU64,
     pub long_short_ratio: AtomicU64,
     pub fear_greed_index: AtomicU64,
@@ -65,10 +66,8 @@ pub struct OmniState {
     /// features macro están CONGELADAS y deben exponerse como staleness,
     /// jamás usarse en silencio como si estuvieran vivas.
     pub macro_last_success_ms: AtomicU64,
-    /// QO-U1c — funding PER-SÍMBOLO (premiumIndex all-market, 120s): el
-    /// TODO BTC-only del core queda cerrado. RwLock: escritor único (el
-    /// poller), lectores por símbolo en el hot path per-event del core.
-    pub funding_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
+    /// Tasa y hora de descarga en ms, inseparables incluso si una fila deja de llegar.
+    pub funding_by_symbol: std::sync::RwLock<std::collections::HashMap<String, (f64, u64)>>,
     /// Bandera del primer sync (sólo log).
     pub first_funding_sync: std::sync::atomic::AtomicBool,
     /// QO-U2 — taker buy/sell ratio per-símbolo (flujo agresivo real), de
@@ -77,8 +76,10 @@ pub struct OmniState {
     /// (INTERCONEXION_24DIC.md); sin publicar, el consejo usa su neutro, 1.0.
     pub taker_ratio_by_symbol: std::sync::RwLock<std::collections::HashMap<String, f64>>,
     /// Monedas que opera el proceso, en mayúsculas. La fija el host una vez, antes
-    /// de arrancar los pollers. Sin ella no se pide el sentimiento por símbolo.
+    /// de arrancar los pollers.
     pub roster: std::sync::OnceLock<Vec<String>>,
+    /// Arranque y última lectura correcta de positionRisk, también fuera del roster.
+    con_posicion: std::sync::RwLock<Vec<String>>,
     /// Funding de OKX de BTC-USDT-SWAP desde el CSV local del guion
     /// `172_externas_diarias` (productor `run_funding_okx_csv_poller`). Es de
     /// OTRO venue que `agg_funding_rate` (Binance): se sirve en el slot 13 de
@@ -110,7 +111,7 @@ impl OmniState {
             deribit_options: AtomicU64::new(0.0_f64.to_bits()),
             bitfinex_spot: AtomicU64::new(0.0_f64.to_bits()),
             binance_liquidations: AtomicU64::new(0.0_f64.to_bits()),
-            agg_funding_rate: AtomicU64::new(0.0_f64.to_bits()),
+            agg_funding_rate: std::sync::RwLock::new((0.0, 0)),
             agg_open_interest: AtomicU64::new(0.0_f64.to_bits()),
             long_short_ratio: AtomicU64::new(0.0_f64.to_bits()),
             fear_greed_index: AtomicU64::new(50.0_f64.to_bits()),
@@ -159,9 +160,15 @@ impl OmniState {
             funding_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
             first_funding_sync: std::sync::atomic::AtomicBool::new(true),
             taker_ratio_by_symbol: std::sync::RwLock::new(std::collections::HashMap::new()),
+            con_posicion: std::sync::RwLock::default(),
             roster: std::sync::OnceLock::new(),
             okx_funding_slot: std::sync::RwLock::new((f64::NAN.to_bits(), 0)),
         }
+    }
+
+    pub fn actualizar_posiciones<'a>(&self, simbolos: impl Iterator<Item = &'a str>) {
+        let abiertas = simbolos.map(str::to_uppercase).collect();
+        *self.con_posicion.write().unwrap_or_else(|e| e.into_inner()) = abiertas;
     }
 
     pub fn get_features(&self) -> [f64; 54] {
@@ -194,6 +201,11 @@ impl OmniState {
         // silenciosamente. El contrato lxxv... no, el contrato
         // xcv_dims_cross_exchange_muertas_por_contrato (tests/) fija este
         // comportamiento.
+        let ahora = ms_desde_epoca();
+        let (tasa, origen) = *self
+            .agg_funding_rate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let (okx_funding_rate_bits, okx_funding_fila_ms) = *self
             .okx_funding_slot
             .read()
@@ -210,12 +222,16 @@ impl OmniState {
             norm_spread(self.deribit_options.load(Ordering::Relaxed)),
             norm_spread(self.bitfinex_spot.load(Ordering::Relaxed)),
             f64::from_bits(self.binance_liquidations.load(Ordering::Relaxed)),
-            f64::from_bits(self.agg_funding_rate.load(Ordering::Relaxed)),
+            if CoinArena::descarga_vigente(origen, ahora) {
+                tasa
+            } else {
+                0.0
+            },
             f64::from_bits(self.agg_open_interest.load(Ordering::Relaxed)),
             // [13] funding de OKX: el slot era `long_short_ratio`, muerto (sin
             // productor ni lector); sirve la tasa de OTRO venue con la guarda
             // de frescura del poller. Ver `funding_okx_en_slot`.
-            funding_okx_en_slot(okx_funding_rate_bits, okx_funding_fila_ms, ms_desde_epoca()),
+            funding_okx_en_slot(okx_funding_rate_bits, okx_funding_fila_ms, ahora),
             f64::from_bits(self.fear_greed_index.load(Ordering::Relaxed)),
             f64::from_bits(self.altcoin_dominance.load(Ordering::Relaxed)),
             f64::from_bits(self.mempool_congestion.load(Ordering::Relaxed)),
@@ -757,11 +773,27 @@ pub async fn run_sentiment_onchain_poller(state: Arc<OmniState>) {
     run_sentiment_onchain_poller_en(state, venue_del_entorno()).await
 }
 
-/// Símbolos cuyo ratio de takers se pide en cada ciclo: los del roster, con el
-/// tope de 30 que ya tenía el poller.
-fn simbolos_de_multitud(state: &OmniState) -> &[String] {
+/// Las tres fuentes pueden solaparse. Desempatar antes del corte, sin candados en la red.
+fn simbolos_de_multitud(state: &OmniState) -> Vec<String> {
+    let abiertas = state.con_posicion.read().unwrap_or_else(|e| e.into_inner());
     let roster = state.roster.get().map_or(&[][..], Vec::as_slice);
-    &roster[..roster.len().min(30)]
+    let tasas = state
+        .funding_by_symbol
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut monedas: Vec<_> = abiertas.iter().chain(roster).chain(tasas.keys()).collect();
+    monedas.sort_by_cached_key(|&s| {
+        let prioridad = if abiertas.contains(s) {
+            0
+        } else if roster.contains(s) {
+            1
+        } else {
+            2
+        };
+        (prioridad, s)
+    });
+    monedas.dedup();
+    monedas.into_iter().take(30).cloned().collect()
 }
 
 /// CORR-A1: el poller de sentimiento/on-chain con el venue del perfil sellado.
@@ -808,23 +840,20 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                         if f.is_finite() {
                             // FIX #1537: Clamping de tasa de fondeo a [-1.0, 1.0]
                             let safe_funding = f.clamp(-1.0, 1.0);
-                            state
-                                .agg_funding_rate
-                                .store(safe_funding.to_bits(), Ordering::Relaxed);
+                            if let Ok(mut dato) = state.agg_funding_rate.write() {
+                                *dato = (safe_funding, ms_desde_epoca());
+                            }
                         }
                     }
                 }
             }
         }
-        // QO-U1c — FUNDING PER-SÍMBOLO (premiumIndex ALL-MARKET, una sola
-        // llamada peso-10): el TODO BTC-only del core queda cerrado. Se
-        // publica en el registry scoped por símbolo (`funding_rate`); el
-        // core lo lee por coin en el camino per-tick en lugar del slot
-        // global omni[11] cuando existe.
+        // Un sello por descarga, incluso si dos respuestas traen la misma tasa.
         let all_prem_url = format!("{}/fapi/v1/premiumIndex", base_url);
         if let Ok(res) = client.get(&all_prem_url).send().await {
             if let Ok(json) = res.json::<Value>().await {
                 if let Some(arr) = json.as_array() {
+                    let descarga_ms = ms_desde_epoca();
                     let mut n_pub = 0usize;
                     for it in arr {
                         let sym = it.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
@@ -836,7 +865,10 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                             if let Some(f) = fr {
                                 if f.is_finite() {
                                     if let Ok(mut m) = state.funding_by_symbol.write() {
-                                        m.insert(sym.to_string(), f.clamp(-1.0, 1.0));
+                                        m.insert(
+                                            sym.to_string(),
+                                            (f.clamp(-1.0, 1.0), descarga_ms),
+                                        );
                                     }
                                     n_pub += 1;
                                 }
@@ -863,10 +895,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                 }
             }
         }
-        // QO-U2 — taker ratio de los símbolos del roster (/futures/data/*, sin
-        // auth, 5m). Antes se pedía para 30 claves cualquiera del mapa de funding,
-        // que desde QO-U1c tiene TODO el mercado: el consejo casi nunca veía el
-        // dato de una moneda que opera.
+        // QO-U2: posiciones, universo operativo y el resto del mercado.
         for sym in simbolos_de_multitud(&state) {
             let tk_url = format!(
                 "{}/futures/data/takerlongshortRatio?symbol={}&period=5m&limit=1",
@@ -882,7 +911,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                                 if let Ok(r) = ratio_str.parse::<f64>() {
                                     if r.is_finite() && r > 0.0 {
                                         if let Ok(mut m) = state.taker_ratio_by_symbol.write() {
-                                            m.insert(sym.clone(), r.clamp(0.01, 20.0));
+                                            m.insert(sym, r.clamp(0.01, 20.0));
                                         }
                                     }
                                 }
@@ -1568,21 +1597,130 @@ mod tests {
         }
     }
 
+    #[test]
+    fn el_host_no_renueva_la_financiacion_al_leer_la_cache() {
+        let host: String = include_str!("../../../src/bin/god_engine.rs")
+            .split_whitespace()
+            .collect();
+        assert!(
+            !host.contains("coin.publish_funding_next(*f,now_ms)"),
+            "tras releer a 360000 ms, la tasa de 360001 ms parecería tener solo 1 ms"
+        );
+        assert!(host.contains("arena_oi.publicar_financiacion(&syms_oi,&tasas,"));
+    }
+
+    #[test]
+    fn financiacion_sin_fuente_caduca_a_los_360001_ms_aunque_se_relea() {
+        let estado = OmniState::new();
+        let arena = quantum_arena::GlobalArena::build_in_own_stack(1_000.0);
+        let monedas = [("BTCUSDT".to_string(), 0)];
+        let moneda = &arena.coins[0];
+        let descargar = |hora| {
+            estado
+                .funding_by_symbol
+                .write()
+                .unwrap()
+                .insert("BTCUSDT".into(), (0.0005, hora));
+        };
+        let leer = |ahora| {
+            arena.publicar_financiacion(&monedas, &estado.funding_by_symbol.read().unwrap(), ahora);
+        };
+        descargar(AHORA_MS);
+        for edad in [1, 120_000, 240_000, 360_000, 360_001, 480_000] {
+            let ahora = AHORA_MS + edad;
+            leer(ahora);
+            assert_eq!(
+                moneda.funding_next_at(ahora),
+                (edad <= 360_000).then_some(0.0005)
+            );
+        }
+        assert_eq!(
+            moneda.expected_funding_cost(true, 3_600_000.0, AHORA_MS + 360_001),
+            0.0
+        );
+        let registro = arena
+            .registry
+            .get_scoped("BTCUSDT", "funding_rate", "prueba")
+            .unwrap();
+        assert_eq!(registro.get_timestamp(), AHORA_MS as i64);
+        descargar(AHORA_MS + 500_000); // una descarga nueva puede repetir el importe
+        leer(AHORA_MS + 510_000);
+        assert_eq!(moneda.funding_next_at(AHORA_MS + 499_999), None);
+        assert_eq!(moneda.funding_next_at(AHORA_MS + 860_000), Some(0.0005));
+        assert_eq!(moneda.funding_next_at(AHORA_MS + 860_001), None);
+    }
+
+    #[test]
+    fn financiacion_global_no_conserva_una_descarga_vencida() {
+        let estado = OmniState::new();
+        *estado.agg_funding_rate.write().unwrap() = (0.01, ms_desde_epoca() - 360_001);
+        assert_eq!(estado.get_features()[11], 0.0);
+    }
+
+    #[test]
+    fn multitud_prioriza_posiciones_incluso_fuera_del_roster() {
+        let estado = OmniState::new();
+        estado
+            .roster
+            .set(vec!["ZZZ".into(), "AAA".into(), "BBB".into()])
+            .unwrap();
+        estado.actualizar_posiciones(["ZZZ", "XXX", "XXX"].into_iter());
+        estado
+            .funding_by_symbol
+            .write()
+            .unwrap()
+            .insert("AAA".into(), (0.0, AHORA_MS));
+        assert_eq!(simbolos_de_multitud(&estado), ["XXX", "ZZZ", "AAA", "BBB"]);
+        estado.actualizar_posiciones(["BBB"].into_iter());
+        assert_eq!(simbolos_de_multitud(&estado), ["BBB", "AAA", "ZZZ"]);
+    }
+
+    #[test]
+    fn multitud_mismas_treinta_al_invertir_los_tres_grupos() {
+        let elegir = |invertir| {
+            let estado = OmniState::new();
+            let grupo = |letra, n| {
+                let mut v: Vec<_> = (0..n).map(|i| format!("{letra}{i:02}")).collect();
+                if invertir {
+                    v.reverse();
+                }
+                v
+            };
+            estado.roster.set(grupo('Y', 12)).unwrap();
+            estado.actualizar_posiciones(grupo('Z', 8).iter().map(String::as_str));
+            estado
+                .funding_by_symbol
+                .write()
+                .unwrap()
+                .extend(grupo('A', 50).into_iter().map(|s| (s, (0.0, AHORA_MS))));
+            simbolos_de_multitud(&estado)
+        };
+        let seleccion = elegir(false);
+        assert_eq!(seleccion, elegir(true));
+        assert_eq!(seleccion.len(), 30);
+        assert_eq!(
+            (
+                &seleccion[0][..],
+                &seleccion[8][..],
+                &seleccion[20][..],
+                &seleccion[29][..]
+            ),
+            ("Z00", "Y00", "A00", "A09")
+        );
+    }
+
     /// El mapa de funding tiene todo el mercado: no sirve para saber qué se opera.
     #[test]
     fn la_multitud_se_pide_para_el_roster() {
         let state = OmniState::new();
         {
             let mut m = state.funding_by_symbol.write().unwrap();
-            m.extend((0..600).map(|i| (format!("OTRA{i}USDT"), 0.0001)));
+            m.extend((0..600).map(|i| (format!("OTRA{i}USDT"), (0.0001, AHORA_MS))));
         }
-        assert!(
-            simbolos_de_multitud(&state).is_empty(),
-            "sin roster no se pide nada"
-        );
+        assert_eq!(simbolos_de_multitud(&state).len(), 30);
         let roster: Vec<String> = ["BTCUSDT", "SOLUSDT"].map(String::from).into();
         state.roster.set(roster.clone()).unwrap();
-        assert_eq!(simbolos_de_multitud(&state), roster);
+        assert!(simbolos_de_multitud(&state).starts_with(&roster));
 
         let grande = OmniState::new();
         let muchos = (0..45).map(|i| format!("M{i}USDT")).collect();

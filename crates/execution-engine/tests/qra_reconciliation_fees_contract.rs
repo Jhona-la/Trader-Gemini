@@ -301,6 +301,7 @@ fn native_ack(id: &str, values: &[(u64, f64)]) -> OrderAck {
                 trade_id,
             })
             .collect(),
+        ..Default::default()
     }
 }
 

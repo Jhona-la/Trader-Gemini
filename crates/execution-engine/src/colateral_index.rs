@@ -147,6 +147,15 @@ impl VolatilidadIndice {
     }
 }
 
+/// Precio del propio par o cruce de índices USD a la hora de la ejecución.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CambioComision {
+    pub(crate) activo: String,
+    pub(crate) precio_usdt: f64,
+    pub(crate) activo_ms: u64,
+    /// Nulo cuando el propio par de la ejecución ya cotiza en USDT.
+    pub(crate) usdt_ms: Option<u64>,
+}
 /// Catálogo de colateral por símbolo índice (`BTCUSD`, `USDTUSD`…).
 /// Actualiza una fila sólo si `marca_exchange_ms` es estrictamente más
 /// nueva (monotonía): un frame atrasado nunca pisa al vigente.
@@ -303,6 +312,29 @@ impl CatalogoColateral {
         serie.sigma()
     }
 
+    pub(crate) fn cambio_comision(&self, activo: &str, t: u64) -> Option<CambioComision> {
+        let fila = self.fila_activo(activo)?;
+        let usdt = self.obtener(SIMBOLO_INDICE_USDT)?;
+        let ahora = Instant::now();
+        for f in [fila, usdt] {
+            if f.marca_exchange_ms == 0
+                || !self.es_fresca_en(f, ahora)
+                || Duration::from_millis(t.checked_sub(f.marca_exchange_ms)?)
+                    > self.ventana_de(f.origen)
+            {
+                return None;
+            }
+        }
+        let precio_usdt = fila.index / usdt.index;
+        (fila.activo == activo && precio_usdt.is_finite() && precio_usdt > 0.0).then(|| {
+            CambioComision {
+                activo: activo.to_owned(),
+                precio_usdt,
+                activo_ms: fila.marca_exchange_ms,
+                usdt_ms: Some(usdt.marca_exchange_ms),
+            }
+        })
+    }
     /// Filas del catálogo (en orden arbitrario de HashMap).
     pub fn filas(&self) -> impl Iterator<Item = &PrecioColateral> {
         self.filas.values()
@@ -590,6 +622,42 @@ mod tests {
         c
     }
 
+    #[test]
+    fn cuentas_bnb_usa_el_indice_sin_descuento_y_con_ambas_horas() {
+        let mut cat = catalogo_con_usdt();
+        cat.insertar(fila_ok("USDTUSD", 1_001, 1.0, 1.0, 1.0));
+        cat.insertar(fila_ok("BNBUSD", 1_002, 300.0, 290.0, 310.0));
+        let c = crate::trade_accounting::BracketClose {
+            symbol: "XUSDT".into(),
+            ts_ms: 1_003,
+            entry_price: 100.0,
+            exit_price: 99.0,
+            qty: 1.0,
+            pnl_gross: 1.0,
+            comision: Some(0.01),
+            activo_comision: "BNB".into(),
+            cambio: cat.cambio_comision("BNB", 1_003),
+            comision_entrada_usdt: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(c.comisiones_usdt(), Some(3.0));
+        assert_eq!(c.checked_numeric_net_pnl(), Ok(-2.0));
+        let v: serde_json::Value = serde_json::from_str(&c.journal_line().unwrap()).unwrap();
+        assert_eq!(v["cambio"]["activo_ms"], 1_002);
+        assert_eq!(v["cambio"]["usdt_ms"], 1_001);
+        assert_eq!(v["cambio"]["precio_usdt"], 300.0);
+    }
+
+    #[test]
+    fn cuentas_cambio_futuro_vencido_o_incompleto_queda_pendiente() {
+        let mut cat = catalogo_con_usdt();
+        assert!(cat.cambio_comision("BNB", 1_000).is_none());
+        cat.insertar(fila_ok("BNBUSD", 1_010, 300.0, 300.0, 300.0));
+        assert!(cat.cambio_comision("BNB", 1_009).is_none());
+        assert!(cat.cambio_comision("BNB", 90_000).is_none());
+        cat.insertar(fila_ok("USDTUSD", 1_011, 1.0, 1.0, 1.0));
+        assert!(cat.cambio_comision("BNB", 1_010).is_none());
+    }
     #[test]
     fn cartera1_valor_usdt_posicion_y_deuda_contra_formula() {
         let c = catalogo_con_usdt();

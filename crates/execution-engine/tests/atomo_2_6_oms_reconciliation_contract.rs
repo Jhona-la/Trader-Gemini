@@ -28,6 +28,7 @@ fn test_atomo_2_6_orphan_position_adopted_with_imputed_taker_fee() {
         entry_price: 65000.0,
         unrealized_pnl: 12.50,
         liquidation_price: 58500.0,
+        precio_marca: 65250.0,
         leverage: 10.0,
         position_side: "BOTH".to_string(),
         update_time: 1729600000000,
@@ -83,6 +84,7 @@ fn test_atomo_2_6_ghost_active_order_purged_when_remote_position_is_flat() {
         entry_price: 0.0,
         unrealized_pnl: 0.0,
         liquidation_price: 0.0,
+        precio_marca: 0.0,
         leverage: 10.0,
         position_side: "BOTH".to_string(),
         update_time: 2000,
@@ -115,6 +117,7 @@ fn test_atomo_2_6_orphan_remote_resting_order_detected() {
         entry_price: 0.0,
         unrealized_pnl: 0.0,
         liquidation_price: 0.0,
+        precio_marca: 0.0,
         leverage: 10.0,
         position_side: "BOTH".to_string(),
         update_time: 2000,
@@ -134,6 +137,7 @@ fn test_atomo_2_6_orphan_remote_resting_order_detected() {
         order_type: "LIMIT".to_string(),
         update_time: 2000,
         fills: Vec::new(),
+        ..Default::default()
     }];
 
     let report = reconcile_with_orders(&remote_positions, &remote_orders, &registry);

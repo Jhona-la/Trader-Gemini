@@ -47,6 +47,43 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn el_lote_cuenta_tramas_omitidas_una_sola_vez() {
+    let fixture = Fixture::new();
+    drop(fixture.file(FILE_SIZE));
+    let bus = MmapTelemetryBus::new(fixture.path()).unwrap();
+    let mut lector = MmapTelemetryReader::new(fixture.path());
+    let mut inicio = 0;
+    for (atraso, salto) in [(10_000, 0), (10_001, 1), (25_000, 15_000)] {
+        for i in 0..atraso {
+            bus.write_trace(if i % 2 == 0 { 12 } else { 1 }, 30, [i as f64; 6]);
+        }
+        let lote = lector.read_latest_frames().unwrap();
+        assert_eq!(lote.omitidas.len(), salto);
+        assert_eq!(lote.omitidas, inicio..inicio + salto);
+        assert_eq!(lote.tramas.len(), 10_000);
+        assert_eq!(lote.tramas[0].payload[0], salto as f64);
+        assert!(!lote.en_curso && !lote.reinicio);
+        assert!(lector.read_latest_frames().unwrap().omitidas.is_empty());
+        inicio += atraso;
+    }
+}
+
+#[test]
+fn detecta_otra_generacion_aunque_la_cabeza_no_cambie() {
+    let fixture = Fixture::new();
+    let archivo = fixture.file(FILE_SIZE);
+    let mut mapa = unsafe { memmap2::MmapOptions::new().map_mut(&archivo).unwrap() };
+    let mut lector = MmapTelemetryReader::new(fixture.path());
+    lector.skip_to_head().unwrap();
+    let ancho = std::mem::size_of::<usize>();
+    mapa[ancho..2 * ancho].copy_from_slice(&1usize.to_ne_bytes());
+    let lote = lector.read_latest_frames().unwrap();
+    assert!(lote.reinicio);
+    assert_eq!(lote.generacion, 1);
+    assert!(lote.omitidas.is_empty());
+}
+
+#[test]
 fn writer_rejects_nonempty_incomplete_file_without_overwriting_it() {
     let fixture = Fixture::new();
     let mut f = fixture.file(64);
@@ -83,7 +120,7 @@ fn reader_reports_missing_file_and_can_retry_after_creation() {
         std::io::ErrorKind::NotFound
     );
     drop(fixture.file(FILE_SIZE));
-    assert!(reader.read_latest_frames().unwrap().is_empty());
+    assert!(reader.read_latest_frames().unwrap().tramas.is_empty());
 }
 
 #[test]
@@ -104,10 +141,10 @@ fn new_file_and_existing_complete_file_preserve_valid_frames() {
     {
         let _reopened = MmapTelemetryBus::new(fixture.path()).unwrap();
         let mut reader = MmapTelemetryReader::new(fixture.path());
-        let frames = reader.read_latest_frames().unwrap();
+        let frames = reader.read_latest_frames().unwrap().tramas;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].payload[3], -0.002);
-        assert!(reader.read_latest_frames().unwrap().is_empty());
+        assert!(reader.read_latest_frames().unwrap().tramas.is_empty());
     }
 }
 
@@ -133,5 +170,5 @@ fn incomplete_file_can_be_retried_after_explicit_external_recovery() {
     let mut reader = MmapTelemetryReader::new(fixture.path());
     assert!(reader.read_latest_frames().is_err());
     f.set_len(FILE_SIZE).unwrap(); // explicit recovery by this fixture owner
-    assert!(reader.read_latest_frames().unwrap().is_empty());
+    assert!(reader.read_latest_frames().unwrap().tramas.is_empty());
 }

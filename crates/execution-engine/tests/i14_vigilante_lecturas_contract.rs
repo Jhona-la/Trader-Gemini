@@ -58,10 +58,18 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
     );
     assert!(f.contains(")->Result<ProtectionAudit,String>{"));
     let lee = f
-        .find(
-            "vigilante::cobertura_leida(executor.fetch_open_algo_orders(symbol).await,is_long,)?;",
-        )
-        .unwrap_or(usize::MAX);
+        .find("letalgos=executor.fetch_open_algo_orders(symbol).await;")
+        .expect("lectura");
+    let comprueba = f
+        .find("vigilante::stop_tardio(p,algos.as_deref().ok()?)")
+        .expect("liquidación");
+    let mide = f
+        .find("vigilante::cobertura_leida(algos,is_long)?")
+        .expect("cobertura");
+    let entera = f
+        .find("vigilante::sin_cierres_a_medias(filas,is_long)")
+        .expect("lectura a medias");
+    assert!(lee < entera && entera < comprueba && comprueba < mide);
     // Sin el filtro no se coloca nada, pero los huecos leídos vuelven, como
     // antes de I-14: cuentan para la escalada.
     let filtro = f
@@ -77,17 +85,19 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
     // cada auditoría.
     let cubierta = f
         .find(
-            "iftp_gap<=0.0&&sl_gap<=0.0{returnOk(ProtectionAudit{tp_gap:0.0,sl_gap:0.0,sin_filtro:None,colocacion_frenada:None,});}",
+            "iftp_gap<=0.0&&sl_gap<=0.0&&tardio.is_none(){returnOk(ProtectionAudit{tp_gap:0.0,sl_gap:0.0,sin_filtro:None,colocacion_frenada:None,});}",
         )
         .unwrap_or(usize::MAX);
     let coloca = f.find("place_algo_leg(").unwrap_or(0);
     assert!(
-        lee < huecos && huecos < cubierta && cubierta < filtro && filtro < coloca && coloca != 0,
-        "se leen las piernas y sus huecos; cubierta, sale sin el filtro; si no, el filtro, con salida temprana, antes de colocar nada"
+        mide < huecos && huecos < cubierta && cubierta < filtro && filtro < coloca && coloca != 0,
+        "se leen las piernas y sus huecos; cubierta sin stop tardío, sale sin el filtro; si no, el filtro, con salida temprana, antes de colocar nada"
     );
+    // Un error de lectura sale antes de medir, con las dos formas de contar.
+    assert!(f.contains("vigilante::cobertura_verificada(algos,symbol,is_long,dual)?"));
     assert!(!f.contains("get_symbol_filter(symbol).await?"));
-    assert_eq!(f.matches("sin_filtro:None").count(), 4);
-    assert_eq!(f.matches("colocacion_frenada:None").count(), 5);
+    assert_eq!(f.matches("sin_filtro:None").count(), 2);
+    assert_eq!(f.matches("colocacion_frenada:None").count(), 3);
     // Las dos piernas: el rechazo es de su lado, y la colocación frenada se
     // devuelve para que el vigilante relea en el ciclo siguiente.
     assert_eq!(f.matches("note_rejection(symbol,is_long,&e);").count(), 2);
@@ -105,6 +115,29 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
         f.ends_with("Ok(audit)}"),
         "la auditoría completa devuelve Ok"
     );
+}
+
+#[test]
+fn liquidacion_no_cancela_ni_escala_un_rechazo_del_refuerzo() {
+    let h = host();
+    let f = tramo(
+        &h,
+        "asyncfnensure_position_protected(",
+        "staticSYMBOL_SUSPENDED_UNTIL",
+    );
+    assert!(!f.contains("cancel_") && !f.contains("execute_oco_order("));
+    let refuerzo = tramo(
+        f,
+        "ifletSome((orden,cantidad))=tardio",
+        "iftp_gap<f.step_size",
+    );
+    assert!(refuerzo.contains("round_to_step_size("));
+    assert!(refuerzo.contains("place_algo_leg("));
+    assert!(!refuerzo.contains("note_rejection(") && !refuerzo.contains("audit.sl_gap="));
+    let intentos = tramo(f, "letfrac_sl=", "Ok(audit)}");
+    let bucle = intentos.find("forintentin0..2{").unwrap();
+    let margen = intentos.find("posicion.ajuste_stop(").unwrap();
+    assert!(bucle < margen && margen < intentos.find("place_algo_leg(").unwrap());
 }
 
 /// El vigilante salta la posición sin leer: no coloca ni cuenta racha, y su

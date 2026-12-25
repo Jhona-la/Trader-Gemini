@@ -123,6 +123,115 @@ mod visible_ioc_contract {
     use super::*;
     use quantum_arena::position::PositionHorizon;
 
+    fn dos_compras(limites: [f64; 2]) -> [f64; 2] {
+        crate::asegurar_spec_nativo("BTCUSDT");
+        let arena = GlobalArena::build_in_own_stack(1_000.0);
+        let tick = ReplayTick {
+            ts_ms: 1_700_000_000_000,
+            bid: 99.0,
+            ask: 100.0,
+            bid_qty: 4.0,
+            ask_qty: 3.0,
+        };
+        let mut libro = VisibleIoc::new(&tick);
+        std::array::from_fn(|slot| {
+            let posicion = arena.coins[0].positions.get_slot(slot);
+            assert!(posicion.open_with_fee(
+                true,
+                100.0,
+                2.0,
+                16.0,
+                tick.ts_ms,
+                110.0,
+                90.0,
+                PositionHorizon::Continuous,
+                0.6,
+                0.6,
+                0.125,
+            ));
+            arena.used_margin.fetch_add(16.0, Ordering::Relaxed);
+            arena.unified_capital.fetch_sub(0.125, Ordering::Relaxed);
+            let reserva = EntryReservation {
+                coin_id: 0,
+                slot,
+                generation: posicion.generation.load(Ordering::Acquire),
+                symbol: quantum_arena::symbol_registry::try_symbol(0).unwrap(),
+            };
+            let llenado = libro
+                .settle(&arena, &reserva, true, limites[slot], 2.0)
+                .unwrap();
+            assert_eq!(posicion.is_open(), llenado > 0.0);
+            if llenado > 0.0 {
+                assert_eq!(posicion.quantity.load(Ordering::Acquire), llenado);
+            }
+            llenado
+        })
+    }
+
+    #[test]
+    fn dos_compras_de_dos_comparten_tres_unidades() {
+        assert_eq!(dos_compras([100.0, 100.0]), [2.0, 1.0]);
+    }
+
+    #[test]
+    fn sin_cruce_no_hay_llenado_ni_consumo() {
+        assert_eq!(dos_compras([99.0, 100.0]), [0.0, 2.0]);
+    }
+
+    #[test]
+    fn operaciones_y_cantidades_ausentes_no_son_libro() {
+        let fila = ReplayTick {
+            ts_ms: 1,
+            bid: 99.0,
+            ask: 100.0,
+            bid_qty: 0.25,
+            ask_qty: 1.25,
+        };
+        let genoma = SuperGenotype::new_baseline(0.0002, 0.0005);
+        let mut cfg = ReplayConfig {
+            trade_only: true,
+            ..Default::default()
+        };
+        for cantidad in [1.25, 0.0, f64::NAN, f64::INFINITY, -1.0] {
+            let ticks = [
+                fila,
+                ReplayTick {
+                    ask_qty: cantidad,
+                    ..fila
+                },
+            ];
+            assert!(matches!(
+                run_booktick_replay_with_visible_ioc(&ticks, &genoma, None, &cfg),
+                Err(ReplayIocError::TradeOnly)
+            ));
+            cfg.trade_only = false;
+        }
+    }
+
+    #[test]
+    fn la_referencia_rentable_nunca_sustituye_al_visible() {
+        let referencia = ReplayStats {
+            net_pnl: 10.0,
+            final_capital: 110.0,
+            ..Default::default()
+        };
+        let perdida = ReplayStats {
+            net_pnl: -2.0,
+            final_capital: 98.0,
+            ..Default::default()
+        };
+        let visible =
+            mostrar_comparacion("IS", referencia, Ok((perdida, Default::default()))).unwrap();
+        assert_eq!(visible.net_pnl, -2.0);
+        assert!(!visible.aprueba());
+        for error in [
+            ReplayIocError::TradeOnly,
+            ReplayIocError::MissingReservation,
+        ] {
+            assert!(mostrar_comparacion("OOS", referencia, Err(error)).is_none());
+        }
+    }
+
     #[test]
     fn visible_liquidity_below_one_lot_cannot_fill() {
         assert_eq!(floor_visible_quantity(0.0004, 0.001), 0.0);
@@ -423,6 +532,14 @@ pub struct ReplayStats {
 }
 
 impl ReplayStats {
+    pub fn aprueba(&self) -> bool {
+        self.close_reason == ReplayCloseReason::TapeEnd
+            && self.final_capital.is_finite()
+            && self.final_capital > 0.0
+            && self.net_pnl.is_finite()
+            && self.net_pnl > 0.0
+    }
+
     pub fn wr_net(&self) -> f64 {
         if self.trades > 0 {
             self.wins_net as f64 / self.trades as f64
@@ -620,7 +737,12 @@ pub fn run_booktick_replay_with_visible_ioc(
     omni: Option<&OmniHistory>,
     cfg: &ReplayConfig,
 ) -> Result<(ReplayStats, ReplayIocStats), ReplayIocError> {
-    if cfg.trade_only {
+    if cfg.trade_only
+        || ticks.is_empty()
+        || ticks
+            .iter()
+            .any(|t| !(t.bid_qty > 0.0 && t.ask_qty > 0.0 && (t.bid_qty + t.ask_qty).is_finite()))
+    {
         return Err(ReplayIocError::TradeOnly);
     }
     if quantum_arena::symbol_registry::try_symbol(0).is_none() {
@@ -629,6 +751,58 @@ pub fn run_booktick_replay_with_visible_ioc(
     let mut ioc = ReplayIocStats::default();
     let stats = run_booktick_replay_inner(ticks, genome, omni, cfg, |_, _| {}, Some(&mut ioc))?;
     Ok((stats, ioc))
+}
+
+/// La referencia sólo se imprime. El llamador recibe exclusivamente la medición con IOC visible.
+pub fn medir_ventana(
+    etiqueta: &str,
+    ticks: &[ReplayTick],
+    genoma: &SuperGenotype,
+    omni: Option<&OmniHistory>,
+    cfg: &ReplayConfig,
+    libro: bool,
+) -> Option<ReplayStats> {
+    let referencia = run_booktick_replay(ticks, genoma, omni, cfg);
+    let visible = if libro {
+        run_booktick_replay_with_visible_ioc(ticks, genoma, omni, cfg)
+    } else {
+        Err(ReplayIocError::TradeOnly)
+    };
+    mostrar_comparacion(etiqueta, referencia, visible)
+}
+
+fn mostrar_comparacion(
+    etiqueta: &str,
+    referencia: ReplayStats,
+    visible: Result<(ReplayStats, ReplayIocStats), ReplayIocError>,
+) -> Option<ReplayStats> {
+    let resumen = |s: &ReplayStats| {
+        if s.close_reason == ReplayCloseReason::NoReplay {
+            return "SIN REPLAY".to_string();
+        }
+        format!(
+            "neto {:+.4}, capital {:.2}, {} cierres",
+            s.net_pnl, s.final_capital, s.trades
+        )
+    };
+    let detalle = match &visible {
+        Ok((s, _)) if s.close_reason == ReplayCloseReason::NoReplay => resumen(s),
+        Ok((s, ioc)) => format!(
+            "{} ({} completas, {} parciales, {} canceladas)",
+            resumen(s),
+            ioc.filled,
+            ioc.partial_with_canceled_remainder,
+            ioc.canceled_without_fill
+        ),
+        Err(ReplayIocError::TradeOnly) => "SIN LIBRO · NO APRUEBA".to_string(),
+        Err(error) => format!("error {error:?}"),
+    };
+    println!(
+        "{etiqueta} | Referencia {} | IOC visible {detalle}",
+        resumen(&referencia)
+    );
+    let (stats, _) = visible.ok()?;
+    (stats.close_reason != ReplayCloseReason::NoReplay).then_some(stats)
 }
 
 // Same execution path in tests and production; the empty production observer
@@ -1363,6 +1537,25 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn la_ventana_exige_origen_de_libro_aunque_haya_cantidades() {
+        crate::asegurar_spec_nativo("BTCUSDT");
+        let ticks = synth_ticks(12);
+        let genoma = SuperGenotype::new_baseline(0.0002, 0.0005);
+        let cfg = ReplayConfig {
+            warmup_ticks: 0,
+            ..Default::default()
+        };
+        assert!(medir_ventana("IS", &ticks, &genoma, None, &cfg, false).is_none());
+        let visible = medir_ventana("IS", &ticks, &genoma, None, &cfg, true).unwrap();
+        assert_eq!(visible.executed_ticks, 12);
+        let operaciones = ReplayConfig {
+            trade_only: true,
+            ..cfg
+        };
+        assert!(medir_ventana("OOS", &ticks, &genoma, None, &operaciones, true).is_none());
     }
 
     #[test]

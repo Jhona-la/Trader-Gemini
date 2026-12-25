@@ -256,7 +256,7 @@ pub struct CoinArena {
     /// la orden sobre su horizonte τ (ver `expected_funding_cost`). NaN =
     /// sin dato: el consumidor cae a 0 (sin carry), nunca propaga el NaN.
     pub funding_rate_next: AtomicF64,
-    /// Marca (ms época) de la última publicación de `funding_rate_next`;
+    /// Marca de descarga (ms época) de `funding_rate_next`;
     /// 0 = nunca. Con antigüedad > `FUNDING_TTL_MS` el dato cuenta como
     /// AUSENTE (fail-closed a «sin dato», no a un valor viejo).
     pub funding_rate_ts_ms: AtomicU64,
@@ -359,12 +359,17 @@ impl CoinArena {
     /// host, fuera del hot path). Valores no finitos se ignoran; la tasa se
     /// acota a [-1, 1] como en el multiplexer (FIX #1537).
     #[inline]
-    pub fn publish_funding_next(&self, rate: f64, now_ms: u64) {
-        if rate.is_finite() && now_ms > 0 {
+    pub fn publish_funding_next(&self, rate: f64, descarga_ms: u64) {
+        if rate.is_finite() && descarga_ms > 0 {
             self.funding_rate_next
                 .store(rate.clamp(-1.0, 1.0), Ordering::Relaxed);
-            self.funding_rate_ts_ms.store(now_ms, Ordering::Release);
+            self.funding_rate_ts_ms
+                .store(descarga_ms, Ordering::Release);
         }
+    }
+
+    pub fn descarga_vigente(origen_ms: u64, ahora_ms: u64) -> bool {
+        origen_ms > 0 && ahora_ms >= origen_ms && ahora_ms - origen_ms <= Self::FUNDING_TTL_MS
     }
 
     /// F-A1 — tasa prevista vigente en `now_ms`, o `None` si nunca se
@@ -372,7 +377,7 @@ impl CoinArena {
     #[inline]
     pub fn funding_next_at(&self, now_ms: u64) -> Option<f64> {
         let ts = self.funding_rate_ts_ms.load(Ordering::Acquire);
-        if ts == 0 || now_ms < ts || now_ms - ts > Self::FUNDING_TTL_MS {
+        if !Self::descarga_vigente(ts, now_ms) {
             return None;
         }
         let f = self.funding_rate_next.load(Ordering::Relaxed);
@@ -940,6 +945,39 @@ pub struct MargenCarteraPublicado {
 }
 
 impl GlobalArena {
+    /// F-A1: una lectura de caché nunca renueva la tasa ni el reloj de telemetría.
+    pub fn publicar_financiacion(
+        &self,
+        simbolos: &[(String, usize)],
+        tasas: &std::collections::HashMap<String, (f64, u64)>,
+        ahora_ms: u64,
+    ) {
+        use omniscient_registry::{format_scoped_key, ParameterKind};
+        for (simbolo, indice) in simbolos {
+            let Some(&(tasa, origen)) = tasas.get(simbolo) else {
+                continue;
+            };
+            let Some(moneda) = self.coins.get(*indice) else {
+                continue;
+            };
+            if tasa.is_finite()
+                && CoinArena::descarga_vigente(origen, ahora_ms)
+                && origen > moneda.funding_rate_ts_ms.load(Ordering::Acquire)
+            {
+                moneda.publish_funding_next(tasa, origen);
+                format_scoped_key(simbolo, "_", "funding_rate", |clave| {
+                    self.registry.register_or_update_with_ts(
+                        clave,
+                        ParameterKind::Adaptive,
+                        tasa,
+                        "system",
+                        origen as i64,
+                    );
+                });
+            }
+        }
+    }
+
     pub fn publicar_margen_cartera(&self, margen: Option<MargenCarteraPublicado>) {
         let mut actual = self
             .margen_cartera

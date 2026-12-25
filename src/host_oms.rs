@@ -4,7 +4,9 @@
 //! Session replacement and snapshot application share a short synchronous lock; no network
 //! future holds that lock. Admission is checked immediately before each entry transport stage.
 //! Revocation cannot retract a request already admitted to the transport or an exchange fill.
+mod capital;
 pub mod cartera;
+mod direccion_seis;
 
 use arc_swap::ArcSwap;
 use execution_engine::{
@@ -49,8 +51,10 @@ pub struct OmsSession {
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
     freno_cartera: std::sync::OnceLock<Arc<cartera::FrenoCartera>>,
+    direccion_seis: std::sync::OnceLock<direccion_seis::Seguidor>,
     /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
     ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
+    capital: std::sync::OnceLock<capital::Conciliacion>,
 }
 
 /// DEMO-B (especificacion Demo §B.3): la guarda de perdida diaria de una cuenta, compartida por
@@ -1524,6 +1528,7 @@ struct SessionState {
     generation: u64,
     approved_universe: Option<Arc<Vec<String>>>,
     in_flight: usize,
+    aumentos_congelados: bool,
 }
 
 #[derive(Clone)]
@@ -1738,13 +1743,16 @@ impl OmsSession {
                 generation: 0,
                 approved_universe: None,
                 in_flight: 0,
+                aumentos_congelados: false,
             }),
             quiescent: Notify::new(),
             refresh_serial: tokio::sync::Mutex::new(()),
             al_cierre_externo: std::sync::OnceLock::new(),
             guarda_diaria: std::sync::OnceLock::new(),
             freno_cartera: std::sync::OnceLock::new(),
+            direccion_seis: std::sync::OnceLock::new(),
             ultimo_resumen: Mutex::new(None),
+            capital: std::sync::OnceLock::new(),
         }
     }
 
@@ -2001,6 +2009,9 @@ impl OmsSession {
         if !self.token_is_current(state.generation, token) {
             return Err("OMS_ENTRY_WITHHELD: stale executor session".into());
         }
+        if state.aumentos_congelados {
+            return Err("OMS_ENTRY_WITHHELD: descuadre de capital USDT".into());
+        }
         // DEMO-B: perdida diaria (DAY_LOSS_LOCKED / DAY_EQUITY_ND), antes de cualquier etapa de
         // la apertura. Los cierres no pasan por aqui.
         let diario = match equity_f2 {
@@ -2157,6 +2168,9 @@ impl OmsSession {
         if !self.token_is_current(state.generation, token) {
             return Err("stale executor session".into());
         }
+        if state.aumentos_congelados {
+            return Err("OMS_ENTRY_WITHHELD: descuadre de capital USDT".into());
+        }
         if !self.ready.load(Ordering::Acquire)
             || arena
                 .config
@@ -2287,6 +2301,7 @@ impl OmsSession {
             &mut open_positions,
         );
         self.registrar_resumen(token, &outcome, open_positions, lecturas.inicio_mono);
+        self.cortar_capital(token, outcome.status, None);
         outcome
     }
 
@@ -2360,8 +2375,28 @@ impl OmsSession {
         // maker/taker scalars are not evidence that every symbol has those account rates.
         arena.config.live_fee_schedule.store(Some(Arc::new(fees)));
         let registry = token.executor.registry();
-        let report = reconciliation::reconcile_with_orders(&positions, &orders, &registry);
-        let remote_ids: HashSet<_> = orders.iter().map(|o| o.client_order_id.as_str()).collect();
+        // Los ids incluyen las GTX para resolver intenciones. Sólo se eximen del
+        // bloqueo las salidas propias que caben juntas en la posición observada.
+        let todas = &orders;
+        let pendientes;
+        let orders = if token.executor.usa_objetivo_paciente() {
+            let hedge = token.executor.is_hedge_mode.load(Ordering::SeqCst);
+            let mut usadas = HashMap::new();
+            pendientes = todas
+                .iter()
+                .filter(|o| {
+                    !o.lado_objetivo(hedge).is_some_and(|largo| {
+                        reconciliation::objetivo_respaldado(&positions, o, largo, &mut usadas)
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            &pendientes
+        } else {
+            todas
+        };
+        let report = reconciliation::reconcile_with_orders(&positions, orders, &registry);
+        let remote_ids: HashSet<_> = todas.iter().map(|o| o.client_order_id.as_str()).collect();
         // Known resting orders may have no position yet. An active local intent absent
         // from openOrders instead has unknown terminal status: retain it and block entries.
         let unresolved_orders = registry
@@ -2657,6 +2692,7 @@ impl OmsSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);
         }
+        self.admitir_seis(request)?;
         let guarded = GuardedEntry {
             session: self,
             token,
@@ -3155,6 +3191,7 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // Leverage confirmation may have awaited while OMS was revoked or replaced.
         let _permit = self.session.admit_transport(self.token, self.arena)?;
         self.revalidar_capital()?;
+        self.session.admitir_seis(request)?;
         // V4I (INV-F): la frontera es la entrega al transporte, no esta linea. Hasta que el
         // ejecutor entrega su primer POST, una revision vencida al empezar un paso abandona la
         // entrega (0 llamadas). V4J (punto 1): cada cruce de la frontera EJECUTA el validador
@@ -3163,7 +3200,11 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // inicio del paso, tambien retiene el POST. Los candados se sueltan en el cruce: ninguno
         // durante la red.
         let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();
-        let validar = || self.session.entrega_vigente(self.token, self.arena, self.reserva);
+        let validar = || {
+            self.session.revisar_seis(request, frontera.cruzada())?;
+            self.session
+                .entrega_vigente(self.token, self.arena, self.reserva)
+        };
         let mut envio = std::pin::pin!(async { self.transport.submit_entry(request).await });
         std::future::poll_fn(|cx| {
             if !frontera.cruzada() {

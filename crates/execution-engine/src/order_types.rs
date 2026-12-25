@@ -93,6 +93,19 @@ pub struct Fill {
     pub trade_id: u64,
 }
 
+/// `true`, o el texto "true". Cualquier otra cosa es que no: un nulo no puede impedir leer las demás.
+fn si_o_no<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v == true || v == "true")
+}
+
+/// El texto, o vacío si viene otra cosa. Para los campos que sólo sirven de prueba: sin ellos la orden no
+/// demuestra nada, pero las demás se leen.
+fn texto_o_nada<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().unwrap_or_default().to_owned())
+}
+
 /// Orden ALGO (condicional) abierta — GET /fapi/v1/openAlgoOrders.
 /// OCO-F5: los brackets TP/SL viven en el servicio de Algo desde la
 /// migración 2025-12-09 y NO aparecen en /fapi/v1/openOrders.
@@ -104,17 +117,25 @@ pub struct OpenAlgoOrder {
     pub client_algo_id: String,
     #[serde(default)]
     pub symbol: String,
+    #[serde(rename = "reduceOnly", deserialize_with = "si_o_no", default)]
+    pub solo_reducir: bool,
     /// STOP_MARKET | TAKE_PROFIT_MARKET | TRAILING_STOP_MARKET | …
     #[serde(rename = "orderType", default)]
     pub order_type: String,
     #[serde(rename = "positionSide", default)]
     pub position_side: String,
+    #[serde(rename = "side", deserialize_with = "texto_o_nada", default)]
+    pub lado: String,
+    #[serde(rename = "closePosition", deserialize_with = "si_o_no", default)]
+    pub cierre_total: bool,
     /// NEW | TRIGGERING | TRIGGERED | FINISHED | CANCELED | REJECTED | EXPIRED
     /// B1.3-fix: SIN el rename explícito serde buscaba la clave literal
     /// "algo_status" y el campo quedaba VACÍO — todo bracket parecía muerto
     /// y el watchdog duplicaba piernas en cada ciclo.
     #[serde(rename = "algoStatus", default)]
     pub algo_status: String,
+    #[serde(rename = "workingType", deserialize_with = "texto_o_nada", default)]
+    pub referencia: String,
     #[serde(rename = "triggerPrice", deserialize_with = "string_or_f64", default)]
     pub trigger_price: f64,
     #[serde(deserialize_with = "string_or_f64", default)]
@@ -147,6 +168,12 @@ pub struct OrderAck {
     pub side: String,
     #[serde(rename = "type", default)]
     pub order_type: String,
+    #[serde(rename = "reduceOnly", deserialize_with = "si_o_no", default)]
+    pub solo_reducir: bool,
+    #[serde(rename = "timeInForce", deserialize_with = "texto_o_nada", default)]
+    pub vigencia: String,
+    #[serde(rename = "positionSide", deserialize_with = "texto_o_nada", default)]
+    pub lado_posicion: String,
     #[serde(rename = "updateTime", default)]
     pub update_time: u64,
     #[serde(default)]
@@ -154,6 +181,36 @@ pub struct OrderAck {
 }
 
 impl OrderAck {
+    pub(crate) fn lado_reductor(&self, hedge: bool) -> Option<bool> {
+        match (hedge, self.lado_posicion.as_str(), self.side.as_str()) {
+            (true, "LONG", "SELL") => Some(true),
+            (true, "SHORT", "BUY") => Some(false),
+            (false, "BOTH", "SELL") if self.solo_reducir => Some(true),
+            (false, "BOTH", "BUY") if self.solo_reducir => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Sólo los objetivos vivos del bot con evidencia de cierre en el modo observado.
+    pub fn lado_objetivo(&self, hedge: bool) -> Option<bool> {
+        let sello = self.client_order_id.strip_prefix("wdTP_GTX_")?;
+        if sello.len() != 16
+            || !sello.bytes().all(|b| b.is_ascii_digit())
+            || !self.is_active()
+            || self.order_type != "LIMIT"
+            || self.vigencia != "GTX"
+            || self.order_id == 0
+            || self.symbol.is_empty()
+            || self.price <= 0.0
+            || self.executed_qty < 0.0
+            || self.remaining_qty() <= 0.0
+            || (self.status == "PARTIALLY_FILLED") != (self.executed_qty > 0.0)
+        {
+            return None;
+        }
+        self.lado_reductor(hedge)
+    }
+
     // FIX #1502: Comparaciones insensibles a mayúsculas y espacios en blanco
     #[inline(always)]
     pub fn is_filled(&self) -> bool {
@@ -279,6 +336,8 @@ pub fn parse_reject_body(body: &str, http_status: u16) -> String {
 /// Códigos que exigen reacción específica del executor (mapa mínimo F1; crece en F1.8).
 pub mod error_codes {
     pub const DUPLICATED_ORDER: i64 = -4116; // newClientOrderId repetido activo
+    /// Ya hay un STOP o TAKE_PROFIT con closePosition en ese sentido.
+    pub const CIERRE_TOTAL_REPETIDO: i64 = -4130;
     /// -1106 PARAM_NOT_REQUIRED: «Parameter '%s' sent when not required.»
     /// En el cierre del aplanado lo da el reduceOnly enviado a una cuenta hedge.
     pub const PARAM_NOT_REQUIRED: i64 = -1106;

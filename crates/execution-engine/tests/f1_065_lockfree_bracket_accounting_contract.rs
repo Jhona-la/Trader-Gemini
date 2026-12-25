@@ -26,9 +26,12 @@ fn f1_065_lockfree_bracket_accounting_queue_contract() {
         exit_price: 65500.0,
         stop_price: 64500.0,
         pnl_gross: 50.0,
-        fees: 2.0,
+        comision: Some(2.0),
+        activo_comision: "USDT".into(),
+        comision_entrada_usdt: Some(0.0),
         trigger: "TP",
         slippage_bps: 1.5,
+        ..Default::default()
     });
 
     assert!(has_pending_bracket_closes(), "has_pending_bracket_closes debe ser true tras push");

@@ -37,14 +37,12 @@ static GLOBAL_TELEMETRY_WRITER: std::sync::OnceLock<Option<MmapTelemetryBus>> =
 
 /// Inicializa el bus global (llamar UNA vez al arranque desde god_engine).
 pub fn init_global_telemetry(path: &str) {
-    match MmapTelemetryBus::new(path) {
-        Ok(bus) => {
-            let _ = GLOBAL_TELEMETRY_WRITER.set(Some(bus));
-        }
-        Err(_) => {
-            let _ = GLOBAL_TELEMETRY_WRITER.set(None);
-        }
-    }
+    GLOBAL_TELEMETRY_WRITER.get_or_init(|| {
+        let bus = MmapTelemetryBus::new(path).ok()?;
+        // Sólo el arranque del productor global abre una generación, no cada apertura.
+        bus.cabecera().generacion.fetch_add(1, Ordering::AcqRel);
+        Some(bus)
+    });
 }
 
 /// #23: Escribe predicción-vs-realidad con el vector completo de 6 variables microestructurales
@@ -76,6 +74,13 @@ pub fn write_prediction_vs_reality_ext(
 
 const RING_CAPACITY: usize = 1_000_000; // ~64 MB
 const HEADER_SIZE: usize = 64; // Guardamos metadatos atómicos al principio
+
+// Segunda palabra del encabezado reservado de 64 B. El cursor conserva su posición.
+#[repr(C)]
+struct Cabecera {
+    cabeza: AtomicUsize,
+    generacion: AtomicUsize,
+}
 
 /// Legacy best-effort mmap telemetry. No picosecond/lock-free guarantee is
 /// certified here; the concurrent publication protocol remains under audit.
@@ -123,10 +128,11 @@ impl MmapTelemetryBus {
 
     /// Obtiene una referencia a los punteros atómicos en el header
     #[inline(always)]
-    fn get_head_ptr(&self) -> &AtomicUsize {
+    fn cabecera(&self) -> &Cabecera {
+        // El mapa está alineado a página y new garantiza HEADER_SIZE bytes.
         unsafe {
             let mmap = &*self.mmap.get();
-            &*(mmap.as_ptr() as *const AtomicUsize)
+            &*mmap.as_ptr().cast::<Cabecera>()
         }
     }
 
@@ -142,7 +148,7 @@ impl MmapTelemetryBus {
             }
         }
 
-        let head = self.get_head_ptr();
+        let head = &self.cabecera().cabeza;
         // Atomic fetch_add reserves a unique slot in the ring buffer across all concurrent threads
         let slot_idx = head.fetch_add(1, Ordering::AcqRel);
         let current_idx = slot_idx % RING_CAPACITY;
@@ -234,12 +240,23 @@ impl MmapTelemetryBus {
     }
 }
 
+#[derive(Default)]
+pub struct LoteTelemetria {
+    pub tramas: Vec<TelemetryFrame>,
+    /// Intervalo de transporte [inicio, fin). Su longitud no equivale a etiquetas perdidas.
+    pub omitidas: std::ops::Range<usize>,
+    pub generacion: usize,
+    pub reinicio: bool,
+    pub en_curso: bool,
+}
+
 /// Legacy reader of the telemetry ring. Work scales with the attempted batch;
 /// cached mapping avoids reopening a valid file on every poll, not all I/O.
 pub struct MmapTelemetryReader {
     mmap: Option<memmap2::Mmap>,
     path: std::path::PathBuf,
     last_read_idx: usize,
+    generacion: Option<usize>,
 }
 
 impl MmapTelemetryReader {
@@ -252,6 +269,7 @@ impl MmapTelemetryReader {
             mmap,
             path: path_buf,
             last_read_idx: 0,
+            generacion: None,
         }
     }
 
@@ -301,14 +319,15 @@ impl MmapTelemetryReader {
             None => return Ok(0),
         };
         Self::validate_len(mmap.len() as u64)?;
-        let head_ptr = unsafe { &*(mmap.as_ptr() as *const AtomicUsize) };
-        let current_head = head_ptr.load(Ordering::Acquire);
+        let cabecera = unsafe { &*mmap.as_ptr().cast::<Cabecera>() };
+        self.generacion = Some(cabecera.generacion.load(Ordering::Acquire));
+        let current_head = cabecera.cabeza.load(Ordering::Acquire);
         let saltado = current_head.saturating_sub(self.last_read_idx);
         self.last_read_idx = current_head;
         Ok(saltado)
     }
 
-    pub fn read_latest_frames(&mut self) -> std::io::Result<Vec<TelemetryFrame>> {
+    pub fn read_latest_frames(&mut self) -> std::io::Result<LoteTelemetria> {
         if self.mmap.is_none() {
             // Absence/corruption is not an observed empty batch. Keep None
             // on failure so the next call can retry after external recovery.
@@ -317,32 +336,26 @@ impl MmapTelemetryReader {
 
         let mmap = match &self.mmap {
             Some(m) => m,
-            None => return Ok(Vec::new()),
+            None => return Err(std::io::ErrorKind::NotFound.into()),
         };
 
         // Validate the actual mapping too, before constructing ANY header
         // reference. This does not authorize concurrent truncation/replacement
         // or certify the legacy volatile publication protocol.
         Self::validate_len(mmap.len() as u64)?;
-        let head_ptr = unsafe { &*(mmap.as_ptr() as *const AtomicUsize) };
-        let current_head = head_ptr.load(Ordering::Acquire);
-
-        let mut frames = Vec::new();
-
-        // FIX #602: Prevención de overflow y limitación de lote para cero picos de RAM en 16GB
+        let cabecera = unsafe { &*mmap.as_ptr().cast::<Cabecera>() };
+        let generacion = cabecera.generacion.load(Ordering::Acquire);
+        let current_head = cabecera.cabeza.load(Ordering::Acquire);
+        let retroceso = current_head < self.last_read_idx;
+        if retroceso {
+            self.last_read_idx = 0;
+        }
         const MAX_BATCH_READ: usize = 10_000;
-        if current_head > self.last_read_idx + MAX_BATCH_READ {
-            self.last_read_idx = current_head - MAX_BATCH_READ;
-        }
-
-        let ring_start_offset = 64;
-        let ring_bytes_len = std::mem::size_of::<[TelemetryFrame; RING_CAPACITY]>();
-
-        if mmap.len() < ring_start_offset + ring_bytes_len {
-            return Ok(frames);
-        }
-
-        let ring_ptr = unsafe { mmap.as_ptr().add(ring_start_offset) as *const TelemetryFrame };
+        let inicio = self.last_read_idx;
+        self.last_read_idx = inicio.max(current_head.saturating_sub(MAX_BATCH_READ));
+        let omitidas = inicio..self.last_read_idx;
+        let mut frames = Vec::new();
+        let ring_ptr = unsafe { mmap.as_ptr().add(HEADER_SIZE).cast::<TelemetryFrame>() };
 
         while self.last_read_idx < current_head {
             let slot = self.last_read_idx % RING_CAPACITY;
@@ -391,7 +404,17 @@ impl MmapTelemetryReader {
             }
         }
 
-        Ok(frames)
+        let reinicio = retroceso
+            || self.generacion.is_some_and(|g| g != generacion)
+            || cabecera.generacion.load(Ordering::Acquire) != generacion;
+        self.generacion = Some(generacion);
+        Ok(LoteTelemetria {
+            tramas: frames,
+            omitidas,
+            generacion,
+            reinicio,
+            en_curso: self.last_read_idx < current_head,
+        })
     }
 }
 
@@ -417,7 +440,7 @@ mod tests {
             saltados >= 2,
             "debe saltar al menos los 2 frames escritos: {saltados}"
         );
-        let frames = lector.read_latest_frames().unwrap();
+        let frames = lector.read_latest_frames().unwrap().tramas;
         assert!(
             frames.is_empty(),
             "tras skip, la lectura sin escritas nuevas debe ser vacia: {}",
@@ -462,7 +485,10 @@ mod tests {
 
         {
             let mut reader = MmapTelemetryReader::new(&path);
-            let frames = reader.read_latest_frames().expect("Failed to read frames");
+            let frames = reader
+                .read_latest_frames()
+                .expect("Failed to read frames")
+                .tramas;
             assert_eq!(frames.len(), 2);
             assert_eq!(frames[0].subsystem_id, SUBSYSTEM_RISK_KELLY);
             assert_eq!(frames[0].payload[0], 1.0);
@@ -494,7 +520,10 @@ mod tests {
 
         {
             let mut reader = MmapTelemetryReader::new(&path);
-            let frames = reader.read_latest_frames().expect("Failed to read frames");
+            let frames = reader
+                .read_latest_frames()
+                .expect("Failed to read frames")
+                .tramas;
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].payload[0], 0.0); // Sanitized NaN -> 0.0
             assert_eq!(frames[0].payload[1], 0.0); // Sanitized Inf -> 0.0
@@ -545,7 +574,10 @@ mod tests {
 
         {
             let mut reader = MmapTelemetryReader::new(&path);
-            let frames = reader.read_latest_frames().expect("Failed to read frames");
+            let frames = reader
+                .read_latest_frames()
+                .expect("Failed to read frames")
+                .tramas;
             // Slot 0 íntegro; slot 1 rasgado (seq impar) → descartado.
             // (GLM 105: con stop-at-first-invalid el cursor se DETIENE en el
             // slot 1 — el frame rasgado sigue sin pasar; sólo cambia que el
@@ -588,7 +620,7 @@ mod tests {
             }
             // El lector se DETIENE en el slot congelado (backlog pequeño).
             let mut reader = MmapTelemetryReader::new(&path);
-            let primera = reader.read_latest_frames().expect("primera lectura");
+            let primera = reader.read_latest_frames().expect("primera lectura").tramas;
             assert!(primera.is_empty(), "slot congelado: nada íntegro aún");
             // El escritor vivo sigue: backlog > MAX_BATCH_READ (10_000).
             let viviente = MmapTelemetryBus::new(&path).expect("reabrir vivo");
@@ -597,7 +629,10 @@ mod tests {
             }
             // La lectura NO se cuelga: el clamp salta el slot congelado y
             // entrega los frames recientes de la corriente viva.
-            let frames = reader.read_latest_frames().expect("lectura post-burst");
+            let frames = reader
+                .read_latest_frames()
+                .expect("lectura post-burst")
+                .tramas;
             assert!(
                 !frames.is_empty(),
                 "el clamp rescata al lector del slot congelado"
@@ -610,7 +645,7 @@ mod tests {
                 );
             }
             // El cursor alcanzó la cabeza: sin cuelgue residual.
-            let segunda = reader.read_latest_frames().expect("segunda lectura");
+            let segunda = reader.read_latest_frames().expect("segunda lectura").tramas;
             assert!(segunda.is_empty(), "cursor en cabeza: nada nuevo");
         }
 
