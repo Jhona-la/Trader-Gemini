@@ -631,6 +631,32 @@ impl<'a> PosicionAProteger<'a> {
                 && edad.as_secs() < 5 * u64::from(execution_engine::vigilante::CICLOS_NOMINALES)
         })
     }
+
+    // El primer par usa la misma referencia, edad y redondeo que la reposición.
+    fn stop_inicial(
+        &self,
+        dual: bool,
+        precio: f64,
+        tick: f64,
+    ) -> Result<Option<f64>, &'static str> {
+        use execution_engine::vigilante::{margen_stop, MargenStop};
+        let Some(p) = self.riesgo_del_lado(dual).filter(|_| self.control.reponer) else {
+            return Ok(None);
+        };
+        let sl = execution_engine::executor::OrderExecutor::round_stop_away_from_entry(
+            precio,
+            tick,
+            self.is_long,
+        );
+        if margen_stop(self.is_long, sl, Some(p.liquidation_price), tick)
+            != MargenStop::LiquidaAntes
+        {
+            return Ok(None);
+        }
+        self.ajuste_stop(sl, "CONTRACT_PRICE", tick)
+            .map(Some)
+            .ok_or("SL posterior a la liquidación sin ajuste seguro")
+    }
 }
 
 /// Resultado de una auditoría de cobertura (B1.3 + HOST-024).
@@ -6152,6 +6178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             reponer: matches!(std::env::var("TG_STOP_ANTES_DE_LIQUIDAR").as_deref(), Ok("1")),
             ..Default::default()
         });
+        let control_altas = Arc::clone(&control_liquidacion);
         // B3.8 — ROTACIÓN DEL DIARIO (auditoría del roadmap): la recuperación
         // sólo necesita el ÚLTIMO registro por (símbolo, lado); sin compactar
         // el diario crece sin cota y cada reconexión lo re-lee entero.
@@ -9999,6 +10026,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
 
+                        let control_alta = Arc::clone(&control_altas);
                         rt_handle.spawn(async move {
                             // Retain account identity through fills, rollback and the last OCO/
                             // emergency-close callback, even after submit itself has returned.
@@ -10267,21 +10295,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             tag, parsed_sym_str, order_tp_price, order_sl_price
                                         );
                                         // D-125: Resiliencia OCO con 3 retries y cierre de emergencia si falla
-                                        //
-                                        // OCO-F2 (raza de llenado): el ack del MARKET
-                                        // llega ANTES que los fills asincrónicos del
-                                        // user-stream. Bracketear con la qty teórica
-                                        // cuando la posición real aún es parcial hace
-                                        // que Binance rechace ambas piernas (qty >
-                                        // posición ⇒ -2022 en hedge). Ahora: settle
-                                        // corto de fills + cada intento bracketea
-                                        // min(qty_intentada, posición REAL del exchange).
-                                        // NOTA: si el bracket cubre menos que la
-                                        // posición final, el remanente queda sin
-                                        // protección hasta el siguiente ciclo de
-                                        // reconciliación (arranque) — el settle de
-                                        // 350ms minimiza esa ventana.
-                                        tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                        // Con la guarda activa sólo esperamos si todavía no se ve el lado.
+                                        let revisar_alta = control_alta.reponer && !entry_executor.usa_objetivo_paciente();
+                                        if !revisar_alta {
+                                            tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                        }
                                         let mut oco_success = false;
                                         let mut position_evidence_unknown = false;
                                         // I-8 (N18): los rechazos de cada intento,
@@ -10308,7 +10326,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         break;
                                                     }
                                                 };
-                                                if !still_open {
+                                                if !still_open && revisar_alta && retry == 1 {
+                                                    tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                                } else if !still_open {
                                                     // I-14 (N34): la fila plana puede ser un
                                                     // cierre (el SL local, el aplanado inmune,
                                                     // un TP de un intento anterior) o una
@@ -10329,8 +10349,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 }
                                             }
                                             let qty_intent = cantidad_llenada;
+                                            let mut marca = None;
+                                            let consulta = Instant::now();
                                             let qty_bracket = match entry_executor.fetch_position_risk().await {
                                                 Ok(ps) => {
+                                                    if revisar_alta {
+                                                        let alta = PosicionAProteger {
+                                                            symbol: &parsed_sym_str, is_long: final_is_long,
+                                                            qty: qty_intent, entry_price: reserve_entry_price, entry_tau_ms: 0,
+                                                            riesgo: ps.iter().find(|p| p.symbol == parsed_sym_str
+                                                                && p.is_open() && p.is_long() == final_is_long),
+                                                            consulta, control: &control_alta,
+                                                        };
+                                                        let dual = entry_executor.is_hedge_mode.load(Ordering::SeqCst);
+                                                        match alta.stop_inicial(dual, order_sl_price, dyn_tick_size) {
+                                                            Ok(precio) => marca = precio,
+                                                            Err(e) => {
+                                                                telemetry_engine::telemetry_err!("[LIQUIDACIÓN] {}: {}", parsed_sym_str, e);
+                                                                errores_bracket.push(e.to_string());
+                                                                break; // X-009 relee y cierra el saldo real.
+                                                            }
+                                                        }
+                                                    }
                                                     match execution_engine::reconciliation::cantidad_abierta_del_lado(
                                                         &ps, &parsed_sym_str, final_is_long,
                                                     ) {
@@ -10370,9 +10410,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 );
                                             }
                                             let base_id = format!("CONT_oco_{}_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros(), retry);
-                                            match entry_executor.execute_oco_order(&parsed_sym_str, final_is_long, qty_bracket, order_tp_price, order_sl_price, dyn_step_size, dyn_tick_size, &base_id).await {
+                                            let proteccion = if let Some(precio) = marca {
+                                                let stop = entry_executor.place_algo_leg(
+                                                    &parsed_sym_str, final_is_long, "STOP_MARKET", qty_bracket, precio,
+                                                    dyn_step_size, dyn_tick_size, &format!("{base_id}_SL"), true, false,
+                                                ).await;
+                                                if stop.is_ok() {
+                                                    if let Err(e) = entry_executor.place_algo_leg(
+                                                        &parsed_sym_str, final_is_long, "TAKE_PROFIT_MARKET", qty_bracket,
+                                                        order_tp_price, dyn_step_size, dyn_tick_size, &format!("{base_id}_TP"), false, false,
+                                                    ).await {
+                                                        telemetry_engine::telemetry_err!("[TP] {} con stop confirmado y objetivo pendiente: {}", parsed_sym_str, e);
+                                                        quantum_arena::protection_health::mark_dirty();
+                                                    }
+                                                }
+                                                stop
+                                            } else {
+                                                entry_executor.execute_oco_order(&parsed_sym_str, final_is_long, qty_bracket, order_tp_price, order_sl_price, dyn_step_size, dyn_tick_size, &base_id).await
+                                            };
+                                            match proteccion {
                                                 Ok(_) => {
                                                     oco_success = true;
+                                                    if revisar_alta && qty_bracket < qty_intent {
+                                                        quantum_arena::protection_health::mark_dirty();
+                                                    }
                                                     // B2.7 — DIARIO DE CONTEXTO: persistir qué procesos y
                                                     // predicciones seguían esta posición (directriz del
                                                     // operador: al reconectar, recuperar NO solo la posición
@@ -10456,7 +10517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // cierre falla — antes los errores se
                                             // tragaban con `let _` dejando posiciones
                                             // naked en el exchange con estado local limpio.
-                                            telemetry_engine::telemetry_err!("🚨 [EMERGENCY CLOSE] Fallaron 3 intentos OCO para {}. Cerrando posición a mercado ANTES de purgar órdenes.", parsed_sym_str);
+                                            telemetry_engine::telemetry_err!("🚨 [EMERGENCY CLOSE] Sin stop seguro para {}. Cerrando posición a mercado ANTES de purgar órdenes.", parsed_sym_str);
                                             let is_long_close = final_is_long;
                                             // OCO-F2: cerrar la posición REAL del exchange,
                                             // no la qty teórica (reduceOnly con qty > posición
@@ -12118,6 +12179,18 @@ mod tests {
                 posicion.ajuste_stop(reintento, "CONTRACT_PRICE", 1.0),
                 reponer.then_some(93.0)
             );
+            assert_eq!(posicion.stop_inicial(true, 95.0, 1.0), Ok(None));
+            assert_eq!(
+                posicion.stop_inicial(true, 91.9, 1.0),
+                Ok(reponer.then_some(93.0))
+            );
+            let estrecha = execution_engine::PositionRiskEntry {
+                precio_marca: 93.0,
+                ..p.clone()
+            };
+            posicion.riesgo = Some(&estrecha);
+            assert_eq!(posicion.stop_inicial(true, 91.9, 1.0).is_err(), reponer);
+            posicion.riesgo = Some(&p);
             posicion.is_long = false;
             assert!(posicion.riesgo_del_lado(true).is_none());
             posicion.is_long = true;
