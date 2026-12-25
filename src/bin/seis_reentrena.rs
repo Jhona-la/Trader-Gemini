@@ -17,9 +17,10 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use strategy_core::cartera_seis::{
-    self, Seis, Serie, DEL_MERCADO, EDAD, MEDIDAS, MES, PASO, PROPIAS, PUESTOS, SALTO,
-    VOLUMEN_DIARIO,
+    self, Seis, Serie, DEL_MERCADO, DE_FUERA, EDAD, MEDIDAS, MES, PASO, PLAZAS, PROPIAS, PUESTOS,
+    SALTO, VOLUMEN_DIARIO,
 };
+use strategy_core::plazas::{se_mira, Plaza, Vela};
 use strategy_core::{seis_entrena, seis_red::Redes};
 
 type Result<T> = std::result::Result<T, String>;
@@ -33,6 +34,10 @@ macro_rules! exige {
 }
 
 const PLAZOS: [usize; 3] = [12, 24, 72];
+/// CARPETA_DE_DATOS/plazas/NOMBRE/SIMBOLO.json: filas [cierre en segundos, precio, volumen], una cada cuatro horas,
+/// con el precio de lo mismo que se negocia en Binance (1000PEPEUSDT son mil PEPE). Una moneda sin archivo no
+/// cotiza allí.
+const FUERA: [&str; PLAZAS] = ["upbit", "coinbase"];
 const HORA_MS: u64 = 3_600_000;
 const MAX_HORAS: usize = 100_000;
 const MAX_MONEDAS: usize = 4096;
@@ -861,6 +866,7 @@ impl Rejilla {
             compra_usdt: &self.compra,
             prima: &self.prima,
             pago: &self.pago,
+            fuera: [&[]; PLAZAS],
         }
     }
 
@@ -1278,7 +1284,7 @@ fn normaliza(foto: &[Candidata], filas: &mut [Fila]) {
             f.x[PROPIAS + j] = media;
         }
     }
-    for k in 0..PROPIAS {
+    for k in (0..PROPIAS).chain(MEDIDAS - DE_FUERA..MEDIDAS) {
         let columna: Vec<_> = filas.iter().map(|f| f.x[k]).collect();
         let (puestos, hay) = cartera_seis::puestos(&columna);
         for (f, p) in filas.iter_mut().zip(puestos) {
@@ -1310,6 +1316,43 @@ fn normaliza(foto: &[Candidata], filas: &mut [Fila]) {
             }
         }
     }
+}
+
+/// Las velas de una moneda en otra plaza, una por decisión. Sin archivo, vacío.
+fn velas_de_fuera(carpeta: &Path, plaza: usize, s: &str, c: Calendario) -> Result<Vec<Vela>> {
+    let ruta = carpeta.join(format!("plazas/{}/{s}.json", FUERA[plaza]));
+    let Some(datos) = local(&ruta, MAX_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let filas: Vec<[f64; 3]> =
+        serde_json::from_slice(&datos).map_err(|e| format!("{}: {e}", ruta.display()))?;
+    let mut velas = vec![[f64::NAN; 2]; c.decisiones];
+    for [t, precio, volumen] in filas {
+        if !se_mira(plaza, t as u64) {
+            continue;
+        }
+        // Sirve para la primera decisión desde que cierra.
+        let a = (t / 3600.0).ceil() as usize;
+        let j = a.next_multiple_of(PASO).checked_sub(c.primera);
+        if let Some(v) = j.and_then(|j| velas.get_mut(j / PASO)) {
+            *v = [precio, volumen];
+        }
+    }
+    Ok(velas)
+}
+
+/// Lo que valía y se negociaba en Binance en cada decisión. Las últimas horas antes del corte no se leen y nadie
+/// aprende de ellas: quedan sin dato.
+fn velas_de_aqui(r: &Rejilla, c: Calendario) -> Vec<Vela> {
+    (0..c.decisiones)
+        .map(|j| c.entrada(j) - r.inicio - 1)
+        .map(|t| {
+            let Some(dia) = r.volumen.get(t - 23..=t) else {
+                return [f64::NAN; 2];
+            };
+            [r.cierre[t], dia.iter().filter(|v| v.is_finite()).sum()]
+        })
+        .collect()
 }
 
 type Posiciones = Vec<Vec<(usize, usize)>>; // por moneda, pares (decisión, puesto en su foto)
@@ -1412,30 +1455,67 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
         .collect();
     let seleccionadas = posiciones.iter().filter(|p| !p.is_empty()).count();
     let (sin_pagos, activos) = (AtomicU64::new(0), AtomicU64::new(0));
+    for plaza in FUERA {
+        let ruta = red.carpeta.join("plazas").join(plaza);
+        exige!(
+            ruta.is_dir(),
+            "faltan las velas de {plaza} en {}",
+            ruta.display()
+        );
+    }
+    let mut aqui: Vec<Vec<Vela>> = vec![Vec::new(); monedas.len()];
+    let mut alli: [Vec<Vec<Vela>>; PLAZAS] = std::array::from_fn(|_| aqui.clone());
     eprintln!("Segunda pasada, medidas y etiquetas de {seleccionadas} monedas seleccionadas");
     por_lotes(
         monedas,
         |i, s| {
             let seleccion = &posiciones[i];
             let mut filas = Vec::with_capacity(seleccion.len());
+            let mut velas = (Vec::new(), [const { Vec::new() }; PLAZAS]);
             if !seleccion.is_empty() {
                 let mut r = lee_velas(red, s, c, &planes[i])?;
                 let (huecos, meses) = auxiliares(red, s, c, &mut r, seleccion, reciente)?;
                 sin_pagos.fetch_add(huecos, Ordering::Relaxed);
                 activos.fetch_add(meses, Ordering::Relaxed);
+                velas.0 = velas_de_aqui(&r, c);
+                for (plaza, v) in velas.1.iter_mut().enumerate() {
+                    *v = velas_de_fuera(&red.carpeta, plaza, s, c)?;
+                }
                 r.prolonga_precio();
                 for &(j, p) in seleccion {
                     filas.push(mide(&r, c, j, fotos[j][p].volatilidad)?);
                 }
             }
-            Ok(filas)
+            Ok((filas, velas))
         },
-        |i, filas| {
+        |i, (filas, velas)| {
             for (&(j, p), fila) in posiciones[i].iter().zip(filas) {
                 fechas[j][p] = fila;
             }
+            aqui[i] = velas.0;
+            for (a, v) in alli.iter_mut().zip(velas.1) {
+                a[i] = v;
+            }
         },
     )?;
+    for (plaza, a) in FUERA.iter().zip(&alli) {
+        let hay = (a.iter())
+            .filter(|v| v.iter().any(|v| v[0].is_finite()))
+            .count();
+        eprintln!("{plaza}: velas de {hay} monedas");
+        exige!(hay >= PUESTOS / 4, "sólo hay {hay} monedas en {plaza}");
+    }
+    let aqui: Vec<_> = aqui.iter().map(Vec::as_slice).collect();
+    let plazas = alli.each_ref().map(|a| {
+        let a: Vec<_> = a.iter().map(Vec::as_slice).collect();
+        Plaza::nueva(&a, &aqui)
+    });
+    for (i, seleccion) in posiciones.iter().enumerate() {
+        for &(j, p) in seleccion {
+            let x = &mut fechas[j][p].x[MEDIDAS - DE_FUERA..];
+            x.copy_from_slice(&cartera_seis::de_fuera(&plazas, i, j));
+        }
+    }
     // El archivo de Binance tiene huecos viejos (ICP, TLM, BNX): 42 meses de moneda en octubre de 2026.
     // Más de uno de cada cien es una descarga rota.
     let (sin_pagos, activos) = (sin_pagos.into_inner(), activos.into_inner());
@@ -1639,10 +1719,21 @@ mod pruebas {
     /// La memoria que promete el informe, con el relleno de las estructuras en 64 bits.
     #[test]
     fn las_filas_caben_en_lo_previsto() {
-        assert!(std::mem::size_of::<Fila>() <= 440);
+        assert!(std::mem::size_of::<Fila>() <= 480);
         assert!(std::mem::size_of::<Parte>() <= 24);
         assert!(std::mem::size_of::<Candidata>() <= 16);
         assert_eq!((MEDIDAS, PUESTOS), (seis_entrena::MEDIDAS, 100));
+    }
+
+    /// El caso que debe fallar: las dos últimas decisiones miran horas que ya no se leen. Sin dato, no un error.
+    #[test]
+    fn lo_que_valia_aqui_acaba_donde_acaban_las_horas() {
+        let (r, c) = (moneda(), corta());
+        let v = velas_de_aqui(&r, c);
+        let sin: Vec<_> = (0..c.decisiones).filter(|&j| v[j][0].is_nan()).collect();
+        assert_eq!((v.len(), sin), (59, vec![57, 58]));
+        assert!(v[..57].iter().all(|x| x[1] == 12e6));
+        assert_eq!(v[56][0], r.cierre[c.ultima() - 1]);
     }
 
     #[test]
@@ -2272,7 +2363,7 @@ mod pruebas {
             m.redes = Some(redes);
             esperados.push(m);
         }
-        assert_eq!(bytes_redes.len(), 615_636, "tres redes de diez arranques");
+        assert_eq!(bytes_redes.len(), 654_156, "tres redes de diez arranques");
         let mut segundo = Vec::new();
         seis_entrena::escribe(&mut segundo, [&esperados[0], &esperados[1], &esperados[2]]).unwrap();
         assert_eq!(bin, segundo);

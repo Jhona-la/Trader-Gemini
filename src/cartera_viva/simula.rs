@@ -62,6 +62,8 @@ struct Grabada {
     ideal: bool,
     origen: Instant,
     estado: Mutex<Estado>,
+    /// Lo que se ha leído de otras plazas: plazas/upbit|coinbase/MONEDA.json, como las del reentrenador.
+    plazas: Mutex<BTreeMap<(usize, String), fuera::Velas>>,
 }
 
 /// Compra, venta y marca de cada moneda en ese segundo. La hora trae tantas fotos como quiera.
@@ -104,6 +106,7 @@ impl Grabada {
                 suma: Suma::default(),
             }),
             monedas,
+            plazas: Mutex::default(),
         }
     }
 
@@ -311,6 +314,27 @@ impl Bolsa for Grabada {
                     .collect()
             }
         })
+    }
+
+    async fn fuera(
+        &self,
+        plaza: usize,
+        simbolo: &str,
+        desde: u64,
+        hasta: u64,
+    ) -> Resultado<fuera::Velas> {
+        let mut plazas = self.plazas.lock().unwrap();
+        let todas = plazas.entry((plaza, simbolo.into())).or_insert_with(|| {
+            let ruta = format!("plazas/{}/{simbolo}.json", ["upbit", "coinbase"][plaza]);
+            let datos = std::fs::read(self.carpeta.join(ruta)).unwrap_or(b"[]".to_vec());
+            let filas: Vec<[f64; 3]> = serde_json::from_slice(&datos).unwrap();
+            (filas.iter())
+                .filter(|f| strategy_core::plazas::se_mira(plaza, f[0] as u64))
+                .map(|[t, p, v]| (*t as u64 * 1000, [*p, *v]))
+                .collect()
+        });
+        let dentro = |t: u64| t > desde && t <= hasta;
+        Ok(todas.iter().filter(|(t, _)| dentro(*t)).copied().collect())
     }
 
     async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
