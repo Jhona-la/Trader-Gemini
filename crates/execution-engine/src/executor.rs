@@ -3254,6 +3254,7 @@ impl OrderExecutor {
     /// Para top-ups quirúrgicos del watchdog de protección: colocar SOLO el
     /// lado con shortfall — un OCO completo sobre-protegería el lado sano y
     /// el exchange lo rechaza (qty combinada > posición ⇒ -2022).
+    #[allow(clippy::too_many_arguments)]
     pub async fn place_algo_leg(
         &self,
         symbol: &str,
