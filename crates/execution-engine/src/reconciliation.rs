@@ -38,6 +38,12 @@ pub struct PositionRiskEntry {
         default
     )]
     pub liquidation_price: f64,
+    #[serde(
+        rename = "markPrice",
+        deserialize_with = "crate::order_types::string_or_f64",
+        default
+    )]
+    pub precio_marca: f64,
     #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
     pub leverage: f64,
     #[serde(rename = "positionSide", default)]
@@ -980,6 +986,7 @@ mod tests {
             entry_price: 150.0,
             unrealized_pnl: 10.0,
             liquidation_price: 250.0,
+            precio_marca: 148.0,
             leverage: 10.0,
             position_side: "SHORT".to_string(),
             update_time: 1700000000000,

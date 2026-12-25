@@ -93,6 +93,12 @@ pub struct Fill {
     pub trade_id: u64,
 }
 
+/// `true`, o el texto "true". Cualquier otra cosa es que no: un nulo no puede impedir leer las demás.
+fn si_o_no<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v == true || v == "true")
+}
+
 /// Orden ALGO (condicional) abierta — GET /fapi/v1/openAlgoOrders.
 /// OCO-F5: los brackets TP/SL viven en el servicio de Algo desde la
 /// migración 2025-12-09 y NO aparecen en /fapi/v1/openOrders.
@@ -104,9 +110,8 @@ pub struct OpenAlgoOrder {
     pub client_algo_id: String,
     #[serde(default)]
     pub symbol: String,
-    /// Tal como viene: un nulo no puede impedir leer las demás órdenes.
-    #[serde(rename = "reduceOnly", default)]
-    pub solo_reducir: serde_json::Value,
+    #[serde(rename = "reduceOnly", deserialize_with = "si_o_no", default)]
+    pub solo_reducir: bool,
     /// STOP_MARKET | TAKE_PROFIT_MARKET | TRAILING_STOP_MARKET | …
     #[serde(rename = "orderType", default)]
     pub order_type: String,
@@ -114,7 +119,7 @@ pub struct OpenAlgoOrder {
     pub position_side: String,
     #[serde(rename = "side", default)]
     pub lado: String,
-    #[serde(rename = "closePosition", default)]
+    #[serde(rename = "closePosition", deserialize_with = "si_o_no", default)]
     pub cierre_total: bool,
     /// NEW | TRIGGERING | TRIGGERED | FINISHED | CANCELED | REJECTED | EXPIRED
     /// B1.3-fix: SIN el rename explícito serde buscaba la clave literal
@@ -122,6 +127,8 @@ pub struct OpenAlgoOrder {
     /// y el watchdog duplicaba piernas en cada ciclo.
     #[serde(rename = "algoStatus", default)]
     pub algo_status: String,
+    #[serde(rename = "workingType", default)]
+    pub referencia: String,
     #[serde(rename = "triggerPrice", deserialize_with = "string_or_f64", default)]
     pub trigger_price: f64,
     #[serde(deserialize_with = "string_or_f64", default)]

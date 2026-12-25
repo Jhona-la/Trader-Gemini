@@ -2264,7 +2264,7 @@ impl OrderExecutor {
 
     /// Redondea la cantidad a los decimales permitidos (step_size).
     #[inline(always)]
-    fn round_to_step_size(quantity: f64, step_size: f64) -> f64 {
+    pub fn round_to_step_size(quantity: f64, step_size: f64) -> f64 {
         // D-629: un paso inválido devuelve 0, que todos los llamadores tratan
         // como «volumen 0» y abortan. Antes devolvía la cantidad sin redondear
         // (paso ≤ 0) o NaN (paso NaN), y ambas llegaban al exchange.
@@ -2329,7 +2329,7 @@ impl OrderExecutor {
     /// posición sale por ruido. Se redondea ALEJÁNDOSE de la entrada: hacia
     /// abajo en un largo, hacia arriba en un corto.
     #[inline(always)]
-    fn round_stop_away_from_entry(price: f64, tick_size: f64, position_is_long: bool) -> f64 {
+    pub fn round_stop_away_from_entry(price: f64, tick_size: f64, position_is_long: bool) -> f64 {
         Self::round_price_to_tick(price, tick_size, !position_is_long)
     }
 
@@ -3633,8 +3633,11 @@ impl OrderExecutor {
         step_size: f64,
         tick_size: f64,
         base_client_id: &str,
+        usar_marca: bool,
     ) -> Result<(), String> {
-        let cierre_total = self.usa_objetivo_paciente() && order_type == "STOP_MARKET";
+        // El refuerzo ante la liquidación (`usar_marca`) convive con el cierre total: lleva cantidad.
+        let cierre_total =
+            self.usa_objetivo_paciente() && order_type == "STOP_MARKET" && !usar_marca;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if cierre_total {
             if !quantity.is_finite() || quantity <= 0.0 {
@@ -3695,6 +3698,9 @@ impl OrderExecutor {
         }
         buf.push_str("&triggerPrice=");
         buf.push_fixed_f64(final_trigger, tick_dec);
+        if usar_marca && order_type == "STOP_MARKET" {
+            buf.push_str("&workingType=MARK_PRICE");
+        }
         buf.push_str("&clientAlgoId=");
         buf.push_str(base_client_id);
         buf.push_str("&timestamp=");
@@ -5000,6 +5006,7 @@ impl ExecutionProvider for OrderExecutor {
                     step_size,
                     tick_size,
                     &id,
+                    false,
                 )
             };
             // Binance sólo admite un cierre total por lado. Si rechaza el de una segunda entrada en la
@@ -9674,6 +9681,7 @@ mod tests_lote18 {
                 0.001,
                 0.1,
                 "wdSL_1_1",
+                false,
             )
             .await
             .unwrap();

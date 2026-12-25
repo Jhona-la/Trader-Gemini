@@ -517,6 +517,37 @@ fn genome_protection_prices(
     (tp, sl)
 }
 
+fn horizonte_del_lado(posiciones: &quantum_arena::PositionManager, largo: bool) -> u64 {
+    posiciones
+        .slots()
+        .into_iter()
+        .filter_map(|p| p.snapshot())
+        .find(|p| p.is_long == largo)
+        .map_or(0, |p| p.entry_tau_ms)
+}
+
+#[derive(Default)]
+struct ControlLiquidacion {
+    reponer: bool,
+    avisadas: Mutex<std::collections::HashSet<(String, bool)>>,
+}
+
+impl ControlLiquidacion {
+    fn primer_aviso(&self, simbolo: &str, largo: bool) -> bool {
+        self.avisadas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((simbolo.to_owned(), largo))
+    }
+
+    fn conservar_abiertas(&self, abiertas: &std::collections::HashSet<(String, bool)>) {
+        self.avisadas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| abiertas.contains(k));
+    }
+}
+
 /// La posición viva cuya cobertura TP/SL audita `ensure_position_protected`.
 struct PosicionAProteger<'a> {
     symbol: &'a str,
@@ -526,6 +557,60 @@ struct PosicionAProteger<'a> {
     entry_price: f64,
     /// τ de entrada que recuerda el arena; 0 si no la conoce (ancla rápida).
     entry_tau_ms: u64,
+    riesgo: Option<&'a execution_engine::PositionRiskEntry>,
+    consulta: Instant,
+    control: &'a ControlLiquidacion,
+}
+
+impl<'a> PosicionAProteger<'a> {
+    fn riesgo_del_lado(&self, hedge: bool) -> Option<&'a execution_engine::PositionRiskEntry> {
+        let lado = if !hedge {
+            "BOTH"
+        } else if self.is_long {
+            "LONG"
+        } else {
+            "SHORT"
+        };
+        self.riesgo.filter(|p| {
+            p.symbol == self.symbol
+                && p.position_side == lado
+                && p.is_open()
+                && (p.position_amt > 0.0) == self.is_long
+                && p.liquidation_price.is_finite()
+                && p.liquidation_price > 0.0
+        })
+    }
+
+    fn ajuste_stop(&self, disparo: f64, referencia: &str, tick: f64) -> Option<f64> {
+        use execution_engine::vigilante::{margen_stop, proponer_stop, MargenStop};
+        let p = self.riesgo?;
+        let limite = p.liquidation_price;
+        if margen_stop(self.is_long, disparo, Some(limite), tick) != MargenStop::LiquidaAntes {
+            return None;
+        }
+        let edad = self.consulta.elapsed();
+        let propuesta = proponer_stop(self.is_long, limite, p.precio_marca, tick);
+        if self.control.primer_aviso(self.symbol, self.is_long) {
+            let margen = if self.is_long {
+                disparo - limite
+            } else {
+                limite - disparo
+            };
+            let precio =
+                propuesta.map_or_else(|| "sin espacio o sin marca".into(), |p| p.to_string());
+            telemetry_engine::telemetry_err!(
+                "[LIQUIDACIÓN] {} {} stop {} ({}) frente a liquidación {}. Margen nominal {:+.3} ticks, edad {} ms, propuesta MARK_PRICE {}, reposición activa={}",
+                self.symbol, p.position_side, disparo, referencia, limite, margen / tick,
+                edad.as_millis(), precio, self.control.reponer
+            );
+        }
+        // updateTime fecha la última modificación, no la consulta. Una auditoría
+        // nominal después, esperar otra foto antes de añadir una orden.
+        propuesta.filter(|_| {
+            self.control.reponer
+                && edad.as_secs() < 5 * u64::from(execution_engine::vigilante::CICLOS_NOMINALES)
+        })
+    }
 }
 
 /// Resultado de una auditoría de cobertura (B1.3 + HOST-024).
@@ -1074,20 +1159,25 @@ async fn aplanado_inmune(
 async fn ensure_position_protected(
     executor: &execution_engine::executor::OrderExecutor,
     arena: &quantum_arena::GlobalArena,
-    posicion: PosicionAProteger<'_>,
+    mut posicion: PosicionAProteger<'_>,
     tag: &str,
 ) -> Result<ProtectionAudit, String> {
+    posicion.riesgo = posicion.riesgo_del_lado(executor.is_hedge_mode.load(Ordering::SeqCst));
     let PosicionAProteger {
         symbol,
         is_long,
         qty: pos_qty,
         entry_price,
         entry_tau_ms,
+        ..
     } = posicion;
     // B1.3: STOP_MARKET y TRAILING_STOP_MARKET cuentan como cobertura de
     // pérdida (`vigilante::cobertura_leida`). Los errores se devuelven tal
     // cual: el vigilante los clasifica con `freno_temporal`.
     let algos = executor.fetch_open_algo_orders(symbol).await;
+    let tardio = posicion
+        .riesgo
+        .and_then(|p| execution_engine::vigilante::stop_tardio(p, algos.as_deref().ok()?));
     let paciente = executor.usa_objetivo_paciente();
     let dual = executor.is_hedge_mode.load(Ordering::SeqCst);
     let (tp_covered, sl_covered) = if paciente {
@@ -1103,10 +1193,10 @@ async fn ensure_position_protected(
     };
     let tp_gap = (pos_qty - tp_covered).max(0.0);
     let sl_gap = (pos_qty - sl_covered).max(0.0);
-    // I-14 (N44): cubierta del todo, sin el filtro. Antes lo pedía igual, y
+    // I-14 (N44): cubierta sin stop tardío, sin el filtro. Antes lo pedía igual, y
     // un símbolo cuyo filtro no se podía leer dejaba incompleta cada
     // auditoría de una posición que no necesitaba nada.
-    if tp_gap <= 0.0 && sl_gap <= 0.0 {
+    if tp_gap <= 0.0 && sl_gap <= 0.0 && tardio.is_none() {
         return Ok(ProtectionAudit {
             tp_gap: 0.0,
             sl_gap: 0.0,
@@ -1125,15 +1215,58 @@ async fn ensure_position_protected(
             })
         }
     };
+    let mut audit = ProtectionAudit {
+        tp_gap,
+        sl_gap,
+        sin_filtro: None,
+        colocacion_frenada: None,
+    };
+    if let Some((orden, cantidad)) = tardio {
+        if let Some(precio) =
+            posicion.ajuste_stop(orden.trigger_price, &orden.referencia, f.tick_size)
+        {
+            // Solo añadir. Mismo identificador ante una respuesta perdida o un
+            // RESTORE concurrente. Su rechazo no abre un hueco de cantidad.
+            let cantidad = execution_engine::executor::OrderExecutor::round_to_step_size(
+                cantidad.min(pos_qty),
+                f.step_size,
+            );
+            if orden.algo_id != 0 && cantidad > 0.0 {
+                let id = format!("wdSL_liq_{}", orden.algo_id);
+                if let Err(e) = executor
+                    .place_algo_leg(
+                        symbol,
+                        is_long,
+                        "STOP_MARKET",
+                        cantidad,
+                        precio,
+                        f.step_size,
+                        f.tick_size,
+                        &id,
+                        true,
+                    )
+                    .await
+                {
+                    if execution_engine::freno_temporal::es_freno_temporal(&e) {
+                        audit.colocacion_frenada = Some(e);
+                    } else {
+                        telemetry_engine::telemetry_err!(
+                            "[{}] {} refuerzo SL sin confirmar, se conserva el anterior: {}",
+                            tag,
+                            symbol,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
     // El cierre total no envía cantidad, también protege un resto inferior al paso.
     let reponer_stop = sl_gap >= f.step_size || (paciente && sl_gap > 0.0);
     if tp_gap < f.step_size && !reponer_stop {
-        return Ok(ProtectionAudit {
-            tp_gap: 0.0,
-            sl_gap: 0.0,
-            sin_filtro: None,
-            colocacion_frenada: None,
-        }); // protegida
+        audit.tp_gap = 0.0;
+        audit.sl_gap = 0.0;
+        return Ok(audit);
     }
     if entry_price <= 0.0 {
         telemetry_server::telemetry_log!(
@@ -1141,12 +1274,7 @@ async fn ensure_position_protected(
             tag,
             symbol
         );
-        return Ok(ProtectionAudit {
-            tp_gap,
-            sl_gap,
-            sin_filtro: None,
-            colocacion_frenada: None,
-        });
+        return Ok(audit);
     }
     let (tp_price, sl_price) =
         genome_protection_prices(arena, symbol, is_long, entry_price, entry_tau_ms);
@@ -1154,12 +1282,6 @@ async fn ensure_position_protected(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros();
-    let mut audit = ProtectionAudit {
-        tp_gap,
-        sl_gap,
-        sin_filtro: None,
-        colocacion_frenada: None,
-    };
     // Precio VIVO del arena para el reintento -2021: cuando la posición
     // deriva más allá del nivel del genoma calculado desde el ENTRY, el
     // trigger "dispararía inmediatamente". Reposicionar la MISMA fracción
@@ -1191,6 +1313,7 @@ async fn ensure_position_protected(
                     f.step_size,
                     f.tick_size,
                     &id,
+                    false,
                 )
                 .await
             {
@@ -1268,6 +1391,13 @@ async fn ensure_position_protected(
         let mut trig = sl_price;
         let frac_sl = ((sl_price - entry_price).abs() / entry_price).max(0.0015);
         for intent in 0..2 {
+            let final_sl = execution_engine::executor::OrderExecutor::round_stop_away_from_entry(
+                trig,
+                f.tick_size,
+                is_long,
+            );
+            let ajuste = posicion.ajuste_stop(final_sl, "CONTRACT_PRICE", f.tick_size);
+            let enviado = ajuste.unwrap_or(trig);
             let id = format!("wdSL_{}_{}", micros, intent);
             match executor
                 .place_algo_leg(
@@ -1275,10 +1405,11 @@ async fn ensure_position_protected(
                     is_long,
                     "STOP_MARKET",
                     sl_gap,
-                    trig,
+                    enviado,
                     f.step_size,
                     f.tick_size,
                     &id,
+                    ajuste.is_some(),
                 )
                 .await
             {
@@ -1288,7 +1419,7 @@ async fn ensure_position_protected(
                         tag,
                         symbol,
                         sl_gap,
-                        trig,
+                        enviado,
                         sl_covered,
                         pos_qty
                     );
@@ -2224,8 +2355,7 @@ fn recover_position_context(symbol: &str, is_long: bool) -> Option<RecoveredCont
             continue;
         };
         let sym = v.get("sym").and_then(|x| x.as_str()).unwrap_or("");
-        let long = v.get("long").and_then(|x| x.as_bool()).unwrap_or(false);
-        if sym != symbol || long != is_long {
+        if sym != symbol || v.get("long").and_then(|x| x.as_bool()) != Some(is_long) {
             continue;
         }
         let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -4088,6 +4218,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let consulta_arranque = Instant::now();
+    let mut riesgos_arranque = Vec::new();
     // ── F1.7 RECONCILIACIÓN AL ARRANQUE ──────────────────────────────────────
     // positionRisk (verdad del exchange) diff contra OrderRegistry (F1.5).
     // Directiva: saber SIEMPRE si hay posiciones abiertas antes de operar.
@@ -4109,6 +4241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         p.leverage
                     );
                 }
+                riesgos_arranque = report.open_positions;
                 for s in &report.suspicious_active_orders {
                     telemetry_server::telemetry_log!("   ⚠️ ORDEN SOSPECHOSA: {}", s);
                 }
@@ -4463,7 +4596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pesados quedan desconectados (documentado) — pero la mitad macro del
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
-    // El sentimiento por símbolo se pide para lo que se opera, no para todo el mercado.
+    omni_state_live.actualizar_posiciones(restored_positions.iter().map(|p| p.symbol.as_str()));
     let _ = omni_state_live
         .roster
         .set(symbols.iter().map(|s| s.to_uppercase()).collect());
@@ -5963,6 +6096,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         telemetry_server::telemetry_log!("========================================================");
         telemetry_server::telemetry_log!("🔍 [FASE 5] ADOPCIÓN DE ESTADO (RECONCILIACIÓN DE POSICIONES)");
         telemetry_server::telemetry_log!("========================================================");
+        let control_liquidacion = Arc::new(ControlLiquidacion {
+            reponer: matches!(std::env::var("TG_STOP_ANTES_DE_LIQUIDAR").as_deref(), Ok("1")),
+            ..Default::default()
+        });
         // B3.8 — ROTACIÓN DEL DIARIO (auditoría del roadmap): la recuperación
         // sólo necesita el ÚLTIMO registro por (símbolo, lado); sin compactar
         // el diario crece sin cota y cada reconexión lo re-lee entero.
@@ -6100,6 +6237,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let pos_entry = pos.entry_price;
                     let exec_oco = Arc::clone(&exec_restore);
                     let arena_restore = Arc::clone(&arena_real);
+                    let riesgo = riesgos_arranque.iter()
+                        .find(|p| p.symbol == pos_sym && p.is_long() == pos_is_long).cloned();
+                    let control_restore = Arc::clone(&control_liquidacion);
                     let recovered_tau = ctx.as_ref().map(|c| c.tau_ms).unwrap_or(0);
 
                     rt_handle.spawn(async move {
@@ -6124,6 +6264,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 is_long: pos_is_long,
                                 qty: pos_qty,
                                 entry_price: pos_entry,
+                                riesgo: riesgo.as_ref(),
+                                consulta: consulta_arranque,
+                                control: &control_restore,
                                 entry_tau_ms: recovered_tau,
                             },
                             "RESTORE",
@@ -7002,29 +7145,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 loop {
                     ticker.tick().await;
-                    // QO-U1c — funding per-símbolo al registry (el poller de
-                    // omni lo llena en funding_by_symbol cada 120s; aquí se
-                    // publica por símbolo, fuera del hot path). El core lee
-                    // `funding_rate` scoped; sin valor cae al global omni[11].
-                    if let Ok(fmap) = omni_for_funding.funding_by_symbol.read() {
-                        // F-A1 (Fable): además del registry (telemetría),
-                        // el atómico por moneda `funding_rate_next` con su
-                        // marca: lo lee el risk-engine como coste de carry
-                        // esperado de cada orden (E[carry] = d·f·τ/T_F),
-                        // sin lookup por string. Reloj del host en ms época;
-                        // 0 (reloj roto) no publica.
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        for (sym, cid) in syms_oi.iter() {
-                            if let Some(f) = fmap.get(sym) {
-                                arena_oi.registry.set_scoped(sym, "funding_rate", *f);
-                                if let Some(coin) = arena_oi.coins.get(*cid) {
-                                    coin.publish_funding_next(*f, now_ms);
-                                }
-                            }
-                        }
+                    if let Ok(tasas) = omni_for_funding.funding_by_symbol.read() {
+                        arena_oi.publicar_financiacion(
+                            &syms_oi, &tasas, execution_engine::executor::current_timestamp_ms(),
+                        );
                     }
                     // QO-U2 — takers comprando desesperadamente (ratio alto) al
                     // registry (contrarian): riesgo de squeeze.
@@ -7092,6 +7216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // manualmente, EXPIRED por GTE_GTC, REJECTED por margin check, y el
         // remanente de fills parciales posteriores al bracket.
         {
+            let omni_wd = Arc::clone(&omni_state_hot);
             let exec_wd = Arc::clone(&exec);
             let arena_wd = Arc::clone(&arena_real);            rt_handle.spawn(async move {
                 telemetry_server::telemetry_log!(
@@ -7180,6 +7305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Ok(Vec::new())
                     };
+                    let consulta = Instant::now();
                     let positions = match executor.fetch_position_risk().await {
                         Ok(positions) => positions,
                         Err(e) => {
@@ -7196,6 +7322,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
+                    omni_wd.actualizar_posiciones(
+                        positions.iter().filter(|p| p.is_open()).map(|p| p.symbol.as_str()),
+                    );
                     // B3.5b (auditoría) — posiciones (símbolo, lado) ABIERTAS
                     // en esta auditoría: al salir del loop se purga el streak
                     // de las YA CERRADAS y su base de rechazos se fija al
@@ -7274,20 +7403,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // τ de entrada: la que recuerda el arena local si el
                         // símbolo está mapeado; si no, ancla rápida.
                         let tau = quantum_arena::symbol_registry::try_index(&p.symbol)
-                            .and_then(|ci| {
-                                arena_wd
-                                    .coins
-                                    .get(ci)
-                                    .and_then(|c| {
-                                        c.positions
-                                            .slots()
-                                            .into_iter()
-                                            .find(|pos| pos.is_open() && pos.is_long.load(Ordering::Relaxed) == is_long)
-                                            .or_else(|| c.positions.slots().into_iter().find(|pos| pos.is_open()))
-                                            .map(|pos| pos.entry_tau_ms.load(Ordering::Relaxed))
-                                    })
-                            })
-                            .unwrap_or(0);
+                            .and_then(|ci| arena_wd.coins.get(ci))
+                            .map_or(0, |c| horizonte_del_lado(&c.positions, is_long));
                         let prot = match ensure_position_protected(
                             &executor,
                             &arena_wd,
@@ -7296,6 +7413,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 is_long,
                                 qty,
                                 entry_price: p.entry_price,
+                                riesgo: Some(p),
+                                consulta,
+                                control: &control_liquidacion,
                                 entry_tau_ms: tau,
                             },
                             "WATCHDOG",
@@ -7514,6 +7634,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // falso positivo de escalado y se purga; su base de
                     // rechazos se fija al acumulado de ahora (I-14, N42), así
                     // que la re-entrada sólo cuenta rechazos nuevos.
+                    control_liquidacion.conservar_abiertas(&abiertas);
                     naked_streak.retain(|k, _| abiertas.contains(k));
                     naked_rejections.fijar_los_cerrados(
                         &abiertas,
@@ -11815,6 +11936,74 @@ mod tests {
         assert!(vistos.admitir(&ejecucion(7, 0, 15_001)));
         assert!(vistos.admitir(&ejecucion(7, 12, 15_001)));
     }
+    #[test]
+    fn liquidacion_avisa_por_lado_y_se_rearma_tras_el_cierre() {
+        let control = ControlLiquidacion::default();
+        assert!(control.primer_aviso("BTC", true));
+        assert!(!control.primer_aviso("BTC", true));
+        assert!(control.primer_aviso("BTC", false));
+        control.conservar_abiertas(&[("BTC".to_string(), false)].into_iter().collect());
+        assert!(control.primer_aviso("BTC", true));
+        assert!(!control.primer_aviso("BTC", false));
+    }
+
+    #[test]
+    fn liquidacion_ajusta_solo_activada_y_con_lectura_del_lado() {
+        let p = execution_engine::PositionRiskEntry {
+            symbol: "BTC".into(),
+            position_side: "LONG".into(),
+            position_amt: 1.0,
+            liquidation_price: 91.0,
+            precio_marca: 100.0,
+            ..Default::default()
+        };
+        for reponer in [false, true] {
+            let control = ControlLiquidacion {
+                reponer,
+                ..Default::default()
+            };
+            let mut posicion = PosicionAProteger {
+                symbol: "BTC",
+                is_long: true,
+                qty: 1.0,
+                entry_price: 100.0,
+                entry_tau_ms: 0,
+                riesgo: Some(&p),
+                consulta: Instant::now(),
+                control: &control,
+            };
+            assert_eq!(posicion.ajuste_stop(95.0, "CONTRACT_PRICE", 1.0), None);
+            // El primer precio es seguro. El reintento, redondeado por el ejecutor, ya no.
+            let reintento = execution_engine::executor::OrderExecutor::round_stop_away_from_entry(
+                91.9, 1.0, true,
+            );
+            assert_eq!(
+                posicion.ajuste_stop(reintento, "CONTRACT_PRICE", 1.0),
+                reponer.then_some(93.0)
+            );
+            posicion.is_long = false;
+            assert!(posicion.riesgo_del_lado(true).is_none());
+            posicion.is_long = true;
+            assert!(posicion.riesgo_del_lado(false).is_none());
+            posicion.consulta = Instant::now() - std::time::Duration::from_secs(61);
+            assert!(posicion.ajuste_stop(90.0, "MARK_PRICE", 1.0).is_none());
+        }
+    }
+
+    #[test]
+    fn horizonte_de_cada_pierna_y_ancla_si_solo_queda_la_opuesta() {
+        let posiciones = quantum_arena::PositionManager::default();
+        for (i, largo, tau) in [(0, true, 15_000), (1, false, 3_600_000)] {
+            let p = posiciones.get_slot(i);
+            p.open(largo, 100.0, 1.0, 10.0, 1_000, 105.0, 95.0);
+            p.entry_tau_ms.store(tau, Ordering::Relaxed);
+        }
+        assert_eq!(horizonte_del_lado(&posiciones, true), 15_000);
+        assert_eq!(horizonte_del_lado(&posiciones, false), 3_600_000);
+        posiciones.get_slot(1).close();
+        assert_eq!(horizonte_del_lado(&posiciones, false), 0);
+    }
+
     #[test]
     fn veto_rearme_latencia_con_candado_tardio() {
         use std::cell::Cell;
