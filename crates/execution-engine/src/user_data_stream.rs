@@ -686,6 +686,9 @@ impl UserDataStreamer {
             String::new()
         };
         let symbol = pick(&["s", "symbol"]);
+        if !crate::reparto::del_bot(&symbol) {
+            return;
+        }
         let client_algo_id = pick(&["caid", "clientAlgoId", "c"]);
         let order_type = pick(&["o", "orderType"]);
         let algo_status = pick(&["X", "algoStatus"]);
@@ -912,6 +915,11 @@ impl UserDataStreamer {
                 rp: crate::importe_venue::importe_venue(o.realized_profit.as_ref()),
             };
             crate::fuente_fills::encolar(fill);
+        }
+        // El certificado de cuenta y los cargos nativos conservan todos los fills.
+        // Sólo las órdenes propias llegan al registro, Kelly, reservas y cancelación OCO.
+        if !crate::reparto::del_bot(&update.symbol) {
+            return;
         }
         // V4J (punto 2): la comision para el libro. `N` explicito de otro activo: atribuida sin
         // restar del USDT. `n` ausente o ilegible: desconocida. Sin `N`, la convencion de V4I
@@ -1377,7 +1385,7 @@ impl UserDataStreamer {
             transaction_time: Option<u64>,
             a: AccountData,
         }
-        let ev = match serde_json::from_str::<Event>(text) {
+        let mut ev = match serde_json::from_str::<Event>(text) {
             Ok(ev) => ev,
             Err(e) => {
                 // V3 (P1.3): un ACCOUNT_UPDATE ilegible es evidencia perdida:
@@ -1541,6 +1549,11 @@ impl UserDataStreamer {
                 .observar_cartera_stream(self.era, socket_cartera, &evento_cartera);
         }
 
+        // Ambos cálculos de equity necesitan incluso las pérdidas de posiciones ajenas.
+        // Filtrar sólo la vista operativa, antes de purgar protecciones o avisar al host.
+        if crate::reparto::activo() {
+            ev.a.positions.retain(|p| crate::reparto::del_bot(&p.symbol));
+        }
         if !ev.a.positions.is_empty() {
             if crate::executor::objetivo_paciente_activo() {
                 // También hay reducciones manuales y liquidaciones sin fill propio.
@@ -1861,6 +1874,27 @@ mod pruebas_vinculo_orden_algo {
     }
 
     #[test]
+    fn reparto_solo_vincula_algos_propias() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(Captura::default());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                Arc::new(OrderRegistry::new()),
+            )
+            .with_sink(sink.clone());
+            for simbolo in ["ETHUSDT", "BTCUSDT"] {
+                let ev = serde_json::json!({"e":"ALGO_UPDATE","o":{
+                    "s":simbolo,"caid":"wdTP_7","aid":7,"ai":8,"X":"TRIGGERED"
+                }});
+                streamer.dispatch(ev.to_string().as_bytes());
+            }
+            let vinculos = sink.0.lock().unwrap();
+            assert_eq!(vinculos.len(), 1);
+            assert_eq!(vinculos[0].symbol, "BTCUSDT");
+        });
+    }
+
+    #[test]
     fn algo_update_entrega_id_nativo_exacto_al_sink() {
         let sink = Arc::new(Captura::default());
         let streamer = UserDataStreamer::new(
@@ -2129,6 +2163,91 @@ mod tests {
     /// Serializa las pruebas de este binario que tocan el deposito global de
     /// `fuente_fills` (mismo patron que `TEST_QUEUE_LOCK` de trade_accounting).
     static FUENTE_FILLS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Default)]
+    struct VistaOperativa {
+        posiciones: std::sync::Mutex<Vec<Vec<String>>>,
+        cierre: AtomicBool,
+    }
+
+    impl AccountSink for VistaOperativa {
+        fn on_capital(&self, _: f64) {}
+        fn on_positions(&self, filas: &[RemotePosition]) {
+            self.posiciones.lock().unwrap().push(filas.iter().map(|p| p.symbol.clone()).collect());
+        }
+        fn on_bracket_close(&self, _: &crate::trade_accounting::BracketClose) {
+            self.cierre.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn reparto_posiciones_propias_y_equity_comun() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(VistaOperativa::default());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                Arc::new(OrderRegistry::new()),
+            )
+            .with_sink(sink.clone());
+            streamer.dispatch(br#"{"e":"ACCOUNT_UPDATE","T":100,"E":101,"a":{
+                "B":[{"a":"USDT","wb":"1650"}],
+                "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"-1","up":"-11"},
+                     {"s":"BTCUSDT","ps":"LONG","pa":"1","up":"3"}]
+            }}"#);
+            let obs = streamer.puente().observacion().unwrap();
+            assert_eq!((obs.saldo, obs.equity), (1650.0, 1642.0));
+            // Un cierre ajeno tampoco debe publicar una lista vacía como cierre del bot.
+            streamer.dispatch(br#"{"e":"ACCOUNT_UPDATE","T":102,"E":103,"a":{
+                "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"0","up":"0"}]
+            }}"#);
+            assert_eq!(streamer.puente().observacion().unwrap().equity, 1653.0);
+            let vistas = sink.posiciones.lock().unwrap();
+            assert_eq!(vistas.len(), 1);
+            assert_eq!(vistas[0], ["BTCUSDT"]);
+        });
+    }
+
+    #[test]
+    fn reparto_fill_ajeno_solo_deja_evidencia_de_cuenta() {
+        let _fuente = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(VistaOperativa::default());
+            let registro = Arc::new(OrderRegistry::new());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                registro.clone(),
+            )
+            .with_sink(sink.clone());
+            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":1790000000001,"o":{
+                "s":"ETHUSDT","c":"wdTP_71","S":"SELL","ps":"LONG","o":"TAKE_PROFIT_MARKET",
+                "x":"TRADE","X":"FILLED","i":71,"t":73,"q":"1","l":"1","z":"1",
+                "L":"3200","n":"0.25","N":"USDT","rp":"2","T":1790000000000
+            }}"#);
+            assert!(registro.get("wdTP_71").is_none());
+            assert!(!sink.cierre.load(Ordering::Relaxed));
+            let filas = crate::fuente_fills::ventana(1_789_999_999_999, 1_790_000_000_001);
+            assert!(filas.iter().any(|f| f.simbolo == "ETHUSDT" && f.order_id == 71 && f.trade_id == 73));
+        });
+    }
+
+    #[test]
+    fn reparto_orden_ajena_no_cancela_identificador_local() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let registro = Arc::new(OrderRegistry::new());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                registro.clone(),
+            );
+            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":10,"o":{
+                "s":"BTCUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"NEW","i":10
+            }}"#);
+            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":11,"o":{
+                "s":"ETHUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"CANCELED","i":20
+            }}"#);
+            let orden = registro.get("misma").unwrap();
+            assert_eq!((orden.order_id, orden.status), (10, OrderStatus::New));
+        });
+    }
 
     /// DINERO-EXACTO r1 (Anexo F): un ORDER_TRADE_UPDATE con `x == TRADE`
     /// deja en la fuente por fill un registro con identidad (simbolo, orderId,

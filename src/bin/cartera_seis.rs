@@ -8,6 +8,8 @@
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
+//! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
+//! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -77,7 +79,11 @@ fn arrancar() -> Result<(), String> {
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));
-    println!("FIN cuenta a cero{aviso}");
+    if execution_engine::reparto::activo() {
+        println!("FIN cartera Seis a cero{aviso}");
+    } else {
+        println!("FIN cuenta a cero{aviso}");
+    }
     Ok(())
 }
 
