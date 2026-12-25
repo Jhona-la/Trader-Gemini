@@ -182,8 +182,8 @@ pub fn objetivo_respaldado(
         return false;
     };
     let usada = usadas.entry((orden.symbol.clone(), largo)).or_default();
-    let total = *usada + orden.remaining_qty();
-    // 0,006 + 0,003 da 0,009000000000000001: el margen es mil veces menor que cualquier lote.
+    // Binance da ocho decimales: 100000,001 − 100000 no es 0,0010000000038, y 0,006 + 0,003 no es más que 0,009.
+    let total = *usada + (orden.remaining_qty() * 1e8).round() / 1e8;
     if total > p.position_amt.abs() * (1.0 + 1e-9) {
         return false;
     }

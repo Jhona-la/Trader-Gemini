@@ -336,6 +336,8 @@ pub fn parse_reject_body(body: &str, http_status: u16) -> String {
 /// Códigos que exigen reacción específica del executor (mapa mínimo F1; crece en F1.8).
 pub mod error_codes {
     pub const DUPLICATED_ORDER: i64 = -4116; // newClientOrderId repetido activo
+    /// Ya hay un STOP o TAKE_PROFIT con closePosition en ese sentido.
+    pub const CIERRE_TOTAL_REPETIDO: i64 = -4130;
     /// -1106 PARAM_NOT_REQUIRED: «Parameter '%s' sent when not required.»
     /// En el cierre del aplanado lo da el reduceOnly enviado a una cuenta hedge.
     pub const PARAM_NOT_REQUIRED: i64 = -1106;
