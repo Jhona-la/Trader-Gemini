@@ -18,25 +18,27 @@ static PROTECTION_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Contador de eventos ALGO_UPDATE terminales vistos (telemetría forense).
 static TERMINAL_EVENTS_SEEN: AtomicU64 = AtomicU64::new(0);
 
+/// Primero la cuenta y después la bandera, en un solo orden para todos los hilos: el vigilante borra la
+/// bandera y relee la cuenta, así que ve el aviso nuevo o la bandera queda puesta después de borrarla.
 #[inline(always)]
 pub fn mark_dirty() {
-    PROTECTION_DIRTY.store(true, Ordering::Release);
-    TERMINAL_EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
+    TERMINAL_EVENTS_SEEN.fetch_add(1, Ordering::SeqCst);
+    PROTECTION_DIRTY.store(true, Ordering::SeqCst);
 }
 
 #[inline(always)]
 pub fn clear_dirty() {
-    PROTECTION_DIRTY.store(false, Ordering::Release);
+    PROTECTION_DIRTY.store(false, Ordering::SeqCst);
 }
 
 #[inline(always)]
 pub fn is_dirty() -> bool {
-    PROTECTION_DIRTY.load(Ordering::Acquire)
+    PROTECTION_DIRTY.load(Ordering::SeqCst)
 }
 
 #[inline(always)]
 pub fn terminal_events_seen() -> u64 {
-    TERMINAL_EVENTS_SEEN.load(Ordering::Relaxed)
+    TERMINAL_EVENTS_SEEN.load(Ordering::SeqCst)
 }
 
 /// Compatibility boundary for bracket-placement errors, not a general log

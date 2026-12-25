@@ -48,6 +48,13 @@ struct Pendientes {
     generacion: u64,
 }
 
+impl Pendientes {
+    fn bloquea(&self, symbol: &str) -> bool {
+        self.purgas.iter().any(|(s, _)| s == symbol)
+            || self.revisiones.keys().any(|(s, _)| s == symbol)
+    }
+}
+
 /// Qué pasó con una purga pendiente en un reintento.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reintento {
@@ -111,8 +118,15 @@ impl PurgasPendientes {
         if self.cuantas.load(Ordering::Acquire) == 0 {
             return false;
         }
+        self.tomar().bloquea(symbol)
+    }
+
+    /// Hace `f` sólo si `symbol` no tiene nada pendiente, sin soltar el cerrojo: el aviso de un cierre llega
+    /// antes, y entonces es `None`, o después, y encuentra ya comprometida la orden que `f` entrega. Este
+    /// cerrojo se toma antes que los de la sesión y el capital; quien tenga uno de ésos no puede anotar aquí.
+    pub fn si_nada_pendiente<R>(&self, symbol: &str, f: impl FnOnce() -> R) -> Option<R> {
         let p = self.tomar();
-        p.purgas.iter().any(|(s, _)| s == symbol) || p.revisiones.keys().any(|(s, _)| s == symbol)
+        (!p.bloquea(symbol)).then(f)
     }
 
     /// Las purgas pendientes, en orden.
@@ -200,6 +214,22 @@ pub fn lado_ocupado(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_cierre_no_se_cuela_mientras_se_compromete_una_entrada() {
+        let p = PurgasPendientes::new();
+        std::thread::scope(|s| {
+            let aviso = p.si_nada_pendiente("X", || {
+                let aviso = s.spawn(|| p.revisar("X", Some(true)));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(!aviso.is_finished(), "el aviso se ha colado");
+                aviso
+            });
+            aviso.expect("no había nada pendiente").join().unwrap();
+        });
+        assert!(p.si_nada_pendiente("X", || ()).is_none());
+        assert!(p.si_nada_pendiente("Y", || ()).is_some());
+    }
 
     #[test]
     fn cierre_durante_la_foto_espera_otra_auditoria_y_no_autoriza_barrido() {

@@ -2685,7 +2685,7 @@ impl OmsSession {
         if !execution_engine::reparto::del_bot(request.symbol) {
             return Err("OMS_ENTRY_WITHHELD: símbolo fuera del reparto".into());
         }
-        entrada_vigente(&token.executor, request.symbol)?;
+        entrada_vigente(&token.executor, request.symbol, || Ok(()))?;
         // V4I (INV-E): la orden que respalda la reserva, para atribuirle cada fill del stream.
         // V4J (punto 3): con su cantidad (la misma unidad que la `l` de cada fill).
         if let Some(clave) = reserva {
@@ -2709,15 +2709,21 @@ impl OmsSession {
 }
 
 /// Lo que puede cambiar mientras una entrada espera: la moneda se retira, o se llena un cierre y su stop sigue
-/// en Binance al precio de antes. Se mira al despachar y en cada entrega, también en la de la hija taker.
-fn entrada_vigente(executor: &OrderExecutor, simbolo: &str) -> Result<(), String> {
+/// en Binance al precio de antes. Se mira al despachar y en cada entrega, también en la de la hija taker. La
+/// `entrega` se decide con los cierres parados: ninguno se anota entre mirarlo y comprometer la orden.
+fn entrada_vigente(
+    executor: &OrderExecutor,
+    simbolo: &str,
+    entrega: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     executor.validar_entrada_por_retirada(simbolo)?;
-    if execution_engine::purga_pendiente::PURGAS_PENDIENTES.bloquea_entrada(simbolo) {
-        return Err(format!(
-            "OMS_ENTRY_WITHHELD: {simbolo} tiene cierres por revisar"
-        ));
-    }
-    Ok(())
+    execution_engine::purga_pendiente::PURGAS_PENDIENTES
+        .si_nada_pendiente(simbolo, entrega)
+        .unwrap_or_else(|| {
+            Err(format!(
+                "OMS_ENTRY_WITHHELD: {simbolo} tiene cierres por revisar"
+            ))
+        })
 }
 
 type SettlementSide = (String, bool);
@@ -3217,10 +3223,11 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // durante la red.
         let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();
         let validar = || {
-            entrada_vigente(&self.token.executor, request.symbol)?;
             self.session.revisar_seis(request, frontera.cruzada())?;
-            self.session
-                .entrega_vigente(self.token, self.arena, self.reserva)
+            entrada_vigente(&self.token.executor, request.symbol, || {
+                self.session
+                    .entrega_vigente(self.token, self.arena, self.reserva)
+            })
         };
         let mut envio = std::pin::pin!(async { self.transport.submit_entry(request).await });
         std::future::poll_fn(|cx| {
