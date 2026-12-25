@@ -31,7 +31,10 @@ fn orden(fuente: &str, pasos: &[&str]) {
     let fuente = texto(fuente);
     let mut resto = fuente.as_str();
     for p in pasos {
-        resto = resto.split_once(p).unwrap_or_else(|| panic!("ancla ausente o fuera de orden: {p}")).1;
+        resto = resto
+            .split_once(p)
+            .unwrap_or_else(|| panic!("ancla ausente o fuera de orden: {p}"))
+            .1;
     }
 }
 
@@ -39,25 +42,31 @@ fn orden(fuente: &str, pasos: &[&str]) {
 
 fn anclas_del_inmune() {
     // Publicacion sincrona: el observador del puente publica la magnitud y su pico.
-    orden(HOST, &[
-        "puente_cuenta.vincular_freno(move |equity| {",
-        "risk_engine::drawdown::publicar_equity_del_freno(&arena_freno, equity);",
-    ]);
+    orden(
+        HOST,
+        &[
+            "puente_cuenta.vincular_freno(move |equity| {",
+            "risk_engine::drawdown::publicar_equity_del_freno(&arena_freno, equity);",
+        ],
+    );
     // El lazo del inmune: lectura, magnitud y pico en UN paso bajo el mutex del puente.
-    orden(HOST, &[
-        "puente_imm.con_equity_del_freno(|_| {",
-        "let espacio_nuevo = buzon_imm.lock().unwrap_or_else(|p| p.into_inner()).take();",
-        "aplicar_arranque_pico(&arena_imm, &rutas, true);",
-        // V4N (F2/F5): anclas adaptadas. El paso (buzon, magnitud, pico, revision y persistencia)
-        // es `host_oms::paso_del_freno_del_inmune`; el bin le pasa su buzon y su estado del pico.
-        "let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(",
-        "&buzon_imm,",
-        "&flujos_imm,",
-        "&mut pico_imm,",
-        "aplicar_arranque_pico,",
-        "let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);",
-        "let insolvent = cap <= 0.0;",
-    ]);
+    orden(
+        HOST,
+        &[
+            "puente_imm.con_equity_del_freno(|_| {",
+            "let espacio_nuevo = buzon_imm.lock().unwrap_or_else(|p| p.into_inner()).take();",
+            "aplicar_arranque_pico(&arena_imm, &rutas, true);",
+            // V4N (F2/F5): anclas adaptadas. El paso (buzon, magnitud, pico, revision y persistencia)
+            // es `host_oms::paso_del_freno_del_inmune`; el bin le pasa su buzon y su estado del pico.
+            "let paso_del_freno = quantum_engine::host_oms::paso_del_freno_del_inmune(",
+            "&buzon_imm,",
+            "&flujos_imm,",
+            "&mut pico_imm,",
+            "aplicar_arranque_pico,",
+            "let freno = risk_engine::drawdown::freno_duro(&arena_imm, peak_capital, cap);",
+            "let insolvent = cap <= 0.0;",
+        ],
+    );
     // V4N (F2/F5): el orden del paso, en la funcion productiva.
     orden(
         OMS,
@@ -78,18 +87,30 @@ fn anclas_del_inmune() {
         ],
     );
     // Relevo: dentro del cierre de `relevar_sesion` (mutex del puente), antes de la era nueva.
-    orden(HOST, &[
-        "let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {",
-        "puente_cuenta.anunciar_cuenta(cuenta_del_relevo);",
-        "if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {",
-        "arena_real.capital_exchange.store(f64::NAN, Ordering::Release);",
-        "arena_real.pico_capital.store(0.0, Ordering::Release);",
-        "libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);",
-        "*buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =",
-        "(paso, sesion_publicada)",
-    ]);
-    orden(HOST, &[".fijar_cuenta(&arena_real, cuenta_de_arranque);", "puente_cuenta.anunciar_cuenta(cuenta_de_arranque);"]);
-    orden(HOST, &["let mut marca_pendiente = !risk_engine::drawdown::marca_vigente(&rutas.marca);"]);
+    orden(
+        HOST,
+        &[
+            "let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {",
+            "puente_cuenta.anunciar_cuenta(cuenta_del_relevo);",
+            "if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {",
+            "arena_real.capital_exchange.store(f64::NAN, Ordering::Release);",
+            "arena_real.pico_capital.store(0.0, Ordering::Release);",
+            "libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);",
+            "*buzon_espacio_pico.lock().unwrap_or_else(|p| p.into_inner()) =",
+            "(paso, sesion_publicada)",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            ".fijar_cuenta(&arena_real, cuenta_de_arranque);",
+            "puente_cuenta.anunciar_cuenta(cuenta_de_arranque);",
+        ],
+    );
+    orden(
+        HOST,
+        &["let mut marca_pendiente = !risk_engine::drawdown::marca_vigente(&rutas.marca);"],
+    );
     orden(HOST, &[
         "fn aplicar_arranque_pico(",
         "if !cambio_de_espacio && arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
@@ -97,11 +118,17 @@ fn anclas_del_inmune() {
         "risk_engine::drawdown::CargaPico::Leido(guardado) => {",
         "risk_engine::drawdown::registrar_pico(&arena.pico_capital, guardado);",
     ]);
-    orden(HOST, &[
-        "let _ = puente_brk.con_era_vigente(era_brk, |_| {",
-        "quantum_engine::host_oms::registrar_flujos_externos_de_era(",  // V4K (F8): ancla adaptada, el registro vive en host_oms
-    ]);
-    orden(HOST, &["risk_engine::drawdown::OrigenDeLaCaida::FlujoIncierto => format!("]);
+    orden(
+        HOST,
+        &[
+            "let _ = puente_brk.con_era_vigente(era_brk, |_| {",
+            "quantum_engine::host_oms::registrar_flujos_externos_de_era(", // V4K (F8): ancla adaptada, el registro vive en host_oms
+        ],
+    );
+    orden(
+        HOST,
+        &["risk_engine::drawdown::OrigenDeLaCaida::FlujoIncierto => format!("],
+    );
     // Risk: solo lee el pico con el libro derivado.
     orden(RIESGO, &[
         "if arena.config.dimensionable_derivado.load(Ordering::Acquire) {",
@@ -110,7 +137,7 @@ fn anclas_del_inmune() {
         "let capital_freno = crate::drawdown::capital_del_freno(arena);",
         "if derivado {",
         "let Some(vista) = vista_de_la_decision else {",  // V4L (L-F2): ancla adaptada, la misma vista (antes: segunda lectura del plano)
-        "self.peak_capital = if capital_freno.is_finite() { vista.pico.max(capital_freno) } else { vista.pico };",
+        "self.peak_capital = if capital_freno.is_finite() {\n                vista.pico.max(capital_freno)\n            } else {\n                vista.pico\n            };",
         "} else {",
         "self.peak_capital = crate::drawdown::registrar_pico(",
     ]);
@@ -141,7 +168,7 @@ fn relevo(m: &Montaje, cuenta: u64) -> u64 {
     let era = era.unwrap();
     m.puente.abrir_socket(era).unwrap();
     era
-}// ========================== FIN DEL ADAPTADOR ==========================
+} // ========================== FIN DEL ADAPTADOR ==========================
 
 struct Montaje {
     puente: Arc<PuenteCuenta>,
@@ -168,7 +195,11 @@ struct PasoReal {
 
 fn paso_real() -> PasoReal {
     let n = DIRECTORIOS_DEL_PASO.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("tg_v4n_paso_{}_{}_{n}", env!("CARGO_CRATE_NAME"), std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "tg_v4n_paso_{}_{}_{n}",
+        env!("CARGO_CRATE_NAME"),
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let rutas = drawdown::RutasPico::del_espacio("v4n_paso", |n| dir.join(n));
@@ -179,21 +210,37 @@ fn paso_real() -> PasoReal {
         ruta_marca: rutas.marca.clone(),
         pico_guardado: 0.0,
     };
-    PasoReal { buzon: Mutex::new(None), flujos: Mutex::new(FlujosExternos::default()), pico: Mutex::new(pico), dir }
+    PasoReal {
+        buzon: Mutex::new(None),
+        flujos: Mutex::new(FlujosExternos::default()),
+        pico: Mutex::new(pico),
+        dir,
+    }
 }
 
 impl PasoReal {
-    fn correr(&self, puente: &PuenteCuenta, arena: &GlobalArena) -> quantum_engine::host_oms::PasoDelFreno {
+    fn correr(
+        &self,
+        puente: &PuenteCuenta,
+        arena: &GlobalArena,
+    ) -> quantum_engine::host_oms::PasoDelFreno {
         let mut pico = self.pico.lock().unwrap();
-        quantum_engine::host_oms::paso_del_freno_del_inmune(puente, arena, &self.buzon, &self.flujos, &mut pico, |_, _, _| {
-            panic!("montaje: el buzon del espacio del pico esta vacio en estas pruebas")
-        })
+        quantum_engine::host_oms::paso_del_freno_del_inmune(
+            puente,
+            arena,
+            &self.buzon,
+            &self.flujos,
+            &mut pico,
+            |_, _, _| panic!("montaje: el buzon del espacio del pico esta vacio en estas pruebas"),
+        )
     }
     /// El pico que el paso persistio en disco (None: no escribio).
     #[allow(dead_code)]
     fn pico_en_disco(&self) -> Option<f64> {
         let ruta = self.pico.lock().unwrap().ruta_pico.clone();
-        std::fs::read_to_string(ruta).ok().and_then(|t| t.trim().parse().ok())
+        std::fs::read_to_string(ruta)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
     }
 }
 
@@ -228,7 +275,12 @@ fn montaje(cuenta: u64) -> Montaje {
         let (arena, oms) = (Arc::clone(&arena), Arc::clone(&oms));
         puente.vincular_publicador(move |p| {
             if p.veta {
-                arena.config.entry_publication_gate.lock().unwrap().veto_del_puente();
+                arena
+                    .config
+                    .entry_publication_gate
+                    .lock()
+                    .unwrap()
+                    .veto_del_puente();
                 arena.capital_incompleto.store(true, Ordering::Release);
                 return false;
             }
@@ -248,13 +300,28 @@ fn montaje(cuenta: u64) -> Montaje {
         });
     }
     puente.abrir_socket(puente.era()).unwrap();
-    Montaje { puente, arena, oms, riesgo: RiskEngine::new(100.0), paso: paso_real() }
+    Montaje {
+        puente,
+        arena,
+        oms,
+        riesgo: RiskEngine::new(100.0),
+        paso: paso_real(),
+    }
 }
 
 fn lectura(saldo: f64, upnl: Option<f64>, t: u64, completa: bool) -> LecturaCuenta {
     let mut posiciones = HashMap::new();
     if let Some(u) = upnl {
-        posiciones.insert(("BTCUSDT".to_string(), "BOTH".to_string()), PosicionRest { dato: DatoPosicion::Abierta { cantidad: 0.01, upnl: u }, tiempo_ms: Some(t) });
+        posiciones.insert(
+            ("BTCUSDT".to_string(), "BOTH".to_string()),
+            PosicionRest {
+                dato: DatoPosicion::Abierta {
+                    cantidad: 0.01,
+                    upnl: u,
+                },
+                tiempo_ms: Some(t),
+            },
+        );
     }
     LecturaCuenta {
         saldo,
@@ -267,10 +334,18 @@ fn lectura(saldo: f64, upnl: Option<f64>, t: u64, completa: bool) -> LecturaCuen
 
 impl Montaje {
     fn rest(&self, saldo: f64, upnl: Option<f64>, t: u64) {
-        let _ = self.puente.observar_rest_de_sesion(self.puente.ticket(), self.puente.sesion(), &lectura(saldo, upnl, t, true));
+        let _ = self.puente.observar_rest_de_sesion(
+            self.puente.ticket(),
+            self.puente.sesion(),
+            &lectura(saldo, upnl, t, true),
+        );
     }
     fn rest_incompleta(&self, saldo: f64, upnl: f64, t: u64) {
-        let _ = self.puente.observar_rest_de_sesion(self.puente.ticket(), self.puente.sesion(), &lectura(saldo, Some(upnl), t, false));
+        let _ = self.puente.observar_rest_de_sesion(
+            self.puente.ticket(),
+            self.puente.sesion(),
+            &lectura(saldo, Some(upnl), t, false),
+        );
     }
     fn dimensionable(&self) -> f64 {
         self.arena.unified_capital.load(Ordering::Relaxed)
@@ -280,9 +355,18 @@ impl Montaje {
     }
     /// Risk por su entrada real (decision de una entrada larga): la magnitud y el pico que usa.
     fn riesgo(&mut self) -> (f64, f64) {
-        let intento = SignalIntent { signal: SignalType::Long, confidence: 0.9, win_probability: 0.9, expected_duration_ms: 60_000, ..Default::default() };
+        let intento = SignalIntent {
+            signal: SignalType::Long,
+            confidence: 0.9,
+            win_probability: 0.9,
+            expected_duration_ms: 60_000,
+            ..Default::default()
+        };
         let _ = self.riesgo.evaluate_quantum_order(0, &intento, &self.arena);
-        (drawdown::capital_del_freno(&self.arena), self.riesgo.peak_capital)
+        (
+            drawdown::capital_del_freno(&self.arena),
+            self.riesgo.peak_capital,
+        )
     }
 }
 
@@ -296,14 +380,25 @@ fn f1_reserva_y_debito_provisional_no_disparan_ni_bajan_pico() {
     let mut m = montaje(1);
     m.rest(100.0, None, 100);
     assert_eq!(ciclo_del_inmune(&m).1, 100.0);
-    let clave = ClaveReserva { coin_id: 0, slot: 0, generation: 1 };
+    let clave = ClaveReserva {
+        coin_id: 0,
+        slot: 0,
+        generation: 1,
+    };
     let mut dims = Vec::new();
-    for paso in ["reserva", "debito provisional", "cancelacion", "reconciliacion"] {
+    for paso in [
+        "reserva",
+        "debito provisional",
+        "cancelacion",
+        "reconciliacion",
+    ] {
         {
             let mut l = m.arena.config.entry_publication_gate.lock().unwrap();
             match paso {
                 "reserva" => l.reservar(&m.arena, clave, 0.75),
-                "debito provisional" => l.debito_cierre_local(&m.arena, ClaveReserva { slot: 1, ..clave }, 3.0),
+                "debito provisional" => {
+                    l.debito_cierre_local(&m.arena, ClaveReserva { slot: 1, ..clave }, 3.0)
+                }
                 "cancelacion" => l.cancelar(&m.arena, clave, 0.75),
                 _ => {}
             }
@@ -314,11 +409,26 @@ fn f1_reserva_y_debito_provisional_no_disparan_ni_bajan_pico() {
         dims.push(m.dimensionable());
         let (cap, pico, freno) = ciclo_del_inmune(&m);
         let (cap_riesgo, pico_riesgo) = m.riesgo();
-        assert_eq!((cap, pico), (100.0, 100.0), "{paso}: el inmune midio la capacidad");
-        assert_eq!((cap_riesgo, pico_riesgo), (100.0, 100.0), "{paso}: Risk midio la capacidad");
-        assert!(!freno.echado(), "{paso}: el freno disparo sin perdida de patrimonio: {freno}");
+        assert_eq!(
+            (cap, pico),
+            (100.0, 100.0),
+            "{paso}: el inmune midio la capacidad"
+        );
+        assert_eq!(
+            (cap_riesgo, pico_riesgo),
+            (100.0, 100.0),
+            "{paso}: Risk midio la capacidad"
+        );
+        assert!(
+            !freno.echado(),
+            "{paso}: el freno disparo sin perdida de patrimonio: {freno}"
+        );
     }
-    assert_eq!(dims, [99.25, 96.25, 97.0, 97.0], "fixture: el dimensionable si varia");
+    assert_eq!(
+        dims,
+        [99.25, 96.25, 97.0, 97.0],
+        "fixture: el dimensionable si varia"
+    );
     assert_eq!(m.pico(), 100.0);
 }
 
@@ -330,10 +440,26 @@ fn f2_risk_y_host_comparten_pico_y_drawdown_de_equity() {
     let _g = SERIE.lock().unwrap_or_else(|p| p.into_inner());
     let mut m = montaje(1);
     m.rest(100.0, Some(0.0), 100);
-    m.arena.config.entry_publication_gate.lock().unwrap().debito_cierre_local(&m.arena, ClaveReserva { coin_id: 0, slot: 1, generation: 1 }, 5.0);
+    m.arena
+        .config
+        .entry_publication_gate
+        .lock()
+        .unwrap()
+        .debito_cierre_local(
+            &m.arena,
+            ClaveReserva {
+                coin_id: 0,
+                slot: 1,
+                generation: 1,
+            },
+            5.0,
+        );
     assert_eq!(m.dimensionable(), 95.0, "fixture");
     let _ = ciclo_del_inmune(&m);
-    for (i, (upnl, t)) in [(3.0, 200), (0.0, 300), (-13.0, 400)].into_iter().enumerate() {
+    for (i, (upnl, t)) in [(3.0, 200), (0.0, 300), (-13.0, 400)]
+        .into_iter()
+        .enumerate()
+    {
         m.rest(100.0, Some(upnl), t);
         // Intercalado: en los pasos pares escribe primero Risk, en los impares el inmune.
         let ((cap, pico, freno), (cap_r, pico_r)) = if i % 2 == 0 {
@@ -346,12 +472,28 @@ fn f2_risk_y_host_comparten_pico_y_drawdown_de_equity() {
         };
         assert_eq!(cap, 100.0 + upnl, "la magnitud del freno no es la equity");
         assert_eq!(cap_r, cap, "Risk y el host miden distinto");
-        assert_eq!(m.dimensionable(), 95.0, "la capacidad cambio con el PnL abierto");
+        assert_eq!(
+            m.dimensionable(),
+            95.0,
+            "la capacidad cambio con el PnL abierto"
+        );
         let pico_r = drawdown::registrar_pico(&m.arena.pico_capital, f64::NAN).max(pico_r);
-        assert_eq!((pico, pico_r), (103.0, 103.0), "pico distinto entre los dos escritores");
+        assert_eq!(
+            (pico, pico_r),
+            (103.0, 103.0),
+            "pico distinto entre los dos escritores"
+        );
         let freno_r = drawdown::freno_duro(&m.arena, pico_r, cap_r);
-        assert_eq!(freno.echado(), freno_r.echado(), "decision distinta entre los dos");
-        assert_eq!(freno.caida_capital, (103.0 - cap) / 103.0, "caida incoherente con la serie");
+        assert_eq!(
+            freno.echado(),
+            freno_r.echado(),
+            "decision distinta entre los dos"
+        );
+        assert_eq!(
+            freno.caida_capital,
+            (103.0 - cap) / 103.0,
+            "caida incoherente con la serie"
+        );
     }
 }
 
@@ -374,14 +516,22 @@ fn f3_funding_y_comision_acreditados_afectan_equity_una_vez() {
     let (cap, pico, freno) = ciclo_del_inmune(&m);
     assert_eq!((cap, pico), (91.0, 100.0));
     assert_eq!(freno.caida_capital, 0.09, "la perdida no llego una vez");
-    assert_eq!(m.dimensionable(), 82.0, "fixture: el libro todavia retiene el cargo");
+    assert_eq!(
+        m.dimensionable(),
+        82.0,
+        "fixture: el libro todavia retiene el cargo"
+    );
     // Duplicados (misma identidad): nada cambia.
     {
         let mut l = m.arena.config.entry_publication_gate.lock().unwrap();
         l.debito_funding(&m.arena, 7, 8.5, 150);
         l.fill_de_entrada(&m.arena, 0, "suelto", 8, Some(0.5), Some(150));
     }
-    assert_eq!((ciclo_del_inmune(&m).0, m.dimensionable()), (91.0, 82.0), "duplicado");
+    assert_eq!(
+        (ciclo_del_inmune(&m).0, m.dimensionable()),
+        (91.0, 82.0),
+        "duplicado"
+    );
     // Se suelta el debito (foto posterior al cargo): el freno sigue en 91, sin una segunda perdida.
     m.rest(91.0, None, 200);
     let (cap, pico, freno) = ciclo_del_inmune(&m);
@@ -409,17 +559,46 @@ fn f4_frio_ausente_cero_y_deuda_conservan_protecciones() {
         let (_, pico_r) = m.riesgo();
         match variante {
             "ausente" => {
-                assert!(!cap.is_finite(), "ausente: el freno recibio la capacidad {cap}");
-                assert_eq!((pico, pico_r, m.pico()), (0.0, 0.0, 0.0), "ausente: se escribio un pico sin foto");
-                assert!(m.arena.capital_incompleto.load(Ordering::Acquire), "ausente: entradas abiertas");
+                assert!(
+                    !cap.is_finite(),
+                    "ausente: el freno recibio la capacidad {cap}"
+                );
+                assert_eq!(
+                    (pico, pico_r, m.pico()),
+                    (0.0, 0.0, 0.0),
+                    "ausente: se escribio un pico sin foto"
+                );
+                assert!(
+                    m.arena.capital_incompleto.load(Ordering::Acquire),
+                    "ausente: entradas abiertas"
+                );
             }
             "cero" => assert!(cap == 0.0 && cap <= 0.0, "cero: no es insolvencia ({cap})"),
             // El puente acota la equity de la deuda en cero: sigue siendo insolvencia.
-            _ => assert!(cap <= 0.0 && cap.is_finite(), "deuda: no es insolvencia ({cap})"),
+            _ => assert!(
+                cap <= 0.0 && cap.is_finite(),
+                "deuda: no es insolvencia ({cap})"
+            ),
         }
-        let clave = ClaveReserva { coin_id: 0, slot: 0, generation: 1 };
-        assert!(!m.arena.config.entry_publication_gate.lock().unwrap().admite(&m.arena, Some(m.dimensionable())) || variante != "ausente", "{variante}: admitida");
-        assert!(quantum_arena::dimensionable::cruzar_frontera_de_envio().is_ok(), "{variante}: cierre o cancelacion bloqueados");
+        let clave = ClaveReserva {
+            coin_id: 0,
+            slot: 0,
+            generation: 1,
+        };
+        assert!(
+            !m.arena
+                .config
+                .entry_publication_gate
+                .lock()
+                .unwrap()
+                .admite(&m.arena, Some(m.dimensionable()))
+                || variante != "ausente",
+            "{variante}: admitida"
+        );
+        assert!(
+            quantum_arena::dimensionable::cruzar_frontera_de_envio().is_ok(),
+            "{variante}: cierre o cancelacion bloqueados"
+        );
         let mut l = m.arena.config.entry_publication_gate.lock().unwrap();
         l.cancelar(&m.arena, clave, 0.0);
     }
@@ -435,21 +614,43 @@ fn f5_relevo_retiene_cota_conservadora_y_no_aprueba_ganancia() {
     m.rest(100.0, None, 100);
     let _ = ciclo_del_inmune(&m);
     m.puente.evidencia_perdida(m.puente.era()).unwrap();
-    assert!(m.arena.capital_incompleto.load(Ordering::Acquire), "fixture: evidencia perdida veta");
+    assert!(
+        m.arena.capital_incompleto.load(Ordering::Acquire),
+        "fixture: evidencia perdida veta"
+    );
     m.rest_incompleta(100.0, -10.0, 150);
     // La decision de Risk inmediata (antes del ciclo del inmune) ya ve la cota menor.
-    assert_eq!(m.riesgo(), (90.0, 100.0), "Risk decidio con la vista anterior a la cota");
+    assert_eq!(
+        m.riesgo(),
+        (90.0, 100.0),
+        "Risk decidio con la vista anterior a la cota"
+    );
     let (cap, pico, freno) = ciclo_del_inmune(&m);
-    assert_eq!((cap, pico), (90.0, 100.0), "la cota menor no actuo o el pico cambio");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "la cota menor no actuo o el pico cambio"
+    );
     assert_eq!(freno.caida_capital, 0.1);
     m.rest_incompleta(100.0, 20.0, 160);
     let (cap, pico, _) = ciclo_del_inmune(&m);
-    assert_eq!((cap, pico), (90.0, 100.0), "una ganancia no conciliada reabrio");
-    assert!(m.arena.capital_incompleto.load(Ordering::Acquire), "la ganancia solto el veto");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "una ganancia no conciliada reabrio"
+    );
+    assert!(
+        m.arena.capital_incompleto.load(Ordering::Acquire),
+        "la ganancia solto el veto"
+    );
     // Relevo de la MISMA cuenta: la cota conservada sigue siendo la evidencia del freno.
     let _ = relevo(&m, 1);
     let (cap, pico, _) = ciclo_del_inmune(&m);
-    assert_eq!((cap, pico), (90.0, 100.0), "el relevo de la misma cuenta perdio la cota conservada");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "el relevo de la misma cuenta perdio la cota conservada"
+    );
     // Foto valida: los dos consumidores adoptan la misma vista.
     m.rest(104.0, None, 300);
     let (cap, pico, _) = ciclo_del_inmune(&m);
@@ -467,23 +668,47 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
     m.rest(100.0, None, 100);
     let _ = ciclo_del_inmune(&m);
     let _ = m.riesgo();
-    assert_eq!((m.pico(), m.riesgo.peak_capital), (100.0, 100.0), "fixture: cache de Risk en 100");
+    assert_eq!(
+        (m.pico(), m.riesgo.peak_capital),
+        (100.0, 100.0),
+        "fixture: cache de Risk en 100"
+    );
     let ticket_viejo = m.puente.ticket();
     let sesion_vieja = m.puente.sesion();
     let era_vieja = m.puente.era();
     // Relevo a OTRA cuenta: magnitud en ausencia y pico del espacio nuevo vacio en el mismo paso.
     let _ = relevo(&m, 2);
-    assert_eq!(m.pico(), 0.0, "el relevo dejo el pico de la cuenta anterior");
+    assert_eq!(
+        m.pico(),
+        0.0,
+        "el relevo dejo el pico de la cuenta anterior"
+    );
     // Un escritor retenido de la era anterior (su lectura de 100) no compromete nada: el testigo
     // de era se valida junto al commit, bajo el mutex del puente.
-    let escrito = m.puente.con_era_vigente(era_vieja, |_| drawdown::registrar_pico(&m.arena.pico_capital, 100.0));
-    assert!(escrito.is_none(), "el escritor retenido de la cuenta anterior comprometio su pico");
+    let escrito = m.puente.con_era_vigente(era_vieja, |_| {
+        drawdown::registrar_pico(&m.arena.pico_capital, 100.0)
+    });
+    assert!(
+        escrito.is_none(),
+        "el escritor retenido de la cuenta anterior comprometio su pico"
+    );
     // Cache de Risk y callback viejos retenidos: la REST de la sesion anterior y Risk con 100.
-    let _ = m.puente.observar_rest_de_sesion(ticket_viejo, sesion_vieja, &lectura(100.0, None, 120, true));
+    let _ = m.puente.observar_rest_de_sesion(
+        ticket_viejo,
+        sesion_vieja,
+        &lectura(100.0, None, 120, true),
+    );
     let (cap, pico, _) = ciclo_del_inmune(&m);
     let (_, pico_r) = m.riesgo();
-    assert!(!cap.is_finite(), "la equity de la cuenta anterior quedo como evidencia del freno sucesor: {cap}");
-    assert_eq!((pico, pico_r, m.pico()), (0.0, 0.0, 0.0), "un escritor puso el pico de la cuenta anterior en el sucesor");
+    assert!(
+        !cap.is_finite(),
+        "la equity de la cuenta anterior quedo como evidencia del freno sucesor: {cap}"
+    );
+    assert_eq!(
+        (pico, pico_r, m.pico()),
+        (0.0, 0.0, 0.0),
+        "un escritor puso el pico de la cuenta anterior en el sucesor"
+    );
     // Primer saldo de la cuenta nueva: su pico.
     m.rest(50.0, None, 10);
     let (cap, pico, _) = ciclo_del_inmune(&m);
@@ -499,8 +724,15 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
     let rutas = drawdown::RutasPico::del_espacio("prueba_abc", |n| dir.join(n));
     drawdown::guardar_pico(&rutas.pico, 50.0).unwrap();
     drawdown::guardar_marca_definicion(&rutas.marca).unwrap();
-    assert_eq!(drawdown::decidir_arranque_pico(&rutas).carga, CargaPico::Leido(50.0), "el pico compatible no se restauro");
-    for legado in [Some("capital = walletBalance de USDT (CAPITAL-UNICO V2)\n"), None] {
+    assert_eq!(
+        drawdown::decidir_arranque_pico(&rutas).carga,
+        CargaPico::Leido(50.0),
+        "el pico compatible no se restauro"
+    );
+    for legado in [
+        Some("capital = walletBalance de USDT (CAPITAL-UNICO V2)\n"),
+        None,
+    ] {
         match legado {
             Some(t) => std::fs::write(&rutas.marca, t).unwrap(),
             None => std::fs::remove_file(&rutas.marca).unwrap(),
@@ -525,9 +757,19 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
     assert!(!corrupta.rearmar_stops, "marca corrupta: rearmo los stops");
     // Con el pico ilegible, Risk no admite entradas (veto) aunque el capital sea el mismo.
     m.arena.pico_ilegible.store(true, Ordering::Relaxed);
-    let intento = SignalIntent { signal: SignalType::Long, confidence: 0.9, win_probability: 0.9, expected_duration_ms: 60_000, ..Default::default() };
+    let intento = SignalIntent {
+        signal: SignalType::Long,
+        confidence: 0.9,
+        win_probability: 0.9,
+        expected_duration_ms: 60_000,
+        ..Default::default()
+    };
     let r = m.riesgo.evaluate_quantum_order(0, &intento, &m.arena);
-    assert_eq!(r.signal, SignalType::Flat, "pico de procedencia incierta: entrada admitida");
+    assert_eq!(
+        r.signal,
+        SignalType::Flat,
+        "pico de procedencia incierta: entrada admitida"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -537,10 +779,19 @@ fn f6_pico_persistido_y_cache_aislados_por_ambito() {
 fn f7_acumulador_preserva_su_contrato() {
     let arena = GlobalArena::build_in_own_stack(100.0);
     assert!(!arena.config.dimensionable_derivado.load(Ordering::Acquire));
-    for (capital, exchange, esperado) in [(100.0, f64::NAN, 100.0), (100.0, 90.0, 90.0), (90.0, 100.0, 90.0), (90.0, 0.0, 0.0)] {
+    for (capital, exchange, esperado) in [
+        (100.0, f64::NAN, 100.0),
+        (100.0, 90.0, 90.0),
+        (90.0, 100.0, 90.0),
+        (90.0, 0.0, 0.0),
+    ] {
         arena.unified_capital.store(capital, Ordering::Relaxed);
         arena.capital_exchange.store(exchange, Ordering::Relaxed);
-        assert_eq!(drawdown::capital_del_freno(&arena), esperado, "acumulador {capital} / {exchange}");
+        assert_eq!(
+            drawdown::capital_del_freno(&arena),
+            esperado,
+            "acumulador {capital} / {exchange}"
+        );
     }
 }
 
@@ -556,26 +807,68 @@ fn f8_flujo_identificado_y_retiro_incierto_no_rearman() {
     let mut flujos = FlujosExternos::default();
     assert_eq!(flujos.origen_de_la_caida(), OrigenDeLaCaida::Patrimonio);
     assert!(drawdown::es_flujo_externo("TRANSFER"));
-    assert!(!drawdown::es_flujo_externo("FUNDING_FEE") && !drawdown::es_flujo_externo("COMMISSION") && !drawdown::es_flujo_externo("REALIZED_PNL"));
+    assert!(
+        !drawdown::es_flujo_externo("FUNDING_FEE")
+            && !drawdown::es_flujo_externo("COMMISSION")
+            && !drawdown::es_flujo_externo("REALIZED_PNL")
+    );
     let era = m.puente.era();
     // Un deposito no explica una caida.
-    assert_eq!(flujos.registrar(1, 9_000, "USDT", 5.0, era), RegistroDeFlujo::Nuevo);
-    assert_eq!(flujos.origen_de_la_caida(), OrigenDeLaCaida::Patrimonio, "un deposito se tomo por la causa de la caida");
-    assert_eq!(flujos.registrar(1, 9_001, "USDT", -35.0, era), RegistroDeFlujo::Nuevo);
-    assert_eq!(flujos.registrar(1, 9_001, "USDT", -35.0, era), RegistroDeFlujo::Repetido, "replay");
-    assert_eq!(flujos.registrar(1, 9_002, "USDT", f64::NAN, era), RegistroDeFlujo::Invalido);
+    assert_eq!(
+        flujos.registrar(1, 9_000, "USDT", 5.0, era),
+        RegistroDeFlujo::Nuevo
+    );
+    assert_eq!(
+        flujos.origen_de_la_caida(),
+        OrigenDeLaCaida::Patrimonio,
+        "un deposito se tomo por la causa de la caida"
+    );
+    assert_eq!(
+        flujos.registrar(1, 9_001, "USDT", -35.0, era),
+        RegistroDeFlujo::Nuevo
+    );
+    assert_eq!(
+        flujos.registrar(1, 9_001, "USDT", -35.0, era),
+        RegistroDeFlujo::Repetido,
+        "replay"
+    );
+    assert_eq!(
+        flujos.registrar(1, 9_002, "USDT", f64::NAN, era),
+        RegistroDeFlujo::Invalido
+    );
     // Una respuesta retenida de OTRA cuenta no se mezcla; otro activo no se suma como USDT.
-    assert_eq!(flujos.registrar(2, 9_003, "USDT", -50.0, era), RegistroDeFlujo::OtroAmbito);
-    assert_eq!(flujos.registrar(1, 9_004, "BNB", -1.0, era), RegistroDeFlujo::OtroActivo);
-    assert_eq!((flujos.cantidad(), flujos.neto_incierto()), (3, -30.0), "el replay, la otra cuenta o el otro activo contaron en USDT");
+    assert_eq!(
+        flujos.registrar(2, 9_003, "USDT", -50.0, era),
+        RegistroDeFlujo::OtroAmbito
+    );
+    assert_eq!(
+        flujos.registrar(1, 9_004, "BNB", -1.0, era),
+        RegistroDeFlujo::OtroActivo
+    );
+    assert_eq!(
+        (flujos.cantidad(), flujos.neto_incierto()),
+        (3, -30.0),
+        "el replay, la otra cuenta o el otro activo contaron en USDT"
+    );
     // La cuenta refleja el retiro: la caida se mide (proteccion), el pico no se rearma.
     m.rest(70.0, None, 200);
     let (cap, pico, freno) = ciclo_del_inmune(&m);
     let (_, pico_r) = m.riesgo();
-    assert_eq!((cap, pico, pico_r), (70.0, 100.0, 100.0), "el retiro rearmo el pico o no se midio");
+    assert_eq!(
+        (cap, pico, pico_r),
+        (70.0, 100.0, 100.0),
+        "el retiro rearmo el pico o no se midio"
+    );
     assert_eq!(freno.caida_capital, 0.3);
-    assert_eq!(flujos.origen_de_la_caida(), OrigenDeLaCaida::FlujoIncierto, "el retiro se etiqueto como perdida de mercado");
-    assert!(m.arena.capital_incompleto.load(Ordering::Acquire) == false, "fixture: veto segun el estado del puente");
+    assert_eq!(
+        flujos.origen_de_la_caida(),
+        OrigenDeLaCaida::FlujoIncierto,
+        "el retiro se etiqueto como perdida de mercado"
+    );
+    assert!(
+        m.arena.capital_incompleto.load(Ordering::Acquire) == false,
+        "fixture: veto segun el estado del puente"
+    );
     assert!(texto(HOST).contains("sin politica de ajuste (no se etiqueta como perdida de mercado; pico y freno se conservan)"));
 }
 
@@ -586,8 +879,18 @@ fn f8_flujo_identificado_y_retiro_incierto_no_rearman() {
 /// adaptador copiado); la revision es la que el paso devuelve como testigo.
 fn ciclo_del_inmune_k(m: &Montaje) -> (f64, f64, drawdown::FrenoDuro, u64, u64) {
     let p = m.paso.correr(&m.puente, &m.arena);
-    assert_eq!(p.revision, m.arena.plano_freno_rev.load(Ordering::Acquire), "el testigo del paso no es la revision que dejo");
-    (p.cap, p.pico, drawdown::freno_duro(&m.arena, p.pico, p.cap), p.revision, p.ambito)
+    assert_eq!(
+        p.revision,
+        m.arena.plano_freno_rev.load(Ordering::Acquire),
+        "el testigo del paso no es la revision que dejo"
+    );
+    (
+        p.cap,
+        p.pico,
+        drawdown::freno_duro(&m.arena, p.pico, p.cap),
+        p.revision,
+        p.ambito,
+    )
 }
 
 fn anclas_v4k() {
@@ -618,22 +921,52 @@ fn anclas_v4k() {
         "[SISTEMA INMUNE] ACTIVADO",
         "autoria_del_latch = Some(autoria);",
     ]);
-    orden(HOST, &["risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);", "puente_cuenta.vincular_freno(move |equity| {"]);
-    orden(HOST, &[
-        "if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {",
-        "risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);",
-        "libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);",
-        "if espacio == espacio_pico && pico_pendiente_del_relevo {",
-    ]);
-    orden(HOST, &["fn aplicar_arranque_pico(", "risk_engine::drawdown::registrar_pico(&arena.pico_capital, guardado);", "risk_engine::drawdown::pico_restaurado(arena);", "(ilegible, marca_pendiente)"]);
-    orden(HOST, &["let _ = puente_brk.con_era_vigente(era_brk, |_| {", "quantum_engine::host_oms::registrar_flujos_externos_de_era("]);
+    orden(
+        HOST,
+        &[
+            "risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);",
+            "puente_cuenta.vincular_freno(move |equity| {",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {",
+            "risk_engine::drawdown::preparar_ambito_del_pico(&arena_real);",
+            "libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);",
+            "if espacio == espacio_pico && pico_pendiente_del_relevo {",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "fn aplicar_arranque_pico(",
+            "risk_engine::drawdown::registrar_pico(&arena.pico_capital, guardado);",
+            "risk_engine::drawdown::pico_restaurado(arena);",
+            "(ilegible, marca_pendiente)",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "let _ = puente_brk.con_era_vigente(era_brk, |_| {",
+            "quantum_engine::host_oms::registrar_flujos_externos_de_era(",
+        ],
+    );
 }
 
 /// La decision real de Risk: (vetada por drawdown, vista con la que decidio).
 fn decision_de_risk(m: &mut Montaje) -> (bool, Option<drawdown::VistaDelFreno>) {
-    let intento = SignalIntent { signal: SignalType::Long, confidence: 0.9, win_probability: 0.9, expected_duration_ms: 60_000, ..Default::default() };
+    let intento = SignalIntent {
+        signal: SignalType::Long,
+        confidence: 0.9,
+        win_probability: 0.9,
+        expected_duration_ms: 60_000,
+        ..Default::default()
+    };
     let r = m.riesgo.evaluate_quantum_order(0, &intento, &m.arena);
-    let vetada = r.signal == SignalType::Flat && risk_engine::ultimo_rechazo() == Some(risk_engine::REJ_DRAWDOWN);
+    let vetada = r.signal == SignalType::Flat
+        && risk_engine::ultimo_rechazo() == Some(risk_engine::REJ_DRAWDOWN);
     (vetada, m.riesgo.vista_del_freno())
 }
 
@@ -648,30 +981,72 @@ fn v4k_f2_risk_y_host_deciden_con_la_misma_revision() {
     anclas_v4k();
     let mut m = montaje(1);
     m.rest(100.0, Some(0.0), 100);
-    m.arena.config.entry_publication_gate.lock().unwrap().debito_cierre_local(&m.arena, ClaveReserva { coin_id: 0, slot: 1, generation: 1 }, 5.0);
+    m.arena
+        .config
+        .entry_publication_gate
+        .lock()
+        .unwrap()
+        .debito_cierre_local(
+            &m.arena,
+            ClaveReserva {
+                coin_id: 0,
+                slot: 1,
+                generation: 1,
+            },
+            5.0,
+        );
     assert_eq!(m.dimensionable(), 95.0, "fixture");
     let _ = ciclo_del_inmune_k(&m);
-    for (i, (upnl, t)) in [(3.0, 200), (0.0, 300), (-13.0, 400)].into_iter().enumerate() {
+    for (i, (upnl, t)) in [(3.0, 200), (0.0, 300), (-13.0, 400)]
+        .into_iter()
+        .enumerate()
+    {
         m.rest(100.0, Some(upnl), t);
         if i % 2 == 0 {
             // Risk decide ANTES del ciclo del inmune: la observacion ya publico equity y pico.
             let (_, vista) = decision_de_risk(&mut m);
             let vista = vista.expect("Risk no leyo una revision estable");
-            assert_eq!((vista.equity, vista.pico), (100.0 + upnl, 103.0), "Risk antes del inmune: mezcla de observaciones");
+            assert_eq!(
+                (vista.equity, vista.pico),
+                (100.0 + upnl, 103.0),
+                "Risk antes del inmune: mezcla de observaciones"
+            );
         }
         let (cap, pico, freno, revision, _) = ciclo_del_inmune_k(&m);
         let (vetada, vista) = decision_de_risk(&mut m);
         let vista = vista.expect("Risk no leyo una revision estable");
-        assert_eq!(vista.revision, revision, "Risk y el host decidieron con revisiones distintas");
-        assert_eq!((vista.equity, vista.pico), (cap, pico), "Risk y el host vieron otra equity o pico");
+        assert_eq!(
+            vista.revision, revision,
+            "Risk y el host decidieron con revisiones distintas"
+        );
+        assert_eq!(
+            (vista.equity, vista.pico),
+            (cap, pico),
+            "Risk y el host vieron otra equity o pico"
+        );
         assert_eq!((cap, pico), (100.0 + upnl, 103.0), "la serie");
-        assert_eq!(vetada, freno.echado() || cap <= 0.0, "decision distinta entre Risk y el host con sus umbrales ({freno})");
-        assert_eq!(freno.caida_capital, (103.0 - cap) / 103.0, "caida incoherente con la serie");
-        assert_eq!(m.dimensionable(), 95.0, "la capacidad cambio con el PnL abierto");
+        assert_eq!(
+            vetada,
+            freno.echado() || cap <= 0.0,
+            "decision distinta entre Risk y el host con sus umbrales ({freno})"
+        );
+        assert_eq!(
+            freno.caida_capital,
+            (103.0 - cap) / 103.0,
+            "caida incoherente con la serie"
+        );
+        assert_eq!(
+            m.dimensionable(),
+            95.0,
+            "la capacidad cambio con el PnL abierto"
+        );
     }
     // Escritor a mitad en OTRO hilo: pico de una observacion nueva (120) escrito, su equity no.
     let a = Arc::clone(&m.arena);
-    let (dentro, seguir) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+    let (dentro, seguir) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
     let escritor = {
         let (dentro, seguir) = (Arc::clone(&dentro), Arc::clone(&seguir));
         std::thread::spawn(move || {
@@ -684,12 +1059,19 @@ fn v4k_f2_risk_y_host_deciden_con_la_misma_revision() {
     };
     dentro.wait();
     let (vetada, vista) = decision_de_risk(&mut m);
-    assert!(vetada && vista.is_none(), "Risk decidio con la equity de una observacion y el pico de otra: {vista:?}");
+    assert!(
+        vetada && vista.is_none(),
+        "Risk decidio con la equity de una observacion y el pico de otra: {vista:?}"
+    );
     seguir.wait();
     escritor.join().unwrap();
     let (_, vista) = decision_de_risk(&mut m);
     let vista = vista.expect("revision estable tras el escritor");
-    assert_eq!((vista.equity, vista.pico, vista.revision % 2), (120.0, 120.0, 0), "la vista posterior no es la del escritor");
+    assert_eq!(
+        (vista.equity, vista.pico, vista.revision % 2),
+        (120.0, 120.0, 0),
+        "la vista posterior no es la del escritor"
+    );
 }
 
 /// V4K F5 (dictamen V4J :43): la secuencia conservadora de F5 con la decision REAL de Risk y su
@@ -705,22 +1087,45 @@ fn v4k_f5_cota_y_recuperacion_con_la_misma_revision() {
     let (cap, pico, freno, revision, _) = ciclo_del_inmune_k(&m);
     let (vetada, vista) = decision_de_risk(&mut m);
     let vista = vista.expect("vista de la cota");
-    assert_eq!((cap, pico), (90.0, 100.0), "la cota menor no actuo o el pico cambio");
-    assert_eq!((vista.equity, vista.pico, vista.revision), (cap, pico, revision), "Risk y el host no comparten la cota");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "la cota menor no actuo o el pico cambio"
+    );
+    assert_eq!(
+        (vista.equity, vista.pico, vista.revision),
+        (cap, pico, revision),
+        "Risk y el host no comparten la cota"
+    );
     assert!(vetada, "con la evidencia perdida Risk admitio una entrada");
     assert_eq!(freno.caida_capital, 0.1);
     m.rest_incompleta(100.0, 20.0, 160);
     let (cap, pico, _, _, _) = ciclo_del_inmune_k(&m);
-    assert_eq!((cap, pico), (90.0, 100.0), "una ganancia no conciliada reabrio");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "una ganancia no conciliada reabrio"
+    );
     let _ = relevo(&m, 1);
     let (cap, pico, _, _, _) = ciclo_del_inmune_k(&m);
-    assert_eq!((cap, pico), (90.0, 100.0), "el relevo de la misma cuenta perdio la cota");
+    assert_eq!(
+        (cap, pico),
+        (90.0, 100.0),
+        "el relevo de la misma cuenta perdio la cota"
+    );
     m.rest(104.0, None, 300);
     let (cap, pico, freno, revision, _) = ciclo_del_inmune_k(&m);
     let (vetada, vista) = decision_de_risk(&mut m);
     let vista = vista.expect("vista de la foto valida");
-    assert_eq!((cap, pico, vista.equity, vista.pico, vista.revision), (104.0, 104.0, 104.0, 104.0, revision));
-    assert_eq!(vetada, freno.echado() || cap <= 0.0, "decision distinta con la foto valida");
+    assert_eq!(
+        (cap, pico, vista.equity, vista.pico, vista.revision),
+        (104.0, 104.0, 104.0, 104.0, revision)
+    );
+    assert_eq!(
+        vetada,
+        freno.echado() || cap <= 0.0,
+        "decision distinta con la foto valida"
+    );
 }
 
 /// ADAPTADOR V4K de `aplicar_arranque_pico` (libro derivado, anclado arriba): pico vacio, el
@@ -757,11 +1162,24 @@ fn v4k_f6_arranque_restaura_antes_de_la_primera_evidencia_y_el_relevo_descarta_e
     drawdown::preparar_ambito_del_pico(&arena);
     let mut m = montaje_con_arena(1, arena);
     m.rest(100.0, None, 100);
-    assert!(!m.arena.capital_exchange.load(Ordering::Acquire).is_finite(), "la primera equity se publico antes de restaurar el pico");
-    assert_eq!(m.pico(), 0.0, "la primera equity escribio el pico antes de restaurar el persistido");
+    assert!(
+        !m.arena.capital_exchange.load(Ordering::Acquire).is_finite(),
+        "la primera equity se publico antes de restaurar el pico"
+    );
+    assert_eq!(
+        m.pico(),
+        0.0,
+        "la primera equity escribio el pico antes de restaurar el persistido"
+    );
     // Veto efectivo de la entrada (pico vacio: `REJ_INVALID_INPUT`; pico pendiente con vista:
     // `REJ_DRAWDOWN`), nunca una decision con una vista lista.
-    let intento = SignalIntent { signal: SignalType::Long, confidence: 0.9, win_probability: 0.9, expected_duration_ms: 60_000, ..Default::default() };
+    let intento = SignalIntent {
+        signal: SignalType::Long,
+        confidence: 0.9,
+        win_probability: 0.9,
+        expected_duration_ms: 60_000,
+        ..Default::default()
+    };
     let r = m.riesgo.evaluate_quantum_order(0, &intento, &m.arena);
     let vista = m.riesgo.vista_del_freno();
     assert!(
@@ -771,28 +1189,58 @@ fn v4k_f6_arranque_restaura_antes_de_la_primera_evidencia_y_el_relevo_descarta_e
         risk_engine::ultimo_rechazo()
     );
     assert!(
-        matches!(risk_engine::ultimo_rechazo(), Some(risk_engine::REJ_INVALID_INPUT) | Some(risk_engine::REJ_DRAWDOWN)),
+        matches!(
+            risk_engine::ultimo_rechazo(),
+            Some(risk_engine::REJ_INVALID_INPUT) | Some(risk_engine::REJ_DRAWDOWN)
+        ),
         "veto por otra compuerta: {:?}",
         risk_engine::ultimo_rechazo()
     );
     let (cap, pico, _, _, _) = ciclo_del_inmune_k(&m);
-    assert!(!cap.is_finite() && pico == 0.0, "el inmune uso la equity antes de restaurar ({cap}, {pico})");
+    assert!(
+        !cap.is_finite() && pico == 0.0,
+        "el inmune uso la equity antes de restaurar ({cap}, {pico})"
+    );
     aplicar_arranque_k(&m, &rutas);
     let (cap, pico, freno, revision, ambito) = ciclo_del_inmune_k(&m);
     let (vetada, vista) = decision_de_risk(&mut m);
     let vista = vista.expect("vista restaurada");
-    assert_eq!((cap, pico), (100.0, 120.0), "el pico persistido compatible no gobierna");
-    assert_eq!((vista.equity, vista.pico, vista.revision, vista.ambito), (cap, pico, revision, ambito));
+    assert_eq!(
+        (cap, pico),
+        (100.0, 120.0),
+        "el pico persistido compatible no gobierna"
+    );
+    assert_eq!(
+        (vista.equity, vista.pico, vista.revision, vista.ambito),
+        (cap, pico, revision, ambito)
+    );
     assert_eq!(vetada, freno.echado() || cap <= 0.0);
     // Relevo intercalado entre la captura (ciclo) y la toma del ejecutor del disparo.
-    let tomar = |m: &Montaje, capturado: u64| m.puente.con_equity_del_freno(|_| (drawdown::ambito_del_plano(&m.arena) == capturado).then_some(()));
-    assert!(tomar(&m, ambito).is_some(), "control: sin relevo el efecto se aplica");
+    let tomar = |m: &Montaje, capturado: u64| {
+        m.puente.con_equity_del_freno(|_| {
+            (drawdown::ambito_del_plano(&m.arena) == capturado).then_some(())
+        })
+    };
+    assert!(
+        tomar(&m, ambito).is_some(),
+        "control: sin relevo el efecto se aplica"
+    );
     let _ = relevo_k(&m, 2);
-    assert!(tomar(&m, ambito).is_none(), "la decision del ambito anterior aplico sus efectos al sucesor");
-    assert_eq!(m.pico(), 0.0, "el relevo dejo el pico de la cuenta anterior");
+    assert!(
+        tomar(&m, ambito).is_none(),
+        "la decision del ambito anterior aplico sus efectos al sucesor"
+    );
+    assert_eq!(
+        m.pico(),
+        0.0,
+        "el relevo dejo el pico de la cuenta anterior"
+    );
     m.rest(50.0, None, 10);
     let (cap, _, _, _, _) = ciclo_del_inmune_k(&m);
-    assert!(!cap.is_finite(), "el sucesor uso evidencia antes de restaurar su pico");
+    assert!(
+        !cap.is_finite(),
+        "el sucesor uso evidencia antes de restaurar su pico"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -838,7 +1286,12 @@ fn montaje_con_arena(cuenta: u64, arena: Arc<GlobalArena>) -> Montaje {
         let (arena, oms) = (Arc::clone(&arena), Arc::clone(&oms));
         puente.vincular_publicador(move |p| {
             if p.veta {
-                arena.config.entry_publication_gate.lock().unwrap().veto_del_puente();
+                arena
+                    .config
+                    .entry_publication_gate
+                    .lock()
+                    .unwrap()
+                    .veto_del_puente();
                 arena.capital_incompleto.store(true, Ordering::Release);
                 return false;
             }
@@ -858,7 +1311,13 @@ fn montaje_con_arena(cuenta: u64, arena: Arc<GlobalArena>) -> Montaje {
         });
     }
     puente.abrir_socket(puente.era()).unwrap();
-    Montaje { puente, arena, oms, riesgo: RiskEngine::new(100.0), paso: paso_real() }
+    Montaje {
+        puente,
+        arena,
+        oms,
+        riesgo: RiskEngine::new(100.0),
+        paso: paso_real(),
+    }
 }
 
 /// V4K F8 (dictamen V4J :46 y :67): una respuesta de income retenida de la era anterior atraviesa
@@ -883,22 +1342,71 @@ fn v4k_f8_income_retenido_no_registra_en_el_sucesor() {
     let era_vieja = m.puente.era();
     // Relevo de la misma cuenta con la respuesta retenida: no registra en el sucesor.
     let _ = relevo_k(&m, 1);
-    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(&m.puente, era_vieja, &m.arena, &flujos, &entradas);
-    assert!(r.is_none(), "la respuesta retenida de la era anterior registro en el sucesor: {r:?}");
-    assert_eq!(flujos.lock().unwrap().cantidad(), 0, "movimientos registrados en el sucesor");
+    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(
+        &m.puente, era_vieja, &m.arena, &flujos, &entradas,
+    );
+    assert!(
+        r.is_none(),
+        "la respuesta retenida de la era anterior registro en el sucesor: {r:?}"
+    );
+    assert_eq!(
+        flujos.lock().unwrap().cantidad(),
+        0,
+        "movimientos registrados en el sucesor"
+    );
     // Control: con la era vigente, registra los dos flujos externos (no el funding) una vez.
     let era = m.puente.era();
-    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(&m.puente, era, &m.arena, &flujos, &entradas).expect("control: era vigente");
-    assert_eq!(r, vec![(9001, RegistroDeFlujo::Nuevo), (9002, RegistroDeFlujo::OtroActivo)]);
-    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(&m.puente, era, &m.arena, &flujos, &entradas).unwrap();
-    assert_eq!(r, vec![(9001, RegistroDeFlujo::Repetido), (9002, RegistroDeFlujo::Repetido)], "replay");
+    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(
+        &m.puente, era, &m.arena, &flujos, &entradas,
+    )
+    .expect("control: era vigente");
+    assert_eq!(
+        r,
+        vec![
+            (9001, RegistroDeFlujo::Nuevo),
+            (9002, RegistroDeFlujo::OtroActivo)
+        ]
+    );
+    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(
+        &m.puente, era, &m.arena, &flujos, &entradas,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        vec![
+            (9001, RegistroDeFlujo::Repetido),
+            (9002, RegistroDeFlujo::Repetido)
+        ],
+        "replay"
+    );
     assert_eq!(flujos.lock().unwrap().neto_incierto(), -35.0);
     // Relevo a OTRA cuenta: la respuesta de la era anterior no registra; la del sucesor, con la
     // cuenta nueva, se rechaza por ambito (el registro sigue siendo de la cuenta 1).
     let era_cuenta_1 = m.puente.era();
     let _ = relevo_k(&m, 2);
-    assert!(quantum_engine::host_oms::registrar_flujos_externos_de_era(&m.puente, era_cuenta_1, &m.arena, &flujos, &entradas).is_none());
-    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(&m.puente, m.puente.era(), &m.arena, &flujos, &entradas).unwrap();
-    assert!(r.iter().all(|(_, x)| *x == RegistroDeFlujo::OtroAmbito), "otra cuenta mezclo flujos: {r:?}");
-    assert_eq!(flujos.lock().unwrap().origen_de_la_caida(), OrigenDeLaCaida::FlujoIncierto, "el retiro se etiqueto como perdida de mercado");
+    assert!(quantum_engine::host_oms::registrar_flujos_externos_de_era(
+        &m.puente,
+        era_cuenta_1,
+        &m.arena,
+        &flujos,
+        &entradas
+    )
+    .is_none());
+    let r = quantum_engine::host_oms::registrar_flujos_externos_de_era(
+        &m.puente,
+        m.puente.era(),
+        &m.arena,
+        &flujos,
+        &entradas,
+    )
+    .unwrap();
+    assert!(
+        r.iter().all(|(_, x)| *x == RegistroDeFlujo::OtroAmbito),
+        "otra cuenta mezclo flujos: {r:?}"
+    );
+    assert_eq!(
+        flujos.lock().unwrap().origen_de_la_caida(),
+        OrigenDeLaCaida::FlujoIncierto,
+        "el retiro se etiqueto como perdida de mercado"
+    );
 }

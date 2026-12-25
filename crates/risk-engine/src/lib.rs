@@ -40,7 +40,6 @@ pub mod drgt_massive_gravity;
 pub mod envio;
 pub mod evidence;
 // DEMO-B: perdida diaria derivada (presupuesto puro, ancla del dia y latch).
-pub mod perdida_diaria;
 pub mod fisher_rao_amari_manifold;
 pub mod freno_estrategia;
 pub mod gromov_symplectic_barrier;
@@ -49,9 +48,10 @@ pub mod hayden_preskill_scrambling;
 pub mod hodge;
 pub mod holographic_lloyd_complexity;
 pub mod kelly;
+pub mod perdida_diaria;
 // WB-5 (OBL-4): el Kelly legado, intacto; `kelly` lo reexporta.
-pub mod kelly_legado;
 pub mod kelly_envelope;
+pub mod kelly_legado;
 pub mod kerr_newman_black_hole;
 pub mod leverage_matrix;
 pub mod lindblad_master_decoherence;
@@ -645,9 +645,39 @@ pub struct MedidaOrden {
     /// (`kelly_fraction` de esta evaluación, tras el tope del gen y la ruina).
     f_lh04: f64,
     f_legado: f64,
+    /// WB-5 al abrir. None = no se midió, Some(0) = decidió no apostar.
+    f_encogida: Option<f64>,
     /// CL-164 — la pérdida al stop por unidad de nocional, con la fricción
     /// conocida al entrar (SL + c): la unidad de R del libro de la sombra.
     perdida_al_stop: f64,
+}
+
+impl MedidaOrden {
+    /// Fija la última WB-5 de esta moneda una vez admitida la apertura.
+    /// El tope y R usan la misma unidad de pérdida, incluida la fricción.
+    pub fn con_kelly_encogido(
+        mut self,
+        anterior: Option<(u64, f64, f64)>,
+        generacion_simbolos: u64,
+        cierres: usize,
+        nocional_admitido: f64,
+        capital: f64,
+    ) -> Self {
+        self.f_encogida = anterior.and_then(|(generacion, n, f)| {
+            if generacion != generacion_simbolos
+                || cierres < 3
+                || n != cierres as f64
+                || !(0.0..=1.0).contains(&f)
+                || !(nocional_admitido.is_finite() && nocional_admitido > 0.0)
+                || !(capital.is_finite() && capital > 0.0)
+            {
+                return None;
+            }
+            let tope = nocional_admitido * self.perdida_al_stop / capital;
+            (tope.is_finite() && tope > 0.0).then_some(f.min(tope))
+        });
+        self
+    }
 }
 
 impl RiskEngine {
@@ -781,7 +811,8 @@ impl RiskEngine {
 
     /// CL-164 — libro prequencial de crecimiento logarítmico de las reglas de
     /// tamaño sobre la MISMA secuencia de operaciones: LH-04, el Kelly legado
-    /// y el mínimo de las dos. Con R = retorno neto / (SL + c), una apuesta f
+    /// y el mínimo de las dos. WB-5 tiene contador propio porque puede faltar
+    /// en la apertura. Con R = retorno neto / (SL + c), una apuesta f
     /// multiplica el capital por 1 + f·R; el libro suma ln(1 + f·R) por
     /// moneda, sin llevar nunca un NaN ni un infinito al registro. No
     /// dimensiona nada. `retorno_neto` es el PnL neto del cierre sobre su
@@ -847,7 +878,14 @@ impl RiskEngine {
                 m.f_lh04.min(m.f_legado),
             ),
         ];
-        for (clave_logw, clave_ruina, f) in reglas {
+        let encogida = m.f_encogida.map(|f| {
+            (
+                "sombra_kelly_logw_encogida",
+                "sombra_kelly_ruina_encogida",
+                f,
+            )
+        });
+        for (clave_logw, clave_ruina, f) in reglas.into_iter().chain(encogida) {
             if arena
                 .registry
                 .get_for_coin_strict(m.coin_id, clave_ruina)
@@ -875,17 +913,17 @@ impl RiskEngine {
                 .unwrap_or(0.0);
             arena.registry.set_for_coin(m.coin_id, clave, previo + x);
         }
-        match arena
-            .registry
-            .get_for_coin_strict(m.coin_id, "sombra_kelly_n")
-        {
-            None => arena
-                .registry
-                .set_for_coin(m.coin_id, "sombra_kelly_n", 1.0),
+        if encogida.is_some() {
+            Self::contar_cierre_sombra(arena, m.coin_id, "sombra_kelly_n_encogida");
+        }
+        Self::contar_cierre_sombra(arena, m.coin_id, "sombra_kelly_n");
+    }
+
+    fn contar_cierre_sombra(arena: &GlobalArena, coin_id: usize, clave: &str) {
+        match arena.registry.get_for_coin_strict(coin_id, clave) {
+            None => arena.registry.set_for_coin(coin_id, clave, 1.0),
             Some(n) if Self::contador_sombra_valido(n) => {
-                arena
-                    .registry
-                    .set_for_coin(m.coin_id, "sombra_kelly_n", n + 1.0)
+                arena.registry.set_for_coin(coin_id, clave, n + 1.0)
             }
             // CL-171: un contador corrupto se queda como está.
             Some(_) => {}
@@ -958,7 +996,17 @@ impl RiskEngine {
             media("sombra_kelly_suma_r"),
             media("sombra_kelly_suma_r2")
         );
-        for regla in ["lh04", "legado", "min"] {
+        for regla in ["lh04", "legado", "min", "encogida"] {
+            if regla == "encogida" {
+                let observadas = leer("sombra_kelly_n_encogida");
+                if !Self::contador_sombra_valido(observadas) || !n_valido || observadas > n {
+                    linea.push_str(
+                        ",\"n_encogida\":null,\"logw_encogida\":null,\"ruina_encogida\":null",
+                    );
+                    continue;
+                }
+                linea.push_str(&format!(",\"n_encogida\":{observadas}"));
+            }
             let ruina = leer(&format!("sombra_kelly_ruina_{regla}")) > 0.0;
             let logw = if ruina {
                 f64::NEG_INFINITY
@@ -1117,7 +1165,11 @@ impl RiskEngine {
                 return rej(REJ_DRAWDOWN);
             }
             let capital_freno = vista.equity;
-            self.peak_capital = if capital_freno.is_finite() { vista.pico.max(capital_freno) } else { vista.pico };
+            self.peak_capital = if capital_freno.is_finite() {
+                vista.pico.max(capital_freno)
+            } else {
+                vista.pico
+            };
             capital_freno
         } else {
             self.peak_capital = crate::drawdown::registrar_pico(
@@ -1125,7 +1177,7 @@ impl RiskEngine {
                 capital_freno.max(self.peak_capital),
             );
             capital_freno
-        };        // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
+        }; // U-3: los picos espejo scalp/swing (sin lectores) extirpados.
 
         // CL-133 (B2): con el pico guardado ilegible no se sabe cuánto se ha
         // caído; no entran posiciones nuevas (fail-closed, como CL-108f).
@@ -2934,6 +2986,7 @@ impl RiskEngine {
                     .then_some((ganancia, perdida)),
                 f_lh04: no_negativa(lh04_f_efectiva),
                 f_legado: no_negativa(kelly_fraction),
+                f_encogida: None,
                 perdida_al_stop: sl_pct + roundtrip_fee,
             });
         }

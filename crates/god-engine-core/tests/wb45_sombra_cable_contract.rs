@@ -42,8 +42,14 @@ fn indice_wb5(uso: &str) -> Option<&str> {
 fn wb4_el_nucleo_solo_escribe_en_el_libro() {
     let permitidos = [
         ("pub mod libro_decisiones;", 1),
-        ("pub libro_decisiones: libro_decisiones::LibroDecisiones,", 1),
-        ("libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),", 1),
+        (
+            "pub libro_decisiones: libro_decisiones::LibroDecisiones,",
+            1,
+        ),
+        (
+            "libro_decisiones: libro_decisiones::LibroDecisiones::new(n_coins),",
+            1,
+        ),
         ("if self.libro_decisiones.observar(", 1),
         ("self.libro_decisiones.avisar(self.trazas_diagnosticas);", 2),
         ("let _ = self.libro_decisiones.registrar_vetada(", 2),
@@ -62,7 +68,11 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
         );
     }
     for (p, veces) in permitidos {
-        assert_eq!(usos.iter().filter(|u| u.starts_with(p)).count(), veces, "`{p}`");
+        assert_eq!(
+            usos.iter().filter(|u| u.starts_with(p)).count(),
+            veces,
+            "`{p}`"
+        );
     }
     // Nada del libro llega a la p de la orden: la p calibrada sale de los
     // calibradores vivos, como en C3.
@@ -76,16 +86,27 @@ fn wb4_el_nucleo_solo_escribe_en_el_libro() {
         "self.calibrator_by_coin[coin_id].calibrate_at(raw_confidence_score,event_time_ms)"
     ));
     assert!(nucleo.contains(".calibrate_at(raw_confidence_score,event_time_ms)};calibrated_intent.win_probability=cal_prob;"));
-    assert!(!nucleo.contains("p_sombra("), "el núcleo no consulta la p en sombra");
+    assert!(
+        !nucleo.contains("p_sombra("),
+        "el núcleo no consulta la p en sombra"
+    );
     assert!(!nucleo.contains(".diagnostico()"), "ni su diagnóstico");
     // El libro no toca los calibradores vivos ni el registro.
     let libro = sin_espacios(LIBRO);
-    for prohibido in ["calibrator_by_coin", "confidence_calibrator", "registry", "arena"] {
-        assert!(!libro.contains(prohibido), "libro_decisiones.rs usa `{prohibido}`");
+    for prohibido in [
+        "calibrator_by_coin",
+        "confidence_calibrator",
+        "registry",
+        "arena",
+    ] {
+        assert!(
+            !libro.contains(prohibido),
+            "libro_decisiones.rs usa `{prohibido}`"
+        );
     }
 }
 
-/// El f encogido se calcula junto al legado y SÓLO se registra: el
+/// El f encogido se calcula junto al legado y solo se mide. El
 /// `kelly_fraction` que se guarda sigue siendo el de `calculate_kelly_fraction`
 /// y nadie lee las claves `sombra_wb5_*`.
 #[test]
@@ -100,11 +121,18 @@ fn wb5_el_f_encogido_solo_se_registra() {
     let sombra = nucleo
         .find("letsombra_wb5=risk_engine::kelly::kelly_con_encogimiento(")
         .expect("la sombra se calcula en el cierre");
-    assert!(legado < guarda && guarda < sombra, "la sombra va después de guardar el legado");
+    assert!(
+        legado < guarda && guarda < sombra,
+        "la sombra va después de guardar el legado"
+    );
     assert_eq!(nucleo.matches("kelly_con_encogimiento(").count(), 1);
-    assert_eq!(nucleo.matches(".kelly_fraction.store(").count(), 1, "un solo escritor de kelly_fraction");
-    // `sombra_wb5` y `f_sombra_wb5` sólo van al registro y al log. Las
-    // líneas de la tabla de índices de REG1 (`"sombra_wb5_<n>" => Some(<i>),`)
+    assert_eq!(
+        nucleo.matches(".kelly_fraction.store(").count(),
+        1,
+        "un solo escritor de kelly_fraction"
+    );
+    // Solo se admite una copia de la f para la medida de la siguiente entrada.
+    // Las líneas de la tabla de índices de REG1 (`"sombra_wb5_<n>" => Some(<i>),`)
     // sólo asocian cada clave a su posición fija; se admiten exactamente
     // las 5 claves esperadas y ninguna otra forma.
     const INDICES_WB5: [&str; 5] = [
@@ -124,8 +152,10 @@ fn wb5_el_f_encogido_solo_se_registra() {
             indices_wb5.push(nombre);
             continue;
         }
-        let permitido = uso.starts_with("let sombra_wb5 = risk_engine::kelly::kelly_con_encogimiento(")
+        let permitido = uso
+            .starts_with("let sombra_wb5 = risk_engine::kelly::kelly_con_encogimiento(")
             || uso.starts_with("let f_sombra_wb5 = sombra_wb5.f_ajustada * koopman_dampener;")
+            || uso == "self.ultima_wb5[coin_id] = Some((sym_gen, n_wb5, f_sombra_wb5));"
             || uso.starts_with("(\"sombra_wb5_")
             || uso.starts_with("sombra_wb5.")
             || uso.starts_with("f_sombra_wb5,");
@@ -139,9 +169,58 @@ fn wb5_el_f_encogido_solo_se_registra() {
     );
     for fuente in [NUCLEO, RIESGO] {
         let f = sin_espacios(fuente);
-        assert!(!f.contains("get_for_coin_strict(coin_id,\"sombra_wb5"), "nadie lee sombra_wb5_*");
-        assert!(!f.contains("get_for_coin_or(coin_id,\"sombra_wb5"), "nadie lee sombra_wb5_*");
+        assert!(
+            !f.contains("get_for_coin_strict(coin_id,\"sombra_wb5"),
+            "nadie lee sombra_wb5_*"
+        );
+        assert!(
+            !f.contains("get_for_coin_or(coin_id,\"sombra_wb5"),
+            "nadie lee sombra_wb5_*"
+        );
     }
+}
+
+#[test]
+fn wb5_una_sola_lectura_al_abrir_y_solo_la_medida_al_cerrar() {
+    let nucleo = sin_espacios(NUCLEO);
+    let riesgo = sin_espacios(RIESGO);
+    let estado = sin_espacios(include_str!("../src/estado_aprendido.rs"));
+    assert_eq!(
+        nucleo.matches("ultima_wb5").count(),
+        4,
+        "campo, inicio, escritura y lectura"
+    );
+    assert!(nucleo.contains("ultima_wb5:vec![None;n_coins],"));
+    assert!(nucleo.contains("self.ultima_wb5[coin_id]=Some((sym_gen,n_wb5,f_sombra_wb5));"));
+    let apertura = nucleo.find("if!target_pos.open_with_tau_and_fee(").unwrap();
+    let toma = nucleo
+        .find("self.risk_engine.tomar_medida_validada(coin_id)")
+        .unwrap();
+    let lectura = nucleo
+        .find(concat!(
+            "medida:medida.con_kelly_encogido(self.ultima_wb5[coin_id],sym_gen,",
+            "coin.metrics.trade_count.load(Ordering::Relaxed),",
+            "nominal_size.min(qty*real_entry_price),capital_de_la_decision.unwrap_or(f64::NAN),)"
+        ))
+        .unwrap();
+    assert!(apertura < toma && toma < lectura);
+    assert_eq!(estado.matches("ultima_wb5").count(), 2);
+    assert_eq!(estado.matches("self.ultima_wb5.fill(None);").count(), 2);
+    assert!(nucleo.contains(
+        "risk_engine::RiskEngine::registrar_sombra_kelly(&self.arena,&m.medida,realized_ret,)"
+    ));
+    assert_eq!(
+        riesgo.matches(".f_encogida").count(),
+        2,
+        "asignación y lectura"
+    );
+    assert_eq!(riesgo.matches("m.f_encogida").count(), 1);
+    assert!(riesgo.contains("letencogida=m.f_encogida.map("));
+    assert!(riesgo.contains("for(clave_logw,clave_ruina,f)inreglas.into_iter().chain(encogida)"));
+    assert!(
+        !riesgo.contains("sombra_wb5"),
+        "sin releer la publicación al cierre"
+    );
 }
 
 /// LH-04 (la ruta viva del tamaño) y la ruta nueva comparten la cota de
@@ -150,5 +229,8 @@ fn wb5_el_f_encogido_solo_se_registra() {
 fn wb5_lh04_usa_la_cota_de_wilson_unica() {
     let riesgo = sin_espacios(RIESGO);
     assert!(riesgo.contains("letp_lcb=crate::evidence::wilson_lcb(lh04_wr,n,z_lcb_lh04);"));
-    assert!(!riesgo.contains("letcentro="), "sin una segunda copia de Wilson en LH-04");
+    assert!(
+        !riesgo.contains("letcentro="),
+        "sin una segunda copia de Wilson en LH-04"
+    );
 }
