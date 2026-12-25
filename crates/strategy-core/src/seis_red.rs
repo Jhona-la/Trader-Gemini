@@ -1,9 +1,9 @@
-//! La tercera clase de modelo de la cartera: por plazo, la misma red neuronal entrenada desde tres
-//! arranques distintos, y la media de las tres. Dos capas ocultas de 64 y 32.
+//! La tercera clase de modelo de la cartera: por plazo, la misma red neuronal entrenada desde diez
+//! arranques distintos, y la media de todas. Dos capas ocultas de 64 y 32.
 //!
 //! Aprende como `MLPRegressor` de scikit-learn, que es con lo que se midió (PREREGISTRO_REDES.md, Consejo,
-//! 24 dic 2026): Adam, error cuadrático, lotes de 8.192 y ocho pasadas. El azar es otro, así que los
-//! números no salen idénticos.
+//! 24 dic 2026): Adam, error cuadrático, lotes de 8.192 y ocho pasadas. Con tres arranques, cambiar el azar
+//! cambiaba la mitad del resultado; por eso son diez.
 
 use crate::cartera_seis::MEDIDAS;
 
@@ -17,7 +17,7 @@ const W3: usize = B2 + B;
 const B3: usize = W3 + B;
 const NUMEROS: usize = B3 + 1;
 
-const ARRANQUES: u64 = 3;
+const ARRANQUES: u64 = 10;
 const PASADAS: usize = 8;
 const LOTE: usize = 8192;
 const RITMO: f32 = 1e-3;
@@ -117,6 +117,10 @@ impl Redes {
     /// Una fila por etiqueta, como `seis_entrena::entrena`. Cada arranque va en su hilo: el resultado no
     /// depende de cuántos núcleos haya.
     pub fn entrena(x: &[f32], y: &[f32]) -> Result<Self, &'static str> {
+        Self::con(ARRANQUES, x, y)
+    }
+
+    fn con(arranques: u64, x: &[f32], y: &[f32]) -> Result<Self, &'static str> {
         let n = y.len();
         if n == 0 || u32::try_from(n).is_err() || n.checked_mul(MEDIDAS) != Some(x.len()) {
             return Err("se necesita una fila de medidas por etiqueta");
@@ -137,7 +141,7 @@ impl Redes {
         };
         let comun = &modelo;
         let redes = std::thread::scope(|s| {
-            let hilos: Vec<_> = (1..=ARRANQUES)
+            let hilos: Vec<_> = (1..=arranques)
                 .map(|semilla| s.spawn(move || comun.ajusta(x, y, Azar(semilla))))
                 .collect();
             hilos
@@ -207,6 +211,7 @@ impl Redes {
         let mut pon = |x: &[f32]| x.iter().for_each(|v| destino.extend(v.to_le_bytes()));
         pon(&self.media);
         pon(&self.desvio);
+        pon(&[self.redes.len() as f32]);
         self.redes.iter().for_each(|p| pon(p));
     }
 
@@ -216,10 +221,12 @@ impl Redes {
         let mut varios = |n: usize| (0..n).map(|_| uno()).collect::<Option<Vec<f32>>>();
         let media = varios(MEDIDAS)?.try_into().ok()?;
         let desvio: [f32; MEDIDAS] = varios(MEDIDAS)?.try_into().ok()?;
-        let redes = (0..ARRANQUES)
+        let cuantas = varios(1)?[0] as u32;
+        let redes = (0..cuantas)
             .map(|_| varios(NUMEROS))
             .collect::<Option<_>>()?;
-        desvio.iter().all(|d| *d > 0.0).then_some(Self {
+        let bien = cuantas > 0 && desvio.iter().all(|d| *d > 0.0);
+        bien.then_some(Self {
             media,
             desvio,
             redes,
@@ -239,7 +246,7 @@ pub(crate) fn que_repite(k: usize, signo: f32) -> Redes {
     Redes {
         media: [0.0; MEDIDAS],
         desvio: [1.0; MEDIDAS],
-        redes: vec![p; ARRANQUES as usize],
+        redes: vec![p; 2],
     }
 }
 
@@ -285,7 +292,7 @@ mod pruebas {
         let verdad = |x: &[f32; MEDIDAS]| 3.0 * x[4] * x[9] + 0.5 * x[20];
         let y: Vec<f32> = filas.iter().map(|x| verdad(x) + azar.parejo()).collect();
         let x: Vec<f32> = filas.iter().flatten().copied().collect();
-        let r = Redes::entrena(&x, &y).unwrap();
+        let r = Redes::con(2, &x, &y).unwrap();
         let nuevas: Vec<_> = (0..4000).map(|_| fila(&mut azar)).collect();
         let (mut falta, mut todo) = (0.0, 0.0);
         for x in &nuevas {
@@ -294,20 +301,22 @@ mod pruebas {
             todo += v * v;
         }
         assert!(falta < 0.5 * todo, "deja sin explicar {}", falta / todo);
-        assert_eq!(r, Redes::entrena(&x, &y).unwrap(), "no es repetible");
+        assert_eq!(r, Redes::con(2, &x, &y).unwrap(), "no es repetible");
 
         let mut b = Vec::new();
         r.escribe(&mut b);
-        assert_eq!(b.len(), 4 * (2 * MEDIDAS + 3 * NUMEROS));
+        assert_eq!(b.len(), 4 * (2 * MEDIDAS + 1 + 2 * NUMEROS));
         let lee = |b: &[u8]| {
-            let mut n = b.chunks_exact(4);
-            Redes::lee(|| Some(f32::from_le_bytes(n.next()?.try_into().ok()?)))
+            let mut n = b.as_chunks::<4>().0.iter();
+            Redes::lee(|| Some(f32::from_le_bytes(*n.next()?)))
         };
         assert_eq!(lee(&b).as_ref(), Some(&r));
         assert!(lee(&b[..b.len() - 4]).is_none(), "cortado");
         for (donde, malo) in [
             (MEDIDAS, 0.0f32),
-            (2 * MEDIDAS + B1, f32::MAX),
+            (2 * MEDIDAS, 0.0),
+            (2 * MEDIDAS, 3.0),
+            (2 * MEDIDAS + 1 + B1, f32::MAX),
             (0, f32::NAN),
         ] {
             let mut b = b.clone();
