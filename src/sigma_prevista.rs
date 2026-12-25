@@ -45,6 +45,16 @@ pub fn en_anclas(velas: &[Option<VelasHora>], ultima_ms: u64) -> Vec<Option<[f64
         .collect()
 }
 
+/// Deja cada previsión con la hora en que cerró su última vela, no con la de ahora: si Binance obligó a
+/// esperar, lo viejo caduca cuando le toca.
+fn publicar(arena: &GlobalArena, sigmas: &[Option<[f64; 3]>], ultima_ms: u64) {
+    for (moneda, s) in arena.coins.iter().zip(sigmas) {
+        if let Some(s) = s {
+            moneda.publicar_sigma_prevista(*s, ultima_ms + HORA_MS);
+        }
+    }
+}
+
 /// Pide, prevé y publica cada hora. No acaba.
 pub async fn cada_hora(arena: Arc<GlobalArena>, simbolos: Vec<String>, base: &'static str) {
     let Some(cliente) = data_pipeline::http_cliente::cliente_compartido() else {
@@ -79,11 +89,7 @@ pub async fn cada_hora(arena: Arc<GlobalArena>, simbolos: Vec<String>, base: &'s
         }
         velas.resize_with(simbolos.len(), || None);
         let sigmas = en_anclas(&velas, ultima);
-        for (moneda, s) in arena.coins.iter().zip(&sigmas) {
-            if let Some(s) = s {
-                moneda.publicar_sigma_prevista(*s, reloj());
-            }
-        }
+        publicar(&arena, &sigmas, ultima);
         let hay = sigmas.iter().flatten().count();
         println!(
             "📏 [SIGMA] movimiento previsto de {hay} de {} monedas",
@@ -133,6 +139,22 @@ mod tests {
             a[0] < a[1] && a[1] < a[2],
             "más tiempo, más recorrido: {a:?}"
         );
+    }
+
+    /// Tras una espera larga, las velas de hace horas no pasan por recientes.
+    #[test]
+    fn la_prevision_caduca_desde_su_vela() {
+        use quantum_arena::state::SIGMA_PREVISTA_VIDA_MS;
+        let arena = GlobalArena::build_in_own_stack(100.0);
+        let ultima = 500 * HORA_MS;
+        publicar(&arena, &[Some([0.008, 0.016, 0.032])], ultima);
+        let vence = ultima + HORA_MS + SIGMA_PREVISTA_VIDA_MS;
+        let leida = |t| arena.coins[0].sigma_prevista_en_ancla(5, t);
+        assert_eq!((leida(vence), leida(vence + 1)), (0.016, 0.0));
+        assert_eq!(arena.coins[1].sigma_prevista_en_ancla(5, vence), 0.0);
+        // dos vueltas seguidas de 100 monedas caben en su vida: perder una hora no la apaga
+        let siguiente = ultima + 3 * HORA_MS + MARGEN_MS + 100 * 2 * RESPIRO.as_millis() as u64;
+        assert!(siguiente < vence, "{siguiente} {vence}");
     }
 
     #[test]

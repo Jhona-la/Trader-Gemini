@@ -406,8 +406,9 @@ pub mod estudio2 {
         u64::try_from(acc).unwrap_or(u64::MAX)
     }
 
-    /// Tope de bloques enumerables con máscaras de 32 bits.
-    pub const S_MAXIMO: usize = 30;
+    /// Tope de bloques: 16 son 12 870 repartos, el tamaño del artículo original y del diseño v2. Con 30
+    /// serían 155 millones, y cada uno evalúa todos los candidatos: la compuerta no acabaría.
+    pub const S_MAXIMO: usize = 16;
 
     /// Máscaras de bloques IS de las combinaciones dirigidas de S/2 bloques,
     /// en orden ascendente; el OOS es el complemento (diseño v2:65).
