@@ -1,6 +1,7 @@
 // Ajusta un plazo de la cartera de seis con las filas ya seleccionadas.
 // Llamar a `entrena` por separado para 12, 24 y 72 h y pasar los tres resultados a `escribe`.
 
+use crate::seis_red::Redes;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::thread;
@@ -34,6 +35,8 @@ pub struct Modelo {
     pub base: f64,
     /// Raíz en el índice cero. Las hojas ya llevan el factor 0,03.
     pub arboles: Vec<Vec<Nodo>>,
+    /// Se entrenan aparte, con [`Redes::entrena`] y las mismas filas.
+    pub redes: Option<Redes>,
 }
 
 /// Una fila por etiqueta finita, sin fechas ni cabecera. No modifica ni retiene las entradas.
@@ -59,6 +62,7 @@ pub fn entrena(x: &[f32], y: &[f32], hilos: usize) -> Result<Modelo, &'static st
         lineal,
         base,
         arboles,
+        redes: None,
     })
 }
 
@@ -666,9 +670,14 @@ fn bosque(x: &[f32], y: &[f32], base: f64, hilos: usize) -> Result<Vec<Vec<Nodo>
 /// Escribe un SEIS1 completo en un archivo abierto o en un búfer, en orden 12, 24 y 72 h.
 /// Valida y arma todos los bytes antes de la primera escritura al destino.
 pub fn escribe(mut destino: impl Write, plazos: [&Modelo; 3]) -> io::Result<()> {
-    let invalido = || io::Error::new(io::ErrorKind::InvalidInput, "modelo incompatible con SEIS1");
+    let invalido = || io::Error::new(io::ErrorKind::InvalidInput, "modelo incompatible con SEIS");
     let mut datos = Vec::new();
-    datos.extend_from_slice(b"SEIS1\0\0\0");
+    // con redes en los tres plazos es SEIS2; en unos sí y en otros no, un error
+    datos.extend_from_slice(match plazos.map(|m| m.redes.is_some()) {
+        [true, true, true] => b"SEIS2\0\0\0",
+        [false, false, false] => b"SEIS1\0\0\0",
+        _ => return Err(invalido()),
+    });
     datos.extend_from_slice(&(MEDIDAS as u32).to_le_bytes());
     datos.extend_from_slice(&100_u32.to_le_bytes());
     for (&horas, modelo) in PLAZOS.iter().zip(plazos) {
@@ -703,6 +712,9 @@ pub fn escribe(mut destino: impl Write, plazos: [&Modelo; 3]) -> io::Result<()> 
                 datos.extend_from_slice(&nodo.menor.to_le_bytes());
                 datos.extend_from_slice(&nodo.mayor.to_le_bytes());
             }
+        }
+        if let Some(redes) = &modelo.redes {
+            redes.escribe(&mut datos);
         }
     }
     destino.write_all(&datos)
@@ -887,6 +899,7 @@ mod pruebas {
             lineal,
             base,
             arboles,
+            redes: None,
         }
     }
 
@@ -905,6 +918,25 @@ mod pruebas {
         assert_eq!(lee_plazo(&mut entrada, 24), b);
         assert_eq!(lee_plazo(&mut entrada, 72), c);
         assert!(entrada.is_empty());
+    }
+
+    #[test]
+    fn con_redes_en_los_tres_plazos_o_en_ninguno() {
+        let redes = Redes::lee(|| Some(1.0));
+        let sin = escalon(500, 500);
+        let con = Modelo {
+            redes: redes.clone(),
+            ..escalon(500, 500)
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        escribe(&mut a, [&sin; 3]).unwrap();
+        escribe(&mut b, [&con; 3]).unwrap();
+        assert_eq!(b[..8], *b"SEIS2\0\0\0");
+        let mut una = Vec::new();
+        redes.unwrap().escribe(&mut una);
+        assert_eq!(b.len(), a.len() + 3 * una.len());
+        assert!(b.ends_with(&una));
+        assert!(escribe(&mut Vec::new(), [&con, &sin, &con]).is_err());
     }
 
     #[test]

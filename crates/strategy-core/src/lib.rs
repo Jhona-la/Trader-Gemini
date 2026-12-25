@@ -8,6 +8,7 @@ pub mod momentum_booster;
 pub mod multivariate_coint;
 pub mod prueba_reversion;
 pub mod seis_entrena;
+pub mod seis_red;
 pub mod stat_arb;
 pub mod types;
 pub mod vecm_arbitrage;

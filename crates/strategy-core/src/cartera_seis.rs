@@ -4,10 +4,13 @@
 //! Tres plazos (12, 24 y 72 horas) por dos clases de modelo (lineal y árboles) sobre [`MEDIDAS`] medidas de
 //! velas de una hora. Reglas selladas antes de mirar: PREREGISTRO_TODAS.md; examen en datos que no vio:
 //! RESULTADO_RESERVA_SEIS.md (Consejo, 24 dic 2026). Los pesos los escribe scripts/seis_exporta.py cada
-//! trimestre.
+//! trimestre. Un archivo SEIS2 trae además la tercera clase, las redes de [`crate::seis_red`]: entonces son
+//! nueve modelos, todos con el mismo peso (PREREGISTRO_REDES.md).
 //!
 //! Sin memoria: la forma sale entera de las últimas [`HORAS`] velas cerradas, así que un reinicio no la
 //! cambia. Sólo calcula cuánto debe haber de cada moneda; no manda órdenes.
+
+use crate::seis_red::Redes;
 
 /// Velas de una hora que pide [`Seis::objetivo`]: dos peticiones de 1500 a Binance.
 pub const HORAS: usize = 3000;
@@ -303,9 +306,19 @@ struct Plazo {
     lineal: [f64; MEDIDAS + 1],
     base: f64,
     arboles: Vec<Vec<Nodo>>,
+    redes: Option<Redes>,
 }
 
 impl Plazo {
+    /// Lo que dice cada modelo de cada moneda.
+    fn notas(&self, dentro: &[(usize, f64, [f64; MEDIDAS])]) -> Vec<Vec<f64>> {
+        let una =
+            |nota: &dyn Fn(&[f64; MEDIDAS]) -> f64| dentro.iter().map(|d| nota(&d.2)).collect();
+        let mut notas = vec![una(&|x| self.recta(x)), una(&|x| self.bosque(x))];
+        notas.extend(self.redes.as_ref().map(|r| una(&|x| r.nota(x))));
+        notas
+    }
+
     fn recta(&self, x: &[f64; MEDIDAS]) -> f64 {
         x.iter().zip(&self.lineal).map(|(a, b)| a * b).sum::<f64>() + self.lineal[MEDIDAS]
     }
@@ -324,7 +337,7 @@ impl Plazo {
     }
 }
 
-/// Los seis modelos de un trimestre.
+/// Los modelos de un trimestre: seis, o nueve si el archivo trae redes.
 #[derive(Clone, Debug)]
 pub struct Seis {
     plazos: Vec<Plazo>,
@@ -360,7 +373,12 @@ impl Seis {
     /// Lee cartera_seis.bin. `None` si está cortado, si es de otra versión o si un árbol no termina.
     pub fn lee(datos: &[u8]) -> Option<Self> {
         let mut l = Lector(datos);
-        if l.trae::<8>()? != *b"SEIS1\0\0\0" || l.u32()? != MEDIDAS || l.u32()? != PUESTOS {
+        let con_redes = match &l.trae::<8>()? {
+            b"SEIS1\0\0\0" => false,
+            b"SEIS2\0\0\0" => true,
+            _ => return None,
+        };
+        if l.u32()? != MEDIDAS || l.u32()? != PUESTOS {
             return None;
         }
         let mut plazos = Vec::with_capacity(3);
@@ -404,27 +422,32 @@ impl Seis {
             if arboles.is_empty() {
                 return None;
             }
+            let redes = match con_redes {
+                true => Some(Redes::lee(|| l.f32())?),
+                false => None,
+            };
             plazos.push(Plazo {
                 decisiones: horas / PASO,
                 lineal,
                 base,
                 arboles,
+                redes,
             });
         }
         l.0.is_empty().then_some(Self { plazos })
     }
 
-    /// Cuánto de cada moneda respecto a las demás, sin tamaño: la media de los seis modelos, cada uno con
-    /// tantas decisiones pasadas como dura su plazo.
+    /// Cuánto de cada moneda respecto a las demás, sin tamaño: la media de los modelos, cada uno con tantas
+    /// decisiones pasadas como dura su plazo.
     fn forma(&self, series: &[Serie]) -> Vec<f64> {
         let mut w = vec![0.0; series.len()];
         let hondo = self.plazos.iter().map(|p| p.decisiones).max().unwrap_or(0);
         for atras in 0..hondo {
             let f = foto(series, HORAS - 1 - atras * PASO);
             for p in self.plazos.iter().filter(|p| atras < p.decisiones) {
-                let parte = 1.0 / (2 * self.plazos.len() * p.decisiones) as f64;
-                for nota in [Plazo::recta, Plazo::bosque] {
-                    let notas: Vec<f64> = f.dentro.iter().map(|d| nota(p, &d.2)).collect();
+                let modelos = p.notas(&f.dentro);
+                let parte = 1.0 / (modelos.len() * self.plazos.len() * p.decisiones) as f64;
+                for notas in modelos {
                     for (d, x) in f.dentro.iter().zip(reparte(&notas, &f)) {
                         w[d.0] += parte * x;
                     }
@@ -574,7 +597,13 @@ mod tests {
 
     /// Un archivo de modelos: la recta mira la medida `k` con el signo dado y el árbol, si pasa de cero.
     fn archivo(k: u8, signo: f64) -> Vec<u8> {
+        archivo_de(k, signo, signo, None)
+    }
+
+    /// Lo mismo con un signo para cada modelo. La red, si la hay, repite la medida tal cual.
+    fn archivo_de(k: u8, signo: f64, del_arbol: f64, de_la_red: Option<f32>) -> Vec<u8> {
         let mut b = b"SEIS1\0\0\0".to_vec();
+        b[4] = if de_la_red.is_some() { b'2' } else { b'1' };
         let u = |b: &mut Vec<u8>, x: u32| b.extend(x.to_le_bytes());
         u(&mut b, MEDIDAS as u32);
         u(&mut b, PUESTOS as u32);
@@ -589,8 +618,8 @@ mod tests {
             u(&mut b, 3);
             for (medida, valor, menor, mayor) in [
                 (k, 0.0, 1u16, 2u16),
-                (HOJA, -signo, 0, 0),
-                (HOJA, signo, 0, 0),
+                (HOJA, -del_arbol, 0, 0),
+                (HOJA, del_arbol, 0, 0),
             ] {
                 b.extend([medida, 0, 0, 0]);
                 b.extend(0.0f32.to_le_bytes());
@@ -598,8 +627,37 @@ mod tests {
                 b.extend(menor.to_le_bytes());
                 b.extend(mayor.to_le_bytes());
             }
+            if let Some(signo) = de_la_red {
+                crate::seis_red::que_repite(k.into(), signo).escribe(&mut b);
+            }
         }
         b
+    }
+
+    #[test]
+    fn la_red_vota_como_los_demas() {
+        let m = mercado();
+        let s = series(&m);
+        // la forma, sin el tamaño: con un modelo mudo el tope puede apretar distinto
+        let objetivo = |b: Vec<u8>| -> Vec<f64> {
+            let w = Seis::lee(&b).unwrap().objetivo(&s).unwrap();
+            let bruto: f64 = w.iter().map(|x| x.abs()).sum();
+            w.iter().map(|x| x / bruto).collect()
+        };
+        let cerca = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        // Sola, da lo mismo que la recta que mira esa medida: sólo cuenta el orden.
+        let recta = objetivo(archivo_de(16, 1.0, 0.0, None));
+        let red = objetivo(archivo_de(16, 0.0, 0.0, Some(1.0)));
+        assert!(recta.iter().any(|x| *x != 0.0) && cerca(&recta, &red));
+        // Contra la recta y con el mismo peso, se anulan y queda el árbol.
+        let arbol = objetivo(archivo_de(16, 0.0, 1.0, None));
+        assert!(cerca(
+            &arbol,
+            &objetivo(archivo_de(16, 1.0, 1.0, Some(-1.0)))
+        ));
+        assert!(!cerca(&arbol, &recta));
+        let b = archivo_de(16, 1.0, 1.0, Some(1.0));
+        assert!(Seis::lee(&b[..b.len() - 1]).is_none(), "red cortada");
     }
 
     #[test]
