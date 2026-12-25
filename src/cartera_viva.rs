@@ -67,6 +67,8 @@ pub struct Configuracion<'a> {
     pub estado: &'a Path,
     /// Cuando este archivo aparece se cierra todo y [`ejecutar`] termina.
     pub alto: &'a Path,
+    /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
+    pub hasta: Option<u64>,
     pub referencia: Option<(u64, f64)>,
 }
 
@@ -77,6 +79,7 @@ impl Default for Configuracion<'_> {
             base: TESTNET,
             estado: Path::new("cartera_viva.testnet.json"),
             alto: Path::new("cartera_viva.alto"),
+            hasta: None,
             referencia: None,
         }
     }
@@ -102,6 +105,21 @@ struct Reglas {
     limite: Filtro,
     mercado: Filtro,
     alta: u64,
+}
+
+trait Creible {
+    fn estrecho(&self) -> bool;
+    fn creible(&self, real: f64) -> bool;
+}
+
+impl Creible for Cotizacion {
+    fn estrecho(&self) -> bool {
+        self.venta <= self.compra * (1.0 + HUECO_MAXIMO)
+    }
+
+    fn creible(&self, real: f64) -> bool {
+        self.estrecho() && ((self.compra + self.venta) * 0.5 / real - 1.0).abs() <= LEJOS_DEL_REAL
+    }
 }
 
 /// El transporte nunca decide metas, reintentos de órdenes ni cierres.
@@ -206,6 +224,11 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
         }
         let s = simbolo(v)?;
         let r = match reglas(v) {
+            // Si el lote a mercado es menor que el de límite, un resto de dos unidades no se podría cerrar.
+            Ok(r) if r.limite.step_size != r.mercado.step_size => {
+                println!("CATALOGO se salta {s}: un lote para límite y otro para mercado");
+                continue;
+            }
             Ok(r) => r,
             Err(e) => {
                 println!("CATALOGO se salta {s}: {e}");
@@ -469,11 +492,7 @@ async fn calcular(
 ) -> Resultado<Objetivo> {
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let mut reglas = reglas.clone();
-    reglas.retain(|s, _| {
-        libros
-            .get(s)
-            .is_some_and(|l| l.venta <= l.compra * (1.0 + HUECO_MAXIMO))
-    });
+    reglas.retain(|s, _| libros.get(s).is_some_and(Creible::estrecho));
     let nombres = mas_dinero(&b.datos(Dato::Volumen).await?, &reglas, ultima)?;
     cache.retain(|s, _| nombres.contains(s));
     let candidatas = nombres.len();
@@ -487,7 +506,7 @@ async fn calcular(
             None => {
                 let real = cache[&s].serie().cierre[HORAS - 1];
                 let aqui = (libros[&s].compra + libros[&s].venta) * 0.5;
-                if (aqui / real - 1.0).abs() <= LEJOS_DEL_REAL {
+                if libros[&s].creible(real) {
                     utiles.push(s);
                 } else {
                     println!("FUERA {s}: en Testnet vale {aqui} y de verdad {real}");
@@ -570,6 +589,9 @@ struct Registro {
     diario: Diario,
     siguiente: u64,
     pendientes: Abiertas,
+    /// La cuenta tenía dos posiciones por moneda: al terminar se le devuelve.
+    #[serde(default)]
+    doble: bool,
 }
 
 impl Registro {
@@ -581,6 +603,7 @@ impl Registro {
                 diario: Diario::default(),
                 siguiente: 1,
                 pendientes: Abiertas::new(),
+                doble: false,
             },
             Err(e) => return Err(format!("lectura del estado: {e}")),
         };
@@ -695,6 +718,8 @@ struct Ronda {
     filtros: Vec<Reglas>,
     /// Con posición abierta pero ya sin cotizar: las liquida Binance y no paran a las demás.
     retiradas: BTreeSet<String>,
+    /// El precio de verdad con el que se decidió. Falta en lo que sólo se cierra.
+    reales: Vec<Option<f64>>,
     mesa: Mesa,
 }
 
@@ -766,6 +791,9 @@ impl Ronda {
                 minimo_usdt: r.limite.min_notional,
             })
             .collect();
+        let reales = (nombres.iter())
+            .map(|s| objetivo.pesos.get(s).map(|&(_, precio)| precio))
+            .collect();
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
         for (i, p) in con_banda(&actuales, &metas)
             .ok_or("banda inválida")?
@@ -794,6 +822,7 @@ impl Ronda {
             nombres,
             filtros,
             retiradas: fuera.into_iter().collect(),
+            reales,
             mesa,
         })
     }
@@ -827,11 +856,13 @@ impl Ronda {
     ) -> Vec<Mandato> {
         let mut precios = Vec::with_capacity(self.nombres.len());
         let mut notas = Vec::with_capacity(self.nombres.len());
-        for s in &self.nombres {
+        for (s, real) in self.nombres.iter().zip(&self.reales) {
             let c = libros
                 .get(s)
                 .copied()
                 .filter(|c| c.hora_ms <= ahora && ahora - c.hora_ms <= COTIZACION_VIEJA_MS)
+                // El libro de Testnet puede vaciarse o irse después de decidir: así no se opera.
+                .filter(|c| real.is_none_or(|x| c.creible(x)))
                 .unwrap_or(Cotizacion {
                     compra: f64::NAN,
                     venta: f64::NAN,
@@ -883,10 +914,13 @@ struct Pedido {
 }
 
 impl Pedido {
+    fn no_abre(&self) -> bool {
+        self.metodo != Metodo::Post || self.consulta.contains("&reduceOnly=true")
+    }
+
     fn puede_salir(&self, decision: u64, ahora: u64, libro: Option<Cotizacion>) -> bool {
         // La escritura duradera o una suspensión pudieron consumir la vigencia de la cotización.
-        self.metodo != Metodo::Post
-            || self.consulta.contains("&reduceOnly=true")
+        self.no_abre()
             || (ahora >= decision
                 && corte(ahora) == corte(decision)
                 && dia_utc(ahora) == dia_utc(decision)
@@ -1025,7 +1059,8 @@ fn interpretar(p: &Pedido, estado: u16, cuerpo: &str) -> Resultado<Respuesta> {
         let codigo = serde_json::from_str::<Value>(cuerpo)
             .ok()
             .and_then(|v| v["code"].as_i64());
-        if p.metodo == Metodo::Get && estado == 400 && codigo == Some(-2013) {
+        // -1121: la moneda ya no existe. Preguntar otra vez por su orden no la va a encontrar.
+        if p.metodo == Metodo::Get && estado == 400 && matches!(codigo, Some(-2013 | -1121)) {
             return Ok(Respuesta::Ausente);
         }
         if let (Metodo::Post, 400, Some(c)) = (p.metodo, estado, codigo) {
@@ -1199,7 +1234,7 @@ impl Gobernador {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(if estado == 418 { 300 } else { 60 });
+                .unwrap_or(if estado == 418 { 1_800 } else { 60 });
             self.pausa_hasta = self
                 .pausa_hasta
                 .max(ahora.saturating_add(espera.saturating_mul(1000)));
@@ -1343,23 +1378,47 @@ impl Testnet {
 
     /// El bot principal deja la cuenta con dos posiciones por moneda, larga y corta. Esta pieza lleva una.
     /// Binance no deja cambiarlo si hay algo abierto, así que nunca toca posiciones de otro.
-    async fn una_sola_posicion(&self) -> Resultado<()> {
-        let doble = |t: String| -> Resultado<bool> {
-            let v: Option<Value> = serde_json::from_str(&t).ok();
-            v.and_then(|v| v["dualSidePosition"].as_bool())
-                .ok_or_else(|| "modo de posición ilegible".into())
-        };
-        self.datos(Dato::Hora).await?;
-        if !doble(self.privada(MODO).await?)? {
+    /// Al terminar se deja como estaba.
+    async fn doble(&self) -> Resultado<bool> {
+        let v: Option<Value> = serde_json::from_str(&self.privada(MODO).await?).ok();
+        v.and_then(|v| v["dualSidePosition"].as_bool())
+            .ok_or_else(|| "modo de posición ilegible".into())
+    }
+
+    async fn poner_modo(&self, doble: bool) -> Resultado<()> {
+        if self.doble().await? == doble {
             return Ok(());
         }
-        let cambio = "dualSidePosition=false".to_owned();
+        let cambio = format!("dualSidePosition={doble}");
         self.leer(Peticion::privada(Metodo::Post, MODO, cambio)?)
             .await?;
-        if doble(self.privada(MODO).await?)? {
-            return Err("la cuenta sigue con dos posiciones por moneda".into());
+        if self.doble().await? != doble {
+            return Err("la cuenta no cambia de modo".into());
         }
-        println!("MODO una posición por moneda");
+        println!("MODO dos posiciones por moneda: {doble}");
+        Ok(())
+    }
+
+    /// La cuenta es para esta pieza sola. Una orden de otro puede abrir algo cuando ya no mira nadie.
+    async fn sin_ajenas(&self) -> Resultado<()> {
+        let texto = self.privada(ABIERTAS).await?;
+        let v: Value = serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?;
+        match filas(&v)?.len() - propias(&v)?.len() {
+            0 => Ok(()),
+            n => Err(format!("hay {n} órdenes de otro en la cuenta")),
+        }
+    }
+
+    /// Mira otra vez, ya parada: ni posiciones, ni órdenes de nadie, y el modo que tenía.
+    async fn despedir(&self, doble: bool) -> Resultado<()> {
+        self.datos(Dato::Hora).await?;
+        self.sin_ajenas().await?;
+        if !self.abiertas().await?.is_empty() || !self.cuenta(true).await?.posiciones.is_empty() {
+            return Err("quedan órdenes o posiciones".into());
+        }
+        if doble {
+            self.poner_modo(true).await?;
+        }
         Ok(())
     }
 
@@ -1661,7 +1720,8 @@ impl Motor {
                                     }
                                 ) && !p.esperado.is_some_and(|(_, q)| {
                                     libros.get(&p.simbolo).is_some_and(|l| {
-                                        q * l.compra >= r.filtros[i].mercado.min_notional
+                                        // Binance mide el mínimo con su precio de marca, no con el libro.
+                                        q * l.compra >= r.filtros[i].mercado.min_notional * 1.02
                                     })
                                 }) {
                                     r.mesa.parte(i, id, 0.0, false);
@@ -1895,24 +1955,42 @@ pub async fn ejecutar(
         return Ok(());
     }
     let b = Arc::new(Testnet::nueva(clave, secreto)?);
-    let mut nombre = config.estado.as_os_str().to_owned();
-    nombre.push(".lock");
+    let cuenta = sha256_hex(clave.as_bytes());
     if let Some(dir) = config.estado.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    // Uno por cuenta, no por carpeta: dos carteras con la misma clave comprarían dos veces.
     let bloqueo = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(Path::new(&nombre))
+        .open(std::env::temp_dir().join(format!("cartera_seis_{}.lock", &cuenta[..16])))
         .map_err(|e| format!("archivo de exclusión: {e}"))?;
     bloqueo
         .try_lock()
-        .map_err(|_| "estado ocupado o sin bloqueo exclusivo")?;
-    let registro = Registro::leer(config.estado, sha256_hex(clave.as_bytes()))?;
-    b.una_sola_posicion().await?;
-    vigilar(b, Arc::new(seis.clone()), registro, config).await
+        .map_err(|_| "ya hay otra cartera con esta cuenta")?;
+    let mut registro = Registro::leer(config.estado, cuenta)?;
+    b.datos(Dato::Hora).await?;
+    b.sin_ajenas().await?;
+    if b.doble().await? {
+        // Primero se apunta: si el cambio entra y la respuesta se pierde, al terminar se devuelve igual.
+        registro.doble = true;
+        registro.guardar(config.estado)?;
+        b.poner_modo(false).await?;
+    }
+    let doble = registro.doble;
+    vigilar(Arc::clone(&b), Arc::new(seis.clone()), registro, config).await?;
+    let mut intentos = 0;
+    while let Err(e) = b.despedir(doble).await {
+        eprintln!("sin despedir: {e}");
+        intentos += 1;
+        if intentos == 24 {
+            return Err(e);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    Ok(())
 }
 
 type Calculo = (Mapa<Historia>, Resultado<Objetivo>);
@@ -1978,7 +2056,11 @@ async fn vigilar<B: Bolsa>(
         }
 
         if Instant::now() >= sincronizar {
-            hora_valida = b.datos(Dato::Hora).await.is_ok();
+            let hora = b.datos(Dato::Hora).await;
+            if let Err(e) = &hora {
+                eprintln!("sin hora de Binance: {e}");
+            }
+            hora_valida = hora.is_ok();
             sincronizar = Instant::now() + Duration::from_secs(if hora_valida { 60 } else { 5 });
         }
         let t = b.ahora();
@@ -2063,13 +2145,14 @@ async fn vigilar<B: Bolsa>(
                 );
             }
         }
-        if config.alto.exists() {
+        let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
+        if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
                 return Ok(());
             }
             motor.registro.diario.liquidando = true;
         }
-        let pedidos = motor.decidir(Foto {
+        let mut pedidos = motor.decidir(Foto {
             ahora,
             cuenta: cuenta.as_ref(),
             objetivo: objetivo.as_ref(),
@@ -2079,8 +2162,21 @@ async fn vigilar<B: Bolsa>(
             confiable,
         })?;
         if guardado != motor.registro {
-            motor.registro.guardar(config.estado)?;
-            guardado = motor.registro.clone();
+            match motor.registro.guardar(config.estado) {
+                Ok(()) => guardado = motor.registro.clone(),
+                Err(e) => {
+                    // Sin diario no se abre nada más, pero lo abierto se quita y se cierra igual.
+                    eprintln!("{e}");
+                    motor.registro.diario.liquidando = true;
+                    let (salen, no): (Vec<_>, Vec<_>) =
+                        pedidos.into_iter().partition(Pedido::no_abre);
+                    for p in no {
+                        let t = origen.elapsed().as_millis() as u64;
+                        motor.respuesta(&p, Ok(Respuesta::SinTurno), t);
+                    }
+                    pedidos = salen;
+                }
+            }
         }
         for p in pedidos {
             let bolsa = Arc::clone(&b);
@@ -2180,6 +2276,7 @@ mod pruebas {
                 diario: Diario::default(),
                 siguiente: 7,
                 pendientes: Abiertas::new(),
+                doble: false,
             },
             T,
         );
@@ -2874,6 +2971,127 @@ mod pruebas {
         assert_eq!(elegidas[0], "MON159USDT");
     }
 
+    #[test]
+    fn un_libro_que_se_va_despues_de_decidir_no_recibe_ordenes() {
+        for (compra, venta, sale) in [
+            (100.0, 101.0, 1), // hueco del 1 % justo y a medio punto del precio real
+            (100.0, 101.1, 0), // hueco
+            (106.0, 106.1, 0), // lejos por arriba
+            (94.0, 94.1, 0),   // lejos por abajo
+        ] {
+            let mut m = motor();
+            let mut l = libro(T);
+            *l.get_mut(S).unwrap() = Cotizacion {
+                compra,
+                venta,
+                hora_ms: T,
+            };
+            let p = m
+                .decidir(Foto {
+                    ahora: T,
+                    cuenta: Some(&cuenta(0.0, INICIO)),
+                    objetivo: Some(&objetivo()),
+                    reglas: &contratos(),
+                    libros: &l,
+                    referencia: Some((dia_utc(T), INICIO)),
+                    confiable: true,
+                })
+                .unwrap();
+            assert_eq!(p.len(), sale, "{compra} {venta}");
+        }
+    }
+
+    #[test]
+    fn una_moneda_retirada_deja_de_preguntarse() {
+        let mut p = Pedido::seguimiento(S, 7, false);
+        let cuerpo = r#"{"code":-1121,"msg":"Invalid symbol."}"#;
+        assert_eq!(interpretar(&p, 400, cuerpo), Ok(Respuesta::Ausente));
+        p.metodo = Metodo::Delete;
+        assert!(interpretar(&p, 400, cuerpo).is_err());
+    }
+
+    fn contrato(s: &str, paso: &str, mercado: &str) -> Value {
+        json!({"symbol":s,"status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT",
+            "marginAsset":"USDT","underlyingType":"COIN","onboardDate":0,"filters":[
+            {"filterType":"PRICE_FILTER","tickSize":"0.01","minPrice":"0.01","maxPrice":"100000"},
+            {"filterType":"LOT_SIZE","stepSize":paso,"minQty":paso,"maxQty":"1000"},
+            {"filterType":"MARKET_LOT_SIZE","stepSize":mercado,"minQty":mercado,"maxQty":"1000"},
+            {"filterType":"MIN_NOTIONAL","notional":"5"}]})
+    }
+
+    /// En la foto del 24 de diciembre sólo ARK los tiene distintos: 3 y 1.
+    #[test]
+    fn con_dos_lotes_distintos_no_entra() {
+        let c =
+            catalogo(&json!({"symbols":[contrato("ARKUSDT","3","1"),contrato(S,"0.001","0.001")]}));
+        assert_eq!(c.unwrap().keys().collect::<Vec<_>>(), [S]);
+    }
+
+    struct CuentaSimulada {
+        posicion: Mutex<f64>,
+        enviadas: Mutex<Vec<String>>,
+        origen: Instant,
+    }
+
+    impl Bolsa for CuentaSimulada {
+        fn ahora(&self) -> u64 {
+            T + self.origen.elapsed().as_millis() as u64
+        }
+        async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+            match dato {
+                Dato::Hora => Ok(json!({})),
+                Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001")]})),
+                _ => Err("sin mercado".into()),
+            }
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            self.enviadas.lock().unwrap().push(p.consulta.clone());
+            let (lado, q) = p.esperado.ok_or("sólo se esperan cierres")?;
+            *self.posicion.lock().unwrap() += if lado == Lado::Compra { q } else { -q };
+            Ok(Respuesta::Parte {
+                llenado: q,
+                sigue: false,
+            })
+        }
+    }
+
+    /// Llega la hora de terminar con una posición abierta y el diario no se puede escribir (la carpeta no
+    /// existe): se cierra igual, y sólo entonces termina.
+    #[tokio::test]
+    async fn sin_poder_guardar_el_diario_cierra_y_termina() {
+        let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+        let config = Configuracion {
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T),
+            referencia: Some((dia_utc(T), INICIO)),
+            ..Default::default()
+        };
+        let b = Arc::new(CuentaSimulada {
+            posicion: Mutex::new(0.9),
+            enviadas: Mutex::default(),
+            origen: Instant::now(),
+        });
+        let fin = vigilar(
+            Arc::clone(&b),
+            Arc::new(seis_nulo()),
+            motor().registro,
+            config,
+        );
+        let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
+        assert_eq!(fin.expect("no termina"), Ok(()));
+        let v = b.enviadas.lock().unwrap();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("side=SELL") && v[0].contains("&quantity=0.900&reduceOnly=true"));
+        assert_eq!(*b.posicion.lock().unwrap(), 0.0);
+    }
+
     #[derive(Default)]
     struct MercadoSimulado {
         monedas: Vec<&'static str>,
@@ -2994,9 +3212,7 @@ mod pruebas {
         assert!(s.pago[HORAS - 2].is_nan());
     }
 
-    /// Una moneda sin datos se queda fuera; si faltan muchas, no se decide nada.
-    #[tokio::test]
-    async fn una_moneda_sin_datos_no_para_la_decision_y_muchas_si() {
+    fn seis_nulo() -> Seis {
         use strategy_core::seis_entrena::{escribe, Modelo, Nodo, HOJA, VUELTAS};
         let hoja = Nodo {
             medida: HOJA,
@@ -3012,7 +3228,13 @@ mod pruebas {
         };
         let mut bytes = Vec::new();
         escribe(&mut bytes, [&nulo; 3]).unwrap();
-        let seis = Seis::lee(&bytes).unwrap();
+        Seis::lee(&bytes).unwrap()
+    }
+
+    /// Una moneda sin datos se queda fuera; si faltan muchas, no se decide nada.
+    #[tokio::test]
+    async fn una_moneda_sin_datos_no_para_la_decision_y_muchas_si() {
+        let seis = seis_nulo();
         let decide = async |malas: &[&'static str]| {
             let mut monedas = vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
             for (m, mala) in monedas.iter_mut().zip(malas) {

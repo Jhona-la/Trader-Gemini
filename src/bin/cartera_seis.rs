@@ -7,6 +7,7 @@
 //! MODELOS es cartera_seis.bin; ESTADO, el diario del programa; ALTO, un archivo que no existe: cuando
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
+//! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -62,11 +63,16 @@ fn arrancar() -> Result<(), String> {
         .iter()
         .find_map(|(c, s)| Some((std::env::var(c).ok()?, std::env::var(s).ok()?)))
         .ok_or("no hay una pareja de claves de Testnet")?;
+    let hasta = match std::env::var("TG_CARTERA_HASTA") {
+        Ok(x) => Some(x.parse().map_err(|_| "TG_CARTERA_HASTA no es una hora")?),
+        Err(_) => None,
+    };
     let config = Configuracion {
         activa: true,
         base: TESTNET,
         estado: Path::new(estado),
         alto: Path::new(alto),
+        hasta,
         referencia,
     };
     motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
