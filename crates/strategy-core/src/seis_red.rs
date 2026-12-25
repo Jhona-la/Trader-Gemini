@@ -221,11 +221,11 @@ impl Redes {
         let mut varios = |n: usize| (0..n).map(|_| uno()).collect::<Option<Vec<f32>>>();
         let media = varios(MEDIDAS)?.try_into().ok()?;
         let desvio: [f32; MEDIDAS] = varios(MEDIDAS)?.try_into().ok()?;
-        let cuantas = varios(1)?[0] as u32;
-        let redes = (0..cuantas)
+        let cuantas = varios(1)?[0];
+        let redes = (0..cuantas as u32)
             .map(|_| varios(NUMEROS))
             .collect::<Option<_>>()?;
-        let bien = cuantas > 0 && desvio.iter().all(|d| *d > 0.0);
+        let bien = cuantas >= 1.0 && cuantas.fract() == 0.0 && desvio.iter().all(|d| *d > 0.0);
         bien.then_some(Self {
             media,
             desvio,
@@ -315,6 +315,7 @@ mod pruebas {
         for (donde, malo) in [
             (MEDIDAS, 0.0f32),
             (2 * MEDIDAS, 0.0),
+            (2 * MEDIDAS, 2.5),
             (2 * MEDIDAS, 3.0),
             (2 * MEDIDAS + 1 + B1, f32::MAX),
             (0, f32::NAN),
