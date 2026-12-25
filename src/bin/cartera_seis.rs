@@ -8,6 +8,7 @@
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
+//! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
@@ -69,6 +70,10 @@ fn arrancar() -> Result<(), String> {
         Ok(x) => Some(x.parse().map_err(|_| "TG_CARTERA_HASTA no es una hora")?),
         Err(_) => None,
     };
+    let tamano = match std::env::var("TG_CARTERA_TAMANO") {
+        Ok(x) => x.parse().map_err(|_| "TG_CARTERA_TAMANO no es un número")?,
+        Err(_) => 1.0,
+    };
     let config = Configuracion {
         activa: true,
         base: TESTNET,
@@ -76,6 +81,7 @@ fn arrancar() -> Result<(), String> {
         alto: Path::new(alto),
         hasta,
         referencia,
+        tamano,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));

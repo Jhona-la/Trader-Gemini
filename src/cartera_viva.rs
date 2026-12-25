@@ -30,7 +30,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use strategy_core::cartera_seis::{con_banda, Seis, Serie, HORAS, PASO};
+use strategy_core::cartera_seis::{con_banda, las_que_caben, Seis, Serie, HORAS, PASO};
 use tokio::task::JoinSet;
 
 // Con el disco lleno, los de la biblioteca abortan el programa y dejarían posiciones sin vigilar.
@@ -87,6 +87,8 @@ pub struct Configuracion<'a> {
     /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
     pub hasta: Option<u64>,
     pub referencia: Option<(u64, f64)>,
+    /// Veces el tamaño con el que se midió, que es un 10 % de volatilidad al año. De 1 a 5.
+    pub tamano: f64,
 }
 
 impl Default for Configuracion<'_> {
@@ -98,6 +100,7 @@ impl Default for Configuracion<'_> {
             alto: Path::new("cartera_viva.alto"),
             hasta: None,
             referencia: None,
+            tamano: 1.0,
         }
     }
 }
@@ -106,6 +109,9 @@ impl Configuracion<'_> {
     fn comprobar(&self) -> Resultado<bool> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
+        }
+        if !(1.0..=5.0).contains(&self.tamano) {
+            return Err("el tamaño va de 1 a 5".into());
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
         let choca = |otra| se_pisan(Path::new(&direccion), otra);
@@ -288,6 +294,16 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
     })
 }
 
+/// El catálogo se lee cada minuto y sus avisos son siempre los mismos: cada uno se dice una vez.
+fn una_vez(aviso: String) {
+    static DICHOS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut dichos = DICHOS.lock().unwrap_or_else(|e| e.into_inner());
+    if !dichos.contains(&aviso) {
+        println!("{aviso}");
+        dichos.insert(aviso);
+    }
+}
+
 fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
     catalogo_para(info, reparto::de_cartera)
 }
@@ -311,17 +327,19 @@ fn catalogo_para(info: &Value, admite: impl Fn(&str) -> bool) -> Resultado<Mapa<
         let r = match reglas(v) {
             // Un llenado a medias dejaría un resto que ninguna orden puede cerrar.
             Ok(r) if !r.sin_restos() => {
-                println!("CATALOGO se salta {s}: su lote mínimo es mayor que su paso");
+                una_vez(format!(
+                    "CATALOGO se salta {s}: su lote mínimo es mayor que su paso"
+                ));
                 continue;
             }
             Ok(r) => {
                 if r.entrega == u64::MAX {
-                    println!("CATALOGO {s} no dice cuándo se retira");
+                    una_vez(format!("CATALOGO {s} no dice cuándo se retira"));
                 }
                 r
             }
             Err(e) => {
-                println!("CATALOGO se salta {s}: {e}");
+                una_vez(format!("CATALOGO se salta {s}: {e}"));
                 continue;
             }
         };
@@ -916,6 +934,7 @@ impl Ronda {
         cuenta: &Cuenta,
         reglas: &Mapa<Reglas>,
         primer_id: u64,
+        tamano: f64,
     ) -> Resultado<Self> {
         // El diario y su referencia están en USDT de la cuenta completa.
         let capital = reparto::parte_cartera(cuenta.patrimonio);
@@ -941,6 +960,7 @@ impl Ronda {
         let mut posiciones = Vec::new();
         let mut actuales = Vec::new();
         let mut metas = Vec::new();
+        let mut minimos = Vec::new();
         for s in &nombres {
             let r = reglas[s];
             let cantidad = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
@@ -956,7 +976,16 @@ impl Ronda {
             posiciones.push(cantidad);
             actuales.push(actual);
             metas.push(peso);
+            // Un paso entero también puede valer más que el mínimo: en BTC son unos 90 dólares.
+            let paso = objetivo
+                .pesos
+                .get(s)
+                .map_or(0.0, |&(_, precio)| r.limite.step_size * precio);
+            minimos.push(r.limite.min_notional.max(paso) / (capital * tamano));
         }
+        let metas: Vec<_> = (las_que_caben(&metas, &actuales, &minimos).into_iter())
+            .map(|p| p * tamano)
+            .collect();
         let reglas_mesa = filtros
             .iter()
             .map(|r| Regla {
@@ -967,6 +996,8 @@ impl Ronda {
         let reales = (nombres.iter())
             .map(|s| objetivo.pesos.get(s).map(|&(_, precio)| precio))
             .collect();
+        let quedan = metas.iter().filter(|p| **p != 0.0).count();
+        println!("TAMANO {tamano} veces {capital:.2}: {quedan} monedas");
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
         for (i, p) in con_banda(&actuales, &metas)
             .ok_or("banda inválida")?
@@ -1761,6 +1792,7 @@ struct Motor {
     rechazadas: BTreeSet<String>,
     castigo: Mapa<(u64, u64)>,
     seguidas: Mapa<u32>,
+    tamano: f64,
 }
 
 impl Motor {
@@ -1790,6 +1822,7 @@ impl Motor {
             rechazadas: BTreeSet::new(),
             castigo: Mapa::new(),
             seguidas: Mapa::new(),
+            tamano: 1.0,
         }
     }
 
@@ -2123,7 +2156,7 @@ impl Motor {
             && !self.contrastar_cuenta
         {
             if let (Some(o), Some(c)) = (actual, cuenta) {
-                match Ronda::nueva(o, c, reglas, self.registro.siguiente) {
+                match Ronda::nueva(o, c, reglas, self.registro.siguiente, self.tamano) {
                     Ok(r) => self.ronda = Some(r),
                     Err(e) => eprintln!("sin aperturas: {e}"),
                 }
@@ -2324,6 +2357,7 @@ async fn vigilar<B: Bolsa>(
     let origen = Instant::now();
     let mut guardado = registro.clone();
     let mut motor = Motor::nuevo(registro, b.ahora());
+    motor.tamano = config.tamano;
     let mut reloj = Reloj::default();
     let mut envios = JoinSet::<Envio>::new();
     let mut calculos = JoinSet::<Calculo>::new();
@@ -2856,7 +2890,8 @@ mod pruebas {
     #[test]
     fn minimo_de_cinco_usdt_y_paso() {
         let prueba = |meta| {
-            let mut r = Ronda::nueva(&objetivo(), &cuenta(0.0, INICIO), &contratos(), 7).unwrap();
+            let mut r =
+                Ronda::nueva(&objetivo(), &cuenta(0.0, INICIO), &contratos(), 7, 1.0).unwrap();
             r.mesa.quiero(0, meta);
             r.segundo(T, &libro(T), &mut Mapa::new(), false)
         };
@@ -2892,7 +2927,33 @@ mod pruebas {
             .unwrap();
         assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Delete, p.id));
         assert!(m.ronda.is_none());
-        assert!(Ronda::nueva(&objetivo(), &cuenta(0.1, INICIO), &Mapa::new(), 8).is_err());
+        assert!(Ronda::nueva(&objetivo(), &cuenta(0.1, INICIO), &Mapa::new(), 8, 1.0).is_err());
+    }
+
+    #[test]
+    fn el_tamano_multiplica_lo_que_se_pide_y_va_de_uno_a_cinco() {
+        let pide = |tamano| {
+            let c = cuenta(0.0, INICIO);
+            let mut r = Ronda::nueva(&objetivo(), &c, &contratos(), 7, tamano).unwrap();
+            match r.segundo(T, &libro(T), &mut Mapa::new(), false)[..] {
+                [Mandato::Poner { cantidad, .. }] => cantidad,
+                _ => f64::NAN,
+            }
+        };
+        assert!((pide(3.0) / pide(1.0) - 3.0).abs() < 0.05);
+        for (tamano, vale) in [
+            (1.0, true),
+            (5.0, true),
+            (0.5, false),
+            (6.0, false),
+            (f64::NAN, false),
+        ] {
+            let c = Configuracion {
+                tamano,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "{tamano}");
+        }
     }
 
     #[test]
@@ -2903,7 +2964,7 @@ mod pruebas {
         reglas.insert("ETHUSDT".into(), reglas_prueba());
         let mut l = libro(T);
         l.insert("ETHUSDT".into(), l[S]);
-        let mut r = Ronda::nueva(&objetivo(), &c, &reglas, 7).unwrap();
+        let mut r = Ronda::nueva(&objetivo(), &c, &reglas, 7, 1.0).unwrap();
         let v = r.segundo(T, &l, &mut Mapa::new(), false);
         assert!(matches!(
             v[..],
