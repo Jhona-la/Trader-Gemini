@@ -111,6 +111,8 @@ pub struct OpenAlgoOrder {
     pub position_side: String,
     #[serde(rename = "side", default)]
     pub lado: String,
+    #[serde(rename = "closePosition", default)]
+    pub cierre_total: bool,
     /// NEW | TRIGGERING | TRIGGERED | FINISHED | CANCELED | REJECTED | EXPIRED
     /// B1.3-fix: SIN el rename explícito serde buscaba la clave literal
     /// "algo_status" y el campo quedaba VACÍO — todo bracket parecía muerto

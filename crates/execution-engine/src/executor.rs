@@ -340,6 +340,39 @@ pub(crate) fn objetivo_paciente_activo() -> bool {
     matches!(std::env::var("TG_OBJETIVO_PACIENTE").as_deref(), Ok("1"))
 }
 
+fn lado_posicion(hedge: bool, largo: bool) -> &'static str {
+    match (hedge, largo) {
+        (true, true) => "LONG",
+        (true, false) => "SHORT",
+        (false, _) => "BOTH",
+    }
+}
+
+/// Un stop de cantidad fija puede quedar grande con el siguiente fill.
+/// El cierre total cubre una sola vez el saldo vivo, incluso con quantity=0.
+pub fn cobertura_stop_paciente(
+    piernas: &[crate::order_types::OpenAlgoOrder],
+    simbolo: &str,
+    largo: bool,
+    hedge: bool,
+    saldo: f64,
+) -> f64 {
+    let posicion = lado_posicion(hedge, largo);
+    let cierre = if largo { SIDE_SELL } else { SIDE_BUY };
+    if piernas.iter().any(|p| {
+        p.cierre_total
+            && p.order_type == "STOP_MARKET"
+            && p.algo_status == "NEW"
+            && p.symbol == simbolo
+            && p.position_side == posicion
+            && p.lado == cierre
+    }) {
+        saldo
+    } else {
+        0.0
+    }
+}
+
 pub struct OrderExecutor {
     api_secret: ArcSwap<String>,
     client: BinanceClient,
@@ -3267,6 +3300,13 @@ impl OrderExecutor {
         }
     }
 
+    async fn tiene_cierre_total(&self, simbolo: &str, largo: bool) -> bool {
+        let hedge = self.is_hedge_mode.load(Ordering::SeqCst);
+        self.fetch_open_algo_orders(simbolo)
+            .await
+            .is_ok_and(|p| cobertura_stop_paciente(&p, simbolo, largo, hedge, 1.0) > 0.0)
+    }
+
     pub fn usa_objetivo_paciente(&self) -> bool {
         self.objetivo_paciente && !self.is_paper_trading
     }
@@ -3278,6 +3318,7 @@ impl OrderExecutor {
         largo: bool,
         cantidad: f64,
         paso: f64,
+        vigencia: &str,
     ) {
         url.push_str(match (hedge, largo) {
             (true, true) => "&side=SELL&positionSide=LONG",
@@ -3285,7 +3326,9 @@ impl OrderExecutor {
             (false, true) => "&side=SELL&reduceOnly=true",
             (false, false) => "&side=BUY&reduceOnly=true",
         });
-        url.push_str("&type=LIMIT&timeInForce=GTX&quantity=");
+        url.push_str("&type=LIMIT&timeInForce=");
+        url.push_str(vigencia);
+        url.push_str("&quantity=");
         url.push_fixed_f64(cantidad, crate::fixed_filter::try_count_decimals(paso));
     }
 
@@ -3303,11 +3346,7 @@ impl OrderExecutor {
         }
         let _turno = self.turno_objetivo.lock().await;
         let hedge = self.is_hedge_mode.load(Ordering::SeqCst);
-        let posicion = match (hedge, largo) {
-            (true, true) => "LONG",
-            (true, false) => "SHORT",
-            (false, _) => "BOTH",
-        };
+        let posicion = lado_posicion(hedge, largo);
         let limite = Self::round_target_away_from_entry(precio, filtro.tick_size, largo);
         if !limite.is_finite() || limite <= 0.0 || !pendiente.is_finite() || pendiente <= 0.0 {
             return Err("Precio o cantidad de objetivo inválidos".into());
@@ -3344,8 +3383,8 @@ impl OrderExecutor {
             if filas.next().is_some() || !fila.is_open() || (fila.position_amt > 0.0) != largo {
                 return Ok(pendiente);
             }
-            let mut libre = unidades(fila.position_amt.abs())?;
-            let mut sin_stop = libre;
+            let saldo = fila.position_amt.abs();
+            let mut libre = unidades(saldo)?;
             let cierre = if largo { SIDE_SELL } else { SIDE_BUY };
             for p in piernas
                 .iter()
@@ -3360,14 +3399,6 @@ impl OrderExecutor {
                     if p.lado == cierre {
                         libre = libre.saturating_sub(unidades(p.quantity)?);
                     }
-                } else if p.lado == cierre
-                    && p.algo_status == "NEW"
-                    && matches!(
-                        p.order_type.as_str(),
-                        "STOP_MARKET" | "TRAILING_STOP_MARKET"
-                    )
-                {
-                    sin_stop = sin_stop.saturating_sub(unidades(p.quantity)?);
                 }
             }
             let mut propias = Vec::new();
@@ -3400,15 +3431,17 @@ impl OrderExecutor {
                     cancelada = true;
                 }
             }
+            if cobertura_stop_paciente(&piernas, simbolo, largo, hedge, saldo) == 0.0
+                || self.is_hedge_mode.load(Ordering::SeqCst) != hedge
+            {
+                return Err("Objetivo aplazado hasta confirmar modo y stop completo".into());
+            }
             if libre == 0 {
                 return Ok(0.0);
             }
             if cancelada {
                 releida = true;
                 continue;
-            }
-            if sin_stop != 0 || self.is_hedge_mode.load(Ordering::SeqCst) != hedge {
-                return Err("Objetivo aplazado hasta confirmar modo y stop completo".into());
             }
             let tope = libre.min(unidades(pendiente)?);
             let cantidad = (tope / paso * paso) as f64 / 1e10;
@@ -3420,6 +3453,28 @@ impl OrderExecutor {
             }
             break cantidad;
         };
+        let enviar = |vigencia: &'static str| {
+            self.enviar_objetivo(simbolo, largo, hedge, cantidad, limite, filtro, vigencia)
+        };
+        match enviar(crate::binance_api::TIME_IN_FORCE_GTX).await {
+            Err(e) if e.starts_with("REJECTED code=-5022 ") => enviar(TIME_IN_FORCE_IOC).await,
+            resultado => resultado,
+        }
+    }
+
+    async fn enviar_objetivo(
+        &self,
+        simbolo: &str,
+        largo: bool,
+        hedge: bool,
+        cantidad: f64,
+        limite: f64,
+        filtro: SymbolFilter,
+        vigencia: &str,
+    ) -> Result<f64, String> {
+        if self.is_hedge_mode.load(Ordering::SeqCst) != hedge {
+            return Err("Cambió el modo de posición antes del objetivo".into());
+        }
         let instante = self.get_synced_timestamp();
         let cupo =
             self.check_exit_rate_limits(instante, Tramo::Critica(crate::binance_api::COSTE_ORDEN))?;
@@ -3429,7 +3484,7 @@ impl OrderExecutor {
         let inicio = url.as_str().len();
         url.push_str("symbol=");
         url.push_str(simbolo);
-        Self::parametros_objetivo(&mut url, hedge, largo, cantidad, filtro.step_size);
+        Self::parametros_objetivo(&mut url, hedge, largo, cantidad, filtro.step_size, vigencia);
         url.push_str("&price=");
         url.push_fixed_f64(
             limite,
@@ -3439,9 +3494,14 @@ impl OrderExecutor {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "Reloj inválido")?
             .as_micros();
-        let id = format!("wdTP_GTX_{micros}");
+        // El prefijo protege al SL de la cancelación de hermanas en el stream.
+        let ioc = vigencia == TIME_IN_FORCE_IOC;
+        let id = format!("wdTP_GTX_{micros}{}", if ioc { "_IOC" } else { "" });
         url.push_str("&newClientOrderId=");
         url.push_str(&id);
+        if ioc {
+            url.push_str("&newOrderRespType=RESULT");
+        }
         url.push_str("&timestamp=");
         url.push_u64(instante);
         let mut firma = [0u8; 64];
@@ -3451,23 +3511,38 @@ impl OrderExecutor {
         if url.is_overflow() {
             return Err("Objetivo excede el buffer".into());
         }
-        let (limites, acuse) = match self.client.execute_order_payload_typed(url.as_str()).await {
-            Ok(r) => r,
-            Err(e) => {
-                let error = cupo.registrar_fallo(&e);
-                // Post-only rechazado. No perseguir el precio ni cambiar a mercado.
-                if error.starts_with("REJECTED code=-5022 ") {
-                    return Ok(cantidad);
-                }
-                return Err(error);
-            }
+        let coincide = |a: &OrderAck| {
+            (a.price - limite).abs() < filtro.tick_size / 2.0
+                && (a.orig_qty - cantidad).abs() < filtro.step_size / 2.0
         };
+        if ioc {
+            let (limites, cuerpo) = self
+                .client
+                .execute_order_payload_body(url.as_str())
+                .await
+                .map_err(|e| cupo.registrar_fallo(&e))?;
+            self.update_limits(&limites);
+            let resultado = crate::ioc_evidence::clasificar_respuesta_ioc(&cuerpo, simbolo, &id)?;
+            let a = resultado.ack();
+            if a.order_type != ORDER_TYPE_LIMIT
+                || a.vigencia != vigencia
+                || a.lado_reductor(hedge) != Some(largo)
+                || !coincide(a)
+            {
+                return Err("IOC sin confirmar, releer posición y órdenes".into());
+            }
+            return Ok(a.remaining_qty());
+        }
+        let (limites, acuse) = self
+            .client
+            .execute_order_payload_typed(url.as_str())
+            .await
+            .map_err(|e| cupo.registrar_fallo(&e))?;
         self.update_limits(&limites);
         if acuse.client_order_id != id
             || acuse.symbol != simbolo
             || acuse.lado_objetivo(hedge) != Some(largo)
-            || (acuse.price - limite).abs() >= filtro.tick_size / 2.0
-            || (acuse.orig_qty - cantidad).abs() >= filtro.step_size / 2.0
+            || !coincide(&acuse)
         {
             return Err("GTX sin confirmación activa, releer posición y órdenes".into());
         }
@@ -3514,8 +3589,13 @@ impl OrderExecutor {
         tick_size: f64,
         base_client_id: &str,
     ) -> Result<(), String> {
+        let cierre_total = self.usa_objetivo_paciente() && order_type == "STOP_MARKET";
         let final_quantity = Self::round_to_step_size(quantity, step_size);
-        if final_quantity == 0.0 {
+        if cierre_total {
+            if !quantity.is_finite() || quantity <= 0.0 {
+                return Err("Saldo inválido para el stop".into());
+            }
+        } else if final_quantity == 0.0 {
             return Err("Volumen 0".to_string());
         }
         // SL se aleja de la entrada redondeando hacia el ruido; TP hacia el
@@ -3554,7 +3634,7 @@ impl OrderExecutor {
         if is_hedge {
             buf.push_str("&positionSide=");
             buf.push_str(if is_long_close { "LONG" } else { "SHORT" });
-        } else {
+        } else if !cierre_total {
             buf.push_str("&reduceOnly=true");
         }
         let qty_dec = crate::fixed_filter::try_count_decimals(step_size);
@@ -3562,8 +3642,12 @@ impl OrderExecutor {
         buf.push_str("&algoType=CONDITIONAL");
         buf.push_str("&type=");
         buf.push_str(order_type);
-        buf.push_str("&quantity=");
-        buf.push_fixed_f64(final_quantity, qty_dec);
+        if cierre_total {
+            buf.push_str("&closePosition=true");
+        } else {
+            buf.push_str("&quantity=");
+            buf.push_fixed_f64(final_quantity, qty_dec);
+        }
         buf.push_str("&triggerPrice=");
         buf.push_fixed_f64(final_trigger, tick_dec);
         buf.push_str("&clientAlgoId=");
@@ -4873,7 +4957,9 @@ impl ExecutionProvider for OrderExecutor {
                     &id,
                 )
             };
-            if stop().await.is_err() {
+            // Binance sólo admite un cierre total por lado. Si rechaza el de una segunda entrada en la
+            // misma moneda, o se perdió el acuse del primero, manda el que ya está puesto.
+            if stop().await.is_err() && !self.tiene_cierre_total(symbol, is_long_close).await {
                 if let Err(e) = stop().await {
                     if !pierna_ya_existe(&e) {
                         return Err(e);
@@ -9247,8 +9333,12 @@ mod tests_lote18 {
         )
     }
 
+    fn stop_total(posicion: &str) -> String {
+        pierna(posicion, "STOP_MARKET", "0").replace('}', r#","closePosition":true}"#)
+    }
+
     fn foto(posicion: &str, saldo: &str, ordenes: &str) -> Vec<String> {
-        let mut stop = pierna(posicion, "STOP_MARKET", "0.010");
+        let mut stop = stop_total(posicion);
         if saldo.starts_with('-') {
             stop = stop.replace("SELL", "BUY");
         }
@@ -9310,7 +9400,9 @@ mod tests_lote18 {
             let (bien, p) = probar_par(true, false, largo, r).await;
             assert!(bien);
             assert_eq!(p.len(), 5);
-            assert!(p[0].contains("type=STOP_MARKET&quantity=0.010&triggerPrice="));
+            assert!(p[0].contains("type=STOP_MARKET&closePosition=true&triggerPrice="));
+            assert!(!p[0].contains("quantity=") && !p[0].contains("reduceOnly="));
+            assert!(p[0].contains(&format!("side={lado}&algoType=CONDITIONAL")));
             assert!(p[4].starts_with(&format!("POST /fapi/v1/order?symbol=BTCUSDT&side={lado}&")));
             assert!(p[4].split('&').any(|par| par == "reduceOnly=true"));
             assert!(!p[4].contains("positionSide="));
@@ -9344,7 +9436,8 @@ mod tests_lote18 {
             let (bien, p) = probar_par(true, true, largo, r).await;
             assert!(bien);
             assert_eq!(p.len(), 5);
-            assert!(p[0].contains("type=STOP_MARKET"));
+            assert!(p[0].contains("type=STOP_MARKET&closePosition=true&triggerPrice="));
+            assert!(!p[0].contains("quantity="));
             assert!(p[4].starts_with("POST /fapi/v1/order?"));
             assert!(p[4].contains(&format!(
                 "type=LIMIT&timeInForce=GTX&quantity=0.010&price={precio}&"
@@ -9369,30 +9462,241 @@ mod tests_lote18 {
             true,
             true,
             true,
-            vec![rechazo_2022(), rechazo_2022(), ok("{}")],
+            vec![rechazo_2022(), ok("[]"), rechazo_2022(), ok("{}")],
         )
         .await;
         assert!(!bien);
-        assert_eq!(p.len(), 2);
-        assert!(p
+        assert_eq!(p.len(), 3);
+        assert!(p[1].starts_with("GET /fapi/v1/openAlgoOrders?"));
+        assert!([&p[0], &p[2]]
             .iter()
             .all(|l| l.contains("type=STOP_MARKET") && l.contains("clientAlgoId=par_SL")));
+    }
+
+    #[tokio::test]
+    async fn paciente_segunda_entrada_vale_el_cierre_total_que_ya_hay() {
+        let otro = respuesta(
+            "400 Bad Request",
+            "",
+            r#"{"code":-4130,"msg":"An open stop or take profit order with GTE and closePosition in the direction is existing."}"#,
+        );
+        for (posicion, vale) in [("LONG", true), ("SHORT", false)] {
+            let mut r = vec![otro.clone(), ok(&format!("[{}]", stop_total(posicion)))];
+            if vale {
+                r.extend(foto("LONG", "0.010", ""));
+                r.push(aceptada("LONG", "0.010", "60000.1"));
+            } else {
+                r.push(otro.clone());
+            }
+            r.push(ok("{}"));
+            let (bien, p) = probar_par(true, true, true, r).await;
+            assert_eq!(bien, vale, "el stop de la otra pierna no cubre ésta");
+            let stops = p.iter().filter(|l| l.contains("type=STOP_MARKET")).count();
+            assert_eq!(stops, if vale { 1 } else { 2 });
+            assert_eq!(p.iter().any(|l| l.contains("timeInForce=GTX")), vale);
+        }
+    }
+
+    fn cruce() -> String {
+        respuesta(
+            "400 Bad Request",
+            "",
+            r#"{"code":-5022,"msg":"GTX_ORDER_REJECT"}"#,
+        )
+    }
+
+    fn acuse_ioc(posicion: &str, estado: &str, ejecutada: &str) -> String {
+        aceptada(posicion, "0.010", "60000.1")
+            .replace("GTX", "IOC")
+            .replace("NEW", estado)
+            .replace("0.000", ejecutada)
     }
 
     #[tokio::test]
     async fn paciente_cruce_no_revierte_stop_ni_persigue_el_precio() {
         let mut r = vec![ok("{}")];
         r.extend(foto("LONG", "0.010", ""));
-        r.push(respuesta(
-            "400 Bad Request",
-            "",
-            r#"{"code":-5022,"msg":"GTX_ORDER_REJECT"}"#,
-        ));
+        r.push(cruce());
+        r.push(acuse_ioc("LONG", "FILLED", "0.010"));
         r.push(ok("{}"));
         let (bien, p) = probar_par(true, true, true, r).await;
         assert!(bien);
-        assert_eq!(p.len(), 5);
+        assert_eq!(p.len(), 6);
         assert!(p[4].contains("timeInForce=GTX"));
+        assert!(p[5].contains(
+            "side=SELL&positionSide=LONG&type=LIMIT&timeInForce=IOC&quantity=0.010&price=60000.1&"
+        ));
+        assert!(p[5].contains("newClientOrderId=wdTP_GTX_"));
+        assert!(p[5].contains("_IOC&newOrderRespType=RESULT&"));
+        assert!(!p.iter().any(|l| l.contains("&type=MARKET")));
+        assert!(!p[5].contains("reduceOnly="));
+    }
+
+    #[tokio::test]
+    async fn paciente_parcial_no_admite_stop_fijo_de_entrada() {
+        let mut r = foto("BOTH", "0.006", OBJETIVO);
+        let fijo = pierna("BOTH", "STOP_MARKET", "0.010");
+        r[1] = ok(&format!("[{fijo}]"));
+        let (resultado, p) = conciliar(false, 60000.01, r).await;
+        assert!(resultado.is_err(), "0.010 de stop fijo sobre 0.006");
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|l| l.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn paciente_cierre_manual_de_la_mitad_conserva_el_stop() {
+        let entera = parcial("LONG")
+            .replace("0.004", "0.000")
+            .replace("PARTIALLY_FILLED", "NEW");
+        let mut r = foto("LONG", "0.005", &entera);
+        r.push(purgada());
+        r.extend(foto("LONG", "0.005", ""));
+        r.push(aceptada("LONG", "0.005", "60000.1"));
+        let (resultado, p) = conciliar(true, 60000.01, r).await;
+        assert_eq!(resultado, Ok(0.0));
+        assert_eq!(p.len(), 8);
+        assert!(p[3].starts_with("DELETE /fapi/v1/order?"));
+        assert!(p[7].contains("timeInForce=GTX&quantity=0.005&"));
+    }
+
+    #[test]
+    fn paciente_stop_total_cubre_exactamente_el_saldo_una_vez() {
+        for (hedge, posicion) in [(false, "BOTH"), (true, "LONG"), (true, "SHORT")] {
+            let largo = posicion != "SHORT";
+            let total = stop_total(posicion);
+            let fijo = pierna(posicion, "STOP_MARKET", "0.010");
+            let piernas: Vec<crate::order_types::OpenAlgoOrder> =
+                serde_json::from_str(&format!("[{fijo},{total},{total}]")).unwrap();
+            for saldo in [0.010, 0.006, 0.005, 0.0] {
+                let cobertura = |n: usize, lado| {
+                    cobertura_stop_paciente(&piernas[..n], "BTCUSDT", lado, hedge, saldo)
+                };
+                assert_eq!(cobertura(3, largo), saldo);
+                assert_eq!(cobertura(1, largo), 0.0);
+                assert_eq!(cobertura(3, !largo), 0.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paciente_reponer_stop_respeta_el_modo_y_el_precio() {
+        for (paciente, saldo, campo) in [
+            (false, 0.006, "quantity=0.006"),
+            (true, 0.006, "closePosition=true"),
+            (true, 0.0007, "closePosition=true"),
+        ] {
+            let (base, notas, tarea) = servidor(vec![ok("{}")]).await.unwrap();
+            let mut ex = ejecutor(&base, false);
+            ex.objetivo_paciente = paciente;
+            ex.place_algo_leg(
+                "BTCUSDT",
+                true,
+                "STOP_MARKET",
+                saldo,
+                58000.01,
+                0.001,
+                0.1,
+                "wdSL_1_1",
+            )
+            .await
+            .unwrap();
+            tarea.abort();
+            let p = notas.lock().unwrap();
+            assert!(p[0].contains(&format!(
+                "type=STOP_MARKET&{campo}&triggerPrice=58000.0&clientAlgoId=wdSL_1_1&"
+            )));
+            assert_eq!(p[0].contains("reduceOnly=true"), !paciente);
+            assert_eq!(p[0].contains("quantity="), !paciente);
+        }
+    }
+
+    #[tokio::test]
+    async fn paciente_tras_ioc_vacia_vuelve_a_gtx_con_saldo_fresco() {
+        let mut r = foto("BOTH", "0.010", "");
+        r.extend([cruce(), acuse_ioc("BOTH", "EXPIRED", "0.000")]);
+        r.extend(foto("BOTH", "0.006", ""));
+        r.push(aceptada("BOTH", "0.006", "60000.1"));
+        let (base, notas, tarea) = servidor(r).await.unwrap();
+        let mut ex = ejecutor(&base, false);
+        ex.objetivo_paciente = true;
+        let filtro = ex.get_symbol_filter("BTCUSDT").await.unwrap();
+        let vuelta = || ex.conciliar_objetivo("BTCUSDT", true, 0.010, 60000.01, filtro);
+        assert_eq!(vuelta().await, Ok(0.010));
+        assert_eq!(vuelta().await, Ok(0.0));
+        tarea.abort();
+        let p = notas.lock().unwrap();
+        assert_eq!(p.len(), 9);
+        assert!(p[4].contains("timeInForce=IOC"));
+        assert!(p[7].contains("positionRisk?"));
+        assert!(p[8].contains("timeInForce=GTX&quantity=0.006&"));
+    }
+
+    #[tokio::test]
+    async fn paciente_ioc_one_way_solo_descuenta_lo_ejecutado() {
+        for (estado, ejecutada, hueco) in [
+            ("FILLED", "0.010", 0.0),
+            ("EXPIRED", "0.004", 0.006),
+            ("EXPIRED", "0.000", 0.010),
+        ] {
+            let mut r = foto("BOTH", "0.010", "");
+            r.extend([cruce(), acuse_ioc("BOTH", estado, ejecutada)]);
+            let (resultado, p) = conciliar(false, 60000.01, r).await;
+            assert_eq!(resultado, Ok(hueco));
+            assert_eq!(p.len(), 5);
+            assert!(p[3].contains("timeInForce=GTX&quantity=0.010&price=60000.1&"));
+            assert!(p[4].contains("side=SELL&reduceOnly=true&type=LIMIT&timeInForce=IOC&quantity=0.010&price=60000.1&"));
+            assert!(!p[4].contains("positionSide="));
+        }
+    }
+
+    #[tokio::test]
+    async fn paciente_ioc_cierra_el_corto_sin_invertirlo() {
+        for (hedge, posicion, campo) in [
+            (false, "BOTH", "reduceOnly=true"),
+            (true, "SHORT", "positionSide=SHORT"),
+        ] {
+            let mut r = vec![ok("{}")];
+            r.extend(foto(posicion, "-0.010", ""));
+            r.extend([cruce(), rechazo_2022(), ok("{}")]);
+            let (bien, p) = probar_par(true, hedge, false, r).await;
+            assert!(bien);
+            assert_eq!(p.len(), 6);
+            assert!(p[5].contains(&format!(
+                "side=BUY&{campo}&type=LIMIT&timeInForce=IOC&quantity=0.010&price=60000.0&"
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn paciente_ioc_no_se_repite_ni_se_supone_cobrada() {
+        for fallo in [
+            cruce(),
+            ambigua(),
+            ok("{}"),
+            acuse_ioc("SHORT", "FILLED", "0.010"),
+        ] {
+            let mut r = foto("LONG", "0.010", "");
+            r.extend([cruce(), fallo]);
+            let (resultado, p) = conciliar(true, 60000.01, r).await;
+            assert!(resultado.is_err());
+            assert_eq!(p.len(), 5);
+            assert!(p[4].contains("type=LIMIT&timeInForce=IOC"));
+        }
+    }
+
+    #[tokio::test]
+    async fn paciente_solo_el_rechazo_firme_5022_autoriza_ioc() {
+        for fallo in [
+            respuesta("502 Bad Gateway", "", r#"{"code":-5022,"msg":"incierto"}"#),
+            respuesta("400 Bad Request", "", r#"{"code":-50220,"msg":"otro"}"#),
+        ] {
+            let mut r = foto("LONG", "0.010", "");
+            r.push(fallo);
+            let (resultado, p) = conciliar(true, 60000.01, r).await;
+            assert!(resultado.is_err());
+            assert_eq!(p.len(), 4);
+            assert!(p[3].contains("timeInForce=GTX"));
+        }
     }
 
     #[tokio::test]
@@ -9558,7 +9862,7 @@ mod tests_lote18 {
             parcial("LONG")
         );
         let mut r = foto("LONG", "0.010", &ambas);
-        let stop = pierna("LONG", "STOP_MARKET", "0.010");
+        let stop = stop_total("LONG");
         let tp = pierna("LONG", "TAKE_PROFIT_MARKET", "0.002");
         let otro = pierna("SHORT", "TAKE_PROFIT_MARKET", "0.050");
         r[1] = ok(&format!("[{stop},{tp},{otro}]"));
@@ -9586,7 +9890,7 @@ mod tests_lote18 {
     #[tokio::test]
     async fn paciente_hedge_un_tp_sin_cantidad_no_autoriza_otro() {
         let mut r = foto("LONG", "0.010", "");
-        let stop = pierna("LONG", "STOP_MARKET", "0.010");
+        let stop = stop_total("LONG");
         let tp = pierna("LONG", "TAKE_PROFIT_MARKET", "0");
         r[1] = ok(&format!("[{stop},{tp}]"));
         let (resultado, p) = conciliar(true, 60000.01, r).await;
@@ -9623,9 +9927,13 @@ mod tests_lote18 {
     #[tokio::test]
     async fn paciente_hedge_otra_pierna_o_apertura_no_acreditan_stop() {
         for stop in [
-            pierna("SHORT", "STOP_MARKET", "0.010"),
-            pierna("LONG", "STOP_MARKET", "0.010").replace("SELL", "BUY"),
+            stop_total("SHORT"),
+            stop_total("LONG").replace("SELL", "BUY"),
             pierna("LONG", "STOP_MARKET", "0.009"),
+            stop_total("LONG").replace("NEW", "TRIGGERED"),
+            stop_total("LONG").replace("BTCUSDT", "ETHUSDT"),
+            stop_total("BOTH"),
+            stop_total("LONG").replace("STOP_MARKET", "TRAILING_STOP_MARKET"),
         ] {
             let mut r = foto("LONG", "0.010", "");
             r[1] = ok(&format!("[{stop}]"));
