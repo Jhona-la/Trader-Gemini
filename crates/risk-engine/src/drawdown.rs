@@ -1414,9 +1414,21 @@ impl FlujosExternos {
     }
 }
 /// V4J (F8): tipos del historial de ingresos de Binance USD-M que son flujos
-/// externos de la cuenta (no resultado de operar).
+/// externos de la cuenta (no resultado de operar): también los cambios de moneda, los premios y los traspasos
+/// entre estrategias, que en USDT son dinero que entra o sale.
 pub fn es_flujo_externo(tipo: &str) -> bool {
-    matches!(tipo, "TRANSFER" | "INTERNAL_TRANSFER" | "CROSS_COLLATERAL_TRANSFER" | "COIN_SWAP_DEPOSIT" | "COIN_SWAP_WITHDRAW")
+    matches!(
+        tipo,
+        "TRANSFER"
+            | "INTERNAL_TRANSFER"
+            | "CROSS_COLLATERAL_TRANSFER"
+            | "COIN_SWAP_DEPOSIT"
+            | "COIN_SWAP_WITHDRAW"
+            | "AUTO_EXCHANGE"
+            | "CONTEST_REWARD"
+            | "WELCOME_BONUS"
+            | "STRATEGY_UMFUTURES_TRANSFER"
+    )
 }
 
 #[cfg(test)]

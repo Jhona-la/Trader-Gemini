@@ -979,7 +979,7 @@ impl UserDataStreamer {
                 .unwrap_or(0.0),
             last_filled_qty: numero_del_evento(o.last_filled_qty.as_ref()).unwrap_or(0.0),
             last_filled_price: last_filled_price_f64,
-            avg_price: if o.avg_price > 0.0 {
+            avg_price: if o.avg_price > 0.0 || *crate::trade_accounting::PRECIO_REAL_KELLY {
                 o.avg_price
             } else {
                 last_filled_price_f64
@@ -1173,6 +1173,9 @@ impl UserDataStreamer {
                 id_orden: update.order_id,
                 id_operacion: update.trade_id,
                 orden_llena: update.status == OrderStatus::Filled,
+                objetivo_paciente: (update.client_order_id.starts_with("wdTP_GTX_")
+                    && !update.client_order_id.ends_with("_IOC"))
+                .then(|| update.client_order_id.clone()),
                 reserva: entrada.and_then(|e| e.reserva),
                 comision: comision_leida,
                 activo_comision,
@@ -2515,6 +2518,20 @@ mod tests {
     /// verificado en vivo: payload envuelto en "o" con nombres cortos.
     #[test]
     fn test_algo_update_terminal_marks_protection_dirty() {
+        // La bandera es de todo el proceso y otras pruebas la levantan: ésta corre en uno suyo.
+        if std::env::var_os("TG_PRUEBA_SOLA").is_none() {
+            let sola = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "user_data_stream::tests::test_algo_update_terminal_marks_protection_dirty",
+                ])
+                .env("TG_PRUEBA_SOLA", "1")
+                .output()
+                .unwrap();
+            let dice = String::from_utf8_lossy(&sola.stdout);
+            assert!(sola.status.success() && dice.contains("1 passed"), "{dice}");
+            return;
+        }
         quantum_arena::protection_health::clear_dirty();
         let prev_events = quantum_arena::protection_health::terminal_events_seen();
         let registry = Arc::new(OrderRegistry::new());

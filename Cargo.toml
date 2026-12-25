@@ -103,6 +103,8 @@ libm = "0.2"
 execution-engine = { path = "crates/execution-engine", features = ["loopback-contract"] }
 # V4N-ANEXO (R:861): la barrera determinista de la decision de Risk, solo en las pruebas del host.
 risk-engine = { path = "crates/risk-engine", features = ["barrera-de-la-decision"] }
+# Adelantar el reloj: quince días de cartera en unos minutos (cartera_viva/simula.rs).
+tokio = { version = "1.37.0", features = ["test-util"] }
 
 [[bin]]
 name = "cartera_seis"

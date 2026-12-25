@@ -2854,6 +2854,34 @@ pub fn entry_execution_for_host(
     }
 }
 
+// ap del stream y avgPrice del recibo son medias acumuladas por orden.
+// El remanente del maker es otra orden. Hace falta cubrir toda la cantidad confirmada.
+fn precio_ejecutado(
+    registro: &execution_engine::OrderRegistry,
+    simbolo: &str,
+    id: &str,
+    hija: Option<&str>,
+    ejecutada: f64,
+) -> Option<f64> {
+    let (mut importe, mut cantidad) = (0.0_f64, 0.0_f64);
+    for cliente in [Some(id), hija].into_iter().flatten() {
+        let o = registro.get(cliente)?;
+        if o.symbol != simbolo || o.executed_qty < 0.0 {
+            return None;
+        }
+        if o.executed_qty == 0.0 {
+            continue;
+        }
+        if !(o.avg_price.is_finite() && o.avg_price > 0.0) {
+            return None;
+        }
+        importe += o.avg_price * o.executed_qty;
+        cantidad += o.executed_qty;
+    }
+    let medio = importe / cantidad;
+    (cantidad == ejecutada && medio.is_finite() && medio > 0.0).then_some(medio)
+}
+
 /// CAPITAL-UNICO V4L (L-A1H): lo que el host hizo con la reserva y el settlement de una entrada
 /// tras el resultado del envio. Lo devuelve [`resolver_resultado_de_entrada`], la resolucion que
 /// corre el host (`god_engine.rs`) y que las pruebas llaman tal cual.
@@ -2975,6 +3003,7 @@ pub async fn resolver_resultado_de_entrada(
     // dos terminales se confirma lo ejecutado acreditado (padre + hija). Si alguna sigue sin
     // evidencia (ACK de la hija perdido sin terminal, activa o plazo vencido), se conserva todo.
     let mut marca_margen_compuesto = None;
+    let mut remanente = None;
     if !executor.is_paper_trading() {
         // Una hija retenida en la frontera nunca salio (rechazo local: sin orderId ni ejecucion):
         // el remanente quedo retenido y la resolucion previa (conservar) se mantiene.
@@ -3004,6 +3033,7 @@ pub async fn resolver_resultado_de_entrada(
                 DestinoReserva::Revertir => Some(0.0),
                 _ => None,
             };
+            remanente = Some(hija);
             destino = match (ejecutada(padre), ejecutada(hijo)) {
                 (Some(p), Some(h)) if p + h > 0.0 => DestinoReserva::Confirmar { ejecutada: p + h },
                 (Some(_), Some(_)) => DestinoReserva::Revertir,
@@ -3025,8 +3055,27 @@ pub async fn resolver_resultado_de_entrada(
         }
         DestinoReserva::Confirmar { ejecutada } => {
             let marca = executor.registry().marca_terminal(client_id);
-            let confirmacion =
-                reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca);
+            let confirmacion = if executor.is_paper_trading()
+                || !*execution_engine::trade_accounting::PRECIO_REAL_KELLY
+            {
+                reservation.confirmar_llenado_con_marca(arena, Some(ejecutada), marca)
+            } else {
+                // Cero es entrada desconocida: en real una media incompleta no enseña.
+                let precio = precio_ejecutado(
+                    &executor.registry(),
+                    &reservation.symbol,
+                    client_id,
+                    remanente.as_deref(),
+                    ejecutada,
+                )
+                .unwrap_or(0.0);
+                reservation.confirmar_llenado_con_precio(
+                    arena,
+                    Some(ejecutada),
+                    marca,
+                    Some(precio),
+                )
+            };
             if confirmacion.is_ok() && arena.cartera_uso.load(Ordering::Acquire) {
                 if let Some(marca) = marca_margen_compuesto.unwrap_or(marca) {
                     let _ =

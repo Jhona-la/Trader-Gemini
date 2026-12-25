@@ -103,6 +103,16 @@ impl EntryReservation {
         ejecutada: Option<f64>,
         marca_fill: Option<u64>,
     ) -> Result<(), ReservationError> {
+        self.confirmar_llenado_con_precio(arena, ejecutada, marca_fill, None)
+    }
+
+    pub fn confirmar_llenado_con_precio(
+        &self,
+        arena: &GlobalArena,
+        ejecutada: Option<f64>,
+        marca_fill: Option<u64>,
+        precio: Option<f64>,
+    ) -> Result<(), ReservationError> {
         let devuelta = match ejecutada {
             None => {
                 self.position(arena)?
@@ -112,7 +122,7 @@ impl EntryReservation {
             }
             Some(q) => self
                 .position(arena)?
-                .confirmar_llenado_generation(self.generation, q, &arena.used_margin)
+                .confirmar_llenado_con_precio(self.generation, q, &arena.used_margin, precio)
                 .map_err(ReservationError::Position)?,
         };
         arena

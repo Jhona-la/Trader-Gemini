@@ -686,6 +686,9 @@ fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
         "TG_OBJETIVO_PACIENTE",
         "TG_DIRECCION_SEIS",
         "TG_CONGELAR_DESCUADRE",
+        "TG_KELLY_PRECIO_REAL",
+        "TG_PUERTA_LIBRO",
+        "TG_PAREDES",
     ]
     .map(|n| {
         let v = valor(n).filter(|v| !v.is_empty()).unwrap_or("no".into());
@@ -1877,9 +1880,15 @@ fn linea_recibo_apagado(
     Some(linea)
 }
 
+type Ejecuciones = std::collections::HashSet<(String, u64, u64)>;
+
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct CierresContados {
-    ejecuciones: std::collections::HashSet<(String, u64, u64)>,
+    /// Archivo anterior, sin fechas. Se conserva una ventana entera desde el primer aviso fechado.
+    #[serde(default)]
+    ejecuciones: Ejecuciones,
+    #[serde(default)]
+    por_dia: std::collections::BTreeMap<u64, Ejecuciones>,
     /// Van en el mismo archivo que sus ejecuciones: un reinicio no las separa.
     #[serde(default)]
     en_curso: Vec<CierreEnCurso>,
@@ -1888,11 +1897,35 @@ struct CierresContados {
 }
 
 impl CierresContados {
+    // Sólo entran ORDER_TRADE_UPDATE vivos, no el histórico REST. Binance ordena T
+    // por conexión. El día más reciente persiste: tras reconectar tampoco readmitimos
+    // avisos anteriores a los siete días completos conservados, aunque ya no esté el ID.
+    fn conocida(&self, clave: &(String, u64, u64), dia: u64) -> bool {
+        self.por_dia
+            .keys()
+            .next_back()
+            .is_some_and(|&d| d > dia + 7)
+            || self.ejecuciones.contains(clave)
+            || self.por_dia.values().any(|v| v.contains(clave))
+    }
+
     fn admitir(&mut self, c: &execution_engine::trade_accounting::BracketClose) -> bool {
         if c.id_orden != 0 && c.id_operacion != 0 {
-            return self
-                .ejecuciones
-                .insert((c.symbol.clone(), c.id_orden, c.id_operacion));
+            let dia = c.ts_ms / 86_400_000;
+            if self.por_dia.keys().next_back().is_some_and(|&d| dia > d) {
+                self.por_dia.retain(|&d, _| d + 7 >= dia);
+            }
+            if dia > 0 && !self.ejecuciones.is_empty() {
+                self.por_dia
+                    .entry(dia)
+                    .or_default()
+                    .extend(std::mem::take(&mut self.ejecuciones));
+            }
+            let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
+            if self.conocida(&clave, dia) {
+                return false;
+            }
+            return self.por_dia.entry(dia).or_default().insert(clave);
         }
         // Sólo Binance sin identidad completa necesita la heurística temporal.
         let ultima = self
@@ -1917,17 +1950,26 @@ struct CierreEnCurso {
     del_nucleo: bool,
     ultima_ms: u64,
     llena: bool,
+    #[serde(default)]
+    objetivo_paciente: Option<String>,
+    #[serde(default)]
+    cantidad: f64,
     /// Algún trozo llegó sin precio de entrada o con la comisión sin valorar: la orden no enseña.
     dudosa: bool,
 }
 
 impl CierreEnCurso {
-    /// Sin otro trozo en este tiempo, lo cerrado cuenta como una operación: el resto se canceló. Una salida
-    /// que espera en el libro puede tardar bastante entre un trozo y otro, y aprender no corre prisa.
+    /// Un cierre inmediato no tarda más. Un objetivo en el libro espera su final, pero tras un reinicio puede que
+    /// nadie lo cuente: a la semana vale lo que se llenó.
     const ESPERA_MS: u64 = 3_600_000;
+    const SEMANA_MS: u64 = 7 * 86_400_000;
 
     fn acabada(&self, ahora_ms: u64) -> bool {
-        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS
+        let espera = match self.objetivo_paciente {
+            Some(_) => Self::SEMANA_MS,
+            None => Self::ESPERA_MS,
+        };
+        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= espera
     }
 }
 
@@ -1940,10 +1982,23 @@ impl CierresContados {
         neto: Option<f64>,
         ahora_ms: u64,
     ) -> bool {
+        // Un aviso con número y sin hora se perdería por viejo, y uno con una hora que no ha llegado dejaría fuera
+        // todos los siguientes. Los dos cuentan como de ahora.
+        let corregido;
+        let sin_hora = c.ts_ms == 0 || c.ts_ms > ahora_ms.saturating_add(86_400_000);
+        let c = if sin_hora && c.id_orden != 0 && c.id_operacion != 0 {
+            corregido = execution_engine::trade_accounting::BracketClose {
+                ts_ms: ahora_ms,
+                ..c.clone()
+            };
+            &corregido
+        } else {
+            c
+        };
         let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
         let nueva = match neto {
             Some(_) => self.admitir(c),
-            None => !self.ejecuciones.contains(&clave),
+            None => !self.conocida(&clave, c.ts_ms / 86_400_000),
         };
         if nueva {
             self.suma(c, neto, ahora_ms);
@@ -1965,6 +2020,7 @@ impl CierresContados {
         let llena = c.orden_llena || c.id_orden == 0;
         if let Some(e) = self.en_curso.iter_mut().find(suya) {
             e.neto += neto.unwrap_or(0.0);
+            e.cantidad += c.qty;
             e.dudosa |= neto.is_none();
             e.llena |= llena;
             e.ultima_ms = ahora_ms;
@@ -1975,10 +2031,28 @@ impl CierresContados {
             orden: c.id_orden,
             neto: neto.unwrap_or(0.0),
             del_nucleo: c.trigger == "CORE",
+            objetivo_paciente: c.objetivo_paciente.clone(),
+            cantidad: c.qty,
             ultima_ms: ahora_ms,
             llena,
             dudosa: neto.is_none(),
         });
+    }
+
+    // Una cancelación o caducidad sin nuevo fill no pasa por la cola de cierres.
+    // FILLED se procesa con su último trozo, nunca por adelantado desde el registro.
+    fn revisar_objetivos(&mut self, registro: &execution_engine::order_registry::OrderRegistry) {
+        use execution_engine::OrderStatus;
+        for e in &mut self.en_curso {
+            if let Some(id) = &e.objetivo_paciente {
+                e.llena |= registro.get(id).is_some_and(|o| {
+                    o.symbol == e.simbolo
+                        && o.order_id == e.orden
+                        && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
+                        && matches!(o.status, OrderStatus::Canceled | OrderStatus::Expired)
+                });
+            }
+        }
     }
 
     /// El neto de las que ya acabaron y si las cerró el núcleo. Las dudosas salen sin enseñar.
@@ -2452,6 +2526,11 @@ fn anotar_diario_de_posicion_en(
     let entrada = posicion.and_then(|p| p.snapshot()).filter(|p| {
         p.generation == reserva.generation && p.is_long == is_long && reserva.symbol == symbol
     });
+    let px = if *execution_engine::trade_accounting::PRECIO_REAL_KELLY {
+        entrada.map_or(px, |p| p.precio_contable)
+    } else {
+        px
+    };
     let tau_ms = entrada.map_or(0, |p| p.entry_tau_ms);
     let ml = arena
         .coins
@@ -7935,6 +8014,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // HOST-005 — RESTAURAR la envolvente persistida: sin esto cada
         // reinicio borraba el posterior del edge (bootstrap perpetuo).
         let mut cierres = Arc::new(CierresContados::default());
+        let mut revision_objetivos_ms = 0;
         if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
@@ -9175,6 +9255,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Lo que enseña a Kelly y cuenta como operación es la orden entera.
                 if sumados || !cierres.en_curso.is_empty() {
                     let ahora = epoch_ms_host();
+                    if ahora >= revision_objetivos_ms
+                        && cierres.en_curso.iter().any(|e| e.objetivo_paciente.is_some())
+                    {
+                        revision_objetivos_ms = ahora.saturating_add(1_000);
+                        let registro = oms_session.snapshot_token().executor().registry();
+                        Arc::make_mut(&mut cierres).revisar_objetivos(&registro);
+                    }
                     let acaban = cierres.en_curso.iter().any(|e| e.acabada(ahora));
                     if acaban {
                         for (net_bc, del_nucleo) in Arc::make_mut(&mut cierres).acabadas(ahora) {
@@ -9544,11 +9631,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Some(recibo), event_time as u64, qty,
                                 )?;
                                 let p = engine_real.arena.coins.get(coin_id)?.positions.get_slot(clave.slot);
+                                let precio = if *execution_engine::trade_accounting::PRECIO_REAL_KELLY {
+                                    p.precio_contable.load(Ordering::Acquire)
+                                } else {
+                                    r.entry_price
+                                };
                                 (p.last_close_confirmed.load(Ordering::Acquire)
                                     && p.is_long.load(Ordering::Relaxed) == is_long
                                     && p.generation.load(Ordering::Acquire) == clave.generation.wrapping_add(1))
                                     .then_some(execution_engine::trade_accounting::EntradaCierre {
-                                        precio: r.entry_price,
+                                        precio,
                                         cantidad: r.quantity,
                                         comision_usdt: Some(r.entry_fee),
                                         reserva: Some((clave.slot, clave.generation)),
@@ -12641,6 +12733,90 @@ mod tests {
     }
 
     #[test]
+    fn un_objetivo_paciente_espera_la_misma_orden_y_suma_ambas_comisiones() {
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 0);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        (c.was_long, c.qty, c.entry_price, c.exit_price, c.pnl_gross) =
+            (true, 0.5, 100.0, 101.0, 0.5);
+        c.activo_comision = "USDT".into();
+        c.comision_entrada_usdt = Some(0.0);
+        c.comision = Some(0.01);
+        assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), 0));
+        let mut o: CierresContados =
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        let tarde = 90 * 60_000;
+        assert!(o.acabadas(tarde).is_empty());
+        c.ts_ms = tarde;
+        c.id_operacion = 2;
+        c.orden_llena = true;
+        c.comision = Some(0.02);
+        assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), tarde));
+        let [(neto, false)] = o.acabadas(tarde)[..] else {
+            panic!("una sola operación")
+        };
+        assert!((neto - 0.97).abs() < 1e-12);
+        assert!(o.acabadas(tarde).is_empty());
+    }
+
+    /// El caso que debe fallar: un aviso con la hora de dentro de un año no puede dejar fuera los de hoy.
+    #[test]
+    fn una_hora_que_falta_o_que_no_ha_llegado_no_deja_fuera_a_nadie() {
+        const DIA: u64 = 86_400_000;
+        let hoy = 20_000 * DIA;
+        let mut o = CierresContados::default();
+        assert!(o.apunta(&ejecucion(7, 1, hoy), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 2, 0), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 3, hoy + 365 * DIA), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 4, hoy), Some(1.0), hoy));
+        for i in 1..=4 {
+            assert!(
+                !o.apunta(&ejecucion(7, i, hoy), Some(1.0), hoy),
+                "{i} repetida"
+            );
+        }
+    }
+
+    #[test]
+    fn un_objetivo_del_que_nadie_sabe_el_final_cuenta_a_la_semana() {
+        const DIA: u64 = 86_400_000;
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        o.suma(&c, Some(0.4), 0);
+        assert!(o.acabadas(7 * DIA - 1).is_empty());
+        assert_eq!(o.acabadas(7 * DIA), [(0.4, false)]);
+    }
+
+    #[test]
+    fn un_objetivo_parcial_cancelado_aprende_solo_lo_ejecutado() {
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        c.qty = 0.5;
+        o.suma(&c, Some(0.4), 1);
+        let registro = execution_engine::order_registry::OrderRegistry::new();
+        registro.apply_ack(
+            &execution_engine::OrderAck {
+                client_order_id: "wdTP_GTX_7".into(),
+                symbol: c.symbol.clone(),
+                order_id: 7,
+                executed_qty: 0.75,
+                status: "CANCELED".into(),
+                ..Default::default()
+            },
+            2,
+        );
+        o.revisar_objetivos(&registro);
+        assert!(o.acabadas(2).is_empty()); // Falta un trozo en la cola del host.
+        c.qty = 0.25;
+        c.id_operacion = 2;
+        o.suma(&c, Some(0.1), 3);
+        o.revisar_objetivos(&registro);
+        assert_eq!(o.acabadas(3), [(0.5, false)]);
+    }
+
+    #[test]
     fn el_arranque_dice_que_mejoras_estan_encendidas() {
         let dice = interruptores(|n| match n {
             "TG_FILTRO_IOC" => Some("1".into()),
@@ -12652,7 +12828,8 @@ mod tests {
         assert_eq!(
             dice,
             "COBERTURA_VERIFICADA=no STOP_ANTES_DE_LIQUIDAR=no FILTRO_IOC=1 SIGMA_PREVISTA=no CONSENSO=voces \
-             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no"
+             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no KELLY_PRECIO_REAL=no PUERTA_LIBRO=no \
+             PAREDES=no"
         );
     }
 
@@ -12729,6 +12906,27 @@ mod tests {
         ultima.id_operacion = 4;
         assert!(tras.apunta(&ultima, Some(2.0), 50));
         assert!(tras.acabadas(50).is_empty());
+    }
+
+    #[test]
+    fn cien_mil_ejecuciones_en_treinta_dias_conservan_solo_la_ventana() {
+        const DIA: u64 = 86_400_000;
+        let mut o: CierresContados =
+            serde_json::from_str(r#"{"ejecuciones":[["XUSDT",7,100001]]}"#).unwrap();
+        assert!(!o.admitir(&ejecucion(7, 100_001, DIA)));
+        for i in 1..=100_000 {
+            let t = DIA + (i - 1) * 30 * DIA / 100_000;
+            assert!(o.admitir(&ejecucion(7, i, t)));
+        }
+        assert!(o.ejecuciones.is_empty());
+        assert_eq!(o.por_dia.len(), 8);
+        assert!(o.por_dia.values().map(|v| v.len()).sum::<usize>() <= 26_667);
+        let mut o: CierresContados =
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        assert!(!o.admitir(&ejecucion(7, 100_000, 30 * DIA)));
+        assert!(!o.admitir(&ejecucion(7, 1, DIA))); // Ya podada: tampoco se readmite.
+        assert!(o.admitir(&ejecucion(7, 100_002, 23 * DIA))); // Borde inclusivo.
+        assert!(!o.admitir(&ejecucion(7, 100_002, 30 * DIA)));
     }
 
     #[test]
