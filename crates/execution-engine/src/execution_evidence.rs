@@ -149,6 +149,30 @@ struct PositionRow {
     position_side: String,
 }
 
+// Compartir identidad, signo y unicidad sin exigir precio ni margen para cerrar.
+pub(crate) fn registrar_pierna(
+    vistas: &mut HashMap<String, u8>,
+    simbolo: &str,
+    lado: &str,
+    cantidad: f64,
+) -> bool {
+    if simbolo.is_empty() || simbolo.trim() != simbolo || !cantidad.is_finite() {
+        return false;
+    }
+    let bit = match lado {
+        "BOTH" => 1,
+        "LONG" if cantidad >= 0.0 => 2,
+        "SHORT" if cantidad <= 0.0 => 4,
+        _ => return false,
+    };
+    let mascara = vistas.entry(simbolo.to_owned()).or_default();
+    if (*mascara & bit) != 0 || (*mascara != 0 && (bit == 1 || *mascara == 1)) {
+        return false;
+    }
+    *mascara |= bit;
+    true
+}
+
 /// Parse the whole snapshot or fail; never return a silently filtered subset.
 /// Only exact zero denotes no exposure. A small quantity may be untradeable but
 /// is still exposure; order lot filters belong to a different contract.
@@ -159,15 +183,7 @@ pub fn parse_active_positions(text: &str) -> Result<Vec<ActivePosition>, String>
     let mut positions = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
         let invalid = || format!("POSITION_EVIDENCE_INVALID: row {index} domain/leg");
-        let bit = match row.position_side.as_str() {
-            "BOTH" => 1,
-            "LONG" if row.amount >= 0.0 => 2,
-            "SHORT" if row.amount <= 0.0 => 4,
-            _ => return Err(invalid()),
-        };
-        if row.symbol.is_empty()
-            || row.symbol.trim() != row.symbol
-            || !row.amount.is_finite()
+        if !registrar_pierna(&mut legs, &row.symbol, &row.position_side, row.amount)
             || !row.entry_price.is_finite()
             || row.entry_price < 0.0
             || !row.leverage.is_finite()
@@ -177,11 +193,6 @@ pub fn parse_active_positions(text: &str) -> Result<Vec<ActivePosition>, String>
         {
             return Err(invalid());
         }
-        let mask = legs.entry(row.symbol.clone()).or_default();
-        if (*mask & bit) != 0 || (*mask != 0 && (bit == 1 || *mask == 1)) {
-            return Err(invalid()); // Duplicate leg or mixed one-way/hedge modes.
-        }
-        *mask |= bit;
         if row.amount != 0.0 {
             positions.push(ActivePosition {
                 symbol: row.symbol,

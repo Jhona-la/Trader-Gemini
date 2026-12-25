@@ -110,6 +110,50 @@ pub fn cobertura_leida(
     Ok((tp, sl))
 }
 
+/// Como [`cobertura_leida`], pero sólo cuenta la orden que demuestra que cierra la posición: orden de salida,
+/// de su lado, con cantidad y disparo, y sin repetir. Una duda es un error de lectura: el vigilante relee en
+/// vez de reponer a ciegas. Se activa con TG_COBERTURA_VERIFICADA=1.
+pub fn cobertura_verificada(
+    lectura: Result<Vec<OpenAlgoOrder>, String>,
+    simbolo: &str,
+    is_long: bool,
+    dual: bool,
+) -> Result<(f64, f64), String> {
+    let (lado, contrario, cierre) = match is_long {
+        true => ("LONG", "SHORT", "SELL"),
+        false => ("SHORT", "LONG", "BUY"),
+    };
+    let mut vistas = HashSet::new();
+    let mut piernas = Vec::new();
+    for a in lectura? {
+        let acabada = matches!(
+            a.algo_status.as_str(),
+            "FINISHED" | "CANCELED" | "REJECTED" | "EXPIRED"
+        );
+        if a.symbol == simbolo && (acabada || (dual && a.position_side == contrario)) {
+            continue;
+        }
+        let reduce = dual || a.solo_reducir == true || a.solo_reducir == "true";
+        let cierra = a.symbol == simbolo
+            && a.algo_status == "NEW"
+            && a.position_side == if dual { lado } else { "BOTH" }
+            && a.lado == cierre
+            && reduce
+            && crate::trade_accounting::is_closing_bracket_order(&a.order_type)
+            && a.quantity.is_finite()
+            && a.quantity > 0.0
+            && (a.trigger_price.is_finite() && a.trigger_price > 0.0
+                || a.order_type == "TRAILING_STOP_MARKET")
+            && (a.algo_id != 0 || !a.client_algo_id.is_empty())
+            && vistas.insert((a.algo_id, a.client_algo_id.clone()));
+        if !cierra {
+            return Err("COBERTURA_ND: pierna sin evidencia de cierre".into());
+        }
+        piernas.push(a);
+    }
+    cobertura_leida(Ok(piernas), is_long)
+}
+
 /// B2.6 / D-698: si la pierna no tiene debajo una posición que pueda estar
 /// protegiendo. Una pierna LONG o SHORT (hedge) la tiene si hay una posición
 /// abierta de su lado; una BOTH (one-way) o sin `positionSide`, si hay
@@ -548,6 +592,64 @@ mod tests {
             "el corto sólo ve BOTH, sin lado y SHORT: tp {tp}"
         );
         assert!((sl - 9.1).abs() < 1e-12, "sl {sl}");
+    }
+
+    /// Desde el JSON de Binance: una LIMIT que no cierra nada tapaba el hueco del stop.
+    #[test]
+    fn verificada_solo_cuenta_lo_que_demuestra_que_cierra() {
+        let lee = |cambios: &str, dual: bool| {
+            let mut v = serde_json::json!({"algoId":1,"symbol":"X","positionSide":"LONG",
+                "side":"SELL","reduceOnly":false,"algoStatus":"NEW","orderType":"STOP_MARKET",
+                "triggerPrice":"9","quantity":"2"});
+            let cambios: serde_json::Value = serde_json::from_str(cambios).unwrap();
+            for (k, x) in cambios.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let a: OpenAlgoOrder = serde_json::from_value(v).unwrap();
+            let verificada = cobertura_verificada(Ok(vec![a.clone()]), "X", true, dual);
+            (cobertura_leida(Ok(vec![a]), true), verificada.ok())
+        };
+        let stop = Some((0.0, 2.0));
+        for (cambios, dual, esperado) in [
+            ("{}", true, stop),
+            (
+                r#"{"orderType":"TAKE_PROFIT_MARKET"}"#,
+                true,
+                Some((2.0, 0.0)),
+            ),
+            (
+                r#"{"orderType":"TRAILING_STOP_MARKET","triggerPrice":"0"}"#,
+                true,
+                stop,
+            ),
+            (r#"{"positionSide":"SHORT"}"#, true, Some((0.0, 0.0))),
+            (r#"{"algoStatus":"EXPIRED"}"#, true, Some((0.0, 0.0))),
+            (r#"{"positionSide":"BOTH","reduceOnly":true}"#, false, stop),
+            (r#"{"positionSide":"BOTH"}"#, false, None),
+            (r#"{"positionSide":"BOTH","reduceOnly":null}"#, false, None),
+            (r#"{"orderType":"LIMIT"}"#, true, None),
+            (r#"{"side":"BUY"}"#, true, None),
+            (r#"{"positionSide":""}"#, true, None),
+            (r#"{"algoStatus":"TRIGGERING"}"#, true, None),
+            (r#"{"triggerPrice":"0"}"#, true, None),
+            (r#"{"quantity":"0"}"#, true, None),
+            (r#"{"symbol":"Y"}"#, true, None),
+            (r#"{"algoId":0}"#, true, None),
+        ] {
+            assert_eq!(lee(cambios, dual).1, esperado, "{cambios}");
+        }
+        // El hueco: sin verificar, la LIMIT cuenta como un stop de 2.
+        assert_eq!(lee(r#"{"orderType":"LIMIT"}"#, true).0, Ok((0.0, 2.0)));
+        let repetida = OpenAlgoOrder {
+            algo_id: 1,
+            lado: "SELL".into(),
+            trigger_price: 9.0,
+            ..pierna("X", "STOP_MARKET", "LONG", "NEW", 2.0)
+        };
+        let dos = Ok(vec![repetida.clone(), repetida]);
+        assert!(cobertura_verificada(dos, "X", true, true).is_err());
+        let r = cobertura_verificada(Err("429".into()), "X", true, true);
+        assert_eq!(r, Err("429".into()));
     }
 
     /// La regla de D-698 que el host aplicaba en línea, sin cambios.

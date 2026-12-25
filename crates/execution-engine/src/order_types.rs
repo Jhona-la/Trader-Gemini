@@ -104,6 +104,9 @@ pub struct OpenAlgoOrder {
     pub client_algo_id: String,
     #[serde(default)]
     pub symbol: String,
+    /// Tal como viene: un nulo no puede impedir leer las demás órdenes.
+    #[serde(rename = "reduceOnly", default)]
+    pub solo_reducir: serde_json::Value,
     /// STOP_MARKET | TAKE_PROFIT_MARKET | TRAILING_STOP_MARKET | …
     #[serde(rename = "orderType", default)]
     pub order_type: String,
