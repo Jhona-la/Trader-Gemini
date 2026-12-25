@@ -108,11 +108,39 @@ impl Configuracion<'_> {
             return Err("dirección ajena a Testnet".into());
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
-        if [self.estado, self.alto].contains(&Path::new(&direccion)) {
+        let choca = |otra| mismo_destino(Path::new(&direccion), otra);
+        if !direccion.is_empty() && (choca(self.estado) || choca(self.alto)) {
             return Err("TG_DIRECCION_SEIS borraría el diario o pediría el alto".into());
         }
         Ok(self.activa)
     }
+}
+
+/// ¿Son el mismo archivo, aunque uno se escriba relativo, con otro camino o con otras mayúsculas?
+fn mismo_destino(a: &Path, b: &Path) -> bool {
+    let entero = |r: &Path| {
+        let r = std::path::absolute(r).unwrap_or_else(|_| r.to_path_buf());
+        let carpeta = r.parent().and_then(|c| c.canonicalize().ok());
+        let r = match (carpeta, r.file_name()) {
+            (Some(c), Some(n)) => c.join(n),
+            _ => r,
+        };
+        let r = r.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            r.to_lowercase()
+        } else {
+            r
+        }
+    };
+    entero(a) == entero(b)
+}
+
+/// Sólo se pisa otra dirección. `--mirar` no sabe dónde está el diario: un camino equivocado lo borraría.
+fn publicar_direccion(ruta: &Path, linea: &str) -> std::io::Result<()> {
+    if std::fs::read(ruta).is_ok_and(|b| !b.starts_with(b"{\"vela\":")) {
+        return Err(std::io::Error::other("en TG_DIRECCION_SEIS hay otra cosa"));
+    }
+    write_atomic(ruta, linea.as_bytes())
 }
 
 #[derive(Clone, Debug)]
@@ -528,8 +556,7 @@ impl Objetivo {
         };
         let linea = self.linea();
         let resultado =
-            tokio::task::spawn_blocking(move || write_atomic(Path::new(&ruta), linea.as_bytes()))
-                .await;
+            tokio::task::spawn_blocking(move || publicar_direccion(Path::new(&ruta), &linea)).await;
         if !matches!(resultado, Ok(Ok(()))) {
             eprintln!("no se publicó el objetivo de Seis: {resultado:?}");
         }
@@ -2006,7 +2033,10 @@ impl Motor {
                 break;
             }
             // Lo que hay que cerrar no espera nunca más de un minuto.
-            let descansa = self.castigo.get(s).is_some_and(|c| c.0 + CASTIGO_MS > ahora);
+            let descansa = self
+                .castigo
+                .get(s)
+                .is_some_and(|c| c.0 + CASTIGO_MS > ahora);
             if descansa || self.registro.pendientes.values().any(|otra| s == otra) {
                 continue;
             }
@@ -2155,6 +2185,22 @@ pub async fn mirar(seis: &Seis) -> Resultado<()> {
     Ok(())
 }
 
+const CERROJO: &str = "cartera_seis_";
+
+/// ¿Hay una cartera en marcha? Mira si alguien tiene tomado su cerrojo en `carpeta`, la temporal del equipo.
+/// Sin reparto de monedas, el bot tomaría por suyas las posiciones de la cartera y al parar las cerraría.
+pub fn hay_cartera_en_marcha(carpeta: &Path) -> bool {
+    let Ok(archivos) = std::fs::read_dir(carpeta) else {
+        return false;
+    };
+    archivos.flatten().any(|a| {
+        let nombre = a.file_name().to_string_lossy().into_owned();
+        let suyo = nombre.starts_with(CERROJO) && nombre.ends_with(".lock");
+        let abre = || std::fs::OpenOptions::new().write(true).open(a.path());
+        suyo && abre().is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    })
+}
+
 pub async fn ejecutar(
     config: Configuracion<'_>,
     seis: &Seis,
@@ -2176,7 +2222,7 @@ pub async fn ejecutar(
         .truncate(false)
         .read(true)
         .write(true)
-        .open(std::env::temp_dir().join(format!("cartera_seis_{}.lock", &cuenta[..16])))
+        .open(std::env::temp_dir().join(format!("{CERROJO}{}.lock", &cuenta[..16])))
         .map_err(|e| format!("archivo de exclusión: {e}"))?;
     bloqueo
         .try_lock()
@@ -3363,6 +3409,51 @@ mod pruebas {
         });
         m.respuesta(&p, puesta, t - T);
         assert!(m.seguidas.is_empty());
+    }
+
+    #[test]
+    fn la_direccion_no_pisa_el_diario_ni_por_otro_camino() {
+        let c = std::env::temp_dir().join(format!("direccion_{}", std::process::id()));
+        std::fs::create_dir_all(c.join("otra")).unwrap();
+        let (diario, rodeo) = (c.join("estado.json"), c.join("otra/../estado.json"));
+        assert!(mismo_destino(&diario, &rodeo) && mismo_destino(Path::new("x"), Path::new("./x")));
+        assert!(!mismo_destino(&diario, &c.join("alto")));
+        assert_eq!(
+            mismo_destino(&diario, &c.join("ESTADO.json")),
+            cfg!(windows)
+        );
+        std::fs::write(&diario, r#"{"cuenta":"x"}"#).unwrap();
+        assert!(publicar_direccion(&rodeo, "{\"vela\":1,\"pesos\":{}}").is_err());
+        assert_eq!(std::fs::read(&diario).unwrap(), br#"{"cuenta":"x"}"#);
+        for vela in ["{\"vela\":1,\"pesos\":{}}", "{\"vela\":2,\"pesos\":{}}"] {
+            publicar_direccion(&c.join("direccion.json"), vela).unwrap();
+        }
+        assert!(std::fs::read(c.join("direccion.json"))
+            .unwrap()
+            .starts_with(b"{\"vela\":2"));
+        std::fs::remove_dir_all(&c).unwrap();
+    }
+
+    #[test]
+    fn el_cerrojo_tomado_delata_a_la_cartera_en_marcha() {
+        let c = std::env::temp_dir().join(format!("cerrojo_{}", std::process::id()));
+        std::fs::create_dir_all(&c).unwrap();
+        assert!(!hay_cartera_en_marcha(&c.join("no_existe")) && !hay_cartera_en_marcha(&c));
+        let toma = |nombre: &str| {
+            let f = std::fs::File::create(c.join(nombre)).unwrap();
+            f.try_lock().unwrap();
+            f
+        };
+        let ajeno = toma("otra_cosa.lock");
+        assert!(!hay_cartera_en_marcha(&c));
+        let suyo = toma("cartera_seis_0011223344556677.lock");
+        assert!(hay_cartera_en_marcha(&c));
+        drop((ajeno, suyo));
+        assert!(
+            !hay_cartera_en_marcha(&c),
+            "el archivo se queda y el cerrojo no"
+        );
+        std::fs::remove_dir_all(&c).unwrap();
     }
 
     #[test]

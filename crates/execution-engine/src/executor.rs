@@ -1994,17 +1994,28 @@ impl OrderExecutor {
             Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK),
         )?;
         let buf = self.consulta_sin_simbolo("/fapi/v3/positionRisk", hora)?;
-        let (limits, texto) = self.get_payload_account(buf.as_str(), &cupo).await?;
-        self.update_limits(&limits);
-        let mut cola = self.cola_adl.lock().unwrap_or_else(|p| p.into_inner());
-        let filas = cola.leer(&texto, |p, q| {
-            eprintln!(
-                "[ADL] {} {} sube a {q}/4",
-                p.symbol,
-                if p.is_long() { "LONG" } else { "SHORT" }
-            );
-        })?;
-        filas_del_bot(filas, None, |p| &p.symbol)
+        let v3 = match self.get_payload_account(buf.as_str(), &cupo).await {
+            Ok((limits, texto)) => {
+                self.update_limits(&limits);
+                let mut cola = self.cola_adl.lock().unwrap_or_else(|p| p.into_inner());
+                cola.leer(&texto, |p, q| {
+                    if crate::reparto::del_bot(&p.symbol) {
+                        let lado = if p.is_long() { "LONG" } else { "SHORT" };
+                        eprintln!("[ADL] {} {lado} sube a {q}/4", p.symbol);
+                    }
+                })
+            }
+            Err(e) if crate::freno_temporal::es_freno_temporal(&e) => return Err(e),
+            Err(e) => Err(e),
+        };
+        match v3 {
+            Ok(filas) => filas_del_bot(filas, None, |p| &p.symbol),
+            // La cola del desapalancamiento es sólo un aviso: si la v3 no sirve, se protege con la v2 de siempre.
+            Err(e) => {
+                eprintln!("[ADL] la lista v3 no sirve, se lee la v2: {e}");
+                self.fetch_position_risk().await
+            }
+        }
     }
 
     /// F1.7: GET /fapi/v2/positionRisk — posiciones abiertas según el EXCHANGE.
@@ -4353,6 +4364,8 @@ impl ExecutionProvider for OrderExecutor {
         let filter = self.get_symbol_filter(symbol).await?;
         // La propia descarga pudo bajar la cuota o armar el freno. No cobrar dos veces la entrada.
         cupo.readmitir(self.get_synced_timestamp())?;
+        // Y traer la fecha de retirada que antes no se conocía.
+        self.validar_entrada_por_retirada(symbol)?;
         let tick_size = filter.tick_size;
 
         if let Some(payload) =
@@ -9631,6 +9644,31 @@ mod tests_lote18 {
         Some((base, bitacora, h))
     }
 
+    /// Contesta `una` a las rutas que contienen `ruta` y `otra` a las demás, las veces que haga falta.
+    async fn servidor_por_ruta(
+        ruta: &'static str,
+        una: String,
+        otra: String,
+    ) -> (String, Bitacora, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", oyente.local_addr().unwrap());
+        let bitacora = Bitacora::default();
+        let notas = Arc::clone(&bitacora);
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = oyente.accept().await {
+                let mut peticion = [0u8; 8192];
+                let n = s.read(&mut peticion).await.unwrap_or(0);
+                let linea = String::from_utf8_lossy(&peticion[..n]).into_owned();
+                let contesta = if linea.contains(ruta) { &una } else { &otra };
+                let _ = s.write_all(contesta.as_bytes()).await;
+                let _ = s.shutdown().await;
+                notas.lock().unwrap().push(linea);
+            }
+        });
+        (base, bitacora, h)
+    }
+
     #[tokio::test]
     async fn margen_un_get_firmado_sin_simbolo_y_una_sola_lectura_del_vigilante() {
         let tabla = r#"[{"symbol":"ETHUSDT","brackets":[
@@ -9660,6 +9698,34 @@ mod tests_lote18 {
         {
             assert!(peticion.starts_with(&format!("GET {ruta}?timestamp=")));
             assert!(peticion.contains("&signature=") && !peticion.contains("symbol="));
+        }
+    }
+
+    /// Si la lista v3 no existe o no se entiende, el vigilante sigue con la v2. Un 429 no se insiste.
+    #[tokio::test]
+    async fn margen_sin_la_v3_el_vigilante_lee_la_v2() {
+        let v2 = ok(
+            r#"[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"2",
+            "entryPrice":"100","leverage":"1","updateTime":123}]"#,
+        );
+        let no_existe = respuesta(
+            "404 Not Found",
+            "",
+            r#"{"code":-5000,"msg":"Path invalid"}"#,
+        );
+        let limite = respuesta("429 Too Many Requests", "Retry-After: 7\r\n", "{}");
+        for (v3, sale) in [(no_existe, true), (ok("{}"), true), (limite, false)] {
+            // Un GET firmado puede repetirse una vez: el servidor contesta lo mismo a toda la ruta v3.
+            let (base, notas, tarea) = servidor_por_ruta("/fapi/v3/", v3, v2.clone()).await;
+            let ex = ejecutor(&base, true);
+            let filas = ex.posiciones_vigilante().await;
+            tarea.abort();
+            let pide_v2 = notas
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("/fapi/v2/positionRisk"));
+            assert_eq!((filas.is_ok_and(|f| f.len() == 1), pide_v2), (sale, sale));
         }
     }
 
@@ -10051,6 +10117,42 @@ mod tests_lote18 {
         let log = peticiones.lock().unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0].starts_with("GET /fapi/v1/exchangeInfo"));
+    }
+
+    /// La fecha llega con los filtros, a mitad de la propia orden: no sale.
+    #[tokio::test]
+    async fn retirada_que_se_conoce_a_mitad_de_la_orden() {
+        let s = "CONTRATOFRIOUSDT";
+        let info = serde_json::json!({"symbols":[{
+            "symbol":s, "deliveryDate":current_timestamp_ms() + 7_200_000,
+            "filters":[{"filterType":"LOT_SIZE","stepSize":"0.001"},
+                       {"filterType":"PRICE_FILTER","tickSize":"0.1"}]
+        }]});
+        let (base, peticiones, h) = servidor(vec![ok(&info.to_string()), ok("{}")])
+            .await
+            .unwrap();
+        let ex = ejecutor(&base, true);
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(s.to_string(), 1);
+        ex.active_leverage.store(Arc::new(cache));
+        let orden = ValidatedOrder {
+            signal: SignalType::Long,
+            volume_usd: 100.0,
+            leverage: 1.0,
+            maker_only: false,
+            tp_target: 0.0,
+            sl_target: 0.0,
+            fee_buffer_multiplier: 1.0,
+            tau_ms: 60_000.0,
+        };
+        let r = ex.execute_order(&orden, s, 100.0, 0.001).await;
+        h.abort();
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("OMS_ENTRY_WITHHELD:")),
+            "{r:?}"
+        );
+        assert!(ex.registry().active_orders().is_empty());
+        assert_eq!(peticiones.lock().unwrap().len(), 1);
     }
 
     #[test]

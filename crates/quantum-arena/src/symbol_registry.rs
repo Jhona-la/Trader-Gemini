@@ -22,12 +22,13 @@ lazy_static! {
 
 lazy_static! {
     /// Cuándo deja de cotizar cada contrato, en Binance real y en Testnet. Lo publica quien ya
-    /// descarga exchangeInfo. Un contrato que falta en una lista posterior conserva su fecha.
+    /// descarga exchangeInfo. El que falta en una lista posterior, o llega sin fecha, conserva la suya.
     static ref ENTREGAS: [ArcSwap<std::collections::HashMap<String, u64>>; 2] =
         std::array::from_fn(|_| ArcSwap::default());
 }
 
-/// Con menos de esto no se abre. Las salidas de siempre cierran mucho antes de tres días.
+/// Con menos de esto no se abre. Lo que ya estaba abierto se protege y se cierra como siempre; si aguanta hasta
+/// el final, lo liquida Binance al retirar el contrato.
 pub const SIN_ABRIR_ANTES_DE_RETIRADA_MS: u64 = 3 * 86_400_000;
 
 pub fn publicar_entregas<'a>(
@@ -38,11 +39,9 @@ pub fn publicar_entregas<'a>(
     ENTREGAS[usize::from(testnet)].rcu(|anterior| {
         let mut nuevo = (**anterior).clone();
         for &(simbolo, fecha) in &filas {
-            let simbolo = simbolo.to_ascii_uppercase();
-            match fecha {
-                Some(fecha) => nuevo.insert(simbolo, fecha),
-                None => nuevo.remove(&simbolo),
-            };
+            if let Some(fecha) = fecha {
+                nuevo.insert(simbolo.to_ascii_uppercase(), fecha);
+            }
         }
         nuevo
     });
@@ -80,7 +79,7 @@ mod pruebas_retirada {
         assert!(se_retira(true, "pruebaretirousdt", 5));
         assert!(!se_retira(false, s, 5));
         publicar_entregas(true, [(s, None)]);
-        assert!(!se_retira(true, s, 5));
+        assert!(se_retira(true, s, 5), "sin fecha no se borra la que había");
     }
 }
 

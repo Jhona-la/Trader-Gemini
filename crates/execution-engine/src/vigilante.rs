@@ -217,7 +217,9 @@ pub fn cobertura_leida(
         let side_ok =
             a.position_side == want_side || a.position_side == "BOTH" || a.position_side.is_empty();
         let live = matches!(a.algo_status.as_str(), "NEW" | "TRIGGERING" | "TRIGGERED");
-        if !side_ok || !live {
+        // Una venta no protege a un corto: con un solo lado, la orden de antes de darse la vuelta sigue ahí.
+        let al_reves = matches!(a.lado.as_str(), "BUY" | "SELL") && a.lado != cierre;
+        if !side_ok || !live || al_reves {
             continue;
         }
         let objetivo = a.order_type.contains("TAKE_PROFIT");
@@ -940,6 +942,20 @@ mod tests {
             let v = cobertura_verificada(Ok(uno), "BTCUSDT", largo, dual);
             assert_eq!(v.is_ok_and(|(_, sl)| sl > 1e9), cubre, "{posicion} {lado}");
         }
+    }
+
+    /// Con un solo lado, tras darse la vuelta: la venta que protegía al largo no protege al corto.
+    #[test]
+    fn una_orden_del_otro_sentido_no_cubre() {
+        let venta = OpenAlgoOrder {
+            lado: "SELL".into(),
+            ..pierna("X", "STOP_MARKET", "BOTH", "NEW", 1.0)
+        };
+        let cubre = |largo| cobertura_leida(Ok(vec![venta.clone()]), largo);
+        assert_eq!(
+            (cubre(true), cubre(false)),
+            (Ok((0.0, 1.0)), Ok((0.0, 0.0)))
+        );
     }
 
     /// Un largo sin stop y un corto con el suyo ilegible: al largo se le repone igual.

@@ -26,7 +26,8 @@ pub fn prolongar(host: &str, espera: Duration) {
     }
 }
 
-fn restante(host: &str) -> Option<Duration> {
+/// Lo que queda de pausa en ese host, si la hay.
+pub fn restante(host: &str) -> Option<Duration> {
     let (origen, pausas) = PAUSAS.get()?;
     let fin = *pausas.lock().unwrap_or_else(|e| e.into_inner()).get(host)?;
     fin.checked_sub(origen.elapsed()).filter(|d| !d.is_zero())

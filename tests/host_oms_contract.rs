@@ -761,6 +761,62 @@ async fn unreconciled_entry_never_mutates_transport_and_ready_entry_uses_real_di
     assert_eq!(transport.submitted.load(Ordering::Relaxed), 1);
 }
 
+/// Como el ejecutor: pasa la frontera justo antes de cada POST de apertura. Tras cada uno se llena un cierre
+/// de la misma moneda y queda por revisar su stop.
+#[derive(Default)]
+struct ConHija(AtomicUsize);
+
+impl EntryTransport for ConHija {
+    fn supports_native_iceberg(&self) -> bool {
+        false
+    }
+
+    async fn configure_leverage(&self, _symbol: &str, _leverage: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {
+        for _ in 0..2 {
+            quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
+            self.0.fetch_add(1, Ordering::Relaxed);
+            execution_engine::purga_pendiente::PURGAS_PENDIENTES.anotar(request.symbol, true);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn un_cierre_por_revisar_para_a_la_hija_y_a_la_entrada_siguiente() {
+    let _universe = universe();
+    let arena = GlobalArena::build_in_own_stack(100.0);
+    let (session, _) = session(true, false);
+    let token = session.snapshot_token();
+    let posiciones = Ok(flat_positions());
+    session.apply_snapshot(
+        &token,
+        posiciones,
+        Ok(Vec::new()),
+        fees(&token),
+        &arena,
+        1_000,
+    );
+    let t = ConHija::default();
+    for _ in 0..2 {
+        let r = session.dispatch_entry(&token, &t, &request(), &arena).await;
+        assert!(
+            matches!(&r, Err(e) if e.contains("cierres por revisar")),
+            "{r:?}"
+        );
+        assert_eq!(t.0.load(Ordering::Relaxed), 1, "sólo salió la primera");
+    }
+    execution_engine::purga_pendiente::PURGAS_PENDIENTES.resolver(request().symbol, true);
+    let normal = Transport::default();
+    let r = session
+        .dispatch_entry(&token, &normal, &request(), &arena)
+        .await;
+    assert_eq!((r, normal.submitted.load(Ordering::Relaxed)), (Ok(()), 1));
+}
+
 #[tokio::test]
 async fn revocation_during_leverage_await_withholds_submission() {
     let _universe = universe();

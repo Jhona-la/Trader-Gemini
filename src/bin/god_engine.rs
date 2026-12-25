@@ -3072,6 +3072,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if execution_engine::reparto::activo() && !contexto_arranque.testnet() {
         return Err("El reparto de símbolos sólo está habilitado en Testnet".into());
     }
+    if contexto_arranque.testnet()
+        && !execution_engine::reparto::activo()
+        && quantum_engine::cartera_viva::hay_cartera_en_marcha(&std::env::temp_dir())
+    {
+        return Err("Hay una cartera en marcha en este equipo: se para, o se reparten las monedas con TG_MONEDAS_BOT".into());
+    }
     let (fase_cartera, linea_fase_cartera) = FaseCartera::de_arranque(
         std::env::var_os("CARTERA_FASE").as_deref(),
         contexto_arranque.testnet(),
@@ -6793,12 +6799,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // No FX conversion: quarantine only the affected symbol's
                     // fee evidence; this is not an instruction to clear its veto.
                     // El puente, la paridad y los flujos externos conservan el historial completo.
-                    let mut fee_partition = execution_engine::income_evidence::partition_legacy_fee_evidence(&entries);
-                    if execution_engine::reparto::activo() {
-                        fee_partition.same_asset_by_symbol.retain(|s, _| execution_engine::reparto::del_bot(s));
-                        fee_partition.rejected_by_symbol.retain(|s, _| execution_engine::reparto::del_bot(s));
-                    }
-                    for (symbol, reason) in &fee_partition.rejected_by_symbol {
+                    // También la financiación por cobrar: la paga el mismo saldo, sea de quien sea la moneda.
+                    let fee_partition = execution_engine::income_evidence::partition_legacy_fee_evidence(&entries);
+                    for (symbol, reason) in fee_partition.rejected_by_symbol.iter().filter(|(s, _)| execution_engine::reparto::del_bot(s)) {
                         telemetry_server::telemetry_log!("[FEE-BREAKER] {} numerario no utilizable: {:?}; requiere reconciliación", symbol, reason);
                     }
                     // LG-8: los registros REALIZED_PNL se agrupan en cierres por
@@ -6813,6 +6816,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         std::collections::HashMap::new();
                     for e in fee_partition.same_asset_by_symbol.values().flatten() {
                         if e.symbol.is_empty() {
+                            continue;
+                        }
+                        if !execution_engine::reparto::del_bot(&e.symbol) {
                             continue;
                         }
                         let a = per.entry(e.symbol.clone()).or_default();
@@ -7732,6 +7738,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 == events_at_start
                         {
                             quantum_arena::protection_health::clear_dirty();
+                        }
+                        // Un cierre que llega entre la comparación y el borrado no espera un minuto.
+                        if completa
+                            && !quantum_arena::protection_health::is_dirty()
+                            && quantum_arena::protection_health::terminal_events_seen()
+                                != events_at_start
+                        {
+                            quantum_arena::protection_health::mark_dirty();
                         }
                     }
                 }

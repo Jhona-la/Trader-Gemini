@@ -2685,6 +2685,7 @@ impl OmsSession {
         if !execution_engine::reparto::del_bot(request.symbol) {
             return Err("OMS_ENTRY_WITHHELD: símbolo fuera del reparto".into());
         }
+        entrada_vigente(&token.executor, request.symbol)?;
         // V4I (INV-E): la orden que respalda la reserva, para atribuirle cada fill del stream.
         // V4J (punto 3): con su cantidad (la misma unidad que la `l` de cada fill).
         if let Some(clave) = reserva {
@@ -2695,9 +2696,6 @@ impl OmsSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);
         }
-        token
-            .executor
-            .validar_entrada_por_retirada(request.symbol)?;
         self.admitir_seis(request)?;
         let guarded = GuardedEntry {
             session: self,
@@ -2708,6 +2706,18 @@ impl OmsSession {
         };
         entry_dispatch::dispatch_entry(&guarded, request).await
     }
+}
+
+/// Lo que puede cambiar mientras una entrada espera: la moneda se retira, o se llena un cierre y su stop sigue
+/// en Binance al precio de antes. Se mira al despachar y en cada entrega, también en la de la hija taker.
+fn entrada_vigente(executor: &OrderExecutor, simbolo: &str) -> Result<(), String> {
+    executor.validar_entrada_por_retirada(simbolo)?;
+    if execution_engine::purga_pendiente::PURGAS_PENDIENTES.bloquea_entrada(simbolo) {
+        return Err(format!(
+            "OMS_ENTRY_WITHHELD: {simbolo} tiene cierres por revisar"
+        ));
+    }
+    Ok(())
 }
 
 type SettlementSide = (String, bool);
@@ -3207,10 +3217,7 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // durante la red.
         let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();
         let validar = || {
-            // También para la hija taker si se cruzaron las 72 h esperando al maker.
-            self.token
-                .executor
-                .validar_entrada_por_retirada(request.symbol)?;
+            entrada_vigente(&self.token.executor, request.symbol)?;
             self.session.revisar_seis(request, frontera.cruzada())?;
             self.session
                 .entrega_vigente(self.token, self.arena, self.reserva)

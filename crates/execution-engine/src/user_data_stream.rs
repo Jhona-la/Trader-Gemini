@@ -254,7 +254,7 @@ fn cierre_ilegible(text: &str, pendientes: &crate::purga_pendiente::PurgasPendie
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
         let o = &v["o"];
         if let (Some("FILLED"), Some(s)) = (o["X"].as_str(), o["s"].as_str()) {
-            if !s.trim().is_empty() {
+            if !s.trim().is_empty() && crate::reparto::del_bot(s) {
                 pendientes.revisar(
                     s,
                     lado_cerrado(
