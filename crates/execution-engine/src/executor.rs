@@ -3462,6 +3462,7 @@ impl OrderExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enviar_objetivo(
         &self,
         simbolo: &str,
