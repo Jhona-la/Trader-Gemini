@@ -72,17 +72,7 @@ fn movimientos(
             | "INSURANCE_CLEAR" => {
                 caja.comisiones += super::signed_commission_cost(f.income).ok_or("comisión")?
             }
-            // Para el saldo USDT, los cambios de activo y los premios también son
-            // entradas o salidas de caja independientes del resultado de la estrategia.
-            tipo if risk_engine::drawdown::es_flujo_externo(tipo)
-                || matches!(
-                    tipo,
-                    "AUTO_EXCHANGE"
-                        | "CONTEST_REWARD"
-                        | "WELCOME_BONUS"
-                        | "STRATEGY_UMFUTURES_TRANSFER"
-                ) =>
-            {
+            tipo if risk_engine::drawdown::es_flujo_externo(tipo) => {
                 let clave = (f.income_type.clone(), f.tran_id);
                 if let Some(previo) = aplicados
                     .get(&clave)

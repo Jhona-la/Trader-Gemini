@@ -647,6 +647,55 @@ impl<'a> PosicionAProteger<'a> {
                 && edad.as_secs() < 5 * u64::from(execution_engine::vigilante::CICLOS_NOMINALES)
         })
     }
+
+    // El primer par usa la misma referencia, edad y redondeo que la reposición.
+    fn stop_inicial(
+        &self,
+        dual: bool,
+        precio: f64,
+        tick: f64,
+    ) -> Result<Option<f64>, &'static str> {
+        use execution_engine::vigilante::{margen_stop, MargenStop};
+        let Some(p) = self.riesgo_del_lado(dual).filter(|_| self.control.reponer) else {
+            return Ok(None);
+        };
+        let sl = execution_engine::executor::OrderExecutor::round_stop_away_from_entry(
+            precio,
+            tick,
+            self.is_long,
+        );
+        if margen_stop(self.is_long, sl, Some(p.liquidation_price), tick)
+            != MargenStop::LiquidaAntes
+        {
+            return Ok(None);
+        }
+        self.ajuste_stop(sl, "CONTRACT_PRICE", tick)
+            .map(Some)
+            .ok_or("SL posterior a la liquidación sin ajuste seguro")
+    }
+}
+
+/// Las mejoras que se encienden por variable, tal como las ve este proceso. De una ruta sólo se dice que está.
+fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
+    [
+        "TG_COBERTURA_VERIFICADA",
+        "TG_STOP_ANTES_DE_LIQUIDAR",
+        "TG_FILTRO_IOC",
+        "TG_SIGMA_PREVISTA",
+        "TG_CONSENSO",
+        "TG_OBJETIVO_PACIENTE",
+        "TG_DIRECCION_SEIS",
+        "TG_CONGELAR_DESCUADRE",
+        "TG_KELLY_PRECIO_REAL",
+        "TG_PUERTA_LIBRO",
+        "TG_PAREDES",
+    ]
+    .map(|n| {
+        let v = valor(n).filter(|v| !v.is_empty()).unwrap_or("no".into());
+        let v = if v.len() > 12 { "sí" } else { &v };
+        format!("{}={v}", &n[3..])
+    })
+    .join(" ")
 }
 
 /// Resultado de una auditoría de cobertura (B1.3 + HOST-024).
@@ -1343,96 +1392,7 @@ async fn ensure_position_protected(
     // -4164 exceptúa las reduce-only. Si el exchange la rechaza,
     // `note_rejection` lo cuenta y el watchdog escala con EVIDENCIA (B3.5b),
     // no con una suposición; si la acepta, la posición queda cubierta.
-    if !paciente && tp_gap >= f.step_size {
-        let mut trig = tp_price;
-        let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
-        for intent in 0..2 {
-            let id = format!("wdTP_{}_{}", micros, intent);
-            match executor
-                .place_algo_leg(
-                    symbol,
-                    is_long,
-                    "TAKE_PROFIT_MARKET",
-                    tp_gap,
-                    trig,
-                    f.step_size,
-                    f.tick_size,
-                    &id,
-                    false,
-                    false,
-                )
-                .await
-            {
-                Ok(()) => {
-                    telemetry_server::telemetry_log!(
-                        "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag,
-                        symbol,
-                        tp_gap,
-                        trig,
-                        tp_covered,
-                        pos_qty
-                    );
-                    audit.tp_gap = 0.0;
-                    break;
-                }
-                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
-                    Some(cur) => {
-                        trig = if is_long {
-                            cur * (1.0 + frac_tp)
-                        } else {
-                            cur * (1.0 - frac_tp)
-                        };
-                        telemetry_server::telemetry_log!(
-                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                            tag,
-                            symbol,
-                            tp_price,
-                            trig
-                        );
-                    }
-                    None => {
-                        telemetry_server::telemetry_log!(
-                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
-                            tag,
-                            symbol,
-                            e
-                        );
-                        break;
-                    }
-                },
-                Err(e) => {
-                    // B3.5b: evidencia positiva de rechazo para el
-                    // escalado, de esta posición (símbolo y lado). Sólo
-                    // cuenta un código del exchange; la red, un 5xx y los
-                    // -1000, -1006 y -1007 (ejecución desconocida) no
-                    // (I-14, N44).
-                    let rechazo =
-                        quantum_arena::protection_health::note_rejection(symbol, is_long, &e);
-                    // I-14 (N44): frenada sin salir, se reintenta en el
-                    // ciclo siguiente.
-                    let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
-                    telemetry_server::telemetry_log!(
-                        "⚠️ [{}] top-up TP {} falló ({}): {}",
-                        tag,
-                        symbol,
-                        if rechazo {
-                            "rechazo del exchange"
-                        } else if frenada {
-                            "frenada: se reintenta en el ciclo siguiente"
-                        } else {
-                            "no cuenta como rechazo"
-                        },
-                        e
-                    );
-                    if frenada && audit.colocacion_frenada.is_none() {
-                        audit.colocacion_frenada = Some(e);
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    // Primero el stop: mientras falta, cada petición de más es tiempo sin protección.
     if reponer_stop {
         let mut trig = sl_price;
         let frac_sl = ((sl_price - entry_price).abs() / entry_price).max(0.0015);
@@ -1511,6 +1471,96 @@ async fn ensure_position_protected(
                     let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
                     telemetry_server::telemetry_log!(
                         "⚠️ [{}] top-up SL {} falló ({}): {}",
+                        tag,
+                        symbol,
+                        if rechazo {
+                            "rechazo del exchange"
+                        } else if frenada {
+                            "frenada: se reintenta en el ciclo siguiente"
+                        } else {
+                            "no cuenta como rechazo"
+                        },
+                        e
+                    );
+                    if frenada && audit.colocacion_frenada.is_none() {
+                        audit.colocacion_frenada = Some(e);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !paciente && tp_gap >= f.step_size {
+        let mut trig = tp_price;
+        let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
+        for intent in 0..2 {
+            let id = format!("wdTP_{}_{}", micros, intent);
+            match executor
+                .place_algo_leg(
+                    symbol,
+                    is_long,
+                    "TAKE_PROFIT_MARKET",
+                    tp_gap,
+                    trig,
+                    f.step_size,
+                    f.tick_size,
+                    &id,
+                    false,
+                    false,
+                )
+                .await
+            {
+                Ok(()) => {
+                    telemetry_server::telemetry_log!(
+                        "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
+                        tag,
+                        symbol,
+                        tp_gap,
+                        trig,
+                        tp_covered,
+                        pos_qty
+                    );
+                    audit.tp_gap = 0.0;
+                    break;
+                }
+                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
+                    Some(cur) => {
+                        trig = if is_long {
+                            cur * (1.0 + frac_tp)
+                        } else {
+                            cur * (1.0 - frac_tp)
+                        };
+                        telemetry_server::telemetry_log!(
+                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
+                            tag,
+                            symbol,
+                            tp_price,
+                            trig
+                        );
+                    }
+                    None => {
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
+                            tag,
+                            symbol,
+                            e
+                        );
+                        break;
+                    }
+                },
+                Err(e) => {
+                    // B3.5b: evidencia positiva de rechazo para el
+                    // escalado, de esta posición (símbolo y lado). Sólo
+                    // cuenta un código del exchange; la red, un 5xx y los
+                    // -1000, -1006 y -1007 (ejecución desconocida) no
+                    // (I-14, N44).
+                    let rechazo =
+                        quantum_arena::protection_health::note_rejection(symbol, is_long, &e);
+                    // I-14 (N44): frenada sin salir, se reintenta en el
+                    // ciclo siguiente.
+                    let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [{}] top-up TP {} falló ({}): {}",
                         tag,
                         symbol,
                         if rechazo {
@@ -1909,13 +1959,17 @@ struct CierreEnCurso {
 }
 
 impl CierreEnCurso {
-    /// Sólo para cierres inmediatos. Un objetivo en el libro necesita un final explícito.
+    /// Un cierre inmediato no tarda más. Un objetivo en el libro espera su final, pero tras un reinicio puede que
+    /// nadie lo cuente: a la semana vale lo que se llenó.
     const ESPERA_MS: u64 = 3_600_000;
+    const SEMANA_MS: u64 = 7 * 86_400_000;
 
     fn acabada(&self, ahora_ms: u64) -> bool {
-        self.llena
-            || (self.objetivo_paciente.is_none()
-                && ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS)
+        let espera = match self.objetivo_paciente {
+            Some(_) => Self::SEMANA_MS,
+            None => Self::ESPERA_MS,
+        };
+        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= espera
     }
 }
 
@@ -1928,6 +1982,19 @@ impl CierresContados {
         neto: Option<f64>,
         ahora_ms: u64,
     ) -> bool {
+        // Un aviso con número y sin hora se perdería por viejo, y uno con una hora que no ha llegado dejaría fuera
+        // todos los siguientes. Los dos cuentan como de ahora.
+        let corregido;
+        let sin_hora = c.ts_ms == 0 || c.ts_ms > ahora_ms.saturating_add(86_400_000);
+        let c = if sin_hora && c.id_orden != 0 && c.id_operacion != 0 {
+            corregido = execution_engine::trade_accounting::BracketClose {
+                ts_ms: ahora_ms,
+                ..c.clone()
+            };
+            &corregido
+        } else {
+            c
+        };
         let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
         let nueva = match neto {
             Some(_) => self.admitir(c),
@@ -3640,6 +3707,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{} cuenta={:016x}",
         contexto_arranque.recibo(),
         cuenta_de_arranque
+    );
+    // De varias mejoras no queda otro rastro: sólo hablan cuando actúan.
+    telemetry_server::telemetry_log!(
+        "🎛️ [INTERRUPTORES] {}",
+        interruptores(|n| std::env::var(n).ok())
     );
     let exec = Arc::new(arc_swap::ArcSwap::from_pointee(order_executor));
     let oms_session = Arc::new(quantum_engine::host_oms::OmsSession::new(
@@ -6301,6 +6373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             reponer: matches!(std::env::var("TG_STOP_ANTES_DE_LIQUIDAR").as_deref(), Ok("1")),
             ..Default::default()
         });
+        let control_altas = Arc::clone(&control_liquidacion);
         // B3.8 — ROTACIÓN DEL DIARIO (auditoría del roadmap): la recuperación
         // sólo necesita el ÚLTIMO registro por (símbolo, lado); sin compactar
         // el diario crece sin cota y cada reconexión lo re-lee entero.
@@ -10276,6 +10349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
 
+                        let control_alta = Arc::clone(&control_altas);
                         rt_handle.spawn(async move {
                             // Retain account identity through fills, rollback and the last OCO/
                             // emergency-close callback, even after submit itself has returned.
@@ -10554,21 +10628,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             tag, parsed_sym_str, order_tp_price, order_sl_price
                                         );
                                         // D-125: Resiliencia OCO con 3 retries y cierre de emergencia si falla
-                                        //
-                                        // OCO-F2 (raza de llenado): el ack del MARKET
-                                        // llega ANTES que los fills asincrónicos del
-                                        // user-stream. Bracketear con la qty teórica
-                                        // cuando la posición real aún es parcial hace
-                                        // que Binance rechace ambas piernas (qty >
-                                        // posición ⇒ -2022 en hedge). Ahora: settle
-                                        // corto de fills + cada intento bracketea
-                                        // min(qty_intentada, posición REAL del exchange).
-                                        // NOTA: si el bracket cubre menos que la
-                                        // posición final, el remanente queda sin
-                                        // protección hasta el siguiente ciclo de
-                                        // reconciliación (arranque) — el settle de
-                                        // 350ms minimiza esa ventana.
-                                        tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                        // Con la guarda activa sólo esperamos si todavía no se ve el lado.
+                                        let revisar_alta = control_alta.reponer && !entry_executor.usa_objetivo_paciente();
+                                        if !revisar_alta {
+                                            tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                        }
                                         let mut oco_success = false;
                                         let mut position_evidence_unknown = false;
                                         // I-8 (N18): los rechazos de cada intento,
@@ -10595,7 +10659,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         break;
                                                     }
                                                 };
-                                                if !still_open {
+                                                if !still_open && revisar_alta && retry == 1 {
+                                                    tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                                } else if !still_open {
                                                     // I-14 (N34): la fila plana puede ser un
                                                     // cierre (el SL local, el aplanado inmune,
                                                     // un TP de un intento anterior) o una
@@ -10616,8 +10682,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 }
                                             }
                                             let qty_intent = cantidad_llenada;
+                                            let mut marca = None;
+                                            let consulta = Instant::now();
                                             let qty_bracket = match entry_executor.fetch_position_risk().await {
                                                 Ok(ps) => {
+                                                    if revisar_alta {
+                                                        let alta = PosicionAProteger {
+                                                            symbol: &parsed_sym_str, is_long: final_is_long,
+                                                            qty: qty_intent, entry_price: reserve_entry_price, entry_tau_ms: 0,
+                                                            riesgo: ps.iter().find(|p| p.symbol == parsed_sym_str
+                                                                && p.is_open() && p.is_long() == final_is_long),
+                                                            consulta, control: &control_alta,
+                                                        };
+                                                        let dual = entry_executor.is_hedge_mode.load(Ordering::SeqCst);
+                                                        match alta.stop_inicial(dual, order_sl_price, dyn_tick_size) {
+                                                            Ok(precio) => marca = precio,
+                                                            Err(e) => {
+                                                                telemetry_engine::telemetry_err!("[LIQUIDACIÓN] {}: {}", parsed_sym_str, e);
+                                                                errores_bracket.push(e.to_string());
+                                                                break; // X-009 relee y cierra el saldo real.
+                                                            }
+                                                        }
+                                                    }
                                                     match execution_engine::reconciliation::cantidad_abierta_del_lado(
                                                         &ps, &parsed_sym_str, final_is_long,
                                                     ) {
@@ -10657,9 +10743,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 );
                                             }
                                             let base_id = format!("CONT_oco_{}_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros(), retry);
-                                            match entry_executor.execute_oco_order(&parsed_sym_str, final_is_long, qty_bracket, order_tp_price, order_sl_price, dyn_step_size, dyn_tick_size, &base_id).await {
+                                            let proteccion = if let Some(precio) = marca {
+                                                let stop = entry_executor.place_algo_leg(
+                                                    &parsed_sym_str, final_is_long, "STOP_MARKET", qty_bracket, precio,
+                                                    dyn_step_size, dyn_tick_size, &format!("{base_id}_SL"), true, false,
+                                                ).await;
+                                                if stop.is_ok() {
+                                                    if let Err(e) = entry_executor.place_algo_leg(
+                                                        &parsed_sym_str, final_is_long, "TAKE_PROFIT_MARKET", qty_bracket,
+                                                        order_tp_price, dyn_step_size, dyn_tick_size, &format!("{base_id}_TP"), false, false,
+                                                    ).await {
+                                                        telemetry_engine::telemetry_err!("[TP] {} con stop confirmado y objetivo pendiente: {}", parsed_sym_str, e);
+                                                        quantum_arena::protection_health::mark_dirty();
+                                                    }
+                                                }
+                                                stop
+                                            } else {
+                                                entry_executor.execute_oco_order(&parsed_sym_str, final_is_long, qty_bracket, order_tp_price, order_sl_price, dyn_step_size, dyn_tick_size, &base_id).await
+                                            };
+                                            match proteccion {
                                                 Ok(_) => {
                                                     oco_success = true;
+                                                    if revisar_alta && qty_bracket < qty_intent {
+                                                        quantum_arena::protection_health::mark_dirty();
+                                                    }
                                                     // B2.7 — DIARIO DE CONTEXTO: persistir qué procesos y
                                                     // predicciones seguían esta posición (directriz del
                                                     // operador: al reconectar, recuperar NO solo la posición
@@ -10743,7 +10850,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // cierre falla — antes los errores se
                                             // tragaban con `let _` dejando posiciones
                                             // naked en el exchange con estado local limpio.
-                                            telemetry_engine::telemetry_err!("🚨 [EMERGENCY CLOSE] Fallaron 3 intentos OCO para {}. Cerrando posición a mercado ANTES de purgar órdenes.", parsed_sym_str);
+                                            telemetry_engine::telemetry_err!("🚨 [EMERGENCY CLOSE] Sin stop seguro para {}. Cerrando posición a mercado ANTES de purgar órdenes.", parsed_sym_str);
                                             let is_long_close = final_is_long;
                                             // OCO-F2: cerrar la posición REAL del exchange,
                                             // no la qty teórica (reduceOnly con qty > posición
@@ -12652,6 +12759,35 @@ mod tests {
         assert!(o.acabadas(tarde).is_empty());
     }
 
+    /// El caso que debe fallar: un aviso con la hora de dentro de un año no puede dejar fuera los de hoy.
+    #[test]
+    fn una_hora_que_falta_o_que_no_ha_llegado_no_deja_fuera_a_nadie() {
+        const DIA: u64 = 86_400_000;
+        let hoy = 20_000 * DIA;
+        let mut o = CierresContados::default();
+        assert!(o.apunta(&ejecucion(7, 1, hoy), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 2, 0), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 3, hoy + 365 * DIA), Some(1.0), hoy));
+        assert!(o.apunta(&ejecucion(7, 4, hoy), Some(1.0), hoy));
+        for i in 1..=4 {
+            assert!(
+                !o.apunta(&ejecucion(7, i, hoy), Some(1.0), hoy),
+                "{i} repetida"
+            );
+        }
+    }
+
+    #[test]
+    fn un_objetivo_del_que_nadie_sabe_el_final_cuenta_a_la_semana() {
+        const DIA: u64 = 86_400_000;
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        o.suma(&c, Some(0.4), 0);
+        assert!(o.acabadas(7 * DIA - 1).is_empty());
+        assert_eq!(o.acabadas(7 * DIA), [(0.4, false)]);
+    }
+
     #[test]
     fn un_objetivo_parcial_cancelado_aprende_solo_lo_ejecutado() {
         let mut o = CierresContados::default();
@@ -12678,6 +12814,23 @@ mod tests {
         o.suma(&c, Some(0.1), 3);
         o.revisar_objetivos(&registro);
         assert_eq!(o.acabadas(3), [(0.5, false)]);
+    }
+
+    #[test]
+    fn el_arranque_dice_que_mejoras_estan_encendidas() {
+        let dice = interruptores(|n| match n {
+            "TG_FILTRO_IOC" => Some("1".into()),
+            "TG_CONSENSO" => Some("voces".into()),
+            "TG_DIRECCION_SEIS" => Some(r"C:\Users\alguien\direccion.json".into()),
+            "TG_SIGMA_PREVISTA" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(
+            dice,
+            "COBERTURA_VERIFICADA=no STOP_ANTES_DE_LIQUIDAR=no FILTRO_IOC=1 SIGMA_PREVISTA=no CONSENSO=voces \
+             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no KELLY_PRECIO_REAL=no PUERTA_LIBRO=no \
+             PAREDES=no"
+        );
     }
 
     #[test]
@@ -12858,6 +13011,18 @@ mod tests {
                 posicion.ajuste_stop(reintento, "CONTRACT_PRICE", 1.0),
                 reponer.then_some(93.0)
             );
+            assert_eq!(posicion.stop_inicial(true, 95.0, 1.0), Ok(None));
+            assert_eq!(
+                posicion.stop_inicial(true, 91.9, 1.0),
+                Ok(reponer.then_some(93.0))
+            );
+            let estrecha = execution_engine::PositionRiskEntry {
+                precio_marca: 93.0,
+                ..p.clone()
+            };
+            posicion.riesgo = Some(&estrecha);
+            assert_eq!(posicion.stop_inicial(true, 91.9, 1.0).is_err(), reponer);
+            posicion.riesgo = Some(&p);
             posicion.is_long = false;
             assert!(posicion.riesgo_del_lado(true).is_none());
             posicion.is_long = true;
