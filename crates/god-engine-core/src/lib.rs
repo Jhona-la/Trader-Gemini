@@ -1102,6 +1102,7 @@ impl strategy_core::QuantumStrategy for KitaevQuantumDoubleReader {
 #[derive(Debug, Clone)]
 pub struct ReservedEntryOrder {
     pub order: (bool, f64, f64, f64, f64),
+    pub paredes: Option<execution_engine::paredes::Lectura>,
     pub reservation: entry_reservation::EntryReservation,
 }
 
@@ -1373,7 +1374,7 @@ impl Default for W1ChangepointObserver {
 /// sombra_wb5). REG2 anadio los literales de lectura (indices 198-218).
 /// Cada literal `'static` tiene su posicion; una clave desconocida devuelve
 /// None y el llamador usa el camino directo.
-const REG_KEY_COUNT: usize = 191;
+const REG_KEY_COUNT: usize = 198;
 
 /// REG1 r2: indice fijo de cada clave literal de escritura al registro.
 /// Un `match` sobre el literal resuelve la posicion sin SipHash ni heap:
@@ -1579,6 +1580,13 @@ fn reg_key_idx(key: &str) -> Option<usize> {
         // SETREG1: escrituras antes sin macro, ahora con handle cacheado
         // (indice 190).
         "qo_613_rho_tau" => Some(190),
+        "paredes_compra" => Some(191),
+        "paredes_venta" => Some(192),
+        "paredes_riesgo_compuesto" => Some(193),
+        "paredes_aprueba_compra" => Some(194),
+        "paredes_aprueba_venta" => Some(195),
+        "paredes_veto_compra" => Some(196),
+        "paredes_veto_venta" => Some(197),
         _ => None,
     }
 }
@@ -2235,6 +2243,7 @@ pub struct GodEngineCore {
     /// CL-33: último libro (bid, ask) medido por moneda, para los eventos que
     /// no traen libro propio (trades y klines del host).
     ultimo_libro: Vec<Option<(f64, f64)>>,
+    paredes: Vec<(u64, execution_engine::paredes::Observador)>,
     pub model_rx: Option<std::sync::mpsc::Receiver<dark_alpha_engine::DarkAlphaEngine>>,
     pub last_ml_prob: f32,
     pub flight_recorder: Option<Arc<telemetry_server::FlightRecorder>>,
@@ -2742,6 +2751,7 @@ impl GodEngineCore {
                 .collect(),
             kline_close_memory: vec![0.0; n_coins],
             ultimo_libro: vec![None; n_coins],
+            paredes: (0..n_coins).map(|_| Default::default()).collect(),
             liquidation_states: vec![None; n_coins],
             liquidation_diagnostics: liquidation_feed::LiquidationDiagnostics::default(),
             model_rx: None,
@@ -3685,6 +3695,7 @@ impl GodEngineCore {
         }
         self.ultimo_libro.fill(None);
         self.puerta_libro = None;
+        self.reiniciar_paredes();
         // CL-87 (spot_z-1): la serie de la base se corta en la reconexión.
         for z in self.base_z.iter_mut() {
             *z = base_z::BaseZ::new();
@@ -3706,6 +3717,29 @@ impl GodEngineCore {
         self.ensemble.nuevo_bar();
     }
 
+    pub fn reiniciar_paredes(&mut self) {
+        self.paredes.fill_with(Default::default);
+    }
+
+    /// La historia de un slot no sobrevive a un cambio de universo.
+    pub fn paredes_de(
+        &mut self,
+        id: usize,
+        simbolo: &str,
+    ) -> Option<&mut execution_engine::paredes::Observador> {
+        let (generacion, observador) = self.paredes.get_mut(id)?;
+        let actual = quantum_arena::symbol_registry::generacion();
+        if !quantum_arena::symbol_registry::slot_es_simbolo(id, simbolo) {
+            *observador = Default::default();
+            return None;
+        }
+        if actual != *generacion {
+            *observador = Default::default();
+            *generacion = actual;
+        }
+        Some(observador)
+    }
+
     /// Reinicio en frío total de todos los motores de mercado (StatefulEngine::new()).
     pub fn reset_engines_cold(&mut self) {
         for i in 0..quantum_arena::state::MAX_COINS {
@@ -3713,6 +3747,7 @@ impl GodEngineCore {
         }
         self.ultimo_libro.fill(None);
         self.puerta_libro = None;
+        self.reiniciar_paredes();
         for z in self.base_z.iter_mut() {
             *z = base_z::BaseZ::new();
         }
@@ -9200,6 +9235,34 @@ impl GodEngineCore {
                 Err(_) => (0.0, 1.0),
             };
 
+            // La nota por lado se mide aparte. La referencia de RedTeam no cambia.
+            let (generacion, observador) = &mut self.paredes[coin_id];
+            let paredes = if *generacion == sym_gen {
+                observador.medir(event_time_ms, &self.red_team_gate, atr_pct, tda_void_risk, shape_def)
+            } else {
+                None
+            };
+            // Los cinco diagnósticos del libro tienen claves propias. La falta
+            // de evidencia no equivale a aprobar ni a vetar una orden.
+            let diagnostico_paredes = |i: usize| {
+                let Some(c) = paredes.and_then(|l| l.riesgos[i]) else {
+                    return (f64::NAN, 0.0, 0.0);
+                };
+                let pasa = self.red_team_gate.veredicto(c).is_ok() as u8 as f64;
+                (c.compound_risk, pasa, 1.0 - pasa)
+            };
+            let (paredes_riesgo_compuesto, paredes_aprueba_compra, paredes_veto_compra) = diagnostico_paredes(0);
+            let (_, paredes_aprueba_venta, paredes_veto_venta) = diagnostico_paredes(1);
+            reggc!(self, coin_id, "paredes_riesgo_compuesto", paredes_riesgo_compuesto);
+            reggc!(self, coin_id, "paredes_aprueba_compra", paredes_aprueba_compra);
+            reggc!(self, coin_id, "paredes_aprueba_venta", paredes_aprueba_venta);
+            reggc!(self, coin_id, "paredes_veto_compra", paredes_veto_compra);
+            reggc!(self, coin_id, "paredes_veto_venta", paredes_veto_venta);
+            let compra = paredes.and_then(|l| l.nota(true));
+            let venta = paredes.and_then(|l| l.nota(false));
+            regc!(self, coin_id, "paredes_compra", compra.unwrap_or(f64::NAN));
+            regc!(self, coin_id, "paredes_venta", venta.unwrap_or(f64::NAN));
+
             reggc!(self, coin_id, "red_team_compound_risk", rt_comp_risk);
             reggc!(self, coin_id, "red_team_clearance_long", rt_clearance_long);
             reggc!(
@@ -11790,20 +11853,15 @@ impl GodEngineCore {
                     calibrated_intent.win_probability = cal_prob;
                     let candidate_is_probe =
                         risk_engine::sonda::en_fase_de_sonda(&self.arena, coin_id);
-                    let order = if let Some(probe_occupied) = probe_occupied_at_batch_start {
-                        self.risk_engine.evaluate_quantum_order_with_probe_snapshot(
-                            coin_id,
-                            &calibrated_intent,
-                            &self.arena,
-                            probe_occupied || (candidate_is_probe && batch_probe_admitted),
-                        )
-                    } else {
-                        self.risk_engine.evaluate_quantum_order(
-                            coin_id,
-                            &calibrated_intent,
-                            &self.arena,
-                        )
-                    };
+                    let order = self.risk_engine.evaluate_quantum_order_impl(
+                        coin_id,
+                        &calibrated_intent,
+                        &self.arena,
+                        probe_occupied_at_batch_start.map(|ocupada| {
+                            ocupada || (candidate_is_probe && batch_probe_admitted)
+                        }),
+                        if calibrated_intent.signal == SignalType::Long { compra } else { venta },
+                    );
                     // CAPITAL-UNICO V4H (INV-F): el dimensionable con el que Risk decidio;
                     // se revalida bajo la puerta al reservar.
                     let capital_de_la_decision = self.risk_engine.capital_evaluado();
@@ -12809,6 +12867,7 @@ impl GodEngineCore {
                                     }
                                     entries.push(ReservedEntryOrder {
                                         order,
+                                        paredes,
                                         reservation: reservation.clone(),
                                     });
                                     self.entry_reservations[coin_id] = Some(reservation);

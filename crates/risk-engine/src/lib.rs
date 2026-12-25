@@ -627,6 +627,7 @@ pub struct RiskEngine {
     /// ARRANQUE-FRIO (arreglo 2) - tope de la suma de nocionales,
     /// `TG_APALANCAMIENTO_MAX_TAMANO`, leido en `new`. Apagado por defecto.
     tope_exposicion: tope_exposicion::TopeExposicion,
+    ajustar_por_paredes: bool,
 }
 
 /// CL-131 (R2 de la revisión del PR #62) — lo que una orden validada aporta
@@ -647,6 +648,9 @@ pub struct MedidaOrden {
     f_legado: f64,
     /// WB-5 al abrir. None = no se midió, Some(0) = decidió no apostar.
     f_encogida: Option<f64>,
+    /// Límite LH-04 de la comparación sobre todos los cierres.
+    tope_wb5: f64,
+    f_wb5: f64,
     /// CL-164 — la pérdida al stop por unidad de nocional, con la fricción
     /// conocida al entrar (SL + c): la unidad de R del libro de la sombra.
     perdida_al_stop: f64,
@@ -663,7 +667,7 @@ impl MedidaOrden {
         nocional_admitido: f64,
         capital: f64,
     ) -> Self {
-        self.f_encogida = anterior.and_then(|(generacion, n, f)| {
+        let fracciones = anterior.and_then(|(generacion, n, f)| {
             if generacion != generacion_simbolos
                 || cierres < 3
                 || n != cierres as f64
@@ -674,8 +678,11 @@ impl MedidaOrden {
                 return None;
             }
             let tope = nocional_admitido * self.perdida_al_stop / capital;
-            (tope.is_finite() && tope > 0.0).then_some(f.min(tope))
+            // Los dos comparadores partían de la misma f, con límites distintos.
+            (tope.is_finite() && tope > 0.0).then_some((f.min(tope), f.min(self.tope_wb5)))
         });
+        self.f_encogida = fracciones.map(|(encogida, _)| encogida);
+        self.f_wb5 = fracciones.map_or(0.0, |(_, wb5)| wb5);
         self
     }
 }
@@ -708,6 +715,7 @@ impl RiskEngine {
             capital_evaluado: None,
             vista_del_freno: None,
             tope_exposicion: tope_exposicion::TopeExposicion::desde_entorno(),
+            ajustar_por_paredes: std::env::var("TG_PAREDES").as_deref() == Ok("1"),
         }
     }
 
@@ -811,8 +819,9 @@ impl RiskEngine {
 
     /// CL-164 — libro prequencial de crecimiento logarítmico de las reglas de
     /// tamaño sobre la MISMA secuencia de operaciones: LH-04, el Kelly legado
-    /// y el mínimo de las dos. WB-5 tiene contador propio porque puede faltar
-    /// en la apertura. Con R = retorno neto / (SL + c), una apuesta f
+    /// y el mínimo de las dos. WB-5 mide todos los cierres con el límite de
+    /// LH-04. «encogida» sólo cuenta muestras válidas, con el tope del lote.
+    /// Con R = retorno neto / (SL + c), una apuesta f
     /// multiplica el capital por 1 + f·R; el libro suma ln(1 + f·R) por
     /// moneda, sin llevar nunca un NaN ni un infinito al registro. No
     /// dimensiona nada. `retorno_neto` es el PnL neto del cierre sobre su
@@ -861,6 +870,8 @@ impl RiskEngine {
         if !(r.is_finite() && (r * r).is_finite()) {
             return;
         }
+        // Sin muestra, la serie completa no apuesta y la de aperturas
+        // observadas no cuenta el cierre.
         let reglas = [
             (
                 "sombra_kelly_logw_lh04",
@@ -877,6 +888,7 @@ impl RiskEngine {
                 "sombra_kelly_ruina_min",
                 m.f_lh04.min(m.f_legado),
             ),
+            ("sombra_kelly_logw_wb5", "sombra_kelly_ruina_wb5", m.f_wb5),
         ];
         let encogida = m.f_encogida.map(|f| {
             (
@@ -996,7 +1008,7 @@ impl RiskEngine {
             media("sombra_kelly_suma_r"),
             media("sombra_kelly_suma_r2")
         );
-        for regla in ["lh04", "legado", "min", "encogida"] {
+        for regla in ["lh04", "legado", "min", "wb5", "encogida"] {
             if regla == "encogida" {
                 let observadas = leer("sombra_kelly_n_encogida");
                 if !Self::contador_sombra_valido(observadas) || !n_valido || observadas > n {
@@ -1035,7 +1047,7 @@ impl RiskEngine {
         intent: &SignalIntent,
         arena: &GlobalArena,
     ) -> ValidatedOrder {
-        self.evaluate_quantum_order_impl(coin_id, intent, arena, None)
+        self.evaluate_quantum_order_impl(coin_id, intent, arena, None, None)
     }
 
     pub fn evaluate_quantum_order_with_probe_snapshot(
@@ -1045,15 +1057,17 @@ impl RiskEngine {
         arena: &GlobalArena,
         probe_occupied: bool,
     ) -> ValidatedOrder {
-        self.evaluate_quantum_order_impl(coin_id, intent, arena, Some(probe_occupied))
+        self.evaluate_quantum_order_impl(coin_id, intent, arena, Some(probe_occupied), None)
     }
 
-    fn evaluate_quantum_order_impl(
+    /// El núcleo entrega la ocupación al inicio del lote y la nota del lado elegido.
+    pub fn evaluate_quantum_order_impl(
         &mut self,
         coin_id: usize,
         intent: &SignalIntent,
         arena: &GlobalArena,
         probe_occupied: Option<bool>,
+        nota_paredes: Option<f64>,
     ) -> ValidatedOrder {
         set_reject_direction(intent.signal);
         // CL-131: la medida pendiente es la de la última orden validada.
@@ -1327,6 +1341,7 @@ impl RiskEngine {
             temporal_scale,
             arena,
             probe_occupied,
+            nota_paredes,
         )
     }
 
@@ -1341,6 +1356,7 @@ impl RiskEngine {
         temporal_scale: f64,
         arena: &GlobalArena,
         probe_occupied: Option<bool>,
+        nota_paredes: Option<f64>,
     ) -> ValidatedOrder {
         set_reject_direction(intent.signal);
         // CL-146: un capital NaN pasaba esta puerta y llegaba como límite NaN
@@ -2940,6 +2956,14 @@ impl RiskEngine {
             return rej(REJ_INVALID_INPUT);
         }
 
+        // Después de la última compuerta y antes de medir la orden que se reserva.
+        let safe_vol = margen_por_paredes(
+            safe_vol,
+            required_margin_for_min_notional * 1.0005,
+            self.ajustar_por_paredes,
+            nota_paredes,
+        );
+
         // F1-086 (Ola Ω190): Publicar el riesgo realmente realizado por la orden
         // emitida (`safe_vol · safe_lev · (stop_real + roundtrip_fee) /
         // allocated_capital`, CL-159: la pérdida al stop con la fricción) en el
@@ -2947,14 +2971,17 @@ impl RiskEngine {
         // downstream por límite de margen o colchón del portfolio (Sol A2),
         // `lh04_f_realizado` refleja la fracción real de capital que se arriesga al
         // stop, sin mentir publicando f_objetivo cuando el colateral ejecutado fue menor.
-        if lh04_f_efectiva > 0.0 && allocated_capital > 0.0 {
+        let f_admitida = if lh04_f_efectiva > 0.0 && allocated_capital > 0.0 {
             let f_realizado_final = (safe_vol * safe_lev * (stop_real + roundtrip_fee)
                 / allocated_capital)
                 .min(lh04_f_efectiva);
             arena
                 .registry
                 .set_for_coin(coin_id, "lh04_f_realizado", f_realizado_final);
-        }
+            f_realizado_final
+        } else {
+            0.0
+        };
 
         // D-744: el RIESGO REALMENTE TOMADO por esta orden —lo que se pierde
         // si su stop se toca, en fracción del capital— alimenta la media móvil
@@ -2987,6 +3014,8 @@ impl RiskEngine {
                 f_lh04: no_negativa(lh04_f_efectiva),
                 f_legado: no_negativa(kelly_fraction),
                 f_encogida: None,
+                tope_wb5: f_admitida,
+                f_wb5: 0.0,
                 perdida_al_stop: sl_pct + roundtrip_fee,
             });
         }
@@ -3028,6 +3057,40 @@ impl RiskEngine {
             tau_ms: tau_for_sizing,
         }
     }
+}
+
+/// Interpolación lineal entre tamaño íntegro y medio. El lote mínimo
+/// puede limitar el descuento, nunca subir el margen ya admitido.
+fn margen_por_paredes(margen: f64, minimo: f64, activo: bool, nota: Option<f64>) -> f64 {
+    match nota {
+        Some(n) if activo && (0.0..=1.0).contains(&n) => {
+            (margen * (1.0 - 0.5 * n)).max(minimo).min(margen)
+        }
+        _ => margen,
+    }
+}
+
+#[test]
+fn paredes_apagadas_o_sin_dato_conservan_los_bits() {
+    for nota in [None, Some(0.0), Some(0.9), Some(1.0), Some(f64::NAN)] {
+        assert_eq!(
+            margen_por_paredes(9.1, 3.0, false, nota).to_bits(),
+            9.1_f64.to_bits()
+        );
+    }
+    for nota in [None, Some(f64::NAN), Some(-1.0), Some(f64::INFINITY)] {
+        assert_eq!(margen_por_paredes(9.1, 3.0, true, nota), 9.1);
+    }
+}
+
+#[test]
+fn paredes_solo_recortan_hasta_la_mitad_o_el_minimo() {
+    let ajustar = |minimo, n| margen_por_paredes(10.0, minimo, true, Some(n));
+    assert_eq!(ajustar(1.0, 0.0), 10.0);
+    assert_eq!(ajustar(1.0, 0.5), 7.5);
+    assert_eq!(ajustar(1.0, 1.0), 5.0);
+    assert_eq!(ajustar(9.0, 1.0), 9.0);
+    assert_eq!(ajustar(11.0, 1.0), 10.0);
 }
 
 /// D-745 — EL HORIZONTE DE LA ORDEN ES EL QUE EL MERCADO MUESTRA, NO UN GEN.

@@ -190,7 +190,7 @@ fn rb_e2_la_disyuncion_del_nucleo_es_la_de_siempre_con_sus_siete_causas_en_orden
         ranura,
         ".registrar_sin_ranura(!coin.positions.is_any_open(), same_dir_unsecured);",
     );
-    let riesgo = posicion(NUCLEO, ranura, ".evaluate_quantum_order(");
+    let riesgo = posicion(NUCLEO, ranura, ".evaluate_quantum_order_impl(");
     assert!(cuenta < riesgo, "sin ranura se cuenta antes del riesgo");
     let motivo = posicion(NUCLEO, riesgo, "self.diag_embudo.registrar_riesgo(");
     assert!(

@@ -3,11 +3,10 @@
 //! Regla del dueño: una teoría no se retira sin compararla. El Kelly legado
 //! (kelly.rs: régimen de capital λ(r), banda S-1, amortiguador de Koopman y
 //! PF_LCB dentro de b) ya no dimensiona ninguna orden, pero antes de borrar
-//! esa cadena se mide qué habría ganado. Cada orden validada lleva sus dos
-//! apuestas (fracción del capital al stop) y su pérdida al stop con la
-//! fricción; al cerrar, el libro suma ln(1 + f·R) por regla (LH-04, legado
-//! y el mínimo de las dos) con R = retorno neto / (SL + c). Es el criterio
-//! de Kelly medido fuera de muestra. No dimensiona nada.
+//! esa cadena se mide qué habría ganado. Se congelan al validar la orden
+//! las fracciones al stop y su fricción. Al cerrar se suma ln(1 + f·R)
+//! para LH-04, legado, su mínimo y WB-5, con R = retorno neto / (SL + c).
+//! El comparador mide fuera de muestra y no dimensiona órdenes.
 //!
 //! CL-166: una regla arruinada (1 + f·R ≤ 0) tiene log-riqueza −∞; el libro
 //! la marca y deja de sumarle cierres. El libro suma además R y R² en
@@ -36,8 +35,8 @@
 //!
 //! RV9-T: en el fixture f_lh04 ≈ 0,13 ≤ f_legado = 0,25 (las dos acotadas
 //! por κ = 0,25), así que el mínimo es f_lh04 y un hueco que arruina a LH-04
-//! arruina también al legado y al mínimo. Una regla viva junto a una
-//! arruinada sólo se da con una pérdida de entre 1/f_legado = 4 y
+//! arruina también al legado y al mínimo. Entre estas tres reglas, queda
+//! alguna viva junto a una arruinada para pérdidas de entre 1/f_legado = 4 y
 //! 1/f_lh04 ≈ 7,7 stops, que arruina al legado y deja vivas a LH-04 y al
 //! mínimo.
 
@@ -56,6 +55,10 @@ static SERIE: Mutex<()> = Mutex::new(());
 /// La orden madura de `lh04_sizing_riesgo_contract` (n = 100, p̂ = 0,65,
 /// PF = 2,6, f ≈ 0,13) y la medida que deja pendiente.
 fn orden_medida() -> (std::sync::Arc<GlobalArena>, MedidaOrden) {
+    orden_con_wb5(None)
+}
+
+fn escenario() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
     std::env::set_var("TG_GENOME_ENV", "backtest");
     update_registry(vec![SymbolSpec {
         symbol: "BTCUSDT".into(),
@@ -86,17 +89,109 @@ fn orden_medida() -> (std::sync::Arc<GlobalArena>, MedidaOrden) {
         expected_duration_ms: 60_000,
         ..SignalIntent::default()
     };
+    (arena, intent)
+}
+
+fn orden_con_wb5(f: Option<f64>) -> (std::sync::Arc<GlobalArena>, MedidaOrden) {
+    let (arena, intent) = escenario();
     let mut engine = RiskEngine::new(1000.0);
+    arena.registry.set("sombra_wb5_f", 0.9);
     let orden = engine.evaluate_quantum_order(0, &intent, &arena);
     assert!(orden.volume_usd > 0.0, "premisa: LH-04 valida la orden");
     let medida = engine
         .tomar_medida_validada(0)
         .unwrap_or_else(|| panic!("la orden validada deja su medida"));
+    let nocional = orden.volume_usd * orden.leverage;
+    let medida = medida.con_kelly_encogido(f.map(|v| (7, 100.0, v)), 7, 100, nocional, 1000.0);
     (arena, medida)
 }
 
 fn clave(arena: &GlobalArena, nombre: &str) -> Option<f64> {
     arena.registry.get_for_coin_strict(0, nombre)
+}
+
+#[test]
+fn paredes_conservan_la_orden_salvo_el_margen_al_activar() {
+    let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    let (arena, intent) = escenario();
+    let base = RiskEngine::new(1000.0).evaluate_quantum_order(0, &intent, &arena);
+    let (arena, intent) = escenario();
+    let marcada =
+        RiskEngine::new(1000.0).evaluate_quantum_order_impl(0, &intent, &arena, None, Some(1.0));
+    assert!(base.volume_usd > 0.0 && marcada.signal == base.signal);
+    assert_eq!(marcada.maker_only, base.maker_only);
+    let bits = |o: risk_engine::ValidatedOrder| {
+        [
+            o.leverage,
+            o.tp_target,
+            o.sl_target,
+            o.fee_buffer_multiplier,
+            o.tau_ms,
+        ]
+        .map(f64::to_bits)
+    };
+    assert_eq!(bits(marcada), bits(base));
+    if std::env::var("TG_PAREDES").as_deref() == Ok("1") {
+        assert!((0.5 * base.volume_usd..base.volume_usd).contains(&marcada.volume_usd));
+    } else {
+        assert_eq!(marcada.volume_usd.to_bits(), base.volume_usd.to_bits());
+    }
+}
+
+#[test]
+fn wb5_se_congela_antes_de_publicar_el_cierre() {
+    let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    let (arena, medida) = orden_con_wb5(Some(0.001));
+    arena.registry.set_for_coin(0, "sombra_wb5_f", 0.0);
+    RiskEngine::registrar_sombra_kelly(&arena, &medida, 0.004);
+    let r = clave(&arena, "sombra_kelly_suma_r").unwrap();
+    let f = clave(&arena, "lh04_f_realizado").unwrap().min(0.001);
+    assert!(f > 0.0);
+    assert_eq!(
+        clave(&arena, "sombra_kelly_logw_wb5"),
+        Some((1.0 + f * r).ln())
+    );
+}
+
+#[test]
+fn wb5_un_cierre_dos_topes_y_una_sola_muestra() {
+    let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    let (arena, medida) = orden_medida();
+    let tope = clave(&arena, "lh04_f_realizado").unwrap();
+    let m = medida.con_kelly_encogido(Some((7, 100.0, 0.99)), 7, 100, 5.0, 1000.0);
+    RiskEngine::registrar_sombra_kelly(&arena, &m, 0.02);
+    let r = clave(&arena, "sombra_kelly_suma_r").unwrap();
+    let serie = clave(&arena, "sombra_kelly_logw_wb5").unwrap();
+    let lote = clave(&arena, "sombra_kelly_logw_encogida").unwrap();
+    assert_eq!(serie, (1.0 + tope * r).ln());
+    assert!((lote - (0.02_f64 * 5.0 / 1000.0).ln_1p()).abs() < 1e-12);
+    assert!(serie > lote);
+    assert_eq!(clave(&arena, "sombra_kelly_n"), Some(1.0));
+    assert_eq!(clave(&arena, "sombra_kelly_n_encogida"), Some(1.0));
+}
+
+#[test]
+fn wb5_no_supera_el_riesgo_real_admitido() {
+    let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    let (arena, medida) = orden_con_wb5(Some(0.99));
+    let tope = clave(&arena, "lh04_f_realizado").unwrap();
+    assert!(tope > 0.0 && tope <= clave(&arena, "lh04_f_riesgo").unwrap());
+    RiskEngine::registrar_sombra_kelly(&arena, &medida, -0.002);
+    let r = clave(&arena, "sombra_kelly_suma_r").unwrap();
+    assert_eq!(
+        clave(&arena, "sombra_kelly_logw_wb5"),
+        Some((1.0 + tope * r).ln())
+    );
+}
+
+#[test]
+fn wb5_sin_muestra_propia_valida_no_apuesta_ni_hereda_la_global() {
+    let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+    for f in [None, Some(-0.1), Some(f64::NAN), Some(f64::INFINITY)] {
+        let (arena, medida) = orden_con_wb5(f);
+        RiskEngine::registrar_sombra_kelly(&arena, &medida, 0.004);
+        assert_eq!(clave(&arena, "sombra_kelly_logw_wb5"), Some(0.0));
+    }
 }
 
 // Mismo historial de aciertos que en el núcleo: posterior desde el prior de
@@ -382,14 +477,14 @@ fn r_de_lh04(arena: &GlobalArena, logw: f64) -> f64 {
 #[test]
 fn cl166_la_regla_arruinada_se_congela() {
     let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
-    let (arena, medida) = orden_medida();
+    let (arena, medida) = orden_con_wb5(Some(0.01));
     RiskEngine::registrar_sombra_kelly(&arena, &medida, -1.0);
     assert_eq!(
         clave(&arena, "sombra_kelly_ruina_lh04"),
         Some(1.0),
         "premisa: el hueco arruina a LH-04"
     );
-    let tras_hueco: Vec<_> = ["lh04", "legado", "min"]
+    let tras_hueco: Vec<_> = ["lh04", "legado", "min", "wb5"]
         .iter()
         .map(|r| {
             (
@@ -517,7 +612,7 @@ fn cl166_el_informe_publica_el_libro() {
 /// arruinada en null.
 fn exigir_logw(arena: &GlobalArena, linea: &str) -> usize {
     let mut vivas = 0;
-    for regla in ["lh04", "legado", "min"] {
+    for regla in ["lh04", "legado", "min", "wb5"] {
         let arruinada = clave(arena, &format!("sombra_kelly_ruina_{regla}")) == Some(1.0);
         let esperado = if arruinada {
             "null".to_string()
@@ -543,7 +638,7 @@ fn exigir_logw(arena: &GlobalArena, linea: &str) -> usize {
 #[test]
 fn rv9_el_informe_publica_la_regla_viva_junto_a_la_arruinada() {
     let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
-    let (arena, medida) = orden_medida();
+    let (arena, medida) = orden_con_wb5(Some(0.01));
     let sl = arena
         .registry
         .get_for_coin_or(0, "lh04_stop_real", f64::NAN);
@@ -555,8 +650,8 @@ fn rv9_el_informe_publica_la_regla_viva_junto_a_la_arruinada() {
     let linea = RiskEngine::informe_sombra_kelly(&arena, 0).unwrap_or_default();
     assert_eq!(
         exigir_logw(&arena, &linea),
-        3,
-        "tras un stop las tres siguen vivas: {linea}"
+        4,
+        "tras un stop las cuatro siguen vivas: {linea}"
     );
     RiskEngine::registrar_sombra_kelly(&arena, &medida, -4.5 * (sl + c));
     let linea = RiskEngine::informe_sombra_kelly(&arena, 0).unwrap_or_default();
@@ -567,8 +662,8 @@ fn rv9_el_informe_publica_la_regla_viva_junto_a_la_arruinada() {
     );
     assert_eq!(
         exigir_logw(&arena, &linea),
-        2,
-        "LH-04 y el mínimo siguen vivos: {linea}"
+        3,
+        "sólo el legado se arruina: {linea}"
     );
 }
 

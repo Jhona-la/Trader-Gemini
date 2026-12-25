@@ -877,7 +877,11 @@ impl OrderExecutor {
             return OrderResolution::Accepted;
         }
         let result = self.query_order(symbol, client_order_id).await;
-        self.record_query_resolution(symbol, client_order_id, result.as_ref().map_err(String::as_str))
+        self.record_query_resolution(
+            symbol,
+            client_order_id,
+            result.as_ref().map_err(String::as_str),
+        )
     }
 
     fn record_query_resolution(
@@ -886,7 +890,8 @@ impl OrderExecutor {
         client_order_id: &str,
         result: Result<&OrderAck, &str>,
     ) -> OrderResolution {
-        let resolution = crate::execution_evidence::classify_query_result(symbol, client_order_id, result);
+        let resolution =
+            crate::execution_evidence::classify_query_result(symbol, client_order_id, result);
         if resolution == OrderResolution::Timeout {
             return resolution;
         }
@@ -897,13 +902,15 @@ impl OrderExecutor {
             return OrderResolution::Timeout;
         };
         if let Some(prior) = self.order_registry.get(client_order_id) {
-            if prior.symbol != symbol || prior.side != ack.side
+            if prior.symbol != symbol
+                || prior.side != ack.side
                 || (prior.order_id != 0 && prior.order_id != ack.order_id)
             {
                 return OrderResolution::Timeout;
             }
         }
-        self.order_registry.apply_ack(ack, self.get_synced_timestamp());
+        self.order_registry
+            .apply_ack(ack, self.get_synced_timestamp());
         // A late terminal snapshot with zero fills cannot erase positive
         // cumulative fill evidence already merged from WS/REST.
         if let Some(merged) = self.order_registry.get(client_order_id) {
@@ -963,8 +970,10 @@ impl OrderExecutor {
         if self.is_paper_trading || max_consultas == 0 {
             return 0;
         }
-        let presentes: std::collections::HashSet<&str> =
-            abiertas.iter().map(|o| o.client_order_id.as_str()).collect();
+        let presentes: std::collections::HashSet<&str> = abiertas
+            .iter()
+            .map(|o| o.client_order_id.as_str())
+            .collect();
         let mut ausentes: Vec<crate::order_registry::TrackedOrder> = self
             .order_registry
             .active_orders()
@@ -979,7 +988,9 @@ impl OrderExecutor {
             // las dos lecturas, que cubre el margen W de `inexistencia_probada`),
             // así que la edad no se sobrestima.
             let consulta_ms = self.get_synced_timestamp();
-            let resultado = self.query_order(&orden.symbol, &orden.client_order_id).await;
+            let resultado = self
+                .query_order(&orden.symbol, &orden.client_order_id)
+                .await;
             if self.aplicar_consulta_de_intencion_ausente(
                 &orden,
                 consulta_ms,
@@ -999,11 +1010,7 @@ impl OrderExecutor {
     /// Latencia happy-path: el ORDER_TRADE_UPDATE del fill llega en <500ms
     /// típicos; el timeout de 8s + 3 queries REST solo corre cuando el
     /// user-data stream falló.
-    async fn confirm_ws_dispatch(
-        &self,
-        symbol: &str,
-        client_order_id: &str,
-    ) -> Result<(), String> {
+    async fn confirm_ws_dispatch(&self, symbol: &str, client_order_id: &str) -> Result<(), String> {
         let mut resolution = self.await_resolution(client_order_id, 8_000).await;
         if resolution == OrderResolution::Timeout {
             for attempt in 1..=3u64 {
@@ -1036,7 +1043,8 @@ impl OrderExecutor {
     /// rechazo local: la orden nunca salio.
     fn cruzar_frontera(&self, client_order_id: &str, timestamp: u64) -> Result<(), String> {
         quantum_arena::dimensionable::cruzar_frontera_de_envio().inspect_err(|_| {
-            self.order_registry.mark_local_reject(client_order_id, timestamp);
+            self.order_registry
+                .mark_local_reject(client_order_id, timestamp);
         })
     }
 
@@ -1200,7 +1208,11 @@ impl OrderExecutor {
     }
 
     /// F1-027: Cancela órdenes normales y algo brackets de un símbolo específico.
-    async fn cancel_symbol_orders_and_brackets(&self, sym: &str, api_secret: &str) -> (usize, bool) {
+    async fn cancel_symbol_orders_and_brackets(
+        &self,
+        sym: &str,
+        api_secret: &str,
+    ) -> (usize, bool) {
         if !crate::reparto::del_bot(sym) {
             return (0, false);
         }
@@ -1224,10 +1236,9 @@ impl OrderExecutor {
         // crítico, soltado tras la respuesta. CL-182: su cabecera se registra
         // con el cupo vivo, para que el coste no salga del libro antes de
         // entrar en el uso.
-        let borrado = match self.check_exit_rate_limits(
-            ts,
-            Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
-        ) {
+        let borrado = match self
+            .check_exit_rate_limits(ts, Tramo::Critica(crate::binance_api::COSTE_CANCELACION))
+        {
             Ok(cupo) => self
                 .client
                 .cancel_order_payload(buf.as_str())
@@ -1467,37 +1478,43 @@ impl OrderExecutor {
                 if let Some(tras) = ws_tras_cierre {
                     tras_cierre = tras;
                 } else {
-                // Fallback a REST tipado con COID fresco independiente del WS (F1-029: evita duplicado -4116)
-                let ts = self.get_synced_timestamp();
-                let coid_rest = uuid::Uuid::now_v7().simple().to_string();
-                let mut buf = ZeroAllocBuffer::new();
-                buf.push_str(self.client.get_base_url());
-                buf.push_str("/fapi/v1/order?");
-                let payload_start = buf.as_str().len();
-                buf.push_str("symbol=");
-                buf.push_str(&p.symbol);
-                buf.push_str("&side=");
-                buf.push_str(if is_long { "SELL" } else { "BUY" });
-                if dual {
-                    buf.push_str("&positionSide=");
-                    buf.push_str(if is_long { "LONG" } else { "SHORT" });
-                    buf.push_str("&type=MARKET&newOrderRespType=RESULT&quantity=");
-                } else {
-                    buf.push_str("&type=MARKET&reduceOnly=true&newOrderRespType=RESULT&quantity=");
-                }
-                buf.push_f64(p.position_amt.abs());
-                buf.push_str("&newClientOrderId=");
-                buf.push_str(&coid_rest);
-                // CL-213 (N46): el clientOrderId del último cierre enviado, para
-                // consultarlo si su respuesta es AMBIGUOUS.
-                let mut coid_enviado = coid_rest;
-                buf.push_str("&timestamp=");
-                buf.push_u64(ts);
-                let mut sig_buf = [0u8; 64];
+                    // Fallback a REST tipado con COID fresco independiente del WS (F1-029: evita duplicado -4116)
+                    let ts = self.get_synced_timestamp();
+                    let coid_rest = uuid::Uuid::now_v7().simple().to_string();
+                    let mut buf = ZeroAllocBuffer::new();
+                    buf.push_str(self.client.get_base_url());
+                    buf.push_str("/fapi/v1/order?");
+                    let payload_start = buf.as_str().len();
+                    buf.push_str("symbol=");
+                    buf.push_str(&p.symbol);
+                    buf.push_str("&side=");
+                    buf.push_str(if is_long { "SELL" } else { "BUY" });
+                    if dual {
+                        buf.push_str("&positionSide=");
+                        buf.push_str(if is_long { "LONG" } else { "SHORT" });
+                        buf.push_str("&type=MARKET&newOrderRespType=RESULT&quantity=");
+                    } else {
+                        buf.push_str(
+                            "&type=MARKET&reduceOnly=true&newOrderRespType=RESULT&quantity=",
+                        );
+                    }
+                    buf.push_f64(p.position_amt.abs());
+                    buf.push_str("&newClientOrderId=");
+                    buf.push_str(&coid_rest);
+                    // CL-213 (N46): el clientOrderId del último cierre enviado, para
+                    // consultarlo si su respuesta es AMBIGUOUS.
+                    let mut coid_enviado = coid_rest;
+                    buf.push_str("&timestamp=");
+                    buf.push_u64(ts);
+                    let mut sig_buf = [0u8; 64];
 
-                sign_payload_to_buffer(&buf.as_str()[payload_start..], &api_secret, &mut sig_buf);
-                buf.push_str("&signature=");
-                buf.push_str(unsafe { std::str::from_utf8_unchecked(&sig_buf) });
+                    sign_payload_to_buffer(
+                        &buf.as_str()[payload_start..],
+                        &api_secret,
+                        &mut sig_buf,
+                    );
+                    buf.push_str("&signature=");
+                    buf.push_str(unsafe { std::str::from_utf8_unchecked(&sig_buf) });
 
                     // N5 (CL-178): el cierre no sale durante un 429/418, y cada
                     // respuesta pasa UNA vez por la política de rate-limit (antes
@@ -1530,54 +1547,56 @@ impl OrderExecutor {
                             "⚠️ [FLATTEN] Modo rechazado (-4061) para {}. Conmutando modo (dual={}) y reintentando cierre...",
                             p.symbol, !dual
                         );
-                        dual = !dual;
-                        self.is_hedge_mode.store(dual, Ordering::SeqCst);
-                        let ts_retry = self.get_synced_timestamp();
-                        let coid_retry = uuid::Uuid::now_v7().simple().to_string();
-                        let mut retry_buf = ZeroAllocBuffer::new();
-                        retry_buf.push_str(self.client.get_base_url());
-                        retry_buf.push_str("/fapi/v1/order?");
-                        let retry_payload_start = retry_buf.as_str().len();
-                        retry_buf.push_str("symbol=");
-                        retry_buf.push_str(&p.symbol);
-                        retry_buf.push_str("&side=");
-                        retry_buf.push_str(if is_long { "SELL" } else { "BUY" });
-                        if dual {
-                            retry_buf.push_str("&positionSide=");
-                            retry_buf.push_str(if is_long { "LONG" } else { "SHORT" });
-                            retry_buf.push_str("&type=MARKET&newOrderRespType=RESULT&quantity=");
-                        } else {
-                            retry_buf.push_str("&type=MARKET&reduceOnly=true&newOrderRespType=RESULT&quantity=");
-                        }
-                        retry_buf.push_f64(p.position_amt.abs());
-                        retry_buf.push_str("&newClientOrderId=");
-                        retry_buf.push_str(&coid_retry);
-                        coid_enviado = coid_retry;
-                        retry_buf.push_str("&timestamp=");
-                        retry_buf.push_u64(ts_retry);
-                        let mut retry_sig_buf = [0u8; 64];
-                        sign_payload_to_buffer(
-                            &retry_buf.as_str()[retry_payload_start..],
-                            &api_secret,
-                            &mut retry_sig_buf,
-                        );
-                        retry_buf.push_str("&signature=");
-                        retry_buf.push_str(unsafe { std::str::from_utf8_unchecked(&retry_sig_buf) });
+                            dual = !dual;
+                            self.is_hedge_mode.store(dual, Ordering::SeqCst);
+                            let ts_retry = self.get_synced_timestamp();
+                            let coid_retry = uuid::Uuid::now_v7().simple().to_string();
+                            let mut retry_buf = ZeroAllocBuffer::new();
+                            retry_buf.push_str(self.client.get_base_url());
+                            retry_buf.push_str("/fapi/v1/order?");
+                            let retry_payload_start = retry_buf.as_str().len();
+                            retry_buf.push_str("symbol=");
+                            retry_buf.push_str(&p.symbol);
+                            retry_buf.push_str("&side=");
+                            retry_buf.push_str(if is_long { "SELL" } else { "BUY" });
+                            if dual {
+                                retry_buf.push_str("&positionSide=");
+                                retry_buf.push_str(if is_long { "LONG" } else { "SHORT" });
+                                retry_buf
+                                    .push_str("&type=MARKET&newOrderRespType=RESULT&quantity=");
+                            } else {
+                                retry_buf.push_str("&type=MARKET&reduceOnly=true&newOrderRespType=RESULT&quantity=");
+                            }
+                            retry_buf.push_f64(p.position_amt.abs());
+                            retry_buf.push_str("&newClientOrderId=");
+                            retry_buf.push_str(&coid_retry);
+                            coid_enviado = coid_retry;
+                            retry_buf.push_str("&timestamp=");
+                            retry_buf.push_u64(ts_retry);
+                            let mut retry_sig_buf = [0u8; 64];
+                            sign_payload_to_buffer(
+                                &retry_buf.as_str()[retry_payload_start..],
+                                &api_secret,
+                                &mut retry_sig_buf,
+                            );
+                            retry_buf.push_str("&signature=");
+                            retry_buf
+                                .push_str(unsafe { std::str::from_utf8_unchecked(&retry_sig_buf) });
 
-                        close_res = match self.check_exit_rate_limits(
-                            self.get_synced_timestamp(),
-                            Tramo::Critica(crate::binance_api::COSTE_ORDEN),
-                        ) {
-                            Ok(cupo) => self
-                                .client
-                                .execute_order_payload_typed(retry_buf.as_str())
-                                .await
-                                .map_err(|e| cupo.registrar_fallo(&e))
-                                .inspect(|(limits, _)| self.update_limits(limits)),
-                            Err(e) => Err(e),
-                        };
+                            close_res = match self.check_exit_rate_limits(
+                                self.get_synced_timestamp(),
+                                Tramo::Critica(crate::binance_api::COSTE_ORDEN),
+                            ) {
+                                Ok(cupo) => self
+                                    .client
+                                    .execute_order_payload_typed(retry_buf.as_str())
+                                    .await
+                                    .map_err(|e| cupo.registrar_fallo(&e))
+                                    .inspect(|(limits, _)| self.update_limits(limits)),
+                                Err(e) => Err(e),
+                            };
+                        }
                     }
-                }
 
                     // CL-212 (N49) y F2A: el brazo Ok no da por cerrado cualquier
                     // ACK 2xx legible. `tras_ack_de_cierre` clasifica el settlement;
@@ -1617,45 +1636,45 @@ impl OrderExecutor {
                             ),
                             TrasCierre::Abierta => {}
                         }
-                        tras
-                    }
-                    // CL-213 (N46): un cierre AMBIGUOUS (red, 5xx, 408,
-                    // -1006/-1007, ACK ilegible) no prueba nada: antes caía al
-                    // brazo final («NO cerrada tras reintento», sin reintento)
-                    // con la posición quizá ya plana y sus brackets sin purgar.
-                    // Primero se consulta su clientOrderId (contrato F1.2 de
-                    // client.rs: consulta, nunca reenvío a ciegas). Aceptada:
-                    // el re-snapshot sólo confirma (reenviar sería un cierre de
-                    // más con el primero aún en cola). Rechazada o sin
-                    // respuesta: X-026 con reenvío. Va antes del brazo de
-                    // -2022/-4061: un AMBIGUOUS nunca es un rechazo firme.
-                    Err(e) if e.starts_with("AMBIGUOUS") => {
-                        let resolucion = self.resolve_via_rest(&p.symbol, &coid_enviado).await;
-                        let reenviar = resolucion != OrderResolution::Accepted;
-                        println!(
+                            tras
+                        }
+                        // CL-213 (N46): un cierre AMBIGUOUS (red, 5xx, 408,
+                        // -1006/-1007, ACK ilegible) no prueba nada: antes caía al
+                        // brazo final («NO cerrada tras reintento», sin reintento)
+                        // con la posición quizá ya plana y sus brackets sin purgar.
+                        // Primero se consulta su clientOrderId (contrato F1.2 de
+                        // client.rs: consulta, nunca reenvío a ciegas). Aceptada:
+                        // el re-snapshot sólo confirma (reenviar sería un cierre de
+                        // más con el primero aún en cola). Rechazada o sin
+                        // respuesta: X-026 con reenvío. Va antes del brazo de
+                        // -2022/-4061: un AMBIGUOUS nunca es un rechazo firme.
+                        Err(e) if e.starts_with("AMBIGUOUS") => {
+                            let resolucion = self.resolve_via_rest(&p.symbol, &coid_enviado).await;
+                            let reenviar = resolucion != OrderResolution::Accepted;
+                            println!(
                             "♻️ [X-026] {} cierre AMBIGUOUS ({}): consulta {:?}; re-snapshot fresco{}",
                             p.symbol,
                             e,
                             resolucion,
                             if reenviar { "" } else { " sin reenvío (el cierre fue aceptado)" }
                         );
-                        TrasCierre::Resnapshot { reenviar }
-                    }
-                    Err(e) if e.contains("-2022") || e.contains("-4061") => {
-                        println!(
+                            TrasCierre::Resnapshot { reenviar }
+                        }
+                        Err(e) if e.contains("-2022") || e.contains("-4061") => {
+                            println!(
                             "♻️ [X-026] {} -2022: re-snapshot fresco (TP pudo llenar entre snapshot y close)…",
                             p.symbol
                         );
-                        TrasCierre::Resnapshot { reenviar: true }
-                    }
-                    Err(e) => {
-                        println!(
+                            TrasCierre::Resnapshot { reenviar: true }
+                        }
+                        Err(e) => {
+                            println!(
                             "🚨 [FLATTEN] {} NO cerrada tras reintento: {} — INTERVENCIÓN MANUAL",
                             p.symbol, e
                         );
-                        TrasCierre::Abierta
-                    }
-                };
+                            TrasCierre::Abierta
+                        }
+                    };
                 }
 
                 match tras_cierre {
@@ -1786,7 +1805,14 @@ impl OrderExecutor {
     ) -> Result<Vec<crate::order_types::IncomeEntry>, String> {
         // A single page is not a coverage certificate. Keep this API for callers
         // requesting one page; decision consumers use fetch_income_paged/window.
-        self.fetch_income_page(income_types, start_ms, self.get_synced_timestamp(), 1, limit).await
+        self.fetch_income_page(
+            income_types,
+            start_ms,
+            self.get_synced_timestamp(),
+            1,
+            limit,
+        )
+        .await
     }
 
     async fn fetch_income_page(
@@ -1799,8 +1825,14 @@ impl OrderExecutor {
     ) -> Result<Vec<crate::order_types::IncomeEntry>, String> {
         let timestamp = self.get_synced_timestamp();
         let query = crate::income_evidence::income_page_query(
-            start_ms, end_ms, page, limit, income_types, timestamp,
-        ).map_err(|e| format!("INCOME_QUERY: {e:?}"))?;
+            start_ms,
+            end_ms,
+            page,
+            limit,
+            income_types,
+            timestamp,
+        )
+        .map_err(|e| format!("INCOME_QUERY: {e:?}"))?;
         if self.is_paper_trading {
             return Ok(Vec::new());
         }
@@ -1894,14 +1926,22 @@ impl OrderExecutor {
         max_pages: u32,
     ) -> Result<crate::income_evidence::IncomeWindow, String> {
         crate::income_evidence::income_page_query(
-            start_ms, end_ms, 1, 1000, income_types, self.get_synced_timestamp(),
-        ).map_err(|e| format!("INCOME_QUERY: {e:?}"))?;
+            start_ms,
+            end_ms,
+            1,
+            1000,
+            income_types,
+            self.get_synced_timestamp(),
+        )
+        .map_err(|e| format!("INCOME_QUERY: {e:?}"))?;
         if max_pages == 0 {
             return Err("INCOME_QUERY: InvalidPageBudget".into());
         }
         if self.is_paper_trading {
             return Ok(crate::income_evidence::IncomeWindow {
-                start_ms, end_ms, pages_read: 0,
+                start_ms,
+                end_ms,
+                pages_read: 0,
                 coverage: crate::income_evidence::IncomeCoverage::Simulated,
                 entries: Vec::new(),
                 quarantined: Vec::new(),
@@ -1909,10 +1949,11 @@ impl OrderExecutor {
                 transport_error: None,
             });
         }
-        crate::income_evidence::collect_income_window(
-            start_ms, end_ms, max_pages, 1000,
-            |page| self.fetch_income_page(income_types, start_ms, end_ms, page, 1000),
-        ).await.map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
+        crate::income_evidence::collect_income_window(start_ms, end_ms, max_pages, 1000, |page| {
+            self.fetch_income_page(income_types, start_ms, end_ms, page, 1000)
+        })
+        .await
+        .map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
     }
 
     /// Compatibility API: never expose budget-truncated, stalled or simulated
@@ -2028,7 +2069,10 @@ impl OrderExecutor {
         }
         let timestamp = self.get_synced_timestamp();
 
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK),
+        )?;
 
         let buf = self.consulta_sin_simbolo("/fapi/v2/positionRisk", timestamp)?;
         let res = self.get_payload_account(buf.as_str(), &cupo).await;
@@ -2093,7 +2137,8 @@ impl OrderExecutor {
             uso.peso_1m.observar(w, ahora_ms, VENTANA_PESO_MS);
         }
         if let Some(o) = limits.orders_10s {
-            uso.ordenes_10s.observar(o, ahora_ms, VENTANA_ORDENES_10S_MS);
+            uso.ordenes_10s
+                .observar(o, ahora_ms, VENTANA_ORDENES_10S_MS);
         }
         if let Some(o) = limits.orders_1m {
             uso.ordenes_1m.observar(o, ahora_ms, VENTANA_ORDENES_1M_MS);
@@ -2145,7 +2190,11 @@ impl OrderExecutor {
     #[inline(always)]
     /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente) ligada a un padre maker, si se envio.
     pub fn hija_del_maker(&self, padre: &str) -> Option<String> {
-        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).get(padre).cloned()
+        self.hijas_maker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(padre)
+            .cloned()
     }
 
     pub fn is_kill_switch_active(&self) -> bool {
@@ -2271,7 +2320,12 @@ impl OrderExecutor {
     fn check_exit_rate_limits(&self, timestamp_ms: u64, tramo: Tramo) -> Result<Cupo<'_>, String> {
         self.check_backoff(timestamp_ms)?;
         let mut uso_exchange = self.uso_exchange_bloqueado();
-        self.regla_de_cuota(&mut uso_exchange, timestamp_ms, tramo, crate::binance_api::CosteBinance::NULO)?;
+        self.regla_de_cuota(
+            &mut uso_exchange,
+            timestamp_ms,
+            tramo,
+            crate::binance_api::CosteBinance::NULO,
+        )?;
         // Una crítica admitida entra en el libro de las que están en vuelo
         // hasta que suelte su cupo; una lectura lleva coste nulo.
         if let Tramo::Critica(coste) = tramo {
@@ -2307,8 +2361,12 @@ impl OrderExecutor {
         // bajar dentro de su ventana por una respuesta tardía.
         let uso = [
             uso_exchange.peso_1m.vigente(timestamp_ms, VENTANA_PESO_MS),
-            uso_exchange.ordenes_10s.vigente(timestamp_ms, VENTANA_ORDENES_10S_MS),
-            uso_exchange.ordenes_1m.vigente(timestamp_ms, VENTANA_ORDENES_1M_MS),
+            uso_exchange
+                .ordenes_10s
+                .vigente(timestamp_ms, VENTANA_ORDENES_10S_MS),
+            uso_exchange
+                .ordenes_1m
+                .vigente(timestamp_ms, VENTANA_ORDENES_1M_MS),
         ];
         // N24 (CL-201): lo que salió sin respuesta cuenta como usado. Los
         // textos lo nombran sólo cuando lo hay.
@@ -2539,7 +2597,11 @@ impl OrderExecutor {
             let price_dec = crate::fixed_filter::try_count_decimals(tick_size);
             let price_str = price_dec.and_then(|dec| {
                 let s = crate::fixed_filter::format_decimal(final_price, dec);
-                if !s.is_empty() { Some(s) } else { None }
+                if !s.is_empty() {
+                    Some(s)
+                } else {
+                    None
+                }
             });
             let price_param = if let Some(ref s) = price_str {
                 format!("&timeInForce=GTX&price={}", s.as_str())
@@ -2571,7 +2633,11 @@ impl OrderExecutor {
         let qty_dec = crate::fixed_filter::try_count_decimals(step_size);
         let qty_str = qty_dec.and_then(|dec| {
             let s = crate::fixed_filter::format_decimal(final_quantity, dec);
-            if !s.is_empty() { Some(s) } else { None }
+            if !s.is_empty() {
+                Some(s)
+            } else {
+                None
+            }
         });
         let qty_param = if let Some(ref s) = qty_str {
             s.as_str().to_string()
@@ -2853,7 +2919,11 @@ impl OrderExecutor {
         let partes: Vec<String> = consulta
             .split('&')
             .map(|p| match p.strip_prefix("timestamp=") {
-                Some(cifras) if !hallada && !cifras.is_empty() && cifras.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(cifras)
+                    if !hallada
+                        && !cifras.is_empty()
+                        && cifras.bytes().all(|b| b.is_ascii_digit()) =>
+                {
                     hallada = true;
                     format!("timestamp={ahora}")
                 }
@@ -2868,7 +2938,12 @@ impl OrderExecutor {
         let api_secret = self.api_secret.load();
         sign_payload_to_buffer(&consulta, &api_secret, &mut firma);
         let firma = std::str::from_utf8(&firma).ok()?;
-        Some(format!("{}{}&signature={}", url.get(..inicio)?, consulta, firma))
+        Some(format!(
+            "{}{}&signature={}",
+            url.get(..inicio)?,
+            consulta,
+            firma
+        ))
     }
 
     pub async fn fetch_all_symbol_filters(
@@ -3227,7 +3302,10 @@ impl OrderExecutor {
 
     /// F1-105: Retorna el tamaño actual de la caché negativa de símbolos.
     pub fn negative_symbol_cache_len(&self) -> usize {
-        self.negative_symbol_cache.read().map(|c| c.len()).unwrap_or(0)
+        self.negative_symbol_cache
+            .read()
+            .map(|c| c.len())
+            .unwrap_or(0)
     }
 
     #[inline(always)]
@@ -3257,7 +3335,11 @@ impl OrderExecutor {
     /// —el rollback de un bracket a medio colocar, donde el algoId aún no se
     /// ha leído—.
     #[inline(always)]
-    pub async fn cancel_algo_order(&self, symbol: &str, client_algo_id: &str) -> Result<(), String> {
+    pub async fn cancel_algo_order(
+        &self,
+        symbol: &str,
+        client_algo_id: &str,
+    ) -> Result<(), String> {
         self.cancel_algo_order_ids(symbol, 0, client_algo_id).await
     }
 
@@ -3279,14 +3361,21 @@ impl OrderExecutor {
         if self.is_paper_trading {
             println!(
                 "📝 [PAPER TRADING LOCAL] Algo Orden Cancelada: {} en {}",
-                if algo_id > 0 { algo_id.to_string() } else { client_algo_id.to_string() },
+                if algo_id > 0 {
+                    algo_id.to_string()
+                } else {
+                    client_algo_id.to_string()
+                },
                 symbol
             );
             return Ok(());
         }
 
         let timestamp = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_CANCELACION))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -3332,7 +3421,10 @@ impl OrderExecutor {
             return Ok(());
         }
         let timestamp = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_CANCELACION))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         // CL-209: la base del entorno sale de `get_base_url` (antes, dos hosts
@@ -3441,9 +3533,7 @@ impl OrderExecutor {
 
     /// Átomo 2.6 (Ola Ω217): consulta órdenes abiertas regulares (GET /fapi/v1/openOrders).
     /// Permite al reconciliador OMS detectar órdenes huérfanas en Binance tras reinicio.
-    pub async fn fetch_all_open_orders(
-        &self,
-    ) -> Result<Vec<crate::order_types::OrderAck>, String> {
+    pub async fn fetch_all_open_orders(&self) -> Result<Vec<crate::order_types::OrderAck>, String> {
         self.fetch_open_orders_inner(None).await
     }
 
@@ -3844,7 +3934,10 @@ impl OrderExecutor {
         // hedge, reduceOnly en one-way): el kill-switch no la bloquea (mismo
         // principio que CL-3). Si el aplanado falla, la posición conserva
         // su protección en vez de quedar desnuda. La cuota sigue aplicando.
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -4078,7 +4171,8 @@ impl OrderExecutor {
             Err(e) => {
                 // F4-H4: rechazo firme cierra la intención en el OrderRegistry
                 if crate::ioc_evidence::error_cierra_la_intencion(e) {
-                    self.order_registry.mark_local_reject(&client_order_id, timestamp);
+                    self.order_registry
+                        .mark_local_reject(&client_order_id, timestamp);
                 }
                 // N23 (CL-196): un solo registro, con la cabecera de la respuesta.
                 Err(self.registrar_error(e))
@@ -4141,7 +4235,8 @@ impl OrderExecutor {
         step_size: f64,
     ) -> Result<FillReport, String> {
         let timestamp = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_ORDEN))?;
+        let cupo = self
+            .check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_ORDEN))?;
         self.execute_reduce_only_market_internal(
             symbol,
             is_long_close,
@@ -4192,7 +4287,11 @@ impl OrderExecutor {
 
         let is_hedge = self.is_hedge_mode.load(Ordering::Relaxed);
         let pos_side_str = if is_hedge {
-            if is_long_close { "LONG" } else { "SHORT" }
+            if is_long_close {
+                "LONG"
+            } else {
+                "SHORT"
+            }
         } else {
             "BOTH"
         };
@@ -4281,7 +4380,8 @@ impl OrderExecutor {
             }
             Err(e) => {
                 if crate::ioc_evidence::error_cierra_la_intencion(&e) {
-                    self.order_registry.mark_local_reject(&client_order_id, timestamp);
+                    self.order_registry
+                        .mark_local_reject(&client_order_id, timestamp);
                 }
                 Err(cupo.registrar_fallo(&e))
             }
@@ -4471,7 +4571,8 @@ impl ExecutionProvider for OrderExecutor {
                 Err(e) => {
                     // F4-H4: rechazo firme cierra la intención en el OrderRegistry
                     if crate::ioc_evidence::error_cierra_la_intencion(e) {
-                        self.order_registry.mark_local_reject(&payload.client_order_id, payload.timestamp);
+                        self.order_registry
+                            .mark_local_reject(&payload.client_order_id, payload.timestamp);
                     }
                     // N23 (CL-196): un solo registro, con la cabecera de la
                     // respuesta; un 429/418 no es AMBIGUOUS y vuelve tal cual.
@@ -4514,7 +4615,6 @@ impl ExecutionProvider for OrderExecutor {
         self.execute_raw_qty_with_client_id(symbol, is_long, quantity, step_size, "")
             .await
     }
-
 
     #[inline(always)]
     async fn execute_raw_qty_with_client_id(
@@ -4662,7 +4762,8 @@ impl ExecutionProvider for OrderExecutor {
             Err(e) => {
                 // F4-H4: rechazo firme cierra la intención en el OrderRegistry
                 if crate::ioc_evidence::error_cierra_la_intencion(e) {
-                    self.order_registry.mark_local_reject(client_order_id, timestamp);
+                    self.order_registry
+                        .mark_local_reject(client_order_id, timestamp);
                 }
                 // N23 (CL-196): un solo registro, con la cabecera de la respuesta.
                 Err(self.registrar_error(e))
@@ -4708,7 +4809,9 @@ impl ExecutionProvider for OrderExecutor {
             // The legacy LIMIT transport does not prove non-execution on all
             // error paths. No unconditional full-size MARKET replacement.
             // Even a known rejection needs a typed fallback policy, not Err.
-            return Err(format!("MAKER_CHASE_UNVERIFIED: initial maker submission: {error}"));
+            return Err(format!(
+                "MAKER_CHASE_UNVERIFIED: initial maker submission: {error}"
+            ));
         }
 
         // 2. Presupuesto fijo heredado: 100 sondeos de 4ms más scheduling.
@@ -4758,7 +4861,9 @@ impl ExecutionProvider for OrderExecutor {
         // llenado parcial o totalmente → posición duplicada (bug crítico de auditoría).
         let executed = match self.query_order(symbol, client_order_id).await {
             Ok(ack) => crate::execution_evidence::terminal_maker_executed_quantity(
-                symbol, client_order_id, &ack,
+                symbol,
+                client_order_id,
+                &ack,
             )?,
             Err(e) => {
                 // Sin estado verificable NO se mercadea nada: a ciegas es el bug
@@ -4769,10 +4874,7 @@ impl ExecutionProvider for OrderExecutor {
                     // El prefijo MAKER_CHASE_UNVERIFIED es el que el host trata en
                     // la rama X-007 (AMBIGUA, god_engine.rs); el token
                     // CANCEL_UNVERIFIED distingue este caso en el forense.
-                    return Err(format!(
-                        "MAKER_CHASE_UNVERIFIED (CANCEL_UNVERIFIED): {}",
-                        e
-                    ));
+                    return Err(format!("MAKER_CHASE_UNVERIFIED (CANCEL_UNVERIFIED): {}", e));
                 }
                 return Err(format!("MAKER_CHASE_UNVERIFIED: {}", e));
             }
@@ -4805,7 +4907,12 @@ impl ExecutionProvider for OrderExecutor {
         id_buf[4..4 + micros_str.len()].copy_from_slice(micros_str.as_bytes());
         let remnant_id = std::str::from_utf8(&id_buf[..4 + micros_str.len()]).unwrap_or("mcT_0");
         // V4M (L-A1H): la hija queda ligada a su padre ANTES de enviarse.
-        self.hijas_maker.lock().unwrap_or_else(|e| e.into_inner()).insert(client_order_id.to_string(), remnant_id.to_string());
+        self.hijas_maker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(client_order_id.to_string(), remnant_id.to_string());
+        self.order_registry
+            .heredar_paredes(client_order_id, remnant_id);
         // CL-46b: el host no resuelve esta orden hija consultando la padre.
         self.execute_raw_qty_with_client_id(symbol, is_long, remaining, step_size, remnant_id)
             .await
@@ -4936,7 +5043,8 @@ impl ExecutionProvider for OrderExecutor {
                 // CL-39b: un rechazo firme (la orden nunca existió) cierra la
                 // intención; un error ambiguo la deja viva para la consulta.
                 if crate::ioc_evidence::error_cierra_la_intencion(&e) {
-                    self.order_registry.mark_local_reject(client_order_id, timestamp);
+                    self.order_registry
+                        .mark_local_reject(client_order_id, timestamp);
                 }
                 // N23 (CL-196): un solo registro, con la cabecera de la respuesta.
                 Err(self.registrar_error(&e))
@@ -5048,7 +5156,8 @@ impl ExecutionProvider for OrderExecutor {
         step_size: f64,
     ) -> Result<(), String> {
         let timestamp = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_ORDEN))?;
+        let cupo = self
+            .check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_ORDEN))?;
         self.execute_reduce_only_market_internal(
             symbol,
             is_long_close,
@@ -5097,7 +5206,10 @@ impl ExecutionProvider for OrderExecutor {
         // hedge, reduceOnly en one-way): el kill-switch no la bloquea (mismo
         // principio que CL-3). Si el aplanado falla, la posición conserva
         // su protección en vez de quedar desnuda. La cuota sigue aplicando.
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         // OCO-F5: TRAILING_STOP_MARKET es tipo condicional — bloqueado en
@@ -5240,7 +5352,10 @@ impl ExecutionProvider for OrderExecutor {
         // hedge, reduceOnly en one-way): el kill-switch no la bloquea (mismo
         // principio que CL-3). Si el aplanado falla, la posición conserva
         // su protección en vez de quedar desnuda. La cuota sigue aplicando.
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO.por(2)))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_PIERNA_ALGO.por(2)),
+        )?;
 
         let base_url = self.client.get_base_url();
 
@@ -5343,8 +5458,10 @@ impl ExecutionProvider for OrderExecutor {
         // N23 (CL-196): el error de cada pierna pasa una vez por
         // `registrar_error`, con su cabecera y el cupo de las dos aún vivo;
         // N24 (CL-201): una pierna sin respuesta deja su coste como usado.
-        let mut sl_res = sl_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));
-        let mut tp_res = tp_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));
+        let mut sl_res =
+            sl_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));
+        let mut tp_res =
+            tp_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));
 
         if let Ok(limits) = &sl_res {
             self.update_limits(limits);
@@ -5570,7 +5687,10 @@ impl ExecutionProvider for OrderExecutor {
 
         let timestamp = self.get_synced_timestamp();
 
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_CANCELACION))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -5615,7 +5735,10 @@ impl ExecutionProvider for OrderExecutor {
         }
 
         let timestamp = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_CANCELACION))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -5742,7 +5865,10 @@ impl ExecutionProvider for OrderExecutor {
 
         let timestamp = self.get_synced_timestamp();
 
-        let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_CONSULTA_ORDEN))?;
+        let cupo = self.check_exit_rate_limits(
+            timestamp,
+            Tramo::Critica(crate::binance_api::COSTE_CONSULTA_ORDEN),
+        )?;
 
         let mut buf = ZeroAllocBuffer::new();
         // CL-213: la base del entorno sale de `get_base_url` (antes, dos hosts
@@ -5770,7 +5896,11 @@ impl ExecutionProvider for OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                crate::execution_evidence::parse_query_order_response(&body, symbol, client_order_id)
+                crate::execution_evidence::parse_query_order_response(
+                    &body,
+                    symbol,
+                    client_order_id,
+                )
             }
             Err(e) => Err(cupo.registrar_fallo(&e)),
         }
@@ -5846,7 +5976,8 @@ impl ExecutionProvider for OrderExecutor {
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
-        if symbol.is_empty() || !(1..=crate::binance_api::MAX_INITIAL_LEVERAGE).contains(&leverage) {
+        if symbol.is_empty() || !(1..=crate::binance_api::MAX_INITIAL_LEVERAGE).contains(&leverage)
+        {
             return Err("SEGURIDAD: símbolo vacío o leverage fuera del dominio USD-M".into());
         }
         if self.is_paper_trading {
@@ -5950,9 +6081,8 @@ fn trae_codigo(err: &str, codigo: i64) -> bool {
     let espaciado = format!("\"code\": {codigo}");
     let rechazo = format!("code={codigo}");
     let termina_codigo = |marca: &str| {
-        err.match_indices(marca).any(|(i, _)| {
-            !err[i + marca.len()..].starts_with(|c: char| c.is_ascii_digit())
-        })
+        err.match_indices(marca)
+            .any(|(i, _)| !err[i + marca.len()..].starts_with(|c: char| c.is_ascii_digit()))
     };
     termina_codigo(&compacto) || termina_codigo(&espaciado) || termina_codigo(&rechazo)
 }
@@ -6141,8 +6271,8 @@ impl ContadorExchange {
     /// lo sumo L + 1 por contador (2401, 301 y 1201). La cota es la suma de los
     /// límites por minuto ×2, por encima de cualquiera de ellas: sólo se
     /// alcanza si una cabecera superase su límite.
-    const MAX_MUESTRAS: usize = 2
-        * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
+    const MAX_MUESTRAS: usize =
+        2 * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
 
     pub(crate) fn observar(&mut self, uso: usize, ahora_ms: u64, ventana_ms: u64) {
         // CL-180: una muestra llegó a lo sumo ahora. Con un reloj que
@@ -6176,7 +6306,10 @@ impl ContadorExchange {
             }
             return;
         }
-        self.muestras.push_back(MuestraUso { uso, sello_ms: ahora_ms });
+        self.muestras.push_back(MuestraUso {
+            uso,
+            sello_ms: ahora_ms,
+        });
     }
 
     pub(crate) fn vigente(&self, ahora_ms: u64, ventana_ms: u64) -> usize {
@@ -6247,15 +6380,16 @@ impl SinRespuesta {
     /// L_peso + L_órdenes_1m muestras (cada una gasta al menos 1 en alguno).
     /// La cota es ese número ×2, como CL-180: sólo se alcanza si el límite
     /// del exchange crece por exchangeInfo.
-    const MAX_MUESTRAS: usize = 2
-        * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
+    const MAX_MUESTRAS: usize =
+        2 * (crate::binance_api::LIMITE_PESO_1M + crate::binance_api::LIMITE_ORDENES_1M);
 
     /// La ventana más larga: pasada, una muestra no cuenta en ningún contador.
-    const VIDA_MS: u64 = if crate::binance_api::VENTANA_PESO_MS > crate::binance_api::VENTANA_ORDENES_1M_MS {
-        crate::binance_api::VENTANA_PESO_MS
-    } else {
-        crate::binance_api::VENTANA_ORDENES_1M_MS
-    };
+    const VIDA_MS: u64 =
+        if crate::binance_api::VENTANA_PESO_MS > crate::binance_api::VENTANA_ORDENES_1M_MS {
+            crate::binance_api::VENTANA_PESO_MS
+        } else {
+            crate::binance_api::VENTANA_ORDENES_1M_MS
+        };
 
     /// Una muestra se supo a lo sumo ahora: con un reloj que retrocede, un
     /// sello futuro alargaría su vida más allá de su ventana, así que se acota
@@ -6292,7 +6426,10 @@ impl SinRespuesta {
             }
             return;
         }
-        self.muestras.push_back(MuestraSinRespuesta { coste, sello_ms: ahora_ms });
+        self.muestras.push_back(MuestraSinRespuesta {
+            coste,
+            sello_ms: ahora_ms,
+        });
     }
 
     /// Lo perdido que sigue vigente en cada contador (peso, órdenes 10 s,
@@ -6372,7 +6509,8 @@ impl Cupo<'_> {
     fn readmitir(&self, ahora_ms: u64) -> Result<(), String> {
         self.ex.check_backoff(ahora_ms)?;
         let mut uso = self.ex.uso_exchange_bloqueado();
-        self.ex.regla_de_cuota(&mut uso, ahora_ms, self.tramo, self.coste())
+        self.ex
+            .regla_de_cuota(&mut uso, ahora_ms, self.tramo, self.coste())
     }
 
     /// N24 (CL-201): el registro del error de un envío de esta petición
@@ -6398,7 +6536,10 @@ impl Cupo<'_> {
                 ordenes: envio.ordenes.min(coste.ordenes),
             };
             let ahora = self.ex.get_synced_timestamp();
-            self.ex.uso_exchange_bloqueado().sin_respuesta.anotar(perdido, ahora);
+            self.ex
+                .uso_exchange_bloqueado()
+                .sin_respuesta
+                .anotar(perdido, ahora);
         }
         self.ex.registrar_error(e)
     }
@@ -6406,7 +6547,9 @@ impl Cupo<'_> {
 
 impl std::fmt::Debug for Cupo<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cupo").field("coste", &self.coste()).finish()
+        f.debug_struct("Cupo")
+            .field("coste", &self.coste())
+            .finish()
     }
 }
 
@@ -6489,12 +6632,24 @@ mod tests_lg6 {
 
     #[test]
     fn lg6_el_duplicado_confirma_la_pierna_y_lo_ambiguo_no() {
-        assert!(pierna_ya_existe(r#"Binance API Error: {"code":-4116,"msg":"ClientOrderId is duplicated."}"#));
-        assert!(pierna_ya_existe(r#"Binance API Error: {"code": -4116, "msg": "x"}"#));
-        assert!(pierna_ya_existe("REJECTED code=-4116 msg=Duplicate client order id"));
-        assert!(!pierna_ya_existe("AMBIGUOUS: Network Error: operation timed out"));
-        assert!(!pierna_ya_existe(r#"Binance API Error: {"code":-2021,"msg":"Order would immediately trigger."}"#));
-        assert!(!pierna_ya_existe(r#"Binance API Error: {"code":-41160,"msg":"otro código"}"#));
+        assert!(pierna_ya_existe(
+            r#"Binance API Error: {"code":-4116,"msg":"ClientOrderId is duplicated."}"#
+        ));
+        assert!(pierna_ya_existe(
+            r#"Binance API Error: {"code": -4116, "msg": "x"}"#
+        ));
+        assert!(pierna_ya_existe(
+            "REJECTED code=-4116 msg=Duplicate client order id"
+        ));
+        assert!(!pierna_ya_existe(
+            "AMBIGUOUS: Network Error: operation timed out"
+        ));
+        assert!(!pierna_ya_existe(
+            r#"Binance API Error: {"code":-2021,"msg":"Order would immediately trigger."}"#
+        ));
+        assert!(!pierna_ya_existe(
+            r#"Binance API Error: {"code":-41160,"msg":"otro código"}"#
+        ));
     }
 
     /// El reintento de una pierna OCO conserva el clientAlgoId (no crea
@@ -6507,14 +6662,25 @@ mod tests_lg6 {
             .find("is_long_close: bool, // true if closing a long (Side = SELL)")
             .expect("execute_oco_order de la implementación");
         let cuerpo = &src[inicio..];
-        let fin = cuerpo.find("/// Cancela una orden activa usando el client_order_id").expect("fin");
+        let fin = cuerpo
+            .find("/// Cancela una orden activa usando el client_order_id")
+            .expect("fin");
         let cuerpo = &cuerpo[..fin];
         let slr = ["{}_", "SLR"].concat();
         let tpr = ["{}_", "TPR"].concat();
         let descarte = ["let _ = self.", "cancel_algo_order("].concat();
-        assert!(!cuerpo.contains(&slr), "el reintento no debe usar un id _SLR nuevo");
-        assert!(!cuerpo.contains(&tpr), "el reintento no debe usar un id _TPR nuevo");
-        assert!(!cuerpo.contains(&descarte), "la reversión parcial no debe descartar el resultado");
+        assert!(
+            !cuerpo.contains(&slr),
+            "el reintento no debe usar un id _SLR nuevo"
+        );
+        assert!(
+            !cuerpo.contains(&tpr),
+            "el reintento no debe usar un id _TPR nuevo"
+        );
+        assert!(
+            !cuerpo.contains(&descarte),
+            "la reversión parcial no debe descartar el resultado"
+        );
     }
 }
 
@@ -6541,12 +6707,24 @@ mod tests_lg3 {
         let ex = OrderExecutor::new("k".into(), "s".into(), true);
         let t0 = 1_700_000_000_000u64;
         ex.observar_limites(&limites(Some(2_100), None, None), t0); // > 0,8·2400
-        assert!(ex.check_exit_rate_limits(t0 + 1_000, Tramo::Lectura).is_err(), "dentro de la ventana frena");
-        assert!(ex.check_exit_rate_limits(t0 + 60_000, Tramo::Lectura).is_ok(), "pasada la ventana libera");
+        assert!(
+            ex.check_exit_rate_limits(t0 + 1_000, Tramo::Lectura)
+                .is_err(),
+            "dentro de la ventana frena"
+        );
+        assert!(
+            ex.check_exit_rate_limits(t0 + 60_000, Tramo::Lectura)
+                .is_ok(),
+            "pasada la ventana libera"
+        );
         let ex = OrderExecutor::new("k".into(), "s".into(), true);
         ex.observar_limites(&limites(None, Some(250), None), t0); // > 0,8·300
-        assert!(ex.check_exit_rate_limits(t0 + 5_000, Tramo::Lectura).is_err());
-        assert!(ex.check_exit_rate_limits(t0 + 10_000, Tramo::Lectura).is_ok());
+        assert!(ex
+            .check_exit_rate_limits(t0 + 5_000, Tramo::Lectura)
+            .is_err());
+        assert!(ex
+            .check_exit_rate_limits(t0 + 10_000, Tramo::Lectura)
+            .is_ok());
     }
 
     pub(super) fn limites(
@@ -6583,7 +6761,9 @@ mod tests_n5a {
             "{r:?}"
         );
         // La mayor caduca con su ventana; la última (100) no frena.
-        assert!(ex.check_exit_rate_limits(T0 + 60_000, Tramo::Lectura).is_ok());
+        assert!(ex
+            .check_exit_rate_limits(T0 + 60_000, Tramo::Lectura)
+            .is_ok());
     }
 
     /// RED antes de CL-177: con un sello compartido, una cabecera de peso
@@ -6600,7 +6780,10 @@ mod tests_n5a {
             "{r:?}"
         );
         let r = ex.check_exit_rate_limits(T0 + 12_000, Tramo::Lectura);
-        assert!(r.is_ok(), "las órdenes de 10 s caducan con su ventana: {r:?}");
+        assert!(
+            r.is_ok(),
+            "las órdenes de 10 s caducan con su ventana: {r:?}"
+        );
     }
 
     /// La última muestra sigue valiendo cuando caduca la mayor, un contador que
@@ -6616,7 +6799,9 @@ mod tests_n5a {
             matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT: 1950/2400")),
             "{r:?}"
         );
-        assert!(ex.check_exit_rate_limits(T0 + 61_000, Tramo::Lectura).is_ok());
+        assert!(ex
+            .check_exit_rate_limits(T0 + 61_000, Tramo::Lectura)
+            .is_ok());
 
         let ex = OrderExecutor::new("k".into(), "s".into(), true);
         ex.observar_limites(&limites(Some(100), Some(5), Some(7)), T0);
@@ -6633,8 +6818,15 @@ mod tests_n5a {
         }
         // Pasada la ventana de la mayor, una cabecera menor vuelve a mandar.
         ex.observar_limites(&limites(Some(50), None, None), T0 + 61_000);
-        assert!(ex.check_exit_rate_limits(T0 + 61_500, Tramo::Lectura).is_ok());
-        assert_eq!(ex.uso_exchange_bloqueado().peso_1m.vigente(T0 + 61_500, 60_000), 50);
+        assert!(ex
+            .check_exit_rate_limits(T0 + 61_500, Tramo::Lectura)
+            .is_ok());
+        assert_eq!(
+            ex.uso_exchange_bloqueado()
+                .peso_1m
+                .vigente(T0 + 61_500, 60_000),
+            50
+        );
     }
 
     /// RED antes de CL-180: con sólo la mayor y la última, al caducar la mayor
@@ -6652,8 +6844,15 @@ mod tests_n5a {
             "{r:?}"
         );
         // Caducada la intermedia, manda la última (1900 ≤ 0,8·2400).
-        assert!(ex.check_exit_rate_limits(T0 + 119_000, Tramo::Lectura).is_ok());
-        assert_eq!(ex.uso_exchange_bloqueado().peso_1m.vigente(T0 + 119_000, 60_000), 1900);
+        assert!(ex
+            .check_exit_rate_limits(T0 + 119_000, Tramo::Lectura)
+            .is_ok());
+        assert_eq!(
+            ex.uso_exchange_bloqueado()
+                .peso_1m
+                .vigente(T0 + 119_000, 60_000),
+            1900
+        );
     }
 
     /// RED antes de CL-180: con el reloj adelantado 30 s, la mayor quedaba con
@@ -6672,7 +6871,10 @@ mod tests_n5a {
             "la mayor conserva su valor: {r:?}"
         );
         let r = ex.check_exit_rate_limits(T0 + 60_000, Tramo::Lectura);
-        assert!(r.is_ok(), "y caduca una ventana después del reloj corregido: {r:?}");
+        assert!(
+            r.is_ok(),
+            "y caduca una ventana después del reloj corregido: {r:?}"
+        );
     }
 
     /// La cola guarda sólo las muestras que aún pueden mandar.
@@ -6763,7 +6965,9 @@ mod tests_n5b {
         }
         // RV14: el freno se devuelve antes de firmar el GET de modo.
         assert!(
-            aplanado.find("self.check_backoff(timestamp)?;").unwrap_or(usize::MAX)
+            aplanado
+                .find("self.check_backoff(timestamp)?;")
+                .unwrap_or(usize::MAX)
                 < aplanado.find("/fapi/v1/positionSide/dual").unwrap_or(0),
             "el aplanado frenado sale antes de preguntar el modo"
         );
@@ -6783,7 +6987,10 @@ mod tests_n5b {
         let cuenta = cuerpo("get_payload_account");
         let lecturas = envios(cuenta, ".get_payload_with_timeout(");
         assert_eq!(lecturas.len(), 2, "lectura y reintento");
-        assert!(frena(antes(cuenta, lecturas[1], 400)), "reintento sin freno");
+        assert!(
+            frena(antes(cuenta, lecturas[1], 400)),
+            "reintento sin freno"
+        );
     }
 
     /// RED antes de CL-183: en X-026, un re-snapshot que no respondió
@@ -6796,8 +7003,14 @@ mod tests_n5b {
         let x026 = aplanado.split("// X-026 (REHAB-3)").nth(1).unwrap_or("");
         let brazo = x026.split("Err(e2) =>").nth(1).unwrap_or("");
         let brazo = brazo.split("Err(e) =>").next().unwrap_or("");
-        assert!(brazo.contains("se trata como ABIERTA"), "sin brazo de error en X-026");
-        assert!(!brazo.contains("position_closed = true"), "el error no cierra la posición");
+        assert!(
+            brazo.contains("se trata como ABIERTA"),
+            "sin brazo de error en X-026"
+        );
+        assert!(
+            !brazo.contains("position_closed = true"),
+            "el error no cierra la posición"
+        );
     }
 
     #[test]
@@ -6828,10 +7041,16 @@ mod tests_n5b {
         let ahora = current_synced_timestamp_ms(None);
         assert!(ex.check_backoff(ahora).is_ok());
         ex.trigger_kill_switch();
-        assert!(ex.check_backoff(ahora).is_ok(), "el kill-switch no frena las salidas");
+        assert!(
+            ex.check_backoff(ahora).is_ok(),
+            "el kill-switch no frena las salidas"
+        );
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let r = ex.check_backoff(ahora);
-        assert!(matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_COOLDOWN")), "{r:?}");
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_COOLDOWN")),
+            "{r:?}"
+        );
         assert!(ex.check_backoff(ahora + 31_000).is_ok());
         ex.handle_rate_limit_error("HTTP_418_IP_BANNED retry_after=120");
         let r = ex.check_backoff(ahora + 31_000);
@@ -6861,8 +7080,13 @@ mod tests_n5c {
         ex
     }
 
-    fn critica(ex: &OrderExecutor, t: u64, c: crate::binance_api::CosteBinance) -> Result<(), String> {
-        ex.check_exit_rate_limits(t, Tramo::Critica(c)).map(|_cupo| ())
+    fn critica(
+        ex: &OrderExecutor,
+        t: u64,
+        c: crate::binance_api::CosteBinance,
+    ) -> Result<(), String> {
+        ex.check_exit_rate_limits(t, Tramo::Critica(c))
+            .map(|_cupo| ())
     }
 
     fn info(peso: usize, diez: usize, minuto: usize) -> String {
@@ -7064,7 +7288,9 @@ mod tests_n5c {
             let mut ex = OrderExecutor::new("k".into(), "s".into(), true);
             ex.set_paper_trading(true);
             ex.observar_limites(&limites(peso, o10, o1m), ex.get_synced_timestamp());
-            let r = ExecutionProvider::execute_reduce_only_market(&ex, "BTCUSDT", true, 0.001, 0.001).await;
+            let r =
+                ExecutionProvider::execute_reduce_only_market(&ex, "BTCUSDT", true, 0.001, 0.001)
+                    .await;
             assert!(r.is_ok(), "{peso:?}/{o10:?}/{o1m:?}: {r:?}");
             let r = ex
                 .execute_reduce_only_market_with_report("BTCUSDT", true, 0.001, 0.001)
@@ -7078,7 +7304,10 @@ mod tests_n5c {
     #[test]
     fn n5c_el_tope_critico_es_el_limite_del_exchange() {
         let ex = ejecutor_con(Some(2_395), None, None, T0);
-        assert!(critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(), "2395 + 5 = 2400");
+        assert!(
+            critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(),
+            "2395 + 5 = 2400"
+        );
         let ex = ejecutor_con(Some(2_396), None, None, T0);
         let r = critica(&ex, T0 + 1, COSTE_POSITION_RISK);
         assert!(
@@ -7102,19 +7331,37 @@ mod tests_n5c {
         assert!(critica(&ex, T0 + 1, COSTE_ORDEN).is_ok(), "299 + 1 = 300");
         let ex = ejecutor_con(None, Some(300), None, T0);
         let r = critica(&ex, T0 + 1, COSTE_ORDEN);
-        assert!(matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_10S")), "{r:?}");
-        assert!(critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(), "una lectura no cuenta órdenes");
-        assert!(critica(&ex, T0 + 10_000, COSTE_ORDEN).is_ok(), "caduca con su ventana");
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_10S")),
+            "{r:?}"
+        );
+        assert!(
+            critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(),
+            "una lectura no cuenta órdenes"
+        );
+        assert!(
+            critica(&ex, T0 + 10_000, COSTE_ORDEN).is_ok(),
+            "caduca con su ventana"
+        );
         let ex = ejecutor_con(None, None, Some(1_200), T0);
         let r = critica(&ex, T0 + 1, COSTE_PIERNA_ALGO);
-        assert!(matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_1M")), "{r:?}");
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_1M")),
+            "{r:?}"
+        );
         assert!(critica(&ex, T0 + 60_000, COSTE_PIERNA_ALGO).is_ok());
 
         // La franja: la lectura frena, la crítica pasa.
         let ex = ejecutor_con(Some(2_100), None, None, T0);
         let r = ex.check_exit_rate_limits(T0 + 1, Tramo::Lectura);
-        assert!(matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT: 2100/2400")), "{r:?}");
-        assert!(ex.check_rate_limits(T0 + 1).is_err(), "las entradas tampoco");
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT: 2100/2400")),
+            "{r:?}"
+        );
+        assert!(
+            ex.check_rate_limits(T0 + 1).is_err(),
+            "las entradas tampoco"
+        );
         assert!(critica(&ex, T0 + 1, COSTE_ORDEN).is_ok());
     }
 
@@ -7134,7 +7381,10 @@ mod tests_n5c {
             "{r:?}"
         );
         drop(primera);
-        assert!(critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(), "la primera respondió");
+        assert!(
+            critica(&ex, T0 + 1, COSTE_POSITION_RISK).is_ok(),
+            "la primera respondió"
+        );
         drop(segunda);
         assert_eq!(ex.uso_exchange_bloqueado().en_vuelo, [0, 0, 0]);
 
@@ -7209,7 +7459,10 @@ mod tests_n5c {
         assert!(matches!(ex.check_rate_limits(ahora), Err(e) if e.contains("KILL SWITCH")));
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let r = critica(&ex, ahora, COSTE_ORDEN);
-        assert!(matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_COOLDOWN")), "{r:?}");
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("RATE_LIMIT_COOLDOWN")),
+            "{r:?}"
+        );
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let r = critica(&ex, ahora + 31_000, COSTE_ORDEN);
@@ -7252,7 +7505,10 @@ mod tests_n5c {
         ] {
             let c = cuerpo(f);
             assert!(c.contains("Tramo::Critica("), "{f} es crítica");
-            assert!(!c.contains("Tramo::Lectura"), "{f} no lee en el tramo de lectura");
+            assert!(
+                !c.contains("Tramo::Lectura"),
+                "{f} no lee en el tramo de lectura"
+            );
         }
         for f in [
             "descargar_tramos",
@@ -7272,11 +7528,20 @@ mod tests_n5c {
         }
         let algo = cuerpo("fetch_open_algo_orders_inner");
         assert!(
-            algo.contains("Some(_) => Tramo::Critica(crate::binance_api::COSTE_ALGO_ABIERTAS_SIMBOLO)"),
+            algo.contains(
+                "Some(_) => Tramo::Critica(crate::binance_api::COSTE_ALGO_ABIERTAS_SIMBOLO)"
+            ),
             "el listado algo de un símbolo es crítico"
         );
-        assert!(algo.contains("None => Tramo::Lectura"), "el listado algo sin símbolo es lectura");
-        assert_eq!(algo.matches("check_exit_rate_limits(").count(), 1, "una sola admisión");
+        assert!(
+            algo.contains("None => Tramo::Lectura"),
+            "el listado algo sin símbolo es lectura"
+        );
+        assert_eq!(
+            algo.matches("check_exit_rate_limits(").count(),
+            1,
+            "una sola admisión"
+        );
         assert!(
             algo.contains("self.check_exit_rate_limits(timestamp, tramo)?"),
             "el tramo elegido es el que se admite"
@@ -7285,7 +7550,12 @@ mod tests_n5c {
         assert!(cuerpo("fetch_all_open_algo_orders").contains("inner(None)"));
 
         let aplanado = cuerpo("aplanar_cuenta");
-        assert_eq!(aplanado.matches("Tramo::Critica(crate::binance_api::COSTE_ORDEN)").count(), 2);
+        assert_eq!(
+            aplanado
+                .matches("Tramo::Critica(crate::binance_api::COSTE_ORDEN)")
+                .count(),
+            2
+        );
         assert!(aplanado.contains("self.purgar_ordenes_de_cuenta_plana().await?"));
         let barrido = cuerpo("purgar_ordenes_de_cuenta_plana");
         assert!(barrido.contains("fetch_all_open_orders()"));
@@ -7296,7 +7566,10 @@ mod tests_n5c {
 
         let oco = cuerpo("execute_oco_order");
         let suelta = oco.find("drop(cupo);").unwrap_or(usize::MAX);
-        assert!(suelta < oco.find("if sl_down {").unwrap_or(0), "el par OCO sale del libro antes de reintentar");
+        assert!(
+            suelta < oco.find("if sl_down {").unwrap_or(0),
+            "el par OCO sale del libro antes de reintentar"
+        );
         let todas = cuerpo("cancel_all_symbol_orders");
         assert!(
             todas.find("drop(cupo);").unwrap_or(usize::MAX)
@@ -7336,7 +7609,10 @@ mod tests_n5c {
                 .collect();
             assert_eq!(brazos.len(), n, "{f}: brazos críticos");
             for b in brazos {
-                assert!(b.contains("self.update_limits("), "{f}: cabecera tras soltar el cupo: {b}");
+                assert!(
+                    b.contains("self.update_limits("),
+                    "{f}: cabecera tras soltar el cupo: {b}"
+                );
             }
         }
     }
@@ -7422,7 +7698,8 @@ mod tests_decima_ola {
             OrderExecutor::round_price_to_tick(60_000.0, f64::NAN, true),
             0.0
         );
-        assert_eq!(passive_join_price(f64::NAN, 0.1, false), 0.0);    }
+        assert_eq!(passive_join_price(f64::NAN, 0.1, false), 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -7541,7 +7818,8 @@ mod tests_m4_c01 {
 
         ex.registry()
             .register_intent("c3", "BTCUSDT", "BUY", "LONG", "MARKET", 1.0, 1000);
-        ex.registry().apply_ack(&ack("c3", "REJECTED", 1235, 0.0), 1100);
+        ex.registry()
+            .apply_ack(&ack("c3", "REJECTED", 1235, 0.0), 1100);
         assert_eq!(
             ex.await_resolution("c3", 200).await,
             OrderResolution::Rejected
@@ -7556,7 +7834,8 @@ mod tests_m4_c01 {
         let ex = executor();
         ex.registry()
             .register_intent("c4", "BTCUSDT", "BUY", "LONG", "MARKET", 1.0, 1000);
-        ex.registry().apply_ack(&ack("c4", "CANCELED", 1236, 0.4), 1100);
+        ex.registry()
+            .apply_ack(&ack("c4", "CANCELED", 1236, 0.4), 1100);
         assert_eq!(
             ex.await_resolution("c4", 200).await,
             OrderResolution::Accepted
@@ -7605,7 +7884,10 @@ mod tests_query_evidence {
         let mut foreign = ack("NEW", 0.0);
         foreign.symbol = "OTHERUSDT".into();
         for result in [Ok(&foreign), Err("-2013"), Err("network timeout")] {
-            assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", result), OrderResolution::Timeout);
+            assert_eq!(
+                ex.record_query_resolution("AUDITUSDT", "intent-1", result),
+                OrderResolution::Timeout
+            );
         }
         assert_eq!(ex.registry().stats().total, 0);
     }
@@ -7613,14 +7895,21 @@ mod tests_query_evidence {
     #[test]
     fn known_intent_side_and_order_identity_cannot_be_replaced() {
         let ex = OrderExecutor::new("fixture".into(), "fixture".into(), true);
-        ex.registry().register_intent("intent-1", "AUDITUSDT", "SELL", "SHORT", "LIMIT", 1.0, 1);
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("NEW", 0.0))), OrderResolution::Timeout);
+        ex.registry()
+            .register_intent("intent-1", "AUDITUSDT", "SELL", "SHORT", "LIMIT", 1.0, 1);
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("NEW", 0.0))),
+            OrderResolution::Timeout
+        );
         assert_eq!(ex.registry().get("intent-1").unwrap().side, "SELL");
         let mut original = ack("NEW", 0.0);
         original.side = "SELL".into();
         ex.registry().apply_ack(&original, 2);
         original.order_id += 1;
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&original)), OrderResolution::Timeout);
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&original)),
+            OrderResolution::Timeout
+        );
         assert_eq!(ex.registry().get("intent-1").unwrap().order_id, 123);
     }
 
@@ -7628,17 +7917,29 @@ mod tests_query_evidence {
     fn stale_zero_fill_terminal_cannot_erase_a_known_partial_fill() {
         let ex = OrderExecutor::new("fixture".into(), "fixture".into(), true);
         let partial = ack("PARTIALLY_FILLED", 0.4);
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&partial)), OrderResolution::Accepted);
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&partial)),
+            OrderResolution::Accepted
+        );
         let stale_terminal = ack("CANCELED", 0.0);
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&stale_terminal)), OrderResolution::Accepted);
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&stale_terminal)),
+            OrderResolution::Accepted
+        );
         assert_eq!(ex.registry().get("intent-1").unwrap().executed_qty, 0.4);
     }
 
     #[test]
     fn valid_terminal_nofill_and_new_keep_different_outcomes() {
         let ex = OrderExecutor::new("fixture".into(), "fixture".into(), true);
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("NEW", 0.0))), OrderResolution::Accepted);
-        assert_eq!(ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("CANCELED", 0.0))), OrderResolution::Rejected);
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("NEW", 0.0))),
+            OrderResolution::Accepted
+        );
+        assert_eq!(
+            ex.record_query_resolution("AUDITUSDT", "intent-1", Ok(&ack("CANCELED", 0.0))),
+            OrderResolution::Rejected
+        );
     }
 }
 
@@ -7690,9 +7991,7 @@ mod tests_m4_c02 {
         ex.handle_rate_limit_error("HTTP_418_IP_BANNED retry_after=1");
         assert!(!ex.is_kill_switch_active());
         // ban_s=1 → brake = now + 1s. Dentro: bloqueado.
-        assert!(
-            matches!(ex.check_rate_limits(now), Err(e) if e.starts_with("RATE_BRAKE"))
-        );
+        assert!(matches!(ex.check_rate_limits(now), Err(e) if e.starts_with("RATE_BRAKE")));
         // +10s: expirado.
         assert!(
             !matches!(ex.check_rate_limits(now + 10_000), Err(e) if e.starts_with("RATE_BRAKE"))
@@ -7744,9 +8043,16 @@ mod tests_m4_c02 {
             "execute_oco_order",
             "execute_exchange_trailing_stop",
         ] {
-            assert!(cuerpo(f).contains("check_exit_rate_limits("), "{f} debe ignorar el kill-switch");
+            assert!(
+                cuerpo(f).contains("check_exit_rate_limits("),
+                "{f} debe ignorar el kill-switch"
+            );
         }
-        for f in ["execute_raw_qty_with_client_id", "execute_order", "set_leverage"] {
+        for f in [
+            "execute_raw_qty_with_client_id",
+            "execute_order",
+            "set_leverage",
+        ] {
             let c = cuerpo(f);
             assert!(
                 c.contains("check_rate_limits(") && !c.contains("check_exit_rate_limits("),
@@ -7787,7 +8093,10 @@ mod tests_m4_c02 {
         );
 
         // Una vez expirado el cooldown, un 2xx sano sí restablece consecutive_429 a 0:
-        ex.client.freno().cooldown_until_ms.store(0, Ordering::Relaxed);
+        ex.client
+            .freno()
+            .cooldown_until_ms
+            .store(0, Ordering::Relaxed);
         ex.update_limits(&crate::client::BinanceRateLimits {
             weight_1m: Some(100),
             orders_10s: Some(1),
@@ -7839,7 +8148,10 @@ pub(crate) mod tests_n20 {
         let ex = self::ex();
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let r = ex.fetch_all_symbol_filters().now_or_never();
-        assert!(rechazo(r, "RATE_LIMIT_COOLDOWN"), "dentro del Retry-After no sale");
+        assert!(
+            rechazo(r, "RATE_LIMIT_COOLDOWN"),
+            "dentro del Retry-After no sale"
+        );
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let ahora = ex.get_synced_timestamp();
         assert!(
@@ -7855,11 +8167,23 @@ pub(crate) mod tests_n20 {
     #[test]
     fn cl184_los_dos_envios_de_exchange_info_frenan() {
         let c = cuerpo("descargar_filtros");
-        let envios: Vec<usize> = c.match_indices(".get_payload_with_timeout(").map(|(i, _)| i).collect();
+        let envios: Vec<usize> = c
+            .match_indices(".get_payload_with_timeout(")
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(envios.len(), 2, "descarga y reintento");
-        assert!(c[..envios[0]].contains("check_backoff("), "freno antes de la descarga");
-        assert!(c[envios[0]..envios[1]].contains("check_backoff("), "freno antes del reintento");
-        assert!(!c.contains("check_exit_rate_limits("), "sin el tramo del 80 %");
+        assert!(
+            c[..envios[0]].contains("check_backoff("),
+            "freno antes de la descarga"
+        );
+        assert!(
+            c[envios[0]..envios[1]].contains("check_backoff("),
+            "freno antes del reintento"
+        );
+        assert!(
+            !c.contains("check_exit_rate_limits("),
+            "sin el tramo del 80 %"
+        );
     }
 
     fn filtro_con_minimo(dato: Option<&str>, local: f64) -> SymbolFilter {
@@ -7941,7 +8265,10 @@ pub(crate) mod tests_n20 {
         let mapa = ex.filtros_de_exchange_info(bueno).unwrap_or_default();
         assert_eq!(mapa.len(), 1);
         let f = mapa.get("CL185USDT").copied().unwrap_or_default();
-        assert_eq!((f.step_size, f.tick_size, f.min_notional), (0.01, 0.001, 10.0));
+        assert_eq!(
+            (f.step_size, f.tick_size, f.min_notional),
+            (0.01, 0.001, 10.0)
+        );
     }
 
     /// RED antes de CL-185: la descarga devolvía `Ok(map)` aunque el mapa
@@ -8004,10 +8331,17 @@ pub(crate) mod tests_n20 {
             matches!(r, Some(Ok(f)) if f.step_size == 0.001 && f.tick_size == 0.1),
             "{r:?}"
         );
-        assert_eq!(ex.negative_symbol_cache_len(), 1, "entra en la caché negativa");
+        assert_eq!(
+            ex.negative_symbol_cache_len(),
+            1,
+            "entra en la caché negativa"
+        );
         // RV16-T: sin freno, otra descarga quedaría esperando a la red (None);
         // un Some en el primer sondeo prueba que la sirve la caché negativa.
-        ex.client.freno().rate_brake_until_ms.store(0, Ordering::Relaxed);
+        ex.client
+            .freno()
+            .rate_brake_until_ms
+            .store(0, Ordering::Relaxed);
         let r = ex.get_symbol_filter("BTCUSDT").now_or_never();
         assert!(
             matches!(r, Some(Ok(f)) if f.step_size == 0.001 && f.tick_size == 0.1),
@@ -8033,13 +8367,22 @@ pub(crate) mod tests_n20 {
     #[tokio::test]
     async fn cl187_modo_hedge_y_hora_no_salen_dentro_del_freno() {
         for (armado, prefijo) in [
-            ("HTTP_429_RATE_LIMITED retry_after=30", "RATE_LIMIT_COOLDOWN"),
+            (
+                "HTTP_429_RATE_LIMITED retry_after=30",
+                "RATE_LIMIT_COOLDOWN",
+            ),
             ("HTTP_418_IP_BANNED retry_after=300", "RATE_BRAKE"),
         ] {
             let ex = ex();
             ex.handle_rate_limit_error(armado);
-            assert!(rechazo(ex.ensure_hedge_mode().now_or_never(), prefijo), "{armado}");
-            assert!(rechazo(ex.fetch_hedge_mode().now_or_never(), prefijo), "{armado}");
+            assert!(
+                rechazo(ex.ensure_hedge_mode().now_or_never(), prefijo),
+                "{armado}"
+            );
+            assert!(
+                rechazo(ex.fetch_hedge_mode().now_or_never(), prefijo),
+                "{armado}"
+            );
             let hora = <OrderExecutor as ExecutionProvider>::fetch_server_time(&ex).now_or_never();
             assert!(rechazo(hora, prefijo), "{armado}");
             assert!(
@@ -8107,26 +8450,48 @@ pub(crate) mod tests_n20 {
                     tramo.contains("check_backoff(") || tramo.contains("check_exit_rate_limits("),
                     "{f}: un envío sin freno propio"
                 );
-                let fin = (i + 300..=c.len()).find(|&k| c.is_char_boundary(k)).unwrap_or(c.len());
-                assert!(c[i..fin].contains("self.update_limits(&limits)"), "{f}: la cabecera no se registra");
+                let fin = (i + 300..=c.len())
+                    .find(|&k| c.is_char_boundary(k))
+                    .unwrap_or(c.len());
+                assert!(
+                    c[i..fin].contains("self.update_limits(&limits)"),
+                    "{f}: la cabecera no se registra"
+                );
                 desde = i + llamada.len();
             }
             total += envios.len();
         }
-        assert_eq!(total, produccion().matches(llamada).count(), "lector sin listar");
+        assert_eq!(
+            total,
+            produccion().matches(llamada).count(),
+            "lector sin listar"
+        );
         let modo = cuerpo("ensure_hedge_mode");
         let post = modo.find(".post_payload(");
         assert!(post.is_some(), "ensure_hedge_mode ya no activa el modo");
         let post = post.unwrap_or(0);
-        let ini = modo[..post].char_indices().rev().nth(399).map_or(0, |(k, _)| k);
-        assert!(modo[ini..post].contains("check_backoff("), "el POST mira el freno");
+        let ini = modo[..post]
+            .char_indices()
+            .rev()
+            .nth(399)
+            .map_or(0, |(k, _)| k);
+        assert!(
+            modo[ini..post].contains("check_backoff("),
+            "el POST mira el freno"
+        );
         assert!(modo[post..].contains("self.is_hedge_mode.store(false"));
         let hora = cuerpo("fetch_server_time");
         let get = hora.find(".get_payload(");
         assert!(get.is_some(), "fetch_server_time ya no consulta la hora");
         let get = get.unwrap_or(0);
-        assert!(hora[..get].contains("check_backoff("), "la hora mira el freno");
-        assert!(!hora.contains("Tramo::"), "sólo el freno: pesa 1 y fija el reloj");
+        assert!(
+            hora[..get].contains("check_backoff("),
+            "la hora mira el freno"
+        );
+        assert!(
+            !hora.contains("Tramo::"),
+            "sólo el freno: pesa 1 y fija el reloj"
+        );
     }
 
     /// CL-188 (refactor sin cambio de conducta): el freno 429/418 es uno por
@@ -8145,29 +8510,44 @@ pub(crate) mod tests_n20 {
 
         let ex = self::ex();
         let clon = ex.client().clone();
-        clon.freno().registrar("HTTP_429_RATE_LIMITED retry_after=30");
-        clon.clone().freno().registrar("HTTP_429_RATE_LIMITED retry_after=30");
+        clon.freno()
+            .registrar("HTTP_429_RATE_LIMITED retry_after=30");
+        clon.clone()
+            .freno()
+            .registrar("HTTP_429_RATE_LIMITED retry_after=30");
         let ahora = ex.get_synced_timestamp();
-        assert!(matches!(ex.check_backoff(ahora), Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN")));
+        assert!(
+            matches!(ex.check_backoff(ahora), Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN"))
+        );
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         assert!(matches!(ex.check_backoff(ahora), Err(ref e) if e.starts_with("RATE_BRAKE")));
 
         let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
-        arena.server_time_offset_ms.store(3_600_000, Ordering::Relaxed);
+        arena
+            .server_time_offset_ms
+            .store(3_600_000, Ordering::Relaxed);
         let ex = self::ex();
         let clon = ex.client().clone();
         ex.arena.store(Some(arena));
         let esperado = current_timestamp_ms().saturating_add(3_600_000);
-        assert!(clon.freno().ahora_ms().abs_diff(esperado) < 1_000, "un solo reloj");
+        assert!(
+            clon.freno().ahora_ms().abs_diff(esperado) < 1_000,
+            "un solo reloj"
+        );
 
         let solo = crate::client::BinanceClient::new("k".into(), true);
-        assert!(solo.freno().comprobar(ahora).is_ok(), "un cliente suelto empieza sin freno");
+        assert!(
+            solo.freno().comprobar(ahora).is_ok(),
+            "un cliente suelto empieza sin freno"
+        );
 
         // RV16-T: `new_with_shared` (también lo que devuelve `sucesor_de` cuando
         // no comparte) comparte su reloj con el freno, y lo sigue si el host
         // cambia la arena.
         let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
-        arena.server_time_offset_ms.store(-2_000_000, Ordering::Relaxed);
+        arena
+            .server_time_offset_ms
+            .store(-2_000_000, Ordering::Relaxed);
         let ex = OrderExecutor::new_with_shared(
             "k".into(),
             "s".into(),
@@ -8178,10 +8558,14 @@ pub(crate) mod tests_n20 {
         let clon = ex.client().clone();
         assert!(clon.freno().ahora_ms().abs_diff(ex.get_synced_timestamp()) < 1_000);
         let otra = quantum_arena::GlobalArena::build_in_own_stack(100.0);
-        otra.server_time_offset_ms.store(5_000_000, Ordering::Relaxed);
+        otra.server_time_offset_ms
+            .store(5_000_000, Ordering::Relaxed);
         ex.arena.store(Some(otra));
         let esperado = current_timestamp_ms().saturating_add(5_000_000);
-        assert!(clon.freno().ahora_ms().abs_diff(esperado) < 1_000, "sigue a la arena nueva");
+        assert!(
+            clon.freno().ahora_ms().abs_diff(esperado) < 1_000,
+            "sigue a la arena nueva"
+        );
     }
 
     /// RED antes de CL-189: la hora del NTP y las dos rutas del listenKey
@@ -8192,18 +8576,36 @@ pub(crate) mod tests_n20 {
     async fn cl189_las_rutas_sin_ejecutor_no_salen_dentro_del_freno() {
         for (error, prefijo) in [
             ("HTTP_418_IP_BANNED retry_after=300", "RATE_BRAKE"),
-            ("HTTP_429_RATE_LIMITED retry_after=30", "RATE_LIMIT_COOLDOWN"),
+            (
+                "HTTP_429_RATE_LIMITED retry_after=30",
+                "RATE_LIMIT_COOLDOWN",
+            ),
         ] {
             let ex = ex();
             let c = ex.client().clone();
             ex.handle_rate_limit_error(error);
-            assert!(rechazo(c.fetch_server_time().now_or_never(), prefijo), "hora: {error}");
-            assert!(rechazo(c.create_listen_key().now_or_never(), prefijo), "alta: {error}");
-            assert!(rechazo(c.keep_alive_listen_key().now_or_never(), prefijo), "renovación: {error}");
+            assert!(
+                rechazo(c.fetch_server_time().now_or_never(), prefijo),
+                "hora: {error}"
+            );
+            assert!(
+                rechazo(c.create_listen_key().now_or_never(), prefijo),
+                "alta: {error}"
+            );
+            assert!(
+                rechazo(c.keep_alive_listen_key().now_or_never(), prefijo),
+                "renovación: {error}"
+            );
         }
         let c = ex().client().clone();
-        assert!(!rechazo(c.fetch_server_time().now_or_never(), "RATE_"), "sin freno sale");
-        assert!(!rechazo(c.keep_alive_listen_key().now_or_never(), "RATE_"), "sin freno sale");
+        assert!(
+            !rechazo(c.fetch_server_time().now_or_never(), "RATE_"),
+            "sin freno sale"
+        );
+        assert!(
+            !rechazo(c.keep_alive_listen_key().now_or_never(), "RATE_"),
+            "sin freno sale"
+        );
     }
 
     /// RED antes de CL-190: la cancelación de la pierna hermana sale del
@@ -8221,7 +8623,10 @@ pub(crate) mod tests_n20 {
             Some(Err(e)) => e.to_string(),
             _ => String::new(),
         };
-        assert!(e.starts_with("RATE_LIMIT_COOLDOWN"), "dentro del Retry-After no sale: {e}");
+        assert!(
+            e.starts_with("RATE_LIMIT_COOLDOWN"),
+            "dentro del Retry-After no sale: {e}"
+        );
         ex.handle_rate_limit_error(&e);
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let ahora = ex.get_synced_timestamp();
@@ -8243,9 +8648,18 @@ pub(crate) mod tests_n20 {
     /// proyecto: ni unwrap, ni expect, ni panic en producción.
     #[test]
     fn cl191_ejecutor_y_cliente_sin_unwrap_expect_ni_panic() {
-        let cliente = include_str!("client.rs").split("#[cfg(test)]").next().unwrap_or("");
-        assert!(produccion().contains("fn record_query_resolution("), "corte de producción");
-        assert!(cliente.contains("fn cancel_order_payload("), "corte de producción");
+        let cliente = include_str!("client.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            produccion().contains("fn record_query_resolution("),
+            "corte de producción"
+        );
+        assert!(
+            cliente.contains("fn cancel_order_payload("),
+            "corte de producción"
+        );
         for (archivo, codigo) in [("executor.rs", produccion()), ("client.rs", cliente)] {
             for prohibido in [
                 ".unwrap()",
@@ -8255,7 +8669,11 @@ pub(crate) mod tests_n20 {
                 "todo!(",
                 "unimplemented!(",
             ] {
-                assert_eq!(codigo.matches(prohibido).count(), 0, "{archivo}: {prohibido}");
+                assert_eq!(
+                    codigo.matches(prohibido).count(),
+                    0,
+                    "{archivo}: {prohibido}"
+                );
             }
         }
     }
@@ -8274,7 +8692,11 @@ pub(crate) mod tests_n20 {
             ex.handle_rate_limit_error(error);
             let r = ex.get_symbol_filter("CL192SINSPECUSDT").now_or_never();
             assert!(matches!(r, Some(Err(_))), "{error}: {r:?}");
-            assert_eq!(ex.negative_symbol_cache_len(), 0, "{error}: el freno no prueba la ausencia");
+            assert_eq!(
+                ex.negative_symbol_cache_len(),
+                0,
+                "{error}: el freno no prueba la ausencia"
+            );
         }
     }
 
@@ -8301,7 +8723,11 @@ pub(crate) mod tests_n20 {
         ex.handle_rate_limit_error("HTTP_418_IP_BANNED retry_after=300");
         let r = ex.get_symbol_filter("CL195SINSPECUSDT").now_or_never();
         assert!(matches!(r, Some(Err(_))), "{r:?}");
-        assert_eq!(ex.negative_symbol_cache_len(), 1, "el mapa guardado prueba la ausencia");
+        assert_eq!(
+            ex.negative_symbol_cache_len(),
+            1,
+            "el mapa guardado prueba la ausencia"
+        );
     }
 
     /// RED antes de I-14 (cuarta revisión): sin spec en el registro y sin
@@ -8359,7 +8785,10 @@ pub(crate) mod tests_n20 {
             "EXCHANGE_INFO_SIN_FILTROS: {}",
             "Binance API Error: status=503 body=",
         ] {
-            assert!(!OrderExecutor::descarga_frenada(e), "{e}: cuenta como F1-105");
+            assert!(
+                !OrderExecutor::descarga_frenada(e),
+                "{e}: cuenta como F1-105"
+            );
         }
     }
 
@@ -8376,8 +8805,12 @@ pub(crate) mod tests_n20 {
         let mut cab = HeaderMap::new();
         cab.insert("Retry-After", HeaderValue::from_static("30"));
         let e429 = crate::client::classify_rate_limit_or_ban(429, &cab).unwrap_or_default();
-        let e418 = crate::client::classify_rate_limit_or_ban(418, &HeaderMap::new()).unwrap_or_default();
-        assert!(e429.starts_with("HTTP_429") && e418.starts_with("HTTP_418"), "{e429} / {e418}");
+        let e418 =
+            crate::client::classify_rate_limit_or_ban(418, &HeaderMap::new()).unwrap_or_default();
+        assert!(
+            e429.starts_with("HTTP_429") && e418.starts_with("HTTP_418"),
+            "{e429} / {e418}"
+        );
 
         let ex = ex();
         let ahora = ex.get_synced_timestamp();
@@ -8387,12 +8820,22 @@ pub(crate) mod tests_n20 {
             textos.push(ex.check_backoff(ahora).err().unwrap_or_default());
         }
         assert!(textos[1].starts_with("RATE_LIMIT_COOLDOWN"), "{textos:?}");
-        assert!(textos[5].starts_with("RATE_BRAKE"), "el tercer 429 escala: {textos:?}");
+        assert!(
+            textos[5].starts_with("RATE_BRAKE"),
+            "el tercer 429 escala: {textos:?}"
+        );
         let ex = self::ex();
         textos.push(ex.handle_rate_limit_error(&e418));
-        textos.push(ex.check_backoff(ex.get_synced_timestamp()).err().unwrap_or_default());
+        textos.push(
+            ex.check_backoff(ex.get_synced_timestamp())
+                .err()
+                .unwrap_or_default(),
+        );
         for t in &textos {
-            assert!(OrderExecutor::descarga_frenada(t), "«{t}» es una descarga frenada");
+            assert!(
+                OrderExecutor::descarga_frenada(t),
+                "«{t}» es una descarga frenada"
+            );
         }
     }
 
@@ -8408,14 +8851,24 @@ pub(crate) mod tests_n20 {
             ("RATE_LIMIT_COOLDOWN: activo hasta 2 (ahora 1)", true),
             ("HTTP_429_RATE_LIMITED retry_after=30", true),
             ("HTTP_418_IP_BANNED retry_after=300", true),
-            ("EXCHANGE_INFO_EN_ESPERA: la descarga anterior falló hace menos de 60 s", true),
+            (
+                "EXCHANGE_INFO_EN_ESPERA: la descarga anterior falló hace menos de 60 s",
+                true,
+            ),
             ("Network Error: operation timed out", false),
             ("EXCHANGE_INFO_SIN_FILTROS: {}", false),
             ("Binance API Error: status=503 body=", false),
         ] {
             assert_eq!(OrderExecutor::descarga_frenada(e), frenada, "{e}");
-            assert!(OrderExecutor::guarda_ausencia(frenada, true), "{e}: un mapa guardado prueba la ausencia");
-            assert_eq!(OrderExecutor::guarda_ausencia(frenada, false), !frenada, "{e}: sin mapa");
+            assert!(
+                OrderExecutor::guarda_ausencia(frenada, true),
+                "{e}: un mapa guardado prueba la ausencia"
+            );
+            assert_eq!(
+                OrderExecutor::guarda_ausencia(frenada, false),
+                !frenada,
+                "{e}: sin mapa"
+            );
         }
     }
 
@@ -8428,14 +8881,25 @@ pub(crate) mod tests_n20 {
         let c = cuerpo("get_symbol_filter");
         let descarga = "let descarga = self.fetch_all_symbol_filters().await;";
         let frenada = "let frenada = matches!(&descarga, Err(e) if Self::descarga_frenada(e));";
-        let decision = "if Self::guarda_ausencia(frenada, !self.symbol_filters.load().is_empty()) {";
+        let decision =
+            "if Self::guarda_ausencia(frenada, !self.symbol_filters.load().is_empty()) {";
         for linea in [descarga, frenada, decision] {
             assert_eq!(c.matches(linea).count(), 1, "falta o se repite: {linea}");
         }
         let [a, b, d] = [descarga, frenada, decision].map(|l| c.find(l).unwrap_or(usize::MAX));
-        assert!(a < b && b < d, "descarga, luego su clasificación, luego la decisión");
-        assert_eq!(c.matches("fetch_all_symbol_filters(").count(), 1, "una sola descarga");
-        assert!(!c.contains("check_backoff("), "el paso 5 no mira el freno de ahora");
+        assert!(
+            a < b && b < d,
+            "descarga, luego su clasificación, luego la decisión"
+        );
+        assert_eq!(
+            c.matches("fetch_all_symbol_filters(").count(),
+            1,
+            "una sola descarga"
+        );
+        assert!(
+            !c.contains("check_backoff("),
+            "el paso 5 no mira el freno de ahora"
+        );
         assert_eq!(c.matches("frenada =").count(), 1, "frenada no se reasigna");
         assert_eq!(c.matches("neg_cache.insert(").count(), 2, "pasos 4 y 5");
     }
@@ -8446,7 +8910,11 @@ pub(crate) mod tests_n20 {
     /// puerto se cierra.
     pub(crate) async fn respuestas(
         wires: Vec<String>,
-    ) -> Option<(String, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>)> {
+    ) -> Option<(
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
         let url = format!("http://{}/fapi/v1/exchangeInfo", oyente.local_addr().ok()?);
@@ -8454,7 +8922,9 @@ pub(crate) mod tests_n20 {
         let cuenta = Arc::clone(&aceptadas);
         let servidor = tokio::spawn(async move {
             for wire in wires {
-                let Ok((mut s, _)) = oyente.accept().await else { return };
+                let Ok((mut s, _)) = oyente.accept().await else {
+                    return;
+                };
                 cuenta.fetch_add(1, Ordering::SeqCst);
                 let mut peticion = [0u8; 4096];
                 let _ = s.read(&mut peticion).await;
@@ -8513,7 +8983,10 @@ pub(crate) mod tests_n20 {
     async fn rv19_el_429_y_el_418_de_la_descarga_llegan_como_descarga_frenada() {
         let ok = respuesta("200 OK", "", "{}");
         for (primera, freno) in [
-            (respuesta("429 Too Many Requests", "Retry-After: 30\r\n", ""), "RATE_LIMIT_COOLDOWN"),
+            (
+                respuesta("429 Too Many Requests", "Retry-After: 30\r\n", ""),
+                "RATE_LIMIT_COOLDOWN",
+            ),
             (respuesta("418 I'm a teapot", "", ""), "RATE_BRAKE"),
         ] {
             let (e, frenado, conexiones) = descarga_contra(vec![primera, ok.clone()]).await;
@@ -8541,7 +9014,10 @@ pub(crate) mod tests_n20 {
     #[tokio::test]
     async fn rv20_el_429_y_el_418_del_reintento_arman_el_freno() {
         for (segunda, freno) in [
-            (respuesta("429 Too Many Requests", "Retry-After: 30\r\n", ""), "RATE_LIMIT_COOLDOWN"),
+            (
+                respuesta("429 Too Many Requests", "Retry-After: 30\r\n", ""),
+                "RATE_LIMIT_COOLDOWN",
+            ),
             (respuesta("418 I'm a teapot", "", ""), "RATE_BRAKE"),
         ] {
             let primera = respuesta("503 Service Unavailable", "", "");
@@ -8561,18 +9037,33 @@ pub(crate) mod tests_n20 {
     #[test]
     fn rv19_la_descarga_devuelve_su_error_tal_cual() {
         let f = cuerpo("fetch_all_symbol_filters");
-        assert_eq!(f.matches("self.descargar_filtros(buf.as_str()).await\n    }").count(), 1, "{f}");
+        assert_eq!(
+            f.matches("self.descargar_filtros(buf.as_str()).await\n    }")
+                .count(),
+            1,
+            "{f}"
+        );
         let d = cuerpo("descargar_filtros");
         assert_eq!(d.matches("Err(e) => Err(e),").count(), 1, "{d}");
-        assert_eq!(d.matches("self.check_backoff(self.get_synced_timestamp())?;").count(), 1);
+        assert_eq!(
+            d.matches("self.check_backoff(self.get_synced_timestamp())?;")
+                .count(),
+            1
+        );
         // N23 (CL-196): cada respuesta pasa por `registrar_error`, que
         // devuelve su texto tal cual; N33 (CL-197): el único texto propio es
         // el de la espera, que vuelve sin red como el freno (CL-198).
         assert_eq!(d.matches("map_err(").count(), 2, "{d}");
-        assert_eq!(d.matches(".map_err(|e| self.registrar_error(&e))").count(), 2, "{d}");
+        assert_eq!(
+            d.matches(".map_err(|e| self.registrar_error(&e))").count(),
+            2,
+            "{d}"
+        );
         assert_eq!(d.matches("format!(").count(), 1, "{d}");
         assert_eq!(d.matches("\"EXCHANGE_INFO_EN_ESPERA: ").count(), 1, "{d}");
-        assert!(OrderExecutor::descarga_frenada("EXCHANGE_INFO_EN_ESPERA: x"));
+        assert!(OrderExecutor::descarga_frenada(
+            "EXCHANGE_INFO_EN_ESPERA: x"
+        ));
         for envoltura in ["map_err(", "format!("] {
             assert!(!f.contains(envoltura), "{envoltura}");
         }
@@ -8607,14 +9098,22 @@ mod tests_n23 {
     }
 
     fn con_peso(estado: &str, peso: usize, extra: &str) -> String {
-        respuesta(estado, &format!("X-MBX-USED-WEIGHT-1M: {peso}\r\n{extra}"), CUERPO_400)
+        respuesta(
+            estado,
+            &format!("X-MBX-USED-WEIGHT-1M: {peso}\r\n{extra}"),
+            CUERPO_400,
+        )
     }
 
     /// `get_payload_account` contra esas respuestas, con el cupo de `tramo`
     /// vivo como en sus llamadores: su error y las conexiones que llegaron.
     /// Nunca se cuelga (cada envío, 5 s; el total, 30 s) y el servidor se
     /// aborta al volver.
-    async fn cuenta_contra(ex: &OrderExecutor, tramo: Tramo, wires: Vec<String>) -> (String, usize) {
+    async fn cuenta_contra(
+        ex: &OrderExecutor,
+        tramo: Tramo,
+        wires: Vec<String>,
+    ) -> (String, usize) {
         let servido = respuestas(wires).await;
         assert!(servido.is_some(), "servidor local");
         let Some((url, aceptadas, servidor)) = servido else {
@@ -8647,9 +9146,15 @@ mod tests_n23 {
     #[tokio::test]
     async fn cl196_la_cabecera_de_un_rechazo_entra_en_la_cuota() {
         let ex = ex();
-        let (e, conexiones) =
-            cuenta_contra(&ex, PR, vec![con_peso("400 Bad Request", 2_300, ""), con_peso("400 Bad Request", 50, "")])
-                .await;
+        let (e, conexiones) = cuenta_contra(
+            &ex,
+            PR,
+            vec![
+                con_peso("400 Bad Request", 2_300, ""),
+                con_peso("400 Bad Request", 50, ""),
+            ],
+        )
+        .await;
         assert_eq!(conexiones, 2, "«{e}»: envío y reintento");
         assert!(e.starts_with("Binance API Error: status=400"), "«{e}»");
         assert_eq!(peso(&ex), 2_300, "la cabecera del primer 400 cuenta");
@@ -8671,11 +9176,20 @@ mod tests_n23 {
         ])
         .await;
         assert!(servido.is_some(), "servidor local");
-        let Some((url, aceptadas, servidor)) = servido else { return };
+        let Some((url, aceptadas, servidor)) = servido else {
+            return;
+        };
         let ex = ex();
-        let r = tokio::time::timeout(std::time::Duration::from_secs(30), ex.descargar_filtros(&url)).await;
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ex.descargar_filtros(&url),
+        )
+        .await;
         servidor.abort();
-        assert!(matches!(r, Ok(Err(ref e)) if e.starts_with("Binance API Error: status=503")), "{r:?}");
+        assert!(
+            matches!(r, Ok(Err(ref e)) if e.starts_with("Binance API Error: status=503")),
+            "{r:?}"
+        );
         assert_eq!(aceptadas.load(Ordering::SeqCst), 2);
         assert_eq!(peso(&ex), 2_300);
     }
@@ -8685,14 +9199,27 @@ mod tests_n23 {
     #[tokio::test]
     async fn cl196_un_429_cuenta_una_vez_y_sin_su_cabecera() {
         let ex = ex();
-        let (e, conexiones) =
-            cuenta_contra(&ex, Tramo::Lectura, vec![con_peso("429 Too Many Requests", 2_500, "Retry-After: 30\r\n")]).await;
+        let (e, conexiones) = cuenta_contra(
+            &ex,
+            Tramo::Lectura,
+            vec![con_peso(
+                "429 Too Many Requests",
+                2_500,
+                "Retry-After: 30\r\n",
+            )],
+        )
+        .await;
         assert_eq!(conexiones, 1, "«{e}»");
-        assert!(e.starts_with("HTTP_429_RATE_LIMITED retry_after=30"), "«{e}»");
+        assert!(
+            e.starts_with("HTTP_429_RATE_LIMITED retry_after=30"),
+            "«{e}»"
+        );
         assert_eq!(racha(&ex), 1, "un solo registro del 429");
         assert_eq!(peso(&ex), 0, "la cabecera de un 429 no se registra");
         let ahora = ex.get_synced_timestamp();
-        assert!(matches!(ex.check_backoff(ahora), Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN")));
+        assert!(
+            matches!(ex.check_backoff(ahora), Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN"))
+        );
     }
 
     /// RED antes de CL-196 (la cabecera del 400): un rechazo y un 429 en el
@@ -8722,7 +9249,11 @@ mod tests_n23 {
     #[test]
     fn cl196_cada_envio_firmado_pasa_por_registrar_error() {
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
-        assert_eq!(produccion.matches("handle_rate_limit_error(").count(), 2, "definición y registrar_error");
+        assert_eq!(
+            produccion.matches("handle_rate_limit_error(").count(),
+            2,
+            "definición y registrar_error"
+        );
         let envios: usize = [
             ".execute_order_payload(",
             ".execute_order_payload_typed(",
@@ -8738,19 +9269,42 @@ mod tests_n23 {
         assert!(envios >= 27, "{envios}");
         // N24 (CL-201): una crítica registra por su cupo, que llama a
         // `registrar_error` una vez.
-        let registros = ["self.registrar_error(", "cupo.registrar_fallo(", "cupo.registrar_fallo_de("]
-            .iter()
-            .map(|t| produccion.matches(t).count())
-            .sum::<usize>();
+        let registros = [
+            "self.registrar_error(",
+            "cupo.registrar_fallo(",
+            "cupo.registrar_fallo_de(",
+        ]
+        .iter()
+        .map(|t| produccion.matches(t).count())
+        .sum::<usize>();
         assert_eq!(registros, envios, "un registro por envío");
         let f = produccion.find("fn registrar_fallo_de(").unwrap_or(0);
-        let fin = produccion[f..].find("\n    }\n").map(|k| f + k).unwrap_or(f);
-        assert_eq!(produccion[f..fin].matches("self.ex.registrar_error(e)").count(), 1, "{}", &produccion[f..fin]);
+        let fin = produccion[f..]
+            .find("\n    }\n")
+            .map(|k| f + k)
+            .unwrap_or(f);
+        assert_eq!(
+            produccion[f..fin]
+                .matches("self.ex.registrar_error(e)")
+                .count(),
+            1,
+            "{}",
+            &produccion[f..fin]
+        );
         let r = produccion.find("fn registrar_error(").unwrap_or(0);
-        let fin = produccion[r..].find("\n    }\n").map(|k| r + k).unwrap_or(r);
+        let fin = produccion[r..]
+            .find("\n    }\n")
+            .map(|k| r + k)
+            .unwrap_or(r);
         let cuerpo = &produccion[r..fin];
-        assert!(cuerpo.contains("self.observar_limites(e.limites(),"), "{cuerpo}");
-        assert!(!cuerpo.contains("update_limits("), "un rechazo no reinicia la racha");
+        assert!(
+            cuerpo.contains("self.observar_limites(e.limites(),"),
+            "{cuerpo}"
+        );
+        assert!(
+            !cuerpo.contains("update_limits("),
+            "un rechazo no reinicia la racha"
+        );
     }
 
     /// RV21-T (revisión de CL-196): un rechazo no reinicia la racha de 429.
@@ -8761,16 +9315,38 @@ mod tests_n23 {
     #[tokio::test]
     async fn rv21_un_rechazo_no_reinicia_la_racha() {
         let ex = ex();
-        let (e, _) = cuenta_contra(&ex, Tramo::Lectura, vec![respuesta("429 Too Many Requests", "Retry-After: 0\r\n", "")]).await;
-        assert!(e.starts_with("HTTP_429_RATE_LIMITED retry_after=0"), "«{e}»");
+        let (e, _) = cuenta_contra(
+            &ex,
+            Tramo::Lectura,
+            vec![respuesta("429 Too Many Requests", "Retry-After: 0\r\n", "")],
+        )
+        .await;
+        assert!(
+            e.starts_with("HTTP_429_RATE_LIMITED retry_after=0"),
+            "«{e}»"
+        );
         assert_eq!(racha(&ex), 1);
-        let (e, conexiones) =
-            cuenta_contra(&ex, Tramo::Lectura, vec![con_peso("400 Bad Request", 50, ""), con_peso("400 Bad Request", 50, "")]).await;
-        assert_eq!(conexiones, 2, "«{e}»: el cooldown caducó y salen envío y reintento");
+        let (e, conexiones) = cuenta_contra(
+            &ex,
+            Tramo::Lectura,
+            vec![
+                con_peso("400 Bad Request", 50, ""),
+                con_peso("400 Bad Request", 50, ""),
+            ],
+        )
+        .await;
+        assert_eq!(
+            conexiones, 2,
+            "«{e}»: el cooldown caducó y salen envío y reintento"
+        );
         assert!(e.starts_with("Binance API Error: status=400"), "«{e}»");
         assert_eq!(racha(&ex), 1, "un rechazo no reinicia la racha");
         ex.update_limits(&crate::client::BinanceRateLimits::default());
-        assert_eq!(racha(&ex), 0, "control: con el cooldown caducado un 2xx la reinicia");
+        assert_eq!(
+            racha(&ex),
+            0,
+            "control: con el cooldown caducado un 2xx la reinicia"
+        );
     }
 
     /// RED antes de CL-200 (N24-b): el reintento de `get_payload_account`
@@ -8786,11 +9362,17 @@ mod tests_n23 {
             let (e, conexiones) = cuenta_contra(
                 &ex,
                 PR,
-                vec![con_peso("503 Service Unavailable", usado, ""), con_peso("503 Service Unavailable", 50, "")],
+                vec![
+                    con_peso("503 Service Unavailable", usado, ""),
+                    con_peso("503 Service Unavailable", 50, ""),
+                ],
             )
             .await;
             assert_eq!(conexiones, esperadas, "{usado}: «{e}»");
-            assert!(e.starts_with("Binance API Error: status=503"), "{usado}: «{e}»");
+            assert!(
+                e.starts_with("Binance API Error: status=503"),
+                "{usado}: «{e}»"
+            );
             assert_eq!(peso(&ex), usado, "la primera cabecera cuenta");
         }
     }
@@ -8805,11 +9387,17 @@ mod tests_n23 {
             let (e, conexiones) = cuenta_contra(
                 &ex,
                 Tramo::Lectura,
-                vec![con_peso("503 Service Unavailable", usado, ""), con_peso("503 Service Unavailable", 50, "")],
+                vec![
+                    con_peso("503 Service Unavailable", usado, ""),
+                    con_peso("503 Service Unavailable", 50, ""),
+                ],
             )
             .await;
             assert_eq!(conexiones, esperadas, "{usado}: «{e}»");
-            assert!(e.starts_with("Binance API Error: status=503"), "{usado}: «{e}»");
+            assert!(
+                e.starts_with("Binance API Error: status=503"),
+                "{usado}: «{e}»"
+            );
         }
     }
 
@@ -8832,13 +9420,23 @@ mod tests_n23 {
         let ex = ex();
         ex.observar_limites(&limites(Some(2_390), None, None), ex.get_synced_timestamp());
         let (e, conexiones) = cuenta_contra(&ex, PR, vec![String::new(), String::new()]).await;
-        assert_eq!(conexiones, 2, "«{e}»: envío y reintento (2 390 + 5 perdidos + 5 ≤ 2 400)");
+        assert_eq!(
+            conexiones, 2,
+            "«{e}»: envío y reintento (2 390 + 5 perdidos + 5 ≤ 2 400)"
+        );
         assert!(e.contains("Network Error"), "«{e}»");
         assert_eq!(en_vuelo(&ex), [0, 0, 0], "el cupo soltó su plaza");
         let ahora = ex.get_synced_timestamp();
-        let r = ex.check_exit_rate_limits(ahora, Tramo::Critica(COSTE_CANCELACION)).map(|_cupo| ());
-        assert!(matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_EXHAUSTED_WEIGHT: 2400 usado")), "{r:?}");
-        let r = ex.check_exit_rate_limits(ahora, Tramo::Critica(COSTE_ORDEN)).map(|_cupo| ());
+        let r = ex
+            .check_exit_rate_limits(ahora, Tramo::Critica(COSTE_CANCELACION))
+            .map(|_cupo| ());
+        assert!(
+            matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_EXHAUSTED_WEIGHT: 2400 usado")),
+            "{r:?}"
+        );
+        let r = ex
+            .check_exit_rate_limits(ahora, Tramo::Critica(COSTE_ORDEN))
+            .map(|_cupo| ());
         assert_eq!(r, Ok(()), "un cierre de peso 0 no lo frena lo perdido");
     }
 
@@ -8912,7 +9510,8 @@ mod tests_n23 {
         use super::tests_lg3::limites;
         let enchufe = tokio::net::TcpSocket::new_v4().ok();
         let direccion = enchufe.as_ref().and_then(|e| {
-            e.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+            e.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .ok()?;
             e.local_addr().ok()
         });
         assert!(direccion.is_some(), "puerto ligado sin escuchar");
@@ -8923,12 +9522,22 @@ mod tests_n23 {
         assert!(cupo.is_ok());
         let Ok(cupo) = cupo else { return };
         let url = format!("http://{direccion}/fapi/v2/positionRisk");
-        let r = tokio::time::timeout(std::time::Duration::from_secs(30), ex.get_payload_account(&url, &cupo)).await;
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ex.get_payload_account(&url, &cupo),
+        )
+        .await;
         drop(cupo);
-        assert!(matches!(r, Ok(Err(ref e)) if e.contains("Network Error")), "{r:?}");
+        assert!(
+            matches!(r, Ok(Err(ref e)) if e.contains("Network Error")),
+            "{r:?}"
+        );
         assert_eq!(ex.uso_exchange_bloqueado().sin_respuesta.muestras.len(), 0);
         let r = ex
-            .check_exit_rate_limits(ex.get_synced_timestamp(), Tramo::Critica(crate::binance_api::COSTE_CANCELACION))
+            .check_exit_rate_limits(
+                ex.get_synced_timestamp(),
+                Tramo::Critica(crate::binance_api::COSTE_CANCELACION),
+            )
             .map(|_cupo| ());
         assert_eq!(r, Ok(()));
         drop(enchufe);
@@ -8944,7 +9553,11 @@ mod tests_n23 {
         use crate::client::ErrorRest;
         let ex = ex();
         let t = ex.get_synced_timestamp();
-        let perdido = |ex: &OrderExecutor| ex.uso_exchange_bloqueado().sin_respuesta.vigente(ex.get_synced_timestamp());
+        let perdido = |ex: &OrderExecutor| {
+            ex.uso_exchange_bloqueado()
+                .sin_respuesta
+                .vigente(ex.get_synced_timestamp())
+        };
         let red = |salio| ErrorRest::de_red("AMBIGUOUS: Network Error: x".to_string(), salio);
 
         let lectura = ex.check_exit_rate_limits(t, Tramo::Lectura);
@@ -8960,7 +9573,10 @@ mod tests_n23 {
         let Ok(par) = par else { return };
         let _ = par.registrar_fallo_de(&red(false), COSTE_PIERNA_ALGO);
         assert_eq!(perdido(&ex), [0, 0, 0], "no llegó a conectar");
-        let _ = par.registrar_fallo_de(&ErrorRest::sin_cabecera("HTTP_429_RATE_LIMITED retry_after=0"), COSTE_PIERNA_ALGO);
+        let _ = par.registrar_fallo_de(
+            &ErrorRest::sin_cabecera("HTTP_429_RATE_LIMITED retry_after=0"),
+            COSTE_PIERNA_ALGO,
+        );
         assert_eq!(perdido(&ex), [0, 0, 0], "un 429 lo gobierna su Retry-After");
         let _ = par.registrar_fallo_de(&red(true), COSTE_PIERNA_ALGO);
         assert_eq!(perdido(&ex), [0, 1, 1], "una pierna perdida");
@@ -9010,9 +9626,13 @@ mod tests_n23 {
             }
         }
         ex.observar_limites(&limites(Some(2_398), None, None), t);
-        let cierre = ex.check_exit_rate_limits(t, Tramo::Critica(COSTE_ORDEN)).map(|_cupo| ());
+        let cierre = ex
+            .check_exit_rate_limits(t, Tramo::Critica(COSTE_ORDEN))
+            .map(|_cupo| ());
         assert_eq!(cierre, Ok(()), "peso 0: 2 398 ≤ 2 400");
-        let r = ex.check_exit_rate_limits(t, Tramo::Critica(COSTE_CANCELACION)).map(|_cupo| ());
+        let r = ex
+            .check_exit_rate_limits(t, Tramo::Critica(COSTE_CANCELACION))
+            .map(|_cupo| ());
         assert_eq!(
             r,
             Err("RATE_LIMIT_EXHAUSTED_WEIGHT: 2408 usado + 0 en vuelo + 1 > 2400 (10 sin respuesta)".to_string())
@@ -9047,17 +9667,32 @@ mod tests_n23 {
         let mut l = SinRespuesta::default();
         l.anotar(tres, T + 3_600_000);
         assert_eq!(l.vigente(T), [1, 1, 1], "el reloj retrocedió una hora");
-        assert_eq!(l.vigente(T + 60_000), [0, 0, 0], "vive una ventana desde ahora, no una hora más");
+        assert_eq!(
+            l.vigente(T + 60_000),
+            [0, 0, 0],
+            "vive una ventana desde ahora, no una hora más"
+        );
 
         let mut l = SinRespuesta::default();
-        let peso = CosteBinance { peso: 1, ordenes: 0 };
+        let peso = CosteBinance {
+            peso: 1,
+            ordenes: 0,
+        };
         for _ in 0..SinRespuesta::MAX_MUESTRAS {
             l.anotar(peso, T);
         }
         l.anotar(peso, T + 1);
         assert_eq!(l.muestras.len(), SinRespuesta::MAX_MUESTRAS, "no crece");
-        assert_eq!(l.vigente(T + 1)[0], SinRespuesta::MAX_MUESTRAS + 1, "suma en la última");
-        assert_eq!(l.vigente(T + 60_000)[0], 2, "la última tomó el sello nuevo con las dos");
+        assert_eq!(
+            l.vigente(T + 1)[0],
+            SinRespuesta::MAX_MUESTRAS + 1,
+            "suma en la última"
+        );
+        assert_eq!(
+            l.vigente(T + 60_000)[0],
+            2,
+            "la última tomó el sello nuevo con las dos"
+        );
     }
 
     /// CL-201: ninguna función que pida un cupo crítico, o que reciba uno,
@@ -9107,19 +9742,30 @@ mod tests_n23 {
         ] {
             let servido = respuestas(vec![wire]).await;
             assert!(servido.is_some(), "servidor local");
-            let Some((url, _, servidor)) = servido else { return };
+            let Some((url, _, servidor)) = servido else {
+                return;
+            };
             let ex = ex();
             let r = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                ex.client().execute_order_payload_typed(&format!("{url}{consulta}")),
+                ex.client()
+                    .execute_order_payload_typed(&format!("{url}{consulta}")),
             )
             .await;
             servidor.abort();
             let e = r.ok().and_then(|r| r.err());
-            assert!(e.as_ref().is_some_and(|e| e.starts_with(clase)), "{clase}: {e:?}");
-            assert!(e.as_ref().is_some_and(|e| !modo_rechazado(e)), "{clase} no conmuta: {e:?}");
+            assert!(
+                e.as_ref().is_some_and(|e| e.starts_with(clase)),
+                "{clase}: {e:?}"
+            );
+            assert!(
+                e.as_ref().is_some_and(|e| !modo_rechazado(e)),
+                "{clase} no conmuta: {e:?}"
+            );
         }
-        assert!(!modo_rechazado("AMBIGUOUS: Network Error: x reduceOnly position side -4061"));
+        assert!(!modo_rechazado(
+            "AMBIGUOUS: Network Error: x reduceOnly position side -4061"
+        ));
         for firme in [
             "REJECTED code=-4061 msg=Order's position side does not match user's setting.",
             "REJECTED code=-4061 msg=?",
@@ -9162,8 +9808,13 @@ mod tests_n23 {
         ex.observar_limites(&limites(Some(1_915), None, None), ex.get_synced_timestamp());
         let (e, conexiones) = cuenta_contra(&ex, PR, vec![String::new(), String::new()]).await;
         assert_eq!(conexiones, 2, "«{e}»");
-        let r = ex.check_exit_rate_limits(ex.get_synced_timestamp(), Tramo::Lectura).map(|_cupo| ());
-        assert!(matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT: 1925/2400")), "{r:?}");
+        let r = ex
+            .check_exit_rate_limits(ex.get_synced_timestamp(), Tramo::Lectura)
+            .map(|_cupo| ());
+        assert!(
+            matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT: 1925/2400")),
+            "{r:?}"
+        );
     }
 
     /// CL-200: al readmitirse, una crítica cuenta su propia plaza una sola
@@ -9182,7 +9833,11 @@ mod tests_n23 {
         let b = ex.check_exit_rate_limits(t, PR);
         assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
         let (Ok(a), Ok(b)) = (a, b) else { return };
-        assert_eq!(a.readmitir(t), Ok(()), "2 390 + 5 ajenos + 5 propios = 2 400");
+        assert_eq!(
+            a.readmitir(t),
+            Ok(()),
+            "2 390 + 5 ajenos + 5 propios = 2 400"
+        );
         assert_eq!(en_vuelo(&ex), [10, 0, 0], "readmitir no reserva");
         ex.observar_limites(&limites(Some(2_391), None, None), t);
         assert!(
@@ -9211,12 +9866,26 @@ mod tests_n23 {
             ex.observar_limites(&limites, t);
             cupo.and_then(|cupo| cupo.readmitir(t))
         };
-        assert_eq!(readmite(Tramo::Lectura, limites(Some(1_920), None, None)), Ok(()), "1 920 = 0,8·2 400");
+        assert_eq!(
+            readmite(Tramo::Lectura, limites(Some(1_920), None, None)),
+            Ok(()),
+            "1 920 = 0,8·2 400"
+        );
         let r = readmite(Tramo::Lectura, limites(Some(1_921), None, None));
-        assert!(matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT")), "{r:?}");
-        assert_eq!(readmite(PR, limites(None, None, Some(1_200))), Ok(()), "las órdenes no paran a quien no las gasta");
+        assert!(
+            matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT")),
+            "{r:?}"
+        );
+        assert_eq!(
+            readmite(PR, limites(None, None, Some(1_200))),
+            Ok(()),
+            "las órdenes no paran a quien no las gasta"
+        );
         let r = readmite(PR, limites(None, None, Some(1_201)));
-        assert!(matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_1M")), "{r:?}");
+        assert!(
+            matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_EXHAUSTED_ORDERS_1M")),
+            "{r:?}"
+        );
 
         let ex = ex();
         let t = ex.get_synced_timestamp();
@@ -9225,7 +9894,10 @@ mod tests_n23 {
         let Ok(cupo) = cupo else { return };
         let _ = ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
         let r = cupo.readmitir(t);
-        assert!(matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN")), "{r:?}");
+        assert!(
+            matches!(r, Err(ref e) if e.starts_with("RATE_LIMIT_COOLDOWN")),
+            "{r:?}"
+        );
     }
 
     /// CL-200: el reintento de `get_payload_account` sale sólo si el cupo de
@@ -9234,16 +9906,27 @@ mod tests_n23 {
     fn cl200_el_reintento_de_cuenta_pasa_por_readmitir() {
         let c = cuerpo("get_payload_account");
         assert!(c.contains("cupo: &Cupo<'_>"), "{c}");
-        let envios: Vec<usize> = c.match_indices(".get_payload_with_timeout(").map(|(i, _)| i).collect();
+        let envios: Vec<usize> = c
+            .match_indices(".get_payload_with_timeout(")
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(envios.len(), 2, "lectura y reintento");
         assert_eq!(c.matches("cupo.readmitir(").count(), 1);
         let r = c.find("cupo.readmitir(").unwrap_or(usize::MAX);
-        assert!(envios[0] < r && r < envios[1], "el reintento se readmite antes de salir");
+        assert!(
+            envios[0] < r && r < envios[1],
+            "el reintento se readmite antes de salir"
+        );
         assert!(!c.contains("check_backoff("), "readmitir ya mira el freno");
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
         let llamadas = produccion.matches("self.get_payload_account(").count();
         assert_eq!(llamadas, 12);
-        assert_eq!(produccion.matches("self.get_payload_account(buf.as_str(), &cupo)").count(), llamadas);
+        assert_eq!(
+            produccion
+                .matches("self.get_payload_account(buf.as_str(), &cupo)")
+                .count(),
+            llamadas
+        );
     }
 
     /// RV21-T (revisión de CL-196): el error de las dos piernas del par OCO y
@@ -9257,8 +9940,8 @@ mod tests_n23 {
             (
                 "execute_oco_order",
                 &[
-                    "let mut sl_res = sl_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));",
-                    "let mut tp_res = tp_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));",
+                    "let mut sl_res =\n            sl_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));",
+                    "let mut tp_res =\n            tp_res.map_err(|e| cupo.registrar_fallo_de(&e, crate::binance_api::COSTE_PIERNA_ALGO));",
                     "if let Ok(limits) = &sl_res {\n            self.update_limits(limits);",
                     "if let Ok(limits) = &tp_res {\n            self.update_limits(limits);",
                 ][..],
@@ -9289,15 +9972,23 @@ mod tests_n23 {
                 .collect();
             assert_eq!(brazos.len(), n, "{f}: brazos críticos");
             for b in brazos {
-                assert!(b.contains("cupo.registrar_fallo(&e)"), "{f}: error tras soltar el cupo: {b}");
-                assert!(b.contains("self.update_limits("), "{f}: 2xx tras soltar el cupo: {b}");
+                assert!(
+                    b.contains("cupo.registrar_fallo(&e)"),
+                    "{f}: error tras soltar el cupo: {b}"
+                );
+                assert!(
+                    b.contains("self.update_limits("),
+                    "{f}: 2xx tras soltar el cupo: {b}"
+                );
             }
         }
     }
 
     /// Un 200 que se corta antes de su Content-Length, con esa cabecera.
     fn cortado(cabecera: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\n{cabecera}Content-Length: 100\r\nConnection: close\r\n\r\n[{{\"x\"")
+        format!(
+            "HTTP/1.1 200 OK\r\n{cabecera}Content-Length: 100\r\nConnection: close\r\n\r\n[{{\"x\""
+        )
     }
 
     /// RED antes de CL-203 (N40): un 2xx de una lectura de cuenta cuyo cuerpo
@@ -9309,19 +10000,36 @@ mod tests_n23 {
     /// sin reiniciar la racha), el reintento sale y su respuesta vale.
     #[tokio::test]
     async fn cl203_la_cuenta_reintenta_un_2xx_ilegible() {
-        let servido = respuestas(vec![cortado("X-MBX-USED-WEIGHT-1M: 2300\r\n"), respuesta("200 OK", "X-MBX-USED-WEIGHT-1M: 50\r\n", "[]")]).await;
+        let servido = respuestas(vec![
+            cortado("X-MBX-USED-WEIGHT-1M: 2300\r\n"),
+            respuesta("200 OK", "X-MBX-USED-WEIGHT-1M: 50\r\n", "[]"),
+        ])
+        .await;
         assert!(servido.is_some(), "servidor local");
-        let Some((url, aceptadas, servidor)) = servido else { return };
+        let Some((url, aceptadas, servidor)) = servido else {
+            return;
+        };
         let ex = ex();
         let cupo = ex.check_exit_rate_limits(ex.get_synced_timestamp(), PR);
         assert!(cupo.is_ok(), "{cupo:?}");
         let Ok(cupo) = cupo else { return };
-        let r = tokio::time::timeout(std::time::Duration::from_secs(30), ex.get_payload_account(&url, &cupo)).await;
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ex.get_payload_account(&url, &cupo),
+        )
+        .await;
         servidor.abort();
-        assert!(matches!(r, Ok(Ok((_, ref cuerpo))) if cuerpo == "[]"), "{r:?}");
+        assert!(
+            matches!(r, Ok(Ok((_, ref cuerpo))) if cuerpo == "[]"),
+            "{r:?}"
+        );
         assert_eq!(aceptadas.load(Ordering::SeqCst), 2, "lectura y reintento");
         drop(cupo);
-        assert_eq!(peso(&ex), 2_300, "get_payload_account registra la cabecera del 2xx ilegible");
+        assert_eq!(
+            peso(&ex),
+            2_300,
+            "get_payload_account registra la cabecera del 2xx ilegible"
+        );
     }
 
     /// RED antes de CL-203: en el tramo de lecturas, la cabecera de ese 2xx
@@ -9329,18 +10037,34 @@ mod tests_n23 {
     #[tokio::test]
     async fn cl203_el_2xx_ilegible_cuenta_para_readmitir() {
         let ex = ex();
-        let (e, conexiones) =
-            cuenta_contra(&ex, Tramo::Lectura, vec![cortado("X-MBX-USED-WEIGHT-1M: 2300\r\n"), respuesta("200 OK", "X-MBX-USED-WEIGHT-1M: 50\r\n", "[]")])
-                .await;
-        assert!(e.starts_with("HTTP 200 unreadable response body: "), "«{e}»");
-        assert_eq!(conexiones, 1, "«{e}»: la franja del 80 % no deja reintentar");
+        let (e, conexiones) = cuenta_contra(
+            &ex,
+            Tramo::Lectura,
+            vec![
+                cortado("X-MBX-USED-WEIGHT-1M: 2300\r\n"),
+                respuesta("200 OK", "X-MBX-USED-WEIGHT-1M: 50\r\n", "[]"),
+            ],
+        )
+        .await;
+        assert!(
+            e.starts_with("HTTP 200 unreadable response body: "),
+            "«{e}»"
+        );
+        assert_eq!(
+            conexiones, 1,
+            "«{e}»: la franja del 80 % no deja reintentar"
+        );
         assert_eq!(peso(&ex), 2_300);
     }
 
     /// Como `respuestas`, y guarda la línea de cada petición.
     async fn respuestas_anotadas(
         wires: Vec<String>,
-    ) -> Option<(String, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>)> {
+    ) -> Option<(
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    )> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
         let base = format!("http://{}", oyente.local_addr().ok()?);
@@ -9348,12 +10072,17 @@ mod tests_n23 {
         let anotadas = Arc::clone(&lineas);
         let servidor = tokio::spawn(async move {
             for wire in wires {
-                let Ok((mut s, _)) = oyente.accept().await else { return };
+                let Ok((mut s, _)) = oyente.accept().await else {
+                    return;
+                };
                 let mut peticion = [0u8; 4096];
                 let n = s.read(&mut peticion).await.unwrap_or(0);
                 let texto = String::from_utf8_lossy(&peticion[..n]);
                 let linea = texto.lines().next().unwrap_or("").to_string();
-                anotadas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(linea);
+                anotadas
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(linea);
                 let _ = s.write_all(wire.as_bytes()).await;
                 let _ = s.shutdown().await;
             }
@@ -9381,20 +10110,39 @@ mod tests_n23 {
         ])
         .await;
         assert!(servido.is_some(), "servidor local");
-        let Some((base, lineas, servidor)) = servido else { return };
+        let Some((base, lineas, servidor)) = servido else {
+            return;
+        };
         let ex = ex();
         let vieja = ex.get_synced_timestamp().saturating_sub(6_000);
-        let url = format!("{base}/fapi/v2/positionRisk?{}", firmada(&format!("symbol=BTCUSDT&timestamp={vieja}")));
+        let url = format!(
+            "{base}/fapi/v2/positionRisk?{}",
+            firmada(&format!("symbol=BTCUSDT&timestamp={vieja}"))
+        );
         let cupo = ex.check_exit_rate_limits(ex.get_synced_timestamp(), PR);
         assert!(cupo.is_ok(), "{cupo:?}");
         let Ok(cupo) = cupo else { return };
-        let r = tokio::time::timeout(std::time::Duration::from_secs(30), ex.get_payload_account(&url, &cupo)).await;
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ex.get_payload_account(&url, &cupo),
+        )
+        .await;
         servidor.abort();
-        assert!(matches!(r, Ok(Ok((_, ref cuerpo))) if cuerpo == "[]"), "{r:?}");
-        let lineas = lineas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert!(
+            matches!(r, Ok(Ok((_, ref cuerpo))) if cuerpo == "[]"),
+            "{r:?}"
+        );
+        let lineas = lineas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         assert_eq!(lineas.len(), 2, "{lineas:?}");
         let ruta = |l: &str| l.split(' ').nth(1).unwrap_or("").to_string();
-        assert_eq!(ruta(&lineas[0]), url.trim_start_matches(&base), "la primera sale tal cual");
+        assert_eq!(
+            ruta(&lineas[0]),
+            url.trim_start_matches(&base),
+            "la primera sale tal cual"
+        );
         let segunda = ruta(&lineas[1]);
         let consulta = segunda.trim_start_matches("/fapi/v2/positionRisk?");
         let sin_firma = consulta.split("&signature=").next().unwrap_or("");
@@ -9403,7 +10151,11 @@ mod tests_n23 {
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
         assert!(hora >= vieja + 6_000, "«{segunda}»: la hora de ahora");
-        assert_eq!(consulta, firmada(sin_firma), "«{segunda}»: firma de la consulta nueva");
+        assert_eq!(
+            consulta,
+            firmada(sin_firma),
+            "«{segunda}»: firma de la consulta nueva"
+        );
     }
 
     /// CL-204: `refirmar` sólo cambia la hora y la firma, y no toca una URL
@@ -9411,10 +10163,19 @@ mod tests_n23 {
     #[test]
     fn cl204_refirmar_solo_cambia_la_hora_y_la_firma() {
         let ex = ex();
-        let url = format!("http://h/fapi/v1/income?{}", firmada("incomeType=FUNDING_FEE&timestamp=1&limit=1000"));
+        let url = format!(
+            "http://h/fapi/v1/income?{}",
+            firmada("incomeType=FUNDING_FEE&timestamp=1&limit=1000")
+        );
         assert_eq!(
             ex.refirmar(&url, 42).as_deref(),
-            Some(format!("http://h/fapi/v1/income?{}", firmada("incomeType=FUNDING_FEE&timestamp=42&limit=1000")).as_str())
+            Some(
+                format!(
+                    "http://h/fapi/v1/income?{}",
+                    firmada("incomeType=FUNDING_FEE&timestamp=42&limit=1000")
+                )
+                .as_str()
+            )
         );
         for sin in [
             "http://h/fapi/v2/positionRisk",
@@ -9456,11 +10217,13 @@ mod tests_n33 {
         let plazo = std::time::Duration::from_secs(30);
         let mut r = Vec::new();
         for _ in 0..2 {
-            r.push(match tokio::time::timeout(plazo, ex.descargar_filtros(&url)).await {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err("PLAZO".to_string()),
-            });
+            r.push(
+                match tokio::time::timeout(plazo, ex.descargar_filtros(&url)).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("PLAZO".to_string()),
+                },
+            );
         }
         servidor.abort();
         let segunda = r.pop().unwrap_or(Ok(()));
@@ -9480,11 +10243,17 @@ mod tests_n33 {
         let cinco = respuesta("503 Service Unavailable", "", "");
         let ex = ex();
         let (primera, segunda, conexiones) = dos_descargas(&ex, vec![cinco.clone(); 4]).await;
-        assert!(empieza(&primera, "Binance API Error: status=503"), "{primera:?}");
+        assert!(
+            empieza(&primera, "Binance API Error: status=503"),
+            "{primera:?}"
+        );
         assert!(empieza(&segunda, "EXCHANGE_INFO_EN_ESPERA"), "{segunda:?}");
         assert_eq!(conexiones, 2, "sólo la primera descarga y su reintento");
         let e = segunda.err().unwrap_or_default();
-        assert!(OrderExecutor::descarga_frenada(&e), "la espera vuelve sin red, como el freno (CL-198): {e}");
+        assert!(
+            OrderExecutor::descarga_frenada(&e),
+            "la espera vuelve sin red, como el freno (CL-198): {e}"
+        );
     }
 
     /// Un 429 que ya caducó (Retry-After 0) no deja la espera: lo cubre el
@@ -9501,7 +10270,10 @@ mod tests_n33 {
         )
         .await;
         assert!(empieza(&primera, "HTTP_429_RATE_LIMITED"), "{primera:?}");
-        assert!(empieza(&segunda, "EXCHANGE_INFO_SIN_FILTROS"), "sale y responde: {segunda:?}");
+        assert!(
+            empieza(&segunda, "EXCHANGE_INFO_SIN_FILTROS"),
+            "sale y responde: {segunda:?}"
+        );
         assert_eq!(conexiones, 2);
     }
 
@@ -9520,17 +10292,26 @@ mod tests_n33 {
         let cinco = respuesta("503 Service Unavailable", "", "");
         let servido = respuestas(vec![cinco.clone(), cinco, respuesta("200 OK", "", "{}")]).await;
         assert!(servido.is_some(), "servidor local");
-        let Some((url, aceptadas, servidor)) = servido else { return };
+        let Some((url, aceptadas, servidor)) = servido else {
+            return;
+        };
         let ex = ex();
         let plazo = std::time::Duration::from_secs(30);
         let primera = tokio::time::timeout(plazo, ex.descargar_filtros(&url)).await;
-        assert!(matches!(primera, Ok(Err(ref e)) if e.starts_with("Binance API Error: status=503")), "{primera:?}");
+        assert!(
+            matches!(primera, Ok(Err(ref e)) if e.starts_with("Binance API Error: status=503")),
+            "{primera:?}"
+        );
         let r = ex.get_symbol_filter("CL197SINSPECUSDT").now_or_never();
         assert!(
             matches!(r, Some(Err(ref e)) if e.starts_with("filtro de precisión desconocido")),
             "vuelve sin red: {r:?}"
         );
-        assert_eq!(ex.negative_symbol_cache_len(), 0, "la espera no prueba la ausencia");
+        assert_eq!(
+            ex.negative_symbol_cache_len(),
+            0,
+            "la espera no prueba la ausencia"
+        );
         ex.clear_negative_symbol_cache();
         let tercera = tokio::time::timeout(plazo, ex.descargar_filtros(&url)).await;
         servidor.abort();
@@ -9549,13 +10330,20 @@ mod tests_n33 {
     /// como «TEXT_ERR…» y no se reintentaba).
     #[tokio::test]
     async fn rv21_un_2xx_sin_filtros_deja_la_espera() {
-        let cortado = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"symbols\"".to_string();
+        let cortado =
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"symbols\""
+                .to_string();
         for (primera, texto, envios) in [
-            (respuesta("200 OK", "", "{}"), "EXCHANGE_INFO_SIN_FILTROS", 1),
+            (
+                respuesta("200 OK", "", "{}"),
+                "EXCHANGE_INFO_SIN_FILTROS",
+                1,
+            ),
             (cortado, "HTTP 200 unreadable response body: ", 2),
         ] {
             let ex = ex();
-            let (r1, r2, conexiones) = dos_descargas(&ex, vec![primera.clone(), primera.clone(), primera]).await;
+            let (r1, r2, conexiones) =
+                dos_descargas(&ex, vec![primera.clone(), primera.clone(), primera]).await;
             assert!(empieza(&r1, texto), "{r1:?}");
             assert!(empieza(&r2, "EXCHANGE_INFO_EN_ESPERA"), "{r2:?}");
             assert_eq!(conexiones, envios, "{r1:?}: sin segunda descarga");
@@ -9567,17 +10355,28 @@ mod tests_n33 {
     /// 60 s; ahora el reintento sale y, si lo sirve, no queda espera.
     #[tokio::test]
     async fn cl203_un_exchange_info_cortado_se_reintenta() {
-        let cortado = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"symbols\"".to_string();
+        let cortado =
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"symbols\""
+                .to_string();
         let bueno = r#"{"symbols":[{"symbol":"CL203USDT","filters":[
             {"filterType":"LOT_SIZE","stepSize":"0.01"},
             {"filterType":"PRICE_FILTER","tickSize":"0.001"}]}]}"#;
         let servido = respuestas(vec![cortado, respuesta("200 OK", "", bueno)]).await;
         assert!(servido.is_some(), "servidor local");
-        let Some((url, aceptadas, servidor)) = servido else { return };
+        let Some((url, aceptadas, servidor)) = servido else {
+            return;
+        };
         let ex = ex();
-        let r = tokio::time::timeout(std::time::Duration::from_secs(30), ex.descargar_filtros(&url)).await;
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ex.descargar_filtros(&url),
+        )
+        .await;
         servidor.abort();
-        assert!(matches!(r, Ok(Ok(ref mapa)) if mapa.contains_key("CL203USDT")), "{r:?}");
+        assert!(
+            matches!(r, Ok(Ok(ref mapa)) if mapa.contains_key("CL203USDT")),
+            "{r:?}"
+        );
         assert_eq!(aceptadas.load(Ordering::SeqCst), 2, "descarga y reintento");
         assert!(ex.espera_exchange_info_bloqueada().is_none(), "sin espera");
     }
@@ -9590,10 +10389,15 @@ mod tests_n33 {
         let cinco = respuesta("503 Service Unavailable", "", "");
         let ex = ex();
         let (primera, segunda, _) = dos_descargas(&ex, vec![cinco.clone(), cinco]).await;
-        assert!(empieza(&primera, "Binance API Error: status=503"), "{primera:?}");
+        assert!(
+            empieza(&primera, "Binance API Error: status=503"),
+            "{primera:?}"
+        );
         assert!(empieza(&segunda, "EXCHANGE_INFO_EN_ESPERA"), "{segunda:?}");
         ex.handle_rate_limit_error("HTTP_429_RATE_LIMITED retry_after=30");
-        let r = ex.descargar_filtros("http://127.0.0.1:9/fapi/v1/exchangeInfo").now_or_never();
+        let r = ex
+            .descargar_filtros("http://127.0.0.1:9/fapi/v1/exchangeInfo")
+            .now_or_never();
         assert!(
             matches!(r, Some(Err(ref e)) if e.starts_with("RATE_LIMIT_COOLDOWN")),
             "{r:?}"

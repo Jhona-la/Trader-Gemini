@@ -8241,6 +8241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if descartes != descartes_libro {
                 // La cola no identifica la moneda del mensaje perdido.
                 libros_puerta.iter_mut().for_each(Libro::reiniciar);
+                engine_real.reiniciar_paredes();
                 descartes_libro = descartes;
             }
             let es_centinela = msg_bytes == data_ingest::cola_ws::CENTINELA_RECONEXION;
@@ -8389,6 +8390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // (invariante documentada), la validez se mantiene. Inválido: fuera.
             if std::str::from_utf8(&msg_bytes).is_err() {
                 libros_puerta.iter_mut().for_each(Libro::reiniciar);
+                engine_real.reiniciar_paredes();
                 msg_count += 1;
                 continue;
             }
@@ -8434,6 +8436,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match book_seq_guard.check(sym_id, update_id) {
                             parsers::SeqVerdict::Accept => {}
                             parsers::SeqVerdict::Stale => {
+                                if let Some(paredes) = engine_real.paredes_de(sym_id, sym) {
+                                    *paredes = Default::default();
+                                }
                                 if let Some(libro) = libros_puerta.get_mut(sym_id) {
                                     libro.reiniciar();
                                 }
@@ -8447,6 +8452,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                             parsers::SeqVerdict::Resync => {
+                                if let Some(paredes) = engine_real.paredes_de(sym_id, sym) {
+                                    *paredes = Default::default();
+                                }
                                 if let Some(libro) = libros_puerta.get_mut(sym_id) {
                                     libro.reiniciar();
                                 }
@@ -8510,6 +8518,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if (is_depth || is_trade) && parsed_sym_opt.is_none() {
                 libros_puerta.iter_mut().for_each(Libro::reiniciar);
+                engine_real.reiniciar_paredes();
             }
 
             // FASE 23: QUANTUM LATENCY KILL-SWITCH (Optimized via TSC)
@@ -8716,6 +8725,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // --- SANITY CHECKS (DATA INTEGRITY & NORMALIZATION) ---
                 if current_price <= 0.0 || qty < 0.0 || current_price.is_nan() || qty.is_nan() {
                     libros_puerta[coin_id].reiniciar();
+                    if let Some(paredes) = engine_real.paredes_de(coin_id, parsed_sym) {
+                        *paredes = Default::default();
+                    }
                     continue; // Drop corrupt data
                 }
 
@@ -8738,6 +8750,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if !aceptar {
                             libros_puerta[coin_id].reiniciar();
+                            if let Some(paredes) = engine_real.paredes_de(coin_id, parsed_sym) {
+                                *paredes = Default::default();
+                            }
                             let jump_pct = (current_price - prev_price).abs() / prev_price;
                             telemetry_server::telemetry_log!("⚠️ [DATA INTEGRITY] Dropping anomalous tick for {}! Jump: {:.2}%", parsed_sym, jump_pct * 100.0);
                             continue;
@@ -8798,6 +8813,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 } else if let Some((id, ms)) = operacion_puerta {
                     libro.registrar_operacion(id, ms, current_price, qty, is_buyer_maker);
+                }
+                // Misma foto admitida y misma cinta que la puerta de profundidad.
+                if es_publico {
+                    if let Some(paredes) = engine_real.paredes_de(coin_id, parsed_sym) {
+                        if let Some((id, ms)) = operacion_puerta {
+                            paredes.operacion(i64::try_from(id).ok(), ms as i64, current_price, qty, is_buyer_maker);
+                        } else if let Some((corte, u, pu, niveles)) = foto_puerta {
+                            let enlace = pu.and_then(|p| i64::try_from(p).ok())
+                                .filter(|_| corte > 0 && corte <= ms_libro)
+                                .map(|p| (p, corte as i64));
+                            paredes.libro(u as i64, enlace, niveles);
+                        } else {
+                            *paredes = Default::default();
+                        }
+                    }
                 }
                 engine_real.puerta_libro = Some(Comparacion::nueva(puerta_activa, libro.leer(ms_libro)));
                 let emissions = engine_real.process_event_multi(
@@ -9847,6 +9877,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         techo_envolvente,
                     ) in prepared_entries {
                         let (final_is_long, reserve_entry_price, final_qty, _, _) = reserved_entry.order;
+                        let paredes = reserved_entry.paredes;
                         let reservation = reserved_entry.reservation;
                         let parsed_sym_str = parsed_sym.to_string();
                         let entry_oms = Arc::clone(&oms_session);
@@ -10285,6 +10316,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 client_order_id: &client_id,
                                 route,
                             };
+                            if let Some(lectura) = paredes {
+                                entry_executor.registry().guardar_paredes(&entry_request, lectura);
+                            }
                             // Mismo evento y misma reserva que PUERTA_LIBRO. La cantidad pudo
                             // cambiar con los filtros del host. ORDER_SEND conserva su contrato.
                             telemetry_server::telemetry_log!(

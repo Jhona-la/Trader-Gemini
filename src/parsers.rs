@@ -275,17 +275,24 @@ mod tests {
     #[test]
     fn p6_parse_depth5_levels_extrae_los_cinco_niveles() {
         let mut msg = String::from(
-            r#"{"e":"depthUpdate","E":1700000000123,"s":"NEARUSDT","U":1,"u":42,
+            r#"{"e":"depthUpdate","E":1700000000123,"s":"NEARUSDT","U":1,"u":42,"pu":37,"T":1700000000120,
                 "b":[["3.10","100.0"],["3.09","500.0"],["3.08","50.0"],["3.07","10.0"],["3.06","90000.0"]],
                 "a":[["3.11","80.0"],["3.12","700.0"],["3.13","20.0"],["3.14","5.0"],["3.15","60000.0"]]}"#,
         );
         let mut bids = [(0.0f64, 0.0f64); 5];
         let mut asks = [(0.0f64, 0.0f64); 5];
-        let (e, sym, uid, n) =
-            parse_binance_depth5_levels(&mut msg, &mut bids, &mut asks).expect("payload válido");
+        let mut clasico = msg.clone();
+        let (e, sym, uid, n, corte, previo) =
+            parse_binance_depth5_con_secuencia(&mut msg, &mut bids, &mut asks)
+                .expect("payload válido");
         assert_eq!(e, 1700000000123);
         assert_eq!(sym, "NEARUSDT");
         assert_eq!(uid, 42);
+        assert_eq!((previo, corte), (Some(37), 1700000000120));
+        assert_eq!(
+            parse_binance_depth5_levels(&mut clasico, &mut bids, &mut asks),
+            Some((e, sym, uid, n))
+        );
         assert_eq!(n, 5);
         // El mejor nivel es el [0].
         assert_eq!(bids[0], (3.10, 100.0));
@@ -363,11 +370,13 @@ mod tests {
         let mut valid_depth = r#"{"e":"depthUpdate","E":1672531200000,"s":"BTCUSDT","u":12345,"b":[["60000.0","1.5"]],"a":[["60001.0","2.0"]]}"#.to_string();
         let mut bids = [(0.0f64, 0.0f64); 5];
         let mut asks = [(0.0f64, 0.0f64); 5];
-        let (e, s, u, n) = parse_binance_depth5_levels(&mut valid_depth, &mut bids, &mut asks)
-            .expect("payload de un nivel válido");
+        let (e, s, u, n, corte, previo) =
+            parse_binance_depth5_con_secuencia(&mut valid_depth, &mut bids, &mut asks)
+                .expect("payload de un nivel válido");
         assert_eq!(e, 1672531200000);
         assert_eq!(s, "BTCUSDT");
         assert_eq!(u, 12345);
+        assert_eq!((previo, corte), (None, 0));
         assert_eq!(n, 1);
         assert_eq!(bids[0], (60000.0, 1.5));
         assert_eq!(asks[0], (60001.0, 2.0));
@@ -380,9 +389,12 @@ mod tests {
     #[test]
     fn test_parse_binance_trade_valid_and_negative_rejection() {
         let mut valid_trade = r#"{"e":"trade","E":1672531200000,"s":"BTCUSDT","t":100,"p":"60000.5","q":"0.1","T":1672531200000,"m":true}"#.to_string();
-        let res = parse_binance_trade(&mut valid_trade);
+        let mut clasico = valid_trade.clone();
+        let res = parse_binance_trade_con_id(&mut valid_trade);
         assert!(res.is_some());
-        let (e, t, p, q, m, s) = res.unwrap();
+        let (e, t, p, q, m, s, id) = res.unwrap();
+        assert_eq!(id, 100);
+        assert_eq!(parse_binance_trade(&mut clasico), Some((e, t, p, q, m, s)));
         assert_eq!(e, 1672531200000);
         assert_eq!(t, 1672531200000);
         assert_eq!(p, 60000.5);

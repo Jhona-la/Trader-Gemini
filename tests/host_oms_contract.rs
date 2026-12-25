@@ -4,21 +4,21 @@ use arc_swap::ArcSwap;
 use execution_engine::{
     entry_dispatch::{EntryRequest, EntryRoute, EntryTransport},
     executor::{
-        EDAD_MINIMA_INEXISTENCIA_MS, HORIZONTE_CONSULTA_ORDEN_MS, OrderExecutor,
-        error_es_orden_inexistente, inexistencia_probada,
+        error_es_orden_inexistente, inexistencia_probada, OrderExecutor,
+        EDAD_MINIMA_INEXISTENCIA_MS, HORIZONTE_CONSULTA_ORDEN_MS,
     },
     order_types::OrderAck,
     reconciliation::PositionRiskEntry,
 };
-use quantum_arena::{FeeSchedule, GlobalArena, SymbolFees, position::PositionHorizon};
-use god_engine_core::{ReservedEntryOrder, entry_reservation::EntryReservation};
+use god_engine_core::{entry_reservation::EntryReservation, ReservedEntryOrder};
+use quantum_arena::{position::PositionHorizon, FeeSchedule, GlobalArena, SymbolFees};
 use quantum_engine::host_oms::{
-    EntrySettlement, OmsSession, SessionToken, SnapshotStatus, entry_execution_for_host,
-    release_confirmed_side,
+    entry_execution_for_host, release_confirmed_side, EntrySettlement, OmsSession, SessionToken,
+    SnapshotStatus,
 };
 use std::sync::{
-    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard,
 };
 use tokio::sync::Notify;
 
@@ -107,21 +107,17 @@ fn startup_requires_remote_evidence_for_testnet_and_mainnet_but_not_explicit_pap
         session.initialize_arena(&arena);
         assert!(arena.config.observed_fees_required.load(Ordering::Acquire));
         assert!(!ready.load(Ordering::Acquire), "testnet={testnet}");
-        assert!(
-            session
-                .check_entry(&session.snapshot_token(), &arena)
-                .is_err()
-        );
+        assert!(session
+            .check_entry(&session.snapshot_token(), &arena)
+            .is_err());
     }
     let (session, ready) = session(false, true);
     session.initialize_arena(&arena);
     assert!(!arena.config.observed_fees_required.load(Ordering::Acquire));
     assert!(ready.load(Ordering::Acquire));
-    assert!(
-        session
-            .check_entry(&session.snapshot_token(), &arena)
-            .is_ok()
-    );
+    assert!(session
+        .check_entry(&session.snapshot_token(), &arena)
+        .is_ok());
     let paper_token = session.snapshot_token();
     session
         .replace_executor(executor(true, false), &arena)
@@ -416,12 +412,10 @@ async fn a_new_token_after_universe_change_cannot_inherit_old_authorization() {
     quantum_arena::symbols::update_dynamic_universe(vec!["ETHUSDT".into(), "BTCUSDT".into()]);
     let new_token = session.snapshot_token();
     let transport = Transport::default();
-    assert!(
-        session
-            .dispatch_entry(&new_token, &transport, &request(), &arena)
-            .await
-            .is_err()
-    );
+    assert!(session
+        .dispatch_entry(&new_token, &transport, &request(), &arena)
+        .await
+        .is_err());
     assert_eq!(transport.configured.load(Ordering::Relaxed), 0);
     assert_eq!(transport.submitted.load(Ordering::Relaxed), 0);
     assert!(!ready.load(Ordering::Acquire));
@@ -580,12 +574,10 @@ fn snapshot_and_core_publication_share_a_gate_so_a_new_reservation_is_never_phan
     assert!(slot.is_open());
     assert_eq!(arena.used_margin.load(Ordering::Relaxed), 1.0);
     assert!(!ready.load(Ordering::Acquire));
-    assert!(
-        arena
-            .config
-            .entry_publication_paused
-            .load(Ordering::Acquire)
-    );
+    assert!(arena
+        .config
+        .entry_publication_paused
+        .load(Ordering::Acquire));
 }
 
 #[test]
@@ -737,12 +729,10 @@ async fn unreconciled_entry_never_mutates_transport_and_ready_entry_uses_real_di
     let (session, _) = session(true, false);
     let token = session.snapshot_token();
     let transport = Transport::default();
-    assert!(
-        session
-            .dispatch_entry(&token, &transport, &request(), &arena)
-            .await
-            .is_err()
-    );
+    assert!(session
+        .dispatch_entry(&token, &transport, &request(), &arena)
+        .await
+        .is_err());
     assert_eq!(transport.configured.load(Ordering::Relaxed), 0);
     assert_eq!(transport.submitted.load(Ordering::Relaxed), 0);
     session.apply_snapshot(
@@ -959,12 +949,10 @@ async fn owned_entry_task_retains_old_account_through_post_ack_settlement_until_
         Arc::clone(&registry),
         Some(Arc::clone(&arena)),
     ));
-    assert!(
-        session
-            .replace_executor(Arc::clone(&replacement), &arena)
-            .unwrap_err()
-            .starts_with("OMS_EXECUTOR_BUSY")
-    );
+    assert!(session
+        .replace_executor(Arc::clone(&replacement), &arena)
+        .unwrap_err()
+        .starts_with("OMS_EXECUTOR_BUSY"));
     assert!(!ready.load(Ordering::Acquire));
     assert!(Arc::ptr_eq(
         session.snapshot_token().executor(),
@@ -1009,8 +997,8 @@ async fn owned_entry_task_retains_old_account_through_post_ack_settlement_until_
 }
 
 #[tokio::test]
-async fn refresh_freezes_new_entries_and_drains_submission_without_closing_its_unconfirmed_reservation()
- {
+async fn refresh_freezes_new_entries_and_drains_submission_without_closing_its_unconfirmed_reservation(
+) {
     let _universe = universe();
     let arena = GlobalArena::build_in_own_stack(100.0);
     let (session, ready) = session(true, false);
@@ -1046,11 +1034,9 @@ async fn refresh_freezes_new_entries_and_drains_submission_without_closing_its_u
             transport.entered.notified().await;
             assert!(session.begin_refresh(&token, &arena));
             assert!(!ready.load(Ordering::Acquire));
-            assert!(
-                session
-                    .check_entry(&session.snapshot_token(), &arena)
-                    .is_err()
-            );
+            assert!(session
+                .check_entry(&session.snapshot_token(), &arena)
+                .is_err());
             let waiting = session.await_quiescence(&token);
             tokio::pin!(waiting);
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
@@ -1092,8 +1078,7 @@ async fn refresh_freezes_new_entries_and_drains_submission_without_closing_its_u
 }
 
 /// LG-32: cuerpo real del -2013 tal como lo formatea el cliente HTTP.
-const ORDEN_INEXISTENTE: &str =
-    r#"Binance API Error: status=400 Bad Request body={"code":-2013,"msg":"Order does not exist."}"#;
+const ORDEN_INEXISTENTE: &str = r#"Binance API Error: status=400 Bad Request body={"code":-2013,"msg":"Order does not exist."}"#;
 
 /// LG-32: una intención pura (sin orderId ni fills) ausente de openOrders bloqueaba
 /// las entradas para siempre: nada la consultaba y `unresolved_orders` no bajaba de 1.
@@ -1110,7 +1095,15 @@ fn lg32_intencion_pura_con_inexistencia_probada_deja_de_bloquear() {
     let executor = token.executor();
     let registry = executor.registry();
     let creada = 1_000_000;
-    registry.register_intent("lg32_nunca_aceptada", "BTCUSDT", "BUY", "LONG", "MARKET", 0.01, creada);
+    registry.register_intent(
+        "lg32_nunca_aceptada",
+        "BTCUSDT",
+        "BUY",
+        "LONG",
+        "MARKET",
+        0.01,
+        creada,
+    );
     let bloqueado = session.apply_snapshot(
         &token,
         Ok(flat_positions()),
@@ -1122,18 +1115,32 @@ fn lg32_intencion_pura_con_inexistencia_probada_deja_de_bloquear() {
     assert_eq!(bloqueado.status, SnapshotStatus::Blocked);
     assert_eq!(bloqueado.unresolved_orders, 1);
 
-    let orden = registry.get("lg32_nunca_aceptada").expect("intención registrada");
+    let orden = registry
+        .get("lg32_nunca_aceptada")
+        .expect("intención registrada");
     let pronto = creada + EDAD_MINIMA_INEXISTENCIA_MS - 1;
-    assert!(!executor.aplicar_consulta_de_intencion_ausente(&orden, pronto, Err(ORDEN_INEXISTENTE)));
+    assert!(!executor.aplicar_consulta_de_intencion_ausente(
+        &orden,
+        pronto,
+        Err(ORDEN_INEXISTENTE)
+    ));
     assert!(!executor.aplicar_consulta_de_intencion_ausente(
         &orden,
         creada + 60_000,
         Err("Network Error: operation timed out")
     ));
-    assert_eq!(registry.active_orders().len(), 1, "sin prueba la intención sigue activa");
+    assert_eq!(
+        registry.active_orders().len(),
+        1,
+        "sin prueba la intención sigue activa"
+    );
 
     let a_tiempo = creada + EDAD_MINIMA_INEXISTENCIA_MS;
-    assert!(executor.aplicar_consulta_de_intencion_ausente(&orden, a_tiempo, Err(ORDEN_INEXISTENTE)));
+    assert!(executor.aplicar_consulta_de_intencion_ausente(
+        &orden,
+        a_tiempo,
+        Err(ORDEN_INEXISTENTE)
+    ));
     let listo = session.apply_snapshot(
         &token,
         Ok(flat_positions()),
@@ -1158,7 +1165,15 @@ fn lg32_orden_reconocida_solo_se_cierra_con_un_ack_terminal_valido() {
     let executor = token.executor();
     let registry = executor.registry();
     let creada = 2_000_000;
-    registry.register_intent("lg32_reconocida", "BTCUSDT", "BUY", "LONG", "LIMIT", 0.01, creada);
+    registry.register_intent(
+        "lg32_reconocida",
+        "BTCUSDT",
+        "BUY",
+        "LONG",
+        "LIMIT",
+        0.01,
+        creada,
+    );
     let nueva = OrderAck {
         symbol: "BTCUSDT".into(),
         client_order_id: "lg32_reconocida".into(),
@@ -1171,14 +1186,22 @@ fn lg32_orden_reconocida_solo_se_cierra_con_un_ack_terminal_valido() {
     };
     registry.apply_ack(&nueva, creada + 10);
     let orden = registry.get("lg32_reconocida").expect("orden reconocida");
-    assert!(!executor.aplicar_consulta_de_intencion_ausente(&orden, creada + 60_000, Err(ORDEN_INEXISTENTE)));
+    assert!(!executor.aplicar_consulta_de_intencion_ausente(
+        &orden,
+        creada + 60_000,
+        Err(ORDEN_INEXISTENTE)
+    ));
     assert_eq!(registry.active_orders().len(), 1);
 
     let cancelada = OrderAck {
         status: "CANCELED".into(),
         ..nueva
     };
-    assert!(executor.aplicar_consulta_de_intencion_ausente(&orden, creada + 60_000, Ok(&cancelada)));
+    assert!(executor.aplicar_consulta_de_intencion_ausente(
+        &orden,
+        creada + 60_000,
+        Ok(&cancelada)
+    ));
     assert!(registry.active_orders().is_empty());
 }
 
@@ -1191,7 +1214,9 @@ fn lg32_la_inexistencia_exige_el_codigo_y_el_horizonte_documentados() {
     assert!(!error_es_orden_inexistente(
         r#"Binance API Error: status=400 Bad Request body={"code":-2011,"msg":"Unknown order sent."}"#
     ));
-    assert!(!error_es_orden_inexistente("Binance API Error: status=502 body=<html>"));
+    assert!(!error_es_orden_inexistente(
+        "Binance API Error: status=502 body=<html>"
+    ));
     assert!(!inexistencia_probada(0, EDAD_MINIMA_INEXISTENCIA_MS));
     assert!(inexistencia_probada(1, 1 + EDAD_MINIMA_INEXISTENCIA_MS));
     assert!(!inexistencia_probada(1, EDAD_MINIMA_INEXISTENCIA_MS));
@@ -1330,6 +1355,7 @@ fn reserved_order(
     let generation = position.generation.load(Ordering::Acquire);
     ReservedEntryOrder {
         order: (is_long, 100.0, 1.0, tp, sl),
+        paredes: None,
         reservation: EntryReservation {
             coin_id: 0,
             slot,
@@ -1508,7 +1534,6 @@ async fn f28_partial_fill_is_not_total_and_pending_settlement_does_not_release_e
     waiter.await.unwrap();
 }
 
-
 fn remote_leg(symbol: &str, side: &str, amount: f64) -> PositionRiskEntry {
     PositionRiskEntry {
         symbol: symbol.into(),
@@ -1552,7 +1577,10 @@ fn f28_refresh_after_long_long_batch_preserves_both_slots_without_duplicate_adop
     let token = session.snapshot_token();
     let outcome = session.apply_snapshot(
         &token,
-        Ok(vec![remote_leg("BTCUSDT", "LONG", 2.0), remote_leg("ETHUSDT", "BOTH", 0.0)]),
+        Ok(vec![
+            remote_leg("BTCUSDT", "LONG", 2.0),
+            remote_leg("ETHUSDT", "BOTH", 0.0),
+        ]),
         Ok(Vec::new()),
         fees(&token),
         &arena,
@@ -1562,7 +1590,10 @@ fn f28_refresh_after_long_long_batch_preserves_both_slots_without_duplicate_adop
     assert_eq!(outcome.status, SnapshotStatus::Ready);
     assert_eq!(outcome.unresolved, 0);
     assert!(ready.load(Ordering::Acquire));
-    assert!(!arena.config.entry_publication_paused.load(Ordering::Acquire));
+    assert!(!arena
+        .config
+        .entry_publication_paused
+        .load(Ordering::Acquire));
     assert_eq!(arena.used_margin.load(Ordering::Relaxed), 20.0);
     assert!(arena.coins[0].positions.get_slot(0).is_open());
     assert!(arena.coins[0].positions.get_slot(1).is_open());
@@ -1594,8 +1625,16 @@ fn f28_refresh_after_long_short_batch_accepts_hedge_and_preserves_both_sides() {
     assert_eq!(outcome.unresolved, 0);
     assert!(ready.load(Ordering::Acquire));
     assert_eq!(arena.used_margin.load(Ordering::Relaxed), 20.0);
-    assert!(arena.coins[0].positions.get_slot(0).is_long.load(Ordering::Relaxed));
-    assert!(!arena.coins[0].positions.get_slot(1).is_long.load(Ordering::Relaxed));
+    assert!(arena.coins[0]
+        .positions
+        .get_slot(0)
+        .is_long
+        .load(Ordering::Relaxed));
+    assert!(!arena.coins[0]
+        .positions
+        .get_slot(1)
+        .is_long
+        .load(Ordering::Relaxed));
     assert!(token.executor().registry().active_orders().is_empty());
 }
 
@@ -1609,7 +1648,10 @@ fn f28_refresh_with_ambiguous_multi_slot_drift_preserves_identities_and_blocks()
     let token = session.snapshot_token();
     let outcome = session.apply_snapshot(
         &token,
-        Ok(vec![remote_leg("BTCUSDT", "LONG", 3.0), remote_leg("ETHUSDT", "BOTH", 0.0)]),
+        Ok(vec![
+            remote_leg("BTCUSDT", "LONG", 3.0),
+            remote_leg("ETHUSDT", "BOTH", 0.0),
+        ]),
         Ok(Vec::new()),
         fees(&token),
         &arena,
@@ -1619,7 +1661,10 @@ fn f28_refresh_with_ambiguous_multi_slot_drift_preserves_identities_and_blocks()
     assert_eq!(outcome.status, SnapshotStatus::Blocked);
     assert!(outcome.unresolved > 0);
     assert!(!ready.load(Ordering::Acquire));
-    assert!(arena.config.entry_publication_paused.load(Ordering::Acquire));
+    assert!(arena
+        .config
+        .entry_publication_paused
+        .load(Ordering::Acquire));
     assert_eq!(arena.used_margin.load(Ordering::Relaxed), 20.0);
     assert_eq!(slot_identities(&arena), before);
 }
@@ -1666,7 +1711,10 @@ fn f28_refresh_missing_short_evidence_does_not_close_either_leg() {
     let token = session.snapshot_token();
     let outcome = session.apply_snapshot(
         &token,
-        Ok(vec![remote_leg("BTCUSDT", "LONG", 1.0), remote_leg("ETHUSDT", "BOTH", 0.0)]),
+        Ok(vec![
+            remote_leg("BTCUSDT", "LONG", 1.0),
+            remote_leg("ETHUSDT", "BOTH", 0.0),
+        ]),
         Ok(Vec::new()),
         fees(&token),
         &arena,
@@ -1704,9 +1752,11 @@ fn f28_duplicate_remote_legs_on_same_side_remain_ambiguous_and_block_admission()
     assert_eq!(outcome.status, SnapshotStatus::Blocked);
     assert!(outcome.unresolved > 0);
     assert!(!ready.load(Ordering::Acquire));
-    assert!(arena.config.entry_publication_paused.load(Ordering::Acquire));
+    assert!(arena
+        .config
+        .entry_publication_paused
+        .load(Ordering::Acquire));
 }
-
 
 #[tokio::test]
 async fn f28_terminal_partial_release_requires_protection_guard_and_drains_quiescence() {
@@ -1792,7 +1842,6 @@ async fn f28_terminal_partial_release_requires_protection_guard_and_drains_quies
     stale.release();
 }
 
-
 #[tokio::test]
 async fn f28_deadline_cancels_reservation_revokes_admission_and_allows_quiescence() {
     let _universe = universe();
@@ -1831,13 +1880,15 @@ async fn f28_deadline_cancels_reservation_revokes_admission_and_allows_quiescenc
     assert!(!arena.coins[0].positions.get_slot(0).is_open());
     assert_eq!(arena.used_margin.load(Ordering::Relaxed), 10.0);
     assert!(!ready.load(Ordering::Acquire));
-    assert!(arena.config.entry_publication_paused.load(Ordering::Acquire));
+    assert!(arena
+        .config
+        .entry_publication_paused
+        .load(Ordering::Acquire));
     assert!(session.check_entry(&token, &arena).is_err());
     drop(entry_task);
     assert!(session.await_quiescence(&token).await);
     waiter.await.unwrap();
 }
-
 
 mod f28_oco_roundtrip {
     use super::*;
@@ -2097,10 +2148,7 @@ mod f28_oco_roundtrip {
                     respond(socket, "200 OK", body).await;
                 } else if line.starts_with("POST /fapi/v1/algoOrder?") {
                     oco_receipts += 1;
-                    let client_algo_id = params
-                        .get("clientAlgoId")
-                        .cloned()
-                        .unwrap_or_default();
+                    let client_algo_id = params.get("clientAlgoId").cloned().unwrap_or_default();
                     let body = format!(
                         "{{\"algoId\":{},\"clientAlgoId\":\"{}\",\"algoStatus\":\"NEW\"}}",
                         90_000 + oco_receipts,
@@ -2152,15 +2200,9 @@ mod f28_oco_roundtrip {
         assert!(!waiter.is_finished());
 
         let client_id = "f28_oco_roundtrip";
-        executor.registry().register_intent(
-            client_id,
-            "BTCUSDT",
-            "SELL",
-            "BOTH",
-            "LIMIT",
-            1.0,
-            1_000,
-        );
+        executor
+            .registry()
+            .register_intent(client_id, "BTCUSDT", "SELL", "BOTH", "LIMIT", 1.0, 1_000);
         let destination = execution_engine::entry_dispatch::resolve_terminal_entry_until(
             executor.as_ref(),
             "BTCUSDT",
@@ -2180,16 +2222,7 @@ mod f28_oco_roundtrip {
         assert!(!waiter.is_finished(), "no release before the OCO receipt");
 
         let oco_result = executor
-            .execute_oco_order(
-                "BTCUSDT",
-                false,
-                0.4,
-                90.0,
-                110.0,
-                0.001,
-                0.1,
-                client_id,
-            )
+            .execute_oco_order("BTCUSDT", false, 0.4, 90.0, 110.0, 0.001, 0.1, client_id)
             .await;
         assert!(oco_result.is_ok(), "{oco_result:?}");
         assert_eq!(
@@ -2210,9 +2243,12 @@ mod f28_oco_roundtrip {
                 .count(),
             2
         );
-        assert!(requests.iter().all(|request| {
-            !request.line.starts_with("POST /fapi/v1/order?")
-        }), "no new entry POST is allowed during recovery");
+        assert!(
+            requests
+                .iter()
+                .all(|request| { !request.line.starts_with("POST /fapi/v1/order?") }),
+            "no new entry POST is allowed during recovery"
+        );
         let oco: Vec<_> = requests
             .iter()
             .filter(|request| request.line.starts_with("POST /fapi/v1/algoOrder?"))
@@ -2230,7 +2266,10 @@ mod f28_oco_roundtrip {
                     .and_then(|value| value.parse::<f64>().ok()),
                 Some(0.4)
             );
-            assert_eq!(params.get("algoType").map(String::as_str), Some("CONDITIONAL"));
+            assert_eq!(
+                params.get("algoType").map(String::as_str),
+                Some("CONDITIONAL")
+            );
             let order_type = params.get("type").map(String::as_str).unwrap_or("");
             let (suffix, trigger) = match order_type {
                 "STOP_MARKET" => ("_SL", 110.0),

@@ -113,18 +113,32 @@ pub enum AccountingError {
 }
 
 /// Arithmetic validation only. Does not attest a fill, its owner or its currency.
-pub fn checked_gross_pnl(was_long: bool, entry_price: f64, exit_price: f64, qty: f64)
-    -> Result<f64, AccountingError> {
-    if !entry_price.is_finite() || entry_price <= 0.0 { return Err(AccountingError::InvalidEntryPrice); }
-    if !exit_price.is_finite() || exit_price <= 0.0 { return Err(AccountingError::InvalidExitPrice); }
-    if !qty.is_finite() || qty <= 0.0 { return Err(AccountingError::InvalidQuantity); }
+pub fn checked_gross_pnl(
+    was_long: bool,
+    entry_price: f64,
+    exit_price: f64,
+    qty: f64,
+) -> Result<f64, AccountingError> {
+    if !entry_price.is_finite() || entry_price <= 0.0 {
+        return Err(AccountingError::InvalidEntryPrice);
+    }
+    if !exit_price.is_finite() || exit_price <= 0.0 {
+        return Err(AccountingError::InvalidExitPrice);
+    }
+    if !qty.is_finite() || qty <= 0.0 {
+        return Err(AccountingError::InvalidQuantity);
+    }
     let result = if was_long {
         (exit_price - entry_price) * qty
     } else {
         (entry_price - exit_price) * qty
     };
-    if !result.is_finite() { return Err(AccountingError::NonFiniteCalculation); }
-    if result == 0.0 && entry_price != exit_price { return Err(AccountingError::Underflow); }
+    if !result.is_finite() {
+        return Err(AccountingError::NonFiniteCalculation);
+    }
+    if result == 0.0 && entry_price != exit_price {
+        return Err(AccountingError::Underflow);
+    }
     Ok(result)
 }
 
@@ -157,12 +171,20 @@ impl BracketClose {
         self.validate_journal_fields()?;
         checked_gross_pnl(self.was_long, self.entry_price, self.exit_price, self.qty)?;
         let net = self.pnl_gross - self.comisiones_usdt().ok_or(AccountingError::InvalidFees)?;
-        if net.is_finite() { Ok(net) } else { Err(AccountingError::NonFiniteCalculation) }
+        if net.is_finite() {
+            Ok(net)
+        } else {
+            Err(AccountingError::NonFiniteCalculation)
+        }
     }
 
     fn validate_journal_fields(&self) -> Result<(), AccountingError> {
-        if self.symbol.trim().is_empty() { return Err(AccountingError::InvalidSymbol); }
-        if !self.qty.is_finite() || self.qty <= 0.0 { return Err(AccountingError::InvalidQuantity); }
+        if self.symbol.trim().is_empty() {
+            return Err(AccountingError::InvalidSymbol);
+        }
+        if !self.qty.is_finite() || self.qty <= 0.0 {
+            return Err(AccountingError::InvalidQuantity);
+        }
         // Zero entry retains diagnostic records from legacy unknown-context producers.
         if !self.entry_price.is_finite() || self.entry_price < 0.0 {
             return Err(AccountingError::InvalidEntryPrice);
@@ -208,7 +230,9 @@ impl BracketClose {
             "pnl_gross": bruto, "fees": self.comisiones_usdt(),
             "net": self.checked_numeric_net_pnl().ok(), "slip_bps": self.slippage_bps
         });
-        serde_json::to_string(&value).map(|s| s + "\n").map_err(|_| AccountingError::Serialization)
+        serde_json::to_string(&value)
+            .map(|s| s + "\n")
+            .map_err(|_| AccountingError::Serialization)
     }
 }
 /// Serializa los tests que tocan la cola global PENDING (cargo test corre
@@ -220,7 +244,10 @@ pub(crate) static TEST_QUEUE_LOCK: Mutex<()> = Mutex::new(());
 /// El tipo exacto evita coincidencias por substring, pero no demuestra por sí
 /// solo reduce-only, propiedad de la posición ni identidad del fill.
 pub fn is_closing_bracket_order(order_type: &str) -> bool {
-    matches!(order_type, "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRAILING_STOP_MARKET")
+    matches!(
+        order_type,
+        "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRAILING_STOP_MARKET"
+    )
 }
 
 /// Clasifica el trigger por tipo de orden.
@@ -694,9 +721,7 @@ fn entrada_diario(
     let sig = std::fs::metadata(POSITION_JOURNAL_PATH.as_str())
         .ok()
         .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
-    let mut cache = JOURNAL_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut cache = JOURNAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if !cache.loaded || cache.sig != sig {
         let content = std::fs::read_to_string(POSITION_JOURNAL_PATH.as_str()).ok()?;
         cache.entries = content
@@ -709,6 +734,13 @@ fn entrada_diario(
     buscar_entrada(&cache.entries, symbol, was_long, hasta, oco)
 }
 
+#[derive(Default)]
+pub struct ContextoEntrada<'a> {
+    pub id_cliente: &'a str,
+    pub paredes: Option<crate::paredes::Lectura>,
+    pub comision_usdt: bool,
+}
+
 pub fn record_entry_fill(
     ts_ms: u64,
     symbol: &str,
@@ -717,8 +749,11 @@ pub fn record_entry_fill(
     price: f64,
     is_maker: bool,
     commission: f64,
+    contexto: ContextoEntrada<'_>,
 ) {
-    match entry_fill_journal_line(ts_ms, symbol, long, qty, price, is_maker, commission) {
+    match entry_fill_journal_line(
+        ts_ms, symbol, long, qty, price, is_maker, commission, contexto,
+    ) {
         Ok(line) => journal_append(line),
         Err(reason) => {
             INVALID_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -728,15 +763,49 @@ pub fn record_entry_fill(
 }
 
 /// Pure entry serializer; signed commission must already have a currency contract.
-pub fn entry_fill_journal_line(ts_ms: u64, symbol: &str, long: bool, qty: f64,
-    price: f64, is_maker: bool, commission: f64) -> Result<String, AccountingError> {
-    if symbol.trim().is_empty() { return Err(AccountingError::InvalidSymbol); }
-    if !qty.is_finite() || qty <= 0.0 { return Err(AccountingError::InvalidQuantity); }
-    if !price.is_finite() || price <= 0.0 { return Err(AccountingError::InvalidEntryPrice); }
-    if !commission.is_finite() { return Err(AccountingError::InvalidFees); }
+pub fn entry_fill_journal_line(
+    ts_ms: u64,
+    symbol: &str,
+    long: bool,
+    qty: f64,
+    price: f64,
+    is_maker: bool,
+    commission: f64,
+    contexto: ContextoEntrada<'_>,
+) -> Result<String, AccountingError> {
+    if symbol.trim().is_empty() {
+        return Err(AccountingError::InvalidSymbol);
+    }
+    if !qty.is_finite() || qty <= 0.0 {
+        return Err(AccountingError::InvalidQuantity);
+    }
+    if !price.is_finite() || price <= 0.0 {
+        return Err(AccountingError::InvalidEntryPrice);
+    }
+    if !commission.is_finite() {
+        return Err(AccountingError::InvalidFees);
+    }
+    // Positivo si compramos por encima del medio o vendimos por debajo.
+    let paredes = contexto.paredes;
+    let coste = |cargo: f64| {
+        let medio = paredes?.medio;
+        let base = medio * qty;
+        let diferencia = checked_gross_pnl(long, medio, price, qty).ok()?;
+        let pb = (diferencia + cargo) / base * 1e4;
+        (base.is_finite() && pb.is_finite()).then_some(pb)
+    };
     let value = serde_json::json!({"kind":"ENTRY", "ts":ts_ms, "sym":symbol,
-        "long":long, "qty":qty, "px":price, "maker":is_maker, "fee":commission});
-    serde_json::to_string(&value).map(|s| s + "\n").map_err(|_| AccountingError::Serialization)
+        "long":long, "qty":qty, "px":price, "maker":is_maker, "fee":commission,
+        "client_order_id":contexto.id_cliente, "libro_ms":paredes.map(|l| l.instante_ms),
+        "medio":paredes.map(|l| l.medio), "spread_pb":paredes.map(|l| l.spread_pb),
+        "paredes_compra":paredes.and_then(|l| l.nota(true)),
+        "paredes_venta":paredes.and_then(|l| l.nota(false)),
+        "nota_paredes":paredes.and_then(|l| l.nota(long)), "coste_pb":coste(0.0),
+        "coste_neto_pb":if contexto.comision_usdt { coste(commission) } else { None }
+    });
+    serde_json::to_string(&value)
+        .map(|s| s + "\n")
+        .map_err(|_| AccountingError::Serialization)
 }
 
 #[cfg(test)]
@@ -869,7 +938,10 @@ mod tests {
             bracket_close_kind_by_client_id("CONT_oco_1789544472577_2_SLR"),
             Some("SL")
         );
-        assert_eq!(bracket_close_kind_by_client_id("CONT_oco_1_1_TPR"), Some("TP"));
+        assert_eq!(
+            bracket_close_kind_by_client_id("CONT_oco_1_1_TPR"),
+            Some("TP")
+        );
         // Canónico por tipo sigue mandando cuando está disponible.
         assert!(is_closing_bracket_order("TAKE_PROFIT_MARKET"));
         assert!(bracket_close_kind_by_client_id("otro_id").is_none());
@@ -949,7 +1021,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn d710_la_cola_llena_no_descarta_en_silencio() {
         // B3.x: la cola PENDING es global; los tests que la tocan se serializan.
@@ -976,8 +1047,15 @@ mod tests {
         }
         let descartados = cierres_descartados() - antes;
         let drenados = drain_bracket_closes().len() as u64;
-        assert_eq!(drenados + descartados, 1100, "ni se pierden ni se inventan cierres");
-        assert!(descartados > 0, "con 1100 cierres y cola de 1024 tiene que haber descartes contados");
+        assert_eq!(
+            drenados + descartados,
+            1100,
+            "ni se pierden ni se inventan cierres"
+        );
+        assert!(
+            descartados > 0,
+            "con 1100 cierres y cola de 1024 tiene que haber descartes contados"
+        );
     }
 
     /// PARCHE r1, prueba (a) para fills: N líneas por journal_append llegan

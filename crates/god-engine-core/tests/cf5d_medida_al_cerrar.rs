@@ -262,7 +262,7 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
         "sin muestra al abrir"
     );
     assert_eq!(sombra("sombra_kelly_logw_encogida"), None);
-    for regla in ["lh04", "legado", "min"] {
+    for regla in ["lh04", "legado", "min", "wb5"] {
         let logw = sombra(&format!("sombra_kelly_logw_{regla}"));
         assert!(
             logw.is_some_and(f64::is_finite),

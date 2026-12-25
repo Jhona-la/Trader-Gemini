@@ -27,13 +27,25 @@ fn clave(k: (&str, &str)) -> (String, String) {
 }
 
 /// Lectura V3 a mano: saldo con su marca y posiciones con la suya.
-fn lectura(saldo: f64, t_saldo: Option<u64>, pos: &[((&str, &str), DatoPosicion, Option<u64>)]) -> LecturaCuenta {
+fn lectura(
+    saldo: f64,
+    t_saldo: Option<u64>,
+    pos: &[((&str, &str), DatoPosicion, Option<u64>)],
+) -> LecturaCuenta {
     LecturaCuenta {
         saldo,
         tiempo_saldo_ms: t_saldo,
         posiciones: Some(
             pos.iter()
-                .map(|(k, dato, t)| (clave(*k), PosicionRest { dato: *dato, tiempo_ms: *t }))
+                .map(|(k, dato, t)| {
+                    (
+                        clave(*k),
+                        PosicionRest {
+                            dato: *dato,
+                            tiempo_ms: *t,
+                        },
+                    )
+                })
                 .collect(),
         ),
         rechazo_arranque: None,
@@ -45,7 +57,12 @@ fn abierta(cantidad: f64, upnl: f64) -> DatoPosicion {
     DatoPosicion::Abierta { cantidad, upnl }
 }
 
-fn ws(p: &PuenteCuenta, t: Option<u64>, saldo: Option<f64>, pos: &[((&str, &str), DatoPosicion)]) -> Result<Option<execution_engine::puente_cuenta::Observacion>, Rechazo> {
+fn ws(
+    p: &PuenteCuenta,
+    t: Option<u64>,
+    saldo: Option<f64>,
+    pos: &[((&str, &str), DatoPosicion)],
+) -> Result<Option<execution_engine::puente_cuenta::Observacion>, Rechazo> {
     p.observar_stream(
         p.era(),
         &EventoStream {
@@ -78,18 +95,44 @@ fn freno(arena_cap: f64, exchange: f64) -> drawdown::FrenoDuro {
     let pico = drawdown::registrar_pico(&arena.pico_capital, arena_cap);
     arena.capital_exchange.store(exchange, Relaxed);
     let cap = drawdown::capital_del_freno(&arena);
-    drawdown::freno_duro(&arena, pico.max(drawdown::registrar_pico(&arena.pico_capital, cap)), cap)
+    drawdown::freno_duro(
+        &arena,
+        pico.max(drawdown::registrar_pico(&arena.pico_capital, cap)),
+        cap,
+    )
 }
 
 // ── P1.1 · frescura por componente ───────────────────────────────────────
 
 #[test]
 fn p11_el_parser_da_marcas_separadas_para_saldo_y_posicion() {
-    let (_, l) = parse_account_lectura(&cuenta("100", 100, &[("BTCUSDT", "0.01", Some("-1"), 201), ("ETHUSDT", "0", Some("0"), 50)])).unwrap();
-    assert_eq!(l.tiempo_saldo_ms, Some(100), "la marca del saldo es la de SU fila, no el máximo");
+    let (_, l) = parse_account_lectura(&cuenta(
+        "100",
+        100,
+        &[
+            ("BTCUSDT", "0.01", Some("-1"), 201),
+            ("ETHUSDT", "0", Some("0"), 50),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        l.tiempo_saldo_ms,
+        Some(100),
+        "la marca del saldo es la de SU fila, no el máximo"
+    );
     let m = l.posiciones.unwrap();
-    assert_eq!(m[&clave(BTC)], PosicionRest { dato: abierta(0.01, -1.0), tiempo_ms: Some(201) });
-    assert_eq!(m[&clave(("ETHUSDT", "BOTH"))].dato, DatoPosicion::Cerrada, "cantidad cero = cierre con su marca");
+    assert_eq!(
+        m[&clave(BTC)],
+        PosicionRest {
+            dato: abierta(0.01, -1.0),
+            tiempo_ms: Some(201)
+        }
+    );
+    assert_eq!(
+        m[&clave(("ETHUSDT", "BOTH"))].dato,
+        DatoPosicion::Cerrada,
+        "cantidad cero = cierre con su marca"
+    );
 }
 
 #[test]
@@ -98,7 +141,10 @@ fn p11_rest_anterior_al_ticket_no_revierte_el_cero() {
     ws(&p, Some(200), Some(0.0), &[]).unwrap();
     let ticket = p.ticket(); // el ticket se toma DESPUÉS del evento: misma generación
     let r = p.observar_rest(ticket, &lectura(100.0, Some(150), &[]));
-    assert!(matches!(r, Err(Rechazo::Atrasada { ref componente, ultimo_ms: 200, .. }) if componente == "saldo"), "{r:?}");
+    assert!(
+        matches!(r, Err(Rechazo::Atrasada { ref componente, ultimo_ms: 200, .. }) if componente == "saldo"),
+        "{r:?}"
+    );
     assert_eq!(p.observacion().unwrap().saldo, 0.0);
 }
 
@@ -107,16 +153,30 @@ fn p11_rest_simultaneo_empate_contradictorio_no_sobrescribe_y_coherente_si() {
     let p = PuenteCuenta::new();
     ws(&p, Some(200), Some(0.0), &[]).unwrap();
     let r = p.observar_rest(p.ticket(), &lectura(100.0, Some(200), &[]));
-    assert!(matches!(r, Err(Rechazo::Contradiccion { tiempo_ms: 200, .. })), "{r:?}");
+    assert!(
+        matches!(r, Err(Rechazo::Contradiccion { tiempo_ms: 200, .. })),
+        "{r:?}"
+    );
     assert_eq!(p.observacion().unwrap().saldo, 0.0);
     // El empate coherente sí vale (y completa la equity).
-    assert_eq!(p.observar_rest(p.ticket(), &lectura(0.0, Some(200), &[])).unwrap().saldo, 0.0);
+    assert_eq!(
+        p.observar_rest(p.ticket(), &lectura(0.0, Some(200), &[]))
+            .unwrap()
+            .saldo,
+        0.0
+    );
     assert!(!p.veta_entradas());
     // V4 (N1): dos eventos del stream con la misma marca (dos fills de una
     // orden en la misma transaccion) aplican el ultimo y no vetan. Antes el
     // segundo era contradiccion y el veto quedaba pegado.
-    assert_eq!(ws(&p, Some(300), Some(5.0), &[]).unwrap().unwrap().saldo, 5.0);
-    assert_eq!(ws(&p, Some(300), Some(7.0), &[]).unwrap().unwrap().saldo, 7.0);
+    assert_eq!(
+        ws(&p, Some(300), Some(5.0), &[]).unwrap().unwrap().saldo,
+        5.0
+    );
+    assert_eq!(
+        ws(&p, Some(300), Some(7.0), &[]).unwrap().unwrap().saldo,
+        7.0
+    );
     assert_eq!(p.observacion().unwrap().saldo, 7.0);
     assert!(!p.veta_entradas());
     // Un evento del stream con la misma marca que la REST aceptada sigue sin pisar.
@@ -132,14 +192,24 @@ fn p11_rest_simultaneo_empate_contradictorio_no_sobrescribe_y_coherente_si() {
 fn p11_marca_ausente_no_modifica_lo_observado() {
     let p = PuenteCuenta::new();
     // Sin nada observado, una lectura sin marca vale (arranque).
-    assert_eq!(p.observar_rest(p.ticket(), &lectura(50.0, None, &[])).unwrap().saldo, 50.0);
+    assert_eq!(
+        p.observar_rest(p.ticket(), &lectura(50.0, None, &[]))
+            .unwrap()
+            .saldo,
+        50.0
+    );
     ws(&p, Some(200), Some(0.0), &[]).unwrap();
     let r = p.observar_rest(p.ticket(), &lectura(100.0, None, &[]));
     assert!(matches!(r, Err(Rechazo::SinOrden { .. })), "{r:?}");
     // Sin marca pero sin modificar nada (mismo saldo): vale.
-    assert!(p.observar_rest(p.ticket(), &lectura(0.0, None, &[])).is_ok());
+    assert!(p
+        .observar_rest(p.ticket(), &lectura(0.0, None, &[]))
+        .is_ok());
     // En el stream, un evento sin marca con otro saldo tampoco modifica.
-    assert!(matches!(ws(&p, None, Some(9.0), &[]), Err(Rechazo::SinOrden { .. })));
+    assert!(matches!(
+        ws(&p, None, Some(9.0), &[]),
+        Err(Rechazo::SinOrden { .. })
+    ));
     assert_eq!(p.observacion().unwrap().saldo, 0.0);
 }
 
@@ -148,11 +218,19 @@ fn p11_posicion_mas_reciente_no_acredita_una_fila_de_saldo_vieja() {
     let p = PuenteCuenta::new();
     let ticket = p.ticket();
     ws(&p, Some(200), Some(0.0), &[]).unwrap();
-    let (_, l) = parse_account_lectura(&cuenta("100", 100, &[("BTCUSDT", "0.01", Some("0"), 201)])).unwrap();
+    let (_, l) =
+        parse_account_lectura(&cuenta("100", 100, &[("BTCUSDT", "0.01", Some("0"), 201)])).unwrap();
     let r = p.observar_rest(ticket, &l);
-    assert!(matches!(r, Err(Rechazo::Atrasada { ref componente, .. }) if componente == "saldo"), "{r:?}");
+    assert!(
+        matches!(r, Err(Rechazo::Atrasada { ref componente, .. }) if componente == "saldo"),
+        "{r:?}"
+    );
     assert_eq!(p.observacion().unwrap().saldo, 0.0);
-    assert_eq!(p.posiciones_en_cache(), 0, "entera o nada: la posición tampoco entra");
+    assert_eq!(
+        p.posiciones_en_cache(),
+        0,
+        "entera o nada: la posición tampoco entra"
+    );
 }
 
 #[test]
@@ -162,26 +240,42 @@ fn p11_dos_respuestas_rest_invertidas() {
     // es más vieja pero no la modifica (misma cantidad), así que A entra entera.
     let p = PuenteCuenta::new();
     let (ta, tb) = (p.ticket(), p.ticket());
-    let (_, b) = parse_account_lectura(&cuenta("50", 150, &[("BTCUSDT", "0.01", Some("-1"), 300)])).unwrap();
-    let (_, a) = parse_account_lectura(&cuenta("80", 200, &[("BTCUSDT", "0.01", Some("-2"), 200)])).unwrap();
+    let (_, b) =
+        parse_account_lectura(&cuenta("50", 150, &[("BTCUSDT", "0.01", Some("-1"), 300)])).unwrap();
+    let (_, a) =
+        parse_account_lectura(&cuenta("80", 200, &[("BTCUSDT", "0.01", Some("-2"), 200)])).unwrap();
     p.observar_rest(tb, &b).unwrap();
     assert_eq!(p.observar_rest(ta, &a).unwrap().saldo, 80.0);
     // Y al revés: la respuesta vieja después de la nueva se rechaza.
     let q = PuenteCuenta::new();
     let (t1, t2) = (q.ticket(), q.ticket());
     q.observar_rest(t2, &lectura(80.0, Some(300), &[])).unwrap();
-    assert!(matches!(q.observar_rest(t1, &lectura(50.0, Some(250), &[])), Err(Rechazo::Atrasada { .. })));
+    assert!(matches!(
+        q.observar_rest(t1, &lectura(50.0, Some(250), &[])),
+        Err(Rechazo::Atrasada { .. })
+    ));
     assert_eq!(q.observacion().unwrap().saldo, 80.0);
     // Una posición más vieja que la observada, con OTRA cantidad, se rechaza.
-    let (_, vieja) = parse_account_lectura(&cuenta("80", 300, &[("BTCUSDT", "0.02", Some("-1"), 250)])).unwrap();
-    q.observar_rest(q.ticket(), &lectura(80.0, Some(300), &[(BTC, abierta(0.01, -1.0), Some(260))])).unwrap();
-    assert!(matches!(q.observar_rest(q.ticket(), &vieja), Err(Rechazo::Atrasada { .. })));
+    let (_, vieja) =
+        parse_account_lectura(&cuenta("80", 300, &[("BTCUSDT", "0.02", Some("-1"), 250)])).unwrap();
+    q.observar_rest(
+        q.ticket(),
+        &lectura(80.0, Some(300), &[(BTC, abierta(0.01, -1.0), Some(260))]),
+    )
+    .unwrap();
+    assert!(matches!(
+        q.observar_rest(q.ticket(), &vieja),
+        Err(Rechazo::Atrasada { .. })
+    ));
 }
 
 // ── P1.2 · era, transición y reconexión ──────────────────────────────────
 
 fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
 }
 
 #[test]
@@ -198,26 +292,52 @@ fn p12_era_nueva_veta_entradas_hasta_su_saldo_y_reintenta_get_lento_o_fallido() 
         });
     }
     assert!(bandera.load(Relaxed), "sin saldo observado nace vetando");
-    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[])).unwrap();
+    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[]))
+        .unwrap();
     assert!(!bandera.load(Relaxed));
 
     let era = p.nueva_era();
-    assert!(bandera.load(Relaxed) && p.necesita_resincronizar(), "la era nueva veta y pide resincronizar");
+    assert!(
+        bandera.load(Relaxed) && p.necesita_resincronizar(),
+        "la era nueva veta y pide resincronizar"
+    );
     assert_eq!(p.observacion(), None);
-    assert_eq!(p.equity_del_freno(), Some(100.0), "el freno conserva la evidencia de la era anterior");
+    assert_eq!(
+        p.equity_del_freno(),
+        Some(100.0),
+        "el freno conserva la evidencia de la era anterior"
+    );
 
     let rt = rt();
     // GET fallido.
-    let r = rt.block_on(resincronizar_una_vez(&p, p.sesion(), async { Err("HTTP 503".to_string()) }, Duration::from_millis(50), |_| {}));
+    let r = rt.block_on(resincronizar_una_vez(
+        &p,
+        p.sesion(),
+        async { Err("HTTP 503".to_string()) },
+        Duration::from_millis(50),
+        |_| {},
+    ));
     assert!(r.unwrap_err().contains("503"));
     assert!(bandera.load(Relaxed));
     // GET lento: el tope lo corta y el puente no cambia.
-    let r = rt.block_on(resincronizar_una_vez(&p, p.sesion(), std::future::pending(), Duration::from_millis(20), |_| {}));
+    let r = rt.block_on(resincronizar_una_vez(
+        &p,
+        p.sesion(),
+        std::future::pending(),
+        Duration::from_millis(20),
+        |_| {},
+    ));
     assert!(r.unwrap_err().contains("sin respuesta"));
     assert!(bandera.load(Relaxed));
     // Reintento con éxito: publica bajo la era vigente y suelta el veto.
     let mut publicado = None;
-    let r = rt.block_on(resincronizar_una_vez(&p, p.sesion(), async { Ok(lectura(13.0, Some(10), &[])) }, Duration::from_millis(50), |o| publicado = Some(o.saldo)));
+    let r = rt.block_on(resincronizar_una_vez(
+        &p,
+        p.sesion(),
+        async { Ok(lectura(13.0, Some(10), &[])) },
+        Duration::from_millis(50),
+        |o| publicado = Some(o.saldo),
+    ));
     assert_eq!(r.unwrap().saldo, 13.0);
     assert_eq!(publicado, Some(13.0));
     assert!(!bandera.load(Relaxed));
@@ -227,7 +347,12 @@ fn p12_era_nueva_veta_entradas_hasta_su_saldo_y_reintenta_get_lento_o_fallido() 
     // La espera del reintento: 5 s, doblando hasta 30 s; reposo 1 s.
     let mut pausa = Pausa::nueva();
     assert_eq!(pausa.actual(), Pausa::REPOSO);
-    let esperas: Vec<u64> = (0..5).map(|_| { pausa.fallo(); pausa.actual().as_secs() }).collect();
+    let esperas: Vec<u64> = (0..5)
+        .map(|_| {
+            pausa.fallo();
+            pausa.actual().as_secs()
+        })
+        .collect();
     assert_eq!(esperas, vec![5, 10, 20, 30, 30]);
 }
 
@@ -238,7 +363,11 @@ fn p12_evento_y_reconexion_tardios_de_la_era_anterior_no_tocan_la_vigente() {
     demo.dispatch(evento_ws(1, Some("100"), &[("BTCUSDT", Some("0.01"), Some("-5"))]).as_bytes());
     let era_vieja = p.era();
     let era = p.nueva_era();
-    p.observar_rest(p.ticket(), &lectura(13.0, Some(10), &[(BTC, abierta(0.02, -1.0), Some(10))])).unwrap();
+    p.observar_rest(
+        p.ticket(),
+        &lectura(13.0, Some(10), &[(BTC, abierta(0.02, -1.0), Some(10))]),
+    )
+    .unwrap();
     assert!(!p.veta_entradas());
     // Evento tardío del streamer viejo: rechazado.
     demo.dispatch(evento_ws(20, Some("5000"), &[]).as_bytes());
@@ -258,26 +387,41 @@ fn p12_evento_y_reconexion_tardios_de_la_era_anterior_no_tocan_la_vigente() {
     // F7 (ancla adaptada): la reconexión abre con la era y conserva el testigo.
     assert!(stream.contains("let apertura = self.puente.abrir_socket_con_testigo(self.era);"));
     // V4B: el streamer publica con su socket y la hora del evento E.
-    assert!(stream.contains("self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento"));
+    assert!(stream.contains("self.puente.observar_stream_del_socket(\n                self.era,\n                socket,\n                hora_evento,\n                &evento"));
 }
 
 #[test]
 fn p12_cero_confirmado_durante_la_transicion() {
     let p = PuenteCuenta::new();
-    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[])).unwrap();
+    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[]))
+        .unwrap();
     let era = p.nueva_era();
     // El stream de la cuenta nueva confirma 0 en t=500 mientras el GET de la
     // transición se reintenta; la respuesta trae una fila vieja de 100 (t=400).
-    p.observar_stream(era, &EventoStream { tiempo_ms: Some(500), saldo: Some(0.0), posiciones: vec![] }).unwrap();
+    p.observar_stream(
+        era,
+        &EventoStream {
+            tiempo_ms: Some(500),
+            saldo: Some(0.0),
+            posiciones: vec![],
+        },
+    )
+    .unwrap();
     let r = p.observar_rest(p.ticket(), &lectura(100.0, Some(400), &[]));
     assert!(matches!(r, Err(Rechazo::Atrasada { .. })), "{r:?}");
     assert_eq!(p.observacion().unwrap().saldo, 0.0);
-    assert!(p.veta_entradas(), "sin una lectura completa de la era, sigue vetando");
+    assert!(
+        p.veta_entradas(),
+        "sin una lectura completa de la era, sigue vetando"
+    );
     // La lectura coherente (misma marca, mismo cero) la completa; el cero gobierna el freno.
-    p.observar_rest(p.ticket(), &lectura(0.0, Some(500), &[])).unwrap();
+    p.observar_rest(p.ticket(), &lectura(0.0, Some(500), &[]))
+        .unwrap();
     assert!(!p.veta_entradas());
     let arena = GlobalArena::build_in_own_stack(100.0);
-    arena.capital_exchange.store(p.equity_del_freno().unwrap(), Relaxed);
+    arena
+        .capital_exchange
+        .store(p.equity_del_freno().unwrap(), Relaxed);
     assert!(drawdown::capital_del_freno(&arena) <= 0.0);
 }
 
@@ -288,12 +432,26 @@ fn p12_contrato_de_fuente_de_la_transicion() {
     // V4F (adaptacion de ancla del integrador): la abre `relevar_sesion` en el
     // mismo paso que el relevo; `era_mainnet` es la era que devolvio.
     let ancla = "let Some(era_mainnet) = era_del_relevo else {";
-    let relevo = host.find("let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {").expect("relevo");
-    assert!(relevo < host.find("let paso = oms_session.paso_transicion(").unwrap(), "el relevo del OMS corre dentro del relevo del puente");
+    let relevo = host
+        .find("let (paso, era_del_relevo) = puente_cuenta.relevar_sesion(|| {")
+        .expect("relevo");
+    assert!(
+        relevo
+            < host
+                .find("let paso = oms_session.paso_transicion(")
+                .unwrap(),
+        "el relevo del OMS corre dentro del relevo del puente"
+    );
     let tr = host.split(ancla).nth(1).expect("transición");
-    let refresco = tr.find("oms_transition.refresh(&arena_transition)").expect("refresco OMS");
+    let refresco = tr
+        .find("oms_transition.refresh(&arena_transition)")
+        .expect("refresco OMS");
     let antes = &host[..host.find(ancla).unwrap()];
-    assert!(!antes[antes.rfind("ResultadoTransicion::Publicada").unwrap()..].contains("oms_transition.refresh"), "la era cambia ANTES del refresco del OMS");
+    assert!(
+        !antes[antes.rfind("ResultadoTransicion::Publicada").unwrap()..]
+            .contains("oms_transition.refresh"),
+        "la era cambia ANTES del refresco del OMS"
+    );
     assert!(refresco > 0);
     let transicion = &tr[..tr
         .find("let entrada_cierre = engine_real")
@@ -332,9 +490,12 @@ impl AccountSink for Nada {
 }
 
 fn streamer(p: &Arc<PuenteCuenta>) -> UserDataStreamer {
-    UserDataStreamer::new(BinanceClient::new("k".into(), true), Arc::new(OrderRegistry::new()))
-        .with_sink(Arc::new(Nada))
-        .with_puente(Arc::clone(p))
+    UserDataStreamer::new(
+        BinanceClient::new("k".into(), true),
+        Arc::new(OrderRegistry::new()),
+    )
+    .with_sink(Arc::new(Nada))
+    .with_puente(Arc::clone(p))
 }
 
 fn evento_ws(t: u64, wb: Option<&str>, pos: &[(&str, Option<&str>, Option<&str>)]) -> String {
@@ -352,7 +513,10 @@ fn evento_ws(t: u64, wb: Option<&str>, pos: &[(&str, Option<&str>, Option<&str>)
             format!("{{{}}}", campos.join(","))
         })
         .collect();
-    format!(r#"{{"e":"ACCOUNT_UPDATE","E":{t},"T":{t},"a":{{"B":[{b}],"P":[{}]}}}}"#, p.join(","))
+    format!(
+        r#"{{"e":"ACCOUNT_UPDATE","E":{t},"T":{t},"a":{{"B":[{b}],"P":[{}]}}}}"#,
+        p.join(",")
+    )
 }
 
 /// Saldo 100 con pérdida abierta de −60 (equity 40): ni REST ni el stream
@@ -363,7 +527,8 @@ fn evento_ws(t: u64, wb: Option<&str>, pos: &[(&str, Option<&str>, Option<&str>)
 fn p13_saldo_100_perdida_abierta_60_con_datos_incompletos_y_reconexion_en_tope() {
     let p = Arc::new(PuenteCuenta::new());
     let s = streamer(&p);
-    let (_, l) = parse_account_lectura(&cuenta("100", 1, &[("BTCUSDT", "0.01", Some("-60"), 1)])).unwrap();
+    let (_, l) =
+        parse_account_lectura(&cuenta("100", 1, &[("BTCUSDT", "0.01", Some("-60"), 1)])).unwrap();
     assert_eq!(p.observar_rest(p.ticket(), &l).unwrap().equity, 40.0);
     assert!(!p.veta_entradas());
 
@@ -373,8 +538,15 @@ fn p13_saldo_100_perdida_abierta_60_con_datos_incompletos_y_reconexion_en_tope()
         cuenta("100", 3, &[("BTCUSDT", "abc", Some("-60"), 3)]),
     ] {
         let (_, l) = parse_account_lectura(&fila).unwrap();
-        assert_eq!(l.posiciones.as_ref().unwrap()[&clave(BTC)].dato, DatoPosicion::Invalida);
-        assert_eq!(p.observar_rest(p.ticket(), &l).unwrap().equity, 40.0, "{fila}");
+        assert_eq!(
+            l.posiciones.as_ref().unwrap()[&clave(BTC)].dato,
+            DatoPosicion::Invalida
+        );
+        assert_eq!(
+            p.observar_rest(p.ticket(), &l).unwrap().equity,
+            40.0,
+            "{fila}"
+        );
         assert!(p.veta_entradas());
     }
     // Stream sin `up`, sin `pa` o con `pa` ilegible: no cierra ni borra la pérdida.
@@ -389,13 +561,20 @@ fn p13_saldo_100_perdida_abierta_60_con_datos_incompletos_y_reconexion_en_tope()
     }
     // Un ACCOUNT_UPDATE ilegible entero: evidencia perdida = incompleta.
     let q = Arc::new(PuenteCuenta::new());
-    q.observar_rest(q.ticket(), &lectura(100.0, Some(1), &[])).unwrap();
+    q.observar_rest(q.ticket(), &lectura(100.0, Some(1), &[]))
+        .unwrap();
     streamer(&q).dispatch(br#"{"e":"ACCOUNT_UPDATE","E":2,"T":2,"a":5}"#);
     assert!(q.veta_entradas());
 
     // Reconexión con el REST en tope: la evidencia se conserva.
     p.reconexion(p.era()).unwrap();
-    let r = rt().block_on(resincronizar_una_vez(&p, p.sesion(), std::future::pending(), Duration::from_millis(20), |_| {}));
+    let r = rt().block_on(resincronizar_una_vez(
+        &p,
+        p.sesion(),
+        std::future::pending(),
+        Duration::from_millis(20),
+        |_| {},
+    ));
     assert!(r.is_err());
     assert_eq!(p.equity_del_freno(), Some(40.0));
     assert!(p.veta_entradas());
@@ -407,7 +586,8 @@ fn p13_saldo_100_perdida_abierta_60_con_datos_incompletos_y_reconexion_en_tope()
     // El freno ve la caída abierta con el umbral de siempre.
     assert!(freno(100.0, p.equity_del_freno().unwrap()).por_capital());
     // Una lectura completa la resincroniza.
-    let (_, l) = parse_account_lectura(&cuenta("100", 30, &[("BTCUSDT", "0.01", Some("-10"), 30)])).unwrap();
+    let (_, l) =
+        parse_account_lectura(&cuenta("100", 30, &[("BTCUSDT", "0.01", Some("-10"), 30)])).unwrap();
     assert_eq!(p.observar_rest(p.ticket(), &l).unwrap().equity, 90.0);
     assert!(!p.veta_entradas());
 }
@@ -432,17 +612,32 @@ fn p13_posicion_nunca_observada_invalida_se_acota_con_el_upnl_del_activo() {
 #[test]
 fn p13_cero_explicito_con_otros_activos_llega_al_plano_de_seguridad() {
     let usdc = r#"{"multiAssetsMargin":true,"totalWalletBalance":"5000","assets":[{"asset":"USDT","walletBalance":"0","updateTime":5},{"asset":"USDC","walletBalance":"5000"}],"positions":[]}"#;
-    assert!(parse_account_capital(usdc).is_err(), "el arranque sigue fallando cerrado");
+    assert!(
+        parse_account_capital(usdc).is_err(),
+        "el arranque sigue fallando cerrado"
+    );
     let (_, l) = parse_account_lectura(usdc).unwrap();
-    assert!(l.rechazo_arranque.as_deref().is_some_and(|r| r.contains("otros activos")));
+    assert!(l
+        .rechazo_arranque
+        .as_deref()
+        .is_some_and(|r| r.contains("otros activos")));
     let p = PuenteCuenta::new();
-    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[])).unwrap();
+    p.observar_rest(p.ticket(), &lectura(100.0, Some(1), &[]))
+        .unwrap();
     assert_eq!(p.observar_rest(p.ticket(), &l).unwrap().saldo, 0.0);
     let arena = GlobalArena::build_in_own_stack(100.0);
-    arena.capital_exchange.store(p.equity_del_freno().unwrap(), Relaxed);
-    assert!(drawdown::capital_del_freno(&arena) <= 0.0, "el inmune lo ve");
+    arena
+        .capital_exchange
+        .store(p.equity_del_freno().unwrap(), Relaxed);
+    assert!(
+        drawdown::capital_del_freno(&arena) <= 0.0,
+        "el inmune lo ve"
+    );
     // Ausente sigue sin ser cero: sin la fila de USDT no hay lectura.
-    assert!(parse_account_lectura(r#"{"assets":[{"asset":"USDC","walletBalance":"5"}],"positions":[]}"#).is_err());
+    assert!(parse_account_lectura(
+        r#"{"assets":[{"asset":"USDC","walletBalance":"5"}],"positions":[]}"#
+    )
+    .is_err());
 }
 
 #[test]
@@ -457,7 +652,10 @@ fn p13_el_lazo_inmune_no_espera_un_get() {
     // V4J (punto 5): la lectura de la equity del freno se hace bajo el mutex del puente.
     assert!(host[inicio..fin].contains("puente_imm.con_equity_del_freno("));
     // El resincronizador es otra tarea, con tope por GET.
-    let rs = host.split("RESINCRONIZADOR del puente").nth(1).expect("resincronizador");
+    let rs = host
+        .split("RESINCRONIZADOR del puente")
+        .nth(1)
+        .expect("resincronizador");
     let rs = &rs[..rs.find("let mut latched = false;").unwrap()];
     assert!(rs.contains("rt_handle.spawn(async move {"));
     assert!(rs.contains("resincronizar_una_vez_f1_con_ticket("));
@@ -495,10 +693,18 @@ fn p14_cuenta_antes_multi_activo_hoy_solo_usdt_no_hereda_7323_93() {
     assert_eq!(parse_account_capital(solo_usdt).unwrap().aviso(), None);
 
     let a = drawdown::decidir_arranque_pico(&r);
-    assert_eq!(a.carga, CargaPico::Ausente, "el pico nuevo nace vacío SIEMPRE");
+    assert_eq!(
+        a.carga,
+        CargaPico::Ausente,
+        "el pico nuevo nace vacío SIEMPRE"
+    );
     assert!(!a.rearmar_stops, "espacio nuevo: los stops se conservan");
     assert_eq!(a.avisos.len(), 1, "una sola línea de aviso: {:?}", a.avisos);
-    assert!(a.avisos[0].contains("7323.9314") && a.avisos[0].contains("IGNORADOS"), "{}", a.avisos[0]);
+    assert!(
+        a.avisos[0].contains("7323.9314") && a.avisos[0].contains("IGNORADOS"),
+        "{}",
+        a.avisos[0]
+    );
     // Nada se borra, se renombra ni se crea.
     let despues: Vec<Vec<u8>> = r.ajenos.iter().map(|a| std::fs::read(a).unwrap()).collect();
     assert_eq!(antes, despues);
@@ -508,7 +714,10 @@ fn p14_cuenta_antes_multi_activo_hoy_solo_usdt_no_hereda_7323_93() {
     assert!(!freno(1655.81, 1655.81).echado());
     let arena = GlobalArena::build_in_own_stack(1655.81);
     let pico = drawdown::registrar_pico(&arena.pico_capital, 7323.93139463);
-    assert!(drawdown::freno_duro(&arena, pico, 1655.81).echado(), "adoptarlo dispararía");
+    assert!(
+        drawdown::freno_duro(&arena, pico, 1655.81).echado(),
+        "adoptarlo dispararía"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -519,19 +728,33 @@ fn p14_migracion_sin_procedencia_y_retiro_explicito_tras_la_marca() {
     let dir = dir_temporal("migracion");
     let r = rutas(&dir, false, b"clave-mainnet");
     std::fs::write(&r.ajenos[0], "20\n").unwrap();
-    assert_eq!(drawdown::decidir_arranque_pico(&r).carga, CargaPico::Ausente, "unidades «iguales»: tampoco se adopta");
+    assert_eq!(
+        drawdown::decidir_arranque_pico(&r).carga,
+        CargaPico::Ausente,
+        "unidades «iguales»: tampoco se adopta"
+    );
     std::fs::write(&r.ajenos[0], "veinte\n").unwrap();
     let a = drawdown::decidir_arranque_pico(&r);
-    assert_eq!(a.carga, CargaPico::Ausente, "un ajeno ilegible no bloquea ni se adopta");
+    assert_eq!(
+        a.carga,
+        CargaPico::Ausente,
+        "un ajeno ilegible no bloquea ni se adopta"
+    );
     assert!(a.avisos[0].contains("ilegible"));
 
     drawdown::guardar_pico(&r.pico, 1700.0).unwrap();
     drawdown::guardar_marca_definicion(&r.marca).unwrap();
-    assert_eq!(drawdown::decidir_arranque_pico(&r).carga, CargaPico::Leido(1700.0));
+    assert_eq!(
+        drawdown::decidir_arranque_pico(&r).carga,
+        CargaPico::Leido(1700.0)
+    );
     std::fs::remove_file(&r.pico).unwrap();
     let a = drawdown::decidir_arranque_pico(&r);
     assert_eq!(a.carga, CargaPico::Ausente);
-    assert!(a.rearmar_stops, "con marca y sin pico: lo retiró el operador");
+    assert!(
+        a.rearmar_stops,
+        "con marca y sin pico: lo retiró el operador"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -548,9 +771,20 @@ fn p14_transicion_de_cuenta_o_de_venue_cambia_el_espacio_del_pico() {
     drawdown::guardar_pico(&demo.pico, 5000.0).unwrap();
     drawdown::guardar_marca_definicion(&demo.marca).unwrap();
     let a = drawdown::decidir_arranque_pico(&otra_cuenta);
-    assert_eq!(a.carga, CargaPico::Ausente, "la otra cuenta no hereda el pico de 5 000");
-    assert!(!a.rearmar_stops, "la marca de otra cuenta no cuenta como retiro");
-    assert_eq!(rutas(&dir, true, b"clave-demo"), demo, "la misma cuenta, el mismo espacio");
+    assert_eq!(
+        a.carga,
+        CargaPico::Ausente,
+        "la otra cuenta no hereda el pico de 5 000"
+    );
+    assert!(
+        !a.rearmar_stops,
+        "la marca de otra cuenta no cuenta como retiro"
+    );
+    assert_eq!(
+        rutas(&dir, true, b"clave-demo"),
+        demo,
+        "la misma cuenta, el mismo espacio"
+    );
     // La huella no contiene la clave.
     let h = drawdown::huella_cuenta(b"clave-demo");
     assert_eq!(h.len(), 12);
@@ -560,10 +794,12 @@ fn p14_transicion_de_cuenta_o_de_venue_cambia_el_espacio_del_pico() {
     assert!(host.contains("RutasPico::del_espacio(&espacio_pico,"));
     assert!(host.contains("if espacio != espacio_pico {"));
     assert!(host.contains("buzon_imm.lock()"));
-    assert!(!host.contains("unidades_coinciden"), "la inferencia de unidades salió");
+    assert!(
+        !host.contains("unidades_coinciden"),
+        "la inferencia de unidades salió"
+    );
     let dd = include_str!("../../risk-engine/src/drawdown.rs");
     assert!(!dd.contains("unidades_coinciden"));
     assert!(!dd.contains("ADOPTADO"));
     let _ = std::fs::remove_dir_all(&dir);
 }
-

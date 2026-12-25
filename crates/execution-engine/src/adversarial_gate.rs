@@ -260,7 +260,7 @@ impl RedTeamPreTradeGate {
 
     /// Misma prioridad de veto para el contrato clásico y para las dos cotas en sombra.
     #[inline]
-    fn veredicto(
+    pub fn veredicto(
         &self,
         puntos: AdversarialClearance,
     ) -> Result<AdversarialClearance, AdversarialTrapReason> {

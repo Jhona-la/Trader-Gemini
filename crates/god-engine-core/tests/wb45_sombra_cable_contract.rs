@@ -216,6 +216,9 @@ fn wb5_una_sola_lectura_al_abrir_y_solo_la_medida_al_cerrar() {
     );
     assert_eq!(riesgo.matches("m.f_encogida").count(), 1);
     assert!(riesgo.contains("letencogida=m.f_encogida.map("));
+    assert!(riesgo.contains("then_some((f.min(tope),f.min(self.tope_wb5)))"));
+    assert_eq!(riesgo.matches("m.f_wb5").count(), 1);
+    assert!(riesgo.contains("self.f_wb5=fracciones.map_or(0.0,|(_,wb5)|wb5);"));
     assert!(riesgo.contains("for(clave_logw,clave_ruina,f)inreglas.into_iter().chain(encogida)"));
     assert!(
         !riesgo.contains("sombra_wb5"),
