@@ -232,6 +232,30 @@ pub fn cobertura_leida(
     Ok((tp, sl))
 }
 
+/// Un cierre total llega con cantidad cero: el sentido y el tipo son lo único que dice qué cierra. Si los de
+/// uno vivo de este lado no se entienden, no se sabe si hay stop: ni se da por bueno ni se manda otro encima,
+/// se vuelve a leer. El del lado contrario no estorba a éste.
+pub fn sin_cierres_a_medias(
+    piernas: Vec<OpenAlgoOrder>,
+    is_long: bool,
+) -> Result<Vec<OpenAlgoOrder>, String> {
+    let contrario = if is_long { "SHORT" } else { "LONG" };
+    let a_medias = |a: &&OpenAlgoOrder| {
+        a.cierre_total
+            && !(matches!(a.lado.as_str(), "BUY" | "SELL")
+                && crate::trade_accounting::is_closing_bracket_order(&a.order_type))
+            && a.position_side != contrario
+            && matches!(a.algo_status.as_str(), "NEW" | "TRIGGERING" | "TRIGGERED")
+    };
+    match piernas.iter().find(a_medias) {
+        Some(a) => Err(format!(
+            "COBERTURA_ND: no se entiende qué cierra la orden {}",
+            a.algo_id
+        )),
+        None => Ok(piernas),
+    }
+}
+
 /// Como [`cobertura_leida`], pero sólo cuenta la orden que demuestra que cierra la posición: orden de salida,
 /// de su lado, con cantidad y disparo, y sin repetir. Una duda es un error de lectura: el vigilante relee en
 /// vez de reponer a ciegas. Se activa con TG_COBERTURA_VERIFICADA=1.
@@ -902,6 +926,34 @@ mod tests {
             assert_eq!((tp, sl > 1e9), (0.0, cubre), "{posicion} {lado}");
             let v = cobertura_verificada(Ok(uno), "BTCUSDT", largo, dual);
             assert_eq!(v.is_ok_and(|(_, sl)| sl > 1e9), cubre, "{posicion} {lado}");
+        }
+    }
+
+    /// Un largo sin stop y un corto con el suyo ilegible: al largo se le repone igual.
+    #[test]
+    fn un_cierre_total_ilegible_solo_para_a_su_lado() {
+        let lee = |cambios: &str| -> OpenAlgoOrder {
+            let mut v = serde_json::json!({"algoId":1,"symbol":"X","positionSide":"SHORT","side":"BUY",
+                "algoStatus":"NEW","orderType":"STOP_MARKET","closePosition":true,"quantity":"0"});
+            let cambios: serde_json::Value = serde_json::from_str(cambios).unwrap();
+            for (k, x) in cambios.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        for (cambios, corto, largo) in [
+            ("{}", true, true),
+            (r#"{"side":null}"#, false, true),
+            (r#"{"orderType":""}"#, false, true),
+            (r#"{"orderType":"OTRO"}"#, false, true),
+            (r#"{"side":null,"positionSide":"BOTH"}"#, false, false),
+            (r#"{"side":null,"positionSide":""}"#, false, false),
+            (r#"{"side":null,"algoStatus":"CANCELED"}"#, true, true),
+            (r#"{"side":null,"closePosition":false}"#, true, true),
+        ] {
+            let uno = vec![lee(cambios)];
+            let bien = |is_long| sin_cierres_a_medias(uno.clone(), is_long).is_ok();
+            assert_eq!((bien(false), bien(true)), (corto, largo), "{cambios}");
         }
     }
 

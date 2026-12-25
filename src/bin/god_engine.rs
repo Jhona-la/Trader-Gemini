@@ -1175,6 +1175,8 @@ async fn ensure_position_protected(
     // pérdida (`vigilante::cobertura_leida`). Los errores se devuelven tal
     // cual: el vigilante los clasifica con `freno_temporal`.
     let algos = executor.fetch_open_algo_orders(symbol).await;
+    let algos =
+        algos.and_then(|filas| execution_engine::vigilante::sin_cierres_a_medias(filas, is_long));
     let tardio = posicion
         .riesgo
         .and_then(|p| execution_engine::vigilante::stop_tardio(p, algos.as_deref().ok()?));
