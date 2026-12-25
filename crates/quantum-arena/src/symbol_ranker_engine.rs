@@ -1,3 +1,4 @@
+use crate::freno_binance;
 use reqwest::Client;
 use serde_json::Value;
 use std::sync::Arc;
@@ -65,11 +66,11 @@ impl SymbolRankerEngine {
         };
         
         let ex_url = format!("{}/fapi/v1/exchangeInfo", base_url);
-        let ex_info: Value = self.client.get(&ex_url).send().await?.json().await?;
+        let ex_info: Value = freno_binance::leer(self.client.get(&ex_url)).await?.json().await?;
         let symbols_info = ex_info["symbols"].as_array().ok_or("No symbols array")?;
         
         let url = format!("{}/fapi/v1/ticker/24hr", base_url);
-        let res = self.client.get(url).send().await?.json::<Vec<Value>>().await?;
+        let res = freno_binance::leer(self.client.get(url)).await?.json::<Vec<Value>>().await?;
         
         let mut candidates = Vec::new();
         // Estructura temporal para asociar SymbolSpec a los candidatos

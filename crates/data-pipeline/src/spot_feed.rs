@@ -352,13 +352,14 @@ async fn run_spot_rest_poller(
         }
     };
 
+    let Ok(host) = quantum_arena::freno_binance::host_de(&base_rest) else { return };
     let mut tick_timer = interval(Duration::from_millis(SPOT_REST_POLL_INTERVAL_MS));
     tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tick_timer.tick().await;
 
-        match client.get(&query_url).send().await {
+        match quantum_arena::freno_binance::leer(client.get(&query_url)).await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(body) = resp.text().await {
                     let entries = parse_rest_book_tickers(&body);
@@ -380,9 +381,13 @@ async fn run_spot_rest_poller(
             Ok(_) | Err(_) => {
                 // Si la consulta agrupada falla (ej. algún símbolo no es par spot), intentar individualmente
                 for sym in symbols.iter() {
+                    if quantum_arena::freno_binance::comprobar(&host).is_err() {
+                        break;
+                    }
                     let single_url =
                         format!("{}/api/v3/ticker/bookTicker?symbol={}", base_rest, sym);
-                    if let Ok(resp) = client.get(&single_url).send().await {
+                    if let Ok(resp) = quantum_arena::freno_binance::leer(client.get(&single_url)).await
+                    {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 let entries = parse_rest_book_tickers(&body);
@@ -429,7 +434,9 @@ async fn run_spot_ws_streamer(
             }
         };
 
-        match connect_async(url_parsed).await {
+        let Some(host) = url_parsed.host_str() else { return };
+        quantum_arena::freno_binance::esperar(host).await;
+        match connect_async(url_parsed.as_str()).await {
             Ok((mut ws_stream, _)) => {
                 while let Some(msg_result) = ws_stream.next().await {
                     match msg_result {
@@ -473,7 +480,8 @@ async fn run_spot_ws_streamer(
                 // I-11: un 429/418 al abrir el WS trae Retry-After.
                 let rechazo = match &e {
                     tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                        quantum_arena::reconexion_ws::espera_pedida(
+                        quantum_arena::freno_binance::avisar(
+                            host,
                             resp.status().as_u16(),
                             resp.headers()
                                 .get("retry-after")

@@ -2,6 +2,7 @@ use crate::binance_api::{
     sign_payload_to_buffer, ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET, SIDE_BUY, SIDE_SELL,
     TIME_IN_FORCE_IOC,
 };
+use crate::binance_gateway::{contadores_de as contadores, LimitesExchange};
 use crate::execution_evidence::{
     classify_close_ack, classify_close_ack_for_intent, CloseEvidenceError, CloseSettlement,
 };
@@ -387,9 +388,6 @@ pub struct OrderExecutor {
     /// el del anterior (`sucesor_de`): el uso es de la IP y de la cuenta, y los
     /// cupos del anterior se sueltan en este mismo candado.
     uso_exchange: Arc<std::sync::Mutex<UsoExchange>>,
-    max_weight_1m: AtomicUsize,
-    max_orders_10s: AtomicUsize,
-    max_orders_1m: AtomicUsize,
     kill_switch: AtomicBool,
     /// KILL1-b: latch exclusivo de latencia; permite rearmar en demo/testnet
     /// sin tocar otras causas armadas en `kill_switch`.
@@ -591,10 +589,6 @@ impl OrderExecutor {
             rate_limit_counter: AtomicUsize::new(0),
             last_reset_timestamp: AtomicU64::new(0),
             uso_exchange: Arc::new(std::sync::Mutex::new(UsoExchange::default())),
-            // LG-12: los límites documentados del exchange.
-            max_weight_1m: AtomicUsize::new(crate::binance_api::LIMITE_PESO_1M),
-            max_orders_10s: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_10S),
-            max_orders_1m: AtomicUsize::new(crate::binance_api::LIMITE_ORDENES_1M),
             kill_switch: AtomicBool::new(false),
             kill_switch_latencia: AtomicBool::new(false),
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1022,6 +1016,12 @@ impl OrderExecutor {
     pub fn con_base_de_prueba(mut self, base: &str) -> Self {
         self.client = self.client.clone().con_base_de_prueba(base);
         self
+    }
+
+    #[cfg(any(test, feature = "loopback-contract"))]
+    pub fn con_host_local(mut self, host: &str, puerto: u16) -> Result<Self, reqwest::Error> {
+        self.client = self.client.con_host_local(host, puerto)?;
+        Ok(self)
     }
 
     pub fn api_secret(&self) -> String {
@@ -2042,7 +2042,7 @@ impl OrderExecutor {
     /// clones del cliente; éste sigue siendo el único registro de las
     /// respuestas del ejecutor.
     fn handle_rate_limit_error(&self, e: &str) -> String {
-        self.client.freno().registrar(e)
+        self.client.freno().registrar_en(self.client.get_base_url(), e)
     }
 
     /// N23 (CL-196): el ÚNICO registro de la respuesta fallida de un envío
@@ -2134,11 +2134,11 @@ impl OrderExecutor {
     }
 
     #[inline(always)]
-    fn check_rate_limits(&self, timestamp_ms: u64) -> Result<(), String> {
+    fn check_rate_limits(&self, timestamp_ms: u64) -> Result<Cupo<'_>, String> {
         if self.latch_armado() {
             return Err("KILL SWITCH ACTIVE. Execution blocked.".to_string());
         }
-        let _cupo = self.check_exit_rate_limits(timestamp_ms, Tramo::Lectura)?;
+        let cupo = self.check_exit_rate_limits(timestamp_ms, Tramo::Lectura)?;
 
         // F1-030: Límite local de aceleración aplicado ÚNICAMENTE a la entrada
         // de órdenes nuevas (riesgo creciente), derivado de la capacidad de órdenes
@@ -2157,7 +2157,7 @@ impl OrderExecutor {
                 return Err("LOCAL RATE LIMIT EXCEEDED. Throttling execution.".to_string());
             }
         }
-        Ok(())
+        Ok(cupo)
     }
 
     /// N5 (CL-178): los dos frenos que ya puso el exchange, sin cuota. Ninguna
@@ -2173,7 +2173,7 @@ impl OrderExecutor {
     fn check_backoff(&self, timestamp_ms: u64) -> Result<(), String> {
         // N20 (CL-188): el freno de `FrenoExchange` (RATE_BRAKE de M4-C02 y el
         // cooldown post-429 de F1.8), el mismo que ven los clones del cliente.
-        self.client.freno().comprobar(timestamp_ms)
+        self.client.freno().comprobar_en(self.client.get_base_url(), timestamp_ms)
     }
 
     /// CL-3 — EL KILL-SWITCH BLOQUEA LO QUE AUMENTA EL RIESGO, NO LAS SALIDAS.
@@ -2181,8 +2181,8 @@ impl OrderExecutor {
     /// F1-030: Presupuestos separados. Las cancelaciones, lecturas y cierres reduce-only
     /// NUNCA se bloquean por un literal local de ops/s. Se rigen por los frenos reales
     /// del exchange (RATE_BRAKE, 429 cooldown) y por la cuota vigente que reporta Binance
-    /// (2400 de peso/min, 300 órdenes/10 s y 1200/min), según el tramo (N5, CL-179):
-    /// las lecturas frenan al 80 % y las críticas al límite, contando las críticas en vuelo.
+    /// (como máximo 2400 de peso/min, 300 órdenes/10 s y 1200/min). Con las críticas
+    /// en vuelo, las lecturas frenan por encima del 80 % y las críticas al límite.
     /// Devuelve el cupo de la petición, que el llamador suelta tras la respuesta.
     fn check_exit_rate_limits(&self, timestamp_ms: u64, tramo: Tramo) -> Result<Cupo<'_>, String> {
         self.check_backoff(timestamp_ms)?;
@@ -2212,11 +2212,7 @@ impl OrderExecutor {
         propio: crate::binance_api::CosteBinance,
     ) -> Result<(), String> {
         use crate::binance_api::{VENTANA_ORDENES_10S_MS, VENTANA_ORDENES_1M_MS, VENTANA_PESO_MS};
-        let limite = [
-            self.max_weight_1m.load(Ordering::Relaxed),
-            self.max_orders_10s.load(Ordering::Relaxed),
-            self.max_orders_1m.load(Ordering::Relaxed),
-        ];
+        let limite = uso_exchange.topes;
         const CONTADOR: [&str; 3] = ["WEIGHT", "ORDERS_10S", "ORDERS_1M"];
 
         // LG-3: el uso que reporta una cabecera vale sólo dentro de su ventana
@@ -2250,7 +2246,9 @@ impl OrderExecutor {
                 // derivado: la cota del tráfico crítico por ventana está en el censo (N5).
                 const HEADROOM: f64 = 0.8;
                 for k in 0..3 {
-                    let usado = uso[k].saturating_add(perdido[k]);
+                    let usado = uso[k]
+                        .saturating_add(perdido[k])
+                        .saturating_add(uso_exchange.en_vuelo[k]);
                     if usado as f64 > limite[k] as f64 * HEADROOM {
                         return Err(format!(
                             "RATE_LIMIT_HEADROOM_{}: {}/{}{}",
@@ -2846,7 +2844,7 @@ impl OrderExecutor {
         let resultado = match res {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
-                Self::filtros_de_exchange_info(&text)
+                self.filtros_de_exchange_info(&text)
             }
             Err(e) => Err(e),
         };
@@ -2875,6 +2873,7 @@ impl OrderExecutor {
     /// que get_symbol_filter guardaba encima de la caché buena, y cada símbolo
     /// volvía a descargar exchangeInfo.
     fn filtros_de_exchange_info(
+        &self,
         texto: &str,
     ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
         Self::filtros_con_minimo_local(texto, |simbolo| {
@@ -2891,6 +2890,13 @@ impl OrderExecutor {
         let lectura = std::time::Instant::now();
         let mut map = std::collections::HashMap::new();
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(texto) {
+            if let Ok(lectura) = LimitesExchange::desde_json(&json) {
+                // Con el mismo candado que la admisión. Una descarga tardía nunca eleva un tope.
+                let mut uso = self.uso_exchange_bloqueado();
+                for (tope, publicado) in uso.topes.iter_mut().zip(lectura.limites.como_arreglo()) {
+                    *tope = (*tope).min(publicado.limite);
+                }
+            }
             if let Some(symbols) = json["symbols"].as_array() {
                 for sym_info in symbols {
                     if let Some(sym) = sym_info["symbol"].as_str() {
@@ -3783,7 +3789,7 @@ impl OrderExecutor {
         client_order_id_param: &str,
     ) -> Result<FillReport, String> {
         let timestamp = self.get_synced_timestamp();
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
         self.execute_raw_qty_internal(
             symbol,
             is_long,
@@ -4227,10 +4233,11 @@ impl ExecutionProvider for OrderExecutor {
         }
 
         let timestamp = self.get_synced_timestamp();
-        self.check_rate_limits(timestamp)?;
+        let cupo = self.check_rate_limits(timestamp)?;
 
-        // F1.4: tickSize real del símbolo consultado en cache O(1) (< 5 ns)
         let filter = self.get_symbol_filter(symbol).await?;
+        // La propia descarga pudo bajar la cuota o armar el freno. No cobrar dos veces la entrada.
+        cupo.readmitir(self.get_synced_timestamp())?;
         let tick_size = filter.tick_size;
 
         if let Some(payload) =
@@ -4391,7 +4398,7 @@ impl ExecutionProvider for OrderExecutor {
         client_order_id_param: &str,
     ) -> Result<(), String> {
         let timestamp = self.get_synced_timestamp();
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
         self.execute_raw_qty_internal(
             symbol,
             is_long,
@@ -4432,7 +4439,7 @@ impl ExecutionProvider for OrderExecutor {
         let side = if is_long { SIDE_BUY } else { SIDE_SELL };
         let timestamp = self.get_synced_timestamp();
 
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -4706,7 +4713,7 @@ impl ExecutionProvider for OrderExecutor {
 
         let side = if is_long { SIDE_BUY } else { SIDE_SELL };
         let timestamp = self.get_synced_timestamp();
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -4841,7 +4848,7 @@ impl ExecutionProvider for OrderExecutor {
 
         let side = if is_long { SIDE_BUY } else { SIDE_SELL };
         let timestamp = self.get_synced_timestamp();
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -5698,7 +5705,7 @@ impl ExecutionProvider for OrderExecutor {
         }
         let timestamp = self.get_synced_timestamp();
 
-        self.check_rate_limits(timestamp)?;
+        let _cupo = self.check_rate_limits(timestamp)?;
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -6033,8 +6040,9 @@ impl ContadorExchange {
 }
 
 /// N5 (CL-177): los tres contadores de `exchangeInfo.rateLimits`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct UsoExchange {
+    topes: [usize; 3],
     peso_1m: ContadorExchange,
     ordenes_10s: ContadorExchange,
     ordenes_1m: ContadorExchange,
@@ -6044,6 +6052,19 @@ struct UsoExchange {
     en_vuelo: [usize; 3],
     /// N24 (CL-201): coste de las críticas que salieron sin respuesta.
     sin_respuesta: SinRespuesta,
+}
+
+impl Default for UsoExchange {
+    fn default() -> Self {
+        Self {
+            topes: LimitesExchange::respaldo_lg12().como_arreglo().map(|v| v.limite),
+            peso_1m: ContadorExchange::default(),
+            ordenes_10s: ContadorExchange::default(),
+            ordenes_1m: ContadorExchange::default(),
+            en_vuelo: [0; 3],
+            sin_respuesta: SinRespuesta::default(),
+        }
+    }
 }
 
 /// N24 (CL-201): una crítica que salió y no tuvo respuesta (un timeout o una
@@ -6232,11 +6253,6 @@ impl Cupo<'_> {
     }
 }
 
-/// Lo que un coste suma a cada contador (peso, órdenes 10 s, órdenes 1 min).
-fn contadores(coste: crate::binance_api::CosteBinance) -> [usize; 3] {
-    [coste.peso, coste.ordenes, coste.ordenes]
-}
-
 impl std::fmt::Debug for Cupo<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cupo").field("coste", &self.coste()).finish()
@@ -6299,9 +6315,8 @@ mod tests_lg12 {
     #[test]
     fn lg12_los_limites_de_peticiones_son_los_del_exchange() {
         let ex = OrderExecutor::new("k".into(), "s".into(), true);
-        assert_eq!(ex.max_weight_1m.load(Ordering::Relaxed), crate::binance_api::LIMITE_PESO_1M);
-        assert_eq!(ex.max_orders_10s.load(Ordering::Relaxed), crate::binance_api::LIMITE_ORDENES_10S);
-        assert_eq!(ex.max_orders_1m.load(Ordering::Relaxed), crate::binance_api::LIMITE_ORDENES_1M);
+        use crate::binance_api::{LIMITE_ORDENES_10S, LIMITE_ORDENES_1M, LIMITE_PESO_1M};
+        assert_eq!(ex.uso_exchange_bloqueado().topes, [LIMITE_PESO_1M, LIMITE_ORDENES_10S, LIMITE_ORDENES_1M]);
     }
 
     /// El host ya no reescribe los límites con genes.
@@ -6694,6 +6709,156 @@ mod tests_n5c {
 
     fn critica(ex: &OrderExecutor, t: u64, c: crate::binance_api::CosteBinance) -> Result<(), String> {
         ex.check_exit_rate_limits(t, Tramo::Critica(c)).map(|_cupo| ())
+    }
+
+    fn info(peso: usize, diez: usize, minuto: usize) -> String {
+        serde_json::json!({
+            "symbols": [{"symbol":"PRUEBA", "filters":[
+                {"filterType":"LOT_SIZE","stepSize":"1"},
+                {"filterType":"PRICE_FILTER","tickSize":"1"},
+                {"filterType":"MIN_NOTIONAL","notional":"10"}
+            ]}],
+            "rateLimits": [
+                {"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":peso},
+                {"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":diez},
+                {"rateLimitType":"ORDERS","interval":"MINUTE","intervalNum":1,"limit":minuto}
+            ]
+        })
+        .to_string()
+    }
+
+    // Con los tres máximos fijos la segunda reserva pasaba (1201 <= 2400).
+    #[tokio::test]
+    async fn ficha11_una_descarga_y_ni_una_reserva_por_encima_de_1200() {
+        use super::tests_n20::{respuesta, respuestas};
+        let cabecera = "X-MBX-USED-WEIGHT-1M: 1195\r\n";
+        let guion = respuesta("200 OK", cabecera, &info(1200, 150, 600));
+        let (url, cuenta, servidor) = respuestas(vec![guion.clone(), guion]).await.expect("servidor local");
+        let ex = ejecutor_con(None, None, None, T0);
+        let mapa = ex.descargar_filtros(&url).await;
+        servidor.abort();
+        assert_eq!(cuenta.load(Ordering::SeqCst), 1);
+        assert!(mapa.expect("filtros").contains_key("PRUEBA"));
+        let t = ex.get_synced_timestamp();
+        let _cupo = ex.check_exit_rate_limits(t, Tramo::Critica(COSTE_POSITION_RISK)).expect("1200");
+        let r = critica(&ex, t, COSTE_CANCELACION);
+        assert!(matches!(&r, Err(e) if e.contains("1195 usado + 5 en vuelo + 1 > 1200")), "{r:?}");
+    }
+
+    #[test]
+    fn ficha11_menores_en_los_tres_contadores() {
+        let ex = ejecutor_con(None, None, None, T0);
+        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        assert_eq!(ex.uso_exchange_bloqueado().topes, [1200, 150, 600]);
+    }
+
+    #[test]
+    fn ficha11_mayores_no_amplian_la_politica_local() {
+        let ex = ejecutor_con(None, None, None, T0);
+        ex.filtros_de_exchange_info(&info(6000, 500, 2000)).expect("filtros");
+        assert_eq!(ex.uso_exchange_bloqueado().topes, [2400, 300, 1200]);
+    }
+
+    #[test]
+    fn ficha11_repetido_conserva_el_menor_en_ambos_ordenes() {
+        for (a, b) in [(900, 1200), (1200, 900)] {
+            let ex = ejecutor_con(None, None, None, T0);
+            let mut datos: serde_json::Value = serde_json::from_str(&info(a, 0, 700)).expect("JSON");
+            datos["rateLimits"].as_array_mut().expect("lista").push(serde_json::json!({
+                "rateLimitType":"REQUEST_WEIGHT", "interval":"SECOND", "intervalNum":60, "limit":b
+            }));
+            ex.filtros_de_exchange_info(&datos.to_string()).expect("filtros");
+            assert_eq!(ex.uso_exchange_bloqueado().topes, [900, 300, 700]);
+        }
+    }
+
+    #[test]
+    fn ficha11_sin_dato_o_con_respuesta_tardia_no_sube() {
+        let ex = ejecutor_con(None, None, None, T0);
+        let mut datos: serde_json::Value = serde_json::from_str(&info(1, 1, 1)).expect("JSON");
+        assert!(datos.as_object_mut().expect("objeto").remove("rateLimits").is_some());
+        ex.filtros_de_exchange_info(&datos.to_string()).expect("filtros");
+        assert_eq!(ex.uso_exchange_bloqueado().topes, [2400, 300, 1200]);
+        for texto in [info(1200, 150, 600), info(2400, 0, 500), datos.to_string()] {
+            ex.filtros_de_exchange_info(&texto).expect("filtros");
+        }
+        assert_eq!(ex.uso_exchange_bloqueado().topes, [1200, 150, 500]);
+    }
+
+    #[test]
+    fn ficha11_reserva_proporcional_para_cierre_y_proteccion() {
+        let ex = ejecutor_con(Some(960), Some(120), Some(480), T0);
+        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        assert!(ex.check_rate_limits(T0).is_ok());
+        ex.observar_limites(&limites(Some(961), None, None), T0);
+        assert!(ex.check_rate_limits(T0).is_err());
+        assert!(critica(&ex, T0, COSTE_ORDEN).is_ok());
+        assert!(critica(&ex, T0, COSTE_PIERNA_ALGO.por(2)).is_ok());
+    }
+
+    #[test]
+    fn ficha11_la_entrada_revalida_la_cuota_tras_los_filtros() {
+        let ex = ejecutor_con(Some(961), None, None, T0);
+        let entrada = ex.check_rate_limits(T0).expect("con 2400 cabe");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        assert!(entrada.readmitir(T0).is_err());
+        assert_eq!(ex.rate_limit_counter.load(Ordering::Relaxed), 1);
+        let cuerpo = super::tests_n20::cuerpo("execute_order");
+        let (_, despues) = cuerpo.split_once("self.get_symbol_filter(symbol).await?").expect("filtros");
+        let (antes, _) = despues.split_once("self.build_payload(").expect("orden");
+        assert!(antes.contains("cupo.readmitir("));
+    }
+
+    #[test]
+    fn ficha11_cada_ventana_de_ordenes_conserva_su_reserva() {
+        let ex = ejecutor_con(None, Some(149), Some(599), T0);
+        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        for (edad, ventana) in [(0, "ORDERS_10S"), (10_000, "ORDERS_1M")] {
+            assert!(ex.check_rate_limits(T0 + edad).is_err());
+            assert!(critica(&ex, T0 + edad, COSTE_ORDEN).is_ok());
+            let r = critica(&ex, T0 + edad, COSTE_PIERNA_ALGO.por(2));
+            assert!(matches!(&r, Err(e) if e.contains(ventana)), "{r:?}");
+        }
+        assert!(ex.check_rate_limits(T0 + 60_000).is_ok());
+    }
+
+    #[test]
+    fn ficha11_una_bajada_se_aplica_al_reintento_sin_perder_el_cupo() {
+        let ex = ejecutor_con(Some(1196), None, None, T0);
+        let cupo = ex.check_exit_rate_limits(T0, Tramo::Critica(COSTE_POSITION_RISK)).expect("cabe");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        assert!(cupo.readmitir(T0).is_err());
+        assert_eq!(ex.uso_exchange_bloqueado().en_vuelo, [5, 0, 0]);
+        drop(cupo);
+        assert_eq!(ex.uso_exchange_bloqueado().en_vuelo, [0; 3]);
+    }
+
+    #[test]
+    fn ficha11_contraste_con_la_puerta_en_vuelo_y_sin_cabecera() {
+        use crate::binance_gateway::{CallPriority, Desenlace, PresupuestoPuerta};
+        let texto = info(1200, 150, 600);
+        let ex = ejecutor_con(Some(960), None, None, T0);
+        ex.filtros_de_exchange_info(&texto).expect("filtros");
+        let mut puerta =
+            PresupuestoPuerta::nuevo(LimitesExchange::desde_exchange_info(&texto).expect("límites").limites);
+        puerta.observar(&limites(Some(960), None, None), T0);
+        let cupo = ex.check_exit_rate_limits(T0, Tramo::Critica(COSTE_CANCELACION)).expect("cupo");
+        let reserva = puerta.admitir(CallPriority::Critica, COSTE_CANCELACION, T0).expect("reserva");
+        let comparar = |p: &mut PresupuestoPuerta, t, cabe| {
+            assert_eq!(p.cabe(CallPriority::Lectura, COSTE_CANCELACION, t).is_ok(), cabe);
+            assert_eq!(ex.check_exit_rate_limits(t, Tramo::Lectura).is_ok(), cabe);
+        };
+        comparar(&mut puerta, T0, false);
+        // Otra respuesta sí informa el peso. La que cierra el cupo no lo trae.
+        let cabecera = limites(Some(961), None, None);
+        ex.observar_limites(&cabecera, T0);
+        puerta.observar(&cabecera, T0);
+        let sin_peso = limites(None, None, None);
+        ex.observar_limites(&sin_peso, T0);
+        puerta.cerrar(reserva, Desenlace::Respuesta(sin_peso), T0);
+        drop(cupo);
+        comparar(&mut puerta, T0 + 1, false);
+        comparar(&mut puerta, T0 + 60_000, true);
     }
 
     /// RED antes de CL-179: en la franja (0,8·L, L] los cierres reduce-only
@@ -7560,6 +7725,7 @@ pub(crate) mod tests_n20 {
     /// la caché buena.
     #[test]
     fn cl185_un_exchange_info_sin_filtros_no_es_un_mapa_vacio() {
+        let ex = ex();
         for texto in [
             "TEXT_ERR: operation timed out",
             "{}",
@@ -7568,7 +7734,7 @@ pub(crate) mod tests_n20 {
                 {"filterType":"LOT_SIZE","stepSize":"0"},
                 {"filterType":"PRICE_FILTER","tickSize":"0.001"}]}]}"#,
         ] {
-            let r = OrderExecutor::filtros_de_exchange_info(texto);
+            let r = ex.filtros_de_exchange_info(texto);
             assert!(
                 matches!(r, Err(ref e) if e.starts_with("EXCHANGE_INFO_SIN_FILTROS")),
                 "{texto} → {r:?}"
@@ -7578,7 +7744,7 @@ pub(crate) mod tests_n20 {
             {"filterType":"LOT_SIZE","stepSize":"0.01"},
             {"filterType":"PRICE_FILTER","tickSize":"0.001"},
             {"filterType":"MIN_NOTIONAL","notional":"10"}]}]}"#;
-        let mapa = OrderExecutor::filtros_de_exchange_info(bueno).unwrap_or_default();
+        let mapa = ex.filtros_de_exchange_info(bueno).unwrap_or_default();
         assert_eq!(mapa.len(), 1);
         let f = mapa.get("CL185USDT").copied().unwrap_or_default();
         assert_eq!((f.step_size, f.tick_size, f.min_notional), (0.01, 0.001, 10.0));
@@ -7589,7 +7755,7 @@ pub(crate) mod tests_n20 {
     #[test]
     fn cl185_la_descarga_no_devuelve_un_mapa_vacio() {
         let c = cuerpo("descargar_filtros");
-        assert!(c.contains("Self::filtros_de_exchange_info(&text)"));
+        assert!(c.contains("self.filtros_de_exchange_info(&text)"));
         assert!(!c.contains("Ok(map)"));
     }
 

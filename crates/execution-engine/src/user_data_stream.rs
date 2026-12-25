@@ -409,6 +409,8 @@ impl UserDataStreamer {
             };
 
             println!("🔌 [USER-STREAM] Conectando a {}", ws_url);
+            let Some(host) = url.host_str() else { return };
+            quantum_arena::freno_binance::esperar(host).await;
             let (_write, mut reader) = match connect_async(url.as_str()).await {
                 Ok((stream, _)) => {
                     println!("✅ [USER-STREAM] Conectado. Escuchando fills y updates de cuenta.");
@@ -431,7 +433,7 @@ impl UserDataStreamer {
                 }
                 Err(e) => {
                     // I-11: un 429/418 al abrir el WS trae Retry-After.
-                    let pausa = espera.fallo(crate::reconexion_ws::espera_pedida_por_error(&e));
+                    let pausa = espera.fallo(crate::reconexion_ws::espera_pedida_por_error(host, &e));
                     println!(
                         "⚠️ [USER-STREAM] Conexión falló: {}; reintentando en {}ms...",
                         e,
