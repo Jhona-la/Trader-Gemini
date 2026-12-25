@@ -106,6 +106,10 @@ impl Configuracion<'_> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
         }
+        let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
+        if [self.estado, self.alto].contains(&Path::new(&direccion)) {
+            return Err("TG_DIRECCION_SEIS borraría el diario o pediría el alto".into());
+        }
         Ok(self.activa)
     }
 }
@@ -261,7 +265,12 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
                 println!("CATALOGO se salta {s}: su lote mínimo es mayor que su paso");
                 continue;
             }
-            Ok(r) => r,
+            Ok(r) => {
+                if r.entrega == u64::MAX {
+                    println!("CATALOGO {s} no dice cuándo se retira");
+                }
+                r
+            }
             Err(e) => {
                 println!("CATALOGO se salta {s}: {e}");
                 continue;
@@ -2856,6 +2865,8 @@ mod pruebas {
     /// Si algo firmado, o una orden, pudiera salir hacia la bolsa real, esta prueba cae.
     #[test]
     fn la_clave_solo_va_a_testnet() {
+        // Las dos direcciones son de otro archivo: que nadie las cruce ni cambie la de pruebas por otra.
+        assert!(TESTNET.contains("demo") && !MERCADO.contains("demo"));
         let b = Testnet::nueva("clave", "secreto").unwrap();
         let publicos = [
             Dato::Hora,
