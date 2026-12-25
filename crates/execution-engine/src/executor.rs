@@ -5363,11 +5363,8 @@ impl ExecutionProvider for OrderExecutor {
         // que gobierna su Retry-After.
         drop(cupo);
 
-        // F1.9 — FIX OCO PARCIAL: antes, una pierna fallida devolvía Ok(())
-        // dejando la posición protegida por UN solo lado (naked al otro).
-        // Política correcta: reintentar la pierna caída UNA vez; si sigue
-        // caída, cancelar la pierna buena y devolver Err — el caller decide
-        // aplanar o alertar. Nunca protección parcial silenciosa.
+        // Reintentar sólo lo que falló. Si falta el SL se retira el TP y
+        // decide el host. Si sólo falta el TP, el vigilante lo completa.
         if sl_res.is_err() || tp_res.is_err() {
             let sl_down = sl_res.is_err();
             let tp_down = tp_res.is_err();
@@ -5506,6 +5503,13 @@ impl ExecutionProvider for OrderExecutor {
                     confirmed_tp_id = Some(format!("{}_TP", base_client_id));
                 }
             }
+        }
+
+        if let (Ok(_), Err(error)) = (&sl_res, &tp_res) {
+            // No desarmar el stop ni reenviar el par por un fallo del objetivo.
+            quantum_arena::protection_health::mark_dirty();
+            eprintln!("[TP] {symbol} con stop confirmado y objetivo pendiente: {error}");
+            return Ok(());
         }
 
         if sl_res.is_err() && tp_res.is_err() {
@@ -10228,6 +10232,27 @@ mod tests_lote18 {
         tarea.abort();
         let peticiones = notas.lock().unwrap().clone();
         (resultado.is_ok(), peticiones)
+    }
+
+    #[tokio::test]
+    async fn f2_dos_rechazos_del_objetivo_conservan_el_stop() {
+        let (base, notas, tarea) =
+            servidor_por_ruta("type=TAKE_PROFIT_MARKET", rechazo_2022(), ok("{}")).await;
+        let mut ex = ejecutor(&base, false);
+        ex.objetivo_paciente = false;
+        let resultado = ex
+            .execute_oco_order("BTCUSDT", true, 0.005, 101.0, 99.0, 0.001, 0.1, "f2")
+            .await;
+        tarea.abort();
+        let peticiones = notas.lock().unwrap();
+        let veces = |tipo: &str| peticiones.iter().filter(|p| p.contains(tipo)).count();
+        assert_eq!(veces("type=STOP_MARKET"), 1);
+        assert_eq!(veces("type=TAKE_PROFIT_MARKET"), 2);
+        assert_eq!(veces("DELETE "), 0, "se retiró la protección viva");
+        assert!(
+            resultado.is_ok(),
+            "el host repetiría todo el par: {resultado:?}"
+        );
     }
 
     async fn conciliar(
