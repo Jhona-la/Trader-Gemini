@@ -28,10 +28,11 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use strategy_core::cartera_seis::{con_banda, las_que_caben, Seis, Serie, HORAS, PASO};
-use tokio::task::JoinSet;
+// El reloj de tokio es el del sistema, y en las pruebas se puede adelantar.
+use tokio::{task::JoinSet, time::Instant};
 
 // Con el disco lleno, los de la biblioteca abortan el programa y dejarían posiciones sin vigilar.
 macro_rules! println {
@@ -2665,6 +2666,9 @@ async fn vigilar<B: Bolsa>(
         }
     }
 }
+
+#[cfg(test)]
+mod simula;
 
 #[cfg(test)]
 mod pruebas {
