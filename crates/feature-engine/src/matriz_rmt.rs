@@ -25,8 +25,9 @@
 //!   es (2−α)/α — con `Ewma::from_period(P)` da exactamente P, así que el
 //!   período nominal ES el T efectivo de la banda (documentado abajo).
 //!
-//! Medir-antes-de-decidir (patrón de esta línea): sin consumidor cableado
-//! aún; el wiring cross-activo (CoinArena / Top-10) es titularidad de AGY.
+//! Consumidor: `strategy_core::bolsa_cerrada` quita con [`modos_comunes`] lo que
+//! los contratos de bolsa se mueven juntos. El wiring cross-activo del bot
+//! (CoinArena / Top-10) es titularidad de AGY.
 
 use crate::ewma::Ewma;
 
@@ -62,6 +63,27 @@ pub struct InformeMp {
 /// incorrecta, asimetría > 1e-9, diagonal ≠ 1 (> 1e-6) o T efectivo no
 /// finito < 2. Nunca inventa banda.
 pub fn filtrar_mp(matriz: &[f64], n: usize, t_efectivo: f64) -> Result<InformeMp, &'static str> {
+    espectro_mp(matriz, n, t_efectivo).map(|(informe, _)| informe)
+}
+
+/// Los autovectores super-críticos, de mayor a menor autovalor: lo que las series se mueven juntas y no es
+/// ruido. Errores, los de [`filtrar_mp`].
+pub fn modos_comunes(
+    matriz: &[f64],
+    n: usize,
+    t_efectivo: f64,
+) -> Result<Vec<Vec<f64>>, &'static str> {
+    let (informe, mut modos) = espectro_mp(matriz, n, t_efectivo)?;
+    modos.truncate(informe.n_senal);
+    Ok(modos)
+}
+
+/// El informe y los autovectores, en el orden de sus autovalores.
+fn espectro_mp(
+    matriz: &[f64],
+    n: usize,
+    t_efectivo: f64,
+) -> Result<(InformeMp, Vec<Vec<f64>>), &'static str> {
     if n < 2 {
         return Err("MP requiere N >= 2");
     }
@@ -82,8 +104,9 @@ pub fn filtrar_mp(matriz: &[f64], n: usize, t_efectivo: f64) -> Result<InformeMp
             }
         }
     }
-    let mut autovalores = autovalores_jacobi_simetrico(matriz, n);
-    autovalores.sort_by(|x, y| y.partial_cmp(x).unwrap_or(std::cmp::Ordering::Equal));
+    let mut pares = jacobi_simetrico(matriz, n);
+    pares.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (autovalores, modos): (Vec<f64>, Vec<_>) = pares.into_iter().unzip();
 
     let ratio = n as f64 / t_efectivo;
     let raiz = ratio.sqrt();
@@ -103,7 +126,7 @@ pub fn filtrar_mp(matriz: &[f64], n: usize, t_efectivo: f64) -> Result<InformeMp
             n_ruido += 1;
         }
     }
-    Ok(InformeMp {
+    let informe = InformeMp {
         n,
         t_efectivo,
         lambda_menos,
@@ -112,15 +135,18 @@ pub fn filtrar_mp(matriz: &[f64], n: usize, t_efectivo: f64) -> Result<InformeMp
         n_senal,
         n_subcritico,
         autovalores,
-    })
+    };
+    Ok((informe, modos))
 }
 
 /// Jacobi simétrico cíclico (rotaciones de Givens) sobre una matriz
-/// aplanada por filas. Devuelve sólo los autovalores (el consumidor de
-/// hoy es la clasificación espectral; los vectores se añaden cuando un
-/// consumidor los pida). N ≤ 32 en el uso previsto: ~O(n³) despreciable.
-fn autovalores_jacobi_simetrico(matriz: &[f64], n: usize) -> Vec<f64> {
+/// aplanada por filas. Devuelve cada autovalor con su autovector.
+/// ~O(n³) por barrido: con los 200 contratos de bolsa, una vez por hora.
+fn jacobi_simetrico(matriz: &[f64], n: usize) -> Vec<(f64, Vec<f64>)> {
     let mut a = matriz.to_vec();
+    let mut vectores: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect())
+        .collect();
     // Barridos cíclicos hasta convergencia del off-diagonal.
     for _ in 0..64 {
         let mut off = 0.0f64;
@@ -158,10 +184,15 @@ fn autovalores_jacobi_simetrico(matriz: &[f64], n: usize) -> Vec<f64> {
                     a[p * n + k] = c * apk - s * aqk;
                     a[q * n + k] = s * apk + c * aqk;
                 }
+                let (antes, despues) = vectores.split_at_mut(q);
+                for (vp, vq) in antes[p].iter_mut().zip(&mut despues[0]) {
+                    (*vp, *vq) = (c * *vp - s * *vq, s * *vp + c * *vq);
+                }
             }
         }
     }
-    (0..n).map(|i| a[i * n + i]).collect()
+    let diagonal: Vec<f64> = (0..n).map(|i| a[i * n + i]).collect();
+    diagonal.into_iter().zip(vectores).collect()
 }
 
 /// Estimador streaming de la matriz de correlación N×N por EWMA por pares.
