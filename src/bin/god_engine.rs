@@ -1646,15 +1646,109 @@ fn linea_recibo_apagado(
     Some(linea)
 }
 
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+struct CierresContados {
+    ejecuciones: std::collections::HashSet<(String, u64, u64)>,
+    #[serde(skip)]
+    sin_id: std::collections::HashMap<(String, bool), u64>,
+}
+
+impl CierresContados {
+    fn admitir(&mut self, c: &execution_engine::trade_accounting::BracketClose) -> bool {
+        if c.id_orden != 0 && c.id_operacion != 0 {
+            return self
+                .ejecuciones
+                .insert((c.symbol.clone(), c.id_orden, c.id_operacion));
+        }
+        // Sólo Binance sin identidad completa necesita la heurística temporal.
+        let ultima = self
+            .sin_id
+            .entry((c.symbol.clone(), c.was_long))
+            .or_default();
+        if c.ts_ms == 0 || (*ultima != 0 && c.ts_ms.abs_diff(*ultima) <= 5_000) {
+            return false;
+        }
+        *ultima = c.ts_ms;
+        true
+    }
+}
+
+/// Lo que llevan ganado o perdido las órdenes de cierre que aún se están llenando. Para aprender, una
+/// orden es una operación, aunque Binance la ejecute en diez trozos.
+#[derive(Default)]
+struct CierresPorOrden(std::collections::HashMap<(String, u64), CierreEnCurso>);
+
+struct CierreEnCurso {
+    neto: f64,
+    motivo: &'static str,
+    ultima: std::time::Instant,
+    llena: bool,
+}
+
+impl CierresPorOrden {
+    /// Sin otra ejecución en este tiempo, lo cerrado cuenta como una operación: el resto se canceló o
+    /// espera en el libro.
+    const ESPERA: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn suma(
+        &mut self,
+        c: &execution_engine::trade_accounting::BracketClose,
+        neto: f64,
+        ahora: std::time::Instant,
+    ) {
+        // Sin número de orden no hay con qué juntarla: cada ejecución va sola.
+        let (orden, llena) = match c.id_orden {
+            0 => (u64::MAX - self.0.len() as u64, true),
+            n => (n, c.orden_llena),
+        };
+        let e = self
+            .0
+            .entry((c.symbol.clone(), orden))
+            .or_insert(CierreEnCurso {
+                neto: 0.0,
+                motivo: c.trigger,
+                ultima: ahora,
+                llena: false,
+            });
+        e.neto += neto;
+        e.ultima = ahora;
+        e.llena |= llena;
+    }
+
+    /// El neto y el motivo de las que ya acabaron.
+    fn acabadas(&mut self, ahora: std::time::Instant) -> Vec<(f64, &'static str)> {
+        let mut salen = Vec::new();
+        self.0.retain(|_, e| {
+            let acaba = e.llena || ahora.saturating_duration_since(e.ultima) >= Self::ESPERA;
+            if acaba {
+                salen.push((e.neto, e.motivo));
+            }
+            !acaba
+        });
+        salen
+    }
+}
+
 static KELLY_ESCRITOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn persist_kelly_envelope(env: &risk_engine::kelly_envelope::RiskEnvelope) -> std::io::Result<()> {
+fn persist_kelly_envelope(
+    env: &risk_engine::kelly_envelope::RiskEnvelope,
+    cierres: &CierresContados,
+) -> std::io::Result<()> {
     let _escritor = KELLY_ESCRITOR.lock().unwrap_or_else(|e| e.into_inner());
+    guardar_kelly(env, cierres)
+}
+
+fn guardar_kelly(
+    env: &risk_engine::kelly_envelope::RiskEnvelope,
+    cierres: &CierresContados,
+) -> std::io::Result<()> {
     let body = serde_json::json!({
         "alpha": env.posterior.alpha,
         "beta": env.posterior.beta,
         "avg_win": env.avg_win,
         "avg_loss": env.avg_loss,
+        "cierres": cierres,
     });
     // CL-48: por entorno. Antes `data/kelly_envelope.json` era común a demo
     // y producción: los cierres de testnet sembraban el posterior real.
@@ -1670,26 +1764,21 @@ fn persist_kelly_envelope(env: &risk_engine::kelly_envelope::RiskEnvelope) -> st
 fn persist_kelly_envelope_async(
     rt_handle: &tokio::runtime::Handle,
     env: &risk_engine::kelly_envelope::RiskEnvelope,
+    cierres: &Arc<CierresContados>,
 ) {
-    let alpha = env.posterior.alpha;
-    let beta = env.posterior.beta;
-    let avg_win = env.avg_win;
-    let avg_loss = env.avg_loss;
+    static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let version = VERSION.fetch_add(1, Ordering::AcqRel) + 1;
+    let env = env.clone();
+    let cierres = Arc::clone(cierres);
     rt_handle.spawn_blocking(move || {
         let _escritor = KELLY_ESCRITOR.lock().unwrap_or_else(|e| e.into_inner());
-        if APAGANDO.load(Ordering::Acquire) {
-            return;
-        }
-        let body = serde_json::json!({
-            "alpha": alpha,
-            "beta": beta,
-            "avg_win": avg_win,
-            "avg_loss": avg_loss,
-        });
-        let path = quantum_arena::paths::env_data_path("kelly_envelope.json");
-        let tmp = format!("{path}.{}.tmp", std::process::id());
-        if std::fs::write(&tmp, body.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if !APAGANDO.load(Ordering::Acquire) && version == VERSION.load(Ordering::Acquire) {
+            if let Err(e) = guardar_kelly(&env, &cierres) {
+                telemetry_engine::telemetry_err!(
+                    "[KELLY] No se pudo guardar la envolvente y sus ejecuciones: {}",
+                    e
+                );
+            }
         }
     });
 }
@@ -1698,7 +1787,10 @@ fn persist_kelly_envelope_async(
 /// entorno (CL-48).
 /// Tolerante a archivo ausente/corrupto/incompleto (false ⇒ el llamador
 /// continúa con el posterior fresco de Jeffreys — degradación, no pánico).
-fn restore_kelly_envelope(env: &mut risk_engine::kelly_envelope::RiskEnvelope) -> bool {
+fn restore_kelly_envelope(
+    env: &mut risk_engine::kelly_envelope::RiskEnvelope,
+    cierres: &mut CierresContados,
+) -> bool {
     let Ok(content) =
         std::fs::read_to_string(quantum_arena::paths::env_data_path("kelly_envelope.json"))
     else {
@@ -1735,6 +1827,13 @@ fn restore_kelly_envelope(env: &mut risk_engine::kelly_envelope::RiskEnvelope) -
             "⚠️ [KELLY] kelly_envelope.json con valores inválidos — envolvente fresca"
         );
         return false;
+    }
+    if let Some(datos) = v.get("cierres") {
+        let Ok(vistos) = serde_json::from_value(datos.clone()) else {
+            telemetry_server::telemetry_log!("⚠️ [KELLY] Identidades ilegibles en la envolvente");
+            return false;
+        };
+        *cierres = vistos;
     }
     env.posterior.alpha = alpha;
     env.posterior.beta = beta;
@@ -1939,7 +2038,7 @@ static DIARIO_TX: std::sync::LazyLock<std::sync::mpsc::SyncSender<DiarioMsg>> =
 
 /// Bucle del escritor de fondo: handle de archivo abierto UNA vez por ruta y
 /// `write_all` por línea, SIN BufWriter: el lector vivo
-/// `last_journal_entry_px` (trade_accounting.rs:384) firma el archivo por
+/// `entrada_diario` en trade_accounting firma el archivo por
 /// (mtime, len) y un búfer retrasaría esa firma.
 fn drenar_diario_en_hilo(rx: std::sync::mpsc::Receiver<DiarioMsg>) {
     use std::io::Write;
@@ -2052,6 +2151,7 @@ fn anotar_diario_de_posicion(
     is_long: bool,
     qty: f64,
     px: f64,
+    oco: Option<&str>,
 ) {
     let ruta = quantum_arena::paths::env_data_path("position_journal.jsonl");
     anotar_diario_de_posicion_en(
@@ -2062,6 +2162,7 @@ fn anotar_diario_de_posicion(
         is_long,
         qty,
         px,
+        oco,
     );
 }
 
@@ -2073,27 +2174,32 @@ fn anotar_diario_de_posicion_en(
     is_long: bool,
     qty: f64,
     px: f64,
+    oco: Option<&str>,
 ) {
-    let tau_ms = arena
+    let posicion = arena
         .coins
         .get(reserva.coin_id)
-        .map(|c| c.positions.get_slot(reserva.slot))
-        .filter(|p| p.is_open() && p.generation.load(Ordering::Acquire) == reserva.generation)
-        .map(|p| p.entry_tau_ms.load(Ordering::Relaxed))
-        .unwrap_or(0);
+        .map(|c| c.positions.get_slot(reserva.slot));
+    let marca = posicion.map_or(0, |p| p.marca_fill_entrada_ms.load(Ordering::Acquire));
+    let entrada = posicion.and_then(|p| p.snapshot()).filter(|p| {
+        p.generation == reserva.generation && p.is_long == is_long && reserva.symbol == symbol
+    });
+    let tau_ms = entrada.map_or(0, |p| p.entry_tau_ms);
     let ml = arena
         .coins
         .get(reserva.coin_id)
         .map(|c| c.ml_prob.load(Ordering::Relaxed))
         .unwrap_or(0.5);
-    let jr = format!(
-        "{{\"ts\":{},\"sym\":\"{}\",\"long\":{},\"qty\":{:.8},\"px\":{:.4},\"tau_ms\":{},\"ml\":{:.4}}}\n",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        symbol, is_long, qty, px, tau_ms, ml
-    );
+    let jr = serde_json::json!({
+        "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64,
+        "sym": symbol, "long": is_long, "qty": qty, "px": px, "tau_ms": tau_ms, "ml": ml,
+        "entrada_ms": entrada.map(|p| p.entry_time_ms.max(marca)),
+        "reserva": (reserva.slot, reserva.generation), "oco": oco,
+        "comision_usdt": entrada.filter(|p| p.quantity == qty).map(|p| p.entry_fee),
+    })
+    .to_string()
+        + "\n";
     // PARCHE r1: la syscall de disco (open+write_all por entrada) sale del
     // hilo de órdenes; el escritor de fondo abre el archivo UNA vez por ruta.
     let _ = encolar_linea_diario(&DIARIO_TX, ruta, jr);
@@ -2148,9 +2254,8 @@ fn recover_position_context(symbol: &str, is_long: bool) -> Option<RecoveredCont
 /// emergencia (naked-escalation B3.5, X-009 del OCO de entrada) cerraban
 /// posiciones reales que ni el core ni B3.7 veían — invisibles al diario y
 /// al posterior de Kelly (sólo el income del fee-breaker las registraba).
-/// El precio de salida es el vivo del arena (aproximación documentada: el
-/// market reduce-only ejecuta ~ahora); la entrada sale del contexto local,
-/// que aún vive al momento de la llamada.
+/// El precio vivo es una estimación. Sin comisión real de salida
+/// queda evidencia en el diario pero ningún neto para Kelly.
 fn record_emergency_close(
     symbol: &str,
     was_long: bool,
@@ -2158,24 +2263,20 @@ fn record_emergency_close(
     arena: &Arc<quantum_arena::GlobalArena>,
     trigger: &'static str,
 ) {
-    let ci = quantum_arena::symbol_registry::try_index(symbol);
-    let (entry_price, entry_fee, exit_price) = ci
-        .and_then(|i| arena.coins.get(i))
-        .map(|c| {
-            let maybe_p = c
-                .positions
-                .slots()
-                .into_iter()
-                .find(|p| p.is_open() && p.is_long.load(Ordering::Relaxed) == was_long)
-                .or_else(|| c.positions.slots().into_iter().find(|p| p.is_open()))
-                .unwrap_or(c.positions.get_slot(0));
-            (
-                maybe_p.entry_price.load(Ordering::Relaxed),
-                maybe_p.entry_fee.load(Ordering::Relaxed),
-                c.current_price.load(Ordering::Relaxed),
-            )
-        })
-        .unwrap_or((0.0, 0.0, 0.0));
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let moneda = quantum_arena::symbol_registry::try_index(symbol).and_then(|i| arena.coins.get(i));
+    let entrada = execution_engine::trade_accounting::entrada_de_cierre(
+        moneda.map(|c| &c.positions),
+        symbol,
+        was_long,
+        ts_ms,
+        "",
+    );
+    let entry_price = entrada.map_or(0.0, |e| e.precio);
+    let exit_price = moneda.map_or(0.0, |c| c.current_price.load(Ordering::Relaxed));
     // Shared direction convention: a long gains when exit > entry.
     // This remains a local estimate, NOT fill-confirmed accounting evidence.
     let pnl_gross = match execution_engine::trade_accounting::checked_gross_pnl(
@@ -2185,6 +2286,10 @@ fn record_emergency_close(
         qty,
     ) {
         Ok(pnl) => pnl,
+        Err(execution_engine::trade_accounting::AccountingError::InvalidEntryPrice) => {
+            quantum_arena::protection_health::mark_dirty();
+            0.0 // El diario conserva la estimación con entrada y resultado nulos.
+        }
         Err(reason) => {
             quantum_arena::protection_health::mark_dirty();
             telemetry_engine::telemetry_err!(
@@ -2196,10 +2301,7 @@ fn record_emergency_close(
     };
     execution_engine::trade_accounting::record_bracket_close(
         execution_engine::trade_accounting::BracketClose {
-            ts_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
+            ts_ms,
             symbol: symbol.to_string(),
             was_long,
             qty,
@@ -2207,9 +2309,11 @@ fn record_emergency_close(
             exit_price,
             stop_price: 0.0,
             pnl_gross,
-            fees: entry_fee,
+            reserva: entrada.and_then(|e| e.reserva),
+            comision_entrada_usdt: entrada.and_then(|e| e.prorrata(qty)),
             trigger,
             slippage_bps: 0.0,
+            ..Default::default() // Sin comisión de salida real, no enseña.
         },
     );
 }
@@ -4203,11 +4307,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fn on_capital(&self, _usdt: f64) {}
         fn on_positions(&self, _p: &[execution_engine::user_data_stream::RemotePosition]) {}
         fn on_bracket_close(&self, c: &execution_engine::trade_accounting::BracketClose) {
-            // Guarda de estabilidad numérica: sin PnL o comisiones finitos no
-            // hay evidencia — el auditor rechazaría el fill de todos modos.
-            if !c.pnl_gross.is_finite() || !c.fees.is_finite() || !c.exit_price.is_finite() {
+            // La ausencia de contexto o de cotización tampoco es un resultado para el auditor.
+            if c.checked_numeric_net_pnl().is_err() {
                 return;
             }
+            let Some(comisiones) = c.comisiones_usdt() else {
+                return;
+            };
             let fill = audit_engine::auditor_interno::ExchangeFillRecord {
                 timestamp_ns: c.ts_ms.saturating_mul(1_000_000),
                 // Métricas del auditor de portafolio; el id por símbolo Via
@@ -4219,7 +4325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 is_buyer: !c.was_long, // SELL cierra long
                 price: c.exit_price,
                 qty: c.qty,
-                fee_usd: c.fees,
+                fee_usd: comisiones,
                 realized_pnl: c.pnl_gross,
                 is_closed_position: true,
             };
@@ -4285,6 +4391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }))
     // CAPITAL-UNICO V2: el mismo puente que sembró el REST del arranque.
     .with_puente(Arc::clone(&puente_cuenta))
+    .con_catalogo(Arc::clone(&catalogo_cartera))
     // D-702 (DÉCIMA OLA · auditoría integral): este streamer nace ANTES que el
     // arena (que se construye dentro del hilo del núcleo, con pila de 32 MiB por
     // D-684), así que no puede recibirlo; el de la era de producción sí lo
@@ -7348,11 +7455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                     naked_streak.remove(&clave);
                                                     // B3.19 — la emergencia también
-                                                    // alimenta la contabilidad y el
-                                                    // posterior de Kelly (antes sólo
-                                                    // el income del fee-breaker la
-                                                    // veía: cierres de emergencia
-                                                    // invisibles al aprendizaje).
+                                                    // queda en el diario como estimación sin neto.
                                                     record_emergency_close(
                                                         &close_sym,
                                                         close_long,
@@ -7492,7 +7595,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // HOST-005 — RESTAURAR la envolvente persistida: sin esto cada
         // reinicio borraba el posterior del edge (bootstrap perpetuo).
-        if restore_kelly_envelope(&mut risk_envelope) {
+        let mut cierres = Arc::new(CierresContados::default());
+        let mut por_orden = CierresPorOrden::default();
+        if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
                 risk_envelope.posterior.n(),
@@ -7573,22 +7678,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut mensajes_desde_firma: u32 = 0;
         let mut ultimo_envio_estado_ms: u64 = 0;
         const MIN_ESTADO_SAVE_INTERVAL_MS: u64 = 2_000;
-        // B3.7 (auditoría) — DEDUP cierre-bracket vs cierre-core: el MISMO
-        // trade económico puede llegar por dos caminos (fill de la pierna en
-        // el user-stream + condición de salida del core en el evento
-        // siguiente). Sin esta ventana simétrica por símbolo, Kelly,
-        // totales y WR lo contaban DOS veces.
-        // HOST-003 (informe decimocuarto) — la ventana de 120s TRAGABA
-        // TRADES LEGÍTIMOS: la carrera real core-vs-bracket es de
-        // MILISEGUNDOS (logs B3.7), no 2 minutos — un scalp legítimo del
-        // mismo símbolo hasta 2 min después era silenciado como duplicado.
-        // 5s cubre la carrera de la pierna vs el cierre del core; los
-        // trades legítimos subsiguientes ya no se tragan.
-        let mut last_bracket_close_ms: std::collections::HashMap<String, u64> =
-            std::collections::HashMap::new();
-        let mut last_real_core_close_ms: std::collections::HashMap<String, u64> =
-            std::collections::HashMap::new();
-        const CLOSE_DEDUP_WINDOW_MS: u64 = 5_000;
 
         engine_real.reality.mode = god_engine_core::reality_physics::EngineMode::HyperRealistic;
         engine_real.set_model_rx(rx_real);
@@ -8553,40 +8642,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                         };
-                        // Numeric admission only: identity, fill provenance and
-                        // exactly-once outcomes remain separate obligations.
-                        {
-                            // B3.7 (auditoría) — ¿el core ya contabilizó ESTE
-                            // mismo cierre (condición de salida disparada casi
-                            // simultáneamente al fill de la pierna)? Ventana
-                            // simétrica por símbolo: sin esto, doble cuenta.
-                            let core_ts = last_real_core_close_ms
-                                .get(&bc.symbol)
-                                .copied()
-                                .unwrap_or(0);
-                            if core_ts > 0
-                                && bc.ts_ms.abs_diff(core_ts) <= CLOSE_DEDUP_WINDOW_MS
-                            {
-                                telemetry!(
-                                    "♻️ [BRACKET CLOSE] {} ya contabilizado por cierre del core (Δ{}ms) — sin doble cuenta",
-                                    bc.symbol,
-                                    bc.ts_ms.abs_diff(core_ts)
-                                );
+                        let Some(comisiones) = bc.comisiones_usdt() else { continue };
+                        if !Arc::make_mut(&mut cierres).admitir(&bc) {
+                            continue;
+                        }
+                        por_orden.suma(&bc, net_bc, std::time::Instant::now());
+                        total_gross_pnl += bc.pnl_gross;
+                        total_net_pnl += net_bc;
+                        total_fees += comisiones;
+                        if bc.trigger == "CORE" {
+                            let capital = if fase_cartera == FaseCartera::F2 {
+                                engine_real.arena.unified_capital.load(Ordering::Acquire)
                             } else {
-                                // F1-081: Pasar el trade neto crudo a la envolvente, erradicando la doble EMA(0.95/0.05).
-                                risk_envelope.record_net_pnl(net_bc);
-                                // HOST-005 / F1-059: persistir el posterior tras cada
-                                // cierre limpio contabilizado sin bloquear el bucle de eventos.
-                                persist_kelly_envelope_async(&rt_handle, &risk_envelope);
-                                publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
-                                total_gross_pnl += bc.pnl_gross;
-                                total_net_pnl += net_bc;
-                                total_fees += bc.fees;
-                                total_trades += 1;
-                                if net_bc > 0.0 { total_wins += 1; }
-                                last_bracket_close_ms.insert(bc.symbol.clone(), bc.ts_ms);
-                                // CABLEADOV7 §4: el cierre contabilizado (no el suprimido de arriba).
-                                let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
+                                f64::from_bits(unified_capital.load(Ordering::Relaxed))
+                            };
+                            let _ = db_tx.try_send((capital, 0.0));
+                            if let Some(i) = quantum_arena::symbol_registry::try_index(&bc.symbol)
+                                .filter(|&i| i < engine_real.arena.coins.len()) {
+                                let _ = loop_telemetry_tx.send(telemetry_server::TelemetryEvent::TradeClosed {
+                                    coin_id: i, trade_type: "CONTINUOUS".to_string(), pnl: net_bc,
+                                    roi_pct: net_bc / (bc.qty * bc.exit_price) * 100.0,
+                                    duration_ms: 0,
+                                    ml_prob: engine_real.arena.coins[i].ml_prob.load(Ordering::Relaxed),
+                                });
                             }
                         }
                         telemetry!(
@@ -8599,10 +8677,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             bc.stop_price,
                             bc.slippage_bps,
                             bc.pnl_gross,
-                            bc.fees,
+                            comisiones,
                             net_bc,
                             if bc.pnl_gross == 0.0 { " — bruto cero con contexto numérico válido" } else { "" }
                         );
+                    }
+                }
+                // Lo que enseña a Kelly y cuenta como operación es la orden entera.
+                for (net_bc, motivo) in por_orden.acabadas(std::time::Instant::now()) {
+                    risk_envelope.record_net_pnl(net_bc);
+                    persist_kelly_envelope_async(&rt_handle, &risk_envelope, &cierres);
+                    publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
+                    total_trades += 1;
+                    if net_bc > 0.0 { total_wins += 1; }
+                    if motivo != "CORE" {
+                        let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
                     }
                 }
 
@@ -8863,6 +8952,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             new_exec_arc.registry(),
                         )
                         .with_puente(Arc::clone(&puente_cuenta))
+                        .con_catalogo(Arc::clone(&catalogo_cartera))
                         .with_sink(std::sync::Arc::new(SinkHost {
                             fase: fase_cartera,
                             capital: CapitalBridgeSink {
@@ -8924,13 +9014,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
 
-                    let unified_cap = f64::from_bits(unified_capital.load(Ordering::Relaxed));
-                    let unified_cap = if fase_cartera == FaseCartera::F2 {
-                        engine_real.arena.unified_capital.load(Ordering::Acquire)
-                    } else {
-                        unified_cap
-                    };
-
                     if let Some((is_long, pnl, qty)) = closed_order {
                         // CL-108: un cierre aprendido cambia el estado (salvo
                         // con el estado ilegible, CL-108f). CL-120: se envía la
@@ -8954,6 +9037,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // R7-R4-C-1: Verificar TODAS las ranuras activas (scalp, swing, position).
                         // El núcleo cierra en cualquiera de los slots dinámicos, no sólo en slot 2.
                         // Consumimos atómicamente con swap(false) en el mismo tick del evento de cierre.
+                        let entrada_cierre = engine_real.tomar_cierre_con_reserva(coin_id)
+                            .and_then(|(recibo, clave)| {
+                                let r = quantum_engine::host_oms::matching_local_close(
+                                    Some(recibo), event_time as u64, qty,
+                                )?;
+                                let p = engine_real.arena.coins.get(coin_id)?.positions.get_slot(clave.slot);
+                                (p.last_close_confirmed.load(Ordering::Acquire)
+                                    && p.is_long.load(Ordering::Relaxed) == is_long
+                                    && p.generation.load(Ordering::Acquire) == clave.generation.wrapping_add(1))
+                                    .then_some(execution_engine::trade_accounting::EntradaCierre {
+                                        precio: r.entry_price,
+                                        cantidad: r.quantity,
+                                        comision_usdt: Some(r.entry_fee),
+                                        reserva: Some((clave.slot, clave.generation)),
+                                    })
+                            });
                         let close_was_real = engine_real
                             .arena
                             .coins
@@ -9089,59 +9188,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
 
-                        // B3.7 (auditoría) — DEDUP dirección inversa: si la
-                        // pierna del bracket ya contabilizó este cierre (fill
-                        // en el user-stream casi simultáneo a la condición de
-                        // salida local), NO re-contabilizar: Kelly, totales y
-                        // WR verían el mismo trade dos veces.
-                        let ev_close_ms = event_time as u64;
-                        let bracket_ts_dedup = last_bracket_close_ms
-                            .get(parsed_sym)
-                            .copied()
-                            .unwrap_or(0);
-                        if bracket_ts_dedup > 0
-                            && ev_close_ms.abs_diff(bracket_ts_dedup) <= CLOSE_DEDUP_WINDOW_MS
-                        {
-                            telemetry_engine::telemetry!(
-                                "♻️ [CONTINUOUS CORE] CLOSE de {} ya contabilizado por BRACKET CLOSE (Δ{}ms) — sin doble cuenta",
-                                parsed_sym,
-                                ev_close_ms.abs_diff(bracket_ts_dedup)
-                            );
-                        } else {
-                        let accounting = quantum_engine::host_oms::matching_local_close(
-                            engine_real.take_local_close_accounting(coin_id), ev_close_ms, qty,
-                        );
-                        let net = pnl; // pnl devuelto por el core ya es neto de comisiones
-                        // F1-081: Pasar el trade neto crudo a la envolvente, erradicando la doble EMA(0.95/0.05).
-                        risk_envelope.record_net_pnl(net);
-                        // HOST-005 / F1-059: persistir el posterior tras cada cierre
-                        // limpio contabilizado sin bloquear el bucle de eventos.
-                        persist_kelly_envelope_async(&rt_handle, &risk_envelope);
-                        publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
-                        if let Some(receipt) = accounting {
-                            total_gross_pnl += receipt.gross_pnl;
-                            total_fees += receipt.total_fees();
-                        } else {
-                            telemetry_engine::telemetry_err!("[CLOSE ACCOUNTING] {} sin recibo local del mismo evento/cantidad: bruto y fees desconocidos; cierre defensivo conservado", parsed_sym);
+                        // El recibo es una propuesta. Sólo el fill asociado aporta identidad y comisión.
+                        if entrada_cierre.is_none() {
+                            telemetry_engine::telemetry_err!("[CLOSE ACCOUNTING] {} sin recibo atribuible, pendiente de conciliación", parsed_sym);
                         }
-                        total_net_pnl += net;
-                        total_trades += 1;
-                        if net > 0.0 { total_wins += 1; }
-                        last_real_core_close_ms.insert(parsed_sym.to_string(), ev_close_ms);
-
-                        let roi_post_fees = if (qty * current_price) > 0.0 { (net / (qty * current_price)) * 100.0 } else { 0.0 };
-                        telemetry!("🛑 [CONTINUOUS CORE] CLOSE HIT! Gross PnL: {:?} | Net PnL: {:.4} | ROI Post-Fees: {:.4}%", accounting.map(|a| a.gross_pnl), net, roi_post_fees);
-                        let _ = db_tx.try_send((unified_cap, 0.0));
-                        let ml_prob = engine_real.arena.coins[coin_id].ml_prob.load(Ordering::Relaxed);
-                        let _ = loop_telemetry_tx.send(telemetry_server::TelemetryEvent::TradeClosed {
-                            coin_id,
-                            trade_type: "CONTINUOUS".to_string(),
-                            pnl: net,
-                            roi_pct: roi_post_fees,
-                            duration_ms: 0,
-                            ml_prob,
-                        });
-                        } // fin dedup B3.7
 
                         // FIX #590 + X-008 (REHAB-3): despacho de cierre con
                         // protocolo CORRECTO — CERRAR PRIMERO, purgar brackets
@@ -9168,15 +9218,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     return;
                                 }
                             };
-                            let close_res = exec_clone
-                                .load()
-                                .execute_reduce_only_market_with_reconciliation(
-                                    &parsed_sym_str,
-                                    is_long_close,
-                                    qty,
-                                    sym_filter.step_size,
-                                )
-                                .await;
+                            let ejecutor = exec_clone.load();
+                            let orden = ejecutor.execute_reduce_only_market_with_reconciliation(
+                                &parsed_sym_str, is_long_close, qty, sym_filter.step_size,
+                            );
+                            let close_res = execution_engine::order_registry::CIERRE_LOCAL
+                                .scope(entrada_cierre, orden).await;
                             match close_res {
                                 Ok(()) => {
                                     // Posición plana en el exchange: purgar los
@@ -9957,6 +10004,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         final_is_long,
                                         ejecutada.min(final_qty.abs()),
                                         reserve_entry_price,
+                                        None,
                                     );
                                     if order_tp_price <= 0.0 || order_sl_price <= 0.0 {
                                         quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
@@ -10137,6 +10185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         final_is_long,
                                                         cantidad_llenada,
                                                         reserve_entry_price,
+                                                        Some(&base_id),
                                                     );
                                                     break;
                                                 }
@@ -10184,6 +10233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 final_is_long,
                                                 cantidad_llenada,
                                                 reserve_entry_price,
+                                                None,
                                             );
                                             quantum_arena::protection_health::mark_dirty();
                                         } else if !oco_success {
@@ -10581,7 +10631,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     telemetry_server::telemetry_log!("[SHUTDOWN] Sin pico valido en la corrida, no se guardo.");
                 }
             }
-            let _ = recibo.registrar("guardar envolvente Kelly", persist_kelly_envelope(&risk_envelope));
+            let _ = recibo.registrar("guardar envolvente Kelly", persist_kelly_envelope(&risk_envelope, &cierres));
             recibo.confirmar("drenar diario de posicion", drenar_diario_de_posicion());
             recibo.confirmar("drenar traumas", metacortex_engine::immune_system::drenar_traumas());
             recibo.confirmar(
@@ -11679,6 +11729,92 @@ mod tests {
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
 
+    fn ejecucion(
+        orden: u64,
+        operacion: u64,
+        ms: u64,
+    ) -> execution_engine::trade_accounting::BracketClose {
+        execution_engine::trade_accounting::BracketClose {
+            symbol: "XUSDT".into(),
+            ts_ms: ms,
+            id_orden: orden,
+            id_operacion: operacion,
+            trigger: "TP",
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn una_orden_llena_en_trozos_es_una_sola_operacion() {
+        let cero = std::time::Instant::now();
+        let en = |s: u64| cero + std::time::Duration::from_secs(s);
+        let mut o = CierresPorOrden::default();
+        let mut c = ejecucion(7, 1, 0);
+        for (i, neto) in [0.3, -0.1].into_iter().enumerate() {
+            c.id_operacion = i as u64;
+            o.suma(&c, neto, en(0));
+        }
+        let mut otra = ejecucion(8, 9, 0);
+        otra.trigger = "CORE";
+        otra.orden_llena = true;
+        o.suma(&otra, -0.5, en(1));
+        assert_eq!(o.acabadas(en(1)), [(-0.5, "CORE")], "la 7 sigue abierta");
+        c.orden_llena = true;
+        o.suma(&c, 0.2, en(30));
+        let [(neto, motivo)] = o.acabadas(en(30))[..] else {
+            panic!("tenía que salir una")
+        };
+        assert!((neto - 0.4).abs() < 1e-12 && motivo == "TP");
+        // Un resto que no llega cuenta al minuto de la última ejecución, y una sola vez.
+        c.orden_llena = false;
+        o.suma(&c, 0.1, en(100));
+        assert!(o.acabadas(en(159)).is_empty());
+        assert_eq!(o.acabadas(en(160)), [(0.1, "TP")]);
+        assert!(o.acabadas(en(999)).is_empty());
+        // Sin número de orden, cada ejecución va sola.
+        let sola = ejecucion(0, 0, 5);
+        o.suma(&sola, 1.0, en(200));
+        o.suma(&sola, 2.0, en(200));
+        assert_eq!(o.acabadas(en(200)).len(), 2);
+    }
+
+    #[test]
+    fn cuentas_dos_rutas_a_un_ms_y_reenvio_a_5001_en_ambos_ordenes() {
+        let a = ejecucion(7, 10, 10_000);
+        let mut b = ejecucion(8, 11, 10_001);
+        b.trigger = "CORE";
+        for par in [[&a, &b], [&b, &a]] {
+            let mut vistos = CierresContados::default();
+            assert!(vistos.admitir(par[0]));
+            assert!(vistos.admitir(par[1]));
+            let mut copia = ejecucion(7, 10, 15_001);
+            copia.trigger = "CORE";
+            assert!(!vistos.admitir(&copia));
+        }
+    }
+
+    #[test]
+    fn cuentas_parciales_y_reinicio_conservan_la_clave_completa() {
+        let mut vistos = CierresContados::default();
+        assert!(vistos.admitir(&ejecucion(7, 10, 1)));
+        assert!(vistos.admitir(&ejecucion(7, 11, 1)));
+        assert!(vistos.admitir(&ejecucion(8, 10, 1)));
+        let mut otro = ejecucion(7, 10, 1);
+        otro.symbol = "YUSDT".into();
+        assert!(vistos.admitir(&otro));
+        let guardado = serde_json::to_value(&vistos).unwrap();
+        let mut tras_reinicio: CierresContados = serde_json::from_value(guardado).unwrap();
+        assert!(!tras_reinicio.admitir(&ejecucion(7, 10, 50_000)));
+    }
+
+    #[test]
+    fn cuentas_solo_sin_identidad_se_usa_la_ventana_inclusiva() {
+        let mut vistos = CierresContados::default();
+        assert!(vistos.admitir(&ejecucion(7, 0, 10_000)));
+        assert!(!vistos.admitir(&ejecucion(0, 12, 15_000)));
+        assert!(vistos.admitir(&ejecucion(7, 0, 15_001)));
+        assert!(vistos.admitir(&ejecucion(7, 12, 15_001)));
+    }
     #[test]
     fn veto_rearme_latencia_con_candado_tardio() {
         use std::cell::Cell;
@@ -12814,7 +12950,16 @@ mod tests {
             .confirmar_llenado(&arena, Some(0.4))
             .expect("la reserva propia confirma su llenado parcial");
 
-        anotar_diario_de_posicion_en(&ruta, &arena, &reserva, &symbol, true, 0.4, 100.0);
+        anotar_diario_de_posicion_en(
+            &ruta,
+            &arena,
+            &reserva,
+            &symbol,
+            true,
+            0.4,
+            100.0,
+            Some("oco"),
+        );
         // PARCHE r1: el diario se escribe en el hilo de fondo; el drenado
         // espera el ack del escritor antes de leer el archivo.
         assert!(drenar_diario_de_posicion());
@@ -12824,6 +12969,9 @@ mod tests {
             serde_json::from_str(contenido.lines().next().expect("una línea de diario"))
                 .expect("diario JSON válido");
         assert_eq!(registro["qty"].as_f64(), Some(0.4));
+        assert_eq!(registro["oco"], "oco");
+        assert_eq!(registro["reserva"][1], reserva.generation);
+        assert_eq!(registro["comision_usdt"], 0.1);
         assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
         assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
     }
@@ -12860,6 +13008,7 @@ mod tests {
                 true,
                 0.4,
                 100.0 + i as f64,
+                None,
             );
         }
         assert!(
@@ -13527,10 +13676,16 @@ mod tests {
                 tramo("if envelope_n < 30.0 {", "} else if operable {").contains("contar_bootstrap(&CONTADORES_DEMO, operable)"),
                 "en la rama bootstrap, con el operable de max_leverage_spectral"
             );
-            let bracket = tramo("if core_ts > 0\n", "🎯 [BRACKET CLOSE]");
-            let (suprimida, contabilizada) = bracket.split_once("} else {").unwrap();
-            assert!(suprimida.contains("ya contabilizado por cierre del core"));
-            assert!(!suprimida.contains("contar_"), "el bracket suprimido no suma");
+            let bracket = tramo(
+                "if !Arc::make_mut(&mut cierres).admitir(&bc) {",
+                "if !is_trading_allowed {",
+            );
+            let (suprimida, contabilizada) = bracket.split_once("continue;").unwrap();
+            assert!(!suprimida.contains("suma(") && !suprimida.contains("contar_"));
+            // Se suma por orden y se aprende de la orden entera, no de cada trozo.
+            let (trozos, contabilizada) = contabilizada.split_once("por_orden.acabadas(").unwrap();
+            assert!(trozos.contains("por_orden.suma(&bc, net_bc,"));
+            assert!(!trozos.contains("record_net_pnl") && !trozos.contains("contar_"));
             let neto = contabilizada.find("risk_envelope.record_net_pnl(net_bc);").unwrap();
             let cuenta = contabilizada.find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)").unwrap();
             assert!(neto < cuenta, "se cuenta donde el cierre se contabiliza");
