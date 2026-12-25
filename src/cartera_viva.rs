@@ -32,6 +32,20 @@ use std::{
 use strategy_core::cartera_seis::{con_banda, Seis, Serie, HORAS, PASO};
 use tokio::task::JoinSet;
 
+// Con el disco lleno, los de la biblioteca abortan el programa y dejarían posiciones sin vigilar.
+macro_rules! println {
+    ($($x:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($x)*);
+    }};
+}
+macro_rules! eprintln {
+    ($($x:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($x)*);
+    }};
+}
+
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
 type Abiertas = BTreeMap<u64, String>;
@@ -57,10 +71,12 @@ const ORDEN: &str = "/fapi/v1/order";
 const CUENTA: &str = "/fapi/v2/account";
 const POSICIONES: &str = "/fapi/v2/positionRisk";
 const ABIERTAS: &str = "/fapi/v1/openOrders";
+const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
 
 /// La referencia opcional es (día UTC desde Unix, patrimonio USDT al abrir ese día).
 /// Sólo se utiliza si no existe referencia persistida para ese día.
+#[derive(Clone, Copy)]
 pub struct Configuracion<'a> {
     pub activa: bool,
     pub base: &'a str,
@@ -119,6 +135,15 @@ impl Creible for Cotizacion {
 
     fn creible(&self, real: f64) -> bool {
         self.estrecho() && ((self.compra + self.venta) * 0.5 / real - 1.0).abs() <= LEJOS_DEL_REAL
+    }
+}
+
+impl Reglas {
+    /// Todo lo que se puede comprar por partes se puede cerrar por partes: un solo paso, y desde uno.
+    fn sin_restos(&self) -> bool {
+        [self.limite, self.mercado]
+            .iter()
+            .all(|f| f.step_size == self.limite.step_size && f.min_qty <= f.step_size)
     }
 }
 
@@ -224,9 +249,9 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
         }
         let s = simbolo(v)?;
         let r = match reglas(v) {
-            // Si el lote a mercado es menor que el de límite, un resto de dos unidades no se podría cerrar.
-            Ok(r) if r.limite.step_size != r.mercado.step_size => {
-                println!("CATALOGO se salta {s}: un lote para límite y otro para mercado");
+            // Un llenado a medias dejaría un resto que ninguna orden puede cerrar.
+            Ok(r) if !r.sin_restos() => {
+                println!("CATALOGO se salta {s}: su lote mínimo es mayor que su paso");
                 continue;
             }
             Ok(r) => r,
@@ -589,9 +614,6 @@ struct Registro {
     diario: Diario,
     siguiente: u64,
     pendientes: Abiertas,
-    /// La cuenta tenía dos posiciones por moneda: al terminar se le devuelve.
-    #[serde(default)]
-    doble: bool,
 }
 
 impl Registro {
@@ -603,7 +625,6 @@ impl Registro {
                 diario: Diario::default(),
                 siguiente: 1,
                 pendientes: Abiertas::new(),
-                doble: false,
             },
             Err(e) => return Err(format!("lectura del estado: {e}")),
         };
@@ -658,6 +679,19 @@ fn propias(datos: &Value) -> Resultado<Abiertas> {
     Ok(salida)
 }
 
+/// Nunca abre un lado sin haber cerrado el otro. Si aun así aparecen los dos, cuenta el mayor: al
+/// cerrarlo, la lectura siguiente enseña el que queda.
+fn una_por_moneda(abiertas: impl IntoIterator<Item = (String, f64)>) -> Mapa<f64> {
+    let mut m = Mapa::new();
+    for (s, q) in abiertas {
+        let actual = m.entry(s).or_insert(q);
+        if q.abs() > actual.abs() {
+            *actual = q;
+        }
+    }
+    m
+}
+
 fn leer_cuenta(texto: &str) -> Resultado<Cuenta> {
     let (_, lectura) = parse_account_lectura(texto)?;
     if let Some(e) = lectura.rechazo_arranque {
@@ -667,23 +701,25 @@ fn leer_cuenta(texto: &str) -> Resultado<Cuenta> {
     if !patrimonio.is_finite() {
         return Err("patrimonio inválido".into());
     }
-    let mut posiciones = Mapa::new();
+    let mut abiertas = Vec::new();
     let todas = lectura.posiciones.ok_or("faltan posiciones")?;
     if todas.is_empty() {
         return Err("cuenta V2 sin filas de posición".into());
     }
     for ((s, lado), fila) in todas {
-        if lado != "BOTH" {
-            return Err("se requiere cuenta unidireccional".into());
-        }
-        match fila.dato {
-            DatoPosicion::Abierta { cantidad, .. } => {
-                posiciones.insert(s, cantidad);
+        match (lado.as_str(), fila.dato) {
+            ("LONG", DatoPosicion::Abierta { cantidad, .. }) if cantidad > 0.0 => {
+                abiertas.push((s, cantidad));
             }
-            DatoPosicion::Cerrada => {}
-            DatoPosicion::Invalida => return Err("posición incompleta".into()),
+            ("SHORT", DatoPosicion::Abierta { cantidad, .. }) if cantidad < 0.0 => {
+                abiertas.push((s, cantidad));
+            }
+            ("LONG" | "SHORT", DatoPosicion::Cerrada) => {}
+            ("BOTH", _) => return Err("la cuenta ya no lleva dos lados por moneda".into()),
+            _ => return Err("posición incompleta".into()),
         }
     }
+    let posiciones = una_por_moneda(abiertas);
     Ok(Cuenta {
         patrimonio,
         posiciones,
@@ -875,9 +911,7 @@ impl Ronda {
             precios.push(c);
         }
         // Sin libro, `quiere` no pone nada en esa moneda. Si faltan muchos, lo raro es la bolsa.
-        let sin_libro = (self.nombres.iter())
-            .filter(|s| !libros.contains_key(*s))
-            .count();
+        let sin_libro = precios.iter().filter(|c| c.compra.is_nan()).count();
         let incompleto = sin_libro * 5 > self.nombres.len();
         self.mesa
             .segundo(ahora, &precios, &notas, freno || incompleto)
@@ -900,6 +934,21 @@ fn lado_api(lado: Lado) -> &'static str {
     }
 }
 
+/// Comprar abre un largo o cierra un corto; vender, al revés. Con dos lados por moneda, `reduceOnly` no
+/// se puede mandar: es el lado el que impide que un cierre abra nada.
+fn pierna(lado: Lado, solo_reduce: bool) -> &'static str {
+    match (lado, solo_reduce) {
+        (Lado::Compra, false) | (Lado::Venta, true) => "LONG",
+        (Lado::Venta, false) | (Lado::Compra, true) => "SHORT",
+    }
+}
+
+fn cierra(consulta: &str) -> bool {
+    let trae = |x: &str| consulta.split('&').any(|p| p == x);
+    (trae("side=SELL") && trae("positionSide=LONG"))
+        || (trae("side=BUY") && trae("positionSide=SHORT"))
+}
+
 fn codificar(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -915,7 +964,7 @@ struct Pedido {
 
 impl Pedido {
     fn no_abre(&self) -> bool {
-        self.metodo != Metodo::Post || self.consulta.contains("&reduceOnly=true")
+        self.metodo != Metodo::Post || cierra(&self.consulta)
     }
 
     fn puede_salir(&self, decision: u64, ahora: u64, libro: Option<Cotizacion>) -> bool {
@@ -1004,7 +1053,10 @@ impl Pedido {
         if precio.is_none() {
             consulta.push_str(&format!("&type={}", api::ORDER_TYPE_MARKET));
         }
-        consulta.push_str(&format!("&quantity={texto}&reduceOnly={solo_reduce}"));
+        consulta.push_str(&format!(
+            "&quantity={texto}&positionSide={}",
+            pierna(lado, solo_reduce)
+        ));
         Ok(Self {
             metodo: Metodo::Post,
             simbolo: s.into(),
@@ -1165,7 +1217,7 @@ impl Peticion {
 
     fn privada(metodo: Metodo, ruta: &'static str, consulta: String) -> Resultado<Self> {
         let coste = coste_de_firma(metodo, ruta, ruta == ORDEN).map_err(|e| e.to_string())?;
-        let prioridad = if metodo == Metodo::Post && !consulta.contains("&reduceOnly=true") {
+        let prioridad = if metodo == Metodo::Post && !cierra(&consulta) {
             CallPriority::Alta
         } else {
             CallPriority::Critica
@@ -1376,50 +1428,52 @@ impl Testnet {
         Ok(cuerpo)
     }
 
-    /// El bot principal deja la cuenta con dos posiciones por moneda, larga y corta. Esta pieza lleva una.
-    /// Binance no deja cambiarlo si hay algo abierto, así que nunca toca posiciones de otro.
-    /// Al terminar se deja como estaba.
-    async fn doble(&self) -> Resultado<bool> {
-        let v: Option<Value> = serde_json::from_str(&self.privada(MODO).await?).ok();
-        v.and_then(|v| v["dualSidePosition"].as_bool())
-            .ok_or_else(|| "modo de posición ilegible".into())
-    }
-
-    async fn poner_modo(&self, doble: bool) -> Resultado<()> {
-        if self.doble().await? == doble {
+    /// El bot principal necesita la cuenta con dos lados por moneda y no lo pone él. Aquí se usa igual, y
+    /// así se queda.
+    async fn dos_lados(&self) -> Resultado<()> {
+        let doble = |t: String| -> Resultado<bool> {
+            let v: Option<Value> = serde_json::from_str(&t).ok();
+            v.and_then(|v| v["dualSidePosition"].as_bool())
+                .ok_or_else(|| "modo de posición ilegible".into())
+        };
+        if doble(self.privada(MODO).await?)? {
             return Ok(());
         }
-        let cambio = format!("dualSidePosition={doble}");
+        let cambio = "dualSidePosition=true".to_owned();
         self.leer(Peticion::privada(Metodo::Post, MODO, cambio)?)
             .await?;
-        if self.doble().await? != doble {
-            return Err("la cuenta no cambia de modo".into());
+        if !doble(self.privada(MODO).await?)? {
+            return Err("la cuenta sigue con un solo lado por moneda".into());
         }
-        println!("MODO dos posiciones por moneda: {doble}");
+        println!("MODO dos lados por moneda");
         Ok(())
     }
 
     /// La cuenta es para esta pieza sola. Una orden de otro puede abrir algo cuando ya no mira nadie.
     async fn sin_ajenas(&self) -> Resultado<()> {
-        let texto = self.privada(ABIERTAS).await?;
-        let v: Value = serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?;
-        match filas(&v)?.len() - propias(&v)?.len() {
+        let mut n = 0;
+        for ruta in [ABIERTAS, CONDICIONALES] {
+            let v: Value = serde_json::from_str(&self.privada(ruta).await?)
+                .map_err(|_| format!("{ruta} ilegible"))?;
+            n += filas(&v)?.len();
+            if ruta == ABIERTAS {
+                n -= propias(&v)?.len();
+            }
+        }
+        match n {
             0 => Ok(()),
             n => Err(format!("hay {n} órdenes de otro en la cuenta")),
         }
     }
 
-    /// Mira otra vez, ya parada: ni posiciones, ni órdenes de nadie, y el modo que tenía.
-    async fn despedir(&self, doble: bool) -> Resultado<()> {
+    /// Mira otra vez, ya parada: ni posiciones, ni órdenes de nadie, y los dos lados puestos.
+    async fn despedir(&self) -> Resultado<()> {
         self.datos(Dato::Hora).await?;
-        self.sin_ajenas().await?;
         if !self.abiertas().await?.is_empty() || !self.cuenta(true).await?.posiciones.is_empty() {
             return Err("quedan órdenes o posiciones".into());
         }
-        if doble {
-            self.poner_modo(true).await?;
-        }
-        Ok(())
+        self.sin_ajenas().await?;
+        self.dos_lados().await
     }
 
     async fn privada(&self, ruta: &'static str) -> Resultado<String> {
@@ -1465,10 +1519,9 @@ impl Bolsa for Testnet {
         let cuenta = leer_cuenta(&self.privada(CUENTA).await?)?;
         if contrastar {
             let riesgo = parse_active_positions(&self.privada(POSICIONES).await?)?;
-            let reales: Mapa<_> = riesgo
-                .into_iter()
-                .map(|p| (p.symbol, if p.is_long { p.qty } else { -p.qty }))
-                .collect();
+            let reales = una_por_moneda(
+                (riesgo.into_iter()).map(|p| (p.symbol, if p.is_long { p.qty } else { -p.qty })),
+            );
             if reales != cuenta.posiciones {
                 return Err("cuenta y positionRisk discrepan".into());
             }
@@ -1665,6 +1718,13 @@ impl Motor {
             Ok(Respuesta::Ausente | Respuesta::SinTurno | Respuesta::Rechazada(_)) | Err(_) => {
                 v.paso = Paso::Preguntar
             }
+        }
+    }
+
+    fn preguntar_todo(&mut self) {
+        for v in self.seguimiento.values_mut().filter(|v| v.en_vuelo) {
+            v.en_vuelo = false;
+            v.paso = Paso::Preguntar;
         }
     }
 
@@ -1972,25 +2032,20 @@ pub async fn ejecutar(
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
     let mut registro = Registro::leer(config.estado, cuenta)?;
     b.datos(Dato::Hora).await?;
+    // Un número que se usó y no llegó al disco no se repite, aunque falle la primera lista de órdenes.
+    registro.adoptar(&Abiertas::new(), b.ahora())?;
     b.sin_ajenas().await?;
-    if b.doble().await? {
-        // Primero se apunta: si el cambio entra y la respuesta se pierde, al terminar se devuelve igual.
-        registro.doble = true;
-        registro.guardar(config.estado)?;
-        b.poner_modo(false).await?;
-    }
-    let doble = registro.doble;
-    vigilar(Arc::clone(&b), Arc::new(seis.clone()), registro, config).await?;
-    let mut intentos = 0;
-    while let Err(e) = b.despedir(doble).await {
-        eprintln!("sin despedir: {e}");
-        intentos += 1;
-        if intentos == 24 {
-            return Err(e);
+    b.dos_lados().await?;
+    let seis = Arc::new(seis.clone());
+    loop {
+        registro = vigilar(Arc::clone(&b), Arc::clone(&seis), registro, config).await?;
+        match b.despedir().await {
+            Ok(()) => return Ok(()),
+            // Si la última mirada enseña algo, se vuelve a vigilar y se cierra. Nunca se va sin más.
+            Err(e) => eprintln!("sin despedir: {e}"),
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    Ok(())
 }
 
 type Calculo = (Mapa<Historia>, Resultado<Objetivo>);
@@ -2001,8 +2056,11 @@ async fn vigilar<B: Bolsa>(
     seis: Arc<Seis>,
     registro: Registro,
     config: Configuracion<'_>,
-) -> Resultado<()> {
-    b.datos(Dato::Hora).await?;
+) -> Resultado<Registro> {
+    while let Err(e) = b.datos(Dato::Hora).await {
+        eprintln!("sin hora de Binance: {e}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     let origen = Instant::now();
     let mut guardado = registro.clone();
     let mut motor = Motor::nuevo(registro, b.ahora());
@@ -2025,7 +2083,13 @@ async fn vigilar<B: Bolsa>(
     loop {
         pulso.tick().await;
         while let Some(fin) = envios.try_join_next() {
-            let (p, respuesta) = fin.map_err(|_| "se interrumpió un envío pendiente")?;
+            let Ok((p, respuesta)) = fin else {
+                eprintln!(
+                    "se interrumpió un envío: se pregunta por todos los que estaban en camino"
+                );
+                motor.preguntar_todo();
+                continue;
+            };
             if let Err(e) = &respuesta {
                 eprintln!("{} {}: {e}", p.simbolo, p.id);
             }
@@ -2040,7 +2104,8 @@ async fn vigilar<B: Bolsa>(
             motor.respuesta(&p, respuesta, origen.elapsed().as_millis() as u64);
         }
         if let Some(fin) = calculos.try_join_next() {
-            let (actualizada, resultado) = fin.map_err(|_| "se interrumpió el cálculo")?;
+            let (actualizada, resultado) =
+                fin.unwrap_or_else(|_| (Mapa::new(), Err("se interrumpió el cálculo".into())));
             cache = actualizada;
             match resultado {
                 Ok(o) => {
@@ -2091,10 +2156,13 @@ async fn vigilar<B: Bolsa>(
         }
         if (!iniciada || motor.revisar_abiertas()) && Instant::now() >= consultar_abiertas {
             match b.abiertas().await {
-                Ok(abiertas) => {
-                    motor.confirmar(&abiertas, b.ahora())?;
-                    iniciada = true;
-                }
+                Ok(abiertas) => match motor.confirmar(&abiertas, b.ahora()) {
+                    Ok(()) => iniciada = true,
+                    Err(e) => {
+                        eprintln!("órdenes sin conciliar: {e}");
+                        iniciada = false;
+                    }
+                },
                 Err(e) => {
                     eprintln!("órdenes sin conciliar: {e}");
                     iniciada = false;
@@ -2148,11 +2216,11 @@ async fn vigilar<B: Bolsa>(
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
-                return Ok(());
+                return Ok(motor.registro);
             }
             motor.registro.diario.liquidando = true;
         }
-        let mut pedidos = motor.decidir(Foto {
+        let decision = motor.decidir(Foto {
             ahora,
             cuenta: cuenta.as_ref(),
             objetivo: objetivo.as_ref(),
@@ -2160,7 +2228,12 @@ async fn vigilar<B: Bolsa>(
             libros: &libros,
             referencia: config.referencia,
             confiable,
-        })?;
+        });
+        let mut pedidos = decision.unwrap_or_else(|e| {
+            eprintln!("sin decisión: {e}");
+            motor.registro.diario.liquidando = true;
+            Vec::new()
+        });
         if guardado != motor.registro {
             match motor.registro.guardar(config.estado) {
                 Ok(()) => guardado = motor.registro.clone(),
@@ -2276,7 +2349,6 @@ mod pruebas {
                 diario: Diario::default(),
                 siguiente: 7,
                 pendientes: Abiertas::new(),
-                doble: false,
             },
             T,
         );
@@ -2311,7 +2383,7 @@ mod pruebas {
         let c = leer_cuenta(
             r#"{
             "assets":[{"asset":"USDT","walletBalance":"1010","unrealizedProfit":"-10"}],
-            "positions":[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.90",
+            "positions":[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.90",
                           "unrealizedProfit":"-10"}]
         }"#,
         )
@@ -2427,7 +2499,7 @@ mod pruebas {
         let v = prueba(0.0509);
         let p = Pedido::de_mesa(S, v[0], Some(reglas_prueba())).unwrap();
         assert_eq!(p.esperado, Some((Lado::Compra, 0.05)));
-        assert!(p.consulta.contains("quantity=0.050&reduceOnly=false"));
+        assert!(p.consulta.contains("quantity=0.050&positionSide=LONG"));
     }
 
     #[test]
@@ -2497,8 +2569,8 @@ mod pruebas {
 
     /// Prueba de mutación. Debe caer si se quita solo_reduce del mandato O del texto firmado.
     #[test]
-    fn el_cierre_del_freno_llega_al_cable_con_reduce_only() {
-        for (cantidad, lado) in [(0.02, "SELL"), (-0.02, "BUY")] {
+    fn el_cierre_del_freno_llega_al_cable_del_lado_que_cierra() {
+        for (cantidad, lado, pierna) in [(0.02, "SELL", "LONG"), (-0.02, "BUY", "SHORT")] {
             let mut m = motor();
             let c = cuenta(cantidad, 949.0);
             let p = paso(&mut m, T, &c, None);
@@ -2510,7 +2582,8 @@ mod pruebas {
             assert_eq!(q["type"], "MARKET");
             assert_eq!(q["side"], lado);
             assert_eq!(q["quantity"], "0.020");
-            assert_eq!(q.get("reduceOnly").map(String::as_str), Some("true"));
+            assert!(!q.contains_key("reduceOnly"));
+            assert_eq!(q["positionSide"], pierna);
             m.respuesta(&p[0], Err("respuesta perdida".into()), T);
             let v = paso(&mut m, T + 1000, &c, Some(&objetivo()));
             assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p[0].id));
@@ -2541,7 +2614,7 @@ mod pruebas {
         );
         let c = paso(&mut m, T + 2000, &cuenta(0.15, 1001.0), Some(&objetivo()));
         assert_eq!(c[0].esperado, Some((Lado::Venta, 0.15)));
-        assert!(c[0].consulta.contains("&reduceOnly=true"));
+        assert!(cierra(&c[0].consulta));
     }
 
     #[test]
@@ -2862,7 +2935,8 @@ mod pruebas {
         assert!(paso(&mut m, T + 1000, &cuenta(0.0, INICIO), Some(&objetivo())).is_empty());
         let v = paso(&mut m, T + 2000, &cuenta(-0.15, INICIO), Some(&objetivo()));
         assert_eq!(v[0].esperado, Some((Lado::Compra, 0.15)));
-        assert!(v[0].consulta.contains("quantity=0.150&reduceOnly=true"));
+        assert!(v[0].consulta.contains("side=BUY"));
+        assert!(v[0].consulta.contains("quantity=0.150&positionSide=SHORT"));
     }
 
     /// Seis monedas con objetivo; las que se digan se quedan sin libro o sin cotizar.
@@ -2972,6 +3046,62 @@ mod pruebas {
     }
 
     #[test]
+    fn cada_orden_dice_su_lado_y_un_cierre_no_puede_abrir() {
+        for (lado, reduce, texto) in [
+            (Lado::Compra, false, "side=BUY&positionSide=LONG"),
+            (Lado::Compra, true, "side=BUY&positionSide=SHORT"),
+            (Lado::Venta, false, "side=SELL&positionSide=SHORT"),
+            (Lado::Venta, true, "side=SELL&positionSide=LONG"),
+        ] {
+            let m = Mandato::Poner {
+                moneda: 0,
+                id: 7,
+                lado,
+                cantidad: 0.5,
+                precio: 100.0,
+                solo_reduce: reduce,
+            };
+            let p = Pedido::de_mesa(S, m, Some(reglas_prueba())).unwrap();
+            let q: Vec<_> = p.consulta.split('&').collect();
+            assert!(texto.split('&').all(|x| q.contains(&x)), "{}", p.consulta);
+            assert!(!p.consulta.contains("reduceOnly"));
+            assert_eq!(p.no_abre(), reduce);
+        }
+    }
+
+    #[test]
+    fn lee_los_dos_lados_y_rechaza_la_cuenta_de_uno() {
+        let leer = |filas: &str| {
+            leer_cuenta(&format!(
+                r#"{{"assets":[{{"asset":"USDT","walletBalance":"10","unrealizedProfit":"0"}}],
+                "positions":[{filas}]}}"#
+            ))
+        };
+        let fila = |lado: &str, q: &str| {
+            format!(
+                r#"{{"symbol":"BTCUSDT","positionSide":"{lado}","positionAmt":"{q}","unrealizedProfit":"0"}}"#
+            )
+        };
+        let dos = |l: &str, s: &str| leer(&format!("{},{}", fila("LONG", l), fila("SHORT", s)));
+        assert_eq!(dos("0", "0").unwrap().posiciones.len(), 0);
+        assert_eq!(dos("0.9", "0").unwrap().posiciones[S], 0.9);
+        assert_eq!(dos("0", "-0.4").unwrap().posiciones[S], -0.4);
+        // Los dos a la vez: primero el mayor, y la lectura siguiente enseña el otro.
+        assert_eq!(dos("0.3", "-0.4").unwrap().posiciones[S], -0.4);
+        assert!(dos("-0.9", "0").is_err());
+        assert!(leer(&fila("BOTH", "0")).is_err());
+    }
+
+    #[test]
+    fn un_envio_interrumpido_se_pregunta_en_vez_de_olvidarse() {
+        let mut m = motor();
+        let p = primero(&mut m);
+        m.preguntar_todo();
+        let v = paso(&mut m, T + 1000, &cuenta(0.0, INICIO), Some(&objetivo()));
+        assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p.id));
+    }
+
+    #[test]
     fn un_libro_que_se_va_despues_de_decidir_no_recibe_ordenes() {
         for (compra, venta, sale) in [
             (100.0, 101.0, 1), // hueco del 1 % justo y a medio punto del precio real
@@ -3010,20 +3140,23 @@ mod pruebas {
         assert!(interpretar(&p, 400, cuerpo).is_err());
     }
 
-    fn contrato(s: &str, paso: &str, mercado: &str) -> Value {
+    fn contrato(s: &str, paso: &str, mercado: &str, minimo: &str) -> Value {
         json!({"symbol":s,"status":"TRADING","contractType":"PERPETUAL","quoteAsset":"USDT",
             "marginAsset":"USDT","underlyingType":"COIN","onboardDate":0,"filters":[
             {"filterType":"PRICE_FILTER","tickSize":"0.01","minPrice":"0.01","maxPrice":"100000"},
-            {"filterType":"LOT_SIZE","stepSize":paso,"minQty":paso,"maxQty":"1000"},
+            {"filterType":"LOT_SIZE","stepSize":paso,"minQty":minimo,"maxQty":"1000"},
             {"filterType":"MARKET_LOT_SIZE","stepSize":mercado,"minQty":mercado,"maxQty":"1000"},
             {"filterType":"MIN_NOTIONAL","notional":"5"}]})
     }
 
-    /// En la foto del 24 de diciembre sólo ARK los tiene distintos: 3 y 1.
+    /// En la foto del 24 de diciembre: ARK tiene dos lotes, 3 y 1, y SPELL pide 100 de golpe con paso 1.
     #[test]
-    fn con_dos_lotes_distintos_no_entra() {
-        let c =
-            catalogo(&json!({"symbols":[contrato("ARKUSDT","3","1"),contrato(S,"0.001","0.001")]}));
+    fn lo_que_podria_dejar_un_resto_no_entra() {
+        let c = catalogo(&json!({"symbols":[
+            contrato("ARKUSDT", "3", "1", "3"),
+            contrato("SPELLUSDT", "1", "1", "100"),
+            contrato(S, "0.001", "0.001", "0")
+        ]}));
         assert_eq!(c.unwrap().keys().collect::<Vec<_>>(), [S]);
     }
 
@@ -3040,7 +3173,7 @@ mod pruebas {
         async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
             match dato {
                 Dato::Hora => Ok(json!({})),
-                Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001")]})),
+                Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001","0.001")]})),
                 _ => Err("sin mercado".into()),
             }
         }
@@ -3085,10 +3218,10 @@ mod pruebas {
             config,
         );
         let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
-        assert_eq!(fin.expect("no termina"), Ok(()));
+        assert!(fin.expect("no termina").is_ok());
         let v = b.enviadas.lock().unwrap();
         assert_eq!(v.len(), 1, "{v:?}");
-        assert!(v[0].contains("side=SELL") && v[0].contains("&quantity=0.900&reduceOnly=true"));
+        assert!(v[0].contains("side=SELL") && v[0].contains("&quantity=0.900&positionSide=LONG"));
         assert_eq!(*b.posicion.lock().unwrap(), 0.0);
     }
 
