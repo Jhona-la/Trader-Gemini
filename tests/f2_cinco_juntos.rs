@@ -120,6 +120,10 @@ fn verificar_cableado() {
         "letclose_qty=matchentry_executor.fetch_position_risk().await",
         "execute_reduce_only_market_with_reconciliation(&parsed_sym_str,is_long_close,close_qty,",
         "ifclose_res.is_ok(){ifletErr(ce)=entry_executor.cancel_position_oco_orders(",
+        // El stop que caería detrás de la liquidación: se revisa antes de mandarlo y, con otro precio, va suelto
+        "letrevisar_alta=control_alta.reponer&&!entry_executor.usa_objetivo_paciente();",
+        "matchalta.stop_inicial(dual,order_sl_price,dyn_tick_size){Ok(precio)=>marca=precio,",
+        "ifletSome(precio)=marca{",
     ] {
         assert!(fuente.contains(ancla), "revisar contrato privado del host: {ancla}");
     }

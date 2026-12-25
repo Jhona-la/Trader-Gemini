@@ -675,6 +675,17 @@ impl<'a> PosicionAProteger<'a> {
     }
 }
 
+/// N34c: positionRisk puede tardar en enseñar una entrada recién llenada. Si la auditoría que sigue tampoco la ve, sin
+/// esto su protección esperaría a la de cada minuto.
+fn vuelve_a_mirar() {
+    tokio::spawn(async {
+        for _ in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            quantum_arena::protection_health::mark_dirty();
+        }
+    });
+}
+
 /// Las mejoras que se encienden por variable, tal como las ve este proceso. De una ruta sólo se dice que está.
 fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
     [
@@ -692,7 +703,11 @@ fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
     ]
     .map(|n| {
         let v = valor(n).filter(|v| !v.is_empty()).unwrap_or("no".into());
-        let v = if v.len() > 12 { "sí" } else { &v };
+        let v = if ["0", "1", "no", "voces"].contains(&v.as_str()) {
+            &v
+        } else {
+            "sí"
+        };
         format!("{}={v}", &n[3..])
     })
     .join(" ")
@@ -10669,14 +10684,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     // La bandera sucia hace que el vigilante
                                                     // audite en su disparo siguiente, no en la
                                                     // nominal. Si positionRisk sigue sin
-                                                    // mostrarla entonces, esa auditoría tampoco
-                                                    // la ve y la protección espera a la nominal
-                                                    // (N34c, abierto).
+                                                    // mostrarla entonces, se vuelve a mirar
+                                                    // tres veces en medio minuto (N34c).
                                                     telemetry_engine::telemetry!(
                                                         "✅ [OCO-SKIP] {} sin posición abierta en positionRisk antes de bracket retry {}/3 (cerrada o aún sin mostrar) — la audita el vigilante",
                                                         parsed_sym_str, retry
                                                     );
                                                     quantum_arena::protection_health::mark_dirty();
+                                                    vuelve_a_mirar();
                                                     oco_success = true; // no más retries
                                                     break;
                                                 }
@@ -10720,6 +10735,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                 parsed_sym_str, retry
                                                             );
                                                             quantum_arena::protection_health::mark_dirty();
+                                                            vuelve_a_mirar();
                                                             oco_success = true;
                                                             break;
                                                         }
@@ -12816,12 +12832,21 @@ mod tests {
         assert_eq!(o.acabadas(3), [(0.5, false)]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn una_entrada_que_no_se_ve_se_vuelve_a_mirar_en_medio_minuto() {
+        let antes = quantum_arena::protection_health::terminal_events_seen();
+        vuelve_a_mirar();
+        tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+        assert!(quantum_arena::protection_health::terminal_events_seen() >= antes + 3);
+    }
+
     #[test]
     fn el_arranque_dice_que_mejoras_estan_encendidas() {
         let dice = interruptores(|n| match n {
             "TG_FILTRO_IOC" => Some("1".into()),
             "TG_CONSENSO" => Some("voces".into()),
             "TG_DIRECCION_SEIS" => Some(r"C:\Users\alguien\direccion.json".into()),
+            "TG_PAREDES" => Some("p.json".into()),
             "TG_SIGMA_PREVISTA" => Some(String::new()),
             _ => None,
         });
@@ -12829,7 +12854,7 @@ mod tests {
             dice,
             "COBERTURA_VERIFICADA=no STOP_ANTES_DE_LIQUIDAR=no FILTRO_IOC=1 SIGMA_PREVISTA=no CONSENSO=voces \
              OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no KELLY_PRECIO_REAL=no PUERTA_LIBRO=no \
-             PAREDES=no"
+             PAREDES=sí"
         );
     }
 
