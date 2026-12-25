@@ -26,7 +26,7 @@ use signal_engine::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -114,7 +114,7 @@ impl Configuracion<'_> {
             return Err("el tamaño va de 1 a 5".into());
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
-        let choca = |otra| mismo_destino(Path::new(&direccion), otra);
+        let choca = |otra| se_pisan(Path::new(&direccion), otra);
         if !direccion.is_empty() && (choca(self.estado) || choca(self.alto)) {
             return Err("TG_DIRECCION_SEIS borraría el diario o pediría el alto".into());
         }
@@ -139,6 +139,16 @@ fn mismo_destino(a: &Path, b: &Path) -> bool {
         }
     };
     entero(a) == entero(b)
+}
+
+/// Cada uno se escribe primero en su `.tmp`: tampoco puede ser el del otro.
+fn se_pisan(a: &Path, b: &Path) -> bool {
+    let tmp = |r: &Path| {
+        let mut r = r.as_os_str().to_owned();
+        r.push(".tmp");
+        PathBuf::from(r)
+    };
+    mismo_destino(a, b) || mismo_destino(&tmp(a), b) || mismo_destino(a, &tmp(b))
 }
 
 /// Sólo se pisa otra dirección. `--mirar` no sabe dónde está el diario: un camino equivocado lo borraría.
@@ -2005,6 +2015,11 @@ impl Motor {
         Ok(self.programar(ahora, altas))
     }
 
+    /// ¿Descansa esta moneda tras un rechazo? Lo que cierra no espera nunca más de un minuto.
+    fn descansa(&self, s: &str, cierra: bool, ahora: u64) -> bool {
+        (self.castigo.get(s)).is_some_and(|c| !cierra || c.0 + CASTIGO_MS > ahora)
+    }
+
     fn programar(&mut self, ahora: u64, altas: Vec<(usize, Pedido)>) -> Vec<Pedido> {
         let ocupados = self.seguimiento.values().filter(|v| v.en_vuelo).count();
         let cupo = MAX_ENVIOS.saturating_sub(ocupados);
@@ -2036,7 +2051,7 @@ impl Motor {
         }
         for (i, p) in altas {
             if salida.len() == cupo
-                || self.castigo.contains_key(&p.simbolo)
+                || self.descansa(&p.simbolo, p.no_abre(), ahora)
                 || self.registro.pendientes.values().any(|s| s == &p.simbolo)
             {
                 // No encolar una cotización que quizá ya sea vieja al conseguir turno.
@@ -2065,12 +2080,9 @@ impl Motor {
             if ocupados >= MAX_ENVIOS {
                 break;
             }
-            // Lo que hay que cerrar no espera nunca más de un minuto.
-            let descansa = self
-                .castigo
-                .get(s)
-                .is_some_and(|c| c.0 + CASTIGO_MS > ahora);
-            if descansa || self.registro.pendientes.values().any(|otra| s == otra) {
+            if self.descansa(s, true, ahora)
+                || self.registro.pendientes.values().any(|otra| s == otra)
+            {
                 continue;
             }
             let id = self.registro.siguiente;
@@ -3470,6 +3482,15 @@ mod pruebas {
         });
         m.respuesta(&p, puesta, t - T);
         assert!(m.seguidas.is_empty());
+
+        // Lo que cierra no espera más de un minuto, aunque la moneda descanse media hora.
+        let mut m = motor();
+        m.castigo.insert(S.into(), (T, T + 32 * 60_000));
+        let mut salen = |ahora| {
+            let cierre = Pedido::cierre(S, 1.0, 99, Some(reglas_prueba())).unwrap();
+            m.programar(ahora, vec![(0, cierre)]).len()
+        };
+        assert_eq!((salen(T + 59_999), salen(T + 60_000)), (0, 1));
     }
 
     #[test]
@@ -3478,7 +3499,10 @@ mod pruebas {
         std::fs::create_dir_all(c.join("otra")).unwrap();
         let (diario, rodeo) = (c.join("estado.json"), c.join("otra/../estado.json"));
         assert!(mismo_destino(&diario, &rodeo) && mismo_destino(Path::new("x"), Path::new("./x")));
-        assert!(!mismo_destino(&diario, &c.join("alto")));
+        assert!(!mismo_destino(&diario, &c.join("alto")) && !se_pisan(&diario, &c.join("alto")));
+        assert!(
+            se_pisan(&c.join("a"), &c.join("a.tmp")) && se_pisan(&c.join("a.tmp"), &c.join("a"))
+        );
         assert_eq!(
             mismo_destino(&diario, &c.join("ESTADO.json")),
             cfg!(windows)
