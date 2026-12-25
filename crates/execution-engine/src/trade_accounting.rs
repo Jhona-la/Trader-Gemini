@@ -671,13 +671,19 @@ fn elegir_entrada(
         .or_else(diario)
 }
 
-/// La única posición abierta de ese lado, tal como la lleva el núcleo. Si no está o hay dos, nada: el diario
-/// podría traer una que ya se cerró, y Kelly aprendería el resultado de otra.
+/// La única posición abierta de ese lado, tal como la lleva el núcleo y con su compra ya hecha en Binance. Si no
+/// está, hay dos o todavía espera, nada: el diario podría traer una que ya se cerró, y Kelly aprendería el
+/// resultado de otra.
 pub fn entrada_abierta(
     posiciones: &quantum_arena::PositionManager,
     largo: bool,
 ) -> Option<EntradaCierre> {
-    elegir_entrada(Some(posiciones), largo, u64::MAX, None, || None)
+    elegir_entrada(Some(posiciones), largo, u64::MAX, None, || None).filter(|e| {
+        e.reserva.is_some_and(|(ranura, _)| {
+            (posiciones.get_slot(ranura).exchange_confirmed)
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    })
 }
 
 pub fn entrada_de_cierre(
@@ -884,6 +890,9 @@ mod tests {
             60_000.0,
             58_000.0,
         );
+        // Mientras su compra espera, lo que hay en Binance es de otra.
+        assert!(entrada_abierta(&p, true).is_none());
+        (p.slot_1.exchange_confirmed).store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(entrada_abierta(&p, true).unwrap().precio, 59_000.0);
         assert!(entrada_abierta(&p, false).is_none());
         p.slot_2
