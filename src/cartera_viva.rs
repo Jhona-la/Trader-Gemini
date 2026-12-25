@@ -1,4 +1,4 @@
-//! Ejecutor de Seis para una cuenta USD-M Testnet dedicada, unidireccional.
+//! Ejecutor de Seis en USD-M Testnet, en cuenta dedicada o con reparto por símbolo.
 //! Integración y arranque en informe.md. Importar este módulo no inicia tareas.
 use crate::model_manifest::{sha256_hex, write_atomic};
 use data_pipeline::velas_hora::{rejilla, ultima_cerrada, HORA_MS};
@@ -14,6 +14,7 @@ use execution_engine::{
     },
     fixed_filter::BinanceFixedFilter as Filtro,
     puente_cuenta::DatoPosicion,
+    reparto,
 };
 use risk_engine::perdida_diaria::{dia_utc, MS_POR_DIA_UTC};
 use serde::{Deserialize, Serialize};
@@ -155,9 +156,12 @@ impl Reglas {
 trait Bolsa: Send + Sync + 'static {
     fn ahora(&self) -> u64;
     fn datos(&self, dato: Dato<'_>) -> impl Future<Output = Resultado<Value>> + Send;
+    fn contratos(&self) -> impl Future<Output = Resultado<Mapa<Reglas>>> + Send {
+        async move { catalogo(&self.datos(Dato::Catalogo).await?) }
+    }
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
-    /// La cuenta es para esta pieza sola y lleva dos lados por moneda.
+    /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
 }
@@ -243,6 +247,10 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
 }
 
 fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
+    catalogo_para(info, reparto::de_cartera)
+}
+
+fn catalogo_para(info: &Value, admite: impl Fn(&str) -> bool) -> Resultado<Mapa<Reglas>> {
     let mut salida = Mapa::new();
     for v in filas(&info["symbols"])? {
         if v["status"] != "TRADING"
@@ -255,6 +263,9 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
             continue;
         }
         let s = simbolo(v)?;
+        if !admite(s) {
+            continue;
+        }
         let r = match reglas(v) {
             // Un llenado a medias dejaría un resto que ninguna orden puede cerrar.
             Ok(r) if !r.sin_restos() => {
@@ -718,7 +729,49 @@ fn una_por_moneda(abiertas: impl IntoIterator<Item = (String, f64)>) -> Mapa<f64
     m
 }
 
-fn leer_cuenta(texto: &str) -> Resultado<Cuenta> {
+// La reserva procede del catálogo apto de Testnet. Sólo la cuenta dedicada usa None.
+#[derive(Clone, Default)]
+struct ReservaSeis(Option<Arc<BTreeSet<String>>>);
+
+impl ReservaSeis {
+    fn contiene(&self, s: &str) -> bool {
+        self.0.as_ref().is_none_or(|monedas| monedas.contains(s))
+    }
+
+    fn comprobar(&self, s: &str) -> Resultado<()> {
+        if !self.contiene(s) {
+            return Err(format!("{s} fuera de la reserva de Seis, revisar el reparto y el diario"));
+        }
+        Ok(())
+    }
+
+    fn comprobar_pedido(&self, p: &Pedido) -> Resultado<()> {
+        if self.0.is_some() {
+            self.comprobar(&p.simbolo)?;
+            let mut simbolos = p.consulta.split('&').filter_map(|x| x.strip_prefix("symbol="));
+            if simbolos.next() != Some(codificar(&p.simbolo).as_str()) || simbolos.next().is_some() {
+                return Err("símbolo de envío distinto o ambiguo".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn ordenes(&self, mut datos: Value) -> Resultado<Value> {
+        if let Some(monedas) = &self.0 {
+            // Un símbolo ausente no demuestra que la orden pertenezca al bot.
+            for v in filas(&datos)? {
+                simbolo(v)?;
+            }
+            datos
+                .as_array_mut()
+                .ok_or("se esperaba una lista")?
+                .retain(|v| v["symbol"].as_str().is_some_and(|s| monedas.contains(s)));
+        }
+        Ok(datos)
+    }
+}
+
+fn leer_cuenta(texto: &str, reserva: &ReservaSeis) -> Resultado<Cuenta> {
     let (_, lectura) = parse_account_lectura(texto)?;
     if let Some(e) = lectura.rechazo_arranque {
         return Err(e);
@@ -733,6 +786,9 @@ fn leer_cuenta(texto: &str) -> Resultado<Cuenta> {
         return Err("cuenta V2 sin filas de posición".into());
     }
     for ((s, lado), fila) in todas {
+        if !reserva.contiene(&s) {
+            continue;
+        }
         match (lado.as_str(), fila.dato) {
             ("LONG", DatoPosicion::Abierta { cantidad, .. }) if cantidad > 0.0 => {
                 abiertas.push((s, cantidad));
@@ -809,7 +865,8 @@ impl Ronda {
         reglas: &Mapa<Reglas>,
         primer_id: u64,
     ) -> Resultado<Self> {
-        let capital = cuenta.patrimonio;
+        // El diario y su referencia están en USDT de la cuenta completa.
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
         if !capital.is_finite() || capital <= 0.0 || objetivo.pesos.is_empty() {
             return Err("no hay capital u objetivo".into());
         }
@@ -1336,6 +1393,8 @@ impl Gobernador {
 }
 
 struct Testnet {
+    // La pertenencia se fija al arrancar. Una caída del catálogo no oculta posiciones al cierre.
+    reserva_seis: std::sync::OnceLock<ReservaSeis>,
     cliente: Arc<reqwest::Client>,
     clave: reqwest::header::HeaderValue,
     secreto: String,
@@ -1356,6 +1415,7 @@ impl Testnet {
             .map_err(|_| "clave inválida")?;
         clave.set_sensitive(true);
         Ok(Self {
+            reserva_seis: std::sync::OnceLock::new(),
             cliente: data_pipeline::http_cliente::cliente_compartido()
                 .ok_or("no hay cliente HTTP")?,
             clave,
@@ -1368,6 +1428,16 @@ impl Testnet {
 
     fn transcurrido(&self) -> u64 {
         self.origen.elapsed().as_millis() as u64
+    }
+
+    fn reserva(&self) -> Resultado<ReservaSeis> {
+        if !reparto::activo() {
+            return Ok(ReservaSeis::default());
+        }
+        self.reserva_seis
+            .get()
+            .cloned()
+            .ok_or_else(|| "sin catálogo de Seis confirmado".into())
     }
 
     fn presupuesto(&self, origen: &str) -> Resultado<std::sync::MutexGuard<'_, Gobernador>> {
@@ -1468,6 +1538,9 @@ impl Testnet {
         if doble(self.privada(MODO).await?)? {
             return Ok(());
         }
+        if reparto::activo() {
+            return Err("la cuenta compartida ya debe estar en modo de dos lados".into());
+        }
         let cambio = "dualSidePosition=true".to_owned();
         self.leer(Peticion::privada(Metodo::Post, MODO, cambio)?)
             .await?;
@@ -1478,12 +1551,14 @@ impl Testnet {
         Ok(())
     }
 
-    /// La cuenta es para esta pieza sola. Una orden de otro puede abrir algo cuando ya no mira nadie.
+    /// Una orden ajena dentro de la reserva puede abrir algo cuando ya no mira nadie.
     async fn sin_ajenas(&self) -> Resultado<()> {
+        let reserva = self.reserva()?;
         let mut n = 0;
         for ruta in [ABIERTAS, CONDICIONALES] {
             let v: Value = serde_json::from_str(&self.privada(ruta).await?)
                 .map_err(|_| format!("{ruta} ilegible"))?;
+            let v = reserva.ordenes(v)?;
             n += filas(&v)?.len();
             if ruta == ABIERTAS {
                 n -= propias(&v)?.len();
@@ -1534,12 +1609,32 @@ impl Bolsa for Testnet {
         Ok(v)
     }
 
+    async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+        let mut reglas = catalogo(&self.datos(Dato::Catalogo).await?)?;
+        if reparto::activo() {
+            let reserva = self.reserva_seis.get_or_init(|| {
+                ReservaSeis(Some(Arc::new(reglas.keys().cloned().collect())))
+            });
+            // El catálogo fresco limita altas. El contrato que deja de cotizar sigue visible
+            // para la salida y las consultas. Las nuevas incorporaciones esperan al reinicio.
+            reglas.retain(|s, _| reserva.contiene(s));
+            if reglas.is_empty() {
+                return Err("sin contratos disponibles dentro del reparto".into());
+            }
+        }
+        Ok(reglas)
+    }
+
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
-        let cuenta = leer_cuenta(&self.privada(CUENTA).await?)?;
+        let reserva = self.reserva()?;
+        let cuenta = leer_cuenta(&self.privada(CUENTA).await?, &reserva)?;
         if contrastar {
             let riesgo = parse_active_positions(&self.privada(POSICIONES).await?)?;
             let reales = una_por_moneda(
-                (riesgo.into_iter()).map(|p| (p.symbol, if p.is_long { p.qty } else { -p.qty })),
+                riesgo
+                    .into_iter()
+                    .filter(|p| reserva.contiene(&p.symbol))
+                    .map(|p| (p.symbol, if p.is_long { p.qty } else { -p.qty })),
             );
             if reales != cuenta.posiciones {
                 return Err("cuenta y positionRisk discrepan".into());
@@ -1550,7 +1645,8 @@ impl Bolsa for Testnet {
 
     async fn abiertas(&self) -> Resultado<Abiertas> {
         let texto = self.privada(ABIERTAS).await?;
-        propias(&serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?)
+        let datos = serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?;
+        propias(&self.reserva()?.ordenes(datos)?)
     }
 
     async fn reservada(&self) -> Resultado<()> {
@@ -1560,6 +1656,7 @@ impl Bolsa for Testnet {
     }
 
     async fn orden(&self, pedido: &Pedido) -> Resultado<Respuesta> {
+        self.reserva()?.comprobar_pedido(pedido)?;
         let peticion = Peticion::privada(pedido.metodo, ORDEN, pedido.consulta.clone())?;
         let Some((estado, cuerpo)) = self.enviar(peticion).await? else {
             return Ok(Respuesta::SinTurno);
@@ -2019,9 +2116,10 @@ impl Reloj {
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes.
 pub async fn mirar(seis: &Seis) -> Resultado<()> {
+    reparto::inicializar()?;
     let b = Testnet::nueva("ninguna", "ninguna")?; // sólo pide datos públicos
     b.datos(Dato::Hora).await?;
-    let reglas = catalogo(&b.datos(Dato::Catalogo).await?)?;
+    let reglas = b.contratos().await?;
     let o = calcular(&b, seis, &reglas, corte(b.ahora()), &mut Mapa::new()).await?;
     o.guardar_direccion().await;
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
@@ -2042,6 +2140,7 @@ pub async fn ejecutar(
     if !config.comprobar()? {
         return Ok(None);
     }
+    reparto::inicializar()?;
     let b = Arc::new(Testnet::nueva(clave, secreto)?);
     let cuenta = sha256_hex(clave.as_bytes());
     if let Some(dir) = config.estado.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -2060,6 +2159,14 @@ pub async fn ejecutar(
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
     let retoma = config.estado.exists();
     let registro = Registro::leer(config.estado, cuenta)?;
+    if reparto::activo() {
+        // Antes de releer o cancelar órdenes heredadas, incluso en una reanudación de emergencia.
+        b.contratos().await?;
+        let reserva = b.reserva()?;
+        for s in registro.pendientes.values() {
+            reserva.comprobar(s)?;
+        }
+    }
     llevar(b, Arc::new(seis.clone()), registro, retoma, config).await
 }
 
@@ -2079,8 +2186,8 @@ async fn llevar<B: Bolsa>(
         eprintln!("cuenta sin comprobar: {e}");
         intentos += 1;
         if intentos == 6 {
-            // Sin diario no hay nada suyo abierto y se puede ir. Con diario puede haberlo: entra sólo a cerrar.
-            if !retoma {
+            // Sólo la cuenta dedicada puede retomar cierres sin haber verificado la reserva.
+            if !retoma || reparto::activo() {
                 return Err(e);
             }
             eprintln!("se retoma sólo para cerrar");
@@ -2207,7 +2314,7 @@ async fn vigilar<B: Bolsa>(
             reintentar = Instant::now();
         }
         if Instant::now() >= revisar {
-            match b.datos(Dato::Catalogo).await.and_then(|v| catalogo(&v)) {
+            match b.contratos().await {
                 Ok(nuevas) => {
                     if objetivo
                         .as_ref()
@@ -2374,6 +2481,105 @@ mod pruebas {
     const T: u64 = 20_000 * MS_POR_DIA_UTC + 5 * HORA_MS;
     const INICIO: f64 = 1000.0;
 
+    fn solo_btc() -> ReservaSeis {
+        ReservaSeis(Some(Arc::new(BTreeSet::from([S.to_owned()]))))
+    }
+
+    #[test]
+    fn reparto_catalogo_descarta_al_bot_y_contratos_no_aptos() {
+        let info = json!({"symbols":[
+            contrato(S, "0.001", "0.001", "0"),
+            contrato("ETHUSDT", "0.001", "0.001", "0"),
+            contrato("ARKUSDT", "3", "1", "3"),
+        ]});
+        let parcial = catalogo_para(&info, |s| s != "ETHUSDT").unwrap();
+        assert_eq!(parcial.keys().collect::<Vec<_>>(), [S]);
+        assert_eq!(catalogo_para(&info, |_| true).unwrap().len(), 2);
+        assert!(catalogo_para(&info, |_| false).is_err());
+    }
+
+    #[test]
+    fn reparto_ordenes_ignora_prefijo_de_seis_en_moneda_ajena() {
+        let v = json!([
+            {"symbol":S, "clientOrderId":"seis-v1-8"},
+            {"symbol":"ETHUSDT", "clientOrderId":"seis-v1-8"},
+            {"symbol":"FUERAUSDT", "clientOrderId":"manual"}
+        ]);
+        assert!(propias(&v).is_err());
+        let dentro = solo_btc().ordenes(v).unwrap();
+        assert_eq!(propias(&dentro).unwrap(), Abiertas::from([(8, S.into())]));
+        assert_eq!(filas(&dentro).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reparto_condicional_propia_sigue_impidiendo_el_arranque() {
+        let r = solo_btc();
+        let v = json!([{"symbol":"ETHUSDT","algoId":1},{"symbol":S,"algoId":2}]);
+        assert_eq!(r.ordenes(v).unwrap(), json!([{"symbol":S,"algoId":2}]));
+        assert!(r.ordenes(json!([{"algoId":3}])).is_err());
+        assert!(r.ordenes(json!({})).is_err());
+    }
+
+    #[test]
+    fn reparto_doble_ajena_no_liquida_y_se_conserva_el_patrimonio_comun() {
+        let texto = json!({
+            "assets":[{"asset":"USDT","walletBalance":"1660","unrealizedProfit":"-10"}],
+            "positions":[
+                {"symbol":S,"positionSide":"LONG","positionAmt":"0.2","unrealizedProfit":"0"},
+                {"symbol":"ETHUSDT","positionSide":"LONG","positionAmt":"3","unrealizedProfit":"-8"},
+                {"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-1","unrealizedProfit":"-2"}
+            ]
+        }).to_string();
+        let c = leer_cuenta(&texto, &solo_btc()).unwrap();
+        assert_eq!(c.patrimonio, 1650.0);
+        assert!(!c.dobles);
+        assert_eq!(c.posiciones, Mapa::from([(S.into(), 0.2)]));
+        let entera = leer_cuenta(&texto, &ReservaSeis::default()).unwrap();
+        assert!(entera.dobles && entera.posiciones.len() == 2);
+        let mut m = motor();
+        assert!(paso(&mut m, T, &c, None).is_empty());
+        m.registro.diario.liquidando = true;
+        let cierres = paso(&mut m, T + 1000, &c, None);
+        assert_eq!(cierres.len(), 1);
+        assert_eq!(cierres[0].simbolo, S);
+        assert!(cierres[0].no_abre());
+    }
+
+    #[test]
+    fn reparto_ajena_no_impide_el_fin() {
+        let texto = r#"{"assets":[{"asset":"USDT","walletBalance":"100","unrealizedProfit":"0"}],
+            "positions":[{"symbol":"ETHUSDT","positionSide":"LONG","positionAmt":"1","unrealizedProfit":"0"}]}"#;
+        let c = leer_cuenta(texto, &solo_btc()).unwrap();
+        assert!(motor().a_cero(Some(&c)));
+        let entera = leer_cuenta(texto, &ReservaSeis::default()).unwrap();
+        assert!(!motor().a_cero(Some(&entera)));
+    }
+
+    #[test]
+    fn reparto_rechaza_seguimiento_y_cierre_fuera_de_la_reserva() {
+        let reserva = solo_btc();
+        for pedido in [
+            Pedido::seguimiento("ETHUSDT", 1, false),
+            Pedido::seguimiento("ETHUSDT", 1, true),
+            Pedido::cierre("FUERAUSDT", 1.0, 2, None).unwrap(),
+        ] {
+            assert!(reserva.comprobar_pedido(&pedido).is_err());
+            assert!(ReservaSeis::default().comprobar_pedido(&pedido).is_ok());
+        }
+        assert!(reserva.comprobar(S).is_ok());
+    }
+
+    #[test]
+    fn reparto_verifica_el_simbolo_que_se_envia() {
+        let reserva = solo_btc();
+        let mut pedido = Pedido::seguimiento(S, 7, true);
+        assert!(reserva.comprobar_pedido(&pedido).is_ok());
+        pedido.consulta.push_str("&symbol=ETHUSDT");
+        assert!(reserva.comprobar_pedido(&pedido).is_err());
+        pedido.consulta = "symbol=ETHUSDT".into();
+        assert!(reserva.comprobar_pedido(&pedido).is_err());
+    }
+
     fn reglas_prueba() -> Reglas {
         let f = Filtro::new(0.01, 0.001, 5.0);
         Reglas {
@@ -2462,6 +2668,7 @@ mod pruebas {
             "positions":[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.90",
                           "unrealizedProfit":"-10"}]
         }"#,
+            &ReservaSeis::default(),
         )
         .unwrap();
         assert_eq!(c.patrimonio, INICIO);
@@ -2711,7 +2918,11 @@ mod pruebas {
             })
             .unwrap();
         assert!(sin_libro.is_empty());
-        assert!(leer_cuenta(r#"{"assets":[{"asset":"USDT","walletBalance":"1000"}]}"#).is_err());
+        assert!(leer_cuenta(
+            r#"{"assets":[{"asset":"USDT","walletBalance":"1000"}]}"#,
+            &ReservaSeis::default(),
+        )
+        .is_err());
         assert!(leer_libros(&json!([{"symbol":S,"bidPrice":"1"}]), T)
             .unwrap()
             .is_empty());
@@ -3149,10 +3360,13 @@ mod pruebas {
     #[test]
     fn lee_los_dos_lados_y_rechaza_la_cuenta_de_uno() {
         let leer = |filas: &str| {
-            leer_cuenta(&format!(
-                r#"{{"assets":[{{"asset":"USDT","walletBalance":"10","unrealizedProfit":"0"}}],
-                "positions":[{filas}]}}"#
-            ))
+            leer_cuenta(
+                &format!(
+                    r#"{{"assets":[{{"asset":"USDT","walletBalance":"10","unrealizedProfit":"0"}}],
+                    "positions":[{filas}]}}"#
+                ),
+                &ReservaSeis::default(),
+            )
         };
         let fila = |lado: &str, q: &str| {
             format!(

@@ -2658,6 +2658,9 @@ async fn entrada_ciclos_de_la_demo(
     let hasta = esperado.ventana_hasta_ms;
     let mut caja: Vec<quantum_engine::ciclos_completos::CajaVenue> = Vec::new();
     for f in execution_engine::fuente_caja::ventana(desde, hasta) {
+        if !f.symbol.is_empty() && !execution_engine::reparto::del_bot(&f.symbol) {
+            continue;
+        }
         let tipo = match f.income_type.as_str() {
             "REALIZED_PNL" => quantum_engine::ciclos_completos::TipoCaja::RealizedPnl,
             "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
@@ -2710,6 +2713,7 @@ async fn entrada_ciclos_de_la_demo(
     let fills: Vec<quantum_engine::ciclos_completos::FillVenue> =
         execution_engine::fuente_fills::ventana(desde, hasta)
             .into_iter()
+            .filter(|fill| execution_engine::reparto::del_bot(&fill.simbolo))
             .filter_map(|fill| fill_venue_de_ws(esperado, fill))
             .collect();
     quantum_engine::ciclos_completos::EntradaCiclos {
@@ -2728,7 +2732,7 @@ async fn entrada_ciclos_de_la_demo(
         cobertura_fills_completa: false,
         // El funding si, cuando la pasada agotada del income (IngresosAgotados de esta misma
         // iteracion) empieza antes que la ventana de certificacion: su ausencia queda acreditada.
-        cobertura_funding_completa: window_start <= desde,
+        cobertura_funding_completa: !execution_engine::reparto::activo() && window_start <= desde,
         saldo_t0,
         saldo_t1,
     }
@@ -3003,6 +3007,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     quantum_engine::arranque_entorno::sellar(contexto_arranque.clone());
+    execution_engine::reparto::inicializar()?;
+    if execution_engine::reparto::activo() && !contexto_arranque.testnet() {
+        return Err("El reparto de símbolos sólo está habilitado en Testnet".into());
+    }
     let (fase_cartera, linea_fase_cartera) = FaseCartera::de_arranque(
         std::env::var_os("CARTERA_FASE").as_deref(),
         contexto_arranque.testnet(),
@@ -4217,6 +4225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 telemetry_server::telemetry_log!("🔀 [PRE-FLIGHT] Cuenta migrada a modo HEDGE")
             }
             Ok(false) => telemetry_server::telemetry_log!("🔀 [PRE-FLIGHT] Modo HEDGE ya activo"),
+            Err(e) if execution_engine::reparto::activo() => {
+                return Err(format!("Reparto sin modo hedge confirmado: {e}").into());
+            }
             Err(e) => telemetry_server::telemetry_log!(
                 "🚨 [PRE-FLIGHT] No se pudo garantizar modo hedge: {} — TODA orden fallará (-4061)",
                 e
@@ -4693,12 +4704,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // aceptado por el puente menos las reservas que el exchange aún no refleja
         // (libro bajo la puerta de publicación). Se activa antes de vincular el
         // publicador: desde aquí el cierre local y la reconciliación no lo suben.
-        arena_real
-            .config
-            .entry_publication_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .activar(&arena_real);
+        {
+            let mut libro = arena_real.config.entry_publication_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(parte) = execution_engine::reparto::fraccion_bot() {
+                libro.fijar_parte_inicial(parte);
+                arena_real.unified_capital.store(initial_capital * parte, Ordering::Relaxed);
+            }
+            libro.activar(&arena_real);
+        }
         // V4I (INV-D): la cuenta del ejecutor de arranque.
         arena_real
             .config
@@ -6750,7 +6763,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // No FX conversion: quarantine only the affected symbol's
                     // fee evidence; this is not an instruction to clear its veto.
-                    let fee_partition = execution_engine::income_evidence::partition_legacy_fee_evidence(&entries);
+                    // El puente, la paridad y los flujos externos conservan el historial completo.
+                    let mut fee_partition = execution_engine::income_evidence::partition_legacy_fee_evidence(&entries);
+                    if execution_engine::reparto::activo() {
+                        fee_partition.same_asset_by_symbol.retain(|s, _| execution_engine::reparto::del_bot(s));
+                        fee_partition.rejected_by_symbol.retain(|s, _| execution_engine::reparto::del_bot(s));
+                    }
                     for (symbol, reason) in &fee_partition.rejected_by_symbol {
                         telemetry_server::telemetry_log!("[FEE-BREAKER] {} numerario no utilizable: {:?}; requiere reconciliación", symbol, reason);
                     }
@@ -8467,6 +8485,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(parsed_sym) = parsed_sym_opt {
+                // Incluye las rotaciones en vivo. Conservamos los índices del registro de mercado.
+                if !execution_engine::reparto::del_bot(parsed_sym) {
+                    msg_count += 1;
+                    continue;
+                }
                 // CERT-M1-C01: symbol_to_id está CONGELADO al arranque —
                 // cuando el universe manager rota símbolos, los NUEVOS
                 // llegan por el WS pero el HashMap no los conoce y son

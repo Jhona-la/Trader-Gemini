@@ -325,6 +325,8 @@ fn mayor(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// El libro del dimensionable. Se usa siempre bajo `entry_publication_gate`.
 #[derive(Debug, Default)]
 pub struct LibroDimensionable {
+    /// Sólo para el dimensionado. El saldo observado y la equity del freno son globales.
+    parte: Option<f64>,
     derivado: bool,
     saldo: Option<f64>,
     /// INV-D: marca de la lectura que quedo vigente (la que prueba inclusion, INV-E).
@@ -366,6 +368,16 @@ pub struct LibroDimensionable {
 }
 
 impl LibroDimensionable {
+    /// El host lo fija una vez, antes de activar la primera sesión.
+    pub fn fijar_parte_inicial(&mut self, parte: f64) {
+        assert!(!self.derivado && self.parte.is_none() && parte > 0.0 && parte < 1.0);
+        self.parte = Some(parte);
+    }
+
+    fn presupuesto(&self, saldo: f64) -> f64 {
+        self.parte.map_or(saldo, |p| saldo * p)
+    }
+
     /// El host lo activa en el arena vivo antes de vincular el publicador del puente. Desde ahi el
     /// cierre local y la reconciliacion dejan de escribir el campo (lo trae el saldo del exchange).
     pub fn activar(&mut self, arena: &GlobalArena) {
@@ -439,7 +451,7 @@ impl LibroDimensionable {
     /// el mayor double por debajo que no se publico en una revision anterior (nunca por encima).
     pub fn dimensionable(&self) -> Option<f64> {
         self.saldo.map(|s| {
-            let mut v = s - self.reservado();
+            let mut v = self.presupuesto(s) - self.reservado();
             if self.desambiguar {
                 while self.publicados_antes.contains(&v.to_bits()) && v.is_finite() {
                     v = v.next_down();
@@ -728,7 +740,7 @@ impl LibroDimensionable {
                 }
             })
             .sum();
-        base.is_finite() && saldo - ajeno >= base
+        base.is_finite() && self.presupuesto(saldo) - ajeno >= base
     }
 
     /// INV-F, la ultima comprobacion antes del transporte: el veto del PUENTE (pudo entrar
@@ -1303,4 +1315,27 @@ thread_local! {
 #[doc(hidden)]
 pub fn fijar_barrera_de_compromiso(barrera: Option<Box<dyn Fn()>>) {
     BARRERA_DE_COMPROMISO.with(|b| *b.borrow_mut() = barrera);
+}
+
+#[cfg(test)]
+mod reparto_de_capital {
+    use super::*;
+
+    #[test]
+    fn fraccion_sin_tocar_el_saldo_ni_la_marca() {
+        let mut libro = LibroDimensionable::default();
+        libro.fijar_parte_inicial(0.5);
+        libro.saldo = Some(1650.0);
+        libro.marca = Some(123);
+        assert_eq!(libro.dimensionable(), Some(825.0));
+        assert_eq!(libro.saldo(), Some((1650.0, Some(123))));
+        libro.saldo = Some(1550.0);
+        assert_eq!(libro.dimensionable(), Some(775.0));
+    }
+
+    #[test]
+    fn sin_reparto_sigue_disponible_el_total() {
+        let libro = LibroDimensionable { saldo: Some(1650.0), ..Default::default() };
+        assert_eq!(libro.dimensionable(), Some(1650.0));
+    }
 }

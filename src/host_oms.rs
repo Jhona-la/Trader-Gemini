@@ -2682,6 +2682,9 @@ impl OmsSession {
         arena: &GlobalArena,
         reserva: Option<quantum_arena::dimensionable::ClaveReserva>,
     ) -> Result<(), String> {
+        if !execution_engine::reparto::del_bot(request.symbol) {
+            return Err("OMS_ENTRY_WITHHELD: símbolo fuera del reparto".into());
+        }
         // V4I (INV-E): la orden que respalda la reserva, para atribuirle cada fill del stream.
         // V4J (punto 3): con su cantidad (la misma unidad que la `l` de cada fill).
         if let Some(clave) = reserva {

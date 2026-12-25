@@ -340,6 +340,34 @@ pub(crate) fn objetivo_paciente_activo() -> bool {
     matches!(std::env::var("TG_OBJETIVO_PACIENTE").as_deref(), Ok("1"))
 }
 
+/// El bot y Seis comparten los parsers y el saldo, pero no la vista operativa.
+/// Una fila sin identidad o distinta de la consultada no prueba que estemos planos.
+fn filas_del_bot<T>(
+    mut filas: Vec<T>,
+    consultado: Option<&str>,
+    simbolo: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, String> {
+    if crate::reparto::activo() {
+        for fila in &filas {
+            let s = simbolo(fila);
+            if s.is_empty() || s != s.trim() || consultado.is_some_and(|pedido| s != pedido) {
+                return Err("REPARTO: símbolo ausente o distinto del solicitado".into());
+            }
+        }
+        filas.retain(|fila| crate::reparto::del_bot(simbolo(fila)));
+    }
+    Ok(filas)
+}
+
+/// También protege órdenes directas, antes de registrar intención o elegir WS/REST.
+fn exigir_moneda_del_bot(simbolo: &str) -> Result<(), String> {
+    if crate::reparto::del_bot(simbolo) {
+        Ok(())
+    } else {
+        Err(format!("REPARTO: símbolo ajeno al bot {simbolo}"))
+    }
+}
+
 fn lado_posicion(hedge: bool, largo: bool) -> &'static str {
     match (hedge, largo) {
         (true, true) => "LONG",
@@ -1107,6 +1135,9 @@ impl OrderExecutor {
             self.is_hedge_mode.store(true, Ordering::Relaxed);
             return Ok(false); // ya estaba en hedge: no se cambió nada
         }
+        if crate::reparto::activo() {
+            return Err("REPARTO: se requiere hedge previo en la cuenta compartida".into());
+        }
 
         // 2) Activar hedge (POST firmado dualSidePosition=true)
         let timestamp = self.get_synced_timestamp();
@@ -1152,6 +1183,9 @@ impl OrderExecutor {
 
     /// F1-027: Cancela órdenes normales y algo brackets de un símbolo específico.
     async fn cancel_symbol_orders_and_brackets(&self, sym: &str, api_secret: &str) -> (usize, bool) {
+        if !crate::reparto::del_bot(sym) {
+            return (0, false);
+        }
         let mut cancelled = 0usize;
         let mut all_purged = true;
         let ts = self.get_synced_timestamp();
@@ -1300,6 +1334,9 @@ impl OrderExecutor {
                 None
             }
         };
+        if crate::reparto::activo() && dual_mode_opt != Some(true) {
+            return Err("REPARTO: aplanado sin confirmación de hedge".into());
+        }
         // CL-211 (N52): el modo que el exchange acaba de dar es la verdad
         // local, como en `ensure_hedge_mode` y en el reintento de -4061. Antes
         // sólo lo usaba el cierre del aplanado: el reenvío de X-026
@@ -1465,6 +1502,9 @@ impl OrderExecutor {
                 // R3.3 / K-16: Fail-safe retry si el exchange rechaza por discrepancia de modo (-4061)
                 if let Err(ref e) = close_res {
                     if modo_rechazado(e) {
+                        if crate::reparto::activo() {
+                            return Err(format!("REPARTO: modo de cierre rechazado en {}", p.symbol));
+                        }
                         println!(
                             "⚠️ [FLATTEN] Modo rechazado (-4061) para {}. Conmutando modo (dual={}) y reintentando cierre...",
                             p.symbol, !dual
@@ -1936,7 +1976,7 @@ impl OrderExecutor {
                         return Err(format!("POSITION_RISK_PARSE: pierna inválida en fila {i}"));
                     }
                 }
-                Ok(filas)
+                filas_del_bot(filas, None, |p| &p.symbol)
             }
             Err(e) => Err(e),
         }
@@ -3121,6 +3161,7 @@ impl OrderExecutor {
         algo_id: u64,
         client_algo_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if algo_id == 0 && client_algo_id.is_empty() {
             return Err(format!(
                 "{}: pierna algo sin algoId ni clientAlgoId — no se puede cancelar",
@@ -3178,6 +3219,7 @@ impl OrderExecutor {
     /// las toca: un bracket TP/SL sobreviviría a la purga y dispararía un
     /// close fantasma sobre una posición ya aplanada.
     async fn cancel_all_algo_open_orders(&self, symbol: &str) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if self.is_paper_trading {
             return Ok(());
         }
@@ -3236,6 +3278,9 @@ impl OrderExecutor {
         &self,
         symbol: Option<&str>,
     ) -> Result<Vec<crate::order_types::OpenAlgoOrder>, String> {
+        if let Some(s) = symbol {
+            exigir_moneda_del_bot(s)?;
+        }
         if self.is_paper_trading {
             return Ok(Vec::new());
         }
@@ -3272,13 +3317,14 @@ impl OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
+                let filas: Vec<crate::order_types::OpenAlgoOrder> = serde_json::from_str(&body).map_err(|e| {
                     format!(
                         "OPEN_ALGO_PARSE: {} body={}",
                         e,
                         crate::order_types::truncate(&body, 200)
                     )
-                })
+                })?;
+                filas_del_bot(filas, symbol, |o| &o.symbol)
             }
             Err(e) => Err(e),
         }
@@ -3303,6 +3349,9 @@ impl OrderExecutor {
         &self,
         symbol: Option<&str>,
     ) -> Result<Vec<crate::order_types::OrderAck>, String> {
+        if let Some(s) = symbol {
+            exigir_moneda_del_bot(s)?;
+        }
         if self.is_paper_trading {
             return Ok(Vec::new());
         }
@@ -3333,13 +3382,14 @@ impl OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
+                let filas: Vec<OrderAck> = serde_json::from_str(&body).map_err(|e| {
                     format!(
                         "OPEN_ORDERS_PARSE: {} body={}",
                         e,
                         crate::order_types::truncate(&body, 200)
                     )
-                })
+                })?;
+                filas_del_bot(filas, symbol, |o| &o.symbol)
             }
             Err(e) => Err(e),
         }
@@ -3386,6 +3436,7 @@ impl OrderExecutor {
         precio: f64,
         filtro: SymbolFilter,
     ) -> Result<f64, String> {
+        exigir_moneda_del_bot(simbolo)?;
         if !self.usa_objetivo_paciente() {
             return Err("GTX no habilitada para esta cuenta".into());
         }
@@ -3637,6 +3688,7 @@ impl OrderExecutor {
         base_client_id: &str,
         usar_marca: bool,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         // El refuerzo ante la liquidación (`usar_marca`) convive con el cierre total: lleva cantidad.
         let cierre_total =
             self.usa_objetivo_paciente() && order_type == "STOP_MARKET" && !usar_marca;
@@ -3757,6 +3809,7 @@ impl OrderExecutor {
         client_order_id_param: &str,
         timestamp: u64,
     ) -> Result<FillReport, String> {
+        exigir_moneda_del_bot(symbol)?;
         if quantity.is_infinite() || quantity.is_nan() || quantity <= 0.0 {
             return Err(
                 "SEGURIDAD: quantity inválido (infinito, NaN o <= 0.0). Orden abortada."
@@ -3986,6 +4039,7 @@ impl OrderExecutor {
         timestamp: u64,
         cupo: &Cupo<'_>,
     ) -> Result<FillReport, String> {
+        exigir_moneda_del_bot(symbol)?;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if final_quantity <= 0.0 {
             return Err("Volumen 0 despues de round_to_step_size".to_string());
@@ -4128,6 +4182,7 @@ impl ExecutionProvider for OrderExecutor {
         current_price: f64,
         step_size: f64,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if !current_price.is_finite()
             || current_price <= 0.0
             || !order.volume_usd.is_finite()
@@ -4369,6 +4424,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         client_order_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if final_quantity == 0.0 {
             return Err("Volumen 0 despues de round_to_step_size".to_string());
@@ -4499,6 +4555,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         client_order_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if self.is_paper_trading {
             println!(
                 "📝 [PAPER TRADING LOCAL] Ejecutando MAKER_CHASE para {}. Cero latencia simulada.",
@@ -4639,6 +4696,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         client_order_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if !quantity.is_finite() || quantity <= 0.0 {
             return Err(
                 "SEGURIDAD: quantity inválido (infinito, NaN o <= 0.0). Orden abortada."
@@ -4770,6 +4828,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         client_order_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         // FMT-220: preserve the API, not an undocumented USD-M capability.
         // This gate precedes paper success, signing, and account/network effects.
         if !crate::binance_api::SUPPORTS_NATIVE_ICEBERG {
@@ -4885,6 +4944,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         client_order_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if final_quantity == 0.0 {
             return Err("Volumen 0".to_string());
@@ -4978,6 +5038,7 @@ impl ExecutionProvider for OrderExecutor {
         tick_size: f64,
         base_client_id: &str,
     ) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if final_quantity == 0.0 {
             return Err("Volumen 0".to_string());
@@ -5361,6 +5422,7 @@ impl ExecutionProvider for OrderExecutor {
     /// Cancela una orden activa usando el client_order_id
     #[inline(always)]
     async fn cancel_order(&self, symbol: &str, client_order_id: &str) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if self.is_paper_trading {
             println!(
                 "📝 [PAPER TRADING LOCAL] Orden Cancelada: {} en {}",
@@ -5406,6 +5468,7 @@ impl ExecutionProvider for OrderExecutor {
     /// Cancela todas las órdenes activas en Binance para un símbolo específico
     #[inline(always)]
     async fn cancel_all_symbol_orders(&self, symbol: &str) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if self.is_paper_trading {
             println!(
                 "📝 [PAPER TRADING LOCAL] Todas las órdenes canceladas en {}",
@@ -5527,6 +5590,7 @@ impl ExecutionProvider for OrderExecutor {
     /// F1.2/F1.3: GET /fapi/v1/order por origClientOrderId — estado REAL de la orden.
     /// Fuente de verdad para maker-chase y resolución de timeouts ambiguos.
     async fn query_order(&self, symbol: &str, client_order_id: &str) -> Result<OrderAck, String> {
+        exigir_moneda_del_bot(symbol)?;
         if self.is_paper_trading {
             // En paper no hay exchange: fingir orden nueva sin fills.
             return Ok(OrderAck {
@@ -5621,7 +5685,8 @@ impl ExecutionProvider for OrderExecutor {
         match res {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
-                crate::execution_evidence::parse_active_positions(&text)
+                let filas = crate::execution_evidence::parse_active_positions(&text)?;
+                filas_del_bot(filas, None, |p| &p.symbol)
             }
             Err(e) => Err(e),
         }
@@ -5643,6 +5708,7 @@ impl ExecutionProvider for OrderExecutor {
     }
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String> {
+        exigir_moneda_del_bot(symbol)?;
         if symbol.is_empty() || !(1..=crate::binance_api::MAX_INITIAL_LEVERAGE).contains(&leverage) {
             return Err("SEGURIDAD: símbolo vacío o leverage fuera del dominio USD-M".into());
         }
@@ -9392,6 +9458,134 @@ mod tests_lote18 {
         );
         ex.symbol_filters.store(Arc::new(filtros));
         ex
+    }
+
+    // La lista de prueba es local al hilo. El runtime se queda en ese hilo y usa
+    // el mismo servidor HTTP local que las pruebas de cierre de emergencia.
+    fn probar_reparto(prueba: impl std::future::Future<Output = ()>) {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(prueba);
+        });
+    }
+
+    #[test]
+    fn reparto_arranque_con_55_posiciones_de_seis() {
+        probar_reparto(async {
+            let cartera = (0..55)
+                .map(|i| serde_json::json!({
+                    "symbol": format!("C{i}USDT"), "positionSide": "LONG", "positionAmt": "1",
+                    "entryPrice": "10", "leverage": "1", "updateTime": 123
+                }))
+                .collect::<Vec<_>>();
+            let foto = serde_json::to_string(&cartera).unwrap();
+            let (base, _, h) = servidor(vec![ok(&foto), ok(&foto)]).await.unwrap();
+            let ex = ejecutor(&base, true);
+            assert!(ex.fetch_open_positions().await.unwrap().is_empty());
+            assert!(ex.fetch_position_risk().await.unwrap().is_empty());
+            h.abort();
+        });
+    }
+
+    #[test]
+    fn reparto_kill_cierra_y_purga_solo_lo_propio() {
+        probar_reparto(async {
+            let inicio = ok(concat!(
+                r#"[{"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-1"},"#,
+                r#"{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.010"}]"#
+            ));
+            let wires = vec![
+                modo(true), inicio, llenada("SELL", "0.010"), purgada(), purgada(),
+                ok(r#"[{"symbol":"ETHUSDT","orderId":7,"status":"NEW"}]"#),
+                ok(r#"[{"symbol":"ETHUSDT","algoId":8,"algoStatus":"NEW"}]"#),
+                ok(r#"[{"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-1"}]"#),
+            ];
+            let (r, peticiones) = aplanar_con(wires, true, true).await;
+            assert_eq!(r, Some(Ok((2, 1))));
+            assert_eq!(peticiones.len(), 8);
+            assert!(peticiones[2].starts_with("POST ") && peticiones[2].contains("side=SELL"));
+            assert!(peticiones[3..5].iter().all(|p| p.starts_with("DELETE ")));
+            assert!(peticiones[2..5].iter().all(|p| p.contains("symbol=BTCUSDT&")));
+            assert!(peticiones.iter().all(|p| !p.contains("ETHUSDT")));
+        });
+    }
+
+    #[test]
+    fn reparto_ordenes_normales_y_condicionales_mezcladas() {
+        probar_reparto(async {
+            let wires = vec![
+                ok(r#"[{"symbol":"ETHUSDT","orderId":1},{"symbol":"BTCUSDT","orderId":2}]"#),
+                ok(r#"[{"symbol":"BTCUSDT","algoId":3},{"symbol":"ETHUSDT","algoId":4}]"#),
+                ok(r#"[{"algoId":5}]"#),
+                ok(r#"[{"symbol":"ETHUSDT","orderId":6}]"#),
+            ];
+            let (base, _, h) = servidor(wires).await.unwrap();
+            let ex = ejecutor(&base, true);
+            let regulares = ex.fetch_all_open_orders().await.unwrap();
+            let algo = ex.fetch_all_open_algo_orders().await.unwrap();
+            assert_eq!((regulares.len(), regulares[0].order_id), (1, 2));
+            assert_eq!((algo.len(), algo[0].algo_id), (1, 3));
+            assert!(ex.fetch_all_open_algo_orders().await.is_err());
+            assert!(ex.fetch_open_orders("BTCUSDT").await.is_err());
+            h.abort();
+        });
+    }
+
+    #[test]
+    fn reparto_bloquea_envios_directos_antes_de_la_red() {
+        probar_reparto(async {
+            let (base, log, h) = servidor(vec![ok("{}")]).await.unwrap();
+            let ex = ejecutor(&base, true);
+            let s = "ETHUSDT";
+            for r in [
+                ex.execute_raw_qty(s, true, 1.0, 0.001).await,
+                ex.execute_reduce_only_market(s, false, 1.0, 0.001).await,
+                ex.set_leverage(s, 5).await,
+                ex.cancel_order(s, "ajena").await,
+                ex.cancel_algo_order_ids(s, 8, "").await,
+                ex.cancel_all_symbol_orders(s).await,
+                ex.cancel_position_oco_orders(s, true).await.map(|_| ()),
+            ] {
+                assert!(matches!(r, Err(e) if e.starts_with("REPARTO:")));
+            }
+            h.abort();
+            assert!(log.lock().unwrap().is_empty());
+            assert!(ex.registry().active_orders().is_empty());
+        });
+    }
+
+    #[test]
+    fn reparto_modo_global_solo_se_consulta() {
+        probar_reparto(async {
+            let (base, log, h) = servidor(vec![modo(false), modo(true), ok("{}")]).await.unwrap();
+            let ex = ejecutor(&base, true);
+            assert!(ex.ensure_hedge_mode().await.is_err());
+            assert_eq!(ex.ensure_hedge_mode().await, Ok(false));
+            assert!(ex.flatten_all_positions().await.is_err());
+            h.abort();
+            let peticiones = log.lock().unwrap();
+            assert_eq!(peticiones.len(), 3);
+            assert!(peticiones.iter().all(|p| p.starts_with("GET /fapi/v1/positionSide/dual?")));
+        });
+    }
+
+    #[test]
+    fn reparto_rechazo_de_modo_no_reintenta_en_one_way() {
+        probar_reparto(async {
+            let rechazo = respuesta(
+                "400 Bad Request",
+                "Content-Type: application/json\r\n",
+                r#"{"code":-4061,"msg":"position side"}"#,
+            );
+            let wires = vec![modo(true), filas(&[("LONG", "0.010")]), rechazo, purgada()];
+            let (resultado, peticiones) = aplanar(wires, true).await;
+            assert!(matches!(resultado, Some(Err(e)) if e.starts_with("REPARTO:")));
+            assert_eq!(peticiones.len(), 3);
+            assert!(peticiones[2].contains("positionSide=LONG"));
+        });
     }
 
     const OBJETIVO: &str = r#"{"symbol":"BTCUSDT","orderId":8,"clientOrderId":"wdTP_GTX_1234567890123456","type":"LIMIT","timeInForce":"GTX","reduceOnly":true,"positionSide":"BOTH","side":"SELL","price":"60000.1","origQty":"0.010","executedQty":"0.004","status":"PARTIALLY_FILLED"}"#;

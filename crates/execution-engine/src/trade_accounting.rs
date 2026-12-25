@@ -477,6 +477,10 @@ pub fn drenar_diario_de_fills() -> bool {
 
 /// Registra un cierre: append al diario persistente (hilo de fondo) + cola para Kelly.
 pub fn record_bracket_close(rec: BracketClose) {
+    // Los cierres locales de emergencia también llegan aquí sin pasar por el stream.
+    if !crate::reparto::del_bot(&rec.symbol) {
+        return;
+    }
     // Valid syntax/numbers before either queue. Enqueue is NOT durable commit.
     let line = match rec.journal_line() {
         Ok(line) => line,
@@ -869,6 +873,26 @@ mod tests {
         // Canónico por tipo sigue mandando cuando está disponible.
         assert!(is_closing_bracket_order("TAKE_PROFIT_MARKET"));
         assert!(bracket_close_kind_by_client_id("otro_id").is_none());
+    }
+
+    #[test]
+    fn reparto_cierre_local_ajeno_no_llega_a_kelly() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let antes = PENDING_QUEUE.len();
+            record_bracket_close(BracketClose {
+                ts_ms: 1,
+                symbol: "ETHUSDT".into(),
+                was_long: true,
+                qty: 1.0,
+                entry_price: 100.0,
+                exit_price: 98.0,
+                pnl_gross: -2.0,
+                trigger: "EMERGENCIA",
+                ..Default::default()
+            });
+            assert_eq!(PENDING_QUEUE.len(), antes);
+        });
     }
 
     #[test]
