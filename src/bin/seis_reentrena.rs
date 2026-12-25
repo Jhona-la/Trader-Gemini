@@ -2272,7 +2272,7 @@ mod pruebas {
             m.redes = Some(redes);
             esperados.push(m);
         }
-        assert_eq!(bytes_redes.len(), 185_460);
+        assert_eq!(bytes_redes.len(), 615_636, "tres redes de diez arranques");
         let mut segundo = Vec::new();
         seis_entrena::escribe(&mut segundo, [&esperados[0], &esperados[1], &esperados[2]]).unwrap();
         assert_eq!(bin, segundo);
