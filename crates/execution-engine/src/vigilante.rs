@@ -197,13 +197,19 @@ pub fn stop_tardio(
 /// `freno_temporal`); el host no coloca piernas sobre lo que no leyó. Cuenta
 /// las piernas de su lado, las BOTH (one-way) y las que llegan sin
 /// `positionSide`, vivas (NEW, TRIGGERING o TRIGGERED). TAKE_PROFIT cubre el
-/// TP; STOP_MARKET y TRAILING_STOP_MARKET, el stop (B1.3).
+/// TP; STOP_MARKET y TRAILING_STOP_MARKET, el stop (B1.3). Un cierre total de su
+/// lado llega con cantidad cero y cubre todo lo que haya: quizá lo puso una
+/// sesión anterior con el objetivo paciente.
 pub fn cobertura_leida(
     lectura: Result<Vec<OpenAlgoOrder>, String>,
     is_long: bool,
 ) -> Result<(f64, f64), String> {
     let piernas = lectura?;
-    let want_side = if is_long { "LONG" } else { "SHORT" };
+    let (want_side, cierre) = if is_long {
+        ("LONG", "SELL")
+    } else {
+        ("SHORT", "BUY")
+    };
     let mut tp = 0.0f64;
     let mut sl = 0.0f64;
     for a in &piernas {
@@ -213,10 +219,14 @@ pub fn cobertura_leida(
         if !side_ok || !live {
             continue;
         }
+        let cantidad = match a.cierre_total && a.lado == cierre {
+            true => f64::MAX,
+            false => a.quantity,
+        };
         if a.order_type.contains("TAKE_PROFIT") {
-            tp += a.quantity;
+            tp += cantidad;
         } else {
-            sl += a.quantity;
+            sl += cantidad;
         }
     }
     Ok((tp, sl))
@@ -237,17 +247,13 @@ pub fn cobertura_verificada(
     };
     let mut vistas = HashSet::new();
     let mut piernas = Vec::new();
-    for mut a in lectura? {
+    for a in lectura? {
         let acabada = matches!(
             a.algo_status.as_str(),
             "FINISHED" | "CANCELED" | "REJECTED" | "EXPIRED"
         );
         if a.symbol == simbolo && (acabada || (dual && a.position_side == contrario)) {
             continue;
-        }
-        // Un cierre total llega con cantidad cero y cubre todo lo que haya.
-        if a.cierre_total {
-            a.quantity = f64::MAX;
         }
         let reduce = dual || a.solo_reducir || a.cierre_total;
         let cierra = a.symbol == simbolo
@@ -256,8 +262,7 @@ pub fn cobertura_verificada(
             && a.lado == cierre
             && reduce
             && crate::trade_accounting::is_closing_bracket_order(&a.order_type)
-            && a.quantity.is_finite()
-            && a.quantity > 0.0
+            && (a.cierre_total || a.quantity.is_finite() && a.quantity > 0.0)
             && (a.trigger_price.is_finite() && a.trigger_price > 0.0
                 || a.order_type == "TRAILING_STOP_MARKET")
             && (a.algo_id != 0 || !a.client_algo_id.is_empty())
@@ -866,6 +871,33 @@ mod tests {
             "el corto sólo ve BOTH, sin lado y SHORT: tp {tp}"
         );
         assert!((sl - 9.1).abs() < 1e-12, "sl {sl}");
+    }
+
+    /// Lo que deja una sesión con el objetivo paciente: un stop de cierre total, que Binance devuelve con
+    /// cantidad cero. Contado como cero, el vigilante mandaba otro encima.
+    #[test]
+    fn un_cierre_total_de_su_lado_cubre_en_todos_los_modos() {
+        let stop = |posicion: &str, lado: &str| OpenAlgoOrder {
+            algo_id: 41,
+            lado: lado.into(),
+            trigger_price: 90.0,
+            cierre_total: true,
+            ..pierna("BTCUSDT", "STOP_MARKET", posicion, "NEW", 0.0)
+        };
+        for (posicion, lado, largo, dual, cubre) in [
+            ("LONG", "SELL", true, true, true),
+            ("SHORT", "BUY", false, true, true),
+            ("BOTH", "SELL", true, false, true),
+            ("BOTH", "BUY", false, false, true),
+            ("BOTH", "BUY", true, false, false),
+            ("SHORT", "BUY", true, true, false),
+        ] {
+            let uno = vec![stop(posicion, lado)];
+            let (tp, sl) = cobertura_leida(Ok(uno.clone()), largo).unwrap();
+            assert_eq!((tp, sl > 1e9), (0.0, cubre), "{posicion} {lado}");
+            let v = cobertura_verificada(Ok(uno), "BTCUSDT", largo, dual);
+            assert_eq!(v.is_ok_and(|(_, sl)| sl > 1e9), cubre, "{posicion} {lado}");
+        }
     }
 
     /// Desde el JSON de Binance: una LIMIT que no cierra nada tapaba el hueco del stop.

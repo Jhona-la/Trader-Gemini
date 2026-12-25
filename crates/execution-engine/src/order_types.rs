@@ -99,6 +99,13 @@ fn si_o_no<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(v == true || v == "true")
 }
 
+/// El texto, o vacío si viene otra cosa. Para los campos que sólo sirven de prueba: sin ellos la orden no
+/// demuestra nada, pero las demás se leen.
+fn texto_o_nada<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().unwrap_or_default().to_owned())
+}
+
 /// Orden ALGO (condicional) abierta — GET /fapi/v1/openAlgoOrders.
 /// OCO-F5: los brackets TP/SL viven en el servicio de Algo desde la
 /// migración 2025-12-09 y NO aparecen en /fapi/v1/openOrders.
@@ -117,7 +124,7 @@ pub struct OpenAlgoOrder {
     pub order_type: String,
     #[serde(rename = "positionSide", default)]
     pub position_side: String,
-    #[serde(rename = "side", default)]
+    #[serde(rename = "side", deserialize_with = "texto_o_nada", default)]
     pub lado: String,
     #[serde(rename = "closePosition", deserialize_with = "si_o_no", default)]
     pub cierre_total: bool,
@@ -127,7 +134,7 @@ pub struct OpenAlgoOrder {
     /// y el watchdog duplicaba piernas en cada ciclo.
     #[serde(rename = "algoStatus", default)]
     pub algo_status: String,
-    #[serde(rename = "workingType", default)]
+    #[serde(rename = "workingType", deserialize_with = "texto_o_nada", default)]
     pub referencia: String,
     #[serde(rename = "triggerPrice", deserialize_with = "string_or_f64", default)]
     pub trigger_price: f64,
@@ -161,11 +168,11 @@ pub struct OrderAck {
     pub side: String,
     #[serde(rename = "type", default)]
     pub order_type: String,
-    #[serde(rename = "reduceOnly", default)]
+    #[serde(rename = "reduceOnly", deserialize_with = "si_o_no", default)]
     pub solo_reducir: bool,
-    #[serde(rename = "timeInForce", default)]
+    #[serde(rename = "timeInForce", deserialize_with = "texto_o_nada", default)]
     pub vigencia: String,
-    #[serde(rename = "positionSide", default)]
+    #[serde(rename = "positionSide", deserialize_with = "texto_o_nada", default)]
     pub lado_posicion: String,
     #[serde(rename = "updateTime", default)]
     pub update_time: u64,
