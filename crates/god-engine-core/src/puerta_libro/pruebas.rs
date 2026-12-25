@@ -423,7 +423,9 @@ fn la_linea_enlaza_la_reserva_y_conserva_ambas_puntuaciones() {
     c.registrar_con("ETHUSDT", fin, |args| linea.write_fmt(args).unwrap());
     assert!(!linea.cerrado);
     let texto = linea.as_str();
-    assert!(texto.contains("ts=1700000060000 symbol=ETHUSDT lado=compra slot=1 gen=42 modo=sombra"));
+    assert!(
+        texto.contains("ts=1700000060000 symbol=ETHUSDT lado=compra slot=1 gen=42 modo=sombra")
+    );
     assert!(texto.contains("nueva=1.0 marca=1"));
     assert!(texto.contains("retirada=6.0"));
     assert!(texto.contains(&format!("hoy={:?}", puntos.unwrap().compound_risk)));

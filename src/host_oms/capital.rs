@@ -32,6 +32,8 @@ struct Libro {
     aplicados: HashMap<u64, f64>,
     pendientes: VecDeque<(u64, Option<(f64, u64)>)>,
     validador: StateValidator,
+    /// Un descuadre firme se quedó sin explicar al cambiar de base. Lo suelta quien reinicia el motor.
+    sin_explicar: bool,
 }
 
 // /income ya deduplica las ejecuciones. Para aportes y retiradas manda el tranId,
@@ -151,8 +153,10 @@ impl Libro {
                     return Err("cuarentena en el historial");
                 }
                 if desde > inicio.saturating_add(1) {
-                    // El historial ya no llega a la base y no va a volver: se parte de esta foto.
+                    // El historial ya no llega a la base y no va a volver: se parte de esta foto. Si faltaba
+                    // dinero, sigue faltando aunque desde aquí cuadre todo.
                     self.base = Some((fin.max(marca), saldo));
+                    self.sin_explicar |= self.validador.congelado();
                     return Err("el historial no cubre desde la base, base nueva");
                 }
                 if fin <= inicio || marca > fin {
@@ -256,7 +260,8 @@ impl OmsSession {
         if estado.generation == ticket.sesion()
             && Arc::ptr_eq(ejecutor, &self.executors.load_full())
         {
-            estado.aumentos_congelados = c.congela && libro.validador.congelado();
+            estado.aumentos_congelados =
+                c.congela && (libro.sin_explicar || libro.validador.congelado());
         }
     }
 }
@@ -452,6 +457,10 @@ mod pruebas {
         libro.resolver(Some((45, 60, true)), &[]);
         assert_eq!(libro.base, Some((60, 49.0)));
         assert!(libro.validador.congelado());
+        // Desde la base nueva cuadra, pero el dólar que falta sigue sin explicar.
+        libro.corte(1, 70, Some((49.0, 69)));
+        libro.resolver(Some((45, 70, true)), &[]);
+        assert!(!libro.validador.congelado() && libro.sin_explicar);
     }
 
     #[test]

@@ -69,8 +69,8 @@ pub mod topological_metamorphosis;
 pub mod trailing;
 
 pub use topological_metamorphosis::{
-    TopologicalMetamorphosisEngine, TopologicalMetamorphosisParams, TopologicalMetamorphosisReport,
-    METAMORPHOSIS_NODES, NODE_NAMES,
+    METAMORPHOSIS_NODES, NODE_NAMES, TopologicalMetamorphosisEngine,
+    TopologicalMetamorphosisParams, TopologicalMetamorphosisReport,
 };
 
 /// D-752 — TASA DE ACIERTO MEDIDA, CON SU INCERTIDUMBRE (intervalo de Wilson).
@@ -903,8 +903,8 @@ fn marcar_insolvencia_si_acreditada(arena: &GlobalArena) {
 
 use risk_engine::RiskEngine;
 use signal_engine::{MakerEngine, MakerQuote, SignalIntent, SignalType};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 const CHROMODYNAMIC_GAUGE_SU3_OPERABLE: bool = false;
 const DONALDSON_THOMAS_QUANTUM_OPERABLE: bool = false;
@@ -6908,7 +6908,15 @@ impl GodEngineCore {
                     if self.trazas_diagnosticas {
                         telemetry_server::telemetry_log!(
                             "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={}",
-                            event_time_ms, self.diag_close_total, sym, slot_idx, if is_long { "LONG" } else { "SHORT" }, entry, exit_price, gross_pnl, reason
+                            event_time_ms,
+                            self.diag_close_total,
+                            sym,
+                            slot_idx,
+                            if is_long { "LONG" } else { "SHORT" },
+                            entry,
+                            exit_price,
+                            gross_pnl,
+                            reason
                         );
                     }
 
@@ -9238,7 +9246,13 @@ impl GodEngineCore {
             // La nota por lado se mide aparte. La referencia de RedTeam no cambia.
             let (generacion, observador) = &mut self.paredes[coin_id];
             let paredes = if *generacion == sym_gen {
-                observador.medir(event_time_ms, &self.red_team_gate, atr_pct, tda_void_risk, shape_def)
+                observador.medir(
+                    event_time_ms,
+                    &self.red_team_gate,
+                    atr_pct,
+                    tda_void_risk,
+                    shape_def,
+                )
             } else {
                 None
             };
@@ -9251,11 +9265,27 @@ impl GodEngineCore {
                 let pasa = self.red_team_gate.veredicto(c).is_ok() as u8 as f64;
                 (c.compound_risk, pasa, 1.0 - pasa)
             };
-            let (paredes_riesgo_compuesto, paredes_aprueba_compra, paredes_veto_compra) = diagnostico_paredes(0);
+            let (paredes_riesgo_compuesto, paredes_aprueba_compra, paredes_veto_compra) =
+                diagnostico_paredes(0);
             let (_, paredes_aprueba_venta, paredes_veto_venta) = diagnostico_paredes(1);
-            reggc!(self, coin_id, "paredes_riesgo_compuesto", paredes_riesgo_compuesto);
-            reggc!(self, coin_id, "paredes_aprueba_compra", paredes_aprueba_compra);
-            reggc!(self, coin_id, "paredes_aprueba_venta", paredes_aprueba_venta);
+            reggc!(
+                self,
+                coin_id,
+                "paredes_riesgo_compuesto",
+                paredes_riesgo_compuesto
+            );
+            reggc!(
+                self,
+                coin_id,
+                "paredes_aprueba_compra",
+                paredes_aprueba_compra
+            );
+            reggc!(
+                self,
+                coin_id,
+                "paredes_aprueba_venta",
+                paredes_aprueba_venta
+            );
             reggc!(self, coin_id, "paredes_veto_compra", paredes_veto_compra);
             reggc!(self, coin_id, "paredes_veto_venta", paredes_veto_venta);
             let compra = paredes.and_then(|l| l.nota(true));
@@ -11857,10 +11887,13 @@ impl GodEngineCore {
                         coin_id,
                         &calibrated_intent,
                         &self.arena,
-                        probe_occupied_at_batch_start.map(|ocupada| {
-                            ocupada || (candidate_is_probe && batch_probe_admitted)
-                        }),
-                        if calibrated_intent.signal == SignalType::Long { compra } else { venta },
+                        probe_occupied_at_batch_start
+                            .map(|ocupada| ocupada || (candidate_is_probe && batch_probe_admitted)),
+                        if calibrated_intent.signal == SignalType::Long {
+                            compra
+                        } else {
+                            venta
+                        },
                     );
                     // CAPITAL-UNICO V4H (INV-F): el dimensionable con el que Risk decidio;
                     // se revalida bajo la puerta al reservar.
@@ -12568,8 +12601,16 @@ impl GodEngineCore {
                                             (puntos_venta, red_team_short.is_err())
                                         };
                                         if libro.decidir(
-                                            &self.red_team_gate, c_idx, is_long, qty, target_pos_slot,
-                                            hoy, veto, atr_pct, tda_void_risk, shape_def,
+                                            &self.red_team_gate,
+                                            c_idx,
+                                            is_long,
+                                            qty,
+                                            target_pos_slot,
+                                            hoy,
+                                            veto,
+                                            atr_pct,
+                                            tda_void_risk,
+                                            shape_def,
                                         ) {
                                             continue;
                                         }
@@ -12740,7 +12781,9 @@ impl GodEngineCore {
                                                 medida: medida.con_kelly_encogido(
                                                     self.ultima_wb5[coin_id],
                                                     sym_gen,
-                                                    coin.metrics.trade_count.load(Ordering::Relaxed),
+                                                    coin.metrics
+                                                        .trade_count
+                                                        .load(Ordering::Relaxed),
                                                     nominal_size.min(qty * real_entry_price),
                                                     capital_de_la_decision.unwrap_or(f64::NAN),
                                                 ),
@@ -14593,7 +14636,10 @@ mod tests_d752_d756 {
         let (is_long, conf_base) = res_long.unwrap();
         assert!(is_long);
         // Base = 0.50 + 0.15 * 0.35 = 0.5525 (menor que el viejo suelo 0.58)
-        assert!(conf_base < 0.58, "conf_base {conf_base} debería ser continuo y menor que 0.58 cuando la coherencia es moderada");
+        assert!(
+            conf_base < 0.58,
+            "conf_base {conf_base} debería ser continuo y menor que 0.58 cuando la coherencia es moderada"
+        );
         assert!(
             conf_base >= 0.50,
             "conf_base {conf_base} no debe ser inferior a la probabilidad neutral 0.50"
@@ -14901,10 +14947,11 @@ mod w1_bocpd_tests {
             obs.observe(x);
             let mass: f64 = obs.run_length_posterior.iter().sum();
             assert!((mass - 1.0).abs() < 1e-12, "t={t}: mass={mass}");
-            assert!(obs
-                .run_length_posterior
-                .iter()
-                .all(|p| p.is_finite() && *p >= 0.0));
+            assert!(
+                obs.run_length_posterior
+                    .iter()
+                    .all(|p| p.is_finite() && *p >= 0.0)
+            );
             assert!(obs.segment_mean.iter().all(|m| m.is_finite()));
         }
     }
@@ -18237,11 +18284,13 @@ mod reg3_dedup_tests {
         assert_eq!(core_nuevo.reg_caches.dedup_skips, 0);
         assert_eq!(ts_de(&core_nuevo, "ml_prob"), 1_000);
         assert_eq!(ts_de(&core_nuevo, "c0:ml_prob"), 1_000);
-        assert!(core_nuevo
-            .arena
-            .registry
-            .get_scoped_strict("BTCUSDT", "ml_prob")
-            .is_none());
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_scoped_strict("BTCUSDT", "ml_prob")
+                .is_none()
+        );
         assert_paridad_lectores_to_bits(
             &mut core_nuevo,
             reg_antiguo,
@@ -18305,16 +18354,20 @@ mod reg3_dedup_tests {
             0.0,
         );
         assert_eq!(core_nuevo.reg_caches.dedup_skips, 3);
-        assert!(core_nuevo
-            .arena
-            .registry
-            .get_value_fast("statarb_beta")
-            .is_none());
-        assert!(core_nuevo
-            .arena
-            .registry
-            .get_for_coin_strict(0, "statarb_beta")
-            .is_none());
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_value_fast("statarb_beta")
+                .is_none()
+        );
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_for_coin_strict(0, "statarb_beta")
+                .is_none()
+        );
         assert_eq!(ts_de(&core_nuevo, "BTCUSDT_statarb_beta"), 3_000);
         assert_paridad_lectores_to_bits(
             &mut core_nuevo,
@@ -18419,11 +18472,13 @@ mod reg3_dedup_tests {
             9.5,
         );
         assert_eq!(core_nuevo.reg_caches.dedup_skips, 5);
-        assert!(core_nuevo
-            .arena
-            .registry
-            .get_scoped_strict("", "statarb_beta")
-            .is_none());
+        assert!(
+            core_nuevo
+                .arena
+                .registry
+                .get_scoped_strict("", "statarb_beta")
+                .is_none()
+        );
         assert_paridad_lectores_to_bits(
             &mut core_nuevo,
             reg_antiguo,

@@ -54,20 +54,23 @@ fn orden(fuente: &str, pasos: &[&str]) {
 
 fn anclas_del_adaptador() {
     // Stream: testigo de era y candado en el mismo paso; fills de entrada por identidad.
-    orden(STREAM, &[
-        "let aplicado = self.puente.con_era_vigente(self.era, |_| {",
-        "libro.fill_de_cierre(",
-        "libro.cierre_externo(arena);",
-        "if veta_cierre && aplicado.is_some() {",
-        "let _ = self.puente.evidencia_perdida(self.era);",
-        "let orden_terminal = matches!(",
-        "let aplicado = self.puente.con_era_vigente(self.era, |_| {",
-        // V4J (punto 2): con cantidad y comision tal como llegan; sin `T`, sin marca.
-        "marca: marca_fill,",
-        "libro.fill_de_entrada_del_stream(",
-        "if let (true, false, Some(t)) =\n                            (orden_terminal, coid.starts_with(\"mc_\"), marca_fill)\n                        {",
-        "libro.marca_de_orden_con_acumulado(\n                                arena,\n                                coin_id,\n                                coid,\n                                t,\n                                acumulado_e8,\n                            );",
-    ]);
+    orden(
+        STREAM,
+        &[
+            "let aplicado = self.puente.con_era_vigente(self.era, |_| {",
+            "libro.fill_de_cierre(",
+            "libro.cierre_externo(arena);",
+            "if veta_cierre && aplicado.is_some() {",
+            "let _ = self.puente.evidencia_perdida(self.era);",
+            "let orden_terminal = matches!(",
+            "let aplicado = self.puente.con_era_vigente(self.era, |_| {",
+            // V4J (punto 2): con cantidad y comision tal como llegan; sin `T`, sin marca.
+            "marca: marca_fill,",
+            "libro.fill_de_entrada_del_stream(",
+            "if let (true, false, Some(t)) =\n                            (orden_terminal, coid.starts_with(\"mc_\"), marca_fill)\n                        {",
+            "libro.marca_de_orden_con_acumulado(\n                                arena,\n                                coin_id,\n                                coid,\n                                t,\n                                acumulado_e8,\n                            );",
+        ],
+    );
     // Host: funding con testigo; confirmaciones con la marca terminal; cuenta; evidencia.
     orden(
         HOST,
@@ -125,19 +128,22 @@ fn anclas_del_adaptador() {
         !texto(HOST).contains("map(|o| o.marca_fill_ms)"),
         "una confirmacion vuelve a usar la marca del ACK"
     );
-    orden(OMS, &[
-        ".vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);",
-        "async fn configure_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String> {",
-        "self.revalidar_capital()?;",
-        "self.transport.configure_leverage(symbol, leverage).await",
-        "async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {",
-        "self.revalidar_capital()?;",
-        "let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();",
-        "self.transport.submit_entry(request).await",
-        // V4J (punto 1): el cruce ejecuta el validador de la sesion y del libro.
-        "if !frontera.cruzada() {",
-        "frontera.paso(&validar, || std::future::Future::poll(envio.as_mut(), cx))",
-    ]);
+    orden(
+        OMS,
+        &[
+            ".vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);",
+            "async fn configure_leverage(&self, symbol: &str, leverage: u32) -> Result<(), String> {",
+            "self.revalidar_capital()?;",
+            "self.transport.configure_leverage(symbol, leverage).await",
+            "async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {",
+            "self.revalidar_capital()?;",
+            "let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();",
+            "self.transport.submit_entry(request).await",
+            // V4J (punto 1): el cruce ejecuta el validador de la sesion y del libro.
+            "if !frontera.cruzada() {",
+            "frontera.paso(&validar, || std::future::Future::poll(envio.as_mut(), cx))",
+        ],
+    );
     orden(
         NUCLEO,
         &[

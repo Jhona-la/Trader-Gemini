@@ -73,10 +73,13 @@ fn anclas_del_adaptador() {
     // `on_capital` (CAPITAL_UPDATE y update_dynamic_capital) recibe la observacion del puente.
     // T2: el stream la entrega con su revision (`on_capital_aceptado`) y el sink del host vive en
     // `src/demo_tel.rs`; su emision real la prueba `tests/demo_tel_capital_update_sink_contract.rs`.
-    orden(STREAM, &[
-        "let r = self.puente.observar_stream_del_socket(\n                self.era,\n                socket,\n                hora_evento,\n                &evento,\n                |obs| {",
-        "sink.on_capital_aceptado(obs.saldo, &revision);",
-    ]);
+    orden(
+        STREAM,
+        &[
+            "let r = self.puente.observar_stream_del_socket(\n                self.era,\n                socket,\n                hora_evento,\n                &evento,\n                |obs| {",
+            "sink.on_capital_aceptado(obs.saldo, &revision);",
+        ],
+    );
     orden(
         DEMO_TEL_MOD,
         &[

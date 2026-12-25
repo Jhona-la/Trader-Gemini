@@ -1317,10 +1317,16 @@ async fn ensure_position_protected(
     }
     let (tp_price, sl_price) =
         genome_protection_prices(arena, symbol, is_long, entry_price, entry_tau_ms);
-    let micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros();
+    // Con la hora de Binance: por ella se sabe qué entrada cierra esta pierna (`limite_entrada`). Los tres últimos
+    // dígitos, del reloj de aquí, sólo la distinguen de otra del mismo milisegundo.
+    let micros = executor.get_synced_timestamp() * 1_000
+        + u64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_micros()
+                % 1_000,
+        );
     // Precio VIVO del arena para el reintento -2021: cuando la posición
     // deriva más allá del nivel del genoma calculado desde el ENTRY, el
     // trigger "dispararía inmediatamente". Reposicionar la MISMA fracción
@@ -2041,13 +2047,14 @@ fn restore_kelly_envelope(
         );
         return false;
     }
-    if let Some(datos) = v.get("cierres") {
-        let Ok(vistos) = serde_json::from_value(datos.clone()) else {
-            telemetry_server::telemetry_log!("⚠️ [KELLY] Identidades ilegibles en la envolvente");
-            return false;
-        };
-        *cierres = vistos;
-    }
+    // Sin la lista de cierres es un archivo de antes, con medias aprendidas con la cuenta vieja: se empieza de nuevo.
+    let Some(Ok(vistos)) = v.get("cierres").map(|x| serde_json::from_value(x.clone())) else {
+        telemetry_server::telemetry_log!(
+            "⚠️ [KELLY] kelly_envelope.json sin cierres contados — envolvente fresca"
+        );
+        return false;
+    };
+    *cierres = vistos;
     env.posterior.alpha = alpha;
     env.posterior.beta = beta;
     env.avg_win = avg_win;
@@ -2463,6 +2470,42 @@ fn recover_position_context(symbol: &str, is_long: bool) -> Option<RecoveredCont
 /// Umbral conservador: compactar sólo cuando supera 500 líneas. Escritura
 /// atómica (tmp + rename); líneas corruptas se descartan en la compactación
 /// (la lectura ya era tolerante línea a línea).
+/// La entrada que va a cerrar una salida de emergencia, buscada antes de mandarla: la orden se la lleva y el
+/// aviso de Binance enseña el resultado de verdad. Sin ella Kelly no veía estas salidas, que suelen perder.
+fn entrada_de_emergencia(
+    arena: &quantum_arena::GlobalArena,
+    symbol: &str,
+    was_long: bool,
+) -> Option<execution_engine::trade_accounting::EntradaCierre> {
+    let ahora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let moneda = quantum_arena::symbol_registry::try_index(symbol).and_then(|i| arena.coins.get(i));
+    execution_engine::trade_accounting::entrada_de_cierre(
+        moneda.map(|c| &c.positions),
+        symbol,
+        was_long,
+        ahora,
+        "",
+    )
+}
+
+/// Manda la orden de una salida de emergencia con su entrada, si se sabe cuál es.
+async fn con_su_entrada<T>(
+    entrada: Option<execution_engine::trade_accounting::EntradaCierre>,
+    orden: impl std::future::Future<Output = T>,
+) -> T {
+    match entrada {
+        Some(_) => {
+            execution_engine::order_registry::CIERRE_LOCAL
+                .scope(entrada, orden)
+                .await
+        }
+        None => orden.await,
+    }
+}
+
 /// B3.19 — CIERRE DE EMERGENCIA a la contabilidad: los reduce-only de
 /// emergencia (naked-escalation B3.5, X-009 del OCO de entrada) cerraban
 /// posiciones reales que ni el core ni B3.7 veían — invisibles al diario y
@@ -2474,6 +2517,7 @@ fn record_emergency_close(
     was_long: bool,
     qty: f64,
     arena: &Arc<quantum_arena::GlobalArena>,
+    entrada: Option<execution_engine::trade_accounting::EntradaCierre>,
     trigger: &'static str,
 ) {
     let ts_ms = std::time::SystemTime::now()
@@ -2481,13 +2525,6 @@ fn record_emergency_close(
         .unwrap_or_default()
         .as_millis() as u64;
     let moneda = quantum_arena::symbol_registry::try_index(symbol).and_then(|i| arena.coins.get(i));
-    let entrada = execution_engine::trade_accounting::entrada_de_cierre(
-        moneda.map(|c| &c.positions),
-        symbol,
-        was_long,
-        ts_ms,
-        "",
-    );
     let entry_price = entrada.map_or(0.0, |e| e.precio);
     let exit_price = moneda.map_or(0.0, |c| c.current_price.load(Ordering::Relaxed));
     // Shared direction convention: a long gains when exit > entry.
@@ -2544,10 +2581,14 @@ fn compact_position_journal() {
     if lines.len() <= COMPACT_THRESHOLD {
         return;
     }
+    // Las últimas quinientas se quedan todas: el par de una entrada que no es la última puede seguir vivo, y su
+    // cierre la busca aquí. De las de antes, la más nueva de cada moneda y lado que no salga en ellas.
+    let corte = lines.len() - COMPACT_THRESHOLD;
+    let mut recientes = Vec::with_capacity(COMPACT_THRESHOLD);
     let mut latest: std::collections::HashMap<(String, bool), (u64, &str)> =
         std::collections::HashMap::new();
     let mut discarded = 0usize;
-    for line in &lines {
+    for (i, line) in lines.iter().enumerate() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             discarded += 1;
             continue;
@@ -2560,7 +2601,10 @@ fn compact_position_journal() {
             v.get("long").and_then(|x| x.as_bool()).unwrap_or(false),
         );
         let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
-        if latest.get(&key).map(|(b, _)| ts >= *b).unwrap_or(true) {
+        if i >= corte {
+            latest.remove(&key);
+            recientes.push((ts, *line));
+        } else if latest.get(&key).map(|(b, _)| ts >= *b).unwrap_or(true) {
             latest.insert(key, (ts, line));
         }
     }
@@ -2571,7 +2615,7 @@ fn compact_position_journal() {
     use std::io::Write;
     let mut kept = 0usize;
     // Orden por ts: el diario queda determinista y legible.
-    let mut ordered: Vec<_> = latest.values().collect();
+    let mut ordered: Vec<_> = latest.into_values().chain(recientes).collect();
     ordered.sort_by_key(|(ts, _)| *ts);
     for (_, line) in ordered {
         if writeln!(f, "{line}").is_ok() {
@@ -7649,16 +7693,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             })
                                             .map(|r| r.position_amt.abs());
                                         if let Some(rq) = real_qty {
+                                            let entrada =
+                                                entrada_de_emergencia(&arena_wd, &close_sym, close_long);
                                             let close_res = match exec_esc
                                                 .get_symbol_filter(&close_sym)
                                                 .await
                                             {
                                                 Ok(f) => {
-                                                    exec_esc
-                                                        .execute_reduce_only_market(
-                                                            &close_sym, close_long, rq, f.step_size,
-                                                        )
-                                                        .await
+                                                    let orden = exec_esc.execute_reduce_only_market(
+                                                        &close_sym, close_long, rq, f.step_size,
+                                                    );
+                                                    con_su_entrada(entrada, orden).await
                                                 }
                                                 Err(e) => Err(format!("filtro: {e}")),
                                             };
@@ -7698,6 +7743,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         close_long,
                                                         rq,
                                                         &arena_wd,
+                                                        entrada,
                                                         "NAKED-ESC",
                                                     );
                                                     if purga.is_ok() {
@@ -10658,14 +10704,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     break 'close_with_known_quantity;
                                                 }
                                             };
-                                            let close_res = entry_executor
+                                            let entrada = entrada_de_emergencia(
+                                                &arena_clone, &parsed_sym_str, is_long_close,
+                                            );
+                                            let orden = entry_executor
                                                 .execute_reduce_only_market_with_reconciliation(
                                                     &parsed_sym_str,
                                                     is_long_close,
                                                     close_qty,
                                                     dyn_step_size,
-                                                )
-                                                .await;
+                                                );
+                                            let close_res = con_su_entrada(entrada, orden).await;
                                             // La purga sólo sigue a un cierre completo o
                                             // a una posición plana comprobada, nunca a un
                                             // residual/unknown ni a un fallo de snapshot.
@@ -10685,6 +10734,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         is_long_close,
                                                         close_qty,
                                                         &arena_clone,
+                                                        entrada,
                                                         "X-009",
                                                     );
                                                     // Confirmed exposure is NOT an unfilled reservation.
