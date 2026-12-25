@@ -368,10 +368,14 @@ pub struct LibroDimensionable {
 }
 
 impl LibroDimensionable {
-    /// El host lo fija una vez, antes de activar la primera sesión.
-    pub fn fijar_parte_inicial(&mut self, parte: f64) {
-        assert!(!self.derivado && self.parte.is_none() && parte > 0.0 && parte < 1.0);
+    /// El host lo fija una vez, antes de activar la primera sesión. Si no puede, no debe operar: usaría el
+    /// dinero de la otra cartera.
+    pub fn fijar_parte_inicial(&mut self, parte: f64) -> Result<(), &'static str> {
+        if self.derivado || self.parte.is_some() || !(parte > 0.0 && parte < 1.0) {
+            return Err("la parte del capital se fija una vez, antes de empezar, y entre 0 y 1");
+        }
         self.parte = Some(parte);
+        Ok(())
     }
 
     fn presupuesto(&self, saldo: f64) -> f64 {
@@ -1324,7 +1328,8 @@ mod reparto_de_capital {
     #[test]
     fn fraccion_sin_tocar_el_saldo_ni_la_marca() {
         let mut libro = LibroDimensionable::default();
-        libro.fijar_parte_inicial(0.5);
+        libro.fijar_parte_inicial(0.5).unwrap();
+        assert!(libro.fijar_parte_inicial(0.5).is_err());
         libro.saldo = Some(1650.0);
         libro.marca = Some(123);
         assert_eq!(libro.dimensionable(), Some(825.0));

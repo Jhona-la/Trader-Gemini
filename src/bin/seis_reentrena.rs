@@ -1,7 +1,7 @@
 //! seis_reentrena CARPETA_DE_DATOS PRIMER_DIA_DEL_TRIMESTRE SALIDA
 //! Las horas son aperturas UTC desde la época Unix, salvo los índices locales de la rejilla.
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, Utc};
 use execution_engine::client::{BINANCE_ARCHIVO_URL, BINANCE_BASE_URL};
 use quantum_engine::model_manifest::write_atomic;
 use reqwest::{blocking::Client, Url};
@@ -46,17 +46,17 @@ fn direccion(texto: &str) -> Result<Url> {
 }
 
 fn hora(dia: NaiveDate) -> usize {
-    (dia.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() / 3600) as usize
+    (dia.and_time(NaiveTime::MIN).and_utc().timestamp() / 3600) as usize
 }
 
 fn fecha(h: usize) -> NaiveDate {
     DateTime::<Utc>::from_timestamp(h as i64 * 3600, 0)
-        .unwrap()
+        .unwrap_or_default()
         .date_naive()
 }
 
 fn mes(dia: NaiveDate) -> NaiveDate {
-    dia.with_day(1).unwrap()
+    dia.with_day(1).unwrap_or(dia)
 }
 
 fn trimestre(texto: &str) -> Result<usize> {
@@ -164,16 +164,16 @@ fn local(ruta: &Path, maximo: u64) -> Result<Option<Vec<u8>>> {
 }
 
 fn reintenta<T>(mut tarea: impl FnMut() -> Result<T>) -> Result<T> {
-    for intento in 0..4 {
+    for intento in 0..3 {
         match tarea() {
-            Err(e) if intento < 3 => {
+            Err(e) => {
                 eprintln!("Reintento {} de 3 por {e:#}", intento + 1);
                 thread::sleep(Duration::from_secs(1 << intento));
             }
-            otro => return otro,
+            bien => return bien,
         }
     }
-    unreachable!()
+    tarea()
 }
 
 struct Red {
@@ -244,7 +244,7 @@ impl Red {
     // Conserva separados los dos ZIP de igual nombre y los JSON sin CHECKSUM del editor.
     fn cache(&self, clave: &str, url: &Url, oficial: bool) -> Result<Vec<u8>> {
         let ruta = self.carpeta.join(clave);
-        let nombre = clave.rsplit('/').next().unwrap();
+        let nombre = clave.rsplit('/').next().unwrap_or(clave);
         let sufijo = if oficial {
             ".CHECKSUM"
         } else {
@@ -252,9 +252,11 @@ impl Red {
         };
         let recibo = ruta.with_file_name(format!("{nombre}{sufijo}"));
         let previo = local(&ruta, MAX_BYTES)?;
-        if let (Some(d), Some(s)) = (&previo, local(&recibo, 1024)?) {
-            if comprueba(d, &s, nombre) {
-                return Ok(previo.unwrap());
+        let suma = local(&recibo, 1024)?;
+        let vale = |(d, s): (&Vec<u8>, &Vec<u8>)| comprueba(d, s, nombre);
+        if previo.as_ref().zip(suma.as_ref()).is_some_and(vale) {
+            if let Some(d) = previo {
+                return Ok(d);
             }
         }
         reintenta(|| {
@@ -648,7 +650,7 @@ fn censo(red: &Red) -> Result<(usize, Vec<String>)> {
         simbolos.contains("BTCUSDT") && simbolos.len() <= MAX_MONEDAS,
         "revisar el censo USD-M"
     );
-    let mut inicio = hora(NaiveDate::from_ymd_opt(2019, 12, 31).unwrap());
+    let mut inicio = hora(NaiveDate::from_ymd_opt(2019, 12, 31).unwrap_or_default());
     let mut orden = Vec::new();
     for archivo in ["m.json", "refe.json"] {
         if let Some(datos) = local(&red.carpeta.join(archivo), MAX_BYTES)? {
@@ -1071,7 +1073,7 @@ fn lee_velas(red: &Red, s: &str, c: Calendario, partes: &[Parte]) -> Result<Reji
     }
     if s == "BTCUSDT" {
         exige!(
-            r.cierre.last().unwrap().is_finite(),
+            r.cierre.last().is_some_and(|v| v.is_finite()),
             "aún falta la vela testigo del cierre"
         );
     }
@@ -1232,12 +1234,6 @@ struct Fila {
     x: [f64; MEDIDAS],
     y: [Option<Etiqueta>; 3],
 }
-
-// Las cotas del informe incluyen el relleno de las estructuras en 64 bits.
-const _: () = assert!(std::mem::size_of::<Fila>() <= 440);
-const _: () = assert!(std::mem::size_of::<Parte>() <= 24);
-const _: () = assert!(std::mem::size_of::<Candidata>() <= 16);
-const _: () = assert!(MEDIDAS == seis_entrena::MEDIDAS && PUESTOS == 100);
 
 impl Fila {
     fn vacia() -> Self {
@@ -1636,6 +1632,15 @@ mod pruebas {
             diario: 12e6,
             volatilidad,
         }
+    }
+
+    /// La memoria que promete el informe, con el relleno de las estructuras en 64 bits.
+    #[test]
+    fn las_filas_caben_en_lo_previsto() {
+        assert!(std::mem::size_of::<Fila>() <= 440);
+        assert!(std::mem::size_of::<Parte>() <= 24);
+        assert!(std::mem::size_of::<Candidata>() <= 16);
+        assert_eq!((MEDIDAS, PUESTOS), (seis_entrena::MEDIDAS, 100));
     }
 
     #[test]

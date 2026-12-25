@@ -4708,7 +4708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let mut libro = arena_real.config.entry_publication_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(parte) = execution_engine::reparto::fraccion_bot() {
-                libro.fijar_parte_inicial(parte);
+                libro.fijar_parte_inicial(parte)?;
                 arena_real.unified_capital.store(initial_capital * parte, Ordering::Relaxed);
             }
             libro.activar(&arena_real);
