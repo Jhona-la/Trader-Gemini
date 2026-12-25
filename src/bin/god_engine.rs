@@ -2297,6 +2297,7 @@ fn anotar_diario_de_posicion(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn anotar_diario_de_posicion_en(
     ruta: &std::path::Path,
     arena: &quantum_arena::GlobalArena,
