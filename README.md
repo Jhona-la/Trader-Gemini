@@ -1,15 +1,15 @@
 # 🏦 TRADER GEMINI v5 — Sistema de Trading Algorítmico en Rust
 
 **Stack**: Rust puro (workspace de 23 crates) · Binance Futures (testnet + mainnet)
-**Estado**: FASE 0 del Plan Maestro completada. **NO operar en mainnet hasta Fase 7.4.**
+**Estado**: sólo Testnet; ningún genoma aceptado todavía. **NO operar en mainnet.** Detalle con fecha: [`.agents/MEMORIA.md`](.agents/MEMORIA.md) §2.
 
 > 📘 Este README describe el sistema REAL (Rust). El histórico del proyecto
 > (era Python) está archivado en `../TraderGemini_archivo/`.
 
 ## Qué es
 
-Sistema de trading cuantitativo para Binance USDT-M Futures con dos motores
-coordinados (scalping + swing), evolución genética de parámetros (genoma),
+Sistema de trading cuantitativo para Binance USDT-M Futures con un motor de
+horizonte continuo (de segundos a horas), evolución genética de parámetros (genoma),
 inferencia ML en el hot-path (forests + MLP) y telemetría de baja latencia.
 
 **Principio de diseño (Plan Maestro)**: paridad total backtest ↔ demo(testnet)
@@ -21,7 +21,7 @@ bayesiano con cota de ruina), no de constantes; fees como función objetivo
 
 ```
 data-pipeline (WS/REST) ──► feature-engine ──► god-engine-core ──► risk-engine
-        │                        │                (scalp+swing+ML)       │
+        │                        │              (continuo + ML)          │
         ▼                        ▼                     ▼                 ▼
   storage-engine (lakehouse)  models/           quantum-arena      execution-engine
                                                      ▲                 │
@@ -35,8 +35,9 @@ binarios, código muerto, linaje de archivos runtime, mapa de hardcode).
 ## Quickstart (desarrollo)
 
 ```bash
-cargo check --workspace --all-targets   # debe estar GREEN
-cargo test --workspace --lib            # 17/17 tests
+# Windows, con el compilador de rust-toolchain.toml. Desde Linux: .agents/MEMORIA.md §4
+bash scripts/cargo_semaforo.sh check -p <crate>
+bash scripts/cargo_semaforo.sh test -p <crate> --locked
 ```
 
 ## Quickstart (demo/testnet — ÚNICO modo permitido por ahora)
