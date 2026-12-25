@@ -71,6 +71,8 @@ pub mod ruin;
 pub mod ryu_takayanagi_entanglement;
 pub mod selection_stats;
 pub mod sonda;
+/// Cuánto multiplicar la cartera de los seis modelos para un tope de caída.
+pub mod tamano_cartera;
 pub mod tensor_network_mps_dmrg;
 pub mod tope_exposicion;
 pub mod toric_code_stabilizer;
