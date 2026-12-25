@@ -64,7 +64,10 @@ pub enum SiguienteFrame<T> {
 
 /// V4E: siguiente frame de `lector`, o [`SiguienteFrame::Mudo`] si no llega
 /// ninguno en `plazo`.
-pub async fn siguiente_frame<S>(lector: &mut S, plazo: std::time::Duration) -> SiguienteFrame<S::Item>
+pub async fn siguiente_frame<S>(
+    lector: &mut S,
+    plazo: std::time::Duration,
+) -> SiguienteFrame<S::Item>
 where
     S: futures_util::Stream + Unpin,
 {
@@ -585,7 +588,10 @@ impl UserDataStreamer {
             // pedida después de abrir el socket nuevo, ninguna entrada pasa; una
             // REST del hueco aplica sus datos al freno pero no suelta el veto.
             if let Err(e) = self.perdida_legacy_de_reader(&reader) {
-                println!("🔌 [UDS] Pérdida del socket de la era {} ignorada por el puente: {e}", self.era);
+                println!(
+                    "🔌 [UDS] Pérdida del socket de la era {} ignorada por el puente: {e}",
+                    self.era
+                );
             }
             // I-11: tras el corte, la escalera (una conexión que no entregó
             // nada sigue subiendo; una que sí, empieza en el primer escalón).
@@ -619,7 +625,10 @@ impl UserDataStreamer {
     /// suelta el veto). Los cierres no lo consultan.
     pub fn sin_socket_todavia(&self) {
         if let Err(e) = self.puente.sin_socket(self.era) {
-            println!("🔌 [UDS] Arranque sin socket de la era {} ignorado por el puente: {e}", self.era);
+            println!(
+                "🔌 [UDS] Arranque sin socket de la era {} ignorado por el puente: {e}",
+                self.era
+            );
         }
     }
 
@@ -638,7 +647,10 @@ impl UserDataStreamer {
                 Some(apertura)
             }
             Err(e) => {
-                println!("🔌 [UDS] Apertura del primer socket de la era {} ignorada por el puente: {e}", self.era);
+                println!(
+                    "🔌 [UDS] Apertura del primer socket de la era {} ignorada por el puente: {e}",
+                    self.era
+                );
                 self.socket.store(self.puente.socket(), Ordering::Release);
                 None
             }
@@ -660,7 +672,10 @@ impl UserDataStreamer {
         // toca la caché de la vigente.
         let apertura = self.puente.abrir_socket_con_testigo(self.era);
         if let Err(e) = &apertura {
-            println!("🔌 [UDS] Reconexión de la era {} ignorada por el puente: {e}", self.era);
+            println!(
+                "🔌 [UDS] Reconexión de la era {} ignorada por el puente: {e}",
+                self.era
+            );
         }
         // V4B: conservar el registro legacy. Esta muestra no da procedencia F7.
         self.socket.store(self.puente.socket(), Ordering::Release);
@@ -879,7 +894,11 @@ impl UserDataStreamer {
             #[serde(deserialize_with = "crate::order_types::string_or_f64", default)]
             orig_qty: f64,
             /// Precio trigger de la pierna (stops/algo); "0" si no aplica.
-            #[serde(rename = "sp", default, deserialize_with = "crate::order_types::string_or_f64")]
+            #[serde(
+                rename = "sp",
+                default,
+                deserialize_with = "crate::order_types::string_or_f64"
+            )]
             stop_price: f64,
             /// ¿El fill fue maker? (fill pasivo — medición B3.10 de
             /// selección adversa de la ruta maker).
@@ -956,7 +975,8 @@ impl UserDataStreamer {
             order_id: o.order_id,
             status: OrderStatus::parse(&o.order_status),
             orig_qty: o.orig_qty,
-            cumulative_filled_qty: numero_del_evento(o.cumulative_filled_qty.as_ref()).unwrap_or(0.0),
+            cumulative_filled_qty: numero_del_evento(o.cumulative_filled_qty.as_ref())
+                .unwrap_or(0.0),
             last_filled_qty: numero_del_evento(o.last_filled_qty.as_ref()).unwrap_or(0.0),
             last_filled_price: last_filled_price_f64,
             avg_price: if o.avg_price > 0.0 {
@@ -1001,8 +1021,12 @@ impl UserDataStreamer {
         // V4J (punto 2, revision previa de Codex): sin `N` (ausente o vacio) el activo del cargo
         // no esta atribuido: desconocida, como la cifra ausente o ilegible.
         let comision_libro = match (comision_leida, o.commission_asset.as_deref().map(str::trim)) {
-            (None, _) | (_, None) | (_, Some("")) => quantum_arena::dimensionable::ComisionDeFill::Desconocida,
-            (Some(c), Some(a)) if a.eq_ignore_ascii_case("USDT") => quantum_arena::dimensionable::ComisionDeFill::Activo(c),
+            (None, _) | (_, None) | (_, Some("")) => {
+                quantum_arena::dimensionable::ComisionDeFill::Desconocida
+            }
+            (Some(c), Some(a)) if a.eq_ignore_ascii_case("USDT") => {
+                quantum_arena::dimensionable::ComisionDeFill::Activo(c)
+            }
             (Some(_), Some(_)) => quantum_arena::dimensionable::ComisionDeFill::OtroActivo,
         };
         let cantidad_e8 = decimal_e8(o.last_filled_qty.as_ref());
@@ -1063,15 +1087,15 @@ impl UserDataStreamer {
                 && (pierna.is_empty()
                     || pierna == "BOTH"
                     || pierna == if was_long { "LONG" } else { "SHORT" });
+            let posiciones = self.arena.as_ref().and_then(|arena| {
+                let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
+                Some(&arena.coins.get(i)?.positions)
+            });
             let entrada = if !lado_valido {
                 None
             } else if del_nucleo {
                 recibo // Un recibo ambiguo nunca se sustituye por una nueva ocupante.
             } else {
-                let posiciones = self.arena.as_ref().and_then(|arena| {
-                    let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
-                    Some(&arena.coins.get(i)?.positions)
-                });
                 crate::trade_accounting::entrada_de_cierre(
                     posiciones,
                     &update.symbol,
@@ -1082,6 +1106,23 @@ impl UserDataStreamer {
             };
             let entry_price = entrada.map_or(0.0, |e| e.precio);
             let qty = update.last_filled_qty;
+            // La conciliación de cada minuto ya descontó de la ranura los trozos anteriores de esta orden. Si es
+            // la única abierta de su lado, basta con que quepa este trozo. En lo demás manda el acumulado.
+            let unica = !del_nucleo
+                && entrada.and_then(|e| e.reserva).zip(posiciones).is_some_and(
+                    |((ranura, generacion), p)| {
+                        let mut abiertas = p.slots().into_iter().enumerate().filter(|(_, s)| {
+                            s.is_open() && s.is_long.load(Ordering::Relaxed) == was_long
+                        });
+                        matches!((abiertas.next(), abiertas.next()), (Some((i, s)), None)
+                            if i == ranura && s.generation.load(Ordering::Acquire) == generacion)
+                    },
+                );
+            let a_cubrir = if unica {
+                qty
+            } else {
+                update.cumulative_filled_qty
+            };
             // D-701: fuente única del PnL bruto. La fórmula que había aquí
             // —`(entrada − salida)·qty·signo` con `signo = +1` para el largo—
             // invertía el signo en AMBAS direcciones: cada TP se apuntaba como
@@ -1137,7 +1178,7 @@ impl UserDataStreamer {
                 activo_comision,
                 cambio,
                 comision_entrada_usdt: entrada
-                    .filter(|e| update.cumulative_filled_qty <= e.cantidad)
+                    .filter(|e| a_cubrir <= e.cantidad)
                     .and_then(|e| e.prorrata(qty)),
                 trigger,
                 slippage_bps,
@@ -1167,12 +1208,33 @@ impl UserDataStreamer {
                 update.last_filled_price,
                 o.is_maker,
                 update.commission,
+                crate::trade_accounting::ContextoEntrada {
+                    id_cliente: &update.client_order_id,
+                    paredes: self.registry.paredes_de_entrada(
+                        &update.client_order_id,
+                        &update.symbol,
+                        &update.side,
+                    ),
+                    comision_usdt: update.symbol.ends_with("USDT")
+                        && matches!(
+                            &comision_libro,
+                            quantum_arena::dimensionable::ComisionDeFill::Activo(_)
+                        ),
+                },
             );
             // DEMO_TEL T2: el tradeId nativo del mismo fill (une con FILL e income);
             // si el evento no lo trajo (`t` ausente = 0), AUSENTE, nunca un sustituto.
             // Igual el activo de la comisión. Esta rama es sólo la de entradas.
-            let fee_trade_id = if update.trade_id == 0 { "AUSENTE".to_string() } else { update.trade_id.to_string() };
-            let fee_asset = if update.commission_asset.is_empty() { "AUSENTE" } else { update.commission_asset.as_str() };
+            let fee_trade_id = if update.trade_id == 0 {
+                "AUSENTE".to_string()
+            } else {
+                update.trade_id.to_string()
+            };
+            let fee_asset = if update.commission_asset.is_empty() {
+                "AUSENTE"
+            } else {
+                update.commission_asset.as_str()
+            };
             println!(
                 "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={:.8} fee_asset={} is_maker={} alcance=ENTRADA",
                 update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, update.commission, fee_asset, o.is_maker
@@ -1186,12 +1248,16 @@ impl UserDataStreamer {
         if new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {
             // V4J (punto 2): otra moneda no resta del USDT; una comision desconocida no tiene
             // importe que retener: veto hasta una REST pedida despues (como un cierre externo).
-            let comision_desconocida = matches!(comision_libro, quantum_arena::dimensionable::ComisionDeFill::Desconocida);
-            let comision_usdt = if !comision_desconocida && update.commission_asset.eq_ignore_ascii_case("USDT") {
-                update.commission
-            } else {
-                0.0
-            };
+            let comision_desconocida = matches!(
+                comision_libro,
+                quantum_arena::dimensionable::ComisionDeFill::Desconocida
+            );
+            let comision_usdt =
+                if !comision_desconocida && update.commission_asset.eq_ignore_ascii_case("USDT") {
+                    update.commission
+                } else {
+                    0.0
+                };
             let coid = update.client_order_id.as_str();
             let externo = coid.starts_with("autoclose") || coid.starts_with("adl_autoclose");
             let veta_cierre = externo || comision_desconocida;
@@ -1253,7 +1319,8 @@ impl UserDataStreamer {
                     // V4J (puntos 2 y 3): con su cantidad (`l`) y la comision tal como llego;
                     // sin `T` el fill no lleva marca. Una comision desconocida sin reserva veta
                     // hasta una REST pedida despues (el libro lo devuelve).
-                    let cantidad = Some(update.last_filled_qty).filter(|q| q.is_finite() && *q > 0.0);
+                    let cantidad =
+                        Some(update.last_filled_qty).filter(|q| q.is_finite() && *q > 0.0);
                     let aplicado = self.puente.con_era_vigente(self.era, |_| {
                         let mut libro = arena
                             .config
@@ -1273,8 +1340,16 @@ impl UserDataStreamer {
                             };
                             veta = libro.fill_de_entrada_del_stream(arena, coin_id, coid, &fill);
                         }
-                        if let (true, false, Some(t)) = (orden_terminal, coid.starts_with("mc_"), marca_fill) {
-                            libro.marca_de_orden_con_acumulado(arena, coin_id, coid, t, acumulado_e8);
+                        if let (true, false, Some(t)) =
+                            (orden_terminal, coid.starts_with("mc_"), marca_fill)
+                        {
+                            libro.marca_de_orden_con_acumulado(
+                                arena,
+                                coin_id,
+                                coid,
+                                t,
+                                acumulado_e8,
+                            );
                         }
                         veta
                     });
@@ -1386,31 +1461,39 @@ impl UserDataStreamer {
                 .first()
                 .and_then(|b| b.wallet_balance)
                 .filter(|wb| wb.is_finite() && *wb >= 0.0);
-            let posiciones = ev
-                .a
-                .positions
-                .iter()
-                .filter(|p| {
-                    crate::puente_cuenta::margen_en_activo(&p.symbol, p.margin_asset.as_deref(), activo)
-                })
-                .map(|p| {
-                    let lado = if p.position_side.is_empty() {
-                        "BOTH".to_string()
-                    } else {
-                        p.position_side.clone()
-                    };
-                    // V3 (P1.3): cantidad o PnL ausente o no finito = dato
-                    // inválido (equity incompleta), nunca un cierre ni un cero.
-                    let cantidad = numero_del_evento(p.position_amt.as_ref());
-                    let upnl = numero_del_evento(p.unrealized_pnl.as_ref());
-                    let dato = match (cantidad, upnl) {
-                        (Some(c), _) if c.abs() <= 1e-8 => crate::puente_cuenta::DatoPosicion::Cerrada,
-                        (Some(c), Some(u)) => crate::puente_cuenta::DatoPosicion::Abierta { cantidad: c, upnl: u },
-                        _ => crate::puente_cuenta::DatoPosicion::Invalida,
-                    };
-                    ((p.symbol.clone(), lado), dato)
-                })
-                .collect();
+            let posiciones =
+                ev.a.positions
+                    .iter()
+                    .filter(|p| {
+                        crate::puente_cuenta::margen_en_activo(
+                            &p.symbol,
+                            p.margin_asset.as_deref(),
+                            activo,
+                        )
+                    })
+                    .map(|p| {
+                        let lado = if p.position_side.is_empty() {
+                            "BOTH".to_string()
+                        } else {
+                            p.position_side.clone()
+                        };
+                        // V3 (P1.3): cantidad o PnL ausente o no finito = dato
+                        // inválido (equity incompleta), nunca un cierre ni un cero.
+                        let cantidad = numero_del_evento(p.position_amt.as_ref());
+                        let upnl = numero_del_evento(p.unrealized_pnl.as_ref());
+                        let dato = match (cantidad, upnl) {
+                            (Some(c), _) if c.abs() <= 1e-8 => {
+                                crate::puente_cuenta::DatoPosicion::Cerrada
+                            }
+                            (Some(c), Some(u)) => crate::puente_cuenta::DatoPosicion::Abierta {
+                                cantidad: c,
+                                upnl: u,
+                            },
+                            _ => crate::puente_cuenta::DatoPosicion::Invalida,
+                        };
+                        ((p.symbol.clone(), lado), dato)
+                    })
+                    .collect();
             // V4B: se conservan las dos marcas: `T` ordena el componente y `E`,
             // dentro del mismo socket, desempata dos eventos con la misma `T`.
             let hora_evento = ev.event_time.filter(|t| *t > 0);
@@ -1435,14 +1518,20 @@ impl UserDataStreamer {
                 marca_ms: evento.tiempo_ms,
                 hora_evento_ms: hora_evento,
             };
-            let r = self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento, |obs| {
-                // Una actualización sólo de posiciones no cambia el saldo:
-                // se publica la equity con el saldo que ya había.
-                if con_saldo {
-                    sink.on_capital_aceptado(obs.saldo, &revision);
-                }
-                sink.on_equity(obs.equity);
-            });
+            let r = self.puente.observar_stream_del_socket(
+                self.era,
+                socket,
+                hora_evento,
+                &evento,
+                |obs| {
+                    // Una actualización sólo de posiciones no cambia el saldo:
+                    // se publica la equity con el saldo que ya había.
+                    if con_saldo {
+                        sink.on_capital_aceptado(obs.saldo, &revision);
+                    }
+                    sink.on_equity(obs.equity);
+                },
+            );
             if let Err(e) = r {
                 // V4B: fuente, T, E y motivo (el host además lo resume cada 60 s).
                 println!(
@@ -1573,7 +1662,10 @@ fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
         _ => return None,
     };
     let (entero, fraccion) = texto.split_once('.').unwrap_or((texto.as_str(), ""));
-    if entero.is_empty() || !entero.bytes().all(|b| b.is_ascii_digit()) || !fraccion.bytes().all(|b| b.is_ascii_digit()) {
+    if entero.is_empty()
+        || !entero.bytes().all(|b| b.is_ascii_digit())
+        || !fraccion.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let (cifras, resto) = fraccion.split_at(fraccion.len().min(8));
@@ -1584,7 +1676,11 @@ fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
     while frac.len() < 8 {
         frac.push('0');
     }
-    entero.parse::<i64>().ok()?.checked_mul(100_000_000)?.checked_add(frac.parse::<i64>().ok()?)
+    entero
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(100_000_000)?
+        .checked_add(frac.parse::<i64>().ok()?)
 }
 
 /// Una protección no puede corresponder a una reapertura posterior a su creación.
@@ -2034,12 +2130,16 @@ mod tests {
         struct Cap(AtomicU64, AtomicU64);
         impl AccountSink for Cap {
             fn on_capital(&self, usdt: f64) {
-                self.0
-                    .store((usdt * 100.0).round() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.0.store(
+                    (usdt * 100.0).round() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             fn on_equity(&self, usdt: f64) {
-                self.1
-                    .store((usdt * 100.0).round() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.1.store(
+                    (usdt * 100.0).round() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             fn on_positions(&self, _p: &[RemotePosition]) {}
             fn on_bracket_close(&self, _c: &crate::trade_accounting::BracketClose) {}
@@ -2067,7 +2167,8 @@ mod tests {
         }
         impl AccountSink for CapTrack {
             fn on_capital(&self, usdt: f64) {
-                self.called.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.called
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.val_bits
                     .store(usdt.to_bits(), std::sync::atomic::Ordering::Relaxed);
             }
@@ -2091,7 +2192,11 @@ mod tests {
             sink_zero.called.load(std::sync::atomic::Ordering::Relaxed),
             "on_capital DEBE llamarse cuando Binance reporta wb=0.0"
         );
-        let val_zero = f64::from_bits(sink_zero.val_bits.load(std::sync::atomic::Ordering::Relaxed));
+        let val_zero = f64::from_bits(
+            sink_zero
+                .val_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         assert_eq!(val_zero, 0.0);
 
         // 2. Campo "wb" ausente: NO debe inventar un 0.0 silencioso ni emitir on_capital
@@ -2107,7 +2212,9 @@ mod tests {
         let raw_missing = r#"{"e":"ACCOUNT_UPDATE","a":{"B":[{"a":"USDT"}],"P":[]}}"#;
         streamer_missing.dispatch(raw_missing.as_bytes());
         assert!(
-            !sink_missing.called.load(std::sync::atomic::Ordering::Relaxed),
+            !sink_missing
+                .called
+                .load(std::sync::atomic::Ordering::Relaxed),
             "on_capital NO debe llamarse si el campo 'wb' está ausente (sin fabricación de cero)"
         );
     }
@@ -2441,8 +2548,14 @@ mod tests {
         let prefijo = r#"{"e":"ALGO_UPDATE","E":1700000000000,"o":{"zz":""#;
         let relleno = "a".repeat(239 - prefijo.len());
         let texto = format!("{prefijo}{relleno}\u{5e01}\u{5e01}\u{5e01}\"}}}}");
-        assert!(texto.len() > 240 && !texto.is_char_boundary(240), "el corte cae dentro de un carácter");
-        assert!(serde_json::from_str::<serde_json::Value>(&texto).is_ok(), "JSON válido");
+        assert!(
+            texto.len() > 240 && !texto.is_char_boundary(240),
+            "el corte cae dentro de un carácter"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&texto).is_ok(),
+            "JSON válido"
+        );
         streamer.dispatch(texto.as_bytes());
     }
 
@@ -2552,22 +2665,31 @@ mod tests {
             fn on_capital(&self, _u: f64) {}
             fn on_positions(&self, _p: &[RemotePosition]) {}
             fn on_bracket_close(&self, c: &crate::trade_accounting::BracketClose) {
-                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(c.clone());
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(c.clone());
             }
         }
         let sink = Arc::new(Captura(Mutex::new(Vec::new())));
         let registry = Arc::new(OrderRegistry::new());
-        let streamer =
-            UserDataStreamer::new(BinanceClient::new("key".into(), true), registry)
-                .with_sink(sink.clone());
+        let streamer = UserDataStreamer::new(BinanceClient::new("key".into(), true), registry)
+            .with_sink(sink.clone());
         let ev = r#"{"e":"ORDER_TRADE_UPDATE","E":1789544472795,"o":{"s":"BTCUSDT","c":"wdTP_1789544472_0","S":"SELL","ps":"LONG","o":"TAKE_PROFIT_MARKET","f":"GTC","q":"0.5","p":"0","ap":"61000","sp":"60000","X":"FILLED","i":99,"l":"0.5","z":"0.5","L":"61000","n":"0.02","N":"USDT","T":1789544472795,"t":42,"m":false}}"#;
         streamer.dispatch(ev.as_bytes());
         let capturados = sink.0.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(capturados.len(), 1, "el cierre por bracket debe notificarse al sink una vez");
+        assert_eq!(
+            capturados.len(),
+            1,
+            "el cierre por bracket debe notificarse al sink una vez"
+        );
         let c = &capturados[0];
         assert_eq!(c.symbol, "BTCUSDT");
         assert!(c.was_long, "SELL cierra LONG");
-        assert!((c.exit_price - 61000.0).abs() < 1e-9, "precio de salida del fill");
+        assert!(
+            (c.exit_price - 61000.0).abs() < 1e-9,
+            "precio de salida del fill"
+        );
         assert_eq!(c.comision_salida_usdt(), Some(0.02));
         assert_eq!((c.id_orden, c.id_operacion), (99, 42));
         assert_eq!(c.trigger, "TP");
@@ -2581,15 +2703,20 @@ mod tests {
             fn on_capital(&self, _: f64) {}
             fn on_positions(&self, _: &[RemotePosition]) {}
             fn on_bracket_close(&self, close: &crate::trade_accounting::BracketClose) {
-                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(close.clone());
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(close.clone());
             }
         }
         for commission in [0.0, -0.02, 0.02] {
             let sink = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
             let registry = Arc::new(OrderRegistry::new());
             let streamer = UserDataStreamer::new(
-                BinanceClient::new("offline-contract".into(), true), registry.clone(),
-            ).with_sink(sink.clone());
+                BinanceClient::new("offline-contract".into(), true),
+                registry.clone(),
+            )
+            .with_sink(sink.clone());
             let event = serde_json::json!({
                 "e":"ORDER_TRADE_UPDATE", "E":1789544472795_u64,
                 "o":{"s":"QRAREBATEUSDT","c":"qra_signed_TP","S":"SELL","ps":"LONG",
@@ -2598,7 +2725,9 @@ mod tests {
                     "n":commission.to_string(),"N":"USDT","T":1789544472795_u64,"t":42,"m":true}
             });
             streamer.dispatch(event.to_string().as_bytes());
-            let order = registry.get("qra_signed_TP").expect("private event enters registry");
+            let order = registry
+                .get("qra_signed_TP")
+                .expect("private event enters registry");
             assert_eq!(order.total_commission, commission);
             let closes = sink.0.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(closes.len(), 1);

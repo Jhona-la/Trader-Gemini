@@ -89,12 +89,16 @@ impl RedTeamPreTradeGate {
     /// Construye una compuerta pre-trade con umbral de hostilidad explícito.
     #[inline(always)]
     pub fn new(hostile_threshold: f64) -> Self {
-        let threshold = if hostile_threshold.is_finite() && hostile_threshold > 0.0 && hostile_threshold <= 1.0 {
-            hostile_threshold
-        } else {
-            DEFAULT_HOSTILE_THRESHOLD
-        };
-        Self { hostile_threshold: threshold }
+        let threshold =
+            if hostile_threshold.is_finite() && hostile_threshold > 0.0 && hostile_threshold <= 1.0
+            {
+                hostile_threshold
+            } else {
+                DEFAULT_HOSTILE_THRESHOLD
+            };
+        Self {
+            hostile_threshold: threshold,
+        }
     }
 
     /// Evalúa en ultra-baja latencia (< 500 ns, zero-alloc, O(1)) la viabilidad adversarial de una orden.
@@ -150,6 +154,40 @@ impl RedTeamPreTradeGate {
         topological_void_risk: f64,
         wasserstein_shape_deformation: f64,
     ) -> Result<AdversarialClearance, AdversarialTrapReason> {
+        self.evaluar_con_puntuacion(
+            is_buy,
+            spread_pct,
+            local_volatility,
+            order_book_imbalance,
+            same_side_depth_usd,
+            median_depth_usd,
+            cancellation_ratio,
+            bbo_to_l2_ratio,
+            topological_void_risk,
+            wasserstein_shape_deformation,
+        )
+        .1
+    }
+
+    /// Conserva la puntuación real también en un veto. La validación numérica sigue primero.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluar_con_puntuacion(
+        &self,
+        is_buy: bool,
+        spread_pct: f64,
+        local_volatility: f64,
+        order_book_imbalance: f64,
+        same_side_depth_usd: f64,
+        median_depth_usd: f64,
+        cancellation_ratio: f64,
+        bbo_to_l2_ratio: f64,
+        topological_void_risk: f64,
+        wasserstein_shape_deformation: f64,
+    ) -> (
+        Option<AdversarialClearance>,
+        Result<AdversarialClearance, AdversarialTrapReason>,
+    ) {
         // 0. Validación de sanidad numérica (fail-closed)
         if !spread_pct.is_finite()
             || !local_volatility.is_finite()
@@ -163,7 +201,10 @@ impl RedTeamPreTradeGate {
             || median_depth_usd <= 0.0
             || same_side_depth_usd < 0.0
         {
-            return Err(AdversarialTrapReason::InvalidMicrostructureTelemetry);
+            return (
+                None,
+                Err(AdversarialTrapReason::InvalidMicrostructureTelemetry),
+            );
         }
 
         // 1. Vector I: Trampa de Barredura de Liquidez (Stop-Hunt Sweep Trap)
@@ -183,19 +224,11 @@ impl RedTeamPreTradeGate {
         let sweep_logit = 4.0 * (adverse_obi - 0.40) + 3.0 * depth_cushion_penalty;
         let t_sweep = (1.0 / (1.0 + (-sweep_logit).exp())).clamp(0.0, 1.0);
 
-        if t_sweep >= 0.88 {
-            return Err(AdversarialTrapReason::LiquiditySweepTrap);
-        }
-
         // 2. Vector II: Liquidez Fantasma y Spoofing (Flashing / Phantom Trap)
         let safe_cancel = cancellation_ratio.clamp(0.0, 1.0);
         let safe_bbo_ratio = bbo_to_l2_ratio.clamp(0.0, 20.0);
         let spoof_intensity = safe_cancel * (safe_bbo_ratio / (safe_bbo_ratio + 2.0));
         let t_spoof = (spoof_intensity * 1.45).clamp(0.0, 1.0);
-
-        if t_spoof >= 0.85 {
-            return Err(AdversarialTrapReason::SpoofingPhantomTrap);
-        }
 
         // 3. Vector III: Choque Dinámico de Spread (Spread Shock Trap)
         let safe_vol = local_volatility.max(1e-5);
@@ -207,33 +240,47 @@ impl RedTeamPreTradeGate {
             0.0
         };
 
-        if t_spread >= 0.88 {
-            return Err(AdversarialTrapReason::SpreadExplosionTrap);
-        }
-
         // 4. Vector IV: Trampa de Vacío Topológico y Fractura Geodésica Wasserstein (Ola Ω220 Átomo 4.3)
         let safe_void = topological_void_risk.clamp(0.0, 1.0);
         let safe_shape_def = (wasserstein_shape_deformation.clamp(0.0, 2.0) / 2.0).clamp(0.0, 1.0);
         let t_void = (0.60 * safe_void + 0.40 * safe_shape_def).clamp(0.0, 1.0);
 
-        if t_void >= 0.85 {
-            return Err(AdversarialTrapReason::TopologicalVoidTrap);
-        }
-
         // 5. Agregación de Hostilidad Compuesta (Fórmula de Independencia de 4 Amenazas)
-        let compound_risk = 1.0 - (1.0 - t_sweep) * (1.0 - t_spoof) * (1.0 - t_spread) * (1.0 - t_void);
+        let compound_risk =
+            1.0 - (1.0 - t_sweep) * (1.0 - t_spoof) * (1.0 - t_spread) * (1.0 - t_void);
 
-        if compound_risk >= self.hostile_threshold {
-            return Err(AdversarialTrapReason::HostileEnvironmentCompound);
-        }
-
-        Ok(AdversarialClearance {
+        let puntos = AdversarialClearance {
             compound_risk,
             sweep_risk: t_sweep,
             spoof_risk: t_spoof,
             spread_shock_risk: t_spread,
             topological_void_risk: t_void,
-        })
+        };
+        (Some(puntos), self.veredicto(puntos))
+    }
+
+    /// Misma prioridad de veto para el contrato clásico y para las dos cotas en sombra.
+    #[inline]
+    pub fn veredicto(
+        &self,
+        puntos: AdversarialClearance,
+    ) -> Result<AdversarialClearance, AdversarialTrapReason> {
+        if puntos.sweep_risk >= 0.88 {
+            return Err(AdversarialTrapReason::LiquiditySweepTrap);
+        }
+        if puntos.spoof_risk >= 0.85 {
+            return Err(AdversarialTrapReason::SpoofingPhantomTrap);
+        }
+        if puntos.spread_shock_risk >= 0.88 {
+            return Err(AdversarialTrapReason::SpreadExplosionTrap);
+        }
+        if puntos.topological_void_risk >= 0.85 {
+            return Err(AdversarialTrapReason::TopologicalVoidTrap);
+        }
+        if puntos.compound_risk >= self.hostile_threshold {
+            return Err(AdversarialTrapReason::HostileEnvironmentCompound);
+        }
+        Ok(puntos)
     }
 }
 
@@ -246,14 +293,14 @@ mod tests {
         let gate = RedTeamPreTradeGate::default();
         let clearance = gate
             .evaluate_order(
-                true,       // compra
-                0.0002,     // spread sano 2 bps
-                0.0010,     // volatilidad 10 bps
-                0.10,       // leve sesgo comprador favorable
-                10_000.0,   // profundidad sana
-                10_000.0,   // profundidad mediana
-                0.20,       // cancelaciones bajas
-                1.2,        // ratio BBO a L2 normal
+                true,     // compra
+                0.0002,   // spread sano 2 bps
+                0.0010,   // volatilidad 10 bps
+                0.10,     // leve sesgo comprador favorable
+                10_000.0, // profundidad sana
+                10_000.0, // profundidad mediana
+                0.20,     // cancelaciones bajas
+                1.2,      // ratio BBO a L2 normal
             )
             .expect("entorno benigno debe ser aprobado");
 
@@ -268,14 +315,10 @@ mod tests {
         let gate = RedTeamPreTradeGate::default();
         // Compra entrando en una pared de venta masiva con soporte propio colapsado (vacío de libro)
         let result = gate.evaluate_order(
-            true,
-            0.0003,
-            0.0010,
-            -0.85,      // OBI masivamente vendedor (-0.85) contra nuestra compra
-            500.0,      // profundidad propia colapsada (5% de la mediana)
-            10_000.0,
-            0.30,
-            1.5,
+            true, 0.0003, 0.0010,
+            -0.85, // OBI masivamente vendedor (-0.85) contra nuestra compra
+            500.0, // profundidad propia colapsada (5% de la mediana)
+            10_000.0, 0.30, 1.5,
         );
 
         assert_eq!(result, Err(AdversarialTrapReason::LiquiditySweepTrap));
@@ -286,14 +329,8 @@ mod tests {
         let gate = RedTeamPreTradeGate::default();
         // Nivel BBO con 95% de cancelaciones y 8x más volumen en nivel 1 que en el resto del libro (señuelo)
         let result = gate.evaluate_order(
-            true,
-            0.0002,
-            0.0008,
-            0.0,
-            10_000.0,
-            10_000.0,
-            0.96,       // cancelación extrema
-            8.0,        // concentración artificial en BBO
+            true, 0.0002, 0.0008, 0.0, 10_000.0, 10_000.0, 0.96, // cancelación extrema
+            8.0,  // concentración artificial en BBO
         );
 
         assert_eq!(result, Err(AdversarialTrapReason::SpoofingPhantomTrap));
@@ -304,14 +341,9 @@ mod tests {
         let gate = RedTeamPreTradeGate::default();
         // Spread colosal (50 bps) en mercado de baja volatilidad (5 bps) -> spread_to_vol = 10.0
         let result = gate.evaluate_order(
-            false,
-            0.0050,     // spread gigante
-            0.0005,     // baja vol
-            0.0,
-            10_000.0,
-            10_000.0,
-            0.15,
-            1.1,
+            false, 0.0050, // spread gigante
+            0.0005, // baja vol
+            0.0, 10_000.0, 10_000.0, 0.15, 1.1,
         );
 
         assert_eq!(result, Err(AdversarialTrapReason::SpreadExplosionTrap));
@@ -320,18 +352,12 @@ mod tests {
     #[test]
     fn test_nan_telemetry_fail_closed() {
         let gate = RedTeamPreTradeGate::default();
-        let result = gate.evaluate_order(
-            true,
-            f64::NAN,
-            0.001,
-            0.0,
-            10_000.0,
-            10_000.0,
-            0.1,
-            1.0,
-        );
+        let result = gate.evaluate_order(true, f64::NAN, 0.001, 0.0, 10_000.0, 10_000.0, 0.1, 1.0);
 
-        assert_eq!(result, Err(AdversarialTrapReason::InvalidMicrostructureTelemetry));
+        assert_eq!(
+            result,
+            Err(AdversarialTrapReason::InvalidMicrostructureTelemetry)
+        );
     }
 
     #[test]
@@ -340,14 +366,7 @@ mod tests {
         // Orden con parámetros de microestructura sanos, pero con alto riesgo de vacío topológico
         // y fractura geodésica Wasserstein (t_void >= 0.85)
         let result = gate.evaluate_order_topological(
-            true,
-            0.0002,
-            0.0010,
-            0.0,
-            10_000.0,
-            10_000.0,
-            0.15,
-            1.1,
+            true, 0.0002, 0.0010, 0.0, 10_000.0, 10_000.0, 0.15, 1.1,
             0.90, // void_risk extremo (1-ciclos de Betti persistentes)
             1.80, // deformación de forma Wasserstein severa (fractura geodésica)
         );
@@ -364,16 +383,9 @@ mod tests {
         let start = std::time::Instant::now();
         for i in 0..iterations {
             let obi = ((i % 100) as f64 - 50.0) / 100.0;
-            if let Ok(c) = gate.evaluate_order(
-                i % 2 == 0,
-                0.0002,
-                0.001,
-                obi,
-                8000.0,
-                10000.0,
-                0.25,
-                1.3,
-            ) {
+            if let Ok(c) =
+                gate.evaluate_order(i % 2 == 0, 0.0002, 0.001, obi, 8000.0, 10000.0, 0.25, 1.3)
+            {
                 total_clearance_risk += c.compound_risk;
             }
         }

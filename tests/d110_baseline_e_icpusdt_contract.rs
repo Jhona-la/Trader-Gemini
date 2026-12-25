@@ -107,7 +107,7 @@ fn d110_baseline_resuelve_estrategia_sin_envelope_y_mantiene_fail_closed() {
         "generacion_del_genoma.map(|g| g.to_string())",
         "resolver_estrategia_ambito(",
         "sha256_del_ejecutable()",
-        "serde_json::to_vec(&config).ok().map(|b| sha256_de_bytes(&b))",
+        "serde_json::to_vec(&config)\n                    .ok()\n                    .map(|b| sha256_de_bytes(&b))",
         "validar_campos_ambito_arranque(",
         "Err(\"sin_estrategia\") =>",
         "Err(\"sin_sha_binario\") =>",

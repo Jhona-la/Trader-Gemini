@@ -930,6 +930,21 @@ pub fn reconcile_arena_checked(
                     };
                     let margin_diff = new_margin - old_margin;
 
+                    // La comisión de entrada es la de las unidades que siguen abiertas. Si no se baja con la
+                    // cantidad, el próximo cierre paga otra vez la de los trozos que ya se cerraron.
+                    let antes = target_slot
+                        .quantity
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .abs();
+                    if antes > 0.0 {
+                        let comision = target_slot
+                            .entry_fee
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        target_slot.entry_fee.store(
+                            comision * (target_abs / antes),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     target_slot
                         .quantity
                         .store(target_abs, std::sync::atomic::Ordering::Relaxed);

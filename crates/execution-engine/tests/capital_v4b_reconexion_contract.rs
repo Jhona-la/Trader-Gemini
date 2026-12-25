@@ -33,7 +33,15 @@ fn rest(saldo: f64, t: Option<u64>, pos: &[(&str, DatoPosicion, Option<u64>)]) -
         tiempo_saldo_ms: t,
         posiciones: Some(
             pos.iter()
-                .map(|(s, d, t)| (k(s), PosicionRest { dato: *d, tiempo_ms: *t }))
+                .map(|(s, d, t)| {
+                    (
+                        k(s),
+                        PosicionRest {
+                            dato: *d,
+                            tiempo_ms: *t,
+                        },
+                    )
+                })
                 .collect(),
         ),
         rechazo_arranque: None,
@@ -79,13 +87,41 @@ fn arrancado(s: f64, t: u64, pos: &[(&str, DatoPosicion, Option<u64>)]) -> Puent
 fn v4b_mismo_socket_dos_eventos_misma_t_aplica_e_mayor_deduplica_y_descarta_la_regresion() {
     let p = arrancado(100.0, 100, &[("BTCUSDT", ab(1.0, -10.0), Some(100))]);
     let s = p.socket();
-    assert_eq!(ws(&p, s, 200, 201, Some(95.0), &[("BTCUSDT", ab(0.5, -5.0))]).unwrap().unwrap().saldo, 95.0);
-    let r = ws(&p, s, 200, 202, Some(89.9), &[("BTCUSDT", DatoPosicion::Cerrada)]);
-    assert_eq!(r.unwrap().unwrap(), Observacion { saldo: 89.9, equity: 89.9 }, "E mayor aplica");
+    assert_eq!(
+        ws(&p, s, 200, 201, Some(95.0), &[("BTCUSDT", ab(0.5, -5.0))])
+            .unwrap()
+            .unwrap()
+            .saldo,
+        95.0
+    );
+    let r = ws(
+        &p,
+        s,
+        200,
+        202,
+        Some(89.9),
+        &[("BTCUSDT", DatoPosicion::Cerrada)],
+    );
+    assert_eq!(
+        r.unwrap().unwrap(),
+        Observacion {
+            saldo: 89.9,
+            equity: 89.9
+        },
+        "E mayor aplica"
+    );
     assert_eq!(p.posiciones_en_cache(), 0);
     assert!(!p.veta_entradas());
     // El idéntico (mismas T y E, mismo contenido) se deduplica sin veto.
-    assert!(ws(&p, s, 200, 202, Some(89.9), &[("BTCUSDT", DatoPosicion::Cerrada)]).is_ok());
+    assert!(ws(
+        &p,
+        s,
+        200,
+        202,
+        Some(89.9),
+        &[("BTCUSDT", DatoPosicion::Cerrada)]
+    )
+    .is_ok());
     assert!(!p.veta_entradas());
     // La regresión (misma T, E menor) se descarta: ni rebobina ni reabre ni veta.
     let r = ws(&p, s, 200, 201, Some(95.0), &[("BTCUSDT", ab(0.5, -5.0))]);
@@ -96,7 +132,10 @@ fn v4b_mismo_socket_dos_eventos_misma_t_aplica_e_mayor_deduplica_y_descarta_la_r
     // El diagnóstico dice fuente, T, E y motivo.
     let d = p.tomar_diagnostico();
     assert_eq!(d.rechazos, vec![("stream", "Atrasada", 1)]);
-    assert!(d.ultimo_rechazo.unwrap().starts_with("fuente=stream T=200 E=201 motivo=Atrasada"));
+    assert!(d
+        .ultimo_rechazo
+        .unwrap()
+        .starts_with("fuente=stream T=200 E=201 motivo=Atrasada"));
 }
 
 #[test]
@@ -107,12 +146,20 @@ fn v4b_mismo_socket_tres_eventos_misma_t() {
         assert_eq!(ws(&p, s, 200, e, Some(v), &[]).unwrap().unwrap().saldo, v);
     }
     assert!(!p.veta_entradas());
-    assert!(matches!(ws(&p, s, 200, 302, Some(98.0), &[]), Err(Rechazo::Atrasada { .. })));
+    assert!(matches!(
+        ws(&p, s, 200, 302, Some(98.0), &[]),
+        Err(Rechazo::Atrasada { .. })
+    ));
     assert!(ws(&p, s, 200, 303, Some(97.0), &[]).is_ok(), "duplicado");
     assert_eq!(saldo(&p), 97.0);
     assert!(!p.veta_entradas());
     // REST con la verdad y la misma marca: coherente.
-    assert_eq!(p.observar_rest(p.ticket(), &rest(97.0, Some(200), &[])).unwrap().saldo, 97.0);
+    assert_eq!(
+        p.observar_rest(p.ticket(), &rest(97.0, Some(200), &[]))
+            .unwrap()
+            .saldo,
+        97.0
+    );
     assert!(!p.veta_entradas());
 }
 
@@ -127,12 +174,20 @@ fn v4b_mismas_marcas_con_otro_contenido_pide_reconciliacion() {
     assert_eq!(saldo(&p), 99.0);
     assert!(p.veta_entradas(), "la contradicción veta las entradas");
     // Una foto pedida ANTES de la contradicción no la resuelve ni suelta el veto.
-    assert!(matches!(p.observar_rest(antes, &rest(98.0, Some(200), &[])), Err(Rechazo::Contradiccion { .. })));
+    assert!(matches!(
+        p.observar_rest(antes, &rest(98.0, Some(200), &[])),
+        Err(Rechazo::Contradiccion { .. })
+    ));
     assert!(p.observar_rest(antes, &rest(99.0, Some(200), &[])).is_ok());
     assert!(p.veta_entradas(), "la foto previa no suelta el veto");
     assert_eq!(p.tomar_diagnostico().motivo_veto, Some("Contradiccion"));
     // Una REST pedida después la resuelve (aunque la marca sea la misma).
-    assert_eq!(p.observar_rest(p.ticket(), &rest(98.0, Some(200), &[])).unwrap().saldo, 98.0);
+    assert_eq!(
+        p.observar_rest(p.ticket(), &rest(98.0, Some(200), &[]))
+            .unwrap()
+            .saldo,
+        98.0
+    );
     assert!(!p.veta_entradas());
 }
 
@@ -142,7 +197,15 @@ fn v4b_mismas_marcas_con_otro_contenido_pide_reconciliacion() {
 /// posición con saldo 100, B la cierra con saldo 0.
 fn a_y_b(p: &PuenteCuenta, s: u64) {
     ws(p, s, 200, 201, Some(100.0), &[("VETUSDT", ab(-1.0, -20.0))]).unwrap();
-    ws(p, s, 200, 202, Some(0.0), &[("VETUSDT", DatoPosicion::Cerrada)]).unwrap();
+    ws(
+        p,
+        s,
+        200,
+        202,
+        Some(0.0),
+        &[("VETUSDT", DatoPosicion::Cerrada)],
+    )
+    .unwrap();
     assert_eq!(saldo(p), 0.0);
     assert_eq!(p.posiciones_en_cache(), 0);
 }
@@ -155,14 +218,46 @@ fn v4b_reemision_tras_reconexion_viejo_y_luego_nuevo() {
     let s1 = p.abrir_socket(p.era()).unwrap();
     assert_ne!(s1, s0);
     assert!(p.veta_entradas());
-    let r = ws(&p, s1, 200, 201, Some(100.0), &[("VETUSDT", ab(-1.0, -20.0))]);
+    let r = ws(
+        &p,
+        s1,
+        200,
+        201,
+        Some(100.0),
+        &[("VETUSDT", ab(-1.0, -20.0))],
+    );
     assert!(matches!(r, Err(Rechazo::Contradiccion { .. })), "{r:?}");
-    assert!(ws(&p, s1, 200, 202, Some(0.0), &[("VETUSDT", DatoPosicion::Cerrada)]).is_ok());
+    assert!(ws(
+        &p,
+        s1,
+        200,
+        202,
+        Some(0.0),
+        &[("VETUSDT", DatoPosicion::Cerrada)]
+    )
+    .is_ok());
     assert_eq!(saldo(&p), 0.0, "el saldo publicado no retrocede");
-    assert_eq!(p.posiciones_en_cache(), 0, "la posición cerrada no se reabre");
+    assert_eq!(
+        p.posiciones_en_cache(),
+        0,
+        "la posición cerrada no se reabre"
+    );
     assert!(p.veta_entradas());
-    let r = p.observar_rest(p.ticket(), &rest(0.0, Some(200), &[("VETUSDT", DatoPosicion::Cerrada, Some(200))]));
-    assert_eq!(r.unwrap(), Observacion { saldo: 0.0, equity: 0.0 });
+    let r = p.observar_rest(
+        p.ticket(),
+        &rest(
+            0.0,
+            Some(200),
+            &[("VETUSDT", DatoPosicion::Cerrada, Some(200))],
+        ),
+    );
+    assert_eq!(
+        r.unwrap(),
+        Observacion {
+            saldo: 0.0,
+            equity: 0.0
+        }
+    );
     assert!(!p.veta_entradas());
 }
 
@@ -171,8 +266,23 @@ fn v4b_reemision_tras_reconexion_nuevo_y_luego_viejo() {
     let p = arrancado(120.0, 100, &[]);
     a_y_b(&p, p.socket());
     let s1 = p.abrir_socket(p.era()).unwrap();
-    assert!(ws(&p, s1, 200, 202, Some(0.0), &[("VETUSDT", DatoPosicion::Cerrada)]).is_ok());
-    let r = ws(&p, s1, 200, 201, Some(100.0), &[("VETUSDT", ab(-1.0, -20.0))]);
+    assert!(ws(
+        &p,
+        s1,
+        200,
+        202,
+        Some(0.0),
+        &[("VETUSDT", DatoPosicion::Cerrada)]
+    )
+    .is_ok());
+    let r = ws(
+        &p,
+        s1,
+        200,
+        201,
+        Some(100.0),
+        &[("VETUSDT", ab(-1.0, -20.0))],
+    );
     assert!(matches!(r, Err(Rechazo::Contradiccion { .. })), "{r:?}");
     assert_eq!(saldo(&p), 0.0);
     assert_eq!(p.posiciones_en_cache(), 0);
@@ -182,7 +292,9 @@ fn v4b_reemision_tras_reconexion_nuevo_y_luego_viejo() {
     assert!(matches!(r, Err(Rechazo::Contradiccion { .. })), "{r:?}");
     assert_eq!(p.posiciones_en_cache(), 0);
     // La foto completa sin la posición confirma el cierre y suelta el veto.
-    assert!(p.observar_rest(p.ticket(), &rest(0.0, Some(200), &[])).is_ok());
+    assert!(p
+        .observar_rest(p.ticket(), &rest(0.0, Some(200), &[]))
+        .is_ok());
     assert!(!p.veta_entradas());
 }
 
@@ -193,10 +305,19 @@ fn v4b_evento_tardio_del_socket_anterior_tras_abrir_el_nuevo() {
     let s1 = p.abrir_socket(p.era()).unwrap();
     // Aunque traiga una T más nueva, no tiene autoridad sobre el socket nuevo.
     let r = ws(&p, s0, 300, 301, Some(5.0), &[]);
-    assert_eq!(r, Err(Rechazo::OtroSocket { socket: s0, vigente: s1 }));
+    assert_eq!(
+        r,
+        Err(Rechazo::OtroSocket {
+            socket: s0,
+            vigente: s1
+        })
+    );
     assert_eq!(saldo(&p), 100.0);
     assert!(p.veta_entradas());
-    assert_eq!(ws(&p, s1, 300, 301, Some(5.0), &[]).unwrap().unwrap().saldo, 5.0);
+    assert_eq!(
+        ws(&p, s1, 300, 301, Some(5.0), &[]).unwrap().unwrap().saldo,
+        5.0
+    );
 }
 
 #[test]
@@ -207,13 +328,24 @@ fn v4b_segundo_fill_de_la_misma_t_tras_reconexion_lo_resuelve_una_rest_posterior
     let s1 = p.abrir_socket(p.era()).unwrap();
     let tras_abrir = p.ticket();
     let r = ws(&p, s1, 200, 202, Some(98.0), &[]);
-    assert!(matches!(r, Err(Rechazo::Contradiccion { .. })), "sin orden entre sockets: {r:?}");
+    assert!(
+        matches!(r, Err(Rechazo::Contradiccion { .. })),
+        "sin orden entre sockets: {r:?}"
+    );
     assert_eq!(saldo(&p), 99.0);
     // Una REST pedida antes del empate no lo resuelve por llegada.
-    assert!(matches!(p.observar_rest(tras_abrir, &rest(98.0, Some(200), &[])), Err(Rechazo::Contradiccion { .. })));
+    assert!(matches!(
+        p.observar_rest(tras_abrir, &rest(98.0, Some(200), &[])),
+        Err(Rechazo::Contradiccion { .. })
+    ));
     assert!(p.veta_entradas());
     // La pedida después sí.
-    assert_eq!(p.observar_rest(p.ticket(), &rest(98.0, Some(200), &[])).unwrap().saldo, 98.0);
+    assert_eq!(
+        p.observar_rest(p.ticket(), &rest(98.0, Some(200), &[]))
+            .unwrap()
+            .saldo,
+        98.0
+    );
     assert!(!p.veta_entradas());
 }
 
@@ -224,23 +356,54 @@ fn v4b_veto_desde_la_perdida_cero_y_cierre_en_el_hueco() {
     let p = arrancado(100.0, 100, &[("BTCUSDT", ab(1.0, -10.0), Some(100))]);
     let s0 = p.socket();
     p.perdida_socket(p.era()).unwrap();
-    assert!(p.veta_entradas(), "el veto se activa al perder el socket, no al reconectar");
+    assert!(
+        p.veta_entradas(),
+        "el veto se activa al perder el socket, no al reconectar"
+    );
     assert_eq!(p.tomar_diagnostico().motivo_veto, Some("PerdidaSocket"));
     // Cero explícito y cierre durante el hueco, por REST: llegan al freno, el veto sigue.
     let hueco = p.ticket();
-    let r = p.observar_rest(hueco, &rest(0.0, Some(300), &[("BTCUSDT", DatoPosicion::Cerrada, Some(300))]));
-    assert_eq!(r.unwrap(), Observacion { saldo: 0.0, equity: 0.0 });
+    let r = p.observar_rest(
+        hueco,
+        &rest(
+            0.0,
+            Some(300),
+            &[("BTCUSDT", DatoPosicion::Cerrada, Some(300))],
+        ),
+    );
+    assert_eq!(
+        r.unwrap(),
+        Observacion {
+            saldo: 0.0,
+            equity: 0.0
+        }
+    );
     assert_eq!(p.equity_del_freno(), Some(0.0));
     assert!(p.veta_entradas(), "una REST del hueco no suelta el veto");
     // Nada del socket perdido entra en el hueco.
-    assert!(matches!(ws(&p, s0, 400, 401, Some(50.0), &[]), Err(Rechazo::OtroSocket { .. })));
+    assert!(matches!(
+        ws(&p, s0, 400, 401, Some(50.0), &[]),
+        Err(Rechazo::OtroSocket { .. })
+    ));
     // Al abrir el socket nuevo, el ticket del hueco queda viejo.
     p.abrir_socket(p.era()).unwrap();
-    assert!(matches!(p.observar_rest(hueco, &rest(0.0, Some(300), &[])), Err(Rechazo::OtroSocket { .. })));
+    assert!(matches!(
+        p.observar_rest(hueco, &rest(0.0, Some(300), &[])),
+        Err(Rechazo::OtroSocket { .. })
+    ));
     assert!(p.veta_entradas());
     // La lectura pedida después del anclaje confirma la cuenta quieta (mismo
     // saldo y mismo updateTime): no se compara con la hora local.
-    assert!(p.observar_rest(p.ticket(), &rest(0.0, Some(300), &[("BTCUSDT", DatoPosicion::Cerrada, Some(300))])).is_ok());
+    assert!(p
+        .observar_rest(
+            p.ticket(),
+            &rest(
+                0.0,
+                Some(300),
+                &[("BTCUSDT", DatoPosicion::Cerrada, Some(300))]
+            )
+        )
+        .is_ok());
     assert!(!p.veta_entradas());
     assert_eq!(p.posiciones_en_cache(), 0);
 }
@@ -251,10 +414,25 @@ fn v4b_cero_y_cierre_del_hueco_por_el_socket_nuevo() {
     p.perdida_socket(p.era()).unwrap();
     let s1 = p.abrir_socket(p.era()).unwrap();
     // El socket nuevo trae el cierre y el cero (T más nueva): se aplican, y siguen vetando.
-    let r = ws(&p, s1, 300, 301, Some(0.0), &[("BTCUSDT", DatoPosicion::Cerrada)]);
-    assert_eq!(r.unwrap().unwrap(), Observacion { saldo: 0.0, equity: 0.0 });
+    let r = ws(
+        &p,
+        s1,
+        300,
+        301,
+        Some(0.0),
+        &[("BTCUSDT", DatoPosicion::Cerrada)],
+    );
+    assert_eq!(
+        r.unwrap().unwrap(),
+        Observacion {
+            saldo: 0.0,
+            equity: 0.0
+        }
+    );
     assert!(p.veta_entradas());
-    assert!(p.observar_rest(p.ticket(), &rest(0.0, Some(300), &[])).is_ok());
+    assert!(p
+        .observar_rest(p.ticket(), &rest(0.0, Some(300), &[]))
+        .is_ok());
     assert!(!p.veta_entradas());
 }
 
@@ -269,12 +447,17 @@ fn v4b_un_corte_durante_la_lectura_invalida_el_anclaje() {
         } else {
             p.abrir_socket(p.era()).unwrap();
         }
-        assert!(matches!(p.observar_rest(t1, &rest(100.0, Some(100), &[])), Err(Rechazo::OtroSocket { .. })));
+        assert!(matches!(
+            p.observar_rest(t1, &rest(100.0, Some(100), &[])),
+            Err(Rechazo::OtroSocket { .. })
+        ));
         assert!(p.veta_entradas(), "perdida={perdida}");
         if perdida {
             p.abrir_socket(p.era()).unwrap();
         }
-        assert!(p.observar_rest(p.ticket(), &rest(100.0, Some(100), &[])).is_ok());
+        assert!(p
+            .observar_rest(p.ticket(), &rest(100.0, Some(100), &[]))
+            .is_ok());
         assert!(!p.veta_entradas());
     }
 }
@@ -286,7 +469,10 @@ fn v4b_rest_concurrente_por_componente_saldo_y_cada_posicion() {
     let p = arrancado(
         100.0,
         100,
-        &[("BTCUSDT", ab(1.0, -10.0), Some(100)), ("ETHUSDT", ab(2.0, -4.0), Some(100))],
+        &[
+            ("BTCUSDT", ab(1.0, -10.0), Some(100)),
+            ("ETHUSDT", ab(2.0, -4.0), Some(100)),
+        ],
     );
     let s = p.socket();
     let pedida = p.ticket();
@@ -294,28 +480,62 @@ fn v4b_rest_concurrente_por_componente_saldo_y_cada_posicion() {
     ws(&p, s, 200, 201, Some(90.0), &[("BTCUSDT", ab(1.0, -30.0))]).unwrap();
     assert_eq!(p.observacion().unwrap().equity, 56.0);
     // Saldo: la foto vieja (150) se rechaza entera.
-    let r = p.observar_rest(pedida, &rest(100.0, Some(150), &[("ETHUSDT", ab(2.0, -9.0), Some(300))]));
-    assert!(matches!(r, Err(Rechazo::Atrasada { ref componente, .. }) if componente == "saldo"), "{r:?}");
-    assert_eq!(p.observacion().unwrap().equity, 56.0, "entera o nada: ETH tampoco entra");
+    let r = p.observar_rest(
+        pedida,
+        &rest(100.0, Some(150), &[("ETHUSDT", ab(2.0, -9.0), Some(300))]),
+    );
+    assert!(
+        matches!(r, Err(Rechazo::Atrasada { ref componente, .. }) if componente == "saldo"),
+        "{r:?}"
+    );
+    assert_eq!(
+        p.observacion().unwrap().equity,
+        56.0,
+        "entera o nada: ETH tampoco entra"
+    );
     // BTC con la misma marca y la misma cantidad, pedida antes del evento: no pisa
     // el PnL más nuevo; ETH con marca más nueva sí entra.
     let r = p.observar_rest(
         pedida,
-        &rest(90.0, Some(200), &[("BTCUSDT", ab(1.0, -10.0), Some(200)), ("ETHUSDT", ab(2.0, -8.0), Some(250))]),
+        &rest(
+            90.0,
+            Some(200),
+            &[
+                ("BTCUSDT", ab(1.0, -10.0), Some(200)),
+                ("ETHUSDT", ab(2.0, -8.0), Some(250)),
+            ],
+        ),
     );
     assert_eq!(r.unwrap().equity, 52.0);
     // BTC con otra cantidad y la misma marca: contradicción, veto.
     let r = p.observar_rest(
         pedida,
-        &rest(90.0, Some(200), &[("BTCUSDT", ab(0.5, -15.0), Some(200)), ("ETHUSDT", ab(2.0, -8.0), Some(250))]),
+        &rest(
+            90.0,
+            Some(200),
+            &[
+                ("BTCUSDT", ab(0.5, -15.0), Some(200)),
+                ("ETHUSDT", ab(2.0, -8.0), Some(250)),
+            ],
+        ),
     );
-    assert!(matches!(r, Err(Rechazo::Contradiccion { ref componente, .. }) if componente.contains("BTCUSDT")), "{r:?}");
+    assert!(
+        matches!(r, Err(Rechazo::Contradiccion { ref componente, .. }) if componente.contains("BTCUSDT")),
+        "{r:?}"
+    );
     assert!(p.veta_entradas());
     assert_eq!(p.observacion().unwrap().equity, 52.0);
     // Una REST pedida después la resuelve y suelta el veto.
     let r = p.observar_rest(
         p.ticket(),
-        &rest(90.0, Some(200), &[("BTCUSDT", ab(0.5, -15.0), Some(200)), ("ETHUSDT", ab(2.0, -8.0), Some(250))]),
+        &rest(
+            90.0,
+            Some(200),
+            &[
+                ("BTCUSDT", ab(0.5, -15.0), Some(200)),
+                ("ETHUSDT", ab(2.0, -8.0), Some(250)),
+            ],
+        ),
     );
     assert_eq!(r.unwrap().equity, 67.0);
     assert!(!p.veta_entradas());
@@ -331,15 +551,20 @@ impl AccountSink for Nada {
 }
 
 fn cuenta_ws(t: u64, e: u64, wb: &str) -> String {
-    format!(r#"{{"e":"ACCOUNT_UPDATE","E":{e},"T":{t},"a":{{"m":"ORDER","B":[{{"a":"USDT","wb":"{wb}","cw":"{wb}","bc":"0"}}],"P":[]}}}}"#)
+    format!(
+        r#"{{"e":"ACCOUNT_UPDATE","E":{e},"T":{t},"a":{{"m":"ORDER","B":[{{"a":"USDT","wb":"{wb}","cw":"{wb}","bc":"0"}}],"P":[]}}}}"#
+    )
 }
 
 #[test]
 fn v4b_el_streamer_conserva_e_y_desempata_con_ella() {
     let p = Arc::new(arrancado(100.0, 100, &[]));
-    let s = UserDataStreamer::new(BinanceClient::new("k".into(), true), Arc::new(OrderRegistry::new()))
-        .with_sink(Arc::new(Nada))
-        .with_puente(Arc::clone(&p));
+    let s = UserDataStreamer::new(
+        BinanceClient::new("k".into(), true),
+        Arc::new(OrderRegistry::new()),
+    )
+    .with_sink(Arc::new(Nada))
+    .with_puente(Arc::clone(&p));
     s.dispatch(cuenta_ws(200, 201, "99").as_bytes());
     s.dispatch(cuenta_ws(200, 202, "98").as_bytes());
     assert_eq!(saldo(&p), 98.0);
@@ -347,7 +572,10 @@ fn v4b_el_streamer_conserva_e_y_desempata_con_ella() {
     assert_eq!(saldo(&p), 98.0, "la regresión de E se descarta");
     assert!(!p.veta_entradas());
     let d = p.tomar_diagnostico();
-    assert!(d.ultimo_rechazo.unwrap().contains("T=200 E=201 motivo=Atrasada"));
+    assert!(d
+        .ultimo_rechazo
+        .unwrap()
+        .contains("T=200 E=201 motivo=Atrasada"));
 }
 
 #[test]
@@ -378,7 +606,7 @@ fn v4b_contrato_de_fuente_del_streamer() {
     assert!(rec.contains("self.socket.store(self.puente.socket()"));
     // T y E se conservan; el evento va con su socket.
     assert!(src.contains("let hora_evento = ev.event_time"));
-    assert!(src.contains("self.puente.observar_stream_del_socket(self.era, socket, hora_evento, &evento"));
+    assert!(src.contains("self.puente.observar_stream_del_socket(\n                self.era,\n                socket,\n                hora_evento,\n                &evento"));
     // Un evento ilegible no se confunde con un corte.
     assert!(src.contains("self.puente.evidencia_perdida(self.era)"));
     assert!(!src.contains("eprintln!(\"⚠️ [CAPITAL] ACCOUNT_UPDATE no aplicado"));

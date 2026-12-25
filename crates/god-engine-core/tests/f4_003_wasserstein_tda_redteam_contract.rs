@@ -9,9 +9,7 @@
 //! 4. Inmunidad a entradas degeneradas no finitas (NaN, Inf) con política fail-closed absoluta.
 //! 5. Publicación viva y lectura en `OmniscientRegistry` tras el paso de tick en `GodEngineCore`.
 
-use execution_engine::{
-    AdversarialClearance, AdversarialTrapReason, RedTeamPreTradeGate,
-};
+use execution_engine::{AdversarialClearance, AdversarialTrapReason, RedTeamPreTradeGate};
 use god_engine_core::GodEngineCore;
 use quantum_arena::topological_persistence::TopologicalPersistenceEngine;
 use quantum_arena::{symbol_registry, symbols, GlobalArena};
@@ -28,9 +26,18 @@ fn test_c1_tda_betti_homology_zero_alloc() {
         engine.observe(i as f64 * 0.15, 0.0, 0.01);
     }
     let m_tree = engine.last_metrics();
-    assert_eq!(m_tree.betti_1, 0.0, "Topología lineal de árbol no debe engendrar 1-ciclos");
-    assert!(m_tree.betti_0 >= 1.0, "Debe existir al menos una componente conexa");
-    assert!(m_tree.void_risk < 0.25, "Riesgo de vacío en árbol colineal debe ser despreciable");
+    assert_eq!(
+        m_tree.betti_1, 0.0,
+        "Topología lineal de árbol no debe engendrar 1-ciclos"
+    );
+    assert!(
+        m_tree.betti_0 >= 1.0,
+        "Debe existir al menos una componente conexa"
+    );
+    assert!(
+        m_tree.void_risk < 0.25,
+        "Riesgo de vacío en árbol colineal debe ser despreciable"
+    );
 
     // 2. Nube en anillo cerrado (1-ciclo simplicial persistente)
     let mut ring_engine = TopologicalPersistenceEngine::new();
@@ -81,7 +88,10 @@ fn test_c3_red_team_pre_trade_topological_void_trap_rejection() {
         0.10,     // Riesgo de vacío topológico bajo
         0.05,     // Deformación de forma Wasserstein baja
     );
-    assert!(benign.is_ok(), "Mercado benigno sin vacío topológico debe ser aprobado");
+    assert!(
+        benign.is_ok(),
+        "Mercado benigno sin vacío topológico debe ser aprobado"
+    );
     let clearance: AdversarialClearance = benign.unwrap();
     assert!(clearance.compound_risk < 0.65);
     assert!(clearance.topological_void_risk < 0.50);
@@ -93,11 +103,8 @@ fn test_c3_red_team_pre_trade_topological_void_trap_rejection() {
         0.0010,   // Volatilidad sana
         0.05,     // OBI neutral
         10_000.0, // Profundidad suficiente en papel
-        10_000.0,
-        0.20,
-        1.2,
-        0.95,     // Vacío topológico extremo (agujero en el libro)
-        1.90,     // Deformación geodésica crítica Wasserstein
+        10_000.0, 0.20, 1.2, 0.95, // Vacío topológico extremo (agujero en el libro)
+        1.90, // Deformación geodésica crítica Wasserstein
     );
     assert_eq!(
         void_trap,
@@ -112,17 +119,39 @@ fn test_c4_red_team_nan_inf_immunity_and_fail_closed() {
 
     // Inyección de NaN en telemetría topológica
     let nan_void = gate.evaluate_order_topological(
-        true, 0.0002, 0.0010, 0.0, 10_000.0, 10_000.0, 0.20, 1.2,
-        f64::NAN, 0.1,
+        true,
+        0.0002,
+        0.0010,
+        0.0,
+        10_000.0,
+        10_000.0,
+        0.20,
+        1.2,
+        f64::NAN,
+        0.1,
     );
-    assert_eq!(nan_void, Err(AdversarialTrapReason::InvalidMicrostructureTelemetry));
+    assert_eq!(
+        nan_void,
+        Err(AdversarialTrapReason::InvalidMicrostructureTelemetry)
+    );
 
     // Inyección de Inf en deformación Wasserstein
     let inf_shape = gate.evaluate_order_topological(
-        false, 0.0002, 0.0010, 0.0, 10_000.0, 10_000.0, 0.20, 1.2,
-        0.1, f64::INFINITY,
+        false,
+        0.0002,
+        0.0010,
+        0.0,
+        10_000.0,
+        10_000.0,
+        0.20,
+        1.2,
+        0.1,
+        f64::INFINITY,
     );
-    assert_eq!(inf_shape, Err(AdversarialTrapReason::InvalidMicrostructureTelemetry));
+    assert_eq!(
+        inf_shape,
+        Err(AdversarialTrapReason::InvalidMicrostructureTelemetry)
+    );
 }
 
 #[test]
@@ -142,17 +171,16 @@ fn test_c5_god_engine_registry_tda_and_red_team_observables() {
         let ask = price + 0.10;
         let event_time = 1_700_000_000_000 + (i as u64 * 100);
 
-        let _ = core.process_tick_dual(
-            0,
-            bid,
-            ask,
-            5.0,
-            5.0,
-            event_time,
-            &[0.0; 54],
-            true,
-            true,
-        );
+        let paredes = core.paredes_de(0, SIM).unwrap();
+        let t = event_time as i64;
+        let niveles = [
+            std::array::from_fn(|j| (bid - j as f64, 5.0)),
+            std::array::from_fn(|j| (ask + j as f64, 1.0)),
+        ];
+        paredes.libro(i, Some((i - 1, t - 2)), niveles);
+        paredes.operacion(Some(i), t - 1, ask, 1.0, false);
+
+        let _ = core.process_tick_dual(0, bid, ask, 5.0, 5.0, event_time, &[0.0; 54], true, true);
     }
 
     // Verificamos los 9 observables publicados activamente en OmniscientRegistry
@@ -169,11 +197,52 @@ fn test_c5_god_engine_registry_tda_and_red_team_observables() {
 
     assert!(b0 >= 1.0, "Betti 0 debe ser >= 1.0: {}", b0);
     assert!(b1 >= 0.0, "Betti 1 debe ser >= 0.0: {}", b1);
-    assert!(entropy >= 0.0 && entropy <= 1.0, "Entropía TDA debe estar en [0, 1]: {}", entropy);
-    assert!(void_risk >= 0.0 && void_risk <= 1.0, "Void risk debe estar en [0, 1]: {}", void_risk);
-    assert!(rt_comp >= 0.0 && rt_comp <= 1.0, "Red-team compound risk debe estar en [0, 1]: {}", rt_comp);
-    assert!(rt_clr_l == 0.0 || rt_clr_l == 1.0, "Clearance long debe ser booleano: {}", rt_clr_l);
-    assert!(rt_clr_s == 0.0 || rt_clr_s == 1.0, "Clearance short debe ser booleano: {}", rt_clr_s);
-    assert!(rt_veto_l == 0.0 || rt_veto_l == 1.0, "Veto long debe ser booleano: {}", rt_veto_l);
-    assert!(rt_veto_s == 0.0 || rt_veto_s == 1.0, "Veto short debe ser booleano: {}", rt_veto_s);
+    assert!(
+        (0.0..=1.0).contains(&entropy),
+        "Entropía TDA debe estar en [0, 1]: {}",
+        entropy
+    );
+    assert!(
+        (0.0..=1.0).contains(&void_risk),
+        "Void risk debe estar en [0, 1]: {}",
+        void_risk
+    );
+    assert!(
+        (0.0..=1.0).contains(&rt_comp),
+        "Red-team compound risk debe estar en [0, 1]: {}",
+        rt_comp
+    );
+    let compra = reg.get_for_coin_strict(0, "paredes_compra").unwrap();
+    let venta = reg.get_for_coin_strict(0, "paredes_venta").unwrap();
+    let valor = |clave: &str| reg.get_for_coin_strict(0, clave).unwrap();
+    assert!((0.0..=1.0).contains(&valor("paredes_riesgo_compuesto")));
+    for (aprueba, veto) in [
+        ("paredes_aprueba_compra", "paredes_veto_compra"),
+        ("paredes_aprueba_venta", "paredes_veto_venta"),
+    ] {
+        assert_eq!(valor(aprueba) + valor(veto), 1.0);
+    }
+    assert_eq!(rt_clr_l + rt_veto_l, 1.0);
+    assert_eq!(rt_clr_s + rt_veto_s, 1.0);
+    assert!(compra < venta, "libro desigual: {compra} frente a {venta}");
+    assert!(
+        rt_clr_l == 0.0 || rt_clr_l == 1.0,
+        "Clearance long debe ser booleano: {}",
+        rt_clr_l
+    );
+    assert!(
+        rt_clr_s == 0.0 || rt_clr_s == 1.0,
+        "Clearance short debe ser booleano: {}",
+        rt_clr_s
+    );
+    assert!(
+        rt_veto_l == 0.0 || rt_veto_l == 1.0,
+        "Veto long debe ser booleano: {}",
+        rt_veto_l
+    );
+    assert!(
+        rt_veto_s == 0.0 || rt_veto_s == 1.0,
+        "Veto short debe ser booleano: {}",
+        rt_veto_s
+    );
 }

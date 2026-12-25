@@ -252,6 +252,8 @@ struct RegistryState {
     // CAPITAL-UNICO V4I (INV-E): marca (T) del evento terminal de cada orden en el stream.
     // Cubre toda su ejecucion; el updateTime de un ACK acumulado no se guarda aqui.
     marcas_terminales: HashMap<String, u64>,
+    // Mismo ciclo de vida que la orden, incluidos parciales WS tras el ACK.
+    paredes: HashMap<String, (String, bool, crate::paredes::Lectura)>,
 }
 
 pub struct OrderRegistry {
@@ -279,6 +281,37 @@ impl OrderRegistry {
     /// V4J: fija el observador de intenciones (solo el primero vale; ver el campo).
     pub fn observar_intenciones(&self, f: impl Fn(&str) + Send + Sync + 'static) {
         let _ = self.observador_de_intencion.set(Box::new(f));
+    }
+
+    pub fn guardar_paredes(
+        &self,
+        orden: &crate::entry_dispatch::EntryRequest<'_>,
+        lectura: crate::paredes::Lectura,
+    ) {
+        let mut estado = self.orders.write().unwrap_or_else(|p| p.into_inner());
+        estado.paredes.insert(
+            orden.client_order_id.to_owned(),
+            (orden.symbol.to_owned(), orden.is_long, lectura),
+        );
+    }
+
+    pub fn heredar_paredes(&self, padre: &str, hija: &str) {
+        let mut estado = self.orders.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(contexto) = estado.paredes.get(padre).cloned() {
+            estado.paredes.insert(hija.to_owned(), contexto);
+        }
+    }
+
+    pub fn paredes_de_entrada(
+        &self,
+        id: &str,
+        simbolo: &str,
+        lado: &str,
+    ) -> Option<crate::paredes::Lectura> {
+        let estado = self.orders.read().unwrap_or_else(|p| p.into_inner());
+        let (s, compra, lectura) = estado.paredes.get(id)?;
+        (s == simbolo && lado.eq_ignore_ascii_case(if *compra { "BUY" } else { "SELL" }))
+            .then_some(*lectura)
     }
 
     /// Registra la intención ANTES del envío (si el POST muere en red, la orden
@@ -501,11 +534,16 @@ impl OrderRegistry {
             ws_trades,
             marcas_terminales,
             entradas_cierre,
+            ..
         } = &mut *map;
-        if matches!(u.status, OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired)
-            && u.trade_time_ms > 0
+        if matches!(
+            u.status,
+            OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired
+        ) && u.trade_time_ms > 0
         {
-            let m = marcas_terminales.entry(u.client_order_id.clone()).or_insert(0);
+            let m = marcas_terminales
+                .entry(u.client_order_id.clone())
+                .or_insert(0);
             *m = (*m).max(u.trade_time_ms);
         }
         // FIX #1303: Priorizar posición explícita del Exchange si está disponible
@@ -693,12 +731,16 @@ impl OrderRegistry {
             ws_trades,
             marcas_terminales,
             entradas_cierre,
+            paredes,
         } = &mut *map;
         let before = by_client.len();
         by_client.retain(|_, o| o.status.is_active() || o.updated_ms >= cutoff_timestamp_ms);
         ws_trades.retain(|_, (cliente, _)| by_client.contains_key(cliente));
         entradas_cierre.retain(|cliente, _| by_client.contains_key(cliente));
         marcas_terminales.retain(|client_id, _| by_client.contains_key(client_id));
+        paredes.retain(|id, (_, _, l)| {
+            by_client.contains_key(id) || l.instante_ms as u64 >= cutoff_timestamp_ms
+        });
         before - by_client.len()
     }
 
