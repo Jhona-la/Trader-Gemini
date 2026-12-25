@@ -50,10 +50,10 @@ type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
 type Abiertas = BTreeMap<u64, String>;
 
-pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 /// De aquí salen las velas, la prima, los pagos y el volumen: datos públicos, sin clave. En Testnet casi
 /// nadie negocia, y los modelos aprendieron con el mercado de verdad.
 use execution_engine::client::BINANCE_BASE_URL as MERCADO;
+pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const PESO: usize = 1200;
@@ -3514,6 +3514,7 @@ mod pruebas {
             lineal: [0.0; 47],
             base: 0.0,
             arboles: vec![vec![hoja]; VUELTAS],
+            redes: None,
         };
         let mut bytes = Vec::new();
         escribe(&mut bytes, [&nulo; 3]).unwrap();

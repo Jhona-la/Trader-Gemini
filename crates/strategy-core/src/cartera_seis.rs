@@ -19,19 +19,20 @@ pub const PASO: usize = 4;
 pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len();
 /// Parte del peso medio que un cambio debe superar para mover la posición.
 pub const BANDA: f64 = 0.25;
-const PROPIAS: usize = 36;
+// Lo que sigue también lo usa el reentrenador: las medidas con las que se aprende son éstas mismas.
+pub const PROPIAS: usize = 36;
 /// Medidas cuya media entre monedas también entra, sin ordenar: ret4, ret24, ret168, ret720, volr, vs24,
 /// tk24, pr24, fu3 y volr7.
-const DEL_MERCADO: [usize; 10] = [18, 16, 15, 20, 32, 34, 29, 9, 3, 33];
-const EDAD: usize = 1440;
-const MES: usize = 720;
-const VOLUMEN_DIARIO: f64 = 10e6;
-const PUESTOS: usize = 100;
+pub const DEL_MERCADO: [usize; 10] = [18, 16, 15, 20, 32, 34, 29, 9, 3, 33];
+pub const EDAD: usize = 1440;
+pub const MES: usize = 720;
+pub const VOLUMEN_DIARIO: f64 = 10e6;
+pub const PUESTOS: usize = 100;
 const MINIMO: usize = 10;
 const VOLATILIDAD_ANUAL: f64 = 0.10;
 const TAMANO_MAXIMO: f64 = 3.0;
 const TRAMOS: usize = 180;
-const SALTO: f64 = 0.7;
+pub const SALTO: f64 = 0.7;
 
 /// Una moneda en una rejilla horaria común. La última posición es la última vela cerrada; `NaN` donde no
 /// hay dato. `prima` y `pago` van en tanto por uno; `pago` es `NaN` salvo en las horas de cobro.
@@ -113,7 +114,7 @@ fn suma(x: impl Iterator<Item = f64>, k: usize) -> f64 {
     si(n, (k / 2).max(1), s)
 }
 
-fn desviacion(x: impl Iterator<Item = f64> + Clone, k: usize) -> f64 {
+pub fn desviacion(x: impl Iterator<Item = f64> + Clone, k: usize) -> f64 {
     let (s, n, _) = junta(x.clone());
     let m = s / n as f64;
     let q: f64 = x.filter(|v| v.is_finite()).map(|v| (v - m).powi(2)).sum();
@@ -134,7 +135,7 @@ fn entra(s: &Serie, t: usize) -> Option<(f64, f64)> {
 }
 
 /// Las medidas de una moneda, en orden alfabético de su nombre en scripts/seis_exporta.py.
-fn propias(s: &Serie, t: usize, v30: f64) -> [f64; PROPIAS] {
+pub fn propias(s: &Serie, t: usize, v30: f64) -> [f64; PROPIAS] {
     let u = |k: usize| t + 1 - k..=t;
     let v = v30 + 1e-9;
     let ret = |k: usize| s.cambio(t, k) / (v30 * (k as f64).sqrt() + 1e-9);
@@ -232,7 +233,7 @@ fn propias(s: &Serie, t: usize, v30: f64) -> [f64; PROPIAS] {
 
 /// Puesto de cada dato, de 1 en adelante; los iguales comparten la media y `NaN` se queda sin puesto.
 /// También cuántos hay.
-fn puestos(x: &[f64]) -> (Vec<f64>, usize) {
+pub fn puestos(x: &[f64]) -> (Vec<f64>, usize) {
     let mut o: Vec<usize> = (0..x.len()).filter(|i| x[*i].is_finite()).collect();
     o.sort_by(|a, b| x[*a].total_cmp(&x[*b]));
     let mut p = vec![f64::NAN; x.len()];

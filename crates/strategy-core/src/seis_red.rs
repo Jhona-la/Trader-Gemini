@@ -48,13 +48,13 @@ fn suma(destino: &mut [f32], por: f32, fila: &[f32]) {
 fn adelante(p: &[f32], x: &[f32; MEDIDAS]) -> Salida {
     let mut h1 = [0.0; A];
     h1.copy_from_slice(&p[B1..W2]);
-    for (x, w) in x.iter().zip(p.chunks_exact(A)) {
+    for (x, w) in x.iter().zip(p.as_chunks::<A>().0) {
         suma(&mut h1, *x, w);
     }
     let h1 = h1.map(|v| v.max(0.0));
     let mut h2 = [0.0; B];
     h2.copy_from_slice(&p[B2..W3]);
-    for (x, w) in h1.iter().zip(p[W2..].chunks_exact(B)) {
+    for (x, w) in h1.iter().zip(p[W2..].as_chunks::<B>().0) {
         suma(&mut h2, *x, w);
     }
     let h2 = h2.map(|v| v.max(0.0));
@@ -82,7 +82,7 @@ fn atras(p: &[f32], g: &mut [f32], x: &[f32; MEDIDAS], s: &Salida, error: f32) {
         }
     }
     suma(&mut g[B1..W2], 1.0, &d1);
-    for (x, g) in x.iter().zip(g[..B1].chunks_exact_mut(A)) {
+    for (x, g) in x.iter().zip(g[..B1].as_chunks_mut::<A>().0) {
         suma(g, *x, &d1);
     }
 }
