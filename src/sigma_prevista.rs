@@ -1,7 +1,7 @@
 //! Cada hora, prevé cuánto se moverá cada moneda y lo deja en la arena para las órdenes de más de una
 //! hora. Sólo con `TG_SIGMA_PREVISTA=1`; sin ella no se pide nada y el bot no cambia.
 
-use data_pipeline::velas_hora::{pedir, ultima_cerrada, VelasHora, HORA_MS};
+use data_pipeline::velas_hora::{pedir, ultima_cerrada, Fallo, VelasHora, HORA_MS};
 use quantum_arena::spectral_tape::ANCLAS_PRONOSTICO;
 use quantum_arena::GlobalArena;
 use signal_engine::riesgo_previsto::{prevision, Velas, HORAS, PLAZOS};
@@ -60,9 +60,24 @@ pub async fn cada_hora(arena: Arc<GlobalArena>, simbolos: Vec<String>, base: &'s
         let ultima = ultima_cerrada(reloj());
         let mut velas = Vec::with_capacity(simbolos.len());
         for s in &simbolos {
-            velas.push(pedir(&cliente, base, s, ultima, HORAS).await);
+            let mut v = pedir(&cliente, base, s, ultima, HORAS).await;
+            if let Err(Fallo::Espera(e)) = v {
+                eprintln!(
+                    "⚠️ [SIGMA] Binance pide parar: {} s sin pedir velas",
+                    e.as_secs()
+                );
+                tokio::time::sleep(e).await;
+                v = pedir(&cliente, base, s, ultima, HORAS).await;
+                if let Err(Fallo::Espera(e)) = v {
+                    // Dos veces seguidas: se deja la hora entera sin previsión.
+                    tokio::time::sleep(e).await;
+                    break;
+                }
+            }
+            velas.push(v.ok());
             tokio::time::sleep(RESPIRO).await;
         }
+        velas.resize_with(simbolos.len(), || None);
         let sigmas = en_anclas(&velas, ultima);
         for (moneda, s) in arena.coins.iter().zip(&sigmas) {
             if let Some(s) = s {

@@ -2,6 +2,7 @@
 //! (`signal_engine::riesgo_previsto`). Datos públicos, sin clave: dos peticiones de peso 10 por moneda.
 
 use serde_json::Value;
+use std::time::Duration;
 
 pub const HORA_MS: u64 = 3_600_000;
 
@@ -64,25 +65,54 @@ pub fn rejilla(velas: &Value, prima: &Value, ultima_ms: u64, n: usize) -> Option
     Some(r)
 }
 
-/// Pide las `n` últimas velas cerradas de `simbolo`. `None` si alguna de las dos peticiones falla.
+/// Por qué no hay velas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallo {
+    /// La red, el símbolo o la respuesta. La moneda se queda sin dato esta hora.
+    SinDato,
+    /// Binance pide parar (429, o 418 si ya ha bloqueado). Nadie debe pedir nada hasta que pase.
+    Espera(Duration),
+}
+
+/// Lo que pide esperar una respuesta 429 o 418: lo que diga `Retry-After` y, si no dice nada, uno o
+/// cinco minutos.
+fn espera(estado: u16, retry_after: Option<&str>) -> Option<Duration> {
+    let defecto = match estado {
+        429 => 60,
+        418 => 300,
+        _ => return None,
+    };
+    let dice = retry_after.and_then(|v| v.trim().parse().ok());
+    Some(Duration::from_secs(
+        dice.filter(|s| *s > 0).unwrap_or(defecto),
+    ))
+}
+
+/// Pide las `n` últimas velas cerradas de `simbolo`.
 pub async fn pedir(
     cliente: &reqwest::Client,
     base: &str,
     simbolo: &str,
     ultima_ms: u64,
     n: usize,
-) -> Option<VelasHora> {
+) -> Result<VelasHora, Fallo> {
     let trae = |ruta: &'static str| async move {
         let url = format!(
             "{base}/fapi/v1/{ruta}?symbol={simbolo}&interval=1h&limit={n}&endTime={}",
             ultima_ms + HORA_MS - 1
         );
-        let r = cliente.get(&url).send().await.ok()?;
-        r.error_for_status().ok()?.json::<Value>().await.ok()
+        let sin_dato = |_: reqwest::Error| Fallo::SinDato;
+        let r = cliente.get(&url).send().await.map_err(sin_dato)?;
+        let dice = r.headers().get("Retry-After");
+        if let Some(e) = espera(r.status().as_u16(), dice.and_then(|v| v.to_str().ok())) {
+            return Err(Fallo::Espera(e));
+        }
+        let r = r.error_for_status().map_err(sin_dato)?;
+        r.json::<Value>().await.map_err(sin_dato)
     };
     let velas = trae("klines").await?;
     let prima = trae("premiumIndexKlines").await?;
-    rejilla(&velas, &prima, ultima_ms, n)
+    rejilla(&velas, &prima, ultima_ms, n).ok_or(Fallo::SinDato)
 }
 
 #[cfg(test)]
@@ -131,6 +161,39 @@ mod tests {
         ]);
         let r = rejilla(&mala, &json!([]), 12 * HORA_MS, 4).unwrap();
         assert!(r.cierre.iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn cuanto_hay_que_esperar() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(espera(429, Some(" 7 ")), s(7));
+        assert_eq!(espera(429, None), s(60));
+        assert_eq!(espera(418, Some("0")), s(300));
+        assert_eq!(espera(418, Some("mañana")), s(300));
+        assert_eq!(espera(500, Some("7")), None);
+        assert_eq!(espera(200, None), None);
+    }
+
+    /// Con un 429 no se hace ni la segunda petición de esa moneda.
+    #[tokio::test]
+    async fn un_429_corta_en_la_primera_peticion() {
+        use std::io::{Read, Write};
+        let oye = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", oye.local_addr().unwrap());
+        let servidor = std::thread::spawn(move || {
+            let (mut c, _) = oye.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]).unwrap();
+            let r = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            c.write_all(r.as_bytes()).unwrap();
+            drop(c);
+            oye.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            oye.accept().is_ok()
+        });
+        let cliente = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = pedir(&cliente, &base, "BTCUSDT", 12 * HORA_MS, 4).await;
+        assert_eq!(r.err(), Some(Fallo::Espera(Duration::from_secs(9))));
+        assert!(!servidor.join().unwrap(), "hubo una segunda petición");
     }
 
     #[test]
