@@ -278,6 +278,137 @@ impl DriftAuditor {
     }
 }
 
+/// Un resultado por evento admitido, incluso si el motor no cerró nada.
+/// Tasas maker y taker de la moneda, piso de deslizamiento y mediana del RTT en ms.
+#[derive(Clone, Copy, Debug)]
+pub struct PasoControl {
+    pub evento: u64,
+    pub capital: f64,
+    pub costes: Option<[f64; 4]>,
+    pub cierre_neto: Option<f64>,
+    pub plana: bool,
+    pub completo: bool,
+}
+
+impl PasoControl {
+    pub fn costes_validos(self) -> Option<[f64; 4]> {
+        self.costes.filter(|tasas| {
+            tasas.iter().all(|t| t.is_finite()) && tasas[2] >= 0.0 && tasas[3] >= 0.0
+        })
+    }
+}
+
+/// No es un Result de recuperación. Un hueco tampoco cuenta como un acierto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DictamenControl {
+    SinDato,
+    Medido {
+        inicio: u64,
+        fin: u64,
+        cierres: [u64; 2],
+        bot_pct: f64,
+        control_pct: f64,
+        diferencia: f64,
+        aviso: bool,
+    },
+}
+
+/// Una cartera por lado. Desde la primera apertura hasta el siguiente plano
+/// común. No solapa tramos ni arrastra importes de otra ventana.
+#[derive(Default)]
+pub struct VentanaControl {
+    ultimo: u64,
+    inicio: u64,
+    capital: f64,
+    netos: [f64; 2],
+    cierres: [u64; 2],
+    esperar_plano: bool,
+}
+
+impl VentanaControl {
+    pub fn disponible(&self) -> bool {
+        self.inicio == 0 && !self.esperar_plano
+    }
+
+    /// Único avance y consumo de la pareja. None significa que aún no hay dictamen.
+    pub fn observar(
+        &mut self,
+        auditor: &DriftAuditor,
+        bot: PasoControl,
+        control: PasoControl,
+    ) -> Option<DictamenControl> {
+        let planas = bot.plana && control.plana;
+        let consecutivo = self.ultimo.checked_add(1) == Some(bot.evento);
+        self.ultimo = bot.evento;
+        if self.esperar_plano {
+            self.esperar_plano = !planas;
+            return None;
+        }
+        let costes_validos = bot.costes == control.costes && bot.costes_validos().is_some();
+        let comienza = self.inicio == 0;
+        let capital_valido =
+            bot.capital.is_finite() && bot.capital > 0.0 && bot.capital == control.capital;
+        let hay_cierre = bot.cierre_neto.is_some() || control.cierre_neto.is_some();
+        if !consecutivo
+            || bot.evento != control.evento
+            || !bot.completo
+            || !control.completo
+            || !costes_validos
+            || (comienza && (!capital_valido || hay_cierre))
+        {
+            *self = Self {
+                ultimo: bot.evento,
+                esperar_plano: !planas,
+                ..Self::default()
+            };
+            return Some(DictamenControl::SinDato);
+        }
+        if comienza {
+            if planas {
+                return None;
+            }
+            self.inicio = bot.evento;
+            self.capital = bot.capital;
+        }
+        for (i, paso) in [bot, control].iter().enumerate() {
+            if let Some(neto) = paso.cierre_neto {
+                self.netos[i] += neto;
+                self.cierres[i] += 1;
+            }
+        }
+        if !planas {
+            return None;
+        }
+
+        let cerrada = std::mem::replace(
+            self,
+            Self {
+                ultimo: bot.evento,
+                ..Self::default()
+            },
+        );
+        if cerrada.cierres.contains(&0) {
+            return Some(DictamenControl::SinDato);
+        }
+        let [bot_pct, control_pct] = cerrada.netos.map(|neto| neto / cerrada.capital);
+        let (diferencia, aviso) = match auditor.audit_control_divergence(control_pct, bot_pct, 0.03)
+        {
+            Ok(d) => (d, false),
+            Err(DriftAuditError::Exceeded { drift, .. }) => (drift, true),
+            Err(_) => return Some(DictamenControl::SinDato),
+        };
+        Some(DictamenControl::Medido {
+            inicio: cerrada.inicio,
+            fin: bot.evento,
+            cierres: cerrada.cierres,
+            bot_pct,
+            control_pct,
+            diferencia,
+            aviso,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +531,237 @@ mod tests {
             auditor.audit_control_divergence(f64::NAN, 0.05, 0.05),
             Err(DriftAuditError::NonfinitePnl)
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_control_parejo {
+    use super::*;
+
+    fn paso(evento: u64, cierre_neto: Option<f64>, plana: bool) -> PasoControl {
+        PasoControl {
+            evento,
+            capital: 100.0,
+            costes: Some([-0.0001, 0.0005, 0.0001, 12.0]),
+            cierre_neto,
+            plana,
+            completo: true,
+        }
+    }
+
+    fn observar(
+        v: &mut VentanaControl,
+        bot: PasoControl,
+        control: PasoControl,
+    ) -> Option<DictamenControl> {
+        v.observar(&DriftAuditor::new(0.05), bot, control)
+    }
+
+    fn abrir() -> VentanaControl {
+        let mut v = VentanaControl::default();
+        let primero = paso(1, None, false);
+        assert_eq!(observar(&mut v, primero, primero), None);
+        v
+    }
+
+    #[test]
+    fn motores_iguales_no_avisan_ni_acumulan_ventanas() {
+        let mut v = VentanaControl::default();
+        for i in 0..100 {
+            let entrada = paso(2 * i + 1, None, false);
+            let salida = paso(2 * i + 2, Some(-1.25), true);
+            assert_eq!(observar(&mut v, entrada, entrada), None);
+            assert!(matches!(
+                observar(&mut v, salida, salida),
+                Some(DictamenControl::Medido {
+                    diferencia: 0.0,
+                    aviso: false,
+                    cierres: [1, 1],
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn cuatro_puntos_avisan_en_la_primera_sin_tocar_recuperacion() {
+        let mut v = abrir();
+        let a = DriftAuditor::new(0.05);
+        let mut recuperacion = DriftRecovery::new(std::num::NonZeroU32::new(10).unwrap());
+        let contable = a.centinela_contable(0.02);
+        let resultado = v.observar(&a, paso(2, Some(2.0), true), paso(2, Some(6.0), true));
+        assert!(matches!(resultado, Some(DictamenControl::Medido {
+            inicio: 1, fin: 2, diferencia, aviso: true, ..
+        }) if (diferencia - 0.04).abs() < 1e-12));
+        assert_eq!(a.mismatch_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            a.total_drift_pct.load(Ordering::Relaxed),
+            contable.unwrap().to_bits()
+        );
+        recuperacion.observe_at(&contable, 7);
+        assert!(!recuperacion.is_blocked());
+    }
+
+    #[test]
+    fn el_signo_es_control_menos_bot_y_el_tres_es_inclusivo() {
+        for (neto, esperado) in [(3.0, false), (4.0, true)] {
+            let resultado = observar(
+                &mut abrir(),
+                paso(2, Some(neto), true),
+                paso(2, Some(0.0), true),
+            );
+            assert!(
+                matches!(resultado, Some(DictamenControl::Medido { diferencia, aviso, .. })
+                if diferencia == -neto / 100.0 && aviso == esperado)
+            );
+        }
+    }
+
+    #[test]
+    fn desplazamiento_aun_con_igual_longitud_es_sin_dato() {
+        let mut v = VentanaControl::default();
+        assert_eq!(
+            observar(&mut v, paso(1, None, false), paso(2, None, false)),
+            Some(DictamenControl::SinDato)
+        );
+        assert_eq!(
+            observar(&mut v, paso(2, Some(1.0), true), paso(3, Some(6.0), true)),
+            None
+        );
+    }
+
+    #[test]
+    fn hueco_interior_repeticion_y_retroceso_invalidan() {
+        for id in [4, 2, 1] {
+            let mut v = abrir();
+            let intermedio = paso(2, None, false);
+            assert_eq!(observar(&mut v, intermedio, intermedio), None);
+            let fin = paso(id, Some(1.0), true);
+            assert_eq!(observar(&mut v, fin, fin), Some(DictamenControl::SinDato));
+        }
+    }
+
+    #[test]
+    fn un_solo_lado_con_cierre_no_es_un_empate() {
+        let sin = paso(2, None, true);
+        let con = paso(2, Some(0.0), true);
+        for (bot, control) in [(con, sin), (sin, con), (sin, sin)] {
+            assert_eq!(
+                observar(&mut abrir(), bot, control),
+                Some(DictamenControl::SinDato)
+            );
+        }
+    }
+
+    #[test]
+    fn capital_desigual_invalido_o_heredado_no_arranca_una_pareja() {
+        for capital in [99.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut v = VentanaControl::default();
+            let bot = paso(1, None, false);
+            assert_eq!(
+                observar(&mut v, bot, PasoControl { capital, ..bot }),
+                Some(DictamenControl::SinDato)
+            );
+        }
+        let heredado = paso(1, Some(2.0), true);
+        assert_eq!(
+            observar(&mut VentanaControl::default(), heredado, heredado),
+            Some(DictamenControl::SinDato)
+        );
+    }
+
+    #[test]
+    fn tarifa_ausente_divergente_o_no_finita_invalida_todo_el_tramo() {
+        let bot = paso(2, Some(2.0), true);
+        for costes in [
+            None,
+            Some([0.0, 0.0005, 0.0001, 12.0]),
+            Some([-0.0001, 0.0005, 0.0002, 12.0]),
+            Some([-0.0001, f64::INFINITY, 0.0001, 12.0]),
+            Some([-0.0001, 0.0005, 0.0001, 13.0]),
+        ] {
+            assert_eq!(
+                observar(&mut abrir(), bot, PasoControl { costes, ..bot }),
+                Some(DictamenControl::SinDato)
+            );
+        }
+    }
+
+    #[test]
+    fn no_se_imputan_cierres_de_papel_ni_no_finitos() {
+        let bot = paso(2, Some(1.0), true);
+        for defectuoso in [
+            PasoControl {
+                completo: false,
+                ..bot
+            },
+            paso(2, Some(f64::NAN), true),
+            paso(2, Some(f64::INFINITY), true),
+        ] {
+            assert_eq!(
+                observar(&mut abrir(), defectuoso, bot),
+                Some(DictamenControl::SinDato)
+            );
+        }
+    }
+
+    #[test]
+    fn acumula_cierres_asincronos_hasta_que_ambas_carteras_quedan_planas() {
+        let mut v = abrir();
+        assert_eq!(
+            observar(&mut v, paso(2, Some(1.0), false), paso(2, None, false)),
+            None
+        );
+        assert_eq!(
+            observar(&mut v, paso(3, Some(1.0), true), paso(3, None, false)),
+            None
+        );
+        let control = PasoControl {
+            capital: 103.0,
+            ..paso(4, Some(6.0), true)
+        };
+        assert!(matches!(
+            observar(&mut v, paso(4, None, true), control),
+            Some(DictamenControl::Medido {
+                cierres: [2, 1],
+                bot_pct: 0.02,
+                control_pct: 0.06,
+                aviso: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn la_cola_perdida_no_se_sana_con_un_sufijo_ni_contamina_la_siguiente() {
+        let mut v = abrir();
+        let salto = paso(3, None, false);
+        assert_eq!(
+            observar(&mut v, salto, salto),
+            Some(DictamenControl::SinDato)
+        );
+        let resto = paso(4, Some(4.0), true);
+        assert_eq!(observar(&mut v, resto, resto), None);
+        let nuevo = paso(5, None, false);
+        assert_eq!(observar(&mut v, nuevo, nuevo), None);
+        let fin = paso(6, Some(0.0), true);
+        assert!(matches!(
+            observar(&mut v, fin, fin),
+            Some(DictamenControl::Medido {
+                inicio: 5,
+                fin: 6,
+                aviso: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn desbordar_la_suma_no_puede_dar_salud_ni_alarma() {
+        let mut v = abrir();
+        let grande = paso(2, Some(f64::MAX), false);
+        assert_eq!(observar(&mut v, grande, grande), None);
+        let fin = paso(3, Some(f64::MAX), true);
+        assert_eq!(observar(&mut v, fin, fin), Some(DictamenControl::SinDato));
     }
 }

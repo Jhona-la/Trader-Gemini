@@ -18,7 +18,9 @@
 //! Sin red externa, sin `data\`, sin `.env`, sin llaves reales. Ningun host de Binance escrito
 //! aqui (escaner P5): los hosts salen de las constantes del codigo.
 
-use execution_engine::client::{BinanceClient, FalloConstruccionCliente, BINANCE_BASE_URL, BINANCE_TESTNET_URL};
+use execution_engine::client::{
+    BinanceClient, FalloConstruccionCliente, BINANCE_BASE_URL, BINANCE_TESTNET_URL,
+};
 use execution_engine::user_data_stream::{
     HOST_FEED_MAINNET_USDM, HOST_FEED_TESTNET_USDM, WS_PRIVADO_MAINNET, WS_PRIVADO_TESTNET,
 };
@@ -39,7 +41,12 @@ fn host() -> String {
 }
 
 fn produccion(texto: &str) -> String {
-    texto.replace("\r\n", "\n").split("#[cfg(test)]").next().unwrap_or("").to_string()
+    texto
+        .replace("\r\n", "\n")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 fn args(v: &[&str]) -> Vec<String> {
@@ -62,9 +69,17 @@ fn entorno_mainnet() -> HashMap<String, String> {
     e
 }
 
-const ARMADO: Marcadores = Marcadores { armado_canonico: true, armado_cwd: false, parada: false };
+const ARMADO: Marcadores = Marcadores {
+    armado_canonico: true,
+    armado_cwd: false,
+    parada: false,
+};
 
-fn validar(a: &[&str], e: &HashMap<String, String>, m: Marcadores) -> Result<ContextoSellado, Rechazo> {
+fn validar(
+    a: &[&str],
+    e: &HashMap<String, String>,
+    m: Marcadores,
+) -> Result<ContextoSellado, Rechazo> {
     let a = args(a);
     // ENTORNO v2: el mapa de la prueba hace de entorno del PROCESO; el `.env` queda vacio.
     let lector = |k: &str| e.get(k).cloned();
@@ -94,22 +109,48 @@ const DEMO: [&str; 2] = ["--execution-profile", "demo-testnet"];
 fn a1_perfil_omitido_duplicado_incompleto_o_desconocido() {
     let e = entorno_demo();
     let m = Marcadores::default();
-    assert_eq!(rechazo(validar(&[], &e, m)), ("execution-profile", Motivo::Ausente));
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "demo-testnet", "--execution-profile", "demo-testnet"], &e, m)),
+        rechazo(validar(&[], &e, m)),
+        ("execution-profile", Motivo::Ausente)
+    );
+    assert_eq!(
+        rechazo(validar(
+            &[
+                "--execution-profile",
+                "demo-testnet",
+                "--execution-profile",
+                "demo-testnet"
+            ],
+            &e,
+            m
+        )),
         ("execution-profile", Motivo::Duplicado),
         "dos flags iguales tambien fallan"
     );
     assert_eq!(
-        rechazo(validar(&["--execution-profile=demo-testnet", "--execution-profile", "paper-testnet"], &e, m)),
+        rechazo(validar(
+            &[
+                "--execution-profile=demo-testnet",
+                "--execution-profile",
+                "paper-testnet"
+            ],
+            &e,
+            m
+        )),
         ("execution-profile", Motivo::Duplicado)
     );
-    assert_eq!(rechazo(validar(&["--execution-profile"], &e, m)), ("execution-profile", Motivo::Incompleto));
+    assert_eq!(
+        rechazo(validar(&["--execution-profile"], &e, m)),
+        ("execution-profile", Motivo::Incompleto)
+    );
     assert_eq!(
         rechazo(validar(&["--execution-profile", "--force-live"], &e, m)),
         ("execution-profile", Motivo::Incompleto)
     );
-    assert_eq!(rechazo(validar(&["--execution-profile="], &e, m)), ("execution-profile", Motivo::Incompleto));
+    assert_eq!(
+        rechazo(validar(&["--execution-profile="], &e, m)),
+        ("execution-profile", Motivo::Incompleto)
+    );
     for desconocido in ["demo", "DEMO-TESTNET", "testnet", "live", "demo-testnet "] {
         assert_eq!(
             rechazo(validar(&["--execution-profile", desconocido], &e, m)),
@@ -118,7 +159,11 @@ fn a1_perfil_omitido_duplicado_incompleto_o_desconocido() {
         );
     }
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "demo-testnet", "--modo", "x"], &e, m)),
+        rechazo(validar(
+            &["--execution-profile", "demo-testnet", "--modo", "x"],
+            &e,
+            m
+        )),
         ("argumento", Motivo::Desconocido),
         "ningun alias de modo"
     );
@@ -136,11 +181,18 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
     let m = Marcadores::default();
     let mut e = entorno_demo();
     e.remove("USE_TESTNET");
-    assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Ausente));
+    assert_eq!(
+        rechazo(validar(&DEMO, &e, m)),
+        ("USE_TESTNET", Motivo::Ausente)
+    );
     for invalido in ["", "2", "verdadero", "\"true"] {
         let mut e = entorno_demo();
         e.insert("USE_TESTNET".into(), invalido.into());
-        assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Invalido), "{invalido:?}");
+        assert_eq!(
+            rechazo(validar(&DEMO, &e, m)),
+            ("USE_TESTNET", Motivo::Invalido),
+            "{invalido:?}"
+        );
     }
     // D138: lectura tolerante; las variantes booleanas aceptadas seleccionan igual.
     for tolerado in [
@@ -168,11 +220,19 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
     }
     let mut e = entorno_demo();
     e.insert("USE_TESTNET".into(), "false".into());
-    assert_eq!(rechazo(validar(&DEMO, &e, m)), ("USE_TESTNET", Motivo::Conflicto), "falso en Demo");
+    assert_eq!(
+        rechazo(validar(&DEMO, &e, m)),
+        ("USE_TESTNET", Motivo::Conflicto),
+        "falso en Demo"
+    );
     let mut e = entorno_mainnet();
     e.insert("USE_TESTNET".into(), "true".into());
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "mainnet-live", "--force-live"], &e, ARMADO)),
+        rechazo(validar(
+            &["--execution-profile", "mainnet-live", "--force-live"],
+            &e,
+            ARMADO
+        )),
         ("USE_TESTNET", Motivo::Conflicto),
         "verdadero en produccion"
     );
@@ -189,7 +249,10 @@ fn a2_use_testnet_ausente_invalido_o_en_conflicto() {
     for (perfil, literal) in [("paper-testnet", "true"), ("paper-mainnet", "false")] {
         let mut e = HashMap::new();
         e.insert("USE_TESTNET".to_string(), literal.to_string());
-        assert!(validar(&["--execution-profile", perfil], &e, m).is_ok(), "{perfil}");
+        assert!(
+            validar(&["--execution-profile", perfil], &e, m).is_ok(),
+            "{perfil}"
+        );
     }
     assert!(validar(&DEMO, &entorno_demo(), m).is_ok());
 }
@@ -218,17 +281,28 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         ("BINANCE_TESTNET_API_KEY", Motivo::Ausente)
     );
     assert_eq!(
-        rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", CANARIO_LLAVE)]), m)),
+        rechazo(validar(
+            &DEMO,
+            &con(&[("TESTNET_API_KEY", CANARIO_LLAVE)]),
+            m
+        )),
         ("TESTNET_SECRET_KEY", Motivo::ParejaIncompleta)
     );
     assert_eq!(
-        rechazo(validar(&DEMO, &con(&[("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO)]), m)),
+        rechazo(validar(
+            &DEMO,
+            &con(&[("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO)]),
+            m
+        )),
         ("BINANCE_TESTNET_API_KEY", Motivo::ParejaIncompleta)
     );
     assert_eq!(
         rechazo(validar(
             &DEMO,
-            &con(&[("TESTNET_API_KEY", CANARIO_LLAVE), ("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO)]),
+            &con(&[
+                ("TESTNET_API_KEY", CANARIO_LLAVE),
+                ("BINANCE_TESTNET_SECRET_KEY", CANARIO_SECRETO)
+            ]),
             m
         )),
         ("TESTNET_API_KEY", Motivo::ParejaCruzada)
@@ -251,15 +325,34 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         Some("BINANCE_TESTNET_API_KEY")
     );
     assert_eq!(
-        rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", ""), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)]), m)),
+        rechazo(validar(
+            &DEMO,
+            &con(&[
+                ("TESTNET_API_KEY", ""),
+                ("TESTNET_SECRET_KEY", CANARIO_SECRETO)
+            ]),
+            m
+        )),
         ("TESTNET_API_KEY", Motivo::Vacio)
     );
     assert_eq!(
-        rechazo(validar(&DEMO, &con(&[("TESTNET_API_KEY", CANARIO_LLAVE), ("TESTNET_SECRET_KEY", "  ")]), m)),
+        rechazo(validar(
+            &DEMO,
+            &con(&[
+                ("TESTNET_API_KEY", CANARIO_LLAVE),
+                ("TESTNET_SECRET_KEY", "  ")
+            ]),
+            m
+        )),
         ("TESTNET_SECRET_KEY", Motivo::Vacio)
     );
     // Produccion presente en Demo (cualquiera de los cuatro nombres, aun vacio o "shadow").
-    for nombre in ["MAINNET_API_KEY", "MAINNET_SECRET_KEY", "BINANCE_API_KEY", "BINANCE_SECRET_KEY"] {
+    for nombre in [
+        "MAINNET_API_KEY",
+        "MAINNET_SECRET_KEY",
+        "BINANCE_API_KEY",
+        "BINANCE_SECRET_KEY",
+    ] {
         let mut e = entorno_demo();
         e.insert(nombre.to_string(), CANARIO_PROD.to_string());
         let r = validar(&DEMO, &e, m).expect_err("produccion en Demo");
@@ -268,23 +361,34 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         for canario in [CANARIO_LLAVE, CANARIO_SECRETO, CANARIO_PROD] {
             assert!(!linea.contains(canario), "redaccion: {linea}");
         }
-        assert_eq!(linea, format!("ENTORNO_RECHAZADO campo={nombre} motivo=FAMILIA_AJENA perfil=demo-testnet"));
+        assert_eq!(
+            linea,
+            format!("ENTORNO_RECHAZADO campo={nombre} motivo=FAMILIA_AJENA perfil=demo-testnet")
+        );
     }
     // Testnet presente en produccion.
     let mut e = entorno_mainnet();
     e.insert("BINANCE_TESTNET_API_KEY".into(), CANARIO_PROD.into());
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "mainnet-live", "--force-live"], &e, ARMADO)),
+        rechazo(validar(
+            &["--execution-profile", "mainnet-live", "--force-live"],
+            &e,
+            ARMADO
+        )),
         ("BINANCE_TESTNET_API_KEY", Motivo::FamiliaAjena)
     );
     // Positivos: cada pareja de cada familia por separado.
     for (k, s) in ae::PAREJAS_TESTNET {
-        let ctx = validar(&DEMO, &con(&[(k, CANARIO_LLAVE), (s, CANARIO_SECRETO)]), m).expect("pareja Testnet");
+        let ctx = validar(&DEMO, &con(&[(k, CANARIO_LLAVE), (s, CANARIO_SECRETO)]), m)
+            .expect("pareja Testnet");
         assert_eq!(ctx.llave(), CANARIO_LLAVE);
         assert_eq!(ctx.secreto(), CANARIO_SECRETO);
         assert_eq!(ctx.credenciales().map(|c| c.nombre_llave), Some(k));
         let depurado = format!("{ctx:?}");
-        assert!(!depurado.contains(CANARIO_LLAVE) && !depurado.contains(CANARIO_SECRETO), "{depurado}");
+        assert!(
+            !depurado.contains(CANARIO_LLAVE) && !depurado.contains(CANARIO_SECRETO),
+            "{depurado}"
+        );
         assert!(!ctx.recibo().contains(CANARIO_LLAVE) && !ctx.recibo().contains(CANARIO_SECRETO));
     }
     for (k, s) in ae::PAREJAS_PRODUCCION {
@@ -292,8 +396,12 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
         e.insert("USE_TESTNET".to_string(), "false".to_string());
         e.insert(k.to_string(), CANARIO_LLAVE.to_string());
         e.insert(s.to_string(), CANARIO_SECRETO.to_string());
-        let ctx = validar(&["--execution-profile", "mainnet-live", "--force-live"], &e, ARMADO)
-            .expect("pareja de produccion (doble offline)");
+        let ctx = validar(
+            &["--execution-profile", "mainnet-live", "--force-live"],
+            &e,
+            ARMADO,
+        )
+        .expect("pareja de produccion (doble offline)");
         assert_eq!(ctx.credenciales().map(|c| c.nombre_llave), Some(k));
     }
 }
@@ -303,35 +411,86 @@ fn a3_parejas_de_llaves_incompleta_cruzada_ambas_vacia_o_de_produccion() {
 #[test]
 fn a4_force_live_armado_y_parada() {
     let e = entorno_demo();
-    let solo_cwd = Marcadores { armado_canonico: false, armado_cwd: true, parada: false };
-    let parada = Marcadores { parada: true, ..Marcadores::default() };
+    let solo_cwd = Marcadores {
+        armado_canonico: false,
+        armado_cwd: true,
+        parada: false,
+    };
+    let parada = Marcadores {
+        parada: true,
+        ..Marcadores::default()
+    };
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "demo-testnet", "--force-live"], &e, Marcadores::default())),
+        rechazo(validar(
+            &["--execution-profile", "demo-testnet", "--force-live"],
+            &e,
+            Marcadores::default()
+        )),
         ("force-live", Motivo::Conflicto)
     );
-    assert_eq!(rechazo(validar(&DEMO, &e, ARMADO)), ("MAINNET_ARMED", Motivo::Conflicto));
-    assert_eq!(rechazo(validar(&DEMO, &e, solo_cwd)), ("MAINNET_ARMED", Motivo::Conflicto));
-    assert_eq!(rechazo(validar(&DEMO, &e, parada)), ("STOP_TRADING.LOCK", Motivo::Conflicto));
+    assert_eq!(
+        rechazo(validar(&DEMO, &e, ARMADO)),
+        ("MAINNET_ARMED", Motivo::Conflicto)
+    );
+    assert_eq!(
+        rechazo(validar(&DEMO, &e, solo_cwd)),
+        ("MAINNET_ARMED", Motivo::Conflicto)
+    );
+    assert_eq!(
+        rechazo(validar(&DEMO, &e, parada)),
+        ("STOP_TRADING.LOCK", Motivo::Conflicto)
+    );
     let em = entorno_mainnet();
     let live = ["--execution-profile", "mainnet-live", "--force-live"];
-    assert_eq!(rechazo(validar(&live, &em, Marcadores::default())), ("MAINNET_ARMED", Motivo::Ausente));
-    assert_eq!(rechazo(validar(&live, &em, solo_cwd)), ("MAINNET_ARMED", Motivo::Conflicto), "desacuerdo con el CWD");
     assert_eq!(
-        rechazo(validar(&live, &em, Marcadores { parada: true, ..ARMADO })),
+        rechazo(validar(&live, &em, Marcadores::default())),
+        ("MAINNET_ARMED", Motivo::Ausente)
+    );
+    assert_eq!(
+        rechazo(validar(&live, &em, solo_cwd)),
+        ("MAINNET_ARMED", Motivo::Conflicto),
+        "desacuerdo con el CWD"
+    );
+    assert_eq!(
+        rechazo(validar(
+            &live,
+            &em,
+            Marcadores {
+                parada: true,
+                ..ARMADO
+            }
+        )),
         ("STOP_TRADING.LOCK", Motivo::Conflicto)
     );
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "mainnet-live"], &em, ARMADO)),
+        rechazo(validar(
+            &["--execution-profile", "mainnet-live"],
+            &em,
+            ARMADO
+        )),
         ("force-live", Motivo::Ausente)
     );
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "mainnet-live", "--force-live", "--force-live"], &em, ARMADO)),
+        rechazo(validar(
+            &[
+                "--execution-profile",
+                "mainnet-live",
+                "--force-live",
+                "--force-live"
+            ],
+            &em,
+            ARMADO
+        )),
         ("force-live", Motivo::Duplicado)
     );
     for flag in ae::FLAGS_AUXILIARES {
         let mut em2 = em.clone();
         em2.insert(flag.to_string(), "true".to_string());
-        assert_eq!(rechazo(validar(&live, &em2, ARMADO)), (flag, Motivo::Conflicto), "{flag} en produccion");
+        assert_eq!(
+            rechazo(validar(&live, &em2, ARMADO)),
+            (flag, Motivo::Conflicto),
+            "{flag} en produccion"
+        );
         let mut ed = entorno_demo();
         ed.insert(flag.to_string(), "TRUE".to_string());
         assert!(
@@ -340,11 +499,20 @@ fn a4_force_live_armado_y_parada() {
         );
         let mut ed = entorno_demo();
         ed.insert(flag.to_string(), "quizas".to_string());
-        assert_eq!(rechazo(validar(&DEMO, &ed, Marcadores::default())), (flag, Motivo::Invalido));
+        assert_eq!(
+            rechazo(validar(&DEMO, &ed, Marcadores::default())),
+            (flag, Motivo::Invalido)
+        );
     }
     let mut ed = entorno_demo();
-    ed.insert(ae::VARIABLE_IPS_FEED.to_string(), "127.0.0.1:443".to_string());
-    assert_eq!(rechazo(validar(&DEMO, &ed, Marcadores::default())), (ae::VARIABLE_IPS_FEED, Motivo::Conflicto));
+    ed.insert(
+        ae::VARIABLE_IPS_FEED.to_string(),
+        "127.0.0.1:443".to_string(),
+    );
+    assert_eq!(
+        rechazo(validar(&DEMO, &ed, Marcadores::default())),
+        (ae::VARIABLE_IPS_FEED, Motivo::Conflicto)
+    );
     // Positivo de produccion solo con dobles offline (nunca se construye nada aqui).
     let ctx = validar(&live, &em, ARMADO).expect("mainnet-live armado");
     assert!(!ctx.modo_demo() && !ctx.testnet() && !ctx.papel());
@@ -359,7 +527,12 @@ fn a5_override_del_feed_ausente_literal_o_invalido() {
     assert_eq!(ctx.host_feed(), HOST_FEED_TESTNET_USDM);
     let mut e = entorno_demo();
     e.insert("BEST_WS_ENDPOINT".into(), HOST_FEED_TESTNET_USDM.into());
-    assert_eq!(validar(&DEMO, &e, m).expect("literal permitido").host_feed(), HOST_FEED_TESTNET_USDM);
+    assert_eq!(
+        validar(&DEMO, &e, m)
+            .expect("literal permitido")
+            .host_feed(),
+        HOST_FEED_TESTNET_USDM
+    );
     let invalidos = [
         (String::new(), Motivo::Vacio),
         (format!("wss://{HOST_FEED_TESTNET_USDM}"), Motivo::Invalido),
@@ -371,23 +544,36 @@ fn a5_override_del_feed_ausente_literal_o_invalido() {
         (format!(" {HOST_FEED_TESTNET_USDM}"), Motivo::Invalido),
         // El host de Mainnet en Demo: en la base ganaba por sintaxis.
         (HOST_FEED_MAINNET_USDM.to_string(), Motivo::HostNoCanonico),
-        (format!("x.{HOST_FEED_TESTNET_USDM}"), Motivo::HostNoCanonico),
+        (
+            format!("x.{HOST_FEED_TESTNET_USDM}"),
+            Motivo::HostNoCanonico,
+        ),
     ];
     for (valor, motivo) in invalidos {
         let mut e = entorno_demo();
         e.insert("BEST_WS_ENDPOINT".into(), valor.clone());
-        assert_eq!(rechazo(validar(&DEMO, &e, m)), ("BEST_WS_ENDPOINT", motivo), "{valor:?}");
+        assert_eq!(
+            rechazo(validar(&DEMO, &e, m)),
+            ("BEST_WS_ENDPOINT", motivo),
+            "{valor:?}"
+        );
     }
     let mut em = entorno_mainnet();
     em.insert("BEST_WS_ENDPOINT".into(), HOST_FEED_TESTNET_USDM.into());
     assert_eq!(
-        rechazo(validar(&["--execution-profile", "mainnet-live", "--force-live"], &em, ARMADO)),
+        rechazo(validar(
+            &["--execution-profile", "mainnet-live", "--force-live"],
+            &em,
+            ARMADO
+        )),
         ("BEST_WS_ENDPOINT", Motivo::HostNoCanonico)
     );
     let mut ep = HashMap::new();
     ep.insert("USE_TESTNET".to_string(), "false".to_string());
     assert_eq!(
-        validar(&["--execution-profile", "paper-mainnet"], &ep, m).expect("papel mainnet").host_feed(),
+        validar(&["--execution-profile", "paper-mainnet"], &ep, m)
+            .expect("papel mainnet")
+            .host_feed(),
         HOST_FEED_MAINNET_USDM
     );
 }
@@ -405,7 +591,8 @@ fn a6_recibo_de_demo_y_papel_sin_llaves() {
     let cliente = BinanceClient::try_new(ctx.llave().to_string(), ctx.testnet()).expect("cliente");
     assert_eq!(cliente.get_base_url(), ctx.base_rest());
     let simbolos = vec!["btcusdt".to_string(), "ethusdt".to_string()];
-    let urls = data_ingest::rutas_feed::urls_feed(ctx.host_feed(), &simbolos).expect("urls del feed");
+    let urls =
+        data_ingest::rutas_feed::urls_feed(ctx.host_feed(), &simbolos).expect("urls del feed");
     for u in [urls.publica.as_str(), urls.mercado.as_str()] {
         assert!(ctx.url_de_feed_admitida(u), "{u}");
     }
@@ -424,16 +611,41 @@ fn a6_recibo_de_demo_y_papel_sin_llaves() {
     }
     // Papel: contexto privado vacio aunque haya llaves en el entorno; feed de su venue.
     for (perfil, testnet) in [("paper-testnet", true), ("paper-mainnet", false)] {
-        let mut e = if testnet { entorno_demo() } else { entorno_mainnet() };
+        let mut e = if testnet {
+            entorno_demo()
+        } else {
+            entorno_mainnet()
+        };
         e.insert("USE_TESTNET".into(), testnet.to_string());
         let p = validar(&["--execution-profile", perfil], &e, m).expect(perfil);
         assert!(p.papel() && p.modo_demo());
-        assert!(p.credenciales().is_none() && p.llave().is_empty() && p.secreto().is_empty(), "{perfil}");
-        assert_eq!(p.host_feed(), if testnet { HOST_FEED_TESTNET_USDM } else { HOST_FEED_MAINNET_USDM });
-        assert!(p.recibo().contains("rest_privado=ninguno") && p.recibo().contains("familia_llaves=ninguna"));
+        assert!(
+            p.credenciales().is_none() && p.llave().is_empty() && p.secreto().is_empty(),
+            "{perfil}"
+        );
+        assert_eq!(
+            p.host_feed(),
+            if testnet {
+                HOST_FEED_TESTNET_USDM
+            } else {
+                HOST_FEED_MAINNET_USDM
+            }
+        );
+        assert!(
+            p.recibo().contains("rest_privado=ninguno")
+                && p.recibo().contains("familia_llaves=ninguna")
+        );
     }
-    let pm = validar(&["--execution-profile", "mainnet-live", "--force-live"], &entorno_mainnet(), ARMADO).expect("live");
-    assert_eq!((pm.base_rest(), pm.base_ws_privado(), pm.host_feed()), (BINANCE_BASE_URL, WS_PRIVADO_MAINNET, HOST_FEED_MAINNET_USDM));
+    let pm = validar(
+        &["--execution-profile", "mainnet-live", "--force-live"],
+        &entorno_mainnet(),
+        ARMADO,
+    )
+    .expect("live");
+    assert_eq!(
+        (pm.base_rest(), pm.base_ws_privado(), pm.host_feed()),
+        (BINANCE_BASE_URL, WS_PRIVADO_MAINNET, HOST_FEED_MAINNET_USDM)
+    );
 }
 
 // ------------------------------------------------------------------ A7 ----
@@ -445,7 +657,8 @@ fn a7_cliente_sin_respaldo_y_cabecera_invalida() {
         Some(FalloConstruccionCliente::CabeceraLlave)
     );
     assert_eq!(
-        execution_engine::executor::OrderExecutor::try_new("llave\u{7f}".into(), "s".into(), true).err(),
+        execution_engine::executor::OrderExecutor::try_new("llave\u{7f}".into(), "s".into(), true)
+            .err(),
         Some(FalloConstruccionCliente::CabeceraLlave)
     );
     // CORR-A2: el constructor heredado ya no tiene respaldo (antes: cabecera vacia). Una llave
@@ -483,14 +696,27 @@ fn a7_un_3xx_privado_no_se_sigue() {
         let _ = s.write_all(resp.as_bytes());
         peticion
     });
-    let cliente = BinanceClient::try_with_timeout(CANARIO_LLAVE.into(), true, std::time::Duration::from_secs(5))
-        .expect("cliente")
-        .con_base_de_prueba(&base);
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    let cliente = BinanceClient::try_with_timeout(
+        CANARIO_LLAVE.into(),
+        true,
+        std::time::Duration::from_secs(5),
+    )
+    .expect("cliente")
+    .con_base_de_prueba(&base);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
     let resultado = rt.block_on(cliente.create_listen_key());
     let peticion = servidor.join().expect("servidor");
-    assert!(resultado.is_err(), "un 3xx no es un listenKey: {resultado:?}");
-    assert!(peticion.starts_with("POST /fapi/v1/listenKey "), "ruta entregada al transporte: {peticion}");
+    assert!(
+        resultado.is_err(),
+        "un 3xx no es un listenKey: {resultado:?}"
+    );
+    assert!(
+        peticion.starts_with("POST /fapi/v1/listenKey "),
+        "ruta entregada al transporte: {peticion}"
+    );
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(
         matches!(destino.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
@@ -524,39 +750,83 @@ fn a8_a10_hedge_la_validacion_precede_a_todo_efecto_del_arranque() {
         ".ensure_hedge_mode(",
         "execute_phase_3_warmup(",
     ] {
-        let i = cuerpo.find(efecto).unwrap_or_else(|| panic!("ancla ausente: {efecto}"));
+        let i = cuerpo
+            .find(efecto)
+            .unwrap_or_else(|| panic!("ancla ausente: {efecto}"));
         assert!(salida < i, "{efecto} antes del rechazo del entorno");
     }
     let p = produccion(HOST);
-    assert!(!p.contains("OrderExecutor::new(active_key"), "sin el constructor con respaldo en el arranque");
-    for lectura in ["var(\"USE_TESTNET\")", "var(\"BEST_WS_ENDPOINT\")", "var(\"TESTNET_API_KEY\")", "var(\"BINANCE_API_KEY\")", "args.contains(", "EnvManager::is_demo_env()"] {
-        assert!(!p.contains(lectura), "el binario no relee {lectura}: solo el contexto sellado");
+    assert!(
+        !p.contains("OrderExecutor::new(active_key"),
+        "sin el constructor con respaldo en el arranque"
+    );
+    for lectura in [
+        "var(\"USE_TESTNET\")",
+        "var(\"BEST_WS_ENDPOINT\")",
+        "var(\"TESTNET_API_KEY\")",
+        "var(\"BINANCE_API_KEY\")",
+        "args.contains(",
+        "EnvManager::is_demo_env()",
+    ] {
+        assert!(
+            !p.contains(lectura),
+            "el binario no relee {lectura}: solo el contexto sellado"
+        );
     }
 }
 
 #[test]
 fn a8_relevo_consume_el_contexto_sellado() {
     let h = host();
-    let bloque = h.split("if newly_transitioned {").nth(2).expect("bloque de la transicion");
+    let bloque = h
+        .split("if newly_transitioned {")
+        .nth(2)
+        .expect("bloque de la transicion");
     let paso = bloque.find("oms_session.paso_transicion(").expect("paso");
-    let publicada = bloque.find("ResultadoTransicion::Publicada").expect("publicada");
+    let publicada = bloque
+        .find("ResultadoTransicion::Publicada")
+        .expect("publicada");
     let cierre = &bloque[paso..publicada];
-    assert!(cierre.contains("let is_env_testnet = contexto_arranque.testnet();"), "venue sellado");
-    assert!(cierre.contains("OrderExecutor::try_sucesor_de("), "sin respaldo en el relevo");
-    assert!(cierre.contains("return previo;"), "fallo del cliente: se conserva el transporte acreditado");
-    assert!(cierre.contains("if contexto_arranque.papel() {"), "el papel del perfil cruza el relevo");
-    assert!(bloque.contains("let testnet_del_relevo = contexto_arranque.testnet();"), "rotulo de la cuenta sellado");
+    assert!(
+        cierre.contains("let is_env_testnet = contexto_arranque.testnet();"),
+        "venue sellado"
+    );
+    assert!(
+        cierre.contains("OrderExecutor::try_sucesor_de("),
+        "sin respaldo en el relevo"
+    );
+    assert!(
+        cierre.contains("return previo;"),
+        "fallo del cliente: se conserva el transporte acreditado"
+    );
+    assert!(
+        cierre.contains("if contexto_arranque.papel() {"),
+        "el papel del perfil cruza el relevo"
+    );
+    assert!(
+        bloque.contains("let testnet_del_relevo = contexto_arranque.testnet();"),
+        "rotulo de la cuenta sellado"
+    );
     // Sellado inmutable: una segunda instantanea no cambia la del proceso.
     let primero = validar(&DEMO, &entorno_demo(), Marcadores::default()).expect("demo");
     let mut otro = HashMap::new();
     otro.insert("USE_TESTNET".to_string(), "false".to_string());
-    let segundo = validar(&["--execution-profile", "paper-mainnet"], &otro, Marcadores::default()).expect("papel");
+    let segundo = validar(
+        &["--execution-profile", "paper-mainnet"],
+        &otro,
+        Marcadores::default(),
+    )
+    .expect("papel");
     let antes = ae::sellado().cloned();
     let sello1 = ae::sellar(primero.clone());
     let sello2 = ae::sellar(segundo);
     assert!(!(sello1 && sello2), "solo una instantanea se sella");
     let vigente = ae::sellado().expect("sellado").clone();
-    assert_eq!(Some(vigente.clone()), antes.or(Some(primero)), "la primera manda");
+    assert_eq!(
+        Some(vigente.clone()),
+        antes.or(Some(primero)),
+        "la primera manda"
+    );
     // A10: las rutas auxiliares consumen el sellado, no el entorno.
     assert_eq!(ae::venue_testnet_auxiliar(), vigente.testnet());
 }
@@ -567,12 +837,30 @@ fn a8_sucesor_sellado_hereda_como_el_heredado_y_rechaza_cabecera_invalida() {
     let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
     let previo = OrderExecutor::new(String::new(), "offline".into(), true);
     previo.arena.store(Some(std::sync::Arc::clone(&arena)));
-    let (_, h_heredado) = OrderExecutor::sucesor_de(&previo, "k".into(), "s".into(), true, std::sync::Arc::clone(&arena));
-    let (sucesor, h_sellado) =
-        OrderExecutor::try_sucesor_de(&previo, "k".into(), "s".into(), true, std::sync::Arc::clone(&arena)).expect("sellado");
+    let (_, h_heredado) = OrderExecutor::sucesor_de(
+        &previo,
+        "k".into(),
+        "s".into(),
+        true,
+        std::sync::Arc::clone(&arena),
+    );
+    let (sucesor, h_sellado) = OrderExecutor::try_sucesor_de(
+        &previo,
+        "k".into(),
+        "s".into(),
+        true,
+        std::sync::Arc::clone(&arena),
+    )
+    .expect("sellado");
     assert!(matches!(h_heredado, HerenciaDeCuota::Compartida));
-    assert!(matches!(h_sellado, HerenciaDeCuota::Compartida), "misma herencia que sucesor_de");
-    assert_eq!(sucesor.client().get_base_url(), previo.client().get_base_url());
+    assert!(
+        matches!(h_sellado, HerenciaDeCuota::Compartida),
+        "misma herencia que sucesor_de"
+    );
+    assert_eq!(
+        sucesor.client().get_base_url(),
+        previo.client().get_base_url()
+    );
     assert_eq!(
         OrderExecutor::try_sucesor_de(&previo, "k\n".into(), "s".into(), true, arena).err(),
         Some(FalloConstruccionCliente::CabeceraLlave)
@@ -583,15 +871,25 @@ fn a8_sucesor_sellado_hereda_como_el_heredado_y_rechaza_cabecera_invalida() {
 fn a9_reconexion_del_feed_solo_al_host_sellado() {
     let ctx = validar(&DEMO, &entorno_demo(), Marcadores::default()).expect("demo");
     let simbolos = vec!["btcusdt".to_string()];
-    let canon = data_ingest::rutas_feed::urls_feed(HOST_FEED_TESTNET_USDM, &simbolos).expect("canonica");
+    let canon =
+        data_ingest::rutas_feed::urls_feed(HOST_FEED_TESTNET_USDM, &simbolos).expect("canonica");
     assert!(ctx.url_de_feed_admitida(&canon.publica));
-    let ajena = data_ingest::rutas_feed::urls_feed(HOST_FEED_MAINNET_USDM, &simbolos).expect("ajena");
+    let ajena =
+        data_ingest::rutas_feed::urls_feed(HOST_FEED_MAINNET_USDM, &simbolos).expect("ajena");
     for u in [
         ajena.publica.clone(),
         ajena.mercado.clone(),
         canon.publica.replacen("wss://", "ws://", 1),
-        canon.publica.replacen(HOST_FEED_TESTNET_USDM, &format!("{HOST_FEED_TESTNET_USDM}:9443"), 1),
-        canon.publica.replacen(HOST_FEED_TESTNET_USDM, &format!("u@{HOST_FEED_TESTNET_USDM}"), 1),
+        canon.publica.replacen(
+            HOST_FEED_TESTNET_USDM,
+            &format!("{HOST_FEED_TESTNET_USDM}:9443"),
+            1,
+        ),
+        canon.publica.replacen(
+            HOST_FEED_TESTNET_USDM,
+            &format!("u@{HOST_FEED_TESTNET_USDM}"),
+            1,
+        ),
         format!("{}#x", canon.publica),
         "no es una url".to_string(),
     ] {
@@ -599,14 +897,23 @@ fn a9_reconexion_del_feed_solo_al_host_sellado() {
     }
     // Ancla: el lector valida la URL efectiva antes de resolver o conectar, en cada vuelta.
     let h = host();
-    let lazo = h.find("let current_url = cfg.url.load().to_string();").expect("lazo del lector");
+    let lazo = h
+        .find("let current_url = cfg.url.load().to_string();")
+        .expect("lazo del lector");
     let resto = &h[lazo..];
-    let guarda = resto.find(".is_none_or(|ctx| ctx.url_de_feed_admitida(&current_url))").expect("guarda A9");
-    let dns = resto.find("tokio::net::lookup_host(&host_port)").expect("dns");
+    let guarda = resto
+        .find(".is_none_or(|ctx| ctx.url_de_feed_admitida(&current_url))")
+        .expect("guarda A9");
+    let dns = resto
+        .find("tokio::net::lookup_host(&host_port)")
+        .expect("dns");
     assert!(guarda < dns, "la guarda va antes de cualquier conexion");
-    assert!(resto[..dns].contains("continue;"), "la URL indebida no se conecta");
     assert!(
-        resto.contains("if quantum_engine::arranque_entorno::sellado().is_some() { Err(()) } else { Ok(v) }"),
+        resto[..dns].contains("continue;"),
+        "la URL indebida no se conecta"
+    );
+    assert!(
+        resto.contains("if quantum_engine::arranque_entorno::sellado().is_some() {\n                    Err(())\n                } else {\n                    Ok(v)\n                }"),
         "sin IPs inyectadas con perfil sellado"
     );
 }
@@ -614,18 +921,34 @@ fn a9_reconexion_del_feed_solo_al_host_sellado() {
 #[test]
 fn a10_oi_y_demonio_de_simbolos_con_el_venue_sellado() {
     let h = produccion(HOST);
-    let oi = h.find("[OI-POLLER] open interest per-símbolo activo").expect("poller de OI");
-    let inicio = h[..oi].rfind("rt_handle.spawn(async move {").expect("tarea del OI");
+    let oi = h
+        .find("[OI-POLLER] open interest per-símbolo activo")
+        .expect("poller de OI");
+    let inicio = h[..oi]
+        .rfind("rt_handle.spawn(async move {")
+        .expect("tarea del OI");
     let tramo = &h[inicio..oi];
-    assert!(tramo.contains("let is_testnet = quantum_engine::arranque_entorno::venue_testnet_auxiliar();"));
+    assert!(tramo
+        .contains("let is_testnet = quantum_engine::arranque_entorno::venue_testnet_auxiliar();"));
     assert!(tramo.contains("execution_engine::client::BINANCE_TESTNET_URL"));
     assert!(tramo.contains(".redirect(reqwest::redirect::Policy::none())"));
-    assert!(!tramo.contains("reqwest::Client::new()"), "sin cliente de respaldo");
+    assert!(
+        !tramo.contains("reqwest::Client::new()"),
+        "sin cliente de respaldo"
+    );
     let s = produccion(SIMBOLOS);
-    assert_eq!(s.matches("crate::arranque_entorno::venue_testnet_auxiliar()").count(), 2);
+    assert_eq!(
+        s.matches("crate::arranque_entorno::venue_testnet_auxiliar()")
+            .count(),
+        2
+    );
     assert!(!s.contains("EnvManager::is_demo_env()"));
-    let lector = h.find("let is_testnet_cfg = quantum_engine::arranque_entorno::venue_testnet_auxiliar();");
-    assert!(lector.is_some(), "el watchdog del lector usa el venue sellado");
+    let lector =
+        h.find("let is_testnet_cfg = quantum_engine::arranque_entorno::venue_testnet_auxiliar();");
+    assert!(
+        lector.is_some(),
+        "el watchdog del lector usa el venue sellado"
+    );
 }
 
 // ------------------------------------------------------ A1-A3 (proceso) ----
@@ -634,11 +957,16 @@ fn a10_oi_y_demonio_de_simbolos_con_el_venue_sellado() {
 /// `.env` en la carpeta ni en sus ancestros (dotenvy las buscaria); si existe, la prueba falla
 /// sin lanzar nada.
 fn lanzar(argumentos: &[&str], entorno: &[(&str, &str)]) -> (Option<i32>, String, String, usize) {
-    let dir = std::env::temp_dir().join(format!("tg_arranque_a_{}_{}", std::process::id(), nanos()));
+    let dir =
+        std::env::temp_dir().join(format!("tg_arranque_a_{}_{}", std::process::id(), nanos()));
     std::fs::create_dir_all(&dir).expect("carpeta temporal");
     let mut anc = Some(dir.as_path());
     while let Some(d) = anc {
-        assert!(!d.join(".env").exists(), "precondicion: hay una .env en {} (no se lanza)", d.display());
+        assert!(
+            !d.join(".env").exists(),
+            "precondicion: hay una .env en {} (no se lanza)",
+            d.display()
+        );
         anc = d.parent();
     }
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_god_engine"));
@@ -653,7 +981,8 @@ fn lanzar(argumentos: &[&str], entorno: &[(&str, &str)]) -> (Option<i32>, String
     }
     // Respaldo: un ultimo campo invalido para que ninguna mutacion deje arrancar el motor.
     cmd.env("BEST_WS_ENDPOINT", "");
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut hijo = cmd.spawn().expect("lanzar god_engine");
     let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
@@ -706,10 +1035,16 @@ fn assert_rechazo_de_proceso(argumentos: &[&str], entorno: &[(&str, &str)], line
         "segunda linea = cabecera de la tabla: {:?}",
         lineas.get(1)
     );
-    assert!(stdout.trim().is_empty(), "nada en stdout (ni logger ni arranque): {stdout:?}");
+    assert!(
+        stdout.trim().is_empty(),
+        "nada en stdout (ni logger ni arranque): {stdout:?}"
+    );
     assert_eq!(creados, 0, "ningun archivo creado en la carpeta de trabajo");
     for canario in [CANARIO_LLAVE, CANARIO_SECRETO, CANARIO_PROD] {
-        assert!(!stderr.contains(canario) && !stdout.contains(canario), "redaccion");
+        assert!(
+            !stderr.contains(canario) && !stdout.contains(canario),
+            "redaccion"
+        );
     }
 }
 
@@ -717,7 +1052,11 @@ fn assert_rechazo_de_proceso(argumentos: &[&str], entorno: &[(&str, &str)], line
 fn a1_proceso_sin_perfil_sale_con_codigo_2_sin_efectos() {
     assert_rechazo_de_proceso(
         &[],
-        &[("USE_TESTNET", "true"), ("TESTNET_API_KEY", CANARIO_LLAVE), ("TESTNET_SECRET_KEY", CANARIO_SECRETO)],
+        &[
+            ("USE_TESTNET", "true"),
+            ("TESTNET_API_KEY", CANARIO_LLAVE),
+            ("TESTNET_SECRET_KEY", CANARIO_SECRETO),
+        ],
         "ENTORNO_RECHAZADO campo=execution-profile motivo=AUSENTE",
     );
 }

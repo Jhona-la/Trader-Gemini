@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
+use audit_engine::drift_auditor::{DictamenControl, DriftAuditor, PasoControl, VentanaControl};
 use god_engine_core::orchestrator::PhaseOrchestrator;
 
 use execution_engine::executor::{ActivePosition, ExecutionProvider};
@@ -208,7 +209,9 @@ fn rotar_income_si_cambio_el_dia(
     if modificado_ms / MS_POR_DIA_UTC == ahora_ms / MS_POR_DIA_UTC {
         return Ok(None);
     }
-    let dir = final_income.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = final_income
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let dia = dia_utc(modificado_ms);
     for n in 0..u32::MAX {
         let nombre = if n == 0 {
@@ -222,7 +225,9 @@ fn rotar_income_si_cambio_el_dia(
             return Ok(Some(destino));
         }
     }
-    Err(std::io::Error::other("sin nombre libre para el histórico de income"))
+    Err(std::io::Error::other(
+        "sin nombre libre para el histórico de income",
+    ))
 }
 
 /// Escribe las filas de la pasada en `dir/income_demo.jsonl` (unión con lo ya
@@ -308,7 +313,11 @@ fn registrar_aplanado_inmune_en_embudo(
     epoch_ms: u64,
 ) -> Option<u64> {
     let cerradas = cierres_del_aplanado(resultado)?;
-    contador.record_immune_veto(EMBUDO_CLAVE_APLANADO_INMUNE, epoch_ms / EMBUDO_MS_POR_CUBO, cerradas);
+    contador.record_immune_veto(
+        EMBUDO_CLAVE_APLANADO_INMUNE,
+        epoch_ms / EMBUDO_MS_POR_CUBO,
+        cerradas,
+    );
     Some(cerradas)
 }
 
@@ -327,7 +336,11 @@ fn registrar_flatten_en_embudo(
     let mut nuevos = 0u64;
     for c in cierres {
         if vistos.insert((simbolo.to_string(), c.t_ms)) {
-            contador.record_death(telemetry_server::funnel::FunnelGate::Flatten, simbolo, c.t_ms / EMBUDO_MS_POR_CUBO);
+            contador.record_death(
+                telemetry_server::funnel::FunnelGate::Flatten,
+                simbolo,
+                c.t_ms / EMBUDO_MS_POR_CUBO,
+            );
             nuevos += 1;
         }
     }
@@ -358,7 +371,10 @@ const MOTIVO_CIERRE_BRACKET: &str = "BRACKET_EXCHANGE";
 /// Una entrada dimensionada por la rama bootstrap de la envolvente (sin
 /// evidencia: `posterior.n() < 30`). `!operable` = la envolvente la habría vetado.
 /// Cuenta la entrada preparada en bootstrap, no una orden confirmada por el exchange.
-fn contar_bootstrap(contadores: &telemetry_server::demo_counters::ContadoresDemo, operable: bool) -> u64 {
+fn contar_bootstrap(
+    contadores: &telemetry_server::demo_counters::ContadoresDemo,
+    operable: bool,
+) -> u64 {
     contadores.registrar_bootstrap(!operable)
 }
 
@@ -1659,7 +1675,10 @@ fn publicar_evidencia_diaria(
     envolvente: &risk_engine::kelly_envelope::RiskEnvelope,
 ) {
     if let Some(g) = guarda {
-        g.publicar_evidencia(vec![(envolvente.posterior.mean(), envolvente.posterior.n())]);
+        g.publicar_evidencia(vec![(
+            envolvente.posterior.mean(),
+            envolvente.posterior.n(),
+        )]);
     }
 }
 
@@ -1677,7 +1696,10 @@ fn identidad_de_cuenta(testnet: bool, clave_publica: &str) -> u64 {
 /// CAPITAL-UNICO V4I (INV-D): el libro entro en un suelo sin marca (o espera la evidencia de un
 /// cierre externo): se pide evidencia perdida al puente (veta hasta una REST pedida despues) fuera
 /// de su mutex, en un hilo aparte, porque el publicador corre dentro de el.
-fn pedir_evidencia_si_espera(arena: &quantum_arena::GlobalArena, puente: &std::sync::Weak<execution_engine::puente_cuenta::PuenteCuenta>) {
+fn pedir_evidencia_si_espera(
+    arena: &quantum_arena::GlobalArena,
+    puente: &std::sync::Weak<execution_engine::puente_cuenta::PuenteCuenta>,
+) {
     let espera = arena
         .config
         .entry_publication_gate
@@ -2587,7 +2609,10 @@ fn sha256_de_bytes(bytes: &[u8]) -> String {
 /// D110: SHA256 del binario en ejecucion, leyendo `current_exe` (patron del medidor del camino
 /// caliente). Sin binario legible no hay ambito (fail-closed), nunca un hash parcial.
 fn sha256_del_ejecutable() -> Option<String> {
-    std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| sha256_de_bytes(&b))
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| sha256_de_bytes(&b))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2726,7 +2751,9 @@ async fn entrada_ciclos_de_la_demo(
             "COMMISSION" => quantum_engine::ciclos_completos::TipoCaja::Comision,
             "FUNDING_FEE" => quantum_engine::ciclos_completos::TipoCaja::Funding,
             "INSURANCE_CLEAR" => quantum_engine::ciclos_completos::TipoCaja::CargoForzoso,
-            t if risk_engine::drawdown::es_flujo_externo(t) => quantum_engine::ciclos_completos::TipoCaja::Externo,
+            t if risk_engine::drawdown::es_flujo_externo(t) => {
+                quantum_engine::ciclos_completos::TipoCaja::Externo
+            }
             // Tipo sin mapeo en r1: la fila no entra en la caja. Sin cobertura de fills
             // acreditada el recibo no puede ser VALIDO, asi que no hay cuadratura falsa; el
             // inventario completo de tipos del venue queda para el paso siguiente.
@@ -2752,7 +2779,9 @@ async fn entrada_ciclos_de_la_demo(
     let foto_t1 = match executor.fetch_position_risk().await {
         Ok(filas) => foto_de_position_risk(&filas),
         Err(e) => {
-            telemetry_server::telemetry_log!("⚠️ [D110] foto T1 de positionRisk no disponible: {e}");
+            telemetry_server::telemetry_log!(
+                "⚠️ [D110] foto T1 de positionRisk no disponible: {e}"
+            );
             None
         }
     };
@@ -3218,7 +3247,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ruta_legado
             );
         }
-        let ruta = quantum_arena::paths::env_data_path_for(true, quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2);
+        let ruta = quantum_arena::paths::env_data_path_for(
+            true,
+            quantum_engine::ciclos_completos::ARCHIVO_CERTIFICADO_V2,
+        );
         match quantum_engine::ciclos_completos::cargar_evidencia_ciclos_v2(
             std::path::Path::new(&ruta),
             quantum_engine::ciclos_completos::AmbitoEsperado::del_arranque().as_ref(),
@@ -3429,7 +3461,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // DEMO-A (A3): las llaves salen SOLO del contexto sellado: una pareja completa de la familia
     // del perfil (papel: ninguna). La otra familia queda vacia: el relevo no puede cambiar de
     // venue ni de cuenta. Sin auto-mapeo entre nombres ni aviso de «ambas familias».
-    let (testnet_key, testnet_secret, mainnet_key, mainnet_secret) = if contexto_arranque.testnet() {
+    let (testnet_key, testnet_secret, mainnet_key, mainnet_secret) = if contexto_arranque.testnet()
+    {
         (
             contexto_arranque.llave().to_string(),
             contexto_arranque.secreto().to_string(),
@@ -3462,15 +3495,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cuenta_de_arranque = identidad_de_cuenta(is_testnet, &active_key);
     // DEMO-A (A7): sin respaldo a `Client::new()` ni cabecera vacia: un cliente que no se puede
     // construir con lo sellado es un rechazo del arranque (antes del primer transporte).
-    let mut order_executor = match execution_engine::executor::OrderExecutor::try_new(active_key, active_secret, is_testnet) {
+    let mut order_executor = match execution_engine::executor::OrderExecutor::try_new(
+        active_key,
+        active_secret,
+        is_testnet,
+    ) {
         Ok(ejecutor) => ejecutor,
         Err(fallo) => {
             let campo = match fallo {
                 execution_engine::client::FalloConstruccionCliente::ClienteHttp => "cliente_http",
-                execution_engine::client::FalloConstruccionCliente::CabeceraLlave => "cabecera_llave",
+                execution_engine::client::FalloConstruccionCliente::CabeceraLlave => {
+                    "cabecera_llave"
+                }
             };
             telemetry_server::macros::vaciar_telemetria();
-            eprintln!("{} campo={} motivo=INVALIDO perfil={}", quantum_engine::arranque_entorno::PREFIJO_RECHAZO, campo, contexto_arranque.perfil().nombre());
+            eprintln!(
+                "{} campo={} motivo=INVALIDO perfil={}",
+                quantum_engine::arranque_entorno::PREFIJO_RECHAZO,
+                campo,
+                contexto_arranque.perfil().nombre()
+            );
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
@@ -3604,12 +3648,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `start`). La REST de arranque llega al freno; las entradas esperan al
     // primer handshake y a una REST posterior. Los cierres no lo leen.
     if let Err(e) = puente_cuenta.sin_socket(puente_cuenta.era()) {
-        telemetry_server::telemetry_log!("🔌 [CAPITAL] arranque sin socket ignorado por el puente: {}", e);
+        telemetry_server::telemetry_log!(
+            "🔌 [CAPITAL] arranque sin socket ignorado por el puente: {}",
+            e
+        );
     }
     // CAPITAL-UNICO V3 (P1.4): rutas del pico de un espacio nuevo, que la
     // transición deja al inmune si cambia de verdad la cuenta o el venue.
     // CAPITAL-UNICO V4J (F8): flujos externos vistos en el ambito vigente del pico.
-    let flujos_externos = Arc::new(std::sync::Mutex::new(risk_engine::drawdown::FlujosExternos::default()));
+    let flujos_externos = Arc::new(std::sync::Mutex::new(
+        risk_engine::drawdown::FlujosExternos::default(),
+    ));
     let buzon_espacio_pico: Arc<std::sync::Mutex<Option<risk_engine::drawdown::RutasPico>>> =
         Arc::new(std::sync::Mutex::new(None));
     let mut catalogo_arranque_f2 = None;
@@ -4328,17 +4377,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // cualquier otro perfil no se escribe y `del_arranque` devuelve None (puerta cerrada).
     // Fail-closed: falta cualquier campo y no hay ambito.
     let es_demo_testnet_arranque = contexto_arranque.es_demo_testnet();
-    let (estrategia_del_arranque, sha_binario_arranque, sha_config_arranque) = if es_demo_testnet_arranque {
-        (
-            generacion_del_genoma.map(|g| g.to_string()),
-            sha256_del_ejecutable(),
-            serde_json::to_vec(&config).ok().map(|b| sha256_de_bytes(&b)),
-        )
-    } else {
-        (None, None, None)
-    };
-    let mut foto_t0_del_arranque: Option<std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>> =
-        None;
+    let (estrategia_del_arranque, sha_binario_arranque, sha_config_arranque) =
+        if es_demo_testnet_arranque {
+            (
+                generacion_del_genoma.map(|g| g.to_string()),
+                sha256_del_ejecutable(),
+                serde_json::to_vec(&config)
+                    .ok()
+                    .map(|b| sha256_de_bytes(&b)),
+            )
+        } else {
+            (None, None, None)
+        };
+    let mut foto_t0_del_arranque: Option<
+        std::collections::BTreeMap<String, quantum_engine::ciclos_completos::Foto>,
+    > = None;
     // DINERO-EXACTO r1 (Anexo F): saldo de borde T0 con su texto exacto, capturado al
     // fijar la ventana (el mismo borde que la foto T0).
     let mut saldo_t0_del_arranque: Option<quantum_engine::ciclos_completos::SaldoVenue> = None;
@@ -4410,7 +4463,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             foto_t0_del_arranque = match exec.load().fetch_position_risk().await {
                 Ok(filas) => foto_de_position_risk(&filas),
                 Err(e) => {
-                    telemetry_server::telemetry_log!("⚠️ [D110] foto T0 de positionRisk no disponible: {e}");
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [D110] foto T0 de positionRisk no disponible: {e}"
+                    );
                     None
                 }
             };
@@ -8014,6 +8069,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
         };
 
+        // Control diagnóstico sin muestreo. Un canal lleno deja un salto visible
+        // en el ordinal. Nunca se espera al simulador para decidir ni despachar.
+        let (tx_parejo, rx_parejo) = crossbeam_channel::bounded::<EventoControl>(512);
+        let mut seguimiento_bot = SeguimientoControl::default();
+        for (i, ranuras) in seguimiento_bot.anteriores.iter_mut().enumerate() {
+            *ranuras = ranuras_abiertas(&engine_real.arena, i);
+            seguimiento_bot.ocupadas += usize::from(ranuras.iter().any(Option::is_some));
+        }
+        let mut ordinal_parejo = u64::from(seguimiento_bot.ocupadas != 0);
+        let mut epoca_pareja = (estado_cola.descartados(), quantum_arena::symbol_registry::generacion(), shadow_forest.generacion_base);
+        let hilo_parejo = {
+            let registro = Arc::clone(&engine_real.arena.registry);
+            for clave in ["drift_control_parejo_pct", "drift_control_parejo_aviso"] {
+                registro.register_or_update(clave, omniscient_registry::ParameterKind::Fixed, f64::NAN, "control_parejo");
+            }
+            let genoma = shadow_forest.genomes[0].clone();
+            let mut historia = historical_klines;
+            let velas = symbols_clone.iter().take(quantum_arena::state::MAX_COINS)
+                .map(|s| historia.remove(s).unwrap_or_default()).collect();
+            std::thread::Builder::new()
+                .name("control-parejo".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || medir_control(rx_parejo, registro, genoma, initial_capital, velas))
+        };
+        if hilo_parejo.is_err() {
+            publicar_control(&engine_real.arena.registry, DictamenControl::SinDato);
+        }
+
         // XXXVI: per-observation accounting proxy, NOT independent backtest/live evidence.
         // Recovery owns only a core entry veto; global/executor latches are independent.
         let drift_auditor = audit_engine::drift_auditor::DriftAuditor::new(0.05);
@@ -8189,6 +8272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .last_ws_reconexion_srv_ms
                     .store(now_reconn_ms, Ordering::Relaxed);
                 engine_real.reset_engines();
+                ordinal_parejo = ordinal_parejo.wrapping_add(1);
                 // CERT-M1-H02: resetear el guard de secuencia del libro —
                 // sin esto, cada símbolo descartaba hasta 50 mensajes depth
                 // consecutivos tras la reconexión (>1300 actualizaciones de
@@ -8660,6 +8744,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // CL-140c: generación de cada ranura abierta antes del evento;
                 // la traza de una ranura que el núcleo cierre en él da su TCE.
                 let ranuras_antes = ranuras_abiertas(&engine_real.arena, coin_id);
+                let epoca = (estado_cola.descartados(), quantum_arena::symbol_registry::generacion(), shadow_forest.generacion_base);
+                ordinal_parejo = ordinal_parejo.wrapping_add(1 + u64::from(epoca != epoca_pareja));
+                epoca_pareja = epoca;
+                let origen_financiacion_ms = engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire);
+                let financiacion = engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed);
+                let latencia_ws_ms = engine_real.arena.last_ws_latency_ms.load(Ordering::Relaxed);
+                let antes_parejo = AntesControl::leer(&engine_real.arena, coin_id, ranuras_antes);
                 let emissions = engine_real.process_event_multi(
                     coin_id, is_trade, is_kline_closed, is_depth,
                     current_price, qty, dbp, dap, eff_dbq, eff_daq,
@@ -8668,6 +8759,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let mut entry_orders = emissions.entries;
                 let closed_order = emissions.closed_order;
+
+                let mut bot = seguimiento_bot.registrar(
+                    &engine_real, coin_id, ordinal_parejo, antes_parejo, closed_order,
+                );
+                bot.completo &= quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym)
+                    && epoca.0 == estado_cola.descartados()
+                    && origen_financiacion_ms == engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire)
+                    && financiacion.to_bits() == engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed).to_bits()
+                    && epoca.1 == quantum_arena::symbol_registry::generacion();
+                if !engine_real.arena.panic_memory_dump.load(Ordering::Relaxed) {
+                    let _ = tx_parejo.try_send(EventoControl {
+                        bot,
+                        mercado: quantum_arena::TickEvent {
+                            coin_id, timestamp: event_time as u64, bid_price: dbp, ask_price: dap,
+                            bid_qty: eff_dbq, ask_qty: eff_daq,
+                        },
+                        generacion_simbolos: epoca.1,
+                        edad_macro_ms: macro_staleness_ms as f64,
+                        latencia_ws_ms, financiacion, origen_financiacion_ms,
+                        precio: current_price, cantidad: qty,
+                        desequilibrio: depth_obi, divergencia_micro: depth_micro_div,
+                        rasgos: omni_features_hot,
+                        operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
+                        panico_latencia: latency_panic, comprador_pasivo: is_buyer_maker,
+                    });
+                }
 
                 // L-0 + X-018 (REHAB-6): los 10 universos sombra con omni real
                 // (D100) pero MUESTREADOS 1-in-10 — antes: 11 evaluaciones
@@ -9354,38 +9471,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Erradica la sombra sintética real·0.95 que requería |real| > 100% y
                             // evita la creación de dos TradeResult ficticios en el camino crítico.
                             let audit = drift_auditor.centinela_contable(real_pnl_pct);
-                            // XCIV (F7-A-H2): registrar y telemetrar la divergencia REAL contra el
-                            // universo de control del ShadowForest (genoma sancionado, mismos ticks).
-                            if let Some(control_pct) = shadow_forest.control_realized_pnl_pct() {
-                                    let cap = shadow_forest.initial_capital;
-                                    if cap.is_finite() && cap > 0.0 {
-                                        // PnL total realizado del motor vivo:
-                                        let real_realized: f64 = engine_real
-                                            .arena
-                                            .coins
-                                            .iter()
-                                            .map(|c| c.metrics.pnl_realized.load(Ordering::Relaxed))
-                                            .sum();
-                                        let real_pct = real_realized / cap;
-                                        let divergencia = control_pct - real_pct;
-                                        engine_real.arena.registry.set(
-                                            "drift_real_vs_control_pct",
-                                            divergencia,
-                                        );
-                                        engine_real.arena.registry.set(
-                                            "drift_control_pnl_pct",
-                                            control_pct,
-                                        );
-                                        if divergencia.abs() > 0.03 {
-                                            telemetry_engine::telemetry!(
-                                                "📊 [DRIFT-CONTROL] Divergencia vivo vs control ShadowForest: {:.2}% (control: {:.2}%, real: {:.2}%)",
-                                                divergencia * 100.0,
-                                                control_pct * 100.0,
-                                                real_pct * 100.0
-                                            );
-                                        }
-                                    }
-                            }
                             let was_blocked = drift_recovery.is_blocked();
                             drift_recovery.observe_at(&audit, ts_now);
                             engine_real.set_drift_entry_veto(drift_recovery.is_blocked());
@@ -10761,6 +10846,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         telemetry_server::telemetry_log!("✅ [UNIFIED CORE] Unified Event Loop safely terminated.");
+        drop(tx_parejo);
 
         // CERT-M4-H02 — DRENAJE GRACEFUL: kill-switch + flatten-all de TODO
         // lo vivo + persistencia del estado aprendido, ANTES de salir.
@@ -10904,6 +10990,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ));
                 if !rt_handle_for_thread.block_on(canal.finalizar()) {
                     telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
+                }
+            }
+            // El último envío perdido también invalida, aunque no llegue otro evento.
+            if let Ok(hilo) = hilo_parejo {
+                if hilo.join().ok() != Some(ordinal_parejo) {
+                    publicar_control(&engine_real.arena.registry, DictamenControl::SinDato);
                 }
             }
             telemetry_server::macros::vaciar_telemetria();
@@ -11153,9 +11245,16 @@ async fn bucle_lector_ws(
 
         // Allow manual IP injection via ENV to bypass DNS if desired
         // DEMO-A (A9): con perfil sellado no hay IPs inyectadas (el contrato rechaza la variable).
-        if let Ok(env_ips) = std::env::var("BINANCE_WS_IPS").map_err(|_| ()).and_then(|v| {
-            if quantum_engine::arranque_entorno::sellado().is_some() { Err(()) } else { Ok(v) }
-        }) {
+        if let Ok(env_ips) = std::env::var("BINANCE_WS_IPS")
+            .map_err(|_| ())
+            .and_then(|v| {
+                if quantum_engine::arranque_entorno::sellado().is_some() {
+                    Err(())
+                } else {
+                    Ok(v)
+                }
+            })
+        {
             for ip_str in env_ips.split(',') {
                 if let Ok(addr) = ip_str.trim().parse::<std::net::SocketAddr>() {
                     if !resolved_addrs.contains(&addr) {
@@ -11384,6 +11483,249 @@ fn ranuras_abiertas(
     }
 }
 
+type RanurasControl = [Option<u64>; audit_engine::trajectory_auditor::RANURAS];
+
+// Una fila por llamada al núcleo, nunca por mensaje WS ni sólo por cierre.
+struct EventoControl {
+    bot: PasoControl,
+    mercado: quantum_arena::TickEvent,
+    generacion_simbolos: u64,
+    edad_macro_ms: f64,
+    latencia_ws_ms: u64,
+    financiacion: f64,
+    origen_financiacion_ms: u64,
+    precio: f64,
+    cantidad: f64,
+    desequilibrio: f64,
+    divergencia_micro: f64,
+    rasgos: [f64; 54],
+    operacion: bool,
+    vela_cerrada: bool,
+    profundidad: bool,
+    panico_latencia: bool,
+    comprador_pasivo: bool,
+}
+
+struct AntesControl {
+    capital: f64,
+    costes: Option<[f64; 4]>,
+    cierres: usize,
+    ranuras: RanurasControl,
+}
+
+impl AntesControl {
+    fn leer(arena: &quantum_arena::GlobalArena, moneda: usize, ranuras: RanurasControl) -> Self {
+        let config = &arena.config;
+        Self {
+            capital: arena.unified_capital.load(Ordering::Acquire),
+            costes: config.fee_rates_for(moneda).map(|(maker, taker)| {
+                [
+                    maker,
+                    taker,
+                    config.base_slippage_floor.load(Ordering::Relaxed),
+                    config.latency_penalty_ms.load(Ordering::Relaxed),
+                ]
+            }),
+            cierres: arena.coins[moneda]
+                .metrics
+                .trade_count
+                .load(Ordering::Relaxed),
+            ranuras,
+        }
+    }
+}
+
+// Sólo lee el cierre emitido y el contador económico. No consume el recibo
+// del OMS ni la confirmación que pertenece al centinela contable.
+#[derive(Default)]
+struct SeguimientoControl {
+    anteriores: [RanurasControl; quantum_arena::state::MAX_COINS],
+    ocupadas: usize,
+}
+
+impl SeguimientoControl {
+    fn registrar(
+        &mut self,
+        motor: &god_engine_core::GodEngineCore,
+        moneda: usize,
+        evento: u64,
+        antes: AntesControl,
+        cierre: Option<(bool, f64, f64)>,
+    ) -> PasoControl {
+        let despues = ranuras_abiertas(&motor.arena, moneda);
+        let previas = std::mem::replace(&mut self.anteriores[moneda], despues);
+        self.ocupadas -= usize::from(previas.iter().any(Option::is_some));
+        self.ocupadas += usize::from(despues.iter().any(Option::is_some));
+        let salidas = antes
+            .ranuras
+            .iter()
+            .zip(despues)
+            .filter(|(a, d)| a.is_some() && **a != *d)
+            .count();
+        let n = usize::from(cierre.is_some());
+        let total = motor.arena.coins[moneda]
+            .metrics
+            .trade_count
+            .load(Ordering::Relaxed);
+        let completo = previas == antes.ranuras
+            && salidas == n
+            && antes.cierres.checked_add(n) == Some(total)
+            && cierre.is_none_or(|(_, neto, cantidad)| {
+                neto.is_finite() && cantidad.is_finite() && cantidad > 0.0
+            })
+            && antes.costes.is_some_and(|[maker, taker, piso, latencia]| {
+                motor.reality_fees() == (maker, taker)
+                    && motor
+                        .arena
+                        .config
+                        .base_slippage_floor
+                        .load(Ordering::Relaxed)
+                        == piso
+                    && motor
+                        .arena
+                        .config
+                        .latency_penalty_ms
+                        .load(Ordering::Relaxed)
+                        == latencia
+            });
+        PasoControl {
+            evento,
+            capital: antes.capital,
+            costes: antes.costes,
+            cierre_neto: cierre.map(|(_, neto, _)| neto),
+            plana: self.ocupadas == 0,
+            completo,
+        }
+    }
+}
+
+fn publicar_control(registro: &omniscient_registry::OmniscientRegistry, dictamen: DictamenControl) {
+    let (diferencia, aviso) = match dictamen {
+        DictamenControl::SinDato => (f64::NAN, f64::NAN),
+        DictamenControl::Medido {
+            diferencia, aviso, ..
+        } => (diferencia, if aviso { 1.0 } else { 0.0 }),
+    };
+    registro.set("drift_control_parejo_pct", diferencia);
+    registro.set("drift_control_parejo_aviso", aviso);
+    telemetry_engine::telemetry!("[CONTROL-PAREJO] {:?}", dictamen);
+}
+
+// El árbol 0 del bosque participa en la cosecha. Para no cambiarla, fijamos
+// aquí su genoma de arranque, con arena y aprendizaje propios, sin ejecutor.
+fn medir_control(
+    entrada: crossbeam_channel::Receiver<EventoControl>,
+    registro: Arc<omniscient_registry::OmniscientRegistry>,
+    genoma: quantum_arena::SuperGenotype,
+    capital: f64,
+    velas_iniciales: Vec<Vec<[f64; 5]>>,
+) -> u64 {
+    let arena = Arc::new(quantum_arena::GlobalArena::from_genome(capital, &genoma));
+    genoma.apply_to_arena(&arena);
+    let mut motor = god_engine_core::GodEngineCore::new_auxiliar(arena);
+    motor.reality.mode = god_engine_core::reality_physics::EngineMode::HyperRealistic;
+    for (rasgos, velas) in motor.feature_engines.iter_mut().zip(velas_iniciales) {
+        for [o, h, l, c, v] in velas {
+            if c > 0.0 {
+                rasgos.process_kline(o, h, l, c, v);
+            }
+        }
+    }
+    let auditor = DriftAuditor::default();
+    let mut seguimiento = SeguimientoControl::default();
+    let mut ventana = VentanaControl::default();
+    let mut ultimo = 0_u64;
+    let mut sin_dato = false;
+    for e in entrada {
+        let m = e.mercado;
+        let i = m.coin_id;
+        if ultimo.checked_add(1) != Some(e.bot.evento) {
+            motor.reset_engines();
+        }
+        ultimo = e.bot.evento;
+        let config = &motor.arena.config;
+        if ventana.disponible() && e.bot.capital.is_finite() && e.bot.capital > 0.0 {
+            motor
+                .arena
+                .unified_capital
+                .store(e.bot.capital, Ordering::Relaxed);
+            config.base_capital.store(e.bot.capital, Ordering::Relaxed);
+        }
+        let misma_moneda = e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
+        let costes = e.bot.costes_validos();
+        let control = if let Some([maker, taker, piso, latencia]) = costes.filter(|_| misma_moneda)
+        {
+            config.live_maker_fee.store(maker, Ordering::Relaxed);
+            config.live_taker_fee.store(taker, Ordering::Relaxed);
+            config.base_slippage_floor.store(piso, Ordering::Relaxed);
+            config.latency_penalty_ms.store(latencia, Ordering::Relaxed);
+            motor
+                .arena
+                .last_ws_latency_ms
+                .store(e.latencia_ws_ms, Ordering::Relaxed);
+            let moneda = &motor.arena.coins[i];
+            moneda
+                .funding_rate_next
+                .store(e.financiacion, Ordering::Relaxed);
+            moneda
+                .funding_rate_ts_ms
+                .store(e.origen_financiacion_ms, Ordering::Release);
+            motor
+                .arena
+                .registry
+                .set("macro_staleness_ms", e.edad_macro_ms);
+            if e.profundidad && !e.operacion {
+                motor.arena.update_l2_depth(i, m.bid_qty, m.ask_qty);
+            }
+            let antes = AntesControl::leer(&motor.arena, i, ranuras_abiertas(&motor.arena, i));
+            let emisiones = motor.process_event_multi(
+                i,
+                e.operacion,
+                e.vela_cerrada,
+                e.profundidad,
+                e.precio,
+                e.cantidad,
+                m.bid_price,
+                m.ask_price,
+                m.bid_qty,
+                m.ask_qty,
+                e.desequilibrio,
+                e.divergencia_micro,
+                m.timestamp,
+                e.panico_latencia,
+                &e.rasgos,
+                e.comprador_pasivo,
+            );
+            let mut paso = seguimiento.registrar(&motor, i, ultimo, antes, emisiones.closed_order);
+            paso.completo &= e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
+            paso
+        } else {
+            PasoControl {
+                evento: ultimo,
+                completo: false,
+                plana: seguimiento.ocupadas == 0,
+                capital: motor.arena.unified_capital.load(Ordering::Acquire),
+                costes: None,
+                cierre_neto: None,
+            }
+        };
+        let estaba_disponible = ventana.disponible();
+        if let Some(dictamen) = ventana.observar(&auditor, e.bot, control) {
+            // Un fallo persistente de las tarifas, en plano, no genera un log por tick.
+            if !sin_dato || !estaba_disponible || dictamen != DictamenControl::SinDato {
+                publicar_control(&registro, dictamen);
+            }
+            sin_dato = dictamen == DictamenControl::SinDato;
+        } else if estaba_disponible && !ventana.disponible() {
+            sin_dato = false;
+        }
+    }
+    if !ventana.disponible() && !sin_dato {
+        publicar_control(&registro, DictamenControl::SinDato);
+    }
+    ultimo
+}
+
 fn operator_lock_exists() -> bool {
     // CORR-B2 (T1): la misma regla, en `host_oms::candado_del_operador` (probada funcionalmente).
     let exe = std::env::current_exe().ok();
@@ -11562,7 +11904,6 @@ fn format_tau(tau_ms: f64) -> String {
     }
 }
 
-
 fn registrar_breaker_ingreso(
     orch: &mut god_engine_core::orchestrator::PhaseOrchestrator,
     cierres: u64,
@@ -11582,7 +11923,14 @@ fn persistir_evidencia_demo_en_modo(
     wins: u64,
 ) -> Result<bool, String> {
     // CAPITAL-UNICO V4M (F8): la logica vive en host_oms (la misma que publica con testigo de era).
-    quantum_engine::host_oms::persistir_evidencia_demo_en_modo(is_demo_mode, ruta, cierres, bruto, fees, wins)
+    quantum_engine::host_oms::persistir_evidencia_demo_en_modo(
+        is_demo_mode,
+        ruta,
+        cierres,
+        bruto,
+        fees,
+        wins,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -11945,6 +12293,116 @@ mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn control_parejo_dos_nucleos_iguales_cierran_sin_aviso() {
+        // La apertura se fija como en close_outcome_contract. El núcleo calcula
+        // el precio efectivo, las comisiones y el cierre defensivo en los dos casos.
+        fn recorrido() -> (PasoControl, PasoControl) {
+            let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+            let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+            let mut motor = god_engine_core::GodEngineCore::new_auxiliar(Arc::clone(&arena));
+            motor.reality.mode = god_engine_core::reality_physics::EngineMode::HyperRealistic;
+            let mut seguimiento = SeguimientoControl::default();
+            let antes = AntesControl::leer(&arena, 0, ranuras_abiertas(&arena, 0));
+            assert!(arena.coins[0].positions.slot_2.open_with_horizon(
+                true,
+                100.0,
+                1.0,
+                10.0,
+                1_000,
+                101.0,
+                99.0,
+                quantum_arena::position::PositionHorizon::Continuous,
+            ));
+            arena.used_margin.store(10.0, Ordering::Relaxed);
+            let apertura = seguimiento.registrar(&motor, 0, 1, antes, None);
+            let antes = AntesControl::leer(&arena, 0, ranuras_abiertas(&arena, 0));
+            let (_, cierre, _) =
+                motor.process_tick_dual(0, 98.5, 98.51, 5.0, 5.0, 2_000, &[0.0; 54], true, false);
+            assert!(cierre.is_some());
+            (apertura, seguimiento.registrar(&motor, 0, 2, antes, cierre))
+        }
+        let (inicio_a, fin_a) = recorrido();
+        let (inicio_b, fin_b) = recorrido();
+        let mut ventana = VentanaControl::default();
+        let auditor = DriftAuditor::default();
+        assert_eq!(ventana.observar(&auditor, inicio_a, inicio_b), None);
+        assert!(matches!(
+            ventana.observar(&auditor, fin_a, fin_b),
+            Some(DictamenControl::Medido {
+                diferencia: 0.0,
+                aviso: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn control_parejo_sin_dato_borra_el_aviso_anterior() {
+        let registro = omniscient_registry::OmniscientRegistry::new();
+        publicar_control(
+            &registro,
+            DictamenControl::Medido {
+                inicio: 1,
+                fin: 2,
+                cierres: [1, 1],
+                bot_pct: 0.02,
+                control_pct: 0.06,
+                diferencia: 0.04,
+                aviso: true,
+            },
+        );
+        assert_eq!(
+            registro.get_value_fast("drift_control_parejo_aviso"),
+            Some(1.0)
+        );
+        assert_eq!(
+            registro.get_value_fast("drift_control_parejo_pct"),
+            Some(0.04)
+        );
+        publicar_control(&registro, DictamenControl::SinDato);
+        for clave in ["drift_control_parejo_aviso", "drift_control_parejo_pct"] {
+            assert!(registro.get_value_fast(clave).is_some_and(f64::is_nan));
+        }
+    }
+
+    #[test]
+    fn control_parejo_mide_cada_evento_y_no_alimenta_el_veto() {
+        let fuente = include_str!("god_engine.rs").replace('\r', "");
+        let produccion = fuente.split_once("#[cfg(test)]\nmod tests {").unwrap().0;
+        let evento = produccion
+            .split_once("let emissions = engine_real.process_event_multi(")
+            .unwrap()
+            .1;
+        let antes_del_muestreo = evento.split_once("if msg_count % 10 == 0").unwrap().0;
+        assert!(antes_del_muestreo.contains("tx_parejo.try_send(EventoControl"));
+        assert_eq!(produccion.matches("drift_recovery.observe_at(").count(), 1);
+        let contabilidad = produccion
+            .split_once("let audit = drift_auditor.centinela_contable(real_pnl_pct);")
+            .unwrap()
+            .1;
+        let hasta_el_veto = contabilidad
+            .split_once("engine_real.set_drift_entry_veto(")
+            .unwrap()
+            .0;
+        assert!(hasta_el_veto.contains("drift_recovery.observe_at(&audit, ts_now);"));
+        assert!(!hasta_el_veto.contains("control"));
+        assert!(!produccion.contains("control_realized_pnl_pct()"));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn control_parejo_presupuesto_de_memoria_fija() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<RanurasControl>(), 48);
+        assert_eq!(
+            size_of::<SeguimientoControl>(),
+            48 * quantum_arena::state::MAX_COINS + 8
+        );
+        assert_eq!(size_of::<VentanaControl>(), 64);
+        assert_eq!(size_of::<EventoControl>(), 640);
+    }
 
     fn ejecucion(
         orden: u64,
@@ -13825,7 +14283,8 @@ mod tests {
         }
 
         fn carpeta(nombre: &str) -> std::path::PathBuf {
-            let d = std::env::temp_dir().join(format!("tg_cablev7_{nombre}_{}", std::process::id()));
+            let d =
+                std::env::temp_dir().join(format!("tg_cablev7_{nombre}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
@@ -13860,16 +14319,34 @@ mod tests {
 
         #[test]
         fn income_jsonl_se_escribe_rotado_y_atomico() {
-            use telemetry_server::report_demo_run::{parse_income_jsonl, parse_income_jsonl_auditado, Ambito};
+            use telemetry_server::report_demo_run::{
+                parse_income_jsonl, parse_income_jsonl_auditado, Ambito,
+            };
             let dir = carpeta("income");
             let out = dir.join("outputs");
             let hoy = ahora_ms();
             let pasada = vec![
-                fila("VETUSDT", "REALIZED_PNL", 0.0199, "USDT", hoy - 5_000, 9001, "777"),
+                fila(
+                    "VETUSDT",
+                    "REALIZED_PNL",
+                    0.0199,
+                    "USDT",
+                    hoy - 5_000,
+                    9001,
+                    "777",
+                ),
                 // Sin identidad nativa: trade_id vacío y tran_id 0 salen así.
                 fila("VETUSDT", "COMMISSION", -0.0051, "USDT", hoy - 5_000, 0, ""),
                 // El filtro del breaker (mismo activo) la excluiría: la exportación no la pierde.
-                fila("VETUSDT", "COMMISSION", -0.0002, "BNB", hoy - 4_000, 9003, "778"),
+                fila(
+                    "VETUSDT",
+                    "COMMISSION",
+                    -0.0002,
+                    "BNB",
+                    hoy - 4_000,
+                    9003,
+                    "778",
+                ),
                 // Símbolo vacío: el bucle del breaker la salta; aquí también se exporta.
                 fila("", "FUNDING_FEE", 0.0001, "USDT", hoy - 3_000, 9004, ""),
             ];
@@ -13879,30 +14356,64 @@ mod tests {
             let filas = parse_income_jsonl(&texto);
             assert_eq!(filas.len(), 4, "toda la colección de la pasada: {texto}");
             assert_eq!(
-                (filas[0].symbol.as_str(), filas[0].income_type.as_str(), filas[0].trade_id.as_str(), filas[0].tran_id),
+                (
+                    filas[0].symbol.as_str(),
+                    filas[0].income_type.as_str(),
+                    filas[0].trade_id.as_str(),
+                    filas[0].tran_id
+                ),
                 ("VETUSDT", "REALIZED_PNL", "777", 9001)
             );
             assert_eq!(filas[0].income, 0.0199);
             assert_eq!(filas[0].time_ms, hoy - 5_000);
-            assert_eq!((filas[1].trade_id.as_str(), filas[1].tran_id), ("", 0), "no se fabrica identidad");
-            assert!(filas.iter().any(|f| f.asset == "BNB"), "la fila de otro activo sigue ahí");
-            let ambito = Ambito { venue: "binance-testnet".to_string(), cuenta: "demo".to_string() };
+            assert_eq!(
+                (filas[1].trade_id.as_str(), filas[1].tran_id),
+                ("", 0),
+                "no se fabrica identidad"
+            );
+            assert!(
+                filas.iter().any(|f| f.asset == "BNB"),
+                "la fila de otro activo sigue ahí"
+            );
+            let ambito = Ambito {
+                venue: "binance-testnet".to_string(),
+                cuenta: "demo".to_string(),
+            };
             let leido = parse_income_jsonl_auditado(&texto, &ambito);
             assert_eq!(leido.filas.len(), 3, "{:?}", leido.diagnosticos);
-            assert_eq!(leido.diagnosticos.len(), 1, "la fila sin símbolo queda como diagnóstico");
+            assert_eq!(
+                leido.diagnosticos.len(),
+                1,
+                "la fila sin símbolo queda como diagnóstico"
+            );
 
             // Segunda pasada: la ventana solapa y trae una fila nueva. Lo publicado se conserva.
             let mut pasada2 = pasada.clone();
-            pasada2.push(fila("VETUSDT", "FUNDING_FEE", -0.0003, "USDT", hoy - 1_000, 9005, ""));
+            pasada2.push(fila(
+                "VETUSDT",
+                "FUNDING_FEE",
+                -0.0003,
+                "USDT",
+                hoy - 1_000,
+                9005,
+                "",
+            ));
             assert_eq!(escribir_income_jsonl(&out, &pasada2, hoy).unwrap(), 1);
             let texto2 = std::fs::read_to_string(&final_income).unwrap();
-            assert!(texto2.starts_with(&texto), "las líneas previas se conservan tal cual");
+            assert!(
+                texto2.starts_with(&texto),
+                "las líneas previas se conservan tal cual"
+            );
             assert_eq!(texto2.lines().count(), 5, "sin duplicar lo ya publicado");
             let nombres: Vec<String> = std::fs::read_dir(&out)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            assert_eq!(nombres, vec![INCOME_DEMO_ARCHIVO.to_string()], "sin temporales tras publicar");
+            assert_eq!(
+                nombres,
+                vec![INCOME_DEMO_ARCHIVO.to_string()],
+                "sin temporales tras publicar"
+            );
 
             // Rotación diaria: el final es de ayer; pasa a histórico sin perder un byte.
             let ayer_ms = hoy - MS_POR_DIA_UTC;
@@ -13915,26 +14426,48 @@ mod tests {
             assert_eq!(escribir_income_jsonl(&out, &pasada[..1], hoy).unwrap(), 1);
             let historico = out.join(format!("income_demo.{}.jsonl", dia_utc(ayer_ms)));
             assert_eq!(dia_utc(ayer_ms).len(), 8);
-            assert_eq!(std::fs::read_to_string(&historico).unwrap(), texto2, "histórico íntegro");
-            assert_eq!(std::fs::read_to_string(&final_income).unwrap().lines().count(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&historico).unwrap(),
+                texto2,
+                "histórico íntegro"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&final_income)
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
 
             // Fallos del sistema de archivos: no se pisa ni se borra nada.
             let ilegible = vec![0xffu8, 0xfe, b'\n'];
             std::fs::write(&final_income, &ilegible).unwrap();
-            assert!(escribir_income_jsonl(&out, &pasada, hoy).is_err(), "un final ilegible no se reescribe");
+            assert!(
+                escribir_income_jsonl(&out, &pasada, hoy).is_err(),
+                "un final ilegible no se reescribe"
+            );
             assert_eq!(std::fs::read(&final_income).unwrap(), ilegible);
             let ocupado = dir.join("ocupado");
             std::fs::write(&ocupado, b"x").unwrap();
-            assert!(escribir_income_jsonl(&ocupado, &pasada, hoy).is_err(), "la carpeta destino es un archivo");
+            assert!(
+                escribir_income_jsonl(&ocupado, &pasada, hoy).is_err(),
+                "la carpeta destino es un archivo"
+            );
             assert_eq!(std::fs::read(&ocupado).unwrap(), b"x");
 
             // Sitio: sobre `entries`, antes de la partición y fuera del filtro posterior.
-            let antes = tramo(".fetch_income_paged(&[], window_start, 4)", "partition_legacy_fee_evidence(&entries)");
+            let antes = tramo(
+                ".fetch_income_paged(&[], window_start, 4)",
+                "partition_legacy_fee_evidence(&entries)",
+            );
             assert!(
                 antes.contains("escribir_income_jsonl(std::path::Path::new(INCOME_DEMO_DIR), &entries, now_breaker)"),
                 "el productor va antes de la partición"
             );
-            assert!(!tramo("partition_legacy_fee_evidence(&entries)", "struct Agg {").contains("escribir_income_jsonl"));
+            assert!(
+                !tramo("partition_legacy_fee_evidence(&entries)", "struct Agg {")
+                    .contains("escribir_income_jsonl")
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -13944,47 +14477,105 @@ mod tests {
             let c = FunnelCounter::new();
             let t = 1_794_494_603_627u64;
             // Inmune: cuenta el SEGUNDO componente (cerradas), no las cancelaciones.
-            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Ok((5, 2)), t), Some(2));
-            assert_eq!(c.deaths_by_gate(FunnelGate::ImmuneSystem), 2, "5 cancelaciones no son cierres");
             assert_eq!(
-                c.deaths(FunnelGate::ImmuneSystem, EMBUDO_CLAVE_APLANADO_INMUNE, t / EMBUDO_MS_POR_CUBO),
+                registrar_aplanado_inmune_en_embudo(&c, &Ok((5, 2)), t),
+                Some(2)
+            );
+            assert_eq!(
+                c.deaths_by_gate(FunnelGate::ImmuneSystem),
+                2,
+                "5 cancelaciones no son cierres"
+            );
+            assert_eq!(
+                c.deaths(
+                    FunnelGate::ImmuneSystem,
+                    EMBUDO_CLAVE_APLANADO_INMUNE,
+                    t / EMBUDO_MS_POR_CUBO
+                ),
                 2,
                 "clave agregada y cubo epoch-ms / 3_600_000"
             );
-            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Err("418".to_string()), t), None);
-            assert_eq!(registrar_aplanado_inmune_en_embudo(&c, &Ok((3, 0)), t), Some(0));
-            assert_eq!(c.deaths_by_gate(FunnelGate::ImmuneSystem), 2, "un Err no se cuenta como conteo");
+            assert_eq!(
+                registrar_aplanado_inmune_en_embudo(&c, &Err("418".to_string()), t),
+                None
+            );
+            assert_eq!(
+                registrar_aplanado_inmune_en_embudo(&c, &Ok((3, 0)), t),
+                Some(0)
+            );
+            assert_eq!(
+                c.deaths_by_gate(FunnelGate::ImmuneSystem),
+                2,
+                "un Err no se cuenta como conteo"
+            );
             assert_eq!(cierres_del_aplanado(&Ok((7, 4))), Some(4));
             assert_eq!(cierres_del_aplanado(&Err("x".to_string())), None);
 
             // FLATTEN: cierres agrupados únicos por (símbolo, t_ms) entre pasadas.
             let mut vistos = std::collections::HashSet::new();
-            let pasada1 = agrupar_cierres(vec![(t, -0.4), (t + 300, -0.3), (t + 60_000, 0.5)], 1_000);
+            let pasada1 =
+                agrupar_cierres(vec![(t, -0.4), (t + 300, -0.3), (t + 60_000, 0.5)], 1_000);
             assert_eq!(pasada1.len(), 2);
-            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &pasada1, t + 120_000), 2);
-            let pasada2 = agrupar_cierres(vec![(t, -0.4), (t + 300, -0.3), (t + 60_000, 0.5), (t + 300_000, 0.1)], 1_000);
+            assert_eq!(
+                registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &pasada1, t + 120_000),
+                2
+            );
+            let pasada2 = agrupar_cierres(
+                vec![
+                    (t, -0.4),
+                    (t + 300, -0.3),
+                    (t + 60_000, 0.5),
+                    (t + 300_000, 0.1),
+                ],
+                1_000,
+            );
             assert_eq!(
                 registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &pasada2, t + 360_000),
                 1,
                 "la ventana rodante repite dos cierres: no se vuelven a sumar"
             );
-            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "BTCUSDT", &pasada1, t + 360_000), 2, "otro símbolo");
+            assert_eq!(
+                registrar_flatten_en_embudo(&c, &mut vistos, "BTCUSDT", &pasada1, t + 360_000),
+                2,
+                "otro símbolo"
+            );
             assert_eq!(c.deaths_by_gate(FunnelGate::Flatten), 5);
-            assert_eq!(c.deaths(FunnelGate::Flatten, "VETUSDT", t / EMBUDO_MS_POR_CUBO), 3);
+            assert_eq!(
+                c.deaths(FunnelGate::Flatten, "VETUSDT", t / EMBUDO_MS_POR_CUBO),
+                3
+            );
             // Retención: pasada la ventana máxima del breaker se olvidan.
-            assert_eq!(registrar_flatten_en_embudo(&c, &mut vistos, "VETUSDT", &[], t + EMBUDO_RETENCION_FLATTEN_MS + 400_000), 0);
-            assert!(vistos.is_empty(), "retención acotada por la ventana real: {vistos:?}");
+            assert_eq!(
+                registrar_flatten_en_embudo(
+                    &c,
+                    &mut vistos,
+                    "VETUSDT",
+                    &[],
+                    t + EMBUDO_RETENCION_FLATTEN_MS + 400_000
+                ),
+                0
+            );
+            assert!(
+                vistos.is_empty(),
+                "retención acotada por la ventana real: {vistos:?}"
+            );
 
             // Volcado: mapa de cadenas, el que consume `demo_report --funnel`.
             let dir = carpeta("embudo");
             let mapa = volcar_embudo_json(&c, &dir).unwrap();
-            let leido: std::collections::BTreeMap<String, u64> =
-                serde_json::from_str(&std::fs::read_to_string(dir.join(EMBUDO_DEMO_ARCHIVO)).unwrap()).unwrap();
+            let leido: std::collections::BTreeMap<String, u64> = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(EMBUDO_DEMO_ARCHIVO)).unwrap(),
+            )
+            .unwrap();
             assert_eq!(leido, mapa);
             assert_eq!(leido.get("FLATTEN"), Some(&5));
             assert_eq!(leido.get("IMMUNE_SYSTEM"), Some(&2));
             assert_eq!(leido.len(), 2, "solo compuertas con muertes: {leido:?}");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "sin temporales");
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                1,
+                "sin temporales"
+            );
             let _ = std::fs::remove_dir_all(&dir);
 
             // Sitios de producción.
@@ -14018,7 +14609,9 @@ mod tests {
         /// Código de producción del host (sin el módulo de pruebas).
         fn produccion() -> String {
             let f = fuente();
-            f.split_once("#[cfg(test)]\nmod tests {").map(|(p, _)| p.to_string()).unwrap_or(f)
+            f.split_once("#[cfg(test)]\nmod tests {")
+                .map(|(p, _)| p.to_string())
+                .unwrap_or(f)
         }
 
         #[test]
@@ -14032,18 +14625,42 @@ mod tests {
             assert_eq!(contar_cierre_bracket(&c, 0.0148).ok(), Some(1));
             let s = c.snapshot();
             assert_eq!(s.get("bootstrap_orders_sent").copied(), Some(2));
-            assert_eq!(s.get("bootstrap_orders_sent_envolvente_vetaba").copied(), Some(1));
-            assert_eq!(s.get("exit_reason_counts.BRACKET_EXCHANGE").copied(), Some(1));
-            assert_eq!(s.get("exit_pnl_net_by_reason.BRACKET_EXCHANGE.centavos").copied(), Some(1));
-            assert_eq!(s.get("exit_reason_counts.TP").copied(), Some(0), "sin neto acreditado del core no se registra");
-            assert_eq!(s.get("exit_reason_counts.IMMUNE_FLATTEN").copied(), Some(0), "un conteo agregado no es neto por cierre");
+            assert_eq!(
+                s.get("bootstrap_orders_sent_envolvente_vetaba").copied(),
+                Some(1)
+            );
+            assert_eq!(
+                s.get("exit_reason_counts.BRACKET_EXCHANGE").copied(),
+                Some(1)
+            );
+            assert_eq!(
+                s.get("exit_pnl_net_by_reason.BRACKET_EXCHANGE.centavos")
+                    .copied(),
+                Some(1)
+            );
+            assert_eq!(
+                s.get("exit_reason_counts.TP").copied(),
+                Some(0),
+                "sin neto acreditado del core no se registra"
+            );
+            assert_eq!(
+                s.get("exit_reason_counts.IMMUNE_FLATTEN").copied(),
+                Some(0),
+                "un conteo agregado no es neto por cierre"
+            );
             assert_eq!(s.get("_cableado").copied(), Some(1));
 
             // Sitios reales del lazo (lógica en línea: se anclan con el texto de la fuente).
             let p = produccion();
-            assert_eq!(p.matches("contar_bootstrap(&CONTADORES_DEMO, operable)").count(), 1, "una sola observación");
+            assert_eq!(
+                p.matches("contar_bootstrap(&CONTADORES_DEMO, operable)")
+                    .count(),
+                1,
+                "una sola observación"
+            );
             assert!(
-                tramo("if envelope_n < 30.0 {", "} else if operable {").contains("contar_bootstrap(&CONTADORES_DEMO, operable)"),
+                tramo("if envelope_n < 30.0 {", "} else if operable {")
+                    .contains("contar_bootstrap(&CONTADORES_DEMO, operable)"),
                 "en la rama bootstrap, con el operable de max_leverage_spectral"
             );
             let bracket = tramo(
@@ -14055,8 +14672,12 @@ mod tests {
             // Se suma por orden y se aprende de la orden entera, no de cada trozo.
             let (trozos, contabilizada) = contabilizada.split_once(".acabadas(ahora)").unwrap();
             assert!(!trozos.contains("record_net_pnl") && !trozos.contains("contar_"));
-            let neto = contabilizada.find("risk_envelope.record_net_pnl(net_bc);").unwrap();
-            let cuenta = contabilizada.find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)").unwrap();
+            let neto = contabilizada
+                .find("risk_envelope.record_net_pnl(net_bc);")
+                .unwrap();
+            let cuenta = contabilizada
+                .find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)")
+                .unwrap();
             assert!(neto < cuenta, "se cuenta donde el cierre se contabiliza");
             assert!(
                 !p.contains("CONTADORES_DEMO.registrar_cierre"),
@@ -14106,8 +14727,13 @@ mod tests {
         fn contadores_no_alteran_decisiones() {
             let p = produccion();
             assert!(p.contains("CONTADORES_DEMO"));
-            assert_eq!(usos_que_deciden(&p, "CONTADORES_DEMO"), Vec::<String>::new());
-            let mutado = format!("{p}\nlet exec_leverage = contar_bootstrap(&CONTADORES_DEMO, operable) as u32;\n");
+            assert_eq!(
+                usos_que_deciden(&p, "CONTADORES_DEMO"),
+                Vec::<String>::new()
+            );
+            let mutado = format!(
+                "{p}\nlet exec_leverage = contar_bootstrap(&CONTADORES_DEMO, operable) as u32;\n"
+            );
             assert_eq!(usos_que_deciden(&mutado, "CONTADORES_DEMO").len(), 1);
         }
 
