@@ -3140,6 +3140,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&exec),
         Arc::clone(&oms_reconciled),
     ));
+    if let Some(ruta) = std::env::var_os("TG_DIRECCION_SEIS").filter(|r| !r.is_empty()) {
+        if let Err(e) = oms_session.seguir_direccion_seis(ruta.into()) {
+            telemetry_engine::telemetry_err!("[SEIS] sin lector de dirección: {e}");
+        }
+    }
     // DEMO-B (perdida diaria, especificacion Demo §B): solo en `demo-testnet`. Estado por cuenta
     // (venue Testnet + identidad de la cuenta) y dia UTC, recuperado al arrancar (mismo dia: misma
     // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
@@ -9826,6 +9831,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                             use quantum_engine::host_oms::DesenlaceDeEntrada;
+                            entry_oms.anotar_seis(&entry_request, reserve_entry_price, ts, &envio_descrito, desenlace);
                             let ejecutada = match desenlace {
                                 DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: false } => ejecutada,
                                 DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: true } => {
