@@ -331,16 +331,18 @@ fn elegidas(series: &[Serie], t: usize) -> Vec<(usize, f64, f64)> {
     v
 }
 
-/// Qué parte de las elegidas trae de la última hora contado, interés abierto y minutos, y sus dormidas.
+/// Qué parte de las elegidas trae contado, interés abierto, minutos y dormidas con los que el modelo pueda contar: el
+/// interés abierto le vale hasta seis horas más y de los minutos le bastan tres horas de cuatro.
 fn cobertura(series: &[Serie]) -> [f64; 4] {
     let v = elegidas(series, HORAS - 1);
+    let llena = |h: &&mas::Hora| h[11] >= 30.0;
     let hay = |f: &dyn Fn(&Mas) -> bool| {
         v.iter().filter(|q| f(&series[q.0].mas)).count() as f64 / v.len().max(1) as f64
     };
     [
         hay(&|m| m.contado.last().is_some_and(|x| x[0].is_finite())),
-        hay(&|m| m.abierto.last().is_some_and(|x| x[0].is_finite())),
-        hay(&|m| m.dentro.last().is_some_and(|x| x[11] >= 30.0)),
+        hay(&|m| m.abierto.iter().rev().take(7).any(|x| x[0].is_finite())),
+        hay(&|m| (m.dentro.iter().rev().take(4)).filter(llena).count() >= 3),
         hay(&|m| (m.dormidas.last()).is_some_and(|x| x.iter().any(|x| x.is_finite()))),
     ]
 }
@@ -505,13 +507,13 @@ impl Lector<'_> {
 }
 
 impl Seis {
-    /// Lee cartera_seis.bin: unos modelos y, detrás, si hay más, los de respaldo. `None` si está cortado, si es de
-    /// otra versión o si un árbol no termina.
+    /// Lee cartera_seis.bin: unos modelos y, detrás, si hay más, los de respaldo, que son de los de antes y no miran lo
+    /// nuevo. `None` si está cortado, si es de otra versión o si un árbol no termina.
     pub fn lee(datos: &[u8]) -> Option<Self> {
-        let (mut seis, resto) = Self::unos(datos)?;
+        let (mut seis, medidas, resto) = Self::unos(datos)?;
         if !resto.is_empty() {
-            let (otros, nada) = Self::unos(resto)?;
-            if !nada.is_empty() {
+            let (otros, de_otros, nada) = Self::unos(resto)?;
+            if (medidas, de_otros) != (MEDIDAS, DE_ANTES) || !nada.is_empty() {
                 return None;
             }
             seis.respaldo = Some(Box::new(otros));
@@ -519,8 +521,13 @@ impl Seis {
         Some(seis)
     }
 
-    /// Los primeros modelos del archivo y lo que queda detrás. Una medida que el archivo no conoce no pesa.
-    fn unos(datos: &[u8]) -> Option<(Self, &[u8])> {
+    pub fn con_respaldo(&self) -> bool {
+        self.respaldo.is_some()
+    }
+
+    /// Los primeros modelos del archivo, cuántas medidas conocía y lo que queda detrás. Una medida que el archivo no
+    /// conoce no pesa.
+    fn unos(datos: &[u8]) -> Option<(Self, usize, &[u8])> {
         let mut l = Lector(datos);
         let con_redes = match &l.trae::<8>()? {
             b"SEIS1\0\0\0" => false,
@@ -589,7 +596,7 @@ impl Seis {
             });
         }
         let respaldo = None;
-        Some((Self { plazos, respaldo }, l.0))
+        Some((Self { plazos, respaldo }, medidas, l.0))
     }
 
     /// Los modelos que tienen que decidir con estos datos, y la parte de las elegidas que trae cada cosa nueva: contado,
@@ -964,21 +971,37 @@ mod tests {
         assert_ne!(los_dos.objetivo(&s), respaldo);
         // Con todo, los primeros. Si a tres de cada diez les falta el contado, también: no cotizan todas.
         let hora = [60.0; 12];
+        let horas = [hora; 4];
         let dormidas = [[0.5; mas::DORMIDAS]];
         for (i, s) in s.iter_mut().enumerate() {
             s.mas.contado = if i % 10 < 3 { &[] } else { &[[1.0; 3]] };
-            (s.mas.abierto, s.mas.dentro) = (&[[1.0; 4]], std::slice::from_ref(&hora));
+            (s.mas.abierto, s.mas.dentro) = (&[[1.0; 4]], &horas);
             s.mas.dormidas = &dormidas;
         }
         assert!(std::ptr::eq(los_dos.quien_decide(&s).0, &los_dos));
-        // Sin los minutos de la última hora en una de cada cuatro, ya no.
+        // Una cola lenta: el interés abierto es de la decisión anterior y falta la última hora de minutos.
+        let hueco = [f64::NAN; 12];
+        let tarde = [hora, hora, hora, hueco];
+        let nada = [f64::NAN; 4];
+        let abierto = [[1.0; 4], nada, nada, nada, nada];
+        for s in &mut s {
+            (s.mas.abierto, s.mas.dentro) = (&abierto, &tarde);
+        }
+        assert!(std::ptr::eq(los_dos.quien_decide(&s).0, &los_dos));
+        // Dos horas flojas en una moneda de cada cuatro, y ya no.
         let floja = [29.0; 12];
+        let poco = [hora, hora, floja, floja];
         for s in s.iter_mut().step_by(4) {
-            s.mas.dentro = std::slice::from_ref(&floja);
+            s.mas.dentro = &poco;
         }
         assert!(!std::ptr::eq(los_dos.quien_decide(&s).0, &los_dos));
-        let tres = [&uno[..], &otro, &otro].concat();
-        assert!(Seis::lee(&tres).is_none(), "sobra un tercero");
+        for (malo, porque) in [
+            ([&uno[..], &otro, &otro].concat(), "sobra un tercero"),
+            ([&uno[..], &uno].concat(), "un respaldo que mira lo nuevo"),
+            ([&otro[..], &uno].concat(), "al revés"),
+        ] {
+            assert!(Seis::lee(&malo).is_none(), "{porque}");
+        }
     }
 
     #[test]

@@ -787,13 +787,17 @@ async fn calcular_con<B: Bolsa>(
     }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
     let (deciden, [contado, abierto, minutos, dormidas]) = seis.quien_decide(&series);
+    let quien = match (std::ptr::eq(deciden, seis), seis.con_respaldo()) {
+        (true, true) => "",
+        (true, false) => ". Modelos sin respaldo",
+        _ => ". No bastan: deciden los de respaldo",
+    };
     println!(
-        "NUEVAS de las elegidas, contado {:.0} %, abierto {:.0} %, minutos {:.0} %, dormidas {:.0} %{}",
+        "NUEVAS de las elegidas, contado {:.0} %, abierto {:.0} %, minutos {:.0} %, dormidas {:.0} %{quien}",
         contado * 100.0,
         abierto * 100.0,
         minutos * 100.0,
         dormidas * 100.0,
-        if std::ptr::eq(deciden, seis) { "" } else { ". No bastan: deciden los de respaldo" }
     );
     let pesos = deciden.objetivo(&series).ok_or("Seis sin objetivo")?;
     let pesos = nombres
