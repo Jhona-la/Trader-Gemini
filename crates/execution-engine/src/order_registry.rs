@@ -468,10 +468,13 @@ impl OrderRegistry {
             entry.marca_fill_ms = entry.marca_fill_ms.max(ack.update_time);
         }
         if ack.executed_qty.is_finite() && ack.executed_qty >= entry.executed_qty {
-            entry.executed_qty = ack.executed_qty;
             if ack.avg_price.is_finite() && ack.avg_price > 0.0 {
                 entry.avg_price = ack.avg_price;
+            } else if ack.executed_qty > entry.executed_qty && *crate::trade_accounting::PRECIO_REAL_KELLY {
+                let media = ack.cum_quote / ack.executed_qty;
+                entry.avg_price = if media.is_finite() && media > 0.0 { media } else { 0.0 };
             }
+            entry.executed_qty = ack.executed_qty;
             if ack.cum_quote.is_finite() && ack.cum_quote > 0.0 {
                 entry.cum_quote = ack.cum_quote;
             }
@@ -596,10 +599,24 @@ impl OrderRegistry {
             entry.order_id = u.order_id;
         }
         if u.cumulative_filled_qty.is_finite() && u.cumulative_filled_qty >= entry.executed_qty {
-            entry.executed_qty = u.cumulative_filled_qty;
             if u.avg_price.is_finite() && u.avg_price > 0.0 {
                 entry.avg_price = u.avg_price;
+            } else if u.cumulative_filled_qty > entry.executed_qty
+                && *crate::trade_accounting::PRECIO_REAL_KELLY
+            {
+                // Sin ap sólo se puede reconstruir la media si no falta ningún trozo.
+                let antes = entry.executed_qty;
+                let total = u.cumulative_filled_qty;
+                entry.avg_price = if (antes + u.last_filled_qty - total).abs() <= total * f64::EPSILON
+                    && (antes == 0.0 || entry.avg_price > 0.0)
+                    && u.last_filled_price.is_finite() && u.last_filled_price > 0.0
+                {
+                    (antes * entry.avg_price + u.last_filled_qty * u.last_filled_price) / total
+                } else {
+                    0.0
+                };
             }
+            entry.executed_qty = u.cumulative_filled_qty;
         } else {
             // Fill desordenado (WS llega antes que un ack viejo): conservar el máximo.
             println!(

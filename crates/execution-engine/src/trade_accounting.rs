@@ -21,6 +21,10 @@
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
+/// El posterior de Kelly puede vetar entradas futuras. Sin activar, se conserva su base anterior.
+pub static PRECIO_REAL_KELLY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("TG_KELLY_PRECIO_REAL").as_deref() == Ok("1"));
+
 /// Ruta del diario persistente de fills/entradas.
 /// CL-48: por entorno (`data/{demo|prod}/`), con la regla del host
 /// (`quantum_arena::paths`); se resuelve en el primer uso, tras cargar `.env`.
@@ -659,7 +663,7 @@ fn elegir_entrada(
                 return None;
             }
             entrada = Some(EntradaCierre {
-                precio: s.entry_price,
+                precio: s.precio_contable,
                 cantidad: s.quantity,
                 comision_usdt: Some(s.entry_fee),
                 reserva: Some((ranura, s.generation)),
@@ -667,8 +671,8 @@ fn elegir_entrada(
         }
     }
     entrada
-        .filter(|e| e.precio.is_finite() && e.precio > 0.0)
         .or_else(diario)
+        .filter(|e| e.precio.is_finite() && e.precio > 0.0)
 }
 
 /// La única posición abierta de ese lado, tal como la lleva el núcleo y con su compra ya hecha en Binance. Si no

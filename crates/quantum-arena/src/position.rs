@@ -134,6 +134,8 @@ pub struct Position {
     /// la corrección que aporta. La ruta caliente de lectura (`is_open`,
     /// precios, PnL) NO lo toma: sigue siendo lock-free.
     transition_lock: AtomicBool,
+    /// Sólo para el diario y Kelly. Como el recibo de cierre, dura hasta la próxima apertura.
+    pub precio_contable: AtomicF64,
 }
 
 impl Default for Position {
@@ -145,6 +147,7 @@ impl Default for Position {
             transition_lock: AtomicBool::new(false),
             horizon: std::sync::atomic::AtomicU8::new(0),
             entry_price: AtomicF64::new(0.0),
+            precio_contable: AtomicF64::new(0.0),
             quantity: AtomicF64::new(0.0),
             margin_used: AtomicF64::new(0.0),
             entry_time_ms: AtomicU64::new(0),
@@ -356,6 +359,7 @@ impl Position {
         };
         self.horizon.store(h_val, Ordering::Release);
         self.entry_price.store(safe_price, Ordering::Relaxed);
+        self.precio_contable.store(safe_price, Ordering::Relaxed);
         self.quantity.store(safe_qty, Ordering::Relaxed);
         self.margin_used.store(safe_margin, Ordering::Relaxed);
         self.entry_time_ms.store(current_time_ms, Ordering::Relaxed);
@@ -589,12 +593,26 @@ impl Position {
         ejecutada: f64,
         used_margin: &AtomicF64,
     ) -> Result<f64, PositionTransitionError> {
+        self.confirmar_llenado_con_precio(generation, ejecutada, used_margin, None)
+    }
+
+    pub fn confirmar_llenado_con_precio(
+        &self,
+        generation: u64,
+        ejecutada: f64,
+        used_margin: &AtomicF64,
+        precio: Option<f64>,
+    ) -> Result<f64, PositionTransitionError> {
         self.lock_transition();
         let result = if self.generation.load(Ordering::Acquire) != generation {
             Err(PositionTransitionError::GenerationMismatch)
         } else if !self.is_open.load(Ordering::Acquire) {
             Err(PositionTransitionError::Closed)
         } else if self.exchange_confirmed.load(Ordering::Acquire) {
+            // La conciliación pudo confirmar esta generación antes del recibo.
+            if let Some(medio) = precio {
+                self.precio_contable.store(medio, Ordering::Release);
+            }
             Ok(0.0)
         } else {
             let cantidad = self.quantity.load(Ordering::Relaxed);
@@ -613,6 +631,9 @@ impl Position {
                 devuelta = comision - comision_nueva;
                 self.entry_fee.store(comision_nueva, Ordering::Relaxed);
                 self.quantity.store(ejecutada, Ordering::Relaxed);
+            }
+            if let Some(medio) = precio {
+                self.precio_contable.store(medio, Ordering::Release);
             }
             self.exchange_confirmed.store(true, Ordering::Release);
             Ok(devuelta)
@@ -765,6 +786,7 @@ impl Position {
                 is_long: self.is_long.load(Ordering::Relaxed),
                 horizon: self.horizon.load(Ordering::Relaxed),
                 entry_price: self.entry_price.load(Ordering::Relaxed),
+                precio_contable: self.precio_contable.load(Ordering::Acquire),
                 quantity: self.quantity.load(Ordering::Relaxed),
                 margin_used: self.margin_used.load(Ordering::Relaxed),
                 entry_time_ms: self.entry_time_ms.load(Ordering::Relaxed),
@@ -808,6 +830,7 @@ pub struct PositionSnapshot {
     /// continuo). La τ real de la posición es `entry_tau_ms`.
     pub horizon: u8,
     pub entry_price: f64,
+    pub precio_contable: f64,
     pub quantity: f64,
     pub margin_used: f64,
     pub entry_time_ms: u64,

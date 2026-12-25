@@ -979,7 +979,7 @@ impl UserDataStreamer {
                 .unwrap_or(0.0),
             last_filled_qty: numero_del_evento(o.last_filled_qty.as_ref()).unwrap_or(0.0),
             last_filled_price: last_filled_price_f64,
-            avg_price: if o.avg_price > 0.0 {
+            avg_price: if o.avg_price > 0.0 || *crate::trade_accounting::PRECIO_REAL_KELLY {
                 o.avg_price
             } else {
                 last_filled_price_f64

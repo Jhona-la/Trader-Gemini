@@ -2405,6 +2405,11 @@ fn anotar_diario_de_posicion_en(
     let entrada = posicion.and_then(|p| p.snapshot()).filter(|p| {
         p.generation == reserva.generation && p.is_long == is_long && reserva.symbol == symbol
     });
+    let px = if *execution_engine::trade_accounting::PRECIO_REAL_KELLY {
+        entrada.map_or(px, |p| p.precio_contable)
+    } else {
+        px
+    };
     let tau_ms = entrada.map_or(0, |p| p.entry_tau_ms);
     let ml = arena
         .coins
@@ -9491,11 +9496,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Some(recibo), event_time as u64, qty,
                                 )?;
                                 let p = engine_real.arena.coins.get(coin_id)?.positions.get_slot(clave.slot);
+                                let precio = if *execution_engine::trade_accounting::PRECIO_REAL_KELLY {
+                                    p.precio_contable.load(Ordering::Acquire)
+                                } else {
+                                    r.entry_price
+                                };
                                 (p.last_close_confirmed.load(Ordering::Acquire)
                                     && p.is_long.load(Ordering::Relaxed) == is_long
                                     && p.generation.load(Ordering::Acquire) == clave.generation.wrapping_add(1))
                                     .then_some(execution_engine::trade_accounting::EntradaCierre {
-                                        precio: r.entry_price,
+                                        precio,
                                         cantidad: r.quantity,
                                         comision_usdt: Some(r.entry_fee),
                                         reserva: Some((clave.slot, clave.generation)),
