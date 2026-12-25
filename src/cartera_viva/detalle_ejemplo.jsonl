@@ -1,0 +1,1 @@
+{"corte_ms":1704067200000,"precios":{"A":[100.0,110.0],"B":[50.0,45.0]},"hechos":{"inicio_ms":1704067200000,"fin_ms":1704081600000,"posiciones_fin":{"A":3.0,"B":-4.0},"ejecuciones":[{"moneda":"A","cantidad":3.0,"precio":101.0,"comision":0.3,"espera":true},{"moneda":"B","cantidad":-4.0,"precio":49.5,"comision":0.2,"espera":false}]}}

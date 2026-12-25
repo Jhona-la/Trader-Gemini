@@ -51,6 +51,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod apunte;
 mod fuera;
 
 type Resultado<T> = Result<T, String>;
@@ -81,6 +82,7 @@ const ABIERTAS: &str = "/fapi/v1/openOrders";
 const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
 const APALANCAMIENTO: &str = "/fapi/v1/leverage";
+const TRATOS: &str = "/fapi/v1/userTrades";
 
 /// La referencia opcional es (día UTC desde Unix, patrimonio USDT al abrir ese día).
 /// Sólo se utiliza si no existe referencia persistida para ese día.
@@ -229,6 +231,15 @@ trait Bolsa: Send + Sync + 'static {
     /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
+    /// Lo comprado y vendido de una moneda entre dos horas, las dos incluidas.
+    fn tratos(
+        &self,
+        _simbolo: &str,
+        _desde: u64,
+        _hasta: u64,
+    ) -> impl Future<Output = Resultado<Value>> + Send {
+        async { Ok(Value::Array(Vec::new())) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1933,6 +1944,17 @@ impl Bolsa for Testnet {
         }
         r
     }
+
+    async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
+        let consulta = format!(
+            "symbol={}&startTime={desde}&endTime={hasta}&limit=1000",
+            codificar(simbolo)
+        );
+        let mut p = Peticion::privada(Metodo::Get, TRATOS, consulta)?;
+        // Sólo es para la cuenta de después: espera a que haya sitio y no se lo quita a ninguna orden
+        p.prioridad = CallPriority::Batch;
+        serde_json::from_str(&self.leer(p).await?).map_err(|_| "userTrades ilegible".into())
+    }
 }
 
 // --- Una sola petición en vuelo por identificador. El diario precede a cada POST. ---
@@ -2558,6 +2580,9 @@ async fn vigilar<B: Bolsa>(
     let mut consultar_abiertas = Instant::now();
     let mut iniciada = false;
     let mut contar = Instant::now();
+    let mut tramo: Option<apunte::Tramo> = None;
+    let mut apuntes = JoinSet::<Resultado<()>>::new();
+    let detalle = config.estado.with_file_name("detalle.jsonl");
     let mut hora_valida = true;
     let mut catalogo_valido = false;
     let mut pulso = tokio::time::interval(Duration::from_secs(1));
@@ -2592,6 +2617,9 @@ async fn vigilar<B: Bolsa>(
             match resultado {
                 Ok(o) => {
                     println!("OBJETIVO {}", o.linea());
+                    if let Some(t) = &mut tramo {
+                        t.mira(&o);
+                    }
                     objetivo = Some(o);
                 }
                 Err(e) => {
@@ -2614,6 +2642,7 @@ async fn vigilar<B: Bolsa>(
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
             objetivo = None;
+            contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
             reintentar = Instant::now();
         }
@@ -2693,11 +2722,29 @@ async fn vigilar<B: Bolsa>(
                     c.patrimonio,
                     c.posiciones.len()
                 );
+                if tramo.as_ref().is_none_or(|t| t.vencido(ahora)) {
+                    let en_camino = motor.registro.pendientes.values().cloned();
+                    if let Some(t) = tramo.replace(apunte::Tramo::nuevo(ahora, en_camino)) {
+                        let (b, q) = (Arc::clone(&b), c.posiciones.clone());
+                        apuntes.spawn(t.apuntar(b, ahora, q, detalle.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(fin) = apuntes.try_join_next() {
+            if let Err(e) = fin.map_err(|e| e.to_string()).flatten() {
+                eprintln!("reparto sin apuntar: {e}");
             }
         }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
+                // El cierre también cuesta. Si la red no deja apuntarlo, se va igual.
+                if let Some(t) = tramo {
+                    apuntes.spawn(t.apuntar(Arc::clone(&b), ahora, Mapa::new(), detalle));
+                }
+                let apunta = async { while apuntes.join_next().await.is_some() {} };
+                let _ = tokio::time::timeout(Duration::from_secs(60), apunta).await;
                 return Ok(motor.registro);
             }
             motor.registro.diario.liquidando = true;
@@ -2734,6 +2781,9 @@ async fn vigilar<B: Bolsa>(
             }
         }
         for p in pedidos {
+            if let (Some(t), Some(_)) = (&mut tramo, p.esperado) {
+                t.pide(&p.simbolo);
+            }
             let bolsa = Arc::clone(&b);
             let libro = libros.get(&p.simbolo).copied();
             envios.spawn(async move {
@@ -3970,8 +4020,18 @@ mod pruebas {
             match dato {
                 Dato::Hora => Ok(json!({})),
                 Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001","0.001")]})),
+                Dato::Velas { n, .. } => Ok(vec![json!([0, 0, 0, 0, "100"]); n].into()),
                 _ => Err("sin mercado".into()),
             }
+        }
+        /// Todo lo mandado se llenó cruzando, a 99,9.
+        async fn tratos(&self, _: &str, _: u64, _: u64) -> Resultado<Value> {
+            let trato = |q: &String| {
+                let dato = |k: &str| q.split('&').find_map(|p| p.strip_prefix(k)).unwrap();
+                json!({"side": dato("side="), "maker": false, "qty": dato("quantity="), "price": "99.9",
+                    "commission": "0.04", "commissionAsset": "USDT"})
+            };
+            Ok(self.enviadas.lock().unwrap().iter().map(trato).collect())
         }
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
             Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
@@ -4068,6 +4128,32 @@ mod pruebas {
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("side=SELL") && v[0].contains("&quantity=0.900&positionSide=LONG"));
         assert_eq!(*b.posicion.lock().unwrap(), 0.0);
+    }
+
+    /// El cierre también cuesta, y es lo último que se apunta antes de irse.
+    #[tokio::test]
+    async fn lo_que_costo_cerrar_queda_apuntado() {
+        let carpeta = std::env::temp_dir().join(format!("cartera_apunta_{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let config = Configuracion {
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T),
+            ..Default::default()
+        };
+        let fin = vigilar(simulada(0), Arc::new(seis_nulo()), motor().registro, config);
+        let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
+        assert!(fin.expect("no termina").is_ok());
+        let texto = std::fs::read_to_string(carpeta.join("detalle.jsonl")).unwrap();
+        std::fs::remove_dir_all(&carpeta).unwrap();
+        let v: Value = serde_json::from_str(texto.trim_end()).unwrap();
+        assert_eq!(v["corte_ms"], corte(T) + HORA_MS);
+        assert_eq!(v["precios"][S], json!([100.0, 100.0]));
+        assert_eq!(v["hechos"]["posiciones_fin"], json!({}));
+        assert_eq!(
+            v["hechos"]["ejecuciones"],
+            json!([{"moneda": S, "cantidad": -0.9, "precio": 99.9, "comision": 0.04, "espera": false}])
+        );
     }
 
     #[derive(Default)]
