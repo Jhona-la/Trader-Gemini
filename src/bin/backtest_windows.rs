@@ -2,6 +2,7 @@
 //! motor HONESTO (booktick_replay sobre ticks reales).
 //!
 //! USO: cargo run --release --bin backtest_windows [-- --file data/BTCUSDT_ticks_REAL.bin]
+//! --max-records limita la cinta entera (2 millones por defecto). --max-ticks selecciona su cola.
 //!
 //! Reporta: ventana completa + sub-ventanas 3d/7d/15d (según data disponible),
 //! con PnL cerrado bruto/neto, WR, trades, sharpe, drawdown y retorno terminal
@@ -9,7 +10,7 @@
 //! suministrada de la cinta; no son un pronóstico ni una garantía de ganancias.
 
 use backtest_engine::booktick_replay::{
-    run_booktick_replay, ReplayCloseReason, ReplayConfig, ReplayTick,
+    medir_ventana, ReplayCloseReason, ReplayConfig, ReplayTick,
 };
 use quantum_arena::genome::SuperGenotype;
 
@@ -190,9 +191,13 @@ fn run_backtest_from_args(args: &[String]) {
 
     // Cargar ticks
     // TGB-E: cinta lógica (`.bin`, o `.bin.tgb` verificado entero si el `.bin` no existe).
+    let tope = backtest_engine::tope_cinta(args).unwrap_or_else(|error| {
+        eprintln!("❌ {error}");
+        std::process::exit(1);
+    });
     let tape = match tick_tape::logica::open_logical_tape(
         std::path::Path::new(&file),
-        tick_tape::tgb::Presupuesto::sin_tope(),
+        tick_tape::tgb::Presupuesto::hasta(tope),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -210,19 +215,17 @@ fn run_backtest_from_args(args: &[String]) {
         aq: f64,
     }
     let sz = std::mem::size_of::<BinTick>();
-    // Los archivos con magic "TGMTICK1" tienen un header de 8 bytes antes
-    // de los ticks estándar. Detectar y saltar.
-    if let Err(e) = backtest_engine::input_format::require_tick_input(mmap) {
-        eprintln!("❌ entrada ajena al lector de ticks: {e}");
-        std::process::exit(1);
-    }
-    let header_off = if mmap.len() >= 8 && &mmap[..8] == b"TGMTICK1" {
-        println!("   📎 Formato TGMTICK1 detectado (header 8 bytes saltado)");
-        8usize
-    } else {
-        0
+    let (origen, cuerpo) = match backtest_engine::try_cuerpo_de_ticks(mmap) {
+        Ok(cinta) => cinta,
+        Err(e) => {
+            eprintln!("❌ entrada ajena al lector de ticks: {e}");
+            std::process::exit(1);
+        }
     };
-    let n_total = (mmap.len() - header_off) / sz;
+    if origen.es_real() {
+        println!("   📎 Formato TGMTICK1 detectado (header 8 bytes saltado)");
+    }
+    let n_total = cuerpo.len() / sz;
     if n_total < 10_000 {
         eprintln!("❌ Datos insuficientes: {} ticks", n_total);
         std::process::exit(1);
@@ -230,7 +233,7 @@ fn run_backtest_from_args(args: &[String]) {
     // Limitar a los últimos max_ticks (densidad preservada del final)
     let start_idx = n_total.saturating_sub(max_ticks);
     let n_used = n_total - start_idx;
-    let ptr = unsafe { mmap.as_ptr().add(header_off + start_idx * sz) } as *const BinTick;
+    let ptr = unsafe { cuerpo.as_ptr().add(start_idx * sz) } as *const BinTick;
     let raw = unsafe { std::slice::from_raw_parts(ptr, n_used) };
 
     // Convertir a ReplayTick (filtrando inválidos)
@@ -330,14 +333,16 @@ fn run_backtest_from_args(args: &[String]) {
     // el símbolo del replay TENGA un modelo en models/ — si el archivo
     // es BNBUSDT pero registramos BTCUSDT, el gate veta TODO.
     // Derivar el símbolo del nombre del archivo de datos.
-    let replay_symbol = file
-        .split('/')
-        .next_back()
+    let ruta = std::path::Path::new(&file);
+    let replay_symbol = ruta
+        .file_name()
+        .and_then(|n| n.to_str())
         .unwrap_or("BTCUSDT")
         .split('_')
         .next()
         .unwrap_or("BTCUSDT")
         .to_string();
+    let libro = !trade_only && backtest_engine::libro_observado(ruta, &replay_symbol, mmap);
     println!("   📋 Símbolo del replay: {replay_symbol} (derivado de {file})");
     quantum_arena::symbol_registry::update_registry(vec![
         quantum_arena::symbol_registry::SymbolSpec {
@@ -368,11 +373,9 @@ fn run_backtest_from_args(args: &[String]) {
     println!("\n{}", sep);
     println!("📈 VENTANA COMPLETA ({:.1} días)", total_days);
     println!("{}", sep);
-    let Some(full) = report_replay_window("COMPLETA", ticks.len(), &cfg, total_days, || {
-        run_booktick_replay(&ticks, &genome, omni.as_ref(), &cfg)
-    }) else {
-        return;
-    };
+    let full = report_replay_window("COMPLETA", ticks.len(), &cfg, total_days, || {
+        medir_ventana("COMPLETA", &ticks, &genome, omni.as_ref(), &cfg, libro)
+    });
 
     // ===== SUB-VENTANAS (desde el final hacia atrás) =====
     let ms_per_day: u64 = 86_400_000;
@@ -393,12 +396,14 @@ fn run_backtest_from_args(args: &[String]) {
         println!("\n{}", sep2);
         println!("📅 ÚLTIMOS {} DÍAS ({:.1} días reales)", days, wdays);
         println!("{}", sep2);
-        let _ = report_replay_window(&format!("{}D", days), window.len(), &cfg, wdays, || {
-            run_booktick_replay(window, &genome, omni.as_ref(), &cfg)
+        let etiqueta = format!("{days}D");
+        let _ = report_replay_window(&etiqueta, window.len(), &cfg, wdays, || {
+            medir_ventana(&etiqueta, window, &genome, omni.as_ref(), &cfg, libro)
         });
     }
 
     // ===== EQUIVALENTES GEOMÉTRICOS DE EQUITY =====
+    let Some(full) = full else { return };
     println!("\n{}", sep);
     println!("🎯 EQUIVALENTES GEOMÉTRICOS (equity con MTM estimado — no pronóstico)");
     println!("{}", sep);
@@ -436,12 +441,12 @@ fn report_replay_window(
     row_count: usize,
     cfg: &ReplayConfig,
     days: f64,
-    replay: impl FnOnce() -> backtest_engine::booktick_replay::ReplayStats,
+    replay: impl FnOnce() -> Option<backtest_engine::booktick_replay::ReplayStats>,
 ) -> Option<backtest_engine::booktick_replay::ReplayStats> {
     if report_replay_omitted(label, row_count, cfg) {
         return None;
     }
-    let stats = replay();
+    let stats = replay()?;
     // PR68-2 (Línea G): la guarda de arriba es una copia de la del replay
     // (necesaria para no cargar modelos ni FRED en vano). Si alguna vez se
     // desalinean, el centinela del propio replay manda: «no corrió» no es
@@ -452,6 +457,14 @@ fn report_replay_window(
         );
         return None;
     }
+    println!(
+        "   IOC visible · {}",
+        if stats.aprueba() {
+            "APRUEBA"
+        } else {
+            "NO APRUEBA"
+        }
+    );
     print_window(label, &stats, cfg.initial_capital, days);
     Some(stats)
 }
@@ -1115,10 +1128,10 @@ mod si_b15_report_contract {
                 // N=75 must invoke the supplied replay path exactly once.
                 let stats = report_replay_window("COMPLETA", 75, &cfg, 3.0, move || {
                     calls.fetch_add(1, Ordering::Relaxed);
-                    ReplayStats {
+                    Some(ReplayStats {
                         final_capital: 0.0,
                         ..ReplayStats::default()
-                    }
+                    })
                 })
                 .expect("11 post-warmup rows pass this guard");
                 assert_eq!(retained.load(Ordering::Relaxed), 1);
@@ -1149,12 +1162,17 @@ mod si_b15_report_contract {
                     warmup_ticks: 64,
                     ..ReplayConfig::default()
                 };
-                let stats = report_replay_window("COMPLETA", 75, &cfg, 3.0, || ReplayStats {
-                    final_capital: 0.0,
-                    close_reason: ReplayCloseReason::NoReplay,
-                    ..ReplayStats::default()
+                let stats = report_replay_window("COMPLETA", 75, &cfg, 3.0, || {
+                    Some(ReplayStats {
+                        final_capital: 0.0,
+                        close_reason: ReplayCloseReason::NoReplay,
+                        ..ReplayStats::default()
+                    })
                 });
-                assert!(stats.is_none(), "el centinela NoReplay detiene la proyección");
+                assert!(
+                    stats.is_none(),
+                    "el centinela NoReplay detiene la proyección"
+                );
                 return;
             }
             let report = captured_report(

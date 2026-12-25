@@ -40,6 +40,69 @@ pub const TICK_MAGIC_REAL: &[u8; 8] = TICK_MAGIC;
 /// Velas expandidas a subticks por `parquet_to_bin`: NO son ticks (D-691).
 pub const TICK_MAGIC_SYNTH: &[u8; 8] = b"TGMSYNT1";
 
+/// El tope cubre el original entero, incluidos los ocho bytes de cabecera.
+pub fn tope_cinta(args: &[String]) -> Result<u64, String> {
+    let maximo = match args.iter().position(|a| a == "--max-records") {
+        Some(i) => args
+            .get(i + 1)
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .ok_or("--max-records requiere un entero positivo")?,
+        None => 2_000_000,
+    };
+    maximo
+        .checked_mul(crate::label_evidence::RECORD_BYTES as u64)
+        .and_then(|n| n.checked_add(TICK_MAGIC.len() as u64))
+        .ok_or_else(|| "Presupuesto de cinta fuera de rango".to_string())
+}
+
+/// TGMTICK1 también transporta aggTrades con cantidades sintéticas. Sólo el manifiesto
+/// de l2-to-tgmtick1 identifica las cotizaciones de un tramo concreto.
+pub fn libro_observado(ruta: &Path, simbolo: &str, bytes: &[u8]) -> bool {
+    let Some(nombre) = ruta.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(archivo) = std::fs::File::open(ruta.with_file_name("TGMTICK1.manifest.json")) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut lector = std::io::BufReader::new(archivo).take(16 * 1024 * 1024 + 1);
+    let Ok(sello) = serde_json::from_reader(&mut lector) else {
+        return false;
+    };
+    lector.limit() > 0 && coincide_libro(&sello, nombre, simbolo, bytes)
+}
+
+fn coincide_libro(sello: &serde_json::Value, nombre: &str, simbolo: &str, bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok((TickOrigin::Real, cuerpo)) = try_cuerpo_de_ticks(bytes) else {
+        return false;
+    };
+    let registro = crate::label_evidence::RECORD_BYTES;
+    if sello["schema"] != 1
+        || sello["format"] != "TGMTICK1"
+        || sello["representation"] != "observed_l1_quotes"
+        || sello["endianness"] != "little"
+        || sello["record_bytes"] != registro as u64
+    {
+        return false;
+    }
+    let Some(simbolos) = sello["symbols"].as_array() else {
+        return false;
+    };
+    simbolos.iter().any(|s| {
+        s["symbol"] == simbolo
+            && s["parts"].as_array().is_some_and(|partes| {
+                partes.iter().any(|p| {
+                    p["file"] == nombre
+                        && p["bytes"] == bytes.len() as u64
+                        && p["rows"] == (cuerpo.len() / registro) as u64
+                        && p["sha256"] == format!("{:x}", Sha256::digest(bytes))
+                })
+            })
+    })
+}
+
 /// Origen declarado por la cabecera de un fichero de ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickOrigin {
@@ -259,6 +322,59 @@ pub fn load_multi_coin_binary_ticks(files: &[(&Path, usize)]) -> std::io::Result
 #[cfg(test)]
 mod tests_lg15 {
     use super::*;
+
+    #[test]
+    fn una_cabecera_de_operaciones_no_acredita_el_libro() {
+        use sha2::{Digest, Sha256};
+        let mut cinta = TICK_MAGIC_REAL.to_vec();
+        cinta.extend_from_slice(&[0; 40]);
+        let nombre = "BTCUSDT_ticks_l1_0001.bin";
+        let mut sello = serde_json::json!({
+            "schema": 1, "format": "TGMTICK1", "representation": "observed_l1_quotes",
+            "record_bytes": 40, "endianness": "little",
+            "symbols": [{"symbol": "BTCUSDT", "parts": [{
+                "file": nombre, "rows": 1, "bytes": 48,
+                "sha256": format!("{:x}", Sha256::digest(&cinta))
+            }]}]
+        });
+        assert!(coincide_libro(&sello, nombre, "BTCUSDT", &cinta));
+        assert!(!coincide_libro(&sello, nombre, "ETHUSDT", &cinta));
+        assert!(!coincide_libro(&sello, "otro.bin", "BTCUSDT", &cinta));
+        sello["representation"] = "aggTrades".into();
+        assert!(!coincide_libro(&sello, nombre, "BTCUSDT", &cinta));
+        sello["representation"] = "observed_l1_quotes".into();
+        cinta[47] ^= 1;
+        assert!(!coincide_libro(&sello, nombre, "BTCUSDT", &cinta));
+    }
+
+    #[test]
+    fn el_tope_conserva_la_cinta_entera_y_rechaza_un_registro_mas() {
+        use tick_tape::tgb::{FalloTgb, Presupuesto, empaquetar, fallo_de, restituir_tgb};
+        let mut original = TICK_MAGIC_REAL.to_vec();
+        original.extend_from_slice(&[7; 40]);
+        let tope = Presupuesto::hasta(tope_cinta(&["--max-records".into(), "1".into()]).unwrap());
+        let tgb = empaquetar(&original).unwrap();
+        assert_eq!(
+            restituir_tgb(&tgb, tope).unwrap().as_bytes(),
+            original.as_slice()
+        );
+        original.extend_from_slice(&[8; 40]);
+        let error = restituir_tgb(&empaquetar(&original).unwrap(), tope)
+            .err()
+            .unwrap();
+        assert_eq!(fallo_de(&error), Some(FalloTgb::Presupuesto));
+    }
+
+    #[test]
+    fn el_tope_no_confunde_ventana_con_archivo_ni_desborda() {
+        assert_eq!(
+            tope_cinta(&["--max-ticks".into(), "500".into()]),
+            Ok(80_000_008)
+        );
+        for n in ["0".to_string(), u64::MAX.to_string()] {
+            assert!(tope_cinta(&["--max-records".into(), n]).is_err());
+        }
+    }
 
     /// El primer registro de un tape con cabecera sale con su timestamp y su
     /// bid exactos; sin cabecera, el cuerpo es el fichero entero.
