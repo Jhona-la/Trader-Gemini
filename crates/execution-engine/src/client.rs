@@ -1,4 +1,5 @@
 use arc_swap::ArcSwap;
+use quantum_arena::freno_binance;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, ClientBuilder};
 use std::time::Duration;
@@ -78,6 +79,8 @@ impl ZeroAllocBuffer {
 }
 
 pub const BINANCE_BASE_URL: &str = "https://fapi.binance.com";
+/// El archivo público de datos históricos. Lo lee el reentrenador (`seis_reentrena`).
+pub const BINANCE_ARCHIVO_URL: &str = "https://data.binance.vision";
 pub const BINANCE_TESTNET_URL: &str = "https://testnet.binancefuture.com";
 /// La dirección nueva de Testnet, con las mismas cuentas. La usa la cartera (`cartera_viva`).
 pub const BINANCE_DEMO_URL: &str = "https://demo-fapi.binance.com";
@@ -139,16 +142,35 @@ fn extract_retry_after(headers: &HeaderMap) -> u64 {
 /// y renovación del listenKey), que lo registran ellas (CL-189).
 #[inline(always)]
 pub fn classify_rate_limit_or_ban(status_code: u16, headers: &HeaderMap) -> Option<String> {
-    if status_code == 429 {
-        let retry_after = extract_retry_after(headers);
-        Some(format!("HTTP_429_RATE_LIMITED retry_after={}", retry_after))
-    } else if status_code == 418 {
-        let retry_after = headers
+    limite_http(status_code, headers).map(|(texto, _)| texto)
+}
+
+/// Avisa al clasificar, incluso si la respuesta vuelve por un clon sin ejecutor.
+pub(crate) fn clasificar_en(base: &str, estado: u16, cabeceras: &HeaderMap) -> Option<String> {
+    let (texto, segundos) = limite_http(estado, cabeceras)?;
+    if let Ok(host) = freno_binance::host_de(base) {
+        freno_binance::prolongar(&host, Duration::from_secs(segundos));
+    }
+    Some(texto)
+}
+
+fn limite_http(estado: u16, cabeceras: &HeaderMap) -> Option<(String, u64)> {
+    if estado == 429 {
+        let segundos = extract_retry_after(cabeceras);
+        Some((
+            format!("HTTP_429_RATE_LIMITED retry_after={segundos}"),
+            segundos,
+        ))
+    } else if estado == 418 {
+        let segundos = cabeceras
             .get("Retry-After")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(300);
-        Some(format!("HTTP_418_IP_BANNED retry_after={}", retry_after))
+        Some((
+            format!("HTTP_418_IP_BANNED retry_after={segundos}"),
+            segundos,
+        ))
     } else {
         None
     }
@@ -344,8 +366,23 @@ impl FrenoExchange {
         Ok(())
     }
 
-    /// F1.8: la política ante un 429/418 (`OrderExecutor::handle_rate_limit_error`).
-    pub(crate) fn registrar(&self, e: &str) -> String {
+    pub(crate) fn comprobar_en(&self, base: &str, ahora: u64) -> Result<(), String> {
+        self.comprobar(ahora)?;
+        freno_binance::comprobar(&freno_binance::host_de(base)?)
+    }
+
+    pub(crate) fn registrar_en(&self, base: &str, e: &str) -> String {
+        let segundos = self.registrar(e);
+        if segundos > 0 {
+            if let Ok(host) = freno_binance::host_de(base) {
+                freno_binance::prolongar(&host, Duration::from_secs(segundos));
+            }
+        }
+        e.to_owned()
+    }
+
+    /// El rechazo ya se publicó al clasificar. Sólo una racha amplía ese plazo.
+    pub(crate) fn registrar(&self, e: &str) -> u64 {
         if e.starts_with("HTTP_429_RATE_LIMITED") {
             let retry_after_s: u64 = e
                 .split("retry_after=")
@@ -383,6 +420,7 @@ impl FrenoExchange {
                     "🚨 [RATE BRAKE] 3+ rate limits consecutivos — freno temporal hasta ms {} (auto-rearme).",
                     brake_until
                 );
+                return retry_after_s.saturating_add(60);
             }
         } else if e.starts_with("HTTP_418_IP_BANNED") {
             // FIX M4-C02: el ban de IP es temporal (Binance lo levanta). Freno
@@ -401,7 +439,7 @@ impl FrenoExchange {
                 ban_s, brake_until
             );
         }
-        e.to_string()
+        0
     }
 
     /// N20 (CL-193): `exito` para una respuesta sana de una ruta sin ejecutor
@@ -587,8 +625,15 @@ impl BinanceClient {
     /// reconoce, así que quien lo registre otra vez no cuenta dos veces.
     #[inline]
     fn freno_de_respuesta(&self, estado: u16, cabeceras: &HeaderMap) -> Option<String> {
-        classify_rate_limit_or_ban(estado, cabeceras)
-            .map(|e| format!("FRENO_ARMADO: {}", self.freno.registrar(&e)))
+        let base = self.get_base_url();
+        let e = clasificar_en(base, estado, cabeceras)?;
+        let freno = self.freno.registrar_en(base, &e);
+        Some(format!("FRENO_ARMADO: {}", freno))
+    }
+
+    fn comprobar_ahora(&self) -> Result<(), String> {
+        self.freno.comprobar_ahora()?;
+        freno_binance::comprobar(&freno_binance::host_de(self.get_base_url())?)
     }
 
     pub fn get_base_url(&self) -> &str {
@@ -605,7 +650,7 @@ impl BinanceClient {
     /// F1.6: POST /fapi/v1/listenKey — crea la clave del user-data stream.
     /// NO requiere firma: solo el header X-MBX-APIKEY.
     pub async fn create_listen_key(&self) -> Result<String, String> {
-        self.freno.comprobar_ahora()?;
+        self.comprobar_ahora()?;
         let api_key = self.api_key.load();
         let url = format!("{}/fapi/v1/listenKey", self.get_base_url());
         let response = self
@@ -645,7 +690,7 @@ impl BinanceClient {
 
     /// F1.6: PUT /fapi/v1/listenKey — keepalive (expira a los 60 min; refrescar a los 30).
     pub async fn keep_alive_listen_key(&self) -> Result<(), String> {
-        self.freno.comprobar_ahora()?;
+        self.comprobar_ahora()?;
         let api_key = self.api_key.load();
         let url = format!("{}/fapi/v1/listenKey", self.get_base_url());
         let response = self
@@ -674,7 +719,7 @@ impl BinanceClient {
 
     /// Fetches server time directly from Binance endpoint GET /fapi/v1/time
     pub async fn fetch_server_time(&self) -> Result<u64, String> {
-        self.freno.comprobar_ahora()?;
+        self.comprobar_ahora()?;
         let url = format!("{}/fapi/v1/time", self.get_base_url());
         let response = self
             .http
@@ -737,7 +782,7 @@ impl BinanceClient {
                     let limits = extract_limits(resp.headers());
                     Ok(limits)
                 } else if let Some(rate_err) =
-                    classify_rate_limit_or_ban(resp.status().as_u16(), resp.headers())
+                    clasificar_en(self.get_base_url(), resp.status().as_u16(), resp.headers())
                 {
                     Err(ErrorRest::sin_cabecera(rate_err))
                 } else {
@@ -809,7 +854,7 @@ impl BinanceClient {
                 // These transport-level controls are known from the headers,
                 // even if reading the error body later would fail.
                 if let Some(rate_err) =
-                    classify_rate_limit_or_ban(status.as_u16(), resp.headers())
+                    clasificar_en(self.get_base_url(), status.as_u16(), resp.headers())
                 {
                     return Err(ErrorRest::sin_cabecera(rate_err));
                 }
@@ -833,7 +878,7 @@ impl BinanceClient {
         // sale por un clon sin ejecutor. Sólo el freno: el 429 de un envío del
         // ejecutor lo registra su registrar_error (CL-196); el stream sólo lo
         // imprime (fila N27 del censo).
-        self.freno.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;
+        self.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;
         let api_key = self.api_key.load();
         let response = self
             .http
@@ -848,7 +893,7 @@ impl BinanceClient {
                     let limits = extract_limits(resp.headers());
                     Ok(limits)
                 } else if let Some(rate_err) =
-                    classify_rate_limit_or_ban(resp.status().as_u16(), resp.headers())
+                    clasificar_en(self.get_base_url(), resp.status().as_u16(), resp.headers())
                 {
                     Err(ErrorRest::sin_cabecera(rate_err))
                 } else {
@@ -898,7 +943,7 @@ impl BinanceClient {
             Ok(resp) => {
                 let status = resp.status();
                 if let Some(rate_err) =
-                    classify_rate_limit_or_ban(status.as_u16(), resp.headers())
+                    clasificar_en(self.get_base_url(), status.as_u16(), resp.headers())
                 {
                     return Err(ErrorRest::sin_cabecera(rate_err));
                 }
@@ -974,7 +1019,7 @@ impl BinanceClient {
                     let text = resp.text().await.unwrap_or_else(|_| "[]".to_string());
                     Ok((limits, text))
                 } else if let Some(rate_err) =
-                    classify_rate_limit_or_ban(resp.status().as_u16(), resp.headers())
+                    clasificar_en(self.get_base_url(), resp.status().as_u16(), resp.headers())
                 {
                     Err(ErrorRest::sin_cabecera(rate_err))
                 } else {
@@ -1089,6 +1134,19 @@ impl BinanceClient {
     pub fn con_base_de_prueba(mut self, base: &str) -> Self {
         self.base_prueba = Some(std::sync::Arc::from(base));
         self
+    }
+
+    /// Conserva el nombre de la petición y resuélvelo sólo a loopback.
+    pub(crate) fn con_host_local(
+        mut self,
+        host: &str,
+        puerto: u16,
+    ) -> Result<Self, reqwest::Error> {
+        self.http = Self::builder_http(Duration::from_secs(3))
+            .no_proxy()
+            .resolve(host, ([127, 0, 0, 1], puerto).into())
+            .build()?;
+        Ok(self.con_base_de_prueba(&format!("http://{host}:{puerto}")))
     }
 
     /// N26 (I-13): ¿comparten este cliente y `otro` el mismo freno 429/418?
@@ -1262,7 +1320,6 @@ mod tests {
     fn cl189_las_rutas_crudas_frenan_y_registran_una_vez() {
         for f in ["create_listen_key", "keep_alive_listen_key", "fetch_server_time"] {
             let c = cuerpo(f);
-            assert!(antes(c, "self.freno.comprobar_ahora()?;", ".send()"), "{f} sale sin freno");
             assert!(
                 antes(c, "self.freno_de_respuesta(", "parse_reject_body("),
                 "{f} no arma el freno con su 429/418"
@@ -1271,7 +1328,12 @@ mod tests {
         for f in TRANSPORTES {
             let c = cuerpo(f);
             assert!(!c.is_empty(), "{f} no encontrado");
-            assert!(!c.contains("freno_de_respuesta(") && !c.contains(".registrar("), "{f} registra");
+            assert!(
+                !c.contains("freno_de_respuesta(")
+                    && !c.contains(".registrar(")
+                    && !c.contains(".registrar_en("),
+                "{f} registra"
+            );
         }
         assert_eq!(produccion(CLIENTE).matches("consecutive_429.fetch_add").count(), 1);
         assert_eq!(produccion(EJECUTOR).matches("consecutive_429.fetch_add").count(), 0);
@@ -1288,10 +1350,19 @@ mod tests {
     fn cl190_la_cancelacion_frena_sin_registrar() {
         let c = cuerpo("cancel_order_payload");
         assert!(
-            antes(c, "self.freno.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;", ".send()"),
+            antes(
+                c,
+                "self.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;",
+                ".send()"
+            ),
             "cancela sin freno"
         );
-        assert!(!c.contains("freno_de_respuesta(") && !c.contains(".registrar("), "registra");
+        assert!(
+            !c.contains("freno_de_respuesta(")
+                && !c.contains(".registrar(")
+                && !c.contains(".registrar_en("),
+            "registra"
+        );
     }
 
     /// RED antes de CL-199 (N25): los dos envíos de orden que leen la

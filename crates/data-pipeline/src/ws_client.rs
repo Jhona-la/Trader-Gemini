@@ -168,6 +168,7 @@ impl BinanceStreamer {
         };
 
         loop {
+            quantum_arena::freno_binance::esperar(host).await;
             let addr_now = match target_cache {
                 Some(a) => a,
                 None => {
@@ -473,7 +474,16 @@ impl BinanceStreamer {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            if let tokio_tungstenite::tungstenite::Error::Http(r) = &error {
+                                let demora =
+                                    r.headers().get("Retry-After").and_then(|v| v.to_str().ok());
+                                let _ = quantum_arena::freno_binance::avisar(
+                                    host,
+                                    r.status().as_u16(),
+                                    demora,
+                                );
+                            }
                             // Fallo TLS: la IP cacheada puede estar muerta (F2.2).
                             consecutive_failures += 1;
                             if consecutive_failures >= 3 {

@@ -111,10 +111,8 @@ pub async fn get_real_wallet_balance() -> Result<f64, String> {
     );
 
     let client = get_http_client();
-    let res = client
-        .get(&url)
-        .header("X-MBX-APIKEY", api_key)
-        .send()
+    let pedido = client.get(&url).header("X-MBX-APIKEY", api_key);
+    let res = quantum_arena::freno_binance::leer(pedido)
         .await
         .map_err(|e| format!("HTTP Error: {}", e))?;
 
@@ -204,10 +202,8 @@ pub async fn get_commission_rate(symbol: &str) -> Result<(f64, f64), String> {
     );
 
     let client = get_http_client();
-    let res = client
-        .get(&url)
-        .header("X-MBX-APIKEY", api_key)
-        .send()
+    let pedido = client.get(&url).header("X-MBX-APIKEY", api_key);
+    let res = quantum_arena::freno_binance::leer(pedido)
         .await
         .map_err(|e| format!("HTTP Error: {}", e))?;
 

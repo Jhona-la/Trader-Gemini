@@ -574,10 +574,18 @@ impl SystemDiagnostics {
         let mut ex_t0 = std::time::Instant::now();
         if usa_testnet {
             let ex_url = warmup_exchange_info_url(usa_testnet);
-            match client.get(&ex_url).send().await {
+            match quantum_arena::freno_binance::leer(client.get(&ex_url)).await {
                 Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                     Ok(ex_json) => match simbolos_trading_de_exchange_info(&ex_json) {
                         Some((st, trading)) => {
+                            if let Some(filas) = ex_json["symbols"].as_array() {
+                                quantum_arena::symbol_registry::publicar_entregas(
+                                    usa_testnet,
+                                    filas.iter().filter_map(|s| {
+                                        Some((s["symbol"].as_str()?, s["deliveryDate"].as_u64()))
+                                    }),
+                                );
+                            }
                             ex_t0 = std::time::Instant::now();
                             server_time_base_ms = st;
                             trading_testnet = Some(trading);
@@ -617,7 +625,7 @@ impl SystemDiagnostics {
                 continue;
             }
             let url = warmup_klines_url(usa_testnet, &symbol.to_uppercase(), limit);
-            match client.get(&url).send().await {
+            match quantum_arena::freno_binance::leer(client.get(&url)).await {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(json) => {
                         let ahora_ms = ahora_warmup_ms(server_time_base_ms, ex_t0);

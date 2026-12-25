@@ -5,6 +5,8 @@
 //! detect cognitive biases, and trigger Epistemic Crisis if self-deception is caught.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// Raw execution fill recorded independently from exchange WS/REST
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,127 @@ pub struct ExchangeFillRecord {
     pub fee_usd: f64,
     pub realized_pnl: f64,
     pub is_closed_position: bool,
+}
+
+impl ExchangeFillRecord {
+    fn es_finito(&self) -> bool {
+        self.price.is_finite()
+            && self.qty.is_finite()
+            && self.fee_usd.is_finite()
+            && self.realized_pnl.is_finite()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CoberturaAuditor {
+    /// Intentos acumulados. Tras el drenaje en reposo deben cuadrar con entregas y rechazos.
+    pub secuencia: u64,
+    pub aceptados: u64,
+    pub recibidos: u64,
+    pub llenos: u64,
+    pub desconectados: u64,
+    pub no_finitos: u64,
+    /// Sólo ausencias dentro del período del diario independiente.
+    pub faltan: u64,
+}
+
+pub struct EmisorAuditor {
+    salida: crossbeam_channel::Sender<(u64, ExchangeFillRecord)>,
+    secuencia: AtomicU64,
+    aceptados: AtomicU64,
+    recibidos: AtomicU64,
+    llenos: AtomicU64,
+    desconectados: AtomicU64,
+    no_finitos: AtomicU64,
+    fuera_de_ventana: AtomicU64,
+}
+
+impl EmisorAuditor {
+    pub fn enviar(&self, cierre: ExchangeFillRecord) {
+        use crossbeam_channel::TrySendError;
+        self.secuencia.fetch_add(1, Relaxed);
+        let contador = if !cierre.es_finito() {
+            &self.no_finitos
+        } else {
+            // Si dos lectores se solapan en el relevo, el orden de envío puede variar.
+            let previas = self.llenos.load(Relaxed)
+                + self.desconectados.load(Relaxed)
+                + self.no_finitos.load(Relaxed);
+            match self.salida.try_send((previas, cierre)) {
+                Ok(()) => &self.aceptados,
+                Err(TrySendError::Full(_)) => &self.llenos,
+                Err(TrySendError::Disconnected(_)) => &self.desconectados,
+            }
+        };
+        contador.fetch_add(1, Relaxed);
+    }
+
+    pub fn cobertura(&self) -> CoberturaAuditor {
+        let llenos = self.llenos.load(Relaxed);
+        let desconectados = self.desconectados.load(Relaxed);
+        let no_finitos = self.no_finitos.load(Relaxed);
+        CoberturaAuditor {
+            secuencia: self.secuencia.load(Relaxed),
+            aceptados: self.aceptados.load(Relaxed),
+            recibidos: self.recibidos.load(Relaxed),
+            llenos,
+            desconectados,
+            no_finitos,
+            faltan: (llenos + desconectados + no_finitos)
+                .saturating_sub(self.fuera_de_ventana.load(Relaxed)),
+        }
+    }
+}
+
+pub struct CanalAuditor {
+    pub emisor: Arc<EmisorAuditor>,
+    entrada: crossbeam_channel::Receiver<(u64, ExchangeFillRecord)>,
+    perdidas_previas: std::collections::VecDeque<u64>,
+    faltaban: u64,
+}
+
+impl CanalAuditor {
+    pub fn nuevo() -> Self {
+        let (salida, entrada) = crossbeam_channel::bounded(512);
+        Self {
+            emisor: Arc::new(EmisorAuditor {
+                salida,
+                secuencia: AtomicU64::new(0),
+                aceptados: AtomicU64::new(0),
+                recibidos: AtomicU64::new(0),
+                llenos: AtomicU64::new(0),
+                desconectados: AtomicU64::new(0),
+                no_finitos: AtomicU64::new(0),
+                fuera_de_ventana: AtomicU64::new(0),
+            }),
+            entrada,
+            faltaban: 0,
+            perdidas_previas: std::collections::VecDeque::with_capacity(MAX_FILLS_INDEPENDIENTES),
+        }
+    }
+
+    pub fn drenar(
+        &mut self,
+        mut registrar: impl FnMut(ExchangeFillRecord),
+    ) -> (u64, CoberturaAuditor) {
+        for (previas, cierre) in self.entrada.try_iter().take(self.entrada.len()) {
+            registrar(cierre);
+            self.emisor.recibidos.fetch_add(1, Relaxed);
+            if self.perdidas_previas.len() == MAX_FILLS_INDEPENDIENTES {
+                self.perdidas_previas.pop_front();
+            }
+            // Al rotar el diario sólo caducan los huecos anteriores al primer cierre retenido.
+            self.perdidas_previas.push_back(previas);
+            if self.perdidas_previas.len() == MAX_FILLS_INDEPENDIENTES {
+                self.emisor
+                    .fuera_de_ventana
+                    .fetch_max(self.perdidas_previas[0], Relaxed);
+            }
+        }
+        // El último rechazo no puede depender de que llegue otro cierre.
+        let actual = self.emisor.cobertura();
+        (std::mem::replace(&mut self.faltaban, actual.faltan), actual)
+    }
 }
 
 /// Independent performance metrics calculated by the Auditor
@@ -247,13 +370,14 @@ pub enum TribunalVerdict {
     CulpableRecuperable,
     CulpablePeligroso,
     AutoengañoDetectado,
+    MuestraIncompleta { faltan: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyTribunalReport {
     pub verdict: TribunalVerdict,
-    pub pnl_discrepancy_pct: f64,
-    pub sharpe_discrepancy_pct: f64,
+    pub pnl_discrepancy_pct: Option<f64>,
+    pub sharpe_discrepancy_pct: Option<f64>,
     pub justification: String,
 }
 
@@ -496,6 +620,7 @@ pub struct AuditorInterno {
     /// máximo histórico del diario de cartera) y el veto dispararía solo,
     /// sin decaer (13 → 16,9 ⇒ disc 0,231 > 0,20 vetando todas las monedas).
     fills_independientes: Vec<ExchangeFillRecord>,
+    emisor: Option<Arc<EmisorAuditor>>,
     base_capital: f64,
     pub thresholds: TribunalThresholds,
 }
@@ -505,6 +630,7 @@ impl Default for AuditorInterno {
         Self {
             fills_journal: Vec::new(),
             fills_independientes: Vec::new(),
+            emisor: None,
             // CL-15 (GLM 144): el Default NO declara capital — inventar 13.0
             // anclaría las métricas a una cuenta inexistente. Sin with_capital
             // explícito la evidencia queda sin anclar (métricas vacías,
@@ -522,11 +648,20 @@ impl AuditorInterno {
 
     pub fn with_capital(base_capital: f64) -> Self {
         Self {
-            fills_journal: Vec::new(),
-            fills_independientes: Vec::new(),
             base_capital: base_capital.max(1.0),
-            thresholds: TribunalThresholds::default(),
+            ..Self::default()
         }
+    }
+
+    pub fn observar_canal(&mut self, canal: &CanalAuditor) {
+        self.emisor.get_or_insert_with(|| Arc::clone(&canal.emisor));
+    }
+
+    pub fn cobertura(&self) -> CoberturaAuditor {
+        self.emisor
+            .as_ref()
+            .map(|e| e.cobertura())
+            .unwrap_or_default()
     }
 
     /// OLA Ω120: Builder para configurar umbrales adaptativos del Tribunal de Autoengaño
@@ -544,11 +679,7 @@ impl AuditorInterno {
 
     pub fn record_fill(&mut self, fill: ExchangeFillRecord) {
         // FIX #677: Descartar fills con flotantes no finitos
-        if !fill.price.is_finite()
-            || !fill.qty.is_finite()
-            || !fill.fee_usd.is_finite()
-            || !fill.realized_pnl.is_finite()
-        {
+        if !fill.es_finito() {
             return;
         }
         if self.fills_journal.len() >= MAX_FILLS_JOURNAL {
@@ -588,11 +719,7 @@ impl AuditorInterno {
     /// finitos (misma guarda que `record_fill`) y acota el diario en
     /// MAX_FILLS_INDEPENDIENTES con drenaje del excedente más antiguo.
     pub fn record_fill_independiente(&mut self, fill: ExchangeFillRecord) {
-        if !fill.price.is_finite()
-            || !fill.qty.is_finite()
-            || !fill.fee_usd.is_finite()
-            || !fill.realized_pnl.is_finite()
-        {
+        if !fill.es_finito() {
             return;
         }
         if self.fills_independientes.len() >= MAX_FILLS_INDEPENDIENTES {
@@ -647,7 +774,7 @@ impl AuditorInterno {
         internal_win_rate: f64,
         internal_drawdown: f64,
     ) -> Option<f64> {
-        if self.cierres_independientes() < MIN_FILLS_SOMBRA {
+        if self.cobertura().faltan != 0 || self.cierres_independientes() < MIN_FILLS_SOMBRA {
             return None;
         }
         let independent = VerificadorResultados::compute_metrics_with_capital(
@@ -673,6 +800,13 @@ impl AuditorInterno {
     /// F412/F413/F271: métricas reconstruidas del canal independiente (host).
     /// Sólo telemetría/contratos: el veto usa `compute_internal_discrepancy_evidenciada`.
     pub fn compute_independent_metrics_from_host(&self) -> IndependentMetrics {
+        if self.cobertura().faltan != 0 {
+            return IndependentMetrics {
+                calculated_sharpe: f64::NAN,
+                calculated_max_drawdown: f64::NAN,
+                calculated_win_rate: f64::NAN,
+            };
+        }
         VerificadorResultados::compute_metrics_with_capital(
             &self.fills_independientes,
             self.base_capital,
@@ -708,6 +842,9 @@ impl AuditorInterno {
     /// `None` (no se publica) si: el claim interno no es finito, o no hay
     /// `MIN_FILLS_SOMBRA` cierres en el canal independiente.
     pub fn sombra_wr_disc(&self, internal_wr: f64) -> Option<SombraWr> {
+        if self.cobertura().faltan != 0 {
+            return None;
+        }
         let wr_interno = if internal_wr.is_finite() {
             internal_wr.clamp(0.0, 1.0)
         } else {
@@ -746,7 +883,9 @@ impl AuditorInterno {
     /// `None` si: la fricción modelada no es finita o es negativa, o hay
     /// menos de `MIN_FILLS_SOMBRA` fills con nocional finito > 0 y fee finito.
     pub fn sombra_friccion_bp(&self, friccion_modelada_bp: f64) -> Option<SombraFriccion> {
-        if !(friccion_modelada_bp.is_finite() && friccion_modelada_bp >= 0.0) {
+        if self.cobertura().faltan != 0
+            || !(friccion_modelada_bp.is_finite() && friccion_modelada_bp >= 0.0)
+        {
             return None;
         }
         let mut deltas: Vec<f64> = Vec::with_capacity(self.fills_independientes.len());
@@ -785,6 +924,15 @@ impl AuditorInterno {
         internal_win_rate: f64,
         internal_drawdown: f64,
     ) -> DailyTribunalReport {
+        let faltan = self.cobertura().faltan;
+        if faltan != 0 {
+            return DailyTribunalReport {
+                verdict: TribunalVerdict::MuestraIncompleta { faltan },
+                pnl_discrepancy_pct: None,
+                sharpe_discrepancy_pct: None,
+                justification: format!("muestra incompleta ({faltan} sin entregar)"),
+            };
+        }
         let safe_sharpe = if internal_sharpe.is_finite() {
             internal_sharpe
         } else {
@@ -792,7 +940,11 @@ impl AuditorInterno {
         };
 
         let independent = VerificadorResultados::compute_metrics_with_capital(
-            &self.fills_journal,
+            if self.emisor.is_some() {
+                &self.fills_independientes
+            } else {
+                &self.fills_journal
+            },
             self.base_capital,
         );
 
@@ -807,8 +959,8 @@ impl AuditorInterno {
 
         DailyTribunalReport {
             verdict,
-            pnl_discrepancy_pct: wr_disc,
-            sharpe_discrepancy_pct: sharpe_disc,
+            pnl_discrepancy_pct: Some(wr_disc),
+            sharpe_discrepancy_pct: Some(sharpe_disc),
             justification: format!(
                 "Max discrepancy: {:.2}%. Internal Sharpe={:.2} vs Indep={:.2}",
                 max_disc * 100.0,

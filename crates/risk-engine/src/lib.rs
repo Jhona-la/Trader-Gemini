@@ -198,9 +198,8 @@ use std::sync::atomic::Ordering;
 /// RSK-01 (2026-11-01) — tasa de margen de mantenimiento de la guarda de
 /// liquidación F1-088 (`L · (SL + f + mmr) < 1`).
 ///
-/// Nadie escribe todavía la tasa medida (no se consulta
-/// `/fapi/v1/leverageBracket`), y la guarda leía un 1 % fijo para todo
-/// símbolo. En el primer tramo de Binance USDⓈ-M la tasa es ≈ 1/(2·L_max):
+/// Aproximación de respaldo si falta la tabla de la cuenta. En el primer
+/// tramo de Binance USDⓈ-M la tasa es ≈ 1/(2·L_max):
 /// 0,4 % a 125×, 1 % a 50×, 2,5 % a 20×. Con el 1 % fijo, una sonda a 20×
 /// con stop del 3 % en un símbolo de 20× quedaba liquidada antes del stop.
 ///
@@ -209,8 +208,7 @@ use std::sync::atomic::Ordering;
 ///   para L_max ≥ 50 y más estricta por debajo.
 /// - Con L_max no finito o ≤ 1, el techo del intervalo.
 ///
-/// Sólo puede endurecer la guarda frente al literal anterior. El arreglo
-/// completo es publicar por moneda la tasa del tramo vigente.
+/// La tasa de un tramo conocido no pasa por este recorte.
 pub fn tasa_mantenimiento_efectiva(medida: Option<f64>, max_leverage: f64) -> f64 {
     const TASA_MIN: f64 = 0.001;
     const TASA_MAX: f64 = 0.05;
@@ -1959,14 +1957,40 @@ impl RiskEngine {
         // endpoint.
         // F1-088 (Ola Ω192): Tasa de margen de mantenimiento del símbolo (MMR)
         // y distancia física total al stop con fricción y colchón de liquidación.
-        // RSK-01: la tasa es de la moneda (sin caer a la clave global) y, sin
-        // dato medido, sigue al apalancamiento máximo del símbolo.
-        let mmr_spec = tasa_mantenimiento_efectiva(
-            arena
-                .registry
-                .get_for_coin_strict(coin_id, "maintenance_margin_rate"),
-            max_exchange_leverage,
-        );
+        // El techo inicial usa el mínimo ejecutable. Se vuelve a medir tras los rescates.
+        let tablas = arena.tramos_mantenimiento.load();
+        let tramos = tablas.as_ref().and_then(|t| {
+            t.get(&spec.symbol)
+                .or_else(|| t.get(&spec.symbol.to_ascii_uppercase()))
+        });
+        let abierto = if tramos.is_some() {
+            coin.positions
+                .slots()
+                .into_iter()
+                .filter(|p| p.is_open())
+                .map(|p| p.quantity.load(Ordering::Relaxed).abs() * current_price)
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        let tasa = |nuevo: f64| match tramos {
+            Some(t) => quantum_arena::mantenimiento::tramo(t, abierto + nuevo)
+                .map_or(f64::INFINITY, |t| t.tasa),
+            None => tasa_mantenimiento_efectiva(
+                arena
+                    .registry
+                    .get_for_coin_strict(coin_id, "maintenance_margin_rate"),
+                max_exchange_leverage,
+            ),
+        };
+        let nocional_minimo = crate::capital_regime::nocional_minimo_ejecutable(
+            dynamic_min_notional + 0.1,
+            spec.step_size,
+            spec.min_qty,
+            current_price,
+        )
+        .unwrap_or(dynamic_min_notional + 0.1);
+        let mmr_spec = tasa(nocional_minimo);
         let dist_stop_full = expected_loss + friccion_total + mmr_spec;
         if dist_stop_full >= 1.0 {
             return rej(REJ_TARGET_GEOMETRY);
@@ -2214,21 +2238,6 @@ impl RiskEngine {
         let micro_fee_ceiling = crate::capital_regime::resolve_micro_max_fee_pct(arena, coin_id);
         let max_fee_limit =
             crate::capital_regime::lerp(max_acceptable_fee_pct, micro_fee_ceiling, micro_w_alloc);
-        let dynamic_min_notional = crate::capital_regime::effective_min_notional(spec.min_notional);
-        // Revisión del PR #61 (F1): la orden mínima que de verdad sale es la
-        // del LOTE, el menor múltiplo de `stepSize` con `qty ≥ minQty` y un
-        // nocional de al menos el mínimo más su margen de 0,10 USD (FASE 3),
-        // al precio actual. Con lote grueso es mayor que el nocional mínimo
-        // (BNB a 600 con paso 0,01: 6 USD, no 5,10): la viabilidad, el rescate
-        // y el tope de la sonda razonan con ella. Sin paso o precio
-        // utilizables queda el nocional mínimo de antes.
-        let nocional_minimo = crate::capital_regime::nocional_minimo_ejecutable(
-            dynamic_min_notional + 0.1,
-            spec.step_size,
-            spec.min_qty,
-            current_price,
-        )
-        .unwrap_or(dynamic_min_notional + 0.1);
 
         // D-750 — PISO DE VIABILIDAD DERIVADO, Y RECHAZO SI NO CABE.
         //
@@ -2768,6 +2777,11 @@ impl RiskEngine {
         // Si el stop loss más la fricción queda a o más allá de la distancia de liquidación,
         // el exchange liquida la posición antes de ejecutar el SL, causando pérdida del 100%
         // de colateral más comisión de liquidación mientras el registro modelaría un SL ficticio.
+        let dist_stop_full = if tramos.is_some() {
+            expected_loss + friccion_total + tasa(final_margin * dynamic_leverage)
+        } else {
+            dist_stop_full
+        };
         if dynamic_leverage * dist_stop_full >= 1.0 {
             return rej(REJ_TARGET_GEOMETRY);
         }

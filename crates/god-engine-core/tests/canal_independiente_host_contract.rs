@@ -31,6 +31,110 @@ fn fill(ts_ns: u64, pnl: f64, fee: f64) -> ExchangeFillRecord {
 }
 
 #[test]
+fn arranque_auditor_pierde_la_peor_ejecucion_al_final_de_la_rafaga() {
+    use audit_engine::auditor_interno::{CanalAuditor, TribunalVerdict};
+    let mut core = GodEngineCore::new(GlobalArena::build_in_own_stack(100.0));
+    let mut canal = CanalAuditor::nuevo();
+    for i in 1..=512 {
+        canal.emisor.enviar(fill(i, 0.01, 0.0));
+    }
+    canal.emisor.enviar(fill(513, -90.0, 0.0));
+    // No hay envío 514 que pueda avisar del hueco.
+    let aviso = core.drenar_auditor(&mut canal);
+    let auditor = &core.auditor_interno;
+    let informe = auditor.verify_internal_claims(0.0, 1.0, 0.0);
+    assert!(informe.justification.contains("muestra incompleta"));
+    assert_eq!(
+        informe.verdict,
+        TribunalVerdict::MuestraIncompleta { faltan: 1 }
+    );
+    assert!(informe.pnl_discrepancy_pct.is_none() && informe.sharpe_discrepancy_pct.is_none());
+    let c = auditor.cobertura();
+    assert_eq!(aviso, Some(c));
+    assert_eq!(
+        (c.secuencia, c.aceptados, c.recibidos, c.llenos),
+        (513, 512, 512, 1)
+    );
+    assert_eq!(auditor.fills_independientes_len(), 512);
+    assert!(
+        auditor
+            .compute_internal_discrepancy_evidenciada(0.0, 1.0, 0.0)
+            .is_none()
+    );
+    assert!(auditor.sombra_wr_disc(1.0).is_none());
+    assert!(auditor.sombra_friccion_bp(1.0).is_none());
+
+    let emisor = canal.emisor.clone();
+    drop(canal);
+    emisor.enviar(fill(514, -1.0, 0.0));
+    let mut invalido = fill(515, 1.0, 0.0);
+    invalido.qty = f64::NAN;
+    emisor.enviar(invalido);
+    let c = auditor.cobertura();
+    assert_eq!(
+        (c.secuencia, c.desconectados, c.no_finitos, c.faltan),
+        (515, 1, 1, 3)
+    );
+    assert_eq!(
+        c.secuencia,
+        c.aceptados + c.llenos + c.desconectados + c.no_finitos
+    );
+    assert_eq!(c.aceptados, c.recibidos);
+    assert_eq!(
+        auditor.verify_internal_claims(0.0, 1.0, 0.0).verdict,
+        TribunalVerdict::MuestraIncompleta { faltan: 3 }
+    );
+}
+
+#[test]
+fn arranque_auditor_retira_notas_previas_y_recupera_solo_una_ventana_limpia() {
+    use audit_engine::auditor_interno::CanalAuditor;
+    let mut core = GodEngineCore::new(GlobalArena::build_in_own_stack(100.0));
+    let mut canal = CanalAuditor::nuevo();
+    for i in 0..MIN_FILLS_SOMBRA {
+        canal.emisor.enviar(fill(i as u64, 0.01, 0.0));
+    }
+    assert!(core.drenar_auditor(&mut canal).is_none());
+    core.publicar_discrepancia_auditor(0, 0.5);
+    core.publicar_sombras_auditor(1, 0.5);
+    let claves = [(0, "internal_discrepancy"), (1, "sombra_wr_disc_n")];
+    for (moneda, clave) in claves {
+        assert!(
+            core.arena
+                .registry
+                .get_for_coin_strict_or(moneda, clave, f64::NAN)
+                .is_finite()
+        );
+    }
+    canal.emisor.enviar(fill(100, f64::NAN, 0.0));
+    assert_eq!(core.drenar_auditor(&mut canal).unwrap().faltan, 1);
+    for (moneda, clave) in claves {
+        assert!(
+            core.arena
+                .registry
+                .get_for_coin_strict_or(moneda, clave, f64::NAN)
+                .is_nan()
+        );
+    }
+    for i in 1..=MAX_FILLS_INDEPENDIENTES + 1 {
+        canal.emisor.enviar(fill(100 + i as u64, 0.01, 0.0));
+        assert!(core.drenar_auditor(&mut canal).is_none());
+        assert_eq!(
+            core.auditor_interno.cobertura().faltan > 0,
+            i < MAX_FILLS_INDEPENDIENTES
+        );
+    }
+    assert!(core.auditor_interno.sombra_wr_disc(0.5).is_some());
+    let informe = core.auditor_interno.verify_internal_claims(0.0, 1.0, 0.0);
+    assert_eq!(informe.pnl_discrepancy_pct, Some(0.0));
+    assert_eq!(core.auditor_interno.cobertura().no_finitos, 1);
+    assert_eq!(
+        core.auditor_interno.fills_independientes_len(),
+        MAX_FILLS_INDEPENDIENTES
+    );
+}
+
+#[test]
 fn sin_canal_host_la_puerta_no_dispara() {
     let arena = GlobalArena::build_in_own_stack(13.0);
     let core = GodEngineCore::new(arena);

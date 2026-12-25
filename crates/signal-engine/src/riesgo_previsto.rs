@@ -201,6 +201,15 @@ fn propias(v: &Velas) -> Option<[f64; PROPIAS]> {
     {
         return None;
     }
+    // Una vela que falta no es una hora quieta: contada como cero, baja la previsión. Ninguna del último
+    // día (25, para tener sus 24 pasos) y no más de una de cada 24 en las ventanas largas.
+    let faltan = |k: usize| {
+        let falta = |t: usize| todas[..4].iter().any(|x| !x[t].is_finite());
+        (HORAS - k..HORAS).filter(|&t| falta(t)).count()
+    };
+    if faltan(25) > 0 || [72, 168, 720].iter().any(|&k| 24 * faltan(k) > k) {
+        return None;
+    }
     let paso = |t: usize| {
         let r = if t == 0 {
             0.0
@@ -405,6 +414,45 @@ mod tests {
         v[0].prima = &m[0][4][1..];
         assert!(prevision(&v, 0)[0].is_none(), "una serie corta");
         assert!(prevision(&[], 0).is_empty());
+    }
+
+    /// Una vela que falta no es una hora quieta: contarla como cero baja la previsión justo después de
+    /// un corte, que es cuando más se mueve el precio.
+    #[test]
+    fn un_hueco_reciente_no_es_calma() {
+        let entero = mercado(2);
+        let quita = |t: usize| {
+            let mut m = entero.clone();
+            m[0][..4].iter_mut().for_each(|serie| serie[t] = f64::NAN);
+            prevision(&velas(&m), 0)
+        };
+        for t in [HORAS - 2, HORAS - 5, HORAS - 25] {
+            let p = quita(t);
+            assert!(p[0].is_none(), "falta la vela {t} y da {:?}", p[0]);
+            assert!(p[1].is_some(), "la otra moneda no tiene la culpa");
+        }
+        // en las ventanas largas una vela suelta no cambia nada: menos de un 3 %
+        let (antes, p) = (prevision(&velas(&entero), 0)[0].unwrap(), quita(HORAS - 60));
+        let p = p[0].expect("un hueco de hace dos días no calla a la moneda");
+        assert!(
+            (0..3).all(|h| (p[h] / antes[h] - 1.0).abs() < 0.03),
+            "{antes:?} {p:?}"
+        );
+    }
+
+    /// Un corte largo dentro de la semana o del mes tampoco pasa por calma.
+    #[test]
+    fn un_corte_largo_calla_a_la_moneda() {
+        for (desde, cuantas) in [(60, 5), (160, 9), (700, 32)] {
+            let mut m = mercado(1);
+            for serie in &mut m[0][..4] {
+                serie[HORAS - desde..][..cuantas].fill(f64::NAN);
+            }
+            assert!(
+                prevision(&velas(&m), 0)[0].is_none(),
+                "{cuantas} velas desde hace {desde}"
+            );
+        }
     }
 
     /// Lunes 5 de enero de 1970, última vela la de las 3: cierra a las 4.

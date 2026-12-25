@@ -518,8 +518,38 @@ pub struct CuentaCartera {
     pub posiciones: Option<Vec<PosicionCartera>>,
     pub available_balance: Option<f64>,
     pub total_margin_balance: Option<f64>,
+    pub margen_holgado: bool,
     pub total_wallet_balance: Option<f64>,
     pub multi_assets_margin: Option<bool>,
+}
+
+// Criterio local de rearme. Una cartera sana no acredita el colateral de una pierna aislada.
+fn margen_holgado(cuenta: &serde_json::Value) -> bool {
+    let dato = |campo: &str| numero_cuenta(cuenta.get(campo)).filter(|v| v.is_finite());
+    let (Some(saldo), Some(minimo), Some(libre)) = (
+        dato("totalMarginBalance"),
+        dato("totalMaintMargin"),
+        dato("availableBalance"),
+    ) else {
+        return false;
+    };
+    if saldo <= 0.0 || minimo < 0.0 || saldo < 2.0 * minimo || libre < 0.2 * saldo {
+        return false;
+    }
+    let multi = cuenta["multiAssetsMargin"].as_bool() == Some(true);
+    cuenta["positions"].as_array().is_some_and(|filas| {
+        filas
+            .iter()
+            .all(|p| match numero_cuenta(p.get("positionAmt")) {
+                Some(0.0) => true,
+                Some(q) if q.is_finite() => {
+                    minimo > 0.0
+                        && p["isolated"] == false
+                        && (multi || p["symbol"].as_str().is_some_and(|s| s.ends_with("USDT")))
+                }
+                _ => false,
+            })
+    })
 }
 
 fn texto_o_numero(v: Option<&serde_json::Value>) -> Option<String> {
@@ -605,6 +635,7 @@ pub fn parse_account_cartera(text: &str) -> Result<CuentaCartera, String> {
         posiciones,
         available_balance: finito(numero_cuenta(account.get("availableBalance"))),
         total_margin_balance: finito(numero_cuenta(account.get("totalMarginBalance"))),
+        margen_holgado: margen_holgado(&account),
         total_wallet_balance: finito(numero_cuenta(account.get("totalWalletBalance"))),
         multi_assets_margin: account.get("multiAssetsMargin").and_then(|v| v.as_bool()),
     })

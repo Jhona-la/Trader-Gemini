@@ -2548,3 +2548,32 @@ fn cartera_f2_casos_limite_entre_la_lectura_y_el_stream() {
     ])
     .disponible_cuadra());
 }
+
+#[test]
+fn margen_f2_restaura_capital_solo_tras_dos_cortes_admitidos() {
+    let p = Arc::new(PuenteCuenta::new());
+    p.activar_uso_cartera();
+    p.activar_cartera_v5();
+    let ex = OrderExecutor::new(String::new(), "offline-contract".into(), true);
+    let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
+        ex.client().clone(),
+        ex.registry(),
+    )
+    .with_puente(Arc::clone(&p));
+    flujo.primer_socket_abierto();
+    let cat = catalogo(false);
+    let saldo = || p.con_capital_cartera(&cat, |_, _, capital| capital.is_some());
+    let foto = |corte| {
+        let mut cuerpo = cuenta_en_corte(&leer(50.0, 0.0, false, true, Some(50.0), 0.0), corte);
+        cuerpo["totalMaintMargin"] = json!(0);
+        recibir(&p, 0, &cuerpo, corte).unwrap();
+    };
+    foto(MARCA);
+    assert!(saldo());
+    flujo.dispatch(br#"{"e":"MARGIN_CALL","E":1001}"#);
+    assert!(!saldo() && p.cartera_necesita_resincronizar());
+    foto(MARCA + 2);
+    assert!(!saldo() && p.cartera_necesita_resincronizar());
+    foto(MARCA + 3);
+    assert!(saldo() && !p.cartera_necesita_resincronizar());
+}

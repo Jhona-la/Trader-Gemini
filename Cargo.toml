@@ -117,6 +117,10 @@ name = "model_manifest"
 path = "src/bin/model_manifest.rs"
 
 [[bin]]
+name = "seis_reentrena"
+path = "src/bin/seis_reentrena.rs"
+
+[[bin]]
 name = "dataset_admission"
 path = "src/bin/dataset_admission.rs"
 

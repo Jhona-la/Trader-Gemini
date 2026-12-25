@@ -248,6 +248,75 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// V4B: el streamer aún no abrió un socket propio.
 const SIN_SOCKET: u64 = u64::MAX;
 
+// Sólo para un frame que ya se iba a descartar. Recupera la identidad
+// utilizable sin introducir una ejecución incompleta en la contabilidad.
+fn cierre_ilegible(text: &str, pendientes: &crate::purga_pendiente::PurgasPendientes) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        let o = &v["o"];
+        if let (Some("FILLED"), Some(s)) = (o["X"].as_str(), o["s"].as_str()) {
+            if !s.trim().is_empty() && crate::reparto::del_bot(s) {
+                pendientes.revisar(
+                    s,
+                    lado_cerrado(
+                        o["ps"].as_str().unwrap_or_default(),
+                        o["S"].as_str().unwrap_or_default(),
+                        o["R"].as_bool().unwrap_or(false),
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn lado_cerrado(ps: &str, lado: &str, reducir: bool) -> Option<bool> {
+    match (ps, lado) {
+        ("LONG", "SELL") => Some(true),
+        ("SHORT", "BUY") => Some(false),
+        ("BOTH", "SELL") if reducir => Some(true),
+        ("BOTH", "BUY") if reducir => Some(false),
+        _ => None,
+    }
+}
+
+/// El alta ALGO no conserva una pareja de IDs nativos propios. Un nombre,
+/// incluso en el registro, no acredita propiedad. Sólo el vigilante conoce
+/// las posiciones que siguen vivas. Devuelve si hay que adelantar su lectura.
+fn revisar_hermana(
+    u: &TradeUpdate,
+    nuevo: bool,
+    reduce_only: bool,
+    pendientes: &crate::purga_pendiente::PurgasPendientes,
+) -> bool {
+    if u.status != OrderStatus::Filled {
+        // Una GTX parcial puede necesitar reajuste, nunca retirar el stop.
+        return u.client_order_id.starts_with("wdTP_GTX_")
+            && (nuevo || !u.status.is_active())
+            && crate::executor::objetivo_paciente_activo();
+    }
+    // El registro deduplica sólo fills valorados con ambos IDs.
+    if !nuevo
+        && u.order_id != 0
+        && u.trade_id != 0
+        && u.last_filled_qty.is_finite()
+        && u.last_filled_qty > 0.0
+        && u.last_filled_price.is_finite()
+        && u.last_filled_price > 0.0
+        && u.commission.is_finite()
+    {
+        return false;
+    }
+    if u.symbol.trim().is_empty() {
+        return true;
+    }
+    let ps = u.position_side.as_str();
+    let lado = u.side.as_str();
+    if !reduce_only && matches!((ps, lado), ("LONG", "BUY") | ("SHORT", "SELL")) {
+        return false;
+    }
+    pendientes.revisar(&u.symbol, lado_cerrado(ps, lado, reduce_only));
+    true
+}
+
 /// F1.6: stream privado. `start()` es infinito (diseñado para tokio::spawn).
 pub struct UserDataStreamer {
     client: BinanceClient,
@@ -258,7 +327,6 @@ pub struct UserDataStreamer {
     puente: Arc<crate::puente_cuenta::PuenteCuenta>,
     /// Era del puente con la que nació este streamer (cuenta).
     era: u64,
-    api_secret: Option<String>,
     expired_flag: Arc<AtomicBool>,
     arena: Option<Arc<quantum_arena::GlobalArena>>,
     catalogo: Option<Arc<std::sync::Mutex<crate::colateral_index::CatalogoColateral>>>,
@@ -279,7 +347,6 @@ impl UserDataStreamer {
             sink: Arc::new(NoopSink),
             puente: Arc::new(crate::puente_cuenta::PuenteCuenta::new()),
             era: 1,
-            api_secret: None,
             expired_flag: Arc::new(AtomicBool::new(false)),
             arena: None,
             catalogo: None,
@@ -292,11 +359,6 @@ impl UserDataStreamer {
     /// llamador conserva el Arc y lo activa al reemplazar este streamer).
     pub fn with_shutdown(mut self, flag: Arc<AtomicBool>) -> Self {
         self.shutdown = Some(flag);
-        self
-    }
-
-    pub fn with_api_secret(mut self, api_secret: impl Into<String>) -> Self {
-        self.api_secret = Some(api_secret.into());
         self
     }
 
@@ -409,6 +471,8 @@ impl UserDataStreamer {
             };
 
             println!("🔌 [USER-STREAM] Conectando a {}", ws_url);
+            let Some(host) = url.host_str() else { return };
+            quantum_arena::freno_binance::esperar(host).await;
             let (_write, mut reader) = match connect_async(url.as_str()).await {
                 Ok((stream, _)) => {
                     println!("✅ [USER-STREAM] Conectado. Escuchando fills y updates de cuenta.");
@@ -431,7 +495,8 @@ impl UserDataStreamer {
                 }
                 Err(e) => {
                     // I-11: un 429/418 al abrir el WS trae Retry-After.
-                    let pausa = espera.fallo(crate::reconexion_ws::espera_pedida_por_error(&e));
+                    let pausa =
+                        espera.fallo(crate::reconexion_ws::espera_pedida_por_error(host, &e));
                     println!(
                         "⚠️ [USER-STREAM] Conexión falló: {}; reintentando en {}ms...",
                         e,
@@ -631,6 +696,23 @@ impl UserDataStreamer {
         };
         match ev.e.as_str() {
             "ORDER_TRADE_UPDATE" => self.on_order_trade_update(text),
+            "MARGIN_CALL" => {
+                let aviso = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+                let hora = aviso["E"].as_u64();
+                let socket = match origen_reader
+                    .map_or_else(|| self.socket.load(Ordering::Acquire), |r| r.partes().3)
+                {
+                    SIN_SOCKET => self.puente.socket(),
+                    s => s,
+                };
+                if self.puente.aviso_margen(self.era, socket, hora) {
+                    let piernas = aviso["p"].as_array().map_or(0, Vec::len);
+                    eprintln!(
+                        "[MARGIN_CALL] E={} posiciones={piernas} entradas suspendidas",
+                        aviso["E"]
+                    );
+                }
+            }
             "ACCOUNT_UPDATE" => {
                 if let Some(captura) = captura {
                     captura.registrar(text);
@@ -672,6 +754,9 @@ impl UserDataStreamer {
             String::new()
         };
         let symbol = pick(&["s", "symbol"]);
+        if !crate::reparto::del_bot(&symbol) {
+            return;
+        }
         let client_algo_id = pick(&["caid", "clientAlgoId", "c"]);
         let order_type = pick(&["o", "orderType"]);
         let algo_status = pick(&["X", "algoStatus"]);
@@ -809,6 +894,8 @@ impl UserDataStreamer {
             o: OrderPayload,
         }
         let Ok(ev) = serde_json::from_str::<Event>(text) else {
+            cierre_ilegible(text, &crate::purga_pendiente::PURGAS_PENDIENTES);
+            quantum_arena::protection_health::mark_dirty();
             return;
         };
         let o = ev.o;
@@ -849,10 +936,14 @@ impl UserDataStreamer {
         // descartarse, contado. Ausente sigue valiendo 0.0: es el `default` de siempre.
         let Some(last_filled_price_f64) = numero_o_ausente(o.last_filled_price.as_ref()) else {
             EVENTOS_CON_IMPORTE_ILEGIBLE.fetch_add(1, Ordering::Relaxed);
+            cierre_ilegible(text, &crate::purga_pendiente::PURGAS_PENDIENTES);
+            quantum_arena::protection_health::mark_dirty();
             return;
         };
         let Some(rp_f64) = numero_o_ausente(o.realized_profit.as_ref()) else {
             EVENTOS_CON_IMPORTE_ILEGIBLE.fetch_add(1, Ordering::Relaxed);
+            cierre_ilegible(text, &crate::purga_pendiente::PURGAS_PENDIENTES);
+            quantum_arena::protection_health::mark_dirty();
             return;
         };
         let update = TradeUpdate {
@@ -898,6 +989,11 @@ impl UserDataStreamer {
                 rp: crate::importe_venue::importe_venue(o.realized_profit.as_ref()),
             };
             crate::fuente_fills::encolar(fill);
+        }
+        // El certificado de cuenta y los cargos nativos conservan todos los fills.
+        // Sólo las órdenes propias llegan al registro, Kelly, reservas y cancelación OCO.
+        if !crate::reparto::del_bot(&update.symbol) {
+            return;
         }
         // V4J (punto 2): la comision para el libro. `N` explicito de otro activo: atribuida sin
         // restar del USDT. `n` ausente o ilegible: desconocida. Sin `N`, la convencion de V4I
@@ -1189,121 +1285,13 @@ impl UserDataStreamer {
             }
         }
 
-        // K-04 / R3.1 / D-179: Motor de cancelación automática de pierna hermana OCO
-        // Soporta tanto identificadores estándar (_TP, _SL) como variantes con retry (_TPR, _SLR).
-        // Cancela todas las variantes de la pierna hermana para evitar dobles ejecuciones u órdenes huérfanas.
-        //
-        // MOD1/4-006 (INFORME-14): las piernas hermana son órdenes ALGO — viven
-        // en DELETE /fapi/v1/algoOrder por clientAlgoId, NO en /fapi/v1/order.
-        // El DELETE legacy devolvía "order does not exist" sin tocar el trigger:
-        // el SL quedaba ARMADO hasta 60s tras un TP lleno. Ahora se firma el
-        // mismo esquema de payload que place_algo_leg/cancel_algo_order del
-        // executor (symbol + clientAlgoId + timestamp + HMAC). Si el DELETE
-        // falla, se marca protection_dirty: la hermana la purga/re-bracketea el
-        // watchdog B2.6 en ≤5s — resolución confirmada por el exchange, no por
-        // este log.
-        // El stop puede dejar una GTX regular viva. Cerrar la admisión del
-        // símbolo hasta purgar con posición plana, incluso si el DELETE falla.
-        let stop = update.status == OrderStatus::Filled
-            && close_kind == Some("SL")
-            && matches!(
-                (update.position_side.as_str(), update.side.as_str()),
-                ("LONG" | "BOTH", "SELL") | ("SHORT" | "BOTH", "BUY")
-            );
-        if (stop || update.client_order_id.starts_with("wdTP_GTX_"))
-            && crate::executor::objetivo_paciente_activo()
-        {
-            if stop {
-                crate::purga_pendiente::PURGAS_PENDIENTES
-                    .anotar(&update.symbol, update.side == "SELL");
-            }
-            // Un fill de una GTX por sí solo no permite retirar el stop.
-            if new_fill || !update.status.is_active() {
-                quantum_arena::protection_health::mark_dirty();
-            }
-        } else if update.status == OrderStatus::Filled {
-            // D-706 (DÉCIMA OLA · auditoría integral): las piernas que coloca el
-            // watchdog de protección se llaman `wdTP_*` / `wdSL_*`, que no
-            // terminan en `_TP` ni `_SL`: para ellas la lista quedaba VACÍA y ni
-            // se intentaba cancelar la hermana.
-            let coid = update.client_order_id.as_str();
-            let sister_candidates = if let Some(base) = coid.strip_suffix("_TPR") {
-                vec![format!("{}_SL", base), format!("{}_SLR", base)]
-            } else if let Some(base) = coid.strip_suffix("_TP") {
-                vec![format!("{}_SL", base), format!("{}_SLR", base)]
-            } else if let Some(base) = coid.strip_suffix("_SLR") {
-                vec![format!("{}_TP", base), format!("{}_TPR", base)]
-            } else if let Some(base) = coid.strip_suffix("_SL") {
-                vec![format!("{}_TP", base), format!("{}_TPR", base)]
-            } else if let Some(base) = coid.strip_prefix("wdTP_") {
-                vec![format!("wdSL_{}", base)]
-            } else if let Some(base) = coid.strip_prefix("wdSL_") {
-                vec![format!("wdTP_{}", base)]
-            } else {
-                Vec::new()
-            };
-
-            if !sister_candidates.is_empty() {
-                if let Some(ref secret) = self.api_secret {
-                    let client = self.client.clone();
-                    let symbol = update.symbol.clone();
-                    let secret = secret.clone();
-                    let filled_id = update.client_order_id.clone();
-                    let arena_clone = self.arena.clone();
-                    tokio::spawn(async move {
-                        for sister_id in sister_candidates {
-                            let ts = crate::executor::current_synced_timestamp_ms(
-                                arena_clone.as_deref(),
-                            );
-                            // D-706: las piernas del bracket son órdenes ALGO desde
-                            // la migración por el error -4120 (OCO-F5): se crean
-                            // con POST /fapi/v1/algoOrder y se cancelan con DELETE
-                            // /fapi/v1/algoOrder. Este motor seguía emitiendo
-                            // DELETE /fapi/v1/order?origClientOrderId=…, que el
-                            // exchange rechaza con -2011 («order does not exist»),
-                            // y el log lo enterraba como «ya resuelta»: la pierna
-                            // hermana sobrevivía hasta la purga del watchdog.
-                            // Es la vía rápida; la purga por `algoId` (D-698)
-                            // sigue siendo la red de seguridad.
-                            let mut buf = crate::client::ZeroAllocBuffer::new();
-                            buf.push_str(client.get_base_url());
-                            buf.push_str("/fapi/v1/algoOrder?");
-                            let payload_start = buf.as_str().len();
-                            buf.push_str("symbol=");
-                            buf.push_str(&symbol);
-                            buf.push_str("&clientAlgoId=");
-                            buf.push_str(&sister_id);
-                            buf.push_str("&timestamp=");
-                            buf.push_u64(ts);
-
-                            let mut sig_buf = [0u8; 64];
-                            let payload = &buf.as_str()[payload_start..];
-                            crate::binance_api::sign_payload_to_buffer(
-                                payload,
-                                &secret,
-                                &mut sig_buf,
-                            );
-                            let sig = unsafe { std::str::from_utf8_unchecked(&sig_buf) };
-                            buf.push_str("&signature=");
-                            buf.push_str(sig);
-
-                            match client.cancel_order_payload(buf.as_str()).await {
-                                Ok(_) => println!("🎯 [OCO MOTOR] Pierna hermana ALGO {} cancelada exitosamente tras fill de {}.", sister_id, filled_id),
-                                Err(e) => {
-                                    // La hermana puede seguir ARMADA en el
-                                    // exchange: marcar protection_dirty para que
-                                    // el watchdog B2.6 la purgue en ≤5s.
-                                    quantum_arena::protection_health::mark_dirty();
-                                    println!(
-                                        "ℹ️ [OCO MOTOR] Pierna hermana ALGO {} no cancelada ({}): protection_dirty marcado — el watchdog la resuelve en ≤5s.",
-                                        sister_id, e
-                                    );
-                                }
-                            }
-                        }
-                    });
-                }
-            }
+        if revisar_hermana(
+            &update,
+            new_fill,
+            o.reduce_only,
+            &crate::purga_pendiente::PURGAS_PENDIENTES,
+        ) {
+            quantum_arena::protection_health::mark_dirty();
         }
     }
 
@@ -1363,7 +1351,7 @@ impl UserDataStreamer {
             transaction_time: Option<u64>,
             a: AccountData,
         }
-        let ev = match serde_json::from_str::<Event>(text) {
+        let mut ev = match serde_json::from_str::<Event>(text) {
             Ok(ev) => ev,
             Err(e) => {
                 // V3 (P1.3): un ACCOUNT_UPDATE ilegible es evidencia perdida:
@@ -1527,6 +1515,12 @@ impl UserDataStreamer {
                 .observar_cartera_stream(self.era, socket_cartera, &evento_cartera);
         }
 
+        // Ambos cálculos de equity necesitan incluso las pérdidas de posiciones ajenas.
+        // Filtrar sólo la vista operativa, antes de purgar protecciones o avisar al host.
+        if crate::reparto::activo() {
+            ev.a.positions
+                .retain(|p| crate::reparto::del_bot(&p.symbol));
+        }
         if !ev.a.positions.is_empty() {
             if crate::executor::objetivo_paciente_activo() {
                 // También hay reducciones manuales y liquidaciones sin fill propio.
@@ -1847,6 +1841,27 @@ mod pruebas_vinculo_orden_algo {
     }
 
     #[test]
+    fn reparto_solo_vincula_algos_propias() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(Captura::default());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                Arc::new(OrderRegistry::new()),
+            )
+            .with_sink(sink.clone());
+            for simbolo in ["ETHUSDT", "BTCUSDT"] {
+                let ev = serde_json::json!({"e":"ALGO_UPDATE","o":{
+                    "s":simbolo,"caid":"wdTP_7","aid":7,"ai":8,"X":"TRIGGERED"
+                }});
+                streamer.dispatch(ev.to_string().as_bytes());
+            }
+            let vinculos = sink.0.lock().unwrap();
+            assert_eq!(vinculos.len(), 1);
+            assert_eq!(vinculos[0].symbol, "BTCUSDT");
+        });
+    }
+
+    #[test]
     fn algo_update_entrega_id_nativo_exacto_al_sink() {
         let sink = Arc::new(Captura::default());
         let streamer = UserDataStreamer::new(
@@ -2115,6 +2130,102 @@ mod tests {
     /// Serializa las pruebas de este binario que tocan el deposito global de
     /// `fuente_fills` (mismo patron que `TEST_QUEUE_LOCK` de trade_accounting).
     static FUENTE_FILLS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Default)]
+    struct VistaOperativa {
+        posiciones: std::sync::Mutex<Vec<Vec<String>>>,
+        cierre: AtomicBool,
+    }
+
+    impl AccountSink for VistaOperativa {
+        fn on_capital(&self, _: f64) {}
+        fn on_positions(&self, filas: &[RemotePosition]) {
+            self.posiciones
+                .lock()
+                .unwrap()
+                .push(filas.iter().map(|p| p.symbol.clone()).collect());
+        }
+        fn on_bracket_close(&self, _: &crate::trade_accounting::BracketClose) {
+            self.cierre.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn reparto_posiciones_propias_y_equity_comun() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(VistaOperativa::default());
+            let streamer = UserDataStreamer::new(
+                BinanceClient::new("fixture".into(), true),
+                Arc::new(OrderRegistry::new()),
+            )
+            .with_sink(sink.clone());
+            streamer.dispatch(
+                br#"{"e":"ACCOUNT_UPDATE","T":100,"E":101,"a":{
+                "B":[{"a":"USDT","wb":"1650"}],
+                "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"-1","up":"-11"},
+                     {"s":"BTCUSDT","ps":"LONG","pa":"1","up":"3"}]
+            }}"#,
+            );
+            let obs = streamer.puente().observacion().unwrap();
+            assert_eq!((obs.saldo, obs.equity), (1650.0, 1642.0));
+            // Un cierre ajeno tampoco debe publicar una lista vacía como cierre del bot.
+            streamer.dispatch(
+                br#"{"e":"ACCOUNT_UPDATE","T":102,"E":103,"a":{
+                "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"0","up":"0"}]
+            }}"#,
+            );
+            assert_eq!(streamer.puente().observacion().unwrap().equity, 1653.0);
+            let vistas = sink.posiciones.lock().unwrap();
+            assert_eq!(vistas.len(), 1);
+            assert_eq!(vistas[0], ["BTCUSDT"]);
+        });
+    }
+
+    #[test]
+    fn reparto_fill_ajeno_solo_deja_evidencia_de_cuenta() {
+        let _fuente = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let sink = Arc::new(VistaOperativa::default());
+            let registro = Arc::new(OrderRegistry::new());
+            let streamer =
+                UserDataStreamer::new(BinanceClient::new("fixture".into(), true), registro.clone())
+                    .with_sink(sink.clone());
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":1790000000001,"o":{
+                "s":"ETHUSDT","c":"wdTP_71","S":"SELL","ps":"LONG","o":"TAKE_PROFIT_MARKET",
+                "x":"TRADE","X":"FILLED","i":71,"t":73,"q":"1","l":"1","z":"1",
+                "L":"3200","n":"0.25","N":"USDT","rp":"2","T":1790000000000
+            }}"#,
+            );
+            assert!(registro.get("wdTP_71").is_none());
+            assert!(!sink.cierre.load(Ordering::Relaxed));
+            let filas = crate::fuente_fills::ventana(1_789_999_999_999, 1_790_000_000_001);
+            assert!(filas
+                .iter()
+                .any(|f| f.simbolo == "ETHUSDT" && f.order_id == 71 && f.trade_id == 73));
+        });
+    }
+
+    #[test]
+    fn reparto_orden_ajena_no_cancela_identificador_local() {
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            let registro = Arc::new(OrderRegistry::new());
+            let streamer =
+                UserDataStreamer::new(BinanceClient::new("fixture".into(), true), registro.clone());
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":10,"o":{
+                "s":"BTCUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"NEW","i":10
+            }}"#,
+            );
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":11,"o":{
+                "s":"ETHUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"CANCELED","i":20
+            }}"#,
+            );
+            let orden = registro.get("misma").unwrap();
+            assert_eq!((orden.order_id, orden.status), (10, OrderStatus::New));
+        });
+    }
 
     /// DINERO-EXACTO r1 (Anexo F): un ORDER_TRADE_UPDATE con `x == TRADE`
     /// deja en la fuente por fill un registro con identidad (simbolo, orderId,
@@ -2589,5 +2700,175 @@ mod regresiones_cierre_fallback_uds_f7 {
             Err(Rechazo::OtraEra)
         ));
         assert_eq!(puente.socket(), socket_nuevo);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_hermanas {
+    use super::*;
+    use crate::order_types::OpenAlgoOrder;
+    use crate::purga_pendiente::PurgasPendientes;
+    use crate::reconciliation::PositionRiskEntry;
+    use crate::vigilante::es_huerfana;
+
+    fn fill(ps: &str, lado: &str, id: &str) -> TradeUpdate {
+        TradeUpdate {
+            symbol: "X".into(),
+            side: lado.into(),
+            position_side: ps.into(),
+            client_order_id: id.into(),
+            order_type: "MARKET".into(),
+            execution_type: "TRADE".into(),
+            status: OrderStatus::Filled,
+            orig_qty: 1.0,
+            last_filled_qty: 1.0,
+            cumulative_filled_qty: 1.0,
+            last_filled_price: 10.0,
+            avg_price: 10.0,
+            commission: 0.0,
+            commission_asset: "USDT".into(),
+            order_id: 81,
+            trade_id: 22,
+            trade_time_ms: 3,
+        }
+    }
+
+    fn pendiente(u: &TradeUpdate, reduce: bool, largo: Option<bool>) {
+        let p = PurgasPendientes::new();
+        assert!(revisar_hermana(u, true, reduce, &p));
+        assert!(p.revisando("X", largo));
+        assert!(p.bloquea_entrada("X"));
+        assert!(!p.bloquea_entrada("Y"));
+        assert!(p.pendientes().is_empty(), "no autoriza borrar todo el lado");
+    }
+
+    fn protege(ps: &str, id: &str, amt: f64) {
+        let stop = OpenAlgoOrder {
+            symbol: "X".into(),
+            algo_id: 25,
+            position_side: ps.into(),
+            client_algo_id: id.into(),
+            order_type: "STOP_MARKET".into(),
+            ..Default::default()
+        };
+        let posicion = PositionRiskEntry {
+            symbol: "X".into(),
+            position_amt: amt,
+            position_side: ps.into(),
+            ..Default::default()
+        };
+        assert!(!es_huerfana(&stop, &[posicion]));
+        assert!(es_huerfana(&stop, &[]));
+    }
+
+    #[test]
+    fn largo_cerrado_o_con_saldo() {
+        pendiente(&fill("LONG", "SELL", "a_TP"), false, Some(true));
+        protege("LONG", "a_SL", 0.5);
+    }
+
+    #[test]
+    fn corto_cerrado_no_quita_el_sl_del_largo() {
+        pendiente(&fill("SHORT", "BUY", "a_TPR"), false, Some(false));
+        // Antes strip_suffix("_TPR") fabricaba a_SL y a_SLR.
+        protege("LONG", "a_SL", 1.0);
+    }
+
+    #[test]
+    fn prefijo_comun_no_cruza_los_dos_lados() {
+        let p = PurgasPendientes::new();
+        for (ps, lado, id) in [("LONG", "SELL", "a_TPR"), ("SHORT", "BUY", "a_SLR")] {
+            assert!(revisar_hermana(&fill(ps, lado, id), true, false, &p));
+        }
+        assert!(p.revisando("X", Some(true)) && p.revisando("X", Some(false)));
+        assert!(p.pendientes().is_empty());
+        protege("SHORT", "a_SL", -1.0);
+        protege("LONG", "a_SLR", 1.0);
+    }
+
+    #[test]
+    fn manual_con_nombre_del_bot_no_autoriza_baja() {
+        let mut u = fill("LONG", "SELL", "wdTP_15");
+        u.order_type = "LIMIT".into();
+        pendiente(&u, false, Some(true));
+        protege("SHORT", "wdSL_15", -1.0);
+    }
+
+    #[test]
+    fn both_solo_atribuye_direccion_con_reduccion() {
+        let u = fill("BOTH", "BUY", "wdSL_16");
+        pendiente(&u, true, Some(false));
+        pendiente(&u, false, None);
+        pendiente(&fill("BOTH", "SELL", "a_SL"), true, Some(true));
+        protege("BOTH", "wdSL_17", 1.0);
+        protege("BOTH", "wdSL_18", -1.0);
+    }
+
+    #[test]
+    fn parcial_no_retira_proteccion() {
+        let p = PurgasPendientes::new();
+        let mut u = fill("LONG", "SELL", "a_TP");
+        u.status = OrderStatus::PartiallyFilled;
+        assert!(!revisar_hermana(&u, true, false, &p));
+        assert!(!p.bloquea_entrada("X"));
+        protege("LONG", "a_SL", 0.5);
+    }
+
+    #[test]
+    fn repetido_no_reabre_la_revision() {
+        let p = PurgasPendientes::new();
+        let reg = OrderRegistry::new();
+        let u = fill("SHORT", "BUY", "a_TP");
+        let nuevo = |t| reg.apply_trade_update_for_accounting(&u, t).0;
+        assert!(revisar_hermana(&u, nuevo(10), false, &p));
+        p.fin_revision(p.inicio_revision());
+        assert!(!revisar_hermana(&u, nuevo(11), false, &p));
+        assert!(!p.bloquea_entrada("X"));
+    }
+
+    #[test]
+    fn hermana_ausente_basta_una_revision_completa() {
+        let p = PurgasPendientes::new();
+        assert!(revisar_hermana(
+            &fill("LONG", "SELL", "wdTP_GTX_9"),
+            true,
+            false,
+            &p
+        ));
+        assert!(p.bloquea_entrada("X"));
+        let turno = p.inicio_revision();
+        assert!(p.pendientes().is_empty());
+        p.fin_revision(turno);
+        assert!(!p.bloquea_entrada("X"));
+    }
+
+    #[test]
+    fn sin_lado_no_inventa_y_sin_simbolo_solo_avisa() {
+        let mut u = fill("", "BUY", "a_TP");
+        pendiente(&u, false, None);
+        u.symbol.clear();
+        let p = PurgasPendientes::new();
+        assert!(revisar_hermana(&u, true, false, &p));
+        assert_eq!(p.inicio_revision(), 0);
+    }
+
+    #[test]
+    fn entrada_hedge_no_es_cierre_aunque_imite_el_nombre() {
+        let p = PurgasPendientes::new();
+        assert!(!revisar_hermana(
+            &fill("LONG", "BUY", "a_SL"),
+            true,
+            false,
+            &p
+        ));
+        assert_eq!(p.inicio_revision(), 0);
+    }
+
+    #[test]
+    fn falta_el_id_pero_se_conoce_la_pierna() {
+        let p = PurgasPendientes::new();
+        cierre_ilegible(r#"{"o":{"X":"FILLED","s":"X","ps":"SHORT","S":"BUY"}}"#, &p);
+        assert!(p.revisando("X", Some(false)));
+        assert!(p.pendientes().is_empty());
     }
 }

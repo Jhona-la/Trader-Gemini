@@ -9,10 +9,9 @@
 //! Pasos: P1 tipos y contabilidad (sin tráfico), P2 tabla de pesos por firma
 //! desde `docs/BINANCE_API_MAP.md` §1, P3 límites desde
 //! `exchangeInfo.rateLimits` con respaldo LG-12, P4 transporte
-//! (`BinanceGateway`) con el `FrenoExchange` heredado y la cinta. Ningún
-//! llamador del motor pasa todavía por aquí: las migraciones son P6-P10, en
-//! pedidos aparte, y la prueba `no_reqwest_a_binance_fuera_de_la_puerta` (P5)
-//! lleva la lista blanca de lo que falta.
+//! (`BinanceGateway`) con el `FrenoExchange` heredado y la cinta. El ejecutor
+//! usa el lector de P3 y `contadores_de`. La migración del transporte sigue
+//! pendiente (P6-P10, lista de `no_reqwest_a_binance_fuera_de_la_puerta`).
 //!
 //! P1:
 //!
@@ -198,6 +197,11 @@ impl LimitesExchange {
     pub fn desde_exchange_info(cuerpo: &str) -> Result<LecturaRateLimits, String> {
         let valor: serde_json::Value = serde_json::from_str(cuerpo)
             .map_err(|e| format!("exchangeInfo no es JSON: {e}"))?;
+        Self::desde_json(&valor)
+    }
+
+    /// El ejecutor ya ha leído el JSON para extraer los filtros de símbolos.
+    pub(crate) fn desde_json(valor: &serde_json::Value) -> Result<LecturaRateLimits, String> {
         let entradas = valor
             .get("rateLimits")
             .and_then(|v| v.as_array())
@@ -608,12 +612,19 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         fila(Get, "/fapi/v2/balance", Unico, verificado(5, 0)),
         // :19 «5 ✔»
         fila(Get, "/fapi/v2/positionRisk", Unico, Verificado(COSTE_POSITION_RISK)),
+        // :37 «5 ✔»
+        fila(
+            Get,
+            "/fapi/v3/positionRisk",
+            Unico,
+            Verificado(COSTE_POSITION_RISK),
+        ),
         // :20 «5 ✔»
         fila(Get, "/fapi/v2/account", Unico, verificado(5, 0)),
         // :21 «20 ✔ (antes figuraba 1)»
         fila(Get, "/fapi/v1/commissionRate", Unico, verificado(20, 0)),
-        // :22 «1» sin ✔
-        fila(Get, "/fapi/v1/leverageBracket", Unico, NoVerificado),
+        // GET firmado, con o sin símbolo.
+        fila(Get, "/fapi/v1/leverageBracket", Unico, verificado(1, 0)),
         // :23 «1» sin ✔
         fila(Get, "/fapi/v1/exchangeInfo", Unico, NoVerificado),
         // :24 «1 ✔»
@@ -1263,7 +1274,7 @@ impl BinanceGateway {
 
     /// El freno 429/418 ahora: `Err` con su motivo si está activo.
     pub fn freno_activo(&self) -> Result<(), String> {
-        self.freno.comprobar(self.ahora_ms())
+        self.freno.comprobar_en(&self.base, self.ahora_ms())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1336,7 +1347,7 @@ impl BinanceGateway {
         };
         // 2. Freno 429/418 heredado.
         let ahora = self.ahora_ms();
-        if let Err(t) = self.freno.comprobar(ahora) {
+        if let Err(t) = self.freno.comprobar_en(&self.base, ahora) {
             let r = RechazoPuerta::Frenado(t);
             self.anotar(&pedido, con_simbolo, Some(coste), ResultadoLlamada::RechazadaFreno, r.to_string(), None);
             return Err(r);
@@ -1397,9 +1408,9 @@ impl BinanceGateway {
         let estado = respuesta.status().as_u16();
         let limites = crate::client::extract_limits(respuesta.headers());
         envio.limites = Some(limites);
-        if let Some(texto) = crate::client::classify_rate_limit_or_ban(estado, respuesta.headers()) {
+        if let Some(texto) = crate::client::clasificar_en(&self.base, estado, respuesta.headers()) {
             // 429/418: arma el freno con su Retry-After; su cabecera no entra.
-            let texto = self.freno.registrar(&texto);
+            let texto = self.freno.registrar_en(&self.base, &texto);
             envio.cerrar(Desenlace::LimiteExchange);
             let r = RechazoPuerta::LimiteExchange(texto);
             envio.anotar(ResultadoLlamada::LimiteExchange { estado }, r.to_string());

@@ -20,6 +20,69 @@ lazy_static! {
         ArcSwap::from_pointee(get_default_specs());
 }
 
+lazy_static! {
+    /// Cuándo deja de cotizar cada contrato, en Binance real y en Testnet. Lo publica quien ya
+    /// descarga exchangeInfo. El que falta en una lista posterior, o llega sin fecha, conserva la suya.
+    static ref ENTREGAS: [ArcSwap<std::collections::HashMap<String, u64>>; 2] =
+        std::array::from_fn(|_| ArcSwap::default());
+}
+
+/// Con menos de esto no se abre. Lo que ya estaba abierto se protege y se cierra como siempre; si aguanta hasta
+/// el final, lo liquida Binance al retirar el contrato.
+pub const SIN_ABRIR_ANTES_DE_RETIRADA_MS: u64 = 3 * 86_400_000;
+
+pub fn publicar_entregas<'a>(
+    testnet: bool,
+    filas: impl IntoIterator<Item = (&'a str, Option<u64>)>,
+) {
+    let filas: Vec<_> = filas.into_iter().collect();
+    ENTREGAS[usize::from(testnet)].rcu(|anterior| {
+        let mut nuevo = (**anterior).clone();
+        for &(simbolo, fecha) in &filas {
+            if let Some(fecha) = fecha {
+                nuevo.insert(simbolo.to_ascii_uppercase(), fecha);
+            }
+        }
+        nuevo
+    });
+}
+
+/// ¿Le quedan menos de tres días? Sin fecha conocida, no.
+pub fn se_retira(testnet: bool, simbolo: &str, ahora_ms: u64) -> bool {
+    ENTREGAS[usize::from(testnet)]
+        .load()
+        .get(&simbolo.to_ascii_uppercase())
+        .is_some_and(|t| t.saturating_sub(ahora_ms) < SIN_ABRIR_ANTES_DE_RETIRADA_MS)
+}
+
+#[cfg(test)]
+mod pruebas_retirada {
+    use super::{publicar_entregas, se_retira};
+
+    #[test]
+    fn tres_dias_exactos_vencida_sin_fecha_y_perpetuo() {
+        let s = "FRONTERARETUSDT";
+        publicar_entregas(true, [(s, Some(1_800_000_000_000))]);
+        assert!(!se_retira(true, s, 1_799_740_800_000));
+        assert!(se_retira(true, s, 1_799_740_800_001));
+        assert!(se_retira(true, s, 1_800_000_000_001), "ya retirada");
+        assert!(!se_retira(true, "NOVISTAUSDT", 1));
+        publicar_entregas(true, [(s, Some(4_133_404_800_000))]);
+        assert!(!se_retira(true, s, 1_800_000_000_001), "perpetuo");
+    }
+
+    #[test]
+    fn mercados_separados_y_faltar_en_la_lista_no_borra() {
+        let s = "PRUEBARETIROUSDT";
+        publicar_entregas(true, [(s, Some(10))]);
+        publicar_entregas(true, [("OTROUSDT", None)]);
+        assert!(se_retira(true, "pruebaretirousdt", 5));
+        assert!(!se_retira(false, s, 5));
+        publicar_entregas(true, [(s, None)]);
+        assert!(se_retira(true, s, 5), "sin fecha no se borra la que había");
+    }
+}
+
 /// CL-89 (atr-3): generación del registro de specs y del universo. Sube cada
 /// vez que se publica uno de los dos, después de publicarlo. Quien guarda un
 /// valor derivado de ellos (el tick de un slot) lo recalcula sólo cuando

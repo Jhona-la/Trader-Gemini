@@ -7,12 +7,14 @@ pub use quantum_arena::reconexion_ws::*;
 
 use std::time::Duration;
 
-/// Espera pedida por un error de handshake de tungstenite: la de
-/// [`espera_pedida`] si el error es un rechazo HTTP (429/418 con
-/// `Retry-After`).
-pub fn espera_pedida_por_error(e: &tokio_tungstenite::tungstenite::Error) -> Option<Duration> {
+/// Comparte el rechazo del handshake sólo con las conexiones al mismo host.
+pub fn espera_pedida_por_error(
+    host: &str,
+    e: &tokio_tungstenite::tungstenite::Error,
+) -> Option<Duration> {
     match e {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => espera_pedida(
+        tokio_tungstenite::tungstenite::Error::Http(resp) => quantum_arena::freno_binance::avisar(
+            host,
             resp.status().as_u16(),
             resp.headers()
                 .get("retry-after")
@@ -35,15 +37,18 @@ mod tests {
             .body(None)
             .expect("respuesta de prueba");
         let e = tokio_tungstenite::tungstenite::Error::Http(resp);
-        assert_eq!(espera_pedida_por_error(&e), Some(Duration::from_secs(12)));
+        assert_eq!(
+            espera_pedida_por_error("ws.test", &e),
+            Some(Duration::from_secs(12))
+        );
         let sin_pedir = Response::builder()
             .status(503)
             .header("Retry-After", "12")
             .body(None)
             .expect("respuesta de prueba");
         let e = tokio_tungstenite::tungstenite::Error::Http(sin_pedir);
-        assert_eq!(espera_pedida_por_error(&e), None);
+        assert_eq!(espera_pedida_por_error("ws.test", &e), None);
         let otro = tokio_tungstenite::tungstenite::Error::ConnectionClosed;
-        assert_eq!(espera_pedida_por_error(&otro), None);
+        assert_eq!(espera_pedida_por_error("ws.test", &otro), None);
     }
 }

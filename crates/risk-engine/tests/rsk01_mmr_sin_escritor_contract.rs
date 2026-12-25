@@ -234,3 +234,52 @@ fn rsk01_tasa_medida_valida_manda_y_la_corrupta_no_cuenta() {
         );
     }
 }
+
+#[test]
+fn margen_sin_tramo_del_simbolo_conserva_los_bits() {
+    let _turno = CERROJO.lock().unwrap_or_else(PoisonError::into_inner);
+    let (arena, intent) = fixture(50.0, 20, 0.03);
+    let antes = RiskEngine::new(50.0).evaluate_quantum_order(0, &intent, &arena);
+    let otra = quantum_arena::mantenimiento::leer(
+        r#"[{"symbol":"ETHUSDT","brackets":[{"notionalFloor":0,"notionalCap":100,"maintMarginRatio":0.2,"cum":0}]}]"#,
+    ).unwrap();
+    let (con_otra, intent) = fixture(50.0, 20, 0.03);
+    con_otra.tramos_mantenimiento.store(Some(Arc::new(otra)));
+    let despues = RiskEngine::new(50.0).evaluate_quantum_order(0, &intent, &con_otra);
+    assert_eq!(antes.signal, SignalType::Long);
+    assert_eq!(antes.signal, despues.signal);
+    assert_eq!(antes.maker_only, despues.maker_only);
+    for (a, b) in [
+        (antes.leverage, despues.leverage),
+        (antes.volume_usd, despues.volume_usd),
+        (antes.fee_buffer_multiplier, despues.fee_buffer_multiplier),
+        (antes.tau_ms, despues.tau_ms),
+        (antes.sl_target, despues.sl_target),
+        (antes.tp_target, despues.tp_target),
+    ] {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[test]
+fn margen_real_sin_techo_heredado_en_la_sonda() {
+    let _turno = CERROJO.lock().unwrap_or_else(PoisonError::into_inner);
+    for tasa in [0.004, 0.08] {
+        let (arena, intent) = fixture(100.0, 20, 0.03);
+        let deduccion = 5.0 * (tasa - 0.004);
+        let tabla = quantum_arena::mantenimiento::leer(&format!(
+            r#"[{{"symbol":"BTCUSDT","brackets":[
+                {{"notionalFloor":0,"notionalCap":5,"maintMarginRatio":0.004,"cum":0}},
+                {{"notionalFloor":5,"notionalCap":5000,"maintMarginRatio":{tasa},"cum":{deduccion}}}
+            ]}}]"#
+        ))
+        .unwrap();
+        arena.tramos_mantenimiento.store(Some(Arc::new(tabla)));
+        let orden = RiskEngine::new(100.0).evaluate_quantum_order(0, &intent, &arena);
+        assert_eq!(orden.signal, SignalType::Long);
+        assert!(orden.leverage * (stop_real(orden.sl_target) + tasa) < 1.0);
+        if tasa == 0.004 {
+            assert_eq!(orden.leverage, 20.0);
+        }
+    }
+}

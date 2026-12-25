@@ -217,7 +217,9 @@ pub fn cobertura_leida(
         let side_ok =
             a.position_side == want_side || a.position_side == "BOTH" || a.position_side.is_empty();
         let live = matches!(a.algo_status.as_str(), "NEW" | "TRIGGERING" | "TRIGGERED");
-        if !side_ok || !live {
+        // Una venta no protege a un corto: con un solo lado, la orden de antes de darse la vuelta sigue ahí.
+        let al_reves = matches!(a.lado.as_str(), "BUY" | "SELL") && a.lado != cierre;
+        if !side_ok || !live || al_reves {
             continue;
         }
         let objetivo = a.order_type.contains("TAKE_PROFIT");
@@ -320,13 +322,16 @@ pub fn cobertura_verificada(
 /// cualquier posición abierta del símbolo: un lado vacío es DESCONOCIDO, no
 /// «no coincide», y purgarlo dejaba desnuda una posición larga viva (D-698).
 pub fn es_huerfana(pierna: &OpenAlgoOrder, posiciones: &[PositionRiskEntry]) -> bool {
-    let side_unknown = pierna.position_side.is_empty();
+    if pierna.symbol.trim().is_empty() {
+        return false;
+    }
+    let side_unknown = !matches!(pierna.position_side.as_str(), "LONG" | "SHORT");
     let side_open = posiciones.iter().any(|p| {
         p.symbol == pierna.symbol
-            && p.position_amt.abs() > 0.0
-            && (pierna.position_side == "BOTH"
-                || side_unknown
-                || (p.position_amt > 0.0) == (pierna.position_side == "LONG"))
+            && (!p.position_amt.is_finite()
+                || (p.position_amt != 0.0
+                    && (side_unknown
+                        || (p.position_amt > 0.0) == (pierna.position_side == "LONG"))))
     });
     !side_open
 }
@@ -939,6 +944,20 @@ mod tests {
         }
     }
 
+    /// Con un solo lado, tras darse la vuelta: la venta que protegía al largo no protege al corto.
+    #[test]
+    fn una_orden_del_otro_sentido_no_cubre() {
+        let venta = OpenAlgoOrder {
+            lado: "SELL".into(),
+            ..pierna("X", "STOP_MARKET", "BOTH", "NEW", 1.0)
+        };
+        let cubre = |largo| cobertura_leida(Ok(vec![venta.clone()]), largo);
+        assert_eq!(
+            (cubre(true), cubre(false)),
+            (Ok((0.0, 1.0)), Ok((0.0, 0.0)))
+        );
+    }
+
     /// Un largo sin stop y un corto con el suyo ilegible: al largo se le repone igual.
     #[test]
     fn un_cierre_total_ilegible_solo_para_a_su_lado() {
@@ -1054,7 +1073,8 @@ mod tests {
         let sin_lado = pierna("BTCUSDT", "STOP_MARKET", "", "NEW", 0.5);
         let long = pierna("BTCUSDT", "STOP_MARKET", "LONG", "NEW", 0.5);
         let short = pierna("BTCUSDT", "STOP_MARKET", "SHORT", "NEW", 0.5);
-        for p in [&both, &sin_lado] {
+        let ambiguo = pierna("BTCUSDT", "STOP_MARKET", "LONG ", "NEW", 0.5);
+        for p in [&both, &sin_lado, &ambiguo] {
             assert!(!es_huerfana(p, &largo));
             assert!(
                 !es_huerfana(p, &corto),

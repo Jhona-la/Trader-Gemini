@@ -102,9 +102,16 @@ pub async fn pedir(
             ultima_ms + HORA_MS - 1
         );
         let sin_dato = |_: reqwest::Error| Fallo::SinDato;
+        // Con el host en pausa no se pide nada, tampoco la segunda lista.
+        let host = quantum_arena::freno_binance::host_de(&url).map_err(|_| Fallo::SinDato)?;
+        if let Some(e) = quantum_arena::freno_binance::restante(&host) {
+            return Err(Fallo::Espera(e));
+        }
         let r = cliente.get(&url).send().await.map_err(sin_dato)?;
         let dice = r.headers().get("Retry-After");
         if let Some(e) = espera(r.status().as_u16(), dice.and_then(|v| v.to_str().ok())) {
+            quantum_arena::freno_binance::iniciar();
+            quantum_arena::freno_binance::prolongar(&host, e);
             return Err(Fallo::Espera(e));
         }
         let r = r.error_for_status().map_err(sin_dato)?;

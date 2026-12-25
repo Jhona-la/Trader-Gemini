@@ -91,12 +91,7 @@ impl HistoricalLoader {
             url.push_str(&format!("&endTime={}", et));
         }
 
-        let resp = self
-            .cliente()?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = quantum_arena::freno_binance::leer(self.cliente()?.get(&url)).await?;
 
         if !resp.status().is_success() {
             return Err(format!("Binance API Error: {}", resp.status()));
@@ -215,7 +210,7 @@ impl HistoricalLoader {
 
             let mut retries = 0;
             let data: Vec<Value> = loop {
-                let resp_res = self.cliente()?.get(&url).send().await;
+                let resp_res = quantum_arena::freno_binance::leer(self.cliente()?.get(&url)).await;
                 match resp_res {
                     Ok(resp) => {
                         let status = resp.status();

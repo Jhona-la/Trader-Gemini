@@ -23,26 +23,61 @@
   horizonte continuo (τ medida); fail-closed ante datos ausentes (`N/D`, nunca `0.0`
   inventado).
 
-## 2. Estado actual (2026-11-10)
+## 2. Estado actual (2026-12-25)
 
-- **Producción: NO-GO. Demo: NO-GO. OOS: NO-GO.**
-- ROI / PnL / WR / Sharpe / EV por operación: **`N/D`**. No existe certificación
-  +100 %/72 h. No se ejecutó Mainnet, ni credenciales, ni attestation.
-- Admisión OOS de desarrollo: recibo `data/DEV_V41_2026-06_08/admission-v4.json`
-  (SHA `94aede1b…bb26ed`, 67.011.806 filas) = `INSUFICIENTE`, componentes externos
-  `unverified`. Es desarrollo, no reserva OOS final.
-- `main` local avanza por CAS sin push (último código integrado por Kimi V42 y Sol V43/M1
-  el 2026-11-10; `origin/main` va detrás). Push sólo con permiso del operador.
-- Kimi Quant Sr V43: **sin cuota** desde 2026-11-10 15:17 -05:00 (su trabajo queda
-  preservado en `.agent_tx/staging/KIMI-QUANT-SR-V42` y `KIMI-QUANT-SR-V43`).
-- Sol M1 paso 1 cerrado (2026-11-10 21:33): `telemetry-server::trade_ledger`, ledger por
-  operación con bruto, fees, funding, slippage y neto; `NaN` = N/D. Paso 2: informe
-  ROI/PnL/WR antes y después de fees; paso 3: conectar el panel (hoy el panel de
-  PnL/fees muestra siempre «N/D»: `causal_report` = `None` en `mmap_viz_stream.rs` y
-  `/api/viz/causal`).
-- Latencias baseline documentadas (Risk Fase3 ≈ 87 µs, F1-108 temporal 325 µs, Kähler,
-  Yang-Mills): no se suben límites para ponerlas en verde.
-- Estado vivo de cada agente: `AGENT_SYNC.md` (entradas abiertas arriba y §1 Registro).
+El tablero de cada día está en el PC: `Desktop/PC-Turbo/coordinador/PENDIENTES.md`. Aquí, sólo
+lo que un agente necesita para no repetir trabajo.
+
+- **Producción: NO-GO.** Testnet: la corrida F1 del 24 de diciembre salió bien salvo la
+  recuperación tras un corte con una posición abierta (103 s; el límite son 30), arreglada en el
+  PR 265. Se repite el 25 a las 17:30, con reserva el 26. F2 y F3, sin empezar. **No se compila
+  en el PC hasta el 26.**
+- **No hay genoma aceptado.** En julio, tres de los cuatro medidos ganan antes de comisiones y
+  ninguno después: gen2 +4,19 y −1,98; A +2,87 y −2,60; B +0,48 y −4,26; gen5 −0,79 y −7,06
+  (USDT sobre 1.655,85).
+- **La única ventaja demostrada es la cartera de los modelos** (en main desde el 25, PR 266; programa
+  aparte, `cartera_seis`; sólo arranca con `TG_CARTERA_SEIS=1` y sólo manda órdenes a Testnet, donde
+  opera desde el 24 a las 22:00). Con seis modelos, en 29 meses que no vio, gana +17,2 % al año con t de 2,5. El último año, +9 % con acciones
+  y +12 % sólo con monedas, t de 0,9 y 1,2: no se distingue de la suerte. Pide de 500 a 600 USDT de
+  dinero por palanca: con 50 no cabe. Desde la versión 6 lleva además tres redes neuronales de diez
+  arranques: en el diseño ganan a los seis en +5,1 % al año, t de 2,5. Se cuenta con la mitad.
+- **Los modelos de la cartera se reentrenan cada trimestre** con `seis_reentrena CARPETA AAAA-MM-DD
+  SALIDA`: baja el archivo público de Binance, no usa claves y no opera. No se entrenan a mano.
+- **Doblar cada 72 horas no sale de nada de lo medido.** Con esa cartera haría falta multiplicarla
+  por 687, y el 73 % de los caminos se arruina en los tres primeros días.
+- Apagado por defecto y pendiente de F2: previsión del movimiento (`TG_SIGMA_PREVISTA=1`,
+  PR 264) y consenso de las voces (`TG_CONSENSO=voces`, PR 262). Los paquetes del 25 (PR 271) y del 26
+  de diciembre traen ocho variables más: están en sus descripciones.
+
+### Probado y cerrado: no se repite sin algo nuevo
+
+- Los 81 algoritmos dormidos como señal de dirección, y los 14 que parecían sumar algo.
+- La cartera diaria v1, la cartera de la prima y exigir a cada entrada un recorrido de varias
+  veces su coste.
+- En la cartera, 25 ideas con la regla escrita antes; ha pasado una, las redes. No sumaron: velas de un
+  minuto, contado, residuos de factores, oferta en circulación, recién listadas, interés abierto (pasó
+  el diseño y falló la reserva), repartos por covarianza, moverse menos, dar menos peso a lo viejo y
+  aprender a ordenar.
+- Entrar en el bot con órdenes que esperan: 38 de 38 se rechazaron o se llenaron en contra.
+- El oscilador y el rebote de 5 minutos, con órdenes que esperan y comisión 0: 16 variantes, todas
+  pierden (`docs/apoyo-nube-20261224/RESULTADO_VUELTA.md`).
+- Cobrar la diferencia de financiación entre el contrato en USDT y el de USDC de la misma moneda:
+  existe y pasa su reserva (t de 2,1), pero son +0,4 % al año y menos de un USDT con 50
+  (`docs/apoyo-nube-20261224/RESULTADO_PAREJA.md`).
+
+### Lo que cuesta operar, por lado y en una orden pequeña
+
+| Forma | USDT | USDC |
+| --- | --- | --- |
+| Cruzar | 6,3 a 6,8 pb | 5,5 a 6,0 pb |
+| Esperar con el oscilador (`orden_cartera.rs`), 40 contratos | 3,6 a 3,7 pb | 2,0 a 2,2 pb |
+| Lo mismo en los nueve con más dinero, con el sesgo del método sumado | 3,6 pb | 1,4 pb |
+
+Una señal de minutos que espere en los dos lados tiene que ganar **más de 3 pb por operación en
+USDC, o más de 7 en USDT**, y es un mínimo: las que siguen al libro se llenan peor justo cuando
+aciertan. Se simula cada llenado (`docs/apoyo-nube-20261224/programas/vuelta.c`), no se resta una
+media. La comisión 0 de USDC no tiene fecha de fin: hay que leer `commissionRate` cada día
+(`docs/apoyo-nube-20261224/RESULTADO_USDC.md`). El bot todavía no admite esos contratos.
 
 ## 3. Decisiones vigentes (no reabrir sin evidencia nueva)
 
