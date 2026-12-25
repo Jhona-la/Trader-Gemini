@@ -1173,6 +1173,9 @@ impl UserDataStreamer {
                 id_orden: update.order_id,
                 id_operacion: update.trade_id,
                 orden_llena: update.status == OrderStatus::Filled,
+                objetivo_paciente: (update.client_order_id.starts_with("wdTP_GTX_")
+                    && !update.client_order_id.ends_with("_IOC"))
+                    .then(|| update.client_order_id.clone()),
                 reserva: entrada.and_then(|e| e.reserva),
                 comision: comision_leida,
                 activo_comision,

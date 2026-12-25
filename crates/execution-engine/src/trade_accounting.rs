@@ -65,6 +65,8 @@ pub struct BracketClose {
     pub id_operacion: u64,
     /// Con esta ejecución la orden quedó llena: no vendrán más.
     pub orden_llena: bool,
+    /// Identidad de la LIMIT que puede permanecer en el libro entre ejecuciones.
+    pub objetivo_paciente: Option<String>,
     /// Ranura y generación de la entrada, si se conocen.
     pub reserva: Option<(usize, u64)>,
     /// La comisión de salida conserva el signo y la moneda del evento.

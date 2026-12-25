@@ -1870,17 +1870,22 @@ struct CierreEnCurso {
     del_nucleo: bool,
     ultima_ms: u64,
     llena: bool,
+    #[serde(default)]
+    objetivo_paciente: Option<String>,
+    #[serde(default)]
+    cantidad: f64,
     /// Algún trozo llegó sin precio de entrada o con la comisión sin valorar: la orden no enseña.
     dudosa: bool,
 }
 
 impl CierreEnCurso {
-    /// Sin otro trozo en este tiempo, lo cerrado cuenta como una operación: el resto se canceló. Una salida
-    /// que espera en el libro puede tardar bastante entre un trozo y otro, y aprender no corre prisa.
+    /// Sólo para cierres inmediatos. Un objetivo en el libro necesita un final explícito.
     const ESPERA_MS: u64 = 3_600_000;
 
     fn acabada(&self, ahora_ms: u64) -> bool {
-        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS
+        self.llena
+            || (self.objetivo_paciente.is_none()
+                && ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS)
     }
 }
 
@@ -1918,6 +1923,7 @@ impl CierresContados {
         let llena = c.orden_llena || c.id_orden == 0;
         if let Some(e) = self.en_curso.iter_mut().find(suya) {
             e.neto += neto.unwrap_or(0.0);
+            e.cantidad += c.qty;
             e.dudosa |= neto.is_none();
             e.llena |= llena;
             e.ultima_ms = ahora_ms;
@@ -1928,10 +1934,27 @@ impl CierresContados {
             orden: c.id_orden,
             neto: neto.unwrap_or(0.0),
             del_nucleo: c.trigger == "CORE",
+            objetivo_paciente: c.objetivo_paciente.clone(),
+            cantidad: c.qty,
             ultima_ms: ahora_ms,
             llena,
             dudosa: neto.is_none(),
         });
+    }
+
+    // Una cancelación o caducidad sin nuevo fill no pasa por la cola de cierres.
+    // FILLED se procesa con su último trozo, nunca por adelantado desde el registro.
+    fn revisar_objetivos(&mut self, registro: &execution_engine::order_registry::OrderRegistry) {
+        use execution_engine::OrderStatus;
+        for e in &mut self.en_curso {
+            if let Some(id) = &e.objetivo_paciente {
+                e.llena |= registro.get(id).is_some_and(|o| {
+                    o.symbol == e.simbolo && o.order_id == e.orden
+                        && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
+                        && matches!(o.status, OrderStatus::Canceled | OrderStatus::Expired)
+                });
+            }
+        }
     }
 
     /// El neto de las que ya acabaron y si las cerró el núcleo. Las dudosas salen sin enseñar.
@@ -7887,6 +7910,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // HOST-005 — RESTAURAR la envolvente persistida: sin esto cada
         // reinicio borraba el posterior del edge (bootstrap perpetuo).
         let mut cierres = Arc::new(CierresContados::default());
+        let mut revision_objetivos_ms = 0;
         if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
@@ -9127,6 +9151,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Lo que enseña a Kelly y cuenta como operación es la orden entera.
                 if sumados || !cierres.en_curso.is_empty() {
                     let ahora = epoch_ms_host();
+                    if ahora >= revision_objetivos_ms
+                        && cierres.en_curso.iter().any(|e| e.objetivo_paciente.is_some())
+                    {
+                        revision_objetivos_ms = ahora.saturating_add(1_000);
+                        let registro = oms_session.snapshot_token().executor().registry();
+                        Arc::make_mut(&mut cierres).revisar_objetivos(&registro);
+                    }
                     let acaban = cierres.en_curso.iter().any(|e| e.acabada(ahora));
                     if acaban {
                         for (net_bc, del_nucleo) in Arc::make_mut(&mut cierres).acabadas(ahora) {
@@ -12561,6 +12592,54 @@ mod tests {
             trigger: "TP",
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn un_objetivo_paciente_espera_la_misma_orden_y_suma_ambas_comisiones() {
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 0);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        (c.was_long, c.qty, c.entry_price, c.exit_price, c.pnl_gross) = (true, 0.5, 100.0, 101.0, 0.5);
+        c.activo_comision = "USDT".into();
+        c.comision_entrada_usdt = Some(0.0);
+        c.comision = Some(0.01);
+        assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), 0));
+        let mut o: CierresContados = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        let tarde = 90 * 60_000;
+        assert!(o.acabadas(tarde).is_empty());
+        c.ts_ms = tarde;
+        c.id_operacion = 2;
+        c.orden_llena = true;
+        c.comision = Some(0.02);
+        assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), tarde));
+        let [(neto, false)] = o.acabadas(tarde)[..] else { panic!("una sola operación") };
+        assert!((neto - 0.97).abs() < 1e-12);
+        assert!(o.acabadas(tarde).is_empty());
+    }
+
+    #[test]
+    fn un_objetivo_parcial_cancelado_aprende_solo_lo_ejecutado() {
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        c.qty = 0.5;
+        o.suma(&c, Some(0.4), 1);
+        let registro = execution_engine::order_registry::OrderRegistry::new();
+        registro.apply_ack(&execution_engine::OrderAck {
+            client_order_id: "wdTP_GTX_7".into(),
+            symbol: c.symbol.clone(),
+            order_id: 7,
+            executed_qty: 0.75,
+            status: "CANCELED".into(),
+            ..Default::default()
+        }, 2);
+        o.revisar_objetivos(&registro);
+        assert!(o.acabadas(2).is_empty()); // Falta un trozo en la cola del host.
+        c.qty = 0.25;
+        c.id_operacion = 2;
+        o.suma(&c, Some(0.1), 3);
+        o.revisar_objetivos(&registro);
+        assert_eq!(o.acabadas(3), [(0.5, false)]);
     }
 
     #[test]
