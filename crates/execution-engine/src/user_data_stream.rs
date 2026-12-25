@@ -622,6 +622,18 @@ impl UserDataStreamer {
         };
         match ev.e.as_str() {
             "ORDER_TRADE_UPDATE" => self.on_order_trade_update(text),
+            "MARGIN_CALL" => {
+                let aviso = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+                let hora = aviso["E"].as_u64();
+                let socket = match origen_reader.map_or_else(|| self.socket.load(Ordering::Acquire), |r| r.partes().3) {
+                    SIN_SOCKET => self.puente.socket(),
+                    s => s,
+                };
+                if self.puente.aviso_margen(self.era, socket, hora) {
+                    let piernas = aviso["p"].as_array().map_or(0, Vec::len);
+                    eprintln!("[MARGIN_CALL] E={} posiciones={piernas} entradas suspendidas", aviso["E"]);
+                }
+            }
             "ACCOUNT_UPDATE" => {
                 if let Some(captura) = captura {
                     captura.registrar(text);

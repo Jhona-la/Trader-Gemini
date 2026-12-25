@@ -592,6 +592,7 @@ fn cuenta_respaldo(
         posiciones: Some(Vec::new()),
         available_balance: None,
         total_margin_balance: Some(total),
+        margen_holgado: false,
         total_wallet_balance: None,
         multi_assets_margin: modo,
     }

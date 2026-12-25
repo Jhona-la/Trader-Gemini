@@ -12,6 +12,7 @@ pub mod feed_health;
 pub mod genome;
 pub mod genome_store;
 pub mod horizon_policy;
+pub mod mantenimiento;
 pub mod net_multiplexer;
 pub mod paths;
 pub mod position;

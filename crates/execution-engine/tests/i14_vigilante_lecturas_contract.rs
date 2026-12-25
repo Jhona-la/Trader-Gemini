@@ -207,7 +207,7 @@ fn i14_n34_la_purga_de_huerfanas_usa_el_listado_previo_y_anota_lo_que_sigue_abie
         .find("letlistado=executor.fetch_all_open_algo_orders().await;")
         .unwrap_or(usize::MAX);
     let posiciones = v
-        .find("letpositions=matchexecutor.fetch_position_risk().await{")
+        .find("letpositions=matchexecutor.posiciones_vigilante().await{")
         .unwrap_or(usize::MAX);
     let reintento = v
         .find("letpurgados=reintentar_purgas_pendientes(&executor,&positions).await;")
@@ -387,7 +387,7 @@ fn i14_la_bandera_sucia_solo_se_limpia_con_las_lecturas_completas() {
     assert_eq!(v.matches("anotar_purga_pendiente(").count(), 2);
     let posiciones = tramo(
         v,
-        "letpositions=matchexecutor.fetch_position_risk().await{",
+        "letpositions=matchexecutor.posiciones_vigilante().await{",
         "};",
     );
     assert!(posiciones.contains(

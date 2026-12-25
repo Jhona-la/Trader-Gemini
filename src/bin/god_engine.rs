@@ -4707,6 +4707,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 || ultima_lectura_uso.is_none_or(|t| t.elapsed() >= periodo_rest)
                             {
                                 let inicio = Instant::now();
+                                let era = puente_rs.era();
                                 let rc = freno.refrescar_uso_cartera(&oms_rs, std::time::Duration::from_secs(15)).await;
                                 if APAGANDO.load(Ordering::Acquire) {
                                     break;
@@ -4726,6 +4727,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     Err(e) => {
+                                        puente_rs.interrumpir_recuperacion_margen(era);
                                         pausa_cartera.fallo();
                                         telemetry_server::telemetry_log!(
                                             "[CARTERA] lectura operativa no aplicada: {}",
@@ -5992,6 +5994,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        async fn actualizar_tramos(
+            oms: &quantum_engine::host_oms::OmsSession,
+            puente: &execution_engine::puente_cuenta::PuenteCuenta,
+            arena: &quantum_arena::GlobalArena,
+        ) {
+            let era = puente.era();
+            let token = oms.snapshot_token();
+            let tablas = token.executor().descargar_tramos().await.map(Arc::new).unwrap_or_else(|_| {
+                telemetry_engine::telemetry_err!("[MARGEN] sin actualización, sigue la última tabla o la tasa de respaldo");
+                arena.tramos_mantenimiento.load_full().unwrap_or_default()
+            });
+            // El relevo también toma el candado del puente. Una respuesta tardía no cruza cuentas.
+            let _ = puente.con_era_vigente(era, |_| {
+                arena.tramos_mantenimiento.store(Some(tablas));
+            });
+        }
+        rt_handle.block_on(actualizar_tramos(&oms_session, &puente_cuenta, &arena_real));
+        let inicio_tramos = Instant::now();
         // Same production operation is used at boot, periodically and after executor replacement.
         // No positions-only shortcut can authorize a live session.
         let boot_oms = rt_handle.block_on(oms_session.refresh(&arena_real));
@@ -6243,10 +6263,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let arena_reconcile = Arc::clone(&arena_real);
             let oms_reconcile = Arc::clone(&oms_session);
+            let puente_tramos = Arc::clone(&puente_cuenta);
             rt_handle.spawn(async move {
                 telemetry_server::telemetry_log!("🔄 [RECONCILIATION-LOOP] Iniciando bucle periódico de reconciliación (60s)...");
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut ultima_tabla = inicio_tramos;
                 // DINERO-EXACTO r1b (M2): ultima cifra publicada de contadores que nadie
                 // leia (fills descartados o sin marca, filas de caja descartadas, eventos
                 // descartados por un importe ilegible).
@@ -6255,6 +6277,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     interval.tick().await;
                     let outcome = oms_reconcile.refresh(&arena_reconcile).await;
                     telemetry_server::telemetry_log!("🔄 [RECONCILIATION] {:?}", outcome);
+                    if ultima_tabla.elapsed().as_secs() >= 86_400 || arena_reconcile.tramos_mantenimiento.load().is_none() {
+                        actualizar_tramos(&oms_reconcile, &puente_tramos, &arena_reconcile).await;
+                        ultima_tabla = Instant::now();
+                    }
+
                     // Una linea por minuto, solo si algun contador cambio.
                     let fuentes = (
                         execution_engine::fuente_fills::descartados(),
@@ -7005,7 +7032,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // entrada colocaba entre las dos lecturas salía huérfano y
                     // se cancelaba.
                     let listado = executor.fetch_all_open_algo_orders().await;
-                    let positions = match executor.fetch_position_risk().await {
+                    let positions = match executor.posiciones_vigilante().await {
                         Ok(positions) => positions,
                         Err(e) => {
                             if let Err(el) = &listado {
@@ -8630,6 +8657,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .unwrap_or_else(|e| e.into_inner());
                             let mut ambito_relevado = false;
                             if libro_relevo.cuenta().is_some_and(|c| c != cuenta_del_relevo) {
+                                arena_real.tramos_mantenimiento.store(None);
                                 // V4L (L-F2/F5, L4 del dictamen): la ausencia, el pico vacio y el ambito
                                 // nuevo se escriben en UNA revision del plano (escritor unico): ningun
                                 // lector ve la equity anulada con el ambito anterior.
@@ -13793,6 +13821,7 @@ mod tests {
                 }]),
                 available_balance: Some(50_000.0),
                 total_margin_balance: Some(123_400.0),
+                margen_holgado: false,
                 total_wallet_balance: Some(100_000.0),
                 multi_assets_margin: Some(true),
             }

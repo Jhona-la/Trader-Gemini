@@ -146,6 +146,8 @@ async fn servir(listener: tokio::net::TcpListener, s: Arc<Servidor>) {
                     let ejecutada = s.ejecutada_gtx.lock().unwrap().clone();
                     orden_json(&p, "CANCELED", &ejecutada)
                 }
+            ("POST", "/fapi/v1/algoOrder") if p.params.get("clientAlgoId").is_some_and(|v| v == "sl_margen") =>
+                r#"{"algoId":42,"clientAlgoId":"sl_margen","algoStatus":"NEW"}"#.into(),
                 _ => r#"{"code":-9999,"msg":"ruta inesperada del montaje"}"#.to_string(),
             };
             responder(socket, cuerpo).await;
@@ -691,4 +693,37 @@ async fn v4k_f4_ausente_cero_y_deuda_vetan_y_conservan_salidas() {
         let _ = m.ejecutor.cancel_order(SIMBOLO, "cL_v4k_f4").await;
         assert_eq!(m.servidor.contar("DELETE", "/fapi/v1/order"), 1, "{variante}: la cancelacion no salio");
     }
+}
+
+#[tokio::test]
+async fn margen_aviso_eth_impide_entrada_btc_al_segundo_y_permite_cierre() {
+    let m = montaje().await;
+    let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
+        m.ejecutor.client().clone(), m.ejecutor.registry(),
+    );
+    flujo.primer_socket_abierto();
+    let puente = flujo.puente();
+    let foto = execution_engine::execution_evidence::parse_account_lectura(
+        r#"{"assets":[{"asset":"USDT","walletBalance":"100","updateTime":100}],"positions":[]}"#,
+    ).unwrap().1;
+    puente.observar_rest(puente.ticket(), &foto).unwrap();
+    let arena = Arc::clone(&m.arena);
+    puente.vincular_publicador(move |p| {
+        arena.capital_incompleto.store(p.veta, Ordering::Release);
+        !p.veta
+    });
+    assert!(!puente.veta_entradas());
+    assert!(!m.arena.capital_incompleto.load(Ordering::Acquire));
+    let clave = m.reservar(1);
+    let r = pedido(EntryRoute::Ioc { price: 101.0 }, "cL_margen");
+    let t = Intercalado { real: &m.ejecutor, antes_de_apalancar: None, antes_de_enviar: None };
+    flujo.dispatch(br#"{"e":"MARGIN_CALL","E":200,"p":[{"s":"ETHUSDT","ps":"LONG"}]}"#);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let envio = m.sesion.dispatch_entry_reservada(&m.token, &t, &r, &m.arena, Some(clave)).await;
+    assert_eq!((m.servidor.apalancamientos(), m.servidor.ordenes().len()), (0, 0));
+    assert!(envio.is_err() && puente.necesita_resincronizar());
+    m.ejecutor.execute_exchange_trailing_stop(SIMBOLO, true, 0.01, 102.0, 0.5, 0.001, 0.1, "sl_margen").await.unwrap();
+    assert_eq!(m.servidor.contar("POST", "/fapi/v1/algoOrder"), 1);
+    let _ = m.ejecutor.execute_reduce_only_market_with_reconciliation(SIMBOLO, true, 0.01, 0.001).await;
+    assert!(m.servidor.ordenes().iter().any(|p| p.params.get("reduceOnly").is_some_and(|v| v == "true")));
 }

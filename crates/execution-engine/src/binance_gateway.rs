@@ -608,12 +608,14 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         fila(Get, "/fapi/v2/balance", Unico, verificado(5, 0)),
         // :19 «5 ✔»
         fila(Get, "/fapi/v2/positionRisk", Unico, Verificado(COSTE_POSITION_RISK)),
+        // :37 «5 ✔»
+        fila(Get, "/fapi/v3/positionRisk", Unico, Verificado(COSTE_POSITION_RISK)),
         // :20 «5 ✔»
         fila(Get, "/fapi/v2/account", Unico, verificado(5, 0)),
         // :21 «20 ✔ (antes figuraba 1)»
         fila(Get, "/fapi/v1/commissionRate", Unico, verificado(20, 0)),
-        // :22 «1» sin ✔
-        fila(Get, "/fapi/v1/leverageBracket", Unico, NoVerificado),
+        // GET firmado, con o sin símbolo.
+        fila(Get, "/fapi/v1/leverageBracket", Unico, verificado(1, 0)),
         // :23 «1» sin ✔
         fila(Get, "/fapi/v1/exchangeInfo", Unico, NoVerificado),
         // :24 «1 ✔»

@@ -929,6 +929,7 @@ pub struct GlobalArena {
     /// Solo el host de F2 habilita esta ruta. Los backtests y F1 conservan sus formulas.
     pub cartera_uso: AtomicBool,
     margen_cartera: Mutex<Option<MargenCarteraPublicado>>,
+    pub tramos_mantenimiento: arc_swap::ArcSwapOption<crate::mantenimiento::Tablas>,
 }
 
 /// Capacidad F2 en USDT equivalentes y testigos de la misma publicación.
@@ -1078,6 +1079,7 @@ impl GlobalArena {
             applied_generation: AtomicU64::new(0),
             cartera_uso: AtomicBool::new(false),
             margen_cartera: Mutex::new(None),
+            tramos_mantenimiento: arc_swap::ArcSwapOption::empty(),
         }
     }
 }

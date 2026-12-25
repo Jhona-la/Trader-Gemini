@@ -374,6 +374,7 @@ pub struct OrderExecutor {
     pub arena: Arc<ArcSwapOption<quantum_arena::GlobalArena>>,
     pub ws: std::sync::Arc<crate::ws_executor::WsExecutor>,
     pub is_hedge_mode: AtomicBool,
+    cola_adl: std::sync::Mutex<crate::reconciliation::ColaAdl>,
     /// DINERO-EXACTO r1e: (generacion, cuerpo crudo) de la ultima GET
     /// /fapi/v2/account cuya respuesta llego. `fetch_account_lectura` suma 1
     /// a la generacion y guarda el texto en CADA lectura que llega;
@@ -564,6 +565,7 @@ impl OrderExecutor {
                 api_key, api_secret, is_testnet,
             )),
             is_hedge_mode: AtomicBool::new(true),
+            cola_adl: Default::default(),
             ultimo_texto_cuenta: std::sync::Mutex::new((0, String::new())),
         }
     }
@@ -1843,6 +1845,53 @@ impl OrderExecutor {
             .map_err(|e| format!("INCOME_EVIDENCE: {e:?}"))
     }
 
+    fn consulta_sin_simbolo(&self, ruta: &str, hora: u64) -> Result<ZeroAllocBuffer, String> {
+        let mut buf = ZeroAllocBuffer::new();
+        buf.push_str(self.client.get_base_url());
+        buf.push_str(ruta);
+        buf.push_str("?");
+        let inicio = buf.as_str().len();
+        buf.push_str("timestamp=");
+        buf.push_u64(hora);
+        let mut firma = [0u8; 64];
+        sign_payload_to_buffer(&buf.as_str()[inicio..], &self.api_secret.load(), &mut firma);
+        buf.push_str("&signature=");
+        buf.push_str(std::str::from_utf8(&firma).map_err(|e| e.to_string())?);
+        if buf.is_overflow() {
+            return Err("consulta de cuenta demasiado larga".into());
+        }
+        Ok(buf)
+    }
+
+    pub async fn descargar_tramos(&self) -> Result<quantum_arena::mantenimiento::Tablas, String> {
+        if self.is_paper_trading {
+            return Ok(Default::default());
+        }
+        let hora = self.get_synced_timestamp();
+        let cupo = self.check_exit_rate_limits(hora, Tramo::Lectura)?;
+        let buf = self.consulta_sin_simbolo("/fapi/v1/leverageBracket", hora)?;
+        // Una petición para todos los símbolos, sin reintento ni gasto de la reserva crítica.
+        let (limits, texto) = self.client
+            .get_payload_with_timeout(buf.as_str(), Some(std::time::Duration::from_secs(5)))
+            .await.map_err(|e| cupo.registrar_fallo(&e))?;
+        self.update_limits(&limits);
+        quantum_arena::mantenimiento::leer(&texto)
+    }
+
+    pub async fn posiciones_vigilante(&self) -> Result<Vec<crate::reconciliation::PositionRiskEntry>, String> {
+        if self.is_paper_trading {
+            return Ok(Vec::new());
+        }
+        let hora = self.get_synced_timestamp();
+        let cupo = self.check_exit_rate_limits(hora, Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK))?;
+        let buf = self.consulta_sin_simbolo("/fapi/v3/positionRisk", hora)?;
+        let (limits, texto) = self.get_payload_account(buf.as_str(), &cupo).await?;
+        self.update_limits(&limits);
+        self.cola_adl.lock().unwrap_or_else(|p| p.into_inner()).leer(&texto, |p, q| {
+            eprintln!("[ADL] {} {} sube a {q}/4", p.symbol, if p.is_long() { "LONG" } else { "SHORT" });
+        })
+    }
+
     /// F1.7: GET /fapi/v2/positionRisk — posiciones abiertas según el EXCHANGE.
     /// Fuente de verdad para reconciliación al arranque y periódica.
     pub async fn fetch_position_risk(
@@ -1855,21 +1904,7 @@ impl OrderExecutor {
 
         let cupo = self.check_exit_rate_limits(timestamp, Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK))?;
 
-        let mut buf = ZeroAllocBuffer::new();
-        buf.push_str(self.client.get_base_url());
-        buf.push_str("/fapi/v2/positionRisk?");
-        let payload_start = buf.as_str().len();
-        buf.push_str("timestamp=");
-        buf.push_u64(timestamp);
-
-        let mut sig_buf = [0u8; 64];
-        let payload = &buf.as_str()[payload_start..];
-        let api_secret = self.api_secret.load();
-        sign_payload_to_buffer(payload, &api_secret, &mut sig_buf);
-        let signature = unsafe { std::str::from_utf8_unchecked(&sig_buf) };
-        buf.push_str("&signature=");
-        buf.push_str(signature);
-
+        let buf = self.consulta_sin_simbolo("/fapi/v2/positionRisk", timestamp)?;
         let res = self.get_payload_account(buf.as_str(), &cupo).await;
         match res {
             Ok((limits, body)) => {
@@ -6400,6 +6435,7 @@ mod tests_n5c {
         };
         for f in [
             "fetch_position_risk",
+            "posiciones_vigilante",
             "cancel_algo_order_ids",
             "cancel_all_algo_open_orders",
             "place_algo_leg",
@@ -6417,6 +6453,7 @@ mod tests_n5c {
             assert!(!c.contains("Tramo::Lectura"), "{f} no lee en el tramo de lectura");
         }
         for f in [
+            "descargar_tramos",
             "fetch_income_page",
             "fetch_open_orders_inner",
             "fetch_open_positions",
@@ -6892,6 +6929,7 @@ mod tests_m4_c02 {
         };
         for f in [
             "fetch_position_risk",
+            "posiciones_vigilante",
             "cancel_all_algo_open_orders",
             "cancel_all_symbol_orders",
             "cancel_order",
@@ -7184,6 +7222,7 @@ pub(crate) mod tests_n20 {
             "aplanar_cuenta",
             "fetch_income_page",
             "fetch_position_risk",
+            "posiciones_vigilante",
             // CARTERA-1: GET /fapi/v1/assetIndex (catalogo de colateral).
             "obtener_asset_index",
             "fetch_open_algo_orders_inner",
@@ -8335,7 +8374,7 @@ mod tests_n23 {
         assert!(!c.contains("check_backoff("), "readmitir ya mira el freno");
         let produccion = CODIGO.split("#[cfg(test)]").next().unwrap_or("");
         let llamadas = produccion.matches("self.get_payload_account(").count();
-        assert_eq!(llamadas, 11);
+        assert_eq!(llamadas, 12);
         assert_eq!(produccion.matches("self.get_payload_account(buf.as_str(), &cupo)").count(), llamadas);
     }
 
@@ -8735,6 +8774,36 @@ mod tests_lote18 {
             }
         });
         Some((base, bitacora, h))
+    }
+
+    #[tokio::test]
+    async fn margen_un_get_firmado_sin_simbolo_y_una_sola_lectura_del_vigilante() {
+        let tabla = r#"[{"symbol":"ETHUSDT","brackets":[
+            {"notionalFloor":0,"notionalCap":1000,"maintMarginRatio":0.01,"cum":0}]}]"#;
+        let v3 = r#"[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"2","entryPrice":"100",
+            "markPrice":"102","liquidationPrice":"80","updateTime":123,"adl":3}]"#;
+        let (base, notas, tarea) = servidor(vec![ok(tabla), ok(v3)]).await.unwrap();
+        let ex = ejecutor(&base, true);
+        assert_eq!(ex.descargar_tramos().await.unwrap().len(), 1);
+        let filas = ex.posiciones_vigilante().await.unwrap();
+        let p = &filas[0];
+        assert_eq!((p.position_amt, p.entry_price, p.liquidation_price, p.update_time), (2.0, 100.0, 80.0, 123));
+        tarea.abort();
+        let notas = notas.lock().unwrap();
+        assert_eq!(notas.len(), 2);
+        for (peticion, ruta) in notas.iter().zip(["/fapi/v1/leverageBracket", "/fapi/v3/positionRisk"]) {
+            assert!(peticion.starts_with(&format!("GET {ruta}?timestamp=")));
+            assert!(peticion.contains("&signature=") && !peticion.contains("symbol="));
+        }
+    }
+
+    #[tokio::test]
+    async fn margen_tramos_respetan_el_cupo_de_lectura() {
+        let ex = ejecutor("http://127.0.0.1:9", true);
+        ex.observar_limites(&crate::client::BinanceRateLimits {
+            weight_1m: Some(2400), orders_10s: None, orders_1m: None,
+        }, ex.get_synced_timestamp());
+        assert!(matches!(ex.descargar_tramos().await, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT")));
     }
 
     #[tokio::test]

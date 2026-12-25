@@ -1037,6 +1037,7 @@ mod prueba_cierre {
             posiciones: Some(posiciones),
             available_balance: Some(saldo),
             total_margin_balance: Some(saldo),
+            margen_holgado: false,
             total_wallet_balance: Some(saldo),
             multi_assets_margin: Some(btc),
         }
