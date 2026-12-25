@@ -10,6 +10,7 @@
 //! Sin memoria: la forma sale entera de las últimas [`HORAS`] velas cerradas, así que un reinicio no la
 //! cambia. Sólo calcula cuánto debe haber de cada moneda; no manda órdenes.
 
+use crate::cartera_mas::{self as mas, Mas};
 use crate::plazas::{self, Plaza, Vela};
 use crate::seis_red::Redes;
 
@@ -20,7 +21,11 @@ pub const PASO: usize = 4;
 /// Las que miran otras plazas, ordenadas entre las cien como las propias: Upbit cara, su cambio y su atención, y
 /// Coinbase cara y su atención.
 pub const DE_FUERA: usize = 5;
-pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + DE_FUERA;
+/// Las que no salen de una vela de la propia moneda en Binance: las de la app, las de otras plazas y las nuevas.
+const AJENAS: usize = mas::DE_LA_APP + DE_FUERA + mas::NUEVAS;
+pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + AJENAS;
+/// Dónde empiezan las de otras plazas. Antes van las cinco de la app y detrás, las nuevas.
+pub const POR_FUERA: usize = MEDIDAS - mas::NUEVAS - DE_FUERA;
 /// Upbit y Coinbase.
 pub const PLAZAS: usize = 2;
 /// Velas de cuatro horas que hacen falta de cada plaza: lo que mira una decisión y las de los tres últimos días.
@@ -56,6 +61,7 @@ pub struct Serie<'a> {
     pub pago: &'a [f64],
     /// Sus velas en otras plazas, una por decisión y la última la de ahora. Vacío donde no cotiza.
     pub fuera: [&'a [Vela]; PLAZAS],
+    pub mas: Mas<'a>,
 }
 
 impl Serie<'_> {
@@ -333,13 +339,35 @@ fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
         .iter()
         .map(|(i, sd, _)| (*i, sd.max(suelo), [0.0; MEDIDAS]))
         .collect();
-    let fuera: Vec<_> = v
-        .iter()
-        .map(|(i, ..)| de_fuera(plazas, *i, VELAS - 1 - atras))
+    let quienes: Vec<&Serie> = v.iter().map(|q| &series[q.0]).collect();
+    let app = mas::de_la_app(&quienes, t);
+    let mes = |s: &&Serie| (t + 1 - MES..=t).map(|k| mas::o_cero(s.paso(k))).collect();
+    let residuos = mas::residuos(&quienes.iter().map(mes).collect::<Vec<_>>());
+    let ajenas: Vec<Vec<f64>> = (v.iter().zip(&quienes).enumerate())
+        .map(|(k, ((i, ..), s))| {
+            let dormidas =
+                (s.mas.dormidas.iter().rev().nth(atras)).unwrap_or(&[f64::NAN; mas::DORMIDAS]);
+            [
+                &app[k][..],
+                &de_fuera(plazas, *i, VELAS - 1 - atras),
+                &mas::contado(s, t),
+                &mas::abierto(s, t),
+                &residuos[k],
+                &mas::dentro(s, t),
+                dormidas,
+            ]
+            .concat()
+        })
         .collect();
+    // El estudio guardaba éstas con la mitad de cifras: dos que sólo se distinguen en la última comparten puesto
+    let corta = |x: f64| f64::from(x as f32);
     let propias = (0..PROPIAS).map(|k| (k, crudas.iter().map(|m| m[k]).collect()));
-    let ajenas =
-        (0..DE_FUERA).map(|k| (MEDIDAS - DE_FUERA + k, fuera.iter().map(|m| m[k]).collect()));
+    let ajenas = (0..AJENAS).map(|k| {
+        (
+            MEDIDAS - AJENAS + k,
+            ajenas.iter().map(|m| corta(m[k])).collect(),
+        )
+    });
     for (k, columna) in propias.chain(ajenas) {
         let columna: Vec<f64> = columna;
         let (p, hay) = puestos(&columna);
@@ -703,6 +731,7 @@ mod tests {
                 prima: &s[6],
                 pago: &s[7],
                 fuera: [&[]; PLAZAS],
+                mas: Mas::default(),
             })
             .collect()
     }
@@ -811,7 +840,7 @@ mod tests {
     #[test]
     fn mira_otras_plazas() {
         let m = mercado();
-        let seis = Seis::lee(&archivo((MEDIDAS - DE_FUERA + 2) as u8, -1.0)).unwrap();
+        let seis = Seis::lee(&archivo((POR_FUERA + 2) as u8, -1.0)).unwrap();
         let mut s = series(&m);
         assert!(seis.objetivo(&s).is_none());
         // La 4 negocia otra cosa los tres últimos días. La 6 no cotiza allí.
@@ -892,6 +921,7 @@ mod tests {
             prima: &plano,
             pago: &plano,
             fuera: [&[]; PLAZAS],
+            mas: Mas::default(),
         }; 12];
         assert!(seis.objetivo(&quieta).is_none());
     }

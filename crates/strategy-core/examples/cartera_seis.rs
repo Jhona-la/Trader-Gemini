@@ -26,6 +26,7 @@ fn main() {
                 prima: s(6),
                 pago: s(7),
                 fuera: [&[]; PLAZAS],
+                mas: Default::default(),
             }
         })
         .collect();

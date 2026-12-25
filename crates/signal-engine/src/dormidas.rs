@@ -2,7 +2,7 @@
 //! catorce dicen algo que las medidas de la cartera no saben (PREREGISTRO_DORMIDOS_SOBRE_SEIS.md): quince cifras.
 
 use std::collections::VecDeque;
-use strategy_core::cartera_mas::{en_corto, o_cero, DORMIDAS};
+use strategy_core::cartera_mas::{o_cero, DORMIDAS};
 use strategy_core::cartera_seis::Serie;
 
 /// El volumen de las últimas `N` horas, cada una en su parte del total.
@@ -114,11 +114,60 @@ pub fn dormidas(s: &Serie, cuando: &[usize]) -> Vec<[f64; DORMIDAS]> {
             onda.update(r, ofi, ancho, sd).soliton_propagation_velocity,
         ];
         if let Ok(j) = cuando.binary_search(&t) {
-            sale[j] = en_corto(dice);
+            sale[j] = dice;
         }
         vv += (r * r - vv) / 168.0;
         vl += (r * r - vl) / 2160.0;
         lvm += (lv - lvm) / 720.0;
     }
     sale
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use strategy_core::cartera_seis::{HORAS, PLAZAS};
+
+    #[test]
+    fn dan_quince_cifras_y_no_miran_lo_que_viene_despues() {
+        let mut x: u64 = 20_261_225;
+        let mut azar = || {
+            x = (x.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / 2_147_483_648.0 - 0.5
+        };
+        let mut v: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::new());
+        let mut p = 100.0f64;
+        for _ in 0..HORAS {
+            p *= (azar() * 0.02).exp();
+            let q = 1e6 * (1.5 + azar());
+            for (v, x) in
+                v.iter_mut()
+                    .zip([p, p * 1.003, p * 0.996, q, 1e3, q * (0.5 + 0.3 * azar())])
+            {
+                v.push(x);
+            }
+        }
+        let mira = |v: &[Vec<f64>; 6]| {
+            let s = Serie {
+                cierre: &v[0],
+                alto: &v[1],
+                bajo: &v[2],
+                volumen_usdt: &v[3],
+                operaciones: &v[4],
+                compra_usdt: &v[5],
+                prima: &v[4],
+                pago: &v[4],
+                fuera: [&[]; PLAZAS],
+                mas: Default::default(),
+            };
+            dormidas(&s, &[HORAS - 41, HORAS - 1])
+        };
+        let antes = mira(&v);
+        assert!(antes.iter().flatten().all(|x| x.is_finite()), "{antes:?}");
+        v.iter_mut().for_each(|v| v[HORAS - 40..].fill(1.0));
+        let despues = mira(&v);
+        assert_eq!(antes[0], despues[0]);
+        assert_ne!(antes[1], despues[1]);
+        assert_eq!(mira(&v), despues, "la misma serie, lo mismo");
+    }
 }

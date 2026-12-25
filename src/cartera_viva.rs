@@ -427,6 +427,7 @@ impl Historia {
             prima,
             pago,
             fuera: self.fuera.each_ref().map(|f| f.fila.as_slice()),
+            mas: Default::default(),
         }
     }
 

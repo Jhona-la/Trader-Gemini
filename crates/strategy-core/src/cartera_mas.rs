@@ -12,6 +12,8 @@ pub const DEL_ABIERTO: usize = 9;
 pub const DE_RESIDUO: usize = 7;
 pub const DE_DENTRO: usize = 9;
 pub const DORMIDAS: usize = 15;
+/// Las que no son de la app. Van en ese orden: contado, abierto, residuos, dentro y dormidas.
+pub const NUEVAS: usize = DEL_CONTADO + DEL_ABIERTO + DE_RESIDUO + DE_DENTRO + DORMIDAS;
 /// Un mes de horas: lo que mira la medida que más atrás va.
 const MES: usize = 720;
 
@@ -28,6 +30,8 @@ pub struct Mas<'a> {
     /// Contratos abiertos, lo mismo en dólares, largos entre cortos de los grandes (posiciones) y de todos (cuentas).
     pub abierto: &'a [[f64; 4]],
     pub dentro: &'a [Hora],
+    /// Lo que dijeron los algoritmos dormidos en cada decisión, la última la de ahora.
+    pub dormidas: &'a [[f64; DORMIDAS]],
 }
 
 /// La posición en una lista que acaba a la vez que la serie. `None` si no llega tan atrás.
@@ -61,12 +65,6 @@ fn ln(x: f64) -> f64 {
     }
 }
 
-/// El estudio guardaba cada medida con la mitad de cifras: dos que sólo difieren en la última eran iguales y compartían
-/// puesto. Aquí también.
-pub fn en_corto<const N: usize>(x: [f64; N]) -> [f64; N] {
-    x.map(|x| f64::from(x as f32))
-}
-
 pub fn o_cero(x: f64) -> f64 {
     if x.is_finite() {
         x
@@ -76,8 +74,11 @@ pub fn o_cero(x: f64) -> f64 {
 }
 
 /// El futuro contra el contado: cuánto más caro está que en el último mes, cuánto se negocia de más y quién compra.
-pub fn contado(s: &Serie, m: &Mas, t: usize) -> [f64; DEL_CONTADO] {
-    let alli = |t: usize, j: usize| en(m.contado, t).map_or(f64::NAN, |x| x[j]);
+pub fn contado(s: &Serie, t: usize) -> [f64; DEL_CONTADO] {
+    if s.mas.contado.is_empty() {
+        return [f64::NAN; DEL_CONTADO];
+    }
+    let alli = |t: usize, j: usize| en(s.mas.contado, t).map_or(f64::NAN, |x| x[j]);
     let caro = |t: usize| ln(s.cierre[t]) - ln(alli(t, 0));
     let aqui = |t: usize| suma(24, 1, t, |i| o_cero(s.volumen_usdt[i]));
     let parte = |t: usize| ln(suma(24, 12, t, |i| alli(i, 1))) - ln(aqui(t));
@@ -97,12 +98,12 @@ pub fn contado(s: &Serie, m: &Mas, t: usize) -> [f64; DEL_CONTADO] {
 }
 
 /// Cuánto dinero hay apostado, cómo cambia y de qué lado están los grandes y los demás.
-pub fn abierto(s: &Serie, m: &Mas, t: usize) -> [f64; DEL_ABIERTO] {
-    // un dato vale hasta tres horas más
+pub fn abierto(s: &Serie, t: usize) -> [f64; DEL_ABIERTO] {
+    // un dato vale hasta seis horas más
     let v = |t: usize, j: usize| {
-        (t.saturating_sub(3)..=t)
+        (t.saturating_sub(6)..=t)
             .rev()
-            .filter_map(|i| en(m.abierto, i))
+            .filter_map(|i| en(s.mas.abierto, i))
             .map(|x| x[j])
             .find(|x| x.is_finite())
             .map_or(f64::NAN, ln)
@@ -115,7 +116,7 @@ pub fn abierto(s: &Serie, m: &Mas, t: usize) -> [f64; DEL_ABIERTO] {
         cambio(0, 4),
         cambio(0, 24),
         cambio(0, 168),
-        v(t, 1) - ln(suma(24, 1, t, |i| o_cero(s.volumen_usdt[i]))),
+        v(t, 1) - ln(suma(24, 1, t, |i| o_cero(s.volumen_usdt[i])) + 1e-9),
         grandes,
         todos,
         grandes - todos,
@@ -178,9 +179,9 @@ pub fn horas(minutos: &[[f64; 3]]) -> Vec<Hora> {
 }
 
 /// Lo que se ve dentro de la hora y no en su vela.
-pub fn dentro(m: &Mas, t: usize) -> [f64; DE_DENTRO] {
+pub fn dentro(s: &Serie, t: usize) -> [f64; DE_DENTRO] {
     let v = |t: usize, j: usize| {
-        let h = en(m.dentro, t).filter(|h| h[11] >= 30.0);
+        let h = en(s.mas.dentro, t).filter(|h| h[11] >= 30.0);
         h.map_or(f64::NAN, |h| h[j])
     };
     let s = |j: usize, k: usize| suma(k, k * 3 / 4, t, |i| v(i, j));
@@ -421,14 +422,14 @@ fn colas(series: &[&Serie], t: usize) -> Vec<f64> {
 }
 
 /// Dinero de la semana negociado algo por encima del precio de ahora, menos el negociado algo por debajo.
-fn inventario(s: &Serie, m: &Mas, t: usize) -> f64 {
+fn inventario(s: &Serie, t: usize) -> f64 {
     let c = &s.cierre[t - 168..=t];
     let r: Vec<f64> = c.windows(2).map(|w| ln(w[1]) - ln(w[0])).collect();
     let me = r.iter().sum::<f64>() / 168.0;
     let sd = (r.iter().map(|x| (x - me).powi(2)).sum::<f64>() / 168.0).sqrt();
     let (mut neto, mut todo) = (0.0, 0.0);
     for i in t - 167..=t {
-        let (q, v) = (s.volumen_usdt[i], en(m.volumen, i).unwrap_or(f64::NAN));
+        let (q, v) = (s.volumen_usdt[i], en(s.mas.volumen, i).unwrap_or(f64::NAN));
         let d = ln(q / v / s.cierre[t]) / sd;
         if !(d.is_finite() && q > 0.0 && v > 0.0 && sd > 1e-10) {
             return f64::NAN;
@@ -463,11 +464,11 @@ fn horario(s: &Serie, t: usize) -> f64 {
 }
 
 /// Si dentro de cada hora el precio acaba lejos o cerca de donde se negoció más.
-fn fase(s: &Serie, m: &Mas, t: usize) -> f64 {
+fn fase(s: &Serie, t: usize) -> f64 {
     let (mut suma, mut n) = (0.0, 0);
     for i in t - 23..=t {
         let (alto, bajo, q) = (s.alto[i], s.bajo[i], s.volumen_usdt[i]);
-        let v = en(m.volumen, i).unwrap_or(f64::NAN);
+        let v = en(s.mas.volumen, i).unwrap_or(f64::NAN);
         let (antes, fin, medio) = (s.cierre[i - 1], s.cierre[i], q / v);
         let bien = alto > bajo && bajo > 0.0 && q > 0.0 && v > 0.0 && antes > 0.0;
         if bien && (bajo..=alto).contains(&fin) && (bajo..=alto).contains(&medio) {
@@ -484,17 +485,241 @@ fn fase(s: &Serie, m: &Mas, t: usize) -> f64 {
 }
 
 /// Las cinco que propuso la app, para las cien monedas de una decisión.
-pub fn de_la_app(series: &[&Serie], mas: &[&Mas], t: usize) -> Vec<[f64; DE_LA_APP]> {
+pub fn de_la_app(series: &[&Serie], t: usize) -> Vec<[f64; DE_LA_APP]> {
     let (pares, colas) = (pares(series, t), colas(series, t));
-    (series.iter().zip(mas).enumerate())
-        .map(|(i, (s, m))| {
-            [
-                pares[i],
-                inventario(s, m, t),
-                horario(s, t),
-                colas[i],
-                fase(s, m, t),
-            ]
-        })
+    (series.iter().zip(pares.into_iter().zip(colas)))
+        .map(|(s, (pares, colas))| [pares, inventario(s, t), horario(s, t), colas, fase(s, t)])
         .collect()
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use crate::cartera_seis::PLAZAS;
+
+    const N: usize = 40;
+
+    struct Moneda {
+        velas: [Vec<f64>; 7],
+        contado: Vec<[f64; 3]>,
+        abierto: Vec<[f64; 4]>,
+        dentro: Vec<Hora>,
+    }
+
+    /// Dos familias que se mueven con el mercado, cada una con lo suyo, y algo propio de cada moneda.
+    fn mercado() -> Vec<Moneda> {
+        let mut x: u64 = 20_261_225;
+        let mut azar = || {
+            x = (x.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / 2_147_483_648.0 - 0.5
+        };
+        let comun: Vec<[f64; 3]> = (0..HORAS)
+            .map(|_| std::array::from_fn(|_| azar() * 0.02))
+            .collect();
+        (0..N)
+            .map(|i| {
+                let (mut p, mut oi) = (10.0 + i as f64, 1e6);
+                let mut m = Moneda {
+                    velas: std::array::from_fn(|_| Vec::new()),
+                    contado: vec![],
+                    abierto: vec![],
+                    dentro: vec![],
+                };
+                for c in &comun {
+                    p *= (c[0] + c[1 + i % 2] + azar() * 0.004).exp();
+                    oi *= (azar() * 0.02).exp();
+                    let (q, n) = (1e6 * (1.5 + azar()), 1000.0 * (1.5 + azar()));
+                    let compra = q * (0.5 + 0.2 * azar());
+                    let v = q / (p * (1.0 + 0.001 * azar()));
+                    for (s, x) in m
+                        .velas
+                        .iter_mut()
+                        .zip([p, p * 1.004, p * 0.996, q, n, compra, v])
+                    {
+                        s.push(x);
+                    }
+                    m.contado.push([
+                        p * (1.0 + 0.002 * azar()),
+                        q * 0.3 * (1.5 + azar()),
+                        q * 0.2,
+                    ]);
+                    m.abierto.push([oi, oi * p, 1.5 + azar(), 1.2 + azar()]);
+                    let mut h: Hora = std::array::from_fn(|_| 1e-4 * (1.5 + azar()));
+                    (h[1], h[11]) = (4.0, 60.0);
+                    m.dentro.push(h);
+                }
+                m
+            })
+            .collect()
+    }
+
+    fn series(m: &[Moneda]) -> Vec<Serie<'_>> {
+        m.iter()
+            .map(|m| Serie {
+                cierre: &m.velas[0],
+                alto: &m.velas[1],
+                bajo: &m.velas[2],
+                volumen_usdt: &m.velas[3],
+                operaciones: &m.velas[4],
+                compra_usdt: &m.velas[5],
+                prima: &m.velas[6],
+                pago: &m.velas[6],
+                fuera: [&[]; PLAZAS],
+                mas: Mas {
+                    volumen: &m.velas[6],
+                    contado: &m.contado,
+                    abierto: &m.abierto,
+                    dentro: &m.dentro,
+                    dormidas: &[],
+                },
+            })
+            .collect()
+    }
+
+    /// Todas las cuentas de todas las monedas en una hora.
+    fn todo(m: &[Moneda], t: usize) -> Vec<Vec<f64>> {
+        let s = series(m);
+        let quienes: Vec<&Serie> = s.iter().collect();
+        let paso = |s: &&Serie, k: usize| (s.cierre[k] / s.cierre[k - 1]).ln();
+        let pasos: Vec<Vec<f64>> = (quienes.iter())
+            .map(|s| (t + 1 - MES..=t).map(|k| paso(s, k)).collect())
+            .collect();
+        let (app, resto) = (de_la_app(&quienes, t), residuos(&pasos));
+        (s.iter().zip(app.iter().zip(&resto)))
+            .map(|(s, (a, r))| [&a[..], &contado(s, t), &abierto(s, t), r, &dentro(s, t)].concat())
+            .collect()
+    }
+
+    #[test]
+    fn nada_mira_lo_que_viene_despues() {
+        let mut m = mercado();
+        let t = HORAS - 30;
+        let antes = todo(&m, t);
+        assert!(antes.iter().flatten().all(|x| x.is_finite()));
+        for m in &mut m {
+            m.velas.iter_mut().for_each(|v| v[t + 1..].fill(1.0));
+            m.contado[t + 1..].fill([1.0; 3]);
+            m.abierto[t + 1..].fill([1.0; 4]);
+            m.dentro[t + 1..].fill([1.0; 12]);
+        }
+        assert_eq!(todo(&m, t), antes);
+        // y la prueba lo notaría: con una hora más, casi todo cambia
+        let despues = todo(&m, t + 1);
+        let distintas = (antes.iter().flatten())
+            .zip(despues.iter().flatten())
+            .filter(|(a, b)| a != b);
+        assert!(distintas.count() > N * 30);
+    }
+
+    #[test]
+    fn lo_que_explica_el_mercado_no_es_residuo() {
+        let mut m = mercado();
+        let t = HORAS - 1;
+        // una moneda sube un 6 % por su cuenta en el último día
+        for (k, p) in m[4].velas[0].iter_mut().skip(HORAS - 24).enumerate() {
+            *p *= 1.0 + 0.0025 * (k + 1) as f64;
+        }
+        let f = todo(&m, t);
+        let r = |i: usize, k: usize| f[i][DE_LA_APP + DEL_CONTADO + DEL_ABIERTO + k];
+        assert!(
+            (0..N).all(|i| (0.5..1.0).contains(&r(i, 6))),
+            "lo explicado"
+        );
+        let otras = (0..N)
+            .filter(|i| *i != 4)
+            .map(|i| r(i, 1).abs())
+            .fold(0.0, f64::max);
+        assert!(r(4, 1) > 1.5 * otras, "{} y {otras}", r(4, 1));
+        // las de su familia son sus vecinas: sus movimientos se parecen y los de la otra no
+        let familia = |k: usize| {
+            (0..N)
+                .filter(move |i| i % 2 == k)
+                .map(|i| f[i][0])
+                .sum::<f64>()
+                / 20.0
+        };
+        let suya = |i: usize, k: usize| (f[i][0] - familia(k)).abs();
+        assert!((0..N).all(|i| suya(i, i % 2) < suya(i, 1 - i % 2)), "pares");
+    }
+
+    #[test]
+    fn el_contado_que_va_igual_no_dice_nada() {
+        let mut m = mercado();
+        for m in &mut m {
+            for (t, c) in m.contado.iter_mut().enumerate() {
+                *c = [
+                    m.velas[0][t] / 1000.0,
+                    m.velas[3][t] / 2.0,
+                    m.velas[5][t] / 2.0,
+                ];
+            }
+        }
+        let f = contado(&series(&m)[3], HORAS - 1);
+        for (k, sale) in [(0, 0.0), (1, 0.5f64.ln()), (2, 0.0), (6, 0.0)] {
+            assert!((f[k] - sale).abs() < 1e-9, "{k}: {}", f[k]);
+        }
+        m[3].contado.clear();
+        assert!(contado(&series(&m)[3], HORAS - 1)
+            .iter()
+            .all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn el_interes_abierto_vale_seis_horas_mas() {
+        let mut m = mercado();
+        let t = HORAS - 1;
+        let hace = |m: &[Moneda], t: usize| abierto(&series(m)[0], t)[4];
+        let ultimo = m[0].abierto[t - 6][2].ln();
+        m[0].abierto[t - 5..].fill([f64::NAN; 4]);
+        assert_eq!(hace(&m, t), ultimo);
+        m[0].abierto[t - 6] = [f64::NAN; 4];
+        assert!(hace(&m, t).is_nan());
+    }
+
+    #[test]
+    fn una_hora_a_mano() {
+        let mut minutos = vec![[100.0, 10.0, 6.0]; 60];
+        minutos[1][0] = 101.0;
+        minutos[15][2] = 10.0; // en el minuto 15 sólo se compra
+        let h = horas(&minutos);
+        assert_eq!(h.len(), 1);
+        let a = 1.01f64.ln();
+        let bien = [
+            0.8,
+            4.0,
+            40.0,
+            600.0,
+            2.0 * a * a,
+            0.0,
+            a * a,
+            a,
+            -a * a,
+            0.0,
+            20.0 * a,
+            59.0,
+        ];
+        for (k, (x, y)) in h[0].iter().zip(bien).enumerate() {
+            assert!((x - y).abs() < 1e-12, "{k}: {x} y {y}");
+        }
+        // con menos de media hora de minutos, esa hora no cuenta
+        minutos[..31].fill([f64::NAN; 3]);
+        assert!(horas(&minutos)[0][11] < 30.0);
+    }
+
+    #[test]
+    fn los_giros_dan_los_vectores_propios() {
+        let a = vec![
+            vec![4.0, 1.0, 0.5],
+            vec![1.0, 3.0, -0.2],
+            vec![0.5, -0.2, 1.0],
+        ];
+        let (valores, v) = propios(&mut a.clone());
+        for k in 0..3 {
+            for i in 0..3 {
+                let av: f64 = (0..3).map(|j| a[i][j] * v[j][k]).sum();
+                assert!((av - valores[k] * v[i][k]).abs() < 1e-10);
+            }
+        }
+        assert!((valores.iter().sum::<f64>() - 8.0).abs() < 1e-10);
+    }
 }
