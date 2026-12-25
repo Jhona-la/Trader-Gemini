@@ -45,10 +45,9 @@ fn movimientos(
 ) -> Result<(Movimientos, HashMap<u64, f64>), &'static str> {
     let mut caja = Movimientos::default();
     let mut externos = HashMap::new();
-    for f in filas.iter().filter(|f| f.time > desde && f.time <= hasta) {
-        if f.asset != "USDT" {
-            return Err("movimiento en otro activo");
-        }
+    // Una comisión pagada en BNB sale del saldo en BNB: aquí sólo se cuadra el de USDT.
+    let de_usdt = |f: &&IncomeEntry| f.asset == "USDT" && f.time > desde && f.time <= hasta;
+    for f in filas.iter().filter(de_usdt) {
         if f.tran_id == 0 || !f.income.is_finite() {
             return Err("identidad o importe");
         }
@@ -58,7 +57,8 @@ fn movimientos(
         match f.income_type.as_str() {
             "REALIZED_PNL" => caja.realizado += f.income,
             "FUNDING_FEE" => caja.financiacion += f.income,
-            "COMMISSION" => {
+            // El cargo de una liquidación y las devoluciones también son dinero que sale o entra por operar.
+            "COMMISSION" | "COMMISSION_REBATE" | "INSURANCE_CLEAR" => {
                 caja.comisiones += super::signed_commission_cost(f.income).ok_or("comisión")?
             }
             tipo if risk_engine::drawdown::es_flujo_externo(tipo) => {
@@ -322,6 +322,24 @@ mod pruebas {
         libro.resolver(Some((1, 30, true)), &filas);
         assert_eq!(libro.base, Some((30, 62.90)));
         assert!(!libro.validador.congelado());
+    }
+
+    #[test]
+    fn capital_una_liquidacion_se_cuenta_y_el_bnb_no_estorba() {
+        let mut bnb = fila(3, "COMMISSION", -0.01);
+        bnb.asset = "BNB".into();
+        let filas = [
+            fila(1, "INSURANCE_CLEAR", -0.5),
+            fila(2, "COMMISSION_REBATE", 0.1),
+            bnb,
+        ];
+        let mut libro = libro();
+        libro.corte(1, 20, Some((49.6, 19)));
+        libro.resolver(Some((1, 20, true)), &filas);
+        assert_eq!(libro.base, Some((20, 49.6)));
+        assert!(!libro.validador.congelado());
+        // Una clase que no conoce sigue sin adivinarse.
+        assert!(movimientos(&[fila(4, "RARA", 1.0)], 10, 20, 19, &Default::default()).is_err());
     }
 
     #[test]
