@@ -369,7 +369,7 @@ mod pruebas {
             .unwrap();
         let corte = ahora.as_millis() as u64 / PERIODO * PERIODO;
         let plazas = Plazas::nuevas(data_pipeline::http_cliente::cliente_compartido().unwrap());
-        for p in 0..PLAZAS {
+        for (p, nombre) in NOMBRES.iter().enumerate() {
             let t = Instant::now();
             for s in ["BTCUSDT", "1000PEPEUSDT", "CELOUSDT", "NOEXISTEUSDT"] {
                 let desde = DeFuera::default().desde(corte);
@@ -377,17 +377,13 @@ mod pruebas {
                 let bien = |v: &Velas| {
                     v.windows(2).all(|w| w[0].0 < w[1].0) && v.iter().all(|x| x.0 % PERIODO == 0)
                 };
+                let ultima = |x: &(u64, Vela)| x.0 == corte || !se_mira(p, corte / 1000);
                 assert!(
-                    bien(&v) && v.last().is_none_or(|x| x.0 == corte),
+                    bien(&v) && v.last().is_none_or(ultima),
                     "{s} {:?}",
                     v.last()
                 );
-                println!(
-                    "{} {s}: {} velas, la última {:?}",
-                    NOMBRES[p],
-                    v.len(),
-                    v.last()
-                );
+                println!("{nombre} {s}: {} velas, la última {:?}", v.len(), v.last());
             }
             println!("{:.1} s", t.elapsed().as_secs_f64());
         }

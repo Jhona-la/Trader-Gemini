@@ -60,7 +60,7 @@ pub fn se_mira(plaza: usize, cierra: u64) -> bool {
     let abre = cierra.saturating_sub(PASO as u64 * 3600);
     let dia = abre / 86_400;
     let lunes = dia % 7 == 4; // el 1 de enero de 1970 fue jueves
-    plaza != 1 || abre % 86_400 != 0 || !lunes && dia_del_mes(dia) != 1
+    plaza != 1 || !abre.is_multiple_of(86_400) || !lunes && dia_del_mes(dia) != 1
 }
 
 /// Del 1 al 31, contando los días desde el 1 de enero de 1970 (Hinnant, «days_from_civil» al revés).
