@@ -74,6 +74,7 @@ const POSICIONES: &str = "/fapi/v2/positionRisk";
 const ABIERTAS: &str = "/fapi/v1/openOrders";
 const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
+const APALANCAMIENTO: &str = "/fapi/v1/leverage";
 
 /// La referencia opcional es (día UTC desde Unix, patrimonio USDT al abrir ese día).
 /// Sólo se utiliza si no existe referencia persistida para ese día.
@@ -1275,6 +1276,17 @@ const DUDOSOS: [i64; 5] = [-1000, -1001, -1006, -1007, -4116];
 /// también la siguiente, el doble, y así hasta media hora: Testnet no admite más XPL y se le pedía cada minuto.
 const CASTIGO_MS: u64 = 60_000;
 const RETIRADA_MS: u64 = 3 * MS_POR_DIA_UTC;
+/// La posición pasaría de lo que Binance deja con el apalancamiento que tiene esa moneda. Con menos
+/// apalancamiento deja más, así que se baja un escalón cada vez que lo dice.
+const NO_CABE: i64 = -2027;
+const ESCALONES: [u8; 4] = [10, 5, 3, 2];
+
+fn siguiente_escalon(bajados: &mut Mapa<usize>, simbolo: &str) -> Option<u8> {
+    let n = bajados.entry(simbolo.to_owned()).or_default();
+    let x = ESCALONES.get(*n).copied();
+    *n += 1;
+    x
+}
 
 fn interpretar(p: &Pedido, estado: u16, cuerpo: &str) -> Resultado<Respuesta> {
     if !(200..300).contains(&estado) {
@@ -1487,6 +1499,8 @@ struct Testnet {
     origen_utc: std::sync::atomic::AtomicU64,
     /// Uno por bolsa: el límite es de cada dirección y la real la comparte el capturador.
     gobernador: [Mutex<Gobernador>; 2],
+    /// Cuántos escalones de apalancamiento se le han bajado a cada moneda.
+    bajados: Mutex<Mapa<usize>>,
 }
 
 impl Testnet {
@@ -1507,6 +1521,7 @@ impl Testnet {
             origen: Instant::now(),
             origen_utc: std::sync::atomic::AtomicU64::new(0),
             gobernador: std::array::from_fn(|_| Mutex::new(Gobernador::nuevo())),
+            bajados: Mutex::default(),
         })
     }
 
@@ -1635,6 +1650,20 @@ impl Testnet {
         Ok(())
     }
 
+    /// Si no se puede bajar, la moneda se queda como estaba y descansa como con cualquier rechazo.
+    async fn bajar_apalancamiento(&self, simbolo: &str) -> Resultado<()> {
+        let escalon =
+            |mut b: std::sync::MutexGuard<Mapa<usize>>| siguiente_escalon(&mut b, simbolo);
+        let Some(x) = self.bajados.lock().map(escalon).unwrap_or(None) else {
+            return Ok(());
+        };
+        let consulta = format!("symbol={}&leverage={x}", codificar(simbolo));
+        self.leer(Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?)
+            .await?;
+        println!("APALANCAMIENTO {simbolo} {x}");
+        Ok(())
+    }
+
     /// Una orden ajena dentro de la reserva puede abrir algo cuando ya no mira nadie.
     async fn sin_ajenas(&self) -> Resultado<()> {
         let reserva = self.reserva()?;
@@ -1745,7 +1774,13 @@ impl Bolsa for Testnet {
         let Some((estado, cuerpo)) = self.enviar(peticion).await? else {
             return Ok(Respuesta::SinTurno);
         };
-        interpretar(pedido, estado, &cuerpo)
+        let r = interpretar(pedido, estado, &cuerpo);
+        if r == Ok(Respuesta::Rechazada(NO_CABE)) {
+            if let Err(e) = self.bajar_apalancamiento(&pedido.simbolo).await {
+                eprintln!("{}: apalancamiento sin bajar: {e}", pedido.simbolo);
+            }
+        }
+        r
     }
 }
 
@@ -3457,6 +3492,21 @@ mod pruebas {
         m.respuesta(&p, interpretar(&p, 400, r#"{"code":-1007}"#), 72_001);
         let v = paso(&mut m, T + 78_001, &c, Some(&o));
         assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p.id));
+    }
+
+    /// Cada moneda baja por su escalera y, al llegar abajo, se queda.
+    #[test]
+    fn el_apalancamiento_baja_un_escalon_por_rechazo() {
+        let mut b = Mapa::new();
+        let mut baja = |s| siguiente_escalon(&mut b, s);
+        assert_eq!(
+            [baja("X"), baja("X"), baja("Y")],
+            [Some(10), Some(5), Some(10)]
+        );
+        assert_eq!([baja("X"), baja("X"), baja("X")], [Some(3), Some(2), None]);
+        let consulta = "symbol=X&leverage=5".to_owned();
+        let p = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta).unwrap();
+        assert_eq!((p.origen(), p.coste.ordenes), (TESTNET, 0));
     }
 
     /// Rechazada una vez tras otra, descansa el doble cada vez, hasta 32 minutos. Una que entra lo borra.
