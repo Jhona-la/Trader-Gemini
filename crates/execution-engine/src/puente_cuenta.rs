@@ -2899,7 +2899,11 @@ impl PuenteCuenta {
                         fila.marca_ms,
                         // El precio de marca puede mover el uPnL sin mover la posición.
                         previa.cantidad == fila.cantidad
-                            && previa.margin_asset == fila.margin_asset,
+                            && mismo_margen(
+                                &fila.clave.0,
+                                previa.margin_asset.as_deref(),
+                                fila.margin_asset.as_deref(),
+                            ),
                     )
                 })
             })
@@ -3975,6 +3979,19 @@ pub fn margen_en_activo(simbolo: &str, ma: Option<&str>, activo: &str) -> bool {
     match ma {
         Some(m) if !m.is_empty() => m == activo,
         _ => simbolo.ends_with(activo),
+    }
+}
+
+/// ¿Dicen el mismo activo de margen el stream y la REST? El stream trae `ma`; `/fapi/v2/account` no trae
+/// el campo, y callar no es contradecir: vale el sufijo del símbolo.
+fn mismo_margen(simbolo: &str, una: Option<&str>, otra: Option<&str>) -> bool {
+    fn dice(m: Option<&str>) -> Option<&str> {
+        m.filter(|m| !m.is_empty())
+    }
+    match (dice(una), dice(otra)) {
+        (Some(a), Some(b)) => a == b,
+        (Some(m), None) | (None, Some(m)) => margen_en_activo(simbolo, None, m),
+        (None, None) => true,
     }
 }
 
