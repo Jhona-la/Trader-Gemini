@@ -23,6 +23,7 @@ fn test_f1_032_order_ack_terminal_inactive_properties() {
             order_type: "LIMIT".to_string(),
             update_time: 1_700_000_000,
             fills: vec![],
+            ..Default::default()
         };
         assert!(!ack.is_filled(), "{} no debe ser considerado filled", terminal_status);
         assert!(!ack.is_active(), "{} no debe ser considerado active", terminal_status);
@@ -44,6 +45,7 @@ fn test_f1_032_order_ack_terminal_inactive_properties() {
             order_type: "LIMIT".to_string(),
             update_time: 1_700_000_000,
             fills: vec![],
+            ..Default::default()
         };
         assert!(ack.is_active(), "{} debe ser considerado active", active_status);
     }
@@ -63,6 +65,7 @@ fn test_f1_032_order_ack_terminal_inactive_properties() {
         order_type: "LIMIT".to_string(),
         update_time: 1_700_000_000,
         fills: vec![],
+        ..Default::default()
     };
     assert!(filled_ack.is_filled(), "FILLED debe ser considered filled");
 }

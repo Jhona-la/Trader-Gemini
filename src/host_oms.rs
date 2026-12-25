@@ -2360,8 +2360,28 @@ impl OmsSession {
         // maker/taker scalars are not evidence that every symbol has those account rates.
         arena.config.live_fee_schedule.store(Some(Arc::new(fees)));
         let registry = token.executor.registry();
-        let report = reconciliation::reconcile_with_orders(&positions, &orders, &registry);
-        let remote_ids: HashSet<_> = orders.iter().map(|o| o.client_order_id.as_str()).collect();
+        // Los ids incluyen las GTX para resolver intenciones. Sólo se eximen del
+        // bloqueo las salidas propias que caben juntas en la posición observada.
+        let todas = &orders;
+        let pendientes;
+        let orders = if token.executor.usa_objetivo_paciente() {
+            let hedge = token.executor.is_hedge_mode.load(Ordering::SeqCst);
+            let mut usadas = HashMap::new();
+            pendientes = todas
+                .iter()
+                .filter(|o| {
+                    !o.lado_objetivo(hedge).is_some_and(|largo| {
+                        reconciliation::objetivo_respaldado(&positions, o, largo, &mut usadas)
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            &pendientes
+        } else {
+            todas
+        };
+        let report = reconciliation::reconcile_with_orders(&positions, orders, &registry);
+        let remote_ids: HashSet<_> = todas.iter().map(|o| o.client_order_id.as_str()).collect();
         // Known resting orders may have no position yet. An active local intent absent
         // from openOrders instead has unknown terminal status: retain it and block entries.
         let unresolved_orders = registry

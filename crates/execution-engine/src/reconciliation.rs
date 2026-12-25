@@ -98,6 +98,30 @@ pub fn cantidad_abierta_del_lado(
         .map(|p| p.position_amt.abs())
 }
 
+/// El OMS y la purga descuentan cada remanente una sola vez por símbolo y lado.
+pub fn objetivo_respaldado(
+    posiciones: &[PositionRiskEntry],
+    orden: &crate::order_types::OrderAck,
+    largo: bool,
+    usadas: &mut std::collections::HashMap<(String, bool), f64>,
+) -> bool {
+    let Some(p) = posiciones.iter().find(|p| {
+        p.symbol == orden.symbol
+            && p.is_open()
+            && p.position_side == orden.lado_posicion
+            && (p.position_amt > 0.0) == largo
+    }) else {
+        return false;
+    };
+    let usada = usadas.entry((orden.symbol.clone(), largo)).or_default();
+    let total = *usada + orden.remaining_qty();
+    if total > p.position_amt.abs() + f64::EPSILON * orden.orig_qty {
+        return false;
+    }
+    *usada = total;
+    true
+}
+
 /// CL-16 — adopción de una posición remota al arrancar en una ranura LIBRE.
 ///
 /// En modo hedge `positionRisk` trae una fila por pierna y las dos piernas de
@@ -296,6 +320,7 @@ impl ReconciliationReport {
                     commission_asset: "USDT".to_string(),
                     trade_id: 0,
                 }],
+                ..Default::default()
             };
             if registry.adopt_estimated_ack(&ack, imputed_commission, pos.update_time) {
                 adopted += 1;
@@ -335,6 +360,7 @@ impl ReconciliationReport {
                     order_type: o.order_type.clone(),
                     update_time: now_ms,
                     fills: Vec::new(),
+                    ..Default::default()
                 };
                 registry.apply_ack(&ack, now_ms);
                 purged += 1;

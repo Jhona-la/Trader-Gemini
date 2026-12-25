@@ -134,6 +134,7 @@ fn test_atomo_2_6_orphan_remote_resting_order_detected() {
         order_type: "LIMIT".to_string(),
         update_time: 2000,
         fills: Vec::new(),
+        ..Default::default()
     }];
 
     let report = reconcile_with_orders(&remote_positions, &remote_orders, &registry);
