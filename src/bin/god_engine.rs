@@ -2047,14 +2047,14 @@ fn restore_kelly_envelope(
         );
         return false;
     }
-    // Sin la lista de cierres es un archivo de antes, con medias aprendidas con la cuenta vieja: se empieza de nuevo.
-    let Some(Ok(vistos)) = v.get("cierres").map(|x| serde_json::from_value(x.clone())) else {
-        telemetry_server::telemetry_log!(
-            "⚠️ [KELLY] kelly_envelope.json sin cierres contados — envolvente fresca"
-        );
-        return false;
-    };
-    *cierres = vistos;
+    // Un archivo de antes no trae la lista: lo aprendido se conserva, porque tirarlo levantaría un veto.
+    if let Some(datos) = v.get("cierres") {
+        let Ok(vistos) = serde_json::from_value(datos.clone()) else {
+            telemetry_server::telemetry_log!("⚠️ [KELLY] Identidades ilegibles en la envolvente");
+            return false;
+        };
+        *cierres = vistos;
+    }
     env.posterior.alpha = alpha;
     env.posterior.beta = beta;
     env.avg_win = avg_win;
@@ -2477,16 +2477,13 @@ fn entrada_de_emergencia(
     symbol: &str,
     was_long: bool,
 ) -> Option<execution_engine::trade_accounting::EntradaCierre> {
-    let ahora = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
     let moneda = quantum_arena::symbol_registry::try_index(symbol).and_then(|i| arena.coins.get(i));
+    // Sin hora límite: se cierra lo que hay ahora, y con el reloj del PC atrasado se cogía la entrada anterior.
     execution_engine::trade_accounting::entrada_de_cierre(
         moneda.map(|c| &c.positions),
         symbol,
         was_long,
-        ahora,
+        u64::MAX,
         "",
     )
 }

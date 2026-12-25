@@ -60,7 +60,13 @@ fn movimientos(
             "REALIZED_PNL" => caja.realizado += f.income,
             "FUNDING_FEE" => caja.financiacion += f.income,
             // El cargo de una liquidación y las devoluciones también son dinero que sale o entra por operar.
-            "COMMISSION" | "COMMISSION_REBATE" | "INSURANCE_CLEAR" => {
+            "COMMISSION"
+            | "COMMISSION_REBATE"
+            | "API_REBATE"
+            | "REFERRAL_KICKBACK"
+            | "FEE_RETURN"
+            | "POSITION_LIMIT_INCREASE_FEE"
+            | "INSURANCE_CLEAR" => {
                 caja.comisiones += super::signed_commission_cost(f.income).ok_or("comisión")?
             }
             tipo if risk_engine::drawdown::es_flujo_externo(tipo) => {
@@ -336,12 +342,13 @@ mod pruebas {
         let filas = [
             fila(1, "INSURANCE_CLEAR", -0.5),
             fila(2, "COMMISSION_REBATE", 0.1),
+            fila(5, "REFERRAL_KICKBACK", 1.0),
             bnb,
         ];
         let mut libro = libro();
-        libro.corte(1, 20, Some((49.6, 19)));
+        libro.corte(1, 20, Some((50.6, 19)));
         libro.resolver(Some((1, 20, true)), &filas);
-        assert_eq!(libro.base, Some((20, 49.6)));
+        assert_eq!(libro.base, Some((20, 50.6)));
         assert!(!libro.validador.congelado());
         // Una clase que no conoce sigue sin adivinarse.
         assert!(movimientos(&[fila(4, "RARA", 1.0)], 10, 20, 19, &Default::default()).is_err());
