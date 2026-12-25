@@ -286,6 +286,16 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
     })
 }
 
+/// El catálogo se lee cada minuto y sus avisos son siempre los mismos: cada uno se dice una vez.
+fn una_vez(aviso: String) {
+    static DICHOS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut dichos = DICHOS.lock().unwrap_or_else(|e| e.into_inner());
+    if !dichos.contains(&aviso) {
+        println!("{aviso}");
+        dichos.insert(aviso);
+    }
+}
+
 fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
     catalogo_para(info, reparto::de_cartera)
 }
@@ -309,17 +319,19 @@ fn catalogo_para(info: &Value, admite: impl Fn(&str) -> bool) -> Resultado<Mapa<
         let r = match reglas(v) {
             // Un llenado a medias dejaría un resto que ninguna orden puede cerrar.
             Ok(r) if !r.sin_restos() => {
-                println!("CATALOGO se salta {s}: su lote mínimo es mayor que su paso");
+                una_vez(format!(
+                    "CATALOGO se salta {s}: su lote mínimo es mayor que su paso"
+                ));
                 continue;
             }
             Ok(r) => {
                 if r.entrega == u64::MAX {
-                    println!("CATALOGO {s} no dice cuándo se retira");
+                    una_vez(format!("CATALOGO {s} no dice cuándo se retira"));
                 }
                 r
             }
             Err(e) => {
-                println!("CATALOGO se salta {s}: {e}");
+                una_vez(format!("CATALOGO se salta {s}: {e}"));
                 continue;
             }
         };
