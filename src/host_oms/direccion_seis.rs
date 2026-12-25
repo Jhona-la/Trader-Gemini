@@ -1,12 +1,32 @@
 //! Solo aperturas. El lector publica un objetivo entero o retira su opinión.
 use super::{reloj_utc_ms, DesenlaceDeEntrada, EntryRequest, OmsSession};
 use serde::de::{Error, MapAccess, Visitor};
-use std::{collections::HashMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::collections::{HashMap, HashSet};
+use std::{io::Read, path::PathBuf, sync::Arc, sync::Mutex, time::Duration};
 
 const HORA: u64 = 3_600_000;
 const MAX_BYTES: usize = 64 * 1024;
 const MARCA: &str = "DIRECCION_SEIS ";
-pub(super) type ObjetivoActual = arc_swap::ArcSwapOption<Objetivo>;
+type ObjetivoActual = arc_swap::ArcSwapOption<Objetivo>;
+
+pub(super) struct Seguidor {
+    actual: Arc<ObjetivoActual>,
+    anotadas: Mutex<Anotadas>,
+}
+
+/// La vela de las entradas descartadas y cuáles van anotadas (moneda, largo).
+#[derive(Default)]
+struct Anotadas(u64, HashSet<(String, bool)>);
+
+impl Anotadas {
+    /// El motor repite su señal en cada tick: una muestra repetida no es otra muestra.
+    fn primera(&mut self, vela: u64, moneda: &str, largo: bool) -> bool {
+        if self.0 != vela {
+            *self = Self(vela, HashSet::new());
+        }
+        self.1.insert((moneda.to_owned(), largo))
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,14 +65,32 @@ fn pesos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, f64>,
 }
 
 impl Objetivo {
-    fn contrario(&self, moneda: &str, largo: bool, ahora: u64) -> Option<f64> {
+    /// El peso que pide la cartera, o por qué no opina de esa moneda.
+    fn opinion(&self, moneda: &str, ahora: u64) -> Result<f64, &'static str> {
         // La cartera decide cada 4 h, pero vela es la APERTURA de la última hora.
-        let cierre = self.vela.checked_add(HORA)?;
-        if ahora.checked_sub(cierre)? > 5 * HORA {
-            return None;
+        let cierre = self.vela.checked_add(HORA).ok_or("FUTURO")?;
+        if ahora.checked_sub(cierre).ok_or("FUTURO")? > 5 * HORA {
+            return Err("VENCIDO");
         }
-        let &peso = self.pesos.get(moneda)?;
-        (if largo { peso < 0.0 } else { peso > 0.0 }).then_some(peso)
+        match self.pesos.get(moneda) {
+            Some(&peso) if peso != 0.0 => Ok(peso),
+            Some(_) => Err("CERO"),
+            None => Err("AUSENTE"),
+        }
+    }
+
+    fn contrario(&self, moneda: &str, largo: bool, ahora: u64) -> Option<f64> {
+        self.opinion(moneda, ahora)
+            .ok()
+            .filter(|&peso| largo != (peso > 0.0))
+    }
+}
+
+fn describir(objetivo: Option<&Objetivo>, moneda: &str, ahora: u64) -> String {
+    match objetivo.map(|o| (o.vela, o.opinion(moneda, ahora))) {
+        Some((vela, Ok(peso))) => format!("peso={peso} vela={vela}"),
+        Some((vela, Err(motivo))) => format!("peso={motivo} vela={vela}"),
+        None => "peso=SIN_OBJETIVO vela=0".into(),
     }
 }
 
@@ -98,7 +136,10 @@ impl OmsSession {
                 recargar(&ruta, &mut anterior, &destino);
             })?;
         self.direccion_seis
-            .set(actual)
+            .set(Seguidor {
+                actual,
+                anotadas: Mutex::default(),
+            })
             .map_err(|_| std::io::Error::other("dirección ya vinculada"))
     }
 
@@ -112,10 +153,10 @@ impl OmsSession {
         pedido: &EntryRequest<'_>,
         remanente: bool,
     ) -> Result<(), String> {
-        let Some(datos) = self.direccion_seis.get() else {
+        let Some(seguidor) = self.direccion_seis.get() else {
             return Ok(());
         };
-        let actual = datos.load();
+        let actual = seguidor.actual.load();
         let Some(o) = actual.as_ref() else {
             return Ok(());
         };
@@ -130,32 +171,76 @@ impl OmsSession {
         ))
     }
 
-    // Mismo precio de la reserva y mismo instante de intento en las dos muestras.
+    /// ¿Esta entrada del núcleo iría contra los seis? Se pregunta antes de preparar nada, y la
+    /// primera de cada moneda, lado y vela queda anotada con su propia salida (`tp`, `sl`): así
+    /// se puede medir después cuánto habría ganado o perdido.
+    pub fn contra_los_seis(&self, moneda: &str, orden: (bool, f64, f64, f64, f64)) -> bool {
+        let Some(seguidor) = self.direccion_seis.get() else {
+            return false;
+        };
+        let actual = seguidor.actual.load();
+        let ahora = reloj_utc_ms();
+        let (largo, precio, qty, tp, sl) = orden;
+        let Some((vela, peso)) = actual
+            .as_ref()
+            .and_then(|o| Some((o.vela, o.contrario(moneda, largo, ahora)?)))
+        else {
+            return false;
+        };
+        let mut anotadas = seguidor.anotadas.lock().unwrap_or_else(|e| e.into_inner());
+        if anotadas.primera(vela, moneda, largo) {
+            telemetry_engine::telemetry!(
+                "SEIS_OMS id=- moneda={moneda} lado={} precio={precio} hora_ms={ahora} qty={qty} tp={tp} sl={sl} ejecutada=0 DESCARTADA peso={peso} vela={vela}",
+                lado(largo)
+            );
+        }
+        true
+    }
+
+    /// Lo que pasó con una entrada que sí se envió, con la opinión de la cartera en ese momento.
     pub fn anotar_seis(
         &self,
         pedido: &EntryRequest<'_>,
-        precio: f64,
+        orden: (bool, f64, f64, f64, f64),
         hora: u64,
         envio: &str,
         desenlace: DesenlaceDeEntrada,
     ) {
-        if self.direccion_seis.get().is_none() {
+        let Some(seguidor) = self.direccion_seis.get() else {
             return;
-        }
+        };
+        let ejecutada = match desenlace {
+            DesenlaceDeEntrada::Confirmada { ejecutada, .. } => ejecutada,
+            _ => 0.0,
+        };
         let estado = match envio.split_once(MARCA) {
-            Some((_, veto)) => veto,
-            None if matches!(desenlace, DesenlaceDeEntrada::Confirmada { .. }) => "EJECUTADA",
+            Some((_, veto)) => veto.to_owned(),
+            None if ejecutada > 0.0 => format!(
+                "EJECUTADA {}",
+                describir(
+                    seguidor.actual.load().as_deref(),
+                    pedido.symbol,
+                    reloj_utc_ms()
+                )
+            ),
             None => return,
         };
+        let (_, precio, _, tp, sl) = orden;
         telemetry_engine::telemetry!(
-            "SEIS_OMS id={} moneda={} lado={} precio={} hora_ms={} {}",
+            "SEIS_OMS id={} moneda={} lado={} precio={precio} hora_ms={hora} qty={} tp={tp} sl={sl} ejecutada={ejecutada} {estado}",
             pedido.client_order_id,
             pedido.symbol,
-            if pedido.is_long { "LARGO" } else { "CORTO" },
-            precio,
-            hora,
-            estado
+            lado(pedido.is_long),
+            pedido.quantity,
         );
+    }
+}
+
+fn lado(largo: bool) -> &'static str {
+    if largo {
+        "LARGO"
+    } else {
+        "CORTO"
     }
 }
 
@@ -188,6 +273,38 @@ mod pruebas {
             assert_eq!(o.contrario("SOLUSDT", largo, CIERRE), None);
             assert_eq!(o.contrario("BTC", largo, CIERRE), None);
         }
+    }
+
+    #[test]
+    fn la_muestra_dice_el_peso_o_por_que_no_lo_hay() {
+        let o = interpretar(DATOS).unwrap();
+        let tarde = CIERRE + 5 * HORA + 1;
+        for (objetivo, moneda, ahora, texto) in [
+            (Some(&*o), "BTCUSDT", CIERRE, "peso=0.2 vela=10800000"),
+            (Some(&*o), "SOLUSDT", CIERRE, "peso=CERO vela=10800000"),
+            (Some(&*o), "XRPUSDT", CIERRE, "peso=AUSENTE vela=10800000"),
+            (Some(&*o), "BTCUSDT", tarde, "peso=VENCIDO vela=10800000"),
+            (
+                Some(&*o),
+                "BTCUSDT",
+                CIERRE - 1,
+                "peso=FUTURO vela=10800000",
+            ),
+            (None, "BTCUSDT", CIERRE, "peso=SIN_OBJETIVO vela=0"),
+        ] {
+            assert_eq!(describir(objetivo, moneda, ahora), texto);
+        }
+    }
+
+    #[test]
+    fn una_descartada_se_anota_una_vez_por_moneda_lado_y_vela() {
+        let mut a = Anotadas::default();
+        assert!(a.primera(1, "BTCUSDT", true));
+        assert!(!a.primera(1, "BTCUSDT", true));
+        assert!(a.primera(1, "BTCUSDT", false));
+        assert!(a.primera(1, "ETHUSDT", true));
+        assert!(a.primera(2, "BTCUSDT", true));
+        assert!(!a.primera(2, "BTCUSDT", true));
     }
 
     #[test]

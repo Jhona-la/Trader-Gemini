@@ -581,6 +581,27 @@ async fn direccion_seis_retiene_compra_de_entrada_pero_sale_compra_de_cierre() {
 }
 
 #[tokio::test]
+async fn direccion_seis_descarta_antes_de_preparar_nada() {
+    let m = montaje().await;
+    let contra = |moneda, largo| {
+        m.sesion
+            .contra_los_seis(moneda, (largo, 100.0, 0.01, 101.0, 99.0))
+    };
+    assert!(!contra(SIMBOLO, true), "sin lector no hay opinión");
+    let ruta = objetivo_corto();
+    m.sesion.seguir_direccion_seis(ruta.clone()).unwrap();
+    // La misma señal repetida se descarta siempre, no sólo la vez que se anota.
+    assert!((0..3).all(|_| contra(SIMBOLO, true)));
+    assert!(!contra(SIMBOLO, false), "a favor");
+    assert!(!contra("OTRAUSDT", true), "moneda que la cartera no nombra");
+    std::fs::remove_file(ruta).unwrap();
+    assert_eq!(
+        (m.servidor.apalancamientos(), m.servidor.ordenes().len()),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
 async fn direccion_seis_cambia_justo_antes_del_post() {
     let m = montaje().await;
     let ruta = objetivo_corto();

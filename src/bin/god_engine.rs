@@ -9126,6 +9126,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         entry_orders.clear();
                     }
+                    // SEIS-DIR: el núcleo repite su señal en cada tick. Lo que iría contra los seis
+                    // modelos se suelta aquí, antes de pedir filtros, apalancar o escribir órdenes.
+                    entry_orders.retain(|reserved| {
+                        let contra = oms_session.contra_los_seis(parsed_sym, reserved.order);
+                        if contra {
+                            if let Err(reason) = reserved.reservation.cancel(&engine_real.arena) {
+                                quantum_arena::protection_health::mark_dirty();
+                                telemetry_engine::telemetry_err!("[SEIS] cancellation requires reconciliation: {:?}", reason);
+                            }
+                        }
+                        !contra
+                    });
 
                     // F5.1 & BUG-598: Margen libre real = equity - margen total retenido en posiciones vivas
                     let total_margin_used: f64 = engine_real.arena.coins.iter().map(|c| {
@@ -9831,7 +9843,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                             use quantum_engine::host_oms::DesenlaceDeEntrada;
-                            entry_oms.anotar_seis(&entry_request, reserve_entry_price, ts, &envio_descrito, desenlace);
+                            let orden_seis = (final_is_long, reserve_entry_price, final_qty, order_tp_price, order_sl_price);
+                            entry_oms.anotar_seis(&entry_request, orden_seis, ts, &envio_descrito, desenlace);
                             let ejecutada = match desenlace {
                                 DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: false } => ejecutada,
                                 DesenlaceDeEntrada::Confirmada { ejecutada, envio_ambiguo: true } => {

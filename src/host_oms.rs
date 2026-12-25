@@ -50,7 +50,7 @@ pub struct OmsSession {
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
     freno_cartera: std::sync::OnceLock<Arc<cartera::FrenoCartera>>,
-    direccion_seis: std::sync::OnceLock<Arc<direccion_seis::ObjetivoActual>>,
+    direccion_seis: std::sync::OnceLock<direccion_seis::Seguidor>,
     /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
     ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
 }
