@@ -252,6 +252,11 @@ fn dato<'a>(consulta: &'a str, clave: &str) -> Option<&'a str> {
 }
 
 impl Bolsa for Grabada {
+    // La grabación de ocho columnas no incluye contado, interés abierto ni minutos.
+    async fn extra(&self, _: Peticion) -> Resultado<mas::Respuesta> {
+        Ok(mas::Respuesta::SinDatos)
+    }
+
     fn ahora(&self) -> u64 {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
@@ -298,7 +303,7 @@ impl Bolsa for Grabada {
                                 v[1],
                                 v[2],
                                 v[0],
-                                0,
+                                null,
                                 t + HORA_MS - 1,
                                 v[3],
                                 v[4],
