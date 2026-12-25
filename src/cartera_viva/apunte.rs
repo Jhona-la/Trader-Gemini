@@ -8,10 +8,14 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 /// Lo que cabe en una respuesta de `userTrades`.
 const TRATOS: usize = 1000;
+/// Lo que se espera entre dos monedas mientras se opera. Cada una pesa cinco: con cien seguidas, el libro se quedaría sin
+/// turno justo cuando se abre el reparto.
+pub(super) const PAUSA: Duration = Duration::from_secs(2);
 
 /// De la primera lectura de la cuenta de un reparto a la primera del siguiente.
 #[derive(Clone, Default)]
@@ -53,11 +57,14 @@ impl Tramo {
         fin: u64,
         posiciones: Mapa<f64>,
         ruta: PathBuf,
+        pausa: Duration,
     ) -> Resultado<()> {
         if self.pedidas.is_empty() && posiciones.is_empty() {
             return Ok(());
         }
-        let linea = self.linea(b.as_ref(), fin, &posiciones).await?;
+        let linea = self.linea(b.as_ref(), fin, &posiciones, pausa);
+        let linea = (tokio::time::timeout(Duration::from_secs(1800), linea).await)
+            .map_err(|_| "tarda más de media hora")??;
         let escribe = move || {
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
@@ -70,19 +77,41 @@ impl Tramo {
             .map_err(|e| e.to_string())
     }
 
-    async fn linea<B: Bolsa>(&self, b: &B, fin: u64, posiciones: &Mapa<f64>) -> Resultado<String> {
+    async fn linea<B: Bolsa>(
+        &self,
+        b: &B,
+        fin: u64,
+        posiciones: &Mapa<f64>,
+        pausa: Duration,
+    ) -> Resultado<String> {
+        let mut todos = Vec::new();
+        for s in &self.pedidas {
+            let tratos = b.tratos(s, self.inicio, fin - 1).await?;
+            if filas(&tratos)?.len() >= TRATOS {
+                return Err(format!("{s}: más tratos de los que caben en una respuesta"));
+            }
+            todos.push((s, tratos));
+            tokio::time::sleep(pausa).await;
+        }
+        // La comisión puede salir de otra moneda, y entonces hace falta su precio
+        let cobra = (todos.iter())
+            .flat_map(|(_, t)| filas(t).unwrap_or_default())
+            .filter_map(|t| t["commissionAsset"].as_str().filter(|a| *a != "USDT"))
+            .map(|a| format!("{a}USDT"));
+        let monedas: BTreeSet<_> = (self.monedas.iter())
+            .chain(&self.pedidas)
+            .chain(posiciones.keys())
+            .cloned()
+            .chain(cobra)
+            .collect();
         let desde = self.vela;
         // La que decidió y las que han cerrado desde entonces
         let n = (fin / HORA_MS).saturating_sub(desde / HORA_MS).max(1) as usize;
-        let todas: BTreeSet<_> = (self.monedas.iter())
-            .chain(&self.pedidas)
-            .chain(posiciones.keys())
-            .collect();
         let mut precios = Mapa::new();
-        for s in todas {
+        for s in monedas {
             let velas = b
                 .datos(Dato::Velas {
-                    simbolo: s,
+                    simbolo: &s,
                     desde,
                     n,
                     prima: false,
@@ -90,19 +119,15 @@ impl Tramo {
                 .await?;
             // Una moneda retirada a mitad no tiene la última: se queda sin precio
             if let Some((a, z)) = filas(&velas)?.first().zip(filas(&velas)?.get(n - 1)) {
-                precios.insert(s.clone(), [numero(&a[4])?, numero(&z[4])?]);
+                let par = [numero(&a[4])?, numero(&z[4])?];
+                precios.insert(s, par);
             }
         }
         let mut ejecuciones = Vec::new();
-        for s in &self.pedidas {
-            let tratos = b.tratos(s, self.inicio, fin - 1).await?;
-            let tratos = filas(&tratos)?;
-            if tratos.len() >= TRATOS {
-                return Err(format!("{s}: más tratos de los que caben en una respuesta"));
-            }
+        for (s, tratos) in &todos {
             // Por lado, y por si esperaba o cruzó: cantidad, importe y comisión
             let mut sumas = BTreeMap::<(bool, bool), [f64; 3]>::new();
-            for t in tratos {
+            for t in filas(tratos)? {
                 let (compra, espera) = match (t["side"].as_str(), t["maker"].as_bool()) {
                     (Some("BUY"), Some(m)) => (true, m),
                     (Some("SELL"), Some(m)) => (false, m),
@@ -171,6 +196,7 @@ mod tests {
             let (cierre, paso, hay) = match simbolo {
                 "A" => (100.0, 2.5, n),
                 "B" => (50.0, -1.25, n),
+                "BNBUSDT" => (600.0, 0.0, n),
                 _ => (1.0, 0.0, 2),
             };
             let vela =
@@ -214,7 +240,10 @@ mod tests {
     #[tokio::test]
     async fn la_linea_es_la_que_entiende_el_vigia() {
         let q = Mapa::from([("A".to_owned(), 3.0), ("B".to_owned(), -4.0)]);
-        let linea = tramo().linea(&Feria, T + PERIODO, &q).await.unwrap();
+        let linea = tramo()
+            .linea(&Feria, T + PERIODO, &q, Duration::ZERO)
+            .await
+            .unwrap();
         let lee = |x: &str| serde_json::from_str::<Value>(x).unwrap();
         assert_eq!(lee(&linea), lee(include_str!("detalle_ejemplo.jsonl")));
     }
@@ -258,13 +287,14 @@ mod tests {
                 )
             }
         }
-        let mut t = Tramo::nuevo(T, ["A".to_owned(), "BNBUSDT".to_owned()].into_iter());
-        t.monedas.clear();
-        let sin = t.linea(&Otra("ETH"), T + PERIODO, &Mapa::new()).await;
-        assert!(sin.is_err(), "{sin:?}");
-        assert!(t
-            .linea(&Otra("USDT"), T + PERIODO, &Mapa::new())
-            .await
-            .is_ok());
+        let t = Tramo::nuevo(T, ["A".to_owned()].into_iter());
+        for (cobra, sale) in [("USDT", Some(0.01)), ("BNB", Some(6.0)), ("ETH", None)] {
+            let linea = t
+                .linea(&Otra(cobra), T + PERIODO, &Mapa::new(), Duration::ZERO)
+                .await;
+            let v = linea.map(|l| serde_json::from_str::<Value>(&l).unwrap());
+            let comision = v.map(|v| v["hechos"]["ejecuciones"][0]["comision"].as_f64());
+            assert_eq!(comision.ok().flatten(), sale, "{cobra}");
+        }
     }
 }

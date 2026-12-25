@@ -2730,7 +2730,7 @@ async fn vigilar<B: Bolsa>(
                     let en_camino = motor.registro.pendientes.values().cloned();
                     if let Some(t) = tramo.replace(apunte::Tramo::nuevo(ahora, en_camino)) {
                         let (b, q) = (Arc::clone(&b), c.posiciones.clone());
-                        apuntes.spawn(t.apuntar(b, ahora, q, detalle.clone()));
+                        apuntes.spawn(t.apuntar(b, ahora, q, detalle.clone(), apunte::PAUSA));
                     }
                 }
             }
@@ -2743,12 +2743,13 @@ async fn vigilar<B: Bolsa>(
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
-                // El cierre también cuesta. Si la red no deja apuntarlo, se va igual.
+                // El cierre también cuesta. Ya está a cero: puede esperar a que quede sitio en el minuto. Si no, se va igual.
                 if let Some(t) = tramo {
-                    apuntes.spawn(t.apuntar(Arc::clone(&b), ahora, Mapa::new(), detalle));
+                    let (b, nada) = (Arc::clone(&b), Mapa::new());
+                    apuntes.spawn(t.apuntar(b, ahora, nada, detalle, Duration::ZERO));
                 }
                 let apunta = async { while apuntes.join_next().await.is_some() {} };
-                let _ = tokio::time::timeout(Duration::from_secs(60), apunta).await;
+                let _ = tokio::time::timeout(Duration::from_secs(180), apunta).await;
                 return Ok(motor.registro);
             }
             motor.registro.diario.liquidando = true;
@@ -3435,6 +3436,37 @@ mod pruebas {
         assert_eq!(g.puerta.uso_local(0)[0], PESO);
         assert!(g.reservar(&p, 59_999).is_none());
         assert!(g.reservar(&p, 60_000).is_some());
+    }
+
+    /// El caso que debe fallar: sin pausa, a las setenta monedas el libro se queda sin turno y no se abre nada.
+    #[test]
+    fn apuntar_no_deja_al_libro_sin_turno() {
+        let sin_turno = |pausa: u64| {
+            let mut g = Gobernador::nuevo();
+            let mut pide = |p: Peticion, t: u64| {
+                let r = g.reservar(&p, t);
+                let nada = Desenlace::Respuesta(BinanceRateLimits::default());
+                r.map(|r| g.puerta.cerrar(r, nada, t)).is_some()
+            };
+            let (mut faltan, mut negados) = (100, 0);
+            for t in (0..240_000).step_by(1000) {
+                let privada = |ruta| Peticion::privada(Metodo::Get, ruta, String::new()).unwrap();
+                assert!(pide(privada(CUENTA), t));
+                negados += usize::from(!pide(Peticion::publica(Dato::Libros), t));
+                while faltan > 0 && t >= (100 - faltan) * pausa {
+                    let mut p = privada(TRATOS);
+                    p.prioridad = CallPriority::Batch;
+                    if !pide(p, t) {
+                        break;
+                    }
+                    faltan -= 1;
+                }
+            }
+            assert_eq!(faltan, 0);
+            negados
+        };
+        assert_eq!(sin_turno(apunte::PAUSA.as_millis() as u64), 0);
+        assert!(sin_turno(0) > 0);
     }
 
     #[test]
@@ -4169,6 +4201,8 @@ mod pruebas {
         tarda: [Duration; PLAZAS],
         /// Binance deja de contestar por las que empiezan por MAL
         sin_red: bool,
+        /// Las veces que la plaza va a fallar todavía por Z
+        tropiezos: Mutex<u32>,
     }
 
     /// El caso que debe fallar: una plaza lenta retrasa medio minuto y nada más. Lo que ya había contestado vale, y
@@ -4233,6 +4267,25 @@ mod pruebas {
         assert_eq!(con_plaza(&b, &cache), 2);
     }
 
+    /// Y otro: la que falla una sola vez se queda detrás de cinco rotas, y nadie vuelve a preguntar por ella.
+    #[tokio::test(start_paused = true)]
+    async fn la_que_falla_una_vez_vuelve_aunque_haya_cinco_rotas() {
+        let b = MercadoSimulado {
+            monedas: vec!["0A", "0B", "0C", "0D", "0E", "A", "B", "C", "D", "Z"],
+            tarda: [Duration::from_secs(1), Duration::ZERO],
+            tropiezos: Mutex::new(1),
+            ..Default::default()
+        };
+        let una = |s: &&str| (s.to_string(), reglas_prueba());
+        let reglas = b.monedas.iter().map(una).collect();
+        let mut cache = Mapa::new();
+        for _ in 0..4 {
+            let _ = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+        }
+        assert_eq!(*b.tropiezos.lock().unwrap(), 0);
+        assert_eq!(con_plaza(&b, &cache), 5);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn si_falla_binance_lo_de_las_plazas_se_queda() {
         let mut b = MercadoSimulado {
@@ -4255,6 +4308,10 @@ mod pruebas {
         async fn fuera(&self, p: usize, s: &str, _: u64, z: u64) -> Resultado<fuera::Velas> {
             if s.starts_with('0') {
                 return Err("rota".into());
+            }
+            if s == "Z" && p == 0 && *self.tropiezos.lock().unwrap() > 0 {
+                *self.tropiezos.lock().unwrap() -= 1;
+                return Err("un tropiezo".into());
             }
             let ultima = z == corte(T) + HORA_MS;
             if p == 0 && s == "A MEDIAS" && !ultima {

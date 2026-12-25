@@ -21,6 +21,12 @@ const DIRECCION: [&str; PLAZAS] = [
     "https://api.exchange.coinbase.com",
 ];
 
+fn castigo(pide: Option<&str>) -> Duration {
+    let pide = pide.and_then(|s| s.trim().parse().ok());
+    pide.map_or(CASTIGO, Duration::from_secs)
+        .clamp(CASTIGO, UN_DIA)
+}
+
 struct Cola {
     proxima: Instant,
     /// Lo que cotiza allí, y cuándo se preguntó.
@@ -61,10 +67,7 @@ impl Plazas {
         let estado = r.status().as_u16();
         if matches!(estado, 403 | 418 | 429) {
             let pide = r.headers().get("Retry-After");
-            let pide = pide
-                .and_then(|h| h.to_str().ok()?.trim().parse().ok())
-                .map(Duration::from_secs);
-            cola.proxima = Instant::now() + pide.unwrap_or_default().clamp(CASTIGO, UN_DIA);
+            cola.proxima = Instant::now() + castigo(pide.and_then(|h| h.to_str().ok()));
         }
         if estado != 200 {
             return Err(format!("HTTP {estado}"));
@@ -203,8 +206,9 @@ fn ordena(plaza: usize, mut velas: Velas, veces: f64, desde: u64, hasta: u64) ->
 /// Lo que se guarda de una moneda en una plaza: lo que ha llegado y, en fila, lo que miran los modelos.
 #[derive(Default)]
 pub(super) struct DeFuera {
-    /// La última vez no contestó bien: se la deja para el final, que cinco así seguidas callan a la plaza.
-    pub(super) fallo: bool,
+    /// Cuándo falló, si la última vez no contestó bien. Van al final, y delante la que lleva más sin preguntarse: cinco
+    /// fallos seguidos callan a la plaza, y siempre las mismas cinco no dejarían pasar a las demás.
+    pub(super) fallo: Option<Instant>,
     llegadas: BTreeMap<u64, Vela>,
     pub(super) fila: Vec<Vela>,
 }
@@ -274,8 +278,8 @@ fn trozos(plaza: usize, desde: u64, hasta: u64) -> Vec<(u64, u64)> {
     v
 }
 
-/// Una moneda, lo que ha llegado de ella y si alguna petición falló.
-pub(super) type Llegada = (String, Velas, bool);
+/// Una moneda, lo que ha llegado de ella y cuándo falló, si falló.
+pub(super) type Llegada = (String, Velas, Option<Instant>);
 
 /// Pide las velas de una plaza para estas monedas y las va dejando en `hay` página a página, por si se la corta a medias.
 pub(super) async fn trae(
@@ -290,19 +294,19 @@ pub(super) async fn trae(
         if fallos >= 5 {
             break;
         }
-        hay.push((s, Velas::new(), false));
+        hay.push((s, Velas::new(), None));
         let (s, velas, fallo) = hay.last_mut().expect("recién puesta");
         for (a, z) in trozos(plaza, desde, corte) {
             match b.fuera(plaza, s, a, z).await {
                 Ok(v) => velas.extend(v),
                 Err(e) => {
-                    *fallo = true;
+                    *fallo = Some(Instant::now());
                     eprintln!("{} {s}: {e}", NOMBRES[plaza]);
                     break;
                 }
             }
         }
-        fallos = if *fallo { fallos + 1 } else { 0 };
+        fallos = if fallo.is_some() { fallos + 1 } else { 0 };
     }
 }
 
@@ -313,6 +317,20 @@ mod pruebas {
 
     /// 20 de diciembre de 2026 a las 00:00 UTC, hora de decidir.
     const T: u64 = 1_797_724_800_000;
+
+    #[test]
+    fn se_espera_lo_que_pida_la_plaza_entre_diez_minutos_y_un_dia() {
+        let mucho = u64::MAX.to_string();
+        for (pide, s) in [
+            (None, 600),
+            (Some("5"), 600),
+            (Some(" 3600 "), 3600),
+            (Some(mucho.as_str()), 86_400),
+            (Some("Sun, 20 Dec 2026 01:00:00 GMT"), 600),
+        ] {
+            assert_eq!(castigo(pide).as_secs(), s, "{pide:?}");
+        }
+    }
 
     #[test]
     fn los_trozos_cubren_lo_pedido_sin_repetir_ni_saltar() {
