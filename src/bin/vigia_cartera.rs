@@ -1,11 +1,12 @@
 //! Binario del paquete raíz. Uso: vigia_cartera CARPETA [--cerrar]
-//! o vigia_cartera --simular cartera_dias.csv. Sólo lee archivos locales.
+//! o vigia_cartera --simular cartera_dias.csv, o --tamano DIAS. Sólo lee archivos locales.
 //! Los importes son USDT. Un null es un dato desconocido, nunca un cero imputado.
 use chrono::{TimeZone, Utc};
 use quantum_engine::model_manifest::write_atomic;
 use risk_engine::{
     freno_estrategia::ALFA_ESTRATEGIA,
     perdida_diaria::{dia_utc, MS_POR_DIA_UTC as DIA},
+    tamano_cartera::multiplicador,
     VilleEProcess,
 };
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,8 @@ struct Registro {
     cuentas: BTreeMap<u64, Cuenta>,
     objetivos: BTreeMap<u64, Pesos>,
     envios: BTreeMap<u64, Envios>,
+    /// Cuántas veces los pesos publicados se opera desde cada decisión. Sin la línea, una.
+    tamanos: BTreeMap<u64, f64>,
     ordenes_vistas: BTreeSet<String>,
     fuera: BTreeMap<u64, BTreeSet<String>>,
     lectura: Lectura,
@@ -216,6 +219,13 @@ impl Registro {
                         self.lectura.invalidas += 1;
                     }
                 }
+                "TAMANO" => {
+                    let x = cuerpo.split(' ').next().and_then(|x| x.parse().ok());
+                    match (ultimo, x.filter(|x: &f64| (1.0..=5.0).contains(x))) {
+                        (Some(t), Some(x)) => drop(self.tamanos.insert(t, x)),
+                        _ => self.lectura.invalidas += 1,
+                    }
+                }
                 "FUERA" if cuerpo.contains(": ") => {
                     // Sólo contexto. Los avisos no llevan hora, peso ni id de cálculo.
                     if let Some(t) = ultimo.filter(|_| cuerpo.ends_with(": ha dejado de cotizar")) {
@@ -239,6 +249,13 @@ impl Registro {
             return None;
         }
         self.objetivos.get(&t)
+    }
+
+    fn tamano(&self, t: u64) -> f64 {
+        self.tamanos
+            .range(..=t)
+            .next_back()
+            .map_or(1.0, |(_, x)| *x)
     }
 
     fn ancla(&self, t: u64) -> Option<Cuenta> {
@@ -472,6 +489,11 @@ fn valorar(r: &Registro, t: u64, v: Ventana, detalle: Option<&Detalle>) -> (Impo
     let Some(actual) = r.objetivo(t) else {
         return (i, json!({"aviso":"objetivo ausente o ambiguo"}));
     };
+    // Se publica a tamaño uno y se opera multiplicado.
+    let tamano = r.tamano(t);
+    let actual: &Pesos = &(actual.iter())
+        .map(|(s, [w, p])| (s.clone(), [w * tamano, *p]))
+        .collect();
     let siguiente = r.objetivo(t + PASO);
     let mut marcas = Pesos::new();
     for (s, &[_, p]) in actual {
@@ -710,9 +732,10 @@ fn evaluar(r: &Registro, detalles: &BTreeMap<u64, Detalle>) -> (Value, Vec<Strin
                 anotar(&mut anclas, v.inicio.unwrap());
             }
             anotar(&mut anclas, v.fin.unwrap());
-            e.observar(dia, neto);
+            // Se juzga la estrategia, no la palanca: lo ganado, por cada vez el dinero.
+            e.observar(dia, neto / r.tamano(t));
             esperado = Some(dia + 1);
-            if neto.abs() > TOPE {
+            if (neto / r.tamano(t)).abs() > TOPE {
                 "CONTADO_CON_RECORTE"
             } else {
                 "CONTADO"
@@ -914,9 +937,28 @@ fn simular(ruta: &Path) -> Resultado<()> {
     Ok(())
 }
 
+/// Hasta qué tamaño se puede llevar la cartera según lo que ya ha ganado y perdido, con la cuenta prudente de
+/// `tamano_cartera`: la mayor caída que se acepta y con qué probabilidad en un año. Un rendimiento por línea, de
+/// cada día y a tamaño uno. Cero es que con esos datos no se puede defender ninguno.
+fn tamano_que_aguanta(ruta: &Path) -> Resultado<()> {
+    let dias: Vec<f64> = fs::read_to_string(ruta)?
+        .lines()
+        .map(|l| l.trim().parse())
+        .collect::<Result<_, _>>()?;
+    println!("dias={}", dias.len());
+    for caida in [0.3, 0.5] {
+        for p in [0.05, 0.1, 0.2] {
+            let g = multiplicador(Some(&dias), caida, p, 5.0);
+            println!("caida={caida} probabilidad={p} tamano={g:.2}");
+        }
+    }
+    Ok(())
+}
+
 fn ejecutar() -> Resultado<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [modo, dias] if modo == "--tamano" => tamano_que_aguanta(Path::new(dias)),
         [modo, csv] if modo == "--simular" => simular(Path::new(csv)),
         [carpeta, opcion] if opcion == "--cerrar" && carpeta != "--simular" => {
             vigilar(Path::new(carpeta), true)
@@ -924,7 +966,10 @@ fn ejecutar() -> Resultado<()> {
         [carpeta] if carpeta != "--cerrar" && carpeta != "--simular" => {
             vigilar(Path::new(carpeta), false)
         }
-        _ => Err("uso: vigia_cartera CARPETA [--cerrar] | --simular cartera_dias.csv".into()),
+        _ => Err(
+            "uso: vigia_cartera CARPETA [--cerrar] | --simular cartera_dias.csv | --tamano DIAS"
+                .into(),
+        ),
     }
 }
 
@@ -1179,6 +1224,40 @@ mod pruebas {
         assert_eq!(dia["usdt"]["cuenta"], json!(60.0));
         assert!(dia["usdt"]["diferencia"].as_f64().unwrap().abs() < 1e-10);
         assert_eq!(informe["ville"]["recortes"], 1);
+    }
+
+    /// A tamaño tres el dinero se mueve el triple y la estrategia es la misma.
+    #[test]
+    fn el_tamano_explica_el_dinero_y_no_cambia_el_juicio() {
+        let juicio = |tamano: f64| {
+            let mut r = Registro::default();
+            let (mut dinero, mut precio) = (1000.0, 100.0);
+            for k in 0..=6 {
+                let t = T + k * PASO;
+                let texto = format!(
+                    "CUENTA {t} patrimonio={dinero} posiciones=1\nOBJETIVO {{\"vela\":{},\"pesos\":{{\"A\":[1,{precio}]}}}}\nTAMANO {tamano} veces {dinero:.2}: 1 monedas\n",
+                    t - HORA,
+                );
+                agregar(&mut r, &texto);
+                dinero *= 1.0 + tamano * 0.005;
+                precio *= 1.005;
+            }
+            assert_eq!(r.lectura.invalidas, 0);
+            evaluar(&r, &BTreeMap::new()).0
+        };
+        let (uno, tres) = (juicio(1.0), juicio(3.0));
+        for x in [&uno, &tres] {
+            assert_eq!(x["ville"]["dias"], 1);
+            assert!(x["dias"][0]["usdt"]["diferencia"].as_f64().unwrap().abs() < 1e-6);
+        }
+        // Lo que separa un 3,04 % de la tercera parte de un 9,34 % es el interés compuesto dentro del día.
+        let e = |x: &Value| x["ville"]["contra_cero"].as_f64().unwrap();
+        assert!(
+            (e(&uno) - e(&tres)).abs() < 0.01,
+            "{} {}",
+            e(&uno),
+            e(&tres)
+        );
     }
 
     #[test]
