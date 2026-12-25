@@ -570,6 +570,9 @@ struct PermisoManiobra {
     fin_utc: String,
     autoriza_maniobra_y_reconexion: bool,
     simbolo_aislado_del_bot: bool,
+    /// F2: el bot abre y cierra solo. El permiso vale para un corte del canal y para ninguna orden.
+    #[serde(default)]
+    solo_corte: bool,
 }
 
 struct AutorizacionManiobra {
@@ -615,6 +618,13 @@ fn validar_autorizacion(
         permiso,
         fin_utc,
     })
+}
+
+fn exigir_permiso_de_ordenes(permiso: &PermisoManiobra) -> Resultado<()> {
+    if permiso.solo_corte {
+        return Err("Este permiso solo vale para cortar el canal. No autoriza ordenes.");
+    }
+    Ok(())
 }
 
 fn leer_autorizacion(ruta: &Path, llave: &str) -> Resultado<AutorizacionManiobra> {
@@ -739,6 +749,16 @@ impl EstadoManiobra {
             return Err("El reclamo activo no corresponde al permiso.");
         }
         fs::remove_file(ruta).map_err(|_| "No se pudo liberar la maniobra activa.")
+    }
+
+    /// Sin maniobra no hay cierre que esperar: el permiso se consume entero aqui y vale para un
+    /// corte. Repetir en la misma carpeta antes de pedirlo no gasta nada.
+    fn reservar_corte(&self, salida: &Path) -> Resultado<()> {
+        if self.validar_cierre(salida).is_ok() {
+            return Ok(());
+        }
+        self.reservar(salida, "", "")?;
+        self.marcar_cierre()
     }
 
     fn marcar_cierre(&self) -> Resultado<()> {
@@ -2158,6 +2178,7 @@ async fn ejecutar() -> Resultado<()> {
                 .as_ref()
                 .ok_or("Faltan credenciales Testnet.")?;
             let autorizacion = leer_autorizacion(&autorizacion, &credenciales.llave)?;
+            exigir_permiso_de_ordenes(&autorizacion.permiso)?;
             let estado = EstadoManiobra::de_sistema(&autorizacion)?;
             maniobra(
                 &simbolo,
@@ -2176,6 +2197,9 @@ async fn ejecutar() -> Resultado<()> {
                 .ok_or("Faltan credenciales Testnet.")?;
             let autorizacion = leer_autorizacion(&autorizacion, &credenciales.llave)?;
             let estado = EstadoManiobra::de_sistema(&autorizacion)?;
+            if autorizacion.permiso.solo_corte {
+                estado.reservar_corte(&salida)?;
+            }
             reconexion(&salida, &cliente, credenciales, &autorizacion, &estado).await
         }
     }
@@ -2928,6 +2952,45 @@ mod tests {
         assert!(restaurado
             .reservar(&salidas[1 - ganador], "nuevo-a", "nuevo-c")
             .is_err());
+        fs::remove_dir_all(&raiz).expect("retirar carpeta de prueba");
+    }
+
+    #[test]
+    fn el_permiso_de_f2_vale_para_un_corte_y_para_ninguna_orden() {
+        let (mut permiso, ahora) = permiso_prueba();
+        let leer = |v: &Value| {
+            let bytes = v.to_string().into_bytes();
+            let huella = format!("{:x}", Sha256::digest(&bytes));
+            validar_autorizacion(&bytes, &huella, "llave-de-prueba", ahora)
+        };
+        let de_f1 = leer(&permiso).expect("permiso de F1");
+        assert!(exigir_permiso_de_ordenes(&de_f1.permiso).is_ok());
+        permiso["solo_corte"] = json!(true);
+        let de_f2 = leer(&permiso).expect("permiso de F2");
+        assert!(exigir_permiso_de_ordenes(&de_f2.permiso).is_err());
+
+        let raiz = carpeta_prueba("solo_corte");
+        let (a, b) = (raiz.join("a"), raiz.join("b"));
+        fs::create_dir(&a).expect("salida a");
+        fs::create_dir(&b).expect("salida b");
+        let f1 = EstadoManiobra::nuevo(&raiz, &de_f1);
+        assert!(
+            f1.validar_cierre(&a).is_err(),
+            "F1 sigue pidiendo la maniobra"
+        );
+        let f2 = EstadoManiobra::nuevo(&raiz, &de_f2);
+        f2.reservar_corte(&a).expect("primer intento");
+        f2.reservar_corte(&a).expect("repetir antes de pedirlo");
+        assert!(f2.reservar_corte(&b).is_err(), "otra carpeta");
+        assert!(
+            f1.reservar(&b, "id-a", "id-c").is_err(),
+            "la cuenta esta ocupada"
+        );
+        f2.validar_cierre(&a).expect("listo para el corte");
+        f2.reclamar_reconexion(&a).expect("el corte");
+        assert!(f2.reclamar_reconexion(&a).is_err());
+        f2.liberar().expect("cuenta libre");
+        assert!(f2.reservar_corte(&a).is_err(), "un permiso, un corte");
         fs::remove_dir_all(&raiz).expect("retirar carpeta de prueba");
     }
 
