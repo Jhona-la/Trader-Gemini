@@ -9,6 +9,8 @@
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
+//! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
+//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md).
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
@@ -37,9 +39,10 @@ fn leer(modelos: &str) -> Result<Seis, String> {
 
 fn arrancar() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
-            return motor()?.block_on(mirar(&leer(modelos)?));
+            return motor()?.block_on(mirar(&leer(modelos)?, bolsa));
         }
     }
     if std::env::var("TG_CARTERA_SEIS").as_deref() != Ok("1") {
@@ -82,6 +85,7 @@ fn arrancar() -> Result<(), String> {
         hasta,
         referencia,
         tamano,
+        bolsa,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));

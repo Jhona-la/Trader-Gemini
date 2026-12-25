@@ -249,7 +249,7 @@ mod pruebas {
     fn las_fiestas_de_dos_anos() {
         let hay: Vec<_> = (dia(2026, 1, 1)..=dia(2027, 12, 31))
             .filter(|d| (d + 3) % 7 < 5 && fiesta(*d))
-            .map(|d| fecha(d))
+            .map(fecha)
             .collect();
         let son = [
             [

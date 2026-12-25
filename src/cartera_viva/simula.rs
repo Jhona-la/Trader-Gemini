@@ -5,6 +5,8 @@
 //!
 //! Con TG_SIMULA_IDEAL=1 todo se llena al momento, a mitad del libro y gratis: lo que falta hasta ahí es lo que cuesta operar.
 //!
+//! Con TG_SIMULA_BOLSA=1 opera los contratos de bolsa que traiga la CARPETA, con la bolsa cerrada, y no pide modelos.
+//!
 //! CARPETA la prepara prepara.py: velas.bin [moneda][hora][cierre, alto, bajo, dólares, operaciones, compras, prima, pago],
 //! libro/HORA.bin [segundo o minuto][moneda][compra, venta, marca], reglas.json (exchangeInfo), monedas.txt y eje.json.
 //!
@@ -19,6 +21,8 @@ const EN_USDT: [f64; 2] = [2.0, 5.0];
 /// En un contrato en USDC no es 0 y 4: allí se mueve menos, y que lleguen a la orden cuesta 0,76 más que en el libro
 /// grabado, que es el del contrato en USDT. Medido con velas de un minuto: PREREGISTRO_CONTRATOS_USDC.md.
 const EN_USDC: [f64; 2] = [0.76, 4.76];
+/// Desde el 31 de marzo de 2026 y hasta nuevo aviso, pagando con BNB.
+const DE_BOLSA: [f64; 2] = [0.0, 3.6];
 
 struct Orden {
     moneda: usize,
@@ -67,6 +71,7 @@ struct Grabada {
     velas: Vec<f64>,
     t0: u64,
     ideal: bool,
+    bolsa: bool,
     origen: Instant,
     estado: Mutex<Estado>,
     /// Lo que se ha leído de otras plazas: plazas/upbit|coinbase/MONEDA.json, como las del reentrenador.
@@ -85,7 +90,7 @@ fn numeros<const N: usize, T>(bytes: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
 }
 
 impl Grabada {
-    fn abre(carpeta: &Path, t0: u64, saldo: f64) -> Self {
+    fn abre(carpeta: &Path, t0: u64, saldo: f64, bolsa: bool) -> Self {
         let lee = |f: &str| std::fs::read(carpeta.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         let texto = String::from_utf8(lee("monedas.txt")).unwrap();
         let monedas: Vec<String> = texto.split_whitespace().map(String::from).collect();
@@ -99,7 +104,11 @@ impl Grabada {
             filas(&reglas["symbols"]).unwrap().iter().any(|v| suya(&v))
         };
         let pb = (monedas.iter())
-            .map(|s| if usdc(s) { EN_USDC } else { EN_USDT })
+            .map(|s| match (bolsa, usdc(s)) {
+                (true, _) => DE_BOLSA,
+                (_, true) => EN_USDC,
+                _ => EN_USDT,
+            })
             .collect();
         Self {
             carpeta: carpeta.into(),
@@ -109,6 +118,7 @@ impl Grabada {
             velas,
             t0,
             ideal: std::env::var_os("TG_SIMULA_IDEAL").is_some(),
+            bolsa,
             origen: Instant::now(),
             estado: Mutex::new(Estado {
                 pb,
@@ -271,11 +281,19 @@ impl Bolsa for Grabada {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
 
+    async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+        if self.bolsa {
+            cerrada::catalogo(&self.reglas)
+        } else {
+            catalogo(&self.reglas)
+        }
+    }
+
     async fn datos(&self, d: Dato<'_>) -> Resultado<Value> {
         let hora = |t: u64| (t / HORA_MS - self.ini) as usize;
         Ok(match d {
             Dato::Hora => json!({}),
-            Dato::Catalogo => self.reglas.clone(),
+            Dato::Catalogo | Dato::CatalogoReal => self.reglas.clone(),
             Dato::Volumen => {
                 // Aquí se nota lo que tarda en bajar tres mil horas de cien monedas.
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -478,12 +496,17 @@ fn del_entorno<T: std::str::FromStr>(clave: &str, si_no: T) -> T {
 #[tokio::test(start_paused = true)]
 async fn la_cartera_entera_contra_el_libro_grabado() {
     let carpeta = PathBuf::from(std::env::var("TG_SIMULA").expect("TG_SIMULA"));
-    let modelos =
-        std::fs::read(std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS")).unwrap();
+    let bolsa = std::env::var_os("TG_SIMULA_BOLSA").is_some();
+    let receta = if bolsa {
+        Receta::Bolsa
+    } else {
+        let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");
+        Arc::new(Seis::lee(&std::fs::read(modelos).unwrap()).unwrap()).into()
+    };
     let desde: u64 = del_entorno("TG_SIMULA_DESDE", 1_796_436_000_000);
     let hasta: u64 = del_entorno("TG_SIMULA_HASTA", 1_797_742_200_000);
     let dinero = del_entorno("TG_SIMULA_DINERO", 1_656.0);
-    let b = Arc::new(Grabada::abre(&carpeta, desde, dinero));
+    let b = Arc::new(Grabada::abre(&carpeta, desde, dinero, bolsa));
     let trabajo = std::env::temp_dir().join(format!("cartera_simula_{}", std::process::id()));
     std::fs::create_dir_all(&trabajo).unwrap();
     let config = Configuracion {
@@ -496,17 +519,15 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         ..Default::default()
     };
     let registro = Registro::leer(config.estado, "simulada".into()).unwrap();
-    let fin = llevar(
-        Arc::clone(&b),
-        Arc::new(Seis::lee(&modelos).unwrap()),
-        registro,
-        false,
-        config,
-    )
-    .await;
+    let fin = llevar(Arc::clone(&b), receta, registro, false, config).await;
     // Para leerlo con vigia_cartera junto a esta salida, y comparar lo que apunta con lo que suma este libro
     if let Some(ruta) = std::env::var_os("TG_SIMULA_DETALLE") {
-        std::fs::copy(trabajo.join("detalle.jsonl"), ruta).unwrap();
+        let suyo = if bolsa {
+            "detalle_bolsa.jsonl"
+        } else {
+            "detalle.jsonl"
+        };
+        std::fs::copy(trabajo.join(suyo), ruta).unwrap();
     }
     std::fs::remove_dir_all(&trabajo).unwrap();
     let e = b.al_dia();
