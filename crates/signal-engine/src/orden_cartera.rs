@@ -1,18 +1,16 @@
 //! Cómo se cumple una orden de la cartera: una hora para comprar o vender al mejor precio propio, puesta sólo
-//! mientras el oscilador acompaña. Reglas y pruebas: PREREGISTRO_MINUTO.md (24 dic 2026) y
-//! PREREGISTRO_ESPERA_EN_LA_MARCA.md (25 dic 2026).
+//! mientras el oscilador está a favor. Reglas y pruebas: PREREGISTRO_MINUTO.md (24 dic 2026),
+//! PREREGISTRO_ESPERA_EN_LA_MARCA.md y PREREGISTRO_TRES_MANDOS_DE_LA_MESA.md (25 dic 2026).
 //!
 //! Lógica pura: dice qué hacer y no manda nada. En las marcas de cuatro horas, que es cuando decide la cartera, cuesta
-//! 2,4 puntos básicos por lado (velas de un minuto, 38 monedas, enero a noviembre de 2026); con media hora, 2,7; pegada
-//! sin mirar el oscilador, 3,5. Una de cada cien no se cumple a tiempo y acaba cruzando caro: el ahorro es de media, no
-//! de cada orden. A cualquier otra hora el oscilador no ahorra nada.
+//! 2,3 puntos básicos por lado (velas de un minuto, 38 monedas, enero a noviembre de 2026); como se hacía el 24, con
+//! media hora y un listón, 2,7; pegada sin mirar el oscilador, 3,5. Una de cada cien no se cumple a tiempo y acaba
+//! cruzando caro: el ahorro es de media, no de cada orden. A cualquier otra hora el oscilador no ahorra nada.
 
 use crate::quantum_oscillator::QuantumOscillatorEngine;
 
 /// Tiempo para cumplir la orden esperando. Después se cruza lo que falte.
 pub const VENTANA_MS: u64 = 3_600_000;
-/// Nota en contra que todavía se admite al empezar. Baja en línea recta hasta 0.
-pub const LISTON: f64 = 0.1;
 /// Una cotización más vieja que esto no sirve para decidir.
 pub const COTIZACION_VIEJA_MS: u64 = 5_000;
 const MINUTO_MS: u64 = 60_000;
@@ -117,8 +115,7 @@ pub fn quiere(lado: Lado, lleva_ms: u64, ahora_ms: u64, libro: Cotizacion, nota:
         Lado::Compra => (libro.compra, nota),
         Lado::Venta => (libro.venta, -nota),
     };
-    let admite = -LISTON * (1.0 - lleva_ms as f64 / VENTANA_MS as f64);
-    if nota.is_nan() || a_favor > admite {
+    if nota.is_nan() || a_favor > 0.0 {
         Quiere::Precio(mio)
     } else {
         Quiere::Fuera
@@ -175,13 +172,13 @@ mod tests {
         assert!(n[21 * 60 - 1].is_nan() && n[21 * 60].is_finite());
         let esperado = [
             (Lado::Compra, 600, 2, 100.04073671964113),
-            (Lado::Compra, 1500, 776, 100.4206537954411),
-            (Lado::Compra, 3000, 8, 100.2858516190225),
+            (Lado::Compra, 1500, 791, 100.40816052579056),
+            (Lado::Compra, 3000, 11, 100.27987317766009),
             (Lado::Compra, 5000, 14, 99.78195240835804),
             (Lado::Venta, 600, 3, 100.03780418287738),
             (Lado::Venta, 1500, 5, 100.35953509734286),
-            (Lado::Venta, 3000, 6, 100.29149379546475),
-            (Lado::Venta, 5000, 530, 99.76205910082392),
+            (Lado::Venta, 3000, 26, 100.29963919700781),
+            (Lado::Venta, 5000, 531, 99.78502850628803),
         ];
         for (lado, t0, segundos, precio) in esperado {
             let mut puesta: Option<f64> = None;
@@ -223,9 +220,11 @@ mod tests {
         assert_eq!(q(Lado::Venta, 0, 0.5), Quiere::Fuera);
         assert_eq!(q(Lado::Compra, 0, -0.5), Quiere::Fuera);
         assert_eq!(q(Lado::Venta, 0, -0.5), Quiere::Precio(101.0));
-        // el listón deja pasar 0,08 en contra al principio y no al final
-        assert_eq!(q(Lado::Compra, 1000, -0.08), Quiere::Precio(99.0));
-        assert_eq!(q(Lado::Compra, VENTANA_MS - 1000, -0.08), Quiere::Fuera);
+        assert_eq!(q(Lado::Compra, 1000, -0.01), Quiere::Fuera);
+        assert_eq!(
+            q(Lado::Compra, VENTANA_MS - 1000, 0.01),
+            Quiere::Precio(99.0)
+        );
         assert_eq!(q(Lado::Compra, 0, f64::NAN), Quiere::Precio(99.0), "pegada");
     }
 
