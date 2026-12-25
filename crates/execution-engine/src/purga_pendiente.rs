@@ -20,7 +20,7 @@
 //! No se guarda entre reinicios: al arrancar, `purge_orphan_legs` corre antes
 //! de operar, sin posiciones nuevas que confundir.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -34,10 +34,18 @@ pub static PURGAS_PENDIENTES: PurgasPendientes = PurgasPendientes::new();
 /// Purgas de brackets pendientes por (símbolo, lado de la posición cerrada:
 /// `true` = largo).
 pub struct PurgasPendientes {
-    pendientes: Mutex<BTreeSet<(String, bool)>>,
+    pendientes: Mutex<Pendientes>,
     /// Cuántas hay, para que la consulta de cada entrada no tome el cerrojo
     /// cuando no hay ninguna. Se escribe siempre con el cerrojo tomado.
     cuantas: AtomicUsize,
+}
+
+struct Pendientes {
+    purgas: BTreeSet<(String, bool)>,
+    // Una notificación WS pide revisar las huérfanas, nunca borrar en bloque.
+    // None = lado incierto. La generación impide resolver con una foto anterior.
+    revisiones: BTreeMap<(String, Option<bool>), u64>,
+    generacion: u64,
 }
 
 /// Qué pasó con una purga pendiente en un reintento.
@@ -62,14 +70,18 @@ impl Default for PurgasPendientes {
 impl PurgasPendientes {
     pub const fn new() -> Self {
         Self {
-            pendientes: Mutex::new(BTreeSet::new()),
+            pendientes: Mutex::new(Pendientes {
+                purgas: BTreeSet::new(),
+                revisiones: BTreeMap::new(),
+                generacion: 0,
+            }),
             cuantas: AtomicUsize::new(0),
         }
     }
 
     /// El conjunto sigue siendo válido aunque otro hilo haya entrado en pánico
     /// con el cerrojo tomado: cada operación lo deja completo.
-    fn tomar(&self) -> MutexGuard<'_, BTreeSet<(String, bool)>> {
+    fn tomar(&self) -> MutexGuard<'_, Pendientes> {
         self.pendientes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -78,16 +90,16 @@ impl PurgasPendientes {
     /// Anota la purga de (símbolo, lado). Devuelve true si no estaba ya.
     pub fn anotar(&self, symbol: &str, is_long: bool) -> bool {
         let mut p = self.tomar();
-        let nueva = p.insert((symbol.to_string(), is_long));
-        self.cuantas.store(p.len(), Ordering::Release);
+        let nueva = p.purgas.insert((symbol.to_string(), is_long));
+        self.actualizar(&p);
         nueva
     }
 
     /// Retira la purga de (símbolo, lado). Devuelve true si estaba.
     pub fn resolver(&self, symbol: &str, is_long: bool) -> bool {
         let mut p = self.tomar();
-        let estaba = p.remove(&(symbol.to_string(), is_long));
-        self.cuantas.store(p.len(), Ordering::Release);
+        let estaba = p.purgas.remove(&(symbol.to_string(), is_long));
+        self.actualizar(&p);
         estaba
     }
 
@@ -99,12 +111,47 @@ impl PurgasPendientes {
         if self.cuantas.load(Ordering::Acquire) == 0 {
             return false;
         }
-        self.tomar().iter().any(|(s, _)| s == symbol)
+        let p = self.tomar();
+        p.purgas.iter().any(|(s, _)| s == symbol) || p.revisiones.keys().any(|(s, _)| s == symbol)
     }
 
     /// Las purgas pendientes, en orden.
     pub fn pendientes(&self) -> Vec<(String, bool)> {
-        self.tomar().iter().cloned().collect()
+        self.tomar().purgas.iter().cloned().collect()
+    }
+
+    fn actualizar(&self, p: &Pendientes) {
+        self.cuantas
+            .store(p.purgas.len() + p.revisiones.len(), Ordering::Release);
+    }
+
+    pub(crate) fn revisar(&self, symbol: &str, largo: Option<bool>) {
+        let mut p = self.tomar();
+        p.generacion += 1;
+        let turno = p.generacion;
+        p.revisiones.insert((symbol.to_owned(), largo), turno);
+        self.actualizar(&p);
+    }
+
+    /// Tomar antes del listado de órdenes, que precede a positionRisk.
+    pub fn inicio_revision(&self) -> u64 {
+        self.tomar().generacion
+    }
+
+    /// Sólo tras auditoría completa. Una huérfana que no se pudo cancelar
+    /// conserva su veto independiente en purgas. Una posición viva conserva
+    /// su protección y se revisará de nuevo en su próximo cierre.
+    pub fn fin_revision(&self, hasta: u64) {
+        let mut p = self.tomar();
+        p.revisiones.retain(|_, turno| *turno > hasta);
+        self.actualizar(&p);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revisando(&self, symbol: &str, largo: Option<bool>) -> bool {
+        self.tomar()
+            .revisiones
+            .contains_key(&(symbol.to_owned(), largo))
     }
 
     /// El reintento del vigilante con la foto de posiciones de su auditoría.
@@ -153,6 +200,26 @@ pub fn lado_ocupado(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cierre_durante_la_foto_espera_otra_auditoria_y_no_autoriza_barrido() {
+        let p = PurgasPendientes::new();
+        p.revisar("X", Some(true));
+        p.revisar("X", Some(false));
+        assert_eq!(p.tomar().revisiones.len(), 2);
+        let turno = p.inicio_revision();
+        p.revisar("X", Some(false));
+        p.fin_revision(turno);
+        assert!(p.bloquea_entrada("X"));
+        assert!(!p.bloquea_entrada("Y"));
+        assert!(p.pendientes().is_empty());
+        assert_eq!(p.tomar().revisiones.len(), 1);
+        p.anotar("X", true);
+        p.fin_revision(p.inicio_revision());
+        assert!(p.bloquea_entrada("X"));
+        assert!(p.resolver("X", true));
+        assert!(!p.bloquea_entrada("X"));
+    }
 
     fn posicion(symbol: &str, amt: f64, lado: &str) -> PositionRiskEntry {
         PositionRiskEntry {
