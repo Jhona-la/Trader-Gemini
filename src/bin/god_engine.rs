@@ -4555,7 +4555,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // D-684), así que no puede recibirlo; el de la era de producción sí lo
     // recibe. Con la puerta de capital (D-700) esta era es papel local, donde no
     // hay cierres reales que contabilizar.
-    .with_api_secret(exec.load().api_secret())
     .with_shutdown(Arc::clone(&demo_streamer_abort));
     tokio::spawn(async move {
         streamer.start().await;
@@ -7326,6 +7325,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // leídas después. Con la foto anterior, el bracket que una
                     // entrada colocaba entre las dos lecturas salía huérfano y
                     // se cancelaba.
+                    let purgas = &execution_engine::purga_pendiente::PURGAS_PENDIENTES;
+                    let turno_cierres = purgas.inicio_revision();
                     let listado = executor.fetch_all_open_algo_orders().await;
                     let objetivos = if executor.usa_objetivo_paciente() {
                         executor.fetch_all_open_orders().await
@@ -7672,6 +7673,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events_at_start + marcas_propias,
                         &lecturas,
                     );
+                    if completa {
+                        purgas.fin_revision(turno_cierres);
+                    }
                     if dirty {
                         if sin_leer > 0 {
                             telemetry_server::telemetry_log!(
@@ -9123,8 +9127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }))
                         // D-702: el streamer de mainnet también necesita el arena
                         // para atribuir el PnL de los cierres por bracket.
-                        .with_arena(Arc::clone(&arena_real))
-                        .with_api_secret(new_exec_arc.api_secret());
+                        .with_arena(Arc::clone(&arena_real));
                         // X-011: matar el streamer de la era demo ANTES de
                         // spawnear el de mainnet — su ACCOUNT_UPDATE de testnet
                         // pisaría el capital real en el plano compartido.

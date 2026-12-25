@@ -281,13 +281,16 @@ pub fn cobertura_verificada(
 /// cualquier posición abierta del símbolo: un lado vacío es DESCONOCIDO, no
 /// «no coincide», y purgarlo dejaba desnuda una posición larga viva (D-698).
 pub fn es_huerfana(pierna: &OpenAlgoOrder, posiciones: &[PositionRiskEntry]) -> bool {
-    let side_unknown = pierna.position_side.is_empty();
+    if pierna.symbol.trim().is_empty() {
+        return false;
+    }
+    let side_unknown = !matches!(pierna.position_side.as_str(), "LONG" | "SHORT");
     let side_open = posiciones.iter().any(|p| {
         p.symbol == pierna.symbol
-            && p.position_amt.abs() > 0.0
-            && (pierna.position_side == "BOTH"
-                || side_unknown
-                || (p.position_amt > 0.0) == (pierna.position_side == "LONG"))
+            && (!p.position_amt.is_finite()
+                || (p.position_amt != 0.0
+                    && (side_unknown
+                        || (p.position_amt > 0.0) == (pierna.position_side == "LONG"))))
     });
     !side_open
 }
@@ -969,7 +972,8 @@ mod tests {
         let sin_lado = pierna("BTCUSDT", "STOP_MARKET", "", "NEW", 0.5);
         let long = pierna("BTCUSDT", "STOP_MARKET", "LONG", "NEW", 0.5);
         let short = pierna("BTCUSDT", "STOP_MARKET", "SHORT", "NEW", 0.5);
-        for p in [&both, &sin_lado] {
+        let ambiguo = pierna("BTCUSDT", "STOP_MARKET", "LONG ", "NEW", 0.5);
+        for p in [&both, &sin_lado, &ambiguo] {
             assert!(!es_huerfana(p, &largo));
             assert!(
                 !es_huerfana(p, &corto),
