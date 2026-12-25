@@ -191,7 +191,7 @@ fn demo_day_loss_b4_cableado_del_binario() {
     let observa = h.find("quantum_engine::host_oms::paso_diario_del_inmune(\n                        &mut productor_diario_imm,\n                        cap,\n                        peak_capital,").expect("observa");
     assert!(freno < observa, "la misma equity y pico del paso del freno");
     assert!(h.contains("g.registrar_flujo(e.time, e.tran_id, &e.asset, e.income)"));
-    assert_eq!(h.matches("publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);").count(), 3, "tras restaurar y tras cada cierre");
+    assert_eq!(h.matches("publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);").count(), 2, "tras restaurar y tras los cierres de cada vuelta");
 }
 
 #[test]

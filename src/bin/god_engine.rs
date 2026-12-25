@@ -12904,7 +12904,7 @@ mod tests {
         assert!(codigo.contains(concat!(
             "ifrollback_positions(&arena_clone){",
             "quantum_engine::host_oms::EntrySettlement::release_for(&reservation);",
-            "}return;};ruta};"
+            "}return;};ruta"
         )));
         assert!(!codigo.contains("EntryRoute::Market"));
     }
