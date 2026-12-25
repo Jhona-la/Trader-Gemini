@@ -530,9 +530,7 @@ const SOBRA: f64 = 0.1;
 pub fn las_que_caben(objetivo: &[f64], actual: &[f64], minimos: &[f64]) -> Vec<f64> {
     let dentro = |i: usize| actual[i] * objetivo[i] > 0.0;
     let bruto = |v: &[usize]| v.iter().map(|&i| objetivo[i].abs()).sum::<f64>();
-    let todas: Vec<_> = (0..objetivo.len())
-        .filter(|&i| objetivo[i] != 0.0)
-        .collect();
+    let todas: Vec<_> = (0..objetivo.len()).collect();
     let cortas: Vec<_> = (todas.iter().copied())
         .filter(|&i| !dentro(i) && objetivo[i].abs() < minimos[i])
         .collect();
