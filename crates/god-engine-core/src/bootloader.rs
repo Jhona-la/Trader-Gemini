@@ -578,6 +578,14 @@ impl SystemDiagnostics {
                 Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                     Ok(ex_json) => match simbolos_trading_de_exchange_info(&ex_json) {
                         Some((st, trading)) => {
+                            if let Some(filas) = ex_json["symbols"].as_array() {
+                                quantum_arena::symbol_registry::publicar_entregas(
+                                    usa_testnet,
+                                    filas.iter().filter_map(|s| {
+                                        Some((s["symbol"].as_str()?, s["deliveryDate"].as_u64()))
+                                    }),
+                                );
+                            }
                             ex_t0 = std::time::Instant::now();
                             server_time_base_ms = st;
                             trading_testnet = Some(trading);

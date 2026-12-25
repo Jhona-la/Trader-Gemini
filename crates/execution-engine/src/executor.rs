@@ -1034,10 +1034,18 @@ impl OrderExecutor {
     /// CAPITAL-UNICO V4J (punto 1): cruce de la frontera del transporte de una orden con su
     /// intencion ya registrada. Retenida (la entrega ya no vale), la intencion se cierra como un
     /// rechazo local: la orden nunca salio.
-    fn cruzar_frontera(&self, client_order_id: &str, timestamp: u64) -> Result<(), String> {
-        quantum_arena::dimensionable::cruzar_frontera_de_envio().inspect_err(|_| {
-            self.order_registry.mark_local_reject(client_order_id, timestamp);
-        })
+    fn cruzar_frontera(
+        &self,
+        symbol: &str,
+        client_order_id: &str,
+        timestamp: u64,
+    ) -> Result<(), String> {
+        self.validar_entrada_por_retirada(symbol)
+            .and_then(|_| quantum_arena::dimensionable::cruzar_frontera_de_envio())
+            .inspect_err(|_| {
+                self.order_registry
+                    .mark_local_reject(client_order_id, timestamp);
+            })
     }
 
     #[cfg(any(test, feature = "loopback-contract"))]
@@ -1066,6 +1074,19 @@ impl OrderExecutor {
                 .unwrap_or_default()
                 .as_millis() as u64
         }
+    }
+
+    /// No se abre un contrato que deja de cotizar en menos de tres días. Mira el mercado del
+    /// ejecutor, incluso tras cambiar de entorno, y su reloj.
+    pub fn validar_entrada_por_retirada(&self, simbolo: &str) -> Result<(), String> {
+        let testnet = self.client.is_testnet.load(Ordering::Relaxed);
+        if quantum_arena::symbol_registry::se_retira(testnet, simbolo, self.get_synced_timestamp())
+        {
+            return Err(format!(
+                "OMS_ENTRY_WITHHELD: {simbolo} se retira en menos de tres días"
+            ));
+        }
+        Ok(())
     }
 
     /// Consulta firmada de sólo lectura: true=hedge, false=one-way.
@@ -2936,7 +2957,16 @@ impl OrderExecutor {
         &self,
         texto: &str,
     ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
-        let json = serde_json::from_str(texto).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(texto).unwrap_or_default();
+        if let Some(filas) = json["symbols"].as_array() {
+            // Antes que los filtros: un contrato sin paso o sin tick también tiene fecha.
+            quantum_arena::symbol_registry::publicar_entregas(
+                self.client.is_testnet.load(Ordering::Relaxed),
+                filas
+                    .iter()
+                    .filter_map(|f| Some((f["symbol"].as_str()?, f["deliveryDate"].as_u64()))),
+            );
+        }
         if let Ok(lectura) = LimitesExchange::desde_json(&json) {
             // Con el mismo candado que la admisión. Una descarga tardía nunca eleva un tope.
             let mut uso = self.uso_exchange_bloqueado();
@@ -3979,7 +4009,7 @@ impl OrderExecutor {
                 .unwrap_or("")
                 .to_string();
             // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
-            self.cruzar_frontera(&client_order_id, timestamp)?;
+            self.cruzar_frontera(symbol, &client_order_id, timestamp)?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -4021,7 +4051,7 @@ impl OrderExecutor {
         // CAPITAL-UNICO V4J (punto 1): frontera del transporte en el ultimo instante antes de la
         // entrega al cliente HTTP (intencion registrada y firma hechas; ninguna espera entre el
         // cruce y la entrega). Retenida, la intencion se cierra (la orden nunca salio).
-        self.cruzar_frontera(&client_order_id, timestamp)?;
+        self.cruzar_frontera(symbol, &client_order_id, timestamp)?;
         let res = self.client.execute_order_payload_typed(buf.as_str()).await;
         match &res {
             Ok((limits, ack)) => {
@@ -4260,6 +4290,7 @@ impl ExecutionProvider for OrderExecutor {
         step_size: f64,
     ) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
+        self.validar_entrada_por_retirada(symbol)?;
         if !current_price.is_finite()
             || current_price <= 0.0
             || !order.volume_usd.is_finite()
@@ -4349,6 +4380,7 @@ impl ExecutionProvider for OrderExecutor {
                     Some(payload.time_in_force.as_str())
                 };
 
+                self.cruzar_frontera(symbol, &payload.client_order_id, payload.timestamp)?;
                 if let Err(e) = self.ws.send_order_payload(
                     &api_key,
                     &api_secret,
@@ -4397,6 +4429,7 @@ impl ExecutionProvider for OrderExecutor {
                 );
             }
 
+            self.cruzar_frontera(symbol, &payload.client_order_id, payload.timestamp)?;
             let res = self.client.execute_order_payload_typed(buf.as_str()).await;
             match &res {
                 Ok((limits, ack)) => {
@@ -4568,6 +4601,7 @@ impl ExecutionProvider for OrderExecutor {
                 .unwrap_or("")
                 .to_string();
             // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
+            self.validar_entrada_por_retirada(symbol)?;
             quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
@@ -4865,7 +4899,7 @@ impl ExecutionProvider for OrderExecutor {
         // reserva y reconcilia).
         // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega;
         // retenida, la intencion se cierra (la orden nunca salio).
-        self.cruzar_frontera(client_order_id, timestamp)?;
+        self.cruzar_frontera(symbol, client_order_id, timestamp)?;
         match self.client.execute_order_payload_body(buf.as_str()).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
@@ -4973,6 +5007,7 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str(signature);
 
         // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
+        self.validar_entrada_por_retirada(symbol)?;
         quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match res {
@@ -9984,6 +10019,40 @@ mod tests_lote18 {
             assert_eq!(peticiones.len(), 3);
             assert!(peticiones[2].contains("positionSide=LONG"));
         });
+    #[tokio::test]
+    async fn retirada_dos_horas_veta_el_alta_sin_otro_get() {
+        let s = "CONTRATODOSHUSDT";
+        let info = serde_json::json!({"symbols":[{
+            "symbol":s, "deliveryDate":current_timestamp_ms() + 7_200_000,
+            "filters":[{"filterType":"LOT_SIZE","stepSize":"0.001"},
+                       {"filterType":"PRICE_FILTER","tickSize":"0.1"}]
+        }]});
+        let (base, peticiones, h) = servidor(vec![ok(&info.to_string()), ok("{}")])
+            .await
+            .unwrap();
+        let ex = ejecutor(&base, true);
+        let filtro = ex.get_symbol_filter(s).await.unwrap();
+        let r = ex.execute_raw_qty(s, true, 1.0, filtro.step_size).await;
+        h.abort();
+        assert!(matches!(r, Err(e) if e.starts_with("OMS_ENTRY_WITHHELD:")));
+        assert!(ex.registry().active_orders().is_empty());
+        let log = peticiones.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("GET /fapi/v1/exchangeInfo"));
+    }
+
+    #[test]
+    fn retirada_un_filtro_incompleto_no_pierde_su_fecha() {
+        let ex = ejecutor("http://127.0.0.1:1", true);
+        let info = r#"{"symbols":[
+            {"symbol":"SOLOFECHAUSDT","deliveryDate":456,"filters":[]},
+            {"symbol":"SOLOPASOUSDT","filters":[
+                {"filterType":"LOT_SIZE","stepSize":"0.01"},
+                {"filterType":"PRICE_FILTER","tickSize":"0.001"}]}
+        ]}"#;
+        assert_eq!(ex.filtros_de_exchange_info(info).unwrap().len(), 1);
+        assert!(ex.validar_entrada_por_retirada("SOLOFECHAUSDT").is_err());
+        assert!(ex.validar_entrada_por_retirada("SOLOPASOUSDT").is_ok());
     }
 
     const OBJETIVO: &str = r#"{"symbol":"BTCUSDT","orderId":8,"clientOrderId":"wdTP_GTX_1234567890123456","type":"LIMIT","timeInForce":"GTX","reduceOnly":true,"positionSide":"BOTH","side":"SELL","price":"60000.1","origQty":"0.010","executedQty":"0.004","status":"PARTIALLY_FILLED"}"#;

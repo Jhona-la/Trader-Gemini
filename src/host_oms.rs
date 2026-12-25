@@ -2695,6 +2695,9 @@ impl OmsSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);
         }
+        token
+            .executor
+            .validar_entrada_por_retirada(request.symbol)?;
         self.admitir_seis(request)?;
         let guarded = GuardedEntry {
             session: self,
@@ -3204,6 +3207,10 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // durante la red.
         let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();
         let validar = || {
+            // También para la hija taker si se cruzaron las 72 h esperando al maker.
+            self.token
+                .executor
+                .validar_entrada_por_retirada(request.symbol)?;
             self.session.revisar_seis(request, frontera.cruzada())?;
             self.session
                 .entrega_vigente(self.token, self.arena, self.reserva)
