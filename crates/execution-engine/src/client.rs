@@ -79,6 +79,8 @@ impl ZeroAllocBuffer {
 }
 
 pub const BINANCE_BASE_URL: &str = "https://fapi.binance.com";
+/// El archivo público de datos históricos. Lo lee el reentrenador (`seis_reentrena`).
+pub const BINANCE_ARCHIVO_URL: &str = "https://data.binance.vision";
 pub const BINANCE_TESTNET_URL: &str = "https://testnet.binancefuture.com";
 /// La dirección nueva de Testnet, con las mismas cuentas. La usa la cartera (`cartera_viva`).
 pub const BINANCE_DEMO_URL: &str = "https://demo-fapi.binance.com";
