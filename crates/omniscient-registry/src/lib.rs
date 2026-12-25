@@ -1,6 +1,5 @@
 use arc_swap::ArcSwap;
 use crossbeam_skiplist::SkipMap;
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,29 +9,18 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParameterKind {
     Fixed,
     Adaptive,
 }
 
-#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RegistrySnapshot {
     pub parameters: Vec<ParameterSnapshot>,
 }
 
-#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ParameterSnapshot {
     pub name: String,
     pub kind: ParameterKind,
@@ -972,9 +960,7 @@ impl OmniscientRegistry {
 
     pub fn persist_to_disk(&self, path: &str) -> std::io::Result<()> {
         let snapshot = self.take_snapshot();
-        let bytes = rkyv::to_bytes::<_, 4096>(&snapshot)
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-            .to_vec();
+        let bytes = bincode::serialize(&snapshot).map_err(std::io::Error::other)?;
 
         let path_str = path.to_string();
 
@@ -1248,6 +1234,13 @@ mod tests {
             existed,
             "el snapshot debe materializarse en disco tras el persist (2s max)"
         );
+        // Lo escrito se puede leer y devuelve los mismos valores
+        let leido: RegistrySnapshot =
+            bincode::deserialize(&std::fs::read(&snap_path).unwrap()).unwrap();
+        let otro = OmniscientRegistry::new();
+        assert_eq!(otro.restore_from_snapshot(&leido), 2);
+        assert_eq!(otro.get_value_fast("quantum_leverage"), Some(10.0));
+        assert_eq!(otro.get_value_fast("max_drawdown_limit"), Some(0.15));
         let _ = std::fs::remove_file(snap_path);
     }
 

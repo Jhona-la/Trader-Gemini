@@ -9,11 +9,13 @@ pub mod espectral_multiactivo;
 pub mod evalues;
 pub mod fee_schedule;
 pub mod feed_health;
+#[cfg(feature = "http")]
 pub mod freno_binance;
 pub mod genome;
 pub mod genome_store;
 pub mod horizon_policy;
 pub mod mantenimiento;
+#[cfg(feature = "http")]
 pub mod net_multiplexer;
 pub mod paths;
 pub mod position;
@@ -23,6 +25,7 @@ pub mod reconexion_ws;
 pub mod spectral_regime;
 pub mod spectral_tape;
 pub mod state;
+#[cfg(feature = "http")]
 pub mod symbol_ranker_engine;
 pub mod symbol_registry;
 pub mod symbols;
@@ -48,6 +51,7 @@ pub use espectral_multiactivo::{
 };
 pub use fee_schedule::{FeeSchedule, FeeScheduleError, SymbolFees};
 pub use genome::{GenomeError, SuperGenotype};
+#[cfg(feature = "http")]
 pub use net_multiplexer::get_global_client;
 pub use position::{Position, PositionManager};
 pub use quantum_phase::{

@@ -14,5 +14,15 @@ sha2 = "0.10"
 rand = "0.9"
 telemetry-engine = { path = "../telemetry-engine" }
 feature-engine = { path = "../feature-engine" }
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
-tokio = { version = "1.37.0", features = ["sync", "time"] }
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"], optional = true }
+tokio = { version = "1.37.0", features = ["sync", "time"], optional = true }
+
+# Las pruebas de este paquete se corren enteras, también las del freno.
+[dev-dependencies]
+quantum-arena = { path = ".", features = ["http"] }
+
+# Lo que habla con Binance por HTTP: el freno que comparten todas las peticiones, el cliente común y el que ordena las
+# monedas. Riesgo, señales y estrategias sólo calculan: sin pedirlo no compilan el cliente ni su cifrado, que eran más de
+# la mitad de lo que tardaban.
+[features]
+http = ["dep:reqwest", "dep:tokio"]
