@@ -123,6 +123,8 @@ struct Reglas {
     limite: Filtro,
     mercado: Filtro,
     alta: u64,
+    /// Cuándo se liquida el contrato. En un perpetuo sano, el año 2100.
+    entrega: u64,
 }
 
 trait Creible {
@@ -236,6 +238,7 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
         limite: construir(filtro("LOT_SIZE")?)?,
         mercado: construir(filtro("MARKET_LOT_SIZE")?)?,
         alta: v["onboardDate"].as_u64().ok_or("falta onboardDate")?,
+        entrega: v["deliveryDate"].as_u64().unwrap_or(u64::MAX),
     })
 }
 
@@ -535,7 +538,11 @@ async fn calcular(
 ) -> Resultado<Objetivo> {
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let mut reglas = reglas.clone();
-    reglas.retain(|s, _| libros.get(s).is_some_and(Creible::estrecho));
+    // Binance avisa de una retirada adelantando la fecha de entrega. A menos de tres días la moneda no se
+    // elige, y lo que haya en ella se cierra como lo de cualquier otra que sale de la selección.
+    reglas.retain(|s, r| {
+        r.entrega >= ultima + HORA_MS + RETIRADA_MS && libros.get(s).is_some_and(Creible::estrecho)
+    });
     let nombres = mas_dinero(&b.datos(Dato::Volumen).await?, &reglas, ultima)?;
     cache.retain(|s, _| nombres.contains(s));
     let candidatas = nombres.len();
@@ -1126,6 +1133,7 @@ const CRUZARIA: i64 = -5022;
 const DUDOSOS: [i64; 5] = [-1000, -1001, -1006, -1007, -4116];
 /// Lo que descansa una moneda tras un rechazo, para no repetirlo cada cinco segundos.
 const CASTIGO_MS: u64 = 60_000;
+const RETIRADA_MS: u64 = 3 * MS_POR_DIA_UTC;
 
 fn interpretar(p: &Pedido, estado: u16, cuerpo: &str) -> Resultado<Respuesta> {
     if !(200..300).contains(&estado) {
@@ -2372,6 +2380,7 @@ mod pruebas {
             limite: f,
             mercado: f,
             alta: 0,
+            entrega: u64::MAX,
         }
     }
 
@@ -3513,14 +3522,19 @@ mod pruebas {
     #[tokio::test]
     async fn una_moneda_sin_datos_no_para_la_decision_y_muchas_si() {
         let seis = seis_nulo();
+        // A la última moneda le quedan estas horas de contrato en el momento de decidir.
+        let quedan = std::cell::Cell::new(None);
         let decide = async |malas: &[&'static str]| {
             let mut monedas = vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
             for (m, mala) in monedas.iter_mut().zip(malas) {
                 *m = mala;
             }
-            let reglas: Mapa<_> = (monedas.iter())
+            let mut reglas: Mapa<_> = (monedas.iter())
                 .map(|s| (s.to_string(), reglas_prueba()))
                 .collect();
+            if let Some(horas) = quedan.get() {
+                reglas.get_mut("J").unwrap().entrega = corte(T) + HORA_MS + horas * HORA_MS;
+            }
             let b = MercadoSimulado {
                 monedas,
                 ..Default::default()
@@ -3539,6 +3553,13 @@ mod pruebas {
         let (series, _, error) = decide(&["MALA", "LEJOS"]).await;
         assert_eq!(series, 9);
         assert!(!error.contains("sólo sirven"), "{error}");
+        // A la que retiran dentro de 71 horas no se la elige; a 72, todavía sí.
+        quedan.set(Some(71));
+        let (series, _, error) = decide(&[]).await;
+        assert!(series == 0 && error.contains("menos de diez"), "{error}");
+        quedan.set(Some(72));
+        assert_eq!(decide(&[]).await.0, 10);
+        quedan.set(None);
         // La del hueco grande ni siquiera es candidata.
         let (series, _, error) = decide(&["HUECO"]).await;
         assert!(series == 0 && error.contains("menos de diez"), "{error}");
