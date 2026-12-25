@@ -3272,13 +3272,26 @@ impl OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
-                    format!(
-                        "OPEN_ALGO_PARSE: {} body={}",
-                        e,
-                        crate::order_types::truncate(&body, 200)
-                    )
-                })
+                let filas: Vec<crate::order_types::OpenAlgoOrder> = serde_json::from_str(&body)
+                    .map_err(|e| {
+                        format!(
+                            "OPEN_ALGO_PARSE: {} body={}",
+                            e,
+                            crate::order_types::truncate(&body, 200)
+                        )
+                    })?;
+                // Con cantidad cero, el lado y el tipo son lo único que dice qué cierra. Sin ellos no se
+                // sabe si hay stop: ni se da por bueno ni se manda otro encima, se vuelve a leer.
+                if let Some(o) = filas
+                    .iter()
+                    .find(|o| o.cierre_total && (o.lado.is_empty() || o.order_type.is_empty()))
+                {
+                    return Err(format!(
+                        "OPEN_ALGO_PARSE: cierre total {} sin lado o sin tipo",
+                        o.algo_id
+                    ));
+                }
+                Ok(filas)
             }
             Err(e) => Err(e),
         }
@@ -3345,11 +3358,11 @@ impl OrderExecutor {
         }
     }
 
-    async fn tiene_cierre_total(&self, simbolo: &str, largo: bool) -> bool {
+    async fn tiene_cierre_total(&self, simbolo: &str, largo: bool) -> Result<bool, String> {
         let hedge = self.is_hedge_mode.load(Ordering::SeqCst);
         self.fetch_open_algo_orders(simbolo)
             .await
-            .is_ok_and(|p| cobertura_stop_paciente(&p, simbolo, largo, hedge, 1.0) > 0.0)
+            .map(|p| cobertura_stop_paciente(&p, simbolo, largo, hedge, 1.0) > 0.0)
     }
 
     pub fn usa_objetivo_paciente(&self) -> bool {
@@ -3413,8 +3426,8 @@ impl OrderExecutor {
                 .ok_or("Cantidad de objetivo no representable")
         };
         let paso = unidades(filtro.step_size)?;
-        let mut releida = false;
-        let cantidad = loop {
+        let (mut releida, mut confirmada) = (false, false);
+        let cantidad = 'leer: loop {
             let ordenes = self.fetch_open_orders(simbolo).await?;
             let piernas = self.fetch_open_algo_orders(simbolo).await?;
             // La posición se lee al final, también si hubo fills durante un DELETE.
@@ -3468,6 +3481,11 @@ impl OrderExecutor {
             for (orden, resto) in propias {
                 if resto <= libre && (orden.price - limite).abs() < filtro.tick_size / 2.0 {
                     libre -= resto;
+                } else if resto > libre && !confirmada {
+                    // Un trozo llenado entre las órdenes y la posición parece un exceso. Quitar la que
+                    // está bien le hace perder su turno en el libro: se mira otra vez antes.
+                    confirmada = true;
+                    continue 'leer;
                 } else {
                     if releida {
                         return Err("El libro sigue cambiando tras cancelar el objetivo".into());
@@ -5015,10 +5033,16 @@ impl ExecutionProvider for OrderExecutor {
             };
             // Binance sólo admite un cierre total por lado. Si rechaza el de una segunda entrada en la
             // misma moneda, o se perdió el acuse del primero, manda el que ya está puesto.
-            if stop().await.is_err() && !self.tiene_cierre_total(symbol, is_long_close).await {
-                if let Err(e) = stop().await {
-                    if !pierna_ya_existe(&e) {
-                        return Err(e);
+            if stop().await.is_err() {
+                let puesto = self.tiene_cierre_total(symbol, is_long_close).await;
+                if puesto != Ok(true) {
+                    if let Err(e) = stop().await {
+                        // Sin lectura, el propio rechazo dice que ya hay un cierre total en este sentido.
+                        let repetido =
+                            trae_codigo(&e, crate::order_types::error_codes::CIERRE_TOTAL_REPETIDO);
+                        if !(pierna_ya_existe(&e) || puesto.is_err() && repetido) {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -9585,6 +9609,25 @@ mod tests_lote18 {
         }
     }
 
+    /// La lectura que lo comprobaba falla: vale lo que dice el rechazo, y nadie cierra la entrada.
+    #[tokio::test]
+    async fn paciente_sin_lectura_vale_el_rechazo_de_cierre_total_repetido() {
+        let otro = respuesta(
+            "400 Bad Request",
+            "",
+            r#"{"code":-4130,"msg":"An open stop or take profit order with GTE and closePosition in the direction is existing."}"#,
+        );
+        let caida = respuesta("400 Bad Request", "", r#"{"code":-1000,"msg":"x"}"#);
+        let mut r = vec![otro.clone(), caida.clone(), caida, otro]; // la lectura se repite una vez
+        r.extend(foto("LONG", "0.010", ""));
+        r.push(aceptada("LONG", "0.010", "60000.1"));
+        r.push(ok("{}"));
+        let (bien, p) = probar_par(true, true, true, r).await;
+        assert!(bien);
+        assert!(p[1].starts_with("GET /fapi/v1/openAlgoOrders?"));
+        assert!(p.iter().any(|l| l.contains("timeInForce=GTX")));
+    }
+
     fn cruce() -> String {
         respuesta(
             "400 Bad Request",
@@ -9636,15 +9679,47 @@ mod tests_lote18 {
         let entera = parcial("LONG")
             .replace("0.004", "0.000")
             .replace("PARTIALLY_FILLED", "NEW");
+        // El exceso se confirma con otra lectura antes de quitar nada.
         let mut r = foto("LONG", "0.005", &entera);
+        r.extend(foto("LONG", "0.005", &entera));
         r.push(purgada());
         r.extend(foto("LONG", "0.005", ""));
         r.push(aceptada("LONG", "0.005", "60000.1"));
         let (resultado, p) = conciliar(true, 60000.01, r).await;
         assert_eq!(resultado, Ok(0.0));
-        assert_eq!(p.len(), 8);
-        assert!(p[3].starts_with("DELETE /fapi/v1/order?"));
-        assert!(p[7].contains("timeInForce=GTX&quantity=0.005&"));
+        assert_eq!(p.len(), 11);
+        assert!(p[6].starts_with("DELETE /fapi/v1/order?"));
+        assert!(p[10].contains("timeInForce=GTX&quantity=0.005&"));
+    }
+
+    /// 0,010 en el libro. Se llenan 0,004 después de leer las órdenes y antes de leer la posición.
+    #[tokio::test]
+    async fn paciente_un_trozo_entre_las_dos_lecturas_no_quita_el_objetivo() {
+        let entera = parcial("LONG")
+            .replace("0.004", "0.000")
+            .replace("PARTIALLY_FILLED", "NEW");
+        let mut r = foto("LONG", "0.006", &entera);
+        r.extend(foto("LONG", "0.006", &parcial("LONG")));
+        let (resultado, p) = conciliar(true, 60000.01, r).await;
+        assert_eq!(resultado, Ok(0.0));
+        assert_eq!(p.len(), 6);
+        assert!(p.iter().all(|l| l.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn un_cierre_total_sin_lado_o_sin_tipo_es_una_lectura_a_medias() {
+        let total = stop_total("LONG");
+        let sin_tipo = total.replace("\"orderType\"", "\"otraCosa\"");
+        let sin_lado = total.replace("\"SELL\"", "null");
+        assert!(sin_tipo != total && sin_lado != total);
+        for (fila, bien) in [(total, true), (sin_tipo, false), (sin_lado, false)] {
+            let (base, _, tarea) = servidor(vec![ok(&format!("[{fila}]"))]).await.unwrap();
+            let r = ejecutor(&base, true)
+                .fetch_open_algo_orders("BTCUSDT")
+                .await;
+            tarea.abort();
+            assert_eq!(r.is_ok(), bien, "{fila}");
+        }
     }
 
     #[test]
@@ -9996,16 +10071,17 @@ mod tests_lote18 {
     #[tokio::test]
     async fn paciente_hedge_baja_manual_recorta_y_relee_antes_de_reponer() {
         let mut r = foto("LONG", "0.004", &parcial("LONG"));
+        r.extend(foto("LONG", "0.004", &parcial("LONG")));
         r.push(purgada());
         r.extend(foto("LONG", "0.0037", ""));
         r.push(aceptada("LONG", "0.003", "60000.1"));
         let (resultado, p) = conciliar(true, 60000.01, r).await;
         assert_eq!(resultado, Ok(0.0));
-        assert_eq!(p.len(), 8);
-        assert!(p[3].starts_with("DELETE /fapi/v1/order?"));
-        assert!(p[4].contains("/openOrders?") && p[5].contains("/openAlgoOrders?"));
-        assert!(p[6].contains("/positionRisk?"));
-        assert!(p[7].contains("positionSide=LONG&type=LIMIT&timeInForce=GTX&quantity=0.003&"));
+        assert_eq!(p.len(), 11);
+        assert!(p[6].starts_with("DELETE /fapi/v1/order?"));
+        assert!(p[7].contains("/openOrders?") && p[8].contains("/openAlgoOrders?"));
+        assert!(p[9].contains("/positionRisk?"));
+        assert!(p[10].contains("positionSide=LONG&type=LIMIT&timeInForce=GTX&quantity=0.003&"));
     }
 
     #[tokio::test]
@@ -10060,10 +10136,11 @@ mod tests_lote18 {
         let mut r = foto("LONG", "0.006", &parcial("LONG"));
         let tp = pierna("LONG", "TAKE_PROFIT_MARKET", "0.006");
         r[1] = ok(&format!("[{tp}]"));
+        r.extend(r.clone());
         r.push(purgada());
         let (_, p) = conciliar(true, 60000.01, r).await;
-        assert_eq!(p.len(), 4);
-        assert!(p[3].starts_with("DELETE /fapi/v1/order?"));
+        assert_eq!(p.len(), 7);
+        assert!(p[6].starts_with("DELETE /fapi/v1/order?"));
     }
 
     /// El aplanado contra `wires`: su resultado y las líneas de petición que

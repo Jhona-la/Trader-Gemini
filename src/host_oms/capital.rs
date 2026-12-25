@@ -102,8 +102,13 @@ impl Libro {
             telemetry_log!("[PARIDAD] N/D: corte repetido o atrasado {fin}");
             return;
         }
-        if self.base.is_some() && fin < self.ultimo.saturating_add(self.entre_cortes) {
+        let hueco = matches!(self.pendientes.back(), Some((_, None)));
+        let pronto = !hueco && fin < self.ultimo.saturating_add(self.entre_cortes);
+        if self.base.is_some() && (pronto || hueco && foto.is_none()) {
             return;
+        }
+        if hueco {
+            self.pendientes.pop_back(); // la foto que faltaba ocupa su sitio, con su hora
         }
         self.ultimo = fin;
         if self.base.is_none() {
@@ -145,8 +150,13 @@ impl Libro {
                 if !limpia {
                     return Err("cuarentena en el historial");
                 }
-                if desde > inicio.saturating_add(1) || fin <= inicio || marca > fin {
-                    return Err("intervalo sin cubrir o fuera de orden");
+                if desde > inicio.saturating_add(1) {
+                    // El historial ya no llega a la base y no va a volver: se parte de esta foto.
+                    self.base = Some((fin.max(marca), saldo));
+                    return Err("el historial no cubre desde la base, base nueva");
+                }
+                if fin <= inicio || marca > fin {
+                    return Err("fuera de orden");
                 }
                 let (caja, nuevos) = movimientos(filas, inicio, fin, marca, &self.aplicados)?;
                 let cuadre = self.validador.conciliar(inicial, saldo, Ok(caja))?;
@@ -158,10 +168,15 @@ impl Libro {
                 Ok((saldo, caja, cuadre))
             })();
             match resultado {
-                Ok((saldo, caja, cuadre)) => telemetry_log!(
-                    "[PARIDAD] era={} USDT ({inicio},{fin}] inicial={inicial} {caja:?} saldo={saldo} esperado={:.8} diferencia={:+.8} descuadre_firme={}",
-                    self.era, cuadre.esperado, cuadre.diferencia, self.validador.congelado()
-                ),
+                Ok((saldo, caja, cuadre)) => {
+                    telemetry_log!(
+                        "[PARIDAD] era={} USDT ({inicio},{fin}] inicial={inicial} {caja:?} saldo={saldo} esperado={:.8} diferencia={:+.8} descuadre_firme={}",
+                        self.era, cuadre.esperado, cuadre.diferencia, self.validador.congelado()
+                    );
+                    if cuadre.diferencia.abs() > 0.01 {
+                        break; // el siguiente corte se juzga con otra descarga, no con ésta
+                    }
+                }
                 Err(falta) => {
                     self.validador.sin_dato();
                     telemetry_log!("[PARIDAD] era={} corte={fin} N/D: {falta}", self.era);
@@ -384,16 +399,70 @@ mod pruebas {
     #[test]
     fn capital_huecos_cuarentena_y_saldo_atrasado_no_certifican() {
         let mut libro = libro();
-        for (fin, tramo) in [(20, (12, 20, true)), (30, (1, 30, false))] {
-            libro.corte(1, fin, Some((70.0, 19)));
-            libro.resolver(Some(tramo), &[]);
-        }
-        assert_eq!(libro.base, Some((10, 50.0)));
+        libro.corte(1, 20, Some((70.0, 19)));
+        libro.resolver(Some((1, 20, false)), &[]);
+        assert_eq!(
+            libro.base,
+            Some((10, 50.0)),
+            "en cuarentena no se mueve la base"
+        );
         assert!(!libro.validador.congelado());
         let ingreso = fila(1, "TRANSFER", 20.0);
         assert!(movimientos(&[ingreso], 10, 20, 14, &HashMap::new()).is_err());
         assert!(movimientos(&[fila(0, "TRANSFER", 20.0)], 10, 20, 19, &HashMap::new()).is_err());
         assert!(movimientos(&[fila(2, "OTRO", 2.0)], 10, 20, 19, &HashMap::new()).is_err());
+    }
+
+    /// Cincuenta minutos sin historial: cuando vuelve, empieza más tarde que la base. Antes no se volvía a
+    /// comprobar nada y nadie lo decía.
+    #[test]
+    fn capital_si_el_historial_ya_no_llega_a_la_base_se_empieza_de_nuevo() {
+        let mut libro = libro();
+        libro.corte(1, 20, Some((49.98, 19)));
+        libro.resolver(Some((12, 20, true)), &[]);
+        assert_eq!(libro.base, Some((20, 49.98)));
+        libro.corte(1, 30, Some((49.98, 29)));
+        libro.resolver(Some((12, 30, true)), &[]);
+        assert_eq!(libro.base, Some((30, 49.98)));
+        // Pero un descuadre firme no se borra así: sólo lo borra una cuenta que cuadre.
+        for fin in [40, 50] {
+            libro.corte(1, fin, Some((49.0, fin - 1)));
+            libro.resolver(Some((12, fin, true)), &[]);
+        }
+        assert!(libro.validador.congelado());
+        libro.corte(1, 60, Some((49.0, 59)));
+        libro.resolver(Some((45, 60, true)), &[]);
+        assert_eq!(libro.base, Some((60, 49.0)));
+        assert!(libro.validador.congelado());
+    }
+
+    #[test]
+    fn capital_una_foto_que_falta_cede_su_sitio_a_la_siguiente() {
+        const M: u64 = 60_000;
+        let mut libro = Libro::nuevo();
+        libro.corte(1, M, Some((100.0, M)));
+        // Bloqueada justo cada cinco minutos y buena en los otros cuatro.
+        for minuto in 2..=60 {
+            let foto = (minuto % 5 != 1).then_some((99.0, minuto * M));
+            libro.corte(1, minuto * M, foto);
+            libro.resolver(Some((1, minuto * M, true)), &[]);
+        }
+        assert!(
+            libro.validador.congelado(),
+            "una pérdida de un dólar que nadie explica"
+        );
+    }
+
+    /// Dos cortes atrasados y una sola descarga: el segundo espera a la siguiente.
+    #[test]
+    fn capital_una_descarga_no_confirma_dos_cortes() {
+        let mut libro = libro();
+        libro.corte(1, 20, Some((49.0, 19)));
+        libro.corte(1, 30, Some((49.0, 29)));
+        libro.resolver(Some((1, 30, true)), &[]);
+        assert!(!libro.validador.congelado());
+        libro.resolver(Some((1, 31, true)), &[]);
+        assert!(libro.validador.congelado());
     }
 
     #[test]
@@ -463,7 +532,9 @@ mod pruebas {
         .unwrap();
         oms.conciliar_capital(2, token.executor(), Some(&ingresos));
         assert!(!oms.state.lock().unwrap().aumentos_congelados);
-        oms.conciliar_capital(1, token.executor(), Some(&ingresos));
+        for _ in 0..2 {
+            oms.conciliar_capital(1, token.executor(), Some(&ingresos)); // un corte por descarga
+        }
         let arena = quantum_arena::GlobalArena::build_in_own_stack(50.0);
         assert!(oms
             .capital

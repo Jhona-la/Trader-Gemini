@@ -1835,6 +1835,25 @@ impl CierreEnCurso {
 }
 
 impl CierresContados {
+    /// Lo que llega de Binance. Dice si había algo nuevo que contar. Una ejecución ya valorada puede volver
+    /// tras un reinicio sin el cambio de la comisión: no es una duda nueva.
+    fn apunta(
+        &mut self,
+        c: &execution_engine::trade_accounting::BracketClose,
+        neto: Option<f64>,
+        ahora_ms: u64,
+    ) -> bool {
+        let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
+        let nueva = match neto {
+            Some(_) => self.admitir(c),
+            None => !self.ejecuciones.contains(&clave),
+        };
+        if nueva {
+            self.suma(c, neto, ahora_ms);
+        }
+        nueva
+    }
+
     /// `neto` ausente: ese trozo no se puede valorar.
     fn suma(
         &mut self,
@@ -8779,6 +8798,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // descartarla mantenía el envelope inflado al levantarse el
                 // veto. (Histórico X-013: este drenaje nunca toca el plano
                 // de capital — escritor único on_capital.)
+                let mut sumados = false;
                 if execution_engine::trade_accounting::has_pending_bracket_closes() {
                     for bc in execution_engine::trade_accounting::drain_bracket_closes() {
                         let net_bc = match bc.checked_numeric_net_pnl() {
@@ -8786,15 +8806,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Err(reason) => {
                                 telemetry_engine::telemetry_err!("[BRACKET EVIDENCE] {} not used for learning: {:?}; requires reconciliation", bc.symbol, reason);
                                 // Sin este trozo, el neto de su orden sería otro: tampoco enseña.
-                                Arc::make_mut(&mut cierres).suma(&bc, None, epoch_ms_host());
+                                sumados |= Arc::make_mut(&mut cierres).apunta(&bc, None, epoch_ms_host());
                                 continue;
                             }
                         };
                         let Some(comisiones) = bc.comisiones_usdt() else { continue };
-                        if !Arc::make_mut(&mut cierres).admitir(&bc) {
+                        if !Arc::make_mut(&mut cierres).apunta(&bc, Some(net_bc), epoch_ms_host()) {
                             continue;
                         }
-                        Arc::make_mut(&mut cierres).suma(&bc, Some(net_bc), epoch_ms_host());
+                        sumados = true;
                         total_gross_pnl += bc.pnl_gross;
                         total_net_pnl += net_bc;
                         total_fees += comisiones;
@@ -8832,9 +8852,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 // Lo que enseña a Kelly y cuenta como operación es la orden entera.
-                if !cierres.en_curso.is_empty() {
+                if sumados || !cierres.en_curso.is_empty() {
                     let ahora = epoch_ms_host();
-                    if cierres.en_curso.iter().any(|e| e.acabada(ahora)) {
+                    let acaban = cierres.en_curso.iter().any(|e| e.acabada(ahora));
+                    if acaban {
                         for (net_bc, del_nucleo) in Arc::make_mut(&mut cierres).acabadas(ahora) {
                             risk_envelope.record_net_pnl(net_bc);
                             total_trades += 1;
@@ -8843,8 +8864,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
                             }
                         }
-                        persist_kelly_envelope_async(&rt_handle, &risk_envelope, &cierres);
                         publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
+                    }
+                    // Un trozo suelto también se guarda: si el programa se cae, su orden no pierde ese neto.
+                    if acaban || sumados {
+                        persist_kelly_envelope_async(&rt_handle, &risk_envelope, &cierres);
                     }
                 }
 
@@ -11954,6 +11978,27 @@ mod tests {
         }
     }
 
+    /// −5, se guarda, se cae el programa, vuelve el mismo −5 sin el cambio de la comisión, y +2 que la llena.
+    #[test]
+    fn una_ejecucion_ya_valorada_que_vuelve_a_medias_no_ensucia_su_orden() {
+        let mut antes = CierresContados::default();
+        assert!(antes.apunta(&ejecucion(7, 1, 0), Some(-5.0), 0));
+        let guardado = serde_json::to_string(&antes).unwrap();
+        let mut tras: CierresContados = serde_json::from_str(&guardado).unwrap();
+        assert!(!tras.apunta(&ejecucion(7, 1, 0), None, 10));
+        assert!(!tras.apunta(&ejecucion(7, 1, 0), Some(-5.0), 20));
+        let mut ultima = ejecucion(7, 2, 30);
+        ultima.orden_llena = true;
+        assert!(tras.apunta(&ultima, Some(2.0), 30));
+        assert_eq!(tras.acabadas(30), [(-3.0, false)]);
+        // Una que llega por primera vez sin valorar sí deja su orden fuera.
+        assert!(tras.apunta(&ejecucion(8, 3, 40), None, 40));
+        ultima.id_orden = 8;
+        ultima.id_operacion = 4;
+        assert!(tras.apunta(&ultima, Some(2.0), 50));
+        assert!(tras.acabadas(50).is_empty());
+    }
+
     #[test]
     fn cuentas_dos_rutas_a_un_ms_y_reenvio_a_5001_en_ambos_ordenes() {
         let a = ejecucion(7, 10, 10_000);
@@ -13921,14 +13966,13 @@ mod tests {
                 "en la rama bootstrap, con el operable de max_leverage_spectral"
             );
             let bracket = tramo(
-                "if !Arc::make_mut(&mut cierres).admitir(&bc) {",
+                "if !Arc::make_mut(&mut cierres).apunta(&bc, Some(net_bc), epoch_ms_host()) {",
                 "if !is_trading_allowed {",
             );
             let (suprimida, contabilizada) = bracket.split_once("continue;").unwrap();
-            assert!(!suprimida.contains("suma(") && !suprimida.contains("contar_"));
+            assert!(!suprimida.contains("sumados") && !suprimida.contains("contar_"));
             // Se suma por orden y se aprende de la orden entera, no de cada trozo.
             let (trozos, contabilizada) = contabilizada.split_once(".acabadas(ahora)").unwrap();
-            assert!(trozos.contains(".suma(&bc, Some(net_bc),"));
             assert!(!trozos.contains("record_net_pnl") && !trozos.contains("contar_"));
             let neto = contabilizada.find("risk_envelope.record_net_pnl(net_bc);").unwrap();
             let cuenta = contabilizada.find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)").unwrap();

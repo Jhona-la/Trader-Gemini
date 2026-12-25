@@ -252,7 +252,12 @@ pub fn cobertura_verificada(
             a.algo_status.as_str(),
             "FINISHED" | "CANCELED" | "REJECTED" | "EXPIRED"
         );
-        if a.symbol == simbolo && (acabada || (dual && a.position_side == contrario)) {
+        // La que abre, o la de otra clase, no cubre nada y no va a cambiar: no es una duda. Contada como
+        // duda, la posición se quedaba sin stop mientras esa orden siguiera viva.
+        let salida = crate::trade_accounting::is_closing_bracket_order(&a.order_type);
+        let ajena = matches!(a.lado.as_str(), "BUY" | "SELL") && a.lado != cierre
+            || !a.order_type.is_empty() && !salida;
+        if a.symbol == simbolo && (acabada || ajena || (dual && a.position_side == contrario)) {
             continue;
         }
         let reduce = dual || a.solo_reducir || a.cierre_total;
@@ -261,7 +266,7 @@ pub fn cobertura_verificada(
             && a.position_side == if dual { lado } else { "BOTH" }
             && a.lado == cierre
             && reduce
-            && crate::trade_accounting::is_closing_bracket_order(&a.order_type)
+            && salida
             && (a.cierre_total || a.quantity.is_finite() && a.quantity > 0.0)
             && (a.trigger_price.is_finite() && a.trigger_price > 0.0
                 || a.order_type == "TRAILING_STOP_MARKET")
@@ -933,8 +938,10 @@ mod tests {
             (r#"{"positionSide":"BOTH","reduceOnly":true}"#, false, stop),
             (r#"{"positionSide":"BOTH"}"#, false, None),
             (r#"{"positionSide":"BOTH","reduceOnly":null}"#, false, None),
-            (r#"{"orderType":"LIMIT"}"#, true, None),
-            (r#"{"side":"BUY"}"#, true, None),
+            (r#"{"orderType":"LIMIT"}"#, true, Some((0.0, 0.0))),
+            (r#"{"side":"BUY"}"#, true, Some((0.0, 0.0))),
+            (r#"{"side":""}"#, true, None),
+            (r#"{"orderType":""}"#, true, None),
             (r#"{"positionSide":""}"#, true, None),
             (r#"{"algoStatus":"TRIGGERING"}"#, true, None),
             (r#"{"triggerPrice":"0"}"#, true, None),
