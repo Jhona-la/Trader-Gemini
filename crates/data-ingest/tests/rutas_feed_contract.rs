@@ -9,10 +9,15 @@
 
 use data_ingest::rutas_feed::{categoria, streams_del_host, urls_feed, Categoria};
 
-const HOST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/bin/god_engine.rs"));
+const HOST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src/bin/god_engine.rs"
+));
 
 fn streams_de(url: &str) -> Vec<&str> {
-    url.split_once("?streams=").map(|(_, s)| s.split('/').collect()).unwrap_or_default()
+    url.split_once("?streams=")
+        .map(|(_, s)| s.split('/').collect())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -82,7 +87,13 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
     assert!(reconexion.contains(
         ".last_ws_latency_ms.store(ifventana_rtt_min{u64::MAX}else{0},Ordering::Relaxed);"
     ));
-    assert_eq!(compacto.matches(edad_total).count(), 2);
+    // El control reproduce la latencia en su propia arena. Las dos
+    // escrituras del host siguen siendo las comprobadas arriba.
+    let (host, control) = compacto.split_once("fnmedir_control(").unwrap();
+    assert_eq!(host.matches(edad_total).count(), 2);
+    assert_eq!(control.matches(edad_total).count(), 1);
+    assert!(control
+        .contains("motor.arena.last_ws_latency_ms.store(e.latencia_ws_ms,Ordering::Relaxed);"));
 
     let cuerpo = compacto
         .split_once("letmuestra_publica=ifevent_time>0&&es_publico{")
@@ -128,13 +139,21 @@ fn i1b_cada_stream_del_host_cae_en_una_sola_url_de_su_categoria() {
         &["1000SHIBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"],
         &["A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8", "I9", "J10"],
     ];
-    for host in ["fstream.binance.com", "stream.binancefuture.com", "fstream.binance.com:443"] {
+    for host in [
+        "fstream.binance.com",
+        "stream.binancefuture.com",
+        "fstream.binance.com:443",
+    ] {
         for u in universos {
             let simbolos: Vec<String> = u.iter().map(|s| s.to_string()).collect();
             let streams = streams_del_host(&simbolos).unwrap();
             let urls = urls_feed(host, &simbolos).unwrap();
-            assert!(urls.publica.starts_with(&format!("wss://{host}/public/stream?streams=")));
-            assert!(urls.mercado.starts_with(&format!("wss://{host}/market/stream?streams=")));
+            assert!(urls
+                .publica
+                .starts_with(&format!("wss://{host}/public/stream?streams=")));
+            assert!(urls
+                .mercado
+                .starts_with(&format!("wss://{host}/market/stream?streams=")));
             let pub_ = streams_de(&urls.publica);
             let mer = streams_de(&urls.mercado);
             assert_eq!(pub_.len() + mer.len(), streams.len(), "{host} {u:?}");

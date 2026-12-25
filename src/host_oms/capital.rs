@@ -21,6 +21,9 @@ const ASIENTO_MS: u64 = 15 * 60_000;
 /// Entre un corte y el siguiente. Dos seguidos sin cuadrar son dos fotos distintas, no dos de la misma.
 const ENTRE_CORTES_MS: u64 = 5 * 60_000;
 
+// Binance sólo garantiza la unicidad de tranId dentro de cada incomeType.
+type Flujos = HashMap<(String, u64), f64>;
+
 /// `Default` no espera nada: es el de las pruebas.
 #[derive(Default)]
 struct Libro {
@@ -29,26 +32,27 @@ struct Libro {
     era: u64,
     base: Option<(u64, f64)>,
     ultimo: u64,
-    aplicados: HashMap<u64, f64>,
+    aplicados: Flujos,
     pendientes: VecDeque<(u64, Option<(f64, u64)>)>,
     validador: StateValidator,
+    /// Un descuadre firme se quedó sin explicar al cambiar de base. Lo suelta quien reinicia el motor.
+    sin_explicar: bool,
 }
 
-// /income ya deduplica las ejecuciones. Para aportes y retiradas manda el tranId,
+// /income ya deduplica las ejecuciones. Para aportes y retiradas manda (incomeType, tranId),
 // incluso si la fila reaparece con distinto símbolo. El PnL de esta fuente es bruto.
 fn movimientos(
     filas: &[IncomeEntry],
     desde: u64,
     hasta: u64,
     marca: u64,
-    aplicados: &HashMap<u64, f64>,
-) -> Result<(Movimientos, HashMap<u64, f64>), &'static str> {
+    aplicados: &Flujos,
+) -> Result<(Movimientos, Flujos), &'static str> {
     let mut caja = Movimientos::default();
     let mut externos = HashMap::new();
-    for f in filas.iter().filter(|f| f.time > desde && f.time <= hasta) {
-        if f.asset != "USDT" {
-            return Err("movimiento en otro activo");
-        }
+    // Una comisión pagada en BNB sale del saldo en BNB: aquí sólo se cuadra el de USDT.
+    let de_usdt = |f: &&IncomeEntry| f.asset == "USDT" && f.time > desde && f.time <= hasta;
+    for f in filas.iter().filter(de_usdt) {
         if f.tran_id == 0 || !f.income.is_finite() {
             return Err("identidad o importe");
         }
@@ -58,14 +62,32 @@ fn movimientos(
         match f.income_type.as_str() {
             "REALIZED_PNL" => caja.realizado += f.income,
             "FUNDING_FEE" => caja.financiacion += f.income,
-            "COMMISSION" => {
+            // El cargo de una liquidación y las devoluciones también son dinero que sale o entra por operar.
+            "COMMISSION"
+            | "COMMISSION_REBATE"
+            | "API_REBATE"
+            | "REFERRAL_KICKBACK"
+            | "FEE_RETURN"
+            | "POSITION_LIMIT_INCREASE_FEE"
+            | "INSURANCE_CLEAR" => {
                 caja.comisiones += super::signed_commission_cost(f.income).ok_or("comisión")?
             }
-            tipo if risk_engine::drawdown::es_flujo_externo(tipo) => {
+            // Para el saldo USDT, los cambios de activo y los premios también son
+            // entradas o salidas de caja independientes del resultado de la estrategia.
+            tipo if risk_engine::drawdown::es_flujo_externo(tipo)
+                || matches!(
+                    tipo,
+                    "AUTO_EXCHANGE"
+                        | "CONTEST_REWARD"
+                        | "WELCOME_BONUS"
+                        | "STRATEGY_UMFUTURES_TRANSFER"
+                ) =>
+            {
+                let clave = (f.income_type.clone(), f.tran_id);
                 if let Some(previo) = aplicados
-                    .get(&f.tran_id)
+                    .get(&clave)
                     .copied()
-                    .or_else(|| externos.insert(f.tran_id, f.income))
+                    .or_else(|| externos.insert(clave, f.income))
                 {
                     if previo != f.income {
                         return Err("tranId contradictorio");
@@ -151,8 +173,10 @@ impl Libro {
                     return Err("cuarentena en el historial");
                 }
                 if desde > inicio.saturating_add(1) {
-                    // El historial ya no llega a la base y no va a volver: se parte de esta foto.
+                    // El historial ya no llega a la base y no va a volver: se parte de esta foto. Si faltaba
+                    // dinero, sigue faltando aunque desde aquí cuadre todo.
                     self.base = Some((fin.max(marca), saldo));
+                    self.sin_explicar |= self.validador.congelado();
                     return Err("el historial no cubre desde la base, base nueva");
                 }
                 if fin <= inicio || marca > fin {
@@ -256,7 +280,8 @@ impl OmsSession {
         if estado.generation == ticket.sesion()
             && Arc::ptr_eq(ejecutor, &self.executors.load_full())
         {
-            estado.aumentos_congelados = c.congela && libro.validador.congelado();
+            estado.aumentos_congelados =
+                c.congela && (libro.sin_explicar || libro.validador.congelado());
         }
     }
 }
@@ -280,6 +305,42 @@ mod pruebas {
         let mut libro = Libro::default();
         libro.corte(1, 10, Some((50.0, 9)));
         libro
+    }
+
+    #[test]
+    fn capital_conversiones_premios_y_traspasos_no_son_pnl() {
+        for tipo in [
+            "AUTO_EXCHANGE",
+            "CONTEST_REWARD",
+            "WELCOME_BONUS",
+            "CROSS_COLLATERAL_TRANSFER",
+            "COIN_SWAP_DEPOSIT",
+            "COIN_SWAP_WITHDRAW",
+            "STRATEGY_UMFUTURES_TRANSFER",
+        ] {
+            let abono = fila(7, tipo, 2.0);
+            let filas = [
+                abono.clone(),
+                abono,
+                fila(8, tipo, -1.0),
+                fila(7, "TRANSFER", 3.0),
+            ];
+            let (c, _) = movimientos(&filas, 10, 20, 19, &HashMap::new()).unwrap();
+            assert_eq!((c.ingresos, c.retiradas), (5.0, 1.0), "{tipo}");
+            assert_eq!(
+                (c.realizado, c.financiacion, c.comisiones),
+                (0.0, 0.0, 0.0),
+                "{tipo}"
+            );
+        }
+        // El abono de BFUSD se recibe en Spot. Esta cuenta USD-M no opera opciones.
+        for tipo in [
+            "BFUSD_REWARD",
+            "OPTIONS_PREMIUM_FEE",
+            "OPTIONS_SETTLE_PROFIT",
+        ] {
+            assert!(movimientos(&[fila(1, tipo, 1.0)], 10, 20, 19, &HashMap::new()).is_err());
+        }
     }
 
     #[test]
@@ -322,6 +383,25 @@ mod pruebas {
         libro.resolver(Some((1, 30, true)), &filas);
         assert_eq!(libro.base, Some((30, 62.90)));
         assert!(!libro.validador.congelado());
+    }
+
+    #[test]
+    fn capital_una_liquidacion_se_cuenta_y_el_bnb_no_estorba() {
+        let mut bnb = fila(3, "COMMISSION", -0.01);
+        bnb.asset = "BNB".into();
+        let filas = [
+            fila(1, "INSURANCE_CLEAR", -0.5),
+            fila(2, "COMMISSION_REBATE", 0.1),
+            fila(5, "REFERRAL_KICKBACK", 1.0),
+            bnb,
+        ];
+        let mut libro = libro();
+        libro.corte(1, 20, Some((50.6, 19)));
+        libro.resolver(Some((1, 20, true)), &filas);
+        assert_eq!(libro.base, Some((20, 50.6)));
+        assert!(!libro.validador.congelado());
+        // Una clase que no conoce sigue sin adivinarse.
+        assert!(movimientos(&[fila(4, "RARA", 1.0)], 10, 20, 19, &Default::default()).is_err());
     }
 
     #[test]
@@ -434,6 +514,10 @@ mod pruebas {
         libro.resolver(Some((45, 60, true)), &[]);
         assert_eq!(libro.base, Some((60, 49.0)));
         assert!(libro.validador.congelado());
+        // Desde la base nueva cuadra, pero el dólar que falta sigue sin explicar.
+        libro.corte(1, 70, Some((49.0, 69)));
+        libro.resolver(Some((45, 70, true)), &[]);
+        assert!(!libro.validador.congelado() && libro.sin_explicar);
     }
 
     #[test]

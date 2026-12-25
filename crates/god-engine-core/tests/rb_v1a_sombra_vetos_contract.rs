@@ -55,7 +55,7 @@ fn codigo_de_produccion(texto: &str) -> String {
 fn rb_v1a_la_observacion_precede_al_riesgo_y_el_registro_sigue_a_la_decision() {
     let ptd = posicion(NUCLEO, 0, "pub fn process_tick_dual(");
     let observa = posicion(NUCLEO, ptd, "self.sombra_vetos.observar(");
-    let riesgo = posicion(NUCLEO, ptd, ".evaluate_quantum_order(");
+    let riesgo = posicion(NUCLEO, ptd, ".evaluate_quantum_order_impl(");
     assert!(
         observa < riesgo,
         "la sombra avanza antes de evaluar intenciones nuevas"
@@ -89,9 +89,9 @@ fn rb_v1a_la_observacion_precede_al_riesgo_y_el_registro_sigue_a_la_decision() {
 fn rb_v1b_los_rechazos_del_riesgo_se_registran_tras_evaluar_y_antes_de_deliberar() {
     // Una sola evaluación del riesgo por tick: la geometría que publica es la
     // de ESTA intención en los dos registros (rechazo y veto).
-    assert_eq!(NUCLEO.matches(".evaluate_quantum_order(").count(), 1);
+    assert_eq!(NUCLEO.matches(".evaluate_quantum_order_impl(").count(), 1);
     let ptd = posicion(NUCLEO, 0, "pub fn process_tick_dual(");
-    let riesgo = posicion(NUCLEO, ptd, ".evaluate_quantum_order(");
+    let riesgo = posicion(NUCLEO, ptd, ".evaluate_quantum_order_impl(");
     let rechazo = posicion(NUCLEO, riesgo, "risk_engine::ultimo_rechazo()");
     let registra = posicion(
         NUCLEO,

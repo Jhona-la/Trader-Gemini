@@ -117,7 +117,12 @@ fn medido(arena: &GlobalArena) -> [f64; 4] {
 }
 
 fn abiertas(arena: &GlobalArena) -> Vec<bool> {
-    arena.coins[0].positions.slots().iter().map(|s| s.is_open()).collect()
+    arena.coins[0]
+        .positions
+        .slots()
+        .iter()
+        .map(|s| s.is_open())
+        .collect()
 }
 
 /// Esperado: en el contexto del exchange, un host que revierte cada apertura
@@ -144,8 +149,14 @@ fn cl135_una_apertura_local_que_el_host_revierte_no_se_mide() {
             }
         }
     }
-    println!("observado: {revertidas} aperturas locales revertidas; medido {:?}", medido(&arena));
-    assert!(revertidas >= 2, "la cinta tiene que abrir y reabrir: {revertidas}");
+    println!(
+        "observado: {revertidas} aperturas locales revertidas; medido {:?}",
+        medido(&arena)
+    );
+    assert!(
+        revertidas >= 2,
+        "la cinta tiene que abrir y reabrir: {revertidas}"
+    );
     assert_eq!(
         medido(&arena),
         [0.0; 4],
@@ -170,7 +181,8 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
         let antes = abiertas(&arena);
         evento(&mut core, i, px, previo, t);
         previo = px;
-        abierta = (0..antes.len()).find(|&k| !antes[k] && arena.coins[0].positions.slots()[k].is_open());
+        abierta =
+            (0..antes.len()).find(|&k| !antes[k] && arena.coins[0].positions.slots()[k].is_open());
         if abierta.is_some() {
             break;
         }
@@ -179,19 +191,48 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
     let ranura = arena.coins[0].positions.slots()[k];
     let generacion = ranura.generation.load(Relaxed);
     let medida = core.medida_de_entrada[0][k].expect("la apertura guarda la medida de su orden");
-    assert_eq!(medida.generation, generacion, "atada a la generación de la ranura que abrió");
+    assert_eq!(
+        medida.generation, generacion,
+        "atada a la generación de la ranura que abrió"
+    );
     assert_eq!(medida.is_long, ranura.is_long.load(Relaxed));
-    assert_eq!(medido(&arena), [0.0; 4], "abrir no mueve las medias de la cuenta");
+    assert_eq!(
+        medido(&arena),
+        [0.0; 4],
+        "abrir no mueve las medias de la cuenta"
+    );
 
     // Cierre por el camino del núcleo: el precio cruza el stop de la ranura.
-    let (entrada, sl) = (ranura.entry_price.load(Relaxed), ranura.sl_price.load(Relaxed));
-    assert!(sl > 0.0 && entrada > 0.0, "la orden lleva su stop: entrada {entrada}, SL {sl}");
+    let (entrada, sl) = (
+        ranura.entry_price.load(Relaxed),
+        ranura.sl_price.load(Relaxed),
+    );
+    assert!(
+        sl > 0.0 && entrada > 0.0,
+        "la orden lleva su stop: entrada {entrada}, SL {sl}"
+    );
     let apalancamiento = ranura.quantity.load(Relaxed) * entrada / ranura.margin_used.load(Relaxed);
-    let salida = if medida.is_long { sl * 0.999 } else { sl * 1.001 };
+    let salida = if medida.is_long {
+        sl * 0.999
+    } else {
+        sl * 1.001
+    };
     t += 5_000;
-    let (_, cierre, _) =
-        core.process_tick_dual(0, salida, salida * 1.0001, 5.0, 5.0, t, &[0.0; 54], true, false);
-    assert!(cierre.is_some() && !ranura.is_open(), "el stop se toca en {salida}");
+    let (_, cierre, _) = core.process_tick_dual(
+        0,
+        salida,
+        salida * 1.0001,
+        5.0,
+        5.0,
+        t,
+        &[0.0; 54],
+        true,
+        false,
+    );
+    assert!(
+        cierre.is_some() && !ranura.is_open(),
+        "el stop se toca en {salida}"
+    );
     let (_, pnl_1, qty_1) = cierre.unwrap_or((false, f64::NAN, f64::NAN));
     let retorno_1 = pnl_1 / (qty_1 * entrada).max(1.0);
     let tras_cierre = medido(&arena);
@@ -200,15 +241,28 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
         tras_cierre[0] > 0.0 && tras_cierre[1] > 0.0,
         "la operación cerrada entra en el riesgo medido: {tras_cierre:?}"
     );
-    assert!(core.medida_de_entrada[0][k].is_none(), "el cierre consume la medida");
+    assert!(
+        core.medida_de_entrada[0][k].is_none(),
+        "el cierre consume la medida"
+    );
     // CL-164: la sombra del Kelly legado frente a LH-04 aprende del mismo
     // cierre, una vez, con un log finito (un stop tocado no es una ruina).
     // En este arena la orden es la primera (n = 0 < lh04_muestras_min): f_lh04
     // y el mínimo valen 0 y su log es 0 para cualquier R, así que la unidad la
     // fija la suma de R de CL-166.
     let sombra = |nombre: &str| arena.registry.get_for_coin_strict(0, nombre);
-    assert_eq!(sombra("sombra_kelly_n"), Some(1.0), "el cierre entra en la sombra");
-    for regla in ["lh04", "legado", "min"] {
+    assert_eq!(
+        sombra("sombra_kelly_n"),
+        Some(1.0),
+        "el cierre entra en la sombra"
+    );
+    assert_eq!(
+        sombra("sombra_kelly_n_encogida"),
+        None,
+        "sin muestra al abrir"
+    );
+    assert_eq!(sombra("sombra_kelly_logw_encogida"), None);
+    for regla in ["lh04", "legado", "min", "wb5"] {
         let logw = sombra(&format!("sombra_kelly_logw_{regla}"));
         assert!(
             logw.is_some_and(f64::is_finite),
@@ -224,10 +278,14 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
     // cierre no distingue ese error. Lo distingue el tercero, con L = 10.
     let r = sombra("sombra_kelly_suma_r").unwrap_or(f64::NAN);
     println!("observado: R del cierre en el stop {r}, apalancamiento {apalancamiento}");
-    assert!((-2.0..=-0.9).contains(&r), "un cierre en el stop es R ≈ −1 en unidades de SL + c: {r}");
+    assert!(
+        (-2.0..=-0.9).contains(&r),
+        "un cierre en el stop es R ≈ −1 en unidades de SL + c: {r}"
+    );
 
     // La ranura revertida no deja su medida a la siguiente ocupante.
     core.medida_de_entrada[0][k] = Some(medida);
+    let libro_antes = risk_engine::RiskEngine::informe_sombra_kelly(&arena, 0);
     let px = salida;
     assert!(ranura.open_with_horizon(
         medida.is_long,
@@ -239,17 +297,38 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
         if medida.is_long { px * 0.99 } else { px * 1.01 },
         PositionHorizon::Continuous,
     ));
-    let cerca = if medida.is_long { px * 0.989 } else { px * 1.011 };
+    let cerca = if medida.is_long {
+        px * 0.989
+    } else {
+        px * 1.011
+    };
     t += 5_000;
-    let (_, cierre, _) =
-        core.process_tick_dual(0, cerca, cerca * 1.0001, 5.0, 5.0, t, &[0.0; 54], true, false);
-    assert!(cierre.is_some() && !ranura.is_open(), "la adoptada también se cierra en su stop");
+    let (_, cierre, _) = core.process_tick_dual(
+        0,
+        cerca,
+        cerca * 1.0001,
+        5.0,
+        5.0,
+        t,
+        &[0.0; 54],
+        true,
+        false,
+    );
+    assert!(
+        cierre.is_some() && !ranura.is_open(),
+        "la adoptada también se cierra en su stop"
+    );
     assert_eq!(
         medido(&arena),
         tras_cierre,
         "una posición sin orden del riesgo no hereda la medida de la generación anterior"
     );
     assert_eq!(sombra("sombra_kelly_n"), Some(1.0), "ni la sombra");
+    assert_eq!(
+        risk_engine::RiskEngine::informe_sombra_kelly(&arena, 0),
+        libro_antes,
+        "la adoptada no aporta ni hereda ninguna de las cuatro reglas",
+    );
 
     // RV9-T: la unidad del retorno que el núcleo pasa a la sombra, con L = 10.
     // La misma medida (su SL + c) se ata a una posición de margen nocional/10
@@ -271,19 +350,42 @@ fn cl135_lo_medido_entra_al_cerrar_y_no_lo_hereda_otra_posicion() {
         PositionHorizon::Continuous,
     ));
     let apalancamiento_3 = qty * px / margen;
-    assert!((apalancamiento_3 - 10.0).abs() < 1e-9, "premisa: L = 10, obtenido {apalancamiento_3}");
+    assert!(
+        (apalancamiento_3 - 10.0).abs() < 1e-9,
+        "premisa: L = 10, obtenido {apalancamiento_3}"
+    );
     let mut con_l = medida;
     con_l.generation = ranura.generation.load(Relaxed);
     core.medida_de_entrada[0][k] = Some(con_l);
     let r_antes = sombra("sombra_kelly_suma_r").unwrap_or(f64::NAN);
-    let cerca = if medida.is_long { px * 0.989 } else { px * 1.011 };
+    let cerca = if medida.is_long {
+        px * 0.989
+    } else {
+        px * 1.011
+    };
     t += 5_000;
-    let (_, cierre, _) =
-        core.process_tick_dual(0, cerca, cerca * 1.0001, 5.0, 5.0, t, &[0.0; 54], true, false);
-    assert!(cierre.is_some() && !ranura.is_open(), "la tercera también se cierra en su stop");
+    let (_, cierre, _) = core.process_tick_dual(
+        0,
+        cerca,
+        cerca * 1.0001,
+        5.0,
+        5.0,
+        t,
+        &[0.0; 54],
+        true,
+        false,
+    );
+    assert!(
+        cierre.is_some() && !ranura.is_open(),
+        "la tercera también se cierra en su stop"
+    );
     let (_, pnl_3, qty_3) = cierre.unwrap_or((false, f64::NAN, f64::NAN));
     let retorno_3 = pnl_3 / (qty_3 * px).max(1.0);
-    assert_eq!(sombra("sombra_kelly_n"), Some(2.0), "la medida atada a su generación entra en la sombra");
+    assert_eq!(
+        sombra("sombra_kelly_n"),
+        Some(2.0),
+        "la medida atada a su generación entra en la sombra"
+    );
     let r_3 = sombra("sombra_kelly_suma_r").unwrap_or(f64::NAN) - r_antes;
     let esperado = r * retorno_3 / retorno_1;
     println!("observado: con L = 10, R {r_3}, esperado {esperado}");

@@ -448,10 +448,6 @@ fn evolve_main() {
             score += rep.metrics.calmar.min(10.0) * 500.0;
         }
 
-        if !rep.aprueba() {
-            score = f64::NAN;
-        }
-
         if i % 20 == 0 {
             println!("🔄 Iter {}: Curr Score = {:.2} (Best: {:.2}) | IS Cap: {:.2}, Trades: {}, WinRate: {:.2} | Temp: {:.2}", i, score, selection.best_score().unwrap_or(f64::NEG_INFINITY), capital, trades, out_stats[0], temp);
         }

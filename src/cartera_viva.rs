@@ -1351,11 +1351,26 @@ const RETIRADA_MS: u64 = 3 * MS_POR_DIA_UTC;
 const NO_CABE: i64 = -2027;
 const ESCALONES: [u8; 4] = [10, 5, 3, 2];
 
-fn siguiente_escalon(bajados: &mut Mapa<usize>, simbolo: &str) -> Option<u8> {
-    let n = bajados.entry(simbolo.to_owned()).or_default();
-    let x = ESCALONES.get(*n).copied();
-    *n += 1;
-    x
+// positionRisk V2 y account V2 incluyen también las filas a cero. En hedge manda el menor.
+fn apalancamientos(filas: &[Value]) -> Mapa<u8> {
+    let mut mapa = Mapa::<u8>::new();
+    for fila in filas {
+        let Ok(s) = simbolo(fila) else { continue };
+        let x = numero(&fila["leverage"])
+            .ok()
+            .filter(|x| x.fract() == 0.0 && (1.0..=255.0).contains(x))
+            .unwrap_or(0.0) as u8;
+        let actual = mapa.entry(s.to_owned()).or_insert(x);
+        *actual = (*actual).min(x);
+    }
+    mapa
+}
+
+fn siguiente_escalon(actuales: &mut Mapa<u8>, simbolo: &str) -> Option<u8> {
+    let actual = actuales.get_mut(simbolo)?;
+    let x = ESCALONES.into_iter().find(|&x| x < *actual)?;
+    *actual = x; // Reservar el descenso antes de soltar el cerrojo y enviar.
+    Some(x)
 }
 
 fn interpretar(p: &Pedido, estado: u16, cuerpo: &str) -> Resultado<Respuesta> {
@@ -1570,8 +1585,8 @@ struct Testnet {
     /// Uno por bolsa: el límite es de cada dirección y la real la comparte el capturador.
     gobernador: [Mutex<Gobernador>; 2],
     plazas: fuera::Plazas,
-    /// Cuántos escalones de apalancamiento se le han bajado a cada moneda.
-    bajados: Mutex<Mapa<usize>>,
+    /// Por moneda, el menor apalancamiento observado o ya solicitado.
+    apalancamientos: Mutex<Mapa<u8>>,
 }
 
 impl Testnet {
@@ -1594,7 +1609,7 @@ impl Testnet {
             origen: Instant::now(),
             origen_utc: std::sync::atomic::AtomicU64::new(0),
             gobernador: std::array::from_fn(|_| Mutex::new(Gobernador::nuevo())),
-            bajados: Mutex::default(),
+            apalancamientos: Mutex::default(),
         })
     }
 
@@ -1725,9 +1740,12 @@ impl Testnet {
 
     /// Si no se puede bajar, la moneda se queda como estaba y descansa como con cualquier rechazo.
     async fn bajar_apalancamiento(&self, simbolo: &str) -> Resultado<()> {
-        let escalon =
-            |mut b: std::sync::MutexGuard<Mapa<usize>>| siguiente_escalon(&mut b, simbolo);
-        let Some(x) = self.bajados.lock().map(escalon).unwrap_or(None) else {
+        let x = self
+            .apalancamientos
+            .lock()
+            .ok()
+            .and_then(|mut b| siguiente_escalon(&mut b, simbolo));
+        let Some(x) = x else {
             return Ok(());
         };
         let consulta = format!("symbol={}&leverage={x}", codificar(simbolo));
@@ -1823,9 +1841,11 @@ impl Bolsa for Testnet {
 
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
         let reserva = self.reserva()?;
-        let cuenta = leer_cuenta(&self.privada(CUENTA).await?, &reserva)?;
-        if contrastar {
-            let riesgo = parse_active_positions(&self.privada(POSICIONES).await?)?;
+        let texto = self.privada(CUENTA).await?;
+        let cuenta = leer_cuenta(&texto, &reserva)?;
+        let mut nuevos = if contrastar {
+            let texto = self.privada(POSICIONES).await?;
+            let riesgo = parse_active_positions(&texto)?;
             let reales = una_por_moneda(
                 riesgo
                     .into_iter()
@@ -1835,6 +1855,19 @@ impl Bolsa for Testnet {
             if reales != cuenta.posiciones {
                 return Err("cuenta y positionRisk discrepan".into());
             }
+            let foto = serde_json::from_str(&texto).map_err(|_| "positionRisk ilegible")?;
+            apalancamientos(filas(&foto)?)
+        } else {
+            let foto: Value = serde_json::from_str(&texto).map_err(|_| "cuenta ilegible")?;
+            apalancamientos(filas(&foto["positions"])?)
+        };
+        if let Ok(mut anteriores) = self.apalancamientos.lock() {
+            for (s, x) in &mut nuevos {
+                if let Some(&previo) = anteriores.get(s).filter(|&&p| p > 0) {
+                    *x = (*x).min(previo);
+                }
+            }
+            *anteriores = nuevos;
         }
         Ok(cuenta)
     }
@@ -3609,10 +3642,28 @@ mod pruebas {
         assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p.id));
     }
 
+    #[test]
+    fn tras_reiniciar_baja_desde_lo_leido_incluso_sin_posicion() {
+        let foto = json!([
+            {"symbol": S, "positionAmt": "0", "leverage": "5"},
+            {"symbol": S, "positionAmt": "0", "leverage": 5},
+            {"symbol": "Y", "leverage": "10"},
+            {"symbol": "Z", "leverage": "2"},
+            {"symbol": "W"}
+        ]);
+        let mut b = apalancamientos(filas(&foto).unwrap());
+        assert_eq!(siguiente_escalon(&mut b, S), Some(3));
+        assert_eq!(siguiente_escalon(&mut b, S), Some(2));
+        assert_eq!(siguiente_escalon(&mut b, "Y"), Some(5));
+        for s in ["Z", "W", "AUSENTE"] {
+            assert_eq!(siguiente_escalon(&mut b, s), None);
+        }
+    }
+
     /// Cada moneda baja por su escalera y, al llegar abajo, se queda.
     #[test]
     fn el_apalancamiento_baja_un_escalon_por_rechazo() {
-        let mut b = Mapa::new();
+        let mut b = Mapa::from([("X".into(), 20), ("Y".into(), 20)]);
         let mut baja = |s| siguiente_escalon(&mut b, s);
         assert_eq!(
             [baja("X"), baja("X"), baja("Y")],

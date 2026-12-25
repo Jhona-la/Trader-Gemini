@@ -237,7 +237,10 @@ fn restaurar_calibrador(
     if let Some(reloj) = reloj {
         calibrador.restore_evidence_clock_ms(reloj);
     }
-    for &obs in observaciones.iter().filter(|obs| observacion_restaurable(obs)) {
+    for &obs in observaciones
+        .iter()
+        .filter(|obs| observacion_restaurable(obs))
+    {
         alimentar_calibrador(calibrador, Some(&mut *registro), obs);
     }
 }
@@ -346,7 +349,9 @@ impl GodEngineCore {
                     .get(coin_id)
                     .cloned()
                     .unwrap_or_default(),
-                calibrador_reloj_ms: self.calibrator_by_coin.get(coin_id)
+                calibrador_reloj_ms: self
+                    .calibrator_by_coin
+                    .get(coin_id)
                     .and_then(PlattCalibrator::evidence_clock_ms),
                 epigenetica: EpigeneticaGuardada {
                     sesgo: coin.epigenetic_bias.load(Relaxed),
@@ -400,6 +405,8 @@ impl GodEngineCore {
         if e.version != VERSION_ESTADO {
             return 0;
         }
+        // El Kelly legado sí se restaura. WB-5 requiere un cierre de esta sesión.
+        self.ultima_wb5.fill(None);
         let mut restauradas = 0;
         self.monedas_fuera_del_universo.clear();
         for g in &e.monedas {
@@ -432,8 +439,10 @@ impl GodEngineCore {
             coin.epigenetic_bias.store(ep.sesgo, Relaxed);
             coin.epigenetic_threshold_modifier.store(ep.umbral, Relaxed);
             coin.last_close_ts.store(ep.ultimo_cierre_ms, Relaxed);
-            coin.last_close_is_long.store(ep.ultimo_cierre_largo, Relaxed);
-            coin.last_close_was_win.store(ep.ultimo_cierre_gano, Relaxed);
+            coin.last_close_is_long
+                .store(ep.ultimo_cierre_largo, Relaxed);
+            coin.last_close_was_win
+                .store(ep.ultimo_cierre_gano, Relaxed);
             if let Some(est) = self.lundberg_siniestros.get_mut(coin_id) {
                 *est = risk_engine::cramer_lundberg::EstimadorSiniestros::new();
                 for &y in &g.siniestros {
@@ -456,10 +465,9 @@ impl GodEngineCore {
                 (&g.detector_lg22, self.lg22_detectores.get_mut(coin_id))
             {
                 let mu = det.referencia();
-                let continuado = crate::resultado_orden::DetectorPerdidaDeVentaja::desde_guardado(
-                    guardado,
-                )
-                .filter(|r| (r.referencia() - mu).abs() <= 1e-12 * mu.abs().max(1.0));
+                let continuado =
+                    crate::resultado_orden::DetectorPerdidaDeVentaja::desde_guardado(guardado)
+                        .filter(|r| (r.referencia() - mu).abs() <= 1e-12 * mu.abs().max(1.0));
                 let descartado = continuado.is_none();
                 *det = continuado.unwrap_or_else(|| {
                     crate::resultado_orden::DetectorPerdidaDeVentaja::con_referencia(mu)
@@ -509,7 +517,10 @@ impl GodEngineCore {
         freno.rechazada = f.rechazada;
         for (celda, valor) in [
             (&self.arena.riesgo_por_operacion, e.riesgo_por_operacion),
-            (&self.arena.riesgo_por_operacion_usd, e.riesgo_por_operacion_usd),
+            (
+                &self.arena.riesgo_por_operacion_usd,
+                e.riesgo_por_operacion_usd,
+            ),
             (&self.arena.ganancia_en_stops, e.ganancia_en_stops),
             (&self.arena.perdida_en_stops, e.perdida_en_stops),
         ] {
@@ -518,7 +529,9 @@ impl GodEngineCore {
             }
         }
         // `validar` ya exigió los dos finitos y pico ≥ máx(0, suma).
-        self.arena.resultado_en_stops.store(e.resultado_en_stops, Relaxed);
+        self.arena
+            .resultado_en_stops
+            .store(e.resultado_en_stops, Relaxed);
         self.arena.pico_en_stops.store(e.pico_en_stops, Relaxed);
         restauradas
     }
@@ -530,11 +543,13 @@ impl GodEngineCore {
     pub fn reiniciar_frenos(&mut self, capital: f64) {
         risk_engine::drawdown::reiniciar_la_cuenta(&self.arena, capital);
         self.risk_engine.reset(capital);
+        self.ultima_wb5.fill(None);
         // LG-27c: el detector de pérdida de ventaja (LG-22) también es un
         // freno: la evidencia contra la hipótesis vieja no se acredita a la
         // nueva. Conserva su referencia μ.
         for det in &mut self.lg22_detectores {
-            *det = crate::resultado_orden::DetectorPerdidaDeVentaja::con_referencia(det.referencia());
+            *det =
+                crate::resultado_orden::DetectorPerdidaDeVentaja::con_referencia(det.referencia());
         }
         // CL-135: lo medido de las órdenes abiertas por la hipótesis vieja no
         // entra en las medias de la nueva.
@@ -579,19 +594,33 @@ pub fn validar(e: &EstadoAprendido) -> Result<(), String> {
         if g.calibrador.iter().any(|o| !o.0.is_finite()) {
             return Err(format!("{s}.calibrador con una puntuación no finita"));
         }
-        if g.calibrador_reloj_ms.is_some_and(|t| g.calibrador.iter().any(|o| o.2 > t)) {
-            return Err(format!("{s}.calibrador_reloj_ms anterior a una observación"));
+        if g.calibrador_reloj_ms
+            .is_some_and(|t| g.calibrador.iter().any(|o| o.2 > t))
+        {
+            return Err(format!(
+                "{s}.calibrador_reloj_ms anterior a una observación"
+            ));
         }
         if g.siniestros.iter().any(|y| !y.is_finite()) {
             return Err(format!("{s}.siniestros con un valor no finito"));
         }
         if let Some(c) = &g.conformal {
-            rango(&format!("{s}.conformal.effective_alpha"), c.effective_alpha, 1e-4, 0.5)?;
+            rango(
+                &format!("{s}.conformal.effective_alpha"),
+                c.effective_alpha,
+                1e-4,
+                0.5,
+            )?;
             if c.scores.len() > 256 {
                 return Err(format!("{s}.conformal.scores excede 256 elementos"));
             }
-            if c.scores.iter().any(|&score| !score.is_finite() || score < 0.0 || score > 1.0) {
-                return Err(format!("{s}.conformal.scores contiene un valor fuera de [0, 1]"));
+            if c.scores
+                .iter()
+                .any(|&score| !score.is_finite() || score < 0.0 || score > 1.0)
+            {
+                return Err(format!(
+                    "{s}.conformal.scores contiene un valor fuera de [0, 1]"
+                ));
             }
         }
         // LG-27: el detector no se valida aquí. Uno inservible se descarta al
@@ -601,15 +630,25 @@ pub fn validar(e: &EstadoAprendido) -> Result<(), String> {
     if e.calibrador_global.iter().any(|o| !o.0.is_finite()) {
         return Err("calibrador_global con una puntuación no finita".into());
     }
-    if e.calibrador_global_reloj_ms.is_some_and(|t| e.calibrador_global.iter().any(|o| o.2 > t)) {
+    if e.calibrador_global_reloj_ms
+        .is_some_and(|t| e.calibrador_global.iter().any(|o| o.2 > t))
+    {
         return Err("calibrador_global_reloj_ms anterior a una observación".into());
     }
     if let Some(c) = &e.conformal_global {
-        rango("conformal_global.effective_alpha", c.effective_alpha, 1e-4, 0.5)?;
+        rango(
+            "conformal_global.effective_alpha",
+            c.effective_alpha,
+            1e-4,
+            0.5,
+        )?;
         if c.scores.len() > 256 {
             return Err("conformal_global.scores excede 256 elementos".into());
         }
-        if c.scores.iter().any(|&score| !score.is_finite() || score < 0.0 || score > 1.0) {
+        if c.scores
+            .iter()
+            .any(|&score| !score.is_finite() || score < 0.0 || score > 1.0)
+        {
             return Err("conformal_global.scores contiene un valor fuera de [0, 1]".into());
         }
     }
@@ -633,7 +672,12 @@ pub fn validar(e: &EstadoAprendido) -> Result<(), String> {
         rango(n, v, 0.0, todo)?;
     }
     rango("resultado_en_stops", e.resultado_en_stops, -todo, todo)?;
-    rango("pico_en_stops", e.pico_en_stops, e.resultado_en_stops.max(0.0), todo)?;
+    rango(
+        "pico_en_stops",
+        e.pico_en_stops,
+        e.resultado_en_stops.max(0.0),
+        todo,
+    )?;
     Ok(())
 }
 
@@ -703,7 +747,10 @@ pub fn cargar(ruta: &std::path::Path) -> Carga {
 /// Qué hizo el arranque con el estado guardado.
 #[derive(Debug, PartialEq)]
 pub enum Arranque {
-    Restaurado { monedas: usize, freno_echado: bool },
+    Restaurado {
+        monedas: usize,
+        freno_echado: bool,
+    },
     /// No había estado: se empieza de cero.
     SinEstado,
     /// Estado ilegible o de otra versión (fail-closed): el freno de la

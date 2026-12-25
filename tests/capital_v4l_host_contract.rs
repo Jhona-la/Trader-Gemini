@@ -647,6 +647,97 @@ async fn v4n_compromisos_cruzan_la_cota_retirada_con_debito_vivo() {
 }
 
 #[tokio::test]
+async fn kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones() {
+    use execution_engine::trade_accounting::{entrada_abierta, gross_pnl, BracketClose};
+    const HIJO: &str = "TG_PRUEBA_KELLY_HIJO";
+    if std::env::var_os(HIJO).is_none() {
+        // Cada modo en su proceso: el interruptor se lee una vez, y los avisos de esta orden dejan la moneda por
+        // revisar y frenarían las entradas de las demás pruebas.
+        for modo in ["0", "1"] {
+            let mut hijo = std::process::Command::new(std::env::current_exe().unwrap());
+            hijo.args([
+                "--exact",
+                "kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones",
+            ])
+            .envs([("TG_KELLY_PRECIO_REAL", modo), (HIJO, "1")]);
+            assert!(
+                hijo.status().unwrap().success(),
+                "TG_KELLY_PRECIO_REAL={modo}"
+            );
+        }
+        return;
+    }
+    let activo = std::env::var("TG_KELLY_PRECIO_REAL").as_deref() == Ok("1");
+    for (primera, media, con_media) in [(0.005, 100.2, true), (0.002, 100.26, false)] {
+        let m = montaje().await;
+        let r = m.reserva_real(0);
+        let id = "dos_trozos";
+        let registro = m.ejecutor.registry();
+        registro.register_intent(id, SIMBOLO, "BUY", "BOTH", "MARKET", 0.01, 900);
+        let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
+            m.ejecutor.client().clone(),
+            registro,
+        );
+        for (t, estado, precio, cantidad, total, promedio) in [
+            (1, "PARTIALLY_FILLED", 100.1, primera, primera, 100.1),
+            (2, "FILLED", 100.3, 0.01 - primera, 0.01, media),
+        ] {
+            let aviso = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":1000+t,"o":{
+                "s":SIMBOLO,"c":id,"S":"BUY","ps":"BOTH","o":"MARKET","i":42,
+                "x":"TRADE","X":estado,"q":"0.01","l":cantidad,"z":total,"L":precio,
+                "ap":if con_media { promedio } else { 0.0 },"t":t,"T":1000+t,"n":"0.0","N":"USDT"
+            }});
+            flujo.dispatch(aviso.to_string().as_bytes());
+        }
+        if !con_media {
+            // La conciliación se adelantó al recibo. La cantidad ya está confirmada.
+            r.confirmar_llenado(&m.arena, Some(0.01)).unwrap();
+        }
+        let d = quantum_engine::host_oms::resolver_resultado_de_entrada(
+            Ok(()),
+            &m.sesion,
+            &m.token,
+            &m.arena,
+            &m.ejecutor,
+            &r,
+            id,
+            0.01,
+            PLAZO,
+        )
+        .await;
+        assert_eq!(
+            d,
+            DesenlaceDeEntrada::Confirmada {
+                ejecutada: 0.01,
+                envio_ambiguo: false
+            }
+        );
+        let posiciones = &m.arena.coins[0].positions;
+        let s = posiciones.slot_0.snapshot().unwrap();
+        assert_eq!(
+            (s.entry_price, s.sl_price, s.tp_price, s.quantity),
+            (100.0, 90.0, 110.0, 0.01)
+        );
+        let e = entrada_abierta(posiciones, true).unwrap();
+        let cierre = BracketClose {
+            symbol: SIMBOLO.into(),
+            was_long: true,
+            qty: e.cantidad,
+            entry_price: e.precio,
+            exit_price: 101.0,
+            pnl_gross: gross_pnl(true, e.precio, 101.0, e.cantidad),
+            comision_entrada_usdt: e.comision_usdt,
+            comision: Some(0.001),
+            activo_comision: "USDT".into(),
+            ..Default::default()
+        };
+        let neto = cierre.checked_numeric_net_pnl().unwrap();
+        let base = if activo { media } else { 100.0 };
+        assert!((neto - ((101.0 - base) * 0.01 - 0.041)).abs() < 1e-12);
+    }
+}
+
+#[tokio::test]
 async fn arranque_autocruce_maker_en_flujo_y_consulta_sin_reenvio() {
     let m = montaje().await;
     let r = m.reserva_real(0);

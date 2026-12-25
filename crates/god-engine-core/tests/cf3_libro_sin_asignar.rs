@@ -1,4 +1,4 @@
-﻿//! C-F3.7 (Línea C), F3.7-08: un evento de libro estacionario no debe
+//! C-F3.7 (Línea C), F3.7-08: un evento de libro estacionario no debe
 //! asignar memoria de heap.
 //!
 //! Teoría que se prueba: en régimen estacionario (estado caliente, mismo
@@ -145,4 +145,58 @@ fn cf3_evento_de_libro_estacionario_no_asigna() {
         total < 1_000,
         "asignaciones en 1 000 eventos de libro: {total}"
     );
+}
+
+#[test]
+fn puerta_libro_mide_tiempo_y_cero_asignaciones_en_ambos_lados() {
+    use execution_engine::RedTeamPreTradeGate;
+    use god_engine_core::puerta_libro::{Comparacion, Libro};
+    use std::hint::black_box;
+
+    let puerta = RedTeamPreTradeGate::default();
+    let mut ventana = Libro::nuevo();
+    let niveles = [
+        std::array::from_fn(|i| (100.0 - i as f64, 5.0)),
+        std::array::from_fn(|i| (100.01 + i as f64, 5.0)),
+    ];
+    for i in 1..=241 {
+        ventana.observar(i * 250, i * 250 - 2, i, Some(i - 1), niveles);
+        ventana.registrar_operacion(i, i * 250, 100.0, 1.0, true);
+    }
+    assert!(ventana.leer(60_250).is_some());
+    let inicio = Instant::now();
+    N.store(0, Ordering::SeqCst);
+    ACTIVO.store(true, Ordering::SeqCst);
+    for i in 242..1_242 {
+        ventana.observar(i * 250, i * 250 - 2, i, Some(i - 1), black_box(niveles));
+        ventana.registrar_operacion(i, i * 250, 100.0, 1.0, true);
+    }
+    let actualizacion = inicio.elapsed();
+    let inicio = Instant::now();
+    for i in 0..20_000 {
+        let lectura = black_box(ventana.leer(1_241 * 250));
+        let mut comparacion = Comparacion::nueva(true, lectura);
+        black_box(comparacion.decidir(
+            &puerta,
+            0,
+            i % 2 == 0,
+            1.0,
+            0,
+            None,
+            false,
+            0.001,
+            0.0,
+            0.0,
+        ));
+        black_box(comparacion);
+    }
+    let decision = inicio.elapsed();
+    ACTIVO.store(false, Ordering::SeqCst);
+    let total = N.load(Ordering::SeqCst);
+    eprintln!(
+        "foto y operación {:?}/par, decisión {:?}/lado, {total} asignaciones",
+        actualizacion / 1_000,
+        decision / 20_000
+    );
+    assert_eq!(total, 0);
 }

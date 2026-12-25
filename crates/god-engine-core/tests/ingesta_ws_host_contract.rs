@@ -1,4 +1,4 @@
-﻿//! CL-50 / CL-50b / CL-51 / CL-52 / CL-54: la ingesta del WS y su reinicio.
+//! CL-50 / CL-50b / CL-51 / CL-52 / CL-54: la ingesta del WS y su reinicio.
 //!
 //! El bucle de eventos reinicia el estado de mercado cuando el lector del WS
 //! se reconecta. Tres defectos: la primera conexión también se anunciaba
@@ -23,7 +23,9 @@ fn host() -> String {
 }
 
 fn tramo<'a>(h: &'a str, desde: &str, hasta: &str) -> &'a str {
-    let i = h.find(desde).unwrap_or_else(|| panic!("ancla «{desde}» ausente"));
+    let i = h
+        .find(desde)
+        .unwrap_or_else(|| panic!("ancla «{desde}» ausente"));
     let f = i + h[i..]
         .find(hasta)
         .unwrap_or_else(|| panic!("ancla «{hasta}» ausente tras «{desde}»"));
@@ -48,7 +50,11 @@ fn cl51_una_reconexion_no_olvida_el_pico_del_drawdown() {
 #[test]
 fn cl50_solo_una_reconexion_anuncia_el_reinicio() {
     let h = host();
-    let t = tramo(&h, "WebSocketTLSConnectedwithTCP_NODELAY", "ws_stream.split()");
+    let t = tramo(
+        &h,
+        "WebSocketTLSConnectedwithTCP_NODELAY",
+        "ws_stream.split()",
+    );
     assert!(
         t.contains("ifconexiones.establecida(){data_ingest::cola_ws::encolar(&tx_events,&rx_events_dropper,data_ingest::cola_ws::MensajeWs::recibido_ahora(data_ingest::cola_ws::CENTINELA_RECONEXION.to_vec(),),"),
         "el centinela sólo sale en una reconexión"
@@ -63,8 +69,14 @@ fn cl50_solo_una_reconexion_anuncia_el_reinicio() {
 #[test]
 fn cl50b_la_transicion_no_reconecta_el_ws() {
     let h = host();
-    assert!(!h.contains("tx_ws_control.try_send("), "nadie fuerza la reconexión del WS");
-    assert!(!h.contains("ws_url.store("), "la URL del WS es la del arranque");
+    assert!(
+        !h.contains("tx_ws_control.try_send("),
+        "nadie fuerza la reconexión del WS"
+    );
+    assert!(
+        !h.contains("ws_url.store("),
+        "la URL del WS es la del arranque"
+    );
 }
 
 /// CL-54 — el selector de host por latencia sólo ofrece hosts USDⓈ-M. Con
@@ -77,12 +89,18 @@ fn cl54_el_selector_de_host_solo_ofrece_usdm() {
     // DEMO-A: el host del feed sale del contexto sellado del perfil (sin seleccion por
     // latencia); sus dos valores son las constantes USD-M de `user_data_stream.rs`.
     assert!(t.contains("letinitial_ws_host=contexto_arranque.host_feed().to_string();"));
-    assert!(!t.contains("dstream.binance.com"), "COIN-M no sirve pares USDT-M");
+    assert!(
+        !t.contains("dstream.binance.com"),
+        "COIN-M no sirve pares USDT-M"
+    );
     let uds: String = include_str!("../../execution-engine/src/user_data_stream.rs")
         .split_whitespace()
         .collect();
     assert!(uds.contains("pubconstHOST_FEED_MAINNET_USDM:&str=\"fstream.binance.com\";"));
-    assert!(!uds.contains("dstream.binance.com"), "COIN-M no sirve pares USDT-M");
+    assert!(
+        !uds.contains("dstream.binance.com"),
+        "COIN-M no sirve pares USDT-M"
+    );
 }
 
 /// Todo envío del lector pasa por la cola contada: ningún `try_send` suelto
@@ -90,8 +108,15 @@ fn cl54_el_selector_de_host_solo_ofrece_usdm() {
 #[test]
 fn cl52_el_lector_encola_siempre_por_la_cola_contada() {
     let h = host();
-    let t = tramo(&h, "WebSocketTLSConnectedwithTCP_NODELAY", "[WS]Reconnecting...");
-    assert!(!t.contains("try_send("), "sin envíos que eludan la cola contada");
+    let t = tramo(
+        &h,
+        "WebSocketTLSConnectedwithTCP_NODELAY",
+        "[WS]Reconnecting...",
+    );
+    assert!(
+        !t.contains("try_send("),
+        "sin envíos que eludan la cola contada"
+    );
     assert!(!t.contains("rx_events_dropper.try_recv()"));
     assert!(t.contains("data_ingest::cola_ws::encolar(&tx_events,&rx_events_dropper,data_ingest::cola_ws::MensajeWs::recibido_ahora(msg.into_data()),&estado_cola,)"));
 }
@@ -101,7 +126,11 @@ fn cl52_el_lector_encola_siempre_por_la_cola_contada() {
 #[test]
 fn cl52_el_bucle_reinicia_aunque_el_centinela_se_perdiera() {
     let h = host();
-    let t = tramo(&h, "whileletOk(mensaje_ws)=rx_events.recv(){", "decode_liquidation_snapshots(");
+    let t = tramo(
+        &h,
+        "whileletOk(mensaje_ws)=rx_events.recv(){",
+        "decode_liquidation_snapshots(",
+    );
     let i = t
         .find("letcentinela_perdido=estado_cola.tomar_reconexion_perdida();ifes_centinela||centinela_perdido{")
         .expect("el bucle consulta la marca de la cola antes de consumir el mensaje");
@@ -148,7 +177,7 @@ fn cl156_el_calentamiento_rest_usa_el_venue_del_ejecutor() {
         "SystemDiagnostics::execute_phase_3_warmup(",
     );
     // DEMO-A: el arranque usa el constructor sin respaldo (`try_new`), con el mismo venue.
-    assert!(t.contains("OrderExecutor::try_new(active_key,active_secret,is_testnet)"));
+    assert!(t.contains("OrderExecutor::try_new(active_key,active_secret,is_testnet,)"));
     assert!(
         !t.contains("letis_testnet") && !t.contains("letmutis_testnet"),
         "nadie redefine el venue entre el ejecutor y el calentamiento"

@@ -79,7 +79,16 @@ fn invalid_records_are_counted_without_starting_journal_io_or_queueing() {
     let mut c = close();
     c.qty = 0.0;
     record_bracket_close(c);
-    record_entry_fill(0, "TEST", true, f64::NAN, 1.0, false, 0.0);
+    record_entry_fill(
+        0,
+        "TEST",
+        true,
+        f64::NAN,
+        1.0,
+        false,
+        0.0,
+        Default::default(),
+    );
     assert_eq!(INVALID_RECORDS.load(Ordering::Relaxed) - before, 2);
     assert!(drain_bracket_closes().is_empty());
 }
@@ -212,14 +221,109 @@ fn close_json_escapes_text_and_preserves_sub_micro_values() {
 
 #[test]
 fn entry_json_validates_before_serialization_and_preserves_precision() {
-    let line = entry_fill_journal_line(0, "T\"USDT", true, 1e-10, 1e-8, false, -1e-12).unwrap();
+    let line = entry_fill_journal_line(
+        0,
+        "T\"USDT",
+        true,
+        1e-10,
+        1e-8,
+        false,
+        -1e-12,
+        Default::default(),
+    )
+    .unwrap();
     let value: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(value["sym"], "T\"USDT");
     assert_eq!(value["qty"].as_f64().unwrap(), 1e-10);
     assert_eq!(value["fee"].as_f64().unwrap(), -1e-12);
-    assert!(entry_fill_journal_line(0, "T", true, 0.0, 1.0, false, 0.0).is_err());
-    assert!(entry_fill_journal_line(0, "T", true, 1.0, f64::NAN, false, 0.0).is_err());
-    assert!(entry_fill_journal_line(0, "T", true, 1.0, 1.0, false, f64::NAN).is_err());
+    assert!(
+        entry_fill_journal_line(0, "T", true, 0.0, 1.0, false, 0.0, Default::default()).is_err()
+    );
+    assert!(
+        entry_fill_journal_line(0, "T", true, 1.0, f64::NAN, false, 0.0, Default::default())
+            .is_err()
+    );
+    assert!(
+        entry_fill_journal_line(0, "T", true, 1.0, 1.0, false, f64::NAN, Default::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn la_nota_sigue_el_id_y_el_coste_de_cada_parcial_respecto_al_medio() {
+    use execution_engine::entry_dispatch::{EntryRequest, EntryRoute};
+    use execution_engine::paredes::Lectura;
+    use execution_engine::trade_accounting::ContextoEntrada;
+    use execution_engine::{OrderRegistry, RedTeamPreTradeGate};
+    let registro = OrderRegistry::new();
+    let orden = EntryRequest {
+        symbol: "TESTUSDT",
+        is_long: true,
+        quantity: 2.0,
+        step_size: 1.0,
+        tick_size: 0.1,
+        leverage: 1,
+        client_order_id: "cL_1",
+        route: EntryRoute::Market,
+    };
+    let riesgo = RedTeamPreTradeGate::default()
+        .evaluate_order(true, 0.0001, 0.01, 0.1, 9.0, 10.0, 0.25, 2.0)
+        .unwrap();
+    let lectura = Lectura {
+        instante_ms: 90,
+        medio: 100.0,
+        spread_pb: 2.0,
+        riesgos: [Some(riesgo), None],
+    };
+    registro.guardar_paredes(&orden, lectura);
+    assert!(registro
+        .paredes_de_entrada("cL_2", "TESTUSDT", "BUY")
+        .is_none());
+    assert!(registro
+        .paredes_de_entrada("cL_1", "TESTUSDT", "SELL")
+        .is_none());
+    assert!(registro
+        .paredes_de_entrada("cL_1", "OTROUSDT", "BUY")
+        .is_none());
+    registro.heredar_paredes("cL_1", "mcT_1");
+    for (id, px, pb) in [("cL_1", 101.0, 100.0), ("mcT_1", 99.0, -100.0)] {
+        let contexto = ContextoEntrada {
+            id_cliente: id,
+            comision_usdt: true,
+            paredes: registro.paredes_de_entrada(id, "TESTUSDT", "BUY"),
+        };
+        let linea =
+            entry_fill_journal_line(120, "TESTUSDT", true, 1.0, px, false, 0.01, contexto).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&linea).unwrap();
+        assert_eq!(v["client_order_id"], id);
+        assert_eq!(v["nota_paredes"], v["paredes_compra"]);
+        assert!(v["nota_paredes"].is_number() && v["paredes_venta"].is_null());
+        assert_eq!(v["coste_pb"], pb);
+        assert!((v["coste_neto_pb"].as_f64().unwrap() - (pb + 1.0)).abs() < 1e-10);
+    }
+    registro.prune_terminated(100);
+    assert!(registro
+        .paredes_de_entrada("mcT_1", "TESTUSDT", "BUY")
+        .is_none());
+}
+
+#[test]
+fn vender_por_debajo_cuesta_y_sin_comision_atribuible_no_hay_neto() {
+    let contexto = execution_engine::trade_accounting::ContextoEntrada {
+        id_cliente: "cS_1",
+        comision_usdt: false,
+        paredes: Some(execution_engine::paredes::Lectura {
+            instante_ms: 80,
+            medio: 100.0,
+            spread_pb: 2.0,
+            riesgos: [None; 2],
+        }),
+    };
+    let linea =
+        entry_fill_journal_line(100, "TESTUSDT", false, 1.0, 99.0, false, 0.01, contexto).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&linea).unwrap();
+    assert_eq!(v["coste_pb"], 100.0);
+    assert!(v["nota_paredes"].is_null() && v["coste_neto_pb"].is_null());
 }
 
 #[test]
