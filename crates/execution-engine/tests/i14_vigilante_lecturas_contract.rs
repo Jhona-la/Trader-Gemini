@@ -66,7 +66,10 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
     let mide = f
         .find("vigilante::cobertura_leida(algos,is_long)?")
         .expect("cobertura");
-    assert!(lee < comprueba && comprueba < mide);
+    let entera = f
+        .find("vigilante::sin_cierres_a_medias(filas,is_long)")
+        .expect("lectura a medias");
+    assert!(lee < entera && entera < comprueba && comprueba < mide);
     // Sin el filtro no se coloca nada, pero los huecos leídos vuelven, como
     // antes de I-14: cuentan para la escalada.
     let filtro = f

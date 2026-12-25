@@ -3422,19 +3422,7 @@ impl OrderExecutor {
                             crate::order_types::truncate(&body, 200)
                         )
                     })?;
-                let filas = filas_del_bot(filas, symbol, |o| &o.symbol)?;
-                // Con cantidad cero, el lado y el tipo son lo único que dice qué cierra. Sin ellos no se
-                // sabe si hay stop: ni se da por bueno ni se manda otro encima, se vuelve a leer.
-                if let Some(o) = filas
-                    .iter()
-                    .find(|o| o.cierre_total && (o.lado.is_empty() || o.order_type.is_empty()))
-                {
-                    return Err(format!(
-                        "OPEN_ALGO_PARSE: cierre total {} sin lado o sin tipo",
-                        o.algo_id
-                    ));
-                }
-                Ok(filas)
+                filas_del_bot(filas, symbol, |o| &o.symbol)
             }
             Err(e) => Err(e),
         }
@@ -3509,6 +3497,7 @@ impl OrderExecutor {
         let hedge = self.is_hedge_mode.load(Ordering::SeqCst);
         self.fetch_open_algo_orders(simbolo)
             .await
+            .and_then(|p| crate::vigilante::sin_cierres_a_medias(p, largo))
             .map(|p| cobertura_stop_paciente(&p, simbolo, largo, hedge, 1.0) > 0.0)
     }
 
@@ -3574,7 +3563,7 @@ impl OrderExecutor {
                 .ok_or("Cantidad de objetivo no representable")
         };
         let paso = unidades(filtro.step_size)?;
-        let (mut releida, mut confirmada) = (false, false);
+        let (mut releida, mut sospecha) = (false, None);
         let cantidad = 'leer: loop {
             let ordenes = self.fetch_open_orders(simbolo).await?;
             let piernas = self.fetch_open_algo_orders(simbolo).await?;
@@ -3629,10 +3618,14 @@ impl OrderExecutor {
             for (orden, resto) in propias {
                 if resto <= libre && (orden.price - limite).abs() < filtro.tick_size / 2.0 {
                     libre -= resto;
-                } else if resto > libre && !confirmada {
+                } else if resto > libre && sospecha != Some((orden.order_id, resto, libre)) {
                     // Un trozo llenado entre las órdenes y la posición parece un exceso. Quitar la que
-                    // está bien le hace perder su turno en el libro: se mira otra vez antes.
-                    confirmada = true;
+                    // está bien le hace perder su turno en el libro: hace falta que dos lecturas seguidas
+                    // digan lo mismo de la misma orden.
+                    if sospecha.is_some() {
+                        return Err("El exceso del objetivo cambia entre lecturas".into());
+                    }
+                    sospecha = Some((orden.order_id, resto, libre));
                     continue 'leer;
                 } else {
                     if releida {
@@ -10358,19 +10351,27 @@ mod tests_lote18 {
         assert!(p.iter().all(|l| l.starts_with("GET ")));
     }
 
+    /// Dos lecturas que no dicen lo mismo de la misma orden no confirman nada: se deja para otra vuelta.
     #[tokio::test]
-    async fn un_cierre_total_sin_lado_o_sin_tipo_es_una_lectura_a_medias() {
-        let total = stop_total("LONG");
-        let sin_tipo = total.replace("\"orderType\"", "\"otraCosa\"");
-        let sin_lado = total.replace("\"SELL\"", "null");
-        assert!(sin_tipo != total && sin_lado != total);
-        for (fila, bien) in [(total, true), (sin_tipo, false), (sin_lado, false)] {
-            let (base, _, tarea) = servidor(vec![ok(&format!("[{fila}]"))]).await.unwrap();
-            let r = ejecutor(&base, true)
-                .fetch_open_algo_orders("BTCUSDT")
-                .await;
-            tarea.abort();
-            assert_eq!(r.is_ok(), bien, "{fila}");
+    async fn paciente_dos_excesos_distintos_no_quitan_ningun_objetivo() {
+        let entera = parcial("LONG")
+            .replace("0.004", "0.000")
+            .replace("PARTIALLY_FILLED", "NEW");
+        let otra = entera
+            .replace("\"orderId\":8", "\"orderId\":9")
+            .replace("1234567890123456", "1234567890123457")
+            .replace("0.010", "0.006");
+        // Con una orden, dos trozos seguidos. Con dos, se llena entera la primera y luego parte de la otra.
+        for (antes, despues) in [
+            (entera.clone(), parcial("LONG")),
+            (format!("{entera},{otra}"), otra),
+        ] {
+            let mut r = foto("LONG", "0.006", &antes);
+            r.extend(foto("LONG", "0.004", &despues));
+            let (resultado, p) = conciliar(true, 60000.01, r).await;
+            assert!(resultado.is_err());
+            assert_eq!(p.len(), 6);
+            assert!(p.iter().all(|l| l.starts_with("GET ")), "{p:?}");
         }
     }
 
