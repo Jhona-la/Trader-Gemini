@@ -659,6 +659,26 @@ impl<'a> PosicionAProteger<'a> {
     }
 }
 
+/// Las mejoras que se encienden por variable, tal como las ve este proceso. De una ruta sólo se dice que está.
+fn interruptores(valor: impl Fn(&str) -> Option<String>) -> String {
+    [
+        "TG_COBERTURA_VERIFICADA",
+        "TG_STOP_ANTES_DE_LIQUIDAR",
+        "TG_FILTRO_IOC",
+        "TG_SIGMA_PREVISTA",
+        "TG_CONSENSO",
+        "TG_OBJETIVO_PACIENTE",
+        "TG_DIRECCION_SEIS",
+        "TG_CONGELAR_DESCUADRE",
+    ]
+    .map(|n| {
+        let v = valor(n).filter(|v| !v.is_empty()).unwrap_or("no".into());
+        let v = if v.len() > 12 { "sí" } else { &v };
+        format!("{}={v}", &n[3..])
+    })
+    .join(" ")
+}
+
 /// Resultado de una auditoría de cobertura (B1.3 + HOST-024).
 struct ProtectionAudit {
     /// Gap TP/SL restante tras el intento de top-up (unidades del activo).
@@ -1347,96 +1367,7 @@ async fn ensure_position_protected(
     // -4164 exceptúa las reduce-only. Si el exchange la rechaza,
     // `note_rejection` lo cuenta y el watchdog escala con EVIDENCIA (B3.5b),
     // no con una suposición; si la acepta, la posición queda cubierta.
-    if !paciente && tp_gap >= f.step_size {
-        let mut trig = tp_price;
-        let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
-        for intent in 0..2 {
-            let id = format!("wdTP_{}_{}", micros, intent);
-            match executor
-                .place_algo_leg(
-                    symbol,
-                    is_long,
-                    "TAKE_PROFIT_MARKET",
-                    tp_gap,
-                    trig,
-                    f.step_size,
-                    f.tick_size,
-                    &id,
-                    false,
-                    false,
-                )
-                .await
-            {
-                Ok(()) => {
-                    telemetry_server::telemetry_log!(
-                        "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
-                        tag,
-                        symbol,
-                        tp_gap,
-                        trig,
-                        tp_covered,
-                        pos_qty
-                    );
-                    audit.tp_gap = 0.0;
-                    break;
-                }
-                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
-                    Some(cur) => {
-                        trig = if is_long {
-                            cur * (1.0 + frac_tp)
-                        } else {
-                            cur * (1.0 - frac_tp)
-                        };
-                        telemetry_server::telemetry_log!(
-                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
-                            tag,
-                            symbol,
-                            tp_price,
-                            trig
-                        );
-                    }
-                    None => {
-                        telemetry_server::telemetry_log!(
-                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
-                            tag,
-                            symbol,
-                            e
-                        );
-                        break;
-                    }
-                },
-                Err(e) => {
-                    // B3.5b: evidencia positiva de rechazo para el
-                    // escalado, de esta posición (símbolo y lado). Sólo
-                    // cuenta un código del exchange; la red, un 5xx y los
-                    // -1000, -1006 y -1007 (ejecución desconocida) no
-                    // (I-14, N44).
-                    let rechazo =
-                        quantum_arena::protection_health::note_rejection(symbol, is_long, &e);
-                    // I-14 (N44): frenada sin salir, se reintenta en el
-                    // ciclo siguiente.
-                    let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
-                    telemetry_server::telemetry_log!(
-                        "⚠️ [{}] top-up TP {} falló ({}): {}",
-                        tag,
-                        symbol,
-                        if rechazo {
-                            "rechazo del exchange"
-                        } else if frenada {
-                            "frenada: se reintenta en el ciclo siguiente"
-                        } else {
-                            "no cuenta como rechazo"
-                        },
-                        e
-                    );
-                    if frenada && audit.colocacion_frenada.is_none() {
-                        audit.colocacion_frenada = Some(e);
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    // Primero el stop: mientras falta, cada petición de más es tiempo sin protección.
     if reponer_stop {
         let mut trig = sl_price;
         let frac_sl = ((sl_price - entry_price).abs() / entry_price).max(0.0015);
@@ -1515,6 +1446,96 @@ async fn ensure_position_protected(
                     let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
                     telemetry_server::telemetry_log!(
                         "⚠️ [{}] top-up SL {} falló ({}): {}",
+                        tag,
+                        symbol,
+                        if rechazo {
+                            "rechazo del exchange"
+                        } else if frenada {
+                            "frenada: se reintenta en el ciclo siguiente"
+                        } else {
+                            "no cuenta como rechazo"
+                        },
+                        e
+                    );
+                    if frenada && audit.colocacion_frenada.is_none() {
+                        audit.colocacion_frenada = Some(e);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !paciente && tp_gap >= f.step_size {
+        let mut trig = tp_price;
+        let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
+        for intent in 0..2 {
+            let id = format!("wdTP_{}_{}", micros, intent);
+            match executor
+                .place_algo_leg(
+                    symbol,
+                    is_long,
+                    "TAKE_PROFIT_MARKET",
+                    tp_gap,
+                    trig,
+                    f.step_size,
+                    f.tick_size,
+                    &id,
+                    false,
+                    false,
+                )
+                .await
+            {
+                Ok(()) => {
+                    telemetry_server::telemetry_log!(
+                        "🛡️ [{}] TP re-armado para {} ({:.6} @ {:.4}) — cobertura era {:.6}/{:.6}",
+                        tag,
+                        symbol,
+                        tp_gap,
+                        trig,
+                        tp_covered,
+                        pos_qty
+                    );
+                    audit.tp_gap = 0.0;
+                    break;
+                }
+                Err(e) if intent == 0 && e.contains("-2021") => match live_price {
+                    Some(cur) => {
+                        trig = if is_long {
+                            cur * (1.0 + frac_tp)
+                        } else {
+                            cur * (1.0 - frac_tp)
+                        };
+                        telemetry_server::telemetry_log!(
+                            "↪️ [{}] TP de {} reposicionado al precio vivo ({:.4} → {:.4})",
+                            tag,
+                            symbol,
+                            tp_price,
+                            trig
+                        );
+                    }
+                    None => {
+                        telemetry_server::telemetry_log!(
+                            "⚠️ [{}] top-up TP {} falló (-2021 sin precio vivo): {}",
+                            tag,
+                            symbol,
+                            e
+                        );
+                        break;
+                    }
+                },
+                Err(e) => {
+                    // B3.5b: evidencia positiva de rechazo para el
+                    // escalado, de esta posición (símbolo y lado). Sólo
+                    // cuenta un código del exchange; la red, un 5xx y los
+                    // -1000, -1006 y -1007 (ejecución desconocida) no
+                    // (I-14, N44).
+                    let rechazo =
+                        quantum_arena::protection_health::note_rejection(symbol, is_long, &e);
+                    // I-14 (N44): frenada sin salir, se reintenta en el
+                    // ciclo siguiente.
+                    let frenada = execution_engine::freno_temporal::es_freno_temporal(&e);
+                    telemetry_server::telemetry_log!(
+                        "⚠️ [{}] top-up TP {} falló ({}): {}",
                         tag,
                         symbol,
                         if rechazo {
@@ -3528,6 +3549,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{} cuenta={:016x}",
         contexto_arranque.recibo(),
         cuenta_de_arranque
+    );
+    // De varias mejoras no queda otro rastro: sólo hablan cuando actúan.
+    telemetry_server::telemetry_log!(
+        "🎛️ [INTERRUPTORES] {}",
+        interruptores(|n| std::env::var(n).ok())
     );
     let exec = Arc::new(arc_swap::ArcSwap::from_pointee(order_executor));
     let oms_session = Arc::new(quantum_engine::host_oms::OmsSession::new(
@@ -12020,6 +12046,22 @@ mod tests {
             trigger: "TP",
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn el_arranque_dice_que_mejoras_estan_encendidas() {
+        let dice = interruptores(|n| match n {
+            "TG_FILTRO_IOC" => Some("1".into()),
+            "TG_CONSENSO" => Some("voces".into()),
+            "TG_DIRECCION_SEIS" => Some(r"C:\Users\alguien\direccion.json".into()),
+            "TG_SIGMA_PREVISTA" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(
+            dice,
+            "COBERTURA_VERIFICADA=no STOP_ANTES_DE_LIQUIDAR=no FILTRO_IOC=1 SIGMA_PREVISTA=no CONSENSO=voces \
+             OBJETIVO_PACIENTE=no DIRECCION_SEIS=sí CONGELAR_DESCUADRE=no"
+        );
     }
 
     #[test]
