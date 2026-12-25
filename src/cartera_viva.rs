@@ -1203,7 +1203,8 @@ const CRUZARIA: i64 = -5022;
 /// Con estos códigos la orden pudo entrar: fallo interno, desconexión, respuesta inesperada, tiempo
 /// agotado e identificador repetido.
 const DUDOSOS: [i64; 5] = [-1000, -1001, -1006, -1007, -4116];
-/// Lo que descansa una moneda tras un rechazo, para no repetirlo cada cinco segundos.
+/// Lo que descansa una moneda tras un rechazo, para no repetirlo cada cinco segundos. Si le rechazan
+/// también la siguiente, el doble, y así hasta media hora: Testnet no admite más XPL y se le pedía cada minuto.
 const CASTIGO_MS: u64 = 60_000;
 const RETIRADA_MS: u64 = 3 * MS_POR_DIA_UTC;
 
@@ -1719,9 +1720,10 @@ struct Motor {
     contrastar_cuenta: bool,
     /// Día y patrimonio de la última lectura de la cuenta.
     ultima_lectura: Option<(u64, f64)>,
-    /// Rechazadas desde el último segundo, y hasta cuándo descansa cada una.
+    /// Rechazadas desde el último segundo, desde y hasta cuándo descansa cada una, y cuántas van seguidas.
     rechazadas: BTreeSet<String>,
-    castigo: Mapa<u64>,
+    castigo: Mapa<(u64, u64)>,
+    seguidas: Mapa<u32>,
 }
 
 impl Motor {
@@ -1750,6 +1752,7 @@ impl Motor {
             ultima_lectura: None,
             rechazadas: BTreeSet::new(),
             castigo: Mapa::new(),
+            seguidas: Mapa::new(),
         }
     }
 
@@ -1830,6 +1833,9 @@ impl Motor {
         };
         match respuesta {
             Ok(Respuesta::Parte { llenado, sigue }) => {
+                if sigue || llenado > 0.0 {
+                    self.seguidas.remove(&p.simbolo);
+                }
                 if let Some(r) = &mut self.ronda {
                     if let Ok(i) = r.nombres.binary_search(&p.simbolo) {
                         r.mesa.parte(i, p.id, llenado, sigue);
@@ -1999,9 +2005,9 @@ impl Motor {
             if ocupados >= MAX_ENVIOS {
                 break;
             }
-            if self.registro.pendientes.values().any(|otra| s == otra)
-                || self.castigo.contains_key(s)
-            {
+            // Lo que hay que cerrar no espera nunca más de un minuto.
+            let descansa = self.castigo.get(s).is_some_and(|c| c.0 + CASTIGO_MS > ahora);
+            if descansa || self.registro.pendientes.values().any(|otra| s == otra) {
                 continue;
             }
             let id = self.registro.siguiente;
@@ -2035,9 +2041,12 @@ impl Motor {
             referencia,
             confiable,
         } = foto;
-        self.castigo.retain(|_, hasta| *hasta > ahora);
+        self.castigo.retain(|_, c| c.1 > ahora);
         for s in std::mem::take(&mut self.rechazadas) {
-            self.castigo.insert(s, ahora + CASTIGO_MS);
+            let n = self.seguidas.entry(s.clone()).or_default();
+            let hasta = ahora + (CASTIGO_MS << (*n).min(5));
+            *n += 1;
+            self.castigo.insert(s, (ahora, hasta));
         }
         let mut permite = false;
         if let Some(c) = cuenta {
@@ -3329,6 +3338,31 @@ mod pruebas {
         m.respuesta(&p, interpretar(&p, 400, r#"{"code":-1007}"#), 72_001);
         let v = paso(&mut m, T + 78_001, &c, Some(&o));
         assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p.id));
+    }
+
+    /// Rechazada una vez tras otra, descansa el doble cada vez, hasta 32 minutos. Una que entra lo borra.
+    #[test]
+    fn una_moneda_rechazada_siempre_se_intenta_cada_vez_menos() {
+        let mut m = motor();
+        let (c, o) = (cuenta(0.0, INICIO), objetivo());
+        let mut p = primero(&mut m);
+        let mut t = T;
+        for minutos in [1, 2, 4, 8, 16, 32, 32] {
+            m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2027}"#), t - T);
+            t += 1_000;
+            assert!(paso(&mut m, t, &c, Some(&o)).is_empty());
+            assert_eq!(m.castigo[S], (t, t + minutos * 60_000));
+            assert!(paso(&mut m, t + minutos * 60_000 - 1, &c, Some(&o)).is_empty());
+            t += minutos * 60_000 + 6_000;
+            p = paso(&mut m, t, &c, Some(&o)).remove(0);
+            assert_eq!(p.metodo, Metodo::Post);
+        }
+        let puesta = Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        });
+        m.respuesta(&p, puesta, t - T);
+        assert!(m.seguidas.is_empty());
     }
 
     #[test]
