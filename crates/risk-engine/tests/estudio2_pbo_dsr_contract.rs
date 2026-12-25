@@ -251,6 +251,13 @@ fn c1_s16_da_12870_combinaciones_dirigidas() {
         Err(CausaNd::GeometriaInvalida),
         "S impar"
     );
+    for s in [18, 30, 64] {
+        assert_eq!(
+            combinaciones_dirigidas(s),
+            Err(CausaNd::GeometriaInvalida),
+            "S={s} dejaría la compuerta sin acabar"
+        );
+    }
 }
 
 // --------------------------------------------------------------------------
