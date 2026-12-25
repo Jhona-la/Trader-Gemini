@@ -1,4 +1,4 @@
-//! seis_reentrena CARPETA_DE_DATOS PRIMER_DIA_DEL_TRIMESTRE SALIDA
+//! seis_reentrena CARPETA_DE_DATOS PRIMER_DIA_DE_UN_MES SALIDA
 //! Las horas son aperturas UTC desde la época Unix, salvo los índices locales de la rejilla.
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, Utc};
@@ -59,12 +59,12 @@ fn mes(dia: NaiveDate) -> NaiveDate {
     dia.with_day(1).unwrap_or(dia)
 }
 
-fn trimestre(texto: &str) -> Result<usize> {
-    let dia = NaiveDate::parse_from_str(texto, "%Y-%m-%d")
-        .map_err(|e| format!("trimestre {texto}: {e}"))?;
+fn primero_de_mes(texto: &str) -> Result<usize> {
+    let dia =
+        NaiveDate::parse_from_str(texto, "%Y-%m-%d").map_err(|e| format!("fecha {texto}: {e}"))?;
     exige!(
-        dia.to_string() == texto && dia.year() >= 2020 && dia.day() == 1 && dia.month0() % 3 == 0,
-        "se espera el primer día de un trimestre en AAAA-MM-DD UTC"
+        dia.to_string() == texto && dia.year() >= 2020 && dia.day() == 1,
+        "se espera el primer día de un mes en AAAA-MM-DD UTC"
     );
     Ok(hora(dia))
 }
@@ -1560,12 +1560,12 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     exige!(
         args.len() == 3,
-        "uso: seis_reentrena CARPETA_DE_DATOS PRIMER_DIA_DEL_TRIMESTRE SALIDA"
+        "uso: seis_reentrena CARPETA_DE_DATOS PRIMER_DIA_DE_UN_MES SALIDA"
     );
-    let corte = trimestre(
+    let corte = primero_de_mes(
         args[1]
             .to_str()
-            .ok_or("fecha del trimestre no válida en UTF-8")?,
+            .ok_or("fecha del corte no válida en UTF-8")?,
     )?;
     let ahora = (Utc::now().timestamp() / 3600) as usize;
     exige!(
@@ -1781,8 +1781,8 @@ mod pruebas {
             assert!(verifica_fin(a, hz, a + hz, c.corte).is_ok());
             assert!(verifica_fin(a + 4, hz, a + hz + 4, c.corte).is_err());
         }
-        assert!(trimestre("2026-10-01").is_ok() && trimestre("2027-01-01").is_ok());
-        assert!(trimestre("2026-10-02").is_err() && trimestre("2026-11-01").is_err());
+        assert!(primero_de_mes("2026-10-01").is_ok() && primero_de_mes("2027-01-01").is_ok());
+        assert!(primero_de_mes("2026-10-02").is_err() && primero_de_mes("2026-11-01").is_ok());
     }
 
     #[test]
@@ -1952,7 +1952,7 @@ mod pruebas {
 
     #[test]
     fn solo_complementa_la_cola_sin_archivo_y_respeta_el_corte() {
-        let corte = trimestre("2027-01-01").unwrap();
+        let corte = primero_de_mes("2027-01-01").unwrap();
         let c = Calendario::nuevo(corte - 3000, corte).unwrap();
         let mut partes = Vec::new();
         completa_cola(&mut partes, c, c.ultima() + 1, PAGOS, false);
@@ -2231,10 +2231,10 @@ mod pruebas {
     }
 
     #[test]
-    fn trimestre_exige_fecha_canonica_y_mes_correcto() {
-        assert!(trimestre("2027-01-01").is_ok());
-        for fecha in ["2019-10-01", "2027-02-01", "2027-01-02", "2027-1-1", "x"] {
-            assert!(trimestre(fecha).is_err(), "{fecha}");
+    fn el_corte_es_el_primer_dia_de_un_mes() {
+        assert!(primero_de_mes("2027-01-01").is_ok() && primero_de_mes("2027-02-01").is_ok());
+        for fecha in ["2019-10-01", "2027-01-02", "2027-1-1", "x"] {
+            assert!(primero_de_mes(fecha).is_err(), "{fecha}");
         }
     }
 
