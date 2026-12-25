@@ -54,6 +54,9 @@ lo que un agente necesita para no repetir trabajo.
 - Entrar en el bot con órdenes que esperan: 38 de 38 se rechazaron o se llenaron en contra.
 - El oscilador y el rebote de 5 minutos, con órdenes que esperan y comisión 0: 16 variantes, todas
   pierden (`docs/apoyo-nube-20261224/RESULTADO_VUELTA.md`).
+- Cobrar la diferencia de financiación entre el contrato en USDT y el de USDC de la misma moneda:
+  existe y pasa su reserva (t de 2,1), pero son +0,4 % al año y menos de un USDT con 50
+  (`docs/apoyo-nube-20261224/RESULTADO_PAREJA.md`).
 
 ### Lo que cuesta operar, por lado y en una orden pequeña
 
