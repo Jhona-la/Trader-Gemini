@@ -26,6 +26,8 @@ struct ExchangeSymbol {
     symbol: String,
     status: String,
     filters: Vec<Filter>,
+    #[serde(rename = "deliveryDate", default)]
+    entrega: serde_json::Value,
 }
 
 #[derive(Deserialize, Debug)]
@@ -141,6 +143,7 @@ pub async fn fetch_dynamic_universe(
 
     // 2. Fetch Exchange Info to build SymbolSpec
     let info_url = format!("{}/fapi/v1/exchangeInfo", base_url);
+    let inicio_info = std::time::Instant::now();
     let info_res = client
         .get(&info_url)
         .send()
@@ -153,6 +156,15 @@ pub async fn fetch_dynamic_universe(
         ));
     }
     let exchange_info: ExchangeInfo = info_res.json().await.map_err(|e| e.to_string())?;
+    // El ranking horario puede quedarse igual o excluir un contrato aún abierto.
+    quantum_arena::symbol_registry::publicar_entregas(
+        is_testnet,
+        inicio_info,
+        exchange_info
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.entrega.as_u64())),
+    );
 
     let mut specs = Vec::new();
     for (idx, asset) in valid_assets.into_iter().enumerate() {
