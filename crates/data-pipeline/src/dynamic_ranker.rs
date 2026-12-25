@@ -92,11 +92,7 @@ pub async fn fetch_dynamic_universe(
 
     // 1. Fetch Tickers for Ranking
     let ticker_url = format!("{}/fapi/v1/ticker/24hr", base_url);
-    let ticker_res = client
-        .get(&ticker_url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let ticker_res = quantum_arena::freno_binance::leer(client.get(&ticker_url)).await?;
     if !ticker_res.status().is_success() {
         return Err(format!(
             "Ticker API falló con status: {}",
@@ -141,11 +137,7 @@ pub async fn fetch_dynamic_universe(
 
     // 2. Fetch Exchange Info to build SymbolSpec
     let info_url = format!("{}/fapi/v1/exchangeInfo", base_url);
-    let info_res = client
-        .get(&info_url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let info_res = quantum_arena::freno_binance::leer(client.get(&info_url)).await?;
     if !info_res.status().is_success() {
         return Err(format!(
             "ExchangeInfo API falló con status: {}",

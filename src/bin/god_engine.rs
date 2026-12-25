@@ -2670,6 +2670,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(codigo) = quantum_engine::arranque_entorno::verificacion_previa(&args_arranque) {
         std::process::exit(codigo);
     }
+    quantum_arena::freno_binance::iniciar();
     // Guarda los resultados hasta que el log este conectado.
     let diagnostico_local = {
         let raiz = std::env::var_os("TG_DIAG_CACHE_COLUMNAS_RAIZ").filter(|ruta| !ruta.is_empty());
@@ -6870,7 +6871,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let url = format!("{}/fapi/v1/openInterest?symbol={}", base_url, sym);
-                        if let Ok(res) = client.get(&url).send().await {
+                        if let Ok(res) = quantum_arena::freno_binance::leer(client.get(&url)).await {
                             if let Ok(json) = res.json::<serde_json::Value>().await {
                                 if let Some(oi_str) =
                                     json.get("openInterest").and_then(|v| v.as_str())
@@ -10739,7 +10740,8 @@ async fn bucle_lector_ws(
             tokio::time::sleep(std::time::Duration::from_millis(5_000)).await;
             continue;
         }
-        let host = url.host_str().unwrap_or("stream.binancefuture.com");
+        let host = url.host_str().unwrap_or("stream.binancefuture.com").to_owned();
+        quantum_arena::freno_binance::esperar(&host).await;
         let port = url.port_or_known_default().unwrap_or(443);
 
         // FASE 8: Happy Eyeballs TCP Parallel Connection
@@ -10882,7 +10884,7 @@ async fn bucle_lector_ws(
             Ok(Err(e)) => {
                 // I-11: un 429/418 de Binance al abrir el WS trae Retry-After.
                 let pausa =
-                    espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(&e));
+                    espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(&host, &e));
                 telemetry_server::telemetry_log!(
                     "❌ [WS:{}] handshake TLS falló: {}; reintento en {} ms",
                     cfg.nombre,

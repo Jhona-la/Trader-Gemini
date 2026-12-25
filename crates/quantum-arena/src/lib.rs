@@ -9,6 +9,7 @@ pub mod espectral_multiactivo;
 pub mod evalues;
 pub mod fee_schedule;
 pub mod feed_health;
+pub mod freno_binance;
 pub mod genome;
 pub mod genome_store;
 pub mod horizon_policy;

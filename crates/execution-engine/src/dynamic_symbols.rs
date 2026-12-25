@@ -79,12 +79,7 @@ impl DynamicSymbolSelector {
             "https://fapi.binance.com"
         };
         let url = format!("{}/fapi/v1/ticker/24hr", base_url);
-        let res = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let res = quantum_arena::freno_binance::leer(self.client.get(&url)).await?;
 
         if !res.status().is_success() {
             return Err(format!("Binance API Error: {}", res.status()));

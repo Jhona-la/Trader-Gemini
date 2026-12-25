@@ -676,10 +676,10 @@ pub async fn run_macro_rest_poller_en(state: Arc<OmniState>, usa_testnet: bool) 
 
         // Oro on-chain: PAXG/USDT (público, sin firma). CORR-A1: venue recibido.
         let base = base_binance_publica(usa_testnet);
-        if let Ok(res) = client
-            .get(format!("{}/fapi/v1/ticker/price?symbol=PAXGUSDT", base))
-            .send()
-            .await
+        if let Ok(res) = quantum_arena::freno_binance::leer(
+            client.get(format!("{}/fapi/v1/ticker/price?symbol=PAXGUSDT", base)),
+        )
+        .await
         {
             if let Ok(json) = res.json::<Value>().await {
                 if let Some(p) = json["price"].as_str().and_then(|s| s.parse::<f64>().ok()) {
@@ -801,7 +801,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                 }
             }
         }
-        if let Ok(res) = client.get(&funding_url).send().await {
+        if let Ok(res) = quantum_arena::freno_binance::leer(client.get(&funding_url)).await {
             if let Ok(json) = res.json::<Value>().await {
                 if let Some(funding_str) = json.get("lastFundingRate").and_then(|v| v.as_str()) {
                     if let Ok(f) = funding_str.parse::<f64>() {
@@ -822,7 +822,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
         // core lo lee por coin en el camino per-tick en lugar del slot
         // global omni[11] cuando existe.
         let all_prem_url = format!("{}/fapi/v1/premiumIndex", base_url);
-        if let Ok(res) = client.get(&all_prem_url).send().await {
+        if let Ok(res) = quantum_arena::freno_binance::leer(client.get(&all_prem_url)).await {
             if let Ok(json) = res.json::<Value>().await {
                 if let Some(arr) = json.as_array() {
                     let mut n_pub = 0usize;
@@ -849,7 +849,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                 }
             }
         }
-        if let Ok(res) = client.get(&oi_url).send().await {
+        if let Ok(res) = quantum_arena::freno_binance::leer(client.get(&oi_url)).await {
             if let Ok(json) = res.json::<Value>().await {
                 if let Some(oi_str) = json.get("openInterest").and_then(|v| v.as_str()) {
                     if let Ok(oi) = oi_str.parse::<f64>() {
@@ -872,7 +872,7 @@ pub async fn run_sentiment_onchain_poller_en(state: Arc<OmniState>, usa_testnet:
                 "{}/futures/data/takerlongshortRatio?symbol={}&period=5m&limit=1",
                 base_url, sym
             );
-            if let Ok(res) = client.get(&tk_url).send().await {
+            if let Ok(res) = quantum_arena::freno_binance::leer(client.get(&tk_url)).await {
                 if let Ok(json) = res.json::<Value>().await {
                     if let Some(arr) = json.as_array() {
                         if let Some(last) = arr.last() {
