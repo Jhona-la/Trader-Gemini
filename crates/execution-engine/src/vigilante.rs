@@ -199,7 +199,8 @@ pub fn stop_tardio(
 /// `positionSide`, vivas (NEW, TRIGGERING o TRIGGERED). TAKE_PROFIT cubre el
 /// TP; STOP_MARKET y TRAILING_STOP_MARKET, el stop (B1.3). Un cierre total de su
 /// lado llega con cantidad cero y cubre todo lo que haya: quizá lo puso una
-/// sesión anterior con el objetivo paciente.
+/// sesión anterior con el objetivo paciente. El objetivo total que no dice bien
+/// hacia dónde va se da por puesto: el stop se mide aparte.
 pub fn cobertura_leida(
     lectura: Result<Vec<OpenAlgoOrder>, String>,
     is_long: bool,
@@ -219,11 +220,13 @@ pub fn cobertura_leida(
         if !side_ok || !live {
             continue;
         }
-        let cantidad = match a.cierre_total && a.lado == cierre {
+        let objetivo = a.order_type.contains("TAKE_PROFIT");
+        let a_ciegas = objetivo && !matches!(a.lado.as_str(), "BUY" | "SELL");
+        let cantidad = match a.cierre_total && (a.lado == cierre || a_ciegas) {
             true => f64::MAX,
             false => a.quantity,
         };
-        if a.order_type.contains("TAKE_PROFIT") {
+        if objetivo {
             tp += cantidad;
         } else {
             sl += cantidad;
@@ -234,7 +237,7 @@ pub fn cobertura_leida(
 
 /// Un cierre total llega con cantidad cero: el sentido y el tipo son lo único que dice qué cierra. Si los de
 /// uno vivo de este lado no se entienden, no se sabe si hay stop: ni se da por bueno ni se manda otro encima,
-/// se vuelve a leer. El del lado contrario no estorba a éste.
+/// se vuelve a leer. El del lado contrario no estorba a éste, ni un objetivo: ése no puede ser el stop.
 pub fn sin_cierres_a_medias(
     piernas: Vec<OpenAlgoOrder>,
     is_long: bool,
@@ -242,6 +245,7 @@ pub fn sin_cierres_a_medias(
     let contrario = if is_long { "SHORT" } else { "LONG" };
     let a_medias = |a: &&OpenAlgoOrder| {
         a.cierre_total
+            && !a.order_type.contains("TAKE_PROFIT")
             && !(matches!(a.lado.as_str(), "BUY" | "SELL")
                 && crate::trade_accounting::is_closing_bracket_order(&a.order_type))
             && a.position_side != contrario
@@ -258,7 +262,8 @@ pub fn sin_cierres_a_medias(
 
 /// Como [`cobertura_leida`], pero sólo cuenta la orden que demuestra que cierra la posición: orden de salida,
 /// de su lado, con cantidad y disparo, y sin repetir. Una duda es un error de lectura: el vigilante relee en
-/// vez de reponer a ciegas. Se activa con TG_COBERTURA_VERIFICADA=1.
+/// vez de reponer a ciegas. Si la dudosa es un objetivo, espera el objetivo y el stop se repone igual.
+/// Se activa con TG_COBERTURA_VERIFICADA=1.
 pub fn cobertura_verificada(
     lectura: Result<Vec<OpenAlgoOrder>, String>,
     simbolo: &str,
@@ -271,6 +276,7 @@ pub fn cobertura_verificada(
     };
     let mut vistas = HashSet::new();
     let mut piernas = Vec::new();
+    let mut objetivo_dudoso = false;
     for a in lectura? {
         let acabada = matches!(
             a.algo_status.as_str(),
@@ -296,12 +302,16 @@ pub fn cobertura_verificada(
                 || a.order_type == "TRAILING_STOP_MARKET")
             && (a.algo_id != 0 || !a.client_algo_id.is_empty())
             && vistas.insert((a.algo_id, a.client_algo_id.clone()));
-        if !cierra {
+        if cierra {
+            piernas.push(a);
+        } else if a.symbol == simbolo && a.order_type.contains("TAKE_PROFIT") {
+            objetivo_dudoso = true;
+        } else {
             return Err("COBERTURA_ND: pierna sin evidencia de cierre".into());
         }
-        piernas.push(a);
     }
-    cobertura_leida(Ok(piernas), is_long)
+    let (tp, sl) = cobertura_leida(Ok(piernas), is_long)?;
+    Ok((if objetivo_dudoso { f64::MAX } else { tp }, sl))
 }
 
 /// B2.6 / D-698: si la pierna no tiene debajo una posición que pueda estar
@@ -953,10 +963,21 @@ mod tests {
             (r#"{"side":null,"positionSide":""}"#, false, false),
             (r#"{"side":null,"algoStatus":"CANCELED"}"#, true, true),
             (r#"{"side":null,"closePosition":false}"#, true, true),
+            (r#"{"side":"BUY "}"#, false, true),
         ] {
             let uno = vec![lee(cambios)];
             let bien = |is_long| sin_cierres_a_medias(uno.clone(), is_long).is_ok();
             assert_eq!((bien(false), bien(true)), (corto, largo), "{cambios}");
+        }
+        // Un objetivo no puede ser el stop: aunque no se entienda, el stop se echa en falta y se repone.
+        for lado in ["null", r#""BUY ""#] {
+            let uno = vec![lee(&format!(
+                r#"{{"orderType":"TAKE_PROFIT_MARKET","side":{lado}}}"#
+            ))];
+            let filas = sin_cierres_a_medias(uno.clone(), false);
+            assert_eq!(cobertura_leida(filas, false), Ok((f64::MAX, 0.0)), "{lado}");
+            let v = cobertura_verificada(Ok(uno), "X", false, true);
+            assert_eq!(v, Ok((f64::MAX, 0.0)), "{lado}");
         }
     }
 
@@ -1002,6 +1023,11 @@ mod tests {
             (r#"{"triggerPrice":"0"}"#, true, None),
             (r#"{"quantity":"0"}"#, true, None),
             (r#"{"symbol":"Y"}"#, true, None),
+            (
+                r#"{"symbol":"Y","orderType":"TAKE_PROFIT_MARKET"}"#,
+                true,
+                None,
+            ),
             (r#"{"algoId":0}"#, true, None),
         ] {
             assert_eq!(lee(cambios, dual).1, esperado, "{cambios}");
