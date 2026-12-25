@@ -791,7 +791,10 @@ mod tests {
             a.lado = cierre.into();
             a.referencia = "CONTRACT_PRICE".into();
             a.trigger_price = 90.0;
-            assert!(stop_tardio(&p, &[a.clone()]).is_none(), "sin cantidad ni cierre");
+            assert!(
+                stop_tardio(&p, &[a.clone()]).is_none(),
+                "sin cantidad ni cierre"
+            );
             a.cierre_total = true;
             assert_eq!(stop_tardio(&p, &[a.clone()]).unwrap().1, 0.7);
             a.trigger_price = 95.0;

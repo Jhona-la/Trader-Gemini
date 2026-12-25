@@ -1144,7 +1144,7 @@ impl CoberturaTelemetria {
         entrenar: impl FnOnce() -> Result<(f64, f64), String>,
     ) -> Option<(f64, f64)> {
         if self.completa()
-            && ((observaciones >= 10 && iteracion % 20 == 0) || self.pendientes >= 10)
+            && ((observaciones >= 10 && iteracion.is_multiple_of(20)) || self.pendientes >= 10)
         {
             let resultado = entrenar().ok()?;
             self.pendientes = 0;
