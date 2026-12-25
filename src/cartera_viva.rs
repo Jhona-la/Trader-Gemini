@@ -3293,17 +3293,18 @@ mod pruebas {
     /// casos cierra antes de irse. Sin diario no hay nada suyo y se va sin tocar nada.
     #[tokio::test]
     async fn al_retomar_un_fallo_de_binance_no_la_echa_con_algo_abierto() {
-        for (fallos, retoma, queda, aviso) in [
-            (1, true, 0.0, Ok(None)),
-            (u32::MAX, true, 0.0, Ok(Some("HTTP 503".to_owned()))),
-            (1, false, 0.9, Err("HTTP 503".to_owned())),
+        // Sin hora de cierre, el fallo que no se va es lo único que la hace cerrar.
+        for (fallos, retoma, hasta, queda, aviso) in [
+            (1, true, Some(T), 0.0, Ok(None)),
+            (u32::MAX, true, None, 0.0, Ok(Some("HTTP 503".to_owned()))),
+            (1, false, None, 0.9, Err("HTTP 503".to_owned())),
         ] {
             let b = simulada(fallos);
             let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
             let config = Configuracion {
                 estado: &carpeta.join("estado.json"),
                 alto: &carpeta.join("ALTO"),
-                hasta: Some(T),
+                hasta,
                 ..Default::default()
             };
             let registro = motor().registro;

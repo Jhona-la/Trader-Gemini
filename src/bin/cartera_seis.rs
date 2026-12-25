@@ -81,9 +81,13 @@ fn arrancar() -> Result<(), String> {
     Ok(())
 }
 
+/// 0: dijo FIN. 1: puede quedar algo abierto y hay que volver a entrar a cerrarlo. 2: no lo hay, porque el
+/// diario se escribe antes de la primera orden y no existe.
 fn main() {
     if let Err(e) = arrancar() {
         eprintln!("cartera_seis: {e}");
-        std::process::exit(1);
+        let diario = std::env::args_os().nth(2);
+        let hubo = diario.is_none_or(|d| !matches!(Path::new(&d).try_exists(), Ok(false)));
+        std::process::exit(if hubo { 1 } else { 2 });
     }
 }
