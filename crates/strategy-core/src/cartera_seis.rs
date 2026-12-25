@@ -25,8 +25,14 @@ pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + DE_FUERA;
 pub const PLAZAS: usize = 2;
 /// Velas de cuatro horas que hacen falta de cada plaza: lo que mira una decisión y las de los tres últimos días.
 pub const VELAS: usize = plazas::VELAS + 72 / PASO - 1;
-/// Parte del peso medio que un cambio debe superar para mover la posición.
+/// Parte del peso medio que un cambio debe superar para mover la posición, con el coste con el que se eligió.
 pub const BANDA: f64 = 0.25;
+/// Lo que cuesta de verdad cada orden, en veces los cinco puntos básicos con los que se eligieron [`BANDA`] y los
+/// plazos: en un contrato que no cobra al que espera, en los demás, y en los demás si se mueve poco. Cuanto menos
+/// cuesta, más de cerca se sigue al modelo: PREREGISTRO_LA_VELOCIDAD_QUE_PIDE_EL_COSTE.md (25 dic 2026).
+const COSTES: [f64; 3] = [0.90 / 5.0, 2.2 / 5.0, 5.2 / 5.0];
+/// Dinero al día por debajo del cual una moneda se mueve poco.
+const MUEVE_POCO: f64 = 50e6;
 // Lo que sigue también lo usa el reentrenador: las medidas con las que se aprende son éstas mismas.
 pub const PROPIAS: usize = 36;
 /// Medidas cuya media entre monedas también entra, sin ordenar: ret4, ret24, ret168, ret720, volr, vs24,
@@ -56,9 +62,21 @@ pub struct Serie<'a> {
     pub pago: &'a [f64],
     /// Sus velas en otras plazas, una por decisión y la última la de ahora. Vacío donde no cotiza.
     pub fuera: [&'a [Vela]; PLAZAS],
+    /// Si su orden va a un contrato que no cobra comisión al que espera en el libro.
+    pub sin_comision: bool,
 }
 
 impl Serie<'_> {
+    /// Lo que cuesta operarla ahora, de [`COSTES`].
+    pub fn coste(&self) -> f64 {
+        let mueve = junta(self.volumen_usdt[HORAS - MES..].iter().copied()).0 / 30.0;
+        COSTES[match self.sin_comision {
+            true => 0,
+            false if mueve < MUEVE_POCO => 2,
+            false => 1,
+        }]
+    }
+
     fn entera(&self) -> bool {
         [
             self.cierre,
@@ -503,24 +521,35 @@ impl Seis {
         l.0.is_empty().then_some(Self { plazos })
     }
 
-    /// Cuánto de cada moneda respecto a las demás, sin tamaño: la media de los modelos, cada uno con tantas
-    /// decisiones pasadas como dura su plazo.
+    /// Cuánto de cada moneda respecto a las demás, sin tamaño: la media de los modelos, cada uno con las
+    /// decisiones pasadas de su plazo, menos en las monedas que cuestan menos. Lo que descuadra tener distinta
+    /// memoria se reparte entre las que ahora están dentro.
     fn forma(&self, series: &[Serie]) -> Vec<f64> {
         let mut w = vec![0.0; series.len()];
-        let hondo = self.plazos.iter().map(|p| p.decisiones).max().unwrap_or(0);
+        let raiz: Vec<_> = series.iter().map(|s| s.coste().sqrt()).collect();
+        let dura = |p: &Plazo, i: usize| {
+            ((p.decisiones as f64 * raiz[i]).round() as usize).clamp(1, p.decisiones)
+        };
+        let hondo = |p: &Plazo| (0..raiz.len()).map(|i| dura(p, i)).max().unwrap_or(0);
         let plazas = plazas(series);
-        for atras in 0..hondo {
+        let ahora = foto(series, &plazas, 0);
+        for atras in 0..self.plazos.iter().map(hondo).max().unwrap_or(0) {
             let f = foto(series, &plazas, atras);
-            for p in self.plazos.iter().filter(|p| atras < p.decisiones) {
+            for p in self.plazos.iter().filter(|p| atras < hondo(p)) {
                 let modelos = p.notas(&f.dentro);
-                let parte = 1.0 / (modelos.len() * self.plazos.len() * p.decisiones) as f64;
+                let cuantos = modelos.len() * self.plazos.len();
                 for notas in modelos {
                     for (d, x) in f.dentro.iter().zip(reparte(&notas, &f)) {
-                        w[d.0] += parte * x;
+                        let dura = dura(p, d.0);
+                        if atras < dura {
+                            w[d.0] += x / (cuantos * dura) as f64;
+                        }
                     }
                 }
             }
         }
+        let descuadre = w.iter().sum::<f64>() / ahora.dentro.len().max(1) as f64;
+        ahora.dentro.iter().for_each(|d| w[d.0] -= descuadre);
         w
     }
 
@@ -626,25 +655,23 @@ pub fn las_que_caben(objetivo: &[f64], actual: &[f64], minimos: &[f64]) -> Vec<f
     quedan
 }
 
-/// Posición nueva desde la `actual`: sólo se mueve lo que se aparta más de [`BANDA`] veces el peso medio, y
-/// sólo hasta el borde. Una moneda sin objetivo se cierra entera. `None` si las dos listas no casan o traen
-/// algo que no es un número.
-pub fn con_banda(actual: &[f64], objetivo: &[f64]) -> Option<Vec<f64>> {
-    let bien = |x: &[f64]| x.iter().all(|v| v.is_finite());
-    if actual.len() != objetivo.len() || !bien(actual) || !bien(objetivo) {
+/// Posición nueva desde la `actual`: sólo se mueve lo que se aparta más de [`BANDA`] veces el peso medio, menos
+/// en las que cuestan menos, y sólo hasta el borde. Una moneda sin objetivo se cierra entera. `costes`, los de
+/// [`Serie::coste`]. `None` si las tres listas no casan o traen algo que no es un número.
+pub fn con_banda(actual: &[f64], objetivo: &[f64], costes: &[f64]) -> Option<Vec<f64>> {
+    let bien = |x: &[f64]| x.len() == objetivo.len() && x.iter().all(|v| v.is_finite());
+    if ![actual, objetivo, costes].into_iter().all(bien) {
         return None;
     }
     let dentro = objetivo.iter().filter(|x| **x != 0.0).count().max(1);
     let margen = BANDA * objetivo.iter().map(|x| x.abs()).sum::<f64>() / dentro as f64;
-    let nuevo: Vec<f64> = actual
-        .iter()
-        .zip(objetivo)
-        .map(|(a, o)| {
+    let nuevo: Vec<f64> = (actual.iter().zip(objetivo).zip(costes))
+        .map(|((a, o), coste)| {
             if *o == 0.0 {
                 return 0.0;
             }
             let d = o - a;
-            a + d.signum() * (d.abs() - margen).max(0.0)
+            a + d.signum() * (d.abs() - margen * coste.cbrt()).max(0.0)
         })
         .collect();
     bien(&nuevo).then_some(nuevo)
@@ -703,6 +730,7 @@ mod tests {
                 prima: &s[6],
                 pago: &s[7],
                 fuera: [&[]; PLAZAS],
+                sin_comision: false,
             })
             .collect()
     }
@@ -892,6 +920,7 @@ mod tests {
             prima: &plano,
             pago: &plano,
             fuera: [&[]; PLAZAS],
+            sin_comision: false,
         }; 12];
         assert!(seis.objetivo(&quieta).is_none());
     }
@@ -944,16 +973,75 @@ mod tests {
     fn la_banda_mueve_poco_y_cierra_del_todo() {
         // bruto 0,4 entre cuatro monedas: el margen es 0,025
         let objetivo = [0.1, -0.1, 0.1, -0.1, 0.0];
-        let w = con_banda(&[0.0, -0.09, 0.2, 0.1, 0.3], &objetivo).unwrap();
+        let iguales = [1.0; 5];
+        let w = con_banda(&[0.0, -0.09, 0.2, 0.1, 0.3], &objetivo, &iguales).unwrap();
         for (a, b) in w.iter().zip([0.075, -0.09, 0.125, -0.075, 0.0]) {
             assert!((a - b).abs() < 1e-12, "{w:?}");
         }
         assert_eq!(
-            con_banda(&w, &objetivo),
+            con_banda(&w, &objetivo, &iguales),
             Some(w.clone()),
             "repetirla no mueve nada"
         );
-        assert!(con_banda(&w[1..], &objetivo).is_none(), "falta una moneda");
-        assert!(con_banda(&[f64::NAN], &[0.1]).is_none());
+        let falta = |a: &[f64], c: &[f64]| con_banda(a, &objetivo, c).is_none();
+        assert!(falta(&w[1..], &iguales) && falta(&w, &iguales[1..]));
+        assert!(con_banda(&[f64::NAN], &[0.1], &[1.0]).is_none());
+        // con un octavo del coste, la mitad de margen
+        let w = con_banda(&[0.0, 0.0], &[0.1, -0.1], &[0.125, 1.0]).unwrap();
+        assert!(
+            (w[0] - 0.0875).abs() < 1e-12 && (w[1] + 0.075).abs() < 1e-12,
+            "{w:?}"
+        );
+    }
+
+    /// Cada moneda, con la memoria que pide su coste: una, tres y ocho decisiones si no paga comisión, y las de
+    /// siempre, tres, seis y dieciocho, si paga y se mueve poco. Aquí se hace a mano, decisión a decisión.
+    #[test]
+    fn la_que_cuesta_menos_sigue_al_modelo_mas_de_cerca() {
+        let m = mercado();
+        let seis = Seis::lee(&archivo(16, 1.0)).unwrap();
+        let mut s = series(&m);
+        let de_siempre = seis.forma(&s);
+        (0..N).step_by(2).for_each(|i| s[i].sin_comision = true);
+        let plazas = plazas(&s);
+        let mut w = vec![0.0; N];
+        for (p, dura) in seis.plazos.iter().zip([[1, 3], [3, 6], [8, 18]]) {
+            for atras in 0..18 {
+                let f = foto(&s, &plazas, atras);
+                for notas in p.notas(&f.dentro) {
+                    for (d, x) in f.dentro.iter().zip(reparte(&notas, &f)) {
+                        let n = dura[d.0 % 2];
+                        w[d.0] += if atras < n { x / (6 * n) as f64 } else { 0.0 };
+                    }
+                }
+            }
+        }
+        let dentro = foto(&s, &plazas, 0).dentro;
+        let sobra = w.iter().sum::<f64>() / dentro.len() as f64;
+        assert!(
+            sobra.abs() > 1e-6,
+            "la prueba no prueba nada: no hay descuadre"
+        );
+        dentro.iter().for_each(|d| w[d.0] -= sobra);
+        let sale = seis.forma(&s);
+        assert!(
+            sale.iter().zip(&w).all(|(a, b)| (a - b).abs() < 1e-12),
+            "{sale:?} {w:?}"
+        );
+        assert!(sale.iter().sum::<f64>().abs() < 1e-12);
+        assert!(sale
+            .iter()
+            .zip(&de_siempre)
+            .any(|(a, b)| (a - b).abs() > 1e-3));
+    }
+
+    #[test]
+    fn el_coste_sale_del_contrato_y_del_dinero_que_mueve() {
+        let mut m = mercado();
+        m[1][3].iter_mut().for_each(|v| *v = 3e6);
+        let mut s = series(&m);
+        s[2].sin_comision = true;
+        let costes = [0, 1, 2].map(|i| s[i].coste());
+        assert_eq!(costes, [5.2 / 5.0, 2.2 / 5.0, 0.90 / 5.0]);
     }
 }

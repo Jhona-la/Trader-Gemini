@@ -52,6 +52,7 @@ macro_rules! eprintln {
 }
 
 mod apunte;
+mod contrato;
 mod fuera;
 
 type Resultado<T> = Result<T, String>;
@@ -183,6 +184,8 @@ struct Reglas {
     alta: u64,
     /// Cuándo se liquida el contrato. En un perpetuo sano, el año 2100.
     entrega: u64,
+    /// El contrato está en USDC, y allí quien espera en el libro no paga comisión.
+    en_usdc: bool,
 }
 
 trait Creible {
@@ -319,6 +322,7 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
         mercado: construir(filtro("MARKET_LOT_SIZE")?)?,
         alta: v["onboardDate"].as_u64().ok_or("falta onboardDate")?,
         entrega: v["deliveryDate"].as_u64().unwrap_or(u64::MAX),
+        en_usdc: v["marginAsset"] == "USDC",
     })
 }
 
@@ -339,17 +343,19 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
 fn catalogo_para(info: &Value, admite: impl Fn(&str) -> bool) -> Resultado<Mapa<Reglas>> {
     let mut salida = Mapa::new();
     for v in filas(&info["symbols"])? {
+        // El contrato en USDC sólo vale si ya trae el nombre de la moneda: es donde se opera.
+        let en_dolares = |x: &Value| x == "USDT" || x == "USDC";
         if v["status"] != "TRADING"
             || v["contractType"] != "PERPETUAL"
-            || v["quoteAsset"] != "USDT"
-            || v["marginAsset"] != "USDT"
+            || !en_dolares(&v["quoteAsset"])
+            || v["marginAsset"] != v["quoteAsset"]
             || v["underlyingType"] != "COIN"
             || NO_SON_MONEDAS.iter().any(|x| v["symbol"] == *x)
         {
             continue;
         }
         let s = simbolo(v)?;
-        if !admite(s) {
+        if !s.ends_with("USDT") || !admite(s) {
             continue;
         }
         let r = match reglas(v) {
@@ -411,6 +417,8 @@ struct Historia {
     ultima: u64,
     columnas: [Vec<f64>; 8],
     fuera: [fuera::DeFuera; PLAZAS],
+    /// Lo dice el catálogo en cada cálculo.
+    en_usdc: bool,
 }
 
 impl Historia {
@@ -427,6 +435,7 @@ impl Historia {
             prima,
             pago,
             fuera: self.fuera.each_ref().map(|f| f.fila.as_slice()),
+            sin_comision: self.en_usdc,
         }
     }
 
@@ -596,6 +605,7 @@ async fn completar(
         ultima,
         columnas,
         fuera: Default::default(),
+        en_usdc: false,
     };
     if !h.valida(alta) {
         return Ok(Some("serie incompleta".into()));
@@ -609,6 +619,8 @@ struct Objetivo {
     ultima: u64,
     // El índice del modelo sólo existe durante el cálculo. Después siempre se usa el símbolo.
     pesos: Mapa<(f64, f64)>,
+    /// Lo que cuesta operar cada una, para la banda.
+    costes: Mapa<f64>,
 }
 
 impl Objetivo {
@@ -722,15 +734,27 @@ async fn calcular(
     if corte(b.ahora()) != ultima {
         return Err("corte vencido".into());
     }
+    for s in &nombres {
+        if let Some(h) = cache.get_mut(s) {
+            h.en_usdc = reglas[s].en_usdc;
+        }
+    }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
     let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
+    let costes = (nombres.iter().cloned())
+        .zip(series.iter().map(Serie::coste))
+        .collect();
     let pesos = nombres
         .into_iter()
         .zip(pesos)
         .zip(series)
         .map(|((s, p), serie)| (s, (p, serie.cierre[HORAS - 1])))
         .collect();
-    Ok(Objetivo { ultima, pesos })
+    Ok(Objetivo {
+        ultima,
+        pesos,
+        costes,
+    })
 }
 
 /// Pone al día las velas de Binance de estas monedas. Devuelve las que sirven.
@@ -1120,7 +1144,11 @@ impl Ronda {
         let quedan = metas.iter().filter(|p| **p != 0.0).count();
         println!("TAMANO {tamano} veces {capital:.2}: {quedan} monedas");
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
-        for (i, p) in con_banda(&actuales, &metas)
+        // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
+        let costes: Vec<_> = (nombres.iter())
+            .map(|s| objetivo.costes.get(s).copied().unwrap_or(1.0))
+            .collect();
+        for (i, p) in con_banda(&actuales, &metas, &costes)
             .ok_or("banda inválida")?
             .into_iter()
             .enumerate()
@@ -1626,6 +1654,8 @@ impl Gobernador {
 struct Testnet {
     // La pertenencia se fija al arrancar. Una caída del catálogo no oculta posiciones al cierre.
     reserva_seis: std::sync::OnceLock<ReservaSeis>,
+    /// Qué monedas se operan en su contrato en USDC. También se fija al arrancar.
+    en_usdc: std::sync::OnceLock<contrato::EnUsdc>,
     cliente: Arc<reqwest::Client>,
     clave: reqwest::header::HeaderValue,
     secreto: String,
@@ -1652,6 +1682,7 @@ impl Testnet {
             data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
             reserva_seis: std::sync::OnceLock::new(),
+            en_usdc: std::sync::OnceLock::new(),
             plazas: fuera::Plazas::nuevas(Arc::clone(&cliente)),
             cliente,
             clave,
@@ -1675,6 +1706,12 @@ impl Testnet {
             .get()
             .cloned()
             .ok_or_else(|| "sin catálogo de Seis confirmado".into())
+    }
+
+    fn en_usdc(&self) -> Resultado<&contrato::EnUsdc> {
+        self.en_usdc
+            .get()
+            .ok_or_else(|| "sin catálogo confirmado".into())
     }
 
     fn presupuesto(&self, origen: &str) -> Resultado<std::sync::MutexGuard<'_, Gobernador>> {
@@ -1798,7 +1835,8 @@ impl Testnet {
         let Some(x) = x else {
             return Ok(());
         };
-        let consulta = format!("symbol={}&leverage={x}", codificar(simbolo));
+        let contrato = self.en_usdc()?.contrato(simbolo);
+        let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
         self.leer(Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?)
             .await?;
         println!("APALANCAMIENTO {simbolo} {x}");
@@ -1810,8 +1848,8 @@ impl Testnet {
         let reserva = self.reserva()?;
         let mut n = 0;
         for ruta in [ABIERTAS, CONDICIONALES] {
-            let v: Value = serde_json::from_str(&self.privada(ruta).await?)
-                .map_err(|_| format!("{ruta} ilegible"))?;
+            let mut v = self.filas_de(ruta).await?;
+            self.en_usdc()?.traducir(&mut v, contrato::de_otro)?;
             let v = reserva.ordenes(v)?;
             n += filas(&v)?.len();
             if ruta == ABIERTAS {
@@ -1827,6 +1865,10 @@ impl Testnet {
     async fn privada(&self, ruta: &'static str) -> Resultado<String> {
         self.leer(Peticion::privada(Metodo::Get, ruta, String::new())?)
             .await
+    }
+
+    async fn filas_de(&self, ruta: &'static str) -> Resultado<Value> {
+        serde_json::from_str(&self.privada(ruta).await?).map_err(|_| format!("{ruta} ilegible"))
     }
 }
 
@@ -1850,7 +1892,8 @@ impl Bolsa for Testnet {
     async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
         let inicio = self.transcurrido();
         let texto = self.leer(Peticion::publica(dato)).await?;
-        let v: Value = serde_json::from_str(&texto).map_err(|_| "datos de mercado ilegibles")?;
+        let mut v: Value =
+            serde_json::from_str(&texto).map_err(|_| "datos de mercado ilegibles")?;
         if matches!(dato, Dato::Hora) {
             let servidor = v["serverTime"]
                 .as_u64()
@@ -1869,6 +1912,13 @@ impl Bolsa for Testnet {
             for (tope, l) in g.topes.iter_mut().zip(limites.como_arreglo()) {
                 *tope = (*tope).min(l.limite);
             }
+            drop(g);
+            if self.en_usdc.get().is_none() {
+                let _ = self.en_usdc.set(contrato::EnUsdc::del_catalogo(&v)?);
+            }
+            self.en_usdc()?.catalogo(&mut v)?;
+        } else if matches!(dato, Dato::Libros) {
+            self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
         }
         Ok(v)
     }
@@ -1890,12 +1940,15 @@ impl Bolsa for Testnet {
     }
 
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
-        let reserva = self.reserva()?;
-        let texto = self.privada(CUENTA).await?;
-        let cuenta = leer_cuenta(&texto, &reserva)?;
+        let (reserva, en_usdc) = (self.reserva()?, self.en_usdc()?);
+        let mut foto = self.filas_de(CUENTA).await?;
+        en_usdc.traducir(&mut foto["positions"], |_| Ok(false))?;
+        let mut cuenta = leer_cuenta(&foto.to_string(), &reserva)?;
+        cuenta.patrimonio += en_usdc.dinero(&foto)?;
         let mut nuevos = if contrastar {
-            let texto = self.privada(POSICIONES).await?;
-            let riesgo = parse_active_positions(&texto)?;
+            let mut foto = self.filas_de(POSICIONES).await?;
+            en_usdc.traducir(&mut foto, |_| Ok(false))?;
+            let riesgo = parse_active_positions(&foto.to_string())?;
             let reales = una_por_moneda(
                 riesgo
                     .into_iter()
@@ -1905,10 +1958,8 @@ impl Bolsa for Testnet {
             if reales != cuenta.posiciones {
                 return Err("cuenta y positionRisk discrepan".into());
             }
-            let foto = serde_json::from_str(&texto).map_err(|_| "positionRisk ilegible")?;
             apalancamientos(filas(&foto)?)
         } else {
-            let foto: Value = serde_json::from_str(&texto).map_err(|_| "cuenta ilegible")?;
             apalancamientos(filas(&foto["positions"])?)
         };
         if let Ok(mut anteriores) = self.apalancamientos.lock() {
@@ -1923,24 +1974,31 @@ impl Bolsa for Testnet {
     }
 
     async fn abiertas(&self) -> Resultado<Abiertas> {
-        let texto = self.privada(ABIERTAS).await?;
-        let datos = serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?;
+        let mut datos = self.filas_de(ABIERTAS).await?;
+        self.en_usdc()?.traducir(&mut datos, |_| Ok(false))?;
         propias(&self.reserva()?.ordenes(datos)?)
     }
 
     async fn reservada(&self) -> Resultado<()> {
         self.datos(Dato::Hora).await?;
+        if self.en_usdc.get().is_none() {
+            self.contratos().await?;
+        }
+        // Aquí, y no en cada lectura: en marcha, algo en el contrato que no se usa no puede impedir cerrar lo suyo.
+        self.en_usdc()?.comprobar(self.filas_de(CUENTA).await?)?;
         self.sin_ajenas().await?;
         self.dos_lados().await
     }
 
     async fn orden(&self, pedido: &Pedido) -> Resultado<Respuesta> {
         self.reserva()?.comprobar_pedido(pedido)?;
-        let peticion = Peticion::privada(pedido.metodo, ORDEN, pedido.consulta.clone())?;
+        let en_usdc = self.en_usdc()?;
+        let consulta = en_usdc.enviar(pedido);
+        let peticion = Peticion::privada(pedido.metodo, ORDEN, consulta)?;
         let Some((estado, cuerpo)) = self.enviar(peticion).await? else {
             return Ok(Respuesta::SinTurno);
         };
-        let r = interpretar(pedido, estado, &cuerpo);
+        let r = interpretar(pedido, estado, &en_usdc.recibir(cuerpo)?);
         if r == Ok(Respuesta::Rechazada(NO_CABE)) {
             if let Err(e) = self.bajar_apalancamiento(&pedido.simbolo).await {
                 eprintln!("{}: apalancamiento sin bajar: {e}", pedido.simbolo);
@@ -1952,7 +2010,7 @@ impl Bolsa for Testnet {
     async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
         let consulta = format!(
             "symbol={}&startTime={desde}&endTime={hasta}&limit=1000",
-            codificar(simbolo)
+            codificar(&self.en_usdc()?.contrato(simbolo))
         );
         let mut p = Peticion::privada(Metodo::Get, TRATOS, consulta)?;
         // Sólo es para la cuenta de después: espera a que haya sitio y no se lo quita a ninguna orden
@@ -2949,6 +3007,7 @@ mod pruebas {
             mercado: f,
             alta: 0,
             entrega: u64::MAX,
+            en_usdc: false,
         }
     }
 
@@ -2972,6 +3031,7 @@ mod pruebas {
         Objetivo {
             ultima: corte(T),
             pesos: Mapa::from([(S.into(), (0.1, 100.0))]),
+            costes: Mapa::new(),
         }
     }
 
@@ -3398,6 +3458,7 @@ mod pruebas {
             ultima: corte(T),
             columnas: std::array::from_fn(|_| vec![1.0; HORAS]),
             fuera: Default::default(),
+            en_usdc: false,
         };
         h.columnas[7].fill(f64::NAN);
         for i in (0..HORAS).step_by(8) {

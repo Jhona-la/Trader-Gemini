@@ -2,7 +2,7 @@
 //! prometía el objetivo de lo que ganó la cuenta: comisiones, peor precio y lo que no se llegó a poner. No decide nada:
 //! si algo no llega, ese reparto se queda sin línea.
 use super::{corte, filas, numero, Bolsa, Dato, Mapa, Objetivo, Resultado, HORA_MS};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -16,6 +16,14 @@ const TRATOS: usize = 1000;
 /// Lo que se espera entre dos monedas mientras se opera. Cada una pesa cinco: con cien seguidas, el libro se quedaría sin
 /// turno justo cuando se abre el reparto.
 pub(super) const PAUSA: Duration = Duration::from_secs(2);
+
+/// En qué moneda está el precio de un trato: la del contrato en el que se hizo.
+fn activo(t: &Value) -> &'static str {
+    match t["symbol"].as_str() {
+        Some(s) if s.ends_with("USDC") => "USDC",
+        _ => "USDT",
+    }
+}
 
 /// De la primera lectura de la cuenta de un reparto a la primera del siguiente.
 #[derive(Clone, Default)]
@@ -93,11 +101,11 @@ impl Tramo {
             todos.push((s, tratos));
             tokio::time::sleep(pausa).await;
         }
-        // La comisión puede salir de otra moneda, y entonces hace falta su precio
+        // El precio o la comisión pueden venir en otra moneda, y entonces hace falta su cambio
         let cobra = (todos.iter())
             .flat_map(|(_, t)| filas(t).unwrap_or_default())
-            .filter_map(|t| t["commissionAsset"].as_str().filter(|a| *a != "USDT"))
-            .map(|a| format!("{a}USDT"));
+            .flat_map(|t| [t["commissionAsset"].as_str(), Some(activo(t))])
+            .filter_map(|a| a.filter(|a| *a != "USDT").map(|a| format!("{a}USDT")));
         let monedas: BTreeSet<_> = (self.monedas.iter())
             .chain(&self.pedidas)
             .chain(posiciones.keys())
@@ -133,21 +141,26 @@ impl Tramo {
                     (Some("SELL"), Some(m)) => (false, m),
                     _ => return Err(format!("{s}: trato ilegible")),
                 };
-                let cambio = match t["commissionAsset"].as_str() {
+                let cambio = |a: Option<&str>| match a {
                     Some("USDT") => 1.0,
                     Some(a) => precios.get(&format!("{a}USDT")).map_or(f64::NAN, |p| p[0]),
                     None => f64::NAN,
                 };
-                let (q, precio) = (numero(&t["qty"])?, numero(&t["price"])?);
+                let (q, precio) = (
+                    numero(&t["qty"])?,
+                    numero(&t["price"])? * cambio(Some(activo(t))),
+                );
                 let suma = sumas.entry((compra, espera)).or_default();
                 suma[0] += q;
                 suma[1] += q * precio;
                 // La documentación la enseña negativa y la bolsa la manda positiva: aquí siempre es un gasto
-                suma[2] += numero(&t["commission"])?.abs() * cambio;
+                suma[2] += numero(&t["commission"])?.abs() * cambio(t["commissionAsset"].as_str());
             }
             for ((compra, espera), [q, importe, comision]) in sumas {
-                if !(q > 0.0 && comision.is_finite()) {
-                    return Err(format!("{s}: trato sin cantidad o comisión en otra moneda"));
+                if !(q > 0.0 && (importe + comision).is_finite()) {
+                    return Err(format!(
+                        "{s}: trato sin cantidad, o en una moneda sin cambio"
+                    ));
                 }
                 ejecuciones.push(json!({
                     "moneda": s, "cantidad": if compra { q } else { -q }, "precio": importe / q,
@@ -197,6 +210,7 @@ mod tests {
                 "A" => (100.0, 2.5, n),
                 "B" => (50.0, -1.25, n),
                 "BNBUSDT" => (600.0, 0.0, n),
+                "USDCUSDT" => (1.002, 0.0, n),
                 _ => (1.0, 0.0, 2),
             };
             let vela =
@@ -258,10 +272,11 @@ mod tests {
         );
     }
 
-    /// El caso que debe fallar: una comisión cobrada en una moneda sin precio no se cuenta como dólares.
+    /// El caso que debe fallar: una comisión cobrada en una moneda sin precio no se cuenta como dólares. Y un trato
+    /// en el contrato en USDC se pasa a USDT, aunque la comisión salga de otra moneda.
     #[tokio::test]
     async fn una_comision_en_otra_moneda_no_se_toma_por_dolares() {
-        struct Otra(&'static str);
+        struct Otra(&'static str, &'static str);
         impl Bolsa for Otra {
             fn ahora(&self) -> u64 {
                 T
@@ -283,18 +298,32 @@ mod tests {
             }
             async fn tratos(&self, _: &str, _: u64, _: u64) -> Resultado<Value> {
                 Ok(
-                    json!([{"side": "BUY", "maker": true, "qty": "1", "price": "10", "commission": "0.01", "commissionAsset": self.0}]),
+                    json!([{"side": "BUY", "maker": true, "qty": "1", "price": "10", "commission": "0.01", "symbol": self.0, "commissionAsset": self.1}]),
                 )
             }
         }
         let t = Tramo::nuevo(T, ["A".to_owned()].into_iter());
-        for (cobra, sale) in [("USDT", Some(0.01)), ("BNB", Some(6.0)), ("ETH", None)] {
+        for (contrato, cobra, sale) in [
+            ("AUSDT", "USDT", Some((10.0, 0.01))),
+            ("AUSDT", "BNB", Some((10.0, 6.0))),
+            ("AUSDT", "ETH", None),
+            ("AUSDC", "USDC", Some((10.0 * 1.002, 0.01 * 1.002))),
+            ("AUSDC", "BNB", Some((10.0 * 1.002, 6.0))),
+        ] {
             let linea = t
-                .linea(&Otra(cobra), T + PERIODO, &Mapa::new(), Duration::ZERO)
+                .linea(
+                    &Otra(contrato, cobra),
+                    T + PERIODO,
+                    &Mapa::new(),
+                    Duration::ZERO,
+                )
                 .await;
-            let v = linea.map(|l| serde_json::from_str::<Value>(&l).unwrap());
-            let comision = v.map(|v| v["hechos"]["ejecuciones"][0]["comision"].as_f64());
-            assert_eq!(comision.ok().flatten(), sale, "{cobra}");
+            let visto = linea.ok().and_then(|l| {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                let e = &v["hechos"]["ejecuciones"][0];
+                e["precio"].as_f64().zip(e["comision"].as_f64())
+            });
+            assert_eq!(visto, sale, "{contrato} {cobra}");
         }
     }
 }

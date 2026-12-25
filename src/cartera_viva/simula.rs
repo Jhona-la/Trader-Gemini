@@ -14,8 +14,11 @@
 use super::*;
 use serde_json::json;
 
-const ESPERA_PB: f64 = 2.0;
-const CRUCE_PB: f64 = 5.0;
+/// Lo que se paga por esperar y por cruzar, en puntos básicos.
+const EN_USDT: [f64; 2] = [2.0, 5.0];
+/// En un contrato en USDC no es 0 y 4: allí se mueve menos, y que lleguen a la orden cuesta 0,76 más que en el libro
+/// grabado, que es el del contrato en USDT. Medido con velas de un minuto: PREREGISTRO_CONTRATOS_USDC.md.
+const EN_USDC: [f64; 2] = [0.76, 4.76];
 
 struct Orden {
     moneda: usize,
@@ -40,6 +43,8 @@ struct Suma {
 }
 
 struct Estado {
+    /// De cada moneda, [`EN_USDT`] o [`EN_USDC`] según el contrato que traiga el catálogo.
+    pb: Vec<[f64; 2]>,
     saldo: f64,
     /// Cantidad con signo y precio medio de entrada.
     posiciones: Vec<(f64, f64)>,
@@ -88,9 +93,17 @@ impl Grabada {
         let horas = eje["horas"].as_u64().unwrap() as usize;
         let velas = numeros(&lee("velas.bin"), f64::from_le_bytes);
         assert_eq!(velas.len(), monedas.len() * horas * 8);
+        let reglas: Value = serde_json::from_slice(&lee("reglas.json")).unwrap();
+        let usdc = |s: &String| {
+            let suya = |v: &&Value| v["symbol"] == **s && v["marginAsset"] == "USDC";
+            filas(&reglas["symbols"]).unwrap().iter().any(|v| suya(&v))
+        };
+        let pb = (monedas.iter())
+            .map(|s| if usdc(s) { EN_USDC } else { EN_USDT })
+            .collect();
         Self {
             carpeta: carpeta.into(),
-            reglas: serde_json::from_slice(&lee("reglas.json")).unwrap(),
+            reglas,
             ini: eje["ini"].as_u64().unwrap(),
             horas,
             velas,
@@ -98,6 +111,7 @@ impl Grabada {
             ideal: std::env::var_os("TG_SIMULA_IDEAL").is_some(),
             origen: Instant::now(),
             estado: Mutex::new(Estado {
+                pb,
                 saldo,
                 posiciones: vec![(0.0, 0.0); monedas.len()],
                 marcas: vec![f64::NAN; monedas.len()],
@@ -167,7 +181,8 @@ impl Grabada {
                 .map(|(id, _)| *id)
                 .collect();
             for id in llegan {
-                e.llena(id, None, ESPERA_PB);
+                let [espera, _] = e.pb[e.ordenes[&id].moneda];
+                e.llena(id, None, espera);
             }
         }
         guarda
@@ -438,11 +453,9 @@ impl Bolsa for Grabada {
         };
         assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
         if precio.is_none() {
-            e.llena(
-                p.id,
-                Some(if lado == Lado::Compra { venta } else { compra }),
-                CRUCE_PB,
-            );
+            let [_, cruza] = e.pb[i];
+            let contra = if lado == Lado::Compra { venta } else { compra };
+            e.llena(p.id, Some(contra), cruza);
             return Ok(Respuesta::Parte {
                 llenado: cantidad,
                 sigue: false,
