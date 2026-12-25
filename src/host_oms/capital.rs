@@ -21,6 +21,9 @@ const ASIENTO_MS: u64 = 15 * 60_000;
 /// Entre un corte y el siguiente. Dos seguidos sin cuadrar son dos fotos distintas, no dos de la misma.
 const ENTRE_CORTES_MS: u64 = 5 * 60_000;
 
+// Binance sólo garantiza la unicidad de tranId dentro de cada incomeType.
+type Flujos = HashMap<(String, u64), f64>;
+
 /// `Default` no espera nada: es el de las pruebas.
 #[derive(Default)]
 struct Libro {
@@ -29,22 +32,22 @@ struct Libro {
     era: u64,
     base: Option<(u64, f64)>,
     ultimo: u64,
-    aplicados: HashMap<u64, f64>,
+    aplicados: Flujos,
     pendientes: VecDeque<(u64, Option<(f64, u64)>)>,
     validador: StateValidator,
     /// Un descuadre firme se quedó sin explicar al cambiar de base. Lo suelta quien reinicia el motor.
     sin_explicar: bool,
 }
 
-// /income ya deduplica las ejecuciones. Para aportes y retiradas manda el tranId,
+// /income ya deduplica las ejecuciones. Para aportes y retiradas manda (incomeType, tranId),
 // incluso si la fila reaparece con distinto símbolo. El PnL de esta fuente es bruto.
 fn movimientos(
     filas: &[IncomeEntry],
     desde: u64,
     hasta: u64,
     marca: u64,
-    aplicados: &HashMap<u64, f64>,
-) -> Result<(Movimientos, HashMap<u64, f64>), &'static str> {
+    aplicados: &Flujos,
+) -> Result<(Movimientos, Flujos), &'static str> {
     let mut caja = Movimientos::default();
     let mut externos = HashMap::new();
     // Una comisión pagada en BNB sale del saldo en BNB: aquí sólo se cuadra el de USDT.
@@ -69,11 +72,20 @@ fn movimientos(
             | "INSURANCE_CLEAR" => {
                 caja.comisiones += super::signed_commission_cost(f.income).ok_or("comisión")?
             }
-            tipo if risk_engine::drawdown::es_flujo_externo(tipo) => {
+            // Para el saldo USDT, los cambios de activo y los premios también son
+            // entradas o salidas de caja independientes del resultado de la estrategia.
+            tipo if risk_engine::drawdown::es_flujo_externo(tipo)
+                || matches!(
+                    tipo,
+                    "AUTO_EXCHANGE" | "CONTEST_REWARD" | "WELCOME_BONUS"
+                        | "STRATEGY_UMFUTURES_TRANSFER"
+                ) =>
+            {
+                let clave = (f.income_type.clone(), f.tran_id);
                 if let Some(previo) = aplicados
-                    .get(&f.tran_id)
+                    .get(&clave)
                     .copied()
-                    .or_else(|| externos.insert(f.tran_id, f.income))
+                    .or_else(|| externos.insert(clave, f.income))
                 {
                     if previo != f.income {
                         return Err("tranId contradictorio");
@@ -291,6 +303,29 @@ mod pruebas {
         let mut libro = Libro::default();
         libro.corte(1, 10, Some((50.0, 9)));
         libro
+    }
+
+    #[test]
+    fn capital_conversiones_premios_y_traspasos_no_son_pnl() {
+        for tipo in [
+            "AUTO_EXCHANGE",
+            "CONTEST_REWARD",
+            "WELCOME_BONUS",
+            "CROSS_COLLATERAL_TRANSFER",
+            "COIN_SWAP_DEPOSIT",
+            "COIN_SWAP_WITHDRAW",
+            "STRATEGY_UMFUTURES_TRANSFER",
+        ] {
+            let abono = fila(7, tipo, 2.0);
+            let filas = [abono.clone(), abono, fila(8, tipo, -1.0), fila(7, "TRANSFER", 3.0)];
+            let (c, _) = movimientos(&filas, 10, 20, 19, &HashMap::new()).unwrap();
+            assert_eq!((c.ingresos, c.retiradas), (5.0, 1.0), "{tipo}");
+            assert_eq!((c.realizado, c.financiacion, c.comisiones), (0.0, 0.0, 0.0), "{tipo}");
+        }
+        // El abono de BFUSD se recibe en Spot. Esta cuenta USD-M no opera opciones.
+        for tipo in ["BFUSD_REWARD", "OPTIONS_PREMIUM_FEE", "OPTIONS_SETTLE_PROFIT"] {
+            assert!(movimientos(&[fila(1, tipo, 1.0)], 10, 20, 19, &HashMap::new()).is_err());
+        }
     }
 
     #[test]
