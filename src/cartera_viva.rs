@@ -2073,16 +2073,16 @@ async fn llevar<B: Bolsa>(
     retoma: bool,
     mut config: Configuracion<'_>,
 ) -> Resultado<Option<String>> {
+    // La primera conexión puede tardar más de lo que el reloj admite: insiste medio minuto.
     let mut intentos = 0;
     while let Err(e) = b.reservada().await {
-        // Sin diario no hay nada suyo abierto y se puede ir. Con diario puede haberlo: insiste medio minuto
-        // y, si no hay manera, entra sólo a cerrar.
-        if !retoma {
-            return Err(e);
-        }
         eprintln!("cuenta sin comprobar: {e}");
         intentos += 1;
         if intentos == 6 {
+            // Sin diario no hay nada suyo abierto y se puede ir. Con diario puede haberlo: entra sólo a cerrar.
+            if !retoma {
+                return Err(e);
+            }
             eprintln!("se retoma sólo para cerrar");
             config.hasta = Some(0);
             break;
@@ -3324,7 +3324,8 @@ mod pruebas {
         for (fallos, retoma, hasta, queda, aviso) in [
             (1, true, Some(T), 0.0, Ok(None)),
             (u32::MAX, true, None, 0.0, Ok(Some("HTTP 503".to_owned()))),
-            (1, false, None, 0.9, Err("HTTP 503".to_owned())),
+            (5, false, Some(T), 0.0, Ok(None)),
+            (6, false, None, 0.9, Err("HTTP 503".to_owned())),
         ] {
             let b = simulada(fallos);
             let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
@@ -3345,7 +3346,7 @@ mod pruebas {
             let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
             assert_eq!(fin.expect("no termina"), aviso);
             assert_eq!(*b.posicion.lock().unwrap(), queda);
-            assert_eq!(b.enviadas.lock().unwrap().len(), usize::from(retoma));
+            assert_eq!(b.enviadas.lock().unwrap().len(), usize::from(queda == 0.0));
         }
     }
 
