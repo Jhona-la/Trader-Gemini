@@ -215,16 +215,32 @@ impl Redes {
         self.redes.iter().for_each(|p| pon(p));
     }
 
-    /// `trae` da el siguiente número del archivo, o `None` si se acaba.
-    pub fn lee(mut trae: impl FnMut() -> Option<f32>) -> Option<Self> {
+    /// `trae` da el siguiente número del archivo, o `None` si se acaba. El archivo es de `medidas`, y la `k` suya va en
+    /// `sitio(k)`; las que no conoce entran con peso cero.
+    pub fn lee(
+        medidas: usize,
+        sitio: impl Fn(usize) -> usize,
+        mut trae: impl FnMut() -> Option<f32>,
+    ) -> Option<Self> {
         let mut uno = || trae().filter(|v| v.abs() <= TOPE);
         let mut varios = |n: usize| (0..n).map(|_| uno()).collect::<Option<Vec<f32>>>();
-        let media = varios(MEDIDAS)?.try_into().ok()?;
-        let desvio: [f32; MEDIDAS] = varios(MEDIDAS)?.try_into().ok()?;
+        let (mut media, mut desvio) = ([0.0; MEDIDAS], [1.0; MEDIDAS]);
+        for x in [&mut media, &mut desvio] {
+            for (k, v) in varios(medidas)?.into_iter().enumerate() {
+                x[sitio(k)] = v;
+            }
+        }
         let cuantas = varios(1)?[0];
-        let redes = (0..cuantas as u32)
-            .map(|_| varios(NUMEROS))
-            .collect::<Option<_>>()?;
+        let mut una = || {
+            let mut p = vec![0.0; B1];
+            let entran = varios(medidas * A)?;
+            for (k, w) in entran.as_chunks::<A>().0.iter().enumerate() {
+                p[sitio(k) * A..][..A].copy_from_slice(w);
+            }
+            p.extend(varios(NUMEROS - B1)?);
+            Some(p)
+        };
+        let redes = (0..cuantas as u32).map(|_| una()).collect::<Option<_>>()?;
         let bien = cuantas >= 1.0 && cuantas.fract() == 0.0 && desvio.iter().all(|d| *d > 0.0);
         bien.then_some(Self {
             media,
@@ -308,7 +324,7 @@ mod pruebas {
         assert_eq!(b.len(), 4 * (2 * MEDIDAS + 1 + 2 * NUMEROS));
         let lee = |b: &[u8]| {
             let mut n = b.as_chunks::<4>().0.iter();
-            Redes::lee(|| Some(f32::from_le_bytes(*n.next()?)))
+            Redes::lee(MEDIDAS, |k| k, || Some(f32::from_le_bytes(*n.next()?)))
         };
         assert_eq!(lee(&b).as_ref(), Some(&r));
         assert!(lee(&b[..b.len() - 4]).is_none(), "cortado");
@@ -324,6 +340,20 @@ mod pruebas {
             b[4 * donde..][..4].copy_from_slice(&malo.to_le_bytes());
             assert!(lee(&b).is_none(), "{malo} en el sitio {donde}");
         }
+
+        // De un archivo que no conoce la medida 7 sale la misma red con esa medida a peso cero.
+        let sin = |x: &[f32], a: usize| [&x[..7 * a], &x[8 * a..]].concat();
+        let mut corto = [sin(&r.media, 1), sin(&r.desvio, 1), vec![2.0]].concat();
+        let mut ciega = r;
+        (ciega.media[7], ciega.desvio[7]) = (0.0, 1.0);
+        for p in &mut ciega.redes {
+            corto.extend(sin(&p[..B1], A));
+            corto.extend(&p[B1..]);
+            p[7 * A..8 * A].fill(0.0);
+        }
+        let mut n = corto.into_iter();
+        let leida = Redes::lee(MEDIDAS - 1, |k| k + usize::from(k >= 7), || n.next());
+        assert_eq!((leida, n.next()), (Some(ciega), None));
     }
 
     /// El último lote puede ser de una fila, y también enseña.

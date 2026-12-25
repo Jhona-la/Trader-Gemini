@@ -786,7 +786,16 @@ async fn calcular_con<B: Bolsa>(
         return Err("corte vencido".into());
     }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
-    let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
+    let (deciden, [contado, abierto, minutos, dormidas]) = seis.quien_decide(&series);
+    println!(
+        "NUEVAS de las elegidas, contado {:.0} %, abierto {:.0} %, minutos {:.0} %, dormidas {:.0} %{}",
+        contado * 100.0,
+        abierto * 100.0,
+        minutos * 100.0,
+        dormidas * 100.0,
+        if std::ptr::eq(deciden, seis) { "" } else { ". No bastan: deciden los de respaldo" }
+    );
+    let pesos = deciden.objetivo(&series).ok_or("Seis sin objetivo")?;
     let pesos = nombres
         .into_iter()
         .zip(pesos)

@@ -145,6 +145,12 @@ fn pide_abierto(s: &str, ruta: &'static str, fin: u64, inicial: bool) -> Resulta
     publica(ruta, format!("symbol={}&{tramo}", codificar(s)), 0)
 }
 
+/// ¿Hay que pedir la serie entera de la estadística `j`? Lo de cada cinco minutos sólo cubre cinco horas.
+fn entera(abierto: &Horas<4>, j: usize, fin: u64) -> bool {
+    let hay = abierto.iter().rev().find(|(_, x)| x[j].is_finite());
+    hay.is_none_or(|(t, _)| t + 6 * HORA_MS < fin)
+}
+
 /// Conserva el orden de la respuesta. Ordenar antes de validar ocultaría repeticiones y retrocesos.
 fn en_orden<T>(
     s: &str,
@@ -268,7 +274,8 @@ fn suma_minutos(s: &str, datos: &Value, desde: u64, fin: u64) -> Resultado<Vec<(
         .into_iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, h)| h[11] > 0.0 && h.iter().all(|v| v.is_finite()))
+        // con menos de media hora no sirve (`cartera_mas::dentro`): no se guarda y se vuelve a pedir
+        .filter(|(_, h)| h[11] >= 30.0 && h.iter().all(|v| v.is_finite()))
         .map(|(i, h)| (desde + i as u64 * HORA_MS, h))
         .collect())
 }
@@ -464,10 +471,7 @@ impl Datos {
             if cola.detenida() {
                 break;
             }
-            let inicial = self
-                .monedas()
-                .get(s)
-                .is_none_or(|d| !d.abierto.values().rev().any(|x| x[j].is_finite()));
+            let inicial = (self.monedas().get(s)).is_none_or(|d| entera(&d.abierto, j, fin));
             let p = pide_abierto(s, ruta, fin, inicial)?;
             let r = cola.pide(b, p).await.and_then(|v| {
                 self.monedas()
@@ -585,7 +589,7 @@ impl Datos {
                         (fin - HORAS_DENTRO * HORA_MS..fin).contains(t)
                             && t.is_multiple_of(HORA_MS)
                             && h.iter().all(|x| x.is_finite())
-                            && (1.0..=60.0).contains(&h[11])
+                            && (30.0..=60.0).contains(&h[11])
                     });
                     if !v.is_empty() {
                         monedas.entry(s).or_default().dentro.extend(v);
@@ -899,6 +903,16 @@ mod pruebas {
         ]);
         d.abre(S, GRANDES, &v, FIN, false).unwrap();
         assert_eq!(d.abierto[&(FIN - H)][2..], [1.9, 0.196]);
+    }
+
+    #[test]
+    fn un_hueco_de_mas_de_cinco_horas_vuelve_a_pedir_la_serie_entera() {
+        let mut abierto = Horas::<4>::new();
+        assert!(entera(&abierto, 0, FIN));
+        abierto.insert(FIN - 6 * H, [1.0, 1.0, f64::NAN, 1.0]);
+        assert!(!entera(&abierto, 0, FIN), "las cinco que faltan caben");
+        assert!(entera(&abierto, 2, FIN), "ésa no llegó nunca");
+        assert!(entera(&abierto, 0, FIN + 4 * H), "un corte entero perdido");
     }
 
     #[test]

@@ -26,6 +26,11 @@ const AJENAS: usize = mas::DE_LA_APP + DE_FUERA + mas::NUEVAS;
 pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + AJENAS;
 /// Dónde empiezan las de otras plazas. Antes van las cinco de la app y detrás, las nuevas.
 pub const POR_FUERA: usize = MEDIDAS - mas::NUEVAS - DE_FUERA;
+/// Los modelos de antes de la idea 32 miran las propias, las del mercado y las de otras plazas. Se siguen leyendo.
+const DE_ANTES: usize = MEDIDAS - AJENAS + DE_FUERA;
+/// Parte de las elegidas que tiene que traer dato reciente de lo nuevo para que decida un modelo que lo mira: contado,
+/// interés abierto, minutos y dormidas. Al contado no cotizan todas.
+const BASTAN: [f64; 4] = [0.4, 0.8, 0.8, 0.8];
 /// Upbit y Coinbase.
 pub const PLAZAS: usize = 2;
 /// Velas de cuatro horas que hacen falta de cada plaza: lo que mira una decisión y las de los tres últimos días.
@@ -314,9 +319,8 @@ struct Foto {
     dentro: Vec<(usize, f64, [f64; MEDIDAS])>,
 }
 
-/// `atras`, cuántas decisiones hace.
-fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
-    let t = HORAS - 1 - atras * PASO;
+/// Las de más dinero en la hora `t`: su índice, su volatilidad y su dinero.
+fn elegidas(series: &[Serie], t: usize) -> Vec<(usize, f64, f64)> {
     let mut v: Vec<(usize, f64, f64)> = series
         .iter()
         .enumerate()
@@ -324,6 +328,27 @@ fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
         .collect();
     v.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
     v.truncate(PUESTOS);
+    v
+}
+
+/// Qué parte de las elegidas trae de la última hora contado, interés abierto y minutos, y sus dormidas.
+fn cobertura(series: &[Serie]) -> [f64; 4] {
+    let v = elegidas(series, HORAS - 1);
+    let hay = |f: &dyn Fn(&Mas) -> bool| {
+        v.iter().filter(|q| f(&series[q.0].mas)).count() as f64 / v.len().max(1) as f64
+    };
+    [
+        hay(&|m| m.contado.last().is_some_and(|x| x[0].is_finite())),
+        hay(&|m| m.abierto.last().is_some_and(|x| x[0].is_finite())),
+        hay(&|m| m.dentro.last().is_some_and(|x| x[11] >= 30.0)),
+        hay(&|m| (m.dormidas.last()).is_some_and(|x| x.iter().any(|x| x.is_finite()))),
+    ]
+}
+
+/// `atras`, cuántas decisiones hace.
+fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
+    let t = HORAS - 1 - atras * PASO;
+    let v = elegidas(series, t);
     let n = v.len();
     if n < MINIMO {
         return Foto { dentro: vec![] };
@@ -359,13 +384,18 @@ fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
             .concat()
         })
         .collect();
-    // El estudio guardaba éstas con la mitad de cifras: dos que sólo se distinguen en la última comparten puesto
-    let corta = |x: f64| f64::from(x as f32);
+    // El estudio guardaba éstas, menos las de otras plazas, con la mitad de cifras: dos que sólo se distinguen en la
+    // última comparten puesto
+    let de_plazas = mas::DE_LA_APP..mas::DE_LA_APP + DE_FUERA;
+    let corta = |k: usize, x: f64| match de_plazas.contains(&k) {
+        true => x,
+        false => f64::from(x as f32),
+    };
     let propias = (0..PROPIAS).map(|k| (k, crudas.iter().map(|m| m[k]).collect()));
     let ajenas = (0..AJENAS).map(|k| {
         (
             MEDIDAS - AJENAS + k,
-            ajenas.iter().map(|m| corta(m[k])).collect(),
+            ajenas.iter().map(|m| corta(k, m[k])).collect(),
         )
     });
     for (k, columna) in propias.chain(ajenas) {
@@ -435,6 +465,17 @@ impl Plazo {
 #[derive(Clone, Debug)]
 pub struct Seis {
     plazos: Vec<Plazo>,
+    /// Los que deciden cuando faltan las medidas que miran éstos.
+    respaldo: Option<Box<Seis>>,
+}
+
+/// Qué medida de las de ahora es la `k` de un archivo de `n`. A los de antes les faltan las cinco de la app, que van
+/// delante de las de otras plazas, y todas las que van detrás.
+fn sitio(n: usize, k: usize) -> usize {
+    match n == DE_ANTES && k >= MEDIDAS - AJENAS {
+        true => k + mas::DE_LA_APP,
+        false => k,
+    }
 }
 
 /// Lee números seguidos de un archivo.
@@ -464,15 +505,30 @@ impl Lector<'_> {
 }
 
 impl Seis {
-    /// Lee cartera_seis.bin. `None` si está cortado, si es de otra versión o si un árbol no termina.
+    /// Lee cartera_seis.bin: unos modelos y, detrás, si hay más, los de respaldo. `None` si está cortado, si es de
+    /// otra versión o si un árbol no termina.
     pub fn lee(datos: &[u8]) -> Option<Self> {
+        let (mut seis, resto) = Self::unos(datos)?;
+        if !resto.is_empty() {
+            let (otros, nada) = Self::unos(resto)?;
+            if !nada.is_empty() {
+                return None;
+            }
+            seis.respaldo = Some(Box::new(otros));
+        }
+        Some(seis)
+    }
+
+    /// Los primeros modelos del archivo y lo que queda detrás. Una medida que el archivo no conoce no pesa.
+    fn unos(datos: &[u8]) -> Option<(Self, &[u8])> {
         let mut l = Lector(datos);
         let con_redes = match &l.trae::<8>()? {
             b"SEIS1\0\0\0" => false,
             b"SEIS2\0\0\0" => true,
             _ => return None,
         };
-        if l.u32()? != MEDIDAS || l.u32()? != PUESTOS {
+        let medidas = l.u32()?;
+        if ![MEDIDAS, DE_ANTES].contains(&medidas) || l.u32()? != PUESTOS {
             return None;
         }
         let mut plazos = Vec::with_capacity(3);
@@ -481,16 +537,17 @@ impl Seis {
                 return None;
             }
             let mut lineal = [0.0; MEDIDAS + 1];
-            for x in &mut lineal {
-                *x = l.f64()?;
+            for k in 0..medidas {
+                lineal[sitio(medidas, k)] = l.f64()?;
             }
+            lineal[MEDIDAS] = l.f64()?;
             let (base, cuantos) = (l.f64()?, l.u32()?);
             let mut arboles = Vec::new();
             for _ in 0..cuantos {
                 let n = l.u32()?;
                 let mut a = Vec::new();
                 for i in 0..n {
-                    let nodo = Nodo {
+                    let mut nodo = Nodo {
                         medida: l.trae::<4>()?[0],
                         corte: l.f32()?,
                         valor: l.f32()?,
@@ -499,12 +556,15 @@ impl Seis {
                     };
                     // los hijos van siempre detrás: así ningún recorrido da vueltas
                     let bien = nodo.medida == HOJA
-                        || usize::from(nodo.medida) < MEDIDAS
+                        || usize::from(nodo.medida) < medidas
                             && [nodo.menor, nodo.mayor]
                                 .iter()
                                 .all(|h| (i + 1..n).contains(&usize::from(*h)));
                     if !bien {
                         return None;
+                    }
+                    if nodo.medida != HOJA {
+                        nodo.medida = sitio(medidas, nodo.medida.into()) as u8;
                     }
                     a.push(nodo);
                 }
@@ -517,7 +577,7 @@ impl Seis {
                 return None;
             }
             let redes = match con_redes {
-                true => Some(Redes::lee(|| l.f32())?),
+                true => Some(Redes::lee(medidas, |k| sitio(medidas, k), || l.f32())?),
                 false => None,
             };
             plazos.push(Plazo {
@@ -528,7 +588,17 @@ impl Seis {
                 redes,
             });
         }
-        l.0.is_empty().then_some(Self { plazos })
+        let respaldo = None;
+        Some((Self { plazos, respaldo }, l.0))
+    }
+
+    /// Los modelos que tienen que decidir con estos datos, y la parte de las elegidas que trae cada cosa nueva: contado,
+    /// interés abierto, minutos y dormidas. Sin respaldo deciden siempre éstos.
+    pub fn quien_decide(&self, series: &[Serie]) -> (&Self, [f64; 4]) {
+        let hay = cobertura(series);
+        let faltan = hay.iter().zip(BASTAN).any(|(hay, basta)| *hay < basta);
+        let otros = self.respaldo.as_deref().filter(|_| faltan);
+        (otros.unwrap_or(self), hay)
     }
 
     /// Cuánto de cada moneda respecto a las demás, sin tamaño: la media de los modelos, cada uno con tantas
@@ -743,14 +813,19 @@ mod tests {
 
     /// Lo mismo con un signo para cada modelo. La red, si la hay, repite la medida tal cual.
     fn archivo_de(k: u8, signo: f64, del_arbol: f64, de_la_red: Option<f32>) -> Vec<u8> {
+        archivo_con(MEDIDAS, k, signo, del_arbol, de_la_red)
+    }
+
+    /// `n`, las medidas que conocía el que lo escribió. Con red, las de ahora.
+    fn archivo_con(n: usize, k: u8, signo: f64, del_arbol: f64, de_la_red: Option<f32>) -> Vec<u8> {
         let mut b = b"SEIS1\0\0\0".to_vec();
         b[4] = if de_la_red.is_some() { b'2' } else { b'1' };
         let u = |b: &mut Vec<u8>, x: u32| b.extend(x.to_le_bytes());
-        u(&mut b, MEDIDAS as u32);
+        u(&mut b, n as u32);
         u(&mut b, PUESTOS as u32);
         for horas in [12, 24, 72] {
             u(&mut b, horas);
-            for i in 0..=MEDIDAS {
+            for i in 0..=n {
                 let x = if i == usize::from(k) { signo } else { 0.0 };
                 b.extend(x.to_le_bytes());
             }
@@ -837,30 +912,83 @@ mod tests {
 
     /// Un modelo que sólo mira la atención en Corea vende la que allí se negocia más de lo suyo normal y compra
     /// la que menos. Sin velas de fuera no hay nada que ordenar.
+    /// Lo que valen en Corea. La 4 negocia otra cosa los tres últimos días. La 6 no cotiza allí.
+    fn corea(m: &Mercado, veces: f64) -> Vec<Vec<Vela>> {
+        let una = |i: usize, k: usize| {
+            let t = HORAS - (VELAS - k) * PASO + PASO - 1;
+            let v = if i == 4 && k + 18 >= VELAS {
+                veces
+            } else {
+                1.0
+            };
+            [m[i][0][t] * 1300.0, m[i][3][t] * v]
+        };
+        let de = |i| if i == 6 { 0 } else { VELAS };
+        (0..m.len())
+            .map(|i| (0..de(i)).map(|k| una(i, k)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn los_modelos_de_antes_se_leen_igual() {
+        let m = mercado();
+        let c = corea(&m, 20.0);
+        let mut s = series(&m);
+        s.iter_mut().zip(&c).for_each(|(s, c)| s.fuera[0] = c);
+        // De las suyas, la 16 es la de siempre y la 48, la tercera de otras plazas.
+        for (antes, ahora) in [(16, 16), (48, POR_FUERA + 2)] {
+            let b = archivo_con(DE_ANTES, antes, 1.0, -1.0, None);
+            let w = Seis::lee(&b).unwrap().objetivo(&s).unwrap();
+            assert!(w.iter().any(|x| x.abs() > 1e-3));
+            let nuevo = archivo_de(ahora as u8, 1.0, -1.0, None);
+            assert_eq!(w, Seis::lee(&nuevo).unwrap().objetivo(&s).unwrap());
+        }
+        let b = archivo_con(DE_ANTES, DE_ANTES as u8, 1.0, 1.0, None);
+        assert!(Seis::lee(&b).is_none(), "una medida que no conocía");
+        let b = archivo_con(DE_ANTES + 1, 16, 1.0, 1.0, None);
+        assert!(Seis::lee(&b).is_none(), "un número de medidas que no es");
+    }
+
+    #[test]
+    fn sin_lo_nuevo_deciden_los_de_respaldo() {
+        let m = mercado();
+        let mut s = series(&m);
+        let (uno, otro) = (archivo(20, 1.0), archivo_con(DE_ANTES, 16, 1.0, 1.0, None));
+        let solo = Seis::lee(&uno).unwrap();
+        assert!(std::ptr::eq(solo.quien_decide(&s).0, &solo), "sin respaldo");
+        let los_dos = Seis::lee(&[&uno[..], &otro].concat()).unwrap();
+        let (deciden, hay) = los_dos.quien_decide(&s);
+        assert_eq!(hay, [0.0; 4]);
+        let respaldo = Seis::lee(&otro).unwrap().objetivo(&s);
+        assert_eq!(deciden.objetivo(&s), respaldo);
+        assert_ne!(los_dos.objetivo(&s), respaldo);
+        // Con todo, los primeros. Si a tres de cada diez les falta el contado, también: no cotizan todas.
+        let hora = [60.0; 12];
+        let dormidas = [[0.5; mas::DORMIDAS]];
+        for (i, s) in s.iter_mut().enumerate() {
+            s.mas.contado = if i % 10 < 3 { &[] } else { &[[1.0; 3]] };
+            (s.mas.abierto, s.mas.dentro) = (&[[1.0; 4]], std::slice::from_ref(&hora));
+            s.mas.dormidas = &dormidas;
+        }
+        assert!(std::ptr::eq(los_dos.quien_decide(&s).0, &los_dos));
+        // Sin los minutos de la última hora en una de cada cuatro, ya no.
+        let floja = [29.0; 12];
+        for s in s.iter_mut().step_by(4) {
+            s.mas.dentro = std::slice::from_ref(&floja);
+        }
+        assert!(!std::ptr::eq(los_dos.quien_decide(&s).0, &los_dos));
+        let tres = [&uno[..], &otro, &otro].concat();
+        assert!(Seis::lee(&tres).is_none(), "sobra un tercero");
+    }
+
     #[test]
     fn mira_otras_plazas() {
         let m = mercado();
         let seis = Seis::lee(&archivo((POR_FUERA + 2) as u8, -1.0)).unwrap();
         let mut s = series(&m);
         assert!(seis.objetivo(&s).is_none());
-        // La 4 negocia otra cosa los tres últimos días. La 6 no cotiza allí.
-        let corea = |veces: f64| -> Vec<Vec<Vela>> {
-            let una = |i: usize, k: usize| {
-                let t = HORAS - (VELAS - k) * PASO + PASO - 1;
-                let v = if i == 4 && k + 18 >= VELAS {
-                    veces
-                } else {
-                    1.0
-                };
-                [m[i][0][t] * 1300.0, m[i][3][t] * v]
-            };
-            let de = |i| if i == 6 { 0 } else { VELAS };
-            (0..m.len())
-                .map(|i| (0..de(i)).map(|k| una(i, k)).collect())
-                .collect()
-        };
         for (veces, signo) in [(20.0, -1.0), (0.05, 1.0)] {
-            let c = corea(veces);
+            let c = corea(&m, veces);
             s.iter_mut().zip(&c).for_each(|(s, c)| s.fuera[0] = c);
             assert!(seis.objetivo(&s).unwrap()[4] * signo > 0.0, "{veces}");
             s[4].fuera[0] = &c[4][1..];

@@ -923,7 +923,7 @@ mod pruebas {
 
     #[test]
     fn con_redes_en_los_tres_plazos_o_en_ninguno() {
-        let redes = Redes::lee(|| Some(1.0));
+        let redes = Redes::lee(MEDIDAS, |k| k, || Some(1.0));
         let sin = escalon(500, 500);
         let con = Modelo {
             redes: redes.clone(),
