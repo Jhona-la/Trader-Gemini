@@ -24,6 +24,8 @@ const RITMO: f32 = 1e-3;
 const CASTIGO: f32 = 1e-3;
 /// Una entrada tipificada no pasa de aquí.
 const EXTREMO: f32 = 6.0;
+/// Ni una medida, ni una etiqueta, ni un número de la red: así ninguna cuenta puede desbordar.
+const TOPE: f32 = 1e3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Redes {
@@ -119,8 +121,8 @@ impl Redes {
         if n == 0 || u32::try_from(n).is_err() || n.checked_mul(MEDIDAS) != Some(x.len()) {
             return Err("se necesita una fila de medidas por etiqueta");
         }
-        if !x.iter().chain(y).all(|v| v.is_finite()) {
-            return Err("medida o etiqueta no finita");
+        if !x.iter().chain(y).all(|v| v.abs() <= TOPE) {
+            return Err("medida o etiqueta fuera de escala");
         }
         let columna = |j: usize| x.iter().skip(j).step_by(MEDIDAS).map(|v| f64::from(*v));
         let media: [f64; MEDIDAS] = std::array::from_fn(|j| columna(j).sum::<f64>() / n as f64);
@@ -144,8 +146,8 @@ impl Redes {
                 .collect::<Result<_, _>>()
         });
         modelo.redes = redes.map_err(|_| "se rompió un entrenamiento")?;
-        if !modelo.redes.iter().flatten().all(|v| v.is_finite()) {
-            return Err("la red no aprendió: salió algo que no es un número");
+        if !modelo.redes.iter().flatten().all(|v| v.abs() <= TOPE) {
+            return Err("la red no aprendió: se le fue un número");
         }
         Ok(modelo)
     }
@@ -208,9 +210,10 @@ impl Redes {
         self.redes.iter().for_each(|p| pon(p));
     }
 
-    /// `trae` da el siguiente número del archivo, o `None` si se acaba o no es un número.
+    /// `trae` da el siguiente número del archivo, o `None` si se acaba.
     pub fn lee(mut trae: impl FnMut() -> Option<f32>) -> Option<Self> {
-        let mut varios = |n: usize| (0..n).map(|_| trae()).collect::<Option<Vec<f32>>>();
+        let mut uno = || trae().filter(|v| v.abs() <= TOPE);
+        let mut varios = |n: usize| (0..n).map(|_| uno()).collect::<Option<Vec<f32>>>();
         let media = varios(MEDIDAS)?.try_into().ok()?;
         let desvio: [f32; MEDIDAS] = varios(MEDIDAS)?.try_into().ok()?;
         let redes = (0..ARRANQUES)
@@ -302,8 +305,25 @@ mod pruebas {
         };
         assert_eq!(lee(&b).as_ref(), Some(&r));
         assert!(lee(&b[..b.len() - 4]).is_none(), "cortado");
-        b[4 * MEDIDAS..][..4].copy_from_slice(&0.0f32.to_le_bytes());
-        assert!(lee(&b).is_none(), "una medida sin desvío");
+        for (donde, malo) in [
+            (MEDIDAS, 0.0f32),
+            (2 * MEDIDAS + B1, f32::MAX),
+            (0, f32::NAN),
+        ] {
+            let mut b = b.clone();
+            b[4 * donde..][..4].copy_from_slice(&malo.to_le_bytes());
+            assert!(lee(&b).is_none(), "{malo} en el sitio {donde}");
+        }
+    }
+
+    /// El último lote puede ser de una fila, y también enseña.
+    #[test]
+    fn una_fila_sola_tambien_ensena() {
+        let nota = |y| {
+            let r = Redes::entrena(&[0.0; MEDIDAS], &[y]).unwrap();
+            r.nota(&[0.0; MEDIDAS])
+        };
+        assert!(nota(100.0) > nota(-100.0));
     }
 
     #[test]
@@ -313,6 +333,8 @@ mod pruebas {
         let mut x = [0.0; MEDIDAS];
         x[3] = f32::NAN;
         assert!(Redes::entrena(&x, &[1.0]).is_err());
-        assert!(Redes::entrena(&[0.0; MEDIDAS], &[f32::INFINITY]).is_err());
+        for y in [f32::INFINITY, 1e21] {
+            assert!(Redes::entrena(&[0.0; MEDIDAS], &[y]).is_err());
+        }
     }
 }

@@ -640,22 +640,18 @@ mod tests {
         let m = mercado();
         let s = series(&m);
         // la forma, sin el tamaño: con un modelo mudo el tope puede apretar distinto
-        let objetivo = |b: Vec<u8>| -> Vec<f64> {
-            let w = Seis::lee(&b).unwrap().objetivo(&s).unwrap();
-            let bruto: f64 = w.iter().map(|x| x.abs()).sum();
-            w.iter().map(|x| x / bruto).collect()
-        };
-        let cerca = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let forma = |b: Vec<u8>| Seis::lee(&b).unwrap().forma(&s);
+        let cerca = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        // entre nueve toca a dos tercios de lo que toca entre seis
+        let entre_nueve = |w: &[f64]| w.iter().map(|x| x * 2.0 / 3.0).collect::<Vec<_>>();
         // Sola, da lo mismo que la recta que mira esa medida: sólo cuenta el orden.
-        let recta = objetivo(archivo_de(16, 1.0, 0.0, None));
-        let red = objetivo(archivo_de(16, 0.0, 0.0, Some(1.0)));
-        assert!(recta.iter().any(|x| *x != 0.0) && cerca(&recta, &red));
+        let recta = forma(archivo_de(16, 1.0, 0.0, None));
+        let red = forma(archivo_de(16, 0.0, 0.0, Some(1.0)));
+        assert!(recta.iter().any(|x| x.abs() > 1e-3) && cerca(&entre_nueve(&recta), &red));
         // Contra la recta y con el mismo peso, se anulan y queda el árbol.
-        let arbol = objetivo(archivo_de(16, 0.0, 1.0, None));
-        assert!(cerca(
-            &arbol,
-            &objetivo(archivo_de(16, 1.0, 1.0, Some(-1.0)))
-        ));
+        let arbol = forma(archivo_de(16, 0.0, 1.0, None));
+        let contra = forma(archivo_de(16, 1.0, 1.0, Some(-1.0)));
+        assert!(cerca(&entre_nueve(&arbol), &contra));
         assert!(!cerca(&arbol, &recta));
         let b = archivo_de(16, 1.0, 1.0, Some(1.0));
         assert!(Seis::lee(&b[..b.len() - 1]).is_none(), "red cortada");

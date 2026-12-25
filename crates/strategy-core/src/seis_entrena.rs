@@ -667,7 +667,8 @@ fn bosque(x: &[f32], y: &[f32], base: f64, hilos: usize) -> Result<Vec<Vec<Nodo>
     Ok(arboles)
 }
 
-/// Escribe un SEIS1 completo en un archivo abierto o en un búfer, en orden 12, 24 y 72 h.
+/// Escribe el archivo completo, SEIS1 o SEIS2 si hay redes, en un archivo abierto o en un búfer, en orden
+/// 12, 24 y 72 h.
 /// Valida y arma todos los bytes antes de la primera escritura al destino.
 pub fn escribe(mut destino: impl Write, plazos: [&Modelo; 3]) -> io::Result<()> {
     let invalido = || io::Error::new(io::ErrorKind::InvalidInput, "modelo incompatible con SEIS");
