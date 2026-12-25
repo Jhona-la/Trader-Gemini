@@ -1087,15 +1087,15 @@ impl UserDataStreamer {
                 && (pierna.is_empty()
                     || pierna == "BOTH"
                     || pierna == if was_long { "LONG" } else { "SHORT" });
+            let posiciones = self.arena.as_ref().and_then(|arena| {
+                let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
+                Some(&arena.coins.get(i)?.positions)
+            });
             let entrada = if !lado_valido {
                 None
             } else if del_nucleo {
                 recibo // Un recibo ambiguo nunca se sustituye por una nueva ocupante.
             } else {
-                let posiciones = self.arena.as_ref().and_then(|arena| {
-                    let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
-                    Some(&arena.coins.get(i)?.positions)
-                });
                 crate::trade_accounting::entrada_de_cierre(
                     posiciones,
                     &update.symbol,
@@ -1106,6 +1106,23 @@ impl UserDataStreamer {
             };
             let entry_price = entrada.map_or(0.0, |e| e.precio);
             let qty = update.last_filled_qty;
+            // La conciliación de cada minuto ya descontó de la ranura los trozos anteriores de esta orden. Si es
+            // la única abierta de su lado, basta con que quepa este trozo. En lo demás manda el acumulado.
+            let unica = !del_nucleo
+                && entrada.and_then(|e| e.reserva).zip(posiciones).is_some_and(
+                    |((ranura, generacion), p)| {
+                        let mut abiertas = p.slots().into_iter().enumerate().filter(|(_, s)| {
+                            s.is_open() && s.is_long.load(Ordering::Relaxed) == was_long
+                        });
+                        matches!((abiertas.next(), abiertas.next()), (Some((i, s)), None)
+                            if i == ranura && s.generation.load(Ordering::Acquire) == generacion)
+                    },
+                );
+            let a_cubrir = if unica {
+                qty
+            } else {
+                update.cumulative_filled_qty
+            };
             // D-701: fuente única del PnL bruto. La fórmula que había aquí
             // —`(entrada − salida)·qty·signo` con `signo = +1` para el largo—
             // invertía el signo en AMBAS direcciones: cada TP se apuntaba como
@@ -1161,7 +1178,7 @@ impl UserDataStreamer {
                 activo_comision,
                 cambio,
                 comision_entrada_usdt: entrada
-                    .filter(|e| update.cumulative_filled_qty <= e.cantidad)
+                    .filter(|e| a_cubrir <= e.cantidad)
                     .and_then(|e| e.prorrata(qty)),
                 trigger,
                 slippage_bps,
