@@ -67,6 +67,7 @@ async fn f1_105_local_registry_fallback_resolves_when_present() {
     assert_eq!(filter.step_size, 0.005);
     assert_eq!(filter.tick_size, 0.001);
     assert_eq!(filter.min_notional, 15.0);
+    assert!(filter.minimo_publicado_en.is_none());
 }
 
 #[test]
@@ -75,6 +76,7 @@ fn f1_105_symbol_filter_min_notional_preservation() {
         step_size: 0.001,
         tick_size: 0.01,
         min_notional: 100.0, // BTCUSDT real min_notional
+        minimo_publicado_en: Some(std::time::Instant::now()),
     };
     assert_eq!(sf.min_notional, 100.0);
     assert!(sf.min_notional.is_finite() && sf.min_notional > 0.0);

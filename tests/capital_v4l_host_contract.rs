@@ -67,6 +67,7 @@ struct Servidor {
     /// Cantidad ejecutada que devuelve la consulta (GET) de una orden.
     ejecutada_get: Mutex<String>,
     estado_get: Mutex<String>,
+    autocruce_ioc: Mutex<Option<&'static str>>,
     /// Rechazo firme del POST de la orden de apertura (400 con codigo).
     rechazar_post: AtomicBool,
     /// ACK perdido: el POST de la orden llega y la conexion se cierra sin respuesta.
@@ -205,7 +206,10 @@ async fn servir(listener: tokio::net::TcpListener, s: Arc<Servidor>) {
                     }
                     let cuerpo = match p.params.get("timeInForce").map(String::as_str) {
                         Some("GTX") => orden_json(&p, "NEW", "0"),
-                        Some("IOC") => orden_json(&p, "FILLED", "0.010"),
+                        Some("IOC") => match *s.autocruce_ioc.lock().unwrap() {
+                            Some(cantidad) => orden_json(&p, "EXPIRED_IN_MATCH", cantidad),
+                            None => orden_json(&p, "FILLED", "0.010"),
+                        },
                         _ => orden_json(&p, "FILLED", p.params.get("quantity").map(String::as_str).unwrap_or("0.010")),
                     };
                     responder(socket, ok, cuerpo).await
@@ -640,6 +644,86 @@ async fn v4n_compromisos_cruzan_la_cota_retirada_con_debito_vivo() {
     let tras_cierre = m.compromisos();
     assert!(tras_cierre.iter().all(|t| t.reserva != Some(viva)), "limpieza al cerrar: quedan testigos de la reserva cerrada {tras_cierre:?}");
     println!("v4n_compromisos: {enviados} compromisos (cota vieja {COTA_RETIRADA_EN_L}), {} retenidos del debito vivo, {} tras cerrarlo", retenidos.len(), tras_cierre.len());
+}
+
+#[tokio::test]
+async fn arranque_autocruce_maker_en_flujo_y_consulta_sin_reenvio() {
+    let m = montaje().await;
+    let r = m.reserva_real(0);
+    let _liquidacion = adquirir(&r).await;
+    let id = "cL_en_libro";
+    m.arena.config.entry_publication_gate.lock().unwrap()
+        .vincular_orden_con_cantidad(r.clave(), id, 0.01);
+    let registro = m.ejecutor.registry();
+    registro.register_intent(id, SIMBOLO, "BUY", "BOTH", "LIMIT", 0.01, 900);
+    let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
+        m.ejecutor.client().clone(), Arc::clone(&registro),
+    ).with_arena(Arc::clone(&m.arena));
+    let aviso = br#"{"e":"ORDER_TRADE_UPDATE","E":1000,"o":{"s":"BTCUSDT","c":"cL_en_libro",
+        "S":"BUY","o":"LIMIT","f":"GTC","q":"0.01","ps":"BOTH","i":4242,"T":1000,
+        "x":"EXPIRED","X":"EXPIRED_IN_MATCH","V":"EXPIRE_MAKER","er":"1","l":"0","z":"0"}}"#;
+    flujo.dispatch(aviso);
+    assert_eq!(registro.get_status(id), Some(execution_engine::OrderStatus::Expired));
+    *m.servidor.estado_get.lock().unwrap() = "EXPIRED_IN_MATCH".into();
+    *m.servidor.ejecutada_get.lock().unwrap() = "0".into();
+    let resultado = quantum_engine::host_oms::resolver_resultado_de_entrada(
+        Ok(()), &m.sesion, &m.token, &m.arena, &m.ejecutor, &r, id, 0.01, PLAZO,
+    ).await;
+    assert_eq!(resultado, DesenlaceDeEntrada::Revertida);
+    flujo.dispatch(aviso);
+    assert!(!quantum_engine::host_oms::revertir_entrada(&m.arena, &r));
+    assert_eq!((m.reservado(), m.arena.used_margin.load(Ordering::Relaxed)), (0.0, 0.0));
+    assert!(!EntrySettlement::release_for(&r));
+    assert_eq!(m.servidor.aperturas(), 0);
+    assert_eq!(m.servidor.contar("GET", "/fapi/v1/order"), 1);
+}
+
+#[tokio::test]
+async fn arranque_autocruce_ioc_devuelve_solo_su_reserva_una_vez() {
+    let m = montaje().await;
+    let otra = m.reserva_real(1);
+    otra.confirm(&m.arena).unwrap();
+    let anterior = (m.arena.used_margin.load(Ordering::Relaxed), m.reservado());
+    let r = m.reserva_real(0);
+    let _liquidacion = adquirir(&r).await;
+    *m.servidor.autocruce_ioc.lock().unwrap() = Some("0");
+    let id = "cL_autocruce";
+    let orden = pedido(EntryRoute::Ioc { price: 101.0 }, id);
+    let res = m.sesion.dispatch_entry_reservada(
+        &m.token, m.ejecutor.as_ref(), &orden, &m.arena, Some(r.clave()),
+    ).await;
+    assert!(res.as_ref().is_err_and(|e| e.contains("IOC_UNFILLED") && e.contains("EXPIRED_IN_MATCH")));
+    assert_eq!(m.ejecutor.registry().get_status(id), Some(execution_engine::OrderStatus::Expired));
+    for esperado in [DesenlaceDeEntrada::Revertida, DesenlaceDeEntrada::ReversionImposible] {
+        let resultado = quantum_engine::host_oms::resolver_resultado_de_entrada(
+            res.clone(), &m.sesion, &m.token, &m.arena, &m.ejecutor, &r, id, 0.01, PLAZO,
+        ).await;
+        assert_eq!(resultado, esperado);
+        assert_eq!((m.arena.used_margin.load(Ordering::Relaxed), m.reservado()), anterior);
+        assert!(!m.arena.coins[0].positions.get_slot(0).is_open());
+        assert!(m.arena.coins[0].positions.get_slot(1).is_open());
+        assert!(!EntrySettlement::release_for(&r));
+    }
+    assert_eq!(m.servidor.aperturas(), 1);
+}
+
+#[tokio::test]
+async fn arranque_autocruce_parcial_conserva_lo_ejecutado() {
+    let m = montaje().await;
+    let r = m.reserva_real(0);
+    let _liquidacion = adquirir(&r).await;
+    *m.servidor.autocruce_ioc.lock().unwrap() = Some("0.004");
+    let id = "cL_autocruce_parcial";
+    let orden = pedido(EntryRoute::Ioc { price: 101.0 }, id);
+    let res = m.sesion.dispatch_entry_reservada(
+        &m.token, m.ejecutor.as_ref(), &orden, &m.arena, Some(r.clave()),
+    ).await;
+    let resultado = quantum_engine::host_oms::resolver_resultado_de_entrada(
+        res, &m.sesion, &m.token, &m.arena, &m.ejecutor, &r, id, 0.01, PLAZO,
+    ).await;
+    assert_eq!(resultado, DesenlaceDeEntrada::Confirmada { ejecutada: 0.004, envio_ambiguo: false });
+    assert!((m.arena.used_margin.load(Ordering::Relaxed) - 4.0).abs() < 1e-12);
+    assert!(EntrySettlement::release_for(&r));
 }
 
 /// L-A1H (matriz :38). Flujo de resultado del HOST (`resolver_resultado_de_entrada`) con reserva

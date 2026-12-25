@@ -106,6 +106,8 @@ pub struct SymbolFilter {
     pub step_size: f64,
     pub tick_size: f64,
     pub min_notional: f64,
+    /// Instante de lectura de MIN_NOTIONAL. None si se usó el registro o la reserva local.
+    pub minimo_publicado_en: Option<std::time::Instant>,
 }
 
 /// F1-105: lo que dura la caché negativa de un símbolo. N33 (CL-197): también
@@ -136,6 +138,7 @@ impl Default for SymbolFilter {
             step_size: 0.001,
             tick_size: 0.1,
             min_notional: 5.0,
+            minimo_publicado_en: None,
         }
     }
 }
@@ -2751,6 +2754,18 @@ impl OrderExecutor {
     fn filtros_de_exchange_info(
         texto: &str,
     ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
+        Self::filtros_con_minimo_local(texto, |simbolo| {
+            quantum_arena::symbol_registry::try_index(simbolo)
+                .and_then(quantum_arena::symbol_registry::try_spec)
+                .map(|spec| spec.min_notional)
+        })
+    }
+
+    fn filtros_con_minimo_local(
+        texto: &str,
+        minimo_local: impl Fn(&str) -> Option<f64>,
+    ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
+        let lectura = std::time::Instant::now();
         let mut map = std::collections::HashMap::new();
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(texto) {
             if let Some(symbols) = json["symbols"].as_array() {
@@ -2786,12 +2801,13 @@ impl OrderExecutor {
                                         }
                                     }
                                     Some("MIN_NOTIONAL") => {
-                                        if let Some(n) = f["notional"].as_str() {
-                                            if let Ok(v) = n.parse::<f64>() {
-                                                if v.is_finite() && v > 0.0 {
-                                                    filter.min_notional = v;
-                                                }
-                                            }
+                                        let dato = &f["notional"];
+                                        if let Some(v) = dato.as_f64()
+                                            .or_else(|| dato.as_str()?.parse().ok())
+                                            .filter(|v| v.is_finite() && *v > 0.0)
+                                        {
+                                            filter.min_notional = v;
+                                            filter.minimo_publicado_en = Some(lectura);
                                         }
                                     }
                                     _ => {}
@@ -2799,15 +2815,9 @@ impl OrderExecutor {
                             }
                         }
                         if step_ok && tick_ok {
-                            // F1-105: Si min_notional no vino o no parseó de exchangeInfo,
-                            // consultar el registro de símbolos local si tiene spec válido
-                            if filter.min_notional == 5.0 {
-                                if let Some(cid) = quantum_arena::symbol_registry::try_index(sym) {
-                                    if let Some(spec) = quantum_arena::symbol_registry::try_spec(cid) {
-                                        if spec.min_notional.is_finite() && spec.min_notional > 0.0 {
-                                            filter.min_notional = spec.min_notional;
-                                        }
-                                    }
+                            if filter.minimo_publicado_en.is_none() {
+                                if let Some(v) = minimo_local(sym).filter(|v| v.is_finite() && *v > 0.0) {
+                                    filter.min_notional = v;
                                 }
                             }
                             map.insert(sym.to_string(), filter);
@@ -2861,6 +2871,7 @@ impl OrderExecutor {
                                     step_size: spec.step_size,
                                     tick_size: spec.tick_size,
                                     min_notional: spec.min_notional,
+                                    minimo_publicado_en: None,
                                 });
                             }
                         }
@@ -2915,6 +2926,7 @@ impl OrderExecutor {
                         step_size: spec.step_size,
                         tick_size: spec.tick_size,
                         min_notional: spec.min_notional,
+                        minimo_publicado_en: None,
                     });
                 }
             }
@@ -7022,6 +7034,51 @@ pub(crate) mod tests_n20 {
         assert!(!c.contains("check_exit_rate_limits("), "sin el tramo del 80 %");
     }
 
+    fn filtro_con_minimo(dato: Option<&str>, local: f64) -> SymbolFilter {
+        let mut filtros = vec![
+            serde_json::json!({"filterType":"LOT_SIZE","stepSize":"1"}),
+            serde_json::json!({"filterType":"PRICE_FILTER","tickSize":"0.1"}),
+        ];
+        if let Some(valor) = dato {
+            filtros.push(serde_json::json!({"filterType":"MIN_NOTIONAL","notional":valor}));
+        }
+        let texto = serde_json::json!({"symbols":[{"symbol":"X","filters":filtros}]}).to_string();
+        OrderExecutor::filtros_con_minimo_local(&texto, |_| Some(local)).unwrap()["X"]
+    }
+
+    #[test]
+    fn arranque_minimo_publicado_prevalece_sobre_ambas_copias() {
+        for local in [3.0, 10.0] {
+            for (dato, valor, piso) in [("5", 5.0, 5.0), ("7", 7.0, 7.0), ("3", 3.0, 5.0)] {
+                let f = filtro_con_minimo(Some(dato), local);
+                assert!(f.minimo_publicado_en.is_some());
+                assert_eq!(f.min_notional, valor);
+                assert_eq!(risk_engine::capital_regime::effective_min_notional(f.min_notional), piso);
+            }
+        }
+    }
+
+    #[test]
+    fn arranque_minimo_ausente_o_ilegible_conserva_el_origen_local() {
+        for (local, piso) in [(3.0, 5.0), (10.0, 10.0)] {
+            for dato in [None, Some("ilegible")] {
+                let f = filtro_con_minimo(dato, local);
+                assert!(f.minimo_publicado_en.is_none());
+                assert_eq!(f.min_notional, local);
+                assert_eq!(risk_engine::capital_regime::effective_min_notional(f.min_notional), piso);
+            }
+        }
+    }
+
+    #[test]
+    fn arranque_minimo_de_reserva_no_se_presenta_como_publicado() {
+        for dato in ["0", "-1", "NaN", "inf"] {
+            let f = filtro_con_minimo(Some(dato), f64::NAN);
+            assert_eq!(f.min_notional, 5.0);
+            assert!(f.minimo_publicado_en.is_none());
+        }
+    }
+
     /// RED antes de CL-185: una respuesta 2xx sin filtros utilizables (hasta
     /// CL-203 el cliente devolvía Ok con «TEXT_ERR…» si no pudo leer el
     /// cuerpo) era un mapa vacío, y get_symbol_filter lo guardaba encima de
@@ -7096,7 +7153,7 @@ pub(crate) mod tests_n20 {
         let ex = ex();
         ex.symbol_filters.store(Arc::new(std::collections::HashMap::from([(
             "CL186OTROUSDT".to_string(),
-            SymbolFilter { step_size: 1.0, tick_size: 0.01, min_notional: 5.0 },
+            SymbolFilter { step_size: 1.0, tick_size: 0.01, ..Default::default() },
         )])));
         // El 418 rechaza la descarga sin red (CL-184).
         ex.handle_rate_limit_error("HTTP_418_IP_BANNED retry_after=300");
@@ -7389,7 +7446,7 @@ pub(crate) mod tests_n20 {
         let ex = ex();
         ex.symbol_filters.store(Arc::new(std::collections::HashMap::from([(
             "CL195OTROUSDT".to_string(),
-            SymbolFilter { step_size: 1.0, tick_size: 0.01, min_notional: 5.0 },
+            SymbolFilter { step_size: 1.0, tick_size: 0.01, ..Default::default() },
         )])));
         ex.handle_rate_limit_error("HTTP_418_IP_BANNED retry_after=300");
         let r = ex.get_symbol_filter("CL195SINSPECUSDT").now_or_never();
@@ -8905,7 +8962,7 @@ mod tests_lote18 {
             SymbolFilter {
                 step_size: 0.001,
                 tick_size: 0.1,
-                min_notional: 5.0,
+                ..Default::default()
             },
         );
         ex.symbol_filters.store(Arc::new(filtros));
