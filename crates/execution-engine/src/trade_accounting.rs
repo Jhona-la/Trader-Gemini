@@ -671,6 +671,15 @@ fn elegir_entrada(
         .or_else(diario)
 }
 
+/// La única posición abierta de ese lado, tal como la lleva el núcleo. Si no está o hay dos, nada: el diario
+/// podría traer una que ya se cerró, y Kelly aprendería el resultado de otra.
+pub fn entrada_abierta(
+    posiciones: &quantum_arena::PositionManager,
+    largo: bool,
+) -> Option<EntradaCierre> {
+    elegir_entrada(Some(posiciones), largo, u64::MAX, None, || None)
+}
+
 pub fn entrada_de_cierre(
     posiciones: Option<&quantum_arena::PositionManager>,
     simbolo: &str,
@@ -855,6 +864,31 @@ mod tests {
         assert_eq!(e.precio, 100.0);
         assert_eq!(e.prorrata(1.0), None); // El diario antiguo no prueba la comisión.
         assert!(diario(filas, 4).is_none());
+    }
+
+    /// Una salida de emergencia enseña con la posición que hay abierta o no enseña.
+    #[test]
+    fn cuentas_la_emergencia_no_toma_una_que_ya_se_cerro() {
+        let p = quantum_arena::PositionManager::default();
+        p.slot_0
+            .open(true, 60_000.0, 0.002, 10.0, 5, 61_000.0, 59_000.0);
+        let _ = p.slot_0.close_with_fee();
+        assert!(entrada_abierta(&p, true).is_none());
+        // Abierta un segundo por delante del reloj del PC: es la que hay.
+        p.slot_1.open(
+            true,
+            59_000.0,
+            0.002,
+            10.0,
+            u64::MAX - 1,
+            60_000.0,
+            58_000.0,
+        );
+        assert_eq!(entrada_abierta(&p, true).unwrap().precio, 59_000.0);
+        assert!(entrada_abierta(&p, false).is_none());
+        p.slot_2
+            .open(true, 58_000.0, 0.002, 10.0, 7, 60_000.0, 57_000.0);
+        assert!(entrada_abierta(&p, true).is_none());
     }
 
     #[test]

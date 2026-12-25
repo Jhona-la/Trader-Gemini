@@ -2464,28 +2464,16 @@ fn recover_position_context(symbol: &str, is_long: bool) -> Option<RecoveredCont
     })
 }
 
-/// B3.8 — compacta data/{demo|prod}/position_journal.jsonl al ÚLTIMO registro por
-/// (símbolo, lado) — lo único que `recover_position_context` consulta. Sin
-/// esto el diario crece sin cota y cada reconexión re-lee todo el historial.
-/// Umbral conservador: compactar sólo cuando supera 500 líneas. Escritura
-/// atómica (tmp + rename); líneas corruptas se descartan en la compactación
-/// (la lectura ya era tolerante línea a línea).
 /// La entrada que va a cerrar una salida de emergencia, buscada antes de mandarla: la orden se la lleva y el
-/// aviso de Binance enseña el resultado de verdad. Sin ella Kelly no veía estas salidas, que suelen perder.
+/// aviso de Binance enseña el resultado de verdad. Sin ella Kelly no veía estas salidas, que suelen perder. Si el
+/// núcleo ya soltó la posición, no enseña.
 fn entrada_de_emergencia(
     arena: &quantum_arena::GlobalArena,
     symbol: &str,
     was_long: bool,
 ) -> Option<execution_engine::trade_accounting::EntradaCierre> {
-    let moneda = quantum_arena::symbol_registry::try_index(symbol).and_then(|i| arena.coins.get(i));
-    // Sin hora límite: se cierra lo que hay ahora, y con el reloj del PC atrasado se cogía la entrada anterior.
-    execution_engine::trade_accounting::entrada_de_cierre(
-        moneda.map(|c| &c.positions),
-        symbol,
-        was_long,
-        u64::MAX,
-        "",
-    )
+    let i = quantum_arena::symbol_registry::try_index(symbol)?;
+    execution_engine::trade_accounting::entrada_abierta(&arena.coins.get(i)?.positions, was_long)
 }
 
 /// Manda la orden de una salida de emergencia con su entrada, si se sabe cuál es.
@@ -2565,6 +2553,12 @@ fn record_emergency_close(
     );
 }
 
+/// B3.8 — compacta data/{demo|prod}/position_journal.jsonl al ÚLTIMO registro por
+/// (símbolo, lado) — lo único que `recover_position_context` consulta. Sin
+/// esto el diario crece sin cota y cada reconexión re-lee todo el historial.
+/// Umbral conservador: compactar sólo cuando supera 500 líneas. Escritura
+/// atómica (tmp + rename); líneas corruptas se descartan en la compactación
+/// (la lectura ya era tolerante línea a línea).
 fn compact_position_journal() {
     // PARCHE r1: drenar el escritor de fondo antes de leer, para no compactar
     // por encima de líneas aún pendientes en el canal.
