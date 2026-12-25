@@ -6,8 +6,9 @@ use strategy_core::plazas::{coinbase, se_mira, upbit};
 
 /// Una petición a la vez en cada plaza, y por debajo de las diez por segundo que admiten.
 const TURNO: Duration = Duration::from_millis(150);
-/// Lo que se la deja en paz cuando dice basta, o más si ella pide más.
+/// Lo que se la deja en paz cuando dice basta, o más si ella pide más, hasta un día.
 const CASTIGO: Duration = Duration::from_secs(600);
+const UN_DIA: Duration = Duration::from_secs(86_400);
 /// Se las pregunta mientras contesta Binance. Cuando Binance acaba, sólo se las espera esto: lo que no llegue se pide
 /// en el siguiente reparto.
 pub(super) const PACIENCIA: Duration = Duration::from_secs(30);
@@ -63,7 +64,7 @@ impl Plazas {
             let pide = pide
                 .and_then(|h| h.to_str().ok()?.trim().parse().ok())
                 .map(Duration::from_secs);
-            cola.proxima = Instant::now() + CASTIGO.max(pide.unwrap_or_default());
+            cola.proxima = Instant::now() + pide.unwrap_or_default().clamp(CASTIGO, UN_DIA);
         }
         if estado != 200 {
             return Err(format!("HTTP {estado}"));
@@ -83,7 +84,7 @@ impl Plazas {
             return Ok(Velas::new());
         };
         let mut cola = self.colas[plaza].lock().await;
-        let vieja = |(t, _): &(Instant, _)| t.elapsed() > Duration::from_secs(86_400);
+        let vieja = |(t, _): &(Instant, _)| t.elapsed() > UN_DIA;
         if cola.mercados.as_ref().is_none_or(vieja) {
             let lista = self
                 .pide(&mut cola, plaza, ["/market/all", "/products"][plaza])
@@ -202,6 +203,8 @@ fn ordena(plaza: usize, mut velas: Velas, veces: f64, desde: u64, hasta: u64) ->
 /// Lo que se guarda de una moneda en una plaza: lo que ha llegado y, en fila, lo que miran los modelos.
 #[derive(Default)]
 pub(super) struct DeFuera {
+    /// La última vez no contestó bien: se la deja para el final, que cinco así seguidas callan a la plaza.
+    pub(super) fallo: bool,
     llegadas: BTreeMap<u64, Vela>,
     pub(super) fila: Vec<Vela>,
 }
@@ -236,7 +239,8 @@ impl DeFuera {
     }
 }
 
-/// Lo que hay que pedir a una plaza y desde cuándo. Si la vez anterior no dio tiempo a todas, primero las atrasadas.
+/// Lo que hay que pedir a una plaza y desde cuándo. Si la vez anterior no dio tiempo a todas, primero las atrasadas, y al
+/// final las que fallaron.
 pub(super) fn faltan(
     nombres: &[String],
     plaza: usize,
@@ -244,33 +248,61 @@ pub(super) fn faltan(
     cache: &Mapa<Historia>,
 ) -> Vec<(String, u64)> {
     let nada = DeFuera::default();
-    let desde = |s| (cache.get(s).map_or(&nada, |h| &h.fuera[plaza])).desde(corte);
-    let mut v: Vec<_> = nombres.iter().map(|s| (s.clone(), desde(s))).collect();
-    v.sort_by_key(|x| x.1);
+    let de = |s: &String| cache.get(s).map_or(&nada, |h| &h.fuera[plaza]);
+    let mut v: Vec<_> = nombres.iter().map(|s| (s, de(s))).collect();
+    v.sort_by_key(|(_, d)| (d.fallo, d.desde(corte)));
+    v.into_iter()
+        .map(|(s, d)| (s.clone(), d.desde(corte)))
+        .collect()
+}
+
+/// Lo que cabe en cada petición. En Upbit, lo último primero: con esa página ya se puede decidir.
+fn trozos(plaza: usize, desde: u64, hasta: u64) -> Vec<(u64, u64)> {
+    let cabe = [PAGINA_UPBIT * PERIODO, PAGINA_COINBASE][plaza];
+    let (mut v, mut a, mut z) = (Vec::new(), desde, hasta);
+    while a < z {
+        if plaza == 0 {
+            let corta = z.saturating_sub(cabe).max(a);
+            v.push((corta, z));
+            z = corta;
+        } else {
+            let corta = (a + cabe).min(z);
+            v.push((a, corta));
+            a = corta;
+        }
+    }
     v
 }
 
-/// Pide las velas de una plaza para estas monedas y las va dejando en `hay`, por si se la corta a medias. Lo que falla
-/// se queda como estaba.
+/// Una moneda, lo que ha llegado de ella y si alguna petición falló.
+pub(super) type Llegada = (String, Velas, bool);
+
+/// Pide las velas de una plaza para estas monedas y las va dejando en `hay` página a página, por si se la corta a medias.
 pub(super) async fn trae(
     b: &impl Bolsa,
     plaza: usize,
     faltan: Vec<(String, u64)>,
     corte: u64,
-    hay: &mut Vec<(String, Velas)>,
+    hay: &mut Vec<Llegada>,
 ) {
     let mut fallos = 0;
     for (s, desde) in faltan {
         if fallos >= 5 {
             break;
         }
-        match b.fuera(plaza, &s, desde, corte).await {
-            Ok(v) => hay.push((s, v)),
-            Err(e) => {
-                fallos += 1;
-                eprintln!("{} {s}: {e}", NOMBRES[plaza]);
+        hay.push((s, Velas::new(), false));
+        let (s, velas, fallo) = hay.last_mut().expect("recién puesta");
+        for (a, z) in trozos(plaza, desde, corte) {
+            match b.fuera(plaza, s, a, z).await {
+                Ok(v) => velas.extend(v),
+                Err(e) => {
+                    *fallo = true;
+                    eprintln!("{} {s}: {e}", NOMBRES[plaza]);
+                    break;
+                }
             }
         }
+        fallos = if *fallo { fallos + 1 } else { 0 };
     }
 }
 
@@ -281,6 +313,21 @@ mod pruebas {
 
     /// 20 de diciembre de 2026 a las 00:00 UTC, hora de decidir.
     const T: u64 = 1_797_724_800_000;
+
+    #[test]
+    fn los_trozos_cubren_lo_pedido_sin_repetir_ni_saltar() {
+        let desde = T - VELAS as u64 * PERIODO;
+        for plaza in 0..PLAZAS {
+            let mut v = trozos(plaza, desde, T);
+            // Uno por petición, y en Upbit primero el que acaba ahora
+            assert!(v.iter().all(|&(a, z)| rutas(plaza, "X", a, z).len() == 1));
+            assert_eq!(v[0].1 == T, plaza == 0);
+            v.sort();
+            assert_eq!((v[0].0, v[v.len() - 1].1), (desde, T));
+            assert!(v.windows(2).all(|p| p[0].1 == p[1].0));
+        }
+        assert!(trozos(0, T, T).is_empty() && trozos(1, T, T).is_empty());
+    }
 
     #[test]
     fn upbit_da_la_que_cerro_y_no_la_que_esta_abierta() {

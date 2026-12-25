@@ -665,6 +665,8 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         // (catálogo completo), así que consume el peso sin símbolo.
         fila(Get, "/fapi/v1/assetIndex", ConSimbolo, verificado(1, 0)),
         fila(Get, "/fapi/v1/assetIndex", SinSimbolo, verificado(10, 0)),
+        // «5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25)». Siempre con símbolo.
+        fila(Get, "/fapi/v1/userTrades", Unico, verificado(5, 0)),
     ]
 };
 

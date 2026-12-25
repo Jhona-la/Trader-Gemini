@@ -35,6 +35,7 @@
 | `/fapi/v1/positionSide/dual` | GET 30 ✔ / POST 1 ✔ (antes figuraba 1 para los dos) | Modo hedge (arranque, OmsSession::refresh cada 60 s, aplanado) | ensure_hedge_mode, fetch_hedge_mode |
 | `/fapi/v1/assetIndex` | GET | 1 con símbolo / 10 sin él ✔ (doc oficial USD-M Market Data, consultada 2026-12-02) | Índice de colateral Multi-Assets Mode (CARTERA-1, F1 sombra; HTTP 200 con 27 entradas en Testnet 2026-12-01) | executor.rs obtener_asset_index |
 | `/fapi/v3/positionRisk` | GET | 5 ✔ | [Vigilante y ADL](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), sustituye su lectura V2 | executor.rs posiciones_vigilante |
+| `/fapi/v1/userTrades` | GET | 5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25) | [Lo comprado y vendido de una moneda](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), con su comisión: lo que costó cada reparto de la cartera, cada cuatro horas y siempre con `symbol` | cartera_viva/apunte.rs |
 
 ### Corte F0 de A4: comportamiento instalado frente a candidato
 

@@ -12,7 +12,6 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 libloading = "0.8"
 memmap2 = "0.9"
-rkyv = { version = "0.7", features = ["validation"] }
 walkdir = "2.5"
 tempfile = "3.10"
 tokio = { version = "1.37.0", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }

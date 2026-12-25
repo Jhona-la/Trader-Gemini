@@ -51,6 +51,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod apunte;
 mod fuera;
 
 type Resultado<T> = Result<T, String>;
@@ -81,6 +82,7 @@ const ABIERTAS: &str = "/fapi/v1/openOrders";
 const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
 const APALANCAMIENTO: &str = "/fapi/v1/leverage";
+const TRATOS: &str = "/fapi/v1/userTrades";
 
 /// La referencia opcional es (día UTC desde Unix, patrimonio USDT al abrir ese día).
 /// Sólo se utiliza si no existe referencia persistida para ese día.
@@ -229,6 +231,15 @@ trait Bolsa: Send + Sync + 'static {
     /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
+    /// Lo comprado y vendido de una moneda entre dos horas, las dos incluidas.
+    fn tratos(
+        &self,
+        _simbolo: &str,
+        _desde: u64,
+        _hasta: u64,
+    ) -> impl Future<Output = Resultado<Value>> + Send {
+        async { Ok(Value::Array(Vec::new())) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -633,17 +644,18 @@ fn mira_fuera(
     nombres: &[String],
     corte: u64,
     cache: &mut Mapa<Historia>,
-    llegan: [Vec<(String, fuera::Velas)>; PLAZAS],
+    llegan: [Vec<fuera::Llegada>; PLAZAS],
 ) {
     for (p, llegan) in llegan.into_iter().enumerate() {
         println!(
             "{} {} monedas con velas nuevas, {} preguntadas",
             fuera::NOMBRES[p].to_uppercase(),
-            llegan.iter().filter(|(_, v)| !v.is_empty()).count(),
+            llegan.iter().filter(|(_, v, _)| !v.is_empty()).count(),
             llegan.len()
         );
-        for (s, velas) in llegan {
+        for (s, velas, fallo) in llegan {
             if let Some(h) = cache.get_mut(&s) {
+                h.fuera[p].fallo = fallo;
                 h.fuera[p].pon(velas);
             }
         }
@@ -685,7 +697,7 @@ async fn calcular(
     let fin = ultima + HORA_MS;
     let [kr, us] = [0, 1].map(|p| fuera::faltan(&nombres, p, fin, cache));
     let (mut corea, mut eeuu) = (Vec::new(), Vec::new());
-    let nombres = {
+    let nombres: Resultado<Vec<String>> = {
         let plazas = async {
             tokio::join!(
                 fuera::trae(b, 0, kr, fin, &mut corea),
@@ -695,15 +707,18 @@ async fn calcular(
         let aqui = de_binance(b, nombres, &reglas, &libros, ultima, cache);
         tokio::pin!(plazas, aqui);
         tokio::select! {
-            _ = &mut plazas => aqui.await?,
+            _ = &mut plazas => aqui.await,
             r = &mut aqui => {
-                let nombres = r?;
-                let _ = tokio::time::timeout(fuera::PACIENCIA, plazas).await;
-                nombres
+                if r.is_ok() {
+                    let _ = tokio::time::timeout(fuera::PACIENCIA, plazas).await;
+                }
+                r
             }
         }
     };
-    mira_fuera(&nombres, fin, cache, [corea, eeuu]);
+    // Aunque Binance falle, lo que han contestado las plazas vale para el intento siguiente
+    mira_fuera(nombres.as_deref().unwrap_or(&[]), fin, cache, [corea, eeuu]);
+    let nombres = nombres?;
     if corte(b.ahora()) != ultima {
         return Err("corte vencido".into());
     }
@@ -1933,6 +1948,17 @@ impl Bolsa for Testnet {
         }
         r
     }
+
+    async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
+        let consulta = format!(
+            "symbol={}&startTime={desde}&endTime={hasta}&limit=1000",
+            codificar(simbolo)
+        );
+        let mut p = Peticion::privada(Metodo::Get, TRATOS, consulta)?;
+        // Sólo es para la cuenta de después: espera a que haya sitio y no se lo quita a ninguna orden
+        p.prioridad = CallPriority::Batch;
+        serde_json::from_str(&self.leer(p).await?).map_err(|_| "userTrades ilegible".into())
+    }
 }
 
 // --- Una sola petición en vuelo por identificador. El diario precede a cada POST. ---
@@ -2558,6 +2584,9 @@ async fn vigilar<B: Bolsa>(
     let mut consultar_abiertas = Instant::now();
     let mut iniciada = false;
     let mut contar = Instant::now();
+    let mut tramo: Option<apunte::Tramo> = None;
+    let mut apuntes = JoinSet::<Resultado<()>>::new();
+    let detalle = config.estado.with_file_name("detalle.jsonl");
     let mut hora_valida = true;
     let mut catalogo_valido = false;
     let mut pulso = tokio::time::interval(Duration::from_secs(1));
@@ -2592,6 +2621,9 @@ async fn vigilar<B: Bolsa>(
             match resultado {
                 Ok(o) => {
                     println!("OBJETIVO {}", o.linea());
+                    if let Some(t) = &mut tramo {
+                        t.mira(&o);
+                    }
                     objetivo = Some(o);
                 }
                 Err(e) => {
@@ -2614,6 +2646,7 @@ async fn vigilar<B: Bolsa>(
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
             objetivo = None;
+            contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
             reintentar = Instant::now();
         }
@@ -2693,11 +2726,29 @@ async fn vigilar<B: Bolsa>(
                     c.patrimonio,
                     c.posiciones.len()
                 );
+                if tramo.as_ref().is_none_or(|t| t.vencido(ahora)) {
+                    let en_camino = motor.registro.pendientes.values().cloned();
+                    if let Some(t) = tramo.replace(apunte::Tramo::nuevo(ahora, en_camino)) {
+                        let (b, q) = (Arc::clone(&b), c.posiciones.clone());
+                        apuntes.spawn(t.apuntar(b, ahora, q, detalle.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(fin) = apuntes.try_join_next() {
+            if let Err(e) = fin.map_err(|e| e.to_string()).flatten() {
+                eprintln!("reparto sin apuntar: {e}");
             }
         }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
+                // El cierre también cuesta. Si la red no deja apuntarlo, se va igual.
+                if let Some(t) = tramo {
+                    apuntes.spawn(t.apuntar(Arc::clone(&b), ahora, Mapa::new(), detalle));
+                }
+                let apunta = async { while apuntes.join_next().await.is_some() {} };
+                let _ = tokio::time::timeout(Duration::from_secs(60), apunta).await;
                 return Ok(motor.registro);
             }
             motor.registro.diario.liquidando = true;
@@ -2734,6 +2785,9 @@ async fn vigilar<B: Bolsa>(
             }
         }
         for p in pedidos {
+            if let (Some(t), Some(_)) = (&mut tramo, p.esperado) {
+                t.pide(&p.simbolo);
+            }
             let bolsa = Arc::clone(&b);
             let libro = libros.get(&p.simbolo).copied();
             envios.spawn(async move {
@@ -3970,8 +4024,18 @@ mod pruebas {
             match dato {
                 Dato::Hora => Ok(json!({})),
                 Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001","0.001")]})),
+                Dato::Velas { n, .. } => Ok(vec![json!([0, 0, 0, 0, "100"]); n].into()),
                 _ => Err("sin mercado".into()),
             }
+        }
+        /// Todo lo mandado se llenó cruzando, a 99,9.
+        async fn tratos(&self, _: &str, _: u64, _: u64) -> Resultado<Value> {
+            let trato = |q: &String| {
+                let dato = |k: &str| q.split('&').find_map(|p| p.strip_prefix(k)).unwrap();
+                json!({"side": dato("side="), "maker": false, "qty": dato("quantity="), "price": "99.9",
+                    "commission": "0.04", "commissionAsset": "USDT"})
+            };
+            Ok(self.enviadas.lock().unwrap().iter().map(trato).collect())
         }
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
             Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
@@ -4070,6 +4134,32 @@ mod pruebas {
         assert_eq!(*b.posicion.lock().unwrap(), 0.0);
     }
 
+    /// El cierre también cuesta, y es lo último que se apunta antes de irse.
+    #[tokio::test]
+    async fn lo_que_costo_cerrar_queda_apuntado() {
+        let carpeta = std::env::temp_dir().join(format!("cartera_apunta_{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let config = Configuracion {
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T),
+            ..Default::default()
+        };
+        let fin = vigilar(simulada(0), Arc::new(seis_nulo()), motor().registro, config);
+        let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
+        assert!(fin.expect("no termina").is_ok());
+        let texto = std::fs::read_to_string(carpeta.join("detalle.jsonl")).unwrap();
+        std::fs::remove_dir_all(&carpeta).unwrap();
+        let v: Value = serde_json::from_str(texto.trim_end()).unwrap();
+        assert_eq!(v["corte_ms"], corte(T) + HORA_MS);
+        assert_eq!(v["precios"][S], json!([100.0, 100.0]));
+        assert_eq!(v["hechos"]["posiciones_fin"], json!({}));
+        assert_eq!(
+            v["hechos"]["ejecuciones"],
+            json!([{"moneda": S, "cantidad": -0.9, "precio": 99.9, "comision": 0.04, "espera": false}])
+        );
+    }
+
     #[derive(Default)]
     struct MercadoSimulado {
         monedas: Vec<&'static str>,
@@ -4077,6 +4167,8 @@ mod pruebas {
         pagos: Mutex<Vec<u64>>,
         /// Lo que tarda cada plaza en contestar por una moneda
         tarda: [Duration; PLAZAS],
+        /// Binance deja de contestar por las que empiezan por MAL
+        sin_red: bool,
     }
 
     /// El caso que debe fallar: una plaza lenta retrasa medio minuto y nada más. Lo que ya había contestado vale, y
@@ -4104,10 +4196,74 @@ mod pruebas {
         );
     }
 
+    /// Las que tienen ya la última vela de la primera plaza.
+    fn con_plaza(b: &MercadoSimulado, cache: &Mapa<Historia>) -> usize {
+        let (fin, nombres) = (corte(T) + HORA_MS, b.monedas.iter().map(|s| s.to_string()));
+        let v = fuera::faltan(&nombres.collect::<Vec<_>>(), 0, fin, cache);
+        v.iter().filter(|x| x.1 == fin - PERIODO).count()
+    }
+
+    /// El caso que debe fallar: cinco monedas rotas que van siempre delante dejarían muda a la plaza para siempre.
+    #[tokio::test(start_paused = true)]
+    async fn las_que_fallan_siempre_no_callan_a_las_demas() {
+        let b = MercadoSimulado {
+            monedas: vec!["0A", "0B", "0C", "0D", "0E", "A", "B", "C", "D", "E"],
+            ..Default::default()
+        };
+        let una = |s: &&str| (s.to_string(), reglas_prueba());
+        let reglas = b.monedas.iter().map(una).collect();
+        let mut cache = Mapa::new();
+        for quedan in [0, 5, 5] {
+            let _ = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+            assert_eq!(con_plaza(&b, &cache), quedan);
+        }
+    }
+
+    /// El caso que debe fallar: la página que ya llegó no se tira porque la plaza se quede colgada en la siguiente.
+    #[tokio::test(start_paused = true)]
+    async fn una_pagina_que_ya_llego_no_se_pierde() {
+        let b = MercadoSimulado {
+            monedas: vec!["A", "A MEDIAS", "B", "C", "D", "E", "F", "G", "H", "I"],
+            ..Default::default()
+        };
+        let una = |s: &&str| (s.to_string(), reglas_prueba());
+        let reglas = b.monedas.iter().map(una).collect();
+        let mut cache = Mapa::new();
+        let _ = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+        assert_eq!(con_plaza(&b, &cache), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn si_falla_binance_lo_de_las_plazas_se_queda() {
+        let mut b = MercadoSimulado {
+            monedas: vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "MAL"],
+            tarda: [Duration::from_secs(100); PLAZAS],
+            ..Default::default()
+        };
+        let una = |s: &&str| (s.to_string(), reglas_prueba());
+        let reglas = b.monedas.iter().map(una).collect();
+        let mut cache = Mapa::new();
+        let _ = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+        assert_eq!(con_plaza(&b, &cache), 0);
+        (b.tarda, b.sin_red) = (Default::default(), true);
+        let r = calcular(&b, &seis_nulo(), &reglas, corte(T), &mut cache).await;
+        assert_eq!(r.err().as_deref(), Some("sin red"));
+        assert_eq!(con_plaza(&b, &cache), 9);
+    }
+
     impl Bolsa for MercadoSimulado {
-        async fn fuera(&self, p: usize, _: &str, _: u64, fin: u64) -> Resultado<fuera::Velas> {
-            tokio::time::sleep(self.tarda[p]).await;
-            Ok(vec![(fin, [1.0, 1.0])])
+        async fn fuera(&self, p: usize, s: &str, _: u64, z: u64) -> Resultado<fuera::Velas> {
+            if s.starts_with('0') {
+                return Err("rota".into());
+            }
+            let ultima = z == corte(T) + HORA_MS;
+            if p == 0 && s == "A MEDIAS" && !ultima {
+                return std::future::pending().await;
+            }
+            if ultima {
+                tokio::time::sleep(self.tarda[p]).await;
+            }
+            Ok(vec![(z, [1.0, 1.0])])
         }
 
         fn ahora(&self) -> u64 {
@@ -4133,6 +4289,10 @@ mod pruebas {
                         })
                         .collect(),
                 )),
+                Dato::Velas { simbolo, .. } if simbolo.starts_with("MAL") && self.sin_red => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Err("sin red".into())
+                }
                 Dato::Velas { simbolo, .. } if simbolo.starts_with("MAL") => Ok(json!([])),
                 Dato::Velas {
                     desde, n, prima, ..

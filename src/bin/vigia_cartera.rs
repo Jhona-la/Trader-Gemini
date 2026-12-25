@@ -341,6 +341,8 @@ struct Ejecucion {
     cantidad: f64, // compra positiva, venta negativa
     precio: f64,
     comision: f64, // gasto positivo, devolución negativa
+    #[serde(default)]
+    espera: bool, // la orden descansaba en el libro
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -356,10 +358,65 @@ struct Detalle {
 struct Hechos {
     inicio_ms: u64,
     fin_ms: u64,
-    pesos_reales: Mapa<f64>, // objetivo sin restricción de catálogo de Testnet
+    // Objetivo sin restricción de catálogo de Testnet. Si falta, no se sabe cuánto cuesta esa restricción.
+    #[serde(default)]
+    pesos_reales: Option<Mapa<f64>>,
+    #[serde(default)]
     sin_contrato: BTreeSet<String>,
     posiciones_fin: Mapa<f64>, // unidades firmadas
     ejecuciones: Vec<Ejecucion>,
+}
+
+/// Lo que costó operar. Se compara con los 3,33 pb por lado que pone el examen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+struct Coste {
+    negociado: f64,
+    esperando: f64,
+    comisiones: f64,
+    peor_precio: f64,
+}
+
+impl Coste {
+    fn de(d: &Hechos, marcas: &Pesos) -> Result<Self, &'static str> {
+        let mut c = Self::default();
+        for e in &d.ejecuciones {
+            if e.precio <= 0.0 || e.cantidad == 0.0 {
+                return Err("ejecución sin precio o cantidad válidos");
+            }
+            let p = marcas
+                .get(&e.moneda)
+                .ok_or("falta precio de decisión para ejecución")?[0];
+            let importe = e.cantidad.abs() * e.precio;
+            c.negociado += importe;
+            c.esperando += if e.espera { importe } else { 0.0 };
+            c.peor_precio += e.cantidad * (e.precio - p);
+            c.comisiones += e.comision;
+        }
+        Ok(c)
+    }
+
+    fn mas(self, otro: Self) -> Self {
+        Self {
+            negociado: self.negociado + otro.negociado,
+            esperando: self.esperando + otro.esperando,
+            comisiones: self.comisiones + otro.comisiones,
+            peor_precio: self.peor_precio + otro.peor_precio,
+        }
+    }
+}
+
+impl std::fmt::Display for Coste {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let por = |x: f64| x / self.negociado;
+        write!(
+            f,
+            " negociado={:.2} esperando={:.1}% comision_pb={:+.2} precio_pb={:+.2}",
+            self.negociado,
+            por(self.esperando) * 100.0,
+            por(self.comisiones) * 1e4,
+            por(self.peor_precio) * 1e4
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -388,6 +445,7 @@ struct Importes {
     publicado: Option<f64>,
     sin_filtro: Option<f64>,
     causas: Option<Causas>,
+    coste: Option<Coste>,
     cobertura: Cobertura,
 }
 
@@ -408,6 +466,7 @@ struct Balance {
     cuenta: Option<f64>,
     diferencia: Option<f64>,
     causas: Option<Causas>,
+    coste: Option<Coste>,
     residuo: Option<f64>,
     sin_atribuir: Option<f64>,
     cuadre: &'static str,
@@ -431,6 +490,7 @@ fn balance(i: Importes, cuenta: Option<f64>) -> Balance {
         cuenta,
         diferencia,
         causas: i.causas,
+        coste: i.coste,
         residuo,
         sin_atribuir: residuo.or(diferencia),
         cuadre,
@@ -455,6 +515,7 @@ fn sumar(tramos: &[Importes]) -> Importes {
         publicado: tramos.iter().map(|i| i.publicado).sum(),
         sin_filtro: tramos.iter().map(|i| i.sin_filtro).sum(),
         causas,
+        coste: tramos.iter().filter_map(|i| i.coste).reduce(Coste::mas),
     }
 }
 
@@ -471,37 +532,35 @@ fn desglosar(
     if d.posiciones_fin.values().filter(|&&q| q != 0.0).count() != b.posiciones {
         return Err("cantidad de posiciones finales distinta de CUENTA");
     }
-    let mut c = Causas::default();
+    let coste = Coste::de(d, marcas)?;
+    let mut c = Causas {
+        comisiones: coste.comisiones,
+        peor_precio: coste.peor_precio,
+        ..Default::default()
+    };
     let mut objetivo = 0.0;
+    let publicado = |s: &String| actual.get(s).map_or(0.0, |par| par[0]);
     let monedas: BTreeSet<_> = actual
         .keys()
-        .chain(d.pesos_reales.keys())
+        .chain(d.pesos_reales.iter().flat_map(Mapa::keys))
         .chain(d.posiciones_fin.keys())
         .collect();
     for s in monedas {
         let &[p, fin] = marcas
             .get(s)
             .ok_or("falta precio para valorar una posición")?;
-        let real = a.patrimonio * d.pesos_reales.get(s).copied().unwrap_or(0.0) / p;
+        let peso = (d.pesos_reales.as_ref())
+            .map_or_else(|| publicado(s), |m| m.get(s).copied().unwrap_or(0.0));
+        let real = a.patrimonio * peso / p;
         let operable = if d.sin_contrato.contains(s) {
             0.0
         } else {
-            a.patrimonio * actual.get(s).map_or(0.0, |par| par[0]) / p
+            a.patrimonio * publicado(s) / p
         };
         let puesta = d.posiciones_fin.get(s).copied().unwrap_or(0.0);
         objetivo += real * (fin - p);
         c.sin_testnet += (real - operable) * (fin - p);
         c.sin_poner += (operable - puesta) * (fin - p);
-    }
-    for e in &d.ejecuciones {
-        if e.precio <= 0.0 || e.cantidad == 0.0 {
-            return Err("ejecución sin precio o cantidad válidos");
-        }
-        let p = marcas
-            .get(&e.moneda)
-            .ok_or("falta precio de decisión para ejecución")?[0];
-        c.peor_precio += e.cantidad * (e.precio - p);
-        c.comisiones += e.comision;
     }
     if !objetivo.is_finite() || !c.suma().is_finite() {
         return Err("desbordamiento en el desglose");
@@ -542,9 +601,11 @@ fn valorar(r: &Registro, t: u64, v: Ventana, detalle: Option<&Detalle>) -> (Impo
             marcas.insert(s.clone(), [p, fin]);
         }
         if let Some(hechos) = d.hechos.as_ref().filter(|_| aviso.is_none()) {
+            // Lo que costó operar se sabe aunque falte la cuenta de una de las dos puntas
+            i.coste = (Coste::de(hechos, &marcas).ok()).filter(|c| c.negociado > 0.0);
             match desglosar(hechos, v, actual, &marcas) {
                 Ok((objetivo, c)) => {
-                    i.sin_filtro = Some(objetivo);
+                    i.sin_filtro = hechos.pesos_reales.as_ref().map(|_| objetivo);
                     i.causas = Some(c);
                 }
                 Err(e) => aviso = Some(e),
@@ -700,8 +761,9 @@ fn linea(
     };
     let media = importe((e.contra_mitad.count > 0).then_some(e.media * 1e4));
     let frente = importe(unitario.map(|r| (r - RESERVA) * 1e4));
+    let coste = b.coste.map(|c| c.to_string()).unwrap_or_default();
     format!(
-        "{} UTC {} {} objetivo_{}={}{parcial} cuenta={} observado={} r_pb={} vs_reserva_pb={frente} media_pb={media} brecha={} {} {} sin_atribuir={} E_mitad={:.5} E_cero={:.5}{}",
+        "{} UTC {} {} objetivo_{}={}{parcial} cuenta={} observado={} r_pb={} vs_reserva_pb={frente} media_pb={media} brecha={} {} {} sin_atribuir={} E_mitad={:.5} E_cero={:.5}{coste}{}",
         fecha(t), e.estado(), uso, alcance, importe(b.objetivo), importe(b.cuenta),
         importe(v.cambio()), importe(v.retorno().map(|r| r * 1e4)), importe(b.diferencia),
         causas, b.cuadre, importe(b.sin_atribuir), e.contra_mitad.e_value, e.contra_cero.e_value, aviso
@@ -827,6 +889,19 @@ fn leer_carpeta(carpeta: &Path) -> Resultado<Registro> {
     Ok(r)
 }
 
+/// La cartera se paró y se retomó dentro del mismo reparto: dos trozos seguidos son uno.
+fn juntar(mut a: Detalle, b: Detalle) -> Option<Detalle> {
+    let (x, y) = (a.hechos.as_mut()?, b.hechos?);
+    if x.fin_ms > y.inicio_ms {
+        return None;
+    }
+    x.fin_ms = y.fin_ms;
+    x.posiciones_fin = y.posiciones_fin;
+    x.ejecuciones.extend(y.ejecuciones);
+    a.precios.extend(b.precios);
+    Some(a)
+}
+
 fn leer_detalles(carpeta: &Path) -> Resultado<BTreeMap<u64, Detalle>> {
     let mut detalles = BTreeMap::new();
     let ruta = carpeta.join("detalle.jsonl");
@@ -838,16 +913,19 @@ fn leer_detalles(carpeta: &Path) -> Resultado<BTreeMap<u64, Detalle>> {
             }
             let d: Detalle = serde_json::from_str(&linea)
                 .map_err(|e| format!("detalle.jsonl, línea {}: {e}", n + 1))?;
-            if !d.corte_ms.is_multiple_of(PASO)
-                || detalles.get(&d.corte_ms).is_some_and(|antes| antes != &d)
-            {
-                return Err(format!(
-                    "detalle contradictorio o fuera de rejilla en {}",
-                    d.corte_ms
-                )
-                .into());
+            let corte = d.corte_ms;
+            let junto = match detalles.remove(&corte) {
+                Some(antes) if antes != d => juntar(antes, d),
+                _ => Some(d),
+            };
+            match junto.filter(|_| corte.is_multiple_of(PASO)) {
+                Some(d) => drop(detalles.insert(corte, d)),
+                None => {
+                    return Err(
+                        format!("detalle contradictorio o fuera de rejilla en {corte}").into(),
+                    )
+                }
             }
-            detalles.insert(d.corte_ms, d);
         }
     }
     Ok(detalles)
@@ -1080,6 +1158,50 @@ mod pruebas {
     fn ejemplo() -> Importes {
         let r = objetivos();
         valorar(&r, T, r.ventana(T, PASO), Some(&detalle())).0
+    }
+
+    /// La que escribe la cartera de verdad, comprobada también en cartera_viva/apunte.rs.
+    fn escrito() -> Detalle {
+        serde_json::from_str(include_str!("../cartera_viva/detalle_ejemplo.jsonl")).unwrap()
+    }
+
+    #[test]
+    fn con_lo_que_apunta_la_cartera_se_sabe_lo_que_cuesta_operar() {
+        let r = objetivos();
+        let v = r.ventana(T, PASO);
+        let i = valorar(&r, T, v, Some(&escrito())).0;
+        let b = balance(i, v.neto());
+        exigir_cuadre(&b);
+        assert!(
+            b.objetivo_sin_filtro.is_none(),
+            "no se sabe qué quedó fuera de Testnet"
+        );
+        let c = b.coste.unwrap();
+        assert_eq!((c.negociado, c.esperando), (501.0, 303.0));
+        assert_eq!(
+            c.to_string(),
+            " negociado=501.00 esperando=60.5% comision_pb=+9.98 precio_pb=+99.80"
+        );
+        // Sin la cuenta de la otra punta no hay desglose, pero lo que costó operar se sigue sabiendo.
+        let mut r = r;
+        r.cuentas.remove(&(T + PASO));
+        let i = valorar(&r, T, r.ventana(T, PASO), Some(&escrito())).0;
+        assert!(i.causas.is_none() && i.coste == Some(c));
+    }
+
+    #[test]
+    fn dos_trozos_seguidos_del_mismo_reparto_son_uno() {
+        let trozo = |desde: u64, hasta: u64, cual: usize| {
+            let mut d = escrito();
+            let h = d.hechos.as_mut().unwrap();
+            (h.inicio_ms, h.fin_ms) = (desde, hasta);
+            h.ejecuciones = vec![h.ejecuciones.remove(cual)];
+            d
+        };
+        let (a, b) = (T + HORA, T + 2 * HORA);
+        assert!(juntar(trozo(T, a, 0), trozo(b, T + PASO, 1)) == Some(escrito()));
+        // El caso que debe fallar: dos que se pisan contarían dos veces lo mismo.
+        assert!(juntar(trozo(T, b, 0), trozo(a, T + PASO, 1)).is_none());
     }
 
     fn exigir_cuadre(b: &Balance) {

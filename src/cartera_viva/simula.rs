@@ -49,6 +49,8 @@ struct Estado {
     hora: u64,
     libro: Option<Vec<f32>>,
     suma: Suma,
+    /// Como los enseña `userTrades`: segundo, moneda y el resto ya en JSON.
+    tratos: Vec<(u64, usize, Value)>,
 }
 
 struct Grabada {
@@ -104,6 +106,7 @@ impl Grabada {
                 hora: 0,
                 libro: None,
                 suma: Suma::default(),
+                tratos: Vec::new(),
             }),
             monedas,
             plazas: Mutex::default(),
@@ -207,6 +210,12 @@ impl Estado {
         self.posiciones[o.moneda] = (queda, media);
         self.saldo -= importe * pb / 1e4;
         self.suma.comisiones += importe * pb / 1e4;
+        self.tratos.push((
+            self.segundo,
+            o.moneda,
+            json!({"side": lado_api(o.lado), "maker": cruce.is_none(), "qty": o.cantidad, "price": precio,
+                "commission": importe * pb / 1e4, "commissionAsset": "USDT"}),
+        ));
         if cruce.is_some() {
             self.suma.cruzando += importe;
             self.suma.de_paso += 1;
@@ -363,6 +372,13 @@ impl Bolsa for Grabada {
         Ok(())
     }
 
+    async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
+        let i = self.indice(simbolo);
+        let suyos = |t: &&(u64, usize, Value)| t.1 == i && (desde..=hasta).contains(&(t.0 * 1000));
+        let e = self.estado.lock().unwrap();
+        Ok(e.tratos.iter().filter(suyos).map(|t| t.2.clone()).collect())
+    }
+
     async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let mut e = self.al_dia();
@@ -475,6 +491,10 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         config,
     )
     .await;
+    // Para leerlo con vigia_cartera junto a esta salida, y comparar lo que apunta con lo que suma este libro
+    if let Some(ruta) = std::env::var_os("TG_SIMULA_DETALLE") {
+        std::fs::copy(trabajo.join("detalle.jsonl"), ruta).unwrap();
+    }
     std::fs::remove_dir_all(&trabajo).unwrap();
     let e = b.al_dia();
     println!(

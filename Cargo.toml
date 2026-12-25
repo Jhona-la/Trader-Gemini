@@ -38,7 +38,7 @@ autobins = false
 [dependencies]
 dotenvy = "0.15"
 os-guardian = { path = "crates/os-guardian" }
-quantum-arena = { path = "crates/quantum-arena" }
+quantum-arena = { path = "crates/quantum-arena", features = ["http"] }
 god-engine-core = { path = "crates/god-engine-core" }
 feature-engine = { path = "crates/feature-engine" }
 signal-engine = { path = "crates/signal-engine" }
@@ -62,7 +62,6 @@ tick-tape = { path = "crates/tick-tape" }
 cache-columnas = { path = "crates/cache-columnas" }
 
 syn = { version = "2.0", features = ["full", "visit"] }
-rkyv = { version = "0.7", features = ["validation"] }
 uuid = { version = "1.8", features = ["v7"] }
 warp = "0.3"
 
@@ -307,8 +306,55 @@ strip = "symbols"
 # el A/B del integrador decide si se queda o se vuelve a O3).
 opt-level = 1
 
-[profile.dev.package."*"]
-opt-level = 2
+[profile.dev.package]
+"*".opt-level = 2
+# A5.4: lo que sólo trabaja mientras se compila (macros y guiones de construcción) no llega a ningún programa. Cargo las
+# trata como «*», no como build-override, así que se optimizaban para nada: eran la tercera parte de una compilación.
+syn.opt-level = 0
+proc-macro2.opt-level = 0
+quote.opt-level = 0
+serde_derive.opt-level = 0
+zerofrom-derive.opt-level = 0
+yoke-derive.opt-level = 0
+zerovec-derive.opt-level = 0
+displaydoc.opt-level = 0
+synstructure.opt-level = 0
+cc.opt-level = 0
+tokio-macros.opt-level = 0
+async-trait.opt-level = 0
+thiserror-impl.opt-level = 0
+derive_more-impl.opt-level = 0
+strum_macros.opt-level = 0
+enum_dispatch.opt-level = 0
+enum-as-inner.opt-level = 0
+bytemuck_derive.opt-level = 0
+zerocopy-derive.opt-level = 0
+tracing-attributes.opt-level = 0
+futures-macro.opt-level = 0
+async-stream-impl.opt-level = 0
+pin-project-internal.opt-level = 0
+windows-implement.opt-level = 0
+windows-interface.opt-level = 0
+wasm-bindgen-macro-support.opt-level = 0
+openssl-macros.opt-level = 0
+time-macros.opt-level = 0
+serde-xml-rs.opt-level = 0
+xml-rs.opt-level = 0
+object.opt-level = 0
+ar_archive_writer.opt-level = 0
+chrono-tz-build.opt-level = 0
+parse-zoneinfo.opt-level = 0
+typetag-impl.opt-level = 0
+ref-cast-impl.opt-level = 0
+multiversion-macros.opt-level = 0
+recursive-proc-macro-impl.opt-level = 0
+phf_generator.opt-level = 0
+convert_case.opt-level = 0
+jobserver.opt-level = 0
+autocfg.opt-level = 0
+version_check.opt-level = 0
+rustversion.opt-level = 0
+semver.opt-level = 0
 
 [profile.test]
 debug = 0
