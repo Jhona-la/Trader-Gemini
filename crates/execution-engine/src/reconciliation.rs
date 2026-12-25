@@ -183,7 +183,8 @@ pub fn objetivo_respaldado(
     };
     let usada = usadas.entry((orden.symbol.clone(), largo)).or_default();
     let total = *usada + orden.remaining_qty();
-    if total > p.position_amt.abs() + f64::EPSILON * orden.orig_qty {
+    // 0,006 + 0,003 da 0,009000000000000001: el margen es mil veces menor que cualquier lote.
+    if total > p.position_amt.abs() * (1.0 + 1e-9) {
         return false;
     }
     *usada = total;

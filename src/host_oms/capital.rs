@@ -15,8 +15,17 @@ pub(super) struct Conciliacion {
     congela: bool,
 }
 
+/// La financiación puede tardar diez minutos en salir en el historial. Un corte se juzga cuando el historial
+/// ya va un cuarto de hora por delante: así ni se avisa sin motivo ni se da por saldado un cargo que falta.
+const ASIENTO_MS: u64 = 15 * 60_000;
+/// Entre un corte y el siguiente. Dos seguidos sin cuadrar son dos fotos distintas, no dos de la misma.
+const ENTRE_CORTES_MS: u64 = 5 * 60_000;
+
+/// `Default` no espera nada: es el de las pruebas.
 #[derive(Default)]
 struct Libro {
+    asiento: u64,
+    entre_cortes: u64,
     era: u64,
     base: Option<(u64, f64)>,
     ultimo: u64,
@@ -74,6 +83,14 @@ fn movimientos(
 }
 
 impl Libro {
+    fn nuevo() -> Self {
+        Self {
+            asiento: ASIENTO_MS,
+            entre_cortes: ENTRE_CORTES_MS,
+            ..Self::default()
+        }
+    }
+
     fn corte(&mut self, era: u64, fin: u64, foto: Option<(f64, u64)>) {
         if era != self.era {
             // En la misma cuenta una reconexión no salda una diferencia.
@@ -83,6 +100,9 @@ impl Libro {
         }
         if fin <= self.ultimo {
             telemetry_log!("[PARIDAD] N/D: corte repetido o atrasado {fin}");
+            return;
+        }
+        if self.base.is_some() && fin < self.ultimo.saturating_add(self.entre_cortes) {
             return;
         }
         self.ultimo = fin;
@@ -95,7 +115,7 @@ impl Libro {
             }
             return;
         }
-        // Dos pasadas ordinarias del historial más margen para refrescos reactivos.
+        // Ochenta minutos de cortes: el asiento, más varias pasadas del historial que fallen.
         if self.pendientes.len() >= 16 {
             self.pendientes.pop_front();
             self.validador.sin_dato();
@@ -108,8 +128,12 @@ impl Libro {
     }
 
     fn resolver(&mut self, tramo: Option<(u64, u64, bool)>, filas: &[IncomeEntry]) {
+        // Sin historial esta vez, los cortes esperan a la siguiente.
+        let Some((desde, hasta, limpia)) = tramo else {
+            return;
+        };
         while let Some(&(fin, foto)) = self.pendientes.front() {
-            if tramo.is_some_and(|(_, hasta, _)| hasta < fin) {
+            if hasta < fin.saturating_add(self.asiento) {
                 break;
             }
             self.pendientes.pop_front();
@@ -118,7 +142,6 @@ impl Libro {
             };
             let resultado = (|| {
                 let (saldo, marca) = foto.ok_or("foto OMS o saldo USDT sin marca")?;
-                let (desde, _, limpia) = tramo.ok_or("historial no agotado")?;
                 if !limpia {
                     return Err("cuarentena en el historial");
                 }
@@ -152,7 +175,7 @@ impl OmsSession {
     pub fn vincular_capital(&self, puente: &Arc<PuenteCuenta>, inicio: u64, congela: bool) {
         let _ = self.capital.set(Conciliacion {
             puente: Arc::downgrade(puente),
-            libro: Mutex::default(),
+            libro: Mutex::new(Libro::nuevo()),
             congela,
         });
         self.cortar_capital(&self.snapshot_token(), SnapshotStatus::Ready, Some(inicio));
@@ -162,7 +185,7 @@ impl OmsSession {
     pub fn reiniciar_capital_por_cambio_de_cuenta(&self) {
         if let Some(c) = self.capital.get() {
             let mut libro = c.libro.lock().unwrap_or_else(|p| p.into_inner());
-            *libro = Libro::default();
+            *libro = Libro::nuevo();
             self.state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -306,6 +329,38 @@ mod pruebas {
         assert!(!libro.validador.congelado());
     }
 
+    /// Una financiación de 0,05 cobrada al minuto y que el historial no enseña hasta diez minutos después.
+    #[test]
+    fn capital_un_cargo_que_tarda_diez_minutos_no_es_un_descuadre() {
+        const M: u64 = 60_000;
+        let mut libro = Libro::nuevo();
+        libro.corte(1, M, Some((100.0, M)));
+        let mut cargo = fila(1, "FUNDING_FEE", -0.05);
+        cargo.time = 2 * M;
+        for minuto in 3..=60 {
+            // El saldo lo trae desde el primer corte; el historial, desde el minuto doce.
+            libro.corte(1, minuto * M, Some((99.95, minuto * M)));
+            let filas = if minuto >= 12 {
+                vec![cargo.clone()]
+            } else {
+                vec![]
+            };
+            libro.resolver(Some((1, minuto * M, true)), &filas);
+            assert!(!libro.validador.congelado(), "minuto {minuto}");
+        }
+        let (fin, saldo) = libro.base.unwrap();
+        assert!(
+            fin >= 40 * M && (saldo - 99.95).abs() < 1e-9,
+            "{fin} {saldo}"
+        );
+        // Una pérdida que el historial no explica nunca sí queda firme, con dos cortes.
+        for minuto in 61..=120 {
+            libro.corte(1, minuto * M, Some((99.90, minuto * M)));
+            libro.resolver(Some((1, minuto * M, true)), &[cargo.clone()]);
+        }
+        assert!(libro.validador.congelado());
+    }
+
     #[test]
     fn capital_espera_cobertura_y_no_mezcla_eras() {
         let mut libro = libro();
@@ -390,12 +445,13 @@ mod pruebas {
         puente
             .observar_rest(puente.ticket(), &foto(49.98, 19))
             .unwrap();
-        for fin in [20, 30] {
-            oms.cortar_capital(&token, SnapshotStatus::Ready, Some(fin));
+        // Entre los dos cortes buenos, uno a los dos minutos que no cuenta.
+        for minuto in [5, 7, 10] {
+            oms.cortar_capital(&token, SnapshotStatus::Ready, Some(10 + minuto * 60_000));
         }
         let ingresos = IncomeWindow {
             start_ms: 1,
-            end_ms: 30,
+            end_ms: 10 + 25 * 60_000,
             pages_read: 1,
             coverage: IncomeCoverage::PageExhausted,
             entries: vec![],

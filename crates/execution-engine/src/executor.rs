@@ -3742,11 +3742,12 @@ impl OrderExecutor {
         tick_size: f64,
         base_client_id: &str,
         usar_marca: bool,
+        refuerzo: bool,
     ) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
-        // El refuerzo ante la liquidación (`usar_marca`) convive con el cierre total: lleva cantidad.
-        let cierre_total =
-            self.usa_objetivo_paciente() && order_type == "STOP_MARKET" && !usar_marca;
+        // El refuerzo ante la liquidación convive con el cierre total que ya hay: lleva cantidad.
+        // El único stop de la posición es de cierre total, también si dispara con la marca.
+        let cierre_total = self.usa_objetivo_paciente() && order_type == "STOP_MARKET" && !refuerzo;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if cierre_total {
             if !quantity.is_finite() || quantity <= 0.0 {
@@ -5125,6 +5126,7 @@ impl ExecutionProvider for OrderExecutor {
                     step_size,
                     tick_size,
                     &id,
+                    false,
                     false,
                 )
             };
@@ -10158,10 +10160,13 @@ mod tests_lote18 {
 
     #[tokio::test]
     async fn paciente_reponer_stop_respeta_el_modo_y_el_precio() {
-        for (paciente, saldo, campo) in [
-            (false, 0.006, "quantity=0.006"),
-            (true, 0.006, "closePosition=true"),
-            (true, 0.0007, "closePosition=true"),
+        // El único stop es de cierre total, dispare con lo que dispare. Sólo el refuerzo lleva cantidad.
+        for (paciente, saldo, marca, refuerzo, campo) in [
+            (false, 0.006, false, false, "quantity=0.006"),
+            (true, 0.006, false, false, "closePosition=true"),
+            (true, 0.0007, false, false, "closePosition=true"),
+            (true, 0.006, true, false, "closePosition=true"),
+            (true, 0.006, true, true, "quantity=0.006"),
         ] {
             let (base, notas, tarea) = servidor(vec![ok("{}")]).await.unwrap();
             let mut ex = ejecutor(&base, false);
@@ -10175,17 +10180,20 @@ mod tests_lote18 {
                 0.001,
                 0.1,
                 "wdSL_1_1",
-                false,
+                marca,
+                refuerzo,
             )
             .await
             .unwrap();
             tarea.abort();
             let p = notas.lock().unwrap();
+            let con_marca = if marca { "workingType=MARK_PRICE&" } else { "" };
             assert!(p[0].contains(&format!(
-                "type=STOP_MARKET&{campo}&triggerPrice=58000.0&clientAlgoId=wdSL_1_1&"
+                "type=STOP_MARKET&{campo}&triggerPrice=58000.0&{con_marca}clientAlgoId=wdSL_1_1&"
             )));
-            assert_eq!(p[0].contains("reduceOnly=true"), !paciente);
-            assert_eq!(p[0].contains("quantity="), !paciente);
+            let con_cantidad = campo.starts_with("quantity");
+            assert_eq!(p[0].contains("reduceOnly=true"), con_cantidad);
+            assert_eq!(p[0].contains("quantity="), con_cantidad);
         }
     }
 

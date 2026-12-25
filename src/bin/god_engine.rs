@@ -1265,6 +1265,7 @@ async fn ensure_position_protected(
                         f.tick_size,
                         &id,
                         true,
+                        true,
                     )
                     .await
                 {
@@ -1334,6 +1335,7 @@ async fn ensure_position_protected(
                     f.step_size,
                     f.tick_size,
                     &id,
+                    false,
                     false,
                 )
                 .await
@@ -1431,6 +1433,7 @@ async fn ensure_position_protected(
                     f.tick_size,
                     &id,
                     ajuste.is_some(),
+                    false,
                 )
                 .await
             {
@@ -1801,6 +1804,9 @@ fn linea_recibo_apagado(
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct CierresContados {
     ejecuciones: std::collections::HashSet<(String, u64, u64)>,
+    /// Van en el mismo archivo que sus ejecuciones: un reinicio no las separa.
+    #[serde(default)]
+    en_curso: Vec<CierreEnCurso>,
     #[serde(skip)]
     sin_id: std::collections::HashMap<(String, bool), u64>,
 }
@@ -1825,59 +1831,72 @@ impl CierresContados {
     }
 }
 
-/// Lo que llevan ganado o perdido las órdenes de cierre que aún se están llenando. Para aprender, una
-/// orden es una operación, aunque Binance la ejecute en diez trozos.
-#[derive(Default)]
-struct CierresPorOrden(std::collections::HashMap<(String, u64), CierreEnCurso>);
-
+/// Una orden de cierre que aún se está llenando. Para aprender, una orden es una operación, aunque Binance
+/// la ejecute en diez trozos.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CierreEnCurso {
+    simbolo: String,
+    orden: u64,
     neto: f64,
-    motivo: &'static str,
-    ultima: std::time::Instant,
+    del_nucleo: bool,
+    ultima_ms: u64,
     llena: bool,
+    /// Algún trozo llegó sin precio de entrada o con la comisión sin valorar: la orden no enseña.
+    dudosa: bool,
 }
 
-impl CierresPorOrden {
-    /// Sin otra ejecución en este tiempo, lo cerrado cuenta como una operación: el resto se canceló o
-    /// espera en el libro.
-    const ESPERA: std::time::Duration = std::time::Duration::from_secs(60);
+impl CierreEnCurso {
+    /// Sin otro trozo en este tiempo, lo cerrado cuenta como una operación: el resto se canceló. Una salida
+    /// que espera en el libro puede tardar bastante entre un trozo y otro, y aprender no corre prisa.
+    const ESPERA_MS: u64 = 3_600_000;
 
+    fn acabada(&self, ahora_ms: u64) -> bool {
+        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS
+    }
+}
+
+impl CierresContados {
+    /// `neto` ausente: ese trozo no se puede valorar.
     fn suma(
         &mut self,
         c: &execution_engine::trade_accounting::BracketClose,
-        neto: f64,
-        ahora: std::time::Instant,
+        neto: Option<f64>,
+        ahora_ms: u64,
     ) {
-        // Sin número de orden no hay con qué juntarla: cada ejecución va sola.
-        let (orden, llena) = match c.id_orden {
-            0 => (u64::MAX - self.0.len() as u64, true),
-            n => (n, c.orden_llena),
+        // Sin número de orden no hay con qué juntarlo: cada trozo va solo.
+        let suya = |e: &&mut CierreEnCurso| {
+            c.id_orden != 0 && e.orden == c.id_orden && e.simbolo == c.symbol
         };
-        let e = self
-            .0
-            .entry((c.symbol.clone(), orden))
-            .or_insert(CierreEnCurso {
-                neto: 0.0,
-                motivo: c.trigger,
-                ultima: ahora,
-                llena: false,
-            });
-        e.neto += neto;
-        e.ultima = ahora;
-        e.llena |= llena;
+        let llena = c.orden_llena || c.id_orden == 0;
+        if let Some(e) = self.en_curso.iter_mut().find(suya) {
+            e.neto += neto.unwrap_or(0.0);
+            e.dudosa |= neto.is_none();
+            e.llena |= llena;
+            e.ultima_ms = ahora_ms;
+            return;
+        }
+        self.en_curso.push(CierreEnCurso {
+            simbolo: c.symbol.clone(),
+            orden: c.id_orden,
+            neto: neto.unwrap_or(0.0),
+            del_nucleo: c.trigger == "CORE",
+            ultima_ms: ahora_ms,
+            llena,
+            dudosa: neto.is_none(),
+        });
     }
 
-    /// El neto y el motivo de las que ya acabaron.
-    fn acabadas(&mut self, ahora: std::time::Instant) -> Vec<(f64, &'static str)> {
-        let mut salen = Vec::new();
-        self.0.retain(|_, e| {
-            let acaba = e.llena || ahora.saturating_duration_since(e.ultima) >= Self::ESPERA;
-            if acaba {
-                salen.push((e.neto, e.motivo));
-            }
-            !acaba
-        });
+    /// El neto de las que ya acabaron y si las cerró el núcleo. Las dudosas salen sin enseñar.
+    fn acabadas(&mut self, ahora_ms: u64) -> Vec<(f64, bool)> {
+        let (salen, siguen) = std::mem::take(&mut self.en_curso)
+            .into_iter()
+            .partition::<Vec<_>, _>(|e| e.acabada(ahora_ms));
+        self.en_curso = siguen;
         salen
+            .into_iter()
+            .filter(|e| !e.dudosa)
+            .map(|e| (e.neto, e.del_nucleo))
+            .collect()
     }
 }
 
@@ -7361,22 +7380,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(e) => lecturas.error("openOrders", &e),
                         Ok(ordenes) => {
                             let hedge = executor.is_hedge_mode.load(Ordering::SeqCst);
-                            let mut usadas = std::collections::HashMap::new();
                             for orden in ordenes {
                                 let Some(largo) = orden.lado_objetivo(hedge) else { continue };
+                                // Con la posición abierta no se quita nada aquí: esta lista es anterior a la de
+                                // posiciones y pudo haber un llenado entre las dos. Si sobra, lo ve
+                                // `conciliar_objetivo`, que relee las dos justo antes de decidir.
                                 if purgados.contains(&(orden.symbol.clone(), largo))
-                                    || execution_engine::reconciliation::objetivo_respaldado(
-                                        &positions, &orden, largo, &mut usadas,
-                                    )
+                                    || execution_engine::reconciliation::cantidad_abierta_del_lado(
+                                        &positions, &orden.symbol, largo,
+                                    ).is_some()
                                 {
                                     continue;
                                 }
                                 if let Err(e) = executor.cancelar_objetivo(&orden).await {
                                     lecturas.error(&orden.symbol, &e);
-                                    // Una posición reducida aún necesita su SL. Sólo vetar la huérfana.
-                                    if execution_engine::reconciliation::cantidad_abierta_del_lado(
-                                        &positions, &orden.symbol, largo,
-                                    ).is_none() && anotar_huerfana_pendiente(&orden.symbol, largo) {
+                                    if anotar_huerfana_pendiente(&orden.symbol, largo) {
                                         marcas_propias += 1;
                                     }
                                 }
@@ -7721,7 +7739,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // HOST-005 — RESTAURAR la envolvente persistida: sin esto cada
         // reinicio borraba el posterior del edge (bootstrap perpetuo).
         let mut cierres = Arc::new(CierresContados::default());
-        let mut por_orden = CierresPorOrden::default();
         if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
@@ -8768,6 +8785,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(net) => net,
                             Err(reason) => {
                                 telemetry_engine::telemetry_err!("[BRACKET EVIDENCE] {} not used for learning: {:?}; requires reconciliation", bc.symbol, reason);
+                                // Sin este trozo, el neto de su orden sería otro: tampoco enseña.
+                                Arc::make_mut(&mut cierres).suma(&bc, None, epoch_ms_host());
                                 continue;
                             }
                         };
@@ -8775,7 +8794,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if !Arc::make_mut(&mut cierres).admitir(&bc) {
                             continue;
                         }
-                        por_orden.suma(&bc, net_bc, std::time::Instant::now());
+                        Arc::make_mut(&mut cierres).suma(&bc, Some(net_bc), epoch_ms_host());
                         total_gross_pnl += bc.pnl_gross;
                         total_net_pnl += net_bc;
                         total_fees += comisiones;
@@ -8813,14 +8832,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 // Lo que enseña a Kelly y cuenta como operación es la orden entera.
-                for (net_bc, motivo) in por_orden.acabadas(std::time::Instant::now()) {
-                    risk_envelope.record_net_pnl(net_bc);
-                    persist_kelly_envelope_async(&rt_handle, &risk_envelope, &cierres);
-                    publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
-                    total_trades += 1;
-                    if net_bc > 0.0 { total_wins += 1; }
-                    if motivo != "CORE" {
-                        let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
+                if !cierres.en_curso.is_empty() {
+                    let ahora = epoch_ms_host();
+                    if cierres.en_curso.iter().any(|e| e.acabada(ahora)) {
+                        for (net_bc, del_nucleo) in Arc::make_mut(&mut cierres).acabadas(ahora) {
+                            risk_envelope.record_net_pnl(net_bc);
+                            total_trades += 1;
+                            if net_bc > 0.0 { total_wins += 1; }
+                            if !del_nucleo {
+                                let _ = contar_cierre_bracket(&CONTADORES_DEMO, net_bc);
+                            }
+                        }
+                        persist_kelly_envelope_async(&rt_handle, &risk_envelope, &cierres);
+                        publicar_evidencia_diaria(&guarda_diaria, &risk_envelope);
                     }
                 }
 
@@ -11880,36 +11904,56 @@ mod tests {
 
     #[test]
     fn una_orden_llena_en_trozos_es_una_sola_operacion() {
-        let cero = std::time::Instant::now();
-        let en = |s: u64| cero + std::time::Duration::from_secs(s);
-        let mut o = CierresPorOrden::default();
+        const MINUTO: u64 = 60_000;
+        let mut o = CierresContados::default();
         let mut c = ejecucion(7, 1, 0);
-        for (i, neto) in [0.3, -0.1].into_iter().enumerate() {
-            c.id_operacion = i as u64;
-            o.suma(&c, neto, en(0));
-        }
+        o.suma(&c, Some(0.3), 0);
+        o.suma(&c, Some(-0.1), 0);
         let mut otra = ejecucion(8, 9, 0);
-        otra.trigger = "CORE";
-        otra.orden_llena = true;
-        o.suma(&otra, -0.5, en(1));
-        assert_eq!(o.acabadas(en(1)), [(-0.5, "CORE")], "la 7 sigue abierta");
+        (otra.trigger, otra.orden_llena) = ("CORE", true);
+        o.suma(&otra, Some(-0.5), 1);
+        assert_eq!(o.acabadas(1), [(-0.5, true)], "la 7 sigue abierta");
+        // Una salida que espera en el libro: el último trozo llega media hora después de un reinicio.
+        let guardado = serde_json::to_string(&o).unwrap();
+        let mut o: CierresContados = serde_json::from_str(&guardado).unwrap();
+        assert!(o.acabadas(30 * MINUTO).is_empty());
         c.orden_llena = true;
-        o.suma(&c, 0.2, en(30));
-        let [(neto, motivo)] = o.acabadas(en(30))[..] else {
+        o.suma(&c, Some(-0.5), 30 * MINUTO);
+        let [(neto, false)] = o.acabadas(30 * MINUTO)[..] else {
             panic!("tenía que salir una")
         };
-        assert!((neto - 0.4).abs() < 1e-12 && motivo == "TP");
-        // Un resto que no llega cuenta al minuto de la última ejecución, y una sola vez.
+        assert!(
+            (neto + 0.3).abs() < 1e-12,
+            "una pérdida, no dos operaciones"
+        );
+        // Un resto que no llega cuenta a la hora del último trozo, y una sola vez.
         c.orden_llena = false;
-        o.suma(&c, 0.1, en(100));
-        assert!(o.acabadas(en(159)).is_empty());
-        assert_eq!(o.acabadas(en(160)), [(0.1, "TP")]);
-        assert!(o.acabadas(en(999)).is_empty());
-        // Sin número de orden, cada ejecución va sola.
+        o.suma(&c, Some(0.1), 100 * MINUTO);
+        assert!(o.acabadas(159 * MINUTO).is_empty());
+        assert_eq!(o.acabadas(160 * MINUTO), [(0.1, false)]);
+        assert!(o.acabadas(999 * MINUTO).is_empty());
+        // Sin número de orden, cada trozo va solo.
         let sola = ejecucion(0, 0, 5);
-        o.suma(&sola, 1.0, en(200));
-        o.suma(&sola, 2.0, en(200));
-        assert_eq!(o.acabadas(en(200)).len(), 2);
+        o.suma(&sola, Some(1.0), 0);
+        o.suma(&sola, Some(2.0), 0);
+        assert_eq!(o.acabadas(0).len(), 2);
+    }
+
+    #[test]
+    fn una_orden_con_un_trozo_sin_valorar_no_ensena() {
+        for dudosa_primero in [true, false] {
+            let mut o = CierresContados::default();
+            let mut c = ejecucion(7, 1, 0);
+            let netos = if dudosa_primero {
+                [None, Some(2.0)]
+            } else {
+                [Some(2.0), None]
+            };
+            o.suma(&c, netos[0], 0);
+            c.orden_llena = true;
+            o.suma(&c, netos[1], 1);
+            assert!(o.acabadas(1).is_empty() && o.en_curso.is_empty());
+        }
     }
 
     #[test]
@@ -13920,8 +13964,8 @@ mod tests {
             let (suprimida, contabilizada) = bracket.split_once("continue;").unwrap();
             assert!(!suprimida.contains("suma(") && !suprimida.contains("contar_"));
             // Se suma por orden y se aprende de la orden entera, no de cada trozo.
-            let (trozos, contabilizada) = contabilizada.split_once("por_orden.acabadas(").unwrap();
-            assert!(trozos.contains("por_orden.suma(&bc, net_bc,"));
+            let (trozos, contabilizada) = contabilizada.split_once(".acabadas(ahora)").unwrap();
+            assert!(trozos.contains(".suma(&bc, Some(net_bc),"));
             assert!(!trozos.contains("record_net_pnl") && !trozos.contains("contar_"));
             let neto = contabilizada.find("risk_envelope.record_net_pnl(net_bc);").unwrap();
             let cuenta = contabilizada.find("contar_cierre_bracket(&CONTADORES_DEMO, net_bc)").unwrap();
