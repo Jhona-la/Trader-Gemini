@@ -352,7 +352,9 @@ async fn run_spot_rest_poller(
         }
     };
 
-    let Ok(host) = quantum_arena::freno_binance::host_de(&base_rest) else { return };
+    let Ok(host) = quantum_arena::freno_binance::host_de(&base_rest) else {
+        return;
+    };
     let mut tick_timer = interval(Duration::from_millis(SPOT_REST_POLL_INTERVAL_MS));
     tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -386,7 +388,8 @@ async fn run_spot_rest_poller(
                     }
                     let single_url =
                         format!("{}/api/v3/ticker/bookTicker?symbol={}", base_rest, sym);
-                    if let Ok(resp) = quantum_arena::freno_binance::leer(client.get(&single_url)).await
+                    if let Ok(resp) =
+                        quantum_arena::freno_binance::leer(client.get(&single_url)).await
                     {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
@@ -434,7 +437,9 @@ async fn run_spot_ws_streamer(
             }
         };
 
-        let Some(host) = url_parsed.host_str() else { return };
+        let Some(host) = url_parsed.host_str() else {
+            return;
+        };
         quantum_arena::freno_binance::esperar(host).await;
         match connect_async(url_parsed.as_str()).await {
             Ok((mut ws_stream, _)) => {

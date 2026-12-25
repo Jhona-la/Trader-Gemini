@@ -4274,7 +4274,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     telemetry_server::telemetry_log!("   ⚠️ ORDEN SOSPECHOSA: {}", s);
                 }
                 if restored_positions.is_none() {
-                    telemetry_server::telemetry_log!("🧾 [RECONCILIACIÓN ARRANQUE] Exposición reconstruida vía positionRisk.");
+                    telemetry_server::telemetry_log!(
+                        "🧾 [RECONCILIACIÓN ARRANQUE] Exposición reconstruida vía positionRisk."
+                    );
                 }
                 restored_positions = Some(posiciones_de_arranque(restored_positions, report));
             }
@@ -4606,7 +4608,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pesados quedan desconectados (documentado) — pero la mitad macro del
     // vector es REAL en vivo, con staleness medible.
     let omni_state_live = Arc::new(data_pipeline::omni_multiplexer::OmniState::new());
-    omni_state_live.actualizar_posiciones(restored_positions.iter().map(|p| p.symbol.as_str()));
+    omni_state_live.actualizar_posiciones(
+        restored_positions
+            .iter()
+            .flatten()
+            .map(|p| p.symbol.as_str()),
+    );
     let _ = omni_state_live
         .roster
         .set(symbols.iter().map(|s| s.to_uppercase()).collect());
@@ -11062,7 +11069,10 @@ async fn bucle_lector_ws(
             tokio::time::sleep(std::time::Duration::from_millis(5_000)).await;
             continue;
         }
-        let host = url.host_str().unwrap_or("stream.binancefuture.com").to_owned();
+        let host = url
+            .host_str()
+            .unwrap_or("stream.binancefuture.com")
+            .to_owned();
         quantum_arena::freno_binance::esperar(&host).await;
         let port = url.port_or_known_default().unwrap_or(443);
 
@@ -11205,8 +11215,9 @@ async fn bucle_lector_ws(
             }
             Ok(Err(e)) => {
                 // I-11: un 429/418 de Binance al abrir el WS trae Retry-After.
-                let pausa =
-                    espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(&host, &e));
+                let pausa = espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(
+                    &host, &e,
+                ));
                 telemetry_server::telemetry_log!(
                     "❌ [WS:{}] handshake TLS falló: {}; reintento en {} ms",
                     cfg.nombre,
@@ -12063,7 +12074,9 @@ mod tests {
 
     #[test]
     fn arranque_respaldo_recupera_las_cuatro_exposiciones_diminutas() {
-        use execution_engine::{execution_evidence::parse_active_positions, reconcile, OrderRegistry};
+        use execution_engine::{
+            execution_evidence::parse_active_positions, reconcile, OrderRegistry,
+        };
 
         let mut filas = serde_json::json!([
             {"symbol":"A","positionSide":"BOTH","positionAmt":"0","entryPrice":"0","leverage":"5"},
@@ -12076,12 +12089,16 @@ mod tests {
         filas[4].as_object_mut().unwrap().remove("leverage");
         let primera = parse_active_positions(&filas.to_string());
         assert!(primera.is_err());
-        let entradas: Vec<execution_engine::PositionRiskEntry> = serde_json::from_value(filas).unwrap();
+        let entradas: Vec<execution_engine::PositionRiskEntry> =
+            serde_json::from_value(filas).unwrap();
         let informe = reconcile(&entradas, &OrderRegistry::default());
         let recuperadas = posiciones_de_arranque(primera.ok(), informe);
         assert_eq!(recuperadas.len(), 4);
         for (pos, real) in recuperadas.iter().zip(esperadas) {
-            assert_eq!((&pos.symbol, pos.qty, pos.is_long), (&real.symbol, real.qty, real.is_long));
+            assert_eq!(
+                (&pos.symbol, pos.qty, pos.is_long),
+                (&real.symbol, real.qty, real.is_long)
+            );
         }
         assert_eq!(recuperadas[3].leverage, 0.0);
     }
@@ -12089,10 +12106,12 @@ mod tests {
     #[test]
     fn arranque_no_sustituye_una_lectura_plana_valida() {
         let mut informe = execution_engine::ReconciliationReport::default();
-        informe.open_positions.push(execution_engine::PositionRiskEntry {
-            position_amt: 1.0,
-            ..Default::default()
-        });
+        informe
+            .open_positions
+            .push(execution_engine::PositionRiskEntry {
+                position_amt: 1.0,
+                ..Default::default()
+            });
         assert!(posiciones_de_arranque(Some(Vec::new()), informe).is_empty());
     }
 

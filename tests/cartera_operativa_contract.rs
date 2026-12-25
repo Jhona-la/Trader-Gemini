@@ -2556,8 +2556,10 @@ fn margen_f2_restaura_capital_solo_tras_dos_cortes_admitidos() {
     p.activar_cartera_v5();
     let ex = OrderExecutor::new(String::new(), "offline-contract".into(), true);
     let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
-        ex.client().clone(), ex.registry(),
-    ).with_puente(Arc::clone(&p));
+        ex.client().clone(),
+        ex.registry(),
+    )
+    .with_puente(Arc::clone(&p));
     flujo.primer_socket_abierto();
     let cat = catalogo(false);
     let saldo = || p.con_capital_cartera(&cat, |_, _, capital| capital.is_some());

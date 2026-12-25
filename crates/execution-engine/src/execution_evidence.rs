@@ -527,20 +527,29 @@ pub struct CuentaCartera {
 fn margen_holgado(cuenta: &serde_json::Value) -> bool {
     let dato = |campo: &str| numero_cuenta(cuenta.get(campo)).filter(|v| v.is_finite());
     let (Some(saldo), Some(minimo), Some(libre)) = (
-        dato("totalMarginBalance"), dato("totalMaintMargin"), dato("availableBalance"),
-    ) else { return false };
+        dato("totalMarginBalance"),
+        dato("totalMaintMargin"),
+        dato("availableBalance"),
+    ) else {
+        return false;
+    };
     if saldo <= 0.0 || minimo < 0.0 || saldo < 2.0 * minimo || libre < 0.2 * saldo {
         return false;
     }
     let multi = cuenta["multiAssetsMargin"].as_bool() == Some(true);
-    cuenta["positions"].as_array().is_some_and(|filas| filas.iter().all(|p| {
-        match numero_cuenta(p.get("positionAmt")) {
-            Some(0.0) => true,
-            Some(q) if q.is_finite() => minimo > 0.0 && p["isolated"] == false
-                && (multi || p["symbol"].as_str().is_some_and(|s| s.ends_with("USDT"))),
-            _ => false,
-        }
-    }))
+    cuenta["positions"].as_array().is_some_and(|filas| {
+        filas
+            .iter()
+            .all(|p| match numero_cuenta(p.get("positionAmt")) {
+                Some(0.0) => true,
+                Some(q) if q.is_finite() => {
+                    minimo > 0.0
+                        && p["isolated"] == false
+                        && (multi || p["symbol"].as_str().is_some_and(|s| s.ends_with("USDT")))
+                }
+                _ => false,
+            })
+    })
 }
 
 fn texto_o_numero(v: Option<&serde_json::Value>) -> Option<String> {

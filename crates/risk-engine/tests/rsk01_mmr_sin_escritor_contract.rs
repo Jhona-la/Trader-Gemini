@@ -249,9 +249,14 @@ fn margen_sin_tramo_del_simbolo_conserva_los_bits() {
     assert_eq!(antes.signal, SignalType::Long);
     assert_eq!(antes.signal, despues.signal);
     assert_eq!(antes.maker_only, despues.maker_only);
-    for (a, b) in [(antes.leverage, despues.leverage), (antes.volume_usd, despues.volume_usd),
-                   (antes.fee_buffer_multiplier, despues.fee_buffer_multiplier), (antes.tau_ms, despues.tau_ms),
-                   (antes.sl_target, despues.sl_target), (antes.tp_target, despues.tp_target)] {
+    for (a, b) in [
+        (antes.leverage, despues.leverage),
+        (antes.volume_usd, despues.volume_usd),
+        (antes.fee_buffer_multiplier, despues.fee_buffer_multiplier),
+        (antes.tau_ms, despues.tau_ms),
+        (antes.sl_target, despues.sl_target),
+        (antes.tp_target, despues.tp_target),
+    ] {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 }
@@ -267,7 +272,8 @@ fn margen_real_sin_techo_heredado_en_la_sonda() {
                 {{"notionalFloor":0,"notionalCap":5,"maintMarginRatio":0.004,"cum":0}},
                 {{"notionalFloor":5,"notionalCap":5000,"maintMarginRatio":{tasa},"cum":{deduccion}}}
             ]}}]"#
-        )).unwrap();
+        ))
+        .unwrap();
         arena.tramos_mantenimiento.store(Some(Arc::new(tabla)));
         let orden = RiskEngine::new(100.0).evaluate_quantum_order(0, &intent, &arena);
         assert_eq!(orden.signal, SignalType::Long);

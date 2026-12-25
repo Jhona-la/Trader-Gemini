@@ -41,8 +41,13 @@ pub fn leer(texto: &str) -> Result<Tablas, String> {
             t.piso *= escala;
             t.techo *= escala;
             t.deduccion *= escala;
-            if (piso == 0.0 && t.deduccion != 0.0) || t.piso != piso || t.techo <= piso || t.tasa <= 0.0 || t.tasa < tasa
-                || t.tasa > 1.0 || t.deduccion < 0.0
+            if (piso == 0.0 && t.deduccion != 0.0)
+                || t.piso != piso
+                || t.techo <= piso
+                || t.tasa <= 0.0
+                || t.tasa < tasa
+                || t.tasa > 1.0
+                || t.deduccion < 0.0
                 || (t.piso * t.tasa - t.deduccion - importe).abs() > 1e-8 * importe.max(1.0)
             {
                 return Err(format!("tramos inválidos en {}", c.simbolo));
@@ -51,7 +56,10 @@ pub fn leer(texto: &str) -> Result<Tablas, String> {
             tasa = t.tasa;
             importe = piso * tasa - t.deduccion;
         }
-        if tablas.insert(c.simbolo.to_ascii_uppercase(), c.tramos).is_some() {
+        if tablas
+            .insert(c.simbolo.to_ascii_uppercase(), c.tramos)
+            .is_some()
+        {
             return Err("contrato repetido".into());
         }
     }
@@ -108,8 +116,12 @@ mod pruebas {
 
     #[test]
     fn margen_rechaza_huecos_y_deducciones_incoherentes() {
-        for malo in [DATOS.replacen("1000,", "1001,", 1), DATOS.replace(":70", ":71"),
-                     DATOS.replace("0.08", "-0.08"), "[]".into()] {
+        for malo in [
+            DATOS.replacen("1000,", "1001,", 1),
+            DATOS.replace(":70", ":71"),
+            DATOS.replace("0.08", "-0.08"),
+            "[]".into(),
+        ] {
             assert!(leer(&malo).is_err());
         }
     }
@@ -117,7 +129,10 @@ mod pruebas {
     #[test]
     fn margen_coeficiente_no_relaja_la_tasa_ni_rompe_la_frontera() {
         for (factor, salto) in [(0.5, 500.0), (1.5, 1000.0)] {
-            let datos = DATOS.replace("\"symbol\"", &format!("\"notionalCoef\":{factor},\"symbol\""));
+            let datos = DATOS.replace(
+                "\"symbol\"",
+                &format!("\"notionalCoef\":{factor},\"symbol\""),
+            );
             let tabla = leer(&datos).unwrap();
             let t = &tabla["ETHUSDT"];
             assert_eq!(tramo(t, salto).unwrap().tasa, 0.08);

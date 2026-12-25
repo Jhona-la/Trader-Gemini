@@ -1486,31 +1486,34 @@ impl OrderExecutor {
                 buf.push_str("&signature=");
                 buf.push_str(unsafe { std::str::from_utf8_unchecked(&sig_buf) });
 
-                // N5 (CL-178): el cierre no sale durante un 429/418, y cada
-                // respuesta pasa UNA vez por la política de rate-limit (antes
-                // sus 429 no armaban el cooldown y el barrido seguía enviando).
-                // Un rechazo local no lleva -4061 ni -2022: no reintenta.
-                // CL-179: cupo crítico (sale mientras quepa en el límite).
-                // CL-182: la cabecera se registra con el cupo vivo.
-                let mut close_res = match self.check_exit_rate_limits(
-                    self.get_synced_timestamp(),
-                    Tramo::Critica(crate::binance_api::COSTE_ORDEN),
-                ) {
-                    Ok(cupo) => self
-                        .client
-                        .execute_order_payload_typed(buf.as_str())
-                        .await
-                        .map_err(|e| cupo.registrar_fallo(&e))
-                        .inspect(|(limits, _)| self.update_limits(limits)),
-                    Err(e) => Err(e),
-                };
-                // R3.3 / K-16: Fail-safe retry si el exchange rechaza por discrepancia de modo (-4061)
-                if let Err(ref e) = close_res {
-                    if modo_rechazado(e) {
-                        if crate::reparto::activo() {
-                            return Err(format!("REPARTO: modo de cierre rechazado en {}", p.symbol));
-                        }
-                        println!(
+                    // N5 (CL-178): el cierre no sale durante un 429/418, y cada
+                    // respuesta pasa UNA vez por la política de rate-limit (antes
+                    // sus 429 no armaban el cooldown y el barrido seguía enviando).
+                    // Un rechazo local no lleva -4061 ni -2022: no reintenta.
+                    // CL-179: cupo crítico (sale mientras quepa en el límite).
+                    // CL-182: la cabecera se registra con el cupo vivo.
+                    let mut close_res = match self.check_exit_rate_limits(
+                        self.get_synced_timestamp(),
+                        Tramo::Critica(crate::binance_api::COSTE_ORDEN),
+                    ) {
+                        Ok(cupo) => self
+                            .client
+                            .execute_order_payload_typed(buf.as_str())
+                            .await
+                            .map_err(|e| cupo.registrar_fallo(&e))
+                            .inspect(|(limits, _)| self.update_limits(limits)),
+                        Err(e) => Err(e),
+                    };
+                    // R3.3 / K-16: Fail-safe retry si el exchange rechaza por discrepancia de modo (-4061)
+                    if let Err(ref e) = close_res {
+                        if modo_rechazado(e) {
+                            if crate::reparto::activo() {
+                                return Err(format!(
+                                    "REPARTO: modo de cierre rechazado en {}",
+                                    p.symbol
+                                ));
+                            }
+                            println!(
                             "⚠️ [FLATTEN] Modo rechazado (-4061) para {}. Conmutando modo (dual={}) y reintentando cierre...",
                             p.symbol, !dual
                         );
@@ -1957,25 +1960,36 @@ impl OrderExecutor {
         let cupo = self.check_exit_rate_limits(hora, Tramo::Lectura)?;
         let buf = self.consulta_sin_simbolo("/fapi/v1/leverageBracket", hora)?;
         // Una petición para todos los símbolos, sin reintento ni gasto de la reserva crítica.
-        let (limits, texto) = self.client
+        let (limits, texto) = self
+            .client
             .get_payload_with_timeout(buf.as_str(), Some(std::time::Duration::from_secs(5)))
-            .await.map_err(|e| cupo.registrar_fallo(&e))?;
+            .await
+            .map_err(|e| cupo.registrar_fallo(&e))?;
         self.update_limits(&limits);
         quantum_arena::mantenimiento::leer(&texto)
     }
 
-    pub async fn posiciones_vigilante(&self) -> Result<Vec<crate::reconciliation::PositionRiskEntry>, String> {
+    pub async fn posiciones_vigilante(
+        &self,
+    ) -> Result<Vec<crate::reconciliation::PositionRiskEntry>, String> {
         if self.is_paper_trading {
             return Ok(Vec::new());
         }
         let hora = self.get_synced_timestamp();
-        let cupo = self.check_exit_rate_limits(hora, Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK))?;
+        let cupo = self.check_exit_rate_limits(
+            hora,
+            Tramo::Critica(crate::binance_api::COSTE_POSITION_RISK),
+        )?;
         let buf = self.consulta_sin_simbolo("/fapi/v3/positionRisk", hora)?;
         let (limits, texto) = self.get_payload_account(buf.as_str(), &cupo).await?;
         self.update_limits(&limits);
         let mut cola = self.cola_adl.lock().unwrap_or_else(|p| p.into_inner());
         let filas = cola.leer(&texto, |p, q| {
-            eprintln!("[ADL] {} {} sube a {q}/4", p.symbol, if p.is_long() { "LONG" } else { "SHORT" });
+            eprintln!(
+                "[ADL] {} {} sube a {q}/4",
+                p.symbol,
+                if p.is_long() { "LONG" } else { "SHORT" }
+            );
         })?;
         filas_del_bot(filas, None, |p| &p.symbol)
     }
@@ -2084,7 +2098,9 @@ impl OrderExecutor {
     /// clones del cliente; éste sigue siendo el único registro de las
     /// respuestas del ejecutor.
     fn handle_rate_limit_error(&self, e: &str) -> String {
-        self.client.freno().registrar_en(self.client.get_base_url(), e)
+        self.client
+            .freno()
+            .registrar_en(self.client.get_base_url(), e)
     }
 
     /// N23 (CL-196): el ÚNICO registro de la respuesta fallida de un envío
@@ -2215,7 +2231,9 @@ impl OrderExecutor {
     fn check_backoff(&self, timestamp_ms: u64) -> Result<(), String> {
         // N20 (CL-188): el freno de `FrenoExchange` (RATE_BRAKE de M4-C02 y el
         // cooldown post-429 de F1.8), el mismo que ven los clones del cliente.
-        self.client.freno().comprobar_en(self.client.get_base_url(), timestamp_ms)
+        self.client
+            .freno()
+            .comprobar_en(self.client.get_base_url(), timestamp_ms)
     }
 
     /// CL-3 — EL KILL-SWITCH BLOQUEA LO QUE AUMENTA EL RIESGO, NO LAS SALIDAS.
@@ -2918,90 +2936,19 @@ impl OrderExecutor {
         &self,
         texto: &str,
     ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
-        Self::filtros_con_minimo_local(texto, |simbolo| {
+        let json = serde_json::from_str(texto).unwrap_or_default();
+        if let Ok(lectura) = LimitesExchange::desde_json(&json) {
+            // Con el mismo candado que la admisión. Una descarga tardía nunca eleva un tope.
+            let mut uso = self.uso_exchange_bloqueado();
+            for (tope, publicado) in uso.topes.iter_mut().zip(lectura.limites.como_arreglo()) {
+                *tope = (*tope).min(publicado.limite);
+            }
+        }
+        let map = Self::filtros_con_minimo_local(&json, |simbolo| {
             quantum_arena::symbol_registry::try_index(simbolo)
                 .and_then(quantum_arena::symbol_registry::try_spec)
                 .map(|spec| spec.min_notional)
-        })
-    }
-
-    fn filtros_con_minimo_local(
-        texto: &str,
-        minimo_local: impl Fn(&str) -> Option<f64>,
-    ) -> Result<std::collections::HashMap<String, SymbolFilter>, String> {
-        let lectura = std::time::Instant::now();
-        let mut map = std::collections::HashMap::new();
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(texto) {
-            if let Ok(lectura) = LimitesExchange::desde_json(&json) {
-                // Con el mismo candado que la admisión. Una descarga tardía nunca eleva un tope.
-                let mut uso = self.uso_exchange_bloqueado();
-                for (tope, publicado) in uso.topes.iter_mut().zip(lectura.limites.como_arreglo()) {
-                    *tope = (*tope).min(publicado.limite);
-                }
-            }
-            if let Some(symbols) = json["symbols"].as_array() {
-                for sym_info in symbols {
-                    if let Some(sym) = sym_info["symbol"].as_str() {
-                        let mut filter = SymbolFilter::default();
-                        // D-631 (DÉCIMA OLA): un paso o tick que no parsea ya
-                        // no se sustituye por los de BTCUSDT; el símbolo sólo
-                        // entra en el mapa si ambos se leyeron de verdad.
-                        let mut step_ok = false;
-                        let mut tick_ok = false;
-                        if let Some(filters) = sym_info["filters"].as_array() {
-                            for f in filters {
-                                match f["filterType"].as_str() {
-                                    Some("LOT_SIZE") => {
-                                        filter.min_qty = f["minQty"]
-                                            .as_str()
-                                            .and_then(|s| s.parse::<f64>().ok())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                            .unwrap_or(0.0);
-                                        if let Some(v) = f["stepSize"]
-                                            .as_str()
-                                            .and_then(|s| s.parse::<f64>().ok())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                        {
-                                            filter.step_size = v;
-                                            step_ok = true;
-                                        }
-                                    }
-                                    Some("PRICE_FILTER") => {
-                                        if let Some(v) = f["tickSize"]
-                                            .as_str()
-                                            .and_then(|t| t.parse::<f64>().ok())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                        {
-                                            filter.tick_size = v;
-                                            tick_ok = true;
-                                        }
-                                    }
-                                    Some("MIN_NOTIONAL") => {
-                                        let dato = &f["notional"];
-                                        if let Some(v) = dato.as_f64()
-                                            .or_else(|| dato.as_str()?.parse().ok())
-                                            .filter(|v| v.is_finite() && *v > 0.0)
-                                        {
-                                            filter.min_notional = v;
-                                            filter.minimo_publicado_en = Some(lectura);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if step_ok && tick_ok {
-                            if filter.minimo_publicado_en.is_none() {
-                                if let Some(v) = minimo_local(sym).filter(|v| v.is_finite() && *v > 0.0) {
-                                    filter.min_notional = v;
-                                }
-                            }
-                            map.insert(sym.to_string(), filter);
-                        }
-                    }
-                }
-            }
-        }
+        });
         if map.is_empty() {
             return Err(format!(
                 "EXCHANGE_INFO_SIN_FILTROS: {}",
@@ -3009,6 +2956,79 @@ impl OrderExecutor {
             ));
         }
         Ok(map)
+    }
+
+    fn filtros_con_minimo_local(
+        json: &serde_json::Value,
+        minimo_local: impl Fn(&str) -> Option<f64>,
+    ) -> std::collections::HashMap<String, SymbolFilter> {
+        let lectura = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+        if let Some(symbols) = json["symbols"].as_array() {
+            for sym_info in symbols {
+                if let Some(sym) = sym_info["symbol"].as_str() {
+                    let mut filter = SymbolFilter::default();
+                    // D-631 (DÉCIMA OLA): un paso o tick que no parsea ya
+                    // no se sustituye por los de BTCUSDT; el símbolo sólo
+                    // entra en el mapa si ambos se leyeron de verdad.
+                    let mut step_ok = false;
+                    let mut tick_ok = false;
+                    if let Some(filters) = sym_info["filters"].as_array() {
+                        for f in filters {
+                            match f["filterType"].as_str() {
+                                Some("LOT_SIZE") => {
+                                    filter.min_qty = f["minQty"]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .unwrap_or(0.0);
+                                    if let Some(v) = f["stepSize"]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                    {
+                                        filter.step_size = v;
+                                        step_ok = true;
+                                    }
+                                }
+                                Some("PRICE_FILTER") => {
+                                    if let Some(v) = f["tickSize"]
+                                        .as_str()
+                                        .and_then(|t| t.parse::<f64>().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                    {
+                                        filter.tick_size = v;
+                                        tick_ok = true;
+                                    }
+                                }
+                                Some("MIN_NOTIONAL") => {
+                                    let dato = &f["notional"];
+                                    if let Some(v) = dato
+                                        .as_f64()
+                                        .or_else(|| dato.as_str()?.parse().ok())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                    {
+                                        filter.min_notional = v;
+                                        filter.minimo_publicado_en = Some(lectura);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if step_ok && tick_ok {
+                        if filter.minimo_publicado_en.is_none() {
+                            if let Some(v) = minimo_local(sym).filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                filter.min_notional = v;
+                            }
+                        }
+                        map.insert(sym.to_string(), filter);
+                    }
+                }
+            }
+        }
+        map
     }
 
     /// Filtros reales de precisión de un símbolo.
@@ -3372,13 +3392,14 @@ impl OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                let filas: Vec<crate::order_types::OpenAlgoOrder> = serde_json::from_str(&body).map_err(|e| {
-                    format!(
-                        "OPEN_ALGO_PARSE: {} body={}",
-                        e,
-                        crate::order_types::truncate(&body, 200)
-                    )
-                })?;
+                let filas: Vec<crate::order_types::OpenAlgoOrder> = serde_json::from_str(&body)
+                    .map_err(|e| {
+                        format!(
+                            "OPEN_ALGO_PARSE: {} body={}",
+                            e,
+                            crate::order_types::truncate(&body, 200)
+                        )
+                    })?;
                 filas_del_bot(filas, symbol, |o| &o.symbol)
             }
             Err(e) => Err(e),
@@ -6127,7 +6148,9 @@ struct UsoExchange {
 impl Default for UsoExchange {
     fn default() -> Self {
         Self {
-            topes: LimitesExchange::respaldo_lg12().como_arreglo().map(|v| v.limite),
+            topes: LimitesExchange::respaldo_lg12()
+                .como_arreglo()
+                .map(|v| v.limite),
             peso_1m: ContadorExchange::default(),
             ordenes_10s: ContadorExchange::default(),
             ordenes_1m: ContadorExchange::default(),
@@ -6386,7 +6409,10 @@ mod tests_lg12 {
     fn lg12_los_limites_de_peticiones_son_los_del_exchange() {
         let ex = OrderExecutor::new("k".into(), "s".into(), true);
         use crate::binance_api::{LIMITE_ORDENES_10S, LIMITE_ORDENES_1M, LIMITE_PESO_1M};
-        assert_eq!(ex.uso_exchange_bloqueado().topes, [LIMITE_PESO_1M, LIMITE_ORDENES_10S, LIMITE_ORDENES_1M]);
+        assert_eq!(
+            ex.uso_exchange_bloqueado().topes,
+            [LIMITE_PESO_1M, LIMITE_ORDENES_10S, LIMITE_ORDENES_1M]
+        );
     }
 
     /// El host ya no reescribe los límites con genes.
@@ -6803,29 +6829,38 @@ mod tests_n5c {
         use super::tests_n20::{respuesta, respuestas};
         let cabecera = "X-MBX-USED-WEIGHT-1M: 1195\r\n";
         let guion = respuesta("200 OK", cabecera, &info(1200, 150, 600));
-        let (url, cuenta, servidor) = respuestas(vec![guion.clone(), guion]).await.expect("servidor local");
+        let (url, cuenta, servidor) = respuestas(vec![guion.clone(), guion])
+            .await
+            .expect("servidor local");
         let ex = ejecutor_con(None, None, None, T0);
         let mapa = ex.descargar_filtros(&url).await;
         servidor.abort();
         assert_eq!(cuenta.load(Ordering::SeqCst), 1);
         assert!(mapa.expect("filtros").contains_key("PRUEBA"));
         let t = ex.get_synced_timestamp();
-        let _cupo = ex.check_exit_rate_limits(t, Tramo::Critica(COSTE_POSITION_RISK)).expect("1200");
+        let _cupo = ex
+            .check_exit_rate_limits(t, Tramo::Critica(COSTE_POSITION_RISK))
+            .expect("1200");
         let r = critica(&ex, t, COSTE_CANCELACION);
-        assert!(matches!(&r, Err(e) if e.contains("1195 usado + 5 en vuelo + 1 > 1200")), "{r:?}");
+        assert!(
+            matches!(&r, Err(e) if e.contains("1195 usado + 5 en vuelo + 1 > 1200")),
+            "{r:?}"
+        );
     }
 
     #[test]
     fn ficha11_menores_en_los_tres_contadores() {
         let ex = ejecutor_con(None, None, None, T0);
-        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600))
+            .expect("filtros");
         assert_eq!(ex.uso_exchange_bloqueado().topes, [1200, 150, 600]);
     }
 
     #[test]
     fn ficha11_mayores_no_amplian_la_politica_local() {
         let ex = ejecutor_con(None, None, None, T0);
-        ex.filtros_de_exchange_info(&info(6000, 500, 2000)).expect("filtros");
+        ex.filtros_de_exchange_info(&info(6000, 500, 2000))
+            .expect("filtros");
         assert_eq!(ex.uso_exchange_bloqueado().topes, [2400, 300, 1200]);
     }
 
@@ -6833,11 +6868,13 @@ mod tests_n5c {
     fn ficha11_repetido_conserva_el_menor_en_ambos_ordenes() {
         for (a, b) in [(900, 1200), (1200, 900)] {
             let ex = ejecutor_con(None, None, None, T0);
-            let mut datos: serde_json::Value = serde_json::from_str(&info(a, 0, 700)).expect("JSON");
+            let mut datos: serde_json::Value =
+                serde_json::from_str(&info(a, 0, 700)).expect("JSON");
             datos["rateLimits"].as_array_mut().expect("lista").push(serde_json::json!({
                 "rateLimitType":"REQUEST_WEIGHT", "interval":"SECOND", "intervalNum":60, "limit":b
             }));
-            ex.filtros_de_exchange_info(&datos.to_string()).expect("filtros");
+            ex.filtros_de_exchange_info(&datos.to_string())
+                .expect("filtros");
             assert_eq!(ex.uso_exchange_bloqueado().topes, [900, 300, 700]);
         }
     }
@@ -6846,8 +6883,13 @@ mod tests_n5c {
     fn ficha11_sin_dato_o_con_respuesta_tardia_no_sube() {
         let ex = ejecutor_con(None, None, None, T0);
         let mut datos: serde_json::Value = serde_json::from_str(&info(1, 1, 1)).expect("JSON");
-        assert!(datos.as_object_mut().expect("objeto").remove("rateLimits").is_some());
-        ex.filtros_de_exchange_info(&datos.to_string()).expect("filtros");
+        assert!(datos
+            .as_object_mut()
+            .expect("objeto")
+            .remove("rateLimits")
+            .is_some());
+        ex.filtros_de_exchange_info(&datos.to_string())
+            .expect("filtros");
         assert_eq!(ex.uso_exchange_bloqueado().topes, [2400, 300, 1200]);
         for texto in [info(1200, 150, 600), info(2400, 0, 500), datos.to_string()] {
             ex.filtros_de_exchange_info(&texto).expect("filtros");
@@ -6858,7 +6900,8 @@ mod tests_n5c {
     #[test]
     fn ficha11_reserva_proporcional_para_cierre_y_proteccion() {
         let ex = ejecutor_con(Some(960), Some(120), Some(480), T0);
-        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600))
+            .expect("filtros");
         assert!(ex.check_rate_limits(T0).is_ok());
         ex.observar_limites(&limites(Some(961), None, None), T0);
         assert!(ex.check_rate_limits(T0).is_err());
@@ -6870,11 +6913,14 @@ mod tests_n5c {
     fn ficha11_la_entrada_revalida_la_cuota_tras_los_filtros() {
         let ex = ejecutor_con(Some(961), None, None, T0);
         let entrada = ex.check_rate_limits(T0).expect("con 2400 cabe");
-        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600))
+            .expect("filtros");
         assert!(entrada.readmitir(T0).is_err());
         assert_eq!(ex.rate_limit_counter.load(Ordering::Relaxed), 1);
         let cuerpo = super::tests_n20::cuerpo("execute_order");
-        let (_, despues) = cuerpo.split_once("self.get_symbol_filter(symbol).await?").expect("filtros");
+        let (_, despues) = cuerpo
+            .split_once("self.get_symbol_filter(symbol).await?")
+            .expect("filtros");
         let (antes, _) = despues.split_once("self.build_payload(").expect("orden");
         assert!(antes.contains("cupo.readmitir("));
     }
@@ -6882,7 +6928,8 @@ mod tests_n5c {
     #[test]
     fn ficha11_cada_ventana_de_ordenes_conserva_su_reserva() {
         let ex = ejecutor_con(None, Some(149), Some(599), T0);
-        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600))
+            .expect("filtros");
         for (edad, ventana) in [(0, "ORDERS_10S"), (10_000, "ORDERS_1M")] {
             assert!(ex.check_rate_limits(T0 + edad).is_err());
             assert!(critica(&ex, T0 + edad, COSTE_ORDEN).is_ok());
@@ -6895,8 +6942,11 @@ mod tests_n5c {
     #[test]
     fn ficha11_una_bajada_se_aplica_al_reintento_sin_perder_el_cupo() {
         let ex = ejecutor_con(Some(1196), None, None, T0);
-        let cupo = ex.check_exit_rate_limits(T0, Tramo::Critica(COSTE_POSITION_RISK)).expect("cabe");
-        ex.filtros_de_exchange_info(&info(1200, 150, 600)).expect("filtros");
+        let cupo = ex
+            .check_exit_rate_limits(T0, Tramo::Critica(COSTE_POSITION_RISK))
+            .expect("cabe");
+        ex.filtros_de_exchange_info(&info(1200, 150, 600))
+            .expect("filtros");
         assert!(cupo.readmitir(T0).is_err());
         assert_eq!(ex.uso_exchange_bloqueado().en_vuelo, [5, 0, 0]);
         drop(cupo);
@@ -6909,13 +6959,23 @@ mod tests_n5c {
         let texto = info(1200, 150, 600);
         let ex = ejecutor_con(Some(960), None, None, T0);
         ex.filtros_de_exchange_info(&texto).expect("filtros");
-        let mut puerta =
-            PresupuestoPuerta::nuevo(LimitesExchange::desde_exchange_info(&texto).expect("límites").limites);
+        let mut puerta = PresupuestoPuerta::nuevo(
+            LimitesExchange::desde_exchange_info(&texto)
+                .expect("límites")
+                .limites,
+        );
         puerta.observar(&limites(Some(960), None, None), T0);
-        let cupo = ex.check_exit_rate_limits(T0, Tramo::Critica(COSTE_CANCELACION)).expect("cupo");
-        let reserva = puerta.admitir(CallPriority::Critica, COSTE_CANCELACION, T0).expect("reserva");
+        let cupo = ex
+            .check_exit_rate_limits(T0, Tramo::Critica(COSTE_CANCELACION))
+            .expect("cupo");
+        let reserva = puerta
+            .admitir(CallPriority::Critica, COSTE_CANCELACION, T0)
+            .expect("reserva");
         let comparar = |p: &mut PresupuestoPuerta, t, cabe| {
-            assert_eq!(p.cabe(CallPriority::Lectura, COSTE_CANCELACION, t).is_ok(), cabe);
+            assert_eq!(
+                p.cabe(CallPriority::Lectura, COSTE_CANCELACION, t).is_ok(),
+                cabe
+            );
             assert_eq!(ex.check_exit_rate_limits(t, Tramo::Lectura).is_ok(), cabe);
         };
         comparar(&mut puerta, T0, false);
@@ -7752,8 +7812,8 @@ pub(crate) mod tests_n20 {
         if let Some(valor) = dato {
             filtros.push(serde_json::json!({"filterType":"MIN_NOTIONAL","notional":valor}));
         }
-        let texto = serde_json::json!({"symbols":[{"symbol":"X","filters":filtros}]}).to_string();
-        OrderExecutor::filtros_con_minimo_local(&texto, |_| Some(local)).unwrap()["X"]
+        let info = serde_json::json!({"symbols":[{"symbol":"X","filters":filtros}]});
+        OrderExecutor::filtros_con_minimo_local(&info, |_| Some(local))["X"]
     }
 
     #[test]
@@ -7763,7 +7823,10 @@ pub(crate) mod tests_n20 {
                 let f = filtro_con_minimo(Some(dato), local);
                 assert!(f.minimo_publicado_en.is_some());
                 assert_eq!(f.min_notional, valor);
-                assert_eq!(risk_engine::capital_regime::effective_min_notional(f.min_notional), piso);
+                assert_eq!(
+                    risk_engine::capital_regime::effective_min_notional(f.min_notional),
+                    piso
+                );
             }
         }
     }
@@ -7775,7 +7838,10 @@ pub(crate) mod tests_n20 {
                 let f = filtro_con_minimo(dato, local);
                 assert!(f.minimo_publicado_en.is_none());
                 assert_eq!(f.min_notional, local);
-                assert_eq!(risk_engine::capital_regime::effective_min_notional(f.min_notional), piso);
+                assert_eq!(
+                    risk_engine::capital_regime::effective_min_notional(f.min_notional),
+                    piso
+                );
             }
         }
     }
@@ -9531,11 +9597,22 @@ mod tests_lote18 {
         assert_eq!(ex.descargar_tramos().await.unwrap().len(), 1);
         let filas = ex.posiciones_vigilante().await.unwrap();
         let p = &filas[0];
-        assert_eq!((p.position_amt, p.entry_price, p.liquidation_price, p.update_time), (2.0, 100.0, 80.0, 123));
+        assert_eq!(
+            (
+                p.position_amt,
+                p.entry_price,
+                p.liquidation_price,
+                p.update_time
+            ),
+            (2.0, 100.0, 80.0, 123)
+        );
         tarea.abort();
         let notas = notas.lock().unwrap();
         assert_eq!(notas.len(), 2);
-        for (peticion, ruta) in notas.iter().zip(["/fapi/v1/leverageBracket", "/fapi/v3/positionRisk"]) {
+        for (peticion, ruta) in notas
+            .iter()
+            .zip(["/fapi/v1/leverageBracket", "/fapi/v3/positionRisk"])
+        {
             assert!(peticion.starts_with(&format!("GET {ruta}?timestamp=")));
             assert!(peticion.contains("&signature=") && !peticion.contains("symbol="));
         }
@@ -9544,10 +9621,17 @@ mod tests_lote18 {
     #[tokio::test]
     async fn margen_tramos_respetan_el_cupo_de_lectura() {
         let ex = ejecutor("http://127.0.0.1:9", true);
-        ex.observar_limites(&crate::client::BinanceRateLimits {
-            weight_1m: Some(2400), orders_10s: None, orders_1m: None,
-        }, ex.get_synced_timestamp());
-        assert!(matches!(ex.descargar_tramos().await, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT")));
+        ex.observar_limites(
+            &crate::client::BinanceRateLimits {
+                weight_1m: Some(2400),
+                orders_10s: None,
+                orders_1m: None,
+            },
+            ex.get_synced_timestamp(),
+        );
+        assert!(
+            matches!(ex.descargar_tramos().await, Err(e) if e.starts_with("RATE_LIMIT_HEADROOM_WEIGHT"))
+        );
     }
 
     #[tokio::test]
@@ -9775,13 +9859,17 @@ mod tests_lote18 {
     fn reparto_arranque_con_55_posiciones_de_seis() {
         probar_reparto(async {
             let cartera = (0..55)
-                .map(|i| serde_json::json!({
-                    "symbol": format!("C{i}USDT"), "positionSide": "LONG", "positionAmt": "1",
-                    "entryPrice": "10", "leverage": "1", "updateTime": 123
-                }))
+                .map(|i| {
+                    serde_json::json!({
+                        "symbol": format!("C{i}USDT"), "positionSide": "LONG", "positionAmt": "1",
+                        "entryPrice": "10", "leverage": "1", "updateTime": 123
+                    })
+                })
                 .collect::<Vec<_>>();
             let foto = serde_json::to_string(&cartera).unwrap();
-            let (base, _, h) = servidor(vec![ok(&foto), ok(&foto), ok(&foto)]).await.unwrap();
+            let (base, _, h) = servidor(vec![ok(&foto), ok(&foto), ok(&foto)])
+                .await
+                .unwrap();
             let ex = ejecutor(&base, true);
             assert!(ex.fetch_open_positions().await.unwrap().is_empty());
             assert!(ex.fetch_position_risk().await.unwrap().is_empty());
@@ -9798,7 +9886,11 @@ mod tests_lote18 {
                 r#"{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.010"}]"#
             ));
             let wires = vec![
-                modo(true), inicio, llenada("SELL", "0.010"), purgada(), purgada(),
+                modo(true),
+                inicio,
+                llenada("SELL", "0.010"),
+                purgada(),
+                purgada(),
                 ok(r#"[{"symbol":"ETHUSDT","orderId":7,"status":"NEW"}]"#),
                 ok(r#"[{"symbol":"ETHUSDT","algoId":8,"algoStatus":"NEW"}]"#),
                 ok(r#"[{"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-1"}]"#),
@@ -9808,7 +9900,9 @@ mod tests_lote18 {
             assert_eq!(peticiones.len(), 8);
             assert!(peticiones[2].starts_with("POST ") && peticiones[2].contains("side=SELL"));
             assert!(peticiones[3..5].iter().all(|p| p.starts_with("DELETE ")));
-            assert!(peticiones[2..5].iter().all(|p| p.contains("symbol=BTCUSDT&")));
+            assert!(peticiones[2..5]
+                .iter()
+                .all(|p| p.contains("symbol=BTCUSDT&")));
             assert!(peticiones.iter().all(|p| !p.contains("ETHUSDT")));
         });
     }
@@ -9860,7 +9954,9 @@ mod tests_lote18 {
     #[test]
     fn reparto_modo_global_solo_se_consulta() {
         probar_reparto(async {
-            let (base, log, h) = servidor(vec![modo(false), modo(true), ok("{}")]).await.unwrap();
+            let (base, log, h) = servidor(vec![modo(false), modo(true), ok("{}")])
+                .await
+                .unwrap();
             let ex = ejecutor(&base, true);
             assert!(ex.ensure_hedge_mode().await.is_err());
             assert_eq!(ex.ensure_hedge_mode().await, Ok(false));
@@ -9868,7 +9964,9 @@ mod tests_lote18 {
             h.abort();
             let peticiones = log.lock().unwrap();
             assert_eq!(peticiones.len(), 3);
-            assert!(peticiones.iter().all(|p| p.starts_with("GET /fapi/v1/positionSide/dual?")));
+            assert!(peticiones
+                .iter()
+                .all(|p| p.starts_with("GET /fapi/v1/positionSide/dual?")));
         });
     }
 

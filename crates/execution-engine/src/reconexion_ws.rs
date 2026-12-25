@@ -37,7 +37,10 @@ mod tests {
             .body(None)
             .expect("respuesta de prueba");
         let e = tokio_tungstenite::tungstenite::Error::Http(resp);
-        assert_eq!(espera_pedida_por_error("ws.test", &e), Some(Duration::from_secs(12)));
+        assert_eq!(
+            espera_pedida_por_error("ws.test", &e),
+            Some(Duration::from_secs(12))
+        );
         let sin_pedir = Response::builder()
             .status(503)
             .header("Retry-After", "12")

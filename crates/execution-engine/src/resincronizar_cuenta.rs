@@ -105,7 +105,12 @@ where
     let (l, cuenta, recibido) = match tokio::time::timeout(tope, lectura).await {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => return Err(fallo(format!("GET fallido: {e}"))),
-        Err(_) => return Err(fallo(format!("GET sin respuesta en {} ms", tope.as_millis()))),
+        Err(_) => {
+            return Err(fallo(format!(
+                "GET sin respuesta en {} ms",
+                tope.as_millis()
+            )))
+        }
     };
     // El cero explícito de 3a también entra: es el plano de seguridad.
     // V4B: el motivo sale con la fuente y la marca del saldo (REST no trae E).
@@ -802,8 +807,15 @@ mod r_rest_f1_tests {
 
     async fn foto(p: &PuenteCuenta, ticket: Ticket, texto: &str) {
         resincronizar_una_vez_f1_con_ticket(
-            p, ticket, p.sesion(), async { Ok(respuesta(texto)) }, Duration::from_secs(1), |_| {},
-        ).await.unwrap();
+            p,
+            ticket,
+            p.sesion(),
+            async { Ok(respuesta(texto)) },
+            Duration::from_secs(1),
+            |_| {},
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -829,8 +841,11 @@ mod r_rest_f1_tests {
         let p = PuenteCuenta::new();
         let socket = p.abrir_socket(p.era()).unwrap();
         assert!(p.aviso_margen(p.era(), socket, Some(101)));
-        for mala in [SANA.replace(":\"0\"", ":\"26\""), SANA.replace("totalMaintMargin", "otro"),
-                     SANA.replace("availableBalance\":\"50", "availableBalance\":\"9")] {
+        for mala in [
+            SANA.replace(":\"0\"", ":\"26\""),
+            SANA.replace("totalMaintMargin", "otro"),
+            SANA.replace("availableBalance\":\"50", "availableBalance\":\"9"),
+        ] {
             foto(&p, p.ticket(), SANA).await;
             assert!(p.veta_entradas());
             foto(&p, p.ticket(), &mala).await;
@@ -854,8 +869,13 @@ mod r_rest_f1_tests {
         foto(&p, p.ticket(), SANA).await;
         assert!(p.veta_entradas());
         let fallo = resincronizar_una_vez_f1(
-            &p, p.sesion(), async { Err("sin foto".into()) }, Duration::from_secs(1), |_| {},
-        ).await;
+            &p,
+            p.sesion(),
+            async { Err("sin foto".into()) },
+            Duration::from_secs(1),
+            |_| {},
+        )
+        .await;
         assert!(fallo.is_err());
         foto(&p, p.ticket(), SANA).await;
         assert!(p.veta_entradas());
@@ -869,9 +889,17 @@ mod r_rest_f1_tests {
         c["totalMaintMargin"] = 25.into();
         c["availableBalance"] = 10.into();
         c["positions"] = serde_json::json!([{"symbol":"XUSDT","positionAmt":"1","isolated":false}]);
-        assert!(parse_account_cartera(&c.to_string()).unwrap().margen_holgado);
+        assert!(
+            parse_account_cartera(&c.to_string())
+                .unwrap()
+                .margen_holgado
+        );
         c["positions"][0]["isolated"] = true.into();
-        assert!(!parse_account_cartera(&c.to_string()).unwrap().margen_holgado);
+        assert!(
+            !parse_account_cartera(&c.to_string())
+                .unwrap()
+                .margen_holgado
+        );
     }
 
     fn reconectar(puente: &PuenteCuenta) {

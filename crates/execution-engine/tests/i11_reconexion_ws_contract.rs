@@ -119,8 +119,9 @@ fn i11_3_un_rechazo_429_418_del_handshake_respeta_retry_after() {
         "Ok(Ok((ws_stream,_)))=>{",
     );
     assert!(
-        rechazo
-            .contains("espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(&host,&e))"),
+        rechazo.contains(
+            "espera.fallo(execution_engine::reconexion_ws::espera_pedida_por_error(&host,&e"
+        ),
         "el rechazo HTTP del handshake pasa su Retry-After a la escalera"
     );
 }

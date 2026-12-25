@@ -749,7 +749,9 @@ impl ReservaSeis {
 
     fn comprobar(&self, s: &str) -> Resultado<()> {
         if !self.contiene(s) {
-            return Err(format!("{s} fuera de la reserva de Seis, revisar el reparto y el diario"));
+            return Err(format!(
+                "{s} fuera de la reserva de Seis, revisar el reparto y el diario"
+            ));
         }
         Ok(())
     }
@@ -757,8 +759,12 @@ impl ReservaSeis {
     fn comprobar_pedido(&self, p: &Pedido) -> Resultado<()> {
         if self.0.is_some() {
             self.comprobar(&p.simbolo)?;
-            let mut simbolos = p.consulta.split('&').filter_map(|x| x.strip_prefix("symbol="));
-            if simbolos.next() != Some(codificar(&p.simbolo).as_str()) || simbolos.next().is_some() {
+            let mut simbolos = p
+                .consulta
+                .split('&')
+                .filter_map(|x| x.strip_prefix("symbol="));
+            if simbolos.next() != Some(codificar(&p.simbolo).as_str()) || simbolos.next().is_some()
+            {
                 return Err("símbolo de envío distinto o ambiguo".into());
             }
         }
@@ -1621,9 +1627,9 @@ impl Bolsa for Testnet {
     async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
         let mut reglas = catalogo(&self.datos(Dato::Catalogo).await?)?;
         if reparto::activo() {
-            let reserva = self.reserva_seis.get_or_init(|| {
-                ReservaSeis(Some(Arc::new(reglas.keys().cloned().collect())))
-            });
+            let reserva = self
+                .reserva_seis
+                .get_or_init(|| ReservaSeis(Some(Arc::new(reglas.keys().cloned().collect()))));
             // El catálogo fresco limita altas. El contrato que deja de cotizar sigue visible
             // para la salida y las consultas. Las nuevas incorporaciones esperan al reinicio.
             reglas.retain(|s, _| reserva.contiene(s));

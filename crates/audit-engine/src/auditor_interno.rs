@@ -62,7 +62,8 @@ impl EmisorAuditor {
             &self.no_finitos
         } else {
             // Si dos lectores se solapan en el relevo, el orden de envío puede variar.
-            let previas = self.llenos.load(Relaxed) + self.desconectados.load(Relaxed)
+            let previas = self.llenos.load(Relaxed)
+                + self.desconectados.load(Relaxed)
                 + self.no_finitos.load(Relaxed);
             match self.salida.try_send((previas, cierre)) {
                 Ok(()) => &self.aceptados,
@@ -130,7 +131,9 @@ impl CanalAuditor {
             // Al rotar el diario sólo caducan los huecos anteriores al primer cierre retenido.
             self.perdidas_previas.push_back(previas);
             if self.perdidas_previas.len() == MAX_FILLS_INDEPENDIENTES {
-                self.emisor.fuera_de_ventana.fetch_max(self.perdidas_previas[0], Relaxed);
+                self.emisor
+                    .fuera_de_ventana
+                    .fetch_max(self.perdidas_previas[0], Relaxed);
             }
         }
         // El último rechazo no puede depender de que llegue otro cierre.
@@ -655,7 +658,10 @@ impl AuditorInterno {
     }
 
     pub fn cobertura(&self) -> CoberturaAuditor {
-        self.emisor.as_ref().map(|e| e.cobertura()).unwrap_or_default()
+        self.emisor
+            .as_ref()
+            .map(|e| e.cobertura())
+            .unwrap_or_default()
     }
 
     /// OLA Ω120: Builder para configurar umbrales adaptativos del Tribunal de Autoengaño

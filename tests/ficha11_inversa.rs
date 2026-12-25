@@ -20,7 +20,10 @@ async fn ficha11_los_rechazos_de_fstream_y_demo_no_frenan_fapi() {
         .body(None)
         .unwrap();
     let error = tokio_tungstenite::tungstenite::Error::Http(rechazo);
-    assert_eq!(espera_pedida_por_error(&ws, &error), Some(Duration::from_secs(600)));
+    assert_eq!(
+        espera_pedida_por_error(&ws, &error),
+        Some(Duration::from_secs(600))
+    );
     assert!(comprobar(&ws).is_err());
     assert!(comprobar(&futuros).is_ok());
     salida_y_stop(&futuros).await;

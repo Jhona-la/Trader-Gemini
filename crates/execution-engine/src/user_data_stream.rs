@@ -433,7 +433,8 @@ impl UserDataStreamer {
                 }
                 Err(e) => {
                     // I-11: un 429/418 al abrir el WS trae Retry-After.
-                    let pausa = espera.fallo(crate::reconexion_ws::espera_pedida_por_error(host, &e));
+                    let pausa =
+                        espera.fallo(crate::reconexion_ws::espera_pedida_por_error(host, &e));
                     println!(
                         "⚠️ [USER-STREAM] Conexión falló: {}; reintentando en {}ms...",
                         e,
@@ -636,13 +637,18 @@ impl UserDataStreamer {
             "MARGIN_CALL" => {
                 let aviso = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
                 let hora = aviso["E"].as_u64();
-                let socket = match origen_reader.map_or_else(|| self.socket.load(Ordering::Acquire), |r| r.partes().3) {
+                let socket = match origen_reader
+                    .map_or_else(|| self.socket.load(Ordering::Acquire), |r| r.partes().3)
+                {
                     SIN_SOCKET => self.puente.socket(),
                     s => s,
                 };
                 if self.puente.aviso_margen(self.era, socket, hora) {
                     let piernas = aviso["p"].as_array().map_or(0, Vec::len);
-                    eprintln!("[MARGIN_CALL] E={} posiciones={piernas} entradas suspendidas", aviso["E"]);
+                    eprintln!(
+                        "[MARGIN_CALL] E={} posiciones={piernas} entradas suspendidas",
+                        aviso["E"]
+                    );
                 }
             }
             "ACCOUNT_UPDATE" => {
@@ -1552,7 +1558,8 @@ impl UserDataStreamer {
         // Ambos cálculos de equity necesitan incluso las pérdidas de posiciones ajenas.
         // Filtrar sólo la vista operativa, antes de purgar protecciones o avisar al host.
         if crate::reparto::activo() {
-            ev.a.positions.retain(|p| crate::reparto::del_bot(&p.symbol));
+            ev.a.positions
+                .retain(|p| crate::reparto::del_bot(&p.symbol));
         }
         if !ev.a.positions.is_empty() {
             if crate::executor::objetivo_paciente_activo() {
@@ -2173,7 +2180,10 @@ mod tests {
     impl AccountSink for VistaOperativa {
         fn on_capital(&self, _: f64) {}
         fn on_positions(&self, filas: &[RemotePosition]) {
-            self.posiciones.lock().unwrap().push(filas.iter().map(|p| p.symbol.clone()).collect());
+            self.posiciones
+                .lock()
+                .unwrap()
+                .push(filas.iter().map(|p| p.symbol.clone()).collect());
         }
         fn on_bracket_close(&self, _: &crate::trade_accounting::BracketClose) {
             self.cierre.store(true, Ordering::Relaxed);
@@ -2189,17 +2199,21 @@ mod tests {
                 Arc::new(OrderRegistry::new()),
             )
             .with_sink(sink.clone());
-            streamer.dispatch(br#"{"e":"ACCOUNT_UPDATE","T":100,"E":101,"a":{
+            streamer.dispatch(
+                br#"{"e":"ACCOUNT_UPDATE","T":100,"E":101,"a":{
                 "B":[{"a":"USDT","wb":"1650"}],
                 "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"-1","up":"-11"},
                      {"s":"BTCUSDT","ps":"LONG","pa":"1","up":"3"}]
-            }}"#);
+            }}"#,
+            );
             let obs = streamer.puente().observacion().unwrap();
             assert_eq!((obs.saldo, obs.equity), (1650.0, 1642.0));
             // Un cierre ajeno tampoco debe publicar una lista vacía como cierre del bot.
-            streamer.dispatch(br#"{"e":"ACCOUNT_UPDATE","T":102,"E":103,"a":{
+            streamer.dispatch(
+                br#"{"e":"ACCOUNT_UPDATE","T":102,"E":103,"a":{
                 "P":[{"s":"ETHUSDT","ps":"SHORT","pa":"0","up":"0"}]
-            }}"#);
+            }}"#,
+            );
             assert_eq!(streamer.puente().observacion().unwrap().equity, 1653.0);
             let vistas = sink.posiciones.lock().unwrap();
             assert_eq!(vistas.len(), 1);
@@ -2213,20 +2227,22 @@ mod tests {
         crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
             let sink = Arc::new(VistaOperativa::default());
             let registro = Arc::new(OrderRegistry::new());
-            let streamer = UserDataStreamer::new(
-                BinanceClient::new("fixture".into(), true),
-                registro.clone(),
-            )
-            .with_sink(sink.clone());
-            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":1790000000001,"o":{
+            let streamer =
+                UserDataStreamer::new(BinanceClient::new("fixture".into(), true), registro.clone())
+                    .with_sink(sink.clone());
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":1790000000001,"o":{
                 "s":"ETHUSDT","c":"wdTP_71","S":"SELL","ps":"LONG","o":"TAKE_PROFIT_MARKET",
                 "x":"TRADE","X":"FILLED","i":71,"t":73,"q":"1","l":"1","z":"1",
                 "L":"3200","n":"0.25","N":"USDT","rp":"2","T":1790000000000
-            }}"#);
+            }}"#,
+            );
             assert!(registro.get("wdTP_71").is_none());
             assert!(!sink.cierre.load(Ordering::Relaxed));
             let filas = crate::fuente_fills::ventana(1_789_999_999_999, 1_790_000_000_001);
-            assert!(filas.iter().any(|f| f.simbolo == "ETHUSDT" && f.order_id == 71 && f.trade_id == 73));
+            assert!(filas
+                .iter()
+                .any(|f| f.simbolo == "ETHUSDT" && f.order_id == 71 && f.trade_id == 73));
         });
     }
 
@@ -2234,16 +2250,18 @@ mod tests {
     fn reparto_orden_ajena_no_cancela_identificador_local() {
         crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
             let registro = Arc::new(OrderRegistry::new());
-            let streamer = UserDataStreamer::new(
-                BinanceClient::new("fixture".into(), true),
-                registro.clone(),
-            );
-            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":10,"o":{
+            let streamer =
+                UserDataStreamer::new(BinanceClient::new("fixture".into(), true), registro.clone());
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":10,"o":{
                 "s":"BTCUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"NEW","i":10
-            }}"#);
-            streamer.dispatch(br#"{"e":"ORDER_TRADE_UPDATE","E":11,"o":{
+            }}"#,
+            );
+            streamer.dispatch(
+                br#"{"e":"ORDER_TRADE_UPDATE","E":11,"o":{
                 "s":"ETHUSDT","c":"misma","S":"BUY","o":"LIMIT","X":"CANCELED","i":20
-            }}"#);
+            }}"#,
+            );
             let orden = registro.get("misma").unwrap();
             assert_eq!((orden.order_id, orden.status), (10, OrderStatus::New));
         });

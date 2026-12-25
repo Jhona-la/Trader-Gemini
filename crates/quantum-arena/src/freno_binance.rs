@@ -34,7 +34,10 @@ fn restante(host: &str) -> Option<Duration> {
 
 pub fn comprobar(host: &str) -> Result<(), String> {
     if let Some(d) = restante(host) {
-        return Err(format!("RATE_LIMIT_COOLDOWN: pausa de {host}, quedan {} ms", d.as_millis()));
+        return Err(format!(
+            "RATE_LIMIT_COOLDOWN: pausa de {host}, quedan {} ms",
+            d.as_millis()
+        ));
     }
     Ok(())
 }
@@ -65,10 +68,17 @@ pub async fn leer(peticion: reqwest::RequestBuilder) -> Result<reqwest::Response
     iniciar();
     let (cliente, peticion) = peticion.build_split();
     let peticion = peticion.map_err(|e| e.to_string())?;
-    let host = peticion.url().host_str().ok_or("URL de Binance sin host")?.to_owned();
+    let host = peticion
+        .url()
+        .host_str()
+        .ok_or("URL de Binance sin host")?
+        .to_owned();
     comprobar(&host)?;
     let respuesta = cliente.execute(peticion).await.map_err(|e| e.to_string())?;
-    let cabecera = respuesta.headers().get("Retry-After").and_then(|v| v.to_str().ok());
+    let cabecera = respuesta
+        .headers()
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok());
     let _ = avisar(&host, respuesta.status().as_u16(), cabecera);
     Ok(respuesta)
 }

@@ -16,7 +16,13 @@ pub async fn responder(oyente: &TcpListener, ruta: &str, estado: &str) {
     }
     assert!(linea.starts_with(ruta), "{linea}");
     let cuerpo = if ruta == "POST /fapi/v1/order?" {
-        let id = linea.split("newClientOrderId=").nth(1).unwrap().split('&').next().unwrap();
+        let id = linea
+            .split("newClientOrderId=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
         format!(
             r#"{{"orderId":7,"symbol":"BTCUSDT","status":"FILLED","clientOrderId":"{id}","origQty":"0.010","executedQty":"0.010","avgPrice":"60000","side":"SELL","type":"MARKET"}}"#
         )
@@ -26,8 +32,10 @@ pub async fn responder(oyente: &TcpListener, ruta: &str, estado: &str) {
         }
         String::new()
     };
-    let r =
-        format!("HTTP/1.1 {estado}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}", cuerpo.len());
+    let r = format!(
+        "HTTP/1.1 {estado}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+        cuerpo.len()
+    );
     peticion.get_mut().write_all(r.as_bytes()).await.unwrap();
 }
 
@@ -43,10 +51,23 @@ pub async fn salida_y_stop(destino: &str) {
         responder(&oyente, "POST /fapi/v1/algoOrder?", "200 OK").await;
     };
     let envios = async {
-        ex.execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001).await.expect("salida");
-        ex.place_algo_leg("BTCUSDT", true, "STOP_MARKET", 0.01, 55000.0, 0.001, 0.1, "sl")
+        ex.execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001)
             .await
-            .expect("stop");
+            .expect("salida");
+        ex.place_algo_leg(
+            "BTCUSDT",
+            true,
+            "STOP_MARKET",
+            0.01,
+            55000.0,
+            0.001,
+            0.1,
+            "sl",
+            false,
+            false,
+        )
+        .await
+        .expect("stop");
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(servidor, envios);

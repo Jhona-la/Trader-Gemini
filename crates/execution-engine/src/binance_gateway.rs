@@ -613,7 +613,12 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         // :19 «5 ✔»
         fila(Get, "/fapi/v2/positionRisk", Unico, Verificado(COSTE_POSITION_RISK)),
         // :37 «5 ✔»
-        fila(Get, "/fapi/v3/positionRisk", Unico, Verificado(COSTE_POSITION_RISK)),
+        fila(
+            Get,
+            "/fapi/v3/positionRisk",
+            Unico,
+            Verificado(COSTE_POSITION_RISK),
+        ),
         // :20 «5 ✔»
         fila(Get, "/fapi/v2/account", Unico, verificado(5, 0)),
         // :21 «20 ✔ (antes figuraba 1)»

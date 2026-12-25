@@ -22,15 +22,40 @@ async fn ficha11_el_429_de_velas_frena_prima_libro_ejecutor_y_clones() {
         let ((), velas) = tokio::join!(servidor, pedir(&cliente, &base, "PRUEBA", HORA_MS, 1));
         assert_eq!(velas.err(), Some(Fallo::Espera(Duration::from_secs(30))));
         let frenado = |e: Option<String>| e.is_some_and(|s| s.starts_with("RATE_LIMIT_COOLDOWN"));
-        assert!(frenado(ex.fetch_all_symbol_filters().now_or_never().and_then(Result::err)));
-        assert!(frenado(ex.fetch_position_risk().now_or_never().and_then(Result::err)));
-        assert!(frenado(clon.fetch_server_time().now_or_never().and_then(Result::err)));
-        let stop = ex.place_algo_leg("BTCUSDT", true, "STOP_MARKET", 0.01, 55000.0, 0.001, 0.1, "sl");
+        assert!(frenado(
+            ex.fetch_all_symbol_filters()
+                .now_or_never()
+                .and_then(Result::err)
+        ));
+        assert!(frenado(
+            ex.fetch_position_risk()
+                .now_or_never()
+                .and_then(Result::err)
+        ));
+        assert!(frenado(
+            clon.fetch_server_time()
+                .now_or_never()
+                .and_then(Result::err)
+        ));
+        let stop = ex.place_algo_leg(
+            "BTCUSDT",
+            true,
+            "STOP_MARKET",
+            0.01,
+            55000.0,
+            0.001,
+            0.1,
+            "sl",
+            false,
+            false,
+        );
         assert!(frenado(stop.now_or_never().and_then(Result::err)));
         let libro = cliente.get(format!("{base}/api/v3/ticker/bookTicker"));
         assert!(frenado(leer(libro).now_or_never().and_then(Result::err)));
     };
-    tokio::time::timeout(Duration::from_secs(5), prueba).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), prueba)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -53,13 +78,19 @@ async fn ficha11_el_429_del_ejecutor_avisa_a_los_lectores_de_su_base() {
         .con_host_local("ordenes.test", oyente.local_addr().unwrap().port())
         .unwrap();
     let prueba = async {
-        let servidor = responder(&oyente, "GET /fapi/v1/exchangeInfo ", "429 X\r\nRetry-After: 30");
+        let servidor = responder(
+            &oyente,
+            "GET /fapi/v1/exchangeInfo ",
+            "429 X\r\nRetry-After: 30",
+        );
         let ((), r) = tokio::join!(servidor, ex.fetch_all_symbol_filters());
         assert!(r.unwrap_err().contains("HTTP_429_RATE_LIMITED"));
         assert!(comprobar("ordenes.test").is_err());
         assert!(comprobar("precios.test").is_ok());
     };
-    tokio::time::timeout(Duration::from_secs(5), prueba).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), prueba)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -68,10 +99,14 @@ async fn ficha11_testnet_consulta_el_host_de_la_base_no_la_bandera() {
     let _ = avisar(&host(BINANCE_TESTNET_URL), 429, Some("60"));
     let mut ex = OrderExecutor::new(String::new(), String::new(), true);
     ex.set_paper_trading(true);
-    let r = ex.execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001).await;
+    let r = ex
+        .execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001)
+        .await;
     assert!(r.unwrap_err().starts_with("RATE_LIMIT_COOLDOWN"));
     let otro = ex.con_base_de_prueba("https://otra.test");
-    otro.execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001).await.unwrap();
+    otro.execute_reduce_only_market("BTCUSDT", true, 0.01, 0.001)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -84,7 +119,10 @@ async fn ficha11_el_host_no_incluye_esquema_puerto_ni_ruta() {
         .build()
         .unwrap();
     let pedido = cliente.get("http://DATOS.test:9876/otra?ruta=1");
-    let e = leer(pedido).now_or_never().expect("antes de la red").unwrap_err();
+    let e = leer(pedido)
+        .now_or_never()
+        .expect("antes de la red")
+        .unwrap_err();
     assert!(e.starts_with("RATE_LIMIT_COOLDOWN"));
     assert!(comprobar("otros.datos.test").is_ok());
 }

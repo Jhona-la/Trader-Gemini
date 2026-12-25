@@ -866,7 +866,11 @@ impl Estado {
 
     fn foto_de_margen(&mut self, holgada: bool) {
         if self.fotos_margen_pendientes > 0 {
-            self.fotos_margen_pendientes = if holgada { self.fotos_margen_pendientes - 1 } else { 2 };
+            self.fotos_margen_pendientes = if holgada {
+                self.fotos_margen_pendientes - 1
+            } else {
+                2
+            };
         }
     }
 
@@ -1540,7 +1544,11 @@ impl PuenteCuenta {
             completa: false,
             anterior,
             ultimo_aviso_margen: e.ultimo_aviso_margen.filter(|_| misma_cuenta),
-            fotos_margen_pendientes: if misma_cuenta && e.fotos_margen_pendientes > 0 { 2 } else { 0 },
+            fotos_margen_pendientes: if misma_cuenta && e.fotos_margen_pendientes > 0 {
+                2
+            } else {
+                0
+            },
             orden_sombra_f1: e.orden_sombra_f1,
             cartera_v5,
             cartera_relevo: conservar_cartera,
@@ -2164,7 +2172,9 @@ impl PuenteCuenta {
             return false;
         }
         if let Some(hora) = hora {
-            if e.ultimo_aviso_margen.is_some_and(|anterior| hora <= anterior) {
+            if e.ultimo_aviso_margen
+                .is_some_and(|anterior| hora <= anterior)
+            {
                 return false;
             }
             e.ultimo_aviso_margen = Some(hora);
@@ -2807,7 +2817,8 @@ impl PuenteCuenta {
         use ::execution_engine::colateral_index::CatalogoColateral;
         const POLVO_3A: f64 = 0.01; // mismo umbral del 3a USDT
         let datos = e.uso_cartera.as_ref()?;
-        if e.fotos_margen_pendientes > 0 || e.uso_pendiente_rest
+        if e.fotos_margen_pendientes > 0
+            || e.uso_pendiente_rest
             || datos.solicitado.elapsed() > CatalogoColateral::ventana_frescura_rest()
         {
             return None;
@@ -3113,7 +3124,10 @@ impl PuenteCuenta {
     /// acoplada (socket privado cortado/reconectado o evidencia inválida).
     pub fn cartera_necesita_resincronizar(&self) -> bool {
         let e = self.estado();
-        e.fotos_margen_pendientes > 0 || e.cartera_corte || e.cartera_evidencia_incompleta || e.uso_pendiente_rest
+        e.fotos_margen_pendientes > 0
+            || e.cartera_corte
+            || e.cartera_evidencia_incompleta
+            || e.uso_pendiente_rest
     }
 
     /// CARTERA-2b: registra un flujo externo de UN activo (income

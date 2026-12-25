@@ -994,19 +994,32 @@ mod tests {
         let posiciones = &arena.coins[0].positions;
         assert!(margen.is_none());
         let indice = adoptar_en_ranura_libre(
-            posiciones, fila.is_long(), fila.entry_price, cantidad, margen.unwrap_or_default(), 1000,
-        ).unwrap();
+            posiciones,
+            fila.is_long(),
+            fila.entry_price,
+            cantidad,
+            margen.unwrap_or_default(),
+            1000,
+        )
+        .unwrap();
         let pos = posiciones.get_slot(indice);
         pos.exchange_confirmed.store(true, Relaxed);
-        let conciliar = |f: &PositionRiskEntry| reconcile_arena_checked(std::slice::from_ref(f), &arena, 2000);
+        let conciliar =
+            |f: &PositionRiskEntry| reconcile_arena_checked(std::slice::from_ref(f), &arena, 2000);
         assert!(!conciliar(&fila).unresolved.is_empty());
         assert!(pos.is_open() && !pos.is_long.load(Relaxed));
         assert_eq!(arena.used_margin.load(Relaxed), 0.0);
         fila.leverage = 10.0;
         assert_eq!(conciliar(&fila).adjustments, 1);
         assert_eq!(conciliar(&fila).adjustments, 0);
-        assert_eq!(pos.margin_used.load(Relaxed), cantidad * fila.entry_price / 10.0);
-        assert_eq!(arena.used_margin.load(Relaxed), pos.margin_used.load(Relaxed));
+        assert_eq!(
+            pos.margin_used.load(Relaxed),
+            cantidad * fila.entry_price / 10.0
+        );
+        assert_eq!(
+            arena.used_margin.load(Relaxed),
+            pos.margin_used.load(Relaxed)
+        );
     }
 
     #[test]
@@ -1313,21 +1326,31 @@ mod pruebas_adl {
         let mut cola = ColaAdl::default();
         let mut avisos = Vec::new();
         for (largo, corto) in [(2, 1), (3, 1), (3, 4), (4, 3), (3, 2), (4, 3)] {
-            let texto = format!(r#"[
+            let texto = format!(
+                r#"[
                 {{"symbol":"X","positionSide":"LONG","positionAmt":"1","adl":{largo}}},
                 {{"symbol":"X","positionSide":"SHORT","positionAmt":"-1","adl":{corto}}}
-            ]"#);
-            cola.leer(&texto, |p, q| avisos.push((p.is_long(), q))).unwrap();
+            ]"#
+            );
+            cola.leer(&texto, |p, q| avisos.push((p.is_long(), q)))
+                .unwrap();
         }
-        assert_eq!(avisos, [(true, 3), (false, 4), (true, 4), (true, 4), (false, 3)]);
+        assert_eq!(
+            avisos,
+            [(true, 3), (false, 4), (true, 4), (true, 4), (false, 3)]
+        );
     }
 
     #[test]
     fn margen_adl_ilegible_no_pierde_la_posicion_y_el_cierre_borra_la_base() {
         let mut cola = ColaAdl::default();
         for valor in ["2", "null", "9", "\"?\"", "3", "3"] {
-            let texto = format!(r#"[{{"symbol":"X","positionSide":"BOTH","positionAmt":"1","adl":{valor}}}]"#);
-            let filas = cola.leer(&texto, |_, _| panic!("alerta sin subida")).unwrap();
+            let texto = format!(
+                r#"[{{"symbol":"X","positionSide":"BOTH","positionAmt":"1","adl":{valor}}}]"#
+            );
+            let filas = cola
+                .leer(&texto, |_, _| panic!("alerta sin subida"))
+                .unwrap();
             assert!(filas[0].is_open());
             if valor == "2" {
                 cola.leer("[]", |_, _| unreachable!()).unwrap();
@@ -1343,7 +1366,8 @@ mod pruebas_adl {
         let rota = r#"[{"symbol":"X","positionSide":"LONG","adl":4}]"#;
         assert!(cola.leer(rota, |_, _| unreachable!()).is_err());
         let mut avisos = Vec::new();
-        cola.leer(&fila.replace(":2", ":4"), |_, q| avisos.push(q)).unwrap();
+        cola.leer(&fila.replace(":2", ":4"), |_, q| avisos.push(q))
+            .unwrap();
         assert_eq!(avisos, [4]);
     }
 }

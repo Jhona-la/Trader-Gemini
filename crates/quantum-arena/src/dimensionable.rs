@@ -1335,7 +1335,10 @@ mod reparto_de_capital {
 
     #[test]
     fn sin_reparto_sigue_disponible_el_total() {
-        let libro = LibroDimensionable { saldo: Some(1650.0), ..Default::default() };
+        let libro = LibroDimensionable {
+            saldo: Some(1650.0),
+            ..Default::default()
+        };
         assert_eq!(libro.dimensionable(), Some(1650.0));
     }
 }

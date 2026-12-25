@@ -1960,10 +1960,14 @@ impl RiskEngine {
         // El techo inicial usa el mínimo ejecutable. Se vuelve a medir tras los rescates.
         let tablas = arena.tramos_mantenimiento.load();
         let tramos = tablas.as_ref().and_then(|t| {
-            t.get(&spec.symbol).or_else(|| t.get(&spec.symbol.to_ascii_uppercase()))
+            t.get(&spec.symbol)
+                .or_else(|| t.get(&spec.symbol.to_ascii_uppercase()))
         });
         let abierto = if tramos.is_some() {
-            coin.positions.slots().into_iter().filter(|p| p.is_open())
+            coin.positions
+                .slots()
+                .into_iter()
+                .filter(|p| p.is_open())
                 .map(|p| p.quantity.load(Ordering::Relaxed).abs() * current_price)
                 .sum::<f64>()
         } else {
@@ -1973,7 +1977,9 @@ impl RiskEngine {
             Some(t) => quantum_arena::mantenimiento::tramo(t, abierto + nuevo)
                 .map_or(f64::INFINITY, |t| t.tasa),
             None => tasa_mantenimiento_efectiva(
-                arena.registry.get_for_coin_strict(coin_id, "maintenance_margin_rate"),
+                arena
+                    .registry
+                    .get_for_coin_strict(coin_id, "maintenance_margin_rate"),
                 max_exchange_leverage,
             ),
         };

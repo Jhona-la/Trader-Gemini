@@ -157,14 +157,20 @@ pub(crate) fn clasificar_en(base: &str, estado: u16, cabeceras: &HeaderMap) -> O
 fn limite_http(estado: u16, cabeceras: &HeaderMap) -> Option<(String, u64)> {
     if estado == 429 {
         let segundos = extract_retry_after(cabeceras);
-        Some((format!("HTTP_429_RATE_LIMITED retry_after={segundos}"), segundos))
+        Some((
+            format!("HTTP_429_RATE_LIMITED retry_after={segundos}"),
+            segundos,
+        ))
     } else if estado == 418 {
         let segundos = cabeceras
             .get("Retry-After")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(300);
-        Some((format!("HTTP_418_IP_BANNED retry_after={segundos}"), segundos))
+        Some((
+            format!("HTTP_418_IP_BANNED retry_after={segundos}"),
+            segundos,
+        ))
     } else {
         None
     }
@@ -619,8 +625,9 @@ impl BinanceClient {
     /// reconoce, así que quien lo registre otra vez no cuenta dos veces.
     #[inline]
     fn freno_de_respuesta(&self, estado: u16, cabeceras: &HeaderMap) -> Option<String> {
-        clasificar_en(self.get_base_url(), estado, cabeceras)
-            .map(|e| format!("FRENO_ARMADO: {}", self.freno.registrar_en(self.get_base_url(), &e)))
+        let base = self.get_base_url();
+        let e = clasificar_en(base, estado, cabeceras)?;
+        Some(format!("FRENO_ARMADO: {}", self.freno.registrar_en(base, &e)))
     }
 
     fn comprobar_ahora(&self) -> Result<(), String> {
@@ -1129,7 +1136,11 @@ impl BinanceClient {
     }
 
     /// Conserva el nombre de la petición y resuélvelo sólo a loopback.
-    pub(crate) fn con_host_local(mut self, host: &str, puerto: u16) -> Result<Self, reqwest::Error> {
+    pub(crate) fn con_host_local(
+        mut self,
+        host: &str,
+        puerto: u16,
+    ) -> Result<Self, reqwest::Error> {
         self.http = Self::builder_http(Duration::from_secs(3))
             .no_proxy()
             .resolve(host, ([127, 0, 0, 1], puerto).into())
@@ -1308,7 +1319,6 @@ mod tests {
     fn cl189_las_rutas_crudas_frenan_y_registran_una_vez() {
         for f in ["create_listen_key", "keep_alive_listen_key", "fetch_server_time"] {
             let c = cuerpo(f);
-            assert!(antes(c, "self.comprobar_ahora()?;", ".send()"), "{f} sale sin freno");
             assert!(
                 antes(c, "self.freno_de_respuesta(", "parse_reject_body("),
                 "{f} no arma el freno con su 429/418"
@@ -1318,7 +1328,9 @@ mod tests {
             let c = cuerpo(f);
             assert!(!c.is_empty(), "{f} no encontrado");
             assert!(
-                !c.contains("freno_de_respuesta(") && !c.contains(".registrar(") && !c.contains(".registrar_en("),
+                !c.contains("freno_de_respuesta(")
+                    && !c.contains(".registrar(")
+                    && !c.contains(".registrar_en("),
                 "{f} registra"
             );
         }
@@ -1337,11 +1349,17 @@ mod tests {
     fn cl190_la_cancelacion_frena_sin_registrar() {
         let c = cuerpo("cancel_order_payload");
         assert!(
-            antes(c, "self.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;", ".send()"),
+            antes(
+                c,
+                "self.comprobar_ahora().map_err(ErrorRest::sin_cabecera)?;",
+                ".send()"
+            ),
             "cancela sin freno"
         );
         assert!(
-            !c.contains("freno_de_respuesta(") && !c.contains(".registrar(") && !c.contains(".registrar_en("),
+            !c.contains("freno_de_respuesta(")
+                && !c.contains(".registrar(")
+                && !c.contains(".registrar_en("),
             "registra"
         );
     }

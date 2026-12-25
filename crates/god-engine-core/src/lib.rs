@@ -3050,17 +3050,25 @@ impl GodEngineCore {
         canal: &mut audit_engine::auditor_interno::CanalAuditor,
     ) -> Option<audit_engine::auditor_interno::CoberturaAuditor> {
         self.auditor_interno.observar_canal(canal);
-        let (antes, cobertura) = canal.drenar(|cierre| self.registrar_fill_independiente_host(cierre));
+        let (antes, cobertura) =
+            canal.drenar(|cierre| self.registrar_fill_independiente_host(cierre));
         if antes == 0 && cobertura.faltan != 0 {
             // La muestra es de cartera. Una moneda sin otro cierre conservaría la nota anterior.
             let registro = &self.arena.registry;
             for moneda in 0..self.arena.coins.len() {
                 for clave in [
-                    "internal_discrepancy", "sombra_wr_disc", "sombra_wr_disc_ee",
-                    "sombra_wr_disc_n", "sombra_wr_disc_mitad_a", "sombra_wr_disc_mitad_b",
-                    "sombra_friccion_real_menos_modelada_bp", "sombra_friccion_ee_bp",
-                    "sombra_friccion_mitad_a_bp", "sombra_friccion_mitad_b_bp",
-                    "sombra_friccion_n", "friccion_promovida_bp",
+                    "internal_discrepancy",
+                    "sombra_wr_disc",
+                    "sombra_wr_disc_ee",
+                    "sombra_wr_disc_n",
+                    "sombra_wr_disc_mitad_a",
+                    "sombra_wr_disc_mitad_b",
+                    "sombra_friccion_real_menos_modelada_bp",
+                    "sombra_friccion_ee_bp",
+                    "sombra_friccion_mitad_a_bp",
+                    "sombra_friccion_mitad_b_bp",
+                    "sombra_friccion_n",
+                    "friccion_promovida_bp",
                 ] {
                     if registro.get_for_coin_strict(moneda, clave).is_some() {
                         registro.set_for_coin(moneda, clave, f64::NAN);
