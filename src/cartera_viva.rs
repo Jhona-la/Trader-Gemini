@@ -498,6 +498,20 @@ struct Objetivo {
 }
 
 impl Objetivo {
+    // La espera del disco queda en la tarea de cálculo, fuera del pulso de la mesa.
+    async fn guardar_direccion(&self) {
+        let Some(ruta) = std::env::var_os("TG_DIRECCION_SEIS").filter(|r| !r.is_empty()) else {
+            return;
+        };
+        let linea = self.linea();
+        let resultado =
+            tokio::task::spawn_blocking(move || write_atomic(Path::new(&ruta), linea.as_bytes()))
+                .await;
+        if !matches!(resultado, Ok(Ok(()))) {
+            eprintln!("no se publicó el objetivo de Seis: {resultado:?}");
+        }
+    }
+
     /// Para juzgarla después: la hora de la última vela y, por moneda, el peso y el precio.
     fn linea(&self) -> String {
         let pesos: Vec<_> = (self.pesos.iter())
@@ -1992,7 +2006,7 @@ impl Reloj {
     }
 }
 
-/// El llamador decide explícitamente cuándo activar la cuenta. No lee variables de entorno.
+/// El llamador decide explícitamente cuándo activar la cuenta. TG_DIRECCION_SEIS sólo indica la salida.
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes.
@@ -2001,6 +2015,7 @@ pub async fn mirar(seis: &Seis) -> Resultado<()> {
     b.datos(Dato::Hora).await?;
     let reglas = catalogo(&b.datos(Dato::Catalogo).await?)?;
     let o = calcular(&b, seis, &reglas, corte(b.ahora()), &mut Mapa::new()).await?;
+    o.guardar_direccion().await;
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     println!("OBJETIVO {}", o.linea());
     for (s, (peso, precio)) in o.pesos.iter().filter(|(_, (p, _))| *p != 0.0) {
@@ -2333,6 +2348,9 @@ async fn vigilar<B: Bolsa>(
                     &mut series,
                 )
                 .await;
+                if let Ok(o) = &resultado {
+                    o.guardar_direccion().await;
+                }
                 (series, resultado)
             });
         }
