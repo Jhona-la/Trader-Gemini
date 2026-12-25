@@ -1084,13 +1084,24 @@ async fn ensure_position_protected(
         entry_price,
         entry_tau_ms,
     } = posicion;
-    // B1.3: STOP_MARKET y TRAILING_STOP_MARKET cuentan como cobertura de
-    // pérdida (`vigilante::cobertura_leida`). Los errores se devuelven tal
-    // cual: el vigilante los clasifica con `freno_temporal`.
-    let (tp_covered, sl_covered) = execution_engine::vigilante::cobertura_leida(
-        executor.fetch_open_algo_orders(symbol).await,
-        is_long,
-    )?;
+    let paciente = executor.usa_objetivo_paciente();
+    let (tp_covered, sl_covered);
+    if paciente {
+        let piernas = executor.fetch_open_algo_orders(symbol).await?;
+        tp_covered = 0.0; // La conciliación descuenta ambos libros con la posición fresca.
+        sl_covered = execution_engine::executor::cobertura_stop_paciente(
+            &piernas,
+            symbol,
+            is_long,
+            executor.is_hedge_mode.load(Ordering::SeqCst),
+            pos_qty,
+        );
+    } else {
+        (tp_covered, sl_covered) = execution_engine::vigilante::cobertura_leida(
+            executor.fetch_open_algo_orders(symbol).await,
+            is_long,
+        )?;
+    }
     let tp_gap = (pos_qty - tp_covered).max(0.0);
     let sl_gap = (pos_qty - sl_covered).max(0.0);
     // I-14 (N44): cubierta del todo, sin el filtro. Antes lo pedía igual, y
@@ -1115,7 +1126,9 @@ async fn ensure_position_protected(
             })
         }
     };
-    if tp_gap < f.step_size && sl_gap < f.step_size {
+    // El cierre total no envía cantidad, también protege un resto inferior al paso.
+    let reponer_stop = sl_gap >= f.step_size || (paciente && sl_gap > 0.0);
+    if tp_gap < f.step_size && !reponer_stop {
         return Ok(ProtectionAudit {
             tp_gap: 0.0,
             sl_gap: 0.0,
@@ -1164,7 +1177,7 @@ async fn ensure_position_protected(
     // -4164 exceptúa las reduce-only. Si el exchange la rechaza,
     // `note_rejection` lo cuenta y el watchdog escala con EVIDENCIA (B3.5b),
     // no con una suposición; si la acepta, la posición queda cubierta.
-    if tp_gap >= f.step_size {
+    if !paciente && tp_gap >= f.step_size {
         let mut trig = tp_price;
         let frac_tp = ((tp_price - entry_price).abs() / entry_price).max(0.0015);
         for intent in 0..2 {
@@ -1252,7 +1265,7 @@ async fn ensure_position_protected(
             }
         }
     }
-    if sl_gap >= f.step_size {
+    if reponer_stop {
         let mut trig = sl_price;
         let frac_sl = ((sl_price - entry_price).abs() / entry_price).max(0.0015);
         for intent in 0..2 {
@@ -1339,6 +1352,23 @@ async fn ensure_position_protected(
                 }
             }
         }
+    }
+    if paciente && audit.sl_gap == 0.0 {
+        // El TP explícito de la ranura manda. Una adopción puede no tenerlo.
+        let precio = quantum_arena::symbol_registry::try_index(symbol)
+            .and_then(|i| arena.coins.get(i))
+            .and_then(|c| {
+                c.positions
+                    .slots()
+                    .into_iter()
+                    .find(|p| p.is_open() && p.is_long.load(Ordering::Relaxed) == is_long)
+            })
+            .map(|p| p.tp_price.load(Ordering::Relaxed))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(tp_price);
+        audit.tp_gap = executor
+            .conciliar_objetivo(symbol, is_long, tp_gap, precio, f)
+            .await?;
     }
     Ok(audit)
 }
@@ -7010,6 +7040,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // entrada colocaba entre las dos lecturas salía huérfano y
                     // se cancelaba.
                     let listado = executor.fetch_all_open_algo_orders().await;
+                    let objetivos = if executor.usa_objetivo_paciente() {
+                        executor.fetch_all_open_orders().await
+                    } else {
+                        Ok(Vec::new())
+                    };
                     let positions = match executor.fetch_position_risk().await {
                         Ok(positions) => positions,
                         Err(e) => {
@@ -7053,6 +7088,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             marcas_propias += purge_orphan_legs(&executor, &piernas, &positions).await;
                         }
                         Err(e) => lecturas.error("openAlgoOrders", &e),
+                    }
+                    match objetivos {
+                        Err(e) => lecturas.error("openOrders", &e),
+                        Ok(ordenes) => {
+                            let hedge = executor.is_hedge_mode.load(Ordering::SeqCst);
+                            let mut usadas = std::collections::HashMap::new();
+                            for orden in ordenes {
+                                let Some(largo) = orden.lado_objetivo(hedge) else { continue };
+                                if purgados.contains(&(orden.symbol.clone(), largo))
+                                    || execution_engine::reconciliation::objetivo_respaldado(
+                                        &positions, &orden, largo, &mut usadas,
+                                    )
+                                {
+                                    continue;
+                                }
+                                if let Err(e) = executor.cancelar_objetivo(&orden).await {
+                                    lecturas.error(&orden.symbol, &e);
+                                    // Una posición reducida aún necesita su SL. Sólo vetar la huérfana.
+                                    if execution_engine::reconciliation::cantidad_abierta_del_lado(
+                                        &positions, &orden.symbol, largo,
+                                    ).is_none() && anotar_huerfana_pendiente(&orden.symbol, largo) {
+                                        marcas_propias += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                     let mut naked_total = 0usize;
                     let mut sin_leer = 0usize;

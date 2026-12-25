@@ -74,6 +74,7 @@ fn f1_105_symbol_filter_min_notional_preservation() {
     let sf = SymbolFilter {
         step_size: 0.001,
         tick_size: 0.01,
+        min_qty: 0.001,
         min_notional: 100.0, // BTCUSDT real min_notional
     };
     assert_eq!(sf.min_notional, 100.0);

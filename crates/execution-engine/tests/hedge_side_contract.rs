@@ -39,5 +39,7 @@ fn cl12_el_protocolo_de_emergencia_del_host_respeta_el_lado() {
         .collect();
     assert!(!host.contains("p.symbol==parsed_sym_str&&p.position_amt.abs()>0.0"));
     assert!(!host.contains("cancel_all_symbol_orders(&parsed_sym_str)"));
-    assert_eq!(host.matches("cantidad_abierta_del_lado(").count(), 3);
+    // Cuatro: las tres del cierre de emergencia y la que veta el símbolo si no se puede quitar un
+    // objetivo que se quedó sin posición.
+    assert_eq!(host.matches("cantidad_abierta_del_lado(").count(), 4);
 }

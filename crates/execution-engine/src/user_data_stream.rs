@@ -1182,7 +1182,26 @@ impl UserDataStreamer {
         // falla, se marca protection_dirty: la hermana la purga/re-bracketea el
         // watchdog B2.6 en ≤5s — resolución confirmada por el exchange, no por
         // este log.
-        if update.status == OrderStatus::Filled {
+        // El stop puede dejar una GTX regular viva. Cerrar la admisión del
+        // símbolo hasta purgar con posición plana, incluso si el DELETE falla.
+        let stop = update.status == OrderStatus::Filled
+            && close_kind == Some("SL")
+            && matches!(
+                (update.position_side.as_str(), update.side.as_str()),
+                ("LONG" | "BOTH", "SELL") | ("SHORT" | "BOTH", "BUY")
+            );
+        if (stop || update.client_order_id.starts_with("wdTP_GTX_"))
+            && crate::executor::objetivo_paciente_activo()
+        {
+            if stop {
+                crate::purga_pendiente::PURGAS_PENDIENTES
+                    .anotar(&update.symbol, update.side == "SELL");
+            }
+            // Un fill de una GTX por sí solo no permite retirar el stop.
+            if new_fill || !update.status.is_active() {
+                quantum_arena::protection_health::mark_dirty();
+            }
+        } else if update.status == OrderStatus::Filled {
             // D-706 (DÉCIMA OLA · auditoría integral): las piernas que coloca el
             // watchdog de protección se llaman `wdTP_*` / `wdSL_*`, que no
             // terminan en `_TP` ni `_SL`: para ellas la lista quedaba VACÍA y ni
@@ -1489,6 +1508,18 @@ impl UserDataStreamer {
         }
 
         if !ev.a.positions.is_empty() {
+            if crate::executor::objetivo_paciente_activo() {
+                // También hay reducciones manuales y liquidaciones sin fill propio.
+                for p in &ev.a.positions {
+                    if matches!(p.position_side.as_str(), "LONG" | "SHORT")
+                        && numero_del_evento(p.position_amt.as_ref()) == Some(0.0)
+                    {
+                        crate::purga_pendiente::PURGAS_PENDIENTES
+                            .anotar(&p.symbol, p.position_side == "LONG");
+                    }
+                }
+                quantum_arena::protection_health::mark_dirty();
+            }
             let positions: Vec<RemotePosition> = ev
                 .a
                 .positions

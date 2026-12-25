@@ -109,6 +109,10 @@ pub struct OpenAlgoOrder {
     pub order_type: String,
     #[serde(rename = "positionSide", default)]
     pub position_side: String,
+    #[serde(rename = "side", default)]
+    pub lado: String,
+    #[serde(rename = "closePosition", default)]
+    pub cierre_total: bool,
     /// NEW | TRIGGERING | TRIGGERED | FINISHED | CANCELED | REJECTED | EXPIRED
     /// B1.3-fix: SIN el rename explícito serde buscaba la clave literal
     /// "algo_status" y el campo quedaba VACÍO — todo bracket parecía muerto
@@ -147,6 +151,12 @@ pub struct OrderAck {
     pub side: String,
     #[serde(rename = "type", default)]
     pub order_type: String,
+    #[serde(rename = "reduceOnly", default)]
+    pub solo_reducir: bool,
+    #[serde(rename = "timeInForce", default)]
+    pub vigencia: String,
+    #[serde(rename = "positionSide", default)]
+    pub lado_posicion: String,
     #[serde(rename = "updateTime", default)]
     pub update_time: u64,
     #[serde(default)]
@@ -154,6 +164,36 @@ pub struct OrderAck {
 }
 
 impl OrderAck {
+    pub(crate) fn lado_reductor(&self, hedge: bool) -> Option<bool> {
+        match (hedge, self.lado_posicion.as_str(), self.side.as_str()) {
+            (true, "LONG", "SELL") => Some(true),
+            (true, "SHORT", "BUY") => Some(false),
+            (false, "BOTH", "SELL") if self.solo_reducir => Some(true),
+            (false, "BOTH", "BUY") if self.solo_reducir => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Sólo los objetivos vivos del bot con evidencia de cierre en el modo observado.
+    pub fn lado_objetivo(&self, hedge: bool) -> Option<bool> {
+        let sello = self.client_order_id.strip_prefix("wdTP_GTX_")?;
+        if sello.len() != 16
+            || !sello.bytes().all(|b| b.is_ascii_digit())
+            || !self.is_active()
+            || self.order_type != "LIMIT"
+            || self.vigencia != "GTX"
+            || self.order_id == 0
+            || self.symbol.is_empty()
+            || self.price <= 0.0
+            || self.executed_qty < 0.0
+            || self.remaining_qty() <= 0.0
+            || (self.status == "PARTIALLY_FILLED") != (self.executed_qty > 0.0)
+        {
+            return None;
+        }
+        self.lado_reductor(hedge)
+    }
+
     // FIX #1502: Comparaciones insensibles a mayúsculas y espacios en blanco
     #[inline(always)]
     pub fn is_filled(&self) -> bool {
