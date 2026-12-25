@@ -5,6 +5,7 @@
 //! future holds that lock. Admission is checked immediately before each entry transport stage.
 //! Revocation cannot retract a request already admitted to the transport or an exchange fill.
 pub mod cartera;
+mod direccion_seis;
 
 use arc_swap::ArcSwap;
 use execution_engine::{
@@ -49,6 +50,7 @@ pub struct OmsSession {
     /// la entrada del OMS y en cada cruce de la frontera del transporte; nunca cierres.
     guarda_diaria: std::sync::OnceLock<Arc<GuardaDiariaHost>>,
     freno_cartera: std::sync::OnceLock<Arc<cartera::FrenoCartera>>,
+    direccion_seis: std::sync::OnceLock<direccion_seis::Seguidor>,
     /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
     ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
 }
@@ -1744,6 +1746,7 @@ impl OmsSession {
             al_cierre_externo: std::sync::OnceLock::new(),
             guarda_diaria: std::sync::OnceLock::new(),
             freno_cartera: std::sync::OnceLock::new(),
+            direccion_seis: std::sync::OnceLock::new(),
             ultimo_resumen: Mutex::new(None),
         }
     }
@@ -2657,6 +2660,7 @@ impl OmsSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .vincular_orden_con_cantidad(clave, request.client_order_id, request.quantity);
         }
+        self.admitir_seis(request)?;
         let guarded = GuardedEntry {
             session: self,
             token,
@@ -3155,6 +3159,7 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // Leverage confirmation may have awaited while OMS was revoked or replaced.
         let _permit = self.session.admit_transport(self.token, self.arena)?;
         self.revalidar_capital()?;
+        self.session.admitir_seis(request)?;
         // V4I (INV-F): la frontera es la entrega al transporte, no esta linea. Hasta que el
         // ejecutor entrega su primer POST, una revision vencida al empezar un paso abandona la
         // entrega (0 llamadas). V4J (punto 1): cada cruce de la frontera EJECUTA el validador
@@ -3163,7 +3168,11 @@ impl<T: EntryTransport> EntryTransport for GuardedEntry<'_, T> {
         // inicio del paso, tambien retiene el POST. Los candados se sueltan en el cruce: ninguno
         // durante la red.
         let frontera = quantum_arena::dimensionable::FronteraDeEnvio::nueva();
-        let validar = || self.session.entrega_vigente(self.token, self.arena, self.reserva);
+        let validar = || {
+            self.session.revisar_seis(request, frontera.cruzada())?;
+            self.session
+                .entrega_vigente(self.token, self.arena, self.reserva)
+        };
         let mut envio = std::pin::pin!(async { self.transport.submit_entry(request).await });
         std::future::poll_fn(|cx| {
             if !frontera.cruzada() {

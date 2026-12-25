@@ -392,8 +392,9 @@ async fn veto_y_revision_en_la_entrega_local_por_ruta() {
     }
 
     // Ruta maker a MARKET: GTX entregado, corte mientras el ejecutor espera la consulta, remanente.
-    for corte in CORTES {
+    for corte in CORTES.into_iter().chain(["direccion_seis"]) {
         let m = montaje().await;
+        let ruta = (corte == "direccion_seis").then(objetivo_corto);
         *m.servidor.ejecutada_gtx.lock().unwrap() = "0.005".into();
         m.servidor.retener_get.store(true, Ordering::Release);
         let clave = m.reservar(1);
@@ -402,7 +403,11 @@ async fn veto_y_revision_en_la_entrega_local_por_ruta() {
         let envio = m.sesion.dispatch_entry_reservada(&m.token, &t, &r, &m.arena, Some(clave));
         let barrera = async {
             m.servidor.llego_get.notified().await;
-            aplicar_corte(&m, corte);
+            if let Some(ruta) = &ruta {
+                m.sesion.seguir_direccion_seis(ruta.clone()).unwrap();
+            } else {
+                aplicar_corte(&m, corte);
+            }
             m.servidor.seguir_get.notify_one();
         };
         let (res, ()) = tokio::join!(envio, barrera);
@@ -415,6 +420,10 @@ async fn veto_y_revision_en_la_entrega_local_por_ruta() {
         // El GTX ejecuto 0,005: el error retenido no lleva al rollback ordinario; la reserva se
         // conserva para la reconciliacion (destino del host).
         let e = res.expect_err("fixture: el remanente retenido");
+        if let Some(ruta) = ruta {
+            std::fs::remove_file(ruta).unwrap();
+            assert!(e.contains("DIRECCION_SEIS REMANENTE"), "{e}");
+        }
         assert!(e.starts_with("MAKER_CHASE_UNVERIFIED"), "{corte}: {e}");
         assert_eq!(
             execution_engine::ioc_evidence::destino_tras_consulta(&e, execution_engine::OrderResolution::Timeout, None),
@@ -524,6 +533,98 @@ async fn relevo_invalida_token_sin_reusar_importe() {
     m.sesion.apply_snapshot(&token, Ok(posiciones_planas()), Ok(Vec::new()), fees, &m.arena, 3_000);
     let _ = m.sesion.dispatch_entry_reservada(&token, &t, &r, &m.arena, Some(nueva)).await;
     assert_eq!(m.servidor.ordenes().len(), 1, "la reserva vigente con el testigo nuevo no salio una vez");
+}
+
+fn objetivo_corto() -> std::path::PathBuf {
+    let ruta = std::env::temp_dir().join(format!("seis-{}.json", uuid::Uuid::now_v7()));
+    let ahora = quantum_engine::host_oms::reloj_utc_ms();
+    let vela = ahora / 14_400_000 * 14_400_000 - 3_600_000;
+    let datos = serde_json::json!({"vela":vela,"pesos":{ "BTCUSDT":[-0.2,100] }});
+    quantum_engine::model_manifest::write_atomic(&ruta, datos.to_string().as_bytes()).unwrap();
+    ruta
+}
+
+#[tokio::test]
+async fn direccion_seis_retiene_compra_de_entrada_pero_sale_compra_de_cierre() {
+    let m = montaje().await;
+    let ruta = objetivo_corto();
+    m.sesion.seguir_direccion_seis(ruta.clone()).unwrap();
+    let r = pedido(EntryRoute::Market, "cL_seis");
+    let clave = m.reservar(1);
+    let error = m
+        .sesion
+        .dispatch_entry_reservada(&m.token, m.ejecutor.as_ref(), &r, &m.arena, Some(clave))
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("OMS_ENTRY_WITHHELD: DIRECCION_SEIS RETENIDA peso=-0.2"));
+    assert_eq!(
+        (m.servidor.apalancamientos(), m.servidor.ordenes().len()),
+        (0, 0)
+    );
+    // Mismo símbolo, mismo BUY y mismo veto activo. Debe llegar al servidor local.
+    let _ = m
+        .ejecutor
+        .execute_reduce_only_market_with_reconciliation(SIMBOLO, false, 0.01, 0.001)
+        .await;
+    std::fs::remove_file(ruta).unwrap();
+    assert!(
+        m.servidor
+            .ordenes()
+            .iter()
+            .any(
+                |p| p.params.get("symbol").map(String::as_str) == Some(SIMBOLO)
+                    && p.params.get("side").map(String::as_str) == Some("BUY")
+                    && p.params.get("reduceOnly").map(String::as_str) == Some("true")
+            ),
+        "la dirección retuvo un cierre"
+    );
+}
+
+#[tokio::test]
+async fn direccion_seis_descarta_antes_de_preparar_nada() {
+    let m = montaje().await;
+    let contra = |moneda, largo| {
+        m.sesion
+            .contra_los_seis(moneda, (largo, 100.0, 0.01, 101.0, 99.0))
+    };
+    assert!(!contra(SIMBOLO, true), "sin lector no hay opinión");
+    let ruta = objetivo_corto();
+    m.sesion.seguir_direccion_seis(ruta.clone()).unwrap();
+    // La misma señal repetida se descarta siempre, no sólo la vez que se anota.
+    assert!((0..3).all(|_| contra(SIMBOLO, true)));
+    assert!(!contra(SIMBOLO, false), "a favor");
+    assert!(!contra("OTRAUSDT", true), "moneda que la cartera no nombra");
+    std::fs::remove_file(ruta).unwrap();
+    assert_eq!(
+        (m.servidor.apalancamientos(), m.servidor.ordenes().len()),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn direccion_seis_cambia_justo_antes_del_post() {
+    let m = montaje().await;
+    let ruta = objetivo_corto();
+    let r = pedido(EntryRoute::Ioc { price: 101.0 }, "cL_seis_ioc");
+    let t = Intercalado {
+        real: &m.ejecutor,
+        antes_de_apalancar: None,
+        antes_de_enviar: Some(Box::new(|| {
+            m.sesion.seguir_direccion_seis(ruta.clone()).unwrap()
+        })),
+    };
+    let clave = m.reservar(1);
+    let error = m
+        .sesion
+        .dispatch_entry_reservada(&m.token, &t, &r, &m.arena, Some(clave))
+        .await
+        .unwrap_err();
+    std::fs::remove_file(&ruta).unwrap();
+    assert!(error.contains("DIRECCION_SEIS RETENIDA"), "{error}");
+    assert_eq!(
+        (m.servidor.apalancamientos(), m.servidor.ordenes().len()),
+        (1, 0)
+    );
 }
 
 /// A1: con cualquier veto, el cierre defensivo (reduce-only) y la cancelacion conservan su
