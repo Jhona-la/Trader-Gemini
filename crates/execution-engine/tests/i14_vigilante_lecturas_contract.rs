@@ -58,9 +58,7 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
     );
     assert!(f.contains(")->Result<ProtectionAudit,String>{"));
     let lee = f
-        .find(
-            "vigilante::cobertura_leida(executor.fetch_open_algo_orders(symbol).await,is_long,)?;",
-        )
+        .find("letalgos=executor.fetch_open_algo_orders(symbol).await;")
         .unwrap_or(usize::MAX);
     // Sin el filtro no se coloca nada, pero los huecos leídos vuelven, como
     // antes de I-14: cuentan para la escalada.
@@ -85,6 +83,9 @@ fn i14_n44_la_proteccion_no_rellena_lo_que_no_leyo() {
         lee < huecos && huecos < cubierta && cubierta < filtro && filtro < coloca && coloca != 0,
         "se leen las piernas y sus huecos; cubierta, sale sin el filtro; si no, el filtro, con salida temprana, antes de colocar nada"
     );
+    // Un error de lectura sale antes de medir, con las dos formas de contar.
+    assert!(f.contains("vigilante::cobertura_leida(algos,is_long)?"));
+    assert!(f.contains("vigilante::cobertura_verificada(algos,symbol,is_long,dual)?"));
     assert!(!f.contains("get_symbol_filter(symbol).await?"));
     assert_eq!(f.matches("sin_filtro:None").count(), 4);
     assert_eq!(f.matches("colocacion_frenada:None").count(), 5);

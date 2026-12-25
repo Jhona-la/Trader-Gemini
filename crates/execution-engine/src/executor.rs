@@ -1917,13 +1917,26 @@ impl OrderExecutor {
         match res {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
-                serde_json::from_str(&body).map_err(|e| {
-                    format!(
-                        "POSITION_RISK_PARSE: {} body={}",
-                        e,
-                        crate::order_types::truncate(&body, 200)
-                    )
-                })
+                let filas: Vec<crate::reconciliation::PositionRiskEntry> =
+                    serde_json::from_str(&body).map_err(|e| {
+                        format!(
+                            "POSITION_RISK_PARSE: {} body={}",
+                            e,
+                            crate::order_types::truncate(&body, 200)
+                        )
+                    })?;
+                let mut vistas = std::collections::HashMap::new();
+                for (i, fila) in filas.iter().enumerate() {
+                    if !crate::execution_evidence::registrar_pierna(
+                        &mut vistas,
+                        &fila.symbol,
+                        &fila.position_side,
+                        fila.position_amt,
+                    ) {
+                        return Err(format!("POSITION_RISK_PARSE: pierna inválida en fila {i}"));
+                    }
+                }
+                Ok(filas)
             }
             Err(e) => Err(e),
         }
@@ -2260,6 +2273,38 @@ impl OrderExecutor {
         }
         let inv = exact_inverse(step_size);
         snap_floor(quantity * inv) / inv
+    }
+
+    /// Contrastar el grid decimal con los dos redondeos que hará execute_ioc_order.
+    /// Nunca aumentar el pedido para alcanzar un mínimo.
+    pub fn ioc_coincide_con_filtro(
+        filtro: SymbolFilter,
+        cantidad: f64,
+        precio_crudo: f64,
+        limite: f64,
+        largo: bool,
+    ) -> bool {
+        if ![filtro.min_notional, filtro.min_qty]
+            .iter()
+            .all(|m| m.is_finite() && *m > 0.0)
+        {
+            return false;
+        }
+        let rejilla = crate::fixed_filter::BinanceFixedFilter::with_limits(
+            filtro.tick_size,
+            filtro.step_size,
+            filtro.tick_size,
+            f64::MAX,
+            filtro.min_qty,
+            f64::MAX,
+            filtro.min_notional,
+        );
+        let Ok(orden) = rejilla.validate_and_quantize(precio_crudo, cantidad, !largo) else {
+            return false;
+        };
+        orden.price == limite
+            && orden.price == Self::round_price_to_tick(limite, filtro.tick_size, !largo)
+            && orden.qty == Self::round_to_step_size(cantidad, filtro.step_size)
     }
 
     // FIX #738: Redondeo direccional de precio: ceil para SELL, floor para BUY
@@ -9215,6 +9260,38 @@ mod tests_lote18 {
 
     pub(super) fn ok(cuerpo: &str) -> String {
         respuesta("200 OK", "Content-Type: application/json\r\n", cuerpo)
+    }
+
+    #[tokio::test]
+    async fn censo_posiciones_el_lector_no_confunde_ausencia_con_cero() {
+        let falta = ok(r#"[{"symbol":"BTCUSDT","positionSide":"LONG"}]"#);
+        let respuestas = vec![
+            falta,
+            filas(&[("LONG", "-1")]),
+            filas(&[("LONG", "1"), ("LONG", "1")]),
+            filas(&[("BOTH", "0"), ("SHORT", "-1")]),
+            filas(&[("LONG", "0"), ("SHORT", "-0.01")]),
+            ok("[]"),
+        ];
+        let (base, _, tarea) = servidor(respuestas).await.expect("servidor local");
+        let lector = ejecutor(&base, true);
+        for caso in ["sin cantidad", "signo", "duplicada", "modos mezclados"] {
+            let lectura = lector.fetch_position_risk().await;
+            assert!(
+                matches!(&lectura, Err(e) if e.starts_with("POSITION_RISK_PARSE:")),
+                "{caso}: {lectura:?}"
+            );
+        }
+        let validas = lector.fetch_position_risk().await.expect("dos lados");
+        assert_eq!(validas.len(), 2);
+        assert!(!validas[0].is_open());
+        assert!(validas[1].is_open() && !validas[1].is_long());
+        assert!(lector
+            .fetch_position_risk()
+            .await
+            .expect("lista vacía")
+            .is_empty());
+        tarea.abort();
     }
 
     fn modo(dual: bool) -> String {

@@ -1084,24 +1084,23 @@ async fn ensure_position_protected(
         entry_price,
         entry_tau_ms,
     } = posicion;
+    // B1.3: STOP_MARKET y TRAILING_STOP_MARKET cuentan como cobertura de
+    // pérdida (`vigilante::cobertura_leida`). Los errores se devuelven tal
+    // cual: el vigilante los clasifica con `freno_temporal`.
+    let algos = executor.fetch_open_algo_orders(symbol).await;
     let paciente = executor.usa_objetivo_paciente();
-    let (tp_covered, sl_covered);
-    if paciente {
-        let piernas = executor.fetch_open_algo_orders(symbol).await?;
-        tp_covered = 0.0; // La conciliación descuenta ambos libros con la posición fresca.
-        sl_covered = execution_engine::executor::cobertura_stop_paciente(
-            &piernas,
-            symbol,
-            is_long,
-            executor.is_hedge_mode.load(Ordering::SeqCst),
-            pos_qty,
+    let dual = executor.is_hedge_mode.load(Ordering::SeqCst);
+    let (tp_covered, sl_covered) = if paciente {
+        // La conciliación descuenta los dos libros con la posición fresca: aquí sólo cuenta el stop.
+        let sl = execution_engine::executor::cobertura_stop_paciente(
+            &algos?, symbol, is_long, dual, pos_qty,
         );
+        (0.0, sl)
+    } else if std::env::var("TG_COBERTURA_VERIFICADA").as_deref() == Ok("1") {
+        execution_engine::vigilante::cobertura_verificada(algos, symbol, is_long, dual)?
     } else {
-        (tp_covered, sl_covered) = execution_engine::vigilante::cobertura_leida(
-            executor.fetch_open_algo_orders(symbol).await,
-            is_long,
-        )?;
-    }
+        execution_engine::vigilante::cobertura_leida(algos, is_long)?
+    };
     let tp_gap = (pos_qty - tp_covered).max(0.0);
     let sl_gap = (pos_qty - sl_covered).max(0.0);
     // I-14 (N44): cubierta del todo, sin el filtro. Antes lo pedía igual, y
@@ -1545,6 +1544,35 @@ enum VetoPrevioAlEnvio {
     Envolvente,
     /// B3.6: el símbolo está suspendido por el breaker de fees.
     FeeBreaker,
+}
+
+/// Sólo la ruta IOC de apertura. Ningún cierre pasa por esta puerta.
+fn ruta_ioc_de_entrada(
+    comprobar: bool,
+    filtro: execution_engine::executor::SymbolFilter,
+    cantidad: f64,
+    precio_crudo: f64,
+    limite: f64,
+    largo: bool,
+) -> Option<execution_engine::entry_dispatch::EntryRoute> {
+    use execution_engine::entry_dispatch::EntryRoute;
+    if comprobar {
+        if !execution_engine::executor::OrderExecutor::ioc_coincide_con_filtro(
+            filtro,
+            cantidad,
+            precio_crudo,
+            limite,
+            largo,
+        ) {
+            return None;
+        }
+        return Some(EntryRoute::Ioc { price: limite });
+    }
+    Some(if limite > 0.0 && limite.is_finite() {
+        EntryRoute::Ioc { price: limite }
+    } else {
+        EntryRoute::Market
+    })
 }
 
 /// CORR-T1: los dos primeros vetos previos al envío, en su orden (antes en línea en la decisión
@@ -9837,11 +9865,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     dyn_tick_size,
                                     !final_is_long,
                                 );
-                                if ioc_price > 0.0 && ioc_price.is_finite() {
-                                    EntryRoute::Ioc { price: ioc_price }
-                                } else {
-                                    EntryRoute::Market
-                                }
+                                let comprobar = std::env::var("TG_FILTRO_IOC").as_deref() == Ok("1");
+                                let Some(ruta) = ruta_ioc_de_entrada(
+                                    comprobar, sym_filter, final_qty, raw_ioc_price, ioc_price, final_is_long,
+                                ) else {
+                                    telemetry_engine::telemetry_err!(
+                                        "[FILTRO-IOC] {}: límite, lote o nocional sin validar", parsed_sym_str
+                                    );
+                                    if rollback_positions(&arena_clone) {
+                                        quantum_engine::host_oms::EntrySettlement::release_for(&reservation);
+                                    }
+                                    return;
+                                };
+                                ruta
                             };
                             let entry_request = EntryRequest {
                                 symbol: &parsed_sym_str,
@@ -12410,6 +12446,87 @@ mod tests {
                 .aplicar(strikes),
             0
         );
+    }
+
+    #[test]
+    fn censo_ioc_decide_antes_de_configurar_apalancamiento() {
+        use execution_engine::entry_dispatch::EntryRoute;
+        use execution_engine::executor::{OrderExecutor, SymbolFilter};
+        let filtro = SymbolFilter {
+            tick_size: 0.001,
+            step_size: 0.1,
+            min_qty: 0.1,
+            min_notional: 5.0,
+        };
+        let crudo = 1.219 * (1.0 + 0.00059);
+        let limite = OrderExecutor::round_price_to_tick(crudo, filtro.tick_size, false);
+        assert_eq!(limite, 1.219);
+        let elegir = |activo, cantidad, precio| {
+            ruta_ioc_de_entrada(activo, filtro, cantidad, crudo, precio, true)
+        };
+        // 41 lotes * 0,1 * 1,219 = 4,9979. Con 42 sí cabe.
+        assert_eq!(
+            elegir(false, 4.15, limite),
+            Some(EntryRoute::Ioc { price: limite })
+        );
+        assert_eq!(elegir(true, 4.15, limite), None);
+        assert_eq!(
+            elegir(true, 4.25, limite),
+            Some(EntryRoute::Ioc { price: limite })
+        );
+        assert_eq!(elegir(false, 4.25, 0.0), Some(EntryRoute::Market));
+        assert_eq!(elegir(true, 4.25, 0.0), None);
+        assert_eq!(elegir(true, 4.25, f64::NAN), None);
+        assert_eq!(
+            ruta_ioc_de_entrada(
+                true,
+                SymbolFilter {
+                    min_qty: 0.0,
+                    ..filtro
+                },
+                4.25,
+                crudo,
+                limite,
+                true
+            ),
+            None
+        );
+        let venta = OrderExecutor::round_price_to_tick(crudo, filtro.tick_size, true);
+        assert_eq!(
+            ruta_ioc_de_entrada(true, filtro, 4.25, crudo, venta, false),
+            Some(EntryRoute::Ioc { price: venta })
+        );
+    }
+
+    #[test]
+    fn censo_ioc_la_ruta_del_host_revierte_sin_despachar() {
+        let fuente = include_str!("god_engine.rs");
+        let tramo = fuente
+            .split_once("let raw_ioc_price =")
+            .expect("precio")
+            .1
+            .split_once("let entry_request = EntryRequest")
+            .expect("pedido")
+            .0;
+        let codigo: String = tramo
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            codigo.contains("letcomprobar=std::env::var(\"TG_FILTRO_IOC\").as_deref()==Ok(\"1\");")
+        );
+        assert!(codigo.contains(concat!(
+            "letSome(ruta)=ruta_ioc_de_entrada(",
+            "comprobar,sym_filter,final_qty,raw_ioc_price,ioc_price,final_is_long,",
+            ")else{"
+        )));
+        assert!(codigo.contains(concat!(
+            "ifrollback_positions(&arena_clone){",
+            "quantum_engine::host_oms::EntrySettlement::release_for(&reservation);",
+            "}return;};ruta};"
+        )));
+        assert!(!codigo.contains("EntryRoute::Market"));
     }
 
     /// CORR-T1 (N1 CODEX2, T1): el FEE-BREAKER veta FUNCIONALMENTE la entrada del símbolo

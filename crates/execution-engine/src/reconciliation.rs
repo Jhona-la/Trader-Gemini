@@ -14,10 +14,10 @@ use serde::Deserialize;
 pub struct PositionRiskEntry {
     #[serde(default)]
     pub symbol: String,
+    // Sin valor por defecto: una cantidad ausente no es una posición cerrada.
     #[serde(
         rename = "positionAmt",
-        deserialize_with = "crate::order_types::string_or_f64",
-        default
+        deserialize_with = "crate::order_types::string_or_f64"
     )]
     pub position_amt: f64,
     #[serde(

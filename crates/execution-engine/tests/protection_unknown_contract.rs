@@ -28,8 +28,10 @@ fn open_algo_fetch_failure_is_unknown_and_cannot_create_legs() {
         "failed coverage evidence must be explicit"
     );
     let lectura = compacted
-        .find("cobertura_leida(executor.fetch_open_algo_orders(symbol).await,is_long,)?;")
+        .find("cobertura_leida(algos,is_long)?")
         .expect("failed coverage evidence must be explicit");
+    assert!(compacted.contains("letalgos=executor.fetch_open_algo_orders(symbol).await;"));
+    assert!(compacted.contains("cobertura_verificada(algos,symbol,is_long,dual)?"));
     let colocacion = compacted.find(".place_algo_leg(").expect("leg placement");
     assert!(
         lectura < colocacion,
