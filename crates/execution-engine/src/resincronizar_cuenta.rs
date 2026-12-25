@@ -888,6 +888,45 @@ mod r_rest_f1_tests {
         }
     }
 
+    /// F1 del 24 dic 2026, 19:10: con VETUSDT abierta, tras el corte la cartera no volvió a estar completa
+    /// hasta que se cerró. El stream dice `"ma":"USDT"` y `/fapi/v2/account` no trae ese campo: es la misma
+    /// posición, con la misma marca y la misma cantidad.
+    #[tokio::test]
+    async fn r_rest_f1_h2d_posicion_abierta_sin_margin_asset_en_rest() {
+        let cuerpo = r#"{"assets":[{"asset":"USDT","walletBalance":"90","updateTime":1798157409370},{"asset":"BTC","walletBalance":"0","updateTime":0}],"positions":[{"symbol":"VETUSDT","positionSide":"SHORT","positionAmt":"-1106","unrealizedProfit":"0.01880200","updateTime":1798156808250},{"symbol":"VETUSDT","positionSide":"LONG","positionAmt":"0","unrealizedProfit":"0","updateTime":0}],"totalMarginBalance":"90","multiAssetsMargin":true}"#;
+        for (ma, cantidad, admite) in [
+            (Some("USDT"), "-1106", true),
+            (None, "-1106", true),
+            (Some("BTC"), "-1106", false),
+            (Some("USDT"), "-1107", false),
+        ] {
+            let puente = PuenteCuenta::new();
+            let mut previa = LecturaCartera::from(&parse_account_cartera(cuerpo).unwrap());
+            let mut posiciones = previa.posiciones.replace(Vec::new()).unwrap();
+            posiciones.truncate(1);
+            posiciones[0].margin_asset = ma.map(str::to_string);
+            puente.observar_cartera_rest(&previa);
+            let vigente = puente.ticket();
+            puente
+                .observar_cartera_stream(
+                    vigente.era(),
+                    vigente.socket(),
+                    &crate::puente_cuenta::EventoCartera {
+                        tiempo_ms: Some(1798156808250),
+                        activos: Vec::new(),
+                        posiciones,
+                    },
+                )
+                .unwrap();
+            let rest = cuerpo.replace("-1106", cantidad);
+            let resultado = restaurar_h2(&puente, &rest).await;
+            assert_eq!(resultado.is_ok(), admite, "ma={ma:?} cantidad={cantidad}");
+            if let Ok(foto) = resultado {
+                assert!(foto.observacion.is_some_and(|o| o.completa));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn r_rest_f1_h2b_activo_en_cero_admite_su_primera_marca() {
         let puente = PuenteCuenta::new();
