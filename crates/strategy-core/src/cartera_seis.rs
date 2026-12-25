@@ -516,45 +516,47 @@ fn reparte(notas: &[f64], f: &Foto) -> Vec<f64> {
     w
 }
 
-/// Dólares de posición que hacen falta de media por moneda para que quepan las órdenes, de 5 como poco.
-const POR_MONEDA: f64 = 8.0;
-/// Entrar y salir cuesta: la que ya está dentro aguanta hasta caer a tantas veces el corte.
+/// La que ya está dentro sale cuando se queda a tantas veces de lo que se pide a una nueva: entrar y salir cuesta.
 const AGUANTE: f64 = 1.6;
+/// Lo que una posición tiene que pasar de su mínimo para darla por buena: el precio se mueve hasta que se pone.
+const HOLGURA: f64 = 1.05;
+/// Si lo que no llega al mínimo es menos que esto de lo pedido, se deja como está.
+const SOBRA: f64 = 0.1;
 
-/// Cuántas monedas caben con `dinero` de posición: un número par, de diez a [`PUESTOS`].
-pub fn cuantas_caben(dinero: f64) -> usize {
-    let mitad = dinero / POR_MONEDA / 2.0;
-    2 * mitad.clamp(MINIMO as f64 / 2.0, PUESTOS as f64 / 2.0) as usize
-}
-
-/// Con poco dinero no caben cien monedas. Se queda con las de más peso, la mitad por lado, y les reparte lo de
-/// las demás. Si caben todas, no toca nada. Con 50 dólares a 3 veces el tamaño se empieza con 18 y la ganancia por
-/// unidad de riesgo es la misma: CRECIMIENTO_Y_DINERO.md (Consejo, 25 dic 2026).
-pub fn las_que_caben(objetivo: &[f64], actual: &[f64], cuantas: usize) -> Vec<f64> {
-    if objetivo.iter().filter(|x| **x != 0.0).count() <= cuantas {
+/// Con poco dinero no caben cien monedas: Binance no admite órdenes de menos de 5 dólares. De cada lado quita las
+/// que peor llegan a su mínimo y reparte lo suyo entre las demás, hasta que llegan todas las que quedan.
+/// `minimos`, en la misma unidad que los pesos. Con 50 dólares a 3 veces el tamaño quedan unas quince:
+/// CRECIMIENTO_Y_DINERO.md (Consejo, 25 dic 2026).
+pub fn las_que_caben(objetivo: &[f64], actual: &[f64], minimos: &[f64]) -> Vec<f64> {
+    let dentro = |i: usize| actual[i] * objetivo[i] > 0.0;
+    let bruto = |v: &[usize]| v.iter().map(|&i| objetivo[i].abs()).sum::<f64>();
+    let todas: Vec<_> = (0..objetivo.len())
+        .filter(|&i| objetivo[i] != 0.0)
+        .collect();
+    let cortas: Vec<_> = (todas.iter().copied())
+        .filter(|&i| !dentro(i) && objetivo[i].abs() < minimos[i])
+        .collect();
+    if bruto(&cortas) <= SOBRA * bruto(&todas) {
         return objetivo.to_vec();
     }
-    let corte = cuantas / 2;
     let mut quedan = vec![0.0; objetivo.len()];
     for lado in [1.0, -1.0] {
-        let mut orden: Vec<_> = (0..objetivo.len())
+        let llega = |i: usize| {
+            let aguante = if dentro(i) { AGUANTE } else { 1.0 };
+            aguante * objetivo[i].abs() / minimos[i]
+        };
+        let mut orden: Vec<_> = (todas.iter().copied())
             .filter(|&i| objetivo[i] * lado > 0.0)
             .collect();
-        orden.sort_by(|&a, &b| objetivo[b].abs().total_cmp(&objetivo[a].abs()));
-        let mut dentro: Vec<_> = (orden.iter().copied().enumerate())
-            .filter(|&(r, i)| (r as f64) < AGUANTE * corte as f64 && actual[i] * lado > 0.0)
-            .map(|(_, i)| i)
-            .collect();
-        let faltan = corte.saturating_sub(dentro.len());
-        let nuevas: Vec<_> = (orden.iter().copied())
-            .filter(|i| !dentro.contains(i))
-            .take(faltan)
-            .collect();
-        dentro.extend(nuevas);
-        let suma = |v: &[usize]| v.iter().map(|&i| objetivo[i].abs()).sum::<f64>();
-        let veces = suma(&orden) / suma(&dentro);
-        for i in dentro {
-            quedan[i] = objetivo[i] * veces;
+        orden.sort_by(|&a, &b| llega(b).total_cmp(&llega(a)));
+        // Cuantas más quedan, menos le toca a cada una; la última es siempre la que peor llega.
+        let total = bruto(&orden);
+        let n = (1..=orden.len())
+            .rev()
+            .find(|&n| llega(orden[n - 1]) * total / bruto(&orden[..n]) >= HOLGURA)
+            .unwrap_or(0);
+        for &i in &orden[..n] {
+            quedan[i] = objetivo[i] * total / bruto(&orden[..n]);
         }
     }
     quedan
@@ -803,39 +805,39 @@ mod tests {
     }
 
     #[test]
-    fn con_poco_dinero_se_queda_con_las_de_mas_peso() {
-        let dinero = [0.0, 50.0, 150.0, 500.0, 1_600.0, 1e9];
-        assert_eq!(dinero.map(cuantas_caben), [10, 10, 18, 62, 100, 100]);
+    fn con_poco_dinero_quita_las_que_no_llegan_a_su_minimo() {
         let objetivo = [0.4, 0.3, 0.2, 0.1, 0.0, -0.5, -0.3, -0.2];
         let nada = [0.0; 8];
-        assert_eq!(las_que_caben(&objetivo, &nada, 7), objetivo, "caben todas");
+        // La única que no llega es un 5 % de lo pedido: se deja como está.
+        assert_eq!(las_que_caben(&objetivo, &nada, &[0.15; 8]), objetivo);
+        assert_eq!(
+            las_que_caben(&objetivo, &nada, &[2.0; 8]),
+            nada,
+            "no cabe ninguna"
+        );
         // Dos por lado. La tercera de cada lado, que ya estaba dentro, gana a la segunda; una del otro lado no cuenta.
         let actual = [0.0, -0.3, 0.2, 0.0, 0.5, 0.0, 0.0, -0.2];
-        for (tenia, bien) in [
-            (
-                nada,
-                [4.0 / 7.0, 3.0 / 7.0, 0.0, 0.0, 0.0, -0.625, -0.375, 0.0],
-            ),
-            (
-                actual,
-                [
-                    2.0 / 3.0,
-                    0.0,
-                    1.0 / 3.0,
-                    0.0,
-                    0.0,
-                    -5.0 / 7.0,
-                    0.0,
-                    -2.0 / 7.0,
-                ],
-            ),
+        let cuartos = |a: f64, b: f64| (a / (a + b), b / (a + b));
+        for (tenia, (a, b), (c, d), segunda) in [
+            (nada, cuartos(0.4, 0.3), cuartos(0.5, 0.3), true),
+            (actual, cuartos(0.4, 0.2), cuartos(0.5, 0.2), false),
         ] {
-            let w = las_que_caben(&objetivo, &tenia, 4);
+            let bien = if segunda {
+                [a, b, 0.0, 0.0, 0.0, -c, -d, 0.0]
+            } else {
+                [a, 0.0, b, 0.0, 0.0, -c, 0.0, -d]
+            };
+            let w = las_que_caben(&objetivo, &tenia, &[0.35; 8]);
             assert!(
                 w.iter().zip(bien).all(|(a, b)| (a - b).abs() < 1e-12),
                 "{w:?}"
             );
         }
+        // Una con un mínimo grande sale ella y no arrastra a las demás.
+        let mut minimos = [0.05; 8];
+        minimos[0] = 5.0;
+        let w = las_que_caben(&objetivo, &nada, &minimos);
+        assert!(w[0] == 0.0 && w[1] > 0.49 && w[5] == -0.5, "{w:?}");
     }
 
     #[test]

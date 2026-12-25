@@ -30,9 +30,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use strategy_core::cartera_seis::{
-    con_banda, cuantas_caben, las_que_caben, Seis, Serie, HORAS, PASO,
-};
+use strategy_core::cartera_seis::{con_banda, las_que_caben, Seis, Serie, HORAS, PASO};
 use tokio::task::JoinSet;
 
 // Con el disco lleno, los de la biblioteca abortan el programa y dejarían posiciones sin vigilar.
@@ -952,6 +950,7 @@ impl Ronda {
         let mut posiciones = Vec::new();
         let mut actuales = Vec::new();
         let mut metas = Vec::new();
+        let mut minimos = Vec::new();
         for s in &nombres {
             let r = reglas[s];
             let cantidad = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
@@ -967,9 +966,14 @@ impl Ronda {
             posiciones.push(cantidad);
             actuales.push(actual);
             metas.push(peso);
+            // Un paso entero también puede valer más que el mínimo: en BTC son unos 90 dólares.
+            let paso = objetivo
+                .pesos
+                .get(s)
+                .map_or(0.0, |&(_, precio)| r.limite.step_size * precio);
+            minimos.push(r.limite.min_notional.max(paso) / (capital * tamano));
         }
-        let caben = cuantas_caben(capital * tamano);
-        let metas: Vec<_> = (las_que_caben(&metas, &actuales, caben).into_iter())
+        let metas: Vec<_> = (las_que_caben(&metas, &actuales, &minimos).into_iter())
             .map(|p| p * tamano)
             .collect();
         let reglas_mesa = filtros
