@@ -655,9 +655,15 @@ async fn kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones() {
         // revisar y frenarían las entradas de las demás pruebas.
         for modo in ["0", "1"] {
             let mut hijo = std::process::Command::new(std::env::current_exe().unwrap());
-            hijo.args(["--exact", "kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones"])
-                .envs([("TG_KELLY_PRECIO_REAL", modo), (HIJO, "1")]);
-            assert!(hijo.status().unwrap().success(), "TG_KELLY_PRECIO_REAL={modo}");
+            hijo.args([
+                "--exact",
+                "kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones",
+            ])
+            .envs([("TG_KELLY_PRECIO_REAL", modo), (HIJO, "1")]);
+            assert!(
+                hijo.status().unwrap().success(),
+                "TG_KELLY_PRECIO_REAL={modo}"
+            );
         }
         return;
     }
@@ -669,7 +675,8 @@ async fn kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones() {
         let registro = m.ejecutor.registry();
         registro.register_intent(id, SIMBOLO, "BUY", "BOTH", "MARKET", 0.01, 900);
         let flujo = execution_engine::user_data_stream::UserDataStreamer::new(
-            m.ejecutor.client().clone(), registro,
+            m.ejecutor.client().clone(),
+            registro,
         );
         for (t, estado, precio, cantidad, total, promedio) in [
             (1, "PARTIALLY_FILLED", 100.1, primera, primera, 100.1),
@@ -687,18 +694,42 @@ async fn kelly_aprende_desde_el_precio_medio_sin_mover_las_protecciones() {
             r.confirmar_llenado(&m.arena, Some(0.01)).unwrap();
         }
         let d = quantum_engine::host_oms::resolver_resultado_de_entrada(
-            Ok(()), &m.sesion, &m.token, &m.arena, &m.ejecutor, &r, id, 0.01, PLAZO,
-        ).await;
-        assert_eq!(d, DesenlaceDeEntrada::Confirmada { ejecutada: 0.01, envio_ambiguo: false });
+            Ok(()),
+            &m.sesion,
+            &m.token,
+            &m.arena,
+            &m.ejecutor,
+            &r,
+            id,
+            0.01,
+            PLAZO,
+        )
+        .await;
+        assert_eq!(
+            d,
+            DesenlaceDeEntrada::Confirmada {
+                ejecutada: 0.01,
+                envio_ambiguo: false
+            }
+        );
         let posiciones = &m.arena.coins[0].positions;
         let s = posiciones.slot_0.snapshot().unwrap();
-        assert_eq!((s.entry_price, s.sl_price, s.tp_price, s.quantity), (100.0, 90.0, 110.0, 0.01));
+        assert_eq!(
+            (s.entry_price, s.sl_price, s.tp_price, s.quantity),
+            (100.0, 90.0, 110.0, 0.01)
+        );
         let e = entrada_abierta(posiciones, true).unwrap();
         let cierre = BracketClose {
-            symbol: SIMBOLO.into(), was_long: true, qty: e.cantidad, entry_price: e.precio,
-            exit_price: 101.0, pnl_gross: gross_pnl(true, e.precio, 101.0, e.cantidad),
-            comision_entrada_usdt: e.comision_usdt, comision: Some(0.001),
-            activo_comision: "USDT".into(), ..Default::default()
+            symbol: SIMBOLO.into(),
+            was_long: true,
+            qty: e.cantidad,
+            entry_price: e.precio,
+            exit_price: 101.0,
+            pnl_gross: gross_pnl(true, e.precio, 101.0, e.cantidad),
+            comision_entrada_usdt: e.comision_usdt,
+            comision: Some(0.001),
+            activo_comision: "USDT".into(),
+            ..Default::default()
         };
         let neto = cierre.checked_numeric_net_pnl().unwrap();
         let base = if activo { media } else { 100.0 };

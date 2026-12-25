@@ -3062,9 +3062,19 @@ pub async fn resolver_resultado_de_entrada(
             } else {
                 // Cero es entrada desconocida: en real una media incompleta no enseña.
                 let precio = precio_ejecutado(
-                    &executor.registry(), &reservation.symbol, client_id, remanente.as_deref(), ejecutada,
-                ).unwrap_or(0.0);
-                reservation.confirmar_llenado_con_precio(arena, Some(ejecutada), marca, Some(precio))
+                    &executor.registry(),
+                    &reservation.symbol,
+                    client_id,
+                    remanente.as_deref(),
+                    ejecutada,
+                )
+                .unwrap_or(0.0);
+                reservation.confirmar_llenado_con_precio(
+                    arena,
+                    Some(ejecutada),
+                    marca,
+                    Some(precio),
+                )
             };
             if confirmacion.is_ok() && arena.cartera_uso.load(Ordering::Acquire) {
                 if let Some(marca) = marca_margen_compuesto.unwrap_or(marca) {

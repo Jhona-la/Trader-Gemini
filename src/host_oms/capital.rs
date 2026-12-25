@@ -77,7 +77,9 @@ fn movimientos(
             tipo if risk_engine::drawdown::es_flujo_externo(tipo)
                 || matches!(
                     tipo,
-                    "AUTO_EXCHANGE" | "CONTEST_REWARD" | "WELCOME_BONUS"
+                    "AUTO_EXCHANGE"
+                        | "CONTEST_REWARD"
+                        | "WELCOME_BONUS"
                         | "STRATEGY_UMFUTURES_TRANSFER"
                 ) =>
             {
@@ -317,13 +319,26 @@ mod pruebas {
             "STRATEGY_UMFUTURES_TRANSFER",
         ] {
             let abono = fila(7, tipo, 2.0);
-            let filas = [abono.clone(), abono, fila(8, tipo, -1.0), fila(7, "TRANSFER", 3.0)];
+            let filas = [
+                abono.clone(),
+                abono,
+                fila(8, tipo, -1.0),
+                fila(7, "TRANSFER", 3.0),
+            ];
             let (c, _) = movimientos(&filas, 10, 20, 19, &HashMap::new()).unwrap();
             assert_eq!((c.ingresos, c.retiradas), (5.0, 1.0), "{tipo}");
-            assert_eq!((c.realizado, c.financiacion, c.comisiones), (0.0, 0.0, 0.0), "{tipo}");
+            assert_eq!(
+                (c.realizado, c.financiacion, c.comisiones),
+                (0.0, 0.0, 0.0),
+                "{tipo}"
+            );
         }
         // El abono de BFUSD se recibe en Spot. Esta cuenta USD-M no opera opciones.
-        for tipo in ["BFUSD_REWARD", "OPTIONS_PREMIUM_FEE", "OPTIONS_SETTLE_PROFIT"] {
+        for tipo in [
+            "BFUSD_REWARD",
+            "OPTIONS_PREMIUM_FEE",
+            "OPTIONS_SETTLE_PROFIT",
+        ] {
             assert!(movimientos(&[fila(1, tipo, 1.0)], 10, 20, 19, &HashMap::new()).is_err());
         }
     }

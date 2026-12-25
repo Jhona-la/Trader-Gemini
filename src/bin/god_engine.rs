@@ -1851,7 +1851,10 @@ impl CierresContados {
     // por conexión. El día más reciente persiste: tras reconectar tampoco readmitimos
     // avisos anteriores a los siete días completos conservados, aunque ya no esté el ID.
     fn conocida(&self, clave: &(String, u64, u64), dia: u64) -> bool {
-        self.por_dia.keys().next_back().is_some_and(|&d| d > dia + 7)
+        self.por_dia
+            .keys()
+            .next_back()
+            .is_some_and(|&d| d > dia + 7)
             || self.ejecuciones.contains(clave)
             || self.por_dia.values().any(|v| v.contains(clave))
     }
@@ -1976,7 +1979,8 @@ impl CierresContados {
         for e in &mut self.en_curso {
             if let Some(id) = &e.objetivo_paciente {
                 e.llena |= registro.get(id).is_some_and(|o| {
-                    o.symbol == e.simbolo && o.order_id == e.orden
+                    o.symbol == e.simbolo
+                        && o.order_id == e.orden
                         && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
                         && matches!(o.status, OrderStatus::Canceled | OrderStatus::Expired)
                 });
@@ -12626,12 +12630,14 @@ mod tests {
         let mut o = CierresContados::default();
         let mut c = ejecucion(7, 1, 0);
         c.objetivo_paciente = Some("wdTP_GTX_7".into());
-        (c.was_long, c.qty, c.entry_price, c.exit_price, c.pnl_gross) = (true, 0.5, 100.0, 101.0, 0.5);
+        (c.was_long, c.qty, c.entry_price, c.exit_price, c.pnl_gross) =
+            (true, 0.5, 100.0, 101.0, 0.5);
         c.activo_comision = "USDT".into();
         c.comision_entrada_usdt = Some(0.0);
         c.comision = Some(0.01);
         assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), 0));
-        let mut o: CierresContados = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        let mut o: CierresContados =
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
         let tarde = 90 * 60_000;
         assert!(o.acabadas(tarde).is_empty());
         c.ts_ms = tarde;
@@ -12639,7 +12645,9 @@ mod tests {
         c.orden_llena = true;
         c.comision = Some(0.02);
         assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), tarde));
-        let [(neto, false)] = o.acabadas(tarde)[..] else { panic!("una sola operación") };
+        let [(neto, false)] = o.acabadas(tarde)[..] else {
+            panic!("una sola operación")
+        };
         assert!((neto - 0.97).abs() < 1e-12);
         assert!(o.acabadas(tarde).is_empty());
     }
@@ -12652,14 +12660,17 @@ mod tests {
         c.qty = 0.5;
         o.suma(&c, Some(0.4), 1);
         let registro = execution_engine::order_registry::OrderRegistry::new();
-        registro.apply_ack(&execution_engine::OrderAck {
-            client_order_id: "wdTP_GTX_7".into(),
-            symbol: c.symbol.clone(),
-            order_id: 7,
-            executed_qty: 0.75,
-            status: "CANCELED".into(),
-            ..Default::default()
-        }, 2);
+        registro.apply_ack(
+            &execution_engine::OrderAck {
+                client_order_id: "wdTP_GTX_7".into(),
+                symbol: c.symbol.clone(),
+                order_id: 7,
+                executed_qty: 0.75,
+                status: "CANCELED".into(),
+                ..Default::default()
+            },
+            2,
+        );
         o.revisar_objetivos(&registro);
         assert!(o.acabadas(2).is_empty()); // Falta un trozo en la cola del host.
         c.qty = 0.25;
@@ -12747,9 +12758,8 @@ mod tests {
     #[test]
     fn cien_mil_ejecuciones_en_treinta_dias_conservan_solo_la_ventana() {
         const DIA: u64 = 86_400_000;
-        let mut o: CierresContados = serde_json::from_str(
-            r#"{"ejecuciones":[["XUSDT",7,100001]]}"#,
-        ).unwrap();
+        let mut o: CierresContados =
+            serde_json::from_str(r#"{"ejecuciones":[["XUSDT",7,100001]]}"#).unwrap();
         assert!(!o.admitir(&ejecucion(7, 100_001, DIA)));
         for i in 1..=100_000 {
             let t = DIA + (i - 1) * 30 * DIA / 100_000;
@@ -12758,7 +12768,8 @@ mod tests {
         assert!(o.ejecuciones.is_empty());
         assert_eq!(o.por_dia.len(), 8);
         assert!(o.por_dia.values().map(|v| v.len()).sum::<usize>() <= 26_667);
-        let mut o: CierresContados = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        let mut o: CierresContados =
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
         assert!(!o.admitir(&ejecucion(7, 100_000, 30 * DIA)));
         assert!(!o.admitir(&ejecucion(7, 1, DIA))); // Ya podada: tampoco se readmite.
         assert!(o.admitir(&ejecucion(7, 100_002, 23 * DIA))); // Borde inclusivo.

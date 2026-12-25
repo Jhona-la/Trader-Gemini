@@ -866,8 +866,11 @@ impl Anterior {
             return anclas.starts_with(&self.anclas);
         }
         // Antes sólo se guardaban las cuentas de medianoche.
-        anclas.iter().filter(|a| a.0 % DIA <= MARGEN)
-            .take(self.anclas.len()).eq(self.anclas.iter())
+        anclas
+            .iter()
+            .filter(|a| a.0 % DIA <= MARGEN)
+            .take(self.anclas.len())
+            .eq(self.anclas.iter())
     }
 }
 
@@ -1282,9 +1285,17 @@ mod pruebas {
         let mut r = Registro::default();
         let mitad = T + DIA / 2;
         for (ms, patrimonio) in [(T, 1000.0), (mitad, 1010.0), (T + DIA, 1070.0)] {
-            r.cuentas.insert(ms, Cuenta { ms, patrimonio, posiciones: 1 });
+            r.cuentas.insert(
+                ms,
+                Cuenta {
+                    ms,
+                    patrimonio,
+                    posiciones: 1,
+                },
+            );
         }
-        r.tamanos.extend([(T, 1.0), (T + PASO, 1.0), (mitad, 3.0), (T + DIA, 2.0)]);
+        r.tamanos
+            .extend([(T, 1.0), (T + PASO, 1.0), (mitad, 3.0), (T + DIA, 2.0)]);
         let (informe, _, anclas) = evaluar(&r, &BTreeMap::new());
         assert_eq!(anclas.len(), 3);
         let viejo = json!({"anclas": [anclas[0], anclas[2]]});
