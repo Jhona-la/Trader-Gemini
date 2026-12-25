@@ -40,7 +40,7 @@ pub fn dormidas(s: &Serie, cuando: &[usize]) -> Vec<[f64; DORMIDAS]> {
     };
     let mut nudo =
         f::chern_simons_witten_knot::ChernSimonsWittenKnotEngine::new(Default::default());
-    let calor = f::landauer_bec_hopfield::LandauerThermodynamicEngine::default();
+    let calor = f::landauer_bec_hopfield::LandauerThermodynamicEngine;
     let mut choque =
         g::riemann_burgers_shockwave::RiemannBurgersShockwaveEngine::new(Default::default());
     let mut escala = g::wheeler_dewitt_minisuperspace::WheelerDeWittMinisuperspaceEngine::new(
@@ -48,7 +48,7 @@ pub fn dormidas(s: &Serie, cuando: &[usize]) -> Vec<[f64; DORMIDAS]> {
     );
     let mut rugosa =
         g::fractional_rough_volatility::FractionalRoughVolatilityEngine::new(Default::default());
-    let libre = f::voiculescu_jarzynski_svgd::VoiculescuFreeProbabilityEngine::default();
+    let libre = f::voiculescu_jarzynski_svgd::VoiculescuFreeProbabilityEngine;
     let mut gas = f::gross_pitaevskii_bec::GrossPitaevskiiBecEngine::new(Default::default());
     let suelo = f::cover_orabona_wfr_ville::GrossmanZhouKyleFloorEngine::new(1.0, 1.0);
     let mut infla = g::starobinsky_inflationary_attractor::StarobinskyInflationaryEngine::new(

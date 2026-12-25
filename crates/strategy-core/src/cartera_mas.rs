@@ -153,8 +153,8 @@ pub fn horas(minutos: &[[f64; 3]]) -> Vec<Hora> {
     (0..minutos.len() / 60)
         .map(|h| {
             let mut o = [0.0; 12];
-            for i in h * 60..(h + 1) * 60 {
-                let (cruda, q) = (r(i), o_cero(minutos[i][1]));
+            for (i, minuto) in minutos.iter().enumerate().skip(h * 60).take(60) {
+                let (cruda, q) = (r(i), o_cero(minuto[1]));
                 let x = o_cero(cruda);
                 let antes = if i == 0 { 0.0 } else { o_cero(r(i - 1)) };
                 if i % 15 == 0 {
@@ -232,13 +232,13 @@ fn propios(a: &mut [Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
                 let t = z.signum() / (z.abs() + (z * z + 1.0).sqrt());
                 let c = 1.0 / (t * t + 1.0).sqrt();
                 let s = t * c;
-                for k in 0..n {
-                    let (x, y) = (a[k][p], a[k][q]);
-                    (a[k][p], a[k][q]) = (c * x - s * y, s * x + c * y);
+                for f in a.iter_mut() {
+                    let (x, y) = (f[p], f[q]);
+                    (f[p], f[q]) = (c * x - s * y, s * x + c * y);
                 }
-                for k in 0..n {
-                    let (x, y) = (a[p][k], a[q][k]);
-                    (a[p][k], a[q][k]) = (c * x - s * y, s * x + c * y);
+                let (antes, desde_q) = a.split_at_mut(q);
+                for (x, y) in antes[p].iter_mut().zip(&mut desde_q[0]) {
+                    (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
                 }
                 for f in v.iter_mut() {
                     let (x, y) = (f[p], f[q]);
