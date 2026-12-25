@@ -258,6 +258,31 @@ impl Registro {
             .map_or(1.0, |(_, x)| *x)
     }
 
+    // Sólo un cambio de tamaño exige una cuenta intermedia. Cada tramo aporta USDT
+    // a tamaño uno y todos comparten el patrimonio inicial del día.
+    fn retorno_unitario(&self, t: u64, dia: Ventana) -> Option<(f64, Vec<Cuenta>)> {
+        let retorno = dia.retorno()?;
+        let mut tamano = self.tamano(t);
+        let mut anterior = dia.inicio?;
+        let mut neto = 0.0;
+        let mut cambios = Vec::new();
+        for (&ms, &nuevo) in self.tamanos.range(t + 1..t + DIA) {
+            if nuevo != tamano {
+                let cuenta = self.ancla(ms)?;
+                neto += (cuenta.patrimonio - anterior.patrimonio) / tamano;
+                cambios.push(cuenta);
+                anterior = cuenta;
+                tamano = nuevo;
+            }
+        }
+        if cambios.is_empty() {
+            return Some((retorno / tamano, cambios));
+        }
+        neto += (dia.fin?.patrimonio - anterior.patrimonio) / tamano;
+        let r = neto / dia.inicio?.patrimonio;
+        r.is_finite().then_some((r, cambios))
+    }
+
     fn ancla(&self, t: u64) -> Option<Cuenta> {
         let (&ms, &c) = self.cuentas.range(t..=t + MARGEN).next()?;
         (!self.lectura.cuentas_ambiguas.contains(&ms)).then_some(c)
@@ -634,7 +659,15 @@ fn importe(x: Option<f64>) -> String {
     x.map_or_else(|| "N/D".into(), |v| format!("{v:+.6}"))
 }
 
-fn linea(t: u64, v: Ventana, b: &Balance, e: &Evidencia, uso: &str, fallos: &[String]) -> String {
+fn linea(
+    t: u64,
+    v: Ventana,
+    unitario: Option<f64>,
+    b: &Balance,
+    e: &Evidencia,
+    uso: &str,
+    fallos: &[String],
+) -> String {
     let alcance = if b.objetivo_sin_filtro.is_some() {
         "sin_filtro"
     } else {
@@ -666,7 +699,7 @@ fn linea(t: u64, v: Ventana, b: &Balance, e: &Evidencia, uso: &str, fallos: &[St
         String::new()
     };
     let media = importe((e.contra_mitad.count > 0).then_some(e.media * 1e4));
-    let frente = importe(v.retorno().map(|r| (r - RESERVA) * 1e4));
+    let frente = importe(unitario.map(|r| (r - RESERVA) * 1e4));
     format!(
         "{} UTC {} {} objetivo_{}={}{parcial} cuenta={} observado={} r_pb={} vs_reserva_pb={frente} media_pb={media} brecha={} {} {} sin_atribuir={} E_mitad={:.5} E_cero={:.5}{}",
         fecha(t), e.estado(), uso, alcance, importe(b.objetivo), importe(b.cuenta),
@@ -721,21 +754,25 @@ fn evaluar(r: &Registro, detalles: &BTreeMap<u64, Detalle>) -> (Value, Vec<Strin
             }));
         }
         let b = balance(sumar(&tramos), v.neto());
+        let juicio = r.retorno_unitario(t, v);
+        let unitario = juicio.as_ref().map(|(r, _)| *r);
         let uso = if e.agotada.is_some() {
             "DETENIDA"
         } else if primero.is_none_or(|inicio| dia < inicio) {
             "INICIO_PARCIAL"
         } else if esperado != Some(dia) {
             "HUECO_PREVIO"
-        } else if let Some(neto) = v.retorno() {
+        } else if let Some((neto, cambios)) = juicio {
             if anclas.is_empty() {
                 anotar(&mut anclas, v.inicio.unwrap());
             }
+            for cuenta in cambios {
+                anotar(&mut anclas, cuenta);
+            }
             anotar(&mut anclas, v.fin.unwrap());
-            // Se juzga la estrategia, no la palanca: lo ganado, por cada vez el dinero.
-            e.observar(dia, neto / r.tamano(t));
+            e.observar(dia, neto);
             esperado = Some(dia + 1);
-            if (neto / r.tamano(t)).abs() > TOPE {
+            if neto.abs() > TOPE {
                 "CONTADO_CON_RECORTE"
             } else {
                 "CONTADO"
@@ -745,12 +782,13 @@ fn evaluar(r: &Registro, detalles: &BTreeMap<u64, Detalle>) -> (Value, Vec<Strin
         } else {
             "SIN_ANCLAS_VALIDAS"
         };
-        lineas.push(linea(t, v, &b, &e, uso, &fallos));
+        lineas.push(linea(t, v, unitario, &b, &e, uso, &fallos));
         filas.push(json!({
             "dia_utc": fecha(t), "estado": e.estado(), "uso": uso, "ventana": v,
             "cambio_observado": v.cambio(), "retorno": v.retorno(),
-            "frente_reserva_pb": v.retorno().map(|x| (x - RESERVA) * 1e4),
-            "frente_mitad_pb": v.retorno().map(|x| (x - MITAD) * 1e4),
+            "retorno_unitario": unitario,
+            "frente_reserva_pb": unitario.map(|x| (x - RESERVA) * 1e4),
+            "frente_mitad_pb": unitario.map(|x| (x - MITAD) * 1e4),
             "usdt": b, "descuadres_por_hora": fallos, "ville": e.resumen(), "decisiones": decisiones,
         }));
     }
@@ -760,7 +798,7 @@ fn evaluar(r: &Registro, detalles: &BTreeMap<u64, Detalle>) -> (Value, Vec<Strin
             "reserva": RESERVA, "mitad": MITAD, "tope": TOPE, "alfa": ALFA_ESTRATEGIA,
             "umbral": e.contra_mitad.threshold, "margen_ms": MARGEN, "tolerancia_usdt": TOLERANCIA,
         },
-        "anclas": anclas, "dias": filas,
+        "por_tramos": true, "anclas": anclas, "dias": filas,
     });
     (informe, lineas, anclas)
 }
@@ -818,12 +856,25 @@ fn leer_detalles(carpeta: &Path) -> Resultado<BTreeMap<u64, Detalle>> {
 #[derive(Deserialize)]
 struct Anterior {
     anclas: Anclas,
+    #[serde(default)]
+    por_tramos: bool,
+}
+
+impl Anterior {
+    fn coincide(&self, anclas: &Anclas) -> bool {
+        if self.por_tramos {
+            return anclas.starts_with(&self.anclas);
+        }
+        // Antes sólo se guardaban las cuentas de medianoche.
+        anclas.iter().filter(|a| a.0 % DIA <= MARGEN)
+            .take(self.anclas.len()).eq(self.anclas.iter())
+    }
 }
 
 fn comprobar_historia(ruta: &Path, anclas: &Anclas) -> Resultado<()> {
     if ruta.try_exists()? {
         let antes: Anterior = serde_json::from_reader(BufReader::new(fs::File::open(ruta)?))?;
-        if !anclas.starts_with(&antes.anclas) {
+        if !antes.coincide(anclas) {
             return Err(
                 "cambió o falta una cuenta ya apostada. Se conserva vigia.json, sin emitir ALTO"
                     .into(),
@@ -1224,6 +1275,28 @@ mod pruebas {
         assert_eq!(dia["usdt"]["cuenta"], json!(60.0));
         assert!(dia["usdt"]["diferencia"].as_f64().unwrap().abs() < 1e-10);
         assert_eq!(informe["ville"]["recortes"], 1);
+    }
+
+    #[test]
+    fn el_juicio_divide_cada_ganancia_por_el_tamano_vigente() {
+        let mut r = Registro::default();
+        let mitad = T + DIA / 2;
+        for (ms, patrimonio) in [(T, 1000.0), (mitad, 1010.0), (T + DIA, 1070.0)] {
+            r.cuentas.insert(ms, Cuenta { ms, patrimonio, posiciones: 1 });
+        }
+        r.tamanos.extend([(T, 1.0), (T + PASO, 1.0), (mitad, 3.0), (T + DIA, 2.0)]);
+        let (informe, _, anclas) = evaluar(&r, &BTreeMap::new());
+        assert_eq!(anclas.len(), 3);
+        let viejo = json!({"anclas": [anclas[0], anclas[2]]});
+        let antes: Anterior = serde_json::from_value(viejo).unwrap();
+        assert!(antes.coincide(&anclas));
+        let nuevo: Anterior = serde_json::from_value(informe.clone()).unwrap();
+        assert!(!nuevo.coincide(&antes.anclas));
+        assert_eq!(informe["dias"][0]["retorno"], json!(0.07));
+        assert_eq!(informe["ville"]["media_sin_recorte"], json!(0.03)); // (10 + 60/3) / 1000
+        assert_eq!(informe["ville"]["recortes"], 0);
+        r.cuentas.remove(&mitad);
+        assert_eq!(evaluar(&r, &BTreeMap::new()).0["ville"]["dias"], 0);
     }
 
     /// A tamaño tres el dinero se mueve el triple y la estrategia es la misma.
