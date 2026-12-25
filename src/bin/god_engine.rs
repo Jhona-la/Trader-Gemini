@@ -550,16 +550,15 @@ impl ControlLiquidacion {
 
 fn posiciones_de_arranque(
     primera: Option<Vec<ActivePosition>>,
-    respaldo: execution_engine::ReconciliationReport,
+    respaldo: &[execution_engine::PositionRiskEntry],
 ) -> Vec<ActivePosition> {
     // reconcile ya aplicó PositionRiskEntry::is_open, sin umbral de cantidad.
     primera.unwrap_or_else(|| {
         respaldo
-            .open_positions
-            .into_iter()
+            .iter()
             .map(|p| ActivePosition {
                 is_long: p.is_long(),
-                symbol: p.symbol,
+                symbol: p.symbol.clone(),
                 qty: p.position_amt.abs(),
                 entry_price: p.entry_price,
                 leverage: p.leverage,
@@ -4269,7 +4268,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         p.leverage
                     );
                 }
-                riesgos_arranque = report.open_positions;
                 for s in &report.suspicious_active_orders {
                     telemetry_server::telemetry_log!("   ⚠️ ORDEN SOSPECHOSA: {}", s);
                 }
@@ -4278,7 +4276,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "🧾 [RECONCILIACIÓN ARRANQUE] Exposición reconstruida vía positionRisk."
                     );
                 }
-                restored_positions = Some(posiciones_de_arranque(restored_positions, report));
+                restored_positions = Some(posiciones_de_arranque(
+                    restored_positions,
+                    &report.open_positions,
+                ));
+                riesgos_arranque = report.open_positions;
             }
             Err(e) => {
                 telemetry_server::telemetry_log!(
@@ -12092,7 +12094,7 @@ mod tests {
         let entradas: Vec<execution_engine::PositionRiskEntry> =
             serde_json::from_value(filas).unwrap();
         let informe = reconcile(&entradas, &OrderRegistry::default());
-        let recuperadas = posiciones_de_arranque(primera.ok(), informe);
+        let recuperadas = posiciones_de_arranque(primera.ok(), &informe.open_positions);
         assert_eq!(recuperadas.len(), 4);
         for (pos, real) in recuperadas.iter().zip(esperadas) {
             assert_eq!(
@@ -12112,7 +12114,7 @@ mod tests {
                 position_amt: 1.0,
                 ..Default::default()
             });
-        assert!(posiciones_de_arranque(Some(Vec::new()), informe).is_empty());
+        assert!(posiciones_de_arranque(Some(Vec::new()), &informe.open_positions).is_empty());
     }
 
     #[test]
@@ -12893,6 +12895,7 @@ mod tests {
             step_size: 0.1,
             min_qty: 0.1,
             min_notional: 5.0,
+            ..Default::default()
         };
         let crudo = 1.219 * (1.0 + 0.00059);
         let limite = OrderExecutor::round_price_to_tick(crudo, filtro.tick_size, false);

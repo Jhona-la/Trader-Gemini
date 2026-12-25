@@ -1034,18 +1034,10 @@ impl OrderExecutor {
     /// CAPITAL-UNICO V4J (punto 1): cruce de la frontera del transporte de una orden con su
     /// intencion ya registrada. Retenida (la entrega ya no vale), la intencion se cierra como un
     /// rechazo local: la orden nunca salio.
-    fn cruzar_frontera(
-        &self,
-        symbol: &str,
-        client_order_id: &str,
-        timestamp: u64,
-    ) -> Result<(), String> {
-        self.validar_entrada_por_retirada(symbol)
-            .and_then(|_| quantum_arena::dimensionable::cruzar_frontera_de_envio())
-            .inspect_err(|_| {
-                self.order_registry
-                    .mark_local_reject(client_order_id, timestamp);
-            })
+    fn cruzar_frontera(&self, client_order_id: &str, timestamp: u64) -> Result<(), String> {
+        quantum_arena::dimensionable::cruzar_frontera_de_envio().inspect_err(|_| {
+            self.order_registry.mark_local_reject(client_order_id, timestamp);
+        })
     }
 
     #[cfg(any(test, feature = "loopback-contract"))]
@@ -3917,6 +3909,7 @@ impl OrderExecutor {
         timestamp: u64,
     ) -> Result<FillReport, String> {
         exigir_moneda_del_bot(symbol)?;
+        self.validar_entrada_por_retirada(symbol)?;
         if quantity.is_infinite() || quantity.is_nan() || quantity <= 0.0 {
             return Err(
                 "SEGURIDAD: quantity inválido (infinito, NaN o <= 0.0). Orden abortada."
@@ -4009,7 +4002,7 @@ impl OrderExecutor {
                 .unwrap_or("")
                 .to_string();
             // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
-            self.cruzar_frontera(symbol, &client_order_id, timestamp)?;
+            self.cruzar_frontera(&client_order_id, timestamp)?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
                 &api_secret,
@@ -4051,7 +4044,7 @@ impl OrderExecutor {
         // CAPITAL-UNICO V4J (punto 1): frontera del transporte en el ultimo instante antes de la
         // entrega al cliente HTTP (intencion registrada y firma hechas; ninguna espera entre el
         // cruce y la entrega). Retenida, la intencion se cierra (la orden nunca salio).
-        self.cruzar_frontera(symbol, &client_order_id, timestamp)?;
+        self.cruzar_frontera(&client_order_id, timestamp)?;
         let res = self.client.execute_order_payload_typed(buf.as_str()).await;
         match &res {
             Ok((limits, ack)) => {
@@ -4380,7 +4373,6 @@ impl ExecutionProvider for OrderExecutor {
                     Some(payload.time_in_force.as_str())
                 };
 
-                self.cruzar_frontera(symbol, &payload.client_order_id, payload.timestamp)?;
                 if let Err(e) = self.ws.send_order_payload(
                     &api_key,
                     &api_secret,
@@ -4429,7 +4421,6 @@ impl ExecutionProvider for OrderExecutor {
                 );
             }
 
-            self.cruzar_frontera(symbol, &payload.client_order_id, payload.timestamp)?;
             let res = self.client.execute_order_payload_typed(buf.as_str()).await;
             match &res {
                 Ok((limits, ack)) => {
@@ -4536,6 +4527,7 @@ impl ExecutionProvider for OrderExecutor {
         client_order_id: &str,
     ) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
+        self.validar_entrada_por_retirada(symbol)?;
         let final_quantity = Self::round_to_step_size(quantity, step_size);
         if final_quantity == 0.0 {
             return Err("Volumen 0 despues de round_to_step_size".to_string());
@@ -4601,7 +4593,6 @@ impl ExecutionProvider for OrderExecutor {
                 .unwrap_or("")
                 .to_string();
             // V4J (punto 1): la via WS (stub, inalcanzable) cruza igual antes de su entrega.
-            self.validar_entrada_por_retirada(symbol)?;
             quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
             if let Err(e) = self.ws.send_order_payload(
                 &api_key,
@@ -4809,6 +4800,7 @@ impl ExecutionProvider for OrderExecutor {
         client_order_id: &str,
     ) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
+        self.validar_entrada_por_retirada(symbol)?;
         if !quantity.is_finite() || quantity <= 0.0 {
             return Err(
                 "SEGURIDAD: quantity inválido (infinito, NaN o <= 0.0). Orden abortada."
@@ -4899,7 +4891,7 @@ impl ExecutionProvider for OrderExecutor {
         // reserva y reconcilia).
         // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega;
         // retenida, la intencion se cierra (la orden nunca salio).
-        self.cruzar_frontera(symbol, client_order_id, timestamp)?;
+        self.cruzar_frontera(client_order_id, timestamp)?;
         match self.client.execute_order_payload_body(buf.as_str()).await {
             Ok((limits, body)) => {
                 self.update_limits(&limits);
@@ -4941,6 +4933,7 @@ impl ExecutionProvider for OrderExecutor {
         client_order_id: &str,
     ) -> Result<(), String> {
         exigir_moneda_del_bot(symbol)?;
+        self.validar_entrada_por_retirada(symbol)?;
         // FMT-220: preserve the API, not an undocumented USD-M capability.
         // This gate precedes paper success, signing, and account/network effects.
         if !crate::binance_api::SUPPORTS_NATIVE_ICEBERG {
@@ -5007,7 +5000,6 @@ impl ExecutionProvider for OrderExecutor {
         buf.push_str(signature);
 
         // CAPITAL-UNICO V4J (punto 1): frontera en el ultimo instante antes de la entrega.
-        self.validar_entrada_por_retirada(symbol)?;
         quantum_arena::dimensionable::cruzar_frontera_de_envio()?;
         let res = self.client.execute_order_payload(buf.as_str()).await;
         match res {
@@ -10019,6 +10011,8 @@ mod tests_lote18 {
             assert_eq!(peticiones.len(), 3);
             assert!(peticiones[2].contains("positionSide=LONG"));
         });
+    }
+
     #[tokio::test]
     async fn retirada_dos_horas_veta_el_alta_sin_otro_get() {
         let s = "CONTRATODOSHUSDT";
