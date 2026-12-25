@@ -105,6 +105,14 @@ execution-engine = { path = "crates/execution-engine", features = ["loopback-con
 risk-engine = { path = "crates/risk-engine", features = ["barrera-de-la-decision"] }
 
 [[bin]]
+name = "cartera_seis"
+path = "src/bin/cartera_seis.rs"
+
+[[bin]]
+name = "vigia_cartera"
+path = "src/bin/vigia_cartera.rs"
+
+[[bin]]
 name = "model_manifest"
 path = "src/bin/model_manifest.rs"
 

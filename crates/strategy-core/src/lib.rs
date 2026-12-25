@@ -1,4 +1,5 @@
 pub mod birch_swinnerton_dyer;
+pub mod cartera_seis;
 pub mod chromodynamic_gauge_su3;
 pub mod connes_spectral_geometry;
 pub mod kahler_hodge;
@@ -6,6 +7,8 @@ pub mod maker;
 pub mod momentum_booster;
 pub mod multivariate_coint;
 pub mod prueba_reversion;
+pub mod seis_entrena;
+pub mod seis_red;
 pub mod stat_arb;
 pub mod types;
 pub mod vecm_arbitrage;
