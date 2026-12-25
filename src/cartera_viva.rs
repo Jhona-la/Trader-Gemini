@@ -114,6 +114,8 @@ impl Configuracion<'_> {
 struct Cuenta {
     patrimonio: f64,
     posiciones: Mapa<f64>,
+    /// Alguna moneda tiene los dos lados abiertos. Aquí no pasa solo: se cierra todo.
+    dobles: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +155,8 @@ trait Bolsa: Send + Sync + 'static {
     fn datos(&self, dato: Dato<'_>) -> impl Future<Output = Resultado<Value>> + Send;
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
+    /// La cuenta es para esta pieza sola y lleva dos lados por moneda.
+    fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
 }
 
@@ -679,13 +683,14 @@ fn propias(datos: &Value) -> Resultado<Abiertas> {
     Ok(salida)
 }
 
-/// Nunca abre un lado sin haber cerrado el otro. Si aun así aparecen los dos, cuenta el mayor: al
-/// cerrarlo, la lectura siguiente enseña el que queda.
+/// Nunca abre un lado sin haber cerrado el otro. Si aun así aparecen los dos, cuenta el mayor, o el largo
+/// si son iguales, para que la cuenta y positionRisk elijan el mismo. Al cerrarlo, la lectura siguiente
+/// enseña el que queda.
 fn una_por_moneda(abiertas: impl IntoIterator<Item = (String, f64)>) -> Mapa<f64> {
     let mut m = Mapa::new();
     for (s, q) in abiertas {
         let actual = m.entry(s).or_insert(q);
-        if q.abs() > actual.abs() {
+        if q.abs() > actual.abs() || (q.abs() == actual.abs() && q > *actual) {
             *actual = q;
         }
     }
@@ -719,9 +724,11 @@ fn leer_cuenta(texto: &str) -> Resultado<Cuenta> {
             _ => return Err("posición incompleta".into()),
         }
     }
+    let lados = abiertas.len();
     let posiciones = una_por_moneda(abiertas);
     Ok(Cuenta {
         patrimonio,
+        dobles: posiciones.len() < lados,
         posiciones,
     })
 }
@@ -1466,16 +1473,6 @@ impl Testnet {
         }
     }
 
-    /// Mira otra vez, ya parada: ni posiciones, ni órdenes de nadie, y los dos lados puestos.
-    async fn despedir(&self) -> Resultado<()> {
-        self.datos(Dato::Hora).await?;
-        if !self.abiertas().await?.is_empty() || !self.cuenta(true).await?.posiciones.is_empty() {
-            return Err("quedan órdenes o posiciones".into());
-        }
-        self.sin_ajenas().await?;
-        self.dos_lados().await
-    }
-
     async fn privada(&self, ruta: &'static str) -> Resultado<String> {
         self.leer(Peticion::privada(Metodo::Get, ruta, String::new())?)
             .await
@@ -1532,6 +1529,12 @@ impl Bolsa for Testnet {
     async fn abiertas(&self) -> Resultado<Abiertas> {
         let texto = self.privada(ABIERTAS).await?;
         propias(&serde_json::from_str(&texto).map_err(|_| "openOrders ilegible")?)
+    }
+
+    async fn reservada(&self) -> Resultado<()> {
+        self.datos(Dato::Hora).await?;
+        self.sin_ajenas().await?;
+        self.dos_lados().await
     }
 
     async fn orden(&self, pedido: &Pedido) -> Resultado<Respuesta> {
@@ -1721,9 +1724,10 @@ impl Motor {
         }
     }
 
-    fn preguntar_todo(&mut self) {
+    fn preguntar_todo(&mut self, transcurrido: u64) {
         for v in self.seguimiento.values_mut().filter(|v| v.en_vuelo) {
             v.en_vuelo = false;
+            v.desde = transcurrido; // puede estar en camino: la espera empieza ahora
             v.paso = Paso::Preguntar;
         }
     }
@@ -1906,6 +1910,7 @@ impl Motor {
             if self.a_cero(cuenta) {
                 self.registro.diario.liquidando = false;
             }
+            self.registro.diario.liquidando |= c.dobles;
             let dia = dia_utc(ahora);
             let previo = (self.ultima_lectura.replace((dia, c.patrimonio)))
                 .filter(|(d, _)| *d < dia)
@@ -2010,9 +2015,9 @@ pub async fn ejecutar(
     seis: &Seis,
     clave: &str,
     secreto: &str,
-) -> Resultado<()> {
+) -> Resultado<Option<String>> {
     if !config.comprobar()? {
-        return Ok(());
+        return Ok(None);
     }
     let b = Arc::new(Testnet::nueva(clave, secreto)?);
     let cuenta = sha256_hex(clave.as_bytes());
@@ -2030,22 +2035,63 @@ pub async fn ejecutar(
     bloqueo
         .try_lock()
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
-    let mut registro = Registro::leer(config.estado, cuenta)?;
-    b.datos(Dato::Hora).await?;
-    // Un número que se usó y no llegó al disco no se repite, aunque falle la primera lista de órdenes.
-    registro.adoptar(&Abiertas::new(), b.ahora())?;
-    b.sin_ajenas().await?;
-    b.dos_lados().await?;
-    let seis = Arc::new(seis.clone());
+    let retoma = config.estado.exists();
+    let registro = Registro::leer(config.estado, cuenta)?;
+    llevar(b, Arc::new(seis.clone()), registro, retoma, config).await
+}
+
+const RESPIRO: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 5_000 });
+
+/// De principio a fin. Devuelve un aviso si acabó con lo suyo a cero pero la cuenta no quedó comprobada.
+async fn llevar<B: Bolsa>(
+    b: Arc<B>,
+    seis: Arc<Seis>,
+    mut registro: Registro,
+    retoma: bool,
+    mut config: Configuracion<'_>,
+) -> Resultado<Option<String>> {
+    let mut intentos = 0;
+    while let Err(e) = b.reservada().await {
+        // Sin diario no hay nada suyo abierto y se puede ir. Con diario puede haberlo: insiste medio minuto
+        // y, si no hay manera, entra sólo a cerrar.
+        if !retoma {
+            return Err(e);
+        }
+        eprintln!("cuenta sin comprobar: {e}");
+        intentos += 1;
+        if intentos == 6 {
+            eprintln!("se retoma sólo para cerrar");
+            config.hasta = Some(0);
+            break;
+        }
+        tokio::time::sleep(RESPIRO).await;
+    }
+    let mut avisos = 0;
     loop {
         registro = vigilar(Arc::clone(&b), Arc::clone(&seis), registro, config).await?;
-        match b.despedir().await {
-            Ok(()) => return Ok(()),
+        match despedir(b.as_ref()).await {
+            Ok(None) => return Ok(None),
+            // Lo suyo está a cero. Por algo de otro no se queda más de unos diez minutos.
+            Ok(Some(e)) if avisos == 60 => return Ok(Some(e)),
+            Ok(Some(e)) => {
+                avisos += 1;
+                eprintln!("a cero, pero {e}");
+            }
             // Si la última mirada enseña algo, se vuelve a vigilar y se cierra. Nunca se va sin más.
             Err(e) => eprintln!("sin despedir: {e}"),
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(RESPIRO).await;
     }
+}
+
+/// Mira otra vez, ya parada. `Err`: puede quedar algo suyo. `Some`: lo suyo está a cero, pero hay algo de
+/// otro o no se pudo mirar. Lo suyo se mira lo último.
+async fn despedir<B: Bolsa>(b: &B) -> Resultado<Option<String>> {
+    let aviso = b.reservada().await.err();
+    if !b.abiertas().await?.is_empty() || !b.cuenta(true).await?.posiciones.is_empty() {
+        return Err("quedan órdenes o posiciones".into());
+    }
+    Ok(aviso)
 }
 
 type Calculo = (Mapa<Historia>, Resultado<Objetivo>);
@@ -2054,13 +2100,15 @@ type Envio = (Pedido, Resultado<Respuesta>);
 async fn vigilar<B: Bolsa>(
     b: Arc<B>,
     seis: Arc<Seis>,
-    registro: Registro,
+    mut registro: Registro,
     config: Configuracion<'_>,
 ) -> Resultado<Registro> {
     while let Err(e) = b.datos(Dato::Hora).await {
         eprintln!("sin hora de Binance: {e}");
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(RESPIRO).await;
     }
+    // Un número que se usó y no llegó al disco no se repite, aunque falle la primera lista de órdenes.
+    registro.adoptar(&Abiertas::new(), b.ahora())?;
     let origen = Instant::now();
     let mut guardado = registro.clone();
     let mut motor = Motor::nuevo(registro, b.ahora());
@@ -2087,7 +2135,7 @@ async fn vigilar<B: Bolsa>(
                 eprintln!(
                     "se interrumpió un envío: se pregunta por todos los que estaban en camino"
                 );
-                motor.preguntar_todo();
+                motor.preguntar_todo(origen.elapsed().as_millis() as u64);
                 continue;
             };
             if let Err(e) = &respuesta {
@@ -2321,6 +2369,7 @@ mod pruebas {
         Cuenta {
             patrimonio,
             posiciones,
+            dobles: false,
         }
     }
 
@@ -3088,6 +3137,13 @@ mod pruebas {
         assert_eq!(dos("0", "-0.4").unwrap().posiciones[S], -0.4);
         // Los dos a la vez: primero el mayor, y la lectura siguiente enseña el otro.
         assert_eq!(dos("0.3", "-0.4").unwrap().posiciones[S], -0.4);
+        // Iguales: siempre el largo, venga en el orden que venga.
+        let iguales = dos("0.4", "-0.4").unwrap();
+        assert!(iguales.dobles && !dos("0.4", "0").unwrap().dobles);
+        assert_eq!(iguales.posiciones[S], 0.4);
+        for v in [[0.4, -0.4], [-0.4, 0.4]] {
+            assert_eq!(una_por_moneda(v.map(|q| (S.into(), q)))[S], 0.4);
+        }
         assert!(dos("-0.9", "0").is_err());
         assert!(leer(&fila("BOTH", "0")).is_err());
     }
@@ -3096,9 +3152,27 @@ mod pruebas {
     fn un_envio_interrumpido_se_pregunta_en_vez_de_olvidarse() {
         let mut m = motor();
         let p = primero(&mut m);
-        m.preguntar_todo();
+        m.preguntar_todo(20_000);
         let v = paso(&mut m, T + 1000, &cuenta(0.0, INICIO), Some(&objetivo()));
         assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p.id));
+        // Puede seguir en camino: no se da por perdido hasta pasados los diez segundos desde ahora.
+        for (t, paso) in [
+            (NO_LLEGA_MS - 1, Paso::Preguntar),
+            (NO_LLEGA_MS, Paso::Contrastar),
+        ] {
+            m.respuesta(&v[0], Ok(Respuesta::Ausente), 20_000 + t);
+            assert_eq!(m.seguimiento[&p.id].paso, paso, "{t}");
+        }
+    }
+
+    #[test]
+    fn con_los_dos_lados_abiertos_se_cierra_y_no_se_abre() {
+        let mut m = motor();
+        let mut c = cuenta(0.9, INICIO);
+        c.dobles = true;
+        let v = paso(&mut m, T, &c, Some(&objetivo()));
+        assert_eq!((v.len(), v[0].no_abre()), (1, true));
+        assert!(m.registro.diario.liquidando && m.ronda.is_none());
     }
 
     #[test]
@@ -3161,6 +3235,8 @@ mod pruebas {
     }
 
     struct CuentaSimulada {
+        /// Cuántas veces falla todavía la comprobación de la cuenta.
+        fallos: Mutex<u32>,
         posicion: Mutex<f64>,
         enviadas: Mutex<Vec<String>>,
         origen: Instant,
@@ -3183,6 +3259,16 @@ mod pruebas {
         async fn abiertas(&self) -> Resultado<Abiertas> {
             Ok(Abiertas::new())
         }
+        async fn reservada(&self) -> Resultado<()> {
+            let mut n = self.fallos.lock().unwrap();
+            if *n == 0 {
+                return Ok(());
+            }
+            if *n != u32::MAX {
+                *n -= 1;
+            }
+            Err("HTTP 503".into())
+        }
         async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
             self.enviadas.lock().unwrap().push(p.consulta.clone());
             let (lado, q) = p.esperado.ok_or("sólo se esperan cierres")?;
@@ -3191,6 +3277,47 @@ mod pruebas {
                 llenado: q,
                 sigue: false,
             })
+        }
+    }
+
+    fn simulada(fallos: u32) -> Arc<CuentaSimulada> {
+        Arc::new(CuentaSimulada {
+            fallos: Mutex::new(fallos),
+            posicion: Mutex::new(0.9),
+            enviadas: Mutex::default(),
+            origen: Instant::now(),
+        })
+    }
+
+    /// Se cayó con 0,9 abiertos y al volver Binance falla. Un fallo pasajero o uno que no se va: en los dos
+    /// casos cierra antes de irse. Sin diario no hay nada suyo y se va sin tocar nada.
+    #[tokio::test]
+    async fn al_retomar_un_fallo_de_binance_no_la_echa_con_algo_abierto() {
+        for (fallos, retoma, queda, aviso) in [
+            (1, true, 0.0, Ok(None)),
+            (u32::MAX, true, 0.0, Ok(Some("HTTP 503".to_owned()))),
+            (1, false, 0.9, Err("HTTP 503".to_owned())),
+        ] {
+            let b = simulada(fallos);
+            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let config = Configuracion {
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T),
+                ..Default::default()
+            };
+            let registro = motor().registro;
+            let fin = llevar(
+                Arc::clone(&b),
+                Arc::new(seis_nulo()),
+                registro,
+                retoma,
+                config,
+            );
+            let fin = tokio::time::timeout(Duration::from_secs(20), fin).await;
+            assert_eq!(fin.expect("no termina"), aviso);
+            assert_eq!(*b.posicion.lock().unwrap(), queda);
+            assert_eq!(b.enviadas.lock().unwrap().len(), usize::from(retoma));
         }
     }
 
@@ -3206,11 +3333,7 @@ mod pruebas {
             referencia: Some((dia_utc(T), INICIO)),
             ..Default::default()
         };
-        let b = Arc::new(CuentaSimulada {
-            posicion: Mutex::new(0.9),
-            enviadas: Mutex::default(),
-            origen: Instant::now(),
-        });
+        let b = simulada(0);
         let fin = vigilar(
             Arc::clone(&b),
             Arc::new(seis_nulo()),
@@ -3311,6 +3434,9 @@ mod pruebas {
             unreachable!()
         }
         async fn abiertas(&self) -> Resultado<Abiertas> {
+            unreachable!()
+        }
+        async fn reservada(&self) -> Resultado<()> {
             unreachable!()
         }
         async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {

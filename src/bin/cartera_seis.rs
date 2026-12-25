@@ -75,8 +75,9 @@ fn arrancar() -> Result<(), String> {
         hasta,
         referencia,
     };
-    motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
-    println!("FIN cuenta a cero");
+    let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
+    let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));
+    println!("FIN cuenta a cero{aviso}");
     Ok(())
 }
 
