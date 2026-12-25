@@ -1830,9 +1830,15 @@ fn linea_recibo_apagado(
     Some(linea)
 }
 
+type Ejecuciones = std::collections::HashSet<(String, u64, u64)>;
+
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct CierresContados {
-    ejecuciones: std::collections::HashSet<(String, u64, u64)>,
+    /// Archivo anterior, sin fechas. Se conserva una ventana entera desde el primer aviso fechado.
+    #[serde(default)]
+    ejecuciones: Ejecuciones,
+    #[serde(default)]
+    por_dia: std::collections::BTreeMap<u64, Ejecuciones>,
     /// Van en el mismo archivo que sus ejecuciones: un reinicio no las separa.
     #[serde(default)]
     en_curso: Vec<CierreEnCurso>,
@@ -1841,11 +1847,32 @@ struct CierresContados {
 }
 
 impl CierresContados {
+    // Sólo entran ORDER_TRADE_UPDATE vivos, no el histórico REST. Binance ordena T
+    // por conexión. El día más reciente persiste: tras reconectar tampoco readmitimos
+    // avisos anteriores a los siete días completos conservados, aunque ya no esté el ID.
+    fn conocida(&self, clave: &(String, u64, u64), dia: u64) -> bool {
+        self.por_dia.keys().next_back().is_some_and(|&d| d > dia + 7)
+            || self.ejecuciones.contains(clave)
+            || self.por_dia.values().any(|v| v.contains(clave))
+    }
+
     fn admitir(&mut self, c: &execution_engine::trade_accounting::BracketClose) -> bool {
         if c.id_orden != 0 && c.id_operacion != 0 {
-            return self
-                .ejecuciones
-                .insert((c.symbol.clone(), c.id_orden, c.id_operacion));
+            let dia = c.ts_ms / 86_400_000;
+            if self.por_dia.keys().next_back().is_some_and(|&d| dia > d) {
+                self.por_dia.retain(|&d, _| d + 7 >= dia);
+            }
+            if dia > 0 && !self.ejecuciones.is_empty() {
+                self.por_dia
+                    .entry(dia)
+                    .or_default()
+                    .extend(std::mem::take(&mut self.ejecuciones));
+            }
+            let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
+            if self.conocida(&clave, dia) {
+                return false;
+            }
+            return self.por_dia.entry(dia).or_default().insert(clave);
         }
         // Sólo Binance sin identidad completa necesita la heurística temporal.
         let ultima = self
@@ -1901,7 +1928,7 @@ impl CierresContados {
         let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
         let nueva = match neto {
             Some(_) => self.admitir(c),
-            None => !self.ejecuciones.contains(&clave),
+            None => !self.conocida(&clave, c.ts_ms / 86_400_000),
         };
         if nueva {
             self.suma(c, neto, ahora_ms);
@@ -12715,6 +12742,27 @@ mod tests {
         ultima.id_operacion = 4;
         assert!(tras.apunta(&ultima, Some(2.0), 50));
         assert!(tras.acabadas(50).is_empty());
+    }
+
+    #[test]
+    fn cien_mil_ejecuciones_en_treinta_dias_conservan_solo_la_ventana() {
+        const DIA: u64 = 86_400_000;
+        let mut o: CierresContados = serde_json::from_str(
+            r#"{"ejecuciones":[["XUSDT",7,100001]]}"#,
+        ).unwrap();
+        assert!(!o.admitir(&ejecucion(7, 100_001, DIA)));
+        for i in 1..=100_000 {
+            let t = DIA + (i - 1) * 30 * DIA / 100_000;
+            assert!(o.admitir(&ejecucion(7, i, t)));
+        }
+        assert!(o.ejecuciones.is_empty());
+        assert_eq!(o.por_dia.len(), 8);
+        assert!(o.por_dia.values().map(|v| v.len()).sum::<usize>() <= 26_667);
+        let mut o: CierresContados = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+        assert!(!o.admitir(&ejecucion(7, 100_000, 30 * DIA)));
+        assert!(!o.admitir(&ejecucion(7, 1, DIA))); // Ya podada: tampoco se readmite.
+        assert!(o.admitir(&ejecucion(7, 100_002, 23 * DIA))); // Borde inclusivo.
+        assert!(!o.admitir(&ejecucion(7, 100_002, 30 * DIA)));
     }
 
     #[test]
