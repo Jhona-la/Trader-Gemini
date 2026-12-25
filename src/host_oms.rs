@@ -4,6 +4,7 @@
 //! Session replacement and snapshot application share a short synchronous lock; no network
 //! future holds that lock. Admission is checked immediately before each entry transport stage.
 //! Revocation cannot retract a request already admitted to the transport or an exchange fill.
+mod capital;
 pub mod cartera;
 mod direccion_seis;
 
@@ -53,6 +54,7 @@ pub struct OmsSession {
     direccion_seis: std::sync::OnceLock<direccion_seis::Seguidor>,
     /// KILL1-b / LOCK1: ultimo resumen no-Stale de la reconciliacion periodica o reactiva.
     ultimo_resumen: Mutex<Option<ResumenReconciliacion>>,
+    capital: std::sync::OnceLock<capital::Conciliacion>,
 }
 
 /// DEMO-B (especificacion Demo §B.3): la guarda de perdida diaria de una cuenta, compartida por
@@ -1526,6 +1528,7 @@ struct SessionState {
     generation: u64,
     approved_universe: Option<Arc<Vec<String>>>,
     in_flight: usize,
+    aumentos_congelados: bool,
 }
 
 #[derive(Clone)]
@@ -1740,6 +1743,7 @@ impl OmsSession {
                 generation: 0,
                 approved_universe: None,
                 in_flight: 0,
+                aumentos_congelados: false,
             }),
             quiescent: Notify::new(),
             refresh_serial: tokio::sync::Mutex::new(()),
@@ -1748,6 +1752,7 @@ impl OmsSession {
             freno_cartera: std::sync::OnceLock::new(),
             direccion_seis: std::sync::OnceLock::new(),
             ultimo_resumen: Mutex::new(None),
+            capital: std::sync::OnceLock::new(),
         }
     }
 
@@ -2004,6 +2009,9 @@ impl OmsSession {
         if !self.token_is_current(state.generation, token) {
             return Err("OMS_ENTRY_WITHHELD: stale executor session".into());
         }
+        if state.aumentos_congelados {
+            return Err("OMS_ENTRY_WITHHELD: descuadre de capital USDT".into());
+        }
         // DEMO-B: perdida diaria (DAY_LOSS_LOCKED / DAY_EQUITY_ND), antes de cualquier etapa de
         // la apertura. Los cierres no pasan por aqui.
         let diario = match equity_f2 {
@@ -2160,6 +2168,9 @@ impl OmsSession {
         if !self.token_is_current(state.generation, token) {
             return Err("stale executor session".into());
         }
+        if state.aumentos_congelados {
+            return Err("OMS_ENTRY_WITHHELD: descuadre de capital USDT".into());
+        }
         if !self.ready.load(Ordering::Acquire)
             || arena
                 .config
@@ -2290,6 +2301,7 @@ impl OmsSession {
             &mut open_positions,
         );
         self.registrar_resumen(token, &outcome, open_positions, lecturas.inicio_mono);
+        self.cortar_capital(token, outcome.status, None);
         outcome
     }
 

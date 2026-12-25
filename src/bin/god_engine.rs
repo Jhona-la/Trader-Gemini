@@ -3541,9 +3541,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if fase_cartera == FaseCartera::F2 {
         puente_cuenta.activar_uso_cartera();
     }
+    let mut inicio_caja;
     let (initial_capital, initial_equity) = loop {
         // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
         let token_arranque = oms_session.snapshot_token();
+        inicio_caja = token_arranque.executor().get_synced_timestamp();
         let ticket = puente_cuenta.ticket();
         if fase_cartera == FaseCartera::F2 {
             let executor = token_arranque.executor();
@@ -3645,6 +3647,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    // Saldo de partida + resultado + financiación − comisiones + ingresos − retiradas = saldo.
+    let congela = std::env::var("TG_CONGELAR_DESCUADRE").as_deref() == Ok("1");
+    oms_session.vincular_capital(&puente_cuenta, inicio_caja, congela);
 
     // CARTERA-3a (F1 sombra): catálogo vivo del host, lectura REST de
     // arranque y líneas `[CARTERA]` junto a `[CAPITAL]`. Nada de esto
@@ -6605,6 +6610,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             // V4I (punto 5b): el testigo de era del funding (ver el bucle).
             let puente_brk = Arc::clone(&puente_cuenta);
+            let oms_brk = Arc::clone(&oms_session);
             let flujos_brk = Arc::clone(&flujos_externos);
             let freno_cartera_brk = freno_cartera.clone();
             let control_brk_f1 = enlace_control_f1.as_ref().map(|canal| {
@@ -6726,6 +6732,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         executor.fetch_income_paged(&[], window_start, 4).await
                     };
+                    oms_brk.conciliar_capital(era_brk, &executor, consulta.as_ref().ok());
                     if let Some((canal, ticket)) = ingreso_f1 {
                         canal.ingresos(&puente_brk, ticket, Instant::now(), consulta.as_ref().ok().cloned());
                     }
@@ -8949,6 +8956,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             libro_relevo.fijar_cuenta(&arena_real, cuenta_del_relevo);
                             drop(libro_relevo);
+                            if ambito_relevado {
+                                oms_session.reiniciar_capital_por_cambio_de_cuenta();
+                            }
                             // CAPITAL-UNICO V3 (P1.4) y V4J (punto 5): si la transicion cambio de verdad
                             // la cuenta o el venue, el pico pasa a su espacio EN ESTE MISMO PASO (bajo el
                             // mutex del puente, antes de la era nueva y de su primera foto).

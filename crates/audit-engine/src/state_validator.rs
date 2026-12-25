@@ -1,17 +1,64 @@
 use quantum_arena::GlobalArena;
 use std::sync::atomic::Ordering;
 
-/// Motor de Auditoría de Paridad Forense
-///
-/// Diagnóstico parcial de una identidad contable local; NO certifica paridad
-/// backtest/producción. Las lecturas no forman un snapshot transaccional.
-/// XXXVI OPEN: evidencia inválida se sustituye/omite; no hay resultado tipado,
-/// ledger de flujos externos ni consumidor operacional encontrado en esta ronda.
-pub struct StateValidator;
+/// Importes en USDT. Las comisiones son costes positivos o rebajas negativas.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Movimientos {
+    pub realizado: f64,
+    pub financiacion: f64,
+    pub comisiones: f64,
+    pub ingresos: f64,
+    pub retiradas: f64,
+}
+
+#[derive(Debug)]
+pub struct Cuadre {
+    pub esperado: f64,
+    pub diferencia: f64,
+}
+
+#[derive(Default)]
+pub struct StateValidator {
+    anterior: bool,
+    congelado: bool,
+}
 
 impl StateValidator {
-    /// Inyecta una validación continua del estado. Si detecta divergencias
-    /// (ej. el PnL no cuadra con el Capital Unificado), lanza una alerta de paridad.
+    pub fn congelado(&self) -> bool {
+        self.congelado
+    }
+
+    /// Una observación por conciliación, en orden. N/D rompe la racha y nunca libera.
+    pub fn sin_dato(&mut self) {
+        self.anterior = false;
+    }
+
+    pub fn conciliar(
+        &mut self,
+        inicial: f64,
+        saldo: f64,
+        caja: Result<Movimientos, &'static str>,
+    ) -> Result<Cuadre, &'static str> {
+        let anterior = self.anterior;
+        self.sin_dato();
+        let m = caja?;
+        let esperado =
+            inicial + m.realizado + m.financiacion - m.comisiones + m.ingresos - m.retiradas;
+        // La unidad de cuenta tiene ocho decimales. Un centavo exacto es admisible.
+        let esperado = (esperado * 1e8).round() / 1e8;
+        let diferencia = ((saldo - esperado) * 1e8).round() / 1e8;
+        if !diferencia.is_finite() || m.ingresos < 0.0 || m.retiradas < 0.0 {
+            return Err("saldo o movimientos inválidos");
+        }
+        self.anterior = diferencia.abs() > 0.01;
+        self.congelado = self.anterior && (anterior || self.congelado);
+        Ok(Cuadre {
+            esperado,
+            diferencia,
+        })
+    }
+
+    /// Diagnóstico histórico de simulación local. En el OMS se usa `conciliar`.
     #[inline(always)]
     pub fn validate_parity(arena: &GlobalArena, initial_capital: f64) {
         // CL-15 (GLM 144): capital inicial inválido ⇒ la paridad NO se puede
@@ -86,6 +133,37 @@ impl StateValidator {
 mod tests {
     use super::*;
 
+    #[test]
+    fn capital_saldo_realizado_sin_latentes() {
+        let caja = Movimientos {
+            realizado: -2.0,
+            comisiones: 0.10,
+            ingresos: 20.0,
+            ..Default::default()
+        };
+        let mut v = StateValidator::default();
+        let resultado = v.conciliar(50.0, 67.88, Ok(caja)).unwrap();
+        assert!((resultado.esperado - 67.90).abs() < 1e-10);
+        assert_eq!(resultado.diferencia, -0.02);
+        assert!(!v.congelado());
+    }
+
+    #[test]
+    fn capital_centavo_inclusivo_y_ausencia_interrumpe_racha() {
+        let mut v = StateValidator::default();
+        for saldo in [50.01, 49.99, 50.02] {
+            v.conciliar(50.0, saldo, Ok(Movimientos::default()))
+                .unwrap();
+            assert!(!v.congelado());
+        }
+        assert!(v.conciliar(50.0, 50.0, Err("sin cobertura")).is_err());
+        v.conciliar(50.0, 49.98, Ok(Movimientos::default()))
+            .unwrap();
+        assert!(!v.congelado());
+        assert!(v
+            .conciliar(50.0, f64::NAN, Ok(Movimientos::default()))
+            .is_err());
+    }
     #[test]
     fn test_state_validator_parity_nominal() {
         // D-714: pila suficiente para construir el arena.

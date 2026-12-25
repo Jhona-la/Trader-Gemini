@@ -2174,6 +2174,33 @@ impl PuenteCuenta {
         self.estado().veta_entradas()
     }
 
+    /// Saldo nativo de USDT y última marca del venue en una única lectura del puente.
+    /// En F2 el capital disponible incluye otros activos y no sirve para esta identidad.
+    pub fn saldo_usdt_de_sesion(&self, sesion: u64, arranque: bool) -> Option<(u64, f64, u64)> {
+        let e = self.estado();
+        self.vigente(&e, e.era).ok()?;
+        if sesion != e.sesion {
+            return None;
+        }
+        let (saldo, marca) = if self.uso_cartera_activo() {
+            if !arranque
+                && (e.uso_pendiente_rest
+                    || e.cartera_corte
+                    || e.cartera_evidencia_incompleta
+                    || e.cartera_relevo)
+            {
+                return None;
+            }
+            let fila = e.saldos_activo.get("USDT")?;
+            (fila.wallet_balance?, fila.marca_ms?)
+        } else {
+            if !arranque && e.necesita_lectura() {
+                return None;
+            }
+            (e.saldo?, e.marca_saldo?)
+        };
+        (saldo.is_finite() && marca > 0).then_some((e.era, saldo, marca))
+    }
     /// Lo último de esta era (`None` = sin saldo observado).
     pub fn observacion(&self) -> Option<Observacion> {
         self.estado().observacion()
