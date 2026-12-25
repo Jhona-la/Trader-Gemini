@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::thread;
 
-pub const MEDIDAS: usize = 46;
+pub const MEDIDAS: usize = crate::cartera_seis::MEDIDAS;
 pub const HOJA: u8 = 255;
 const PLAZOS: [u32; 3] = [12, 24, 72];
 pub const VUELTAS: usize = 300;
@@ -30,7 +30,7 @@ pub struct Nodo {
 
 #[derive(Debug, PartialEq)]
 pub struct Modelo {
-    /// Los 46 coeficientes en el orden de x y al final la constante.
+    /// Un coeficiente por medida, en el orden de x y al final la constante.
     pub lineal: [f64; MEDIDAS + 1],
     pub base: f64,
     /// Raíz en el índice cero. Las hojas ya llevan el factor 0,03.
@@ -43,7 +43,7 @@ pub struct Modelo {
 pub fn entrena(x: &[f32], y: &[f32], hilos: usize) -> Result<Modelo, &'static str> {
     let n = y.len();
     if n == 0 || n > u32::MAX as usize || n.checked_mul(MEDIDAS) != Some(x.len()) {
-        return Err("se necesitan entre 1 y u32::MAX filas de 46 medidas y una etiqueta por fila");
+        return Err("se necesitan entre 1 y u32::MAX filas de medidas y una etiqueta por fila");
     }
     if hilos == 0 {
         return Err("se necesita al menos un hilo");
@@ -737,10 +737,10 @@ mod pruebas {
         let y = [13., 11., 1., 15.];
         let modelo = entrena(&x, &y, 1).unwrap();
         let b = modelo.lineal;
-        for (j, numerador) in [(0, 40.), (1, -60.), (2, 80.), (46, 50.)] {
+        for (j, numerador) in [(0, 40.), (1, -60.), (2, 80.), (MEDIDAS, 50.)] {
             assert!((b[j] - numerador / 21.0).abs() < 1e-12);
         }
-        assert!(b[3..46].iter().all(|&v| v == 0.0));
+        assert!(b[3..MEDIDAS].iter().all(|&v| v == 0.0));
         assert_eq!(modelo.base, 10.0);
     }
 
@@ -863,7 +863,7 @@ mod pruebas {
 
     fn lee_plazo(entrada: &mut &[u8], horas: u32) -> Modelo {
         assert_eq!(u32::from_le_bytes(trae(entrada)), horas);
-        let lineal: [f64; 47] = std::array::from_fn(|_| f64::from_le_bytes(trae(entrada)));
+        let lineal: [f64; MEDIDAS + 1] = std::array::from_fn(|_| f64::from_le_bytes(trae(entrada)));
         let base = f64::from_le_bytes(trae(entrada));
         let cuantos = u32::from_le_bytes(trae(entrada));
         assert_eq!(cuantos, 300);
@@ -881,7 +881,7 @@ mod pruebas {
                 let mayor = u16::from_le_bytes(trae(entrada));
                 assert!(corte.is_finite() && valor.is_finite());
                 if medida != 255 {
-                    assert!(medida < 46);
+                    assert!(usize::from(medida) < MEDIDAS);
                     for hijo in [menor, mayor] {
                         assert!((i + 1..n).contains(&usize::from(hijo)));
                     }
@@ -913,7 +913,7 @@ mod pruebas {
         escribe(&mut bytes, [&a, &b, &c]).unwrap();
         let mut entrada = bytes.as_slice();
         assert_eq!(trae::<8>(&mut entrada), *b"SEIS1\0\0\0");
-        assert_eq!(u32::from_le_bytes(trae(&mut entrada)), 46);
+        assert_eq!(u32::from_le_bytes(trae(&mut entrada)), MEDIDAS as u32);
         assert_eq!(u32::from_le_bytes(trae(&mut entrada)), 100);
         assert_eq!(lee_plazo(&mut entrada, 12), a);
         assert_eq!(lee_plazo(&mut entrada, 24), b);

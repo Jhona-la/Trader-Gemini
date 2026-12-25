@@ -30,7 +30,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use strategy_core::cartera_seis::{con_banda, las_que_caben, Seis, Serie, HORAS, PASO};
+use strategy_core::{
+    cartera_seis::{con_banda, las_que_caben, otra_moneda, Seis, Serie, HORAS, PASO, PLAZAS},
+    plazas::Vela,
+};
 // El reloj de tokio es el del sistema, y en las pruebas se puede adelantar.
 use tokio::{task::JoinSet, time::Instant};
 
@@ -47,6 +50,8 @@ macro_rules! eprintln {
         let _ = writeln!(std::io::stderr(), $($x)*);
     }};
 }
+
+mod fuera;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -208,6 +213,16 @@ trait Bolsa: Send + Sync + 'static {
     fn datos(&self, dato: Dato<'_>) -> impl Future<Output = Resultado<Value>> + Send;
     fn contratos(&self) -> impl Future<Output = Resultado<Mapa<Reglas>>> + Send {
         async move { catalogo(&self.datos(Dato::Catalogo).await?) }
+    }
+    /// Velas de otra plaza que cierran después de `desde` y hasta `hasta`. Vacío si la moneda no cotiza allí.
+    fn fuera(
+        &self,
+        _plaza: usize,
+        _simbolo: &str,
+        _desde: u64,
+        _hasta: u64,
+    ) -> impl Future<Output = Resultado<fuera::Velas>> + Send {
+        async { Ok(Vec::new()) }
     }
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
@@ -384,6 +399,7 @@ fn mas_dinero(datos: &Value, reglas: &Mapa<Reglas>, ultima: u64) -> Resultado<Ve
 struct Historia {
     ultima: u64,
     columnas: [Vec<f64>; 8],
+    fuera: [fuera::DeFuera; PLAZAS],
 }
 
 impl Historia {
@@ -399,6 +415,7 @@ impl Historia {
             compra_usdt,
             prima,
             pago,
+            fuera: self.fuera.each_ref().map(|f| f.fila.as_slice()),
         }
     }
 
@@ -564,10 +581,15 @@ async fn completar(
             Err(e) => return Ok(Some(e)),
         }
     }
-    let h = Historia { ultima, columnas };
+    let mut h = Historia {
+        ultima,
+        columnas,
+        fuera: Default::default(),
+    };
     if !h.valida(alta) {
         return Ok(Some("serie incompleta".into()));
     }
+    h.fuera = cache.remove(s).map(|h| h.fuera).unwrap_or_default();
     cache.insert(s.to_owned(), h);
     Ok(None)
 }
@@ -603,6 +625,41 @@ impl Objetivo {
             self.ultima,
             pesos.join(",")
         )
+    }
+}
+
+/// Pone al día lo que se ve de estas monedas en otras plazas. Si algo falla, esa medida se queda sin dato.
+async fn mira_fuera(b: &impl Bolsa, nombres: &[String], corte: u64, cache: &mut Mapa<Historia>) {
+    let faltan = |p: usize| {
+        let una = |s: &String| (s.clone(), cache[s].fuera[p].desde(corte));
+        nombres.iter().map(una).collect()
+    };
+    let (corea, eeuu) = tokio::join!(
+        fuera::trae(b, 0, faltan(0), corte),
+        fuera::trae(b, 1, faltan(1), corte)
+    );
+    for (p, llegan) in [corea, eeuu].into_iter().enumerate() {
+        for (s, velas) in llegan {
+            if let Some(h) = cache.get_mut(&s) {
+                h.fuera[p].pon(velas);
+            }
+        }
+    }
+    for s in nombres {
+        if let Some(h) = cache.get_mut(s) {
+            h.fuera.iter_mut().for_each(|f| f.al_dia(corte));
+        }
+    }
+    let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
+    for (p, i) in otra_moneda(&series) {
+        let s = &nombres[i];
+        println!(
+            "FUERA DE {} {s}: no vale lo mismo que en Binance",
+            fuera::NOMBRES[p]
+        );
+        if let Some(h) = cache.get_mut(s) {
+            h.fuera[p].fila.clear();
+        }
     }
 }
 
@@ -654,6 +711,10 @@ async fn calcular(
         ));
     }
     let nombres = utiles;
+    mira_fuera(b, &nombres, ultima + HORA_MS, cache).await;
+    if corte(b.ahora()) != ultima {
+        return Err("corte vencido".into());
+    }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
     let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
     let pesos = nombres
@@ -1508,6 +1569,7 @@ struct Testnet {
     origen_utc: std::sync::atomic::AtomicU64,
     /// Uno por bolsa: el límite es de cada dirección y la real la comparte el capturador.
     gobernador: [Mutex<Gobernador>; 2],
+    plazas: fuera::Plazas,
     /// Cuántos escalones de apalancamiento se le han bajado a cada moneda.
     bajados: Mutex<Mapa<usize>>,
 }
@@ -1521,10 +1583,12 @@ impl Testnet {
             .parse::<reqwest::header::HeaderValue>()
             .map_err(|_| "clave inválida")?;
         clave.set_sensitive(true);
+        let cliente =
+            data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
             reserva_seis: std::sync::OnceLock::new(),
-            cliente: data_pipeline::http_cliente::cliente_compartido()
-                .ok_or("no hay cliente HTTP")?,
+            plazas: fuera::Plazas::nuevas(Arc::clone(&cliente)),
+            cliente,
             clave,
             secreto: secreto.into(),
             origen: Instant::now(),
@@ -1703,6 +1767,16 @@ impl Bolsa for Testnet {
         self.origen_utc
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_add(self.transcurrido())
+    }
+
+    async fn fuera(
+        &self,
+        plaza: usize,
+        simbolo: &str,
+        desde: u64,
+        hasta: u64,
+    ) -> Resultado<fuera::Velas> {
+        self.plazas.velas(plaza, simbolo, desde, hasta).await
     }
 
     async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
@@ -3200,6 +3274,7 @@ mod pruebas {
         let mut h = Historia {
             ultima: corte(T),
             columnas: std::array::from_fn(|_| vec![1.0; HORAS]),
+            fuera: Default::default(),
         };
         h.columnas[7].fill(f64::NAN);
         for i in (0..HORAS).step_by(8) {
@@ -4042,7 +4117,7 @@ mod pruebas {
             mayor: 0,
         };
         let nulo = Modelo {
-            lineal: [0.0; 47],
+            lineal: [0.0; strategy_core::cartera_seis::MEDIDAS + 1],
             base: 0.0,
             arboles: vec![vec![hoja]; VUELTAS],
             redes: None,

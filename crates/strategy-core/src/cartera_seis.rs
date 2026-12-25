@@ -10,13 +10,21 @@
 //! Sin memoria: la forma sale entera de las últimas [`HORAS`] velas cerradas, así que un reinicio no la
 //! cambia. Sólo calcula cuánto debe haber de cada moneda; no manda órdenes.
 
+use crate::plazas::{self, Plaza, Vela};
 use crate::seis_red::Redes;
 
 /// Velas de una hora que pide [`Seis::objetivo`]: dos peticiones de 1500 a Binance.
 pub const HORAS: usize = 3000;
 /// Horas entre decisiones.
 pub const PASO: usize = 4;
-pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len();
+/// Las que miran otras plazas, ordenadas entre las cien como las propias: Upbit cara, su cambio y su atención, y
+/// Coinbase cara y su atención.
+pub const DE_FUERA: usize = 5;
+pub const MEDIDAS: usize = PROPIAS + DEL_MERCADO.len() + DE_FUERA;
+/// Upbit y Coinbase.
+pub const PLAZAS: usize = 2;
+/// Velas de cuatro horas que hacen falta de cada plaza: lo que mira una decisión y las de los tres últimos días.
+pub const VELAS: usize = plazas::VELAS + 72 / PASO - 1;
 /// Parte del peso medio que un cambio debe superar para mover la posición.
 pub const BANDA: f64 = 0.25;
 // Lo que sigue también lo usa el reentrenador: las medidas con las que se aprende son éstas mismas.
@@ -46,6 +54,8 @@ pub struct Serie<'a> {
     pub compra_usdt: &'a [f64],
     pub prima: &'a [f64],
     pub pago: &'a [f64],
+    /// Sus velas en otras plazas, una por decisión y la última la de ahora. Vacío donde no cotiza.
+    pub fuera: [&'a [Vela]; PLAZAS],
 }
 
 impl Serie<'_> {
@@ -62,6 +72,21 @@ impl Serie<'_> {
         ]
         .iter()
         .all(|x| x.len() == HORAS)
+            && self.fuera.iter().all(|x| x.is_empty() || x.len() == VELAS)
+    }
+
+    /// Lo que valía y se negociaba aquí en cada decisión, para compararlo con las otras plazas.
+    fn aqui(&self) -> Vec<Vela> {
+        (0..VELAS)
+            .rev()
+            .map(|atras| HORAS - 1 - atras * PASO)
+            .map(|t| {
+                [
+                    self.precio(t),
+                    junta(self.volumen_usdt[t - 23..=t].iter().copied()).0,
+                ]
+            })
+            .collect()
     }
 
     /// Un cierre que no es un precio cuenta como hueco.
@@ -246,13 +271,46 @@ pub fn puestos(x: &[f64]) -> (Vec<f64>, usize) {
     (p, o.len())
 }
 
+/// Todas las monedas en cada una de las otras plazas, en las últimas [`VELAS`] decisiones.
+fn plazas(series: &[Serie]) -> [Plaza; PLAZAS] {
+    let aqui: Vec<_> = series.iter().map(Serie::aqui).collect();
+    let aqui: Vec<_> = aqui.iter().map(Vec::as_slice).collect();
+    std::array::from_fn(|p| {
+        let alli: Vec<_> = series.iter().map(|s| s.fuera[p]).collect();
+        Plaza::nueva(&alli, &aqui)
+    })
+}
+
+/// Qué moneda en qué plaza tiene velas que no son suyas: no valen lo mismo que en Binance.
+pub fn otra_moneda(series: &[Serie]) -> Vec<(usize, usize)> {
+    let plazas = plazas(series);
+    let hay = |p: usize, i: usize| !series[i].fuera[p].is_empty();
+    (0..PLAZAS)
+        .flat_map(|p| (0..series.len()).map(move |i| (p, i)))
+        .filter(|&(p, i)| hay(p, i) && !plazas[p].es_la_misma(i))
+        .collect()
+}
+
+/// Las medidas de otras plazas de cada moneda en una decisión.
+pub fn de_fuera([corea, eeuu]: &[Plaza; PLAZAS], i: usize, t: usize) -> [f64; DE_FUERA] {
+    [
+        corea.cara(i, t),
+        corea.cambio(i, t),
+        corea.atencion(i, t),
+        eeuu.cara(i, t),
+        eeuu.atencion(i, t),
+    ]
+}
+
 /// Lo que ven los modelos en una decisión.
 struct Foto {
     /// Índice de la moneda, su volatilidad con suelo y sus medidas ya ordenadas entre todas.
     dentro: Vec<(usize, f64, [f64; MEDIDAS])>,
 }
 
-fn foto(series: &[Serie], t: usize) -> Foto {
+/// `atras`, cuántas decisiones hace.
+fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
+    let t = HORAS - 1 - atras * PASO;
     let mut v: Vec<(usize, f64, f64)> = series
         .iter()
         .enumerate()
@@ -275,8 +333,15 @@ fn foto(series: &[Serie], t: usize) -> Foto {
         .iter()
         .map(|(i, sd, _)| (*i, sd.max(suelo), [0.0; MEDIDAS]))
         .collect();
-    for k in 0..PROPIAS {
-        let columna: Vec<f64> = crudas.iter().map(|m| m[k]).collect();
+    let fuera: Vec<_> = v
+        .iter()
+        .map(|(i, ..)| de_fuera(plazas, *i, VELAS - 1 - atras))
+        .collect();
+    let propias = (0..PROPIAS).map(|k| (k, crudas.iter().map(|m| m[k]).collect()));
+    let ajenas =
+        (0..DE_FUERA).map(|k| (MEDIDAS - DE_FUERA + k, fuera.iter().map(|m| m[k]).collect()));
+    for (k, columna) in propias.chain(ajenas) {
+        let columna: Vec<f64> = columna;
         let (p, hay) = puestos(&columna);
         for (d, p) in dentro.iter_mut().zip(p).filter(|(_, p)| p.is_finite()) {
             d.2[k] = p / hay as f64 - 0.5;
@@ -443,8 +508,9 @@ impl Seis {
     fn forma(&self, series: &[Serie]) -> Vec<f64> {
         let mut w = vec![0.0; series.len()];
         let hondo = self.plazos.iter().map(|p| p.decisiones).max().unwrap_or(0);
+        let plazas = plazas(series);
         for atras in 0..hondo {
-            let f = foto(series, HORAS - 1 - atras * PASO);
+            let f = foto(series, &plazas, atras);
             for p in self.plazos.iter().filter(|p| atras < p.decisiones) {
                 let modelos = p.notas(&f.dentro);
                 let parte = 1.0 / (modelos.len() * self.plazos.len() * p.decisiones) as f64;
@@ -636,6 +702,7 @@ mod tests {
                 compra_usdt: &s[5],
                 prima: &s[6],
                 pago: &s[7],
+                fuera: [&[]; PLAZAS],
             })
             .collect()
     }
@@ -739,6 +806,40 @@ mod tests {
         );
     }
 
+    /// Un modelo que sólo mira la atención en Corea vende la que allí se negocia más de lo suyo normal y compra
+    /// la que menos. Sin velas de fuera no hay nada que ordenar.
+    #[test]
+    fn mira_otras_plazas() {
+        let m = mercado();
+        let seis = Seis::lee(&archivo((MEDIDAS - DE_FUERA + 2) as u8, -1.0)).unwrap();
+        let mut s = series(&m);
+        assert!(seis.objetivo(&s).is_none());
+        // La 4 negocia otra cosa los tres últimos días. La 6 no cotiza allí.
+        let corea = |veces: f64| -> Vec<Vec<Vela>> {
+            let una = |i: usize, k: usize| {
+                let t = HORAS - (VELAS - k) * PASO + PASO - 1;
+                let v = if i == 4 && k + 18 >= VELAS {
+                    veces
+                } else {
+                    1.0
+                };
+                [m[i][0][t] * 1300.0, m[i][3][t] * v]
+            };
+            let de = |i| if i == 6 { 0 } else { VELAS };
+            (0..m.len())
+                .map(|i| (0..de(i)).map(|k| una(i, k)).collect())
+                .collect()
+        };
+        for (veces, signo) in [(20.0, -1.0), (0.05, 1.0)] {
+            let c = corea(veces);
+            s.iter_mut().zip(&c).for_each(|(s, c)| s.fuera[0] = c);
+            assert!(seis.objetivo(&s).unwrap()[4] * signo > 0.0, "{veces}");
+            s[4].fuera[0] = &c[4][1..];
+            assert!(seis.objetivo(&s).is_none(), "le falta una vela");
+            s = series(&m);
+        }
+    }
+
     #[test]
     fn un_archivo_roto_no_se_usa() {
         let b = archivo(16, 1.0);
@@ -790,6 +891,7 @@ mod tests {
             compra_usdt: &plano,
             prima: &plano,
             pago: &plano,
+            fuera: [&[]; PLAZAS],
         }; 12];
         assert!(seis.objetivo(&quieta).is_none());
     }
