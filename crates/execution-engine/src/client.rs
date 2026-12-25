@@ -627,10 +627,8 @@ impl BinanceClient {
     fn freno_de_respuesta(&self, estado: u16, cabeceras: &HeaderMap) -> Option<String> {
         let base = self.get_base_url();
         let e = clasificar_en(base, estado, cabeceras)?;
-        Some(format!(
-            "FRENO_ARMADO: {}",
-            self.freno.registrar_en(base, &e)
-        ))
+        let freno = self.freno.registrar_en(base, &e);
+        Some(format!("FRENO_ARMADO: {}", freno))
     }
 
     fn comprobar_ahora(&self) -> Result<(), String> {

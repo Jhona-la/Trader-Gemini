@@ -1326,8 +1326,8 @@ fn auxiliares(
     r: &mut Rejilla,
     posiciones: &[(usize, usize)],
     reciente: bool,
-) -> Result<bool> {
-    let mut completa = true;
+) -> Result<(u64, u64)> {
+    let (mut sin_pagos, mut activos) = (0, 0);
     for tipo in [PRIMAS, PAGOS] {
         let mut meses = BTreeSet::new();
         let mut fin = 0;
@@ -1363,14 +1363,15 @@ fn auxiliares(
                     .filter(|v| v.is_finite())
                     .take(25)
                     .count();
+                activos += u64::from(actividad > 24);
                 if actividad > 24 && !r.pago[i..b].iter().any(|v| v.is_finite()) {
                     eprintln!("{s} no trae financiación en {m}: ese mes cuenta sin pagos");
-                    completa = false;
+                    sin_pagos += 1;
                 }
             }
         }
     }
-    Ok(completa)
+    Ok((sin_pagos, activos))
 }
 
 fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<Panel> {
@@ -1410,7 +1411,7 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
         .map(|f| (0..f.len()).map(|_| Fila::vacia()).collect())
         .collect();
     let seleccionadas = posiciones.iter().filter(|p| !p.is_empty()).count();
-    let sin_pagos = AtomicU64::new(0);
+    let (sin_pagos, activos) = (AtomicU64::new(0), AtomicU64::new(0));
     eprintln!("Segunda pasada, medidas y etiquetas de {seleccionadas} monedas seleccionadas");
     por_lotes(
         monedas,
@@ -1419,9 +1420,9 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
             let mut filas = Vec::with_capacity(seleccion.len());
             if !seleccion.is_empty() {
                 let mut r = lee_velas(red, s, c, &planes[i])?;
-                if !auxiliares(red, s, c, &mut r, seleccion, reciente)? {
-                    sin_pagos.fetch_add(1, Ordering::Relaxed);
-                }
+                let (huecos, meses) = auxiliares(red, s, c, &mut r, seleccion, reciente)?;
+                sin_pagos.fetch_add(huecos, Ordering::Relaxed);
+                activos.fetch_add(meses, Ordering::Relaxed);
                 r.prolonga_precio();
                 for &(j, p) in seleccion {
                     filas.push(mide(&r, c, j, fotos[j][p].volatilidad)?);
@@ -1435,11 +1436,12 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
             }
         },
     )?;
-    // Una moneda suelta sin pagos es un hueco del archivo de Binance. Muchas son una descarga rota.
-    let sin_pagos = sin_pagos.into_inner() as usize;
+    // El archivo de Binance tiene huecos viejos (ICP, TLM, BNX): 42 meses de moneda en octubre de 2026.
+    // Más de uno de cada cien es una descarga rota.
+    let (sin_pagos, activos) = (sin_pagos.into_inner(), activos.into_inner());
     exige!(
-        sin_pagos * 100 <= seleccionadas,
-        "{sin_pagos} de {seleccionadas} monedas sin financiación"
+        sin_pagos * 100 <= activos,
+        "{sin_pagos} de {activos} meses de moneda sin financiación"
     );
     drop(planes);
     for (foto, filas) in fotos.iter().zip(&mut fechas) {
