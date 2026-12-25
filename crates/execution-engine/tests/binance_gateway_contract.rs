@@ -496,7 +496,7 @@ fn gateway_firma_desconocida_falla_cerrado() {
         (Metodo::Get, "/fapi/v1/openInterest"),
         (Metodo::Get, "/fapi/v1/premiumIndex"),
         (Metodo::Get, "/fapi/v1/fundingRate"),
-        (Metodo::Get, "/futures/data/openInterestHist"),
+        (Metodo::Post, "/futures/data/openInterestHist"),
         (Metodo::Get, "/futures/data/topLongShortAccountRatio"),
         (Metodo::Put, "/fapi/v1/order"),
         (Metodo::Get, "/fapi/v1/order/"),

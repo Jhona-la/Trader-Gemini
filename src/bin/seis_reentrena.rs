@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use strategy_core::cartera_mas::{DE_LA_APP, NUEVAS};
 use strategy_core::cartera_seis::{
-    self, Seis, Serie, DEL_MERCADO, DE_FUERA, EDAD, MEDIDAS, MES, PASO, PLAZAS, PROPIAS, PUESTOS,
-    SALTO, VOLUMEN_DIARIO,
+    self, Seis, Serie, DEL_MERCADO, DE_FUERA, EDAD, MEDIDAS, MES, PASO, PLAZAS, POR_FUERA, PROPIAS,
+    PUESTOS, SALTO, VOLUMEN_DIARIO,
 };
 use strategy_core::plazas::{se_mira, Plaza, Vela};
 use strategy_core::{seis_entrena, seis_red::Redes};
@@ -38,6 +39,10 @@ const PLAZOS: [usize; 3] = [12, 24, 72];
 /// con el precio de lo mismo que se negocia en Binance (1000PEPEUSDT son mil PEPE). Una moneda sin archivo no
 /// cotiza allí.
 const FUERA: [&str; PLAZAS] = ["upbit", "coinbase"];
+/// CARPETA_DE_DATOS/nuevas/SIMBOLO.f32: las medidas que piden otros datos (contado, interés abierto, minutos) o a todas las
+/// monedas a la vez, ya calculadas con strategy_core::cartera_mas. Una fila por decisión desde la primera; dentro, las de
+/// la app y las nuevas. Una moneda sin archivo no las tiene.
+const YA_MEDIDAS: usize = DE_LA_APP + NUEVAS;
 const HORA_MS: u64 = 3_600_000;
 const MAX_HORAS: usize = 100_000;
 const MAX_MONEDAS: usize = 4096;
@@ -867,6 +872,7 @@ impl Rejilla {
             prima: &self.prima,
             pago: &self.pago,
             fuera: [&[]; PLAZAS],
+            mas: Default::default(),
         }
     }
 
@@ -1284,7 +1290,7 @@ fn normaliza(foto: &[Candidata], filas: &mut [Fila]) {
             f.x[PROPIAS + j] = media;
         }
     }
-    for k in (0..PROPIAS).chain(MEDIDAS - DE_FUERA..MEDIDAS) {
+    for k in (0..PROPIAS).chain(PROPIAS + DEL_MERCADO.len()..MEDIDAS) {
         let columna: Vec<_> = filas.iter().map(|f| f.x[k]).collect();
         let (puestos, hay) = cartera_seis::puestos(&columna);
         for (f, p) in filas.iter_mut().zip(puestos) {
@@ -1316,6 +1322,28 @@ fn normaliza(foto: &[Candidata], filas: &mut [Fila]) {
             }
         }
     }
+}
+
+/// Lo ya medido de una moneda, una fila por decisión. Sin archivo, vacío.
+fn ya_medido(carpeta: &Path, s: &str, c: Calendario) -> Result<Vec<[f32; YA_MEDIDAS]>> {
+    let ruta = carpeta.join(format!("nuevas/{s}.f32"));
+    let Some(datos) = local(&ruta, (c.decisiones * YA_MEDIDAS * 4) as u64)? else {
+        return Ok(Vec::new());
+    };
+    let (filas, sobra) = datos.as_chunks::<{ YA_MEDIDAS * 4 }>();
+    exige!(
+        sobra.is_empty() && filas.len() == c.decisiones,
+        "{}: {} filas y {} sueltos, y hacen falta {}",
+        ruta.display(),
+        filas.len(),
+        sobra.len(),
+        c.decisiones
+    );
+    let numeros = |f: &[u8; YA_MEDIDAS * 4]| {
+        let f = f.as_chunks::<4>().0;
+        std::array::from_fn(|i| f32::from_le_bytes(f[i]))
+    };
+    Ok(filas.iter().map(numeros).collect())
 }
 
 /// Las velas de una moneda en otra plaza, una por decisión. Sin archivo, vacío.
@@ -1463,6 +1491,8 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
             ruta.display()
         );
     }
+    let medidas = fs::read_dir(red.carpeta.join("nuevas")).map_or(0, Iterator::count);
+    exige!(medidas >= PUESTOS, "sólo hay {medidas} monedas en nuevas");
     let mut aqui: Vec<Vec<Vela>> = vec![Vec::new(); monedas.len()];
     let mut alli: [Vec<Vec<Vela>>; PLAZAS] = std::array::from_fn(|_| aqui.clone());
     eprintln!("Segunda pasada, medidas y etiquetas de {seleccionadas} monedas seleccionadas");
@@ -1482,8 +1512,16 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
                     *v = velas_de_fuera(&red.carpeta, plaza, s, c)?;
                 }
                 r.prolonga_precio();
+                let medido = ya_medido(&red.carpeta, s, c)?;
                 for &(j, p) in seleccion {
-                    filas.push(mide(&r, c, j, fotos[j][p].volatilidad)?);
+                    let mut fila = mide(&r, c, j, fotos[j][p].volatilidad)?;
+                    let x = medido.get(j).unwrap_or(&[f32::NAN; YA_MEDIDAS]);
+                    let (app, nuevas) = x.split_at(DE_LA_APP);
+                    let donde = (POR_FUERA - DE_LA_APP..POR_FUERA).chain(MEDIDAS - NUEVAS..MEDIDAS);
+                    for (k, x) in donde.zip(app.iter().chain(nuevas)) {
+                        fila.x[k] = f64::from(*x);
+                    }
+                    filas.push(fila);
                 }
             }
             Ok((filas, velas))
@@ -1512,7 +1550,7 @@ fn arma(red: &Red, monedas: &[String], c: Calendario, reciente: bool) -> Result<
     });
     for (i, seleccion) in posiciones.iter().enumerate() {
         for &(j, p) in seleccion {
-            let x = &mut fechas[j][p].x[MEDIDAS - DE_FUERA..];
+            let x = &mut fechas[j][p].x[POR_FUERA..POR_FUERA + DE_FUERA];
             x.copy_from_slice(&cartera_seis::de_fuera(&plazas, i, j));
         }
     }
@@ -1719,7 +1757,7 @@ mod pruebas {
     /// La memoria que promete el informe, con el relleno de las estructuras en 64 bits.
     #[test]
     fn las_filas_caben_en_lo_previsto() {
-        assert!(std::mem::size_of::<Fila>() <= 480);
+        assert!(std::mem::size_of::<Fila>() <= 896);
         assert!(std::mem::size_of::<Parte>() <= 24);
         assert!(std::mem::size_of::<Candidata>() <= 16);
         assert_eq!((MEDIDAS, PUESTOS), (seis_entrena::MEDIDAS, 100));
@@ -2363,7 +2401,7 @@ mod pruebas {
             m.redes = Some(redes);
             esperados.push(m);
         }
-        assert_eq!(bytes_redes.len(), 654_156, "tres redes de diez arranques");
+        assert_eq!(bytes_redes.len(), 1_054_764, "tres redes de diez arranques");
         let mut segundo = Vec::new();
         seis_entrena::escribe(&mut segundo, [&esperados[0], &esperados[1], &esperados[2]]).unwrap();
         assert_eq!(bin, segundo);

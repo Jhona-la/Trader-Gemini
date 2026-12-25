@@ -24,7 +24,7 @@
 | `/fapi/v1/leverage` | POST | 1 ✔ | Leverage por símbolo | set_leverage |
 | `/fapi/v1/marginType` | POST | 1 | Cross/Isolated | binance_api.rs |
 | `/fapi/v1/time` | GET | 1 | Sync de reloj (NTP offset); el NTP mira y arma el freno (CL-189), el ejecutor lo mira (CL-187) | fetch_server_time |
-| `/fapi/v1/klines` | GET | 1-10 | Warmup swing (1h) | data-pipeline |
+| `/fapi/v1/klines` | GET | 1-10 | Velas de 1 h y de 1 min. El peso según el límite es 1 hasta 99, 2 hasta 499, 5 hasta 1000 y 10 hasta 1500. Los minutos ceden el turno al historial de 1 h en frío | data-pipeline y cartera_viva/mas.rs |
 | `/fapi/v1/aggTrades` | GET | 20 | Histórico real para backtest (F2/F3) | historical.rs |
 | `/fapi/v1/algoOrder` | POST | 0 ✔ (y 1 en cada contador de órdenes; el código suponía 1, CL-218) | Piernas TP/SL y trailing (servicio Algo, OCO-F5) | executor.rs place_algo_leg, execute_oco_order |
 | `/fapi/v1/algoOrder` | DELETE | 1 ✔ | Cancelar una pierna algo; la hermana tras un fill mira el freno (CL-190), sin cupo (N27) | cancel_algo_order_ids; user_data_stream.rs |
@@ -36,6 +36,11 @@
 | `/fapi/v1/assetIndex` | GET | 1 con símbolo / 10 sin él ✔ (doc oficial USD-M Market Data, consultada 2026-12-02) | Índice de colateral Multi-Assets Mode (CARTERA-1, F1 sombra; HTTP 200 con 27 entradas en Testnet 2026-12-01) | executor.rs obtener_asset_index |
 | `/fapi/v3/positionRisk` | GET | 5 ✔ | [Vigilante y ADL](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), sustituye su lectura V2 | executor.rs posiciones_vigilante |
 | `/fapi/v1/userTrades` | GET | 5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25) | [Lo comprado y vendido de una moneda](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), con su comisión: lo que costó cada reparto de la cartera, cada cuatro horas y siempre con `symbol` | cartera_viva/apunte.rs |
+| `/api/v3/exchangeInfo` | GET | 20 ✔ | [Catálogo al contado](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/general) una vez al día en `https://data-api.binance.vision` | cartera_viva/mas.rs |
+| `/api/v3/klines` | GET | 2 ✔ | [Velas de contado](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market) de 1 h en el mismo origen. El contado tiene su propia cuota de 6000 por minuto | cartera_viva/mas.rs |
+| `/futures/data/openInterestHist` | GET | 0 ✔ | [Contratos abiertos y valor en dólares](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data). Las tres estadísticas comparten 1000 consultas por IP cada 5 min, con 350 ms entre salidas | cartera_viva/mas.rs |
+| `/futures/data/topLongShortPositionRatio` | GET | 0 ✔ | Posiciones largas frente a cortas de los grandes. Se consulta sin clave | cartera_viva/mas.rs |
+| `/futures/data/globalLongShortAccountRatio` | GET | 0 ✔ | Cuentas largas frente a cortas de todos. Igual que las otras dos estadísticas, 1 h al arrancar y 5 min en las actualizaciones | cartera_viva/mas.rs |
 
 ### Corte F0 de A4: comportamiento instalado frente a candidato
 
@@ -83,7 +88,7 @@
 | `/fapi/v1/income` | 30 ✔ (antes figuraba 20) | PnL, comisiones, funding pagado/cobrado — la VERDAD de "cuánto pagamos" (directiva de informes pre/post fees) |
 | `/fapi/v1/fundingRate` + `/fapi/v1/premiumIndex` | 1 | Funding actual y previsto → feature de decisión + costo de carry |
 | `/fapi/v1/leverageBracket` | 1 | Caps de leverage/notional por símbolo (input de Kelly bayesiano F4.4) |
-| `/fapi/v1/openInterest` + `/futures/data/openInterestHist` | 1/1 | Sentimiento de posicionamiento (feature) |
+| `/fapi/v1/openInterest` | 1 | Interés abierto actual. El historial ya se usa en §1 |
 | `/futures/data/topLongShortAccountRatio` etc. | 1 | Flujos retail vs whales (dark alpha) |
 | `/fapi/v1/depth` | 2-20 | Libro completo (ya consumido por WS) |
 | `/fapi/v1/forceOrders` | 1 | Cancel-ALL con un solo request — kill-switch real (F5.2) |

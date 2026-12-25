@@ -252,7 +252,7 @@ pub(super) fn faltan(
     cache: &Mapa<Historia>,
 ) -> Vec<(String, u64)> {
     let nada = DeFuera::default();
-    let de = |s: &String| cache.get(s).map_or(&nada, |h| &h.fuera[plaza]);
+    let de = |s: &String| cache.get(s).map_or(&nada, |h| &h.fuera.plazas[plaza]);
     let mut v: Vec<_> = nombres.iter().map(|s| (s, de(s))).collect();
     v.sort_by_key(|(_, d)| (d.fallo, d.desde(corte)));
     v.into_iter()

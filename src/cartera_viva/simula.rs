@@ -7,6 +7,7 @@
 //!
 //! CARPETA la prepara prepara.py: velas.bin [moneda][hora][cierre, alto, bajo, dólares, operaciones, compras, prima, pago],
 //! libro/HORA.bin [segundo o minuto][moneda][compra, venta, marca], reglas.json (exchangeInfo), monedas.txt y eje.json.
+//! Con mas.json, lo que piden las medidas nuevas ([`DeMas`]); sin él, van vacías.
 //!
 //! **Lo que se da por bueno, y es lo más duro:** una orden que espera se llena sólo cuando el otro lado del libro llega a
 //! su precio, nunca antes, y entonces entera. Una a mercado paga el mejor precio del otro lado. Cada respuesta tarda un
@@ -53,6 +54,48 @@ struct Estado {
     tratos: Vec<(u64, usize, Value)>,
 }
 
+/// De prepara_mas.py: contado.bin [moneda][hora][cierre, dólares, compras], minutos.bin igual por minutos, abierto.bin
+/// [moneda][cinco minutos][contratos, en dólares, grandes, todos] y volumen.bin [moneda][hora], con las horas de velas.bin.
+struct DeMas {
+    /// Primera hora de contado y de abierto, y la de los minutos.
+    cero: [u64; 2],
+    contado: Vec<f64>,
+    abierto: Vec<f64>,
+    minutos: Vec<f64>,
+    volumen: Vec<f64>,
+}
+
+impl DeMas {
+    fn abre(carpeta: &Path) -> Option<Self> {
+        let eje: Value =
+            serde_json::from_slice(&std::fs::read(carpeta.join("mas.json")).ok()?).unwrap();
+        let lee = |f: &str| numeros(&std::fs::read(carpeta.join(f)).unwrap(), f64::from_le_bytes);
+        Some(Self {
+            cero: ["h0", "m0"].map(|k| eje[k].as_u64().unwrap() * HORA_MS),
+            contado: lee("contado.bin"),
+            abierto: lee("abierto.bin"),
+            minutos: lee("minutos.bin"),
+            volumen: lee("volumen.bin"),
+        })
+    }
+
+    /// `ancho` cifras de una moneda en ese momento. `None` fuera de lo grabado o sin dato.
+    fn fila(
+        x: &[f64],
+        ancho: usize,
+        i: usize,
+        n: usize,
+        cero: u64,
+        paso: u64,
+        t: u64,
+    ) -> Option<&[f64]> {
+        let k = (t.checked_sub(cero)? / paso) as usize;
+        let largo = x.len() / n / ancho;
+        let f = &x[(i * largo + k.min(largo - 1)) * ancho..][..ancho];
+        (k < largo && f[0].is_finite()).then_some(f)
+    }
+}
+
 struct Grabada {
     carpeta: PathBuf,
     monedas: Vec<String>,
@@ -66,6 +109,7 @@ struct Grabada {
     estado: Mutex<Estado>,
     /// Lo que se ha leído de otras plazas: plazas/upbit|coinbase/MONEDA.json, como las del reentrenador.
     plazas: Mutex<BTreeMap<(usize, String), fuera::Velas>>,
+    mas: Option<DeMas>,
 }
 
 /// Compra, venta y marca de cada moneda en ese segundo. La hora trae tantas fotos como quiera.
@@ -110,6 +154,7 @@ impl Grabada {
             }),
             monedas,
             plazas: Mutex::default(),
+            mas: DeMas::abre(carpeta),
         }
     }
 
@@ -252,6 +297,60 @@ fn dato<'a>(consulta: &'a str, clave: &str) -> Option<&'a str> {
 }
 
 impl Bolsa for Grabada {
+    async fn extra(&self, p: Peticion) -> Resultado<mas::Respuesta> {
+        let Some(d) = &self.mas else {
+            return Ok(mas::Respuesta::SinDatos);
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if p.ruta == mas::MERCADOS {
+            let largo = d.contado.len() / self.monedas.len();
+            let todas: Vec<_> = (self.monedas.iter().zip(d.contado.chunks_exact(largo)))
+                .filter(|(_, x)| x.iter().any(|v| v.is_finite()))
+                .map(|(s, _)| json!({"symbol": s, "status": "TRADING"}))
+                .collect();
+            return Ok(mas::Respuesta::Datos(json!({ "symbols": todas })));
+        }
+        let pide = |k| dato(&p.consulta, k);
+        let numero = |k| pide(k).and_then(|x| x.parse::<u64>().ok());
+        let simbolo = pide("symbol").unwrap();
+        let (i, n) = (self.indice(simbolo), self.monedas.len());
+        let fin = numero("endTime").unwrap().min(self.ahora());
+        let de = |x, ancho, cero, paso, t| DeMas::fila(x, ancho, i, n, cero, paso, t);
+        let datos: Vec<Value> = if let Some(j) = mas::ABIERTOS.iter().position(|r| *r == p.ruta) {
+            let paso = if pide("period") == Some("1h") {
+                HORA_MS
+            } else {
+                HORA_MS / 12
+            };
+            let desde = numero("startTime").unwrap_or(fin.saturating_sub(499 * HORA_MS));
+            (desde.div_ceil(paso) * paso..=fin)
+                .step_by(paso as usize)
+                .filter_map(|t| {
+                    let f = de(&d.abierto, 4, d.cero[0], HORA_MS / 12, t)?;
+                    Some(match j {
+                        0 => json!({"symbol": simbolo, "timestamp": t, "sumOpenInterest": f[0], "sumOpenInterestValue": f[1]}),
+                        _ => json!({"symbol": simbolo, "timestamp": t, "longShortRatio": f[j + 1]}),
+                    })
+                })
+                .collect()
+        } else {
+            let (x, cero, paso) = if p.ruta == mas::AL_CONTADO {
+                (&d.contado, d.cero[0], HORA_MS)
+            } else {
+                (&d.minutos, d.cero[1], HORA_MS / 60)
+            };
+            (numero("startTime").unwrap()..=fin)
+                .step_by(paso as usize)
+                .filter(|t| t + paso <= self.ahora())
+                .filter_map(|t| {
+                    let f = de(x, 3, cero, paso, t)?;
+                    Some(json!([t, 0, 0, 0, f[0], 0, t + paso - 1, f[1], 0, 0, f[2]]))
+                })
+                .collect()
+        };
+        Ok(mas::Respuesta::Datos(Value::Array(datos)))
+    }
+
     fn ahora(&self) -> u64 {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
@@ -298,7 +397,9 @@ impl Bolsa for Grabada {
                                 v[1],
                                 v[2],
                                 v[0],
-                                0,
+                                self.mas
+                                    .as_ref()
+                                    .map(|d| d.volumen[i * self.horas + hora(desde) + k]),
                                 t + HORA_MS - 1,
                                 v[3],
                                 v[4],

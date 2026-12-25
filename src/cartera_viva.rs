@@ -53,6 +53,7 @@ macro_rules! eprintln {
 
 mod apunte;
 mod fuera;
+mod mas;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -213,6 +214,11 @@ impl Reglas {
 trait Bolsa: Send + Sync + 'static {
     fn ahora(&self) -> u64;
     fn datos(&self, dato: Dato<'_>) -> impl Future<Output = Resultado<Value>> + Send;
+    /// Peso de las velas y pagos que aún faltan. Sólo restringe los minutos opcionales.
+    fn prioridad_historia(&self, _peso: usize) {}
+    fn extra(&self, _peticion: Peticion) -> impl Future<Output = Resultado<mas::Respuesta>> + Send {
+        async { Ok(mas::Respuesta::SinDatos) }
+    }
     fn contratos(&self) -> impl Future<Output = Resultado<Mapa<Reglas>>> + Send {
         async move { catalogo(&self.datos(Dato::Catalogo).await?) }
     }
@@ -407,15 +413,21 @@ fn mas_dinero(datos: &Value, reglas: &Mapa<Reglas>, ultima: u64) -> Resultado<Ve
     Ok(orden.into_iter().map(|(s, _)| s).collect())
 }
 
+#[derive(Default)]
+struct Complementos {
+    plazas: [fuera::DeFuera; PLAZAS],
+    mas: mas::Fila,
+}
+
 struct Historia {
     ultima: u64,
-    columnas: [Vec<f64>; 8],
-    fuera: [fuera::DeFuera; PLAZAS],
+    columnas: [Vec<f64>; 9],
+    fuera: Complementos,
 }
 
 impl Historia {
     fn serie(&self) -> Serie<'_> {
-        let [cierre, alto, bajo, volumen_usdt, operaciones, compra_usdt, prima, pago] =
+        let [cierre, alto, bajo, volumen_usdt, operaciones, compra_usdt, prima, pago, volumen] =
             &self.columnas;
         Serie {
             cierre,
@@ -426,7 +438,8 @@ impl Historia {
             compra_usdt,
             prima,
             pago,
-            fuera: self.fuera.each_ref().map(|f| f.fila.as_slice()),
+            fuera: self.fuera.plazas.each_ref().map(|f| f.fila.as_slice()),
+            mas: self.fuera.mas.medidas(volumen),
         }
     }
 
@@ -481,11 +494,12 @@ fn paginas(ultima: u64, n: usize) -> impl Iterator<Item = (u64, usize)> {
         .map(move |i| (ultima - (n - i - 1) as u64 * HORA_MS, (n - i).min(PAGINA)))
 }
 
-fn pagina(velas: &Value, primas: &Value, desde: u64, n: usize) -> Resultado<[Vec<f64>; 8]> {
+fn pagina(velas: &Value, primas: &Value, desde: u64, n: usize) -> Resultado<[Vec<f64>; 9]> {
     let fin = desde + n as u64 * HORA_MS;
     let r = rejilla(velas, primas, fin - HORA_MS, n).ok_or("rejilla inválida")?;
     let mut operaciones = vec![f64::NAN; n];
     let mut compra = vec![f64::NAN; n];
+    let mut volumen = vec![f64::NAN; n];
     for (datos, es_prima) in [(velas, false), (primas, true)] {
         let mut previa = None;
         for fila in filas(datos)? {
@@ -498,6 +512,12 @@ fn pagina(velas: &Value, primas: &Value, desde: u64, n: usize) -> Resultado<[Vec
                 let i = ((t - desde) / HORA_MS) as usize;
                 operaciones[i] = numero(&fila[8])?;
                 compra[i] = numero(&fila[10])?;
+                match numero(&fila[5]) {
+                    Ok(v) if v >= 0.0 && fila[6].as_u64() == Some(t + HORA_MS - 1) => {
+                        volumen[i] = v
+                    }
+                    _ => una_vez("vela de una hora sin volumen válido en monedas".into()),
+                }
             }
         }
     }
@@ -510,6 +530,7 @@ fn pagina(velas: &Value, primas: &Value, desde: u64, n: usize) -> Resultado<[Vec
         compra,
         r.prima,
         vec![f64::NAN; n],
+        volumen,
     ])
 }
 
@@ -538,7 +559,7 @@ fn colocar_pagos(
     Ok((lista.len() == PAGOS && siguiente < fin).then_some(siguiente))
 }
 
-/// Sólo reemplaza la serie cuando las ocho columnas nuevas son utilizables. Un fallo de la red es un error;
+/// Sólo reemplaza la serie cuando las ocho columnas obligatorias son utilizables. Un fallo de la red es un error;
 /// unos datos que no sirven dejan fuera a esa moneda y devuelve el motivo.
 async fn completar(
     b: &impl Bolsa,
@@ -552,7 +573,7 @@ async fn completar(
     if n == 0 {
         return Ok(None);
     }
-    let mut columnas: [Vec<f64>; 8] = std::array::from_fn(|i| {
+    let mut columnas: [Vec<f64>; 9] = std::array::from_fn(|i| {
         let mut v = Vec::with_capacity(HORAS);
         if let Some(h) = anterior {
             v.extend_from_slice(&h.columnas[i][n..]);
@@ -655,14 +676,14 @@ fn mira_fuera(
         );
         for (s, velas, fallo) in llegan {
             if let Some(h) = cache.get_mut(&s) {
-                h.fuera[p].fallo = fallo;
-                h.fuera[p].pon(velas);
+                h.fuera.plazas[p].fallo = fallo;
+                h.fuera.plazas[p].pon(velas);
             }
         }
     }
     for s in nombres {
         if let Some(h) = cache.get_mut(s) {
-            h.fuera.iter_mut().for_each(|f| f.al_dia(corte));
+            h.fuera.plazas.iter_mut().for_each(|f| f.al_dia(corte));
         }
     }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
@@ -673,7 +694,7 @@ fn mira_fuera(
             fuera::NOMBRES[p]
         );
         if let Some(h) = cache.get_mut(s) {
-            h.fuera[p].fila.clear();
+            h.fuera.plazas[p].fila.clear();
         }
     }
 }
@@ -684,6 +705,27 @@ async fn calcular(
     reglas: &Mapa<Reglas>,
     ultima: u64,
     cache: &mut Mapa<Historia>,
+) -> Resultado<Objetivo> {
+    calcular_con(
+        b,
+        seis,
+        reglas,
+        ultima,
+        cache,
+        &mut mas::Descargas::default(),
+        None,
+    )
+    .await
+}
+
+async fn calcular_con<B: Bolsa>(
+    b: &B,
+    seis: &Seis,
+    reglas: &Mapa<Reglas>,
+    ultima: u64,
+    cache: &mut Mapa<Historia>,
+    descargas: &mut mas::Descargas,
+    fondo: Option<Arc<B>>,
 ) -> Resultado<Objetivo> {
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let mut reglas = reglas.clone();
@@ -697,33 +739,67 @@ async fn calcular(
     let fin = ultima + HORA_MS;
     let [kr, us] = [0, 1].map(|p| fuera::faltan(&nombres, p, fin, cache));
     let (mut corea, mut eeuu) = (Vec::new(), Vec::new());
+    let mut dormidas = Mapa::new();
     let nombres: Resultado<Vec<String>> = {
+        let adicionales = descargas.trae(b, fondo, nombres.clone(), fin);
         let plazas = async {
             tokio::join!(
                 fuera::trae(b, 0, kr, fin, &mut corea),
-                fuera::trae(b, 1, us, fin, &mut eeuu)
-            )
+                fuera::trae(b, 1, us, fin, &mut eeuu),
+                adicionales,
+            );
         };
-        let aqui = de_binance(b, nombres, &reglas, &libros, ultima, cache);
-        tokio::pin!(plazas, aqui);
-        tokio::select! {
-            _ = &mut plazas => aqui.await,
-            r = &mut aqui => {
-                if r.is_ok() {
-                    let _ = tokio::time::timeout(fuera::PACIENCIA, plazas).await;
-                }
-                r
+        tokio::pin!(plazas);
+        let mut terminaron = false;
+        let r = {
+            let aqui = de_binance(b, nombres, &reglas, &libros, ultima, cache);
+            tokio::pin!(aqui);
+            tokio::select! {
+                biased;
+                // Antes de despertar los minutos, de_binance anuncia el peso que necesita.
+                r = &mut aqui => r,
+                _ = &mut plazas => { terminaron = true; aqui.await },
             }
+        };
+        if let Ok(utiles) = &r {
+            let hasta = Instant::now() + fuera::PACIENCIA;
+            let (calculadas, _) = tokio::join!(
+                tokio::time::timeout_at(hasta, mas::dormidas(utiles, cache)),
+                async {
+                    if !terminaron {
+                        let _ = tokio::time::timeout_at(hasta, plazas).await;
+                    }
+                },
+            );
+            dormidas = calculadas.unwrap_or_default();
         }
+        r
     };
     // Aunque Binance falle, lo que han contestado las plazas vale para el intento siguiente
     mira_fuera(nombres.as_deref().unwrap_or(&[]), fin, cache, [corea, eeuu]);
-    let nombres = nombres?;
+    let nombres = nombres.inspect_err(|_| {
+        descargas.interrumpe();
+        b.prioridad_historia(0);
+    })?;
+    descargas.coloca(&nombres, fin, cache, dormidas);
     if corte(b.ahora()) != ultima {
         return Err("corte vencido".into());
     }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
-    let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
+    let (deciden, [contado, abierto, minutos, dormidas]) = seis.quien_decide(&series);
+    let quien = match (std::ptr::eq(deciden, seis), seis.con_respaldo()) {
+        (true, true) => "",
+        (true, false) => ". Modelos sin respaldo",
+        _ => ". No bastan: deciden los de respaldo",
+    };
+    println!(
+        "NUEVAS de las elegidas, contado {:.0} %, abierto {:.0} %, minutos {:.0} %, dormidas {:.0} %{quien}",
+        contado * 100.0,
+        abierto * 100.0,
+        minutos * 100.0,
+        dormidas * 100.0,
+    );
+    let pesos = deciden.objetivo(&series).ok_or("Seis sin objetivo")?;
     let pesos = nombres
         .into_iter()
         .zip(pesos)
@@ -731,6 +807,19 @@ async fn calcular(
         .map(|((s, p), serie)| (s, (p, serie.cierre[HORAS - 1])))
         .collect();
     Ok(Objetivo { ultima, pesos })
+}
+
+/// Cota del peso obligatorio. Dos consultas por página y como máximo un pago por hora.
+/// Si la última página de pagos está llena puede hacer falta una consulta más.
+fn peso_historia(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let velas: usize = (0..n)
+        .step_by(PAGINA)
+        .map(|i| peso_velas((n - i).min(PAGINA)))
+        .sum();
+    2 * velas + 1 + n / PAGOS
 }
 
 /// Pone al día las velas de Binance de estas monedas. Devuelve las que sirven.
@@ -745,7 +834,13 @@ async fn de_binance(
     let candidatas = nombres.len();
     let mut utiles = Vec::with_capacity(candidatas);
     let mut lejos = 0;
-    for s in nombres {
+    let costes: Vec<_> = nombres
+        .iter()
+        .map(|s| peso_historia(nuevas(cache.get(s).map(|h| h.ultima), ultima).unwrap_or(HORAS)))
+        .collect();
+    let mut pendiente: usize = costes.iter().sum();
+    b.prioridad_historia(pendiente);
+    for (s, coste) in nombres.into_iter().zip(costes) {
         if corte(b.ahora()) != ultima {
             return Err("corte vencido".into());
         }
@@ -765,6 +860,8 @@ async fn de_binance(
                 cache.remove(&s);
             }
         }
+        pendiente -= coste;
+        b.prioridad_historia(pendiente);
     }
     // Una moneda rara se deja fuera. Si son muchas, lo raro son los datos.
     if (utiles.len() + lejos) * 10 < candidatas * 9 {
@@ -1470,6 +1567,15 @@ struct Peticion {
     prioridad: CallPriority,
 }
 
+fn peso_velas(n: usize) -> usize {
+    match n {
+        1..=99 => 1,
+        100..=499 => 2,
+        500..=1000 => 5,
+        _ => 10,
+    }
+}
+
 impl Peticion {
     fn publica(dato: Dato<'_>) -> Self {
         use CallPriority::{Batch, Critica, Lectura};
@@ -1490,13 +1596,7 @@ impl Peticion {
                     "symbol={}&interval=1h&startTime={desde}&endTime={fin}&limit={n}",
                     codificar(simbolo)
                 );
-                let peso = match n {
-                    1..=99 => 1,
-                    100..=499 => 2,
-                    500..=1000 => 5,
-                    _ => 10,
-                };
-                (ruta, consulta, peso, Batch)
+                (ruta, consulta, peso_velas(n), Batch)
             }
             Dato::Pagos {
                 simbolo,
@@ -1524,12 +1624,17 @@ impl Peticion {
     /// Sólo lo público que alimenta la señal sale de Testnet. Todo lo firmado, y las reglas, la hora y el
     /// libro con los que se manda, es de Testnet.
     fn origen(&self) -> &'static str {
-        let senal = [VOLUMEN, VELAS, PRIMAS, FINANCIACION].contains(&self.ruta);
-        if senal && !self.firmada && self.metodo == Metodo::Get {
-            MERCADO
-        } else {
-            TESTNET
+        if !self.firmada && self.metodo == Metodo::Get {
+            if [mas::MERCADOS, mas::AL_CONTADO].contains(&self.ruta) {
+                return mas::CONTADO;
+            }
+            if [VOLUMEN, VELAS, PRIMAS, FINANCIACION].contains(&self.ruta)
+                || mas::ABIERTOS.contains(&self.ruta)
+            {
+                return MERCADO;
+            }
         }
+        TESTNET
     }
 
     fn privada(metodo: Metodo, ruta: &'static str, consulta: String) -> Resultado<Self> {
@@ -1552,6 +1657,7 @@ impl Peticion {
 
 struct Gobernador {
     puerta: PresupuestoPuerta,
+    prioritario: usize,
     topes: [usize; 3],
     pagos: VentanaUso,
     pausa_hasta: u64,
@@ -1563,6 +1669,7 @@ impl Gobernador {
         limites.peso_1m.limite = PESO;
         Self {
             puerta: PresupuestoPuerta::nuevo(limites),
+            prioritario: 0,
             topes: limites.como_arreglo().map(|l| l.limite),
             pagos: VentanaUso::nueva(LimiteVentana {
                 limite: 500,
@@ -1592,6 +1699,20 @@ impl Gobernador {
             self.pagos.liberar(1, false, ahora);
         }
         Some(r)
+    }
+
+    fn reservar_minutos(&mut self, p: &Peticion, ahora: u64) -> Option<Reserva> {
+        use execution_engine::binance_gateway::FRACCION_FRENO_LECTURA;
+        let tope = (self.topes[0] as f64 * FRACCION_FRENO_LECTURA) as usize;
+        let uso = self.puerta.uso_efectivo(ahora)[0];
+        if uso
+            .saturating_add(p.coste.peso)
+            .saturating_add(self.prioritario)
+            > tope
+        {
+            return None;
+        }
+        self.reservar(p, ahora)
     }
 
     fn cabeceras(&mut self, respuesta: &reqwest::Response, ruta: &str, ahora: u64) -> Desenlace {
@@ -1831,6 +1952,16 @@ impl Testnet {
 }
 
 impl Bolsa for Testnet {
+    fn prioridad_historia(&self, peso: usize) {
+        if let Ok(mut g) = self.presupuesto(MERCADO) {
+            g.prioritario = peso;
+        }
+    }
+
+    async fn extra(&self, p: Peticion) -> Resultado<mas::Respuesta> {
+        mas::descarga(self, p).await
+    }
+
     fn ahora(&self) -> u64 {
         self.origen_utc
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2575,6 +2706,7 @@ async fn vigilar<B: Bolsa>(
     let mut reloj = Reloj::default();
     let mut envios = JoinSet::<Envio>::new();
     let mut calculos = JoinSet::<Calculo>::new();
+    let descargas = Arc::new(tokio::sync::Mutex::new(mas::Descargas::nuevas(config)));
     let mut cache = Mapa::new();
     let mut objetivo: Option<Objetivo> = None;
     let mut reglas = Mapa::new();
@@ -2813,13 +2945,17 @@ async fn vigilar<B: Bolsa>(
             let modelo = Arc::clone(&seis);
             let filtros = reglas.clone();
             let mut series = std::mem::take(&mut cache);
+            let adicionales = Arc::clone(&descargas);
             calculos.spawn(async move {
-                let resultado = calcular(
+                let mut datos = adicionales.lock().await;
+                let resultado = calcular_con(
                     bolsa.as_ref(),
                     modelo.as_ref(),
                     &filtros,
                     ultima,
                     &mut series,
+                    &mut datos,
+                    Some(Arc::clone(&bolsa)),
                 )
                 .await;
                 if let Ok(o) = &resultado {
@@ -4195,6 +4331,9 @@ mod pruebas {
     #[derive(Default)]
     struct MercadoSimulado {
         monedas: Vec<&'static str>,
+        prueba_mas: bool,
+        minutos: Mutex<usize>,
+        estadisticas: Mutex<Vec<Instant>>,
         paginas: Mutex<Vec<(u64, usize, bool)>>,
         pagos: Mutex<Vec<u64>>,
         /// Lo que tarda cada plaza en contestar por una moneda
@@ -4304,7 +4443,163 @@ mod pruebas {
         assert_eq!(con_plaza(&b, &cache), 9);
     }
 
+    // Los datos obligatorios dan un reparto no nulo. Sin el plazo común la prueba esperaría
+    // diez minutos. Si el 429 detuviera las otras colas no llegaría el contado.
+    #[tokio::test(start_paused = true)]
+    async fn decide_con_dentro_vacio_aunque_abierto_tarde_diez_minutos_y_minutos_de_429() {
+        use strategy_core::seis_entrena::{escribe, Modelo, Nodo, HOJA, VUELTAS};
+        let mut modelo = Modelo {
+            lineal: [0.0; strategy_core::cartera_seis::MEDIDAS + 1],
+            base: 0.0,
+            arboles: vec![
+                vec![Nodo {
+                    medida: HOJA,
+                    corte: 0.0,
+                    valor: 0.0,
+                    menor: 0,
+                    mayor: 0
+                }];
+                VUELTAS
+            ],
+            redes: None,
+        };
+        modelo.lineal[18] = 1.0; // cambio de cuatro horas
+        let mut bytes = Vec::new();
+        escribe(&mut bytes, [&modelo; 3]).unwrap();
+        let modelo = Seis::lee(&bytes).unwrap();
+        let b = Arc::new(MercadoSimulado {
+            monedas: vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"],
+            prueba_mas: true,
+            ..Default::default()
+        });
+        let reglas = b
+            .monedas
+            .iter()
+            .map(|s| (s.to_string(), reglas_prueba()))
+            .collect();
+        let (mut cache, mut descargas) = (Mapa::new(), mas::Descargas::default());
+        let empezo = Instant::now();
+        let objetivo = calcular_con(
+            &*b,
+            &modelo,
+            &reglas,
+            corte(T),
+            &mut cache,
+            &mut descargas,
+            Some(b.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empezo.elapsed(), Duration::from_secs(30));
+        assert_eq!(objetivo.ultima, corte(T));
+        assert_eq!(objetivo.pesos.len(), 10);
+        assert!(objetivo.pesos.values().any(|(peso, _)| *peso != 0.0));
+        assert_eq!(*b.minutos.lock().unwrap(), 1, "el 429 para sólo esa cola");
+        for h in cache.values() {
+            let serie = h.serie();
+            assert_eq!(serie.mas.volumen[HORAS - 1], 123.0);
+            assert_eq!(serie.mas.contado.last(), Some(&[10.0, 1000.0, 400.0]));
+            assert!(serie.mas.dentro.is_empty() && serie.mas.abierto.is_empty());
+            assert_eq!(serie.mas.dormidas.len(), 18);
+        }
+        // La cola sigue trabajando. No puede cambiar la fila que ya utilizó el reparto.
+        tokio::time::sleep(Duration::from_secs(572)).await;
+        assert!(cache["A"].serie().mas.abierto.is_empty());
+        descargas.coloca(&["A".into()], corte(T) + HORA_MS, &mut cache, Mapa::new());
+        let serie = cache["A"].serie();
+        assert_eq!(serie.mas.abierto.last(), Some(&[17.0, 170.0, 1.5, 0.75]));
+        let marcas = b.estadisticas.lock().unwrap();
+        assert!(marcas.len() >= 3);
+        assert!(marcas
+            .windows(2)
+            .all(|p| p[1] - p[0] >= Duration::from_millis(350)));
+    }
+
+    #[test]
+    fn minutos_ceden_el_peso_de_las_horas_aun_si_las_dos_peticiones_son_batch() {
+        let mut g = Gobernador::nuevo();
+        let pagina = Peticion::publica(Dato::Velas {
+            simbolo: S,
+            desde: T,
+            n: 1500,
+            prima: false,
+        });
+        g.prioritario = 951;
+        assert!(g.reservar_minutos(&pagina, 0).is_none());
+        // Las otras velas no tienen que esperar. Al bajar el trabajo pendiente ya caben las dos.
+        let r = g.reservar(&pagina, 0).unwrap();
+        g.puerta.cerrar(r, Desenlace::SinRespuesta, 0);
+        g.prioritario = 940;
+        let r = g.reservar_minutos(&pagina, 0).unwrap();
+        g.puerta.cerrar(r, Desenlace::SinRespuesta, 0);
+        assert_eq!(g.puerta.uso_local(0)[0], 20);
+    }
+
+    #[test]
+    fn una_cantidad_no_numerica_en_monedas_no_invalida_las_columnas_obligatorias() {
+        for (cantidad, cierre) in [
+            (json!("NaN"), T + HORA_MS - 1),
+            (json!(100), T + 2 * HORA_MS - 1),
+        ] {
+            let v = json!([[T, 10, 12, 8, 10, cantidad, cierre, 1000, 17, 0, 400]]);
+            let p = pagina(&v, &json!([[T, 0, 0, 0, 0.0]]), T, 1).unwrap();
+            assert!(p[8][0].is_nan());
+            assert_eq!([p[0][0], p[3][0], p[5][0]], [10.0, 1000.0, 400.0]);
+        }
+    }
+
     impl Bolsa for MercadoSimulado {
+        async fn extra(&self, p: Peticion) -> Resultado<mas::Respuesta> {
+            use mas::Respuesta::{Castigo, Datos, SinDatos};
+            if !self.prueba_mas {
+                return Ok(SinDatos);
+            }
+            if mas::ABIERTOS.contains(&p.ruta) {
+                self.estadisticas.lock().unwrap().push(Instant::now());
+            }
+            Ok(match p.ruta {
+                mas::MERCADOS => Datos(json!({"symbols": self.monedas.iter().map(|s|
+                    json!({"symbol":s,"status":"TRADING"})).collect::<Vec<_>>() })),
+                mas::AL_CONTADO => {
+                    let t = corte(T);
+                    Datos(json!([[
+                        t,
+                        10,
+                        12,
+                        8,
+                        10,
+                        100,
+                        t + HORA_MS - 1,
+                        1000,
+                        17,
+                        0,
+                        400,
+                        0
+                    ]]))
+                }
+                mas::INTERES => {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    Datos(json!([{"symbol":"A","timestamp":corte(T)+HORA_MS,
+                        "sumOpenInterest":"17","sumOpenInterestValue":"170"}]))
+                }
+                ruta if mas::ABIERTOS.contains(&ruta) => {
+                    let razon = if ruta == mas::ABIERTOS[1] {
+                        "1.5000"
+                    } else {
+                        "0.7500"
+                    };
+                    Datos(
+                        json!([{"symbol":"A","timestamp":corte(T)+HORA_MS,"longShortRatio":razon}]),
+                    )
+                }
+                VELAS => {
+                    *self.minutos.lock().unwrap() += 1;
+                    Castigo(429, Some(900))
+                }
+                _ => SinDatos,
+            })
+        }
+
         async fn fuera(&self, p: usize, s: &str, _: u64, z: u64) -> Resultado<fuera::Velas> {
             if s.starts_with('0') {
                 return Err("rota".into());
@@ -4352,7 +4647,10 @@ mod pruebas {
                 }
                 Dato::Velas { simbolo, .. } if simbolo.starts_with("MAL") => Ok(json!([])),
                 Dato::Velas {
-                    desde, n, prima, ..
+                    simbolo,
+                    desde,
+                    n,
+                    prima,
                 } => {
                     self.paginas.lock().unwrap().push((desde, n, prima));
                     Ok(Value::Array(
@@ -4361,6 +4659,24 @@ mod pruebas {
                                 let t = desde + i as u64 * HORA_MS;
                                 if prima {
                                     json!([t, 0, 0, 0, "-0.0001"])
+                                } else if self.prueba_mas {
+                                    let i = f64::from(simbolo.as_bytes()[0] - b'A' + 1);
+                                    let paso = (t / HORA_MS % 100) as f64 - 50.0;
+                                    let precio = 10.0 + i * paso * 0.0005;
+                                    json!([
+                                        t,
+                                        10,
+                                        12,
+                                        8,
+                                        precio,
+                                        123,
+                                        t + HORA_MS - 1,
+                                        1e6,
+                                        17,
+                                        0,
+                                        4e5,
+                                        0
+                                    ])
                                 } else {
                                     json!([
                                         t,

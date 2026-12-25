@@ -586,7 +586,7 @@ const fn verificado(peso: usize, ordenes: usize) -> PesoFirma {
 /// del mapa en el commit de P2.
 ///
 /// Lo que no está en §1 (income, openInterest, premiumIndex, fundingRate,
-/// ticker, `/futures/data/*`, ...) no tiene fila y falla cerrado como firma
+/// ticker, ...) no tiene fila y falla cerrado como firma
 /// desconocida; nunca se supone peso 1.
 pub const TABLA_PESOS: &[FilaPeso] = {
     use crate::binance_api::{
@@ -667,6 +667,27 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         fila(Get, "/fapi/v1/assetIndex", SinSimbolo, verificado(10, 0)),
         // «5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25)». Siempre con símbolo.
         fila(Get, "/fapi/v1/userTrades", Unico, verificado(5, 0)),
+        // Cartera. El contado tiene cuota propia y las estadísticas comparten el límite por IP.
+        fila(Get, "/api/v3/exchangeInfo", Unico, verificado(20, 0)),
+        fila(Get, "/api/v3/klines", Unico, verificado(2, 0)),
+        fila(
+            Get,
+            "/futures/data/openInterestHist",
+            Unico,
+            verificado(0, 0),
+        ),
+        fila(
+            Get,
+            "/futures/data/topLongShortPositionRatio",
+            Unico,
+            verificado(0, 0),
+        ),
+        fila(
+            Get,
+            "/futures/data/globalLongShortAccountRatio",
+            Unico,
+            verificado(0, 0),
+        ),
     ]
 };
 
