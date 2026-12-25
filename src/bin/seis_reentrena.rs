@@ -1116,7 +1116,7 @@ fn candidatas(r: &Rejilla, c: Calendario, moneda: usize) -> Vec<(usize, Candidat
         }
         edad += 1;
         let a = r.inicio + t + 1;
-        if edad < EDAD || a < c.primera || a % PASO != 0 {
+        if edad < EDAD || a < c.primera || !a.is_multiple_of(PASO) {
             continue;
         }
         let j = (a - c.primera) / PASO;
@@ -1569,7 +1569,7 @@ fn main() -> Result<()> {
     )?;
     let ahora = (Utc::now().timestamp() / 3600) as usize;
     exige!(
-        ahora >= corte - 3 * PASO + 1,
+        ahora > corte - 3 * PASO,
         "la última vela necesaria todavía no ha cerrado"
     );
     let destino = PathBuf::from(&args[2]);
