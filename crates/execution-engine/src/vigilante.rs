@@ -64,7 +64,7 @@
 //! huérfana que no se pudo cancelar y sigue abierta queda como purga
 //! pendiente, y las huérfanas se juzgan con posiciones leídas tras el
 //! listado (N34); y una posición cubierta del todo no necesita el filtro de
-//! su símbolo para darse por cubierta.
+//! su símbolo, salvo para calcular el refuerzo de un stop tardío.
 
 use std::collections::{HashMap, HashSet};
 
@@ -76,6 +76,113 @@ use crate::reconciliation::PositionRiskEntry;
 /// alineado con la reconciliación. Es también el techo de la espera entre
 /// relecturas.
 pub const CICLOS_NOMINALES: u32 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MargenStop {
+    ConHolgura(f64),
+    LiquidaAntes,
+    SinDato,
+}
+
+fn distancia(largo: bool, disparo: f64, liquidacion: f64) -> f64 {
+    if largo {
+        disparo - liquidacion
+    } else {
+        liquidacion - disparo
+    }
+}
+
+/// Distancia nominal entre umbrales. Solo es holgura efectiva con la misma referencia.
+pub fn margen_stop(largo: bool, disparo: f64, liquidacion: Option<f64>, tick: f64) -> MargenStop {
+    let Some(limite) = liquidacion else {
+        return MargenStop::SinDato;
+    };
+    if ![disparo, limite, tick]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+    {
+        return MargenStop::SinDato;
+    }
+    let margen = distancia(largo, disparo, limite);
+    let ticks = margen / tick;
+    if margen <= 0.0 {
+        MargenStop::LiquidaAntes
+    } else if ticks.is_finite() && ticks > 0.0 {
+        MargenStop::ConHolgura(ticks)
+    } else {
+        MargenStop::SinDato
+    }
+}
+
+/// Dos ticks hacia la marca: si el límite avanza uno, aún queda separación.
+/// Redondear hacia dentro y comprobar de nuevo el precio que enviaría el ejecutor.
+pub fn proponer_stop(largo: bool, limite: f64, marca: f64, tick: f64) -> Option<f64> {
+    use crate::executor::OrderExecutor;
+    let objetivo = limite + if largo { 2.0 * tick } else { -2.0 * tick };
+    let precio = OrderExecutor::round_price_to_tick(objetivo, tick, largo);
+    let final_sl = OrderExecutor::round_stop_away_from_entry(precio, tick, largo);
+    match margen_stop(largo, final_sl, Some(limite), tick) {
+        MargenStop::ConHolgura(n)
+            if n > 1.0
+                && marca.is_finite()
+                && marca > 0.0
+                && distancia(largo, marca, final_sl) > 0.0 =>
+        {
+            Some(final_sl)
+        }
+        _ => None,
+    }
+}
+
+/// Examina los stops fijos de cierre antes de la salida por cantidad cubierta.
+/// El stop viejo puede coexistir con el adicional. No reponer dos veces su cantidad.
+pub fn stop_tardio(
+    p: &PositionRiskEntry,
+    ordenes: &[OpenAlgoOrder],
+) -> Option<(OpenAlgoOrder, f64)> {
+    if !p.is_open()
+        || p.is_long() != (p.position_amt > 0.0)
+        || !p.liquidation_price.is_finite()
+        || p.liquidation_price <= 0.0
+        || !matches!(p.position_side.as_str(), "LONG" | "SHORT" | "BOTH")
+    {
+        return None;
+    }
+    let largo = p.is_long();
+    let cierre = if largo { "SELL" } else { "BUY" };
+    let mut tardio = None;
+    let mut expuesta = 0.0_f64;
+    let mut cubierta = 0.0;
+    for a in ordenes {
+        if a.symbol != p.symbol
+            || a.position_side != p.position_side
+            || a.lado != cierre
+            || (a.position_side == "BOTH" && !a.solo_reducir)
+            || a.order_type != "STOP_MARKET"
+            || a.algo_status != "NEW"
+            || !matches!(a.referencia.as_str(), "MARK_PRICE" | "CONTRACT_PRICE")
+            || !a.quantity.is_finite()
+            || a.quantity <= 0.0
+            || !a.trigger_price.is_finite()
+            || a.trigger_price <= 0.0
+        {
+            continue;
+        }
+        if distancia(largo, a.trigger_price, p.liquidation_price) <= 0.0 {
+            // El orden de las filas no debe cambiar el identificador del refuerzo.
+            if tardio.is_none_or(|previa: &OpenAlgoOrder| a.algo_id > previa.algo_id) {
+                tardio = Some(a);
+            }
+            expuesta += a.quantity;
+        } else {
+            cubierta += a.quantity;
+        }
+    }
+    let cantidad = expuesta.min(p.position_amt.abs() - cubierta);
+    tardio
+        .filter(|_| cantidad > 0.0)
+        .map(|a| (a.clone(), cantidad))
+}
 
 /// Cobertura TP y SL (unidades del activo) que dan a la posición de lado
 /// `is_long` las piernas que el exchange devolvió para su símbolo.
@@ -513,6 +620,142 @@ mod tests {
             position_amt: amt,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn liquidacion_antes_del_stop_largo_y_corto() {
+        for (largo, stop, limite) in [(true, 90.0, 91.0), (false, 110.0, 109.0)] {
+            assert_eq!(
+                margen_stop(largo, stop, Some(limite), 0.1),
+                MargenStop::LiquidaAntes
+            );
+        }
+    }
+
+    #[test]
+    fn liquidacion_en_el_mismo_tick_no_da_holgura() {
+        for largo in [true, false] {
+            assert_eq!(
+                margen_stop(largo, 91.0, Some(91.0), 1.0),
+                MargenStop::LiquidaAntes
+            );
+        }
+    }
+
+    #[test]
+    fn holgura_en_ticks_sin_inventar_un_tick_entero() {
+        for (largo, stop, ticks) in [(true, 101.5, 6.0), (false, 99.0, 4.0), (true, 100.125, 0.5)] {
+            assert_eq!(
+                margen_stop(largo, stop, Some(100.0), 0.25),
+                MargenStop::ConHolgura(ticks)
+            );
+        }
+    }
+
+    #[test]
+    fn liquidacion_ausente_o_precios_invalidos_no_son_holgura() {
+        assert_eq!(margen_stop(true, 90.0, None, 1.0), MargenStop::SinDato);
+        for x in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(margen_stop(true, 90.0, Some(x), 1.0), MargenStop::SinDato);
+            assert_eq!(margen_stop(true, x, Some(91.0), 1.0), MargenStop::SinDato);
+            assert_eq!(margen_stop(true, 90.0, Some(91.0), x), MargenStop::SinDato);
+        }
+    }
+
+    #[test]
+    fn propuesta_deja_dos_ticks_incluso_con_liquidacion_entre_ticks() {
+        assert_eq!(proponer_stop(true, 91.25, 100.0, 1.0), Some(94.0));
+        assert_eq!(proponer_stop(false, 109.25, 100.0, 1.0), Some(107.0));
+        assert_eq!(proponer_stop(true, 91.0, 100.0, 0.1), Some(91.2));
+        assert_eq!(proponer_stop(false, 109.0, 100.0, 0.1), Some(108.8));
+    }
+
+    #[test]
+    fn sin_espacio_o_sin_marca_no_propone_un_disparo_inmediato() {
+        assert_eq!(proponer_stop(true, 91.0, 93.0, 1.0), None);
+        assert_eq!(proponer_stop(false, 109.0, 108.0, 1.0), None);
+        assert_eq!(proponer_stop(false, 109.0, 0.0, 1.0), None);
+        assert_eq!(proponer_stop(true, 0.0, 100.0, 1.0), None);
+    }
+
+    #[test]
+    fn stop_tardio_solo_mide_el_cierre_vivo_de_la_pierna() {
+        let mut p = posicion("BTCUSDT", 1.0);
+        p.position_side = "LONG".into();
+        p.liquidation_price = 91.0;
+        let orden: OpenAlgoOrder = serde_json::from_str(
+            r#"{
+            "symbol":"BTCUSDT","algoId":42,"positionSide":"LONG","side":"SELL",
+            "orderType":"STOP_MARKET","algoStatus":"NEW","triggerPrice":"90",
+            "workingType":"MARK_PRICE","quantity":"1"
+        }"#,
+        )
+        .unwrap();
+        let medir = |a| stop_tardio(&p, &[a]).map(|(_, cantidad)| cantidad);
+        assert_eq!(medir(orden.clone()), Some(1.0));
+        for otra in [
+            OpenAlgoOrder {
+                position_side: "SHORT".into(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                lado: "BUY".into(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                referencia: String::new(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                symbol: "ETHUSDT".into(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                algo_status: "TRIGGERING".into(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                order_type: "TAKE_PROFIT_MARKET".into(),
+                ..orden.clone()
+            },
+            OpenAlgoOrder {
+                order_type: "TRAILING_STOP_MARKET".into(),
+                ..orden
+            },
+        ] {
+            assert_eq!(medir(otra), None);
+        }
+    }
+
+    #[test]
+    fn stop_adicional_cubre_solo_el_resto_y_no_se_duplica_al_releer() {
+        let mut p = posicion("BTCUSDT", -1.0);
+        p.position_side = "BOTH".into();
+        p.liquidation_price = 109.0;
+        let mut vieja = pierna("BTCUSDT", "STOP_MARKET", "BOTH", "NEW", 1.0);
+        vieja.lado = "BUY".into();
+        vieja.referencia = "CONTRACT_PRICE".into();
+        vieja.trigger_price = 110.0;
+        assert!(stop_tardio(&p, &[vieja.clone()]).is_none());
+        vieja.solo_reducir = true;
+        let mut nueva = OpenAlgoOrder {
+            referencia: "MARK_PRICE".into(),
+            trigger_price: 107.0,
+            quantity: 0.75,
+            ..vieja.clone()
+        };
+        assert_eq!(
+            stop_tardio(&p, &[vieja.clone(), nueva.clone()]).unwrap().1,
+            0.25
+        );
+        nueva.quantity = 0.9;
+        let resto = stop_tardio(&p, &[vieja.clone(), nueva.clone()]).unwrap().1;
+        assert_eq!(
+            crate::executor::OrderExecutor::round_to_step_size(resto, 0.1),
+            0.1
+        );
+        nueva.quantity = 1.0;
+        assert!(stop_tardio(&p, &[nueva, vieja]).is_none());
     }
 
     /// RED antes de I-14: el host leía un error como `Vec::new()` y la

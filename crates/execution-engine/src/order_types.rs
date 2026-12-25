@@ -115,6 +115,12 @@ pub struct OpenAlgoOrder {
     /// y el watchdog duplicaba piernas en cada ciclo.
     #[serde(rename = "algoStatus", default)]
     pub algo_status: String,
+    #[serde(rename = "workingType", default)]
+    pub referencia: String,
+    #[serde(rename = "side", default)]
+    pub lado: String,
+    #[serde(rename = "reduceOnly", default)]
+    pub solo_reducir: bool,
     #[serde(rename = "triggerPrice", deserialize_with = "string_or_f64", default)]
     pub trigger_price: f64,
     #[serde(deserialize_with = "string_or_f64", default)]

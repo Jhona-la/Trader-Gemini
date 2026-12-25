@@ -28,11 +28,14 @@ fn open_algo_fetch_failure_is_unknown_and_cannot_create_legs() {
         "failed coverage evidence must be explicit"
     );
     let lectura = compacted
-        .find("cobertura_leida(executor.fetch_open_algo_orders(symbol).await,is_long,)?;")
+        .find("letlectura=executor.fetch_open_algo_orders(symbol).await;")
+        .expect("lectura de las piernas");
+    let cobertura = compacted
+        .find("cobertura_leida(lectura,is_long)?;")
         .expect("failed coverage evidence must be explicit");
     let colocacion = compacted.find(".place_algo_leg(").expect("leg placement");
     assert!(
-        lectura < colocacion,
+        lectura < cobertura && cobertura < colocacion,
         "no leg can be placed before the coverage is read"
     );
 }
