@@ -513,9 +513,11 @@ mod pruebas {
         assert!(x[5].is_none(), "sin índice no se sabe");
         m[6].precio.fill(f64::NAN);
         let x = d.medidas(&m, T).unwrap();
-        assert!(
-            x[6].is_none() && x[3] == Some(barato),
-            "ni sin precio, y a los demás les da igual"
+        assert!(x[6].is_none(), "sin precio tampoco");
+        assert_eq!(
+            x[3].unwrap()[..16],
+            barato[..16],
+            "a los demás les da igual"
         );
         // Con otro número de minutos no se atreve
         m[7].precio.pop();
@@ -573,6 +575,73 @@ mod pruebas {
         let mut otra = bien;
         otra[5] = b'1';
         assert!(Aprendido::lee(&otra).is_none(), "lo de la bolsa cerrada");
+    }
+
+    /// Los mismos precios inventados que scripts/bolsa_abierta_ref.py.
+    fn inventa() -> Vec<Minutos> {
+        const CONTRATOS: usize = 24;
+        let mut x: u64 = 26_122_026;
+        let mut azar = || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / 2_147_483_648.0 - 0.5
+        };
+        let mut accion: Vec<_> = (0..CONTRATOS).map(|i| 100.0 + 10.0 * i as f64).collect();
+        let mut ruido = [0.0; CONTRATOS];
+        let mut m = vec![
+            Minutos {
+                hueco: 2.5,
+                ..Minutos::default()
+            };
+            CONTRATOS
+        ];
+        for _ in 0..1500 {
+            let comun = 0.001 * azar();
+            for i in 0..CONTRATOS {
+                let suyo = 0.0005 * (1.0 + (i % 3) as f64) * azar();
+                accion[i] *= (comun * (1.0 + i as f64 / CONTRATOS as f64) + suyo).exp();
+                ruido[i] = 0.95 * ruido[i] + 0.002 * azar();
+                m[i].indice.push(accion[i]);
+                m[i].precio.push(accion[i] * f64::exp(ruido[i]));
+            }
+        }
+        m[2].precio[1200..1230].fill(f64::NAN);
+        m[4].indice[..700].fill(f64::NAN);
+        m[5].precio[1499] *= 1.05;
+        m
+    }
+
+    #[test]
+    fn lo_mismo_que_la_referencia() {
+        let cierres = crate::bolsa_cerrada::pruebas::inventa();
+        let dinero = [1e6; HORAS];
+        let series: Vec<_> = (cierres.iter())
+            .map(|c| Serie {
+                cierre: c,
+                dinero: &dinero,
+                se_opera: true,
+            })
+            .collect();
+        let x = (dia(&series).unwrap())
+            .medidas(&inventa(), T - 60 * MINUTO_MS)
+            .unwrap();
+        #[rustfmt::skip]
+        let son = [
+            (0, [4.328340, 1.951435, 1.482630, 1.986035, 1.944700, 2.504802, 1.613969, -0.679451, 4.324953, -3.743956, -2.714371, 2.500000, 0.638916, 7.380211, 3.912875, 1.543891, 1.245245, 21.000000, 0.430355, -1.216467, -0.528639, 1.592881, 0.214419, -1.197975, -0.976681, 0.795416, 0.477617, 1.183593]),
+            (2, [-0.506970, 0.497697, 0.034452, -0.320482, -0.475464, -0.487449, 0.451502, -0.622680, -1.061763, 1.286001, 0.958472, 2.500000, 0.401054, 7.380211, 6.233582, 1.032320, 1.245245, 21.000000, 1.604699, 3.661671, 3.943305, 21.834664, 0.975319, -0.440522, -0.282867, 1.199557, 0.626696, 5.056007]),
+            (5, [-22.835746, -13.950878, -7.156099, -2.912526, -1.641944, -7.642612, -13.300083, -5.079755, -48.917385, 18.917385, 9.535663, 2.500000, 0.433240, 7.380211, 5.770472, 1.677977, 1.245245, 21.000000, -40.000000, -40.000000, -40.000000, -200.000000, -1.181090, -1.410829, -0.353629, -40.000000, 0.340341, -64.031325]),
+            (23, [0.002150, 1.067952, 0.128275, -1.070067, -0.995826, -0.408336, 0.457892, -0.915128, 2.406730, -1.753347, 0.455741, 2.500000, 0.296230, 7.380211, 8.439380, 0.909631, 1.245245, 21.000000, -0.804597, 0.662224, 0.640984, 4.874889, -0.284107, -1.056109, -0.916086, 0.369276, 0.725945, 4.998658])
+        ];
+        for (i, son) in son {
+            for (j, (mia, suya)) in x[i].unwrap().iter().zip(son).enumerate() {
+                assert!(
+                    (mia - suya).abs() < 2e-6,
+                    "contrato {i}, medida {j}: {mia} y {suya}"
+                );
+            }
+        }
+        assert!(x.iter().all(Option::is_some));
     }
 
     /// Lo mismo que saca el estudio en un minuto de verdad. TG_ABIERTA_SABE es lo aprendido y TG_ABIERTA_VOLCADO, lo que

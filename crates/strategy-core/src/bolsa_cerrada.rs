@@ -562,7 +562,7 @@ impl Foto {
 }
 
 #[cfg(test)]
-mod pruebas {
+pub(crate) mod pruebas {
     use super::*;
     use crate::bosque::HOJA;
 
@@ -638,7 +638,7 @@ mod pruebas {
     const CONTRATOS_PRUEBA: usize = 24;
 
     /// Los mismos precios inventados que scripts/bolsa_cerrada_ref.py.
-    fn inventa() -> Vec<Vec<f64>> {
+    pub(crate) fn inventa() -> Vec<Vec<f64>> {
         let mut x: u64 = 25_122_026;
         let mut azar = || {
             x = x
