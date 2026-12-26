@@ -63,6 +63,9 @@ const INCLINADA: f64 = 0.25;
 /// menos convencen esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto
 /// llegó al 65 % en dólares y al 95 % de la otra manera. Con esto, al 37 y al 38, ganando lo mismo.
 const DE_GOLPE: f64 = 0.30;
+/// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
+/// que se pone en cada uno a ocho veces el capital.
+pub const ORDEN: f64 = 0.005;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
@@ -260,6 +263,9 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
         })
         .collect();
     let media = con_todos.iter().sum::<f64>() / n as f64;
+    if media <= 0.0 {
+        return None;
+    }
     juntos.iter_mut().step_by(n + 1).for_each(|x| *x += SUELO);
 
     let cuentan = van.min(ATRAS);
@@ -494,10 +500,14 @@ impl Foto {
         }
         let topes = (cuentas.iter().zip(&inclinadas)).filter(|_| sabe.is_some());
         for ((cuenta, va), lado) in topes.flat_map(|t| [(t, 1.0), (t, -1.0)]) {
-            // Al que ya está de ese lado no se le pone orden. Los que salen o se dan la vuelta también inclinan
-            let mueve = |i: usize| match salida[i] * lleva[i] > 0.0 {
-                true => 0.0,
-                false => ((salida[i] - lleva[i]) * cuenta[i] * lado).max(0.0),
+            // Al que ya está de ese lado sólo se le pone orden si le falta bastante: el que se llenó a medias sigue en el
+            // libro. Los que salen o se dan la vuelta también inclinan
+            let mueve = |i: usize| {
+                let falta = salida[i] - lleva[i];
+                match salida[i] * lleva[i] > 0.0 && falta.abs() < ORDEN {
+                    true => 0.0,
+                    false => (falta * cuenta[i] * lado).max(0.0),
+                }
             };
             let ordenes: f64 = opciones.iter().map(|(i, _)| mueve(*i)).sum();
             let mut inclinaria = va * lado + ordenes;
@@ -1060,9 +1070,17 @@ mod pruebas {
             assert!(suyos.len() > 6);
             // Lo que lleva, y cuántos se piden de ese lado. Seis llenándose a la vez son el 30 %. Con tres dentro, tres
             // más. Cuatro del otro que se dan la vuelta mueven el doble: dos más. Con cinco dentro no abre nadie
-            for (hay, suyo, pide) in [(0, lado, 6), (3, lado, 6), (4, -lado, 6), (5, lado, 5)] {
+            // Seis a medias siguen pidiendo lo que les falta, y no cabe ninguno nuevo
+            let casos = [
+                (0, 0.05 * lado, 6),
+                (3, 0.05 * lado, 6),
+                (4, -0.05 * lado, 6),
+                (5, 0.05 * lado, 5),
+                (6, 0.01 * lado, 6),
+            ];
+            for (hay, suyo, pide) in casos {
                 let mut lleva = NADA;
-                suyos[..hay].iter().for_each(|i| lleva[*i] = 0.05 * suyo);
+                suyos[..hay].iter().for_each(|i| lleva[*i] = suyo);
                 let w = f.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
                 let de = |lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
                 assert_eq!(de(lado), pide, "{hay} {suyo}");

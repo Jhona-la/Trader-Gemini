@@ -3,11 +3,8 @@
 //! cotiza uno de cada diez, pero los demás ayudan a saber qué se mueve junto.
 use super::*;
 use futures_util::future::join_all;
+pub(super) use regla::ORDEN;
 use strategy_core::bolsa_cerrada::{self as regla, HORAS};
-
-/// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
-/// que se pone en cada uno a ocho veces el capital.
-pub(super) const ORDEN: f64 = 0.005;
 
 /// Los precios que se van mirando se guardan este rato, aunque cambie la hora. Con las velas de una hora solas se gana un
 /// 3 % menos.
