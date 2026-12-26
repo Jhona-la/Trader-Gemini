@@ -66,12 +66,19 @@ pub fn se_mira(plaza: usize, cierra: u64) -> bool {
     plaza != 1 || !abre.is_multiple_of(86_400) || !lunes && dia_del_mes(dia) != 1
 }
 
-/// Del 1 al 31, contando los días desde el 1 de enero de 1970 (Hinnant, «days_from_civil» al revés).
 fn dia_del_mes(dias: u64) -> u64 {
-    let doe = (dias + 719_468) % 146_097;
+    fecha(dias).2
+}
+
+/// Año, mes y día, contando los días desde el 1 de enero de 1970 (Hinnant, «days_from_civil» al revés).
+pub(crate) fn fecha(dias: u64) -> (u64, u64, u64) {
+    let (era, doe) = ((dias + 719_468) / 146_097, (dias + 719_468) % 146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    doy - (153 * ((5 * doy + 2) / 153) + 2) / 5 + 1
+    let mp = (5 * doy + 2) / 153;
+    let mes = if mp < 10 { mp + 3 } else { mp - 9 };
+    let ano = yoe + era * 400 + u64::from(mes <= 2);
+    (ano, mes, doy - (153 * mp + 2) / 5 + 1)
 }
 
 /// Media de lo que hay en las últimas `k` velas hasta `t`, si hay al menos `min`.

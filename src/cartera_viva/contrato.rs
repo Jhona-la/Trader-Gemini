@@ -4,7 +4,23 @@
 //! examen y monedas: PREREGISTRO_CONTRATOS_USDC.md (25 dic 2026).
 //!
 //! Se traduce sólo al hablar con Binance: ni el cálculo, ni la mesa, ni el diario saben que hay dos.
+//!
+//! Con las parejas encendidas ([`super::gemelos`]) se usan los dos contratos de cada moneda. El segundo, sea cual sea,
+//! se llama aquí como la moneda con una marca, `BTC~USDT`, y para todo lo demás es una moneda más.
 use super::*;
+
+const MARCA: &str = "~USDT";
+
+/// La moneda de este segundo contrato, si lo es.
+pub(super) fn moneda_de(gemelo: &str) -> Option<String> {
+    Some(format!("{}USDT", gemelo.strip_suffix(MARCA)?))
+}
+
+/// Los nombres de las dos patas de una pareja, dada cualquiera de ellas.
+pub(super) fn las_dos(pata: &str) -> [String; 2] {
+    let base = (pata.strip_suffix(MARCA).or(pata.strip_suffix("USDT"))).unwrap_or(pata);
+    [format!("{base}USDT"), format!("{base}{MARCA}")]
+}
 
 /// Las que en el segundo semestre de 2026 salieron más baratas en USDC, 31 de las 36 del modelo que tienen los
 /// dos contratos. Se rehace con cada reentreno, siempre con los dos trimestres anteriores.
@@ -16,31 +32,54 @@ const EN_USDC: [&str; 31] = [
 ];
 
 /// Las monedas que se operan en USDC, por su nombre de siempre.
-pub(super) struct EnUsdc(BTreeSet<String>);
+pub(super) struct EnUsdc {
+    monedas: BTreeSet<String>,
+    /// El segundo contrato de cada moneda que tiene los dos: su nombre aquí y en Binance. Vacío sin parejas.
+    gemelos: Mapa<String>,
+}
 
 impl EnUsdc {
     /// Las de la lista que tienen los dos contratos en el catálogo, coticen o no. Se fija al arrancar: si
     /// después el de USDC deja de cotizar, la moneda se queda sin reglas y se cierra, pero no cambia de
     /// contrato con algo dentro.
-    pub(super) fn del_catalogo(info: &Value) -> Resultado<Self> {
+    pub(super) fn del_catalogo(info: &Value, parejas: bool) -> Resultado<Self> {
         let hay: BTreeSet<_> = (filas(&info["symbols"])?.iter())
             .filter_map(|v| v["symbol"].as_str())
             .collect();
-        let monedas = (EN_USDC.iter())
-            .filter(|b| {
-                ["USDT", "USDC"]
-                    .iter()
-                    .all(|x| hay.contains(&*format!("{b}{x}")))
-            })
+        let los_dos = |b: &str| {
+            ["USDT", "USDC"]
+                .iter()
+                .all(|x| hay.contains(&*format!("{b}{x}")))
+        };
+        let monedas: BTreeSet<_> = (EN_USDC.iter())
+            .filter(|b| los_dos(b))
             .map(|b| format!("{b}USDT"))
             .collect();
-        Ok(Self(monedas))
+        let gemelos = (hay.iter())
+            .filter_map(|s| s.strip_suffix("USDC").filter(|b| parejas && los_dos(b)))
+            .map(|b| {
+                let suyo = monedas.contains(&*format!("{b}USDT"));
+                let otro = if suyo { "USDT" } else { "USDC" };
+                (format!("{b}{MARCA}"), format!("{b}{otro}"))
+            })
+            .collect();
+        Ok(Self { monedas, gemelos })
+    }
+
+    /// Las parejas posibles: la moneda, su segundo contrato y si ése es el de USDC.
+    pub(super) fn parejas(&self) -> impl Iterator<Item = (String, &str, bool)> {
+        (self.gemelos.iter()).filter_map(|(gemelo, real)| {
+            Some((moneda_de(gemelo)?, gemelo.as_str(), real.ends_with("USDC")))
+        })
     }
 
     /// El contrato al que va la orden de esta moneda.
     pub(super) fn contrato(&self, moneda: &str) -> String {
+        if let Some(real) = self.gemelos.get(moneda) {
+            return real.clone();
+        }
         match moneda.strip_suffix("USDT") {
-            Some(base) if self.0.contains(moneda) => format!("{base}USDC"),
+            Some(base) if self.monedas.contains(moneda) => format!("{base}USDC"),
             _ => moneda.into(),
         }
     }
@@ -73,14 +112,20 @@ impl EnUsdc {
             let Some(s) = v["symbol"].as_str() else {
                 return true;
             };
-            if self.0.contains(s) {
+            let gemelo = (s.strip_suffix("USDT").or(s.strip_suffix("USDC")))
+                .and_then(|b| self.gemelos.get_key_value(&*format!("{b}{MARCA}")));
+            if let Some((g, _)) = gemelo.filter(|(_, real)| *real == s) {
+                v["symbol"] = g.as_str().into();
+                return true;
+            }
+            if self.monedas.contains(s) {
                 return otra(v).unwrap_or_else(|e| {
                     error = Some(format!("{s}: {e}"));
                     true
                 });
             }
             let moneda = s.strip_suffix("USDC").map(|b| format!("{b}USDT"));
-            if let Some(m) = moneda.filter(|m| self.0.contains(m)) {
+            if let Some(m) = moneda.filter(|m| self.monedas.contains(m)) {
                 v["symbol"] = m.into();
             }
             true
@@ -95,9 +140,10 @@ impl EnUsdc {
             .filter_map(|v| Some((v["symbol"].as_str()?.into(), v["onboardDate"].clone())))
             .collect();
         self.traducir(&mut info["symbols"], |_| Ok(false))?;
-        // Sin su contrato en USDT no hay de dónde sacar la señal: la moneda se queda sin reglas y se cierra.
+        // Sin su contrato en USDT no hay de dónde sacar la señal: la moneda se queda sin reglas, no se abre más en
+        // ella y lo que haya se cierra al acabar.
         (info["symbols"].as_array_mut().ok_or("catálogo sin lista")?).retain_mut(|v| {
-            let Some(s) = v["symbol"].as_str().filter(|s| self.0.contains(*s)) else {
+            let Some(s) = v["symbol"].as_str().filter(|s| self.monedas.contains(*s)) else {
                 return true;
             };
             let Some(alta) = altas.get(s) else {
@@ -109,10 +155,14 @@ impl EnUsdc {
         Ok(())
     }
 
+    fn solo_usdt(&self) -> bool {
+        self.monedas.is_empty() && self.gemelos.is_empty()
+    }
+
     /// Lo que hay en USDC, que se suma a lo que hay en USDT. Si se opera en USDC y la cuenta no lo trae, no
     /// se sabe cuánto dinero hay.
     pub(super) fn dinero(&self, cuenta: &Value) -> Resultado<f64> {
-        if self.0.is_empty() {
+        if self.solo_usdt() {
             return Ok(0.0);
         }
         let fila = (filas(&cuenta["assets"])?.iter())
@@ -125,14 +175,15 @@ impl EnUsdc {
     /// abrir en USDC ni al revés. Y si queda algo en un contrato que no se usa, nadie lo vería ni lo cerraría:
     /// ni el de USDT de una que se opera en USDC, ni el de USDC de una que no.
     pub(super) fn comprobar(&self, mut cuenta: Value) -> Resultado<()> {
-        if !self.0.is_empty() && cuenta["multiAssetsMargin"] != true {
+        if !self.solo_usdt() && cuenta["multiAssetsMargin"] != true {
             return Err("la cuenta no admite USDT y USDC como garantía a la vez".into());
         }
-        self.traducir(&mut cuenta["positions"], |v| {
-            match numero(&v["positionAmt"])? {
-                0.0 => Ok(false),
-                q => Err(format!("hay {q} en su contrato en USDT y se opera en USDC")),
-            }
+        let filas_de_la_cuenta = cuenta
+            .get_mut("positions")
+            .ok_or("la cuenta no trae posiciones")?;
+        self.traducir(filas_de_la_cuenta, |v| match numero(&v["positionAmt"])? {
+            0.0 => Ok(false),
+            q => Err(format!("hay {q} en su contrato en USDT y se opera en USDC")),
         })?;
         for v in filas(&cuenta["positions"])? {
             let s = v["symbol"].as_str().unwrap_or_default();
@@ -181,7 +232,7 @@ mod pruebas {
     }
 
     fn btc() -> EnUsdc {
-        EnUsdc::del_catalogo(&info("TRADING")).unwrap()
+        EnUsdc::del_catalogo(&info("TRADING"), false).unwrap()
     }
 
     #[test]
@@ -213,7 +264,7 @@ mod pruebas {
         let r = super::super::catalogo(&v).unwrap();
         assert_eq!(r.keys().collect::<Vec<_>>(), ["ETHUSDT", "NOESTAUSDT"]);
         // al volver a arrancar, la moneda ya no está en la lista: si queda algo en su contrato, no se arranca
-        let otra = EnUsdc::del_catalogo(&v).unwrap();
+        let otra = EnUsdc::del_catalogo(&v, false).unwrap();
         assert_eq!(otra.contrato("BTCUSDT"), "BTCUSDT");
         let cuenta = |q: &str| json!({"multiAssetsMargin": true, "positions": [{"symbol": "BTCUSDC", "positionAmt": q}]});
         assert!(otra
@@ -284,12 +335,68 @@ mod pruebas {
         assert!(e.comprobar(cuenta("0", false)).is_err());
         assert!(e.dinero(&json!({"assets": [{"asset": "USDT", "walletBalance": "1", "unrealizedProfit": "0"}]})).is_err());
         // sin ninguna en USDC todo queda como estaba
-        let nada = EnUsdc(BTreeSet::new());
+        let nada = EnUsdc {
+            monedas: BTreeSet::new(),
+            gemelos: Mapa::new(),
+        };
         assert_eq!(nada.dinero(&json!({})), Ok(0.0));
         let mut v = cuenta("0.1", false);
         assert!(nada.comprobar(v.clone()).is_err());
         v["positions"][1]["positionAmt"] = "0".into();
         assert!(nada.comprobar(v).is_ok());
+    }
+
+    /// Con parejas, los dos contratos van y vuelven cada uno con su nombre, y nada se queda sin dueño.
+    #[test]
+    fn con_parejas_se_ven_los_dos_contratos() {
+        let e = EnUsdc::del_catalogo(&info("TRADING"), true).unwrap();
+        let p: Vec<_> = e.parejas().collect();
+        // BTC se opera en USDC, así que su segundo es el de USDT. NOESTA, al revés. ETH sólo tiene uno
+        assert_eq!(
+            p,
+            [
+                ("BTCUSDT".into(), "BTC~USDT", false),
+                ("NOESTAUSDT".into(), "NOESTA~USDT", true)
+            ]
+        );
+        let nombres = [
+            "BTCUSDT",
+            "BTC~USDT",
+            "ETHUSDT",
+            "NOESTAUSDT",
+            "NOESTA~USDT",
+        ];
+        let reales = ["BTCUSDC", "BTCUSDT", "ETHUSDT", "NOESTAUSDT", "NOESTAUSDC"];
+        assert_eq!(nombres.map(|m| e.contrato(m)), reales);
+        let mut v = info("TRADING");
+        e.catalogo(&mut v).unwrap();
+        let r = super::super::catalogo(&v).unwrap();
+        assert_eq!(r.len(), 5);
+        let ve = |s: &str| (r[s].limite.step_size, r[s].alta, r[s].en_usdc);
+        assert_eq!(ve("BTCUSDT"), (0.001, 100, true));
+        assert_eq!(ve("BTC~USDT"), (0.1, 100, false));
+        assert_eq!(ve("NOESTAUSDT"), (0.1, 300, false));
+        assert_eq!(ve("NOESTA~USDT"), (0.001, 900, true));
+        for pata in ["BTCUSDT", "BTC~USDT"] {
+            assert_eq!(las_dos(pata), ["BTCUSDT", "BTC~USDT"]);
+        }
+        // la posición en el contrato en USDT ya no es de nadie más: es la del gemelo
+        let mut cuenta = json!({"multiAssetsMargin": true, "positions": [
+            {"symbol": "BTCUSDT", "positionAmt": "0.5"}, {"symbol": "BTCUSDC", "positionAmt": "-0.5"}]});
+        assert!(e.comprobar(cuenta.clone()).is_ok());
+        assert!(btc().comprobar(cuenta.clone()).is_err());
+        e.traducir(&mut cuenta["positions"], |_| Ok(false)).unwrap();
+        let v: Vec<_> = (0..2)
+            .map(|i| cuenta["positions"][i]["symbol"].clone())
+            .collect();
+        assert_eq!(v, ["BTC~USDT", "BTCUSDT"]);
+        // y su orden vuelve con su nombre
+        let p = Pedido::seguimiento("BTC~USDT", 7, false);
+        assert_eq!(e.enviar(&p), "symbol=BTCUSDT&origClientOrderId=seis-v1-7");
+        assert!(e
+            .recibir(r#"{"symbol":"BTCUSDT"}"#.into())
+            .unwrap()
+            .contains("BTC~USDT"));
     }
 
     #[test]

@@ -9,6 +9,10 @@
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
+//! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
+//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 5, es su tamaño si no es el mismo.
+//! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
+//! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
@@ -35,11 +39,20 @@ fn leer(modelos: &str) -> Result<Seis, String> {
     Seis::lee(&bytes).ok_or_else(|| "los modelos están dañados o son de otra versión".into())
 }
 
+/// Un número del entorno, si está.
+fn veces(clave: &str) -> Result<Option<f64>, String> {
+    let x = std::env::var(clave).ok().map(|x| x.parse());
+    x.transpose()
+        .map_err(|_| format!("{clave} no es un número"))
+}
+
 fn arrancar() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
+    let parejas = veces("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
-            return motor()?.block_on(mirar(&leer(modelos)?));
+            return motor()?.block_on(mirar(&leer(modelos)?, bolsa, parejas));
         }
     }
     if std::env::var("TG_CARTERA_SEIS").as_deref() != Ok("1") {
@@ -70,10 +83,6 @@ fn arrancar() -> Result<(), String> {
         Ok(x) => Some(x.parse().map_err(|_| "TG_CARTERA_HASTA no es una hora")?),
         Err(_) => None,
     };
-    let tamano = match std::env::var("TG_CARTERA_TAMANO") {
-        Ok(x) => x.parse().map_err(|_| "TG_CARTERA_TAMANO no es un número")?,
-        Err(_) => 1.0,
-    };
     let config = Configuracion {
         activa: true,
         base: TESTNET,
@@ -81,7 +90,10 @@ fn arrancar() -> Result<(), String> {
         alto: Path::new(alto),
         hasta,
         referencia,
-        tamano,
+        tamano: veces("TG_CARTERA_TAMANO")?.unwrap_or(1.0),
+        bolsa,
+        tamano_bolsa: veces("TG_CARTERA_BOLSA_TAMANO")?,
+        parejas,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));

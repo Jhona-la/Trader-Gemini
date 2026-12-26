@@ -5,6 +5,11 @@
 //!
 //! Con TG_SIMULA_IDEAL=1 todo se llena al momento, a mitad del libro y gratis: lo que falta hasta ahí es lo que cuesta operar.
 //!
+//! Con TG_SIMULA_BOLSA=1 opera los contratos de bolsa que traiga la CARPETA, con la bolsa cerrada, y no pide modelos.
+//!
+//! Con TG_SIMULA_PAREJAS=N las N primeras monedas tienen además su otro contrato, con el mismo libro, y el de USDC cobra
+//! 4 puntos básicos más al día. TG_CARTERA_PAREJAS dice cuántas veces el capital se lleva en ellas.
+//!
 //! CARPETA la prepara prepara.py: velas.bin [moneda][hora][cierre, alto, bajo, dólares, operaciones, compras, prima, pago],
 //! libro/HORA.bin [segundo o minuto][moneda][compra, venta, marca], reglas.json (exchangeInfo), monedas.txt y eje.json.
 //!
@@ -19,6 +24,8 @@ const EN_USDT: [f64; 2] = [2.0, 5.0];
 /// En un contrato en USDC no es 0 y 4: allí se mueve menos, y que lleguen a la orden cuesta 0,76 más que en el libro
 /// grabado, que es el del contrato en USDT. Medido con velas de un minuto: PREREGISTRO_CONTRATOS_USDC.md.
 const EN_USDC: [f64; 2] = [0.76, 4.76];
+/// Desde el 31 de marzo de 2026 y hasta nuevo aviso, pagando con BNB.
+const DE_BOLSA: [f64; 2] = [0.0, 3.6];
 
 struct Orden {
     moneda: usize,
@@ -58,15 +65,24 @@ struct Estado {
     tratos: Vec<(u64, usize, Value)>,
 }
 
+/// Lo que cobra de más cada pago del contrato en USDC, con tres pagos al día.
+const COBRA_MAS: f64 = 4e-4 / 3.0;
+
 struct Grabada {
     carpeta: PathBuf,
     monedas: Vec<String>,
+    /// Cuántas trae el libro. Las demás son segundos contratos de algunas, cada una con la suya en `de`.
+    propias: usize,
+    de: Vec<usize>,
+    /// Las que tienen dos contratos: la moneda, su gemelo y si éste es el de USDC.
+    parejas: Vec<(String, String, bool)>,
     reglas: Value,
     ini: u64,
     horas: usize,
     velas: Vec<f64>,
     t0: u64,
     ideal: bool,
+    bolsa: bool,
     origen: Instant,
     estado: Mutex<Estado>,
     /// Lo que se ha leído de otras plazas: plazas/upbit|coinbase/MONEDA.json, como las del reentrenador.
@@ -85,21 +101,41 @@ fn numeros<const N: usize, T>(bytes: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
 }
 
 impl Grabada {
-    fn abre(carpeta: &Path, t0: u64, saldo: f64) -> Self {
+    fn abre(carpeta: &Path, t0: u64, saldo: f64, bolsa: bool, con_gemelo: usize) -> Self {
         let lee = |f: &str| std::fs::read(carpeta.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         let texto = String::from_utf8(lee("monedas.txt")).unwrap();
-        let monedas: Vec<String> = texto.split_whitespace().map(String::from).collect();
+        let mut monedas: Vec<String> = texto.split_whitespace().map(String::from).collect();
         let eje: Value = serde_json::from_slice(&lee("eje.json")).unwrap();
         let horas = eje["horas"].as_u64().unwrap() as usize;
         let velas = numeros(&lee("velas.bin"), f64::from_le_bytes);
         assert_eq!(velas.len(), monedas.len() * horas * 8);
-        let reglas: Value = serde_json::from_slice(&lee("reglas.json")).unwrap();
+        let mut reglas: Value = serde_json::from_slice(&lee("reglas.json")).unwrap();
+        let (propias, mut de) = (monedas.len(), (0..monedas.len()).collect::<Vec<_>>());
+        let mut parejas = Vec::new();
+        for i in 0..con_gemelo {
+            let s = monedas[i].clone();
+            let gemelo = format!("{}~USDT", s.strip_suffix("USDT").unwrap());
+            let lista = reglas["symbols"].as_array_mut().unwrap();
+            let mut v = lista.iter().find(|v| v["symbol"] == *s).unwrap().clone();
+            let en_usdc = v["marginAsset"] != "USDC";
+            v["symbol"] = gemelo.as_str().into();
+            v["marginAsset"] = if en_usdc { "USDC" } else { "USDT" }.into();
+            v["quoteAsset"] = v["marginAsset"].clone();
+            lista.push(v);
+            monedas.push(gemelo.clone());
+            de.push(i);
+            parejas.push((s, gemelo, en_usdc));
+        }
         let usdc = |s: &String| {
             let suya = |v: &&Value| v["symbol"] == **s && v["marginAsset"] == "USDC";
             filas(&reglas["symbols"]).unwrap().iter().any(|v| suya(&v))
         };
         let pb = (monedas.iter())
-            .map(|s| if usdc(s) { EN_USDC } else { EN_USDT })
+            .map(|s| match (bolsa, usdc(s)) {
+                (true, _) => DE_BOLSA,
+                (_, true) => EN_USDC,
+                _ => EN_USDT,
+            })
             .collect();
         Self {
             carpeta: carpeta.into(),
@@ -109,6 +145,7 @@ impl Grabada {
             velas,
             t0,
             ideal: std::env::var_os("TG_SIMULA_IDEAL").is_some(),
+            bolsa,
             origen: Instant::now(),
             estado: Mutex::new(Estado {
                 pb,
@@ -123,12 +160,21 @@ impl Grabada {
                 tratos: Vec::new(),
             }),
             monedas,
+            propias,
+            de,
+            parejas,
             plazas: Mutex::default(),
         }
     }
 
+    /// Lo que cobra de más un contrato por ser el de USDC de una pareja.
+    fn cobra_mas(&self, s: &str) -> f64 {
+        let suyo = |(m, g, usdc): &&(String, String, bool)| s == if *usdc { g } else { m };
+        self.parejas.iter().find(suyo).map_or(0.0, |_| COBRA_MAS)
+    }
+
     fn vela(&self, moneda: usize, hora: usize) -> &[f64] {
-        &self.velas[(moneda * self.horas + hora) * 8..][..8]
+        &self.velas[(self.de[moneda] * self.horas + hora) * 8..][..8]
     }
 
     fn indice(&self, s: &str) -> usize {
@@ -153,6 +199,7 @@ impl Grabada {
                     for (i, (q, _)) in e.posiciones.iter().enumerate() {
                         let tipo = self.vela(i, (hora - self.ini) as usize)[7];
                         if *q != 0.0 && tipo.is_finite() {
+                            let tipo = tipo + self.cobra_mas(&self.monedas[i]);
                             let pago = -q * e.marcas[i] * tipo;
                             e.saldo += pago;
                             e.suma.pagos += pago;
@@ -160,18 +207,19 @@ impl Grabada {
                     }
                 }
             }
-            let Some(foto) = instante(&e.libro, e.segundo, self.monedas.len()) else {
+            let Some(foto) = instante(&e.libro, e.segundo, self.propias) else {
                 continue;
             };
             for (i, m) in e.marcas.iter_mut().enumerate() {
-                let marca = f64::from(foto[i * 3 + 2]);
+                let marca = f64::from(foto[self.de[i] * 3 + 2]);
                 if marca > 0.0 {
                     *m = marca;
                 }
             }
             let llegan: Vec<u64> = (e.ordenes.iter())
                 .filter(|(_, o)| {
-                    let (compra, venta) = (foto[o.moneda * 3], foto[o.moneda * 3 + 1]);
+                    let i = self.de[o.moneda] * 3;
+                    let (compra, venta) = (foto[i], foto[i + 1]);
                     let alcanza = |p: f64| match o.lado {
                         Lado::Compra => f64::from(venta) <= p * (1.0 + 1e-7),
                         Lado::Venta => f64::from(compra) >= p * (1.0 - 1e-7),
@@ -271,25 +319,40 @@ impl Bolsa for Grabada {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
 
+    async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+        if self.bolsa {
+            cerrada::catalogo(&self.reglas)
+        } else {
+            catalogo(&self.reglas)
+        }
+    }
+
     async fn datos(&self, d: Dato<'_>) -> Resultado<Value> {
         let hora = |t: u64| (t / HORA_MS - self.ini) as usize;
         Ok(match d {
             Dato::Hora => json!({}),
-            Dato::Catalogo => self.reglas.clone(),
+            Dato::Catalogo | Dato::CatalogoReal => self.reglas.clone(),
             Dato::Volumen => {
                 // Aquí se nota lo que tarda en bajar tres mil horas de cien monedas.
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let h = hora(self.ahora());
                 let dia = |i| (h - 24..h).map(|k| self.vela(i, k)[3]).sum::<f64>();
-                (self.monedas.iter().enumerate())
-                    .map(|(i, s)| json!({"symbol": s, "quoteVolume": dia(i)}))
+                (self.monedas[..self.propias].iter().enumerate())
+                    .map(|(i, s)| json!({"symbol": s, "quoteVolume": dia(i), "lastPrice": self.vela(i, h - 1)[0]}))
+                    .collect()
+            }
+            Dato::Precios => {
+                let e = self.al_dia();
+                (self.monedas.iter().zip(&e.marcas))
+                    .filter(|(_, p)| p.is_finite())
+                    .map(|(s, p)| json!({"symbol": s, "price": p}))
                     .collect()
             }
             Dato::Libros => {
                 let e = self.al_dia();
                 (self.monedas.iter().enumerate())
                     .filter_map(|(i, s)| {
-                        let (compra, venta) = e.mejor(i, self.monedas.len())?;
+                        let (compra, venta) = e.mejor(self.de[i], self.propias)?;
                         Some(json!({"symbol": s, "bidPrice": compra, "askPrice": venta}))
                     })
                     .collect()
@@ -329,15 +392,25 @@ impl Bolsa for Grabada {
                 desde,
                 hasta,
             } => {
-                let i = self.indice(simbolo);
+                // Se piden por su nombre de verdad: el de USDC es el que cobra de más
+                let base = simbolo.strip_suffix("USDC");
+                let i = base.map_or_else(
+                    || self.indice(simbolo),
+                    |b| self.indice(&format!("{b}USDT")),
+                );
+                let mas = base.map_or(0.0, |_| COBRA_MAS);
                 (desde.div_ceil(HORA_MS) * HORA_MS..=hasta)
                     .step_by(HORA_MS as usize)
                     .filter(|t| hora(*t) < self.horas && self.vela(i, hora(*t))[7].is_finite())
                     .take(PAGOS)
-                    .map(|t| json!({"symbol": simbolo, "fundingTime": t, "fundingRate": self.vela(i, hora(t))[7]}))
+                    .map(|t| json!({"symbol": simbolo, "fundingTime": t, "fundingRate": self.vela(i, hora(t))[7] + mas}))
                     .collect()
             }
         })
+    }
+
+    fn parejas(&self) -> Vec<(String, String, bool)> {
+        self.parejas.clone()
     }
 
     async fn fuera(
@@ -413,7 +486,7 @@ impl Bolsa for Grabada {
             });
         }
         let i = self.indice(&p.simbolo);
-        let (compra, venta) = e.mejor(i, self.monedas.len()).ok_or("sin red")?;
+        let (compra, venta) = e.mejor(self.de[i], self.propias).ok_or("sin red")?;
         let (lado, cantidad) = p.esperado.ok_or("sin lado")?;
         let precio: Option<f64> = dato(&p.consulta, "price").map(|x| x.parse().unwrap());
         if self.ideal {
@@ -478,12 +551,19 @@ fn del_entorno<T: std::str::FromStr>(clave: &str, si_no: T) -> T {
 #[tokio::test(start_paused = true)]
 async fn la_cartera_entera_contra_el_libro_grabado() {
     let carpeta = PathBuf::from(std::env::var("TG_SIMULA").expect("TG_SIMULA"));
-    let modelos =
-        std::fs::read(std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS")).unwrap();
+    let bolsa = std::env::var_os("TG_SIMULA_BOLSA").is_some();
+    let receta = if bolsa {
+        Receta::Bolsa
+    } else {
+        let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");
+        let seis = Arc::new(Seis::lee(&std::fs::read(modelos).unwrap()).unwrap());
+        Receta::Seis(seis, del_entorno("TG_CARTERA_PAREJAS", 0.0))
+    };
     let desde: u64 = del_entorno("TG_SIMULA_DESDE", 1_796_436_000_000);
     let hasta: u64 = del_entorno("TG_SIMULA_HASTA", 1_797_742_200_000);
     let dinero = del_entorno("TG_SIMULA_DINERO", 1_656.0);
-    let b = Arc::new(Grabada::abre(&carpeta, desde, dinero));
+    let con_gemelo = del_entorno("TG_SIMULA_PAREJAS", 0);
+    let b = Arc::new(Grabada::abre(&carpeta, desde, dinero, bolsa, con_gemelo));
     let trabajo = std::env::temp_dir().join(format!("cartera_simula_{}", std::process::id()));
     std::fs::create_dir_all(&trabajo).unwrap();
     let config = Configuracion {
@@ -496,17 +576,15 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         ..Default::default()
     };
     let registro = Registro::leer(config.estado, "simulada".into()).unwrap();
-    let fin = llevar(
-        Arc::clone(&b),
-        Arc::new(Seis::lee(&modelos).unwrap()),
-        registro,
-        false,
-        config,
-    )
-    .await;
+    let fin = llevar(Arc::clone(&b), receta, registro, false, config).await;
     // Para leerlo con vigia_cartera junto a esta salida, y comparar lo que apunta con lo que suma este libro
     if let Some(ruta) = std::env::var_os("TG_SIMULA_DETALLE") {
-        std::fs::copy(trabajo.join("detalle.jsonl"), ruta).unwrap();
+        let suyo = if bolsa {
+            "detalle_bolsa.jsonl"
+        } else {
+            "detalle.jsonl"
+        };
+        std::fs::copy(trabajo.join(suyo), ruta).unwrap();
     }
     std::fs::remove_dir_all(&trabajo).unwrap();
     let e = b.al_dia();
