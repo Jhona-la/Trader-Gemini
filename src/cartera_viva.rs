@@ -55,6 +55,7 @@ mod apunte;
 mod cerrada;
 mod contrato;
 mod fuera;
+mod gemelos;
 mod mapa;
 
 type Resultado<T> = Result<T, String>;
@@ -104,6 +105,9 @@ pub struct Configuracion<'a> {
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
+    /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
+    /// lado entre todas, de 0 (ninguna) a 5.
+    pub parejas: f64,
 }
 
 impl Default for Configuracion<'_> {
@@ -117,6 +121,7 @@ impl Default for Configuracion<'_> {
             referencia: None,
             tamano: 1.0,
             bolsa: false,
+            parejas: 0.0,
         }
     }
 }
@@ -128,6 +133,9 @@ impl Configuracion<'_> {
         }
         if !(1.0..=5.0).contains(&self.tamano) {
             return Err("el tamaño va de 1 a 5".into());
+        }
+        if !(0.0..=5.0).contains(&self.parejas) {
+            return Err("las parejas van de 0 a 5 veces el capital".into());
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
         let choca = |otra| se_pisan(Path::new(&direccion), otra);
@@ -240,6 +248,10 @@ trait Bolsa: Send + Sync + 'static {
     /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
+    /// Las monedas con dos contratos: su nombre, el de su gemelo y si el gemelo es el de USDC.
+    fn parejas(&self) -> Vec<(String, String, bool)> {
+        Vec::new()
+    }
     /// Lo comprado y vendido de una moneda entre dos horas, las dos incluidas.
     fn tratos(
         &self,
@@ -647,6 +659,8 @@ struct Objetivo {
     costes: Mapa<f64>,
     /// La página con lo que esperan los modelos.
     mapa: String,
+    /// Aparte de los pesos, y sin contar con ellos.
+    parejas: Vec<gemelos::Pareja>,
 }
 
 impl Objetivo {
@@ -804,19 +818,21 @@ fn periodo(bolsa: bool) -> u64 {
 struct Memoria {
     monedas: Mapa<Historia>,
     bolsa: Mapa<cerrada::Velas>,
+    pagos: gemelos::Pagos,
 }
 
 /// Lo que lleva cada motor: la cartera, o los contratos de bolsa mientras la bolsa está cerrada. Todo lo demás, la
 /// mesa, el diario, los frenos y los cierres, es lo mismo.
 #[derive(Clone)]
 enum Receta {
-    Seis(Arc<Seis>),
+    /// Los modelos y, aparte, tantas veces el capital en parejas.
+    Seis(Arc<Seis>, f64),
     Bolsa,
 }
 
 impl From<Arc<Seis>> for Receta {
     fn from(seis: Arc<Seis>) -> Self {
-        Self::Seis(seis)
+        Self::Seis(seis, 0.0)
     }
 }
 
@@ -835,11 +851,21 @@ impl Receta {
         b: &impl Bolsa,
         reglas: &Mapa<Reglas>,
         ultima: u64,
+        hay: &Mapa<f64>,
         memoria: &mut Memoria,
     ) -> Resultado<Objetivo> {
         match self {
-            Self::Seis(seis) => {
-                let o = calcular(b, seis, reglas, ultima, &mut memoria.monedas).await?;
+            Self::Seis(seis, veces) => {
+                let mut o = calcular(b, seis, reglas, ultima, &mut memoria.monedas).await?;
+                if *veces > 0.0 {
+                    let pagos = &mut memoria.pagos;
+                    o.parejas = gemelos::calcular(b, reglas, ultima, *veces, hay, pagos).await?;
+                }
+                for p in &o.parejas {
+                    for s in [&p.moneda, &p.gemelo] {
+                        o.pesos.entry(s.clone()).or_insert((0.0, p.precio));
+                    }
+                }
                 o.guardar_direccion().await;
                 Ok(o)
             }
@@ -1188,11 +1214,29 @@ impl Ronda {
         if !capital.is_finite() || capital <= 0.0 || nada {
             return Err("no hay capital u objetivo".into());
         }
+        // Lo de las parejas va aparte: ni cuenta como posición de los modelos ni lo mueve su banda. Lo que hay ahora en
+        // un gemelo, su moneda lo lleva al revés.
+        let mut llevadas = Mapa::new();
+        for (gemelo, &q) in &cuenta.posiciones {
+            if let Some(moneda) = contrato::moneda_de(gemelo) {
+                llevadas.insert(gemelo.clone(), q);
+                llevadas.insert(moneda, -q);
+            }
+        }
+        let de = |m: &Mapa<f64>, s: &String| m.get(s).copied().unwrap_or(0.0);
+        let mut de_pareja = Mapa::new();
+        for p in &objetivo.parejas {
+            if let Some(q) = p.cantidad(de(&llevadas, &p.gemelo), capital, reglas) {
+                de_pareja.insert(p.gemelo.clone(), q);
+                de_pareja.insert(p.moneda.clone(), -q);
+            }
+        }
         let claves: BTreeSet<_> = objetivo
             .pesos
             .iter()
             .filter_map(|(s, &(p, _))| (p != 0.0).then_some(s))
             .chain(cuenta.posiciones.keys())
+            .chain(de_pareja.keys())
             .cloned()
             .collect();
         let (nombres, fuera): (Vec<_>, Vec<_>) =
@@ -1211,10 +1255,11 @@ impl Ronda {
         for s in &nombres {
             let r = reglas[s];
             let cantidad = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
+            let suya = cantidad - de(&llevadas, s);
             // Para un contrato que salió de la selección la meta exacta es cero.
             let (peso, actual) = match objetivo.pesos.get(s) {
                 Some(&(p, precio)) if p.is_finite() && precio.is_finite() && precio > 0.0 => {
-                    (p, cantidad * precio / capital)
+                    (p, suya * precio / capital)
                 }
                 Some(_) => return Err("precio o peso inválido".into()),
                 None => (0.0, 0.0),
@@ -1248,6 +1293,10 @@ impl Ronda {
             "{}TAMANO {tamano} veces {capital:.2}: {quedan} monedas",
             voz(objetivo.bolsa)
         );
+        if !objetivo.parejas.is_empty() {
+            let (n, de) = (de_pareja.len() / 2, objetivo.parejas.len());
+            println!("PAREJAS {n} de {de}");
+        }
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
         // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
         let costes: Vec<_> = (nombres.iter())
@@ -1258,19 +1307,22 @@ impl Ronda {
             .into_iter()
             .enumerate()
         {
+            let (antes, pareja) = (de(&llevadas, &nombres[i]), de(&de_pareja, &nombres[i]));
             let cantidad = match objetivo.pesos.get(&nombres[i]) {
                 Some(&(_, precio)) if p != 0.0 => {
                     let q = p * capital / precio;
                     if !q.is_finite() {
                         return Err("cantidad no finita".into());
                     }
-                    if p == actuales[i] {
-                        posiciones[i]
-                    } else {
-                        q.signum() * en_lotes(filtros[i].limite, q.abs())
+                    match p == actuales[i] {
+                        true if pareja == antes => posiciones[i],
+                        quieta => {
+                            let q = pareja + if quieta { posiciones[i] - antes } else { q };
+                            q.signum() * en_lotes(filtros[i].limite, q.abs())
+                        }
                     }
                 }
-                _ => 0.0,
+                _ => pareja,
             };
             // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
             mesa.quiero(i, cantidad);
@@ -1779,6 +1831,8 @@ struct Testnet {
     reserva_seis: std::sync::OnceLock<ReservaSeis>,
     /// Qué monedas se operan en su contrato en USDC. También se fija al arrancar.
     en_usdc: std::sync::OnceLock<contrato::EnUsdc>,
+    /// Usa los dos contratos de cada moneda.
+    con_parejas: bool,
     cliente: Arc<reqwest::Client>,
     clave: reqwest::header::HeaderValue,
     secreto: String,
@@ -1808,6 +1862,7 @@ impl Testnet {
             de_bolsa: std::sync::OnceLock::new(),
             reserva_seis: std::sync::OnceLock::new(),
             en_usdc: std::sync::OnceLock::new(),
+            con_parejas: false,
             plazas: fuera::Plazas::nuevas(Arc::clone(&cliente)),
             cliente,
             clave,
@@ -2089,7 +2144,8 @@ impl Bolsa for Testnet {
             }
             drop(g);
             if self.en_usdc.get().is_none() {
-                let _ = self.en_usdc.set(contrato::EnUsdc::del_catalogo(&v)?);
+                let nombres = contrato::EnUsdc::del_catalogo(&v, self.con_parejas)?;
+                let _ = self.en_usdc.set(nombres);
             }
             if self.de_bolsa.get().is_none() {
                 let _ = self.de_bolsa.set(cerrada::contratos(&v)?);
@@ -2194,6 +2250,13 @@ impl Bolsa for Testnet {
             }
         }
         r
+    }
+
+    fn parejas(&self) -> Vec<(String, String, bool)> {
+        let Some(e) = self.en_usdc.get() else {
+            return Vec::new();
+        };
+        e.parejas().map(|(m, g, x)| (m, g.into(), x)).collect()
     }
 
     async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
@@ -2688,21 +2751,24 @@ impl Reloj {
 /// El llamador decide explícitamente cuándo activar la cuenta. TG_DIRECCION_SEIS sólo indica la salida.
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
-/// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa.
-pub async fn mirar(seis: &Seis, bolsa: bool) -> Resultado<()> {
+/// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
+/// que abriría sin nada en la mano.
+pub async fn mirar(seis: &Seis, bolsa: bool, parejas: f64) -> Resultado<()> {
     reparto::inicializar()?;
     // Sólo piden datos públicos
-    let (monedas, de_bolsa) = Testnet::nueva("ninguna", "ninguna")?.en_dos()?;
+    let mut b = Testnet::nueva("ninguna", "ninguna")?;
+    b.con_parejas = parejas > 0.0;
+    let (monedas, de_bolsa) = b.en_dos()?;
     let recetas = [
-        (monedas, Receta::Seis(Arc::new(seis.clone()))),
+        (monedas, Receta::Seis(Arc::new(seis.clone()), parejas)),
         (de_bolsa, Receta::Bolsa),
     ];
     for (b, receta) in recetas.into_iter().take(1 + usize::from(bolsa)) {
         b.datos(Dato::Hora).await?;
         let reglas = b.contratos().await?;
         let ultima = corte_cada(periodo(receta.es_bolsa()), b.ahora());
-        let mut memoria = Memoria::default();
-        let o = receta.calcular(&b, &reglas, ultima, &mut memoria).await?;
+        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
+        let o = (receta.calcular(&b, &reglas, ultima, &nada, &mut memoria)).await?;
         let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
         let voz = receta.voz();
         println!("{voz}OBJETIVO {}", o.linea());
@@ -2740,7 +2806,11 @@ pub async fn ejecutar(
         return Ok(None);
     }
     reparto::inicializar()?;
-    let b = Testnet::nueva(clave, secreto)?;
+    if config.parejas > 0.0 && reparto::activo() {
+        return Err("las parejas necesitan la cuenta entera".into());
+    }
+    let mut b = Testnet::nueva(clave, secreto)?;
+    b.con_parejas = config.parejas > 0.0;
     let cuenta = sha256_hex(clave.as_bytes());
     if let Some(dir) = config.estado.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -2772,7 +2842,7 @@ pub async fn ejecutar(
             reserva.comprobar(s)?;
         }
     }
-    let seis = Arc::new(seis.clone());
+    let seis = Receta::Seis(Arc::new(seis.clone()), config.parejas);
     let Some(bolsa) = bolsa else {
         return llevar(b, seis, registro, retoma, config).await;
     };
@@ -3131,20 +3201,23 @@ async fn vigilar<B: Bolsa>(
         }
 
         let ultima = corte_cada(reloj.periodo, ahora);
-        if confiable
-            && calculos.is_empty()
-            && Instant::now() >= reintentar
-            && objetivo.as_ref().is_none_or(|o| o.ultima != ultima)
-            && !motor.registro.diario.frenada
-            && !motor.registro.diario.liquidando
-        {
+        let hay = cuenta.filter(|_| {
+            confiable
+                && calculos.is_empty()
+                && Instant::now() >= reintentar
+                && objetivo.as_ref().is_none_or(|o| o.ultima != ultima)
+                && !motor.registro.diario.frenada
+                && !motor.registro.diario.liquidando
+        });
+        if let Some(Cuenta { posiciones, .. }) = hay {
             let bolsa = Arc::clone(&b);
             let receta = receta.clone();
             let filtros = reglas.clone();
             let mut series = std::mem::take(&mut memoria);
             calculos.spawn(async move {
+                let b = bolsa.as_ref();
                 let resultado =
-                    (receta.calcular(bolsa.as_ref(), &filtros, ultima, &mut series)).await;
+                    (receta.calcular(b, &filtros, ultima, &posiciones, &mut series)).await;
                 (series, resultado)
             });
         }
@@ -3615,6 +3688,75 @@ mod pruebas {
             };
             assert_eq!(c.comprobar().is_ok(), vale, "{tamano}");
         }
+    }
+
+    /// Las dos patas de una pareja llevan lo mismo, los modelos siguen a lo suyo en la misma moneda, y no se retoca
+    /// nada mientras no haga falta.
+    #[test]
+    fn una_pareja_va_aparte_de_los_modelos() {
+        const G: &str = "BTC~USDT";
+        let reglas = Mapa::from([(S.into(), reglas_prueba()), (G.into(), reglas_prueba())]);
+        let mut l = libro(T);
+        l.insert(G.into(), l[S]);
+        // Lo que se manda por cada una, con su signo
+        let pide = |peso: f64, precio: f64, s: f64, g: f64| {
+            let mut o = objetivo();
+            o.pesos.insert(S.into(), (0.1, precio));
+            if peso != 0.0 {
+                o.pesos.insert(G.into(), (0.0, precio));
+                o.parejas.push(gemelos::Pareja {
+                    moneda: S.into(),
+                    gemelo: G.into(),
+                    peso,
+                    precio,
+                });
+            }
+            let mut c = cuenta(s, INICIO);
+            if g != 0.0 {
+                c.posiciones.insert(G.into(), g);
+            }
+            let mut r = Ronda::nueva(&o, &c, &reglas, 7, 1.0).unwrap();
+            let nombres = r.nombres.clone();
+            let mut v = (0.0, 0.0);
+            for m in r.segundo(T, &l, &mut Mapa::new(), false) {
+                if let Mandato::Poner {
+                    moneda,
+                    lado,
+                    cantidad,
+                    ..
+                } = m
+                {
+                    let q = if lado == Lado::Compra {
+                        cantidad
+                    } else {
+                        -cantidad
+                    };
+                    *(if nombres[moneda] == S {
+                        &mut v.0
+                    } else {
+                        &mut v.1
+                    }) = q;
+                }
+            }
+            v
+        };
+        let cerca = |(a, b): (f64, f64), (x, y): (f64, f64)| {
+            assert!(
+                (a - x).abs() < 2e-3 && (b - y).abs() < 2e-3,
+                "{a} {b} y no {x} {y}"
+            );
+        };
+        let (solo, _) = pide(0.0, 100.0, 0.0, 0.0);
+        assert!(solo > 0.5);
+        // 0,3 veces mil dólares a 100 son 3 por lado
+        cerca(pide(-0.3, 100.0, 0.0, 0.0), (3.0 + solo, -3.0));
+        cerca(pide(0.3, 100.0, 0.0, 0.0), (solo - 3.0, 3.0));
+        // con todo puesto y el precio un 10 % más allá, nada; y si a la otra pata le falta algo, sólo eso
+        cerca(pide(-0.3, 110.0, 3.0 + solo, -3.0), (0.0, 0.0));
+        cerca(pide(-0.3, 100.0, 2.0 + solo, -3.0), (1.0, 0.0));
+        // cuando se acaba, se cierran las dos y lo de los modelos no se toca; y cuando gira, tampoco
+        cerca(pide(0.0, 100.0, 3.0 + solo, -3.0), (-3.0, 3.0));
+        cerca(pide(0.3, 100.0, 3.0 + solo, -3.0), (-(3.0 + solo), 3.0));
     }
 
     #[test]
