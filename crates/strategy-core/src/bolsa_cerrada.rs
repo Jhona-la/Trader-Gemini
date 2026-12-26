@@ -250,6 +250,11 @@ fn en_desviaciones(cambio: f64, desvio: f64) -> f64 {
 }
 
 impl Foto {
+    /// ¿Se puede abrir algo, o el cierre se acaba y sólo se quita?
+    pub fn abre(&self) -> bool {
+        self.quita == 0
+    }
+
     /// Parte del capital que debe haber en cada contrato en `ahora_ms`, con su signo: lo comprado es lo vendido y entre
     /// todo no pasa de una vez el capital. `precios`, uno por serie, es lo último que vale cada uno; `NaN` si no se
     /// sabe. `None` si se opera en menos de seis.

@@ -69,11 +69,18 @@ pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
+/// Minutos que valen los precios de los contratos de bolsa.
+const PRECIO_VIEJO: u64 = 5;
 const PESO: usize = 1200;
 const PAGINA: usize = 1500;
 const PAGOS: usize = 200;
 const CANDIDATAS: usize = 160;
 const MAX_ENVIOS: usize = 16;
+/// Veces el capital entre los modelos, los contratos de bolsa y las dos patas de las parejas. Con el apalancamiento de
+/// serie, 20, son siete décimas partes de la garantía.
+const BRUTO_MAXIMO: f64 = 14.0;
+/// Rechazos seguidos de una pata con los que se suelta su pareja: la otra no se queda sola.
+const SE_SUELTA: u32 = 3;
 /// Binance las llama monedas, pero son un dólar y oro. El examen no las tenía.
 const NO_SON_MONEDAS: [&str; 2] = ["USDCUSDT", "PAXGUSDT"];
 /// Testnet tiene libros casi vacíos y precios que no siguen a los de verdad. Con más hueco que esto entre
@@ -140,8 +147,16 @@ impl Configuracion<'_> {
                 return Err("el tamaño va de 1 a 5".into());
             }
         }
-        if !(0.0..=5.0).contains(&self.parejas) {
-            return Err("las parejas van de 0 a 5 veces el capital".into());
+        // Una pareja más pequeña que la banda de los modelos se confundiría con lo suyo
+        if self.parejas != 0.0 && !(0.1..=5.0).contains(&self.parejas) {
+            return Err("las parejas van de 0,1 a 5 veces el capital, o 0 sin ellas".into());
+        }
+        let bolsa = self.tamano_bolsa.unwrap_or(self.tamano);
+        let bruto = self.tamano + 2.0 * self.parejas + if self.bolsa { bolsa } else { 0.0 };
+        if bruto > BRUTO_MAXIMO {
+            return Err(format!(
+                "{bruto} veces el capital entre todo, y caben {BRUTO_MAXIMO}"
+            ));
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
         let choca = |otra| se_pisan(Path::new(&direccion), otra);
@@ -684,6 +699,12 @@ impl Objetivo {
         (self.vivo.as_ref()).is_some_and(|v| v.minuto != ahora / MINUTO_MS)
     }
 
+    /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos, ni cuando el cierre se acaba.
+    fn abre(&self, minuto: u64) -> bool {
+        (self.vivo.as_ref())
+            .is_none_or(|v| v.foto.abre() && minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
+    }
+
     /// Los pesos con los precios de este minuto. Si no salen, se quedan los de antes.
     fn al_minuto(&mut self, precios: &Value, ahora: u64) {
         let Some(v) = &mut self.vivo else { return };
@@ -863,6 +884,11 @@ impl From<Arc<Seis>> for Receta {
 impl Receta {
     fn es_bolsa(&self) -> bool {
         matches!(self, Self::Bolsa)
+    }
+
+    /// Sólo las parejas se deciden mirando lo que ya hay en la cuenta.
+    fn mira_la_cuenta(&self) -> bool {
+        matches!(self, Self::Seis(_, veces) if *veces > 0.0)
     }
 
     /// Cómo empiezan sus líneas. Las de la cartera las lee vigia_cartera.
@@ -1205,6 +1231,8 @@ struct Ronda {
     retiradas: BTreeSet<String>,
     /// El precio de verdad con el que se decidió. Falta en lo que sólo se cierra.
     reales: Vec<Option<f64>>,
+    /// Lo que se querría en cada pata si no hubiera pareja.
+    sin_pareja: Mapa<f64>,
     mesa: Mesa,
 }
 
@@ -1326,6 +1354,7 @@ impl Ronda {
             // Cada orden vive un minuto, como se midió. Lo que quede al volver la bolsa se cruza a la media hora
             mesa = mesa.con_calma(MINUTO_MS, 30 * MINUTO_MS);
         }
+        let mut sin_pareja = Mapa::new();
         // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
         let costes: Vec<_> = (nombres.iter())
             .map(|s| objetivo.costes.get(s).copied().unwrap_or(1.0))
@@ -1335,23 +1364,25 @@ impl Ronda {
             .into_iter()
             .enumerate()
         {
-            let (antes, pareja) = (de(&llevadas, &nombres[i]), de(&de_pareja, &nombres[i]));
-            let cantidad = match objetivo.pesos.get(&nombres[i]) {
-                Some(&(_, precio)) if p != 0.0 => {
-                    let q = p * capital / precio;
-                    if !q.is_finite() {
-                        return Err("cantidad no finita".into());
+            let (s, antes) = (&nombres[i], de(&llevadas, &nombres[i]));
+            let con = |pareja: f64| match objetivo.pesos.get(s) {
+                Some(&(_, precio)) if p != 0.0 => match p == actuales[i] {
+                    true if pareja == antes => posiciones[i],
+                    quieta => {
+                        let suya = p * capital / precio;
+                        let q = pareja + if quieta { posiciones[i] - antes } else { suya };
+                        q.signum() * en_lotes(filtros[i].limite, q.abs())
                     }
-                    match p == actuales[i] {
-                        true if pareja == antes => posiciones[i],
-                        quieta => {
-                            let q = pareja + if quieta { posiciones[i] - antes } else { q };
-                            q.signum() * en_lotes(filtros[i].limite, q.abs())
-                        }
-                    }
-                }
+                },
                 _ => pareja,
             };
+            let cantidad = con(de(&de_pareja, s));
+            if !cantidad.is_finite() {
+                return Err("cantidad no finita".into());
+            }
+            if de_pareja.contains_key(s) {
+                sin_pareja.insert(s.clone(), con(0.0));
+            }
             // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
             mesa.quiero(i, cantidad);
         }
@@ -1362,23 +1393,38 @@ impl Ronda {
             filtros,
             retiradas: fuera.into_iter().collect(),
             reales,
+            sin_pareja,
             mesa,
         };
         if objetivo.bolsa {
-            ronda.mueve(&objetivo.pesos, capital * tamano);
+            ronda.mueve(&objetivo.pesos, capital * tamano, objetivo.abre(0));
         }
         Ok(ronda)
     }
 
-    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está.
-    fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64) {
+    /// Suelta la pareja de esta pata, si la hay: las dos vuelven a lo que piden los modelos.
+    fn suelta(&mut self, pata: &str) {
+        for s in contrato::las_dos(pata) {
+            if let (Some(q), Ok(i)) = (self.sin_pareja.remove(&s), self.nombres.binary_search(&s)) {
+                println!("PAREJA suelta {s}: a la otra pata no la dejan entrar");
+                self.mesa.quiero(i, q);
+            }
+        }
+    }
+
+    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está. Si no `abre`, sólo
+    /// se quita de lo que hay.
+    fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 continue;
             };
-            let q = peso * dinero / precio;
             let hay = self.mesa.posicion(i);
-            let basta = peso == 0.0 || (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
+            let mut q = peso * dinero / precio;
+            if !abre {
+                q = q.clamp(hay.min(0.0), hay.max(0.0));
+            }
+            let basta = (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
             let lotes = q.signum() * en_lotes(self.filtros[i].limite, q.abs());
             self.mesa.quiero(i, if basta { lotes } else { hay });
             self.reales[i] = Some(precio);
@@ -2692,6 +2738,9 @@ impl Motor {
             let n = self.seguidas.entry(s.clone()).or_default();
             let hasta = ahora + (CASTIGO_MS << (*n).min(5));
             *n += 1;
+            if let Some(r) = self.ronda.as_mut().filter(|_| *n >= SE_SUELTA) {
+                r.suelta(&s);
+            }
             self.castigo.insert(s, (ahora, hasta));
         }
         let mut permite = false;
@@ -2859,7 +2908,8 @@ pub async fn ejecutar(
         return Err("las parejas necesitan la cuenta entera".into());
     }
     let mut b = Testnet::nueva(clave, secreto)?;
-    b.con_parejas = config.parejas > 0.0;
+    // Aunque hoy no se quieran: si queda una de otro día, se ven sus dos patas y se cierran las dos
+    b.con_parejas = !reparto::activo();
     let cuenta = sha256_hex(clave.as_bytes());
     if let Some(dir) = config.estado.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -3196,7 +3246,8 @@ async fn vigilar<B: Bolsa>(
             }
             if let (Some(r), Some(c)) = (&mut motor.ronda, &cuenta) {
                 let capital = reparto::parte_cartera(c.patrimonio);
-                r.mueve(&o.pesos, capital * motor.tamano);
+                let abre = o.abre(ahora / MINUTO_MS);
+                r.mueve(&o.pesos, capital * motor.tamano, abre);
             }
         }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
@@ -3261,7 +3312,12 @@ async fn vigilar<B: Bolsa>(
         }
 
         let ultima = corte_cada(reloj.periodo, ahora);
-        let hay = cuenta.filter(|_| {
+        let hay = if receta.mira_la_cuenta() {
+            cuenta.map(|c| c.posiciones)
+        } else {
+            Some(Mapa::new())
+        };
+        let hay = hay.filter(|_| {
             confiable
                 && calculos.is_empty()
                 && Instant::now() >= reintentar
@@ -3269,7 +3325,7 @@ async fn vigilar<B: Bolsa>(
                 && !motor.registro.diario.frenada
                 && !motor.registro.diario.liquidando
         });
-        if let Some(Cuenta { posiciones, .. }) = hay {
+        if let Some(posiciones) = hay {
             let bolsa = Arc::clone(&b);
             let receta = receta.clone();
             let filtros = reglas.clone();
@@ -3545,7 +3601,9 @@ mod pruebas {
 
     #[test]
     fn cada_minuto_puede_querer_otra_cosa_y_la_orden_aguanta_en_su_sitio() {
-        let quiere = |r: &mut Ronda, p: f64| r.mueve(&Mapa::from([(S.into(), (p, 100.0))]), INICIO);
+        let quiere = |r: &mut Ronda, p: f64| {
+            r.mueve(&Mapa::from([(S.into(), (p, 100.0))]), INICIO, true);
+        };
         let mut r = {
             let o = de_bolsa(objetivo().pesos);
             Ronda::nueva(&o, &cuenta(0.0, INICIO), &contratos(), 7, 1.0).unwrap()
@@ -3583,6 +3641,28 @@ mod pruebas {
         assert!(pide(&mut r, 120).is_empty());
         quiere(&mut r, -0.106);
         pone(&pide(&mut r, 123), Lado::Venta, 0.06);
+    }
+
+    /// El caso que debe fallar: el cierre se acaba, o los precios son viejos, y la meta crece. No se compra más.
+    #[test]
+    fn sin_abrir_solo_se_quita() {
+        for (peso, abre, sale) in [
+            (0.12, true, 0.3),
+            (0.12, false, 0.0),
+            (0.05, false, -0.4),
+            (-0.05, false, -0.9),
+            (-0.05, true, -1.4),
+        ] {
+            let o = de_bolsa(Mapa::from([(S.into(), (0.09, 100.0))]));
+            let mut r = Ronda::nueva(&o, &cuenta(0.9, INICIO), &contratos(), 7, 1.0).unwrap();
+            r.mueve(&Mapa::from([(S.into(), (peso, 100.0))]), INICIO, abre);
+            let q = match r.segundo(T, &libro(T), &mut Mapa::new(), false)[..] {
+                [Mandato::Poner { lado, cantidad, .. }] if lado == Lado::Compra => cantidad,
+                [Mandato::Poner { cantidad, .. }] => -cantidad,
+                _ => 0.0,
+            };
+            assert!((q - sale).abs() < 1e-9, "{peso} {abre}: {q}");
+        }
     }
 
     #[test]
@@ -3822,6 +3902,133 @@ mod pruebas {
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), vale, "bolsa {tamano}");
+        }
+        // Lo de esta noche cabe; todo al máximo son 20 veces el capital, y no
+        for (tamano, de_bolsa, parejas, vale) in [
+            (1.0, 5.0, 3.0, true),
+            (1.0, 1.0, 0.05, false),
+            (1.0, 1.0, 0.1, true),
+            (5.0, 5.0, 5.0, false),
+            (4.0, 4.0, 3.1, false),
+        ] {
+            let c = Configuracion {
+                tamano,
+                bolsa: true,
+                tamano_bolsa: Some(de_bolsa),
+                parejas,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "{tamano} {de_bolsa} {parejas}");
+        }
+    }
+
+    /// El caso que debe fallar: una pata entra y a la otra le dicen que no una y otra vez. No se queda sola: al tercer
+    /// rechazo seguido se suelta la pareja y la que entró vuelve a lo que piden los modelos.
+    #[test]
+    fn una_pata_no_se_queda_sola() {
+        const G: &str = "BTC~USDT";
+        let reglas = Mapa::from([(S.into(), reglas_prueba()), (G.into(), reglas_prueba())]);
+        let mut o = objetivo();
+        o.pesos.insert(S.into(), (0.0, 100.0));
+        o.pesos.insert(G.into(), (0.0, 100.0));
+        o.parejas.push(gemelos::Pareja {
+            moneda: S.into(),
+            gemelo: G.into(),
+            peso: -0.3,
+            precio: 100.0,
+        });
+        let mut m = motor();
+        let paso = |m: &mut Motor, t: u64, s: f64| {
+            let mut l = libro(t);
+            l.insert(G.into(), l[S]);
+            m.decidir(Foto {
+                ahora: t,
+                cuenta: Some(&cuenta(s, INICIO)),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &l,
+                referencia: Some((dia_utc(T), INICIO)),
+                confiable: true,
+            })
+            .unwrap()
+        };
+        let abre = |p: &Pedido| (p.simbolo.clone(), p.no_abre(), p.esperado.unwrap().1);
+        let v = paso(&mut m, T, 0.0);
+        assert_eq!(
+            v.iter().map(abre).collect::<Vec<_>>(),
+            [(S.into(), false, 3.0), (G.into(), false, 3.0)]
+        );
+        let entra = Ok(Respuesta::Parte {
+            llenado: 3.0,
+            sigue: false,
+        });
+        m.respuesta(&v[0], entra, 0);
+        let (mut p, mut t) = (v.into_iter().nth(1).unwrap(), T);
+        for minutos in [1, 2] {
+            m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2019}"#), t - T);
+            t += 1_000;
+            assert!(paso(&mut m, t, 3.0).is_empty(), "con {minutos} se espera");
+            t += minutos * 60_000 + 6_000;
+            p = paso(&mut m, t, 3.0).remove(0);
+            assert_eq!((p.simbolo.as_str(), p.no_abre()), (G, false));
+        }
+        m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2019}"#), t - T);
+        let v = paso(&mut m, t + 1_000, 3.0);
+        assert_eq!(
+            v.iter().map(abre).collect::<Vec<_>>(),
+            [(S.into(), true, 3.0)]
+        );
+    }
+
+    /// Los modelos se calculan aunque la cuenta no llegue: las órdenes esperan, pero el objetivo ya está cuando vuelve.
+    /// Las parejas salen de lo que hay en la cuenta, y con ellas se espera.
+    #[tokio::test(start_paused = true)]
+    async fn sin_parejas_se_calcula_aunque_la_cuenta_no_llegue() {
+        struct SinCuenta(Mutex<u32>, Instant);
+        impl Bolsa for SinCuenta {
+            fn ahora(&self) -> u64 {
+                T + self.1.elapsed().as_millis() as u64
+            }
+            async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+                match dato {
+                    Dato::Hora => Ok(json!({})),
+                    Dato::Catalogo => {
+                        Ok(json!({"symbols":[contrato(S, "0.001", "0.001", "0.001")]}))
+                    }
+                    Dato::Volumen => {
+                        *self.0.lock().unwrap() += 1;
+                        Err("sin mercado".into())
+                    }
+                    _ => Ok(json!([])),
+                }
+            }
+            async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+                Err("HTTP 503".into())
+            }
+            async fn abiertas(&self) -> Resultado<Abiertas> {
+                Ok(Abiertas::new())
+            }
+            async fn reservada(&self) -> Resultado<()> {
+                Ok(())
+            }
+            async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {
+                Err("no se pide".into())
+            }
+        }
+        for (parejas, pide) in [(0.0, true), (1.0, false)] {
+            let b = Arc::new(SinCuenta(Mutex::new(0), Instant::now()));
+            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let config = Configuracion {
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                ..Default::default()
+            };
+            let receta = Receta::Seis(Arc::new(seis_nulo()), parejas);
+            let fin = vigilar(Arc::clone(&b), receta, motor().registro, config);
+            assert!(tokio::time::timeout(Duration::from_secs(20), fin)
+                .await
+                .is_err());
+            assert_eq!(*b.0.lock().unwrap() > 0, pide, "{parejas}");
         }
     }
 

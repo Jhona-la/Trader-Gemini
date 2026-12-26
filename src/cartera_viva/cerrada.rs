@@ -18,7 +18,7 @@ pub(super) struct Velas {
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
-    foto: regla::Foto,
+    pub(super) foto: regla::Foto,
     /// En el orden de la foto.
     nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -348,6 +348,9 @@ mod pruebas {
         b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
         o.al_minuto(&json!({"code": -1}), b.ahora());
         assert!(o.pesos == nueva.pesos && o.toca(b.ahora()));
+        // Con ellos se abre cinco minutos más, y luego sólo se quita
+        let minuto = o.vivo.as_ref().unwrap().minuto;
+        assert!(o.abre(minuto + 5) && !o.abre(minuto + 6));
 
         // En la primera hora de cierre ya se opera
         b.ahora
@@ -356,6 +359,15 @@ mod pruebas {
             .await
             .unwrap();
         assert_eq!(o.pesos.len(), 9);
+
+        // En las tres últimas tampoco se abre
+        for (faltan, abre) in [(4, true), (3, false), (1, false)] {
+            b.ahora
+                .store(T + (37 - faltan) * HORA_MS, Ordering::Relaxed);
+            let o = calcular(&b, &reglas, hora(&b), &mut Mapa::new()).await;
+            let o = o.unwrap();
+            assert_eq!(o.abre(b.ahora() / MINUTO_MS), abre, "{faltan}");
+        }
 
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);

@@ -16,6 +16,12 @@ pub(super) fn moneda_de(gemelo: &str) -> Option<String> {
     Some(format!("{}USDT", gemelo.strip_suffix(MARCA)?))
 }
 
+/// Los nombres de las dos patas de una pareja, dada cualquiera de ellas.
+pub(super) fn las_dos(pata: &str) -> [String; 2] {
+    let base = (pata.strip_suffix(MARCA).or(pata.strip_suffix("USDT"))).unwrap_or(pata);
+    [format!("{base}USDT"), format!("{base}{MARCA}")]
+}
+
 /// Las que en el segundo semestre de 2026 salieron más baratas en USDC, 31 de las 36 del modelo que tienen los
 /// dos contratos. Se rehace con cada reentreno, siempre con los dos trimestres anteriores.
 #[rustfmt::skip]
@@ -371,6 +377,9 @@ mod pruebas {
         assert_eq!(ve("BTC~USDT"), (0.1, 100, false));
         assert_eq!(ve("NOESTAUSDT"), (0.1, 300, false));
         assert_eq!(ve("NOESTA~USDT"), (0.001, 900, true));
+        for pata in ["BTCUSDT", "BTC~USDT"] {
+            assert_eq!(las_dos(pata), ["BTCUSDT", "BTC~USDT"]);
+        }
         // la posición en el contrato en USDT ya no es de nadie más: es la del gemelo
         let mut cuenta = json!({"multiAssetsMargin": true, "positions": [
             {"symbol": "BTCUSDT", "positionAmt": "0.5"}, {"symbol": "BTCUSDC", "positionAmt": "-0.5"}]});
