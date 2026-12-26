@@ -9,12 +9,39 @@ const ARBOL_FIN_CORTO: &str = "082de455332c703e33233905a32d9412c3e5e4eb";
 const PERIODO_NS: u64 = Duration::from_millis(PERIODO_MS).as_nanos() as u64;
 const MANIFIESTO: &str = include_str!("capital_unico.tsv");
 const PREFIJO: &str = "[CARTERA] f1 ";
+/// El bot lo escribe una vez, al ver el candado de parada. Desde ahí ya no lee precios: sólo cierra lo que tenga.
+const APAGADO: &str = "[LOCK] apagado solicitado.";
+/// Y esto, al acabar el bucle que lee los precios: después no puede entrar ninguno.
+const FIN_DEL_BUCLE: &str = "✅ [UNIFIED CORE] Unified Event Loop safely terminated.";
+/// Con el índice más viejo que esto el bot ya no da la cartera por completa (`ventana_frescura_ws`). Lo cuenta desde que
+/// recibe el precio, con su reloj.
+const INDICE_VIEJO_MS: u64 = 5_000;
+/// Lo que puede tardar en salir el pulso después de su línea de la cartera. En la F1 del 25 de diciembre, 0 o 1.
+const MISMO_SELLO_MS: u64 = 100;
 const TIPOS: &[&str] = &[
     "pulso", "cuenta", "par", "srv", "cierre", "residuo", "libro", "drop",
 ];
 const CLAVES_EVENTO: &[&str] = &["base", "pos", "enlace", "ingreso"];
 
 type Registros = BTreeMap<(String, u64), String>;
+
+/// De una línea de la cartera que viene del stream: su hora, la del último precio del índice, la era y el socket, y lo
+/// que valían en USDT los demás activos de la cuenta.
+#[derive(Clone, Copy)]
+struct Vista {
+    ts: u64,
+    indice: u64,
+    era: u64,
+    socket: u64,
+    otros: f64,
+}
+
+/// El bot acaba de leer la cuenta por REST, o lo ha intentado. Lo hace en cuanto le falta algo de ella, y los precios
+/// del índice que trae le valen treinta segundos, no cinco.
+fn es_rescate(texto: &str) -> bool {
+    ["[CAPITAL]", "[CARTERA]"].iter().any(|m| texto.contains(m))
+        && ["REST", "resinc"].iter().any(|m| texto.contains(m))
+}
 
 #[derive(Default)]
 pub(super) struct Control {
@@ -29,6 +56,18 @@ pub(super) struct Control {
     ventanas_duplicadas: BTreeSet<(String, u64)>,
     eventos_duplicados: BTreeSet<u64>,
     fuera: u64,
+    /// El último pulso visto cuando se pidió el apagado, y a qué hora se pidió.
+    apagado: Option<(u64, u64)>,
+    /// Cuándo acabó el bucle que lee los precios.
+    fin_bucle: Option<u64>,
+    /// La hora del primer pulso de después y lo que decía su línea de la cartera.
+    apagando: Option<(u64, Vista)>,
+    /// La última línea de la cartera.
+    vista: Option<Vista>,
+    /// Lo que valían los demás activos en la última de antes del apagado.
+    otros_antes: f64,
+    /// Si desde el último pulso de antes del apagado se ha leído la cuenta por REST.
+    rescate: bool,
 }
 
 #[derive(Default)]
@@ -405,8 +444,34 @@ impl Control {
         Ok(())
     }
 
-    pub(super) fn observar(&mut self, texto: &str, termina_en_lf: bool) -> bool {
+    pub(super) fn observar(&mut self, texto: &str, ts: Option<u64>, termina_en_lf: bool) -> bool {
         let Some(registro) = texto.strip_prefix(PREFIJO) else {
+            if let Some(datos) = texto.strip_prefix("DEMO_TEL event=CARTERA_UPDATE ") {
+                let c = Campos(datos);
+                let del_stream = c.valor("fuente") == Some("WS");
+                self.rescate |= !del_stream;
+                self.vista = (|| {
+                    Some(Vista {
+                        ts: entero(&c, "ts")?,
+                        indice: entero(&c, "marca_idx_ms")?,
+                        era: entero(&c, "era")?,
+                        socket: entero(&c, "socket")?,
+                        otros: numero(&c, "otros_usdt")?,
+                    })
+                })()
+                .filter(|_| del_stream);
+            } else if texto == FIN_DEL_BUCLE && self.corrida.is_some() {
+                self.fin_bucle = self.fin_bucle.or(ts);
+            } else if texto == APAGADO && self.corrida.is_some() {
+                let pulsos = self.ventanas.keys().filter(|(tipo, _)| tipo == "pulso");
+                let ultimo = pulsos.map(|(_, seq)| *seq).max().unwrap_or(0);
+                // Sin hora no se sabe qué pasó antes y qué después, y el bot lo escribe una sola vez. Así no libra a nadie
+                let pedido = ts.filter(|_| self.apagado.is_none());
+                self.apagado = Some((ultimo, pedido.unwrap_or(u64::MAX)));
+                self.otros_antes = self.vista.take().map_or(0.0, |v| v.otros);
+            } else {
+                self.rescate |= es_rescate(texto);
+            }
             return false;
         };
         let (tipo, datos) = registro.split_once(' ').unwrap_or((registro, ""));
@@ -454,6 +519,11 @@ impl Control {
                     self.ventanas.entry(clave.clone())
                 {
                     lugar.insert(datos.into());
+                    if tipo == "pulso" && self.apagado.is_none() {
+                        self.rescate = false;
+                    } else if tipo == "pulso" && self.apagando.is_none() {
+                        self.apagando = ts.zip(self.vista);
+                    }
                 } else {
                     self.ventanas_duplicadas.insert(clave);
                 }
@@ -474,6 +544,36 @@ impl Control {
             self.danado = true;
         }
         true
+    }
+
+    /// El último pulso, si es el único que salió con el apagado ya pedido y le faltaba sólo el índice: vivo al pedirlo y
+    /// caducado al salir el pulso, porque hacía más de cinco segundos que nadie leía precios. Lo dice el propio bot, que
+    /// deja sin valor todo lo que no es USDT y antes sí lo tenía. No le faltaba nada más, porque lo habría pedido por
+    /// REST. Y la cuenta, en el mismo socket antes y después. Que la cartera no esté completa entonces no dice nada de
+    /// la corrida. Cualquier otra cosa es un fallo que hay que mirar.
+    fn sale_apagando(&self, seq: u64) -> bool {
+        let (Some(fin), Some((ultimo, pedido)), Some(bucle), Some((pulso, vista))) =
+            (self.fin, self.apagado, self.fin_bucle, self.apagando)
+        else {
+            return false;
+        };
+        let caducado = |ahora: u64| vista.indice.saturating_add(INDICE_VIEJO_MS) < ahora;
+        let misma_cuenta = |c: Campos<'_>| {
+            entero(&c, "era") == Some(vista.era) && entero(&c, "socket") == Some(vista.socket)
+        };
+        fin.ventanas == seq
+            && ultimo + 1 == seq
+            && pedido <= bucle
+            && bucle.saturating_add(INDICE_VIEJO_MS) < pulso
+            && !caducado(pedido)
+            && caducado(pulso)
+            && (vista.ts..=vista.ts + MISMO_SELLO_MS).contains(&pulso)
+            && self.otros_antes > 0.0
+            && vista.otros == 0.0
+            && !self.rescate
+            && [ultimo, seq]
+                .into_iter()
+                .all(|n| self.ventana("cuenta", n).is_some_and(misma_cuenta))
     }
 
     fn ventana(&self, tipo: &str, seq: u64) -> Option<Campos<'_>> {
@@ -622,7 +722,8 @@ impl Control {
         srv.nota = "Tasa y sesgo sobre ventanas, con cotas conservadoras si faltan triples";
         cierre.nota =
             "Origen de la misma corrida y generacion, con cobertura de flujos hasta el corte";
-        incompleta.nota = "Solo se excluyen cortes inducidos acreditados dentro de su intervalo";
+        incompleta.nota =
+            "Solo se excluyen cortes inducidos acreditados dentro de su intervalo y el pulso que sale apagando";
         let fin = self
             .exige_fin_multipaso(evidencia, probado)
             .and_then(|multipaso| self.fin_valido(multipaso));
@@ -743,7 +844,15 @@ impl Control {
                 }
             } else {
                 brutas += 1;
-                if pulso.valor("causa") == Some("otra") {
+                let otra = pulso.valor("causa") == Some("otra");
+                let con_corte = || {
+                    enlaces
+                        .iter()
+                        .any(|e| e.inicio <= mono && mono < e.completo)
+                };
+                if otra && self.sale_apagando(seq) && !con_corte() {
+                    excluidas += 1;
+                } else if otra {
                     incompletas_confirmadas += 1;
                     sin_episodio = true;
                 } else {
