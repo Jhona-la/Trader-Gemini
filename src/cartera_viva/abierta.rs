@@ -1,6 +1,7 @@
 //! De lunes a viernes: lo que vale cada contrato y lo que vale su acción, minuto a minuto, que es lo que mira
 //! [`strategy_core::bolsa_abierta`]. Las velas de un minuto se piden al arrancar y donde haya quedado un hueco; el resto del
-//! tiempo, cada vez que se decide se apunta lo que valen todos, que llega en una pregunta por lista.
+//! tiempo, cada vez que se decide se apunta lo que valen todos, que llega en una pregunta por lista. Si se decide varias veces
+//! por minuto, los minutos se cuentan hacia atrás desde ese momento, y no desde el minuto en punto.
 use super::*;
 use futures_util::future::{join_all, try_join};
 use strategy_core::bolsa_abierta::{self as regla, Minutos};
@@ -10,20 +11,32 @@ const DE_UNA: usize = 1_000;
 /// Cuántos minutos seguidos pueden faltar sin volver a pedirlos: con el último que se supo basta.
 const HUECO: usize = 3;
 
-/// Lo que valía al acabar cada minuto, desde las 00:00 UTC de la víspera: el contrato y su índice.
+/// Lo que valían el contrato y su índice al acabar cada rato, desde las 00:00 UTC de la víspera.
 type Fila = [Vec<f64>; 2];
 
-#[derive(Default)]
 pub(super) struct Minutero {
     desde: u64,
+    /// Cuántas veces por minuto se decide, y se apunta.
+    veces: usize,
     filas: Mapa<Fila>,
 }
 
-/// Desde qué minuto hay que volver a pedir, si es que falta algo hasta `van`.
-fn falta(x: &[f64], van: usize) -> Option<usize> {
+impl Default for Minutero {
+    fn default() -> Self {
+        Self {
+            desde: 0,
+            veces: 1,
+            filas: Mapa::new(),
+        }
+    }
+}
+
+/// Desde qué minuto hay que volver a pedir, si es que falta algo hasta `van`. Se mira lo de los minutos en punto, que es lo
+/// que traen las velas.
+fn falta(x: &[f64], veces: usize, van: usize) -> Option<usize> {
     let mut seguidos = 0;
     for i in 0..van {
-        let hay = x.get(i).is_some_and(|x| x.is_finite());
+        let hay = (x.get((i + 1) * veces - 1)).is_some_and(|x| x.is_finite());
         seguidos = if hay { 0 } else { seguidos + 1 };
         if seguidos > HUECO {
             return Some(i + 1 - seguidos);
@@ -32,17 +45,27 @@ fn falta(x: &[f64], van: usize) -> Option<usize> {
     None
 }
 
+/// Lo que valía hace cero, uno, dos… minutos justos, el último al final. Donde no se miró, lo del minuto en punto de antes.
+fn cada_minuto(x: &[f64], veces: usize) -> Vec<f64> {
+    (x[x.len() % veces..].chunks_exact(veces))
+        .map(|rato| {
+            let ultimo = rato.iter().rev().find(|x| x.is_finite());
+            ultimo.copied().unwrap_or(f64::NAN)
+        })
+        .collect()
+}
+
 /// Los cierres de las velas de un minuto que falten, con la hora a la que empezó cada una.
 async fn trae(
     b: &impl Bolsa,
     simbolo: &str,
     indice: bool,
     desde: u64,
-    hay: &[f64],
+    (hay, veces): (&[f64], usize),
 ) -> Resultado<Vec<(u64, f64)>> {
     let mut salida = Vec::new();
     let van = regla::minutos(b.ahora());
-    let Some(primero) = falta(hay, van) else {
+    let Some(primero) = falta(hay, veces, van) else {
         return Ok(salida);
     };
     for i in (primero..van).step_by(DE_UNA) {
@@ -66,20 +89,36 @@ async fn trae(
 }
 
 impl Minutero {
+    /// Cada cuánto se va a decidir. Si cambia, se empieza de nuevo.
+    pub(super) fn a_ritmo(&mut self, cada: u64) {
+        let veces = (MINUTO_MS / cada) as usize;
+        if veces != self.veces {
+            *self = Self {
+                veces,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// Cuántos ratos enteros han pasado desde las 00:00 UTC de la víspera.
+    fn van(&self, ahora: u64) -> usize {
+        ((ahora - self.desde) / (MINUTO_MS / self.veces as u64)) as usize
+    }
+
     /// Tira lo de antes de la víspera.
     fn al_dia(&mut self, ahora: u64) {
         let desde = (ahora / MS_POR_DIA_UTC).saturating_sub(1) * MS_POR_DIA_UTC;
-        let sobran = (desde.saturating_sub(self.desde) / MINUTO_MS) as usize;
+        let sobran = (desde.saturating_sub(self.desde) / MINUTO_MS) as usize * self.veces;
         for x in self.filas.values_mut().flatten() {
             x.drain(..sobran.min(x.len()));
         }
         self.desde = desde;
     }
 
-    /// Apunta lo que valen ahora todos: es con lo que acaba el último minuto.
+    /// Apunta lo que valen ahora todos: es con lo que acaba el último rato.
     fn apunta(&mut self, ahora: u64, precios: &Mapa<f64>, indices: &Mapa<f64>) {
         self.al_dia(ahora);
-        let van = regla::minutos(ahora);
+        let van = self.van(ahora);
         for (s, fila) in &mut self.filas {
             for (x, valen) in fila.iter_mut().zip([precios, indices]) {
                 x.resize(van, f64::NAN);
@@ -109,12 +148,12 @@ impl Minutero {
                     return Err("corte vencido".into());
                 }
                 self.al_dia(b.ahora());
-                let (desde, filas) = (self.desde, &self.filas);
+                let (desde, veces, filas) = (self.desde, self.veces, &self.filas);
                 let piden = juntos.iter().map(|s| {
                     let [precio, indice] = &filas[*s];
                     try_join(
-                        trae(b, s, false, desde, precio),
-                        trae(b, s, true, desde, indice),
+                        trae(b, s, false, desde, (precio, veces)),
+                        trae(b, s, true, desde, (indice, veces)),
                     )
                 });
                 for (s, llega) in juntos.iter().zip(join_all(piden).await) {
@@ -133,7 +172,7 @@ impl Minutero {
                             let Some(i) = t.checked_sub(self.desde) else {
                                 continue;
                             };
-                            let i = (i / MINUTO_MS) as usize;
+                            let i = (i / MINUTO_MS) as usize * veces + veces - 1;
                             if i >= x.len() {
                                 x.resize(i + 1, f64::NAN);
                             }
@@ -147,14 +186,14 @@ impl Minutero {
     }
 
     /// Lo de todos, en el orden de `nombres`, con el hueco de ahora entre la compra y la venta. `None` si aún no se ha
-    /// apuntado este minuto.
+    /// apuntado este rato.
     fn todos(&self, nombres: &[String], ahora: u64, huecos: &Mapa<f64>) -> Option<Vec<Minutos>> {
-        let van = regla::minutos(ahora);
+        let van = self.van(ahora);
         let de = |s: &String| {
             let [precio, indice] = self.filas.get(s)?;
             (precio.len() == van && indice.len() == van).then(|| Minutos {
-                precio: precio.clone(),
-                indice: indice.clone(),
+                precio: cada_minuto(precio, self.veces),
+                indice: cada_minuto(indice, self.veces),
                 hueco: huecos.get(s).copied().unwrap_or(f64::NAN),
             })
         };
@@ -425,11 +464,16 @@ mod pruebas {
     #[test]
     fn lo_que_falta_se_pide_desde_el_primer_hueco_de_verdad() {
         let n = f64::NAN;
-        assert_eq!(falta(&[], 10), Some(0));
-        assert_eq!(falta(&[1.0; 10], 10), None);
-        assert_eq!(falta(&[1.0; 7], 10), None, "tres minutos se perdonan");
-        assert_eq!(falta(&[1.0; 6], 10), Some(6));
-        assert_eq!(falta(&[1.0, n, n, n, 1.0, n, n, n, n, 1.0], 10), Some(5));
+        assert_eq!(falta(&[], 1, 10), Some(0));
+        assert_eq!(falta(&[1.0; 10], 1, 10), None);
+        assert_eq!(falta(&[1.0; 7], 1, 10), None, "tres minutos se perdonan");
+        assert_eq!(falta(&[1.0; 6], 1, 10), Some(6));
+        let con_huecos = [1.0, n, n, n, 1.0, n, n, n, n, 1.0];
+        assert_eq!(falta(&con_huecos, 1, 10), Some(5));
+        // Decidiendo dos veces por minuto sólo cuentan los minutos en punto
+        assert_eq!(falta(&[n, 1.0].repeat(5), 2, 5), None);
+        assert_eq!(falta(&[1.0, n].repeat(5), 2, 5), Some(0));
+        assert_eq!(falta(&[1.0; 6], 2, 7), Some(3));
     }
 
     #[tokio::test]
@@ -473,6 +517,41 @@ mod pruebas {
         let pedidos = b.han_pedido();
         assert_eq!(pedidos.len(), TODOS * 2);
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
+    }
+
+    /// Decidiendo cada cuarto de minuto, el último minuto acaba ahora y el de antes, hace sesenta segundos. De cuando no se
+    /// miraba se sabe lo del minuto en punto.
+    #[tokio::test]
+    async fn varias_veces_por_minuto_los_minutos_se_cuentan_desde_ahora() {
+        let b = Feria::nueva(T + 300);
+        let nombres = [nombre(1)];
+        let mut m = Minutero::default();
+        m.a_ritmo(15_000);
+        (m.completa(&b, &[nombres[0].as_str()], || true).await).unwrap();
+        for cuarto in 0..=5 {
+            let t = T + cuarto * 15_000;
+            let solo = |x| Mapa::from([(nombres[0].clone(), x)]);
+            m.apunta(t + 300, &solo(precio(1, t)), &solo(2.0 * precio(1, t)));
+        }
+        let ahora = T + 75_300;
+        let ve = m.todos(&nombres, ahora, &Mapa::new()).unwrap().remove(0);
+        assert_eq!(
+            [ve.precio.len(), ve.indice.len()],
+            [regla::minutos(ahora); 2]
+        );
+        let van = ve.precio.iter().zip(&ve.indice).rev();
+        for ((p, i), (t, veces)) in van.zip([(75, 2.0), (15, 2.0), (-60, 1.0)]) {
+            let vale = precio(1, T.saturating_add_signed(t * 1_000));
+            assert!(
+                (p / vale - 1.0).abs() < 1e-9 && (i / vale - veces).abs() < 1e-9,
+                "{t}"
+            );
+        }
+        // Lo que se guardó con un ritmo no sirve para otro
+        m.a_ritmo(15_000);
+        assert!(!m.filas.is_empty());
+        m.a_ritmo(MINUTO_MS);
+        assert!(m.filas.is_empty());
     }
 
     #[tokio::test]

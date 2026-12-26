@@ -13,7 +13,8 @@
 //!
 //! Con la bolsa abierta hace falta además minutos.bin [moneda][minuto][precio, índice], de f32, lo que valían el contrato y su
 //! acción al acabar cada minuto. `minutos` en eje.json dice cuándo empieza, dos días antes como poco. Lo aprendido va en
-//! TG_CARTERA_BOLSA_SEMANA.
+//! TG_CARTERA_BOLSA_SEMANA. Si además hay indice/HORA.bin [segundo][moneda], el índice de cada momento sale de ahí; si no, es
+//! el del último minuto acabado, y decidiendo varias veces por minuto llega viejo.
 //!
 //! Con TG_SIMULA_GOLPE=MS,PARTE, desde ese milisegundo todo vale esa parte de lo que valía. Con 0.9, un desplome del 10 %.
 //!
@@ -72,6 +73,8 @@ struct Estado {
     segundo: u64,
     hora: u64,
     libro: Option<Vec<f32>>,
+    /// El índice de cada segundo de esa hora, si se grabó.
+    indice: Option<Vec<f32>>,
     suma: Suma,
     /// Como los enseña `userTrades`: segundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
@@ -194,6 +197,7 @@ impl Grabada {
                 segundo: t0 / 1000,
                 hora: 0,
                 libro: None,
+                indice: None,
                 suma: Suma::default(),
                 tratos: Vec::new(),
             }),
@@ -246,9 +250,9 @@ impl Grabada {
             if hora != e.hora {
                 e.hora = hora;
                 let ruta = self.carpeta.join(format!("libro/{hora}.bin"));
-                e.libro = std::fs::read(ruta)
-                    .ok()
-                    .map(|b| numeros(&b, f32::from_le_bytes));
+                let lee = |ruta| Some(numeros(&std::fs::read(ruta).ok()?, f32::from_le_bytes));
+                e.libro = lee(ruta);
+                e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
                 if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
                     let n = self.propias * self.columnas;
                     let paso = 3_600_000 / (libro.len() / n) as u64;
@@ -416,10 +420,16 @@ impl Bolsa for Grabada {
                     .collect()
             }
             Dato::Indices => {
+                let e = self.al_dia();
+                let ahora = instante(&e.indice, e.segundo, self.propias);
                 let acabado = self.ahora() / MINUTO_MS * MINUTO_MS - MINUTO_MS;
                 (self.monedas.iter().enumerate())
                     .filter_map(|(i, s)| {
-                        let vale = self.minuto(i, acabado, true)?;
+                        let visto = ahora.map(|x| x[self.de[i]]).filter(|x| x.is_finite());
+                        let vale = match visto {
+                            Some(x) => decimal(x),
+                            None => self.minuto(i, acabado, true)?,
+                        };
                         Some(json!({"symbol": s, "indexPrice": vale.to_string()}))
                     })
                     .collect()
@@ -663,6 +673,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             sabe: sabe.clone(),
             semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
+            cada_semana: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_SEMANA_CADA", 60))).unwrap(),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");

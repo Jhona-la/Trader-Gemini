@@ -16,6 +16,7 @@
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
 //! TG_CARTERA_BOLSA_SEMANA y TG_CARTERA_BOLSA_SEMANA_SHA256, lo mismo con lo aprendido de los días de entre semana
 //! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
+//! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
 //! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
@@ -120,6 +121,7 @@ fn arrancar() -> Result<(), String> {
         aprendido: sabe.as_ref(),
         semana: semana.as_ref(),
         cada_bolsa,
+        cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,

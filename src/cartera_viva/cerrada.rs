@@ -89,6 +89,8 @@ pub(super) struct Ajustes {
     pub(super) semana: Option<Arc<bolsa_abierta::Aprendido>>,
     /// Cada cuánto se decide, en milisegundos.
     pub(super) cada: u64,
+    /// Lo mismo, con la bolsa abierta.
+    pub(super) cada_semana: u64,
 }
 
 impl Default for Ajustes {
@@ -98,6 +100,7 @@ impl Default for Ajustes {
             sabe: None,
             semana: None,
             cada: MINUTO_MS,
+            cada_semana: MINUTO_MS,
         }
     }
 }
@@ -124,11 +127,11 @@ impl Vivo {
         self.mirado / self.cada() != ahora / self.cada()
     }
 
-    /// Cada cuánto se decide, en milisegundos. Con la bolsa abierta, cada minuto: así aprendió y así se midió.
+    /// Cada cuánto se decide, en milisegundos.
     pub(super) fn cada(&self) -> u64 {
         match self.regla {
             Regla::Cerrada(_) => self.ajustes.cada,
-            Regla::Abierta(..) => MINUTO_MS,
+            Regla::Abierta(..) => self.ajustes.cada_semana,
         }
     }
 
@@ -338,6 +341,7 @@ pub(super) async fn calcular(
     // Una hora antes de que vuelva la bolsa ya se tiene casi todo, que al arrancar tarda minutos
     if ajustes.semana.is_some() && !(cerrada && regla::cerrada(fin + HORA_MS)) {
         let sigue = || corte_cada(HORA_MS, b.ahora()) == ultima;
+        memoria.minutero.a_ritmo(ajustes.cada_semana);
         (memoria.minutero.completa(b, &nombres, sigue)).await?;
     }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
@@ -395,6 +399,7 @@ mod pruebas {
         sabe: None,
         semana: None,
         cada: MINUTO_MS,
+        cada_semana: MINUTO_MS,
     };
 
     fn contrato(i: usize) -> Value {

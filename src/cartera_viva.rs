@@ -130,6 +130,8 @@ pub struct Configuracion<'a> {
     pub semana: Option<&'a Arc<DeSemana>>,
     /// Cada cuántos segundos se deciden los contratos de bolsa, de 15 a 60. Cada minuto, si no se dice.
     pub cada_bolsa: Option<u64>,
+    /// Lo mismo, con la bolsa abierta.
+    pub cada_semana: Option<u64>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -153,6 +155,7 @@ impl Default for Configuracion<'_> {
             aprendido: None,
             semana: None,
             cada_bolsa: None,
+            cada_semana: None,
             parejas: 0.0,
             velas: None,
         }
@@ -171,6 +174,7 @@ impl Configuracion<'_> {
             return Err("el de los contratos de bolsa va de 1 a 8".into());
         }
         ritmo(self.cada_bolsa)?;
+        ritmo(self.cada_semana)?;
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
         }
@@ -215,6 +219,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         sabe: config.aprendido.cloned(),
         semana: config.semana.cloned(),
         cada: ritmo(config.cada_bolsa)?,
+        cada_semana: ritmo(config.cada_semana)?,
     })
 }
 
