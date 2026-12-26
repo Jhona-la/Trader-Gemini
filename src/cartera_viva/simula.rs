@@ -341,6 +341,13 @@ impl Bolsa for Grabada {
                     .map(|(i, s)| json!({"symbol": s, "quoteVolume": dia(i), "lastPrice": self.vela(i, h - 1)[0]}))
                     .collect()
             }
+            Dato::Precios => {
+                let e = self.al_dia();
+                (self.monedas.iter().zip(&e.marcas))
+                    .filter(|(_, p)| p.is_finite())
+                    .map(|(s, p)| json!({"symbol": s, "price": p}))
+                    .collect()
+            }
             Dato::Libros => {
                 let e = self.al_dia();
                 (self.monedas.iter().enumerate())

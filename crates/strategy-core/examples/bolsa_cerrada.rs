@@ -1,10 +1,10 @@
 //! Pasa la regla de la bolsa cerrada por una historia entera, para compararla con el estudio.
 //!
 //! `bolsa_cerrada CIERRES DINERO SE_OPERA PRIMERA_MS SALIDA`: matrices de f64, un contrato por fila y una hora por
-//! columna; SE_OPERA, un byte por contrato, 0 o 1. Escribe los pesos con la misma forma.
+//! columna; SE_OPERA, un byte por contrato, 0 o 1. Escribe, con la misma forma, los pesos al empezar cada hora.
 
 use std::error::Error;
-use strategy_core::bolsa_cerrada::{pesos, Serie, HORAS};
+use strategy_core::bolsa_cerrada::{foto, Serie, HORAS};
 
 fn numeros(ruta: &str) -> std::io::Result<Vec<f64>> {
     let bytes = std::fs::read(ruta)?;
@@ -30,7 +30,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             })
             .collect();
         let vela = primera + (fin as u64 - 1) * 3_600_000;
-        for (i, w) in pesos(&series, vela).into_iter().flatten().enumerate() {
+        let precios: Vec<_> = series.iter().map(|s| s.cierre[HORAS - 1]).collect();
+        let pesos = foto(&series, vela).and_then(|f| f.pesos(&precios, vela + 3_600_000));
+        for (i, w) in pesos.into_iter().flatten().enumerate() {
             todo[i * n + fin - 1] = w;
         }
     }
