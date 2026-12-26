@@ -55,6 +55,7 @@ mod apunte;
 mod cerrada;
 mod contrato;
 mod fuera;
+mod mapa;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -644,6 +645,8 @@ struct Objetivo {
     pesos: Mapa<(f64, f64)>,
     /// Lo que cuesta operar cada una, para la banda.
     costes: Mapa<f64>,
+    /// La página con lo que esperan los modelos.
+    mapa: String,
 }
 
 impl Objetivo {
@@ -769,6 +772,7 @@ async fn calcular(
     }
     let series: Vec<_> = nombres.iter().map(|s| cache[s].serie()).collect();
     let pesos = seis.objetivo(&series).ok_or("Seis sin objetivo")?;
+    let mapa = mapa::pagina(ultima, &nombres, &seis.notas(&series), &pesos);
     let costes = (nombres.iter().cloned())
         .zip(series.iter().map(Serie::coste))
         .collect();
@@ -782,6 +786,7 @@ async fn calcular(
         ultima,
         pesos,
         costes,
+        mapa,
         ..Default::default()
     })
 }
@@ -2933,8 +2938,17 @@ async fn vigilar<B: Bolsa>(
                 .unwrap_or_else(|_| (Memoria::default(), Err("se interrumpió el cálculo".into())));
             memoria = actualizada;
             match resultado {
-                Ok(o) => {
+                Ok(mut o) => {
                     println!("{voz}OBJETIVO {}", o.linea());
+                    if !o.mapa.is_empty() {
+                        let ruta = config.estado.with_file_name("mapa.html");
+                        let texto = std::mem::take(&mut o.mapa);
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = write_atomic(&ruta, texto.as_bytes()) {
+                                eprintln!("sin mapa: {e}");
+                            }
+                        });
+                    }
                     if let Some(t) = &mut tramo {
                         t.mira(&o);
                     }

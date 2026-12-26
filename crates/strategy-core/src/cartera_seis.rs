@@ -421,6 +421,15 @@ impl Plazo {
     }
 }
 
+/// Lo que los modelos esperan de una moneda frente a las demás.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nota {
+    /// Media de los modelos, cada uno en sus propias desviaciones: positiva, que hará más que las otras.
+    pub valor: f64,
+    /// Lo que se mueve la moneda en una hora normal, en tanto por uno.
+    pub hora: f64,
+}
+
 /// Los modelos de un trimestre: seis, o nueve si el archivo trae redes.
 #[derive(Clone, Debug)]
 pub struct Seis {
@@ -551,6 +560,29 @@ impl Seis {
         let descuadre = w.iter().sum::<f64>() / ahora.dentro.len().max(1) as f64;
         ahora.dentro.iter().for_each(|d| w[d.0] -= descuadre);
         w
+    }
+
+    /// Lo que dicen ahora los modelos de cada moneda, en su orden; `None` en las que están fuera. Es para enseñarlo:
+    /// lo que se opera sale de [`Self::objetivo`].
+    pub fn notas(&self, series: &[Serie]) -> Vec<Option<Nota>> {
+        let f = foto(series, &plazas(series), 0);
+        let modelos: Vec<_> = (self.plazos.iter())
+            .flat_map(|p| p.notas(&f.dentro))
+            .collect();
+        let mut suma = vec![0.0; f.dentro.len()];
+        for notas in &modelos {
+            let (s, n, q) = junta(notas.iter().copied());
+            let media = s / n as f64;
+            let sd = (q / n as f64 - media * media).max(0.0).sqrt() + 1e-12;
+            for (a, x) in suma.iter_mut().zip(notas) {
+                *a += (x - media) / sd / modelos.len() as f64;
+            }
+        }
+        let mut salida = vec![None; series.len()];
+        for (d, valor) in f.dentro.iter().zip(suma) {
+            salida[d.0] = Some(Nota { valor, hora: d.1 });
+        }
+        salida
     }
 
     /// Lo que debe tener la cartera, uno por moneda y en su orden, en múltiplos del capital: positivo es
