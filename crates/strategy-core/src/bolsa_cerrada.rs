@@ -58,6 +58,9 @@ const CAMBIO: f64 = 0.1;
 /// Lo que hay puesto de más a un lado, en partes del total, para que ese lado no abra más. Cuando todo sube a la vez se
 /// llenan las ventas y las compras no: sin esto llegó a ir inclinada un 59 %, y con esto un 39 %, ganando lo mismo.
 const INCLINADA: f64 = 0.25;
+/// Con lo aprendido, lo que puede llegar a ir inclinada si de golpe se llenan todas las órdenes de un lado: las entradas que
+/// menos convencen esperan. Se inclina más que la fórmula, y sin esto llegó al 65 %; con esto, al 36 %, ganando lo mismo.
+const DE_GOLPE: f64 = 0.30;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
@@ -421,7 +424,8 @@ impl Foto {
     /// Parte del capital que debe haber ahora en cada contrato, con su signo. `vistos`, los precios que se han ido
     /// mirando en el cierre, del más viejo al de ahora. `lleva`, lo que hay de cada uno, en partes del total y con su signo.
     /// `llega`, si lo que le toca da para su orden más pequeña: el que no, no ocupa el sitio de otro. `tope`, la parte del
-    /// total de cada uno: se llevan tantos como caben. `sabe`, lo aprendido, si se usa. `NaN` en los que no se operan.
+    /// total de cada uno: se llevan tantos como caben. `sabe`, lo aprendido, si se usa. `NaN` en los que no se operan. Cero
+    /// también en el que tiene que esperar su turno para entrar.
     /// `None` si se opera en menos de seis.
     pub fn pesos(
         &self,
@@ -462,9 +466,25 @@ impl Foto {
         opciones.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0));
         let caben = (1.0 / tope + 1e-9) as usize;
         let mut salida = vec![f64::NAN; self.series];
-        for (puesto, (i, (puntos, lado))) in opciones.into_iter().enumerate() {
-            let entra = puesto < caben && puntos > 0.0;
-            salida[i] = if entra { lado * tope } else { 0.0 };
+        for (puesto, (i, (puntos, lado))) in opciones.iter().enumerate() {
+            let entra = puesto < caben && *puntos > 0.0;
+            salida[*i] = if entra { lado * tope } else { 0.0 };
+        }
+        for lado in [1.0, -1.0].into_iter().filter(|_| sabe.is_some()) {
+            // Al que ya está de ese lado no se le pone orden. Los que salen o se dan la vuelta también inclinan
+            let mueve = |i: usize| match salida[i] * lleva[i] > 0.0 {
+                true => 0.0,
+                false => ((salida[i] - lleva[i]) * lado).max(0.0),
+            };
+            let ordenes: f64 = opciones.iter().map(|(i, _)| mueve(*i)).sum();
+            let mut inclinaria = inclinada * lado + ordenes;
+            for (i, _) in opciones.iter().rev() {
+                let abre = salida[*i] * lado > 0.0 && lleva[*i] * lado <= 0.0;
+                if abre && inclinaria > DE_GOLPE + 1e-9 {
+                    salida[*i] = 0.0;
+                    inclinaria -= tope;
+                }
+            }
         }
         Some(salida)
     }
@@ -1002,6 +1022,31 @@ mod pruebas {
     }
 
     /// El caso que debe fallar: todo sube a la vez, se llenan las ventas y no las compras, y se sigue vendiendo.
+    #[test]
+    fn con_lo_aprendido_un_lado_no_se_llena_de_golpe() {
+        let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
+        let f = retrata(&c, vela, |_| true).unwrap();
+        let v = [vistos(vela, 5, &ultimos(&c))];
+        let sabe = Aprendido::lee(&un_arbol(-1.0, 1.0)).unwrap();
+        let quiere = f.pesos(&v, &NADA, &TODOS, 0.05, None).unwrap();
+        for lado in [1.0, -1.0] {
+            let suyos: Vec<_> = (0..CONTRATOS_PRUEBA)
+                .filter(|i| quiere[*i] * lado > 0.0)
+                .collect();
+            assert!(suyos.len() > 6);
+            // Lo que lleva, y cuántos se piden de ese lado. Seis llenándose a la vez son el 30 %. Con tres dentro, tres
+            // más. Cuatro del otro que se dan la vuelta mueven el doble: dos más. Con cinco dentro no abre nadie
+            for (hay, suyo, pide) in [(0, lado, 6), (3, lado, 6), (4, -lado, 6), (5, lado, 5)] {
+                let mut lleva = NADA;
+                suyos[..hay].iter().for_each(|i| lleva[*i] = 0.05 * suyo);
+                let w = f.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
+                let de = |lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
+                assert_eq!(de(lado), pide, "{hay} {suyo}");
+                assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
+            }
+        }
+    }
+
     #[test]
     fn el_lado_que_va_cargado_no_abre_mas() {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
