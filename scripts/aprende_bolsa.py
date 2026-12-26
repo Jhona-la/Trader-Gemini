@@ -26,12 +26,13 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 MINUTO_MS = 60_000
-# Se aprende de un minuto de cada diez, y lo que se quiere saber es lo que hará en la hora siguiente
-CADA, MIRA = 10, 60
+# Se aprende de un minuto de cada diez
+CADA = 10
 # Un cambio mayor entre dos minutos no es un precio
 SALTO = 0.5
-# Manda la media de cinco, cada uno con dos tercios de los cierres y la mitad de las medidas en cada rama
-BOSQUES = 5
+# Manda la media de cinco bosques, cada uno con dos tercios de los cierres, la mitad de las medidas en cada rama y un plazo:
+# los minutos siguientes que se quieren acertar. Lo que se decide cada quince segundos se devuelve antes de una hora
+PLAZOS = (5, 10, 15, 30, 60)
 
 
 def con_mitad(cada):
@@ -79,14 +80,14 @@ def medidas(precio, desvio, filtro, dinero, dura):
     return x
 
 
-def lo_que_hizo(precio, desvio, filtro, dura):
-    """Lo que se movió cada uno en la hora siguiente aparte de los demás, saltándose un minuto."""
+def lo_que_hizo(precio, desvio, filtro, dura, mira):
+    """Lo que se movió cada uno en los minutos siguientes aparte de los demás, saltándose uno."""
     logs = pd.DataFrame(np.log(sin_saltos(precio).T)).bfill().to_numpy().T
     z = np.nan_to_num((np.diff(logs, axis=1) / (desvio / 60**0.5).astype("f4")[:, None]).astype("f4"))
     suma = np.c_[np.zeros((len(z), 1)), np.cumsum(z, 1, dtype="f8")]
     desde = np.arange(0, dura, CADA) + 2
-    hasta = np.minimum(desde + MIRA, z.shape[1])
-    cambio = (suma[:, hasta] - suma[:, np.minimum(desde, z.shape[1])]) / MIRA**0.5
+    hasta = np.minimum(desde + mira, z.shape[1])
+    cambio = (suma[:, hasta] - suma[:, np.minimum(desde, z.shape[1])]) / mira**0.5
     return np.clip(filtro.astype("f4") @ cambio.astype("f4"), -5, 5).astype("f4")
 
 
@@ -107,10 +108,11 @@ def comprueba():
     x = medidas(precio, desvio, filtro, np.full(24, 24e6), 72 * 60)[:, 330 // CADA]
     if np.abs(x - ref.medidas(velas, vistos, van, 72)).max() > 1e-4:
         sys.exit("las medidas no son las del programa")
-    hizo = filtro @ (np.log(lleno[:, 392] / lleno[:, 332]) / desvio)
-    y = lo_que_hizo(precio, desvio, filtro, 72 * 60)[:, 330 // CADA]
-    if np.abs(y - hizo).max() > 1e-4 or np.abs(hizo).max() >= 5:
-        sys.exit("se aprende de otra hora")
+    for mira in PLAZOS:
+        hizo = filtro @ (np.log(lleno[:, 332 + mira] / lleno[:, 332]) / desvio) * (60 / mira) ** 0.5
+        y = lo_que_hizo(precio, desvio, filtro, 72 * 60, mira)[:, 330 // CADA]
+        if np.abs(y - hizo).max() > 1e-4 or np.abs(hizo).max() >= 5:
+            sys.exit("se aprende de otro plazo")
 
 
 def corte(x):
@@ -135,12 +137,12 @@ def un_bosque(x, y, cierre, k):
     ).fit(x[suyas], y[suyas])
 
 
-def escribe(bosques, escala, hasta_ms):
-    """La suma de todos por la escala, con el signo del ruido: arriba, va a bajar."""
-    base = -escala * sum(float(b._baseline_prediction.ravel()[0]) for b in bosques)
-    arboles = [arbol for b in bosques for (arbol,) in b._predictors]
+def escribe(bosques, escalas, hasta_ms):
+    """La suma de todos, cada uno por su escala, con el signo del ruido: arriba, va a bajar."""
+    base = -sum(e * float(b._baseline_prediction.ravel()[0]) for b, e in zip(bosques, escalas))
+    arboles = [(arbol, e) for b, e in zip(bosques, escalas) for (arbol,) in b._predictors]
     o = b"BOLSA1\0\0" + struct.pack("<IQdI", 12, hasta_ms, base, len(arboles))
-    for arbol in arboles:
+    for arbol, escala in arboles:
         o += struct.pack("<I", len(arbol.nodes))
         for n in arbol.nodes:
             if n["is_leaf"]:
@@ -180,17 +182,20 @@ def main(carpeta, ultimo, salida):
         c = np.load(ruta)
         precio, dura = c["precio"], c["precio"].shape[1] - 61
         xs.append(medidas(precio, c["desvio"], c["filtro"], c["dinero"], dura).reshape(-1, 12))
-        ys.append(lo_que_hizo(precio, c["desvio"], c["filtro"], dura).ravel())
+        ys.append(np.stack([lo_que_hizo(precio, c["desvio"], c["filtro"], dura, m).ravel() for m in PLAZOS], 1))
         hasta_ms = int(c["empieza"]) + (dura + 60) * MINUTO_MS
     x, y, cierre = np.concatenate(xs), np.concatenate(ys), np.repeat(np.arange(len(ys)), [len(y) for y in ys])
-    bosques = [un_bosque(x, y, cierre, k) for k in range(1, BOSQUES + 1)]
-    # En la escala del ruido de la fórmula: así valen los mismos umbrales
-    escala = x[:, 11].std() / sum(b.predict(x[::7]) for b in bosques).std()
-    datos = escribe(bosques, escala, hasta_ms)
+    bosques = [un_bosque(x, y[:, k], cierre, k + 1) for k in range(len(PLAZOS))]
+    # Los cinco pesan lo mismo aunque un plazo se mueva más que otro, y la suma va en la escala del ruido de la fórmula: así
+    # valen los mismos umbrales
+    dicen = [b.predict(x[::7]) for b in bosques]
+    escala = x[:, 11].std() / sum(d / d.std() for d in dicen).std()
+    escalas = [escala / d.std() for d in dicen]
+    datos = escribe(bosques, escalas, hasta_ms)
     # Arriba, va a bajar: lo mismo que dice el ruido
     unos, dice = x[::997], nota(datos, x[::997])
-    suma = sum(b.predict(unos) for b in bosques)
-    if np.abs(dice + escala * suma).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
+    suma = sum(e * b.predict(unos) for b, e in zip(bosques, escalas))
+    if np.abs(dice + suma).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
         sys.exit("lo escrito no dice lo que dicen los árboles")
     Path(salida).write_bytes(datos)
     print(len(rutas), "cierres,", len(y), "filas,", f"escala {escala:.4f},", hashlib.sha256(datos).hexdigest())
