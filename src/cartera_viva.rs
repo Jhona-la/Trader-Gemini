@@ -97,6 +97,7 @@ const ABIERTAS: &str = "/fapi/v1/openOrders";
 const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
 const APALANCAMIENTO: &str = "/fapi/v1/leverage";
+const COMISION: &str = "/fapi/v1/commissionRate";
 const TRATOS: &str = "/fapi/v1/userTrades";
 
 /// La referencia opcional es (día UTC desde Unix, patrimonio USDT al abrir ese día).
@@ -313,6 +314,11 @@ trait Bolsa: Send + Sync + 'static {
     /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
+    /// Apunta lo que cobra hoy en un contrato: por esperar en el libro, por cruzar y por esperar sólo a la gente de la app.
+    /// Esperar en los de bolsa es gratis «hasta nuevo aviso», y de eso vive su cartera.
+    fn apunta_comisiones(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// Las monedas con dos contratos: su nombre, el de su gemelo y si el gemelo es el de USDC.
     fn parejas(&self) -> Vec<(String, String, bool)> {
         Vec::new()
@@ -2285,6 +2291,20 @@ impl Bolsa for Testnet {
             .saturating_add(self.transcurrido())
     }
 
+    async fn apunta_comisiones(&self) {
+        let simbolo = match self.papel {
+            Papel::Bolsa => "TSLAUSDT",
+            _ => "BTCUSDT",
+        };
+        match Peticion::privada(Metodo::Get, COMISION, format!("symbol={simbolo}")) {
+            Ok(p) => match self.leer(p).await {
+                Ok(v) => println!("COMISION {}", v.trim()),
+                Err(e) => eprintln!("COMISION {simbolo}: {e}"),
+            },
+            Err(e) => eprintln!("COMISION {simbolo}: {e}"),
+        }
+    }
+
     async fn fuera(
         &self,
         plaza: usize,
@@ -3211,6 +3231,7 @@ async fn vigilar<B: Bolsa>(
         eprintln!("sin hora de Binance: {e}");
         tokio::time::sleep(RESPIRO).await;
     }
+    b.apunta_comisiones().await;
     // Un número que se usó y no llegó al disco no se repite, aunque falle la primera lista de órdenes.
     registro.adoptar(&Abiertas::new(), b.ahora())?;
     let origen = Instant::now();
