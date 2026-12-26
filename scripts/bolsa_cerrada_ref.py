@@ -1,7 +1,7 @@
 """La regla de crates/strategy-core/src/bolsa_cerrada.rs escrita aparte, con numpy, sobre datos inventados.
 
-Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md y
-PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md.
+Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
+PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md y PREREGISTRO_EL_FILTRO_DE_WIENER.md.
 """
 
 import numpy as np
@@ -39,21 +39,15 @@ def pesos(cierres, ahora, van, quedan, lleva):
     desvio = antes.std(1)
     z = (antes - antes.mean(1, keepdims=True)) / desvio[:, None]
     n = len(c)
-    valores, u = np.linalg.eigh(z @ z.T / ANTES)
-    k = min(int((valores > (1 + np.sqrt(n / ANTES)) ** 2).sum()), n // 3)
-    u = u[:, n - k :]
     x = (r / desvio[:, None])[:, ANTES:][:, ::-1][:, :ATRAS]
-    x = x - u @ (u.T @ x)
-    s = (x * OLVIDA ** np.arange(x.shape[1])).sum(1)
+    movido = (x * OLVIDA ** np.arange(x.shape[1])).sum(1)
     if quita == 0:
-        x = np.log(ahora / c[:, -1]) / desvio
-        s = s * OLVIDA + x - u @ (u.T @ x)
-    s = np.clip(-s * np.sqrt(1 - OLVIDA**2), -3, 3)
-    s = s - u @ (u.T @ s)
-    w = s / desvio
+        movido = movido * OLVIDA + np.log(ahora / c[:, -1]) / desvio
+    # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
+    w = -np.linalg.solve(z @ z.T / ANTES + np.eye(n), movido) / desvio
     tope = max(TOPE, 1.5 / n)
     queda = 0.75 ** (quita - 1 + lleva) if quita else 1.0
-    return k, np.clip(w / np.abs(w).sum(), -tope, tope) * queda
+    return np.clip(w / np.abs(w).sum(), -tope, tope) * queda
 
 
 if __name__ == "__main__":
@@ -61,5 +55,5 @@ if __name__ == "__main__":
     # Desde la última vela, los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %
     mueve = [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(len(c))]
     for van, quedan, lleva in ((0, 71, 0.25), (30, 41, 0.5), (69, 2, 0.5), (71, 0, 0.5)):
-        k, w = pesos(c, c[:, -1] * mueve, van, quedan, lleva)
-        print(van, quedan, k, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")
+        w = pesos(c, c[:, -1] * mueve, van, quedan, lleva)
+        print(van, quedan, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")

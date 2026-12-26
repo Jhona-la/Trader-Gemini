@@ -3,10 +3,14 @@
 //! De viernes a las 20:00 a domingo a las 20:00 de Nueva York, y en sus fiestas, no hay ningún precio de fuera que
 //! sujete a TSLAUSDT: el índice sale del propio libro del contrato. Lo que uno se aparta entonces de los demás se
 //! devuelve en unas horas. Aquí se compra lo que se ha quedado atrás y se vende lo que se ha pasado, por la misma
-//! cantidad, y se suelta al volver la bolsa. Reglas y pruebas: PREREGISTRO_BOLSA_CERRADA.md y
-//! PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md (Consejo, 25 dic 2026).
+//! cantidad, y se suelta al volver la bolsa. Reglas y pruebas: PREREGISTRO_BOLSA_CERRADA.md,
+//! PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md y PREREGISTRO_EL_FILTRO_DE_WIENER.md (Consejo, 25 dic 2026).
 //!
-//! Dos pasos. [`foto`] mira, al acabar cada hora, qué contratos cuentan, qué se mueve junto y cuánto se ha apartado
+//! Lo que se aparta cada uno es lo que no explican todos los demás a la vez, según cómo se movían juntos antes del
+//! cierre: es el filtro de Wiener, (C + 1)⁻¹ por lo que se ha movido cada uno. Así dos veces NVDA y NVDA se miran entre
+//! sí, y no sólo con el conjunto.
+//!
+//! Dos pasos. [`foto`] mira, al acabar cada hora, qué contratos cuentan, qué se mueve junto y cuánto se ha movido
 //! cada uno. [`Foto::pesos`] le suma lo de la hora en curso con el precio de ahora, y se puede llamar cada minuto sin
 //! pedir una vela más. Decidir cada minuto en vez de cada hora gana casi el triple: 96 puntos básicos por cierre y no
 //! 35, en treinta cierres y operación a operación.
@@ -14,7 +18,6 @@
 //! Sin memoria: la foto sale entera de las últimas [`HORAS`] velas, así que un reinicio no la cambia.
 
 use crate::plazas::fecha;
-use feature_engine::matriz_rmt::modos_comunes;
 
 const HORA_MS: u64 = 3_600_000;
 const DIA_MS: u64 = 24 * HORA_MS;
@@ -35,9 +38,11 @@ const MEMORIA: f64 = 8.0;
 /// Con menos horas de cierre por delante no se abre nada, y cada hora queda esta parte.
 const FRENA: usize = 3;
 const QUEDA: f64 = 0.75;
-/// Ni una señal pasa de aquí, en desviaciones, ni un contrato de esta parte del total.
-const EXTREMO: f64 = 3.0;
+/// Ni un contrato pasa de esta parte del total.
 const TOPE: f64 = 0.05;
+/// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
+/// horas, lo que parece moverse junto es en parte casualidad.
+const SUELO: f64 = 1.0;
 /// Un cambio mayor en una hora es un dato roto.
 const SALTO: f64 = 0.5;
 
@@ -150,12 +155,18 @@ impl Dentro {
     }
 }
 
-/// Quita de `x` lo que se mueve con los demás.
-fn quita_lo_comun(x: &mut [f64], modos: &[Vec<f64>]) {
-    for modo in modos {
-        let junto: f64 = modo.iter().zip(&*x).map(|(m, x)| m * x).sum();
-        x.iter_mut().zip(modo).for_each(|(x, m)| *x -= junto * m);
+/// La inversa de una matriz simétrica definida positiva de `n` por `n`, por filas. No hace falta cambiar filas de sitio.
+fn inversa(mut a: Vec<f64>, n: usize) -> Vec<f64> {
+    for k in 0..n {
+        let pivote = std::mem::replace(&mut a[k * n + k], 1.0);
+        a[k * n..][..n].iter_mut().for_each(|x| *x /= pivote);
+        let fila = a[k * n..][..n].to_vec();
+        for i in (0..n).filter(|i| *i != k) {
+            let veces = std::mem::replace(&mut a[i * n + k], 0.0);
+            (a[i * n..][..n].iter_mut().zip(&fila)).for_each(|(x, f)| *x -= veces * f);
+        }
     }
+    a
 }
 
 /// Un contrato que cuenta en este cierre, con el precio al que acabó la última vela.
@@ -171,9 +182,10 @@ pub struct Foto {
     series: usize,
     acaba_ms: u64,
     contratos: Vec<Contrato>,
-    modos: Vec<Vec<f64>>,
-    /// Lo que se ha apartado cada uno en las horas ya acabadas, en desviaciones. Lo de la última cuenta entero.
-    aparte: Vec<f64>,
+    /// Lleva lo que se ha movido cada uno a lo que se ha apartado de los demás. Por filas.
+    filtro: Vec<f64>,
+    /// Lo que se ha movido cada uno en las horas ya acabadas, en desviaciones. Lo de la última cuenta entero.
+    movido: Vec<f64>,
     /// Horas desde que dejó de abrirse, contando la que empieza.
     quita: usize,
 }
@@ -203,19 +215,16 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
         return None;
     }
     let producto = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
-    let juntos: Vec<f64> = (dentro.iter())
+    let mut juntos: Vec<f64> = (dentro.iter())
         .flat_map(|a| (dentro.iter()).map(|b| producto(&a.antes, &b.antes) / ANTES as f64))
         .collect();
-    let mut modos = modos_comunes(&juntos, n, ANTES as f64).ok()?;
-    modos.truncate(n / 3);
+    juntos.iter_mut().step_by(n + 1).for_each(|x| *x += SUELO);
 
-    let mut aparte = vec![0.0; n];
+    let mut movido = vec![0.0; n];
     for hora in van.saturating_sub(ATRAS)..van {
-        let mut x: Vec<f64> = (dentro.iter())
-            .map(|d| en_desviaciones(cambios[d.i][ANTES + hora], d.desvio))
-            .collect();
-        quita_lo_comun(&mut x, &modos);
-        (aparte.iter_mut().zip(x)).for_each(|(a, x)| *a = *a * olvida() + x);
+        for (m, d) in movido.iter_mut().zip(&dentro) {
+            *m = *m * olvida() + en_desviaciones(cambios[d.i][ANTES + hora], d.desvio);
+        }
     }
     let contratos = (dentro.iter())
         .map(|d| Contrato {
@@ -229,8 +238,8 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
         series: series.len(),
         acaba_ms: vela_ms + HORA_MS,
         contratos,
-        modos,
-        aparte,
+        filtro: inversa(juntos, n),
+        movido,
         quita,
     })
 }
@@ -262,23 +271,27 @@ impl Foto {
         if precios.len() != self.series {
             return None;
         }
-        let mut senal = self.aparte.clone();
+        let mut movido = self.movido.clone();
         let mut queda = 1.0;
         if self.quita == 0 {
-            let mut x: Vec<f64> = (self.contratos.iter())
-                .map(|c| en_desviaciones((precios[c.i] / c.ultimo).ln(), c.desvio))
-                .collect();
-            quita_lo_comun(&mut x, &self.modos);
-            (senal.iter_mut().zip(x)).for_each(|(s, x)| *s = *s * olvida() + x);
+            for (m, c) in movido.iter_mut().zip(&self.contratos) {
+                *m = *m * olvida() + en_desviaciones((precios[c.i] / c.ultimo).ln(), c.desvio);
+            }
         } else {
             let lleva = ahora_ms.saturating_sub(self.acaba_ms) as f64 / HORA_MS as f64;
             queda = QUEDA.powf((self.quita - 1) as f64 + lleva);
         }
-        let escala = (1.0 - olvida().powi(2)).sqrt();
-        (senal.iter_mut()).for_each(|s| *s = (-*s * escala).clamp(-EXTREMO, EXTREMO));
-        quita_lo_comun(&mut senal, &self.modos);
-        let formas: Vec<_> = (self.contratos.iter().zip(senal))
-            .map(|(c, s)| if c.se_opera { s / c.desvio } else { 0.0 })
+        // Se compra lo que se ha quedado por debajo de lo que dicen los demás, y se vende lo que se ha pasado
+        let filas = self.filtro.chunks_exact(self.contratos.len());
+        let formas: Vec<_> = (self.contratos.iter().zip(filas))
+            .map(|(c, fila)| {
+                let aparte: f64 = fila.iter().zip(&movido).map(|(f, m)| f * m).sum();
+                if c.se_opera {
+                    -aparte / c.desvio
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let operan = self.contratos.iter().filter(|c| c.se_opera).count();
         if operan < 6 {
@@ -437,37 +450,37 @@ mod pruebas {
             (
                 0,
                 4,
-                [-0.0625, 0.038808084371, -0.043222241541, 0.050121781721],
-                0.923347255140,
+                [-0.0625, 0.028707249252, -0.033945971623, 0.054662213719],
+                0.902907207689,
             ),
             (
                 30,
                 2,
-                [-0.0625, 0.0625, -0.0625, 0.036482503444],
-                0.889612615358,
+                [-0.0625, 0.0625, -0.057188356631, 0.036794977349],
+                0.912520882181,
             ),
             // Con menos de tres horas por delante no se mira el precio: lo que había, y cada hora queda tres cuartos
             (
                 69,
                 2,
                 [
-                    0.017827141168,
+                    0.020435446678,
                     0.054126587737,
-                    -0.048881125493,
-                    -0.013266656064,
+                    -0.039215760592,
+                    -0.018053422055,
                 ],
-                0.759130005195,
+                0.788479028638,
             ),
             (
                 71,
                 2,
                 [
-                    0.016979564854,
-                    0.022909896516,
-                    -0.007730354499,
-                    0.008435579227,
+                    0.022940970194,
+                    0.021631714022,
+                    -0.003424323429,
+                    0.008940378228,
                 ],
-                0.364755343391,
+                0.385510049276,
             ),
         ] {
             let vela = vispera() + van * HORA_MS;
@@ -519,15 +532,26 @@ mod pruebas {
         precios[i] *= 1.05;
         let w = pesos(&precios);
         assert!(antes[i] > 0.02 && w[i] < -0.02, "{} {}", antes[i], w[i]);
-        // Todos a la vez, y más los que más se mueven con los demás: nada cambia mucho
-        let mut precios = ultimos(&c);
-        for (i, p) in precios.iter_mut().enumerate() {
-            *p *= (0.03 * (1.0 + i as f64 / CONTRATOS_PRUEBA as f64)).exp();
-        }
-        let cambia: f64 = (pesos(&precios).iter().zip(&antes))
-            .map(|(a, b)| (a - b).abs())
-            .sum();
-        assert!(cambia < 0.25, "{cambia}");
+        // Todos a la vez, y más los que más se mueven con los demás: cambia poco. Lo mismo sólo en la mitad, mucho
+        let cambia = |hasta: usize| -> f64 {
+            let mut precios = ultimos(&c);
+            for (i, p) in precios
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| i % 2 < hasta)
+            {
+                *p *= (0.01 * (1.0 + i as f64 / CONTRATOS_PRUEBA as f64)).exp();
+            }
+            (pesos(&precios).iter().zip(&antes))
+                .map(|(a, b)| (a - b).abs())
+                .sum()
+        };
+        assert!(
+            cambia(2) < 0.25 && cambia(1) > 0.9,
+            "{} {}",
+            cambia(2),
+            cambia(1)
+        );
     }
 
     /// Al dar la hora, la foto nueva con el mismo precio dice lo mismo que la vieja: no hay salto.
@@ -549,6 +573,43 @@ mod pruebas {
             .map(|(a, b)| (a - b).abs())
             .sum();
         assert!(salta < 0.12, "{salta}");
+    }
+
+    #[test]
+    fn la_inversa_por_la_matriz_es_uno() {
+        let (n, c) = (CONTRATOS_PRUEBA, inventa());
+        let r: Vec<_> = c.iter().map(|c| cambios(c)).collect();
+        let mut a: Vec<f64> = (0..n * n)
+            .map(|k| {
+                (r[k / n].iter().zip(&r[k % n]))
+                    .map(|(a, b)| a * b * 1e4)
+                    .sum()
+            })
+            .collect();
+        a.iter_mut().step_by(n + 1).for_each(|x| *x += SUELO);
+        let b = inversa(a.clone(), n);
+        for k in 0..n * n {
+            let x: f64 = (0..n).map(|j| a[k / n * n + j] * b[j * n + k % n]).sum();
+            assert!((x - f64::from(k / n == k % n)).abs() < 1e-9, "{k}: {x}");
+        }
+    }
+
+    /// Dos contratos que son casi el mismo: si uno sube y el otro no, se vende uno y se compra el otro, aunque los
+    /// demás no digan nada. Quitando sólo los movimientos más grandes, eso no se veía.
+    #[test]
+    fn el_que_se_separa_de_su_gemelo_se_nota() {
+        let mut c = inventa();
+        c[1] = c[0].iter().map(|x| 2.0 * x).collect();
+        let vela = vispera() + 6 * HORA_MS;
+        let f = retrata(&c, vela, |_| true).unwrap();
+        let pesos = |p: &[f64]| f.pesos(p, vela + HORA_MS + 60_000).unwrap();
+        let antes = pesos(&ultimos(&c));
+        let mut precios = ultimos(&c);
+        precios[0] *= 1.01;
+        let w = pesos(&precios);
+        assert!(w[0] < antes[0] - 0.02 && w[1] > antes[1] + 0.02, "{w:?}");
+        // Los demás apenas cambian
+        assert!((2..CONTRATOS_PRUEBA).all(|i| (w[i] - antes[i]).abs() < 0.03));
     }
 
     #[test]
