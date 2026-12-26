@@ -3100,14 +3100,16 @@ async fn vigilar<B: Bolsa>(
     let mut pulso = tokio::time::interval(Duration::from_millis(cada));
     pulso.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut vuelta: Option<Instant> = None;
+    let mut metas: Option<(u64, bool)> = None;
     loop {
         pulso.tick().await;
-        // Los contratos de bolsa se deciden al empezar cada minuto, y salir ocho segundos tarde se lleva la cuarta parte de
-        // lo que se gana. Mientras toca decidir o hay algo en camino no se espera. Si no, se mira cada tres segundos: el
-        // cupo de peticiones es de los dos motores
+        // Los contratos de bolsa se deciden al empezar cada minuto, y salir diez segundos tarde cuesta entre un 3 y un 7 %
+        // de lo que se gana. En los cinco primeros segundos, mientras toca decidir o hay algo en camino, no se espera. El
+        // resto, pase lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
         let t = b.ahora();
-        let toca = t % MINUTO_MS < 5_000 && objetivo.as_ref().is_some_and(|o| o.toca(t));
-        let descansa = receta.es_bolsa() && envios.is_empty() && !toca;
+        let prisa = t % MINUTO_MS < 5_000
+            && (!envios.is_empty() || objetivo.as_ref().is_some_and(|o| o.toca(t)));
+        let descansa = receta.es_bolsa() && !prisa;
         if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
             continue;
         }
@@ -3285,10 +3287,18 @@ async fn vigilar<B: Bolsa>(
                 Ok(v) => o.al_minuto(&v, inicio),
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
-            if let (Some(r), Some(c)) = (&mut motor.ronda, &cuenta) {
+        }
+        // Otras metas sólo con otros precios, o cuando los que hay se hacen viejos: cada vez que se ponen, las órdenes se
+        // pueden mover
+        let va = (objetivo.as_ref())
+            .and_then(|o| Some((o.vivo.as_ref()?.minuto, o.abre(ahora / MINUTO_MS))));
+        if va != metas {
+            if let (Some((_, abre)), Some(o), Some(r), Some(c)) =
+                (va, &objetivo, &mut motor.ronda, &cuenta)
+            {
                 let capital = reparto::parte_cartera(c.patrimonio);
-                let abre = o.abre(ahora / MINUTO_MS);
                 r.mueve(&o.pesos, capital * motor.tamano, abre);
+                metas = va;
             }
         }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);

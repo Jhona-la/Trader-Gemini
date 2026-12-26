@@ -426,14 +426,30 @@ mod pruebas {
         assert!(b.pedidas.lock().unwrap().is_empty());
     }
 
-    /// La misma feria con el reloj de la prueba. Apunta a qué hora se le pide cada cosa, y una orden se queda en el libro
+    /// Lo que deja de contestar entre el minuto tres y el ocho.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Falla {
+        Nada,
+        Precios,
+        Preguntas,
+    }
+
+    /// La misma feria con el reloj de la prueba. Apunta qué se le pide y a qué hora, y una orden se queda en el libro
     /// hasta que se quita.
     struct Puntual {
         feria: Feria,
+        falla: Falla,
         empieza: tokio::time::Instant,
         precios: Mutex<Vec<u64>>,
-        ordenes: Mutex<Vec<u64>>,
-        lecturas: AtomicU64,
+        puestas: Mutex<Vec<u64>>,
+        quitadas: Mutex<Mapa<Vec<u64>>>,
+        lecturas: Mutex<Vec<u64>>,
+    }
+
+    impl Puntual {
+        fn falla(&self, que: Falla) -> bool {
+            self.falla == que && (3..8).contains(&((self.ahora() - T) / MINUTO_MS))
+        }
     }
 
     impl Bolsa for Puntual {
@@ -444,7 +460,12 @@ mod pruebas {
             self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
             match dato {
                 Dato::Hora => return Ok(Value::Null),
-                Dato::Precios => self.precios.lock().unwrap().push(self.ahora()),
+                Dato::Precios => {
+                    self.precios.lock().unwrap().push(self.ahora());
+                    if self.falla(Falla::Precios) {
+                        return Err("HTTP 503".into());
+                    }
+                }
                 _ => {}
             }
             self.feria.datos(dato).await
@@ -453,7 +474,7 @@ mod pruebas {
             catalogo(&info())
         }
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
-            self.lecturas.fetch_add(1, Ordering::Relaxed);
+            self.lecturas.lock().unwrap().push(self.ahora());
             tokio::time::sleep(Duration::from_millis(100)).await;
             Ok(Cuenta {
                 patrimonio: 1e5,
@@ -468,30 +489,38 @@ mod pruebas {
             Ok(())
         }
         async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
-            let pone = p.metodo == Metodo::Post;
-            if pone {
-                self.ordenes.lock().unwrap().push(self.ahora());
-            }
+            let t = self.ahora();
             tokio::time::sleep(Duration::from_millis(100)).await;
+            match p.metodo {
+                Metodo::Post => self.puestas.lock().unwrap().push(t),
+                Metodo::Delete => (self.quitadas.lock().unwrap())
+                    .entry(p.simbolo.clone())
+                    .or_default()
+                    .push(t / MINUTO_MS),
+                _ if self.falla(Falla::Preguntas) => return Err("HTTP 503".into()),
+                _ => {}
+            }
             Ok(Respuesta::Parte {
                 llenado: 0.0,
-                sigue: pone,
+                sigue: p.metodo != Metodo::Delete,
             })
         }
     }
 
-    /// Los precios se piden al empezar el minuto, lo que cambia sale en ese segundo o en el siguiente, y no se gasta el
-    /// cupo del otro motor.
-    #[tokio::test(start_paused = true)]
-    async fn cada_minuto_se_decide_nada_mas_empezar() {
+    /// Diez minutos de cierre con el motor entero.
+    async fn diez_minutos(falla: Falla) -> Arc<Puntual> {
         let b = Arc::new(Puntual {
             feria: feria(None),
+            falla,
             empieza: tokio::time::Instant::now(),
             precios: Mutex::default(),
-            ordenes: Mutex::default(),
-            lecturas: AtomicU64::new(0),
+            puestas: Mutex::default(),
+            quitadas: Mutex::default(),
+            lecturas: Mutex::default(),
         });
-        let carpeta = std::env::temp_dir().join(format!("cerrada_puntual_{}", std::process::id()));
+        static VEZ: AtomicU64 = AtomicU64::new(0);
+        let (yo, vez) = (std::process::id(), VEZ.fetch_add(1, Ordering::Relaxed));
+        let carpeta = std::env::temp_dir().join(format!("cerrada_puntual_{yo}_{vez}"));
         std::fs::create_dir_all(&carpeta).unwrap();
         let config = Configuracion {
             activa: true,
@@ -505,24 +534,52 @@ mod pruebas {
         let fin = vigilar(Arc::clone(&b), Receta::Bolsa(0.05), registro, config).await;
         std::fs::remove_dir_all(&carpeta).unwrap();
         fin.unwrap();
-        let en_su_minuto = |v: &Mutex<Vec<u64>>| {
+        b
+    }
+
+    /// Cuántas veces en cada minuto entero.
+    fn por_minuto(v: &[u64]) -> Vec<usize> {
+        let en = |m: u64| (v.iter().filter(|t| **t / MINUTO_MS == m)).count();
+        (1..10).map(|m| en(T / MINUTO_MS + m)).collect()
+    }
+
+    /// Los precios se piden al empezar el minuto y lo que cambia sale en ese mismo segundo.
+    #[tokio::test(start_paused = true)]
+    async fn cada_minuto_se_decide_nada_mas_empezar() {
+        let b = diez_minutos(Falla::Nada).await;
+        let segundos = |v: &Mutex<Vec<u64>>| {
             (v.lock().unwrap().iter())
                 .filter(|t| **t >= T + 2 * MINUTO_MS)
                 .map(|t| t % MINUTO_MS)
                 .collect::<Vec<_>>()
         };
-        let (precios, ordenes) = (en_su_minuto(&b.precios), en_su_minuto(&b.ordenes));
+        let (precios, puestas) = (segundos(&b.precios), segundos(&b.puestas));
         assert!(
             precios.len() >= 8 && precios.iter().all(|t| *t < 300),
             "{precios:?}"
         );
         assert!(
-            ordenes.len() > 8 && ordenes.iter().all(|t| *t < 1_000),
-            "{ordenes:?}"
+            puestas.len() > 8 && puestas.iter().all(|t| *t < 1_000),
+            "{puestas:?}"
         );
-        // Veinte por minuto cuando no pasa nada, y unas pocas más al decidir
-        let lecturas = b.lecturas.load(Ordering::Relaxed);
-        assert!((200..300).contains(&lecturas), "{lecturas}");
+    }
+
+    /// El caso que debe fallar: Binance deja de contestar, y el motor da vueltas sin parar, le quita el turno al de las
+    /// monedas, o pone y quita la misma orden cada segundo.
+    #[tokio::test(start_paused = true)]
+    async fn cuando_algo_no_contesta_no_se_gasta_el_cupo() {
+        for falla in [Falla::Nada, Falla::Precios, Falla::Preguntas] {
+            let b = diez_minutos(falla).await;
+            let lecturas = por_minuto(&b.lecturas.lock().unwrap());
+            let quien = falla as u8;
+            assert!(
+                lecturas.iter().all(|n| (19..=40).contains(n)),
+                "{quien}: {lecturas:?}"
+            );
+            for (s, m) in b.quitadas.lock().unwrap().iter() {
+                assert!(m.windows(2).all(|m| m[0] != m[1]), "{quien}: {s} {m:?}");
+            }
+        }
     }
 
     /// El mayor susto visto, una mitad más grande y en contra, no se lleva la décima parte de la cuenta.
