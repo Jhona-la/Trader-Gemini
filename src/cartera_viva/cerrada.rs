@@ -121,7 +121,15 @@ pub(super) struct Vivo {
 impl Vivo {
     /// ¿Toca volver a mirar los precios?
     pub(super) fn toca(&self, ahora: u64) -> bool {
-        self.mirado / self.ajustes.cada != ahora / self.ajustes.cada
+        self.mirado / self.cada() != ahora / self.cada()
+    }
+
+    /// Cada cuánto se decide, en milisegundos. Con la bolsa abierta, cada minuto: así aprendió y así se midió.
+    pub(super) fn cada(&self) -> u64 {
+        match self.regla {
+            Regla::Cerrada(_) => self.ajustes.cada,
+            Regla::Abierta(..) => MINUTO_MS,
+        }
     }
 
     /// ¿Se decide con la bolsa abierta? Entonces hace falta mirar más cosas.

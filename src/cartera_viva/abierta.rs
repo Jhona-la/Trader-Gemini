@@ -403,6 +403,7 @@ mod pruebas {
     fn con_semana() -> Ajustes {
         Ajustes {
             semana: Some(sabe()),
+            cada: 15_000,
             ..Default::default()
         }
     }
@@ -458,6 +459,8 @@ mod pruebas {
         o.al_minuto(&mirada, b.ahora(), &nada, &reglas, &mut memoria);
         assert_eq!(puestos(&o), [("C03USDT", 0.05), ("C04USDT", -0.05)]);
         assert!(b.han_pedido().is_empty() && !o.toca(b.ahora()));
+        // Aunque con la bolsa cerrada se decida cada cuarto de minuto, aquí no
+        assert!(!o.toca(b.ahora() + 45_000) && o.toca(b.ahora() + MINUTO_MS));
         // Sin el índice no se sabe nada nuevo: se queda como estaba
         let sin = Mirada::pide(&b, false).await.unwrap();
         o.al_minuto(&sin, b.ahora(), &nada, &reglas, &mut memoria);

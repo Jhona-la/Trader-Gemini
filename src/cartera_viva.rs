@@ -3345,7 +3345,9 @@ async fn vigilar<B: Bolsa>(
         // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
         let t = b.ahora();
         let toca = !sin_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
-        let prisa = t % receta.cada() < receta.cada() / 12 && (!envios.is_empty() || toca);
+        let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
+        let cada = vivo.map_or(receta.cada(), cerrada::Vivo::cada);
+        let prisa = t % cada < cada / 12 && (!envios.is_empty() || toca);
         let descansa = receta.es_bolsa() && !prisa;
         if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
             continue;
