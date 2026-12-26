@@ -426,6 +426,105 @@ mod pruebas {
         assert!(b.pedidas.lock().unwrap().is_empty());
     }
 
+    /// La misma feria con el reloj de la prueba. Apunta a qué hora se le pide cada cosa, y una orden se queda en el libro
+    /// hasta que se quita.
+    struct Puntual {
+        feria: Feria,
+        empieza: tokio::time::Instant,
+        precios: Mutex<Vec<u64>>,
+        ordenes: Mutex<Vec<u64>>,
+        lecturas: AtomicU64,
+    }
+
+    impl Bolsa for Puntual {
+        fn ahora(&self) -> u64 {
+            T + 20_000 + self.empieza.elapsed().as_millis() as u64
+        }
+        async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+            self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
+            match dato {
+                Dato::Hora => return Ok(Value::Null),
+                Dato::Precios => self.precios.lock().unwrap().push(self.ahora()),
+                _ => {}
+            }
+            self.feria.datos(dato).await
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            catalogo(&info())
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.lecturas.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(Cuenta {
+                patrimonio: 1e5,
+                posiciones: Mapa::new(),
+                dobles: false,
+            })
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            let pone = p.metodo == Metodo::Post;
+            if pone {
+                self.ordenes.lock().unwrap().push(self.ahora());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: pone,
+            })
+        }
+    }
+
+    /// Los precios se piden al empezar el minuto, lo que cambia sale en ese segundo o en el siguiente, y no se gasta el
+    /// cupo del otro motor.
+    #[tokio::test(start_paused = true)]
+    async fn cada_minuto_se_decide_nada_mas_empezar() {
+        let b = Arc::new(Puntual {
+            feria: feria(None),
+            empieza: tokio::time::Instant::now(),
+            precios: Mutex::default(),
+            ordenes: Mutex::default(),
+            lecturas: AtomicU64::new(0),
+        });
+        let carpeta = std::env::temp_dir().join(format!("cerrada_puntual_{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let config = Configuracion {
+            activa: true,
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T + 10 * MINUTO_MS),
+            referencia: Some((dia_utc(T), 1e5)),
+            ..Default::default()
+        };
+        let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(0.05), registro, config).await;
+        std::fs::remove_dir_all(&carpeta).unwrap();
+        fin.unwrap();
+        let en_su_minuto = |v: &Mutex<Vec<u64>>| {
+            (v.lock().unwrap().iter())
+                .filter(|t| **t >= T + 2 * MINUTO_MS)
+                .map(|t| t % MINUTO_MS)
+                .collect::<Vec<_>>()
+        };
+        let (precios, ordenes) = (en_su_minuto(&b.precios), en_su_minuto(&b.ordenes));
+        assert!(
+            precios.len() >= 8 && precios.iter().all(|t| *t < 300),
+            "{precios:?}"
+        );
+        assert!(
+            ordenes.len() > 8 && ordenes.iter().all(|t| *t < 1_000),
+            "{ordenes:?}"
+        );
+        // Veinte por minuto cuando no pasa nada, y unas pocas más al decidir
+        let lecturas = b.lecturas.load(Ordering::Relaxed);
+        assert!((200..300).contains(&lecturas), "{lecturas}");
+    }
+
     /// El mayor susto visto, una mitad más grande y en contra, no se lleva la décima parte de la cuenta.
     #[test]
     fn el_tope_aguanta_un_susto() {
