@@ -426,7 +426,7 @@ mod pruebas {
         assert!(b.pedidas.lock().unwrap().is_empty());
     }
 
-    /// Lo que deja de contestar entre el minuto tres y el ocho.
+    /// Lo que deja de contestar entre el minuto tres y el nueve.
     #[derive(Clone, Copy, PartialEq)]
     enum Falla {
         Nada,
@@ -444,11 +444,12 @@ mod pruebas {
         puestas: Mutex<Vec<u64>>,
         quitadas: Mutex<Mapa<Vec<u64>>>,
         lecturas: Mutex<Vec<u64>>,
+        calladas: Mutex<Vec<u64>>,
     }
 
     impl Puntual {
         fn falla(&self, que: Falla) -> bool {
-            self.falla == que && (3..8).contains(&((self.ahora() - T) / MINUTO_MS))
+            self.falla == que && (3..9).contains(&((self.ahora() - T) / MINUTO_MS))
         }
     }
 
@@ -497,7 +498,10 @@ mod pruebas {
                     .entry(p.simbolo.clone())
                     .or_default()
                     .push(t / MINUTO_MS),
-                _ if self.falla(Falla::Preguntas) => return Err("HTTP 503".into()),
+                _ if self.falla(Falla::Preguntas) => {
+                    self.calladas.lock().unwrap().push(t);
+                    return Err("HTTP 503".into());
+                }
                 _ => {}
             }
             Ok(Respuesta::Parte {
@@ -517,6 +521,7 @@ mod pruebas {
             puestas: Mutex::default(),
             quitadas: Mutex::default(),
             lecturas: Mutex::default(),
+            calladas: Mutex::default(),
         });
         static VEZ: AtomicU64 = AtomicU64::new(0);
         let (yo, vez) = (std::process::id(), VEZ.fetch_add(1, Ordering::Relaxed));
@@ -579,6 +584,18 @@ mod pruebas {
             for (s, m) in b.quitadas.lock().unwrap().iter() {
                 assert!(m.windows(2).all(|m| m[0] != m[1]), "{quien}: {s} {m:?}");
             }
+            let puestas = por_minuto(&b.puestas.lock().unwrap());
+            let calladas = por_minuto(&b.calladas.lock().unwrap());
+            let bien = match falla {
+                Falla::Nada => puestas.iter().all(|n| *n > 0),
+                // A los cinco minutos sin precios ya no se abre nada. Cuando vuelven, sí
+                Falla::Precios => puestas[7] == 0 && puestas[8] > 0,
+                // Cada orden pregunta como mucho cada cinco segundos
+                Falla::Preguntas => calladas[3..8]
+                    .iter()
+                    .all(|n| (1..=MAX_ENVIOS * 12).contains(n)),
+            };
+            assert!(bien, "{quien}: {puestas:?} {calladas:?}");
         }
     }
 
