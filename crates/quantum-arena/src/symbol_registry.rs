@@ -2,7 +2,7 @@ use arc_swap::ArcSwap;
 use lazy_static::lazy_static;
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SymbolSpec {
     pub symbol: String,
     pub step_size: f64,

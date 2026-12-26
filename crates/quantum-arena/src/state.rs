@@ -938,7 +938,7 @@ pub struct GlobalArena {
 }
 
 /// Capacidad F2 en USDT equivalentes y testigos de la misma publicación.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MargenCarteraPublicado {
     pub disponible: f64,
     pub corte_ms: u64,
@@ -978,6 +978,7 @@ impl GlobalArena {
             }
         }
     }
+    pub fn margen_para_cinta(&self) -> Option<MargenCarteraPublicado> { *self.margen_cartera.try_lock().ok()? }
 
     pub fn publicar_margen_cartera(&self, margen: Option<MargenCarteraPublicado>) {
         let mut actual = self

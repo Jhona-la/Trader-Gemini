@@ -26,7 +26,7 @@ impl RecargaGenoma {
     pub const fn para(contexto: OutcomeContext) -> Self {
         match contexto {
             OutcomeContext::ExchangeLocalEstimate => Self::DesdeAlmacen,
-            OutcomeContext::IsolatedSimulation => Self::Fija,
+            OutcomeContext::IsolatedSimulation | OutcomeContext::Reproduccion => Self::Fija,
         }
     }
 

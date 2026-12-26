@@ -280,7 +280,7 @@ impl DriftAuditor {
 
 /// Un resultado por evento admitido, incluso si el motor no cerró nada.
 /// Tasas maker y taker de la moneda, piso de deslizamiento y mediana del RTT en ms.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PasoControl {
     pub evento: u64,
     pub capital: f64,

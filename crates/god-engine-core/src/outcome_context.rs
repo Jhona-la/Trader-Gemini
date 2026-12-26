@@ -11,6 +11,7 @@ pub enum OutcomeContext {
     /// minimum eligibility condition, NOT evidence that the exit was filled.
     /// Full settlement attribution still belongs to an execution ledger.
     ExchangeLocalEstimate,
+    Reproduccion, // exige confirmación local, sin publicación compartida
 }
 
 impl OutcomeContext {

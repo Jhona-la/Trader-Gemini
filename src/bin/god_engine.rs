@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
 use audit_engine::drift_auditor::{DictamenControl, DriftAuditor, PasoControl, VentanaControl};
+use quantum_engine::cinta_bot::{EventoControl, Grabador};
 use god_engine_core::orchestrator::PhaseOrchestrator;
 
 use execution_engine::executor::{ActivePosition, ExecutionProvider};
@@ -8264,6 +8265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut ordinal_parejo = u64::from(seguimiento_bot.ocupadas != 0);
         let mut epoca_pareja = (estado_cola.descartados(), quantum_arena::symbol_registry::generacion(), shadow_forest.generacion_base);
+        let mut cinta;
         let hilo_parejo = {
             let registro = Arc::clone(&engine_real.arena.registry);
             for clave in ["drift_control_parejo_pct", "drift_control_parejo_aviso"] {
@@ -8271,8 +8273,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let genoma = shadow_forest.genomes[0].clone();
             let mut historia = historical_klines;
-            let velas = symbols_clone.iter().take(quantum_arena::state::MAX_COINS)
+            let velas: Vec<Vec<[f64; 5]>> = symbols_clone.iter().take(quantum_arena::state::MAX_COINS)
                 .map(|s| historia.remove(s).unwrap_or_default()).collect();
+            cinta = Grabador::abrir(contexto_arranque.perfil(), &engine_real, &initial_genome,
+                initial_capital, &symbols_clone, &velas, sha256_del_ejecutable);
             std::thread::Builder::new()
                 .name("control-parejo".into())
                 .stack_size(32 * 1024 * 1024)
@@ -8470,6 +8474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .last_ws_reconexion_srv_ms
                     .store(now_reconn_ms, Ordering::Relaxed);
                 engine_real.reset_engines();
+                if let Some(c) = &mut cinta { c.reiniciar(); }
                 ordinal_parejo = ordinal_parejo.wrapping_add(1);
                 // CERT-M1-H02: resetear el guard de secuencia del libro —
                 // sin esto, cada símbolo descartaba hasta 50 mensajes depth
@@ -9015,28 +9020,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 engine_real.puerta_libro = Some(Comparacion::nueva(puerta_activa, libro.leer(ms_libro)));
-                let emissions = engine_real.process_event_multi(
-                    coin_id, is_trade, is_kline_closed, is_depth,
-                    current_price, qty, dbp, dap, eff_dbq, eff_daq,
-                    depth_obi, depth_micro_div, event_time as u64, latency_panic, &omni_features_hot,
-                    is_buyer_maker,
-                );
-                if let Some(comparacion) = engine_real.puerta_libro.take() {
-                    comparacion.registrar(parsed_sym, ms_libro);
-                }
-                let mut entry_orders = emissions.entries;
-                let closed_order = emissions.closed_order;
-
-                let mut bot = seguimiento_bot.registrar(
-                    &engine_real, coin_id, ordinal_parejo, antes_parejo, closed_order,
-                );
-                bot.completo &= quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym)
-                    && epoca.0 == estado_cola.descartados()
-                    && origen_financiacion_ms == engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire)
-                    && financiacion.to_bits() == engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed).to_bits()
-                    && epoca.1 == quantum_arena::symbol_registry::generacion();
-                if !engine_real.arena.panic_memory_dump.load(Ordering::Relaxed) {
-                    let _ = tx_parejo.try_send(EventoControl {
+                let decidir = |engine_real: &mut god_engine_core::GodEngineCore| {
+                    let emissions = engine_real.process_event_multi(
+                        coin_id, is_trade, is_kline_closed, is_depth, current_price, qty, dbp, dap,
+                        eff_dbq, eff_daq, depth_obi, depth_micro_div, event_time as u64,
+                        latency_panic, &omni_features_hot, is_buyer_maker);
+                    if let Some(c) = engine_real.puerta_libro.take() { c.registrar(parsed_sym, ms_libro); }
+                    let mut bot = seguimiento_bot.registrar(engine_real, coin_id, ordinal_parejo,
+                        antes_parejo, emissions.closed_order);
+                    bot.completo &= quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym)
+                        && epoca.0 == estado_cola.descartados()
+                        && origen_financiacion_ms == engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire)
+                        && financiacion.to_bits() == engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed).to_bits()
+                        && epoca.1 == quantum_arena::symbol_registry::generacion();
+                    (emissions, EventoControl {
                         bot,
                         mercado: quantum_arena::TickEvent {
                             coin_id, timestamp: event_time as u64, bid_price: dbp, ask_price: dap,
@@ -9050,7 +9047,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rasgos: omni_features_hot,
                         operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
                         panico_latencia: latency_panic, comprador_pasivo: is_buyer_maker,
-                    });
+                    })
+                };
+                let (emissions, evento) = match &mut cinta {
+                    Some(c) => c.llamar(&mut engine_real, coin_id, decidir),
+                    None => decidir(&mut engine_real),
+                };
+                let mut entry_orders = emissions.entries;
+                let closed_order = emissions.closed_order;
+                if !engine_real.arena.panic_memory_dump.load(Ordering::Relaxed) {
+                    let _ = tx_parejo.try_send(evento);
                 }
 
                 // L-0 + X-018 (REHAB-6): los 10 universos sombra con omni real
@@ -11321,6 +11327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
                 }
             }
+            if let Some(c) = cinta { c.cerrar(); }
             // El último envío perdido también invalida, aunque no llegue otro evento.
             if let Ok(hilo) = hilo_parejo {
                 if hilo.join().ok() != Some(ordinal_parejo) {
@@ -11814,27 +11821,6 @@ fn ranuras_abiertas(
 
 type RanurasControl = [Option<u64>; audit_engine::trajectory_auditor::RANURAS];
 
-// Una fila por llamada al núcleo, nunca por mensaje WS ni sólo por cierre.
-struct EventoControl {
-    bot: PasoControl,
-    mercado: quantum_arena::TickEvent,
-    generacion_simbolos: u64,
-    edad_macro_ms: f64,
-    latencia_ws_ms: u64,
-    financiacion: f64,
-    origen_financiacion_ms: u64,
-    precio: f64,
-    cantidad: f64,
-    desequilibrio: f64,
-    divergencia_micro: f64,
-    rasgos: [f64; 54],
-    operacion: bool,
-    vela_cerrada: bool,
-    profundidad: bool,
-    panico_latencia: bool,
-    comprador_pasivo: bool,
-}
-
 struct AntesControl {
     capital: f64,
     costes: Option<[f64; 4]>,
@@ -11982,49 +11968,13 @@ fn medir_control(
         }
         let misma_moneda = e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
         let costes = e.bot.costes_validos();
-        let control = if let Some([maker, taker, piso, latencia]) = costes.filter(|_| misma_moneda)
-        {
-            config.live_maker_fee.store(maker, Ordering::Relaxed);
-            config.live_taker_fee.store(taker, Ordering::Relaxed);
-            config.base_slippage_floor.store(piso, Ordering::Relaxed);
-            config.latency_penalty_ms.store(latencia, Ordering::Relaxed);
-            motor
-                .arena
-                .last_ws_latency_ms
-                .store(e.latencia_ws_ms, Ordering::Relaxed);
-            let moneda = &motor.arena.coins[i];
-            moneda
-                .funding_rate_next
-                .store(e.financiacion, Ordering::Relaxed);
-            moneda
-                .funding_rate_ts_ms
-                .store(e.origen_financiacion_ms, Ordering::Release);
-            motor
-                .arena
-                .registry
-                .set("macro_staleness_ms", e.edad_macro_ms);
+        let control = if let Some(tasas) = costes.filter(|_| misma_moneda) {
+            e.preparar(&motor.arena, tasas);
             if e.profundidad && !e.operacion {
                 motor.arena.update_l2_depth(i, m.bid_qty, m.ask_qty);
             }
             let antes = AntesControl::leer(&motor.arena, i, ranuras_abiertas(&motor.arena, i));
-            let emisiones = motor.process_event_multi(
-                i,
-                e.operacion,
-                e.vela_cerrada,
-                e.profundidad,
-                e.precio,
-                e.cantidad,
-                m.bid_price,
-                m.ask_price,
-                m.bid_qty,
-                m.ask_qty,
-                e.desequilibrio,
-                e.divergencia_micro,
-                m.timestamp,
-                e.panico_latencia,
-                &e.rasgos,
-                e.comprador_pasivo,
-            );
+            let emisiones = e.procesar(&mut motor);
             let mut paso = seguimiento.registrar(&motor, i, ultimo, antes, emisiones.closed_order);
             paso.completo &= e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
             paso
@@ -12705,7 +12655,7 @@ mod tests {
             .unwrap()
             .1;
         let antes_del_muestreo = evento.split_once("if msg_count % 10 == 0").unwrap().0;
-        assert!(antes_del_muestreo.contains("tx_parejo.try_send(EventoControl"));
+        assert!(antes_del_muestreo.contains("tx_parejo.try_send(evento)"));
         assert_eq!(produccion.matches("drift_recovery.observe_at(").count(), 1);
         let contabilidad = produccion
             .split_once("let audit = drift_auditor.centinela_contable(real_pnl_pct);")

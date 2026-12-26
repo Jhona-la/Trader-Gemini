@@ -2547,6 +2547,12 @@ impl GodEngineCore {
         })
     }
 
+    pub fn exigir_confirmacion_en_cinta(&mut self) { self.outcome_context = outcome_context::OutcomeContext::Reproduccion; }
+    pub fn precio_cierre_para_cinta(&self, i: usize) -> Option<f64> { Some(self.local_close_accounting.get(i)?.as_ref()?.0.exit_price) }
+    pub fn liquidacion_para_cinta(&self, i: usize) -> Option<liquidation_feed::LiquidationState> { self.liquidation_states.get(i)?.clone() }
+    pub fn reponer_liquidacion(&mut self, i: usize, estado: Option<liquidation_feed::LiquidationState>) {
+        if let Some(slot) = self.liquidation_states.get_mut(i) { *slot = estado; }
+    }
     /// Consume this tick's local accounting without reconstructing fees at current rates.
     pub fn take_local_close_accounting(
         &mut self,

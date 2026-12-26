@@ -1,4 +1,5 @@
 pub mod cartera_viva;
+pub mod cinta_bot;
 pub mod forest_l2_adapter;
 // DEMO-A: contrato de arranque del perfil explicito (contexto sellado del proceso).
 pub mod arranque_entorno;

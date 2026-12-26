@@ -31,6 +31,14 @@ pub struct NanoForest {
     required_features: usize,
 }
 
+impl Serialize for NanoForest {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.data.serialize(s) }
+}
+impl<'de> Deserialize<'de> for NanoForest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::from_data(NanoForestData::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
 impl NanoForest {
     /// B3.9-aud — el contrato de dimensión aplica a TODA construcción, no
     /// sólo a `load_model`: `from_data` es la vía de tests y de trainers

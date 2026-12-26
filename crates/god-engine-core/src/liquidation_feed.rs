@@ -67,7 +67,7 @@ pub fn severity_from_notional(notional_usd: f64) -> f64 {
 }
 
 /// Reported UM execution snapshot, not an incremental fill or complete market tape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiquidationObservation {
     pub symbol: String,
     pub event_time_ms: u64,
@@ -102,7 +102,7 @@ pub enum ObservationUpdate {
 /// Decaying MAX envelope of reported snapshot scores. Never sums cumulative z.
 /// x(t)=max_i s_i exp(-lambda*(t-E_i)); E is the exchange observation time.
 /// It is a heuristic pressure score, not probability, intensity or total volume.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LiquidationState {
     latest: LiquidationObservation,
     peak: f64,
