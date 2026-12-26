@@ -312,9 +312,11 @@ pub(super) async fn calcular(
             regla::Serie {
                 cierre: &v.cierre,
                 dinero: &v.dinero,
+                // Al que ya se lleva no se le echa una hora entera porque en este momento no se vea bien su libro
                 se_opera: cotiza
                     && !han_vuelto.contains(s.as_str())
-                    && libros.get(*s).is_some_and(|l| l.creible(real)),
+                    && (cuenta.posiciones.contains_key(*s)
+                        || libros.get(*s).is_some_and(|l| l.creible(real))),
             }
         })
         .collect();
@@ -487,6 +489,14 @@ mod pruebas {
         // Los diez, menos el que en Testnet vale otra cosa. También los que ahora no se quieren
         assert_eq!(o.pesos.len(), 9);
         assert!(o.pesos.keys().all(|s| reglas.contains_key(s)) && !o.pesos.contains_key("C03USDT"));
+        // Si ya se lleva, sigue contando
+        let suyo = Cuenta {
+            posiciones: Mapa::from([("C03USDT".into(), 1.0)]),
+            ..de_sobra()
+        };
+        let mut otra = Memoria::default();
+        let con_el = calcular(&b, &reglas, hora(&b), &SIEMPRE, &suyo, &mut otra).await;
+        assert!(con_el.unwrap().pesos.contains_key("C03USDT"));
         assert!(o.pesos.values().any(|p| p.0 == 0.05) && o.pesos.values().any(|p| p.0 == -0.05));
         assert_eq!(o.costes.len(), 9);
 

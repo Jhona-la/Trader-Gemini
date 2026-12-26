@@ -146,6 +146,8 @@ def nota(datos, x):
             mayor = x[fila, arbol["medida"][i[fila]]] > arbol["corte"][i[fila]]
             i[fila] = arbol["hijos"][i[fila], mayor.astype(int)]
         suma = suma + arbol["valor"][i].astype("f8")
+    if donde != len(datos):
+        sys.exit("sobran bytes en lo escrito")
     return base + suma
 
 
