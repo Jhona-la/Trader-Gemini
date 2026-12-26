@@ -13,6 +13,10 @@ const HOST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../src/bin/god_engine.rs"
 ));
+const CINTA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src/cinta_bot.rs"
+));
 
 fn streams_de(url: &str) -> Vec<&str> {
     url.split_once("?streams=")
@@ -87,13 +91,22 @@ fn i1b_solo_los_eventos_publicos_escriben_la_salud_del_feed() {
     assert!(reconexion.contains(
         ".last_ws_latency_ms.store(ifventana_rtt_min{u64::MAX}else{0},Ordering::Relaxed);"
     ));
-    // El control reproduce la latencia en su propia arena. Las dos
-    // escrituras del host siguen siendo las comprobadas arriba.
+    // El control y la cinta reproducen la latencia en su propia arena, con la
+    // misma función. Las dos escrituras del host siguen siendo las de arriba.
     let (host, control) = compacto.split_once("fnmedir_control(").unwrap();
     assert_eq!(host.matches(edad_total).count(), 2);
-    assert_eq!(control.matches(edad_total).count(), 1);
-    assert!(control
-        .contains("motor.arena.last_ws_latency_ms.store(e.latencia_ws_ms,Ordering::Relaxed);"));
+    assert_eq!(control.matches(edad_total).count(), 0);
+    assert!(control.contains("e.preparar(&motor.arena,tasas);"));
+    let cinta: String = CINTA.split_whitespace().collect();
+    let preparar = cinta
+        .split_once("pubfnpreparar(&self,a:&GlobalArena,")
+        .unwrap()
+        .1
+        .split_once("pubfnprocesar(")
+        .unwrap()
+        .0;
+    assert!(preparar.contains("a.last_ws_latency_ms.store(self.latencia_ws_ms,Relaxed);"));
+    assert_eq!(cinta.matches(edad_total).count(), 1);
 
     let cuerpo = compacto
         .split_once("letmuestra_publica=ifevent_time>0&&es_publico{")

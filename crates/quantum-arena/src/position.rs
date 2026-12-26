@@ -822,7 +822,7 @@ impl Position {
 /// Vista coherente de una posición en un instante. Producida por
 /// `Position::snapshot()`; nunca contiene una mezcla de dos ocupantes del
 /// mismo slot (D-659).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct PositionSnapshot {
     pub generation: u64,
     pub is_long: bool,

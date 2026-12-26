@@ -24,7 +24,7 @@ struct Operacion {
     lado: usize,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Flujo {
     baja: f64,
     retirada: f64,
@@ -36,7 +36,7 @@ struct Muestra {
     flujo: [Option<Flujo>; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Lectura {
     ms: u64,
     medio: f64,
@@ -401,6 +401,9 @@ pub struct Comparacion {
 }
 
 impl Comparacion {
+    pub fn entrada(&self) -> (bool, Option<Lectura>) {
+        (self.activa, self.lectura)
+    }
     pub fn nueva(activa: bool, lectura: Option<Lectura>) -> Self {
         Self {
             activa,

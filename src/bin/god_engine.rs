@@ -10,6 +10,7 @@ use tokio::time::{sleep, Duration};
 
 use audit_engine::drift_auditor::{DictamenControl, DriftAuditor, PasoControl, VentanaControl};
 use god_engine_core::orchestrator::PhaseOrchestrator;
+use quantum_engine::cinta_bot::{EventoControl, Grabador};
 
 use execution_engine::executor::{ActivePosition, ExecutionProvider};
 mod cartera_f1_control;
@@ -3262,6 +3263,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
+    let cuenta_papel = match contexto_arranque.cuenta_papel(|k| std::env::var(k).ok()) {
+        Ok(cuenta) => cuenta,
+        Err(motivo) => {
+            eprintln!(
+                "{} {motivo}",
+                quantum_engine::arranque_entorno::PREFIJO_RECHAZO
+            );
+            std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
+        }
+    };
+    let privada = cuenta_papel.is_none();
     // Lo que el `.env` trae y NO esta en la lista blanca del perfil se ignora: una linea de
     // registro por nombre, nunca el valor.
     for nombre in &evaluacion_entorno.ignoradas {
@@ -3284,7 +3296,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Hay una cartera en marcha en este equipo: se para, o se reparten las monedas con TG_MONEDAS_BOT".into());
     }
     let (fase_cartera, linea_fase_cartera) = FaseCartera::de_arranque(
-        std::env::var_os("CARTERA_FASE").as_deref(),
+        std::env::var_os("CARTERA_FASE")
+            .as_deref()
+            .filter(|_| privada),
         contexto_arranque.testnet(),
     );
     // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
@@ -3812,7 +3826,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let puente_cuenta = Arc::new(execution_engine::puente_cuenta::PuenteCuenta::con_sesion(
         oms_session.snapshot_token().generation(),
     ));
-    let enlace_control_f1 = if is_testnet && fase_cartera == FaseCartera::F1 {
+    let enlace_control_f1 = if privada && is_testnet && fase_cartera == FaseCartera::F1 {
         cartera_f1_control::iniciar(&puente_cuenta)
     } else {
         None
@@ -3851,6 +3865,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // V4E (P1-c): ejecutor y sesión del mismo testigo del OMS.
         let token_arranque = oms_session.snapshot_token();
         inicio_caja = token_arranque.executor().get_synced_timestamp();
+        if let Some(cuenta) = cuenta_papel {
+            cuenta_cartera_arranque = None;
+            break (cuenta.saldo, cuenta.saldo);
+        }
         let ticket = puente_cuenta.ticket();
         if fase_cartera == FaseCartera::F2 {
             let executor = token_arranque.executor();
@@ -3953,8 +3971,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     // Saldo de partida + resultado + financiación − comisiones + ingresos − retiradas = saldo.
-    let congela = std::env::var("TG_CONGELAR_DESCUADRE").as_deref() == Ok("1");
-    oms_session.vincular_capital(&puente_cuenta, inicio_caja, congela);
+    if privada {
+        let congela = std::env::var("TG_CONGELAR_DESCUADRE").as_deref() == Ok("1");
+        oms_session.vincular_capital(&puente_cuenta, inicio_caja, congela);
+    }
 
     // CARTERA-3a (F1 sombra): catálogo vivo del host, lectura REST de
     // arranque y líneas `[CARTERA]` junto a `[CAPITAL]`. Nada de esto
@@ -4028,7 +4048,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &execution_engine::puente_cuenta::LecturaCartera::from(cuenta),
         );
     }
-    {
+    if privada {
         let cat = catalogo_cartera.lock().unwrap_or_else(|e| e.into_inner());
         let obs_cartera = puente_cuenta.observacion_cartera(&cat);
         for linea in
@@ -4044,7 +4064,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Inject Dynamic Capital into Institutional Telemetry Projections
     audit_engine::telemetry::update_dynamic_capital(initial_capital);
 
-    let (live_maker, live_taker) = if let Some(first_sym) = symbols.first() {
+    let (live_maker, live_taker) = if let Some(cuenta) = cuenta_papel {
+        telemetry_server::telemetry_log!(
+            "[PAPEL] saldo_usd={} maker={} taker={}",
+            cuenta.saldo,
+            cuenta.tarifas.0,
+            cuenta.tarifas.1
+        );
+        cuenta.tarifas
+    } else if let Some(first_sym) = symbols.first() {
         loop {
             match exec.load().fetch_commission_rate(first_sym).await {
                 Ok((m, t)) => {
@@ -4260,7 +4288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.len())
         .min()
         .unwrap_or(0) as u32;
-    let venue_evidencia = if is_testnet || !is_demo_mode {
+    let venue_evidencia = if privada {
         god_engine_core::evidencia_ignicion::Venue::CuentaViva
     } else {
         god_engine_core::evidencia_ignicion::Venue::PapelLocal
@@ -4291,7 +4319,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         klines_por_simbolo,
         venue_evidencia,
         entrenamiento_fase4,
-        oms_reconciled.load(Ordering::Relaxed),
+        privada && oms_reconciled.load(Ordering::Relaxed),
     );
     match evidencia.aprueba_darwin() {
         god_engine_core::evidencia_ignicion::VeredictoDarwin::Aprobado => {
@@ -4784,36 +4812,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // la transición demo→mainnet la activará antes de spawnear el nuevo
     // (antes: DOS streamers vivos; el de testnet pisaba el capital mainnet).
     let demo_streamer_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let streamer = execution_engine::user_data_stream::UserDataStreamer::new(
-        exec.load().client().clone(),
-        exec.load().registry(),
-    )
-    .with_sink(std::sync::Arc::new(SinkHost {
-        fase: fase_cartera,
-        capital: CapitalBridgeSink {
-            unified_capital: Arc::clone(&unified_capital),
-            equity_exchange: Arc::clone(&equity_exchange),
-        },
-        // F412/F413/F271: canal independiente del Auditor Interno.
-        auditor: AuditorCloseSink {
-            emisor: Arc::clone(&canal_auditor.emisor),
-        },
-    }))
-    // CAPITAL-UNICO V2: el mismo puente que sembró el REST del arranque.
-    .with_puente(Arc::clone(&puente_cuenta))
-    .con_catalogo(Arc::clone(&catalogo_cartera))
-    // D-702 (DÉCIMA OLA · auditoría integral): este streamer nace ANTES que el
-    // arena (que se construye dentro del hilo del núcleo, con pila de 32 MiB por
-    // D-684), así que no puede recibirlo; el de la era de producción sí lo
-    // recibe. Con la puerta de capital (D-700) esta era es papel local, donde no
-    // hay cierres reales que contabilizar.
-    .with_shutdown(Arc::clone(&demo_streamer_abort));
-    tokio::spawn(async move {
-        streamer.start().await;
-    });
-    telemetry_server::telemetry_log!(
-        "🔌 [USER-DATA] Stream privado spawned (fills en tiempo real + capital vivo)"
-    );
+    if privada {
+        let streamer = execution_engine::user_data_stream::UserDataStreamer::new(
+            exec.load().client().clone(),
+            exec.load().registry(),
+        )
+        .with_sink(std::sync::Arc::new(SinkHost {
+            fase: fase_cartera,
+            capital: CapitalBridgeSink {
+                unified_capital: Arc::clone(&unified_capital),
+                equity_exchange: Arc::clone(&equity_exchange),
+            },
+            // F412/F413/F271: canal independiente del Auditor Interno.
+            auditor: AuditorCloseSink {
+                emisor: Arc::clone(&canal_auditor.emisor),
+            },
+        }))
+        // CAPITAL-UNICO V2: el mismo puente que sembró el REST del arranque.
+        .with_puente(Arc::clone(&puente_cuenta))
+        .con_catalogo(Arc::clone(&catalogo_cartera))
+        .with_shutdown(Arc::clone(&demo_streamer_abort));
+        tokio::spawn(async move {
+            streamer.start().await;
+        });
+        telemetry_server::telemetry_log!(
+            "🔌 [USER-DATA] Stream privado spawned (fills en tiempo real + capital vivo)"
+        );
+    }
 
     let rx_events = rx_events;
 
@@ -4968,7 +4993,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // aceptado por el puente menos las reservas que el exchange aún no refleja
         // (libro bajo la puerta de publicación). Se activa antes de vincular el
         // publicador: desde aquí el cierre local y la reconciliación no lo suben.
-        {
+        if privada {
             let mut libro = arena_real.config.entry_publication_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(parte) = execution_engine::reparto::fraccion_bot() {
                 if let Err(e) = libro.fijar_parte_inicial(parte) {
@@ -4996,7 +5021,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // CAPITAL-UNICO V4J (punto 5): la magnitud del freno (equity conservadora del puente) y su
         // pico se publican en el mismo paso en que el puente acepta cada observacion (bajo su
         // mutex): Risk decide con la vista vigente, no con la del ultimo ciclo del inmune.
-        if fase_cartera == FaseCartera::F1 {
+        if privada && fase_cartera == FaseCartera::F1 {
             let arena_freno = Arc::clone(&arena_real);
             puente_cuenta.vincular_freno(move |equity| {
                 risk_engine::drawdown::publicar_equity_del_freno(&arena_freno, equity);
@@ -5004,7 +5029,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // V4H (INV-G): un cierre externo que detecte el OMS pide evidencia perdida al puente
         // (veta hasta una REST pedida despues); ese saldo suelta el veto del libro.
-        {
+        if privada {
             let puente_cierre = Arc::clone(&puente_cuenta);
             oms_session.vincular_cierre_externo(move || {
                 let _ = puente_cierre.evidencia_perdida(puente_cierre.era());
@@ -5017,7 +5042,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             puente_cuenta.vincular_uso_cartera(move || {
                 arena_veto.publicar_margen_cartera(None);
             });
-        } else {
+        } else if privada {
             let arena_veto = Arc::clone(&arena_real);
             let oms_veto = Arc::clone(&oms_session);
             let espejo_veto = Arc::clone(&unified_capital);
@@ -5214,7 +5239,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // `/fapi/v2/account` con ticket de su era y reintenta los fallos
             // (5 s, doblando hasta 30 s). Cada GET con tope de 15 s. El inmune
             // no lo espera: sólo lee el puente.
-            {
+            if privada {
                 let puente_rs = Arc::clone(&puente_cuenta);
                 let oms_rs = Arc::clone(&oms_session);
                 let saldo_rs = Arc::clone(&exchange_capital_imm);
@@ -6397,6 +6422,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let restored_positions = restored_positions.unwrap_or_default();
         if !positions_snapshot_ok && !exec.load().is_paper_trading() {
             telemetry_server::telemetry_log!("🚨 [RECONCILIATION] Fallaron ambas consultas de posiciones iniciales. Exposición remota es DESCONOCIDA (fail-closed). oms_reconciled=FALSE. Trading BLOQUEADO hasta snapshot exitoso en segundo plano.");
+        } else if !privada {
+            telemetry_server::telemetry_log!("[BOOT_OMS] Papel local sin posiciones iniciales.");
         } else if restored_positions.is_empty() {
             telemetry_server::telemetry_log!("🔍 [RECONCILIATION] Confirmado: Cero posiciones abiertas en Binance. Arena inicializada limpia.");
             telemetry_server::telemetry_log!("🔒 [BOOT_OMS] Posiciones vacías observadas; falta confirmar también órdenes abiertas de esta sesión.");
@@ -6601,15 +6628,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // si Darwin sigue sin aprobar se reevalúa con la MISMA función de
         // evidencia y el MISMO `aprueba_darwin` (mínimo 500, métricas de
         // fase 4); el bypass auditable queda sólo en la evaluación inicial.
-        // En `paper-mainnet` (`PapelLocal`), `OmsSession` mantiene
-        // `oms_reconciled=true` y `aprueba_darwin` sigue rechazando con
-        // `papel_local_no_reconcilia`: la política y el flag no cambian.
+        // En papel el OMS listo permite operar localmente, sin acreditar conciliación remota.
         if !darwin_approved_ignicion.load(Ordering::Relaxed) {
             let evidencia_oms = construir_evidencia_ignicion(
                 klines_por_simbolo,
                 venue_evidencia,
                 entrenamiento_fase4,
-                oms_reconciled_ignicion.load(Ordering::Relaxed),
+                privada && oms_reconciled_ignicion.load(Ordering::Relaxed),
             );
             match evidencia_oms.aprueba_darwin() {
                 god_engine_core::evidencia_ignicion::VeredictoDarwin::Aprobado => {
@@ -6892,7 +6917,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // SUSPENSIONES PERSISTIDAS en data/{demo|prod}/fee_breaker.json: sobreviven
         // reinicios del motor. Una mañana mala ahora cuesta el día entero,
         // no un arranque.
-        {
+        if privada {
             // V4I (punto 5b): el testigo de era del funding (ver el bucle).
             let puente_brk = Arc::clone(&puente_cuenta);
             let oms_brk = Arc::clone(&oms_session);
@@ -7513,7 +7538,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // top-up quirúrgico del lado con shortfall. Cubre: pierna cancelada
         // manualmente, EXPIRED por GTE_GTC, REJECTED por margin check, y el
         // remanente de fills parciales posteriores al bracket.
-        {
+        if privada {
             let omni_wd = Arc::clone(&omni_state_hot);
             let exec_wd = Arc::clone(&exec);
             let arena_wd = Arc::clone(&arena_real);            rt_handle.spawn(async move {
@@ -8264,6 +8289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut ordinal_parejo = u64::from(seguimiento_bot.ocupadas != 0);
         let mut epoca_pareja = (estado_cola.descartados(), quantum_arena::symbol_registry::generacion(), shadow_forest.generacion_base);
+        let mut cinta;
         let hilo_parejo = {
             let registro = Arc::clone(&engine_real.arena.registry);
             for clave in ["drift_control_parejo_pct", "drift_control_parejo_aviso"] {
@@ -8271,8 +8297,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let genoma = shadow_forest.genomes[0].clone();
             let mut historia = historical_klines;
-            let velas = symbols_clone.iter().take(quantum_arena::state::MAX_COINS)
+            let velas: Vec<Vec<[f64; 5]>> = symbols_clone.iter().take(quantum_arena::state::MAX_COINS)
                 .map(|s| historia.remove(s).unwrap_or_default()).collect();
+            cinta = Grabador::abrir(contexto_arranque.perfil(), &engine_real, &initial_genome,
+                initial_capital, &symbols_clone, &velas, sha256_del_ejecutable);
             std::thread::Builder::new()
                 .name("control-parejo".into())
                 .stack_size(32 * 1024 * 1024)
@@ -8470,6 +8498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .last_ws_reconexion_srv_ms
                     .store(now_reconn_ms, Ordering::Relaxed);
                 engine_real.reset_engines();
+                if let Some(c) = &mut cinta { c.reiniciar(); }
                 ordinal_parejo = ordinal_parejo.wrapping_add(1);
                 // CERT-M1-H02: resetear el guard de secuencia del libro —
                 // sin esto, cada símbolo descartaba hasta 50 mensajes depth
@@ -8479,13 +8508,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 libros_puerta.iter_mut().for_each(Libro::reiniciar);
                 telemetry_server::telemetry_log!("✅ [AUTO-HEALING] Book sequence guard and micro buffers reset. Multi-scale feature calibration preserved.");
 
-                let rx_rest = Arc::clone(&exec);
-                rt_handle.spawn(async move {
-                    telemetry_server::telemetry_log!("🔄 [REST-SYNC] Fetching truth from Binance API...");
-                    if let Ok(positions) = rx_rest.load().fetch_open_positions().await {
-                        telemetry_server::telemetry_log!("✅ [REST-SYNC] Binance reports {} active open positions.", positions.len());
-                    }
-                });
+                if privada {
+                    let rx_rest = Arc::clone(&exec);
+                    rt_handle.spawn(async move {
+                        telemetry_server::telemetry_log!("🔄 [REST-SYNC] Fetching truth from Binance API...");
+                        if let Ok(positions) = rx_rest.load().fetch_open_positions().await {
+                            telemetry_server::telemetry_log!("✅ [REST-SYNC] Binance reports {} active open positions.", positions.len());
+                        }
+                    });
+                }
                 if es_centinela {
                     continue;
                 }
@@ -9015,28 +9046,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 engine_real.puerta_libro = Some(Comparacion::nueva(puerta_activa, libro.leer(ms_libro)));
-                let emissions = engine_real.process_event_multi(
-                    coin_id, is_trade, is_kline_closed, is_depth,
-                    current_price, qty, dbp, dap, eff_dbq, eff_daq,
-                    depth_obi, depth_micro_div, event_time as u64, latency_panic, &omni_features_hot,
-                    is_buyer_maker,
-                );
-                if let Some(comparacion) = engine_real.puerta_libro.take() {
-                    comparacion.registrar(parsed_sym, ms_libro);
-                }
-                let mut entry_orders = emissions.entries;
-                let closed_order = emissions.closed_order;
-
-                let mut bot = seguimiento_bot.registrar(
-                    &engine_real, coin_id, ordinal_parejo, antes_parejo, closed_order,
-                );
-                bot.completo &= quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym)
-                    && epoca.0 == estado_cola.descartados()
-                    && origen_financiacion_ms == engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire)
-                    && financiacion.to_bits() == engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed).to_bits()
-                    && epoca.1 == quantum_arena::symbol_registry::generacion();
-                if !engine_real.arena.panic_memory_dump.load(Ordering::Relaxed) {
-                    let _ = tx_parejo.try_send(EventoControl {
+                let decidir = |engine_real: &mut god_engine_core::GodEngineCore| {
+                    let emissions = engine_real.process_event_multi(
+                        coin_id, is_trade, is_kline_closed, is_depth, current_price, qty, dbp, dap,
+                        eff_dbq, eff_daq, depth_obi, depth_micro_div, event_time as u64,
+                        latency_panic, &omni_features_hot, is_buyer_maker);
+                    if let Some(c) = engine_real.puerta_libro.take() { c.registrar(parsed_sym, ms_libro); }
+                    let mut bot = seguimiento_bot.registrar(engine_real, coin_id, ordinal_parejo,
+                        antes_parejo, emissions.closed_order);
+                    bot.completo &= quantum_arena::symbol_registry::slot_es_simbolo(coin_id, parsed_sym)
+                        && epoca.0 == estado_cola.descartados()
+                        && origen_financiacion_ms == engine_real.arena.coins[coin_id].funding_rate_ts_ms.load(Ordering::Acquire)
+                        && financiacion.to_bits() == engine_real.arena.coins[coin_id].funding_rate_next.load(Ordering::Relaxed).to_bits()
+                        && epoca.1 == quantum_arena::symbol_registry::generacion();
+                    (emissions, EventoControl {
                         bot,
                         mercado: quantum_arena::TickEvent {
                             coin_id, timestamp: event_time as u64, bid_price: dbp, ask_price: dap,
@@ -9050,7 +9073,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rasgos: omni_features_hot,
                         operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
                         panico_latencia: latency_panic, comprador_pasivo: is_buyer_maker,
-                    });
+                    })
+                };
+                let (emissions, evento) = match &mut cinta {
+                    Some(c) => c.llamar(&mut engine_real, coin_id, decidir),
+                    None => decidir(&mut engine_real),
+                };
+                let mut entry_orders = emissions.entries;
+                let closed_order = emissions.closed_order;
+                if !engine_real.arena.panic_memory_dump.load(Ordering::Relaxed) {
+                    let _ = tx_parejo.try_send(evento);
                 }
 
                 // L-0 + X-018 (REHAB-6): los 10 universos sombra con omni real
@@ -9148,7 +9180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     is_paper_trading = orch.is_paper_trading();
                 }
 
-                let newly_transitioned = is_trading_allowed && !has_transitioned;
+                let newly_transitioned = privada && is_trading_allowed && !has_transitioned;
                 if newly_transitioned {
                     has_transitioned = true;
                 }
@@ -11064,7 +11096,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gross_display,
                     net_display,
                     wr_display,
-                    f64::from_bits(unified_capital.load(std::sync::atomic::Ordering::Relaxed))
+                    if privada {
+                        f64::from_bits(unified_capital.load(std::sync::atomic::Ordering::Relaxed))
+                    } else {
+                        engine_real.arena.unified_capital.load(Ordering::Acquire)
+                    },
                 );
 
                 // FASE 18 (XCIII, F7-A-H1): los emits al Zero-Copy Bus se
@@ -11321,6 +11357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     telemetry_server::telemetry_log!("[CARTERA] F1 cierre sin confirmacion del escritor");
                 }
             }
+            if let Some(c) = cinta { c.cerrar(); }
             // El último envío perdido también invalida, aunque no llegue otro evento.
             if let Ok(hilo) = hilo_parejo {
                 if hilo.join().ok() != Some(ordinal_parejo) {
@@ -11814,27 +11851,6 @@ fn ranuras_abiertas(
 
 type RanurasControl = [Option<u64>; audit_engine::trajectory_auditor::RANURAS];
 
-// Una fila por llamada al núcleo, nunca por mensaje WS ni sólo por cierre.
-struct EventoControl {
-    bot: PasoControl,
-    mercado: quantum_arena::TickEvent,
-    generacion_simbolos: u64,
-    edad_macro_ms: f64,
-    latencia_ws_ms: u64,
-    financiacion: f64,
-    origen_financiacion_ms: u64,
-    precio: f64,
-    cantidad: f64,
-    desequilibrio: f64,
-    divergencia_micro: f64,
-    rasgos: [f64; 54],
-    operacion: bool,
-    vela_cerrada: bool,
-    profundidad: bool,
-    panico_latencia: bool,
-    comprador_pasivo: bool,
-}
-
 struct AntesControl {
     capital: f64,
     costes: Option<[f64; 4]>,
@@ -11982,49 +11998,13 @@ fn medir_control(
         }
         let misma_moneda = e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
         let costes = e.bot.costes_validos();
-        let control = if let Some([maker, taker, piso, latencia]) = costes.filter(|_| misma_moneda)
-        {
-            config.live_maker_fee.store(maker, Ordering::Relaxed);
-            config.live_taker_fee.store(taker, Ordering::Relaxed);
-            config.base_slippage_floor.store(piso, Ordering::Relaxed);
-            config.latency_penalty_ms.store(latencia, Ordering::Relaxed);
-            motor
-                .arena
-                .last_ws_latency_ms
-                .store(e.latencia_ws_ms, Ordering::Relaxed);
-            let moneda = &motor.arena.coins[i];
-            moneda
-                .funding_rate_next
-                .store(e.financiacion, Ordering::Relaxed);
-            moneda
-                .funding_rate_ts_ms
-                .store(e.origen_financiacion_ms, Ordering::Release);
-            motor
-                .arena
-                .registry
-                .set("macro_staleness_ms", e.edad_macro_ms);
+        let control = if let Some(tasas) = costes.filter(|_| misma_moneda) {
+            e.preparar(&motor.arena, tasas);
             if e.profundidad && !e.operacion {
                 motor.arena.update_l2_depth(i, m.bid_qty, m.ask_qty);
             }
             let antes = AntesControl::leer(&motor.arena, i, ranuras_abiertas(&motor.arena, i));
-            let emisiones = motor.process_event_multi(
-                i,
-                e.operacion,
-                e.vela_cerrada,
-                e.profundidad,
-                e.precio,
-                e.cantidad,
-                m.bid_price,
-                m.ask_price,
-                m.bid_qty,
-                m.ask_qty,
-                e.desequilibrio,
-                e.divergencia_micro,
-                m.timestamp,
-                e.panico_latencia,
-                &e.rasgos,
-                e.comprador_pasivo,
-            );
+            let emisiones = e.procesar(&mut motor);
             let mut paso = seguimiento.registrar(&motor, i, ultimo, antes, emisiones.closed_order);
             paso.completo &= e.generacion_simbolos == quantum_arena::symbol_registry::generacion();
             paso
@@ -12705,7 +12685,7 @@ mod tests {
             .unwrap()
             .1;
         let antes_del_muestreo = evento.split_once("if msg_count % 10 == 0").unwrap().0;
-        assert!(antes_del_muestreo.contains("tx_parejo.try_send(EventoControl"));
+        assert!(antes_del_muestreo.contains("tx_parejo.try_send(evento)"));
         assert_eq!(produccion.matches("drift_recovery.observe_at(").count(), 1);
         let contabilidad = produccion
             .split_once("let audit = drift_auditor.centinela_contable(real_pnl_pct);")

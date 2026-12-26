@@ -111,12 +111,21 @@ pub fn plan(ctx: &ContextoSellado, simbolos: &[String]) -> Vec<Transporte> {
         }
     }
     let rest = ctx.base_rest();
-    filas.push(iniciar(Familia::RestPrivado, rest.to_string()));
+    let privado = |familia, base: &str| {
+        if ctx.papel() {
+            Transporte {
+                familia,
+                decision: Decision::Desactivado {
+                    motivo: "PAPEL_LOCAL",
+                },
+            }
+        } else {
+            iniciar(familia, base.to_string())
+        }
+    };
+    filas.push(privado(Familia::RestPrivado, rest));
     filas.push(iniciar(Familia::RelojNtp, format!("{rest}/fapi/v1/time")));
-    filas.push(iniciar(
-        Familia::WsPrivado,
-        ctx.base_ws_privado().to_string(),
-    ));
+    filas.push(privado(Familia::WsPrivado, ctx.base_ws_privado()));
     let primero = simbolos
         .first()
         .map(String::as_str)
