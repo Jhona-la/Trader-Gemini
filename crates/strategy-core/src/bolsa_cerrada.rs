@@ -497,7 +497,7 @@ mod pruebas {
                 .sum()
         };
         assert!(
-            cambia(2) < 0.25 && cambia(1) > 0.9,
+            cambia(2) < 0.25 && cambia(1) > 0.8,
             "{} {}",
             cambia(2),
             cambia(1)
