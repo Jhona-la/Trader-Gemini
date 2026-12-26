@@ -160,9 +160,7 @@ impl Configuracion<'_> {
         if !(1.0..=8.0).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
             return Err("el de los contratos de bolsa va de 1 a 8".into());
         }
-        if (self.cada_bolsa).is_some_and(|s| !(15..=60).contains(&s) || 60 % s != 0) {
-            return Err("los contratos de bolsa se deciden cada 15, 20, 30 o 60 segundos".into());
-        }
+        ritmo(self.cada_bolsa)?;
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
         }
@@ -184,6 +182,25 @@ impl Configuracion<'_> {
         }
         Ok(self.activa)
     }
+}
+
+/// Cada cuánto se deciden los contratos de bolsa, en milisegundos.
+fn ritmo(segundos: Option<u64>) -> Resultado<u64> {
+    match segundos.unwrap_or(60) {
+        s @ (15 | 20 | 30 | 60) => Ok(s * 1_000),
+        s => Err(format!(
+            "los contratos de bolsa se deciden cada 15, 20, 30 o 60 segundos, y no cada {s}"
+        )),
+    }
+}
+
+/// Con qué se llevan los contratos de bolsa en esta corrida.
+fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
+    Ok(cerrada::Ajustes {
+        veces: config.tamano_bolsa.unwrap_or(config.tamano),
+        sabe: config.aprendido.cloned(),
+        cada: ritmo(config.cada_bolsa)?,
+    })
 }
 
 /// ¿Son el mismo archivo, aunque uno se escriba relativo, con otro camino o con otras mayúsculas?
@@ -2951,13 +2968,19 @@ pub fn aprendido(
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
-/// que abriría sin nada en la mano. `aprendido`, como en [`Configuracion`].
+/// que abriría sin nada en la mano. `aprendido` y `cada_bolsa`, como en [`Configuracion`]: el ritmo no cambia lo que se
+/// enseña, pero uno que no vale se dice aquí.
 pub async fn mirar(
     seis: &Seis,
     bolsa: bool,
     parejas: f64,
     aprendido: Option<&Arc<Aprendido>>,
+    cada_bolsa: Option<u64>,
 ) -> Resultado<()> {
+    let cada = ritmo(cada_bolsa)?;
+    if bolsa {
+        println!("BOLSA CADA {} s", cada / 1_000);
+    }
     reparto::inicializar()?;
     // Sólo piden datos públicos
     let mut b = Testnet::nueva("ninguna", "ninguna")?;
@@ -3069,21 +3092,17 @@ pub async fn ejecutar(
             Some(n) => format!("bolsa_{}", n.to_string_lossy()),
             None => return Err("el diario no tiene nombre".into()),
         });
-    let tamano = config.tamano_bolsa.unwrap_or(config.tamano);
+    let ajustes = ajustes(&config)?;
+    println!("BOLSA CADA {} s", ajustes.cada / 1_000);
     let otra = Configuracion {
         estado: &estado,
-        tamano,
+        tamano: ajustes.veces,
         ..config
     };
     let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
-        let receta = Receta::Bolsa(cerrada::Ajustes {
-            veces: tamano,
-            sabe: config.aprendido.cloned(),
-            cada: config.cada_bolsa.unwrap_or(60) * 1_000,
-        });
-        let fin = llevar(bolsa, receta, suyo, reanuda, otra).await;
+        let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
         if let Err(e) = &fin {
             eprintln!("BOLSA parada, la cartera sigue: {e}");
         }
@@ -3207,12 +3226,12 @@ async fn vigilar<B: Bolsa>(
     loop {
         pulso.tick().await;
         // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
-        // cuesta entre un 3 y un 7 % de lo que se gana. En los cinco primeros segundos, mientras toca decidir o hay algo en
-        // camino, no se espera. El resto, pase lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos
-        // motores
+        // cuesta entre un 3 y un 7 % de lo que se gana. En los primeros segundos, mientras toca decidir o hay algo en
+        // camino, no se espera: cinco si se decide cada minuto, y los mismos en total si se decide más veces. El resto, pase
+        // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
         let t = b.ahora();
-        let prisa = t % receta.cada() < 5_000
-            && (!envios.is_empty() || objetivo.as_ref().is_some_and(|o| o.toca(t)));
+        let toca = !motor.contrastar_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
+        let prisa = t % receta.cada() < receta.cada() / 12 && (!envios.is_empty() || toca);
         let descansa = receta.es_bolsa() && !prisa;
         if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
             continue;
@@ -3244,6 +3263,8 @@ async fn vigilar<B: Bolsa>(
                 .unwrap_or_else(|_| (Memoria::default(), Err("se interrumpió el cálculo".into())));
             memoria = actualizada;
             match resultado {
+                // Lo que se acaba de calcular ya no sirve: se está recogiendo
+                Ok(_) if objetivo.as_ref().is_some_and(|o| o.recoge) => {}
                 Ok(mut o) => {
                     println!("{voz}OBJETIVO {}", o.linea());
                     if !o.mapa.is_empty() {
@@ -4181,6 +4202,15 @@ mod pruebas {
             };
             assert_eq!(c.comprobar().is_ok(), en_bolsa, "bolsa {tamano}");
         }
+        // Y lo que dice llega a los contratos de bolsa
+        let mut c = Configuracion {
+            tamano: 2.0,
+            ..Default::default()
+        };
+        let llega = |c: &Configuracion| ajustes(c).map(|a| (a.veces, a.cada));
+        assert_eq!(llega(&c), Ok((2.0, 60_000)));
+        (c.tamano_bolsa, c.cada_bolsa) = (Some(7.0), Some(15));
+        assert_eq!(llega(&c), Ok((7.0, 15_000)));
         for cada in [0, 10, 15, 20, 30, 45, 60, 120] {
             let vale = [15, 20, 30, 60].contains(&cada);
             let c = Configuracion {

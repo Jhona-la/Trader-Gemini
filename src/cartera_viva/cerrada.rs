@@ -758,7 +758,7 @@ mod pruebas {
                 Metodo::Delete => (self.quitadas.lock().unwrap())
                     .entry(p.simbolo.clone())
                     .or_default()
-                    .push(t / MINUTO_MS),
+                    .push(t),
                 _ if self.falla(Falla::Preguntas) => {
                     (self.calladas.lock().unwrap().entry(p.id))
                         .or_default()
@@ -774,8 +774,8 @@ mod pruebas {
         }
     }
 
-    /// Diez minutos de cierre con el motor entero.
-    async fn diez_minutos(falla: Falla, cada: u64) -> Arc<Puntual> {
+    /// Diez minutos de cierre con el motor entero, que en los últimos `recoge` ya no entra.
+    async fn diez_minutos(falla: Falla, cada: u64, recoge: u64) -> Arc<Puntual> {
         let b = Arc::new(Puntual {
             feria: feria(None),
             falla,
@@ -795,6 +795,7 @@ mod pruebas {
             estado: &carpeta.join("estado.json"),
             alto: &carpeta.join("ALTO"),
             hasta: Some(T + 10 * MINUTO_MS),
+            recoge,
             referencia: Some((dia_utc(T), 1e5)),
             ..Default::default()
         };
@@ -819,7 +820,7 @@ mod pruebas {
     #[tokio::test(start_paused = true)]
     async fn cada_minuto_o_cada_cuarto_se_decide_nada_mas_empezar() {
         for (cada, veces) in [(MINUTO_MS, 8), (MINUTO_MS / 4, 32)] {
-            let b = diez_minutos(Falla::Nada, cada).await;
+            let b = diez_minutos(Falla::Nada, cada, 0).await;
             let tardan = |v: &Mutex<Vec<u64>>| {
                 (v.lock().unwrap().iter())
                     .filter(|t| **t >= T + 2 * MINUTO_MS)
@@ -837,7 +838,21 @@ mod pruebas {
             );
             // Decidir más veces no es leer la cuenta sin parar
             let lecturas = por_minuto(&b.lecturas.lock().unwrap());
-            assert!(lecturas.iter().all(|n| *n <= 60), "{lecturas:?}");
+            assert!(lecturas.iter().all(|n| *n <= 40), "{lecturas:?}");
+        }
+    }
+
+    /// El caso que debe fallar: se empieza a recoger, y lo que ya se estaba comprando se sigue comprando.
+    #[tokio::test(start_paused = true)]
+    async fn mientras_se_recoge_no_se_abre_nada() {
+        for cada in [MINUTO_MS, MINUTO_MS / 4] {
+            let b = diez_minutos(Falla::Nada, cada, 5).await;
+            let puestas = b.puestas.lock().unwrap();
+            let ultima = puestas.iter().max().unwrap();
+            assert!(
+                (T + 4 * MINUTO_MS..T + 5 * MINUTO_MS).contains(ultima),
+                "{puestas:?}"
+            );
         }
     }
 
@@ -845,16 +860,19 @@ mod pruebas {
     /// monedas, o pone y quita la misma orden cada segundo.
     #[tokio::test(start_paused = true)]
     async fn cuando_algo_no_contesta_no_se_gasta_el_cupo() {
-        for falla in [Falla::Nada, Falla::Precios, Falla::Preguntas, Falla::Cuenta] {
-            let b = diez_minutos(falla, MINUTO_MS).await;
+        let fallas = [Falla::Nada, Falla::Precios, Falla::Preguntas, Falla::Cuenta];
+        let ritmos = [MINUTO_MS, MINUTO_MS / 4];
+        for (falla, cada) in fallas.into_iter().flat_map(|f| ritmos.map(|r| (f, r))) {
+            let b = diez_minutos(falla, cada, 0).await;
             let lecturas = por_minuto(&b.lecturas.lock().unwrap());
             let quien = falla as u8;
             assert!(
                 lecturas.iter().all(|n| (19..=40).contains(n)),
                 "{quien}: {lecturas:?}"
             );
-            for (s, m) in b.quitadas.lock().unwrap().iter() {
-                assert!(m.windows(2).all(|m| m[0] != m[1]), "{quien}: {s} {m:?}");
+            for (s, t) in b.quitadas.lock().unwrap().iter() {
+                let una = |t: &[u64]| t[0] / cada != t[1] / cada;
+                assert!(t.windows(2).all(una), "{quien}: {s} {t:?}");
             }
             let puestas = por_minuto(&b.puestas.lock().unwrap());
             let calladas = b.calladas.lock().unwrap();
@@ -871,9 +889,10 @@ mod pruebas {
                 Falla::Preguntas => (calladas.values())
                     .all(|v| (v.windows(2).skip(3)).all(|t| t[1] - t[0] >= 5_000)),
             };
+            // Cada cuarto de minuto ninguna orden dura lo bastante para que se pregunte por ella
             assert_eq!(
                 calladas.values().any(|v| v.len() > 20),
-                falla == Falla::Preguntas
+                falla == Falla::Preguntas && cada == MINUTO_MS
             );
             assert!(bien, "{quien}: {puestas:?} {calladas:?}");
         }

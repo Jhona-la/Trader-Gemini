@@ -60,9 +60,12 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_APRENDIDO"),
         pide("TG_CARTERA_BOLSA_APRENDIDO_SHA256"),
     )?;
+    let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
-            return motor()?.block_on(mirar(&leer(modelos)?, bolsa, parejas, sabe.as_ref()));
+            let seis = leer(modelos)?;
+            let mira = mirar(&seis, bolsa, parejas, sabe.as_ref(), cada_bolsa);
+            return motor()?.block_on(mira);
         }
     }
     if std::env::var("TG_CARTERA_SEIS").as_deref() != Ok("1") {
@@ -104,7 +107,7 @@ fn arrancar() -> Result<(), String> {
         bolsa,
         tamano_bolsa: numero("TG_CARTERA_BOLSA_TAMANO")?,
         aprendido: sabe.as_ref(),
-        cada_bolsa: numero("TG_CARTERA_BOLSA_CADA")?,
+        cada_bolsa,
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
     };

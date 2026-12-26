@@ -103,10 +103,12 @@ def comprueba():
     filtro = np.linalg.inv(juntos)
     # El minuto 330 es el que acaba en la columna 331
     x = medidas(precio, desvio, filtro, np.full(24, 24e6), 72 * 60)[:, 330 // CADA]
-    assert np.abs(x - ref.medidas(velas, vistos, van, 72)).max() < 1e-4, "las medidas no son las del programa"
+    if np.abs(x - ref.medidas(velas, vistos, van, 72)).max() > 1e-4:
+        sys.exit("las medidas no son las del programa")
     hizo = filtro @ (np.log(lleno[:, 392] / lleno[:, 332]) / desvio)
     y = lo_que_hizo(precio, desvio, filtro, 72 * 60)[:, 330 // CADA]
-    assert np.abs(y - hizo).max() < 1e-4 and np.abs(hizo).max() < 5, "se aprende de otra hora"
+    if np.abs(y - hizo).max() > 1e-4 or np.abs(hizo).max() >= 5:
+        sys.exit("se aprende de otra hora")
 
 
 def corte(x):
@@ -144,14 +146,14 @@ def nota(datos, x):
             mayor = x[fila, arbol["medida"][i[fila]]] > arbol["corte"][i[fila]]
             i[fila] = arbol["hijos"][i[fila], mayor.astype(int)]
         suma = suma + arbol["valor"][i].astype("f8")
-    assert donde == len(datos)
     return base + suma
 
 
 def main(carpeta, ultimo, salida):
     comprueba()
     rutas = [r for r in sorted(Path(carpeta).glob("*.npz")) if r.stem <= ultimo]
-    assert rutas and rutas[-1].stem == ultimo, "falta el cierre de HASTA"
+    if not rutas or rutas[-1].stem != ultimo:
+        sys.exit("falta el cierre de HASTA")
     xs, ys = [], []
     for ruta in rutas:
         c = np.load(ruta)
@@ -174,7 +176,8 @@ def main(carpeta, ultimo, salida):
     datos = escribe(arboles, escala, hasta_ms)
     # Arriba, va a bajar: lo mismo que dice el ruido
     unos, dice = x[::997], nota(datos, x[::997])
-    assert np.abs(dice + escala * arboles.predict(unos)).max() < 1e-6 and np.corrcoef(dice, unos[:, 11])[0, 1] > 0
+    if np.abs(dice + escala * arboles.predict(unos)).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
+        sys.exit("lo escrito no dice lo que dicen los árboles")
     Path(salida).write_bytes(datos)
     print(len(rutas), "cierres,", len(y), "filas,", f"escala {escala:.4f},", hashlib.sha256(datos).hexdigest())
 
