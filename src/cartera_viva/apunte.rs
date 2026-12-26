@@ -1,7 +1,7 @@
 //! Lo que costó cada reparto. Con una línea de `detalle.jsonl` por cada cuatro horas, `vigia_cartera` separa lo que
 //! prometía el objetivo de lo que ganó la cuenta: comisiones, peor precio y lo que no se llegó a poner. No decide nada:
 //! si algo no llega, ese reparto se queda sin línea.
-use super::{corte, filas, numero, Bolsa, Dato, Mapa, Objetivo, Resultado, HORA_MS};
+use super::{contrato, corte, filas, numero, Bolsa, Dato, Mapa, Objetivo, Resultado, HORA_MS};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -117,9 +117,11 @@ impl Tramo {
         let n = (fin / HORA_MS).saturating_sub(desde / HORA_MS).max(1) as usize;
         let mut precios = Mapa::new();
         for s in monedas {
+            // El gemelo sigue el precio de su moneda, y con su nombre no hay velas
+            let de = contrato::moneda_de(&s);
             let velas = b
                 .datos(Dato::Velas {
-                    simbolo: &s,
+                    simbolo: de.as_ref().unwrap_or(&s),
                     desde,
                     n,
                     prima: false,
@@ -206,6 +208,9 @@ mod tests {
                 (T - HORA_MS, 5),
                 "de la vela que decide a la última"
             );
+            if simbolo.contains('~') {
+                return Err("HTTP 400".into());
+            }
             let (cierre, paso, hay) = match simbolo {
                 "A" => (100.0, 2.5, n),
                 "B" => (50.0, -1.25, n),
@@ -260,6 +265,17 @@ mod tests {
             .unwrap();
         let lee = |x: &str| serde_json::from_str::<Value>(x).unwrap();
         assert_eq!(lee(&linea), lee(include_str!("detalle_ejemplo.jsonl")));
+    }
+
+    /// El caso que debe fallar: con una pareja en la cuenta no hay velas con el nombre del gemelo, y se pierde la línea.
+    #[tokio::test]
+    async fn el_gemelo_se_valora_con_el_precio_de_su_moneda() {
+        let mut t = tramo();
+        t.pide("BNB~USDT");
+        let q = Mapa::from([("BNB~USDT".to_owned(), -1.0)]);
+        let linea = t.linea(&Feria, T + PERIODO, &q, Duration::ZERO).await;
+        let v: Value = serde_json::from_str(&linea.unwrap()).unwrap();
+        assert_eq!(v["precios"]["BNB~USDT"], json!([600.0, 600.0]));
     }
 
     #[test]

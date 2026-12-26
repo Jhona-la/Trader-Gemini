@@ -106,27 +106,35 @@ impl Vivo {
         let vistos = &mut memoria.vistos;
         vistos.retain(|(t, _)| *t < ahora && ahora - t <= VISTOS_MS);
         vistos.push((ahora, valen));
-        let en_orden = |m: &Mapa<f64>, si_falta: f64| -> Vec<f64> {
+        let en_orden = |m: &Mapa<f64>| -> Vec<f64> {
             (self.nombres.iter())
-                .map(|s| m.get(s).copied().unwrap_or(si_falta))
+                .map(|s| m.get(s).copied().unwrap_or(f64::NAN))
                 .collect()
         };
         let vistos: Vec<_> = (vistos.iter())
             .map(|(ms, m)| regla::Vistos {
                 ms: *ms,
-                precios: en_orden(m, f64::NAN),
+                precios: en_orden(m),
             })
             .collect();
         let precios = vistos.last().map(|v| v.precios.clone()).unwrap_or_default();
         let tope = tope(self.veces);
-        let dinero = reparto::parte_cartera(cuenta.patrimonio) * self.veces * tope;
+        let total = reparto::parte_cartera(cuenta.patrimonio) * self.veces;
         let llega: Vec<_> = (self.nombres.iter().zip(&precios))
             .map(|(s, precio)| {
-                (reglas.get(s)).is_some_and(|r| al_lote(r.limite, dinero, *precio) > 0.0)
+                (reglas.get(s)).is_some_and(|r| al_lote(r.limite, total * tope, *precio) > 0.0)
+            })
+            .collect();
+        let lleva: Vec<_> = (self.nombres.iter().zip(&precios))
+            .map(|(s, precio)| match cuenta.posiciones.get(s) {
+                Some(q) if precio.is_finite() => q * precio / total,
+                // Sin precio este minuto, como si llevara lo suyo
+                Some(q) => q.signum() * tope,
+                None => 0.0,
             })
             .collect();
         let pesos = (self.foto)
-            .pesos(&vistos, &en_orden(&cuenta.posiciones, 0.0), &llega, tope)
+            .pesos(&vistos, &lleva, &llega, tope)
             .ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
@@ -137,6 +145,16 @@ impl Vivo {
 
 fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
+}
+
+/// Cuántas horas antes que la bolsa vuelve a tener precio lo que hay detrás de un contrato, si es que vuelve antes: los
+/// futuros de materias primas, a las 18:00 del domingo de Nueva York, y las divisas, a las 17:00.
+fn vuelve_antes(v: &Value) -> Option<u64> {
+    match v["underlyingType"].as_str()? {
+        "COMMODITY" => Some(2),
+        "FX" => Some(3),
+        _ => None,
+    }
 }
 
 /// Todos los que no son de criptomonedas, coticen o no y sea cual sea su moneda.
@@ -221,10 +239,15 @@ pub(super) async fn calcular(
         return Ok(o);
     }
     let info = b.datos(Dato::CatalogoReal).await?;
-    let nombres: Vec<&str> = (filas(&info["symbols"])?.iter())
-        .filter(|v| v["status"] == "TRADING" && es_suyo(v))
+    let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
+    let nombres: Vec<&str> = (suyos()?.filter(|v| v["status"] == "TRADING"))
         .map(simbolo)
         .collect::<Resultado<_>>()?;
+    // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
+    let han_vuelto: BTreeSet<_> = (suyos()?)
+        .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
+        .filter_map(|v| v["symbol"].as_str())
+        .collect();
     let velas = &mut memoria.velas;
     velas.retain(|s, _| nombres.contains(&s.as_str()));
     let mut fallan = 0;
@@ -264,7 +287,9 @@ pub(super) async fn calcular(
             regla::Serie {
                 cierre: &v.cierre,
                 dinero: &v.dinero,
-                se_opera: cotiza && libros.get(*s).is_some_and(|l| l.creible(real)),
+                se_opera: cotiza
+                    && !han_vuelto.contains(s.as_str())
+                    && libros.get(*s).is_some_and(|l| l.creible(real)),
             }
         })
         .collect();
@@ -294,8 +319,13 @@ mod pruebas {
     const TODOS: usize = 20;
 
     fn contrato(i: usize) -> Value {
+        let que_es = match i {
+            7 => "COMMODITY",
+            8 => "FX",
+            _ => "EQUITY",
+        };
         json!({"symbol": format!("C{i:02}USDT"), "status": "TRADING", "contractType": "TRADIFI_PERPETUAL",
-            "underlyingType": "EQUITY", "quoteAsset": "USDT", "marginAsset": "USDT", "onboardDate": 0,
+            "underlyingType": que_es, "quoteAsset": "USDT", "marginAsset": "USDT", "onboardDate": 0,
             "deliveryDate": 9_000_000_000_000_u64,
             "filters": [
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
@@ -491,6 +521,19 @@ mod pruebas {
             .pesos
             .keys()
             .any(|s| !caben.contains(s) && lleva(&o.pesos, s)));
+        // Con lo suyo en todos los que quiere comprados, pasa de la cuarta parte: ésos siguen, y no se compra ninguno más
+        let compra: Vec<_> = (o.pesos.iter()).filter(|(_, p)| p.0 > 0.0).collect();
+        let cargada = |veces: f64| Cuenta {
+            posiciones: (compra[1..].iter())
+                .map(|(s, (_, precio))| ((*s).clone(), veces * 5e3 / precio))
+                .collect(),
+            ..de_sobra()
+        };
+        for (veces, entra) in [(0.1, true), (6.0, false)] {
+            let otros = con(&cargada(veces), &precios);
+            assert!(compra[1..].iter().all(|(s, _)| lleva(&otros, s)));
+            assert_eq!(lleva(&otros, compra[0].0), entra);
+        }
         // Uno del que esta vez no llega el precio no sale, y los demás siguen
         let mut faltan = precios.clone();
         (faltan.as_array_mut().unwrap()).retain(|v| v["symbol"] != "C05USDT");
@@ -570,7 +613,8 @@ mod pruebas {
         let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut Memoria::default())
             .await
             .unwrap();
-        assert!(o.pesos.len() == 9 && o.abre(b.ahora() / MINUTO_MS));
+        // El que es de materias primas y el de divisas ya no están: han vuelto antes
+        assert!(o.pesos.len() == 7 && o.abre(b.ahora() / MINUTO_MS));
 
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
@@ -845,6 +889,32 @@ mod pruebas {
             assert!(tope(veces) <= 0.05 && tope(veces) * veces * 0.363 * 1.5 < 0.1);
         }
         assert_eq!((tope(2.0), tope(8.0)), (0.05, 0.02));
+    }
+
+    /// El caso que debe fallar: el domingo vuelve el mercado del petróleo, salta de verdad, y se vende como si fuera ruido.
+    #[tokio::test]
+    async fn lo_que_vuelve_antes_que_la_bolsa_se_suelta_antes() {
+        let reglas = catalogo(&info()).unwrap();
+        // Domingo 20 de diciembre, a las 21, a las 22 y a las 23
+        for (horas, faltan) in [(33, 0..0), (34, 8..9), (35, 7..9)] {
+            let b = feria(None);
+            b.ahora.store(T + horas * HORA_MS, Ordering::Relaxed);
+            let ultima = corte_cada(HORA_MS, b.ahora());
+            let o = calcular(
+                &b,
+                &reglas,
+                ultima,
+                1.0,
+                &de_sobra(),
+                &mut Memoria::default(),
+            )
+            .await
+            .unwrap();
+            for i in (0..TODOS).filter(|i| *i != 3) {
+                let sale = o.pesos.contains_key(&format!("C{i:02}USDT"));
+                assert_eq!(sale, !faltan.contains(&i), "{horas} {i}");
+            }
+        }
     }
 
     #[tokio::test]
