@@ -426,6 +426,177 @@ fn cli_seis_pasa_y_aconf_externa() {
     assert!(String::from_utf8_lossy(&salida.stderr).contains("promocion=PENDIENTE_A_CONF"));
 }
 
+/// El último pulso puede salir con el apagado ya pedido, y entonces la cartera no está completa porque el bot ha dejado
+/// de leer precios. Pasó en la F1 del 25 de diciembre de 2026, 5,5 segundos después del candado.
+#[test]
+fn el_pulso_que_sale_apagando_no_cuenta_y_ningun_otro_se_libra() {
+    // El apagado se pide en P, el último precio del índice es de un poco antes y el pulso sale en T.
+    const P: u64 = 95_000;
+    const T: u64 = 100_042;
+    const ANTES: &str = "ts=42 fuente=WS era=3 socket=9 marca_idx_ms=42 otros_usdt=7";
+    let candado = |ts: u64| format!("[ts={ts}] [LOCK] apagado solicitado.\n");
+    let bucle =
+        |ts: u64| format!("[ts={ts}] ✅ [UNIFIED CORE] Unified Event Loop safely terminated.\n");
+    let archivos = Archivos::crear();
+    let n = N + 1;
+    // La ventana `mala` está incompleta, y las líneas de la `parada` salen justo antes del pulso `apaga`. `vista` es lo
+    // que dice la cartera del bot en el último pulso; en el anterior, los demás activos de la cuenta valían 7.
+    let cartera = |vista: &str| {
+        format!("[ts=42] DEMO_TEL event=CARTERA_UPDATE {vista} equity_cartera=1 saldo_cartera=N/D wallet_usdt=1 total_upnl=0 pnl_trading_acum=0 reval_colateral_acum=0 flujo_externo_acum=0 estado_cartera=INCOMPLETA marca_ms=1 div_srv_pct=0\n")
+    };
+    let registro_con = |mala: u64, apaga: Option<u64>, delante: &str, parada: &str, vista: &str| {
+        let mut log = delante.to_owned();
+        for linea in corrida(n, MAX_REAPERTURA).lines() {
+            let es = |tipo: &str, seq: u64| {
+                let inicio = format!("[ts=42] [CARTERA] f1 {tipo} corrida={CORRIDA} seq={seq} ");
+                linea.starts_with(&inicio)
+            };
+            if apaga.is_some_and(|seq| es("pulso", seq)) {
+                log.push_str(parada);
+            }
+            if es("pulso", n - 1) {
+                log.push_str(&cartera(ANTES));
+            }
+            if es("pulso", n) && !vista.is_empty() {
+                log.push_str(&cartera(vista));
+            }
+            if ["cierre", "residuo", "libro"].iter().any(|t| es(t, mala)) {
+                continue;
+            }
+            let mut linea = linea.replace(&format!("fotos={n}"), &format!("fotos={}", n - 1));
+            if es("pulso", mala) {
+                linea = linea.replace("COMPLETA", "INCOMPLETA causa=otra");
+            } else if es("par", mala) || es("srv", mala) {
+                let llave = format!("rev={mala} ");
+                let corte = linea.find(&llave).unwrap() + llave.len();
+                linea.replace_range(corte.., "causa=incompleta");
+            }
+            log.push_str(&linea);
+            log.push('\n');
+        }
+        log.replace("[ts=42]", &format!("[ts={T}]"))
+    };
+    let parada = candado(P) + &bucle(P);
+    let vista =
+        |indice: u64| format!("ts={T} fuente=WS era=3 socket=9 marca_idx_ms={indice} otros_usdt=0");
+    let buena = vista(P - 200);
+    let dictamen = |log: &str| archivos.evaluar(log.as_bytes(), &acta(), ARBOL);
+    let retiene = |log: &str, caso: &str| {
+        let salida = dictamen(log);
+        assert_eq!(salida.status.code(), Some(1), "{caso}: {salida:?}");
+        fila(&salida, "INCOMPLETA", "N/D");
+    };
+    let bueno = registro_con(n, Some(n), "", &parada, &buena);
+    let salida = dictamen(&bueno);
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let tsv = String::from_utf8_lossy(&salida.stdout);
+    assert!(
+        tsv.contains("incompletas=0 evaluables=100 excluidas=1"),
+        "{tsv}"
+    );
+    for (mala, apaga, delante, caso) in [
+        (n, None, "", "nadie pidió el apagado"),
+        (n, None, &*parada, "el apagado es de antes de la corrida"),
+        (n - 1, Some(n), "", "se incompletó antes del candado"),
+        (n, Some(n - 1), "", "el apagado duró más de un minuto"),
+        (n - 1, Some(n - 1), "", "no es el último pulso"),
+    ] {
+        retiene(&registro_con(mala, apaga, delante, &parada, &buena), caso);
+    }
+    // De las cuatro revisiones del 25 de diciembre: el orden de las líneas no basta
+    for (parada, caso) in [
+        (candado(T + 1) + &bucle(T + 1), "se pidió después del pulso"),
+        (
+            candado(P) + &candado(T) + &bucle(P),
+            "el candado sale dos veces",
+        ),
+        (
+            candado(P) + &candado(P - 1) + &bucle(P),
+            "y el reloj va hacia atrás",
+        ),
+        (candado(P), "no se sabe cuándo dejó de leer precios"),
+        (
+            candado(P + 1) + &bucle(P),
+            "dejó de leerlos antes de pedirlo",
+        ),
+        // Los cinco segundos los cuenta el bot desde que recibe el precio, y pudo recibir uno hasta ese momento
+        (
+            candado(T - 5_000) + &bucle(T - 5_000),
+            "el índice podía estar vivo para el bot",
+        ),
+    ] {
+        retiene(&registro_con(n, Some(n), "", &parada, &buena), caso);
+    }
+    for (vista, caso) in [
+        (vista(P - 5_001), "el índice ya estaba callado al pedirlo"),
+        (vista(T - 5_000), "el índice estaba vivo en el pulso"),
+        (
+            buena.replace("socket=9", "socket=10"),
+            "la cuenta cambió de socket",
+        ),
+        (buena.replace("era=3", "era=4"), "la cuenta cambió de era"),
+        (buena.replace("94800", "N/D"), "no hay precio del índice"),
+        (buena.replace("WS", "REST"), "la línea no es la del pulso"),
+        (
+            buena.replace("ts=100042", "ts=99941"),
+            "la línea es de antes",
+        ),
+        (
+            buena.replace("otros_usdt=0", "otros_usdt=7.1"),
+            "el bot sí tenía precios",
+        ),
+        (
+            buena.replace("otros_usdt=0", "otros_usdt=N/D"),
+            "no hubo observación",
+        ),
+        (String::new(), "no hay línea de la cartera"),
+    ] {
+        assert_ne!(vista, buena, "{caso}");
+        retiene(&registro_con(n, Some(n), "", &parada, &vista), caso);
+    }
+    let cuenta = format!("seq={n} rev={n} era=3 socket=");
+    for (de, a, caso) in [
+        (
+            "causa=otra".into(),
+            "causa=red".into(),
+            "no le faltaba el índice",
+        ),
+        (
+            format!("{cuenta}9"),
+            format!("{cuenta}10"),
+            "otro socket en el último pulso",
+        ),
+        (
+            "otros_usdt=7 ".into(),
+            "otros_usdt=0 ".into(),
+            "la cuenta sólo tiene USDT: no le puede faltar un precio",
+        ),
+    ] {
+        assert_eq!(bueno.matches(&*de).count(), 1, "{de}");
+        retiene(&bueno.replace(&*de, &a), caso);
+    }
+    // El bot lee la cuenta por REST en cuanto le falta algo. Desde el pulso anterior hasta el final, no libra a nadie
+    let antes_de = |linea: &str, que: &str| {
+        assert_eq!(bueno.matches(linea).count(), 1, "{linea}");
+        bueno.replace(linea, &format!("{que}{linea}"))
+    };
+    let anterior = cartera(ANTES).replace("[ts=42]", &format!("[ts={T}]"));
+    for que in [
+        "🔄 [CARTERA] cartera resincronizada por REST: [CARTERA] 60 s",
+        "[CARTERA] resinc sin aplicar (tarde)",
+        "🔄 [CAPITAL] puente resincronizado por REST: saldo $1.0000 · equity $1.0000",
+        "⚠️ [CAPITAL] resincronización REST sin aplicar (tarde); entradas vetadas",
+        "DEMO_TEL event=CARTERA_UPDATE ts=94938 fuente=REST era=3 socket=9 marca_idx_ms=94800 otros_usdt=7",
+    ] {
+        let que = format!("[ts=94938] {que}\n");
+        retiene(&antes_de(&candado(P), &que), &que);
+        retiene(&antes_de(&bucle(P), &que), &que);
+        retiene(&(bueno.clone() + &que), &que);
+        let salida = dictamen(&antes_de(&anterior, &que));
+        assert_eq!(salida.status.code(), Some(0), "{que}: {salida:?}");
+    }
+}
+
 #[test]
 fn f1_formato_fin_exige_procedencia() {
     let archivos = Archivos::crear();

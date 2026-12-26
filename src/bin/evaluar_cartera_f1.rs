@@ -428,7 +428,7 @@ impl Estadisticas {
 
     fn observar(&mut self, linea: &str, termina_en_lf: bool) {
         let (texto, ts) = prefijo_ts(linea.trim_end());
-        if self.control.observar(texto, termina_en_lf) {
+        if self.control.observar(texto, ts, termina_en_lf) {
             return;
         }
         if let Some(campos) = texto.strip_prefix(PULSO) {
