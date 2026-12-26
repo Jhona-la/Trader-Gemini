@@ -68,6 +68,7 @@ use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
+const MINUTO_MS: u64 = 60_000;
 const PESO: usize = 1200;
 const PAGINA: usize = 1500;
 const PAGOS: usize = 200;
@@ -275,6 +276,8 @@ enum Dato<'a> {
     /// El de la bolsa real: en Testnet faltan nueve de cada diez contratos de acciones.
     CatalogoReal,
     Volumen,
+    /// Lo último que vale cada contrato en la bolsa real.
+    Precios,
     Libros,
     Velas {
         simbolo: &'a str,
@@ -656,7 +659,7 @@ async fn completar(
 #[derive(Default)]
 struct Objetivo {
     ultima: u64,
-    /// De los contratos de bolsa: vale una hora, y sus órdenes van siempre pegadas al mejor precio.
+    /// De los contratos de bolsa: la lista vale una hora, y sus órdenes van siempre pegadas al mejor precio.
     bolsa: bool,
     // El índice del modelo sólo existe durante el cálculo. Después siempre se usa el símbolo.
     pesos: Mapa<(f64, f64)>,
@@ -666,12 +669,28 @@ struct Objetivo {
     mapa: String,
     /// Aparte de los pesos, y sin contar con ellos.
     parejas: Vec<gemelos::Pareja>,
+    /// Los contratos de bolsa cambian de peso cada minuto, con el precio de entonces.
+    vivo: Option<cerrada::Vivo>,
 }
 
 impl Objetivo {
     /// ¿Sigue siendo con el que hay que operar?
     fn vale(&self, ahora: u64) -> bool {
         self.ultima == corte_cada(periodo(self.bolsa), ahora)
+    }
+
+    /// ¿Ha empezado otro minuto desde que se miraron los precios de los contratos de bolsa?
+    fn toca(&self, ahora: u64) -> bool {
+        (self.vivo.as_ref()).is_some_and(|v| v.minuto != ahora / MINUTO_MS)
+    }
+
+    /// Los pesos con los precios de este minuto. Si no salen, se quedan los de antes.
+    fn al_minuto(&mut self, precios: &Value, ahora: u64) {
+        let Some(v) = &mut self.vivo else { return };
+        match v.pesos(precios, ahora) {
+            Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
+            Err(e) => eprintln!("BOLSA {e}"),
+        }
     }
 
     // La espera del disco queda en la tarea de cálculo, fuera del pulso de la mesa.
@@ -1303,6 +1322,10 @@ impl Ronda {
             println!("PAREJAS {n} de {de}");
         }
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
+        if objetivo.bolsa {
+            // Cada orden vive un minuto, como se midió. Lo que quede al volver la bolsa se cruza a la media hora
+            mesa = mesa.con_calma(MINUTO_MS, 30 * MINUTO_MS);
+        }
         // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
         let costes: Vec<_> = (nombres.iter())
             .map(|s| objetivo.costes.get(s).copied().unwrap_or(1.0))
@@ -1332,7 +1355,7 @@ impl Ronda {
             // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
             mesa.quiero(i, cantidad);
         }
-        Ok(Self {
+        let mut ronda = Self {
             ultima: objetivo.ultima,
             bolsa: objetivo.bolsa,
             nombres,
@@ -1340,7 +1363,26 @@ impl Ronda {
             retiradas: fuera.into_iter().collect(),
             reales,
             mesa,
-        })
+        };
+        if objetivo.bolsa {
+            ronda.mueve(&objetivo.pesos, capital * tamano);
+        }
+        Ok(ronda)
+    }
+
+    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está.
+    fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64) {
+        for (i, s) in self.nombres.iter().enumerate() {
+            let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
+                continue;
+            };
+            let q = peso * dinero / precio;
+            let hay = self.mesa.posicion(i);
+            let basta = peso == 0.0 || (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
+            let lotes = q.signum() * en_lotes(self.filtros[i].limite, q.abs());
+            self.mesa.quiero(i, if basta { lotes } else { hay });
+            self.reales[i] = Some(precio);
+        }
     }
 
     fn vigente(&self, ahora: u64, reglas: &Mapa<Reglas>) -> bool {
@@ -1650,6 +1692,7 @@ const FINANCIACION: &str = "/fapi/v1/fundingRate";
 const LIBROS: &str = "/fapi/v1/ticker/bookTicker";
 const INFO: &str = "/fapi/v1/exchangeInfo";
 const VOLUMEN: &str = "/fapi/v1/ticker/24hr";
+const PRECIOS: &str = "/fapi/v2/ticker/price";
 const VELAS: &str = "/fapi/v1/klines";
 const PRIMAS: &str = "/fapi/v1/premiumIndexKlines";
 
@@ -1673,6 +1716,7 @@ impl Peticion {
             Dato::Catalogo => (INFO, String::new(), 1, Critica),
             Dato::CatalogoReal => (INFO, String::new(), 1, Batch),
             Dato::Volumen => (VOLUMEN, String::new(), 40, Batch),
+            Dato::Precios => (PRECIOS, String::new(), 2, Lectura),
             Dato::Libros => (LIBROS, String::new(), 5, Lectura),
             Dato::Velas {
                 simbolo,
@@ -3145,6 +3189,16 @@ async fn vigilar<B: Bolsa>(
                 eprintln!("reparto sin apuntar: {e}");
             }
         }
+        if let Some(o) = objetivo.as_mut().filter(|o| o.toca(ahora)) {
+            match b.datos(Dato::Precios).await {
+                Ok(v) => o.al_minuto(&v, ahora),
+                Err(e) => eprintln!("{voz}sin precios: {e}"),
+            }
+            if let (Some(r), Some(c)) = (&mut motor.ronda, &cuenta) {
+                let capital = reparto::parte_cartera(c.patrimonio);
+                r.mueve(&o.pesos, capital * motor.tamano);
+            }
+        }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         if parar {
             if iniciada && motor.a_cero(cuenta.as_ref()) {
@@ -3487,6 +3541,76 @@ mod pruebas {
         };
         assert_eq!(pone(&objetivo()), 0);
         assert_eq!(pone(&de_bolsa(objetivo().pesos)), 1);
+    }
+
+    #[test]
+    fn cada_minuto_puede_querer_otra_cosa_y_la_orden_aguanta_en_su_sitio() {
+        let quiere = |r: &mut Ronda, p: f64| r.mueve(&Mapa::from([(S.into(), (p, 100.0))]), INICIO);
+        let mut r = {
+            let o = de_bolsa(objetivo().pesos);
+            Ronda::nueva(&o, &cuenta(0.0, INICIO), &contratos(), 7, 1.0).unwrap()
+        };
+        let pide = |r: &mut Ronda, s: u64| {
+            let t = T + s * 1000;
+            r.segundo(t, &libro(t), &mut Mapa::new(), false)
+        };
+        // Quiere el 10 % de 1.000, que son 100, a 100
+        let pone = |m: &[Mandato], lado, cuanto: f64| {
+            assert!(
+                matches!(m, [Mandato::Poner { lado: l, cantidad, .. }]
+                    if *l == lado && (cantidad - cuanto).abs() < 1e-9),
+                "{m:?}"
+            );
+        };
+        pone(&pide(&mut r, 0), Lado::Compra, 1.0);
+        // Un poco más cada minuto: la orden sigue donde estaba
+        for s in [3, 20] {
+            quiere(&mut r, 0.104);
+            assert!(pide(&mut r, s).is_empty());
+        }
+        // Lo contrario: se retira, y la nueva espera a que haya pasado un minuto desde la anterior
+        quiere(&mut r, -0.1);
+        assert!(matches!(
+            pide(&mut r, 23)[..],
+            [Mandato::Quitar { id: 7, .. }]
+        ));
+        r.mesa.parte(0, 7, 0.0, false);
+        assert!(pide(&mut r, 26).is_empty());
+        pone(&pide(&mut r, 60), Lado::Venta, 1.0);
+        // Llena. Lo que cambie menos de medio punto del total no se toca
+        r.mesa.parte(0, 8, 1.0, false);
+        quiere(&mut r, -0.104);
+        assert!(pide(&mut r, 120).is_empty());
+        quiere(&mut r, -0.106);
+        pone(&pide(&mut r, 123), Lado::Venta, 0.06);
+    }
+
+    #[test]
+    fn al_volver_la_bolsa_lo_que_no_se_llena_se_cruza_a_la_media_hora() {
+        let nada = de_bolsa(Mapa::new());
+        let mut r = Ronda::nueva(&nada, &cuenta(0.9, INICIO), &contratos(), 7, 1.0).unwrap();
+        let mut pide = |s: u64| {
+            let t = T + s * 1000;
+            let m = r.segundo(t, &libro(t), &mut Mapa::new(), false);
+            for m in &m {
+                if let Mandato::Quitar { moneda, id } = *m {
+                    r.mesa.parte(moneda, id, 0.0, false);
+                }
+            }
+            m
+        };
+        assert!(matches!(pide(0)[..], [Mandato::Poner { .. }]));
+        assert!(!pide(1799)
+            .iter()
+            .any(|m| matches!(m, Mandato::Quitar { .. })));
+        assert!(matches!(pide(1800)[..], [Mandato::Quitar { .. }]));
+        assert!(matches!(
+            pide(1803)[..],
+            [Mandato::Cruzar {
+                solo_reduce: true,
+                ..
+            }]
+        ));
     }
 
     #[test]

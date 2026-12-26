@@ -1,14 +1,46 @@
-//! De dónde salen los pesos de los contratos de bolsa: las velas de todos ellos en la bolsa real y la regla de
-//! [`strategy_core::bolsa_cerrada`]. En Testnet sólo cotiza uno de cada diez, pero los demás ayudan a saber qué se
-//! mueve junto.
+//! De dónde salen los pesos de los contratos de bolsa: cada hora, las velas de todos ellos en la bolsa real; cada
+//! minuto, su precio de entonces, y la regla de [`strategy_core::bolsa_cerrada`]. En Testnet sólo cotiza uno de cada
+//! diez, pero los demás ayudan a saber qué se mueve junto.
 use super::*;
+use futures_util::future::join_all;
 use strategy_core::bolsa_cerrada::{self as regla, HORAS};
+
+/// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden. Con la mitad o con
+/// el doble gana lo mismo; con esto son unas ocho órdenes por minuto.
+pub(super) const ORDEN: f64 = 0.005;
 
 /// Cierre y dinero de las últimas [`HORAS`] horas de un contrato. `NaN` antes de que cotizara.
 pub(super) struct Velas {
     ultima: u64,
     cierre: Vec<f64>,
     dinero: Vec<f64>,
+}
+
+/// Lo que hace falta para rehacer los pesos con otro precio.
+pub(super) struct Vivo {
+    foto: regla::Foto,
+    /// En el orden de la foto.
+    nombres: Vec<String>,
+    /// Cuándo se miraron los precios por última vez.
+    pub(super) minuto: u64,
+}
+
+impl Vivo {
+    /// Peso y precio de cada uno. Los que no cuentan en este cierre no salen.
+    pub(super) fn pesos(&self, precios: &Value, ahora: u64) -> Resultado<Mapa<(f64, f64)>> {
+        let valen: BTreeMap<_, _> = (filas(precios)?.iter())
+            .map(|v| (v["symbol"].as_str(), numero(&v["price"])))
+            .collect();
+        let vale = |s: &String| valen.get(&Some(s.as_str())).and_then(|p| p.clone().ok());
+        let precios: Vec<_> = (self.nombres.iter())
+            .map(|s| vale(s).unwrap_or(f64::NAN))
+            .collect();
+        let pesos = (self.foto.pesos(&precios, ahora)).ok_or("contratos insuficientes")?;
+        Ok((self.nombres.iter().zip(pesos).zip(precios))
+            .filter(|((_, p), precio)| *p != 0.0 && precio.is_finite())
+            .map(|((s, p), precio)| (s.clone(), (p, precio)))
+            .collect())
+    }
 }
 
 fn es_suyo(v: &Value) -> bool {
@@ -27,21 +59,20 @@ pub(super) fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
     contratos_de(info, |_| true, es_suyo)
 }
 
-/// Pone al día las velas de un contrato. Si no llegan, se queda como estaba y a la hora siguiente se piden todas las
-/// que falten.
-async fn completar(
-    b: &impl Bolsa,
-    s: &str,
-    ultima: u64,
-    memoria: &mut Mapa<Velas>,
-) -> Resultado<()> {
-    let n = memoria.get(s).map_or(HORAS, |v| {
+/// Cuántas velas le faltan a un contrato hasta `ultima`.
+fn faltan(v: Option<&Velas>, ultima: u64) -> usize {
+    v.map_or(HORAS, |v| {
         ((ultima.saturating_sub(v.ultima) / HORA_MS) as usize).min(HORAS)
-    });
-    if n == 0 {
-        return Ok(());
-    }
+    })
+}
+
+/// Las últimas `n` velas de un contrato: cierre y dinero de cada hora.
+async fn bajar(b: &impl Bolsa, s: &str, ultima: u64, n: usize) -> Resultado<Vec<[f64; 2]>> {
     let desde = ultima + HORA_MS - n as u64 * HORA_MS;
+    let mut nuevas = vec![[f64::NAN; 2]; n];
+    if n == 0 {
+        return Ok(nuevas);
+    }
     let datos = b
         .datos(Dato::Velas {
             simbolo: s,
@@ -50,28 +81,35 @@ async fn completar(
             prima: false,
         })
         .await?;
-    let mut nuevas = vec![[f64::NAN; 2]; n];
     for fila in filas(&datos)? {
         let t = fila[0].as_u64().ok_or("vela sin hora")?;
         let i = t.checked_sub(desde).filter(|d| d % HORA_MS == 0);
         let hueco = i.and_then(|d| nuevas.get_mut((d / HORA_MS) as usize));
         *hueco.ok_or("vela fuera de página")? = [numero(&fila[4])?, numero(&fila[7])?];
     }
-    let v = memoria.entry(s.into()).or_insert_with(|| Velas {
-        ultima,
-        cierre: vec![f64::NAN; HORAS],
-        dinero: vec![f64::NAN; HORAS],
-    });
-    for (columna, cual) in [(&mut v.cierre, 0), (&mut v.dinero, 1)] {
-        columna.drain(..n);
-        columna.extend(nuevas.iter().map(|x| x[cual]));
-    }
-    v.ultima = ultima;
-    Ok(())
+    Ok(nuevas)
 }
 
-/// Lo que tiene que haber de cada contrato durante la hora que empieza. Con la bolsa abierta, nada: lo que quede se
-/// cierra.
+impl Velas {
+    fn vacias() -> Self {
+        Self {
+            ultima: 0,
+            cierre: vec![f64::NAN; HORAS],
+            dinero: vec![f64::NAN; HORAS],
+        }
+    }
+
+    fn pon(&mut self, ultima: u64, nuevas: &[[f64; 2]]) {
+        for (columna, cual) in [(&mut self.cierre, 0), (&mut self.dinero, 1)] {
+            columna.drain(..nuevas.len());
+            columna.extend(nuevas.iter().map(|x| x[cual]));
+        }
+        self.ultima = ultima;
+    }
+}
+
+/// Lo que tiene que haber de cada contrato al empezar esta hora, y con qué rehacerlo cada minuto. Con la bolsa abierta,
+/// nada: lo que quede se cierra.
 pub(super) async fn calcular(
     b: &impl Bolsa,
     reglas: &Mapa<Reglas>,
@@ -83,7 +121,8 @@ pub(super) async fn calcular(
         bolsa: true,
         ..Default::default()
     };
-    if !regla::cerrada(ultima) {
+    let fin = ultima + HORA_MS;
+    if !regla::cerrada(fin) {
         memoria.clear();
         return Ok(o);
     }
@@ -93,22 +132,31 @@ pub(super) async fn calcular(
         .map(simbolo)
         .collect::<Resultado<_>>()?;
     memoria.retain(|s, _| nombres.contains(&s.as_str()));
-    let mut faltan = 0;
-    for s in &nombres {
+    let mut fallan = 0;
+    // De ocho en ocho: mientras no acabe, no hay órdenes puestas
+    for juntos in nombres.chunks(8) {
         if corte_cada(HORA_MS, b.ahora()) != ultima {
             return Err("corte vencido".into());
         }
-        if let Err(e) = completar(b, s, ultima, memoria).await {
-            println!("BOLSA {s} sin velas: {e}");
-            faltan += 1;
-            // Uno raro se queda fuera. Si son muchos, lo raro es la red
-            if faltan * 10 > nombres.len() {
-                return Err(e);
+        let piden = (juntos.iter()).map(|s| bajar(b, s, ultima, faltan(memoria.get(*s), ultima)));
+        for (s, llega) in juntos.iter().zip(join_all(piden).await) {
+            match llega {
+                Ok(nuevas) => {
+                    (memoria.entry((*s).into()).or_insert_with(Velas::vacias)).pon(ultima, &nuevas)
+                }
+                // Si no llegan, se queda como estaba y a la hora siguiente se piden todas las que falten
+                Err(e) => {
+                    println!("BOLSA {s} sin velas: {e}");
+                    fallan += 1;
+                    // Uno raro se queda fuera. Si son muchos, lo raro es la red
+                    if fallan * 10 > nombres.len() {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
-    let fin = ultima + HORA_MS;
     let velas: Vec<_> = (memoria.iter())
         .filter(|(_, v)| v.ultima == ultima)
         .collect();
@@ -125,12 +173,15 @@ pub(super) async fn calcular(
             }
         })
         .collect();
-    let pesos = regla::pesos(&series, ultima).ok_or("contratos insuficientes")?;
-    for ((s, v), p) in velas.into_iter().zip(pesos).filter(|(_, p)| *p != 0.0) {
-        o.pesos.insert(s.clone(), (p, v.cierre[HORAS - 1]));
-        // Sin banda: la regla ya anda sólo una parte del camino
-        o.costes.insert(s.clone(), 0.0);
-    }
+    let vivo = Vivo {
+        foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
+        nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
+        minuto: b.ahora() / MINUTO_MS,
+    };
+    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?, b.ahora())?;
+    // Sin banda: de eso se encarga ORDEN
+    o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
+    o.vivo = Some(vivo);
     Ok(o)
 }
 
@@ -178,8 +229,9 @@ mod pruebas {
         roto: Option<usize>,
     }
 
+    /// Lo que vale en ese instante.
     fn precio(i: usize, t: u64) -> f64 {
-        let h = (t / HORA_MS) as f64;
+        let h = t as f64 / HORA_MS as f64;
         let x = 0.01 * (h * 0.9).sin() + 0.004 * ((h * (1.1 + 0.37 * i as f64)).sin());
         100.0 * (1.0 + i as f64) * x.exp()
     }
@@ -193,7 +245,7 @@ mod pruebas {
                 Dato::CatalogoReal => info(),
                 Dato::Libros => (0..TODOS)
                     .map(|i| {
-                        let p = precio(i, corte_cada(HORA_MS, self.ahora()));
+                        let p = precio(i, self.ahora());
                         // El tres vale otra cosa en Testnet
                         let p = if i == 3 { p * 1.2 } else { p };
                         json!({"symbol": format!("C{i:02}USDT"), "bidPrice": p * 0.9999, "askPrice": p * 1.0001})
@@ -208,10 +260,13 @@ mod pruebas {
                     (0..n as u64)
                         .map(|k| {
                             let t = desde + k * HORA_MS;
-                            json!([t + desvia, 0, 0, 0, precio(i, t), 0, 0, 1e6])
+                            json!([t + desvia, 0, 0, 0, precio(i, t + HORA_MS), 0, 0, 1e6])
                         })
                         .collect()
                 }
+                Dato::Precios => (0..TODOS)
+                    .map(|i| json!({"symbol": format!("C{i:02}USDT"), "price": precio(i, self.ahora()).to_string()}))
+                    .collect(),
                 _ => return Err("no se pide".into()),
             })
         }
@@ -276,8 +331,34 @@ mod pruebas {
             .unwrap();
         assert_eq!(sigue.pesos, nueva.pesos);
 
+        // Un cuarto de hora después cambian sin pedir una vela más, y dan lo mismo que calculado entonces
+        let mut o = sigue;
+        assert!(!o.toca(b.ahora()));
+        b.ahora.fetch_add(15 * MINUTO_MS, Ordering::Relaxed);
+        b.pedidas.lock().unwrap().clear();
+        assert!(o.toca(b.ahora()));
+        let antes = o.pesos.clone();
+        o.al_minuto(&b.datos(Dato::Precios).await.unwrap(), b.ahora());
+        assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
+        let nueva = calcular(&b, &reglas, hora(&b), &mut Mapa::new())
+            .await
+            .unwrap();
+        assert_eq!(o.pesos, nueva.pesos);
+        // Sin precios se queda con lo que tenía, y lo vuelve a intentar
+        b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
+        o.al_minuto(&json!({"code": -1}), b.ahora());
+        assert!(o.pesos == nueva.pesos && o.toca(b.ahora()));
+
+        // En la primera hora de cierre ya se opera
+        b.ahora
+            .store(T - 11 * HORA_MS + 10 * MINUTO_MS, Ordering::Relaxed);
+        let o = calcular(&b, &reglas, hora(&b), &mut Mapa::new())
+            .await
+            .unwrap();
+        assert_eq!(o.pesos.len(), 9);
+
         // Abierta la bolsa no se quiere ninguno ni se pide nada
-        b.ahora.store(T + 48 * HORA_MS, Ordering::Relaxed);
+        b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
         let o = calcular(&b, &reglas, hora(&b), &mut memoria).await.unwrap();
         assert!(o.bolsa && o.pesos.is_empty() && memoria.is_empty());

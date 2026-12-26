@@ -1,11 +1,12 @@
 """La regla de crates/strategy-core/src/bolsa_cerrada.rs escrita aparte, con numpy, sobre datos inventados.
 
-Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Regla: PREREGISTRO_BOLSA_CERRADA.md.
+Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md y
+PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md.
 """
 
 import numpy as np
 
-ANTES, ATRAS, HORAS, MEMORIA, PASO, TOPE = 336, 48, 433, 8, 0.25, 0.05
+ANTES, ATRAS, HORAS, OLVIDA, TOPE = 336, 48, 433, 0.5 ** (1 / 8), 0.05
 
 
 def inventa(contratos=24):
@@ -27,10 +28,12 @@ def inventa(contratos=24):
     return cierres
 
 
-def pesos(cierres, van, quedan):
+def pesos(cierres, ahora, van, quedan, lleva):
+    """`van`, horas de cierre acabadas. `quedan`, las que quedan después de la que está en curso. `lleva`, qué parte."""
     quita = max(0, 3 - quedan)
-    van -= quita
-    c = cierres[:, HORAS - quita - van - ANTES - 1 : HORAS - quita]
+    sobran = max(0, quita - 1)
+    van -= sobran
+    c = cierres[:, HORAS - sobran - van - ANTES - 1 : HORAS - sobran]
     r = np.diff(np.log(c))
     antes = r[:, :ANTES]
     desvio = antes.std(1)
@@ -39,22 +42,24 @@ def pesos(cierres, van, quedan):
     valores, u = np.linalg.eigh(z @ z.T / ANTES)
     k = min(int((valores > (1 + np.sqrt(n / ANTES)) ** 2).sum()), n // 3)
     u = u[:, n - k :]
-    x = (r / desvio[:, None])[:, ::-1][:, :ATRAS]
+    x = (r / desvio[:, None])[:, ANTES:][:, ::-1][:, :ATRAS]
     x = x - u @ (u.T @ x)
-    recuerda = [
-        sum(PASO * (1 - PASO) ** j * 0.5 ** ((a - j) / MEMORIA) for j in range(min(van, a + 1)))
-        for a in range(ATRAS)
-    ]
-    andado = 1 - (1 - PASO) ** van
-    s = -(x * recuerda).sum(1) * np.sqrt(1 - 0.25 ** (1 / MEMORIA)) / andado
-    s = np.clip(s, -3, 3)
+    s = (x * OLVIDA ** np.arange(x.shape[1])).sum(1)
+    if quita == 0:
+        x = np.log(ahora / c[:, -1]) / desvio
+        s = s * OLVIDA + x - u @ (u.T @ x)
+    s = np.clip(-s * np.sqrt(1 - OLVIDA**2), -3, 3)
     s = s - u @ (u.T @ s)
     w = s / desvio
     tope = max(TOPE, 1.5 / n)
-    return k, np.clip(w / np.abs(w).sum(), -tope, tope) * andado * (1 - PASO) ** quita
+    queda = 0.75 ** (quita - 1 + lleva) if quita else 1.0
+    return k, np.clip(w / np.abs(w).sum(), -tope, tope) * queda
 
 
 if __name__ == "__main__":
-    for van, quedan in ((1, 71), (30, 42), (71, 1)):
-        k, w = pesos(inventa(), van, quedan)
+    c = inventa()
+    # Desde la última vela, los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %
+    mueve = [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(len(c))]
+    for van, quedan, lleva in ((0, 71, 0.25), (30, 41, 0.5), (69, 2, 0.5), (71, 0, 0.5)):
+        k, w = pesos(c, c[:, -1] * mueve, van, quedan, lleva)
         print(van, quedan, k, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")

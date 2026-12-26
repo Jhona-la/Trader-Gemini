@@ -5,7 +5,7 @@
 //! orden, venga por donde venga ([`Mesa::parte`], [`Mesa::no_existe`]). Una respuesta perdida se
 //! resuelve preguntando, nunca repitiendo la orden.
 
-use crate::orden_cartera::{quiere, Cotizacion, Lado, Quiere};
+use crate::orden_cartera::{quiere, Cotizacion, Lado, Quiere, VENTANA_MS};
 
 /// Cada cuánto se puede mover una orden. Con 1, 2, 5 o 10 segundos el coste medido es el mismo.
 pub const REFRESCO_MS: u64 = 5_000;
@@ -79,6 +79,8 @@ pub struct Mesa {
     reglas: Vec<Regla>,
     lineas: Vec<Linea>,
     siguiente: u64,
+    refresco_ms: u64,
+    ventana_ms: u64,
 }
 
 impl Mesa {
@@ -97,7 +99,15 @@ impl Mesa {
             lineas: posiciones.iter().map(linea).collect(),
             reglas,
             siguiente: primer_id,
+            refresco_ms: REFRESCO_MS,
+            ventana_ms: VENTANA_MS,
         })
+    }
+
+    /// Otra calma: cada cuánto se puede mover una orden, y cuánto se espera antes de cruzar.
+    pub fn con_calma(mut self, refresco_ms: u64, ventana_ms: u64) -> Self {
+        (self.refresco_ms, self.ventana_ms) = (refresco_ms, ventana_ms);
+        self
     }
 
     pub fn posicion(&self, moneda: usize) -> f64 {
@@ -153,6 +163,7 @@ impl Mesa {
         freno: bool,
     ) -> Vec<Mandato> {
         let mut salida = Vec::new();
+        let ya_llevaba = VENTANA_MS.saturating_sub(self.ventana_ms);
         for (moneda, l) in self.lineas.iter_mut().enumerate() {
             let (Some(&libro), Some(&nota)) = (libros.get(moneda), notas.get(moneda)) else {
                 continue;
@@ -167,7 +178,8 @@ impl Mesa {
             let quiere = match lado {
                 Some(lado) if !freno => {
                     let empezo = *l.empezo_ms.get_or_insert(ahora_ms);
-                    let q = quiere(lado, ahora_ms.saturating_sub(empezo), ahora_ms, libro, nota);
+                    let lleva = ahora_ms.saturating_sub(empezo) + ya_llevaba;
+                    let q = quiere(lado, lleva, ahora_ms, libro, nota);
                     if q == Quiere::Soltar {
                         l.empezo_ms = None;
                     }
@@ -181,7 +193,7 @@ impl Mesa {
                     <= signo(v.lado) * resta + self.reglas[moneda].paso * 1e-3;
                 let en_su_sitio =
                     v.precio.is_none() || quiere == v.precio.map_or(Quiere::Fuera, Quiere::Precio);
-                let puede_mover = ahora_ms.saturating_sub(v.enviada_ms) >= REFRESCO_MS;
+                let puede_mover = ahora_ms.saturating_sub(v.enviada_ms) >= self.refresco_ms;
                 if v.quitando || v.precio.is_none() {
                     // contestará o hay que preguntar; si al preguntar sigue viva, se retira otra vez
                     if callada >= PREGUNTA_MS {
@@ -202,7 +214,7 @@ impl Mesa {
             }
             let espera = l
                 .enviada_ms
-                .is_some_and(|t| ahora_ms.saturating_sub(t) < REFRESCO_MS);
+                .is_some_and(|t| ahora_ms.saturating_sub(t) < self.refresco_ms);
             let (Some((lado, cantidad, solo_reduce)), false) = (falta, espera) else {
                 continue;
             };
