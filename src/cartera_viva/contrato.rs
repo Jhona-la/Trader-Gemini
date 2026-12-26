@@ -95,12 +95,17 @@ impl EnUsdc {
             .filter_map(|v| Some((v["symbol"].as_str()?.into(), v["onboardDate"].clone())))
             .collect();
         self.traducir(&mut info["symbols"], |_| Ok(false))?;
-        for v in info["symbols"].as_array_mut().into_iter().flatten() {
+        // Sin su contrato en USDT no hay de dónde sacar la señal: la moneda se queda sin reglas y se cierra.
+        (info["symbols"].as_array_mut().ok_or("catálogo sin lista")?).retain_mut(|v| {
             let Some(s) = v["symbol"].as_str().filter(|s| self.0.contains(*s)) else {
-                continue;
+                return true;
             };
-            v["onboardDate"] = altas[s].clone();
-        }
+            let Some(alta) = altas.get(s) else {
+                return false;
+            };
+            v["onboardDate"] = alta.clone();
+            true
+        });
         Ok(())
     }
 
@@ -117,7 +122,8 @@ impl EnUsdc {
     }
 
     /// Con un solo activo de garantía, cada contrato gasta sólo su dinero: con lo que hay en USDT no se podría
-    /// abrir en USDC ni al revés. Y si queda algo en el contrato que no se usa, nadie lo cerraría.
+    /// abrir en USDC ni al revés. Y si queda algo en un contrato que no se usa, nadie lo vería ni lo cerraría:
+    /// ni el de USDT de una que se opera en USDC, ni el de USDC de una que no.
     pub(super) fn comprobar(&self, mut cuenta: Value) -> Resultado<()> {
         if !self.0.is_empty() && cuenta["multiAssetsMargin"] != true {
             return Err("la cuenta no admite USDT y USDC como garantía a la vez".into());
@@ -127,7 +133,14 @@ impl EnUsdc {
                 0.0 => Ok(false),
                 q => Err(format!("hay {q} en su contrato en USDT y se opera en USDC")),
             }
-        })
+        })?;
+        for v in filas(&cuenta["positions"])? {
+            let s = v["symbol"].as_str().unwrap_or_default();
+            if s.ends_with("USDC") && numero(&v["positionAmt"])? != 0.0 {
+                return Err(format!("hay {} en {s} y no se opera", v["positionAmt"]));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +206,22 @@ mod pruebas {
         let mut v = info("SETTLING");
         e.catalogo(&mut v).unwrap();
         assert!(!super::super::catalogo(&v).unwrap().contains_key("BTCUSDT"));
+        // y si el que se retira es el de USDT, tampoco hay reglas, y nada se para
+        let mut v = info("TRADING");
+        v["symbols"].as_array_mut().unwrap().remove(0);
+        e.catalogo(&mut v).unwrap();
+        let r = super::super::catalogo(&v).unwrap();
+        assert_eq!(r.keys().collect::<Vec<_>>(), ["ETHUSDT", "NOESTAUSDT"]);
+        // al volver a arrancar, la moneda ya no está en la lista: si queda algo en su contrato, no se arranca
+        let otra = EnUsdc::del_catalogo(&v).unwrap();
+        assert_eq!(otra.contrato("BTCUSDT"), "BTCUSDT");
+        let cuenta = |q: &str| json!({"multiAssetsMargin": true, "positions": [{"symbol": "BTCUSDC", "positionAmt": q}]});
+        assert!(otra
+            .comprobar(cuenta("0.5"))
+            .unwrap_err()
+            .contains("BTCUSDC"));
+        assert!(otra.comprobar(cuenta("0.000")).is_ok());
+        assert!(e.comprobar(cuenta("0.5")).is_ok());
     }
 
     #[test]
@@ -257,7 +286,10 @@ mod pruebas {
         // sin ninguna en USDC todo queda como estaba
         let nada = EnUsdc(BTreeSet::new());
         assert_eq!(nada.dinero(&json!({})), Ok(0.0));
-        assert!(nada.comprobar(cuenta("0.1", false)).is_ok());
+        let mut v = cuenta("0.1", false);
+        assert!(nada.comprobar(v.clone()).is_err());
+        v["positions"][1]["positionAmt"] = "0".into();
+        assert!(nada.comprobar(v).is_ok());
     }
 
     #[test]
