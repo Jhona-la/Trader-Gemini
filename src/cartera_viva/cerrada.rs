@@ -30,17 +30,42 @@ pub(super) struct Velas {
 /// Lo que más se acerca a ese dinero en lotes enteros, sin pasarse de una cuarta parte más. Cero si la orden más pequeña
 /// que admite Binance ya se pasa: con 8 dólares por contrato, uno de cada veinte no se puede llevar. Redondeando siempre
 /// hacia abajo se quedaba sin poner un dólar de cada ocho.
-pub(super) fn al_lote(f: Filtro, dinero: f64, precio: f64) -> f64 {
+fn al_lote(f: Filtro, dinero: f64, precio: f64) -> f64 {
     let lote = f.step_size * precio;
     // La orden se pone al mejor precio del libro, que puede quedar algo por debajo del de ahora
     let minimo = (1.02 * f.min_notional / lote - 1e-9)
         .ceil()
         .max(f.min_qty / f.step_size);
     let tope = (1.25 * dinero / lote + 1e-9).floor();
-    if minimo > tope {
-        return 0.0;
+    // Sin precio, el tope no es un número y tampoco se cumple
+    if minimo <= tope && tope.is_finite() {
+        en_lotes(f, (dinero / lote).round().clamp(minimo, tope) * f.step_size)
+    } else {
+        0.0
     }
-    en_lotes(f, (dinero / lote).round().clamp(minimo, tope) * f.step_size)
+}
+
+/// Cuánto tiene que haber de un contrato si hay `hay` y le toca ese dinero, con su signo. En lotes enteros. No se toca por
+/// menos de `orden`, ni por menos de lote y medio del mismo lado mientras lo que hay no se haya pasado de la mitad más. El
+/// que ya no se quiere se cierra entero. Si no `abre`, sólo se quita.
+pub(super) fn meta(f: Filtro, hay: f64, toca: f64, precio: f64, abre: bool, orden: f64) -> f64 {
+    let (lado, toca) = (toca.signum(), toca.abs());
+    let mut q = lado * al_lote(f, toca, precio);
+    if q == 0.0 && toca > 0.0 && lado * hay > 0.0 {
+        // Ya está dentro y ahora no se podría abrir: sigue, con una cuarta parte de más o un lote como mucho
+        let cabe = (1.25 * toca / precio).max(f.step_size).max(f.min_qty);
+        q = lado * en_lotes(f, hay.abs().min(cabe));
+    }
+    if !abre {
+        q = q.clamp(hay.min(0.0), hay.max(0.0));
+    }
+    let falta = (q - hay).abs();
+    let casi = q * hay > 0.0 && falta < 1.5 * f.step_size && hay.abs() * precio <= 1.5 * toca;
+    if q == 0.0 || !casi && falta * precio >= orden {
+        q
+    } else {
+        hay
+    }
 }
 
 /// Lo que se sabe de un cierre de una hora para otra.
@@ -54,7 +79,8 @@ pub(super) struct Memoria {
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     foto: regla::Foto,
-    tope: f64,
+    /// El capital que se pone, en veces la cuenta.
+    veces: f64,
     /// En el orden de la foto.
     nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -63,14 +89,14 @@ pub(super) struct Vivo {
 
 impl Vivo {
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
-    /// `hay`, lo que se lleva: al que está dentro hay que ganarle el sitio. `cabe`, si con ese dinero, en veces el total,
-    /// se le puede mandar una orden a ese precio.
+    /// Al que ya está en la cuenta hay que ganarle el sitio. El que con el dinero que hay no llega a una orden no ocupa
+    /// el de otro.
     pub(super) fn pesos(
         &self,
         precios: &Value,
         ahora: u64,
-        hay: &Mapa<f64>,
-        cabe: impl Fn(&String, f64, f64) -> bool,
+        cuenta: &Cuenta,
+        reglas: &Mapa<Reglas>,
         memoria: &mut Memoria,
     ) -> Resultado<Mapa<(f64, f64)>> {
         let valen: Mapa<f64> = (filas(precios)?.iter())
@@ -92,11 +118,15 @@ impl Vivo {
             })
             .collect();
         let precios = vistos.last().map(|v| v.precios.clone()).unwrap_or_default();
+        let tope = tope(self.veces);
+        let dinero = reparto::parte_cartera(cuenta.patrimonio) * self.veces * tope;
         let llega: Vec<_> = (self.nombres.iter().zip(&precios))
-            .map(|(s, precio)| cabe(s, *precio, self.tope))
+            .map(|(s, precio)| {
+                (reglas.get(s)).is_some_and(|r| al_lote(r.limite, dinero, *precio) > 0.0)
+            })
             .collect();
         let pesos = (self.foto)
-            .pesos(&vistos, &en_orden(hay, 0.0), &llega, self.tope)
+            .pesos(&vistos, &en_orden(&cuenta.posiciones, 0.0), &llega, tope)
             .ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
@@ -176,8 +206,8 @@ pub(super) async fn calcular(
     b: &impl Bolsa,
     reglas: &Mapa<Reglas>,
     ultima: u64,
-    tope: f64,
-    hay: &Mapa<f64>,
+    veces: f64,
+    cuenta: &Cuenta,
     memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
     let mut o = Objetivo {
@@ -241,13 +271,12 @@ pub(super) async fn calcular(
     let ahora = b.ahora();
     let vivo = Vivo {
         foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
-        tope,
+        veces,
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         minuto: ahora / MINUTO_MS,
     };
-    // Aquí no se sabe cuánto dinero hay. Al empezar el minuto siguiente, sí
     let precios = b.datos(Dato::Precios).await?;
-    o.pesos = vivo.pesos(&precios, ahora, hay, |_, _, _| true, memoria)?;
+    o.pesos = vivo.pesos(&precios, ahora, cuenta, reglas, memoria)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -288,6 +317,14 @@ mod pruebas {
         en_usdc["marginAsset"] = "USDC".into();
         s.push(en_usdc);
         json!({"symbols": s})
+    }
+
+    /// Una cuenta vacía a la que le llega para todos.
+    fn de_sobra() -> Cuenta {
+        Cuenta {
+            patrimonio: 1e5,
+            ..Default::default()
+        }
     }
 
     /// Una bolsa real de mentira: cada contrato con su precio, que se mueve a su aire.
@@ -380,9 +417,9 @@ mod pruebas {
         // En Testnet cotiza la mitad
         let mut reglas = catalogo(&info()).unwrap();
         reglas.retain(|s, _| s[1..3].parse::<usize>().unwrap() < 10);
-        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
+        let (nada, mut memoria) = (de_sobra(), Memoria::default());
         let hora = |b: &Feria| corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [HORAS; TODOS]);
@@ -400,13 +437,13 @@ mod pruebas {
             ..Default::default()
         };
         let mut otra = ya_vistos(&memoria);
-        let sigue = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
+        let sigue = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [1; TODOS]);
         assert!(memoria.vistos.len() == 2 && memoria.vistos[1].1.len() == TODOS);
         // Lo mismo que si lo pidiera todo de nuevo
-        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut otra)
+        let nueva = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(sigue.pesos, nueva.pesos);
@@ -420,41 +457,61 @@ mod pruebas {
         let antes = o.pesos.clone();
         let mut otra = ya_vistos(&memoria);
         let precios = b.datos(Dato::Precios).await.unwrap();
-        let todos = |_: &String, _: f64, _: f64| true;
-        o.al_minuto(&precios, b.ahora(), &nada, todos, &mut memoria);
+        o.al_minuto(&precios, b.ahora(), &nada, &reglas, &mut memoria);
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
-        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut otra)
+        let nueva = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(o.pesos, nueva.pesos);
         // Al que ya está dentro hay que ganarle el sitio: el que no entraba por poco se queda si se lleva
         let (fuera, _) = (o.pesos.iter()).find(|(_, p)| p.0 == 0.0).unwrap();
-        let hay = Mapa::from([(fuera.clone(), -0.7)]);
-        let mut otra = ya_vistos(&memoria);
-        let vivo = o.vivo.as_ref().unwrap();
-        let con = vivo
-            .pesos(&precios, b.ahora() + 1, &hay, todos, &mut otra)
-            .unwrap();
-        assert!(con[fuera].0 == -0.05 && con.len() == 9);
-        // Y al que no le llega para una orden no se le guarda sitio. A cada uno le toca una vigésima parte
-        let (dentro, _) = (o.pesos.iter()).find(|(_, p)| p.0 != 0.0).unwrap();
-        let cabe = |s: &String, precio: f64, parte: f64| {
-            assert!(parte == 0.05 && precio == nueva.pesos.get(s).map_or(precio, |p| p.1));
-            s != dentro
+        let hay = Cuenta {
+            posiciones: Mapa::from([(fuera.clone(), -0.7)]),
+            ..de_sobra()
         };
-        let mut otra = ya_vistos(&memoria);
-        let sin = vivo.pesos(&precios, b.ahora() + 1, &nada, cabe, &mut otra);
-        assert!(sin.unwrap()[dentro].0 == 0.0);
+        let vivo = o.vivo.as_ref().unwrap();
+        let con = |cuenta: &Cuenta, precios: &Value| {
+            let mut otra = ya_vistos(&memoria);
+            let p = vivo.pesos(precios, b.ahora() + 1, cuenta, &reglas, &mut otra);
+            p.unwrap()
+        };
+        let lleva = |p: &Mapa<(f64, f64)>, s: &String| p.get(s).is_some_and(|p| p.0 != 0.0);
+        let otros = con(&hay, &precios);
+        assert!(otros[fuera].0 == -0.05 && otros.len() == 9);
+        // Con cien dólares tocan 5 a cada uno, y a los de lotes de 4, 5, 7, 8, 9 y 10 no les llega: no ocupan sitio
+        let poco = Cuenta {
+            patrimonio: 100.0,
+            ..Default::default()
+        };
+        let caben = [0, 1, 2, 5].map(|i| format!("C{i:02}USDT"));
+        let otros = con(&poco, &precios);
+        assert!(otros.len() == 9 && caben.iter().any(|s| lleva(&otros, s)));
+        assert!(otros.keys().all(|s| caben.contains(s) || !lleva(&otros, s)));
+        assert!(o
+            .pesos
+            .keys()
+            .any(|s| !caben.contains(s) && lleva(&o.pesos, s)));
+        // Uno del que esta vez no llega el precio no sale, y los demás siguen
+        let mut faltan = precios.clone();
+        (faltan.as_array_mut().unwrap()).retain(|v| v["symbol"] != "C05USDT");
+        let otros = con(&poco, &faltan);
+        assert!(otros.len() == 8 && !otros.contains_key("C05USDT"));
         // Sin precios se queda con lo que tenía, y lo vuelve a intentar
         b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
-        o.al_minuto(&json!({"code": -1}), b.ahora(), &nada, todos, &mut memoria);
+        o.al_minuto(
+            &json!({"code": -1}),
+            b.ahora(),
+            &nada,
+            &reglas,
+            &mut memoria,
+        );
         assert!(o.pesos == nueva.pesos && o.toca(b.ahora()));
         // Los de hace más de tres horas se olvidan, y los que traen la hora de después, también
         let mas = |h: u64| b.ahora() + h * HORA_MS;
         let mut otra = ya_vistos(&memoria);
         let guarda = |o: &Objetivo, t: u64, m: &mut Memoria| {
             let vivo = o.vivo.as_ref().unwrap();
-            vivo.pesos(&precios, t, &nada, todos, m).unwrap();
+            vivo.pesos(&precios, t, &nada, &reglas, m).unwrap();
             m.vistos.len()
         };
         assert_eq!(guarda(&o, mas(1), &mut otra), 4);
@@ -502,7 +559,7 @@ mod pruebas {
         // En la primera hora de cierre ya se opera
         b.ahora
             .store(T - 11 * HORA_MS + 10 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut Memoria::default())
+        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut Memoria::default())
             .await
             .unwrap();
         assert_eq!(o.pesos.len(), 9);
@@ -510,7 +567,7 @@ mod pruebas {
         // Y en la última se sigue decidiendo cada minuto
         b.ahora
             .store(T + 36 * HORA_MS + 59 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut Memoria::default())
+        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut Memoria::default())
             .await
             .unwrap();
         assert!(o.pesos.len() == 9 && o.abre(b.ahora() / MINUTO_MS));
@@ -518,7 +575,7 @@ mod pruebas {
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
             .await
             .unwrap();
         assert!(o.bolsa && o.pesos.is_empty());
@@ -532,6 +589,7 @@ mod pruebas {
         Nada,
         Precios,
         Preguntas,
+        Cuenta,
     }
 
     /// La misma feria con el reloj de la prueba. Apunta qué se le pide y a qué hora, y una orden se queda en el libro
@@ -577,11 +635,10 @@ mod pruebas {
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
             self.lecturas.lock().unwrap().push(self.ahora());
             tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok(Cuenta {
-                patrimonio: 1e5,
-                posiciones: Mapa::new(),
-                dobles: false,
-            })
+            if self.falla(Falla::Cuenta) {
+                return Err("HTTP 503".into());
+            }
+            Ok(de_sobra())
         }
         async fn abiertas(&self) -> Resultado<Abiertas> {
             Ok(Abiertas::new())
@@ -638,7 +695,7 @@ mod pruebas {
             ..Default::default()
         };
         let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
-        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(0.05), registro, config).await;
+        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(1.0), registro, config).await;
         std::fs::remove_dir_all(&carpeta).unwrap();
         fin.unwrap();
         b
@@ -675,7 +732,7 @@ mod pruebas {
     /// monedas, o pone y quita la misma orden cada segundo.
     #[tokio::test(start_paused = true)]
     async fn cuando_algo_no_contesta_no_se_gasta_el_cupo() {
-        for falla in [Falla::Nada, Falla::Precios, Falla::Preguntas] {
+        for falla in [Falla::Nada, Falla::Precios, Falla::Preguntas, Falla::Cuenta] {
             let b = diez_minutos(falla).await;
             let lecturas = por_minuto(&b.lecturas.lock().unwrap());
             let quien = falla as u8;
@@ -692,6 +749,11 @@ mod pruebas {
                 Falla::Nada => puestas.iter().all(|n| *n > 0),
                 // A los cinco minutos sin precios ya no se abre nada. Cuando vuelven, sí
                 Falla::Precios => puestas[7] == 0 && puestas[8] > 0,
+                // Sin saber lo que hay no se decide nada, y no se piden precios para tirarlos
+                Falla::Cuenta => {
+                    let precios = por_minuto(&b.precios.lock().unwrap());
+                    precios[3..8] == [0; 5] && precios[8] > 0 && puestas[8] > 0
+                }
                 // Desde la cuarta vez que no le contestan, cada orden pregunta como mucho cada cinco segundos
                 Falla::Preguntas => (calladas.values())
                     .all(|v| (v.windows(2).skip(3)).all(|t| t[1] - t[0] >= 5_000)),
@@ -724,7 +786,56 @@ mod pruebas {
             assert_eq!(q, son, "{precio}");
             assert!(q == 0.0 || (5.0..=10.0).contains(&(q * precio)));
         }
-        assert_eq!(al_lote(f, 0.0, 100.0), 0.0);
+        assert_eq!((al_lote(f, 0.0, 100.0), al_lote(f, 8.0, 0.0)), (0.0, 0.0));
+        assert_eq!(
+            (al_lote(f, 8.0, f64::NAN), al_lote(f, f64::NAN, 1.0)),
+            (0.0, 0.0)
+        );
+        // El que pide nueve lotes como poco, y el que pide once
+        for (minimo, son) in [(0.09, 0.09), (0.11, 0.0)] {
+            assert_eq!(
+                al_lote(
+                    Filtro {
+                        min_qty: minimo,
+                        ..f
+                    },
+                    8.0,
+                    100.0
+                ),
+                son
+            );
+        }
+    }
+
+    /// Le tocan 8 dólares y hay algo. El caso que debe fallar: que por un poco que se mueva el precio entre o salga un
+    /// lote, que el que ha subido mucho se quede con el doble de lo suyo, o que el que sobra no se cierre.
+    #[test]
+    fn un_lote_no_entra_y_sale() {
+        for (lote, hay, toca, precio, abre, queda) in [
+            (0.02, 0.0, 8.0, 100.0, true, 0.08),
+            (0.02, 0.08, 8.0, 100.0, true, 0.08),
+            // Tres quedarían más cerca, pero es un lote
+            (0.02, 0.08, 8.0, 118.0, true, 0.08),
+            (0.02, 0.08, 8.0, 62.0, true, 0.12),
+            // Se ha pasado de la mitad más
+            (0.02, 0.08, 8.0, 160.0, true, 0.06),
+            // Ahora no se podría abrir, pero ya está dentro
+            (0.05, 0.05, 8.0, 210.0, true, 0.05),
+            (0.05, 0.10, 8.0, 210.0, true, 0.05),
+            (0.05, 0.0, 8.0, 210.0, true, 0.0),
+            // Al otro lado, y el que ya no se quiere
+            (0.02, -0.08, 8.0, 100.0, true, 0.08),
+            (0.02, 0.02, 0.0, 100.0, true, 0.0),
+            // Sin abrir: ni más, ni al otro lado
+            (0.02, 0.04, 8.0, 100.0, false, 0.04),
+            (0.02, 0.04, -8.0, 100.0, false, 0.0),
+        ] {
+            let f = Filtro::new(0.01, lote, 5.0);
+            for lado in [1.0, -1.0] {
+                let q = meta(f, lado * hay, lado * toca, precio, abre, 1.75);
+                assert_eq!(q, lado * queda, "{lote} {hay} {toca} {precio}");
+            }
+        }
     }
 
     /// El mayor susto visto, una mitad más grande y en contra, no se lleva la décima parte de la cuenta.
@@ -740,9 +851,9 @@ mod pruebas {
     async fn uno_roto_se_queda_fuera() {
         let b = feria(Some(4));
         let reglas = catalogo(&info()).unwrap();
-        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
+        let (nada, mut memoria) = (de_sobra(), Memoria::default());
         let ultima = corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, ultima, 0.05, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, ultima, 1.0, &nada, &mut memoria)
             .await
             .unwrap();
         assert!(!o.pesos.contains_key("C04USDT") && o.pesos.len() == TODOS - 2);

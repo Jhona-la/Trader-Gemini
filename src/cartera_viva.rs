@@ -205,7 +205,7 @@ fn publicar_direccion(ruta: &Path, linea: &str) -> std::io::Result<()> {
     write_atomic(ruta, linea.as_bytes())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Cuenta {
     patrimonio: f64,
     posiciones: Mapa<f64>,
@@ -705,18 +705,17 @@ impl Objetivo {
         (self.vivo.as_ref()).is_none_or(|v| minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
     }
 
-    /// Los pesos con los precios de este minuto y lo que ya hay puesto. Si no salen, se quedan los de antes. `cabe`, como
-    /// en [`cerrada::Vivo::pesos`].
+    /// Los pesos con los precios de este minuto y lo que hay en la cuenta. Si no salen, se quedan los de antes.
     fn al_minuto(
         &mut self,
         precios: &Value,
         ahora: u64,
-        hay: &Mapa<f64>,
-        cabe: impl Fn(&String, f64, f64) -> bool,
+        cuenta: &Cuenta,
+        reglas: &Mapa<Reglas>,
         memoria: &mut cerrada::Memoria,
     ) {
         let Some(v) = &mut self.vivo else { return };
-        match v.pesos(precios, ahora, hay, cabe, memoria) {
+        match v.pesos(precios, ahora, cuenta, reglas, memoria) {
             Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
             Err(e) => eprintln!("BOLSA {e}"),
         }
@@ -880,7 +879,7 @@ struct Memoria {
 enum Receta {
     /// Los modelos y, aparte, tantas veces el capital en parejas.
     Seis(Arc<Seis>, f64),
-    /// La parte del total que puede llevar un contrato.
+    /// Cuántas veces el capital entre todos. Lo de cada uno, en [`cerrada::tope`].
     Bolsa(f64),
 }
 
@@ -910,7 +909,7 @@ impl Receta {
         b: &impl Bolsa,
         reglas: &Mapa<Reglas>,
         ultima: u64,
-        hay: &Mapa<f64>,
+        cuenta: &Cuenta,
         memoria: &mut Memoria,
     ) -> Resultado<Objetivo> {
         match self {
@@ -918,6 +917,7 @@ impl Receta {
                 let mut o = calcular(b, seis, reglas, ultima, &mut memoria.monedas).await?;
                 if *veces > 0.0 {
                     let pagos = &mut memoria.pagos;
+                    let hay = &cuenta.posiciones;
                     o.parejas = gemelos::calcular(b, reglas, ultima, *veces, hay, pagos).await?;
                 }
                 for p in &o.parejas {
@@ -928,8 +928,8 @@ impl Receta {
                 o.guardar_direccion().await;
                 Ok(o)
             }
-            Self::Bolsa(tope) => {
-                cerrada::calcular(b, reglas, ultima, *tope, hay, &mut memoria.bolsa).await
+            Self::Bolsa(veces) => {
+                cerrada::calcular(b, reglas, ultima, *veces, cuenta, &mut memoria.bolsa).await
             }
         }
     }
@@ -1429,28 +1429,16 @@ impl Ronda {
         }
     }
 
-    /// Otros pesos para lo mismo, en lotes enteros. Lo que no llega a [`cerrada::ORDEN`] del total, o a lote y medio de lo
-    /// que ya hay del mismo lado, se deja como está. El que ya no se quiere se cierra entero. Si no `abre`, sólo se quita
-    /// de lo que hay.
+    /// Otros pesos para lo mismo. Si no `abre`, sólo se quita de lo que hay.
     fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 continue;
             };
-            let hay = self.mesa.posicion(i);
-            let f = self.filtros[i].limite;
-            let mut q = peso.signum() * cerrada::al_lote(f, peso.abs() * dinero, precio);
-            // Ya está dentro, y ahora no se podría abrir: se queda con lo que hay
-            if q == 0.0 && peso * hay > 0.0 {
-                q = hay;
-            }
-            if !abre {
-                q = q.clamp(hay.min(0.0), hay.max(0.0));
-            }
-            let falta = (q - hay).abs();
-            let casi = q * hay > 0.0 && falta < 1.5 * f.step_size;
-            let basta = q == 0.0 || !casi && falta * precio >= cerrada::ORDEN * dinero;
-            self.mesa.quiero(i, if basta { q } else { hay });
+            let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
+            let orden = cerrada::ORDEN * dinero;
+            let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
+            self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
         }
     }
@@ -2920,14 +2908,19 @@ pub async fn mirar(seis: &Seis, bolsa: bool, parejas: f64) -> Resultado<()> {
     let (monedas, de_bolsa) = b.en_dos()?;
     let recetas = [
         (monedas, Receta::Seis(Arc::new(seis.clone()), parejas)),
-        (de_bolsa, Receta::Bolsa(cerrada::tope(1.0))),
+        (de_bolsa, Receta::Bolsa(1.0)),
     ];
     for (b, receta) in recetas.into_iter().take(1 + usize::from(bolsa)) {
         b.datos(Dato::Hora).await?;
         let reglas = b.contratos().await?;
         let ultima = corte_cada(periodo(receta.es_bolsa()), b.ahora());
-        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
-        let o = (receta.calcular(&b, &reglas, ultima, &nada, &mut memoria)).await?;
+        // Sin cuenta, como si sobrara el dinero: todos caben
+        let cuenta = Cuenta {
+            patrimonio: 1e6,
+            ..Default::default()
+        };
+        let mut memoria = Memoria::default();
+        let o = (receta.calcular(&b, &reglas, ultima, &cuenta, &mut memoria)).await?;
         let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
         let voz = receta.voz();
         println!("{voz}OBJETIVO {}", o.linea());
@@ -3022,7 +3015,7 @@ pub async fn ejecutar(
     let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
-        let receta = Receta::Bolsa(cerrada::tope(tamano));
+        let receta = Receta::Bolsa(tamano);
         let fin = llevar(bolsa, receta, suyo, reanuda, otra).await;
         if let Err(e) = &fin {
             eprintln!("BOLSA parada, la cartera sigue: {e}");
@@ -3329,14 +3322,7 @@ async fn vigilar<B: Bolsa>(
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
         if let (Some(o), Some(precios), Some(c)) = (&mut objetivo, precios, &cuenta) {
             match precios {
-                Ok(v) => {
-                    let dinero = reparto::parte_cartera(c.patrimonio) * motor.tamano;
-                    let cabe = |s: &String, precio: f64, parte: f64| {
-                        let regla = reglas.get(s).map(|r| r.limite);
-                        regla.is_some_and(|f| cerrada::al_lote(f, parte * dinero, precio) > 0.0)
-                    };
-                    o.al_minuto(&v, inicio, &c.posiciones, cabe, &mut memoria.bolsa)
-                }
+                Ok(v) => o.al_minuto(&v, inicio, c, &reglas, &mut memoria.bolsa),
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
         }
@@ -3416,9 +3402,9 @@ async fn vigilar<B: Bolsa>(
 
         let ultima = corte_cada(reloj.periodo, ahora);
         let hay = if receta.mira_la_cuenta() {
-            cuenta.map(|c| c.posiciones)
+            cuenta
         } else {
-            Some(Mapa::new())
+            Some(Cuenta::default())
         };
         let hay = hay.filter(|_| {
             confiable
@@ -3428,15 +3414,14 @@ async fn vigilar<B: Bolsa>(
                 && !motor.registro.diario.frenada
                 && !motor.registro.diario.liquidando
         });
-        if let Some(posiciones) = hay {
+        if let Some(cuenta) = hay {
             let bolsa = Arc::clone(&b);
             let receta = receta.clone();
             let filtros = reglas.clone();
             let mut series = std::mem::take(&mut memoria);
             calculos.spawn(async move {
                 let b = bolsa.as_ref();
-                let resultado =
-                    (receta.calcular(b, &filtros, ultima, &posiciones, &mut series)).await;
+                let resultado = (receta.calcular(b, &filtros, ultima, &cuenta, &mut series)).await;
                 (series, resultado)
             });
         }
