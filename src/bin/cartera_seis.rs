@@ -10,7 +10,7 @@
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
-//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 5, es su tamaño si no es el mismo.
+//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
 //! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.

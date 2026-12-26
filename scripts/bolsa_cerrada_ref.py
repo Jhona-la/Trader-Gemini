@@ -1,12 +1,13 @@
 """La regla de crates/strategy-core/src/bolsa_cerrada.rs escrita aparte, con numpy, sobre datos inventados.
 
 Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
-PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md y PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md.
+PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md, PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md y
+PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md.
 """
 
 import numpy as np
 
-ANTES, ATRAS, HORAS, OLVIDA = 336, 48, 433, 0.5 ** (1 / 8)
+ANTES, ATRAS, HORAS, CAMBIO = 336, 48, 433, 0.1
 
 
 def inventa(contratos=24):
@@ -28,25 +29,53 @@ def inventa(contratos=24):
     return cierres
 
 
-def pesos(cierres, ahora, van, tope):
-    """`van`, horas de cierre acabadas. `tope`, la parte del total que puede llevar un contrato."""
+def peso_medio(u0, u1, partes=20_000):
+    """El de lo que se movió hace entre u0 y u1 minutos, sumando trocitos en vez de con la fórmula."""
+    u = u0 + (np.arange(partes) + 0.5) / partes * (u1 - u0)
+    return ((1 + u / 5) ** -0.3).mean()
+
+
+def apartado(cierres, vistos, van):
+    """`van`, horas de cierre acabadas. `vistos`, pares de minutos desde la última vela y precios de entonces."""
     c = cierres[:, HORAS - van - ANTES - 1 :]
-    r = np.diff(np.log(c))
-    antes = r[:, :ANTES]
-    desvio = antes.std(1)
-    z = (antes - antes.mean(1, keepdims=True)) / desvio[:, None]
-    n = len(c)
-    x = (r / desvio[:, None])[:, ANTES:][:, ::-1][:, :ATRAS]
-    movido = (x * OLVIDA ** (1 + np.arange(x.shape[1]))).sum(1) + np.log(ahora / c[:, -1]) / desvio
+    r = np.diff(np.log(c))[:, :ANTES]
+    desvio = r.std(1)
+    z = (r - r.mean(1, keepdims=True)) / desvio[:, None]
+    marcas = [(-60 * h, cierres[:, HORAS - 1 - h]) for h in range(min(van, ATRAS), -1, -1)]
+    puntos = [m for m in marcas if m[0] < vistos[0][0]] + list(vistos)
+    ahora = puntos[-1][0]
+    movido = sum(
+        np.log(b[1] / a[1]) * peso_medio(ahora - b[0], ahora - a[0]) for a, b in zip(puntos, puntos[1:])
+    )
+    # Dos días de minutos, a mil trocitos por minuto
+    entero = np.sqrt(((1 + (np.arange(2_880_000) + 0.5) / 5_000) ** -0.6).sum() / 1_000)
+    movido = movido / (desvio / np.sqrt(60) * entero)
     # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
-    w = -np.linalg.solve(z @ z.T / ANTES + np.eye(n), movido) / desvio
-    return np.clip(w / np.abs(w).sum(), -tope, tope)
+    return np.linalg.solve(z @ z.T / ANTES + np.eye(len(c)), movido)
+
+
+def elige(aparte, lleva, tope):
+    """Los más apartados, tantos como caben. Al que está dentro hay que ganarle el sitio."""
+    puntos, lados = np.abs(aparte) - CAMBIO, -np.sign(aparte)
+    sigue = CAMBIO - aparte * lleva
+    queda = (lleva != 0) & (sigue >= puntos)
+    puntos, lados = np.where(queda, sigue, puntos), np.where(queda, lleva, lados)
+    caben = min(int(1 / tope + 1e-9), len(aparte))
+    return np.where((puntos > 0) & (puntos >= np.sort(puntos)[-caben]), lados * tope, 0)
 
 
 if __name__ == "__main__":
     c = inventa()
-    # Desde la última vela, los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %
-    mueve = [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(len(c))]
-    for van, tope in ((0, 0.05), (30, 0.02), (71, 0.08)):
-        w = pesos(c, c[:, -1] * mueve, van, tope)
-        print(van, tope, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")
+    # Los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %. Después, los tres primeros vuelven algo
+    primero = c[:, -1] * [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(24)]
+    ahora = primero * [0.998 if i < 3 else 1.0 for i in range(24)]
+    lleva = np.array([0, 1, -1, 1, 0, -1] * 4)
+    for van, vistos in (
+        (0, [(1, primero), (7, ahora)]),
+        # Con precios vistos desde antes de la última vela, esa hora ya no hace falta
+        (30, [(-90, c[:, -2]), (-10, c[:, -1]), (4, primero), (5, ahora)]),
+        (71, [(59, ahora)]),
+    ):
+        a = apartado(c, vistos, van)
+        w = elige(a, lleva, 0.125)
+        print(van, " ".join(f"{x:.9f}" for x in a[:4]), "|", " ".join(str(int(x)) for x in np.sign(w)))

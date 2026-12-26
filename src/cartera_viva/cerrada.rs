@@ -1,15 +1,19 @@
 //! De dónde salen los pesos de los contratos de bolsa: cada hora, las velas de todos ellos en la bolsa real; cada
-//! minuto, su precio de entonces, y la regla de [`strategy_core::bolsa_cerrada`]. En Testnet sólo cotiza uno de cada
-//! diez, pero los demás ayudan a saber qué se mueve junto.
+//! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. En Testnet sólo
+//! cotiza uno de cada diez, pero los demás ayudan a saber qué se mueve junto.
 use super::*;
 use futures_util::future::join_all;
 use strategy_core::bolsa_cerrada::{self as regla, HORAS};
 
-/// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden. Con la mitad o con
-/// el doble gana lo mismo; con esto son unas ocho órdenes por minuto.
+/// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
+/// que se pone en cada uno a ocho veces el capital.
 pub(super) const ORDEN: f64 = 0.005;
 
-/// La parte del total que puede llevar un contrato, según las veces el capital que se pongan. Uno se ha movido un 36 %
+/// Los precios que se van mirando se guardan este rato, aunque cambie la hora. Con las velas de una hora solas se gana un
+/// 3 % menos.
+const VISTOS_MS: u64 = 3 * HORA_MS;
+
+/// La parte del total que lleva cada contrato, según las veces el capital que se pongan. Uno se ha movido un 36 %
 /// dentro de un cierre: aunque fuera la mitad más y en contra, no se lleva más del 9 % de la cuenta. Regla y cuentas:
 /// PREREGISTRO_CUANTO_PONER_EN_LOS_CIERRES.md (26 dic 2026).
 pub(super) fn tope(veces: f64) -> f64 {
@@ -23,6 +27,14 @@ pub(super) struct Velas {
     dinero: Vec<f64>,
 }
 
+/// Lo que se sabe de un cierre de una hora para otra.
+#[derive(Default)]
+pub(super) struct Memoria {
+    velas: Mapa<Velas>,
+    /// Lo que valía cada uno en cada minuto que se ha mirado, del más viejo al último.
+    vistos: Vec<(u64, Mapa<f64>)>,
+}
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     foto: regla::Foto,
@@ -34,18 +46,38 @@ pub(super) struct Vivo {
 }
 
 impl Vivo {
-    /// Peso y precio de cada uno. Los que no cuentan en este cierre no salen.
-    pub(super) fn pesos(&self, precios: &Value) -> Resultado<Mapa<(f64, f64)>> {
-        let valen: BTreeMap<_, _> = (filas(precios)?.iter())
-            .map(|v| (v["symbol"].as_str(), numero(&v["price"])))
+    /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
+    /// `hay`, lo que se lleva: al que está dentro hay que ganarle el sitio.
+    pub(super) fn pesos(
+        &self,
+        precios: &Value,
+        ahora: u64,
+        hay: &Mapa<f64>,
+        memoria: &mut Memoria,
+    ) -> Resultado<Mapa<(f64, f64)>> {
+        let valen: Mapa<f64> = (filas(precios)?.iter())
+            .filter_map(|v| Some((v["symbol"].as_str()?.to_owned(), numero(&v["price"]).ok()?)))
+            .filter(|(s, _)| self.nombres.binary_search(s).is_ok())
             .collect();
-        let vale = |s: &String| valen.get(&Some(s.as_str())).and_then(|p| p.clone().ok());
-        let precios: Vec<_> = (self.nombres.iter())
-            .map(|s| vale(s).unwrap_or(f64::NAN))
+        let vistos = &mut memoria.vistos;
+        vistos.retain(|(t, _)| *t < ahora && ahora - t <= VISTOS_MS);
+        vistos.push((ahora, valen));
+        let en_orden = |m: &Mapa<f64>, si_falta: f64| -> Vec<f64> {
+            (self.nombres.iter())
+                .map(|s| m.get(s).copied().unwrap_or(si_falta))
+                .collect()
+        };
+        let vistos: Vec<_> = (vistos.iter())
+            .map(|(ms, m)| regla::Vistos {
+                ms: *ms,
+                precios: en_orden(m, f64::NAN),
+            })
             .collect();
-        let pesos = (self.foto.pesos(&precios, self.tope)).ok_or("contratos insuficientes")?;
+        let pesos = (self.foto.pesos(&vistos, &en_orden(hay, 0.0), self.tope))
+            .ok_or("contratos insuficientes")?;
+        let precios = vistos.last().map(|v| v.precios.clone()).unwrap_or_default();
         Ok((self.nombres.iter().zip(pesos).zip(precios))
-            .filter(|((_, p), precio)| *p != 0.0 && precio.is_finite())
+            .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
             .collect())
     }
@@ -123,7 +155,8 @@ pub(super) async fn calcular(
     reglas: &Mapa<Reglas>,
     ultima: u64,
     tope: f64,
-    memoria: &mut Mapa<Velas>,
+    hay: &Mapa<f64>,
+    memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
     let mut o = Objetivo {
         ultima,
@@ -132,7 +165,7 @@ pub(super) async fn calcular(
     };
     let fin = ultima + HORA_MS;
     if !regla::cerrada(fin) {
-        memoria.clear();
+        *memoria = Memoria::default();
         return Ok(o);
     }
     let info = b.datos(Dato::CatalogoReal).await?;
@@ -140,18 +173,19 @@ pub(super) async fn calcular(
         .filter(|v| v["status"] == "TRADING" && es_suyo(v))
         .map(simbolo)
         .collect::<Resultado<_>>()?;
-    memoria.retain(|s, _| nombres.contains(&s.as_str()));
+    let velas = &mut memoria.velas;
+    velas.retain(|s, _| nombres.contains(&s.as_str()));
     let mut fallan = 0;
     // De ocho en ocho: mientras no acabe, no hay órdenes puestas
     for juntos in nombres.chunks(8) {
         if corte_cada(HORA_MS, b.ahora()) != ultima {
             return Err("corte vencido".into());
         }
-        let piden = (juntos.iter()).map(|s| bajar(b, s, ultima, faltan(memoria.get(*s), ultima)));
+        let piden = (juntos.iter()).map(|s| bajar(b, s, ultima, faltan(velas.get(*s), ultima)));
         for (s, llega) in juntos.iter().zip(join_all(piden).await) {
             match llega {
                 Ok(nuevas) => {
-                    (memoria.entry((*s).into()).or_insert_with(Velas::vacias)).pon(ultima, &nuevas)
+                    (velas.entry((*s).into()).or_insert_with(Velas::vacias)).pon(ultima, &nuevas)
                 }
                 // Si no llegan, se queda como estaba y a la hora siguiente se piden todas las que falten
                 Err(e) => {
@@ -166,7 +200,7 @@ pub(super) async fn calcular(
         }
     }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
-    let velas: Vec<_> = (memoria.iter())
+    let velas: Vec<_> = (memoria.velas.iter())
         .filter(|(_, v)| v.ultima == ultima)
         .collect();
     let series: Vec<_> = (velas.iter())
@@ -182,13 +216,14 @@ pub(super) async fn calcular(
             }
         })
         .collect();
+    let ahora = b.ahora();
     let vivo = Vivo {
         foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
         tope,
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
-        minuto: b.ahora() / MINUTO_MS,
+        minuto: ahora / MINUTO_MS,
     };
-    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?)?;
+    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?, ahora, hay, memoria)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -321,26 +356,33 @@ mod pruebas {
         // En Testnet cotiza la mitad
         let mut reglas = catalogo(&info()).unwrap();
         reglas.retain(|s, _| s[1..3].parse::<usize>().unwrap() < 10);
-        let mut memoria = Mapa::new();
+        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
         let hora = |b: &Feria| corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [HORAS; TODOS]);
-        // Los diez, menos el que en Testnet vale otra cosa
+        // Los diez, menos el que en Testnet vale otra cosa. También los que ahora no se quieren
         assert_eq!(o.pesos.len(), 9);
         assert!(o.pesos.keys().all(|s| reglas.contains_key(s)) && !o.pesos.contains_key("C03USDT"));
-        assert!(o.pesos.values().any(|p| p.0 > 0.0) && o.pesos.values().any(|p| p.0 < 0.0));
+        assert!(o.pesos.values().any(|p| p.0 == 0.05) && o.pesos.values().any(|p| p.0 == -0.05));
         assert_eq!(o.costes.len(), 9);
 
         b.ahora.fetch_add(HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let sigue = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+        // Los precios que se han ido viendo sirven también en la hora siguiente
+        let ya_vistos = |m: &Memoria| Memoria {
+            vistos: m.vistos.clone(),
+            ..Default::default()
+        };
+        let mut otra = ya_vistos(&memoria);
+        let sigue = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [1; TODOS]);
+        assert!(memoria.vistos.len() == 2 && memoria.vistos[1].1.len() == TODOS);
         // Lo mismo que si lo pidiera todo de nuevo
-        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
+        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(sigue.pesos, nueva.pesos);
@@ -352,16 +394,39 @@ mod pruebas {
         b.pedidas.lock().unwrap().clear();
         assert!(o.toca(b.ahora()));
         let antes = o.pesos.clone();
-        o.al_minuto(&b.datos(Dato::Precios).await.unwrap(), b.ahora());
+        let mut otra = ya_vistos(&memoria);
+        let precios = b.datos(Dato::Precios).await.unwrap();
+        o.al_minuto(&precios, b.ahora(), &nada, &mut memoria);
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
-        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
+        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(o.pesos, nueva.pesos);
+        // Al que ya está dentro hay que ganarle el sitio: el que no entraba por poco se queda si se lleva
+        let (fuera, _) = (o.pesos.iter()).find(|(_, p)| p.0 == 0.0).unwrap();
+        let hay = Mapa::from([(fuera.clone(), -0.7)]);
+        let mut otra = ya_vistos(&memoria);
+        let vivo = o.vivo.as_ref().unwrap();
+        let con = vivo
+            .pesos(&precios, b.ahora() + 1, &hay, &mut otra)
+            .unwrap();
+        assert!(con[fuera].0 == -0.05 && con.len() == 9);
         // Sin precios se queda con lo que tenía, y lo vuelve a intentar
         b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
-        o.al_minuto(&json!({"code": -1}), b.ahora());
+        o.al_minuto(&json!({"code": -1}), b.ahora(), &nada, &mut memoria);
         assert!(o.pesos == nueva.pesos && o.toca(b.ahora()));
+        // Los de hace más de tres horas se olvidan, y los que traen la hora de después, también
+        let mas = |h: u64| b.ahora() + h * HORA_MS;
+        let mut otra = ya_vistos(&memoria);
+        let guarda = |o: &Objetivo, t: u64, m: &mut Memoria| {
+            let vivo = o.vivo.as_ref().unwrap();
+            vivo.pesos(&precios, t, &nada, m).unwrap();
+            m.vistos.len()
+        };
+        assert_eq!(guarda(&o, mas(1), &mut otra), 4);
+        assert_eq!(guarda(&o, mas(4), &mut otra), 2);
+        assert_eq!(guarda(&o, mas(4), &mut otra), 2);
+        assert_eq!(guarda(&o, mas(2), &mut otra), 2);
         // Con ellos se abre cinco minutos más, y luego sólo se quita
         let minuto = o.vivo.as_ref().unwrap().minuto;
         assert!(o.abre(minuto + 5) && !o.abre(minuto + 6));
@@ -403,7 +468,7 @@ mod pruebas {
         // En la primera hora de cierre ya se opera
         b.ahora
             .store(T - 11 * HORA_MS + 10 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut Memoria::default())
             .await
             .unwrap();
         assert_eq!(o.pesos.len(), 9);
@@ -411,7 +476,7 @@ mod pruebas {
         // Y en la última se sigue decidiendo cada minuto
         b.ahora
             .store(T + 36 * HORA_MS + 59 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut Memoria::default())
             .await
             .unwrap();
         assert!(o.pesos.len() == 9 && o.abre(b.ahora() / MINUTO_MS));
@@ -419,10 +484,11 @@ mod pruebas {
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut memoria)
             .await
             .unwrap();
-        assert!(o.bolsa && o.pesos.is_empty() && memoria.is_empty());
+        assert!(o.bolsa && o.pesos.is_empty());
+        assert!(memoria.velas.is_empty() && memoria.vistos.is_empty());
         assert!(b.pedidas.lock().unwrap().is_empty());
     }
 
@@ -444,7 +510,7 @@ mod pruebas {
         puestas: Mutex<Vec<u64>>,
         quitadas: Mutex<Mapa<Vec<u64>>>,
         lecturas: Mutex<Vec<u64>>,
-        calladas: Mutex<Vec<u64>>,
+        calladas: Mutex<BTreeMap<u64, Vec<u64>>>,
     }
 
     impl Puntual {
@@ -499,7 +565,9 @@ mod pruebas {
                     .or_default()
                     .push(t / MINUTO_MS),
                 _ if self.falla(Falla::Preguntas) => {
-                    self.calladas.lock().unwrap().push(t);
+                    (self.calladas.lock().unwrap().entry(p.id))
+                        .or_default()
+                        .push(t);
                     return Err("HTTP 503".into());
                 }
                 _ => {}
@@ -585,16 +653,19 @@ mod pruebas {
                 assert!(m.windows(2).all(|m| m[0] != m[1]), "{quien}: {s} {m:?}");
             }
             let puestas = por_minuto(&b.puestas.lock().unwrap());
-            let calladas = por_minuto(&b.calladas.lock().unwrap());
+            let calladas = b.calladas.lock().unwrap();
             let bien = match falla {
                 Falla::Nada => puestas.iter().all(|n| *n > 0),
                 // A los cinco minutos sin precios ya no se abre nada. Cuando vuelven, sí
                 Falla::Precios => puestas[7] == 0 && puestas[8] > 0,
-                // Cada orden pregunta como mucho cada cinco segundos
-                Falla::Preguntas => calladas[3..8]
-                    .iter()
-                    .all(|n| (1..=MAX_ENVIOS * 12).contains(n)),
+                // Desde la cuarta vez que no le contestan, cada orden pregunta como mucho cada cinco segundos
+                Falla::Preguntas => (calladas.values())
+                    .all(|v| (v.windows(2).skip(3)).all(|t| t[1] - t[0] >= 5_000)),
             };
+            assert_eq!(
+                calladas.values().any(|v| v.len() > 20),
+                falla == Falla::Preguntas
+            );
             assert!(bien, "{quien}: {puestas:?} {calladas:?}");
         }
     }
@@ -612,9 +683,9 @@ mod pruebas {
     async fn uno_roto_se_queda_fuera() {
         let b = feria(Some(4));
         let reglas = catalogo(&info()).unwrap();
-        let mut memoria = Mapa::new();
+        let (nada, mut memoria) = (Mapa::new(), Memoria::default());
         let ultima = corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, ultima, 0.05, &mut memoria)
+        let o = calcular(&b, &reglas, ultima, 0.05, &nada, &mut memoria)
             .await
             .unwrap();
         assert!(!o.pesos.contains_key("C04USDT") && o.pesos.len() == TODOS - 2);

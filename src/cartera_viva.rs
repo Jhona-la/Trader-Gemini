@@ -705,10 +705,16 @@ impl Objetivo {
         (self.vivo.as_ref()).is_none_or(|v| minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
     }
 
-    /// Los pesos con los precios de este minuto. Si no salen, se quedan los de antes.
-    fn al_minuto(&mut self, precios: &Value, ahora: u64) {
+    /// Los pesos con los precios de este minuto y lo que ya hay puesto. Si no salen, se quedan los de antes.
+    fn al_minuto(
+        &mut self,
+        precios: &Value,
+        ahora: u64,
+        hay: &Mapa<f64>,
+        memoria: &mut cerrada::Memoria,
+    ) {
         let Some(v) = &mut self.vivo else { return };
-        match v.pesos(precios) {
+        match v.pesos(precios, ahora, hay, memoria) {
             Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
             Err(e) => eprintln!("BOLSA {e}"),
         }
@@ -862,7 +868,7 @@ fn periodo(bolsa: bool) -> u64 {
 #[derive(Default)]
 struct Memoria {
     monedas: Mapa<Historia>,
-    bolsa: Mapa<cerrada::Velas>,
+    bolsa: cerrada::Memoria,
     pagos: gemelos::Pagos,
 }
 
@@ -887,9 +893,9 @@ impl Receta {
         matches!(self, Self::Bolsa(_))
     }
 
-    /// Sólo las parejas se deciden mirando lo que ya hay en la cuenta.
+    /// Las parejas y los contratos de bolsa se deciden mirando lo que ya hay en la cuenta. Los modelos solos, no.
     fn mira_la_cuenta(&self) -> bool {
-        matches!(self, Self::Seis(_, veces) if *veces > 0.0)
+        !matches!(self, Self::Seis(_, veces) if *veces <= 0.0)
     }
 
     /// Cómo empiezan sus líneas. Las de la cartera las lee vigia_cartera.
@@ -921,7 +927,7 @@ impl Receta {
                 Ok(o)
             }
             Self::Bolsa(tope) => {
-                cerrada::calcular(b, reglas, ultima, *tope, &mut memoria.bolsa).await
+                cerrada::calcular(b, reglas, ultima, *tope, hay, &mut memoria.bolsa).await
             }
         }
     }
@@ -1295,7 +1301,8 @@ impl Ronda {
         let claves: BTreeSet<_> = objetivo
             .pesos
             .iter()
-            .filter_map(|(s, &(p, _))| (p != 0.0).then_some(s))
+            // Los de bolsa entran y salen dentro de la hora: aquí están todos los que se pueden operar
+            .filter_map(|(s, &(p, _))| (p != 0.0 || objetivo.bolsa).then_some(s))
             .chain(cuenta.posiciones.keys())
             .chain(de_pareja.keys())
             .cloned()
@@ -1417,8 +1424,8 @@ impl Ronda {
         }
     }
 
-    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está. Si no `abre`, sólo
-    /// se quita de lo que hay.
+    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está, menos el que ya no se
+    /// quiere, que se cierra entero. Si no `abre`, sólo se quita de lo que hay.
     fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
@@ -1429,7 +1436,7 @@ impl Ronda {
             if !abre {
                 q = q.clamp(hay.min(0.0), hay.max(0.0));
             }
-            let basta = (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
+            let basta = peso == 0.0 || (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
             let lotes = q.signum() * en_lotes(self.filtros[i].limite, q.abs());
             self.mesa.quiero(i, if basta { lotes } else { hay });
             self.reales[i] = Some(precio);
@@ -2405,9 +2412,11 @@ impl Seguimiento {
         }
     }
 
-    /// Si no contestan se pregunta cada vez menos: al segundo, a los dos, a los cuatro y después cada cinco.
+    /// Si no contestan se pregunta cada vez menos: al segundo, a los dos, a los cuatro y después cada cinco. Si el reloj
+    /// ha vuelto atrás al ponerlo en hora, no se espera a que alcance lo que ya marcaba.
     fn toca(&self, ahora: u64) -> bool {
-        self.calladas == 0 || ahora >= self.turno + (500 << self.calladas.min(4)).min(5_000)
+        let espera = (500 << self.calladas.min(4)).min(5_000);
+        self.calladas == 0 || ahora < self.turno || ahora >= self.turno + espera
     }
 }
 
@@ -3304,9 +3313,10 @@ async fn vigilar<B: Bolsa>(
                 eprintln!("reparto sin apuntar: {e}");
             }
         }
-        if let (Some(o), Some(precios)) = (&mut objetivo, precios) {
+        // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
+        if let (Some(o), Some(precios), Some(c)) = (&mut objetivo, precios, &cuenta) {
             match precios {
-                Ok(v) => o.al_minuto(&v, inicio),
+                Ok(v) => o.al_minuto(&v, inicio, &c.posiciones, &mut memoria.bolsa),
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
         }
@@ -3714,6 +3724,43 @@ mod pruebas {
         assert!(pide(&mut r, 120).is_empty());
         quiere(&mut r, -0.106);
         pone(&pide(&mut r, 123), Lado::Venta, 0.06);
+    }
+
+    /// El caso que debe fallar: uno que al empezar la hora no se quería no entra hasta la hora siguiente, o el que sobra se
+    /// queda.
+    #[test]
+    fn los_de_bolsa_entran_y_salen_dentro_de_la_hora() {
+        let o = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
+        let mut r = Ronda::nueva(&o, &cuenta(0.0, INICIO), &contratos(), 7, 1.0).unwrap();
+        let mut pide = |s: u64, peso: f64| {
+            r.mueve(&Mapa::from([(S.into(), (peso, 100.0))]), INICIO, true);
+            let t = T + s * 1000;
+            let mut q = 0.0;
+            for m in r.segundo(t, &libro(t), &mut Mapa::new(), false) {
+                if let Mandato::Poner {
+                    id, lado, cantidad, ..
+                } = m
+                {
+                    q = cantidad * if lado == Lado::Compra { 1.0 } else { -1.0 };
+                    r.mesa.parte(0, id, cantidad, false);
+                }
+            }
+            q
+        };
+        let salen =
+            [(0, 0.0), (60, 0.1), (120, 0.1), (180, 0.0), (240, 0.0)].map(|(s, p)| pide(s, p));
+        assert_eq!(salen, [0.0, 1.0, 0.0, -1.0, 0.0]);
+        // El que ya no se quiere se cierra entero, por poco que haya
+        let mut r = Ronda::nueva(&o, &cuenta(0.04, INICIO), &contratos(), 7, 1.0).unwrap();
+        r.mueve(&o.pesos, INICIO, true);
+        assert!(matches!(
+            r.segundo(T, &libro(T), &mut Mapa::new(), false)[..],
+            [Mandato::Poner {
+                lado: Lado::Venta,
+                cantidad: 0.04,
+                ..
+            }]
+        ));
     }
 
     /// La primera salió en el segundo siete. Dentro de su minuto no se mueve aunque el precio se vaya, y al empezar otro
@@ -4592,6 +4639,10 @@ mod pruebas {
         // Si hay menos que al empezar el día, manda lo que había
         let mut m = arranca(INICIO);
         assert_eq!(mira(&mut m, T, menos), (Some(INICIO), true));
+        // Un freno que ya estaba puesto sigue puesto
+        let mut m = arranca(INICIO / 4.0);
+        m.registro.diario.frenada = true;
+        assert_eq!(mira(&mut m, T, INICIO), (Some(INICIO), true));
     }
 
     /// A quien no contesta se le pregunta cada vez menos, y en cuanto contesta vuelve a su ritmo.
@@ -4613,6 +4664,8 @@ mod pruebas {
             }
         }
         assert_eq!(horas, [0, 1_000, 3_000, 7_000, 12_000, 17_000]);
+        // Si el reloj vuelve atrás, no se le deja esperando
+        assert!(m.seguimiento[&7].toca(T + 10_000) && !m.seguimiento[&7].toca(T + 18_000));
         let p = m.programar(T + 22_000, Vec::new()).remove(0);
         let viva = Respuesta::Parte {
             llenado: 0.0,
