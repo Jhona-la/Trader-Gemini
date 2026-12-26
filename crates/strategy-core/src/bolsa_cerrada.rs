@@ -1086,6 +1086,16 @@ mod pruebas {
                 assert_eq!(de(lado), pide, "{hay} {suyo}");
                 assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
             }
+            // Por lo que se ha movido el precio no se manda orden, y no cuenta: faltando 0,004 en cuatro cabe otro. Faltando
+            // 0,006 sí se manda, y ya no cabe
+            for (falta, pide) in [(0.004, 6), (0.006, 5)] {
+                let mut lleva = NADA;
+                (suyos[1..5].iter()).for_each(|i| lleva[*i] = (0.05 - falta) * lado);
+                lleva[suyos[0]] = 0.053 * lado;
+                let w = f.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
+                let de = w.iter().filter(|w| **w * lado > 0.0).count();
+                assert_eq!(de, pide, "{falta}");
+            }
         }
     }
 
