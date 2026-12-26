@@ -58,6 +58,7 @@ mod cerrada;
 mod contrato;
 mod fuera;
 mod gemelos;
+mod guardado;
 mod mapa;
 
 type Resultado<T> = Result<T, String>;
@@ -127,6 +128,8 @@ pub struct Configuracion<'a> {
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
+    /// El archivo donde quedan las velas ya bajadas, para que la corrida siguiente sólo pida las nuevas.
+    pub velas: Option<&'a Path>,
 }
 
 impl Default for Configuracion<'_> {
@@ -145,6 +148,7 @@ impl Default for Configuracion<'_> {
             aprendido: None,
             cada_bolsa: None,
             parejas: 0.0,
+            velas: None,
         }
     }
 }
@@ -179,6 +183,10 @@ impl Configuracion<'_> {
         let choca = |otra| se_pisan(Path::new(&direccion), otra);
         if !direccion.is_empty() && (choca(self.estado) || choca(self.alto)) {
             return Err("TG_DIRECCION_SEIS borraría el diario o pediría el alto".into());
+        }
+        let choca = |otra| self.velas.is_some_and(|v| se_pisan(v, otra));
+        if choca(self.estado) || choca(self.alto) {
+            return Err("TG_CARTERA_VELAS borraría el diario o pediría el alto".into());
         }
         Ok(self.activa)
     }
@@ -505,11 +513,13 @@ fn mas_dinero(datos: &Value, reglas: &Mapa<Reglas>, ultima: u64) -> Resultado<Ve
     Ok(orden.into_iter().map(|(s, _)| s).collect())
 }
 
+#[derive(Serialize, Deserialize)]
 struct Historia {
     ultima: u64,
     columnas: [Vec<f64>; 8],
     fuera: [fuera::DeFuera; PLAZAS],
     /// Lo dice el catálogo en cada cálculo.
+    #[serde(skip)]
     en_usdc: bool,
 }
 
@@ -909,6 +919,8 @@ struct Memoria {
     monedas: Mapa<Historia>,
     bolsa: cerrada::Memoria,
     pagos: gemelos::Pagos,
+    /// Dónde quedan las velas de las monedas para la corrida siguiente, si se pide.
+    archivo: Option<PathBuf>,
 }
 
 /// Lo que lleva cada motor: la cartera, o los contratos de bolsa mientras la bolsa está cerrada. Todo lo demás, la
@@ -960,7 +972,9 @@ impl Receta {
     ) -> Resultado<Objetivo> {
         match self {
             Self::Seis(seis, veces) => {
+                memoria.recuerda(b.ahora(), ultima).await;
                 let mut o = calcular(b, seis, reglas, ultima, &mut memoria.monedas).await?;
+                memoria.guarda(b.ahora());
                 if *veces > 0.0 {
                     let pagos = &mut memoria.pagos;
                     let hay = &cuenta.posiciones;
@@ -2973,14 +2987,15 @@ pub fn aprendido(
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
-/// que abriría sin nada en la mano. `aprendido` y `cada_bolsa`, como en [`Configuracion`]: el ritmo no cambia lo que se
-/// enseña, pero uno que no vale se dice aquí.
+/// que abriría sin nada en la mano. `aprendido`, `cada_bolsa` y `velas`, como en [`Configuracion`]: el ritmo no cambia lo
+/// que se enseña, pero uno que no vale se dice aquí.
 pub async fn mirar(
     seis: &Seis,
     bolsa: bool,
     parejas: f64,
     aprendido: Option<&Arc<Aprendido>>,
     cada_bolsa: Option<u64>,
+    velas: Option<&Path>,
 ) -> Resultado<()> {
     let cada = ritmo(cada_bolsa)?;
     if bolsa {
@@ -3010,7 +3025,7 @@ pub async fn mirar(
             patrimonio: 1e6,
             ..Default::default()
         };
-        let mut memoria = Memoria::default();
+        let mut memoria = Memoria::nueva(velas);
         let o = (receta.calcular(&b, &reglas, ultima, &cuenta, &mut memoria)).await?;
         let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
         let voz = receta.voz();
@@ -3205,7 +3220,7 @@ async fn vigilar<B: Bolsa>(
     };
     let mut envios = JoinSet::<Envio>::new();
     let mut calculos = JoinSet::<Calculo>::new();
-    let mut memoria = Memoria::default();
+    let mut memoria = Memoria::nueva(config.velas);
     let mut objetivo: Option<Objetivo> = None;
     let mut reglas = Mapa::new();
     let mut sincronizar = Instant::now() + Duration::from_secs(60);
@@ -3265,6 +3280,7 @@ async fn vigilar<B: Bolsa>(
             motor.respuesta(&p, respuesta, origen.elapsed().as_millis() as u64);
         }
         if let Some(fin) = calculos.try_join_next() {
+            // Tampoco vuelve a leer lo guardado: si se interrumpió por eso, se interrumpiría siempre
             let (actualizada, resultado) = fin
                 .unwrap_or_else(|_| (Memoria::default(), Err("se interrumpió el cálculo".into())));
             memoria = actualizada;

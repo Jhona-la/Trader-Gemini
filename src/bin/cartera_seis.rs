@@ -18,6 +18,8 @@
 //! el libro. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
 //! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
+//! TG_CARTERA_VELAS es un archivo donde quedan las velas ya bajadas: la corrida siguiente, o la que arranca después de
+//! mirar, sólo pide las nuevas. Sin ella se baja todo cada vez, siete u ocho minutos.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{aprendido, ejecutar, mirar, Configuracion, TESTNET};
@@ -61,10 +63,12 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_APRENDIDO_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
+    let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
+    let velas = velas.as_deref().map(Path::new);
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
             let seis = leer(modelos)?;
-            let mira = mirar(&seis, bolsa, parejas, sabe.as_ref(), cada_bolsa);
+            let mira = mirar(&seis, bolsa, parejas, sabe.as_ref(), cada_bolsa, velas);
             return motor()?.block_on(mira);
         }
     }
@@ -110,6 +114,7 @@ fn arrancar() -> Result<(), String> {
         cada_bolsa,
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
+        velas,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));

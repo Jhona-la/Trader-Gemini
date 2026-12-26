@@ -204,12 +204,14 @@ fn ordena(plaza: usize, mut velas: Velas, veces: f64, desde: u64, hasta: u64) ->
 }
 
 /// Lo que se guarda de una moneda en una plaza: lo que ha llegado y, en fila, lo que miran los modelos.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct DeFuera {
     /// Cuándo falló, si la última vez no contestó bien. Van al final, y delante la que lleva más sin preguntarse: cinco
     /// fallos seguidos callan a la plaza, y siempre las mismas cinco no dejarían pasar a las demás.
+    #[serde(skip)]
     pub(super) fallo: Option<Instant>,
     llegadas: BTreeMap<u64, Vela>,
+    #[serde(skip)]
     pub(super) fila: Vec<Vela>,
 }
 
