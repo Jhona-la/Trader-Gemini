@@ -40,7 +40,6 @@ def pesos(cierres, ahora, van, tope):
     movido = (x * OLVIDA ** (1 + np.arange(x.shape[1]))).sum(1) + np.log(ahora / c[:, -1]) / desvio
     # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
     w = -np.linalg.solve(z @ z.T / ANTES + np.eye(n), movido) / desvio
-    tope = max(tope, 1.5 / n)
     return np.clip(w / np.abs(w).sum(), -tope, tope)
 
 
@@ -48,6 +47,6 @@ if __name__ == "__main__":
     c = inventa()
     # Desde la última vela, los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %
     mueve = [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(len(c))]
-    for van, tope in ((0, 0.05), (30, 0.08), (71, 0.05)):
+    for van, tope in ((0, 0.05), (30, 0.02), (71, 0.08)):
         w = pesos(c, c[:, -1] * mueve, van, tope)
         print(van, tope, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")

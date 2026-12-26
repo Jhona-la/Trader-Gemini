@@ -242,8 +242,9 @@ fn en_desviaciones(cambio: f64, desvio: f64) -> f64 {
 
 impl Foto {
     /// Parte del capital que debe haber ahora en cada contrato, con su signo: lo comprado y lo vendido casi se
-    /// igualan, y entre todo no pasa de una vez el capital. `precios`, uno por serie, es lo último que vale cada uno; `NaN` si no se sabe. `tope`,
-    /// la parte del total que puede llevar uno. `None` si se opera en menos de seis.
+    /// igualan, y entre todo no pasa de una vez el capital. `precios`, uno por serie, es lo último que vale cada
+    /// uno; `NaN` si no se sabe. `tope`, la parte del total que puede llevar uno: con pocos contratos se pone menos
+    /// en total, no más en cada uno. `None` si se opera en menos de seis.
     pub fn pesos(&self, precios: &[f64], tope: f64) -> Option<Vec<f64>> {
         if precios.len() != self.series {
             return None;
@@ -269,7 +270,6 @@ impl Foto {
         }
         // Nada más cerrar puede que aún no se haya movido ninguno
         let bruto = (formas.iter().map(|w| w.abs()).sum::<f64>()).max(f64::MIN_POSITIVE);
-        let tope = tope.max(1.5 / operan as f64);
         let mut salida = vec![0.0; self.series];
         for (c, w) in self.contratos.iter().zip(formas) {
             salida[c.i] = (w / bruto).clamp(-tope, tope);
@@ -418,22 +418,17 @@ mod pruebas {
             (
                 0,
                 0.05,
-                [-0.0625, 0.028707249252, -0.033945971623, 0.054662213719],
-                0.902907207689,
+                [-0.05, 0.028707249252, -0.033945971623, 0.05],
+                0.848485005765,
             ),
-            // Con otro tope
-            (
-                30,
-                0.08,
-                [-0.08, 0.065529723216, -0.057188356631, 0.036794977349],
-                0.962667154106,
-            ),
+            // Con el tope de ocho veces y sólo veinticuatro contratos no se pone ni la mitad, y ninguno pasa de él
+            (30, 0.02, [-0.02, 0.02, -0.02, 0.02], 0.409922738130),
             // Y en la última hora se sigue decidiendo igual
             (
                 71,
-                0.05,
-                [-0.0625, 0.0625, -0.061128297572, 0.036146561077],
-                0.904117010288,
+                0.08,
+                [-0.08, 0.070093813737, -0.061128297572, 0.036146561077],
+                0.957573398917,
             ),
         ] {
             let vela = vispera() + van * HORA_MS;
@@ -443,6 +438,7 @@ mod pruebas {
                 assert!((w - x).abs() < 1e-9, "{van}: {w} {x}");
             }
             assert!((w.iter().map(|w| w.abs()).sum::<f64>() - bruto).abs() < 1e-9);
+            assert!(w.iter().all(|w| w.abs() <= tope));
         }
     }
 

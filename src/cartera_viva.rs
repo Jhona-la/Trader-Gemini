@@ -1389,7 +1389,7 @@ impl Ronda {
             if !cantidad.is_finite() {
                 return Err("cantidad no finita".into());
             }
-            if de_pareja.contains_key(s) {
+            if de_pareja.contains_key(s) && !contrato::las_dos(s).iter().any(parada) {
                 sin_pareja.insert(s.clone(), con(0.0));
             }
             // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
@@ -2788,7 +2788,8 @@ impl Motor {
                 if !o.pesos.is_empty() || !c.posiciones.is_empty() {
                     match Ronda::nueva(o, c, reglas, self.registro.siguiente, self.tamano) {
                         Ok(mut r) => {
-                            // Lo que ya se sabía sigue valiendo: la pata que no dejan entrar y los precios viejos
+                            // Lo que ya se sabía sigue valiendo: la pata que no dejan entrar, hasta que le acepten
+                            // una orden o se arranque otra vez, y los precios viejos
                             for (s, _) in self.seguidas.iter().filter(|(_, n)| **n >= SE_SUELTA) {
                                 r.suelta(s);
                             }
@@ -4036,6 +4037,7 @@ mod pruebas {
                 let q = |s: &str| if s == G { 3.0 } else { -3.0 };
                 c.posiciones = hay.iter().map(|s| (s.to_string(), q(s))).collect();
                 let mut r = Ronda::nueva(&o, &c, &reglas, 7, 1.0).unwrap();
+                r.suelta(otra); // aunque a la que cotiza no la dejaran entrar antes
                 let v = r.segundo(T, &l, &mut Mapa::new(), false);
                 assert_eq!(v.len(), salen, "{parada} {hay:?}");
             }
