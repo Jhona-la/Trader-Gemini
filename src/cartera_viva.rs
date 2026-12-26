@@ -3223,6 +3223,7 @@ async fn vigilar<B: Bolsa>(
     pulso.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut vuelta: Option<Instant> = None;
     let mut metas: Option<(u64, bool)> = None;
+    let mut sin_cuenta = false;
     loop {
         pulso.tick().await;
         // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
@@ -3230,7 +3231,7 @@ async fn vigilar<B: Bolsa>(
         // camino, no se espera: cinco si se decide cada minuto, y los mismos en total si se decide más veces. El resto, pase
         // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
         let t = b.ahora();
-        let toca = !motor.contrastar_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
+        let toca = !sin_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
         let prisa = t % receta.cada() < receta.cada() / 12 && (!envios.is_empty() || toca);
         let descansa = receta.es_bolsa() && !prisa;
         if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
@@ -3264,7 +3265,7 @@ async fn vigilar<B: Bolsa>(
             memoria = actualizada;
             match resultado {
                 // Lo que se acaba de calcular ya no sirve: se está recogiendo
-                Ok(_) if objetivo.as_ref().is_some_and(|o| o.recoge) => {}
+                _ if objetivo.as_ref().is_some_and(|o| o.recoge) => {}
                 Ok(mut o) => {
                     println!("{voz}OBJETIVO {}", o.linea());
                     if !o.mapa.is_empty() {
@@ -3378,6 +3379,7 @@ async fn vigilar<B: Bolsa>(
             }
         );
         let ahora = b.ahora();
+        sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
             Ok(c) if dia_utc(inicio) == dia_utc(ahora) => {
                 motor.contrastar_cuenta = false;

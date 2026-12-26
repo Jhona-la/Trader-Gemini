@@ -6,16 +6,22 @@
 //! Con TG_SIMULA_IDEAL=1 todo se llena al momento, a mitad del libro y gratis: lo que falta hasta ahí es lo que cuesta operar.
 //!
 //! Con TG_SIMULA_BOLSA=1 opera los contratos de bolsa que traiga la CARPETA, con la bolsa cerrada, y no pide modelos.
+//! Entiende TG_CARTERA_BOLSA_APRENDIDO, su huella, TG_CARTERA_BOLSA_CADA y TG_CARTERA_RECOGE, como el programa.
 //!
 //! Con TG_SIMULA_PAREJAS=N las N primeras monedas tienen además su otro contrato, con el mismo libro, y el de USDC cobra
 //! 4 puntos básicos más al día. TG_CARTERA_PAREJAS dice cuántas veces el capital se lleva en ellas.
 //!
+//! Con TG_SIMULA_GOLPE=MS,PARTE, desde ese milisegundo todo vale esa parte de lo que valía. Con 0.9, un desplome del 10 %.
+//!
 //! CARPETA la prepara prepara.py: velas.bin [moneda][hora][cierre, alto, bajo, dólares, operaciones, compras, prima, pago],
 //! libro/HORA.bin [segundo o minuto][moneda][compra, venta, marca], reglas.json (exchangeInfo), monedas.txt y eje.json.
+//! Si el libro sale de las operaciones y no de la captura, trae dos columnas más, el precio más bajo y el más alto de ese
+//! rato, y `columnas` en eje.json lo dice: ahí una orden se llena sólo si se ha operado más allá de su precio, y no cuenta
+//! lo del segundo en que llegó.
 //!
 //! **Lo que se da por bueno, y es lo más duro:** una orden que espera se llena sólo cuando el otro lado del libro llega a
 //! su precio, nunca antes, y entonces entera. Una a mercado paga el mejor precio del otro lado. Cada respuesta tarda un
-//! segundo. Las horas que la captura no tiene son un corte de internet.
+//! segundo, o los milisegundos de TG_SIMULA_TARDA. Las horas que la captura no tiene son un corte de internet.
 use super::*;
 use serde_json::json;
 
@@ -35,6 +41,8 @@ struct Orden {
     precio: Option<f64>,
     llenado: f64,
     viva: bool,
+    /// El segundo en que llegó.
+    desde: u64,
 }
 
 /// Lo que se ha movido, para la cuenta del final. En dólares.
@@ -76,6 +84,9 @@ struct Grabada {
     de: Vec<usize>,
     /// Las que tienen dos contratos: la moneda, su gemelo y si éste es el de USDC.
     parejas: Vec<(String, String, bool)>,
+    columnas: usize,
+    tarda: Duration,
+    golpe: Option<(u64, f64)>,
     reglas: Value,
     ini: u64,
     horas: usize,
@@ -89,9 +100,9 @@ struct Grabada {
     plazas: Mutex<BTreeMap<(usize, String), fuera::Velas>>,
 }
 
-/// Compra, venta y marca de cada moneda en ese segundo. La hora trae tantas fotos como quiera.
-fn instante(libro: &Option<Vec<f32>>, segundo: u64, monedas: usize) -> Option<&[f32]> {
-    let mut fotos = libro.as_ref()?.chunks_exact(monedas * 3);
+/// Lo de cada moneda en ese segundo, una detrás de otra. La hora trae tantas fotos como quiera.
+fn instante(libro: &Option<Vec<f32>>, segundo: u64, ancho: usize) -> Option<&[f32]> {
+    let mut fotos = libro.as_ref()?.chunks_exact(ancho);
     let cual = (segundo % 3600) as usize * fotos.len() / 3600;
     fotos.nth(cual)
 }
@@ -163,6 +174,12 @@ impl Grabada {
             propias,
             de,
             parejas,
+            columnas: eje["columnas"].as_u64().unwrap_or(3) as usize,
+            tarda: Duration::from_millis(del_entorno("TG_SIMULA_TARDA", 1_000)),
+            golpe: std::env::var("TG_SIMULA_GOLPE").ok().map(|x| {
+                let (ms, parte) = x.split_once(',').unwrap();
+                (ms.parse().unwrap(), parte.parse().unwrap())
+            }),
             plazas: Mutex::default(),
         }
     }
@@ -195,6 +212,14 @@ impl Grabada {
                 e.libro = std::fs::read(ruta)
                     .ok()
                     .map(|b| numeros(&b, f32::from_le_bytes));
+                if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
+                    let n = self.propias * self.columnas;
+                    let paso = 3_600_000 / (libro.len() / n) as u64;
+                    let vale = |k: usize| hora * HORA_MS + k as u64 * paso >= ms;
+                    for (_, foto) in libro.chunks_exact_mut(n).enumerate().filter(|f| vale(f.0)) {
+                        foto.iter_mut().for_each(|p| *p *= parte as f32);
+                    }
+                }
                 if e.segundo.is_multiple_of(3600) {
                     for (i, (q, _)) in e.posiciones.iter().enumerate() {
                         let tipo = self.vela(i, (hora - self.ini) as usize)[7];
@@ -207,24 +232,28 @@ impl Grabada {
                     }
                 }
             }
-            let Some(foto) = instante(&e.libro, e.segundo, self.propias) else {
+            let n = self.columnas;
+            let Some(foto) = instante(&e.libro, e.segundo, self.propias * n) else {
                 continue;
             };
             for (i, m) in e.marcas.iter_mut().enumerate() {
-                let marca = f64::from(foto[self.de[i] * 3 + 2]);
+                let marca = f64::from(foto[self.de[i] * n + 2]);
                 if marca > 0.0 {
                     *m = marca;
                 }
             }
             let llegan: Vec<u64> = (e.ordenes.iter())
                 .filter(|(_, o)| {
-                    let i = self.de[o.moneda] * 3;
-                    let (compra, venta) = (foto[i], foto[i + 1]);
-                    let alcanza = |p: f64| match o.lado {
-                        Lado::Compra => f64::from(venta) <= p * (1.0 + 1e-7),
-                        Lado::Venta => f64::from(compra) >= p * (1.0 - 1e-7),
+                    let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
+                    let alcanza = |p: f64| match (o.lado, n) {
+                        (Lado::Compra, 3) => v(1) <= p * (1.0 + 1e-7),
+                        (Lado::Venta, 3) => v(0) >= p * (1.0 - 1e-7),
+                        (Lado::Compra, _) => v(3) < p * (1.0 - 1e-7),
+                        (Lado::Venta, _) => v(4) > p * (1.0 + 1e-7),
                     };
-                    o.viva && o.precio.is_some_and(alcanza)
+                    // Lo operado en el segundo en que llegó pudo ser antes de que llegara
+                    let estaba = n == 3 || e.segundo > o.desde + 1;
+                    o.viva && estaba && o.precio.is_some_and(alcanza)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -238,9 +267,10 @@ impl Grabada {
 }
 
 impl Estado {
-    fn mejor(&self, moneda: usize, monedas: usize) -> Option<(f64, f64)> {
-        let foto = instante(&self.libro, self.segundo, monedas)?;
-        let (compra, venta) = (f64::from(foto[moneda * 3]), f64::from(foto[moneda * 3 + 1]));
+    fn mejor(&self, moneda: usize, b: &Grabada) -> Option<(f64, f64)> {
+        let foto = instante(&self.libro, self.segundo, b.propias * b.columnas)?;
+        let suyo = &foto[b.de[moneda] * b.columnas..];
+        let (compra, venta) = (f64::from(suyo[0]), f64::from(suyo[1]));
         (compra > 0.0 && venta > 0.0).then_some((compra, venta))
     }
 
@@ -352,7 +382,7 @@ impl Bolsa for Grabada {
                 let e = self.al_dia();
                 (self.monedas.iter().enumerate())
                     .filter_map(|(i, s)| {
-                        let (compra, venta) = e.mejor(self.de[i], self.propias)?;
+                        let (compra, venta) = e.mejor(i, self)?;
                         Some(json!({"symbol": s, "bidPrice": compra, "askPrice": venta}))
                     })
                     .collect()
@@ -365,8 +395,11 @@ impl Bolsa for Grabada {
             } => {
                 let i = self.indice(simbolo);
                 (0..n)
+                    .filter(|k| self.vela(i, hora(desde) + k)[0].is_finite())
                     .map(|k| {
                         let (t, v) = (desde + k as u64 * HORA_MS, self.vela(i, hora(desde) + k));
+                        let golpe = self.golpe.filter(|(ms, _)| t + HORA_MS > *ms);
+                        let v = &[&[v[0] * golpe.map_or(1.0, |g| g.1)], &v[1..]].concat();
                         if prima {
                             json!([t, 0, 0, 0, v[6]])
                         } else {
@@ -468,7 +501,7 @@ impl Bolsa for Grabada {
     }
 
     async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(self.tarda).await;
         let mut e = self.al_dia();
         if p.metodo != Metodo::Post {
             let Some(o) = e.ordenes.get_mut(&p.id) else {
@@ -486,7 +519,7 @@ impl Bolsa for Grabada {
             });
         }
         let i = self.indice(&p.simbolo);
-        let (compra, venta) = e.mejor(self.de[i], self.propias).ok_or("sin red")?;
+        let (compra, venta) = e.mejor(i, self).ok_or("sin red")?;
         let (lado, cantidad) = p.esperado.ok_or("sin lado")?;
         let precio: Option<f64> = dato(&p.consulta, "price").map(|x| x.parse().unwrap());
         if self.ideal {
@@ -497,6 +530,7 @@ impl Bolsa for Grabada {
                 precio: None,
                 llenado: 0.0,
                 viva: true,
+                desde: e.segundo,
             };
             assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
             e.llena(p.id, Some((compra + venta) * 0.5), 0.0);
@@ -523,6 +557,7 @@ impl Bolsa for Grabada {
             precio,
             llenado: 0.0,
             viva: true,
+            desde: e.segundo,
         };
         assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
         if precio.is_none() {
@@ -552,10 +587,17 @@ fn del_entorno<T: std::str::FromStr>(clave: &str, si_no: T) -> T {
 async fn la_cartera_entera_contra_el_libro_grabado() {
     let carpeta = PathBuf::from(std::env::var("TG_SIMULA").expect("TG_SIMULA"));
     let bolsa = std::env::var_os("TG_SIMULA_BOLSA").is_some();
+    let lee = |clave: &str| std::env::var_os(clave);
+    let sabe = aprendido(
+        lee("TG_CARTERA_BOLSA_APRENDIDO"),
+        lee("TG_CARTERA_BOLSA_APRENDIDO_SHA256"),
+    );
+    let sabe = sabe.unwrap();
     let receta = if bolsa {
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
-            ..Default::default()
+            sabe: sabe.clone(),
+            cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");
@@ -576,6 +618,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         hasta: Some(hasta),
         referencia: Some((dia_utc(desde), dinero)),
         tamano: del_entorno("TG_CARTERA_TAMANO", 1.0),
+        recoge: del_entorno("TG_CARTERA_RECOGE", 0),
         ..Default::default()
     };
     let registro = Registro::leer(config.estado, "simulada".into()).unwrap();

@@ -2,7 +2,8 @@
 
 Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
 PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md, PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md,
-PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md y PREREGISTRO_APRENDER_CON_SITIOS.md.
+PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md, PREREGISTRO_APRENDER_CON_SITIOS.md y
+PREREGISTRO_INCLINADA_SEGUN_LO_QUE_SE_MUEVE_CADA_UNO.md.
 """
 
 from itertools import pairwise
@@ -49,6 +50,12 @@ def tramos(cierres, vistos, van):
     cambios = [(np.log(b[1] / a[1]), ahora - b[0], ahora - a[0]) for a, b in pairwise(puntos)]
     # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
     return desvio, z @ z.T / ANTES + np.eye(len(c)), cambios
+
+
+def con_todos(cierres, van):
+    """Lo que se mueve cada uno cuando la media de todos se mueve uno: la recta de sus cambios contra los de la media."""
+    r = np.diff(np.log(cierres[:, HORAS - van - ANTES - 1 :]))[:, :ANTES]
+    return np.array([np.polyfit(r.mean(0), x, 1)[0] for x in r])
 
 
 def apartado(cierres, vistos, van):
@@ -100,6 +107,8 @@ def elige(aparte, lleva, tope):
 
 if __name__ == "__main__":
     c = inventa()
+    # Con 20 horas de cierre acabadas
+    print("con todos", ", ".join(f"{x:.9f}" for x in con_todos(c, 20)[:4]))
     # Los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %. Después, los tres primeros vuelven algo
     primero = c[:, -1] * [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(24)]
     ahora = primero * [0.998 if i < 3 else 1.0 for i in range(24)]
