@@ -14,6 +14,8 @@
 //! TG_CARTERA_BOLSA_APRENDIDO es el archivo con lo aprendido de los cierres pasados (PREREGISTRO_APRENDER_CON_SITIOS.md) y
 //! TG_CARTERA_BOLSA_APRENDIDO_SHA256 su huella: si no es ésa, o si falta una de las dos, no arranca. Sin ninguna, van
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
+//! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
+//! el libro. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
 //! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
@@ -103,6 +105,7 @@ fn arrancar() -> Result<(), String> {
         tamano_bolsa: numero("TG_CARTERA_BOLSA_TAMANO")?,
         aprendido: sabe.as_ref(),
         cada_bolsa: numero("TG_CARTERA_BOLSA_CADA")?,
+        recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;

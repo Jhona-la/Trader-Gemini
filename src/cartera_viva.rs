@@ -109,6 +109,9 @@ pub struct Configuracion<'a> {
     pub alto: &'a Path,
     /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
     pub hasta: Option<u64>,
+    /// Cuántos minutos antes de `hasta` se empieza a recoger, hasta 60: nadie entra, y lo que hay sale esperando en el
+    /// libro. A la hora se cruza sólo lo que quede. Con 0, a la hora se cruza todo.
+    pub recoge: u64,
     pub referencia: Option<(u64, f64)>,
     /// Veces el tamaño con el que se midió, que es un 10 % de volatilidad al año. De 1 a 5.
     pub tamano: f64,
@@ -134,6 +137,7 @@ impl Default for Configuracion<'_> {
             estado: Path::new("cartera_viva.testnet.json"),
             alto: Path::new("cartera_viva.alto"),
             hasta: None,
+            recoge: 0,
             referencia: None,
             tamano: 1.0,
             bolsa: false,
@@ -158,6 +162,9 @@ impl Configuracion<'_> {
         }
         if (self.cada_bolsa).is_some_and(|s| !(15..=60).contains(&s) || 60 % s != 0) {
             return Err("los contratos de bolsa se deciden cada 15, 20, 30 o 60 segundos".into());
+        }
+        if self.recoge > 60 {
+            return Err("se empieza a recoger una hora antes como mucho".into());
         }
         // Una pareja más pequeña que la banda de los modelos se confundiría con lo suyo
         if self.parejas != 0.0 && !(0.1..=5.0).contains(&self.parejas) {
@@ -698,6 +705,8 @@ struct Objetivo {
     parejas: Vec<gemelos::Pareja>,
     /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
+    /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
+    recoge: bool,
 }
 
 impl Objetivo {
@@ -1293,7 +1302,7 @@ impl Ronda {
         // El diario y su referencia están en USDT de la cuenta completa.
         let capital = reparto::parte_cartera(cuenta.patrimonio);
         // Al volver la bolsa no se quiere ningún contrato: es para cerrar lo que quede
-        let nada = objetivo.pesos.is_empty() && !objetivo.bolsa;
+        let nada = objetivo.pesos.is_empty() && !objetivo.bolsa && !objetivo.recoge;
         if !capital.is_finite() || capital <= 0.0 || nada {
             return Err("no hay capital u objetivo".into());
         }
@@ -3274,6 +3283,20 @@ async fn vigilar<B: Bolsa>(
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
             reintentar = Instant::now();
+        }
+        // Cerrar todo de golpe a la hora costó una noche entera de ganancias (26 de diciembre)
+        let recoge = config.recoge * MINUTO_MS;
+        if (config.hasta).is_some_and(|h| (h.saturating_sub(recoge)..h).contains(&t))
+            && objetivo.as_ref().is_none_or(|o| !o.recoge || !o.vale(t))
+        {
+            println!("{voz}RECOGE {t}");
+            objetivo = Some(Objetivo {
+                ultima: corte_cada(reloj.periodo, t),
+                bolsa: receta.es_bolsa(),
+                recoge: true,
+                ..Default::default()
+            });
+            motor.retirar();
         }
         if Instant::now() >= revisar {
             match b.contratos().await {
@@ -5321,6 +5344,8 @@ mod pruebas {
         fallos: Mutex<u32>,
         posicion: Mutex<f64>,
         enviadas: Mutex<Vec<String>>,
+        /// Con libro, si alguien llena las órdenes que esperan en él.
+        espera: Option<bool>,
         origen: Instant,
     }
 
@@ -5333,6 +5358,9 @@ mod pruebas {
                 Dato::Hora => Ok(json!({})),
                 Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001","0.001")]})),
                 Dato::Velas { n, .. } => Ok(vec![json!([0, 0, 0, 0, "100"]); n].into()),
+                Dato::Libros if self.espera.is_some() => {
+                    Ok(json!([{"symbol": S, "bidPrice": "99.9", "askPrice": "100.1"}]))
+                }
                 _ => Err("sin mercado".into()),
             }
         }
@@ -5362,7 +5390,22 @@ mod pruebas {
             Err("HTTP 503".into())
         }
         async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
-            self.enviadas.lock().unwrap().push(p.consulta.clone());
+            let quieta = self.espera == Some(false) && !p.consulta.contains("type=MARKET");
+            if quieta && p.metodo != Metodo::Post {
+                let sigue = p.metodo != Metodo::Delete;
+                return Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue,
+                });
+            }
+            let hora = (self.ahora() - T) / MINUTO_MS;
+            (self.enviadas.lock().unwrap()).push(format!("{hora} {}", p.consulta));
+            if quieta {
+                return Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: true,
+                });
+            }
             let (lado, q) = p.esperado.ok_or("sólo se esperan cierres")?;
             *self.posicion.lock().unwrap() += if lado == Lado::Compra { q } else { -q };
             Ok(Respuesta::Parte {
@@ -5377,8 +5420,50 @@ mod pruebas {
             fallos: Mutex::new(fallos),
             posicion: Mutex::new(0.9),
             enviadas: Mutex::default(),
+            espera: None,
             origen: Instant::now(),
         })
+    }
+
+    /// Desde diez minutos antes de la hora sale esperando en el libro. El caso que debe fallar: nadie la compra, y la
+    /// corrida termina con ella puesta, o no termina.
+    #[tokio::test(start_paused = true)]
+    async fn antes_de_terminar_se_recoge_con_calma() {
+        for (llenan, recoge) in [(true, 10), (false, 10), (true, 0)] {
+            let mut b = simulada(0);
+            Arc::get_mut(&mut b).unwrap().espera = Some(llenan);
+            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let config = Configuracion {
+                activa: true,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 20 * MINUTO_MS),
+                recoge,
+                referencia: Some((dia_utc(T), INICIO)),
+                ..Default::default()
+            };
+            let seis = Arc::new(seis_nulo());
+            let fin = vigilar(Arc::clone(&b), seis, motor().registro, config).await;
+            assert!(fin.is_ok() && *b.posicion.lock().unwrap() == 0.0);
+            let v = b.enviadas.lock().unwrap();
+            let sale = |q: &String, tipo: &str| {
+                let (hora, orden) = q.split_once(' ').unwrap();
+                assert!(orden.contains("side=SELL") && orden.contains(tipo), "{q}");
+                hora.parse::<u64>().unwrap()
+            };
+            match (llenan, recoge) {
+                (_, 0) => assert!(v.len() == 1 && sale(&v[0], "type=MARKET") == 20, "{v:?}"),
+                (true, _) => assert!(v.len() == 1 && sale(&v[0], "GTX") == 10, "{v:?}"),
+                (false, _) => {
+                    let (ultima, antes) = v.split_last().unwrap();
+                    assert!(
+                        sale(ultima, "type=MARKET") == 20 && !antes.is_empty(),
+                        "{v:?}"
+                    );
+                    assert!(antes.iter().all(|q| (10..20).contains(&sale(q, "GTX"))));
+                }
+            }
+        }
     }
 
     /// Se cayó con 0,9 abiertos y al volver Binance falla. Un fallo pasajero o uno que no se va: en los dos
