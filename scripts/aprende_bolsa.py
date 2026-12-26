@@ -12,7 +12,7 @@ CIERRES es una carpeta con un AAAAMMDD.npz por cierre, con el día en que empiez
 
 Mira los cierres hasta HASTA (AAAAMMDD), incluido: para operar en uno, los de antes. El resultado lo lee
 `strategy_core::bolsa_cerrada::Aprendido`. No lo escribe si sus medidas no son las de bolsa_cerrada_ref.py, que son las que
-comprueba el programa. Regla: PREREGISTRO_APRENDER_CON_SITIOS.md (Consejo, 26 dic 2026).
+comprueba el programa. Reglas: PREREGISTRO_APRENDER_CON_SITIOS.md y PREREGISTRO_CINCO_OPINIONES.md (Consejo, 26 dic 2026).
 """
 
 import hashlib
@@ -30,6 +30,8 @@ MINUTO_MS = 60_000
 CADA, MIRA = 10, 60
 # Un cambio mayor entre dos minutos no es un precio
 SALTO = 0.5
+# Manda la media de cinco, cada uno con dos tercios de los cierres y la mitad de las medidas en cada rama
+BOSQUES = 5
 
 
 def con_mitad(cada):
@@ -117,11 +119,28 @@ def corte(x):
     return y if float(y) <= x else np.nextafter(y, np.float32(-np.inf))
 
 
-def escribe(arboles, escala, hasta_ms):
-    """Con el signo del ruido: arriba, va a bajar."""
-    base = -escala * float(arboles._baseline_prediction.ravel()[0])
-    o = b"BOLSA1\0\0" + struct.pack("<IQdI", 12, hasta_ms, base, len(arboles._predictors))
-    for (arbol,) in arboles._predictors:
+def un_bosque(x, y, cierre, k):
+    cierres = np.unique(cierre)
+    suyos = np.random.default_rng(1000 + k).choice(cierres, max(1, round(len(cierres) * 2 / 3)), replace=False)
+    suyas = np.isin(cierre, suyos)
+    return HistGradientBoostingRegressor(
+        max_iter=300,
+        learning_rate=0.05,
+        max_leaf_nodes=31,
+        min_samples_leaf=2000,
+        l2_regularization=10.0,
+        early_stopping=False,
+        random_state=k,
+        max_features=0.5,
+    ).fit(x[suyas], y[suyas])
+
+
+def escribe(bosques, escala, hasta_ms):
+    """La suma de todos por la escala, con el signo del ruido: arriba, va a bajar."""
+    base = -escala * sum(float(b._baseline_prediction.ravel()[0]) for b in bosques)
+    arboles = [arbol for b in bosques for (arbol,) in b._predictors]
+    o = b"BOLSA1\0\0" + struct.pack("<IQdI", 12, hasta_ms, base, len(arboles))
+    for arbol in arboles:
         o += struct.pack("<I", len(arbol.nodes))
         for n in arbol.nodes:
             if n["is_leaf"]:
@@ -163,22 +182,15 @@ def main(carpeta, ultimo, salida):
         xs.append(medidas(precio, c["desvio"], c["filtro"], c["dinero"], dura).reshape(-1, 12))
         ys.append(lo_que_hizo(precio, c["desvio"], c["filtro"], dura).ravel())
         hasta_ms = int(c["empieza"]) + (dura + 60) * MINUTO_MS
-    x, y = np.concatenate(xs), np.concatenate(ys)
-    arboles = HistGradientBoostingRegressor(
-        max_iter=300,
-        learning_rate=0.05,
-        max_leaf_nodes=31,
-        min_samples_leaf=2000,
-        l2_regularization=10.0,
-        early_stopping=False,
-        random_state=1,
-    ).fit(x, y)
+    x, y, cierre = np.concatenate(xs), np.concatenate(ys), np.repeat(np.arange(len(ys)), [len(y) for y in ys])
+    bosques = [un_bosque(x, y, cierre, k) for k in range(1, BOSQUES + 1)]
     # En la escala del ruido de la fórmula: así valen los mismos umbrales
-    escala = x[:, 11].std() / arboles.predict(x[::7]).std()
-    datos = escribe(arboles, escala, hasta_ms)
+    escala = x[:, 11].std() / sum(b.predict(x[::7]) for b in bosques).std()
+    datos = escribe(bosques, escala, hasta_ms)
     # Arriba, va a bajar: lo mismo que dice el ruido
     unos, dice = x[::997], nota(datos, x[::997])
-    if np.abs(dice + escala * arboles.predict(unos)).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
+    suma = sum(b.predict(unos) for b in bosques)
+    if np.abs(dice + escala * suma).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
         sys.exit("lo escrito no dice lo que dicen los árboles")
     Path(salida).write_bytes(datos)
     print(len(rutas), "cierres,", len(y), "filas,", f"escala {escala:.4f},", hashlib.sha256(datos).hexdigest())

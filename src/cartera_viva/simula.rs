@@ -113,6 +113,14 @@ fn decimal(x: f32) -> f64 {
     x.to_string().parse().unwrap_or(f64::NAN)
 }
 
+#[test]
+fn el_libro_cae_en_su_escalon() {
+    for (x, y) in [(100.07f32, 100.07), (0.1234, 0.1234), (99_999.9, 99_999.9)] {
+        assert_eq!(decimal(x), y);
+    }
+    assert!(decimal(f32::NAN).is_nan());
+}
+
 fn numeros<const N: usize, T>(bytes: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
     bytes.as_chunks::<N>().0.iter().map(|b| f(*b)).collect()
 }
