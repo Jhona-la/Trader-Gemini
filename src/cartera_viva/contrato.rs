@@ -134,7 +134,8 @@ impl EnUsdc {
             .filter_map(|v| Some((v["symbol"].as_str()?.into(), v["onboardDate"].clone())))
             .collect();
         self.traducir(&mut info["symbols"], |_| Ok(false))?;
-        // Sin su contrato en USDT no hay de dónde sacar la señal: la moneda se queda sin reglas y se cierra.
+        // Sin su contrato en USDT no hay de dónde sacar la señal: la moneda se queda sin reglas, no se abre más en
+        // ella y lo que haya se cierra al acabar.
         (info["symbols"].as_array_mut().ok_or("catálogo sin lista")?).retain_mut(|v| {
             let Some(s) = v["symbol"].as_str().filter(|s| self.monedas.contains(*s)) else {
                 return true;
@@ -171,11 +172,12 @@ impl EnUsdc {
         if !self.solo_usdt() && cuenta["multiAssetsMargin"] != true {
             return Err("la cuenta no admite USDT y USDC como garantía a la vez".into());
         }
-        self.traducir(&mut cuenta["positions"], |v| {
-            match numero(&v["positionAmt"])? {
-                0.0 => Ok(false),
-                q => Err(format!("hay {q} en su contrato en USDT y se opera en USDC")),
-            }
+        let filas_de_la_cuenta = cuenta
+            .get_mut("positions")
+            .ok_or("la cuenta no trae posiciones")?;
+        self.traducir(filas_de_la_cuenta, |v| match numero(&v["positionAmt"])? {
+            0.0 => Ok(false),
+            q => Err(format!("hay {q} en su contrato en USDT y se opera en USDC")),
         })?;
         for v in filas(&cuenta["positions"])? {
             let s = v["symbol"].as_str().unwrap_or_default();
