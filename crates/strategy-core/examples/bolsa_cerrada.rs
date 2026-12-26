@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (horas, minutos) = (cierres.len() / opera.len(), precios.len() / opera.len());
     let mut todo = vec![0.0; precios.len()];
     let mut lleva = vec![0.0; opera.len()];
+    let todos = vec![true; opera.len()];
     let mut vistos: Vec<Vistos> = Vec::new();
     for h in 0..horas + 1 - HORAS {
         let series: Vec<_> = (0..opera.len())
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ms,
                 precios: precios.iter().skip(m).step_by(minutos).copied().collect(),
             });
-            let pesos = f.pesos(&vistos, &lleva, tope);
+            let pesos = f.pesos(&vistos, &lleva, &todos, tope);
             for (i, w) in pesos.into_iter().flatten().enumerate() {
                 lleva[i] = if w.is_finite() { w } else { 0.0 };
                 todo[i * minutos + m] = lleva[i];

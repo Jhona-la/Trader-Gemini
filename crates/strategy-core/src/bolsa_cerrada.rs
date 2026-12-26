@@ -294,20 +294,32 @@ impl Foto {
     }
 
     /// Parte del capital que debe haber ahora en cada contrato, con su signo. `vistos`, los precios que se han ido
-    /// mirando en el cierre, del más viejo al de ahora. `lleva`, lo que hay de cada uno: sólo importa el signo. `tope`, la
-    /// parte del total de cada uno: se llevan tantos como caben. `NaN` en los que no se operan. `None` si se opera en
-    /// menos de seis.
-    pub fn pesos(&self, vistos: &[Vistos], lleva: &[f64], tope: f64) -> Option<Vec<f64>> {
-        let todos = |x: &[f64]| x.len() == self.series;
-        if !todos(lleva) || !vistos.iter().all(|v| todos(&v.precios)) {
+    /// mirando en el cierre, del más viejo al de ahora. `lleva`, lo que hay de cada uno: sólo importa el signo. `llega`, si
+    /// lo que le toca da para su orden más pequeña: el que no, no ocupa el sitio de otro. `tope`, la parte del total de
+    /// cada uno: se llevan tantos como caben. `NaN` en los que no se operan. `None` si se opera en menos de seis.
+    pub fn pesos(
+        &self,
+        vistos: &[Vistos],
+        lleva: &[f64],
+        llega: &[bool],
+        tope: f64,
+    ) -> Option<Vec<f64>> {
+        let casan = |n: usize| n == self.series;
+        if !casan(lleva.len())
+            || !casan(llega.len())
+            || !vistos.iter().all(|v| casan(v.precios.len()))
+        {
             return None;
         }
         let apartado = self.apartado(vistos)?;
-        let opciones: Vec<_> = (self.contratos.iter().zip(apartado))
+        let mut opciones: Vec<_> = (self.contratos.iter().zip(apartado))
             .filter(|(c, _)| c.se_opera)
             .map(|(c, aparte)| {
                 // Se compra lo que se ha quedado por debajo de lo que dicen los demás, y se vende lo que se ha pasado
-                let entrar = (aparte.abs() - CAMBIO, -aparte.signum());
+                let entrar = match llega[c.i] {
+                    true => (aparte.abs() - CAMBIO, -aparte.signum()),
+                    false => (f64::NEG_INFINITY, 0.0),
+                };
                 let lado = lleva[c.i].signum();
                 let seguir = (CAMBIO - aparte * lado, lado);
                 let sigue = lleva[c.i] != 0.0 && seguir.0 >= entrar.0;
@@ -317,13 +329,11 @@ impl Foto {
         if opciones.len() < 6 {
             return None;
         }
-        let mut puntos: Vec<_> = opciones.iter().map(|(_, (p, _))| *p).collect();
-        puntos.sort_by(|a, b| b.total_cmp(a));
+        opciones.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0));
         let caben = (1.0 / tope + 1e-9) as usize;
-        let liston = puntos[caben.clamp(1, puntos.len()) - 1];
         let mut salida = vec![f64::NAN; self.series];
-        for (i, (p, lado)) in opciones {
-            let entra = p > 0.0 && p >= liston;
+        for (puesto, (i, (puntos, lado))) in opciones.into_iter().enumerate() {
+            let entra = puesto < caben && puntos > 0.0;
             salida[i] = if entra { lado * tope } else { 0.0 };
         }
         Some(salida)
@@ -463,6 +473,7 @@ mod pruebas {
     }
 
     const NADA: [f64; CONTRATOS_PRUEBA] = [0.0; CONTRATOS_PRUEBA];
+    const TODOS: [bool; CONTRATOS_PRUEBA] = [true; CONTRATOS_PRUEBA];
 
     #[test]
     fn lo_mismo_que_la_referencia() {
@@ -519,7 +530,7 @@ mod pruebas {
             for (a, x) in f.apartado(&v).unwrap().iter().zip(son) {
                 assert!((a - x).abs() < 1e-8, "{van}: {a} {x}");
             }
-            let w = f.pesos(&v, &lleva, 0.125).unwrap();
+            let w = f.pesos(&v, &lleva, &TODOS, 0.125).unwrap();
             assert_eq!(w, lados.map(|l| 0.125 * f64::from(l)), "{van}");
         }
     }
@@ -540,7 +551,7 @@ mod pruebas {
         // Con nueve menos, las que no traen datos no cuentan
         rotas[9] = inventa()[9].clone();
         let f = retrata(&rotas, vela, |_| true).unwrap();
-        let pesos = |p: &[f64]| f.pesos(&[vistos(vela, 5, p)], &NADA, 0.05);
+        let pesos = |p: &[f64]| f.pesos(&[vistos(vela, 5, p)], &NADA, &TODOS, 0.05);
         let bien = ultimos(&rotas);
         let w = pesos(&bien).unwrap();
         assert!(w[..9].iter().all(|w| w.is_nan()) && w[9..].iter().all(|w| w.is_finite()));
@@ -557,10 +568,14 @@ mod pruebas {
         );
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3));
         // Sin precios de este cierre no se decide, ni con listas que no casan
-        assert_eq!(f.pesos(&[], &NADA, 0.05), None);
-        assert_eq!(f.pesos(&[vistos(vela, -180, &bien)], &NADA, 0.05), None);
+        assert_eq!(f.pesos(&[], &NADA, &TODOS, 0.05), None);
+        assert_eq!(
+            f.pesos(&[vistos(vela, -180, &bien)], &NADA, &TODOS, 0.05),
+            None
+        );
         assert_eq!(pesos(&bien[1..]), None);
-        assert_eq!(f.pesos(&varios, &NADA[1..], 0.05), None);
+        assert_eq!(f.pesos(&varios, &NADA[1..], &TODOS, 0.05), None);
+        assert_eq!(f.pesos(&varios, &NADA, &TODOS[1..], 0.05), None);
     }
 
     #[test]
@@ -574,7 +589,7 @@ mod pruebas {
             .min_by(|a, b| antes[*a].total_cmp(&antes[*b]))
             .unwrap();
         let mut precios = ultimos(&c);
-        let lado = |p: &[f64]| f.pesos(&ver(p), &NADA, 0.05).unwrap()[i];
+        let lado = |p: &[f64]| f.pesos(&ver(p), &NADA, &TODOS, 0.05).unwrap()[i];
         assert_eq!(lado(&precios), 0.05);
         precios[i] *= 1.05;
         assert_eq!(lado(&precios), -0.05);
@@ -619,6 +634,37 @@ mod pruebas {
         assert!(salta < 0.05, "{salta}");
     }
 
+    /// El caso que debe fallar: un precio visto en la hora en punto, o el primero del cierre, que divida por cero o cuente
+    /// dos veces, y uno que falta y vuelve.
+    #[test]
+    fn en_punto_y_al_volver_se_cuenta_una_vez() {
+        let c = inventa();
+        let f = retrata(&c, vispera(), |_| true).unwrap();
+        let justo = [vistos(vispera(), 0, &ultimos(&c))];
+        assert_eq!(f.pesos(&justo, &NADA, &TODOS, 0.05), None);
+        let vela = vispera() + 6 * HORA_MS;
+        let f = retrata(&c, vela, |_| true).unwrap();
+        let mut sube = ultimos(&c);
+        sube[0] *= 1.01;
+        let aparte = |v: &[(i64, &[f64])]| {
+            let v: Vec<_> = v.iter().map(|(m, p)| vistos(vela, *m, p)).collect();
+            f.apartado(&v).unwrap()
+        };
+        let cerca = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12);
+        // En punto, lo que ya decía la vela, y un minuto después, lo mismo que sin haberlo visto
+        let antes: Vec<_> = c.iter().map(|c| c[HORAS - 2]).collect();
+        assert!(cerca(
+            aparte(&[(0, &ultimos(&c)), (5, &sube)]),
+            aparte(&[(-60, &antes), (0, &ultimos(&c)), (5, &sube)])
+        ));
+        let mut falta = ultimos(&c);
+        falta[0] = f64::NAN;
+        assert!(cerca(
+            aparte(&[(5, &falta), (6, &sube)]),
+            aparte(&[(5, &ultimos(&c)), (6, &sube)])
+        ));
+    }
+
     /// Lo mismo, hecho hace diez horas o hace cinco minutos. Y con un reinicio en medio apenas se nota.
     #[test]
     fn lo_reciente_pesa_mas() {
@@ -659,7 +705,7 @@ mod pruebas {
         let mut orden: Vec<_> = (0..CONTRATOS_PRUEBA).collect();
         orden.sort_by(|a, b| aparte[*b].abs().total_cmp(&aparte[*a].abs()));
         let dentro = |lleva: &[f64]| -> Vec<usize> {
-            let w = f.pesos(&v, lleva, 0.125).unwrap();
+            let w = f.pesos(&v, lleva, &TODOS, 0.125).unwrap();
             assert!(w.iter().all(|w| [0.0, 0.125].contains(&w.abs())));
             let mut son: Vec<_> = (0..CONTRATOS_PRUEBA).filter(|i| w[*i] != 0.0).collect();
             son.sort_by_key(|i| orden.iter().position(|o| o == i));
@@ -677,8 +723,16 @@ mod pruebas {
         assert!(son.contains(&noveno) && !son.contains(&octavo));
         lleva[noveno] = aparte[noveno];
         assert_eq!(dentro(&lleva), orden[..8]);
+        // Uno que no llega a su orden más pequeña no ocupa sitio: entra el noveno. Si ya está dentro, sigue
+        let mut llega = TODOS;
+        llega[orden[0]] = false;
+        let con = |lleva: &[f64]| f.pesos(&v, lleva, &llega, 0.125).unwrap();
+        assert!(con(&NADA)[orden[0]] == 0.0 && con(&NADA)[noveno] != 0.0);
+        let mut lleva = NADA;
+        lleva[orden[0]] = -aparte[orden[0]];
+        assert!(con(&lleva)[orden[0]] != 0.0 && con(&lleva)[noveno] == 0.0);
         // Con sitio para todos entran los que pasan de una décima, y de los de dentro se queda alguno que no llega
-        let todos = |lleva: &[f64]| f.pesos(&v, lleva, 0.01).unwrap();
+        let todos = |lleva: &[f64]| f.pesos(&v, lleva, &TODOS, 0.01).unwrap();
         let w = todos(&NADA);
         assert!((0..CONTRATOS_PRUEBA).all(|i| (w[i] != 0.0) == (aparte[i].abs() > CAMBIO)));
         let ultimo = orden[CONTRATOS_PRUEBA - 1];
@@ -733,14 +787,14 @@ mod pruebas {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
         let v = [vistos(vela, 5, &ultimos(&c))];
         let f = retrata(&c, vela, |i| i % 3 == 0).unwrap();
-        let w = f.pesos(&v, &NADA, 0.05).unwrap();
+        let w = f.pesos(&v, &NADA, &TODOS, 0.05).unwrap();
         assert!((w.iter().enumerate()).all(|(i, w)| w.is_nan() == (i % 3 != 0)));
         // Con pocos que operar no se fuerza
         let f = retrata(&c, vela, |i| i < 5).unwrap();
-        assert_eq!(f.pesos(&v, &NADA, 0.05), None);
+        assert_eq!(f.pesos(&v, &NADA, &TODOS, 0.05), None);
         // Al cerrar, sin que se haya movido ninguno, no se quiere nada
         let f = retrata(&c, vispera(), |_| true).unwrap();
         let v = [vistos(vispera(), 5, &ultimos(&c))];
-        assert_eq!(f.pesos(&v, &NADA, 0.05), Some(NADA.to_vec()));
+        assert_eq!(f.pesos(&v, &NADA, &TODOS, 0.05), Some(NADA.to_vec()));
     }
 }

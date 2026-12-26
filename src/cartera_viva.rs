@@ -705,16 +705,18 @@ impl Objetivo {
         (self.vivo.as_ref()).is_none_or(|v| minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
     }
 
-    /// Los pesos con los precios de este minuto y lo que ya hay puesto. Si no salen, se quedan los de antes.
+    /// Los pesos con los precios de este minuto y lo que ya hay puesto. Si no salen, se quedan los de antes. `cabe`, como
+    /// en [`cerrada::Vivo::pesos`].
     fn al_minuto(
         &mut self,
         precios: &Value,
         ahora: u64,
         hay: &Mapa<f64>,
+        cabe: impl Fn(&String, f64, f64) -> bool,
         memoria: &mut cerrada::Memoria,
     ) {
         let Some(v) = &mut self.vivo else { return };
-        match v.pesos(precios, ahora, hay, memoria) {
+        match v.pesos(precios, ahora, hay, cabe, memoria) {
             Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
             Err(e) => eprintln!("BOLSA {e}"),
         }
@@ -1343,9 +1345,12 @@ impl Ronda {
                 .map_or(0.0, |&(_, precio)| r.limite.step_size * precio);
             minimos.push(r.limite.min_notional.max(paso) / (capital * tamano));
         }
-        let metas: Vec<_> = (las_que_caben(&metas, &actuales, &minimos).into_iter())
-            .map(|p| p * tamano)
-            .collect();
+        // Los de bolsa ya vienen contados: repartir entre menos lo que no cabe pasaría del tope de cada uno
+        let caben = match objetivo.bolsa {
+            true => metas,
+            false => las_que_caben(&metas, &actuales, &minimos),
+        };
+        let metas: Vec<_> = caben.into_iter().map(|p| p * tamano).collect();
         let reglas_mesa = filtros
             .iter()
             .map(|r| Regla {
@@ -1424,21 +1429,28 @@ impl Ronda {
         }
     }
 
-    /// Otros pesos para lo mismo. Lo que no llega a [`cerrada::ORDEN`] del total se deja como está, menos el que ya no se
-    /// quiere, que se cierra entero. Si no `abre`, sólo se quita de lo que hay.
+    /// Otros pesos para lo mismo, en lotes enteros. Lo que no llega a [`cerrada::ORDEN`] del total, o a lote y medio de lo
+    /// que ya hay del mismo lado, se deja como está. El que ya no se quiere se cierra entero. Si no `abre`, sólo se quita
+    /// de lo que hay.
     fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 continue;
             };
             let hay = self.mesa.posicion(i);
-            let mut q = peso * dinero / precio;
+            let f = self.filtros[i].limite;
+            let mut q = peso.signum() * cerrada::al_lote(f, peso.abs() * dinero, precio);
+            // Ya está dentro, y ahora no se podría abrir: se queda con lo que hay
+            if q == 0.0 && peso * hay > 0.0 {
+                q = hay;
+            }
             if !abre {
                 q = q.clamp(hay.min(0.0), hay.max(0.0));
             }
-            let basta = peso == 0.0 || (q - hay).abs() * precio >= cerrada::ORDEN * dinero;
-            let lotes = q.signum() * en_lotes(self.filtros[i].limite, q.abs());
-            self.mesa.quiero(i, if basta { lotes } else { hay });
+            let falta = (q - hay).abs();
+            let casi = q * hay > 0.0 && falta < 1.5 * f.step_size;
+            let basta = q == 0.0 || !casi && falta * precio >= cerrada::ORDEN * dinero;
+            self.mesa.quiero(i, if basta { q } else { hay });
             self.reales[i] = Some(precio);
         }
     }
@@ -3250,7 +3262,8 @@ async fn vigilar<B: Bolsa>(
         let leer_libro =
             objetivo.as_ref().is_some_and(|o| !o.pesos.is_empty()) || motor.ronda.is_some();
         let inicio = b.ahora();
-        let toca = objetivo.as_ref().is_some_and(|o| o.toca(inicio));
+        // Sin poder leer la cuenta no se va a decidir nada: no se piden precios para tirarlos
+        let toca = !motor.contrastar_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(inicio));
         let (cuenta, libros, precios) = tokio::join!(
             b.cuenta(motor.contrastar_cuenta),
             async {
@@ -3316,7 +3329,14 @@ async fn vigilar<B: Bolsa>(
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
         if let (Some(o), Some(precios), Some(c)) = (&mut objetivo, precios, &cuenta) {
             match precios {
-                Ok(v) => o.al_minuto(&v, inicio, &c.posiciones, &mut memoria.bolsa),
+                Ok(v) => {
+                    let dinero = reparto::parte_cartera(c.patrimonio) * motor.tamano;
+                    let cabe = |s: &String, precio: f64, parte: f64| {
+                        let regla = reglas.get(s).map(|r| r.limite);
+                        regla.is_some_and(|f| cerrada::al_lote(f, parte * dinero, precio) > 0.0)
+                    };
+                    o.al_minuto(&v, inicio, &c.posiciones, cabe, &mut memoria.bolsa)
+                }
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
         }

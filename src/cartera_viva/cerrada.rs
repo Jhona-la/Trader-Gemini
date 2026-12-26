@@ -27,6 +27,22 @@ pub(super) struct Velas {
     dinero: Vec<f64>,
 }
 
+/// Lo que más se acerca a ese dinero en lotes enteros, sin pasarse de una cuarta parte más. Cero si la orden más pequeña
+/// que admite Binance ya se pasa: con 8 dólares por contrato, uno de cada veinte no se puede llevar. Redondeando siempre
+/// hacia abajo se quedaba sin poner un dólar de cada ocho.
+pub(super) fn al_lote(f: Filtro, dinero: f64, precio: f64) -> f64 {
+    let lote = f.step_size * precio;
+    // La orden se pone al mejor precio del libro, que puede quedar algo por debajo del de ahora
+    let minimo = (1.02 * f.min_notional / lote - 1e-9)
+        .ceil()
+        .max(f.min_qty / f.step_size);
+    let tope = (1.25 * dinero / lote + 1e-9).floor();
+    if minimo > tope {
+        return 0.0;
+    }
+    en_lotes(f, (dinero / lote).round().clamp(minimo, tope) * f.step_size)
+}
+
 /// Lo que se sabe de un cierre de una hora para otra.
 #[derive(Default)]
 pub(super) struct Memoria {
@@ -47,12 +63,14 @@ pub(super) struct Vivo {
 
 impl Vivo {
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
-    /// `hay`, lo que se lleva: al que está dentro hay que ganarle el sitio.
+    /// `hay`, lo que se lleva: al que está dentro hay que ganarle el sitio. `cabe`, si con ese dinero, en veces el total,
+    /// se le puede mandar una orden a ese precio.
     pub(super) fn pesos(
         &self,
         precios: &Value,
         ahora: u64,
         hay: &Mapa<f64>,
+        cabe: impl Fn(&String, f64, f64) -> bool,
         memoria: &mut Memoria,
     ) -> Resultado<Mapa<(f64, f64)>> {
         let valen: Mapa<f64> = (filas(precios)?.iter())
@@ -73,9 +91,13 @@ impl Vivo {
                 precios: en_orden(m, f64::NAN),
             })
             .collect();
-        let pesos = (self.foto.pesos(&vistos, &en_orden(hay, 0.0), self.tope))
-            .ok_or("contratos insuficientes")?;
         let precios = vistos.last().map(|v| v.precios.clone()).unwrap_or_default();
+        let llega: Vec<_> = (self.nombres.iter().zip(&precios))
+            .map(|(s, precio)| cabe(s, *precio, self.tope))
+            .collect();
+        let pesos = (self.foto)
+            .pesos(&vistos, &en_orden(hay, 0.0), &llega, self.tope)
+            .ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
@@ -223,7 +245,9 @@ pub(super) async fn calcular(
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         minuto: ahora / MINUTO_MS,
     };
-    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?, ahora, hay, memoria)?;
+    // Aquí no se sabe cuánto dinero hay. Al empezar el minuto siguiente, sí
+    let precios = b.datos(Dato::Precios).await?;
+    o.pesos = vivo.pesos(&precios, ahora, hay, |_, _, _| true, memoria)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -396,7 +420,8 @@ mod pruebas {
         let antes = o.pesos.clone();
         let mut otra = ya_vistos(&memoria);
         let precios = b.datos(Dato::Precios).await.unwrap();
-        o.al_minuto(&precios, b.ahora(), &nada, &mut memoria);
+        let todos = |_: &String, _: f64, _: f64| true;
+        o.al_minuto(&precios, b.ahora(), &nada, todos, &mut memoria);
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
         let nueva = calcular(&b, &reglas, hora(&b), 0.05, &nada, &mut otra)
             .await
@@ -408,19 +433,28 @@ mod pruebas {
         let mut otra = ya_vistos(&memoria);
         let vivo = o.vivo.as_ref().unwrap();
         let con = vivo
-            .pesos(&precios, b.ahora() + 1, &hay, &mut otra)
+            .pesos(&precios, b.ahora() + 1, &hay, todos, &mut otra)
             .unwrap();
         assert!(con[fuera].0 == -0.05 && con.len() == 9);
+        // Y al que no le llega para una orden no se le guarda sitio. A cada uno le toca una vigésima parte
+        let (dentro, _) = (o.pesos.iter()).find(|(_, p)| p.0 != 0.0).unwrap();
+        let cabe = |s: &String, precio: f64, parte: f64| {
+            assert!(parte == 0.05 && precio == nueva.pesos.get(s).map_or(precio, |p| p.1));
+            s != dentro
+        };
+        let mut otra = ya_vistos(&memoria);
+        let sin = vivo.pesos(&precios, b.ahora() + 1, &nada, cabe, &mut otra);
+        assert!(sin.unwrap()[dentro].0 == 0.0);
         // Sin precios se queda con lo que tenía, y lo vuelve a intentar
         b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
-        o.al_minuto(&json!({"code": -1}), b.ahora(), &nada, &mut memoria);
+        o.al_minuto(&json!({"code": -1}), b.ahora(), &nada, todos, &mut memoria);
         assert!(o.pesos == nueva.pesos && o.toca(b.ahora()));
         // Los de hace más de tres horas se olvidan, y los que traen la hora de después, también
         let mas = |h: u64| b.ahora() + h * HORA_MS;
         let mut otra = ya_vistos(&memoria);
         let guarda = |o: &Objetivo, t: u64, m: &mut Memoria| {
             let vivo = o.vivo.as_ref().unwrap();
-            vivo.pesos(&precios, t, &nada, m).unwrap();
+            vivo.pesos(&precios, t, &nada, todos, m).unwrap();
             m.vistos.len()
         };
         assert_eq!(guarda(&o, mas(1), &mut otra), 4);
@@ -668,6 +702,29 @@ mod pruebas {
             );
             assert!(bien, "{quien}: {puestas:?} {calladas:?}");
         }
+    }
+
+    /// Con 8 dólares por contrato. El caso que debe fallar: uno que no se puede llevar, o quedarse por debajo de los 5 que
+    /// pide Binance.
+    #[test]
+    fn el_lote_mas_cercano_con_poco_dinero() {
+        let f = catalogo(&info()).unwrap()["C00USDT"].limite;
+        for (precio, son) in [
+            (100.0, 0.08),
+            (300.0, 0.03),
+            (340.0, 0.02),
+            (490.0, 0.02),
+            (505.0, 0.0),
+            (510.0, 0.01),
+            (740.0, 0.01),
+            (1_000.0, 0.01),
+            (1_001.0, 0.0),
+        ] {
+            let q = al_lote(f, 8.0, precio);
+            assert_eq!(q, son, "{precio}");
+            assert!(q == 0.0 || (5.0..=10.0).contains(&(q * precio)));
+        }
+        assert_eq!(al_lote(f, 0.0, 100.0), 0.0);
     }
 
     /// El mayor susto visto, una mitad más grande y en contra, no se lleva la décima parte de la cuenta.
