@@ -4,8 +4,8 @@
 //! sujete a TSLAUSDT: el índice sale del propio libro del contrato. Lo que uno se aparta entonces de los demás se
 //! devuelve en unas horas. Aquí se compra lo que se ha quedado atrás y se vende lo que se ha pasado, en cantidades
 //! parecidas, y se suelta al volver la bolsa, que es cuando el precio de verdad corrige lo que era ruido. Reglas y
-//! pruebas: PREREGISTRO_BOLSA_CERRADA.md, PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md
-//! y PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md (Consejo, 25 y 26 dic 2026).
+//! pruebas: PREREGISTRO_BOLSA_CERRADA.md, PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md,
+//! PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md y PREREGISTRO_TAMBIEN_LOS_PEQUENOS.md (Consejo, 25 y 26 dic 2026).
 //!
 //! Lo que se aparta cada uno es lo que no explican todos los demás a la vez, según cómo se movían juntos antes del
 //! cierre: es el filtro de Wiener, (C + 1)⁻¹ por lo que se ha movido cada uno. Así dos veces NVDA y NVDA se miran entre
@@ -13,8 +13,8 @@
 //!
 //! Dos pasos. [`foto`] mira, al acabar cada hora, qué contratos cuentan, qué se mueve junto y cuánto se ha movido
 //! cada uno. [`Foto::pesos`] le suma lo de la hora en curso con el precio de ahora, y se puede llamar cada minuto sin
-//! pedir una vela más. Decidir cada minuto en vez de cada hora gana el triple: 115 puntos básicos por cierre y no 35, en
-//! treinta cierres y operación a operación.
+//! pedir una vela más. Decidir cada minuto en vez de cada hora gana el triple, y con los contratos pequeños aún más: 148
+//! puntos básicos por cierre y no 35, en treinta cierres y operación a operación.
 //!
 //! Sin memoria: la foto sale entera de las últimas [`HORAS`] velas, así que un reinicio no la cambia.
 
@@ -28,8 +28,9 @@ const ANTES: usize = 336;
 const ATRAS: usize = 48;
 /// Velas de una hora que pide [`foto`]: las de antes y las de un cierre de cuatro días.
 pub const HORAS: usize = ANTES + 1 + 96;
-/// Lo que tiene que mover un contrato al día, en la semana anterior al cierre.
-const DINERO: f64 = 2e6;
+/// Lo que tiene que mover un contrato al día, en la semana anterior al cierre. Donde menos se opera hay más ruido:
+/// pidiendo dos millones se gana un 22 % menos.
+const DINERO: f64 = 5e5;
 const SEMANA: usize = 168;
 /// De las horas de antes, cuántas tienen que traer dato.
 const CON_DATO: usize = 120;
