@@ -160,8 +160,20 @@ impl Suyo {
         if m.precio.len() != ahora || m.indice.len() != ahora || ahora < 2 {
             return None;
         }
-        // Sin dato se queda el de antes, y al principio, el primero que haya
-        let primero = m.precio.iter().find(|p| p.is_finite())?.ln();
+        // Sin dato se queda el de antes, y al principio, el primero que haya. Del que no hay ninguno no se sabe nada, y para los
+        // demás es como si no se hubiera movido
+        let Some(primero) = m.precio.iter().find(|p| p.is_finite()).map(|p| p.ln()) else {
+            return Some(Self {
+                movido: [0.0; MITADES.len() + 2],
+                separado: [f64::NAN; DEL_INDICE.len()],
+                entero: f64::NAN,
+                indice: [f64::NAN; 3],
+                solo_el: f64::NAN,
+                vivo: f64::NAN,
+                agitado: 0.0,
+                ultimos: 0.0,
+            });
+        };
         let precio: Vec<_> = (m.precio.iter())
             .scan(primero, |va, p| {
                 *va = if p.is_finite() { p.ln() } else { *va };
@@ -499,6 +511,12 @@ mod pruebas {
             "a las dos, en verano, son las diez de la noche"
         );
         assert!(x[5].is_none(), "sin índice no se sabe");
+        m[6].precio.fill(f64::NAN);
+        let x = d.medidas(&m, T).unwrap();
+        assert!(
+            x[6].is_none() && x[3] == Some(barato),
+            "ni sin precio, y a los demás les da igual"
+        );
         // Con otro número de minutos no se atreve
         m[7].precio.pop();
         assert!(d.medidas(&m, T).is_none());

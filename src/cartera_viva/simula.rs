@@ -11,6 +11,10 @@
 //! Con TG_SIMULA_PAREJAS=N las N primeras monedas tienen además su otro contrato, con el mismo libro, y el de USDC cobra
 //! 4 puntos básicos más al día. TG_CARTERA_PAREJAS dice cuántas veces el capital se lleva en ellas.
 //!
+//! Con la bolsa abierta hace falta además minutos.bin [moneda][minuto][precio, índice], de f32, lo que valían el contrato y su
+//! acción al acabar cada minuto. `minutos` en eje.json dice cuándo empieza, dos días antes como poco. Lo aprendido va en
+//! TG_CARTERA_BOLSA_SEMANA.
+//!
 //! Con TG_SIMULA_GOLPE=MS,PARTE, desde ese milisegundo todo vale esa parte de lo que valía. Con 0.9, un desplome del 10 %.
 //!
 //! CARPETA la prepara prepara.py: velas.bin [moneda][hora][cierre, alto, bajo, dólares, operaciones, compras, prima, pago],
@@ -91,6 +95,8 @@ struct Grabada {
     ini: u64,
     horas: usize,
     velas: Vec<f64>,
+    /// Desde cuándo, y lo que valían cada contrato y su acción al acabar cada minuto.
+    minutos: (u64, Vec<f32>),
     t0: u64,
     ideal: bool,
     bolsa: bool,
@@ -168,6 +174,13 @@ impl Grabada {
             ini: eje["ini"].as_u64().unwrap(),
             horas,
             velas,
+            minutos: match std::fs::read(carpeta.join("minutos.bin")) {
+                Ok(b) => (
+                    eje["minutos"].as_u64().unwrap(),
+                    numeros(&b, f32::from_le_bytes),
+                ),
+                Err(_) => (0, Vec::new()),
+            },
             t0,
             ideal: std::env::var_os("TG_SIMULA_IDEAL").is_some(),
             bolsa,
@@ -210,6 +223,16 @@ impl Grabada {
 
     fn indice(&self, s: &str) -> usize {
         self.monedas.iter().position(|m| m == s).unwrap()
+    }
+
+    /// Lo que valía al acabar el minuto que empieza en `t`: el contrato o, si se pide, su acción.
+    fn minuto(&self, moneda: usize, t: u64, accion: bool) -> Option<f64> {
+        let (desde, vale) = &self.minutos;
+        let ancho = vale.len() / self.propias / 2;
+        let k = (t.checked_sub(*desde)? / MINUTO_MS) as usize;
+        let x =
+            (k < ancho).then(|| vale[(self.de[moneda] * ancho + k) * 2 + usize::from(accion)])?;
+        x.is_finite().then(|| decimal(x))
     }
 
     /// Pone el mundo a la hora de ahora: cobra la financiación y llena lo que el mercado haya alcanzado.
@@ -392,7 +415,29 @@ impl Bolsa for Grabada {
                     .map(|(s, p)| json!({"symbol": s, "price": p}))
                     .collect()
             }
-            Dato::Libros => {
+            Dato::Indices => {
+                let acabado = self.ahora() / MINUTO_MS * MINUTO_MS - MINUTO_MS;
+                (self.monedas.iter().enumerate())
+                    .filter_map(|(i, s)| {
+                        let vale = self.minuto(i, acabado, true)?;
+                        Some(json!({"symbol": s, "indexPrice": vale.to_string()}))
+                    })
+                    .collect()
+            }
+            Dato::Minutos {
+                simbolo,
+                desde,
+                n,
+                indice,
+            } => {
+                let i = self.indice(simbolo);
+                (0..n as u64)
+                    .map(|k| desde + k * MINUTO_MS)
+                    .filter(|t| t + MINUTO_MS <= self.ahora())
+                    .filter_map(|t| Some(json!([t, 0, 0, 0, self.minuto(i, t, indice)?])))
+                    .collect()
+            }
+            Dato::Libros | Dato::LibrosReales => {
                 let e = self.al_dia();
                 (self.monedas.iter().enumerate())
                     .filter_map(|(i, s)| {
@@ -607,10 +652,16 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         lee("TG_CARTERA_BOLSA_APRENDIDO_SHA256"),
     );
     let sabe = sabe.unwrap();
+    let semana = de_semana(
+        lee("TG_CARTERA_BOLSA_SEMANA"),
+        lee("TG_CARTERA_BOLSA_SEMANA_SHA256"),
+    );
+    let semana = semana.unwrap();
     let receta = if bolsa {
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
             sabe: sabe.clone(),
+            semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
         })
     } else {
