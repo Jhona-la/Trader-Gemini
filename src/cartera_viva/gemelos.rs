@@ -119,7 +119,7 @@ pub(super) async fn calcular(
     memoria: &mut Pagos,
 ) -> Resultado<Vec<Pareja>> {
     let fin = ultima + HORA_MS;
-    let toca = fin % CADA == 0;
+    let toca = fin.is_multiple_of(CADA);
     let volumen = b.datos(Dato::Volumen).await?;
     let precios: BTreeMap<_, _> = (filas(&volumen)?.iter())
         .filter_map(|v| Some((v["symbol"].as_str()?, numero(&v["lastPrice"]).ok()?)))
