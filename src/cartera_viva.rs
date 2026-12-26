@@ -1282,6 +1282,7 @@ fn leer_libros(datos: &Value, hora_ms: u64) -> Resultado<Mapa<Cotizacion>> {
 struct Ronda {
     ultima: u64,
     bolsa: bool,
+    recoge: bool,
     nombres: Vec<String>,
     filtros: Vec<Reglas>,
     /// Con posición abierta pero ya sin cotizar: las liquida Binance y no paran a las demás.
@@ -1456,6 +1457,7 @@ impl Ronda {
         Ok(Self {
             ultima: objetivo.ultima,
             bolsa: objetivo.bolsa,
+            recoge: objetivo.recoge,
             nombres,
             filtros,
             retiradas: fuera.into_iter().collect(),
@@ -1533,8 +1535,11 @@ impl Ronda {
             let medio = (c.compra + c.venta) * 0.5;
             let d = distancias.entry(s.clone()).or_default();
             d.observa(ahora, medio);
-            // El oscilador se midió con monedas y a las horas de la cartera: aquí, siempre pegada
-            notas.push(if self.bolsa { f64::NAN } else { d.nota(medio) });
+            // El oscilador se midió con monedas y a las horas de la cartera: en lo demás, siempre pegada. Al recoger, además,
+            // deja puesto el lado que pierde mientras el mercado no se dé la vuelta. En once meses de velas de un minuto sale
+            // de media igual de caro, y el peor cierre de cada cien cuesta 44 puntos básicos en vez de 12
+            let pegada = self.bolsa || self.recoge;
+            notas.push(if pegada { f64::NAN } else { d.nota(medio) });
             precios.push(c);
         }
         // Sin libro, `quiere` no pone nada en esa moneda. Si faltan muchos, lo raro es la bolsa.
@@ -3787,6 +3792,54 @@ mod pruebas {
         };
         assert_eq!(pone(&objetivo()), 0);
         assert_eq!(pone(&de_bolsa(objetivo().pesos)), 1);
+    }
+
+    /// El mercado se va para arriba y hay un corto. El oscilador pide esperar a que vuelva, y si no vuelve el corto llega
+    /// a la hora puesto y perdiendo. Al recoger se compra ya, pegado al mejor precio, y sólo lo que hay.
+    #[test]
+    fn al_recoger_no_se_espera_a_que_el_mercado_se_de_la_vuelta() {
+        let quiere = |o: &Objetivo, hay: f64, compra: f64| {
+            let mut r = Ronda::nueva(o, &cuenta(hay, INICIO), &contratos(), 7, 1.0).unwrap();
+            let mut distancias = Mapa::new();
+            (0..2399).for_each(|i| {
+                let d: &mut Distancia = distancias.entry(S.into()).or_default();
+                d.observa(T + i * 1000, 100.0);
+            });
+            let hora_ms = T + 2_399_000;
+            let c = Cotizacion {
+                compra,
+                venta: compra + 0.01,
+                hora_ms,
+            };
+            r.segundo(
+                hora_ms,
+                &Mapa::from([(S.into(), c)]),
+                &mut distancias,
+                false,
+            )
+        };
+        let nada = Objetivo {
+            ultima: corte(T),
+            pesos: Mapa::from([(S.into(), (0.0, 100.0))]),
+            ..Default::default()
+        };
+        let recoge = Objetivo {
+            ultima: corte(T),
+            recoge: true,
+            ..Default::default()
+        };
+        for (hay, compra, lado, precio) in [
+            (-0.9, 100.4, Lado::Compra, 100.4),
+            (0.9, 99.6, Lado::Venta, 99.61),
+        ] {
+            assert!(quiere(&nada, hay, compra).is_empty(), "el oscilador espera");
+            let v = quiere(&recoge, hay, compra);
+            assert!(
+                matches!(v[..], [Mandato::Poner { lado: l, cantidad: 0.9, precio: p, solo_reduce: true, .. }]
+                    if l == lado && p == precio),
+                "{v:?}"
+            );
+        }
     }
 
     /// El caso que debe fallar: se pide lo aprendido y se arranca con la fórmula sin decir nada, porque el archivo es otro,
