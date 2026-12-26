@@ -1435,6 +1435,9 @@ impl Ronda {
         if objetivo.bolsa {
             // Cada orden vive un minuto, como se midió. Lo que quede a los 55 de volver la bolsa se cruza
             mesa = mesa.con_calma(MINUTO_MS, 55 * MINUTO_MS);
+        } else if objetivo.recoge {
+            // Pegada al mejor precio se mueve con cada paso, y ochenta monedas cada cinco segundos llenan el cupo de Binance
+            mesa = mesa.con_calma(15_000, HORA_MS);
         }
         let mut sin_pareja = Mapa::new();
         // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
@@ -3858,6 +3861,38 @@ mod pruebas {
                 "{v:?}"
             );
         }
+    }
+
+    /// El caso que debe fallar: con el precio subiendo cada segundo, la orden que recoge se quita y se pone diez veces por
+    /// minuto.
+    #[test]
+    fn al_recoger_la_orden_se_mueve_cuatro_veces_por_minuto() {
+        let recoge = Objetivo {
+            ultima: corte(T),
+            recoge: true,
+            ..Default::default()
+        };
+        let mut r = Ronda::nueva(&recoge, &cuenta(-0.9, INICIO), &contratos(), 7, 1.0).unwrap();
+        let (mut distancias, mut puestas) = (Mapa::new(), 0);
+        for i in 0..60 {
+            let hora_ms = T + i * 1000;
+            let compra = 100.0 + 0.01 * i as f64;
+            let c = Cotizacion {
+                compra,
+                venta: compra + 0.01,
+                hora_ms,
+            };
+            let precios = Mapa::from([(S.into(), c)]);
+            for m in r.segundo(hora_ms, &precios, &mut distancias, false) {
+                let (Mandato::Poner { id, .. } | Mandato::Quitar { id, .. }) = m else {
+                    panic!("{m:?}")
+                };
+                let pone = matches!(m, Mandato::Poner { .. });
+                r.mesa.parte(0, id, 0.0, pone);
+                puestas += u32::from(pone);
+            }
+        }
+        assert_eq!(puestas, 4);
     }
 
     /// El caso que debe fallar: se pide lo aprendido y se arranca con la fórmula sin decir nada, porque el archivo es otro,
