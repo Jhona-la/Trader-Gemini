@@ -6,8 +6,9 @@
 //! volver la bolsa, que es cuando el precio de verdad corrige lo que era ruido. Reglas y pruebas:
 //! PREREGISTRO_BOLSA_CERRADA.md, PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md,
 //! PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md, PREREGISTRO_TAMBIEN_LOS_PEQUENOS.md,
-//! PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md, PREREGISTRO_LAS_QUE_ABREN_ANTES.md y
-//! PREREGISTRO_APRENDER_CON_SITIOS.md (Consejo, 25 y 26 dic 2026).
+//! PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md, PREREGISTRO_LAS_QUE_ABREN_ANTES.md,
+//! PREREGISTRO_APRENDER_CON_SITIOS.md, PREREGISTRO_TOPE_DURO_DE_INCLINACION.md y
+//! PREREGISTRO_INCLINADA_SEGUN_LO_QUE_SE_MUEVE_CADA_UNO.md (Consejo, 25 y 26 dic 2026).
 //!
 //! Lo que se aparta cada uno es lo que no explican todos los demás a la vez, según cómo se movían juntos antes del
 //! cierre: es el filtro de Wiener, (C + 1)⁻¹ por lo que se ha movido cada uno. Así dos veces NVDA y NVDA se miran entre
@@ -59,7 +60,8 @@ const CAMBIO: f64 = 0.1;
 /// llenan las ventas y las compras no: sin esto llegó a ir inclinada un 59 %, y con esto un 39 %, ganando lo mismo.
 const INCLINADA: f64 = 0.25;
 /// Con lo aprendido, lo que puede llegar a ir inclinada si de golpe se llenan todas las órdenes de un lado: las entradas que
-/// menos convencen esperan. Se inclina más que la fórmula, y sin esto llegó al 65 %; con esto, al 36 %, ganando lo mismo.
+/// menos convencen esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto
+/// llegó al 65 % en dólares y al 95 % de la otra manera. Con esto, al 37 y al 38, ganando lo mismo.
 const DE_GOLPE: f64 = 0.30;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
 /// horas, lo que parece moverse junto es en parte casualidad.
@@ -201,6 +203,8 @@ fn inversa(mut a: Vec<f64>, n: usize) -> Vec<f64> {
 struct Contrato {
     i: usize,
     desvio: f64,
+    /// Lo que se mueve cuando la media de todos se mueve uno.
+    con_todos: f64,
     /// Dólares al día.
     mueve: f64,
     cierres: Vec<f64>,
@@ -249,13 +253,21 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
     let mut juntos: Vec<f64> = (dentro.iter())
         .flat_map(|a| (dentro.iter()).map(|b| producto(&a.antes, &b.antes) / ANTES as f64))
         .collect();
+    let con_todos: Vec<_> = (dentro.iter().zip(juntos.chunks_exact(n)))
+        .map(|(d, fila)| {
+            let suma: f64 = fila.iter().zip(&dentro).map(|(x, d)| x * d.desvio).sum();
+            d.desvio * suma
+        })
+        .collect();
+    let media = con_todos.iter().sum::<f64>() / n as f64;
     juntos.iter_mut().step_by(n + 1).for_each(|x| *x += SUELO);
 
     let cuentan = van.min(ATRAS);
-    let contratos = (dentro.iter())
-        .map(|d| Contrato {
+    let contratos = (dentro.iter().zip(con_todos))
+        .map(|(d, con_todos)| Contrato {
             i: d.i,
             desvio: d.desvio,
+            con_todos: con_todos / media,
             mueve: d.mueve,
             cierres: series[d.i].cierre[HORAS - 1 - cuentan..].to_vec(),
             se_opera: series[d.i].se_opera,
@@ -443,13 +455,23 @@ impl Foto {
             return None;
         }
         let apartado = self.por_volver(vistos, sabe)?;
-        let inclinada: f64 = lleva.iter().sum();
+        // Lo que cuenta un dólar de cada uno para saber a qué lado va: uno y, con lo aprendido, también lo que se mueve
+        let mut cuentas = vec![vec![1.0; self.series]];
+        if sabe.is_some() {
+            let mut mueve = cuentas[0].clone();
+            (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
+            cuentas.push(mueve);
+        }
+        let inclinada = |cuenta: &[f64]| lleva.iter().zip(cuenta).map(|(l, x)| l * x).sum();
+        let inclinadas: Vec<f64> = cuentas.iter().map(|c| inclinada(c)).collect();
         let mut opciones: Vec<_> = (self.contratos.iter().zip(apartado))
             .filter(|(c, _)| c.se_opera)
             .map(|(c, aparte)| {
                 // Se compra lo que se ha quedado por debajo de lo que dicen los demás, y se vende lo que se ha pasado
                 let quiere = -aparte.signum();
-                let cargado = inclinada * quiere >= INCLINADA && lleva[c.i] * quiere <= 0.0;
+                let cargado = lleva[c.i] * quiere <= 0.0
+                    && (cuentas.iter().zip(&inclinadas))
+                        .any(|(x, va)| va * quiere * x[c.i].signum() >= INCLINADA);
                 let entrar = match llega[c.i] && !cargado {
                     true => (aparte.abs() - CAMBIO, quiere),
                     false => (f64::NEG_INFINITY, 0.0),
@@ -470,19 +492,20 @@ impl Foto {
             let entra = puesto < caben && *puntos > 0.0;
             salida[*i] = if entra { lado * tope } else { 0.0 };
         }
-        for lado in [1.0, -1.0].into_iter().filter(|_| sabe.is_some()) {
+        let topes = (cuentas.iter().zip(&inclinadas)).filter(|_| sabe.is_some());
+        for ((cuenta, va), lado) in topes.flat_map(|t| [(t, 1.0), (t, -1.0)]) {
             // Al que ya está de ese lado no se le pone orden. Los que salen o se dan la vuelta también inclinan
             let mueve = |i: usize| match salida[i] * lleva[i] > 0.0 {
                 true => 0.0,
-                false => ((salida[i] - lleva[i]) * lado).max(0.0),
+                false => ((salida[i] - lleva[i]) * cuenta[i] * lado).max(0.0),
             };
             let ordenes: f64 = opciones.iter().map(|(i, _)| mueve(*i)).sum();
-            let mut inclinaria = inclinada * lado + ordenes;
+            let mut inclinaria = va * lado + ordenes;
             for (i, _) in opciones.iter().rev() {
-                let abre = salida[*i] * lado > 0.0 && lleva[*i] * lado <= 0.0;
-                if abre && inclinaria > DE_GOLPE + 1e-9 {
+                let suma = salida[*i] * cuenta[*i] * lado;
+                if suma > 0.0 && salida[*i] * lleva[*i] <= 0.0 && inclinaria > DE_GOLPE + 1e-9 {
                     salida[*i] = 0.0;
-                    inclinaria -= tope;
+                    inclinaria -= suma;
                 }
             }
         }
@@ -1025,7 +1048,8 @@ mod pruebas {
     #[test]
     fn con_lo_aprendido_un_lado_no_se_llena_de_golpe() {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
-        let f = retrata(&c, vela, |_| true).unwrap();
+        let mut f = retrata(&c, vela, |_| true).unwrap();
+        (f.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
         let v = [vistos(vela, 5, &ultimos(&c))];
         let sabe = Aprendido::lee(&un_arbol(-1.0, 1.0)).unwrap();
         let quiere = f.pesos(&v, &NADA, &TODOS, 0.05, None).unwrap();
@@ -1044,6 +1068,43 @@ mod pruebas {
                 assert_eq!(de(lado), pide, "{hay} {suyo}");
                 assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
             }
+        }
+    }
+
+    /// Diez dólares del que se mueve el triple inclinan como treinta. El caso que debe fallar: contando sólo dólares.
+    #[test]
+    fn con_lo_aprendido_pesa_mas_el_que_mas_se_mueve() {
+        let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
+        let mut f = retrata(&c, vela, |_| true).unwrap();
+        // De scripts/bolsa_cerrada_ref.py
+        let suyo = [0.654204616, 0.690460160, 0.821315461, 0.753015934];
+        for (c, x) in f.contratos.iter().zip(suyo) {
+            assert!((c.con_todos - x).abs() < 1e-9, "{} {x}", c.con_todos);
+        }
+        let v = [vistos(vela, 5, &ultimos(&c))];
+        let sabe = Aprendido::lee(&un_arbol(-1.0, 1.0)).unwrap();
+        let nota = f.por_volver(&v, Some(&sabe)).unwrap();
+        for lado in [1.0, -1.0] {
+            let suyo = |i: usize| nota[i] * lado < 0.0;
+            let pide = |f: &Foto, lleva: &[f64]| {
+                let w = f.pesos(&v, lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
+                [lado, -lado].map(|l| w.iter().filter(|w| **w * l > 0.0).count())
+            };
+            // Los de un lado se mueven el triple: dos llenándose a la vez ya son el 30 %, y con dos dentro no abre nadie más
+            (f.contratos.iter_mut()).for_each(|c| c.con_todos = if suyo(c.i) { 3.0 } else { 1.0 });
+            assert_eq!(pide(&f, &NADA), [2, 6]);
+            let mut lleva = NADA;
+            let dentro: Vec<_> = (0..CONTRATOS_PRUEBA).filter(|i| suyo(*i)).take(2).collect();
+            dentro.iter().for_each(|i| lleva[*i] = 0.05 * lado);
+            assert_eq!(pide(&f, &lleva)[0], 2);
+            // Se mueven al revés que los demás: comprarlos inclina lo mismo que vender a los otros
+            (f.contratos.iter_mut()).for_each(|c| c.con_todos = if suyo(c.i) { -1.0 } else { 1.0 });
+            assert_eq!(pide(&f, &NADA).iter().sum::<usize>(), 6);
+            // Con cinco de los otros dentro ya va cargada, y no abre nadie de ningún lado
+            let mut lleva = NADA;
+            let otros = (0..CONTRATOS_PRUEBA).filter(|i| !suyo(*i)).take(5);
+            otros.for_each(|i| lleva[i] = -0.05 * lado);
+            assert_eq!(pide(&f, &lleva), [0, 5]);
         }
     }
 
