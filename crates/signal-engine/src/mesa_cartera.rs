@@ -119,11 +119,12 @@ impl Mesa {
         self.lineas.iter().all(|l| l.viva.is_none())
     }
 
-    /// Posición que se quiere, en unidades de la moneda; negativa es vendida. Empieza otra hora.
+    /// Posición que se quiere, en unidades de la moneda; negativa es vendida. Empieza otra hora, y la orden que haya se
+    /// puede mover ya: sin esto, cada minuto saldría un poco más tarde que el anterior.
     pub fn quiero(&mut self, moneda: usize, meta: f64) {
         if meta.is_finite() {
             let l = &mut self.lineas[moneda];
-            (l.meta, l.empezo_ms) = (meta, None);
+            (l.meta, l.empezo_ms, l.enviada_ms) = (meta, None, None);
         }
     }
 
@@ -193,7 +194,8 @@ impl Mesa {
                     <= signo(v.lado) * resta + self.reglas[moneda].paso * 1e-3;
                 let en_su_sitio =
                     v.precio.is_none() || quiere == v.precio.map_or(Quiere::Fuera, Quiere::Precio);
-                let puede_mover = ahora_ms.saturating_sub(v.enviada_ms) >= self.refresco_ms;
+                let puede_mover =
+                    (l.enviada_ms).is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms);
                 if v.quitando || v.precio.is_none() {
                     // contestará o hay que preguntar; si al preguntar sigue viva, se retira otra vez
                     if callada >= PREGUNTA_MS {
@@ -206,9 +208,12 @@ impl Mesa {
                 } else if freno || !cabe || (!en_su_sitio && puede_mover) {
                     (v.quitando, v.hablado_ms) = (true, ahora_ms);
                     salida.push(Mandato::Quitar { moneda, id: v.id });
-                } else if callada >= REPASO_MS {
-                    v.hablado_ms = ahora_ms;
-                    salida.push(Mandato::Preguntar { moneda, id: v.id });
+                } else {
+                    l.enviada_ms.get_or_insert(ahora_ms); // se queda donde está: su calma empieza ahora
+                    if callada >= REPASO_MS {
+                        v.hablado_ms = ahora_ms;
+                        salida.push(Mandato::Preguntar { moneda, id: v.id });
+                    }
                 }
                 continue;
             }

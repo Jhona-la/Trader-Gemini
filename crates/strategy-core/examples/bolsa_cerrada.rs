@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .collect();
         let vela = primera + (fin as u64 - 1) * 3_600_000;
         let precios: Vec<_> = series.iter().map(|s| s.cierre[HORAS - 1]).collect();
-        let pesos = foto(&series, vela).and_then(|f| f.pesos(&precios, vela + 3_600_000));
+        let pesos = foto(&series, vela).and_then(|f| f.pesos(&precios, 0.05));
         for (i, w) in pesos.into_iter().flatten().enumerate() {
             todo[i * n + fin - 1] = w;
         }

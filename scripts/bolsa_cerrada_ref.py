@@ -1,12 +1,12 @@
 """La regla de crates/strategy-core/src/bolsa_cerrada.rs escrita aparte, con numpy, sobre datos inventados.
 
 Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
-PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md y PREREGISTRO_EL_FILTRO_DE_WIENER.md.
+PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md y PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md.
 """
 
 import numpy as np
 
-ANTES, ATRAS, HORAS, OLVIDA, TOPE = 336, 48, 433, 0.5 ** (1 / 8), 0.05
+ANTES, ATRAS, HORAS, OLVIDA = 336, 48, 433, 0.5 ** (1 / 8)
 
 
 def inventa(contratos=24):
@@ -28,32 +28,25 @@ def inventa(contratos=24):
     return cierres
 
 
-def pesos(cierres, ahora, van, quedan, lleva):
-    """`van`, horas de cierre acabadas. `quedan`, las que quedan después de la que está en curso. `lleva`, qué parte."""
-    quita = max(0, 3 - quedan)
-    sobran = max(0, quita - 1)
-    van -= sobran
-    c = cierres[:, HORAS - sobran - van - ANTES - 1 : HORAS - sobran]
+def pesos(cierres, ahora, van, tope):
+    """`van`, horas de cierre acabadas. `tope`, la parte del total que puede llevar un contrato."""
+    c = cierres[:, HORAS - van - ANTES - 1 :]
     r = np.diff(np.log(c))
     antes = r[:, :ANTES]
     desvio = antes.std(1)
     z = (antes - antes.mean(1, keepdims=True)) / desvio[:, None]
     n = len(c)
     x = (r / desvio[:, None])[:, ANTES:][:, ::-1][:, :ATRAS]
-    movido = (x * OLVIDA ** np.arange(x.shape[1])).sum(1)
-    if quita == 0:
-        movido = movido * OLVIDA + np.log(ahora / c[:, -1]) / desvio
+    movido = (x * OLVIDA ** (1 + np.arange(x.shape[1]))).sum(1) + np.log(ahora / c[:, -1]) / desvio
     # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
     w = -np.linalg.solve(z @ z.T / ANTES + np.eye(n), movido) / desvio
-    tope = max(TOPE, 1.5 / n)
-    queda = 0.75 ** (quita - 1 + lleva) if quita else 1.0
-    return np.clip(w / np.abs(w).sum(), -tope, tope) * queda
+    return np.clip(w / np.abs(w).sum(), -tope, tope)
 
 
 if __name__ == "__main__":
     c = inventa()
     # Desde la última vela, los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %
     mueve = [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(len(c))]
-    for van, quedan, lleva in ((0, 71, 0.25), (30, 41, 0.5), (69, 2, 0.5), (71, 0, 0.5)):
-        w = pesos(c, c[:, -1] * mueve, van, quedan, lleva)
-        print(van, quedan, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")
+    for van, tope in ((0, 0.05), (30, 0.02), (71, 0.08)):
+        w = pesos(c, c[:, -1] * mueve, van, tope)
+        print(van, tope, " ".join(f"{x:.12f}" for x in w[:4]), f"{np.abs(w).sum():.12f}")

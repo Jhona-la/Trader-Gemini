@@ -9,6 +9,13 @@ use strategy_core::bolsa_cerrada::{self as regla, HORAS};
 /// el doble gana lo mismo; con esto son unas ocho órdenes por minuto.
 pub(super) const ORDEN: f64 = 0.005;
 
+/// La parte del total que puede llevar un contrato, según las veces el capital que se pongan. Uno se ha movido un 36 %
+/// dentro de un cierre: aunque fuera la mitad más y en contra, no se lleva más del 9 % de la cuenta. Regla y cuentas:
+/// PREREGISTRO_CUANTO_PONER_EN_LOS_CIERRES.md (26 dic 2026).
+pub(super) fn tope(veces: f64) -> f64 {
+    (0.16 / veces).min(0.05)
+}
+
 /// Cierre y dinero de las últimas [`HORAS`] horas de un contrato. `NaN` antes de que cotizara.
 pub(super) struct Velas {
     ultima: u64,
@@ -18,7 +25,8 @@ pub(super) struct Velas {
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
-    pub(super) foto: regla::Foto,
+    foto: regla::Foto,
+    tope: f64,
     /// En el orden de la foto.
     nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -27,7 +35,7 @@ pub(super) struct Vivo {
 
 impl Vivo {
     /// Peso y precio de cada uno. Los que no cuentan en este cierre no salen.
-    pub(super) fn pesos(&self, precios: &Value, ahora: u64) -> Resultado<Mapa<(f64, f64)>> {
+    pub(super) fn pesos(&self, precios: &Value) -> Resultado<Mapa<(f64, f64)>> {
         let valen: BTreeMap<_, _> = (filas(precios)?.iter())
             .map(|v| (v["symbol"].as_str(), numero(&v["price"])))
             .collect();
@@ -35,7 +43,7 @@ impl Vivo {
         let precios: Vec<_> = (self.nombres.iter())
             .map(|s| vale(s).unwrap_or(f64::NAN))
             .collect();
-        let pesos = (self.foto.pesos(&precios, ahora)).ok_or("contratos insuficientes")?;
+        let pesos = (self.foto.pesos(&precios, self.tope)).ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| *p != 0.0 && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
@@ -114,6 +122,7 @@ pub(super) async fn calcular(
     b: &impl Bolsa,
     reglas: &Mapa<Reglas>,
     ultima: u64,
+    tope: f64,
     memoria: &mut Mapa<Velas>,
 ) -> Resultado<Objetivo> {
     let mut o = Objetivo {
@@ -175,10 +184,11 @@ pub(super) async fn calcular(
         .collect();
     let vivo = Vivo {
         foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
+        tope,
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         minuto: b.ahora() / MINUTO_MS,
     };
-    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?, b.ahora())?;
+    o.pesos = vivo.pesos(&b.datos(Dato::Precios).await?)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -313,7 +323,9 @@ mod pruebas {
         reglas.retain(|s, _| s[1..3].parse::<usize>().unwrap() < 10);
         let mut memoria = Mapa::new();
         let hora = |b: &Feria| corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, hora(&b), &mut memoria).await.unwrap();
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+            .await
+            .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [HORAS; TODOS]);
         // Los diez, menos el que en Testnet vale otra cosa
         assert_eq!(o.pesos.len(), 9);
@@ -323,10 +335,12 @@ mod pruebas {
 
         b.ahora.fetch_add(HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let sigue = calcular(&b, &reglas, hora(&b), &mut memoria).await.unwrap();
+        let sigue = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+            .await
+            .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [1; TODOS]);
         // Lo mismo que si lo pidiera todo de nuevo
-        let nueva = calcular(&b, &reglas, hora(&b), &mut Mapa::new())
+        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
             .await
             .unwrap();
         assert_eq!(sigue.pesos, nueva.pesos);
@@ -340,7 +354,7 @@ mod pruebas {
         let antes = o.pesos.clone();
         o.al_minuto(&b.datos(Dato::Precios).await.unwrap(), b.ahora());
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
-        let nueva = calcular(&b, &reglas, hora(&b), &mut Mapa::new())
+        let nueva = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
             .await
             .unwrap();
         assert_eq!(o.pesos, nueva.pesos);
@@ -351,30 +365,230 @@ mod pruebas {
         // Con ellos se abre cinco minutos más, y luego sólo se quita
         let minuto = o.vivo.as_ref().unwrap().minuto;
         assert!(o.abre(minuto + 5) && !o.abre(minuto + 6));
+        for (mas, salen) in [(5, true), (6, false)] {
+            // Una ronda que empieza con precios viejos tampoco abre nada
+            let (ahora, dinero) = ((minuto + mas) * MINUTO_MS, 1e5);
+            let registro = Registro {
+                cuenta: "prueba".into(),
+                diario: Diario::default(),
+                siguiente: 7,
+                pendientes: Abiertas::new(),
+            };
+            let mut m = Motor::nuevo(registro, ahora);
+            m.contrastar_cuenta = false;
+            let libro = |p: f64| Cotizacion {
+                compra: p * 0.9999,
+                venta: p * 1.0001,
+                hora_ms: ahora,
+            };
+            let foto = super::super::Foto {
+                ahora,
+                cuenta: Some(&Cuenta {
+                    patrimonio: dinero,
+                    posiciones: Mapa::new(),
+                    dobles: false,
+                }),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &(o.pesos.iter())
+                    .map(|(s, &(_, p))| (s.clone(), libro(p)))
+                    .collect(),
+                referencia: Some((dia_utc(ahora), dinero)),
+                confiable: true,
+            };
+            assert_eq!(!m.decidir(foto).unwrap().is_empty(), salen);
+            assert!(m.ronda.is_some());
+        }
 
         // En la primera hora de cierre ya se opera
         b.ahora
             .store(T - 11 * HORA_MS + 10 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), &mut Mapa::new())
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
             .await
             .unwrap();
         assert_eq!(o.pesos.len(), 9);
 
-        // En las tres últimas tampoco se abre
-        for (faltan, abre) in [(4, true), (3, false), (1, false)] {
-            b.ahora
-                .store(T + (37 - faltan) * HORA_MS, Ordering::Relaxed);
-            let o = calcular(&b, &reglas, hora(&b), &mut Mapa::new()).await;
-            let o = o.unwrap();
-            assert_eq!(o.abre(b.ahora() / MINUTO_MS), abre, "{faltan}");
-        }
+        // Y en la última se sigue decidiendo cada minuto
+        b.ahora
+            .store(T + 36 * HORA_MS + 59 * MINUTO_MS, Ordering::Relaxed);
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut Mapa::new())
+            .await
+            .unwrap();
+        assert!(o.pesos.len() == 9 && o.abre(b.ahora() / MINUTO_MS));
 
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let o = calcular(&b, &reglas, hora(&b), &mut memoria).await.unwrap();
+        let o = calcular(&b, &reglas, hora(&b), 0.05, &mut memoria)
+            .await
+            .unwrap();
         assert!(o.bolsa && o.pesos.is_empty() && memoria.is_empty());
         assert!(b.pedidas.lock().unwrap().is_empty());
+    }
+
+    /// Lo que deja de contestar entre el minuto tres y el ocho.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Falla {
+        Nada,
+        Precios,
+        Preguntas,
+    }
+
+    /// La misma feria con el reloj de la prueba. Apunta qué se le pide y a qué hora, y una orden se queda en el libro
+    /// hasta que se quita.
+    struct Puntual {
+        feria: Feria,
+        falla: Falla,
+        empieza: tokio::time::Instant,
+        precios: Mutex<Vec<u64>>,
+        puestas: Mutex<Vec<u64>>,
+        quitadas: Mutex<Mapa<Vec<u64>>>,
+        lecturas: Mutex<Vec<u64>>,
+    }
+
+    impl Puntual {
+        fn falla(&self, que: Falla) -> bool {
+            self.falla == que && (3..8).contains(&((self.ahora() - T) / MINUTO_MS))
+        }
+    }
+
+    impl Bolsa for Puntual {
+        fn ahora(&self) -> u64 {
+            T + 20_000 + self.empieza.elapsed().as_millis() as u64
+        }
+        async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+            self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
+            match dato {
+                Dato::Hora => return Ok(Value::Null),
+                Dato::Precios => {
+                    self.precios.lock().unwrap().push(self.ahora());
+                    if self.falla(Falla::Precios) {
+                        return Err("HTTP 503".into());
+                    }
+                }
+                _ => {}
+            }
+            self.feria.datos(dato).await
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            catalogo(&info())
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.lecturas.lock().unwrap().push(self.ahora());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(Cuenta {
+                patrimonio: 1e5,
+                posiciones: Mapa::new(),
+                dobles: false,
+            })
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            let t = self.ahora();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match p.metodo {
+                Metodo::Post => self.puestas.lock().unwrap().push(t),
+                Metodo::Delete => (self.quitadas.lock().unwrap())
+                    .entry(p.simbolo.clone())
+                    .or_default()
+                    .push(t / MINUTO_MS),
+                _ if self.falla(Falla::Preguntas) => return Err("HTTP 503".into()),
+                _ => {}
+            }
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: p.metodo != Metodo::Delete,
+            })
+        }
+    }
+
+    /// Diez minutos de cierre con el motor entero.
+    async fn diez_minutos(falla: Falla) -> Arc<Puntual> {
+        let b = Arc::new(Puntual {
+            feria: feria(None),
+            falla,
+            empieza: tokio::time::Instant::now(),
+            precios: Mutex::default(),
+            puestas: Mutex::default(),
+            quitadas: Mutex::default(),
+            lecturas: Mutex::default(),
+        });
+        static VEZ: AtomicU64 = AtomicU64::new(0);
+        let (yo, vez) = (std::process::id(), VEZ.fetch_add(1, Ordering::Relaxed));
+        let carpeta = std::env::temp_dir().join(format!("cerrada_puntual_{yo}_{vez}"));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let config = Configuracion {
+            activa: true,
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T + 10 * MINUTO_MS),
+            referencia: Some((dia_utc(T), 1e5)),
+            ..Default::default()
+        };
+        let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(0.05), registro, config).await;
+        std::fs::remove_dir_all(&carpeta).unwrap();
+        fin.unwrap();
+        b
+    }
+
+    /// Cuántas veces en cada minuto entero.
+    fn por_minuto(v: &[u64]) -> Vec<usize> {
+        let en = |m: u64| (v.iter().filter(|t| **t / MINUTO_MS == m)).count();
+        (1..10).map(|m| en(T / MINUTO_MS + m)).collect()
+    }
+
+    /// Los precios se piden al empezar el minuto y lo que cambia sale en ese mismo segundo.
+    #[tokio::test(start_paused = true)]
+    async fn cada_minuto_se_decide_nada_mas_empezar() {
+        let b = diez_minutos(Falla::Nada).await;
+        let segundos = |v: &Mutex<Vec<u64>>| {
+            (v.lock().unwrap().iter())
+                .filter(|t| **t >= T + 2 * MINUTO_MS)
+                .map(|t| t % MINUTO_MS)
+                .collect::<Vec<_>>()
+        };
+        let (precios, puestas) = (segundos(&b.precios), segundos(&b.puestas));
+        assert!(
+            precios.len() >= 8 && precios.iter().all(|t| *t < 300),
+            "{precios:?}"
+        );
+        assert!(
+            puestas.len() > 8 && puestas.iter().all(|t| *t < 1_000),
+            "{puestas:?}"
+        );
+    }
+
+    /// El caso que debe fallar: Binance deja de contestar, y el motor da vueltas sin parar, le quita el turno al de las
+    /// monedas, o pone y quita la misma orden cada segundo.
+    #[tokio::test(start_paused = true)]
+    async fn cuando_algo_no_contesta_no_se_gasta_el_cupo() {
+        for falla in [Falla::Nada, Falla::Precios, Falla::Preguntas] {
+            let b = diez_minutos(falla).await;
+            let lecturas = por_minuto(&b.lecturas.lock().unwrap());
+            let quien = falla as u8;
+            assert!(
+                lecturas.iter().all(|n| (19..=40).contains(n)),
+                "{quien}: {lecturas:?}"
+            );
+            for (s, m) in b.quitadas.lock().unwrap().iter() {
+                assert!(m.windows(2).all(|m| m[0] != m[1]), "{quien}: {s} {m:?}");
+            }
+        }
+    }
+
+    /// El mayor susto visto, una mitad más grande y en contra, no se lleva la décima parte de la cuenta.
+    #[test]
+    fn el_tope_aguanta_un_susto() {
+        for veces in [1.0, 2.0, 3.2, 5.0, 8.0] {
+            assert!(tope(veces) <= 0.05 && tope(veces) * veces * 0.363 * 1.5 < 0.1);
+        }
+        assert_eq!((tope(2.0), tope(8.0)), (0.05, 0.02));
     }
 
     #[tokio::test]
@@ -383,7 +597,9 @@ mod pruebas {
         let reglas = catalogo(&info()).unwrap();
         let mut memoria = Mapa::new();
         let ultima = corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, ultima, &mut memoria).await.unwrap();
+        let o = calcular(&b, &reglas, ultima, 0.05, &mut memoria)
+            .await
+            .unwrap();
         assert!(!o.pesos.contains_key("C04USDT") && o.pesos.len() == TODOS - 2);
     }
 }
