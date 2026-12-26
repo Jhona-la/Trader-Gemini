@@ -109,7 +109,7 @@ impl Mesa {
         self.lineas.iter().all(|l| l.viva.is_none())
     }
 
-    /// Posición que se quiere, en unidades de la moneda; negativa es vendida. Empieza otra media hora.
+    /// Posición que se quiere, en unidades de la moneda; negativa es vendida. Empieza otra hora.
     pub fn quiero(&mut self, moneda: usize, meta: f64) {
         if meta.is_finite() {
             let l = &mut self.lineas[moneda];
