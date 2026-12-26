@@ -2,9 +2,10 @@
 //!
 //! De viernes a las 20:00 a domingo a las 20:00 de Nueva York, y en sus fiestas, no hay ningún precio de fuera que
 //! sujete a TSLAUSDT: el índice sale del propio libro del contrato. Lo que uno se aparta entonces de los demás se
-//! devuelve en unas horas. Aquí se compra lo que se ha quedado atrás y se vende lo que se ha pasado, por la misma
-//! cantidad, y se suelta al volver la bolsa. Reglas y pruebas: PREREGISTRO_BOLSA_CERRADA.md,
-//! PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md y PREREGISTRO_EL_FILTRO_DE_WIENER.md (Consejo, 25 dic 2026).
+//! devuelve en unas horas. Aquí se compra lo que se ha quedado atrás y se vende lo que se ha pasado, en cantidades
+//! parecidas, y se suelta al volver la bolsa, que es cuando el precio de verdad corrige lo que era ruido. Reglas y
+//! pruebas: PREREGISTRO_BOLSA_CERRADA.md, PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md
+//! y PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md (Consejo, 25 y 26 dic 2026).
 //!
 //! Lo que se aparta cada uno es lo que no explican todos los demás a la vez, según cómo se movían juntos antes del
 //! cierre: es el filtro de Wiener, (C + 1)⁻¹ por lo que se ha movido cada uno. Así dos veces NVDA y NVDA se miran entre
@@ -12,8 +13,8 @@
 //!
 //! Dos pasos. [`foto`] mira, al acabar cada hora, qué contratos cuentan, qué se mueve junto y cuánto se ha movido
 //! cada uno. [`Foto::pesos`] le suma lo de la hora en curso con el precio de ahora, y se puede llamar cada minuto sin
-//! pedir una vela más. Decidir cada minuto en vez de cada hora gana casi el triple: 96 puntos básicos por cierre y no
-//! 35, en treinta cierres y operación a operación.
+//! pedir una vela más. Decidir cada minuto en vez de cada hora gana el triple: 115 puntos básicos por cierre y no 35, en
+//! treinta cierres y operación a operación.
 //!
 //! Sin memoria: la foto sale entera de las últimas [`HORAS`] velas, así que un reinicio no la cambia.
 
@@ -35,11 +36,6 @@ const CON_DATO: usize = 120;
 const CONTRATOS: usize = 15;
 /// Lo de hace estas horas pesa la mitad.
 const MEMORIA: f64 = 8.0;
-/// Con menos horas de cierre por delante no se abre nada, y cada hora queda esta parte.
-const FRENA: usize = 3;
-const QUEDA: f64 = 0.75;
-/// Ni un contrato pasa de esta parte del total.
-const TOPE: f64 = 0.05;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
@@ -107,15 +103,11 @@ pub fn cerrada(ms: u64) -> bool {
     (dia + 3) % 7 >= 5 || fiesta(dia)
 }
 
-/// Velas de una hora que lleva cerrada la bolsa, contando la que empieza en `vela_ms`, y las que quedan. `None` si está
-/// abierta.
-fn cierre(vela_ms: u64) -> Option<(usize, usize)> {
-    let hacia = |paso: i64| {
-        (1..HORAS as i64)
-            .take_while(|k| cerrada(vela_ms.saturating_add_signed(paso * k * HORA_MS as i64)))
-            .count()
-    };
-    cerrada(vela_ms).then(|| (hacia(-1) + 1, hacia(1)))
+/// Velas de una hora que lleva cerrada la bolsa, contando la que empieza en `vela_ms`: 0 si está abierta.
+fn cierre(vela_ms: u64) -> usize {
+    (0..HORAS as u64)
+        .take_while(|k| cerrada(vela_ms - k * HORA_MS))
+        .count()
 }
 
 /// Cambio de cada hora, el último al final. Sin dato, o con un salto imposible, `NaN`.
@@ -180,35 +172,27 @@ struct Contrato {
 /// Un cierre de la bolsa tal como está al acabar una vela.
 pub struct Foto {
     series: usize,
-    acaba_ms: u64,
     contratos: Vec<Contrato>,
     /// Lleva lo que se ha movido cada uno a lo que se ha apartado de los demás. Por filas.
     filtro: Vec<f64>,
     /// Lo que se ha movido cada uno en las horas ya acabadas, en desviaciones. Lo de la última cuenta entero.
     movido: Vec<f64>,
-    /// Horas desde que dejó de abrirse, contando la que empieza.
-    quita: usize,
 }
 
 /// La foto al acabar la vela que empezó en `vela_ms`, para la hora que viene. `None` si en esa hora la bolsa está
 /// abierta o si no hay contratos bastantes.
 pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
-    let (van, quedan) = cierre(vela_ms + HORA_MS)?;
-    // Al final del cierre se mira la última hora en que aún se abría
-    let quita = FRENA.saturating_sub(quedan);
-    let sobran = quita.saturating_sub(1);
-    let van = (van - 1).checked_sub(sobran)?;
-    let fin = HORAS - sobran;
-    let empieza = fin.checked_sub(van + ANTES + 1)?;
+    let van = cierre(vela_ms + HORA_MS).checked_sub(1)?;
+    let empieza = HORAS.checked_sub(van + ANTES + 1)?;
     if (series.iter()).any(|s| s.cierre.len() != HORAS || s.dinero.len() != HORAS) {
         return None;
     }
     let cambios: Vec<_> = series
         .iter()
-        .map(|s| cambios(&s.cierre[empieza..fin]))
+        .map(|s| cambios(&s.cierre[empieza..]))
         .collect();
     let dentro: Vec<_> = (series.iter().zip(&cambios).enumerate())
-        .filter_map(|(i, (s, r))| Dentro::mira(i, &r[..ANTES], &s.dinero[..fin - van]))
+        .filter_map(|(i, (s, r))| Dentro::mira(i, &r[..ANTES], &s.dinero[..HORAS - van]))
         .collect();
     let n = dentro.len();
     if n < CONTRATOS {
@@ -230,17 +214,15 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
         .map(|d| Contrato {
             i: d.i,
             desvio: d.desvio,
-            ultimo: series[d.i].cierre[fin - 1],
+            ultimo: series[d.i].cierre[HORAS - 1],
             se_opera: series[d.i].se_opera,
         })
         .collect();
     Some(Foto {
         series: series.len(),
-        acaba_ms: vela_ms + HORA_MS,
         contratos,
         filtro: inversa(juntos, n),
         movido,
-        quita,
     })
 }
 
@@ -259,28 +241,16 @@ fn en_desviaciones(cambio: f64, desvio: f64) -> f64 {
 }
 
 impl Foto {
-    /// ¿Se puede abrir algo, o el cierre se acaba y sólo se quita?
-    pub fn abre(&self) -> bool {
-        self.quita == 0
-    }
-
-    /// Parte del capital que debe haber en cada contrato en `ahora_ms`, con su signo: lo comprado es lo vendido y entre
-    /// todo no pasa de una vez el capital. `precios`, uno por serie, es lo último que vale cada uno; `NaN` si no se
-    /// sabe. `None` si se opera en menos de seis.
-    pub fn pesos(&self, precios: &[f64], ahora_ms: u64) -> Option<Vec<f64>> {
+    /// Parte del capital que debe haber ahora en cada contrato, con su signo: lo comprado y lo vendido casi se
+    /// igualan, y entre todo no pasa de una vez el capital. `precios`, uno por serie, es lo último que vale cada uno; `NaN` si no se sabe. `tope`,
+    /// la parte del total que puede llevar uno. `None` si se opera en menos de seis.
+    pub fn pesos(&self, precios: &[f64], tope: f64) -> Option<Vec<f64>> {
         if precios.len() != self.series {
             return None;
         }
-        let mut movido = self.movido.clone();
-        let mut queda = 1.0;
-        if self.quita == 0 {
-            for (m, c) in movido.iter_mut().zip(&self.contratos) {
-                *m = *m * olvida() + en_desviaciones((precios[c.i] / c.ultimo).ln(), c.desvio);
-            }
-        } else {
-            let lleva = ahora_ms.saturating_sub(self.acaba_ms) as f64 / HORA_MS as f64;
-            queda = QUEDA.powf((self.quita - 1) as f64 + lleva);
-        }
+        let movido: Vec<_> = (self.movido.iter().zip(&self.contratos))
+            .map(|(m, c)| m * olvida() + en_desviaciones((precios[c.i] / c.ultimo).ln(), c.desvio))
+            .collect();
         // Se compra lo que se ha quedado por debajo de lo que dicen los demás, y se vende lo que se ha pasado
         let filas = self.filtro.chunks_exact(self.contratos.len());
         let formas: Vec<_> = (self.contratos.iter().zip(filas))
@@ -299,10 +269,10 @@ impl Foto {
         }
         // Nada más cerrar puede que aún no se haya movido ninguno
         let bruto = (formas.iter().map(|w| w.abs()).sum::<f64>()).max(f64::MIN_POSITIVE);
-        let tope = TOPE.max(1.5 / operan as f64);
+        let tope = tope.max(1.5 / operan as f64);
         let mut salida = vec![0.0; self.series];
         for (c, w) in self.contratos.iter().zip(formas) {
-            salida[c.i] = (w / bruto).clamp(-tope, tope) * queda;
+            salida[c.i] = (w / bruto).clamp(-tope, tope);
         }
         salida.iter().all(|w| w.is_finite()).then_some(salida)
     }
@@ -375,11 +345,9 @@ mod pruebas {
             // Una fiesta suelta
             (hora(2026, 11, 26, 1), 24),
         ] {
-            assert_eq!(cierre(primera - HORA_MS), None);
-            assert_eq!(cierre(primera), Some((1, horas - 1)));
+            assert_eq!((cierre(primera - HORA_MS), cierre(primera)), (0, 1));
             let ultima = primera + (horas as u64 - 1) * HORA_MS;
-            assert_eq!(cierre(ultima), Some((horas, 0)));
-            assert_eq!(cierre(ultima + HORA_MS), None);
+            assert_eq!((cierre(ultima), cierre(ultima + HORA_MS)), (horas, 0));
         }
     }
 
@@ -445,47 +413,32 @@ mod pruebas {
                 _ => 1.0,
             };
         }
-        for (van, lleva, son, bruto) in [
-            // Al cuarto de hora de cerrar ya se opera, sólo con lo de ese cuarto de hora
+        for (van, tope, son, bruto) in [
+            // Nada más cerrar ya se opera, sólo con lo de esa hora
             (
                 0,
-                4,
+                0.05,
                 [-0.0625, 0.028707249252, -0.033945971623, 0.054662213719],
                 0.902907207689,
             ),
+            // Con otro tope
             (
                 30,
-                2,
-                [-0.0625, 0.0625, -0.057188356631, 0.036794977349],
-                0.912520882181,
+                0.08,
+                [-0.08, 0.065529723216, -0.057188356631, 0.036794977349],
+                0.962667154106,
             ),
-            // Con menos de tres horas por delante no se mira el precio: lo que había, y cada hora queda tres cuartos
-            (
-                69,
-                2,
-                [
-                    0.020435446678,
-                    0.054126587737,
-                    -0.039215760592,
-                    -0.018053422055,
-                ],
-                0.788479028638,
-            ),
+            // Y en la última hora se sigue decidiendo igual
             (
                 71,
-                2,
-                [
-                    0.022940970194,
-                    0.021631714022,
-                    -0.003424323429,
-                    0.008940378228,
-                ],
-                0.385510049276,
+                0.05,
+                [-0.0625, 0.0625, -0.061128297572, 0.036146561077],
+                0.904117010288,
             ),
         ] {
             let vela = vispera() + van * HORA_MS;
             let f = retrata(&cierres, vela, |_| true).unwrap();
-            let w = f.pesos(&precios, vela + HORA_MS + HORA_MS / lleva).unwrap();
+            let w = f.pesos(&precios, tope).unwrap();
             for (w, x) in w.iter().zip(son) {
                 assert!((w - x).abs() < 1e-9, "{van}: {w} {x}");
             }
@@ -509,21 +462,21 @@ mod pruebas {
         // Con nueve menos, las que no traen datos se quedan a cero
         rotas[9] = inventa()[9].clone();
         let f = retrata(&rotas, vela, |_| true).unwrap();
-        let w = f.pesos(&ultimos(&rotas), vela + HORA_MS).unwrap();
+        let w = f.pesos(&ultimos(&rotas), 0.05).unwrap();
         assert!(w[..9].iter().all(|w| *w == 0.0) && w[9..].iter().all(|w| *w != 0.0));
         // Un precio que no llega es como si no se hubiera movido, y uno imposible, también
         let mut precios = ultimos(&rotas);
         precios[12] = f64::NAN;
         precios[13] *= 3.0;
-        assert_eq!(f.pesos(&precios, vela + HORA_MS).unwrap(), w);
-        assert_eq!(f.pesos(&precios[1..], vela + HORA_MS), None);
+        assert_eq!(f.pesos(&precios, 0.05).unwrap(), w);
+        assert_eq!(f.pesos(&precios[1..], 0.05), None);
     }
 
     #[test]
     fn se_vende_el_que_se_ha_pasado_y_lo_comun_no_cuenta() {
         let (c, vela) = (inventa(), vispera() + 6 * HORA_MS);
         let f = retrata(&c, vela, |_| true).unwrap();
-        let pesos = |p: &[f64]| f.pesos(p, vela + HORA_MS + 60_000).unwrap();
+        let pesos = |p: &[f64]| f.pesos(p, 0.05).unwrap();
         let antes = pesos(&ultimos(&c));
         let i = (0..CONTRATOS_PRUEBA)
             .max_by(|a, b| antes[*a].total_cmp(&antes[*b]))
@@ -565,10 +518,7 @@ mod pruebas {
         let antes = retrata(&corta, vela - HORA_MS, |_| true).unwrap();
         let despues = retrata(&c, vela, |_| true).unwrap();
         let p = ultimos(&c);
-        let (a, b) = (
-            antes.pesos(&p, vela + HORA_MS),
-            despues.pesos(&p, vela + HORA_MS),
-        );
+        let (a, b) = (antes.pesos(&p, 0.05), despues.pesos(&p, 0.05));
         let salta: f64 = (a.unwrap().iter().zip(b.unwrap()))
             .map(|(a, b)| (a - b).abs())
             .sum();
@@ -602,7 +552,7 @@ mod pruebas {
         c[1] = c[0].iter().map(|x| 2.0 * x).collect();
         let vela = vispera() + 6 * HORA_MS;
         let f = retrata(&c, vela, |_| true).unwrap();
-        let pesos = |p: &[f64]| f.pesos(p, vela + HORA_MS + 60_000).unwrap();
+        let pesos = |p: &[f64]| f.pesos(p, 0.05).unwrap();
         let antes = pesos(&ultimos(&c));
         let mut precios = ultimos(&c);
         precios[0] *= 1.01;
@@ -616,14 +566,14 @@ mod pruebas {
     fn solo_pesa_lo_que_se_opera() {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
         let f = retrata(&c, vela, |i| i % 3 == 0).unwrap();
-        let w = f.pesos(&ultimos(&c), vela + HORA_MS).unwrap();
+        let w = f.pesos(&ultimos(&c), 0.05).unwrap();
         assert!((w.iter().enumerate()).all(|(i, w)| (*w != 0.0) == (i % 3 == 0)));
         // Con pocos que operar no se fuerza
         let f = retrata(&c, vela, |i| i < 5).unwrap();
-        assert_eq!(f.pesos(&ultimos(&c), vela + HORA_MS), None);
+        assert_eq!(f.pesos(&ultimos(&c), 0.05), None);
         // Al cerrar, sin que se haya movido ninguno, no se quiere nada
         let f = retrata(&c, vispera(), |_| true).unwrap();
         let nada = vec![0.0; CONTRATOS_PRUEBA];
-        assert_eq!(f.pesos(&ultimos(&c), vispera() + HORA_MS), Some(nada));
+        assert_eq!(f.pesos(&ultimos(&c), 0.05), Some(nada));
     }
 }

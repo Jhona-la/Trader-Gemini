@@ -142,10 +142,11 @@ impl Configuracion<'_> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
         }
-        for x in [Some(self.tamano), self.tamano_bolsa].into_iter().flatten() {
-            if !(1.0..=5.0).contains(&x) {
-                return Err("el tamaño va de 1 a 5".into());
-            }
+        if !(1.0..=5.0).contains(&self.tamano) {
+            return Err("el tamaño va de 1 a 5".into());
+        }
+        if !(1.0..=8.0).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
+            return Err("el de los contratos de bolsa va de 1 a 8".into());
         }
         // Una pareja más pequeña que la banda de los modelos se confundiría con lo suyo
         if self.parejas != 0.0 && !(0.1..=5.0).contains(&self.parejas) {
@@ -699,16 +700,15 @@ impl Objetivo {
         (self.vivo.as_ref()).is_some_and(|v| v.minuto != ahora / MINUTO_MS)
     }
 
-    /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos, ni cuando el cierre se acaba.
+    /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos.
     fn abre(&self, minuto: u64) -> bool {
-        (self.vivo.as_ref())
-            .is_none_or(|v| v.foto.abre() && minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
+        (self.vivo.as_ref()).is_none_or(|v| minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
     }
 
     /// Los pesos con los precios de este minuto. Si no salen, se quedan los de antes.
     fn al_minuto(&mut self, precios: &Value, ahora: u64) {
         let Some(v) = &mut self.vivo else { return };
-        match v.pesos(precios, ahora) {
+        match v.pesos(precios) {
             Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
             Err(e) => eprintln!("BOLSA {e}"),
         }
@@ -872,7 +872,8 @@ struct Memoria {
 enum Receta {
     /// Los modelos y, aparte, tantas veces el capital en parejas.
     Seis(Arc<Seis>, f64),
-    Bolsa,
+    /// La parte del total que puede llevar un contrato.
+    Bolsa(f64),
 }
 
 impl From<Arc<Seis>> for Receta {
@@ -883,7 +884,7 @@ impl From<Arc<Seis>> for Receta {
 
 impl Receta {
     fn es_bolsa(&self) -> bool {
-        matches!(self, Self::Bolsa)
+        matches!(self, Self::Bolsa(_))
     }
 
     /// Sólo las parejas se deciden mirando lo que ya hay en la cuenta.
@@ -919,7 +920,9 @@ impl Receta {
                 o.guardar_direccion().await;
                 Ok(o)
             }
-            Self::Bolsa => cerrada::calcular(b, reglas, ultima, &mut memoria.bolsa).await,
+            Self::Bolsa(tope) => {
+                cerrada::calcular(b, reglas, ultima, *tope, &mut memoria.bolsa).await
+            }
         }
     }
 }
@@ -1351,8 +1354,8 @@ impl Ronda {
         }
         let mut mesa = Mesa::nueva(reglas_mesa, &posiciones, primer_id).ok_or("mesa inválida")?;
         if objetivo.bolsa {
-            // Cada orden vive un minuto, como se midió. Lo que quede al volver la bolsa se cruza a la media hora
-            mesa = mesa.con_calma(MINUTO_MS, 30 * MINUTO_MS);
+            // Cada orden vive un minuto, como se midió. Lo que quede a los 55 de volver la bolsa se cruza
+            mesa = mesa.con_calma(MINUTO_MS, 55 * MINUTO_MS);
         }
         let mut sin_pareja = Mapa::new();
         // La que ya no está en el objetivo se cierra entera: su coste no cuenta.
@@ -1397,7 +1400,7 @@ impl Ronda {
             mesa,
         };
         if objetivo.bolsa {
-            ronda.mueve(&objetivo.pesos, capital * tamano, objetivo.abre(0));
+            ronda.mueve(&objetivo.pesos, capital * tamano, true);
         }
         Ok(ronda)
     }
@@ -2860,7 +2863,7 @@ pub async fn mirar(seis: &Seis, bolsa: bool, parejas: f64) -> Resultado<()> {
     let (monedas, de_bolsa) = b.en_dos()?;
     let recetas = [
         (monedas, Receta::Seis(Arc::new(seis.clone()), parejas)),
-        (de_bolsa, Receta::Bolsa),
+        (de_bolsa, Receta::Bolsa(cerrada::tope(1.0))),
     ];
     for (b, receta) in recetas.into_iter().take(1 + usize::from(bolsa)) {
         b.datos(Dato::Hora).await?;
@@ -2953,15 +2956,17 @@ pub async fn ejecutar(
             Some(n) => format!("bolsa_{}", n.to_string_lossy()),
             None => return Err("el diario no tiene nombre".into()),
         });
+    let tamano = config.tamano_bolsa.unwrap_or(config.tamano);
     let otra = Configuracion {
         estado: &estado,
-        tamano: config.tamano_bolsa.unwrap_or(config.tamano),
+        tamano,
         ..config
     };
     let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
-        let fin = llevar(bolsa, Receta::Bolsa, suyo, reanuda, otra).await;
+        let receta = Receta::Bolsa(cerrada::tope(tamano));
+        let fin = llevar(bolsa, receta, suyo, reanuda, otra).await;
         if let Err(e) = &fin {
             eprintln!("BOLSA parada, la cartera sigue: {e}");
         }
@@ -3675,7 +3680,7 @@ mod pruebas {
     }
 
     #[test]
-    fn al_volver_la_bolsa_lo_que_no_se_llena_se_cruza_a_la_media_hora() {
+    fn al_volver_la_bolsa_lo_que_no_se_llena_se_cruza_antes_de_una_hora() {
         let nada = de_bolsa(Mapa::new());
         let mut r = Ronda::nueva(&nada, &cuenta(0.9, INICIO), &contratos(), 7, 1.0).unwrap();
         let mut pide = |s: u64| {
@@ -3689,12 +3694,12 @@ mod pruebas {
             m
         };
         assert!(matches!(pide(0)[..], [Mandato::Poner { .. }]));
-        assert!(!pide(1799)
+        assert!(!pide(3299)
             .iter()
             .any(|m| matches!(m, Mandato::Quitar { .. })));
-        assert!(matches!(pide(1800)[..], [Mandato::Quitar { .. }]));
+        assert!(matches!(pide(3300)[..], [Mandato::Quitar { .. }]));
         assert!(matches!(
-            pide(1803)[..],
+            pide(3303)[..],
             [Mandato::Cruzar {
                 solo_reduce: true,
                 ..
@@ -3894,12 +3899,13 @@ mod pruebas {
             }
         };
         assert!((pide(3.0) / pide(1.0) - 3.0).abs() < 0.05);
-        for (tamano, vale) in [
-            (1.0, true),
-            (5.0, true),
-            (0.5, false),
-            (6.0, false),
-            (f64::NAN, false),
+        for (tamano, vale, en_bolsa) in [
+            (1.0, true, true),
+            (5.0, true, true),
+            (0.5, false, false),
+            (6.0, false, true),
+            (8.1, false, false),
+            (f64::NAN, false, false),
         ] {
             let c = Configuracion {
                 tamano,
@@ -3910,11 +3916,13 @@ mod pruebas {
                 tamano_bolsa: Some(tamano),
                 ..Default::default()
             };
-            assert_eq!(c.comprobar().is_ok(), vale, "bolsa {tamano}");
+            assert_eq!(c.comprobar().is_ok(), en_bolsa, "bolsa {tamano}");
         }
         // Lo de esta noche cabe; todo al máximo son 20 veces el capital, y no
         for (tamano, de_bolsa, parejas, vale) in [
             (1.0, 5.0, 3.0, true),
+            (1.0, 8.0, 2.0, true),
+            (1.0, 8.0, 3.0, false),
             (1.0, 1.0, 0.05, false),
             (1.0, 1.0, 0.1, true),
             (5.0, 5.0, 5.0, false),
