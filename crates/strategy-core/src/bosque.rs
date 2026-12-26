@@ -81,6 +81,7 @@ impl Bosque {
     }
 
     pub(crate) fn nota(&self, x: &[f64]) -> f64 {
+        debug_assert!(x.iter().all(|x| x.is_finite()));
         let hoja = |a: &Vec<Nodo>| {
             let mut n = a[0];
             while n.medida != HOJA {

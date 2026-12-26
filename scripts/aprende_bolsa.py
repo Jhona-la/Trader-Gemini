@@ -11,7 +11,8 @@ CIERRES es una carpeta con un AAAAMMDD.npz por cierre, con el día en que empiez
 - empieza, cuándo cierra la bolsa, en milisegundos.
 
 Mira los cierres hasta HASTA (AAAAMMDD), incluido: para operar en uno, los de antes. El resultado lo lee
-`strategy_core::bolsa_cerrada::Aprendido`. Regla: PREREGISTRO_APRENDER_CON_SITIOS.md (Consejo, 26 dic 2026).
+`strategy_core::bolsa_cerrada::Aprendido`. No lo escribe si sus medidas no son las de bolsa_cerrada_ref.py, que son las que
+comprueba el programa. Regla: PREREGISTRO_APRENDER_CON_SITIOS.md (Consejo, 26 dic 2026).
 """
 
 import hashlib
@@ -19,6 +20,7 @@ import struct
 import sys
 from pathlib import Path
 
+import bolsa_cerrada_ref as ref
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -26,6 +28,8 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 MINUTO_MS = 60_000
 # Se aprende de un minuto de cada diez, y lo que se quiere saber es lo que hará en la hora siguiente
 CADA, MIRA = 10, 60
+# Un cambio mayor entre dos minutos no es un precio
+SALTO = 0.5
 
 
 def con_mitad(cada):
@@ -43,9 +47,18 @@ MEMORIAS = [con_mitad(c) for c in (5.0, 15.0, 60.0, 240.0, 480.0)]
 MEMORIAS.append((ley, 1 / np.sqrt(5 / 0.4 * ((1 + 2880 / 5) ** 0.4 - 1))))
 
 
+def sin_saltos(precio):
+    """Donde hay un salto imposible, lo último bueno, como en el programa."""
+    precio = pd.DataFrame(precio.T).ffill().to_numpy(copy=True).T
+    for k in range(1, precio.shape[1]):
+        salta = np.abs(np.log(precio[:, k] / precio[:, k - 1])) > SALTO
+        precio[salta, k] = precio[salta, k - 1]
+    return precio
+
+
 def medidas(precio, desvio, filtro, dinero, dura):
     """Las doce que mira el programa, con los precios que él tiene: los de tres horas y, antes, uno por hora."""
-    logs = np.log(pd.DataFrame(precio[:, : dura + 1].T).ffill().to_numpy().T.astype("f8"))
+    logs = np.log(sin_saltos(precio[:, : dura + 1]).astype("f8"))
     minutos = np.arange(0, dura, CADA)
     x = np.zeros((len(precio), len(minutos), 12), "f4")
     for donde, k in enumerate(minutos):
@@ -66,13 +79,36 @@ def medidas(precio, desvio, filtro, dinero, dura):
 
 def lo_que_hizo(precio, desvio, filtro, dura):
     """Lo que se movió cada uno en la hora siguiente aparte de los demás, saltándose un minuto."""
-    logs = pd.DataFrame(np.log(pd.DataFrame(precio.T).ffill().to_numpy())).ffill().bfill().to_numpy().T
+    logs = pd.DataFrame(np.log(sin_saltos(precio).T)).bfill().to_numpy().T
     z = np.nan_to_num((np.diff(logs, axis=1) / (desvio / 60**0.5).astype("f4")[:, None]).astype("f4"))
     suma = np.c_[np.zeros((len(z), 1)), np.cumsum(z, 1, dtype="f8")]
     desde = np.arange(0, dura, CADA) + 2
     hasta = np.minimum(desde + MIRA, z.shape[1])
     cambio = (suma[:, hasta] - suma[:, np.minimum(desde, z.shape[1])]) / MIRA**0.5
     return np.clip(filtro.astype("f4") @ cambio.astype("f4"), -5, 5).astype("f4")
+
+
+def comprueba():
+    """En un cierre inventado, con un contrato callado una hora: las medidas, contra la referencia, y lo que se quiere
+    acertar, hecho a mano."""
+    azar, van = np.random.default_rng(7), 5
+    antes = 100 * np.exp(np.cumsum(azar.normal(0, 0.004, (24, ref.HORAS)), 1))
+    precio = antes[:, -1:] * np.exp(np.cumsum(azar.normal(0, 0.0006, (24, 72 * 60 + 61)), 1))
+    precio[:, 0] = antes[:, -1]
+    precio[3, 200:260] = np.nan
+    lleno = sin_saltos(precio)
+    velas = np.c_[antes, lleno[:, 60 : 60 * van + 1 : 60]][:, -ref.HORAS :]
+    vistos = [(m - 60 * van, lleno[:, m]) for m in range(331 - 180, 331 + 1)]
+    desvio, juntos, _ = ref.tramos(velas, vistos, van)
+    filtro = np.linalg.inv(juntos)
+    # El minuto 330 es el que acaba en la columna 331
+    x = medidas(precio, desvio, filtro, np.full(24, 24e6), 72 * 60)[:, 330 // CADA]
+    if np.abs(x - ref.medidas(velas, vistos, van, 72)).max() > 1e-4:
+        sys.exit("las medidas no son las del programa")
+    hizo = filtro @ (np.log(lleno[:, 392] / lleno[:, 332]) / desvio)
+    y = lo_que_hizo(precio, desvio, filtro, 72 * 60)[:, 330 // CADA]
+    if np.abs(y - hizo).max() > 1e-4 or np.abs(hizo).max() >= 5:
+        sys.exit("se aprende de otra hora")
 
 
 def corte(x):
@@ -96,9 +132,28 @@ def escribe(arboles, escala, hasta_ms):
     return o
 
 
+def nota(datos, x):
+    """Lo que sacaría el programa de lo escrito."""
+    (base, cuantos), donde, suma = struct.unpack_from("<dI", datos, 20), 32, 0.0
+    for _ in range(cuantos):
+        (n,) = struct.unpack_from("<I", datos, donde)
+        tipo = [("medida", "u1"), ("_", "V3"), ("corte", "<f4"), ("valor", "<f4"), ("hijos", "<u2", 2)]
+        arbol = np.frombuffer(datos, np.dtype(tipo), n, donde + 4)
+        donde += 4 + 16 * n
+        i = np.zeros(len(x), int)
+        while (rama := arbol["medida"][i] != 255).any():
+            fila = np.flatnonzero(rama)
+            mayor = x[fila, arbol["medida"][i[fila]]] > arbol["corte"][i[fila]]
+            i[fila] = arbol["hijos"][i[fila], mayor.astype(int)]
+        suma = suma + arbol["valor"][i].astype("f8")
+    return base + suma
+
+
 def main(carpeta, ultimo, salida):
+    comprueba()
     rutas = [r for r in sorted(Path(carpeta).glob("*.npz")) if r.stem <= ultimo]
-    assert rutas and rutas[-1].stem == ultimo, "falta el cierre de HASTA"
+    if not rutas or rutas[-1].stem != ultimo:
+        sys.exit("falta el cierre de HASTA")
     xs, ys = [], []
     for ruta in rutas:
         c = np.load(ruta)
@@ -119,6 +174,10 @@ def main(carpeta, ultimo, salida):
     # En la escala del ruido de la fórmula: así valen los mismos umbrales
     escala = x[:, 11].std() / arboles.predict(x[::7]).std()
     datos = escribe(arboles, escala, hasta_ms)
+    # Arriba, va a bajar: lo mismo que dice el ruido
+    unos, dice = x[::997], nota(datos, x[::997])
+    if np.abs(dice + escala * arboles.predict(unos)).max() > 1e-6 or np.corrcoef(dice, unos[:, 11])[0, 1] <= 0:
+        sys.exit("lo escrito no dice lo que dicen los árboles")
     Path(salida).write_bytes(datos)
     print(len(rutas), "cierres,", len(y), "filas,", f"escala {escala:.4f},", hashlib.sha256(datos).hexdigest())
 

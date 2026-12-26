@@ -553,7 +553,10 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
     let carpeta = PathBuf::from(std::env::var("TG_SIMULA").expect("TG_SIMULA"));
     let bolsa = std::env::var_os("TG_SIMULA_BOLSA").is_some();
     let receta = if bolsa {
-        Receta::Bolsa(del_entorno("TG_CARTERA_TAMANO", 1.0), None)
+        Receta::Bolsa(cerrada::Ajustes {
+            veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
+            ..Default::default()
+        })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");
         let seis = Arc::new(Seis::lee(&std::fs::read(modelos).unwrap()).unwrap());

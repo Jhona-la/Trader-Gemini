@@ -25,6 +25,7 @@ use signal_engine::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -108,6 +109,9 @@ pub struct Configuracion<'a> {
     pub alto: &'a Path,
     /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
     pub hasta: Option<u64>,
+    /// Cuántos minutos antes de `hasta` se empieza a recoger, hasta 60: nadie entra, y lo que hay sale esperando en el
+    /// libro. A la hora se cruza sólo lo que quede. Con 0, a la hora se cruza todo.
+    pub recoge: u64,
     pub referencia: Option<(u64, f64)>,
     /// Veces el tamaño con el que se midió, que es un 10 % de volatilidad al año. De 1 a 5.
     pub tamano: f64,
@@ -118,6 +122,8 @@ pub struct Configuracion<'a> {
     pub tamano_bolsa: Option<f64>,
     /// Lo aprendido de los cierres pasados. Sin esto, los contratos de bolsa van con la fórmula.
     pub aprendido: Option<&'a Arc<Aprendido>>,
+    /// Cada cuántos segundos se deciden los contratos de bolsa, de 15 a 60. Cada minuto, si no se dice.
+    pub cada_bolsa: Option<u64>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -131,11 +137,13 @@ impl Default for Configuracion<'_> {
             estado: Path::new("cartera_viva.testnet.json"),
             alto: Path::new("cartera_viva.alto"),
             hasta: None,
+            recoge: 0,
             referencia: None,
             tamano: 1.0,
             bolsa: false,
             tamano_bolsa: None,
             aprendido: None,
+            cada_bolsa: None,
             parejas: 0.0,
         }
     }
@@ -151,6 +159,10 @@ impl Configuracion<'_> {
         }
         if !(1.0..=8.0).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
             return Err("el de los contratos de bolsa va de 1 a 8".into());
+        }
+        ritmo(self.cada_bolsa)?;
+        if self.recoge > 60 {
+            return Err("se empieza a recoger una hora antes como mucho".into());
         }
         // Una pareja más pequeña que la banda de los modelos se confundiría con lo suyo
         if self.parejas != 0.0 && !(0.1..=5.0).contains(&self.parejas) {
@@ -170,6 +182,25 @@ impl Configuracion<'_> {
         }
         Ok(self.activa)
     }
+}
+
+/// Cada cuánto se deciden los contratos de bolsa, en milisegundos.
+fn ritmo(segundos: Option<u64>) -> Resultado<u64> {
+    match segundos.unwrap_or(60) {
+        s @ (15 | 20 | 30 | 60) => Ok(s * 1_000),
+        s => Err(format!(
+            "los contratos de bolsa se deciden cada 15, 20, 30 o 60 segundos, y no cada {s}"
+        )),
+    }
+}
+
+/// Con qué se llevan los contratos de bolsa en esta corrida.
+fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
+    Ok(cerrada::Ajustes {
+        veces: config.tamano_bolsa.unwrap_or(config.tamano),
+        sabe: config.aprendido.cloned(),
+        cada: ritmo(config.cada_bolsa)?,
+    })
 }
 
 /// ¿Son el mismo archivo, aunque uno se escriba relativo, con otro camino o con otras mayúsculas?
@@ -689,8 +720,10 @@ struct Objetivo {
     mapa: String,
     /// Aparte de los pesos, y sin contar con ellos.
     parejas: Vec<gemelos::Pareja>,
-    /// Los contratos de bolsa cambian de peso cada minuto, con el precio de entonces.
+    /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
+    /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
+    recoge: bool,
 }
 
 impl Objetivo {
@@ -699,17 +732,18 @@ impl Objetivo {
         self.ultima == corte_cada(periodo(self.bolsa), ahora)
     }
 
-    /// ¿Ha empezado otro minuto desde que se miraron los precios de los contratos de bolsa?
+    /// ¿Hay que volver a mirar los precios de los contratos de bolsa?
     fn toca(&self, ahora: u64) -> bool {
-        (self.vivo.as_ref()).is_some_and(|v| v.minuto != ahora / MINUTO_MS)
+        (self.vivo.as_ref()).is_some_and(|v| v.toca(ahora))
     }
 
     /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos.
-    fn abre(&self, minuto: u64) -> bool {
-        (self.vivo.as_ref()).is_none_or(|v| minuto.saturating_sub(v.minuto) <= PRECIO_VIEJO)
+    fn abre(&self, ahora: u64) -> bool {
+        let hace = |v: &cerrada::Vivo| (ahora / MINUTO_MS).saturating_sub(v.mirado / MINUTO_MS);
+        (self.vivo.as_ref()).is_none_or(|v| hace(v) <= PRECIO_VIEJO)
     }
 
-    /// Los pesos con los precios de este minuto y lo que hay en la cuenta. Si no salen, se quedan los de antes.
+    /// Los pesos con los precios de ahora y lo que hay en la cuenta. Si no salen, se quedan los de antes.
     fn al_minuto(
         &mut self,
         precios: &Value,
@@ -720,7 +754,7 @@ impl Objetivo {
     ) {
         let Some(v) = &mut self.vivo else { return };
         match v.pesos(precios, ahora, cuenta, reglas, memoria) {
-            Ok(pesos) => (self.pesos, v.minuto) = (pesos, ahora / MINUTO_MS),
+            Ok(pesos) => (self.pesos, v.mirado) = (pesos, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
         }
     }
@@ -883,8 +917,8 @@ struct Memoria {
 enum Receta {
     /// Los modelos y, aparte, tantas veces el capital en parejas.
     Seis(Arc<Seis>, f64),
-    /// Cuántas veces el capital entre todos, y lo aprendido si se usa. Lo de cada uno, en [`cerrada::tope`].
-    Bolsa(f64, Option<Arc<Aprendido>>),
+    /// Los contratos de bolsa mientras la bolsa está cerrada.
+    Bolsa(cerrada::Ajustes),
 }
 
 impl From<Arc<Seis>> for Receta {
@@ -901,6 +935,14 @@ impl Receta {
     /// Las parejas y los contratos de bolsa se deciden mirando lo que ya hay en la cuenta. Los modelos solos, no.
     fn mira_la_cuenta(&self) -> bool {
         !matches!(self, Self::Seis(_, veces) if *veces <= 0.0)
+    }
+
+    /// Cada cuánto se decide dentro de la hora, en milisegundos.
+    fn cada(&self) -> u64 {
+        match self {
+            Self::Seis(..) => MINUTO_MS,
+            Self::Bolsa(ajustes) => ajustes.cada,
+        }
     }
 
     /// Cómo empiezan sus líneas. Las de la cartera las lee vigia_cartera.
@@ -932,9 +974,8 @@ impl Receta {
                 o.guardar_direccion().await;
                 Ok(o)
             }
-            Self::Bolsa(veces, sabe) => {
-                let (sabe, memoria) = (sabe.clone(), &mut memoria.bolsa);
-                cerrada::calcular(b, reglas, ultima, *veces, sabe, cuenta, memoria).await
+            Self::Bolsa(ajustes) => {
+                cerrada::calcular(b, reglas, ultima, ajustes, cuenta, &mut memoria.bolsa).await
             }
         }
     }
@@ -1278,7 +1319,7 @@ impl Ronda {
         // El diario y su referencia están en USDT de la cuenta completa.
         let capital = reparto::parte_cartera(cuenta.patrimonio);
         // Al volver la bolsa no se quiere ningún contrato: es para cerrar lo que quede
-        let nada = objetivo.pesos.is_empty() && !objetivo.bolsa;
+        let nada = objetivo.pesos.is_empty() && !objetivo.bolsa && !objetivo.recoge;
         if !capital.is_finite() || capital <= 0.0 || nada {
             return Err("no hay capital u objetivo".into());
         }
@@ -2831,7 +2872,7 @@ impl Motor {
                             }
                             if o.bolsa {
                                 let capital = reparto::parte_cartera(c.patrimonio);
-                                let abre = o.abre(ahora / MINUTO_MS);
+                                let abre = o.abre(ahora);
                                 r.mueve(&o.pesos, capital * self.tamano, abre);
                             }
                             self.ronda = Some(r);
@@ -2900,31 +2941,46 @@ impl Reloj {
     }
 }
 
-/// Lo aprendido de los cierres de la bolsa, si el archivo es el firmado.
-pub fn aprendido(ruta: &Path, firmada: &str) -> Resultado<Arc<Aprendido>> {
-    let bytes = std::fs::read(ruta).map_err(|e| format!("{}: {e}", ruta.display()))?;
+/// Lo aprendido de los cierres de la bolsa, si se pide: el archivo y su huella. Con uno solo, o si el archivo no es ése, no
+/// se arranca. Sin ninguno, `None`: se va con la fórmula.
+pub fn aprendido(
+    ruta: Option<OsString>,
+    firmada: Option<OsString>,
+) -> Resultado<Option<Arc<Aprendido>>> {
+    let (ruta, firmada) = match (ruta, firmada) {
+        (None, None) => return Ok(None),
+        (Some(r), Some(f)) => (PathBuf::from(r), f),
+        _ => return Err("lo aprendido se pide con su archivo y con su huella".into()),
+    };
+    let bytes = std::fs::read(&ruta).map_err(|e| format!("{}: {e}", ruta.display()))?;
     let huella = crate::model_manifest::sha256_hex(&bytes);
-    if huella != firmada {
+    if firmada != *huella {
         return Err(format!(
             "lo aprendido no es lo firmado: su huella es {huella}"
         ));
     }
     let sabe = Aprendido::lee(&bytes).ok_or("lo aprendido está dañado o es de otra versión")?;
     println!("BOLSA APRENDIDO hasta={} sha256={huella}", sabe.hasta);
-    Ok(Arc::new(sabe))
+    Ok(Some(Arc::new(sabe)))
 }
 
 /// El llamador decide explícitamente cuándo activar la cuenta. TG_DIRECCION_SEIS sólo indica la salida.
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
-/// que abriría sin nada en la mano. `aprendido`, como en [`Configuracion`].
+/// que abriría sin nada en la mano. `aprendido` y `cada_bolsa`, como en [`Configuracion`]: el ritmo no cambia lo que se
+/// enseña, pero uno que no vale se dice aquí.
 pub async fn mirar(
     seis: &Seis,
     bolsa: bool,
     parejas: f64,
     aprendido: Option<&Arc<Aprendido>>,
+    cada_bolsa: Option<u64>,
 ) -> Resultado<()> {
+    let cada = ritmo(cada_bolsa)?;
+    if bolsa {
+        println!("BOLSA CADA {} s", cada / 1_000);
+    }
     reparto::inicializar()?;
     // Sólo piden datos públicos
     let mut b = Testnet::nueva("ninguna", "ninguna")?;
@@ -2932,7 +2988,13 @@ pub async fn mirar(
     let (monedas, de_bolsa) = b.en_dos()?;
     let recetas = [
         (monedas, Receta::Seis(Arc::new(seis.clone()), parejas)),
-        (de_bolsa, Receta::Bolsa(1.0, aprendido.cloned())),
+        (
+            de_bolsa,
+            Receta::Bolsa(cerrada::Ajustes {
+                sabe: aprendido.cloned(),
+                ..Default::default()
+            }),
+        ),
     ];
     for (b, receta) in recetas.into_iter().take(1 + usize::from(bolsa)) {
         b.datos(Dato::Hora).await?;
@@ -3030,17 +3092,17 @@ pub async fn ejecutar(
             Some(n) => format!("bolsa_{}", n.to_string_lossy()),
             None => return Err("el diario no tiene nombre".into()),
         });
-    let tamano = config.tamano_bolsa.unwrap_or(config.tamano);
+    let ajustes = ajustes(&config)?;
+    println!("BOLSA CADA {} s", ajustes.cada / 1_000);
     let otra = Configuracion {
         estado: &estado,
-        tamano,
+        tamano: ajustes.veces,
         ..config
     };
     let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
-        let receta = Receta::Bolsa(tamano, config.aprendido.cloned());
-        let fin = llevar(bolsa, receta, suyo, reanuda, otra).await;
+        let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
         if let Err(e) = &fin {
             eprintln!("BOLSA parada, la cartera sigue: {e}");
         }
@@ -3163,12 +3225,13 @@ async fn vigilar<B: Bolsa>(
     let mut metas: Option<(u64, bool)> = None;
     loop {
         pulso.tick().await;
-        // Los contratos de bolsa se deciden al empezar cada minuto, y salir diez segundos tarde cuesta entre un 3 y un 7 %
-        // de lo que se gana. En los cinco primeros segundos, mientras toca decidir o hay algo en camino, no se espera. El
-        // resto, pase lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
+        // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
+        // cuesta entre un 3 y un 7 % de lo que se gana. En los primeros segundos, mientras toca decidir o hay algo en
+        // camino, no se espera: cinco si se decide cada minuto, y los mismos en total si se decide más veces. El resto, pase
+        // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
         let t = b.ahora();
-        let prisa = t % MINUTO_MS < 5_000
-            && (!envios.is_empty() || objetivo.as_ref().is_some_and(|o| o.toca(t)));
+        let toca = !motor.contrastar_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
+        let prisa = t % receta.cada() < receta.cada() / 12 && (!envios.is_empty() || toca);
         let descansa = receta.es_bolsa() && !prisa;
         if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
             continue;
@@ -3200,6 +3263,8 @@ async fn vigilar<B: Bolsa>(
                 .unwrap_or_else(|_| (Memoria::default(), Err("se interrumpió el cálculo".into())));
             memoria = actualizada;
             match resultado {
+                // Lo que se acaba de calcular ya no sirve: se está recogiendo
+                Ok(_) if objetivo.as_ref().is_some_and(|o| o.recoge) => {}
                 Ok(mut o) => {
                     println!("{voz}OBJETIVO {}", o.linea());
                     if !o.mapa.is_empty() {
@@ -3239,6 +3304,20 @@ async fn vigilar<B: Bolsa>(
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
             reintentar = Instant::now();
+        }
+        // Cerrar todo de golpe a la hora costó una noche entera de ganancias (26 de diciembre)
+        let recoge = config.recoge * MINUTO_MS;
+        if (config.hasta).is_some_and(|h| (h.saturating_sub(recoge)..h).contains(&t))
+            && objetivo.as_ref().is_none_or(|o| !o.recoge || !o.vale(t))
+        {
+            println!("{voz}RECOGE {t}");
+            objetivo = Some(Objetivo {
+                ultima: corte_cada(reloj.periodo, t),
+                bolsa: receta.es_bolsa(),
+                recoge: true,
+                ..Default::default()
+            });
+            motor.retirar();
         }
         if Instant::now() >= revisar {
             match b.contratos().await {
@@ -3352,8 +3431,7 @@ async fn vigilar<B: Bolsa>(
         }
         // Otras metas sólo con otros precios, o cuando los que hay se hacen viejos: cada vez que se ponen, las órdenes se
         // pueden mover
-        let va = (objetivo.as_ref())
-            .and_then(|o| Some((o.vivo.as_ref()?.minuto, o.abre(ahora / MINUTO_MS))));
+        let va = (objetivo.as_ref()).and_then(|o| Some((o.vivo.as_ref()?.mirado, o.abre(ahora))));
         if va != metas {
             if let (Some((_, abre)), Some(o), Some(r), Some(c)) =
                 (va, &objetivo, &mut motor.ronda, &cuenta)
@@ -3711,18 +3789,33 @@ mod pruebas {
         assert_eq!(pone(&de_bolsa(objetivo().pesos)), 1);
     }
 
-    /// El caso que debe fallar: otro archivo con el mismo nombre, uno sin huella o uno a medias.
+    /// El caso que debe fallar: se pide lo aprendido y se arranca con la fórmula sin decir nada, porque el archivo es otro,
+    /// está a medias, falta, o sólo se dio una de las dos cosas.
     #[test]
     fn lo_aprendido_tiene_que_ser_lo_firmado() {
+        // Un árbol de una sola hoja, que no espera que vuelva nada
+        let mut bueno = [0; 52];
+        bueno[..6].copy_from_slice(b"BOLSA1");
+        (bueno[8], bueno[28], bueno[32], bueno[36]) = (12, 1, 1, 255);
         let ruta = std::env::temp_dir().join(format!("aprendido_{}.bin", std::process::id()));
-        std::fs::write(&ruta, b"BOLSA1").unwrap();
-        let dice = |firmada: &str| aprendido(&ruta, firmada).unwrap_err();
-        let suya = crate::model_manifest::sha256_hex(b"BOLSA1");
-        let (otra, ninguna, a_medias) = (dice("ab"), dice(""), dice(&suya));
+        let pide = |firmada: Option<&str>, esta: bool| {
+            aprendido(
+                esta.then(|| ruta.clone().into()),
+                firmada.map(OsString::from),
+            )
+        };
+        let huella = crate::model_manifest::sha256_hex;
+        std::fs::write(&ruta, &bueno[..51]).unwrap();
+        let a_medias = pide(Some(&huella(&bueno[..51])), true).unwrap_err();
+        std::fs::write(&ruta, bueno).unwrap();
+        let suya = huella(&bueno);
+        assert!(pide(Some(&suya), true).unwrap().is_some() && pide(None, false).unwrap().is_none());
+        let (otra, sola) = (pide(Some("ab"), true), pide(None, true));
+        let sin_archivo = pide(Some(&suya), false).unwrap_err();
         std::fs::remove_file(&ruta).unwrap();
-        assert!(otra.contains("no es lo firmado") && ninguna.contains("no es lo firmado"));
-        assert!(a_medias.contains("dañado"));
-        assert!(aprendido(&ruta, &suya).is_err());
+        assert!(otra.unwrap_err().contains("no es lo firmado") && a_medias.contains("dañado"));
+        assert!(sola.unwrap_err() == sin_archivo && sin_archivo.contains("con su huella"));
+        assert!(pide(Some(&suya), true).is_err());
     }
 
     #[test]
@@ -4108,6 +4201,23 @@ mod pruebas {
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), en_bolsa, "bolsa {tamano}");
+        }
+        // Y lo que dice llega a los contratos de bolsa
+        let mut c = Configuracion {
+            tamano: 2.0,
+            ..Default::default()
+        };
+        let llega = |c: &Configuracion| ajustes(c).map(|a| (a.veces, a.cada));
+        assert_eq!(llega(&c), Ok((2.0, 60_000)));
+        (c.tamano_bolsa, c.cada_bolsa) = (Some(7.0), Some(15));
+        assert_eq!(llega(&c), Ok((7.0, 15_000)));
+        for cada in [0, 10, 15, 20, 30, 45, 60, 120] {
+            let vale = [15, 20, 30, 60].contains(&cada);
+            let c = Configuracion {
+                cada_bolsa: Some(cada),
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "cada {cada}");
         }
         // Lo de esta noche cabe; todo al máximo son 20 veces el capital, y no
         for (tamano, de_bolsa, parejas, vale) in [
@@ -5264,6 +5374,8 @@ mod pruebas {
         fallos: Mutex<u32>,
         posicion: Mutex<f64>,
         enviadas: Mutex<Vec<String>>,
+        /// Con libro, si alguien llena las órdenes que esperan en él.
+        espera: Option<bool>,
         origen: Instant,
     }
 
@@ -5276,6 +5388,9 @@ mod pruebas {
                 Dato::Hora => Ok(json!({})),
                 Dato::Catalogo => Ok(json!({"symbols":[contrato(S,"0.001","0.001","0.001")]})),
                 Dato::Velas { n, .. } => Ok(vec![json!([0, 0, 0, 0, "100"]); n].into()),
+                Dato::Libros if self.espera.is_some() => {
+                    Ok(json!([{"symbol": S, "bidPrice": "99.9", "askPrice": "100.1"}]))
+                }
                 _ => Err("sin mercado".into()),
             }
         }
@@ -5305,7 +5420,22 @@ mod pruebas {
             Err("HTTP 503".into())
         }
         async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
-            self.enviadas.lock().unwrap().push(p.consulta.clone());
+            let quieta = self.espera == Some(false) && !p.consulta.contains("type=MARKET");
+            if quieta && p.metodo != Metodo::Post {
+                let sigue = p.metodo != Metodo::Delete;
+                return Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue,
+                });
+            }
+            let hora = (self.ahora() - T) / MINUTO_MS;
+            (self.enviadas.lock().unwrap()).push(format!("{hora} {}", p.consulta));
+            if quieta {
+                return Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: true,
+                });
+            }
             let (lado, q) = p.esperado.ok_or("sólo se esperan cierres")?;
             *self.posicion.lock().unwrap() += if lado == Lado::Compra { q } else { -q };
             Ok(Respuesta::Parte {
@@ -5320,8 +5450,50 @@ mod pruebas {
             fallos: Mutex::new(fallos),
             posicion: Mutex::new(0.9),
             enviadas: Mutex::default(),
+            espera: None,
             origen: Instant::now(),
         })
+    }
+
+    /// Desde diez minutos antes de la hora sale esperando en el libro. El caso que debe fallar: nadie la compra, y la
+    /// corrida termina con ella puesta, o no termina.
+    #[tokio::test(start_paused = true)]
+    async fn antes_de_terminar_se_recoge_con_calma() {
+        for (llenan, recoge) in [(true, 10), (false, 10), (true, 0)] {
+            let mut b = simulada(0);
+            Arc::get_mut(&mut b).unwrap().espera = Some(llenan);
+            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let config = Configuracion {
+                activa: true,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 20 * MINUTO_MS),
+                recoge,
+                referencia: Some((dia_utc(T), INICIO)),
+                ..Default::default()
+            };
+            let seis = Arc::new(seis_nulo());
+            let fin = vigilar(Arc::clone(&b), seis, motor().registro, config).await;
+            assert!(fin.is_ok() && *b.posicion.lock().unwrap() == 0.0);
+            let v = b.enviadas.lock().unwrap();
+            let sale = |q: &String, tipo: &str| {
+                let (hora, orden) = q.split_once(' ').unwrap();
+                assert!(orden.contains("side=SELL") && orden.contains(tipo), "{q}");
+                hora.parse::<u64>().unwrap()
+            };
+            match (llenan, recoge) {
+                (_, 0) => assert!(v.len() == 1 && sale(&v[0], "type=MARKET") == 20, "{v:?}"),
+                (true, _) => assert!(v.len() == 1 && sale(&v[0], "GTX") == 10, "{v:?}"),
+                (false, _) => {
+                    let (ultima, antes) = v.split_last().unwrap();
+                    assert!(
+                        sale(ultima, "type=MARKET") == 20 && !antes.is_empty(),
+                        "{v:?}"
+                    );
+                    assert!(antes.iter().all(|q| (10..20).contains(&sale(q, "GTX"))));
+                }
+            }
+        }
     }
 
     /// Se cayó con 0,9 abiertos y al volver Binance falla. Un fallo pasajero o uno que no se va: en los dos
