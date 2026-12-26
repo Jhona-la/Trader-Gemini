@@ -2388,6 +2388,8 @@ struct Seguimiento {
     quitar: bool,
     en_vuelo: bool,
     emergencia: bool,
+    /// Consultas seguidas sin respuesta.
+    calladas: u32,
 }
 
 impl Seguimiento {
@@ -2399,7 +2401,13 @@ impl Seguimiento {
             quitar: false,
             en_vuelo: true,
             emergencia,
+            calladas: 0,
         }
+    }
+
+    /// Si no contestan se pregunta cada vez menos: al segundo, a los dos, a los cuatro y después cada cinco.
+    fn toca(&self, ahora: u64) -> bool {
+        self.calladas == 0 || ahora >= self.turno + (500 << self.calladas.min(4)).min(5_000)
     }
 }
 
@@ -2506,6 +2514,10 @@ impl Motor {
         v.en_vuelo = false;
         if p.metodo == Metodo::Post {
             v.desde = transcurrido;
+        } else if matches!(respuesta, Err(_) | Ok(Respuesta::SinTurno)) {
+            v.calladas += 1;
+        } else {
+            v.calladas = 0;
         }
         // El gobernador ni siquiera dejó salir el POST. No hay nada que consultar.
         let respuesta = match respuesta {
@@ -2657,7 +2669,10 @@ impl Motor {
             .seguimiento
             .iter_mut()
             .filter(|(_, v)| {
-                !v.en_vuelo && v.paso != Paso::Contrastar && (v.quitar || v.paso == Paso::Preguntar)
+                !v.en_vuelo
+                    && v.toca(ahora)
+                    && v.paso != Paso::Contrastar
+                    && (v.quitar || v.paso == Paso::Preguntar)
             })
             .collect();
         cola.sort_by_key(|(_, v)| v.turno);
@@ -2755,6 +2770,13 @@ impl Motor {
                 self.registro.diario.liquidando = false;
             }
             self.registro.diario.liquidando |= c.dobles;
+            // Al arrancar, lo que haya de más en la cuenta sube el listón del día. Si no, con un ingreso, o al pasar a
+            // contar también los USDC, el freno no saltaría hasta el día siguiente.
+            if self.ultima_lectura.is_none() {
+                if let Some(x) = &mut self.registro.diario.inicio {
+                    *x = x.max(c.patrimonio);
+                }
+            }
             let dia = dia_utc(ahora);
             let previo = (self.ultima_lectura.replace((dia, c.patrimonio)))
                 .filter(|(d, _)| *d < dia)
@@ -4544,6 +4566,60 @@ mod pruebas {
         // Recién arrancado, sin lectura anterior ni referencia de hoy, sigue sin abrir nada.
         let mut m = motor();
         assert_eq!(mira(&mut m, tarde, 985.0), (None, false));
+    }
+
+    /// El caso que debe fallar: entra dinero, o se pasa a contar otra moneda, se arranca otra vez y el freno sigue
+    /// midiendo desde lo poco que había.
+    #[test]
+    fn al_arrancar_el_freno_mide_desde_lo_que_haya_de_mas() {
+        let arranca = |inicio: f64| {
+            let mut m = motor();
+            m.registro.diario.dia = Some(dia_utc(T));
+            m.registro.diario.inicio = Some(inicio);
+            m
+        };
+        let mira = |m: &mut Motor, ahora: u64, patrimonio: f64| {
+            paso(m, ahora, &cuenta(0.0, patrimonio), None);
+            (m.registro.diario.inicio, m.registro.diario.frenada)
+        };
+        let mut m = arranca(INICIO / 4.0);
+        assert_eq!(mira(&mut m, T, INICIO), (Some(INICIO), false));
+        // Sólo al arrancar: lo que se gana después no lo mueve
+        let mas = INICIO * 1.02;
+        assert_eq!(mira(&mut m, T + 1000, mas), (Some(INICIO), false));
+        let menos = INICIO * 0.94;
+        assert_eq!(mira(&mut m, T + 2000, menos), (Some(INICIO), true));
+        // Si hay menos que al empezar el día, manda lo que había
+        let mut m = arranca(INICIO);
+        assert_eq!(mira(&mut m, T, menos), (Some(INICIO), true));
+    }
+
+    /// A quien no contesta se le pregunta cada vez menos, y en cuanto contesta vuelve a su ritmo.
+    #[test]
+    fn a_quien_no_contesta_se_le_pregunta_cada_vez_menos() {
+        let mut m = motor();
+        m.registro.pendientes.insert(7, S.into());
+        let v = Seguimiento {
+            paso: Paso::Preguntar,
+            en_vuelo: false,
+            ..Seguimiento::nuevo(T, false)
+        };
+        m.seguimiento.insert(7, v);
+        let mut horas = Vec::new();
+        for t in (0..20_000).step_by(250) {
+            for p in m.programar(T + t, Vec::new()) {
+                horas.push(t);
+                m.respuesta(&p, Err("HTTP 503".into()), t);
+            }
+        }
+        assert_eq!(horas, [0, 1_000, 3_000, 7_000, 12_000, 17_000]);
+        let p = m.programar(T + 22_000, Vec::new()).remove(0);
+        let viva = Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        };
+        m.respuesta(&p, Ok(viva), 22_000);
+        assert!(m.seguimiento[&7].calladas == 0 && m.seguimiento[&7].paso == Paso::Esperar);
     }
 
     /// Lo que gastan los datos de la bolsa real no puede dejar sin turno a una orden.
