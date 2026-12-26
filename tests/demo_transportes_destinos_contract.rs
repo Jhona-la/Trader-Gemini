@@ -41,7 +41,10 @@ fn contexto(perfil: &str) -> ContextoSellado {
             e.insert("TESTNET_SECRET_KEY".into(), "CANARIO-SECRETO-a1".into());
         }
         "paper-testnet" | "paper-mainnet" => {
-            e.insert("USE_TESTNET".into(), (perfil == "paper-testnet").to_string());
+            e.insert(
+                "USE_TESTNET".into(),
+                (perfil == "paper-testnet").to_string(),
+            );
         }
         "mainnet-live" => {
             e.insert("USE_TESTNET".into(), "false".into());
@@ -592,10 +595,16 @@ mod papel_sin_claves {
             );
         };
         antes("contexto_arranque.cuenta_papel(", "OrderExecutor::try_new(");
-        for lectura in [".fetch_account_uso_cartera()", ".fetch_account_cartera_completa()"] {
+        for lectura in [
+            ".fetch_account_uso_cartera()",
+            ".fetch_account_cartera_completa()",
+        ] {
             antes("break (cuenta.saldo, cuenta.saldo);", lectura);
         }
-        antes("cuenta.tarifas } else if let Some(first_sym)", ".fetch_commission_rate(first_sym)");
+        antes(
+            "cuenta.tarifas } else if let Some(first_sym)",
+            ".fetch_commission_rate(first_sym)",
+        );
         for condicion in [
             "let privada = cuenta_papel.is_none();",
             "order_executor.set_paper_trading(contexto_arranque.papel());",

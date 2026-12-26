@@ -115,7 +115,9 @@ pub fn plan(ctx: &ContextoSellado, simbolos: &[String]) -> Vec<Transporte> {
         if ctx.papel() {
             Transporte {
                 familia,
-                decision: Decision::Desactivado { motivo: "PAPEL_LOCAL" },
+                decision: Decision::Desactivado {
+                    motivo: "PAPEL_LOCAL",
+                },
             }
         } else {
             iniciar(familia, base.to_string())

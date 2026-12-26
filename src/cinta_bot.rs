@@ -397,9 +397,10 @@ impl Externo {
         Ok(())
     }
 }
+type Orden = (bool, f64, f64, f64, f64);
 #[derive(Serialize, Deserialize)]
 struct Salida {
-    entradas: Vec<(usize, (bool, f64, f64, f64, f64))>,
+    entradas: Vec<(usize, Orden)>,
     cierre: Option<(bool, f64, f64, f64)>, // lado, precio efectivo, cantidad, neto
 }
 impl Salida {

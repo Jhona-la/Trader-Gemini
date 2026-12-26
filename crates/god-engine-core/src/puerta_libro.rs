@@ -401,7 +401,9 @@ pub struct Comparacion {
 }
 
 impl Comparacion {
-    pub fn entrada(&self) -> (bool, Option<Lectura>) { (self.activa, self.lectura) }
+    pub fn entrada(&self) -> (bool, Option<Lectura>) {
+        (self.activa, self.lectura)
+    }
     pub fn nueva(activa: bool, lectura: Option<Lectura>) -> Self {
         Self {
             activa,

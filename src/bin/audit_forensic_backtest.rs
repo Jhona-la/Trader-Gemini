@@ -282,7 +282,11 @@ fn iniciar_forense() -> Resultado<()> {
                 let f = File::open(ruta).map_err(|e| e.to_string())?;
                 let r = quantum_engine::cinta_bot::repetir(f).map_err(|e| e.to_string())?;
                 println!("{}", serde_json::to_string(&r).map_err(|e| e.to_string())?);
-                return if r.coincide() { Ok(()) } else { Err("divergencia en la cinta".into()) };
+                return if r.coincide() {
+                    Ok(())
+                } else {
+                    Err("divergencia en la cinta".into())
+                };
             }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

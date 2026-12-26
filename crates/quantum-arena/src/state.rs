@@ -978,7 +978,9 @@ impl GlobalArena {
             }
         }
     }
-    pub fn margen_para_cinta(&self) -> Option<MargenCarteraPublicado> { *self.margen_cartera.try_lock().ok()? }
+    pub fn margen_para_cinta(&self) -> Option<MargenCarteraPublicado> {
+        *self.margen_cartera.try_lock().ok()?
+    }
 
     pub fn publicar_margen_cartera(&self, margen: Option<MargenCarteraPublicado>) {
         let mut actual = self

@@ -32,7 +32,9 @@ pub struct NanoForest {
 }
 
 impl Serialize for NanoForest {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.data.serialize(s) }
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.data.serialize(s)
+    }
 }
 impl<'de> Deserialize<'de> for NanoForest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

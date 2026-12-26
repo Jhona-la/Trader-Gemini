@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
 use audit_engine::drift_auditor::{DictamenControl, DriftAuditor, PasoControl, VentanaControl};
-use quantum_engine::cinta_bot::{EventoControl, Grabador};
 use god_engine_core::orchestrator::PhaseOrchestrator;
+use quantum_engine::cinta_bot::{EventoControl, Grabador};
 
 use execution_engine::executor::{ActivePosition, ExecutionProvider};
 mod cartera_f1_control;
@@ -3266,7 +3266,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cuenta_papel = match contexto_arranque.cuenta_papel(|k| std::env::var(k).ok()) {
         Ok(cuenta) => cuenta,
         Err(motivo) => {
-            eprintln!("{} {motivo}", quantum_engine::arranque_entorno::PREFIJO_RECHAZO);
+            eprintln!(
+                "{} {motivo}",
+                quantum_engine::arranque_entorno::PREFIJO_RECHAZO
+            );
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
@@ -3293,7 +3296,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Hay una cartera en marcha en este equipo: se para, o se reparten las monedas con TG_MONEDAS_BOT".into());
     }
     let (fase_cartera, linea_fase_cartera) = FaseCartera::de_arranque(
-        std::env::var_os("CARTERA_FASE").as_deref().filter(|_| privada),
+        std::env::var_os("CARTERA_FASE")
+            .as_deref()
+            .filter(|_| privada),
         contexto_arranque.testnet(),
     );
     // Publica al proceso SOLO los nombres blanqueados del `.env` que el proceso no trae ya
@@ -4062,7 +4067,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (live_maker, live_taker) = if let Some(cuenta) = cuenta_papel {
         telemetry_server::telemetry_log!(
             "[PAPEL] saldo_usd={} maker={} taker={}",
-            cuenta.saldo, cuenta.tarifas.0, cuenta.tarifas.1
+            cuenta.saldo,
+            cuenta.tarifas.0,
+            cuenta.tarifas.1
         );
         cuenta.tarifas
     } else if let Some(first_sym) = symbols.first() {
