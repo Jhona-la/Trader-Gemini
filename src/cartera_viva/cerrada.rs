@@ -365,6 +365,40 @@ mod pruebas {
         // Con ellos se abre cinco minutos más, y luego sólo se quita
         let minuto = o.vivo.as_ref().unwrap().minuto;
         assert!(o.abre(minuto + 5) && !o.abre(minuto + 6));
+        for (mas, salen) in [(5, true), (6, false)] {
+            // Una ronda que empieza con precios viejos tampoco abre nada
+            let (ahora, dinero) = ((minuto + mas) * MINUTO_MS, 1e5);
+            let registro = Registro {
+                cuenta: "prueba".into(),
+                diario: Diario::default(),
+                siguiente: 7,
+                pendientes: Abiertas::new(),
+            };
+            let mut m = Motor::nuevo(registro, ahora);
+            m.contrastar_cuenta = false;
+            let libro = |p: f64| Cotizacion {
+                compra: p * 0.9999,
+                venta: p * 1.0001,
+                hora_ms: ahora,
+            };
+            let foto = super::super::Foto {
+                ahora,
+                cuenta: Some(&Cuenta {
+                    patrimonio: dinero,
+                    posiciones: Mapa::new(),
+                    dobles: false,
+                }),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &(o.pesos.iter())
+                    .map(|(s, &(_, p))| (s.clone(), libro(p)))
+                    .collect(),
+                referencia: Some((dia_utc(ahora), dinero)),
+                confiable: true,
+            };
+            assert_eq!(!m.decidir(foto).unwrap().is_empty(), salen);
+            assert!(m.ronda.is_some());
+        }
 
         // En la primera hora de cierre ya se opera
         b.ahora

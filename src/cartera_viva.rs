@@ -1272,14 +1272,20 @@ impl Ronda {
         // Lo de las parejas va aparte: ni cuenta como posición de los modelos ni lo mueve su banda. Lo que hay ahora en
         // un gemelo, su moneda lo lleva al revés.
         let mut llevadas = Mapa::new();
+        // Una pata parada no se puede cerrar: mientras siga ahí, la otra se queda con ella
+        let parada = |s: &String| !reglas.contains_key(s) && cuenta.posiciones.contains_key(s);
+        let mut de_pareja = Mapa::new();
         for (gemelo, &q) in &cuenta.posiciones {
             if let Some(moneda) = contrato::moneda_de(gemelo) {
+                if parada(gemelo) || parada(&moneda) {
+                    de_pareja.insert(gemelo.clone(), q);
+                    de_pareja.insert(moneda.clone(), -q);
+                }
                 llevadas.insert(gemelo.clone(), q);
                 llevadas.insert(moneda, -q);
             }
         }
         let de = |m: &Mapa<f64>, s: &String| m.get(s).copied().unwrap_or(0.0);
-        let mut de_pareja = Mapa::new();
         for p in &objetivo.parejas {
             if let Some(q) = p.cantidad(de(&llevadas, &p.gemelo), capital, reglas) {
                 de_pareja.insert(p.gemelo.clone(), q);
@@ -1389,7 +1395,7 @@ impl Ronda {
             // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
             mesa.quiero(i, cantidad);
         }
-        let mut ronda = Self {
+        Ok(Self {
             ultima: objetivo.ultima,
             bolsa: objetivo.bolsa,
             nombres,
@@ -1398,11 +1404,7 @@ impl Ronda {
             reales,
             sin_pareja,
             mesa,
-        };
-        if objetivo.bolsa {
-            ronda.mueve(&objetivo.pesos, capital * tamano, true);
-        }
-        Ok(ronda)
+        })
     }
 
     /// Suelta la pareja de esta pata, si la hay: las dos vuelven a lo que piden los modelos.
@@ -2785,7 +2787,18 @@ impl Motor {
                 // Con la bolsa abierta y nada en la mano, el motor de sus contratos no tiene nada que hacer
                 if !o.pesos.is_empty() || !c.posiciones.is_empty() {
                     match Ronda::nueva(o, c, reglas, self.registro.siguiente, self.tamano) {
-                        Ok(r) => self.ronda = Some(r),
+                        Ok(mut r) => {
+                            // Lo que ya se sabía sigue valiendo: la pata que no dejan entrar y los precios viejos
+                            for (s, _) in self.seguidas.iter().filter(|(_, n)| **n >= SE_SUELTA) {
+                                r.suelta(s);
+                            }
+                            if o.bolsa {
+                                let capital = reparto::parte_cartera(c.patrimonio);
+                                let abre = o.abre(ahora / MINUTO_MS);
+                                r.mueve(&o.pesos, capital * self.tamano, abre);
+                            }
+                            self.ronda = Some(r);
+                        }
                         Err(e) => eprintln!("sin aperturas: {e}"),
                     }
                 }
@@ -3614,6 +3627,7 @@ mod pruebas {
             let o = de_bolsa(objetivo().pesos);
             Ronda::nueva(&o, &cuenta(0.0, INICIO), &contratos(), 7, 1.0).unwrap()
         };
+        quiere(&mut r, 0.1);
         let pide = |r: &mut Ronda, s: u64| {
             let t = T + s * 1000;
             r.segundo(t, &libro(t), &mut Mapa::new(), false)
@@ -3995,6 +4009,37 @@ mod pruebas {
             v.iter().map(abre).collect::<Vec<_>>(),
             [(S.into(), true, 3.0)]
         );
+        // Y la ronda siguiente no la vuelve a pedir, ni una pata ni la otra
+        let sale = Ok(Respuesta::Parte {
+            llenado: 3.0,
+            sigue: false,
+        });
+        m.respuesta(&v[0], sale, t + 1_000 - T);
+        m.retirar();
+        m.contrastar_cuenta = false;
+        assert!(paso(&mut m, t + HORA_MS / 60, 0.0).is_empty() && m.ronda.is_some());
+    }
+
+    /// Una pata parada no se puede cerrar: mientras siga en la cuenta, la otra se queda con ella, aunque ya no se lleven
+    /// parejas. Cuando Binance la liquida, se cierra la que queda.
+    #[test]
+    fn con_una_pata_parada_se_quedan_las_dos() {
+        const G: &str = "BTC~USDT";
+        let mut o = objetivo();
+        o.pesos.insert(S.into(), (0.0, 100.0));
+        for (parada, otra) in [(S, G), (G, S)] {
+            let reglas = Mapa::from([(otra.into(), reglas_prueba())]);
+            let mut l = libro(T);
+            l.insert(G.into(), l[S]);
+            for (hay, salen) in [(&[S, G][..], 0), (&[otra], 1)] {
+                let mut c = cuenta(0.0, INICIO);
+                let q = |s: &str| if s == G { 3.0 } else { -3.0 };
+                c.posiciones = hay.iter().map(|s| (s.to_string(), q(s))).collect();
+                let mut r = Ronda::nueva(&o, &c, &reglas, 7, 1.0).unwrap();
+                let v = r.segundo(T, &l, &mut Mapa::new(), false);
+                assert_eq!(v.len(), salen, "{parada} {hay:?}");
+            }
+        }
     }
 
     /// Los modelos se calculan aunque la cuenta no llegue: las órdenes esperan, pero el objetivo ya está cuando vuelve.

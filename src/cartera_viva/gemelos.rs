@@ -28,11 +28,9 @@ pub(super) struct Pareja {
 
 impl Pareja {
     /// Cuánto se lleva del gemelo: lo que ya hay si se parece a lo pedido, y si no, lo pedido en el paso más grande de
-    /// los dos. `None` si alguna de las dos patas no llega con holgura al mínimo de Binance. Con una parada, lo que hay.
+    /// los dos. `None` si alguna de las dos patas no cotiza o no llega con holgura al mínimo de Binance.
     pub(super) fn cantidad(&self, hay: f64, capital: f64, reglas: &Mapa<Reglas>) -> Option<f64> {
-        let (Some(a), Some(b)) = (reglas.get(&self.moneda), reglas.get(&self.gemelo)) else {
-            return (hay != 0.0).then_some(hay);
-        };
+        let (a, b) = (reglas.get(&self.moneda)?, reglas.get(&self.gemelo)?);
         let quiere = self.peso * capital / self.precio;
         if (hay / quiere - 1.0).abs() <= HOLGURA {
             return Some(hay);
@@ -134,18 +132,14 @@ pub(super) async fn calcular(
             continue;
         };
         let las_dos = [&moneda, &gemelo];
-        // A la que se retira se le cierran las dos patas. Pero una parada no se puede cerrar: mientras siga ahí, la otra
-        // se queda con ella
-        let sirve = |s: &String| match reglas.get(s) {
-            Some(r) => r.entrega >= fin + RETIRADA_MS,
-            None => hay.contains_key(s),
-        };
+        // A la que se retira se le cierran las dos patas. De la que está parada se ocupa la ronda
+        let sirve = |s| (reglas.get(s)).is_some_and(|r| r.entrega >= fin + RETIRADA_MS);
         if !las_dos.into_iter().all(sirve) {
             continue;
         }
         // Con un libro raro en Testnet no se entra, pero lo que hay se queda: no se podría cerrar más que un lado
-        let creible = (las_dos.into_iter())
-            .all(|s| reglas.contains_key(s) && libros.get(s).is_some_and(|l| l.creible(precio)));
+        let creible =
+            (las_dos.into_iter()).all(|s| libros.get(s).is_some_and(|l| l.creible(precio)));
         let mut diferencia = f64::NAN;
         if toca && creible {
             if ultima_cerrada(b.ahora()) >= ultima + PERIODO {
@@ -251,9 +245,6 @@ mod pruebas {
         // con 50 dólares y una sola vez el capital no llega al mínimo con holgura; con dos, sí
         assert_eq!(pareja(0.1).cantidad(0.0, 50.0, &r), None);
         assert_eq!(pareja(0.2).cantidad(0.0, 50.0, &r), Some(1.0));
-        // con una pata parada, lo que hay
-        assert_eq!(p.cantidad(0.0, 1000.0, &Mapa::new()), None);
-        assert_eq!(p.cantidad(-24.0, 1000.0, &Mapa::new()), Some(-24.0));
     }
 
     /// Tres monedas con los dos contratos. En A el de USDC cobra 3 pb al día más, en B cobra 6 menos y en C lo mismo.
@@ -351,21 +342,6 @@ mod pruebas {
             .unwrap();
         let ve: Vec<_> = o.iter().map(|p| (p.gemelo.as_str(), p.peso)).collect();
         assert_eq!(ve, [("B~USDT", -0.3), ("D~USDT", 0.3)]);
-        // Una pata de C se para, y C ya no cobra más en ninguno: mientras siga ahí, la otra se queda con ella. Cuando
-        // Binance la liquida, se cierra la que queda
-        for parada in ["C~USDT", "CUSDT"] {
-            let mut r = r.clone();
-            r.remove(parada);
-            let otra = if parada == "CUSDT" { "C~USDT" } else { "CUSDT" };
-            for (hay, sigue) in [(&[parada, otra][..], true), (&[otra], false)] {
-                let hay: Mapa<_> = (hay.iter())
-                    .map(|s| (s.to_string(), if s.contains('~') { 30.0 } else { -30.0 }))
-                    .collect();
-                let o = calcular(&f, &r, T - HORA_MS, 3.0, &hay, &mut m).await;
-                let esta = o.unwrap().iter().any(|p| p.gemelo == "C~USDT");
-                assert_eq!(esta, sigue, "{parada} {hay:?}");
-            }
-        }
     }
 
     #[tokio::test]
