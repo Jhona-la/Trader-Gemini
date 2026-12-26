@@ -497,7 +497,31 @@ impl fmt::Debug for ContextoSellado {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CuentaPapel {
+    pub saldo: f64,
+    pub tarifas: (f64, f64),
+}
+
 impl ContextoSellado {
+    pub fn cuenta_papel(
+        &self,
+        leer: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<Option<CuentaPapel>, &'static str> {
+        if !self.papel() {
+            return Ok(None);
+        }
+        let saldo = leer("TG_SALDO_PAPEL")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= 1_000_000.0)
+            .ok_or("TG_SALDO_PAPEL es obligatorio y debe cumplir 0 < USD <= 1000000")?;
+        let vip0 = god_engine_core::reality_physics::RealityPhysics::default();
+        Ok(Some(CuentaPapel {
+            saldo,
+            tarifas: (vip0.maker_fee(), vip0.taker_fee()),
+        }))
+    }
+
     pub fn perfil(&self) -> Perfil {
         self.perfil
     }
