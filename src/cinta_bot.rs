@@ -576,8 +576,8 @@ impl Grabador {
         huella: fn() -> Option<String>,
     ) -> Option<Self> {
         let ruta = std::env::var_os("TG_CINTA_BOT").filter(|s| !s.is_empty())?;
-        if !perfil.modo_demo() {
-            eprintln!("TG_CINTA_BOT prohibida en producción");
+        if !perfil.papel() {
+            eprintln!("TG_CINTA_BOT sólo con un perfil de papel");
             return None;
         }
         let (tx, rx) = crossbeam_channel::bounded(2048);
@@ -636,10 +636,14 @@ impl Grabador {
         (em, e)
     }
     pub fn cerrar(self) {
-        if let Some(tx) = self.tx {
-            let _ = tx.send(None);
+        let Some(tx) = self.tx else { return };
+        // Si el disco no da abasto, el apagado no se queda esperándolo: la cinta queda sin sellar.
+        if tx
+            .send_timeout(None, std::time::Duration::from_secs(60))
+            .is_ok()
+        {
+            let _ = self.hilo.join();
         }
-        let _ = self.hilo.join();
     }
 }
 #[derive(Debug, Serialize)]
@@ -672,8 +676,17 @@ impl Informe {
         self.entradas_bot += a.entradas.len();
         // Hasta dos candidatos. Probar ambos emparejamientos sin reutilizar una orden.
         let iguales = |i: usize, j: usize| match (a.entradas.get(i), b.entradas.get(j)) {
-            (Some((u, (l, p, q, _, _))), Some((v, (r, x, y, _, _)))) => {
-                usize::from(u == v && l == r && cerca(*p, *x) && cerca(*q, *y))
+            (Some((u, (l, p, q, meta, stop))), Some((v, (r, x, y, otra, otro)))) => {
+                // Con la meta y el stop dimensiona el bot y pone la salida: si cambian, no ha decidido lo mismo.
+                let mismo = |a: &f64, b: &f64| a.to_bits() == b.to_bits() || cerca(*a, *b);
+                usize::from(
+                    u == v
+                        && l == r
+                        && cerca(*p, *x)
+                        && cerca(*q, *y)
+                        && mismo(meta, otra)
+                        && mismo(stop, otro),
+                )
             }
             _ => 0,
         };
@@ -1167,6 +1180,26 @@ mod tests {
             (primera.llamada, primera.moneda.as_str(), primera.hora_ms),
             (1, "ETHUSDT", T0)
         );
+    }
+
+    /// El caso que se colaba: mismo lado, precio y cantidad, con otro stop u otra meta.
+    #[test]
+    fn otro_stop_u_otra_meta_tambien_se_detectan() {
+        let con = |meta: f64, stop: f64| Salida {
+            entradas: vec![(1, (true, 10.0, 2.0, meta, stop))],
+            cierre: None,
+        };
+        let distinta = |a: &Salida, b: &Salida| {
+            let mut r = Informe::default();
+            r.comparar("BTCUSDT", T0, a, b);
+            r.primera.is_some()
+        };
+        let a = con(12.0, 9.0);
+        assert!(distinta(&a, &con(12.0, 9.1)) && distinta(&a, &con(12.1, 9.0)));
+        assert!(!distinta(&a, &con(12.0, 9.0)));
+        // Sin meta en los dos es lo mismo; sin meta en uno, no
+        let sin = con(f64::INFINITY, 9.0);
+        assert!(!distinta(&sin, &con(f64::INFINITY, 9.0)) && distinta(&sin, &a));
     }
 
     #[test]
