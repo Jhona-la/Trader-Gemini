@@ -3,7 +3,7 @@ el programa.
 
     python3 scripts/aprende_abierta.py DIAS DESDE HASTA SALIDA.bin
 
-DIAS es una carpeta con un AAAA-MM-DD.npz por día (fecha UTC):
+DIAS es una carpeta con un AAAA-MM-DD.npz por día (fecha UTC), que hace dias_abierta.py:
 - precio e indice, contratos por 2.880 minutos: lo que valían el contrato y su acción al acabar cada minuto, desde las 00:00 de
   la víspera. NaN si no se sabe.
 - hueco, contratos por 1.440: la mitad de lo que hay entre lo último vendido y lo último comprado cruzando, al empezar cada
