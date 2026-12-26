@@ -207,7 +207,7 @@ fn por_nombre(lista: &Value, vale: impl Fn(&Value) -> Option<f64>) -> Resultado<
         .collect())
 }
 
-/// Lo que se espera que suba cada uno, en puntos básicos, en el orden de `nombres`.
+/// La nota de cada uno, en el orden de `nombres`.
 pub(super) fn notas(
     dia: &regla::Dia,
     sabe: &regla::Aprendido,
@@ -215,7 +215,7 @@ pub(super) fn notas(
     mirada: &Mirada,
     ahora: u64,
     minutero: &mut Minutero,
-) -> Resultado<Vec<f64>> {
+) -> Resultado<Vec<regla::Nota>> {
     let positivo = |v: &Value| numero(v).ok().filter(|x| *x > 0.0);
     let precios = por_nombre(&mirada.precios, |v| positivo(&v["price"]))?;
     let indices = por_nombre(&mirada.indices, |v| positivo(&v["indexPrice"]))?;

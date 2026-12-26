@@ -71,7 +71,7 @@ pub const ORDEN: f64 = 0.005;
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
 /// Un cambio mayor en una hora es un dato roto.
-const SALTO: f64 = 0.5;
+pub(crate) const SALTO: f64 = 0.5;
 
 /// Un contrato en una rejilla horaria común. La última posición es la última vela cerrada; `NaN` donde no hay dato.
 #[derive(Clone, Copy, Debug)]

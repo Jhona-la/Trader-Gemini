@@ -189,7 +189,7 @@ impl Vivo {
             Regla::Abierta(dia, sabe) => {
                 let minutero = &mut memoria.minutero;
                 let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
-                dia.pesos(&notas, &lleva, &llega, tope)
+                dia.pesos(&notas, ahora, &lleva, &llega, tope)
             }
         }
         .ok_or("contratos insuficientes")?;

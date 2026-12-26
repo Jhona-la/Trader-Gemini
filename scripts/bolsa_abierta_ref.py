@@ -7,7 +7,7 @@ PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md (Consejo, 26 dic 2026).
 import bolsa_cerrada_ref as cerrada
 import numpy as np
 
-SUELO, LARGA = 0.1, 2880
+SUELO, LARGA, SALTO = 0.1, 2880, 0.5
 CONTRATOS, MINUTOS = 24, 1500
 
 
@@ -33,6 +33,9 @@ def inventa():
     precio[2, 1200:1230] = np.nan
     indice[4, :700] = np.nan
     precio[5, -1] *= 1.05
+    # Y otro junta diez acciones en una, y su índice se entera diez minutos después
+    precio[7, 1400:] *= 10
+    indice[7, 1410:] *= 10
     return precio, indice
 
 
@@ -49,11 +52,20 @@ def media(x, mitad):
     return (np.nan_to_num(x) * pesan).sum() / pesan.sum()
 
 
+def cambia(x):
+    """Lo que cambia cada minuto, sin los saltos que no pueden ser de verdad, y en qué minutos los hubo."""
+    mueve = np.diff(x, axis=1)
+    salta = np.abs(mueve) > SALTO
+    return np.where(salta, 0, mueve), salta
+
+
 def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
-    """Las veintiocho, en un momento. `hueco`, medio hueco del libro en puntos básicos. `hora`, la de Nueva York."""
+    """Las veintiocho, en un momento. `hueco`, medio hueco del libro en puntos básicos. `hora`, la de Nueva York. De los que
+    cambiaron de unidad no valen, pero sí las de los demás."""
     minuto = desvio / 60**0.5
     p, i = np.log([lleno(x) for x in precio]), np.log(indice)
-    z = np.clip(np.diff(p, axis=1) / minuto[:, None], -30, 30)
+    (suyo, salta), (mueve, salta_indice) = cambia(p), cambia(i)
+    z = np.clip(suyo / minuto[:, None], -30, 30)
     hace = np.arange(z.shape[1])[::-1]
     movido = {1: z[:, -1]}
     for mitad in (5, 15, 60, 240, 480):
@@ -64,7 +76,7 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
     def corta(x):
         return np.clip(x / minuto, -40, 40)
 
-    separa, mueve = p - i, np.diff(i, axis=1)
+    separa = p - i
     lejos = [corta(separa[:, -1] - [media(x, mitad) for x in separa]) for mitad in (10, 60, 240)]
     unos = np.ones(len(p))
     return np.stack(
@@ -85,9 +97,9 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
             *(-x for x in lejos),
             -np.clip(separa[:, -1] * 1e4, -200, 200),
             *(corta(np.nansum(mueve[:, -n:], 1) / n**0.5) for n in (1, 5, 15)),
-            -corta(np.diff(p, axis=1)[:, -1] - mueve[:, -1]),
-            np.clip(np.nansum(np.abs(mueve[:, -60:]), 1) / (np.abs(np.diff(p, axis=1)[:, -60:]).sum(1) + 1e-9), 0, 3),
-            -filtro @ lejos[1],
+            -corta(suyo[:, -1] - mueve[:, -1]),
+            np.clip(np.nansum(np.abs(mueve[:, -60:]), 1) / (np.abs(suyo[:, -60:]).sum(1) + 1e-9), 0, 3),
+            -filtro @ np.where((salta | salta_indice).any(1), 0, lejos[1]),
         ],
         1,
     )

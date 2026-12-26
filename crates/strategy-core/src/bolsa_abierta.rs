@@ -7,19 +7,29 @@
 //! De los días pasados se aprende cuánto se va a mover cada contrato, aparte de los demás, en el cuarto de hora y en la hora
 //! siguientes. La suma de las dos es su nota, en puntos básicos. Se compra lo que pasa de [`ENTRA`] y se vende lo que baja de
 //! −[`ENTRA`], primero lo de más nota y todos con el mismo dinero, y se suelta cuando la nota va en contra otro tanto. Entre
-//! medias no se toca nada: la orden que se llena suele ser la mala. Regla y pruebas:
+//! medias no se toca nada: la orden que se llena suele ser la mala. Mientras Nueva York negocia no entra ninguno, y los más
+//! grandes no entran nunca: ahí el contrato va pegado a su acción y no deja nada. Regla y pruebas:
 //! PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md (Consejo, 26 dic 2026).
 //!
 //! Dos pasos, como con la bolsa cerrada. [`dia`] mira, al acabar cada hora, qué contratos cuentan y qué se mueve junto, y
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_tope, reparto, Contado, Dentro, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS,
+    cambios, con_tope, en_nueva_york, reparto, Contado, Dentro, Serie, ANTES, DIA_MS, HORAS,
+    MINUTO_MS, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
 /// Lo que tiene que esperarse de uno, en puntos básicos, para entrar, y lo que tiene que ir en contra para salir.
 const ENTRA: f64 = 6.0;
+/// Los que mueven más dólares al día no se abren.
+const GRANDE: f64 = 5e7;
+/// Entre estos minutos del día en Nueva York, de nueve a cuatro, tampoco se abre ninguno.
+const NEGOCIA: std::ops::Range<u64> = 9 * 60..16 * 60;
+/// Cuando una acción se parte, o junta varias en una, Binance cambia el contrato de unidad: el precio salta, y durante un rato el
+/// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
+/// abrir hasta que el salto se olvida.
+const REVUELTO: usize = 120;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. La décima parte que con la bolsa
 /// cerrada: aquí es sólo una de las medidas, y lo aprendido ya sabe cuánto creerla.
 const SUELO: f64 = 0.1;
@@ -103,6 +113,20 @@ impl Aprendido {
     }
 }
 
+/// Qué hacer con un contrato en un minuto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nota {
+    /// Lo que se espera que suba, en puntos básicos.
+    Puntos(f64),
+    /// Falta algún dato, o acaba de cambiar de unidad: ni se abre ni se toca lo que haya.
+    NoSeSabe,
+    /// Cambió de unidad hace un rato: lo que haya se suelta.
+    Fuera,
+}
+
+/// Lo que miran los árboles, o por qué no se les pregunta.
+type Visto = Result<[f64; MEDIDAS], Nota>;
+
 /// Media de lo que hay, con lo de hace `mitad` minutos pesando la mitad. Los huecos no cuentan, pero el tiempo pasa.
 struct Media {
     queda: f64,
@@ -153,6 +177,17 @@ struct Suyo {
     /// Lo que se ha movido de media en la última hora, sin signo, y en cada uno de los cinco últimos minutos.
     agitado: f64,
     ultimos: f64,
+    /// Los minutos que hace del último cambio de unidad, suyo o de su índice.
+    salto: Option<usize>,
+}
+
+/// Lo que cambia cada minuto, sin los saltos que no pueden ser de verdad, y los minutos que hace del último.
+fn sin_saltos(x: &[f64]) -> (Vec<f64>, Option<usize>) {
+    let cambia: Vec<_> = x.windows(2).map(|w| w[1] - w[0]).collect();
+    let salta = |x: &f64| x.abs() > SALTO;
+    let hace = cambia.iter().rev().position(salta);
+    let quieto = |x: f64| if salta(&x) { 0.0 } else { x };
+    (cambia.into_iter().map(quieto).collect(), hace)
 }
 
 impl Suyo {
@@ -172,6 +207,7 @@ impl Suyo {
                 vivo: f64::NAN,
                 agitado: 0.0,
                 ultimos: 0.0,
+                salto: None,
             });
         };
         let precio: Vec<_> = (m.precio.iter())
@@ -181,8 +217,8 @@ impl Suyo {
             })
             .collect();
         let indice: Vec<_> = m.indice.iter().map(|p| p.ln()).collect();
-        let suyo: Vec<_> = precio.windows(2).map(|w| w[1] - w[0]).collect();
-        let del_indice: Vec<_> = indice.windows(2).map(|w| w[1] - w[0]).collect();
+        let (suyo, salta) = sin_saltos(&precio);
+        let (del_indice, salta_indice) = sin_saltos(&indice);
         let z: Vec<_> = (suyo.iter())
             .map(|x| (x / desvio).clamp(-COLA, COLA))
             .collect();
@@ -219,6 +255,7 @@ impl Suyo {
                 .map(|x| x.abs())
                 .sum::<f64>()
                 / 5.0,
+            salto: [salta, salta_indice].into_iter().flatten().min(),
         })
     }
 }
@@ -231,8 +268,8 @@ impl Dia {
             .collect()
     }
 
-    /// Lo que miran los árboles de cada contrato que cuenta. Positivo, a favor de comprar. `None` en el que no se sabe.
-    fn medidas(&self, minutos: &[Minutos], ahora_ms: u64) -> Option<Vec<Option<[f64; MEDIDAS]>>> {
+    /// Lo que miran los árboles de cada contrato que cuenta. Positivo, a favor de comprar.
+    fn medidas(&self, minutos: &[Minutos], ahora_ms: u64) -> Option<Vec<Visto>> {
         let largo = self::minutos(ahora_ms);
         let norma = (0..LARGA)
             .map(|u| (1.0 + u as f64 / 5.0).recip())
@@ -247,13 +284,14 @@ impl Dia {
         let ruido: [Vec<f64>; MITADES.len() + 2] = std::array::from_fn(|j| {
             self.apartado(&suyos.iter().map(|s| s.movido[j]).collect::<Vec<_>>())
         });
-        let sin_huecos = |s: &Suyo| match s.separado[1] {
-            x if x.is_finite() => x,
+        // Los que no se sabe, para los demás es como si no se hubieran separado
+        let sin_huecos = |s: &Suyo| match (s.separado[1], s.salto) {
+            (x, None) if x.is_finite() => x,
             _ => 0.0,
         };
         let del_indice = self.apartado(&suyos.iter().map(sin_huecos).collect::<Vec<_>>());
         let todos = suyos.iter().map(|s| s.ultimos).sum::<f64>() / suyos.len() as f64;
-        let hora = crate::bolsa_cerrada::en_nueva_york(ahora_ms) as f64 / 60.0;
+        let hora = en_nueva_york(ahora_ms) as f64 / 60.0;
         let de_uno = |(k, (s, c)): (usize, (&Suyo, &Contado))| {
             let en_pb = c.desvio / 60f64.sqrt() * 1e4;
             let hueco = minutos[c.i].hueco;
@@ -287,7 +325,11 @@ impl Dia {
                 s.vivo,
                 -del_indice[k],
             ];
-            x.iter().all(|x| x.is_finite()).then_some(x)
+            match s.salto {
+                Some(hace) if hace >= REVUELTO => Err(Nota::Fuera),
+                None if x.iter().all(|x| x.is_finite()) => Ok(x),
+                _ => Err(Nota::NoSeSabe),
+            }
         };
         Some(
             suyos
@@ -299,16 +341,17 @@ impl Dia {
         )
     }
 
-    /// Lo que se espera que suba cada uno, en puntos básicos, en el orden de las series. `NaN` si no se sabe.
-    pub fn notas(&self, minutos: &[Minutos], ahora_ms: u64, sabe: &Aprendido) -> Option<Vec<f64>> {
+    /// La nota de cada uno, en el orden de las series.
+    pub fn notas(&self, minutos: &[Minutos], ahora_ms: u64, sabe: &Aprendido) -> Option<Vec<Nota>> {
         if minutos.len() != self.series {
             return None;
         }
-        let mut notas = vec![f64::NAN; self.series];
+        let mut notas = vec![Nota::NoSeSabe; self.series];
         for (c, x) in self.contratos.iter().zip(self.medidas(minutos, ahora_ms)?) {
-            if let Some(x) = x {
-                notas[c.i] = sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4);
-            }
+            notas[c.i] = match x {
+                Ok(x) => Nota::Puntos(sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4)),
+                Err(nota) => nota,
+            };
         }
         Some(notas)
     }
@@ -317,7 +360,8 @@ impl Dia {
     /// [`crate::bolsa_cerrada::Foto::pesos`]. `NaN` en los que no se operan. `None` si se opera en menos de seis.
     pub fn pesos(
         &self,
-        notas: &[f64],
+        notas: &[Nota],
+        ahora_ms: u64,
         lleva: &[f64],
         llega: &[bool],
         tope: f64,
@@ -325,21 +369,29 @@ impl Dia {
         if [notas.len(), lleva.len(), llega.len()] != [self.series; 3] {
             return None;
         }
+        let abre = !NEGOCIA.contains(&en_nueva_york(ahora_ms));
         let mut salida = vec![f64::NAN; self.series];
         let mut entran = Vec::new();
         let (mut hay, mut puestos) = (0, 0);
         for c in self.contratos.iter().filter(|c| c.se_opera) {
-            let (nota, lado) = (notas[c.i], lleva[c.i].signum());
             hay += 1;
             salida[c.i] = 0.0;
             if lleva[c.i] != 0.0 {
-                // Ocupa su sitio hasta que sale del todo. Sin nota, sigue como está
+                // Ocupa su sitio hasta que sale del todo
                 puestos += 1;
-                if nota.is_nan() || nota * lado >= -ENTRA {
+                let lado = lleva[c.i].signum();
+                let sigue = match notas[c.i] {
+                    Nota::Puntos(x) => x * lado >= -ENTRA,
+                    Nota::NoSeSabe => true,
+                    Nota::Fuera => false,
+                };
+                if sigue {
                     salida[c.i] = lado * tope;
                 }
-            } else if llega[c.i] && nota.abs() > ENTRA {
-                entran.push((c.i, nota));
+            } else if let Nota::Puntos(x) = notas[c.i] {
+                if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA {
+                    entran.push((c.i, x));
+                }
             }
         }
         if hay < 6 {
@@ -348,7 +400,7 @@ impl Dia {
         entran.sort_by(|(_, a), (_, b)| b.abs().total_cmp(&a.abs()));
         let caben = (1.0 / tope + 1e-9) as usize;
         entran.truncate(caben.saturating_sub(puestos));
-        (entran.iter()).for_each(|(i, nota)| salida[*i] = nota.signum() * tope);
+        (entran.iter()).for_each(|(i, x)| salida[*i] = x.signum() * tope);
         let entran: Vec<_> = entran.into_iter().map(|(i, _)| i).collect();
         con_tope(&mut salida, &entran, lleva, &self.contratos);
         Some(salida)
@@ -387,23 +439,61 @@ mod pruebas {
 
     const TOPE: f64 = 0.02;
 
-    fn reparte(d: &Dia, notas: &[f64], lleva: &[f64]) -> Vec<f64> {
-        d.pesos(notas, lleva, &[true; N], TOPE).unwrap()
+    fn puntos(notas: &[f64]) -> Vec<Nota> {
+        notas.iter().map(|x| Nota::Puntos(*x)).collect()
+    }
+
+    fn puestos(p: &[f64]) -> Vec<usize> {
+        (0..p.len()).filter(|i| p[*i] != 0.0).collect()
     }
 
     #[test]
     fn se_entra_con_seis_y_no_se_sale_hasta_que_va_seis_en_contra() {
-        let mut notas = [0.0; N];
+        let mut notas = puntos(&[0.0; N]);
         let mut lleva = [0.0; N];
-        (notas[0], notas[1], notas[2]) = (6.1, -6.1, 5.9);
-        (notas[3], lleva[3]) = (-5.9, TOPE);
-        (notas[4], lleva[4]) = (-6.1, TOPE);
-        (notas[5], lleva[5]) = (6.1, -TOPE);
-        // Sin nota, sigue como está
-        (notas[6], lleva[6]) = (f64::NAN, -TOPE);
-        notas[7] = f64::NAN;
-        let p = reparte(&sueltos(), &notas, &lleva);
-        assert_eq!(p[..8], [TOPE, -TOPE, 0.0, TOPE, 0.0, 0.0, -TOPE, 0.0]);
+        for (i, x) in [6.1, -6.1, 5.9].into_iter().enumerate() {
+            notas[i] = Nota::Puntos(x);
+        }
+        for (i, nota, hay) in [
+            (3, Nota::Puntos(-5.9), TOPE),
+            (4, Nota::Puntos(-6.1), TOPE),
+            (5, Nota::Puntos(6.1), -TOPE),
+            (6, Nota::NoSeSabe, -TOPE),
+            (7, Nota::NoSeSabe, 0.0),
+            (8, Nota::Fuera, TOPE),
+            (9, Nota::Fuera, 0.0),
+        ] {
+            (notas[i], lleva[i]) = (nota, hay);
+        }
+        let p = sueltos()
+            .pesos(&notas, T, &lleva, &[true; N], TOPE)
+            .unwrap();
+        let espera = [TOPE, -TOPE, 0.0, TOPE, 0.0, 0.0, -TOPE, 0.0, 0.0, 0.0];
+        assert_eq!(p[..10], espera);
+    }
+
+    #[test]
+    fn mientras_nueva_york_negocia_y_en_los_mas_grandes_no_se_entra_pero_si_se_sale() {
+        let mut d = sueltos();
+        d.contratos[1].mueve = GRANDE;
+        d.contratos[2].mueve = GRANDE;
+        let mut notas = puntos(&[0.0; N]);
+        notas[..4].fill(Nota::Puntos(9.0));
+        let mut lleva = [0.0; N];
+        (lleva[2], lleva[3]) = (-TOPE, -TOPE);
+        // En Nueva York T son las diez de la noche, y lo pequeño entra
+        let minuto = |m: u64| T - 22 * 60 * MINUTO_MS + (24 * 60 + m) * MINUTO_MS;
+        for (ahora, entra) in [
+            (T, true),
+            (minuto(9 * 60 - 1), true),
+            (minuto(9 * 60), false),
+            (minuto(16 * 60 - 1), false),
+            (minuto(16 * 60), true),
+        ] {
+            let p = d.pesos(&notas, ahora, &lleva, &[true; N], TOPE).unwrap();
+            let espera = if entra { vec![0] } else { vec![] };
+            assert_eq!(puestos(&p), espera, "{ahora}");
+        }
     }
 
     #[test]
@@ -417,18 +507,18 @@ mod pruebas {
             lleva[i] = 0.1 * notas[i].signum();
         }
         notas[0] = -7.0;
-        let d = sueltos();
-        let p = d.pesos(&notas, &lleva, &[true; N], 0.1).unwrap();
-        let dentro: Vec<_> = (0..N).filter(|i| p[*i] != 0.0).collect();
+        let (d, notas) = (sueltos(), puntos(&notas));
         // Hay sitio para seis más, los últimos. La venta del que sale también inclina: con ella y tres más serían cuatro
         // décimas, así que la que menos convence espera
-        assert_eq!(dentro, [1, 2, 3, 14, 16, 17, 18, 19]);
         let mut llega = [true; N];
+        let p = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
+        assert_eq!(puestos(&p), [1, 2, 3, 14, 16, 17, 18, 19]);
         llega[19] = false;
-        let p = d.pesos(&notas, &lleva, &llega, 0.1).unwrap();
+        let p = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
+        let espera = (0.0, -0.1);
         assert_eq!(
             (p[19], p[15]),
-            (0.0, -0.1),
+            espera,
             "el que no llega a una orden deja su sitio"
         );
     }
@@ -436,10 +526,9 @@ mod pruebas {
     #[test]
     fn si_se_llenan_todas_las_de_un_lado_no_se_inclina_mas_de_un_treinta_por_ciento() {
         let mut d = sueltos();
-        let notas: Vec<_> = (0..N).map(|i| 7.0 + i as f64).collect();
+        let notas = puntos(&std::array::from_fn::<_, N, _>(|i| 7.0 + i as f64));
         let nada = [0.0; N];
-        let puestos = |p: &[f64]| (0..N).filter(|i| p[*i] != 0.0).collect::<Vec<_>>();
-        let p = d.pesos(&notas, &nada, &[true; N], 0.05).unwrap();
+        let p = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
         assert_eq!(
             puestos(&p),
             [14, 15, 16, 17, 18, 19],
@@ -447,19 +536,20 @@ mod pruebas {
         );
         // Uno que se mueve el triple gasta el sitio de tres
         d.contratos[19].con_todos = 3.0;
-        let p = d.pesos(&notas, &nada, &[true; N], 0.05).unwrap();
+        let p = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
         assert_eq!(puestos(&p), [16, 17, 18, 19]);
     }
 
     #[test]
     fn con_menos_de_seis_no_se_opera() {
         let mut d = sueltos();
+        let notas = puntos(&[7.0; N]);
+        let con = |d: &Dia, notas: &[Nota]| d.pesos(notas, T, &[0.0; N], &[true; N], TOPE);
         d.contratos[6..].iter_mut().for_each(|c| c.se_opera = false);
-        assert!(d.pesos(&[7.0; N], &[0.0; N], &[true; N], TOPE).is_some());
-        assert!(d.pesos(&[7.0; N], &[0.0; N], &[true; N], TOPE).unwrap()[6].is_nan());
+        assert!(con(&d, &notas).unwrap()[6].is_nan());
         d.contratos[5].se_opera = false;
-        assert!(d.pesos(&[7.0; N], &[0.0; N], &[true; N], TOPE).is_none());
-        assert!(d.pesos(&[7.0; 3], &[0.0; N], &[true; N], TOPE).is_none());
+        assert!(con(&d, &notas).is_none());
+        assert!(con(&sueltos(), &notas[..3]).is_none());
     }
 
     #[test]
@@ -510,10 +600,10 @@ mod pruebas {
             (x[0].unwrap()[17] - 22.0).abs() < 1e-9,
             "a las dos, en verano, son las diez de la noche"
         );
-        assert!(x[5].is_none(), "sin índice no se sabe");
+        assert_eq!(x[5], Err(Nota::NoSeSabe), "sin índice no se sabe");
         m[6].precio.fill(f64::NAN);
         let x = d.medidas(&m, T).unwrap();
-        assert!(x[6].is_none(), "sin precio tampoco");
+        assert_eq!(x[6], Err(Nota::NoSeSabe), "sin precio tampoco");
         assert_eq!(
             x[3].unwrap()[..16],
             barato[..16],
@@ -522,6 +612,35 @@ mod pruebas {
         // Con otro número de minutos no se atreve
         m[7].precio.pop();
         assert!(d.medidas(&m, T).is_none());
+    }
+
+    #[test]
+    fn un_desdoble_no_es_una_subida() {
+        let d = sueltos();
+        let igual = d.medidas(&quietos(1560), T).unwrap()[0].unwrap();
+        // El uno junta diez acciones en una hace una hora; su índice se entera tarde. El dos, hace dos horas justas
+        for (hace, nota) in [
+            (60, Nota::NoSeSabe),
+            (121, Nota::Fuera),
+            (1559, Nota::Fuera),
+        ] {
+            let mut m = quietos(1560);
+            m[1].precio[1560 - hace..]
+                .iter_mut()
+                .for_each(|p| *p *= 10.0);
+            let tarde = hace.min(1500) - 40;
+            m[1].indice[1560 - tarde.max(1)..]
+                .iter_mut()
+                .for_each(|p| *p *= 10.0);
+            let x = d.medidas(&m, T).unwrap();
+            let nota = if tarde.max(1) <= REVUELTO {
+                Nota::NoSeSabe
+            } else {
+                nota
+            };
+            assert_eq!(x[1], Err(nota), "{hace}");
+            assert_eq!(x[0].unwrap(), igual, "a los demás les da igual");
+        }
     }
 
     /// Un bosque de un árbol que mira una medida y dice `si` cuando no pasa de cero, y si no, `no`.
@@ -560,7 +679,12 @@ mod pruebas {
         m[4].precio[1559] *= 1.01;
         let notas = sueltos().notas(&m, T, &sabe).unwrap();
         let esperada = 100.0 / 60f64.sqrt() * (0.1 * 15f64.sqrt() + 0.2 * 60f64.sqrt());
-        assert!((notas[3] - esperada).abs() < 1e-5 && (notas[4] + esperada).abs() < 1e-5);
+        for (nota, esperada) in [(notas[3], esperada), (notas[4], -esperada)] {
+            assert!(
+                matches!(nota, Nota::Puntos(x) if (x - esperada).abs() < 1e-5),
+                "{nota:?}"
+            );
+        }
     }
 
     #[test]
@@ -609,6 +733,8 @@ mod pruebas {
         m[2].precio[1200..1230].fill(f64::NAN);
         m[4].indice[..700].fill(f64::NAN);
         m[5].precio[1499] *= 1.05;
+        m[7].precio[1400..].iter_mut().for_each(|p| *p *= 10.0);
+        m[7].indice[1410..].iter_mut().for_each(|p| *p *= 10.0);
         m
     }
 
@@ -628,10 +754,10 @@ mod pruebas {
             .unwrap();
         #[rustfmt::skip]
         let son = [
-            (0, [4.328340, 1.951435, 1.482630, 1.986035, 1.944700, 2.504802, 1.613969, -0.679451, 4.324953, -3.743956, -2.714371, 2.500000, 0.638916, 7.380211, 3.912875, 1.543891, 1.245245, 21.000000, 0.430355, -1.216467, -0.528639, 1.592881, 0.214419, -1.197975, -0.976681, 0.795416, 0.477617, 1.183593]),
-            (2, [-0.506970, 0.497697, 0.034452, -0.320482, -0.475464, -0.487449, 0.451502, -0.622680, -1.061763, 1.286001, 0.958472, 2.500000, 0.401054, 7.380211, 6.233582, 1.032320, 1.245245, 21.000000, 1.604699, 3.661671, 3.943305, 21.834664, 0.975319, -0.440522, -0.282867, 1.199557, 0.626696, 5.056007]),
-            (5, [-22.835746, -13.950878, -7.156099, -2.912526, -1.641944, -7.642612, -13.300083, -5.079755, -48.917385, 18.917385, 9.535663, 2.500000, 0.433240, 7.380211, 5.770472, 1.677977, 1.245245, 21.000000, -40.000000, -40.000000, -40.000000, -200.000000, -1.181090, -1.410829, -0.353629, -40.000000, 0.340341, -64.031325]),
-            (23, [0.002150, 1.067952, 0.128275, -1.070067, -0.995826, -0.408336, 0.457892, -0.915128, 2.406730, -1.753347, 0.455741, 2.500000, 0.296230, 7.380211, 8.439380, 0.909631, 1.245245, 21.000000, -0.804597, 0.662224, 0.640984, 4.874889, -0.284107, -1.056109, -0.916086, 0.369276, 0.725945, 4.998658])
+            (0, [4.328340, 1.950304, 1.464860, 1.964995, 1.927523, 2.490567, 1.613969, -0.679451, 4.324953, -3.743956, -2.714371, 2.500000, 0.638916, 7.380211, 3.912875, 1.543891, 1.245245, 21.000000, 0.430355, -1.216467, -0.528639, 1.592881, 0.214419, -1.197975, -0.976681, 0.795416, 0.477617, 1.690926]),
+            (2, [-0.506970, 0.497655, 0.033793, -0.321263, -0.476101, -0.487977, 0.451502, -0.622680, -1.061763, 1.286001, 0.958472, 2.500000, 0.401054, 7.380211, 6.233582, 1.032320, 1.245245, 21.000000, 1.604699, 3.661671, 3.943305, 21.834664, 0.975319, -0.440522, -0.282867, 1.199557, 0.626696, 5.074831]),
+            (5, [-22.835746, -13.950864, -7.155885, -2.912272, -1.641737, -7.642440, -13.300083, -5.079755, -48.917385, 18.917385, 9.535663, 2.500000, 0.433240, 7.380211, 5.770472, 1.677977, 1.245245, 21.000000, -40.000000, -40.000000, -40.000000, -200.000000, -1.181090, -1.410829, -0.353629, -40.000000, 0.340341, -64.037442]),
+            (23, [0.002150, 1.067686, 0.124087, -1.075026, -0.999874, -0.411691, 0.457892, -0.915128, 2.406730, -1.753347, 0.455741, 2.500000, 0.296230, 7.380211, 8.439380, 0.909631, 1.245245, 21.000000, -0.804597, 0.662224, 0.640984, 4.874889, -0.284107, -1.056109, -0.916086, 0.369276, 0.725945, 5.118226])
         ];
         for (i, son) in son {
             for (j, (mia, suya)) in x[i].unwrap().iter().zip(son).enumerate() {
@@ -641,7 +767,9 @@ mod pruebas {
                 );
             }
         }
-        assert!(x.iter().all(Option::is_some));
+        // El que juntó diez acciones en una no se toca aún
+        assert_eq!(x[7], Err(Nota::NoSeSabe));
+        assert_eq!(x.iter().filter(|x| x.is_ok()).count(), 23);
     }
 
     /// Lo mismo que saca el estudio en un minuto de verdad. TG_ABIERTA_SABE es lo aprendido y TG_ABIERTA_VOLCADO, lo que
@@ -658,8 +786,7 @@ mod pruebas {
             let u32_en = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
             let (m, largo) = (u32_en(0), u32_en(4));
             let ahora = u64::from_le_bytes(b[8..16].try_into().unwrap());
-            let mut x =
-                (b[16..].chunks_exact(8)).map(|c| f64::from_le_bytes(c.try_into().unwrap()));
+            let mut x = (b[16..].as_chunks::<8>().0.iter()).map(|c| f64::from_le_bytes(*c));
             let mut trae = |n: usize| x.by_ref().take(n).collect::<Vec<_>>();
             assert_eq!(largo, minutos(ahora));
             let (fichas, filtro) = (trae(3 * m), trae(m * m));
@@ -687,15 +814,17 @@ mod pruebas {
             let suyas = d.notas(&min, ahora, &sabe).unwrap();
             let (mut peor, mut lejos, mut hay) = ([0f64; MEDIDAS], 0, 0);
             for i in 0..m {
-                let Some(mia) = mias[i] else { continue };
+                let (Ok(mia), Nota::Puntos(suya)) = (mias[i], suyas[i]) else {
+                    continue;
+                };
                 hay += 1;
                 for j in 0..MEDIDAS {
                     let otra = medidas[i * MEDIDAS + j];
                     peor[j] = peor[j].max((mia[j] - otra).abs() / otra.abs().max(1.0));
                 }
-                if (suyas[i] - notas[i]).abs() > 0.05 {
+                if (suya - notas[i]).abs() > 0.05 {
                     lejos += 1;
-                    println!("contrato {i}: nota {} y el estudio {}", suyas[i], notas[i]);
+                    println!("contrato {i}: nota {} y el estudio {}", suya, notas[i]);
                 }
             }
             println!("{ruta}: {hay} de {m}, {lejos} notas distintas, peor de cada medida {peor:?}");

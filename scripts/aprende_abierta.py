@@ -16,7 +16,8 @@ DIAS es una carpeta con un AAAA-MM-DD.npz por día (fecha UTC):
 
 Mira los días de DESDE a HASTA, los dos incluidos: para operar en uno, los de antes. El resultado lo lee
 `strategy_core::bolsa_abierta::Aprendido`. No lo escribe si sus medidas no son las de bolsa_abierta_ref.py, que son las que
-comprueba el programa. Regla: PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md (Consejo, 26 dic 2026).
+comprueba el programa. De un contrato que cambió de unidad no aprende hasta dos días después. Regla:
+PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md (Consejo, 26 dic 2026).
 """
 
 import hashlib
@@ -59,10 +60,12 @@ def suma(x, n):
 
 
 def medidas(precio, indice, hueco, desvio, filtro, dinero, hora0, son):
-    """Las veintiocho que mira el programa, al empezar cada minuto `son` del día. `hora0`, la de Nueva York a las 00:00 UTC."""
+    """Las veintiocho que mira el programa, al empezar cada minuto `son` del día. `hora0`, la de Nueva York a las 00:00 UTC.
+    NaN en los que ya habían cambiado de unidad."""
     minuto, donde = (desvio / 60**0.5)[:, None], DIA + np.asarray(son) - 1
     p, i = np.log(lleno(precio)), np.log(indice.astype("f8"))
-    mueve, suyo = np.diff(i, axis=1, prepend=i[:, :1]), np.diff(p, axis=1, prepend=p[:, :1])
+    (suyo, salta), (mueve, salta_indice) = (ref.cambia(np.c_[x[:, :1], x]) for x in (p, i))
+    otro = np.maximum.accumulate(salta | salta_indice, 1)[:, donde]
     z = np.clip(np.nan_to_num(suyo / minuto), -30, 30)
     movido = [z[:, donde]]
     for mitad in (5, 15, 60, 240, 480):
@@ -104,9 +107,11 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora0, son):
         *(corta(suma(np.nan_to_num(mueve), n) / n**0.5)[:, donde] for n in (1, 5, 15)),
         -corta(suyo - mueve)[:, donde],
         vivo[:, donde],
-        -filtro @ np.nan_to_num(lejos[1]),
+        -filtro @ np.where(otro, 0, np.nan_to_num(lejos[1])),
     ]
-    return np.stack(columnas, 2).astype("f4")
+    x = np.stack(columnas, 2).astype("f4")
+    x[otro] = np.nan
+    return x
 
 
 def comprueba():
@@ -116,7 +121,8 @@ def comprueba():
     hueco, dinero = np.full((len(precio), DIA), 2.5), np.full(len(precio), 24e6)
     son = [precio.shape[1] - DIA]
     x = medidas(precio, indice, hueco, desvio, filtro, dinero, 20.0, son)[:, 0]
-    if np.abs(x - ref.medidas(precio, indice, hueco[:, 0], desvio, filtro, dinero, 21.0)).max() > 1e-4:
+    lejos = np.abs(x - ref.medidas(precio, indice, hueco[:, 0], desvio, filtro, dinero, 21.0)).max(1)
+    if np.isfinite(lejos).sum() != len(precio) - 1 or np.nanmax(lejos) > 1e-4:
         sys.exit("las medidas no son las del programa")
 
 
@@ -125,8 +131,11 @@ def lo_que_hizo(dia, plazo):
     comparten y en sus desviaciones."""
     z = np.full(dia["medio"].shape, np.nan)
     anda = np.log(lleno(dia["medio"])[:, plazo:-1] / lleno(dia["luego"])[:, : -plazo - 1])
-    z[:, : -plazo - 1] = anda / (dia["desvio"] / 60**0.5)[:, None]
-    return (z - dia["comunes"] @ (dia["comunes"].T @ z)) / plazo**0.5
+    salta = np.abs(anda) > ref.SALTO
+    z[:, : -plazo - 1] = np.where(salta, 0, anda) / (dia["desvio"] / 60**0.5)[:, None]
+    z = (z - dia["comunes"] @ (dia["comunes"].T @ z)) / plazo**0.5
+    z[:, : -plazo - 1][salta] = np.nan
+    return z
 
 
 def filas(ruta, azar):
@@ -134,8 +143,9 @@ def filas(ruta, azar):
     hora0 = pd.Timestamp(ruta.stem, tz="UTC").tz_convert("America/New_York").hour
     entra = np.isfinite(dia["hueco"]) & (azar.random(dia["hueco"].shape) < PARTE)
     cuales = [dia[k] for k in ("precio", "indice", "hueco", "desvio", "filtro", "dinero")]
-    x = medidas(*cuales, hora0, np.arange(DIA))[entra]
-    return x, np.stack([lo_que_hizo(dia, plazo)[entra] for plazo in PLAZOS], 1)
+    x = medidas(*cuales, hora0, np.arange(DIA))
+    entra &= np.isfinite(x[:, :, 0])
+    return x[entra], np.stack([lo_que_hizo(dia, plazo)[entra] for plazo in PLAZOS], 1)
 
 
 def escribe_bosque(modelo):
