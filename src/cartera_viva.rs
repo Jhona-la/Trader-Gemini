@@ -114,7 +114,7 @@ pub struct Configuracion<'a> {
     /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
     pub hasta: Option<u64>,
     /// Cuántos minutos antes de `hasta` se empieza a recoger, hasta 60: nadie entra, y lo que hay sale esperando en el
-    /// libro. A la hora se cruza sólo lo que quede. Con 0, a la hora se cruza todo.
+    /// libro. A la hora se cruza sólo lo que quede, y las parejas enteras. Con 0, a la hora se cruza todo.
     pub recoge: u64,
     pub referencia: Option<(u64, f64)>,
     /// Veces el tamaño con el que se midió, que es un 10 % de volatilidad al año. De 1 a 5.
@@ -1364,12 +1364,14 @@ impl Ronda {
         // Lo de las parejas va aparte: ni cuenta como posición de los modelos ni lo mueve su banda. Lo que hay ahora en
         // un gemelo, su moneda lo lleva al revés.
         let mut llevadas = Mapa::new();
-        // Una pata parada no se puede cerrar: mientras siga ahí, la otra se queda con ella
+        // Una pata parada no se puede cerrar: mientras siga ahí, la otra se queda con ella. Y al recoger se quedan las dos, que
+        // a la hora se cruzan a la vez: esperando, una sale y la otra se queda sola. El 26 de diciembre les pasó a seis parejas
+        // de nueve durante media hora, y costó un 1,2 % de la cuenta
         let parada = |s: &String| !reglas.contains_key(s) && cuenta.posiciones.contains_key(s);
         let mut de_pareja = Mapa::new();
         for (gemelo, &q) in &cuenta.posiciones {
             if let Some(moneda) = contrato::moneda_de(gemelo) {
-                if parada(gemelo) || parada(&moneda) {
+                if objetivo.recoge || parada(gemelo) || parada(&moneda) {
                     de_pareja.insert(gemelo.clone(), q);
                     de_pareja.insert(moneda.clone(), -q);
                 }
@@ -3955,6 +3957,31 @@ mod pruebas {
                 "{v:?}"
             );
         }
+    }
+
+    /// El caso que debe fallar: al recoger, una pata sale y la otra se queda sola hasta la hora. Sale lo de los modelos, y la
+    /// pareja se queda entera hasta que se cruza.
+    #[test]
+    fn al_recoger_ninguna_pareja_se_queda_con_una_pata() {
+        const G: &str = "BTC~USDT";
+        let reglas = Mapa::from([(S.into(), reglas_prueba()), (G.into(), reglas_prueba())]);
+        let mut l = libro(T);
+        l.insert(G.into(), l[S]);
+        let recoge = Objetivo {
+            ultima: corte(T),
+            recoge: true,
+            ..Default::default()
+        };
+        // En la moneda hay tres vendidos de la pareja y medio comprado de los modelos
+        let mut c = cuenta(-2.5, INICIO);
+        c.posiciones.insert(G.into(), 3.0);
+        let mut r = Ronda::nueva(&recoge, &c, &reglas, 7, 1.0).unwrap();
+        let v = r.segundo(T, &l, &mut Mapa::new(), false);
+        assert!(
+            matches!(v[..], [Mandato::Poner { moneda, lado: Lado::Venta, cantidad: 0.5, .. }]
+                if r.nombres[moneda] == S),
+            "{v:?}"
+        );
     }
 
     /// El caso que debe fallar: con el precio subiendo cada segundo, la orden que recoge se quita y se pone diez veces por
