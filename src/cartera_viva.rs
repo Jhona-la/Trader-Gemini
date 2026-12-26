@@ -105,6 +105,8 @@ pub struct Configuracion<'a> {
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
+    /// El tamaño de los contratos de bolsa, si no es el de la cartera.
+    pub tamano_bolsa: Option<f64>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -121,6 +123,7 @@ impl Default for Configuracion<'_> {
             referencia: None,
             tamano: 1.0,
             bolsa: false,
+            tamano_bolsa: None,
             parejas: 0.0,
         }
     }
@@ -131,8 +134,10 @@ impl Configuracion<'_> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
         }
-        if !(1.0..=5.0).contains(&self.tamano) {
-            return Err("el tamaño va de 1 a 5".into());
+        for x in [Some(self.tamano), self.tamano_bolsa].into_iter().flatten() {
+            if !(1.0..=5.0).contains(&x) {
+                return Err("el tamaño va de 1 a 5".into());
+            }
         }
         if !(0.0..=5.0).contains(&self.parejas) {
             return Err("las parejas van de 0 a 5 veces el capital".into());
@@ -2855,6 +2860,7 @@ pub async fn ejecutar(
         });
     let otra = Configuracion {
         estado: &estado,
+        tamano: config.tamano_bolsa.unwrap_or(config.tamano),
         ..config
     };
     let reanuda = estado.exists();
@@ -3687,6 +3693,11 @@ mod pruebas {
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), vale, "{tamano}");
+            let c = Configuracion {
+                tamano_bolsa: Some(tamano),
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "bolsa {tamano}");
         }
     }
 
