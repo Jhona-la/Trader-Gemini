@@ -11,11 +11,14 @@
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
 //! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo.
+//! TG_CARTERA_BOLSA_APRENDIDO es el archivo con lo aprendido de los cierres pasados (PREREGISTRO_APRENDER_CON_SITIOS.md) y
+//! TG_CARTERA_BOLSA_APRENDIDO_SHA256 su huella: si no es ésa, o si falta una de las dos, no arranca. Sin ninguna, van
+//! con la fórmula.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
 //! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
-use quantum_engine::cartera_viva::{ejecutar, mirar, Configuracion, TESTNET};
+use quantum_engine::cartera_viva::{aprendido, ejecutar, mirar, Configuracion, TESTNET};
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
 use strategy_core::cartera_seis::Seis;
@@ -50,9 +53,17 @@ fn arrancar() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     let parejas = veces("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
+    let ruta = std::env::var("TG_CARTERA_BOLSA_APRENDIDO");
+    let firmada = std::env::var("TG_CARTERA_BOLSA_APRENDIDO_SHA256");
+    let sabe = if bolsa && (ruta.is_ok() || firmada.is_ok()) {
+        let ruta = ruta.unwrap_or_default();
+        Some(aprendido(Path::new(&ruta), &firmada.unwrap_or_default())?)
+    } else {
+        None
+    };
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
-            return motor()?.block_on(mirar(&leer(modelos)?, bolsa, parejas));
+            return motor()?.block_on(mirar(&leer(modelos)?, bolsa, parejas, sabe.as_ref()));
         }
     }
     if std::env::var("TG_CARTERA_SEIS").as_deref() != Ok("1") {
@@ -93,6 +104,7 @@ fn arrancar() -> Result<(), String> {
         tamano: veces("TG_CARTERA_TAMANO")?.unwrap_or(1.0),
         bolsa,
         tamano_bolsa: veces("TG_CARTERA_BOLSA_TAMANO")?,
+        aprendido: sabe.as_ref(),
         parejas,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;

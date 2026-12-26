@@ -2,8 +2,10 @@
 
 Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
 PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md, PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md,
-PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md y PREREGISTRO_TOPE_DE_INCLINACION.md.
+PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md y PREREGISTRO_APRENDER_CON_SITIOS.md.
 """
+
+from itertools import pairwise
 
 import numpy as np
 
@@ -35,8 +37,8 @@ def peso_medio(u0, u1, partes=20_000):
     return ((1 + u / 5) ** -0.3).mean()
 
 
-def apartado(cierres, vistos, van):
-    """`van`, horas de cierre acabadas. `vistos`, pares de minutos desde la última vela y precios de entonces."""
+def tramos(cierres, vistos, van):
+    """Lo que hace falta para medir un minuto: desviación de cada uno, lo que se mueve junto y los cambios por tramos."""
     c = cierres[:, HORAS - van - ANTES - 1 :]
     r = np.diff(np.log(c))[:, :ANTES]
     desvio = r.std(1)
@@ -44,14 +46,44 @@ def apartado(cierres, vistos, van):
     marcas = [(-60 * h, cierres[:, HORAS - 1 - h]) for h in range(min(van, ATRAS), -1, -1)]
     puntos = [m for m in marcas if m[0] < vistos[0][0]] + list(vistos)
     ahora = puntos[-1][0]
-    movido = sum(
-        np.log(b[1] / a[1]) * peso_medio(ahora - b[0], ahora - a[0]) for a, b in zip(puntos, puntos[1:])
-    )
+    cambios = [(np.log(b[1] / a[1]), ahora - b[0], ahora - a[0]) for a, b in pairwise(puntos)]
+    # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
+    return desvio, z @ z.T / ANTES + np.eye(len(c)), cambios
+
+
+def apartado(cierres, vistos, van):
+    """`van`, horas de cierre acabadas. `vistos`, pares de minutos desde la última vela y precios de entonces."""
+    desvio, juntos, cambios = tramos(cierres, vistos, van)
     # Dos días de minutos, a mil trocitos por minuto
     entero = np.sqrt(((1 + (np.arange(2_880_000) + 0.5) / 5_000) ** -0.6).sum() / 1_000)
-    movido = movido / (desvio / np.sqrt(60) * entero)
-    # Lo que a cada uno no le explican los demás: Wiener, con una desviación de ruido propio
-    return np.linalg.solve(z @ z.T / ANTES + np.eye(len(c)), movido)
+    movido = sum(r * peso_medio(u0, u1) for r, u0, u1 in cambios) / (desvio / np.sqrt(60) * entero)
+    return np.linalg.solve(juntos, movido)
+
+
+def medidas(cierres, vistos, van, dura=72, dinero=1e6):
+    """Las doce que miran los árboles. `dura`, las horas del cierre. `dinero`, lo que mueve cada uno a la hora."""
+    desvio, juntos, cambios = tramos(cierres, vistos, van)
+    movido, ruido = {}, {}
+    for mitad in (5, 15, 60, 240, 480):
+        minutos = 0.5 ** (np.arange(20_000) / mitad)
+        entero = np.sqrt((minutos**2).sum())
+        movido[mitad] = sum(r * minutos[u0:u1].mean() for r, u0, u1 in cambios) / (desvio / np.sqrt(60) * entero)
+        ruido[mitad] = np.linalg.solve(juntos, movido[mitad])
+    lleva = van + (vistos[-1][0] - 1) / 60
+    unos = np.ones(len(desvio))
+    return np.stack(
+        [
+            *ruido.values(),
+            movido[60],
+            movido[480],
+            np.log10(desvio),
+            np.log10(24 * dinero) * unos,
+            lleva * unos,
+            (dura - lleva) * unos,
+            apartado(cierres, vistos, van),
+        ],
+        1,
+    )
 
 
 def elige(aparte, lleva, tope):
@@ -72,7 +104,8 @@ if __name__ == "__main__":
     primero = c[:, -1] * [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(24)]
     ahora = primero * [0.998 if i < 3 else 1.0 for i in range(24)]
     pareja = np.array([0, 0.125, -0.125, 0.06, 0, -0.06] * 4)
-    # Con lo mismo, pero todo comprado: pasa de la cuarta parte y no se compra nada nuevo
+    # Sólo el cuarto, comprado con casi un tercio: pasa de la cuarta parte y no se compra nada más
+    cargada = np.where(np.arange(24) == 3, 0.3, 0)
     for van, vistos in (
         (0, [(1, primero), (7, ahora)]),
         # Con precios vistos desde antes de la última vela, esa hora ya no hace falta
@@ -81,5 +114,6 @@ if __name__ == "__main__":
     ):
         a = apartado(c, vistos, van)
         print(van, " ".join(f"{x:.9f}" for x in a[:4]))
-        for lleva in (pareja, np.abs(pareja)):
+        print("   ", ", ".join(f"{x:.9f}" for x in medidas(c, vistos, van)[5]))
+        for lleva in (pareja, cargada):
             print("   ", ", ".join(str(int(x)) for x in np.sign(elige(a, lleva, 0.125))))

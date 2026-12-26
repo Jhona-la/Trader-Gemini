@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 use strategy_core::{
+    bolsa_cerrada::Aprendido,
     cartera_seis::{con_banda, las_que_caben, otra_moneda, Seis, Serie, HORAS, PASO, PLAZAS},
     plazas::Vela,
 };
@@ -115,6 +116,8 @@ pub struct Configuracion<'a> {
     pub bolsa: bool,
     /// El tamaño de los contratos de bolsa, si no es el de la cartera.
     pub tamano_bolsa: Option<f64>,
+    /// Lo aprendido de los cierres pasados. Sin esto, los contratos de bolsa van con la fórmula.
+    pub aprendido: Option<&'a Arc<Aprendido>>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -132,6 +135,7 @@ impl Default for Configuracion<'_> {
             tamano: 1.0,
             bolsa: false,
             tamano_bolsa: None,
+            aprendido: None,
             parejas: 0.0,
         }
     }
@@ -879,8 +883,8 @@ struct Memoria {
 enum Receta {
     /// Los modelos y, aparte, tantas veces el capital en parejas.
     Seis(Arc<Seis>, f64),
-    /// Cuántas veces el capital entre todos. Lo de cada uno, en [`cerrada::tope`].
-    Bolsa(f64),
+    /// Cuántas veces el capital entre todos, y lo aprendido si se usa. Lo de cada uno, en [`cerrada::tope`].
+    Bolsa(f64, Option<Arc<Aprendido>>),
 }
 
 impl From<Arc<Seis>> for Receta {
@@ -891,7 +895,7 @@ impl From<Arc<Seis>> for Receta {
 
 impl Receta {
     fn es_bolsa(&self) -> bool {
-        matches!(self, Self::Bolsa(_))
+        matches!(self, Self::Bolsa(..))
     }
 
     /// Las parejas y los contratos de bolsa se deciden mirando lo que ya hay en la cuenta. Los modelos solos, no.
@@ -928,8 +932,9 @@ impl Receta {
                 o.guardar_direccion().await;
                 Ok(o)
             }
-            Self::Bolsa(veces) => {
-                cerrada::calcular(b, reglas, ultima, *veces, cuenta, &mut memoria.bolsa).await
+            Self::Bolsa(veces, sabe) => {
+                let (sabe, memoria) = (sabe.clone(), &mut memoria.bolsa);
+                cerrada::calcular(b, reglas, ultima, *veces, sabe, cuenta, memoria).await
             }
         }
     }
@@ -2895,12 +2900,31 @@ impl Reloj {
     }
 }
 
+/// Lo aprendido de los cierres de la bolsa, si el archivo es el firmado.
+pub fn aprendido(ruta: &Path, firmada: &str) -> Resultado<Arc<Aprendido>> {
+    let bytes = std::fs::read(ruta).map_err(|e| format!("{}: {e}", ruta.display()))?;
+    let huella = crate::model_manifest::sha256_hex(&bytes);
+    if huella != firmada {
+        return Err(format!(
+            "lo aprendido no es lo firmado: su huella es {huella}"
+        ));
+    }
+    let sabe = Aprendido::lee(&bytes).ok_or("lo aprendido está dañado o es de otra versión")?;
+    println!("BOLSA APRENDIDO hasta={} sha256={huella}", sabe.hasta);
+    Ok(Arc::new(sabe))
+}
+
 /// El llamador decide explícitamente cuándo activar la cuenta. TG_DIRECCION_SEIS sólo indica la salida.
 /// Al cancelar este futuro se descartan las tareas y los identificadores quedan en el registro.
 /// Calcula lo que haría ahora con los precios de verdad y lo enseña junto al libro de Testnet. No lleva
 /// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
-/// que abriría sin nada en la mano.
-pub async fn mirar(seis: &Seis, bolsa: bool, parejas: f64) -> Resultado<()> {
+/// que abriría sin nada en la mano. `aprendido`, como en [`Configuracion`].
+pub async fn mirar(
+    seis: &Seis,
+    bolsa: bool,
+    parejas: f64,
+    aprendido: Option<&Arc<Aprendido>>,
+) -> Resultado<()> {
     reparto::inicializar()?;
     // Sólo piden datos públicos
     let mut b = Testnet::nueva("ninguna", "ninguna")?;
@@ -2908,7 +2932,7 @@ pub async fn mirar(seis: &Seis, bolsa: bool, parejas: f64) -> Resultado<()> {
     let (monedas, de_bolsa) = b.en_dos()?;
     let recetas = [
         (monedas, Receta::Seis(Arc::new(seis.clone()), parejas)),
-        (de_bolsa, Receta::Bolsa(1.0)),
+        (de_bolsa, Receta::Bolsa(1.0, aprendido.cloned())),
     ];
     for (b, receta) in recetas.into_iter().take(1 + usize::from(bolsa)) {
         b.datos(Dato::Hora).await?;
@@ -3015,7 +3039,7 @@ pub async fn ejecutar(
     let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
-        let receta = Receta::Bolsa(tamano);
+        let receta = Receta::Bolsa(tamano, config.aprendido.cloned());
         let fin = llevar(bolsa, receta, suyo, reanuda, otra).await;
         if let Err(e) = &fin {
             eprintln!("BOLSA parada, la cartera sigue: {e}");
@@ -3685,6 +3709,20 @@ mod pruebas {
         };
         assert_eq!(pone(&objetivo()), 0);
         assert_eq!(pone(&de_bolsa(objetivo().pesos)), 1);
+    }
+
+    /// El caso que debe fallar: otro archivo con el mismo nombre, uno sin huella o uno a medias.
+    #[test]
+    fn lo_aprendido_tiene_que_ser_lo_firmado() {
+        let ruta = std::env::temp_dir().join(format!("aprendido_{}.bin", std::process::id()));
+        std::fs::write(&ruta, b"BOLSA1").unwrap();
+        let dice = |firmada: &str| aprendido(&ruta, firmada).unwrap_err();
+        let suya = crate::model_manifest::sha256_hex(b"BOLSA1");
+        let (otra, ninguna, a_medias) = (dice("ab"), dice(""), dice(&suya));
+        std::fs::remove_file(&ruta).unwrap();
+        assert!(otra.contains("no es lo firmado") && ninguna.contains("no es lo firmado"));
+        assert!(a_medias.contains("dañado"));
+        assert!(aprendido(&ruta, &suya).is_err());
     }
 
     #[test]

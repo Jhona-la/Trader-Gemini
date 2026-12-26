@@ -81,6 +81,7 @@ pub(super) struct Vivo {
     foto: regla::Foto,
     /// El capital que se pone, en veces la cuenta.
     veces: f64,
+    sabe: Option<Arc<regla::Aprendido>>,
     /// En el orden de la foto.
     nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -134,7 +135,7 @@ impl Vivo {
             })
             .collect();
         let pesos = (self.foto)
-            .pesos(&vistos, &lleva, &llega, tope)
+            .pesos(&vistos, &lleva, &llega, tope, self.sabe.as_deref())
             .ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
@@ -225,6 +226,7 @@ pub(super) async fn calcular(
     reglas: &Mapa<Reglas>,
     ultima: u64,
     veces: f64,
+    sabe: Option<Arc<regla::Aprendido>>,
     cuenta: &Cuenta,
     memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
@@ -297,6 +299,7 @@ pub(super) async fn calcular(
     let vivo = Vivo {
         foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
         veces,
+        sabe,
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         minuto: ahora / MINUTO_MS,
     };
@@ -449,7 +452,7 @@ mod pruebas {
         reglas.retain(|s, _| s[1..3].parse::<usize>().unwrap() < 10);
         let (nada, mut memoria) = (de_sobra(), Memoria::default());
         let hora = |b: &Feria| corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 1.0, None, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [HORAS; TODOS]);
@@ -467,13 +470,13 @@ mod pruebas {
             ..Default::default()
         };
         let mut otra = ya_vistos(&memoria);
-        let sigue = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
+        let sigue = calcular(&b, &reglas, hora(&b), 1.0, None, &nada, &mut memoria)
             .await
             .unwrap();
         assert_eq!(*b.pedidas.lock().unwrap(), [1; TODOS]);
         assert!(memoria.vistos.len() == 2 && memoria.vistos[1].1.len() == TODOS);
         // Lo mismo que si lo pidiera todo de nuevo
-        let nueva = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut otra)
+        let nueva = calcular(&b, &reglas, hora(&b), 1.0, None, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(sigue.pesos, nueva.pesos);
@@ -489,7 +492,7 @@ mod pruebas {
         let precios = b.datos(Dato::Precios).await.unwrap();
         o.al_minuto(&precios, b.ahora(), &nada, &reglas, &mut memoria);
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
-        let nueva = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut otra)
+        let nueva = calcular(&b, &reglas, hora(&b), 1.0, None, &nada, &mut otra)
             .await
             .unwrap();
         assert_eq!(o.pesos, nueva.pesos);
@@ -533,6 +536,21 @@ mod pruebas {
             let otros = con(&cargada(veces), &precios);
             assert!(compra[1..].iter().all(|(s, _)| lleva(&otros, s)));
             assert_eq!(lleva(&otros, compra[0].0), entra);
+        }
+        // El que está puesto y esta vez no trae precio cuenta como lo suyo, un 5 %: con el 24 % de los demás, tampoco se abre
+        let (ultimo, suman) = compra[1..].split_last().unwrap();
+        let mut sin_el = precios.clone();
+        (sin_el.as_array_mut().unwrap()).retain(|v| v["symbol"] != **ultimo.0);
+        for esta in [false, true] {
+            let mut casi = de_sobra();
+            for (s, (_, precio)) in suman {
+                let q = 0.24 / suman.len() as f64 * 1e5 / precio;
+                casi.posiciones.insert((*s).clone(), q);
+            }
+            if esta {
+                casi.posiciones.insert(ultimo.0.clone(), 1.0);
+            }
+            assert_eq!(lleva(&con(&casi, &sin_el), compra[0].0), !esta);
         }
         // Uno del que esta vez no llega el precio no sale, y los demás siguen
         let mut faltan = precios.clone();
@@ -602,24 +620,40 @@ mod pruebas {
         // En la primera hora de cierre ya se opera
         b.ahora
             .store(T - 11 * HORA_MS + 10 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut Memoria::default())
-            .await
-            .unwrap();
+        let o = calcular(
+            &b,
+            &reglas,
+            hora(&b),
+            1.0,
+            None,
+            &nada,
+            &mut Memoria::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(o.pesos.len(), 9);
 
         // Y en la última se sigue decidiendo cada minuto
         b.ahora
             .store(T + 36 * HORA_MS + 59 * MINUTO_MS, Ordering::Relaxed);
-        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut Memoria::default())
-            .await
-            .unwrap();
+        let o = calcular(
+            &b,
+            &reglas,
+            hora(&b),
+            1.0,
+            None,
+            &nada,
+            &mut Memoria::default(),
+        )
+        .await
+        .unwrap();
         // El que es de materias primas y el de divisas ya no están: han vuelto antes
         assert!(o.pesos.len() == 7 && o.abre(b.ahora() / MINUTO_MS));
 
         // Abierta la bolsa no se quiere ninguno ni se pide nada
         b.ahora.store(T + 37 * HORA_MS, Ordering::Relaxed);
         b.pedidas.lock().unwrap().clear();
-        let o = calcular(&b, &reglas, hora(&b), 1.0, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, hora(&b), 1.0, None, &nada, &mut memoria)
             .await
             .unwrap();
         assert!(o.bolsa && o.pesos.is_empty());
@@ -739,7 +773,7 @@ mod pruebas {
             ..Default::default()
         };
         let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
-        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(1.0), registro, config).await;
+        let fin = vigilar(Arc::clone(&b), Receta::Bolsa(1.0, None), registro, config).await;
         std::fs::remove_dir_all(&carpeta).unwrap();
         fin.unwrap();
         b
@@ -905,6 +939,7 @@ mod pruebas {
                 &reglas,
                 ultima,
                 1.0,
+                None,
                 &de_sobra(),
                 &mut Memoria::default(),
             )
@@ -917,13 +952,38 @@ mod pruebas {
         }
     }
 
+    /// El caso que debe fallar: que lo aprendido mande al empezar la hora y el resto de los minutos siga la fórmula.
+    #[tokio::test]
+    async fn lo_aprendido_manda_a_la_hora_y_en_cada_minuto() {
+        let b = feria(None);
+        let (reglas, nada) = (catalogo(&info()).unwrap(), de_sobra());
+        let ultima = corte_cada(HORA_MS, b.ahora());
+        // Un árbol de una sola hoja, que no espera que vuelva nada: con él no se abre ninguno
+        let mut hoja = [0; 52];
+        hoja[..6].copy_from_slice(b"BOLSA1");
+        (hoja[8], hoja[28], hoja[32], hoja[36]) = (12, 1, 1, 255);
+        let sabe = Arc::new(regla::Aprendido::lee(&hoja).unwrap());
+        for (sabe, abre) in [(Some(sabe), false), (None, true)] {
+            let mut memoria = Memoria::default();
+            let mut o = calcular(&b, &reglas, ultima, 1.0, sabe, &nada, &mut memoria)
+                .await
+                .unwrap();
+            let abren = |o: &Objetivo| o.pesos.values().any(|p| p.0 != 0.0);
+            assert!(!o.pesos.is_empty() && abren(&o) == abre);
+            let precios = b.datos(Dato::Precios).await.unwrap();
+            let luego = b.ahora() + MINUTO_MS;
+            o.al_minuto(&precios, luego, &nada, &reglas, &mut memoria);
+            assert!(!o.pesos.is_empty() && abren(&o) == abre);
+        }
+    }
+
     #[tokio::test]
     async fn uno_roto_se_queda_fuera() {
         let b = feria(Some(4));
         let reglas = catalogo(&info()).unwrap();
         let (nada, mut memoria) = (de_sobra(), Memoria::default());
         let ultima = corte_cada(HORA_MS, b.ahora());
-        let o = calcular(&b, &reglas, ultima, 1.0, &nada, &mut memoria)
+        let o = calcular(&b, &reglas, ultima, 1.0, None, &nada, &mut memoria)
             .await
             .unwrap();
         assert!(!o.pesos.contains_key("C04USDT") && o.pesos.len() == TODOS - 2);

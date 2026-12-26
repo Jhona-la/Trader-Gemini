@@ -10,6 +10,7 @@
 //! Sin memoria: la forma sale entera de las últimas [`HORAS`] velas cerradas, así que un reinicio no la
 //! cambia. Sólo calcula cuánto debe haber de cada moneda; no manda órdenes.
 
+use crate::bosque::{Bosque, Lector};
 use crate::plazas::{self, Plaza, Vela};
 use crate::seis_red::Redes;
 
@@ -373,23 +374,11 @@ fn foto(series: &[Serie], plazas: &[Plaza; PLAZAS], atras: usize) -> Foto {
     Foto { dentro }
 }
 
-/// Un nodo: si `medida` es [`HOJA`] vale `valor`; si no, a `menor` cuando no pasa de `corte`.
-#[derive(Clone, Copy, Debug)]
-struct Nodo {
-    medida: u8,
-    corte: f32,
-    valor: f32,
-    menor: u16,
-    mayor: u16,
-}
-const HOJA: u8 = u8::MAX;
-
 #[derive(Clone, Debug)]
 struct Plazo {
     decisiones: usize,
     lineal: [f64; MEDIDAS + 1],
-    base: f64,
-    arboles: Vec<Vec<Nodo>>,
+    bosque: Bosque,
     redes: Option<Redes>,
 }
 
@@ -398,26 +387,13 @@ impl Plazo {
     fn notas(&self, dentro: &[(usize, f64, [f64; MEDIDAS])]) -> Vec<Vec<f64>> {
         let una =
             |nota: &dyn Fn(&[f64; MEDIDAS]) -> f64| dentro.iter().map(|d| nota(&d.2)).collect();
-        let mut notas = vec![una(&|x| self.recta(x)), una(&|x| self.bosque(x))];
+        let mut notas = vec![una(&|x| self.recta(x)), una(&|x| self.bosque.nota(x))];
         notas.extend(self.redes.as_ref().map(|r| una(&|x| r.nota(x))));
         notas
     }
 
     fn recta(&self, x: &[f64; MEDIDAS]) -> f64 {
         x.iter().zip(&self.lineal).map(|(a, b)| a * b).sum::<f64>() + self.lineal[MEDIDAS]
-    }
-
-    fn bosque(&self, x: &[f64; MEDIDAS]) -> f64 {
-        let hoja = |a: &Vec<Nodo>| {
-            let mut n = a[0];
-            while n.medida != HOJA {
-                // aprendió con números de 32 bits, y muchos cortes caen justo en un dato
-                let va = x[usize::from(n.medida)] as f32 <= n.corte;
-                n = a[usize::from(if va { n.menor } else { n.mayor })];
-            }
-            f64::from(n.valor)
-        };
-        self.base + self.arboles.iter().map(hoja).sum::<f64>()
     }
 }
 
@@ -434,32 +410,6 @@ pub struct Nota {
 #[derive(Clone, Debug)]
 pub struct Seis {
     plazos: Vec<Plazo>,
-}
-
-/// Lee números seguidos de un archivo.
-struct Lector<'a>(&'a [u8]);
-impl Lector<'_> {
-    fn trae<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (a, b) = self.0.split_first_chunk::<N>()?;
-        self.0 = b;
-        Some(*a)
-    }
-    fn u32(&mut self) -> Option<usize> {
-        self.trae().map(|b| u32::from_le_bytes(b) as usize)
-    }
-    fn f64(&mut self) -> Option<f64> {
-        self.trae()
-            .map(f64::from_le_bytes)
-            .filter(|x| x.is_finite())
-    }
-    fn f32(&mut self) -> Option<f32> {
-        self.trae()
-            .map(f32::from_le_bytes)
-            .filter(|x| x.is_finite())
-    }
-    fn u16(&mut self) -> Option<u16> {
-        self.trae().map(u16::from_le_bytes)
-    }
 }
 
 impl Seis {
@@ -483,38 +433,7 @@ impl Seis {
             for x in &mut lineal {
                 *x = l.f64()?;
             }
-            let (base, cuantos) = (l.f64()?, l.u32()?);
-            let mut arboles = Vec::new();
-            for _ in 0..cuantos {
-                let n = l.u32()?;
-                let mut a = Vec::new();
-                for i in 0..n {
-                    let nodo = Nodo {
-                        medida: l.trae::<4>()?[0],
-                        corte: l.f32()?,
-                        valor: l.f32()?,
-                        menor: l.u16()?,
-                        mayor: l.u16()?,
-                    };
-                    // los hijos van siempre detrás: así ningún recorrido da vueltas
-                    let bien = nodo.medida == HOJA
-                        || usize::from(nodo.medida) < MEDIDAS
-                            && [nodo.menor, nodo.mayor]
-                                .iter()
-                                .all(|h| (i + 1..n).contains(&usize::from(*h)));
-                    if !bien {
-                        return None;
-                    }
-                    a.push(nodo);
-                }
-                if a.is_empty() {
-                    return None;
-                }
-                arboles.push(a);
-            }
-            if arboles.is_empty() {
-                return None;
-            }
+            let bosque = Bosque::lee(&mut l, MEDIDAS)?;
             let redes = match con_redes {
                 true => Some(Redes::lee(|| l.f32())?),
                 false => None,
@@ -522,8 +441,7 @@ impl Seis {
             plazos.push(Plazo {
                 decisiones: horas / PASO,
                 lineal,
-                base,
-                arboles,
+                bosque,
                 redes,
             });
         }
@@ -712,6 +630,7 @@ pub fn con_banda(actual: &[f64], objetivo: &[f64], costes: &[f64]) -> Option<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bosque::HOJA;
 
     const N: usize = 24;
     type Mercado = Vec<[Vec<f64>; 8]>;
