@@ -678,6 +678,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             en_uno: std::env::var("TG_CARTERA_BOLSA_EN_UNO")
                 .ok()
                 .map(|x| x.parse().unwrap()),
+            quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");

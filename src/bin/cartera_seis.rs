@@ -10,7 +10,8 @@
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
-//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo.
+//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo:
+//! hasta 10 con TG_CARTERA_BOLSA_EN_UNO.
 //! TG_CARTERA_BOLSA_APRENDIDO es el archivo con lo aprendido de los cierres pasados (PREREGISTRO_APRENDER_CON_SITIOS.md) y
 //! TG_CARTERA_BOLSA_APRENDIDO_SHA256 su huella: si no es ésa, o si falta una de las dos, no arranca. Sin ninguna, van
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
@@ -19,6 +20,8 @@
 //! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió.
 //! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 0.6: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
 //! pasar de esa parte de la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
+//! se parten o se juntan esos días.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
 //! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
@@ -72,6 +75,7 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_SEMANA_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
+    let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
     let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
     let velas = velas.as_deref().map(Path::new);
     if let [modelos, orden] = args.as_slice() {
@@ -125,6 +129,7 @@ fn arrancar() -> Result<(), String> {
         cada_bolsa,
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        quita_bolsa: quita.as_deref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,

@@ -96,6 +96,8 @@ pub(super) struct Ajustes {
     /// Lo más que se pone en un contrato, en partes de la cuenta. Con ello cada uno lleva lo suyo, según lo que quitaría su
     /// peor salto. Sin ello, todos lo mismo: lo que dice [`tope`].
     pub(super) en_uno: Option<f64>,
+    /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
+    pub(super) quita: BTreeSet<String>,
 }
 
 impl Ajustes {
@@ -121,6 +123,7 @@ impl Default for Ajustes {
             cada: MINUTO_MS,
             cada_semana: MINUTO_MS,
             en_uno: None,
+            quita: BTreeSet::new(),
         }
     }
 }
@@ -427,6 +430,7 @@ pub(super) async fn calcular(
                 dinero: &v.dinero,
                 // Al que ya se lleva no se le echa una hora entera porque en este momento no se vea bien su libro
                 se_opera: cotiza
+                    && !ajustes.quita.contains(*s)
                     && !(cerrada && han_vuelto.contains(s.as_str()))
                     && (cuenta.posiciones.contains_key(*s)
                         || libros.get(*s).is_some_and(|l| l.creible(real))),
@@ -472,6 +476,7 @@ mod pruebas {
         cada: MINUTO_MS,
         cada_semana: MINUTO_MS,
         en_uno: None,
+        quita: BTreeSet::new(),
     };
 
     fn contrato(i: usize) -> Value {
@@ -647,6 +652,27 @@ mod pruebas {
         // Los diez, menos el que en Testnet vale otra cosa. También los que ahora no se quieren
         assert_eq!(o.pesos.len(), 9);
         assert!(o.pesos.keys().all(|s| reglas.contains_key(s)) && !o.pesos.contains_key("C03USDT"));
+        // El que se quita no se quiere, aunque se lleve
+        let sin_el = Ajustes {
+            quita: BTreeSet::from(["C05USDT".into()]),
+            ..SIEMPRE
+        };
+        let hay = Cuenta {
+            posiciones: Mapa::from([("C05USDT".into(), 1.0)]),
+            ..de_sobra()
+        };
+        let sin_el = calcular(
+            &b,
+            &reglas,
+            hora(&b),
+            &sin_el,
+            &hay,
+            &mut Memoria::default(),
+        )
+        .await;
+        let sin_el = sin_el.unwrap().pesos;
+        assert!(o.pesos.contains_key("C05USDT") && !sin_el.contains_key("C05USDT"));
+        b.pedidas.lock().unwrap().clear();
         // Si ya se lleva, sigue contando
         let suyo = Cuenta {
             posiciones: Mapa::from([("C03USDT".into(), 1.0)]),

@@ -136,6 +136,8 @@ pub struct Configuracion<'a> {
     /// de 0,05 a 0,6. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo
     /// mismo.
     pub en_uno: Option<f64>,
+    /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
+    pub quita_bolsa: Option<&'a str>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -161,6 +163,7 @@ impl Default for Configuracion<'_> {
             cada_bolsa: None,
             cada_semana: None,
             en_uno: None,
+            quita_bolsa: None,
             parejas: 0.0,
             velas: None,
         }
@@ -175,8 +178,10 @@ impl Configuracion<'_> {
         if !(1.0..=5.0).contains(&self.tamano) {
             return Err("el tamaño va de 1 a 5".into());
         }
-        if !(1.0..=8.0).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
-            return Err("el de los contratos de bolsa va de 1 a 8".into());
+        // Con más de ocho, sólo si a cada contrato se le mira el salto
+        let hasta = if self.en_uno.is_some() { 10.0 } else { 8.0 };
+        if !(1.0..=hasta).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
+            return Err(format!("el de los contratos de bolsa va de 1 a {hasta}"));
         }
         ritmo(self.cada_bolsa)?;
         ritmo(self.cada_semana)?;
@@ -220,6 +225,21 @@ fn ritmo(segundos: Option<u64>) -> Resultado<u64> {
     }
 }
 
+/// Contratos separados por comas. Uno mal escrito no quitaría nada, así que no se admite.
+fn lista(texto: &str) -> Resultado<BTreeSet<String>> {
+    let bien = |s: &str| {
+        let letra = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+        s.strip_suffix("USDT").is_some_and(|s| !s.is_empty()) && s.chars().all(letra)
+    };
+    let partes = texto.split(',').map(str::trim).filter(|s| !s.is_empty());
+    partes
+        .map(|s| match bien(s) {
+            true => Ok(s.to_owned()),
+            false => Err(format!("«{s}» no es un contrato en USDT")),
+        })
+        .collect()
+}
+
 /// Con qué se llevan los contratos de bolsa en esta corrida.
 fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
     Ok(cerrada::Ajustes {
@@ -229,6 +249,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada: ritmo(config.cada_bolsa)?,
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
+        quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
     })
 }
 
@@ -3237,6 +3258,9 @@ pub async fn ejecutar(
     if let Some(x) = ajustes.en_uno {
         println!("BOLSA EN UNO {x}: cada contrato, lo suyo");
     }
+    if !ajustes.quita.is_empty() {
+        println!("BOLSA SIN {:?}", ajustes.quita);
+    }
     let otra = Configuracion {
         estado: &estado,
         tamano: ajustes.veces,
@@ -4475,6 +4499,38 @@ mod pruebas {
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), vale, "cada {cada}");
+        }
+        // Con cada uno a lo suyo cabe hasta diez, y en uno se pone de un 5 a un 60 % de la cuenta
+        for (en_uno, veces, vale) in [
+            (Some(0.56), 10.0, true),
+            (None, 10.0, false),
+            (Some(0.56), 10.1, false),
+            (Some(0.04), 7.0, false),
+            (Some(0.61), 7.0, false),
+            (Some(f64::NAN), 7.0, false),
+        ] {
+            let c = Configuracion {
+                tamano_bolsa: Some(veces),
+                en_uno,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "{en_uno:?} {veces}");
+            assert_eq!(ajustes(&c).unwrap().en_uno.is_some(), en_uno.is_some());
+        }
+        // El que se deja fuera se escribe entero, o no se arranca
+        let quita = |quita_bolsa| {
+            let c = Configuracion {
+                quita_bolsa,
+                ..Default::default()
+            };
+            ajustes(&c).map(|a| a.quita.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(quita(None).unwrap(), "");
+        assert_eq!(quita(Some("")).unwrap(), "");
+        let dos = quita(Some("SAMSUNGUSDT, BITOUSDT,")).unwrap();
+        assert_eq!(dos, "BITOUSDT SAMSUNGUSDT");
+        for mal in ["BITO", "bitousdt", "USDT", "BITOUSDT;X", "BITO USDT"] {
+            assert!(quita(Some(mal)).is_err(), "{mal}");
         }
         // Lo de esta noche cabe; todo al máximo son 20 veces el capital, y no
         for (tamano, de_bolsa, parejas, vale) in [
