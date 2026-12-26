@@ -132,6 +132,10 @@ pub struct Configuracion<'a> {
     pub cada_bolsa: Option<u64>,
     /// Lo mismo, con la bolsa abierta.
     pub cada_semana: Option<u64>,
+    /// Cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, y ninguno más de esta parte de la cuenta,
+    /// de 0,05 a 0,6. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo
+    /// mismo.
+    pub en_uno: Option<f64>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -156,6 +160,7 @@ impl Default for Configuracion<'_> {
             semana: None,
             cada_bolsa: None,
             cada_semana: None,
+            en_uno: None,
             parejas: 0.0,
             velas: None,
         }
@@ -175,6 +180,9 @@ impl Configuracion<'_> {
         }
         ritmo(self.cada_bolsa)?;
         ritmo(self.cada_semana)?;
+        if self.en_uno.is_some_and(|x| !(0.05..=0.6).contains(&x)) {
+            return Err("en un contrato de bolsa se pone de 0,05 a 0,6 de la cuenta".into());
+        }
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
         }
@@ -220,6 +228,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         semana: config.semana.cloned(),
         cada: ritmo(config.cada_bolsa)?,
         cada_semana: ritmo(config.cada_semana)?,
+        en_uno: config.en_uno,
     })
 }
 
@@ -760,6 +769,8 @@ struct Objetivo {
     parejas: Vec<gemelos::Pareja>,
     /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
+    /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
+    gana: Mapa<f64>,
     /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
     recoge: bool,
 }
@@ -792,7 +803,7 @@ impl Objetivo {
     ) {
         let Some(v) = &mut self.vivo else { return };
         match v.pesos(mirada, ahora, cuenta, reglas, memoria) {
-            Ok(pesos) => (self.pesos, v.mirado) = (pesos, ahora),
+            Ok(q) => (self.pesos, self.gana, v.mirado) = (q.pesos, q.gana, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
         }
     }
@@ -1535,6 +1546,15 @@ impl Ronda {
             let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
+        }
+    }
+
+    /// Lo que se lleva y no hay que tocar espera en el libro a venderse con esta ganancia. Va después de [`Ronda::mueve`].
+    fn espera_ganar(&mut self, gana: &Mapa<f64>) {
+        for (i, s) in self.nombres.iter().enumerate() {
+            if let Some(aparte) = gana.get(s) {
+                self.mesa.gana(i, *aparte);
+            }
         }
     }
 
@@ -2965,6 +2985,7 @@ impl Motor {
                                 let capital = reparto::parte_cartera(c.patrimonio);
                                 let abre = o.abre(ahora);
                                 r.mueve(&o.pesos, capital * self.tamano, abre);
+                                r.espera_ganar(&o.gana);
                             }
                             self.ronda = Some(r);
                         }
@@ -3213,6 +3234,9 @@ pub async fn ejecutar(
         });
     let ajustes = ajustes(&config)?;
     println!("BOLSA CADA {} s", ajustes.cada / 1_000);
+    if let Some(x) = ajustes.en_uno {
+        println!("BOLSA EN UNO {x}: cada contrato, lo suyo");
+    }
     let otra = Configuracion {
         estado: &estado,
         tamano: ajustes.veces,
@@ -3565,6 +3589,7 @@ async fn vigilar<B: Bolsa>(
             {
                 let capital = reparto::parte_cartera(c.patrimonio);
                 r.mueve(&o.pesos, capital * motor.tamano, abre);
+                r.espera_ganar(&o.gana);
                 metas = va;
             }
         }

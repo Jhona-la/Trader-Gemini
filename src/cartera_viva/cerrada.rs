@@ -7,7 +7,7 @@ use super::*;
 use futures_util::future::join_all;
 pub(super) use regla::ORDEN;
 use strategy_core::bolsa_abierta;
-use strategy_core::bolsa_cerrada::{self as regla, HORAS};
+use strategy_core::bolsa_cerrada::{self as regla, Reparto, HORAS};
 
 /// Los precios que se van mirando se guardan este rato, aunque cambie la hora. Con las velas de una hora solas se gana un
 /// 3 % menos.
@@ -76,6 +76,8 @@ pub(super) struct Memoria {
     vistos: Vec<(u64, Mapa<f64>)>,
     /// Con la bolsa abierta, los dos últimos días de cada uno y de su acción.
     minutero: Minutero,
+    /// De los que se llevan, si comprado y desde cuándo se ve.
+    pub(super) desde: Mapa<(bool, u64)>,
 }
 
 /// Con qué se llevan los contratos de bolsa.
@@ -91,6 +93,23 @@ pub(super) struct Ajustes {
     pub(super) cada: u64,
     /// Lo mismo, con la bolsa abierta.
     pub(super) cada_semana: u64,
+    /// Lo más que se pone en un contrato, en partes de la cuenta. Con ello cada uno lleva lo suyo, según lo que quitaría su
+    /// peor salto. Sin ello, todos lo mismo: lo que dice [`tope`].
+    pub(super) en_uno: Option<f64>,
+}
+
+impl Ajustes {
+    /// Con qué se reparte si cada uno lleva lo suyo. Con mil dólares o más se cambia menos de contrato: la orden ya no cabe
+    /// entera en lo que se negocia. Cuentas: CUANTO_PONER_20261226.md.
+    fn reparto(&self, cuenta: f64) -> Option<Reparto> {
+        self.en_uno.map(|en_uno| Reparto {
+            cuenta,
+            veces: self.veces,
+            margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
+            exige: 0.0,
+            en_uno,
+        })
+    }
 }
 
 impl Default for Ajustes {
@@ -101,6 +120,7 @@ impl Default for Ajustes {
             semana: None,
             cada: MINUTO_MS,
             cada_semana: MINUTO_MS,
+            en_uno: None,
         }
     }
 }
@@ -109,6 +129,14 @@ impl Default for Ajustes {
 enum Regla {
     Cerrada(regla::Foto),
     Abierta(bolsa_abierta::Dia, Arc<bolsa_abierta::Aprendido>),
+}
+
+/// Lo que se quiere de cada contrato: la parte del total y el precio con el que se decidió, y de los que ya se llevan, a qué
+/// distancia del medio se venden con ganancia, en tanto por uno.
+#[derive(Default)]
+pub(super) struct Quieren {
+    pub(super) pesos: Mapa<(f64, f64)>,
+    pub(super) gana: Mapa<f64>,
 }
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
@@ -150,7 +178,7 @@ impl Vivo {
         cuenta: &Cuenta,
         reglas: &Mapa<Reglas>,
         memoria: &mut Memoria,
-    ) -> Resultado<Mapa<(f64, f64)>> {
+    ) -> Resultado<Quieren> {
         let valen: Mapa<f64> = (filas(&mirada.precios)?.iter())
             .filter_map(|v| Some((v["symbol"].as_str()?.to_owned(), numero(&v["price"]).ok()?)))
             .filter(|(s, _)| self.nombres.binary_search(s).is_ok())
@@ -162,20 +190,36 @@ impl Vivo {
         };
         let precios = en_orden(&valen);
         let tope = tope(self.ajustes.veces);
-        let total = reparto::parte_cartera(cuenta.patrimonio) * self.ajustes.veces;
-        let llega: Vec<_> = (self.nombres.iter().zip(&precios))
-            .map(|(s, precio)| {
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let total = capital * self.ajustes.veces;
+        let reparte = self.ajustes.reparto(capital);
+        // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
+        let topes = match (&reparte, &self.regla) {
+            (None, _) => vec![tope; self.nombres.len()],
+            (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
+            (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
+        };
+        let llega: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
+            .map(|((s, precio), tope)| {
                 (reglas.get(s)).is_some_and(|r| al_lote(r.limite, total * tope, *precio) > 0.0)
             })
             .collect();
-        let lleva: Vec<_> = (self.nombres.iter().zip(&precios))
-            .map(|(s, precio)| match cuenta.posiciones.get(s) {
+        let lleva: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
+            .map(|((s, precio), tope)| match cuenta.posiciones.get(s) {
                 Some(q) if precio.is_finite() => q * precio / total,
                 // Sin precio este minuto, como si llevara lo suyo
-                Some(q) => q.signum() * tope,
-                None => 0.0,
+                Some(q) if tope.is_finite() => q.signum() * tope,
+                _ => 0.0,
             })
             .collect();
+        let desde = &mut memoria.desde;
+        desde.retain(|s, (comprado, _)| {
+            (cuenta.posiciones.get(s)).is_some_and(|q| (*q > 0.0) == *comprado)
+        });
+        for (s, q) in &cuenta.posiciones {
+            desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
+        }
+        let mut gana = Mapa::new();
         let pesos = match &self.regla {
             Regla::Cerrada(foto) => {
                 let vistos = &mut memoria.vistos;
@@ -187,19 +231,43 @@ impl Vivo {
                         precios: en_orden(m),
                     })
                     .collect();
-                foto.pesos(&vistos, &lleva, &llega, tope, self.ajustes.sabe.as_deref())
+                let sabe = self.ajustes.sabe.as_deref();
+                match &reparte {
+                    None => foto.pesos(&vistos, &lleva, &llega, tope, sabe),
+                    Some(r) => foto.pesos_por_riesgo(&vistos, &lleva, &llega, r, sabe),
+                }
             }
             Regla::Abierta(dia, sabe) => {
                 let minutero = &mut memoria.minutero;
                 let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
-                dia.pesos(&notas, ahora, &lleva, &llega, tope)
+                match &reparte {
+                    None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
+                    Some(r) => {
+                        // La primera vez que se ve ya hace una decisión que entró
+                        let hace = bolsa_abierta::AGUANTA_MS - self.ajustes.cada_semana;
+                        let viejo = |s| {
+                            (desde.get(s)).is_some_and(|(_, t)| ahora.saturating_sub(*t) >= hace)
+                        };
+                        let viejos: Vec<_> = self.nombres.iter().map(viejo).collect();
+                        let quiero =
+                            dia.pesos_por_riesgo(&notas, ahora, &lleva, &llega, &viejos, r);
+                        quiero.map(|q| {
+                            gana = (self.nombres.iter().zip(&q))
+                                .filter(|(_, q)| q.gana > 0.0)
+                                .map(|(s, q)| (s.clone(), q.gana))
+                                .collect();
+                            q.iter().map(|q| q.peso).collect()
+                        })
+                    }
+                }
             }
         }
         .ok_or("contratos insuficientes")?;
-        Ok((self.nombres.iter().zip(pesos).zip(precios))
+        let pesos = (self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
-            .collect())
+            .collect();
+        Ok(Quieren { pesos, gana })
     }
 }
 
@@ -377,7 +445,10 @@ pub(super) async fn calcular(
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: ahora,
     };
-    o.pesos = vivo.pesos(&mirada, ahora, cuenta, reglas, memoria)?;
+    Quieren {
+        pesos: o.pesos,
+        gana: o.gana,
+    } = vivo.pesos(&mirada, ahora, cuenta, reglas, memoria)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -400,6 +471,7 @@ mod pruebas {
         semana: None,
         cada: MINUTO_MS,
         cada_semana: MINUTO_MS,
+        en_uno: None,
     };
 
     fn contrato(i: usize) -> Value {
@@ -525,6 +597,41 @@ mod pruebas {
         assert_eq!(contratos(&info()).unwrap().len(), TODOS + 2);
     }
 
+    /// El caso que debe fallar: que por ir cada uno a lo suyo uno pase de su tope, o todos juntos del total.
+    #[tokio::test]
+    async fn con_la_bolsa_cerrada_cada_uno_puede_llevar_lo_suyo() {
+        let b = feria(None);
+        let reglas = catalogo(&info()).unwrap();
+        let hora = corte_cada(HORA_MS, b.ahora());
+        let lo_suyo = |en_uno| Ajustes {
+            veces: 7.0,
+            en_uno,
+            ..SIEMPRE
+        };
+        let mut salen = Vec::new();
+        for en_uno in [None, Some(0.56), Some(0.05)] {
+            let mut memoria = Memoria::default();
+            let cuenta = Cuenta {
+                patrimonio: 2e3,
+                ..Default::default()
+            };
+            let o = calcular(&b, &reglas, hora, &lo_suyo(en_uno), &cuenta, &mut memoria).await;
+            let o = o.unwrap();
+            assert!(
+                o.gana.is_empty(),
+                "con la bolsa cerrada no se espera a ganar"
+            );
+            let mayor = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs()));
+            let suman: f64 = o.pesos.values().map(|p| p.0.abs()).sum();
+            assert!(suman <= 1.0 + 1e-9 && suman > 0.0);
+            salen.push(mayor * 7.0);
+        }
+        // Se mueven poco menos de un uno por ciento por hora: su peor salto se lleva el 9 % con algo menos de la mitad de la cuenta
+        assert!((salen[0] - 0.16).abs() < 1e-9);
+        assert!((0.35..0.56).contains(&salen[1]), "{}", salen[1]);
+        assert!((salen[2] - 0.05).abs() < 1e-9);
+    }
+
     #[tokio::test]
     async fn con_la_bolsa_cerrada_pesa_y_solo_pide_lo_nuevo() {
         let b = feria(None);
@@ -597,7 +704,7 @@ mod pruebas {
             let mut otra = ya_vistos(&memoria);
             let mirada = Mirada::solo(precios.clone());
             let p = vivo.pesos(&mirada, b.ahora() + 1, cuenta, &reglas, &mut otra);
-            p.unwrap()
+            p.unwrap().pesos
         };
         let lleva = |p: &Mapa<(f64, f64)>, s: &String| p.get(s).is_some_and(|p| p.0 != 0.0);
         let otros = con(&hay, &precios);

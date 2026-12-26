@@ -6,7 +6,8 @@
 //! Con TG_SIMULA_IDEAL=1 todo se llena al momento, a mitad del libro y gratis: lo que falta hasta ahí es lo que cuesta operar.
 //!
 //! Con TG_SIMULA_BOLSA=1 opera los contratos de bolsa que traiga la CARPETA, con la bolsa cerrada, y no pide modelos.
-//! Entiende TG_CARTERA_BOLSA_APRENDIDO, su huella, TG_CARTERA_BOLSA_CADA y TG_CARTERA_RECOGE, como el programa.
+//! Entiende TG_CARTERA_BOLSA_APRENDIDO, su huella, TG_CARTERA_BOLSA_CADA, TG_CARTERA_BOLSA_EN_UNO y TG_CARTERA_RECOGE, como
+//! el programa.
 //!
 //! Con TG_SIMULA_PAREJAS=N las N primeras monedas tienen además su otro contrato, con el mismo libro, y el de USDC cobra
 //! 4 puntos básicos más al día. TG_CARTERA_PAREJAS dice cuántas veces el capital se lleva en ellas.
@@ -674,6 +675,9 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
             cada_semana: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_SEMANA_CADA", 60))).unwrap(),
+            en_uno: std::env::var("TG_CARTERA_BOLSA_EN_UNO")
+                .ok()
+                .map(|x| x.parse().unwrap()),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");

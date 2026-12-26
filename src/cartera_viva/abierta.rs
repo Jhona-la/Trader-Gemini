@@ -519,6 +519,78 @@ mod pruebas {
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
     }
 
+    /// El que se compró espera a venderse más arriba, y a la hora se suelta si ya no promete. El caso que debe fallar: soltar
+    /// a la hora el que todavía promete.
+    #[tokio::test]
+    async fn entre_semana_cada_uno_lleva_lo_suyo_espera_ganar_y_a_la_hora_se_suelta() {
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (nada, mut memoria) = (de_sobra(), Memoria::default());
+        let ajustes = Ajustes {
+            veces: 7.0,
+            en_uno: Some(0.56),
+            ..con_semana()
+        };
+        let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &nada, &mut memoria).await;
+        let mut o = o.unwrap();
+        b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+        b.pasa(1);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        o.al_minuto(&mirada, b.ahora(), &nada, &reglas, &mut memoria);
+        // El mismo que se compraba y el mismo que se vendía, pero con lo suyo, y sin nada que vender todavía
+        let p = puestos(&o);
+        assert_eq!([p[0].0, p[1].0], ["C03USDT", "C04USDT"]);
+        assert!(p[0].1 > 0.0 && p[1].1 < 0.0 && o.gana.is_empty());
+        assert!(p
+            .iter()
+            .all(|(_, x)| x.abs() <= 0.56 / 7.0 + 1e-12 && x.abs() != 0.05));
+        // Ya se llevan esos dos, y uno que no promete nada
+        let precio = |s: &str| o.pesos[s].1;
+        let lleva = Cuenta {
+            posiciones: Mapa::from([
+                ("C03USDT".to_string(), 2e4 / precio("C03USDT")),
+                ("C04USDT".to_string(), -2e4 / precio("C04USDT")),
+                ("C07USDT".to_string(), 2e4 / precio("C07USDT")),
+            ]),
+            ..de_sobra()
+        };
+        let desde = b.ahora();
+        for minuto in 1..=62 {
+            b.pasa(1);
+            let mirada = Mirada::pide(&b, true).await.unwrap();
+            let Some(v) = &o.vivo else { panic!() };
+            let q = v
+                .pesos(&mirada, b.ahora(), &lleva, &reglas, &mut memoria)
+                .unwrap();
+            let gana = |s: &str| q.gana.get(s).copied().unwrap_or(0.0) * 1e4;
+            // El siete no se mueve de su índice: su nota es cero, ni a favor ni en contra, y no se suelta
+            assert!(q.pesos["C07USDT"].0 > 0.0 && (gana("C07USDT") - 10.0).abs() < 1e-6);
+            if minuto == 1 {
+                // Lo que se espera de ellos, dos veces, y diez puntos más
+                assert!(
+                    gana("C03USDT") > 20.0 && gana("C04USDT") > 20.0,
+                    "{:?}",
+                    q.gana
+                );
+                assert!((q.pesos["C03USDT"].0 - 2e4 / 7e5).abs() < 1e-3);
+            }
+        }
+        assert!(memoria.desde.len() == 3 && memoria.desde.values().all(|(_, t)| *t > desde));
+        // Si cambia de lado, vuelve a empezar a contar, y el que ya no está se olvida
+        let Some(v) = &o.vivo else { panic!() };
+        let gira = Cuenta {
+            posiciones: Mapa::from([("C03USDT".to_string(), -2.0)]),
+            ..de_sobra()
+        };
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        v.pesos(&mirada, b.ahora(), &gira, &reglas, &mut memoria)
+            .unwrap();
+        assert_eq!(
+            memoria.desde,
+            Mapa::from([("C03USDT".to_string(), (false, b.ahora()))])
+        );
+    }
+
     /// Decidiendo cada cuarto de minuto, el último minuto acaba ahora y el de antes, hace sesenta segundos. De cuando no se
     /// miraba se sabe lo del minuto en punto.
     #[tokio::test]
