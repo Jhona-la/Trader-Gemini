@@ -1762,7 +1762,8 @@ impl Peticion {
             Dato::Catalogo => (INFO, String::new(), 1, Critica),
             Dato::CatalogoReal => (INFO, String::new(), 1, Batch),
             Dato::Volumen => (VOLUMEN, String::new(), 40, Batch),
-            Dato::Precios => (PRECIOS, String::new(), 2, Lectura),
+            // Mientras se baja la historia, que es lo que llena el cupo, los de cada minuto tienen que pasar
+            Dato::Precios => (PRECIOS, String::new(), 2, Critica),
             Dato::Libros => (LIBROS, String::new(), 5, Lectura),
             Dato::Velas {
                 simbolo,
@@ -3643,25 +3644,33 @@ mod pruebas {
         pone(&pide(&mut r, 123), Lado::Venta, 0.06);
     }
 
-    /// El caso que debe fallar: el cierre se acaba, o los precios son viejos, y la meta crece. No se compra más.
+    /// El caso que debe fallar: el cierre se acaba, o los precios son viejos, y la meta crece o cambia de lado. No se
+    /// abre nada. Lo que sale ahora y, ya lleno, lo que sale al minuto siguiente.
     #[test]
     fn sin_abrir_solo_se_quita() {
-        for (peso, abre, sale) in [
-            (0.12, true, 0.3),
-            (0.12, false, 0.0),
-            (0.05, false, -0.4),
-            (-0.05, false, -0.9),
-            (-0.05, true, -1.4),
+        for (peso, abre, salen) in [
+            (0.12, true, [0.3, 0.0]),
+            (0.12, false, [0.0, 0.0]),
+            (0.05, false, [-0.4, 0.0]),
+            (-0.05, false, [-0.9, 0.0]),
+            (-0.05, true, [-0.9, -0.5]),
         ] {
             let o = de_bolsa(Mapa::from([(S.into(), (0.09, 100.0))]));
             let mut r = Ronda::nueva(&o, &cuenta(0.9, INICIO), &contratos(), 7, 1.0).unwrap();
             r.mueve(&Mapa::from([(S.into(), (peso, 100.0))]), INICIO, abre);
-            let q = match r.segundo(T, &libro(T), &mut Mapa::new(), false)[..] {
-                [Mandato::Poner { lado, cantidad, .. }] if lado == Lado::Compra => cantidad,
-                [Mandato::Poner { cantidad, .. }] => -cantidad,
-                _ => 0.0,
-            };
-            assert!((q - sale).abs() < 1e-9, "{peso} {abre}: {q}");
+            for (sale, t) in salen.into_iter().zip([T, T + 60_000]) {
+                let mut q = 0.0;
+                for m in r.segundo(t, &libro(t), &mut Mapa::new(), false) {
+                    if let Mandato::Poner {
+                        id, lado, cantidad, ..
+                    } = m
+                    {
+                        q = cantidad * if lado == Lado::Compra { 1.0 } else { -1.0 };
+                        r.mesa.parte(0, id, cantidad, false);
+                    }
+                }
+                assert!((q - sale).abs() < 1e-9, "{peso} {abre}: {q} y no {sale}");
+            }
         }
     }
 
@@ -4336,6 +4345,25 @@ mod pruebas {
         assert_eq!(g.puerta.uso_local(0)[0], PESO);
         assert!(g.reservar(&p, 59_999).is_none());
         assert!(g.reservar(&p, 60_000).is_some());
+    }
+
+    /// El caso que debe fallar, visto en Testnet el 26 de diciembre: al arrancar se baja la historia de cien monedas y
+    /// los precios de los contratos de bolsa se quedaban sin turno.
+    #[test]
+    fn bajar_la_historia_no_deja_sin_precios() {
+        let mut g = Gobernador::nuevo();
+        let velas = Peticion::publica(Dato::Velas {
+            simbolo: S,
+            desde: T,
+            n: 1500,
+            prima: false,
+        });
+        while let Some(r) = g.reservar(&velas, 0) {
+            let nada = Desenlace::Respuesta(BinanceRateLimits::default());
+            g.puerta.cerrar(r, nada, 0);
+        }
+        assert!(g.puerta.uso_local(0)[0] > PESO / 2);
+        assert!(g.reservar(&Peticion::publica(Dato::Precios), 0).is_some());
     }
 
     /// El caso que debe fallar: sin pausa, a las setenta monedas el libro se queda sin turno y no se abre nada.
