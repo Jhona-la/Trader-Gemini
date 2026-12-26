@@ -499,15 +499,16 @@ impl Foto {
         let topes = cuentas.iter().zip(&inclinadas);
         for ((cuenta, va), lado) in topes.flat_map(|t| [(t, 1.0), (t, -1.0)]) {
             // Al que ya está de ese lado sólo se le pone orden si le falta bastante: el que se llenó a medias sigue en el
-            // libro. Los que salen o se dan la vuelta también inclinan
+            // libro. Los que salen o se dan la vuelta también inclinan, y el que ya no se opera, porque abrió antes, sale
             let mueve = |i: usize| {
-                let falta = salida[i] - lleva[i];
-                match salida[i] * lleva[i] > 0.0 && falta.abs() < ORDEN {
+                let meta = if salida[i].is_nan() { 0.0 } else { salida[i] };
+                let falta = meta - lleva[i];
+                match meta * lleva[i] > 0.0 && falta.abs() < ORDEN {
                     true => 0.0,
                     false => (falta * cuenta[i] * lado).max(0.0),
                 }
             };
-            let ordenes: f64 = opciones.iter().map(|(i, _)| mueve(*i)).sum();
+            let ordenes: f64 = (0..self.series).map(mueve).sum();
             let mut inclinaria = va * lado + ordenes;
             for (i, _) in opciones.iter().rev() {
                 let suma = salida[*i] * cuenta[*i] * lado;
@@ -1083,6 +1084,15 @@ mod pruebas {
                 // El otro abre como siempre, o más si éste va cargado
                 assert!(suyo * lado < 0.0 || de(&w, -lado) >= 6, "{hay} {suyo}");
             }
+            // Uno del otro lado que ya no se opera, porque abrió antes, se cierra: con tres de éste sólo caben otros tres
+            let mut g = retrata(&c, vela, |i| i != suyos[0]).unwrap();
+            (g.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
+            let mut lleva = NADA;
+            (suyos[1..4].iter()).for_each(|i| lleva[*i] = 0.05 * lado);
+            lleva[suyos[0]] = -0.05 * lado;
+            let w = (g.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe))).unwrap();
+            assert!(w[suyos[0]].is_nan());
+            assert_eq!(de(&w, lado), 6);
             // El que está del otro lado se da la vuelta con cuatro de éste. Con siete se cierra y no la da
             for (hay, queda) in [(4, 0.05 * lado), (7, 0.0)] {
                 let mut lleva = NADA;

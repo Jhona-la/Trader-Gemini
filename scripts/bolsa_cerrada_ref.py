@@ -98,17 +98,17 @@ def elige(aparte, lleva, tope, mueve):
     contando dólares o lo que se mueve cada uno (`mueve`), no abre más. Y si con todas las órdenes que le faltan a un lado
     se fuera a inclinar demasiado, las entradas que menos convencen esperan."""
     cuentas, lados, mano = np.stack([np.ones(len(aparte)), mueve]), -np.sign(aparte), np.sign(lleva)
-    cargado = ((cuentas @ lleva)[:, None] * np.sign(cuentas) * lados >= INCLINADA).any(0) & (mano * lados <= 0)
+    cargado = ((cuentas @ lleva)[:, None] * np.copysign(1, cuentas) * lados >= INCLINADA).any(0) & (mano * lados <= 0)
     entra, sigue = np.where(cargado, -np.inf, np.abs(aparte) - CAMBIO), CAMBIO - aparte * mano
     queda = (mano != 0) & (sigue >= entra)
     puntos, lados = np.where(queda, sigue, entra), np.where(queda, mano, lados)
     caben = min(int(1 / tope + 1e-9), len(aparte))
     pesos = np.where((puntos > 0) & (puntos >= np.sort(puntos)[-caben]), lados * tope, 0)
-    for cuenta in np.concatenate([cuentas, -cuentas]):
+    for cuenta in (lado * c for c in cuentas for lado in (1, -1)):
         while True:
             falta = np.where((pesos * lleva > 0) & (np.abs(pesos - lleva) < ORDEN), 0, pesos - lleva)
             iria = cuenta @ lleva + np.maximum(cuenta * falta, 0).sum()
-            nuevas = np.flatnonzero((cuenta * pesos > 0) & (pesos * lleva <= 0))
+            nuevas = np.flatnonzero((cuenta * pesos > 0) & (pesos * lleva <= 0))[::-1]
             if iria <= DE_GOLPE + 1e-9 or not len(nuevas):
                 break
             pesos[nuevas[puntos[nuevas].argmin()]] = 0
