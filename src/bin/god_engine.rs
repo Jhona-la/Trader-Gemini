@@ -11097,7 +11097,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     net_display,
                     wr_display,
                     if privada {
-                        f64::from_bits(unified_capital.load(Ordering::Relaxed))
+                        f64::from_bits(unified_capital.load(std::sync::atomic::Ordering::Relaxed))
                     } else {
                         engine_real.arena.unified_capital.load(Ordering::Acquire)
                     },

@@ -638,11 +638,11 @@ impl Grabador {
     pub fn cerrar(self) {
         let Some(tx) = self.tx else { return };
         // Si el disco no da abasto, el apagado no se queda esperándolo: la cinta queda sin sellar.
-        if tx
-            .send_timeout(None, std::time::Duration::from_secs(60))
-            .is_ok()
-        {
-            let _ = self.hilo.join();
+        let plazo = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        if tx.send_deadline(None, plazo).is_ok() {
+            while !self.hilo.is_finished() && std::time::Instant::now() < plazo {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
 }
@@ -1197,6 +1197,13 @@ mod tests {
         let a = con(12.0, 9.0);
         assert!(distinta(&a, &con(12.0, 9.1)) && distinta(&a, &con(12.1, 9.0)));
         assert!(!distinta(&a, &con(12.0, 9.0)));
+        // Dos a la vez, en otro orden: es lo mismo, salvo que cambie el stop de una
+        let dos = |a: f64, b: f64| Salida {
+            entradas: [a, b].map(|x| (1, (true, 10.0, 2.0, 12.0, x))).to_vec(),
+            cierre: None,
+        };
+        assert!(!distinta(&dos(9.0, 9.1), &dos(9.1, 9.0)));
+        assert!(distinta(&dos(9.0, 9.1), &dos(9.1, 9.2)));
         // Sin meta en los dos es lo mismo; sin meta en uno, no
         let sin = con(f64::INFINITY, 9.0);
         assert!(!distinta(&sin, &con(f64::INFINITY, 9.0)) && distinta(&sin, &a));
