@@ -107,6 +107,12 @@ fn instante(libro: &Option<Vec<f32>>, segundo: u64, ancho: usize) -> Option<&[f3
     fotos.nth(cual)
 }
 
+/// El libro va en f32, y leído tal cual cae la mitad de las veces por debajo de su escalón: la orden saldría un escalón
+/// más lejos. Se lee con los decimales que tenía.
+fn decimal(x: f32) -> f64 {
+    x.to_string().parse().unwrap_or(f64::NAN)
+}
+
 fn numeros<const N: usize, T>(bytes: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
     bytes.as_chunks::<N>().0.iter().map(|b| f(*b)).collect()
 }
@@ -270,7 +276,7 @@ impl Estado {
     fn mejor(&self, moneda: usize, b: &Grabada) -> Option<(f64, f64)> {
         let foto = instante(&self.libro, self.segundo, b.propias * b.columnas)?;
         let suyo = &foto[b.de[moneda] * b.columnas..];
-        let (compra, venta) = (f64::from(suyo[0]), f64::from(suyo[1]));
+        let (compra, venta) = (decimal(suyo[0]), decimal(suyo[1]));
         (compra > 0.0 && venta > 0.0).then_some((compra, venta))
     }
 
