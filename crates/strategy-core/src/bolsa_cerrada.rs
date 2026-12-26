@@ -59,9 +59,10 @@ const CAMBIO: f64 = 0.1;
 /// Lo que hay puesto de más a un lado, en partes del total, para que ese lado no abra más. Cuando todo sube a la vez se
 /// llenan las ventas y las compras no: sin esto llegó a ir inclinada un 59 %, y con esto un 39 %, ganando lo mismo.
 const INCLINADA: f64 = 0.25;
-/// Con lo aprendido, lo que puede llegar a ir inclinada si de golpe se llenan todas las órdenes de un lado: las entradas que
-/// menos convencen esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto
-/// llegó al 65 % en dólares y al 95 % de la otra manera. Con esto, al 37 y al 38, ganando lo mismo.
+/// Lo que puede llegar a ir inclinada si de golpe se llenan todas las órdenes de un lado: las entradas que menos convencen
+/// esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto, con lo aprendido
+/// llegó al 65 % en dólares y al 95 % de la otra manera, y con la fórmula al 38 y al 98. Con esto, al 37 y al 38, y al 34 y al
+/// 43, ganando lo mismo.
 const DE_GOLPE: f64 = 0.30;
 /// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
 /// que se pone en cada uno a ocho veces el capital.
@@ -461,15 +462,12 @@ impl Foto {
             return None;
         }
         let apartado = self.por_volver(vistos, sabe)?;
-        // Lo que cuenta un dólar de cada uno para saber a qué lado va: uno y, con lo aprendido, también lo que se mueve
-        let mut cuentas = vec![vec![1.0; self.series]];
-        if sabe.is_some() {
-            let mut mueve = cuentas[0].clone();
-            (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
-            cuentas.push(mueve);
-        }
-        let inclinada = |cuenta: &[f64]| lleva.iter().zip(cuenta).map(|(l, x)| l * x).sum();
-        let inclinadas: Vec<f64> = cuentas.iter().map(|c| inclinada(c)).collect();
+        // Lo que cuenta un dólar de cada uno para saber a qué lado va: uno, y también lo que se mueve
+        let mut mueve = vec![1.0; self.series];
+        (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
+        let cuentas = [vec![1.0; self.series], mueve];
+        let inclinadas = (cuentas.each_ref())
+            .map(|cuenta| lleva.iter().zip(cuenta).map(|(l, x)| l * x).sum::<f64>());
         let mut opciones: Vec<_> = (self.contratos.iter().zip(apartado))
             .filter(|(c, _)| c.se_opera)
             .map(|(c, aparte)| {
@@ -498,7 +496,7 @@ impl Foto {
             let entra = puesto < caben && *puntos > 0.0;
             salida[*i] = if entra { lado * tope } else { 0.0 };
         }
-        let topes = (cuentas.iter().zip(&inclinadas)).filter(|_| sabe.is_some());
+        let topes = cuentas.iter().zip(&inclinadas);
         for ((cuenta, va), lado) in topes.flat_map(|t| [(t, 1.0), (t, -1.0)]) {
             // Al que ya está de ese lado sólo se le pone orden si le falta bastante: el que se llenó a medias sigue en el
             // libro. Los que salen o se dan la vuelta también inclinan
@@ -699,11 +697,10 @@ mod pruebas {
                 ],
                 [
                     [
-                        -1, 1, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
+                        0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
                     ],
                     [
-                        -1, 0, 0, 1, -1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, 0,
-                        0,
+                        -1, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -733,11 +730,10 @@ mod pruebas {
                 ],
                 [
                     [
-                        0, 1, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0, -1, 1, 0, 1, 0, 1, -1, 0, 0, 0,
+                        0, 1, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0, -1, 1, 0, 0, 0, 1, -1, 0, 0, 0,
                     ],
                     [
-                        -1, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0,
-                        0,
+                        0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -762,11 +758,10 @@ mod pruebas {
                 ],
                 [
                     [
-                        0, 1, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 1, 0, 1, 0, 0, 0, 1,
+                        0, 1, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0,
                     ],
                     [
-                        -1, 0, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, -1, 0, -1, 0, -1, 0, 0, 0, -1,
-                        0,
+                        0, 0, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -960,33 +955,32 @@ mod pruebas {
         let aparte = f.por_volver(&v, None).unwrap();
         let mut orden: Vec<_> = (0..CONTRATOS_PRUEBA).collect();
         orden.sort_by(|a, b| aparte[*b].abs().total_cmp(&aparte[*a].abs()));
-        let dentro = |lleva: &[f64]| -> Vec<usize> {
-            let w = f.pesos(&v, lleva, &TODOS, 0.125, None).unwrap();
-            assert!(w.iter().all(|w| [0.0, 0.125].contains(&w.abs())));
-            let mut son: Vec<_> = (0..CONTRATOS_PRUEBA).filter(|i| w[*i] != 0.0).collect();
-            son.sort_by_key(|i| orden.iter().position(|o| o == i));
-            son
+        let con = |son: &[usize]| {
+            let mut lleva = NADA;
+            (son.iter()).for_each(|i| lleva[*i] = -0.125 * aparte[*i].signum());
+            lleva
         };
-        // Sin nada puesto entran los ocho más apartados
-        assert_eq!(dentro(&NADA), orden[..8]);
+        let dentro = |lleva: &[f64], llega: &[bool]| -> Vec<usize> {
+            let w = f.pesos(&v, lleva, llega, 0.125, None).unwrap();
+            assert!(w.iter().all(|w| [0.0, 0.125].contains(&w.abs())));
+            (orden.iter().copied()).filter(|i| w[*i] != 0.0).collect()
+        };
+        // Con siete dentro entra el octavo
+        assert_eq!(dentro(&con(&orden[..7]), &TODOS), orden[..8]);
         // El noveno, si ya está dentro, se queda aunque el octavo le gane por poco. Si está del otro lado, no
         let (octavo, noveno) = (orden[7], orden[8]);
         let gana = aparte[octavo].abs() - aparte[noveno].abs();
         assert!(gana > 0.0 && gana < 2.0 * CAMBIO, "{gana}");
-        let mut lleva = NADA;
+        let mut lleva = con(&orden[..7]);
         lleva[noveno] = -0.125 * aparte[noveno].signum();
-        let son = dentro(&lleva);
-        assert!(son.contains(&noveno) && !son.contains(&octavo));
+        assert_eq!(dentro(&lleva, &TODOS), [&orden[..7], &[noveno]].concat());
         lleva[noveno] *= -1.0;
-        assert_eq!(dentro(&lleva), orden[..8]);
+        assert_eq!(dentro(&lleva, &TODOS), orden[..8]);
         // Uno que no llega a su orden más pequeña no ocupa sitio: entra el noveno. Si ya está dentro, sigue
         let mut llega = TODOS;
         llega[orden[0]] = false;
-        let con = |lleva: &[f64]| f.pesos(&v, lleva, &llega, 0.125, None).unwrap();
-        assert!(con(&NADA)[orden[0]] == 0.0 && con(&NADA)[noveno] != 0.0);
-        let mut lleva = NADA;
-        lleva[orden[0]] = -0.125 * aparte[orden[0]].signum();
-        assert!(con(&lleva)[orden[0]] != 0.0 && con(&lleva)[noveno] == 0.0);
+        assert_eq!(dentro(&con(&orden[1..8]), &llega), orden[1..9]);
+        assert_eq!(dentro(&con(&orden[..8]), &llega), orden[..8]);
         // Con sitio para todos entran los que pasan de una décima, y de los de dentro se queda alguno que no llega
         let todos = |lleva: &[f64]| f.pesos(&v, lleva, &TODOS, 0.01, None).unwrap();
         let w = todos(&NADA);
@@ -1056,18 +1050,20 @@ mod pruebas {
 
     /// El caso que debe fallar: todo sube a la vez, se llenan las ventas y no las compras, y se sigue vendiendo.
     #[test]
-    fn con_lo_aprendido_un_lado_no_se_llena_de_golpe() {
+    fn un_lado_no_se_llena_de_golpe() {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
         let mut f = retrata(&c, vela, |_| true).unwrap();
         (f.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
         let v = [vistos(vela, 5, &ultimos(&c))];
         let sabe = Aprendido::lee(&un_arbol(-1.0, 1.0)).unwrap();
-        let quiere = f.pesos(&v, &NADA, &TODOS, 0.05, None).unwrap();
+        let nota = f.por_volver(&v, Some(&sabe)).unwrap();
         for lado in [1.0, -1.0] {
             let suyos: Vec<_> = (0..CONTRATOS_PRUEBA)
-                .filter(|i| quiere[*i] * lado > 0.0)
+                .filter(|i| nota[*i] * lado < 0.0)
                 .collect();
-            assert!(suyos.len() > 6);
+            assert!(suyos.len() > 7);
+            let pesos = |lleva: &[f64]| f.pesos(&v, lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
+            let de = |w: &[f64], lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
             // Lo que lleva, y cuántos se piden de ese lado. Seis llenándose a la vez son el 30 %. Con tres dentro, tres
             // más. Cuatro del otro que se dan la vuelta mueven el doble: dos más. Con cinco dentro no abre nadie
             // Seis a medias siguen pidiendo lo que les falta, y no cabe ninguno nuevo
@@ -1081,10 +1077,18 @@ mod pruebas {
             for (hay, suyo, pide) in casos {
                 let mut lleva = NADA;
                 suyos[..hay].iter().for_each(|i| lleva[*i] = suyo);
-                let w = f.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
-                let de = |lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
-                assert_eq!(de(lado), pide, "{hay} {suyo}");
+                let w = pesos(&lleva);
+                assert_eq!(de(&w, lado), pide, "{hay} {suyo}");
                 assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
+                // El otro abre como siempre, o más si éste va cargado
+                assert!(suyo * lado < 0.0 || de(&w, -lado) >= 6, "{hay} {suyo}");
+            }
+            // El que está del otro lado se da la vuelta con cuatro de éste. Con siete se cierra y no la da
+            for (hay, queda) in [(4, 0.05 * lado), (7, 0.0)] {
+                let mut lleva = NADA;
+                (suyos[1..=hay].iter()).for_each(|i| lleva[*i] = 0.05 * lado);
+                lleva[suyos[0]] = -0.05 * lado;
+                assert_eq!(pesos(&lleva)[suyos[0]], queda);
             }
             // Por lo que se ha movido el precio no se manda orden, y no cuenta: faltando 0,004 en cuatro cabe otro. Faltando
             // 0,006 sí se manda, y ya no cabe
@@ -1092,16 +1096,14 @@ mod pruebas {
                 let mut lleva = NADA;
                 (suyos[1..5].iter()).for_each(|i| lleva[*i] = (0.05 - falta) * lado);
                 lleva[suyos[0]] = 0.053 * lado;
-                let w = f.pesos(&v, &lleva, &TODOS, 0.05, Some(&sabe)).unwrap();
-                let de = w.iter().filter(|w| **w * lado > 0.0).count();
-                assert_eq!(de, pide, "{falta}");
+                assert_eq!(de(&pesos(&lleva), lado), pide, "{falta}");
             }
         }
     }
 
     /// Diez dólares del que se mueve el triple inclinan como treinta. El caso que debe fallar: contando sólo dólares.
     #[test]
-    fn con_lo_aprendido_pesa_mas_el_que_mas_se_mueve() {
+    fn pesa_mas_el_que_mas_se_mueve() {
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
         let mut f = retrata(&c, vela, |_| true).unwrap();
         // De scripts/bolsa_cerrada_ref.py
@@ -1133,42 +1135,6 @@ mod pruebas {
             let otros = (0..CONTRATOS_PRUEBA).filter(|i| !suyo(*i)).take(5);
             otros.for_each(|i| lleva[i] = -0.05 * lado);
             assert_eq!(pide(&f, &lleva), [0, 5]);
-        }
-    }
-
-    #[test]
-    fn el_lado_que_va_cargado_no_abre_mas() {
-        let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
-        let f = retrata(&c, vela, |_| true).unwrap();
-        let v = [vistos(vela, 5, &ultimos(&c))];
-        let quiere = f.pesos(&v, &NADA, &TODOS, 0.05, None).unwrap();
-        for lado in [1.0, -1.0] {
-            let suyos: Vec<_> = (0..CONTRATOS_PRUEBA)
-                .filter(|i| quiere[*i] * lado > 0.0)
-                .collect();
-            assert!(suyos.len() > 7);
-            // Lleva cuatro de ese lado y ninguno del otro: aún abre. Con cinco, los suyos siguen y no entra nadie más
-            for (hay, abre) in [(4, true), (5, false)] {
-                let mut lleva = NADA;
-                suyos[..hay].iter().for_each(|i| lleva[*i] = 0.05 * lado);
-                let w = f.pesos(&v, &lleva, &TODOS, 0.05, None).unwrap();
-                let de = |lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
-                assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
-                assert_eq!(de(lado), if abre { suyos.len() } else { hay });
-                // El otro abre como siempre
-                assert_eq!(
-                    de(-lado),
-                    quiere.iter().filter(|w| **w * lado < 0.0).count()
-                );
-            }
-            // El que está del otro lado se da la vuelta con cuatro de éste. Con siete se cierra y no la da
-            for (hay, queda) in [(4, 0.05 * lado), (7, 0.0)] {
-                let mut lleva = NADA;
-                (suyos[1..=hay].iter()).for_each(|i| lleva[*i] = 0.05 * lado);
-                lleva[suyos[0]] = -0.05 * lado;
-                let w = f.pesos(&v, &lleva, &TODOS, 0.05, None).unwrap();
-                assert_eq!(w[suyos[0]], queda);
-            }
         }
     }
 

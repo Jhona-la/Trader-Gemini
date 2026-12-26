@@ -10,7 +10,7 @@ from itertools import pairwise
 
 import numpy as np
 
-ANTES, ATRAS, HORAS, CAMBIO, INCLINADA = 336, 48, 433, 0.1, 0.25
+ANTES, ATRAS, HORAS, CAMBIO, INCLINADA, DE_GOLPE, ORDEN = 336, 48, 433, 0.1, 0.25, 0.30, 0.005
 
 
 def inventa(contratos=24):
@@ -93,16 +93,26 @@ def medidas(cierres, vistos, van, dura=72, dinero=1e6):
     )
 
 
-def elige(aparte, lleva, tope):
-    """Los más apartados, tantos como caben. Al que está dentro hay que ganarle el sitio, y el lado que ya va muy
-    cargado no abre más."""
-    puntos, lados, mano = np.abs(aparte) - CAMBIO, -np.sign(aparte), np.sign(lleva)
-    sigue = CAMBIO - aparte * mano
-    queda = (mano != 0) & (sigue >= puntos)
-    puntos, lados = np.where(queda, sigue, puntos), np.where(queda, mano, lados)
-    puntos = np.where((lleva.sum() * lados >= INCLINADA) & (mano * lados <= 0), -1, puntos)
+def elige(aparte, lleva, tope, mueve):
+    """Los más apartados, tantos como caben. Al que está dentro hay que ganarle el sitio. El lado que ya va muy cargado,
+    contando dólares o lo que se mueve cada uno (`mueve`), no abre más. Y si con todas las órdenes que le faltan a un lado
+    se fuera a inclinar demasiado, las entradas que menos convencen esperan."""
+    cuentas, lados, mano = np.stack([np.ones(len(aparte)), mueve]), -np.sign(aparte), np.sign(lleva)
+    cargado = ((cuentas @ lleva)[:, None] * np.sign(cuentas) * lados >= INCLINADA).any(0) & (mano * lados <= 0)
+    entra, sigue = np.where(cargado, -np.inf, np.abs(aparte) - CAMBIO), CAMBIO - aparte * mano
+    queda = (mano != 0) & (sigue >= entra)
+    puntos, lados = np.where(queda, sigue, entra), np.where(queda, mano, lados)
     caben = min(int(1 / tope + 1e-9), len(aparte))
-    return np.where((puntos > 0) & (puntos >= np.sort(puntos)[-caben]), lados * tope, 0)
+    pesos = np.where((puntos > 0) & (puntos >= np.sort(puntos)[-caben]), lados * tope, 0)
+    for cuenta in np.concatenate([cuentas, -cuentas]):
+        while True:
+            falta = np.where((pesos * lleva > 0) & (np.abs(pesos - lleva) < ORDEN), 0, pesos - lleva)
+            iria = cuenta @ lleva + np.maximum(cuenta * falta, 0).sum()
+            nuevas = np.flatnonzero((cuenta * pesos > 0) & (pesos * lleva <= 0))
+            if iria <= DE_GOLPE + 1e-9 or not len(nuevas):
+                break
+            pesos[nuevas[puntos[nuevas].argmin()]] = 0
+    return pesos
 
 
 if __name__ == "__main__":
@@ -121,8 +131,8 @@ if __name__ == "__main__":
         (30, [(-90, c[:, -2]), (-10, c[:, -1]), (4, primero), (5, ahora)]),
         (71, [(59, ahora)]),
     ):
-        a = apartado(c, vistos, van)
+        a, m = apartado(c, vistos, van), con_todos(c, van)
         print(van, " ".join(f"{x:.9f}" for x in a[:4]))
         print("   ", ", ".join(f"{x:.9f}" for x in medidas(c, vistos, van)[5]))
         for lleva in (pareja, cargada):
-            print("   ", ", ".join(str(int(x)) for x in np.sign(elige(a, lleva, 0.125))))
+            print("   ", ", ".join(str(int(x)) for x in np.sign(elige(a, lleva, 0.125, m))))
