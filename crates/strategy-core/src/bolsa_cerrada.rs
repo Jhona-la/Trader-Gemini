@@ -5,8 +5,9 @@
 //! devuelve en unas horas. Aquí se compra lo que se ha quedado atrás y se vende lo que se ha pasado, y se suelta al
 //! volver la bolsa, que es cuando el precio de verdad corrige lo que era ruido. Reglas y pruebas:
 //! PREREGISTRO_BOLSA_CERRADA.md, PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md,
-//! PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md, PREREGISTRO_TAMBIEN_LOS_PEQUENOS.md y
-//! PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md (Consejo, 25 y 26 dic 2026).
+//! PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md, PREREGISTRO_TAMBIEN_LOS_PEQUENOS.md,
+//! PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md, PREREGISTRO_TOPE_DE_INCLINACION.md y
+//! PREREGISTRO_LAS_QUE_ABREN_ANTES.md (Consejo, 25 y 26 dic 2026).
 //!
 //! Lo que se aparta cada uno es lo que no explican todos los demás a la vez, según cómo se movían juntos antes del
 //! cierre: es el filtro de Wiener, (C + 1)⁻¹ por lo que se ha movido cada uno. Así dos veces NVDA y NVDA se miran entre
@@ -46,6 +47,9 @@ const CAIDA: f64 = 0.3;
 /// Lo que tiene que estar más apartado uno de fuera que el último de dentro, en desviaciones, y lo que tiene que estar
 /// menos uno de dentro para salir.
 const CAMBIO: f64 = 0.1;
+/// Lo que hay puesto de más a un lado, en partes del total, para que ese lado no abra más. Cuando todo sube a la vez se
+/// llenan las ventas y las compras no: sin esto llegó a ir inclinada un 59 %, y con esto un 39 %, ganando lo mismo.
+const INCLINADA: f64 = 0.25;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. Con muchos contratos y pocas
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
@@ -84,9 +88,9 @@ fn pascua(ano: u64) -> (u64, u64) {
     (x / 31, x % 31 + 1)
 }
 
-/// Fiestas de la bolsa de Nueva York. Las de fecha fija se guardan el viernes si caen en sábado, menos Año Nuevo, y el
-/// lunes si caen en domingo.
-fn fiesta(dia: u64) -> bool {
+/// Fiestas de la bolsa de Nueva York, o sólo las que lo son `de_todos` los mercados. Las de fecha fija se guardan el
+/// viernes si caen en sábado, menos Año Nuevo, y el lunes si caen en domingo.
+fn fiesta(dia: u64, de_todos: bool) -> bool {
     let (ano, mes, d) = fecha(dia);
     let semana = (dia + 3) % 7; // lunes es 0
     let fija = |f| {
@@ -95,8 +99,9 @@ fn fiesta(dia: u64) -> bool {
         (mes, d) == f || semana == 0 && (m0, d0) == f || semana == 4 && (m1, d1) == f && f != (1, 1)
     };
     let (_, m2, d2) = fecha(dia + 2);
-    [(1, 1), (6, 19), (7, 4), (12, 25)].into_iter().any(fija)
-        || semana == 4 && (m2, d2) == pascua(ano)
+    let siempre = fija((1, 1)) || fija((12, 25)) || semana == 4 && (m2, d2) == pascua(ano);
+    let de_la_bolsa = fija((6, 19))
+        || fija((7, 4))
         || semana == 3 && mes == 11 && (22..=28).contains(&d)
         || semana == 0
             && match mes {
@@ -104,13 +109,21 @@ fn fiesta(dia: u64) -> bool {
                 5 => d >= 25,
                 9 => d <= 7,
                 _ => false,
-            }
+            };
+    siempre || de_la_bolsa && !de_todos
 }
 
 /// ¿Está cerrada la bolsa de Nueva York a esa hora?
 pub fn cerrada(ms: u64) -> bool {
     let dia = dia_de_bolsa(ms);
-    (dia + 3) % 7 >= 5 || fiesta(dia)
+    (dia + 3) % 7 >= 5 || fiesta(dia, false)
+}
+
+/// ¿Está cerrado a esa hora también el mercado de futuros o el de divisas, que vuelven unas horas `antes` que la bolsa y
+/// abren en casi todas sus fiestas? Mientras lo está, tampoco nadie sabe cuánto valen el oro o el petróleo.
+pub fn cerrados_todos(ms: u64, antes: u64) -> bool {
+    let dia = dia_de_bolsa(ms + antes * HORA_MS);
+    (dia + 3) % 7 >= 5 || fiesta(dia, true)
 }
 
 /// Velas de una hora que lleva cerrada la bolsa, contando la que empieza en `vela_ms`: 0 si está abierta.
@@ -294,9 +307,9 @@ impl Foto {
     }
 
     /// Parte del capital que debe haber ahora en cada contrato, con su signo. `vistos`, los precios que se han ido
-    /// mirando en el cierre, del más viejo al de ahora. `lleva`, lo que hay de cada uno: sólo importa el signo. `llega`, si
-    /// lo que le toca da para su orden más pequeña: el que no, no ocupa el sitio de otro. `tope`, la parte del total de
-    /// cada uno: se llevan tantos como caben. `NaN` en los que no se operan. `None` si se opera en menos de seis.
+    /// mirando en el cierre, del más viejo al de ahora. `lleva`, lo que hay de cada uno, en partes del total y con su signo.
+    /// `llega`, si lo que le toca da para su orden más pequeña: el que no, no ocupa el sitio de otro. `tope`, la parte del
+    /// total de cada uno: se llevan tantos como caben. `NaN` en los que no se operan. `None` si se opera en menos de seis.
     pub fn pesos(
         &self,
         vistos: &[Vistos],
@@ -312,12 +325,15 @@ impl Foto {
             return None;
         }
         let apartado = self.apartado(vistos)?;
+        let inclinada: f64 = lleva.iter().sum();
         let mut opciones: Vec<_> = (self.contratos.iter().zip(apartado))
             .filter(|(c, _)| c.se_opera)
             .map(|(c, aparte)| {
                 // Se compra lo que se ha quedado por debajo de lo que dicen los demás, y se vende lo que se ha pasado
-                let entrar = match llega[c.i] {
-                    true => (aparte.abs() - CAMBIO, -aparte.signum()),
+                let quiere = -aparte.signum();
+                let cargado = inclinada * quiere >= INCLINADA && lleva[c.i] * quiere <= 0.0;
+                let entrar = match llega[c.i] && !cargado {
+                    true => (aparte.abs() - CAMBIO, quiere),
                     false => (f64::NEG_INFINITY, 0.0),
                 };
                 let lado = lleva[c.i].signum();
@@ -357,7 +373,7 @@ mod pruebas {
     #[test]
     fn las_fiestas_de_dos_anos() {
         let hay: Vec<_> = (dia(2026, 1, 1)..=dia(2027, 12, 31))
-            .filter(|d| (d + 3) % 7 < 5 && fiesta(*d))
+            .filter(|d| (d + 3) % 7 < 5 && fiesta(*d, false))
             .map(fecha)
             .collect();
         let son = [
@@ -489,7 +505,9 @@ mod pruebas {
         let ahora: Vec<_> = (primero.iter().enumerate())
             .map(|(i, p)| if i < 3 { p * 0.998 } else { *p })
             .collect();
-        let lleva = [0.0, 2.0, -0.5, 1.0, 0.0, -1.0].repeat(4);
+        // Lo mismo a cada lado, y luego todo comprado: pasa de la cuarta parte y no se compra nada nuevo
+        let pareja = [0.0, 0.125, -0.125, 0.06, 0.0, -0.06].repeat(4);
+        let cargada: Vec<_> = pareja.iter().map(|x: &f64| x.abs()).collect();
         for (van, precios, son, lados) in [
             // Nada más cerrar ya se opera, sólo con lo de esos minutos
             (
@@ -497,7 +515,12 @@ mod pruebas {
                 vec![(1, &primero), (7, &ahora)],
                 [0.702168322, -0.467096151, 0.272797802, -0.438959344],
                 [
-                    -1, 1, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
+                    [
+                        -1, 1, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
+                    ],
+                    [
+                        -1, 1, 0, 1, 0, 1, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0,
+                    ],
                 ],
             ),
             // Con precios vistos desde antes de la última vela, esa hora ya no hace falta
@@ -511,7 +534,12 @@ mod pruebas {
                 ],
                 [0.467353946, -0.699057362, 0.395878302, -0.413979128],
                 [
-                    0, 1, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0, -1, 1, 0, 1, 0, 1, -1, 0, 0, 0,
+                    [
+                        0, 1, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 0, 0, -1, 1, 0, 1, 0, 1, -1, 0, 0, 0,
+                    ],
+                    [
+                        0, 1, 0, 0, 0, 0, 0, 0, -1, 1, 0, 0, -1, 0, -1, 1, 0, 1, 0, 1, 0, 0, 0, 0,
+                    ],
                 ],
             ),
             // Y en la última hora se sigue decidiendo igual
@@ -520,7 +548,12 @@ mod pruebas {
                 vec![(59, &ahora)],
                 [0.369074173, -0.778730461, 0.569708117, -0.334764289],
                 [
-                    0, 1, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 1, 0, 1, 0, 0, 0, 1,
+                    [
+                        0, 1, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 1, 0, 1, 0, 0, 0, 1,
+                    ],
+                    [
+                        0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 1, 0, 1, 0, 1, 0, 0, 0, 1,
+                    ],
                 ],
             ),
         ] {
@@ -530,8 +563,10 @@ mod pruebas {
             for (a, x) in f.apartado(&v).unwrap().iter().zip(son) {
                 assert!((a - x).abs() < 1e-8, "{van}: {a} {x}");
             }
-            let w = f.pesos(&v, &lleva, &TODOS, 0.125).unwrap();
-            assert_eq!(w, lados.map(|l| 0.125 * f64::from(l)), "{van}");
+            for (lleva, lados) in [&pareja, &cargada].into_iter().zip(lados) {
+                let w = f.pesos(&v, lleva, &TODOS, 0.125).unwrap();
+                assert_eq!(w, lados.map(|l| 0.125 * f64::from(l)), "{van}");
+            }
         }
     }
 
@@ -718,10 +753,10 @@ mod pruebas {
         let gana = aparte[octavo].abs() - aparte[noveno].abs();
         assert!(gana > 0.0 && gana < 2.0 * CAMBIO, "{gana}");
         let mut lleva = NADA;
-        lleva[noveno] = -aparte[noveno];
+        lleva[noveno] = -0.125 * aparte[noveno].signum();
         let son = dentro(&lleva);
         assert!(son.contains(&noveno) && !son.contains(&octavo));
-        lleva[noveno] = aparte[noveno];
+        lleva[noveno] *= -1.0;
         assert_eq!(dentro(&lleva), orden[..8]);
         // Uno que no llega a su orden más pequeña no ocupa sitio: entra el noveno. Si ya está dentro, sigue
         let mut llega = TODOS;
@@ -729,7 +764,7 @@ mod pruebas {
         let con = |lleva: &[f64]| f.pesos(&v, lleva, &llega, 0.125).unwrap();
         assert!(con(&NADA)[orden[0]] == 0.0 && con(&NADA)[noveno] != 0.0);
         let mut lleva = NADA;
-        lleva[orden[0]] = -aparte[orden[0]];
+        lleva[orden[0]] = -0.125 * aparte[orden[0]].signum();
         assert!(con(&lleva)[orden[0]] != 0.0 && con(&lleva)[noveno] == 0.0);
         // Con sitio para todos entran los que pasan de una décima, y de los de dentro se queda alguno que no llega
         let todos = |lleva: &[f64]| f.pesos(&v, lleva, &TODOS, 0.01).unwrap();
@@ -738,8 +773,63 @@ mod pruebas {
         let ultimo = orden[CONTRATOS_PRUEBA - 1];
         assert!(aparte[ultimo].abs() < CAMBIO);
         let mut lleva = NADA;
-        lleva[ultimo] = 3.0;
+        lleva[ultimo] = 0.01;
         assert_eq!(todos(&lleva)[ultimo], 0.01);
+    }
+
+    /// El caso que debe fallar: todo sube a la vez, se llenan las ventas y no las compras, y se sigue vendiendo.
+    #[test]
+    fn el_lado_que_va_cargado_no_abre_mas() {
+        let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
+        let f = retrata(&c, vela, |_| true).unwrap();
+        let v = [vistos(vela, 5, &ultimos(&c))];
+        let quiere = f.pesos(&v, &NADA, &TODOS, 0.05).unwrap();
+        for lado in [1.0, -1.0] {
+            let suyos: Vec<_> = (0..CONTRATOS_PRUEBA)
+                .filter(|i| quiere[*i] * lado > 0.0)
+                .collect();
+            assert!(suyos.len() > 5);
+            // Lleva cuatro de ese lado y ninguno del otro: aún abre. Con cinco, los suyos siguen y no entra nadie más
+            for (hay, abre) in [(4, true), (5, false)] {
+                let mut lleva = NADA;
+                suyos[..hay].iter().for_each(|i| lleva[*i] = 0.05 * lado);
+                let w = f.pesos(&v, &lleva, &TODOS, 0.05).unwrap();
+                let de = |lado: f64| w.iter().filter(|w| **w * lado > 0.0).count();
+                assert!(suyos[..hay].iter().all(|i| w[*i] * lado > 0.0));
+                assert_eq!(de(lado), if abre { suyos.len() } else { hay });
+                // El otro abre como siempre
+                assert_eq!(
+                    de(-lado),
+                    quiere.iter().filter(|w| **w * lado < 0.0).count()
+                );
+            }
+        }
+    }
+
+    /// Los futuros vuelven dos horas antes que la bolsa y las divisas tres, en invierno y en verano. De las fiestas de la
+    /// bolsa sólo cierran en tres.
+    #[test]
+    fn el_oro_y_las_divisas_abren_antes() {
+        let abre =
+            |ano, mes, d, h| [0, 2, 3].map(|antes| cerrados_todos(hora(ano, mes, d, h), antes));
+        for (cuando, son) in [
+            ((2026, 12, 27, 21), [true, true, true]),
+            ((2026, 12, 27, 22), [true, true, false]),
+            ((2026, 12, 27, 23), [true, false, false]),
+            ((2026, 12, 28, 1), [false, false, false]),
+            ((2026, 7, 12, 20), [true, true, true]),
+            ((2026, 7, 12, 21), [true, true, false]),
+            ((2026, 7, 12, 22), [true, false, false]),
+            // Navidad en viernes, Viernes Santo, el Día del Trabajo y Acción de Gracias
+            ((2026, 12, 25, 15), [true, true, true]),
+            ((2026, 4, 3, 15), [true, true, true]),
+            ((2026, 9, 7, 15), [false, false, false]),
+            ((2026, 11, 26, 15), [false, false, false]),
+        ] {
+            let (ano, mes, d, h) = cuando;
+            assert_eq!(abre(ano, mes, d, h), son, "{cuando:?}");
+        }
+        assert!(cerrada(hora(2026, 9, 7, 15)) && cerrada(hora(2026, 11, 26, 15)));
     }
 
     #[test]

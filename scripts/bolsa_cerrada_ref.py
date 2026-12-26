@@ -1,13 +1,13 @@
 """La regla de crates/strategy-core/src/bolsa_cerrada.rs escrita aparte, con numpy, sobre datos inventados.
 
 Escribe los números que comprueba la prueba `lo_mismo_que_la_referencia`. Reglas: PREREGISTRO_BOLSA_CERRADA.md,
-PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md, PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md y
-PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md.
+PREREGISTRO_BOLSA_CERRADA_AL_MINUTO.md, PREREGISTRO_EL_FILTRO_DE_WIENER.md, PREREGISTRO_AGUANTAR_HASTA_QUE_ABRE.md,
+PREREGISTRO_LOS_CINCUENTA_MAS_APARTADOS.md y PREREGISTRO_TOPE_DE_INCLINACION.md.
 """
 
 import numpy as np
 
-ANTES, ATRAS, HORAS, CAMBIO = 336, 48, 433, 0.1
+ANTES, ATRAS, HORAS, CAMBIO, INCLINADA = 336, 48, 433, 0.1, 0.25
 
 
 def inventa(contratos=24):
@@ -55,11 +55,13 @@ def apartado(cierres, vistos, van):
 
 
 def elige(aparte, lleva, tope):
-    """Los más apartados, tantos como caben. Al que está dentro hay que ganarle el sitio."""
-    puntos, lados = np.abs(aparte) - CAMBIO, -np.sign(aparte)
-    sigue = CAMBIO - aparte * lleva
-    queda = (lleva != 0) & (sigue >= puntos)
-    puntos, lados = np.where(queda, sigue, puntos), np.where(queda, lleva, lados)
+    """Los más apartados, tantos como caben. Al que está dentro hay que ganarle el sitio, y el lado que ya va muy
+    cargado no abre más."""
+    puntos, lados, mano = np.abs(aparte) - CAMBIO, -np.sign(aparte), np.sign(lleva)
+    sigue = CAMBIO - aparte * mano
+    queda = (mano != 0) & (sigue >= puntos)
+    puntos, lados = np.where(queda, sigue, puntos), np.where(queda, mano, lados)
+    puntos = np.where((lleva.sum() * lados >= INCLINADA) & (mano * lados <= 0), -1, puntos)
     caben = min(int(1 / tope + 1e-9), len(aparte))
     return np.where((puntos > 0) & (puntos >= np.sort(puntos)[-caben]), lados * tope, 0)
 
@@ -69,7 +71,8 @@ if __name__ == "__main__":
     # Los pares han subido un 1 % y los que acaban en cinco han bajado un 0,5 %. Después, los tres primeros vuelven algo
     primero = c[:, -1] * [1.01 if i % 2 == 0 else 0.995 if i % 5 == 0 else 1.0 for i in range(24)]
     ahora = primero * [0.998 if i < 3 else 1.0 for i in range(24)]
-    lleva = np.array([0, 1, -1, 1, 0, -1] * 4)
+    pareja = np.array([0, 0.125, -0.125, 0.06, 0, -0.06] * 4)
+    # Con lo mismo, pero todo comprado: pasa de la cuarta parte y no se compra nada nuevo
     for van, vistos in (
         (0, [(1, primero), (7, ahora)]),
         # Con precios vistos desde antes de la última vela, esa hora ya no hace falta
@@ -77,5 +80,6 @@ if __name__ == "__main__":
         (71, [(59, ahora)]),
     ):
         a = apartado(c, vistos, van)
-        w = elige(a, lleva, 0.125)
-        print(van, " ".join(f"{x:.9f}" for x in a[:4]), "|", " ".join(str(int(x)) for x in np.sign(w)))
+        print(van, " ".join(f"{x:.9f}" for x in a[:4]))
+        for lleva in (pareja, np.abs(pareja)):
+            print("   ", ", ".join(str(int(x)) for x in np.sign(elige(a, lleva, 0.125))))
