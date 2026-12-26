@@ -867,6 +867,7 @@ impl Rejilla {
             prima: &self.prima,
             pago: &self.pago,
             fuera: [&[]; PLAZAS],
+            sin_comision: false,
         }
     }
 

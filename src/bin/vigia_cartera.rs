@@ -1,6 +1,6 @@
 //! Binario del paquete raíz. Uso: vigia_cartera CARPETA [--cerrar]
 //! o vigia_cartera --simular cartera_dias.csv, o --tamano DIAS. Sólo lee archivos locales.
-//! Los importes son USDT. Un null es un dato desconocido, nunca un cero imputado.
+//! Los importes son USDT, y el USDC cuenta como USDT. Un null es un dato desconocido, nunca un cero imputado.
 use chrono::{TimeZone, Utc};
 use quantum_engine::model_manifest::write_atomic;
 use risk_engine::{
