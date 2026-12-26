@@ -15,8 +15,8 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_tope, en_nueva_york, reparto, Contado, Dentro, Serie, ANTES, DIA_MS, HORAS,
-    MINUTO_MS, SALTO,
+    cambios, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie, ANTES,
+    DE_GOLPE, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -30,6 +30,11 @@ const NEGOCIA: std::ops::Range<u64> = 9 * 60..16 * 60;
 /// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
 /// abrir hasta que el salto se olvida.
 const REVUELTO: usize = 120;
+/// Lo que se lleva espera en el libro a venderse cuando el precio haya hecho estas veces lo que se esperaba, y estos puntos
+/// básicos más.
+const GANA: [f64; 2] = [2.0, 10.0];
+/// Lo que se aguanta uno que ya no promete nada, en milisegundos.
+pub const AGUANTA_MS: u64 = 60 * MINUTO_MS;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. La décima parte que con la bolsa
 /// cerrada: aquí es sólo una de las medidas, y lo aprendido ya sabe cuánto creerla.
 const SUELO: f64 = 0.1;
@@ -122,6 +127,15 @@ pub enum Nota {
     NoSeSabe,
     /// Cambió de unidad hace un rato: lo que haya se suelta.
     Fuera,
+}
+
+/// Lo que se quiere de un contrato cuando cada uno lleva lo suyo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quiero {
+    /// Parte del total, con su signo. `NaN` si no se opera.
+    pub peso: f64,
+    /// Si ya se lleva, a qué distancia del precio medio se vende con ganancia, en tanto por uno. Cero, en ningún sitio.
+    pub gana: f64,
 }
 
 /// Lo que miran los árboles, o por qué no se les pregunta.
@@ -405,6 +419,79 @@ impl Dia {
         con_tope(&mut salida, &entran, lleva, &self.contratos);
         Some(salida)
     }
+
+    /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
+    pub fn topes(&self, reparto: &Reparto) -> Vec<f64> {
+        reparto.topes(self.series, &self.contratos)
+    }
+
+    /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva no se toca: espera en el libro a venderse
+    /// con ganancia, y sale si la nota va en contra o si, pasada una hora, ya no va a favor. El sitio que queda es para el que
+    /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. El
+    /// que inclinaría la cartera más de la cuenta no entra. `viejos`, los que se llevan desde hace una hora. `llega`, si su
+    /// tope da para su orden más pequeña. Regla y examen: PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md (26 dic 2026).
+    pub fn pesos_por_riesgo(
+        &self,
+        notas: &[Nota],
+        ahora_ms: u64,
+        lleva: &[f64],
+        llega: &[bool],
+        viejos: &[bool],
+        reparto: &Reparto,
+    ) -> Option<Vec<Quiero>> {
+        if [notas.len(), lleva.len(), llega.len(), viejos.len()] != [self.series; 4]
+            || self.contratos.iter().filter(|c| c.se_opera).count() < 6
+        {
+            return None;
+        }
+        let abre = !NEGOCIA.contains(&en_nueva_york(ahora_ms));
+        let nada = |peso| Quiero { peso, gana: 0.0 };
+        let mut salida = vec![nada(f64::NAN); self.series];
+        let mut entran = Vec::new();
+        for c in self.contratos.iter().filter(|c| c.se_opera) {
+            let hay = lleva[c.i];
+            salida[c.i] = nada(0.0);
+            match notas[c.i] {
+                Nota::Puntos(x) if hay != 0.0 => {
+                    let a_favor = x * hay.signum();
+                    if a_favor >= -ENTRA && !(viejos[c.i] && a_favor < 0.0) {
+                        salida[c.i] = Quiero {
+                            peso: hay,
+                            gana: (GANA[0] * a_favor.max(0.0) + GANA[1]) * 1e-4,
+                        };
+                    }
+                }
+                Nota::Puntos(x) if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA => {
+                    entran.push((x.abs() / c.desvio, x.signum() * reparto.tope(c), c));
+                }
+                Nota::NoSeSabe if hay != 0.0 => salida[c.i] = nada(hay),
+                _ => {}
+            }
+        }
+        entran.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let cuentas = cuentas(self.series, &self.contratos);
+        let mut va =
+            (cuentas.each_ref()).map(|x| lleva.iter().zip(x).map(|(l, x)| l * x).sum::<f64>());
+        let mut queda = 1.0 - lleva.iter().map(|l| l.abs()).sum::<f64>();
+        for (_, pide, c) in entran {
+            let peso = pide.signum() * pide.abs().min(queda);
+            let iria: [f64; 2] = std::array::from_fn(|j| va[j] + peso * cuentas[j][c.i]);
+            let inclina = |(antes, iria): (&f64, &f64)| {
+                iria.abs() > DE_GOLPE + 1e-9 && iria.abs() > antes.abs()
+            };
+            // Con lo poco que quede no se pone una orden: el sitio espera a que salga otro
+            if queda <= 0.0
+                || peso.abs() < pide.abs().min(ORDEN)
+                || va.iter().zip(&iria).any(inclina)
+            {
+                continue;
+            }
+            salida[c.i].peso = peso;
+            queda -= peso.abs();
+            va = iria;
+        }
+        Some(salida)
+    }
 }
 
 #[cfg(test)]
@@ -538,6 +625,144 @@ mod pruebas {
         d.contratos[19].con_todos = 3.0;
         let p = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
         assert_eq!(puestos(&p), [16, 17, 18, 19]);
+    }
+
+    /// Con el desvío de los de prueba, 0,01, el peor salto que se supone es de un 21 %: cada uno lleva 0,09 / 0,21 de la cuenta.
+    const REPARTO: Reparto = Reparto {
+        cuenta: 50.0,
+        veces: 7.0,
+        margen: 0.0,
+        exige: 0.0,
+        en_uno: 0.56,
+    };
+    const SUYO: f64 = 0.09 / 0.21 / 7.0;
+
+    #[test]
+    fn cada_uno_lo_suyo_y_primero_el_que_mas_promete_por_lo_que_se_mueve() {
+        let mut d = sueltos();
+        // El cero se mueve el doble: con más nota, promete menos por lo que se mueve, y le cabe menos
+        d.contratos[0].desvio = 0.02;
+        // Al uno casi no se le negocia nada: cien dólares al día por cada dólar de cuenta
+        d.contratos[1].mueve = 5e3;
+        let topes = d.topes(&REPARTO);
+        let cerca = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        cerca(topes[0], 0.09 / 0.30 / 7.0);
+        cerca(topes[1], 0.2 / 7.0);
+        cerca(topes[2], SUYO);
+        let mut notas = puntos(&[0.0; N]);
+        for (i, x) in [18.0, -7.0, 10.0, -9.5, 6.0].into_iter().enumerate() {
+            notas[i] = Nota::Puntos(x);
+        }
+        let con = |notas: &[Nota], lleva: &[f64], llega: &[bool]| {
+            d.pesos_por_riesgo(notas, T, lleva, llega, &[false; N], &REPARTO)
+                .unwrap()
+        };
+        let q = con(&notas, &[0.0; N], &[true; N]);
+        assert!(q.iter().all(|q| q.gana == 0.0));
+        let p: Vec<_> = q.iter().map(|q| q.peso).collect();
+        assert_eq!(p[..5], [topes[0], -topes[1], SUYO, -SUYO, 0.0]);
+        // Con el total casi lleno va primero el dos, que promete más por lo que se mueve, y no le cabe lo suyo entero
+        let mut lleva = [0.0; N];
+        (lleva[10], lleva[11]) = (0.48, -0.48);
+        let mut otras = notas.clone();
+        (otras[10], otras[11]) = (Nota::Puntos(1.0), Nota::Puntos(-1.0));
+        let q = con(&otras, &lleva, &[true; N]);
+        cerca(q[2].peso, 0.04);
+        assert!([0, 1, 3].iter().all(|i| q[*i].peso == 0.0));
+        // El que no llega a su orden más pequeña no ocupa sitio
+        let mut llega = [true; N];
+        llega[2] = false;
+        let q = con(&otras, &lleva, &llega);
+        assert_eq!(q[2].peso, 0.0);
+        cerca(q[3].peso, -0.04);
+        // Sin sitio no entra nadie
+        lleva[12] = 0.04;
+        assert!((0..5).all(|i| con(&otras, &lleva, &[true; N])[i].peso == 0.0));
+    }
+
+    /// El caso que debe fallar: vender en pérdidas, a la hora, uno que todavía promete, o quedarse con uno que ya no.
+    #[test]
+    fn lo_que_se_lleva_espera_ganar_y_a_la_hora_se_suelta_si_no_promete() {
+        let casos = [
+            // Nota, si es viejo, lo que lleva, si sigue y a cuántos puntos se vende
+            (Nota::Puntos(8.0), false, 0.05, true, 26.0),
+            (Nota::Puntos(8.0), true, 0.05, true, 26.0),
+            (Nota::Puntos(-8.0), true, -0.05, true, 26.0),
+            (Nota::Puntos(-3.0), false, 0.05, true, 10.0),
+            (Nota::Puntos(-3.0), true, 0.05, false, 0.0),
+            (Nota::Puntos(0.0), true, 0.05, true, 10.0),
+            (Nota::Puntos(-6.1), false, 0.05, false, 0.0),
+            (Nota::Puntos(6.1), false, -0.05, false, 0.0),
+            (Nota::NoSeSabe, true, 0.05, true, 0.0),
+            (Nota::Fuera, false, 0.05, false, 0.0),
+        ];
+        let mut notas = puntos(&[0.0; N]);
+        let (mut lleva, mut viejos) = ([0.0; N], [false; N]);
+        for (i, (nota, viejo, hay, ..)) in casos.into_iter().enumerate() {
+            (notas[i], viejos[i], lleva[i]) = (nota, viejo, hay);
+        }
+        // También mientras Nueva York negocia, y los más grandes
+        let mut d = sueltos();
+        d.contratos[0].mueve = GRANDE;
+        for ahora in [T, T + 14 * 60 * MINUTO_MS] {
+            let q = d
+                .pesos_por_riesgo(&notas, ahora, &lleva, &[true; N], &viejos, &REPARTO)
+                .unwrap();
+            for (q, (nota, viejo, hay, sigue, gana)) in q.iter().zip(casos) {
+                assert_eq!(q.peso, if sigue { hay } else { 0.0 }, "{nota:?} {viejo}");
+                assert!((q.gana * 1e4 - gana).abs() < 1e-9, "{nota:?} {}", q.gana);
+            }
+        }
+    }
+
+    /// El caso que debe fallar: todo baja a la vez y se compra todo.
+    #[test]
+    fn repartiendo_por_riesgo_tampoco_se_inclina_ni_se_abre_donde_no_se_debe() {
+        let mut d = sueltos();
+        for lado in [1.0, -1.0] {
+            let notas = puntos(&[9.0 * lado; N]);
+            let suma = |d: &Dia, lleva: &[f64], ahora| {
+                let q = d
+                    .pesos_por_riesgo(&notas, ahora, lleva, &[true; N], &[false; N], &REPARTO)
+                    .unwrap();
+                q.iter().map(|q| q.peso * lado).sum::<f64>()
+            };
+            let caben = (DE_GOLPE / SUYO).floor() * SUYO;
+            assert!((suma(&d, &[0.0; N], T) - caben).abs() < 1e-9);
+            // Lo que ya se lleva cuenta. Del otro lado, mientras no sale, hace sitio
+            let mut lleva = [0.0; N];
+            lleva[0] = 0.25 * lado;
+            assert!((suma(&d, &lleva, T) - 0.25).abs() < 1e-9);
+            lleva[0] = -0.25 * lado;
+            let caben = ((DE_GOLPE + 0.25) / SUYO).floor() * SUYO;
+            assert!((suma(&d, &lleva, T) - caben).abs() < 1e-9);
+            // Mientras Nueva York negocia no entra ninguno
+            assert_eq!(suma(&d, &[0.0; N], T + 14 * 60 * MINUTO_MS), 0.0);
+            // Si se mueven el triple cuando se mueven todos, cuentan por tres
+            d.contratos.iter_mut().for_each(|c| c.con_todos = 3.0);
+            assert!((suma(&d, &[0.0; N], T) - SUYO).abs() < 1e-9);
+            d.contratos.iter_mut().for_each(|c| c.con_todos = 1.0);
+            // Los más grandes tampoco
+            d.contratos.iter_mut().for_each(|c| c.mueve = GRANDE);
+            assert_eq!(suma(&d, &[0.0; N], T), 0.0);
+            d.contratos.iter_mut().for_each(|c| c.mueve = 1e6);
+        }
+        let mal = |lleva: &[f64], viejos: &[bool]| {
+            let notas = puntos(&[9.0; N]);
+            d.pesos_por_riesgo(&notas, T, lleva, &[true; N], viejos, &REPARTO)
+                .is_none()
+        };
+        assert!(mal(&[0.0; N - 1], &[false; N]) && mal(&[0.0; N], &[false; N - 1]));
+        d.contratos[5..].iter_mut().for_each(|c| c.se_opera = false);
+        let q = d.pesos_por_riesgo(
+            &puntos(&[9.0; N]),
+            T,
+            &[0.0; N],
+            &[true; N],
+            &[false; N],
+            &REPARTO,
+        );
+        assert!(q.is_none());
     }
 
     #[test]

@@ -63,7 +63,7 @@ const INCLINADA: f64 = 0.25;
 /// esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto, con lo aprendido
 /// llegó al 65 % en dólares y al 95 % de la otra manera, y con la fórmula al 38 y al 98. Con esto, al 37 y al 38, y al 34 y al
 /// 43, ganando lo mismo.
-const DE_GOLPE: f64 = 0.30;
+pub(crate) const DE_GOLPE: f64 = 0.30;
 /// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
 /// que se pone en cada uno a ocho veces el capital.
 pub const ORDEN: f64 = 0.005;
@@ -272,7 +272,7 @@ pub(crate) fn reparto(
 }
 
 /// Lo que cuenta un dólar de cada uno para saber a qué lado va la cartera: uno, y también lo que se mueve.
-fn cuentas(series: usize, contratos: &[Contado]) -> [Vec<f64>; 2] {
+pub(crate) fn cuentas(series: usize, contratos: &[Contado]) -> [Vec<f64>; 2] {
     let mut mueve = vec![1.0; series];
     contratos.iter().for_each(|c| mueve[c.i] = c.con_todos);
     [vec![1.0; series], mueve]
@@ -341,11 +341,20 @@ pub struct Reparto {
 impl Reparto {
     /// La parte del total que puede llevar un contrato: la que en su peor salto quita [`QUITA`] de la cuenta, sin pasar de
     /// lo que se puede comprar y vender de él.
-    fn tope(&self, c: &Contado) -> f64 {
+    pub(crate) fn tope(&self, c: &Contado) -> f64 {
         (QUITA / (PEOR_SALTO[0] + PEOR_SALTO[1] * c.desvio))
             .min(DE_SU_DINERO * c.mueve / self.cuenta)
             .min(self.en_uno)
             / self.veces
+    }
+
+    /// Lo que puede llevar cada uno, en partes del total y en el orden de las series. `NaN` en los que no cuentan o no se operan.
+    pub(crate) fn topes(&self, series: usize, contratos: &[Contado]) -> Vec<f64> {
+        let mut topes = vec![f64::NAN; series];
+        for c in contratos.iter().filter(|c| c.se_opera) {
+            topes[c.i] = self.tope(c);
+        }
+        topes
     }
 }
 
@@ -598,11 +607,7 @@ impl Foto {
 
     /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
     pub fn topes(&self, reparto: &Reparto) -> Vec<f64> {
-        let mut topes = vec![f64::NAN; self.series];
-        for c in self.contratos.iter().filter(|c| c.se_opera) {
-            topes[c.i] = reparto.tope(c);
-        }
-        topes
+        reparto.topes(self.series, &self.contratos)
     }
 
     /// Como [`Foto::pesos`], pero cada contrato lleva lo suyo: hasta su tope el que más se espera que gane, después el
