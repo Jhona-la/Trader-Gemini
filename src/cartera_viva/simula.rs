@@ -387,6 +387,10 @@ fn dato<'a>(consulta: &'a str, clave: &str) -> Option<&'a str> {
 }
 
 impl Bolsa for Grabada {
+    async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+        tramos_simulados(self.monedas.iter().cloned(), 20, 1e9)
+    }
+
     fn ahora(&self) -> u64 {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
@@ -547,7 +551,8 @@ impl Bolsa for Grabada {
         Ok(Cuenta {
             patrimonio: e.patrimonio(),
             posiciones: abiertas.map(|(s, p)| (s.clone(), p.0)).collect(),
-            dobles: false,
+            palancas: self.monedas.iter().map(|s| (s.clone(), 20)).collect(),
+            ..Default::default()
         })
     }
 
