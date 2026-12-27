@@ -4340,7 +4340,11 @@ mod pruebas {
                     for p in m.decidir(foto).unwrap() {
                         let pone = p.metodo == Metodo::Post;
                         puestas[(i / 10) as usize] += u32::from(pone);
-                        m.respuesta(&p, parte(0.0, pone), 100);
+                        // Que no haya turno para quitarla o para preguntar no devuelve ninguna al cupo: la orden se puso
+                        if !pone {
+                            m.respuesta(&p, Ok(Respuesta::SinTurno), 100);
+                        }
+                        m.respuesta(&p, parte(0.0, p.metodo != Metodo::Delete), 100);
                     }
                 }
             }

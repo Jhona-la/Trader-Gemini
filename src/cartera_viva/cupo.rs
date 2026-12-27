@@ -69,7 +69,7 @@ impl Cupo {
         }
     }
 
-    /// Las que quedan en un contrato, si se piensa tener órdenes en `contratos`. Para cerrar, una siempre.
+    /// Las que quedan en un contrato, si se piensa tener órdenes en `contratos`. La salida que no está puesta no las necesita.
     pub(super) fn quedan(&self, simbolo: &str, contratos: usize) -> Quedan {
         let uno_mas = usize::from(!self.con_orden.contains(simbolo));
         let n = contratos.max(self.con_orden.len() + uno_mas).max(1);
@@ -77,7 +77,7 @@ impl Cupo {
         let van = self.puestas.get(simbolo).copied().unwrap_or(0);
         Quedan {
             abrir: ((ABRE * umbral) as u32).saturating_sub(van),
-            cerrar: ((CIERRA * umbral) as u32).max(1).saturating_sub(van),
+            cerrar: ((CIERRA * umbral) as u32).saturating_sub(van),
         }
     }
 }
@@ -115,7 +115,7 @@ mod pruebas {
             quedan(60),
             Quedan {
                 abrir: 0,
-                cerrar: 1
+                cerrar: 0
             }
         );
         for n in 1..=45 {
@@ -178,6 +178,11 @@ mod pruebas {
         // Moviendo cada orden siempre que se puede, el cupo de abrir alcanza para casi todo el ciclo
         for (cada, n) in [(5_250, 20), (7_000, 25), (15_000, 28), (30_000, 33)] {
             assert!(u64::from(Cupo::default().quedan("A", n).abrir) + 1 >= CICLO_MS / cada);
+        }
+        // Y una salida que caduca al ponerse y se repone en cada decisión, que sale sin cupo, no llega al umbral de Binance
+        for cada in [5_000, 10_000, 15_000, 30_000, 60_000] {
+            let umbral = 1e4 / 1.2f64.powi(contratos(cada) as i32 - 1);
+            assert!(((CICLO_MS / cada) as f64) < umbral, "{cada}");
         }
     }
 }

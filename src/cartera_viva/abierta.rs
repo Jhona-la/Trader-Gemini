@@ -853,6 +853,11 @@ mod pruebas {
         mira(&mut m, 390);
         let ve = m.cerca(&uno, 3.0).unwrap();
         assert!(ve.precio[59].is_finite() && ve.precio[56..59].iter().all(|x| x.is_nan()));
+        // Un minuto justo sin mirar ya es de más: en ese no hubo nadie, y no se pone lo del anterior
+        mira(&mut m, 405);
+        mira(&mut m, 480);
+        let ve = m.cerca(&uno, 3.0).unwrap();
+        assert!(ve.precio[59].is_finite() && ve.precio[58].is_nan() && ve.precio[57].is_finite());
         // Lo que se guardó con un ritmo no sirve para otro
         m.a_ritmo(15_000);
         assert!(!m.filas.is_empty());

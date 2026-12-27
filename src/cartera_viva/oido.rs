@@ -262,8 +262,10 @@ impl Canal {
     /// Escucha a estos contratos, y a nadie si no hay ninguno. Con los mismos de antes no se corta nada.
     pub(super) fn escucha_a(&self, nombres: &[&str]) {
         let mut oido = abre(&self.oido);
+        // El catálogo de Binance no viene por orden alfabético
+        let piden: BTreeSet<_> = nombres.iter().copied().collect();
         let hay = oido.as_ref().map(|(o, _)| o.fichas.keys());
-        if hay.map_or(nombres.is_empty(), |hay| hay.eq(nombres)) {
+        if hay.map_or(piden.is_empty(), |hay| hay.eq(piden.iter())) {
             return;
         }
         *oido = (!nombres.is_empty()).then(|| {
@@ -442,7 +444,11 @@ mod pruebas {
         assert!(c.se_puede() && c.mirada().is_some());
         // Con los mismos no se corta nada; con ninguno se deja de escuchar
         c.escucha_a(&["QUIETOUSDT", T]);
+        // Ni cuando vienen en otro orden, que es como los da el catálogo
+        c.escucha_a(&[T, "QUIETOUSDT"]);
         assert!(Arc::ptr_eq(&c.oido().unwrap(), &o));
+        c.escucha_a(&[T, "OTROUSDT"]);
+        assert!(!Arc::ptr_eq(&c.oido().unwrap(), &o));
         c.escucha_a(&[]);
         assert!(c.oido().is_none() && !c.se_puede());
     }

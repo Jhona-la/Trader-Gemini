@@ -28,7 +28,7 @@ pub struct Regla {
 }
 
 /// Las órdenes que Binance deja poner todavía en un contrato antes de que acabe su ciclo de diez minutos: para abrir y para
-/// cerrar.
+/// cerrar. Cerrar lo deja siempre: sin cupo, una salida deja de perseguir al precio, pero se pone, y al acabar su tiempo cruza.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quedan {
     pub abrir: u32,
@@ -135,7 +135,7 @@ impl Mesa {
     }
 
     /// Lo que deja poner Binance en cada moneda, antes de cada [`Mesa::segundo`]. Sin cupo, la orden que hay se queda donde
-    /// está mientras valga, y no se pone otra. Si nunca se dice, no hay tope.
+    /// está mientras valga, y no se pone otra que abra. Si nunca se dice, no hay tope.
     pub fn quedan(&mut self, quedan: Vec<Quedan>) {
         self.quedan = quedan;
     }
@@ -286,6 +286,7 @@ impl Mesa {
                 // Quitarla porque ya no se quiere no gasta cupo. Cambiarla de sitio, sí
                 let vivida = cupo.is_none() || ahora_ms.saturating_sub(v.enviada_ms) >= VIDA_MS;
                 let sobra = matches!(quiere, Quiere::Fuera | Quiere::Soltar) && gana.is_none();
+                let queda = queda || cierra && quiere == Quiere::Cruzar;
                 let puede_mover = (l.enviada_ms)
                     .is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms)
                     && (sobra || queda && vivida);
@@ -321,7 +322,8 @@ impl Mesa {
                 }
                 None => (falta, quiere),
             };
-            let (Some((lado, cantidad, solo_reduce)), false) = (falta, espera || !queda) else {
+            let puede = !espera && (queda || cierra);
+            let (Some((lado, cantidad, solo_reduce)), true) = (falta, puede) else {
                 continue;
             };
             let id = self.siguiente;
@@ -382,7 +384,8 @@ impl Linea {
     fn por_delante(&self, regla: Regla, libro: Cotizacion) -> Cotizacion {
         let escalon = regla.escalon;
         // Sin libro no hay hueco que medir, y tampoco es mayor
-        let cabe = escalon > 0.0 && libro.venta - libro.compra > 2.5 * escalon;
+        let cabe =
+            escalon > 0.0 && libro.compra > 0.0 && libro.venta - libro.compra > 2.5 * escalon;
         if !cabe {
             return libro;
         }
@@ -546,16 +549,61 @@ mod tests {
             ve(&mut m, 0.0, 0, 0, 100.0, 61_000),
             [Mandato::Quitar { moneda: 0, id: 1 }]
         );
-        // Cerrar tiene su propio cupo
+        // Cerrar tiene su propio cupo, y sin él se pone igual: Binance lo deja siempre
+        let sale = |v: &[Mandato]| {
+            matches!(
+                v,
+                [Mandato::Poner {
+                    solo_reduce: true,
+                    ..
+                }]
+            )
+        };
         let mut m = mesa(0.4);
-        assert_eq!(ve(&mut m, 0.0, 9, 0, 100.0, 60_000), []);
-        assert!(matches!(
-            ve(&mut m, 0.0, 0, 1, 100.0, 60_000)[..],
-            [Mandato::Poner {
-                solo_reduce: true,
-                ..
-            }]
-        ));
+        assert!(sale(&ve(&mut m, 0.0, 0, 0, 100.0, 60_000)));
+        m.parte(0, 1, 0.0, true);
+        // Lo que no hace es perseguir al precio, y con cupo sí
+        assert_eq!(ve(&mut m, 0.0, 9, 0, 99.0, 66_000), []);
+        let quita = [Mandato::Quitar { moneda: 0, id: 1 }];
+        assert_eq!(ve(&mut m, 0.0, 0, 1, 99.0, 66_000), quita);
+        // La que caduca al ponerse se vuelve a poner
+        m.parte(0, 1, 0.0, false);
+        assert!(sale(&ve(&mut m, 0.0, 0, 0, 99.0, 67_000)));
+        // Y al acabar su tiempo cruza, con cupo o sin él; la que abre, no
+        for (hay, meta) in [(0.4, 0.0), (0.0, 0.4)] {
+            let mut m = mesa(hay);
+            ve(&mut m, meta, 1, 1, 100.0, 60_000);
+            m.parte(0, 1, 0.0, true);
+            m.quedan(vec![Quedan {
+                abrir: 0,
+                cerrar: 0,
+            }]);
+            let libro = |ms| Cotizacion {
+                compra: 100.0,
+                venta: 100.01,
+                hora_ms: ms,
+            };
+            let mut tarde = |ms| m.segundo(ms, &[libro(ms)], &[f64::NAN], false);
+            let fin = 60_000 + 3_300_000;
+            let cierra = hay > 0.0;
+            assert_eq!(tarde(fin).contains(&quita[0]), cierra);
+            m.parte(0, 1, 0.0, !cierra);
+            let v = m.segundo(fin + 1_000, &[libro(fin + 1_000)], &[f64::NAN], false);
+            assert_eq!(matches!(v[..], [Mandato::Cruzar { .. }]), cierra, "{v:?}");
+        }
+        // Vender con ganancia también es cerrar: no gasta lo de abrir ni lo necesita
+        let mut m = mesa(0.4);
+        m.gana(0, 0.01);
+        m.quedan(vec![Quedan {
+            abrir: 0,
+            cerrar: 1,
+        }]);
+        let libro = Cotizacion {
+            compra: 100.0,
+            venta: 100.01,
+            hora_ms: 60_000,
+        };
+        assert!(sale(&m.segundo(60_000, &[libro], &[f64::NAN], false)));
     }
 
     /// Una que se queda por joven se mueve en cuanto cumple, sin esperar al minuto siguiente.
