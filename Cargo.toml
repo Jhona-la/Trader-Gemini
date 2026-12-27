@@ -110,6 +110,10 @@ name = "cartera_seis"
 path = "src/bin/cartera_seis.rs"
 
 [[bin]]
+name = "repasa_cierre"
+path = "src/bin/repasa_cierre.rs"
+
+[[bin]]
 name = "vigia_cartera"
 path = "src/bin/vigia_cartera.rs"
 

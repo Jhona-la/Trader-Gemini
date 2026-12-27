@@ -27,7 +27,7 @@
 //! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
 //! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
 //! TG_CARTERA_BOLSA_CADA_PRECIO=1 despierta el reparto entre decisiones, sólo con EN_UNO y la bolsa abierta.
-//! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
+//! TG_CARTERA_BOLSA_PIERDE, de 0.01 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
 //! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
 //! que se gana entre semana está en contratos pequeños, y con órdenes grandes se pierde (PREREGISTRO_CUANTO_DINERO_CABE.md).
