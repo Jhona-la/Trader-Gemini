@@ -342,6 +342,9 @@ mod pruebas {
     }
 
     impl Bolsa for Feria {
+        async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+            tramos_simulados((0..TODOS).map(nombre), 20, 1e9)
+        }
         fn ahora(&self) -> u64 {
             self.ahora.load(Ordering::Relaxed)
         }

@@ -561,6 +561,19 @@ impl Foto {
         tope: f64,
         sabe: Option<&Aprendido>,
     ) -> Option<Vec<f64>> {
+        self.pesos_en_orden(vistos, lleva, llega, tope, sabe)
+            .map(|p| p.0)
+    }
+
+    /// Los pesos y los índices por prioridad para aplicar el margen de la cuenta.
+    pub fn pesos_en_orden(
+        &self,
+        vistos: &[Vistos],
+        lleva: &[f64],
+        llega: &[bool],
+        tope: f64,
+        sabe: Option<&Aprendido>,
+    ) -> Option<(Vec<f64>, Vec<usize>)> {
         let casan = |n: usize| n == self.series;
         if !casan(lleva.len())
             || !casan(llega.len())
@@ -602,7 +615,7 @@ impl Foto {
         }
         let orden: Vec<_> = opciones.iter().map(|(i, _)| *i).collect();
         con_tope(&mut salida, &orden, lleva, &self.contratos);
-        Some(salida)
+        Some((salida, orden))
     }
 
     /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
@@ -614,6 +627,7 @@ impl Foto {
     /// siguiente, y así hasta llenar el total. Lo que se espera que gane un dólar es lo que se ha apartado, en desviaciones,
     /// por la raíz de lo que se mueve. Lo que ya se lleva cuenta con el margen a favor, y lo que se añade, con el margen en
     /// contra. `llega`, si su tope da para su orden más pequeña. Los topes, en [`Foto::topes`].
+    /// Devuelve también los índices de los aumentos por orden de certeza.
     pub fn pesos_por_riesgo(
         &self,
         vistos: &[Vistos],
@@ -621,7 +635,7 @@ impl Foto {
         llega: &[bool],
         reparto: &Reparto,
         sabe: Option<&Aprendido>,
-    ) -> Option<Vec<f64>> {
+    ) -> Option<(Vec<f64>, Vec<usize>)> {
         let casan = |n: usize| n == self.series;
         if !casan(lleva.len())
             || !casan(llega.len())
@@ -640,7 +654,7 @@ impl Foto {
         lleva: &[f64],
         llega: &[bool],
         reparto: &Reparto,
-    ) -> Vec<f64> {
+    ) -> (Vec<f64>, Vec<usize>) {
         let mut mueve = vec![1.0; self.series];
         (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
         let cuentas = [vec![1.0; self.series], mueve];
@@ -701,7 +715,8 @@ impl Foto {
                 }
             }
         }
-        salida
+        let orden = tramos.iter().filter(|t| t.3).map(|t| t.1).collect();
+        (salida, orden)
     }
 }
 
@@ -1370,7 +1385,7 @@ pub(crate) mod pruebas {
             .map(|(i, hay)| (*i, -hay.signum() * (1.0 + *i as f64 / 100.0)))
             .collect();
         nota.extend([(20, 3.0), (21, -3.0)]);
-        let w = f.reparte(&en(&nota), &en(&dentro), &TODOS, &r);
+        let (w, _) = f.reparte(&en(&nota), &en(&dentro), &TODOS, &r);
         assert_eq!([w[20], w[21]], [-tope, tope]);
         assert_eq!(w[1..10], en(&dentro)[1..10]);
         assert!(
@@ -1382,7 +1397,7 @@ pub(crate) mod pruebas {
         // Con la misma nota va antes el que más se mueve, aunque le quepa menos
         f.contratos[6].desvio = 4.0 * CORRIENTE;
         let nota = [(4, -1.0), (5, -1.0), (6, -1.0)];
-        let w = f.reparte(&en(&nota), &NADA, &TODOS, &r);
+        let (w, _) = f.reparte(&en(&nota), &NADA, &TODOS, &r);
         let suyo = f.topes(&r)[6];
         assert!(suyo < 0.6 * tope);
         // Tres compras de golpe inclinarían más de la cuenta: cede la última
@@ -1390,9 +1405,9 @@ pub(crate) mod pruebas {
         // El que con su tope no llega a una orden no ocupa sitio, y el que casi no se ha apartado no entra
         let mut llega = TODOS;
         llega[6] = false;
-        let w = f.reparte(&en(&nota), &NADA, &llega, &r);
+        let (w, _) = f.reparte(&en(&nota), &NADA, &llega, &r);
         assert_eq!([w[4], w[5], w[6]], [tope, tope, 0.0]);
-        assert_eq!(f.reparte(&en(&[(4, 0.14)]), &NADA, &TODOS, &r), NADA);
+        assert_eq!(f.reparte(&en(&[(4, 0.14)]), &NADA, &TODOS, &r).0, NADA);
         // Con cinco que se operan no hay reparto, ni con listas que no casan
         let (c, vela) = (inventa(), vispera() + 20 * HORA_MS);
         let v = [vistos(vela, 5, &ultimos(&c))];
@@ -1415,7 +1430,7 @@ pub(crate) mod pruebas {
         let lleva = en(&[(0, 0.25), (1, -0.25), (2, 0.25), (3, -0.25)]);
         let reparte = |de_dos: f64, de_fuera: f64, r: &Reparto| {
             let nota = en(&[(0, -3.0), (1, 3.0), (2, de_dos), (3, 1.2), (4, de_fuera)]);
-            f.reparte(&nota, &lleva, &TODOS, r)
+            f.reparte(&nota, &lleva, &TODOS, r).0
         };
         let cerca = |w: Vec<f64>, son: [f64; 5]| {
             assert!(
@@ -1431,7 +1446,7 @@ pub(crate) mod pruebas {
         cerca(reparte(0.4, 0.0, &r), [0.25, -0.25, 0.0, -0.25, 0.0]);
         // El que lleva poco se la da
         let poco = f.topes(&PRUEBA)[2];
-        let w = f.reparte(&en(&[(2, 0.4)]), &en(&[(2, poco)]), &TODOS, &PRUEBA);
+        let (w, _) = f.reparte(&en(&[(2, 0.4)]), &en(&[(2, poco)]), &TODOS, &PRUEBA);
         assert_eq!(w, en(&[(2, -poco)]));
         // Pidiendo certeza sale también el de dentro que no la tiene
         let exige = Reparto { exige: 1.0, ..r };
@@ -1448,34 +1463,34 @@ pub(crate) mod pruebas {
             let nota = [-lado; CONTRATOS_PRUEBA];
             let suma = |w: &[f64]| w.iter().map(|w| w * lado).sum::<f64>();
             let caben = (DE_GOLPE / tope).floor();
-            let w = f.reparte(&nota, &NADA, &TODOS, &PRUEBA);
+            let (w, _) = f.reparte(&nota, &NADA, &TODOS, &PRUEBA);
             assert!((suma(&w) - caben * tope).abs() < 1e-9 && caben == 4.0);
             // Con dos a medias, lo que les falta también cuenta: caben ellos y uno más, y no se vende nada
             let lleva = en(&[(0, 0.6 * tope * lado), (1, 0.6 * tope * lado)]);
-            let w = f.reparte(&nota, &lleva, &TODOS, &PRUEBA);
+            let (w, _) = f.reparte(&nota, &lleva, &TODOS, &PRUEBA);
             assert!((0..2).all(|i| w[i] * lado >= 0.6 * tope));
             assert!(suma(&w) > suma(&lleva) + tope && suma(&w) <= DE_GOLPE + 1e-9);
             // Cinco que ya van justos: a los que menos convencen no se les añade, y tampoco se les quita
             let lleva = en(&[0, 1, 2, 3, 4].map(|i| (i, 0.75 * tope * lado)));
-            let w = f.reparte(&nota, &lleva, &TODOS, &PRUEBA);
+            let (w, _) = f.reparte(&nota, &lleva, &TODOS, &PRUEBA);
             assert!((0..5).all(|i| w[i] * lado >= 0.75 * tope));
             assert_eq!([w[0], w[4]], [tope * lado, lleva[4]]);
             assert!(suma(&w) <= DE_GOLPE + 1e-9);
             // Ya cargado, no abre nadie
             let lleva = en(&[0, 1, 2, 3].map(|i| (i, tope * lado)));
             assert!(suma(&lleva) >= INCLINADA);
-            assert_eq!(f.reparte(&nota, &lleva, &TODOS, &PRUEBA), lleva);
+            assert_eq!(f.reparte(&nota, &lleva, &TODOS, &PRUEBA).0, lleva);
             // Ni uno que por poco dinero que lleve no llegaría al tope de golpe
             f.contratos[9].desvio = 4.0 * CORRIENTE;
             let lleva = en(&[0, 1, 2, 3].map(|i| (i, 0.255 / 4.0 * lado)));
             assert!(0.255 + f.topes(&PRUEBA)[9] < DE_GOLPE);
             let mut nota = nota;
             nota[..4].fill(-0.1 * lado);
-            assert_eq!(f.reparte(&nota, &lleva, &TODOS, &PRUEBA), lleva);
+            assert_eq!(f.reparte(&nota, &lleva, &TODOS, &PRUEBA).0, lleva);
             f.contratos[9].desvio = CORRIENTE;
             // Si se mueven el triple, cuentan por tres
             (f.contratos.iter_mut()).for_each(|c| c.con_todos = 3.0);
-            let w = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &PRUEBA);
+            let (w, _) = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &PRUEBA);
             assert!((suma(&w) - tope).abs() < 1e-9);
             (f.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
         }

@@ -16,6 +16,7 @@ use execution_engine::{
     puente_cuenta::DatoPosicion,
     reparto,
 };
+use quantum_arena::mantenimiento::{self, Tablas};
 use risk_engine::perdida_diaria::{dia_utc, MS_POR_DIA_UTC};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,6 +100,7 @@ const ABIERTAS: &str = "/fapi/v1/openOrders";
 const CONDICIONALES: &str = "/fapi/v1/openAlgoOrders";
 const MODO: &str = "/fapi/v1/positionSide/dual";
 const APALANCAMIENTO: &str = "/fapi/v1/leverage";
+const TRAMOS: &str = "/fapi/v1/leverageBracket";
 const COMISION: &str = "/fapi/v1/commissionRate";
 const TRATOS: &str = "/fapi/v1/userTrades";
 
@@ -294,6 +296,12 @@ fn publicar_direccion(ruta: &Path, linea: &str) -> std::io::Result<()> {
 struct Cuenta {
     patrimonio: f64,
     posiciones: Mapa<f64>,
+    tramos: Arc<Tablas>,
+    palancas: Mapa<u8>,
+    techos: Mapa<f64>,
+    iniciales: Mapa<f64>,
+    ajeno: f64,
+    mantenimiento: f64,
     /// Alguna moneda tiene los dos lados abiertos. Aquí no pasa solo: se cierra todo.
     dobles: bool,
 }
@@ -349,6 +357,9 @@ trait Bolsa: Send + Sync + 'static {
         _hasta: u64,
     ) -> impl Future<Output = Resultado<fuera::Velas>> + Send {
         async { Ok(Vec::new()) }
+    }
+    fn tramos(&self) -> impl Future<Output = Resultado<Tablas>> + Send {
+        async { Err("sin tramos".into()) }
     }
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
@@ -1328,6 +1339,7 @@ fn leer_cuenta(texto: &str, reserva: &ReservaSeis) -> Resultado<Cuenta> {
         patrimonio,
         dobles: posiciones.len() < lados,
         posiciones,
+        ..Default::default()
     })
 }
 
@@ -2466,6 +2478,10 @@ impl Bolsa for Testnet {
         Ok(reglas)
     }
 
+    async fn tramos(&self) -> Resultado<Tablas> {
+        mantenimiento::leer(&self.privada(TRAMOS).await?)
+    }
+
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
         let (reserva, en_usdc) = (self.reserva()?, self.en_usdc()?);
         let mut foto = self.filas_de(CUENTA).await?;
@@ -2489,6 +2505,10 @@ impl Bolsa for Testnet {
         } else {
             apalancamientos(filas(&foto["positions"])?)
         };
+        if self.papel == Papel::Bolsa {
+            cuenta.margenes(&foto)?;
+            cuenta.palancas = nuevos.clone();
+        }
         if let Ok(mut anteriores) = self.apalancamientos.lock() {
             for (s, x) in &mut nuevos {
                 if let Some(&previo) = anteriores.get(s).filter(|&&p| p > 0) {
@@ -3015,6 +3035,11 @@ impl Motor {
                 }
             }
         }
+        if cuenta.is_some_and(|c| c.frena(0.0, ahora)) {
+            if let Some(r) = self.ronda.as_mut().filter(|r| r.bolsa) {
+                r.mesa.solo_reducir();
+            }
+        }
         let parada = libros.is_empty() || self.revisar_abiertas() || self.contrastar_cuenta;
         let mut salida = self.gestionar(ahora, libros, parada)?;
         if self.registro.diario.liquidando {
@@ -3378,6 +3403,7 @@ async fn vigilar<B: Bolsa>(
     let mut iniciada = false;
     let mut contar = Instant::now();
     let mut tramo: Option<apunte::Tramo> = None;
+    let mut tramos = Arc::default();
     let mut apuntes = JoinSet::<Resultado<()>>::new();
     let detalle = (config.estado).with_file_name(if receta.es_bolsa() {
         "detalle_bolsa.jsonl"
@@ -3472,6 +3498,9 @@ async fn vigilar<B: Bolsa>(
         let t = b.ahora();
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
+            if receta.es_bolsa() {
+                cerrada::actualizar_tramos(&mut tramos, b.tramos().await);
+            }
             objetivo = None;
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
@@ -3554,8 +3583,14 @@ async fn vigilar<B: Bolsa>(
         let ahora = b.ahora();
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
-            Ok(c) if dia_utc(inicio) == dia_utc(ahora) => {
+            Ok(mut c) if dia_utc(inicio) == dia_utc(ahora) => {
                 motor.contrastar_cuenta = false;
+                c.tramos = Arc::clone(&tramos);
+                if let Some(r) = motor.ronda.as_ref().filter(|r| r.bolsa) {
+                    for (i, s) in r.nombres.iter().enumerate() {
+                        c.reservar(s, r.mesa.comprometido(i, r.reales[i].unwrap_or_default()));
+                    }
+                }
                 Some(c)
             }
             Ok(_) => None, // No usar una cuenta de ayer como saldo de medianoche.
@@ -3707,6 +3742,24 @@ async fn vigilar<B: Bolsa>(
 }
 
 #[cfg(test)]
+fn tramos_simulados(
+    nombres: impl IntoIterator<Item = String>,
+    x: u8,
+    techo: f64,
+) -> Resultado<mantenimiento::Tablas> {
+    let filas: Value = nombres
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "symbol": s, "brackets": [{"notionalFloor": 0, "notionalCap": techo,
+                "initialLeverage": x, "maintMarginRatio": 0.01, "cum": 0}]
+            })
+        })
+        .collect();
+    mantenimiento::leer(&filas.to_string())
+}
+
+#[cfg(test)]
 mod simula;
 
 #[cfg(test)]
@@ -3840,7 +3893,7 @@ mod pruebas {
         Cuenta {
             patrimonio,
             posiciones,
-            dobles: false,
+            ..Default::default()
         }
     }
 
@@ -4141,6 +4194,21 @@ mod pruebas {
         assert!(pide(&mut r, 120).is_empty());
         quiere(&mut r, -0.106);
         pone(&pide(&mut r, 123), Lado::Venta, 0.06);
+    }
+
+    #[test]
+    fn con_mantenimiento_alto_una_meta_anterior_solo_puede_cerrar() {
+        let abre = de_bolsa(Mapa::from([(S.into(), (0.1, 100.0))]));
+        let mut c = cuenta(0.0, INICIO);
+        c.mantenimiento = INICIO * 0.5;
+        assert_eq!(paso(&mut motor(), T, &c, Some(&abre)).len(), 1);
+        c.mantenimiento += 0.01;
+        assert!(paso(&mut motor(), T, &c, Some(&abre)).is_empty());
+        c.posiciones.insert(S.into(), 1.0);
+        let cierra = de_bolsa(Mapa::new());
+        let salida = paso(&mut motor(), T, &c, Some(&cierra));
+        assert_eq!(salida.len(), 1);
+        assert!(salida[0].no_abre());
     }
 
     /// El caso que debe fallar: uno que al empezar la hora no se quería no entra hasta la hora siguiente, o el que sobra se
@@ -5406,6 +5474,16 @@ mod pruebas {
     }
 
     #[test]
+    fn tramos_firmados_de_la_cuenta_sin_simbolo_y_con_peso_uno() {
+        let p = Peticion::privada(Metodo::Get, TRAMOS, String::new()).unwrap();
+        assert!(p.firmada && p.consulta.is_empty());
+        assert_eq!(
+            (p.origen(), p.ruta, p.coste.peso, p.coste.ordenes),
+            (TESTNET, "/fapi/v1/leverageBracket", 1, 0)
+        );
+    }
+
+    #[test]
     fn tras_reiniciar_baja_desde_lo_leido_incluso_sin_posicion() {
         let foto = json!([
             {"symbol": S, "positionAmt": "0", "leverage": "5"},
@@ -5693,6 +5771,9 @@ mod pruebas {
     }
 
     impl Bolsa for CuentaSimulada {
+        async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+            tramos_simulados([S.into()], 20, 1e9)
+        }
         fn ahora(&self) -> u64 {
             T + self.origen.elapsed().as_millis() as u64
         }
@@ -6009,6 +6090,9 @@ mod pruebas {
     }
 
     impl Bolsa for MercadoSimulado {
+        async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+            tramos_simulados(self.monedas.iter().map(|s| s.to_string()), 20, 1e9)
+        }
         async fn fuera(&self, p: usize, s: &str, _: u64, z: u64) -> Resultado<fuera::Velas> {
             if s.starts_with('0') {
                 return Err("rota".into());

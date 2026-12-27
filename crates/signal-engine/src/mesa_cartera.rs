@@ -123,6 +123,23 @@ impl Mesa {
         self.lineas[moneda].posicion
     }
 
+    /// Dólares expuestos si se llena lo que falta. Un cierre pendiente aún no libera margen.
+    pub fn comprometido(&self, moneda: usize, precio: f64) -> f64 {
+        let l = &self.lineas[moneda];
+        let abre = l.viva.filter(|v| signo(v.lado) * l.posicion >= 0.0);
+        l.posicion.abs() * precio
+            + abre.map_or(0.0, |v| {
+                (v.cantidad - v.llenado).max(0.0) * v.precio.unwrap_or(precio).max(precio)
+            })
+    }
+
+    /// Conserva las salidas aunque el margen impida abrir con una meta anterior.
+    pub fn solo_reducir(&mut self) {
+        for l in &mut self.lineas {
+            l.meta = l.meta.clamp(l.posicion.min(0.0), l.posicion.max(0.0));
+        }
+    }
+
     /// Ninguna orden viva en ninguna moneda.
     pub fn quieta(&self) -> bool {
         self.lineas.iter().all(|l| l.viva.is_none())
@@ -386,6 +403,43 @@ impl Linea {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn la_orden_a_medias_reserva_solo_el_resto_y_un_cierre_no_libera_antes_de_tiempo() {
+        let regla = Regla {
+            paso: 0.01,
+            minimo_usdt: 5.0,
+        };
+        let mut mesa = Mesa::nueva(vec![regla], &[0.1], 1).unwrap();
+        let libro = Cotizacion {
+            compra: 100.0,
+            venta: 100.01,
+            hora_ms: 10_000,
+        };
+        mesa.quiero(0, 0.4);
+        assert!(matches!(
+            mesa.segundo(10_000, &[libro], &[f64::NAN], false)[0],
+            Mandato::Poner { id: 1, .. }
+        ));
+        mesa.parte(0, 1, 0.1, true);
+        assert!((mesa.comprometido(0, 100.0) - 40.0).abs() < 1e-9);
+        mesa.solo_reducir();
+        assert!(matches!(
+            mesa.segundo(10_001, &[libro], &[f64::NAN], false)
+                .as_slice(),
+            [Mandato::Quitar { id: 1, .. }]
+        ));
+        mesa.parte(0, 1, 0.1, false);
+        mesa.quiero(0, 0.0);
+        assert!(matches!(
+            mesa.segundo(10_002, &[libro], &[f64::NAN], false)[0],
+            Mandato::Poner {
+                solo_reduce: true,
+                ..
+            }
+        ));
+        assert!((mesa.comprometido(0, 100.0) - 20.0).abs() < 1e-9);
+    }
 
     struct Azar(u64);
     impl Azar {

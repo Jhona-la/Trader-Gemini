@@ -372,6 +372,7 @@ impl Dia {
 
     /// Parte del capital que debe haber ahora en cada contrato, con su signo. `lleva`, `llega` y `tope`, como en
     /// [`crate::bolsa_cerrada::Foto::pesos`]. `NaN` en los que no se operan. `None` si se opera en menos de seis.
+    /// Devuelve también los índices por prioridad, primero los que siguen.
     pub fn pesos(
         &self,
         notas: &[Nota],
@@ -379,13 +380,14 @@ impl Dia {
         lleva: &[f64],
         llega: &[bool],
         tope: f64,
-    ) -> Option<Vec<f64>> {
+    ) -> Option<(Vec<f64>, Vec<usize>)> {
         if [notas.len(), lleva.len(), llega.len()] != [self.series; 3] {
             return None;
         }
         let abre = !NEGOCIA.contains(&en_nueva_york(ahora_ms));
         let mut salida = vec![f64::NAN; self.series];
         let mut entran = Vec::new();
+        let mut orden = Vec::new();
         let (mut hay, mut puestos) = (0, 0);
         for c in self.contratos.iter().filter(|c| c.se_opera) {
             hay += 1;
@@ -401,6 +403,7 @@ impl Dia {
                 };
                 if sigue {
                     salida[c.i] = lado * tope;
+                    orden.push(c.i);
                 }
             } else if let Nota::Puntos(x) = notas[c.i] {
                 if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA {
@@ -417,7 +420,8 @@ impl Dia {
         (entran.iter()).for_each(|(i, x)| salida[*i] = x.signum() * tope);
         let entran: Vec<_> = entran.into_iter().map(|(i, _)| i).collect();
         con_tope(&mut salida, &entran, lleva, &self.contratos);
-        Some(salida)
+        orden.extend(entran);
+        Some((salida, orden))
     }
 
     /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
@@ -430,6 +434,7 @@ impl Dia {
     /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. El
     /// que inclinaría la cartera más de la cuenta no entra. `viejos`, los que se llevan desde hace una hora. `llega`, si su
     /// tope da para su orden más pequeña. Regla y examen: PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md (26 dic 2026).
+    /// Devuelve también los índices de las entradas por orden de preferencia.
     pub fn pesos_por_riesgo(
         &self,
         notas: &[Nota],
@@ -438,7 +443,7 @@ impl Dia {
         llega: &[bool],
         viejos: &[bool],
         reparto: &Reparto,
-    ) -> Option<Vec<Quiero>> {
+    ) -> Option<(Vec<Quiero>, Vec<usize>)> {
         if [notas.len(), lleva.len(), llega.len(), viejos.len()] != [self.series; 4]
             || self.contratos.iter().filter(|c| c.se_opera).count() < 6
         {
@@ -472,6 +477,7 @@ impl Dia {
         let cuentas = cuentas(self.series, &self.contratos);
         let mut va =
             (cuentas.each_ref()).map(|x| lleva.iter().zip(x).map(|(l, x)| l * x).sum::<f64>());
+        let mut orden = Vec::new();
         let mut queda = 1.0 - lleva.iter().map(|l| l.abs()).sum::<f64>();
         for (_, pide, c) in entran {
             let peso = pide.signum() * pide.abs().min(queda);
@@ -487,10 +493,11 @@ impl Dia {
                 continue;
             }
             salida[c.i].peso = peso;
+            orden.push(c.i);
             queda -= peso.abs();
             va = iria;
         }
-        Some(salida)
+        Some((salida, orden))
     }
 }
 
@@ -552,7 +559,7 @@ mod pruebas {
         ] {
             (notas[i], lleva[i]) = (nota, hay);
         }
-        let p = sueltos()
+        let (p, _) = sueltos()
             .pesos(&notas, T, &lleva, &[true; N], TOPE)
             .unwrap();
         let espera = [TOPE, -TOPE, 0.0, TOPE, 0.0, 0.0, -TOPE, 0.0, 0.0, 0.0];
@@ -577,7 +584,7 @@ mod pruebas {
             (minuto(16 * 60 - 1), false),
             (minuto(16 * 60), true),
         ] {
-            let p = d.pesos(&notas, ahora, &lleva, &[true; N], TOPE).unwrap();
+            let (p, _) = d.pesos(&notas, ahora, &lleva, &[true; N], TOPE).unwrap();
             let espera = if entra { vec![0] } else { vec![] };
             assert_eq!(puestos(&p), espera, "{ahora}");
         }
@@ -598,10 +605,10 @@ mod pruebas {
         // Hay sitio para seis más, los últimos. La venta del que sale también inclina: con ella y tres más serían cuatro
         // décimas, así que la que menos convence espera
         let mut llega = [true; N];
-        let p = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
+        let (p, _) = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
         assert_eq!(puestos(&p), [1, 2, 3, 14, 16, 17, 18, 19]);
         llega[19] = false;
-        let p = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
+        let (p, _) = d.pesos(&notas, T, &lleva, &llega, 0.1).unwrap();
         let espera = (0.0, -0.1);
         assert_eq!(
             (p[19], p[15]),
@@ -615,7 +622,7 @@ mod pruebas {
         let mut d = sueltos();
         let notas = puntos(&std::array::from_fn::<_, N, _>(|i| 7.0 + i as f64));
         let nada = [0.0; N];
-        let p = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
+        let (p, _) = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
         assert_eq!(
             puestos(&p),
             [14, 15, 16, 17, 18, 19],
@@ -623,7 +630,7 @@ mod pruebas {
         );
         // Uno que se mueve el triple gasta el sitio de tres
         d.contratos[19].con_todos = 3.0;
-        let p = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
+        let (p, _) = d.pesos(&notas, T, &nada, &[true; N], 0.05).unwrap();
         assert_eq!(puestos(&p), [16, 17, 18, 19]);
     }
 
@@ -656,6 +663,7 @@ mod pruebas {
         let con = |notas: &[Nota], lleva: &[f64], llega: &[bool]| {
             d.pesos_por_riesgo(notas, T, lleva, llega, &[false; N], &REPARTO)
                 .unwrap()
+                .0
         };
         let q = con(&notas, &[0.0; N], &[true; N]);
         assert!(q.iter().all(|q| q.gana == 0.0));
@@ -705,7 +713,7 @@ mod pruebas {
         let mut d = sueltos();
         d.contratos[0].mueve = GRANDE;
         for ahora in [T, T + 14 * 60 * MINUTO_MS] {
-            let q = d
+            let (q, _) = d
                 .pesos_por_riesgo(&notas, ahora, &lleva, &[true; N], &viejos, &REPARTO)
                 .unwrap();
             for (q, (nota, viejo, hay, sigue, gana)) in q.iter().zip(casos) {
@@ -722,7 +730,7 @@ mod pruebas {
         for lado in [1.0, -1.0] {
             let notas = puntos(&[9.0 * lado; N]);
             let suma = |d: &Dia, lleva: &[f64], ahora| {
-                let q = d
+                let (q, _) = d
                     .pesos_por_riesgo(&notas, ahora, lleva, &[true; N], &[false; N], &REPARTO)
                     .unwrap();
                 q.iter().map(|q| q.peso * lado).sum::<f64>()
@@ -769,7 +777,8 @@ mod pruebas {
     fn con_menos_de_seis_no_se_opera() {
         let mut d = sueltos();
         let notas = puntos(&[7.0; N]);
-        let con = |d: &Dia, notas: &[Nota]| d.pesos(notas, T, &[0.0; N], &[true; N], TOPE);
+        let con =
+            |d: &Dia, notas: &[Nota]| d.pesos(notas, T, &[0.0; N], &[true; N], TOPE).map(|p| p.0);
         d.contratos[6..].iter_mut().for_each(|c| c.se_opera = false);
         assert!(con(&d, &notas).unwrap()[6].is_nan());
         d.contratos[5].se_opera = false;

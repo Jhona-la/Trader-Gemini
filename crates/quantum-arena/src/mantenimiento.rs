@@ -2,12 +2,14 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Tramo {
     #[serde(rename = "notionalFloor")]
     piso: f64,
     #[serde(rename = "notionalCap")]
-    techo: f64,
+    pub techo: f64,
+    #[serde(rename = "initialLeverage", skip_serializing_if = "Option::is_none")]
+    pub palanca: Option<u8>,
     #[serde(rename = "maintMarginRatio")]
     pub tasa: f64,
     #[serde(rename = "cum")]
