@@ -23,6 +23,13 @@ pub(super) fn actualizar_tramos(tablas: &mut Arc<Tablas>, lectura: Resultado<Tab
 }
 
 impl Cuenta {
+    pub(super) fn marca(&mut self, s: &str, q: f64, entrada: &Value, pnl: &Value) {
+        let e = numero(entrada).unwrap_or(f64::NAN);
+        let p = e + numero(pnl).unwrap_or(f64::NAN) / q;
+        if e > 0.0 && p > 0.0 && p.is_finite() {
+            self.marcas.insert(s.into(), p);
+        }
+    }
     pub(super) fn frena(&self, calculado: f64, ahora: u64) -> bool {
         let alto = self.mantenimiento.max(calculado) > 0.5 * self.patrimonio;
         if alto {
@@ -36,6 +43,8 @@ impl Cuenta {
         self.mantenimiento = numero(&foto["totalMaintMargin"])?;
         for f in filas(&foto["positions"])? {
             let s = simbolo(f)?;
+            let q = numero(&f["positionAmt"]).unwrap_or_default();
+            self.marca(s, q, &f["entryPrice"], &f["unrealizedProfit"]);
             if let Ok(tope) = numero(&f["maxNotional"]) {
                 let previo = self.techos.entry(s.into()).or_insert(tope);
                 *previo = previo.min(tope);
@@ -142,7 +151,7 @@ pub(super) struct Memoria {
     /// Lo que valía cada uno en cada minuto que se ha mirado, del más viejo al último.
     vistos: Vec<(u64, Mapa<f64>)>,
     /// Con la bolsa abierta, los dos últimos días de cada uno y de su acción.
-    minutero: Minutero,
+    pub(super) minutero: Minutero,
     /// De los que se llevan, si comprado y desde cuándo se ve.
     pub(super) desde: Mapa<(bool, u64)>,
 }
@@ -174,6 +183,40 @@ pub(super) struct Ajustes {
     pub(super) contratos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
+    /// Cuándo da resultados la empresa de cada contrato.
+    pub(super) resultados: Option<Arc<Resultados>>,
+}
+
+/// De cada contrato, entre qué horas puede dar resultados su empresa, en milisegundos.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Resultados(Mapa<Vec<(u64, u64)>>);
+
+impl Resultados {
+    /// Lo que se lleva se empieza a vender media hora antes, que es lo que una salida espera en el libro antes de cruzar.
+    const ANTES_MS: u64 = 30 * MINUTO_MS;
+
+    pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
+        let r: Self = serde_json::from_slice(bytes).ok()?;
+        let dia = |a: u64, b: u64| (1..=24 * HORA_MS).contains(&b.saturating_sub(a));
+        let bien = |(s, v): (&String, &Vec<(u64, u64)>)| {
+            s.ends_with("USDT") && v.iter().all(|(a, b)| *a > Self::ANTES_MS && dia(*a, *b))
+        };
+        (!r.0.is_empty() && r.0.iter().all(bien)).then_some(r)
+    }
+
+    /// Cuántos contratos, y hasta cuándo se sabe.
+    pub(super) fn cuantos(&self) -> (usize, u64) {
+        let fin = self.0.values().flatten().map(|v| v.1).max();
+        (self.0.len(), fin.unwrap_or_default())
+    }
+
+    /// Ni se abre ni se guarda nada de ese contrato: una acción salta con sus resultados entre un 5 y un 20 %, y hacia dónde no
+    /// se sabe. PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md.
+    fn calla(&self, s: &str, ahora: u64) -> bool {
+        (self.0.get(s).into_iter().flatten())
+            .any(|(a, b)| (a - Self::ANTES_MS..*b).contains(&ahora))
+    }
 }
 
 impl Ajustes {
@@ -206,12 +249,13 @@ impl Default for Ajustes {
             delante: false,
             contratos: None,
             quita: BTreeSet::new(),
+            resultados: None,
         }
     }
 }
 
 /// Lo que cambia de una hora a otra, según esté la bolsa.
-enum Regla {
+pub(super) enum Regla {
     Cerrada(regla::Foto),
     Abierta(bolsa_abierta::Dia, Arc<bolsa_abierta::Aprendido>),
 }
@@ -226,10 +270,10 @@ pub(super) struct Quieren {
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
-    regla: Regla,
+    pub(super) regla: Regla,
     ajustes: Ajustes,
     /// En el orden de la foto.
-    nombres: Vec<String>,
+    pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
 }
@@ -254,7 +298,11 @@ impl Vivo {
             Regla::Cerrada(_) => cupo::CERRADA,
             Regla::Abierta(..) => cupo::contratos(self.ajustes.cada_semana),
         };
-        self.ajustes.contratos.unwrap_or(siempre)
+        let n = self.ajustes.contratos.unwrap_or(siempre);
+        match self.cada() {
+            1_000 => n.min(siempre),
+            _ => n,
+        }
     }
 
     /// ¿Se decide con la bolsa abierta? Entonces hace falta mirar más cosas.
@@ -392,6 +440,14 @@ impl Vivo {
             }
         }
         .ok_or("contratos insuficientes")?;
+        if let Some(r) = self.ajustes.resultados.as_ref().filter(|_| self.abierta()) {
+            for (s, p) in self.nombres.iter().zip(&mut pesos) {
+                if r.calla(s, ahora) && p.is_finite() {
+                    *p = 0.0;
+                    gana.remove(s);
+                }
+            }
+        }
         // ¿Hace falta una orden para llegar a ese peso?
         let minima = minima(total, self.dolares());
         let hace_falta = |i: usize, p: f64| {
@@ -666,6 +722,12 @@ pub(super) async fn calcular(
     o.delante = !cerrada && ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
+    for (i, salto) in match &vivo.regla {
+        Regla::Cerrada(f) => f.saltos(),
+        Regla::Abierta(d, _) => d.saltos(),
+    } {
+        o.saltos.insert(vivo.nombres[i].clone(), salto);
+    }
     o.vivo = Some(vivo);
     Ok(o)
 }
@@ -985,6 +1047,7 @@ mod pruebas {
         delante: false,
         contratos: None,
         quita: BTreeSet::new(),
+        resultados: None,
     };
 
     fn contrato(i: usize) -> Value {
@@ -1139,6 +1202,11 @@ mod pruebas {
                 o.gana.is_empty(),
                 "con la bolsa cerrada no se espera a ganar"
             );
+            for (s, (p, _)) in &o.pesos {
+                if *p != 0.0 {
+                    assert!(o.saltos[s] > 0.12);
+                }
+            }
             let mayor = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs()));
             let suman: f64 = o.pesos.values().map(|p| p.0.abs()).sum();
             assert!(suman <= 1.0 + 1e-9 && suman > 0.0);
@@ -1408,6 +1476,8 @@ mod pruebas {
     /// La misma feria con el reloj de la prueba. Apunta qué se le pide y a qué hora, y una orden se queda en el libro
     /// hasta que se quita.
     struct Puntual {
+        heredadas: Option<Mutex<Vec<Value>>>,
+        relojes: Mutex<Mapa<u64>>,
         feria: Feria,
         falla: Falla,
         empieza: tokio::time::Instant,
@@ -1426,6 +1496,24 @@ mod pruebas {
     }
 
     impl Bolsa for Puntual {
+        fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
+            self.heredadas.as_ref()
+        }
+        async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
+            assert_eq!(
+                (p.metodo, p.ruta),
+                (Metodo::Post, "/fapi/v1/countdownCancelAll")
+            );
+            let q: Mapa<String> = url::form_urlencoded::parse(p.consulta.as_bytes())
+                .into_owned()
+                .collect();
+            let ms = q["countdownTime"].parse::<u64>().unwrap();
+            if ms == 0 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            self.relojes.lock().unwrap().insert(s.into(), ms);
+            Ok(json!({"symbol":s,"countdownTime":ms}))
+        }
         async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
             self.tramos.fetch_add(1, Ordering::Relaxed);
             self.feria.tramos().await
@@ -1493,7 +1581,12 @@ mod pruebas {
 
     /// Diez minutos de cierre con el motor entero, que en los últimos `recoge` ya no entra.
     async fn diez_minutos(falla: Falla, cada: u64, recoge: u64) -> Arc<Puntual> {
+        con_relojes(falla, cada, recoge, false).await
+    }
+    async fn con_relojes(falla: Falla, cada: u64, recoge: u64, activos: bool) -> Arc<Puntual> {
         let b = Arc::new(Puntual {
+            heredadas: activos.then(Mutex::default),
+            relojes: Mutex::default(),
             feria: feria(None),
             falla,
             empieza: tokio::time::Instant::now(),
@@ -1527,6 +1620,18 @@ mod pruebas {
         std::fs::remove_dir_all(&carpeta).unwrap();
         fin.unwrap();
         b
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn al_esperar_el_ultimo_cero_no_reabre_ni_deja_temporizadores() {
+        let fin = con_relojes(Falla::Nada, MINUTO_MS, 0, true);
+        let b = tokio::time::timeout(Duration::from_secs(800), fin)
+            .await
+            .unwrap();
+        let relojes = b.relojes.lock().unwrap();
+        assert!(!relojes.is_empty() && relojes.values().all(|&ms| ms == 0));
+        let puestas = b.puestas.lock().unwrap();
+        assert!(!puestas.is_empty() && puestas.iter().all(|&t| t < T + 10 * MINUTO_MS));
     }
 
     /// Cuántas veces en cada minuto entero.

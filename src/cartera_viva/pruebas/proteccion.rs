@@ -1,0 +1,720 @@
+use super::*;
+
+impl Motor {
+    fn bloqueada(&self, s: &str, t: u64) -> bool {
+        self.registro
+            .diario
+            .seguros
+            .get(s)
+            .is_some_and(|a| a.bloqueada(t))
+    }
+}
+const A: &str = "TSLAUSDT";
+const B: &str = "NVDAUSDT";
+const C: &str = "AMDUSDT";
+const SEIS: [&str; 6] = [A, B, C, "INTCUSDT", "MSFTUSDT", "GOOGUSDT"];
+
+#[derive(Default)]
+struct Plaza {
+    ahora: u64,
+    posiciones: Mapa<f64>,
+    esperando: Abiertas,
+    algos: Mapa<Value>,
+    vencen: Mapa<u64>,
+    peticiones: Vec<(Metodo, String, usize, usize)>,
+    sin_red: bool,
+    perder_acuse: bool,
+    /// Con qué código dice que no a todo lo que se ponga.
+    niega: Option<i64>,
+}
+
+impl Plaza {
+    // Los dos mecanismos viven aquí. Ni el reloj de la bolsa ni el cruce conocen al motor.
+    fn avanzar(&mut self, t: u64) {
+        self.ahora = t;
+        self.esperando
+            .retain(|_, s| self.vencen.get(s).is_none_or(|fin| *fin > t));
+        self.vencen.retain(|_, fin| *fin > t);
+    }
+
+    fn vivas(&self) -> Vec<Value> {
+        self.algos
+            .values()
+            .filter(|v| v["algoStatus"] == "NEW")
+            .cloned()
+            .collect()
+    }
+
+    fn caer(&mut self, s: &str) -> f64 {
+        // Recorrido en centavos. Hay contrapartida a cada precio y no hay comisiones.
+        for centavos in (8000..=10000).rev() {
+            let precio = f64::from(centavos) / 100.0;
+            for v in self.algos.values_mut() {
+                if v["symbol"] == s
+                    && v["algoStatus"] == "NEW"
+                    && v["side"] == "SELL"
+                    && precio <= numero(&v["triggerPrice"]).unwrap()
+                {
+                    v["algoStatus"] = "FINISHED".into();
+                    v["triggerTime"] = self.ahora.into();
+                    return (100.0 - precio) * self.posiciones.remove(s).unwrap();
+                }
+            }
+        }
+        20.0 * self.posiciones[s]
+    }
+
+    fn procesar(&mut self, s: &str, p: Peticion) -> Resultado<Value> {
+        assert!(p.firmada && !p.real && p.prioridad != CallPriority::Critica);
+        let q: Mapa<String> = url::form_urlencoded::parse(p.consulta.as_bytes())
+            .into_owned()
+            .collect();
+        self.peticiones
+            .push((p.metodo, p.consulta, p.coste.peso, p.coste.ordenes));
+        if self.sin_red {
+            return Err("sin red".into());
+        }
+        if let (Metodo::Post, Some(codigo)) = (p.metodo, self.niega) {
+            return Ok(json!({"code":codigo}));
+        }
+        if p.ruta == "/fapi/v1/countdownCancelAll" {
+            assert_eq!(p.metodo, Metodo::Post);
+            assert_eq!(q["symbol"], s);
+            let ms = q["countdownTime"].parse::<u64>().unwrap();
+            if ms == 0 {
+                self.vencen.remove(s);
+            } else {
+                self.vencen.insert(s.into(), self.ahora + ms);
+            }
+            return Ok(json!({"symbol":s,"countdownTime":ms.to_string()}));
+        }
+        assert_eq!(p.ruta, "/fapi/v1/algoOrder");
+        let id = &q["clientAlgoId"];
+        assert!(id.len() <= 36);
+        match p.metodo {
+            Metodo::Post => {
+                assert_eq!(q["symbol"], s);
+                assert_eq!(q["algoType"], "CONDITIONAL");
+                assert_eq!(q["type"], "STOP_MARKET");
+                assert_eq!(q["workingType"], "MARK_PRICE");
+                assert_eq!(q["closePosition"], "true");
+                assert!(!q.contains_key("quantity") && !q.contains_key("reduceOnly"));
+                assert!(!self.algos.contains_key(id));
+                let del_mismo_lado = |v: &Value| {
+                    v["symbol"] == s
+                        && v["algoStatus"] == "NEW"
+                        && v["positionSide"] == q["positionSide"]
+                };
+                if self.algos.values().any(del_mismo_lado) {
+                    return Ok(json!({"code":-4130}));
+                }
+                let v = json!({"symbol":s, "algoId":self.algos.len()+1, "clientAlgoId":id,
+                    "orderType":"STOP_MARKET","algoType":"CONDITIONAL","closePosition":true,
+                    "workingType":"MARK_PRICE","side":q["side"],"positionSide":q["positionSide"],
+                    "triggerPrice":q["triggerPrice"],"algoStatus":"NEW","triggerTime":0});
+                self.algos.insert(id.clone(), v.clone());
+                if std::mem::take(&mut self.perder_acuse) {
+                    return Err("acuse perdido".into());
+                }
+                Ok(v)
+            }
+            Metodo::Get => Ok(self
+                .algos
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| json!({"code":-2013}))),
+            Metodo::Delete => {
+                let v = self.algos.get_mut(id).unwrap();
+                assert_eq!(v["symbol"], s);
+                if v["algoStatus"] != "NEW" {
+                    return Err("ya terminó".into());
+                }
+                v["algoStatus"] = "CANCELED".into();
+                Ok(json!({"clientAlgoId":id, "algoId":v["algoId"], "code":"200","msg":"success"}))
+            }
+            _ => panic!("método inesperado"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Simulada {
+    plaza: Mutex<Plaza>,
+    heredadas: Mutex<Vec<Value>>,
+}
+
+impl Bolsa for Simulada {
+    fn ahora(&self) -> u64 {
+        self.plaza.lock().unwrap().ahora
+    }
+    fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
+        Some(&self.heredadas)
+    }
+    async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
+        self.plaza.lock().unwrap().procesar(s, p)
+    }
+    async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+        let posiciones = self.plaza.lock().unwrap().posiciones.clone();
+        Ok(Cuenta {
+            marcas: posiciones.keys().map(|s| (s.clone(), 100.0)).collect(),
+            posiciones,
+            patrimonio: INICIO,
+            ..Default::default()
+        })
+    }
+    async fn abiertas(&self) -> Resultado<Abiertas> {
+        Ok(self.plaza.lock().unwrap().esperando.clone())
+    }
+    async fn reservada(&self) -> Resultado<()> {
+        *self.heredadas.lock().unwrap() = self.plaza.lock().unwrap().vivas();
+        Ok(())
+    }
+    async fn datos(&self, _: Dato<'_>) -> Resultado<Value> {
+        unreachable!()
+    }
+    async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {
+        unreachable!()
+    }
+}
+
+fn iniciar() -> (Arc<Simulada>, Motor) {
+    let b = Arc::new(Simulada::default());
+    b.plaza.lock().unwrap().posiciones.insert(A.into(), 1.0);
+    let mut m = motor();
+    m.iniciar_paradas(b.as_ref(), true);
+    (b, m)
+}
+
+async fn pulso(b: &Arc<Simulada>, m: &mut Motor, ms: u64, marca: f64, fin: bool) {
+    b.plaza.lock().unwrap().avanzar(T + ms);
+    let mut c = b.cuenta(false).await.unwrap();
+    c.marcas.insert(A.into(), marca);
+    let mut o = de_bolsa(Mapa::new());
+    let mut reglas = Mapa::new();
+    for s in SEIS {
+        o.saltos.insert(s.into(), 0.21);
+        reglas.insert(s.into(), reglas_prueba());
+    }
+    m.cuidar(
+        b,
+        &Foto {
+            ahora: T + ms,
+            cuenta: Some(&c),
+            objetivo: Some(&o),
+            reglas: &reglas,
+            libros: &Mapa::new(),
+            referencia: None,
+            confiable: true,
+        },
+    );
+    m.renovar(b, T + ms, fin);
+    while let Some(fin) = m.auxiliares.join_next().await {
+        m.acuse_parada(fin.unwrap(), T + ms);
+    }
+}
+
+#[tokio::test]
+async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir() {
+    let (b, mut m) = iniciar();
+    let vivas = || b.plaza.lock().unwrap().vivas();
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 29_999, 100.0, false).await;
+    assert!(vivas().is_empty());
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    let primera = vivas().pop().unwrap();
+    assert_eq!(primera["side"], "SELL");
+    assert_eq!(primera["positionSide"], "LONG");
+    assert_eq!(numero(&primera["triggerPrice"]).unwrap(), 89.5);
+    pulso(&b, &mut m, 31_000, 105.0, false).await;
+    assert_eq!(vivas(), std::slice::from_ref(&primera));
+    // Sale la vieja y en la vuelta siguiente entra la nueva: Binance no admite dos en el mismo lado
+    b.plaza.lock().unwrap().perder_acuse = true;
+    pulso(&b, &mut m, 32_000, 110.0, false).await;
+    assert!(vivas().is_empty());
+    pulso(&b, &mut m, 32_250, 110.0, false).await;
+    for t in [33_000, 43_000, 44_000] {
+        assert_eq!(vivas().len(), 1);
+        pulso(&b, &mut m, t, 110.0, false).await;
+    }
+    assert_eq!(vivas().len(), 1);
+    assert_eq!(numero(&vivas()[0]["triggerPrice"]).unwrap(), 98.45);
+    pulso(&b, &mut m, 48_000, 105.0, false).await;
+    pulso(&b, &mut m, 49_000, 105.0, false).await;
+    assert_eq!(vivas().len(), 1);
+    assert_eq!(numero(&vivas()[0]["triggerPrice"]).unwrap(), 93.97);
+    b.plaza.lock().unwrap().posiciones.insert(A.into(), -3.0);
+    pulso(&b, &mut m, 50_000, 100.0, false).await;
+    pulso(&b, &mut m, 51_000, 100.0, false).await;
+    let ultima = vivas();
+    assert_eq!(ultima.len(), 1);
+    assert_eq!(ultima[0]["side"], "BUY");
+    assert_eq!(ultima[0]["positionSide"], "SHORT");
+    assert_eq!(numero(&ultima[0]["triggerPrice"]).unwrap(), 110.5);
+}
+
+#[test]
+fn un_no_de_binance_se_lee_y_un_fallo_suyo_no() {
+    let codigo = |http, texto| super::parada::contestacion(http, texto).map(|v| v["code"].as_i64());
+    assert_eq!(codigo(200, r#"{"symbol":"A"}"#), Ok(None));
+    assert_eq!(codigo(400, r#"{"code":-4130,"msg":"x"}"#), Ok(Some(-4130)));
+    assert_eq!(codigo(400, r#"{"code":-2013,"msg":"x"}"#), Ok(Some(-2013)));
+    assert!(codigo(503, r#"{"code":-1008,"msg":"x"}"#).is_err());
+    assert!(codigo(400, "<html>").is_err());
+}
+
+/// El caso que debe fallar: Binance no admite ninguna, e insistir se come el peso de todos o el cupo de salir.
+#[tokio::test]
+async fn si_binance_no_admite_ninguna_se_insiste_poco_y_se_puede_salir() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    b.plaza.lock().unwrap().niega = Some(-2021);
+    let antes = m.cupo.quedan(A, 33);
+    // Hasta el final del ciclo del cupo, que dura diez minutos
+    for ms in (0..600).map(|s| 1_000 * s) {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+        assert!(ms < 30_000 || m.bloqueada(A, T + ms));
+    }
+    assert_eq!(m.cupo.quedan(A, 33), antes);
+    {
+        let p = b.plaza.lock().unwrap();
+        let cuantas = |que: &str| p.peticiones.iter().filter(|x| x.1.contains(que)).count();
+        assert_eq!((cuantas("countdown"), cuantas("STOP_MARKET")), (20, 10));
+    }
+    // Y al acabar no se queda esperando a que diga que sí
+    b.plaza.lock().unwrap().posiciones.clear();
+    m.registro.pendientes.clear();
+    assert!(!m.limpia());
+    for ms in [599_250, 599_500] {
+        pulso(&b, &mut m, ms, 100.0, true).await;
+    }
+    assert!(m.limpia());
+}
+
+/// El caso que debe fallar: hay una parada que el programa no conoce, y pedir la suya cada diez segundos se come el cupo de salir.
+#[tokio::test]
+async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
+    let (b, mut m) = iniciar();
+    let ajena = json!({"symbol":A,"clientAlgoId":"de_otro","side":"SELL","positionSide":"LONG",
+        "triggerPrice":"80","algoStatus":"NEW"});
+    (b.plaza.lock().unwrap().algos).insert("de_otro".into(), ajena);
+    let antes = m.cupo.quedan(A, 33);
+    // Hasta el final del ciclo del cupo, que dura diez minutos
+    for ms in (0..600).map(|s| 1_000 * s) {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+        assert!(ms < 30_000 || m.bloqueada(A, T + ms));
+    }
+    let puestas = |b: &Arc<Simulada>| {
+        let p = b.plaza.lock().unwrap();
+        (p.peticiones.iter())
+            .filter(|(metodo, q, _, _)| *metodo == Metodo::Post && q.contains("STOP_MARKET"))
+            .count()
+    };
+    assert_eq!(puestas(&b), 1);
+    assert_eq!(m.cupo.quedan(A, 33), antes);
+    // Al irse la otra, a los diez minutos pone la suya
+    b.plaza.lock().unwrap().algos.clear();
+    pulso(&b, &mut m, 630_000, 100.0, false).await;
+    assert_eq!(puestas(&b), 2);
+    assert!(!m.bloqueada(A, T + 630_000));
+}
+
+#[tokio::test]
+async fn tras_el_corte_adopta_y_al_terminar_no_quedan_paradas_ni_relojes() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    let original = b.plaza.lock().unwrap().vivas();
+    assert_eq!(original.len(), 1);
+    b.plaza.lock().unwrap().sin_red = true;
+    m.cuidar(
+        &b,
+        &Foto {
+            ahora: T + 35_000,
+            cuenta: None,
+            objetivo: None,
+            reglas: &Mapa::new(),
+            libros: &Mapa::new(),
+            referencia: None,
+            confiable: true,
+        },
+    );
+    pulso(&b, &mut m, 45_000, 100.0, false).await;
+    drop(m);
+    b.plaza.lock().unwrap().sin_red = false;
+    b.reservada().await.unwrap();
+    let mut m = motor();
+    m.iniciar_paradas(b.as_ref(), true);
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 55_000, 100.0, false).await;
+    assert_eq!(b.plaza.lock().unwrap().vivas(), original);
+    b.plaza.lock().unwrap().posiciones.clear();
+    assert!(despedir(b.as_ref()).await.is_err());
+    m.registro.pendientes.clear();
+    for t in [58_000, 59_000, 60_000] {
+        pulso(&b, &mut m, t, 100.0, true).await;
+    }
+    assert!(m.limpia());
+    assert!(despedir(b.as_ref()).await.unwrap().is_none());
+    let p = b.plaza.lock().unwrap();
+    assert!(p.vivas().is_empty() && p.vencen.is_empty());
+    assert!(p
+        .peticiones
+        .iter()
+        .any(|(_, q, _, _)| q.ends_with("countdownTime=0")));
+    assert!(!m.bloqueada(A, T + 60_000));
+}
+
+#[tokio::test]
+async fn salto_sin_programa_y_seis_ordenes_en_el_servidor() {
+    async fn perdida(activa: bool) -> f64 {
+        let (b, mut m) = iniciar();
+        m.iniciar_paradas(b.as_ref(), activa);
+        {
+            let mut p = b.plaza.lock().unwrap();
+            p.posiciones = [A, B, C].map(|s| (s.to_owned(), 1.0)).into();
+            p.esperando = SEIS
+                .into_iter()
+                .zip(1..)
+                .map(|(s, id)| (id, s.into()))
+                .collect();
+            m.registro.pendientes = p.esperando.clone();
+        }
+        for ms in [0, 30_000, 44_999, 45_000] {
+            pulso(&b, &mut m, ms, 100.0, false).await;
+        }
+        drop(m);
+        let mut p = b.plaza.lock().unwrap();
+        assert_eq!((p.posiciones.len(), p.esperando.len()), (3, 6));
+        assert_eq!(p.vivas().len(), if activa { 3 } else { 0 });
+        assert_eq!(
+            p.peticiones.iter().filter(|(_, _, w, _)| *w == 10).count(),
+            if activa { 12 } else { 0 }
+        );
+        p.avanzar(T + 50_000);
+        let perdida = p.caer(A);
+        p.avanzar(T + 164_999);
+        assert_eq!(p.esperando.len(), 6);
+        p.avanzar(T + 165_000);
+        if activa {
+            assert!(p.esperando.is_empty() && !p.posiciones.contains_key(A));
+            assert_eq!((p.posiciones.len(), p.vivas().len()), (2, 2));
+        } else {
+            assert!(p.peticiones.is_empty());
+            assert_eq!((p.posiciones.len(), p.esperando.len()), (3, 6));
+        }
+        perdida
+    }
+    assert_eq!((perdida(true).await, perdida(false).await), (10.5, 20.0));
+}
+
+#[tokio::test]
+async fn al_saltar_solo_frena_ese_contrato_una_hora_incluso_si_se_reinicia() {
+    let (b, mut m) = iniciar();
+    for t in [0, 30_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    let disco = serde_json::to_vec(&m.registro).unwrap();
+    drop(m);
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.avanzar(T + 40_000);
+        p.caer(A);
+    }
+    let mut m = Motor::nuevo(serde_json::from_slice(&disco).unwrap(), T + 41_000);
+    m.iniciar_paradas(b.as_ref(), true);
+    for t in [41_000, 53_000, 54_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+        assert!(m.bloqueada(A, T + t));
+    }
+    assert!(!m.bloqueada(B, T + 54_000));
+    assert!(m.bloqueada(A, T + 40_000 + HORA_MS - 1));
+    assert!(!m.bloqueada(A, T + 40_000 + HORA_MS));
+}
+
+#[tokio::test]
+async fn dos_minutos_sin_parada_no_impiden_salir_ni_operar_otro_contrato() {
+    let (b, mut m) = iniciar();
+    b.plaza.lock().unwrap().sin_red = true;
+    for ms in [0, 30_000, 119_999] {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+    }
+    assert!(!m.bloqueada(A, T + 119_999));
+    pulso(&b, &mut m, 120_000, 100.0, false).await;
+    assert!(m.bloqueada(A, T + 120_000));
+    assert!(!m.bloqueada(B, T + 120_000));
+    let t = T + 130_000;
+    let o = de_bolsa([(A.to_owned(), (0.5, 100.0)), (B.to_owned(), (0.5, 100.0))].into());
+    let c = b.cuenta(false).await.unwrap();
+    let reglas = [A, B].map(|s| (s.to_owned(), reglas_prueba())).into();
+    let libros = [A, B]
+        .map(|s| {
+            (
+                s.to_owned(),
+                Cotizacion {
+                    compra: 100.0,
+                    venta: 100.01,
+                    hora_ms: t,
+                },
+            )
+        })
+        .into();
+    let foto = || Foto {
+        ahora: t,
+        cuenta: Some(&c),
+        objetivo: Some(&o),
+        reglas: &reglas,
+        libros: &libros,
+        referencia: Some((dia_utc(T), INICIO)),
+        confiable: true,
+    };
+    // Todavía no ha contestado la protección. Mesa ya puede enviar tanto entradas como salidas.
+    m.cuidar(&b, &foto());
+    assert!(!m.auxiliares.is_empty());
+    let altas = m.decidir(foto()).unwrap();
+    assert!(altas.iter().any(|p| p.simbolo == B && !p.no_abre()));
+    assert!(!altas.iter().any(|p| p.simbolo == A && !p.no_abre()));
+    m.registro.diario.liquidando = true;
+    assert!(m
+        .decidir(foto())
+        .unwrap()
+        .iter()
+        .any(|p| p.simbolo == A && p.no_abre()));
+}
+
+#[tokio::test]
+async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
+    let (b, mut m) = iniciar();
+    let mut reglas = Mapa::new();
+    for i in 0..25 {
+        let s = format!("B{i}USDT");
+        reglas.insert(s.clone(), reglas_prueba());
+        m.registro.pendientes.insert(i, s);
+    }
+    for ms in [0, 30_000, 45_000, 60_000] {
+        let ahora = T + ms;
+        b.plaza.lock().unwrap().avanzar(ahora);
+        let mut c = Cuenta::default();
+        for s in reglas.keys() {
+            c.posiciones.insert(s.clone(), 1.0);
+            c.marcas.insert(s.clone(), 100.0);
+        }
+        m.cuidar(
+            &b,
+            &Foto {
+                ahora,
+                cuenta: Some(&c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: None,
+                confiable: true,
+            },
+        );
+        m.renovar(&b, ahora, false);
+        while let Some(fin) = m.auxiliares.join_next().await {
+            m.acuse_parada(fin.unwrap(), ahora);
+        }
+    }
+    {
+        let p = b.plaza.lock().unwrap();
+        // Sin historial de la posición heredada, se usa el suelo del 5 %.
+        assert_eq!(p.vivas().len(), 25);
+        let a_95 = |v: &Value| numero(&v["triggerPrice"]) == Ok(95.0);
+        assert!(p.vivas().iter().all(a_95));
+        assert_eq!(p.peticiones.iter().map(|x| x.2).sum::<usize>(), 500);
+        assert_eq!(p.peticiones.iter().map(|x| x.3).sum::<usize>(), 25);
+    }
+    m.registro.pendientes.retain(|_, s| s.as_str() == "B0USDT");
+    let objetivo = de_bolsa([("B0USDT".into(), (0.1, 100.0))].into());
+    let cuenta = Cuenta {
+        patrimonio: INICIO,
+        ..Default::default()
+    };
+    let mut r = Ronda::nueva(&objetivo, &cuenta, &reglas, 100, 1.0).unwrap();
+    r.contratos = Some(1);
+    m.ronda = Some(r);
+    m.gestionar(T + 60_000, &Mapa::new(), true).unwrap();
+    assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, 87);
+    assert_eq!(m.cupo.quedan("B0USDT", 1).cerrar, 112);
+
+    // Al cambiar de lado sale una y en la vuelta siguiente entra la otra: el contrato nunca cuenta dos veces.
+    let mut c = cuenta;
+    for s in reglas.keys() {
+        c.posiciones
+            .insert(s.clone(), if s == "B0USDT" { -1.0 } else { 1.0 });
+        c.marcas.insert(s.clone(), 100.0);
+    }
+    for (ms, vivas, quedan) in [(61_000, 24, 87), (61_250, 25, 86)] {
+        let ahora = T + ms;
+        m.cuidar(
+            &b,
+            &Foto {
+                ahora,
+                cuenta: Some(&c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: None,
+                confiable: true,
+            },
+        );
+        while let Some(fin) = m.auxiliares.join_next().await {
+            m.acuse_parada(fin.unwrap(), ahora);
+        }
+        assert_eq!(b.plaza.lock().unwrap().vivas().len(), vivas);
+        m.gestionar(ahora, &Mapa::new(), true).unwrap();
+        assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, quedan);
+    }
+}
+
+#[test]
+fn la_marca_de_una_posicion_lineal_respeta_el_signo_y_no_inventa_un_precio() {
+    let mut c = Cuenta::default();
+    c.marca(A, 2.0, &json!("95"), &json!("10"));
+    c.marca(B, -3.0, &json!("98"), &json!("-6"));
+    c.marca(C, 0.0, &json!("95"), &json!("10"));
+    assert_eq!(
+        c.marcas,
+        Mapa::from([(A.to_owned(), 100.0), (B.to_owned(), 100.0)])
+    );
+}
+
+#[tokio::test]
+async fn ni_el_otro_motor_ni_un_identificador_parecido_se_apropian_de_la_parada() {
+    let (b, mut m) = iniciar();
+    for t in [0, 30_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    let v = b.plaza.lock().unwrap().vivas().pop().unwrap();
+    assert!(parada::leer(&v).is_some());
+    for (campo, valor) in [
+        ("clientAlgoId", json!("manual")),
+        ("symbol", json!(B)),
+        ("closePosition", json!(false)),
+        ("orderType", json!("TAKE_PROFIT_MARKET")),
+        ("side", json!("BUY")),
+    ] {
+        let mut ajena = v.clone();
+        ajena[campo] = valor;
+        assert!(parada::leer(&ajena).is_none());
+    }
+    let (monedas, mut bolsa) = Testnet::nueva("x", "x").unwrap().en_dos().unwrap();
+    assert!(monedas.paradas().is_none());
+    bolsa.de_bolsa.set([A.to_owned()].into()).unwrap();
+    bolsa
+        .en_usdc
+        .set(contrato::EnUsdc::del_catalogo(&json!({"symbols":[]}), false).unwrap())
+        .ok()
+        .unwrap();
+    for (habilitada, fila, acepta) in [
+        (false, v.clone(), false),
+        (true, v, true),
+        (true, json!({"symbol":A,"clientAlgoId":"manual"}), false),
+    ] {
+        bolsa.paradas = habilitada.then(Mutex::default);
+        bolsa.respuestas = Some(Mutex::new(
+            [
+                (Metodo::Get, ABIERTAS, Ok("[]".into())),
+                (Metodo::Get, CONDICIONALES, Ok(json!([fila]).to_string())),
+            ]
+            .into(),
+        ));
+        assert_eq!(bolsa.sin_ajenas().await.is_ok(), acepta);
+    }
+}
+
+#[tokio::test]
+async fn sin_la_opcion_un_diario_con_reloj_no_hace_ninguna_peticion() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    let mut m = Motor::nuevo(m.registro, T + 90_000);
+    m.iniciar_paradas(b.as_ref(), false);
+    b.plaza.lock().unwrap().peticiones.clear();
+    pulso(&b, &mut m, 91_000, 120.0, false).await;
+    pulso(&b, &mut m, 92_000, 100.0, true).await;
+    assert!(b.plaza.lock().unwrap().peticiones.is_empty());
+}
+
+#[tokio::test]
+async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_rearma_el_reloj() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    b.plaza.lock().unwrap().sin_red = true;
+    for t in [30_000, 45_000, 60_000, 120_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    assert!(m.bloqueada(A, T + 120_000));
+    b.plaza.lock().unwrap().sin_red = false;
+    for t in [130_000, 131_000, 132_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    assert!(!m.bloqueada(A, T + 132_000));
+    let p = b.plaza.lock().unwrap();
+    assert_eq!(p.vivas().len(), 1);
+    assert_eq!(p.vencen[A], T + 250_000);
+    assert_eq!(
+        p.peticiones.iter().filter(|(_, _, _, n)| *n == 1).count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn si_binance_cancela_una_parada_sin_cerrar_la_posicion_se_repone() {
+    let (b, mut m) = iniciar();
+    for t in [0, 30_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    b.plaza.lock().unwrap().algos.values_mut().next().unwrap()["algoStatus"] = "CANCELED".into();
+    pulso(&b, &mut m, 89_999, 100.0, false).await;
+    assert_eq!(b.plaza.lock().unwrap().peticiones.len(), 1);
+    for t in [90_000, 91_000] {
+        pulso(&b, &mut m, t, 100.0, false).await;
+    }
+    let p = b.plaza.lock().unwrap();
+    assert_eq!(p.vivas().len(), 1);
+    assert_eq!(p.peticiones[1].0, Metodo::Get);
+    assert_eq!(p.peticiones[1].2, 1);
+    assert!(!m.bloqueada(A, T + 91_000));
+}
+
+#[tokio::test]
+async fn un_escalon_grande_no_provoca_reemplazos_al_mismo_precio() {
+    let (b, mut m) = iniciar();
+    let f = Filtro::new(0.1, 0.001, 5.0);
+    let reglas = [(
+        A.to_owned(),
+        Reglas {
+            limite: f,
+            ..reglas_prueba()
+        },
+    )]
+    .into();
+    let mut c = b.cuenta(false).await.unwrap();
+    c.marcas.insert(A.into(), 1.0);
+    for ms in [0, 30_000, 31_000, 32_000] {
+        let ahora = T + ms;
+        b.plaza.lock().unwrap().avanzar(ahora);
+        m.cuidar(
+            &b,
+            &Foto {
+                ahora,
+                cuenta: Some(&c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: None,
+                confiable: true,
+            },
+        );
+        while let Some(r) = m.auxiliares.join_next().await {
+            m.acuse_parada(r.unwrap(), ahora);
+        }
+    }
+    let p = b.plaza.lock().unwrap();
+    assert_eq!(p.peticiones.len(), 1);
+    assert_eq!(numero(&p.vivas()[0]["triggerPrice"]).unwrap(), 0.9);
+}

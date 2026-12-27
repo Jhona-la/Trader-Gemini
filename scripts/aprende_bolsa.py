@@ -23,7 +23,6 @@ from pathlib import Path
 import bolsa_cerrada_ref as ref
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
 
 MINUTO_MS = 60_000
 # Se aprende de un minuto de cada diez
@@ -122,6 +121,8 @@ def corte(x):
 
 
 def un_bosque(x, y, cierre, k):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
     cierres = np.unique(cierre)
     suyos = np.random.default_rng(1000 + k).choice(cierres, max(1, round(len(cierres) * 2 / 3)), replace=False)
     suyas = np.isin(cierre, suyos)

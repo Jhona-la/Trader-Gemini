@@ -9,6 +9,7 @@ import numpy as np
 
 SUELO, LARGA, SALTO = 0.1, 2880, 0.5
 CONTRATOS, MINUTOS = 24, 1500
+ESPERA = 10
 
 
 def inventa():
@@ -40,14 +41,28 @@ def inventa():
 
 
 def lleno(x):
-    """Donde no hay dato, lo último que hubo, y al principio lo primero."""
+    """Lo último que hubo. Antes del primer precio sigue sin saberse."""
     x = np.array(x, float)
-    hay = np.flatnonzero(np.isfinite(x))
-    return x[hay[np.maximum(np.searchsorted(hay, np.arange(len(x)), "right") - 1, 0)]]
+    return x[np.maximum.accumulate(np.where(np.isfinite(x), np.arange(len(x)), 0))]
+
+
+def desdobles(precio, indice):
+    """El minuto en que se confirma la fracción, nunca el del salto. Como Fraccion en Rust."""
+    p, i = np.log(precio.astype("f8")), np.log(indice.astype("f8"))
+    confirma = np.zeros(p.shape, bool)
+    for c, k in zip(*np.nonzero(np.abs(np.diff(p)) > 0.3)):
+        t, fin = k + 1, k + 1 + ESPERA
+        a, b = p[c, t] - p[c, k], i[c, t] - i[c, k]
+        razones = np.copysign(np.log([1.4, 1.5, 1.6]), a)
+        if fin < p.shape[1] and any(abs(a - r) <= 0.01 and abs(b - r) <= 0.01 for r in razones):
+            confirma[c, fin] = all(np.all(np.abs(x[c, t + 1 : fin + 1] - x[c, t]) <= 0.02) for x in (p, i))
+    return confirma
 
 
 def media(x, mitad):
     """Lo de hace `mitad` minutos pesa la mitad, y los huecos no cuentan."""
+    if np.isfinite(x).sum() < min(mitad, 30):
+        return np.nan
     pesan = 0.5 ** (np.arange(len(x))[::-1] / mitad) * np.isfinite(x)
     return (np.nan_to_num(x) * pesan).sum() / pesan.sum()
 
@@ -65,7 +80,10 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
     minuto = desvio / 60**0.5
     p, i = np.log([lleno(x) for x in precio]), np.log(indice)
     (suyo, salta), (mueve, salta_indice) = cambia(p), cambia(i)
+    aislado = ~np.isfinite(p[:, -61]) | desdobles(precio, indice).any(1)
+    suyo = np.nan_to_num(suyo)
     z = np.clip(suyo / minuto[:, None], -30, 30)
+    z[aislado] = 0
     hace = np.arange(z.shape[1])[::-1]
     movido = {1: z[:, -1]}
     for mitad in (5, 15, 60, 240, 480):
@@ -79,7 +97,7 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
     separa = p - i
     lejos = [corta(separa[:, -1] - [media(x, mitad) for x in separa]) for mitad in (10, 60, 240)]
     unos = np.ones(len(p))
-    return np.stack(
+    x = np.stack(
         [
             *(-ruido[m] for m in (5, 15, 60, 240, 480, "larga")),
             -movido[5],
@@ -99,10 +117,12 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora):
             *(corta(np.nansum(mueve[:, -n:], 1) / n**0.5) for n in (1, 5, 15)),
             -corta(suyo[:, -1] - mueve[:, -1]),
             np.clip(np.nansum(np.abs(mueve[:, -60:]), 1) / (np.abs(suyo[:, -60:]).sum(1) + 1e-9), 0, 3),
-            -filtro @ np.where((salta | salta_indice).any(1), 0, lejos[1]),
+            -filtro @ np.where(aislado | (salta | salta_indice).any(1), 0, np.nan_to_num(lejos[1])),
         ],
         1,
     )
+    x[aislado] = np.nan
+    return x
 
 
 def reparto(cierres):

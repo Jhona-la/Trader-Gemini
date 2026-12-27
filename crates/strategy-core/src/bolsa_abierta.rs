@@ -20,6 +20,9 @@ use crate::bolsa_cerrada::{
 };
 use crate::bosque::{Bosque, Lector};
 
+mod en_vivo;
+pub use en_vivo::EnVivo;
+
 /// Lo que tiene que esperarse de uno, en puntos básicos, para entrar, y lo que tiene que ir en contra para salir.
 const ENTRA: f64 = 6.0;
 /// Los que mueven más dólares al día no se abren.
@@ -166,6 +169,18 @@ impl Aprendido {
         std::array::from_fn(|j| self.bosques[j].nota(x) * mueve * PLAZOS[j].sqrt())
     }
 
+    /// La nota del que tiene estas medidas. `noticia`, los minutos que hace de la última, si la hay.
+    fn nota(&self, x: &[f64; MEDIDAS], mueve: f64, noticia: Option<usize>) -> Nota {
+        let plazos = self.notas(x, mueve);
+        let puntos: f64 = plazos.iter().sum();
+        match noticia {
+            Some(hace) => Nota::Noticia(puntos, hace),
+            None if puntos.abs() > ENTRA => (self.vale(x, mueve, plazos))
+                .map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale)),
+            None => Nota::Puntos(puntos),
+        }
+    }
+
     /// Lo que vale darle el sitio al que tiene estas `notas`: lo que gana su orden si se llena, en puntos básicos y sumando lo
     /// que dicen los dos. Se compara un contrato con otro; por sí solo no es lo que se va a ganar.
     fn vale(&self, x: &[f64; MEDIDAS], mueve: f64, notas: [f64; PLAZOS.len()]) -> Option<f64> {
@@ -286,6 +301,43 @@ fn cambia(mut antes: f64, x: &[f64], sigue: bool, sale: &mut [f64]) -> Option<us
     salto.map(|i| x.len() - 1 - i)
 }
 
+/// 7:5, 3:2 u 8:5 en ambos sentidos. Se confirma tras diez cierres más, incluso si cambia la hora.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fraccion {
+    antes: Option<[f64; 2]>,
+    pendiente: Option<([f64; 2], usize)>,
+    hace: Option<usize>,
+}
+
+impl Fraccion {
+    fn con(mut self, precio: &[f64], indice: &[f64]) -> Self {
+        const ESPERA: usize = 10;
+        for (&p, &i) in precio.iter().zip(indice) {
+            self.hace = self.hace.map(|h| h + 1);
+            if let Some(([a, b], n)) = self.pendiente.take() {
+                if (p - a).abs() <= 0.02 && (i - b).abs() <= 0.02 {
+                    if n + 1 == ESPERA {
+                        self.hace = Some(ESPERA);
+                    } else {
+                        self.pendiente = Some(([a, b], n + 1));
+                    }
+                }
+            }
+            if let Some([a, b]) = self.antes.replace([p, i]) {
+                let salto = p - a;
+                let cerca = |x: f64| {
+                    let r = x.ln().copysign(salto);
+                    (salto - r).abs() <= 0.01 && (i - b - r).abs() <= 0.01
+                };
+                if salto.abs() > 0.3 && [1.4, 1.5, 1.6].into_iter().any(cerca) {
+                    self.pendiente = Some(([p, i], 0));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// Lo de un contrato hasta hace una hora, resumido: hasta que no acaba otro minuto, no cambia.
 #[derive(Clone, Copy, Debug)]
 struct Viejo {
@@ -298,6 +350,7 @@ struct Viejo {
     /// Lo que se separa de su índice, con cada una de [`DEL_INDICE`].
     separa: [Media; DEL_INDICE.len()],
     salto: Option<usize>,
+    fraccion: Fraccion,
     /// Lo que se movió en cada minuto de la última hora de entonces.
     hora: [f64; CERCA],
     noticia: Option<usize>,
@@ -314,16 +367,13 @@ pub struct Viejos {
 impl Viejo {
     /// `precio` e `indice`, en logaritmos y de minuto en minuto, hasta hace una hora.
     fn de([precio, indice]: [&[f64]; 2], desvio: f64, larga: &[f64]) -> Self {
-        // Sin dato se queda el de antes, y al principio, el primero que haya
-        let primero = precio.iter().copied().find(|p| p.is_finite());
-        let primero = primero.unwrap_or(f64::NAN);
         let mut z = vec![0.0; precio.len()];
         let salta_indice = cambia(f64::NAN, indice, false, &mut z);
-        let salta = cambia(primero, precio, true, &mut z);
+        let salta = cambia(f64::NAN, precio, true, &mut z);
         let hora = z.last_chunk().copied().unwrap_or([0.0; CERCA]);
         let noticia = noticia(&[0.0; CERCA], &z, desvio);
         z.iter_mut().for_each(|x| *x = en_su_medida(*x, desvio));
-        let mut va = primero;
+        let mut va = f64::NAN;
         let separa: Vec<_> = (precio.iter().zip(indice))
             .map(|(p, i)| {
                 va = if p.is_finite() { *p } else { va };
@@ -342,6 +392,7 @@ impl Viejo {
                 .sum(),
             separa: DEL_INDICE.map(|mitad| Media::default().con(&separa, mitad)),
             salto: [salta, salta_indice].into_iter().flatten().min(),
+            fraccion: Fraccion::default().con(precio, indice),
             hora,
             noticia,
         }
@@ -397,8 +448,9 @@ impl Suyo {
         let [mut suyo, mut del_indice] = [[0.0; CERCA]; 2];
         let salta = cambia(antes, &m.precio, true, &mut suyo);
         let salta_indice = cambia(viejo.indice, &m.indice, false, &mut del_indice);
+        let fraccion = viejo.fraccion.con(&m.precio, &m.indice).hace;
         let nueva = noticia(&viejo.hora, &suyo, desvio);
-        let z: [f64; CERCA] = std::array::from_fn(|k| en_su_medida(suyo[k], desvio));
+        let mut z: [f64; CERCA] = std::array::from_fn(|k| en_su_medida(suyo[k], desvio));
         let mut movido = [z[CERCA - 1]; MITADES.len() + 2];
         for (x, (mitad, habia)) in movido[1..].iter_mut().zip(MITADES.iter().zip(viejo.movido)) {
             let queda = queda(*mitad);
@@ -406,6 +458,10 @@ impl Suyo {
         }
         movido[MITADES.len() + 1] =
             z.iter().rev().zip(larga).map(|(z, p)| z * p).sum::<f64>() + viejo.larga;
+        if fraccion.is_some() {
+            movido.fill(0.0);
+            z.fill(0.0);
+        }
         let mut va = antes;
         let separa: [f64; CERCA] = std::array::from_fn(|k| {
             va = if m.precio[k].is_finite() {
@@ -439,7 +495,10 @@ impl Suyo {
             vivo: (mide(&del_indice) / (mide(&suyo) + 1e-9)).clamp(0.0, 3.0),
             agitado: mide(&z) / 60.0,
             ultimos: mide(&z[CERCA - 5..]) / 5.0,
-            salto: [salta, salta_indice, viejo].into_iter().flatten().min(),
+            salto: [salta, salta_indice, viejo, fraccion]
+                .into_iter()
+                .flatten()
+                .min(),
             noticia: nueva.or(sabida),
         }
     }
@@ -449,6 +508,10 @@ impl Suyo {
 const JUNTAS: usize = MITADES.len() + 3;
 
 impl Dia {
+    pub fn saltos(&self) -> Vec<(usize, f64)> {
+        self.contratos.iter().map(|c| (c.i, c.salto())).collect()
+    }
+
     /// Lo que se ha apartado cada uno de lo que dicen los demás.
     fn apartados(&self, movidos: &[[f64; JUNTAS]]) -> Vec<[f64; JUNTAS]> {
         (self.filtro.chunks_exact(self.contratos.len()))
@@ -574,19 +637,7 @@ impl Dia {
         let mut notas = vec![Nota::NoSeSabe; self.series];
         for (c, x) in (self.contratos.iter()).zip(self.medidas(viejos, cerca, ahora_ms)?) {
             notas[c.i] = match x {
-                Ok((x, noticia)) => {
-                    let mueve = c.desvio / 60f64.sqrt() * 1e4;
-                    let plazos = sabe.notas(&x, mueve);
-                    let puntos: f64 = plazos.iter().sum();
-                    let vale = || sabe.vale(&x, mueve, plazos);
-                    match noticia {
-                        Some(hace) => Nota::Noticia(puntos, hace),
-                        None if puntos.abs() > ENTRA => {
-                            vale().map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale))
-                        }
-                        None => Nota::Puntos(puntos),
-                    }
-                }
+                Ok((x, noticia)) => sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4, noticia),
                 Err(nota) => nota,
             };
         }
@@ -755,6 +806,8 @@ impl Dia {
 mod pruebas {
     use super::*;
     use crate::bosque::HOJA;
+
+    mod en_vivo;
 
     const N: usize = 20;
     /// Lunes 14 de septiembre de 2026, 02:00 UTC.
@@ -935,6 +988,9 @@ mod pruebas {
         d.contratos[1].mueve = 5e3;
         let topes = d.topes(&REPARTO);
         let cerca = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        let saltos = d.saltos();
+        assert_eq!(saltos[0].0, 0);
+        cerca(saltos[0].1, 0.30);
         cerca(topes[0], 0.09 / 0.30 / 7.0);
         cerca(topes[1], 0.2 / 7.0);
         cerca(topes[2], SUYO);
@@ -1259,31 +1315,96 @@ mod pruebas {
     }
 
     #[test]
+    fn sin_precio_al_cortar_la_hora_no_aporta_nada_a_los_demas() {
+        let mut d = sueltos();
+        d.filtro[1] = 0.5;
+        let mut m = quietos(1560);
+        m[1].precio.fill(f64::NAN);
+        let antes = medidas(&d, &m, T).unwrap();
+        m[1].precio[1500..].fill(101.0);
+        m[1].precio[1559] = 102.0;
+        let x = medidas(&d, &m, T).unwrap();
+        assert_eq!(x[1], Err(Nota::NoSeSabe));
+        assert_eq!(x[0], antes[0]);
+        m[1].precio[1499] = 101.0;
+        assert!(medidas(&d, &m, T).unwrap()[1].is_ok());
+    }
+
+    #[test]
     fn un_desdoble_no_es_una_subida() {
-        let d = sueltos();
-        let igual = medidas(&d, &quietos(1560), T).unwrap()[0].unwrap();
-        // El uno junta diez acciones en una hace una hora; su índice se entera tarde. El dos, hace dos horas justas
-        for (hace, nota) in [
-            (60, Nota::NoSeSabe),
-            (121, Nota::Fuera),
-            (1559, Nota::Fuera),
+        let mut d = sueltos();
+        d.filtro[1] = 0.5; // El cero sí nota los movimientos y la separación del uno.
+        let mut antes = quietos(1560);
+        antes[1].precio.fill(101.0);
+        let igual = medidas(&d, &antes, T).unwrap()[0].unwrap();
+        // Edad del último cierre que saltó, contando desde cero. El índice puede tardar.
+        for (hace, indice, nota) in [
+            (0, None, Nota::NoSeSabe),
+            (125, Some(5), Nota::NoSeSabe),
+            (159, Some(119), Nota::NoSeSabe),
+            (160, Some(120), Nota::Fuera),
+            (1558, Some(1459), Nota::Fuera),
         ] {
-            let mut m = quietos(1560);
-            m[1].precio[1560 - hace..]
-                .iter_mut()
-                .for_each(|p| *p *= 10.0);
-            let tarde = hace.min(1500) - 40;
-            m[1].indice[1560 - tarde.max(1)..]
-                .iter_mut()
-                .for_each(|p| *p *= 10.0);
-            let x = medidas(&d, &m, T).unwrap();
-            let nota = if tarde.max(1) <= REVUELTO {
-                Nota::NoSeSabe
-            } else {
-                nota
+            let mut m = antes.clone();
+            let junta = |x: &mut [f64], edad: usize| {
+                x[1559 - edad..].iter_mut().for_each(|p| *p *= 10.0);
             };
+            junta(&mut m[1].precio, hace);
+            if let Some(edad) = indice {
+                junta(&mut m[1].indice, edad);
+            }
+            let x = medidas(&d, &m, T).unwrap();
             assert_eq!(x[1], Err(nota), "{hace}");
             assert_eq!(x[0].unwrap(), igual, "a los demás les da igual");
+        }
+    }
+
+    #[test]
+    fn tres_por_dos_se_confirma_sin_adelantarse_ni_perder_el_cambio_de_hora() {
+        let mut d = sueltos();
+        d.filtro[1] = 0.5;
+        let mut antes = quietos(1560);
+        antes[1].precio.fill(101.0);
+        let igual = medidas(&d, &antes, T).unwrap()[0].unwrap();
+        for hace in [9, 10, 59, 60, 65, 69, 70, 119, 120] {
+            let mut m = antes.clone();
+            m[1].precio[1559 - hace..].fill(101.0 / 1.5);
+            m[1].indice[1559 - hace..].fill(101.0 / 1.5);
+            let x = medidas(&d, &m, T).unwrap();
+            if hace == 9 {
+                assert!(x[1].is_ok());
+            } else {
+                let nota = if hace < 120 {
+                    Nota::NoSeSabe
+                } else {
+                    Nota::Fuera
+                };
+                assert_eq!(x[1], Err(nota), "{hace}");
+                assert_eq!(x[0].unwrap(), igual);
+            }
+        }
+    }
+
+    #[test]
+    fn ni_una_noticia_ni_un_salto_sin_indice_cambian_la_unidad() {
+        let d = sueltos();
+        let mut m = quietos(1560);
+        for k in 0..=10 {
+            let noticia = 1.35 - 0.0175 * k as f64;
+            m[1].precio[1549 + k] *= noticia;
+            m[1].indice[1549 + k] *= noticia;
+            m[2].precio[1549 + k] *= 1.5;
+            m[3].precio[1549 + k] *= 1.5;
+            m[3].indice[1549 + k] *= 1.5;
+        }
+        m[3].indice[1554] = f64::NAN;
+        let (viejos, cerca) = parte(&d, &m).unwrap();
+        let sabe = Aprendido::lee(&escrito()).unwrap();
+        let notas = d
+            .notas(&viejos, |i| cerca.get(i).cloned(), T, &sabe)
+            .unwrap();
+        for nota in &notas[1..=3] {
+            assert!(matches!(nota, Nota::Noticia(..)), "{nota:?}");
         }
     }
 
@@ -1326,6 +1447,15 @@ mod pruebas {
         let notas = |ahora| d.notas(&viejos, |i| cerca.get(i).cloned(), ahora, &sabe);
         assert!(notas(T + MINUTO_MS).is_none(), "lo viejo es de otro minuto");
         let notas = notas(T).unwrap();
+        // 0,1 y 0,2 escritos como f32, con los mismos redondeos de la nota de la base.
+        assert_eq!(
+            notas[3],
+            Nota::Puntos(f64::from_bits(0x4039_0000_0640_0000))
+        );
+        assert_eq!(
+            notas[4],
+            Nota::Puntos(f64::from_bits(0xc039_0000_0640_0000))
+        );
         let esperada = 100.0 / 60f64.sqrt() * (0.1 * 15f64.sqrt() + 0.2 * 60f64.sqrt());
         for (nota, esperada) in [(notas[3], esperada), (notas[4], -esperada)] {
             assert!(
@@ -1368,6 +1498,45 @@ mod pruebas {
                     "{llena} {sale}: {nota:?}"
                 );
             }
+        }
+    }
+
+    /// Las veintiocho, una a una: al vender cambian de signo las que miran hacia un lado, y las demás no.
+    #[test]
+    fn cada_medida_se_pone_del_lado_de_la_orden() {
+        let m = inventa();
+        let n = m.len();
+        let d = Dia {
+            series: n,
+            contratos: (0..n).map(|i| contado(i, 1.0)).collect(),
+            filtro: (0..n * n)
+                .map(|k| if k % (n + 1) == 0 { 1.0 } else { 0.1 })
+                .collect(),
+            larga: larga(),
+        };
+        // Los minutos inventados acaban a la una de la madrugada
+        let ahora = T - T % DIA_MS + (m[0].precio.len() as u64 - 1440) * MINUTO_MS;
+        let (x, (viejos, cerca)) = (medidas(&d, &m, ahora).unwrap(), parte(&d, &m).unwrap());
+        let sin_lado = [11, 12, 13, 14, 15, 16, 17, 26];
+        for j in 0..MEDIDAS {
+            let datos = con_sitio(arbol(j as u8, -1.0, 1.0), arbol(28, 0.0, 0.0));
+            let sabe = Aprendido::lee(&datos).unwrap();
+            let notas = d.notas(&viejos, |i| cerca.get(i).cloned(), ahora, &sabe);
+            let mut venden = 0;
+            for (nota, x) in notas.unwrap().into_iter().zip(&x) {
+                let (Nota::Sitio(puntos, vale), Ok(x)) = (nota, x) else {
+                    continue;
+                };
+                let lado = if sin_lado.contains(&j) {
+                    1.0
+                } else {
+                    puntos.signum()
+                };
+                let a_favor = if x[j] * lado > 0.0 { 1.0 } else { -1.0 };
+                assert_eq!(vale.signum(), a_favor, "medida {j}: {x:?}");
+                venden += usize::from(puntos < 0.0 && x[j] != 0.0);
+            }
+            assert!(venden > 2, "de la medida {j} no se ve ninguno que venda");
         }
     }
 

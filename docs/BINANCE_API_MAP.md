@@ -11,6 +11,7 @@
 | Endpoint | Método | Peso | Uso en el sistema | Código |
 |---|---|---|---|---|
 | `/fapi/v1/order` | POST | 0 ✔ (y 1 en cada contador de órdenes, 10 s y 1 min) | Crear orden (MARKET/LIMIT/GTX/STOP_MARKET/TP_MARKET/TRAILING) | executor.rs |
+| `/fapi/v1/order` | PUT | 0 ✔ (y 1 en cada contador de órdenes, 10 s y 1 min) | [Mover una LIMIT](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Modify-Order) con `TG_CARTERA_MUEVE=1`, verificado el 26 dic 2026 | cartera_viva.rs |
 | `/fapi/v1/order` | GET | 1 ✔ | Query por origClientOrderId (idempotencia F1.2) | executor.rs query_order |
 | `/fapi/v1/order` | DELETE | 1 ✔ | Cancelar orden | executor.rs cancel_order |
 | `/fapi/v1/batchOrders` | POST | 5 | OCO simulado (2 POST), ver §4 | executor.rs (a migrar) |
@@ -18,6 +19,7 @@
 | `/fapi/v2/balance` | GET | 5 ✔ | Balance wallet (paridad de capital) | api_client.rs |
 | `/fapi/v2/positionRisk` | GET | 5 ✔ | Reconciliación de posiciones | executor.rs fetch_position_risk |
 | `/fapi/v2/account` | GET | 5 ✔ | Estado completo de cuenta | fetch_account_balance |
+| `/fapi/v1/apiTradingStatus` | GET | 1 con símbolo / 10 sin él ✔ | Indicadores y bloqueo de aperturas por contrato o cuenta | cartera_viva |
 | `/fapi/v1/commissionRate` | GET | 20 ✔ (antes figuraba 1) | Fees reales de LA cuenta (paridad fees); `OmsSession::refresh` lo pide por cada símbolo del universo, ver nota | fetch_commission_rate |
 | `/fapi/v1/leverageBracket` | GET | 1 ✔ | [Tramos de la cuenta](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account), firmado sin símbolo al arrancar y cada 24 h | executor.rs descargar_tramos |
 | `/fapi/v1/exchangeInfo` | GET | 1 | tickSize/stepSize/filtros (cacheado exchange_info.json); tras una descarga fallida fuera del freno no sale otra en 60 s (CL-197) | fetch_exchange_info |
@@ -36,6 +38,8 @@
 | `/fapi/v1/assetIndex` | GET | 1 con símbolo / 10 sin él ✔ (doc oficial USD-M Market Data, consultada 2026-12-02) | Índice de colateral Multi-Assets Mode (CARTERA-1, F1 sombra; HTTP 200 con 27 entradas en Testnet 2026-12-01) | executor.rs obtener_asset_index |
 | `/fapi/v3/positionRisk` | GET | 5 ✔ | [Vigilante y ADL](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), sustituye su lectura V2 | executor.rs posiciones_vigilante |
 | `/fapi/v1/userTrades` | GET | 5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25) | [Lo comprado y vendido de una moneda](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), con su comisión: lo que costó cada reparto de la cartera, cada cuatro horas y siempre con `symbol` | cartera_viva/apunte.rs |
+| `/fapi/v1/algoOrder` | GET | 1 ✔ | Estado de la parada por clientAlgoId | cartera_viva/parada.rs |
+| `/fapi/v1/countdownCancelAll` | POST | 10 ✔ | Temporizador de las órdenes de un contrato | cartera_viva/parada.rs |
 
 ### Corte F0 de A4: comportamiento instalado frente a candidato
 

@@ -3,7 +3,8 @@
 //! tiempo, cada vez que se decide se apunta lo que valen todos, que llega en una pregunta por lista. Si se decide varias veces
 //! por minuto, los minutos de la última hora se cuentan hacia atrás desde ese momento, y no desde el minuto en punto; los de
 //! antes se resumen una vez por minuto, y así decidir otra vez cuesta dos milésimas y no cuarenta.
-use super::oido::Canal;
+use super::cerrada::Vivo;
+use super::oido::{Cambios, Canal};
 use super::*;
 use futures_util::future::{join_all, try_join};
 use strategy_core::bolsa_abierta::{self as regla, Cerca, Nota, Viejos, CERCA};
@@ -343,14 +344,138 @@ pub(super) fn notas(
     let (_, viejos) = minutero.viejos.as_ref().ok_or("faltan minutos")?;
     let cerca = |i: usize| {
         let s = &nombres[i];
-        let hueco = match mirada.libros.get(s) {
-            Some((compra, venta)) if venta > compra => (venta - compra) / (venta + compra) * 1e4,
-            _ => f64::NAN,
-        };
+        let hueco = mirada.libros.get(s).copied().map_or(f64::NAN, hueco);
         minutero.cerca(s, hueco)
     };
     let notas = (dia.notas(viejos, cerca, ahora, sabe)).ok_or("contratos insuficientes")?;
     Ok(minutero.recuerda(nombres, notas, ahora))
+}
+
+fn hueco((c, v): (f64, f64)) -> f64 {
+    if v > c {
+        (v - c) / (v + c) * 1e4
+    } else {
+        f64::NAN
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Despertador<'a> {
+    serie: Option<(u64, regla::EnVivo<'a>, Cambios)>,
+    fallo: Option<u64>,
+    lados: Mapa<f64>,
+    pub(super) posiciones: Mapa<f64>,
+    pub(super) pendiente: bool,
+    fue_extra: bool,
+    anterior: Option<Instant>,
+    hora: Option<u64>,
+    despertares: u64,
+    tiempos: Vec<u32>,
+}
+
+impl<'a> Despertador<'a> {
+    fn vigente(&self, minuto: u64) -> bool {
+        matches!(&self.serie, Some((t, _, rx)) if *t == minuto && !rx.is_closed())
+    }
+    pub(super) fn prepara(&mut self, c: &Canal, v: &Vivo, m: &Minutero, sabe: &'a DeSemana) {
+        let minuto = v.mirado / MINUTO_MS;
+        if self.fallo == Some(minuto) || self.vigente(minuto) {
+            return;
+        }
+        let anterior = self.serie.take().map(|(_, _, rx)| rx);
+        self.pendiente = false;
+        let (cerrada::Regla::Abierta(dia, _), Some((foto, rx))) =
+            (&v.regla, c.sigue_precios(anterior))
+        else {
+            return;
+        };
+        let cerca = |i: usize| {
+            let s = &v.nombres[i];
+            // Del que aún no tiene precio, índice o libro no se sabe nada, y los demás siguen
+            let ultimo = |m: &Mapa<f64>| m.get(s).map_or(f64::NAN, |x| x.ln());
+            let mut c = m.cerca(s, foto.libros.get(s).copied().map_or(f64::NAN, hueco))?;
+            c.precio[CERCA - 1] = ultimo(&foto.precios);
+            c.indice[CERCA - 1] = ultimo(&foto.indices);
+            Some(c)
+        };
+        let nuevo =
+            |(_, viejos): &(u64, Viejos)| regla::EnVivo::nuevo(dia, viejos, cerca, v.mirado, sabe);
+        if let Some(vivo) = m.viejos.as_ref().and_then(nuevo) {
+            if rx.is_empty() {
+                for (k, s) in v.nombres.iter().enumerate() {
+                    self.cruza(s, vivo.nota(k));
+                }
+            }
+            self.serie = Some((minuto, vivo, rx));
+        } else {
+            self.fallo = Some(minuto);
+            let hora = v.mirado / HORA_MS;
+            una_vez(format!("BOLSA hora {hora} sin EnVivo, sigue el reloj"));
+        }
+    }
+
+    fn cruza(&mut self, s: &String, nota: Nota) -> bool {
+        let (x, sitio) = match nota {
+            Nota::Puntos(x) => (x, true),
+            Nota::Sitio(x, vale) => (x, vale > 0.0),
+            _ => return false,
+        };
+        let lado = self.lados.entry(s.clone()).or_default();
+        let hay = self.posiciones.get(s).copied().unwrap_or_default();
+        let sirve = hay == 0.0 && sitio || x * hay < 0.0;
+        if x * *lado >= 4.0 {
+            return false;
+        }
+        let cruza = sirve && x.abs() > 6.0;
+        *lado = if cruza { x.signum() } else { 0.0 };
+        cruza
+    }
+
+    pub(super) async fn precio(&mut self, v: &Vivo, m: &mut Minutero, t: u64) -> Option<()> {
+        let (_, vivo, rx) = self.serie.as_mut()?;
+        let (llego, s, p, i, libro) = rx.recv().await?;
+        if let Ok(k) = v.nombres.binary_search(&s) {
+            vivo.cambia(k, p.ln(), i.ln(), hueco(libro));
+            let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
+            self.tiempos.push(llego.elapsed().as_micros() as u32);
+            let admite = !self.fue_extra || self.libre();
+            self.pendiente = self.cruza(&s, nota) && admite || self.pendiente;
+        }
+        Some(())
+    }
+
+    pub(super) fn libre(&self) -> bool {
+        (self.anterior).is_none_or(|t| t.elapsed().as_millis() >= 1_000)
+    }
+    pub(super) fn turno(&self, v: &Vivo, ahora: u64) -> bool {
+        self.pendiente
+            && self.libre()
+            && !v.toca(ahora)
+            && ahora >= v.mirado + 1_000
+            && ahora % v.cada() + 1_000 <= v.cada()
+            && self.vigente(ahora / MINUTO_MS)
+    }
+    pub(super) fn decidio(&mut self, extra: bool) {
+        (self.anterior, self.fue_extra) = (Some(Instant::now()), extra);
+        self.pendiente = false;
+        self.despertares += u64::from(extra);
+    }
+
+    pub(super) fn hora(&mut self, ahora: u64, activa: bool) {
+        let hora = ahora / HORA_MS;
+        if let Some(h) = self.hora.filter(|h| *h < hora) {
+            let (n, d, t) = (self.tiempos.len(), self.despertares, &mut self.tiempos);
+            t.sort_unstable();
+            let us = |i: usize| t.get(i).map_or(f64::NAN, |x| f64::from(*x));
+            let mediana = (us(n.saturating_sub(1) / 2) + us(n / 2)) / 2.0;
+            let peor = us(n.saturating_sub(1));
+            println!("BOLSA CADA PRECIO {h} precios={n} despertares={d} mediana_us={mediana} peor_us={peor}");
+            (self.hora, self.despertares) = (None, 0);
+            t.clear();
+        }
+        self.hora = self.hora.or(activa.then_some(hora));
+        self.serie.take_if(|_| !activa);
+    }
 }
 
 #[cfg(test)]
@@ -504,7 +629,7 @@ mod pruebas {
 
     /// Lo aprendido más simple: si un contrato se queda más de tres desviaciones por debajo de su acción, sube; si se queda
     /// por encima, baja.
-    fn sabe() -> Arc<regla::Aprendido> {
+    fn escrito() -> Vec<u8> {
         let mut b = b"BOLSA2\0\0".to_vec();
         b.extend(28u32.to_le_bytes());
         b.extend(T.to_le_bytes());
@@ -526,6 +651,25 @@ mod pruebas {
                 b.extend(valor.to_le_bytes());
                 hijos.iter().for_each(|h| b.extend(h.to_le_bytes()));
             }
+        }
+        b
+    }
+
+    fn sabe() -> Arc<regla::Aprendido> {
+        Arc::new(regla::Aprendido::lee(&escrito()).unwrap())
+    }
+
+    /// Lo mismo, y todos los sitios valen algo.
+    fn sabe_del_sitio() -> Arc<regla::Aprendido> {
+        let mut b = escrito();
+        b[5] = b'3';
+        for _ in 0..2 {
+            // Un árbol de una hoja que dice uno
+            b.extend(0f64.to_le_bytes());
+            b.extend([1u32, 1].map(u32::to_le_bytes).concat());
+            b.extend([255, 0, 0, 0]);
+            b.extend([0f32, 1.0].map(f32::to_le_bytes).concat());
+            b.extend([0; 4]);
         }
         Arc::new(regla::Aprendido::lee(&b).unwrap())
     }
@@ -550,6 +694,443 @@ mod pruebas {
             .filter(|(_, p)| p.0 != 0.0)
             .map(|(s, p)| (s.as_str(), p.0))
             .collect()
+    }
+
+    struct Ensayo {
+        canal: Canal,
+        objetivo: Objetivo,
+        memoria: Memoria,
+        reglas: Mapa<Reglas>,
+    }
+
+    impl Ensayo {
+        async fn nuevo() -> Self {
+            let b = Feria::nueva(T + 300);
+            let reglas = cerrada::catalogo(&info()).unwrap();
+            let mut memoria = Memoria::default();
+            let ajustes = Ajustes {
+                veces: 7.0,
+                en_uno: Some(0.56),
+                ..con_semana()
+            };
+            let objetivo = calcular(
+                &b,
+                &reglas,
+                T - HORA_MS,
+                &ajustes,
+                &de_sobra(),
+                &mut memoria,
+            )
+            .await
+            .unwrap();
+            let canal = Canal::falso(&Mirada::pide(&b, true).await.unwrap());
+            Self {
+                canal,
+                objetivo,
+                memoria,
+                reglas,
+            }
+        }
+
+        fn prepara<'a>(&self, d: &mut Despertador<'a>, sabe: &'a DeSemana) {
+            let v = self.objetivo.vivo.as_ref().unwrap();
+            d.prepara(&self.canal, v, &self.memoria.minutero, sabe);
+        }
+
+        async fn indice(&mut self, d: &mut Despertador<'_>, factor: f64) {
+            let i = precio(3, T + 300) * factor;
+            self.canal
+                .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}));
+            self.anota(d).await;
+        }
+
+        async fn anota(&mut self, d: &mut Despertador<'_>) {
+            let v = self.objetivo.vivo.as_ref().unwrap();
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                d.precio(v, &mut self.memoria.minutero, v.mirado),
+            )
+            .await
+            .expect("faltó un precio aceptado")
+            .expect("serie ausente");
+        }
+
+        fn turno(&self, d: &Despertador<'_>, ms: u64) -> bool {
+            d.turno(self.objetivo.vivo.as_ref().unwrap(), T + ms)
+        }
+
+        fn decide(&mut self, ms: u64, cuenta: &Cuenta) {
+            let m = self.canal.mirada().unwrap();
+            self.objetivo
+                .al_minuto(&m, T + ms, cuenta, &self.reglas, &mut self.memoria);
+        }
+    }
+
+    // 1. Rojo quitando «self.cada_precio &&» de por_precio o el filtro de en_uno.
+    #[tokio::test(start_paused = true)]
+    async fn solo_se_escucha_si_se_pide_con_semana_y_en_uno() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut c = Configuracion {
+            bolsa: true,
+            semana: Some(&sabe),
+            en_uno: Some(0.56),
+            ..Default::default()
+        };
+        assert!(c.por_precio().is_none());
+        c.cada_precio = true;
+        for apagada in [
+            Configuracion { bolsa: false, ..c },
+            Configuracion { en_uno: None, ..c },
+            Configuracion { semana: None, ..c },
+        ] {
+            assert!(apagada.por_precio().is_none());
+        }
+        let mut d = Despertador::default();
+        e.prepara(&mut d, c.por_precio().unwrap());
+        e.indice(&mut d, 1.01).await;
+        assert!(e.turno(&d, 1_300));
+    }
+
+    // 2. Rojo quitando «vivo.cambia(...)» o el filtro del número del trato.
+    #[tokio::test(start_paused = true)]
+    async fn los_tres_mensajes_cambian_solo_su_serie_y_el_atrasado_no_cuenta() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        let s = nombre(3);
+        let p = precio(3, T + 300);
+        for mensaje in [
+            json!({"e":"aggTrade","s":s,"a":7,"p":p.to_string()}),
+            json!({"e":"bookTicker","s":s,"b":p*0.9999,"a":p*1.0001}),
+        ] {
+            e.canal.inyecta(mensaje);
+            e.anota(&mut d).await;
+        }
+        e.canal
+            .inyecta(json!({"e":"aggTrade","s":s,"a":6,"p":p*0.99}));
+        e.canal
+            .inyecta(json!({"e":"markPriceUpdate","s":s,"i":"NaN"}));
+        e.canal
+            .inyecta(json!({"e":"bookTicker","s":"OTRO","b":1,"a":2}));
+        e.prepara(&mut d, &sabe);
+        e.indice(&mut d, 1.01).await;
+        assert_eq!(d.tiempos.len(), 3);
+        assert!(e.turno(&d, 1_300));
+        assert_eq!(e.canal.mirada().unwrap().precios[&s], p);
+        e.decide(1_300, &de_sobra());
+        assert!(e.objetivo.pesos[&s].0 > 0.0);
+        assert_eq!(puestos(&e.objetivo).len(), 1);
+    }
+
+    // 3. Rojo quitando «*lado = if cruza { x.signum() } else { 0.0 }» de cruza.
+    #[tokio::test(start_paused = true)]
+    async fn una_vez_por_sentido_con_sitio_solo_para_entrar() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        let s = nombre(3);
+        assert!(!d.cruza(&s, Nota::Puntos(6.0)));
+        assert!(!d.cruza(&s, Nota::Sitio(7.0, 0.0)));
+        assert!(!d.cruza(&s, Nota::Sitio(7.0, -1.0)));
+        assert!(d.cruza(&s, Nota::Sitio(7.0, 0.1)));
+        assert!(!d.cruza(&s, Nota::Puntos(4.0)));
+        assert!(!d.cruza(&s, Nota::Puntos(7.0)));
+        assert!(d.cruza(&nombre(4), Nota::Puntos(7.0)));
+        assert!(d.cruza(&s, Nota::Puntos(-7.0)));
+        assert!(!d.cruza(&s, Nota::Puntos(-3.99)));
+        d.posiciones.insert(s.clone(), -1.0);
+        assert!(!d.cruza(&s, Nota::Puntos(-7.0)));
+        assert!(d.cruza(&s, Nota::Sitio(7.0, -1.0)));
+        d.posiciones.insert(s.clone(), 1.0);
+        assert!(!d.cruza(&s, Nota::Noticia(-9.0, 0)));
+        e.indice(&mut d, 0.99).await;
+        assert!(e.turno(&d, 1_300));
+    }
+
+    // 4. Rojo quitando «&& ahora % v.cada() + 1_000 <= v.cada()» de turno.
+    #[tokio::test(start_paused = true)]
+    async fn el_aviso_respeta_el_reloj_y_los_frenos_del_reparto() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        e.indice(&mut d, 1.01).await;
+        assert!(!e.turno(&d, 1_299));
+        assert!(e.turno(&d, 1_300));
+        assert!(e.turno(&d, 59_000));
+        assert!(!e.turno(&d, 59_001));
+        assert!(!e.turno(&d, 60_000));
+        let frenada = Cuenta {
+            mantenimiento: 60_000.0,
+            ..de_sobra()
+        };
+        e.decide(1_300, &frenada);
+        assert!(puestos(&e.objetivo).is_empty());
+        assert!(e.objetivo.toca(T + MINUTO_MS));
+    }
+
+    fn motor_de_prueba() -> Motor {
+        let mut motor = Motor::nuevo(
+            Registro {
+                cuenta: "prueba".into(),
+                diario: Diario::default(),
+                siguiente: 7,
+                pendientes: Abiertas::new(),
+            },
+            T,
+        );
+        motor.contrastar_cuenta = false;
+        motor.tamano = 7.0;
+        motor
+    }
+
+    fn paso(motor: &mut Motor, e: &Ensayo, c: &Cuenta, ms: u64) -> Vec<Pedido> {
+        let libros = e
+            .canal
+            .mirada()
+            .unwrap()
+            .libros
+            .into_iter()
+            .map(|(s, (compra, venta))| {
+                (
+                    s,
+                    Cotizacion {
+                        compra,
+                        venta,
+                        hora_ms: T + ms,
+                    },
+                )
+            })
+            .collect();
+        motor
+            .decidir(Foto {
+                ahora: T + ms,
+                cuenta: Some(c),
+                objetivo: Some(&e.objetivo),
+                reglas: &e.reglas,
+                libros: &libros,
+                referencia: Some((dia_utc(T), c.patrimonio)),
+                confiable: true,
+            })
+            .unwrap()
+    }
+
+    // 5. Un aviso no crece el cupo ni retiene una salida: con el de abrir gastado no compra, y lo que se lleva sale igual.
+    // Rojo quitando «r.mesa.quedan(…)» de gestionar, o frenando ahí lo que sólo reduce.
+    #[tokio::test(start_paused = true)]
+    async fn sin_cupo_un_aviso_no_abre_y_la_salida_sale_en_el_momento() {
+        for (lleva, factor) in [(0.0, 1.01), (1.0, 0.99)] {
+            let mut e = Ensayo::nuevo().await;
+            let sabe = sabe();
+            let mut d = Despertador::default();
+            let s = nombre(3);
+            let mut c = de_sobra();
+            if lleva != 0.0 {
+                c.posiciones.insert(s.clone(), lleva);
+            }
+            d.posiciones.clone_from(&c.posiciones);
+            e.prepara(&mut d, &sabe);
+            e.indice(&mut d, factor).await;
+            assert!(e.turno(&d, 1_300));
+            e.decide(1_300, &c);
+            assert_eq!(e.objetivo.pesos[&s].0 > 0.0, lleva == 0.0);
+            let mut motor = motor_de_prueba();
+            motor.cupo.mira(T, std::iter::empty());
+            for _ in 0..20 {
+                motor.cupo.puesta(&s);
+            }
+            assert_eq!(motor.cupo.quedan(&s, 33).abrir, 0);
+            let salen = paso(&mut motor, &e, &c, 1_300);
+            assert_eq!(salen.len(), usize::from(lleva != 0.0));
+            assert!(salen.iter().all(Pedido::no_abre));
+        }
+    }
+
+    // 6. Rojo quitando «*cambios = None» de Oido::recibe, que tiraría los precios que no caben y seguiría.
+    #[tokio::test(start_paused = true)]
+    async fn si_no_da_tiempo_a_mirarlos_se_sigue_escuchando_y_la_serie_se_rehace() {
+        let e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / MINUTO_MS));
+        for i in 0..5_000 {
+            let i = precio(3, T + 300) * (1.0 + f64::from(i) * 2e-6);
+            (e.canal).inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}));
+        }
+        assert!(!d.vigente(T / MINUTO_MS));
+        // Ya sabe lo último, que sube un uno por ciento, y avisa la próxima vez que cruce
+        e.prepara(&mut d, &sabe);
+        let Some((_, vivo, _)) = &d.serie else {
+            panic!("sin serie")
+        };
+        assert!(matches!(vivo.nota(3), Nota::Puntos(x) if x > 6.0));
+        assert!(!e.turno(&d, 1_300));
+    }
+
+    // Ráfaga. Rojo quitando «&& admite» de precio, que dejaría otro aviso en cola.
+    #[tokio::test(start_paused = true)]
+    async fn cien_cruces_en_un_segundo_una_decision_y_ninguna_orden_de_mas() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        let c = de_sobra();
+        e.indice(&mut d, 1.01).await;
+        e.decide(1_300, &c);
+        d.decidio(true);
+        let mut motor = motor_de_prueba();
+        let pedidos = paso(&mut motor, &e, &c, 1_300);
+        assert_eq!(pedidos.len(), 1);
+        let p = &pedidos[0];
+        assert_eq!(p.metodo, Metodo::Post);
+        motor.respuesta(
+            p,
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: true,
+            }),
+            1_300,
+        );
+        // Pasada VIDA_MS, sólo el precio y la cantidad justifican conservarla.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let mut decisiones = 0;
+        for i in 0..100 {
+            let ms = 7_300 + 9 * i;
+            e.indice(&mut d, 1.0).await;
+            e.indice(&mut d, 1.01).await;
+            if e.turno(&d, ms) {
+                decisiones += 1;
+                e.decide(ms, &c);
+                d.decidio(true);
+                let r = motor.ronda.as_mut().unwrap();
+                r.mueve(&e.objetivo.pesos, c.patrimonio * 7.0, true);
+                r.espera_ganar(&e.objetivo.gana);
+                assert!(paso(&mut motor, &e, &c, ms).is_empty());
+            }
+            tokio::time::advance(Duration::from_millis(9)).await;
+        }
+        assert_eq!(decisiones, 1);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(
+            !e.turno(&d, 8_400),
+            "se encoló otro despertar de la misma ráfaga"
+        );
+        assert_eq!(motor.registro.pendientes.get(&p.id), Some(&nombre(3)));
+        assert_eq!(motor.cupo.quedan(&nombre(3), 33).abrir, 19);
+    }
+
+    // 7. Rojo quitando «t.clear()» de hora o empezando a medir al sacar el precio de la cola.
+    #[tokio::test(start_paused = true)]
+    async fn la_demora_incluye_la_cola_y_el_recuento_cambia_de_hora() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        d.hora(T, true);
+        e.prepara(&mut d, &sabe);
+        e.canal
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T)*1.01}));
+        tokio::time::advance(Duration::from_micros(37)).await;
+        e.anota(&mut d).await;
+        assert!(e.turno(&d, 1_300));
+        d.decidio(true);
+        d.hora(T + HORA_MS - 1, true);
+        assert_eq!(d.tiempos, [37]);
+        assert_eq!(d.despertares, 1);
+        d.hora(T + HORA_MS, false);
+        assert!(d.tiempos.is_empty() && d.despertares == 0 && d.serie.is_none());
+    }
+
+    // 2. Rojo volviendo a «binary_search(&s).ok()?». El siguiente mensaje esperaría al pulso.
+    #[tokio::test(start_paused = true)]
+    async fn uno_sin_velas_no_duerme_al_que_le_sigue() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        let mut m = e.canal.mirada().unwrap();
+        m.precios.insert("SINVELAS".into(), 10.0);
+        m.indices.insert("SINVELAS".into(), 10.0);
+        m.libros.insert("SINVELAS".into(), (9.0, 11.0));
+        e.canal = Canal::falso(&m);
+        e.prepara(&mut d, &sabe);
+        e.canal
+            .inyecta(json!({"e":"aggTrade","s":"SINVELAS","p":11}));
+        e.anota(&mut d).await;
+        e.indice(&mut d, 1.01).await;
+        assert_eq!(d.tiempos.len(), 1);
+        assert!(e.turno(&d, 1_300));
+    }
+
+    // 2. Rojo quitando «return Some((m, rx))» de sigue_precios o «if rx.is_empty()» de prepara.
+    #[tokio::test(start_paused = true)]
+    async fn el_cambio_de_minuto_conserva_el_cruce_en_cola() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        e.decide(MINUTO_MS, &de_sobra());
+        // Ya se miró la foto del minuto. El índice salta mientras se termina de decidir.
+        e.canal
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}));
+        e.prepara(&mut d, &sabe);
+        e.anota(&mut d).await;
+        assert!(d.vigente(T / MINUTO_MS + 1));
+        assert_eq!(d.tiempos.len(), 1);
+        assert!(e.turno(&d, MINUTO_MS + 1_000));
+    }
+
+    // 6. Rojo quitando «self.fallo = Some(minuto)». Sin base se decide igual y se reintenta al minuto siguiente.
+    #[tokio::test(start_paused = true)]
+    async fn sin_en_vivo_sigue_el_reparto_normal() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.memoria.minutero.viejos = None;
+        e.prepara(&mut d, &sabe);
+        assert!(d.serie.is_none());
+        e.canal
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}));
+        e.decide(1_300, &de_sobra());
+        assert!(e.objetivo.pesos[&nombre(3)].0 > 0.0);
+        e.prepara(&mut d, &sabe);
+        assert!(d.serie.is_none());
+        e.decide(MINUTO_MS, &de_sobra());
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / MINUTO_MS + 1));
+    }
+
+    // 6. Rojo quitando «*abre(&self.cambios) = None» de Oido::abre.
+    #[tokio::test(start_paused = true)]
+    async fn el_corte_invalida_la_senal_hasta_la_foto_entera() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe);
+        let m = e.canal.mirada().unwrap();
+        e.indice(&mut d, 1.01).await;
+        assert!(e.turno(&d, 1_300));
+        e.canal.corta();
+        assert!(!e.turno(&d, 1_300));
+        e.canal
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)}));
+        e.prepara(&mut d, &sabe);
+        assert!(d.serie.is_none());
+        // Que falte el índice de uno no deja sin aviso a los demás
+        let mut parcial = m.clone();
+        parcial.indices.remove(&nombre(5));
+        e.canal.rellena(&parcial);
+        e.prepara(&mut d, &sabe);
+        assert!(!e.turno(&d, 1_300));
+        let Some((_, vivo, _)) = &d.serie else {
+            panic!("sin serie")
+        };
+        assert_eq!(vivo.nota(5), Nota::NoSeSabe);
+        e.indice(&mut d, 1.0).await;
+        e.indice(&mut d, 1.01).await;
+        assert!(e.turno(&d, 1_300));
     }
 
     #[test]
@@ -606,9 +1187,57 @@ mod pruebas {
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
     }
 
+    /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual.
+    #[tokio::test]
+    async fn de_una_empresa_que_da_resultados_no_se_lleva_nada() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        let lee = |de: u64, a: u64| {
+            let hace_dias = T - 100 * HORA_MS;
+            let v = json!({ &tres: [[hace_dias, hace_dias + HORA_MS]], &cuatro: [[de, a]] });
+            Resultados::lee(v.to_string().as_bytes())
+        };
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (hora, media) = (T + MINUTO_MS + 300, 30 * MINUTO_MS);
+        // El tres los dio hace días. Del cuatro se prueba el antes, el borde de media hora, durante y el después
+        for (de, a, pesa) in [
+            (hora + media + 1, hora + 2 * media, true),
+            (hora + media, hora + 2 * media, false),
+            (hora - media, hora + 1, false),
+            (hora - media, hora, true),
+        ] {
+            let ajustes = Ajustes {
+                resultados: lee(de, a).map(Arc::new),
+                ..con_semana()
+            };
+            for lleva in [0.0, -1.0] {
+                let mut cuenta = de_sobra();
+                if lleva != 0.0 {
+                    cuenta.posiciones.insert(cuatro.clone(), lleva);
+                }
+                let mut memoria = Memoria::default();
+                b.ahora.store(T + 300, Ordering::Relaxed);
+                b.salta.store(u64::MAX, Ordering::Relaxed);
+                let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria).await;
+                let mut o = o.unwrap();
+                b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+                b.pasa(1);
+                let mirada = Mirada::pide(&b, true).await.unwrap();
+                o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+                assert!(o.pesos[&tres].0 > 0.0);
+                assert_eq!(o.pesos[&cuatro].0 < 0.0, pesa, "{de} {a} {lleva}");
+                assert!(pesa || !o.gana.contains_key(&cuatro));
+            }
+        }
+        // Un calendario del revés, de más de un día o vacío no se admite
+        assert!(lee(hora, hora).is_none() && lee(hora, hora + 25 * HORA_MS).is_none());
+        assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
+    }
+
     /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y
     /// de cuántos dólares.
     struct EnMarcha {
+        canal: Option<Canal>,
         feria: Feria,
         empieza: tokio::time::Instant,
         indices: Mutex<Vec<u64>>,
@@ -616,6 +1245,9 @@ mod pruebas {
     }
 
     impl Bolsa for EnMarcha {
+        fn canal(&self) -> Option<&Canal> {
+            self.canal.as_ref()
+        }
         async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
             self.feria.tramos().await
         }
@@ -674,10 +1306,22 @@ mod pruebas {
             dolares: Some(100.0),
             ..con_semana()
         };
-        for ajustes in [con_semana(), con_tope] {
+        // Rojo si el aviso espera al siguiente pulso o si se quita «!despierta &&» del descanso.
+        for (ajustes, por_precio) in [
+            (con_semana(), false),
+            (con_tope.clone(), false),
+            (con_tope, true),
+        ] {
             let (tamano, tope) = (ajustes.veces, ajustes.dolares);
+            let feria = Feria::nueva(T);
+            let canal = if por_precio {
+                Some(Canal::falso(&Mirada::pide(&feria, true).await.unwrap()))
+            } else {
+                None
+            };
             let b = Arc::new(EnMarcha {
-                feria: Feria::nueva(T),
+                canal,
+                feria,
                 empieza: tokio::time::Instant::now(),
                 indices: Mutex::default(),
                 puestas: Mutex::default(),
@@ -686,8 +1330,13 @@ mod pruebas {
             let carpeta =
                 std::env::temp_dir().join(format!("abierta_en_marcha_{}", std::process::id()));
             std::fs::create_dir_all(&carpeta).unwrap();
+            let semana = ajustes.semana.clone();
             let config = Configuracion {
                 activa: true,
+                bolsa: true,
+                cada_precio: por_precio,
+                semana: semana.as_ref(),
+                en_uno: ajustes.en_uno,
                 estado: &carpeta.join("estado.json"),
                 alto: &carpeta.join("ALTO"),
                 hasta: Some(T + 8 * MINUTO_MS),
@@ -696,7 +1345,17 @@ mod pruebas {
                 ..Default::default()
             };
             let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
-            let fin = vigilar(Arc::clone(&b), Receta::Bolsa(ajustes), registro, config).await;
+            let enviar = async {
+                let Some(canal) = b.canal() else { return };
+                // A 24,662 s, entre el pulso de 24,500 y el de 24,750. Antes, la ruta sigue hablando.
+                for i in 1..=6 {
+                    tokio::time::sleep(Duration::from_millis(777)).await;
+                    let indice = precio(3, T) * if i == 6 { 1.01 } else { 1.0 };
+                    canal.inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":indice}));
+                }
+            };
+            let lazo = vigilar(Arc::clone(&b), Receta::Bolsa(ajustes), registro, config);
+            let (fin, ()) = tokio::join!(lazo, enviar);
             std::fs::remove_dir_all(&carpeta).unwrap();
             fin.unwrap();
             let minutos: BTreeSet<_> = (b.indices.lock().unwrap().iter())
@@ -704,6 +1363,15 @@ mod pruebas {
                 .collect();
             assert!((1..8).all(|m| minutos.contains(&m)), "{minutos:?}");
             let puestas = b.puestas.lock().unwrap();
+            if por_precio {
+                let (s, t, _) = puestas.first().expect("el cruce no despertó al motor");
+                assert_eq!(s, "C03USDT");
+                assert!((24_662..24_750).contains(&(t - T)), "{puestas:?}");
+                assert!(puestas
+                    .iter()
+                    .any(|(s, t, _)| s == "C04USDT" && (240_000..242_000).contains(&(t - T))));
+                continue;
+            }
             for s in ["C03USDT", "C04USDT"] {
                 let (_, t, dolares) = puestas.iter().find(|(x, ..)| x == s).expect(s);
                 assert!(
@@ -927,6 +1595,12 @@ mod pruebas {
 
     #[tokio::test]
     async fn la_noticia_del_segundo_uno_sigue_vetando_en_el_dos() {
+        veta_en_el_dos(sabe()).await;
+        // Y también al que tiene un sitio que vale
+        veta_en_el_dos(sabe_del_sitio()).await;
+    }
+
+    async fn veta_en_el_dos(semana: Arc<regla::Aprendido>) {
         let b = Feria::nueva(T + 300);
         let reglas = cerrada::catalogo(&info()).unwrap();
         let mut memoria = Memoria::default();
@@ -939,6 +1613,7 @@ mod pruebas {
             en_uno: Some(1.12),
             pierde: 0.18,
             cada_semana: 1_000,
+            semana: Some(semana),
             ..con_semana()
         };
         let mut o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria)

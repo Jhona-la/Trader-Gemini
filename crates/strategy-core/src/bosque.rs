@@ -106,9 +106,13 @@ impl Bosque {
         let empieza = self.nodos.len();
         // De cada sitio, qué nodo de los escritos va en él y a cuántos pasos está
         let mut sitios = vec![(0usize, 0usize)];
+        let mut vistos = vec![false; a.len()];
         let mut i = 0;
         while let Some(&(escrito, pasos)) = sitios.get(i) {
             let e = a.get(escrito)?;
+            if std::mem::replace(&mut vistos[escrito], true) {
+                return None;
+            }
             let menor = if e.medida == HOJA { i } else { sitios.len() };
             let hoja = e.medida == HOJA;
             self.nodos.push(Nodo {
@@ -121,6 +125,9 @@ impl Bosque {
                 sitios.extend(e.hijos.map(|h| (usize::from(h), pasos + 1)));
             }
             i += 1;
+        }
+        if i != a.len() {
+            return None;
         }
         let hondo = sitios.last()?.1;
         self.arboles.push(Arbol { empieza, hondo });
@@ -148,5 +155,38 @@ impl Bosque {
             }
         }
         suma
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn lee(nodos: &[(u8, [u16; 2])]) -> Option<Bosque> {
+        let mut b = 0.5f64.to_le_bytes().to_vec();
+        b.extend(1u32.to_le_bytes());
+        b.extend((nodos.len() as u32).to_le_bytes());
+        for (k, &(medida, hijos)) in nodos.iter().enumerate() {
+            b.extend([medida, 0, 0, 0]);
+            b.extend(0f32.to_le_bytes());
+            b.extend((k as f32).to_le_bytes());
+            for h in hijos {
+                b.extend(h.to_le_bytes());
+            }
+        }
+        Bosque::lee(&mut Lector(&b), 1)
+    }
+
+    #[test]
+    fn desde_la_raiz_se_llega_una_vez_a_cada_nodo() {
+        let hoja = (HOJA, [0, 0]);
+        let rama = (0, [1, 2]);
+        let bien = lee(&[rama, hoja, hoja]).unwrap();
+        assert_eq!(bien.nota(&[0.0]).to_bits(), 1.5f64.to_bits());
+        assert_eq!(bien.nota(&[1.0]).to_bits(), 2.5f64.to_bits());
+        assert!(lee(&[rama, hoja, hoja, hoja]).is_none(), "una hoja suelta");
+        // Hay tres visitas y tres nodos, pero uno se repite y otro queda suelto.
+        assert!(lee(&[(0, [1, 1]), hoja, hoja]).is_none());
+        assert!(lee(&[rama, (0, [3, 4]), (0, [4, 5]), hoja, hoja, hoja]).is_none());
     }
 }

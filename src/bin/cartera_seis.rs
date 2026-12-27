@@ -21,8 +21,11 @@
 //! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
 //! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió. Con
 //! 1, 5 o 10, los precios se escuchan en cuanto salen en vez de preguntarse.
+//! Con 1 se escuchan también cuenta y libros de ejecución. Si falta un canal, se decide cada 5 s.
+//! TG_CARTERA_MUEVE=1 permite cambiar la misma orden GTX con PUT. Sin ella se sigue quitando y poniendo.
 //! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
 //! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_CADA_PRECIO=1 despierta el reparto entre decisiones, sólo con EN_UNO y la bolsa abierta.
 //! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
 //! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
@@ -31,9 +34,14 @@
 //! (PREREGISTRO_UN_ESCALON_POR_DELANTE.md).
 //! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
 //! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 33, 28 o 25 según se decida cada 60, 15
-//! o 5 segundos (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
+//! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
+//! TG_CARTERA_BOLSA_RESULTADOS y TG_CARTERA_BOLSA_RESULTADOS_SHA256, un JSON con las horas en que cada empresa puede dar
+//! resultados, {"JPMUSDT": [[desde, hasta]]} en milisegundos UTC. Entre semana no se lleva nada suyo desde media hora antes
+//! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Sin ellas se opera como cualquier otro día.
+//! TG_CARTERA_BOLSA_PARADA=1 deja en Binance una parada por cada posición de bolsa y un temporizador que quita sus órdenes si
+//! el programa calla dos minutos. Lo abierto queda protegido aunque se apague el PC. Sin ella no se pide nada de eso.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
 //! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
@@ -43,7 +51,7 @@
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
-    aprendido, de_semana, ejecutar, escuchar, mirar, Configuracion, TESTNET,
+    aprendido, de_semana, ejecutar, escuchar, mirar, resultados, Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -93,6 +101,10 @@ fn arrancar() -> Result<(), String> {
     let semana = de_semana(
         pide("TG_CARTERA_BOLSA_SEMANA"),
         pide("TG_CARTERA_BOLSA_SEMANA_SHA256"),
+    )?;
+    let resultados = resultados(
+        pide("TG_CARTERA_BOLSA_RESULTADOS"),
+        pide("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
@@ -149,11 +161,13 @@ fn arrancar() -> Result<(), String> {
         cada_bolsa,
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
         quita_bolsa: quita.as_deref(),
+        resultados: resultados.as_ref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,

@@ -7,8 +7,10 @@ use super::abierta::Mirada;
 use super::*;
 use execution_engine::reconexion_ws::{espera_pedida_por_error, EsperaReconexion};
 use execution_engine::user_data_stream::HOST_FEED_MAINNET_USDM as SERVIDOR;
+pub(super) use execution_engine::user_data_stream::HOST_FEED_TESTNET_USDM as PLAZA;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
 
@@ -42,8 +44,13 @@ impl Ficha {
     }
 }
 
+pub(super) type Cambios = mpsc::Receiver<Cambio>;
+type Cambio = (Instant, String, f64, f64, (f64, f64));
+
 struct Oido {
+    cambios: Mutex<Option<mpsc::Sender<Cambio>>>,
     fichas: Mapa<Ficha>,
+    locales: Option<Mutex<Mapa<(u64, Value)>>>,
     origen: Instant,
     /// Cuándo habló cada ruta por última vez, en milisegundos desde `origen`. Cero, si está cortada.
     hablan: [AtomicU64; 2],
@@ -51,12 +58,15 @@ struct Oido {
     completo: AtomicBool,
     /// Mensajes y letras que han llegado por cada ruta, y la hora que puso Binance en el último índice.
     llegan: [[AtomicU64; 2]; 2],
+    con_datos: [AtomicBool; 2],
     del_indice: AtomicU64,
 }
 
 impl Oido {
     fn nuevo(nombres: &[&str]) -> Self {
         Self {
+            cambios: Mutex::default(),
+            locales: None,
             fichas: (nombres.iter())
                 .map(|s| ((*s).to_owned(), Ficha::default()))
                 .collect(),
@@ -64,6 +74,7 @@ impl Oido {
             hablan: Default::default(),
             completo: AtomicBool::new(false),
             llegan: Default::default(),
+            con_datos: Default::default(),
             del_indice: AtomicU64::new(0),
         }
     }
@@ -83,6 +94,13 @@ impl Oido {
     /// Se acaba de abrir una ruta: mientras estaba cortada pudo cambiar todo lo que trae.
     fn abre(&self, ruta: usize) {
         self.completo.store(false, Relaxed);
+        self.con_datos[ruta].store(false, Relaxed);
+        *abre(&self.cambios) = None;
+        if let Some(m) = &self.locales {
+            abre(m).clear();
+            self.hablan[ruta].store(0, Relaxed);
+            return;
+        }
         for f in self.fichas.values() {
             TRAE[ruta].iter().for_each(|c| f.0[*c].store(0, Relaxed));
         }
@@ -91,6 +109,7 @@ impl Oido {
 
     /// Un mensaje. `false` si no se entiende.
     fn recibe(&self, ruta: usize, texto: &str) -> bool {
+        let llego = Instant::now();
         let Ok(v) = serde_json::from_str::<Value>(texto) else {
             return false;
         };
@@ -98,16 +117,36 @@ impl Oido {
             eprintln!("CANAL {}: {e}", RUTAS[ruta].0);
             return false;
         }
-        self.hablan[ruta].store(self.hora(), Relaxed);
-        self.llegan[ruta][0].fetch_add(1, Relaxed);
-        self.llegan[ruta][1].fetch_add(texto.len() as u64, Relaxed);
         let v = v.get("data").unwrap_or(&v);
-        let Some(ficha) = v["s"].as_str().and_then(|s| self.fichas.get(s)) else {
+        if let Some(m) = &self.locales {
+            let (Some(s), Some(u)) = (v["s"].as_str(), v["u"].as_u64()) else {
+                return false;
+            };
+            if v["e"] != "bookTicker" || !self.fichas.contains_key(s) {
+                return false;
+            }
+            let mut m = abre(m);
+            if m.get(s).is_none_or(|(previo, _)| u > *previo) {
+                let fila = serde_json::json!({"symbol":s,"bidPrice":v["b"],"askPrice":v["a"]});
+                m.insert(s.into(), (u, fila));
+                self.hablan[ruta].store(self.hora(), Relaxed);
+            }
+            return true;
+        }
+        if v.get("e").is_some() {
+            self.hablan[ruta].store(self.hora(), Relaxed);
+            self.con_datos[ruta].store(true, Relaxed);
+            self.llegan[ruta][0].fetch_add(1, Relaxed);
+            self.llegan[ruta][1].fetch_add(texto.len() as u64, Relaxed);
+        }
+        let Some((s, ficha)) = v["s"].as_str().and_then(|s| self.fichas.get_key_value(s)) else {
             return true;
         };
-        let pon = |cual, clave: &str| {
+        let mut cambia = false;
+        let mut pon = |cual, clave: &str| {
             if let Ok(x) = numero(&v[clave]) {
                 ficha.pon(cual, x);
+                cambia |= x > 0.0;
             }
         };
         match v["e"].as_str() {
@@ -127,6 +166,17 @@ impl Oido {
                 pon(VENTA, "a");
             }
             _ => {}
+        }
+        if cambia && self.vale() {
+            let mut cambios = abre(&self.cambios);
+            if let Some(tx) = cambios.as_ref() {
+                let [p, i, c, v] =
+                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+                // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
+                if tx.try_send((llego, s.clone(), p, i, (c, v))).is_err() {
+                    *cambios = None;
+                }
+            }
         }
         true
     }
@@ -185,7 +235,10 @@ fn canales(ruta: usize, nombres: &[&str]) -> Vec<String> {
                 [format!("{s}@markPrice@1s"), format!("{s}@aggTrade")]
             })
             .collect(),
-        _ => vec!["!bookTicker".into()],
+        1 => vec!["!bookTicker".into()],
+        _ => (nombres.iter())
+            .map(|s| format!("{}@bookTicker", s.to_ascii_lowercase()))
+            .collect(),
     }
 }
 
@@ -227,21 +280,23 @@ async fn escucha<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 /// Mantiene abierta una ruta. Cada vez que falla espera el doble, hasta un minuto.
 async fn sigue(oido: Arc<Oido>, ruta: usize, canales: Vec<String>) {
     let nombre = RUTAS[ruta].0;
-    let url = format!("wss://{SERVIDOR}/{nombre}/stream");
+    let servidor = oido.locales.as_ref().map_or(SERVIDOR, |_| PLAZA);
+    let url = format!("wss://{servidor}/{nombre}/stream");
     let mut espera =
         EsperaReconexion::con_escalera(Duration::from_secs(1), Duration::from_secs(60));
     loop {
-        quantum_arena::freno_binance::esperar(SERVIDOR).await;
+        quantum_arena::freno_binance::esperar(servidor).await;
         let mut rechazo = None;
         let fin = match timeout(Duration::from_secs(15), connect_async(&url)).await {
             Ok(Ok((canal, _))) => escucha(canal, &oido, ruta, &canales, &mut espera).await,
             Ok(Err(e)) => {
-                rechazo = espera_pedida_por_error(SERVIDOR, &e);
+                rechazo = espera_pedida_por_error(servidor, &e);
                 Err(e.to_string())
             }
             Err(_) => Err("no contesta".into()),
         };
         oido.hablan[ruta].store(0, Relaxed);
+        *abre(&oido.cambios) = None;
         eprintln!("CANAL {nombre}: {}", fin.err().unwrap_or_default());
         tokio::time::sleep(espera.fallo(rechazo)).await;
     }
@@ -251,17 +306,65 @@ async fn sigue(oido: Arc<Oido>, ruta: usize, canales: Vec<String>) {
 #[derive(Default)]
 pub(super) struct Canal {
     oido: Mutex<Option<(Arc<Oido>, JoinSet<()>)>>,
+    locales: Mutex<Option<(Arc<Oido>, JoinSet<()>)>>,
+    pub(super) privada: Mutex<Privada>,
+    pub(super) solo_senal: bool,
     preguntado: Mutex<Option<Instant>>,
 }
 
-fn abre<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn abre<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Canal {
+    pub(super) fn cada(&self) -> u64 {
+        let cuenta = abre(&self.privada).vigente();
+        let habla = |o: Arc<Oido>| o.vale() && o.con_datos.iter().all(|m| m.load(Relaxed));
+        if cuenta && self.oido().is_some_and(habla) && self.libros(None).is_some() {
+            1_000
+        } else {
+            5_000
+        }
+    }
+
+    pub(super) fn libros(&self, red: Option<&Value>) -> Option<Value> {
+        let locales = abre(&self.locales);
+        let o = &locales.as_ref()?.0;
+        let mut m = abre(o.locales.as_ref()?);
+        let hora = o.hablan[1].load(Relaxed);
+        if hora == 0 || o.hora().saturating_sub(hora) >= COTIZACION_VIEJA_MS {
+            m.clear();
+            return None;
+        }
+        for f in red.and_then(Value::as_array).into_iter().flatten() {
+            let s = f["symbol"].as_str()?;
+            if o.fichas.contains_key(s) {
+                m.entry(s.into()).or_insert_with(|| (0, f.clone()));
+            }
+        }
+        (m.len() == o.fichas.len())
+            .then(|| Value::Array(m.values().map(|(_, f)| f.clone()).collect()))
+    }
+
+    pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
+        let o = self.oido()?;
+        let mut salida = abre(&o.cambios);
+        let m = o.mirada()?;
+        if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
+            return Some((m, rx));
+        }
+        let (tx, rx) = mpsc::channel(4096);
+        *salida = Some(tx);
+        Some((m, rx))
+    }
+
     /// Escucha a estos contratos, y a nadie si no hay ninguno. Con los mismos de antes no se corta nada.
     pub(super) fn escucha_a(&self, nombres: &[&str]) {
-        let mut oido = abre(&self.oido);
+        self.escuchar(nombres, false);
+    }
+
+    pub(super) fn escuchar(&self, nombres: &[&str], local: bool) {
+        let mut oido = abre(if local { &self.locales } else { &self.oido });
         // El catálogo de Binance no viene por orden alfabético
         let piden: BTreeSet<_> = nombres.iter().copied().collect();
         let hay = oido.as_ref().map(|(o, _)| o.fichas.keys());
@@ -270,8 +373,14 @@ impl Canal {
         }
         *oido = (!nombres.is_empty()).then(|| {
             println!("CANAL {} contratos", nombres.len());
-            let nuevo = Arc::new(Oido::nuevo(nombres));
+            let mut nuevo = Oido::nuevo(nombres);
+            nuevo.locales = local.then(Mutex::default);
+            let nuevo = Arc::new(nuevo);
             let mut tareas = JoinSet::new();
+            if local {
+                tareas.spawn(sigue(nuevo.clone(), 1, canales(2, nombres)));
+                return (nuevo, tareas);
+            }
             for ruta in 0..RUTAS.len() {
                 tareas.spawn(sigue(nuevo.clone(), ruta, canales(ruta, nombres)));
             }
@@ -329,6 +438,314 @@ impl Canal {
     }
 }
 
+pub(super) const PREFIJO_BOLSA: &str = "bolsa-v1-";
+pub(super) const SESION: &str = "/fapi/v1/listenKey";
+pub(super) type Emisor = tokio::sync::mpsc::Sender<Value>;
+const SILENCIO: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(super) struct Privada {
+    voz: Option<Instant>,
+    foto: Option<(Instant, Cuenta)>,
+    importes: Mapa<f64>,
+    marca: (u64, u64),
+    leyendo: bool,
+}
+
+impl Privada {
+    pub(super) fn latido(&mut self) {
+        if self.voz.is_none_or(|t| t.elapsed() >= SILENCIO) {
+            self.foto = None;
+        }
+        self.voz = Some(Instant::now());
+    }
+    fn vigente(&self) -> bool {
+        self.voz.is_some_and(|t| t.elapsed() < SILENCIO)
+            && self.foto.as_ref().is_some_and(|(_, c)| !c.dobles)
+    }
+    pub(super) fn cuenta(&mut self, forzar: bool, inicio: u64) -> Option<Cuenta> {
+        if let Some((t, c)) = &self.foto {
+            if !forzar && self.vigente() && t.elapsed().as_secs() < 30 {
+                return Some(c.clone());
+            }
+        }
+        (self.leyendo, self.marca) = (true, self.marca.max((inicio, 0)));
+        None
+    }
+    pub(super) fn comparar(&mut self, c: &Cuenta, texto: &str, solo: bool) -> Resultado<()> {
+        if !self.leyendo {
+            self.foto = None;
+            return Err("la cuenta cambió durante la lectura".into());
+        }
+        if let Some((_, a)) = &self.foto {
+            let difiere = a.dobles != c.dobles || a.posiciones != c.posiciones;
+            if difiere || (a.patrimonio - c.patrimonio).abs() > 1e-8 {
+                eprintln!("BOLSA cuenta distinta del canal, manda la red");
+            }
+        }
+        let v: Value = serde_json::from_str(texto).map_err(|_| "cuenta ilegible")?;
+        let mut bases = Mapa::new();
+        for f in filas(&v["assets"])? {
+            let a = f["asset"].as_str().unwrap_or_default();
+            if a == "USDT" || (!solo && a == "USDC") {
+                bases.insert(a.into(), numero(&f["walletBalance"])?);
+            }
+        }
+        for f in filas(&v["positions"])? {
+            if let Some(x) = numero(&f["unrealizedProfit"]).ok().filter(|x| *x != 0.0) {
+                bases.insert(format!("{}{}", f["symbol"], f["positionSide"]), x);
+            }
+        }
+        (self.importes, self.foto) = (bases, Some((Instant::now(), c.clone())));
+        Ok(())
+    }
+}
+
+fn marca(v: &Value) -> Option<(u64, u64)> {
+    Some((v["T"].as_u64()?, v["E"].as_u64()?))
+}
+
+impl Testnet {
+    // El error de conexión, la URL y el cierre pueden contener la clave.
+    pub(super) async fn sesion(&self, tx: &Emisor, espera: &mut EsperaReconexion) -> Option<()> {
+        let texto = self.leer(Peticion::sesion(Metodo::Post)).await.ok()?;
+        let v: Value = serde_json::from_str(&texto).ok()?;
+        let clave = v["listenKey"].as_str().filter(|k| !k.is_empty())?;
+        let url = format!("wss://{PLAZA}/private/ws/{clave}");
+        let conexion = timeout(SILENCIO, connect_async(&url)).await.ok()?;
+        let rechazo = |e| espera_pedida_por_error(PLAZA, &e);
+        let (canal, _) = conexion.map_err(rechazo).ok()?;
+        self.recibir(canal, tx, espera).await
+    }
+    async fn recibir<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut canal: WebSocketStream<S>,
+        tx: &Emisor,
+        espera: &mut EsperaReconexion,
+    ) -> Option<()> {
+        let mut pulso = tokio::time::interval(SILENCIO / 3);
+        let mut ultimo = Instant::now();
+        let media_hora = Duration::from_secs(30 * 60);
+        let mut renovar = tokio::time::interval_at(ultimo + media_hora, media_hora);
+        loop {
+            tokio::select! {
+                _ = renovar.tick() => { self.leer(Peticion::sesion(Metodo::Put)).await.ok()?; continue; }
+                _ = pulso.tick() => {
+                    if ultimo.elapsed() >= SILENCIO { return None; }
+                    canal.send(Message::Ping(vec![])).await.ok()?;
+                    continue;
+                }
+                m = canal.next() => match m?.ok()? {
+                    Message::Text(texto) => {
+                        let mut v: Value = serde_json::from_str(&texto).ok()?;
+                        match v["e"].as_str()? {
+                            "ORDER_TRADE_UPDATE" => {
+                                if self.papel == Papel::Monedas {
+                                    let s = self.en_usdc().ok()?.interno(v["o"]["s"].as_str()?)?;
+                                    v["o"]["s"] = s.into();
+                                }
+                                tx.send(v).await.ok()?;
+                            }
+                            "ACCOUNT_UPDATE" => self.actualizar(&v).ok()?,
+                            "listenKeyExpired" => return None,
+                            _ => continue,
+                        }
+                    }
+                    Message::Ping(_) => canal.flush().await.ok()?,
+                    Message::Pong(_) => {}
+                    _ => return None,
+                }
+            }
+            ultimo = Instant::now();
+            abre(&self.canal().unwrap().privada).latido();
+            espera.datos_recibidos();
+        }
+    }
+    pub(super) fn actualizar(&self, v: &Value) -> Resultado<()> {
+        let mut e = abre(&self.canal().unwrap().privada);
+        let t = marca(v).ok_or("sin hora")?;
+        if t <= e.marca {
+            return Ok(());
+        }
+        (e.marca, e.leyendo) = (t, false);
+        let Some((hora, mut c)) = e.foto.take() else {
+            return Ok(());
+        };
+        let a = &v["a"];
+        for f in filas(&a["B"])? {
+            if let Some(x) = e.importes.get_mut(f["a"].as_str().ok_or("sin activo")?) {
+                let saldo = numero(&f["wb"])?;
+                if saldo < 0.0 {
+                    return Err("saldo negativo".into());
+                }
+                c.patrimonio += saldo - std::mem::replace(x, saldo);
+            }
+        }
+        for f in a.get("P").map(filas).transpose()?.unwrap_or_default() {
+            let s = f["s"].as_str().ok_or("sin símbolo")?;
+            if s.ends_with("USDT") || (s.ends_with("USDC") && e.importes.contains_key("USDC")) {
+                let clave = format!("{}{}", f["s"], f["ps"]);
+                let up = numero(&f["up"])?;
+                c.patrimonio += up - e.importes.insert(clave, up).unwrap_or_default();
+            }
+            if !self.es_suyo(s)? {
+                continue;
+            }
+            let interno = self.en_usdc()?.interno(s).ok_or("contrato ajeno")?;
+            if !self.reserva()?.contiene(&interno) {
+                continue;
+            }
+            let q = numero(&f["pa"])?;
+            let previo = c.posiciones.get(&interno).copied().unwrap_or_default();
+            match f["ps"].as_str() {
+                Some("LONG") if q >= 0.0 && previo >= 0.0 => {}
+                Some("SHORT") if q <= 0.0 && previo <= 0.0 => {}
+                Some("LONG" | "SHORT") if q == 0.0 => continue,
+                _ => return Err("revisar lados".into()),
+            }
+            c.marca(&interno, q, &f["ep"], &f["up"]);
+            c.posiciones.insert(interno, q);
+        }
+        c.posiciones.retain(|_, q| *q != 0.0);
+        e.foto = Some((hora, c));
+        Ok(())
+    }
+}
+
+impl Motor {
+    pub(super) fn aviso(&mut self, prefijo: &str, v: &Value) -> Option<()> {
+        let o = &v["o"];
+        let id = o["c"].as_str()?.strip_prefix(prefijo)?.parse().ok()?;
+        let t = marca(v)?;
+        let s = self.registro.pendientes.get(&id)?;
+        let p = self.seguimiento.get_mut(&id)?;
+        let datos = serde_json::json!({"symbol":o["s"],"clientOrderId":o["c"],"orderId":o["i"],
+            "side":o["S"],"origQty":o["q"],"executedQty":o["z"],"status":o["X"]});
+        let nombre = format!("{prefijo}{id}");
+        let a = parse_query_order_response(&datos.to_string(), s, &nombre).ok()?;
+        let otra = |(l, q)| a.side != lado_api(l) || q != a.orig_qty;
+        // Hasta que conteste el PUT o su GET son posibles ambos totales, nunca un tercero.
+        let ajena = p.nativo != 0 && p.nativo != a.order_id
+            || p.esperado.is_some_and(otra) && p.propuesto.is_none_or(otra);
+        let repetida = t == p.marca && a.executed_qty == p.llenado && a.is_active();
+        if ajena || repetida || t < p.marca || a.executed_qty < p.llenado {
+            return None;
+        }
+        (p.marca, p.llenado, p.nativo) = (t, a.executed_qty, a.order_id);
+        self.seguidas.remove(s);
+        self.contrastar_cuenta |= self.ronda.is_none() && p.llenado > 0.0;
+        if let Some(r) = &mut self.ronda {
+            if let Ok(i) = r.nombres.binary_search(s) {
+                r.mesa.parte(i, id, p.llenado, a.is_active());
+            }
+        }
+        if !a.is_active() {
+            self.olvidar(id);
+        }
+        Some(())
+    }
+    pub(super) async fn conciliar(&mut self, b: &impl Bolsa, c: &Cuenta, origen: Instant) {
+        let Some(r) = &self.ronda else { return };
+        let faltan = self.registro.pendientes.iter().filter_map(|(&id, s)| {
+            let i = r.nombres.binary_search(s).ok()?;
+            let v = &self.seguimiento[&id];
+            let q = c.posiciones.get(s).copied().unwrap_or_default();
+            let duda = (q - r.mesa.posicion(i)).abs() >= r.filtros[i].limite.step_size * 1e-3;
+            (duda && !v.en_vuelo && v.paso == Paso::Esperar)
+                .then(|| Pedido::seguimiento(s, id, false))
+        });
+        let pedidos: Vec<_> = faltan.take(MAX_ENVIOS).collect();
+        let leer = pedidos.iter().map(|p| b.orden(p));
+        let respuestas = futures_util::future::join_all(leer).await;
+        for (p, a) in pedidos.iter().zip(respuestas) {
+            self.respuesta(p, a, origen.elapsed().as_millis() as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas_privadas {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn la_conexion_quieta_se_sondea_y_la_caducada_se_cierra() {
+        let (a, b) = tokio::io::duplex(8192);
+        let cliente = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut servidor = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        bolsa.canal = Some(oido::Canal::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let prueba = async {
+            assert!(matches!(servidor.next().await, Some(Ok(Message::Ping(_)))));
+            servidor.flush().await.unwrap();
+            let orden = r#"{"e":"ORDER_TRADE_UPDATE","E":102,"T":101,"o":{"s":"BTCUSDT","c":"bolsa-v1-7","i":12,"X":"FILLED","S":"BUY","z":"0.75","q":"0.75"}}"#;
+            servidor.send(Message::Text(orden.into())).await.unwrap();
+            let v: Value = rx.recv().await.unwrap();
+            assert_eq!(v["o"]["z"], "0.75");
+            servidor
+                .send(Message::Text(r#"{"e":"listenKeyExpired","E":103}"#.into()))
+                .await
+                .unwrap();
+        };
+        let mut espera = EsperaReconexion::usuario();
+        let inicio = Instant::now();
+        tokio::join!(bolsa.recibir(cliente, &tx, &mut espera), prueba);
+        assert!(inicio.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_renovacion_no_depende_de_que_haya_movimientos() {
+        let (a, b) = tokio::io::duplex(8192);
+        let cliente = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut servidor = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        bolsa.canal = Some(oido::Canal::default());
+        // Si intenta antes, después o más de una vez, el reloj o la cola lo delatan.
+        let respuestas = [(Metodo::Put, SESION, Err("sin turno".into()))];
+        bolsa.respuestas = Some(Mutex::new(respuestas.into()));
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let contesta = async {
+            while let Some(Ok(Message::Ping(_))) = servidor.next().await {
+                servidor.flush().await.unwrap();
+            }
+            panic!("el lector debe terminar al fallar la renovación");
+        };
+        let inicio = Instant::now();
+        let mut espera = EsperaReconexion::usuario();
+        tokio::select! {
+            _ = bolsa.recibir(cliente,&tx,&mut espera) => {},
+            _ = contesta => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(1801)) => panic!("sin renovación"),
+        }
+        assert_eq!(inicio.elapsed(), Duration::from_secs(1800));
+        assert!(bolsa.respuestas.unwrap().into_inner().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+impl Canal {
+    pub(super) fn falso(m: &Mirada) -> Self {
+        let c = Self::default();
+        let nombres: Vec<_> = m.precios.keys().map(String::as_str).collect();
+        let o = Arc::new(Oido::nuevo(&nombres));
+        o.abre(0);
+        o.abre(1);
+        *abre(&c.oido) = Some((o, JoinSet::new()));
+        c.rellena(m);
+        c
+    }
+
+    pub(super) fn inyecta(&self, mensaje: Value) {
+        let ruta = usize::from(mensaje["e"] == "bookTicker");
+        assert!(self.oido().unwrap().recibe(ruta, &mensaje.to_string()));
+    }
+
+    pub(super) fn corta(&self) {
+        self.oido().unwrap().abre(0);
+    }
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -340,6 +757,71 @@ mod pruebas {
     const TRATO: &str = r#"{"stream":"tslausdt@aggTrade","data":{"e":"aggTrade","E":123456789,"s":"TSLAUSDT","a":5933014,"p":"401.10","q":"1","f":100,"l":105,"T":123456785,"m":true}}"#;
     const LIBRO: &str = r#"{"stream":"!bookTicker","data":{"e":"bookTicker","u":400900217,"E":1568014460893,"T":1568014460891,"s":"TSLAUSDT","b":"401.00","B":"31.21","a":"401.20","A":"40.66"}}"#;
     const T: &str = "TSLAUSDT";
+
+    #[tokio::test(start_paused = true)]
+    async fn los_libros_de_la_mesa_son_de_su_ronda_y_caducan() {
+        let nombres = ["QUIETOUSDT", T];
+        assert_eq!(
+            canales(2, &nombres),
+            ["quietousdt@bookTicker", "tslausdt@bookTicker"]
+        );
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        bolsa.canal = Some(Canal::default());
+        bolsa.respuestas = Some(Mutex::default());
+        let catalogo = json!({"symbols":[{"symbol":T},{"symbol":"QUIETOUSDT"}]});
+        assert!(bolsa
+            .en_usdc
+            .set(contrato::EnUsdc::del_catalogo(&catalogo, false).unwrap())
+            .is_ok());
+        let canal = bolsa.canal().unwrap();
+        let mut o = Oido::nuevo(&nombres);
+        o.locales = Some(Mutex::default());
+        let o = Arc::new(o);
+        *abre(&canal.locales) = Some((o.clone(), JoinSet::new()));
+        o.abre(1);
+        assert!(canal.libros(None).is_none());
+        let v = LIBRO.replace("!bookTicker", "tslausdt@bookTicker");
+        assert!(o.recibe(1, &v));
+        assert!(canal.libros(None).is_none(), "falta el que no ha cambiado");
+        let de_red = json!([
+            {"symbol":T, "bidPrice":"390","askPrice":"391"},
+            {"symbol":"QUIETOUSDT","bidPrice":"7","askPrice":"8"},
+            {"symbol":"AJENOUSDT","bidPrice":"1","askPrice":"2"}]);
+        let responder = || {
+            abre(bolsa.respuestas.as_ref().unwrap()).push_back((
+                Metodo::Get,
+                LIBROS,
+                Ok(de_red.to_string()),
+            ))
+        };
+        responder();
+        assert_eq!(bolsa.datos(Dato::Libros).await.unwrap(), de_red);
+        o.recibe(
+            1,
+            &v.replace("400900217", "400900216")
+                .replace("401.00", "390.00"),
+        );
+        o.recibe(1, &v.replace("TSLAUSDT", "AJENOUSDT"));
+        let libros = leer_libros(&bolsa.datos(Dato::Libros).await.unwrap(), 42).unwrap();
+        assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
+        assert_eq!(libros.len(), 2);
+        assert_eq!((libros[T].compra, libros[T].venta), (401.0, 401.2));
+        assert_eq!(libros["QUIETOUSDT"].compra, 7.0);
+        assert!(canal.mirada().is_none(), "no es el libro de la señal real");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        responder();
+        assert_eq!(bolsa.datos(Dato::Libros).await.unwrap(), de_red);
+        assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
+        assert!(canal.libros(None).is_none());
+        o.abre(1);
+        assert!(o.recibe(1, &v));
+        assert!(
+            canal.libros(None).is_none(),
+            "después del corte falta la foto nueva"
+        );
+        canal.escuchar(&[], true);
+        assert!(abre(&canal.locales).is_none());
+    }
 
     fn mirada(precio: f64, indice: f64, libro: (f64, f64)) -> Mirada {
         let de = |x: f64| [(T, x), ("QUIETOUSDT", x)].map(|(s, x)| (s.to_owned(), x));
@@ -355,6 +837,57 @@ mod pruebas {
         o.abre(0);
         o.abre(1);
         o
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_segundo_exige_las_tres_voces_y_vuelve_sin_esperar_quince() {
+        let c = Canal::default();
+        let real = Arc::new(abierto());
+        *abre(&c.oido) = Some((real.clone(), JoinSet::new()));
+        let mut local = Oido::nuevo(&[T]);
+        local.locales = Some(Mutex::default());
+        let local = Arc::new(local);
+        *abre(&c.locales) = Some((local.clone(), JoinSet::new()));
+        let senal = || {
+            assert!(real.recibe(0, INDICE_DE) && real.recibe(1, LIBRO));
+            c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
+        };
+        let cuenta = || {
+            let mut p = abre(&c.privada);
+            p.latido();
+            p.foto = Some((Instant::now(), Cuenta::default()));
+        };
+        senal();
+        cuenta();
+        assert_eq!(c.cada(), 5000);
+        assert!(local.recibe(1, LIBRO));
+        assert_eq!(c.cada(), 1000);
+        let _ = c.cuenta(0, 1);
+        assert_eq!(c.cada(), 1000, "medir el tráfico no apaga el canal");
+        real.abre(0);
+        real.recibe(0, r#"{"result":null,"id":1}"#);
+        c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
+        assert_eq!(
+            c.cada(),
+            5000,
+            "confirmar la suscripción no es recibir precios"
+        );
+        senal();
+        assert_eq!(c.cada(), 1000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        senal();
+        assert_eq!(c.cada(), 5000, "cuenta muda");
+        cuenta();
+        assert_eq!(c.cada(), 1000);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(c.cada(), 5000, "libro viejo");
+        assert!(local.recibe(1, &LIBRO.replace("400900217", "400900218")));
+        assert_eq!(c.cada(), 1000);
+        real.hablan[0].store(0, Relaxed);
+        c.pregunta();
+        assert_eq!(c.cada(), 5000, "señal cortada");
+        senal();
+        assert_eq!(c.cada(), 1000);
     }
 
     #[tokio::test(start_paused = true)]

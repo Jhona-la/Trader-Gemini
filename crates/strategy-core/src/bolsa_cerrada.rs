@@ -340,11 +340,17 @@ pub struct Reparto {
     pub quita: f64,
 }
 
+impl Contado {
+    pub(crate) fn salto(&self) -> f64 {
+        PEOR_SALTO[0] + PEOR_SALTO[1] * self.desvio
+    }
+}
+
 impl Reparto {
     /// La parte del total que puede llevar un contrato: la que en su peor salto quita `quita` de la cuenta, sin pasar de lo
     /// que se puede comprar y vender de él.
     pub(crate) fn tope(&self, c: &Contado) -> f64 {
-        (self.quita / (PEOR_SALTO[0] + PEOR_SALTO[1] * c.desvio))
+        (self.quita / c.salto())
             .min(DE_SU_DINERO * c.mueve / self.cuenta)
             .min(self.en_uno)
             / self.veces
@@ -455,6 +461,10 @@ impl Aprendido {
 }
 
 impl Foto {
+    pub fn saltos(&self) -> Vec<(usize, f64)> {
+        self.contratos.iter().map(|c| (c.i, c.salto())).collect()
+    }
+
     /// Lo que se ha movido cada uno en el cierre, en desviaciones, con cada memoria. Cada tramo pesa según lo que hace que
     /// pasó: horas enteras hasta donde empiezan los precios vistos, y después de uno a otro.
     fn movido(&self, vistos: &[Vistos], memorias: &[Memoria]) -> Option<Vec<Vec<f64>>> {
@@ -1350,6 +1360,10 @@ pub(crate) mod pruebas {
         ];
         for (c, (desvio, mueve, _)) in f.contratos.iter_mut().zip(casos) {
             (c.desvio, c.mueve) = (desvio, mueve);
+        }
+        let saltos = f.saltos();
+        for ((i, salto), esperado) in saltos.iter().zip([0.174, 0.30, 0.129, 0.30]) {
+            assert!(*i < f.series && (salto - esperado).abs() < 1e-12);
         }
         let topes = f.topes(&Reparto {
             cuenta: 6600.0,

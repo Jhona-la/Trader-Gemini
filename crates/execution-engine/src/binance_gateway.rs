@@ -577,6 +577,8 @@ const fn verificado(peso: usize, ordenes: usize) -> PesoFirma {
     PesoFirma::Verificado(CosteBinance { peso, ordenes })
 }
 
+pub const ESTADO_API: &str = "/fapi/v1/apiTradingStatus";
+
 /// La tabla de pesos por firma: TODAS las filas de `docs/BINANCE_API_MAP.md`
 /// §1 «Endpoints EN USO», ni una más. La prueba
 /// `gateway_tabla_pesos_paridad_con_mapa` la compara fila a fila con el mapa:
@@ -599,6 +601,8 @@ pub const TABLA_PESOS: &[FilaPeso] = {
     &[
         // :13 «0 ✔ (y 1 en cada contador de órdenes, 10 s y 1 min)»
         fila(Post, "/fapi/v1/order", Unico, Verificado(COSTE_ORDEN)),
+        // Modify Order (USD-M, 2026-12-26) consume los mismos dos contadores.
+        fila(Put, "/fapi/v1/order", Unico, Verificado(COSTE_ORDEN)),
         // :14 «1 ✔»
         fila(Get, "/fapi/v1/order", Unico, Verificado(COSTE_CONSULTA_ORDEN)),
         // :15 «1 ✔»
@@ -621,6 +625,8 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         ),
         // :20 «5 ✔»
         fila(Get, "/fapi/v2/account", Unico, verificado(5, 0)),
+        fila(Get, ESTADO_API, ConSimbolo, verificado(1, 0)),
+        fila(Get, ESTADO_API, SinSimbolo, verificado(10, 0)),
         // :21 «20 ✔ (antes figuraba 1)»
         fila(Get, "/fapi/v1/commissionRate", Unico, verificado(20, 0)),
         // GET firmado, con o sin símbolo.
@@ -667,6 +673,13 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         fila(Get, "/fapi/v1/assetIndex", SinSimbolo, verificado(10, 0)),
         // «5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25)». Siempre con símbolo.
         fila(Get, "/fapi/v1/userTrades", Unico, verificado(5, 0)),
+        fila(Get, "/fapi/v1/algoOrder", Unico, verificado(1, 0)),
+        fila(
+            Post,
+            "/fapi/v1/countdownCancelAll",
+            Unico,
+            verificado(10, 0),
+        ),
     ]
 };
 

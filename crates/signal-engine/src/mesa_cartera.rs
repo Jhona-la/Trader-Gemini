@@ -46,6 +46,15 @@ pub enum Mandato {
         precio: f64,
         solo_reduce: bool,
     },
+    /// Cambia la misma GTX. La cantidad es el total, incluido lo que ya se llenó.
+    Mover {
+        moneda: usize,
+        id: u64,
+        lado: Lado,
+        cantidad: f64,
+        precio: f64,
+        solo_reduce: bool,
+    },
     Quitar {
         moneda: usize,
         id: u64,
@@ -68,6 +77,10 @@ pub enum Mandato {
 struct Viva {
     id: u64,
     lado: Lado,
+    solo_reduce: bool,
+    confirmada: bool,
+    /// Total, referencia de ganancia y hora del cambio aún sin confirmar.
+    moviendo: Option<(f64, Option<f64>, u64)>,
     cantidad: f64,
     /// `None` si cruza el mercado.
     precio: Option<f64>,
@@ -104,6 +117,7 @@ pub struct Mesa {
     refresco_ms: u64,
     ventana_ms: u64,
     quedan: Vec<Quedan>,
+    mueve: bool,
 }
 
 impl Mesa {
@@ -125,6 +139,7 @@ impl Mesa {
             refresco_ms: REFRESCO_MS,
             ventana_ms: VENTANA_MS,
             quedan: Vec::new(),
+            mueve: false,
         })
     }
 
@@ -132,6 +147,28 @@ impl Mesa {
     pub fn con_calma(mut self, refresco_ms: u64, ventana_ms: u64) -> Self {
         (self.refresco_ms, self.ventana_ms) = (refresco_ms, ventana_ms);
         self
+    }
+
+    pub fn habilitar_movimientos(&mut self) {
+        self.mueve = true;
+    }
+
+    /// Precio y total que confirma el cambio o la consulta. None si ni siquiera se programó.
+    pub fn resultado_movimiento(&mut self, moneda: usize, id: u64, orden: Option<(f64, f64)>) {
+        let l = &mut self.lineas[moneda];
+        let Some(v) = l.viva.as_mut().filter(|v| v.id == id) else {
+            return;
+        };
+        if orden.is_none() && v.moviendo.is_some() {
+            l.enviada_ms = None;
+        }
+        if let (Some((_, ganando, hora)), Some((precio, total))) = (v.moviendo.take(), orden) {
+            if v.precio != Some(precio) || v.cantidad != total {
+                v.ganando = ganando;
+                v.enviada_ms = hora;
+            }
+            (v.precio, v.cantidad) = (Some(precio), total);
+        }
     }
 
     /// Lo que deja poner Binance en cada moneda, antes de cada [`Mesa::segundo`]. Sin cupo, la orden que hay se queda donde
@@ -188,6 +225,7 @@ impl Mesa {
         let Some(v) = l.viva.as_mut().filter(|v| v.id == id) else {
             return;
         };
+        v.confirmada = sigue;
         if llenado > v.llenado {
             // Si entretanto se decidió otra cosa, la meta es la nueva
             let bastaba = l.aparte.is_some() || v.ganando.is_some() && l.meta == l.posicion;
@@ -268,8 +306,12 @@ impl Mesa {
                 }
                 _ => Quiere::Fuera,
             };
+            let (orden, accion) = gana.map_or((falta, quiere), |(lado, q, p)| {
+                (Some((lado, q, true)), Quiere::Precio(p))
+            });
             if let Some(v) = l.viva.as_mut() {
                 let callada = ahora_ms.saturating_sub(v.hablado_ms);
+                let total = v.moviendo.map_or(v.cantidad, |m| m.0);
                 let (cabe, en_su_sitio) = match v.ganando {
                     // La que espera la ganancia se queda mientras se quiera al mismo precio, aunque el libro se haya ido más allá
                     // o ahora no se vea
@@ -278,19 +320,52 @@ impl Mesa {
                         falta.is_none() && l.aparte.is_some() && l.gana_en.is_none_or(|x| x == p),
                     ),
                     None => (
-                        v.cantidad - v.llenado <= signo(v.lado) * resta + regla.paso * 1e-3,
+                        total - v.llenado <= signo(v.lado) * resta + regla.paso * 1e-3,
                         v.precio.is_none()
                             || quiere == v.precio.map_or(Quiere::Fuera, Quiere::Precio),
                     ),
                 };
                 // Quitarla porque ya no se quiere no gasta cupo. Cambiarla de sitio, sí
-                let vivida = cupo.is_none() || ahora_ms.saturating_sub(v.enviada_ms) >= VIDA_MS;
+                let vivida = (cupo.is_none() && !self.mueve)
+                    || ahora_ms.saturating_sub(v.enviada_ms) >= VIDA_MS;
                 let sobra = matches!(quiere, Quiere::Fuera | Quiere::Soltar) && gana.is_none();
                 let queda = queda || cierra && quiere == Quiere::Cruzar;
                 let puede_mover = (l.enviada_ms)
                     .is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms)
                     && (sobra || queda && vivida);
-                if v.quitando || v.precio.is_none() {
+                let cambia = self.mueve
+                    && puede_mover
+                    && v.confirmada
+                    && !v.quitando
+                    && v.precio.is_some()
+                    && v.moviendo.is_none()
+                    && v.ganando.is_some() == gana.is_some();
+                if let (true, Some((lado, resto, solo_reduce)), Quiere::Precio(precio)) =
+                    (cambia, orden, accion)
+                {
+                    // Ambos sumandos son de la misma foto. Un llenado en viaje reduce el resto en Binance.
+                    let cantidad = v.llenado + resto;
+                    if lado == v.lado
+                        && solo_reduce == v.solo_reduce
+                        && (!en_su_sitio || (cantidad - v.cantidad).abs() > regla.paso * 1e-3)
+                    {
+                        v.moviendo = Some((cantidad, gana.and(l.gana_en), ahora_ms));
+                        v.hablado_ms = ahora_ms;
+                        l.enviada_ms = Some(ahora_ms);
+                        salida.push(Mandato::Mover {
+                            moneda,
+                            id: v.id,
+                            lado,
+                            cantidad,
+                            precio,
+                            solo_reduce,
+                        });
+                        continue;
+                    }
+                }
+                let espera_cambio =
+                    v.moviendo.is_some() && !freno && cabe && matches!(accion, Quiere::Precio(_));
+                if v.quitando || v.precio.is_none() || espera_cambio {
                     // contestará o hay que preguntar; si al preguntar sigue viva, se retira otra vez
                     if callada >= PREGUNTA_MS {
                         v.hablado_ms = ahora_ms;
@@ -316,18 +391,12 @@ impl Mesa {
             let espera = l
                 .enviada_ms
                 .is_some_and(|t| ahora_ms.saturating_sub(t) < self.refresco_ms);
-            let (falta, quiere) = match gana {
-                Some((lado, cantidad, precio)) => {
-                    (Some((lado, cantidad, true)), Quiere::Precio(precio))
-                }
-                None => (falta, quiere),
-            };
             let puede = !espera && (queda || cierra);
-            let (Some((lado, cantidad, solo_reduce)), true) = (falta, puede) else {
+            let (Some((lado, cantidad, solo_reduce)), true) = (orden, puede) else {
                 continue;
             };
             let id = self.siguiente;
-            let precio = match quiere {
+            let precio = match accion {
                 Quiere::Precio(precio) => {
                     salida.push(Mandato::Poner {
                         moneda,
@@ -356,6 +425,9 @@ impl Mesa {
             l.viva = Some(Viva {
                 id,
                 lado,
+                solo_reduce,
+                confirmada: false,
+                moviendo: None,
                 cantidad,
                 precio,
                 llenado: 0.0,
@@ -773,6 +845,7 @@ mod tests {
                     None => mesa.no_existe(moneda, id, ahora),
                 },
                 Mandato::Preguntar { .. } => {}
+                Mandato::Mover { .. } => panic!("sin habilitarlo no se mueve ninguna orden"),
             }
         }
 
@@ -917,6 +990,133 @@ mod tests {
 
     fn una(posicion: f64) -> Mesa {
         Mesa::nueva(vec![REGLA], &[posicion], 7).unwrap()
+    }
+
+    #[test]
+    fn solo_se_mueve_una_espera_confirmada_del_mismo_lado_y_sentido() {
+        let mut m = una(0.0);
+        m.quiero(0, 1.0);
+        m.segundo(0, &libro(0), &[1.0], false);
+        let mut otro = libro(6_000);
+        otro[0].compra = 100.0;
+        let intenta = |m: &mut Mesa| m.segundo(6_000, &otro, &[1.0], false);
+        let quita = [Mandato::Quitar { moneda: 0, id: 7 }];
+        let mut sin = m.clone();
+        sin.parte(0, 7, 0.0, true);
+        assert_eq!(intenta(&mut sin), quita);
+        m.habilitar_movimientos();
+        assert!(!intenta(&mut m.clone())
+            .iter()
+            .any(|p| matches!(p, Mandato::Mover { .. })));
+        m.parte(0, 7, 0.25, true);
+        let mut vuelta = m.clone();
+        vuelta.quiero(0, -1.0);
+        assert_eq!(intenta(&mut vuelta), quita);
+        let mut sin_cupo = m.clone();
+        sin_cupo.quedan(vec![Quedan {
+            abrir: 0,
+            cerrar: 1,
+        }]);
+        assert!(intenta(&mut sin_cupo).is_empty());
+        let mut vence = m.clone();
+        assert_eq!(
+            vence.segundo(VENTANA_MS, &libro(VENTANA_MS), &[1.0], false),
+            quita
+        );
+        assert!(matches!(
+            intenta(&mut m)[..],
+            [Mandato::Mover {
+                id: 7,
+                lado: Lado::Compra,
+                precio: 100.0,
+                cantidad: 1.0,
+                solo_reduce: false,
+                ..
+            }]
+        ));
+        assert!(m.segundo(6_001, &otro, &[1.0], false).is_empty());
+        assert_eq!(m.segundo(6_002, &otro, &[1.0], true), quita);
+    }
+
+    #[test]
+    fn un_cierre_se_mueve_solo_hasta_cero_aunque_se_quiera_abrir_al_otro_lado() {
+        let mut m = una(-1.0);
+        m.habilitar_movimientos();
+        m.quiero(0, 1.0);
+        m.segundo(0, &libro(0), &[1.0], false);
+        m.parte(0, 7, 0.25, true);
+        let mut otro = libro(6_000);
+        otro[0].compra = 100.0;
+        assert!(matches!(
+            m.segundo(6_000, &otro, &[1.0], false)[..],
+            [Mandato::Mover {
+                id: 7,
+                lado: Lado::Compra,
+                cantidad: 1.0,
+                solo_reduce: true,
+                ..
+            }]
+        ));
+        m.parte(0, 7, 1.0, false);
+        assert!(matches!(
+            m.segundo(12_000, &libro(12_000), &[1.0], false)[..],
+            [Mandato::Poner {
+                id: 8,
+                lado: Lado::Compra,
+                solo_reduce: false,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn con_cupo_el_cambio_tambien_tiene_vida_minima() {
+        let mut m = una(0.0);
+        m.habilitar_movimientos();
+        m.quedan(vec![Quedan {
+            abrir: 3,
+            cerrar: 3,
+        }]);
+        m.quiero(0, 1.0);
+        m.segundo(0, &libro(0), &[1.0], false);
+        m.parte(0, 7, 0.0, true);
+        let mut otro = libro(6_000);
+        otro[0].compra = 100.0;
+        assert!(matches!(
+            m.segundo(6_000, &otro, &[1.0], false)[..],
+            [Mandato::Mover { .. }]
+        ));
+        m.resultado_movimiento(0, 7, Some((100.0, 1.0)));
+        m.quiero(0, 1.0);
+        assert!(m.segundo(11_000, &libro(11_000), &[1.0], false).is_empty());
+        assert!(matches!(
+            m.segundo(12_000, &libro(12_000), &[1.0], false)[..],
+            [Mandato::Mover { id: 7, .. }]
+        ));
+    }
+
+    #[test]
+    fn cambia_solo_la_cantidad_y_un_cambio_sin_respuesta_se_consulta() {
+        let mut m = una(0.0);
+        m.habilitar_movimientos();
+        m.quiero(0, 1.0);
+        m.segundo(0, &libro(0), &[1.0], false);
+        m.parte(0, 7, 0.25, true);
+        m.quiero(0, 0.75);
+        assert!(matches!(
+            m.segundo(6_000, &libro(6_000), &[1.0], false)[..],
+            [Mandato::Mover {
+                id: 7,
+                precio: 99.0,
+                cantidad: 0.75,
+                ..
+            }]
+        ));
+        assert!(m.segundo(7_000, &libro(7_000), &[1.0], false).is_empty());
+        assert_eq!(
+            m.segundo(11_000, &libro(11_000), &[1.0], false),
+            [Mandato::Preguntar { moneda: 0, id: 7 }]
+        );
     }
 
     #[test]
