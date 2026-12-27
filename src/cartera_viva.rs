@@ -90,6 +90,8 @@ const MAX_ENVIOS: usize = 16;
 const BRUTO_MAXIMO: f64 = 14.0;
 /// Rechazos seguidos de una pata con los que se suelta su pareja: la otra no se queda sola.
 const SE_SUELTA: u32 = 3;
+/// Lecturas seguidas de la cuenta con cero dólares que hacen falta para creerlo. Una suelta es una lectura rara.
+const SE_CREE_EL_CERO: u32 = 5;
 /// Binance las llama monedas, pero son un dólar y oro. El examen no las tenía.
 const NO_SON_MONEDAS: [&str; 2] = ["USDCUSDT", "PAXGUSDT"];
 /// Testnet tiene libros casi vacíos y precios que no siguen a los de verdad. Con más hueco que esto entre
@@ -2726,6 +2728,8 @@ struct Motor {
     ronda: Option<Ronda>,
     distancias: Mapa<Distancia>,
     contrastar_cuenta: bool,
+    /// Las últimas lecturas seguidas de la cuenta con cero dólares.
+    ceros: u32,
     /// Día y patrimonio de la última lectura de la cuenta.
     ultima_lectura: Option<(u64, f64)>,
     /// Rechazadas desde el último segundo, con lo que descansan la primera vez y si era para cerrar; desde y hasta cuándo
@@ -2733,6 +2737,8 @@ struct Motor {
     rechazadas: Mapa<(u64, bool)>,
     castigo: Mapa<(u64, u64)>,
     seguidas: Mapa<u32>,
+    /// Cierres seguidos que Binance no deja porque dice que ya no hay nada que cerrar.
+    choques: Mapa<u32>,
     tamano: f64,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     cupo: cupo::Cupo,
@@ -2761,10 +2767,12 @@ impl Motor {
             ronda: None,
             distancias: Mapa::new(),
             contrastar_cuenta: true,
+            ceros: 0,
             ultima_lectura: None,
             rechazadas: Mapa::new(),
             castigo: Mapa::new(),
             seguidas: Mapa::new(),
+            choques: Mapa::new(),
             tamano: 1.0,
             cupo: cupo::Cupo::default(),
         }
@@ -2837,14 +2845,19 @@ impl Motor {
             self.cupo.no_cuenta(&p.simbolo);
         }
         // Un cierre en conflicto exige reconciliar las órdenes y el saldo, no esperar un minuto.
+        // Si tres veces seguidas no sirve, sigue abajo y descansa cada vez más, como cualquier otro rechazo.
         if p.metodo == Metodo::Post
             && p.no_abre()
             && matches!(respuesta, Ok(Respuesta::Rechazada(-2022)))
         {
-            v.paso = Paso::Contrastar;
-            self.contrastar_cuenta = true;
-            self.retirar();
-            return;
+            let van = self.choques.entry(p.simbolo.clone()).or_default();
+            if *van < SE_SUELTA {
+                *van += 1;
+                v.paso = Paso::Contrastar;
+                self.contrastar_cuenta = true;
+                self.retirar();
+                return;
+            }
         }
         // El gobernador ni siquiera dejó salir el POST. No hay nada que consultar.
         let respuesta = match respuesta {
@@ -2874,6 +2887,7 @@ impl Motor {
             Ok(Respuesta::Parte { llenado, sigue }) => {
                 if sigue || llenado > 0.0 {
                     self.seguidas.remove(&p.simbolo);
+                    self.choques.remove(&p.simbolo);
                 }
                 if let Some(r) = &mut self.ronda {
                     if let Ok(i) = r.nombres.binary_search(&p.simbolo) {
@@ -2901,6 +2915,13 @@ impl Motor {
                 v.paso = Paso::Preguntar
             }
         }
+    }
+
+    /// Cierto mientras un cero de dólares pueda ser una lectura rara: esa cuenta no se usa, y se vuelve a leer. Con ella se
+    /// cerraría todo y no se abriría hasta el día siguiente.
+    fn cero_dudoso(&mut self, c: &Cuenta) -> bool {
+        self.ceros = if c.solo_cierre { self.ceros + 1 } else { 0 };
+        (1..SE_CREE_EL_CERO).contains(&self.ceros)
     }
 
     fn preguntar_todo(&mut self, transcurrido: u64) {
@@ -3440,7 +3461,7 @@ pub async fn ejecutar(
         });
     // Mirar la cuenta entera antes de separarla y antes de adoptar órdenes por prefijo.
     let reanuda = config.bolsa && estado.try_exists().map_err(|e| e.to_string())?;
-    if !reparto::activo() && !retoma && !reanuda {
+    if es_estreno(reparto::activo(), retoma, reanuda) {
         // La primera conexión puede tardar más de lo que el reloj admite: insiste medio minuto, como `llevar`.
         let mut intentos = 0;
         let [foto, abiertas, condicionales] = loop {
@@ -3512,6 +3533,11 @@ pub async fn ejecutar(
         Err(e) if !reanuda => fin.map(|f| f.or(Some(format!("sin contratos de bolsa: {e}")))),
         Err(e) => Err(format!("contratos de bolsa: {e}")),
     }
+}
+
+/// Sin diario de ninguno de los dos motores y con la cuenta para la cartera sola, se mira que la cuenta esté vacía.
+fn es_estreno(con_el_bot: bool, retoma: bool, reanuda: bool) -> bool {
+    !con_el_bot && !retoma && !reanuda
 }
 
 const RESPIRO: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 5_000 });
@@ -3795,6 +3821,11 @@ async fn vigilar<B: Bolsa>(
         let ahora = b.ahora();
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
+            Ok(c) if motor.cero_dudoso(&c) => {
+                eprintln!("la cuenta dice cero dólares: se vuelve a leer");
+                motor.contrastar_cuenta = true;
+                None
+            }
             Ok(mut c) if dia_utc(inicio) == dia_utc(ahora) => {
                 motor.contrastar_cuenta = false;
                 c.tramos = Arc::clone(&tramos);
@@ -4167,6 +4198,14 @@ mod pruebas {
         assert_eq!(p.metodo, Metodo::Post);
         assert!(p.consulta.contains("type=LIMIT&timeInForce=GTX"));
         p
+    }
+
+    #[test]
+    fn solo_se_estrena_sin_diario_y_con_la_cuenta_para_la_cartera() {
+        for caso in 0..8 {
+            let [con_el_bot, retoma, reanuda] = [1, 2, 4].map(|bit| caso & bit != 0);
+            assert_eq!(es_estreno(con_el_bot, retoma, reanuda), caso == 0);
+        }
     }
 
     #[test]
@@ -5853,6 +5892,53 @@ mod pruebas {
         assert_ne!(p.id, v[0].id);
         assert_eq!(v[0].esperado, Some((Lado::Venta, 0.1)));
         assert!(cierra(&v[0].consulta));
+    }
+
+    /// El caso que debe fallar: Binance no deja cerrar nunca, y se le vuelve a pedir doce veces por minuto.
+    #[test]
+    fn un_cierre_que_choca_siempre_acaba_descansando() {
+        let mut m = motor();
+        let mut van = 0;
+        for s in 0..60 {
+            let ahora = T + 1000 * s;
+            m.contrastar_cuenta = false;
+            for p in paso(&mut m, ahora, &cuenta(0.2, 900.0), None) {
+                assert!(cierra(&p.consulta));
+                van += 1;
+                m.respuesta(
+                    &p,
+                    interpretar(&p, 400, r#"{"code":-2022}"#),
+                    100 + 1000 * s,
+                );
+            }
+            if m.revisar_abiertas() {
+                m.confirmar(&Abiertas::new(), ahora).unwrap();
+            }
+        }
+        assert_eq!(van, SE_SUELTA + 1);
+    }
+
+    /// El caso que debe fallar: una sola lectura con cero dólares, y la cartera lo vende todo y no abre en el resto del día.
+    #[test]
+    fn un_cero_suelto_no_cierra_nada_y_cinco_seguidos_si() {
+        let mut m = motor();
+        let normal = cuenta(0.0, INICIO);
+        let cero = Cuenta {
+            solo_cierre: true,
+            patrimonio: 0.0,
+            ..normal.clone()
+        };
+        for _ in 1..SE_CREE_EL_CERO {
+            assert!(m.cero_dudoso(&cero));
+        }
+        assert!(!m.cero_dudoso(&normal));
+        assert!(!paso(&mut m, T, &normal, Some(&objetivo())).is_empty());
+        assert!(!m.registro.diario.frenada);
+        for i in 1..=SE_CREE_EL_CERO {
+            assert_eq!(m.cero_dudoso(&cero), i < SE_CREE_EL_CERO);
+        }
+        assert!(paso(&mut m, T + 1000, &cero, Some(&objetivo())).is_empty());
+        assert!(m.registro.diario.frenada);
     }
 
     /// Un rechazo claro no se pregunta: la moneda descansa un minuto y las demás siguen. Si Binance duda,
