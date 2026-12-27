@@ -4969,6 +4969,12 @@ mod pruebas {
         m
     }
 
+    /// Una para cada ensayo: dos a la vez en el mismo diario se quitan el temporal, y el que pierde liquida.
+    fn carpeta_propia() -> PathBuf {
+        let (yo, hilo) = (std::process::id(), std::thread::current().id());
+        std::env::temp_dir().join(format!("cartera_seis_{yo}_{hilo:?}"))
+    }
+
     fn paso(m: &mut Motor, t: u64, c: &Cuenta, o: Option<&Objetivo>) -> Vec<Pedido> {
         m.resueltas.clear(); // la cuenta se lee después
         decide(m, t, c, o)
@@ -6243,7 +6249,7 @@ mod pruebas {
         }
         for (parejas, pide) in [(0.0, true), (1.0, false)] {
             let b = Arc::new(SinCuenta(Mutex::new(0), Instant::now()));
-            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let carpeta = carpeta_propia();
             let config = Configuracion {
                 estado: &carpeta.join("estado.json"),
                 alto: &carpeta.join("ALTO"),
@@ -7700,7 +7706,7 @@ mod pruebas {
             let mut b = simulada(0);
             let suya = Arc::get_mut(&mut b).unwrap();
             (suya.espera, suya.ceros) = (Some(true), Mutex::new(ceros));
-            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let carpeta = carpeta_propia();
             let config = Configuracion {
                 activa: true,
                 estado: &carpeta.join("estado.json"),
@@ -7724,7 +7730,7 @@ mod pruebas {
         for (llenan, recoge) in [(true, 10), (false, 10), (true, 0)] {
             let mut b = simulada(0);
             Arc::get_mut(&mut b).unwrap().espera = Some(llenan);
-            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let carpeta = carpeta_propia();
             let config = Configuracion {
                 activa: true,
                 estado: &carpeta.join("estado.json"),
@@ -7770,7 +7776,7 @@ mod pruebas {
             (6, false, None, 0.9, Err("HTTP 503".to_owned())),
         ] {
             let b = simulada(fallos);
-            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let carpeta = carpeta_propia();
             let config = Configuracion {
                 estado: &carpeta.join("estado.json"),
                 alto: &carpeta.join("ALTO"),
@@ -7796,7 +7802,7 @@ mod pruebas {
     /// existe): se cierra igual, y sólo entonces termina.
     #[tokio::test]
     async fn sin_poder_guardar_el_diario_cierra_y_termina() {
-        let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+        let carpeta = carpeta_propia();
         let config = Configuracion {
             estado: &carpeta.join("estado.json"),
             alto: &carpeta.join("ALTO"),
