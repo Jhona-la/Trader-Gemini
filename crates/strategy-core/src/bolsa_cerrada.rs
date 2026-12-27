@@ -30,11 +30,11 @@
 use crate::bosque::{Bosque, Lector};
 use crate::plazas::fecha;
 
-const MINUTO_MS: u64 = 60_000;
+pub(crate) const MINUTO_MS: u64 = 60_000;
 const HORA_MS: u64 = 60 * MINUTO_MS;
-const DIA_MS: u64 = 24 * HORA_MS;
+pub(crate) const DIA_MS: u64 = 24 * HORA_MS;
 /// Horas de antes del cierre con las que se mira qué se mueve junto.
-const ANTES: usize = 336;
+pub(crate) const ANTES: usize = 336;
 /// Horas hacia atrás que cuentan en la señal.
 const ATRAS: usize = 48;
 /// Velas de una hora que pide [`foto`]: las de antes y las de un cierre de cuatro días.
@@ -71,7 +71,7 @@ pub const ORDEN: f64 = 0.005;
 /// horas, lo que parece moverse junto es en parte casualidad.
 const SUELO: f64 = 1.0;
 /// Un cambio mayor en una hora es un dato roto.
-const SALTO: f64 = 0.5;
+pub(crate) const SALTO: f64 = 0.5;
 
 /// Un contrato en una rejilla horaria común. La última posición es la última vela cerrada; `NaN` donde no hay dato.
 #[derive(Clone, Copy, Debug)]
@@ -82,18 +82,27 @@ pub struct Serie<'a> {
     pub se_opera: bool,
 }
 
-/// El día de bolsa empieza a las 20:00 de la víspera. Nueva York va cinco horas por detrás de la hora universal, y
-/// cuatro en verano, de marzo a noviembre. Los dos cambios caen de madrugada en domingo, con la bolsa cerrada.
-fn dia_de_bolsa(ms: u64) -> u64 {
+/// Nueva York va cinco horas por detrás de la hora universal, y cuatro en verano, de marzo a noviembre. Los dos cambios caen
+/// de madrugada en domingo, con la bolsa cerrada.
+fn verano(ms: u64) -> bool {
     let dia = ms / DIA_MS;
     let (_, mes, d) = fecha(dia);
     let domingo = d as i64 - ((dia + 4) % 7) as i64; // qué día del mes fue el último domingo
-    let verano = match mes {
+    match mes {
         3 => domingo >= 8,
         11 => domingo < 1,
         _ => (4..11).contains(&mes),
-    };
-    (ms - if verano { 0 } else { HORA_MS }) / DIA_MS
+    }
+}
+
+/// El día de bolsa empieza a las 20:00 de la víspera.
+fn dia_de_bolsa(ms: u64) -> u64 {
+    (ms - if verano(ms) { 0 } else { HORA_MS }) / DIA_MS
+}
+
+/// El minuto del día en Nueva York.
+pub(crate) fn en_nueva_york(ms: u64) -> u64 {
+    (ms - if verano(ms) { 4 } else { 5 } * HORA_MS) % DIA_MS / MINUTO_MS
 }
 
 /// Mes y día del domingo de Pascua (algoritmo gregoriano anónimo).
@@ -151,7 +160,7 @@ fn cierre(vela_ms: u64) -> usize {
 }
 
 /// Cambio de cada hora, el último al final. Sin dato, o con un salto imposible, `NaN`.
-fn cambios(cierre: &[f64]) -> Vec<f64> {
+pub(crate) fn cambios(cierre: &[f64]) -> Vec<f64> {
     (cierre.windows(2))
         .map(|w| (w[1] / w[0]).ln())
         .map(|r| if r.abs() <= SALTO { r } else { f64::NAN })
@@ -159,7 +168,7 @@ fn cambios(cierre: &[f64]) -> Vec<f64> {
 }
 
 /// Un contrato que cuenta: cuál es, cuánto se mueve en una hora y sus cambios de antes del cierre, en desviaciones.
-struct Dentro {
+pub(crate) struct Dentro {
     i: usize,
     desvio: f64,
     mueve: f64,
@@ -167,7 +176,7 @@ struct Dentro {
 }
 
 impl Dentro {
-    fn mira(i: usize, cambios: &[f64], dinero: &[f64]) -> Option<Self> {
+    pub(crate) fn mira(i: usize, cambios: &[f64], dinero: &[f64]) -> Option<Self> {
         let con_dato = cambios.iter().filter(|r| r.is_finite()).count();
         let r: Vec<_> = (cambios.iter())
             .map(|r| if r.is_finite() { *r } else { 0.0 })
@@ -203,22 +212,98 @@ fn inversa(mut a: Vec<f64>, n: usize) -> Vec<f64> {
     a
 }
 
-/// Un contrato que cuenta en este cierre, con el precio al empezar y al acabar cada hora de las que cuentan.
-struct Contrato {
-    i: usize,
-    desvio: f64,
+/// Un contrato que cuenta.
+pub(crate) struct Contado {
+    pub(crate) i: usize,
+    /// Lo que se mueve en una hora.
+    pub(crate) desvio: f64,
     /// Lo que se mueve cuando la media de todos se mueve uno.
-    con_todos: f64,
+    pub(crate) con_todos: f64,
     /// Dólares al día.
-    mueve: f64,
-    cierres: Vec<f64>,
-    se_opera: bool,
+    pub(crate) mueve: f64,
+    pub(crate) se_opera: bool,
+}
+
+/// Los que cuentan, y lo que lleva lo que se ha movido cada uno a lo que se ha apartado de los demás, por filas. `suelo`, el
+/// ruido que se supone en cada uno además del que se ve. `None` si no hay bastantes.
+pub(crate) fn reparto(
+    dentro: &[Dentro],
+    series: &[Serie],
+    suelo: f64,
+) -> Option<(Vec<Contado>, Vec<f64>)> {
+    let n = dentro.len();
+    if n < CONTRATOS {
+        return None;
+    }
+    let producto = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let mut juntos: Vec<f64> = (dentro.iter())
+        .flat_map(|a| (dentro.iter()).map(|b| producto(&a.antes, &b.antes) / ANTES as f64))
+        .collect();
+    let con_todos: Vec<_> = (dentro.iter().zip(juntos.chunks_exact(n)))
+        .map(|(d, fila)| {
+            let suma: f64 = fila.iter().zip(dentro).map(|(x, d)| x * d.desvio).sum();
+            d.desvio * suma
+        })
+        .collect();
+    let media = con_todos.iter().sum::<f64>() / n as f64;
+    if media <= 0.0 {
+        return None;
+    }
+    juntos.iter_mut().step_by(n + 1).for_each(|x| *x += suelo);
+    let contados = (dentro.iter().zip(con_todos))
+        .map(|(d, con_todos)| Contado {
+            i: d.i,
+            desvio: d.desvio,
+            con_todos: con_todos / media,
+            mueve: d.mueve,
+            se_opera: series[d.i].se_opera,
+        })
+        .collect();
+    Some((contados, inversa(juntos, n)))
+}
+
+/// Lo que cuenta un dólar de cada uno para saber a qué lado va la cartera: uno, y también lo que se mueve.
+fn cuentas(series: usize, contratos: &[Contado]) -> [Vec<f64>; 2] {
+    let mut mueve = vec![1.0; series];
+    contratos.iter().for_each(|c| mueve[c.i] = c.con_todos);
+    [vec![1.0; series], mueve]
+}
+
+/// Si de golpe se llenaran todas las órdenes de un lado, la cartera no puede quedar más inclinada que [`DE_GOLPE`]: de los que
+/// `entran`, del que más convence al que menos, los últimos esperan.
+pub(crate) fn con_tope(salida: &mut [f64], entran: &[usize], lleva: &[f64], contratos: &[Contado]) {
+    for (cuenta, lado) in
+        (cuentas(salida.len(), contratos).iter()).flat_map(|c| [(c, 1.0), (c, -1.0)])
+    {
+        // Al que ya está de ese lado sólo se le pone orden si le falta bastante: el que se llenó a medias sigue en el
+        // libro. Los que salen o se dan la vuelta también inclinan, y el que ya no se opera, porque abrió antes, sale
+        let mueve = |i: usize| {
+            let meta = if salida[i].is_nan() { 0.0 } else { salida[i] };
+            let falta = meta - lleva[i];
+            match meta * lleva[i] > 0.0 && falta.abs() < ORDEN {
+                true => 0.0,
+                false => (falta * cuenta[i] * lado).max(0.0),
+            }
+        };
+        let ordenes: f64 = (0..salida.len()).map(mueve).sum();
+        let va: f64 = lleva.iter().zip(cuenta).map(|(l, x)| l * x).sum();
+        let mut inclinaria = va * lado + ordenes;
+        for i in entran.iter().rev() {
+            let suma = salida[*i] * cuenta[*i] * lado;
+            if suma > 0.0 && salida[*i] * lleva[*i] <= 0.0 && inclinaria > DE_GOLPE + 1e-9 {
+                salida[*i] = 0.0;
+                inclinaria -= suma;
+            }
+        }
+    }
 }
 
 /// Un cierre de la bolsa tal como está al acabar una vela.
 pub struct Foto {
     series: usize,
-    contratos: Vec<Contrato>,
+    contratos: Vec<Contado>,
+    /// El precio de cada uno al empezar y al acabar cada hora de las que cuentan.
+    cierres: Vec<Vec<f64>>,
     /// Lleva lo que se ha movido cada uno a lo que se ha apartado de los demás. Por filas.
     filtro: Vec<f64>,
     /// Cuándo empieza la primera de las horas que cuentan.
@@ -249,41 +334,16 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
     let dentro: Vec<_> = (series.iter().zip(&cambios).enumerate())
         .filter_map(|(i, (s, r))| Dentro::mira(i, &r[..ANTES], &s.dinero[..HORAS - van]))
         .collect();
-    let n = dentro.len();
-    if n < CONTRATOS {
-        return None;
-    }
-    let producto = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
-    let mut juntos: Vec<f64> = (dentro.iter())
-        .flat_map(|a| (dentro.iter()).map(|b| producto(&a.antes, &b.antes) / ANTES as f64))
-        .collect();
-    let con_todos: Vec<_> = (dentro.iter().zip(juntos.chunks_exact(n)))
-        .map(|(d, fila)| {
-            let suma: f64 = fila.iter().zip(&dentro).map(|(x, d)| x * d.desvio).sum();
-            d.desvio * suma
-        })
-        .collect();
-    let media = con_todos.iter().sum::<f64>() / n as f64;
-    if media <= 0.0 {
-        return None;
-    }
-    juntos.iter_mut().step_by(n + 1).for_each(|x| *x += SUELO);
-
+    let (contratos, filtro) = reparto(&dentro, series, SUELO)?;
     let cuentan = van.min(ATRAS);
-    let contratos = (dentro.iter().zip(con_todos))
-        .map(|(d, con_todos)| Contrato {
-            i: d.i,
-            desvio: d.desvio,
-            con_todos: con_todos / media,
-            mueve: d.mueve,
-            cierres: series[d.i].cierre[HORAS - 1 - cuentan..].to_vec(),
-            se_opera: series[d.i].se_opera,
-        })
+    let cierres = (contratos.iter())
+        .map(|c| series[c.i].cierre[HORAS - 1 - cuentan..].to_vec())
         .collect();
     Some(Foto {
         series: series.len(),
         contratos,
-        filtro: inversa(juntos, n),
+        cierres,
+        filtro,
         empieza: vela_ms + HORA_MS - cuentan as u64 * HORA_MS,
         cerro: vela_ms + HORA_MS - van as u64 * HORA_MS,
         vuelve: (2..)
@@ -354,7 +414,7 @@ impl Foto {
         let vistos = &vistos[vistos.partition_point(|v| v.ms <= self.empieza)..];
         let (primero, ahora) = (vistos.first()?.ms, vistos.last()?.ms);
         let hace = |ms: u64| (ahora - ms) as f64 / MINUTO_MS as f64;
-        let velas = (self.contratos[0].cierres.len())
+        let velas = (self.cierres[0].len())
             .min((primero - 1 - self.empieza) as usize / HORA_MS as usize + 1);
         let tiempos: Vec<_> = (0..velas as u64)
             .map(|h| self.empieza + h * HORA_MS)
@@ -362,9 +422,9 @@ impl Foto {
             .map(hace)
             .collect();
         // Lo que ha cambiado en cada tramo. Sin dato, o con un salto imposible, es como si no se hubiera movido
-        let cambia = |c: &Contrato| -> Vec<f64> {
-            let mut antes = c.cierres[0];
-            let precios = c.cierres[1..velas].iter().copied();
+        let cambia = |(c, cierres): (&Contado, &Vec<f64>)| -> Vec<f64> {
+            let mut antes = cierres[0];
+            let precios = cierres[1..velas].iter().copied();
             (precios.chain(vistos.iter().map(|v| v.precios[c.i])))
                 .map(|p| {
                     let cambio = (p / antes).ln();
@@ -380,7 +440,9 @@ impl Foto {
                 })
                 .collect()
         };
-        let cambios: Vec<_> = self.contratos.iter().map(cambia).collect();
+        let cambios: Vec<_> = (self.contratos.iter().zip(&self.cierres))
+            .map(cambia)
+            .collect();
         let con = |m: &Memoria| -> Vec<f64> {
             let pesan: Vec<_> = (tiempos.windows(2))
                 .map(|t| (m.acumula(t[0]) - m.acumula(t[1])) / (t[0] - t[1]))
@@ -410,7 +472,7 @@ impl Foto {
         let ahora = vistos.last()?.ms - MINUTO_MS;
         let horas = |de: u64, a: u64| (a as f64 - de as f64) / HORA_MS as f64;
         let (van, faltan) = (horas(self.cerro, ahora), horas(ahora, self.vuelve));
-        let de_uno = |(k, c): (usize, &Contrato)| {
+        let de_uno = |(k, c): (usize, &Contado)| {
             [
                 ruido[0][k],
                 ruido[1][k],
@@ -462,10 +524,7 @@ impl Foto {
             return None;
         }
         let apartado = self.por_volver(vistos, sabe)?;
-        // Lo que cuenta un dólar de cada uno para saber a qué lado va: uno, y también lo que se mueve
-        let mut mueve = vec![1.0; self.series];
-        (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
-        let cuentas = [vec![1.0; self.series], mueve];
+        let cuentas = cuentas(self.series, &self.contratos);
         let inclinadas = (cuentas.each_ref())
             .map(|cuenta| lleva.iter().zip(cuenta).map(|(l, x)| l * x).sum::<f64>());
         let mut opciones: Vec<_> = (self.contratos.iter().zip(apartado))
@@ -496,34 +555,14 @@ impl Foto {
             let entra = puesto < caben && *puntos > 0.0;
             salida[*i] = if entra { lado * tope } else { 0.0 };
         }
-        let topes = cuentas.iter().zip(&inclinadas);
-        for ((cuenta, va), lado) in topes.flat_map(|t| [(t, 1.0), (t, -1.0)]) {
-            // Al que ya está de ese lado sólo se le pone orden si le falta bastante: el que se llenó a medias sigue en el
-            // libro. Los que salen o se dan la vuelta también inclinan, y el que ya no se opera, porque abrió antes, sale
-            let mueve = |i: usize| {
-                let meta = if salida[i].is_nan() { 0.0 } else { salida[i] };
-                let falta = meta - lleva[i];
-                match meta * lleva[i] > 0.0 && falta.abs() < ORDEN {
-                    true => 0.0,
-                    false => (falta * cuenta[i] * lado).max(0.0),
-                }
-            };
-            let ordenes: f64 = (0..self.series).map(mueve).sum();
-            let mut inclinaria = va * lado + ordenes;
-            for (i, _) in opciones.iter().rev() {
-                let suma = salida[*i] * cuenta[*i] * lado;
-                if suma > 0.0 && salida[*i] * lleva[*i] <= 0.0 && inclinaria > DE_GOLPE + 1e-9 {
-                    salida[*i] = 0.0;
-                    inclinaria -= suma;
-                }
-            }
-        }
+        let orden: Vec<_> = opciones.iter().map(|(i, _)| *i).collect();
+        con_tope(&mut salida, &orden, lleva, &self.contratos);
         Some(salida)
     }
 }
 
 #[cfg(test)]
-mod pruebas {
+pub(crate) mod pruebas {
     use super::*;
     use crate::bosque::HOJA;
 
@@ -599,7 +638,7 @@ mod pruebas {
     const CONTRATOS_PRUEBA: usize = 24;
 
     /// Los mismos precios inventados que scripts/bolsa_cerrada_ref.py.
-    fn inventa() -> Vec<Vec<f64>> {
+    pub(crate) fn inventa() -> Vec<Vec<f64>> {
         let mut x: u64 = 25_122_026;
         let mut azar = || {
             x = x

@@ -14,15 +14,17 @@
 //! TG_CARTERA_BOLSA_APRENDIDO es el archivo con lo aprendido de los cierres pasados (PREREGISTRO_APRENDER_CON_SITIOS.md) y
 //! TG_CARTERA_BOLSA_APRENDIDO_SHA256 su huella: si no es ésa, o si falta una de las dos, no arranca. Sin ninguna, van
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
+//! TG_CARTERA_BOLSA_SEMANA y TG_CARTERA_BOLSA_SEMANA_SHA256, lo mismo con lo aprendido de los días de entre semana
+//! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
-//! el libro. Sin ella se cruza todo a la hora.
+//! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
 //! contrato y comprada en el otro (PREREGISTRO_GEMELOS.md). Sin ella, ninguna.
 //! TG_CARTERA_VELAS es un archivo donde quedan las velas ya bajadas: la corrida siguiente, o la que arranca después de
 //! mirar, sólo pide las nuevas. Sin ella se baja todo cada vez, siete u ocho minutos.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
-use quantum_engine::cartera_viva::{aprendido, ejecutar, mirar, Configuracion, TESTNET};
+use quantum_engine::cartera_viva::{aprendido, de_semana, ejecutar, mirar, Configuracion, TESTNET};
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
 use strategy_core::cartera_seis::Seis;
@@ -62,13 +64,18 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_APRENDIDO"),
         pide("TG_CARTERA_BOLSA_APRENDIDO_SHA256"),
     )?;
+    let semana = de_semana(
+        pide("TG_CARTERA_BOLSA_SEMANA"),
+        pide("TG_CARTERA_BOLSA_SEMANA_SHA256"),
+    )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
     let velas = velas.as_deref().map(Path::new);
     if let [modelos, orden] = args.as_slice() {
         if orden == "--mirar" {
             let seis = leer(modelos)?;
-            let mira = mirar(&seis, bolsa, parejas, sabe.as_ref(), cada_bolsa, velas);
+            let (sabe, semana) = (sabe.as_ref(), semana.as_ref());
+            let mira = mirar(&seis, bolsa, parejas, sabe, semana, cada_bolsa, velas);
             return motor()?.block_on(mira);
         }
     }
@@ -111,6 +118,7 @@ fn arrancar() -> Result<(), String> {
         bolsa,
         tamano_bolsa: numero("TG_CARTERA_BOLSA_TAMANO")?,
         aprendido: sabe.as_ref(),
+        semana: semana.as_ref(),
         cada_bolsa,
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,

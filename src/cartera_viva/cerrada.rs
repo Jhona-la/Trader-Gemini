@@ -1,9 +1,12 @@
 //! De dónde salen los pesos de los contratos de bolsa: cada hora, las velas de todos ellos en la bolsa real; cada
-//! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. En Testnet sólo
-//! cotiza uno de cada diez, pero los demás ayudan a saber qué se mueve junto.
+//! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. Con la bolsa
+//! abierta, si se pide, la de [`strategy_core::bolsa_abierta`]. En Testnet sólo cotiza uno de cada diez, pero los demás
+//! ayudan a saber qué se mueve junto.
+use super::abierta::{notas, Minutero, Mirada};
 use super::*;
 use futures_util::future::join_all;
 pub(super) use regla::ORDEN;
+use strategy_core::bolsa_abierta;
 use strategy_core::bolsa_cerrada::{self as regla, HORAS};
 
 /// Los precios que se van mirando se guardan este rato, aunque cambie la hora. Con las velas de una hora solas se gana un
@@ -71,6 +74,8 @@ pub(super) struct Memoria {
     velas: Mapa<Velas>,
     /// Lo que valía cada uno en cada minuto que se ha mirado, del más viejo al último.
     vistos: Vec<(u64, Mapa<f64>)>,
+    /// Con la bolsa abierta, los dos últimos días de cada uno y de su acción.
+    minutero: Minutero,
 }
 
 /// Con qué se llevan los contratos de bolsa.
@@ -80,6 +85,8 @@ pub(super) struct Ajustes {
     pub(super) veces: f64,
     /// Lo aprendido de los cierres pasados, si se usa. Si no, la fórmula.
     pub(super) sabe: Option<Arc<regla::Aprendido>>,
+    /// Lo aprendido de los días de entre semana. Sin ello, con la bolsa abierta no se lleva nada.
+    pub(super) semana: Option<Arc<bolsa_abierta::Aprendido>>,
     /// Cada cuánto se decide, en milisegundos.
     pub(super) cada: u64,
 }
@@ -89,14 +96,21 @@ impl Default for Ajustes {
         Self {
             veces: 1.0,
             sabe: None,
+            semana: None,
             cada: MINUTO_MS,
         }
     }
 }
 
+/// Lo que cambia de una hora a otra, según esté la bolsa.
+enum Regla {
+    Cerrada(regla::Foto),
+    Abierta(bolsa_abierta::Dia, Arc<bolsa_abierta::Aprendido>),
+}
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
-    foto: regla::Foto,
+    regla: Regla,
     ajustes: Ajustes,
     /// En el orden de la foto.
     nombres: Vec<String>,
@@ -107,7 +121,20 @@ pub(super) struct Vivo {
 impl Vivo {
     /// ¿Toca volver a mirar los precios?
     pub(super) fn toca(&self, ahora: u64) -> bool {
-        self.mirado / self.ajustes.cada != ahora / self.ajustes.cada
+        self.mirado / self.cada() != ahora / self.cada()
+    }
+
+    /// Cada cuánto se decide, en milisegundos. Con la bolsa abierta, cada minuto: así aprendió y así se midió.
+    pub(super) fn cada(&self) -> u64 {
+        match self.regla {
+            Regla::Cerrada(_) => self.ajustes.cada,
+            Regla::Abierta(..) => MINUTO_MS,
+        }
+    }
+
+    /// ¿Se decide con la bolsa abierta? Entonces hace falta mirar más cosas.
+    pub(super) fn abierta(&self) -> bool {
+        matches!(self.regla, Regla::Abierta(..))
     }
 
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
@@ -115,31 +142,22 @@ impl Vivo {
     /// el de otro.
     pub(super) fn pesos(
         &self,
-        precios: &Value,
+        mirada: &Mirada,
         ahora: u64,
         cuenta: &Cuenta,
         reglas: &Mapa<Reglas>,
         memoria: &mut Memoria,
     ) -> Resultado<Mapa<(f64, f64)>> {
-        let valen: Mapa<f64> = (filas(precios)?.iter())
+        let valen: Mapa<f64> = (filas(&mirada.precios)?.iter())
             .filter_map(|v| Some((v["symbol"].as_str()?.to_owned(), numero(&v["price"]).ok()?)))
             .filter(|(s, _)| self.nombres.binary_search(s).is_ok())
             .collect();
-        let vistos = &mut memoria.vistos;
-        vistos.retain(|(t, _)| *t < ahora && ahora - t <= VISTOS_MS);
-        vistos.push((ahora, valen));
         let en_orden = |m: &Mapa<f64>| -> Vec<f64> {
             (self.nombres.iter())
                 .map(|s| m.get(s).copied().unwrap_or(f64::NAN))
                 .collect()
         };
-        let vistos: Vec<_> = (vistos.iter())
-            .map(|(ms, m)| regla::Vistos {
-                ms: *ms,
-                precios: en_orden(m),
-            })
-            .collect();
-        let precios = vistos.last().map(|v| v.precios.clone()).unwrap_or_default();
+        let precios = en_orden(&valen);
         let tope = tope(self.ajustes.veces);
         let total = reparto::parte_cartera(cuenta.patrimonio) * self.ajustes.veces;
         let llega: Vec<_> = (self.nombres.iter().zip(&precios))
@@ -155,9 +173,26 @@ impl Vivo {
                 None => 0.0,
             })
             .collect();
-        let pesos = (self.foto)
-            .pesos(&vistos, &lleva, &llega, tope, self.ajustes.sabe.as_deref())
-            .ok_or("contratos insuficientes")?;
+        let pesos = match &self.regla {
+            Regla::Cerrada(foto) => {
+                let vistos = &mut memoria.vistos;
+                vistos.retain(|(t, _)| *t < ahora && ahora - t <= VISTOS_MS);
+                vistos.push((ahora, valen));
+                let vistos: Vec<_> = (vistos.iter())
+                    .map(|(ms, m)| regla::Vistos {
+                        ms: *ms,
+                        precios: en_orden(m),
+                    })
+                    .collect();
+                foto.pesos(&vistos, &lleva, &llega, tope, self.ajustes.sabe.as_deref())
+            }
+            Regla::Abierta(dia, sabe) => {
+                let minutero = &mut memoria.minutero;
+                let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                dia.pesos(&notas, ahora, &lleva, &llega, tope)
+            }
+        }
+        .ok_or("contratos insuficientes")?;
         Ok((self.nombres.iter().zip(pesos).zip(precios))
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
@@ -240,8 +275,8 @@ impl Velas {
     }
 }
 
-/// Lo que tiene que haber de cada contrato al empezar esta hora, y con qué rehacerlo cada poco. Con la bolsa abierta,
-/// nada: lo que quede se cierra.
+/// Lo que tiene que haber de cada contrato al empezar esta hora, y con qué rehacerlo cada poco. Con la bolsa abierta, y sin
+/// lo aprendido entre semana, nada: lo que quede se cierra.
 pub(super) async fn calcular(
     b: &impl Bolsa,
     reglas: &Mapa<Reglas>,
@@ -256,9 +291,13 @@ pub(super) async fn calcular(
         ..Default::default()
     };
     let fin = ultima + HORA_MS;
-    if !regla::cerrada(fin) {
-        *memoria = Memoria::default();
-        return Ok(o);
+    let cerrada = regla::cerrada(fin);
+    if !cerrada {
+        memoria.vistos.clear();
+        if ajustes.semana.is_none() {
+            *memoria = Memoria::default();
+            return Ok(o);
+        }
     }
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
@@ -296,6 +335,11 @@ pub(super) async fn calcular(
             }
         }
     }
+    // Una hora antes de que vuelva la bolsa ya se tiene casi todo, que al arrancar tarda minutos
+    if ajustes.semana.is_some() && !(cerrada && regla::cerrada(fin + HORA_MS)) {
+        let sigue = || corte_cada(HORA_MS, b.ahora()) == ultima;
+        (memoria.minutero.completa(b, &nombres, sigue)).await?;
+    }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let velas: Vec<_> = (memoria.velas.iter())
         .filter(|(_, v)| v.ultima == ultima)
@@ -311,21 +355,25 @@ pub(super) async fn calcular(
                 dinero: &v.dinero,
                 // Al que ya se lleva no se le echa una hora entera porque en este momento no se vea bien su libro
                 se_opera: cotiza
-                    && !han_vuelto.contains(s.as_str())
+                    && !(cerrada && han_vuelto.contains(s.as_str()))
                     && (cuenta.posiciones.contains_key(*s)
                         || libros.get(*s).is_some_and(|l| l.creible(real))),
             }
         })
         .collect();
+    let regla = match (cerrada, &ajustes.semana) {
+        (false, Some(sabe)) => bolsa_abierta::dia(&series).map(|d| Regla::Abierta(d, sabe.clone())),
+        _ => regla::foto(&series, ultima).map(Regla::Cerrada),
+    };
+    let mirada = Mirada::pide(b, !cerrada).await?;
     let ahora = b.ahora();
     let vivo = Vivo {
-        foto: regla::foto(&series, ultima).ok_or("contratos insuficientes")?,
+        regla: regla.ok_or("contratos insuficientes")?,
         ajustes: ajustes.clone(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: ahora,
     };
-    let precios = b.datos(Dato::Precios).await?;
-    o.pesos = vivo.pesos(&precios, ahora, cuenta, reglas, memoria)?;
+    o.pesos = vivo.pesos(&mirada, ahora, cuenta, reglas, memoria)?;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -345,6 +393,7 @@ mod pruebas {
     const SIEMPRE: Ajustes = Ajustes {
         veces: 1.0,
         sabe: None,
+        semana: None,
         cada: MINUTO_MS,
     };
 
@@ -525,7 +574,8 @@ mod pruebas {
         let antes = o.pesos.clone();
         let mut otra = ya_vistos(&memoria);
         let precios = b.datos(Dato::Precios).await.unwrap();
-        o.al_minuto(&precios, b.ahora(), &nada, &reglas, &mut memoria);
+        let mirada = Mirada::solo(precios.clone());
+        o.al_minuto(&mirada, b.ahora(), &nada, &reglas, &mut memoria);
         assert!(o.pesos != antes && !o.toca(b.ahora()) && b.pedidas.lock().unwrap().is_empty());
         let nueva = calcular(&b, &reglas, hora(&b), &SIEMPRE, &nada, &mut otra)
             .await
@@ -540,7 +590,8 @@ mod pruebas {
         let vivo = o.vivo.as_ref().unwrap();
         let con = |cuenta: &Cuenta, precios: &Value| {
             let mut otra = ya_vistos(&memoria);
-            let p = vivo.pesos(precios, b.ahora() + 1, cuenta, &reglas, &mut otra);
+            let mirada = Mirada::solo(precios.clone());
+            let p = vivo.pesos(&mirada, b.ahora() + 1, cuenta, &reglas, &mut otra);
             p.unwrap()
         };
         let lleva = |p: &Mapa<(f64, f64)>, s: &String| p.get(s).is_some_and(|p| p.0 != 0.0);
@@ -595,7 +646,7 @@ mod pruebas {
         // Sin precios se queda con lo que tenía, y lo vuelve a intentar
         b.ahora.fetch_add(MINUTO_MS, Ordering::Relaxed);
         o.al_minuto(
-            &json!({"code": -1}),
+            &Mirada::solo(json!({"code": -1})),
             b.ahora(),
             &nada,
             &reglas,
@@ -607,7 +658,7 @@ mod pruebas {
         let mut otra = ya_vistos(&memoria);
         let guarda = |o: &Objetivo, t: u64, m: &mut Memoria| {
             let vivo = o.vivo.as_ref().unwrap();
-            vivo.pesos(&precios, t, &nada, &reglas, m).unwrap();
+            vivo.pesos(&mirada, t, &nada, &reglas, m).unwrap();
             m.vistos.len()
         };
         assert_eq!(guarda(&o, mas(1), &mut otra), 4);
@@ -1036,7 +1087,8 @@ mod pruebas {
             assert!(!o.pesos.is_empty() && abren(&o) == abre);
             let precios = b.datos(Dato::Precios).await.unwrap();
             let luego = b.ahora() + MINUTO_MS;
-            o.al_minuto(&precios, luego, &nada, &reglas, &mut memoria);
+            let mirada = Mirada::solo(precios);
+            o.al_minuto(&mirada, luego, &nada, &reglas, &mut memoria);
             assert!(!o.pesos.is_empty() && abren(&o) == abre);
         }
     }
