@@ -1522,6 +1522,21 @@ impl ReservaSeis {
 }
 
 fn leer_cuenta(texto: &str, reserva: &ReservaSeis, breve: bool) -> Resultado<Cuenta> {
+    // Con varias garantías el USDT puede quedar a deber, y lo que se lleva se tiene que poder cerrar: se lee como un cero, que
+    // no deja abrir, y la deuda se descuenta.
+    if texto.contains(r#""walletBalance":"-"#) {
+        let mut foto: Value = serde_json::from_str(texto).map_err(|e| format!("cuenta: {e}"))?;
+        let mut activos = foto["assets"].as_array_mut().into_iter().flatten();
+        if let Some(fila) = activos.find(|f| f["asset"] == "USDT") {
+            let debe = numero(&fila["walletBalance"])?;
+            if debe < 0.0 {
+                fila["walletBalance"] = "0".into();
+                let mut c = leer_cuenta(&foto.to_string(), reserva, breve)?;
+                (c.solo_cierre, c.patrimonio) = (true, c.patrimonio + debe);
+                return Ok(c);
+            }
+        }
+    }
     let (_, lectura) = parse_account_lectura(texto)?;
     // El cero confirmado prohíbe abrir, pero no invalida las cantidades de salida.
     let solo_cierre = lectura.rechazo_arranque.is_some() || breve && lectura.saldo == 0.0;
@@ -2159,6 +2174,13 @@ fn siguiente_escalon(actuales: &mut Mapa<u8>, simbolo: &str) -> Option<u8> {
     Some(x)
 }
 
+/// La bajada a `x` no llegó: el próximo rechazo la pide otra vez. Si otro ya siguió bajando, manda el suyo.
+fn repite_escalon(actuales: &mut Mapa<u8>, simbolo: &str, antes: u8, x: u8) {
+    if let Some(v) = actuales.get_mut(simbolo).filter(|v| **v == x) {
+        *v = antes;
+    }
+}
+
 fn interpretar(p: &Pedido, estado: u16, cuerpo: &str) -> Resultado<Respuesta> {
     if !(200..300).contains(&estado) {
         let codigo = serde_json::from_str::<Value>(cuerpo)
@@ -2716,18 +2738,20 @@ impl Testnet {
 
     /// Si no se puede bajar, la moneda se queda como estaba y descansa como con cualquier rechazo.
     async fn bajar_apalancamiento(&self, simbolo: &str) -> Resultado<()> {
-        let x = self
-            .apalancamientos
-            .lock()
-            .ok()
-            .and_then(|mut b| siguiente_escalon(&mut b, simbolo));
-        let Some(x) = x else {
+        let baja = (self.apalancamientos.lock().ok())
+            .and_then(|mut b| Some((*b.get(simbolo)?, siguiente_escalon(&mut b, simbolo)?)));
+        let Some((antes, x)) = baja else {
             return Ok(());
         };
         let contrato = self.en_usdc()?.contrato(simbolo);
         let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
-        self.leer(Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?)
-            .await?;
+        let pide = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?;
+        if let Err(e) = self.leer(pide).await {
+            if let Ok(mut b) = self.apalancamientos.lock() {
+                repite_escalon(&mut b, simbolo, antes, x);
+            }
+            return Err(e);
+        }
         println!("APALANCAMIENTO {simbolo} {x}");
         Ok(())
     }
@@ -7935,6 +7959,10 @@ mod pruebas {
             [Some(10), Some(5), Some(10)]
         );
         assert_eq!([baja("X"), baja("X"), baja("X")], [Some(3), Some(2), None]);
+        // Sin respuesta se vuelve a pedir la misma, salvo que otro rechazo ya bajara más
+        repite_escalon(&mut b, "X", 3, 2);
+        repite_escalon(&mut b, "Y", 20, 15);
+        assert_eq!([b["X"], b["Y"]], [3, 10]);
         let consulta = "symbol=X&leverage=5".to_owned();
         let p = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta).unwrap();
         assert_eq!((p.origen(), p.coste.ordenes), (TESTNET, 0));
@@ -8104,9 +8132,21 @@ mod pruebas {
 
     #[test]
     fn cero_usdt_con_usdc_conserva_el_cierre_y_no_reabre() {
+        for (saldo, queda) in [("0", 50.0), ("-5", 45.0)] {
+            cierra_y_no_reabre(saldo, queda);
+        }
+        // Otra garantía a deber no toca los USDT que hay
+        let foto = json!({"multiAssetsMargin": true, "positions": [],
+            "assets": [{"asset":"USDT","walletBalance":"9","unrealizedProfit":"0"},
+                       {"asset":"USDC","walletBalance":"-5","unrealizedProfit":"0"}]});
+        let c = leer_cuenta(&foto.to_string(), &ReservaSeis::default(), true).unwrap();
+        assert!(!c.solo_cierre && c.patrimonio == 9.0);
+    }
+
+    fn cierra_y_no_reabre(saldo: &str, queda: f64) {
         let foto = json!({
             "multiAssetsMargin": true, "totalWalletBalance": "50",
-            "assets": [{"asset":"USDT","walletBalance":"0","unrealizedProfit":"0"},
+            "assets": [{"asset":"USDT","walletBalance":saldo,"unrealizedProfit":"0"},
                        {"asset":"USDC","walletBalance":"50","unrealizedProfit":"0"}],
             "positions": [{"symbol":S,"positionSide":"LONG","positionAmt":"0.1","unrealizedProfit":"0"}]
         });
@@ -8115,7 +8155,7 @@ mod pruebas {
         let nombres = json!({"symbols":[{"symbol":S},{"symbol":"BTCUSDC"}]});
         let ruta = contrato::EnUsdc::del_catalogo(&nombres, false).unwrap();
         c.patrimonio += ruta.dinero(&foto).unwrap();
-        assert_eq!(c.patrimonio, 50.0);
+        assert_eq!((c.patrimonio, c.solo_cierre), (queda, true));
         let mut m = motor();
         m.registro.diario.dia = Some(dia_utc(T));
         m.registro.diario.inicio = Some(50.0);
