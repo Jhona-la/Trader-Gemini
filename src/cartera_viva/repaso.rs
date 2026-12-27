@@ -215,21 +215,22 @@ impl Contrato {
 struct Paso {
     ultimo: f64,
     /// El mejor precio de compra y el de venta al decidir: a eso se manda la orden. Lo que pase mientras viaja no lo cambia,
-    /// pero si al llegar ya cruzaría, Binance la rechaza: NaN, y no hay orden hasta el paso siguiente.
+    /// pero si al llegar ya cruzaría, Binance la rechaza y no hay orden hasta el paso siguiente: entonces es el que hay al
+    /// llegar, que es a lo que se puede cruzar.
     libro: [f64; 2],
+    rechaza: [bool; 2],
     /// Dólares negociados a ese precio o más allá, mientras espera: hasta la última operación que lo pasa de largo, y todos.
     pasa: [f32; 2],
     toca: [f32; 2],
 }
 
 impl Paso {
-    fn nuevo(ultimo: f64, [compra, vende]: [f64; 2], hay: [f64; 2]) -> Self {
+    fn nuevo(ultimo: f64, ve: [f64; 2], hay: [f64; 2]) -> Self {
+        let rechaza = [ve[0] >= hay[1], ve[1] <= hay[0]];
         Self {
             ultimo,
-            libro: [
-                if compra >= hay[1] { f64::NAN } else { compra },
-                if vende <= hay[0] { f64::NAN } else { vende },
-            ],
+            libro: [0, 1].map(|l| if rechaza[l] { hay[l] } else { ve[l] }),
+            rechaza,
             pasa: [0.0; 2],
             toca: [0.0; 2],
         }
@@ -582,8 +583,10 @@ impl<'a> Visto<'a> {
             for (j, i, filtro) in &suyos {
                 let falta: f64 = quiere[*i] - tiene[*i];
                 let lado = usize::from(falta < 0.0);
-                let precio = self.paso(k)[*j].libro[lado];
-                let vale = falta.abs() > 0.5 * filtro.step_size && precio.is_finite();
+                let Paso { libro, rechaza, .. } = self.paso(k)[*j];
+                let precio = libro[lado];
+                let hay = precio.is_finite() && !rechaza[lado];
+                let vale = falta.abs() > 0.5 * filtro.step_size && hay;
                 // Si no cambia de precio, sigue en su sitio de la cola
                 let sigue = (ordenes[*i].take()).filter(|o| (o.lado, o.precio) == (lado, precio));
                 ordenes[*i] = vale.then(|| Orden {
@@ -794,7 +797,7 @@ mod pruebas {
         assert_eq!(uno.dicen[..=corte], otro.dicen[..=corte]);
         assert!(uno.dicen[corte + 1] != otro.dicen[corte + 1]);
         let ve = |v: &Visto, k: usize| -> Vec<_> {
-            v.paso(k).iter().map(|p| (p.ultimo, p.libro)).collect()
+            (v.paso(k).iter().map(|p| (p.ultimo, p.libro, p.rechaza))).collect()
         };
         // Al cerrar aún no se ha negociado nada, y no hay libro
         assert!((1..=corte).all(|k| ve(&uno, k) == ve(&otro, k)));
@@ -814,19 +817,21 @@ mod pruebas {
         };
         let ve = |viaje: &[[u32; 3]]| -> Vec<_> {
             (c(viaje).pasos(0.0).skip(1).take(2))
-                .map(|p| p.libro)
+                .map(|p| (p.libro, p.rechaza))
                 .collect()
         };
         // Sin nada por el camino, lo de siempre
-        assert_eq!(ve(&[]), [[100.0, 101.0]; 2]);
-        // Baja mientras viaja: la compra a 100 ya cruzaría a quien vende a 98, y la venta espera arriba, a 101
+        let vale = [false; 2];
+        assert_eq!(ve(&[]), [([100.0, 101.0], vale); 2]);
+        // Baja mientras viaja: la compra a 100 ya cruzaría a quien vende a 98, y la venta espera arriba, a 101. Si hay que
+        // salir vendiendo, a quien compra: a 97, y no a 100 ni a lo último que se negoció
         let baja = ve(&[trato(15_400, 97, -1.0), trato(15_500, 98, 1.0)]);
-        assert!(baja[0][0].is_nan() && baja[0][1] == 101.0, "{baja:?}");
-        assert_eq!(baja[1], [97.0, 98.0]);
+        assert_eq!(baja[0], ([97.0, 101.0], [true, false]));
+        assert_eq!(baja[1], ([97.0, 98.0], vale));
         // Sube: la compra se queda atrás, a 100, y es la venta la que ya no vale
         let sube = ve(&[trato(15_400, 104, 1.0), trato(15_500, 103, -1.0)]);
-        assert!(sube[0][0] == 100.0 && sube[0][1].is_nan(), "{sube:?}");
-        assert_eq!(sube[1], [103.0, 104.0]);
+        assert_eq!(sube[0], ([100.0, 104.0], [false, true]));
+        assert_eq!(sube[1], ([103.0, 104.0], vale));
     }
 
     #[test]
