@@ -728,13 +728,9 @@ impl Grabada {
                 }
                 e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
                 e.pasan = lee(self.carpeta.join(format!("tratos/{hora}.bin")));
-                if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
-                    let n = self.propias * self.columnas;
-                    let paso = 3_600_000 / (libro.len() / n) as u64;
-                    let vale = |k: usize| hora * HORA_MS + k as u64 * paso >= ms;
-                    for (_, foto) in libro.chunks_exact_mut(n).enumerate().filter(|f| vale(f.0)) {
-                        foto.iter_mut().for_each(|p| *p *= parte as f32);
-                    }
+                if let Some((ms, parte)) = self.golpe {
+                    let desde = ms.saturating_sub(hora * HORA_MS);
+                    e.golpea(desde, parte as f32, self.propias, self.columnas);
                 }
                 if e.segundo.is_multiple_of(3600) {
                     for (i, (q, _)) in e.posiciones.iter().enumerate() {
@@ -817,6 +813,22 @@ impl Grabada {
 }
 
 impl Estado {
+    /// Desde ese ms de la hora, los precios del libro y los de los tratos valen esa parte. Las cantidades, lo mismo.
+    fn golpea(&mut self, desde: u64, parte: f32, monedas: usize, columnas: usize) {
+        if let Some(libro) = &mut self.libro {
+            let paso = HORA_MS / (libro.len() / (monedas * columnas)) as u64;
+            for (k, suyo) in libro.chunks_exact_mut(columnas).enumerate() {
+                if (k / monedas) as u64 * paso >= desde {
+                    suyo.iter_mut().take(5).for_each(|p| *p *= parte);
+                }
+            }
+        }
+        let tratos = self.pasan.iter_mut().flat_map(|t| t.as_chunks_mut::<4>().0);
+        for x in tratos.filter(|x| x[0] as u64 * 1000 >= desde) {
+            x[2] *= parte;
+        }
+    }
+
     fn escribe_ordenes(&mut self, mut f: impl std::io::Write) {
         let m = &mut self.medidas;
         while let Some(&id) = m.diario.as_ref().unwrap().vivas.keys().next() {
@@ -2261,12 +2273,15 @@ pub(super) mod pruebas_cola {
             [2.0, 1.0, 99.0, -9.0],
             [3.0, 0.0, 99.0, -9.0],
         ];
-        for (n, parte, tratos, llenado) in [
-            (3, None, None, 4.0),
-            (5, None, None, 4.0),
-            (7, None, None, 4.0),
-            (7, Some(0.5), None, 1.0),
-            (7, Some(0.5), Some(tratos.as_flattened().to_vec()), 0.3),
+        for (n, parte, tratos, vale, llenado) in [
+            (3, None, None, 1.0, 4.0),
+            (5, None, None, 1.0, 4.0),
+            (7, None, None, 1.0, 4.0),
+            (7, Some(0.5), None, 1.0, 1.0),
+            (7, Some(0.5), Some(tratos), 1.0, 0.3),
+            // Si todo pasa a valer la mitad, a mitad de precio se llena lo mismo
+            (7, Some(0.5), None, 0.5, 1.0),
+            (7, Some(0.5), Some(tratos), 0.5, 0.3),
         ] {
             let mut b = bolsa(&[]);
             b.columnas = n;
@@ -2277,11 +2292,13 @@ pub(super) mod pruebas_cola {
             {
                 let e = b.estado.get_mut().unwrap();
                 e.cola = None;
-                e.pasan = tratos;
+                e.pasan = tratos.map(|t| t.as_flattened().to_vec());
                 e.libro = Some([100.0, 103.0, 100.0, 99.0, 104.0, 2.125, 0.0][..n].to_vec());
+                e.golpea(0, vale, 1, n);
             }
-            b.orden(&pide(1, Compra, 100.0, 4.0)).await.unwrap();
-            b.estado.lock().unwrap().libro.as_mut().unwrap()[1] = 100.0;
+            let precio = 100.0 * f64::from(vale);
+            b.orden(&pide(1, Compra, precio, 4.0)).await.unwrap();
+            b.estado.lock().unwrap().libro.as_mut().unwrap()[1] = precio as f32;
             hasta(&b, 2000).await;
             let e = b.al_dia();
             assert_eq!(e.ordenes[&1].llenado, llenado);
