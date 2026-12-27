@@ -189,7 +189,8 @@ impl Cambios {
                         .filter(|(k, _)| k.ends_with("_SHA256"))
                         .map(|(k, v)| (k.clone(), v))
                         .collect();
-                    println!("CAMBIO HECHO numero={} {huellas:?}", p.hecho.numero);
+                    let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
+                    println!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}");
                     c.vigente = Some(p);
                 }
                 Err(e) => rechazo(e),

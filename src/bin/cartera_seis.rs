@@ -182,7 +182,8 @@ fn arrancar() -> Result<(), String> {
         estado: Path::new(estado),
         alto: Path::new(alto),
         hasta,
-        relevo: hasta.is_some_and(|h| h > 1)
+        // Sin hora todavía, puede llegar en un cambio
+        relevo: hasta.is_none_or(|h| h > 1)
             && std::env::var("TG_CARTERA_RELEVO").as_deref() == Ok("1"),
         referencia,
         tamano: numero("TG_CARTERA_TAMANO")?.unwrap_or(1.0),

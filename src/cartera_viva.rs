@@ -4061,9 +4061,10 @@ impl Motor {
             self.retirar();
         }
         self.renovando &= actual.is_none();
+        // También mientras se renueva: hasta que haya otro objetivo, lo que espera se podría llenar por encima del tope nuevo
         if !permite
             || !confiable
-            || actual.is_none() && !self.renovando
+            || actual.is_none()
             || self.ronda.as_ref().is_some_and(|r| {
                 !r.vigente(ahora, reglas)
                     || cuenta

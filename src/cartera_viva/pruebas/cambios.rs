@@ -86,6 +86,18 @@ async fn reinicio_entre_hecho_y_guardar_y_luego_otro_parcial() {
     );
 }
 
+/// El caso que debe fallar: un cambio baja el tope, hay que volver a calcular, y lo que esperaba en el libro se llena mientras
+/// tanto. Lo vio el integrador.
+#[test]
+fn mientras_se_vuelve_a_calcular_no_espera_nada_en_el_libro() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "NEW", 100.0, 0.75, 0.0), 100);
+    m.renovando = true;
+    let p = paso(&mut m, T + 200, &cuenta(0.0, INICIO), None);
+    unico(p, Metodo::Delete);
+}
+
 /// El caso que debe fallar: vuelve tras una caída, el archivo que ya había tomado no está, y sigue con lo de antes.
 #[test]
 fn si_no_puede_volver_a_lo_tomado_no_arranca() {
