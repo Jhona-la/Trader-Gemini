@@ -10,6 +10,7 @@ use execution_engine::user_data_stream::HOST_FEED_MAINNET_USDM as SERVIDOR;
 pub(super) use execution_engine::user_data_stream::HOST_FEED_TESTNET_USDM as PLAZA;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
 
@@ -43,7 +44,11 @@ impl Ficha {
     }
 }
 
+pub(super) type Cambios = mpsc::Receiver<Cambio>;
+type Cambio = (Instant, String, f64, f64, (f64, f64));
+
 struct Oido {
+    cambios: Mutex<Option<mpsc::Sender<Cambio>>>,
     fichas: Mapa<Ficha>,
     locales: Option<Mutex<Mapa<(u64, Value)>>>,
     origen: Instant,
@@ -60,6 +65,7 @@ struct Oido {
 impl Oido {
     fn nuevo(nombres: &[&str]) -> Self {
         Self {
+            cambios: Mutex::default(),
             locales: None,
             fichas: (nombres.iter())
                 .map(|s| ((*s).to_owned(), Ficha::default()))
@@ -89,6 +95,7 @@ impl Oido {
     fn abre(&self, ruta: usize) {
         self.completo.store(false, Relaxed);
         self.con_datos[ruta].store(false, Relaxed);
+        *abre(&self.cambios) = None;
         if let Some(m) = &self.locales {
             abre(m).clear();
             self.hablan[ruta].store(0, Relaxed);
@@ -101,7 +108,8 @@ impl Oido {
     }
 
     /// Un mensaje. `false` si no se entiende.
-    fn recibe(&self, ruta: usize, texto: &str) -> bool {
+    async fn recibe(&self, ruta: usize, texto: &str) -> bool {
+        let llego = Instant::now();
         let Ok(v) = serde_json::from_str::<Value>(texto) else {
             return false;
         };
@@ -131,12 +139,14 @@ impl Oido {
             self.llegan[ruta][0].fetch_add(1, Relaxed);
             self.llegan[ruta][1].fetch_add(texto.len() as u64, Relaxed);
         }
-        let Some(ficha) = v["s"].as_str().and_then(|s| self.fichas.get(s)) else {
+        let Some((s, ficha)) = v["s"].as_str().and_then(|s| self.fichas.get_key_value(s)) else {
             return true;
         };
-        let pon = |cual, clave: &str| {
+        let mut cambia = false;
+        let mut pon = |cual, clave: &str| {
             if let Ok(x) = numero(&v[clave]) {
                 ficha.pon(cual, x);
+                cambia |= x > 0.0;
             }
         };
         match v["e"].as_str() {
@@ -156,6 +166,14 @@ impl Oido {
                 pon(VENTA, "a");
             }
             _ => {}
+        }
+        if cambia && self.vale() {
+            let salida = abre(&self.cambios).clone();
+            if let Some(tx) = salida {
+                let [p, i, c, v] =
+                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+                let _ = tx.send((llego, s.clone(), p, i, (c, v))).await;
+            }
         }
         true
     }
@@ -243,7 +261,7 @@ async fn escucha<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let mensaje = timeout(callada, canal.next()).await;
         match mensaje.map_err(|_| "se ha callado")? {
             Some(Ok(Message::Text(texto))) => {
-                if oido.recibe(ruta, &texto) {
+                if oido.recibe(ruta, &texto).await {
                     espera.datos_recibidos();
                 }
             }
@@ -275,6 +293,7 @@ async fn sigue(oido: Arc<Oido>, ruta: usize, canales: Vec<String>) {
             Err(_) => Err("no contesta".into()),
         };
         oido.hablan[ruta].store(0, Relaxed);
+        *abre(&oido.cambios) = None;
         eprintln!("CANAL {nombre}: {}", fin.err().unwrap_or_default());
         tokio::time::sleep(espera.fallo(rechazo)).await;
     }
@@ -322,6 +341,22 @@ impl Canal {
         }
         (m.len() == o.fichas.len())
             .then(|| Value::Array(m.values().map(|(_, f)| f.clone()).collect()))
+    }
+
+    pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
+        let o = self.oido()?;
+        let mut salida = abre(&o.cambios);
+        let m = o.mirada()?;
+        if [m.precios.len(), m.indices.len(), m.libros.len()] != [o.fichas.len(); 3] {
+            o.completo.store(false, Relaxed);
+            return None;
+        }
+        if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
+            return Some((m, rx));
+        }
+        let (tx, rx) = mpsc::channel(4096);
+        *salida = Some(tx);
+        Some((m, rx))
     }
 
     /// Escucha a estos contratos, y a nadie si no hay ninguno. Con los mismos de antes no se corta nada.
@@ -690,6 +725,34 @@ mod pruebas_privadas {
 }
 
 #[cfg(test)]
+impl Canal {
+    pub(super) fn falso(m: &Mirada) -> Self {
+        let c = Self::default();
+        let nombres: Vec<_> = m.precios.keys().map(String::as_str).collect();
+        let o = Arc::new(Oido::nuevo(&nombres));
+        o.abre(0);
+        o.abre(1);
+        *abre(&c.oido) = Some((o, JoinSet::new()));
+        c.rellena(m);
+        c
+    }
+
+    pub(super) async fn inyecta(&self, mensaje: Value) {
+        let ruta = usize::from(mensaje["e"] == "bookTicker");
+        assert!(
+            self.oido()
+                .unwrap()
+                .recibe(ruta, &mensaje.to_string())
+                .await
+        );
+    }
+
+    pub(super) fn corta(&self) {
+        self.oido().unwrap().abre(0);
+    }
+}
+
+#[cfg(test)]
 mod pruebas {
     use super::*;
     use serde_json::json;
@@ -724,7 +787,7 @@ mod pruebas {
         o.abre(1);
         assert!(canal.libros(None).is_none());
         let v = LIBRO.replace("!bookTicker", "tslausdt@bookTicker");
-        assert!(o.recibe(1, &v));
+        assert!(o.recibe(1, &v).await);
         assert!(canal.libros(None).is_none(), "falta el que no ha cambiado");
         let de_red = json!([
             {"symbol":T, "bidPrice":"390","askPrice":"391"},
@@ -743,8 +806,9 @@ mod pruebas {
             1,
             &v.replace("400900217", "400900216")
                 .replace("401.00", "390.00"),
-        );
-        o.recibe(1, &v.replace("TSLAUSDT", "AJENOUSDT"));
+        )
+        .await;
+        o.recibe(1, &v.replace("TSLAUSDT", "AJENOUSDT")).await;
         let libros = leer_libros(&bolsa.datos(Dato::Libros).await.unwrap(), 42).unwrap();
         assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
         assert_eq!(libros.len(), 2);
@@ -757,7 +821,7 @@ mod pruebas {
         assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
         assert!(canal.libros(None).is_none());
         o.abre(1);
-        assert!(o.recibe(1, &v));
+        assert!(o.recibe(1, &v).await);
         assert!(
             canal.libros(None).is_none(),
             "después del corte falta la foto nueva"
@@ -791,8 +855,8 @@ mod pruebas {
         local.locales = Some(Mutex::default());
         let local = Arc::new(local);
         *abre(&c.locales) = Some((local.clone(), JoinSet::new()));
-        let senal = || {
-            assert!(real.recibe(0, INDICE_DE) && real.recibe(1, LIBRO));
+        let senal = async || {
+            assert!(real.recibe(0, INDICE_DE).await && real.recibe(1, LIBRO).await);
             c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         };
         let cuenta = || {
@@ -800,36 +864,40 @@ mod pruebas {
             p.latido();
             p.foto = Some((Instant::now(), Cuenta::default()));
         };
-        senal();
+        senal().await;
         cuenta();
         assert_eq!(c.cada(), 5000);
-        assert!(local.recibe(1, LIBRO));
+        assert!(local.recibe(1, LIBRO).await);
         assert_eq!(c.cada(), 1000);
         let _ = c.cuenta(0, 1);
         assert_eq!(c.cada(), 1000, "medir el tráfico no apaga el canal");
         real.abre(0);
-        real.recibe(0, r#"{"result":null,"id":1}"#);
+        real.recibe(0, r#"{"result":null,"id":1}"#).await;
         c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         assert_eq!(
             c.cada(),
             5000,
             "confirmar la suscripción no es recibir precios"
         );
-        senal();
+        senal().await;
         assert_eq!(c.cada(), 1000);
         tokio::time::advance(Duration::from_secs(4)).await;
-        senal();
+        senal().await;
         assert_eq!(c.cada(), 5000, "cuenta muda");
         cuenta();
         assert_eq!(c.cada(), 1000);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(c.cada(), 5000, "libro viejo");
-        assert!(local.recibe(1, &LIBRO.replace("400900217", "400900218")));
+        assert!(
+            local
+                .recibe(1, &LIBRO.replace("400900217", "400900218"))
+                .await
+        );
         assert_eq!(c.cada(), 1000);
         real.hablan[0].store(0, Relaxed);
         c.pregunta();
         assert_eq!(c.cada(), 5000, "señal cortada");
-        senal();
+        senal().await;
         assert_eq!(c.cada(), 1000);
     }
 
@@ -837,7 +905,7 @@ mod pruebas {
     async fn lo_que_cambia_se_escucha_y_lo_que_no_se_pregunta_una_vez() {
         let o = abierto();
         for (ruta, m) in [(0, INDICE_DE), (0, TRATO), (1, LIBRO)] {
-            assert!(o.recibe(ruta, m));
+            assert!(o.recibe(ruta, m).await);
         }
         assert!(o.mirada().is_none(), "del que está quieto no se sabe nada");
         o.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
@@ -851,11 +919,14 @@ mod pruebas {
         assert!(!m.libros.contains_key("QUIETOUSDT"));
         // Ni un cero, ni algo roto, ni uno que no se sigue cambian nada
         for malo in ["0", "", "NaN", "inf", "-1"] {
-            assert!(o.recibe(0, &INDICE_DE.replace("400.25", malo)));
+            assert!(o.recibe(0, &INDICE_DE.replace("400.25", malo)).await);
         }
-        assert!(o.recibe(0, &TRATO.replace("TSLA", "OTRA")));
-        assert!(!o.recibe(0, "{\"stream\":\"!mark"));
-        assert!(!o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#));
+        assert!(o.recibe(0, &TRATO.replace("TSLA", "OTRA")).await);
+        assert!(!o.recibe(0, "{\"stream\":\"!mark").await);
+        assert!(
+            !o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#)
+                .await
+        );
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
     }
 
@@ -864,8 +935,8 @@ mod pruebas {
         let o = abierto();
         o.rellena(&mirada(402.10, 402.00, (402.00, 402.20)));
         let nuevo = r#"{"e":"aggTrade","s":"TSLAUSDT","a":5933015,"T":123456786,"p":"402.10"}"#;
-        assert!(o.recibe(0, nuevo));
-        assert!(o.recibe(0, TRATO)); // a=5933014, T=123456785, precio 401,10
+        assert!(o.recibe(0, nuevo).await);
+        assert!(o.recibe(0, TRATO).await); // a=5933014, T=123456785, precio 401,10
         assert_eq!(o.mirada().unwrap().precios[T], 402.10);
     }
 
@@ -874,7 +945,7 @@ mod pruebas {
         let o = abierto();
         o.rellena(&mirada(400.0, 400.0, (399.99, 400.01)));
         let sin_numero = r#"{"e":"aggTrade","s":"TSLAUSDT","p":"399.10","T":123456784}"#;
-        assert!(o.recibe(0, sin_numero) && o.recibe(0, TRATO));
+        assert!(o.recibe(0, sin_numero).await && o.recibe(0, TRATO).await);
         assert_eq!(o.mirada().unwrap().precios[T], 401.10);
     }
 
@@ -885,7 +956,7 @@ mod pruebas {
         o.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(o.recibe(0, INDICE_DE));
+            assert!(o.recibe(0, INDICE_DE).await);
             assert!(
                 o.mirada().is_some(),
                 "la de los libros habla cada cinco segundos"
@@ -893,11 +964,11 @@ mod pruebas {
         }
         tokio::time::sleep(Duration::from_millis(3_100)).await;
         assert!(o.mirada().is_none(), "sin índice, nada");
-        assert!(o.recibe(0, INDICE_DE));
+        assert!(o.recibe(0, INDICE_DE).await);
         assert!(o.mirada().is_some());
         // Se corta y vuelve: lo que traía ya no vale, hasta que se pregunte
         o.abre(0);
-        assert!(o.recibe(0, INDICE_DE) && o.mirada().is_none());
+        assert!(o.recibe(0, INDICE_DE).await && o.mirada().is_none());
         o.rellena(&mirada(5.0, 6.0, (1.0, 2.0)));
         let m = o.mirada().unwrap();
         assert_eq!((m.precios[T], m.indices[T]), (5.0, 400.25));

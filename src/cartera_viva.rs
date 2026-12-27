@@ -143,6 +143,7 @@ pub struct Configuracion<'a> {
     /// Cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, y ninguno más de estas veces la cuenta, de
     /// 0,05 a 1,2. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo mismo.
     pub en_uno: Option<f64>,
+    pub cada_precio: bool,
     /// La parte de la cuenta que se puede llevar ese salto, de 0,05 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
@@ -179,6 +180,7 @@ impl Default for Configuracion<'_> {
             cada_bolsa: None,
             cada_semana: None,
             en_uno: None,
+            cada_precio: false,
             pierde_bolsa: None,
             dolares_semana: None,
             delante_bolsa: false,
@@ -191,6 +193,10 @@ impl Default for Configuracion<'_> {
 }
 
 impl Configuracion<'_> {
+    fn por_precio(&self) -> Option<&DeSemana> {
+        (self.cada_precio && self.bolsa && self.en_uno.is_some()).then_some(self.semana?.as_ref())
+    }
+
     fn comprobar(&self) -> Resultado<bool> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
@@ -861,6 +867,7 @@ struct Objetivo {
     /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
     saltos: Mapa<f64>,
+    adelantado: bool,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
@@ -3142,6 +3149,7 @@ impl Motor {
         ahora: u64,
         libros: &Mapa<Cotizacion>,
         parada: bool,
+        adelanta: bool,
     ) -> Resultado<Vec<Pedido>> {
         let mut altas = Vec::new();
         if let Some(r) = &mut self.ronda {
@@ -3174,6 +3182,7 @@ impl Motor {
             }
             for m in r.segundo(ahora, libros, &mut self.distancias, parada) {
                 let (i, id) = clave(m);
+                let sin_cupo = |n| self.cupo.quedan(&r.nombres[i], n).abrir == 0;
                 match m {
                     Mandato::Preguntar { .. } | Mandato::Quitar { .. } => {
                         if let Some(v) = self.seguimiento.get_mut(&id) {
@@ -3184,6 +3193,7 @@ impl Motor {
                             }
                         }
                     }
+                    _ if adelanta && r.contratos.is_some_and(sin_cupo) => r.mesa.no_salio(i, id),
                     _ => {
                         self.registro.siguiente = self.registro.siguiente.max(id + 1);
                         match Pedido::de_mesa(&r.nombres[i], m, Some(r.filtros[i])) {
@@ -3448,7 +3458,8 @@ impl Motor {
             }
         }
         let parada = libros.is_empty() || self.revisar_abiertas() || self.contrastar_cuenta;
-        let mut salida = self.gestionar(ahora, libros, parada)?;
+        let adelanta = actual.is_some_and(|o| o.adelantado);
+        let mut salida = self.gestionar(ahora, libros, parada, adelanta)?;
         if self.registro.diario.liquidando {
             if let Some(c) = cuenta {
                 self.liquidar(ahora, c, reglas, &mut salida)?;
@@ -3717,7 +3728,8 @@ pub async fn ejecutar(
     let (b, bolsa) = if config.bolsa {
         let (mut b, mut bolsa) = b.en_dos()?;
         // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
-        if config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15) {
+        let rapido = config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15);
+        if rapido || config.por_precio().is_some() {
             let canal = bolsa.canal.insert(oido::Canal::default());
             canal.solo_senal = config.cada_semana != Some(1);
             if !canal.solo_senal {
@@ -3903,13 +3915,35 @@ async fn vigilar<B: Bolsa>(
     if privado.is_some() {
         lector.spawn(Arc::clone(&b).escuchar(tx));
     }
+    let por_precio = config.por_precio().and_then(|s| Some((s, b.canal()?)));
+    let mut aviso = abierta::Despertador::default();
     loop {
-        let tic = tokio::select! {
+        let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
+        let ahora = por_precio.map_or(0, |_| b.ahora());
+        let abierto = vivo.filter(|v| v.abierta() && v.mirado / HORA_MS == ahora / HORA_MS);
+        por_precio.inspect(|_| aviso.hora(ahora, abierto.is_some()));
+        let atiende = por_precio.zip(abierto);
+        let m = &mut memoria.bolsa.minutero;
+        if let Some(((sabe, canal), v)) = atiende {
+            aviso.prepara(canal, v, m, sabe);
+        }
+        let precio = async {
+            match atiende {
+                Some((_, v)) => aviso.precio(v, m, ahora).await,
+                None => None,
+            }
+        };
+        let (tic, por_el_precio) = tokio::select! {
             biased;
             Some(v) = avisos.recv() => { let _ = motor.aviso(prefijo, &v); continue; }
             Some(Ok(r)) = motor.auxiliares.join_next() => { motor.acuse_parada(r, b.ahora()); continue; }
-            instante = pulso.tick() => instante,
+            instante = pulso.tick() => (instante, false),
+            Some(()) = precio => (Instant::now(), true),
         };
+        let despierta = !sin_cuenta && atiende.is_some_and(|(_, v)| aviso.turno(v, b.ahora()));
+        if por_el_precio && !despierta {
+            continue;
+        }
         // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
         // cuesta entre un 3 y un 7 % de lo que se gana. En los primeros segundos, mientras toca decidir o hay algo en
         // camino, no se espera: cinco si se decide cada minuto, y los mismos en total si se decide más veces. El resto, pase
@@ -3931,7 +3965,7 @@ async fn vigilar<B: Bolsa>(
             _ => 0,
         };
         let tic = if cada == 1_000 { tic } else { Instant::now() };
-        if vuelta.is_some_and(|v| tic - v < Duration::from_millis(descanso)) {
+        if !despierta && vuelta.is_some_and(|v| tic - v < Duration::from_millis(descanso)) {
             continue;
         }
         vuelta = Some(tic);
@@ -4139,10 +4173,24 @@ async fn vigilar<B: Bolsa>(
                 eprintln!("reparto sin apuntar: {e}");
             }
         }
+        let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
+        let activo = por_precio.filter(|_| vivo.is_some_and(cerrada::Vivo::abierta));
+        let extra = despierta && !toca && confiable && vivo.is_some_and(|v| aviso.turno(v, ahora));
+        aviso.pendiente &= !despierta;
+        let mirada = mirada.or_else(|| activo.filter(|_| extra)?.1.mirada().map(Ok));
+        if let Some(c) = cuenta.as_ref().filter(|_| activo.is_some()) {
+            aviso.posiciones.clone_from(&c.posiciones);
+        }
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
         if let (Some(o), Some(mirada), Some(c)) = (&mut objetivo, mirada, &cuenta) {
             match mirada {
-                Ok(v) => o.al_minuto(&v, inicio, c, &reglas, &mut memoria.bolsa),
+                Ok(v) if aviso.libre() => {
+                    let t = if extra { ahora } else { inicio };
+                    o.al_minuto(&v, t, c, &reglas, &mut memoria.bolsa);
+                    o.adelantado = extra;
+                    activo.inspect(|_| aviso.decidio(extra));
+                }
+                Ok(_) => {}
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
         }
@@ -4486,7 +4534,7 @@ mod pruebas {
     fn cotiza(m: &mut Motor, ms: u64, precio: f64) -> Vec<Pedido> {
         let mut libros = libro(T + ms);
         libros.get_mut(S).unwrap().compra = precio;
-        m.gestionar(T + ms, &libros, false).unwrap()
+        m.gestionar(T + ms, &libros, false, false).unwrap()
     }
 
     fn unico(pedidos: Vec<Pedido>, metodo: Metodo) -> Pedido {
@@ -4678,7 +4726,7 @@ mod pruebas {
         for perdida in [false, true] {
             let (mut m, p) = cambio_en_vuelo();
             assert!(m
-                .gestionar(T + 6_100, &libro(T + 6_100), true)
+                .gestionar(T + 6_100, &libro(T + 6_100), true, false)
                 .unwrap()
                 .is_empty());
             if perdida {
@@ -6658,7 +6706,7 @@ mod pruebas {
         let mut turno = |t: u64| {
             let l = libro(t)[S];
             let libros = o.pesos.keys().map(|s| (s.clone(), l)).collect();
-            let salen = m.gestionar(t, &libros, false).unwrap();
+            let salen = m.gestionar(t, &libros, false, false).unwrap();
             assert!(salen.len() <= MAX_ENVIOS);
             for p in &salen {
                 m.respuesta(p, Ok(Respuesta::Rechazada(CRUZARIA)), t - T);

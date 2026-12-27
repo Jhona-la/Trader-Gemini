@@ -151,7 +151,7 @@ pub(super) struct Memoria {
     /// Lo que valía cada uno en cada minuto que se ha mirado, del más viejo al último.
     vistos: Vec<(u64, Mapa<f64>)>,
     /// Con la bolsa abierta, los dos últimos días de cada uno y de su acción.
-    minutero: Minutero,
+    pub(super) minutero: Minutero,
     /// De los que se llevan, si comprado y desde cuándo se ve.
     pub(super) desde: Mapa<(bool, u64)>,
 }
@@ -220,7 +220,7 @@ impl Default for Ajustes {
 }
 
 /// Lo que cambia de una hora a otra, según esté la bolsa.
-enum Regla {
+pub(super) enum Regla {
     Cerrada(regla::Foto),
     Abierta(bolsa_abierta::Dia, Arc<bolsa_abierta::Aprendido>),
 }
@@ -235,10 +235,10 @@ pub(super) struct Quieren {
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
-    regla: Regla,
+    pub(super) regla: Regla,
     ajustes: Ajustes,
     /// En el orden de la foto.
-    nombres: Vec<String>,
+    pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
 }

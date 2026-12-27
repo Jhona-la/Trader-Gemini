@@ -25,6 +25,7 @@
 //! TG_CARTERA_MUEVE=1 permite cambiar la misma orden GTX con PUT. Sin ella se sigue quitando y poniendo.
 //! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
 //! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_CADA_PRECIO=1 despierta el reparto entre decisiones, sólo con EN_UNO y la bolsa abierta.
 //! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
 //! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
@@ -153,6 +154,7 @@ fn arrancar() -> Result<(), String> {
         cada_bolsa,
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
