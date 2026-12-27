@@ -578,7 +578,11 @@ impl Bolsa for Simulada {
 
 fn iniciar() -> (Arc<Simulada>, Motor) {
     let b = Arc::new(Simulada::default());
-    b.plaza.lock().unwrap().posiciones.insert(A.into(), 1.0);
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.avanzar(T);
+        p.posiciones.insert(A.into(), 1.0);
+    }
     let mut m = motor();
     m.iniciar_paradas(b.as_ref(), true);
     (b, m)
