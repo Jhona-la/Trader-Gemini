@@ -347,7 +347,9 @@ impl Mesa {
                 // Quitarla porque ya no se quiere no gasta cupo. Cambiarla de sitio, sí
                 let vivida = (cupo.is_none() && !self.mueve)
                     || ahora_ms.saturating_sub(v.enviada_ms) >= VIDA_MS;
-                let sobra = matches!(quiere, Quiere::Fuera | Quiere::Soltar) && gana.is_none();
+                let sobra = matches!(quiere, Quiere::Fuera | Quiere::Soltar) && gana.is_none()
+                    // La que esperaba su ganancia, si ya se quiere otra cosa
+                    || v.ganando.is_some() && l.aparte.is_none();
                 let queda = queda || cierra && quiere == Quiere::Cruzar;
                 let puede_mover = (l.enviada_ms)
                     .is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms)
@@ -1293,6 +1295,34 @@ mod tests {
         m.parte(0, 7, 2.0, false);
         let v = m.segundo(2000, &libro(2000), &[f64::NAN], false);
         assert!(m.posicion(0) == 0.0 && v.is_empty(), "{v:?}");
+    }
+
+    /// El caso que debe fallar: sin cupo, querer salir y quedarse con la orden que esperaba ganar. Lo vio el revisor de GitHub.
+    #[test]
+    fn sin_cupo_la_que_esperaba_ganar_tambien_se_quita_para_salir() {
+        for mueve in [false, true] {
+            let mut m = una(2.0);
+            if mueve {
+                m.habilitar_movimientos();
+            }
+            m.quiero(0, 2.0);
+            m.gana(0, 0.03);
+            assert_eq!(m.segundo(0, &libro(0), &[f64::NAN], false).len(), 1);
+            m.parte(0, 7, 0.0, true);
+            m.quedan(vec![Quedan {
+                abrir: 0,
+                cerrar: 0,
+            }]);
+            m.quiero(0, 0.0);
+            let v = m.segundo(60_000, &libro(60_000), &[f64::NAN], false);
+            assert_eq!(v, [Mandato::Quitar { moneda: 0, id: 7 }]);
+            m.parte(0, 7, 0.0, false);
+            let v = m.segundo(121_000, &libro(121_000), &[f64::NAN], false);
+            assert!(
+                matches!(v[..], [Mandato::Poner { precio, solo_reduce: true, .. }] if precio == 101.0),
+                "{v:?}"
+            );
+        }
     }
 
     /// La cuenta cuenta las cosas antes que la orden. El caso que debe fallar: comprar otra vez lo que ella ya da por vendido,
