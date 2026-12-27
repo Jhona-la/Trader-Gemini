@@ -470,3 +470,150 @@ async fn comprobar_diario() {
     assert!(m.registro.diario.liquidando && m.seguimiento.is_empty());
     assert!(c.envios.is_empty() && red.try_recv().is_err());
 }
+
+// 6. Quitar «.chain(resueltas.values())» de coincide retira la ronda; quitar la condición de resueltas al
+// formar otra la forma con una cuenta de antes del llenado.
+#[test]
+fn un_llenado_mientras_se_lee_la_cuenta_ni_retira_ni_forma_ronda() {
+    let lleno = |m: &mut Motor| {
+        let p = primero(m);
+        let q = p.esperado.unwrap().1;
+        let r = Ok(Respuesta::Parte {
+            llenado: q,
+            sigue: false,
+        });
+        m.respuesta(&p, r, 0);
+        q
+    };
+    let vieja = cuenta(0.0, INICIO);
+    let mut m = motor();
+    let q = lleno(&mut m);
+    decide(&mut m, T + 1000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_some() && !m.contrastar_cuenta);
+    // La siguiente lectura ya salió después: si tampoco lo trae, hay que mirarlo todo
+    paso(&mut m, T + 2000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_none() && m.contrastar_cuenta);
+    // Sin ronda, la cuenta de antes del llenado no sirve para formar otra
+    let mut m = motor();
+    assert_eq!(lleno(&mut m), q);
+    m.ronda = None;
+    decide(&mut m, T + 1000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_none());
+    paso(&mut m, T + 2000, &cuenta(q, INICIO), Some(&objetivo()));
+    assert!(m.ronda.is_some_and(|r| r.mesa.posicion(0) == q));
+}
+
+// 7. Quitar «abiertas.retain» de confirmar adopta una orden que ya acabó, y retira la ronda.
+#[test]
+fn una_lista_de_abiertas_vieja_no_resucita_lo_resuelto() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    let nada = Ok(Respuesta::Parte {
+        llenado: 0.0,
+        sigue: false,
+    });
+    m.respuesta(&p, nada, 0);
+    let vieja = Abiertas::from([(p.id, S.into())]);
+    m.confirmar(&vieja, T).unwrap();
+    assert!(m.ronda.is_some() && m.registro.pendientes.is_empty());
+    m.resueltas.clear();
+    m.confirmar(&vieja, T).unwrap();
+    assert!(m.ronda.is_none() && m.registro.pendientes == vieja);
+}
+
+// 8. Poner «if self.ronda...is_none()» sin las paradas en gestionar deja la cuenta de contratos en cero.
+#[test]
+fn las_paradas_cuentan_en_el_cupo_aunque_no_haya_ronda() {
+    let mut m = motor();
+    m.protege = true;
+    for i in 0..40 {
+        let mut a = parada::Seguro::default();
+        a.vivas.insert(format!("p{i}"), (-90.0, T));
+        m.registro.diario.seguros.insert(format!("B{i:02}USDT"), a);
+    }
+    m.gestionar(T, &libro(T), false, None).unwrap();
+    assert_eq!(oido::abre(&m.comun).cupo.vivas[0].len(), 40);
+}
+
+// 9. Mandar línea a línea en reponer necesita una escritura del diario por orden: aquí el disco sólo da una.
+#[test]
+fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (b, mut red) = servidor().await;
+        let b = Arc::new(b);
+        let nombres = ["AUSDT", S, "CUSDT"].map(String::from);
+        let reglas: Mapa<Reglas> = nombres
+            .iter()
+            .map(|s| (s.clone(), reglas_prueba()))
+            .collect();
+        let mut o = objetivo();
+        o.pesos = nombres.iter().map(|s| (s.clone(), (0.1, 100.0))).collect();
+        let libros = |t: u64| -> Mapa<Cotizacion> {
+            let c = libro(t)[S];
+            nombres.iter().map(|s| (s.clone(), c)).collect()
+        };
+        let mut m = motor();
+        let ahora = b.ahora();
+        let altas = m
+            .decidir(Foto {
+                ahora,
+                cuenta: Some(&cuenta(0.0, INICIO)),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &libros(ahora),
+                referencia: Some((dia_utc(T), INICIO)),
+                confiable: true,
+            })
+            .unwrap();
+        assert_eq!(altas.len(), 3);
+        for p in &altas {
+            m.respuesta(
+                p,
+                Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: false,
+                }),
+                0,
+            );
+        }
+        let estado = ruta("juntas");
+        let mut c = camino(&b, &m, &estado);
+        let t = ahora + 30_000;
+        b.origen_utc.store(t, Relaxed);
+        c.libros = libros(b.ahora());
+        // El disco escribe una vez y se queda ocupado hasta el final del ensayo
+        let reponer = c.reponer(&mut m, vec![0, 1, 2], b.ahora());
+        let (libera, espera) = std::sync::mpsc::channel::<()>();
+        let mirar = async {
+            tokio::task::yield_now().await;
+            let ocupa = tokio::task::spawn_blocking(move || {
+                let _ = espera.recv_timeout(Duration::from_secs(4));
+            });
+            let mut salen = BTreeSet::new();
+            for _ in 0..3 {
+                let llamada = timeout(Duration::from_secs(2), red.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(llamada.linea.starts_with("POST "));
+                salen.insert(dato(&llamada.linea, "symbol=").to_owned());
+            }
+            assert_eq!(salen.len(), 3);
+            libera.send(()).unwrap();
+            ocupa.await.unwrap();
+        };
+        tokio::join!(reponer, mirar);
+        assert_eq!(
+            Registro::leer(&estado, "prueba".into())
+                .unwrap()
+                .pendientes
+                .len(),
+            3
+        );
+    });
+}
