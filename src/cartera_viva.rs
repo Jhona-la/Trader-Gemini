@@ -2368,27 +2368,43 @@ impl Testnet {
         Ok(cuerpo)
     }
 
-    /// El bot principal necesita la cuenta con dos lados por moneda y no lo pone él. Aquí se usa igual, y
-    /// así se queda.
+    // El modo afecta a toda la cuenta. Sólo se comprueba, también al despedirse.
     async fn dos_lados(&self) -> Resultado<()> {
-        let doble = |t: String| -> Resultado<bool> {
-            let v: Option<Value> = serde_json::from_str(&t).ok();
-            v.and_then(|v| v["dualSidePosition"].as_bool())
-                .ok_or_else(|| "modo de posición ilegible".into())
-        };
-        if doble(self.privada(MODO).await?)? {
-            return Ok(());
+        let v: Value = serde_json::from_str(&self.privada(MODO).await?)
+            .map_err(|_| "modo de posición ilegible")?;
+        if v["dualSidePosition"] != true {
+            return Err("la cuenta ya debe estar en modo de dos lados".into());
         }
-        if reparto::activo() {
-            return Err("la cuenta compartida ya debe estar en modo de dos lados".into());
+        Ok(())
+    }
+
+    /// La cuenta entera, las órdenes que esperan y las condicionales, de todas las monedas.
+    async fn fotos(&self) -> Resultado<[Value; 3]> {
+        self.datos(Dato::Hora).await?;
+        Ok([
+            self.filas_de(CUENTA).await?,
+            self.filas_de(ABIERTAS).await?,
+            self.filas_de(CONDICIONALES).await?,
+        ])
+    }
+
+    /// Una cuenta que se estrena tiene que estar vacía: lo que haya puesto otro no se adopta, aunque lleve su prefijo.
+    fn estreno(cuenta: &Value, ordenes: &Value, condicionales: &Value) -> Resultado<()> {
+        if cuenta["canTrade"] != true
+            || !filas(ordenes)?.is_empty()
+            || !filas(condicionales)?.is_empty()
+        {
+            return Err("cuenta sin permiso o con órdenes previas".into());
         }
-        let cambio = "dualSidePosition=true".to_owned();
-        self.leer(Peticion::privada(Metodo::Post, MODO, cambio)?)
-            .await?;
-        if !doble(self.privada(MODO).await?)? {
-            return Err("la cuenta sigue con un solo lado por moneda".into());
+        let posiciones = filas(&cuenta["positions"])?;
+        if posiciones.is_empty() {
+            return Err("cuenta sin detalle de posiciones".into());
         }
-        println!("MODO dos lados por moneda");
+        for fila in posiciones {
+            if fila["isolated"] != false || numero(&fila["positionAmt"])? != 0.0 {
+                return Err("hay margen aislado, desconocido o una posición previa".into());
+            }
+        }
         Ok(())
     }
 
@@ -3404,8 +3420,30 @@ pub async fn ejecutar(
     bloqueo
         .try_lock()
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
-    let retoma = config.estado.exists();
+    let retoma = config.estado.try_exists().map_err(|e| e.to_string())?;
     let registro = Registro::leer(config.estado, cuenta.clone())?;
+    let estado = config
+        .estado
+        .with_file_name(match config.estado.file_name() {
+            Some(n) => format!("bolsa_{}", n.to_string_lossy()),
+            None => return Err("el diario no tiene nombre".into()),
+        });
+    // Mirar la cuenta entera antes de separarla y antes de adoptar órdenes por prefijo.
+    let reanuda = config.bolsa && estado.try_exists().map_err(|e| e.to_string())?;
+    if !reparto::activo() && !retoma && !reanuda {
+        // La primera conexión puede tardar más de lo que el reloj admite: insiste medio minuto, como `llevar`.
+        let mut intentos = 0;
+        let [foto, abiertas, condicionales] = loop {
+            match b.fotos().await {
+                Ok(fotos) => break fotos,
+                Err(e) if intentos == 5 => return Err(e),
+                Err(e) => eprintln!("cuenta sin comprobar: {e}"),
+            }
+            intentos += 1;
+            tokio::time::sleep(RESPIRO).await;
+        };
+        Testnet::estreno(&foto, &abiertas, &condicionales)?;
+    }
     let (b, bolsa) = if config.bolsa {
         let (b, mut bolsa) = b.en_dos()?;
         // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
@@ -3429,12 +3467,6 @@ pub async fn ejecutar(
         return llevar(b, seis, registro, retoma, config).await;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
-    let estado = config
-        .estado
-        .with_file_name(match config.estado.file_name() {
-            Some(n) => format!("bolsa_{}", n.to_string_lossy()),
-            None => return Err("el diario no tiene nombre".into()),
-        });
     let ajustes = ajustes(&config)?;
     println!("BOLSA CADA {} s", ajustes.cada / 1_000);
     if ajustes.semana.is_some() {
@@ -3454,7 +3486,6 @@ pub async fn ejecutar(
         tamano: ajustes.veces,
         ..config
     };
-    let reanuda = estado.exists();
     let suyo = Registro::leer(&estado, cuenta)?;
     let aparte = async {
         let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
@@ -4126,6 +4157,28 @@ mod pruebas {
         assert_eq!(p.metodo, Metodo::Post);
         assert!(p.consulta.contains("type=LIMIT&timeInForce=GTX"));
         p
+    }
+
+    #[test]
+    fn estreno_no_adopta_posiciones_ni_ordenes_aunque_el_prefijo_coincida() {
+        let vacia = json!([]);
+        let mut foto = json!({"canTrade":true, "positions":[
+            {"symbol":S, "isolated":false, "positionAmt":"0"}]});
+        let limpia = |v: &Value| Testnet::estreno(v, &vacia, &vacia).is_ok();
+        assert!(limpia(&foto));
+        let vieja = json!([{"symbol":S,"clientOrderId":"seis-v1-7"}]);
+        assert!(Testnet::estreno(&foto, &vieja, &vacia).is_err());
+        assert!(Testnet::estreno(&foto, &vacia, &vieja).is_err());
+        foto["positions"][0]["positionAmt"] = json!("-0.01");
+        assert!(!limpia(&foto));
+        foto["positions"][0]["positionAmt"] = json!("0");
+        for aislado in [Value::Null, json!(true)] {
+            foto["positions"][0]["isolated"] = aislado;
+            assert!(!limpia(&foto));
+        }
+        foto["positions"][0]["isolated"] = json!(false);
+        foto["canTrade"] = json!(false);
+        assert!(!limpia(&foto));
     }
 
     #[test]
