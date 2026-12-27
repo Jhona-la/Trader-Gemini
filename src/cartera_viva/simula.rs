@@ -6,14 +6,16 @@
 //! Con TG_SIMULA_IDEAL=1 todo se llena al momento, a mitad del libro y gratis: lo que falta hasta ahí es lo que cuesta operar.
 //!
 //! Con TG_SIMULA_BOLSA=1 opera los contratos de bolsa que traiga la CARPETA, con la bolsa cerrada, y no pide modelos.
-//! Entiende TG_CARTERA_BOLSA_APRENDIDO, su huella, TG_CARTERA_BOLSA_CADA y TG_CARTERA_RECOGE, como el programa.
+//! Entiende TG_CARTERA_BOLSA_APRENDIDO, su huella, TG_CARTERA_BOLSA_CADA, TG_CARTERA_BOLSA_EN_UNO y TG_CARTERA_RECOGE, como
+//! el programa.
 //!
 //! Con TG_SIMULA_PAREJAS=N las N primeras monedas tienen además su otro contrato, con el mismo libro, y el de USDC cobra
 //! 4 puntos básicos más al día. TG_CARTERA_PAREJAS dice cuántas veces el capital se lleva en ellas.
 //!
 //! Con la bolsa abierta hace falta además minutos.bin [moneda][minuto][precio, índice], de f32, lo que valían el contrato y su
 //! acción al acabar cada minuto. `minutos` en eje.json dice cuándo empieza, dos días antes como poco. Lo aprendido va en
-//! TG_CARTERA_BOLSA_SEMANA.
+//! TG_CARTERA_BOLSA_SEMANA. Si además hay indice/HORA.bin [segundo][moneda], el índice de cada momento sale de ahí; si no, es
+//! el del último minuto acabado, y decidiendo varias veces por minuto llega viejo.
 //!
 //! Con TG_SIMULA_GOLPE=MS,PARTE, desde ese milisegundo todo vale esa parte de lo que valía. Con 0.9, un desplome del 10 %.
 //!
@@ -72,6 +74,8 @@ struct Estado {
     segundo: u64,
     hora: u64,
     libro: Option<Vec<f32>>,
+    /// El índice de cada segundo de esa hora, si se grabó.
+    indice: Option<Vec<f32>>,
     suma: Suma,
     /// Como los enseña `userTrades`: segundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
@@ -194,6 +198,7 @@ impl Grabada {
                 segundo: t0 / 1000,
                 hora: 0,
                 libro: None,
+                indice: None,
                 suma: Suma::default(),
                 tratos: Vec::new(),
             }),
@@ -246,9 +251,9 @@ impl Grabada {
             if hora != e.hora {
                 e.hora = hora;
                 let ruta = self.carpeta.join(format!("libro/{hora}.bin"));
-                e.libro = std::fs::read(ruta)
-                    .ok()
-                    .map(|b| numeros(&b, f32::from_le_bytes));
+                let lee = |ruta| Some(numeros(&std::fs::read(ruta).ok()?, f32::from_le_bytes));
+                e.libro = lee(ruta);
+                e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
                 if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
                     let n = self.propias * self.columnas;
                     let paso = 3_600_000 / (libro.len() / n) as u64;
@@ -382,6 +387,10 @@ fn dato<'a>(consulta: &'a str, clave: &str) -> Option<&'a str> {
 }
 
 impl Bolsa for Grabada {
+    async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+        tramos_simulados(self.monedas.iter().cloned(), 20, 1e9)
+    }
+
     fn ahora(&self) -> u64 {
         self.t0 + self.origen.elapsed().as_millis() as u64
     }
@@ -416,10 +425,16 @@ impl Bolsa for Grabada {
                     .collect()
             }
             Dato::Indices => {
+                let e = self.al_dia();
+                let ahora = instante(&e.indice, e.segundo, self.propias);
                 let acabado = self.ahora() / MINUTO_MS * MINUTO_MS - MINUTO_MS;
                 (self.monedas.iter().enumerate())
                     .filter_map(|(i, s)| {
-                        let vale = self.minuto(i, acabado, true)?;
+                        let visto = ahora.map(|x| x[self.de[i]]).filter(|x| x.is_finite());
+                        let vale = match visto {
+                            Some(x) => decimal(x),
+                            None => self.minuto(i, acabado, true)?,
+                        };
                         Some(json!({"symbol": s, "indexPrice": vale.to_string()}))
                     })
                     .collect()
@@ -536,7 +551,8 @@ impl Bolsa for Grabada {
         Ok(Cuenta {
             patrimonio: e.patrimonio(),
             posiciones: abiertas.map(|(s, p)| (s.clone(), p.0)).collect(),
-            dobles: false,
+            palancas: self.monedas.iter().map(|s| (s.clone(), 20)).collect(),
+            ..Default::default()
         })
     }
 
@@ -663,6 +679,16 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             sabe: sabe.clone(),
             semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
+            cada_semana: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_SEMANA_CADA", 60))).unwrap(),
+            en_uno: std::env::var("TG_CARTERA_BOLSA_EN_UNO")
+                .ok()
+                .map(|x| x.parse().unwrap()),
+            pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
+            delante: del_entorno("TG_CARTERA_BOLSA_DELANTE", 0) == 1,
+            contratos: std::env::var("TG_CARTERA_BOLSA_CONTRATOS")
+                .ok()
+                .map(|x| x.parse().unwrap()),
+            quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");

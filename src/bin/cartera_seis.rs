@@ -2,20 +2,36 @@
 //! manda las órdenes a Testnet.
 //!
 //! cartera_seis MODELOS --mirar
+//! cartera_seis --escuchar SEGUNDOS
 //! cartera_seis MODELOS ESTADO ALTO [PATRIMONIO]
-//! --mirar enseña lo que haría ahora mismo: sin claves, sin cuenta y sin órdenes.
+//! --mirar enseña lo que haría ahora mismo: sin claves, sin cuenta y sin órdenes. --escuchar oye los precios un rato y dice
+//! cuántos llegan y con cuánto retraso, también sin nada de eso.
 //! MODELOS es cartera_seis.bin; ESTADO, el diario del programa; ALTO, un archivo que no existe: cuando
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
-//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo.
+//! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo:
+//! hasta 10 con TG_CARTERA_BOLSA_EN_UNO.
 //! TG_CARTERA_BOLSA_APRENDIDO es el archivo con lo aprendido de los cierres pasados (PREREGISTRO_APRENDER_CON_SITIOS.md) y
 //! TG_CARTERA_BOLSA_APRENDIDO_SHA256 su huella: si no es ésa, o si falta una de las dos, no arranca. Sin ninguna, van
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
 //! TG_CARTERA_BOLSA_SEMANA y TG_CARTERA_BOLSA_SEMANA_SHA256, lo mismo con lo aprendido de los días de entre semana
 //! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
+//! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió. Con
+//! 1, 5 o 10, los precios se escuchan en cuanto salen en vez de preguntarse.
+//! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
+//! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
+//! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
+//! TG_CARTERA_BOLSA_DELANTE=1: entre semana, las órdenes de bolsa se ponen un escalón por delante del mejor precio si hay sitio
+//! (PREREGISTRO_UN_ESCALON_POR_DELANTE.md).
+//! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
+//! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 33, 28 o 25 según se decida cada 60, 15
+//! o 5 segundos (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
+//! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
+//! se parten o se juntan esos días.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
 //! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un
@@ -24,7 +40,9 @@
 //! mirar, sólo pide las nuevas. Sin ella se baja todo cada vez, siete u ocho minutos.
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
-use quantum_engine::cartera_viva::{aprendido, de_semana, ejecutar, mirar, Configuracion, TESTNET};
+use quantum_engine::cartera_viva::{
+    aprendido, de_semana, ejecutar, escuchar, mirar, Configuracion, TESTNET,
+};
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
 use strategy_core::cartera_seis::Seis;
@@ -57,6 +75,12 @@ fn numero<T: std::str::FromStr>(clave: &str) -> Result<Option<T>, String> {
 
 fn arrancar() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [orden, segundos] = args.as_slice() {
+        if orden == "--escuchar" {
+            let segundos = segundos.parse().map_err(|_| "¿cuántos segundos?")?;
+            return motor()?.block_on(escuchar(segundos));
+        }
+    }
     let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     let parejas = numero("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
     let pide = |clave| std::env::var_os(clave).filter(|_| bolsa);
@@ -69,6 +93,7 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_SEMANA_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
+    let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
     let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
     let velas = velas.as_deref().map(Path::new);
     if let [modelos, orden] = args.as_slice() {
@@ -120,6 +145,12 @@ fn arrancar() -> Result<(), String> {
         aprendido: sabe.as_ref(),
         semana: semana.as_ref(),
         cada_bolsa,
+        cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
+        en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
+        delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
+        contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
+        quita_bolsa: quita.as_deref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,
