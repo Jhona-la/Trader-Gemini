@@ -366,6 +366,7 @@ pub(super) struct Despertador<'a> {
     lados: Mapa<f64>,
     pub(super) posiciones: Mapa<f64>,
     pub(super) pendiente: bool,
+    pub(super) causa: Option<Instant>,
     fue_extra: bool,
     anterior: Option<Instant>,
     hora: Option<u64>,
@@ -439,7 +440,9 @@ impl<'a> Despertador<'a> {
             let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
             self.tiempos.push(llego.elapsed().as_micros() as u32);
             let admite = !self.fue_extra || self.libre();
-            self.pendiente = self.cruza(&s, nota) && admite || self.pendiente;
+            if self.cruza(&s, nota) && admite && !self.pendiente {
+                (self.causa, self.pendiente) = (Some(llego), true);
+            }
         }
         Some(())
     }

@@ -534,7 +534,7 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
     let mut r = Ronda::nueva(&objetivo, &cuenta, &reglas, 100, 1.0).unwrap();
     r.contratos = Some(1);
     m.ronda = Some(r);
-    m.gestionar(T + 60_000, &Mapa::new(), true).unwrap();
+    m.gestionar(T + 60_000, &Mapa::new(), true, None).unwrap();
     assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, 87);
     assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).cerrar, 112);
 
@@ -563,7 +563,7 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
             m.acuse_parada(fin.unwrap(), ahora);
         }
         assert_eq!(b.plaza.lock().unwrap().vivas().len(), vivas);
-        m.gestionar(ahora, &Mapa::new(), true).unwrap();
+        m.gestionar(ahora, &Mapa::new(), true, None).unwrap();
         assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, quedan);
     }
 }

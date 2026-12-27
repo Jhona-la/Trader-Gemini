@@ -45,12 +45,12 @@ async fn corte_de_cuenta_con_put_en_vuelo_se_resuelve_por_id() {
     responder(&b, CUENTA, red("0.15", "1000"));
     b.cuenta(false).await.unwrap();
     *oido::abre(&b.canal().unwrap().privada) = Default::default();
-    responder(&b, CUENTA, red("0.35", "1000"));
+    responder(&b, BREVE, red("0.35", "1000"));
     let c = b.cuenta(false).await.unwrap();
-    m.conciliar(&b, &c, Instant::now()).await;
+    assert!(m.por_conciliar(&c).is_empty());
     assert!(m.seguimiento[&7].en_vuelo);
     m.respuesta(&p, Err("se perdió el acuse".into()), 6200);
-    let q = unico(m.programar(T + 7000, vec![]), Metodo::Get);
+    let q = unico(m.programar(T + 7000, vec![], true), Metodo::Get);
     assert!(q.consulta.contains("origClientOrderId=seis-v1-7"));
     m.respuesta(&q, acuse(&q, "PARTIALLY_FILLED", 100.25, 0.65, 0.35), 7150);
     assert!((m.ronda.as_ref().unwrap().mesa.posicion(0) - c.posiciones[S]).abs() < 1e-9);
@@ -166,7 +166,7 @@ fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
         0,
     );
     m.seguimiento.get_mut(&p.id).unwrap().quitar = true;
-    let quitar = m.programar(T + 1, vec![]).remove(0);
+    let quitar = m.programar(T + 1, vec![], true).remove(0);
     assert_eq!(quitar.metodo, Metodo::Delete);
     assert!(m
         .aviso(
@@ -174,7 +174,7 @@ fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
             &orden(T + 2, "PARTIALLY_FILLED", "0.25")
         )
         .is_some());
-    assert!(m.programar(T + 3, vec![]).is_empty());
+    assert!(m.programar(T + 3, vec![], true).is_empty());
     let lleno = orden(T + 4, "FILLED", "0.75");
     assert!(m.aviso(oido::PREFIJO_BOLSA, &lleno).is_some());
     m.respuesta(&quitar, Err("respuesta perdida".into()), 5);
@@ -182,6 +182,28 @@ fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
     assert!(m.registro.pendientes.is_empty() && m.seguimiento.is_empty());
     assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
     assert!(paso(&mut m, T + 10_000, &cuenta(0.75, INICIO), Some(&objetivo())).is_empty());
+}
+
+#[test]
+fn el_aviso_de_retirada_solo_libera_la_linea_una_vez() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "NEW", 100.0, 0.75, 0.0), 0);
+    m.seguimiento.get_mut(&p.id).unwrap().quitar = true;
+    let quitar = unico(m.programar(T + 6000, vec![], true), Metodo::Delete);
+    let fin = orden(T + 6005, "CANCELED", "0.15");
+    assert_eq!(m.aviso(oido::PREFIJO_BOLSA, &fin), Some(Some(0)));
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &fin).is_none());
+    let t = T + 6005;
+    let lote = m.gestionar(t, &libro(t), false, Some(0)).unwrap();
+    assert_eq!(lote.len(), 1);
+    assert_eq!(lote[0].esperado, Some((Lado::Compra, 0.6)));
+    m.respuesta(&quitar, acuse(&quitar, "CANCELED", 100.0, 0.75, 0.15), 6010);
+    assert_eq!(m.registro.pendientes, Abiertas::from([(8, S.into())]));
+    assert!(m
+        .gestionar(t, &libro(t), false, Some(0))
+        .unwrap()
+        .is_empty());
 }
 
 fn plaza() -> Testnet {
@@ -220,9 +242,9 @@ fn red(q: &str, saldo: &str) -> Resultado<String> {
         json!({"assets":[{"asset":"USDT","walletBalance":saldo,"unrealizedProfit":"0"}],
     "totalInitialMargin":"17","totalMaintMargin":"2",
     "positions":[{"symbol":S,"positionSide":"LONG","positionAmt":q,"unrealizedProfit":"0",
-        "initialMargin":"1","leverage":"5","maxNotional":"1200"},
+        "initialMargin":"1","leverage":"5","maxNotional":"1200","notional":"35"},
         {"symbol":"FIJAUSDT","positionSide":"SHORT","positionAmt":"-2",
-        "unrealizedProfit":"0","initialMargin":"3","leverage":"5"}]})
+        "unrealizedProfit":"0","initialMargin":"3","leverage":"5","notional":"-200"}]})
         .to_string(),
     )
 }
@@ -230,12 +252,12 @@ fn red(q: &str, saldo: &str) -> Resultado<String> {
 #[tokio::test(start_paused = true)]
 async fn cuatro_segundos_sin_cuenta_no_se_recompra_lo_que_ya_entro() {
     let b = plaza();
-    let foto = |q| {
+    let foto = |q, ruta| {
         let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
         v["positions"].as_array_mut().unwrap().truncate(1);
-        responder(&b, CUENTA, Ok(v.to_string()));
+        responder(&b, ruta, Ok(v.to_string()));
     };
-    foto("0");
+    foto("0", CUENTA);
     let anterior = b.cuenta(false).await.unwrap();
     // La orden 7 se llenó al terminar la ronda. Su ACCOUNT_UPDATE no llegó.
     let mut m = motor();
@@ -243,7 +265,7 @@ async fn cuatro_segundos_sin_cuenta_no_se_recompra_lo_que_ya_entro() {
     m.respuesta(&p, acuse(&p, "FILLED", 100.0, 0.75, 0.75), 10);
     assert!(m.registro.pendientes.is_empty());
     advance(Duration::from_secs(4)).await;
-    foto("0.75");
+    foto("0.75", BREVE);
     let actual = b.cuenta(false).await.unwrap();
     // Una ronda nueva sólo conoce la posición de la foto. La vieja sí produce la compra doble.
     let decide = |c: &Cuenta| {
@@ -403,7 +425,7 @@ async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red(
         assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 998.5);
     }
     advance(Duration::from_secs(1)).await;
-    responder(&b, CUENTA, red("0.5", "990"));
+    responder(&b, BREVE, red("0.5", "990"));
     let nueva = b.cuenta(false).await.unwrap();
     assert_eq!((nueva.posiciones[S], nueva.patrimonio), (0.5, 990.0));
     let leida = b.cuenta(false).await.unwrap();
@@ -447,17 +469,17 @@ async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
         }),
         0,
     );
-    let quieta = |q| {
+    let quieta = |q, ruta| {
         let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
         v["positions"].as_array_mut().unwrap().truncate(1);
-        responder(&b, CUENTA, Ok(v.to_string()));
+        responder(&b, ruta, Ok(v.to_string()));
     };
-    quieta("0");
+    quieta("0", CUENTA);
     assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
     assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
     // Entra la compra, sin aviso ni desconexión. Aún faltan 20 s para el contraste periódico.
     advance(Duration::from_secs(10)).await;
-    quieta("0.75");
+    quieta("0.75", BREVE);
     responder(
         &b,
         ORDEN,
@@ -473,8 +495,8 @@ async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
         Some(&0.75),
         "se creyó la cuenta muda"
     );
-    m.conciliar(&b, &al_dia, Instant::now() - Duration::from_secs(10))
-        .await;
+    let consulta = unico(m.por_conciliar(&al_dia), Metodo::Get);
+    m.respuesta(&consulta, b.orden(&consulta).await, 10_000);
     assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
     assert!(m.registro.pendientes.is_empty());
     assert!(paso(&mut m, T + 10_000, &al_dia, Some(&objetivo())).is_empty());
@@ -484,8 +506,8 @@ async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
 async fn sin_canal_se_consultan_ambas_cosas_en_cada_vuelta() {
     let mut b = plaza();
     b.canal = None;
-    for saldo in ["1000", "999"] {
-        responder(&b, CUENTA, red("0", saldo));
+    for (ruta, saldo) in [(CUENTA, "1000"), (BREVE, "999")] {
+        responder(&b, ruta, red("0", saldo));
         responder(&b, LIBROS, Ok("[]".into()));
         assert_eq!(
             b.cuenta(false).await.unwrap().patrimonio,
@@ -506,7 +528,7 @@ async fn un_corte_o_un_contraste_obligatorio_no_admiten_cache() {
     let privada = &b.canal().unwrap().privada;
     *oido::abre(privada) = Default::default();
     oido::abre(privada).latido();
-    responder(&b, CUENTA, red("0.75", "999"));
+    responder(&b, BREVE, red("0.75", "999"));
     let c = b.cuenta(false).await.unwrap();
     assert_eq!(c.posiciones[S], 0.75);
 }
@@ -535,9 +557,9 @@ async fn un_cambio_durante_la_lectura_impide_instalar_una_foto_anterior() {
         "a":{"m":"ORDER","B":[],"P":[{"s":S,"ps":"LONG","pa":"0.75","up":"0"}]}});
     b.actualizar(&cambio).unwrap();
     let anterior = red("0", "1000").unwrap();
-    let c = leer_cuenta(&anterior, &ReservaSeis::default()).unwrap();
+    let c = leer_cuenta(&anterior, &ReservaSeis::default(), false).unwrap();
     assert!(oido::abre(privada).comparar(&c, &anterior, true).is_err());
-    responder(&b, CUENTA, red("0.75", "999"));
+    responder(&b, BREVE, red("0.75", "999"));
     let c = b.cuenta(false).await.unwrap();
     assert_eq!((c.posiciones[S], c.patrimonio), (0.75, 999.0));
 }
@@ -555,7 +577,7 @@ async fn no_se_pierde_un_lado_al_cerrar_el_otro_ni_se_inventa_cero() {
     v["E"] = (T + 2).into();
     v["a"]["P"][0]["pa"] = "NaN".into();
     assert!(b.actualizar(&v).is_err());
-    responder(&b, CUENTA, Err("red caída".into()));
+    responder(&b, BREVE, Err("red caída".into()));
     assert!(b.cuenta(false).await.is_err());
 }
 
@@ -580,7 +602,7 @@ fn los_pendientes_del_turno_anterior_ocupan_su_sitio_hasta_que_acaben() {
     m.ronda = Some(r);
     let turno = |m: &mut Motor, t| {
         let libros = o.pesos.keys().map(|s| (s.clone(), libro(t)[S])).collect();
-        let salen = m.gestionar(t, &libros, false).unwrap();
+        let salen = m.gestionar(t, &libros, false, None).unwrap();
         for p in &salen {
             assert_eq!(p.metodo, Metodo::Post);
             m.respuesta(
@@ -669,8 +691,8 @@ async fn en_las_monedas_se_aplica_el_contrato_de_cada_pata_al_aviso_de_cuenta() 
 async fn los_ritmos_anteriores_solo_escuchan_la_senal() {
     let mut b = plaza();
     b.canal.as_mut().unwrap().solo_senal = true;
-    for saldo in ["1000", "990"] {
-        responder(&b, CUENTA, red("0", saldo));
+    for (ruta, saldo) in [(CUENTA, "1000"), (BREVE, "990")] {
+        responder(&b, ruta, red("0", saldo));
         assert_eq!(
             b.cuenta(false).await.unwrap().patrimonio,
             saldo.parse::<f64>().unwrap()
@@ -849,56 +871,53 @@ fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
     );
 }
 
-// Quitar la reserva del último turno de cierre da 20 en el primer ciclo.
+// Rojo quitando «q.cerrar > 1» de Cupo::reservar: entra el 48 y ninguno guarda sitio para salir.
 #[test]
-fn con_veintiocho_de_bolsa_seis_reparte_y_respeta_lo_ya_gastado() {
+fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     let (mut a, mut b) = dos_motores(None);
     let c = cuenta(0.0, 50.0);
     let nombres: Vec<_> = (0..48).map(|i| format!("C{i:02}")).collect();
     let metas: Vec<_> = nombres.iter().map(|s| (s.as_str(), 0.1)).collect();
-    let turno = |m: &mut Motor, t, grupo: &[(&str, f64)]| {
-        m.ronda = None;
-        let pedidos = decidir_en(m, t, &c, grupo);
+    let sigue = |llenado, sigue| Ok(Respuesta::Parte { llenado, sigue });
+    let turno = |m: &mut Motor, ms, grupo: &[(&str, f64)]| {
+        let mut pedidos = decidir_en(m, T + ms, &c, grupo);
+        pedidos.retain(|p| p.metodo == Metodo::Post);
         for p in &pedidos {
-            m.respuesta(
-                p,
-                Ok(Respuesta::Parte {
-                    llenado: 0.0,
-                    sigue: false,
-                }),
-                t - T,
-            );
+            m.respuesta(p, sigue(0.0, true), ms);
         }
-        pedidos.len()
+        pedidos
     };
     let (bolsa, seis) = metas.split_at(28);
-    assert_eq!(turno(&mut b, T, bolsa), 16);
-    assert_eq!(turno(&mut b, T + 1, &bolsa[16..]), 12);
-    assert_eq!(turno(&mut a, T + 2, seis), 16);
-    assert_eq!(turno(&mut a, T + 3, &seis[16..]), 3);
-    assert_eq!(turno(&mut a, T + 4, &seis[19..]), 0);
+    let primeras = turno(&mut b, 0, bolsa);
+    assert_eq!(primeras.len(), 16);
+    assert_eq!(turno(&mut b, 1_000, bolsa).len(), 12);
+    for (ms, salen) in [(2_000, 16), (3_000, 3), (4_000, 0)] {
+        assert_eq!(turno(&mut a, ms, seis).len(), salen);
+    }
+    // La que se quita deja de contar, y entra el que faltaba
+    let p = &primeras[0];
+    let baja = Pedido::seguimiento(&p.simbolo, p.id, true);
+    b.respuesta(&baja, sigue(0.0, false), 4_500);
+    assert_eq!(turno(&mut a, 5_000, seis).len(), 1);
+
+    let mut cupo = cupo::Cupo::default();
+    cupo.mira(T, 0, nombres[..47].iter());
+    cupo.reservar("C46", false).unwrap();
+    assert!(cupo.reservar("C46", false).is_none());
+    // Cerrar se puede siempre: Binance también lo deja
+    for _ in 0..9 {
+        cupo.reservar("C46", true).unwrap();
+    }
+    assert_eq!(cupo.quedan("C46", 1).cerrar, 0);
+    let mut cupo = cupo::Cupo::default();
+    cupo.mira(T, 0, nombres[..40].iter());
+    for _ in 0..5 {
+        cupo.reservar("C00", false).unwrap();
+    }
+    let otro = cupo.quedan("otro", 1).abrir;
+    assert_eq!(otro, 0, "el 41 rebajaría a cuatro las cinco del primero");
+
     let fin = T + cupo::CICLO_MS;
-    assert_eq!(turno(&mut a, fin, &seis[19..]), 1);
-    let mut comun = oido::abre(&a.comun);
-    let cupo = &mut comun.cupo;
-    assert_eq!(cupo.quedan("C47", 53).cerrar, 0);
-    for _ in 0..4 {
-        cupo.reservar("C47", false).unwrap();
-    }
-    for s in &nombres[..39] {
-        cupo.reservar(s, false).unwrap();
-    }
-    assert_eq!(cupo.quedan("C47", 1).cerrar, 2);
-    assert!(cupo.reservar("C47", false).is_none());
-    cupo.reservar("C47", true).unwrap();
-    cupo.reservar("C47", true).unwrap();
-    assert!(cupo.reservar("C47", true).is_none());
-    assert_eq!(
-        cupo.quedan("otro", 1).abrir,
-        0,
-        "el contrato 41 rebajaría a cuatro las cinco altas de C47"
-    );
-    drop(comun);
     // En el primer pulso de Seis siguen contando las vivas de Bolsa del ciclo anterior.
     let (mut a, mut b) = dos_motores(None);
     let vivos = decidir_en(&mut b, fin - 1, &c, &bolsa[..16]);
@@ -919,7 +938,7 @@ fn con_marca(t: u64, marca: f64, meta: f64, mercado: bool) -> (Motor, Vec<Pedido
     }
     m.ronda = Some(ronda);
     oido::abre(&m.comun).marcas.insert(S.into(), (t, marca));
-    let pedidos = m.gestionar(T, &libro(T), false, false).unwrap();
+    let pedidos = m.gestionar(T, &libro(T), false, None).unwrap();
     (m, pedidos)
 }
 
@@ -958,15 +977,29 @@ fn las_bandas_miran_el_lado_y_la_hora_de_la_marca() {
         .all(|p| p.metodo != Metodo::Put));
 }
 
-// Quitar la comprobación de cantidad por marca admite 4,95 aunque el libro diga 5.
+// Rojo quitando «cabe * precio >= f.min_notional» o la comparación sin tope: con la marca a 96 son 4,99, aunque el libro diga 5,2.
 #[test]
 fn el_mercado_mide_el_lote_final_con_la_marca_de_la_decision() {
-    assert!(con_marca(T, 99.0, 0.05, true).1.is_empty());
-    for (marca, q) in [(100.0, 0.05), (103.0, 0.049)] {
-        let (_, p) = con_marca(T, marca, q, true);
-        assert_eq!(p.len(), 1);
-        assert!(p[0].consulta.contains("type=MARKET"));
-        assert_eq!(p[0].esperado, Some((Lado::Compra, q)));
+    assert!(con_marca(T, 96.0, 0.052, true).1.is_empty());
+    let (_, p) = con_marca(T, 100.0, 0.052, true);
+    assert_eq!(p.len(), 1);
+    assert!(p[0].consulta.contains("type=MARKET"));
+    assert_eq!(p[0].esperado, Some((Lado::Compra, 0.052)));
+}
+
+// Rojo quitando el paso libre de lo que cierra sin precio de marca.
+#[test]
+fn sin_precio_de_marca_no_se_abre_pero_se_cierra() {
+    for (lleva, meta, salen) in [(0.0, 1.0, 0), (1.0, 0.0, 1)] {
+        let (mut m, _) = dos_motores(Some(14.0));
+        let ficha = contrato(S, "0.001", "0.001", "0");
+        let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+        let mut ronda = Ronda::nueva(&objetivo(), &cuenta(lleva, INICIO), &reglas, 7, 1.0).unwrap();
+        ronda.mesa.quiero(0, meta);
+        m.ronda = Some(ronda);
+        let p = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(p.len(), salen, "{lleva} {meta}");
+        assert!(p.iter().all(Pedido::no_abre));
     }
 }
 
@@ -992,7 +1025,7 @@ async fn el_desfase_corrige_una_vez_y_solo_reintenta_con_precio_vigente() {
         m.respuesta(&p, r, 0);
         let t = T + 1000;
         let libro = libro(if vigente { t } else { t - 5001 });
-        let v = m.gestionar(t, &libro, false, false).unwrap();
+        let v = m.gestionar(t, &libro, false, None).unwrap();
         assert_eq!(v.len(), usize::from(vigente));
         if vigente {
             assert_ne!(v[0].id, p.id);

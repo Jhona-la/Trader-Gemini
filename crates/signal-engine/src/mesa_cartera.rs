@@ -278,10 +278,18 @@ impl Mesa {
         notas: &[f64],
         freno: bool,
     ) -> Vec<Mandato> {
+        self.tramitar(ahora_ms, freno, |i| Some((*libros.get(i)?, *notas.get(i)?)))
+    }
+
+    /// Sólo avanzan las líneas a las que se entrega un precio.
+    pub fn tramitar<F>(&mut self, ahora_ms: u64, freno: bool, precio: F) -> Vec<Mandato>
+    where
+        F: Fn(usize) -> Option<(Cotizacion, f64)>,
+    {
         let mut salida = Vec::new();
         let ya_llevaba = VENTANA_MS.saturating_sub(self.ventana_ms);
         for (moneda, l) in self.lineas.iter_mut().enumerate() {
-            let (Some(&libro), Some(&nota)) = (libros.get(moneda), notas.get(moneda)) else {
+            let Some((libro, nota)) = precio(moneda) else {
                 continue;
             };
             let regla = self.reglas[moneda];

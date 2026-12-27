@@ -619,7 +619,7 @@ impl Testnet {
 }
 
 impl Motor {
-    pub(super) fn aviso(&mut self, prefijo: &str, v: &Value) -> Option<()> {
+    pub(super) fn aviso(&mut self, prefijo: &str, v: &Value) -> Option<Option<usize>> {
         let o = &v["o"];
         let id = o["c"].as_str()?.strip_prefix(prefijo)?.parse().ok()?;
         let t = marca(v)?;
@@ -639,20 +639,22 @@ impl Motor {
         }
         (p.marca, p.llenado, p.nativo) = (t, a.executed_qty, a.order_id);
         self.seguidas.remove(s);
+        let mut reponer = None;
         self.contrastar_cuenta |= self.ronda.is_none() && p.llenado > 0.0;
         if let Some(r) = &mut self.ronda {
             if let Ok(i) = r.nombres.binary_search(s) {
                 r.mesa.parte(i, id, p.llenado, a.is_active());
+                reponer = (p.quitar && p.en_vuelo && !a.is_active()).then_some(i);
             }
         }
         if !a.is_active() {
             self.olvidar(id);
         }
-        Some(())
+        Some(reponer)
     }
-    pub(super) async fn conciliar(&mut self, b: &impl Bolsa, c: &Cuenta, origen: Instant) {
-        let Some(r) = &self.ronda else { return };
+    pub(super) fn por_conciliar(&self, c: &Cuenta) -> Vec<Pedido> {
         let faltan = self.registro.pendientes.iter().filter_map(|(&id, s)| {
+            let r = self.ronda.as_ref()?;
             let i = r.nombres.binary_search(s).ok()?;
             let v = &self.seguimiento[&id];
             let q = c.posiciones.get(s).copied().unwrap_or_default();
@@ -660,12 +662,7 @@ impl Motor {
             (duda && !v.en_vuelo && v.paso == Paso::Esperar)
                 .then(|| Pedido::seguimiento(s, id, false))
         });
-        let pedidos: Vec<_> = faltan.take(MAX_ENVIOS).collect();
-        let leer = pedidos.iter().map(|p| b.orden(p));
-        let respuestas = futures_util::future::join_all(leer).await;
-        for (p, a) in pedidos.iter().zip(respuestas) {
-            self.respuesta(p, a, origen.elapsed().as_millis() as u64);
-        }
+        faltan.take(MAX_ENVIOS).collect()
     }
 }
 
