@@ -1212,6 +1212,19 @@ async fn de_binance(
 
 // --- Decisiones puras. Una pérdida observada queda enclavada aunque el saldo rebote. ---
 
+fn espera_bolsa(bolsa: bool, valor: Option<&str>) -> Option<u64> {
+    let valor = valor.filter(|_| bolsa);
+    let n = valor?.parse::<u64>().ok()?;
+    (15..=240).contains(&n).then(|| n * MINUTO_MS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Vuelta {
+    Cerrando,
+    Desde(u64),
+    Usada,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Diario {
     #[serde(default, skip_serializing_if = "Mapa::is_empty")]
@@ -1220,6 +1233,8 @@ struct Diario {
     inicio: Option<f64>,
     frenada: bool,
     liquidando: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vuelta: Option<Vuelta>,
 }
 
 /// Lo que queda del capital del día cuando salta el freno: cae un 5 % por cada vez el tamaño y nunca más del 10 %.
@@ -1248,6 +1263,7 @@ impl Diario {
             self.dia = Some(dia);
             self.inicio = None;
             self.frenada = false;
+            self.vuelta = None;
             // Si quedan cierres de ayer se terminan antes de poder reabrir.
         }
         if self.inicio.is_none() {
@@ -3061,6 +3077,7 @@ impl Comun {
 }
 
 struct Motor {
+    espera: Option<u64>,
     protege: bool,
     auxiliares: JoinSet<parada::Acuse>,
     registro: Registro,
@@ -3103,6 +3120,7 @@ impl Motor {
             })
             .collect();
         Self {
+            espera: None,
             registro,
             seguimiento,
             ronda: None,
@@ -3564,6 +3582,17 @@ impl Motor {
         cuenta.is_some_and(|c| c.posiciones.is_empty()) && self.seguimiento.is_empty()
     }
 
+    fn impedir_vuelta(&mut self) {
+        let d = &mut self.registro.diario;
+        d.frenada |= self.espera.is_some() || d.vuelta.is_some();
+        d.vuelta = None;
+    }
+
+    fn toca_volver(&self, ahora: u64) -> bool {
+        matches!((self.espera, self.registro.diario.vuelta),
+            (Some(n), Some(Vuelta::Desde(t))) if dia_utc(t) == dia_utc(ahora) && ahora.saturating_sub(t) >= n)
+    }
+
     fn decidir(&mut self, foto: Foto<'_>) -> Resultado<Vec<Pedido>> {
         let Foto {
             ahora,
@@ -3592,9 +3621,15 @@ impl Motor {
             self.castigo.insert(s, (desde, hasta));
         }
         let mut permite = false;
+        let al_dia = confiable && !self.contrastar_cuenta && self.registro.pendientes.is_empty();
+        let libre = self.espera.is_some() && al_dia && self.a_cero(cuenta) && self.limpia();
+        if !libre && matches!(self.registro.diario.vuelta, Some(Vuelta::Desde(_))) {
+            self.registro.diario.vuelta = Some(Vuelta::Cerrando);
+        }
         if let Some(c) = cuenta {
             if self.a_cero(cuenta) {
-                self.registro.diario.liquidando = false;
+                let d = &mut self.registro.diario;
+                d.liquidando = self.espera.is_some() && !libre && (d.frenada || d.liquidando);
             }
             self.registro.diario.liquidando |= c.dobles;
             // Al arrancar, lo que haya de más en la cuenta sube el listón del día. Si no, con un ingreso, o al pasar a
@@ -3609,6 +3644,7 @@ impl Motor {
                 .filter(|(d, _)| *d < dia)
                 .map(|(_, x)| x);
             let queda = queda(self.tamano);
+            let nueva = !self.registro.diario.frenada || self.registro.diario.dia != Some(dia);
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
             if c.solo_cierre {
@@ -3617,6 +3653,27 @@ impl Motor {
             }
             if self.registro.diario.frenada && !c.posiciones.is_empty() {
                 self.registro.diario.liquidando = true;
+            }
+            let vuelve = self.toca_volver(ahora);
+            let d = &mut self.registro.diario;
+            if self.espera.is_some() && d.frenada && d.dia == Some(dia) {
+                if c.solo_cierre || c.dobles || c.patrimonio <= 0.0 || !c.patrimonio.is_finite() {
+                    d.vuelta = None;
+                } else if vuelve {
+                    d.inicio = Some(c.patrimonio);
+                    d.vuelta = Some(Vuelta::Usada);
+                    d.frenada = false;
+                    d.liquidando = false;
+                    permite = true;
+                } else {
+                    if nueva {
+                        println!("BOLSA FRENO {ahora} patrimonio={:.4}", c.patrimonio);
+                        d.vuelta.get_or_insert(Vuelta::Cerrando);
+                    }
+                    if libre && d.vuelta == Some(Vuelta::Cerrando) {
+                        d.vuelta = Some(Vuelta::Desde(ahora));
+                    }
+                }
             }
         }
         let actual = objetivo.filter(|o| o.vale(ahora));
@@ -4145,6 +4202,8 @@ async fn vigilar<B: Bolsa>(
         motor.comun = b.comun();
     }
     motor.indice = usize::from(receta.es_bolsa());
+    let minutos = std::env::var("TG_CARTERA_BOLSA_VUELVE").ok();
+    motor.espera = espera_bolsa(receta.es_bolsa(), minutos.as_deref());
     motor.iniciar_paradas(b.as_ref(), receta.es_bolsa());
     let mut reloj = Reloj {
         periodo: periodo(receta.es_bolsa()),
@@ -4416,7 +4475,7 @@ async fn vigilar<B: Bolsa>(
                 }
             },
         );
-        let (cuenta, libros, mirada) = esperar!(lectura);
+        let (mut cuenta, libros, mirada) = esperar!(lectura);
         if let (Some(_), Ok(c)) = (privado, &cuenta) {
             let consultas = motor.por_conciliar(c);
             let leer = consultas.iter().map(|p| b.orden(p));
@@ -4425,7 +4484,17 @@ async fn vigilar<B: Bolsa>(
                 motor.respuesta(p, a, origen.elapsed().as_millis() as u64);
             }
         }
-        let ahora = b.ahora();
+        let mut ahora = b.ahora();
+        // Antes de volver se miran también las condicionales que el diario no conozca.
+        let vuelve = motor.toca_volver(ahora) && motor.a_cero(cuenta.as_ref().ok());
+        if vuelve && matches!(&cuenta, Ok(c) if !c.solo_cierre && c.patrimonio > 0.0) {
+            iniciada &= camino.envios.is_empty()
+                && b.reservada().await.is_ok()
+                && b.abiertas().await.is_ok_and(|v| v.is_empty());
+            motor.iniciar_paradas(b.as_ref(), true);
+            cuenta = b.cuenta(true).await;
+            ahora = b.ahora();
+        }
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
             Ok(c) if motor.cero_dudoso(&c) => {
@@ -4516,8 +4585,9 @@ async fn vigilar<B: Bolsa>(
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
         let fin = parar && iniciada && motor.a_cero(cuenta.as_ref());
         if parar {
-            if fin && motor.limpia() {
-                if motor.protege {
+            motor.impedir_vuelta();
+            if fin && (!motor.protege || motor.limpia()) {
+                if motor.protege || motor.espera.is_some() {
                     let _ = motor.registro.guardar(config.estado);
                 }
                 // El cierre también cuesta. Ya está a cero: puede esperar a que quede sitio en el minuto. Si no, se va igual.
@@ -4550,6 +4620,7 @@ async fn vigilar<B: Bolsa>(
         }
         let pedidos = decision.unwrap_or_else(|e| {
             eprintln!("sin decisión: {e}");
+            motor.impedir_vuelta();
             motor.registro.diario.liquidando = true;
             Vec::new()
         });
@@ -4558,6 +4629,10 @@ async fn vigilar<B: Bolsa>(
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
         camino.libros = libros;
         camino.mandar(&mut motor, pedidos, ahora).await;
+        let d = &motor.registro.diario;
+        if let (true, Some(Vuelta::Usada), Some(x)) = (vuelve, d.vuelta, d.inicio) {
+            println!("BOLSA VUELVE {ahora} patrimonio={x:.4}");
+        }
 
         let ultima = corte_cada(reloj.periodo, ahora);
         let hay = if receta.mira_la_cuenta() {
@@ -4615,6 +4690,7 @@ impl<B: Bolsa> Camino<'_, B> {
                 Ok(r) => self.guardado = r,
                 Err(e) => {
                     eprintln!("{e}");
+                    motor.impedir_vuelta();
                     motor.registro.diario.liquidando = true;
                     let t = self.origen.elapsed().as_millis() as u64;
                     for p in altas {
@@ -6224,6 +6300,157 @@ mod pruebas {
         let mut mayor = Diario::default();
         assert!(!mayor.observar(T, 50.0, Some((dia_utc(T), 60.0)), None, queda(14.0)));
         assert_eq!(mayor.inicio, Some(60.0));
+    }
+
+    fn con_vuelta() -> Motor {
+        let mut m = motor();
+        m.espera = espera_bolsa(true, Some("60"));
+        m.tamano = 2.0;
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(200.0);
+        m
+    }
+
+    // Una lectura contrastada y una meta vigente. El pedido no llega a salir al libro.
+    fn pide_abrir(m: &mut Motor, t: u64, patrimonio: f64) -> bool {
+        let mut o = de_bolsa(objetivo().pesos);
+        o.ultima = corte_cada(HORA_MS, t);
+        m.contrastar_cuenta = false;
+        let pedidos = paso(m, t, &cuenta(0.0, patrimonio), Some(&o));
+        for p in &pedidos {
+            m.respuesta(p, Ok(Respuesta::SinTurno), t);
+        }
+        pedidos.iter().any(|p| !p.no_abre())
+    }
+
+    // Quitar «.filter(|_| bolsa)» habilitaría también a Seis.
+    #[test]
+    fn vuelta_solo_para_bolsa_y_de_quince_a_doscientos_cuarenta_minutos() {
+        for (bolsa, valor) in [
+            (false, Some("60")),
+            (true, None),
+            (true, Some("14")),
+            (true, Some("241")),
+            (true, Some("1.5")),
+        ] {
+            let mut m = con_vuelta();
+            m.espera = espera_bolsa(bolsa, valor);
+            assert_eq!(m.espera, None);
+            assert!(!pide_abrir(&mut m, T, 178.0));
+            assert!(!pide_abrir(&mut m, T + 5 * HORA_MS, 201.0));
+        }
+        assert_eq!(espera_bolsa(true, Some("15")), Some(900_000));
+        assert_eq!(espera_bolsa(true, Some("240")), Some(14_400_000));
+    }
+
+    // Quitar «d.inicio = Some(c.patrimonio)» dejaría el listón en 200.
+    #[test]
+    fn vuelta_espera_desde_la_ultima_orden_y_mide_desde_el_patrimonio_al_volver() {
+        let mut m = con_vuelta();
+        let cierre = paso(&mut m, T, &cuenta(0.2, 178.0), None);
+        assert_eq!(cierre.len(), 1);
+        assert!(cierre[0].no_abre() && cierre[0].consulta.contains("type=MARKET"));
+        let plana = cuenta(0.0, 176.0);
+        paso(&mut m, T + HORA_MS, &plana, None);
+        assert!(m.registro.diario.frenada); // aún falta el acuse
+        let fin = Ok(Respuesta::Parte {
+            llenado: 0.2,
+            sigue: false,
+        });
+        m.respuesta(&cierre[0], fin, 0);
+        paso(&mut m, T + HORA_MS + 1, &plana, None);
+        let tarde = T + 2 * HORA_MS;
+        m.confirmar(&Abiertas::from([(9, S.into())]), tarde)
+            .unwrap();
+        let quita = paso(&mut m, tarde, &plana, None);
+        assert_eq!(quita[0].metodo, Metodo::Delete);
+        m.respuesta(
+            &quita[0],
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: false,
+            }),
+            0,
+        );
+        let libre = tarde + 1;
+        paso(&mut m, libre, &plana, None);
+        paso(&mut m, libre + HORA_MS - 1, &cuenta(0.0, 179.0), None);
+        assert!(m.registro.diario.frenada);
+        // Sin objetivo también se habilita el siguiente cálculo.
+        let vuelve = libre + HORA_MS;
+        paso(&mut m, vuelve, &plana, None);
+        let d = &m.registro.diario;
+        assert!(!d.frenada && !d.liquidando);
+        assert_eq!(d.inicio, Some(176.0));
+        paso(&mut m, vuelve + 1, &cuenta(0.0, 158.4), None);
+        assert!(!m.registro.diario.frenada);
+        paso(&mut m, vuelve + 2, &cuenta(0.0, 158.39), None);
+        assert!(m.registro.diario.frenada);
+    }
+
+    // Quitar «d.vuelta = Some(Vuelta::Usada)» permitiría otra entrada el mismo día.
+    #[test]
+    fn vuelta_a_las_0340_y_tras_el_segundo_freno_solo_a_medianoche_utc() {
+        let mut m = con_vuelta();
+        let dia = dia_utc(T) * MS_POR_DIA_UTC;
+        let hora = |h: u64, min: u64| dia + h * HORA_MS + min * MINUTO_MS;
+        assert!(!pide_abrir(&mut m, hora(2, 40), 178.0));
+        assert!(!pide_abrir(&mut m, hora(3, 40) - 1, 176.0));
+        assert!(pide_abrir(&mut m, hora(3, 40), 176.0));
+        assert!(!pide_abrir(&mut m, hora(5, 0), 158.39));
+        assert!(!pide_abrir(&mut m, hora(6, 0), 158.39));
+        assert!(!pide_abrir(&mut m, hora(23, 59), 158.39));
+        assert!(pide_abrir(&mut m, hora(24, 0), 158.39));
+        // El nuevo día también dispone de una vuelta.
+        assert!(!pide_abrir(&mut m, hora(25, 0), 140.0));
+        assert!(pide_abrir(&mut m, hora(26, 0), 140.0));
+    }
+
+    // Quitar «d.vuelta = None» de impedir_vuelta conservaría el permiso tras ALTO o un fallo de escritura.
+    #[test]
+    fn vuelta_anulada_por_cero_solo_cierre_alto_o_diario_sin_escritura() {
+        for incidente in [
+            Some(cuenta(0.0, 0.0)),
+            Some(Cuenta {
+                solo_cierre: true,
+                ..cuenta(0.0, 176.0)
+            }),
+            None,
+        ] {
+            let mut m = con_vuelta();
+            assert!(!pide_abrir(&mut m, T, 178.0));
+            if let Some(c) = incidente {
+                paso(&mut m, T + 1, &c, None);
+            } else {
+                m.impedir_vuelta();
+            }
+            assert!(!pide_abrir(&mut m, T + HORA_MS, 205.0));
+            assert!(!pide_abrir(&mut m, T + 3 * HORA_MS, 205.0));
+        }
+    }
+
+    // Quitar la asignación de «Vuelta::Desde(ahora)» perdería la media hora ya esperada.
+    #[test]
+    fn vuelta_recuerda_la_espera_y_el_uso_y_respeta_el_diario_antiguo() {
+        let reinicia = |m: Motor, ahora: u64| {
+            let bytes = serde_json::to_vec(&m.registro).unwrap();
+            let mut nuevo = Motor::nuevo(serde_json::from_slice(&bytes).unwrap(), ahora);
+            nuevo.espera = m.espera;
+            nuevo.tamano = m.tamano;
+            nuevo
+        };
+        let mut m = con_vuelta();
+        assert!(!pide_abrir(&mut m, T, 178.0));
+        let mut m = reinicia(m, T + HORA_MS / 2);
+        assert!(!pide_abrir(&mut m, T + HORA_MS / 2, 176.0));
+        assert!(pide_abrir(&mut m, T + HORA_MS, 176.0));
+        let mut m = reinicia(m, T + 2 * HORA_MS);
+        assert!(!pide_abrir(&mut m, T + 2 * HORA_MS, 158.0));
+        assert!(!pide_abrir(&mut m, T + 4 * HORA_MS, 177.0));
+        let antiguo = r#"{"dia":20000,"inicio":200.0,"frenada":true,"liquidando":false}"#;
+        m.registro.diario = serde_json::from_str(antiguo).unwrap();
+        assert!(!pide_abrir(&mut m, T + 5 * HORA_MS, 176.0));
+        assert!(!pide_abrir(&mut m, T + 7 * HORA_MS, 201.0));
     }
 
     #[test]

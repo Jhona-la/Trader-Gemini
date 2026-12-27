@@ -321,6 +321,57 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
     assert!(!m.bloqueada(A, T + 630_000));
 }
 
+// Quitar «a.renovar = 0» del acuse impediría volver incluso tras la retirada confirmada.
+#[tokio::test]
+async fn vuelta_espera_la_parada_y_el_acuse_del_temporizador() {
+    let (b, mut m) = iniciar();
+    m.espera = Some(HORA_MS);
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert_eq!((p.vivas().len(), p.vencen.len()), (1, 1));
+        p.posiciones.clear();
+        p.niega = Some(-1003);
+    }
+    m.registro.pendientes.clear();
+    let plana = cuenta(0.0, 890.0);
+    paso(&mut m, T + 31_000, &plana, None);
+    for ms in [31_000, 32_000] {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+        paso(&mut m, T + ms, &plana, None);
+    }
+    assert!(!m.limpia());
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert!(p.vivas().is_empty() && !p.vencen.is_empty());
+        p.niega = None;
+    }
+    pulso(&b, &mut m, 62_000, 100.0, false).await;
+    assert!(m.limpia() && b.plaza.lock().unwrap().vencen.is_empty());
+    let libre = T + 62_000;
+    paso(&mut m, libre, &plana, None);
+    assert!(!pide_abrir(&mut m, libre + HORA_MS - 1, 890.0));
+    assert!(pide_abrir(&mut m, libre + HORA_MS, 890.0));
+}
+
+// Quitar «d.liquidando = self.espera.is_some() ...» impediría soltar el cierre al llegar el acuse.
+#[tokio::test]
+async fn vuelta_a_medianoche_espera_el_reloj_del_dia_anterior() {
+    let (b, mut m) = iniciar();
+    let medianoche = (dia_utc(T) + 1) * MS_POR_DIA_UTC;
+    m.espera = Some(HORA_MS);
+    b.plaza.lock().unwrap().posiciones.clear();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, medianoche - T - 10_000, 100.0, false).await;
+    m.registro.pendientes.clear();
+    assert!(!pide_abrir(&mut m, medianoche - 1, 890.0));
+    assert!(!pide_abrir(&mut m, medianoche, 890.0));
+    pulso(&b, &mut m, medianoche - T + 1, 100.0, false).await;
+    assert!(pide_abrir(&mut m, medianoche + 2, 890.0));
+}
+
 #[tokio::test]
 async fn tras_el_corte_adopta_y_al_terminar_no_quedan_paradas_ni_relojes() {
     let (b, mut m) = iniciar();

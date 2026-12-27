@@ -108,7 +108,7 @@ impl Motor {
     }
     pub(super) fn limpia(&self) -> bool {
         let sin_orden = |a: &Seguro| a.renovar == 0 && a.proximo == 0 && a.vivas.is_empty();
-        !self.protege || self.registro.diario.seguros.values().all(sin_orden)
+        self.auxiliares.is_empty() && self.registro.diario.seguros.values().all(sin_orden)
     }
     pub(super) fn cuidar<B: Bolsa>(&mut self, b: &Arc<B>, foto: &Foto<'_>) {
         let cuenta = foto.cuenta.filter(|_| self.protege);
@@ -149,6 +149,7 @@ impl Motor {
             return;
         }
         let r = &mut self.registro;
+        let apagar = self.espera.is_some() && r.diario.liquidando && r.pendientes.is_empty();
         let seguros = &mut r.diario.seguros;
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
@@ -156,7 +157,7 @@ impl Motor {
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
         let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
-            let ms = match (fin, a.renovar) {
+            let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
@@ -174,6 +175,10 @@ impl Motor {
         let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
         if id.is_empty() {
             a.proximo = 0;
+            // Mientras se espera la vuelta, un silencio no confirma la retirada.
+            if self.espera.is_some() && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
+                a.renovar = 0;
+            }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
             let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
             if puesto || a.renovar == 0 {
