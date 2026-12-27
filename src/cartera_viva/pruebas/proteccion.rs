@@ -24,6 +24,7 @@ struct Plaza {
     vencen: Mapa<u64>,
     peticiones: Vec<(Metodo, String, usize, usize)>,
     sin_red: bool,
+    sin_lista: bool,
     perder_acuse: bool,
     /// Con qué código dice que no a todo lo que se ponga.
     niega: Option<i64>,
@@ -166,7 +167,7 @@ impl Bolsa for Simulada {
     async fn abiertas(&self) -> Resultado<Abiertas> {
         let mut p = self.plaza.lock().unwrap();
         p.consultas += 1;
-        if p.sin_red {
+        if p.sin_red || p.sin_lista {
             return Err("consulta sin red".into());
         }
         Ok(p.esperando.clone())
@@ -364,9 +365,9 @@ async fn vuelta_espera_la_parada_y_el_acuse_del_temporizador() {
     assert!(!pide_abrir(&mut m, libre + HORA_MS - 1, 890.0));
     assert!(pide_abrir(&mut m, libre + HORA_MS, 890.0));
 }
-// Sin la consulta compartida, los dos temporizadores se vuelven a enviar a ciegas.
+// Renovar nunca quita nada: si se mirase antes la lista, una que no llega dejaría vencer los dos temporizadores.
 #[tokio::test]
-async fn un_503_en_dos_relojes_exige_una_lista_incluso_tras_reiniciar() {
+async fn un_503_en_dos_relojes_se_repite_sin_esperar_a_la_lista_incluso_tras_reiniciar() {
     let (b, mut m) = iniciar();
     m.registro.pendientes = Abiertas::from([(7, A.into()), (8, B.into())]);
     let error = parada::contestacion(503, "sin respuesta").unwrap();
@@ -384,12 +385,13 @@ async fn un_503_en_dos_relojes_exige_una_lista_incluso_tras_reiniciar() {
     pulso(&b, &mut m, 30_000, 100., false).await;
     {
         let mut p = b.plaza.lock().unwrap();
-        assert_eq!((p.consultas, p.peticiones.len()), (1, 2));
+        assert_eq!((p.consultas, p.vencen.len()), (0, 0));
         p.sin_red = false;
+        p.sin_lista = true;
     }
     pulso(&b, &mut m, 40_000, 100., false).await;
     let p = b.plaza.lock().unwrap();
-    assert_eq!((p.consultas, p.vencen.len()), (2, 2));
+    assert_eq!((p.consultas, p.vencen.len()), (0, 2));
 }
 
 // Sin adelantar `renovar` al arrancar, se espera al turno siguiente con el temporizador en duda.
@@ -408,7 +410,7 @@ async fn tras_el_corte_se_mira_ya_el_reloj_que_quedo_en_duda() {
     m.iniciar_paradas(b.as_ref(), true);
     pulso(&b, &mut m, 46_000, 100., false).await;
     let p = b.plaza.lock().unwrap();
-    assert_eq!((p.consultas, p.vencen[A]), (1, T + 166_000));
+    assert_eq!((p.consultas, p.vencen[A]), (0, T + 166_000));
 }
 
 // Sin conservar renovar en el diario, se empezaría a contar con el reloj aún puesto.
@@ -472,7 +474,12 @@ async fn no_se_apaga_un_reloj_dudoso_con_una_orden_viva() {
     pulso(&b, &mut m, 31_000, 100., false).await;
     assert!(!m.limpia() && b.plaza.lock().unwrap().vencen.contains_key(A));
     b.plaza.lock().unwrap().esperando.clear();
-    pulso(&b, &mut m, 41_000, 100., false).await;
+    // Mirar la lista pesa cuarenta: se repite al minuto, no a los diez segundos
+    pulso(&b, &mut m, 90_999, 100., false).await;
+    assert_eq!(b.plaza.lock().unwrap().consultas, 1);
+    assert!(!m.limpia());
+    pulso(&b, &mut m, 91_000, 100., false).await;
+    assert_eq!(b.plaza.lock().unwrap().consultas, 2);
     assert!(m.limpia() && b.plaza.lock().unwrap().vencen.is_empty());
 }
 

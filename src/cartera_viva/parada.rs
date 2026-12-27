@@ -5,6 +5,8 @@ const ALGO: &str = "/fapi/v1/algoOrder";
 const RELOJ: &str = "/fapi/v1/countdownCancelAll";
 /// Ya hay otra parada de la posición entera en ese lado.
 const YA_HAY_UNA: i64 = -4130;
+/// No se quita el temporizador: no se sabe qué órdenes hay, o queda alguna suya. Mirarlo pesa 40: se repite al minuto.
+const QUEDAN: &str = "quedan órdenes";
 
 /// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado, igual que un -1000:
 /// se pregunta antes de repetir, y como ha llegado y pesa, no se insiste tan deprisa como sin conexión.
@@ -163,8 +165,8 @@ impl Motor {
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
         }
-        // El temporizador no tiene id de orden. Tras un silencio se consultan las órdenes
-        // afectadas una sola vez por tanda. Sólo un acuse de cero confirma que se quitó.
+        // El temporizador no tiene id de orden. Renovarlo se repite sin más: nunca quita nada. Para quitarlo tras un silencio
+        // se mira antes que no queden órdenes, una sola vez por tanda. Sólo un acuse de cero confirma que se quitó.
         use futures_util::FutureExt;
         let bolsa = Arc::clone(b);
         let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
@@ -176,18 +178,16 @@ impl Motor {
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
             };
-            let consultar = a.consultar_reloj;
+            let consultar = ms == 0 && a.consultar_reloj;
             a.consultar_reloj = !fin;
             (a.proximo, a.renovar) = (u64::MAX, if fin { 0 } else { t + 45_000 });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
             let (b, s, lista) = (b.clone(), s.clone(), lista.clone());
             self.auxiliares.spawn(async move {
                 if consultar {
-                    let segura = lista
-                        .await
-                        .is_ok_and(|vivas| ms != 0 || !vivas.values().any(|simbolo| simbolo == &s));
-                    if !segura {
-                        return (s, String::new(), Post, Value::Null);
+                    let ninguna = |vivas: Arc<Abiertas>| !vivas.values().any(|x| x == &s);
+                    if !lista.await.is_ok_and(ninguna) {
+                        return (s, String::new(), Post, QUEDAN.into());
                     }
                 }
                 enviar(b, s, (Post, String::new(), q)).await
@@ -214,7 +214,11 @@ impl Motor {
             a.consultar_reloj = no.is_none_or(|c| DUDOSOS.contains(&c));
             // Cada uno pesa 10: insistir más tras un no, con todos los contratos a la vez, dejaría sin leer la cuenta. Aún
             // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva.
-            let espera = if no.is_some() { 30_000 } else { 10_000 };
+            let espera = match no {
+                _ if v == QUEDAN => MINUTO_MS,
+                Some(_) => 30_000,
+                None => 10_000,
+            };
             (a.proximo, a.renovar) = (t + espera, t + espera);
             una_vez(format!("BOLSA {s} sin temporizador, se reintenta: {no:?}"));
         } else if let (Post, Some(codigo)) = (m, no.filter(|c| !DUDOSOS.contains(c))) {

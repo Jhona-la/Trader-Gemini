@@ -280,6 +280,13 @@ async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
     let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
     let guion = async {
         sin_adelantar(rx.recv()).await.unwrap();
+        // El cierre sale sin que pase ni un milisegundo: con algo abierto no se espera a los primeros tramos
+        let sale = async {
+            while b.visitas.lock().unwrap()[3] == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        sin_adelantar(sale).await;
         for _ in 0..3 {
             advance(Duration::from_secs(16)).await;
             sin_adelantar(rx.recv()).await.unwrap();

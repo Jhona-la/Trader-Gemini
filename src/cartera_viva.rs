@@ -4824,8 +4824,11 @@ async fn vigilar<B: Bolsa>(
             cuenta = esperar!(b.cuenta(true));
             ahora = b.ahora();
         }
-        // Si los tramos llegaron durante la cuenta sirven ya para el primer reparto.
-        let primeros = std::mem::take(&mut espera_tramos) && !tablas.is_empty();
+        // Si los tramos llegaron durante la cuenta sirven ya para el primer reparto. Con algo abierto o pedido no se les
+        // espera: puede que toque cerrarlo.
+        let vacia = matches!(&cuenta, Ok(c) if c.posiciones.is_empty())
+            && motor.registro.pendientes.is_empty();
+        let primeros = std::mem::take(&mut espera_tramos) && vacia && !tablas.is_empty();
         let llegan = match primeros {
             true => {
                 let un_segundo = Duration::from_secs(1);
