@@ -162,6 +162,14 @@ impl Reglas {
                 .map(PathBuf::from)
                 .collect()
         };
+        // Una suelta dependería de dónde se arranca, y en `salvo` no guardaría nada.
+        let enteras = |r: &Value| {
+            let (donde, salvo) = (rutas(&r["donde"]), rutas(&r["salvo"]));
+            match donde.iter().chain(&salvo).find(|p| !p.is_absolute()) {
+                Some(mala) => Err(error(format!("{} no es una ruta entera", mala.display()))),
+                None => Ok((donde, salvo)),
+            }
+        };
         let mut reglas = Vec::new();
         for r in v["barrido"].as_array().into_iter().flatten() {
             let que = match r["que"].as_str() {
@@ -169,11 +177,7 @@ impl Reglas {
                 Some("temporales") => Que::Temporales,
                 otro => return Err(error(format!("no sé barrer {otro:?}"))),
             };
-            let (donde, salvo) = (rutas(&r["donde"]), rutas(&r["salvo"]));
-            // Una suelta dependería de dónde se arranca, y en `salvo` no guardaría nada.
-            if let Some(mala) = donde.iter().chain(&salvo).find(|p| !p.is_absolute()) {
-                return Err(error(format!("{} no es una ruta entera", mala.display())));
-            }
+            let (donde, salvo) = enteras(r)?;
             // Una errata en la ruta no puede vaciar otra carpeta.
             if que == Que::Temporales
                 && let Some(mala) = donde.iter().find(|d| {
@@ -219,16 +223,19 @@ impl Reglas {
             reglas,
             repetidos: match &v["repetidos"] {
                 Value::Null => None,
-                x => Some(repetidos::Regla {
-                    donde: rutas(&x["donde"]),
-                    salvo: rutas(&x["salvo"]).iter().map(|p| clave(p)).collect(),
-                    sin_tocar_d: x["sin_tocar_d"]
-                        .as_u64()
-                        .filter(|d| *d > 0)
-                        .ok_or_else(|| error("repetidos necesita sin_tocar_d"))?,
-                    unir: x["unir"].as_bool().unwrap_or(false),
-                    cada_d: x["cada_d"].as_u64().unwrap_or(7).max(1),
-                }),
+                x => {
+                    let (donde, salvo) = enteras(x)?;
+                    Some(repetidos::Regla {
+                        donde,
+                        salvo: salvo.iter().map(|p| clave(p)).collect(),
+                        sin_tocar_d: x["sin_tocar_d"]
+                            .as_u64()
+                            .filter(|d| *d > 0)
+                            .ok_or_else(|| error("repetidos necesita sin_tocar_d"))?,
+                        unir: x["unir"].as_bool().unwrap_or(false),
+                        cada_d: x["cada_d"].as_u64().unwrap_or(7).max(1),
+                    })
+                }
             },
         };
         if r.raices.is_empty() {

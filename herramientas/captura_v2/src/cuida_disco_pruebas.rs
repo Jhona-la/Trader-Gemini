@@ -119,6 +119,8 @@ fn las_reglas_que_no_cuadran_no_arrancan() {
     let salvo =
         json!([{"que": "compilaciones", "donde": ["/casa"], "salvo": ["debug"], "sin_tocar_h": 1}]);
     assert!(con("barrido", salvo).contains("no es una ruta entera"));
+    let une = json!({"donde": ["salidas"], "sin_tocar_d": 14});
+    assert!(con("repetidos", une).contains("no es una ruta entera"));
     assert!(
         con("barrido", json!([{"que": "temporales", "donde": ["/tmp"]}])).contains("sin_tocar_h")
     );

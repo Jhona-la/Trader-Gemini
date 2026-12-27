@@ -171,9 +171,13 @@ fn hay_archivos_que_no_se_unen_nunca() {
         fs::write(m.0.join(format!("salidas/{l}/corto.txt")), "igual").unwrap();
     }
     m.pon("salidas/suelto.txt", "igual");
+    // La carpeta que se mira puede ser el propio repositorio.
+    m.pon("integrador/.git/index", "igual");
+    m.pon("integrador/.git/logs/HEAD", "igual");
+    m.pon("integrador/.git/objects/pack/a.pack", "paquete");
     let u = m.une(15, true);
     // Sólo los objetos de git, que git no reescribe.
-    assert_eq!(u.archivos, 1);
+    assert_eq!(u.archivos, 2);
     let p = |l: &str| m.0.join(format!("salidas/{l}/.git/objects/pack/a.pack"));
     assert_eq!(id(&p("uno")), id(&p("dos")));
 }

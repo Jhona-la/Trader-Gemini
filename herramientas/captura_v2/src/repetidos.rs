@@ -99,6 +99,11 @@ impl Cerradas {
         limite: SystemTime,
         pila: &mut Vec<PathBuf>,
     ) -> io::Result<bool> {
+        // De git sólo los objetos: lo demás lo reescribe en su sitio.
+        let dir = match dir.ends_with(".git") {
+            true => dir.join("objects"),
+            false => dir,
+        };
         let fecha = fs::metadata(&dir)?.modified()?;
         let n = self.carpetas.len() as u32;
         let mut mios = Vec::new();
@@ -109,16 +114,7 @@ impl Cerradas {
                 continue;
             }
             if t.is_dir() {
-                // De git sólo los objetos: lo demás lo reescribe en su sitio.
-                let git = e.file_name() == ".git";
-                let d = if git {
-                    e.path().join("objects")
-                } else {
-                    e.path()
-                };
-                if !git || d.is_dir() {
-                    pila.push(d);
-                }
+                pila.push(e.path());
                 continue;
             }
             if e.file_name() == NUEVO {
