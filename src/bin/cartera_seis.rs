@@ -42,6 +42,9 @@
 //! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Un rato con `true` detrás es cuando abre su bolsa, si es de Asia: desde
 //! media hora antes no se abre nada suyo, y lo que se lleva se queda (PREREGISTRO_CUANDO_ABRE_ASIA.md). Sin ellas se opera
 //! como cualquier otro día.
+//! TG_CARTERA_BOLSA_APERTURAS y TG_CARTERA_BOLSA_APERTURAS_SHA256, un JSON con lo que se espera de cada acción de Asia al abrir
+//! su bolsa: {"SAMSUNGUSDT": {"propio": -0.329, "otro": ["EWYUSDT", 0.5005], "antes": 120, "sesiones": [[cerró, abre]]}}. Desde
+//! `antes` minutos antes de abrir manda eso, y no su nota de siempre (PREREGISTRO_LO_QUE_SE_ESPERA_AL_ABRIR.md).
 //! TG_CARTERA_BOLSA_PARADA=1 deja en Binance una parada por cada posición de bolsa y un temporizador que quita sus órdenes si
 //! el programa calla dos minutos. Lo abierto queda protegido aunque se apague el PC. Sin ella no se pide nada de eso.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
@@ -53,7 +56,8 @@
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
-    aprendido, de_semana, ejecutar, escuchar, mirar, resultados, Configuracion, TESTNET,
+    aperturas, aprendido, de_semana, ejecutar, escuchar, mirar, opciones, resultados,
+    Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -93,6 +97,7 @@ fn arrancar() -> Result<(), String> {
             return motor()?.block_on(escuchar(segundos));
         }
     }
+    opciones(std::env::vars_os())?;
     let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     let parejas = numero("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
     let pide = |clave| std::env::var_os(clave).filter(|_| bolsa);
@@ -107,6 +112,10 @@ fn arrancar() -> Result<(), String> {
     let resultados = resultados(
         pide("TG_CARTERA_BOLSA_RESULTADOS"),
         pide("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),
+    )?;
+    let aperturas = aperturas(
+        pide("TG_CARTERA_BOLSA_APERTURAS"),
+        pide("TG_CARTERA_BOLSA_APERTURAS_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
@@ -171,6 +180,7 @@ fn arrancar() -> Result<(), String> {
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
         quita_bolsa: quita.as_deref(),
         resultados: resultados.as_ref(),
+        aperturas: aperturas.as_ref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,

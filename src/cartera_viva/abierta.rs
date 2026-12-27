@@ -245,6 +245,14 @@ impl Minutero {
         self.viejos = dia.viejos(suyos).map(|v| (minuto, v));
     }
 
+    /// Lo que se ha movido un contrato, en logaritmos, desde el minuto que empieza en `desde` hasta el que acaba en `hasta`.
+    fn movido(&self, s: &str, desde: u64, hasta: u64) -> Option<f64> {
+        let precio = &self.filas.get(s)?.minutos[0];
+        let vale = |t: u64| precio.get((t.checked_sub(self.desde)? / MINUTO_MS) as usize);
+        let x = vale(hasta.checked_sub(MINUTO_MS)?)? - vale(desde)?;
+        x.is_finite().then_some(x)
+    }
+
     /// La última hora de un contrato, contada hacia atrás desde el último rato que se apuntó. De cuando no se miraba se sabe lo
     /// del minuto en punto.
     fn cerca(&self, simbolo: &str, hueco: f64) -> Option<Cerca> {
@@ -325,6 +333,93 @@ fn por_nombre<T>(lista: &Value, vale: impl Fn(&Value) -> Option<T>) -> Resultado
     Ok((filas(lista)?.iter())
         .filter_map(|v| Some((v["symbol"].as_str()?.to_owned(), vale(v)?)))
         .collect())
+}
+
+/// Lo que se espera que haga una acción de Asia cuando abra su bolsa. Mientras duerme, el precio de su contrato lo ponen los
+/// clientes de Binance: se pasan por su cuenta, y siguen a medias a lo que hace el fondo de su país en Nueva York.
+/// PREREGISTRO_LO_QUE_SE_ESPERA_AL_ABRIR.md.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Aperturas(Mapa<Apertura>);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Apertura {
+    /// Lo que pesa lo que se ha movido él desde que cerró su bolsa.
+    propio: f64,
+    /// Y lo que se ha movido otro: cuál y cuánto pesa.
+    otro: Option<(String, f64)>,
+    /// Desde cuántos minutos antes de abrir se mira.
+    antes: u64,
+    /// Cuándo cerró su bolsa y cuándo vuelve a abrir, en milisegundos.
+    sesiones: Vec<(u64, u64)>,
+}
+
+impl Aperturas {
+    /// Con menos puntos básicos que éstos no se abre.
+    const MINIMO: f64 = 30.0;
+    /// Lo que se ha movido cada uno no cuenta más que esto.
+    const TOPE: f64 = 0.06;
+    /// Lo que tarda en llegar a su sitio después de abrir. Hasta entonces se guarda lo que haya y no se abre nada.
+    const LLEGA_MS: u64 = 15 * MINUTO_MS;
+    /// El último precio de su bolsa se toma cuando ya ha cerrado del todo: el del final del minuto que empieza entonces.
+    const CERRADA_MS: u64 = 5 * MINUTO_MS;
+
+    pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
+        let a: Self = serde_json::from_slice(bytes).ok()?;
+        let peso = |x: f64| x.is_finite() && x.abs() <= 2.0;
+        let bien = |(s, a): (&String, &Apertura)| {
+            let otro =
+                (a.otro.as_ref()).is_none_or(|(o, x)| o.ends_with("USDT") && o != s && peso(*x));
+            let dura = |(cerro, abre): &(u64, u64)| {
+                let duerme = abre.saturating_sub(*cerro);
+                (6 * HORA_MS..=24 * HORA_MS).contains(&duerme) && a.antes < duerme / MINUTO_MS
+            };
+            s.ends_with("USDT")
+                && peso(a.propio)
+                && otro
+                && a.antes > 0
+                && a.sesiones.iter().all(dura)
+        };
+        (!a.0.is_empty() && a.0.iter().all(bien)).then_some(a)
+    }
+
+    /// Cuántos contratos, y hasta cuándo se sabe.
+    pub(super) fn cuantos(&self) -> (usize, u64) {
+        let abren = self.0.values().flat_map(|a| &a.sesiones).map(|s| s.1);
+        (self.0.len(), abren.max().unwrap_or_default())
+    }
+
+    /// Cambia la nota de los que están a punto de abrir, salvo si hay una noticia o no se sabe. Dice si ya ha abierto y sólo
+    /// se guarda lo que haya.
+    pub(super) fn mira(&self, s: &str, ahora: u64, nota: &mut Nota, minutos: &Minutero) -> bool {
+        let Some(a) = self.0.get(s) else {
+            return false;
+        };
+        let toca = |(_, abre): &&(u64, u64)| {
+            (abre - a.antes * MINUTO_MS..abre + Self::LLEGA_MS).contains(&ahora)
+        };
+        let Some((cerro, abre)) = a.sesiones.iter().find(toca) else {
+            return false;
+        };
+        if !matches!(nota, Nota::Puntos(_) | Nota::Sitio(..)) {
+            return ahora >= *abre;
+        }
+        let movido = |s: &str| {
+            let x = minutos.movido(s, cerro + Self::CERRADA_MS, ahora.min(*abre))?;
+            Some(x.clamp(-Self::TOPE, Self::TOPE))
+        };
+        let otro = |(s, peso): &(String, f64)| Some(peso * movido(s)?);
+        let puntos = (movido(s).zip(a.otro.as_ref().map_or(Some(0.0), otro)))
+            .map(|(suyo, otro)| (a.propio * suyo + otro) * 1e4);
+        *nota = match puntos {
+            None => Nota::NoSeSabe,
+            // Con un cero no se abre, y lo que se lleva se queda aunque la previsión vaya en contra
+            Some(x) if x.abs() < Self::MINIMO => Nota::Puntos(0.0),
+            Some(x) => Nota::Sitio(x, x.abs()),
+        };
+        ahora >= *abre
+    }
 }
 
 /// La nota de cada uno, en el orden de `nombres`.
@@ -1248,6 +1343,183 @@ mod pruebas {
         let mal = |a| lee(hora, a, false).is_none();
         assert!(mal(hora) && mal(hora + 25 * HORA_MS));
         assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
+    }
+
+    /// El caso que debe fallar: con su bolsa a punto de abrir manda la nota de siempre, que no sabe nada del resto del mundo.
+    #[tokio::test]
+    async fn al_abrir_su_bolsa_manda_lo_que_se_espera_y_luego_se_guarda_lo_que_haya() {
+        let (cuatro, cinco) = (nombre(4), nombre(5));
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (ahora, cuarto) = (T + MINUTO_MS + 300, 15 * MINUTO_MS);
+        let desde = |i, cerro| (precio(i, ahora) / precio(i, cerro + 6 * MINUTO_MS)).ln();
+        let mas = |a: &u64, b: &u64| desde(4, *a).abs().total_cmp(&desde(4, *b).abs());
+        let cerro = (7..=20).map(|h| T - h * HORA_MS).max_by(mas).unwrap();
+        let movido = |i| desde(i, cerro);
+        for propio in [2.0, -2.0] {
+            let espera = propio * movido(4) + 0.5 * movido(5);
+            assert!(espera.abs() > 40e-4, "{espera}");
+            let mut siempre = Mapa::new();
+            for abre in [
+                0,
+                ahora + 8 * cuarto + 1,
+                ahora + 8 * cuarto,
+                ahora,
+                ahora + 1 - cuarto,
+                ahora - cuarto,
+            ] {
+                let v = json!({ &cuatro: {
+                    "propio": propio, "otro": [&cinco, 0.5], "antes": 120, "sesiones": [[cerro, abre]]
+                } });
+                let sabe = Aperturas::lee(v.to_string().as_bytes());
+                assert_eq!(sabe.is_some(), abre > 0);
+                let ajustes = Ajustes {
+                    veces: 14.0,
+                    en_uno: Some(1.12),
+                    aperturas: sabe.map(Arc::new),
+                    ..con_semana()
+                };
+                for lleva in [0.0, 2.0, -2.0] {
+                    let mut cuenta = de_sobra();
+                    if lleva != 0.0 {
+                        cuenta.posiciones.insert(cuatro.clone(), lleva);
+                    }
+                    let mut memoria = Memoria::default();
+                    b.ahora.store(T + 300, Ordering::Relaxed);
+                    let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria);
+                    let mut o = o.await.unwrap();
+                    b.pasa(1);
+                    let mirada = Mirada::pide(&b, true).await.unwrap();
+                    o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+                    let (pesa, hay) = (o.pesos[&cuatro].0, lleva * precio(4, ahora) / 14e5);
+                    let caso = format!("{propio} {abre} {lleva}: {pesa}");
+                    let falta = abre.checked_sub(ahora).filter(|x| *x <= 8 * cuarto);
+                    let dentro = abre > 0 && ahora < abre + cuarto && abre <= ahora + 8 * cuarto;
+                    match lleva {
+                        _ if !dentro => {
+                            let antes = *siempre.entry(lleva.to_string()).or_insert(pesa);
+                            assert!((pesa - antes).abs() < 1e-9, "{caso} {antes}");
+                        }
+                        0.0 if falta.is_some_and(|x| x > 0) => {
+                            assert!(pesa * espera > 0.0, "{caso}")
+                        }
+                        0.0 => assert_eq!(pesa, 0.0, "{caso}"),
+                        _ if lleva * espera < 0.0 => assert_eq!(pesa, 0.0, "{caso}"),
+                        _ if falta.is_some_and(|x| x > 0) => {
+                            assert!(pesa / hay >= 1.0 - 1e-3, "{caso}")
+                        }
+                        // Ya abrió: ni se completa ni se vende
+                        _ => assert!((pesa / hay - 1.0).abs() < 1e-3, "{caso} {hay}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lo encontró la lectura del paquete 72: con poca previsión y en contra se vendía lo que se llevaba desde hacía una hora.
+    #[tokio::test]
+    async fn con_poca_prevision_lo_que_se_lleva_se_queda() {
+        let cuatro = nombre(4);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let sesion = [T - 10 * HORA_MS, T + 100 * MINUTO_MS];
+        for (propio, lleva) in [(1e-3, 2.0), (1e-3, -2.0), (-1e-3, 2.0), (-1e-3, -2.0)] {
+            let v = json!({ &cuatro: {"propio": propio, "antes": 120, "sesiones": [sesion]} });
+            let ajustes = Ajustes {
+                veces: 14.0,
+                en_uno: Some(1.12),
+                aperturas: Aperturas::lee(v.to_string().as_bytes()).map(Arc::new),
+                ..con_semana()
+            };
+            assert!(ajustes.aperturas.is_some());
+            let b = Feria::nueva(T + 300);
+            let mut cuenta = de_sobra();
+            cuenta.posiciones.insert(cuatro.clone(), lleva);
+            let mut memoria = Memoria::default();
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria);
+            let mut o = o.await.unwrap();
+            for minutos in [1, 90] {
+                b.pasa(minutos);
+                let mirada = Mirada::pide(&b, true).await.unwrap();
+                o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+                let hay = lleva * precio(4, b.ahora()) / 14e5;
+                let pesa = o.pesos[&cuatro].0;
+                let caso = format!("{propio} {lleva} {minutos}: {pesa} {hay}");
+                assert!((pesa / hay - 1.0).abs() < 1e-3, "{caso}");
+            }
+        }
+    }
+
+    #[test]
+    fn un_archivo_de_aperturas_raro_no_se_admite() {
+        let (cerro, hora) = (T, HORA_MS);
+        let bien = json!({"propio": -0.2, "antes": 35, "sesiones": [[cerro, cerro + 18 * hora]]});
+        let lee = |clave: &str, valor: Value| {
+            let mut a = bien.clone();
+            a[clave] = valor;
+            Aperturas::lee(json!({ "XUSDT": a }).to_string().as_bytes()).is_some()
+        };
+        assert!(lee("propio", json!(0.1)) && lee("otro", json!(["EWYUSDT", 0.5])));
+        for (clave, valor) in [
+            ("propio", json!(2.1)),
+            ("otro", json!(["XUSDT", 0.5])),
+            ("otro", json!(["EWY", 0.5])),
+            ("antes", json!(0)),
+            ("antes", json!(18 * 60)),
+            ("antes", json!(u64::MAX)),
+            ("sesiones", json!([[cerro, cerro]])),
+            ("sesiones", json!([[cerro, cerro + 25 * hora]])),
+            ("sobra", json!(1)),
+        ] {
+            assert!(!lee(clave, valor.clone()), "{clave} {valor}");
+        }
+        assert!(Aperturas::lee(b"{}").is_none());
+    }
+
+    #[test]
+    fn sin_un_precio_no_se_sabe_y_con_poco_no_se_abre() {
+        let mut m = Minutero::default();
+        let (cerro, abre) = (T, T + 18 * HORA_MS);
+        let van = regla::minutos(abre);
+        m.al_dia(abre);
+        let mut fila = |s: &str, sube: f64| {
+            let mut x = vec![0.0; van];
+            x[van - 1] = sube;
+            m.filas.entry(s.into()).or_default().minutos[0] = x;
+        };
+        fila("XUSDT", 0.02);
+        fila("EWYUSDT", 0.09);
+        fila("POCOUSDT", 0.01);
+        let a = json!({"propio": -0.3, "antes": 35, "sesiones": [[cerro, abre]]});
+        let mut con = a.clone();
+        con["otro"] = json!(["EWYUSDT", 0.5]);
+        let mut sin = a.clone();
+        sin["otro"] = json!(["NADAUSDT", 0.5]);
+        let mut poco = a.clone();
+        poco["propio"] = json!(-0.2);
+        let sabe = json!({"XUSDT": con, "YUSDT": sin, "POCOUSDT": poco});
+        let sabe = Aperturas::lee(sabe.to_string().as_bytes()).unwrap();
+        let mira = |s, ahora, mut nota| (sabe.mira(s, ahora, &mut nota, &m), nota);
+        let siempre = Nota::Sitio(9.0, 3.0);
+        // −0,3 × 200 más 0,5 × 600: lo que se mueve el otro no cuenta más que un 6 %
+        let (ya, nota) = mira("XUSDT", abre, siempre);
+        let Nota::Sitio(x, vale) = nota else {
+            panic!("{nota:?}")
+        };
+        assert!(ya && (x - 240.0).abs() < 1e-9 && vale == x);
+        assert_eq!(mira("YUSDT", abre, siempre), (true, Nota::NoSeSabe));
+        assert_eq!(mira("POCOUSDT", abre, siempre), (true, Nota::Puntos(0.0)));
+        for (s, ahora) in [
+            ("XUSDT", abre - 36 * MINUTO_MS),
+            ("XUSDT", abre + 15 * MINUTO_MS),
+            ("OTROUSDT", abre),
+        ] {
+            assert_eq!(mira(s, ahora, siempre), (false, siempre));
+        }
+        // Las noticias y lo que no se puede tocar mandan, pero recién abierta tampoco se abre con ellas
+        for nota in [Nota::Noticia(9.0, 3), Nota::NoSeSabe, Nota::Fuera] {
+            assert_eq!(mira("XUSDT", abre - 1, nota), (false, nota));
+            assert_eq!(mira("XUSDT", abre, nota), (true, nota));
+        }
     }
 
     // Rojo sin la demora de escucha, la de orden o el aviso entre pulsos.

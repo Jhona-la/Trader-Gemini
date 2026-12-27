@@ -65,17 +65,20 @@ mod gemelos;
 mod guardado;
 mod mapa;
 mod oido;
+mod opciones;
 mod parada;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
 type Abiertas = BTreeMap<u64, String>;
 
+pub use abierta::Aperturas;
 pub use cerrada::Resultados;
 /// De aquí salen las velas, la prima, los pagos y el volumen: datos públicos, sin clave. En Testnet casi
 /// nadie negocia, y los modelos aprendieron con el mercado de verdad.
 use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
+pub use opciones::opciones;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
@@ -162,6 +165,8 @@ pub struct Configuracion<'a> {
     pub quita_bolsa: Option<&'a str>,
     /// Entre semana no se lleva nada de una empresa mientras da resultados, si se sabe cuándo.
     pub resultados: Option<&'a Arc<Resultados>>,
+    /// Entre semana, lo que se espera que hagan las de Asia al abrir su bolsa, si se pide.
+    pub aperturas: Option<&'a Arc<Aperturas>>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -195,6 +200,7 @@ impl Default for Configuracion<'_> {
             contratos_bolsa: None,
             quita_bolsa: None,
             resultados: None,
+            aperturas: None,
             parejas: 0.0,
             velas: None,
         }
@@ -311,6 +317,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
         resultados: config.resultados.cloned(),
+        aperturas: config.aperturas.cloned(),
     })
 }
 
@@ -3845,6 +3852,20 @@ pub fn resultados(
     let sabe = Resultados::lee(&bytes).ok_or("el calendario de resultados está dañado")?;
     let (n, hasta) = sabe.cuantos();
     println!("BOLSA RESULTADOS contratos={n} hasta={hasta} sha256={huella}");
+    Ok(Some(Arc::new(sabe)))
+}
+
+/// Lo que se espera de cada acción de Asia al abrir su bolsa, si se pide. Sin archivo ni huella, `None`: como cualquier otra.
+pub fn aperturas(
+    ruta: Option<OsString>,
+    firmada: Option<OsString>,
+) -> Resultado<Option<Arc<Aperturas>>> {
+    let Some((bytes, huella)) = firmado(ruta, firmada)? else {
+        return Ok(None);
+    };
+    let sabe = Aperturas::lee(&bytes).ok_or("el archivo de las aperturas está dañado")?;
+    let (n, hasta) = sabe.cuantos();
+    println!("BOLSA APERTURAS contratos={n} hasta={hasta} sha256={huella}");
     Ok(Some(Arc::new(sabe)))
 }
 
