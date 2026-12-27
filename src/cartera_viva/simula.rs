@@ -67,6 +67,8 @@ struct Suma {
     rechazadas: u32,
 }
 
+/// De dónde salió la orden, a cuánto se mira, el contrato, lo llenado con su signo, el precio y lo que cobró Binance.
+type Plazo = (usize, usize, usize, f64, f64, f64);
 #[derive(Default)]
 struct Medidas {
     mensajes: u64,
@@ -77,7 +79,7 @@ struct Medidas {
     ordenes: [u64; 2],
     llenados: [u64; 2],
     extra: BTreeSet<u64>,
-    plazos: BTreeMap<u64, Vec<(usize, usize, usize, f64, f64, f64)>>,
+    plazos: BTreeMap<u64, Vec<Plazo>>,
     cambio: [[(f64, f64); 3]; 2],
 }
 impl Medidas {
@@ -341,7 +343,7 @@ impl Grabada {
         tokio::select! {
             biased;
             _ = async {
-                for hora in self.t0 / HORA_MS.. {
+                for hora in self.t0 / HORA_MS..u64::MAX / HORA_MS {
                     let inicio = hora * HORA_MS;
                     if inicio + oye > self.ahora() { al(inicio + oye - self.t0).await; }
                     let (datos, libro, indice) = {
@@ -349,7 +351,8 @@ impl Grabada {
                         (e.cola.as_ref().unwrap().datos.clone(), e.libro.clone(), e.indice.clone())
                     };
                     // Cursor de lectura independiente del que ejecuta las órdenes.
-                    let mut filas = datos.get(Cola::INICIO..).unwrap_or_default().chunks_exact(40).peekable();
+                    let (filas, _) = datos.get(Cola::INICIO..).unwrap_or_default().as_chunks::<40>();
+                    let mut filas = filas.iter().peekable();
                     let exacto = filas.clone().any(|f| f[6] == 3);
                     for s in 0..3600 {
                         let t = inicio + s * 1000;
@@ -1355,7 +1358,7 @@ pub(super) mod pruebas_cola {
         let c = e.cola.as_mut().unwrap();
         c.traza = Some(Traza::default());
         c.datos[4] = n as u8;
-        for f in c.datos[Cola::INICIO..].chunks_exact_mut(40) {
+        for f in c.datos[Cola::INICIO..].as_chunks_mut::<40>().0 {
             f[4] = 3;
         }
         c.turnos.resize_with(n, Vec::new);
