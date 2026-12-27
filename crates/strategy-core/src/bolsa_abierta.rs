@@ -20,6 +20,9 @@ use crate::bolsa_cerrada::{
 };
 use crate::bosque::{Bosque, Lector};
 
+mod en_vivo;
+pub use en_vivo::EnVivo;
+
 /// Lo que tiene que esperarse de uno, en puntos básicos, para entrar, y lo que tiene que ir en contra para salir.
 const ENTRA: f64 = 6.0;
 /// Los que mueven más dólares al día no se abren.
@@ -164,6 +167,18 @@ impl Aprendido {
     /// lo mismo.
     fn notas(&self, x: &[f64; MEDIDAS], mueve: f64) -> [f64; PLAZOS.len()] {
         std::array::from_fn(|j| self.bosques[j].nota(x) * mueve * PLAZOS[j].sqrt())
+    }
+
+    /// La nota del que tiene estas medidas. `noticia`, los minutos que hace de la última, si la hay.
+    fn nota(&self, x: &[f64; MEDIDAS], mueve: f64, noticia: Option<usize>) -> Nota {
+        let plazos = self.notas(x, mueve);
+        let puntos: f64 = plazos.iter().sum();
+        match noticia {
+            Some(hace) => Nota::Noticia(puntos, hace),
+            None if puntos.abs() > ENTRA => (self.vale(x, mueve, plazos))
+                .map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale)),
+            None => Nota::Puntos(puntos),
+        }
     }
 
     /// Lo que vale darle el sitio al que tiene estas `notas`: lo que gana su orden si se llena, en puntos básicos y sumando lo
@@ -622,19 +637,7 @@ impl Dia {
         let mut notas = vec![Nota::NoSeSabe; self.series];
         for (c, x) in (self.contratos.iter()).zip(self.medidas(viejos, cerca, ahora_ms)?) {
             notas[c.i] = match x {
-                Ok((x, noticia)) => {
-                    let mueve = c.desvio / 60f64.sqrt() * 1e4;
-                    let plazos = sabe.notas(&x, mueve);
-                    let puntos: f64 = plazos.iter().sum();
-                    let vale = || sabe.vale(&x, mueve, plazos);
-                    match noticia {
-                        Some(hace) => Nota::Noticia(puntos, hace),
-                        None if puntos.abs() > ENTRA => {
-                            vale().map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale))
-                        }
-                        None => Nota::Puntos(puntos),
-                    }
-                }
+                Ok((x, noticia)) => sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4, noticia),
                 Err(nota) => nota,
             };
         }
@@ -803,6 +806,8 @@ impl Dia {
 mod pruebas {
     use super::*;
     use crate::bosque::HOJA;
+
+    mod en_vivo;
 
     const N: usize = 20;
     /// Lunes 14 de septiembre de 2026, 02:00 UTC.
