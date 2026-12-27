@@ -4,6 +4,9 @@
 //! durante cinco minutos, y con diez contratos a la vez, en ninguno durante dos horas. Cerrar siempre puede. Con 25 contratos
 //! son 126 órdenes en cada uno; con 40, ocho; con 50, una. La que se llena o se quita deja de contar para N: son los que tienen
 //! orden a la vez. Regla y examen: PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md (26 dic 2026).
+//!
+//! Sólo cuenta las del motor de la bolsa. Binance cuenta las de toda la cuenta: en Testnet no aplica esta regla y las monedas
+//! pueden ir a la vez, pero con dinero de verdad y los dos motores habría que contarlas juntas.
 
 use super::*;
 use signal_engine::mesa_cartera::Quedan;

@@ -202,6 +202,14 @@ impl Mesa {
         }
     }
 
+    /// No hubo sitio para mandarla: ni existe, ni empieza ninguna calma. Se vuelve a intentar al segundo siguiente.
+    pub fn no_salio(&mut self, moneda: usize, id: u64) {
+        let l = &mut self.lineas[moneda];
+        if l.viva.is_some_and(|v| v.id == id) {
+            (l.viva, l.enviada_ms) = (None, None);
+        }
+    }
+
     /// Binance no conoce la orden. Recién mandada puede estar en camino, así que se espera.
     pub fn no_existe(&mut self, moneda: usize, id: u64, ahora_ms: u64) {
         let l = &mut self.lineas[moneda];

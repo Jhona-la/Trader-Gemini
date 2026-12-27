@@ -2676,9 +2676,9 @@ struct Motor {
     contrastar_cuenta: bool,
     /// Día y patrimonio de la última lectura de la cuenta.
     ultima_lectura: Option<(u64, f64)>,
-    /// Rechazadas desde el último segundo y lo que descansan la primera vez, desde y hasta cuándo descansa cada una, y cuántas
-    /// van seguidas.
-    rechazadas: Mapa<u64>,
+    /// Rechazadas desde el último segundo, con lo que descansan la primera vez y si era para cerrar; desde y hasta cuándo
+    /// descansa cada una, y cuántas van seguidas.
+    rechazadas: Mapa<(u64, bool)>,
     castigo: Mapa<(u64, u64)>,
     seguidas: Mapa<u32>,
     tamano: f64,
@@ -2799,7 +2799,7 @@ impl Motor {
                         SIN_MARGEN if de_bolsa => CASTIGO_MS / 12,
                         _ => CASTIGO_MS,
                     };
-                    self.rechazadas.insert(p.simbolo.clone(), espera);
+                    (self.rechazadas).insert(p.simbolo.clone(), (espera, p.no_abre()));
                 }
                 Ok(Respuesta::Parte {
                     llenado: 0.0,
@@ -2932,7 +2932,7 @@ impl Motor {
         (self.castigo.get(s)).is_some_and(|c| !cierra || c.0 + CASTIGO_MS > ahora)
     }
 
-    fn programar(&mut self, ahora: u64, altas: Vec<(usize, Pedido)>) -> Vec<Pedido> {
+    fn programar(&mut self, ahora: u64, mut altas: Vec<(usize, Pedido)>) -> Vec<Pedido> {
         let ocupados = self.seguimiento.values().filter(|v| v.en_vuelo).count();
         let cupo = MAX_ENVIOS.saturating_sub(ocupados);
         let mut salida = Vec::new();
@@ -2964,14 +2964,21 @@ impl Motor {
             v.en_vuelo = true;
             v.turno = ahora;
         }
+        // Primero lo que cierra: si no, dieciséis entradas que se rechazan una y otra vez lo dejan sin turno
+        altas.sort_by_key(|(_, p)| !p.no_abre());
         for (i, p) in altas {
-            if salida.len() == cupo
+            let lleno = salida.len() == cupo;
+            if lleno
                 || self.descansa(&p.simbolo, p.no_abre(), ahora)
                 || self.registro.pendientes.values().any(|s| s == &p.simbolo)
             {
                 // No encolar una cotización que quizá ya sea vieja al conseguir turno.
                 if let Some(r) = &mut self.ronda {
-                    r.mesa.parte(i, p.id, 0.0, false);
+                    if lleno {
+                        r.mesa.no_salio(i, p.id);
+                    } else {
+                        r.mesa.parte(i, p.id, 0.0, false);
+                    }
                 }
                 continue;
             }
@@ -3034,14 +3041,16 @@ impl Motor {
             confiable,
         } = foto;
         self.castigo.retain(|_, c| c.1 > ahora);
-        for (s, espera) in std::mem::take(&mut self.rechazadas) {
+        for (s, (espera, cerraba)) in std::mem::take(&mut self.rechazadas) {
             let n = self.seguidas.entry(s.clone()).or_default();
             let hasta = ahora + (espera << (*n).min(5));
             *n += 1;
             if let Some(r) = self.ronda.as_mut().filter(|_| *n >= SE_SUELTA) {
                 r.suelta(&s);
             }
-            self.castigo.insert(s, (ahora, hasta));
+            // Si lo que no dejaron fue abrir, por falta de margen o por el cupo, cerrar no espera
+            let desde = if cerraba { ahora } else { 0 };
+            self.castigo.insert(s, (desde, hasta));
         }
         let mut permite = false;
         if let Some(c) = cuenta {
@@ -5736,7 +5745,9 @@ mod pruebas {
             m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2027}"#), t - T);
             t += 1_000;
             assert!(paso(&mut m, t, &c, Some(&o)).is_empty());
-            assert_eq!(m.castigo[S], (t, t + minutos * 60_000));
+            // Lo que no dejaron fue abrir: cerrar no espera nada
+            assert_eq!(m.castigo[S], (0, t + minutos * 60_000));
+            assert!(!m.descansa(S, true, t) && m.descansa(S, false, t));
             assert!(paso(&mut m, t + minutos * 60_000 - 1, &c, Some(&o)).is_empty());
             t += minutos * 60_000 + 6_000;
             p = paso(&mut m, t, &c, Some(&o)).remove(0);
@@ -5749,14 +5760,49 @@ mod pruebas {
         m.respuesta(&p, puesta, t - T);
         assert!(m.seguidas.is_empty());
 
-        // Lo que cierra no espera más de un minuto, aunque la moneda descanse media hora.
+        // Si lo rechazado fue cerrar, cerrar no espera más de un minuto, aunque la moneda descanse media hora.
         let mut m = motor();
         m.castigo.insert(S.into(), (T, T + 32 * 60_000));
-        let mut salen = |ahora| {
-            let cierre = Pedido::cierre(S, 1.0, 99, Some(reglas_prueba())).unwrap();
-            m.programar(ahora, vec![(0, cierre)]).len()
-        };
+        let cierre = || Pedido::cierre(S, 1.0, 99, Some(reglas_prueba())).unwrap();
+        let mut salen = |ahora| m.programar(ahora, vec![(0, cierre())]).len();
         assert_eq!((salen(T + 59_999), salen(T + 60_000)), (0, 1));
+        m.respuesta(&cierre(), Ok(Respuesta::Rechazada(-1111)), 60_000);
+        paso(&mut m, T + 61_000, &cuenta(1.0, INICIO), Some(&o));
+        assert_eq!(m.castigo[S].0, T + 61_000);
+    }
+
+    /// Dieciséis entradas que el mercado rechaza una y otra vez, y una salida que va detrás por orden alfabético: sale en el
+    /// primer turno. Escenario del informe 2102 de Codex.
+    #[test]
+    fn una_salida_no_pierde_el_turno_con_las_entradas() {
+        let mut m = motor();
+        let mut c = cuenta(0.0, 50.0);
+        c.posiciones.insert("ZUSDT".into(), 0.1);
+        let mut o = de_bolsa(Mapa::from([("ZUSDT".into(), (0.0, 100.0))]));
+        for i in 0..=MAX_ENVIOS {
+            let peso = if i % 2 == 0 { 0.02 } else { -0.02 };
+            o.pesos.insert(format!("A{i:02}USDT"), (peso, 100.0));
+        }
+        let reglas = (o.pesos.keys())
+            .map(|s| (s.clone(), reglas_prueba()))
+            .collect();
+        let mut r = Ronda::nueva(&o, &c, &reglas, 7, 14.0).unwrap();
+        r.mueve(&o.pesos, 700.0, true);
+        m.ronda = Some(r);
+        let mut turno = |t: u64| {
+            let l = libro(t)[S];
+            let libros = o.pesos.keys().map(|s| (s.clone(), l)).collect();
+            let salen = m.gestionar(t, &libros, false).unwrap();
+            assert!(salen.len() <= MAX_ENVIOS);
+            for p in &salen {
+                m.respuesta(p, Ok(Respuesta::Rechazada(CRUZARIA)), t - T);
+            }
+            salen.into_iter().map(|p| p.simbolo).collect::<Vec<_>>()
+        };
+        let primero = turno(T);
+        assert_eq!((primero.len(), primero[0].as_str()), (MAX_ENVIOS, "ZUSDT"));
+        // Las que no cupieron no empiezan ninguna calma: salen en el turno siguiente
+        assert_eq!(turno(T + 1_000), ["A15USDT", "A16USDT"]);
     }
 
     #[test]

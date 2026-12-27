@@ -113,8 +113,8 @@ impl Oido {
         match v["e"].as_str() {
             // Uno que llega tarde no se lleva por delante al de después
             Some("aggTrade") => {
-                let numero = v["a"].as_u64().unwrap_or(u64::MAX);
-                if ficha.0[TRATO].fetch_max(numero, Relaxed) <= numero {
+                let numero = v["a"].as_u64();
+                if numero.is_none_or(|n| ficha.0[TRATO].fetch_max(n, Relaxed) <= n) {
                     pon(PRECIO, "p");
                 }
             }
@@ -389,6 +389,15 @@ mod pruebas {
         assert!(o.recibe(0, nuevo));
         assert!(o.recibe(0, TRATO)); // a=5933014, T=123456785, precio 401,10
         assert_eq!(o.mirada().unwrap().precios[T], 402.10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_trato_sin_numero_no_tapa_los_que_llegan_despues() {
+        let o = abierto();
+        o.rellena(&mirada(400.0, 400.0, (399.99, 400.01)));
+        let sin_numero = r#"{"e":"aggTrade","s":"TSLAUSDT","p":"399.10","T":123456784}"#;
+        assert!(o.recibe(0, sin_numero) && o.recibe(0, TRATO));
+        assert_eq!(o.mirada().unwrap().precios[T], 401.10);
     }
 
     /// El caso que debe fallar: seguir decidiendo con lo último que se oyó cuando la conexión se ha quedado muda sin cortarse.
