@@ -480,9 +480,17 @@ impl Aperturas {
         let a: Self = serde_json::from_slice(bytes).ok()?;
         let peso = |x: f64| x.is_finite() && x.abs() <= 2.0;
         let bien = |(s, a): (&String, &Apertura)| {
-            let otros = (a.otros.iter()).all(|(o, x)| o.ends_with("USDT") && o != s && peso(*x));
+            let mut vistos = BTreeSet::from([s]);
+            let otros = a
+                .otros
+                .iter()
+                .all(|(o, x)| o.ends_with("USDT") && vistos.insert(o) && peso(*x));
+            // El propio contrato sí cuenta en la media de su grupo
+            let mut suyos = BTreeSet::new();
             let grupo = (a.grupo.as_ref()).is_none_or(|(g, x)| {
-                !g.is_empty() && g.iter().all(|o| o.ends_with("USDT")) && peso(*x)
+                !g.is_empty()
+                    && g.iter().all(|o| o.ends_with("USDT") && suyos.insert(o))
+                    && peso(*x)
             });
             let dura = |(cerro, abre): &(u64, u64)| {
                 let duerme = abre.saturating_sub(*cerro);
@@ -1627,6 +1635,8 @@ mod pruebas {
             ("otros", json!([["EWYUSDT", 0.5], ["XUSDT", 0.5]])),
             ("otros", json!([["EWY", 0.5]])),
             ("otro", json!(["EWYUSDT", 0.5])),
+            ("otros", json!([["YUSDT", 0.5], ["YUSDT", 0.4]])),
+            grupo(&["YUSDT", "YUSDT"], -1.25),
             grupo(&[], 1.0),
             grupo(&["YUSDT", "Z"], 1.0),
             grupo(&["YUSDT"], 2.1),

@@ -98,16 +98,28 @@ impl Seguro {
     }
 }
 impl Motor {
+    pub(super) fn plazo_entrega(&mut self, t: u64, leida: bool) -> u64 {
+        if !leida
+            || self
+                .entrega
+                .is_some_and(|(_, u)| t < u || t.saturating_sub(u) >= 120_000)
+        {
+            self.entrega = None;
+        }
+        self.entrega.map_or(t, |(desde, _)| desde)
+    }
+
     pub(super) async fn entregar<B: Bolsa>(
         &mut self,
         b: &Arc<B>,
         c: &Cuenta,
         reglas: &Mapa<Reglas>,
-        hasta: u64,
+        desde: u64,
         pedidos: &mut Vec<Pedido>,
     ) -> Resultado<bool> {
         let t = b.ahora();
-        let vence = t.saturating_sub(hasta) >= 120_000;
+        self.entrega = Some((desde, t));
+        let vence = t.saturating_sub(desde) >= 120_000;
         let libre =
             self.seguimiento.is_empty() && self.resueltas.is_empty() && self.auxiliares.is_empty();
         let seguros = &self.registro.diario.seguros;
@@ -123,8 +135,10 @@ impl Motor {
             let seguros = &self.registro.diario.seguros;
             let mut sin = c.clone();
             sin.posiciones.retain(|s, q| {
-                let vale =
-                    |&(x, u): &(f64, u64)| x * *q > 0.0 && u > 0 && t.saturating_sub(u) < 120_000;
+                // Sin lista nueva no se da por ausente una parada confirmada antes del corte.
+                let vale = |&(x, u): &(f64, u64)| {
+                    x * *q > 0.0 && u > 0 && (lectura.is_err() || t.saturating_sub(u) < 120_000)
+                };
                 !seguros.get(s).is_some_and(|a| a.vivas.values().any(vale))
             });
             if !sin.posiciones.is_empty() {
@@ -143,7 +157,6 @@ impl Motor {
         }
         let actual = b.cuenta(true).await?;
         if actual.dobles || actual.posiciones != c.posiciones {
-            self.registro.diario.relevo = Some(b.saldos(&actual)?);
             self.contrastar_cuenta = true;
             return Ok(false);
         }
@@ -159,7 +172,7 @@ impl Motor {
         let lista = b.paradas().filter(|_| bolsa);
         self.protege = lista.is_some();
         let Some(m) = lista else { return };
-        let entrega = self.registro.diario.relevo.is_some();
+        let entrega = self.entrega.is_some() || self.registro.diario.recibido;
         let seguros = &mut self.registro.diario.seguros;
         for a in seguros.values_mut() {
             a.vivas.values_mut().for_each(|v| v.1 = 0);
@@ -230,7 +243,7 @@ impl Motor {
         let bolsa = Arc::clone(b);
         let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
-        let salir = fin && r.diario.relevo.is_none();
+        let salir = fin && self.entrega.is_none();
         let toca = |a: &Seguro| t >= a.proximo || salir && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
             let ms = match (fin || apagar, a.renovar) {
@@ -256,7 +269,7 @@ impl Motor {
         }
     }
     pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
-        let confirmar = self.espera.is_some() || self.registro.diario.relevo.is_some();
+        let confirmar = self.espera.is_some() || self.entrega.is_some();
         let a = self.registro.diario.seguros.entry(s.clone()).or_default();
         let no = v["code"].as_i64().filter(|c| *c < 0);
         let misma = v["clientAlgoId"] == id;

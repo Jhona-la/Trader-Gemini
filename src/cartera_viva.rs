@@ -1268,6 +1268,11 @@ enum Vuelta {
 struct Diario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relevo: Option<Mapa<f64>>,
+    #[serde(skip)]
+    recibido: bool,
+    // La prohibición de reabrir sobrevive a una caída hasta el FIN de esta sesión.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    sin_abrir: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Mapa::is_empty")]
     seguros: Mapa<parada::Seguro>,
     dia: Option<u64>,
@@ -1331,19 +1336,65 @@ struct Registro {
     pendientes: Abiertas,
 }
 
-impl Registro {
-    async fn contrastar_relevo(&self, b: &impl Bolsa) -> Resultado<()> {
-        if let Some(d) = &self.diario.relevo {
-            b.reservada().await?;
-            let c = b.cuenta(true).await?;
-            let (reales, dobles) = (b.saldos(&c)?, c.dobles);
-            if dobles || *d != reales {
-                return Err(format!("diario={d:?} Binance={reales:?} dobles={dobles}"));
+// Ambos motores pasan el control antes de que cualquiera pueda abrir.
+async fn recibir<B: Bolsa>(
+    motores: &mut [(&B, &mut Registro, &Path)],
+    config: &mut Configuracion<'_>,
+) -> Resultado<()> {
+    if config.hasta == Some(1) {
+        return Ok(());
+    }
+    for (b, r, _) in motores.iter_mut() {
+        let Some(d) = &r.diario.relevo else { continue };
+        if config.alto.exists() {
+            return Ok(());
+        }
+        b.reservada().await?;
+        let c = b.cuenta(true).await?;
+        let reales = b.saldos(&c)?;
+        let mut cerrar = c.dobles;
+        if cerrar {
+            eprintln!("RELEVO dos lados en la cuenta {reales:?}");
+        }
+        let nuevas = reales.keys().filter(|s| !d.contains_key(*s));
+        for s in d.keys().chain(nuevas) {
+            let antes = d.get(s).copied().unwrap_or_default();
+            let hay = reales.get(s).copied().unwrap_or_default();
+            if antes == hay {
+                continue;
+            }
+            if hay == 0. || antes != 0. && hay.signum() == antes.signum() && hay.abs() < antes.abs()
+            {
+                println!("RELEVO {s} diario={antes} Binance={hay}, se acepta");
+                if b.paradas().is_some() {
+                    r.diario.sin_abrir.insert(s.clone());
+                }
+            } else {
+                eprintln!("RELEVO {s} diario={antes} Binance={hay}, se cierra todo");
+                cerrar = true;
             }
         }
-        Ok(())
+        if cerrar {
+            // Si se interrumpe el cierre, el vigilante también debe retomarlo como ALTO.
+            if let Err(e) = std::fs::File::create_new(config.alto) {
+                eprintln!("RELEVO no se pudo marcar ALTO: {e}");
+            }
+            config.hasta = Some(1);
+            config.relevo = false;
+            return Ok(());
+        }
     }
+    // Primero bolsa, con las prohibiciones. Una caída entre escrituras sólo deja por consumir monedas.
+    for (_, r, ruta) in motores.iter_mut().rev() {
+        if r.diario.relevo.take().is_some() {
+            r.diario.recibido = true;
+            r.guardar(ruta)?;
+        }
+    }
+    Ok(())
+}
 
+impl Registro {
     fn leer(ruta: &Path, cuenta: String) -> Resultado<Self> {
         let r: Self = match std::fs::read(ruta) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "estado ilegible")?,
@@ -3220,6 +3271,8 @@ impl Comun {
 }
 
 struct Motor {
+    // Primera y última respuesta seguidas durante la entrega.
+    entrega: Option<(u64, u64)>,
     espera: Option<u64>,
     protege: bool,
     auxiliares: JoinSet<parada::Acuse>,
@@ -3265,6 +3318,7 @@ impl Motor {
             })
             .collect();
         Self {
+            entrega: None,
             espera: None,
             registro,
             seguimiento,
@@ -3613,7 +3667,9 @@ impl Motor {
             }
             let lineas = r.nombres.iter().enumerate();
             for (i, s) in lineas.filter(|(i, _)| solo.is_none_or(|j| *i == j)) {
-                if self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora)) {
+                if self.registro.diario.sin_abrir.contains(s)
+                    || self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora))
+                {
                     r.mesa.no_abre(i);
                 }
             }
@@ -3826,6 +3882,17 @@ impl Motor {
             (Some(n), Some(Vuelta::Desde(t))) if dia_utc(t) == dia_utc(ahora) && ahora.saturating_sub(t) >= n)
     }
 
+    fn pedidos(&mut self, decision: Resultado<Vec<Pedido>>, entrega: bool) -> Vec<Pedido> {
+        decision.unwrap_or_else(|e| {
+            eprintln!("sin decisión: {e}");
+            if !entrega {
+                self.impedir_vuelta();
+                self.registro.diario.liquidando = true;
+            }
+            Vec::new()
+        })
+    }
+
     fn decidir(&mut self, foto: Foto<'_>) -> Resultado<Vec<Pedido>> {
         let Foto {
             ahora,
@@ -3883,7 +3950,7 @@ impl Motor {
             self.registro.diario.liquidando |= c.dobles;
             // Al arrancar, lo que haya de más en la cuenta sube el listón del día. Si no, con un ingreso, o al pasar a
             // contar también los USDC, el freno no saltaría hasta el día siguiente.
-            if self.ultima_lectura.is_none() && self.registro.diario.relevo.is_none() {
+            if self.ultima_lectura.is_none() && !self.registro.diario.recibido {
                 if let Some(x) = &mut self.registro.diario.inicio {
                     *x = x.max(c.patrimonio);
                 }
@@ -4334,7 +4401,7 @@ pub async fn ejecutar(
         .try_lock()
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
     let retoma = config.estado.try_exists().map_err(|e| e.to_string())?;
-    let registro = Registro::leer(config.estado, cuenta.clone())?;
+    let mut registro = Registro::leer(config.estado, cuenta.clone())?;
     let estado = config
         .estado
         .with_file_name(match config.estado.file_name() {
@@ -4380,13 +4447,14 @@ pub async fn ejecutar(
             reserva.comprobar(s)?;
         }
     }
-    // El rescate comprueba la cuenta, pero no exige una entrega completa para cerrar.
-    let rescate = config.hasta == Some(1);
-    if !rescate {
-        registro.contrastar_relevo(b.as_ref()).await?;
-    }
+    let mut config = config;
     let seis = Receta::Seis(Arc::new(seis.clone()), config.parejas);
     let Some(mut bolsa) = bolsa else {
+        recibir(
+            &mut [(b.as_ref(), &mut registro, config.estado)],
+            &mut config,
+        )
+        .await?;
         return llevar(b, seis, registro, retoma, config).await;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
@@ -4407,21 +4475,29 @@ pub async fn ejecutar(
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
     }
+    let mut suyo = Registro::leer(&estado, cuenta)?;
+    if config.relevo || suyo.diario.relevo.is_some() || !suyo.diario.sin_abrir.is_empty() {
+        bolsa.paradas.get_or_insert_default();
+    }
+    if config.hasta != Some(1)
+        && (!retoma || !reanuda)
+        && (registro.diario.relevo.is_some() || suyo.diario.relevo.is_some())
+    {
+        return Err("falta un diario para el relevo".into());
+    }
+    recibir(
+        &mut [
+            (b.as_ref(), &mut registro, config.estado),
+            (&bolsa, &mut suyo, &estado),
+        ],
+        &mut config,
+    )
+    .await?;
     let otra = Configuracion {
         estado: &estado,
         tamano: ajustes.veces,
         ..config
     };
-    let suyo = Registro::leer(&estado, cuenta)?;
-    if config.relevo || suyo.diario.relevo.is_some() {
-        bolsa.paradas.get_or_insert_default();
-    }
-    if !rescate {
-        if registro.diario.relevo.is_some() != suyo.diario.relevo.is_some() {
-            return Err("falta el relevo en uno de los dos diarios".into());
-        }
-        suyo.contrastar_relevo(&bolsa).await?;
-    }
     let bolsa = Arc::new(bolsa);
     let aparte = async {
         let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
@@ -4471,11 +4547,12 @@ async fn llevar<B: Bolsa>(
         intentos += 1;
         if intentos == 6 {
             // Sólo la cuenta dedicada puede retomar cierres sin haber verificado la reserva.
-            if !retoma || reparto::activo() || config.relevo || registro.diario.relevo.is_some() {
+            if !retoma || reparto::activo() {
                 return Err(e);
             }
             eprintln!("se retoma sólo para cerrar");
             config.hasta = Some(0);
+            config.relevo = false;
             break;
         }
         tokio::time::sleep(RESPIRO).await;
@@ -4568,7 +4645,7 @@ async fn vigilar<B: Bolsa>(
     config: Configuracion<'_>,
 ) -> Resultado<Registro> {
     let receta = receta.into();
-    let recibe = registro.diario.relevo.is_some();
+    let recibe = registro.diario.recibido || registro.diario.relevo.is_some();
     // El mismo límite se aplica al objetivo y a las altas que esperan el guardado en Camino.
     let mut config = config;
     if config.relevo {
@@ -5106,10 +5183,12 @@ async fn vigilar<B: Bolsa>(
         if entrega.is_some() {
             objetivo = None;
         } else if parar {
+            motor.entrega = None;
             motor.registro.diario.relevo = None;
             motor.impedir_vuelta();
             if fin && (!motor.protege || motor.limpia()) {
-                if recibe || config.relevo {
+                if recibe || config.relevo || !motor.registro.diario.sin_abrir.is_empty() {
+                    motor.registro.diario.sin_abrir.clear();
                     motor.registro.guardar(config.estado)?;
                 } else if motor.protege || motor.espera.is_some() {
                     let _ = motor.registro.guardar(config.estado);
@@ -5142,12 +5221,9 @@ async fn vigilar<B: Bolsa>(
             let ronda: &[String] = motor.ronda.as_ref().map_or(&[], |r| &r.nombres);
             b.seguir_libros(c, ronda);
         }
-        let mut pedidos = decision.unwrap_or_else(|e| {
-            eprintln!("sin decisión: {e}");
-            motor.impedir_vuelta();
-            motor.registro.diario.liquidando = true;
-            Vec::new()
-        });
+        let decidida = decision.is_ok();
+        let mut pedidos = motor.pedidos(decision, entrega.is_some());
+        let desde = entrega.map(|_| motor.plazo_entrega(ahora, cuenta.is_some()));
         if let Some(c) = &cuenta {
             if recibe && confiable && !parar && motor.resueltas.is_empty() {
                 if let Receta::Bolsa(a) = &receta {
@@ -5159,12 +5235,15 @@ async fn vigilar<B: Bolsa>(
                     }
                 }
             }
-            if !parar && (config.relevo || recibe) {
-                motor.registro.diario.relevo = Some(b.saldos(c)?);
-            }
-            if let Some(h) = entrega.filter(|_| iniciada) {
+            if let Some(h) = desde.filter(|_| iniciada && decidida) {
                 match motor.entregar(&b, c, &reglas, h, &mut pedidos).await {
-                    Ok(true) if camino.envios.is_empty() && !config.alto.exists() => {
+                    Ok(true)
+                        if camino.envios.is_empty()
+                            && b.ahora() >= ahora
+                            && !config.alto.exists() =>
+                    {
+                        motor.registro.diario.sin_abrir.clear();
+                        motor.registro.diario.relevo = Some(b.saldos(c)?);
                         motor.registro.guardar(config.estado)?;
                         return Ok(motor.registro);
                     }
