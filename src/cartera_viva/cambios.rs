@@ -273,7 +273,10 @@ impl Lector {
             self.visto = None; // Rehacer sobre la versión que acaba de entrar.
             return Ok(());
         }
-        c.pendiente = Some(Arc::new(p));
+        if let Some(p) = c.pendiente.replace(Arc::new(p)) {
+            let n = p.hecho.numero;
+            println!("CAMBIO SUSTITUIDO numero={n}: lo suyo no entra");
+        }
         println!("CAMBIO PREPARADO numero={numero} desde={desde}");
         Ok(())
     }
