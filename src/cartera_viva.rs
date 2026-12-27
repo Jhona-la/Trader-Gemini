@@ -59,6 +59,7 @@ mod abierta;
 mod apunte;
 mod cerrada;
 mod contrato;
+mod cupo;
 mod fuera;
 mod gemelos;
 mod guardado;
@@ -131,7 +132,7 @@ pub struct Configuracion<'a> {
     pub aprendido: Option<&'a Arc<Aprendido>>,
     /// Lo aprendido de los días de entre semana. Sin esto, con la bolsa abierta no se lleva ninguno.
     pub semana: Option<&'a Arc<DeSemana>>,
-    /// Cada cuántos segundos se deciden los contratos de bolsa, de 1 a 60. Cada minuto, si no se dice.
+    /// Cada cuántos segundos se deciden los contratos de bolsa, de 5 a 60. Cada minuto, si no se dice.
     pub cada_bolsa: Option<u64>,
     /// Lo mismo, con la bolsa abierta. Con menos de quince, los precios se escuchan en vez de preguntarse.
     pub cada_semana: Option<u64>,
@@ -142,6 +143,9 @@ pub struct Configuracion<'a> {
     pub pierde_bolsa: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
     pub delante_bolsa: bool,
+    /// En cuántos contratos de bolsa se tienen órdenes a la vez, de 10 a 40. Si no se dice, los que deja Binance según cada
+    /// cuánto se decide.
+    pub contratos_bolsa: Option<usize>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
@@ -171,6 +175,7 @@ impl Default for Configuracion<'_> {
             en_uno: None,
             pierde_bolsa: None,
             delante_bolsa: false,
+            contratos_bolsa: None,
             quita_bolsa: None,
             parejas: 0.0,
             velas: None,
@@ -191,14 +196,19 @@ impl Configuracion<'_> {
         if !(1.0..=hasta).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
             return Err(format!("el de los contratos de bolsa va de 1 a {hasta}"));
         }
-        ritmo(self.cada_bolsa)?;
-        ritmo(self.cada_semana)?;
+        // Los dos motores preguntan por la cuenta y por el libro donde operan: a cada segundo no llega el cupo
+        if ritmo(self.cada_bolsa)?.min(ritmo(self.cada_semana)?) < 5_000 {
+            return Err("los contratos de bolsa se deciden cada 5 segundos como mucho".into());
+        }
         if self.en_uno.is_some_and(|x| !(0.05..=1.2).contains(&x)) {
             return Err("en un contrato de bolsa se pone de 0,05 a 1,2 veces la cuenta".into());
         }
         if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.05..=0.2).contains(&x))
         {
             return Err("un salto se puede llevar de 0,05 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+        }
+        if (self.contratos_bolsa).is_some_and(|n| !(10..=40).contains(&n)) {
+            return Err("se tienen órdenes en 10 a 40 contratos de bolsa a la vez".into());
         }
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
@@ -265,6 +275,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
         delante: config.delante_bolsa,
+        contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
     })
 }
@@ -1397,6 +1408,8 @@ struct Ronda {
     reales: Vec<Option<f64>>,
     /// Lo que se querría en cada pata si no hubiera pareja.
     sin_pareja: Mapa<f64>,
+    /// En cuántos contratos se tienen órdenes en cada ciclo de Binance, si se cuentan.
+    contratos: Option<usize>,
     mesa: Mesa,
 }
 
@@ -1579,6 +1592,7 @@ impl Ronda {
             retiradas: fuera.into_iter().collect(),
             reales,
             sin_pareja,
+            contratos: objetivo.vivo.as_ref().map(cerrada::Vivo::contratos),
             mesa,
         })
     }
@@ -1597,6 +1611,7 @@ impl Ronda {
     fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
+                self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
@@ -1867,6 +1882,10 @@ const RETIRADA_MS: u64 = 3 * MS_POR_DIA_UTC;
 /// La posición pasaría de lo que Binance deja con el apalancamiento que tiene esa moneda. Con menos
 /// apalancamiento deja más, así que se baja un escalón cada vez que lo dice.
 const NO_CABE: i64 = -2027;
+/// No hay margen: casi siempre, porque lo que se acaba de quitar todavía lo ocupa.
+const SIN_MARGEN: i64 = -2019;
+/// Demasiadas órdenes sin llenar: en ese contrato, o en todos, no se puede abrir durante un rato. Véase [`cupo`].
+const SIN_CUPO: i64 = -4400;
 const ESCALONES: [u8; 4] = [10, 5, 3, 2];
 
 // positionRisk V2 y account V2 incluyen también las filas a cero. En hedge manda el menor.
@@ -2657,11 +2676,14 @@ struct Motor {
     contrastar_cuenta: bool,
     /// Día y patrimonio de la última lectura de la cuenta.
     ultima_lectura: Option<(u64, f64)>,
-    /// Rechazadas desde el último segundo, desde y hasta cuándo descansa cada una, y cuántas van seguidas.
-    rechazadas: BTreeSet<String>,
+    /// Rechazadas desde el último segundo y lo que descansan la primera vez, desde y hasta cuándo descansa cada una, y cuántas
+    /// van seguidas.
+    rechazadas: Mapa<u64>,
     castigo: Mapa<(u64, u64)>,
     seguidas: Mapa<u32>,
     tamano: f64,
+    /// Las órdenes puestas, para no llegar a las que Binance no deja.
+    cupo: cupo::Cupo,
 }
 
 impl Motor {
@@ -2688,10 +2710,11 @@ impl Motor {
             distancias: Mapa::new(),
             contrastar_cuenta: true,
             ultima_lectura: None,
-            rechazadas: BTreeSet::new(),
+            rechazadas: Mapa::new(),
             castigo: Mapa::new(),
             seguidas: Mapa::new(),
             tamano: 1.0,
+            cupo: cupo::Cupo::default(),
         }
     }
 
@@ -2757,6 +2780,10 @@ impl Motor {
         } else {
             v.calladas = 0;
         }
+        let salio = !matches!(respuesta, Ok(Respuesta::SinTurno | Respuesta::Rechazada(_)));
+        if p.metodo == Metodo::Post && !salio {
+            self.cupo.no_cuenta(&p.simbolo);
+        }
         // El gobernador ni siquiera dejó salir el POST. No hay nada que consultar.
         let respuesta = match respuesta {
             Ok(Respuesta::SinTurno) if p.metodo == Metodo::Post => Ok(Respuesta::Parte {
@@ -2765,7 +2792,14 @@ impl Motor {
             }),
             Ok(Respuesta::Rechazada(codigo)) => {
                 if codigo != CRUZARIA {
-                    self.rechazadas.insert(p.simbolo.clone());
+                    let de_bolsa = self.ronda.as_ref().is_some_and(|r| r.bolsa);
+                    let espera = match codigo {
+                        SIN_CUPO => 5 * CASTIGO_MS,
+                        // Los de bolsa se deciden cada poco, y al momento siguiente ya cabe
+                        SIN_MARGEN if de_bolsa => CASTIGO_MS / 12,
+                        _ => CASTIGO_MS,
+                    };
+                    self.rechazadas.insert(p.simbolo.clone(), espera);
                 }
                 Ok(Respuesta::Parte {
                     llenado: 0.0,
@@ -2841,6 +2875,11 @@ impl Motor {
                 .is_none()
             {
                 return Err("se agotaron los identificadores".into());
+            }
+            if let Some(n) = r.contratos {
+                (self.cupo).mira(ahora, self.registro.pendientes.values());
+                let quedan = |s: &String| self.cupo.quedan(s, n);
+                r.mesa.quedan(r.nombres.iter().map(quedan).collect());
             }
             for m in r.segundo(ahora, libros, &mut self.distancias, parada) {
                 let (i, id) = clave(m);
@@ -2939,6 +2978,7 @@ impl Motor {
             self.registro.pendientes.insert(p.id, p.simbolo.clone());
             self.seguimiento
                 .insert(p.id, Seguimiento::nuevo(ahora, false));
+            self.cupo.puesta(&p.simbolo);
             salida.push(p);
         }
         salida
@@ -2972,6 +3012,7 @@ impl Motor {
             self.registro.siguiente = id.checked_add(1).ok_or("se agotaron los identificadores")?;
             self.registro.pendientes.insert(id, s.clone());
             self.seguimiento.insert(id, Seguimiento::nuevo(ahora, true));
+            self.cupo.puesta(&p.simbolo);
             salida.push(p);
             ocupados += 1;
         }
@@ -2993,9 +3034,9 @@ impl Motor {
             confiable,
         } = foto;
         self.castigo.retain(|_, c| c.1 > ahora);
-        for s in std::mem::take(&mut self.rechazadas) {
+        for (s, espera) in std::mem::take(&mut self.rechazadas) {
             let n = self.seguidas.entry(s.clone()).or_default();
-            let hasta = ahora + (CASTIGO_MS << (*n).min(5));
+            let hasta = ahora + (espera << (*n).min(5));
             *n += 1;
             if let Some(r) = self.ronda.as_mut().filter(|_| *n >= SE_SUELTA) {
                 r.suelta(&s);
@@ -4248,6 +4289,49 @@ mod pruebas {
         }
     }
 
+    /// Con 40 contratos con órdenes, Binance deja ocho en cada uno cada diez minutos: cinco para abrir y siete para cerrar.
+    #[test]
+    fn en_un_ciclo_no_se_ponen_mas_ordenes_de_las_que_deja_binance() {
+        let parte = |llenado, sigue| Ok(Respuesta::Parte { llenado, sigue });
+        for (lleva, peso, caben) in [(0.0, 0.1, 5), (1.0, 0.0, 7)] {
+            let mut m = motor();
+            let o = de_bolsa(Mapa::from([(S.into(), (peso, 100.0))]));
+            m.cupo.mira(T + cupo::CICLO_MS, std::iter::empty());
+            let mut puestas = [0, 0];
+            // Cada minuto el precio se va un poco, y la orden querría ir detrás
+            for i in 0..20 {
+                let t = T - T % cupo::CICLO_MS + cupo::CICLO_MS + i * MINUTO_MS;
+                if let Some(r) = &mut m.ronda {
+                    r.contratos = Some(40);
+                    r.mueve(&o.pesos, INICIO, true);
+                }
+                for s in 0..3 {
+                    let c = Cotizacion {
+                        compra: 100.0 + 0.1 * i as f64,
+                        venta: 100.01 + 0.1 * i as f64,
+                        hora_ms: t + s * 1_000,
+                    };
+                    let libros = Mapa::from([(S.into(), c)]);
+                    let foto = Foto {
+                        ahora: t + s * 1_000,
+                        cuenta: Some(&cuenta(lleva, INICIO)),
+                        objetivo: Some(&o),
+                        reglas: &contratos(),
+                        libros: &libros,
+                        referencia: Some((dia_utc(T), INICIO)),
+                        confiable: true,
+                    };
+                    for p in m.decidir(foto).unwrap() {
+                        let pone = p.metodo == Metodo::Post;
+                        puestas[(i / 10) as usize] += u32::from(pone);
+                        m.respuesta(&p, parte(0.0, pone), 100);
+                    }
+                }
+            }
+            assert_eq!(puestas, [caben, caben], "{lleva}");
+        }
+    }
+
     #[test]
     fn cada_minuto_puede_querer_otra_cosa_y_la_orden_aguanta_en_su_sitio() {
         let quiere = |r: &mut Ronda, p: f64| {
@@ -4290,6 +4374,29 @@ mod pruebas {
         assert!(pide(&mut r, 120).is_empty());
         quiere(&mut r, -0.106);
         pone(&pide(&mut r, 123), Lado::Venta, 0.06);
+    }
+
+    #[test]
+    fn si_desaparece_su_precio_se_retira_la_entrada_aunque_siga_el_libro() {
+        let mut m = motor();
+        let c = cuenta(0.0, INICIO);
+        let mut o = de_bolsa(objetivo().pesos);
+        let p = paso(&mut m, T, &c, Some(&o)).remove(0);
+        assert!(!p.no_abre());
+        let viva = Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        };
+        m.respuesta(&p, Ok(viva), 100);
+        // El cálculo sigue, pero omite el símbolo sin precio real.
+        o.pesos.remove(S);
+        let r = m.ronda.as_mut().unwrap();
+        r.mueve(&o.pesos, INICIO, true);
+        r.espera_ganar(&o.gana);
+        let pedidos = paso(&mut m, T + 1_000, &c, Some(&o));
+        assert!(pedidos
+            .iter()
+            .any(|x| x.id == p.id && x.metodo == Metodo::Delete));
     }
 
     #[test]
@@ -4657,7 +4764,7 @@ mod pruebas {
         (c.tamano_bolsa, c.cada_bolsa) = (Some(7.0), Some(15));
         assert_eq!(llega(&c), Ok((7.0, 15_000)));
         for cada in [0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 120] {
-            let vale = [1, 5, 10, 15, 20, 30, 60].contains(&cada);
+            let vale = [5, 10, 15, 20, 30, 60].contains(&cada);
             let c = Configuracion {
                 cada_bolsa: Some(cada),
                 ..Default::default()

@@ -6,7 +6,7 @@
 use super::oido::Canal;
 use super::*;
 use futures_util::future::{join_all, try_join};
-use strategy_core::bolsa_abierta::{self as regla, Cerca, Viejos, CERCA};
+use strategy_core::bolsa_abierta::{self as regla, Cerca, Nota, Viejos, CERCA};
 
 /// Velas de un minuto que se piden de una vez. Con una más, Binance cobra el doble.
 const DE_UNA: usize = 1_000;
@@ -31,6 +31,8 @@ pub(super) struct Minutero {
     filas: Mapa<Fila>,
     /// Lo de hace más de una hora, y en qué minuto se resumió.
     viejos: Option<(u64, Viejos)>,
+    /// Cuándo se vio por última vez que un contrato se había movido como si hubiera una noticia.
+    noticias: Mapa<u64>,
 }
 
 impl Default for Minutero {
@@ -41,6 +43,7 @@ impl Default for Minutero {
             van: 0,
             filas: Mapa::new(),
             viejos: None,
+            noticias: Mapa::new(),
         }
     }
 }
@@ -206,6 +209,27 @@ impl Minutero {
         Ok(())
     }
 
+    /// El que ha tenido una noticia la sigue teniendo todo su rato, aunque se viera un solo segundo y no haya quedado en ningún
+    /// minuto en punto.
+    fn recuerda(&mut self, nombres: &[String], notas: Vec<Nota>, ahora: u64) -> Vec<Nota> {
+        let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
+        self.noticias.retain(|_, t| hace(*t) < regla::CALLA);
+        let una = |(s, nota): (&String, Nota)| match nota {
+            Nota::Noticia(_, minutos) => {
+                let t = ahora.saturating_sub(minutos as u64 * MINUTO_MS);
+                let visto = self.noticias.entry(s.clone()).or_default();
+                *visto = t.max(*visto);
+                nota
+            }
+            Nota::Puntos(x) => match self.noticias.get(s) {
+                Some(t) => Nota::Noticia(x, hace(*t)),
+                None => nota,
+            },
+            _ => nota,
+        };
+        nombres.iter().zip(notas).map(una).collect()
+    }
+
     /// Resume lo de hace más de una hora, si ha acabado otro minuto o si hay otro `dia`.
     fn resume(&mut self, dia: &regla::Dia, nombres: &[String], ahora: u64) {
         let minuto = ahora / MINUTO_MS;
@@ -310,7 +334,7 @@ pub(super) fn notas(
     mirada: &Mirada,
     ahora: u64,
     minutero: &mut Minutero,
-) -> Resultado<Vec<regla::Nota>> {
+) -> Resultado<Vec<Nota>> {
     if mirada.indices.is_empty() {
         return Err("no se sabe lo que valen las acciones".into());
     }
@@ -325,7 +349,8 @@ pub(super) fn notas(
         };
         minutero.cerca(s, hueco)
     };
-    (dia.notas(viejos, cerca, ahora, sabe)).ok_or_else(|| "contratos insuficientes".into())
+    let notas = (dia.notas(viejos, cerca, ahora, sabe)).ok_or("contratos insuficientes")?;
+    Ok(minutero.recuerda(nombres, notas, ahora))
 }
 
 #[cfg(test)]
@@ -649,6 +674,43 @@ mod pruebas {
             memoria.desde,
             Mapa::from([("C03USDT".to_string(), (false, b.ahora()))])
         );
+    }
+
+    #[tokio::test]
+    async fn la_noticia_del_segundo_uno_sigue_vetando_en_el_dos() {
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let mut memoria = Memoria::default();
+        let c = Cuenta {
+            patrimonio: 50.0,
+            ..Default::default()
+        };
+        let ajustes = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            pierde: 0.18,
+            cada_semana: 1_000,
+            ..con_semana()
+        };
+        let mut o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria)
+            .await
+            .unwrap();
+        b.salta.store(T + 2_000, Ordering::Relaxed);
+        let s = nombre(3);
+        for ms in [1_300, 2_300] {
+            b.ahora.store(T + ms, Ordering::Relaxed);
+            let mut mirada = Mirada::pide(&b, true).await.unwrap();
+            if ms == 1_300 {
+                // Supera siete desviaciones y vuelve antes del minuto en punto.
+                let p = mirada.precios[&s] * 1.10;
+                mirada.precios.insert(s.clone(), p);
+                mirada.libros.insert(s.clone(), (p * 0.9999, p * 1.0001));
+            }
+            o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            assert!(!o.toca(b.ahora()), "el cálculo debe terminar");
+            assert_eq!(o.pesos[&s].0, 0.0, "se abrió en el milisegundo {ms}");
+        }
+        assert!(o.pesos[&nombre(4)].0 < 0.0, "sin noticia sí puede entrar");
     }
 
     /// Decidiendo cada cuarto de minuto, el último minuto acaba ahora y el de antes, hace sesenta segundos. De cuando no se

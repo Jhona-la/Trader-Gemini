@@ -20,13 +20,14 @@ const PREGUNTA: Duration = Duration::from_secs(15);
 const DE_UNA: usize = 100;
 const ENTRE_UNO_Y_OTRO: Duration = Duration::from_millis(250);
 
-/// El precio de un contrato, el de su acción y los dos de su libro. Cero, si no se sabe.
+/// El precio de un contrato, el de su acción, los dos de su libro y el número del último trato. Cero, si no se sabe.
 #[derive(Default)]
-struct Ficha([AtomicU64; 4]);
+struct Ficha([AtomicU64; 5]);
 const PRECIO: usize = 0;
 const INDICE: usize = 1;
 const COMPRA: usize = 2;
 const VENTA: usize = 3;
+const TRATO: usize = 4;
 /// Lo que llega por cada ruta.
 const TRAE: [[usize; 2]; 2] = [[PRECIO, INDICE], [COMPRA, VENTA]];
 
@@ -110,7 +111,13 @@ impl Oido {
             }
         };
         match v["e"].as_str() {
-            Some("aggTrade") => pon(PRECIO, "p"),
+            // Uno que llega tarde no se lleva por delante al de después
+            Some("aggTrade") => {
+                let numero = v["a"].as_u64().unwrap_or(u64::MAX);
+                if ficha.0[TRATO].fetch_max(numero, Relaxed) <= numero {
+                    pon(PRECIO, "p");
+                }
+            }
             Some("markPriceUpdate") => {
                 pon(INDICE, "i");
                 self.del_indice.store(v["E"].as_u64().unwrap_or(0), Relaxed);
@@ -372,6 +379,16 @@ mod pruebas {
         assert!(!o.recibe(0, "{\"stream\":\"!mark"));
         assert!(!o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#));
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_trato_atrasado_no_hace_retroceder_el_precio_tras_preguntar() {
+        let o = abierto();
+        o.rellena(&mirada(402.10, 402.00, (402.00, 402.20)));
+        let nuevo = r#"{"e":"aggTrade","s":"TSLAUSDT","a":5933015,"T":123456786,"p":"402.10"}"#;
+        assert!(o.recibe(0, nuevo));
+        assert!(o.recibe(0, TRATO)); // a=5933014, T=123456785, precio 401,10
+        assert_eq!(o.mirada().unwrap().precios[T], 402.10);
     }
 
     /// El caso que debe fallar: seguir decidiendo con lo último que se oyó cuando la conexión se ha quedado muda sin cortarse.
