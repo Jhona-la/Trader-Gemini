@@ -221,7 +221,7 @@ impl Minutero {
                 *visto = t.max(*visto);
                 nota
             }
-            Nota::Puntos(x) => match self.noticias.get(s) {
+            Nota::Puntos(x) | Nota::Sitio(x, _) => match self.noticias.get(s) {
                 Some(t) => Nota::Noticia(x, hace(*t)),
                 None => nota,
             },
