@@ -4276,7 +4276,7 @@ async fn vigilar<B: Bolsa>(
                     listo = &mut tarea => break listo,
                 }) else { continue };
                 let (t, d) = (b.ahora(), &motor.registro.diario);
-                let Some(o) = objetivo.as_ref().filter(|o| o.vale(t) && o.abre(t)) else { continue };
+                if !objetivo.as_ref().is_some_and(|o| o.vale(t) && o.abre(t)) { continue }
                 if !hora_valida || !catalogo_valido || !iniciada || !motor.ronda.as_ref().is_some_and(|r| r.vigente(t, &reglas))
                     || d.frenada || d.liquidando || d.dia != Some(dia_utc(t)) || motor.contrastar_cuenta
                     || motor.revisar_abiertas() || config.alto.exists() || config.hasta.is_some_and(|h| t >= h)
