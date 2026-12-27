@@ -138,12 +138,14 @@ impl Mesa {
         }
     }
 
-    /// Mientras no falte nada para la meta, lo que se lleva espera en el libro a venderse entero con esta ganancia desde el
-    /// precio medio de ahora, en tanto por uno. Vale hasta el siguiente [`Mesa::quiero`]. Si se llena, la meta pasa a ser lo
-    /// que quede: no se vuelve a comprar lo que se acaba de vender.
+    /// Lo que se lleva se queda como está, y espera en el libro a venderse entero con esta ganancia desde el precio medio de
+    /// ahora, en tanto por uno. Vale hasta el siguiente [`Mesa::quiero`]. La meta es lo que haya en cada momento, aunque la
+    /// cuenta lo supiera antes que la mesa: ni se vuelve a comprar lo que se acaba de vender, ni se vende lo que se acaba de
+    /// comprar.
     pub fn gana(&mut self, moneda: usize, aparte: f64) {
         if aparte.is_finite() && aparte > 0.0 {
-            self.lineas[moneda].aparte = Some(aparte);
+            let l = &mut self.lineas[moneda];
+            (l.meta, l.aparte) = (l.posicion, Some(aparte));
         }
     }
 
@@ -156,7 +158,7 @@ impl Mesa {
         };
         if llenado > v.llenado {
             // Si entretanto se decidió otra cosa, la meta es la nueva
-            let bastaba = v.ganando.is_some() && l.meta == l.posicion;
+            let bastaba = l.aparte.is_some() || v.ganando.is_some() && l.meta == l.posicion;
             l.posicion += signo(v.lado) * (llenado - v.llenado);
             v.llenado = llenado;
             if bastaba {
@@ -362,6 +364,10 @@ impl Linea {
             Lado::Compra
         };
         let cantidad = (self.posicion.abs() / regla.paso + 1e-6).floor() * regla.paso;
+        if cantidad <= 0.0 {
+            // El precio se fija cuando haya algo que vender: antes ni se sabe de qué lado será
+            return None;
+        }
         // Sin nota, la orden va pegada al mejor precio: aquí sólo se le pregunta cuál es, y si el libro sirve
         let Quiere::Precio(mejor) = quiere(lado, 0, ahora_ms, libro, f64::NAN) else {
             return None;
@@ -378,7 +384,7 @@ impl Linea {
             Lado::Venta => querido.max(mejor),
             Lado::Compra => querido.min(mejor),
         };
-        (cantidad > 0.0).then_some((lado, cantidad, precio))
+        Some((lado, cantidad, precio))
     }
 }
 
@@ -817,7 +823,41 @@ mod tests {
         assert!(m.posicion(0) == 0.0 && v.is_empty(), "{v:?}");
     }
 
-    /// El caso que debe fallar: que lo que falta y no llega a una orden se compre después de vender.
+    /// La cuenta cuenta las cosas antes que la orden. El caso que debe fallar: comprar otra vez lo que ella ya da por vendido,
+    /// o vender lo que acaba de comprar.
+    #[test]
+    fn lo_que_se_queda_como_esta_no_se_recompra_ni_se_devuelve() {
+        // Se vendió la mitad y la cuenta ya lo sabe; la mesa, no. Después se vende el resto
+        let mut m = una(1.0);
+        m.quiero(0, 1.0);
+        m.gana(0, 0.03);
+        assert_eq!(m.segundo(0, &libro(0), &[f64::NAN], false).len(), 1);
+        m.quiero(0, 0.5);
+        m.gana(0, 0.03);
+        let v = m.segundo(30_000, &libro(30_000), &[f64::NAN], false);
+        assert_eq!(v, [Mandato::Preguntar { moneda: 0, id: 7 }]);
+        m.parte(0, 7, 1.0, false);
+        for s in 31..200 {
+            let v = m.segundo(s * 1000, &libro(s * 1000), &[f64::NAN], false);
+            assert!(v.is_empty() && m.posicion(0) == 0.0, "{v:?}");
+        }
+        // Entró a medias y la cuenta ya lo sabe: se retira lo que falta, y lo que entró espera a ganar
+        let mut m = una(0.0);
+        m.quiero(0, 1.0);
+        assert_eq!(m.segundo(0, &libro(0), &[f64::NAN], false).len(), 1);
+        m.quiero(0, 0.4);
+        m.gana(0, 0.03);
+        let v = m.segundo(60_000, &libro(60_000), &[f64::NAN], false);
+        assert_eq!(v, [Mandato::Quitar { moneda: 0, id: 7 }]);
+        m.parte(0, 7, 0.4, false);
+        let v = m.segundo(121_000, &libro(121_000), &[f64::NAN], false);
+        assert!(
+            matches!(v[..], [Mandato::Poner { lado: Lado::Venta, cantidad, precio, .. }]
+                if (cantidad - 0.4).abs() < 1e-9 && (precio - 103.0).abs() < 1e-9),
+            "{v:?}"
+        );
+    }
+
     #[test]
     fn con_un_resto_pequeno_basta_lo_que_hay() {
         let mut m = una(2.0);
