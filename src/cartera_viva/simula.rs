@@ -230,10 +230,11 @@ impl Cola {
         use std::io::Read;
         self.cursor = Self::INICIO;
         self.datos.clear();
-        self.puntas.fill(None);
         if !hay_libro || !ruta.try_exists().unwrap() {
+            self.puntas.fill(None);
             return;
         }
+        // Cada hora empieza repitiendo el libro de la anterior: si no se olvida cuál era, lo repetido no pasa por nuevo
         let mut zip = zip::ZipArchive::new(std::fs::File::open(ruta).unwrap()).unwrap();
         let mut f = zip.by_name("cola.bin").unwrap();
         f.read_to_end(&mut self.datos).unwrap();
@@ -822,18 +823,22 @@ impl Estado {
             }
             c.cursor += 40;
             let clase = u16::from_le_bytes([f[6], f[7]]);
-            if clase > 2 || !c.vale(ms / 1000) {
+            let vale = clase <= 2 && c.vale(ms / 1000);
+            // En un hueco no se llena nada, pero el libro que llega, aunque sea tarde, es el que habrá cuando acabe
+            if !vale && ![2, 6].contains(&clase) {
                 continue;
             }
             let i = u16::from_le_bytes([f[4], f[5]]) as usize;
             let valor = |k: usize| f64::from_le_bytes(f[k..k + 8].try_into().unwrap());
             let factor = golpe.filter(|g| ms >= g.0).map_or(1.0, |g| g.1);
             let (p, q) = (valor(8) * factor, valor(16));
-            if clase == 2 {
+            if clase & 2 != 0 {
                 self.medidas.valora(&c, ms.saturating_sub(1));
                 self.ms = ms;
                 let antes = c.puntas[i].replace([p, q, valor(24) * factor, valor(32)]);
-                c.toca(self, i, antes);
+                if vale {
+                    c.toca(self, i, antes);
+                }
             } else {
                 self.ms = ms;
                 c.trato(self, i, clase == 1, p, q);
@@ -1990,6 +1995,61 @@ pub(super) mod pruebas_cola {
         hasta(&b, 20).await;
         assert_eq!(b.al_dia().posiciones[0], (0.3, 100.0));
         assert_eq!(b.al_dia().tratos.len(), 1);
+    }
+
+    /// El caso que debe fallar: volver de un hueco con el libro de antes, aunque el nuevo llegara en su último segundo.
+    #[tokio::test(start_paused = true)]
+    async fn el_libro_que_llega_en_un_hueco_es_el_que_hay_al_volver() {
+        for clase in [2, 6] {
+            let mut b = bolsa(&[
+                LIBRO,
+                (1_400, 1, [90.0, 9.0, 0.0, 0.0]),
+                (1_500, clase, [90.0, 5.0, 91.0, 7.0]),
+            ]);
+            let cola = b.estado.get_mut().unwrap().cola.as_mut().unwrap();
+            cola.datos[9] = 0;
+            b.orden(&pide(1, Compra, 100.0, 2.0)).await.unwrap();
+            hasta(&b, 1_600).await;
+            assert_eq!(b.al_dia().mejor(0, &b), None, "en el hueco no hay libro");
+            hasta(&b, 2_100).await;
+            let e = b.al_dia();
+            assert_eq!(e.mejor(0, &b), Some((90.0, 91.0)));
+            assert_eq!(e.ordenes[&1].llenado, 0.0);
+        }
+    }
+
+    /// El caso que debe fallar: que al cambiar de hora se vuelva a comprar lo que ya se había comprado.
+    #[tokio::test(start_paused = true)]
+    async fn lo_que_se_repite_al_empezar_la_hora_no_llena_otra_vez() {
+        use std::io::Write;
+        let mut b = bolsa(&[LIBRO, (50, 2, [98.0, 9.0, 99.0, 2.0])]);
+        b.carpeta = std::env::temp_dir().join(format!("tg_hora_{}", std::process::id()));
+        for d in ["cola", "libro"] {
+            std::fs::create_dir_all(b.carpeta.join(d)).unwrap();
+        }
+        let siguiente = bolsa(&[
+            (0, 2, [98.0, 9.0, 99.0, 2.0]),
+            (500, 2, [98.0, 9.0, 99.0, 3.0]),
+        ]);
+        let datos = siguiente.estado.into_inner().unwrap().cola.unwrap().datos;
+        let f = std::fs::File::create(b.carpeta.join("cola/1.zip")).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        z.start_file("cola.bin", zip::write::FileOptions::default())
+            .unwrap();
+        z.write_all(&datos).unwrap();
+        z.finish().unwrap();
+        std::fs::write(b.carpeta.join("libro/1.bin"), vec![0; 3600 * 20]).unwrap();
+        b.velas = vec![0.0; 16];
+        b.horas = 2;
+        b.orden(&pide(1, Compra, 100.0, 5.0)).await.unwrap();
+        hasta(&b, 60).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 2.0);
+        hasta(&b, HORA_MS + 400).await;
+        let lleno = b.al_dia().ordenes[&1].llenado;
+        hasta(&b, HORA_MS + 600).await;
+        let luego = b.al_dia().ordenes[&1].llenado;
+        std::fs::remove_dir_all(&b.carpeta).unwrap();
+        assert_eq!((lleno, luego), (2.0, 3.0));
     }
 
     #[tokio::test(start_paused = true)]
