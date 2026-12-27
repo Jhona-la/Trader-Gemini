@@ -3656,6 +3656,19 @@ impl OrderExecutor {
         precio: f64,
         filtro: SymbolFilter,
     ) -> Result<f64, String> {
+        self.conciliar_meta(simbolo, largo, pendiente, precio, filtro, false)
+            .await
+    }
+
+    pub async fn conciliar_meta(
+        &self,
+        simbolo: &str,
+        largo: bool,
+        pendiente: f64,
+        precio: f64,
+        filtro: SymbolFilter,
+        conservar_precio: bool,
+    ) -> Result<f64, String> {
         exigir_moneda_del_bot(simbolo)?;
         if !self.usa_objetivo_paciente() {
             return Err("GTX no habilitada para esta cuenta".into());
@@ -3739,7 +3752,10 @@ impl OrderExecutor {
             propias.sort_unstable_by_key(|(o, _)| o.order_id);
             let mut cancelada = false;
             for (orden, resto) in propias {
-                if resto <= libre && (orden.price - limite).abs() < filtro.tick_size / 2.0 {
+                // Al adoptar sin meta explícita, el precio calculado sólo sirve para cubrir lo que falte.
+                if resto <= libre
+                    && (conservar_precio || (orden.price - limite).abs() < filtro.tick_size / 2.0)
+                {
                     libre -= resto;
                 } else if resto > libre && sospecha != Some((orden.order_id, resto, libre)) {
                     // Un trozo llenado entre las órdenes y la posición parece un exceso. Quitar la que
@@ -4009,7 +4025,37 @@ impl OrderExecutor {
                 self.update_limits(&limits);
                 Ok(())
             }
-            Err(e) => Err(cupo.registrar_fallo(&e)),
+            Err(e) => {
+                let error = cupo.registrar_fallo(&e);
+                if !usar_marca
+                    || refuerzo
+                    || order_type != "STOP_MARKET"
+                    || !base_client_id.starts_with("CONT_oco_")
+                {
+                    return Err(error);
+                }
+                if !error.starts_with("AMBIGUOUS") {
+                    return pierna_ya_existe(&error).then_some(()).ok_or(error);
+                }
+                drop(cupo);
+                let filas = self
+                    .fetch_open_algo_orders(symbol)
+                    .await
+                    .map_err(|_| error.clone())?;
+                let puesta = filas.iter().any(|p| {
+                    p.client_algo_id == base_client_id
+                        && p.symbol == symbol
+                        && p.algo_status == "NEW"
+                        && p.order_type == order_type
+                        && p.lado == side
+                        && p.referencia == "MARK_PRICE"
+                        && p.position_side == lado_posicion(is_hedge, is_long_close)
+                        && (is_hedge || p.solo_reducir)
+                        && (p.quantity - final_quantity).abs() < step_size / 2.0
+                        && (p.trigger_price - final_trigger).abs() < tick_size / 2.0
+                });
+                puesta.then_some(()).ok_or(error)
+            }
         }
     }
 
@@ -11660,6 +11706,41 @@ mod tests_lote18 {
     }
 
     #[tokio::test]
+    async fn parada_ajustada_con_acuse_perdido_consulta_su_identidad() {
+        let parada = r#"[{"symbol":"BTCUSDT","clientAlgoId":"CONT_oco_7_SL","algoStatus":"NEW","positionSide":"BOTH","side":"SELL","orderType":"STOP_MARKET","workingType":"MARK_PRICE","reduceOnly":true,"quantity":"0.006","triggerPrice":"58000"}]"#;
+        let duplicada = respuesta("400 Bad Request", "", r#"{"code":-4116,"msg":"duplicada"}"#);
+        let (base, notas, tarea) =
+            servidor(vec![ambigua(), ok(parada), ambigua(), ok("[]"), duplicada])
+                .await
+                .unwrap();
+        let mut ex = ejecutor(&base, false);
+        ex.objetivo_paciente = false;
+        let poner = |id: &'static str| {
+            ex.place_algo_leg(
+                "BTCUSDT",
+                true,
+                "STOP_MARKET",
+                0.006,
+                58000.0,
+                0.001,
+                0.1,
+                id,
+                true,
+                false,
+            )
+        };
+        assert!(poner("CONT_oco_7_SL").await.is_ok());
+        assert!(poner("CONT_oco_8_SL").await.is_err());
+        assert!(poner("CONT_oco_8_SL").await.is_ok());
+        tarea.abort();
+        let p = notas.lock().unwrap();
+        assert!(p[1].starts_with("GET /fapi/v1/openAlgoOrders?"));
+        assert!([2, 4]
+            .iter()
+            .all(|&i| p[i].contains("clientAlgoId=CONT_oco_8_SL&")));
+    }
+
+    #[tokio::test]
     async fn paciente_reponer_stop_respeta_el_modo_y_el_precio() {
         // El único stop es de cierre total, dispare con lo que dispare. Sólo el refuerzo lleva cantidad.
         for (paciente, saldo, marca, refuerzo, campo) in [
@@ -11800,6 +11881,20 @@ mod tests_lote18 {
             assert!(p.iter().any(|l| l.contains("type=TAKE_PROFIT_MARKET&quantity=0.010&triggerPrice=60000.1&clientAlgoId=par_TP&timestamp=")));
             assert!(p.iter().any(|l| l.contains("type=STOP_MARKET&quantity=0.010&triggerPrice=58999.9&clientAlgoId=par_SL&timestamp=")));
         }
+    }
+
+    #[tokio::test]
+    async fn al_adoptar_no_se_mueve_la_meta_que_ya_cubre_el_saldo() {
+        let (base, notas, tarea) = servidor(foto("BOTH", "0.006", OBJETIVO)).await.unwrap();
+        let mut ex = ejecutor(&base, false);
+        ex.objetivo_paciente = true;
+        let filtro = ex.get_symbol_filter("BTCUSDT").await.unwrap();
+        let hueco = ex
+            .conciliar_meta("BTCUSDT", true, 0.006, 61000.0, filtro, true)
+            .await;
+        tarea.abort();
+        assert_eq!(hueco, Ok(0.0));
+        assert_eq!(notas.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

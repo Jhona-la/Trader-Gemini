@@ -2187,6 +2187,8 @@ pub type ForestCacheEntry = (
 pub struct GodEngineCore {
     pub arena: Arc<GlobalArena>,
     outcome_context: outcome_context::OutcomeContext,
+    /// Sólo el ejecutor vivo puede confiar la meta al libro. Las salidas defensivas siguen en el núcleo.
+    pub objetivo_paciente: bool,
     /// P-A (Ola 23): estimador Cramér–Lundberg por moneda sobre cierres
     /// netos (observación al registro; sin consumidor de sizing).
     lundberg_siniestros: Vec<risk_engine::cramer_lundberg::EstimadorSiniestros>,
@@ -2791,6 +2793,7 @@ impl GodEngineCore {
         let mut core = Self {
             arena,
             outcome_context,
+            objetivo_paciente: false,
             lundberg_siniestros: (0..n_coins)
                 .map(|_| risk_engine::cramer_lundberg::EstimadorSiniestros::new())
                 .collect(),
@@ -6877,11 +6880,12 @@ impl GodEngineCore {
                         && position_age_ms > dynamic_zombie_debounce_ms
                         && ((trend_reversed && pnl_pct <= -z_loss_trend) || hard_timeout));
 
-                let tp_traded_through = if is_long {
-                    bid >= entry * (1.0 + tp)
-                } else {
-                    ask <= entry * (1.0 - tp)
-                };
+                let tp_traded_through = !self.objetivo_paciente
+                    && if is_long {
+                        bid >= entry * (1.0 + tp)
+                    } else {
+                        ask <= entry * (1.0 - tp)
+                    };
 
                 if tp_traded_through
                     || pnl_pct <= -sl

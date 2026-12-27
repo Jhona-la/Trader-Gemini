@@ -579,7 +579,7 @@ pub fn drain_bracket_closes_into(target: &mut Vec<BracketClose>) {
     }
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 pub struct EntradaCierre {
     #[serde(rename = "px")]
     pub precio: f64,
@@ -611,6 +611,7 @@ struct FilaEntrada {
     oco: Option<String>,
     #[serde(flatten)]
     entrada: EntradaCierre,
+    conjunto: Option<ParadaCompartida>,
 }
 
 fn buscar_entrada(
@@ -620,6 +621,20 @@ fn buscar_entrada(
     hasta: u64,
     oco: Option<&str>,
 ) -> Option<EntradaCierre> {
+    let oco = if let Some(base) = oco.and_then(|s| s.strip_suffix("_SL")) {
+        if let Some(c) = filas
+            .iter()
+            .filter(|f| f.sym == simbolo && f.long == largo)
+            .filter_map(|f| f.conjunto.as_ref())
+            .filter(|c| c.desde <= hasta && c.pares.iter().any(|id| id == base))
+            .max_by_key(|c| c.desde)
+        {
+            return Some(c.total);
+        }
+        Some(base)
+    } else {
+        oco
+    };
     let mut ultima = None;
     let mut marca = 0;
     for f in filas.iter().filter(|f| {
@@ -633,7 +648,9 @@ fn buscar_entrada(
         ultima = if ms == marca { None } else { Some(f.entrada) };
         marca = ms;
     }
-    ultima.filter(|e| e.precio.is_finite() && e.precio > 0.0)
+    ultima.filter(|e| {
+        e.precio.is_finite() && e.precio > 0.0 && (oco.is_none() || e.reserva.is_some())
+    })
 }
 
 fn elegir_entrada(
@@ -704,9 +721,12 @@ pub fn entrada_de_cierre(
         .map(|(base, _)| base)
         .filter(|s| s.starts_with("CONT_oco_"));
     if let Some(oco) = oco {
-        // Sólo esta pareja vincula la ejecución a una ranura concreta del mismo lado.
-        let e = entrada_diario(simbolo, largo, hasta, Some(oco))?;
-        return elegir_entrada(posiciones, largo, hasta, Some(e.reserva?), || Some(e));
+        let clave = if id.ends_with("_SL") { id } else { oco };
+        let e = entrada_diario(simbolo, largo, hasta, Some(clave))?;
+        if e.reserva.is_none() {
+            return Some(e);
+        }
+        return elegir_entrada(posiciones, largo, hasta, e.reserva, || Some(e));
     }
     elegir_entrada(posiciones, largo, hasta, None, || {
         entrada_diario(simbolo, largo, hasta, None)
@@ -732,6 +752,115 @@ static JOURNAL_CACHE: LazyLock<Mutex<JournalCache>> = LazyLock::new(|| {
         entries: Vec::new(),
     })
 });
+// Una generación por ranura, incluidos los intentos del mismo par. No se espera al disco para proteger.
+static ALTAS: Mutex<Vec<FilaEntrada>> = Mutex::new(Vec::new());
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct ParadaCompartida {
+    pares: Vec<String>,
+    desde: u64,
+    total: EntradaCierre,
+}
+
+pub fn parada_compartida(simbolo: &str, largo: bool, id: &str) -> Option<ParadaCompartida> {
+    ALTAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|f| f.sym == simbolo && f.long == largo && f.oco.as_deref() == Some(id))?
+        .conjunto
+        .clone()
+}
+
+pub fn anticipar_par(
+    posiciones: &quantum_arena::PositionManager,
+    simbolo: &str,
+    largo: bool,
+    reserva: (usize, u64),
+    id: &str,
+    cierre_total: bool,
+) {
+    use std::sync::atomic::Ordering::Acquire;
+    let p = posiciones.get_slot(reserva.0);
+    let marca = p.marca_fill_entrada_ms.load(Acquire);
+    let Some(s) = p
+        .snapshot()
+        .filter(|s| s.generation == reserva.1 && s.is_long == largo)
+    else {
+        return;
+    };
+    let mut altas = ALTAS.lock().unwrap_or_else(|e| e.into_inner());
+    altas.retain(|f| {
+        f.sym != simbolo
+            || f.entrada
+                .reserva
+                .is_some_and(|r| r.0 != reserva.0 || (r == reserva && f.oco.as_deref() != Some(id)))
+    });
+    altas.push(FilaEntrada {
+        sym: simbolo.into(),
+        long: largo,
+        ts: s.entry_time_ms.max(marca),
+        entrada_ms: None,
+        oco: Some(id.into()),
+        entrada: EntradaCierre {
+            precio: s.precio_contable,
+            cantidad: s.quantity,
+            comision_usdt: Some(s.entry_fee),
+            reserva: Some(reserva),
+        },
+        conjunto: None,
+    });
+    if !cierre_total {
+        return;
+    }
+    // El primer SL puede seguir cubriendo las siguientes compras. Tomar una sola vez cada ranura confirmada.
+    let mut reservas = Vec::new();
+    let (mut coste, mut cantidad, mut comision, mut ms) = (0.0, 0.0, 0.0, 0u64);
+    for (i, p) in posiciones.slots().into_iter().enumerate() {
+        let Some(s) = p.snapshot() else { continue };
+        if s.is_long != largo || !p.exchange_confirmed.load(Acquire) {
+            continue;
+        }
+        ms = ms.max(s.entry_time_ms.max(p.marca_fill_entrada_ms.load(Acquire)));
+        if p.generation.load(Acquire) != s.generation
+            || s.quantity <= 0.0
+            || s.precio_contable <= 0.0
+        {
+            return;
+        }
+        reservas.push((i, s.generation));
+        cantidad += s.quantity;
+        coste += s.precio_contable * s.quantity;
+        comision += s.entry_fee;
+    }
+    if ms == 0 || !cantidad.is_finite() || !coste.is_finite() || !comision.is_finite() {
+        return;
+    }
+    if reservas.len() > 1 && reservas.contains(&reserva) {
+        let total = EntradaCierre {
+            precio: coste / cantidad,
+            cantidad,
+            comision_usdt: Some(comision),
+            reserva: None,
+        };
+        let pares = altas
+            .iter()
+            .filter(|f| {
+                f.sym == simbolo
+                    && f.long == largo
+                    && f.entrada.reserva.is_some_and(|r| reservas.contains(&r))
+            })
+            .filter_map(|f| f.oco.clone())
+            .collect();
+        if let Some(f) = altas.last_mut() {
+            f.conjunto = Some(ParadaCompartida {
+                pares,
+                desde: ms,
+                total,
+            });
+        }
+    }
+}
 
 fn entrada_diario(
     symbol: &str,
@@ -739,6 +868,12 @@ fn entrada_diario(
     hasta: u64,
     oco: Option<&str>,
 ) -> Option<EntradaCierre> {
+    if oco.is_some() {
+        let altas = ALTAS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = buscar_entrada(&altas, symbol, was_long, hasta, oco) {
+            return Some(e);
+        }
+    }
     let sig = std::fs::metadata(POSITION_JOURNAL_PATH.as_str())
         .ok()
         .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
@@ -913,6 +1048,64 @@ mod tests {
         assert!(elegir_entrada(Some(&p), false, 10, None, || None).is_none());
         p.slot_1.open(true, 120.0, 1.0, 10.0, 6, 130.0, 90.0);
         assert!(elegir_entrada(Some(&p), true, 10, None, || None).is_none());
+    }
+
+    #[test]
+    fn parada_total_suma_las_compras_aunque_ya_llegara_la_cuenta_plana() {
+        let p = quantum_arena::PositionManager::default();
+        for (i, precio) in [100.0, 110.0].into_iter().enumerate() {
+            let s = p.get_slot(i);
+            s.open(true, precio, 1.0, 10.0, 5 + i as u64, 120.0, 90.0);
+            s.exchange_confirmed
+                .store(true, std::sync::atomic::Ordering::Release);
+            s.entry_fee
+                .store(0.25, std::sync::atomic::Ordering::Relaxed);
+            anticipar_par(
+                &p,
+                "DOSUSDT",
+                true,
+                (i, s.snapshot().unwrap().generation),
+                &format!("CONT_oco_{i}"),
+                true,
+            );
+        }
+        let _ = p.slot_0.close_with_fee();
+        let _ = p.slot_1.close_with_fee();
+        let leer = |t| entrada_de_cierre(Some(&p), "DOSUSDT", true, t, "CONT_oco_0_SL").unwrap();
+        assert_eq!(leer(5).cantidad, 1.0);
+        let e = leer(7);
+        assert_eq!((e.precio, e.cantidad, e.reserva), (105.0, 2.0, None));
+        assert_eq!(e.prorrata(0.5), Some(0.125));
+        assert_eq!(e.prorrata(2.0), Some(0.5));
+        let conjunto = parada_compartida("DOSUSDT", true, "CONT_oco_1").unwrap();
+        let fila = serde_json::from_value(serde_json::json!({
+            "sym":"DOSUSDT","long":true,"ts":6,"px":110,"qty":1,"oco":"CONT_oco_1","conjunto":conjunto
+        })).unwrap();
+        let de_disco = buscar_entrada(&[fila], "DOSUSDT", true, 7, Some("CONT_oco_0_SL")).unwrap();
+        assert_eq!((de_disco.precio, de_disco.cantidad), (105.0, 2.0));
+    }
+
+    #[test]
+    fn par_ejecutado_antes_del_acuse_y_del_escritor() {
+        let p = quantum_arena::PositionManager::default();
+        let s = &p.slot_0;
+        s.open(true, 100.0, 1.0, 10.0, 5, 105.0, 98.0);
+        let generacion = s.snapshot().unwrap().generation;
+        anticipar_par(
+            &p,
+            "RAPIDAUSDT",
+            true,
+            (0, generacion),
+            "CONT_oco_91",
+            false,
+        );
+        let _ = s.close_with_fee();
+        let e = entrada_de_cierre(Some(&p), "RAPIDAUSDT", true, 6, "CONT_oco_91_SL").unwrap();
+        assert_eq!(
+            (e.precio, e.cantidad, e.reserva),
+            (100.0, 1.0, Some((0, generacion)))
+        );
+        assert_eq!(e.prorrata(1.0), Some(0.0));
     }
 
     #[test]
