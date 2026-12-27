@@ -1,0 +1,202 @@
+use super::*;
+
+fn ruta() -> PathBuf {
+    let d = carpeta_propia();
+    std::fs::create_dir_all(&d).unwrap();
+    d.join("cambio.json")
+}
+
+fn escribir(n: u64, desde: u64, entorno: Value) {
+    let v = json!({"numero":n,"desde":desde,"entorno":entorno});
+    std::fs::write(ruta(), v.to_string()).unwrap();
+}
+
+fn base() -> Configuracion<'static> {
+    Configuracion {
+        bolsa: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_medias_se_reintenta_y_tres_dias_atras_se_aplica_una_vez() {
+    let c = Cambios::nuevo(ruta());
+    let mut l = c.lector(&base(), Mapa::new(), None);
+    std::fs::write(ruta(), br#"{"numero":1,"desde":"#).unwrap();
+    assert!(l.revisar(T).is_err());
+    l.revisar(T).unwrap(); // Un solo aviso por los mismos bytes truncados.
+    assert!(c.tomar(T, 0).is_none());
+    escribir(
+        1,
+        T.saturating_sub(3 * MS_POR_DIA_UTC),
+        json!({"TG_CARTERA_BOLSA_QUITA":"AMDUSDT"}),
+    );
+    l.revisar(T).unwrap();
+    let hecho = c.tomar(T, 0).unwrap();
+    assert!(hecho.ajustes.quita.contains("AMDUSDT"));
+    assert!(c.tomar(T, 1).is_none());
+}
+
+#[test]
+fn huella_ajena_y_variable_prohibida_no_reemplazan_al_preparado() {
+    let c = Cambios::nuevo(ruta());
+    let mut l = c.lector(&base(), Mapa::new(), None);
+    escribir(2, T + 1, json!({"TG_CARTERA_BOLSA_EN_UNO":"0.5"}));
+    l.revisar(T).unwrap();
+    let f = ruta().with_extension("datos");
+    std::fs::write(&f, br#"{"AMDUSDT":[]}"#).unwrap();
+    escribir(
+        3,
+        T,
+        json!({"TG_CARTERA_BOLSA_RESULTADOS":f,"TG_CARTERA_BOLSA_RESULTADOS_SHA256":"0".repeat(64)}),
+    );
+    assert!(l.revisar(T).unwrap_err().contains("firmado"));
+    escribir(4, T, json!({"TG_CARTERA_SEIS":"0"}));
+    assert!(l.revisar(T).unwrap_err().contains("TG_CARTERA_SEIS"));
+    assert!(c.tomar(T, 0).is_none());
+    assert_eq!(c.tomar(T + 1, 0).unwrap().ajustes.en_uno, Some(0.5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reinicio_entre_hecho_y_guardar_y_luego_otro_parcial() {
+    let c = Cambios::nuevo(ruta());
+    escribir(7, T, json!({"TG_CARTERA_BOLSA_EN_UNO":"0.6"}));
+    c.lector(&base(), Mapa::new(), None).revisar(T).unwrap();
+    assert_eq!(c.tomar(T, 0).unwrap().hecho.numero, 7);
+    let otra = Cambios::nuevo(ruta());
+    let mut r = motor().registro;
+    let _tarea = otra.iniciar(&base(), &r, None);
+    r.diario.cambio = Some(otra.tomar(T + 1, 0).unwrap().hecho.clone());
+    let archivo = ruta().with_extension("diario");
+    r.guardar(&archivo).unwrap();
+    escribir(8, T, json!({"TG_CARTERA_BOLSA_PIERDE":"0.1"}));
+    let leido = Registro::leer(&archivo, r.cuenta).unwrap();
+    let fin = Cambios::nuevo(ruta());
+    fin.lector(&base(), Mapa::new(), leido.diario.cambio.as_ref())
+        .revisar(T + 2)
+        .unwrap();
+    let lote = fin.tomar(T + 2, 0).unwrap();
+    assert_eq!(
+        (lote.hecho.numero, lote.ajustes.en_uno, lote.ajustes.pierde),
+        (8, Some(0.6), 0.1)
+    );
+}
+
+/// El caso que debe fallar: que el programa que recibe un relevo siga con los archivos del que se fue, o repita su cambio.
+#[test]
+fn quien_recibe_un_relevo_empieza_con_lo_suyo_y_no_repite_el_cambio() {
+    escribir(7, T, json!({"TG_CARTERA_BOLSA_EN_UNO":"0.6"}));
+    let cfg = Configuracion {
+        hasta: Some(T + 9 * HORA_MS),
+        ..base()
+    };
+    let suyo = Mapa::from([("TG_CARTERA_BOLSA_EN_UNO".into(), "0.9".into())]);
+    let c = Cambios::nuevo(ruta());
+    let del_otro = Arc::new(super::super::cambios::Hecho::solo_numero(7));
+    let mut l = c.lector(&cfg, suyo, Some(&del_otro));
+    l.revisar(T).unwrap();
+    let lote = c.tomar(T, 0).unwrap();
+    assert_eq!((lote.hecho.numero, lote.ajustes.en_uno), (7, Some(0.9)));
+    assert_eq!(lote.hasta, cfg.hasta);
+    assert!(c.tomar(T, 7).is_none());
+    // El siguiente cambio va encima de lo suyo
+    escribir(8, T, json!({"TG_CARTERA_BOLSA_PIERDE":"0.1"}));
+    l.revisar(T).unwrap();
+    let lote = c.tomar(T, 7).unwrap();
+    assert_eq!((lote.ajustes.en_uno, lote.ajustes.pierde), (Some(0.9), 0.1));
+}
+
+#[test]
+fn ultima_hora_se_comprueba_tambien_al_aplicar() {
+    let c = Cambios::nuevo(ruta());
+    let cfg = Configuracion {
+        hasta: Some(T + HORA_MS + 1),
+        ..base()
+    };
+    let mut l = c.lector(&cfg, Mapa::new(), None);
+    for hasta in [T.to_string(), String::new()] {
+        escribir(1, T, json!({"TG_CARTERA_HASTA":hasta}));
+        assert!(l.revisar(T).is_err());
+    }
+    escribir(1, T, json!({"TG_CARTERA_HASTA":(T+3*HORA_MS).to_string()}));
+    l.revisar(T).unwrap();
+    assert!(c.tomar(T + 1, 0).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recoge_solo_a_la_hora_nueva() {
+    let mut b = simulada(0);
+    Arc::get_mut(&mut b).unwrap().espera = Some(true);
+    let c = Cambios::nuevo(ruta());
+    let cfg = Configuracion {
+        estado: &ruta().with_extension("diario"),
+        alto: &ruta().with_extension("alto"),
+        referencia: Some((dia_utc(T), INICIO)),
+        hasta: Some(T + 70 * MINUTO_MS),
+        recoge: 10,
+        cambia: Some(&c),
+        ..Default::default()
+    };
+    escribir(
+        1,
+        T + MINUTO_MS,
+        json!({"TG_CARTERA_HASTA":(T+90*MINUTO_MS).to_string()}),
+    );
+    c.lector(&cfg, Mapa::new(), None).revisar(T).unwrap();
+    let r = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, cfg)
+        .await
+        .unwrap();
+    assert_eq!(r.diario.cambio.unwrap().numero, 1);
+    let v = b.enviadas.lock().unwrap();
+    assert!(
+        v.len() == 1 && v[0].starts_with("80 ") && v[0].contains("GTX"),
+        "{v:?}"
+    );
+}
+
+#[tokio::test]
+async fn aprendizaje_y_reingreso_sin_esperar_otra_hora() {
+    let b = cerrada::pruebas::feria(None);
+    let t = b.ahora();
+    let reglas = cerrada::catalogo(&cerrada::pruebas::info()).unwrap();
+    let cuenta = Cuenta {
+        patrimonio: 2e3,
+        ..Default::default()
+    };
+    let mut m = cerrada::Memoria::default();
+    let cfg = Configuracion {
+        quita_bolsa: Some("C05USDT"),
+        ..base()
+    };
+    let antes = ajustes(&cfg).unwrap();
+    let o = cerrada::calcular(&b, &reglas, corte_cada(HORA_MS, t), &antes, &cuenta, &mut m)
+        .await
+        .unwrap();
+    assert!(o.pesos.values().any(|p| p.0 != 0.0));
+    let mut r = Ronda::nueva(&o, &cuenta, &reglas, 7, 1.).unwrap();
+    assert!(!r.nombres.iter().any(|s| s == "C05USDT"));
+    let mut arbol = [0u8; 52];
+    arbol[..6].copy_from_slice(b"BOLSA1");
+    (arbol[8], arbol[28], arbol[32], arbol[36]) = (12, 1, 1, 255);
+    let f = ruta().with_extension("modelo");
+    std::fs::write(&f, arbol).unwrap();
+    let c = Cambios::nuevo(ruta());
+    escribir(
+        1,
+        t,
+        json!({"TG_CARTERA_BOLSA_APRENDIDO":f,
+        "TG_CARTERA_BOLSA_APRENDIDO_SHA256":sha256_hex(&arbol),"TG_CARTERA_BOLSA_QUITA":""}),
+    );
+    let anterior = Mapa::from([("TG_CARTERA_BOLSA_QUITA".into(), "C05USDT".into())]);
+    c.lector(&cfg, anterior, None).revisar(t).unwrap();
+    let lote = c.tomar(t, 0).unwrap();
+    let libros = leer_libros(&b.datos(Dato::Libros).await.unwrap(), t).unwrap();
+    let mirada = abierta::Mirada::pide(&b, false).await.unwrap();
+    let nuevo = cerrada::seleccion(o.ultima, &lote.ajustes, &cuenta, &reglas, &m, &libros).unwrap();
+    let o = cerrada::repartir(nuevo, o.ultima, &mirada, t, &cuenta, &reglas, &mut m).unwrap();
+    assert!(o.pesos.len() > 6 && o.pesos.values().all(|p| p.0 == 0.0));
+    r.actualizar(&o, &cuenta, &reglas);
+    let lista: Vec<_> = r.nombres.iter().map(String::as_str).collect();
+    assert!(oido::canales(2, &lista).contains(&"c05usdt@bookTicker".into()));
+    assert!(r.nombres.windows(2).all(|p| p[0] < p[1]));
+}

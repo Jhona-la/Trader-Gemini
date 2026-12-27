@@ -231,7 +231,7 @@ impl Oido {
 }
 
 /// Los canales de cada ruta. El índice, uno a uno: el de todos a la vez trae cinco veces más de lo que hace falta.
-fn canales(ruta: usize, nombres: &[&str]) -> Vec<String> {
+pub(super) fn canales(ruta: usize, nombres: &[&str]) -> Vec<String> {
     match ruta {
         0 => (nombres.iter())
             .flat_map(|s| {

@@ -131,7 +131,7 @@ fn ultimo_cierre(datos: &Value, minuto: u64) -> Option<f64> {
 async fn trae_cierre(b: Arc<impl Bolsa>, s: String, t: u64) -> (u64, String, Cierre) {
     let consulta = Dato::Minutos {
         simbolo: &s,
-        desde: t - HORA_MS,
+        desde: t.saturating_sub(HORA_MS),
         n: 61,
         indice: false,
     };
@@ -144,6 +144,11 @@ async fn trae_cierre(b: Arc<impl Bolsa>, s: String, t: u64) -> (u64, String, Cie
 }
 
 impl Minutero {
+    pub(super) fn invalidar(&mut self) {
+        self.viejos = None;
+        self.cierres.segundo = 0;
+    }
+
     /// Una hora de adelanto, también al arrancar en mitad de la ventana. Nunca se espera en la mesa.
     pub(super) fn pide_cierres(&mut self, b: &Arc<impl Bolsa>, a: &Aperturas) {
         let ahora = b.ahora();
@@ -459,7 +464,7 @@ struct Apertura {
 
 impl Apertura {
     fn coincide(&self, abre: u64, desde: u64, hasta: u64) -> bool {
-        abre - self.antes * MINUTO_MS <= hasta
+        abre.saturating_sub(self.antes * MINUTO_MS) <= hasta
             && desde < abre.saturating_add(self.llega * MINUTO_MS)
     }
 
@@ -601,8 +606,8 @@ fn hueco((c, v): (f64, f64)) -> f64 {
 }
 
 #[derive(Default)]
-pub(super) struct Despertador<'a> {
-    serie: Option<(u64, regla::EnVivo<'a>, Cambios)>,
+pub(super) struct Despertador {
+    serie: Option<(u64, regla::EnVivo<Arc<DeSemana>>, Cambios)>,
     fallo: Option<u64>,
     lados: Mapa<f64>,
     pub(super) posiciones: Mapa<f64>,
@@ -615,7 +620,7 @@ pub(super) struct Despertador<'a> {
     tiempos: Vec<u32>,
 }
 
-impl<'a> Despertador<'a> {
+impl Despertador {
     /// El rato en que se está: el minuto o, decidiendo más veces, la parte del minuto. En cada una la última hora se mira con
     /// otros precios.
     fn rato(v: &Vivo, ms: u64) -> u64 {
@@ -624,7 +629,7 @@ impl<'a> Despertador<'a> {
     fn vigente(&self, rato: u64) -> bool {
         matches!(&self.serie, Some((t, _, rx)) if *t == rato && !rx.is_closed())
     }
-    pub(super) fn prepara(&mut self, c: &Canal, v: &Vivo, m: &Minutero, sabe: &'a DeSemana) {
+    pub(super) fn prepara(&mut self, c: &Canal, v: &Vivo, m: &Minutero, sabe: &Arc<DeSemana>) {
         let rato = Self::rato(v, v.mirado);
         if self.fallo == Some(rato) || self.vigente(rato) {
             return;
@@ -645,8 +650,9 @@ impl<'a> Despertador<'a> {
             c.indice[CERCA - 1] = ultimo(&foto.indices);
             Some(c)
         };
-        let nuevo =
-            |(_, viejos): &(u64, Viejos)| regla::EnVivo::nuevo(dia, viejos, cerca, v.mirado, sabe);
+        let nuevo = |(_, viejos): &(u64, Viejos)| {
+            regla::EnVivo::nuevo(dia, viejos, cerca, v.mirado, sabe.clone())
+        };
         if let Some(vivo) = m.viejos.as_ref().and_then(nuevo) {
             if rx.is_empty() {
                 for (k, s) in v.nombres.iter().enumerate() {
@@ -982,19 +988,19 @@ mod pruebas {
             }
         }
 
-        fn prepara<'a>(&self, d: &mut Despertador<'a>, sabe: &'a DeSemana) {
+        fn prepara(&self, d: &mut Despertador, sabe: &Arc<DeSemana>) {
             let v = self.objetivo.vivo.as_ref().unwrap();
             d.prepara(&self.canal, v, &self.memoria.minutero, sabe);
         }
 
-        async fn indice(&mut self, d: &mut Despertador<'_>, factor: f64) {
+        async fn indice(&mut self, d: &mut Despertador, factor: f64) {
             let i = precio(3, T + 300) * factor;
             self.canal
                 .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}));
             self.anota(d).await;
         }
 
-        async fn anota(&mut self, d: &mut Despertador<'_>) {
+        async fn anota(&mut self, d: &mut Despertador) {
             let v = self.objetivo.vivo.as_ref().unwrap();
             tokio::time::timeout(
                 Duration::from_millis(1),
@@ -1005,7 +1011,7 @@ mod pruebas {
             .expect("serie ausente");
         }
 
-        fn turno(&self, d: &Despertador<'_>, ms: u64) -> bool {
+        fn turno(&self, d: &Despertador, ms: u64) -> bool {
             d.turno(self.objetivo.vivo.as_ref().unwrap(), T + ms)
         }
 

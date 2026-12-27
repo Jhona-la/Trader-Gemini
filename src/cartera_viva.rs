@@ -57,6 +57,8 @@ macro_rules! eprintln {
 
 mod abierta;
 mod apunte;
+mod cambios;
+pub use cambios::Cambios;
 mod cerrada;
 pub mod comprobacion;
 mod contrato;
@@ -122,6 +124,7 @@ const TRATOS: &str = "/fapi/v1/userTrades";
 #[derive(Clone, Copy)]
 pub struct Configuracion<'a> {
     pub activa: bool,
+    pub cambia: Option<&'a Cambios>,
     pub base: &'a str,
     pub estado: &'a Path,
     /// Cuando este archivo aparece se cierra todo y [`ejecutar`] termina.
@@ -183,6 +186,7 @@ impl Default for Configuracion<'_> {
     fn default() -> Self {
         Self {
             activa: false,
+            cambia: None,
             base: TESTNET,
             estado: Path::new("cartera_viva.testnet.json"),
             alto: Path::new("cartera_viva.alto"),
@@ -215,11 +219,11 @@ impl Default for Configuracion<'_> {
 }
 
 impl Configuracion<'_> {
-    fn por_precio(&self) -> Option<&DeSemana> {
-        (self.cada_precio && self.bolsa && self.en_uno.is_some()).then_some(self.semana?.as_ref())
+    fn por_precio(&self) -> Option<&Arc<DeSemana>> {
+        (self.cada_precio && self.bolsa && self.en_uno.is_some()).then_some(self.semana?)
     }
 
-    fn comprobar(&self) -> Resultado<bool> {
+    fn limites(&self) -> Resultado<()> {
         if self.base != TESTNET {
             return Err("dirección ajena a Testnet".into());
         }
@@ -274,6 +278,11 @@ impl Configuracion<'_> {
                 "{bruto} veces el capital entre todo, y caben {caben}"
             ));
         }
+        Ok(())
+    }
+
+    fn comprobar(&self) -> Resultado<bool> {
+        self.limites()?;
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
         let choca = |otra| se_pisan(Path::new(&direccion), otra);
         if !direccion.is_empty() && (choca(self.estado) || choca(self.alto)) {
@@ -1267,6 +1276,8 @@ enum Vuelta {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Diario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cambio: Option<Arc<cambios::Hecho>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     relevo: Option<Mapa<f64>>,
     // Hasta el FIN también: quien se cae a mitad de recibir vuelve sabiendo que ya lo aceptó.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1390,6 +1401,10 @@ async fn recibir<B: Bolsa>(
     for (_, r, ruta) in motores.iter_mut().rev() {
         if r.diario.relevo.take().is_some() {
             r.diario.recibido = true;
+            // Los archivos con que acabó el que entrega no son los de éste. Su número sí cuenta: su último cambio no se repite
+            if let Some(h) = &mut r.diario.cambio {
+                *h = Arc::new(cambios::Hecho::solo_numero(h.numero));
+            }
             r.guardar(ruta)?;
         }
     }
@@ -3307,6 +3322,7 @@ struct Motor {
     registro: Registro,
     seguimiento: BTreeMap<u64, Seguimiento>,
     ronda: Option<Ronda>,
+    renovando: bool,
     distancias: Mapa<Distancia>,
     contrastar_cuenta: bool,
     /// Las últimas lecturas seguidas de la cuenta con cero dólares.
@@ -3352,6 +3368,7 @@ impl Motor {
             registro,
             seguimiento,
             ronda: None,
+            renovando: false,
             distancias: Mapa::new(),
             contrastar_cuenta: true,
             ceros: 0,
@@ -3673,7 +3690,7 @@ impl Motor {
         let paradas = (self.registro.diario.seguros.iter()).filter(|(_, a)| con_parada(a));
         let vivas = (self.registro.pendientes.values()).chain(paradas.map(|(s, _)| s));
         comun.cupo.mira(ahora, self.indice, vivas);
-        if let Some(r) = &mut self.ronda {
+        if let Some(r) = self.ronda.as_mut().filter(|_| !self.renovando) {
             if self
                 .registro
                 .siguiente
@@ -4040,9 +4057,13 @@ impl Motor {
             }
         }
         let actual = objetivo.filter(|o| o.vale(ahora));
+        if self.renovando && actual.is_some_and(|o| o.vivo.is_none()) {
+            self.retirar();
+        }
+        self.renovando &= actual.is_none();
         if !permite
             || !confiable
-            || actual.is_none()
+            || actual.is_none() && !self.renovando
             || self.ronda.as_ref().is_some_and(|r| {
                 !r.vigente(ahora, reglas)
                     || cuenta
@@ -4463,7 +4484,9 @@ pub async fn ejecutar(
         let (mut b, mut bolsa) = b.en_dos()?;
         // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
         let rapido = config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15);
-        if rapido || config.por_precio().is_some() {
+        let puede = config.cambia.is_some()
+            && (config.cada_precio || config.cada_semana.is_some_and(|s| s < 15));
+        if rapido || config.por_precio().is_some() || puede {
             let canal = bolsa.canal.insert(oido::Canal::default());
             canal.solo_senal = config.cada_semana != Some(1);
             if !canal.solo_senal {
@@ -4490,6 +4513,8 @@ pub async fn ejecutar(
             &mut config,
         )
         .await?;
+        let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
+            .map(|c| c.iniciar(&config, &registro, None));
         return llevar(b, seis, registro, retoma, config).await;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
@@ -4533,6 +4558,8 @@ pub async fn ejecutar(
         tamano: ajustes.veces,
         ..config
     };
+    let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
+        .map(|c| c.iniciar(&config, &registro, Some(&suyo)));
     let bolsa = Arc::new(bolsa);
     let aparte = async {
         let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
@@ -4679,7 +4706,11 @@ async fn vigilar<B: Bolsa>(
     mut registro: Registro,
     config: Configuracion<'_>,
 ) -> Resultado<Registro> {
-    let receta = receta.into();
+    let mut receta = receta.into();
+    let mut numero = 0;
+    let cambios = config
+        .cambia
+        .filter(|_| !matches!(config.hasta, Some(0 | 1)));
     let recibe = registro.diario.recibido || registro.diario.relevo.is_some();
     // El mismo límite se aplica al objetivo y a las altas que esperan el guardado en Camino.
     let mut config = config;
@@ -4731,7 +4762,7 @@ async fn vigilar<B: Bolsa>(
     let mut descartar_calculo = false;
     let mut memoria = Memoria::nueva(config.velas);
     let mut objetivo: Option<Objetivo> = None;
-    let mut reglas = Mapa::new();
+    let mut reglas: Mapa<Reglas> = Mapa::new();
     let mut sincronizar = Instant::now() + Duration::from_secs(60);
     let mut revisar = Instant::now();
     let mut reintentar = Instant::now();
@@ -4763,7 +4794,7 @@ async fn vigilar<B: Bolsa>(
     if privado.is_some() {
         lector.spawn(Arc::clone(&b).escuchar(tx));
     }
-    let por_precio = config.por_precio().and_then(|s| Some((s, b.canal()?)));
+    let mut por_precio = config.por_precio().and_then(|_| b.canal());
     let mut aviso = abierta::Despertador::default();
     let (mut hora, mut viajes) = (b.ahora() / HORA_MS, Vec::new());
     #[cfg(test)]
@@ -4831,7 +4862,7 @@ async fn vigilar<B: Bolsa>(
                 while let Ok(v) = avisos.try_recv() { lineas.extend(motor.aviso(prefijo, &v).flatten()); }
                 while let Some(fin) = camino.envios.try_join_next() { lineas.extend(acuse!(fin)); }
                 // Durante una lectura se recogen todos los acuses. La decisión usará la foto nueva.
-                if !$reponer { continue; }
+                if !$reponer || cambios.is_some_and(|c| c.toca(b.ahora(), numero)) { continue; }
                 let (t, d) = (b.ahora(), &motor.registro.diario);
                 if !objetivo.as_ref().is_some_and(|o| o.vale(t) && o.abre(t) && !o.toca(t)) { continue }
                 if t < reloj.maximo || Instant::now() >= revisar || Instant::now() >= sincronizar { continue }
@@ -4858,8 +4889,10 @@ async fn vigilar<B: Bolsa>(
         por_precio.inspect(|_| aviso.hora(ahora, abierto.is_some()));
         let atiende = por_precio.zip(abierto);
         let m = &mut memoria.bolsa.minutero;
-        if let Some(((sabe, canal), v)) = atiende {
-            aviso.prepara(canal, v, m, sabe);
+        if let Some((canal, v)) = atiende {
+            if let cerrada::Regla::Abierta(_, sabe) = &v.regla {
+                aviso.prepara(canal, v, m, sabe);
+            }
         }
         let precio = async {
             match atiende {
@@ -4884,6 +4917,49 @@ async fn vigilar<B: Bolsa>(
         // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores. Decidiendo cada pocos segundos
         // se escuchan los precios, la cuenta y los libros donde se opera
         let t = b.ahora();
+        let mut renovar = false;
+        if let Some(p) = cambios.and_then(|c| c.tomar(t, numero)) {
+            let previa = numero;
+            numero = p.hecho.numero;
+            motor.registro.diario.cambio = Some(p.hecho.clone());
+            config.hasta = p.hasta;
+            camino.config.hasta = p.hasta;
+            vuelta = None;
+            if let Receta::Bolsa(a) = &mut receta {
+                let mas = !a.quita.is_subset(&p.ajustes.quita);
+                *a = p.ajustes.clone();
+                por_precio = b
+                    .canal()
+                    .filter(|_| config.cada_precio && a.semana.is_some() && a.en_uno.is_some());
+                if p.solo_hora != Some(previa) || objetivo.is_none() {
+                    motor.renovando = motor.ronda.is_some();
+                    for (id, s) in &motor.registro.pendientes {
+                        if a.quita.contains(s) {
+                            if let Some(v) = motor.seguimiento.get_mut(id).filter(|v| !v.emergencia)
+                            {
+                                v.quitar = true;
+                            }
+                        }
+                    }
+                    aviso = Default::default();
+                    metas = None;
+                    reintentar = Instant::now();
+                    descartar_calculo = !calculos.is_empty();
+                    if let Some(o) = objetivo.as_ref().filter(|o| !o.recoge) {
+                        renovar = o.vale(t)
+                            && o.vivo.as_ref().is_some_and(|v| {
+                                v.asia.is_some() == cerrada::mira_asia(a, o.ultima + HORA_MS)
+                            });
+                        if !renovar {
+                            objetivo = None;
+                        }
+                    }
+                    if let Some(c) = privado.filter(|_| mas) {
+                        b.seguir_libros(c, &reglas.keys().cloned().collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
         // Cada consulta tiene como máximo una tarea. Una espera no retiene las otras ni los cierres.
         if let Receta::Bolsa(ajustes) = &receta {
             if hora_valida && calculos.is_empty() && ajustes.semana.is_some() {
@@ -5043,9 +5119,13 @@ async fn vigilar<B: Bolsa>(
         let pedido_libros = Instant::now();
         let inicio = b.ahora();
         // Sin poder leer la cuenta no se va a decidir nada: no se piden precios para tirarlos
-        let toca = !motor.contrastar_cuenta
-            && objetivo.as_ref().is_some_and(|o| o.toca(inicio))
-            && se_puede();
+        renovar &= objetivo
+            .as_ref()
+            .is_some_and(|o| !o.recoge && o.vivo.is_some());
+        let toca = renovar
+            || !motor.contrastar_cuenta
+                && objetivo.as_ref().is_some_and(|o| o.toca(inicio))
+                && se_puede();
         let con_indice = (objetivo.as_ref())
             .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::con_indice));
         let mut contrastar = motor.contrastar_cuenta;
@@ -5179,13 +5259,30 @@ async fn vigilar<B: Bolsa>(
         let activo = por_precio.filter(|_| vivo.is_some_and(cerrada::Vivo::abierta));
         let extra = despierta && !toca && confiable && vivo.is_some_and(|v| aviso.turno(v, ahora));
         aviso.pendiente &= !despierta;
-        let mirada = mirada.or_else(|| activo.filter(|_| extra)?.1.mirada().map(Ok));
+        let mirada = mirada.or_else(|| activo.filter(|_| extra)?.mirada().map(Ok));
         if let Some(c) = cuenta.as_ref().filter(|_| activo.is_some()) {
             aviso.posiciones.clone_from(&c.posiciones);
         }
         camino.precio = None;
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
-        if let (Some(o), Some(mirada), Some(c)) = (&mut objetivo, mirada, &cuenta) {
+        if renovar {
+            // Selección nueva con las mismas series de precios.
+            objetivo = None;
+            if let (Receta::Bolsa(a), Some(Ok(v)), Some(c)) = (&receta, mirada, &cuenta) {
+                let ultima = corte_cada(HORA_MS, inicio);
+                let m = &mut memoria.bolsa;
+                m.minutero.invalidar();
+                let nuevo = cerrada::seleccion(ultima, a, c, &reglas, m, &libros)
+                    .and_then(|s| cerrada::repartir(s, ultima, &v, inicio, c, &reglas, m));
+                match nuevo {
+                    Ok(o) => {
+                        oido::abre(&motor.comun).saltos.extend(o.saltos.clone());
+                        objetivo = Some(o);
+                    }
+                    Err(e) => eprintln!("BOLSA se vuelve a calcular: {e}"),
+                }
+            }
+        } else if let (Some(o), Some(mirada), Some(c)) = (&mut objetivo, mirada, &cuenta) {
             match mirada {
                 Ok(v) => {
                     let t = if extra { ahora } else { inicio };
@@ -5205,6 +5302,9 @@ async fn vigilar<B: Bolsa>(
                 (va, &objetivo, &mut motor.ronda, &cuenta)
             {
                 let capital = reparto::parte_cartera(c.patrimonio);
+                if numero != 0 {
+                    r.actualizar(o, c, &reglas);
+                }
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
                 metas = va;
@@ -5261,7 +5361,7 @@ async fn vigilar<B: Bolsa>(
         let mut pedidos = motor.pedidos(decision, entrega.map(|_| ahora));
         let desde = entrega.map(|_| motor.plazo_entrega(ahora, cuenta.is_some()));
         if let Some(c) = &cuenta {
-            if recibe && confiable && !parar && motor.resueltas.is_empty() {
+            if (recibe || numero != 0) && confiable && !parar && motor.resueltas.is_empty() {
                 if let Receta::Bolsa(a) = &receta {
                     // La selección nueva no recorta la foto. Salir incluso sin precios del modelo.
                     if c.posiciones.keys().any(|s| a.quita.contains(s)) {
@@ -5449,6 +5549,7 @@ mod pruebas {
     use super::*;
     use serde_json::json;
 
+    mod cambios;
     mod camino;
     mod por_canal;
     mod proteccion;

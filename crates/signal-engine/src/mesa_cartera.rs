@@ -143,6 +143,20 @@ impl Mesa {
         })
     }
 
+    /// Una nueva línea de bolsa, sin renumerar órdenes ni perder sus llenados.
+    pub fn insertar(&mut self, i: usize, regla: Regla, posicion: f64) {
+        self.reglas.insert(i, regla);
+        self.lineas.insert(
+            i,
+            Linea {
+                posicion,
+                meta: posicion,
+                ..Default::default()
+            },
+        );
+        self.quedan.clear();
+    }
+
     /// Otra calma: cada cuánto se puede mover una orden, y cuánto se espera antes de cruzar.
     pub fn con_calma(mut self, refresco_ms: u64, ventana_ms: u64) -> Self {
         (self.refresco_ms, self.ventana_ms) = (refresco_ms, ventana_ms);

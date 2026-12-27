@@ -35,8 +35,8 @@ struct Parcial {
 struct Aporte([f64; JUNTAS]);
 
 /// Notas de un minuto fijo, en el orden de las series de [`Dia::notas`].
-pub struct EnVivo<'a> {
-    sabe: &'a Aprendido,
+pub struct EnVivo<S> {
+    sabe: S,
     series: Vec<Option<Parcial>>,
     aportes: Vec<Aporte>,
     ultimos: Vec<f64>,
@@ -45,14 +45,14 @@ pub struct EnVivo<'a> {
     normas: [f64; MITADES.len()],
 }
 
-impl<'a> EnVivo<'a> {
+impl<S: std::ops::Deref<Target = Aprendido>> EnVivo<S> {
     /// Se rehace al cambiar el minuto o cualquiera de los 59 datos anteriores.
     pub fn nuevo(
         dia: &Dia,
         viejos: &Viejos,
         cerca: impl Fn(usize) -> Option<Cerca>,
         ahora_ms: u64,
-        sabe: &'a Aprendido,
+        sabe: S,
     ) -> Option<Self> {
         let n = dia.contratos.len();
         if viejos.largo + CERCA != minutos(ahora_ms) || viejos.suyos.len() != n {

@@ -431,11 +431,18 @@ async fn relevo_corte_tras_el_primer_cotejo() {
     let ruta = diario_relevo("corte");
     let mut r = motor().registro;
     r.diario.relevo = Some(Mapa::from([(S.into(), 0.9)]));
+    let cambio = json!({"numero":7,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
+    r.diario.cambio = Some(serde_json::from_value(cambio).unwrap());
     r.guardar(&ruta).unwrap();
     aceptar(b.as_ref(), &mut r, &ruta).await;
     *b.posicion.lock().unwrap() = 2.;
     let mut r = Registro::leer(&ruta, "prueba".into()).unwrap();
     assert!(r.diario.relevo.is_none() && r.diario.recibido);
+    // De los archivos del que entregó no queda nada, ni aunque se caiga ahora
+    assert_eq!(
+        serde_json::to_value(&r.diario.cambio).unwrap(),
+        json!({"numero":7,"entorno":{}})
+    );
     aceptar(b.as_ref(), &mut r, &ruta).await;
 }
 
@@ -1483,4 +1490,48 @@ async fn un_escalon_grande_no_provoca_reemplazos_al_mismo_precio() {
     let p = b.plaza.lock().unwrap();
     assert_eq!(p.peticiones.len(), 1);
     assert_eq!(numero(&p.vivas()[0]["triggerPrice"]).unwrap(), 0.9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cambio_quita_una_posicion_cubierta_sin_liquidar_las_demas() {
+    let (b, mut m) = iniciar();
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    assert!(!m.registro.diario.seguros[A].vivas.is_empty());
+    b.plaza.lock().unwrap().posiciones.insert(C.into(), -2.);
+    b.reservada().await.unwrap();
+    let ruta = diario_relevo("en_marcha");
+    let archivo = ruta.with_extension("orden");
+    let cambios = Cambios::nuevo(archivo.clone());
+    let cfg = Configuracion {
+        bolsa: true,
+        estado: &ruta,
+        alto: &ruta.with_extension("alto"),
+        cambia: Some(&cambios),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let orden = json!({"numero":1,"desde":T+31_000,"entorno":{"TG_CARTERA_BOLSA_QUITA":A}});
+    std::fs::write(archivo, orden.to_string()).unwrap();
+    cambios.lector(&cfg, Mapa::new(), None).revisar(T).unwrap();
+    let receta = Receta::Bolsa(ajustes(&cfg).unwrap());
+    let lazo = vigilar(b.clone(), receta, m.registro, cfg);
+    let comprueba = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut p = b.plaza.lock().unwrap();
+        assert!(p.cierre.is_none() && !p.vivas().is_empty());
+        p.avanzar(T + 31_000);
+        drop(p);
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let p = b.plaza.lock().unwrap();
+            if let Some(ref q) = p.cierre {
+                assert!(q.starts_with("symbol=TSLAUSDT&") && q.ends_with("&positionSide=LONG"));
+                assert_eq!(p.posiciones, Mapa::from([(C.into(), -2.)]));
+                return;
+            }
+        }
+        panic!("no salió la excluida");
+    };
+    tokio::select! {r=lazo=>panic!("fin prematuro {r:?}"),_=comprueba=>{}}
 }
