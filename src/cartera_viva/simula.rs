@@ -67,7 +67,43 @@ struct Suma {
     rechazadas: u32,
 }
 
+#[derive(Default)]
+struct Medidas {
+    mensajes: u64,
+    despertares: u64,
+    ultima: u64,
+    decisiones: [u64; 2],
+    ordenes: [u64; 2],
+    llenados: [u64; 2],
+    extra: BTreeSet<u64>,
+    plazos: BTreeMap<u64, Vec<(usize, usize, usize, f64, f64, f64)>>,
+    cambio: [[(f64, f64); 3]; 2],
+}
+impl Medidas {
+    fn valora(&mut self, c: &Cola, hasta: u64) {
+        while matches!(self.plazos.first_key_value(), Some((&t, _)) if t <= hasta) {
+            let (t, lista) = self.plazos.pop_first().unwrap();
+            for (origen, k, i, q, p, pb) in lista {
+                let Some([b, _, a, _]) = c.puntas[i % c.puntas.len()] else {
+                    continue;
+                };
+                if c.vale(t / 1000) && b > 0. && a > b {
+                    let (neto, total) = &mut self.cambio[origen][k];
+                    *neto += q * ((b + a) * 0.5 - p) * 1e4 - q.abs() * p * pb;
+                    *total += q.abs() * p;
+                }
+            }
+        }
+    }
+    fn resumen(&self) {
+        let pb = self.cambio.map(|g| g.map(|(x, y)| x / y));
+        let (mensajes, despertares) = (self.mensajes, self.despertares);
+        let (decisiones, ordenes, llenados) = (self.decisiones, self.ordenes, self.llenados);
+        println!("mensajes={mensajes} despertares={despertares} [reloj,despertar] decisiones={decisiones:?} ordenes={ordenes:?} llenados={llenados:?} pb_1_5_15={pb:.3?}");
+    }
+}
 struct Estado {
+    medidas: Medidas,
     /// De cada moneda, [`EN_USDT`] o [`EN_USDC`] según el contrato que traiga el catálogo.
     pb: Vec<[f64; 2]>,
     saldo: f64,
@@ -222,6 +258,7 @@ fn paso_de(reglas: &Value, s: &str, tipo: &str, clave: &str) -> f64 {
 const COBRA_MAS: f64 = 4e-4 / 3.0;
 
 struct Grabada {
+    canal: Option<oido::Canal>,
     carpeta: PathBuf,
     monedas: Vec<String>,
     /// Cuántas trae el libro. Las demás son segundos contratos de algunas, cada una con la suya en `de`.
@@ -275,6 +312,79 @@ fn numeros<const N: usize, T>(bytes: &[u8], f: fn([u8; N]) -> T) -> Vec<T> {
 }
 
 impl Grabada {
+    fn activa(&mut self, activa: bool) {
+        if activa && self.estado.get_mut().unwrap().cola.is_some() {
+            let c = self.canal.insert(oido::Canal::default());
+            (c.grabado, c.solo_senal) = (true, true);
+        }
+    }
+    async fn reproduce<T>(&self, tarea: impl Future<Output = T>) -> T {
+        let Some(c) = self.canal() else {
+            return tarea.await;
+        };
+        let oye = del_entorno("TG_SIMULA_OYE", 110u64);
+        let al = |ms| tokio::time::sleep_until(self.origen + Duration::from_millis(ms));
+        tokio::select! {
+            biased;
+            _ = async {
+                for hora in self.t0 / HORA_MS.. {
+                    let inicio = hora * HORA_MS;
+                    if inicio + oye > self.ahora() { al(inicio + oye - self.t0).await; }
+                    let (datos, libro, indice) = {
+                        let e = self.al_dia();
+                        (e.cola.as_ref().unwrap().datos.clone(), e.libro.clone(), e.indice.clone())
+                    };
+                    // Cursor de lectura independiente del que ejecuta las órdenes.
+                    let mut filas = datos.get(Cola::INICIO..).unwrap_or_default().chunks_exact(40).peekable();
+                    let exacto = filas.clone().any(|f| f[6] == 3 || f[6] == 7);
+                    for s in 0..3600 {
+                        let t = inicio + s * 1000;
+                        let bien = datos.get(s as usize + 8) == Some(&1) && t + 1000 > self.t0;
+                        if t + oye > self.ahora() { al(t + oye - self.t0).await; }
+                        let xs = instante(&indice, s, self.propias).unwrap_or_default();
+                        if !bien {
+                            c.foto(None);
+                        } else if !c.conectado() {
+                            let foto = instante(&libro, s, self.propias * self.columnas).unwrap_or_default();
+                            let mut m = abierta::Mirada::default();
+                            for ((nombre, f), &x) in self.monedas.iter().zip(foto.chunks_exact(self.columnas)).zip(xs) {
+                                if f[0] > 0. && f[1] > f[0] && f[2] > 0. && x > 0. {
+                                    m.libros.insert(nombre.clone(), (decimal(f[0]), decimal(f[1])));
+                                    m.precios.insert(nombre.clone(), decimal(f[2]));
+                                    m.indices.insert(nombre.clone(), decimal(x));
+                                }
+                            }
+                            c.foto((m.libros.len() == self.propias).then_some(&m));
+                        }
+                        let conectado = c.conectado();
+                        if !exacto && conectado {
+                            for (nombre, &x) in self.monedas.iter().zip(xs).filter(|(_, x)| **x > 0.) {
+                                c.inyecta(json!({"e":"markPriceUpdate","s":nombre,"i":decimal(x),"E":t})).await;
+                                self.estado.lock().unwrap().medidas.mensajes += 1;
+                            }
+                        }
+                        while let Some(f) = filas.peek() {
+                            let ms = inicio + u32::from_le_bytes(f[..4].try_into().unwrap()) as u64;
+                            if ms >= t + 1000 { break; }
+                            let f = filas.next().unwrap();
+                            if !bien || f[6] > 3 || f[7] != 0 || !conectado { continue; }
+                            if ms + oye > self.ahora() { al(ms + oye - self.t0).await; }
+                            let s = &self.monedas[u16::from_le_bytes([f[4], f[5]]) as usize];
+                            let factor = self.golpe.filter(|g| ms >= g.0 && f[6] != 3).map_or(1., |g| g.1);
+                            let precio = |j: usize| f64::from_le_bytes(f[j..j + 8].try_into().unwrap()) * factor;
+                            c.inyecta(match f[6] {
+                                2 => json!({"e":"bookTicker","s":s,"b":precio(8),"a":precio(24)}),
+                                3 => json!({"e":"markPriceUpdate","s":s,"i":precio(8),"E":ms}),
+                                _ => json!({"e":"aggTrade","s":s,"p":precio(8)}),
+                            }).await;
+                            self.estado.lock().unwrap().medidas.mensajes += 1;
+                        }
+                    }
+                }
+            } => unreachable!(),
+            fin = async { al(oye).await; tarea.await } => fin,
+        }
+    }
     fn abre(carpeta: &Path, t0: u64, saldo: f64, bolsa: bool, con_gemelo: usize) -> Self {
         let lee = |f: &str| std::fs::read(carpeta.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         let texto = String::from_utf8(lee("monedas.txt")).unwrap();
@@ -318,6 +428,7 @@ impl Grabada {
         });
         let con_cola = parte.is_none() && carpeta.join("cola").is_dir();
         Self {
+            canal: None,
             carpeta: carpeta.into(),
             parte,
             reglas,
@@ -336,6 +447,7 @@ impl Grabada {
             bolsa,
             origen: Instant::now(),
             estado: Mutex::new(Estado {
+                medidas: Medidas::default(),
                 pb,
                 saldo,
                 posiciones: vec![(0.0, 0.0); monedas.len()],
@@ -490,6 +602,7 @@ impl Estado {
     // Despacha cada fila una vez, incluso si se pregunta o cancela dentro del segundo.
     fn avanza(&mut self, hasta: u64, golpe: Option<(u64, f64)>) {
         let Some(mut c) = self.cola.take() else {
+            self.medidas.plazos.clear();
             return;
         };
         while let Some(f) = c.datos.get(c.cursor..c.cursor + 40) {
@@ -507,12 +620,14 @@ impl Estado {
             let factor = golpe.filter(|g| ms >= g.0).map_or(1.0, |g| g.1);
             let (p, q) = (valor(8) * factor, valor(16));
             if clase == 2 {
+                self.medidas.valora(&c, ms.saturating_sub(1));
                 c.puntas[i] = Some([p, q, valor(24) * factor, valor(32)]);
             } else {
                 self.ms = ms;
                 c.trato(self, i, clase == 1, p, q);
             }
         }
+        self.medidas.valora(&c, hasta);
         self.cola = Some(c);
         self.ms = hasta;
     }
@@ -568,6 +683,14 @@ impl Estado {
             -hecho
         };
         let importe = hecho * precio;
+        let m = &mut self.medidas;
+        let origen = usize::from(m.extra.contains(&id));
+        m.llenados[origen] += 1;
+        for (k, n) in [1, 5, 15].into_iter().enumerate() {
+            let vence = self.ms + n * MINUTO_MS;
+            let marca = (origen, k, o.moneda, q, precio, pb);
+            m.plazos.entry(vence).or_default().push(marca);
+        }
         println!("LLENA {} {} {q} {precio} {pb}", self.segundo, o.moneda);
         let (tenia, entrada) = self.posiciones[o.moneda];
         // Binance lleva decimales exactos: aquí el resto de sumar se redondea.
@@ -628,6 +751,22 @@ fn dato<'a>(consulta: &'a str, clave: &str) -> Option<&'a str> {
 }
 
 impl Bolsa for Grabada {
+    fn canal(&self) -> Option<&oido::Canal> {
+        self.canal.as_ref()
+    }
+    fn mide(&self, despierta: bool, objetivo: Option<&Objetivo>, pedidos: &[Pedido]) {
+        let m = &mut self.estado.lock().unwrap().medidas;
+        m.despertares += u64::from(despierta);
+        let Some(o) = objetivo else { return };
+        if let Some(v) = o.vivo.as_ref().filter(|v| v.mirado > m.ultima) {
+            m.ultima = v.mirado;
+            m.decisiones[usize::from(o.adelantado)] += 1;
+        }
+        if o.adelantado {
+            let nuevas = pedidos.iter().filter(|p| p.metodo == Metodo::Post);
+            m.extra.extend(nuevas.map(|p| p.id));
+        }
+    }
     async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
         tramos_simulados(self.monedas.iter().cloned(), 20, 1e9)
     }
@@ -657,6 +796,15 @@ impl Bolsa for Grabada {
                 (self.monedas[..self.propias].iter().enumerate())
                     .map(|(i, s)| json!({"symbol": s, "quoteVolume": dia(i), "lastPrice": self.vela(i, h - 1)[0]}))
                     .collect()
+            }
+            Dato::Precios | Dato::Indices | Dato::Libros | Dato::LibrosReales
+                if self.canal.is_some() =>
+            {
+                let m = self.canal().unwrap().mirada().ok_or("sin foto")?;
+                (m.precios.iter()).map(|(s,p)| {
+                    let (b,a)=m.libros[s];
+                    json!({"symbol":s,"price":p,"indexPrice":m.indices[s],"bidPrice":b,"askPrice":a})
+                }).collect()
             }
             Dato::Precios => {
                 let e = self.al_dia();
@@ -789,8 +937,16 @@ impl Bolsa for Grabada {
             .iter()
             .zip(&e.posiciones)
             .filter(|(_, p)| p.0 != 0.0);
+        let mut patrimonio = e.patrimonio();
+        if let Some(c) = self.canal() {
+            let m = c.mirada().unwrap_or_default();
+            patrimonio = e.saldo;
+            for (s, &(q, p)) in abiertas.clone() {
+                patrimonio += q * (m.precios.get(s).ok_or("sin foto")? - p);
+            }
+        }
         Ok(Cuenta {
-            patrimonio: e.patrimonio(),
+            patrimonio,
             posiciones: abiertas.map(|(s, p)| (s.clone(), p.0)).collect(),
             palancas: self.monedas.iter().map(|s| (s.clone(), 20)).collect(),
             ..Default::default()
@@ -860,6 +1016,7 @@ impl Bolsa for Grabada {
                 viva: true,
                 desde: e.segundo,
             };
+            e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
             assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
             e.llena(p.id, cantidad, Some((compra + venta) * 0.5), 0.0);
             return Ok(Respuesta::Parte {
@@ -927,6 +1084,7 @@ impl Bolsa for Grabada {
         if let Some(c) = e.cola.as_mut().filter(|_| precio.is_some()) {
             c.apunta(self.de[i], p.id, e.ms, &o, lote());
         }
+        e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
         assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
         if precio.is_none() {
             let [_, cruza] = e.pb[i];
@@ -1007,11 +1165,18 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
     let hasta: u64 = del_entorno("TG_SIMULA_HASTA", 1_797_742_200_000);
     let dinero = del_entorno("TG_SIMULA_DINERO", 1_656.0);
     let con_gemelo = del_entorno("TG_SIMULA_PAREJAS", 0);
-    let b = Arc::new(Grabada::abre(&carpeta, desde, dinero, bolsa, con_gemelo));
+    let mut b = Grabada::abre(&carpeta, desde, dinero, bolsa, con_gemelo);
     let trabajo = std::env::temp_dir().join(format!("cartera_simula_{}", std::process::id()));
     std::fs::create_dir_all(&trabajo).unwrap();
     let config = Configuracion {
         activa: true,
+        bolsa,
+        cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
+        semana: semana.as_ref(),
+        en_uno: match &receta {
+            Receta::Bolsa(a) => a.en_uno,
+            _ => None,
+        },
         estado: &trabajo.join("estado.json"),
         alto: &trabajo.join("ALTO"),
         hasta: Some(hasta),
@@ -1021,7 +1186,10 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         ..Default::default()
     };
     let registro = Registro::leer(config.estado, "simulada".into()).unwrap();
-    let fin = llevar(Arc::clone(&b), receta, registro, false, config).await;
+    b.activa(config.por_precio().is_some());
+    let b = Arc::new(b);
+    let tarea = llevar(Arc::clone(&b), receta, registro, false, config);
+    let fin = b.reproduce(tarea).await;
     // Para leerlo con vigia_cartera junto a esta salida, y comparar lo que apunta con lo que suma este libro
     if let Some(ruta) = std::env::var_os("TG_SIMULA_DETALLE") {
         let suyo = if bolsa {
@@ -1038,6 +1206,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         e.patrimonio(),
         e.suma
     );
+    e.medidas.resumen();
     assert!(e.posiciones.iter().all(|p| p.0 == 0.0));
 }
 
@@ -1066,6 +1235,7 @@ mod pruebas_cola {
             }
         }
         Grabada {
+            canal: None,
             carpeta: PathBuf::new(),
             monedas: vec!["X".into()],
             propias: 1,
@@ -1089,6 +1259,7 @@ mod pruebas_cola {
             origen: Instant::now(),
             plazas: Mutex::default(),
             estado: Mutex::new(Estado {
+                medidas: Medidas::default(),
                 pb: vec![DE_BOLSA],
                 saldo: 50.0,
                 posiciones: vec![(0.0, 0.0)],
@@ -1317,6 +1488,7 @@ mod pruebas_movimiento {
             desde: 0,
         };
         Grabada {
+            canal: None,
             carpeta: PathBuf::new(),
             monedas: vec!["BTCUSDT".into()],
             propias: 1,
@@ -1336,6 +1508,7 @@ mod pruebas_movimiento {
             bolsa: false,
             origen: Instant::now(),
             estado: Mutex::new(Estado {
+                medidas: Medidas::default(),
                 pb: vec![EN_USDT],
                 saldo: 1000.0,
                 posiciones: vec![(0.35, 99.0)],

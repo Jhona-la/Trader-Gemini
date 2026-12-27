@@ -401,6 +401,8 @@ trait Bolsa: Send + Sync + 'static {
     fn canal(&self) -> Option<&oido::Canal> {
         None
     }
+    #[cfg(test)]
+    fn mide(&self, _: bool, _: Option<&Objetivo>, _: &[Pedido]) {}
     fn revisar_cupo(&self, _: u64) -> impl Future<Output = ()> + Send {
         async {}
     }
@@ -4272,6 +4274,8 @@ async fn vigilar<B: Bolsa>(
                 }
             }
         }
+        #[cfg(test)]
+        b.mide(despierta, objetivo.as_ref(), &pedidos);
         for p in pedidos {
             if let (Some(t), Some(_)) = (&mut tramo, p.esperado) {
                 t.pide(&p.simbolo);

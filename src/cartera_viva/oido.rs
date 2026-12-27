@@ -309,6 +309,8 @@ pub(super) struct Canal {
     locales: Mutex<Option<(Arc<Oido>, JoinSet<()>)>>,
     pub(super) privada: Mutex<Privada>,
     pub(super) solo_senal: bool,
+    #[cfg(test)]
+    pub(super) grabado: bool,
     preguntado: Mutex<Option<Instant>>,
 }
 
@@ -364,6 +366,10 @@ impl Canal {
     }
 
     pub(super) fn escuchar(&self, nombres: &[&str], local: bool) {
+        #[cfg(test)]
+        if self.grabado {
+            return;
+        }
         let mut oido = abre(if local { &self.locales } else { &self.oido });
         // El catálogo de Binance no viene por orden alfabético
         let piden: BTreeSet<_> = nombres.iter().copied().collect();
@@ -725,6 +731,12 @@ mod pruebas_privadas {
 
 #[cfg(test)]
 impl Canal {
+    pub(super) fn conectado(&self) -> bool {
+        self.oido().is_some_and(|o| o.vale())
+    }
+    pub(super) fn foto(&self, m: Option<&Mirada>) {
+        *abre(&self.oido) = m.and_then(|m| Self::falso(m).oido.into_inner().unwrap());
+    }
     pub(super) fn falso(m: &Mirada) -> Self {
         let c = Self::default();
         let nombres: Vec<_> = m.precios.keys().map(String::as_str).collect();

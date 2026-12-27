@@ -5,7 +5,7 @@ libro/HORA.bin (5 columnas) e indice/HORA.bin. La foto del segundo u usa t < u.
 cola/HORA.zip contiene cola.bin, little endian: COL1, u32 de contratos y 3600
 bytes (1 permite operar). Siguen filas <IHH4d> por ms desde el inicio de la hora,
 contrato desde cero, clase, precio y cantidad, precio y cantidad de venta.
-Clase 2 = libro. En tratos 0 compra y 1 venta agresora, con los dos últimos
+Clase 2 = libro, 3 = índice con su hora exacta. En tratos 0 compra y 1 venta agresora, con los dos últimos
 campos a cero. Sumar 4 a la clase marca un lote tardío, que se guarda sin ejecutarlo.
 """
 from array import array
@@ -130,6 +130,8 @@ def hora(rutas, monedas, inicio, abiertas):
             actualiza = i < tam and t >= ultimo[i]
             ms = visto - inicio
             if clase == "indice":
+                if 0 <= ms < HORA:
+                    sucesos[ms // 1000].append(FILA.pack(ms, j, 3 + 4*tarde, float(v[0]), 0, 0, 0))
                 if actualiza:
                     indice[i] = float(v[0])
             elif clase == "libros":
