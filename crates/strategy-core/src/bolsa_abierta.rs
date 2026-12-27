@@ -52,6 +52,11 @@ pub const CALLA: usize = 6 * 60;
 const SUELO: f64 = 0.1;
 /// Las medidas de los árboles.
 const MEDIDAS: usize = 28;
+/// Las que no cambian de signo si se mira para vender en vez de para comprar: el hueco, lo que se negocia y se mueve, la hora y
+/// lo que vive el índice.
+const SIN_LADO: [usize; 8] = [11, 12, 13, 14, 15, 16, 17, 26];
+/// Lo que miran los árboles que saben de salidas: lo mismo, la nota y la de cada plazo.
+const CON_NOTAS: usize = MEDIDAS + 1 + PLAZOS.len();
 /// Lo que se prevé: a cuántos minutos.
 const PLAZOS: [f64; 2] = [15.0, 60.0];
 /// A los tantos minutos, lo que se movió pesa la mitad.
@@ -121,25 +126,59 @@ pub struct Aprendido {
     /// Hasta cuándo ha mirado, en milisegundos.
     pub hasta: u64,
     bosques: [Bosque; PLAZOS.len()],
+    /// Lo que gana una orden si se llena, que no es lo que se mueve el precio en un minuto cualquiera: se llena cuando el precio
+    /// viene hacia ella. Uno dice lo que gana en el cuarto de hora siguiente, aparte de los demás y en sus desviaciones. El otro,
+    /// lo que gana hasta que sale con las reglas de este archivo, en puntos básicos. `None`, no se aprendió.
+    sitio: Option<[Bosque; 2]>,
 }
 
 impl Aprendido {
     /// Lee lo que escribe scripts/aprende_abierta.py. `None` si está cortado, si es de otra versión o si un árbol no termina.
     pub fn lee(datos: &[u8]) -> Option<Self> {
         let mut l = Lector(datos);
-        if &l.trae::<8>()? != b"BOLSA2\0\0" || l.u32()? != MEDIDAS {
+        let con_sitio = match &l.trae::<8>()? {
+            b"BOLSA2\0\0" => false,
+            b"BOLSA3\0\0" => true,
+            _ => return None,
+        };
+        if l.u32()? != MEDIDAS {
             return None;
         }
         let hasta = u64::from_le_bytes(l.trae()?);
         let bosques = [Bosque::lee(&mut l, MEDIDAS)?, Bosque::lee(&mut l, MEDIDAS)?];
-        l.0.is_empty().then_some(Self { hasta, bosques })
+        let sitio = match con_sitio {
+            true => Some([
+                Bosque::lee(&mut l, MEDIDAS)?,
+                Bosque::lee(&mut l, CON_NOTAS)?,
+            ]),
+            false => None,
+        };
+        l.0.is_empty().then_some(Self {
+            hasta,
+            bosques,
+            sitio,
+        })
     }
 
-    /// Lo que se espera que suba un contrato, en puntos básicos. `mueve`, lo que se mueve en un minuto normal, en lo mismo.
-    fn nota(&self, x: &[f64; MEDIDAS], mueve: f64) -> f64 {
-        (self.bosques.iter().zip(PLAZOS))
-            .map(|(b, plazo)| b.nota(x) * mueve * plazo.sqrt())
-            .sum()
+    /// Lo que se espera que suba un contrato en cada plazo, en puntos básicos. `mueve`, lo que se mueve en un minuto normal, en
+    /// lo mismo.
+    fn notas(&self, x: &[f64; MEDIDAS], mueve: f64) -> [f64; PLAZOS.len()] {
+        std::array::from_fn(|j| self.bosques[j].nota(x) * mueve * PLAZOS[j].sqrt())
+    }
+
+    /// Lo que vale darle el sitio al que tiene estas `notas`: lo que gana su orden si se llena, en puntos básicos y sumando lo
+    /// que dicen los dos. Se compara un contrato con otro; por sí solo no es lo que se va a ganar.
+    fn vale(&self, x: &[f64; MEDIDAS], mueve: f64, notas: [f64; PLAZOS.len()]) -> Option<f64> {
+        let [llena, sale] = self.sitio.as_ref()?;
+        let nota: f64 = notas.iter().sum();
+        let lado = nota.signum();
+        let mut suyo = [0.0; CON_NOTAS];
+        for (j, (suyo, x)) in suyo.iter_mut().zip(x).enumerate() {
+            *suyo = if SIN_LADO.contains(&j) { *x } else { lado * x };
+        }
+        suyo[MEDIDAS] = nota.abs();
+        (suyo[MEDIDAS + 1..].iter_mut().zip(notas)).for_each(|(suyo, n)| *suyo = lado * n);
+        Some(llena.nota(&suyo[..MEDIDAS]) * mueve * PLAZOS[0].sqrt() + sale.nota(&suyo))
     }
 }
 
@@ -148,6 +187,8 @@ impl Aprendido {
 pub enum Nota {
     /// Lo que se espera que suba, en puntos básicos.
     Puntos(f64),
+    /// Lo mismo, de uno que tiene nota para entrar, y lo que vale darle el sitio: véase [`Aprendido::vale`].
+    Sitio(f64, f64),
     /// Lo mismo, de uno que acaba de moverse como si hubiera una noticia, y los minutos que hace: véase [`NOTICIA`].
     Noticia(f64, usize),
     /// Falta algún dato, o acaba de cambiar de unidad: ni se abre ni se toca lo que haya.
@@ -534,9 +575,15 @@ impl Dia {
         for (c, x) in (self.contratos.iter()).zip(self.medidas(viejos, cerca, ahora_ms)?) {
             notas[c.i] = match x {
                 Ok((x, noticia)) => {
-                    let puntos = sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4);
+                    let mueve = c.desvio / 60f64.sqrt() * 1e4;
+                    let plazos = sabe.notas(&x, mueve);
+                    let puntos: f64 = plazos.iter().sum();
+                    let vale = || sabe.vale(&x, mueve, plazos);
                     match noticia {
                         Some(hace) => Nota::Noticia(puntos, hace),
+                        None if puntos.abs() > ENTRA => {
+                            vale().map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale))
+                        }
                         None => Nota::Puntos(puntos),
                     }
                 }
@@ -573,7 +620,7 @@ impl Dia {
                 puestos += 1;
                 let lado = lleva[c.i].signum();
                 let sigue = match notas[c.i] {
-                    Nota::Puntos(x) | Nota::Noticia(x, _) => x * lado >= -ENTRA,
+                    Nota::Puntos(x) | Nota::Sitio(x, _) | Nota::Noticia(x, _) => x * lado >= -ENTRA,
                     Nota::NoSeSabe => true,
                     Nota::Fuera => false,
                 };
@@ -581,7 +628,7 @@ impl Dia {
                     salida[c.i] = lado * tope;
                     orden.push(c.i);
                 }
-            } else if let Nota::Puntos(x) | Nota::Noticia(x, _) = notas[c.i] {
+            } else if let Nota::Puntos(x) | Nota::Sitio(x, _) | Nota::Noticia(x, _) = notas[c.i] {
                 if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA {
                     entran.push((c.i, x));
                 }
@@ -608,8 +655,9 @@ impl Dia {
     /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva espera en el libro a venderse con ganancia,
     /// y sale si la nota va en contra o si, pasada una hora, ya no va a favor. Al que se llenó a medias y promete como para
     /// entrar se le pide lo que falta, como una entrada más: trae a la vez el peso nuevo y a cuánto se vendería si al final no
-    /// se pide (PREREGISTRO_COMPLETAR_LO_LLENADO_A_MEDIAS.md). El sitio que queda es para el que
-    /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. No
+    /// se pide (PREREGISTRO_COMPLETAR_LO_LLENADO_A_MEDIAS.md). El sitio que queda es para el que más gana si su orden se llena, y
+    /// si eso no se aprendió, para el de más nota por lo que se mueve (PREREGISTRO_A_QUIEN_DARLE_EL_SITIO.md): hasta su tope,
+    /// después para el siguiente, y así hasta llenar el total. Al que no ganaría nada no se le abre ni se le completa. No
     /// entra el que inclinaría la cartera más de la cuenta si sólo se llenaran las entradas de su lado, ni el que acaba de tener
     /// una noticia. No es un tope de lo inclinada que puede quedar: si además salen a la vez los del otro lado, se inclina más.
     /// Contarlos se probó y no pasó: PREREGISTRO_EL_FRENO_CONTANDO_LAS_SALIDAS.md. `viejos`, los que se llevan desde hace una hora. `llega`, si su tope da para su orden más
@@ -631,6 +679,13 @@ impl Dia {
         }
         let abre = !negocia(ahora_ms);
         let entra = |c: &Contado| abre && llega[c.i] && c.mueve < GRANDE;
+        // A quién primero, y con cero o menos no entra
+        let primero = |c: &Contado| match notas[c.i] {
+            Nota::Sitio(_, vale) => vale,
+            Nota::Puntos(x) => x.abs() / c.desvio,
+            _ => 0.0,
+        };
+        let entra = |c: &Contado| entra(c) && primero(c) > 0.0;
         let nada = |peso| Quiero { peso, gana: 0.0 };
         let mut salida = vec![nada(f64::NAN); self.series];
         let mut entran = Vec::new();
@@ -638,7 +693,7 @@ impl Dia {
             let hay = lleva[c.i];
             salida[c.i] = nada(0.0);
             match notas[c.i] {
-                Nota::Puntos(x) if hay != 0.0 => {
+                Nota::Puntos(x) | Nota::Sitio(x, _) if hay != 0.0 => {
                     let a_favor = x * hay.signum();
                     if a_favor >= -ENTRA && !(viejos[c.i] && a_favor < 0.0) {
                         salida[c.i] = Quiero {
@@ -649,11 +704,11 @@ impl Dia {
                     let suyo = reparto.tope(c);
                     let falta = suyo - hay.abs();
                     if entra(c) && a_favor > ENTRA && falta >= A_MEDIAS * suyo {
-                        entran.push((a_favor / c.desvio, hay.signum() * falta, c));
+                        entran.push((primero(c), hay.signum() * falta, c));
                     }
                 }
-                Nota::Puntos(x) if entra(c) && x.abs() > ENTRA => {
-                    entran.push((x.abs() / c.desvio, x.signum() * reparto.tope(c), c));
+                Nota::Puntos(x) | Nota::Sitio(x, _) if entra(c) && x.abs() > ENTRA => {
+                    entran.push((primero(c), x.signum() * reparto.tope(c), c));
                 }
                 // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo
                 Nota::NoSeSabe | Nota::Noticia(..) if hay != 0.0 => {
@@ -1280,12 +1335,84 @@ mod pruebas {
         }
     }
 
+    /// Lo de siempre y los dos que dicen lo que vale el sitio.
+    fn con_sitio(llena: Vec<u8>, sale: Vec<u8>) -> Vec<u8> {
+        let mut b = escrito();
+        b[5] = b'3';
+        b.extend(llena);
+        b.extend(sale);
+        b
+    }
+
+    /// El caso que debe fallar: mirar al que se vende como si se comprara.
+    #[test]
+    fn el_sitio_se_mira_desde_el_lado_de_la_orden() {
+        let mut m = quietos(1560);
+        m[3].indice[1559] *= 1.01;
+        m[4].precio[1559] *= 1.01;
+        let d = sueltos();
+        let (viejos, cerca) = parte(&d, &m).unwrap();
+        let notas = |llena: Vec<u8>, sale: Vec<u8>| {
+            let sabe = Aprendido::lee(&con_sitio(llena, sale)).unwrap();
+            let cerca = |i: usize| cerca.get(i).cloned();
+            d.notas(&viejos, cerca, T, &sabe).unwrap()
+        };
+        let mueve = 100.0 / 60f64.sqrt();
+        // Lo que se separa del índice, a favor de los dos. El hueco no tiene lado. La nota, sin signo; la de cada plazo, a favor
+        for (llena, sale) in [(19, 28), (11, 29), (19, 30), (17, 11)] {
+            let notas = notas(arbol(llena, -0.1, 0.1), arbol(sale, -5.0, 5.0));
+            let esperado = 0.1 * mueve * 15f64.sqrt() + 5.0;
+            for (nota, lado) in [(notas[3], 1.0), (notas[4], -1.0)] {
+                assert!(
+                    matches!(nota, Nota::Sitio(x, vale) if x * lado > ENTRA && (vale - esperado).abs() < 1e-5),
+                    "{llena} {sale}: {nota:?}"
+                );
+            }
+        }
+    }
+
+    /// El caso que debe fallar: darle el sitio al de más nota, aunque su orden no gane nada si se llena.
+    #[test]
+    fn el_sitio_es_para_la_orden_que_mas_gana_si_se_llena() {
+        let d = sueltos();
+        let mut notas = puntos(&[0.0; N]);
+        notas[0] = Nota::Sitio(30.0, 1.0);
+        notas[1] = Nota::Sitio(-7.0, 9.0);
+        notas[2] = Nota::Sitio(40.0, -0.1);
+        notas[3] = Nota::Sitio(8.0, 4.0);
+        // Dos que se llenaron a medias: uno sigue valiendo la pena y el otro no
+        notas[4] = Nota::Sitio(9.0, 2.0);
+        notas[5] = Nota::Sitio(9.0, 0.0);
+        let mut lleva = [0.0; N];
+        lleva[4..6].fill(0.3 * SUYO);
+        let q = d.pesos_por_riesgo(&notas, T, &lleva, &[true; N], &[false; N], &REPARTO);
+        let (q, orden) = q.unwrap();
+        assert_eq!(orden, [1, 3, 4, 0]);
+        let espera = [1.0, -1.0, 0.0, 1.0, 1.0, 0.3].map(|x| x * SUYO);
+        for (i, (q, espera)) in q.iter().zip(espera).enumerate() {
+            assert!((q.peso - espera).abs() < 1e-12, "{i}: {q:?}");
+        }
+        // El que se lleva sigue esperando a venderse con lo que dice su nota
+        assert!((q[5].gana - (GANA[0] * 9.0 + GANA[1]) * 1e-4).abs() < 1e-12);
+        // Donde no se reparte por riesgo no cambia nada: el de más nota
+        let (p, _) = (d.pesos(&notas, T, &[0.0; N], &[true; N], TOPE)).unwrap();
+        assert_eq!(p[..3], [TOPE, -TOPE, TOPE]);
+    }
+
     #[test]
     fn lo_aprendido_cortado_o_de_otra_cosa_no_vale() {
         let bien = escrito();
         for corta in [0, 7, 12, 20, bien.len() - 1] {
             assert!(Aprendido::lee(&bien[..corta]).is_none(), "{corta}");
         }
+        // Con lo del sitio tiene que traer los dos, y sin decirlo, ninguno
+        let mut entero = con_sitio(arbol(0, 0.0, 0.0), arbol(30, 0.0, 0.0));
+        assert!(Aprendido::lee(&entero).is_some_and(|sabe| sabe.sitio.is_some()));
+        assert!(Aprendido::lee(&entero[..entero.len() - 1]).is_none());
+        assert!(Aprendido::lee(&con_sitio(arbol(0, 0.0, 0.0), Vec::new())).is_none());
+        assert!(Aprendido::lee(&con_sitio(arbol(28, 0.0, 0.0), arbol(0, 0.0, 0.0))).is_none());
+        entero[5] = b'2';
+        assert!(Aprendido::lee(&entero).is_none());
         let mut sobra = bien.clone();
         sobra.push(0);
         assert!(Aprendido::lee(&sobra).is_none());
@@ -1383,6 +1510,8 @@ mod pruebas {
             let (fichas, filtro) = (trae(3 * m), trae(m * m));
             let (precios, indices) = (trae(m * largo), trae(m * largo));
             let (estudio, notas) = (trae(m * MEDIDAS), trae(m));
+            // Lo que vale el sitio de cada uno, si se aprendió
+            let valen = trae(m);
             let d = Dia {
                 series: m,
                 contratos: (0..m)
@@ -1407,12 +1536,20 @@ mod pruebas {
             let suyas = d
                 .notas(&viejos, |i| cerca.get(i).cloned(), ahora, &sabe)
                 .unwrap();
-            let (mut peor, mut lejos, mut hay) = ([0f64; MEDIDAS], 0, 0);
+            let (mut peor, mut lejos, mut hay, mut sitios) = ([0f64; MEDIDAS], 0, 0, 0);
             for i in 0..m {
-                let (Ok(mia), Nota::Puntos(suya)) = (mias[i], suyas[i]) else {
+                let (Ok(mia), Nota::Puntos(suya) | Nota::Sitio(suya, _)) = (mias[i], suyas[i])
+                else {
                     continue;
                 };
                 hay += 1;
+                if let Nota::Sitio(_, vale) = suyas[i] {
+                    sitios += 1;
+                    if (vale - valen[i]).abs() > 0.05 {
+                        lejos += 1;
+                        println!("contrato {i}: vale {vale} y en el estudio {}", valen[i]);
+                    }
+                }
                 for j in 0..MEDIDAS {
                     let otra = estudio[i * MEDIDAS + j];
                     peor[j] = peor[j].max((mia[j] - otra).abs() / otra.abs().max(1.0));
@@ -1422,7 +1559,7 @@ mod pruebas {
                     println!("contrato {i}: nota {} y el estudio {}", suya, notas[i]);
                 }
             }
-            println!("{ruta}: {hay} de {m}, {lejos} notas distintas, peor de cada medida {peor:?}");
+            println!("{ruta}: {hay} de {m}, {sitios} quieren entrar, {lejos} distintos, peor de cada medida {peor:?}");
             // Lo mejor de muchas veces: lo que tarda la cuenta, sin lo que estorbe otro programa
             let tarda = |f: &dyn Fn() -> usize| {
                 let una = |_| {
@@ -1441,7 +1578,7 @@ mod pruebas {
                 }),
                 tarda(&|| {
                     (mias.iter().flatten())
-                        .filter(|x| sabe.nota(x, 1.0) > 0.0)
+                        .filter(|x| sabe.notas(x, 1.0).iter().sum::<f64>() > 0.0)
                         .count()
                 }),
             );
