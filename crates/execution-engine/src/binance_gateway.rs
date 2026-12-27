@@ -674,7 +674,12 @@ pub const TABLA_PESOS: &[FilaPeso] = {
         // «5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25)». Siempre con símbolo.
         fila(Get, "/fapi/v1/userTrades", Unico, verificado(5, 0)),
         fila(Get, "/fapi/v1/algoOrder", Unico, verificado(1, 0)),
-        fila(Post, "/fapi/v1/countdownCancelAll", Unico, verificado(10, 0)),
+        fila(
+            Post,
+            "/fapi/v1/countdownCancelAll",
+            Unico,
+            verificado(10, 0),
+        ),
     ]
 };
 
