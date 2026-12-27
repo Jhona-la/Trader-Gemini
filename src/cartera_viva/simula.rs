@@ -324,6 +324,14 @@ impl Grabada {
             (c.grabado, c.solo_senal) = (true, true);
         }
     }
+    /// Los índices de todos, que Binance manda a la vez.
+    async fn reparte(&self, c: &oido::Canal, xs: &[f32], ms: u64) {
+        for (nombre, &x) in self.monedas.iter().zip(xs).filter(|(_, x)| **x > 0.0) {
+            c.inyecta(json!({"e":"markPriceUpdate","s":nombre,"i":decimal(x),"E":ms}))
+                .await;
+            self.estado.lock().unwrap().medidas.mensajes += 1;
+        }
+    }
     async fn reproduce<T>(&self, tarea: impl Future<Output = T>) -> T {
         let Some(c) = self.canal() else {
             return tarea.await;
@@ -342,7 +350,7 @@ impl Grabada {
                     };
                     // Cursor de lectura independiente del que ejecuta las órdenes.
                     let mut filas = datos.get(Cola::INICIO..).unwrap_or_default().chunks_exact(40).peekable();
-                    let exacto = filas.clone().any(|f| f[6] == 3 || f[6] == 7);
+                    let exacto = filas.clone().any(|f| f[6] == 3);
                     for s in 0..3600 {
                         let t = inicio + s * 1000;
                         let bien = datos.get(s as usize + 8) == Some(&1) && t + 1000 > self.t0;
@@ -363,11 +371,8 @@ impl Grabada {
                             c.foto((m.libros.len() == self.propias).then_some(&m));
                         }
                         let conectado = c.conectado();
-                        if !exacto && conectado {
-                            for (nombre, &x) in self.monedas.iter().zip(xs).filter(|(_, x)| **x > 0.) {
-                                c.inyecta(json!({"e":"markPriceUpdate","s":nombre,"i":decimal(x),"E":t})).await;
-                                self.estado.lock().unwrap().medidas.mensajes += 1;
-                            }
+                        if conectado && (!exacto || s == 0) {
+                            self.reparte(c, xs, t).await;
                         }
                         while let Some(f) = filas.peek() {
                             let ms = inicio + u32::from_le_bytes(f[..4].try_into().unwrap()) as u64;
@@ -375,12 +380,18 @@ impl Grabada {
                             let f = filas.next().unwrap();
                             if !bien || f[6] > 3 || f[7] != 0 || !conectado { continue; }
                             if ms + oye > self.ahora() { al(ms + oye - self.t0).await; }
+                            if f[6] == 3 {
+                                // Con su hora exacta. Los del último segundo van en la foto con la que empieza la hora siguiente
+                                if s < 3599 {
+                                    self.reparte(c, instante(&indice, s + 1, self.propias).unwrap_or_default(), ms).await;
+                                }
+                                continue;
+                            }
                             let s = &self.monedas[u16::from_le_bytes([f[4], f[5]]) as usize];
-                            let factor = self.golpe.filter(|g| ms >= g.0 && f[6] != 3).map_or(1., |g| g.1);
+                            let factor = self.golpe.filter(|g| ms >= g.0).map_or(1., |g| g.1);
                             let precio = |j: usize| f64::from_le_bytes(f[j..j + 8].try_into().unwrap()) * factor;
                             c.inyecta(match f[6] {
                                 2 => json!({"e":"bookTicker","s":s,"b":precio(8),"a":precio(24)}),
-                                3 => json!({"e":"markPriceUpdate","s":s,"i":precio(8),"E":ms}),
                                 _ => json!({"e":"aggTrade","s":s,"p":precio(8)}),
                             }).await;
                             self.estado.lock().unwrap().medidas.mensajes += 1;
