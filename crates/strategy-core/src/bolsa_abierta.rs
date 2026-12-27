@@ -779,13 +779,10 @@ impl Dia {
         let mut lados = [neto; 2];
         let mut orden = Vec::new();
         let mut queda = 1.0 - lleva.iter().map(|l| l.abs()).sum::<f64>();
+        // Todo lo que se lleva espera en el libro a venderse: lo que cubre a otro de su familia puede salir antes
         let mut cupos = reparto.cupos(&self.contratos, lleva);
-        if !reparto.familias.is_empty() {
-            for (i, q) in salida.iter().enumerate() {
-                if q.peso == 0.0 {
-                    cupos.reserva(i, -lleva[i]);
-                }
-            }
+        for (i, hay) in lleva.iter().enumerate() {
+            cupos.reserva(i, -hay);
         }
         for (_, pide, c) in entran {
             let peso = pide.signum() * pide.abs().min(queda);
@@ -1039,13 +1036,14 @@ mod pruebas {
     }
 
     #[test]
-    fn el_inverso_compensa_solo_si_ya_se_lleno() {
+    fn el_inverso_que_espera_venderse_no_deja_sitio() {
         let d = sueltos();
         let r = familia(&[1.0, -1.0, 1.0]);
         let mitad = SUYO / 2.0;
         let con = |x| reparte_grupo(&d, &r, &[mitad; 2], &[0.0, x, 9.0]).0[2].peso;
-        assert_eq!(con(0.0), SUYO);
-        assert_eq!(con(-9.0), mitad); // El inverso sale.
+        // Se quede o salga: si se llenan su venta y la entrada, la familia llevaría una vez y media su tope
+        assert_eq!(con(0.0), mitad);
+        assert_eq!(con(-9.0), mitad);
         for lado in [-1.0, 1.0] {
             // Comprar el directo y vender el inverso gastan el mismo lado.
             let (_, orden) = reparte_grupo(&d, &r, &[], &[10.0 * lado, 9.0 * lado, 8.0 * lado]);

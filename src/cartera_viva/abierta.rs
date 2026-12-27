@@ -1807,8 +1807,8 @@ mod pruebas {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn ano_nuevo_a_las_0055_aun_es_domingo_en_nueva_york() {
+    /// El 4 de enero a las 00:50 UTC y tantos minutos: en Nueva York es domingo, y a una de Asia se la mira desde las 00:55.
+    async fn domingo(ajustes: Ajustes, minutos: u64) -> Objetivo {
         let lunes = 1_799_020_800_000;
         let cerro = 1_798_700_400_000;
         let b = Arc::new(Feria::nueva(lunes + 50 * MINUTO_MS));
@@ -1816,8 +1816,7 @@ mod pruebas {
         let ajustes = Ajustes {
             aperturas: Some(a.clone()),
             cada_semana: 15_000,
-            dolares: Some(100.),
-            ..con_semana()
+            ..ajustes
         };
         let (reglas, cuenta) = (cerrada::catalogo(&info()).unwrap(), de_sobra());
         let mut m = Memoria::default();
@@ -1830,18 +1829,63 @@ mod pruebas {
         assert!(!v.abierta());
         assert_eq!(v.tope_asia("C03USDT"), None);
         v.notas = Some(Mutex::default());
-        for _ in 0..5 {
+        for _ in 0..minutos {
             b.pasa(1);
             let indice = o.vivo.as_ref().unwrap().con_indice();
             let foto = Mirada::pide(&*b, indice).await.unwrap();
             o.al_minuto(&foto, b.ahora(), &cuenta, &reglas, &mut m);
         }
+        o
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ano_nuevo_a_las_0055_aun_es_domingo_en_nueva_york() {
+        let ajustes = Ajustes {
+            dolares: Some(100.),
+            ..con_semana()
+        };
+        let o = domingo(ajustes, 5).await;
         let v = o.vivo.as_ref().unwrap();
         let nota = v.notas.as_ref().unwrap().lock().unwrap()[3];
         assert_eq!(v.tope_asia("C03USDT"), Some(100.));
         assert_eq!(v.tope_asia("C04USDT"), None);
         assert!(matches!(nota, Nota::Sitio(x, _) if (x - 30.6738555851643).abs() < 1e-8));
         assert!(o.pesos["C03USDT"].0 > 0.);
+    }
+
+    /// A una la decide el reparto de Asia y a la otra el del cierre: el tope de la empresa es uno para las dos.
+    #[tokio::test(start_paused = true)]
+    async fn una_familia_con_una_de_asia_no_gasta_dos_topes() {
+        let con = |familias, minutos| {
+            let ajustes = Ajustes {
+                veces: 10.,
+                en_uno: Some(1.12),
+                familias,
+                ..con_semana()
+            };
+            domingo(ajustes, minutos)
+        };
+        let peso = |o: &Objetivo, s: &str| o.pesos[s].0;
+        let sin = con(None, 5).await;
+        let asia = peso(&sin, "C03USDT");
+        assert!(asia != 0.);
+        let mut vistas = 0;
+        let otras = sin.pesos.iter().filter(|(s, _)| *s != "C03USDT");
+        for (otra, p) in otras.filter(|(_, p)| p.0 != 0.) {
+            let f = json!({"familias":[{"nombre":"X","motivo":"la misma empresa",
+                "miembros":[["C03USDT",1],[otra,(asia * p.0).signum() as i8]]}]});
+            let f = Familias::lee(f.to_string().as_bytes()).unwrap();
+            let f = Some(Arc::new(f));
+            // Mientras decide sólo el reparto del cierre, el tope es para ella
+            if peso(&con(f.clone(), 0).await, otra) == 0. {
+                continue;
+            }
+            let juntas = con(f, 5).await;
+            assert!((peso(&juntas, "C03USDT") / asia - 1.).abs() < 1e-3);
+            assert_eq!(peso(&juntas, otra), 0., "{otra}");
+            vistas += 1;
+        }
+        assert!(vistas > 0);
     }
 
     #[test]

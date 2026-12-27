@@ -400,11 +400,14 @@ impl Contado {
 
 impl Reparto {
     pub(crate) fn cupos(&self, contratos: &[Contado], lleva: &[f64]) -> Cupos {
-        let mut cupos = Cupos::default();
-        if self.familias.is_empty() {
-            return cupos;
+        match self.familias.is_empty() {
+            true => Cupos::default(),
+            false => self.cupos_con(&self.topes(lleva.len(), contratos), lleva),
         }
-        let topes = self.topes(lleva.len(), contratos);
+    }
+
+    fn cupos_con(&self, topes: &[f64], lleva: &[f64]) -> Cupos {
+        let mut cupos = Cupos::default();
         cupos.por_serie.resize(lleva.len(), None);
         for (grupo, miembros) in self.familias.iter().enumerate() {
             let mut neto = 0.0;
@@ -426,6 +429,37 @@ impl Reparto {
             });
         }
         cupos
+    }
+
+    /// Dos repartos hechos sobre lo mismo, ya juntos: lo de cada familia vuelve a caber en su cupo, que cada uno gastó
+    /// entero. `topes`, lo que puede llevar cada contrato, y `espera`, si lo que se lleva de él espera en el libro a
+    /// venderse. Lo que sale o puede salir cuenta, y lo que entra se recorta en ese `orden`.
+    pub fn en_familia(
+        &self,
+        topes: &[f64],
+        lleva: &[f64],
+        espera: &[bool],
+        pesos: &mut [f64],
+        orden: &[usize],
+    ) {
+        let queda = |hay: f64, p: f64| match p * hay > 0.0 {
+            true => hay.signum() * p.abs().min(hay.abs()),
+            false => 0.0,
+        };
+        let mut cupos = self.cupos_con(topes, lleva);
+        for (i, p) in pesos.iter().enumerate().filter(|(_, p)| p.is_finite()) {
+            let fin = if espera[i] { 0.0 } else { queda(lleva[i], *p) };
+            cupos.reserva(i, fin - lleva[i]);
+        }
+        for &i in orden {
+            let hay = queda(lleva[i], pesos[i]);
+            let entra = pesos[i] - hay;
+            if entra.is_finite() && entra != 0.0 {
+                let cabe = cupos.limita(i, entra, lleva[i]);
+                cupos.reserva(i, cabe);
+                pesos[i] = hay + cabe;
+            }
+        }
     }
 
     /// La parte del total que puede llevar un contrato: la que en su peor salto quita `quita` de la cuenta, sin pasar de lo
@@ -1489,6 +1523,50 @@ pub(crate) mod pruebas {
         assert!(hk == 0.0 && (alias - 6.0).abs() < 1e-10);
         let [hk, alias] = pide(&r, &[(0, -4.0), (1, -3.0)]);
         assert!((hk - 6.0).abs() < 1e-10 && alias == 0.0);
+    }
+
+    /// Cada reparto le dio a su miembro el cupo entero de la familia, y juntos llevarían el doble.
+    #[test]
+    fn dos_repartos_juntos_no_gastan_dos_veces_el_cupo() {
+        let m = |i, signo| Miembro {
+            i,
+            signo,
+            lote: 0.01,
+            minimo: 0.015,
+        };
+        let r = Reparto {
+            familias: vec![vec![m(0, 1.0), m(1, 1.0), m(2, -1.0)]],
+            ..PRUEBA
+        };
+        let topes = [0.2, 0.1, 0.1, 0.1];
+        let reparte = |lleva: [f64; 4], espera: [bool; 4], mut pesos: [f64; 4], orden: &[usize]| {
+            r.en_familia(&topes, &lleva, &espera, &mut pesos, orden);
+            pesos.map(|p| (p * 1e6).round() / 1e6)
+        };
+        let junta = |lleva, pesos, orden: &[usize]| reparte(lleva, [false; 4], pesos, orden);
+        let nada = [0.0; 4];
+        // Manda el orden, y el que no es de la familia ni se entera
+        let quieren = [0.2, 0.1, 0.0, 0.1];
+        assert_eq!(junta(nada, quieren, &[0, 1, 3]), [0.2, 0.0, 0.0, 0.1]);
+        assert_eq!(junta(nada, quieren, &[1, 0, 3]), [0.0, 0.1, 0.0, 0.1]);
+        // Con media familia llena cabe la mitad, y lo que ya se lleva se queda
+        let media = [0.0, 0.05, 0.0, 0.0];
+        let quiere = [0.2, 0.05, 0.0, 0.0];
+        assert_eq!(junta(media, quiere, &[0]), [0.1, 0.05, 0.0, 0.0]);
+        // El inverso compensa mientras se quede, y si sale a la vez no deja sitio
+        let inverso = [0.1, 0.05, 0.05, 0.0];
+        let sigue = [0.2, 0.05, 0.05, 0.0];
+        assert_eq!(junta(inverso, sigue, &[0]), sigue);
+        assert_eq!(junta(inverso, quiere, &[0]), [0.1, 0.05, 0.0, 0.0]);
+        let en_el_libro = [false, false, true, false];
+        assert_eq!(reparte(inverso, en_el_libro, sigue, &[0]), inverso);
+        // Al otro lado no suman: los dos caben enteros
+        let contrarios = [0.2, -0.1, 0.0, 0.0];
+        assert_eq!(junta(nada, contrarios, &[0, 1]), contrarios);
+        // Con los dos ya dentro no sale nadie, y sin precio no se inventa nada
+        assert_eq!(junta([0.2, 0.1, 0.0, 0.0], quieren, &[0, 1, 3]), quieren);
+        let vacio = junta(nada, [f64::NAN, 0.1, 0.0, 0.0], &[0, 1]);
+        assert!(vacio[0].is_nan() && vacio[1] == 0.1);
     }
 
     #[test]

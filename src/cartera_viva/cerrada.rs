@@ -578,6 +578,18 @@ impl Vivo {
                 *p = normal[i];
                 gana.remove(&self.nombres[i]);
             }
+            // Cada reparto contó con el cupo entero de las familias que tienen de los dos
+            let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
+            let otro = self.ajustes.reparto(capital, self.ajustes.dolares);
+            if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
+                let mut topes = topes;
+                let de_asia = dia.topes(&otro).into_iter().enumerate();
+                for (i, tope) in de_asia.filter(|(i, _)| suyo(i)) {
+                    topes[i] = tope;
+                }
+                let espera: Vec<_> = self.nombres.iter().map(|s| gana.contains_key(s)).collect();
+                r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+            }
         }
         for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
             match calla(s, &asia).or(abiertas.contains(s.as_str()).then_some(true)) {
