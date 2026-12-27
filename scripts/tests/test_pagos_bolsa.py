@@ -75,11 +75,17 @@ class Pagos(unittest.TestCase):
             self.assertEqual(self.baja([llena, segunda]), [None])
             self.assertIn("0.pagos", self.aviso)
 
-    def test_ocho_peticiones_como_maximo(self):
-        paginas = [[fila(str(i), ms) for ms in (100 + k, 101 + k) for i in range(500)] for k in range(8)]
-        self.assertEqual(self.baja(paginas), [None])
+    def test_no_pide_mas_de_las_que_puede(self):
+        paginas = [[fila(str(i), ms) for ms in (100 + k, 101 + k) for i in range(500)] for k in range(9)]
+        with mock.patch.object(pagos, "PETICIONES", 8):
+            self.assertEqual(self.baja(paginas), [None])
         self.assertEqual((len(self.pedidas), len(self.esperas)), (8, 7))
         self.assertIn("0.pagos", self.aviso)
+
+    def test_un_cierre_de_fiesta_cabe_entero(self):
+        paginas = [[fila(str(i), ms) for ms in (100 + k, 101 + k) for i in range(500)] for k in range(16)]
+        [datos] = self.baja([*paginas, paginas[-1][500:]])
+        self.assertEqual(len(datos["0"]), 17)
 
     def test_el_bloqueo_para_tambien_el_siguiente_dia(self):
         for codigo in (418, 429):

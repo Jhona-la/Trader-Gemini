@@ -8,6 +8,10 @@ import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 
+# Un cierre de dos días trae más de ocho mil pagos, y uno de fiesta dieciséis mil. Binance deja quinientas peticiones cada
+# cinco minutos: a una por segundo nunca se llega.
+PETICIONES = 200
+
 
 def pagos_de(desde, hasta, pide):
     inicio, borde, pagos = desde, set(), {}
@@ -69,13 +73,13 @@ def comprueba(ruta, pagos, duracion):
 
 
 def completa(pendientes, abre, escribe):
-    """Ocho peticiones en total. Un bloqueo detiene también al programa que pide el día siguiente."""
-    turnos = iter(range(8))
+    """De mil en mil. Un bloqueo detiene también al programa que pide el día siguiente."""
+    turnos = iter(range(PETICIONES))
 
     def pide(url):
         turno = next(turnos, None)
         if turno is None:
-            raise ValueError("no alcanzaron ocho peticiones")
+            raise ValueError(f"no alcanzaron {PETICIONES} peticiones")
         if turno:
             time.sleep(1)
         with abre(url, timeout=30) as respuesta:
