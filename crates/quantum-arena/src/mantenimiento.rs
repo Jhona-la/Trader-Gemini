@@ -16,6 +16,17 @@ pub struct Tramo {
     deduccion: f64,
 }
 
+impl Tramo {
+    /// Valores ya ajustados por el coeficiente de la cuenta.
+    pub fn piso(&self) -> f64 {
+        self.piso
+    }
+
+    pub fn deduccion(&self) -> f64 {
+        self.deduccion
+    }
+}
+
 #[derive(Deserialize)]
 struct Contrato {
     #[serde(rename = "symbol")]

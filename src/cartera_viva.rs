@@ -58,6 +58,7 @@ macro_rules! eprintln {
 mod abierta;
 mod apunte;
 mod cerrada;
+pub mod comprobacion;
 mod contrato;
 mod cupo;
 mod fuera;
@@ -124,8 +125,10 @@ pub struct Configuracion<'a> {
     pub estado: &'a Path,
     /// Cuando este archivo aparece se cierra todo y [`ejecutar`] termina.
     pub alto: &'a Path,
-    /// Hora UTC en milisegundos en la que cierra todo y termina, aunque nadie lo pida.
+    /// Hora UTC en milisegundos para el cierre o el relevo.
     pub hasta: Option<u64>,
+    /// Entregar al llegar la hora. ALTO y el rescate siguen cerrando.
+    pub relevo: bool,
     /// Cuántos minutos antes de `hasta` se empieza a recoger, hasta 60: nadie entra, y lo que hay sale esperando en el
     /// libro. A la hora se cruza sólo lo que quede, y las parejas enteras. Con 0, a la hora se cruza todo.
     pub recoge: u64,
@@ -182,6 +185,7 @@ impl Default for Configuracion<'_> {
             estado: Path::new("cartera_viva.testnet.json"),
             alto: Path::new("cartera_viva.alto"),
             hasta: None,
+            relevo: false,
             recoge: 0,
             referencia: None,
             tamano: 1.0,
@@ -402,6 +406,11 @@ impl Creible for Cotizacion {
 }
 
 impl Reglas {
+    fn en_banda(&self, lado: Lado, precio: f64, marca: f64) -> bool {
+        (lado != Lado::Compra || precio <= marca * self.banda.1)
+            && (lado != Lado::Venta || precio >= marca * self.banda.0)
+    }
+
     /// Todo lo que se puede comprar por partes se puede cerrar por partes: un solo paso, y desde uno.
     fn sin_restos(&self) -> bool {
         [self.limite, self.mercado]
@@ -450,6 +459,9 @@ trait Bolsa: Send + Sync + 'static {
         async { Err("sin tramos".into()) }
     }
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
+    fn saldos(&self, c: &Cuenta) -> Resultado<Mapa<f64>> {
+        Ok(c.posiciones.clone())
+    }
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
     fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
         None
@@ -1246,6 +1258,8 @@ enum Vuelta {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Diario {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relevo: Option<Mapa<f64>>,
     #[serde(default, skip_serializing_if = "Mapa::is_empty")]
     seguros: Mapa<parada::Seguro>,
     dia: Option<u64>,
@@ -1310,6 +1324,18 @@ struct Registro {
 }
 
 impl Registro {
+    async fn contrastar_relevo(&self, b: &impl Bolsa) -> Resultado<()> {
+        if let Some(d) = &self.diario.relevo {
+            b.reservada().await?;
+            let c = b.cuenta(true).await?;
+            let (reales, dobles) = (b.saldos(&c)?, c.dobles);
+            if dobles || *d != reales {
+                return Err(format!("diario={d:?} Binance={reales:?} dobles={dobles}"));
+            }
+        }
+        Ok(())
+    }
+
     fn leer(ruta: &Path, cuenta: String) -> Resultado<Self> {
         let r: Self = match std::fs::read(ruta) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "estado ilegible")?,
@@ -2688,6 +2714,11 @@ impl Testnet {
 }
 
 impl Bolsa for Testnet {
+    fn saldos(&self, c: &Cuenta) -> Resultado<Mapa<f64>> {
+        let u = self.en_usdc()?;
+        let filas = c.posiciones.iter();
+        Ok(filas.map(|(s, &q)| (u.contrato(s), q)).collect())
+    }
     fn comun(&self) -> Arc<Mutex<Comun>> {
         self.estado_api.clone()
     }
@@ -3116,12 +3147,11 @@ impl Comun {
         let (r, (lado, q), m) = (r?, p.esperado?, marca?);
         let (regla, precio) = (r.filtros[i], p.precio.unwrap_or(m));
         p.vence = self.marcas[s].0 + MINUTO_MS;
-        let (baja, sube) = regla.banda;
         if self.tope.is_some() {
+            let (baja, sube) = regla.banda;
             (baja <= 1. && sube >= 1.).then_some(())?;
         }
-        (lado != Lado::Compra || precio <= m * sube).then_some(())?;
-        (lado != Lado::Venta || precio >= m * baja).then_some(())?;
+        regla.en_banda(lado, precio, m).then_some(())?;
         let f = p.precio.map_or(regla.mercado, |_| regla.limite);
         if self.tope.is_none() {
             (cierre || q * precio >= f.min_notional).then_some(())?;
@@ -3834,7 +3864,7 @@ impl Motor {
             self.registro.diario.liquidando |= c.dobles;
             // Al arrancar, lo que haya de más en la cuenta sube el listón del día. Si no, con un ingreso, o al pasar a
             // contar también los USDC, el freno no saltaría hasta el día siguiente.
-            if self.ultima_lectura.is_none() {
+            if self.ultima_lectura.is_none() && self.registro.diario.relevo.is_none() {
                 if let Some(x) = &mut self.registro.diario.inicio {
                     *x = x.max(c.patrimonio);
                 }
@@ -4246,7 +4276,7 @@ pub async fn ejecutar(
                 b.canal = Some(oido::Canal::default());
             }
         }
-        (Arc::new(b), Some(Arc::new(bolsa)))
+        (Arc::new(b), Some(bolsa))
     } else {
         (Arc::new(b), None)
     };
@@ -4258,8 +4288,13 @@ pub async fn ejecutar(
             reserva.comprobar(s)?;
         }
     }
+    // El rescate comprueba la cuenta, pero no exige una entrega completa para cerrar.
+    let rescate = config.hasta == Some(1);
+    if !rescate {
+        registro.contrastar_relevo(b.as_ref()).await?;
+    }
     let seis = Receta::Seis(Arc::new(seis.clone()), config.parejas);
-    let Some(bolsa) = bolsa else {
+    let Some(mut bolsa) = bolsa else {
         return llevar(b, seis, registro, retoma, config).await;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
@@ -4283,6 +4318,16 @@ pub async fn ejecutar(
         ..config
     };
     let suyo = Registro::leer(&estado, cuenta)?;
+    if config.relevo || suyo.diario.relevo.is_some() {
+        bolsa.paradas.get_or_insert_default();
+    }
+    if !rescate {
+        if registro.diario.relevo.is_some() != suyo.diario.relevo.is_some() {
+            return Err("falta el relevo en uno de los dos diarios".into());
+        }
+        suyo.contrastar_relevo(&bolsa).await?;
+    }
+    let bolsa = Arc::new(bolsa);
     let aparte = async {
         let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
         if let Err(e) = &fin {
@@ -4291,6 +4336,14 @@ pub async fn ejecutar(
         fin
     };
     let (fin, aparte) = tokio::join!(llevar(b, seis, registro, retoma, config), aparte);
+    fn entrega(f: &Resultado<Option<String>>) -> Option<&str> {
+        f.as_ref().ok()?.as_deref()?.strip_prefix("RELEVO ")
+    }
+    match (entrega(&fin), entrega(&aparte)) {
+        (Some(m), Some(s)) => return Ok(Some(format!("RELEVO monedas={m} bolsa={s}"))),
+        (None, None) => {}
+        _ => return Err("relevo incompleto entre motores".into()),
+    }
     match aparte {
         Ok(None) => fin,
         Ok(Some(e)) => fin.map(|f| f.or(Some(format!("contratos de bolsa: {e}")))),
@@ -4323,7 +4376,7 @@ async fn llevar<B: Bolsa>(
         intentos += 1;
         if intentos == 6 {
             // Sólo la cuenta dedicada puede retomar cierres sin haber verificado la reserva.
-            if !retoma || reparto::activo() {
+            if !retoma || reparto::activo() || config.relevo || registro.diario.relevo.is_some() {
                 return Err(e);
             }
             eprintln!("se retoma sólo para cerrar");
@@ -4335,6 +4388,9 @@ async fn llevar<B: Bolsa>(
     let mut avisos = 0;
     loop {
         registro = vigilar(Arc::clone(&b), receta.clone(), registro, config).await?;
+        if let Some(p) = &registro.diario.relevo {
+            return Ok(Some(format!("RELEVO {p:?}")));
+        }
         match despedir(b.as_ref()).await {
             Ok(None) => return Ok(None),
             // Lo suyo está a cero. Por algo de otro no se queda más de unos diez minutos.
@@ -4417,6 +4473,12 @@ async fn vigilar<B: Bolsa>(
     config: Configuracion<'_>,
 ) -> Resultado<Registro> {
     let receta = receta.into();
+    let recibe = registro.diario.relevo.is_some();
+    // El mismo límite se aplica al objetivo y a las altas que esperan el guardado en Camino.
+    let mut config = config;
+    if config.relevo {
+        config.recoge = 0;
+    }
     let voz = receta.voz();
     while let Err(e) = b.datos(Dato::Hora).await {
         eprintln!("sin hora de Binance: {e}");
@@ -4934,12 +4996,20 @@ async fn vigilar<B: Bolsa>(
                 metas = va;
             }
         }
-        let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
+        let alto = config.alto.exists();
+        let hasta = config.hasta.filter(|&h| ahora >= h);
+        let entrega = hasta.filter(|_| config.relevo && !alto);
+        let parar = alto || hasta.is_some() && !config.relevo;
         let fin = parar && iniciada && motor.a_cero(cuenta.as_ref());
-        if parar {
+        if entrega.is_some() {
+            objetivo = None;
+        } else if parar {
+            motor.registro.diario.relevo = None;
             motor.impedir_vuelta();
             if fin && (!motor.protege || motor.limpia()) {
-                if motor.protege || motor.espera.is_some() {
+                if recibe || config.relevo {
+                    motor.registro.guardar(config.estado)?;
+                } else if motor.protege || motor.espera.is_some() {
                     let _ = motor.registro.guardar(config.estado);
                 }
                 // El cierre también cuesta. Ya está a cero: puede esperar a que quede sitio en el minuto. Si no, se va igual.
@@ -4970,12 +5040,37 @@ async fn vigilar<B: Bolsa>(
             let ronda: &[String] = motor.ronda.as_ref().map_or(&[], |r| &r.nombres);
             b.seguir_libros(c, ronda);
         }
-        let pedidos = decision.unwrap_or_else(|e| {
+        let mut pedidos = decision.unwrap_or_else(|e| {
             eprintln!("sin decisión: {e}");
             motor.impedir_vuelta();
             motor.registro.diario.liquidando = true;
             Vec::new()
         });
+        if let Some(c) = &cuenta {
+            if recibe && confiable && !parar && motor.resueltas.is_empty() {
+                if let Receta::Bolsa(a) = &receta {
+                    // La selección nueva no recorta la foto. Salir incluso sin precios del modelo.
+                    if c.posiciones.keys().any(|s| a.quita.contains(s)) {
+                        let mut fuera = c.clone();
+                        fuera.posiciones.retain(|s, _| a.quita.contains(s));
+                        motor.liquidar(ahora, &fuera, &reglas, &mut pedidos)?;
+                    }
+                }
+            }
+            if !parar && (config.relevo || recibe) {
+                motor.registro.diario.relevo = Some(b.saldos(c)?);
+            }
+            if let Some(h) = entrega.filter(|_| iniciada) {
+                match motor.entregar(&b, c, &reglas, h, &mut pedidos).await {
+                    Ok(true) if camino.envios.is_empty() && !config.alto.exists() => {
+                        motor.registro.guardar(config.estado)?;
+                        return Ok(motor.registro);
+                    }
+                    Err(e) => eprintln!("{voz}relevo pendiente: {e}"),
+                    _ => {}
+                }
+            }
+        }
         motor.renovar(&b, ahora, fin);
         #[cfg(test)]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
@@ -5001,6 +5096,7 @@ async fn vigilar<B: Bolsa>(
         };
         let hay = hay.filter(|_| {
             confiable
+                && entrega.is_none()
                 && calculos.is_empty()
                 && Instant::now() >= reintentar
                 && objetivo.as_ref().is_none_or(|o| o.ultima != ultima)

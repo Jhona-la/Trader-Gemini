@@ -33,7 +33,7 @@ fn cfg(trade_only: bool, warmup_ticks: usize) -> ReplayConfig {
 }
 
 fn trace(tape: &[ReplayTick], cfg: &ReplayConfig, prefix: usize) -> Vec<Vec<u64>> {
-    crate::asegurar_spec_nativo("BTCUSDT");
+    let _entorno = crate::entorno_replay::nativo();
     let mut states = Vec::new();
     run_booktick_replay_observed(
         tape,
@@ -126,7 +126,7 @@ fn cx_appending_data_cannot_change_existing_prefix() {
 
 #[test]
 fn cx_warmup_observes_but_never_opens_or_spends_capital() {
-    crate::asegurar_spec_nativo("BTCUSDT");
+    let _entorno = crate::entorno_replay::nativo();
     for mode in [true, false] {
         let config = cfg(mode, 800);
         let mut reached = false;
@@ -159,7 +159,7 @@ fn cx_warmup_observes_but_never_opens_or_spends_capital() {
 
 #[test]
 fn cx_zero_warmup_does_not_disable_the_entry_path() {
-    crate::asegurar_spec_nativo("BTCUSDT");
+    let _entorno = crate::entorno_replay::nativo();
     let mut saw_open = false;
     run_booktick_replay_observed(
         &ticks(830),
@@ -293,7 +293,7 @@ fn cx_only_rejected_prices_leave_core_cold_and_capital_intact() {
 
 #[test]
 fn cx_merge_zero_warmup_has_no_hidden_600_row_floor() {
-    crate::asegurar_spec_nativo("BTCUSDT");
+    let _entorno = crate::entorno_replay::nativo();
     for trade_only in [true, false] {
         let mut checked = false;
         run_booktick_replay_observed(
@@ -318,7 +318,7 @@ fn cx_merge_zero_warmup_has_no_hidden_600_row_floor() {
 
 #[test]
 fn cx_merge_short_warmup_observes_each_row_once_without_entries() {
-    crate::asegurar_spec_nativo("BTCUSDT");
+    let _entorno = crate::entorno_replay::nativo();
     for trade_only in [true, false] {
         for warmup in [10, 60, 69] {
             let config = cfg(trade_only, warmup);

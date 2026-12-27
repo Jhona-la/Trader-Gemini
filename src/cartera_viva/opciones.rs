@@ -5,13 +5,14 @@ use super::{espera_bolsa, Resultado};
 use std::ffi::OsString;
 
 /// Se encienden con un 1.
-const INTERRUPTORES: [&str; 6] = [
+const INTERRUPTORES: [&str; 7] = [
     "TG_CARTERA_SEIS",
     "TG_CARTERA_BOLSA",
     "TG_CARTERA_BOLSA_CADA_PRECIO",
     "TG_CARTERA_BOLSA_DELANTE",
     "TG_CARTERA_BOLSA_PARADA",
     "TG_CARTERA_MUEVE",
+    "TG_CARTERA_RELEVO",
 ];
 /// Las que llevan un número, una lista o un archivo: su valor lo mira quien las usa.
 const OTRAS: [&str; 24] = [
@@ -52,6 +53,8 @@ pub fn opciones(entorno: impl Iterator<Item = (OsString, OsString)>) -> Resultad
             continue;
         }
         let bien = match nombre.as_str() {
+            // Le faltan dos arreglos: si entre un programa y otro salta una parada, el que entra no arranca nunca
+            "TG_CARTERA_RELEVO" => ["", "0"].contains(&valor.as_ref()),
             n if INTERRUPTORES.contains(&n) => ["", "0", "1"].contains(&valor.as_ref()),
             "TG_CARTERA_BOLSA_VUELVE" => {
                 valor.is_empty() || espera_bolsa(true, Some(valor.as_ref())).is_some()
@@ -83,6 +86,8 @@ mod pruebas {
             ("TG_CARTERA_BOLSA", "1"),
             ("TG_CARTERA_BOLSA_PARADA", "0"),
             ("TG_CARTERA_MUEVE", ""),
+            ("TG_CARTERA_RELEVO", ""),
+            ("TG_CARTERA_RELEVO", "0"),
             ("TG_CARTERA_BOLSA_VUELVE", "60"),
             ("TG_CARTERA_BOLSA_VUELVE", ""),
             ("TG_CARTERA_HASTA", "1"),
@@ -93,6 +98,8 @@ mod pruebas {
         }
         for mal in [
             ("TG_CARTERA_BOLSA", "true"),
+            ("TG_CARTERA_RELEVO", "1"),
+            ("TG_CARTERA_RELEVO", "true"),
             ("TG_CARTERA_BOLSA_DELANTE", " 1"),
             ("TG_CARTERA_BOLSA_PARDA", "1"),
             ("TG_CARTERA_BOLSA_VUELVE", "10"),

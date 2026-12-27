@@ -694,6 +694,8 @@ fn vaciar_cola(queue: &ColaDeLog) -> usize {
 fn vaciar_en(sumidero: Option<&std::sync::Mutex<Sumidero>>, queue: &ColaDeLog) -> usize {
     match sumidero {
         Some(m) => {
+            #[cfg(test)]
+            tests_cl144::avisar_si_ocupado(m);
             let mut s = m.lock().unwrap_or_else(|p| p.into_inner());
             let ahora = s.ahora_ms();
             s.escribir_lote(queue, ahora)
@@ -1406,6 +1408,21 @@ mod tests_cl144 {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    // Sólo el hilo que instaló el aviso puede despertar a su logger.
+    std::thread_local! {
+        static AVISO: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn avisar_si_ocupado(m: &std::sync::Mutex<Sumidero>) {
+        if let Some(tx) = AVISO.take() {
+            assert!(matches!(
+                m.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            tx.send(()).unwrap();
+        }
+    }
+
     /// CL-144c — Esperado: el apagado espera al lote que GhostLogger tiene a
     /// medias (cola ya vacía, búfer sin volcar, cerrojo tomado) y vuelve con
     /// ese lote en disco. Con el atajo de la cola vacía volvía antes y
@@ -1418,15 +1435,21 @@ mod tests_cl144 {
         let m = std::sync::Arc::new(std::sync::Mutex::new(Sumidero::abrir(rot.clone(), false)));
         let q = ColaDeLog::new(8);
         let (listo_tx, listo_rx) = std::sync::mpsc::channel();
+        let (aviso, continuar) = std::sync::mpsc::channel();
         let del_logger = std::sync::Arc::clone(&m);
         let logger = std::thread::spawn(move || {
             let mut s = del_logger.lock().unwrap();
             s.archivo.as_mut().unwrap().write_all(b"lote a medias\n").unwrap();
             listo_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            continuar
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("el apagado debe intentar tomar el cerrojo");
             s.archivo.as_mut().unwrap().flush().unwrap();
         });
-        listo_rx.recv().unwrap();
+        listo_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        AVISO.set(Some(aviso));
         assert_eq!(vaciar_telemetria_en(Some(&q), Some(&*m)), 0);
         assert_eq!(std::fs::read_to_string(&rot.ruta).unwrap(), "lote a medias\n");
         logger.join().unwrap();

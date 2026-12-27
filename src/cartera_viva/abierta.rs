@@ -336,7 +336,8 @@ fn por_nombre<T>(lista: &Value, vale: impl Fn(&Value) -> Option<T>) -> Resultado
 }
 
 /// Lo que se espera que haga una acción de Asia cuando abra su bolsa. Mientras duerme, el precio de su contrato lo ponen los
-/// clientes de Binance: se pasan por su cuenta, y siguen a medias a lo que hace el fondo de su país en Nueva York.
+/// clientes de Binance: se pasan por su cuenta, y siguen a medias a lo que hace el fondo de su país en Nueva York. En Hong Kong
+/// se pasan con todos a la vez, y eso se deshace al abrir; lo que se queda es lo que hicieron en Nueva York Alibaba y los chips.
 /// PREREGISTRO_LO_QUE_SE_ESPERA_AL_ABRIR.md.
 #[derive(Debug, Default, Deserialize)]
 #[serde(transparent)]
@@ -347,12 +348,24 @@ pub struct Aperturas(Mapa<Apertura>);
 struct Apertura {
     /// Lo que pesa lo que se ha movido él desde que cerró su bolsa.
     propio: f64,
-    /// Y lo que se ha movido otro: cuál y cuánto pesa.
-    otro: Option<(String, f64)>,
+    /// Y lo que se han movido otros: cuáles y cuánto pesa cada uno.
+    #[serde(default)]
+    otros: Vec<(String, f64)>,
+    /// Y la media de lo que se han movido todos los de un grupo: cuáles y cuánto pesa.
+    grupo: Option<(Vec<String>, f64)>,
     /// Desde cuántos minutos antes de abrir se mira.
     antes: u64,
+    /// Lo que tarda en llegar a su sitio después de abrir, en minutos. Hasta entonces se guarda lo que haya y no se abre nada.
+    #[serde(default = "Apertura::llega")]
+    llega: u64,
     /// Cuándo cerró su bolsa y cuándo vuelve a abrir, en milisegundos.
     sesiones: Vec<(u64, u64)>,
+}
+
+impl Apertura {
+    fn llega() -> u64 {
+        15
+    }
 }
 
 impl Aperturas {
@@ -360,8 +373,6 @@ impl Aperturas {
     const MINIMO: f64 = 30.0;
     /// Lo que se ha movido cada uno no cuenta más que esto.
     const TOPE: f64 = 0.06;
-    /// Lo que tarda en llegar a su sitio después de abrir. Hasta entonces se guarda lo que haya y no se abre nada.
-    const LLEGA_MS: u64 = 15 * MINUTO_MS;
     /// El último precio de su bolsa se toma cuando ya ha cerrado del todo: el del final del minuto que empieza entonces.
     const CERRADA_MS: u64 = 5 * MINUTO_MS;
 
@@ -369,16 +380,20 @@ impl Aperturas {
         let a: Self = serde_json::from_slice(bytes).ok()?;
         let peso = |x: f64| x.is_finite() && x.abs() <= 2.0;
         let bien = |(s, a): (&String, &Apertura)| {
-            let otro =
-                (a.otro.as_ref()).is_none_or(|(o, x)| o.ends_with("USDT") && o != s && peso(*x));
+            let otros = (a.otros.iter()).all(|(o, x)| o.ends_with("USDT") && o != s && peso(*x));
+            let grupo = (a.grupo.as_ref()).is_none_or(|(g, x)| {
+                !g.is_empty() && g.iter().all(|o| o.ends_with("USDT")) && peso(*x)
+            });
             let dura = |(cerro, abre): &(u64, u64)| {
                 let duerme = abre.saturating_sub(*cerro);
                 (6 * HORA_MS..=24 * HORA_MS).contains(&duerme) && a.antes < duerme / MINUTO_MS
             };
             s.ends_with("USDT")
                 && peso(a.propio)
-                && otro
+                && otros
+                && grupo
                 && a.antes > 0
+                && a.llega <= 120
                 && a.sesiones.iter().all(dura)
         };
         (!a.0.is_empty() && a.0.iter().all(bien)).then_some(a)
@@ -397,7 +412,7 @@ impl Aperturas {
             return false;
         };
         let toca = |(_, abre): &&(u64, u64)| {
-            (abre - a.antes * MINUTO_MS..abre + Self::LLEGA_MS).contains(&ahora)
+            (abre - a.antes * MINUTO_MS..abre + a.llega * MINUTO_MS).contains(&ahora)
         };
         let Some((cerro, abre)) = a.sesiones.iter().find(toca) else {
             return false;
@@ -409,10 +424,22 @@ impl Aperturas {
             let x = minutos.movido(s, cerro + Self::CERRADA_MS, ahora.min(*abre))?;
             Some(x.clamp(-Self::TOPE, Self::TOPE))
         };
-        let otro = |(s, peso): &(String, f64)| Some(peso * movido(s)?);
-        let puntos = (movido(s).zip(a.otro.as_ref().map_or(Some(0.0), otro)))
-            .map(|(suyo, otro)| (a.propio * suyo + otro) * 1e4);
-        *nota = match puntos {
+        // De los que no se sabe no se cuentan, pero hace falta la mitad
+        let media = |g: &[String]| {
+            let v: Vec<f64> = g.iter().filter_map(|s| movido(s)).collect();
+            (2 * v.len() >= g.len()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        let puntos = || {
+            let mut x = a.propio * movido(s)?;
+            for (otro, peso) in &a.otros {
+                x += peso * movido(otro)?;
+            }
+            if let Some((grupo, peso)) = &a.grupo {
+                x += peso * media(grupo)?;
+            }
+            Some(x * 1e4)
+        };
+        *nota = match puntos() {
             None => Nota::NoSeSabe,
             // Con un cero no se abre, y lo que se lleva se queda aunque la previsión vaya en contra
             Some(x) if x.abs() < Self::MINIMO => Nota::Puntos(0.0),
@@ -1369,7 +1396,7 @@ mod pruebas {
                 ahora - cuarto,
             ] {
                 let v = json!({ &cuatro: {
-                    "propio": propio, "otro": [&cinco, 0.5], "antes": 120, "sesiones": [[cerro, abre]]
+                    "propio": propio, "otros": [[&cinco, 0.5]], "antes": 120, "sesiones": [[cerro, abre]]
                 } });
                 let sabe = Aperturas::lee(v.to_string().as_bytes());
                 assert_eq!(sabe.is_some(), abre > 0);
@@ -1476,11 +1503,24 @@ mod pruebas {
             a[clave] = valor;
             Aperturas::lee(json!({ "XUSDT": a }).to_string().as_bytes()).is_some()
         };
-        assert!(lee("propio", json!(0.1)) && lee("otro", json!(["EWYUSDT", 0.5])));
+        let grupo = |g: &[&str], x: f64| ("grupo", json!([g, x]));
+        for (clave, valor) in [
+            ("propio", json!(0.1)),
+            ("otros", json!([["EWYUSDT", 0.5], ["SMHUSDT", 0.4]])),
+            ("llega", json!(60)),
+            grupo(&["XUSDT", "YUSDT"], -1.25),
+        ] {
+            assert!(lee(clave, valor.clone()), "{clave} {valor}");
+        }
         for (clave, valor) in [
             ("propio", json!(2.1)),
-            ("otro", json!(["XUSDT", 0.5])),
-            ("otro", json!(["EWY", 0.5])),
+            ("otros", json!([["EWYUSDT", 0.5], ["XUSDT", 0.5]])),
+            ("otros", json!([["EWY", 0.5]])),
+            ("otro", json!(["EWYUSDT", 0.5])),
+            grupo(&[], 1.0),
+            grupo(&["YUSDT", "Z"], 1.0),
+            grupo(&["YUSDT"], 2.1),
+            ("llega", json!(121)),
             ("antes", json!(0)),
             ("antes", json!(18 * 60)),
             ("antes", json!(u64::MAX)),
@@ -1507,14 +1547,24 @@ mod pruebas {
         fila("XUSDT", 0.02);
         fila("EWYUSDT", 0.09);
         fila("POCOUSDT", 0.01);
+        fila("YUSDT", 0.02);
+        fila("ZUSDT", 0.02);
         let a = json!({"propio": -0.3, "antes": 35, "sesiones": [[cerro, abre]]});
         let mut con = a.clone();
-        con["otro"] = json!(["EWYUSDT", 0.5]);
+        con["otros"] = json!([["EWYUSDT", 0.5]]);
         let mut sin = a.clone();
-        sin["otro"] = json!(["NADAUSDT", 0.5]);
+        sin["otros"] = json!([["EWYUSDT", 0.5], ["NADAUSDT", 0.5]]);
         let mut poco = a.clone();
         poco["propio"] = json!(-0.2);
-        let sabe = json!({"XUSDT": con, "YUSDT": sin, "POCOUSDT": poco});
+        // La media de los tres que se saben es (200 + 600 + 100) / 3 = 300; con tres sin precio de cinco no hay media
+        let de = |g: &[&str], x: f64| {
+            json!({"propio": 0.0, "grupo": [g, x], "otros": [["XUSDT", 0.5]], "antes": 60, "llega": 60,
+                "sesiones": [[cerro, abre]]})
+        };
+        let tres = ["XUSDT", "EWYUSDT", "POCOUSDT"];
+        let cuatro = de(&[tres.as_slice(), &["NADAUSDT", "NIUSDT"]].concat(), -1.0);
+        let pocos = de(&["XUSDT", "EWYUSDT", "NADAUSDT", "NIUSDT", "NUSDT"], -1.0);
+        let sabe = json!({"XUSDT": con, "YUSDT": sin, "POCOUSDT": poco, "EWYUSDT": cuatro, "ZUSDT": pocos});
         let sabe = Aperturas::lee(sabe.to_string().as_bytes()).unwrap();
         let mira = |s, ahora, mut nota| (sabe.mira(s, ahora, &mut nota, &m), nota);
         let siempre = Nota::Sitio(9.0, 3.0);
@@ -1526,7 +1576,19 @@ mod pruebas {
         assert!(ya && (x - 240.0).abs() < 1e-9 && vale == x);
         assert_eq!(mira("YUSDT", abre, siempre), (true, Nota::NoSeSabe));
         assert_eq!(mira("POCOUSDT", abre, siempre), (true, Nota::Puntos(0.0)));
+        // −1 × 300 más 0,5 × 200, hasta una hora después de abrir y con lo que se sabía al abrir
+        for ahora in [abre - MINUTO_MS, abre, abre + 59 * MINUTO_MS] {
+            let (ya, nota) = mira("EWYUSDT", ahora, siempre);
+            let espera = if ahora < abre { 0.0 } else { -200.0 };
+            assert_eq!(ya, ahora >= abre);
+            match nota {
+                Nota::Sitio(x, vale) => assert!((x - espera).abs() < 1e-9 && vale == x.abs()),
+                _ => assert_eq!(nota, Nota::Puntos(espera)),
+            }
+        }
+        assert_eq!(mira("ZUSDT", abre, siempre), (true, Nota::NoSeSabe));
         for (s, ahora) in [
+            ("EWYUSDT", abre + 60 * MINUTO_MS),
             ("XUSDT", abre - 36 * MINUTO_MS),
             ("XUSDT", abre + 15 * MINUTO_MS),
             ("OTROUSDT", abre),

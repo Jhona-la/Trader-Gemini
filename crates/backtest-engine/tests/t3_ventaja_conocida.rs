@@ -44,6 +44,9 @@
 //! Standalone model tests: rustc --edition=2024 --test
 //! crates/backtest-engine/tests/support/t3_synthetic.rs -o model-tests.exe
 //!
+#[path = "support/traza_nativa.rs"]
+mod traza_nativa;
+
 use backtest_engine::{STATS_LEN, run_backtest_native};
 use quantum_arena::genome::SuperGenotype;
 use risk_engine::{REJECT_COUNTERS, REJECT_NAMES, REJECT_SLOTS};
@@ -83,12 +86,6 @@ fn registrar_lote_fino() {
 /// sería un bosque entrenado.
 fn cargar_predictor() {
     registrar_lote_fino();
-    // El runner nativo imprime sus contadores de puertas del núcleo (abiertas,
-    // vetos del consejo, vetos del ML, cierres) sólo con esta variable; la
-    // escalera los necesita para atribuir lo que el riesgo no ve.
-    // SAFETY: se fija antes de lanzar cualquier hilo del motor, en el hilo
-    // de la prueba.
-    unsafe { std::env::set_var("TG_TRACE_NATIVO", "1") };
     let confident = god_engine_core::ml_inference::NanoForestData {
         children_left: vec![1, -1, -1],
         children_right: vec![2, -1, -1],
@@ -476,6 +473,9 @@ pub fn escalera(n: usize) -> Vec<Peldano> {
 /// nada. Imprime la fila completa.
 #[test]
 fn t3_diag_un_peldano_persistente_micro() {
+    if traza_nativa::ejecutada_en_hijo("t3_diag_un_peldano_persistente_micro") {
+        return;
+    }
     cargar_predictor();
     let m = medir(Peldano {
         a: 0.95,
@@ -502,6 +502,9 @@ fn t3_diag_un_peldano_persistente_micro() {
 #[test]
 #[ignore = "medición larga: cargo test --release -p backtest-engine --test t3_ventaja_conocida -- --ignored --nocapture"]
 fn t3_escalera_de_ventaja_conocida() {
+    if traza_nativa::ejecutada_en_hijo("t3_escalera_de_ventaja_conocida") {
+        return;
+    }
     cargar_predictor();
     let n = std::env::var("T3_VELAS")
         .ok()
@@ -526,6 +529,9 @@ fn t3_escalera_de_ventaja_conocida() {
 #[test]
 #[ignore = "medición larga: cargo test --release -p backtest-engine --test t3_ventaja_conocida -- --ignored --nocapture t3_escalera_por_capital"]
 fn t3_escalera_por_capital() {
+    if traza_nativa::ejecutada_en_hijo("t3_escalera_por_capital") {
+        return;
+    }
     cargar_predictor();
     let n = std::env::var("T3_VELAS")
         .ok()
@@ -577,6 +583,9 @@ fn t3_escalera_por_capital() {
 #[test]
 #[ignore = "medición larga: cargo test --release -p backtest-engine --test t3_ventaja_conocida -- --ignored --nocapture t3_valle_de_capital"]
 fn t3_valle_de_capital() {
+    if traza_nativa::ejecutada_en_hijo("t3_valle_de_capital") {
+        return;
+    }
     cargar_predictor();
     let n = std::env::var("T3_VELAS")
         .ok()
@@ -681,6 +690,9 @@ fn acierto(pnl: &[f64]) -> f64 {
 #[test]
 #[ignore = "medición larga: cargo test --release -p backtest-engine --test t3_ventaja_conocida -- --ignored --nocapture t3_adaptacion_en_el_tiempo"]
 fn t3_adaptacion_en_el_tiempo() {
+    if traza_nativa::ejecutada_en_hijo("t3_adaptacion_en_el_tiempo") {
+        return;
+    }
     cargar_predictor();
     let n = std::env::var("T3_VELAS")
         .ok()
@@ -808,6 +820,9 @@ fn t3_adaptacion_en_el_tiempo() {
 #[test]
 #[ignore = "medición larga: cargo test --release -p backtest-engine --test t3_ventaja_conocida -- --ignored --nocapture t3_adaptacion_misma_serie_dos_veces"]
 fn t3_adaptacion_misma_serie_dos_veces() {
+    if traza_nativa::ejecutada_en_hijo("t3_adaptacion_misma_serie_dos_veces") {
+        return;
+    }
     cargar_predictor();
     let n = std::env::var("T3_VELAS")
         .ok()

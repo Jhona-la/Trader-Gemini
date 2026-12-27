@@ -17,18 +17,21 @@ use signal_engine::{SignalIntent, SignalType};
 use std::sync::atomic::Ordering::Relaxed;
 
 fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
-    std::env::set_var("TG_GENOME_ENV", "backtest");
-    update_registry(vec![SymbolSpec {
-        symbol: "BTCUSDT".into(),
-        step_size: 0.001,
-        tick_size: 0.01,
-        min_qty: 0.001,
-        min_notional: 5.0,
-        max_leverage: 20,
-        maker_fee: 0.0002,
-        taker_fee: 0.0004,
-        is_shadow: false,
-    }]);
+    static INICIO: std::sync::Once = std::sync::Once::new();
+    INICIO.call_once(|| {
+        std::env::set_var("TG_GENOME_ENV", "backtest");
+        update_registry(vec![SymbolSpec {
+            symbol: "BTCUSDT".into(),
+            step_size: 0.001,
+            tick_size: 0.01,
+            min_qty: 0.001,
+            min_notional: 5.0,
+            max_leverage: 20,
+            maker_fee: 0.0002,
+            taker_fee: 0.0004,
+            is_shadow: false,
+        }]);
+    });
     let arena = GlobalArena::build_in_own_stack(1000.0);
     arena.coins[0].current_price.store(100.0, Relaxed);
     arena.coins[0].current_atr.store(1.0, Relaxed);

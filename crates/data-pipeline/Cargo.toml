@@ -15,7 +15,6 @@ fast-float = "0.2.0"
 reqwest = { version = "0.11", features = ["json"] }
 memchr = "2.8.2"
 socket2 = "0.5"
-hickory-resolver = "0.24.1"
 storage-engine = { path = "../storage-engine" }
 memmap2 = "0.9.11"
 hmac = "0.12"

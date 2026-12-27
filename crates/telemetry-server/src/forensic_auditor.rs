@@ -269,9 +269,7 @@ mod tests {
         let auditor = ForensicAuditor::new(&db_path_str).expect("base forense");
         let (tx, rx) = tokio::sync::broadcast::channel(16);
 
-        tokio::spawn(async move {
-            auditor.start(rx).await;
-        });
+        let tarea = tokio::spawn(auditor.start(rx));
 
         // Send OmniUpdate with NaN
         let _ = tx.send(TelemetryEvent::OmniUpdate {
@@ -295,7 +293,8 @@ mod tests {
             ml_prob: 0.88,
         });
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        drop(tx);
+        tarea.await.expect("el auditor debe drenar el canal");
 
         let conn = Connection::open(&db_path_str).expect("open audit db");
         let count_metrics: i64 = conn
@@ -360,9 +359,7 @@ mod tests {
 
         let auditor = ForensicAuditor::new(&db_path_str).expect("base forense");
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        tokio::spawn(async move {
-            auditor.start(rx).await;
-        });
+        let tarea = tokio::spawn(auditor.start(rx));
 
         let _ = tx.send(TelemetryEvent::OmniUpdate {
             latency_ms: 11,
@@ -374,7 +371,8 @@ mod tests {
             win_rate: 0.6,
             trade_duration_avg: 30.0,
         });
-        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+        drop(tx);
+        tarea.await.expect("el auditor debe drenar el canal");
 
         let conn = Connection::open(&db_path_str).expect("reabrir base");
 
@@ -424,7 +422,7 @@ mod tests_lg20 {
         let ruta = base_temporal("null");
         let auditor = ForensicAuditor::new(&ruta).expect("base forense");
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        tokio::spawn(async move { auditor.start(rx).await });
+        let tarea = tokio::spawn(auditor.start(rx));
         let _ = tx.send(TelemetryEvent::OmniUpdate {
             latency_ms: 3,
             latency_panic: false,
@@ -435,7 +433,8 @@ mod tests_lg20 {
             win_rate: 0.5,
             trade_duration_avg: 10.0,
         });
-        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+        drop(tx);
+        tarea.await.expect("el auditor debe drenar el canal");
         let conn = Connection::open(&ruta).unwrap();
         let (da_null, up_null, gross): (bool, bool, f64) = conn
             .query_row(
@@ -456,14 +455,15 @@ mod tests_lg20 {
         let ruta = base_temporal("genoma");
         let auditor = ForensicAuditor::new(&ruta).expect("base forense");
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        tokio::spawn(async move { auditor.start(rx).await });
+        let tarea = tokio::spawn(auditor.start(rx));
         let a = quantum_arena::genome::SuperGenotype::default();
         let mut b = a.clone();
         b.global_leverage += 1.0;
         for g in [&a, &a, &a, &b, &b, &a] {
             let _ = tx.send(TelemetryEvent::GenomeUpdate(Box::new(g.clone())));
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        drop(tx);
+        tarea.await.expect("el auditor debe drenar el canal");
         let conn = Connection::open(&ruta).unwrap();
         let n: i64 = conn
             .query_row("SELECT count(*) FROM genome_snapshots", [], |r| r.get(0))

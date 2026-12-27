@@ -30,7 +30,8 @@ pub async fn start_server(
     tx: broadcast::Sender<TelemetryEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = 8080;
-    let listener = TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
+    // Sólo este PC: abierto a toda la red, Windows pregunta por el cortafuegos y cualquiera de la wifi lo ve
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!(
         "🌐 [DASHBOARD] Embedded Rust Dashboard running on http://localhost:{}",
         port

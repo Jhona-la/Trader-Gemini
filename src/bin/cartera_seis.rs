@@ -9,7 +9,8 @@
 //! MODELOS es cartera_seis.bin; ESTADO, el diario del programa; ALTO, un archivo que no existe: cuando
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
-//! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo y termina a esa hora, aunque nadie lo pida.
+//! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo a esa hora. Con TG_CARTERA_RELEVO=1 entrega
+//! las posiciones al siguiente. ALTO y HASTA=1 siempre cierran.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.
 //! Con TG_CARTERA_BOLSA=1 lleva a la vez los contratos de bolsa mientras la bolsa está cerrada, con su propio
 //! diario junto a ESTADO (PREREGISTRO_BOLSA_CERRADA.md). TG_CARTERA_BOLSA_TAMANO, de 1 a 8, es su tamaño si no es el mismo:
@@ -163,6 +164,8 @@ fn arrancar() -> Result<(), String> {
         estado: Path::new(estado),
         alto: Path::new(alto),
         hasta,
+        relevo: hasta.is_some_and(|h| h > 1)
+            && std::env::var("TG_CARTERA_RELEVO").as_deref() == Ok("1"),
         referencia,
         tamano: numero("TG_CARTERA_TAMANO")?.unwrap_or(1.0),
         tope: numero("TG_CARTERA_TOPE")?,
@@ -186,6 +189,10 @@ fn arrancar() -> Result<(), String> {
         velas,
     };
     let aviso = motor()?.block_on(ejecutar(config, &seis, &clave, &secreto))?;
+    if let Some(fin) = aviso.as_ref().filter(|s| s.starts_with("RELEVO ")) {
+        println!("FIN {fin}");
+        return Ok(());
+    }
     let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));
     if execution_engine::reparto::activo() {
         println!("FIN cartera Seis a cero{aviso}");

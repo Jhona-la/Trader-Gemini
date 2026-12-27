@@ -547,7 +547,6 @@ impl BinanceClient {
             .pool_idle_timeout(None) // NEVER drop idle connections to avoid TLS handshake latency
             .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(15))) // Latidos cada 15s para evitar drops fantasma de socket
-            .hickory_dns(true) // Fast DNS
             .timeout(timeout) // Timeout optimizado para HFT
             // DEMO-A (A7): ningun 3xx se sigue (ni con la cabecera de la llave a otro origen).
             .redirect(reqwest::redirect::Policy::none())

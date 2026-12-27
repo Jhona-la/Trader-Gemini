@@ -13,10 +13,10 @@ use risk_engine::{
 use signal_engine::{SignalIntent, SignalType};
 use std::sync::atomic::Ordering::Relaxed;
 
-fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
-    std::env::set_var("TG_GENOME_ENV", "backtest");
+fn preparar_entorno() {
     static REGISTRY: std::sync::Once = std::sync::Once::new();
     REGISTRY.call_once(|| {
+        std::env::set_var("TG_GENOME_ENV", "backtest");
         quantum_arena::symbol_registry::update_registry(vec![
             quantum_arena::symbol_registry::SymbolSpec {
                 symbol: "BTCUSDT".into(),
@@ -31,6 +31,10 @@ fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
             },
         ]);
     });
+}
+
+fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
+    preparar_entorno();
     let arena = GlobalArena::build_in_own_stack(13.0);
     arena.coins[0].current_price.store(100.0, Relaxed);
     arena.coins[0].current_atr.store(1.0, Relaxed);
@@ -57,6 +61,7 @@ fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
 
 #[test]
 fn test_resolve_micro_max_fee_pct_defaults_and_scoping() {
+    preparar_entorno();
     let arena = GlobalArena::build_in_own_stack(13.0);
 
     // 1. Sin claves configuradas: rige exactamente el default canónico 0.035

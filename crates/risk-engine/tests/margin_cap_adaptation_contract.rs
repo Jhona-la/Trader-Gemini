@@ -22,6 +22,7 @@ static INIT_SYMBOLS: Once = Once::new();
 
 fn init_test_symbols() {
     INIT_SYMBOLS.call_once(|| {
+        std::env::set_var("TG_GENOME_ENV", "backtest");
         quantum_arena::symbol_registry::update_registry(vec![
             SymbolSpec {
                 symbol: "BTCUSDT".into(),
@@ -50,7 +51,6 @@ fn init_test_symbols() {
 }
 
 fn build_fixture(capital: f64) -> (Arc<GlobalArena>, SignalIntent) {
-    std::env::set_var("TG_GENOME_ENV", "backtest");
     init_test_symbols();
     let arena = GlobalArena::build_in_own_stack(capital);
     arena.coins[0].current_price.store(100.0, Relaxed);

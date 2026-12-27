@@ -961,6 +961,7 @@ fn instruments() -> Vec<Instrument> {
 
 #[test]
 fn full_service_vector_parity() {
+    let _entorno = crate::entorno_replay::observado();
     use god_engine_core::stateful_engine::{
         KLINE_INTERVAL_MS, KLINE_MACRO_EMA_PERIOD, OBSERVED_WARMUP_MS,
     };
@@ -1355,6 +1356,7 @@ fn sequence_gap_drops_pending_and_requires_fresh_coverage_warmup() {
 
 #[test]
 fn core_epoch_reset_removes_analytics_and_cached_quotes() {
+    let _entorno = crate::entorno_replay::observado();
     let c = config();
     let mut path = CorePath::new(&c, instruments(), micro).unwrap();
     path.reset_epoch(0).unwrap();
@@ -1388,6 +1390,7 @@ fn core_epoch_reset_removes_analytics_and_cached_quotes() {
 
 #[test]
 fn core_path_enforces_warmup_and_builds_candles_once_per_event() {
+    let _entorno = crate::entorno_replay::observado();
     use god_engine_core::stateful_engine::{KLINE_INTERVAL_MS, OBSERVED_WARMUP_MS};
     let c = config();
     let b = bundle();
