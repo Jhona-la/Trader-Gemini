@@ -239,6 +239,8 @@ struct Ficha {
     id: (u64, u64),
     nombres: u64,
     ocupa: u64,
+    /// Era de sólo lectura antes de tocar nada.
+    fijo: bool,
 }
 
 impl Ficha {
@@ -256,6 +258,7 @@ impl Ficha {
             id,
             nombres,
             ocupa: ocupa(&ruta, &m),
+            fijo: m.permissions().readonly(),
             ruta,
         })
     }
@@ -413,6 +416,11 @@ pub fn unir(
         for f in &v {
             *aqui.entry(f.id).or_default() += 1;
         }
+        // El permiso es del archivo, no del nombre. Uno con otro nombre donde no se mira se queda como está: unirlo no libera
+        // nada, y le cambiaría el permiso al otro
+        let todos = v.len();
+        v.retain(|f| f.nombres == aqui[&f.id]);
+        u.se_quedan += (todos - v.len()) as u64;
         let mut bueno = 0;
         let mut nombres = v.first().map_or(0, |f| f.nombres);
         for k in 1..v.len() {
@@ -444,6 +452,7 @@ pub fn unir(
                 let quietos = || Some((b.quieto(&c.archivos[b.i])?, x.quieto(a)?));
                 if let Err(e) = une(&b.ruta, &x.ruta, quietos) {
                     writeln!(l, "{}", json!({"no": e.to_string()}))?;
+                    let _ = solo_lectura(&x.ruta, x.fijo);
                     u.se_quedan += 1;
                     continue;
                 }

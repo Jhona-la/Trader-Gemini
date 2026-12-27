@@ -243,20 +243,30 @@ fn no_entra_en_enlaces_ni_cuenta_dos_veces_lo_ya_unido() {
     let c = m.pon("salidas/dos/x.txt", "igual");
     let fuera = m.pon("fuera/x.txt", "igual");
     std::os::unix::fs::symlink(m.0.join("fuera"), m.0.join("salidas/dos/enlace")).unwrap();
-    // Un contenido que también tiene nombre fuera no se libera del todo.
-    let d = m.pon("salidas/tres/x.txt", "igual");
-    fs::hard_link(&d, m.0.join("fuera/d.txt")).unwrap();
     let u = m.une(15, true);
     assert_eq!(id(&a), id(&c));
     assert_ne!(id(&fuera), id(&a));
-    assert_eq!(id(&d), id(&a));
+    // a y b ya eran el mismo: sea quien sea el que se queda, se libera uno.
     let uno = ocupa(&a, &fs::metadata(&a).unwrap());
-    // a+b, c y d: dos de los tres se van a unir, y de ellos sólo se libera el que no está fuera.
-    assert!(u.bytes == uno || u.bytes == 2 * uno, "{u:?}");
-    assert_eq!(
-        fs::read_to_string(m.0.join("fuera/d.txt")).unwrap(),
-        "igual".repeat(5000)
-    );
+    assert_eq!(u.bytes, uno, "{u:?}");
+}
+
+/// El caso que debe fallar: el permiso es del archivo y no del nombre, y al unir uno de sus nombres se le quita al otro, que
+/// está donde no se mira. Lo vio el revisor de GitHub.
+#[test]
+fn el_que_tiene_otro_nombre_fuera_se_queda_como_esta() {
+    for fijo in [false, true] {
+        let m = Mesa::nueva("fuera");
+        let [a, b, c] =
+            ["uno", "dos", "tres"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+        let fuera = m.0.join("fuera.txt");
+        fs::hard_link(&b, &fuera).unwrap();
+        solo_lectura(&b, fijo).unwrap();
+        let u = m.une(15, true);
+        assert_eq!((u.archivos, u.se_quedan), (1, 1));
+        assert!(id(&a) == id(&c) && id(&b) == id(&fuera) && id(&a) != id(&b));
+        assert!(sola(&fuera) == fijo && sola(&a));
+    }
 }
 
 #[test]
