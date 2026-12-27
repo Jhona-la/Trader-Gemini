@@ -63,7 +63,7 @@ const INCLINADA: f64 = 0.25;
 /// esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto, con lo aprendido
 /// llegó al 65 % en dólares y al 95 % de la otra manera, y con la fórmula al 38 y al 98. Con esto, al 37 y al 38, y al 34 y al
 /// 43, ganando lo mismo.
-pub(crate) const DE_GOLPE: f64 = 0.30;
+pub const DE_GOLPE: f64 = 0.30;
 /// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
 /// que se pone en cada uno a ocho veces el capital.
 pub const ORDEN: f64 = 0.005;

@@ -68,7 +68,7 @@ impl Cuenta {
         Ok(())
     }
 
-    fn palanca(&self, s: &str, n: f64) -> f64 {
+    pub(super) fn palanca(&self, s: &str, n: f64) -> f64 {
         let puesta = *self.palancas.get(s).filter(|&&x| x > 0).unwrap_or(&5);
         let ts = self.tramos.get(s).map_or(&[][..], Vec::as_slice);
         let tramo = ts.iter().find(|t| n <= t.techo).or(ts.last());
@@ -83,7 +83,7 @@ impl Cuenta {
         }
     }
 
-    fn cabe(&self, s: &str, margen: f64) -> f64 {
+    pub(super) fn cabe(&self, s: &str, margen: f64) -> f64 {
         let hasta = |n: f64| n.min(margen * self.palanca(s, n));
         let techo = self.tramos.get(s).map_or_else(
             || hasta(f64::INFINITY),
@@ -585,7 +585,7 @@ pub(super) fn que_cotizan(info: &Value) -> Resultado<Vec<&str>> {
 
 /// Cuántas horas antes que la bolsa vuelve a tener precio lo que hay detrás de un contrato, si es que vuelve antes: los
 /// futuros de materias primas, a las 18:00 del domingo de Nueva York, y las divisas, a las 17:00.
-fn vuelve_antes(v: &Value) -> Option<u64> {
+pub(super) fn vuelve_antes(v: &Value) -> Option<u64> {
     match v["underlyingType"].as_str()? {
         "COMMODITY" => Some(2),
         "FX" => Some(3),

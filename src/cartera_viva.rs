@@ -58,6 +58,7 @@ macro_rules! eprintln {
 mod abierta;
 mod apunte;
 mod cerrada;
+pub mod comprobacion;
 mod contrato;
 mod cupo;
 mod fuera;
@@ -402,6 +403,11 @@ impl Creible for Cotizacion {
 }
 
 impl Reglas {
+    fn en_banda(&self, lado: Lado, precio: f64, marca: f64) -> bool {
+        (lado != Lado::Compra || precio <= marca * self.banda.1)
+            && (lado != Lado::Venta || precio >= marca * self.banda.0)
+    }
+
     /// Todo lo que se puede comprar por partes se puede cerrar por partes: un solo paso, y desde uno.
     fn sin_restos(&self) -> bool {
         [self.limite, self.mercado]
@@ -3116,12 +3122,11 @@ impl Comun {
         let (r, (lado, q), m) = (r?, p.esperado?, marca?);
         let (regla, precio) = (r.filtros[i], p.precio.unwrap_or(m));
         p.vence = self.marcas[s].0 + MINUTO_MS;
-        let (baja, sube) = regla.banda;
         if self.tope.is_some() {
+            let (baja, sube) = regla.banda;
             (baja <= 1. && sube >= 1.).then_some(())?;
         }
-        (lado != Lado::Compra || precio <= m * sube).then_some(())?;
-        (lado != Lado::Venta || precio >= m * baja).then_some(())?;
+        regla.en_banda(lado, precio, m).then_some(())?;
         let f = p.precio.map_or(regla.mercado, |_| regla.limite);
         if self.tope.is_none() {
             (cierre || q * precio >= f.min_notional).then_some(())?;

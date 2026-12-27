@@ -100,7 +100,11 @@ struct TramoApagon {
     simbolos: Vec<String>,
 }
 
+#[path = "captura_cuenta/comprueba.rs"]
+mod comprueba;
+
 enum Comando {
+    Comprueba,
     Apagon {
         cuenta: String,
         tramo: Option<TramoApagon>,
@@ -126,7 +130,7 @@ const CONSULTAS_TODO: &[Consulta] = &[
 ];
 const STREAM_INDICE: &str = "!assetIndex@arr";
 const NOMBRE_STREAM: &str = "stream-indice";
-const USO: &str = "Uso: captura_cuenta <apagon HUELLA|tratos HUELLA DESDE_MS HASTA_MS SIMBOLOS_SEPARADOS_POR_COMA|cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
+const USO: &str = "Uso: captura_cuenta <comprueba|apagon HUELLA|tratos HUELLA DESDE_MS HASTA_MS SIMBOLOS_SEPARADOS_POR_COMA|cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
 
 fn argumentos() -> Resultado<(Comando, PathBuf)> {
     argumentos_de(env::args_os().skip(1))
@@ -136,6 +140,7 @@ fn argumentos_de(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Resultado<(Comando, PathBuf)> {
     let comando = match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("comprueba") => Comando::Comprueba,
         Some("cuenta") => Comando::Rest(Consulta::Cuenta),
         Some("posiciones") => Comando::Rest(Consulta::Posiciones),
         Some("ordenes") => Comando::Rest(Consulta::Ordenes),
@@ -2235,16 +2240,18 @@ fn hora_conservadora(
     Some(local.max(servidor.checked_add_signed(transcurrido)?))
 }
 
-async fn ejecutar() -> Resultado<()> {
-    let (comando, salida) = argumentos()?;
-    let dotenv = mapa_dotenv();
-    let entorno = |nombre: &str| valor_entorno(nombre, &dotenv);
+// Única política de destino y claves. Una futura lectura real necesitaría aquí
+// una rama exclusiva de Comprueba. Hoy no hay excepción ni base configurable.
+fn conexion_testnet(
+    comando: &Comando,
+    entorno: &impl Fn(&str) -> Option<String>,
+) -> Resultado<(BinanceClient, Option<Credenciales>)> {
     let use_testnet = entorno("USE_TESTNET");
     validar_testnet(use_testnet.as_deref(), BINANCE_TESTNET_URL)?;
 
     let credenciales = match comando {
         Comando::Rest(Consulta::Indice) | Comando::StreamIndice(_) => None,
-        _ => Some(leer_credenciales(&entorno)?),
+        _ => Some(leer_credenciales(entorno)?),
     };
     let llave = credenciales
         .as_ref()
@@ -2252,9 +2259,21 @@ async fn ejecutar() -> Resultado<()> {
     let cliente = BinanceClient::try_with_timeout(llave, true, PERIODO_SINCRONIZACION)
         .map_err(|_| "No se pudo construir el cliente HTTP Testnet.")?;
     validar_testnet(use_testnet.as_deref(), cliente.get_base_url())?;
+    Ok((cliente, credenciales))
+}
+
+async fn ejecutar() -> Resultado<()> {
+    let (comando, salida) = argumentos()?;
+    let dotenv = mapa_dotenv();
+    let entorno = |nombre: &str| valor_entorno(nombre, &dotenv);
+    let (cliente, credenciales) = conexion_testnet(&comando, &entorno)?;
     fs::create_dir_all(&salida).map_err(|_| "No se pudo crear la carpeta de salida.")?;
 
     match comando {
+        Comando::Comprueba => {
+            let par = credenciales.ok_or("Faltan credenciales Testnet.")?;
+            comprueba::ejecutar(&salida, &entorno, cliente, par).await
+        }
         Comando::Apagon { cuenta, tramo } => {
             let par = credenciales
                 .as_ref()
