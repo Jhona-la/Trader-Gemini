@@ -123,6 +123,11 @@ jobs:
         run: cargo +nightly-2026-06-30 tree --workspace --duplicates --locked
       - name: Tests (${{ matrix.grupo }})
         run: cargo +nightly-2026-06-30 test --no-fail-fast ${{ matrix.paquetes }} --locked -- --test-threads=1
+      - name: El vigilante del disco y el que comprime las cintas
+        if: matrix.grupo == 'telemetria-servidor'
+        # Claude (2026-12-27): borran, unen y comprimen archivos con reglas que sólo tiene Windows, y sus pruebas sólo
+        # se habían pasado en Linux. Tienen su propio Cargo.lock: van aparte del resto.
+        run: cargo +nightly-2026-06-30 test --no-fail-fast --manifest-path herramientas/captura_v2/Cargo.toml --bin cuida_disco --bin recompresor --locked
       - name: Terminal equity report contracts
         if: matrix.grupo == 'entrenador'
         # Exercise the production report with synthetic equity, without loading tapes.
