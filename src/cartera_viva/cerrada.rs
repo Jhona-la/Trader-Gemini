@@ -5,7 +5,7 @@
 use super::abierta::{notas, Minutero, Mirada};
 use super::*;
 use futures_util::future::join_all;
-pub(super) use regla::ORDEN;
+use regla::ORDEN;
 use strategy_core::bolsa_abierta;
 use strategy_core::bolsa_cerrada::{self as regla, Reparto, HORAS};
 
@@ -106,6 +106,12 @@ fn al_lote(f: Filtro, dinero: f64, precio: f64) -> f64 {
     }
 }
 
+/// Por debajo de cuánto dinero no se manda una orden: [`ORDEN`] del total, que es un cuarto de lo que se pone en cada uno. Si
+/// en cada uno se ponen como mucho `dolares`, un cuarto de eso.
+pub(super) fn minima(total: f64, dolares: Option<f64>) -> f64 {
+    (ORDEN * total).min(dolares.map_or(f64::INFINITY, |x| 0.25 * x))
+}
+
 /// Cuánto tiene que haber de un contrato si hay `hay` y le toca ese dinero, con su signo. En lotes enteros. No se toca por
 /// menos de `orden`, ni por menos de lote y medio del mismo lado mientras lo que hay no se haya pasado de la mitad más. El
 /// que ya no se quiere se cierra entero. Si no `abre`, sólo se quita.
@@ -159,6 +165,9 @@ pub(super) struct Ajustes {
     pub(super) en_uno: Option<f64>,
     /// La parte de la cuenta que se puede llevar ese salto.
     pub(super) pierde: f64,
+    /// Con la bolsa abierta, lo más que se pone en un contrato, en dólares: lo que se gana está en contratos que se negocian
+    /// poco, y una orden más grande sólo se llena cuando el precio se va en contra. PREREGISTRO_CUANTO_DINERO_CABE.md.
+    pub(super) dolares: Option<f64>,
     /// Con la bolsa abierta, las órdenes van un escalón por delante del mejor precio si hay sitio.
     pub(super) delante: bool,
     /// En cuántos contratos se tienen órdenes a la vez, si no es en los de siempre.
@@ -170,13 +179,14 @@ pub(super) struct Ajustes {
 impl Ajustes {
     /// Con qué se reparte si cada uno lleva lo suyo. Con mil dólares o más se cambia menos de contrato: la orden ya no cabe
     /// entera en lo que se negocia. Cuentas: CUANTO_PONER_20261226.md.
-    fn reparto(&self, cuenta: f64) -> Option<Reparto> {
+    fn reparto(&self, cuenta: f64, dolares: Option<f64>) -> Option<Reparto> {
+        let caben = dolares.map_or(f64::INFINITY, |x| x / cuenta);
         self.en_uno.map(|en_uno| Reparto {
             cuenta,
             veces: self.veces,
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
-            en_uno,
+            en_uno: en_uno.min(caben),
             quita: self.pierde,
         })
     }
@@ -192,6 +202,7 @@ impl Default for Ajustes {
             cada_semana: MINUTO_MS,
             en_uno: None,
             pierde: regla::QUITA,
+            dolares: None,
             delante: false,
             contratos: None,
             quita: BTreeSet::new(),
@@ -251,6 +262,11 @@ impl Vivo {
         matches!(self.regla, Regla::Abierta(..))
     }
 
+    /// Lo más que se pone en un contrato, en dólares, si ahora hay tope.
+    pub(super) fn dolares(&self) -> Option<f64> {
+        self.ajustes.dolares.filter(|_| self.abierta())
+    }
+
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
     /// Al que ya está en la cuenta hay que ganarle el sitio. El que con el dinero que hay no llega a una orden no ocupa
     /// el de otro.
@@ -280,7 +296,7 @@ impl Vivo {
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
         }
-        let reparte = self.ajustes.reparto(capital);
+        let reparte = self.ajustes.reparto(capital, self.dolares());
         // Lo que ocupa lo que se lleva. Lo que espera entrar se decide ahora otra vez, y lo que ya no se quiera se retira: si
         // siguiera contando, con la cuenta casi llena cada cambio llegaría una decisión tarde
         let mut margen = cuenta.clone();
@@ -377,10 +393,11 @@ impl Vivo {
         }
         .ok_or("contratos insuficientes")?;
         // ¿Hace falta una orden para llegar a ese peso?
+        let minima = minima(total, self.dolares());
         let hace_falta = |i: usize, p: f64| {
             let (s, precio) = (&self.nombres[i], precios[i]);
             let hay = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
-            let meta = |r: &Reglas| meta(r.limite, hay, p * total, precio, true, ORDEN * total);
+            let meta = |r: &Reglas| meta(r.limite, hay, p * total, precio, true, minima);
             precio > 0.0 && p.is_finite() && reglas.get(s).is_some_and(|r| meta(r) != hay)
         };
         // Los que tendrán orden pase lo que pase: los que salen, y con la bolsa abierta todo lo que se lleva, que espera en el
@@ -733,7 +750,7 @@ mod pruebas {
             ms: v.mirado,
             precios: vec![100.0; TODOS],
         }];
-        let r = v.ajustes.reparto(100.0).unwrap();
+        let r = v.ajustes.reparto(100.0, None).unwrap();
         let (antes, _) = foto
             .pesos_por_riesgo(&vistos, &[0.0; TODOS], &[true; TODOS], &r, None)
             .unwrap();
@@ -954,6 +971,7 @@ mod pruebas {
         cada_semana: MINUTO_MS,
         en_uno: None,
         pierde: regla::QUITA,
+        dolares: None,
         delante: false,
         contratos: None,
         quita: BTreeSet::new(),
@@ -1094,6 +1112,8 @@ mod pruebas {
         let lo_suyo = |en_uno| Ajustes {
             veces: 7.0,
             en_uno,
+            // El tope en dólares es de los días de entre semana: aquí no quita nada
+            dolares: Some(10.0),
             ..SIEMPRE
         };
         let mut salen = Vec::new();

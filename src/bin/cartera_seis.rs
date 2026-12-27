@@ -25,6 +25,8 @@
 //! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
 //! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
+//! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
+//! que se gana entre semana está en contratos pequeños, y con órdenes grandes se pierde (PREREGISTRO_CUANTO_DINERO_CABE.md).
 //! TG_CARTERA_BOLSA_DELANTE=1: entre semana, las órdenes de bolsa se ponen un escalón por delante del mejor precio si hay sitio
 //! (PREREGISTRO_UN_ESCALON_POR_DELANTE.md).
 //! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
@@ -148,6 +150,7 @@ fn arrancar() -> Result<(), String> {
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
+        dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
         quita_bolsa: quita.as_deref(),
