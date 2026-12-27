@@ -225,6 +225,7 @@ mod pruebas {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
                 {"filterType": "LOT_SIZE", "stepSize": paso, "minQty": paso, "maxQty": "1000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": paso, "minQty": paso, "maxQty": "100"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
     }
 

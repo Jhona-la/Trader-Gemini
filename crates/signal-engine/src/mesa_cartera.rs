@@ -240,9 +240,20 @@ impl Mesa {
         }
     }
 
+    /// La orden que se acaba de pedir sale con menos, que es lo que cabe en la cuenta.
+    pub fn ajustar_alta(&mut self, moneda: usize, cantidad: f64) {
+        if let Some(v) = &mut self.lineas[moneda].viva {
+            let cambio = v.moviendo.as_mut().map(|m| &mut m.0);
+            *cambio.unwrap_or(&mut v.cantidad) = cantidad;
+        }
+    }
+
     /// No hubo sitio para mandarla: ni existe, ni empieza ninguna calma. Se vuelve a intentar al segundo siguiente.
     pub fn no_salio(&mut self, moneda: usize, id: u64) {
         let l = &mut self.lineas[moneda];
+        if l.viva.is_some_and(|v| v.id == id && v.moviendo.is_some()) {
+            return self.resultado_movimiento(moneda, id, None);
+        }
         if l.viva.is_some_and(|v| v.id == id) {
             (l.viva, l.enviada_ms) = (None, None);
         }

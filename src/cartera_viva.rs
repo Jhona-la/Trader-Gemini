@@ -128,6 +128,9 @@ pub struct Configuracion<'a> {
     pub referencia: Option<(u64, f64)>,
     /// Veces el tamaño con el que se midió, que es un 10 % de volatilidad al año. De 1 a 5.
     pub tamano: f64,
+    /// Cuántas veces el capital caben entre los dos motores, para la cuenta de verdad. Con él miran además lo que Binance
+    /// cuenta por toda la cuenta: las órdenes de los dos, el precio de marca y su banda. De 1 a 20.
+    pub tope: Option<f64>,
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
@@ -176,6 +179,7 @@ impl Default for Configuracion<'_> {
             recoge: 0,
             referencia: None,
             tamano: 1.0,
+            tope: None,
             bolsa: false,
             tamano_bolsa: None,
             aprendido: None,
@@ -207,6 +211,9 @@ impl Configuracion<'_> {
         }
         if !(1.0..=5.0).contains(&self.tamano) {
             return Err("el tamaño va de 1 a 5".into());
+        }
+        if self.tope.is_some_and(|x| !(1.0..=20.0).contains(&x)) {
+            return Err("TG_CARTERA_TOPE va de 1 a 20".into());
         }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
         let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
@@ -363,6 +370,7 @@ struct Cuenta {
 struct Reglas {
     limite: Filtro,
     mercado: Filtro,
+    banda: (f64, f64),
     alta: u64,
     /// Cuándo se liquida el contrato. En un perpetuo sano, el año 2100.
     entrega: u64,
@@ -397,6 +405,9 @@ impl Reglas {
 /// El transporte nunca decide metas, reintentos de órdenes ni cierres.
 trait Bolsa: Send + Sync + 'static {
     fn ahora(&self) -> u64;
+    fn comun(&self) -> Arc<Mutex<Comun>> {
+        Arc::default()
+    }
     /// El que escucha a la bolsa real, si se decide tan a menudo que preguntando no llega el cupo.
     fn canal(&self) -> Option<&oido::Canal> {
         None
@@ -550,7 +561,9 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
         }
         Ok(f)
     };
+    let f = filtro("PERCENT_PRICE")?;
     Ok(Reglas {
+        banda: (numero(&f["multiplierDown"])?, numero(&f["multiplierUp"])?),
         limite: construir(filtro("LOT_SIZE")?)?,
         mercado: construir(filtro("MARKET_LOT_SIZE")?)?,
         alta: v["onboardDate"].as_u64().ok_or("falta onboardDate")?,
@@ -1643,7 +1656,6 @@ impl Ronda {
             if de_pareja.contains_key(s) && !contrato::las_dos(s).iter().any(parada) {
                 sin_pareja.insert(s.clone(), con(0.0));
             }
-            // Mesa comprueba el mínimo sobre el delta a precio de libro, y permite cerrar polvo.
             mesa.quiero(i, cantidad);
         }
         Ok(Self {
@@ -1798,6 +1810,8 @@ struct Pedido {
     id: u64,
     envio: u64,
     consulta: String,
+    precio: Option<f64>,
+    vence: u64,
     esperado: Option<(Lado, f64)>,
     /// Lado y sentido de la GTX para el PUT y las consultas que lo resuelven.
     cambio: Option<(Lado, bool)>,
@@ -1815,6 +1829,7 @@ impl Pedido {
         // La escritura duradera o una suspensión pudieron consumir la vigencia de la cotización.
         self.no_abre()
             || (ahora >= decision
+                && ahora <= self.vence
                 && corte(ahora) == corte(decision)
                 && dia_utc(ahora) == dia_utc(decision)
                 && libro.is_some_and(|c| {
@@ -1829,6 +1844,8 @@ impl Pedido {
             id,
             envio: 0,
             esperado: None,
+            precio: None,
+            vence: u64::MAX,
             cambio: None,
             consulta: format!("symbol={}&origClientOrderId={PREFIJO}{id}", codificar(s)),
         }
@@ -1870,6 +1887,7 @@ impl Pedido {
         } else {
             format!("symbol={simbolo}&newClientOrderId={PREFIJO}{id}&side={direccion}&newOrderRespType=RESULT")
         };
+        let mut ajustado = None;
         let (q, texto) = if let Some(r) = filtros {
             let f = if precio.is_some() {
                 r.limite
@@ -1895,6 +1913,7 @@ impl Pedido {
                     let (tipo, plazo) = (api::ORDER_TYPE_LIMIT, api::TIME_IN_FORCE_GTX);
                     consulta.push_str(&format!("&type={tipo}&timeInForce={plazo}"));
                 }
+                ajustado = Some(p);
                 consulta.push_str(&format!("&price={}", f.format_price(p).as_str()));
             }
             (q, f.format_qty(q).as_str().to_owned())
@@ -1917,6 +1936,8 @@ impl Pedido {
             id,
             envio: 0,
             consulta,
+            precio: ajustado,
+            vence: u64::MAX,
             esperado: Some((lado, q)),
             cambio: mueve.then_some((lado, solo_reduce)),
         })
@@ -1951,6 +1972,7 @@ enum Respuesta {
         sigue: bool,
     },
     Ausente,
+    Corregida,
     SinTurno,
     /// Sólo el rechazo de un alta demuestra que no quedó nada en el libro.
     Rechazada(i64),
@@ -2428,7 +2450,7 @@ impl Testnet {
                 .pop_front()
                 .expect("petición inesperada");
             assert_eq!((metodo, ruta), (p.metodo, p.ruta));
-            return cuerpo.map(|texto| Some((200, texto)));
+            return cuerpo.map(|texto| Some(pruebas::respuesta_http(texto)));
         }
         let reserva = loop {
             let turno = self
@@ -2594,6 +2616,9 @@ impl Testnet {
 }
 
 impl Bolsa for Testnet {
+    fn comun(&self) -> Arc<Mutex<Comun>> {
+        self.estado_api.clone()
+    }
     fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
         self.paradas.as_ref()
     }
@@ -2729,10 +2754,29 @@ impl Bolsa for Testnet {
     }
 
     async fn tramos(&self) -> Resultado<Tablas> {
-        mantenimiento::leer(&self.privada(TRAMOS).await?)
+        let mut v = self.filas_de(TRAMOS).await?;
+        self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
+        mantenimiento::leer(&v.to_string())
     }
 
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
+        let t = self.ahora();
+        let toca = |c: &Comun| c.tope.is_some() && t > c.actualizar;
+        if self.papel != Papel::Bolsa && toca(&oido::abre(&self.estado_api)) {
+            oido::abre(&self.estado_api).actualizar = t + 15_000;
+            let mut p = Peticion::publica(Dato::Indices);
+            p.real = false;
+            let texto = self.leer(p).await.unwrap_or_default();
+            let mut v = serde_json::from_str(&texto).unwrap_or_default();
+            if self.en_usdc()?.traducir(&mut v, |_| Ok(false)).is_ok() {
+                let marca = |f: &Value| {
+                    let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
+                    Some((simbolo(f).ok()?.to_owned(), dato))
+                };
+                let marcas = filas(&v)?.iter().filter_map(marca).collect();
+                oido::abre(&self.estado_api).marcas = marcas;
+            }
+        }
         let canal = self.canal().filter(|c| !c.solo_senal);
         let privada = || canal.map(|c| oido::abre(&c.privada));
         if let Some(c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
@@ -2816,6 +2860,15 @@ impl Bolsa for Testnet {
         };
         let cuerpo = cuerpo.replace(self.prefijo(), PREFIJO);
         let r = interpretar(pedido, estado, &en_usdc.recibir(cuerpo)?);
+        let s = &pedido.simbolo;
+        if r == Ok(Respuesta::Rechazada(-1021)) {
+            let primera = oido::abre(&self.estado_api).desfasadas.insert(s.clone());
+            if primera && self.datos(Dato::Hora).await.is_ok() {
+                return Ok(Respuesta::Corregida);
+            }
+        } else if pedido.esperado.is_some() {
+            oido::abre(&self.estado_api).desfasadas.remove(s);
+        }
         if pedido.metodo == Metodo::Post && r == Ok(Respuesta::Rechazada(NO_CABE)) {
             if let Err(e) = self.bajar_apalancamiento(&pedido.simbolo).await {
                 eprintln!("{}: apalancamiento sin bajar: {e}", pedido.simbolo);
@@ -2898,6 +2951,87 @@ impl Seguimiento {
     }
 }
 
+use cupo::Estado as Comun;
+impl Comun {
+    fn marca(&self, s: &str, t: u64) -> Option<f64> {
+        let &(hora, p) = self.marcas.get(s)?;
+        (t.checked_sub(hora)? <= MINUTO_MS && p.is_finite() && p > 0.0).then_some(p)
+    }
+
+    fn capital(&self) -> Option<f64> {
+        let c = self.fotos.iter().map(|f| f.patrimonio).reduce(f64::min)?;
+        (c.is_finite() && c > 0.0).then_some(c)
+    }
+    fn admite(&mut self, p: &mut Pedido, t: u64, r: Option<&mut Ronda>, i: usize) -> Option<()> {
+        let (s, cierre) = (&p.simbolo, p.no_abre());
+        if self.fotos.is_empty() || cierre && p.precio.is_none() {
+            return self.cupo.reservar(s, cierre);
+        }
+        // Sin precio de marca no se abre. Lo que cierra sale igual.
+        let marca = self.marca(s, t);
+        if cierre && marca.is_none() {
+            return self.cupo.reservar(s, cierre);
+        }
+        let (r, (lado, q), m) = (r?, p.esperado?, marca?);
+        let (regla, precio) = (r.filtros[i], p.precio.unwrap_or(m));
+        p.vence = self.marcas[s].0 + MINUTO_MS;
+        let (baja, sube) = regla.banda;
+        (lado != Lado::Compra || precio <= m * sube).then_some(())?;
+        (lado != Lado::Venta || precio >= m * baja).then_some(())?;
+        let f = p.precio.map_or(regla.mercado, |_| regla.limite);
+        let Some(veces) = self.tope.filter(|_| !cierre) else {
+            (cierre || q * precio >= f.min_notional).then_some(())?;
+            return self.cupo.reservar(s, cierre);
+        };
+        (p.metodo == Metodo::Put || !self.reservas.contains_key(s)).then_some(())?;
+        let mut libre = self.capital()? * veces;
+        for (k, q) in self.fotos.iter().flat_map(|c| &c.posiciones) {
+            if !self.reservas.contains_key(k) {
+                libre -= q.abs() * self.marca(k, t)?;
+            }
+        }
+        for (k, &(antes, total)) in &self.reservas {
+            libre -= (antes + if k == s { 0.0 } else { total }) * self.marca(k, t)?;
+        }
+        let inicial = (r.mesa.posicion(i).abs(), 0.0);
+        let (base, anterior) = self.reservas.get(s).copied().unwrap_or(inicial);
+        let cabe = en_lotes(f, q.min(libre.max(0.0) / m));
+        (cabe >= f.min_qty && cabe * m <= libre && cabe * precio >= f.min_notional).then_some(())?;
+        self.cupo.reservar(s, false)?;
+        self.reservas.insert(s.clone(), (base, cabe.max(anterior)));
+        if cabe < q {
+            let campo = |x| format!("quantity={}", f.format_qty(x).as_str());
+            p.consulta = p.consulta.replace(&campo(q), &campo(cabe));
+            p.esperado = Some((lado, cabe));
+            r.mesa.ajustar_alta(i, cabe);
+        }
+        Some(())
+    }
+
+    fn salto(&mut self, t: u64) -> Option<String> {
+        (self.hora < t / HORA_MS).then_some(())?;
+        let capital = self.capital()?;
+        let (mut bruto, mut margen, mut peores) = (0.0, Some(0.0), Vec::<f64>::new());
+        for c in &self.fotos {
+            for (s, q) in &c.posiciones {
+                let n = q.abs() * self.marca(s, t)?;
+                bruto += n;
+                margen = margen.and_then(|x| Some(x + mantenimiento::margen(c.tramos.get(s)?, n)?));
+                peores.extend(self.saltos.get(s).map(|x| n * x));
+            }
+        }
+        peores.sort_by(|a, b| b.total_cmp(a));
+        let perdida = |x: f64| format!("{x:.2} USD ({:.2}%)", 100.0 * x / capital);
+        let distancia = margen.map_or("sin tramos".into(), |m| perdida(capital - m));
+        self.hora = t / HORA_MS;
+        let (diez, tres) = (perdida(bruto * 0.1), perdida(peores.iter().take(3).sum()));
+        let n = peores.len();
+        let tres = if n == 0 { "sin modelo" } else { tres.as_str() };
+        let linea = format!("SALTO {t} 10%={diez} tres={tres} modelos={n} liquidación={distancia}");
+        Some(linea)
+    }
+}
+
 struct Motor {
     protege: bool,
     auxiliares: JoinSet<parada::Acuse>,
@@ -2919,7 +3053,8 @@ struct Motor {
     choques: Mapa<u32>,
     tamano: f64,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
-    cupo: cupo::Cupo,
+    comun: Arc<Mutex<Comun>>,
+    indice: usize,
 }
 
 impl Motor {
@@ -2952,7 +3087,8 @@ impl Motor {
             seguidas: Mapa::new(),
             choques: Mapa::new(),
             tamano: 1.0,
-            cupo: cupo::Cupo::default(),
+            comun: Arc::default(),
+            indice: 0,
             protege: false,
             auxiliares: JoinSet::new(),
         }
@@ -3001,8 +3137,16 @@ impl Motor {
     }
 
     fn olvidar(&mut self, id: u64) {
-        self.seguimiento.remove(&id);
-        self.registro.pendientes.remove(&id);
+        let v = self.seguimiento.remove(&id);
+        if let Some(s) = self.registro.pendientes.remove(&id) {
+            let mut c = oido::abre(&self.comun);
+            c.cupo.vivas[self.indice].remove(&s);
+            let falta = v.is_some_and(|v| v.llenado > 0.0 || v.paso == Paso::Contrastar);
+            if c.reservas.remove(&s).is_some() && falta {
+                c.fotos[self.indice].patrimonio = 0.0;
+                self.contrastar_cuenta = true;
+            }
+        }
     }
 
     fn respuesta(&mut self, p: &Pedido, respuesta: Resultado<Respuesta>, transcurrido: u64) {
@@ -3025,10 +3169,24 @@ impl Motor {
             v.calladas = 0;
         }
         // Todo PUT que salió cuenta, aun si Binance lo rechaza.
+        let corregida = respuesta == Ok(Respuesta::Corregida);
         if matches!(p.metodo, Metodo::Post | Metodo::Put) && respuesta == Ok(Respuesta::SinTurno)
             || p.metodo == Metodo::Post && matches!(respuesta, Ok(Respuesta::Rechazada(_)))
+            || corregida && p.metodo == Metodo::Post
         {
-            self.cupo.no_cuenta(&p.simbolo);
+            oido::abre(&self.comun).cupo.no_cuenta(&p.simbolo, v.turno);
+        }
+        if corregida {
+            (v.cambio, v.propuesto) = (None, None);
+            if let Some(r) = &mut self.ronda {
+                if let Ok(i) = r.nombres.binary_search(&p.simbolo) {
+                    r.mesa.no_salio(i, p.id);
+                }
+            }
+            if p.metodo == Metodo::Post {
+                self.olvidar(p.id);
+            }
+            return;
         }
         // Un cierre en conflicto exige reconciliar las órdenes y el saldo, no esperar un minuto.
         // Si tres veces seguidas no sirve, sigue abajo: desde ahí se vuelve a pedir una vez por minuto, y no doce.
@@ -3051,6 +3209,9 @@ impl Motor {
                     if let Ok(i) = r.nombres.binary_search(&p.simbolo) {
                         r.mesa.resultado_movimiento(i, p.id, Some(orden));
                     }
+                }
+                if let Some(r) = oido::abre(&self.comun).reservas.get_mut(&p.simbolo) {
+                    r.1 = orden.1;
                 }
                 v.esperado = v.cambio.take().map(|(lado, _)| (lado, orden.1));
                 v.propuesto = None;
@@ -3158,6 +3319,11 @@ impl Motor {
         parada: bool,
     ) -> Resultado<Vec<Pedido>> {
         let mut altas = Vec::new();
+        let mut comun = oido::abre(&self.comun);
+        if self.ronda.as_ref().and_then(|r| r.contratos).is_none() {
+            let vivas = self.registro.pendientes.values();
+            comun.cupo.mira(ahora, self.indice, vivas);
+        }
         if let Some(r) = &mut self.ronda {
             if self
                 .registro
@@ -3173,8 +3339,9 @@ impl Motor {
                 // El que lleva una parada también tiene una orden puesta.
                 let con_parada = |a: &parada::Seguro| self.protege && !a.vivas.is_empty();
                 let paradas = seguros.iter().filter(|(_, a)| con_parada(a));
-                self.cupo.mira(ahora, normal.chain(paradas.map(|(s, _)| s)));
-                let quedan = |s: &String| self.cupo.quedan(s, n);
+                let vivas = normal.chain(paradas.map(|(s, _)| s));
+                comun.cupo.mira(ahora, self.indice, vivas);
+                let quedan = |s: &String| comun.cupo.quedan(s, n);
                 r.mesa.quedan(r.nombres.iter().map(quedan).collect());
             }
             for (i, s) in r.nombres.iter().enumerate() {
@@ -3232,6 +3399,7 @@ impl Motor {
                 }
             }
         }
+        drop(comun);
         Ok(self.programar(ahora, altas))
     }
 
@@ -3276,8 +3444,11 @@ impl Motor {
         altas.sort_by_key(|(_, p)| !p.no_abre());
         let rapida = self.ronda.as_ref().filter(|r| r.al_segundo);
         let tope = rapida.and_then(|r| r.contratos);
+        let mut comun = oido::abre(&self.comun);
         for (i, mut p) in altas {
             let lleno = salida.len() == cupo;
+            let mut admite =
+                |p: &mut Pedido, r: Option<&mut Ronda>| comun.admite(p, ahora, r, i).is_some();
             if p.metodo == Metodo::Put {
                 let cabe = !lleno
                     && !self.descansa(&p.simbolo, p.no_abre(), ahora)
@@ -3285,12 +3456,12 @@ impl Motor {
                 let seguimiento = self.seguimiento.get_mut(&p.id);
                 if let Some(v) = seguimiento
                     .filter(|v| cabe && !v.en_vuelo && !v.quitar && v.paso == Paso::Esperar)
+                    .filter(|_| admite(&mut p, self.ronda.as_mut()))
                 {
                     v.envio += 1;
                     p.envio = v.envio;
                     (v.en_vuelo, v.turno, v.cambio) = (true, ahora, p.cambio);
                     v.propuesto = p.esperado;
-                    self.cupo.puesta(&p.simbolo);
                     salida.push(p);
                 } else if let Some(r) = &mut self.ronda {
                     r.mesa.resultado_movimiento(i, p.id, None);
@@ -3299,24 +3470,23 @@ impl Motor {
             }
             let lleno =
                 lleno || !p.no_abre() && tope.is_some_and(|n| self.registro.pendientes.len() >= n);
-            if lleno
-                || self.descansa(&p.simbolo, p.no_abre(), ahora)
-                || self.registro.pendientes.values().any(|s| s == &p.simbolo)
-            {
+            let espera = self.descansa(&p.simbolo, p.no_abre(), ahora)
+                || self.registro.pendientes.values().any(|s| s == &p.simbolo);
+            if lleno || espera || !admite(&mut p, self.ronda.as_mut()) {
                 // No encolar una cotización que quizá ya sea vieja al conseguir turno.
                 if let Some(r) = &mut self.ronda {
-                    if lleno {
-                        r.mesa.no_salio(i, p.id);
-                    } else {
+                    if espera && !lleno {
                         r.mesa.parte(i, p.id, 0.0, false);
+                    } else {
+                        r.mesa.no_salio(i, p.id);
                     }
                 }
                 continue;
             }
+            comun.cupo.vivas[self.indice].insert(p.simbolo.clone());
             self.registro.pendientes.insert(p.id, p.simbolo.clone());
             self.seguimiento
                 .insert(p.id, Seguimiento::nuevo(ahora, false, p.esperado));
-            self.cupo.puesta(&p.simbolo);
             salida.push(p);
         }
         salida
@@ -3347,11 +3517,13 @@ impl Motor {
                     continue;
                 }
             };
+            let mut comun = oido::abre(&self.comun);
+            comun.cupo.puesta(s, true);
+            comun.cupo.vivas[self.indice].insert(s.clone());
             self.registro.siguiente = id.checked_add(1).ok_or("se agotaron los identificadores")?;
             self.registro.pendientes.insert(id, s.clone());
             self.seguimiento
                 .insert(id, Seguimiento::nuevo(ahora, true, p.esperado));
-            self.cupo.puesta(&p.simbolo);
             salida.push(p);
             ocupados += 1;
         }
@@ -3372,6 +3544,11 @@ impl Motor {
             referencia,
             confiable,
         } = foto;
+        if let Some(parte) = oido::abre(&self.comun).fotos.get_mut(self.indice) {
+            let conocida = confiable && self.seguimiento.values().all(|v| v.esperado.is_some());
+            let valida = cuenta.filter(|c| conocida && !c.dobles);
+            *parte = valida.cloned().unwrap_or_default();
+        }
         self.castigo.retain(|_, c| c.1 > ahora);
         for (s, (espera, cerraba)) in std::mem::take(&mut self.rechazadas) {
             let n = self.seguidas.entry(s.clone()).or_default();
@@ -3697,6 +3874,11 @@ pub async fn ejecutar(
         return Err("las parejas necesitan la cuenta entera".into());
     }
     let mut b = Testnet::nueva(clave, secreto)?;
+    if config.tope.is_some() {
+        let mut comun = oido::abre(&b.estado_api);
+        comun.fotos = vec![Cuenta::default(); 1 + usize::from(config.bolsa)];
+        comun.tope = config.tope;
+    }
     // Aunque hoy no se quieran: si queda una de otro día, se ven sus dos patas y se cierran las dos
     b.con_parejas = !reparto::activo();
     let cuenta = sha256_hex(clave.as_bytes());
@@ -3888,6 +4070,10 @@ async fn vigilar<B: Bolsa>(
     let mut guardado = registro.clone();
     let mut motor = Motor::nuevo(registro, b.ahora());
     motor.tamano = config.tamano;
+    if config.tope.is_some() {
+        motor.comun = b.comun();
+    }
+    motor.indice = usize::from(receta.es_bolsa());
     motor.iniciar_paradas(b.as_ref(), receta.es_bolsa());
     let mut reloj = Reloj {
         periodo: periodo(receta.es_bolsa()),
@@ -4000,6 +4186,9 @@ async fn vigilar<B: Bolsa>(
                     p.simbolo
                 );
             }
+            if respuesta == Ok(Respuesta::Corregida) {
+                reloj.maximo = b.ahora();
+            }
             // La espera de un POST dudoso no se acorta al corregir el reloj UTC.
             motor.contrastar_cuenta |= privado.is_some() && motor.ronda.is_none();
             motor.respuesta(&p, respuesta, origen.elapsed().as_millis() as u64);
@@ -4026,6 +4215,7 @@ async fn vigilar<B: Bolsa>(
                     if let Some(t) = &mut tramo {
                         t.mira(&o);
                     }
+                    oido::abre(&motor.comun).saltos.extend(o.saltos.clone());
                     objetivo = Some(o);
                 }
                 Err(e) => {
@@ -4047,7 +4237,7 @@ async fn vigilar<B: Bolsa>(
         let t = b.ahora();
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
-            if receta.es_bolsa() {
+            if receta.es_bolsa() || !oido::abre(&motor.comun).fotos.is_empty() {
                 cerrada::actualizar_tramos(&mut tramos, b.tramos().await);
             }
             objetivo = None;
@@ -4247,6 +4437,8 @@ async fn vigilar<B: Bolsa>(
         };
         motor.cuidar(&b, &foto);
         let decision = motor.decidir(foto);
+        let salto = oido::abre(&motor.comun).salto(ahora);
+        salto.inspect(|linea| println!("{linea}"));
         if let Some(c) = privado {
             let ronda: &[String] = motor.ronda.as_ref().map_or(&[], |r| &r.nombres);
             b.seguir_libros(c, ronda);
@@ -4348,6 +4540,13 @@ mod pruebas {
 
     mod por_canal;
     mod proteccion;
+
+    pub(super) fn respuesta_http(texto: String) -> (u16, String) {
+        match texto.strip_prefix("HTTP400 ") {
+            Some(s) => (400, s.into()),
+            _ => (200, texto),
+        }
+    }
 
     const S: &str = "BTCUSDT";
     const T: u64 = 20_000 * MS_POR_DIA_UTC + 5 * HORA_MS;
@@ -4457,6 +4656,7 @@ mod pruebas {
         Reglas {
             limite: f,
             mercado: f,
+            banda: (0.0, f64::INFINITY),
             alta: 0,
             entrega: u64::MAX,
             en_usdc: false,
@@ -4572,7 +4772,7 @@ mod pruebas {
 
     fn cambio_en_vuelo() -> (Motor, Pedido) {
         let mut m = motor();
-        m.cupo.mira(T, std::iter::empty());
+        oido::abre(&m.comun).cupo.mira(T, 0, std::iter::empty());
         let alta = primero(&mut m);
         m.respuesta(
             &alta,
@@ -4592,7 +4792,7 @@ mod pruebas {
         let (m, p) = cambio_en_vuelo();
         assert_eq!(m.registro.siguiente, 8);
         assert_eq!(m.registro.pendientes, Abiertas::from([(7, S.into())]));
-        assert_eq!(m.cupo.quedan(S, 40).abrir, 3);
+        assert_eq!(oido::abre(&m.comun).cupo.quedan(S, 40).abrir, 3);
         assert!(!p.no_abre() && !p.puede_salir(T, T + 5_001, Some(libro(T)[S])));
         let campos: BTreeSet<_> = p.consulta.split('&').collect();
         assert_eq!(
@@ -4712,7 +4912,7 @@ mod pruebas {
             let (mut m, p) = cambio_en_vuelo();
             let error = json!({"code":codigo}).to_string();
             m.respuesta(&p, interpretar(&p, 400, &error), 6_220);
-            assert_eq!(m.cupo.quedan(S, 40).abrir, 3);
+            assert_eq!(oido::abre(&m.comun).cupo.quedan(S, 40).abrir, 3);
             let q = unico(cotiza(&mut m, 7_500, 100.25), Metodo::Get);
             assert!(cotiza(&mut m, 12_000, 100.50).is_empty());
             if codigo == -5022 {
@@ -4823,7 +5023,7 @@ mod pruebas {
             m.seguimiento.insert(id, Seguimiento::nuevo(T, false, None));
         }
         assert!(cotiza(&mut m, 6_000, 100.25).is_empty());
-        assert_eq!(m.cupo.quedan(S, 40).abrir, 4);
+        assert_eq!(oido::abre(&m.comun).cupo.quedan(S, 40).abrir, 4);
         assert!(!m.ronda.as_ref().unwrap().mesa.quieta());
         m.seguimiento.remove(&20);
         unico(cotiza(&mut m, 12_000, 100.25), Metodo::Put);
@@ -4846,7 +5046,7 @@ mod pruebas {
     fn el_put_que_no_salio_no_gasta_cupo_ni_borra_la_viva() {
         let (mut m, p) = cambio_en_vuelo();
         m.respuesta(&p, Ok(Respuesta::SinTurno), 6_220);
-        assert_eq!(m.cupo.quedan(S, 40).abrir, 4);
+        assert_eq!(oido::abre(&m.comun).cupo.quedan(S, 40).abrir, 4);
         assert!(!m.ronda.as_ref().unwrap().mesa.quieta());
         unico(cotiza(&mut m, 7_500, 100.25), Metodo::Get);
     }
@@ -5104,7 +5304,9 @@ mod pruebas {
         for (lleva, peso, caben) in [(0.0, 0.1, 5), (1.0, 0.0, 7)] {
             let mut m = motor();
             let o = de_bolsa(Mapa::from([(S.into(), (peso, 100.0))]));
-            m.cupo.mira(T + cupo::CICLO_MS, std::iter::empty());
+            oido::abre(&m.comun)
+                .cupo
+                .mira(T + cupo::CICLO_MS, 0, std::iter::empty());
             let mut puestas = [0, 0];
             // Cada minuto el precio se va un poco, y la orden querría ir detrás
             for i in 0..20 {
@@ -6362,6 +6564,7 @@ mod pruebas {
                     {"filterType": "PRICE_FILTER", "tickSize": "0.1", "minPrice": "0.1", "maxPrice": "900000"},
                     {"filterType": "LOT_SIZE", "minQty": minimo, "stepSize": paso, "maxQty": "1000"},
                     {"filterType": "MARKET_LOT_SIZE", "minQty": minimo, "stepSize": paso, "maxQty": "100"},
+                    {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                     {"filterType": "MIN_NOTIONAL", "notional": "5"}
                 ]
             })
@@ -6965,6 +7168,7 @@ mod pruebas {
             {"filterType":"PRICE_FILTER","tickSize":"0.01","minPrice":"0.01","maxPrice":"100000"},
             {"filterType":"LOT_SIZE","stepSize":paso,"minQty":minimo,"maxQty":"1000"},
             {"filterType":"MARKET_LOT_SIZE","stepSize":mercado,"minQty":mercado,"maxQty":"1000"},
+            {"filterType":"PERCENT_PRICE","multiplierUp":"1.10","multiplierDown":"0.90"},
             {"filterType":"MIN_NOTIONAL","notional":"5"}]})
     }
 

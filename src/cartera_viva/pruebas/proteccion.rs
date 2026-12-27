@@ -268,13 +268,13 @@ async fn si_binance_no_admite_ninguna_se_insiste_poco_y_se_puede_salir() {
     let (b, mut m) = iniciar();
     m.registro.pendientes.insert(7, A.into());
     b.plaza.lock().unwrap().niega = Some(-2021);
-    let antes = m.cupo.quedan(A, 33);
+    let antes = oido::abre(&m.comun).cupo.quedan(A, 33);
     // Hasta el final del ciclo del cupo, que dura diez minutos
     for ms in (0..600).map(|s| 1_000 * s) {
         pulso(&b, &mut m, ms, 100.0, false).await;
         assert!(ms < 30_000 || m.bloqueada(A, T + ms));
     }
-    assert_eq!(m.cupo.quedan(A, 33), antes);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan(A, 33), antes);
     {
         let p = b.plaza.lock().unwrap();
         let cuantas = |que: &str| p.peticiones.iter().filter(|x| x.1.contains(que)).count();
@@ -297,7 +297,7 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
     let ajena = json!({"symbol":A,"clientAlgoId":"de_otro","side":"SELL","positionSide":"LONG",
         "triggerPrice":"80","algoStatus":"NEW"});
     (b.plaza.lock().unwrap().algos).insert("de_otro".into(), ajena);
-    let antes = m.cupo.quedan(A, 33);
+    let antes = oido::abre(&m.comun).cupo.quedan(A, 33);
     // Hasta el final del ciclo del cupo, que dura diez minutos
     for ms in (0..600).map(|s| 1_000 * s) {
         pulso(&b, &mut m, ms, 100.0, false).await;
@@ -310,7 +310,7 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
             .count()
     };
     assert_eq!(puestas(&b), 1);
-    assert_eq!(m.cupo.quedan(A, 33), antes);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan(A, 33), antes);
     // Al irse la otra, a los diez minutos pone la suya
     b.plaza.lock().unwrap().algos.clear();
     pulso(&b, &mut m, 630_000, 100.0, false).await;
@@ -535,8 +535,8 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
     r.contratos = Some(1);
     m.ronda = Some(r);
     m.gestionar(T + 60_000, &Mapa::new(), true).unwrap();
-    assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, 87);
-    assert_eq!(m.cupo.quedan("B0USDT", 1).cerrar, 112);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, 87);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).cerrar, 112);
 
     // Al cambiar de lado sale una y en la vuelta siguiente entra la otra: el contrato nunca cuenta dos veces.
     let mut c = cuenta;
@@ -564,7 +564,7 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
         }
         assert_eq!(b.plaza.lock().unwrap().vivas().len(), vivas);
         m.gestionar(ahora, &Mapa::new(), true).unwrap();
-        assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, quedan);
+        assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, quedan);
     }
 }
 

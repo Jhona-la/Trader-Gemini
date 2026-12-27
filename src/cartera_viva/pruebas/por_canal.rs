@@ -703,3 +703,339 @@ fn peso_del_minuto_con_ambas_mesas_y_repasos() {
     assert_eq!(peso, 246);
     assert!(peso + 25 * 10 * ordenes(Metodo::Delete).peso < 600);
 }
+
+// Cada uno usa su propio diario. Los identificadores pueden coincidir.
+fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
+    let (mut a, mut b) = (motor(), motor());
+    b.indice = 1;
+    let (uno, dos) = Testnet::nueva("simulada", "simulado")
+        .unwrap()
+        .en_dos()
+        .unwrap();
+    a.comun = uno.comun();
+    b.comun = dos.comun();
+    let mut comun = oido::abre(&a.comun);
+    comun.tope = tope;
+    comun.fotos = vec![cuenta(0.0, 50.0); 2];
+    drop(comun);
+    (a, b)
+}
+
+fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
+    let nombres = || metas.iter().map(|&(s, _)| s.to_owned());
+    let reglas = nombres().map(|s| (s, reglas_prueba())).collect();
+    let libros = nombres().map(|s| (s, libro(t)[S])).collect();
+    let mut o = objetivo();
+    o.bolsa = m.indice == 1;
+    o.ultima = corte_cada(periodo(o.bolsa), t);
+    o.pesos = nombres().map(|s| (s, (0.1, 100.0))).collect();
+    {
+        let mut comun = oido::abre(&m.comun);
+        comun.marcas.extend(nombres().map(|s| (s, (t, 100.0))));
+    }
+    if m.ronda.is_none() {
+        m.ronda = Some(Ronda::nueva(&o, c, &reglas, m.registro.siguiente, 1.0).unwrap());
+    }
+    let r = m.ronda.as_mut().unwrap();
+    for &(s, q) in metas {
+        let i = r.nombres.iter().position(|n| n == s).unwrap();
+        r.mesa.quiero(i, q);
+    }
+    m.decidir(Foto {
+        ahora: t,
+        cuenta: Some(c),
+        objetivo: Some(&o),
+        reglas: &reglas,
+        libros: &libros,
+        confiable: true,
+        referencia: Some((dia_utc(t), c.patrimonio)),
+    })
+    .unwrap()
+}
+
+// Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
+#[test]
+fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
+    for (tope, vale) in [
+        (0.99, false),
+        (1.0, true),
+        (20.0, true),
+        (20.1, false),
+        (f64::NAN, false),
+    ] {
+        assert_eq!(
+            Configuracion {
+                tope: Some(tope),
+                ..Default::default()
+            }
+            .comprobar()
+            .is_ok(),
+            vale
+        );
+    }
+    for (primero_seis, pedido) in [(true, 0.6), (true, 0.4), (false, 0.4)] {
+        let (mut seis, mut bolsa) = dos_motores(Some(14.0));
+        let mut b = cuenta(0.0, 50.0);
+        b.posiciones.insert("B".into(), -5.6);
+        let c = cuenta(0.0, 50.0);
+        let bolsa_pide =
+            |m: &mut Motor, t, q| decidir_en(m, t, &b, &[("B", -5.6), ("X", 1.0), ("Y", q)]);
+        let seis_pide = |m: &mut Motor, t| decidir_en(m, t, &c, &[(S, pedido)]);
+        let antes = bolsa_pide(&mut bolsa, T, 0.0);
+        assert_eq!(antes.len(), 1);
+        assert_eq!(antes[0].esperado, Some((Lado::Compra, 1.0)));
+        let t = T + 1000;
+        let (a, b) = if primero_seis {
+            (seis_pide(&mut seis, t), bolsa_pide(&mut bolsa, t, pedido))
+        } else {
+            (bolsa_pide(&mut bolsa, t, pedido), seis_pide(&mut seis, t))
+        };
+        assert_eq!((a.len(), b.len()), (1, 0));
+        let p = &a[0];
+        assert_eq!(p.esperado, Some((Lado::Compra, 0.4)));
+        assert!(p.consulta.contains("quantity=0.400&"));
+        let ganador = if primero_seis { &mut seis } else { &mut bolsa };
+        ganador.respuesta(
+            p,
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: true,
+            }),
+            1,
+        );
+        let baja = Pedido::seguimiento(&p.simbolo, p.id, true);
+        ganador.respuesta(
+            &baja,
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: false,
+            }),
+            2,
+        );
+        let siguiente = if primero_seis {
+            bolsa_pide(&mut bolsa, t + 1, pedido)
+        } else {
+            seis_pide(&mut seis, t + 1)
+        };
+        assert_eq!(siguiente.len(), 1);
+        assert_eq!(siguiente[0].esperado, Some((Lado::Compra, 0.4)));
+    }
+    // Al límite, un cierre nunca necesita espacio de apertura.
+    let (mut seis, _) = dos_motores(Some(1.0));
+    let salida = decidir_en(&mut seis, T, &cuenta(0.5, 50.0), &[(S, 0.0)]);
+    assert_eq!(salida.len(), 1);
+    assert!(salida[0].no_abre());
+    // Un final con llenado exige volver a leer la posición antes de prestar el saldo.
+    let (mut seis, mut bolsa) = dos_motores(Some(1.0));
+    let vacia = cuenta(0.0, 50.0);
+    let p = decidir_en(&mut seis, T, &vacia, &[(S, 0.5)]).remove(0);
+    seis.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.3,
+            sigue: false,
+        }),
+        1,
+    );
+    assert!(decidir_en(&mut bolsa, T + 1, &vacia, &[("B", 0.5)]).is_empty());
+    seis.contrastar_cuenta = false;
+    assert!(decidir_en(&mut seis, T + 2, &cuenta(0.3, 50.0), &[(S, 0.3)]).is_empty());
+    let v = decidir_en(&mut bolsa, T + 3, &vacia, &[("B", 0.5)]);
+    assert_eq!(v[0].esperado, Some((Lado::Compra, 0.2)));
+    let (mut seis, _) = dos_motores(None);
+    assert_eq!(
+        decidir_en(&mut seis, T, &cuenta(0.0, 50.0), &[(S, 0.6)])[0].esperado,
+        Some((Lado::Compra, 0.6))
+    );
+}
+
+// Quitar la reserva del último turno de cierre da 20 en el primer ciclo.
+#[test]
+fn con_veintiocho_de_bolsa_seis_reparte_y_respeta_lo_ya_gastado() {
+    let (mut a, mut b) = dos_motores(None);
+    let c = cuenta(0.0, 50.0);
+    let nombres: Vec<_> = (0..48).map(|i| format!("C{i:02}")).collect();
+    let metas: Vec<_> = nombres.iter().map(|s| (s.as_str(), 0.1)).collect();
+    let turno = |m: &mut Motor, t, grupo: &[(&str, f64)]| {
+        m.ronda = None;
+        let pedidos = decidir_en(m, t, &c, grupo);
+        for p in &pedidos {
+            m.respuesta(
+                p,
+                Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: false,
+                }),
+                t - T,
+            );
+        }
+        pedidos.len()
+    };
+    let (bolsa, seis) = metas.split_at(28);
+    assert_eq!(turno(&mut b, T, bolsa), 16);
+    assert_eq!(turno(&mut b, T + 1, &bolsa[16..]), 12);
+    assert_eq!(turno(&mut a, T + 2, seis), 16);
+    assert_eq!(turno(&mut a, T + 3, &seis[16..]), 3);
+    assert_eq!(turno(&mut a, T + 4, &seis[19..]), 0);
+    let fin = T + cupo::CICLO_MS;
+    assert_eq!(turno(&mut a, fin, &seis[19..]), 1);
+    let mut comun = oido::abre(&a.comun);
+    let cupo = &mut comun.cupo;
+    assert_eq!(cupo.quedan("C47", 53).cerrar, 0);
+    for _ in 0..4 {
+        cupo.reservar("C47", false).unwrap();
+    }
+    for s in &nombres[..39] {
+        cupo.reservar(s, false).unwrap();
+    }
+    assert_eq!(cupo.quedan("C47", 1).cerrar, 2);
+    assert!(cupo.reservar("C47", false).is_none());
+    cupo.reservar("C47", true).unwrap();
+    cupo.reservar("C47", true).unwrap();
+    assert!(cupo.reservar("C47", true).is_none());
+    assert_eq!(
+        cupo.quedan("otro", 1).abrir,
+        0,
+        "el contrato 41 rebajaría a cuatro las cinco altas de C47"
+    );
+    drop(comun);
+    // En el primer pulso de Seis siguen contando las vivas de Bolsa del ciclo anterior.
+    let (mut a, mut b) = dos_motores(None);
+    let vivos = decidir_en(&mut b, fin - 1, &c, &bolsa[..16]);
+    assert_eq!(vivos.len(), 16);
+    assert_eq!(decidir_en(&mut a, fin, &c, &seis[..16]).len(), 16);
+    let compartido = oido::abre(&a.comun);
+    assert_eq!(compartido.cupo.quedan("C28", 1).abrir, 23);
+}
+
+fn con_marca(t: u64, marca: f64, meta: f64, mercado: bool) -> (Motor, Vec<Pedido>) {
+    let (mut m, _) = dos_motores(None);
+    let ficha = contrato(S, "0.001", "0.001", "0");
+    let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+    let mut ronda = Ronda::nueva(&objetivo(), &cuenta(0.0, INICIO), &reglas, 7, 1.0).unwrap();
+    ronda.mesa.quiero(0, meta);
+    if mercado {
+        ronda.mesa = ronda.mesa.con_calma(0, 0);
+    }
+    m.ronda = Some(ronda);
+    oido::abre(&m.comun).marcas.insert(S.into(), (t, marca));
+    let pedidos = m.gestionar(T, &libro(T), false, false).unwrap();
+    (m, pedidos)
+}
+
+// Quitar la comparación de la compra con el techo deja salir 100 con marca 90.
+#[test]
+fn las_bandas_miran_el_lado_y_la_hora_de_la_marca() {
+    for (t, marca, q, n) in [
+        (T, 90.0, 1.0, 0),
+        (T, 113.0, -1.0, 0),
+        (T, 90.0, -1.0, 1),
+        (T, 113.0, 1.0, 1),
+        (T - 60_001, 100.0, 1.0, 0),
+        (T - 60_000, 100.0, 1.0, 1),
+        (T + 1, 100.0, 1.0, 0),
+        (T, f64::NAN, 1.0, 0),
+    ] {
+        assert_eq!(con_marca(t, marca, q, false).1.len(), n, "{t} {marca} {q}");
+    }
+    let (_, limite) = con_marca(T - 60_000, 100.0, 1.0, false);
+    assert!(!limite[0].puede_salir(T, T + 1, Some(libro(T)[S])));
+    let (mut m, primera) = con_marca(T, 100.0, 1.0, false);
+    m.respuesta(
+        &primera[0],
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        }),
+        0,
+    );
+    m.ronda.as_mut().unwrap().mesa.habilitar_movimientos();
+    oido::abre(&m.comun)
+        .marcas
+        .insert(S.into(), (T + 6000, 90.0));
+    assert!(cotiza(&mut m, 6000, 100.25)
+        .iter()
+        .all(|p| p.metodo != Metodo::Put));
+}
+
+// Quitar la comprobación de cantidad por marca admite 4,95 aunque el libro diga 5.
+#[test]
+fn el_mercado_mide_el_lote_final_con_la_marca_de_la_decision() {
+    assert!(con_marca(T, 99.0, 0.05, true).1.is_empty());
+    for (marca, q) in [(100.0, 0.05), (103.0, 0.049)] {
+        let (_, p) = con_marca(T, marca, q, true);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].consulta.contains("type=MARKET"));
+        assert_eq!(p[0].esperado, Some((Lado::Compra, q)));
+    }
+}
+
+// Quitar la lectura inmediata de Hora deja el reloj en cero. Sin no_salio se pierde el siguiente pulso.
+#[tokio::test(start_paused = true)]
+async fn el_desfase_corrige_una_vez_y_solo_reintenta_con_precio_vigente() {
+    for vigente in [true, false] {
+        let b = plaza();
+        let mut m = motor();
+        let p = primero(&mut m);
+        let error = || {
+            (
+                Metodo::Post,
+                ORDEN,
+                Ok(r#"HTTP400 {"code":-1021}"#.to_owned()),
+            )
+        };
+        let cola = b.respuestas.as_ref().unwrap();
+        oido::abre(cola).push_back(error());
+        responder(&b, "/fapi/v1/time", Ok(json!({"serverTime":T}).to_string()));
+        let r = b.orden(&p).await;
+        assert_eq!(b.ahora(), T);
+        m.respuesta(&p, r, 0);
+        let t = T + 1000;
+        let libro = libro(if vigente { t } else { t - 5001 });
+        let v = m.gestionar(t, &libro, false, false).unwrap();
+        assert_eq!(v.len(), usize::from(vigente));
+        if vigente {
+            assert_ne!(v[0].id, p.id);
+            oido::abre(cola).push_back(error());
+            let r = b.orden(&v[0]).await;
+            m.respuesta(&v[0], r, 1000);
+            assert!(paso(&mut m, t + 1000, &cuenta(0.0, INICIO), Some(&objetivo())).is_empty());
+        }
+        assert!(oido::abre(cola).is_empty());
+    }
+}
+
+// Quitar take(3) suma también los dos dólares del cuarto contrato.
+#[test]
+fn salto_una_vez_por_hora_suma_los_dos_motores_y_descuenta_mantenimiento() {
+    let (a, _) = dos_motores(None);
+    let mut comun = oido::abre(&a.comun);
+    comun.fotos[0].posiciones = [(S.into(), 1.0), ("B".into(), -2.0)].into();
+    comun.fotos[1].posiciones = [("C".into(), 3.0), ("D".into(), -4.0)].into();
+    let tramos = Arc::new(tramos_simulados([S, "B", "C", "D"].map(String::from), 10, 1e6).unwrap());
+    for c in &mut comun.fotos {
+        c.tramos = tramos.clone();
+    }
+    for (s, salto) in [(S, 0.2), ("B", 0.3), ("C", 0.4), ("D", 0.1)] {
+        comun.saltos.insert(s.into(), salto);
+        comun.marcas.insert(s.into(), (T, 10.0));
+    }
+    let linea = comun.salto(T).unwrap();
+    // Bruto 100, patrimonio 50, mantenimiento 1. Pérdidas 10 y 12+6+4.
+    for dato in [
+        "SALTO",
+        "10.00 USD (20.00%)",
+        "22.00 USD (44.00%)",
+        "49.00 USD",
+    ] {
+        assert!(linea.contains(dato), "{linea}");
+    }
+    assert!(comun.salto(T + 1).is_none());
+    for (t, _) in comun.marcas.values_mut() {
+        *t = T + HORA_MS;
+    }
+    comun.saltos.clear();
+    comun.fotos[1].tramos = Arc::default();
+    let siguiente = comun.salto(T + HORA_MS).unwrap();
+    assert!(siguiente.contains("sin modelo") && siguiente.contains("sin tramos"));
+}

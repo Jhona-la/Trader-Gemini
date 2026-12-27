@@ -1302,6 +1302,8 @@ pub(super) mod pruebas_cola {
         Pedido {
             metodo: Metodo::Post,
             simbolo: "X".into(),
+            precio: Some(precio),
+            vence: u64::MAX,
             id,
             consulta: if precio == 0.0 {
                 String::new()
@@ -1724,6 +1726,7 @@ mod pruebas_movimiento {
         let reglas = Reglas {
             limite: f,
             mercado: f,
+            banda: (0.0, f64::INFINITY),
             alta: 0,
             entrega: u64::MAX,
             en_usdc: false,

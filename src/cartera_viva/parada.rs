@@ -109,8 +109,11 @@ impl Motor {
         let cuenta = foto.cuenta.filter(|_| self.protege);
         let Some(c) = cuenta else { return };
         let (t, o, reglas) = (foto.ahora, foto.objetivo, foto.reglas);
-        self.cupo.mira(t, self.registro.pendientes.values());
         let seguros = &mut self.registro.diario.seguros;
+        let paradas = seguros.iter().filter(|(_, a)| !a.vivas.is_empty());
+        let normal = self.registro.pendientes.values();
+        let vivas = normal.chain(paradas.map(|(s, _)| s));
+        oido::abre(&self.comun).cupo.mira(t, self.indice, vivas);
         for s in c.posiciones.keys() {
             seguros.entry(s.clone()).or_default();
         }
@@ -129,7 +132,7 @@ impl Motor {
             a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
             if let Some(orden) = a.siguiente(s, t, c, reglas) {
                 if orden.0 == Post {
-                    self.cupo.puesta(s);
+                    oido::abre(&self.comun).cupo.puesta(s, true);
                 }
                 a.intento = u64::MAX;
                 self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
@@ -183,7 +186,10 @@ impl Motor {
             let minutos = if codigo == YA_HAY_UNA { 10 } else { 1 };
             a.intento = t + minutos * MINUTO_MS;
             a.hasta = a.hasta.max(a.intento);
-            self.cupo.no_cuenta(&s);
+            // Si el ciclo acaba de cambiar, puede ser del anterior: mejor contar una de más.
+            oido::abre(&self.comun)
+                .cupo
+                .no_cuenta(&s, t.saturating_sub(5_000));
             una_vez(format!("BOLSA {s} sin parada, Binance dice {codigo}"));
         } else {
             a.intento = 0;

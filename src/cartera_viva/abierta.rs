@@ -502,6 +502,7 @@ mod pruebas {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
                 {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "1000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "100"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
         };
         json!({"symbols": (0..TODOS).map(contrato).collect::<Vec<_>>()})
@@ -938,11 +939,14 @@ mod pruebas {
             e.decide(1_300, &c);
             assert_eq!(e.objetivo.pesos[&s].0 > 0.0, lleva == 0.0);
             let mut motor = motor_de_prueba();
-            motor.cupo.mira(T, std::iter::empty());
-            for _ in 0..20 {
-                motor.cupo.puesta(&s);
+            {
+                let mut comun = oido::abre(&motor.comun);
+                comun.cupo.mira(T, 0, std::iter::empty());
+                for _ in 0..20 {
+                    comun.cupo.reservar(&s, false).unwrap();
+                }
+                assert_eq!(comun.cupo.quedan(&s, 33).abrir, 0);
             }
-            assert_eq!(motor.cupo.quedan(&s, 33).abrir, 0);
             let salen = paso(&mut motor, &e, &c, 1_300);
             assert_eq!(salen.len(), usize::from(lleva != 0.0));
             assert!(salen.iter().all(Pedido::no_abre));
@@ -1020,7 +1024,10 @@ mod pruebas {
             "se encoló otro despertar de la misma ráfaga"
         );
         assert_eq!(motor.registro.pendientes.get(&p.id), Some(&nombre(3)));
-        assert_eq!(motor.cupo.quedan(&nombre(3), 33).abrir, 19);
+        assert_eq!(
+            oido::abre(&motor.comun).cupo.quedan(&nombre(3), 33).abrir,
+            19
+        );
     }
 
     // 7. Rojo quitando «t.clear()» de hora o empezando a medir al sacar el precio de la cola.

@@ -5,8 +5,8 @@
 //! son 126 órdenes en cada uno; con 40, ocho; con 50, una. La que se llena o se quita deja de contar para N: son los que tienen
 //! orden a la vez. Regla y examen: PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md (26 dic 2026).
 //!
-//! Sólo cuenta las del motor de la bolsa. Binance cuenta las de toda la cuenta: en Testnet no aplica esta regla y las monedas
-//! pueden ir a la vez, pero con dinero de verdad y los dos motores habría que contarlas juntas.
+//! Binance cuenta las de toda la cuenta. Con `TG_CARTERA_TOPE`, para la cuenta de verdad, los dos motores las cuentan juntas. Sin
+//! ella cada uno las suyas, como en Testnet, que no aplica esta regla.
 
 use super::*;
 use signal_engine::mesa_cartera::Quedan;
@@ -19,6 +19,15 @@ pub(super) struct Estado {
     ciclo: Option<u64>,
     hasta: Mapa<u64>,
     avisado: bool,
+    pub(super) cupo: Cupo,
+    pub(super) desfasadas: BTreeSet<String>,
+    pub(super) fotos: Vec<Cuenta>,
+    pub(super) tope: Option<f64>,
+    pub(super) reservas: Mapa<(f64, f64)>, // posición inicial absoluta y total, incluido lo llenado
+    pub(super) marcas: Mapa<(u64, f64)>,
+    pub(super) actualizar: u64,
+    pub(super) saltos: Mapa<f64>,
+    pub(super) hora: u64,
 }
 
 pub(super) fn sobre_la_mitad(f: &Value) -> bool {
@@ -87,50 +96,67 @@ pub(super) const CERRADA: usize = 35;
 pub(super) struct Cupo {
     ciclo: u64,
     puestas: Mapa<u32>,
-    /// Los contratos que ahora tienen una orden viva, y los que más han tenido una a la vez en este ciclo.
+    ultima_alta: u32,
+    /// Los contratos que ahora tienen una orden viva en cada motor, todos juntos, y los que más han tenido una a la vez.
+    pub(super) vivas: [BTreeSet<String>; 2],
     con_orden: BTreeSet<String>,
     a_la_vez: usize,
 }
 
 impl Cupo {
     /// Empieza el ciclo si toca. `vivas`, los contratos que ahora tienen una orden.
-    pub(super) fn mira<'a>(&mut self, ahora: u64, vivas: impl Iterator<Item = &'a String>) {
-        let ciclo = ahora / CICLO_MS;
-        if ciclo != self.ciclo {
+    pub(super) fn mira<'a>(&mut self, t: u64, i: usize, v: impl Iterator<Item = &'a String>) {
+        let ciclo = t / CICLO_MS;
+        if ciclo > self.ciclo {
             if let Some((s, n)) = self.puestas.iter().max_by_key(|(_, n)| **n) {
                 let juntos = self.a_la_vez;
                 println!("BOLSA CUPO {juntos} contratos a la vez, y {n} órdenes en {s}");
             }
             *self = Self {
                 ciclo,
+                vivas: std::mem::take(&mut self.vivas),
                 ..Self::default()
             };
         }
-        self.con_orden = vivas.cloned().collect();
+        self.vivas[i] = v.cloned().collect();
+        self.con_orden = self.vivas.iter().flatten().cloned().collect();
         self.a_la_vez = self.a_la_vez.max(self.con_orden.len());
     }
 
-    pub(super) fn puesta(&mut self, simbolo: &str) {
-        *self.puestas.entry(simbolo.into()).or_default() += 1;
-        self.con_orden.insert(simbolo.into());
+    /// Un sitio para esta orden. Quien abre deja otro para salir. Cerrar se puede siempre: Binance lo admite aunque se haya
+    /// llegado al umbral, y sólo se apunta.
+    pub(super) fn reservar(&mut self, s: &str, cierre: bool) -> Option<()> {
+        let q = self.quedan(s, 1);
+        (cierre || q.abrir > 0 && q.cerrar > 1).then(|| self.puesta(s, cierre))
+    }
+
+    pub(super) fn puesta(&mut self, s: &str, cierre: bool) {
+        let n = self.puestas.entry(s.into()).or_default();
+        *n += 1;
+        self.ultima_alta = self.ultima_alta.max(if cierre { 0 } else { *n });
+        self.con_orden.insert(s.into());
     }
 
     /// La que no salió o Binance rechazó no cuenta.
-    pub(super) fn no_cuenta(&mut self, simbolo: &str) {
-        if let Some(n) = self.puestas.get_mut(simbolo) {
+    pub(super) fn no_cuenta(&mut self, simbolo: &str, turno: u64) {
+        let mismo = turno / CICLO_MS == self.ciclo;
+        if let Some(n) = self.puestas.get_mut(simbolo).filter(|_| mismo) {
             *n = n.saturating_sub(1);
         }
     }
 
-    /// Las que quedan en un contrato, si se piensa tener órdenes en `contratos`. La salida que no está puesta no las necesita.
+    /// Al crecer N también tienen que seguir cabiendo las órdenes anteriores.
     pub(super) fn quedan(&self, simbolo: &str, contratos: usize) -> Quedan {
         let uno_mas = usize::from(!self.con_orden.contains(simbolo));
         let n = contratos.max(self.con_orden.len() + uno_mas).max(1);
         let umbral = 1e4 / 1.2f64.powi(n as i32 - 1);
+        let (a, c) = ((ABRE * umbral) as u32, (CIERRA * umbral) as u32);
+        let excede = self.ultima_alta > a || self.puestas.values().any(|&n| n > c);
         let van = self.puestas.get(simbolo).copied().unwrap_or(0);
+        let van = if uno_mas > 0 && excede { u32::MAX } else { van };
         Quedan {
-            abrir: ((ABRE * umbral) as u32).saturating_sub(van),
-            cerrar: ((CIERRA * umbral) as u32).saturating_sub(van),
+            abrir: a.saturating_sub(van),
+            cerrar: c.saturating_sub(van),
         }
     }
 }
@@ -176,11 +202,11 @@ mod pruebas {
         }
         let nombres: Vec<String> = (0..60).map(|i| format!("C{i}")).collect();
         let mut c = Cupo::default();
-        c.mira(CICLO_MS, nombres[..10].iter());
+        c.mira(CICLO_MS, 0, nombres[..10].iter());
         for _ in 0..3 {
-            c.puesta("C0");
+            c.reservar("C0", false).unwrap();
         }
-        c.no_cuenta("C0");
+        c.no_cuenta("C0", CICLO_MS);
         // Los que se piensa tener mandan mientras no haya más
         assert_eq!(
             c.quedan("C0", 25),
@@ -196,7 +222,7 @@ mod pruebas {
                 cerrar: 113
             }
         );
-        c.mira(CICLO_MS + 1, nombres[..40].iter());
+        c.mira(CICLO_MS + 1, 0, nombres[..40].iter());
         assert_eq!(
             c.quedan("C0", 25),
             Quedan {
@@ -213,7 +239,7 @@ mod pruebas {
             }
         );
         // Otro ciclo empieza de cero
-        c.mira(2 * CICLO_MS, nombres[..2].iter());
+        c.mira(2 * CICLO_MS, 0, nombres[..2].iter());
         assert_eq!(
             c.quedan("C0", 25),
             Quedan {
