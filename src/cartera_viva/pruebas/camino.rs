@@ -97,6 +97,7 @@ fn camino<'a>(b: &'a Arc<Testnet>, m: &Motor, estado: &'a Path) -> Camino<'a, Te
         envios: JoinSet::new(),
         tramo: None,
         libros: libro(b.ahora()),
+        lectura: (Instant::now(), b.ahora()),
         precio: None,
         origen: Instant::now(),
     }
@@ -433,6 +434,90 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         biased;
         r=vigia=>panic!("vigilar terminó antes del ensayo: {r:?}"),
         _=guion=>{}
+    }
+}
+
+// Sin caducidad para el cierre LIMIT, una reposición dormida cotiza con más de cinco segundos.
+#[test]
+fn caduca_el_precio_del_cierre_pero_no_la_salida_a_mercado() {
+    let limite = Pedido::de_mesa(
+        S,
+        Mandato::Poner {
+            moneda: 0,
+            id: 7,
+            lado: Lado::Venta,
+            cantidad: 0.5,
+            precio: 101.,
+            solo_reduce: true,
+        },
+        Some(reglas_prueba()),
+    )
+    .unwrap();
+    let dato = Some(libro(T)[S]);
+    assert!(limite.puede_salir(T + 4000, T + 5000, dato));
+    assert!(!limite.puede_salir(T + 4000, T + 5001, dato));
+    assert!(Pedido::cierre(S, 0.5, 8, None)
+        .unwrap()
+        .puede_salir(T, T + 5001, None));
+}
+
+// Si un límite viejo inicia la calma de una orden real, el cierre fresco de un ms después no sale.
+#[test]
+fn una_salida_retenida_localmente_no_empieza_la_calma() {
+    let mut m = motor();
+    let c = cuenta(0.75, INICIO);
+    let o = de_bolsa(Mapa::new());
+    let p = paso(&mut m, T, &c, Some(&o)).remove(0);
+    assert!(p.no_abre() && p.precio.is_some());
+    m.respuesta(&p, Ok(Respuesta::SinTurno), 1);
+    assert_eq!(paso(&mut m, T + 1, &c, Some(&o)).len(), 1);
+}
+
+// Sin el control justo antes de enviar, una petición ya preparada sale pasada de hora.
+#[tokio::test(start_paused = true)]
+async fn un_nanosegundo_pasado_el_limite_impide_el_envio_http() {
+    let (b, mut red) = servidor().await;
+    let p = primero(&mut motor());
+    let vence = Instant::now();
+    advance(Duration::from_nanos(1)).await;
+    tokio::select! {
+        r = VENCE_LIBRO.scope(vence, b.orden(&p)) => assert_eq!(r, Ok(Respuesta::SinTurno)),
+        _ = red.recv() => panic!("la cotización ya había caducado"),
+    }
+}
+
+// Sin volver a mirar ALTO tras guardar, o sin el reloj monotónico, el POST llega a la red.
+#[tokio::test(start_paused = true)]
+async fn el_disco_no_prolonga_el_libro_ni_el_permiso_de_abrir() {
+    for alto in [false, true] {
+        let (b, mut red) = servidor().await;
+        let b = Arc::new(b);
+        let estado = ruta(if alto {
+            "alto-al-guardar"
+        } else {
+            "reloj-corregido"
+        });
+        let mut m = motor();
+        let mut c = camino(&b, &m, &estado);
+        let alta = primero(&mut m);
+        let t = b.ahora();
+        if alto {
+            c.config.alto = &estado; // aparece justo cuando se escribe el diario
+        } else {
+            advance(Duration::from_secs(5) + Duration::from_nanos(1)).await;
+            b.origen_utc.fetch_sub(5000, Relaxed);
+            assert_eq!(b.ahora(), t);
+        }
+        c.mandar(&mut m, vec![alta], t).await;
+        tokio::select! {
+            r = c.envios.join_next() => {
+                let (p, respuesta, _) = r.unwrap().unwrap();
+                assert_eq!(respuesta, Ok(Respuesta::SinTurno));
+                m.respuesta(&p, respuesta, 6000);
+                assert!(m.registro.pendientes.is_empty());
+            }
+            _ = red.recv() => panic!("alta fuera de plazo"),
+        }
     }
 }
 

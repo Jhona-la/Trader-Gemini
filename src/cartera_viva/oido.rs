@@ -1,8 +1,8 @@
 //! Lo que Binance cuenta sin que se le pregunte: cada segundo, lo que vale la acción de cada contrato de bolsa; cada trato, en
 //! cuanto se hace, y cada cinco segundos, su libro. Decidir con esto no gasta cupo, y así se puede decidir cada segundo.
 //!
-//! Un contrato que no cambia no manda nada: lo último que dijo sigue valiendo mientras su conexión hable. Al abrirse una se
-//! pregunta una vez por todo, y si alguna se calla o se corta, se vuelve a preguntar como siempre hasta que hablen las dos.
+//! La señal conserva lo que no cambia mientras hable su conexión. Para ejecutar, cada contrato
+//! conserva la hora de su propio libro. Al caducar se vuelve a pedir la foto por red.
 use super::abierta::Mirada;
 use super::*;
 use execution_engine::reconexion_ws::{espera_pedida_por_error, EsperaReconexion};
@@ -50,7 +50,7 @@ type Cambio = (Instant, String, f64, f64, (f64, f64));
 struct Oido {
     cambios: Mutex<Option<mpsc::Sender<Cambio>>>,
     fichas: Mapa<Ficha>,
-    locales: Option<Mutex<Mapa<(u64, Value)>>>,
+    locales: Option<Mutex<Mapa<(u64, Instant, Value)>>>,
     origen: Instant,
     /// Cuándo habló cada ruta por última vez, en milisegundos desde `origen`. Cero, si está cortada.
     hablan: [AtomicU64; 2],
@@ -126,9 +126,9 @@ impl Oido {
                 return false;
             }
             let mut m = abre(m);
-            if m.get(s).is_none_or(|(previo, _)| u > *previo) {
+            if m.get(s).is_none_or(|(previo, ..)| u > *previo) {
                 let fila = serde_json::json!({"symbol":s,"bidPrice":v["b"],"askPrice":v["a"]});
-                m.insert(s.into(), (u, fila));
+                m.insert(s.into(), (u, llego, fila));
                 self.hablan[ruta].store(self.hora(), Relaxed);
             }
             return true;
@@ -329,7 +329,7 @@ impl Canal {
         }
     }
 
-    pub(super) fn libros(&self, red: Option<&Value>) -> Option<Value> {
+    pub(super) fn libros(&self, red: Option<(&Value, Instant)>) -> Option<Value> {
         let locales = abre(&self.locales);
         let o = &locales.as_ref()?.0;
         let mut m = abre(o.locales.as_ref()?);
@@ -338,14 +338,34 @@ impl Canal {
             m.clear();
             return None;
         }
-        for f in red.and_then(Value::as_array).into_iter().flatten() {
-            let s = f["symbol"].as_str()?;
-            if o.fichas.contains_key(s) {
-                m.entry(s.into()).or_insert_with(|| (0, f.clone()));
+        if let Some((datos, inicio)) = red {
+            for f in datos.as_array()? {
+                let s = f["symbol"].as_str()?;
+                if o.fichas.contains_key(s) {
+                    let fila = m.entry(s.into()).or_insert_with(|| (0, inicio, f.clone()));
+                    // Un aviso posterior a la petición prevalece sobre su respuesta.
+                    if fila.1 < inicio {
+                        (fila.1, fila.2) = (inicio, f.clone());
+                    }
+                }
             }
         }
-        (m.len() == o.fichas.len())
-            .then(|| Value::Array(m.values().map(|(_, f)| f.clone()).collect()))
+        (m.len() == o.fichas.len()).then_some(())?;
+        let ahora = Instant::now();
+        let mut filas = Vec::with_capacity(m.len());
+        for (_, cuando, dato) in m.values() {
+            let edad = ahora
+                .saturating_duration_since(*cuando)
+                .as_nanos()
+                .div_ceil(1_000_000) as u64;
+            if edad >= COTIZACION_VIEJA_MS {
+                return None;
+            }
+            let mut fila = dato.clone();
+            fila["edad_local_ms"] = edad.into();
+            filas.push(fila);
+        }
+        Some(Value::Array(filas))
     }
 
     pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
@@ -817,6 +837,17 @@ mod pruebas {
         assert_eq!((libros[T].compra, libros[T].venta), (401.0, 401.2));
         assert_eq!(libros["QUIETOUSDT"].compra, 7.0);
         assert!(canal.mirada().is_none(), "no es el libro de la señal real");
+        // Sin la hora por contrato, TSLA renovaría también el libro quieto.
+        tokio::time::advance(Duration::from_millis(4_900)).await;
+        assert!(o.recibe(1, &v.replace("400900217", "400900218")));
+        let foto = leer_libros(&canal.libros(None).unwrap(), 10_000).unwrap();
+        assert_eq!(foto["QUIETOUSDT"].hora_ms, 5_100);
+        assert_eq!(foto[T].hora_ms, 10_000);
+        tokio::time::advance(Duration::from_millis(101)).await;
+        assert!(
+            canal.libros(None).is_none(),
+            "el otro contrato no rejuvenece"
+        );
         tokio::time::advance(Duration::from_secs(10)).await;
         responder();
         assert_eq!(bolsa.datos(Dato::Libros).await.unwrap(), de_red);

@@ -1480,7 +1480,7 @@ fn leer_libros(datos: &Value, hora_ms: u64) -> Resultado<Mapa<Cotizacion>> {
             let c = Cotizacion {
                 compra,
                 venta,
-                hora_ms,
+                hora_ms: hora_ms.saturating_sub(v["edad_local_ms"].as_u64().unwrap_or(0)),
             };
             if libros.insert(simbolo(v)?.into(), c).is_some() {
                 return Err("libro duplicado".into());
@@ -1854,15 +1854,18 @@ impl Pedido {
     }
 
     fn puede_salir(&self, decision: u64, ahora: u64, libro: Option<Cotizacion>) -> bool {
-        // La escritura duradera o una suspensión pudieron consumir la vigencia de la cotización.
-        self.no_abre()
-            || (ahora >= decision
-                && ahora <= self.vence
-                && corte(ahora) == corte(decision)
-                && dia_utc(ahora) == dia_utc(decision)
-                && libro.is_some_and(|c| {
-                    c.hora_ms <= ahora && ahora - c.hora_ms <= COTIZACION_VIEJA_MS
-                }))
+        // GET, DELETE y liquidaciones a mercado no consumen una cotización.
+        if self.no_abre() && self.precio.is_none() {
+            return true;
+        }
+        let fresco =
+            libro.is_some_and(|c| c.hora_ms <= ahora && ahora - c.hora_ms <= COTIZACION_VIEJA_MS);
+        fresco
+            && ahora >= decision
+            && (self.no_abre()
+                || ahora <= self.vence
+                    && corte(ahora) == corte(decision)
+                    && dia_utc(ahora) == dia_utc(decision))
     }
 
     fn seguimiento(s: &str, id: u64, quitar: bool) -> Self {
@@ -2518,6 +2521,19 @@ impl Testnet {
                 return Err(e);
             }
         };
+        // También puede vencer preparando la petición. Devolver el turno si no llegó a salir.
+        if p.ruta == ORDEN
+            && VENCE_LIBRO
+                .try_with(|t| Instant::now() > *t)
+                .unwrap_or(false)
+        {
+            self.presupuesto(p.origen())?.puerta.cerrar(
+                reserva,
+                Desenlace::NoSalio,
+                self.transcurrido(),
+            );
+            return Ok(None);
+        }
         let _ = RED.try_with(|r| *r.borrow_mut()[2].get_or_insert_with(Instant::now));
         let respuesta = envio.send().await;
         {
@@ -2736,6 +2752,7 @@ impl Bolsa for Testnet {
             self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
             return Ok(v);
         }
+        let pedido = Instant::now();
         let inicio = self.transcurrido();
         let texto = self.leer(Peticion::publica(dato)).await?;
         let mut v: Value =
@@ -2768,7 +2785,7 @@ impl Bolsa for Testnet {
             }
             self.en_usdc()?.catalogo(&mut v)?;
         } else if matches!(dato, Dato::Libros) {
-            let _ = canal.and_then(|c| c.libros(Some(&v)));
+            let _ = canal.and_then(|c| c.libros(Some((&v, pedido))));
             self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
         }
         Ok(v)
@@ -3236,7 +3253,11 @@ impl Motor {
         {
             oido::abre(&self.comun).cupo.no_cuenta(&p.simbolo, v.turno);
         }
-        if corregida {
+        if corregida
+            || p.no_abre()
+                && matches!(p.metodo, Metodo::Post | Metodo::Put)
+                && respuesta == Ok(Respuesta::SinTurno)
+        {
             (v.cambio, v.propuesto) = (None, None);
             if let Some(r) = &mut self.ronda {
                 if let Ok(i) = r.nombres.binary_search(&p.simbolo) {
@@ -4165,6 +4186,7 @@ async fn despedir<B: Bolsa>(b: &B) -> Resultado<Option<String>> {
 type Calculo = (Memoria, Resultado<Objetivo>);
 type Marcas = [Option<Instant>; 5];
 tokio::task_local!(static RED: std::cell::RefCell<Marcas>);
+tokio::task_local!(static VENCE_LIBRO: Instant);
 
 fn resumen(viajes: &mut Vec<Marcas>) -> String {
     let mut texto = format!("n={} nuevas=N/D mediana/peor_us", viajes.len());
@@ -4193,6 +4215,8 @@ struct Camino<'a, B> {
     envios: JoinSet<(Pedido, Resultado<Respuesta>, Marcas)>,
     tramo: Option<apunte::Tramo>,
     libros: Mapa<Cotizacion>,
+    // Inicio monotónico y UTC de la lectura que alimenta también las reposiciones.
+    lectura: (Instant, u64),
     precio: Option<Instant>,
     origen: Instant,
 }
@@ -4220,6 +4244,7 @@ async fn vigilar<B: Bolsa>(
         envios: JoinSet::new(),
         tramo: None,
         libros: Mapa::new(),
+        lectura: (origen, b.ahora()),
         precio: None,
         origen,
     };
@@ -4303,6 +4328,7 @@ async fn vigilar<B: Bolsa>(
                         .is_some_and(|v| v.en_vuelo && v.quitar && v.envio == p.envio);
                 if respuesta == Ok(Respuesta::Corregida) {
                     reloj.maximo = b.ahora();
+                    camino.libros.clear();
                 }
                 motor.contrastar_cuenta |= privado.is_some() && motor.ronda.is_none();
                 marcas[4] = Some(Instant::now());
@@ -4321,7 +4347,8 @@ async fn vigilar<B: Bolsa>(
         };
     }
     macro_rules! esperar {
-        ($f:expr) => {{
+        ($f:expr) => { esperar!(false, $f) };
+        ($reponer:expr, $f:expr) => {{
             let mut tarea = std::pin::pin!($f);
             loop {
                 let Some(i) = (tokio::select! {
@@ -4334,8 +4361,11 @@ async fn vigilar<B: Bolsa>(
                 let mut lineas = vec![i];
                 while let Ok(v) = avisos.try_recv() { lineas.extend(motor.aviso(prefijo, &v).flatten()); }
                 while let Some(fin) = camino.envios.try_join_next() { lineas.extend(acuse!(fin)); }
+                // Durante una lectura se recogen todos los acuses. La decisión usará la foto nueva.
+                if !$reponer { continue; }
                 let (t, d) = (b.ahora(), &motor.registro.diario);
-                if !objetivo.as_ref().is_some_and(|o| o.vale(t) && o.abre(t)) { continue }
+                if !objetivo.as_ref().is_some_and(|o| o.vale(t) && o.abre(t) && !o.toca(t)) { continue }
+                if t < reloj.maximo || Instant::now() >= revisar || Instant::now() >= sincronizar { continue }
                 if !hora_valida || !catalogo_valido || !iniciada || !motor.ronda.as_ref().is_some_and(|r| r.vigente(t, &reglas))
                     || d.frenada || d.liquidando || d.dia != Some(dia_utc(t)) || motor.contrastar_cuenta
                     || motor.revisar_abiertas() || config.alto.exists() || config.hasta.is_some_and(|h| t >= h)
@@ -4368,7 +4398,7 @@ async fn vigilar<B: Bolsa>(
                 None => None,
             }
         };
-        let (tic, por_el_precio) = esperar!(async {
+        let (tic, por_el_precio) = esperar!(true, async {
             tokio::select! {
                 biased;
                 t = pulso.tick() => (t, false),
@@ -4509,6 +4539,7 @@ async fn vigilar<B: Bolsa>(
 
         let leer_libro =
             objetivo.as_ref().is_some_and(|o| !o.pesos.is_empty()) || motor.ronda.is_some();
+        let pedido_libros = Instant::now();
         let inicio = b.ahora();
         // Sin poder leer la cuenta no se va a decidir nada: no se piden precios para tirarlos
         let toca = !motor.contrastar_cuenta
@@ -4690,6 +4721,7 @@ async fn vigilar<B: Bolsa>(
         motor.renovar(&b, ahora, fin);
         #[cfg(test)]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
+        camino.lectura = (pedido_libros, inicio);
         camino.libros = libros;
         camino.mandar(&mut motor, pedidos, ahora).await;
         let d = &motor.registro.diario;
@@ -4748,6 +4780,12 @@ impl<B: Bolsa> Camino<'_, B> {
     async fn mandar(&mut self, motor: &mut Motor, pedidos: Vec<Pedido>, ahora: u64) {
         let decision = Instant::now();
         let (cierres, altas): (Vec<_>, Vec<_>) = pedidos.into_iter().partition(Pedido::no_abre);
+        let (pedido, inicio) = self.lectura;
+        let bolsa_horaria = motor.ronda.as_ref().is_some_and(|r| r.bolsa);
+        let hasta = self
+            .config
+            .hasta
+            .map(|h| h.saturating_sub(self.config.recoge * MINUTO_MS));
         let mut lanzar = |p: Pedido| {
             if let (Some(t), Some(_)) = (&mut self.tramo, p.esperado) {
                 t.pide(&p.simbolo);
@@ -4755,9 +4793,26 @@ impl<B: Bolsa> Camino<'_, B> {
             let bolsa = Arc::clone(self.b);
             let libro = self.libros.get(&p.simbolo).copied();
             let marcas = [self.precio, Some(decision), None, None, None];
+            let alto = (!p.no_abre()).then(|| self.config.alto.to_owned());
             self.envios.spawn(RED.scope(marcas.into(), async move {
-                let respuesta = if p.puede_salir(ahora, bolsa.ahora(), libro) {
+                let parado = alto.is_some_and(|ruta| ruta.exists());
+                let t = bolsa.ahora();
+                let vigente = p.no_abre()
+                    || !parado
+                        && hasta.is_none_or(|h| t < h)
+                        && (!bolsa_horaria || t / MINUTO_MS == ahora / MINUTO_MS);
+                // UTC puede retroceder durante la escritura del diario.
+                let vence = libro.and_then(|c| {
+                    let resto =
+                        COTIZACION_VIEJA_MS.checked_sub(inicio.saturating_sub(c.hora_ms))?;
+                    Some(pedido + Duration::from_millis(resto))
+                });
+                let respuesta = if !vigente || !p.puede_salir(ahora, t, libro) {
+                    Ok(Respuesta::SinTurno)
+                } else if p.no_abre() && p.precio.is_none() {
                     bolsa.orden(&p).await
+                } else if let Some(fin) = vence.filter(|fin| Instant::now() <= *fin) {
+                    VENCE_LIBRO.scope(fin, bolsa.orden(&p)).await
                 } else {
                     Ok(Respuesta::SinTurno)
                 };
