@@ -25,6 +25,8 @@
 //! rato, y `columnas` en eje.json lo dice: ahí una orden se llena sólo si se ha operado más allá de su precio, y no cuenta
 //! lo del segundo en que llegó. Con siete trae también lo vendido y lo comprado cruzando en ese segundo, en unidades: con
 //! TG_SIMULA_PARTE=0.3 una orden sólo se lleva esa parte, y lo que falte espera. Sirve para saber cuánto dinero cabe.
+//! Si además hay tratos/HORA.bin, filas de f32 [segundo, moneda, precio, cantidad, negativa si cruzó quien vendía] en ese
+//! orden, la parte es de lo que pasó de largo de su precio, y no de todo lo de ese segundo.
 //!
 //! Con cola/HORA.zip de ticks_a_simula.py se reproducen el libro y los tratos al ms. Un hueco impide
 //! ejecutar. TG_SIMULA_PARTE mantiene el reparto de las siete columnas.
@@ -185,6 +187,8 @@ struct Estado {
     libro: Option<Vec<f32>>,
     /// El índice de cada segundo de esa hora, si se grabó.
     indice: Option<Vec<f32>>,
+    /// A qué precios se negoció en cada segundo, si se sabe.
+    pasan: Option<Vec<f32>>,
     suma: Suma,
     /// Como los enseña `userTrades`: milisegundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
@@ -617,6 +621,7 @@ impl Grabada {
                 hora: if con_cola { u64::MAX } else { 0 },
                 libro: None,
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: Vec::new(),
             }),
@@ -722,6 +727,7 @@ impl Grabada {
                     );
                 }
                 e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
+                e.pasan = lee(self.carpeta.join(format!("tratos/{hora}.bin")));
                 if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
                     let n = self.propias * self.columnas;
                     let paso = 3_600_000 / (libro.len() / n) as u64;
@@ -755,6 +761,10 @@ impl Grabada {
             if e.cola.is_some() {
                 continue;
             }
+            let suyos = e.pasan.as_ref().map(|t| {
+                let (t, u) = (t.as_chunks::<4>().0, (e.segundo % 3600) as f32);
+                &t[t.partition_point(|x| x[0] < u)..t.partition_point(|x| x[0] <= u)]
+            });
             let llegan: Vec<(u64, f64)> = (e.ordenes.iter_mut())
                 .filter(|(_, o)| {
                     let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
@@ -777,7 +787,19 @@ impl Grabada {
                             "LOT_SIZE",
                             "stepSize",
                         );
-                        let suyo = f64::from(foto[self.de[o.moneda] * n + k]) * parte;
+                        let i = self.de[o.moneda];
+                        let pasa = |x: &&[f32; 4]| {
+                            let (precio, suyo) = (f64::from(x[2]), o.precio.unwrap());
+                            x[1] as usize == i
+                                && match o.lado {
+                                    Lado::Compra => x[3] < 0.0 && precio < suyo * (1.0 - 1e-7),
+                                    Lado::Venta => x[3] > 0.0 && precio > suyo * (1.0 + 1e-7),
+                                }
+                        };
+                        let hay = suyos.map_or(f64::from(foto[i * n + k]), |t| {
+                            t.iter().filter(pasa).map(|x| f64::from(x[3].abs())).sum()
+                        });
+                        let suyo = hay * parte;
                         let suyo = suyo - o.gasta_ajeno(unidades(suyo.max(0.0))) as f64 / 1e8;
                         ((suyo / lote).floor() * lote).max(0.0)
                     });
@@ -1628,6 +1650,7 @@ pub(super) mod pruebas_cola {
                 // Extremos que llenarían las órdenes si entrara el modo antiguo.
                 libro: Some(vec![100.0, 103.0, 100.0, 90.0, 110.0]),
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: vec![],
             }),
@@ -2227,11 +2250,23 @@ pub(super) mod pruebas_cola {
 
     #[tokio::test(start_paused = true)]
     async fn sin_cola_tres_cinco_siete_y_parte() {
-        for (n, parte, llenado) in [
-            (3, None, 4.0),
-            (5, None, 4.0),
-            (7, None, 4.0),
-            (7, Some(0.5), 1.0),
+        // De las 2,125 que se vendieron en ese segundo, por debajo de 100 sólo 0,6. Las de antes, las de otro y las compras no
+        // cuentan
+        let tratos = [
+            [1.0, 0.0, 99.0, -9.0],
+            [2.0, 0.0, 99.0, -0.4],
+            [2.0, 0.0, 99.5, -0.2],
+            [2.0, 0.0, 99.5, 9.0],
+            [2.0, 0.0, 100.0, -1.525],
+            [2.0, 1.0, 99.0, -9.0],
+            [3.0, 0.0, 99.0, -9.0],
+        ];
+        for (n, parte, tratos, llenado) in [
+            (3, None, None, 4.0),
+            (5, None, None, 4.0),
+            (7, None, None, 4.0),
+            (7, Some(0.5), None, 1.0),
+            (7, Some(0.5), Some(tratos.as_flattened().to_vec()), 0.3),
         ] {
             let mut b = bolsa(&[]);
             b.columnas = n;
@@ -2242,6 +2277,7 @@ pub(super) mod pruebas_cola {
             {
                 let e = b.estado.get_mut().unwrap();
                 e.cola = None;
+                e.pasan = tratos;
                 e.libro = Some([100.0, 103.0, 100.0, 99.0, 104.0, 2.125, 0.0][..n].to_vec());
             }
             b.orden(&pide(1, Compra, 100.0, 4.0)).await.unwrap();
@@ -2305,6 +2341,7 @@ mod pruebas_movimiento {
                 hora: 0,
                 libro: Some(vec![100.0, 101.0, 100.0, 100.0, 101.0]),
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: vec![],
             }),
