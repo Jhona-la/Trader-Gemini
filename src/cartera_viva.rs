@@ -3374,10 +3374,11 @@ impl Motor {
     ) -> Resultado<Vec<Pedido>> {
         let mut altas = Vec::new();
         let mut comun = oido::abre(&self.comun);
-        if self.ronda.as_ref().and_then(|r| r.contratos).is_none() {
-            let vivas = self.registro.pendientes.values();
-            comun.cupo.mira(ahora, self.indice, vivas);
-        }
+        // El que lleva una parada también tiene una orden puesta, aunque ahora no haya ronda.
+        let con_parada = |a: &parada::Seguro| self.protege && !a.vivas.is_empty();
+        let paradas = (self.registro.diario.seguros.iter()).filter(|(_, a)| con_parada(a));
+        let vivas = (self.registro.pendientes.values()).chain(paradas.map(|(s, _)| s));
+        comun.cupo.mira(ahora, self.indice, vivas);
         if let Some(r) = &mut self.ronda {
             if self
                 .registro
@@ -3389,12 +3390,6 @@ impl Motor {
             }
             let seguros = &self.registro.diario.seguros;
             if let Some(n) = r.contratos {
-                let normal = self.registro.pendientes.values();
-                // El que lleva una parada también tiene una orden puesta.
-                let con_parada = |a: &parada::Seguro| self.protege && !a.vivas.is_empty();
-                let paradas = seguros.iter().filter(|(_, a)| con_parada(a));
-                let vivas = normal.chain(paradas.map(|(s, _)| s));
-                comun.cupo.mira(ahora, self.indice, vivas);
                 let quedan = |s: &String| comun.cupo.quedan(s, n);
                 r.mesa.quedan(r.nombres.iter().map(quedan).collect());
             }

@@ -520,3 +520,17 @@ fn una_lista_de_abiertas_vieja_no_resucita_lo_resuelto() {
     m.confirmar(&vieja, T).unwrap();
     assert!(m.ronda.is_none() && m.registro.pendientes == vieja);
 }
+
+// 8. Poner «if self.ronda...is_none()» sin las paradas en gestionar deja la cuenta de contratos en cero.
+#[test]
+fn las_paradas_cuentan_en_el_cupo_aunque_no_haya_ronda() {
+    let mut m = motor();
+    m.protege = true;
+    for i in 0..40 {
+        let mut a = parada::Seguro::default();
+        a.vivas.insert(format!("p{i}"), (-90.0, T));
+        m.registro.diario.seguros.insert(format!("B{i:02}USDT"), a);
+    }
+    m.gestionar(T, &libro(T), false, None).unwrap();
+    assert_eq!(oido::abre(&m.comun).cupo.vivas[0].len(), 40);
+}
