@@ -383,10 +383,11 @@ mod pruebas {
     }
 
     /// La bolsa real de mentira: cada contrato anda a su aire y su acción va con él, hasta que en `salta` la del tres sube un uno
-    /// por ciento y la del cuatro baja otro tanto, y ellos no se enteran.
+    /// por ciento y la del cuatro baja otro tanto, y así hasta que saltan `cuantos`, y ellos no se enteran.
     struct Feria {
         ahora: AtomicU64,
         salta: AtomicU64,
+        cuantos: usize,
         /// De cuántos minutos fue cada petición, y si era del índice.
         pedidos: Mutex<Vec<(String, usize, bool)>>,
         roto: Option<usize>,
@@ -403,6 +404,7 @@ mod pruebas {
             Self {
                 ahora: AtomicU64::new(ahora),
                 salta: AtomicU64::new(u64::MAX),
+                cuantos: 2,
                 pedidos: Mutex::default(),
                 roto: None,
             }
@@ -410,10 +412,10 @@ mod pruebas {
 
         fn accion(&self, i: usize, t: u64) -> f64 {
             let salta = t >= self.salta.load(Ordering::Relaxed);
-            let cuanto = match i {
-                3 if salta => 1.01,
-                4 if salta => 0.99,
-                _ => 1.0,
+            let cuanto = match (3..3 + self.cuantos).contains(&i) && salta {
+                true if i % 2 == 1 => 1.01,
+                true => 0.99,
+                false => 1.0,
             };
             precio(i, t) * cuanto
         }
@@ -757,13 +759,13 @@ mod pruebas {
         assert!(p
             .iter()
             .all(|(_, x)| x.abs() <= 0.56 / 7.0 + 1e-12 && x.abs() != 0.05));
-        // Ya se llevan esos dos, y uno que no promete nada
-        let precio = |s: &str| o.pesos[s].1;
+        // Ya se llevan esos dos, enteros, y uno que no promete nada
+        let suyo = |s: &str| o.pesos[s].0 * 7e5 / o.pesos[s].1;
         let lleva = Cuenta {
             posiciones: Mapa::from([
-                ("C03USDT".to_string(), 2e4 / precio("C03USDT")),
-                ("C04USDT".to_string(), -2e4 / precio("C04USDT")),
-                ("C07USDT".to_string(), 2e4 / precio("C07USDT")),
+                ("C03USDT".to_string(), suyo("C03USDT")),
+                ("C04USDT".to_string(), suyo("C04USDT")),
+                ("C07USDT".to_string(), 2e4 / o.pesos["C07USDT"].1),
             ]),
             ..de_sobra()
         };
@@ -785,7 +787,7 @@ mod pruebas {
                     "{:?}",
                     q.gana
                 );
-                assert!((q.pesos["C03USDT"].0 - 2e4 / 7e5).abs() < 1e-3);
+                assert!((q.pesos["C03USDT"].0 - o.pesos["C03USDT"].0).abs() < 1e-3);
             }
         }
         assert!(memoria.desde.len() == 3 && memoria.desde.values().all(|(_, t)| *t > desde));
@@ -802,6 +804,58 @@ mod pruebas {
             memoria.desde,
             Mapa::from([("C03USDT".to_string(), (false, b.ahora()))])
         );
+    }
+
+    /// Se llenó un trozo y sigue prometiendo como para entrar: se pide lo que falta, y ese minuto no espera a venderse. El caso
+    /// que debe fallar: pedir menos de una orden, que Binance no admite, y quedarse sin la salida.
+    #[tokio::test]
+    async fn el_que_se_lleno_a_medias_se_completa_y_si_no_da_para_una_orden_espera_a_venderse() {
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let mut memoria = Memoria::default();
+        let ajustes = Ajustes {
+            veces: 7.0,
+            en_uno: Some(0.56),
+            ..con_semana()
+        };
+        let o = calcular(
+            &b,
+            &reglas,
+            T - HORA_MS,
+            &ajustes,
+            &de_sobra(),
+            &mut memoria,
+        )
+        .await;
+        let o = o.unwrap();
+        b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+        b.pasa(1);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        // Los dólares que se quieren del tres llevando esos, y si espera a venderlos
+        let mut quiere = |patrimonio: f64, lleva: f64| {
+            let c = Cuenta {
+                patrimonio,
+                posiciones: Mapa::from([("C03USDT".into(), lleva / mirada.precios["C03USDT"])]),
+                ..Default::default()
+            };
+            let v = o.vivo.as_ref().unwrap();
+            let q = v.pesos(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            let q = q.unwrap();
+            let espera = q.gana.contains_key("C03USDT");
+            (q.pesos["C03USDT"].0 * 7.0 * patrimonio, espera)
+        };
+        let suyo = quiere(1_000.0, 0.0).0;
+        assert!((100.0..=560.0).contains(&suyo), "{suyo}");
+        for (parte, queda) in [(0.3, 1.0), (0.7, 1.0), (0.8, 0.8), (1.0, 1.0)] {
+            let (hay, espera) = quiere(1_000.0, parte * suyo);
+            assert!((hay / suyo - queda).abs() < 1e-9, "{parte} {hay} {suyo}");
+            assert_eq!(espera, parte > 0.75, "{parte}");
+        }
+        // Con una cuenta en la que lo suyo son dieciséis dólares faltan cuatro y medio: no da para una orden de cinco
+        let poca = 16.0 / suyo * 1_000.0;
+        let (hay, espera) = quiere(poca, 11.5);
+        assert!((hay - 11.5).abs() < 1e-9 && espera, "{hay}");
+        assert!(!quiere(poca, 8.0).1);
     }
 
     /// Con seis mil dólares, cada contrato lleva lo que se diga en dólares y no siete mil. El caso que debe fallar: que el tope
@@ -842,6 +896,33 @@ mod pruebas {
         let poco = mayor(50.0, None).await;
         assert!((10.0..100.0).contains(&poco), "{poco}");
         assert_eq!(mayor(50.0, Some(100.0)).await, poco);
+    }
+
+    /// El caso que debe fallar: que las órdenes de cien dólares no cuenten como órdenes en una cuenta grande, y las tengan más
+    /// contratos de los que deja Binance. Lo vio la lectura del paquete 58.
+    #[tokio::test]
+    async fn con_tope_en_dolares_tampoco_tienen_orden_mas_contratos_de_los_dichos() {
+        let b = Feria {
+            cuantos: 14,
+            ..Feria::nueva(T + 300)
+        };
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (cuenta, mut memoria) = (de_sobra(), Memoria::default());
+        let ajustes = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            pierde: 0.18,
+            dolares: Some(100.0),
+            contratos: Some(10),
+            ..con_semana()
+        };
+        let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria).await;
+        let mut o = o.unwrap();
+        b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+        b.pasa(1);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+        assert_eq!(puestos(&o).len(), 10);
     }
 
     #[tokio::test]

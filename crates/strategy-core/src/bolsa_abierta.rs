@@ -38,6 +38,8 @@ const REVUELTO: usize = 120;
 /// Lo que se lleva espera en el libro a venderse cuando el precio haya hecho estas veces lo que se esperaba, y estos puntos
 /// básicos más.
 const GANA: [f64; 2] = [2.0, 10.0];
+/// Lo que tiene que faltar de lo suyo, en partes de ello, para completar el que se llenó a medias.
+const A_MEDIAS: f64 = 0.25;
 /// Lo que se aguanta uno que ya no promete nada, en milisegundos.
 pub const AGUANTA_MS: u64 = 60 * MINUTO_MS;
 /// El que en una hora se ha movido más de tantas veces lo suyo no se abre durante estos minutos: es una noticia, y el contrato
@@ -603,13 +605,15 @@ impl Dia {
         reparto.topes(self.series, &self.contratos)
     }
 
-    /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva no se toca: espera en el libro a venderse
-    /// con ganancia, y sale si la nota va en contra o si, pasada una hora, ya no va a favor. El sitio que queda es para el que
+    /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva espera en el libro a venderse con ganancia,
+    /// y sale si la nota va en contra o si, pasada una hora, ya no va a favor. Al que se llenó a medias y promete como para
+    /// entrar se le pide lo que falta, como una entrada más: trae a la vez el peso nuevo y a cuánto se vendería si al final no
+    /// se pide (PREREGISTRO_COMPLETAR_LO_LLENADO_A_MEDIAS.md). El sitio que queda es para el que
     /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. No
     /// entra el que inclinaría la cartera más de la cuenta si sólo se llenaran las entradas de su lado, ni el que acaba de tener
     /// una noticia. No es un tope de lo inclinada que puede quedar: si además salen a la vez los del otro lado, se inclina más.
     /// Contarlos se probó y no pasó: PREREGISTRO_EL_FRENO_CONTANDO_LAS_SALIDAS.md. `viejos`, los que se llevan desde hace una hora. `llega`, si su tope da para su orden más
-    /// pequeña. Devuelve también los que entran, del que más promete al que menos. Reglas y exámenes:
+    /// pequeña. Devuelve también los que entran o se completan, del que más promete al que menos. Reglas y exámenes:
     /// PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md y PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md (26 dic 2026).
     pub fn pesos_por_riesgo(
         &self,
@@ -626,6 +630,7 @@ impl Dia {
             return None;
         }
         let abre = !negocia(ahora_ms);
+        let entra = |c: &Contado| abre && llega[c.i] && c.mueve < GRANDE;
         let nada = |peso| Quiero { peso, gana: 0.0 };
         let mut salida = vec![nada(f64::NAN); self.series];
         let mut entran = Vec::new();
@@ -641,8 +646,13 @@ impl Dia {
                             gana: (GANA[0] * a_favor.max(0.0) + GANA[1]) * 1e-4,
                         };
                     }
+                    let suyo = reparto.tope(c);
+                    let falta = suyo - hay.abs();
+                    if entra(c) && a_favor > ENTRA && falta >= A_MEDIAS * suyo {
+                        entran.push((a_favor / c.desvio, hay.signum() * falta, c));
+                    }
                 }
-                Nota::Puntos(x) if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA => {
+                Nota::Puntos(x) if entra(c) && x.abs() > ENTRA => {
                     entran.push((x.abs() / c.desvio, x.signum() * reparto.tope(c), c));
                 }
                 // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo
@@ -677,7 +687,7 @@ impl Dia {
             {
                 continue;
             }
-            salida[c.i].peso = peso;
+            salida[c.i].peso = lleva[c.i] + peso;
             orden.push(c.i);
             queda -= peso.abs();
             *va = iria;
@@ -939,6 +949,58 @@ mod pruebas {
                 assert!((q.gana * 1e4 - gana).abs() < 1e-9, "{nota:?} {}", q.gana);
             }
         }
+    }
+
+    /// El caso que debe fallar: añadir a uno que ya no promete, o fuera de hora, o del que no se sabe nada.
+    #[test]
+    fn el_que_se_lleno_a_medias_se_completa_mientras_prometa_como_para_entrar() {
+        let casos = [
+            // Nota, lo que lleva y lo que debe llevar, en partes de lo suyo
+            (Nota::Puntos(8.0), 0.3, 1.0),
+            (Nota::Puntos(-8.0), -0.3, -1.0),
+            (Nota::Puntos(8.0), 0.76, 0.76),
+            (Nota::Puntos(5.9), 0.3, 0.3),
+            (Nota::Puntos(-8.0), 0.3, 0.0),
+            (Nota::NoSeSabe, 0.3, 0.3),
+            (Nota::Noticia(80.0, 9), 0.3, 0.3),
+        ];
+        let mut notas = puntos(&[0.0; N]);
+        let mut lleva = [0.0; N];
+        for (i, (nota, hay, _)) in casos.into_iter().enumerate() {
+            (notas[i], lleva[i]) = (nota, hay * SUYO);
+        }
+        let mut d = sueltos();
+        let con = |d: &Dia, ahora, llega: &[bool], lleva: &[f64]| {
+            // Aunque lleve más de una hora
+            d.pesos_por_riesgo(&notas, ahora, lleva, llega, &[true; N], &REPARTO)
+                .unwrap()
+        };
+        let (q, orden) = con(&d, T, &[true; N], &lleva);
+        assert_eq!(orden, [0, 1]);
+        for (q, (nota, hay, debe)) in q.iter().zip(casos) {
+            assert!(
+                (q.peso / SUYO - debe).abs() < 1e-12,
+                "{nota:?} {hay}: {}",
+                q.peso
+            );
+            // Si al final no se pide, sigue esperando a venderse
+            assert_eq!(q.gana > 0.0, debe != 0.0);
+        }
+        // Mientras Nueva York negocia, si no llega a su orden más pequeña o si es de los grandes, se queda como está
+        let queda = |(q, orden): (Vec<Quiero>, Vec<usize>)| {
+            assert!(orden.is_empty() && q[0].peso == lleva[0] && q[0].gana > 0.0);
+        };
+        queda(con(&d, T + 14 * 60 * MINUTO_MS, &[true; N], &lleva));
+        queda(con(&d, T, &[false; N], &lleva));
+        d.contratos.iter_mut().for_each(|c| c.mueve = GRANDE);
+        queda(con(&d, T, &[true; N], &lleva));
+        d.contratos.iter_mut().for_each(|c| c.mueve = 1e6);
+        // Lo que se añade gasta sitio como lo demás
+        let sitio = 1.0 - 0.5 * SUYO - lleva.iter().map(|l| l.abs()).sum::<f64>();
+        (lleva[10], lleva[11]) = (sitio / 2.0, -sitio / 2.0);
+        let (q, orden) = con(&d, T, &[true; N], &lleva);
+        let suma: f64 = q.iter().map(|q| q.peso.abs()).sum();
+        assert!(orden == [0] && suma <= 1.0 + 1e-12, "{orden:?} {suma}");
     }
 
     /// El caso que debe fallar: contar con que las ventas pedidas compensen las compras. Si sólo se llenaran las compras, la
