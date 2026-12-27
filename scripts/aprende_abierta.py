@@ -26,11 +26,9 @@ import sys
 from pathlib import Path
 
 import bolsa_abierta_ref as ref
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from aprende_bolsa import corte, nota
-from scipy.signal import lfilter
 
 DIA, MEDIDAS, PLAZOS = 1440, 28, (15, 60)
 # De cada día basta una fila de cada ocho: las de un minuto y las del siguiente dicen casi lo mismo
@@ -50,7 +48,7 @@ COMO = {
 
 
 def lleno(x):
-    return pd.DataFrame(x.T).ffill().bfill().to_numpy(dtype="f8").T
+    return pd.DataFrame(x.T).ffill().to_numpy(dtype="f8").T
 
 
 def suma(x, n):
@@ -59,22 +57,42 @@ def suma(x, n):
     return acumula[:, n:] - acumula[:, :-n]
 
 
+def memoria(z, queda):
+    try:
+        from scipy.signal import lfilter
+    except ModuleNotFoundError as error:
+        if error.name != "scipy":
+            raise
+        # La misma recurrencia, para comprobar las medidas sólo con NumPy y pandas.
+        y = np.empty_like(z)
+        y[:, 0] = z[:, 0]
+        for k in range(1, z.shape[1]):
+            y[:, k] = z[:, k] + queda * y[:, k - 1]
+        return y
+    return lfilter([1], [1, -queda], z, axis=1)
+
+
 def medidas(precio, indice, hueco, desvio, filtro, dinero, hora0, son):
     """Las veintiocho que mira el programa, al empezar cada minuto `son` del día. `hora0`, la de Nueva York a las 00:00 UTC.
     NaN en los que ya habían cambiado de unidad."""
     minuto, donde = (desvio / 60**0.5)[:, None], DIA + np.asarray(son) - 1
     p, i = np.log(lleno(precio)), np.log(indice.astype("f8"))
     (suyo, salta), (mueve, salta_indice) = (ref.cambia(np.c_[x[:, :1], x]) for x in (p, i))
-    otro = np.maximum.accumulate(salta | salta_indice, 1)[:, donde]
+    # Suyo::mira necesita un precio anterior a la última hora. Sin él no aporta nada al grupo.
+    aislado = ~np.isfinite(p[:, donde - 60]) | np.maximum.accumulate(ref.desdobles(precio, indice), 1)[:, donde]
+    otro = aislado | np.maximum.accumulate(salta | salta_indice, 1)[:, donde]
+    suyo = np.nan_to_num(suyo)
     z = np.clip(np.nan_to_num(suyo / minuto), -30, 30)
     movido = [z[:, donde]]
     for mitad in (5, 15, 60, 240, 480):
         queda = 0.5 ** (1 / mitad)
-        movido.append((lfilter([1], [1, -queda], z, axis=1) * (1 - queda**2) ** 0.5)[:, donde])
+        movido.append((memoria(z, queda) * (1 - queda**2) ** 0.5)[:, donde])
     largo = 1 << int(np.ceil(np.log2(2 * z.shape[1])))
     pesan = (1 + np.arange(ref.LARGA) / 5) ** -0.5
     vuelta = np.fft.rfft(z, largo) * np.fft.rfft(pesan[: z.shape[1]], largo)
     movido.append(np.fft.irfft(vuelta, largo)[:, donde] / (pesan**2).sum() ** 0.5)
+    for x in movido:
+        x[aislado] = 0
     ruido = [filtro @ x for x in movido]
 
     def corta(x):
@@ -100,7 +118,7 @@ def medidas(precio, indice, hueco, desvio, filtro, dinero, hora0, son):
         np.log10(dinero)[:, None] * unos,
         minuto * 1e4 * unos,
         suma(np.abs(z), 60)[:, donde] / 60,
-        suma(np.abs(z), 5)[:, donde].mean(0) / 5 * unos,
+        np.where(aislado, 0, suma(np.abs(z), 5)[:, donde]).mean(0) / 5 * unos,
         (hora0 + np.asarray(son) / 60) % 24 * unos,
         *(-x for x in lejos),
         -np.clip(separa[:, donde] * 1e4, -200, 200),
@@ -131,7 +149,11 @@ def lo_que_hizo(dia, plazo):
     comparten y en sus desviaciones."""
     z = np.full(dia["medio"].shape, np.nan)
     anda = np.log(lleno(dia["medio"])[:, plazo:-1] / lleno(dia["luego"])[:, : -plazo - 1])
-    salta = np.abs(anda) > ref.SALTO
+    # Sólo para las etiquetas se excluye el intervalo que cruzó el cambio de unidad.
+    confirma = ref.desdobles(dia["precio"], dia["indice"])
+    salta = ~np.isfinite(anda) | (np.abs(anda) > ref.SALTO)
+    for c, t in zip(*np.nonzero(confirma[:, DIA + ref.ESPERA :])):
+        salta[c, max(0, t - plazo + 1) : t + 1] = True
     z[:, : -plazo - 1] = np.where(salta, 0, anda) / (dia["desvio"] / 60**0.5)[:, None]
     z = (z - dia["comunes"] @ (dia["comunes"].T @ z)) / plazo**0.5
     z[:, : -plazo - 1][salta] = np.nan
@@ -170,6 +192,8 @@ def escribe_bosque(modelo):
 
 
 def main(carpeta, desde, hasta, salida):
+    import lightgbm as lgb
+
     comprueba()
     rutas = [r for r in sorted(Path(carpeta).glob("*.npz")) if desde <= r.stem <= hasta]
     if not rutas or rutas[-1].stem != hasta:
