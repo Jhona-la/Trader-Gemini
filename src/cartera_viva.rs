@@ -3418,6 +3418,9 @@ pub async fn ejecutar(
     if ajustes.semana.is_some() {
         println!("BOLSA ENTRE SEMANA, CADA {} s", ajustes.cada_semana / 1_000);
     }
+    if let Some(x) = ajustes.dolares {
+        println!("BOLSA ENTRE SEMANA, COMO MUCHO {x} DOLARES EN UNO");
+    }
     if let Some(x) = ajustes.en_uno {
         println!("BOLSA EN UNO {x}: cada contrato, lo suyo");
     }

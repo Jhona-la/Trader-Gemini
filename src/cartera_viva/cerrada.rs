@@ -447,6 +447,16 @@ impl Vivo {
                 ocupa = if basta { entero.max(hay) } else { hay };
                 *p = p.signum() * ocupa / total;
             }
+            // El que se completa no espera a la vez a venderse: cabe una orden por contrato. Si lo que falta no da para una,
+            // se queda como estaba
+            if gana.contains_key(s) {
+                let falta = al_lote(f, p.abs() * total, precio) * precio - hay;
+                if falta < 1.02 * f.min_notional || !hace_falta(i, *p) {
+                    *p = lleva[i];
+                    continue;
+                }
+                gana.remove(s);
+            }
             if hace_falta(i, *p) {
                 if con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
                     *p = p.signum() * hay / total;
