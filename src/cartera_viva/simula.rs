@@ -23,7 +23,8 @@
 //! libro/HORA.bin [segundo o minuto][moneda][compra, venta, marca], reglas.json (exchangeInfo), monedas.txt y eje.json.
 //! Si el libro sale de las operaciones y no de la captura, trae dos columnas más, el precio más bajo y el más alto de ese
 //! rato, y `columnas` en eje.json lo dice: ahí una orden se llena sólo si se ha operado más allá de su precio, y no cuenta
-//! lo del segundo en que llegó.
+//! lo del segundo en que llegó. Con siete trae también lo vendido y lo comprado cruzando en ese segundo, en unidades: con
+//! TG_SIMULA_PARTE=0.3 una orden sólo se lleva esa parte, y lo que falte espera. Sirve para saber cuánto dinero cabe.
 //!
 //! **Lo que se da por bueno, y es lo más duro:** una orden que espera se llena sólo cuando el otro lado del libro llega a
 //! su precio, nunca antes, y entonces entera. Una a mercado paga el mejor precio del otro lado. Cada respuesta tarda un
@@ -93,6 +94,10 @@ struct Grabada {
     /// Las que tienen dos contratos: la moneda, su gemelo y si éste es el de USDC.
     parejas: Vec<(String, String, bool)>,
     columnas: usize,
+    /// De lo que se negocia contra una orden, la parte que se lleva. Sin decirlo, se llena entera.
+    parte: Option<f64>,
+    /// El lote de cada contrato: lo que se llena a medias también va en lotes.
+    lotes: Vec<f64>,
     tarda: Duration,
     golpe: Option<(u64, f64)>,
     reglas: Value,
@@ -172,8 +177,25 @@ impl Grabada {
                 _ => EN_USDT,
             })
             .collect();
+        let lote = |s: &String| {
+            let suya = filas(&reglas["symbols"])
+                .unwrap()
+                .iter()
+                .find(|v| v["symbol"] == **s);
+            let filtros = suya.unwrap()["filters"].as_array().unwrap();
+            let f = filtros.iter().find(|f| f["filterType"] == "LOT_SIZE");
+            numero(&f.unwrap()["stepSize"]).unwrap()
+        };
+        let lotes = monedas.iter().map(lote).collect();
+        let columnas = eje["columnas"].as_u64().unwrap_or(3) as usize;
+        let parte = std::env::var("TG_SIMULA_PARTE").ok().map(|x| {
+            assert!(columnas == 7, "el libro no trae lo que se negocia");
+            x.parse().unwrap()
+        });
         Self {
             carpeta: carpeta.into(),
+            parte,
+            lotes,
             reglas,
             ini: eje["ini"].as_u64().unwrap(),
             horas,
@@ -206,7 +228,7 @@ impl Grabada {
             propias,
             de,
             parejas,
-            columnas: eje["columnas"].as_u64().unwrap_or(3) as usize,
+            columnas,
             tarda: Duration::from_millis(del_entorno("TG_SIMULA_TARDA", 1_000)),
             golpe: std::env::var("TG_SIMULA_GOLPE").ok().map(|x| {
                 let (ms, parte) = x.split_once(',').unwrap();
@@ -284,7 +306,7 @@ impl Grabada {
                     *m = marca;
                 }
             }
-            let llegan: Vec<u64> = (e.ordenes.iter())
+            let llegan: Vec<(u64, f64)> = (e.ordenes.iter())
                 .filter(|(_, o)| {
                     let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
                     let alcanza = |p: f64| match (o.lado, n) {
@@ -297,11 +319,19 @@ impl Grabada {
                     let estaba = n == 3 || e.segundo > o.desde + 1;
                     o.viva && estaba && o.precio.is_some_and(alcanza)
                 })
-                .map(|(id, _)| *id)
+                .map(|(id, o)| {
+                    let k = if o.lado == Lado::Compra { 5 } else { 6 };
+                    let cuanto = self.parte.map_or(f64::INFINITY, |parte| {
+                        let lote = self.lotes[o.moneda];
+                        let suyo = f64::from(foto[self.de[o.moneda] * n + k]) * parte;
+                        ((suyo / lote).floor() * lote).max(0.0)
+                    });
+                    (*id, cuanto)
+                })
                 .collect();
-            for id in llegan {
+            for (id, cuanto) in llegan.into_iter().filter(|l| l.1 > 0.0) {
                 let [espera, _] = e.pb[e.ordenes[&id].moneda];
-                e.llena(id, None, espera);
+                e.llena(id, cuanto, None, espera);
             }
         }
         guarda
@@ -316,17 +346,25 @@ impl Estado {
         (compra > 0.0 && venta > 0.0).then_some((compra, venta))
     }
 
-    /// Se ejecuta entera, a su precio si esperaba o a `cruce` si cruza.
-    fn llena(&mut self, id: u64, cruce: Option<f64>, pb: f64) {
+    /// Se ejecuta hasta `cuanto`, a su precio si esperaba o a `cruce` si cruza.
+    fn llena(&mut self, id: u64, cuanto: f64, cruce: Option<f64>, pb: f64) {
         let o = self.ordenes.get_mut(&id).unwrap();
         let precio = cruce.or(o.precio).unwrap();
-        (o.llenado, o.viva) = (o.cantidad, false);
-        let q = if o.lado == Lado::Compra {
-            o.cantidad
+        let resto = o.cantidad - o.llenado;
+        // Un resto que no llega a un lote es de sumar decimales
+        let toda = cuanto >= resto * (1.0 - 1e-9);
+        let hecho = if toda { resto } else { cuanto };
+        (o.llenado, o.viva) = if toda {
+            (o.cantidad, false)
         } else {
-            -o.cantidad
+            (((o.llenado + hecho) * 1e8).round() / 1e8, true)
         };
-        let importe = o.cantidad * precio;
+        let q = if o.lado == Lado::Compra {
+            hecho
+        } else {
+            -hecho
+        };
+        let importe = hecho * precio;
         println!("LLENA {} {} {q} {precio} {pb}", self.segundo, o.moneda);
         let (tenia, entrada) = self.posiciones[o.moneda];
         // Binance lleva decimales exactos: aquí el resto de sumar se redondea.
@@ -348,7 +386,7 @@ impl Estado {
         self.tratos.push((
             self.segundo,
             o.moneda,
-            json!({"side": lado_api(o.lado), "maker": cruce.is_none(), "qty": o.cantidad, "price": precio,
+            json!({"side": lado_api(o.lado), "maker": cruce.is_none(), "qty": hecho, "price": precio,
                 "commission": importe * pb / 1e4, "commissionAsset": "USDT"}),
         ));
         if cruce.is_some() {
@@ -608,7 +646,7 @@ impl Bolsa for Grabada {
                 desde: e.segundo,
             };
             assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
-            e.llena(p.id, Some((compra + venta) * 0.5), 0.0);
+            e.llena(p.id, cantidad, Some((compra + venta) * 0.5), 0.0);
             return Ok(Respuesta::Parte {
                 llenado: cantidad,
                 sigue: false,
@@ -638,7 +676,7 @@ impl Bolsa for Grabada {
         if precio.is_none() {
             let [_, cruza] = e.pb[i];
             let contra = if lado == Lado::Compra { venta } else { compra };
-            e.llena(p.id, Some(contra), cruza);
+            e.llena(p.id, cantidad, Some(contra), cruza);
             return Ok(Respuesta::Parte {
                 llenado: cantidad,
                 sigue: false,
