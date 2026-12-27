@@ -1,7 +1,5 @@
 use crate::parser::BookTickerEvent;
 use futures_util::StreamExt;
-use hickory_resolver::config::*;
-use hickory_resolver::AsyncResolver;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio_tungstenite::client_async_tls;
@@ -132,38 +130,20 @@ impl BinanceStreamer {
         // la IP se cachea mientras la conexión sea sana; tras fallos TCP/TLS
         // consecutivos se RE-RESUELVE DNS (GeoDNS entrega IPs frescas).
         // Jamás .expect(): DNS caído NO mata el motor (panic=abort).
-        let resolver = AsyncResolver::tokio(ResolverConfig::cloudflare(), ResolverOpts::default());
         let mut dns_resolution_count: u64 = 0;
         let mut target_cache: Option<std::net::SocketAddr> = None;
         let mut consecutive_failures: u32 = 0;
 
         let resolve_target = |host: &str| {
-            let resolver = &resolver;
             let host = host.to_string();
             async move {
-                // 1) Cloudflare 1.1.1.1
-                if let Ok(Ok(response)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    resolver.lookup_ip(host.clone()),
-                )
-                .await
-                {
-                    if let Some(ip) = response.into_iter().next() {
-                        return Some(std::net::SocketAddr::new(ip, port));
-                    }
-                }
-                // 2) Fallback DNS del SO
-                if let Ok(Ok(mut addrs)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    tokio::net::lookup_host((host, port)),
-                )
-                .await
-                {
-                    if let Some(addr) = addrs.next() {
-                        return Some(addr);
-                    }
-                }
-                None
+                // El DNS del sistema: uno propio abre un puerto a toda la red en cada consulta
+                let consulta = tokio::net::lookup_host((host, port));
+                tokio::time::timeout(std::time::Duration::from_millis(1500), consulta)
+                    .await
+                    .ok()?
+                    .ok()?
+                    .next()
             }
         };
 

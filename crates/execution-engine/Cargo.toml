@@ -13,7 +13,7 @@ quantum-arena = { path = "../quantum-arena", features = ["http"] }
 hmac = "0.12.1"
 sha2 = "0.10.8"
 hex = "0.4.3"
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls", "trust-dns"] }
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
