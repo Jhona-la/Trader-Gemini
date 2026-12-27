@@ -112,7 +112,7 @@ def tratos_de(simbolo, empieza, dura):
 
 def un_cierre(empieza, vuelve, contratos, hilos, espera):
     """Lo que lleva cada archivo: con qué se aprende, y a trozos lo que se repite. `None` si hay que esperar a que se publique
-    algo."""
+    algo; pasada la espera, el contrato al que le falta un día se queda fuera."""
     desde = (empieza - pd.Timedelta(hours=dias.ANTES + 1)).normalize()
     vispera = pd.date_range(desde, empieza - pd.Timedelta(hours=1), freq="D")
     horas = np.concatenate([list(hilos.map(lambda s, d=d: dias.horas_de(s, d), contratos)) for d in vispera], 2)
@@ -123,7 +123,10 @@ def un_cierre(empieza, vuelve, contratos, hilos, espera):
     hizo = list(hilos.map(lambda s: tratos_de(s, empieza, dura), son))
     if espera and any(x is None for x in hizo):
         return None
-    hizo = [x or (0, np.empty(0, OPERACION), np.full(dura + 60, np.nan)) for x in hizo]
+    # Pasada la espera, el que no tiene algún día no entra: no saber qué hizo no es que se quedara quieto
+    hay = [x is not None for x in hizo]
+    cuales, desvio, mueve, z = cuales[hay], desvio[hay], mueve[hay], z[hay]
+    son, hizo = [contratos[i] for i in cuales], [x for x in hizo if x]
     cierra = np.int64(empieza.value // 10**6)
     aprende = {
         # Lo último antes de cerrar y, después, lo último de cada minuto

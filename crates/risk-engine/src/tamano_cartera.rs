@@ -76,9 +76,10 @@ pub fn mejor_manera(
         let quita = ((1.0 - cumple) * media + (varia / n as f64).sqrt()) / BLOQUE as f64;
         // Tantas veces cada cierre como hagan falta para que el golpe pese lo suyo
         let veces = ((UN_GOLPE_CADA + n / 2) / n).max(1);
+        let golpes = ((n * veces + UN_GOLPE_CADA / 2) / UN_GOLPE_CADA).max(1);
         let bloques: Vec<_> = (m.cierres.iter())
             .flat_map(|c| std::iter::repeat_n(c, veces))
-            .chain([m.golpe])
+            .chain(std::iter::repeat_n(m.golpe, golpes))
             .map(|c| c.map(|r| r - quita))
             .collect();
         let peor = bloques.iter().flatten().copied().fold(0.0, f64::min);
@@ -513,6 +514,12 @@ mod pruebas {
         let sola = [(cierres(0.2, 0.04, 0.03), 0.5)];
         let pone = |caida| elige(&sola, 0.5, caida).unwrap().1;
         assert!((0.4..0.62).contains(&pone(0.3)) && (0.9..1.0).contains(&pone(0.7)));
+        // Con muchos más cierres que ésos, el golpe sigue pesando lo mismo
+        let muchos: Vec<_> = (sola[0].0.iter().copied().cycle())
+            .take(3 * UN_GOLPE_CADA)
+            .collect();
+        let con_muchos = elige(&[(muchos, 0.5)], 0.5, 0.3).unwrap().1;
+        assert!((con_muchos / pone(0.3) - 1.0).abs() < 0.25, "{con_muchos}");
     }
 
     #[test]
