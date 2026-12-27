@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import struct
 import sys
 import tempfile
@@ -63,6 +64,7 @@ class Falta(unittest.TestCase):
             mock.patch.object(cb, "contratos_de", lambda _: []),
             mock.patch.object(cb, "cierres", lambda _: dos),
             mock.patch.object(cb, "un_cierre", side_effect=[(), ({"empieza": 1}, [b"x"])]),
+            mock.patch.object(cb, "urlopen", side_effect=OSError("sin pagos")),
             contextlib.redirect_stdout(io.StringIO()) as dice,
             contextlib.redirect_stderr(io.StringIO()) as avisa,
         ):
@@ -70,6 +72,33 @@ class Falta(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["20261226.npz", "20261226.tratos"])
         self.assertEqual(dice.getvalue(), "20261226\n")
         self.assertIn("20261219", avisa.getvalue())
+        self.assertIn("20261226.pagos", avisa.getvalue())
+
+    def test_completa_un_cierre_hecho_sin_tocar_lo_demas(self):
+        desde = EMPIEZA.value // 10**6
+        hasta = desde + 49 * 3_600_000
+        ms = [h * 3_600_000 for h in range(1, 50, 8)]
+        filas = [{"symbol": "AUSDT", "fundingTime": desde + t, "fundingRate": "-0.0001"} for t in ms]
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(cb.dias, "comprueba"),
+            mock.patch.object(cb, "contratos_de", return_value=[]),
+            mock.patch.object(cb, "cierres", return_value=[(EMPIEZA, VUELVE)]),
+            mock.patch.object(cb, "un_cierre", side_effect=AssertionError("rehecho")),
+            mock.patch.object(cb, "urlopen", return_value=io.BytesIO(json.dumps(filas).encode())) as abre,
+            contextlib.redirect_stdout(io.StringIO()) as dice,
+        ):
+            ruta = Path(d) / "20261219.npz"
+            ruta.write_bytes(b"hecho")
+            cb.main("x", d, "20261219")
+            cb.main("x", d, "20261219")
+            self.assertTrue(ruta.with_suffix(".pagos").is_file())
+            self.assertEqual(json.loads(ruta.with_suffix(".pagos").read_text()), {"AUSDT": [[t, -0.0001] for t in ms]})
+            self.assertEqual(ruta.read_bytes(), b"hecho")
+            self.assertFalse(ruta.with_suffix(".tratos").exists())
+            self.assertEqual(abre.call_count, 1)
+            self.assertIn(f"startTime={desde}&endTime={hasta}", abre.call_args.args[0])
+            self.assertEqual(dice.getvalue(), "")
 
 
 if __name__ == "__main__":

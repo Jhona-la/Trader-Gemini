@@ -6,9 +6,10 @@
 //!
 //! En CARPETA:
 //! - contratos.json, lo que responde Binance de sus contratos, y cierres, un AAAAMMDD.npz por cierre y el AAAAMMDD.tratos del
-//!   que toca. Los hace scripts/cierres_bolsa.py en cuanto se publica el último día.
+//!   que toca. Los hace scripts/cierres_bolsa.py en cuanto se publica el último día, junto con AAAAMMDD.pagos si llega entero.
 //! - caminos/AAAAMMDD.txt, lo que da cada manera de llevar ese cierre con lo aprendido antes de él.
 //! - verdad/AAAAMMDD.txt, lo que dio el programa y lo que da simular lo mismo. Sólo con dinero de verdad.
+//! - caminos_pagos y verdad_pagos, las mismas series contando la financiación. Se usan sólo si están completas las dos.
 //! - aprendido/AAAAMMDD.bin, para operar en los que vienen después, y cuanto/AAAAMMDD.txt, cuánto poner en ellos.
 //! - vigente.json, lo del último, con los nombres con que se le dice al programa (cartera_seis). Con cero veces no hay que
 //!   operar la bolsa cerrada. REPASO.md, el informe.
@@ -68,8 +69,8 @@ impl Carpeta {
     }
 
     /// Lo que dicen los archivos de texto de algo.
-    fn textos(&self, que: &str, hasta: &str) -> Resultado<Vec<String>> {
-        (self.dias(que, "txt", hasta).iter())
+    fn textos(&self, que: &str, dias: &[String]) -> Resultado<Vec<String>> {
+        dias.iter()
             .map(|d| Ok(fs::read_to_string(self.de(que, d, "txt"))?))
             .collect()
     }
@@ -137,6 +138,9 @@ fn guion(nombre: &str, argumentos: &[&Path]) -> Resultado<String> {
         dice.trim().lines().last().unwrap_or_default().into()
     };
     if sale.status.success() {
+        if nombre == "cierres_bolsa.py" && !sale.stderr.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&sale.stderr));
+        }
         Ok(ultima(&sale.stdout))
     } else {
         Err(format!("{nombre}: {}", ultima(&sale.stderr)).into())
@@ -154,7 +158,19 @@ fn en_lineas(que: &str, maneras: &[Manera], caminos: &[Camino]) -> String {
 }
 
 /// Lo que da cada manera de llevar un cierre, lo que da si además hay un golpe, y lo que da lo que tocaba hacer.
-fn prueba(visto: &Visto, tocaba: &[Manera], cuentas: &[[f64; 2]]) -> Resultado<String> {
+fn prueba(
+    c: &Carpeta,
+    dia: &str,
+    visto: &Visto,
+    tocaba: &[Manera],
+    cuentas: &[[f64; 2]],
+    con_pagos: bool,
+) -> Resultado<()> {
+    let sin = c.de("caminos", dia, "txt");
+    let con = c.de("caminos_pagos", dia, "txt");
+    if sin.is_file() && (!con_pagos || con.is_file()) {
+        return Ok(());
+    }
     let maneras: Vec<Manera> = (cuentas.iter())
         .flat_map(|[cuenta, _]| QUITA.map(|quita| VECES.map(|veces| [*cuenta, veces, quita])))
         .flatten()
@@ -162,9 +178,61 @@ fn prueba(visto: &Visto, tocaba: &[Manera], cuentas: &[[f64; 2]]) -> Resultado<S
     let pone =
         |[cuenta, veces, _]: &&Manera| *veces > 0.0 && cuentas.iter().any(|c| c[0] == *cuenta);
     let tocaba: Vec<_> = tocaba.iter().filter(pone).copied().collect();
-    Ok(en_lineas("cierre", &maneras, &visto.caminos(&maneras))
-        + &en_lineas("decidido", &tocaba, &visto.caminos(&tocaba))
-        + &en_lineas("golpe", &maneras, &visto.con_golpe()?.caminos(&maneras)))
+    let golpe = visto.con_golpe()?;
+    for (ruta, paga) in [(&sin, false), (&con, true)] {
+        if ruta.is_file() || paga && !con_pagos {
+            continue;
+        }
+        let texto = en_lineas("cierre", &maneras, &visto.caminos_con(&maneras, paga))
+            + &en_lineas("decidido", &tocaba, &visto.caminos_con(&tocaba, paga))
+            + &en_lineas("golpe", &maneras, &golpe.caminos_con(&maneras, paga));
+        write_atomic(ruta, texto.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Tanto el tamaño como lo que se cumple de lo simulado han de usar la misma contabilidad.
+fn series(
+    caminos: &[String],
+    verdad: &[String],
+    hay: impl Fn(&str, &str) -> bool,
+) -> (&'static str, &'static str) {
+    let todos = |que: &str, dias: &[String]| dias.iter().all(|d| hay("pagos", d) && hay(que, d));
+    if !caminos.is_empty() && todos("caminos_pagos", caminos)
+        // Una comparación pendiente también cambia cuánto se pone.
+        && todos("verdad_pagos", verdad)
+    {
+        ("caminos_pagos", "verdad_pagos")
+    } else {
+        ("caminos", "verdad")
+    }
+}
+
+fn lee_pagos(cierre: &mut Cierre, tratos: &Path) -> Resultado<bool> {
+    let ruta = tratos.with_extension("pagos");
+    if !ruta.try_exists()? {
+        return Ok(false);
+    }
+    cierre
+        .lee_pagos(abre(&ruta)?)
+        .map_err(|e| format!("{}: {e}", ruta.display()))?;
+    Ok(true)
+}
+
+fn pagos_elegidos(visto: &Visto, maneras: &[Manera]) -> Value {
+    let activas: Vec<_> = maneras.iter().copied().filter(|m| m[1] > 0.0).collect();
+    let mut caminos = visto.caminos(&activas).into_iter();
+    maneras
+        .iter()
+        .map(|m| {
+            let pago = if m[1] > 0.0 {
+                caminos.next().and_then(|c| c.pagos)
+            } else {
+                Some(0.0)
+            };
+            json!({"manera": m, "partes_de_la_cuenta": pago})
+        })
+        .collect()
 }
 
 /// Lo que ha dado una manera en cada cierre, y en cada uno si además hay un golpe. `decidido`, lo que dio cuando era lo que
@@ -419,6 +487,7 @@ fn compara(
         return Ok(None);
     };
     let (mut gana, mut debia, mut mismo) = (1.0, 1.0, true);
+    let mut sin_pagos = None;
     for h in &hizo {
         let suyo = (sabia.iter().rev())
             .find(|r| fs::read(r).is_ok_and(|b| Some(sha256_hex(&b)) == h.huella));
@@ -431,12 +500,23 @@ fn compara(
         mismo &= h.huella.is_none() || suyo.is_some();
         let con = (otro.as_ref().or(visto)).ok_or("no se sabe con qué operó")?;
         gana *= 1.0 + h.gana;
-        debia *= 1.0 + con.como_el_programa(&h.corrida)?.gana;
+        let camino = con.como_el_programa(&h.corrida)?;
+        debia *= 1.0 + camino.gana;
+        if cuenta && camino.pagos.is_some() {
+            *sin_pagos.get_or_insert(1.0) *=
+                1.0 + con.como_el_programa_con(&h.corrida, false)?.gana;
+        }
     }
     let (gana, debia) = (gana - 1.0, debia - 1.0);
     if cuenta {
-        let linea = format!("verdad {gana:.6} {debia:.6}\n");
-        write_atomic(&c.de("verdad", dia, "txt"), linea.as_bytes())?;
+        let guarda = |que, x: f64| {
+            let linea = format!("verdad {gana:.6} {x:.6}\n");
+            write_atomic(&c.de(que, dia, "txt"), linea.as_bytes())
+        };
+        guarda("verdad", sin_pagos.map_or(debia, |x| x - 1.0))?;
+        if sin_pagos.is_some() {
+            guarda("verdad_pagos", debia)?;
+        }
     }
     let dice = format!(
         "\nEl programa, con {} dólares: **{}**. Simulando lo mismo: {}.{}{}\n",
@@ -467,10 +547,11 @@ fn repasa(
     let tratos = c.de("cierres", dia, "tratos");
     // Si lo que no se lee es la lista de contratos, lo negociado no tiene la culpa
     let contratos = lee_contratos(&c.0.join("contratos.json"))?;
-    let cierre = Cierre::lee(abre(&tratos)?, &contratos).inspect_err(|_| {
+    let mut cierre = Cierre::lee(abre(&tratos)?, &contratos).inspect_err(|_| {
         // Roto no sirve: la vez siguiente se baja otra vez
         let _ = fs::remove_file(&tratos);
     })?;
+    let con_pagos = lee_pagos(&mut cierre, &tratos)?;
     let mut informe = format!("# Repaso del cierre del {}\n", del_al(&cierre));
     // Lo que se sabía al llegar a él
     let mut dias = c.dias("aprendido", "bin", dia);
@@ -478,14 +559,13 @@ fn repasa(
     let sabia: Vec<_> = dias.iter().map(|d| c.de("aprendido", d, "bin")).collect();
     let anterior = sabia.last().map(|r| lee_aprendido(r)).transpose()?;
     let visto = (anterior.as_ref().map(|s| cierre.mira(Some(s)))).transpose()?;
-    if let (Some(antes), Some(visto)) = (dias.last(), &visto) {
-        let suyos = c.de("caminos", dia, "txt");
-        if !suyos.exists() {
-            write_atomic(
-                &suyos,
-                prueba(visto, &lo_decidido(c, antes)?, cuentas)?.as_bytes(),
-            )?;
-        }
+    let tocaba = dias
+        .last()
+        .map(|d| lo_decidido(c, d))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(visto) = &visto {
+        prueba(c, dia, visto, &tocaba, cuentas, con_pagos)?;
     }
     let mut verdad = Value::Null;
     if let Some((donde, cuenta)) = corrida {
@@ -500,15 +580,30 @@ fn repasa(
             }
         }
     }
-    let reales = (c.textos("verdad", dia)?.iter())
+    let dias_caminos = c.dias("caminos", "txt", dia);
+    let dias_verdad = c.dias("verdad", "txt", dia);
+    let (caminos, comparaciones) = series(&dias_caminos, &dias_verdad, |que, d| {
+        match que {
+            "pagos" => c.de("cierres", d, "pagos"),
+            _ => c.de(que, d, "txt"),
+        }
+        .is_file()
+    });
+    let decide_con_pagos = caminos == "caminos_pagos";
+    if !decide_con_pagos && !dias_caminos.is_empty() {
+        let aviso = "Falta financiación en algún cierre o comparación. Para decidir se usan todos sin pagos.";
+        eprintln!("{aviso}");
+        informe += &format!("\n{aviso}\n");
+    }
+    let reales = (c.textos(comparaciones, &dias_verdad)?.iter())
         .map(|t| match *t.split_whitespace().collect::<Vec<_>>() {
             ["verdad", real, simulado] => Ok((real.parse::<f64>()?, simulado.parse::<f64>()?)),
             _ => Err(format!("no es lo que dio un cierre de verdad: {t}").into()),
         })
         .collect::<Resultado<Vec<_>>>()?;
     let cumple = lo_que_se_cumple(&reales);
-    let dados = lee_caminos(&c.textos("caminos", dia)?)?;
-    let simulados = c.dias("caminos", "txt", dia).len();
+    let dados = lee_caminos(&c.textos(caminos, &dias_caminos)?)?;
+    let simulados = dias_caminos.len();
     let pone = match simulados < CIERRES {
         true => Vec::new(),
         false => cuanto(&dados, cumple, cuentas)?,
@@ -518,7 +613,7 @@ fn repasa(
             "\nCon {simulados} cierres simulados no se decide cuánto poner: hacen falta {CIERRES}. Se sigue como estaba.\n"
         );
     } else {
-        let hoy = lee_caminos(&[fs::read_to_string(c.de("caminos", dia, "txt"))?])?;
+        let hoy = lee_caminos(&[fs::read_to_string(c.de(caminos, dia, "txt"))?])?;
         informe += "\n| Cuenta | Este cierre tenía que dar | En el siguiente se pone | Un contrato quita como mucho |\n";
         informe += "| ---: | ---: | ---: | ---: |\n";
         for [cuenta, veces, quita] in &pone {
@@ -572,7 +667,11 @@ fn repasa(
         vale.display()
     );
     write_atomic(&c.0.join("REPASO.md"), informe.as_bytes())?;
+    let medido = visto.as_ref().filter(|_| con_pagos);
     let apunte = json!({"cierre": dia, "cumple": cumple, "cuanto": pone, "se_parece": se_parece, "verdad": verdad,
+        "con_pagos": medido.is_some(), "decide_con_pagos": decide_con_pagos,
+        "pagos": medido.map(|v| pagos_elegidos(v, &pone)),
+        "pagos_con_lo_que_tocaba": medido.map(|v| pagos_elegidos(v, &tocaba)),
         "sha256": huella});
     apunta(c, &apunte)?;
     // Desde aquí este cierre ya está repasado
@@ -587,6 +686,40 @@ fn apunta(c: &Carpeta, que: &Value) -> Resultado<()> {
     let mut libro = fs::read(&ruta).unwrap_or_default();
     libro.extend(format!("{que}\n").bytes());
     Ok(write_atomic(&ruta, &libro)?)
+}
+
+/// Al llegar el archivo atrasado se completa sólo la serie que falta, con el modelo de entonces.
+fn completa_caminos(c: &Carpeta, hasta: &str, cuentas: &[[f64; 2]]) -> Resultado<()> {
+    for dia in c.dias("cierres", "tratos", hasta) {
+        if !c.de("cierres", &dia, "pagos").is_file()
+            || !c.de("caminos", &dia, "txt").is_file()
+            || c.de("caminos_pagos", &dia, "txt").is_file()
+        {
+            continue;
+        }
+        let Some(antes) = c
+            .dias("aprendido", "bin", &dia)
+            .into_iter()
+            .rev()
+            .find(|d| d < &dia)
+        else {
+            continue;
+        };
+        let tratos = c.de("cierres", &dia, "tratos");
+        let mut cierre = Cierre::lee(abre(&tratos)?, &lee_contratos(&c.0.join("contratos.json"))?)?;
+        let con_pagos = lee_pagos(&mut cierre, &tratos)?;
+        let sabe = lee_aprendido(&c.de("aprendido", &antes, "bin"))?;
+        let visto = cierre.mira(Some(&sabe))?;
+        prueba(
+            c,
+            &dia,
+            &visto,
+            &lo_decidido(c, &antes)?,
+            cuentas,
+            con_pagos,
+        )?;
+    }
+    Ok(())
 }
 
 fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -> Resultado<()> {
@@ -605,14 +738,17 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
         hecho = ultimo;
     }
     loop {
-        // De uno en uno: lo que se negoció en un cierre ocupa cien megas, y sólo hace falta aquí
+        // Conservar los tratos mientras falte calcular la segunda serie.
         for d in c.dias("cierres", "tratos", &hecho) {
-            fs::remove_file(c.de("cierres", &d, "tratos"))?;
+            if !c.de("caminos", &d, "txt").is_file() || c.de("caminos_pagos", &d, "txt").is_file() {
+                fs::remove_file(c.de("cierres", &d, "tratos"))?;
+            }
         }
         let dia = guion(
             "cierres_bolsa.py",
             &[&contratos, &cierres, Path::new(&hecho)],
         )?;
+        completa_caminos(&c, &hecho, cuentas)?;
         if dia.is_empty() {
             println!("nada nuevo que repasar");
             return Ok(());
@@ -629,7 +765,8 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
 
 fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, pierde: Option<f64>) -> Resultado<()> {
     let [tratos, contratos, aprendido] = archivos.map(Path::new);
-    let cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
+    let mut cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
+    lee_pagos(&mut cierre, tratos)?;
     let corrida = Corrida {
         cuenta,
         veces,
@@ -640,6 +777,9 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, pierde: Option<f64>) -> 
     };
     let sabe = lee_aprendido(aprendido)?;
     let c = cierre.mira(Some(&sabe))?.como_el_programa(&corrida)?;
+    if let Some(pagos) = c.pagos {
+        println!("financiación en partes de la cuenta: {pagos:+.8}");
+    }
     let mut suyos: Vec<_> = c.de_cada_uno.iter().collect();
     suyos.sort_by(|a, b| a.1.total_cmp(b.1));
     let dice = |v: &[(&String, &f64)]| -> String {
@@ -750,6 +890,25 @@ mod pruebas {
             }
         }
         texto
+    }
+
+    #[test]
+    fn falta_un_pago_y_se_vuelve_a_las_dos_series_originales() {
+        let dias = ["20261212".to_owned(), "20261219".to_owned()];
+        let hay = |que: &str, dia: &str| !(que == "caminos_pagos" && dia == "20261212");
+        assert_eq!(series(&dias, &dias, hay), ("caminos", "verdad"));
+        assert_eq!(
+            series(&dias, &dias, |q, _| q != "verdad_pagos"),
+            ("caminos", "verdad")
+        );
+        assert_eq!(
+            series(&dias, &[], |q, _| q != "pagos"),
+            ("caminos", "verdad")
+        );
+        assert_eq!(
+            series(&dias, &[], |_, _| true),
+            ("caminos_pagos", "verdad_pagos")
+        );
     }
 
     /// El caso que debe fallar: que lo que dan los cierres de verdad no cambie nada, o que se decida con caminos a medias.
