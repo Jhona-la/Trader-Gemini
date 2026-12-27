@@ -124,7 +124,7 @@ mod visible_ioc_contract {
     use quantum_arena::position::PositionHorizon;
 
     fn dos_compras(limites: [f64; 2]) -> [f64; 2] {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let arena = GlobalArena::build_in_own_stack(1_000.0);
         let tick = ReplayTick {
             ts_ms: 1_700_000_000_000,
@@ -240,7 +240,7 @@ mod visible_ioc_contract {
 
     #[test]
     fn partial_fill_settles_the_reservation_and_cancels_the_remainder() -> Result<(), String> {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let symbol = quantum_arena::symbol_registry::try_symbol(0)
             .ok_or("registered replay symbol missing")?;
         let arena = GlobalArena::build_in_own_stack(1_000.0);
@@ -1541,7 +1541,7 @@ mod tests {
 
     #[test]
     fn la_ventana_exige_origen_de_libro_aunque_haya_cantidades() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(12);
         let genoma = SuperGenotype::new_baseline(0.0002, 0.0005);
         let cfg = ReplayConfig {
@@ -1560,6 +1560,7 @@ mod tests {
 
     #[test]
     fn replay_sano_es_determinista_y_no_explota() {
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(20_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let cfg = ReplayConfig {
@@ -1813,7 +1814,7 @@ mod tests {
         // fijarlo aquí, la 1.ª corrida podía ver el registro vacío (0 trades,
         // rechazo «spec») y la 2.ª el spec que otro test acababa de registrar
         // en paralelo (1 trade): «left: 0, right: 1» sin no-determinismo real.
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(20_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let cfg = ReplayConfig {
@@ -1893,7 +1894,7 @@ mod tests {
     #[test]
     fn xlvih_default_es_el_historico_y_determinista() {
         assert_eq!(ReplayConfig::default().shift_atr_frac, 0.10);
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(20_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let cfg = ReplayConfig {
@@ -1914,7 +1915,7 @@ mod tests {
     /// estrecha el libro).
     #[test]
     fn xlvih_shift_cero_paridad_y_negativo_saneado() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(20_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let base = |frac: f64| ReplayConfig {
@@ -1942,7 +1943,7 @@ mod tests {
     /// Con omni válido, debe reportar frescura <= 60_000 ms.
     #[test]
     fn r6_a6_macro_staleness_parity_with_registry() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(200);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let cfg = ReplayConfig {
@@ -2020,7 +2021,7 @@ mod sol_r5_02_tests {
     /// el MTM neto puede ser exactamente cero y conservar el mismo capital.
     #[test]
     fn sol_r5_02_caso_cerrado_o_abierto_pero_nunca_ciego() {
-        crate::asegurar_spec_nativo("BTCUSDT"); // sin spec: 0 trades, rechazo «spec»
+        let _entorno = crate::entorno_replay::nativo(); // sin spec: 0 trades, rechazo «spec»
         let ticks = synth_ticks(8_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let mut arena_final: Option<Arc<GlobalArena>> = None;
@@ -2198,7 +2199,7 @@ mod sol_r4_01_tests {
     /// recorre entera y TapeEnd es la causa).
     #[test]
     fn sol_r4_01_sin_ruina_span_ejecutado_es_la_cinta_entera() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let ticks = synth_ticks(8_000);
         let genome = SuperGenotype::new_baseline(0.0002, 0.0005);
         let stats = run_booktick_replay(&ticks, &genome, None, &cfg());
@@ -2223,7 +2224,7 @@ mod sol_r4_01_tests {
     /// (unified_capital.store(0.0) — el loop corta en su check de cap).
     #[test]
     fn sol_r4_01_ruina_a_mitad_anualiza_solo_lo_ejecutado() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         // 8001 ticks = 8000 intervalos: la ruina en el tick 4000 deja
         // 4000 intervalos ejecutados — la cinta es EXACTAMENTE el doble
         // (paridad del fixture 5-de-10 de Sol).
@@ -2280,7 +2281,7 @@ mod sol_r4_01_tests {
     /// ejecutados — executed_last_ts es el ts del último tick VÁLIDO.
     #[test]
     fn sol_r4_01_aduana_rechazados_no_cuentan_como_ejecutados() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let mut ticks = synth_ticks(8_000);
         // Invalidar el tramo final: los últimos 100 ticks violan la aduana.
         for t in ticks.iter_mut().rev().take(100) {
@@ -2343,7 +2344,7 @@ mod sol_r5_02b_tests {
     /// look-ahead contable.
     #[test]
     fn sol_r5_02b_mtm_post_ruina_no_mira_el_futuro() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         const RUPTURA: usize = 4_000;
         // La posición abre UN tick antes del corte: vive lo mínimo en el
         // motor (sin paths defensivos espurios) y entry == mid del corte.
@@ -2399,7 +2400,7 @@ mod sol_r5_02b_tests {
     /// también saltaba inválidos).
     #[test]
     fn sol_r5_02b_paridad_con_tramo_final_invalido() {
-        crate::asegurar_spec_nativo("BTCUSDT");
+        let _entorno = crate::entorno_replay::nativo();
         let mut ticks = cinta_con_futuro_halado(8_001, 20_000); // toda plana 60_000
         for t in ticks.iter_mut().rev().take(100) {
             t.bid = 0.0; // aduana F2.1: inválidos

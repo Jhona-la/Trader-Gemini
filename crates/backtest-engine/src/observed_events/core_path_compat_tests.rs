@@ -4,6 +4,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 #[test]
 fn core_path_check_reads_all_positions_at_each_checkpoint() {
+    let _entorno = crate::entorno_replay::observado();
     let mut contract = config();
     let second_symbol = "ETHUSDT";
     contract.universe.push(second_symbol.into());

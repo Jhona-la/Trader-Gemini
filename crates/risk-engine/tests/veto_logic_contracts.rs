@@ -14,9 +14,9 @@ use signal_engine::{SignalIntent, SignalType};
 use std::sync::atomic::Ordering::Relaxed;
 
 fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
-    std::env::set_var("TG_GENOME_ENV", "backtest");
     static REGISTRY: std::sync::Once = std::sync::Once::new();
     REGISTRY.call_once(|| {
+        std::env::set_var("TG_GENOME_ENV", "backtest");
         quantum_arena::symbol_registry::update_registry(vec![
             quantum_arena::symbol_registry::SymbolSpec {
                 symbol: "BTCUSDT".into(),
@@ -446,8 +446,3 @@ pub fn ev_contract_rejects_negative_expectancy_and_admits_viable() {
     assert!(out_pos_ev.volume_usd > 0.0);
     assert_eq!(ultimo_rechazo(), None);
 }
-
-
-
-
-

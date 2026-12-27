@@ -66,7 +66,7 @@ fn par_302() -> (
 }
 
 fn destino_intacto(destino: &std::net::TcpListener) -> bool {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // La petición terminó y el origen ya hizo join. Una redirección estaría en la cola.
     matches!(destino.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 

@@ -214,8 +214,12 @@ fn writer_flushes_real_fields_for_an_independent_reader() {
     std::fs::remove_file(path).expect("cleanup");
 }
 
+// Construir la arena también lee TG_GENOME_ENV en el hilo de arranque.
+static ENTORNO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn arena_snapshot_preserves_real_fields() {
+    let _entorno = ENTORNO.lock().unwrap_or_else(|e| e.into_inner());
     let arena = quantum_arena::GlobalArena::build_in_own_stack(5.0);
     arena.tick_counter.store(314, Ordering::Relaxed);
     arena.config.global_leverage.store(2.75, Ordering::Relaxed);
@@ -301,14 +305,14 @@ fn infinite_tensor_drift_invalidates_the_snapshot() {
 
 #[test]
 fn telemetry_viz_path_matches_demo_and_production_policy() {
+    let _entorno = ENTORNO.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = EnvironmentRestore::capture();
 
     for (demo, expected) in [
         (true, "data/demo/telemetry_mmap.bin"),
         (false, "data/prod/telemetry_mmap.bin"),
     ] {
-        // SAFETY: este binario de pruebas se ejecuta con --test-threads=1 y el
-        // guard restaura las cuatro variables al terminar el escenario.
+        // SAFETY: la guarda cubre también la restauración de las cuatro variables.
         unsafe {
             std::env::set_var("TG_GENOME_ENV", if demo { "demo" } else { "prod" });
             std::env::set_var("USE_TESTNET", if demo { "true" } else { "false" });
@@ -345,7 +349,7 @@ impl EnvironmentRestore {
 impl Drop for EnvironmentRestore {
     fn drop(&mut self) {
         for (key, value) in &self.entries {
-            // SAFETY: restauración del entorno en el mismo binario monohilo.
+            // SAFETY: ENTORNO sigue tomado hasta que termine la restauración.
             unsafe {
                 if let Some(value) = value {
                     std::env::set_var(key, value);

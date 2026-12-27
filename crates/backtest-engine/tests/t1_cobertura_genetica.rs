@@ -33,6 +33,9 @@
 //! o acoplar coordenadas; las trazas siguientes exponen el cambio realizado.
 //! Fixture, comparador histórico, predictor y trinquete permanecen intactos.
 
+#[path = "support/traza_nativa.rs"]
+mod traza_nativa;
+
 use backtest_engine::{STATS_LEN, run_backtest_native};
 use quantum_arena::genome::SuperGenotype;
 use std::sync::OnceLock;
@@ -88,6 +91,9 @@ fn huella(stats: &[f64; STATS_LEN]) -> u64 {
 /// consejo / gate ml / risk-engine) sin pagar los 22 min del oráculo.
 #[test]
 fn t1_diag_camino_nativo_una_evaluacion() {
+    if traza_nativa::ejecutada_en_hijo("t1_diag_camino_nativo_una_evaluacion") {
+        return;
+    }
     // (Ola XLI) El predictor CONSTANTE no puede cooperar con un gate por lift
     // (base 0.953 ⇒ umbrales inalcanzables): es artefacto, no diagnóstico. El
     // direccional (base 0.5, ±3 según signo) es el neutralizador correcto.
@@ -103,8 +109,6 @@ fn t1_diag_camino_nativo_una_evaluacion() {
     let forest = god_engine_core::ml_inference::NanoForest::from_data(confident)
         .expect("forest sintético fuera de contrato");
     god_engine_core::ml_inference::NanoForest::store_global("BTCUSDT_MOTOR", forest);
-    // Safety: test single-threaded antes de spawn de hilos del runner.
-    unsafe { std::env::set_var("TG_TRACE_NATIVO", "1") };
 
     let datos = serie(3_000);
     let base = SuperGenotype::new_baseline(0.0002, 0.0005);

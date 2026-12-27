@@ -20,9 +20,9 @@ const CAPITAL: f64 = 13.0;
 const PRECIO: f64 = 100.0;
 
 fn fixture() -> (std::sync::Arc<GlobalArena>, SignalIntent) {
-    std::env::set_var("TG_GENOME_ENV", "backtest");
     static REGISTRY: std::sync::Once = std::sync::Once::new();
     REGISTRY.call_once(|| {
+        std::env::set_var("TG_GENOME_ENV", "backtest");
         quantum_arena::symbol_registry::update_registry(vec![
             quantum_arena::symbol_registry::SymbolSpec {
                 symbol: "BTCUSDT".into(),

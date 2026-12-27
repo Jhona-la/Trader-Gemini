@@ -1297,11 +1297,41 @@ pub unsafe extern "C" fn ffi_run_polars_backtest_mmap(
 }
 
 #[cfg(test)]
+mod entorno_replay {
+    use quantum_arena::symbol_registry::{SymbolSpec, try_spec, update_registry};
+    use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    // El slot 0 queda fijado antes del primer lector o escritor del binario.
+    static BTC: LazyLock<RwLock<SymbolSpec>> = LazyLock::new(|| {
+        super::asegurar_spec_nativo("BTCUSDT");
+        RwLock::new(try_spec(0).expect("ficha nativa de BTC"))
+    });
+
+    pub(super) fn nativo() -> RwLockReadGuard<'static, SymbolSpec> {
+        BTC.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // CorePath cambia la ficha y detiene el feed. Debe caer antes que esta guarda.
+    pub(super) struct Restaurar(RwLockWriteGuard<'static, SymbolSpec>);
+
+    impl Drop for Restaurar {
+        fn drop(&mut self) {
+            update_registry(vec![self.0.clone()]);
+        }
+    }
+
+    pub(super) fn observado() -> Restaurar {
+        Restaurar(BTC.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_backtest_native_execution_contract() {
+        let _entorno = entorno_replay::nativo();
         let n = 100;
         let mut closes = Vec::with_capacity(n);
         let mut highs = Vec::with_capacity(n);
@@ -1342,6 +1372,7 @@ mod tests {
     /// el buffer la tiene, y no altera las `STATS_LEN` estadísticas.
     #[test]
     fn lc_f0_20_ranura_opcional_de_cierres_sin_recibo() {
+        let _entorno = entorno_replay::nativo();
         let n = 100;
         let closes: Vec<f64> = (0..n)
             .map(|i| 60000.0 + (i as f64 * 0.1).sin() * 10.0)
@@ -1388,6 +1419,7 @@ mod tests {
 
     #[test]
     fn test_backtest_native_zero_and_nan_capital_rejection() {
+        let _entorno = entorno_replay::nativo();
         let closes = vec![100.0; 10];
         let highs = vec![105.0; 10];
         let lows = vec![95.0; 10];
@@ -1425,6 +1457,7 @@ mod tests {
 
     #[test]
     fn test_backtest_native_short_stats_buffer_rejection() {
+        let _entorno = entorno_replay::nativo();
         let closes = vec![100.0; 10];
         let highs = vec![105.0; 10];
         let lows = vec![95.0; 10];
@@ -1452,6 +1485,7 @@ mod tests {
 
     #[test]
     fn test_backtest_native_empty_series() {
+        let _entorno = entorno_replay::nativo();
         let closes: Vec<f64> = Vec::new();
         let highs: Vec<f64> = Vec::new();
         let lows: Vec<f64> = Vec::new();
@@ -1477,6 +1511,7 @@ mod tests {
 
     #[test]
     fn test_backtest_native_nan_and_infinite_closes() {
+        let _entorno = entorno_replay::nativo();
         let closes = vec![f64::NAN, f64::INFINITY, 100.0, 105.0, 102.0];
         let highs = vec![110.0; 5];
         let lows = vec![90.0; 5];
@@ -1508,11 +1543,8 @@ mod tests {
     /// forense y las evidencias no mutan entre corridas.
     #[test]
     fn golden_backtest_determinism() {
-        // Tests corren en PARALELO en el mismo proceso: el registro global de
-        // símbolos es estado compartido (otros tests — p.ej. booktick_replay —
-        // lo pueblan). El golden PINA su entorno: determinista sin importar el
-        // orden de ejecución de la suite.
-        quantum_arena::symbol_registry::update_registry(Vec::new());
+        // Publicar un vector vacío no borra las fichas y sí cambia la generación.
+        let _entorno = entorno_replay::nativo();
 
         let n = 500;
         let mut closes = Vec::with_capacity(n);
