@@ -604,12 +604,13 @@ mod pruebas {
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
     }
 
-    /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices y cuándo sale cada orden.
+    /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y
+    /// de cuántos dólares.
     struct EnMarcha {
         feria: Feria,
         empieza: tokio::time::Instant,
         indices: Mutex<Vec<u64>>,
-        puestas: Mutex<Vec<(String, u64)>>,
+        puestas: Mutex<Vec<(String, u64, f64)>>,
     }
 
     impl Bolsa for EnMarcha {
@@ -645,7 +646,12 @@ mod pruebas {
         }
         async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
             if p.metodo == Metodo::Post {
-                (self.puestas.lock().unwrap()).push((p.simbolo.clone(), self.ahora()));
+                let de = |clave| {
+                    let suyo = p.consulta.split('&').find_map(|x| x.strip_prefix(clave));
+                    suyo.unwrap().parse::<f64>().unwrap()
+                };
+                let dolares = de("quantity=") * de("price=");
+                (self.puestas.lock().unwrap()).push((p.simbolo.clone(), self.ahora(), dolares));
             }
             Ok(Respuesta::Parte {
                 llenado: 0.0,
@@ -655,48 +661,62 @@ mod pruebas {
     }
 
     /// El motor entero, ocho minutos de un lunes de madrugada. El caso que debe fallar: que entre semana los precios lleguen sin
-    /// el índice, y sólo se decida una vez por hora. Lo vio la revisión del paquete 50.
+    /// el índice, y sólo se decida una vez por hora. Lo vio la revisión del paquete 50. Y el otro: que con cien mil dólares y
+    /// cien como mucho en cada uno no salga ninguna orden, por ser pequeñas para esa cuenta. Lo vio el simulador.
     #[tokio::test(start_paused = true)]
     async fn el_motor_mira_el_indice_cada_minuto_y_compra_en_el_que_toca() {
-        let b = Arc::new(EnMarcha {
-            feria: Feria::nueva(T),
-            empieza: tokio::time::Instant::now(),
-            indices: Mutex::default(),
-            puestas: Mutex::default(),
-        });
-        b.feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
-        let carpeta =
-            std::env::temp_dir().join(format!("abierta_en_marcha_{}", std::process::id()));
-        std::fs::create_dir_all(&carpeta).unwrap();
-        let config = Configuracion {
-            activa: true,
-            estado: &carpeta.join("estado.json"),
-            alto: &carpeta.join("ALTO"),
-            hasta: Some(T + 8 * MINUTO_MS),
-            referencia: Some((dia_utc(T), 1e5)),
-            ..Default::default()
+        let con_tope = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            pierde: 0.18,
+            dolares: Some(100.0),
+            ..con_semana()
         };
-        let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
-        let receta = Receta::Bolsa(con_semana());
-        let fin = vigilar(Arc::clone(&b), receta, registro, config).await;
-        std::fs::remove_dir_all(&carpeta).unwrap();
-        fin.unwrap();
-        let minutos: BTreeSet<_> = (b.indices.lock().unwrap().iter())
-            .map(|t| (t - T) / MINUTO_MS)
-            .collect();
-        assert!((1..8).all(|m| minutos.contains(&m)), "{minutos:?}");
-        let puestas = b.puestas.lock().unwrap();
-        let primera = |s: &str| puestas.iter().find(|(x, _)| x == s).map(|(_, t)| t - T);
-        for s in ["C03USDT", "C04USDT"] {
-            let t = primera(s).unwrap();
-            assert!(
-                (4 * MINUTO_MS..4 * MINUTO_MS + 2_000).contains(&t),
-                "{s} {t}"
-            );
+        for ajustes in [con_semana(), con_tope] {
+            let (tamano, tope) = (ajustes.veces, ajustes.dolares);
+            let b = Arc::new(EnMarcha {
+                feria: Feria::nueva(T),
+                empieza: tokio::time::Instant::now(),
+                indices: Mutex::default(),
+                puestas: Mutex::default(),
+            });
+            b.feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
+            let carpeta =
+                std::env::temp_dir().join(format!("abierta_en_marcha_{}", std::process::id()));
+            std::fs::create_dir_all(&carpeta).unwrap();
+            let config = Configuracion {
+                activa: true,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 8 * MINUTO_MS),
+                referencia: Some((dia_utc(T), 1e5)),
+                tamano,
+                ..Default::default()
+            };
+            let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+            let fin = vigilar(Arc::clone(&b), Receta::Bolsa(ajustes), registro, config).await;
+            std::fs::remove_dir_all(&carpeta).unwrap();
+            fin.unwrap();
+            let minutos: BTreeSet<_> = (b.indices.lock().unwrap().iter())
+                .map(|t| (t - T) / MINUTO_MS)
+                .collect();
+            assert!((1..8).all(|m| minutos.contains(&m)), "{minutos:?}");
+            let puestas = b.puestas.lock().unwrap();
+            for s in ["C03USDT", "C04USDT"] {
+                let (_, t, dolares) = puestas.iter().find(|(x, ..)| x == s).expect(s);
+                assert!(
+                    (4 * MINUTO_MS..4 * MINUTO_MS + 2_000).contains(&(t - T)),
+                    "{s} {t}"
+                );
+                assert!(
+                    tope.is_none_or(|x| (0.8 * x..1.05 * x).contains(dolares)),
+                    "{s} {dolares}"
+                );
+            }
+            assert!(puestas
+                .iter()
+                .all(|(s, ..)| s == "C03USDT" || s == "C04USDT"));
         }
-        assert!(puestas
-            .iter()
-            .all(|(s, _)| s == "C03USDT" || s == "C04USDT"));
     }
 
     /// Lo que se decidió a las 8:59 de Nueva York no sigue comprando a las nueve, aunque no lleguen precios nuevos.
@@ -782,6 +802,46 @@ mod pruebas {
             memoria.desde,
             Mapa::from([("C03USDT".to_string(), (false, b.ahora()))])
         );
+    }
+
+    /// Con seis mil dólares, cada contrato lleva lo que se diga en dólares y no siete mil. El caso que debe fallar: que el tope
+    /// se cuente en partes de la cuenta, y crezca con ella.
+    #[tokio::test]
+    async fn entre_semana_en_un_contrato_no_se_ponen_mas_dolares_de_los_dichos() {
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let mayor = async |patrimonio: f64, dolares: Option<f64>| {
+            let b = Feria::nueva(T + 300);
+            let c = Cuenta {
+                patrimonio,
+                ..Default::default()
+            };
+            let ajustes = Ajustes {
+                veces: 14.0,
+                en_uno: Some(1.12),
+                pierde: 0.18,
+                dolares,
+                ..con_semana()
+            };
+            let mut memoria = Memoria::default();
+            let mut o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria)
+                .await
+                .unwrap();
+            b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+            b.pasa(1);
+            let mirada = Mirada::pide(&b, true).await.unwrap();
+            o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            let mayor = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs()));
+            mayor * 14.0 * patrimonio
+        };
+        assert!(mayor(6_500.0, None).await > 1_000.0);
+        for patrimonio in [500.0, 6_500.0] {
+            let hay = mayor(patrimonio, Some(100.0)).await;
+            assert!((hay - 100.0).abs() < 1e-6, "{patrimonio} {hay}");
+        }
+        // Con poco dinero manda lo de siempre
+        let poco = mayor(50.0, None).await;
+        assert!((10.0..100.0).contains(&poco), "{poco}");
+        assert_eq!(mayor(50.0, Some(100.0)).await, poco);
     }
 
     #[tokio::test]

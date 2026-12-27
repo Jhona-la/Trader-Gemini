@@ -141,6 +141,8 @@ pub struct Configuracion<'a> {
     pub en_uno: Option<f64>,
     /// La parte de la cuenta que se puede llevar ese salto, de 0,05 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
+    /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
+    pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
     pub delante_bolsa: bool,
     /// En cuántos contratos de bolsa se tienen órdenes a la vez, de 10 a 40. Si no se dice, los que deja Binance según cada
@@ -174,6 +176,7 @@ impl Default for Configuracion<'_> {
             cada_semana: None,
             en_uno: None,
             pierde_bolsa: None,
+            dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
             quita_bolsa: None,
@@ -206,6 +209,13 @@ impl Configuracion<'_> {
         if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.05..=0.2).contains(&x))
         {
             return Err("un salto se puede llevar de 0,05 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+        }
+        if (self.dolares_semana)
+            .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
+        {
+            return Err(
+                "en un contrato se ponen 10 dólares o más, y sólo si cada uno lleva lo suyo".into(),
+            );
         }
         if (self.contratos_bolsa).is_some_and(|n| !(10..=40).contains(&n)) {
             return Err("se tienen órdenes en 10 a 40 contratos de bolsa a la vez".into());
@@ -274,6 +284,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
+        dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
@@ -1414,6 +1425,8 @@ struct Ronda {
     sin_pareja: Mapa<f64>,
     /// En cuántos contratos se tienen órdenes a la vez, si se cuentan.
     contratos: Option<usize>,
+    /// Lo más que se pone en un contrato, en dólares, si hay tope.
+    dolares: Option<f64>,
     mesa: Mesa,
 }
 
@@ -1597,6 +1610,7 @@ impl Ronda {
             reales,
             sin_pareja,
             contratos: objetivo.vivo.as_ref().map(cerrada::Vivo::contratos),
+            dolares: objetivo.vivo.as_ref().and_then(cerrada::Vivo::dolares),
             mesa,
         })
     }
@@ -1619,7 +1633,7 @@ impl Ronda {
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::ORDEN * dinero;
+            let orden = cerrada::minima(dinero, self.dolares);
             let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
@@ -4813,6 +4827,23 @@ mod pruebas {
             let a = ajustes(&c).unwrap();
             assert_eq!(a.en_uno.is_some(), en_uno.is_some());
             assert_eq!(a.pierde, pierde_bolsa.unwrap_or(0.09));
+        }
+        for (en_uno, dolares_semana, vale) in [
+            (Some(1.12), Some(10.0), true),
+            (Some(1.12), Some(100.0), true),
+            (Some(1.12), Some(9.9), false),
+            (Some(1.12), Some(f64::NAN), false),
+            (Some(1.12), Some(f64::INFINITY), false),
+            (None, Some(100.0), false),
+        ] {
+            let c = Configuracion {
+                en_uno,
+                dolares_semana,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale, "{en_uno:?} {dolares_semana:?}");
+            let llegan = ajustes(&c).unwrap().dolares;
+            assert_eq!(llegan.map(f64::to_bits), dolares_semana.map(f64::to_bits));
         }
         // El que se deja fuera se escribe entero, o no se arranca
         let quita = |quita_bolsa| {

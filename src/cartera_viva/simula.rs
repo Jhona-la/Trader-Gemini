@@ -722,6 +722,9 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 .ok()
                 .map(|x| x.parse().unwrap()),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
+            dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
+                .ok()
+                .map(|x| x.parse().unwrap()),
             delante: del_entorno("TG_CARTERA_BOLSA_DELANTE", 0) == 1,
             contratos: std::env::var("TG_CARTERA_BOLSA_CONTRATOS")
                 .ok()
