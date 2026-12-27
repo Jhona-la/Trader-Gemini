@@ -64,6 +64,9 @@
 // Decodificador TGLL0001 del paquete, SIN copiarlo: vive en src/codec.rs junto
 // a este binario (src/bin/). encode solo lo usan las pruebas de este archivo;
 // en produccion el TGLL0001 lo escribe la captura, de ahi el allow(dead_code).
+#[macro_use]
+#[path = "../sin_ventana.rs"]
+mod sin_ventana;
 #[path = "../codec.rs"]
 #[allow(dead_code)]
 mod codec;

@@ -429,14 +429,16 @@ fn cada_pasada_deja_el_estado() {
     let mut r = reglas(&c);
     r.topes = vec![(clave(&c.0.join("cintas")), MIB)];
     r.barrer = false;
+    r.copia = Some(c.0.join("disco.json"));
     let sobra = c.pon("estudios/tmp/x", MIB, 99);
     let mut v = Vigia {
-        r: &r,
+        r: r.clone(),
         modo: None,
         historia: Vec::new(),
         nivel: Nivel::Bien,
         hallazgo: Hallazgo::default(),
         barrido: 0,
+        aviso: None,
     };
     let lee = || -> Value {
         serde_json::from_slice(&fs::read(r.carpeta.join("DISCO.json")).unwrap()).unwrap()
@@ -450,6 +452,8 @@ fn cada_pasada_deja_el_estado() {
     assert_eq!(e["sobra"], json!({"cuantas": 1, "bytes": MIB}));
     assert!(e["frase"].as_str().unwrap().starts_with("Quedan 50,0 GB."));
     assert!(sobra.exists(), "sin permiso para barrer sólo lo cuenta");
+    let copia = || fs::read(c.0.join("disco.json")).unwrap();
+    assert_eq!(copia(), fs::read(r.carpeta.join("DISCO.json")).unwrap());
     assert_eq!(fotos(&r.carpeta.join("fotos")).len(), 1);
     // Diez minutos después no repite la foto.
     v.pasada(t + HORA / 6, (300 * GIB, 900 * GIB)).unwrap();
@@ -489,15 +493,22 @@ fn con_permiso_barre_solo_cuando_hace_falta() {
     let r = reglas(&c);
     let x = c.pon("estudios/tmp/x", MIB, 99);
     let mut v = Vigia {
-        r: &r,
+        r: r.clone(),
         modo: None,
         historia: Vec::new(),
         nivel: Nivel::Bien,
         hallazgo: Hallazgo::default(),
         barrido: 0,
+        aviso: None,
     };
     v.pasada(ahora_ms(), (500 * GIB, 900 * GIB)).unwrap();
     assert!(x.exists(), "sobra sitio: no se toca nada");
+    // Una copia que no se puede escribir no estorba, y lo que falló queda dicho.
+    v.r.copia = Some(c.0.join("no/existe.json"));
+    v.aviso = Some("algo".into());
+    v.pasada(ahora_ms() + HORA, (500 * GIB, 900 * GIB)).unwrap();
+    let t = fs::read_to_string(r.carpeta.join("DISCO.json")).unwrap();
+    assert!(t.contains(r#""aviso": "algo""#));
 }
 
 #[test]

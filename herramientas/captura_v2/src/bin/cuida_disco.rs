@@ -16,6 +16,9 @@
 //! ya compilados se quedan) y los archivos de una carpeta de temporales. Nunca enlaces,
 //! `.git`, fotos, vídeos ni documentos, ni nada tocado hace menos de lo que diga la regla.
 
+#[macro_use]
+#[path = "../sin_ventana.rs"]
+mod sin_ventana;
 #[allow(dead_code, unused_imports)]
 #[path = "../modo_fondo.rs"]
 mod modo_fondo;
@@ -97,7 +100,7 @@ enum Que {
     Temporales,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Regla {
     que: Que,
     donde: Vec<PathBuf>,
@@ -105,10 +108,12 @@ struct Regla {
     sin_tocar_h: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Reglas {
     raices: Vec<PathBuf>,
     carpeta: PathBuf,
+    /// Dónde dejar además DISCO.json, para quien no lee `carpeta` (el tablero).
+    copia: Option<PathBuf>,
     /// Carpetas de cintas: entre todas no pasan de `tope_cintas`.
     cintas: Vec<PathBuf>,
     tope_cintas: u64,
@@ -130,8 +135,8 @@ struct Reglas {
 
 impl Reglas {
     fn lee(p: &Path) -> io::Result<Self> {
-        let v: Value = serde_json::from_slice(&fs::read(p)?)?;
-        Self::de(&v).map_err(|e| error(format!("{}: {e}", p.display())))
+        let lee = || Self::de(&serde_json::from_slice(&fs::read(p)?)?);
+        lee().map_err(|e: io::Error| error(format!("{}: {e}", p.display())))
     }
 
     fn de(v: &Value) -> io::Result<Self> {
@@ -182,6 +187,7 @@ impl Reglas {
                 .as_str()
                 .map(PathBuf::from)
                 .ok_or_else(|| error("falta carpeta"))?,
+            copia: v["copia"].as_str().map(PathBuf::from),
             cintas: rutas(&v["cintas"]),
             tope_cintas: gib("tope_cintas_gb")?,
             reserva: gib("reserva_gb")?,
@@ -986,18 +992,20 @@ fn de_un_dia_antes(dir: &Path, ahora: &Foto) -> Option<Foto> {
 }
 
 struct Vigia<'a> {
-    r: &'a Reglas,
+    r: Reglas,
     modo: Option<&'a ModoFondo>,
     historia: Vec<(u64, u64)>,
     nivel: Nivel,
     hallazgo: Hallazgo,
     /// Cuándo se barrió por última vez.
     barrido: u64,
+    /// Lo que falló la última vez: nadie mira la salida de un programa sin ventana.
+    aviso: Option<String>,
 }
 
 impl Vigia<'_> {
     fn pasada(&mut self, ahora: u64, (libre_ya, total): (u64, u64)) -> io::Result<()> {
-        let r = self.r;
+        let r = &self.r.clone();
         let libro = r.carpeta.join("LIBRE.jsonl");
         self.historia.push((ahora, libre_ya));
         anota(&libro, &json!({"utc_ms": ahora, "libre": libre_ya}))?;
@@ -1012,7 +1020,8 @@ impl Vigia<'_> {
         }
         let dir = r.carpeta.join("fotos");
         let antes = self.nivel;
-        (self.nivel, _) = estado(r, &self.historia, total, antes, &self.hallazgo);
+        // Se escribe antes y después: la foto tarda, y mientras tanto alguien puede estar mirando.
+        self.escribe(total, antes)?;
         // Si el disco se pone peor, se mira ya quién ha sido, sin esperar a la hora.
         let toca = self.hallazgo.utc_ms + r.foto_cada_h * HORA <= ahora
             || (self.nivel > antes && self.hallazgo.utc_ms + 2 * HORA <= ahora);
@@ -1031,14 +1040,23 @@ impl Vigia<'_> {
             self.barrido = ahora;
             barre(r, &lo_que_sobra(r, ahora), r.comodo + 5 * GIB)?;
         }
-        let (n, v) = estado(r, &self.historia, total, antes, &self.hallazgo);
+        self.escribe(total, antes)
+    }
+
+    fn escribe(&mut self, total: u64, antes: Nivel) -> io::Result<()> {
+        let (n, mut v) = estado(&self.r, &self.historia, total, antes, &self.hallazgo);
         self.nivel = n;
-        pon(&r.carpeta.join("DISCO.json"), &format!("{v:#}\n"))?;
-        Ok(())
+        v["aviso"] = json!(self.aviso);
+        let texto = format!("{v:#}\n");
+        if let Some(c) = &self.r.copia {
+            // Es para mirar: si no se puede, lo demás sigue.
+            pon(c, &texto).unwrap_or_else(|e| eprintln!("AVISO: {}: {e}", c.display()));
+        }
+        pon(&self.r.carpeta.join("DISCO.json"), &texto)
     }
 }
 
-fn vigilar(r: &Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
+fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
     let cerrojo = File::options()
         .create(true)
         .truncate(false)
@@ -1060,22 +1078,34 @@ fn vigilar(r: &Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
         .filter_map(|p| Foto::lee(p, false).ok())
         .find(|f| !f.exacta);
     let mut v = Vigia {
-        r,
         modo,
         historia: lee_historia(&r.carpeta.join("LIBRE.jsonl")),
         nivel: Nivel::Bien,
         hallazgo: ultima.map_or_else(Hallazgo::default, |f| {
-            hallazgo(r, de_un_dia_antes(&dir, &f).as_ref(), &f)
+            hallazgo(&r, de_un_dia_antes(&dir, &f).as_ref(), &f)
         }),
         barrido: 0,
+        aviso: None,
+        r,
     };
     loop {
         if let Some(m) = modo {
             m.esperar_si_pausa();
         }
-        if let Err(e) = libre(&r.carpeta).and_then(|l| v.pasada(ahora_ms(), l)) {
-            eprintln!("AVISO: {e}");
-        }
+        // Un cambio en las reglas vale desde la siguiente vuelta, sin cerrar nada.
+        let nuevas = Reglas::lee(reglas).and_then(|r| {
+            let misma = r.carpeta == v.r.carpeta;
+            misma
+                .then_some(r)
+                .ok_or_else(|| error("para cambiar carpeta hay que cerrarlo"))
+        });
+        let hecho = libre(&v.r.carpeta).and_then(|l| {
+            if let Ok(r) = &nuevas {
+                v.r = r.clone();
+            }
+            v.pasada(ahora_ms(), l)
+        });
+        v.aviso = hecho.err().or(nuevas.err()).map(|e| e.to_string());
         thread::sleep(CADA);
     }
 }
@@ -1178,7 +1208,7 @@ fn main() -> io::Result<()> {
     fs::create_dir_all(&r.carpeta)?;
     let modo = modo_fondo::desde_args(&a);
     match orden.as_str() {
-        "vigilar" => vigilar(&r, modo.as_ref()),
+        "vigilar" => vigilar(Path::new(reglas), r, modo.as_ref()),
         "mirar" => {
             let contra = a
                 .iter()
