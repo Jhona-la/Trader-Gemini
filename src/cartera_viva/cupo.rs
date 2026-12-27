@@ -17,6 +17,8 @@ pub(super) const CICLO_MS: u64 = 600_000;
 #[derive(Default)]
 pub(super) struct Estado {
     ciclo: Option<u64>,
+    pedido: u64,
+    fallo: bool,
     hasta: Mapa<u64>,
     avisado: bool,
     pub(super) cupo: Cupo,
@@ -38,12 +40,14 @@ pub(super) fn sobre_la_mitad(f: &Value) -> bool {
 }
 
 impl Estado {
+    /// Una vez por ciclo, y otra al minuto si no contestó.
     pub(super) fn toca(&mut self, ahora: u64) -> bool {
         let ciclo = ahora / CICLO_MS;
-        if ahora % CICLO_MS < 10_000 || self.ciclo.is_some_and(|c| c >= ciclo) {
+        let repite = self.fallo && ahora >= self.pedido + MINUTO_MS;
+        if ahora % CICLO_MS < 10_000 || !repite && self.ciclo.is_some_and(|c| c >= ciclo) {
             return false;
         }
-        self.ciclo = Some(ciclo);
+        (self.ciclo, self.pedido, self.fallo) = (Some(ciclo), ahora, false);
         self.hasta.retain(|_, fin| *fin > ahora);
         true
     }
@@ -51,6 +55,7 @@ impl Estado {
         let json = |s: &String| serde_json::from_str::<Value>(s).ok();
         let datos = texto.as_ref().ok().and_then(json).unwrap_or_default();
         let Some(lista) = datos["indicators"].as_object() else {
+            self.fallo = true;
             if !std::mem::replace(&mut self.avisado, true) {
                 let e = texto.err().unwrap_or_else(|| "sin indicadores".into());
                 eprintln!("BOLSA apiTradingStatus: {e}");
@@ -173,6 +178,18 @@ impl Cupo {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    // Sin `fallo`, un error al empezar el ciclo deja diez minutos sin saber si Binance ha parado algo.
+    #[test]
+    fn si_no_contesta_se_vuelve_a_mirar_al_minuto() {
+        let mut e = Estado::default();
+        let t = CICLO_MS + 10_000;
+        assert!(e.toca(t));
+        e.recibir(Err("503".into()));
+        assert!(!e.toca(t + MINUTO_MS - 1) && e.toca(t + MINUTO_MS));
+        e.recibir(Ok(r#"{"indicators":{}}"#.into()));
+        assert!(!e.toca(2 * CICLO_MS - 1) && e.toca(2 * CICLO_MS + 10_000));
+    }
 
     // Hasta la última retirada cuenta una sola vez, incluso entre dos pulsos.
     #[test]

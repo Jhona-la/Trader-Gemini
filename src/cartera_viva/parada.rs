@@ -103,6 +103,10 @@ impl Motor {
         let seguros = &mut self.registro.diario.seguros;
         for a in seguros.values_mut() {
             a.vivas.values_mut().for_each(|v| v.1 = 0);
+            // Se paró sin saber si el temporizador se renovó: se mira ya, no cuando tocaba el siguiente
+            if a.consultar_reloj {
+                a.renovar = a.renovar.min(b.ahora());
+            }
         }
         for (s, id, x) in oido::abre(m).iter().filter_map(leer) {
             let a = seguros.entry(s.into()).or_default();

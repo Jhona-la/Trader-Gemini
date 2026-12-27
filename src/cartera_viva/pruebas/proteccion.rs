@@ -392,6 +392,25 @@ async fn un_503_en_dos_relojes_exige_una_lista_incluso_tras_reiniciar() {
     assert_eq!((p.consultas, p.vencen.len()), (2, 2));
 }
 
+// Sin adelantar `renovar` al arrancar, se espera al turno siguiente con el temporizador en duda.
+#[tokio::test]
+async fn tras_el_corte_se_mira_ya_el_reloj_que_quedo_en_duda() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    // Se apunta en el diario y se va la luz antes de que salga
+    b.plaza.lock().unwrap().avanzar(T + 45_000);
+    m.renovar(&b, T + 45_000, false);
+    let bytes = serde_json::to_vec(&m.registro).unwrap();
+    drop(m);
+    b.plaza.lock().unwrap().avanzar(T + 46_000);
+    let mut m = Motor::nuevo(serde_json::from_slice(&bytes).unwrap(), T + 46_000);
+    m.iniciar_paradas(b.as_ref(), true);
+    pulso(&b, &mut m, 46_000, 100., false).await;
+    let p = b.plaza.lock().unwrap();
+    assert_eq!((p.consultas, p.vencen[A]), (1, T + 166_000));
+}
+
 // Sin conservar renovar en el diario, se empezaría a contar con el reloj aún puesto.
 #[tokio::test]
 async fn la_vuelta_sobrevive_al_reinicio_con_parada_y_reloj_sin_acuse() {

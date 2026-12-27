@@ -1,7 +1,7 @@
 //! Una conexión sólo queda libre al consumir el cuerpo. El servidor retiene cada
 //! respuesta hasta que el ensayo ha visto la petición que le corresponde.
 use super::*;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{advance, timeout};
@@ -289,6 +289,103 @@ async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
     };
     tokio::select! {
         r = vigia => panic!("se fue con una posición: {r:?}"),
+        _ = guion => {}
+    }
+}
+
+// Sin esperarlos, el primer reparto salía como con cinco veces. Sin repetir al minuto, un fallo dejaba una hora sin tramos. Sin
+// volver a pedir, los de la hora anterior valían toda la siguiente.
+#[tokio::test(start_paused = true)]
+async fn los_tramos_que_fallan_o_llegan_tarde_se_vuelven_a_pedir() {
+    struct Lenta {
+        origen: Instant,
+        salta: AtomicU64,
+        pulsos: mpsc::UnboundedSender<()>,
+        visitas: AtomicU64,
+        calculos: AtomicU64,
+        suelta: tokio::sync::Notify,
+    }
+    impl Bolsa for Lenta {
+        fn ahora(&self) -> u64 {
+            T + self.origen.elapsed().as_millis() as u64 + self.salta.load(Relaxed)
+        }
+        async fn tramos(&self) -> Resultado<Tablas> {
+            let van = self.visitas.fetch_add(1, Relaxed);
+            if van < 2 {
+                self.suelta.notified().await;
+            }
+            if van == 0 {
+                return Err("503".into());
+            }
+            tramos_simulados([S.to_owned()], 20, 1e9)
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.pulsos.send(()).unwrap();
+            Ok(cuenta(0., INICIO))
+        }
+        async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {
+            unreachable!()
+        }
+        async fn datos(&self, d: Dato<'_>) -> Resultado<Value> {
+            // Sin objetivo ni órdenes, los libros sólo los pide el cálculo
+            self.calculos
+                .fetch_add(u64::from(matches!(d, Dato::Libros)), Relaxed);
+            Ok(Value::Null)
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            Ok(contratos())
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+    }
+    let (pulsos, mut rx) = mpsc::unbounded_channel();
+    let b = Arc::new(Lenta {
+        origen: Instant::now(),
+        salta: AtomicU64::new(0),
+        pulsos,
+        visitas: AtomicU64::new(0),
+        calculos: AtomicU64::new(0),
+        suelta: tokio::sync::Notify::new(),
+    });
+    let estado = ruta("tramos");
+    let config = Configuracion {
+        estado: &estado,
+        tope: Some(2.),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    let guion = async {
+        let mut pasan = async |ms: u64, veces: usize| {
+            for _ in 0..veces {
+                advance(Duration::from_millis(ms)).await;
+                // El disco va en otro hilo y no entiende de este reloj
+                let fin = std::time::Instant::now() + Duration::from_millis(2);
+                while std::time::Instant::now() < fin {
+                    tokio::task::yield_now().await;
+                }
+                while rx.try_recv().is_ok() {}
+            }
+            (b.visitas.load(Relaxed), b.calculos.load(Relaxed) > 0)
+        };
+        assert_eq!(pasan(100, 8).await, (1, false));
+        assert_eq!(pasan(100, 30).await, (1, true));
+        b.suelta.notify_one();
+        assert_eq!(pasan(1000, 50).await.0, 1);
+        assert_eq!(pasan(1000, 80).await.0, 2);
+        // Cambia el periodo con la segunda en camino: llega, y se piden los de ahora
+        b.salta.store(PERIODO, Relaxed);
+        assert_eq!(pasan(1000, 65).await.0, 2);
+        b.suelta.notify_one();
+        assert_eq!(pasan(1000, 65).await.0, 3);
+        assert_eq!(pasan(1000, 130).await.0, 3);
+    };
+    tokio::select! {
+        r = vigia => panic!("se fue: {r:?}"),
         _ = guion => {}
     }
 }
@@ -974,4 +1071,18 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
             3
         );
     });
+}
+
+// Sin mirar `resueltas`, la cuenta leída antes del llenado manda un segundo cierre.
+#[test]
+fn al_liquidar_no_se_cierra_dos_veces_lo_que_acaba_de_cerrarse() {
+    let mut m = motor();
+    m.registro.diario.liquidando = true;
+    let (c, reglas, mut salida) = (cuenta(0.5, INICIO), contratos(), vec![]);
+    m.resueltas.insert(7, S.into());
+    m.liquidar(T, &c, &reglas, &mut salida).unwrap();
+    assert!(salida.is_empty());
+    m.resueltas.clear();
+    m.liquidar(T + 1, &c, &reglas, &mut salida).unwrap();
+    assert_eq!(salida.len(), 1);
 }

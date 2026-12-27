@@ -3123,7 +3123,7 @@ impl Comun {
         (lado != Lado::Compra || precio <= m * sube).then_some(())?;
         (lado != Lado::Venta || precio >= m * baja).then_some(())?;
         let f = p.precio.map_or(regla.mercado, |_| regla.limite);
-        if self.tope.is_none() || cierre {
+        if self.tope.is_none() {
             (cierre || q * precio >= f.min_notional).then_some(())?;
             return self.cupo.reservar(s, cierre);
         };
@@ -3731,8 +3731,11 @@ impl Motor {
             if ocupados >= MAX_ENVIOS {
                 break;
             }
+            // Lo que ha terminado mientras se leía la cuenta puede salir en ella sin cerrar: a la vuelta siguiente se sabe
+            let suya = |otra| s == otra;
             if self.descansa(s, true, ahora)
-                || self.registro.pendientes.values().any(|otra| s == otra)
+                || self.registro.pendientes.values().any(suya)
+                || self.resueltas.values().any(suya)
             {
                 continue;
             }
@@ -4385,6 +4388,15 @@ fn resumen(viajes: &mut Vec<Marcas>) -> String {
     texto
 }
 
+/// Han llegado los tramos. Con ellos no hacen falta otros hasta la hora siguiente, si no ha empezado ya.
+fn recibe_tramos(nuevas: Resultado<Tablas>, tramos: &mut Arc<Tablas>, pedir: &mut Option<Instant>) {
+    let bien = nuevas.is_ok();
+    cerrada::actualizar_tramos(tramos, nuevas);
+    if bien && !tramos.is_empty() && pedir.is_some_and(|x| x > Instant::now()) {
+        *pedir = None;
+    }
+}
+
 struct Camino<'a, B> {
     b: &'a Arc<B>,
     config: Configuracion<'a>,
@@ -4443,6 +4455,10 @@ async fn vigilar<B: Bolsa>(
     let mut marcas = JoinSet::new();
     let mut actualizar = Instant::now();
     let mut tablas = JoinSet::<Resultado<Tablas>>::new();
+    // Cuándo hay que pedirlos: al cambiar la hora, y al minuto si no llegaron.
+    let mut pedir_tramos = Some(Instant::now());
+    // Sin tramos se reparte como con cinco veces: a los primeros se les espera, pero una vez y un segundo.
+    let mut espera_tramos = true;
     let mut descartar_calculo = false;
     let mut memoria = Memoria::nueva(config.velas);
     let mut objetivo: Option<Objetivo> = None;
@@ -4606,7 +4622,7 @@ async fn vigilar<B: Bolsa>(
             indicadores.spawn(async move { bolsa.revisar_cupo(t).await });
         }
         if let Some(Ok(nuevas)) = tablas.try_join_next() {
-            cerrada::actualizar_tramos(&mut tramos, nuevas);
+            recibe_tramos(nuevas, &mut tramos, &mut pedir_tramos);
         }
         let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
         let cada = vivo.map_or(receta.cada(), cerrada::Vivo::cada);
@@ -4669,14 +4685,18 @@ async fn vigilar<B: Bolsa>(
         let t = b.ahora();
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
-            if (receta.es_bolsa() || config.tope.is_some()) && tablas.is_empty() {
-                let bolsa = Arc::clone(&b);
-                tablas.spawn(async move { bolsa.tramos().await });
-            }
+            pedir_tramos = Some(Instant::now());
             objetivo = None;
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
             reintentar = Instant::now();
+        }
+        let hacen_falta = receta.es_bolsa() || config.tope.is_some();
+        let toca = pedir_tramos.is_some_and(|x| Instant::now() >= x);
+        if hacen_falta && hora_valida && tablas.is_empty() && toca {
+            pedir_tramos = Some(Instant::now() + Duration::from_secs(60));
+            let bolsa = Arc::clone(&b);
+            tablas.spawn(async move { bolsa.tramos().await });
         }
         // Cerrar todo de golpe a la hora costó una noche entera de ganancias (26 de diciembre)
         let recoge = config.recoge * MINUTO_MS;
@@ -4805,8 +4825,17 @@ async fn vigilar<B: Bolsa>(
             ahora = b.ahora();
         }
         // Si los tramos llegaron durante la cuenta sirven ya para el primer reparto.
-        if let Some(Ok(nuevas)) = tablas.try_join_next() {
-            cerrada::actualizar_tramos(&mut tramos, nuevas);
+        let primeros = std::mem::take(&mut espera_tramos) && !tablas.is_empty();
+        let llegan = match primeros {
+            true => {
+                let un_segundo = Duration::from_secs(1);
+                let espera = tokio::time::timeout(un_segundo, tablas.join_next());
+                esperar!(espera).ok().flatten()
+            }
+            false => tablas.try_join_next(),
+        };
+        if let Some(Ok(nuevas)) = llegan {
+            recibe_tramos(nuevas, &mut tramos, &mut pedir_tramos);
         }
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
