@@ -282,6 +282,8 @@ pub(super) struct Vivo {
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
+    #[cfg(test)]
+    pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
 
 impl Vivo {
@@ -423,6 +425,10 @@ impl Vivo {
             Regla::Abierta(dia, sabe) => {
                 let minutero = &mut memoria.minutero;
                 let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                #[cfg(test)]
+                if let Some(n) = &self.notas {
+                    n.lock().unwrap().clone_from(&notas);
+                }
                 match &reparte {
                     None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
                     Some(r) => {
@@ -720,6 +726,8 @@ pub(super) async fn calcular(
         ajustes: ajustes.clone(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: ahora,
+        #[cfg(test)]
+        notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     };
     Quieren {
         pesos: o.pesos,
@@ -739,7 +747,7 @@ pub(super) async fn calcular(
 }
 
 #[cfg(test)]
-mod pruebas {
+pub(super) mod pruebas {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -749,7 +757,7 @@ mod pruebas {
     const TODOS: usize = 20;
 
     // Mismo historial reescalado, desvíos de signo alterno. A mayor índice, más promete.
-    fn escenario(en_uno: f64) -> (Vivo, Mirada, Mapa<Reglas>) {
+    pub(in crate::cartera_viva) fn escenario(en_uno: f64) -> (Vivo, Mirada, Mapa<Reglas>) {
         let reglas = catalogo(&info()).unwrap();
         let nombres: Vec<_> = reglas.keys().cloned().collect();
         let precios = nombres
@@ -788,6 +796,7 @@ mod pruebas {
             },
             nombres,
             mirado: T + MINUTO_MS,
+            notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
     }

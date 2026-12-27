@@ -627,7 +627,7 @@ fn las_paradas_cuentan_en_el_cupo_aunque_no_haya_ronda() {
     assert_eq!(oido::abre(&m.comun).cupo.vivas[0].len(), 40);
 }
 
-// 9. Mandar línea a línea en reponer necesita una escritura del diario por orden: aquí el disco sólo da una.
+// 9. Mandar línea a línea necesita una escritura del diario por orden: aquí el disco sólo da una.
 #[test]
 fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -679,7 +679,8 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
         b.origen_utc.store(t, Relaxed);
         c.libros = libros(b.ahora());
         // El disco escribe una vez y se queda ocupado hasta el final del ensayo
-        let reponer = c.reponer(&mut m, vec![0, 1, 2], b.ahora());
+        let lote = c.repuestas(&mut m, vec![0, 1, 2], b.ahora());
+        let mandar = c.mandar(&mut m, lote, b.ahora());
         let (libera, espera) = std::sync::mpsc::channel::<()>();
         let mirar = async {
             tokio::task::yield_now().await;
@@ -699,7 +700,7 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
             libera.send(()).unwrap();
             ocupa.await.unwrap();
         };
-        tokio::join!(reponer, mirar);
+        tokio::join!(mandar, mirar);
         assert_eq!(
             Registro::leer(&estado, "prueba".into())
                 .unwrap()
