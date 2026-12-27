@@ -71,6 +71,7 @@ type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
 type Abiertas = BTreeMap<u64, String>;
 
+pub use cerrada::Resultados;
 /// De aquí salen las velas, la prima, los pagos y el volumen: datos públicos, sin clave. En Testnet casi
 /// nadie negocia, y los modelos aprendieron con el mercado de verdad.
 use execution_engine::client::BINANCE_BASE_URL as MERCADO;
@@ -155,6 +156,8 @@ pub struct Configuracion<'a> {
     pub contratos_bolsa: Option<usize>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
+    /// Entre semana no se lleva nada de una empresa mientras da resultados, si se sabe cuándo.
+    pub resultados: Option<&'a Arc<Resultados>>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -186,6 +189,7 @@ impl Default for Configuracion<'_> {
             delante_bolsa: false,
             contratos_bolsa: None,
             quita_bolsa: None,
+            resultados: None,
             parejas: 0.0,
             velas: None,
         }
@@ -298,6 +302,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
+        resultados: config.resultados.cloned(),
     })
 }
 
@@ -2260,12 +2265,15 @@ enum Papel {
     Bolsa,
 }
 
+/// Lo que contestará Binance en una prueba: a qué petición, y con qué.
+#[cfg(test)]
+type Respuestas = std::collections::VecDeque<(Metodo, &'static str, Resultado<String>)>;
+
 struct Testnet {
     paradas: Option<Mutex<Vec<Value>>>,
     papel: Papel,
     #[cfg(test)]
-    respuestas:
-        Option<Mutex<std::collections::VecDeque<(Metodo, &'static str, Resultado<String>)>>>,
+    respuestas: Option<Mutex<Respuestas>>,
     canal: Option<oido::Canal>,
     estado_api: Arc<Mutex<cupo::Estado>>,
     /// Los contratos que no son de criptomonedas, coticen o no. Se fija al arrancar.
@@ -3562,6 +3570,20 @@ pub fn de_semana(
     };
     let sabe = DeSemana::lee(&bytes).ok_or(ROTO)?;
     println!("BOLSA SEMANA hasta={} sha256={huella}", sabe.hasta);
+    Ok(Some(Arc::new(sabe)))
+}
+
+/// Cuándo dan resultados las empresas, si se pide. Sin archivo ni huella, `None`: se opera como cualquier otro día.
+pub fn resultados(
+    ruta: Option<OsString>,
+    firmada: Option<OsString>,
+) -> Resultado<Option<Arc<Resultados>>> {
+    let Some((bytes, huella)) = firmado(ruta, firmada)? else {
+        return Ok(None);
+    };
+    let sabe = Resultados::lee(&bytes).ok_or("el calendario de resultados está dañado")?;
+    let (n, hasta) = sabe.cuantos();
+    println!("BOLSA RESULTADOS contratos={n} hasta={hasta} sha256={huella}");
     Ok(Some(Arc::new(sabe)))
 }
 

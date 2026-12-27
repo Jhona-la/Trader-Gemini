@@ -213,7 +213,7 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
     assert_eq!(primera["positionSide"], "LONG");
     assert_eq!(numero(&primera["triggerPrice"]).unwrap(), 89.5);
     pulso(&b, &mut m, 31_000, 105.0, false).await;
-    assert_eq!(vivas(), [primera.clone()]);
+    assert_eq!(vivas(), std::slice::from_ref(&primera));
     b.plaza.lock().unwrap().perder_acuse = true;
     pulso(&b, &mut m, 32_000, 110.0, false).await;
     assert_eq!(vivas().len(), 2);
@@ -434,16 +434,15 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
             m.acuse_parada(fin.unwrap(), ahora);
         }
     }
-    let p = b.plaza.lock().unwrap();
-    // Sin historial de la posición heredada, se usa el suelo del 5 %.
-    assert_eq!(p.vivas().len(), 25);
-    assert!(p
-        .vivas()
-        .iter()
-        .all(|v| numero(&v["triggerPrice"]) == Ok(95.0)));
-    assert_eq!(p.peticiones.iter().map(|x| x.2).sum::<usize>(), 500);
-    assert_eq!(p.peticiones.iter().map(|x| x.3).sum::<usize>(), 25);
-    drop(p);
+    {
+        let p = b.plaza.lock().unwrap();
+        // Sin historial de la posición heredada, se usa el suelo del 5 %.
+        assert_eq!(p.vivas().len(), 25);
+        let a_95 = |v: &Value| numero(&v["triggerPrice"]) == Ok(95.0);
+        assert!(p.vivas().iter().all(a_95));
+        assert_eq!(p.peticiones.iter().map(|x| x.2).sum::<usize>(), 500);
+        assert_eq!(p.peticiones.iter().map(|x| x.3).sum::<usize>(), 25);
+    }
     m.registro.pendientes.retain(|_, s| s.as_str() == "B0USDT");
     let objetivo = de_bolsa([("B0USDT".into(), (0.1, 100.0))].into());
     let cuenta = Cuenta {

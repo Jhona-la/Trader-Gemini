@@ -37,6 +37,9 @@
 //! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
+//! TG_CARTERA_BOLSA_RESULTADOS y TG_CARTERA_BOLSA_RESULTADOS_SHA256, un JSON con las horas en que cada empresa puede dar
+//! resultados, {"JPMUSDT": [[desde, hasta]]} en milisegundos UTC. Entre semana no se lleva nada suyo desde media hora antes
+//! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Sin ellas se opera como cualquier otro día.
 //! TG_CARTERA_BOLSA_PARADA=1 deja en Binance una parada por cada posición de bolsa y un temporizador que quita sus órdenes si
 //! el programa calla dos minutos. Lo abierto queda protegido aunque se apague el PC. Sin ella no se pide nada de eso.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
@@ -48,7 +51,7 @@
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
-    aprendido, de_semana, ejecutar, escuchar, mirar, Configuracion, TESTNET,
+    aprendido, de_semana, ejecutar, escuchar, mirar, resultados, Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -98,6 +101,10 @@ fn arrancar() -> Result<(), String> {
     let semana = de_semana(
         pide("TG_CARTERA_BOLSA_SEMANA"),
         pide("TG_CARTERA_BOLSA_SEMANA_SHA256"),
+    )?;
+    let resultados = resultados(
+        pide("TG_CARTERA_BOLSA_RESULTADOS"),
+        pide("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
@@ -160,6 +167,7 @@ fn arrancar() -> Result<(), String> {
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
         quita_bolsa: quita.as_deref(),
+        resultados: resultados.as_ref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,
         velas,

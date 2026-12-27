@@ -89,8 +89,8 @@ impl<'a> EnVivo<'a> {
             let cuanto = |x: f64| if x.is_nan() { 0.0 } else { x };
             let mut hora: f64 = v.hora.iter().copied().map(cuanto).sum();
             let mut noticia = v.noticia.map(|h| h + CERCA);
-            for j in 0..ULTIMO {
-                hora += cuanto(p[j]) - cuanto(v.hora[j]);
+            for (j, (entra, sale)) in p.iter().zip(&v.hora).enumerate().take(ULTIMO) {
+                hora += cuanto(*entra) - cuanto(*sale);
                 if hora.abs() > tope {
                     noticia = Some(ULTIMO - j);
                 }

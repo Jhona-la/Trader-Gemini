@@ -183,6 +183,40 @@ pub(super) struct Ajustes {
     pub(super) contratos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
+    /// Cuándo da resultados la empresa de cada contrato.
+    pub(super) resultados: Option<Arc<Resultados>>,
+}
+
+/// De cada contrato, entre qué horas puede dar resultados su empresa, en milisegundos.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Resultados(Mapa<Vec<(u64, u64)>>);
+
+impl Resultados {
+    /// Lo que se lleva se empieza a vender media hora antes, que es lo que una salida espera en el libro antes de cruzar.
+    const ANTES_MS: u64 = 30 * MINUTO_MS;
+
+    pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
+        let r: Self = serde_json::from_slice(bytes).ok()?;
+        let dia = |a: u64, b: u64| (1..=24 * HORA_MS).contains(&b.saturating_sub(a));
+        let bien = |(s, v): (&String, &Vec<(u64, u64)>)| {
+            s.ends_with("USDT") && v.iter().all(|(a, b)| *a > Self::ANTES_MS && dia(*a, *b))
+        };
+        (!r.0.is_empty() && r.0.iter().all(bien)).then_some(r)
+    }
+
+    /// Cuántos contratos, y hasta cuándo se sabe.
+    pub(super) fn cuantos(&self) -> (usize, u64) {
+        let fin = self.0.values().flatten().map(|v| v.1).max();
+        (self.0.len(), fin.unwrap_or_default())
+    }
+
+    /// Ni se abre ni se guarda nada de ese contrato: una acción salta con sus resultados entre un 5 y un 20 %, y hacia dónde no
+    /// se sabe. PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md.
+    fn calla(&self, s: &str, ahora: u64) -> bool {
+        (self.0.get(s).into_iter().flatten())
+            .any(|(a, b)| (a - Self::ANTES_MS..*b).contains(&ahora))
+    }
 }
 
 impl Ajustes {
@@ -215,6 +249,7 @@ impl Default for Ajustes {
             delante: false,
             contratos: None,
             quita: BTreeSet::new(),
+            resultados: None,
         }
     }
 }
@@ -405,6 +440,14 @@ impl Vivo {
             }
         }
         .ok_or("contratos insuficientes")?;
+        if let Some(r) = self.ajustes.resultados.as_ref().filter(|_| self.abierta()) {
+            for (s, p) in self.nombres.iter().zip(&mut pesos) {
+                if r.calla(s, ahora) && p.is_finite() {
+                    *p = 0.0;
+                    gana.remove(s);
+                }
+            }
+        }
         // ¿Hace falta una orden para llegar a ese peso?
         let minima = minima(total, self.dolares());
         let hace_falta = |i: usize, p: f64| {
@@ -1004,6 +1047,7 @@ mod pruebas {
         delante: false,
         contratos: None,
         quita: BTreeSet::new(),
+        resultados: None,
     };
 
     fn contrato(i: usize) -> Value {

@@ -352,7 +352,11 @@ pub(super) fn notas(
 }
 
 fn hueco((c, v): (f64, f64)) -> f64 {
-    (v > c).then(|| (v - c) / (v + c) * 1e4).unwrap_or(f64::NAN)
+    if v > c {
+        (v - c) / (v + c) * 1e4
+    } else {
+        f64::NAN
+    }
 }
 
 #[derive(Default)]
@@ -1161,6 +1165,53 @@ mod pruebas {
         let pedidos = b.han_pedido();
         assert_eq!(pedidos.len(), TODOS * 2);
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
+    }
+
+    /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual.
+    #[tokio::test]
+    async fn de_una_empresa_que_da_resultados_no_se_lleva_nada() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        let lee = |de: u64, a: u64| {
+            let hace_dias = T - 100 * HORA_MS;
+            let v = json!({ &tres: [[hace_dias, hace_dias + HORA_MS]], &cuatro: [[de, a]] });
+            Resultados::lee(v.to_string().as_bytes())
+        };
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (hora, media) = (T + MINUTO_MS + 300, 30 * MINUTO_MS);
+        // El tres los dio hace días. Del cuatro se prueba el antes, el borde de media hora, durante y el después
+        for (de, a, pesa) in [
+            (hora + media + 1, hora + 2 * media, true),
+            (hora + media, hora + 2 * media, false),
+            (hora - media, hora + 1, false),
+            (hora - media, hora, true),
+        ] {
+            let ajustes = Ajustes {
+                resultados: lee(de, a).map(Arc::new),
+                ..con_semana()
+            };
+            for lleva in [0.0, -1.0] {
+                let mut cuenta = de_sobra();
+                if lleva != 0.0 {
+                    cuenta.posiciones.insert(cuatro.clone(), lleva);
+                }
+                let mut memoria = Memoria::default();
+                b.ahora.store(T + 300, Ordering::Relaxed);
+                b.salta.store(u64::MAX, Ordering::Relaxed);
+                let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria).await;
+                let mut o = o.unwrap();
+                b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+                b.pasa(1);
+                let mirada = Mirada::pide(&b, true).await.unwrap();
+                o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+                assert!(o.pesos[&tres].0 > 0.0);
+                assert_eq!(o.pesos[&cuatro].0 < 0.0, pesa, "{de} {a} {lleva}");
+                assert!(pesa || !o.gana.contains_key(&cuatro));
+            }
+        }
+        // Un calendario del revés, de más de un día o vacío no se admite
+        assert!(lee(hora, hora).is_none() && lee(hora, hora + 25 * HORA_MS).is_none());
+        assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
     }
 
     /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y

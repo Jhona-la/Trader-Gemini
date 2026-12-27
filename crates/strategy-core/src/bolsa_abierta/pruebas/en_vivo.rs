@@ -305,8 +305,8 @@ fn se_pregunta_por_serie_y_se_valida_el_minuto() {
 }
 
 fn tiempos(nombre: &str, muestras: &mut [Duration]) {
-    let mut peores: Vec<_> = muestras
-        .chunks_exact(100)
+    let (grupos, _) = muestras.as_chunks::<100>();
+    let mut peores: Vec<_> = (grupos.iter())
         .map(|grupo| *grupo.iter().max().unwrap())
         .collect();
     peores.sort_unstable();
