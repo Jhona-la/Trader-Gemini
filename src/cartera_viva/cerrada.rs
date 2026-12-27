@@ -139,8 +139,6 @@ pub(super) struct Memoria {
     minutero: Minutero,
     /// De los que se llevan, si comprado y desde cuándo se ve.
     pub(super) desde: Mapa<(bool, u64)>,
-    /// Los que tienen órdenes en el ciclo de Binance que corre.
-    plazas: cupo::Plazas,
 }
 
 /// Con qué se llevan los contratos de bolsa.
@@ -163,7 +161,7 @@ pub(super) struct Ajustes {
     pub(super) pierde: f64,
     /// Con la bolsa abierta, las órdenes van un escalón por delante del mejor precio si hay sitio.
     pub(super) delante: bool,
-    /// En cuántos contratos se tienen órdenes en cada ciclo de Binance, si no es en los de siempre.
+    /// En cuántos contratos se tienen órdenes a la vez, si no es en los de siempre.
     pub(super) contratos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
@@ -239,7 +237,7 @@ impl Vivo {
         }
     }
 
-    /// En cuántos contratos se pueden tener órdenes en cada ciclo de Binance.
+    /// En cuántos contratos se pueden tener órdenes a la vez.
     pub(super) fn contratos(&self) -> usize {
         let siempre = match self.regla {
             Regla::Cerrada(_) => cupo::CERRADA,
@@ -310,20 +308,13 @@ impl Vivo {
             (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
             (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
         };
-        // El sitio que queda en este ciclo es para lo que más promete. Al que no le tocaría no se le reparte nada
-        let (plazas, caben) = (&mut memoria.plazas, self.contratos());
-        plazas.mira(ahora);
-        if self.abierta() {
-            (cuenta.posiciones.keys()).for_each(|s| plazas.ocupa(s));
-        }
         let llega: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
             .map(|((s, precio), tope)| {
-                plazas.hay_sitio(s, caben)
-                    && reglas.get(s).is_some_and(|r| {
-                        let minimo = (1.02 * r.limite.min_notional).max(r.limite.min_qty * precio);
-                        let cabe = cuenta.cabe(s, f64::INFINITY) >= minimo;
-                        cabe && al_lote(r.limite, total * tope, *precio) > 0.0
-                    })
+                reglas.get(s).is_some_and(|r| {
+                    let minimo = (1.02 * r.limite.min_notional).max(r.limite.min_qty * precio);
+                    let cabe = cuenta.cabe(s, f64::INFINITY) >= minimo;
+                    cabe && al_lote(r.limite, total * tope, *precio) > 0.0
+                })
             })
             .collect();
         let lleva: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
@@ -392,9 +383,15 @@ impl Vivo {
             let meta = |r: &Reglas| meta(r.limite, hay, p * total, precio, true, ORDEN * total);
             precio > 0.0 && p.is_finite() && reglas.get(s).is_some_and(|r| meta(r) != hay)
         };
+        // Los que tendrán orden pase lo que pase: los que salen, y con la bolsa abierta todo lo que se lleva, que espera en el
+        // libro a venderse. El sitio que queda es para lo que más promete
+        let mut con_orden: BTreeSet<&str> = match self.abierta() {
+            true => cuenta.posiciones.keys().map(String::as_str).collect(),
+            false => BTreeSet::new(),
+        };
         for (i, (p, hay)) in pesos.iter().zip(&lleva).enumerate() {
             if *hay != 0.0 && p * hay.signum() < hay.abs() && hace_falta(i, *p) {
-                plazas.ocupa(&self.nombres[i]);
+                con_orden.insert(&self.nombres[i]);
             }
         }
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
@@ -434,11 +431,11 @@ impl Vivo {
                 *p = p.signum() * ocupa / total;
             }
             if hace_falta(i, *p) {
-                if !plazas.hay_sitio(s, caben) {
+                if con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
                     *p = p.signum() * hay / total;
                     continue;
                 }
-                plazas.ocupa(s);
+                con_orden.insert(s);
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
             bruto -= (ocupa - hay).max(0.0);
@@ -802,7 +799,7 @@ mod pruebas {
     }
 
     #[test]
-    fn solo_abren_los_que_caben_en_el_ciclo_de_binance_y_salir_se_puede_siempre() {
+    fn solo_piden_a_la_vez_los_que_deja_binance_y_salir_se_puede_siempre() {
         let (mut v, mirada, reglas) = escenario(0.35);
         let mut c = con_palanca(20, 1000.0);
         let pesos = |v: &Vivo, c: &Cuenta, t, memoria: &mut Memoria| -> Vec<f64> {
@@ -819,14 +816,12 @@ mod pruebas {
         // Los cuatro que más prometen
         assert_eq!(piden(&cuatro), [16, 17, 18, 19]);
         assert!(piden(&cuatro).iter().all(|i| cuatro[*i] == todos[*i]));
-        // Ya los tiene. En este ciclo no hay sitio para otro, y en el siguiente sí: ellos ya no piden nada
+        // Mientras no se llenan no entra otro. Cuando ya los tiene no piden nada, y hacen sitio
+        assert_eq!(pesos(&v, &c, t + 60_000, &mut memoria), cuatro);
         for i in piden(&cuatro) {
             c.posiciones.insert(v.nombres[i].clone(), cuatro[i] / 100.0);
         }
-        for _ in 0..2 {
-            assert_eq!(pesos(&v, &c, t + 60_000, &mut memoria), cuatro);
-        }
-        let ocho = pesos(&v, &c, t + cupo::CICLO_MS, &mut memoria);
+        let ocho = pesos(&v, &c, t + 120_000, &mut memoria);
         assert_eq!(piden(&ocho).len(), 8);
         // Diez del lado que pierde salen a la vez, aunque sólo quepan cuatro, y no entra ninguno
         c.posiciones.clear();
@@ -834,7 +829,7 @@ mod pruebas {
             c.posiciones
                 .insert(v.nombres[i].clone(), -todos[i].signum() * 0.35);
         }
-        let salen = pesos(&v, &c, t + 2 * cupo::CICLO_MS, &mut memoria);
+        let salen = pesos(&v, &c, t + 180_000, &mut memoria);
         assert!(
             salen[10..]
                 .iter()

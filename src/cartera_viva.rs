@@ -1408,7 +1408,7 @@ struct Ronda {
     reales: Vec<Option<f64>>,
     /// Lo que se querría en cada pata si no hubiera pareja.
     sin_pareja: Mapa<f64>,
-    /// En cuántos contratos se tienen órdenes en cada ciclo de Binance, si se cuentan.
+    /// En cuántos contratos se tienen órdenes a la vez, si se cuentan.
     contratos: Option<usize>,
     mesa: Mesa,
 }

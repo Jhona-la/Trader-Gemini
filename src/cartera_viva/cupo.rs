@@ -2,8 +2,8 @@
 //! Se cuentan por contrato y en ciclos fijos de diez minutos. Quien llega a 10.000 / 1,2^(N − 1), con N contratos con
 //! órdenes vivas, y tiene casi todas por debajo de 50 dólares o casi todo lo pedido sin llenar, no puede abrir en ese contrato
 //! durante cinco minutos, y con diez contratos a la vez, en ninguno durante dos horas. Cerrar siempre puede. Con 25 contratos
-//! son 126 órdenes en cada uno; con 40, ocho; con 50, una. Regla y examen: PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md
-//! (26 dic 2026).
+//! son 126 órdenes en cada uno; con 40, ocho; con 50, una. La que se llena o se quita deja de contar para N: son los que tienen
+//! orden a la vez. Regla y examen: PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md (26 dic 2026).
 
 use super::*;
 use signal_engine::mesa_cartera::Quedan;
@@ -13,55 +13,27 @@ pub(super) const CICLO_MS: u64 = 600_000;
 const ABRE: f64 = 0.7;
 const CIERRA: f64 = 0.9;
 
-/// En cuántos contratos se tienen órdenes en un ciclo con la bolsa abierta, según cada cuánto se decide: cuanto más a menudo,
-/// más veces se mueve cada orden, y menos caben.
+/// En cuántos contratos se tienen órdenes a la vez con la bolsa abierta, según cada cuánto se decide: cuanto más a menudo, más
+/// veces se mueve cada orden, y menos caben. Con 50 dólares nunca han hecho falta más de 22.
 pub(super) fn contratos(cada_ms: u64) -> usize {
     match cada_ms {
         ..2_000 => 20,
         ..10_000 => 25,
-        ..60_000 => 30,
-        _ => 36,
+        ..60_000 => 28,
+        _ => 33,
     }
 }
 /// Con la bolsa cerrada casi ninguna orden se mueve: nueve de cada diez contratos ponen cuatro o menos en un ciclo.
 pub(super) const CERRADA: usize = 35;
-
-/// Los contratos que en este ciclo tienen, han tenido o van a tener una orden.
-#[derive(Default)]
-pub(super) struct Plazas {
-    ciclo: u64,
-    tienen: BTreeSet<String>,
-    ultimos: BTreeSet<String>,
-}
-
-impl Plazas {
-    /// Otra decisión. Al cambiar de ciclo siguen contando los de la anterior: sus órdenes están puestas.
-    pub(super) fn mira(&mut self, ahora: u64) {
-        let ultimos = std::mem::take(&mut self.ultimos);
-        if ahora / CICLO_MS != self.ciclo {
-            (self.ciclo, self.tienen) = (ahora / CICLO_MS, ultimos);
-        }
-    }
-
-    /// Éste tiene orden pase lo que pase: lo que sale, y lo que espera en el libro a venderse.
-    pub(super) fn ocupa(&mut self, simbolo: &str) {
-        self.tienen.insert(simbolo.into());
-        self.ultimos.insert(simbolo.into());
-    }
-
-    /// ¿Puede pedir algo este contrato, si caben tantos?
-    pub(super) fn hay_sitio(&self, simbolo: &str, caben: usize) -> bool {
-        self.tienen.len() < caben || self.tienen.contains(simbolo)
-    }
-}
 
 /// Las puestas en este ciclo.
 #[derive(Debug, Default)]
 pub(super) struct Cupo {
     ciclo: u64,
     puestas: Mapa<u32>,
-    /// Los contratos que en este ciclo han tenido una orden viva.
+    /// Los contratos que ahora tienen una orden viva, y los que más han tenido una a la vez en este ciclo.
     con_orden: BTreeSet<String>,
+    a_la_vez: usize,
 }
 
 impl Cupo {
@@ -69,12 +41,17 @@ impl Cupo {
     pub(super) fn mira<'a>(&mut self, ahora: u64, vivas: impl Iterator<Item = &'a String>) {
         let ciclo = ahora / CICLO_MS;
         if ciclo != self.ciclo {
+            if let Some((s, n)) = self.puestas.iter().max_by_key(|(_, n)| **n) {
+                let juntos = self.a_la_vez;
+                println!("BOLSA CUPO {juntos} contratos a la vez, y {n} órdenes en {s}");
+            }
             *self = Self {
                 ciclo,
                 ..Self::default()
             };
         }
-        self.con_orden.extend(vivas.cloned());
+        self.con_orden = vivas.cloned().collect();
+        self.a_la_vez = self.a_la_vez.max(self.con_orden.len());
     }
 
     pub(super) fn puesta(&mut self, simbolo: &str) {
@@ -179,7 +156,7 @@ mod pruebas {
                 cerrar: 6
             }
         );
-        // Otro ciclo empieza de cero, con las que siguen vivas
+        // Otro ciclo empieza de cero
         c.mira(2 * CICLO_MS, nombres[..2].iter());
         assert_eq!(
             c.quedan("C0", 25),
@@ -192,31 +169,11 @@ mod pruebas {
     }
 
     #[test]
-    fn el_que_tiene_sitio_lo_conserva_hasta_que_acaba_el_ciclo() {
-        let mut p = Plazas::default();
-        p.mira(CICLO_MS);
-        p.ocupa("A");
-        assert!(p.hay_sitio("B", 2));
-        p.ocupa("B");
-        assert!(p.hay_sitio("A", 2) && !p.hay_sitio("C", 2));
-        // En la decisión siguiente sólo pide uno, pero los dos han tenido orden
-        p.mira(CICLO_MS + 60_000);
-        p.ocupa("B");
-        assert!(p.hay_sitio("A", 2) && !p.hay_sitio("C", 2));
-        // En otro ciclo sólo cuenta el que la tiene puesta
-        p.mira(2 * CICLO_MS);
-        assert!(p.hay_sitio("C", 2) && !p.hay_sitio("C", 1));
-        p.mira(2 * CICLO_MS + 60_000);
-        p.mira(3 * CICLO_MS);
-        assert!(p.hay_sitio("C", 1));
-    }
-
-    #[test]
     fn cuanto_mas_a_menudo_se_decide_menos_contratos() {
         let n = [1_000, 5_000, 15_000, 60_000].map(contratos);
-        assert_eq!(n, [20, 25, 30, 36]);
+        assert_eq!(n, [20, 25, 28, 33]);
         // Moviendo cada orden siempre que se puede, el cupo de abrir alcanza para casi todo el ciclo
-        for (cada, n) in [(5_250, 20), (10_000, 25), (20_000, 30), (60_000, 36)] {
+        for (cada, n) in [(5_250, 20), (7_000, 25), (15_000, 28), (30_000, 33)] {
             assert!(u64::from(Cupo::default().quedan("A", n).abrir) + 1 >= CICLO_MS / cada);
         }
     }

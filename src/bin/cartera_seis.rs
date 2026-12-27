@@ -28,8 +28,8 @@
 //! TG_CARTERA_BOLSA_DELANTE=1: entre semana, las órdenes de bolsa se ponen un escalón por delante del mejor precio si hay sitio
 //! (PREREGISTRO_UN_ESCALON_POR_DELANTE.md).
 //! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
-//! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 36, 30, 25 o 20 según se decida cada 60, 15,
-//! 5 o 1 segundos (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
+//! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 33, 28 o 25 según se decida cada 60, 15
+//! o 5 segundos (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
