@@ -8460,6 +8460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(consumidor_listo);
         telemetry_server::telemetry_log!("🔗 [WS] consumidor listo: los lectores conectan");
 
+        let mut rx_events = parsers::Rafagas::nueva(rx_events, &estado_cola);
         while let Ok(mensaje_ws) = rx_events.recv() {
             // I-2a (Línea I): el instante de recepción en el lector viaja con
             // el mensaje; separa la espera en cola de la red (I-2b).
@@ -8510,7 +8511,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // la marca se publica justo después del descarte, así que en una
             // carrera el reinicio puede llegar unos mensajes tarde (ver
             // `EstadoCola::tomar_reconexion_perdida`).
-            let descartes = estado_cola.descartados();
+            let descartes = rx_events.marca.0;
             if descartes != descartes_libro {
                 // La cola no identifica la moneda del mensaje perdido.
                 libros_puerta.iter_mut().for_each(Libro::reiniciar);
@@ -8518,7 +8519,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 descartes_libro = descartes;
             }
             let es_centinela = msg_bytes == data_ingest::cola_ws::CENTINELA_RECONEXION;
-            let centinela_perdido = estado_cola.tomar_reconexion_perdida();
+            let centinela_perdido = rx_events.marca.1;
             if es_centinela || centinela_perdido {
                 telemetry_server::telemetry_log!("🧹 [AUTO-HEALING] Reconnect signal received. Resetting feed sequence state (preserving warm multi-scale K-line/ATR estimators)...");
                 // KILL1-a: al reconectar el WS se invalida la muestra previa de latencia/edad
@@ -9106,11 +9107,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 engine_real.puerta_libro = Some(Comparacion::nueva(puerta_activa, libro.leer(ms_libro)));
+                let turno_entrada = rx_events.turno(is_trade.then_some(parsed_sym), latency_panic, Instant::now());
                 let decidir = |engine_real: &mut god_engine_core::GodEngineCore| {
                     let emissions = engine_real.process_event_multi(
                         coin_id, is_trade, is_kline_closed, is_depth, current_price, qty, dbp, dap,
                         eff_dbq, eff_daq, depth_obi, depth_micro_div, event_time as u64,
-                        latency_panic, &omni_features_hot, is_buyer_maker);
+                        turno_entrada, &omni_features_hot, is_buyer_maker);
                     if let Some(c) = engine_real.puerta_libro.take() { c.registrar(parsed_sym, ms_libro); }
                     let mut bot = seguimiento_bot.registrar(engine_real, coin_id, ordinal_parejo,
                         antes_parejo, emissions.closed_order);
@@ -9132,7 +9134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desequilibrio: depth_obi, divergencia_micro: depth_micro_div,
                         rasgos: omni_features_hot,
                         operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
-                        panico_latencia: latency_panic, comprador_pasivo: is_buyer_maker,
+                        turno_entrada, comprador_pasivo: is_buyer_maker,
                     })
                 };
                 let (emissions, evento) = match &mut cinta {
@@ -11293,11 +11295,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // o positionSide en hedge). Sin quietud no acredita: el recibo ya lleva su error.
             let registro_final = oms_session.snapshot_token().executor().registry();
             let aplanadas_antes = registro_final.resumen_ejecuciones().aplanadas;
+            let mut pasadas_aplanado = 0;
             let conteos = recibo
                 .registrar(
                     "aplanado verificado",
                     rt_handle_for_thread.block_on(quantum_engine::host_oms::completar_aplanado(
-                        || oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),
+                        || { pasadas_aplanado += 1; oms_session.aplanar_y_confirmar_apagado(&engine_real.arena) },
                     )),
                 )
                 .filter(|_| inmune_quieto && vigilante_quieto);
@@ -11353,6 +11356,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if privada {
                 let meta = conteos.map(|(_, n)| aplanadas_antes.saturating_add(n));
+                // La última pasada no cuenta lo cerrado por una anterior cuya verificación falló.
+                let meta = meta.filter(|_| pasadas_aplanado == 1);
                 let resumen_final = resumen_al_apagar(&registro_final, meta, plazo);
                 telemetry_server::telemetry_log!("{resumen_final}");
             }
@@ -12749,6 +12754,9 @@ mod tests {
         assert!(linea.contains("Fees: 0.00404168"), "{linea}");
         assert!(linea.contains("Net PnL: 0.05768232"), "{linea}");
         assert_eq!(registro.resumen_ejecuciones().aplanadas, 1);
+        // Si una pasada anterior pudo cerrar otra posición, el total conocido sólo es parcial.
+        let parcial = resumen_al_apagar(&registro, None, Duration::ZERO);
+        assert!(parcial.contains("Net PnL: N/D") && parcial.contains("Fees: N/D"));
         enviar(
             "0000000000007000a000000000000002",
             5,
@@ -12851,10 +12859,22 @@ mod tests {
         assert_eq!(capital_para_entradas(&arena, FaseCartera::F2), 25.0);
     }
 
-    // Caso rojo. Dos trades ya en cola antes de la primera recepción del consumidor.
+    fn trato(
+        simbolo: &str,
+        id: u64,
+        precio: f64,
+        recibido: Instant,
+    ) -> data_ingest::cola_ws::MensajeWs {
+        let datos = format!(
+            r#"{{"e":"trade","E":2000,"T":2000,"s":"{simbolo}","t":{id},"p":"{precio}","q":"1","m":false}}"#
+        ).into_bytes();
+        data_ingest::cola_ws::MensajeWs { datos, recibido }
+    }
+
+    // Sin guardar el siguiente mensaje se pierde el 42. Sin procesar el 41 se pierde el cierre.
     #[test]
     fn rafaga_solo_decide_con_el_ultimo_y_conserva_el_stop_intermedio() {
-        use data_ingest::cola_ws::{encolar, EstadoCola, MensajeWs};
+        use data_ingest::cola_ws::{encolar, EstadoCola};
         let _universo = universe_guard();
         quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into()]);
         let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
@@ -12876,18 +12896,16 @@ mod tests {
         let (emisor, receptor) = crossbeam_channel::bounded(2);
         let cola = EstadoCola::new();
         let recibido = Instant::now();
-        for (id, precio) in [(41, "98.50"), (42, "100.00")] {
-            let datos = format!(
-                r#"{{"e":"trade","E":2000,"T":2000,"s":"BTCUSDT","t":{id},"p":"{precio}","q":"1","m":false}}"#
-            ).into_bytes();
+        for (id, precio) in [(41, 98.50), (42, 100.00)] {
             assert!(encolar(
                 &emisor,
                 &receptor,
-                MensajeWs { datos, recibido },
+                trato("BTCUSDT", id, precio, recibido),
                 &cola
             ));
         }
         drop(emisor);
+        let mut receptor = parsers::Rafagas::nueva(receptor, &cola);
         let mut cierres = Vec::new();
         let mut decisiones = Vec::new();
         while let Ok(mut mensaje) = receptor.recv() {
@@ -12898,10 +12916,16 @@ mod tests {
             let admitidos =
                 |b: &god_engine_core::embudo_vivo::BloqueosEntrada| b.ticks - b.bloqueados();
             let antes = admitidos(&motor.diag_embudo.bloqueos);
+            let turno = receptor.turno(Some(simbolo), false, recibido);
             let salida = motor.process_event_multi(
                 0, true, false, false, precio, cantidad, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ms as u64,
-                false, &[0.0; 54], pasivo,
+                turno, &[0.0; 54], pasivo,
             );
+            assert_eq!(arena.coins[0].current_price.load(Ordering::Relaxed), precio);
+            if id == 41 {
+                assert!(salida.entries.is_empty());
+                assert_eq!(motor.diag_embudo.bloqueos.ticks, 0);
+            }
             if salida.closed_order.is_some() {
                 cierres.push(id);
             }
@@ -12911,11 +12935,174 @@ mod tests {
         }
         assert_eq!(cola.descartados(), 0);
         assert_eq!(cierres, [41], "el rebote no puede ocultar el stop");
+        assert_eq!(motor.diag_embudo.bloqueos.bloqueados(), 0);
+        assert_eq!(motor.diag_embudo.panico_host, 0);
         assert_eq!(
             decisiones,
             [42],
             "solo el último trade debe evaluar entradas"
         );
+    }
+
+    #[test]
+    fn rafaga_mezclada_decide_con_el_ultimo_de_cada_simbolo() {
+        // Quitar la comparación del símbolo confunde el último de ETH con el de BTC.
+        let _universo = universe_guard();
+        let nombres = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
+        quantum_arena::symbols::update_dynamic_universe(nombres.map(String::from).to_vec());
+        let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+        let mut motor = god_engine_core::GodEngineCore::new_auxiliar(Arc::clone(&arena));
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let ahora = Instant::now();
+        let mezcla = [0, 1, 2, 1, 0, 2, 0];
+        for (k, i) in mezcla.into_iter().enumerate() {
+            tx.try_send(trato(nombres[i], k as u64, 100.0 + k as f64, ahora))
+                .unwrap();
+        }
+        drop(tx);
+        let estado = data_ingest::cola_ws::EstadoCola::new();
+        let mut receptor = parsers::Rafagas::nueva(rx, &estado);
+        let mut vistos = Vec::new();
+        let mut decisiones = Vec::new();
+        while let Ok(mut m) = receptor.recv() {
+            let texto = std::str::from_utf8_mut(&mut m.datos).unwrap();
+            let (ms, _, p, q, pasivo, s, id) = parsers::parse_binance_trade_con_id(texto).unwrap();
+            let i = nombres.iter().position(|&nombre| nombre == s).unwrap();
+            let antes = motor.diag_embudo.bloqueos.ticks;
+            let turno = receptor.turno(Some(s), false, ahora);
+            motor.process_event_multi(
+                i, true, false, false, p, q, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ms as u64, turno,
+                &[0.0; 54], pasivo,
+            );
+            assert_eq!(arena.coins[i].current_price.load(Ordering::Relaxed), p);
+            vistos.push(id);
+            if motor.diag_embudo.bloqueos.ticks != antes {
+                decisiones.push((i, id));
+            }
+        }
+        assert_eq!(vistos, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(decisiones, [(1, 3), (2, 5), (0, 6)]);
+        assert_eq!(motor.diag_embudo.bloqueos.bloqueados(), 0);
+    }
+
+    #[test]
+    fn rafaga_inagotable_decide_cada_25_ms_y_cuenta_solo_los_vetos_reales() {
+        // Sin el vencimiento no hay ninguna consulta. La cola siempre conserva un sucesor.
+        let _universo = universe_guard();
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into()]);
+        let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+        let mut motor = god_engine_core::GodEngineCore::new_auxiliar(arena);
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        let estado = data_ingest::cola_ws::EstadoCola::new();
+        let mut receptor = parsers::Rafagas::nueva(rx, &estado);
+        let inicio = Instant::now();
+        tx.try_send(trato("BTCUSDT", 0, 100.0, inicio)).unwrap();
+        tx.try_send(trato("BTCUSDT", 1, 100.0, inicio)).unwrap();
+        let mut consultas = Vec::new();
+        for ms in 0..=51 {
+            let mut m = receptor.recv().unwrap();
+            tx.try_send(trato("BTCUSDT", ms + 2, 100.0, inicio))
+                .unwrap();
+            let texto = std::str::from_utf8_mut(&mut m.datos).unwrap();
+            let (_, _, p, q, pasivo, s, id) = parsers::parse_binance_trade_con_id(texto).unwrap();
+            assert_eq!(id, ms);
+            let antes = motor.diag_embudo.bloqueos.ticks;
+            let turno = receptor.turno(Some(s), ms >= 50, inicio + Duration::from_millis(ms));
+            motor.process_event_multi(
+                0,
+                true,
+                false,
+                false,
+                p,
+                q,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2_000 + ms,
+                turno,
+                &[0.0; 54],
+                pasivo,
+            );
+            if motor.diag_embudo.bloqueos.ticks != antes {
+                consultas.push(ms);
+            }
+        }
+        assert_eq!(consultas, [25, 50]);
+        assert_eq!(motor.diag_embudo.bloqueos.bloqueados(), 1);
+        assert_eq!(motor.diag_embudo.panico_host, 1);
+    }
+
+    #[test]
+    fn rafaga_no_cruza_reconexion_ni_confunde_libro_o_trato_corrupto() {
+        use data_ingest::cola_ws::{MensajeWs, CENTINELA_RECONEXION};
+        use god_engine_core::TurnoEntrada;
+        let ahora = Instant::now();
+        let (tx, rx) = crossbeam_channel::bounded(5);
+        tx.try_send(trato("BTCUSDT", 1, 100.0, ahora)).unwrap();
+        tx.try_send(MensajeWs::recibido_ahora(
+            br#"{"e":"depthUpdate","s":"BTCUSDT"}"#.to_vec(),
+        ))
+        .unwrap();
+        tx.try_send(trato("BTCUSDT", 2, -1.0, ahora)).unwrap();
+        tx.try_send(MensajeWs::recibido_ahora(CENTINELA_RECONEXION.to_vec()))
+            .unwrap();
+        tx.try_send(trato("BTCUSDT", 3, 101.0, ahora)).unwrap();
+        drop(tx);
+        let estado = data_ingest::cola_ws::EstadoCola::new();
+        let mut receptor = parsers::Rafagas::nueva(rx, &estado);
+        assert_eq!(receptor.recv().unwrap().recibido, ahora);
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::EVALUAR
+        );
+        assert!(receptor
+            .recv()
+            .unwrap()
+            .datos
+            .starts_with(br#"{"e":"depthUpdate""#));
+        assert_eq!(receptor.recv().unwrap(), trato("BTCUSDT", 2, -1.0, ahora));
+        assert!(receptor.recv().unwrap().es_centinela());
+        assert_eq!(receptor.recv().unwrap(), trato("BTCUSDT", 3, 101.0, ahora));
+        assert!(receptor.recv().is_err());
+    }
+
+    #[test]
+    fn rafaga_no_adelanta_una_reconexion_perdida_por_desborde() {
+        use data_ingest::cola_ws::{encolar, EstadoCola, MensajeWs, CENTINELA_RECONEXION};
+        use god_engine_core::TurnoEntrada;
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        let estado = EstadoCola::new();
+        let mut receptor = parsers::Rafagas::nueva(rx.clone(), &estado);
+        let ahora = Instant::now();
+        let btc = |id| trato("BTCUSDT", id, 100.0, ahora);
+        for id in 1..=2 {
+            assert!(encolar(&tx, &rx, btc(id), &estado));
+        }
+        assert_eq!(receptor.recv().unwrap(), btc(1));
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::INTERMEDIO
+        );
+        let corte = MensajeWs::recibido_ahora(CENTINELA_RECONEXION.to_vec());
+        for m in [corte, btc(3), btc(4)] {
+            assert!(encolar(&tx, &rx, m, &estado));
+        }
+        assert_eq!(estado.descartados(), 1);
+        assert_eq!(receptor.recv().unwrap(), btc(2));
+        assert_eq!(receptor.marca, (0, false));
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::EVALUAR
+        );
+        assert_eq!(receptor.recv().unwrap(), btc(3));
+        assert_eq!(receptor.marca, (1, true));
+        assert_eq!(receptor.recv().unwrap(), btc(4));
+        assert_eq!(receptor.marca, (1, false));
     }
 
     #[test]

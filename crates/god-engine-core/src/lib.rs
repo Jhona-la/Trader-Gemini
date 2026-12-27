@@ -1112,6 +1112,27 @@ pub struct MultiEventEmissions {
     pub closed_order: Option<(bool, f64, f64)>,
 }
 
+/// En cinta, 0 y 1 conservan el byte del antiguo indicador de pánico.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u8")]
+pub struct TurnoEntrada(u8);
+impl TurnoEntrada {
+    pub const EVALUAR: Self = Self(0);
+    pub const PANICO: Self = Self(1);
+    pub const INTERMEDIO: Self = Self(2);
+}
+impl From<bool> for TurnoEntrada {
+    fn from(panico: bool) -> Self {
+        Self(u8::from(panico))
+    }
+}
+impl TryFrom<u8> for TurnoEntrada {
+    type Error = &'static str;
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        (byte <= 2).then_some(Self(byte)).ok_or("turno inválido")
+    }
+}
+
 // F1-077 usa pesos observables para la coherencia y espectrales para la duración.
 fn espectro_directo(
     espectro: &quantum_arena::temporal_spectrum::TemporalSpectrum,
@@ -3313,9 +3334,10 @@ impl GodEngineCore {
                 .registry
                 .set_for_coin(coin_id, "sombra_wr_disc_mitad_b", s.disc_mitad_b);
         }
-        if let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id)
-            && let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp)
-        {
+        let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id) else {
+            return;
+        };
+        if let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp) {
             self.arena.registry.set_for_coin(
                 coin_id,
                 "sombra_friccion_real_menos_modelada_bp",
@@ -4577,6 +4599,7 @@ impl GodEngineCore {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn process_event_multi(
         &mut self,
         coin_id: usize,
@@ -4592,7 +4615,7 @@ impl GodEngineCore {
         depth_obi: f64,
         depth_micro_div: f64,
         event_time_ms: u64,
-        latency_panic: bool,
+        turno: impl Into<TurnoEntrada>,
         omni_features: &[f64; 54],
         is_buyer_maker: bool,
     ) -> MultiEventEmissions {
@@ -4610,7 +4633,7 @@ impl GodEngineCore {
             depth_obi,
             depth_micro_div,
             event_time_ms,
-            latency_panic,
+            turno.into(),
             omni_features,
             is_buyer_maker,
             true,
@@ -4650,7 +4673,7 @@ impl GodEngineCore {
             depth_obi,
             depth_micro_div,
             event_time_ms,
-            latency_panic,
+            latency_panic.into(),
             omni_features,
             is_buyer_maker,
             false,
@@ -4665,6 +4688,7 @@ impl GodEngineCore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_event_inner(
         &mut self,
         coin_id: usize,
@@ -4680,7 +4704,7 @@ impl GodEngineCore {
         depth_obi: f64,
         _depth_micro_div: f64,
         event_time_ms: u64,
-        latency_panic: bool,
+        turno: TurnoEntrada,
         omni_features: &[f64; 54],
         is_buyer_maker: bool,
         multi: bool,
@@ -5876,6 +5900,8 @@ impl GodEngineCore {
             // Esto garantiza que si las entradas están vetadas, la posición NUNCA se abre
             // en memoria (evitando Ghost Positions y desincronización de margen).
             // A la salida, todo new_order generado es legítimo y viaja sin censura.
+            let intermedio = turno == TurnoEntrada::INTERMEDIO;
+            let latency_panic = turno == TurnoEntrada::PANICO;
             let allow_entries = !latency_panic && (!is_depth || is_trade);
             // RB-E2: por qué el llamador no permite entradas en este evento.
             self.diag_embudo
@@ -5899,6 +5925,7 @@ impl GodEngineCore {
                 omni_features,
                 is_depth, // CERT-M2-H01: el depth path ya actualizó macro arriba
                 allow_entries,
+                intermedio,
                 multi,
                 None,
             );
@@ -6014,6 +6041,7 @@ impl GodEngineCore {
             skip_macro_update,
             allow_entries,
             false,
+            false,
             None,
         );
         (
@@ -6027,6 +6055,7 @@ impl GodEngineCore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_tick_dual_inner(
         &mut self,
         coin_id: usize,
@@ -6038,6 +6067,7 @@ impl GodEngineCore {
         omni_features: &[f64; 54],
         _skip_macro_update: bool,
         allow_entries: bool,
+        intermedio: bool,
         multi: bool,
         candidate_override: Option<[SignalIntent; 2]>,
     ) -> (MultiEventEmissions, Option<MakerQuote>) {
@@ -6201,15 +6231,17 @@ impl GodEngineCore {
             // del llamador; las comisiones sin observar vetan aparte;
             // `is_stalled` es una lectura atómica sin efectos), contada por su
             // primera causa activa en el orden de `embudo_vivo::NOMBRES_BLOQUEO`.
-            let entries_blocked = self.diag_embudo.bloqueos.registrar([
-                !allow_entries,
-                !observed_fees_valid,
-                kill_latched,
-                self.drift_entry_veto,
-                quantum_arena::feed_health::is_stalled(),
-                is_latency_panic,
-                liquidation_as_of_invalid,
-            ]);
+            // Un trato intermedio gestiona la posición hasta X-012, sin sumar un intento ni un veto.
+            let entries_blocked = intermedio
+                || self.diag_embudo.bloqueos.registrar([
+                    !allow_entries,
+                    !observed_fees_valid,
+                    kill_latched,
+                    self.drift_entry_veto,
+                    quantum_arena::feed_health::is_stalled(),
+                    is_latency_panic,
+                    liquidation_as_of_invalid,
+                ]);
             if is_latency_panic {
                 if let Some(n) = self.avisos.latencia() {
                     telemetry_server::telemetry_log!(
@@ -13410,6 +13442,7 @@ impl GodEngineCore {
             omni_features,
             false,
             allow_entries,
+            false,
             multi,
             Some(candidates),
         )
@@ -15893,6 +15926,7 @@ mod f28_multi_e2e_tests {
                 false,
                 false,
                 false,
+                false,
                 None,
             );
             assert!(emissions.entries.is_empty());
@@ -16603,6 +16637,14 @@ mod ml1_recortes_bit_a_bit_tests {
 
     #[test]
     fn recorte_3_proyeccion_espectral_bit_a_bit() {
+        // El compilador puede elegir otro signo o carga para un NaN. Ni siquiera ±0 se relaja.
+        let iguales = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        let otro_nan = f64::from_bits(0xfff8_0000_0000_0001);
+        assert!(iguales(f64::NAN, otro_nan));
+        assert!(!iguales(otro_nan, 1.0));
+        assert!(!iguales(0.0, -0.0));
+        assert!(!iguales(f64::INFINITY, f64::NEG_INFINITY));
+        assert!(!iguales(1.0, f64::from_bits(1.0_f64.to_bits() + 1)));
         let mut seed = 0x9999_AAAA_BBBB_CCCCu64;
         let mut spec = quantum_arena::temporal_spectrum::TemporalSpectrum::new();
         let especiales = [
@@ -16632,9 +16674,13 @@ mod ml1_recortes_bit_a_bit_tests {
 
             match (nuevo, antiguo) {
                 (Some((s1, c1, m1)), Some((s0, c0, m0))) => {
-                    assert_eq!(s1.to_bits(), s0.to_bits());
-                    assert_eq!(c1.to_bits(), c0.to_bits());
-                    assert_eq!(m1.to_bits(), m0.to_bits());
+                    for (campo, a, b) in [
+                        ("señal", s1, s0),
+                        ("concentración", c1, c0),
+                        ("masa", m1, m0),
+                    ] {
+                        assert!(iguales(a, b), "caso {caso}, {campo}: {a:?} frente a {b:?}");
+                    }
                 }
                 (None, None) => {}
                 _ => panic!("divergencia Option en caso {caso}"),

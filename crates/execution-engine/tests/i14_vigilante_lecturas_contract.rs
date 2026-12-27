@@ -294,10 +294,15 @@ fn i14_n34_el_apagado_purga_con_lecturas_y_sale_con_el_recibo() {
             "letconteos=recibo.registrar(",
             "\"aplanadoverificado\",rt_handle_for_thread.block_on(",
             "quantum_engine::host_oms::completar_aplanado(",
-            "||oms_session.aplanar_y_confirmar_apagado(&engine_real.arena),",
+            "||{pasadas_aplanado+=1;oms_session.aplanar_y_confirmar_apagado(&engine_real.arena)},",
             ")),).filter(|_|inmune_quieto&&vigilante_quieto);",
         ))
         .expect("el aplanado se intenta siempre y sólo acredita la cuenta con quietud");
+    assert!(antes_de_salir[..aplanado].contains("letmutpasadas_aplanado=0;"));
+    assert!(antes_de_salir[aplanado..].contains(concat!(
+        "letmeta=meta.filter(|_|pasadas_aplanado==1);",
+        "letresumen_final=resumen_al_apagar(&registro_final,meta,plazo);"
+    )));
     assert!(
         !antes_de_salir.contains("ifinmune_quieto")
             && !antes_de_salir.contains("ifvigilante_quieto"),

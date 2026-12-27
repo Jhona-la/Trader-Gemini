@@ -132,9 +132,11 @@ fn cl52_el_bucle_reinicia_aunque_el_centinela_se_perdiera() {
         "decode_liquidation_snapshots(",
     );
     let i = t
-        .find("letcentinela_perdido=estado_cola.tomar_reconexion_perdida();ifes_centinela||centinela_perdido{")
+        .find("letcentinela_perdido=rx_events.marca.1;ifes_centinela||centinela_perdido{")
         .expect("el bucle consulta la marca de la cola antes de consumir el mensaje");
     let reinicio = &t[i..];
+    assert!(t.contains("letdescartes=rx_events.marca.0;"));
+    assert!(include_str!("../../../src/parsers.rs").contains("estado.tomar_reconexion_perdida()"));
     assert!(reinicio.contains("engine_real.reset_engines();"));
     assert!(reinicio.contains("book_seq_guard=parsers::BookSequenceGuard::new("));
     assert!(reinicio.contains("ifes_centinela{continue;}"));

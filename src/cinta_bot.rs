@@ -52,7 +52,7 @@ pub struct EventoControl {
     pub operacion: bool,
     pub vela_cerrada: bool,
     pub profundidad: bool,
-    pub panico_latencia: bool,
+    pub turno_entrada: god_engine_core::TurnoEntrada,
     pub comprador_pasivo: bool,
 }
 fn escribir_rasgos<S: serde::Serializer>(x: &[f64; 54], s: S) -> Result<S::Ok, S::Error> {
@@ -94,7 +94,7 @@ impl EventoControl {
             self.desequilibrio,
             self.divergencia_micro,
             t.timestamp,
-            self.panico_latencia,
+            self.turno_entrada,
             &self.rasgos,
             self.comprador_pasivo,
         )
@@ -763,6 +763,7 @@ pub fn repetir(mut r: impl Read) -> R<Informe> {
 mod tests {
     use super::*;
     use god_engine_core::ml_inference::NanoForestData;
+    use god_engine_core::TurnoEntrada;
     use quantum_arena::symbol_registry::get_official_binance_spec;
     use std::{
         io::Cursor,
@@ -936,7 +937,7 @@ mod tests {
                         operacion: !libro,
                         profundidad: libro,
                         vela_cerrada: j % 60 == 59,
-                        panico_latencia: k < 128,
+                        turno_entrada: (k < 128).into(),
                         comprador_pasivo: false,
                     };
                     (em, ev)
@@ -985,6 +986,100 @@ mod tests {
         }
         assert_eq!(filas.len(), N as usize);
         (h, filas)
+    }
+
+    #[test]
+    fn un_trato_en_cola_repite_decisiones_y_ordenes_bit_a_bit() {
+        // Si se aplaza también el último, desaparecen las órdenes de la cinta de referencia.
+        con_pila(|| {
+            let (mut h, filas) = decodificar();
+            let mut motor = h.montar().unwrap();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let estado = data_ingest::cola_ws::EstadoCola::new();
+            let mut receptor = crate::parsers::Rafagas::nueva(rx, &estado);
+            let mut aperturas = 0;
+            let mut cierres = 0;
+            for f in filas {
+                let mut e = f.e;
+                let i = e.mercado.coin_id;
+                let s = &h.monedas[i];
+                if e.operacion {
+                    let t = e.mercado.timestamp;
+                    let datos = format!(
+                        r#"{{"e":"trade","E":{t},"T":{t},"s":"{s}","p":"{}","q":"{}","m":{}}}"#,
+                        e.precio, e.cantidad, e.comprador_pasivo
+                    );
+                    tx.try_send(data_ingest::cola_ws::MensajeWs::recibido_ahora(
+                        datos.into_bytes(),
+                    ))
+                    .unwrap();
+                    let mut m = receptor.recv().unwrap();
+                    let texto = std::str::from_utf8_mut(&mut m.datos).unwrap();
+                    let (_, _, p, q, pasivo, simbolo, _) =
+                        crate::parsers::parse_binance_trade_con_id(texto).unwrap();
+                    let panico = e.turno_entrada == TurnoEntrada::PANICO;
+                    let turno = receptor.turno(Some(simbolo), panico, m.recibido);
+                    assert_eq!(turno, e.turno_entrada, "llamada {}", f.n);
+                    e.turno_entrada = turno;
+                    e.precio = p;
+                    e.cantidad = q;
+                    e.comprador_pasivo = pasivo;
+                }
+                f.externo.reponer(&mut motor, &e, s, true).unwrap();
+                let em = e.procesar(&mut motor);
+                aperturas += em.entries.len();
+                cierres += usize::from(em.closed_order.is_some());
+                assert_eq!(
+                    bincode::serialize(&Salida::de(&motor, i, &em)).unwrap(),
+                    bincode::serialize(&f.salida).unwrap(),
+                    "llamada {} de {s}",
+                    f.n
+                );
+            }
+            assert!(aperturas > 0 && cierres > 0);
+        });
+    }
+
+    #[test]
+    fn una_entrada_de_la_muestra_no_se_reserva_en_un_trato_intermedio() {
+        // Si en X-012 se ignora el bloqueo, vuelve a aparecer la orden de referencia.
+        con_pila(|| {
+            let (mut h, filas) = decodificar();
+            let mut motor = h.montar().unwrap();
+            for f in filas {
+                let mut e = f.e;
+                let i = e.mercado.coin_id;
+                f.externo
+                    .reponer(&mut motor, &e, &h.monedas[i], true)
+                    .unwrap();
+                if e.operacion && !f.salida.entradas.is_empty() {
+                    assert_eq!(e.turno_entrada, TurnoEntrada::EVALUAR);
+                    let antes = motor.diag_embudo.bloqueos;
+                    e.turno_entrada = TurnoEntrada::INTERMEDIO;
+                    let em = e.procesar(&mut motor);
+                    assert!(em.entries.is_empty());
+                    assert_eq!(motor.diag_embudo.bloqueos, antes);
+                    return;
+                }
+                e.procesar(&mut motor);
+            }
+            panic!("la muestra debe contener una entrada decidida con un trato");
+        });
+    }
+
+    #[test]
+    fn la_cinta_lee_los_dos_valores_anteriores_y_distingue_el_intermedio() {
+        for (anterior, turno) in [(false, TurnoEntrada::EVALUAR), (true, TurnoEntrada::PANICO)] {
+            let bytes = bincode::serialize(&anterior).unwrap();
+            assert_eq!(bincode::deserialize::<TurnoEntrada>(&bytes).unwrap(), turno);
+            assert_eq!(bincode::serialize(&turno).unwrap(), bytes);
+        }
+        let bytes = bincode::serialize(&TurnoEntrada::INTERMEDIO).unwrap();
+        assert_eq!(
+            bincode::deserialize::<TurnoEntrada>(&bytes).unwrap(),
+            TurnoEntrada::INTERMEDIO
+        );
+        assert!(bincode::deserialize::<TurnoEntrada>(&[3]).is_err());
     }
 
     #[test]
