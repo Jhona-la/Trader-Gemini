@@ -3,6 +3,8 @@ use super::*;
 use Metodo::{Delete, Get, Post};
 const ALGO: &str = "/fapi/v1/algoOrder";
 const RELOJ: &str = "/fapi/v1/countdownCancelAll";
+/// Ya hay otra parada de la posición entera en ese lado.
+const YA_HAY_UNA: i64 = -4130;
 type Orden = (Metodo, String, String);
 pub(super) type Acuse = (String, String, Metodo, Value);
 
@@ -62,12 +64,15 @@ impl Seguro {
         let disparo = f.round_price(p * (1.0 - self.lado * d), self.lado < 0.0);
         let banda = 0.7 * d..=1.5 * d;
         let vale = |x: f64| x.abs() == disparo || banda.contains(&(self.lado - x / p));
-        for (id, &(x, _)) in self.vivas.iter().rev() {
-            if x * self.lado > 0.0 && vale(x) {
-                return por_id(Delete, self.vivas.keys().find(|k| *k != id)?);
-            }
+        let sirve = |x: f64| x * self.lado > 0.0 && vale(x);
+        if let Some((buena, _)) = self.vivas.iter().rev().find(|(_, v)| sirve(v.0)) {
+            return por_id(Delete, self.vivas.keys().find(|k| *k != buena)?);
         }
         (disparo > 0.0 && (f.min_price..=f.max_price).contains(&disparo)).then_some(())?;
+        // Binance sólo admite una parada de la posición entera por lado: la vieja sale antes de poner la nueva.
+        if let Some(vieja) = self.vivas.keys().next() {
+            return por_id(Delete, vieja);
+        }
         let id = format!("{}{t}", prefijo(s));
         let lado = [Lado::Venta, Lado::Compra][usize::from(self.lado < 0.0)];
         let q = format!("symbol={}&side={}&positionSide={}&algoType=CONDITIONAL&type=STOP_MARKET&closePosition=true&workingType=MARK_PRICE&triggerPrice={}&clientAlgoId={id}",
@@ -157,6 +162,11 @@ impl Motor {
                 return;
             }
             (a.proximo, a.renovar) = (t + 10_000, t + 10_000);
+        } else if m == Post && v["code"] == YA_HAY_UNA {
+            // La que hay no se conoce, pero cierra la posición. Ni se insiste ni se abre más, y no gasta el cupo de salir.
+            a.vivas.remove(&id);
+            a.intento = t + 10 * MINUTO_MS;
+            self.cupo.no_cuenta(&s);
         } else {
             a.intento = 0;
             let acuse = leer(&v).filter(|_| misma && v["symbol"] == s);

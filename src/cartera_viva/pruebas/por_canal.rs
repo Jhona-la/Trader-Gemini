@@ -580,7 +580,7 @@ fn los_pendientes_del_turno_anterior_ocupan_su_sitio_hasta_que_acaben() {
     m.ronda = Some(r);
     let turno = |m: &mut Motor, t| {
         let libros = o.pesos.keys().map(|s| (s.clone(), libro(t)[S])).collect();
-        let salen = m.gestionar(t, &libros, false, false).unwrap();
+        let salen = m.gestionar(t, &libros, false).unwrap();
         for p in &salen {
             assert_eq!(p.metodo, Metodo::Post);
             m.respuesta(

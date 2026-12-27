@@ -872,7 +872,6 @@ struct Objetivo {
     /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
     saltos: Mapa<f64>,
-    adelantado: bool,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
@@ -3157,7 +3156,6 @@ impl Motor {
         ahora: u64,
         libros: &Mapa<Cotizacion>,
         parada: bool,
-        adelanta: bool,
     ) -> Resultado<Vec<Pedido>> {
         let mut altas = Vec::new();
         if let Some(r) = &mut self.ronda {
@@ -3172,14 +3170,10 @@ impl Motor {
             let seguros = &self.registro.diario.seguros;
             if let Some(n) = r.contratos {
                 let normal = self.registro.pendientes.values();
-                let extra = seguros.iter().filter(|_| self.protege).flat_map(|(s, a)| {
-                    let primero = a.vivas.values().next();
-                    let x = primero.map_or(0.0, |v| v.0);
-                    // Al invertir, el id de la otra pierna cuenta como un segundo contrato.
-                    let otro = a.vivas.iter().find(|(_, v)| x * v.0 < 0.0);
-                    primero.map(|_| s).into_iter().chain(otro.map(|(id, _)| id))
-                });
-                self.cupo.mira(ahora, normal.chain(extra));
+                // El que lleva una parada también tiene una orden puesta.
+                let con_parada = |a: &parada::Seguro| self.protege && !a.vivas.is_empty();
+                let paradas = seguros.iter().filter(|(_, a)| con_parada(a));
+                self.cupo.mira(ahora, normal.chain(paradas.map(|(s, _)| s)));
                 let quedan = |s: &String| self.cupo.quedan(s, n);
                 r.mesa.quedan(r.nombres.iter().map(quedan).collect());
             }
@@ -3190,7 +3184,6 @@ impl Motor {
             }
             for m in r.segundo(ahora, libros, &mut self.distancias, parada) {
                 let (i, id) = clave(m);
-                let sin_cupo = |n| self.cupo.quedan(&r.nombres[i], n).abrir == 0;
                 match m {
                     Mandato::Preguntar { .. } | Mandato::Quitar { .. } => {
                         if let Some(v) = self.seguimiento.get_mut(&id) {
@@ -3201,7 +3194,6 @@ impl Motor {
                             }
                         }
                     }
-                    _ if adelanta && r.contratos.is_some_and(sin_cupo) => r.mesa.no_salio(i, id),
                     _ => {
                         self.registro.siguiente = self.registro.siguiente.max(id + 1);
                         match Pedido::de_mesa(&r.nombres[i], m, Some(r.filtros[i])) {
@@ -3466,8 +3458,7 @@ impl Motor {
             }
         }
         let parada = libros.is_empty() || self.revisar_abiertas() || self.contrastar_cuenta;
-        let adelanta = actual.is_some_and(|o| o.adelantado);
-        let mut salida = self.gestionar(ahora, libros, parada, adelanta)?;
+        let mut salida = self.gestionar(ahora, libros, parada)?;
         if self.registro.diario.liquidando {
             if let Some(c) = cuenta {
                 self.liquidar(ahora, c, reglas, &mut salida)?;
@@ -4206,13 +4197,11 @@ async fn vigilar<B: Bolsa>(
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
         if let (Some(o), Some(mirada), Some(c)) = (&mut objetivo, mirada, &cuenta) {
             match mirada {
-                Ok(v) if aviso.libre() => {
+                Ok(v) => {
                     let t = if extra { ahora } else { inicio };
                     o.al_minuto(&v, t, c, &reglas, &mut memoria.bolsa);
-                    o.adelantado = extra;
                     activo.inspect(|_| aviso.decidio(extra));
                 }
-                Ok(_) => {}
                 Err(e) => eprintln!("{voz}sin precios: {e}"),
             }
         }
@@ -4556,7 +4545,7 @@ mod pruebas {
     fn cotiza(m: &mut Motor, ms: u64, precio: f64) -> Vec<Pedido> {
         let mut libros = libro(T + ms);
         libros.get_mut(S).unwrap().compra = precio;
-        m.gestionar(T + ms, &libros, false, false).unwrap()
+        m.gestionar(T + ms, &libros, false).unwrap()
     }
 
     fn unico(pedidos: Vec<Pedido>, metodo: Metodo) -> Pedido {
@@ -4748,7 +4737,7 @@ mod pruebas {
         for perdida in [false, true] {
             let (mut m, p) = cambio_en_vuelo();
             assert!(m
-                .gestionar(T + 6_100, &libro(T + 6_100), true, false)
+                .gestionar(T + 6_100, &libro(T + 6_100), true)
                 .unwrap()
                 .is_empty());
             if perdida {
@@ -6728,7 +6717,7 @@ mod pruebas {
         let mut turno = |t: u64| {
             let l = libro(t)[S];
             let libros = o.pesos.keys().map(|s| (s.clone(), l)).collect();
-            let salen = m.gestionar(t, &libros, false, false).unwrap();
+            let salen = m.gestionar(t, &libros, false).unwrap();
             assert!(salen.len() <= MAX_ENVIOS);
             for p in &salen {
                 m.respuesta(p, Ok(Respuesta::Rechazada(CRUZARIA)), t - T);

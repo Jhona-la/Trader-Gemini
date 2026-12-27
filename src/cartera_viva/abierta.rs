@@ -391,9 +391,11 @@ impl<'a> Despertador<'a> {
         };
         let cerca = |i: usize| {
             let s = &v.nombres[i];
-            let mut c = m.cerca(s, hueco(*foto.libros.get(s)?))?;
-            c.precio[CERCA - 1] = foto.precios.get(s)?.ln();
-            c.indice[CERCA - 1] = foto.indices.get(s)?.ln();
+            // Del que aún no tiene precio, índice o libro no se sabe nada, y los demás siguen
+            let ultimo = |m: &Mapa<f64>| m.get(s).map_or(f64::NAN, |x| x.ln());
+            let mut c = m.cerca(s, foto.libros.get(s).copied().map_or(f64::NAN, hueco))?;
+            c.precio[CERCA - 1] = ultimo(&foto.precios);
+            c.indice[CERCA - 1] = ultimo(&foto.indices);
             Some(c)
         };
         let nuevo =
@@ -738,8 +740,7 @@ mod pruebas {
         async fn indice(&mut self, d: &mut Despertador<'_>, factor: f64) {
             let i = precio(3, T + 300) * factor;
             self.canal
-                .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}))
-                .await;
+                .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}));
             self.anota(d).await;
         }
 
@@ -762,7 +763,6 @@ mod pruebas {
             let m = self.canal.mirada().unwrap();
             self.objetivo
                 .al_minuto(&m, T + ms, cuenta, &self.reglas, &mut self.memoria);
-            self.objetivo.adelantado = true;
         }
     }
 
@@ -805,18 +805,15 @@ mod pruebas {
             json!({"e":"aggTrade","s":s,"a":7,"p":p.to_string()}),
             json!({"e":"bookTicker","s":s,"b":p*0.9999,"a":p*1.0001}),
         ] {
-            e.canal.inyecta(mensaje).await;
+            e.canal.inyecta(mensaje);
             e.anota(&mut d).await;
         }
         e.canal
-            .inyecta(json!({"e":"aggTrade","s":s,"a":6,"p":p*0.99}))
-            .await;
+            .inyecta(json!({"e":"aggTrade","s":s,"a":6,"p":p*0.99}));
         e.canal
-            .inyecta(json!({"e":"markPriceUpdate","s":s,"i":"NaN"}))
-            .await;
+            .inyecta(json!({"e":"markPriceUpdate","s":s,"i":"NaN"}));
         e.canal
-            .inyecta(json!({"e":"bookTicker","s":"OTRO","b":1,"a":2}))
-            .await;
+            .inyecta(json!({"e":"bookTicker","s":"OTRO","b":1,"a":2}));
         e.prepara(&mut d, &sabe);
         e.indice(&mut d, 1.01).await;
         assert_eq!(d.tiempos.len(), 3);
@@ -921,32 +918,57 @@ mod pruebas {
             .unwrap()
     }
 
-    // 5. Rojo quitando el brazo «_ if adelanta && r.contratos.is_some_and(sin_cupo)».
+    // 5. Un aviso no crece el cupo ni retiene una salida: con el de abrir gastado no compra, y lo que se lleva sale igual.
+    // Rojo quitando «r.mesa.quedan(…)» de gestionar, o frenando ahí lo que sólo reduce.
     #[tokio::test(start_paused = true)]
-    async fn un_aviso_no_gasta_la_reserva_para_cerrar() {
-        let mut e = Ensayo::nuevo().await;
+    async fn sin_cupo_un_aviso_no_abre_y_la_salida_sale_en_el_momento() {
+        for (lleva, factor) in [(0.0, 1.01), (1.0, 0.99)] {
+            let mut e = Ensayo::nuevo().await;
+            let sabe = sabe();
+            let mut d = Despertador::default();
+            let s = nombre(3);
+            let mut c = de_sobra();
+            if lleva != 0.0 {
+                c.posiciones.insert(s.clone(), lleva);
+            }
+            d.posiciones.clone_from(&c.posiciones);
+            e.prepara(&mut d, &sabe);
+            e.indice(&mut d, factor).await;
+            assert!(e.turno(&d, 1_300));
+            e.decide(1_300, &c);
+            assert_eq!(e.objetivo.pesos[&s].0 > 0.0, lleva == 0.0);
+            let mut motor = motor_de_prueba();
+            motor.cupo.mira(T, std::iter::empty());
+            for _ in 0..20 {
+                motor.cupo.puesta(&s);
+            }
+            assert_eq!(motor.cupo.quedan(&s, 33).abrir, 0);
+            let salen = paso(&mut motor, &e, &c, 1_300);
+            assert_eq!(salen.len(), usize::from(lleva != 0.0));
+            assert!(salen.iter().all(Pedido::no_abre));
+        }
+    }
+
+    // 6. Rojo cambiando «take_if(…)» por un envío que espera, o por uno que tira el precio y sigue.
+    #[tokio::test(start_paused = true)]
+    async fn si_no_da_tiempo_a_mirarlos_se_sigue_escuchando_y_la_serie_se_rehace() {
+        let e = Ensayo::nuevo().await;
         let sabe = sabe();
         let mut d = Despertador::default();
-        let s = nombre(3);
-        let mut c = de_sobra();
-        c.posiciones.insert(s.clone(), 1.0);
-        d.posiciones.clone_from(&c.posiciones);
         e.prepara(&mut d, &sabe);
-        e.indice(&mut d, 0.99).await;
-        assert!(e.turno(&d, 1_300));
-        e.decide(1_300, &c);
-        assert_eq!(e.objetivo.pesos[&s].0, 0.0);
-        let mut motor = motor_de_prueba();
-        motor.cupo.mira(T, std::iter::empty());
-        for _ in 0..20 {
-            motor.cupo.puesta(&s);
+        assert!(d.vigente(T / MINUTO_MS));
+        for i in 0..5_000 {
+            let i = precio(3, T + 300) * (1.0 + f64::from(i) * 2e-6);
+            (e.canal).inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":i}));
         }
-        assert!(paso(&mut motor, &e, &c, 1_300).is_empty());
-        assert_eq!(motor.cupo.quedan(&s, 33).cerrar, 6);
-        e.objetivo.adelantado = false;
-        let salida = paso(&mut motor, &e, &c, MINUTO_MS);
-        assert_eq!(salida.len(), 1);
-        assert!(salida[0].no_abre());
+        assert!(!d.vigente(T / MINUTO_MS));
+        // Ya sabe lo último, que sube un uno por ciento, y avisa la próxima vez que cruce
+        e.prepara(&mut d, &sabe);
+        let Some((_, vivo, _)) = &d.serie else {
+            panic!("sin serie")
+        };
+        assert!(matches!(vivo.nota(3), Nota::Puntos(x) if x > 6.0));
+        assert!(!e.turno(&d, 1_300));
     }
 
     // Ráfaga. Rojo quitando «&& admite» de precio, que dejaría otro aviso en cola.
@@ -1010,8 +1032,7 @@ mod pruebas {
         d.hora(T, true);
         e.prepara(&mut d, &sabe);
         e.canal
-            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T)*1.01}))
-            .await;
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T)*1.01}));
         tokio::time::advance(Duration::from_micros(37)).await;
         e.anota(&mut d).await;
         assert!(e.turno(&d, 1_300));
@@ -1036,8 +1057,7 @@ mod pruebas {
         e.canal = Canal::falso(&m);
         e.prepara(&mut d, &sabe);
         e.canal
-            .inyecta(json!({"e":"aggTrade","s":"SINVELAS","p":11}))
-            .await;
+            .inyecta(json!({"e":"aggTrade","s":"SINVELAS","p":11}));
         e.anota(&mut d).await;
         e.indice(&mut d, 1.01).await;
         assert_eq!(d.tiempos.len(), 1);
@@ -1054,8 +1074,7 @@ mod pruebas {
         e.decide(MINUTO_MS, &de_sobra());
         // Ya se miró la foto del minuto. El índice salta mientras se termina de decidir.
         e.canal
-            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}))
-            .await;
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}));
         e.prepara(&mut d, &sabe);
         e.anota(&mut d).await;
         assert!(d.vigente(T / MINUTO_MS + 1));
@@ -1073,8 +1092,7 @@ mod pruebas {
         e.prepara(&mut d, &sabe);
         assert!(d.serie.is_none());
         e.canal
-            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}))
-            .await;
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)*1.01}));
         e.decide(1_300, &de_sobra());
         assert!(e.objetivo.pesos[&nombre(3)].0 > 0.0);
         e.prepara(&mut d, &sabe);
@@ -1097,17 +1115,19 @@ mod pruebas {
         e.canal.corta();
         assert!(!e.turno(&d, 1_300));
         e.canal
-            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)}))
-            .await;
+            .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":precio(3,T+300)}));
+        e.prepara(&mut d, &sabe);
+        assert!(d.serie.is_none());
+        // Que falte el índice de uno no deja sin aviso a los demás
         let mut parcial = m.clone();
-        parcial.precios.remove(&nombre(5));
+        parcial.indices.remove(&nombre(5));
         e.canal.rellena(&parcial);
         e.prepara(&mut d, &sabe);
         assert!(!e.turno(&d, 1_300));
-        assert!(d.serie.is_none());
-        e.canal.rellena(&m);
-        e.prepara(&mut d, &sabe);
-        assert!(!e.turno(&d, 1_300));
+        let Some((_, vivo, _)) = &d.serie else {
+            panic!("sin serie")
+        };
+        assert_eq!(vivo.nota(5), Nota::NoSeSabe);
         e.indice(&mut d, 1.0).await;
         e.indice(&mut d, 1.01).await;
         assert!(e.turno(&d, 1_300));
@@ -1331,9 +1351,7 @@ mod pruebas {
                 for i in 1..=6 {
                     tokio::time::sleep(Duration::from_millis(777)).await;
                     let indice = precio(3, T) * if i == 6 { 1.01 } else { 1.0 };
-                    canal
-                        .inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":indice}))
-                        .await;
+                    canal.inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":indice}));
                 }
             };
             let lazo = vigilar(Arc::clone(&b), Receta::Bolsa(ajustes), registro, config);

@@ -95,6 +95,14 @@ impl Plaza {
                 assert_eq!(q["closePosition"], "true");
                 assert!(!q.contains_key("quantity") && !q.contains_key("reduceOnly"));
                 assert!(!self.algos.contains_key(id));
+                let del_mismo_lado = |v: &Value| {
+                    v["symbol"] == s
+                        && v["algoStatus"] == "NEW"
+                        && v["positionSide"] == q["positionSide"]
+                };
+                if self.algos.values().any(del_mismo_lado) {
+                    return Ok(json!({"code":-4130}));
+                }
                 let v = json!({"symbol":s, "algoId":self.algos.len()+1, "clientAlgoId":id,
                     "orderType":"STOP_MARKET","algoType":"CONDITIONAL","closePosition":true,
                     "workingType":"MARK_PRICE","side":q["side"],"positionSide":q["positionSide"],
@@ -214,10 +222,13 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
     assert_eq!(numero(&primera["triggerPrice"]).unwrap(), 89.5);
     pulso(&b, &mut m, 31_000, 105.0, false).await;
     assert_eq!(vivas(), std::slice::from_ref(&primera));
+    // Sale la vieja y en la vuelta siguiente entra la nueva: Binance no admite dos en el mismo lado
     b.plaza.lock().unwrap().perder_acuse = true;
     pulso(&b, &mut m, 32_000, 110.0, false).await;
-    assert_eq!(vivas().len(), 2);
-    for t in [45_000, 46_000, 47_000] {
+    assert!(vivas().is_empty());
+    pulso(&b, &mut m, 32_250, 110.0, false).await;
+    for t in [33_000, 43_000, 44_000] {
+        assert_eq!(vivas().len(), 1);
         pulso(&b, &mut m, t, 110.0, false).await;
     }
     assert_eq!(vivas().len(), 1);
@@ -234,6 +245,33 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
     assert_eq!(ultima[0]["side"], "BUY");
     assert_eq!(ultima[0]["positionSide"], "SHORT");
     assert_eq!(numero(&ultima[0]["triggerPrice"]).unwrap(), 110.5);
+}
+
+/// El caso que debe fallar: hay una parada que el programa no conoce, y pedir la suya cada diez segundos se come el cupo de salir.
+#[tokio::test]
+async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
+    let (b, mut m) = iniciar();
+    let ajena = json!({"symbol":A,"clientAlgoId":"de_otro","side":"SELL","positionSide":"LONG",
+        "triggerPrice":"80","algoStatus":"NEW"});
+    (b.plaza.lock().unwrap().algos).insert("de_otro".into(), ajena);
+    let antes = m.cupo.quedan(A, 33);
+    for ms in (0..=600).map(|s| 1_000 * s) {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+    }
+    let puestas = |b: &Arc<Simulada>| {
+        let p = b.plaza.lock().unwrap();
+        (p.peticiones.iter())
+            .filter(|(metodo, q, _, _)| *metodo == Metodo::Post && q.contains("STOP_MARKET"))
+            .count()
+    };
+    assert_eq!(puestas(&b), 1);
+    assert_eq!(m.cupo.quedan(A, 33), antes);
+    assert!(m.bloqueada(A, T + 600_000));
+    // Al irse la otra, a los diez minutos pone la suya
+    b.plaza.lock().unwrap().algos.clear();
+    pulso(&b, &mut m, 630_000, 100.0, false).await;
+    assert_eq!(puestas(&b), 2);
+    assert!(!m.bloqueada(A, T + 630_000));
 }
 
 #[tokio::test]
@@ -452,36 +490,38 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
     let mut r = Ronda::nueva(&objetivo, &cuenta, &reglas, 100, 1.0).unwrap();
     r.contratos = Some(1);
     m.ronda = Some(r);
-    m.gestionar(T + 60_000, &Mapa::new(), true, false).unwrap();
+    m.gestionar(T + 60_000, &Mapa::new(), true).unwrap();
     assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, 87);
     assert_eq!(m.cupo.quedan("B0USDT", 1).cerrar, 112);
 
-    // Durante el cambio de lado cuentan LONG y SHORT, aunque compartan contrato.
+    // Al cambiar de lado sale una y en la vuelta siguiente entra la otra: el contrato nunca cuenta dos veces.
     let mut c = cuenta;
     for s in reglas.keys() {
         c.posiciones
             .insert(s.clone(), if s == "B0USDT" { -1.0 } else { 1.0 });
         c.marcas.insert(s.clone(), 100.0);
     }
-    let ahora = T + 61_000;
-    m.cuidar(
-        &b,
-        &Foto {
-            ahora,
-            cuenta: Some(&c),
-            objetivo: None,
-            reglas: &reglas,
-            libros: &Mapa::new(),
-            referencia: None,
-            confiable: true,
-        },
-    );
-    while let Some(fin) = m.auxiliares.join_next().await {
-        m.acuse_parada(fin.unwrap(), ahora);
+    for (ms, vivas, quedan) in [(61_000, 24, 87), (61_250, 25, 86)] {
+        let ahora = T + ms;
+        m.cuidar(
+            &b,
+            &Foto {
+                ahora,
+                cuenta: Some(&c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: None,
+                confiable: true,
+            },
+        );
+        while let Some(fin) = m.auxiliares.join_next().await {
+            m.acuse_parada(fin.unwrap(), ahora);
+        }
+        assert_eq!(b.plaza.lock().unwrap().vivas().len(), vivas);
+        m.gestionar(ahora, &Mapa::new(), true).unwrap();
+        assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, quedan);
     }
-    assert_eq!(b.plaza.lock().unwrap().vivas().len(), 26);
-    m.gestionar(ahora, &Mapa::new(), true, false).unwrap();
-    assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, 71);
 }
 
 #[test]

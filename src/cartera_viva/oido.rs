@@ -108,7 +108,7 @@ impl Oido {
     }
 
     /// Un mensaje. `false` si no se entiende.
-    async fn recibe(&self, ruta: usize, texto: &str) -> bool {
+    fn recibe(&self, ruta: usize, texto: &str) -> bool {
         let llego = Instant::now();
         let Ok(v) = serde_json::from_str::<Value>(texto) else {
             return false;
@@ -168,12 +168,11 @@ impl Oido {
             _ => {}
         }
         if cambia && self.vale() {
-            let salida = abre(&self.cambios).clone();
-            if let Some(tx) = salida {
-                let [p, i, c, v] =
-                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
-                let _ = tx.send((llego, s.clone(), p, i, (c, v))).await;
-            }
+            let [p, i, c, v] =
+                [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+            let cambio = (llego, s.clone(), p, i, (c, v));
+            // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
+            abre(&self.cambios).take_if(|tx| tx.try_send(cambio).is_err());
         }
         true
     }
@@ -261,7 +260,7 @@ async fn escucha<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let mensaje = timeout(callada, canal.next()).await;
         match mensaje.map_err(|_| "se ha callado")? {
             Some(Ok(Message::Text(texto))) => {
-                if oido.recibe(ruta, &texto).await {
+                if oido.recibe(ruta, &texto) {
                     espera.datos_recibidos();
                 }
             }
@@ -347,10 +346,6 @@ impl Canal {
         let o = self.oido()?;
         let mut salida = abre(&o.cambios);
         let m = o.mirada()?;
-        if [m.precios.len(), m.indices.len(), m.libros.len()] != [o.fichas.len(); 3] {
-            o.completo.store(false, Relaxed);
-            return None;
-        }
         if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
             return Some((m, rx));
         }
@@ -737,14 +732,9 @@ impl Canal {
         c
     }
 
-    pub(super) async fn inyecta(&self, mensaje: Value) {
+    pub(super) fn inyecta(&self, mensaje: Value) {
         let ruta = usize::from(mensaje["e"] == "bookTicker");
-        assert!(
-            self.oido()
-                .unwrap()
-                .recibe(ruta, &mensaje.to_string())
-                .await
-        );
+        assert!(self.oido().unwrap().recibe(ruta, &mensaje.to_string()));
     }
 
     pub(super) fn corta(&self) {
@@ -787,7 +777,7 @@ mod pruebas {
         o.abre(1);
         assert!(canal.libros(None).is_none());
         let v = LIBRO.replace("!bookTicker", "tslausdt@bookTicker");
-        assert!(o.recibe(1, &v).await);
+        assert!(o.recibe(1, &v));
         assert!(canal.libros(None).is_none(), "falta el que no ha cambiado");
         let de_red = json!([
             {"symbol":T, "bidPrice":"390","askPrice":"391"},
@@ -806,9 +796,8 @@ mod pruebas {
             1,
             &v.replace("400900217", "400900216")
                 .replace("401.00", "390.00"),
-        )
-        .await;
-        o.recibe(1, &v.replace("TSLAUSDT", "AJENOUSDT")).await;
+        );
+        o.recibe(1, &v.replace("TSLAUSDT", "AJENOUSDT"));
         let libros = leer_libros(&bolsa.datos(Dato::Libros).await.unwrap(), 42).unwrap();
         assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
         assert_eq!(libros.len(), 2);
@@ -821,7 +810,7 @@ mod pruebas {
         assert!(abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
         assert!(canal.libros(None).is_none());
         o.abre(1);
-        assert!(o.recibe(1, &v).await);
+        assert!(o.recibe(1, &v));
         assert!(
             canal.libros(None).is_none(),
             "después del corte falta la foto nueva"
@@ -855,8 +844,8 @@ mod pruebas {
         local.locales = Some(Mutex::default());
         let local = Arc::new(local);
         *abre(&c.locales) = Some((local.clone(), JoinSet::new()));
-        let senal = async || {
-            assert!(real.recibe(0, INDICE_DE).await && real.recibe(1, LIBRO).await);
+        let senal = || {
+            assert!(real.recibe(0, INDICE_DE) && real.recibe(1, LIBRO));
             c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         };
         let cuenta = || {
@@ -864,40 +853,36 @@ mod pruebas {
             p.latido();
             p.foto = Some((Instant::now(), Cuenta::default()));
         };
-        senal().await;
+        senal();
         cuenta();
         assert_eq!(c.cada(), 5000);
-        assert!(local.recibe(1, LIBRO).await);
+        assert!(local.recibe(1, LIBRO));
         assert_eq!(c.cada(), 1000);
         let _ = c.cuenta(0, 1);
         assert_eq!(c.cada(), 1000, "medir el tráfico no apaga el canal");
         real.abre(0);
-        real.recibe(0, r#"{"result":null,"id":1}"#).await;
+        real.recibe(0, r#"{"result":null,"id":1}"#);
         c.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         assert_eq!(
             c.cada(),
             5000,
             "confirmar la suscripción no es recibir precios"
         );
-        senal().await;
+        senal();
         assert_eq!(c.cada(), 1000);
         tokio::time::advance(Duration::from_secs(4)).await;
-        senal().await;
+        senal();
         assert_eq!(c.cada(), 5000, "cuenta muda");
         cuenta();
         assert_eq!(c.cada(), 1000);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(c.cada(), 5000, "libro viejo");
-        assert!(
-            local
-                .recibe(1, &LIBRO.replace("400900217", "400900218"))
-                .await
-        );
+        assert!(local.recibe(1, &LIBRO.replace("400900217", "400900218")));
         assert_eq!(c.cada(), 1000);
         real.hablan[0].store(0, Relaxed);
         c.pregunta();
         assert_eq!(c.cada(), 5000, "señal cortada");
-        senal().await;
+        senal();
         assert_eq!(c.cada(), 1000);
     }
 
@@ -905,7 +890,7 @@ mod pruebas {
     async fn lo_que_cambia_se_escucha_y_lo_que_no_se_pregunta_una_vez() {
         let o = abierto();
         for (ruta, m) in [(0, INDICE_DE), (0, TRATO), (1, LIBRO)] {
-            assert!(o.recibe(ruta, m).await);
+            assert!(o.recibe(ruta, m));
         }
         assert!(o.mirada().is_none(), "del que está quieto no se sabe nada");
         o.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
@@ -919,14 +904,11 @@ mod pruebas {
         assert!(!m.libros.contains_key("QUIETOUSDT"));
         // Ni un cero, ni algo roto, ni uno que no se sigue cambian nada
         for malo in ["0", "", "NaN", "inf", "-1"] {
-            assert!(o.recibe(0, &INDICE_DE.replace("400.25", malo)).await);
+            assert!(o.recibe(0, &INDICE_DE.replace("400.25", malo)));
         }
-        assert!(o.recibe(0, &TRATO.replace("TSLA", "OTRA")).await);
-        assert!(!o.recibe(0, "{\"stream\":\"!mark").await);
-        assert!(
-            !o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#)
-                .await
-        );
+        assert!(o.recibe(0, &TRATO.replace("TSLA", "OTRA")));
+        assert!(!o.recibe(0, "{\"stream\":\"!mark"));
+        assert!(!o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#));
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
     }
 
@@ -935,8 +917,8 @@ mod pruebas {
         let o = abierto();
         o.rellena(&mirada(402.10, 402.00, (402.00, 402.20)));
         let nuevo = r#"{"e":"aggTrade","s":"TSLAUSDT","a":5933015,"T":123456786,"p":"402.10"}"#;
-        assert!(o.recibe(0, nuevo).await);
-        assert!(o.recibe(0, TRATO).await); // a=5933014, T=123456785, precio 401,10
+        assert!(o.recibe(0, nuevo));
+        assert!(o.recibe(0, TRATO)); // a=5933014, T=123456785, precio 401,10
         assert_eq!(o.mirada().unwrap().precios[T], 402.10);
     }
 
@@ -945,7 +927,7 @@ mod pruebas {
         let o = abierto();
         o.rellena(&mirada(400.0, 400.0, (399.99, 400.01)));
         let sin_numero = r#"{"e":"aggTrade","s":"TSLAUSDT","p":"399.10","T":123456784}"#;
-        assert!(o.recibe(0, sin_numero).await && o.recibe(0, TRATO).await);
+        assert!(o.recibe(0, sin_numero) && o.recibe(0, TRATO));
         assert_eq!(o.mirada().unwrap().precios[T], 401.10);
     }
 
@@ -956,7 +938,7 @@ mod pruebas {
         o.rellena(&mirada(7.0, 8.0, (9.0, 10.0)));
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(o.recibe(0, INDICE_DE).await);
+            assert!(o.recibe(0, INDICE_DE));
             assert!(
                 o.mirada().is_some(),
                 "la de los libros habla cada cinco segundos"
@@ -964,11 +946,11 @@ mod pruebas {
         }
         tokio::time::sleep(Duration::from_millis(3_100)).await;
         assert!(o.mirada().is_none(), "sin índice, nada");
-        assert!(o.recibe(0, INDICE_DE).await);
+        assert!(o.recibe(0, INDICE_DE));
         assert!(o.mirada().is_some());
         // Se corta y vuelve: lo que traía ya no vale, hasta que se pregunte
         o.abre(0);
-        assert!(o.recibe(0, INDICE_DE).await && o.mirada().is_none());
+        assert!(o.recibe(0, INDICE_DE) && o.mirada().is_none());
         o.rellena(&mirada(5.0, 6.0, (1.0, 2.0)));
         let m = o.mirada().unwrap();
         assert_eq!((m.precios[T], m.indices[T]), (5.0, 400.25));
