@@ -1257,11 +1257,18 @@ impl Bolsa for Grabada {
                 n,
                 indice,
             } => {
-                let i = self.indice(simbolo);
+                let i = self
+                    .monedas
+                    .iter()
+                    .position(|s| s == simbolo)
+                    .ok_or("sin minutos")?;
                 (0..n as u64)
                     .map(|k| desde + k * MINUTO_MS)
                     .filter(|t| t + MINUTO_MS <= self.ahora())
-                    .filter_map(|t| Some(json!([t, 0, 0, 0, self.minuto(i, t, indice)?])))
+                    // minutos.bin no guarda recuentos. Un precio grabado indica presencia y NaN deja hueco.
+                    .filter_map(|t| {
+                        Some(json!([t, 0, 0, 0, self.minuto(i, t, indice)?, 0, 0, 0, 1]))
+                    })
                     .collect()
             }
             Dato::Libros | Dato::LibrosReales => {
@@ -1619,6 +1626,33 @@ pub(super) mod pruebas_cola {
                 suma: Suma::default(),
                 tratos: vec![],
             }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unitree_el_cuatro_de_enero_y_tras_reiniciar_en_plena_espera() {
+        use strategy_core::bolsa_abierta::Nota;
+        let cerro = 1_798_700_400_000;
+        let lunes = 1_799_020_800_000;
+        let mut b = bolsa(&[]);
+        b.monedas[0] = "UNITREEUSDT".into();
+        b.t0 = lunes + 50 * MINUTO_MS;
+        b.minutos = (cerro + 5 * MINUTO_MS, vec![10., 99.]);
+        let b = Arc::new(b);
+        let v = json!({"UNITREEUSDT":{"propio":-0.2049,"antes":35,
+            "sesiones":[[cerro,lunes+90*MINUTO_MS]]}});
+        let a = Aperturas::lee(v.to_string().as_bytes()).unwrap();
+        let s = "UNITREEUSDT";
+        for _ in 0..2 {
+            let mut m = abierta::Minutero::default();
+            m.pide_cierres(&b, &a);
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            m.completa(b.as_ref(), &[s], || true).await.unwrap();
+            let p = Mapa::from([(s.into(), 10.4)]);
+            m.apunta(b.ahora(), &p, &p);
+            let mut nota = Nota::Puntos(0.);
+            a.mira(s, b.ahora(), &mut nota, &m);
+            assert!(matches!(nota, Nota::Sitio(x, _) if (x + 80.3632412510734).abs() < 1e-9));
         }
     }
 

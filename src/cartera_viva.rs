@@ -1755,14 +1755,25 @@ impl Ronda {
     }
 
     /// Otros pesos para lo mismo. Si no `abre`, sólo se quita de lo que hay.
+    #[cfg(test)]
     fn mueve(&mut self, pesos: &Mapa<(f64, f64)>, dinero: f64, abre: bool) {
+        self.mueve_con(pesos, dinero, abre, None);
+    }
+
+    fn mueve_con(
+        &mut self,
+        pesos: &Mapa<(f64, f64)>,
+        dinero: f64,
+        abre: bool,
+        vivo: Option<&cerrada::Vivo>,
+    ) {
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::minima(dinero, self.dolares);
+            let orden = cerrada::minima(dinero, self.dolares.or_else(|| vivo?.tope_asia(s)));
             let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
@@ -3958,7 +3969,7 @@ impl Motor {
                             if o.bolsa {
                                 let capital = reparto::parte_cartera(c.patrimonio);
                                 let abre = o.abre(ahora);
-                                r.mueve(&o.pesos, capital * self.tamano, abre);
+                                r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
                             }
                             self.ronda = Some(r);
@@ -4762,6 +4773,13 @@ async fn vigilar<B: Bolsa>(
         // se escuchan los precios, la cuenta y los libros donde se opera
         let t = b.ahora();
         // Cada consulta tiene como máximo una tarea. Una espera no retiene las otras ni los cierres.
+        if let Receta::Bolsa(ajustes) = &receta {
+            if hora_valida && calculos.is_empty() && ajustes.semana.is_some() {
+                if let Some(a) = &ajustes.aperturas {
+                    memoria.bolsa.minutero.pide_cierres(&b, a);
+                }
+            }
+        }
         let _ = indicadores.try_join_next();
         if limites && hora_valida && indicadores.is_empty() {
             let bolsa = Arc::clone(&b);
@@ -4917,7 +4935,7 @@ async fn vigilar<B: Bolsa>(
             && objetivo.as_ref().is_some_and(|o| o.toca(inicio))
             && se_puede();
         let con_indice = (objetivo.as_ref())
-            .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::abierta));
+            .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::con_indice));
         let mut contrastar = motor.contrastar_cuenta;
         motor.resueltas.clear();
         let lectura = futures_util::future::join3(
@@ -5075,7 +5093,7 @@ async fn vigilar<B: Bolsa>(
                 (va, &objetivo, &mut motor.ronda, &cuenta)
             {
                 let capital = reparto::parte_cartera(c.patrimonio);
-                r.mueve(&o.pesos, capital * motor.tamano, abre);
+                r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
                 metas = va;
             }

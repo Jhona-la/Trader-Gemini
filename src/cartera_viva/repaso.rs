@@ -495,6 +495,7 @@ impl<'a> Visto<'a> {
             ajustes: ajustes.clone(),
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
+            asia: None,
             #[cfg(test)]
             notas: None,
         };

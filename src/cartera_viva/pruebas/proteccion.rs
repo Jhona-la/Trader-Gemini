@@ -514,6 +514,7 @@ impl Plaza {
 struct Simulada {
     plaza: Mutex<Plaza>,
     heredadas: Mutex<Vec<Value>>,
+    historicas: Mutex<usize>,
 }
 
 impl Bolsa for Simulada {
@@ -553,6 +554,11 @@ impl Bolsa for Simulada {
     async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
         match dato {
             Dato::Hora => Ok(Value::Null),
+            Dato::Minutos { .. } => {
+                *self.historicas.lock().unwrap() += 1;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err("tarde".into())
+            }
             _ => Err("sin precios".into()),
         }
     }
@@ -614,6 +620,29 @@ async fn pulso(b: &Arc<Simulada>, m: &mut Motor, ms: u64, marca: f64, fin: bool)
     while let Some(fin) = m.auxiliares.join_next().await {
         m.acuse_parada(fin.unwrap(), T + ms);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn diez_segundos_de_velas_no_retrasan_la_parada_ni_el_cierre() {
+    let (b, mut m) = iniciar();
+    pulso(&b, &mut m, 0, 100., false).await;
+    b.plaza.lock().unwrap().avanzar(T + 29_000);
+    let v = json!({A:{"propio":-0.2,"antes":35,"sesiones":[[T-72*HORA_MS,T+MINUTO_MS]]}});
+    let a = Aperturas::lee(v.to_string().as_bytes()).unwrap();
+    let mut minutos = abierta::Minutero::default();
+    let inicio = Instant::now();
+    minutos.pide_cierres(&b, &a);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    minutos.pide_cierres(&b, &a);
+    tokio::task::yield_now().await;
+    assert_eq!(*b.historicas.lock().unwrap(), 1);
+    assert_eq!(b.plaza.lock().unwrap().vivas().len(), 1);
+    m.registro.diario.liquidando = true;
+    let c = b.cuenta(false).await.unwrap();
+    let salen = decide(&mut m, b.ahora(), &c, None);
+    assert!(salen.iter().any(|p| p.simbolo == A && p.no_abre()));
+    assert!(inicio.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]
