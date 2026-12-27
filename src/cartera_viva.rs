@@ -1268,7 +1268,8 @@ enum Vuelta {
 struct Diario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relevo: Option<Mapa<f64>>,
-    #[serde(skip)]
+    // Hasta el FIN también: quien se cae a mitad de recibir vuelve sabiendo que ya lo aceptó.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recibido: bool,
     // La prohibición de reabrir sobrevive a una caída hasta el FIN de esta sesión.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1366,6 +1367,7 @@ async fn recibir<B: Bolsa>(
             if hay == 0. || antes != 0. && hay.signum() == antes.signum() && hay.abs() < antes.abs()
             {
                 println!("RELEVO {s} diario={antes} Binance={hay}, se acepta");
+                // Lo cerró su parada. Las monedas no tienen, y ahí la meta nueva decide
                 if b.paradas().is_some() {
                     r.diario.sin_abrir.insert(s.clone());
                 }
@@ -3273,6 +3275,8 @@ impl Comun {
 struct Motor {
     // Primera y última respuesta seguidas durante la entrega.
     entrega: Option<(u64, u64)>,
+    /// Desde cuándo no se puede decidir mientras se entrega.
+    sin_decidir: Option<u64>,
     espera: Option<u64>,
     protege: bool,
     auxiliares: JoinSet<parada::Acuse>,
@@ -3319,6 +3323,7 @@ impl Motor {
             .collect();
         Self {
             entrega: None,
+            sin_decidir: None,
             espera: None,
             registro,
             seguimiento,
@@ -3882,10 +3887,16 @@ impl Motor {
             (Some(n), Some(Vuelta::Desde(t))) if dia_utc(t) == dia_utc(ahora) && ahora.saturating_sub(t) >= n)
     }
 
-    fn pedidos(&mut self, decision: Resultado<Vec<Pedido>>, entrega: bool) -> Vec<Pedido> {
+    /// Sin decisión se cierra todo. Mientras se entrega, si lleva dos minutos así: `entrega` es la hora de ahora.
+    fn pedidos(&mut self, decision: Resultado<Vec<Pedido>>, entrega: Option<u64>) -> Vec<Pedido> {
+        let desde = self.sin_decidir.take();
         decision.unwrap_or_else(|e| {
             eprintln!("sin decisión: {e}");
-            if !entrega {
+            self.sin_decidir = entrega
+                .map(|t| (t, desde.unwrap_or(t)))
+                .filter(|(t, d)| t.saturating_sub(*d) < 120_000)
+                .map(|(_, d)| d);
+            if self.sin_decidir.is_none() {
                 self.impedir_vuelta();
                 self.registro.diario.liquidando = true;
             }
@@ -5189,6 +5200,7 @@ async fn vigilar<B: Bolsa>(
             if fin && (!motor.protege || motor.limpia()) {
                 if recibe || config.relevo || !motor.registro.diario.sin_abrir.is_empty() {
                     motor.registro.diario.sin_abrir.clear();
+                    motor.registro.diario.recibido = false;
                     motor.registro.guardar(config.estado)?;
                 } else if motor.protege || motor.espera.is_some() {
                     let _ = motor.registro.guardar(config.estado);
@@ -5222,7 +5234,7 @@ async fn vigilar<B: Bolsa>(
             b.seguir_libros(c, ronda);
         }
         let decidida = decision.is_ok();
-        let mut pedidos = motor.pedidos(decision, entrega.is_some());
+        let mut pedidos = motor.pedidos(decision, entrega.map(|_| ahora));
         let desde = entrega.map(|_| motor.plazo_entrega(ahora, cuenta.is_some()));
         if let Some(c) = &cuenta {
             if recibe && confiable && !parar && motor.resueltas.is_empty() {

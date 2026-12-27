@@ -435,7 +435,7 @@ async fn relevo_corte_tras_el_primer_cotejo() {
     aceptar(b.as_ref(), &mut r, &ruta).await;
     *b.posicion.lock().unwrap() = 2.;
     let mut r = Registro::leer(&ruta, "prueba".into()).unwrap();
-    assert!(r.diario.relevo.is_none());
+    assert!(r.diario.relevo.is_none() && r.diario.recibido);
     aceptar(b.as_ref(), &mut r, &ruta).await;
 }
 
@@ -525,14 +525,22 @@ async fn relevo_diez_minutos_sin_cuenta_no_agotan_el_plazo() {
 }
 
 #[test]
-fn relevo_un_error_de_decision_no_ordena_liquidar() {
-    for entrega in [true, false] {
+fn relevo_un_error_de_decision_espera_dos_minutos_antes_de_liquidar() {
+    let mira = |rondas: &[(Option<u64>, bool)]| {
         let mut m = motor();
         m.espera = Some(HORA_MS);
-        assert!(m.pedidos(Err("sin decisión".into()), entrega).is_empty());
-        assert_eq!(m.registro.diario.liquidando, !entrega);
-        assert_eq!(m.registro.diario.frenada, !entrega);
-    }
+        for &(entrega, bien) in rondas {
+            let decision = if bien { Ok(vec![]) } else { Err("no".into()) };
+            assert!(m.pedidos(decision, entrega).is_empty());
+        }
+        assert_eq!(m.registro.diario.liquidando, m.registro.diario.frenada);
+        m.registro.diario.liquidando
+    };
+    let (mal, bien) = (|ms| (Some(T + ms), false), (Some(T + 60_000), true));
+    assert!(mira(&[(None, false)]));
+    assert!(!mira(&[mal(0), mal(119_999)]));
+    assert!(mira(&[mal(0), mal(120_000)]));
+    assert!(!mira(&[mal(0), bien, mal(120_000)]));
 }
 
 #[derive(Default)]
