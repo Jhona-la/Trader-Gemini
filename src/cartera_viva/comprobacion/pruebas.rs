@@ -396,7 +396,8 @@ async fn un_contrato_de_monedas_sin_margen_cruzado_tampoco_vale() {
     let h = hoja(d).await;
     let md = h.markdown();
     assert!(
-        !h.lista && md.contains("MAL 1 contratos de fuera de la lista sin margen cruzado · BTCUSDT"),
+        !h.lista
+            && md.contains("MAL 1 contratos de fuera de la lista sin margen cruzado · BTCUSDT"),
         "{md}"
     );
 }
