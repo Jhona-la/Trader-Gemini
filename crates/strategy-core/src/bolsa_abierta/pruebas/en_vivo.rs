@@ -51,6 +51,16 @@ fn misma(real: Nota, prevista: Nota, paso: usize, i: usize) {
     );
 }
 
+/// En Windows el compilador hace por su cuenta algunas potencias, y la misma medida puede salir con el último decimal distinto.
+fn mismas(reales: Visto, previstas: Visto, donde: &str) {
+    let casi = |x: &f64, y: &f64| (x - y).abs() <= 1e-9 * y.abs().max(1.0);
+    let coinciden = match (&reales, &previstas) {
+        (Ok((x, a)), Ok((y, b))) => a == b && x.iter().zip(y).all(|(x, y)| casi(x, y)),
+        _ => reales == previstas,
+    };
+    assert!(coinciden, "{donde}: {reales:?} frente a {previstas:?}");
+}
+
 #[test]
 fn diez_mil_cambios_sin_deriva() {
     // Rojo sin `m[0] = z;` en cambia.
@@ -90,7 +100,7 @@ fn diez_mil_cambios_sin_deriva() {
         if paso % 1000 == 0 {
             let medidas = d.medidas(&v, |i| cerca.get(i).cloned(), ahora).unwrap();
             for (c, x) in d.contratos.iter().zip(medidas) {
-                assert_eq!(vivo.medidas(c.i), x, "paso {paso}, serie {}", c.i);
+                mismas(vivo.medidas(c.i), x, &format!("paso {paso}, serie {}", c.i));
             }
         }
     }
@@ -123,7 +133,11 @@ fn ida_y_vuelta(
         }
         let medidas = d.medidas(&v, |k| cerca.get(k).cloned(), T).unwrap();
         for (c, x) in d.contratos.iter().zip(medidas) {
-            assert_eq!(vivo.medidas(c.i), x, "serie {}, cambio {cambio:?}", c.i);
+            mismas(
+                vivo.medidas(c.i),
+                x,
+                &format!("serie {}, cambio {cambio:?}", c.i),
+            );
         }
         let notas = d.notas(&v, |k| cerca.get(k).cloned(), T, sabe).unwrap();
         for (k, nota) in notas.into_iter().enumerate() {
