@@ -1951,7 +1951,8 @@ fn resumen_al_apagar(registro: &OrderRegistry, meta: Option<usize>, plazo: Durat
         false => "N/D".into(),
     };
     let [bruto, neto, cargos] = [saldo.bruto, neto, saldo.comisiones].map(mostrar);
-    format!("[SHUTDOWN] Gross PnL: {bruto} | Net PnL: {neto} | Fees: {cargos}")
+    // Lo que se cobró o se pagó por tener la posición abierta no viene en las ejecuciones: se dice, y no se da por contado
+    format!("[SHUTDOWN] Gross PnL: {bruto} | Net PnL: {neto} (sin financiación) | Fees: {cargos}")
 }
 
 type Ejecuciones = std::collections::HashSet<(String, u64, u64)>;
