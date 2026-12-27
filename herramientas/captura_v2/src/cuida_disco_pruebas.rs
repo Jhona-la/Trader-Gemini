@@ -478,6 +478,8 @@ fn cada_pasada_deja_el_estado() {
         nivel: Nivel::Bien,
         hallazgo: Hallazgo::default(),
         barrido: 0,
+        unido: Value::Null,
+        uniendo: None,
         aviso: None,
     };
     let lee = || -> Value {
@@ -539,6 +541,8 @@ fn con_permiso_barre_solo_cuando_hace_falta() {
         nivel: Nivel::Bien,
         hallazgo: Hallazgo::default(),
         barrido: 0,
+        unido: Value::Null,
+        uniendo: None,
         aviso: None,
     };
     v.pasada(ahora_ms(), (500 * GIB, 900 * GIB)).unwrap();
