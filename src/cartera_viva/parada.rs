@@ -6,10 +6,15 @@ const RELOJ: &str = "/fapi/v1/countdownCancelAll";
 /// Ya hay otra parada de la posición entera en ese lado.
 const YA_HAY_UNA: i64 = -4130;
 
-/// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado.
+/// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado, igual que un -1000:
+/// se pregunta antes de repetir, y como ha llegado y pesa, no se insiste tan deprisa como sin conexión.
 pub(super) fn contestacion(http: u16, texto: &str) -> Resultado<Value> {
-    let v = serde_json::from_str(texto).map_err(|_| "acuse ilegible")?;
-    (http < 500).then_some(v).ok_or(format!("HTTP {http}"))
+    let texto = if http < 500 {
+        texto
+    } else {
+        r#"{"code":-1000}"#
+    };
+    serde_json::from_str(texto).map_err(|_| format!("acuse ilegible, HTTP {http}"))
 }
 type Orden = (Metodo, String, String);
 pub(super) type Acuse = (String, String, Metodo, Value);

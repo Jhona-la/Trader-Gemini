@@ -253,12 +253,15 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
 }
 
 #[test]
-fn un_no_de_binance_se_lee_y_un_fallo_suyo_no() {
+fn un_no_de_binance_se_lee_y_de_un_fallo_suyo_se_duda() {
     let codigo = |http, texto| super::parada::contestacion(http, texto).map(|v| v["code"].as_i64());
     assert_eq!(codigo(200, r#"{"symbol":"A"}"#), Ok(None));
     assert_eq!(codigo(400, r#"{"code":-4130,"msg":"x"}"#), Ok(Some(-4130)));
     assert_eq!(codigo(400, r#"{"code":-2013,"msg":"x"}"#), Ok(Some(-2013)));
-    assert!(codigo(503, r#"{"code":-1008,"msg":"x"}"#).is_err());
+    for texto in [r#"{"code":-1008,"msg":"x"}"#, "<html>", ""] {
+        let duda = codigo(503, texto).unwrap().unwrap();
+        assert!(DUDOSOS.contains(&duda));
+    }
     assert!(codigo(400, "<html>").is_err());
 }
 
