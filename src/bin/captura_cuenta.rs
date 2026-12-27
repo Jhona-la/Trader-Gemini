@@ -94,7 +94,17 @@ impl Consulta {
     }
 }
 
+struct TramoApagon {
+    desde: u64,
+    hasta: u64,
+    simbolos: Vec<String>,
+}
+
 enum Comando {
+    Apagon {
+        cuenta: String,
+        tramo: Option<TramoApagon>,
+    },
     Rest(Consulta),
     StreamIndice(Duration),
     Todo,
@@ -116,7 +126,7 @@ const CONSULTAS_TODO: &[Consulta] = &[
 ];
 const STREAM_INDICE: &str = "!assetIndex@arr";
 const NOMBRE_STREAM: &str = "stream-indice";
-const USO: &str = "Uso: captura_cuenta <cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
+const USO: &str = "Uso: captura_cuenta <apagon HUELLA|tratos HUELLA DESDE_MS HASTA_MS SIMBOLOS_SEPARADOS_POR_COMA|cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
 
 fn argumentos() -> Resultado<(Comando, PathBuf)> {
     argumentos_de(env::args_os().skip(1))
@@ -142,6 +152,36 @@ fn argumentos_de(
                 return Err("La duracion de stream-indice supera el tope.");
             }
             Comando::StreamIndice(duracion)
+        }
+        Some(tipo @ ("apagon" | "tratos")) => {
+            let mut leer = || args.next().and_then(|s| s.into_string().ok()).ok_or(USO);
+            let cuenta = leer()?;
+            if cuenta.len() != 64 || !cuenta.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Huella de cuenta invalida.");
+            }
+            let tramo = if tipo == "tratos" {
+                let desde: u64 = leer()?.parse().map_err(|_| USO)?;
+                let hasta: u64 = leer()?.parse().map_err(|_| USO)?;
+                let mut simbolos: Vec<_> = leer()?.split(',').map(str::to_owned).collect();
+                simbolos.sort_unstable();
+                if desde == 0
+                    || hasta < desde
+                    || hasta - desde > 600_000
+                    || simbolos.len() > 256
+                    || simbolos.iter().any(|s| !simbolo_valido(s))
+                    || simbolos.windows(2).any(|par| par[0] == par[1])
+                {
+                    return Err("Tramo o contratos invalidos.");
+                }
+                Some(TramoApagon {
+                    desde,
+                    hasta,
+                    simbolos,
+                })
+            } else {
+                None
+            };
+            Comando::Apagon { cuenta, tramo }
         }
         Some("todo") => Comando::Todo,
         Some("maniobra") => {
@@ -1394,6 +1434,71 @@ async fn lectura_firmada(
     }
 }
 
+// Los tres recursos son lecturas distintas. Una respuesta de error nunca equivale a una lista vacía.
+async fn lista_apagon(
+    cliente: &BinanceClient,
+    credenciales: &Credenciales,
+    ruta: &str,
+    parametros: &str,
+) -> Resultado<Vec<Value>> {
+    let cuerpo = lectura_firmada(cliente, credenciales, ruta, parametros).await?;
+    serde_json::from_str(&cuerpo).map_err(|_| "La lectura del apagon no es una lista.")
+}
+
+async fn capturar_apagon(
+    cliente: &BinanceClient,
+    credenciales: &Credenciales,
+    salida: &Path,
+    cuenta: &str,
+    tramo: Option<TramoApagon>,
+) -> Resultado<()> {
+    let huella = format!("{:x}", Sha256::digest(credenciales.llave.as_bytes()));
+    if huella != cuenta {
+        return Err("La captura no corresponde a la cuenta firmada.");
+    }
+    let (nombre, datos) = if let Some(tramo) = tramo {
+        let mut tratos = Vec::new();
+        for simbolo in tramo.simbolos {
+            let consulta = format!(
+                "symbol={simbolo}&startTime={}&endTime={}&limit=1000",
+                tramo.desde, tramo.hasta
+            );
+            let filas =
+                lista_apagon(cliente, credenciales, "/fapi/v1/userTrades", &consulta).await?;
+            if filas.len() >= 1000
+                || filas
+                    .iter()
+                    .any(|f| f["symbol"].as_str() != Some(simbolo.as_str()))
+            {
+                return Err("Tratos truncados o de otro contrato.");
+            }
+            tratos.extend(filas);
+        }
+        (
+            "tratos",
+            serde_json::json!({"cuenta": cuenta, "tratos": tratos}),
+        )
+    } else {
+        let posiciones =
+            lista_apagon(cliente, credenciales, Consulta::Posiciones.ruta(), "").await?;
+        let hora = cliente
+            .fetch_server_time()
+            .await
+            .map_err(|_| "Sin hora para las posiciones.")?;
+        let ordenes = lista_apagon(cliente, credenciales, Consulta::Ordenes.ruta(), "").await?;
+        let condicionales =
+            lista_apagon(cliente, credenciales, "/fapi/v1/openAlgoOrders", "").await?;
+        (
+            "apagon",
+            serde_json::json!({
+                "cuenta": cuenta, "hora": hora, "posiciones": posiciones,
+                "ordenes": ordenes, "condicionales": condicionales
+            }),
+        )
+    };
+    guardar(salida, nombre, &datos.to_string())
+}
+
 /// Evidencia de una orden propia terminal o rechazo firme del envio inicial.
 enum Envio {
     Aceptada(String),
@@ -2150,6 +2255,12 @@ async fn ejecutar() -> Resultado<()> {
     fs::create_dir_all(&salida).map_err(|_| "No se pudo crear la carpeta de salida.")?;
 
     match comando {
+        Comando::Apagon { cuenta, tramo } => {
+            let par = credenciales
+                .as_ref()
+                .ok_or("Faltan credenciales Testnet.")?;
+            capturar_apagon(&cliente, par, &salida, &cuenta, tramo).await
+        }
         Comando::Rest(consulta) => {
             capturar_rest(consulta, &salida, &cliente, credenciales.as_ref()).await
         }
@@ -2569,6 +2680,28 @@ mod tests {
 
     fn reglas_xrp() -> ReglasSimbolo {
         reglas_simbolo(&exchange_info_xrp(), "XRPUSDT").expect("filtros validos")
+    }
+
+    #[test]
+    fn apagon_solo_acepta_cuenta_y_tramo_acotado() {
+        let cuenta = "a".repeat(64);
+        let leer = |p: &[&str]| argumentos_de(p.iter().map(|s| std::ffi::OsString::from(*s)));
+        assert!(matches!(
+            leer(&["apagon", &cuenta, "--salida", "x"]),
+            Ok((Comando::Apagon { tramo: None, .. }, _))
+        ));
+        let tratos = |desde: &str, hasta: &str, lista: &str| {
+            leer(&["tratos", &cuenta, desde, hasta, lista, "--salida", "x"])
+        };
+        assert!(matches!(
+            tratos("1", "120000", "TSLAUSDT,NVDAUSDT"),
+            Ok((Comando::Apagon { tramo: Some(_), .. }, _))
+        ));
+        assert!(leer(&["apagon", "otra", "--salida", "x"]).is_err());
+        assert!(tratos("2", "1", "TSLAUSDT").is_err());
+        assert!(tratos("1", "9999999", "TSLAUSDT").is_err());
+        assert!(tratos("1", "2", "TSLAUSDT&limit=1").is_err());
+        assert!(tratos("1", "2", "TSLAUSDT,TSLAUSDT").is_err());
     }
 
     #[test]
