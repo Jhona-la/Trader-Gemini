@@ -1277,7 +1277,7 @@ fn una_foto_anterior_al_final_no_presta_lo_llenado() {
 fn con_marca(t: u64, marca: f64, meta: f64, mercado: bool) -> (Motor, Vec<Pedido>) {
     let (mut m, _) = dos_motores(None);
     let ficha = contrato(S, "0.001", "0.001", "0");
-    let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+    let reglas = Mapa::from([(S.into(), reglas(&ficha, false).unwrap())]);
     let mut ronda = Ronda::nueva(&objetivo(), &cuenta(0.0, INICIO), &reglas, 7, 1.0).unwrap();
     ronda.mesa.quiero(0, meta);
     if mercado {
@@ -1334,13 +1334,91 @@ fn el_mercado_mide_el_lote_final_con_la_marca_de_la_decision() {
     assert_eq!(p[0].esperado, Some((Lado::Compra, 0.052)));
 }
 
+// Sin el paso de cierre anterior a las bandas, se deniegan las dos salidas.
+#[test]
+fn las_bandas_no_retienen_una_salida_ni_borran_el_contrato() {
+    for (posicion, marca) in [(0.5, 113.), (-0.5, 90.)] {
+        let (mut m, _) = dos_motores(Some(1.0));
+        let mut ficha = contrato(S, "0.001", "0.001", "0");
+        let f = reglas(&ficha, true).unwrap();
+        let reglas_actuales = Mapa::from([(S.into(), f)]);
+        let mut r =
+            Ronda::nueva(&objetivo(), &cuenta(posicion, 50.), &reglas_actuales, 7, 1.).unwrap();
+        r.mesa.quiero(0, 0.);
+        m.ronda = Some(r);
+        oido::abre(&m.comun).marcas.insert(S.into(), (T, marca));
+        let serie = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(serie.len(), 1);
+        assert!(serie[0].no_abre());
+        ficha["filters"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f["filterType"] != "PERCENT_PRICE");
+        assert!(reglas(&ficha, true).is_ok(), "aún se puede cerrar");
+    }
+}
+
+// Sin banda no se abre por ninguno de los dos lados. Sin tope el catálogo sigue siendo estricto.
+#[test]
+fn el_catalogo_sin_banda_solo_sirve_para_reducir_con_tope() {
+    let mut ficha = contrato(S, "0.001", "0.001", "0");
+    ficha["filters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["filterType"] != "PERCENT_PRICE");
+    let info = json!({"symbols":[ficha]});
+    assert!(catalogo_para(&info, |_| true).is_err());
+    let reglas = contratos_de(&info, |_| true, es_moneda, true).unwrap();
+    for (hay, meta, salen) in [(0., -0.5, 0), (0., 0.5, 0), (0.5, 0., 1)] {
+        let (mut m, _) = dos_motores(Some(1.0));
+        let mut r = Ronda::nueva(&objetivo(), &cuenta(hay, 50.), &reglas, 7, 1.).unwrap();
+        r.mesa.quiero(0, meta);
+        m.ronda = Some(r);
+        oido::abre(&m.comun).marcas.insert(S.into(), (T, 100.));
+        let lote = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(lote.len(), salen);
+        assert!(lote.iter().all(Pedido::no_abre));
+    }
+}
+
+// Sin actualizar sólo la banda, la caída de PERCENT_PRICE retira también el cierre que sigue vivo.
+#[test]
+fn perder_la_banda_no_cancela_un_cierre_en_libro() {
+    let (mut m, _) = dos_motores(Some(1.0));
+    let c = cuenta(0.5, 50.);
+    let p = decidir_en(&mut m, T, &c, &[(S, 0.)]).remove(0);
+    m.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.,
+            sigue: true,
+        }),
+        1,
+    );
+    let mut reglas = contratos();
+    reglas.get_mut(S).unwrap().banda = (0., 0.);
+    let ordenes = m
+        .decidir(Foto {
+            ahora: T + 1,
+            cuenta: Some(&c),
+            objetivo: Some(&objetivo()),
+            reglas: &reglas,
+            libros: &libro(T + 1),
+            referencia: Some((dia_utc(T), 50.)),
+            confiable: true,
+        })
+        .unwrap();
+    assert!(ordenes.is_empty() && m.ronda.is_some());
+    assert_eq!(m.ronda.as_ref().unwrap().filtros[0].banda, (0., 0.));
+}
+
 // Rojo quitando el paso libre de lo que cierra sin precio de marca.
 #[test]
 fn sin_precio_de_marca_no_se_abre_pero_se_cierra() {
     for (lleva, meta, salen) in [(0.0, 1.0, 0), (1.0, 0.0, 1)] {
         let (mut m, _) = dos_motores(Some(14.0));
         let ficha = contrato(S, "0.001", "0.001", "0");
-        let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+        let reglas = Mapa::from([(S.into(), reglas(&ficha, true).unwrap())]);
         let mut ronda = Ronda::nueva(&objetivo(), &cuenta(lleva, INICIO), &reglas, 7, 1.0).unwrap();
         ronda.mesa.quiero(0, meta);
         m.ronda = Some(ronda);

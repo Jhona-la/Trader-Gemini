@@ -45,9 +45,13 @@ impl Cuenta {
             let s = simbolo(f)?;
             let q = numero(&f["positionAmt"]).unwrap_or_default();
             if breve && q != 0.0 {
-                let p = (numero(&f["notional"])? / q).abs();
-                let marca = (p.is_finite() && p > 0.0).then_some(p);
-                self.marcas.insert(s.into(), marca.ok_or("marca inválida")?);
+                // La marca ayuda a proteger la posición, pero su ausencia no impide cerrarla.
+                if let Ok(n) = numero(&f["notional"]) {
+                    let p = (n / q).abs();
+                    if p.is_finite() && p > 0. {
+                        self.marcas.insert(s.into(), p);
+                    }
+                }
             } else {
                 self.marca(s, q, &f["entryPrice"], &f["unrealizedProfit"]);
             }
@@ -567,7 +571,7 @@ impl Vivo {
     }
 }
 
-fn es_suyo(v: &Value) -> bool {
+pub(super) fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
 }
 
@@ -598,7 +602,7 @@ pub(super) fn contratos(info: &Value) -> Resultado<BTreeSet<String>> {
 }
 
 pub(super) fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
-    contratos_de(info, |_| true, es_suyo)
+    contratos_de(info, |_| true, es_suyo, false)
 }
 
 /// Cuántas velas le faltan a un contrato hasta `ultima`.

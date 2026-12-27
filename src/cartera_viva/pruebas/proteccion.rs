@@ -20,6 +20,7 @@ struct Plaza {
     posiciones: Mapa<f64>,
     esperando: Abiertas,
     algos: Mapa<Value>,
+    consultas: usize,
     vencen: Mapa<u64>,
     peticiones: Vec<(Metodo, String, usize, usize)>,
     sin_red: bool,
@@ -163,7 +164,12 @@ impl Bolsa for Simulada {
         })
     }
     async fn abiertas(&self) -> Resultado<Abiertas> {
-        Ok(self.plaza.lock().unwrap().esperando.clone())
+        let mut p = self.plaza.lock().unwrap();
+        p.consultas += 1;
+        if p.sin_red {
+            return Err("consulta sin red".into());
+        }
+        Ok(p.esperando.clone())
     }
     async fn reservada(&self) -> Resultado<()> {
         *self.heredadas.lock().unwrap() = self.plaza.lock().unwrap().vivas();
@@ -357,6 +363,98 @@ async fn vuelta_espera_la_parada_y_el_acuse_del_temporizador() {
     paso(&mut m, libre, &plana, None);
     assert!(!pide_abrir(&mut m, libre + HORA_MS - 1, 890.0));
     assert!(pide_abrir(&mut m, libre + HORA_MS, 890.0));
+}
+// Sin la consulta compartida, los dos temporizadores se vuelven a enviar a ciegas.
+#[tokio::test]
+async fn un_503_en_dos_relojes_exige_una_lista_incluso_tras_reiniciar() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes = Abiertas::from([(7, A.into()), (8, B.into())]);
+    let error = parada::contestacion(503, "sin respuesta").unwrap();
+    b.plaza.lock().unwrap().niega = error["code"].as_i64();
+    pulso(&b, &mut m, 0, 100., false).await;
+    let bytes = serde_json::to_vec(&m.registro).unwrap();
+    let mut m = Motor::nuevo(serde_json::from_slice(&bytes).unwrap(), T + 1);
+    m.iniciar_paradas(b.as_ref(), true);
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.niega = None;
+        p.sin_red = true;
+        p.posiciones.clear();
+    }
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert_eq!((p.consultas, p.peticiones.len()), (1, 2));
+        p.sin_red = false;
+    }
+    pulso(&b, &mut m, 40_000, 100., false).await;
+    let p = b.plaza.lock().unwrap();
+    assert_eq!((p.consultas, p.vencen.len()), (2, 2));
+}
+
+// Sin conservar renovar en el diario, se empezaría a contar con el reloj aún puesto.
+#[tokio::test]
+async fn la_vuelta_sobrevive_al_reinicio_con_parada_y_reloj_sin_acuse() {
+    let (b, mut m) = iniciar();
+    m.espera = Some(HORA_MS);
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    m.registro.pendientes.clear();
+    b.plaza.lock().unwrap().posiciones.clear();
+    let plana = cuenta(0., 890.);
+    paso(&mut m, T + 31_000, &plana, None);
+    let bytes = serde_json::to_vec(&m.registro).unwrap();
+    drop(m);
+    b.reservada().await.unwrap();
+    let mut m = Motor::nuevo(serde_json::from_slice(&bytes).unwrap(), T + 32_000);
+    m.espera = Some(HORA_MS);
+    m.iniciar_paradas(b.as_ref(), true);
+    m.contrastar_cuenta = false;
+    b.plaza.lock().unwrap().niega = Some(-1000);
+    for ms in [32_000, 33_000] {
+        pulso(&b, &mut m, ms, 100., false).await;
+        paso(&mut m, T + ms, &plana, None);
+    }
+    assert_eq!(m.registro.diario.vuelta, Some(Vuelta::Cerrando));
+    assert!(!m.limpia());
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert!(p.vivas().is_empty() && p.vencen.contains_key(A));
+        p.niega = None;
+    }
+    pulso(&b, &mut m, 62_000, 100., false).await;
+    assert_eq!(b.plaza.lock().unwrap().consultas, 1);
+    let libre = T + 62_000;
+    paso(&mut m, libre, &plana, None);
+    assert!(m.limpia() && b.plaza.lock().unwrap().vencen.is_empty());
+    assert_eq!(m.registro.diario.vuelta, Some(Vuelta::Desde(libre)));
+    assert!(!pide_abrir(&mut m, libre + HORA_MS - 1, 890.));
+    assert!(pide_abrir(&mut m, libre + HORA_MS, 890.));
+}
+
+// Una lista que aún muestra la orden impide desarmar su temporizador tras perder el acuse.
+#[tokio::test]
+async fn no_se_apaga_un_reloj_dudoso_con_una_orden_viva() {
+    let (b, mut m) = iniciar();
+    m.espera = Some(HORA_MS);
+    m.registro.pendientes.insert(7, A.into());
+    b.plaza.lock().unwrap().posiciones.clear();
+    pulso(&b, &mut m, 0, 100., false).await;
+    m.registro.pendientes.clear();
+    m.registro.diario.liquidando = true;
+    b.plaza.lock().unwrap().niega = Some(-1000);
+    pulso(&b, &mut m, 1000, 100., false).await;
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.niega = None;
+        p.esperando.insert(8, A.into());
+    }
+    pulso(&b, &mut m, 31_000, 100., false).await;
+    assert!(!m.limpia() && b.plaza.lock().unwrap().vencen.contains_key(A));
+    b.plaza.lock().unwrap().esperando.clear();
+    pulso(&b, &mut m, 41_000, 100., false).await;
+    assert!(m.limpia() && b.plaza.lock().unwrap().vencen.is_empty());
 }
 
 // Quitar «d.liquidando = self.espera.is_some() ...» impediría soltar el cierre al llegar el acuse.

@@ -28,6 +28,9 @@ pub(super) struct Seguro {
     // Precio con signo y última confirmación. Cero obliga a consultar antes de repetir.
     pub(super) vivas: Mapa<(f64, u64)>,
     renovar: u64,
+    // Queda en el diario desde el envío hasta que se conoce su resultado.
+    #[serde(default)]
+    consultar_reloj: bool,
     #[serde(skip)]
     intento: u64,
     #[serde(skip)]
@@ -156,6 +159,11 @@ impl Motor {
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
         }
+        // El temporizador no tiene id de orden. Tras un silencio se consultan las órdenes
+        // afectadas una sola vez por tanda. Sólo un acuse de cero confirma que se quitó.
+        use futures_util::FutureExt;
+        let bolsa = Arc::clone(b);
+        let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
         let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
@@ -164,10 +172,22 @@ impl Motor {
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
             };
+            let consultar = a.consultar_reloj;
+            a.consultar_reloj = !fin;
             (a.proximo, a.renovar) = (u64::MAX, if fin { 0 } else { t + 45_000 });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
-            let orden = (Post, String::new(), q);
-            self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
+            let (b, s, lista) = (b.clone(), s.clone(), lista.clone());
+            self.auxiliares.spawn(async move {
+                if consultar {
+                    let segura = lista
+                        .await
+                        .is_ok_and(|vivas| ms != 0 || !vivas.values().any(|simbolo| simbolo == &s));
+                    if !segura {
+                        return (s, String::new(), Post, Value::Null);
+                    }
+                }
+                enviar(b, s, (Post, String::new(), q)).await
+            });
         }
     }
     pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
@@ -184,8 +204,10 @@ impl Motor {
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
             let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
             if puesto || a.renovar == 0 {
+                a.consultar_reloj = false;
                 return;
             }
+            a.consultar_reloj = no.is_none_or(|c| DUDOSOS.contains(&c));
             // Cada uno pesa 10: insistir más tras un no, con todos los contratos a la vez, dejaría sin leer la cuenta. Aún
             // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva.
             let espera = if no.is_some() { 30_000 } else { 10_000 };

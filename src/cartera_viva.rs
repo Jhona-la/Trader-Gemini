@@ -543,7 +543,7 @@ fn simbolo(v: &Value) -> Resultado<&str> {
         .ok_or_else(|| "falta el símbolo".into())
 }
 
-fn reglas(v: &Value) -> Resultado<Reglas> {
+fn reglas(v: &Value, con_tope: bool) -> Resultado<Reglas> {
     let filtros = filas(&v["filters"])?;
     let filtro = |nombre: &str| {
         filtros
@@ -569,9 +569,15 @@ fn reglas(v: &Value) -> Resultado<Reglas> {
         }
         Ok(f)
     };
-    let f = filtro("PERCENT_PRICE")?;
+    // Un filtro de apertura ausente no retira del catálogo un contrato que hay que cerrar.
+    let banda = filtro("PERCENT_PRICE")
+        .and_then(|f| Ok((numero(&f["multiplierDown"])?, numero(&f["multiplierUp"])?)));
     Ok(Reglas {
-        banda: (numero(&f["multiplierDown"])?, numero(&f["multiplierUp"])?),
+        banda: if con_tope {
+            banda.unwrap_or_default()
+        } else {
+            banda?
+        },
         limite: construir(filtro("LOT_SIZE")?)?,
         mercado: construir(filtro("MARKET_LOT_SIZE")?)?,
         alta: v["onboardDate"].as_u64().ok_or("falta onboardDate")?,
@@ -595,14 +601,16 @@ fn catalogo(info: &Value) -> Resultado<Mapa<Reglas>> {
 }
 
 fn catalogo_para(info: &Value, admite: impl Fn(&str) -> bool) -> Resultado<Mapa<Reglas>> {
+    contratos_de(info, admite, es_moneda, false)
+}
+
+fn es_moneda(v: &Value) -> bool {
     // El contrato en USDC sólo vale si ya trae el nombre de la moneda: es donde se opera.
     let en_dolares = |x: &Value| x == "USDT" || x == "USDC";
-    contratos_de(info, admite, |v| {
-        v["contractType"] == "PERPETUAL"
-            && en_dolares(&v["quoteAsset"])
-            && v["underlyingType"] == "COIN"
-            && NO_SON_MONEDAS.iter().all(|x| v["symbol"] != *x)
-    })
+    v["contractType"] == "PERPETUAL"
+        && en_dolares(&v["quoteAsset"])
+        && v["underlyingType"] == "COIN"
+        && NO_SON_MONEDAS.iter().all(|x| v["symbol"] != *x)
 }
 
 /// Las reglas de los contratos que cotizan, son de los que se piden y se pueden cerrar enteros.
@@ -610,6 +618,7 @@ fn contratos_de(
     info: &Value,
     admite: impl Fn(&str) -> bool,
     son: impl Fn(&Value) -> bool,
+    con_tope: bool,
 ) -> Resultado<Mapa<Reglas>> {
     let mut salida = Mapa::new();
     for v in filas(&info["symbols"])? {
@@ -620,7 +629,7 @@ fn contratos_de(
         if !s.ends_with("USDT") || !admite(s) {
             continue;
         }
-        let r = match reglas(v) {
+        let r = match reglas(v, con_tope) {
             // Un llenado a medias dejaría un resto que ninguna orden puede cerrar.
             Ok(r) if !r.sin_restos() => {
                 una_vez(format!(
@@ -2793,10 +2802,11 @@ impl Bolsa for Testnet {
 
     async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
         let info = self.datos(Dato::Catalogo).await?;
+        let con_tope = oido::abre(&self.estado_api).tope.is_some();
         let mut reglas = if self.papel == Papel::Bolsa {
-            cerrada::catalogo(&info)?
+            contratos_de(&info, |_| true, cerrada::es_suyo, con_tope)?
         } else {
-            catalogo(&info)?
+            contratos_de(&info, reparto::de_cartera, es_moneda, con_tope)?
         };
         // Uno que se estrene en marcha espera al reinicio: ninguno de los dos sabría de quién es
         reglas.retain(|s, _| self.es_suyo(s) == Ok(true));
@@ -3075,13 +3085,16 @@ impl Comun {
         }
         // Sin precio de marca no se abre. Lo que cierra sale igual.
         let marca = self.marca(s, t);
-        if cierre && marca.is_none() {
+        if cierre && (self.tope.is_some() || marca.is_none()) {
             return self.cupo.reservar(s, cierre);
         }
         let (r, (lado, q), m) = (r?, p.esperado?, marca?);
         let (regla, precio) = (r.filtros[i], p.precio.unwrap_or(m));
         p.vence = self.marcas[s].0 + MINUTO_MS;
         let (baja, sube) = regla.banda;
+        if self.tope.is_some() {
+            (baja <= 1. && sube >= 1.).then_some(())?;
+        }
         (lado != Lado::Compra || precio <= m * sube).then_some(())?;
         (lado != Lado::Venta || precio >= m * baja).then_some(())?;
         let f = p.precio.map_or(regla.mercado, |_| regla.limite);
@@ -3835,6 +3848,18 @@ impl Motor {
                 }
             }
         }
+        // Sólo la banda de apertura puede cambiar sin invalidar los cierres de la ronda.
+        if let Some(r) = self
+            .ronda
+            .as_mut()
+            .filter(|_| oido::abre(&self.comun).tope.is_some())
+        {
+            for (s, f) in r.nombres.iter().zip(&mut r.filtros) {
+                if let Some(nueva) = reglas.get(s) {
+                    f.banda = nueva.banda;
+                }
+            }
+        }
         let actual = objetivo.filter(|o| o.vale(ahora));
         if !permite
             || !confiable
@@ -4389,6 +4414,7 @@ async fn vigilar<B: Bolsa>(
         ..Default::default()
     };
     let mut calculos = JoinSet::<Calculo>::new();
+    let mut descartar_calculo = false;
     let mut memoria = Memoria::nueva(config.velas);
     let mut objetivo: Option<Objetivo> = None;
     let mut reglas = Mapa::new();
@@ -4568,7 +4594,8 @@ async fn vigilar<B: Bolsa>(
             memoria = actualizada;
             match resultado {
                 // Lo que se acaba de calcular ya no sirve: se está recogiendo
-                _ if objetivo.as_ref().is_some_and(|o| o.recoge) => {}
+                _ if std::mem::take(&mut descartar_calculo)
+                    || objetivo.as_ref().is_some_and(|o| o.recoge) => {}
                 Ok(mut o) => {
                     println!("{voz}OBJETIVO {}", o.linea());
                     if !o.mapa.is_empty() {
@@ -4675,7 +4702,7 @@ async fn vigilar<B: Bolsa>(
             && se_puede();
         let con_indice = (objetivo.as_ref())
             .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::abierta));
-        let contrastar = motor.contrastar_cuenta;
+        let mut contrastar = motor.contrastar_cuenta;
         motor.resueltas.clear();
         let lectura = futures_util::future::join3(
             b.cuenta(contrastar),
@@ -4704,15 +4731,27 @@ async fn vigilar<B: Bolsa>(
             }
         }
         let mut ahora = b.ahora();
-        // Antes de volver se miran también las condicionales que el diario no conozca.
-        let vuelve = motor.toca_volver(ahora) && motor.a_cero(cuenta.as_ref().ok());
-        if vuelve && matches!(&cuenta, Ok(c) if !c.solo_cierre && c.patrimonio > 0.0) {
-            iniciada &= camino.envios.is_empty()
-                && b.reservada().await.is_ok()
-                && b.abiertas().await.is_ok_and(|v| v.is_empty());
+        let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
+        let vuelve = !parar
+            && motor.toca_volver(ahora)
+            && motor.a_cero(cuenta.as_ref().ok())
+            && motor.limpia()
+            && matches!(&cuenta, Ok(c) if !c.solo_cierre && !c.dobles && c.patrimonio > 0.);
+        if vuelve {
+            // También se adoptan las normales que no figuren en el diario.
+            let libre = camino.envios.is_empty() && esperar!(b.reservada()).is_ok();
+            iniciada &= libre;
+            if iniciada {
+                iniciada = match esperar!(b.abiertas()) {
+                    Ok(abiertas) => motor.confirmar(&abiertas, b.ahora()).is_ok(),
+                    Err(_) => false,
+                };
+            }
             motor.iniciar_paradas(b.as_ref(), true);
             motor.resueltas.clear();
-            cuenta = b.cuenta(true).await;
+            contrastar = true;
+            motor.contrastar_cuenta = true;
+            cuenta = esperar!(b.cuenta(true));
             ahora = b.ahora();
         }
         sin_cuenta = cuenta.is_err();
@@ -4741,9 +4780,14 @@ async fn vigilar<B: Bolsa>(
             eprintln!("sin libro: {e}");
             Mapa::new()
         });
+        // Si la cuenta quedó plana sólo en la relectura, falta aún el control de órdenes de la vuelta.
+        if !vuelve && motor.toca_volver(ahora) {
+            motor.registro.diario.vuelta = Some(Vuelta::Cerrando);
+        }
         let confiable = iniciada
             && hora_valida
             && avanza
+            && reloj.observar(ahora)
             && catalogo_valido
             && !motor.revisar_abiertas()
             && reloj.solicitado == Some(corte_cada(reloj.periodo, ahora));
@@ -4855,6 +4899,12 @@ async fn vigilar<B: Bolsa>(
         let d = &motor.registro.diario;
         if let (true, Some(Vuelta::Usada), Some(x)) = (vuelve, d.vuelta, d.inicio) {
             println!("BOLSA VUELVE {ahora} patrimonio={x:.4}");
+        }
+        if d.frenada {
+            // La vuelta necesita un cálculo posterior al freno, aunque no haya cambiado la hora.
+            objetivo = None;
+            metas = None;
+            descartar_calculo = !calculos.is_empty();
         }
 
         let ultima = corte_cada(reloj.periodo, ahora);

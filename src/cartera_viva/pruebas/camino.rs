@@ -573,6 +573,18 @@ async fn el_disco_no_prolonga_el_libro_ni_el_permiso_de_abrir() {
     }
 }
 
+// Sin separar notional de las cantidades, se pierde la posición que se quería cerrar.
+#[test]
+fn sin_marca_en_v3_se_conserva_la_cantidad_de_salida() {
+    let mut c = cuenta(-0.5, 50.);
+    let datos = json!({"totalMaintMargin":"1","totalInitialMargin":"10","positions":[
+        {"symbol":S,"positionAmt":"-0.5","initialMargin":"10"}]});
+    c.margenes(&datos, true).unwrap();
+    assert!(!c.marcas.contains_key(S));
+    let cierre = paso(&mut motor(), T, &c, None);
+    assert_eq!(cierre[0].esperado, Some((Lado::Compra, 0.5)));
+}
+
 // 4. Quitar «cuenta.techos = techos» pierde el límite del contrato sin posición.
 #[tokio::test]
 async fn v3_conserva_los_frenos_de_v2_y_admite_una_cuenta_plana() {
