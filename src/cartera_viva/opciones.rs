@@ -45,11 +45,13 @@ const OTRAS: [&str; 24] = [
 /// Lo que hay en el entorno, ¿se entiende todo?
 pub fn opciones(entorno: impl Iterator<Item = (OsString, OsString)>) -> Resultado<()> {
     for (nombre, valor) in entorno {
-        let (nombre, valor) = (nombre.to_string_lossy(), valor.to_string_lossy());
+        // Windows no distingue mayúsculas al leerlas
+        let nombre = nombre.to_string_lossy().to_ascii_uppercase();
+        let valor = valor.to_string_lossy();
         if !nombre.starts_with("TG_CARTERA_") {
             continue;
         }
-        let bien = match nombre.as_ref() {
+        let bien = match nombre.as_str() {
             n if INTERRUPTORES.contains(&n) => ["", "0", "1"].contains(&valor.as_ref()),
             "TG_CARTERA_BOLSA_VUELVE" => {
                 valor.is_empty() || espera_bolsa(true, Some(valor.as_ref())).is_some()
@@ -74,7 +76,7 @@ mod pruebas {
     fn una_opcion_mal_escrita_no_deja_arrancar() {
         let mira = |x: &[(&str, &str)]| {
             opciones(x.iter().map(|(n, v)| (n.into(), v.into()))).map_err(|e| {
-                assert!(e.contains(x.last().unwrap().0), "{e}");
+                assert!(e.contains(&x.last().unwrap().0.to_uppercase()), "{e}");
             })
         };
         for bien in [
@@ -96,6 +98,7 @@ mod pruebas {
             ("TG_CARTERA_BOLSA_VUELVE", "10"),
             ("TG_CARTERA_BOLSA_VUELVE", "una hora"),
             ("TG_CARTERA_", ""),
+            ("tg_cartera_bolsa", "true"),
         ] {
             assert!(mira(&[("TG_CARTERA_SEIS", "1"), mal]).is_err(), "{mal:?}");
         }
