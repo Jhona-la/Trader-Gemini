@@ -2845,7 +2845,7 @@ impl Motor {
             self.cupo.no_cuenta(&p.simbolo);
         }
         // Un cierre en conflicto exige reconciliar las órdenes y el saldo, no esperar un minuto.
-        // Si tres veces seguidas no sirve, sigue abajo y descansa cada vez más, como cualquier otro rechazo.
+        // Si tres veces seguidas no sirve, sigue abajo: desde ahí se vuelve a pedir una vez por minuto, y no doce.
         if p.metodo == Metodo::Post
             && p.no_abre()
             && matches!(respuesta, Ok(Respuesta::Rechazada(-2022)))
@@ -6334,6 +6334,8 @@ mod pruebas {
         enviadas: Mutex<Vec<String>>,
         /// Con libro, si alguien llena las órdenes que esperan en él.
         espera: Option<bool>,
+        /// Cuántas lecturas de la cuenta dicen cero dólares, desde el primer minuto.
+        ceros: Mutex<u32>,
         origen: Instant,
     }
 
@@ -6365,7 +6367,17 @@ mod pruebas {
             Ok(self.enviadas.lock().unwrap().iter().map(trato).collect())
         }
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
-            Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
+            let c = cuenta(*self.posicion.lock().unwrap(), INICIO);
+            let mut n = self.ceros.lock().unwrap();
+            if *n == 0 || self.ahora() < T + MINUTO_MS {
+                return Ok(c);
+            }
+            *n -= 1;
+            Ok(Cuenta {
+                solo_cierre: true,
+                patrimonio: 0.0,
+                ..c
+            })
         }
         async fn abiertas(&self) -> Resultado<Abiertas> {
             Ok(Abiertas::new())
@@ -6412,8 +6424,33 @@ mod pruebas {
             posicion: Mutex::new(0.9),
             enviadas: Mutex::default(),
             espera: None,
+            ceros: Mutex::default(),
             origen: Instant::now(),
         })
+    }
+
+    /// El caso que debe fallar: el programa usa una lectura suelta con cero dólares, y vende lo que llevaba.
+    #[tokio::test(start_paused = true)]
+    async fn con_un_cero_suelto_se_sigue_igual_y_con_cinco_seguidos_se_cierra() {
+        for (ceros, minuto) in [(0, "20 "), (1, "20 "), (4, "20 "), (5, "1 ")] {
+            let mut b = simulada(0);
+            let suya = Arc::get_mut(&mut b).unwrap();
+            (suya.espera, suya.ceros) = (Some(true), Mutex::new(ceros));
+            let carpeta = std::env::temp_dir().join("cartera_seis_no_existe");
+            let config = Configuracion {
+                activa: true,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 20 * MINUTO_MS),
+                referencia: Some((dia_utc(T), INICIO)),
+                ..Default::default()
+            };
+            let seis = Arc::new(seis_nulo());
+            let fin = vigilar(Arc::clone(&b), seis, motor().registro, config).await;
+            assert!(fin.is_ok() && *b.posicion.lock().unwrap() == 0.0);
+            let v = b.enviadas.lock().unwrap();
+            assert!(v[0].starts_with(minuto), "{ceros} {v:?}");
+        }
     }
 
     /// Desde diez minutos antes de la hora sale esperando en el libro. El caso que debe fallar: nadie la compra, y la

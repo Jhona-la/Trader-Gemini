@@ -132,7 +132,7 @@ impl Cola {
         let mut f = zip.by_name("cola.bin").unwrap();
         f.read_to_end(&mut self.datos).unwrap();
         let d = &self.datos;
-        assert!(d.len() >= Self::INICIO && (d.len() - Self::INICIO) % 40 == 0);
+        assert!(d.len() >= Self::INICIO && (d.len() - Self::INICIO).is_multiple_of(40));
         assert_eq!(&d[..4], b"COL1");
         assert_eq!(
             u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize,
