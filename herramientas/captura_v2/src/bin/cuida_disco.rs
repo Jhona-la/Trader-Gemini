@@ -163,7 +163,11 @@ impl Reglas {
                 Some("temporales") => Que::Temporales,
                 otro => return Err(error(format!("no sé barrer {otro:?}"))),
             };
-            let donde = rutas(&r["donde"]);
+            let (donde, salvo) = (rutas(&r["donde"]), rutas(&r["salvo"]));
+            // Una suelta dependería de dónde se arranca, y en `salvo` no guardaría nada.
+            if let Some(mala) = donde.iter().chain(&salvo).find(|p| !p.is_absolute()) {
+                return Err(error(format!("{} no es una ruta entera", mala.display())));
+            }
             // Una errata en la ruta no puede vaciar otra carpeta.
             if que == Que::Temporales
                 && let Some(mala) = donde.iter().find(|d| {
@@ -176,7 +180,7 @@ impl Reglas {
             reglas.push(Regla {
                 que,
                 donde,
-                salvo: rutas(&r["salvo"]).iter().map(|p| clave(p)).collect(),
+                salvo: salvo.iter().map(|p| clave(p)).collect(),
                 sin_tocar_h: r["sin_tocar_h"]
                     .as_u64()
                     .filter(|h| *h > 0)
@@ -644,6 +648,11 @@ struct Sobra {
 }
 
 fn protegido(p: &Path) -> bool {
+    // Los recibos de una cinta también: sin su receta, la pequeña no vuelve a ser la grande
+    let nombre = p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if nombre.is_some_and(|n| n.contains(".tgll") || n.ends_with(".recode.json")) {
+        return true;
+    }
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| PROTEGIDOS.iter().any(|x| e.eq_ignore_ascii_case(x)))

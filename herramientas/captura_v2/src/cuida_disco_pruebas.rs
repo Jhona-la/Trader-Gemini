@@ -115,6 +115,10 @@ fn las_reglas_que_no_cuadran_no_arrancan() {
     let regla = |que: &str, donde: &str| json!([{"que": que, "donde": [donde], "sin_tocar_h": 1}]);
     assert!(con("barrido", regla("temporales", "/casa/fotos")).contains("no parece de temporales"));
     assert!(con("barrido", regla("todo", "/casa/tmp")).contains("no sé barrer"));
+    assert!(con("barrido", regla("temporales", "casa/tmp")).contains("no es una ruta entera"));
+    let salvo =
+        json!([{"que": "compilaciones", "donde": ["/casa"], "salvo": ["debug"], "sin_tocar_h": 1}]);
+    assert!(con("barrido", salvo).contains("no es una ruta entera"));
     assert!(
         con("barrido", json!([{"que": "temporales", "donde": ["/tmp"]}])).contains("sin_tocar_h")
     );
@@ -349,6 +353,9 @@ fn barre_las_piezas_y_deja_los_programas() {
     let r = reglas(&c);
     let t = c.compila("salidas/viejo/target", 72);
     let tmp = c.pon("estudios/tmp/red1_x.f4", 9 * MIB, 30);
+    // Los recibos de una cinta no son temporales, aunque estén ahí
+    let recibos = ["hora.recode.json", "hora.tgll2.json", "hora.TGLL"]
+        .map(|n| c.pon(&format!("estudios/tmp/{n}"), 10, 30));
     let s = lo_que_sobra(&r, ahora_ms());
     assert_eq!(
         s.iter()
@@ -361,6 +368,7 @@ fn barre_las_piezas_y_deja_los_programas() {
     assert!(!t.join("release/deps").exists() && !t.join("release/build").exists());
     assert!(!t.join("x86_64-pc-windows-gnu/debug/incremental").exists());
     assert!(!tmp.exists() && c.0.join("estudios/tmp").exists());
+    assert!(recibos.iter().all(|r| r.exists()));
     let libro = fs::read_to_string(r.carpeta.join("BARRIDO.jsonl")).unwrap();
     let v: Vec<Value> = libro
         .lines()
