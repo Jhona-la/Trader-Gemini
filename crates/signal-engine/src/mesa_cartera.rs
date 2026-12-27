@@ -12,6 +12,9 @@ pub const REFRESCO_MS: u64 = 5_000;
 /// Cuándo se pregunta por una orden que debería haber contestado, y por una que sólo espera.
 const PREGUNTA_MS: u64 = 5_000;
 const REPASO_MS: u64 = 30_000;
+/// Con cupo de órdenes, la que ha vivido menos que esto no se cambia por otra: a quien quita casi todo antes de cinco
+/// segundos Binance no le deja abrir.
+const VIDA_MS: u64 = 5_250;
 /// «Esa orden no existe» sólo se cree cuando ya no puede llegar: el doble del `recvWindow` de 5 s.
 pub const NO_LLEGA_MS: u64 = 10_000;
 
@@ -22,6 +25,14 @@ pub struct Regla {
     pub minimo_usdt: f64,
     /// El escalón del precio, si las órdenes se ponen uno por delante del mejor cuando hay sitio. Cero, si van con él.
     pub escalon: f64,
+}
+
+/// Las órdenes que Binance deja poner todavía en un contrato antes de que acabe su ciclo de diez minutos: para abrir y para
+/// cerrar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quedan {
+    pub abrir: u32,
+    pub cerrar: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +103,7 @@ pub struct Mesa {
     siguiente: u64,
     refresco_ms: u64,
     ventana_ms: u64,
+    quedan: Vec<Quedan>,
 }
 
 impl Mesa {
@@ -112,6 +124,7 @@ impl Mesa {
             siguiente: primer_id,
             refresco_ms: REFRESCO_MS,
             ventana_ms: VENTANA_MS,
+            quedan: Vec::new(),
         })
     }
 
@@ -121,15 +134,25 @@ impl Mesa {
         self
     }
 
+    /// Lo que deja poner Binance en cada moneda, antes de cada [`Mesa::segundo`]. Sin cupo, la orden que hay se queda donde
+    /// está mientras valga, y no se pone otra. Si nunca se dice, no hay tope.
+    pub fn quedan(&mut self, quedan: Vec<Quedan>) {
+        self.quedan = quedan;
+    }
+
     pub fn posicion(&self, moneda: usize) -> f64 {
         self.lineas[moneda].posicion
     }
 
     /// Conserva las salidas aunque el margen impida abrir con una meta anterior.
     pub fn solo_reducir(&mut self) {
-        for l in &mut self.lineas {
-            l.meta = l.meta.clamp(l.posicion.min(0.0), l.posicion.max(0.0));
-        }
+        (0..self.lineas.len()).for_each(|i| self.no_abre(i));
+    }
+
+    /// Lo mismo en una sola, si ya no se sabe lo que vale.
+    pub fn no_abre(&mut self, moneda: usize) {
+        let l = &mut self.lineas[moneda];
+        l.meta = l.meta.clamp(l.posicion.min(0.0), l.posicion.max(0.0));
     }
 
     /// Ninguna orden viva en ninguna moneda.
@@ -219,6 +242,9 @@ impl Mesa {
                 // Lo que falte no llega a una orden: con lo que hay basta, y si se vende no se vuelve a comprar
                 l.meta = l.posicion;
             }
+            let cupo = self.quedan.get(moneda).copied();
+            let cierra = gana.is_some() || falta.is_some_and(|f| f.2);
+            let queda = cupo.is_none_or(|q| if cierra { q.cerrar > 0 } else { q.abrir > 0 });
             let resta = l.meta - l.posicion;
             // una orden viva se deja acabar aunque su resto ya no llegue al mínimo
             let lado = hacia_la_meta.map(|v| v.lado).or(falta.map(|f| f.0));
@@ -249,8 +275,12 @@ impl Mesa {
                             || quiere == v.precio.map_or(Quiere::Fuera, Quiere::Precio),
                     ),
                 };
-                let puede_mover =
-                    (l.enviada_ms).is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms);
+                // Quitarla porque ya no se quiere no gasta cupo. Cambiarla de sitio, sí
+                let vivida = cupo.is_none() || ahora_ms.saturating_sub(v.enviada_ms) >= VIDA_MS;
+                let sobra = matches!(quiere, Quiere::Fuera | Quiere::Soltar) && gana.is_none();
+                let puede_mover = (l.enviada_ms)
+                    .is_none_or(|t| ahora_ms.saturating_sub(t) >= self.refresco_ms)
+                    && (sobra || queda && vivida);
                 if v.quitando || v.precio.is_none() {
                     // contestará o hay que preguntar; si al preguntar sigue viva, se retira otra vez
                     if callada >= PREGUNTA_MS {
@@ -264,7 +294,9 @@ impl Mesa {
                     (v.quitando, v.hablado_ms) = (true, ahora_ms);
                     salida.push(Mandato::Quitar { moneda, id: v.id });
                 } else {
-                    l.enviada_ms.get_or_insert(ahora_ms); // se queda donde está: su calma empieza ahora
+                    if en_su_sitio || vivida {
+                        l.enviada_ms.get_or_insert(ahora_ms); // se queda donde está: su calma empieza ahora
+                    }
                     if callada >= REPASO_MS {
                         v.hablado_ms = ahora_ms;
                         salida.push(Mandato::Preguntar { moneda, id: v.id });
@@ -281,7 +313,7 @@ impl Mesa {
                 }
                 None => (falta, quiere),
             };
-            let (Some((lado, cantidad, solo_reduce)), false) = (falta, espera) else {
+            let (Some((lado, cantidad, solo_reduce)), false) = (falta, espera || !queda) else {
                 continue;
             };
             let id = self.siguiente;
@@ -460,6 +492,101 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sin_cupo_la_orden_se_queda_donde_esta_y_no_se_pone_otra() {
+        let regla = Regla {
+            paso: 0.01,
+            minimo_usdt: 5.0,
+            escalon: 0.0,
+        };
+        let mesa = |hay: f64| {
+            let m = Mesa::nueva(vec![regla], &[hay], 1).unwrap();
+            m.con_calma(60_000, 3_300_000)
+        };
+        // Quiere `meta`, con ese cupo, el libro ahí y esos segundos
+        let ve = |m: &mut Mesa, meta, abrir, cerrar, compra: f64, ms: u64| {
+            m.quiero(0, meta);
+            m.quedan(vec![Quedan { abrir, cerrar }]);
+            let libro = Cotizacion {
+                compra,
+                venta: compra + 0.01,
+                hora_ms: ms,
+            };
+            m.segundo(ms, &[libro], &[f64::NAN], false)
+        };
+        let mut m = mesa(0.0);
+        assert_eq!(ve(&mut m, 0.4, 0, 9, 100.0, 60_000), []);
+        assert!(matches!(
+            ve(&mut m, 0.4, 1, 0, 100.0, 60_000)[..],
+            [Mandato::Poner { id: 1, .. }]
+        ));
+        m.parte(0, 1, 0.0, true);
+        // El precio se ha ido. Antes de cinco segundos no se cambia, y sin cupo tampoco después
+        assert_eq!(ve(&mut m, 0.4, 9, 9, 101.0, 64_000), []);
+        assert_eq!(ve(&mut m, 0.4, 0, 9, 101.0, 65_250), []);
+        assert_eq!(
+            ve(&mut m, 0.4, 1, 0, 101.0, 65_250),
+            [Mandato::Quitar { moneda: 0, id: 1 }]
+        );
+        // Lo que ya no se quiere se quita siempre
+        let mut m = mesa(0.0);
+        ve(&mut m, 0.4, 1, 0, 100.0, 60_000);
+        m.parte(0, 1, 0.0, true);
+        assert_eq!(
+            ve(&mut m, 0.0, 0, 0, 100.0, 61_000),
+            [Mandato::Quitar { moneda: 0, id: 1 }]
+        );
+        // Cerrar tiene su propio cupo
+        let mut m = mesa(0.4);
+        assert_eq!(ve(&mut m, 0.0, 9, 0, 100.0, 60_000), []);
+        assert!(matches!(
+            ve(&mut m, 0.0, 0, 1, 100.0, 60_000)[..],
+            [Mandato::Poner {
+                solo_reduce: true,
+                ..
+            }]
+        ));
+    }
+
+    /// Una que se queda por joven se mueve en cuanto cumple, sin esperar al minuto siguiente.
+    #[test]
+    fn la_que_era_muy_joven_se_mueve_en_cuanto_puede() {
+        let regla = Regla {
+            paso: 0.01,
+            minimo_usdt: 5.0,
+            escalon: 0.0,
+        };
+        let mut m = Mesa::nueva(vec![regla], &[0.0], 1).unwrap();
+        m = m.con_calma(60_000, 3_300_000);
+        m.quedan(vec![Quedan {
+            abrir: 99,
+            cerrar: 99,
+        }]);
+        let mut mueve = Vec::new();
+        for s in 0..12 {
+            let ms = 60_000 + s * 1_000;
+            if s % 5 == 0 {
+                m.quiero(0, 0.4);
+            }
+            let libro = Cotizacion {
+                compra: 100.0 + s as f64,
+                venta: 100.01 + s as f64,
+                hora_ms: ms,
+            };
+            for x in m.segundo(ms, &[libro], &[f64::NAN], false) {
+                match x {
+                    Mandato::Poner { id, .. } => m.parte(0, id, 0.0, true),
+                    Mandato::Quitar { id, .. } => {
+                        mueve.push(s);
+                        m.parte(0, id, 0.0, false)
+                    }
+                    _ => panic!("{x:?}"),
+                }
+            }
+        }
+        assert_eq!(mueve, [6]);
     }
 
     struct Azar(u64);
