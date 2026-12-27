@@ -337,14 +337,22 @@ async fn revisar(
     let capital = garantia(h, &foto, &activos, ahora);
     h.cuenta["respaldo_usdt"] = json!(capital);
     let (mut cuenta, sin_cruce) = posiciones(h, &foto, &riesgo);
-    // El estreno mira todas las filas de la cuenta, también las de monedas.
+    if !apartados.is_empty() {
+        let antes = lista.len();
+        lista.retain(|s, _| !apartados.contains(s));
+        h.anotar(
+            true,
+            format!("{} contratos apartados por orden", antes - lista.len()),
+        );
+    }
+    // El estreno mira todas las filas de la cuenta, también las de monedas y las apartadas.
     let mut fuera = sin_cruce.iter().filter(|s| !lista.contains_key(*s));
     if let Some(s) = fuera.next() {
         let s = if valido(s) { s } else { ND };
         h.anotar(
             false,
             format!(
-                "{} contratos de fuera de Bolsa sin margen cruzado · {s}",
+                "{} contratos de fuera de la lista sin margen cruzado · {s}",
                 1 + fuera.count()
             ),
         );
@@ -359,14 +367,6 @@ async fn revisar(
         cuenta.patrimonio > 0.0,
         format!("La cartera repartirá {:.4} USDT", cuenta.patrimonio),
     );
-    if !apartados.is_empty() {
-        let antes = lista.len();
-        lista.retain(|s, _| !apartados.contains(s));
-        h.anotar(
-            true,
-            format!("{} contratos apartados por orden", antes - lista.len()),
-        );
-    }
     let mercado = Mercado::leer(&info, &indices, &libros, &horarios, ahora)?;
     let mut fallos = Vec::new();
     let mut cesta = vec![];

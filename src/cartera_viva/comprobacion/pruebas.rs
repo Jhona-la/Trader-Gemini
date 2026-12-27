@@ -396,7 +396,7 @@ async fn un_contrato_de_monedas_sin_margen_cruzado_tampoco_vale() {
     let h = hoja(d).await;
     let md = h.markdown();
     assert!(
-        !h.lista && md.contains("MAL 1 contratos de fuera de Bolsa sin margen cruzado · BTCUSDT"),
+        !h.lista && md.contains("MAL 1 contratos de fuera de la lista sin margen cruzado · BTCUSDT"),
         "{md}"
     );
 }
@@ -456,4 +456,9 @@ async fn lo_apartado_por_orden_no_cuenta() {
         .markdown()
         .contains("BIEN 1 contratos apartados por orden"));
     assert!(!mira("C00").await.lista, "mal escrito");
+    // Apartarlo no quita su fila de la cuenta: con margen aislado, la cartera no empieza
+    d[CUENTA]["positions"][0]["isolated"] = json!(true);
+    let mut f = Doble(d);
+    let h = comprobar(&mut f, "aabbcc", true, Some(ALTA), "C00USDT").await;
+    assert!(!h.lista && h.markdown().contains("margen cruzado · C00USDT"));
 }
