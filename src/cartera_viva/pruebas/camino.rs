@@ -534,3 +534,86 @@ fn las_paradas_cuentan_en_el_cupo_aunque_no_haya_ronda() {
     m.gestionar(T, &libro(T), false, None).unwrap();
     assert_eq!(oido::abre(&m.comun).cupo.vivas[0].len(), 40);
 }
+
+// 9. Mandar línea a línea en reponer necesita una escritura del diario por orden: aquí el disco sólo da una.
+#[test]
+fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (b, mut red) = servidor().await;
+        let b = Arc::new(b);
+        let nombres = ["AUSDT", S, "CUSDT"].map(String::from);
+        let reglas: Mapa<Reglas> = nombres
+            .iter()
+            .map(|s| (s.clone(), reglas_prueba()))
+            .collect();
+        let mut o = objetivo();
+        o.pesos = nombres.iter().map(|s| (s.clone(), (0.1, 100.0))).collect();
+        let libros = |t: u64| -> Mapa<Cotizacion> {
+            let c = libro(t)[S];
+            nombres.iter().map(|s| (s.clone(), c)).collect()
+        };
+        let mut m = motor();
+        let ahora = b.ahora();
+        let altas = m
+            .decidir(Foto {
+                ahora,
+                cuenta: Some(&cuenta(0.0, INICIO)),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &libros(ahora),
+                referencia: Some((dia_utc(T), INICIO)),
+                confiable: true,
+            })
+            .unwrap();
+        assert_eq!(altas.len(), 3);
+        for p in &altas {
+            m.respuesta(
+                p,
+                Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: false,
+                }),
+                0,
+            );
+        }
+        let estado = ruta("juntas");
+        let mut c = camino(&b, &m, &estado);
+        let t = ahora + 30_000;
+        b.origen_utc.store(t, Relaxed);
+        c.libros = libros(b.ahora());
+        // El disco escribe una vez y se queda ocupado hasta el final del ensayo
+        let reponer = c.reponer(&mut m, vec![0, 1, 2], b.ahora());
+        let (libera, espera) = std::sync::mpsc::channel::<()>();
+        let mirar = async {
+            tokio::task::yield_now().await;
+            let ocupa = tokio::task::spawn_blocking(move || {
+                let _ = espera.recv_timeout(Duration::from_secs(4));
+            });
+            let mut salen = BTreeSet::new();
+            for _ in 0..3 {
+                let llamada = timeout(Duration::from_secs(2), red.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(llamada.linea.starts_with("POST "));
+                salen.insert(dato(&llamada.linea, "symbol=").to_owned());
+            }
+            assert_eq!(salen.len(), 3);
+            libera.send(()).unwrap();
+            ocupa.await.unwrap();
+        };
+        tokio::join!(reponer, mirar);
+        assert_eq!(
+            Registro::leer(&estado, "prueba".into())
+                .unwrap()
+                .pendientes
+                .len(),
+            3
+        );
+    });
+}
