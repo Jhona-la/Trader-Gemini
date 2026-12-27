@@ -75,8 +75,8 @@ pub(crate) const SALTO: f64 = 0.5;
 /// El peor salto que se le supone a un contrato en un cierre: ocho por ciento y seis veces lo que se mueve en una hora, y la
 /// mitad más. De 4.273 casos en 40 cierres, en dos horas uno pasó de lo primero y ninguno de lo segundo.
 const PEOR_SALTO: [f64; 2] = [0.12, 9.0];
-/// La parte de la cuenta que se puede llevar un salto así en un solo contrato.
-const QUITA: f64 = 0.09;
+/// La parte de la cuenta que se puede llevar un salto así en un solo contrato, si no se pide otra.
+pub const QUITA: f64 = 0.09;
 /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho.
 const DE_SU_DINERO: f64 = 0.002;
 /// Lo que se mueve en una hora un contrato corriente.
@@ -336,13 +336,15 @@ pub struct Reparto {
     /// Lo más que se pone en un contrato, en partes de la cuenta, por poco que se mueva. Es lo que quitaría uno que se
     /// doblara: una compra de la empresa, anunciada en fin de semana, no sale en lo que se ha movido antes.
     pub en_uno: f64,
+    /// La parte de la cuenta que se puede llevar el peor salto de uno. Lo normal, [`QUITA`].
+    pub quita: f64,
 }
 
 impl Reparto {
-    /// La parte del total que puede llevar un contrato: la que en su peor salto quita [`QUITA`] de la cuenta, sin pasar de
-    /// lo que se puede comprar y vender de él.
+    /// La parte del total que puede llevar un contrato: la que en su peor salto quita `quita` de la cuenta, sin pasar de lo
+    /// que se puede comprar y vender de él.
     pub(crate) fn tope(&self, c: &Contado) -> f64 {
-        (QUITA / (PEOR_SALTO[0] + PEOR_SALTO[1] * c.desvio))
+        (self.quita / (PEOR_SALTO[0] + PEOR_SALTO[1] * c.desvio))
             .min(DE_SU_DINERO * c.mueve / self.cuenta)
             .min(self.en_uno)
             / self.veces
@@ -1300,6 +1302,7 @@ pub(crate) mod pruebas {
         margen: 0.15,
         exige: 0.0,
         en_uno: 0.56,
+        quita: QUITA,
     };
 
     /// Una foto con los que se mueven como un contrato corriente y con dinero de sobra.
@@ -1351,6 +1354,14 @@ pub(crate) mod pruebas {
         });
         let son = [0.28, 0.28, 0.28, 0.2];
         assert!((menos.iter().zip(son)).all(|(a, b)| (a * 7.0 - b).abs() < 1e-12));
+        // Arriesgando el doble en su peor salto, el doble, menos el que ya paraba lo que se negocia
+        let doble = f.topes(&Reparto {
+            cuenta: 6600.0,
+            en_uno: 1.12,
+            quita: 2.0 * QUITA,
+            ..PRUEBA
+        });
+        assert!((doble[2] * 7.0 - 1.12).abs() < 1e-12 && (doble[3] * 7.0 - 0.2).abs() < 1e-12);
     }
 
     /// El caso que debe fallar: que los menos seguros se queden con el sitio de los que más, o que el total se pase.
