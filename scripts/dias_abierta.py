@@ -69,8 +69,10 @@ def trae(clase, simbolo, dia, columnas, vela=None):
     for intento in range(6):
         try:
             with urlopen(ruta, timeout=60) as r, zipfile.ZipFile(io.BytesIO(r.read())) as z:
-                x = pd.read_csv(z.open(z.namelist()[0]), header=None, usecols=columnas, low_memory=False)[columnas]
-            return x if str(x.iloc[0, 0])[:1].isdigit() else x.iloc[1:]
+                f = z.open(z.namelist()[0])
+                # Con los títulos dentro, cada número se leería como un texto y ocuparía diez veces más
+                titulos = not f.peek(1)[:1].isdigit()
+                return pd.read_csv(f, header=None, skiprows=int(titulos), usecols=columnas)[columnas]
         except HTTPError as e:
             if e.code == 404:
                 return None
