@@ -331,6 +331,7 @@ fn publicar_direccion(ruta: &Path, linea: &str) -> std::io::Result<()> {
 #[derive(Clone, Debug, Default)]
 struct Cuenta {
     patrimonio: f64,
+    solo_cierre: bool,
     posiciones: Mapa<f64>,
     tramos: Arc<Tablas>,
     palancas: Mapa<u8>,
@@ -1204,7 +1205,8 @@ impl Diario {
         if self.inicio.is_none() {
             self.inicio = referencia
                 .filter(|(d, x)| *d == dia && x.is_finite() && *x > 0.0)
-                .map(|(_, x)| x)
+                // Una referencia manual baja tampoco debe desarmar el freno sin diario.
+                .map(|(_, x)| x.max(capital))
                 .or(previo.filter(|x| x.is_finite() && *x > 0.0))
                 .or_else(|| (ahora % MS_POR_DIA_UTC < 5_000 && capital > 0.0).then_some(capital));
         }
@@ -1351,8 +1353,13 @@ impl ReservaSeis {
 
 fn leer_cuenta(texto: &str, reserva: &ReservaSeis) -> Resultado<Cuenta> {
     let (_, lectura) = parse_account_lectura(texto)?;
+    // El cero confirmado prohíbe abrir, pero no invalida las cantidades de salida.
+    let solo_cierre = lectura.rechazo_arranque.is_some();
     if let Some(e) = lectura.rechazo_arranque {
-        return Err(e);
+        if lectura.saldo != 0.0 {
+            return Err(e);
+        }
+        una_vez("USDT en cero con garantía alternativa. Sólo se permiten cierres.".into());
     }
     let patrimonio = lectura.saldo + lectura.upnl_del_activo.ok_or("falta PnL USDT")?;
     if !patrimonio.is_finite() {
@@ -1383,6 +1390,7 @@ fn leer_cuenta(texto: &str, reserva: &ReservaSeis) -> Resultado<Cuenta> {
     let posiciones = una_por_moneda(abiertas);
     Ok(Cuenta {
         patrimonio,
+        solo_cierre,
         dobles: posiciones.len() < lados,
         posiciones,
         ..Default::default()
@@ -2802,6 +2810,16 @@ impl Motor {
         if p.metodo == Metodo::Post && !salio {
             self.cupo.no_cuenta(&p.simbolo);
         }
+        // Un cierre en conflicto exige reconciliar las órdenes y el saldo, no esperar un minuto.
+        if p.metodo == Metodo::Post
+            && p.no_abre()
+            && matches!(respuesta, Ok(Respuesta::Rechazada(-2022)))
+        {
+            v.paso = Paso::Contrastar;
+            self.contrastar_cuenta = true;
+            self.retirar();
+            return;
+        }
         // El gobernador ni siquiera dejó salir el POST. No hay nada que consultar.
         let respuesta = match respuesta {
             Ok(Respuesta::SinTurno) if p.metodo == Metodo::Post => Ok(Respuesta::Parte {
@@ -3090,6 +3108,10 @@ impl Motor {
             let queda = queda(self.tamano);
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
+            if c.solo_cierre {
+                permite = false;
+                self.registro.diario.frenada = true;
+            }
             if self.registro.diario.frenada && !c.posiciones.is_empty() {
                 self.registro.diario.liquidando = true;
             }
@@ -5117,6 +5139,20 @@ mod pruebas {
     }
 
     #[test]
+    fn referencia_manual_baja_no_anula_el_freno_en_el_primer_arranque() {
+        let mut d = Diario::default();
+        let r = Some((dia_utc(T), 1.0));
+        assert!(d.observar(T, 50.0, r, None, queda(14.0)));
+        assert_eq!(d.inicio, Some(50.0));
+        assert!(d.observar(T + 1, 45.0, r, None, queda(14.0)));
+        assert!(!d.observar(T + 2, 44.99, r, None, queda(14.0)));
+        assert!(d.liquidando && d.frenada);
+        let mut mayor = Diario::default();
+        assert!(!mayor.observar(T, 50.0, Some((dia_utc(T), 60.0)), None, queda(14.0)));
+        assert_eq!(mayor.inicio, Some(60.0));
+    }
+
+    #[test]
     fn mas_del_cinco_por_ciento_se_enclava_hasta_otro_dia() {
         let mut d = Diario::default();
         assert!(d.observar(T, 950.0, Some((dia_utc(T), INICIO)), None, queda(1.0)));
@@ -5711,6 +5747,24 @@ mod pruebas {
         assert!(leer_libros(&vacio, T).unwrap().is_empty());
     }
 
+    #[test]
+    fn conflicto_al_cerrar_concilia_antes_de_reintentar_el_resto() {
+        let mut m = motor();
+        let p = paso(&mut m, T, &cuenta(0.2, 900.0), None).remove(0);
+        assert!(cierra(&p.consulta));
+        m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2022}"#), 100);
+        assert!(m.revisar_abiertas() && m.contrastar_cuenta);
+        assert!(paso(&mut m, T + 1000, &cuenta(0.2, 900.0), None).is_empty());
+        m.confirmar(&Abiertas::new(), T + 2000).unwrap();
+        assert!(m.contrastar_cuenta && !m.descansa(S, true, T + 2000));
+        m.contrastar_cuenta = false;
+        let v = paso(&mut m, T + 3000, &cuenta(0.1, 900.0), None);
+        assert_eq!(v.len(), 1);
+        assert_ne!(p.id, v[0].id);
+        assert_eq!(v[0].esperado, Some((Lado::Venta, 0.1)));
+        assert!(cierra(&v[0].consulta));
+    }
+
     /// Un rechazo claro no se pregunta: la moneda descansa un minuto y las demás siguen. Si Binance duda,
     /// se pregunta y no se repite.
     #[test]
@@ -5939,6 +5993,43 @@ mod pruebas {
             assert!(!p.consulta.contains("reduceOnly"));
             assert_eq!(p.no_abre(), reduce);
         }
+    }
+
+    #[test]
+    fn cero_usdt_con_usdc_conserva_el_cierre_y_no_reabre() {
+        let foto = json!({
+            "multiAssetsMargin": true, "totalWalletBalance": "50",
+            "assets": [{"asset":"USDT","walletBalance":"0","unrealizedProfit":"0"},
+                       {"asset":"USDC","walletBalance":"50","unrealizedProfit":"0"}],
+            "positions": [{"symbol":S,"positionSide":"LONG","positionAmt":"0.1","unrealizedProfit":"0"}]
+        });
+        let mut c = leer_cuenta(&foto.to_string(), &ReservaSeis::default())
+            .expect("un saldo nulo no borra la posición");
+        let nombres = json!({"symbols":[{"symbol":S},{"symbol":"BTCUSDC"}]});
+        let ruta = contrato::EnUsdc::del_catalogo(&nombres, false).unwrap();
+        c.patrimonio += ruta.dinero(&foto).unwrap();
+        assert_eq!(c.patrimonio, 50.0);
+        let mut m = motor();
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.0);
+        let v = paso(&mut m, T, &c, Some(&objetivo()));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].esperado, Some((Lado::Venta, 0.1)));
+        assert!(v[0].consulta.contains("type=MARKET") && cierra(&v[0].consulta));
+        m.respuesta(
+            &v[0],
+            Ok(Respuesta::Parte {
+                llenado: 0.1,
+                sigue: false,
+            }),
+            100,
+        );
+        c.posiciones.clear();
+        assert!(paso(&mut m, T + 1000, &c, Some(&objetivo())).is_empty());
+        assert!(m.registro.diario.frenada);
+        let mut rota = foto;
+        rota["assets"][0]["walletBalance"] = Value::Null;
+        assert!(leer_cuenta(&rota.to_string(), &ReservaSeis::default()).is_err());
     }
 
     #[test]
