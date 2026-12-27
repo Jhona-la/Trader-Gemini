@@ -79,6 +79,7 @@ const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
 /// Minutos que valen los precios de los contratos de bolsa.
 const PRECIO_VIEJO: u64 = 5;
+/// Lo más que gasta este programa en un minuto, la mitad de lo que deja Binance a todo el PC.
 const PESO: usize = 1200;
 const PAGINA: usize = 1500;
 const PAGOS: usize = 200;
@@ -2098,6 +2099,7 @@ impl Peticion {
 
 struct Gobernador {
     puerta: PresupuestoPuerta,
+    /// Los de Binance, que cuentan lo que gasta todo el PC.
     topes: [usize; 3],
     pagos: VentanaUso,
     pausa_hasta: u64,
@@ -2105,8 +2107,7 @@ struct Gobernador {
 
 impl Gobernador {
     fn nuevo() -> Self {
-        let mut limites = LimitesExchange::respaldo_lg12();
-        limites.peso_1m.limite = PESO;
+        let limites = LimitesExchange::respaldo_lg12();
         Self {
             puerta: PresupuestoPuerta::nuevo(limites),
             topes: limites.como_arreglo().map(|l| l.limite),
@@ -2125,6 +2126,15 @@ impl Gobernador {
         }
         let pago = p.ruta == FINANCIACION;
         if pago && self.pagos.uso_local(ahora) >= self.pagos.limite().limite {
+            return None;
+        }
+        // Lo de este programa se mira aparte. La noche del 26 de diciembre un grabador del mismo PC gastaba 1.150 por minuto y
+        // la cartera, contándolo como suyo, estuvo cinco horas leyendo la cuenta cada cien segundos en vez de cada sesenta.
+        let suyo = match p.prioridad {
+            CallPriority::Critica => PESO,
+            _ => PESO * 4 / 5,
+        };
+        if self.puerta.uso_local(ahora)[0] + p.coste.peso > suyo {
             return None;
         }
         let uso = self.puerta.uso_efectivo(ahora);
@@ -5419,6 +5429,33 @@ mod pruebas {
         assert_eq!(g.puerta.uso_local(0)[0], PESO);
         assert!(g.reservar(&p, 59_999).is_none());
         assert!(g.reservar(&p, 60_000).is_some());
+    }
+
+    /// El caso que debe fallar: otro programa del mismo PC lee mucho, y éste, contándolo como suyo, deja de ver la cuenta y no
+    /// puede ni cerrar.
+    #[test]
+    fn lo_que_gastan_otros_en_el_mismo_pc_no_deja_ciega_a_la_cartera() {
+        let cabe = |de_todos: usize, p: &Peticion| {
+            let mut g = Gobernador::nuevo();
+            let hora = g.reservar(&Peticion::publica(Dato::Hora), 0).unwrap();
+            let limites = BinanceRateLimits {
+                weight_1m: Some(de_todos),
+                ..Default::default()
+            };
+            g.puerta.cerrar(hora, Desenlace::Respuesta(limites), 0);
+            g.reservar(p, 1).is_some()
+        };
+        let cuenta = Peticion::privada(Metodo::Get, CUENTA, String::new()).unwrap();
+        let cierre = format!("symbol={S}&side=SELL&type=MARKET&positionSide=LONG&quantity=1");
+        let cierre = Peticion::privada(Metodo::Post, ORDEN, cierre).unwrap();
+        let libros = Peticion::publica(Dato::Libros);
+        assert!(cierre.prioridad == CallPriority::Critica);
+        for de_todos in [0, 1_150, 1_250, 1_900] {
+            assert!(cabe(de_todos, &libros) && cabe(de_todos, &cuenta) && cabe(de_todos, &cierre));
+        }
+        // Cerca del límite de verdad, lo que puede esperar espera, y cerrar se puede hasta el final
+        assert!(!cabe(2_000, &libros) && cabe(2_000, &cuenta) && cabe(2_390, &cierre));
+        assert!(!cabe(2_401, &cuenta) && !cabe(2_401, &cierre));
     }
 
     /// El caso que debe fallar, visto en Testnet el 26 de diciembre: al arrancar se baja la historia de cien monedas y
