@@ -446,6 +446,8 @@ async fn con_muchos_contratos_la_foto_no_se_parte() {
 async fn lo_apartado_por_orden_no_cuenta() {
     let mut d = con(15);
     d[INFO]["symbols"][0]["deliveryDate"] = json!(T + 5 * DIA);
+    // Ni se pregunta su comisión: que Binance no la diga tampoco importa
+    d[COMISION]["C00USDT"] = Value::Null;
     assert!(!hoja(d.clone()).await.lista);
     let mira = |quita: &'static str| {
         let mut f = Doble(d.clone());

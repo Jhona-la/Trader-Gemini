@@ -524,8 +524,8 @@ impl Aperturas {
         (self.0.len(), abren.max().unwrap_or_default())
     }
 
-    /// Cambia la nota de los que están a punto de abrir, salvo si hay una noticia o no se sabe. Dice si ya ha abierto y sólo
-    /// se guarda lo que haya.
+    /// Cambia la nota de los que están a punto de abrir, salvo si hay una noticia o no se sabe. Dice si sólo se guarda lo que
+    /// haya, porque ya ha abierto o porque se espera poco.
     pub(super) fn mira(&self, s: &str, ahora: u64, nota: &mut Nota, minutos: &Minutero) -> bool {
         let Some(a) = self.0.get(s) else {
             return false;
@@ -556,13 +556,15 @@ impl Aperturas {
             }
             Some(x * 1e4)
         };
-        *nota = match puntos() {
+        let puntos = puntos();
+        let poco = puntos.is_some_and(|x| x.abs() < Self::MINIMO);
+        *nota = match puntos {
             None => Nota::NoSeSabe,
             // Con un cero no se abre, y lo que se lleva se queda aunque la previsión vaya en contra
-            Some(x) if x.abs() < Self::MINIMO => Nota::Puntos(0.0),
+            Some(_) if poco => Nota::Puntos(0.0),
             Some(x) => Nota::Sitio(x, x.abs()),
         };
-        ahora >= *abre
+        poco || ahora >= *abre
     }
 }
 
@@ -614,12 +616,17 @@ pub(super) struct Despertador<'a> {
 }
 
 impl<'a> Despertador<'a> {
-    fn vigente(&self, minuto: u64) -> bool {
-        matches!(&self.serie, Some((t, _, rx)) if *t == minuto && !rx.is_closed())
+    /// El rato en que se está: el minuto o, decidiendo más veces, la parte del minuto. En cada una la última hora se mira con
+    /// otros precios.
+    fn rato(v: &Vivo, ms: u64) -> u64 {
+        ms / v.cada().clamp(1, MINUTO_MS)
+    }
+    fn vigente(&self, rato: u64) -> bool {
+        matches!(&self.serie, Some((t, _, rx)) if *t == rato && !rx.is_closed())
     }
     pub(super) fn prepara(&mut self, c: &Canal, v: &Vivo, m: &Minutero, sabe: &'a DeSemana) {
-        let minuto = v.mirado / MINUTO_MS;
-        if self.fallo == Some(minuto) || self.vigente(minuto) {
+        let rato = Self::rato(v, v.mirado);
+        if self.fallo == Some(rato) || self.vigente(rato) {
             return;
         }
         let anterior = self.serie.take().map(|(_, _, rx)| rx);
@@ -646,9 +653,9 @@ impl<'a> Despertador<'a> {
                     self.cruza(s, vivo.nota(k));
                 }
             }
-            self.serie = Some((minuto, vivo, rx));
+            self.serie = Some((rato, vivo, rx));
         } else {
-            self.fallo = Some(minuto);
+            self.fallo = Some(rato);
             let hora = v.mirado / HORA_MS;
             una_vez(format!("BOLSA hora {hora} sin EnVivo, sigue el reloj"));
         }
@@ -695,7 +702,7 @@ impl<'a> Despertador<'a> {
             && !v.toca(ahora)
             && ahora >= v.mirado + 1_000
             && ahora % v.cada() + 1_000 <= v.cada()
-            && self.vigente(ahora / MINUTO_MS)
+            && self.vigente(Self::rato(v, ahora))
     }
     pub(super) fn decidio(&mut self, extra: bool) {
         (self.anterior, self.fue_extra) = (Some(Instant::now()), extra);
@@ -1331,7 +1338,31 @@ mod pruebas {
         assert!(e.turno(&d, MINUTO_MS + 1_000));
     }
 
-    // 6. Rojo quitando «self.fallo = Some(minuto)». Sin base se decide igual y se reintenta al minuto siguiente.
+    /// El caso que debe fallar: decidiendo cada quince segundos, mirar los precios nuevos con la última hora del minuto en punto.
+    #[tokio::test(start_paused = true)]
+    async fn en_cada_parte_del_minuto_la_ultima_hora_es_otra() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        let v = e.objetivo.vivo.as_mut().unwrap();
+        v.ajustes.cada_semana = 15_000;
+        e.memoria.minutero.a_ritmo(15_000);
+        let b = Feria::nueva(T + 300);
+        let v = e.objetivo.vivo.as_ref().unwrap();
+        let nombres: Vec<&str> = v.nombres.iter().map(String::as_str).collect();
+        let llena = e.memoria.minutero.completa(&b, &nombres, || true);
+        llena.await.unwrap();
+        e.decide(300, &de_sobra());
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / 15_000));
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / 15_000), "en el mismo rato no se rehace");
+        e.decide(15_300, &de_sobra());
+        e.prepara(&mut d, &sabe);
+        assert!(!d.vigente(T / 15_000) && d.vigente(T / 15_000 + 1));
+    }
+
+    // 6. Rojo quitando «self.fallo = Some(rato)». Sin base se decide igual y se reintenta al minuto siguiente.
     #[tokio::test(start_paused = true)]
     async fn sin_en_vivo_sigue_el_reparto_normal() {
         let mut e = Ensayo::nuevo().await;
@@ -1860,7 +1891,7 @@ mod pruebas {
         for ahora in [abre - MINUTO_MS, abre, abre + 59 * MINUTO_MS] {
             let (ya, nota) = mira("EWYUSDT", ahora, siempre);
             let espera = if ahora < abre { 0.0 } else { -200.0 };
-            assert_eq!(ya, ahora >= abre);
+            assert!(ya, "con poco, o ya abierta, sólo se guarda lo que haya");
             match nota {
                 Nota::Sitio(x, vale) => assert!((x - espera).abs() < 1e-9 && vale == x.abs()),
                 _ => assert_eq!(nota, Nota::Puntos(espera)),

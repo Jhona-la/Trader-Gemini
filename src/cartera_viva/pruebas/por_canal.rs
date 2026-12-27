@@ -450,6 +450,11 @@ async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red(
         "B":[{"a":"USDT","wb":"998","cw":"998","bc":"0"}],
         "P":[{"s":S,"pa":"0.3","ep":"100","up":"1.5","mt":"cross","iw":"0","ps":"LONG"},
              {"s":"OTRAUSDT","pa":"1","ep":"22","up":"0","ps":"LONG"}]}});
+    // Otro aviso, distinto y con la misma hora, no tapa al que viene detrás
+    let mut antes = v.clone();
+    antes["a"]["B"][0]["wb"] = "999".into();
+    antes["a"]["P"][0]["pa"] = "0.1".into();
+    b.actualizar(&antes).unwrap();
     b.actualizar(&v).unwrap();
     b.actualizar(&v).unwrap();
     v["T"] = (T - 1).into();

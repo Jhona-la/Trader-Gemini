@@ -147,6 +147,10 @@ impl Oido {
             if let Ok(x) = numero(&v[clave]) {
                 ficha.pon(cual, x);
                 cambia |= x > 0.0;
+                // Un lado del libro que llega vacío ya no vale lo de antes: hasta que vuelva, de ese contrato no se sabe el hueco
+                if x == 0.0 && TRAE[1].contains(&cual) {
+                    cambia |= ficha.0[cual].swap(0, Relaxed) != 0;
+                }
             }
         };
         match v["e"].as_str() {
@@ -590,7 +594,8 @@ impl Testnet {
     pub(super) fn actualizar(&self, v: &Value) -> Resultado<()> {
         let mut e = abre(&self.canal().unwrap().privada);
         let t = marca(v).ok_or("sin hora")?;
-        if t <= e.marca {
+        // Dos avisos distintos pueden traer la misma hora: van en orden, y lo que dicen es lo que hay, no lo que cambia
+        if t < e.marca {
             return Ok(());
         }
         (e.marca, e.leyendo) = (t, false);
@@ -957,6 +962,22 @@ mod pruebas {
         assert!(!o.recibe(0, "{\"stream\":\"!mark"));
         assert!(!o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#));
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
+    }
+
+    /// El caso que debe fallar: que un lado que llega vacío deje el precio de antes. Lo vio el revisor de GitHub.
+    #[tokio::test(start_paused = true)]
+    async fn un_lado_del_libro_que_llega_vacio_se_olvida() {
+        let o = abierto();
+        o.rellena(&mirada(402.10, 402.00, (402.00, 402.20)));
+        let (tx, mut rx) = mpsc::channel(8);
+        *abre(&o.cambios) = Some(tx);
+        let vacio = LIBRO.replace(r#""b":"401.00""#, r#""b":"0.00""#);
+        assert!(o.recibe(1, &vacio));
+        assert!(!o.mirada().unwrap().libros.contains_key(T));
+        let (compra, venta) = rx.try_recv().unwrap().4;
+        assert!(compra.is_nan() && venta == 401.20, "{compra} {venta}");
+        assert!(o.recibe(1, LIBRO));
+        assert_eq!(o.mirada().unwrap().libros[T], (401.00, 401.20));
     }
 
     #[tokio::test(start_paused = true)]
