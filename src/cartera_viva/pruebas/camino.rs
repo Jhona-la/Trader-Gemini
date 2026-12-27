@@ -217,6 +217,122 @@ async fn sin_adelantar<F: Future>(f: F) -> F::Output {
     }
 }
 
+// Si se espera una consulta no sale el cierre. Sin las guardas de vuelo hay más de una por clase.
+#[tokio::test(start_paused = true)]
+async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
+    struct Lenta {
+        origen: Instant,
+        pulsos: mpsc::UnboundedSender<()>,
+        visitas: Mutex<[u32; 4]>,
+    }
+    impl Bolsa for Lenta {
+        fn ahora(&self) -> u64 {
+            T + self.origen.elapsed().as_secs() / 16 * PERIODO
+        }
+        async fn revisar_cupo(&self, _: u64) {
+            self.visitas.lock().unwrap()[0] += 1;
+            std::future::pending().await
+        }
+        async fn revisar_marcas(&self) {
+            self.visitas.lock().unwrap()[1] += 1;
+            std::future::pending().await
+        }
+        async fn tramos(&self) -> Resultado<Tablas> {
+            self.visitas.lock().unwrap()[2] += 1;
+            std::future::pending().await
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.pulsos.send(()).unwrap();
+            Ok(cuenta(0.5, INICIO))
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            assert_eq!(p.esperado, Some((Lado::Venta, 0.5)));
+            self.visitas.lock().unwrap()[3] += 1;
+            std::future::pending().await
+        }
+        async fn datos(&self, _: Dato<'_>) -> Resultado<Value> {
+            Ok(Value::Null)
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            Ok(contratos())
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+    }
+    let (pulsos, mut rx) = mpsc::unbounded_channel();
+    let b = Arc::new(Lenta {
+        origen: Instant::now(),
+        pulsos,
+        visitas: Mutex::default(),
+    });
+    let estado = ruta("colgadas");
+    let config = Configuracion {
+        estado: &estado,
+        hasta: Some(T),
+        tope: Some(2.),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    let guion = async {
+        sin_adelantar(rx.recv()).await.unwrap();
+        for _ in 0..3 {
+            advance(Duration::from_secs(16)).await;
+            sin_adelantar(rx.recv()).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(*b.visitas.lock().unwrap(), [1, 1, 1, 1]);
+    };
+    tokio::select! {
+        r = vigia => panic!("se fue con una posición: {r:?}"),
+        _ = guion => {}
+    }
+}
+
+// Al cruzar de ciclo el segundo motor no puede duplicar una consulta que todavía no contestó.
+#[tokio::test]
+async fn dos_motores_comparten_la_peticion_en_curso() {
+    let (b, mut red) = servidor().await;
+    let (b, mut otra) = b.en_dos().unwrap();
+    otra.local = b.local;
+    otra.origen_utc.store(b.ahora(), Relaxed);
+    let info = json!({"symbols":[{"symbol":"OTRAUSDT"}]});
+    assert!(otra
+        .en_usdc
+        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+        .is_ok());
+    for motor in [&b, &otra] {
+        motor
+            .de_bolsa
+            .set(BTreeSet::from(["OTRAUSDT".into()]))
+            .unwrap();
+    }
+    let t = T + 10_000;
+    let guion = async {
+        let (uno, dos, _) = tokio::join!(biased; b.tramos(), otra.tramos(), async {
+            let p = red.recv().await.unwrap();
+            assert!(p.linea.contains(TRAMOS));
+            let fila = |s: &str| json!({"symbol":s,"brackets":[{"notionalFloor":0,"notionalCap":100.,
+                "initialLeverage":5,"maintMarginRatio":0.01,"cum":0}]});
+            p.responde(json!([fila(S), fila("OTRAUSDT")]));
+        });
+        let (uno, dos) = (uno.unwrap(), dos.unwrap());
+        assert_eq!((uno.len(), dos.len()), (1, 1));
+        assert!(uno.contains_key(S) && dos.contains_key("OTRAUSDT"));
+        tokio::join!(biased; b.revisar_cupo(t), otra.revisar_cupo(t + cupo::CICLO_MS), async {
+            let p = red.recv().await.unwrap();
+            assert!(p.linea.contains(ESTADO_API));
+            p.responde(json!({"indicators":{}}));
+        });
+        assert!(red.try_recv().is_err());
+    };
+    timeout(Duration::from_secs(3), guion).await.unwrap();
+}
+
 // 1. Quitar la línea que marca RED[2] justo antes de envio.send() deja sin tramo de red.
 #[tokio::test(start_paused = true)]
 async fn cinco_momentos_separan_red_y_cola_y_se_vacian_una_vez() {

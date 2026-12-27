@@ -425,6 +425,9 @@ trait Bolsa: Send + Sync + 'static {
     fn revisar_cupo(&self, _: u64) -> impl Future<Output = ()> + Send {
         async {}
     }
+    fn revisar_marcas(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     fn seguir_libros(&self, _: &oido::Canal, _: &[String]) {}
     fn escuchar(self: Arc<Self>, _: oido::Emisor) -> impl Future<Output = ()> + Send {
         async {}
@@ -2700,9 +2703,38 @@ impl Bolsa for Testnet {
         parada::contestacion(http, &texto)
     }
     async fn revisar_cupo(&self, ahora: u64) {
+        let consulta = Arc::clone(&oido::abre(&self.estado_api).consulta_cupo);
+        let Ok(_turno) = consulta.try_lock() else {
+            return;
+        };
         if oido::abre(&self.estado_api).toca(ahora) {
             let respuesta = self.privada(ESTADO_API).await;
             oido::abre(&self.estado_api).recibir(respuesta);
+        }
+    }
+
+    async fn revisar_marcas(&self) {
+        if self.papel == Papel::Bolsa || oido::abre(&self.estado_api).tope.is_none() {
+            return;
+        }
+        let Ok(contratos) = self.en_usdc() else {
+            return;
+        };
+        let mut p = Peticion::publica(Dato::Indices);
+        p.real = false;
+        let texto = self.leer(p).await.unwrap_or_default();
+        let mut v = serde_json::from_str(&texto).unwrap_or_default();
+        if contratos.traducir(&mut v, |_| Ok(false)).is_ok() {
+            let marca = |f: &Value| {
+                let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
+                Some((simbolo(f).ok()?.to_owned(), dato))
+            };
+            let marcas = filas(&v)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(marca)
+                .collect();
+            oido::abre(&self.estado_api).marcas = marcas;
         }
     }
 
@@ -2825,29 +2857,22 @@ impl Bolsa for Testnet {
     }
 
     async fn tramos(&self) -> Resultado<Tablas> {
-        let mut v = self.filas_de(TRAMOS).await?;
+        // Se comparte únicamente la lectura en vuelo. Cada motor separa y traduce sus filas.
+        let lectura = {
+            let mut estado = oido::abre(&self.estado_api);
+            estado.lectura_tramos.upgrade().unwrap_or_else(|| {
+                let nueva = Arc::new(tokio::sync::OnceCell::new());
+                estado.lectura_tramos = Arc::downgrade(&nueva);
+                nueva
+            })
+        };
+        let texto = lectura.get_or_init(|| self.privada(TRAMOS)).await;
+        let mut v = self.separa(TRAMOS, texto.as_ref().map_err(String::clone)?)?;
         self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
         mantenimiento::leer(&v.to_string())
     }
 
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
-        let t = self.ahora();
-        let toca = |c: &Comun| c.tope.is_some() && t > c.actualizar;
-        if self.papel != Papel::Bolsa && toca(&oido::abre(&self.estado_api)) {
-            oido::abre(&self.estado_api).actualizar = t + 15_000;
-            let mut p = Peticion::publica(Dato::Indices);
-            p.real = false;
-            let texto = self.leer(p).await.unwrap_or_default();
-            let mut v = serde_json::from_str(&texto).unwrap_or_default();
-            if self.en_usdc()?.traducir(&mut v, |_| Ok(false)).is_ok() {
-                let marca = |f: &Value| {
-                    let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
-                    Some((simbolo(f).ok()?.to_owned(), dato))
-                };
-                let marcas = filas(&v)?.iter().filter_map(marca).collect();
-                oido::abre(&self.estado_api).marcas = marcas;
-            }
-        }
         let canal = self.canal().filter(|c| !c.solo_senal);
         let privada = || canal.map(|c| oido::abre(&c.privada));
         if let Some(c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
@@ -4414,6 +4439,10 @@ async fn vigilar<B: Bolsa>(
         ..Default::default()
     };
     let mut calculos = JoinSet::<Calculo>::new();
+    let mut indicadores = JoinSet::new();
+    let mut marcas = JoinSet::new();
+    let mut actualizar = Instant::now();
+    let mut tablas = JoinSet::<Resultado<Tablas>>::new();
     let mut descartar_calculo = false;
     let mut memoria = Memoria::nueva(config.velas);
     let mut objetivo: Option<Objetivo> = None;
@@ -4442,7 +4471,9 @@ async fn vigilar<B: Bolsa>(
     let (tx, mut avisos) = tokio::sync::mpsc::channel(256);
     let mut lector = JoinSet::new();
     let privado = b.canal().filter(|c| !c.solo_senal);
-    let limites = privado.is_some() || std::env::var("TG_CARTERA_MUEVE").as_deref() == Ok("1");
+    let limites = config.tope.is_some()
+        || privado.is_some()
+        || std::env::var("TG_CARTERA_MUEVE").as_deref() == Ok("1");
     let prefijo = [PREFIJO, oido::PREFIJO_BOLSA][usize::from(receta.es_bolsa())];
     if privado.is_some() {
         lector.spawn(Arc::clone(&b).escuchar(tx));
@@ -4568,8 +4599,14 @@ async fn vigilar<B: Bolsa>(
         // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores. Decidiendo cada pocos segundos
         // se escuchan los precios, la cuenta y los libros donde se opera
         let t = b.ahora();
-        if limites && hora_valida {
-            esperar!(b.revisar_cupo(t));
+        // Cada consulta tiene como máximo una tarea. Una espera no retiene las otras ni los cierres.
+        let _ = indicadores.try_join_next();
+        if limites && hora_valida && indicadores.is_empty() {
+            let bolsa = Arc::clone(&b);
+            indicadores.spawn(async move { bolsa.revisar_cupo(t).await });
+        }
+        if let Some(Ok(nuevas)) = tablas.try_join_next() {
+            cerrada::actualizar_tramos(&mut tramos, nuevas);
         }
         let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
         let cada = vivo.map_or(receta.cada(), cerrada::Vivo::cada);
@@ -4632,8 +4669,9 @@ async fn vigilar<B: Bolsa>(
         let t = b.ahora();
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
-            if receta.es_bolsa() || !oido::abre(&motor.comun).fotos.is_empty() {
-                cerrada::actualizar_tramos(&mut tramos, esperar!(b.tramos()));
+            if (receta.es_bolsa() || config.tope.is_some()) && tablas.is_empty() {
+                let bolsa = Arc::clone(&b);
+                tablas.spawn(async move { bolsa.tramos().await });
             }
             objetivo = None;
             contar = Instant::now(); // la cuenta con la que se abre el reparto
@@ -4692,6 +4730,18 @@ async fn vigilar<B: Bolsa>(
             consultar_abiertas = Instant::now() + Duration::from_secs(5);
         }
 
+        let _ = marcas.try_join_next();
+        if config.tope.is_some()
+            && !receta.es_bolsa()
+            && hora_valida
+            && catalogo_valido
+            && marcas.is_empty()
+            && Instant::now() >= actualizar
+        {
+            actualizar = Instant::now() + Duration::from_secs(15);
+            let bolsa = Arc::clone(&b);
+            marcas.spawn(async move { bolsa.revisar_marcas().await });
+        }
         let leer_libro =
             objetivo.as_ref().is_some_and(|o| !o.pesos.is_empty()) || motor.ronda.is_some();
         let pedido_libros = Instant::now();
@@ -4753,6 +4803,10 @@ async fn vigilar<B: Bolsa>(
             motor.contrastar_cuenta = true;
             cuenta = esperar!(b.cuenta(true));
             ahora = b.ahora();
+        }
+        // Si los tramos llegaron durante la cuenta sirven ya para el primer reparto.
+        if let Some(Ok(nuevas)) = tablas.try_join_next() {
+            cerrada::actualizar_tramos(&mut tramos, nuevas);
         }
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {

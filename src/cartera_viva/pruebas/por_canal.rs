@@ -1412,6 +1412,28 @@ fn perder_la_banda_no_cancela_un_cierre_en_libro() {
     assert_eq!(m.ronda.as_ref().unwrap().filtros[0].banda, (0., 0.));
 }
 
+// Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
+#[tokio::test(start_paused = true)]
+async fn solo_el_motor_de_monedas_con_tope_actualiza_marcas() {
+    let mut b = plaza();
+    responder(
+        &b,
+        INDICES,
+        Ok(json!([{"symbol":S,"markPrice":"101","time":T}]).to_string()),
+    );
+    b.papel = Papel::Monedas;
+    b.revisar_marcas().await;
+    assert!(oido::abre(&b.estado_api).marcas.is_empty());
+    b.papel = Papel::Bolsa;
+    oido::abre(&b.estado_api).tope = Some(2.);
+    b.revisar_marcas().await;
+    assert!(oido::abre(&b.estado_api).marcas.is_empty());
+    b.papel = Papel::Monedas;
+    b.revisar_marcas().await;
+    assert_eq!(oido::abre(&b.estado_api).marca(S, T), Some(101.));
+    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+}
+
 // Rojo quitando el paso libre de lo que cierra sin precio de marca.
 #[test]
 fn sin_precio_de_marca_no_se_abre_pero_se_cierra() {

@@ -25,7 +25,9 @@ pub(super) struct Estado {
     pub(super) tope: Option<f64>,
     pub(super) reservas: Mapa<(f64, f64)>, // posición inicial absoluta y total, incluido lo llenado
     pub(super) marcas: Mapa<(u64, f64)>,
-    pub(super) actualizar: u64,
+    // Las dos mesas pueden cruzar un corte mientras sigue en curso la petición anterior.
+    pub(super) consulta_cupo: Arc<tokio::sync::Mutex<()>>,
+    pub(super) lectura_tramos: std::sync::Weak<tokio::sync::OnceCell<Resultado<String>>>,
     pub(super) saltos: Mapa<f64>,
     pub(super) hora: u64,
 }
