@@ -23,6 +23,12 @@ class PruebasKelly(unittest.TestCase):
         self.assertEqual((corta[1], larga[1]), (0.10, 0.10))
         self.assertLess(corta[3], larga[3])
 
+    def test_legado_respeta_el_cero_de_la_rampa(self):
+        self.assertEqual(k.legado(0, 2, 1, 0.25), 0)
+        for factor in (0.1, 0.5):
+            self.assertEqual(k.legado(0.4, factor, 1, 0.25), 0)
+        self.assertEqual(k.legado(0.4, 0.75, 1, 0.25), k.PISO / 8)
+
     def test_sin_dato_es_distinto_de_abstenerse(self):
         h = k.Historial()
         for _ in range(3):
@@ -75,9 +81,42 @@ class PruebasKelly(unittest.TestCase):
         with patch.object(Path, "open", return_value=io.StringIO("\n".join(map(json.dumps, filas)))):
             return k.leer(Path("trade_fills.jsonl"))
 
+    def trozo(self, operacion, cantidad, neto, total=None):
+        return dict(sym="ETHUSDT", order_id=7, trade_id=operacion, ts=operacion,
+                    entry=100, qty=cantidad, pnl_gross=neto, net=neto, fees=0, funding=0,
+                    orden_llena=total is not None, cantidad_acumulada=total)
+
+    def test_cien_trozos_no_acreditan_cien_cierres(self):
+        filas = [self.trozo(i, 0.01, 1) for i in range(1, 100)]
+        serie = self.diario(*filas, self.trozo(100, 0.01, 1, 1))
+        self.assertEqual(len(serie), 1)
+        self.assertEqual(k.repetir(serie, 200, False)[3].sin_dato, 1)
+
+    def test_un_solo_resultado_por_simbolo_y_orden_al_terminar(self):
+        a = self.trozo(11, 0.4, 2)
+        b = self.trozo(13, 0.6, -3, 1)
+        otra = dict(self.trozo(12, 1, 4, 1), sym="BTCUSDT")
+        serie = self.diario(b, a, otra, dict(a, ts=14))
+        self.assertEqual(serie, [k.Cierre(12, "BTCUSDT", 100, 100, 4),
+                                 k.Cierre(13, "ETHUSDT", 100, 100, -1)])
+
+    def test_no_aprende_sin_final_ni_con_huecos(self):
+        primero = self.trozo(11, 0.4, 2)
+        ultimo = self.trozo(12, 0.6, -3, 1)
+        self.assertEqual(self.diario(primero), [])
+        self.assertEqual(self.diario(ultimo), [])
+        self.assertEqual(self.diario(dict(primero, entry=None), ultimo), [])
+        self.assertEqual(self.diario(dict(primero, fees=None, net=None), ultimo), [])
+        self.assertEqual(self.diario(dict(primero, trade_id=0), ultimo), [])
+        antiguo = self.trozo(13, 1, 2, 1)
+        del antiguo["orden_llena"], antiguo["cantidad_acumulada"]
+        self.assertEqual(self.diario(antiguo), [])
+
     def test_diario_ordenado_sin_duplicar_comision_ni_tomar_tp_como_sl(self):
-        fila = dict(ts=2, sym="ETHUSDT", entry=100, qty=2, pnl_gross=2, fees=0.2, net=1.8)
-        serie = self.diario({"kind": "ENTRY"}, fila, fila, dict(fila, ts=1, funding=-0.1, stop=150))
+        fila = dict(ts=2, sym="ETHUSDT", entry=100, qty=2, pnl_gross=2, fees=0.2, net=1.8,
+                    order_id=7, trade_id=11, orden_llena=True, cantidad_acumulada=2)
+        otra = dict(fila, order_id=8, ts=1, funding=-0.1, stop=150)
+        serie = self.diario({"kind": "ENTRY"}, fila, fila, otra)
         self.assertEqual([c.ts for c in serie], [1, 2])
         self.assertAlmostEqual(serie[0].neto, 1.9)
         self.assertAlmostEqual(serie[1].neto, 1.78)

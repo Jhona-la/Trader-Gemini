@@ -2821,29 +2821,33 @@ fn compact_position_journal(path: &str, abiertas: &std::collections::HashSet<(&s
             latest.insert(key, (ts, line));
         }
     }
-    let tmp = format!("{path}.tmp");
-    let Ok(mut f) = std::fs::File::create(&tmp) else {
-        return;
-    };
     use std::io::Write;
-    let mut kept = 0usize;
     // Orden por ts: el diario queda determinista y legible.
     let mut ordered: Vec<_> = latest.into_values().chain(recientes).collect();
     ordered.sort_by_key(|(ts, _)| *ts);
-    for (_, line) in ordered {
-        if writeln!(f, "{line}").is_ok() {
-            kept += 1;
-        }
-    }
-    drop(f);
-    if std::fs::rename(&tmp, &path).is_ok() {
+    if guardar_compactado(path, &ordered, |f, linea| writeln!(f, "{linea}")).is_ok() {
         telemetry_server::telemetry_log!(
             "🧹 [DIARIO] compactado: {} → {} registros ({} corruptos descartados) — rotación B3.8",
             lines.len(),
-            kept,
+            ordered.len(),
             discarded
         );
     }
+}
+
+fn guardar_compactado(
+    ruta: &str,
+    filas: &[(u64, &str)],
+    escribir: impl Fn(&mut std::fs::File, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let temporal = format!("{ruta}.tmp");
+    let mut archivo = std::fs::File::create(&temporal)?;
+    for &(_, linea) in filas {
+        escribir(&mut archivo, linea)?;
+    }
+    archivo.sync_all()?;
+    drop(archivo);
+    std::fs::rename(temporal, ruta)
 }
 
 // ── D110 (DEMO V2, PARCHE r1): productor del ambito de arranque y del certificado de ciclos ──
@@ -3343,7 +3347,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
-    let cuenta_papel = match contexto_arranque.cuenta_papel(|k| std::env::var(k).ok()) {
+    let saldo_papel = evaluacion_entorno.saldo_papel.clone();
+    let cuenta_papel = match contexto_arranque.cuenta_papel(|_| saldo_papel) {
         Ok(cuenta) => cuenta,
         Err(motivo) => {
             eprintln!(
@@ -14882,6 +14887,25 @@ mod tests {
         assert_eq!(registro["comision_usdt"], 0.1);
         assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
         assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
+    }
+
+    #[test]
+    fn un_error_en_una_de_501_filas_conserva_el_diario_original() {
+        use std::io::Write;
+        let carpeta = DirectorioCertificado::nuevo("compactar-error");
+        let ruta = carpeta.raiz.join("diario");
+        let original = "original\n".repeat(501);
+        std::fs::write(&ruta, &original).unwrap();
+        let mut filas = vec![(0, "fila"); 501];
+        filas[250].1 = "fallo";
+        let resultado = guardar_compactado(ruta.to_str().unwrap(), &filas, |f, linea| {
+            if linea == "fallo" {
+                return Err(std::io::Error::other("sin espacio"));
+            }
+            writeln!(f, "{linea}")
+        });
+        assert!(resultado.is_err());
+        assert_eq!(std::fs::read_to_string(ruta).unwrap(), original);
     }
 
     #[test]

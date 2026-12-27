@@ -33,9 +33,11 @@ def tope_ruina(q):
 
 def legado(p, pf, razon, tope, techo=TECHO):
     """kelly_legado.rs con base 0,35, banda espectral neutra y escala continua."""
+    if p <= 0:
+        return 0.0
     if pf <= 1:
         f = PISO / 4 * acotar(2 * pf - 1, 0, 1) * min(p / 0.05, 1)
-        return min(f if f > 0 else PISO / 4, tope)
+        return min(f, tope)
     r = max(0.01, razon)
     supervivencia = acotar(0.35 * p * math.sqrt(r), 0.20, 0.575)
     expansion = acotar(0.5 * (math.log10(r) * PHI + 0.6), 0.475, 0.875)
@@ -105,7 +107,7 @@ def leer(ruta):
         if not isinstance(datos, dict) or not {"alpha", "beta", "avg_win", "avg_loss"} <= datos.keys():
             raise ValueError("formato de envolvente desconocido")
         return []
-    cierres, vistos = [], set()
+    ordenes, finales = {}, {}
     with ruta.open(encoding="utf-8-sig") as archivo:
         for numero, linea in enumerate(archivo, 1):
             if not linea.strip():
@@ -115,6 +117,13 @@ def leer(ruta):
                 continue
             if fila.get("sym") in {"FULLUSDT", "TESTUSDT", "REPRO7USDT", "QRAREBATEUSDT"}:
                 continue  # datos de los tests de execution-engine
+            orden, operacion = fila.get("order_id"), fila.get("trade_id")
+            if not all(type(i) is int and i > 0 for i in (orden, operacion)):
+                continue
+            if not isinstance(fila.get("orden_llena"), bool):
+                continue  # Los diarios antiguos no acreditan el final.
+            if fila.get("fees") is None and fila.get("net") is None:
+                continue  # Sin comisión valorada no se puede completar el total.
             try:
                 ts, simbolo = int(fila["ts"]), fila["sym"]
                 precio, cantidad = float(fila["entry"]), float(fila["qty"])
@@ -128,11 +137,22 @@ def leer(ruta):
                     raise ValueError
             except (KeyError, ValueError, TypeError, OverflowError) as error:
                 raise ValueError(f"Cierre incompleto o incoherente en la línea {numero}") from error
-            identidad = (simbolo, ts, fila.get("order_id"), fila.get("trade_id"),
-                         fila.get("long"), precio, cantidad, neto)
-            if identidad not in vistos:
-                vistos.add(identidad)
-                cierres.append(Cierre(ts, simbolo, precio, nocional, neto))
+            clave = (simbolo, orden)
+            trozos = ordenes.setdefault(clave, {})
+            if operacion in trozos:
+                continue
+            trozos[operacion] = (cantidad, nocional, neto)
+            if fila["orden_llena"]:
+                finales[clave] = (ts, fila.get("cantidad_acumulada"))
+
+    cierres = []
+    for clave, (ts, total) in finales.items():
+        cantidades, nocionales, netos = zip(*ordenes[clave].values())
+        cantidad = math.fsum(cantidades)
+        if type(total) not in (int, float) or not math.isclose(cantidad, total, rel_tol=1e-12):
+            continue  # Falta al menos un trozo valorado.
+        nocional = math.fsum(nocionales)
+        cierres.append(Cierre(ts, clave[0], nocional / cantidad, nocional, math.fsum(netos)))
     return sorted(cierres, key=lambda c: c.ts)
 
 

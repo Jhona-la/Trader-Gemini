@@ -540,13 +540,30 @@ thread_local! {
 }
 
 /// Configuracion de riesgo fijada antes de empezar un lote forense.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RiesgoForense {
     calibracion: calibracion_rama::CalibracionRamas,
     usar_p_final_calibrado: bool,
 }
 
 impl RiesgoForense {
+    pub fn del_motor(motor: &RiskEngine) -> Self {
+        Self {
+            calibracion: motor.calibracion_ramas.clone().congelada(),
+            usar_p_final_calibrado: motor.usar_p_final_calibrado,
+        }
+    }
+
+    pub fn vigente(&self, motor: &RiskEngine) -> bool {
+        self.usar_p_final_calibrado == motor.usar_p_final_calibrado
+            && self.calibracion.misma_firma(&motor.calibracion_ramas)
+    }
+
+    pub fn aplicar(self, motor: &mut RiskEngine) {
+        motor.calibracion_ramas = self.calibracion;
+        motor.usar_p_final_calibrado = self.usar_p_final_calibrado;
+    }
+
     pub fn cargar() -> Self {
         Self {
             calibracion: calibracion_rama::CalibracionRamas::desde_config_dir().congelada(),

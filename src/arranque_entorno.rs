@@ -181,6 +181,7 @@ const BLANCAS_PRODUCCION: &[(&str, &str)] = &[
 pub fn lista_blanca(perfil: Perfil) -> Vec<ReglaBlanca> {
     let mut v = BLANCAS_COMUNES.to_vec();
     if perfil.papel() {
+        v.push(rb("TG_SALDO_PAPEL"));
         return v;
     }
     let testnet = perfil.testnet();
@@ -433,7 +434,11 @@ impl Rechazo {
                 self.motivo.nombre(),
                 p.nombre()
             ),
-            None => format!("{PREFIJO_RECHAZO} campo={} motivo={}", self.campo, self.motivo.nombre()),
+            None => format!(
+                "{PREFIJO_RECHAZO} campo={} motivo={}",
+                self.campo,
+                self.motivo.nombre()
+            ),
         }
     }
 }
@@ -671,7 +676,10 @@ fn leer_perfil(args: &[String]) -> Result<Perfil, Rechazo> {
     while i < args.len() {
         let a = args[i].as_str();
         if a == ARG_PERFIL {
-            let v = args.get(i + 1).map(String::as_str).filter(|v| !v.starts_with("--"));
+            let v = args
+                .get(i + 1)
+                .map(String::as_str)
+                .filter(|v| !v.starts_with("--"));
             valores.push(v);
             i += if v.is_some() { 2 } else { 1 };
             continue;
@@ -740,21 +748,37 @@ fn leer_marcadores(perfil: Perfil, m: Marcadores) -> Result<(), Rechazo> {
     match perfil {
         Perfil::MainnetLive => {
             if m.parada {
-                return Err(Rechazo::de("STOP_TRADING.LOCK", Motivo::Conflicto, Some(perfil)));
+                return Err(Rechazo::de(
+                    "STOP_TRADING.LOCK",
+                    Motivo::Conflicto,
+                    Some(perfil),
+                ));
             }
             if !m.armado_canonico {
                 // Armado solo en el CWD: desacuerdo con la ruta canonica.
-                let motivo = if m.armado_cwd { Motivo::Conflicto } else { Motivo::Ausente };
+                let motivo = if m.armado_cwd {
+                    Motivo::Conflicto
+                } else {
+                    Motivo::Ausente
+                };
                 return Err(Rechazo::de("MAINNET_ARMED", motivo, Some(perfil)));
             }
             Ok(())
         }
         _ => {
             if m.armado_canonico || m.armado_cwd {
-                return Err(Rechazo::de("MAINNET_ARMED", Motivo::Conflicto, Some(perfil)));
+                return Err(Rechazo::de(
+                    "MAINNET_ARMED",
+                    Motivo::Conflicto,
+                    Some(perfil),
+                ));
             }
             if perfil == Perfil::DemoTestnet && m.parada {
-                return Err(Rechazo::de("STOP_TRADING.LOCK", Motivo::Conflicto, Some(perfil)));
+                return Err(Rechazo::de(
+                    "STOP_TRADING.LOCK",
+                    Motivo::Conflicto,
+                    Some(perfil),
+                ));
             }
             Ok(())
         }
@@ -824,7 +848,11 @@ fn leer_flags_auxiliares(perfil: Perfil, inst: &Instantanea<'_>) -> Result<(), R
     // IPs inyectadas al lector del feed: saltarian el host del perfil. Solo cuenta el
     // entorno del PROCESO (intencion del operador); una linea del `.env` se IGNORA.
     if (inst.proceso)(VARIABLE_IPS_FEED).is_some() {
-        return Err(Rechazo::de(VARIABLE_IPS_FEED, Motivo::Conflicto, Some(perfil)));
+        return Err(Rechazo::de(
+            VARIABLE_IPS_FEED,
+            Motivo::Conflicto,
+            Some(perfil),
+        ));
     }
     for nombre in FLAGS_AUXILIARES {
         if let Some(v) = valor_efectivo(inst, perfil, nombre) {
@@ -947,7 +975,9 @@ fn leer_feed(perfil: Perfil, inst: &Instantanea<'_>) -> Result<&'static str, Rec
     let canonico = perfil.host_feed();
     match valor_efectivo(inst, perfil, "BEST_WS_ENDPOINT") {
         None => Ok(canonico),
-        Some(v) if v.is_empty() => Err(Rechazo::de("BEST_WS_ENDPOINT", Motivo::Vacio, Some(perfil))),
+        Some(v) if v.is_empty() => {
+            Err(Rechazo::de("BEST_WS_ENDPOINT", Motivo::Vacio, Some(perfil)))
+        }
         Some(v) if v == canonico => Ok(canonico),
         Some(v) => {
             // Esquema, puerto, usuario, ruta, consulta, fragmento o espacios: no es un host.
@@ -955,7 +985,11 @@ fn leer_feed(perfil: Perfil, inst: &Instantanea<'_>) -> Result<&'static str, Rec
                 && url::Url::parse(&format!("wss://{v}/"))
                     .map(|u| u.host_str() == Some(v.as_str()))
                     .unwrap_or(false);
-            let motivo = if sintaxis_de_host { Motivo::HostNoCanonico } else { Motivo::Invalido };
+            let motivo = if sintaxis_de_host {
+                Motivo::HostNoCanonico
+            } else {
+                Motivo::Invalido
+            };
             Err(Rechazo::de("BEST_WS_ENDPOINT", motivo, Some(perfil)))
         }
     }
@@ -988,6 +1022,7 @@ pub struct Evaluacion {
     /// Mapa `.env` en memoria para exportar despues lo blanqueado (nunca se imprime).
     pub mapa: std::collections::HashMap<String, String>,
     pub resultado: Result<ContextoSellado, Rechazo>,
+    pub saldo_papel: Option<String>,
 }
 
 impl Evaluacion {
@@ -1127,6 +1162,9 @@ pub fn evaluar(inst: &Instantanea<'_>) -> Evaluacion {
         filas,
         ignoradas,
         mapa: Default::default(),
+        saldo_papel: perfil
+            .filter(|p| p.papel())
+            .and_then(|p| valor_efectivo(inst, p, "TG_SALDO_PAPEL")),
         resultado,
     }
 }
@@ -1258,7 +1296,8 @@ pub fn venue_testnet_auxiliar() -> bool {
 
 /// Marcadores leidos del disco por el adaptador del proceso (las dos rutas de la base).
 pub fn marcadores_del_proceso() -> Marcadores {
-    let canonica = quantum_arena::paths::data_join("../../config_dir/MAINNET_ARMED").replace("data/../../", "");
+    let canonica = quantum_arena::paths::data_join("../../config_dir/MAINNET_ARMED")
+        .replace("data/../../", "");
     let parada_exe = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("STOP_TRADING.LOCK").exists()))
@@ -1358,6 +1397,27 @@ mod tests_entorno_v2 {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn papel_toma_el_saldo_del_archivo_salvo_que_lo_fije_el_proceso() {
+        let args = ["--execution-profile".into(), "paper-mainnet".into()];
+        let m = mapa(&[("USE_TESTNET", "false"), ("TG_SALDO_PAPEL", "1000")]);
+        for (valor, esperado) in [(None, 1000.0), (Some("750"), 750.0)] {
+            let proceso = |k: &str| {
+                if k == "TG_SALDO_PAPEL" {
+                    valor.map(str::to_owned)
+                } else {
+                    None
+                }
+            };
+            let archivo = |k: &str| m.get(k).cloned();
+            let ev = evaluar(&instantanea(&args, &proceso, &archivo, &Vec::new));
+            let ctx = ev.resultado.unwrap();
+            let cuenta = ctx.cuenta_papel(|_| ev.saldo_papel).unwrap().unwrap();
+            assert_eq!(cuenta.saldo, esperado);
+        }
+        assert!(!en_blanca(Perfil::MainnetLive, "TG_SALDO_PAPEL"));
     }
 
     fn args_demo() -> Vec<String> {

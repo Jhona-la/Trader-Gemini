@@ -1,4 +1,4 @@
-//! TGCBOT01 + validez + bloques TGB con longitud LE (cabecera, lotes, lote vacío) + total u64.
+//! TGCBOT02 + validez + bloques TGB con longitud LE (cabecera, lotes, lote vacío) + total u64.
 use audit_engine::drift_auditor::PasoControl;
 use bincode::Options;
 use dark_alpha_engine::DarkAlphaEngine;
@@ -19,6 +19,7 @@ use quantum_arena::{
     symbol_registry::{self, SymbolSpec},
     GlobalArena, SuperGenotype, TickEvent,
 };
+use risk_engine::RiesgoForense;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -32,7 +33,7 @@ use std::{
 };
 use tick_tape::tgb::{empaquetar, restituir_tgb, Presupuesto};
 type R<T> = Result<T, Box<dyn std::error::Error>>;
-const MAGIA: &[u8; 8] = b"TGCBOT01";
+const MAGIA: &[u8; 8] = b"TGCBOT02";
 const BLOQUE: u64 = 128 << 20;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct EventoControl {
@@ -110,6 +111,8 @@ struct Cabecera {
     huella: String,
     aprendido: EstadoAprendido,
     del_host: bool,
+    solo_voces: bool,
+    riesgo: RiesgoForense,
 }
 impl Cabecera {
     fn nueva(
@@ -134,6 +137,8 @@ impl Cabecera {
             huella: String::new(),
             aprendido: m.estado_aprendido(),
             del_host: false,
+            solo_voces: m.tensor_orchestrator.solo_voces(),
+            riesgo: RiesgoForense::del_motor(&m.risk_engine),
         }
     }
     fn montar(&mut self) -> R<GodEngineCore> {
@@ -152,7 +157,7 @@ impl Cabecera {
         quantum_arena::symbols::update_dynamic_universe(self.monedas.clone());
         let a = Arc::new(GlobalArena::from_genome(self.capital, &self.genoma));
         self.genoma.apply_to_arena(&a);
-        let mut m = risk_engine::RiesgoForense::cargar().construir(|| GodEngineCore::new(a));
+        let mut m = self.riesgo.construir(|| GodEngineCore::new(a));
         if self.del_host {
             m.exigir_confirmacion_en_cinta();
         }
@@ -160,6 +165,7 @@ impl Cabecera {
         m.swing_nn = None;
         m.reality.mode = EngineMode::HyperRealistic;
         m.restaurar_estado_aprendido(&self.aprendido);
+        m.tensor_orchestrator.fijar_solo_voces(self.solo_voces);
         for (fe, serie) in m.feature_engines.iter_mut().zip(&self.velas) {
             for &[o, h, l, c, v] in serie {
                 if c > 0.0 {
@@ -222,6 +228,7 @@ struct Externo {
     bosques: Option<Bosques>,
     red: Option<DarkAlphaEngine>,
     genoma: Option<(Box<SuperGenotype>, bool)>,
+    riesgo: Option<RiesgoForense>,
 }
 impl Externo {
     fn tomar(m: &GodEngineCore, i: usize, s: &str) -> Self {
@@ -280,6 +287,7 @@ impl Externo {
             bosques: None,
             red: None,
             genoma: None,
+            riesgo: None,
         }
     }
     fn reponer(self, m: &mut GodEngineCore, e: &EventoControl, s: &str, al_dia: bool) -> R<()> {
@@ -287,12 +295,17 @@ impl Externo {
         if self.reinicio {
             m.reset_engines();
         }
+        // La foto es anterior a la llamada. El genoma recargado dentro de ella manda.
+        self.config.aplicar(&m.arena.config);
         if let Some((g, sincronizar)) = self.genoma {
             g.apply_to_arena(&m.arena);
             if sincronizar {
                 m.sync_navier_stokes_and_microstructure_params();
                 m.sync_council_params_from_arena();
             }
+        }
+        if let Some(riesgo) = self.riesgo {
+            riesgo.aplicar(&mut m.risk_engine);
         }
         if let Some(b) = self.bosques {
             NanoForest::replace_global_map(b);
@@ -318,7 +331,6 @@ impl Externo {
             a.publicar_margen_cartera(self.margen);
         }
         self.cuenta.aplicar(a);
-        self.config.aplicar(&a.config);
         self.mercado.aplicar(c);
         a.unified_capital.store(e.bot.capital, Relaxed);
         a.config
@@ -432,6 +444,7 @@ struct Captura {
     simbolos: u64,
     epoca: u64,
     bosques: u64,
+    riesgo: Option<RiesgoForense>,
     tramos: Option<Arc<Tablas>>,
     reinicio: bool,
 }
@@ -440,6 +453,7 @@ impl Captura {
         Self {
             simbolos: symbol_registry::generacion(),
             epoca: m.arena.config.genome_epoch.load(Acquire),
+            riesgo: Some(RiesgoForense::del_motor(&m.risk_engine)),
             ..Self::default()
         }
     }
@@ -467,6 +481,15 @@ impl Captura {
         let red = m.swing_nn.as_ref().map(|nn| nn.layer1.weights.as_ptr());
         let generacion = m.applied_generation.load(Acquire);
         let (em, e) = f(m);
+        // La consulta de esta orden puede haber recargado la calibración.
+        if self
+            .riesgo
+            .as_ref()
+            .is_none_or(|r| !r.vigente(&m.risk_engine))
+        {
+            self.riesgo = Some(RiesgoForense::del_motor(&m.risk_engine));
+            x.riesgo = self.riesgo.clone();
+        }
         if red != m.swing_nn.as_ref().map(|nn| nn.layer1.weights.as_ptr()) {
             x.red = m.swing_nn.clone();
         }
@@ -715,6 +738,9 @@ impl Informe {
 pub fn repetir(mut r: impl Read) -> R<Informe> {
     let mut prefijo = [0; 9];
     r.read_exact(&mut prefijo)?;
+    if &prefijo[..8] == b"TGCBOT01" {
+        return Err("TGCBOT01 carece de voces y calibración para verificar la paridad".into());
+    }
     if &prefijo[..8] != MAGIA {
         return Err("versión de cinta desconocida".into());
     }
@@ -956,6 +982,80 @@ mod tests {
             assert_eq!(r.neto_bot.to_bits(), neto.to_bits());
             bytes
         })
+    }
+
+    #[test]
+    fn la_cabecera_recupera_las_voces_y_la_calibracion_en_ambos_modos() {
+        con_pila(|| {
+            let mut h: Cabecera = leer_bloque(&mut &muestra()[9..]).unwrap();
+            let mut m = h.montar().unwrap();
+            for modo in [true, false] {
+                m.tensor_orchestrator.fijar_solo_voces(modo);
+                m.risk_engine.fijar_p_final_calibrado(!modo);
+                let esperado =
+                    bincode::serialize(&RiesgoForense::del_motor(&m.risk_engine)).unwrap();
+                let mut grabada = Cabecera::nueva(&m, &h.genoma, h.capital, &h.monedas, &h.velas);
+                grabada.huella = h.huella.clone();
+                let bytes = bloque(&grabada).unwrap();
+                let mut leida: Cabecera = leer_bloque(&mut bytes.as_slice()).unwrap();
+                let repetido = leida.montar().unwrap();
+                assert_eq!(repetido.tensor_orchestrator.solo_voces(), modo);
+                let riesgo = RiesgoForense::del_motor(&repetido.risk_engine);
+                assert_eq!(bincode::serialize(&riesgo).unwrap(), esperado);
+            }
+        });
+    }
+
+    #[test]
+    fn una_cinta_antigua_no_certifica_con_los_ajustes_del_pc() {
+        let error = repetir(&b"TGCBOT01\x01"[..]).err().unwrap();
+        assert!(error.to_string().contains("TGCBOT01"));
+    }
+
+    #[test]
+    fn la_recarga_prevalece_sobre_los_umbrales_previos() {
+        con_pila(|| {
+            let mut origen = &muestra()[9..];
+            let mut h: Cabecera = leer_bloque(&mut origen).unwrap();
+            let mut m = h.montar().unwrap();
+            let e = leer_bloque::<Vec<Registro>>(&mut origen).unwrap()[0].e;
+            let i = e.mercado.coin_id;
+            m.risk_engine.fijar_p_final_calibrado(false);
+            let mut captura = Captura::nueva(&m);
+            for (antes, despues) in [(0.80, 0.60), (0.60, 0.80)] {
+                m.arena.config.ml_threshold_long.store(antes, Relaxed);
+                m.arena
+                    .config
+                    .ml_threshold_short
+                    .store(1.0 - antes, Relaxed);
+                h.genoma.ml_threshold_long = despues;
+                h.genoma.ml_threshold_short = 1.0 - despues;
+                let (_, _, fila) = captura.observar(&mut m, i, |m| {
+                    h.genoma.apply_to_arena(&m.arena);
+                    m.risk_engine.fijar_p_final_calibrado(despues == 0.60);
+                    (MultiEventEmissions::default(), e)
+                });
+                let bytes = bincode::serialize(&fila).unwrap();
+                let fila: Registro = bincode::deserialize(&bytes).unwrap();
+                assert!(fila.externo.riesgo.is_some());
+                let esperado = RiesgoForense::del_motor(&m.risk_engine);
+                m.risk_engine.fijar_p_final_calibrado(despues != 0.60);
+                m.arena.config.ml_threshold_long.store(antes, Relaxed);
+                fila.externo
+                    .reponer(&mut m, &e, &h.monedas[i], true)
+                    .unwrap();
+                let largo = m.arena.config.ml_threshold_long.load(Relaxed);
+                assert_eq!(largo, despues);
+                assert_eq!(
+                    m.arena.config.ml_threshold_short.load(Relaxed),
+                    1.0 - despues
+                );
+                // Con modelo de base 0,50, acuerdo nulo y Hurst 0,60.
+                let ventaja = (largo - 0.50).clamp(0.02, 0.25);
+                assert_eq!(0.70 - 0.50 >= ventaja, despues == 0.60);
+                assert!(esperado.vigente(&m.risk_engine));
+            }
+        });
     }
 
     #[test]
@@ -1222,7 +1322,7 @@ mod tests {
             f.externo.genoma = None;
             assert!(f.externo.abiertas.is_empty() && f.salida.entradas.is_empty());
             assert_eq!(bincode::serialize(&f.e).unwrap().len(), 617);
-            assert_eq!(bincode::serialize(&f).unwrap().len(), 901);
+            assert_eq!(bincode::serialize(&f).unwrap().len(), 902);
         });
     }
 

@@ -1202,6 +1202,7 @@ impl UserDataStreamer {
                 id_orden: update.order_id,
                 id_operacion: update.trade_id,
                 orden_llena: update.status == OrderStatus::Filled,
+                cantidad_acumulada: update.cumulative_filled_qty,
                 objetivo_paciente: (update.client_order_id.starts_with("wdTP_GTX_")
                     && !update.client_order_id.ends_with("_IOC"))
                 .then(|| update.client_order_id.clone()),
@@ -1771,13 +1772,18 @@ fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
 /// Una protección no puede corresponder a una reapertura posterior a su creación.
 fn limite_entrada(u: &TradeUpdate) -> u64 {
     let id = &u.client_order_id;
-    let creacion = ["wdTP_", "wdSL_"]
-        .into_iter()
-        .find_map(|prefijo| id.strip_prefix(prefijo))
-        .and_then(|s| s.split_once('_'))
-        // El host emite micros Unix. Los identificadores antiguos o ajenos no datan la entrada.
-        .filter(|(marca, _)| marca.len() == 16)
-        .and_then(|(micros, _)| micros.parse::<u64>().ok());
+    let marca = if let Some(s) = id.strip_prefix("wdTP_GTX_") {
+        Some(s.strip_suffix("_IOC").unwrap_or(s))
+    } else {
+        ["wdTP_", "wdSL_"]
+            .into_iter()
+            .find_map(|prefijo| id.strip_prefix(prefijo))
+            .and_then(|s| s.split_once('_').map(|(marca, _)| marca))
+    };
+    // El host emite micros Unix. Los identificadores antiguos o ajenos no datan la entrada.
+    let creacion = marca
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok());
     creacion.map_or(u.trade_time_ms, |micros| {
         u.trade_time_ms.min(micros / 1_000)
     })
@@ -3066,6 +3072,25 @@ mod pruebas_hermanas {
             trade_id: 22,
             trade_time_ms: 3,
         }
+    }
+
+    #[test]
+    fn la_meta_no_toma_una_compra_posterior_a_su_creacion() {
+        let inicio = 1_700_000_000_000;
+        for id in [
+            "wdTP_GTX_1700000000000123",
+            "wdTP_GTX_1700000000000123_IOC",
+            "wdTP_1700000000000123_0",
+            "wdSL_1700000000000123_0",
+        ] {
+            let mut u = fill("LONG", "SELL", id);
+            u.trade_time_ms = inicio + 2000;
+            assert_eq!(limite_entrada(&u), inicio, "{id}");
+            u.trade_time_ms = inicio.saturating_sub(1);
+            assert_eq!(limite_entrada(&u), u.trade_time_ms);
+        }
+        let u = fill("LONG", "SELL", "wdTP_GTX_1234");
+        assert_eq!(limite_entrada(&u), u.trade_time_ms);
     }
 
     fn pendiente(u: &TradeUpdate, reduce: bool, largo: Option<bool>) {

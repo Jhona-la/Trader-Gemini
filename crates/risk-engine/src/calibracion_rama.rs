@@ -46,7 +46,7 @@ const ENV_RUTA_JSON: &str = "TG_CALIBRACION_RAMAS_JSON";
 /// el valor del primer bloque cuyo limite es >= p (el ultimo si p supera
 /// todos). Platt es `sigmoid(a·logit(p) + b)`, mismo convenio que
 /// `god-engine-core/src/calibration.rs`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 pub enum Calibrador {
     Isotona { puntos: Vec<(f64, f64)> },
     Platt { a: f64, b: f64 },
@@ -72,7 +72,7 @@ impl Calibrador {
 }
 
 /// Parametros de una rama tal como los escribe el script.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 pub struct ParametrosRama {
     /// Operaciones validas de la rama en la ventana de ajuste+validacion.
     pub n_r: f64,
@@ -151,12 +151,16 @@ struct FirmaArchivo {
 /// asignacion. Un archivo ausente, corrupto o con la rama ausente deja la
 /// entrada correspondiente en `None` (comportamiento identico al de antes
 /// del parche).
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct CalibracionRamas {
+    #[serde(skip)]
     rutas: Vec<PathBuf>,
     ramas: Vec<(u8, ParametrosRama)>,
+    #[serde(skip)]
     firma: Option<FirmaArchivo>,
+    #[serde(skip)]
     llamadas: u64,
+    #[serde(skip)]
     recarga_cada: u64,
 }
 
@@ -176,6 +180,10 @@ impl CalibracionRamas {
             ],
         };
         Self::con_rutas(rutas, RECARGA_CADA_LLAMADAS)
+    }
+
+    pub(crate) fn misma_firma(&self, otra: &Self) -> bool {
+        self.firma == otra.firma
     }
 
     /// Conserva los parametros cargados y elimina la recarga desde disco.
@@ -347,6 +355,35 @@ mod tests {
         },
         "sombra": {"3": {"n_r": 12.0, "motivo": "n_r insuficiente"}}
     }"#;
+
+    #[test]
+    fn la_cinta_guarda_los_parametros_y_no_las_rutas() {
+        use crate::{RiesgoForense, RiskEngine};
+        let mut calibracion = CalibracionRamas::con_rutas(Vec::new(), 1);
+        calibracion.ramas = CalibracionRamas::parsear(JSON_UNA_RAMA).unwrap();
+        calibracion.ramas[0].1.p_base = 0.4;
+        let grabada = RiesgoForense {
+            calibracion,
+            usar_p_final_calibrado: true,
+        };
+        let mut motor = grabada.construir(|| RiskEngine::new(1000.0));
+        motor.calibracion_ramas.rutas.push("solo-local".into());
+        let captura = RiesgoForense::del_motor(&motor);
+        assert!(captura.vigente(&motor));
+        let bytes = serde_json::to_vec(&captura).unwrap();
+        let leida: RiesgoForense = serde_json::from_slice(&bytes).unwrap();
+        motor.calibracion_ramas.rutas.clear();
+        motor.calibracion_ramas.firma = Some(FirmaArchivo {
+            modificacion: None,
+            largo: 1,
+        });
+        assert!(!captura.vigente(&motor));
+        motor.calibracion_ramas.ramas[0].1.p_base = 0.8;
+        assert_eq!(motor.calibracion_ramas.p_final(7, 0.70), Some(0.80));
+        leida.aplicar(&mut motor);
+        assert!(motor.calibracion_ramas.rutas.is_empty());
+        assert_eq!(motor.calibracion_ramas.p_final(7, 0.70), Some(0.60));
+    }
 
     #[test]
     fn sin_archivo_devuelve_none() {
