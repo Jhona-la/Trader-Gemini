@@ -1197,30 +1197,35 @@ mod pruebas {
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
     }
 
-    /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual.
+    /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual. Cuando
+    /// lo que pasa es que abre su bolsa, tampoco se compra, pero lo que ya se lleva se queda.
     #[tokio::test]
     async fn de_una_empresa_que_da_resultados_no_se_lleva_nada() {
         let (tres, cuatro) = (nombre(3), nombre(4));
-        let lee = |de: u64, a: u64| {
+        let lee = |de: u64, a: u64, abre: bool| {
             let hace_dias = T - 100 * HORA_MS;
-            let v = json!({ &tres: [[hace_dias, hace_dias + HORA_MS]], &cuatro: [[de, a]] });
+            let v = json!({ &tres: [[hace_dias, hace_dias + HORA_MS]], &cuatro: [[de, a, abre]] });
             Resultados::lee(v.to_string().as_bytes())
         };
         let b = Feria::nueva(T + 300);
         let reglas = cerrada::catalogo(&info()).unwrap();
         let (hora, media) = (T + MINUTO_MS + 300, 30 * MINUTO_MS);
         // El tres los dio hace días. Del cuatro se prueba el antes, el borde de media hora, durante y el después
-        for (de, a, pesa) in [
+        for ((de, a, fuera), abre) in [
             (hora + media + 1, hora + 2 * media, true),
             (hora + media, hora + 2 * media, false),
             (hora - media, hora + 1, false),
             (hora - media, hora, true),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|x| [(x, false), (x, true)])
+        {
             let ajustes = Ajustes {
-                resultados: lee(de, a).map(Arc::new),
+                resultados: lee(de, a, abre).map(Arc::new),
                 ..con_semana()
             };
             for lleva in [0.0, -1.0] {
+                let pesa = fuera || abre && lleva != 0.0;
                 let mut cuenta = de_sobra();
                 if lleva != 0.0 {
                     cuenta.posiciones.insert(cuatro.clone(), lleva);
@@ -1235,12 +1240,13 @@ mod pruebas {
                 let mirada = Mirada::pide(&b, true).await.unwrap();
                 o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
                 assert!(o.pesos[&tres].0 > 0.0);
-                assert_eq!(o.pesos[&cuatro].0 < 0.0, pesa, "{de} {a} {lleva}");
+                assert_eq!(o.pesos[&cuatro].0 < 0.0, pesa, "{de} {a} {abre} {lleva}");
                 assert!(pesa || !o.gana.contains_key(&cuatro));
             }
         }
         // Un calendario del revés, de más de un día o vacío no se admite
-        assert!(lee(hora, hora).is_none() && lee(hora, hora + 25 * HORA_MS).is_none());
+        let mal = |a| lee(hora, a, false).is_none();
+        assert!(mal(hora) && mal(hora + 25 * HORA_MS));
         assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
     }
 

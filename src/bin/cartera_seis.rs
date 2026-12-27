@@ -39,7 +39,9 @@
 //! se parten o se juntan esos días.
 //! TG_CARTERA_BOLSA_RESULTADOS y TG_CARTERA_BOLSA_RESULTADOS_SHA256, un JSON con las horas en que cada empresa puede dar
 //! resultados, {"JPMUSDT": [[desde, hasta]]} en milisegundos UTC. Entre semana no se lleva nada suyo desde media hora antes
-//! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Sin ellas se opera como cualquier otro día.
+//! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Un rato con `true` detrás es cuando abre su bolsa, si es de Asia: desde
+//! media hora antes no se abre nada suyo, y lo que se lleva se queda (PREREGISTRO_CUANDO_ABRE_ASIA.md). Sin ellas se opera
+//! como cualquier otro día.
 //! TG_CARTERA_BOLSA_PARADA=1 deja en Binance una parada por cada posición de bolsa y un temporizador que quita sus órdenes si
 //! el programa calla dos minutos. Lo abierto queda protegido aunque se apague el PC. Sin ella no se pide nada de eso.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en

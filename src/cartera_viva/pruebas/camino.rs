@@ -110,6 +110,98 @@ fn ruta(nombre: &str) -> PathBuf {
     ))
 }
 
+// Quitar la línea «if contrastar && !motor.resueltas.is_empty()» de vigilar y la de a_cero: se despide con la foto a cero
+// y nunca manda el cierre de las 0,30 que llegaron en medio. La primera lectura ya es un contraste.
+#[tokio::test(start_paused = true)]
+async fn un_llenado_durante_el_primer_contraste_impide_despedirse() {
+    struct Cruce {
+        canal: oido::Canal,
+        leyendo: tokio::sync::Notify,
+        aviso: tokio::sync::Notify,
+        veces: Mutex<u32>,
+        sale: mpsc::UnboundedSender<(Lado, f64)>,
+    }
+    impl Bolsa for Cruce {
+        fn ahora(&self) -> u64 {
+            T
+        }
+        fn canal(&self) -> Option<&oido::Canal> {
+            Some(&self.canal)
+        }
+        async fn escuchar(self: Arc<Self>, tx: oido::Emisor) {
+            self.leyendo.notified().await;
+            let lleno = json!({"T":T,"E":T+1,"o":{"s":S,"c":"seis-v1-7","i":17,
+                "S":"BUY","q":"0.30","z":"0.30","X":"FILLED"}});
+            tx.send(lleno).await.unwrap();
+            self.aviso.notify_one();
+        }
+        async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
+            assert!(contrastar);
+            let n = {
+                let mut v = self.veces.lock().unwrap();
+                *v += 1;
+                *v
+            };
+            if n > 1 {
+                return Ok(cuenta(0.30, INICIO));
+            }
+            self.leyendo.notify_one();
+            self.aviso.notified().await;
+            Ok(cuenta(0., INICIO))
+        }
+        async fn datos(&self, _: Dato<'_>) -> Resultado<Value> {
+            Ok(json!({}))
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            Ok(contratos())
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            assert!(p.no_abre());
+            self.sale.send(p.esperado.unwrap()).unwrap();
+            std::future::pending().await
+        }
+    }
+    let (sale, mut rx) = mpsc::unbounded_channel();
+    let b = Arc::new(Cruce {
+        canal: Default::default(),
+        leyendo: Default::default(),
+        aviso: Default::default(),
+        veces: Mutex::new(0),
+        sale,
+    });
+    let mut registro = motor().registro;
+    registro.pendientes.insert(7, S.into());
+    registro.siguiente = 8;
+    let estado = ruta("cruce");
+    let config = Configuracion {
+        estado: &estado,
+        hasta: Some(T),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let fin = async {
+        let limite = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < limite {
+            if let Ok(v) = rx.try_recv() {
+                return Some(v);
+            }
+            advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+        None
+    };
+    tokio::select! {
+        r = vigilar(b, Arc::new(seis_nulo()), registro, config) => panic!("salida prematura: {r:?}"),
+        cierre = fin => assert_eq!(cierre, Some((Lado::Venta, 0.30))),
+    }
+}
+
 // Mientras el reloj está parado, sólo el ensayo adelanta el tiempo, nunca una
 // espera de E/S del núcleo. El límite real evita colgar el ensayo si hay una regresión.
 async fn sin_adelantar<F: Future>(f: F) -> F::Output {
@@ -535,7 +627,7 @@ fn las_paradas_cuentan_en_el_cupo_aunque_no_haya_ronda() {
     assert_eq!(oido::abre(&m.comun).cupo.vivas[0].len(), 40);
 }
 
-// 9. Mandar línea a línea en reponer necesita una escritura del diario por orden: aquí el disco sólo da una.
+// 9. Mandar línea a línea necesita una escritura del diario por orden: aquí el disco sólo da una.
 #[test]
 fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -587,7 +679,8 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
         b.origen_utc.store(t, Relaxed);
         c.libros = libros(b.ahora());
         // El disco escribe una vez y se queda ocupado hasta el final del ensayo
-        let reponer = c.reponer(&mut m, vec![0, 1, 2], b.ahora());
+        let lote = c.repuestas(&mut m, vec![0, 1, 2], b.ahora());
+        let mandar = c.mandar(&mut m, lote, b.ahora());
         let (libera, espera) = std::sync::mpsc::channel::<()>();
         let mirar = async {
             tokio::task::yield_now().await;
@@ -607,7 +700,7 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
             libera.send(()).unwrap();
             ocupa.await.unwrap();
         };
-        tokio::join!(reponer, mirar);
+        tokio::join!(mandar, mirar);
         assert_eq!(
             Registro::leer(&estado, "prueba".into())
                 .unwrap()

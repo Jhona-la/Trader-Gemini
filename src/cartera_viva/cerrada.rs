@@ -189,14 +189,18 @@ pub(super) struct Ajustes {
     pub(super) contratos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
-    /// Cuándo da resultados la empresa de cada contrato.
+    /// Cuándo da resultados la empresa de cada contrato, y cuándo abre su bolsa si es de Asia.
     pub(super) resultados: Option<Arc<Resultados>>,
 }
 
-/// De cada contrato, entre qué horas puede dar resultados su empresa, en milisegundos.
+/// De cada contrato, los ratos en que no se le toca: cuándo puede dar resultados su empresa y cuándo abre su bolsa.
 #[derive(Debug, Default, Deserialize)]
 #[serde(transparent)]
-pub struct Resultados(Mapa<Vec<(u64, u64)>>);
+pub struct Resultados(Mapa<Vec<Rato>>);
+
+/// Desde qué milisegundo y hasta cuál. Con un `true` detrás sólo se deja de abrir, y lo que ya se lleva se queda.
+#[derive(Debug, Deserialize)]
+struct Rato(u64, u64, #[serde(default)] bool);
 
 impl Resultados {
     /// Lo que se lleva se empieza a vender media hora antes, que es lo que una salida espera en el libro antes de cruzar.
@@ -205,23 +209,24 @@ impl Resultados {
     pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
         let r: Self = serde_json::from_slice(bytes).ok()?;
         let dia = |a: u64, b: u64| (1..=24 * HORA_MS).contains(&b.saturating_sub(a));
-        let bien = |(s, v): (&String, &Vec<(u64, u64)>)| {
-            s.ends_with("USDT") && v.iter().all(|(a, b)| *a > Self::ANTES_MS && dia(*a, *b))
+        let bien = |(s, v): (&String, &Vec<Rato>)| {
+            s.ends_with("USDT") && (v.iter()).all(|r| r.0 > Self::ANTES_MS && dia(r.0, r.1))
         };
         (!r.0.is_empty() && r.0.iter().all(bien)).then_some(r)
     }
 
     /// Cuántos contratos, y hasta cuándo se sabe.
     pub(super) fn cuantos(&self) -> (usize, u64) {
-        let fin = self.0.values().flatten().map(|v| v.1).max();
+        let fin = self.0.values().flatten().map(|r| r.1).max();
         (self.0.len(), fin.unwrap_or_default())
     }
 
-    /// Ni se abre ni se guarda nada de ese contrato: una acción salta con sus resultados entre un 5 y un 20 %, y hacia dónde no
-    /// se sabe. PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md.
-    fn calla(&self, s: &str, ahora: u64) -> bool {
+    /// Una acción salta con sus resultados entre un 5 y un 20 %, y hacia dónde no se sabe: ni se abre ni se guarda nada suyo.
+    /// PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md. Al abrir la bolsa de las de Asia, lo recién comprado pierde: no se abre.
+    /// PREREGISTRO_CUANDO_ABRE_ASIA.md.
+    fn calla(&self, s: &str, ahora: u64, lleva: f64) -> bool {
         (self.0.get(s).into_iter().flatten())
-            .any(|(a, b)| (a - Self::ANTES_MS..*b).contains(&ahora))
+            .any(|r| (r.0 - Self::ANTES_MS..r.1).contains(&ahora) && !(r.2 && lleva != 0.0))
     }
 }
 
@@ -282,6 +287,8 @@ pub(super) struct Vivo {
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
+    #[cfg(test)]
+    pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
 
 impl Vivo {
@@ -423,6 +430,10 @@ impl Vivo {
             Regla::Abierta(dia, sabe) => {
                 let minutero = &mut memoria.minutero;
                 let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                #[cfg(test)]
+                if let Some(n) = &self.notas {
+                    n.lock().unwrap().clone_from(&notas);
+                }
                 match &reparte {
                     None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
                     Some(r) => {
@@ -447,8 +458,8 @@ impl Vivo {
         }
         .ok_or("contratos insuficientes")?;
         if let Some(r) = self.ajustes.resultados.as_ref().filter(|_| self.abierta()) {
-            for (s, p) in self.nombres.iter().zip(&mut pesos) {
-                if r.calla(s, ahora) && p.is_finite() {
+            for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
+                if r.calla(s, ahora, *hay) && p.is_finite() {
                     *p = 0.0;
                     gana.remove(s);
                 }
@@ -720,6 +731,8 @@ pub(super) async fn calcular(
         ajustes: ajustes.clone(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: ahora,
+        #[cfg(test)]
+        notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     };
     Quieren {
         pesos: o.pesos,
@@ -739,7 +752,7 @@ pub(super) async fn calcular(
 }
 
 #[cfg(test)]
-mod pruebas {
+pub(super) mod pruebas {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -749,7 +762,7 @@ mod pruebas {
     const TODOS: usize = 20;
 
     // Mismo historial reescalado, desvíos de signo alterno. A mayor índice, más promete.
-    fn escenario(en_uno: f64) -> (Vivo, Mirada, Mapa<Reglas>) {
+    pub(in crate::cartera_viva) fn escenario(en_uno: f64) -> (Vivo, Mirada, Mapa<Reglas>) {
         let reglas = catalogo(&info()).unwrap();
         let nombres: Vec<_> = reglas.keys().cloned().collect();
         let precios = nombres
@@ -788,6 +801,7 @@ mod pruebas {
             },
             nombres,
             mirado: T + MINUTO_MS,
+            notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
     }

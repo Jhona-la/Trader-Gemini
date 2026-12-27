@@ -3581,7 +3581,9 @@ impl Motor {
     }
 
     fn a_cero(&self, cuenta: Option<&Cuenta>) -> bool {
-        cuenta.is_some_and(|c| c.posiciones.is_empty()) && self.seguimiento.is_empty()
+        cuenta.is_some_and(|c| c.posiciones.is_empty())
+            && self.seguimiento.is_empty()
+            && self.resueltas.is_empty()
     }
 
     fn impedir_vuelta(&mut self) {
@@ -4249,6 +4251,8 @@ async fn vigilar<B: Bolsa>(
     let por_precio = config.por_precio().and_then(|s| Some((s, b.canal()?)));
     let mut aviso = abierta::Despertador::default();
     let (mut hora, mut viajes) = (b.ahora() / HORA_MS, Vec::new());
+    #[cfg(test)]
+    let anotar = std::env::var_os("TG_SIMULA_ORDENES").is_some();
     // Lo que contesta Binance se usa al momento. Da la línea que se ha quedado sin orden y puede reponerse ya
     macro_rules! acuse {
         ($fin:expr) => {
@@ -4315,7 +4319,10 @@ async fn vigilar<B: Bolsa>(
                     || d.frenada || d.liquidando || d.dia != Some(dia_utc(t)) || motor.contrastar_cuenta
                     || motor.revisar_abiertas() || config.alto.exists() || config.hasta.is_some_and(|h| t >= h)
                     || camino.libros.is_empty() { continue; }
-                camino.reponer(&mut motor, lineas, t).await;
+                let lote = camino.repuestas(&mut motor, lineas, t);
+                #[cfg(test)]
+                if anotar { b.mide(false, false, objetivo.as_ref(), &lote); }
+                if !lote.is_empty() { camino.mandar(&mut motor, lote, t).await; }
             }
         }};
     }
@@ -4535,7 +4542,9 @@ async fn vigilar<B: Bolsa>(
                 motor.contrastar_cuenta = true;
                 None
             }
+            // Se llenó algo o se pidió contrastar mientras se leía: esta cuenta puede ser de antes
             Ok(_) if !contrastar && motor.contrastar_cuenta => None,
+            Ok(_) if contrastar && !motor.resueltas.is_empty() => None,
             Ok(mut c) if dia_utc(inicio) == dia_utc(ahora) => {
                 motor.contrastar_cuenta = false;
                 c.tramos = Arc::clone(&tramos);
@@ -4697,7 +4706,7 @@ async fn vigilar<B: Bolsa>(
 
 impl<B: Bolsa> Camino<'_, B> {
     /// Las que ya han contestado se reponen juntas: el diario se escribe una vez, y no una por orden.
-    async fn reponer(&mut self, motor: &mut Motor, lineas: Vec<usize>, ahora: u64) {
+    fn repuestas(&self, motor: &mut Motor, lineas: Vec<usize>, ahora: u64) -> Vec<Pedido> {
         let mut lote = Vec::new();
         for i in lineas {
             if self.envios.len() + lote.len() >= MAX_ENVIOS {
@@ -4712,9 +4721,7 @@ impl<B: Bolsa> Camino<'_, B> {
                 }
             }
         }
-        if !lote.is_empty() {
-            self.mandar(motor, lote, ahora).await;
-        }
+        lote
     }
 
     async fn mandar(&mut self, motor: &mut Motor, pedidos: Vec<Pedido>, ahora: u64) {
