@@ -1,11 +1,15 @@
 //! Recompresor TGLL0001 -> TGLL0002 y gzip JSONL -> TGLL0002 (decision D121):
 //! tercer binario del paquete captura_v2. Proceso aparte que NO toca la
-//! captura y NO borra nada: la retirada del TGLL0001 o del .jsonl.gz la hace
-//! quien lo llama, con el libro de borrado (D120).
+//! captura y NO borra nada, salvo que vigilar lleve --retirar <libro>: entonces
+//! quita el TGLL0001 de las horas viejas cuyo TGLL0002 ya lo rehace byte a byte
+//! y lo anota en ese libro de borrado (D120; los pasos, en src/retiro.rs). El
+//! .jsonl.gz no lo borra nunca.
 //!
 //! Protocolo V3 (D120) para cada archivo que produce, en este orden:
 //!   1) el TGLL0002 se escribe en un temporal y se cierra con sync_all;
-//!   2) se VUELVE A LEER DESDE DISCO y se decodifica entero;
+//!   2) se VUELVE A LEER DESDE DISCO y se decodifica entero; en recomprimir, esa
+//!      misma pasada rehace el TGLL0001 con la receta del recode.json y deja su
+//!      huella en el manifiesto (retorno_tgll1_sha256 y retorno_tgll1_bytes);
 //!   3) el SHA256, los bytes y las lineas de lo decodificado deben ser iguales
 //!      a los del recode.json de la hora (recomprimir) o a los calculados en
 //!      la misma pasada de descompresion (desde-gz);
@@ -29,6 +33,8 @@
 //!   recompresor desde-gz <archivo.jsonl.gz> <salida.tgll2>
 //!   recompresor vigilar <raiz> [--una-pasada] [--registro <archivo>]
 //!                       [--frescura-s <segundos>]
+//!                       [--retirar <libro> [--conserva-h <horas>]]
+//!   recompresor restaurar <hora.tgll2> <salida.tgll>
 //!
 //! Semantica de desde-gz (H3): "identical": true en el manifiesto significa
 //! "identico a lo legible del gzip": lo escrito paso la verificacion V3
@@ -41,7 +47,13 @@
 //! hora procesada (el manifiesto o el error), para correr oculto sin consola.
 //! --frescura-s <n> ajusta la guarda de frescura (por defecto 600 s: una hora
 //! sellada hace menos de eso se deja para pasadas siguientes, porque la
-//! captura puede seguir trabajando en la corrida).
+//! captura puede seguir trabajando en la corrida). --retirar <libro> quita los
+//! TGLL0001 que ya sobran, primero esos porque liberan sitio sin escribir nada, y
+//! --conserva-h <n> deja los de las ultimas n horas (por defecto 72). Solo corre
+//! un vigilar por raiz: si ya hay otro, este sale con codigo 0.
+//!
+//! restaurar escribe en otra ruta el mismo TGLL0001, bit a bit, de una hora a la
+//! que ya se le quito.
 //!
 //! Codigos de salida: 0 ok, 1 verificacion fallida (borra SOLO su temporal),
 //! 2 uso (argumentos mal dados, incluida la salida que no termina en .tgll2
@@ -52,6 +64,9 @@
 // Decodificador TGLL0001 del paquete, SIN copiarlo: vive en src/codec.rs junto
 // a este binario (src/bin/). encode solo lo usan las pruebas de este archivo;
 // en produccion el TGLL0001 lo escribe la captura, de ahi el allow(dead_code).
+#[macro_use]
+#[path = "../sin_ventana.rs"]
+mod sin_ventana;
 #[path = "../codec.rs"]
 #[allow(dead_code)]
 mod codec;
@@ -60,6 +75,9 @@ mod codec;
 // trae rc.rs con #[path = "rc.rs"], que resuelve junto a el en src/.
 #[path = "../tgll2.rs"]
 mod tgll2;
+
+#[path = "../retiro.rs"]
+mod retiro;
 
 // El binario solo usa parte del modulo comun (y en Linux nada de Windows).
 #[allow(dead_code, unused_imports)]
@@ -75,7 +93,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 // ---------- Constantes con nombre y motivo ----------
@@ -90,6 +108,11 @@ const PASADA: Duration = Duration::from_secs(60);
 const REINTENTO: Duration = Duration::from_secs(600);
 /// Intentos por hora y proceso antes de dejarla suspendida hasta reiniciar.
 const MAX_INTENTOS: u32 = 3;
+/// TGLL0001 que --retirar deja sin tocar por defecto: los de los tres ultimos
+/// dias, que son los que mas se leen.
+const CONSERVA: Duration = Duration::from_secs(72 * 3600);
+/// Lo que dura una hora de captura: el nombre lleva su principio, no su final.
+const HORA: Duration = Duration::from_secs(3600);
 
 // ---------- Utilidades ----------
 
@@ -273,19 +296,22 @@ fn escribir_manifiesto(ruta: &Path, man: &Value) -> io::Result<()> {
 /// Reportes y tiempos de una codificacion verificada.
 struct Verificado {
     rep_enc: tgll2::Report,
-    rep_dec: tgll2::Report,
+    rep_dec: codec::Report,
     rep1: codec::Report,
+    /// Bytes y SHA256 del TGLL0001 rehecho desde el temporal.
+    vuelta: Huella,
     encode_s: f64,
     verify_s: f64,
 }
 
 /// Codifica el JSONL decodificado del TGLL0001 al TGLL0002 en `tmp` y aplica
-/// el protocolo V3: sync_all, relectura desde disco y decodificacion entera.
-/// Un hilo decodifica TGLL0001 y este hilo codifica TGLL0002 (un solo hilo de
-/// codificacion, D121).
+/// el protocolo V3: sync_all, relectura desde disco y decodificacion entera, que
+/// de paso rehace el TGLL0001 con su receta. Un hilo decodifica TGLL0001 y este
+/// hilo codifica TGLL0002 (un solo hilo de codificacion, D121).
 fn codificar_y_verificar_tgll2(
     tgll1: &Path,
     tmp: &Path,
+    receta: codec::Params,
     raw_sha: &str,
     raw_bytes: u64,
     rows: u64,
@@ -332,23 +358,16 @@ fn codificar_y_verificar_tgll2(
             rep1.raw_sha256, rep_enc.raw_sha256
         )));
     }
-    // 2. Protocolo V3: VOLVER A LEER el temporal DESDE DISCO y decodificarlo entero
+    // 2. Protocolo V3: VOLVER A LEER el temporal DESDE DISCO y decodificarlo
+    // entero. Quien cuenta y firma lo decodificado es el codificador TGLL0001,
+    // que lo recibe del canal; rehacer ya lo coteja con el informe del lector.
     let t_ver = Instant::now();
-    let mut hu = Huella::nuevo();
-    let rep_dec = tgll2::decode(
-        BufReader::with_capacity(1 << 22, std::fs::File::open(tmp)?),
-        &mut hu,
-    )?;
-    let sha_dec = hu.hex();
-    let lineas = hu.lineas();
-    if sha_dec != raw_sha
-        || hu.bytes != raw_bytes
-        || lineas != rows
-        || rep_dec.raw_sha256 != raw_sha
-    {
+    let mut vuelta = Huella::nuevo();
+    let rep_dec = retiro::rehacer(tmp, receta, &mut vuelta)?;
+    if rep_dec.raw_sha256 != raw_sha || rep_dec.raw_bytes != raw_bytes || rep_dec.lines != rows {
         return Err(err(format!(
             "VERIFICACION FALLIDA: sha {} bytes {} lineas {}",
-            sha_dec, hu.bytes, lineas
+            rep_dec.raw_sha256, rep_dec.raw_bytes, rep_dec.lines
         )));
     }
     let verify_s = t_ver.elapsed().as_secs_f64();
@@ -356,6 +375,7 @@ fn codificar_y_verificar_tgll2(
         rep_enc,
         rep_dec,
         rep1,
+        vuelta,
         encode_s,
         verify_s,
     })
@@ -496,7 +516,8 @@ fn recomprimir(tgll1: &Path) -> io::Result<Value> {
         return Err(err(format!("ya existe {}", fin.display())));
     }
 
-    let resultado = codificar_y_verificar_tgll2(tgll1, &tmp, &raw_sha, raw_bytes, rows);
+    let receta = retiro::receta(&rj)?;
+    let resultado = codificar_y_verificar_tgll2(tgll1, &tmp, receta, &raw_sha, raw_bytes, rows);
     let v = match resultado {
         Ok(v) => v,
         Err(e) => {
@@ -529,6 +550,8 @@ fn recomprimir(tgll1: &Path) -> io::Result<Value> {
         "rows": rows,
         "decoded_rows": v.rep_dec.lines,
         "decoded_sha256": v.rep_dec.raw_sha256,
+        "retorno_tgll1_sha256": v.vuelta.hex(),
+        "retorno_tgll1_bytes": v.vuelta.bytes,
         "fallback_lines": v.rep_enc.fallback_lines,
         "verified_from_disk": true,
         "identical": true,
@@ -834,12 +857,14 @@ struct EstadoHora {
     clave: (u8, u64, u32),
 }
 
-/// Una hora candidata para recomprimir.
+/// Una hora sellada que aun tiene su TGLL0001.
 struct Hora {
     dir: PathBuf,
     nombre: String,
     tgll: PathBuf,
     clave: (u8, u64, u32),
+    /// Ya tiene su TGLL0002 con manifiesto: no hay que recomprimirla.
+    gemelo: bool,
 }
 
 /// identical=true del recode.json; None si no se puede leer o parsear.
@@ -862,10 +887,10 @@ fn modificado_hace_menos_de(tiempos: [Option<SystemTime>; 2], max: Duration) -> 
 }
 
 /// Busca en `raiz` las horas candidatas: hour-*.tgll con .recode.json
-/// identical=true, SIN .tgll2.json, de la mas vieja a la mas nueva. Salta la
-/// hora mas reciente de cada corrida viva (la que tiene .partial o no tiene
-/// recode.json) y las modificadas hace menos de `frescura` (H5: la fija quien
-/// llama; FRESCURA es el defecto de 600 s).
+/// identical=true, de la mas vieja a la mas nueva, y anota cuales tienen ya su
+/// .tgll2.json. Salta la hora mas reciente de cada corrida viva (la que tiene
+/// .partial o no tiene recode.json) y las modificadas hace menos de `frescura`
+/// (H5: la fija quien llama; FRESCURA es el defecto de 600 s).
 fn horas_candidatas(raiz: &Path, frescura: Duration) -> io::Result<Vec<Hora>> {
     let mut horas: Vec<Hora> = Vec::new();
     for corrida in std::fs::read_dir(raiz)?.flatten() {
@@ -924,7 +949,6 @@ fn horas_candidatas(raiz: &Path, frescura: Duration) -> io::Result<Vec<Hora>> {
             let es_mas_reciente = mas_reciente.as_deref() == Some(base.as_str());
             let candidata = e.tiene_tgll
                 && e.recode_identico == Some(true)
-                && !e.tiene_tgll2_json
                 && !(viva && es_mas_reciente)
                 && !fresca;
             if candidata {
@@ -933,6 +957,7 @@ fn horas_candidatas(raiz: &Path, frescura: Duration) -> io::Result<Vec<Hora>> {
                     nombre: base.clone(),
                     tgll: ruta.join(format!("{base}.tgll")),
                     clave: e.clave,
+                    gemelo: e.tiene_tgll2_json,
                 });
             }
         }
@@ -982,16 +1007,51 @@ fn agregar_a_registro(ruta: &Path, linea: &Value) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Una pasada sobre las horas candidatas: recomprime una a una, de la mas
-/// vieja a la mas nueva, con el reintento y la suspension de las que fallan.
-/// Nunca mas de un hilo de codificacion (llamadas secuenciales a
-/// recomprimir). Con registro (H4) anade una linea JSON por hora procesada.
-/// Devuelve true si ninguna fallo.
+/// Lo que pide --retirar: en que libro se anota y cuanto se conserva.
+struct Retiro {
+    libro: PathBuf,
+    conserva: Duration,
+}
+
+impl Retiro {
+    /// true si la hora termino hace `conserva` o mas. Un nombre del que no se
+    /// lee la hora no se retira nunca.
+    fn toca(&self, h: &Hora) -> bool {
+        let (sin_hora, ms, _) = h.clave;
+        let fin = UNIX_EPOCH + Duration::from_millis(ms) + HORA;
+        sin_hora == 0
+            && SystemTime::now()
+                .duration_since(fin)
+                .is_ok_and(|hace| hace >= self.conserva)
+    }
+}
+
+/// Lo que le falta a una hora: recomprimirla si no tiene gemelo y, si --retirar
+/// lo pide y ya es vieja, quitar su TGLL0001. Devuelve lo hecho.
+fn trabajar(h: &Hora, retiro: Option<&Retiro>) -> io::Result<Value> {
+    let mut hecho = if h.gemelo {
+        json!({})
+    } else {
+        eprintln!("recomprimir {}", h.tgll.display());
+        recomprimir(&h.tgll)?
+    };
+    if let Some(r) = retiro.filter(|r| r.toca(h)) {
+        eprintln!("retirar {}", h.tgll.display());
+        hecho["retirado"] = retiro::retirar(&h.tgll, &r.libro)?;
+    }
+    Ok(hecho)
+}
+
+/// Una pasada sobre las horas dadas, una a una y en ese orden, con el reintento
+/// y la suspension de las que fallan. Nunca mas de un hilo de codificacion
+/// (llamadas secuenciales a recomprimir). Con registro (H4) anade una linea JSON
+/// por hora procesada. Devuelve true si ninguna fallo.
 fn procesar_horas(
     horas: &[Hora],
     fallos: &mut HashMap<String, Fallo>,
     registro: Option<&Path>,
     modo: Option<&modo_fondo::ModoFondo>,
+    retiro: Option<&Retiro>,
 ) -> io::Result<bool> {
     let mut hubo_fallo = false;
     for h in horas {
@@ -1009,8 +1069,7 @@ fn procesar_horas(
                 Some(_) => {}
             }
         }
-        eprintln!("recomprimir {}", h.tgll.display());
-        let resultado = recomprimir(&h.tgll);
+        let resultado = trabajar(h, retiro);
         match &resultado {
             Ok(man) => {
                 println!("{man}");
@@ -1039,20 +1098,41 @@ fn procesar_horas(
     Ok(!hubo_fallo)
 }
 
+/// Un solo vigilar por raiz: dos a la vez escribirian el mismo temporal. None si
+/// ya hay otro. El cerrojo dura lo que el archivo abierto: si el proceso muere,
+/// lo suelta el sistema.
+fn cerrojo(raiz: &Path) -> io::Result<Option<std::fs::File>> {
+    let f = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(raiz.join("recompresor.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Subcomando vigilar: recorre `raiz`, recomprime las horas candidatas de la
 /// mas vieja a la mas nueva y llama a recomprimir una a una (nunca mas de un
 /// hilo de codificacion). Con --una-pasada termina; sin el, espera 60 s entre
 /// pasadas. Una hora que falla se reintenta a los 10 min y tras 3 fallos queda
-/// suspendida. Nunca borra nada: la retirada la hace el integrador con el
-/// libro de borrado. Con --registro (H4) deja una linea JSON por hora
-/// procesada; --frescura-s (H5) fija la guarda de frescura (defecto: 600 s).
+/// suspendida. Sin --retirar nunca borra nada. Con --registro (H4) deja una
+/// linea JSON por hora procesada; --frescura-s (H5) fija la guarda de frescura
+/// (defecto: 600 s).
 fn vigilar(
     raiz: &Path,
     una_pasada: bool,
     registro: Option<&Path>,
     frescura: Duration,
     modo: Option<modo_fondo::ModoFondo>,
+    retiro: Option<&Retiro>,
 ) -> io::Result<()> {
+    let Some(_unico) = cerrojo(raiz)? else {
+        eprintln!("ya hay otro vigilar en {}: este sale", raiz.display());
+        return Ok(());
+    };
     // D121: prioridad Idle para no competir con la captura. Si la llamada
     // falla, se avisa y se sigue: quien lanza puede imponerla desde fuera.
     if let Err(e) = poner_prioridad_idle() {
@@ -1064,14 +1144,18 @@ fn vigilar(
     let mut fallos: HashMap<String, Fallo> = HashMap::new();
     loop {
         pausa_si_toca(modo.as_ref(), registro);
-        let horas = match horas_candidatas(raiz, frescura) {
+        let mut horas = match horas_candidatas(raiz, frescura) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("AVISO: no se pudo recorrer {} ({})", raiz.display(), e);
                 Vec::new()
             }
         };
-        let sin_fallos = procesar_horas(&horas, &mut fallos, registro, modo.as_ref())?;
+        // Las que ya tienen gemelo solo cuentan si toca retirarlas, y van primero
+        // (el orden es estable): liberan sitio y no escriben nada.
+        horas.retain(|h| !h.gemelo || retiro.is_some_and(|r| r.toca(h)));
+        horas.sort_by_key(|h| !h.gemelo);
+        let sin_fallos = procesar_horas(&horas, &mut fallos, registro, modo.as_ref(), retiro)?;
         if una_pasada {
             if !sin_fallos {
                 return Err(err("alguna hora no paso la verificacion".into()));
@@ -1118,21 +1202,25 @@ fn poner_prioridad_idle() -> io::Result<()> {
 /// Linea de uso y salida con codigo 2 (uso incorrecto).
 fn uso() -> ! {
     eprintln!(
-        "uso: recompresor recomprimir <hora.tgll> | desde-gz <archivo.jsonl.gz> <salida.tgll2> | vigilar <raiz> [--una-pasada] [--registro <archivo>] [--frescura-s <segundos>]"
+        "uso: recompresor recomprimir <hora.tgll> | desde-gz <archivo.jsonl.gz> <salida.tgll2> | vigilar <raiz> [--una-pasada] [--registro <archivo>] [--frescura-s <segundos>] [--retirar <libro> [--conserva-h <horas>]] | restaurar <hora.tgll2> <salida.tgll>"
     );
     std::process::exit(2)
 }
 
 /// Argumentos de vigilar (H4, H5):
-/// vigilar <raiz> [--una-pasada] [--registro <archivo>] [--frescura-s <n>].
+/// vigilar <raiz> [--una-pasada] [--registro <archivo>] [--frescura-s <n>]
+///         [--retirar <libro> [--conserva-h <n>]].
 /// La raiz es el primer argumento sin -- (los flags pueden ir en cualquier
 /// orden despues). Cualquier flag desconocido, valor ausente o n que no
-/// parsea: uso (codigo 2). Por defecto, sin registro y frescura de 600 s.
+/// parsea, o --conserva-h sin --retirar: uso (codigo 2). Por defecto, sin
+/// registro, frescura de 600 s y sin retirar nada.
 fn vigilar_de_args(a: &[String], modo: Option<modo_fondo::ModoFondo>) -> io::Result<()> {
     let mut raiz: Option<&str> = None;
     let mut una_pasada = false;
     let mut registro: Option<PathBuf> = None;
     let mut frescura = FRESCURA;
+    let mut libro: Option<PathBuf> = None;
+    let mut conserva: Option<Duration> = None;
     let mut i = 2;
     while i < a.len() {
         let arg = a[i].as_str();
@@ -1141,6 +1229,20 @@ fn vigilar_de_args(a: &[String], modo: Option<modo_fondo::ModoFondo>) -> io::Res
             "--registro" => match a.get(i + 1) {
                 Some(v) => {
                     registro = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                None => uso(),
+            },
+            "--retirar" => match a.get(i + 1) {
+                Some(v) => {
+                    libro = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                None => uso(),
+            },
+            "--conserva-h" => match a.get(i + 1).and_then(|v| v.parse::<u32>().ok()) {
+                Some(h) => {
+                    conserva = Some(HORA * h);
                     i += 1;
                 }
                 None => uso(),
@@ -1165,6 +1267,13 @@ fn vigilar_de_args(a: &[String], modo: Option<modo_fondo::ModoFondo>) -> io::Res
         }
         i += 1;
     }
+    if conserva.is_some() && libro.is_none() {
+        uso();
+    }
+    let retiro = libro.map(|libro| Retiro {
+        libro,
+        conserva: conserva.unwrap_or(CONSERVA),
+    });
     match raiz {
         Some(r) => vigilar(
             Path::new(r),
@@ -1172,6 +1281,7 @@ fn vigilar_de_args(a: &[String], modo: Option<modo_fondo::ModoFondo>) -> io::Res
             registro.as_deref(),
             frescura,
             modo,
+            retiro.as_ref(),
         ),
         None => uso(),
     }
@@ -1288,6 +1398,13 @@ fn main() {
             desde_gz(Path::new(&resto[2]), Path::new(&resto[3])).map(|man| println!("{man}"))
         }
         Some("vigilar") => vigilar_de_args(&resto, modo),
+        Some("restaurar") if resto.len() == 4 => {
+            if let Some(m) = &modo {
+                aplicar_modo_fondo(m, None);
+            }
+            retiro::restaurar(Path::new(&resto[2]), Path::new(&resto[3]))
+                .map(|man| println!("{man}"))
+        }
         _ => uso(),
     };
     if let Err(e) = r {
@@ -1398,6 +1515,8 @@ mod pruebas {
             "bytes": fs::metadata(dir.join(format!("{nombre}.tgll"))).unwrap().len(),
             "sha256": sha,
             "raw_jsonl_sha256": rep.raw_sha256, "raw_jsonl_bytes": rep.raw_bytes, "rows": rows,
+            "zstd_level": P.zstd_level, "zstd_window_log": P.window_log,
+            "block_raw_bytes": P.block_raw_bytes,
             "identical": true,
         });
         fs::write(
@@ -1808,7 +1927,7 @@ mod pruebas {
         assert_eq!(horas.len(), 2, "las dos horas son candidatas");
         let registro = dir.join("vigilado.jsonl");
         let mut fallos: HashMap<String, Fallo> = HashMap::new();
-        let sin_fallos = procesar_horas(&horas, &mut fallos, Some(&registro), None).unwrap();
+        let sin_fallos = procesar_horas(&horas, &mut fallos, Some(&registro), None, None).unwrap();
         assert!(!sin_fallos, "la segunda hora falla la verificacion");
         let texto = fs::read_to_string(&registro).unwrap();
         let lineas: Vec<&str> = texto.lines().collect();
@@ -1848,6 +1967,301 @@ mod pruebas {
             "con --frescura-s 0 la deja entrar"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Una hora sellada con sus dos copias (la deja recomprimir). Devuelve la
+    /// ruta del .tgll y sus bytes.
+    fn hora_con_gemelo(dir: &Path, nombre: &str) -> (PathBuf, Vec<u8>) {
+        let (tgll, _, rep, sha) = fixture_tgll1(dir, nombre);
+        escribir_recode(dir, nombre, &rep, &sha, rep.lines);
+        let man = recomprimir(&tgll).unwrap();
+        assert_eq!(man["retorno_tgll1_sha256"], sha.as_str());
+        let bytes = fs::read(&tgll).unwrap();
+        assert_eq!(man["retorno_tgll1_bytes"], bytes.len());
+        (tgll, bytes)
+    }
+
+    /// Cambia un recibo ya escrito.
+    fn retocar(ruta: &Path, cambio: impl FnOnce(&mut Value)) {
+        let mut v: Value = serde_json::from_slice(&fs::read(ruta).unwrap()).unwrap();
+        cambio(&mut v);
+        fs::write(ruta, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    /// El manifiesto de los TGLL0002 hechos antes de esta version: sin la vuelta.
+    fn sin_vuelta(v: &mut Value) {
+        let m = v.as_object_mut().unwrap();
+        assert!(m.remove("retorno_tgll1_sha256").is_some());
+        assert!(m.remove("retorno_tgll1_bytes").is_some());
+    }
+
+    fn eventos(libro: &Path) -> Vec<Value> {
+        fs::read_to_string(libro)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn retirar_borra_solo_el_tgll1_y_restaurar_lo_devuelve_igual() {
+        for viejo in [false, true] {
+            let dir = carpeta(&format!("retira_{viejo}"));
+            let (tgll, original) = hora_con_gemelo(&dir, "hour-0-0001");
+            if viejo {
+                retocar(&dir.join("hour-0-0001.tgll2.json"), sin_vuelta);
+            }
+            let libro = dir.join("libro.jsonl");
+            retiro::retirar(&tgll, &libro).unwrap();
+            assert!(!tgll.exists(), "el TGLL0001 ya no esta");
+            for queda in ["tgll2", "tgll2.json", "recode.json"] {
+                assert!(tgll.with_extension(queda).exists(), "queda el .{queda}");
+            }
+            let ev = eventos(&libro);
+            assert_eq!(ev.len(), 2);
+            assert_eq!(ev[0]["evento"], "intencion");
+            assert_eq!(
+                ev[0]["vuelta"],
+                if viejo {
+                    "comprobada ahora"
+                } else {
+                    "comprobada al recomprimir"
+                }
+            );
+            assert_eq!(ev[1]["evento"], "retirado");
+            assert_eq!(ev[1]["bytes"], original.len());
+
+            // La vuelta, en otra ruta y sin pisar lo que haya.
+            let gemelo = tgll.with_extension("tgll2");
+            let salida = dir.join("otra-vez.tgll");
+            retiro::restaurar(&gemelo, &salida).unwrap();
+            assert_eq!(fs::read(&salida).unwrap(), original, "bit a bit");
+            fs::write(&salida, b"de otro").unwrap();
+            assert!(retiro::restaurar(&gemelo, &salida).is_err());
+            assert_eq!(fs::read(&salida).unwrap(), b"de otro", "no sobreescribe");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn retirar_no_toca_nada_si_algo_no_cuadra() {
+        fn voltear(ruta: &Path) {
+            let mut b = fs::read(ruta).unwrap();
+            let medio = b.len() / 2;
+            b[medio] ^= 1;
+            fs::write(ruta, b).unwrap();
+        }
+        type Dano = fn(&Path);
+        let casos: [(&str, Dano, &str); 10] = [
+            (
+                "un bit del .tgll2",
+                |t| voltear(&t.with_extension("tgll2")),
+                "el .tgll2 no es el de su manifiesto",
+            ),
+            (
+                "un bit del .tgll",
+                |t| voltear(t),
+                "el .tgll no es el de su recibo",
+            ),
+            (
+                "recibos de JSONL distintos",
+                |t| {
+                    retocar(&t.with_extension("recode.json"), |v| {
+                        v["raw_jsonl_sha256"] = json!("00")
+                    })
+                },
+                "los recibos de las dos copias no cuadran",
+            ),
+            (
+                "captura sin verificar",
+                |t| {
+                    retocar(&t.with_extension("recode.json"), |v| {
+                        v["identical"] = json!(false)
+                    })
+                },
+                "los recibos de las dos copias no cuadran",
+            ),
+            (
+                "TGLL0002 sin releer de disco",
+                |t| {
+                    retocar(&t.with_extension("tgll2.json"), |v| {
+                        v["verified_from_disk"] = json!(false)
+                    })
+                },
+                "los recibos de las dos copias no cuadran",
+            ),
+            (
+                "otra receta",
+                |t| {
+                    retocar(&t.with_extension("tgll2.json"), sin_vuelta);
+                    retocar(&t.with_extension("recode.json"), |v| {
+                        v["block_raw_bytes"] = json!(1 << 20)
+                    });
+                },
+                "no rehace el mismo TGLL0001",
+            ),
+            (
+                "sin receta",
+                |t| {
+                    retocar(&t.with_extension("tgll2.json"), sin_vuelta);
+                    retocar(&t.with_extension("recode.json"), |v| {
+                        v.as_object_mut().unwrap().remove("zstd_level");
+                    });
+                },
+                "recode.json sin zstd_level",
+            ),
+            (
+                "hora sin cerrar",
+                |t| fs::write(t.with_extension("jsonl.gz"), b"gz").unwrap(),
+                "la hora no esta cerrada",
+            ),
+            (
+                "sin .tgll2",
+                |t| fs::remove_file(t.with_extension("tgll2")).unwrap(),
+                "",
+            ),
+            (
+                "sin manifiesto",
+                |t| fs::remove_file(t.with_extension("tgll2.json")).unwrap(),
+                "tgll2.json",
+            ),
+        ];
+        for (caso, danar, motivo) in casos {
+            let dir = carpeta("no_retira");
+            let (tgll, _) = hora_con_gemelo(&dir, "hour-0-0001");
+            danar(&tgll);
+            let antes = fs::read(&tgll).unwrap();
+            let libro = dir.join("libro.jsonl");
+            let e = retiro::retirar(&tgll, &libro).unwrap_err().to_string();
+            assert!(e.contains(motivo), "{caso}: {e}");
+            assert_eq!(fs::read(&tgll).unwrap(), antes, "{caso}: el .tgll sigue");
+            assert!(eventos(&libro).is_empty(), "{caso}: nada en el libro");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        // Sin poder anotar en el libro tampoco se borra.
+        let dir = carpeta("sin_libro");
+        let (tgll, _) = hora_con_gemelo(&dir, "hour-0-0001");
+        assert!(retiro::retirar(&tgll, &dir).is_err());
+        assert!(tgll.exists(), "sin libro no se borra");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restaurar_no_deja_nada_si_no_sale_igual() {
+        let dir = carpeta("no_vuelve");
+        let (tgll, _) = hora_con_gemelo(&dir, "hour-0-0001");
+        retocar(&dir.join("hour-0-0001.recode.json"), |v| {
+            v["block_raw_bytes"] = json!(1 << 20)
+        });
+        let salida = dir.join("mal.tgll");
+        let e = retiro::restaurar(&tgll.with_extension("tgll2"), &salida).unwrap_err();
+        assert!(e.to_string().contains("no es el TGLL0001"), "{e}");
+        assert!(!salida.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vigilar_retira_solo_si_se_le_pide_y_solo_lo_viejo() {
+        let dir = carpeta("cola");
+        let corrida = dir.join("corrida-9248");
+        fs::create_dir(&corrida).unwrap();
+        // Tres horas selladas hace rato: dos de 1970 (una ya con gemelo) y una de
+        // hace dos horas.
+        let hace_dos = ms_de_hace(2);
+        let reciente = format!("hour-{hace_dos}-0003");
+        hora_con_gemelo(&corrida, "hour-0-0001");
+        for nombre in ["hour-3600000-0002", reciente.as_str()] {
+            let (_, _, rep, sha) = fixture_tgll1(&corrida, nombre);
+            escribir_recode(&corrida, nombre, &rep, &sha, rep.lines);
+        }
+        for f in fs::read_dir(&corrida).unwrap().flatten() {
+            envejecer(&f.path());
+        }
+        let hay = |nombre: &str, ext: &str| corrida.join(format!("{nombre}.{ext}")).exists();
+        let libro = dir.join("libro.jsonl");
+        let registro = dir.join("registro.jsonl");
+        let retiro = Retiro {
+            libro: libro.clone(),
+            conserva: CONSERVA,
+        };
+
+        // Con otro vigilar en la misma raiz no hace nada.
+        let otro = cerrojo(&dir).unwrap().expect("el cerrojo estaba libre");
+        vigilar(&dir, true, None, FRESCURA, None, Some(&retiro)).unwrap();
+        assert!(hay("hour-0-0001", "tgll") && !hay("hour-3600000-0002", "tgll2"));
+        drop(otro);
+
+        // Sin --retirar recomprime y no quita nada.
+        vigilar(&dir, true, None, FRESCURA, None, None).unwrap();
+        for nombre in ["hour-0-0001", "hour-3600000-0002", reciente.as_str()] {
+            assert!(hay(nombre, "tgll") && hay(nombre, "tgll2"), "{nombre}");
+        }
+        assert!(!libro.exists());
+
+        // Con --retirar quita las viejas y deja la de hace dos horas.
+        vigilar(&dir, true, Some(&registro), FRESCURA, None, Some(&retiro)).unwrap();
+        assert!(!hay("hour-0-0001", "tgll") && !hay("hour-3600000-0002", "tgll"));
+        assert!(hay(&reciente, "tgll"), "la reciente se conserva");
+        assert_eq!(eventos(&libro).len(), 4);
+        let hechas = eventos(&registro);
+        assert_eq!(hechas.len(), 2, "la reciente ya no tiene trabajo");
+        assert_eq!(hechas[0]["manifiesto"]["retirado"]["evento"], "intencion");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vigilar_retira_primero_y_luego_recomprime_y_retira_lo_que_queda() {
+        let dir = carpeta("orden");
+        let corrida = dir.join("corrida-18380");
+        fs::create_dir(&corrida).unwrap();
+        // La mas vieja no tiene gemelo; la siguiente si.
+        let (_, _, rep, sha) = fixture_tgll1(&corrida, "hour-0-0001");
+        escribir_recode(&corrida, "hour-0-0001", &rep, &sha, rep.lines);
+        hora_con_gemelo(&corrida, "hour-3600000-0002");
+        for f in fs::read_dir(&corrida).unwrap().flatten() {
+            envejecer(&f.path());
+        }
+        let registro = dir.join("registro.jsonl");
+        let retiro = Retiro {
+            libro: dir.join("libro.jsonl"),
+            conserva: CONSERVA,
+        };
+        vigilar(&dir, true, Some(&registro), FRESCURA, None, Some(&retiro)).unwrap();
+        let hechas = eventos(&registro);
+        let orden: Vec<_> = hechas.iter().map(|h| h["hora"].as_str().unwrap()).collect();
+        assert_eq!(orden, ["hour-3600000-0002", "hour-0-0001"]);
+        // La recomprimida se retira en la misma vuelta, sin rehacerla dos veces.
+        let ultima = &hechas[1]["manifiesto"];
+        assert_eq!(ultima["format"], "TGLL0002");
+        assert_eq!(ultima["retirado"]["vuelta"], "comprobada al recomprimir");
+        assert!(!corrida.join("hour-0-0001.tgll").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sin_hora_en_el_nombre_o_con_la_hora_en_el_futuro_no_se_retira() {
+        let r = Retiro {
+            libro: PathBuf::new(),
+            conserva: Duration::ZERO,
+        };
+        let h = |nombre: &str| Hora {
+            dir: PathBuf::new(),
+            nombre: nombre.into(),
+            tgll: PathBuf::new(),
+            clave: clave_de(nombre),
+            gemelo: true,
+        };
+        assert!(!r.toca(&h("hour-manana-0001")));
+        assert!(!r.toca(&h(&format!("hour-{}-0001", ms_de_hace(0)))));
+        assert!(r.toca(&h(&format!("hour-{}-0001", ms_de_hace(2)))));
+    }
+
+    /// Milisegundos UTC de hace `horas` horas.
+    fn ms_de_hace(horas: u32) -> u128 {
+        (SystemTime::now() - HORA * horas)
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
     }
 
     #[test]

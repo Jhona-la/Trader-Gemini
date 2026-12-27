@@ -11,7 +11,7 @@ use strategy_core::bolsa_cerrada::{self as regla, Reparto, HORAS};
 
 /// Los precios que se van mirando se guardan este rato, aunque cambie la hora. Con las velas de una hora solas se gana un
 /// 3 % menos.
-const VISTOS_MS: u64 = 3 * HORA_MS;
+pub(super) const VISTOS_MS: u64 = 3 * HORA_MS;
 
 pub(super) fn actualizar_tramos(tablas: &mut Arc<Tablas>, lectura: Resultado<Tablas>) {
     match lectura {
@@ -291,7 +291,7 @@ pub(super) struct Quieren {
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
-    ajustes: Ajustes,
+    pub(super) ajustes: Ajustes,
     /// En el orden de la foto.
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -782,7 +782,7 @@ pub(super) mod pruebas {
 
     /// Sábado 19 de diciembre de 2026, 12:00 UTC.
     const T: u64 = 1_797_681_600_000;
-    const TODOS: usize = 20;
+    pub(in super::super) const TODOS: usize = 20;
 
     // Mismo historial reescalado, desvíos de signo alterno. A mayor índice, más promete.
     pub(in crate::cartera_viva) fn escenario(en_uno: f64) -> (Vivo, Mirada, Mapa<Reglas>) {
@@ -1114,7 +1114,7 @@ pub(super) mod pruebas {
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
     }
 
-    fn info() -> Value {
+    pub(in super::super) fn info() -> Value {
         let mut s: Vec<_> = (0..TODOS).map(contrato).collect();
         let cambia = |i: usize, k: &str, x: Value| {
             let mut v = contrato(i);
@@ -1138,15 +1138,15 @@ pub(super) mod pruebas {
     }
 
     /// Una bolsa real de mentira: cada contrato con su precio, que se mueve a su aire.
-    struct Feria {
-        ahora: AtomicU64,
+    pub(in super::super) struct Feria {
+        pub(in super::super) ahora: AtomicU64,
         /// De cuántas horas fue cada petición de velas.
         pedidas: Mutex<Vec<usize>>,
         roto: Option<usize>,
     }
 
     /// Lo que vale en ese instante.
-    fn precio(i: usize, t: u64) -> f64 {
+    pub(in super::super) fn precio(i: usize, t: u64) -> f64 {
         let h = t as f64 / HORA_MS as f64;
         let x = 0.01 * (h * 0.9).sin() + 0.004 * ((h * (1.1 + 0.37 * i as f64)).sin());
         100.0 * (1.0 + i as f64) * x.exp()
@@ -1203,7 +1203,7 @@ pub(super) mod pruebas {
         }
     }
 
-    fn feria(roto: Option<usize>) -> Feria {
+    pub(in super::super) fn feria(roto: Option<usize>) -> Feria {
         Feria {
             ahora: AtomicU64::new(T + 20_000),
             pedidas: Mutex::default(),

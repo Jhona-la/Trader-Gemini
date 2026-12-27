@@ -68,6 +68,7 @@ mod mapa;
 mod oido;
 mod opciones;
 mod parada;
+pub mod repaso;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -155,7 +156,7 @@ pub struct Configuracion<'a> {
     /// 0,05 a 1,2. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo mismo.
     pub en_uno: Option<f64>,
     pub cada_precio: bool,
-    /// La parte de la cuenta que se puede llevar ese salto, de 0,05 a 0,2. Si no se dice, 0,09.
+    /// La parte de la cuenta que se puede llevar ese salto, de 0,01 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
@@ -238,9 +239,9 @@ impl Configuracion<'_> {
         if self.en_uno.is_some_and(|x| !(0.05..=1.2).contains(&x)) {
             return Err("en un contrato de bolsa se pone de 0,05 a 1,2 veces la cuenta".into());
         }
-        if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.05..=0.2).contains(&x))
+        if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.01..=0.2).contains(&x))
         {
-            return Err("un salto se puede llevar de 0,05 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+            return Err("un salto se puede llevar de 0,01 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
         }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
@@ -4307,7 +4308,10 @@ pub async fn ejecutar(
         println!("BOLSA ENTRE SEMANA, COMO MUCHO {x} DOLARES EN UNO");
     }
     if let Some(x) = ajustes.en_uno {
-        println!("BOLSA EN UNO {x}: cada contrato, lo suyo");
+        println!(
+            "BOLSA EN UNO {x} PIERDE {}: cada contrato, lo suyo",
+            ajustes.pierde
+        );
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
@@ -6502,6 +6506,8 @@ mod pruebas {
             (Some(0.04), None, 7.0, false),
             (Some(1.21), None, 7.0, false),
             (Some(f64::NAN), None, 7.0, false),
+            (Some(0.07), Some(0.011), 7.0, true),
+            (Some(0.07), Some(0.009), 7.0, false),
             (Some(0.56), Some(0.21), 7.0, false),
             (None, Some(0.18), 7.0, false),
         ] {

@@ -1,14 +1,30 @@
 //! Módulo para risk-engine. Cálculo al cierre del día, fuera del envío de órdenes.
 //! Cada rendimiento es neto por unidad de capital de la cartera base (g = 1).
 //! Solo días fuera de muestra ya disponibles, en orden. NaN corta la serie.
+//!
+//! La bolsa cerrada no va por días, sino por cierres: [`mejor_manera`] dice cuánto llevar en cada contrato y cuánta
+//! palanca. El tamaño de una cartera se decide aquí y en ningún otro sitio.
 
 use crate::cramer_lundberg::EstimadorSiniestros;
 use crate::drawdown::{drawdown_de_falsacion, ALFA_FALSACION, FRACCION_KELLY_MAXIMA};
 use crate::ville_e_process::VilleEProcess;
 
-const BLOQUE: usize = 20;
+/// Los días, o los trozos de un cierre, que van juntos.
+pub const BLOQUE: usize = 20;
 const CAMINOS: usize = 20_000;
 const SEMILLA: u64 = 20_261_224;
+/// Un golpe que ningún cierre ha traído se cuenta una vez de cada tantas. En 1.043 fines de semana y fiestas, de 1999 a 2018,
+/// el Nasdaq no bajó un 10 % ninguno: con un 95 % de confianza, pasa menos de tres veces de cada 1.043.
+const UN_GOLPE_CADA: usize = 348;
+/// Los cierres de verdad que pesan tanto como suponer que se cumple la mitad de lo simulado.
+const CREE: f64 = 4.0;
+
+/// Cuántos bloques hay en un año: 18 y cinco días, o 52 cierres.
+#[derive(Clone, Copy, PartialEq)]
+enum Anio {
+    Dias,
+    Cierres,
+}
 
 /// Caída desde pico y probabilidad anual en (0, 1). El margen se expresa en g.
 /// Solo None (archivo ausente) conserva el tamaño anterior, siempre sujeto al margen.
@@ -31,13 +47,77 @@ pub fn multiplicador(
         .min(limite_margen)
 }
 
+/// Una manera de llevar la bolsa cerrada y lo que da en cada cierre, en [`BLOQUE`] trozos iguales de tiempo. `golpe`, lo que
+/// da en un cierre en el que todo cae un 10 % en dos horas: el peor de los que se han probado.
+#[derive(Clone, Copy)]
+pub struct Manera<'a> {
+    pub cierres: &'a [[f64; BLOQUE]],
+    pub golpe: &'a [f64; BLOQUE],
+}
+
+/// De varias maneras, la que más hace crecer la cuenta a la larga, y qué parte de ella usar, de 0 a 1. `cumple`, la parte de
+/// lo que ganan de media esos cierres con la que se cuenta: la da [`lo_que_se_cumple`]. De eso se quita además un error
+/// típico, y los sustos se cuentan enteros. Nunca más de media apuesta de Kelly, ni tanto que al año haya más de un 5 % de
+/// probabilidad de caer `caida_maxima` desde lo más alto. `None` si no se puede defender ninguna.
+pub fn mejor_manera(
+    maneras: &[Manera<'_>],
+    cumple: f64,
+    caida_maxima: f64,
+) -> Option<(usize, f64)> {
+    if !(0.0..=1.0).contains(&cumple) || !(caida_maxima > 0.0 && caida_maxima < 1.0) {
+        return None;
+    }
+    let valora = |m: &Manera<'_>| {
+        // Con uno solo no se sabe cuánto cambia de uno a otro
+        let n = Some(m.cierres.len()).filter(|n| *n > 1)?;
+        let sumas: Vec<f64> = m.cierres.iter().map(|c| c.iter().sum()).collect();
+        let media = sumas.iter().sum::<f64>() / n as f64;
+        let varia = sumas.iter().map(|s| (s - media).powi(2)).sum::<f64>() / (n as f64 - 1.0);
+        let quita = ((1.0 - cumple) * media + (varia / n as f64).sqrt()) / BLOQUE as f64;
+        // Tantas veces cada cierre como hagan falta para que el golpe pese lo suyo
+        let veces = ((UN_GOLPE_CADA + n / 2) / n).max(1);
+        let bloques: Vec<_> = (m.cierres.iter())
+            .flat_map(|c| std::iter::repeat_n(c, veces))
+            .chain([m.golpe])
+            .map(|c| c.map(|r| r - quita))
+            .collect();
+        let peor = bloques.iter().flatten().copied().fold(0.0, f64::min);
+        limitar(
+            &bloques,
+            peor,
+            [caida_maxima, ALFA_FALSACION, 1.0],
+            Anio::Cierres,
+        )
+    };
+    (maneras.iter().enumerate())
+        .filter_map(|(i, m)| valora(m).map(|(g, crece)| (i, g, crece)))
+        .filter(|(_, g, crece)| *g > 0.0 && *crece > 0.0)
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(i, g, _)| (i, g))
+}
+
+/// Qué parte de lo simulado se cumple, de 0 a 1, con lo que dio cada cierre de verdad y lo que da simular ese mismo cierre.
+/// Antes del primero se cuenta con la mitad, y suponerlo pesa como [`CREE`] cierres.
+pub fn lo_que_se_cumple(de_verdad_y_simulado: &[(f64, f64)]) -> f64 {
+    let suma = |f: fn(&(f64, f64)) -> f64| de_verdad_y_simulado.iter().map(f).sum::<f64>();
+    let (juntos, simulado) = (suma(|(r, s)| r * s), suma(|(_, s)| s * s));
+    if de_verdad_y_simulado.is_empty() {
+        return 0.5;
+    }
+    let pesa = CREE * simulado / de_verdad_y_simulado.len() as f64;
+    let cumple = (0.5 * pesa + juntos) / (pesa + simulado);
+    if cumple.is_finite() {
+        cumple.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn elegir(datos: &[f64], caida: f64, prob: f64, margen: f64, incertidumbre: f64) -> Option<f64> {
     if !(caida > 0.0 && caida < 1.0 && prob > 0.0 && prob < 1.0) {
         return None;
     }
-    // Banda unilateral uniforme para el error de Monte Carlo al buscar g.
-    let error_mc = (-ALFA_FALSACION.ln() / (2 * CAMINOS) as f64).sqrt();
-    if prob <= error_mc {
+    if prob <= error_del_sorteo() {
         return None;
     }
     let mut evidencia = VilleEProcess::new(ALFA_FALSACION).ok()?;
@@ -92,14 +172,26 @@ fn elegir(datos: &[f64], caida: f64, prob: f64, margen: f64, incertidumbre: f64)
         .iter()
         .map(|b| std::array::from_fn(|i| b[i] - descuento))
         .collect();
-    let optimo = maximo_log(&bloques)?;
     // También protege un día adverso aislado que no entre en ninguna ventana.
     let peor_dia = peor.min(peor - descuento);
+    let limites = [caida, prob, margen.min(techo_lineal)];
+    limitar(&bloques, peor_dia, limites, Anio::Dias).map(|(g, _)| g)
+}
+
+/// Lo más que se puede poner con esos bloques y lo que crece así la cuenta en cada uno, en logaritmos. Los límites: la caída
+/// desde lo más alto, la probabilidad de verla en un año, y el margen.
+fn limitar(
+    bloques: &[[f64; BLOQUE]],
+    peor_dia: f64,
+    [caida, prob, margen]: [f64; 3],
+    anio: Anio,
+) -> Option<(f64, f64)> {
+    let error_mc = error_del_sorteo();
+    let optimo = maximo_log(bloques)?;
     if peor_dia >= 0.0 {
         return None;
     }
     let techo = margen
-        .min(techo_lineal)
         .min(FRACCION_KELLY_MAXIMA * optimo)
         .min(-1.0 / peor_dia * (1.0 - f64::EPSILON));
     if !techo.is_finite() || techo <= 0.0 {
@@ -107,10 +199,14 @@ fn elegir(datos: &[f64], caida: f64, prob: f64, margen: f64, incertidumbre: f64)
     }
     let admisible = |g: f64| {
         drawdown_de_falsacion(g / optimo, prob) <= caida
-            && frecuencia_de_caida(&bloques, g, caida) + error_mc <= prob
+            && frecuencia_de_caida(bloques, g, caida, anio) + error_mc <= prob
+    };
+    let con = |g: f64| {
+        let crece: f64 = bloques.iter().flatten().map(|r| (g * r).ln_1p()).sum();
+        Some((g, crece / bloques.len() as f64))
     };
     if admisible(techo) {
-        return Some(techo);
+        return con(techo);
     }
     // Para todo intervalo, la suma de log(1+g*r) es cóncava y vale cero en g=0.
     // Cruzar un umbral negativo persiste al aumentar g. Se repiten los sorteos.
@@ -123,7 +219,12 @@ fn elegir(datos: &[f64], caida: f64, prob: f64, margen: f64, incertidumbre: f64)
             alto = g;
         }
     }
-    Some(bajo)
+    con(bajo)
+}
+
+/// Banda unilateral uniforme para el error de Monte Carlo al buscar g.
+fn error_del_sorteo() -> f64 {
+    (-ALFA_FALSACION.ln() / (2 * CAMINOS) as f64).sqrt()
 }
 
 // La búsqueda de optimal_ergodic_fraction está limitada a [0.001, 0.25].
@@ -174,7 +275,7 @@ fn sortear(estado: &mut u64, cantidad: usize) -> usize {
     (((x ^ (x >> 31)) as u128 * cantidad as u128) >> 64) as usize
 }
 
-fn frecuencia_de_caida(bloques: &[[f64; BLOQUE]], g: f64, caida: f64) -> f64 {
+fn frecuencia_de_caida(bloques: &[[f64; BLOQUE]], g: f64, caida: f64, anio: Anio) -> f64 {
     let mut largos = Vec::with_capacity(bloques.len());
     let mut cortos = Vec::with_capacity(4 * bloques.len());
     for bloque in bloques {
@@ -186,14 +287,18 @@ fn frecuencia_de_caida(bloques: &[[f64; BLOQUE]], g: f64, caida: f64) -> f64 {
         cortos.extend(cambios.as_chunks::<5>().0.iter().map(|c| resumir(c)));
     }
     let umbral = -(-caida).ln_1p();
+    let caben = match anio {
+        Anio::Dias => 18,
+        Anio::Cierres => 52,
+    };
     let mut estado = SEMILLA;
     let mut casos = 0_usize;
     for _ in 0..CAMINOS {
         let mut distancia = 0.0_f64;
         let mut cruzo = false;
-        for j in 0..19 {
+        for j in 0..caben + usize::from(anio == Anio::Dias) {
             let i = sortear(&mut estado, cortos.len());
-            let b = if j == 18 { cortos[i] } else { largos[i / 4] };
+            let b = if j == caben { cortos[i] } else { largos[i / 4] };
             cruzo |= b.caida >= umbral || distancia - b.valle >= umbral;
             distancia = distancia.max(b.pico) - b.total;
         }
@@ -320,8 +425,107 @@ mod pruebas {
         bloque[5] = 0.5;
         bloque[19] = -0.12;
         // Cada bloque aislado cae 12 %, dos seguidos caen 22,56 % desde el pico.
-        assert_eq!(frecuencia_de_caida(&[bloque], 1.0, 0.20), 1.0);
-        assert_eq!(frecuencia_de_caida(&[bloque], 1.0, 0.23), 0.0);
+        let cae = |caida| frecuencia_de_caida(&[bloque], 1.0, caida, Anio::Dias);
+        assert_eq!((cae(0.20), cae(0.23)), (1.0, 0.0));
+        // En un año caben 18 bloques de días y cinco más, o 52 cierres: a uno malo de cada cien, 17 años de cada cien o 41
+        let mut bloques = [[0.0; BLOQUE]; 100];
+        bloques[3][0] = -0.5;
+        let cae = |anio| frecuencia_de_caida(&bloques, 1.0, 0.4, anio);
+        assert!((cae(Anio::Dias) - 0.168).abs() < 0.01);
+        assert!((cae(Anio::Cierres) - 0.407).abs() < 0.01);
+    }
+
+    /// Treinta y un cierres que ganan de media `media`, unos más y otros menos, y que bajan `baja` a mitad de camino.
+    fn cierres(media: f64, varia: f64, baja: f64) -> Vec<[f64; BLOQUE]> {
+        let uno = |k: usize| {
+            let gana = media + varia * ((k * 7 % 31) as f64 - 15.0) / 9.0;
+            let mut c = [(gana + baja) / BLOQUE as f64; BLOQUE];
+            c[9] -= baja;
+            c
+        };
+        (0..31).map(uno).collect()
+    }
+
+    fn golpe(quita: f64) -> [f64; BLOQUE] {
+        let mut c = [0.0; BLOQUE];
+        c[7] = -quita;
+        c
+    }
+
+    /// Lo que elige entre varias maneras, cada una con sus cierres y lo que quita el golpe.
+    fn elige(
+        maneras: &[(Vec<[f64; BLOQUE]>, f64)],
+        cumple: f64,
+        caida: f64,
+    ) -> Option<(usize, f64)> {
+        let golpes: Vec<_> = maneras.iter().map(|(_, quita)| golpe(*quita)).collect();
+        let maneras: Vec<_> = (maneras.iter().zip(&golpes))
+            .map(|((cierres, _), golpe)| Manera { cierres, golpe })
+            .collect();
+        mejor_manera(&maneras, cumple, caida)
+    }
+
+    /// El caso que debe fallar: como ningún cierre ha perdido, no saber qué hacer y no poner nada.
+    #[test]
+    fn con_cierres_que_nunca_han_perdido_tambien_decide() {
+        let ganan = cierres(0.2, 0.04, 0.02);
+        assert!(ganan.iter().all(|c| c.iter().sum::<f64>() > 0.0));
+        // Como si fueran días no se atreve: sin una racha mala no sabe medir la ruina
+        let dias: Vec<_> = (ganan.iter())
+            .flat_map(|c| c.iter().copied().chain([f64::NAN]))
+            .collect();
+        assert_eq!(multiplicador(Some(&dias), 0.6, 0.05, 1.0), 0.0);
+        assert_eq!(elige(&[(ganan, 0.2)], 0.5, 0.6), Some((0, 1.0)));
+        assert_eq!(elige(&[], 0.5, 0.6), None);
+        assert_eq!(elige(&[(Vec::new(), 0.2)], 0.5, 0.6), None);
+    }
+
+    /// El caso que debe fallar: elegir siempre la misma y con todo, se cumpla lo que se cumpla.
+    #[test]
+    fn cuanto_menos_se_cumple_menos_arriesga() {
+        // La primera gana la mitad que la segunda y se mueve una cuarta parte
+        let maneras = [
+            (cierres(0.12, 0.02, 0.01), 0.1),
+            (cierres(0.24, 0.08, 0.04), 0.3),
+        ];
+        let se_mueve = [0.02, 0.08];
+        let pone = |cumple| elige(&maneras, cumple, 0.6).map_or(0.0, |(i, g)| g * se_mueve[i]);
+        let pone: Vec<_> = (0..=20).map(|k| pone(k as f64 / 20.0)).collect();
+        assert!(pone.is_sorted(), "{pone:?}");
+        assert_eq!((pone[0], pone[20]), (0.0, 0.08));
+        // Con poco, la tranquila
+        assert!(pone.iter().any(|x| *x > 0.0 && *x <= 0.02), "{pone:?}");
+        for mal in [f64::NAN, -0.1, 1.1] {
+            assert_eq!(elige(&maneras, mal, 0.6), None);
+            assert_eq!(elige(&maneras, 0.5, mal), None);
+        }
+    }
+
+    /// El caso que debe fallar: creerse la mejor en los cierres vistos, aunque un golpe la deje en nada.
+    #[test]
+    fn el_golpe_que_no_ha_pasado_tambien_cuenta() {
+        let con = |mucho| {
+            let fuerte = (cierres(0.21, 0.04, 0.03), mucho);
+            elige(&[fuerte, (cierres(0.2, 0.04, 0.03), 0.1)], 0.5, 0.6)
+        };
+        assert_eq!((con(0.1), con(0.95)), (Some((0, 1.0)), Some((1, 1.0))));
+        // Una vez cada 348 cierres pasa más de un 5 % de los años: ese día tampoco se puede perder más de lo que se acepta
+        let sola = [(cierres(0.2, 0.04, 0.03), 0.5)];
+        let pone = |caida| elige(&sola, 0.5, caida).unwrap().1;
+        assert!((0.4..0.62).contains(&pone(0.3)) && (0.9..1.0).contains(&pone(0.7)));
+    }
+
+    #[test]
+    fn lo_que_se_cumple_empieza_en_la_mitad_y_lo_dicen_los_cierres() {
+        let cumple = |real, veces| lo_que_se_cumple(&vec![(real, 0.2); veces]);
+        // Cuatro cierres que dan lo simulado pesan como la suposición
+        for (real, veces, da) in [(0.2, 0, 0.5), (0.2, 4, 0.75), (0.1, 4, 0.5), (0.0, 4, 0.25)] {
+            assert!((cumple(real, veces) - da).abs() < 1e-12, "{real} {veces}");
+        }
+        assert_eq!((cumple(-0.3, 4), cumple(0.9, 40)), (0.0, 1.0));
+        // Un dato roto no es permiso para apostar
+        assert_eq!(cumple(f64::NAN, 1), 0.0);
+        assert_eq!(lo_que_se_cumple(&[(0.1, 0.0)]), 0.0);
     }
 
     #[test]

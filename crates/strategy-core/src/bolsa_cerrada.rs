@@ -222,6 +222,7 @@ fn inversa(mut a: Vec<f64>, n: usize) -> Vec<f64> {
 }
 
 /// Un contrato que cuenta.
+#[derive(Clone)]
 pub(crate) struct Contado {
     pub(crate) i: usize,
     /// Lo que se mueve en una hora.
@@ -308,6 +309,7 @@ pub(crate) fn con_tope(salida: &mut [f64], entran: &[usize], lleva: &[f64], cont
 }
 
 /// Un cierre de la bolsa tal como está al acabar una vela.
+#[derive(Clone)]
 pub struct Foto {
     series: usize,
     contratos: Vec<Contado>,
@@ -320,6 +322,9 @@ pub struct Foto {
     /// Cuándo cerró la bolsa y cuándo vuelve.
     cerro: u64,
     vuelve: u64,
+    /// Lo que da [`Foto::por_volver`], si ya está calculado: quien prueba muchas maneras de repartir con lo mismo no lo
+    /// repite.
+    pub dicho: Option<Vec<f64>>,
 }
 
 /// Con qué se reparte cuando cada contrato lleva lo suyo, y no todos lo mismo.
@@ -402,6 +407,7 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
         vuelve: (2..)
             .map(|h| vela_ms + h * HORA_MS)
             .find(|ms| !cerrada(*ms))?,
+        dicho: None,
     })
 }
 
@@ -548,9 +554,12 @@ impl Foto {
         Some(self.contratos.iter().enumerate().map(de_uno).collect())
     }
 
-    /// Lo que cada uno tiene por devolver, en la escala del ruido: arriba, va a bajar. Con la fórmula, lo que se ha
-    /// apartado.
-    fn por_volver(&self, vistos: &[Vistos], sabe: Option<&Aprendido>) -> Option<Vec<f64>> {
+    /// Lo que cada uno de los que cuentan tiene por devolver, en la escala del ruido: arriba, va a bajar. Con la fórmula, lo
+    /// que se ha apartado.
+    pub fn por_volver(&self, vistos: &[Vistos], sabe: Option<&Aprendido>) -> Option<Vec<f64>> {
+        if self.dicho.is_some() {
+            return self.dicho.clone();
+        }
         Some(match sabe {
             Some(sabe) => (self.medidas(vistos)?.iter())
                 .map(|x| sabe.bosque.nota(x))
@@ -633,6 +642,13 @@ impl Foto {
     /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
     pub fn topes(&self, reparto: &Reparto) -> Vec<f64> {
         reparto.topes(self.series, &self.contratos)
+    }
+
+    /// Lo que se mueve cada contrato cuando la media de todos se mueve uno. `NaN` en los que no cuentan.
+    pub fn con_todos(&self) -> Vec<f64> {
+        let mut mueve = vec![f64::NAN; self.series];
+        (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
+        mueve
     }
 
     /// Como [`Foto::pesos`], pero cada contrato lleva lo suyo: hasta su tope el que más se espera que gane, después el
