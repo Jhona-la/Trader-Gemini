@@ -400,9 +400,9 @@ fn demo_tel_trade_fee() {
     ]);
     let linea = demo_tel!(
         STREAM,
-        "update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, update.commission, fee_asset, o.is_maker",
-        "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={:.8} fee_asset={} is_maker={} alcance=ENTRADA",
-        1_763_000_000_124u64, "VETUSDT", "cS_x1", 42u64, 0.00203904f64, "USDT", false
+        "update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, cargo, fee_asset, o.is_maker, alcance",
+        "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={} fee_asset={} is_maker={} alcance={}",
+        1_763_000_000_124u64, "VETUSDT", "cS_x1", 42u64, "0.00203904", "USDT", false, "ENTRADA"
     );
     let v = casa(
         &linea,
@@ -422,9 +422,9 @@ fn demo_tel_trade_fee() {
     // Ausencia explicita: tambien casa (palabra AUSENTE), y el valor no es el clientOrderId.
     let ausente = demo_tel!(
         STREAM,
-        "update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, update.commission, fee_asset, o.is_maker",
-        "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={:.8} fee_asset={} is_maker={} alcance=ENTRADA",
-        1u64, "VETUSDT", "cS_x1", "AUSENTE", 0.0f64, "AUSENTE", false
+        "update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, cargo, fee_asset, o.is_maker, alcance",
+        "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={} fee_asset={} is_maker={} alcance={}",
+        1u64, "VETUSDT", "cS_x1", "AUSENTE", "0.00000000", "AUSENTE", false, "ENTRADA"
     );
     let v = casa(
         &ausente,
@@ -640,21 +640,23 @@ fn demo_tel_decision_mid() {
 
 #[test]
 fn demo_tel_trade_close() {
-    // Una vez por cierre, tras el CLOSE TRACE y antes de la comision de salida.
+    // La estimación sólo se publica cuando se ha cerrado la ranura.
     orden(
         NUCLEO,
         &[
             "for (slot_idx, pos) in coin.positions.slots().into_iter().enumerate() {",
             "let is_long = pos.is_long.load(Ordering::Relaxed);",
             "🚪 [CLOSE TRACE]",
-            "DEMO_TEL event=TRADE_CLOSE",
             "let Some(close_fee) = self.reality",
+            "pos.close_with_fee()",
+            "pruebas.admitir(",
+            "DEMO_TEL event=TRADE_CLOSE",
         ],
     );
     let linea = demo_tel!(
         NUCLEO,
-        "event_time_ms, self.diag_close_total, sym, slot_idx, if is_long { \"LONG\" } else { \"SHORT\" }, entry, exit_price, gross_pnl, reason",
-        "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={}",
+        "event_time_ms, id, sym, slot_idx, if is_long { \"LONG\" } else { \"SHORT\" }, closed_entry, exit_price, gross_pnl, reason",
+        "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={} origen=PRUEBA",
         1_763_000_000_000u64, 3u64, "BTCUSDT", 0usize, "SHORT", 100.0f64, 101.0f64, -0.5f64, "SL"
     );
     let v = casa(
@@ -670,9 +672,50 @@ fn demo_tel_trade_close() {
             ("exit_price", C::Num),
             ("gross_pnl", C::Sig),
             ("reason", C::NoEsp),
+            ("origen", C::Lit("PRUEBA")),
         ],
     );
     assert_eq!(v[7], "-0.500000");
+}
+
+#[test]
+fn f2_espera_el_aplanado_antes_del_resumen_y_del_recibo() {
+    let ejecutor = include_str!("../crates/execution-engine/src/executor.rs");
+    orden(
+        ejecutor,
+        &[
+            "let coid_ws = uuid::Uuid::now_v7()",
+            "self.vincular_aplanado(&coid_ws, p)",
+            "let coid_rest = uuid::Uuid::now_v7()",
+            "self.vincular_aplanado(&coid_rest, p)",
+            "let coid_retry = uuid::Uuid::now_v7()",
+            "self.vincular_aplanado(&coid_retry, p)",
+            "REENVIO_APLANADO.scope(f, reenvio).await",
+            "REENVIO_APLANADO.try_with",
+        ],
+    );
+    orden(
+        HOST,
+        &[
+            "let aplanadas_antes = registro_final.resumen_ejecuciones()",
+            "oms_session.aplanar_y_confirmar_apagado(",
+            "let meta = conteos.map(|(_, n)| aplanadas_antes.saturating_add(n))",
+            "resumen_al_apagar(&registro_final, meta, plazo)",
+            "telemetry_server::telemetry_log!(\"{resumen_final}\")",
+            "linea_recibo_apagado(&recibo, conteos, epoch_ms_host())",
+        ],
+    );
+    orden(
+        STREAM,
+        &[
+            "apply_trade_update_for_accounting(&update, now)",
+            "precio_aplanado(&update)",
+            "DEMO_TEL event=TRADE_FEE",
+            "DEMO_TEL event=TRADE_CLOSE",
+            "origen=REAL",
+            "sumar_ejecucion(",
+        ],
+    );
 }
 
 // 9. AUDIT_SUMMARY ---------------------------------------------------------------------------
@@ -977,14 +1020,14 @@ fn demo_tel_immune_trigger() {
     );
 }
 
-/// Las once lineas mas el testigo ORDER_RESULT (T2) y CARTERA_UPDATE (CARTERA-3b, F1 sombra), y ninguna otra.
+/// Las once lineas mas el testigo ORDER_RESULT (T2) y CARTERA_UPDATE. TRADE_CLOSE tiene dos orígenes.
 #[test]
 fn demo_tel_son_once_lineas() {
     let n: usize = [HOST, STREAM, NUCLEO, DEMO_TEL_MOD]
         .iter()
         .map(|s| texto(s).matches("\"DEMO_TEL event=").count())
         .sum();
-    assert_eq!(n, 13);
+    assert_eq!(n, 14);
     let eventos = [
         "ORDER_SEND",
         "FILL",
@@ -1005,7 +1048,7 @@ fn demo_tel_son_once_lineas() {
             .iter()
             .map(|s| texto(s).matches(&format!("\"DEMO_TEL event={ev} ")).count())
             .sum();
-        assert_eq!(k, 1, "{ev}");
+        assert_eq!(k, if ev == "TRADE_CLOSE" { 2 } else { 1 }, "{ev}");
     }
 }
 

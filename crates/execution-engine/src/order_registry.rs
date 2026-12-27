@@ -10,6 +10,7 @@
 //!          solo en el camino de ejecución (decenas de ops/seg máx).
 
 use crate::order_types::{FillReport, OrderAck};
+use crate::PositionRiskEntry;
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::RwLock;
 
@@ -243,8 +244,20 @@ tokio::task_local! {
     /// Sólo durante el despacho del cierre del núcleo y sus reintentos.
     pub static CIERRE_LOCAL: Option<crate::trade_accounting::EntradaCierre>;
 }
+/// Sólo ejecuciones nuevas del stream de esta cuenta. No altera las reservas ni alimenta a Kelly.
+#[derive(Clone, Copy, Default)]
+pub struct ResumenEjecuciones {
+    pub bruto: f64,
+    pub comisiones: f64,
+    pub aplanadas: usize,
+}
+
+type Aplanado = (std::time::Instant, PositionRiskEntry, Option<usize>, f64);
+
 #[derive(Default)]
 struct RegistryState {
+    resumen: ResumenEjecuciones,
+    aplanados: HashMap<String, Aplanado>,
     by_client: HashMap<String, TrackedOrder>,
     // Clave Binance → cliente para la purga y si ya llegó precio por WS.
     ws_trades: HashMap<(String, u64, u64), (String, bool)>,
@@ -276,6 +289,45 @@ impl OrderRegistry {
             orders: RwLock::new(RegistryState::default()),
             observador_de_intencion: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Sólo vincula el UUID con la pierna leída. No crea una orden activa ni acredita un fill.
+    pub fn vincular_aplanado(&self, id: &str, p: &PositionRiskEntry, ranura: Option<usize>) {
+        let mut mapa = self.orders.write().unwrap_or_else(|e| e.into_inner());
+        let dato = (std::time::Instant::now(), p.clone(), ranura, 0.0);
+        mapa.aplanados.insert(id.to_owned(), dato);
+    }
+
+    pub(crate) fn precio_aplanado(&self, u: &TradeUpdate) -> Option<(f64, Option<usize>, bool)> {
+        let mut mapa = self.orders.write().unwrap_or_else(|e| e.into_inner());
+        let terminal = mapa.by_client.get(&u.client_order_id)?.status == OrderStatus::Filled;
+        let (_, p, ranura, vista) = mapa.aplanados.get_mut(&u.client_order_id)?;
+        (p.symbol == u.symbol
+            && u.order_type == "MARKET"
+            && u.side == if p.is_long() { "SELL" } else { "BUY" }
+            && (u.position_side == "BOTH"
+                || u.position_side == if p.is_long() { "LONG" } else { "SHORT" })
+            && u.orig_qty > 0.0
+            && u.orig_qty <= p.position_amt.abs()
+            && u.last_filled_qty <= u.cumulative_filled_qty
+            && u.cumulative_filled_qty <= u.orig_qty)
+            .then(|| {
+                *vista += u.last_filled_qty;
+                let completa = (*vista - u.orig_qty).abs() <= u.orig_qty * 1e-12;
+                (p.entry_price, *ranura, completa && terminal)
+            })
+    }
+
+    pub(crate) fn sumar_ejecucion(&self, bruto: f64, comision: Option<f64>, aplanada: bool) {
+        let mut mapa = self.orders.write().unwrap_or_else(|e| e.into_inner());
+        mapa.resumen.bruto += bruto;
+        mapa.resumen.comisiones += comision.unwrap_or(f64::NAN);
+        mapa.resumen.aplanadas += usize::from(aplanada);
+    }
+
+    pub fn resumen_ejecuciones(&self) -> ResumenEjecuciones {
+        let mapa = self.orders.read().unwrap_or_else(|e| e.into_inner());
+        mapa.resumen
     }
 
     /// V4J: fija el observador de intenciones (solo el primero vale; ver el campo).
@@ -757,7 +809,10 @@ impl OrderRegistry {
             marcas_terminales,
             entradas_cierre,
             paredes,
+            aplanados,
+            ..
         } = &mut *map;
+        aplanados.retain(|_, (t, ..)| t.elapsed().as_secs() < 3600);
         let before = by_client.len();
         by_client.retain(|_, o| o.status.is_active() || o.updated_ms >= cutoff_timestamp_ms);
         ws_trades.retain(|_, (cliente, _)| by_client.contains_key(cliente));
@@ -809,6 +864,57 @@ impl OrderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f2_un_aplanado_exige_orden_lado_y_suma_de_parciales() {
+        let registro = OrderRegistry::new();
+        let posicion = PositionRiskEntry {
+            symbol: "VETUSDT".into(),
+            position_side: "SHORT".into(),
+            position_amt: -1187.0,
+            entry_price: 0.004311,
+            ..Default::default()
+        };
+        let mut actualizacion = TradeUpdate {
+            client_order_id: "ajena".into(),
+            symbol: posicion.symbol.clone(),
+            side: "BUY".into(),
+            position_side: "SHORT".into(),
+            order_type: "MARKET".into(),
+            execution_type: "TRADE".into(),
+            order_id: 123,
+            status: OrderStatus::Filled,
+            orig_qty: 1187.0,
+            cumulative_filled_qty: 1187.0,
+            last_filled_qty: 187.0,
+            last_filled_price: 0.004259,
+            avg_price: 0.004259,
+            commission: 0.0003,
+            commission_asset: "USDT".into(),
+            trade_id: 2,
+            trade_time_ms: 3,
+        };
+        registro.vincular_aplanado("propia", &posicion, Some(0));
+        assert_eq!(registro.precio_aplanado(&actualizacion), None);
+        actualizacion.client_order_id = "propia".into();
+        registro.apply_trade_update(&actualizacion, 3);
+        actualizacion.side = "SELL".into();
+        assert_eq!(registro.precio_aplanado(&actualizacion), None);
+        actualizacion.side = "BUY".into();
+        assert_eq!(
+            registro.precio_aplanado(&actualizacion),
+            Some((0.004311, Some(0), false))
+        );
+        actualizacion.trade_id = 1;
+        actualizacion.last_filled_qty = 1000.0;
+        actualizacion.cumulative_filled_qty = 1000.0;
+        actualizacion.status = OrderStatus::PartiallyFilled;
+        registro.apply_trade_update(&actualizacion, 4);
+        assert_eq!(
+            registro.precio_aplanado(&actualizacion),
+            Some((0.004311, Some(0), true))
+        );
+    }
 
     /// CL-39b: el rechazo firme cierra sólo una intención local pura; la
     /// purga de terminales la retira después.

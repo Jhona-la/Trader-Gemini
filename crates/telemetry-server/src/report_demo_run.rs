@@ -595,6 +595,8 @@ fn admite_ausencia(tipo: &str, campo: &str) -> bool {
     matches!(
         (tipo, campo),
         ("TRADE_FEE", "trade_id")
+            | ("TRADE_FEE", "fee")
+            | ("TRADE_CLOSE", "slot")
             | ("TRADE_FEE", "fee_asset")
             | ("FUNDING", "tran_id")
             | ("FUNDING", "cobertura")
@@ -627,16 +629,20 @@ fn entero(v: &str) -> bool {
 }
 
 /// Valida un DEMO_TEL contra su esquema. `Ok(None)` = tipo desconocido.
-fn validar_tel(
-    tipo: &str,
-    cuerpo: &[&str],
-) -> Result<Option<BTreeMap<String, String>>, String> {
+fn validar_tel(tipo: &str, cuerpo: &[&str]) -> Result<Option<BTreeMap<String, String>>, String> {
     let Some((requeridos, con_espacios)) = esquema_tel(tipo) else {
         return Ok(None);
     };
     let mut campos: BTreeMap<String, String> = BTreeMap::new();
     let mut ultimo: Option<String> = None;
-    for tok in cuerpo {
+    for (i, tok) in cuerpo.iter().enumerate() {
+        if tipo == "TRADE_CLOSE"
+            && i + 1 == cuerpo.len()
+            && matches!(*tok, "origen=REAL" | "origen=PRUEBA")
+        {
+            campos.insert("origen".into(), tok["origen=".len()..].into());
+            continue;
+        }
         match tok.find('=') {
             Some(eq) if requeridos.contains(&&tok[..eq]) => {
                 let k = &tok[..eq];
@@ -2252,4 +2258,20 @@ DEMO FILL   symbol=BCHUSDT trade_id=a3b-c1 price=0.012345
         let bloque = render_cartera_multi_activo(&[lec]);
         assert!(bloque.contains("(sin eventos CARTERA_UPDATE)"), "{bloque}");
     }
+}
+
+#[test]
+fn f2_lee_el_cierre_antiguo_y_solo_acepta_origen_valido_al_final() {
+    let antigua = "ts=1 close_id=2 symbol=VETUSDT slot=0 dir=SHORT entry_price=0.004311 exit_price=0.004259 gross_pnl=0.061724 reason=FLATTEN";
+    let leer = |s: &str| validar_tel("TRADE_CLOSE", &s.split_whitespace().collect::<Vec<_>>());
+    assert!(leer(antigua).unwrap().is_some());
+    for origen in ["PRUEBA", "REAL"] {
+        let campos = leer(&format!("{antigua} origen={origen}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(campos["origen"], origen);
+    }
+    assert!(leer(&format!("origen=REAL {antigua}")).is_err());
+    assert!(leer(&format!("{antigua} origen=PRUEBA origen=REAL")).is_err());
+    assert!(leer(&format!("{antigua} origen=RE")).is_err());
 }

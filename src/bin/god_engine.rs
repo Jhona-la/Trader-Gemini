@@ -14,7 +14,9 @@ use quantum_engine::cinta_bot::{EventoControl, Grabador};
 
 use execution_engine::executor::{ActivePosition, ExecutionProvider};
 mod cartera_f1_control;
+use execution_engine::OrderRegistry;
 use redb::{Database, ReadableTable, TableDefinition};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 const CAPITAL_TABLE: TableDefinition<u32, f64> = TableDefinition::new("capital_state");
@@ -1050,6 +1052,27 @@ fn aplicar_arranque_pico(
     (ilegible, marca_pendiente)
 }
 
+// F2 puede cambiar de directorio de trabajo. Toda la familia del día viaja junta.
+fn ruta_diaria_f2(cuenta: u64, local: &Path, datos: &Path) -> std::io::Result<PathBuf> {
+    let archivo = Path::new("demo").join(FaseCartera::F2.archivo_diario(cuenta));
+    let anterior = local.join(&archivo);
+    let comun = datos.join(archivo);
+    let existe = |ruta: &Path| {
+        ["txt", "tmp", "generacion", "cierre"]
+            .iter()
+            .any(|ext| ruta.with_extension(ext).try_exists().unwrap_or(true))
+    };
+    if datos.is_absolute() {
+        if !existe(&anterior) {
+            return Ok(comun);
+        }
+        if existe(&comun) && local.canonicalize()? != datos.canonicalize()? {
+            return Err(std::io::Error::other("F2: dos diarios de la misma cuenta"));
+        }
+    }
+    Ok(anterior)
+}
+
 fn ruta_pico_del_host(nombre: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(quantum_arena::paths::env_data_path(nombre))
 }
@@ -1787,6 +1810,18 @@ fn pedir_evidencia_si_espera(
     }
 }
 
+fn capital_para_entradas(arena: &quantum_arena::GlobalArena, fase: FaseCartera) -> f64 {
+    if fase == FaseCartera::F2 {
+        return arena.unified_capital.load(Ordering::Acquire);
+    }
+    let margen: f64 = arena
+        .coins
+        .iter()
+        .map(|c| c.positions.total_margin_used())
+        .sum();
+    (arena.unified_capital.load(Ordering::Relaxed) - margen).max(0.0)
+}
+
 /// CORR-T1 (N1 CODEX2, T1): veto previo al envío de una entrada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VetoPrevioAlEnvio {
@@ -1894,6 +1929,29 @@ fn linea_recibo_apagado(
         ts, cerradas, canceladas
     );
     Some(linea)
+}
+
+// El último informe periódico es anterior al aplanado. Un ACK no prueba ni el precio ni el cargo.
+fn resumen_al_apagar(registro: &OrderRegistry, meta: Option<usize>, plazo: Duration) -> String {
+    let inicio = Instant::now();
+    let plazo = plazo.min(execution_engine::fuente_fills::TOPE_DRENE);
+    let mut saldo = registro.resumen_ejecuciones();
+    while meta.is_some_and(|n| saldo.aplanadas < n) && inicio.elapsed() < plazo {
+        std::thread::sleep(Duration::from_millis(10));
+        saldo = registro.resumen_ejecuciones();
+    }
+    if meta.is_none_or(|n| saldo.aplanadas < n) {
+        saldo.bruto = f64::NAN;
+        saldo.comisiones = f64::NAN;
+    }
+    let neto = saldo.bruto - saldo.comisiones;
+    telemetry_server::profiler::update_financials_atomic(saldo.bruto, neto, f64::NAN, f64::NAN);
+    let mostrar = |v: f64| match v.is_finite() {
+        true => format!("{v:.8}"),
+        false => "N/D".into(),
+    };
+    let [bruto, neto, cargos] = [saldo.bruto, neto, saldo.comisiones].map(mostrar);
+    format!("[SHUTDOWN] Gross PnL: {bruto} | Net PnL: {neto} | Fees: {cargos}")
 }
 
 type Ejecuciones = std::collections::HashSet<(String, u64, u64)>;
@@ -3757,10 +3815,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // base y latch). La guarda veta aperturas en la entrada del OMS y en la frontera del POST.
     let guarda_por_unidad: Option<Arc<quantum_engine::host_oms::GuardaDiariaHost>> =
         if fase_cartera == FaseCartera::F2 {
-            let ruta = std::path::PathBuf::from(quantum_arena::paths::env_data_path_for(
-                contexto_arranque.es_demo_testnet(),
-                &fase_cartera.archivo_diario(cuenta_de_arranque),
-            ));
+            let raiz = quantum_arena::paths::data_root();
+            let ruta = ruta_diaria_f2(cuenta_de_arranque, Path::new("data"), Path::new(&raiz))?;
             Some(Arc::new(
                 quantum_engine::host_oms::GuardaDiariaHost::recuperar_cartera(
                     cuenta_de_arranque,
@@ -8188,6 +8244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // --------------------------------
 
         let mut shadow_forest = evolution_engine::random_forest::ShadowForest::new(initial_capital, initial_genome.clone(), 10);
+        let pruebas = Arc::new(god_engine_core::CierresDePrueba::default());
+        for motor in shadow_forest.engines.iter_mut().chain(std::iter::once(&mut engine_real)) {
+            motor.cierres_de_prueba = Some(Arc::clone(&pruebas));
+        }
         // CL-40: los universos del bosque evalúan SU genoma (no adoptan el
         // activo por su cuenta); se anota la generación de la que se
         // plantaron (si el almacén trae ya otro genoma, se replanta).
@@ -9883,19 +9943,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         !contra
                     });
 
-                    // F5.1 & BUG-598: Margen libre real = equity - margen total retenido en posiciones vivas
-                    let total_margin_used: f64 = engine_real.arena.coins.iter().map(|c| {
-                        c.positions.total_margin_used()
-                    }).sum();
-                    let cap_now = (engine_real.arena.unified_capital.load(Ordering::Relaxed) - total_margin_used).max(0.0);
-                    let cap_now = if fase_cartera == FaseCartera::F2 {
-                        engine_real.arena.unified_capital.load(Ordering::Acquire)
-                    } else {
-                        cap_now
-                    };
+                    // Una sola lectura para todo el lote, incluso si se cancela su primera reserva.
+                    let capital_lote = std::cell::LazyCell::new(|| {
+                        capital_para_entradas(&engine_real.arena, fase_cartera)
+                    });
                     let mut prepared_entries = Vec::with_capacity(entry_orders.len());
 
                     for reserved_entry in &entry_orders {
+                        let cap_now = *capital_lote;
                         let (is_long, entry_price, _qty, core_tp, core_sl) = reserved_entry.order;
                         let entry_reservation = &reserved_entry.reservation;
                         let mut order_tp_price = 0.0;
@@ -11236,6 +11291,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // El aplanado se intenta siempre: salir sin intentarlo deja la posicion abierta sin
             // proceso que la vigile. Un cierre que coincida con el del inmune no invierte (reduceOnly,
             // o positionSide en hedge). Sin quietud no acredita: el recibo ya lleva su error.
+            let registro_final = oms_session.snapshot_token().executor().registry();
+            let aplanadas_antes = registro_final.resumen_ejecuciones().aplanadas;
             let conteos = recibo
                 .registrar(
                     "aplanado verificado",
@@ -11293,6 +11350,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if confirmacion_pico == Some(false) {
                     telemetry_server::telemetry_log!("[SHUTDOWN] Sin pico valido en la corrida, no se guardo.");
                 }
+            }
+            if privada {
+                let meta = conteos.map(|(_, n)| aplanadas_antes.saturating_add(n));
+                let resumen_final = resumen_al_apagar(&registro_final, meta, plazo);
+                telemetry_server::telemetry_log!("{resumen_final}");
             }
             let _ = recibo.registrar("guardar envolvente Kelly", persist_kelly_envelope(&risk_envelope, &cierres));
             recibo.confirmar("drenar diario de posicion", drenar_diario_de_posicion());
@@ -12602,6 +12664,259 @@ mod tests {
     use super::*;
     use quantum_arena::temporal_spectrum::{TAU_ANCHOR_FAST_MS, TAU_ANCHOR_SLOW_MS};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn f2_apagado_suma_la_salida_y_ambas_comisiones_una_vez() {
+        // Aísla los diarios del streamer y captura las líneas emitidas de verdad.
+        const MARCA: &str = "F2_PRUEBA_APAGADO_AISLADA";
+        if std::env::var_os(MARCA).is_none() {
+            let dir = std::env::temp_dir().join(format!(
+                "f2-flujo-{}-{}",
+                std::process::id(),
+                epoch_ms_host()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let hijo = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--nocapture",
+                    "--test-threads=1",
+                    "f2_apagado_suma_la_salida_y_ambas_comisiones_una_vez",
+                ])
+                .env(MARCA, "1")
+                .env("TGM_DATA_DIR", &dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                hijo.status.success(),
+                "{}",
+                String::from_utf8_lossy(&hijo.stderr)
+            );
+            let log = String::from_utf8(hijo.stdout).unwrap();
+            assert_eq!(log.matches("event=TRADE_FEE ").count(), 4, "{log}");
+            assert_eq!(log.matches("alcance=SALIDA").count(), 1, "{log}");
+            assert_eq!(log.matches("event=TRADE_CLOSE ").count(), 1, "{log}");
+            assert!(
+                log.contains("gross_pnl=0.061724 reason=FLATTEN origen=REAL"),
+                "{log}"
+            );
+            return;
+        }
+        use execution_engine::{client::BinanceClient, user_data_stream::UserDataStreamer};
+        let registro = Arc::new(execution_engine::OrderRegistry::new());
+        let flujo =
+            UserDataStreamer::new(BinanceClient::new(String::new(), true), registro.clone());
+        let entrada = "cS_prueba_f2";
+        registro.register_intent(entrada, "VETUSDT", "SELL", "SHORT", "LIMIT", 1187.0, 1);
+        let enviar =
+            |cliente: &str, id: u64, cantidad: u64, acumulada: u64, cargo: &str, activo: &str| {
+                let venta = cliente == entrada;
+                let evento = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":id,"o":{
+                    "s":"VETUSDT","c":cliente,"ps":"SHORT","q":"1187","x":"TRADE",
+                    "i":if venta { 41 } else { 42 }, "t":id, "T":id,
+                    "o":if venta { "LIMIT" } else { "MARKET" },
+                    "S":if venta { "SELL" } else { "BUY" },
+                    "X":if acumulada == 1187 { "FILLED" } else { "PARTIALLY_FILLED" },
+                    "l":cantidad.to_string(), "z":acumulada.to_string(),
+                    "L":if venta { "0.004311" } else { "0.004259" }, "n":cargo,"N":activo
+                }});
+                flujo.dispatch(evento.to_string().as_bytes());
+            };
+        enviar(entrada, 1, 3, 3, "0", "BNB");
+        enviar(entrada, 2, 1162, 1165, "0.00200375", "USDT");
+        enviar(entrada, 3, 22, 1187, "0.00003793", "USDT");
+        let antes = registro.resumen_ejecuciones().aplanadas;
+        let salida = "0000000000007000a000000000000001";
+        registro.vincular_aplanado(
+            salida,
+            &execution_engine::PositionRiskEntry {
+                symbol: "VETUSDT".into(),
+                position_side: "SHORT".into(),
+                position_amt: -1187.0,
+                entry_price: 0.004311,
+                ..Default::default()
+            },
+            Some(0),
+        );
+        let sin_fill = resumen_al_apagar(&registro, Some(antes + 1), Duration::ZERO);
+        assert!(sin_fill.contains("Gross PnL: N/D"), "{sin_fill}");
+        // Cargo de salida sintético. El registro histórico no permite conocerlo.
+        for _ in 0..2 {
+            enviar(salida, 4, 1187, 1187, "0.00200000", "USDT");
+        }
+        let linea = resumen_al_apagar(&registro, Some(antes + 1), Duration::ZERO);
+        assert!(linea.contains("Gross PnL: 0.06172400"), "{linea}");
+        assert!(linea.contains("Fees: 0.00404168"), "{linea}");
+        assert!(linea.contains("Net PnL: 0.05768232"), "{linea}");
+        assert_eq!(registro.resumen_ejecuciones().aplanadas, 1);
+        enviar(
+            "0000000000007000a000000000000002",
+            5,
+            1187,
+            1187,
+            "0.001",
+            "USDT",
+        );
+        assert_eq!(
+            resumen_al_apagar(&registro, Some(antes + 1), Duration::ZERO),
+            linea
+        );
+    }
+
+    #[test]
+    fn f2_otro_directorio_recupera_el_corte_valido_y_conserva_el_bloqueo() {
+        use quantum_engine::host_oms::GuardaDiariaHost;
+        const CORTE: u64 = 1_798_329_600_000;
+        let temporal =
+            std::env::temp_dir().join(format!("f2-dia-{}-{}", std::process::id(), epoch_ms_host()));
+        let comun = temporal.join("comun");
+        let abrir = |carpeta: &str| {
+            let ruta = ruta_diaria_f2(7, &temporal.join(carpeta), &comun).unwrap();
+            GuardaDiariaHost::recuperar_cartera(7, ruta, || CORTE + 5)
+        };
+        let primera = abrir("a");
+        primera.publicar_evidencia(vec![(0.0, 0.0)]);
+        primera
+            .observar_en(CORTE - 1, 101.0, 101.0, 0.10)
+            .1
+            .unwrap();
+        primera
+            .observar_en(CORTE + 1, 100.99, 101.0, 0.10)
+            .1
+            .unwrap();
+        primera
+            .cerrar_limpio(std::time::Duration::from_secs(3))
+            .unwrap();
+        let segunda = abrir("b");
+        assert_eq!(segunda.estado().unwrap().e0, 101.0);
+        segunda.observar_en(CORTE + 2, 50.0, 101.0, 0.10).1.unwrap();
+        segunda
+            .cerrar_limpio(std::time::Duration::from_secs(3))
+            .unwrap();
+        let tercera = abrir("c");
+        assert!(tercera.estado().unwrap().bloqueado);
+        let sin_historial = GuardaDiariaHost::recuperar_cartera(
+            8,
+            ruta_diaria_f2(8, &temporal.join("d"), &comun).unwrap(),
+            || CORTE + 5,
+        );
+        sin_historial.observar(150.0, 150.0, 0.10).1.unwrap();
+        assert!(sin_historial.estado().is_none());
+        let otra = temporal.join("anterior");
+        let ruta = ruta_diaria_f2(7, &otra, Path::new("data")).unwrap();
+        std::fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        std::fs::write(ruta.with_extension("tmp"), "sin sellar").unwrap();
+        assert!(ruta_diaria_f2(7, &otra, &comun).is_err());
+        assert_eq!(ruta_diaria_f2(7, &otra, &otra).unwrap(), ruta);
+        assert_eq!(
+            ruta_diaria_f2(7, &otra, &temporal.join("nueva")).unwrap(),
+            ruta
+        );
+    }
+
+    #[test]
+    fn capital_del_lote_respeta_margen_y_fase() {
+        let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+        assert!(arena.coins[0].positions.slot_0.open_with_horizon(
+            true,
+            100.0,
+            1.0,
+            10.0,
+            1_000,
+            101.0,
+            99.0,
+            quantum_arena::position::PositionHorizon::Continuous
+        ));
+        assert!(arena
+            .coins
+            .last()
+            .unwrap()
+            .positions
+            .slot_2
+            .open_with_horizon(
+                false,
+                100.0,
+                1.0,
+                20.0,
+                1_000,
+                99.0,
+                101.0,
+                quantum_arena::position::PositionHorizon::Continuous
+            ));
+        assert_eq!(capital_para_entradas(&arena, FaseCartera::F1), 70.0);
+        assert_eq!(capital_para_entradas(&arena, FaseCartera::F2), 100.0);
+        arena.unified_capital.store(25.0, Ordering::Relaxed);
+        assert_eq!(capital_para_entradas(&arena, FaseCartera::F1), 0.0);
+        assert_eq!(capital_para_entradas(&arena, FaseCartera::F2), 25.0);
+    }
+
+    // Caso rojo. Dos trades ya en cola antes de la primera recepción del consumidor.
+    #[test]
+    fn rafaga_solo_decide_con_el_ultimo_y_conserva_el_stop_intermedio() {
+        use data_ingest::cola_ws::{encolar, EstadoCola, MensajeWs};
+        let _universo = universe_guard();
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into()]);
+        let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+        let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+        let mut motor = god_engine_core::GodEngineCore::new_auxiliar(Arc::clone(&arena));
+        motor.reality.mode = god_engine_core::reality_physics::EngineMode::HyperRealistic;
+        assert!(arena.coins[0].positions.slot_2.open_with_horizon(
+            true,
+            100.0,
+            1.0,
+            10.0,
+            1_000,
+            101.0,
+            99.0,
+            quantum_arena::position::PositionHorizon::Continuous
+        ));
+        arena.used_margin.store(10.0, Ordering::Relaxed);
+
+        let (emisor, receptor) = crossbeam_channel::bounded(2);
+        let cola = EstadoCola::new();
+        let recibido = Instant::now();
+        for (id, precio) in [(41, "98.50"), (42, "100.00")] {
+            let datos = format!(
+                r#"{{"e":"trade","E":2000,"T":2000,"s":"BTCUSDT","t":{id},"p":"{precio}","q":"1","m":false}}"#
+            ).into_bytes();
+            assert!(encolar(
+                &emisor,
+                &receptor,
+                MensajeWs { datos, recibido },
+                &cola
+            ));
+        }
+        drop(emisor);
+        let mut cierres = Vec::new();
+        let mut decisiones = Vec::new();
+        while let Ok(mut mensaje) = receptor.recv() {
+            let texto = std::str::from_utf8_mut(&mut mensaje.datos).unwrap();
+            let (ms, _, precio, cantidad, pasivo, simbolo, id) =
+                parsers::parse_binance_trade_con_id(texto).unwrap();
+            assert_eq!(simbolo, "BTCUSDT");
+            let admitidos =
+                |b: &god_engine_core::embudo_vivo::BloqueosEntrada| b.ticks - b.bloqueados();
+            let antes = admitidos(&motor.diag_embudo.bloqueos);
+            let salida = motor.process_event_multi(
+                0, true, false, false, precio, cantidad, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ms as u64,
+                false, &[0.0; 54], pasivo,
+            );
+            if salida.closed_order.is_some() {
+                cierres.push(id);
+            }
+            if admitidos(&motor.diag_embudo.bloqueos) > antes {
+                decisiones.push(id);
+            }
+        }
+        assert_eq!(cola.descartados(), 0);
+        assert_eq!(cierres, [41], "el rebote no puede ocultar el stop");
+        assert_eq!(
+            decisiones,
+            [42],
+            "solo el último trade debe evaluar entradas"
+        );
+    }
 
     #[test]
     fn control_parejo_dos_nucleos_iguales_cierran_sin_aviso() {

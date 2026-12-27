@@ -398,6 +398,14 @@ impl UserDataStreamer {
     /// Loop principal: listenKey → connect WebSocket → lee frames → reintenta
     /// en desconexión. Diseñado para ejecutarse en `tokio::spawn`.
     pub async fn start(&self) {
+        // También cubre el abandono del futuro y el apagado cooperativo.
+        struct Cierre<'a>(&'a BinanceClient);
+        impl Drop for Cierre<'_> {
+            fn drop(&mut self) {
+                self.0.canal_palancas(false);
+            }
+        }
+        let _cierre = Cierre(&self.client);
         // V4D (P1-a): antes de cualquier espera, el puente sabe que esta era
         // todavía no tiene socket privado abierto.
         self.sin_socket_todavia();
@@ -516,6 +524,7 @@ impl UserDataStreamer {
                 loop {
                     tokio::time::sleep(tokio::time::Duration::from_secs(25 * 60)).await;
                     if let Err(e) = client_clone.keep_alive_listen_key().await {
+                        client_clone.canal_palancas(false);
                         println!("⚠️ [USER-STREAM] keep_alive_listen_key falló: {}", e);
                     } else {
                         println!("💓 [USER-STREAM] listenKey refrescado.");
@@ -624,6 +633,7 @@ impl UserDataStreamer {
     /// las entradas nuevas (una REST de arranque llega al freno, pero no
     /// suelta el veto). Los cierres no lo consultan.
     pub fn sin_socket_todavia(&self) {
+        self.client.canal_palancas(false);
         if let Err(e) = self.puente.sin_socket(self.era) {
             println!(
                 "🔌 [UDS] Arranque sin socket de la era {} ignorado por el puente: {e}",
@@ -642,6 +652,7 @@ impl UserDataStreamer {
     fn primer_socket_abierto_con_testigo(&self) -> Option<TestigoAperturaSocket> {
         match self.puente.abrir_socket_con_testigo(self.era) {
             Ok(apertura) => {
+                self.client.canal_palancas(true);
                 let (_, _, socket) = apertura.partes();
                 self.socket.store(socket, Ordering::Release);
                 Some(apertura)
@@ -651,6 +662,7 @@ impl UserDataStreamer {
                     "🔌 [UDS] Apertura del primer socket de la era {} ignorada por el puente: {e}",
                     self.era
                 );
+                self.client.canal_palancas(false);
                 self.socket.store(self.puente.socket(), Ordering::Release);
                 None
             }
@@ -661,6 +673,7 @@ impl UserDataStreamer {
         &self,
         reader: &ReaderConOrigen<R>,
     ) -> Result<(), crate::puente_cuenta::Rechazo> {
+        self.client.canal_palancas(false);
         match reader.origen.as_ref() {
             Some(origen) => self.puente.perdida_socket_de_apertura(&origen.apertura),
             None => self.puente.perdida_socket(self.era),
@@ -671,6 +684,7 @@ impl UserDataStreamer {
         // V3 (P1.2): con la era de este streamer; la de una era vieja no
         // toca la caché de la vigente.
         let apertura = self.puente.abrir_socket_con_testigo(self.era);
+        self.client.canal_palancas(apertura.is_ok());
         if let Err(e) = &apertura {
             println!(
                 "🔌 [UDS] Reconexión de la era {} ignorada por el puente: {e}",
@@ -705,11 +719,15 @@ impl UserDataStreamer {
         struct EventType {
             #[serde(default)]
             e: String,
+            #[serde(default)]
+            ac: serde_json::Value,
         }
         let Ok(ev) = serde_json::from_str::<EventType>(text) else {
+            self.client.aviso_palanca(&serde_json::Value::Null);
             return;
         };
         match ev.e.as_str() {
+            "ACCOUNT_CONFIG_UPDATE" | "" => self.client.aviso_palanca(&ev.ac),
             "ORDER_TRADE_UPDATE" => self.on_order_trade_update(text),
             "MARGIN_CALL" => {
                 let aviso = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
@@ -830,6 +848,7 @@ impl UserDataStreamer {
     }
 
     fn on_listen_key_expired(&self) {
+        self.client.canal_palancas(false);
         println!(
             "🚨 [USER-STREAM] listenKeyExpired recibido de Binance! Forzando renovación inmediata."
         );
@@ -1080,6 +1099,15 @@ impl UserDataStreamer {
         } else {
             None
         };
+        let mut salida = new_fill
+            .then(|| self.registry.precio_aplanado(&update))
+            .flatten()
+            .map(|(precio, ranura, completa)| ("FLATTEN", precio, ranura, completa));
+        let mut cargo_usdt = comision_leida.filter(|&n| {
+            update.commission_asset.eq_ignore_ascii_case("USDT")
+                || (n == 0.0 && !update.commission_asset.trim().is_empty())
+        });
+        let mut entrada_propia = false;
         if let Some(trigger) = close_kind.or((new_fill && del_nucleo).then_some("CORE")) {
             let was_long = update.side.eq_ignore_ascii_case("SELL");
             let pierna = update.position_side.as_str();
@@ -1186,6 +1214,10 @@ impl UserDataStreamer {
                 trigger,
                 slippage_bps,
             };
+            if lado_valido {
+                salida = Some((trigger, entry_price, cierre.reserva.map(|r| r.0), false));
+                cargo_usdt = cargo_usdt.or_else(|| cierre.comision_salida_usdt());
+            }
             crate::trade_accounting::record_bracket_close(cierre.clone());
             // F412/F413/F271 (Sol, censo C-F7b §3): el cierre confirmado por
             // el exchange alimenta el canal independiente del Auditor
@@ -1225,9 +1257,13 @@ impl UserDataStreamer {
                         ),
                 },
             );
+            entrada_propia = true;
+        }
+        if entrada_propia || salida.is_some() {
             // DEMO_TEL T2: el tradeId nativo del mismo fill (une con FILL e income);
             // si el evento no lo trajo (`t` ausente = 0), AUSENTE, nunca un sustituto.
-            // Igual el activo de la comisión. Esta rama es sólo la de entradas.
+            let alcance = if entrada_propia { "ENTRADA" } else { "SALIDA" };
+            let cargo = comision_leida.map_or_else(|| "AUSENTE".to_owned(), |n| format!("{n:.8}"));
             let fee_trade_id = if update.trade_id == 0 {
                 "AUSENTE".to_string()
             } else {
@@ -1239,9 +1275,35 @@ impl UserDataStreamer {
                 update.commission_asset.as_str()
             };
             println!(
-                "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={:.8} fee_asset={} is_maker={} alcance=ENTRADA",
-                update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, update.commission, fee_asset, o.is_maker
+                "DEMO_TEL event=TRADE_FEE ts={} symbol={} client_order_id={} trade_id={} fee={} fee_asset={} is_maker={} alcance={}",
+                update.trade_time_ms, update.symbol, update.client_order_id, fee_trade_id, cargo, fee_asset, o.is_maker, alcance
             );
+            let identificada = update.trade_id != 0 && update.order_id != 0;
+            let mut bruto = 0.0;
+            let mut aplanada = false;
+            if let Some((motivo, precio, ranura, completa)) = salida {
+                let largo = update.side == "SELL";
+                let (ultimo, cantidad) = (update.last_filled_price, update.last_filled_qty);
+                let calculo =
+                    crate::trade_accounting::checked_gross_pnl(largo, precio, ultimo, cantidad);
+                bruto = numero_del_evento(o.realized_profit.as_ref())
+                    .or(calculo.ok())
+                    .unwrap_or(f64::NAN);
+                if identificada && precio.is_finite() && precio > 0.0 && bruto.is_finite() {
+                    let slot = ranura.map_or_else(|| "AUSENTE".to_owned(), |i| i.to_string());
+                    println!(
+                        "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={} origen=REAL",
+                        update.trade_time_ms, update.trade_id, update.symbol, slot,
+                        if largo { "LONG" } else { "SHORT" }, precio, ultimo, bruto, motivo
+                    );
+                    aplanada = completa;
+                }
+            }
+            if !identificada {
+                cargo_usdt = None;
+                bruto = f64::NAN;
+            }
+            self.registry.sumar_ejecucion(bruto, cargo_usdt, aplanada);
         }
 
         // CAPITAL-UNICO V4H (INV-G): todo fill que cierra posicion llega al libro del
@@ -2765,6 +2827,34 @@ mod regresiones_cierre_fallback_uds_f7 {
             Arc::new(OrderRegistry::new()),
         )
         .with_puente(Arc::clone(puente))
+    }
+
+    #[tokio::test]
+    async fn palanca_se_olvida_al_perder_el_lector_y_no_se_hereda_al_reconectar() {
+        use crate::executor::{tests_n20, ExecutionProvider, OrderExecutor};
+        let ok = tests_n20::respuesta("200 OK", "", r#"{"symbol":"BTCUSDT","leverage":5}"#);
+        let (url, cuenta, tarea) = tests_n20::respuestas(vec![ok; 5]).await.unwrap();
+        let base = url.strip_suffix("/fapi/v1/exchangeInfo").unwrap();
+        let ex = OrderExecutor::new(String::new(), String::new(), false).con_base_de_prueba(base);
+        let canal = UserDataStreamer::new(ex.client().clone(), ex.registry());
+        let lector = abrir_y_dividir(
+            (),
+            || canal.primer_socket_abierto_con_testigo(),
+            |()| ((), ()),
+        )
+        .1;
+        for esperadas in [1, 3, 4] {
+            for _ in 0..2 {
+                ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            }
+            assert_eq!(cuenta.load(std::sync::atomic::Ordering::SeqCst), esperadas);
+            match esperadas {
+                1 => canal.perdida_legacy_de_reader(&lector).unwrap(),
+                3 => assert!(canal.reconcile_after_reconnect().is_some()),
+                _ => {}
+            }
+        }
+        tarea.abort();
     }
 
     /// El caso que motiva F7: el lector A termina tarde, con B ya abierto.

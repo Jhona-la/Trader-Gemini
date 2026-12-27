@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::client::{BinanceClient, ZeroAllocBuffer};
+use crate::entry_dispatch::{self, Confirmacion};
 
 /// Inverso de un paso de precio o cantidad, ajustado al entero más cercano
 /// cuando el paso es una potencia de diez fraccionaria (0,1 … 1e-12).
@@ -405,6 +406,8 @@ pub fn cobertura_stop_paciente(
     }
 }
 
+type TurnoContrato = Arc<tokio::sync::Mutex<Option<Confirmacion>>>;
+
 pub struct OrderExecutor {
     api_secret: ArcSwap<String>,
     client: BinanceClient,
@@ -423,7 +426,7 @@ pub struct OrderExecutor {
     /// CAPITAL-UNICO V4M (L-A1H): la orden hija (remanente `mcT_`) de cada padre maker, por su
     /// identidad: el host atribuye padre e hija por su evidencia terminal, sin inferirla.
     hijas_maker: std::sync::Mutex<std::collections::HashMap<String, String>>,
-    active_leverage: ArcSwap<std::collections::HashMap<String, u32>>,
+    active_leverage: std::sync::Mutex<std::collections::HashMap<String, TurnoContrato>>,
     is_paper_trading: bool,
     /// F1.5: memoria del ciclo de vida de órdenes — compartida con el
     /// user-data stream (F1.6) y la reconciliación (F1.7).
@@ -585,6 +588,10 @@ impl std::fmt::Display for ErrorCuentaUso {
     }
 }
 
+tokio::task_local! {
+    static REENVIO_APLANADO: crate::PositionRiskEntry;
+}
+
 impl OrderExecutor {
     pub fn new(api_key: String, api_secret: String, is_testnet: bool) -> Self {
         let cliente = BinanceClient::new(api_key.clone(), is_testnet);
@@ -620,7 +627,7 @@ impl OrderExecutor {
             kill_switch: AtomicBool::new(false),
             kill_switch_latencia: AtomicBool::new(false),
             hijas_maker: std::sync::Mutex::new(std::collections::HashMap::new()),
-            active_leverage: ArcSwap::from_pointee(std::collections::HashMap::new()),
+            active_leverage: Default::default(),
             is_paper_trading: false, // Desacoplado: false por defecto para permitir órdenes reales en Testnet/Mainnet; activar con set_paper_trading(true) si se desea simular
             order_registry,
             symbol_filters: ArcSwap::from_pointee(std::collections::HashMap::new()),
@@ -1271,6 +1278,17 @@ impl OrderExecutor {
         (cancelled, all_purged)
     }
 
+    fn vincular_aplanado(&self, id: &str, p: &crate::PositionRiskEntry) {
+        let ranura = self.arena.load_full().and_then(|arena| {
+            let i = quantum_arena::symbol_registry::try_index(&p.symbol)?;
+            let posiciones = &arena.coins.get(i)?.positions;
+            let entrada = crate::trade_accounting::entrada_abierta(posiciones, p.is_long())?;
+            let (ranura, _) = entrada.reserva?;
+            (entrada.cantidad == p.position_amt.abs()).then_some(ranura)
+        });
+        self.order_registry.vincular_aplanado(id, p, ranura);
+    }
+
     /// Cierra las posiciones y cancela las ordenes remotas que sigan abiertas.
     pub async fn flatten_all_positions(&self) -> Result<(usize, usize), String> {
         self.aplanar_cuenta(true).await
@@ -1401,6 +1419,7 @@ impl OrderExecutor {
                     .unwrap_or("")
                     .to_string();
                 let coid_ws = uuid::Uuid::now_v7().simple().to_string();
+                self.vincular_aplanado(&coid_ws, p);
                 let ts_ws = self.get_synced_timestamp();
                 if let Err(e) = self.ws.send_order_payload(
                     &api_key,
@@ -1481,6 +1500,7 @@ impl OrderExecutor {
                     // Fallback a REST tipado con COID fresco independiente del WS (F1-029: evita duplicado -4116)
                     let ts = self.get_synced_timestamp();
                     let coid_rest = uuid::Uuid::now_v7().simple().to_string();
+                    self.vincular_aplanado(&coid_rest, p);
                     let mut buf = ZeroAllocBuffer::new();
                     buf.push_str(self.client.get_base_url());
                     buf.push_str("/fapi/v1/order?");
@@ -1551,6 +1571,7 @@ impl OrderExecutor {
                             self.is_hedge_mode.store(dual, Ordering::SeqCst);
                             let ts_retry = self.get_synced_timestamp();
                             let coid_retry = uuid::Uuid::now_v7().simple().to_string();
+                            self.vincular_aplanado(&coid_retry, p);
                             let mut retry_buf = ZeroAllocBuffer::new();
                             retry_buf.push_str(self.client.get_base_url());
                             retry_buf.push_str("/fapi/v1/order?");
@@ -1714,9 +1735,8 @@ impl OrderExecutor {
                                         1e-9
                                     }
                                 };
-                                let retry = self
-                                    .execute_reduce_only_market(&p.symbol, f.is_long(), fq, step)
-                                    .await;
+                                let reenvio = self.execute_reduce_only_market(&p.symbol, f.is_long(), fq, step);
+                                let retry = REENVIO_APLANADO.scope(f, reenvio).await;
                                 match retry {
                                     Ok(()) => {
                                         position_closed = true;
@@ -4315,6 +4335,7 @@ impl OrderExecutor {
         buf.push_fixed_f64(final_quantity, qty_dec);
 
         let client_order_id = uuid::Uuid::now_v7().simple().to_string();
+        let _ = REENVIO_APLANADO.try_with(|p| self.vincular_aplanado(&client_order_id, p));
 
         buf.push_str("&newClientOrderId=");
         buf.push_str(&client_order_id);
@@ -4432,31 +4453,8 @@ impl ExecutionProvider for OrderExecutor {
             return Ok(());
         }
 
-        // Parametrizar dinámicamente el Leverage (Kelly Criterion)
-        let needs_update = {
-            let cache = self.active_leverage.load();
-            cache.get(symbol).copied().unwrap_or(0) != target_leverage
-        };
-
-        if needs_update {
-            if let Err(e) = self.set_leverage(symbol, target_leverage).await {
-                // D-732 (DÉCIMA OLA · auditoría integral): un fallo al fijar el
-                // apalancamiento sólo se imprimía y la orden salía IGUAL, con el
-                // apalancamiento que la cuenta tuviera de antes —el de otra
-                // operación, u otro símbolo—: el nocional enviado se calculó con
-                // el apalancamiento que el risk-engine decidió, así que el margen
-                // exigido y el riesgo real son otros. Una orden cuya premisa de
-                // apalancamiento no se cumplió no debe enviarse.
-                return Err(format!(
-                    "no se pudo fijar apalancamiento {}x en {}: {} — orden abortada (el nocional se dimensionó con ese apalancamiento)",
-                    target_leverage, symbol, e
-                ));
-            } else {
-                let mut cache = (**self.active_leverage.load()).clone();
-                cache.insert(symbol.to_string(), target_leverage);
-                self.active_leverage.store(Arc::new(cache));
-            }
-        }
+        let cambio = self.set_leverage(symbol, target_leverage);
+        let turno = entry_dispatch::preparar_palanca(cambio).await?;
 
         let timestamp = self.get_synced_timestamp();
         let cupo = self.check_rate_limits(timestamp)?;
@@ -4546,7 +4544,8 @@ impl ExecutionProvider for OrderExecutor {
                 );
             }
 
-            let res = self.client.execute_order_payload_typed(buf.as_str()).await;
+            let envio = self.client.execute_order_payload_typed(buf.as_str());
+            let res = entry_dispatch::entregar_con_palanca(turno, envio).await;
             match &res {
                 Ok((limits, ack)) => {
                     self.update_limits(limits);
@@ -5987,9 +5986,29 @@ impl ExecutionProvider for OrderExecutor {
         if self.is_paper_trading {
             return Ok(());
         }
+        let candado = {
+            let clave = symbol.to_ascii_uppercase();
+            let tabla = self.active_leverage.lock();
+            let mut tabla = tabla.map_err(|_| "palancas inaccesibles")?;
+            tabla.entry(clave).or_default().clone()
+        };
+        let mut guardia = candado.lock_owned().await;
+        let (conectado, marca) = self.client.testigo_palanca(symbol);
+        let previa = guardia.take();
+        let vigente = || marca.upgrade().ok_or("cambió la cuenta");
+        let confirmar = |mut turno: entry_dispatch::Turno| {
+            vigente()?.store(0, Ordering::Release);
+            *turno = Some((leverage, marca.clone()));
+            let _ = entry_dispatch::TURNO_PALANCA.try_with(|p| p.set(Some(turno)));
+            Ok(())
+        };
+        if conectado && matches!(previa, Some((v, m)) if v == leverage && m.ptr_eq(&marca)) {
+            return confirmar(guardia);
+        }
         let timestamp = self.get_synced_timestamp();
 
         let _cupo = self.check_rate_limits(timestamp)?;
+        vigente()?.store(leverage, Ordering::Release);
 
         let mut buf = ZeroAllocBuffer::new();
         buf.push_str(self.client.get_base_url());
@@ -6019,7 +6038,8 @@ impl ExecutionProvider for OrderExecutor {
         match res {
             Ok((limits, text)) => {
                 self.update_limits(&limits);
-                crate::binance_api::validate_leverage_confirmation(&text, symbol, leverage)
+                crate::binance_api::validate_leverage_confirmation(&text, symbol, leverage)?;
+                confirmar(guardia)
             }
             Err(e) => Err(self.registrar_error(&e)),
         }
@@ -10721,6 +10741,273 @@ mod tests_lote18 {
         respuesta("502 Bad Gateway", "", "")
     }
 
+    mod pruebas_palanca {
+        use super::*;
+        use crate::entry_dispatch::{dispatch_entry, EntryRequest, EntryRoute};
+        use crate::user_data_stream::UserDataStreamer;
+
+        const BAJADA: &[u8] = br#"{"e":"ACCOUNT_CONFIG_UPDATE","ac":{"s":"BTCUSDT","l":2}}"#;
+
+        fn pedido(id: &str, palanca: u32) -> EntryRequest<'_> {
+            EntryRequest {
+                symbol: "BTCUSDT",
+                is_long: true,
+                quantity: 0.01,
+                step_size: 0.001,
+                tick_size: 0.1,
+                leverage: palanca,
+                client_order_id: id,
+                route: EntryRoute::Ioc { price: 60000.0 },
+            }
+        }
+
+        fn confirmacion(palanca: u32) -> String {
+            ok(&format!(r#"{{"symbol":"BTCUSDT","leverage":{palanca}}}"#))
+        }
+
+        fn orden() -> String {
+            llenada("BUY", "0.010")
+        }
+
+        fn abrir(ex: &OrderExecutor) -> UserDataStreamer {
+            let canal = UserDataStreamer::new(ex.client().clone(), ex.registry());
+            canal.primer_socket_abierto();
+            canal
+        }
+
+        fn comprobar(log: &Bitacora, esperado: &[&str]) {
+            let peticiones = log.lock().unwrap();
+            let mut pasos = Vec::new();
+            for p in peticiones.iter() {
+                if p.starts_with("POST /fapi/v1/leverage?symbol=BTCUSDT&leverage=") {
+                    pasos.push(
+                        p.split("leverage=")
+                            .nth(1)
+                            .unwrap()
+                            .split('&')
+                            .next()
+                            .unwrap(),
+                    );
+                } else {
+                    assert!(p.starts_with("POST /fapi/v1/order?symbol=BTCUSDT&"));
+                    assert!(p.contains("&quantity=0.010&"));
+                    pasos.push(
+                        p.split("newClientOrderId=")
+                            .nth(1)
+                            .unwrap()
+                            .split('&')
+                            .next()
+                            .unwrap(),
+                    );
+                }
+            }
+            assert_eq!(pasos, esperado);
+        }
+
+        #[tokio::test]
+        async fn misma_palanca_se_reutiliza_y_otra_exige_confirmacion() {
+            let (base, log, h) = servidor(vec![
+                confirmacion(5),
+                orden(),
+                orden(),
+                confirmacion(7),
+                orden(),
+            ])
+            .await
+            .unwrap();
+            let ex = ejecutor(&base, true);
+            let canal = abrir(&ex);
+            dispatch_entry(&ex, &pedido("a", 5)).await.unwrap();
+            canal.dispatch(br#"{"e":"ACCOUNT_CONFIG_UPDATE","ac":{"s":"ETHUSDT","l":2}}"#);
+            dispatch_entry(&ex, &pedido("b", 5)).await.unwrap();
+            dispatch_entry(&ex, &pedido("c", 7)).await.unwrap();
+            comprobar(&log, &["5", "a", "b", "7", "c"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn una_bajada_externa_obliga_a_reponer_antes_de_entrar() {
+            let (base, log, h) = servidor(vec![
+                confirmacion(5),
+                orden(),
+                confirmacion(5),
+                orden(),
+                orden(),
+            ])
+            .await
+            .unwrap();
+            let ex = ejecutor(&base, true);
+            let canal = abrir(&ex);
+            dispatch_entry(&ex, &pedido("antes", 5)).await.unwrap();
+            canal.dispatch(BAJADA);
+            let despues = dispatch_entry(&ex, &pedido("despues", 5)).await;
+            comprobar(&log, &["5", "antes", "5", "despues"]);
+            despues.unwrap();
+            dispatch_entry(&ex, &pedido("repite", 5)).await.unwrap();
+            comprobar(&log, &["5", "antes", "5", "despues", "repite"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn sin_canal_no_se_reutiliza_y_reconectar_no_revive_la_palanca() {
+            let (base, log, h) = servidor(vec![
+                confirmacion(5),
+                confirmacion(5),
+                confirmacion(5),
+                confirmacion(5),
+                confirmacion(5),
+                confirmacion(5),
+            ])
+            .await
+            .unwrap();
+            let ex = ejecutor(&base, true);
+            for _ in 0..2 {
+                ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            }
+            let canal = abrir(&ex);
+            ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            comprobar(&log, &["5", "5", "5"]);
+            canal.dispatch(br#"{"e":"listenKeyExpired"}"#);
+            for _ in 0..2 {
+                ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            }
+            canal.primer_socket_abierto();
+            ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            comprobar(&log, &["5", "5", "5", "5", "5", "5"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn cambio_dudoso_borra_la_anterior_y_no_autoriza_ninguna_orden() {
+            for fallo in [ambigua(), ok("{}"), confirmacion(4)] {
+                let (base, log, h) =
+                    servidor(vec![confirmacion(5), fallo, confirmacion(5), orden()])
+                        .await
+                        .unwrap();
+                let ex = ejecutor(&base, true);
+                let _canal = abrir(&ex);
+                ex.set_leverage("BTCUSDT", 5).await.unwrap();
+                let e = dispatch_entry(&ex, &pedido("dudosa", 7)).await.unwrap_err();
+                assert!(e.starts_with("ENTRY_LEVERAGE_UNCONFIRMED"));
+                dispatch_entry(&ex, &pedido("recuperada", 5)).await.unwrap();
+                comprobar(&log, &["5", "7", "5", "recuperada"]);
+                h.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn ioc_sin_llenado_no_es_una_duda_de_palanca() {
+            let expirada = ack_para("{COID}", "BTCUSDT", "BUY", "EXPIRED", "0.010", "0");
+            let (base, log, h) = servidor(vec![confirmacion(5), expirada, orden()])
+                .await
+                .unwrap();
+            let ex = ejecutor(&base, true);
+            let _canal = abrir(&ex);
+            let e = dispatch_entry(&ex, &pedido("expira", 5)).await.unwrap_err();
+            assert!(e.starts_with("IOC_UNFILLED"));
+            dispatch_entry(&ex, &pedido("sigue", 5)).await.unwrap();
+            comprobar(&log, &["5", "expira", "sigue"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn eco_del_cambio_en_curso_requiere_el_http_y_un_aviso_posterior_invalida() {
+            use quantum_arena::dimensionable::{fijar_barrera_de_compromiso, FronteraDeEnvio};
+            let (base, log, h) = servidor(vec![confirmacion(2), confirmacion(2)])
+                .await
+                .unwrap();
+            let ex = ejecutor(&base, true);
+            let canal = Arc::new(abrir(&ex));
+            let eco = canal.clone();
+            fijar_barrera_de_compromiso(Some(Box::new(move || eco.dispatch(BAJADA))));
+            let frontera = FronteraDeEnvio::nueva();
+            let mut cambio = std::pin::pin!(ex.set_leverage("BTCUSDT", 2));
+            let resultado = std::future::poll_fn(|cx| {
+                frontera.paso(&|| Ok(()), || {
+                    std::future::Future::poll(cambio.as_mut(), cx)
+                })
+            })
+            .await;
+            fijar_barrera_de_compromiso(None);
+            resultado.unwrap();
+            ex.set_leverage("BTCUSDT", 2).await.unwrap();
+            comprobar(&log, &["2"]);
+            canal.dispatch(BAJADA);
+            ex.set_leverage("BTCUSDT", 2).await.unwrap();
+            comprobar(&log, &["2", "2"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn una_orden_ambigua_tambien_invalida() {
+            let (base, log, h) = servidor(vec![confirmacion(5), ambigua(), confirmacion(5)])
+                .await
+                .unwrap();
+            let ex = ejecutor(&base, true);
+            let _canal = abrir(&ex);
+            let e = dispatch_entry(&ex, &pedido("duda", 5)).await.unwrap_err();
+            assert!(e.starts_with("AMBIGUOUS"));
+            ex.set_leverage("BTCUSDT", 5).await.unwrap();
+            comprobar(&log, &["5", "duda", "5"]);
+            h.abort();
+        }
+
+        #[tokio::test]
+        async fn dos_lados_simultaneos_comparten_turno_por_contrato() {
+            for segunda in [5, 7] {
+                let mut respuestas = vec![confirmacion(5), orden()];
+                if segunda == 7 {
+                    respuestas.push(confirmacion(7));
+                }
+                respuestas.push(llenada("SELL", "0.010"));
+                let (base, log, h) = servidor(respuestas).await.unwrap();
+                let ex = ejecutor(&base, true);
+                let _canal = abrir(&ex);
+                let a = pedido("larga", 5);
+                let b = EntryRequest {
+                    is_long: false,
+                    ..pedido("corta", segunda)
+                };
+                let (uno, dos) =
+                    tokio::join!(biased; dispatch_entry(&ex, &a), dispatch_entry(&ex, &b));
+                uno.unwrap();
+                dos.unwrap();
+                if segunda == 5 {
+                    comprobar(&log, &["5", "larga", "corta"]);
+                } else {
+                    comprobar(&log, &["5", "larga", "7", "corta"]);
+                }
+                h.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn una_respuesta_en_vuelo_no_resucita_la_palanca_revocada() {
+            use quantum_arena::dimensionable::{fijar_barrera_de_compromiso, FronteraDeEnvio};
+            let (base, log, h) = servidor(vec![confirmacion(5), confirmacion(5), orden()])
+                .await
+                .unwrap();
+            let ex = ejecutor(&base, true);
+            let canal = abrir(&ex);
+            fijar_barrera_de_compromiso(Some(Box::new(move || canal.dispatch(BAJADA))));
+            let frontera = FronteraDeEnvio::nueva();
+            let p = pedido("retenida", 5);
+            let mut envio = std::pin::pin!(dispatch_entry(&ex, &p));
+            let resultado = std::future::poll_fn(|cx| {
+                frontera.paso(&|| Ok(()), || std::future::Future::poll(envio.as_mut(), cx))
+            })
+            .await;
+            fijar_barrera_de_compromiso(None);
+            assert!(resultado.is_err());
+            comprobar(&log, &["5"]);
+            assert!(ex.registry().active_orders().is_empty());
+            dispatch_entry(&ex, &pedido("nueva", 5)).await.unwrap();
+            comprobar(&log, &["5", "5", "nueva"]);
+            h.abort();
+        }
+    }
+
     fn inexistente() -> String {
         respuesta(
             "400 Bad Request",
@@ -10936,13 +11223,14 @@ mod tests_lote18 {
             "filters":[{"filterType":"LOT_SIZE","stepSize":"0.001"},
                        {"filterType":"PRICE_FILTER","tickSize":"0.1"}]
         }]});
-        let (base, peticiones, h) = servidor(vec![ok(&info.to_string()), ok("{}")])
+        let palanca = ok(r#"{"symbol":"CONTRATOFRIOUSDT","leverage":1}"#);
+        let (base, peticiones, h) = servidor(vec![palanca, ok(&info.to_string()), ok("{}")])
             .await
             .unwrap();
         let ex = ejecutor(&base, true);
-        let mut cache = std::collections::HashMap::new();
-        cache.insert(s.to_string(), 1);
-        ex.active_leverage.store(Arc::new(cache));
+        let canal = crate::UserDataStreamer::new(ex.client().clone(), ex.registry());
+        canal.primer_socket_abierto();
+        ex.set_leverage(s, 1).await.unwrap();
         let orden = ValidatedOrder {
             signal: SignalType::Long,
             volume_usd: 100.0,
@@ -10960,7 +11248,10 @@ mod tests_lote18 {
             "{r:?}"
         );
         assert!(ex.registry().active_orders().is_empty());
-        assert_eq!(peticiones.lock().unwrap().len(), 1);
+        let log = peticiones.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("POST /fapi/v1/leverage?"));
+        assert!(log[1].starts_with("GET /fapi/v1/exchangeInfo"));
     }
 
     #[test]
@@ -13116,12 +13407,12 @@ mod tests_n26 {
                 "BTCUSDT".to_string(),
                 SymbolFilter::default(),
             )])));
-        previo
-            .active_leverage
-            .store(Arc::new(std::collections::HashMap::from([(
-                "BTCUSDT".to_string(),
-                5_u32,
-            )])));
+        previo.client.canal_palancas(true);
+        let (_, marca) = previo.client.testigo_palanca("BTCUSDT");
+        previo.active_leverage.lock().unwrap().insert(
+            "BTCUSDT".into(),
+            Arc::new(tokio::sync::Mutex::new(Some((5, marca)))),
+        );
         if let Ok(mut cache) = previo.negative_symbol_cache.write() {
             cache.insert("N26USDT".to_string(), ahora);
         }
@@ -13133,7 +13424,8 @@ mod tests_n26 {
             "el sucesor estrena su limitador"
         );
         assert!(nuevo.symbol_filters.load().is_empty());
-        assert!(nuevo.active_leverage.load().is_empty());
+        assert!(nuevo.active_leverage.lock().unwrap().is_empty());
+        assert!(!nuevo.client.testigo_palanca("BTCUSDT").0);
         assert_eq!(nuevo.negative_symbol_cache_len(), 0);
         assert!(nuevo.espera_exchange_info_bloqueada().is_none());
     }
