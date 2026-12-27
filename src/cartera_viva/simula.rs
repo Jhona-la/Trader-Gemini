@@ -278,32 +278,60 @@ impl Cola {
             }
             let compra = o.lado == Lado::Compra;
             let precio = o.precio.unwrap();
-            let llega = if precio == p {
-                compra == vende
-            } else {
-                (precio > p) == compra
-            };
-            if llega {
-                queda -= o.gasta_ajeno(queda);
+            // Quien vende se lleva las compras, y quien compra, las ventas
+            if compra != vende || precio != p && (precio > p) != compra {
+                return true;
             }
+            queda -= o.gasta_ajeno(queda);
             if precio == p {
                 let Some(delante) = &mut t.delante else {
                     return true;
                 };
-                if compra != vende {
-                    return true;
-                }
                 // Las órdenes al mismo precio ven parte de la misma cola externa.
                 let comen = delante.saturating_sub(consumido).min(queda);
                 consumido += comen;
                 *delante = delante.saturating_sub(consumido);
                 queda -= comen;
-            } else if (precio > p) != compra {
-                return true;
             }
             let toma = queda.min(unidades(o.cantidad - o.llenado)) / t.lote * t.lote;
             if toma > 0 {
                 queda -= toma;
+                let pb = e.pb[o.moneda][0];
+                e.llena(t.id, toma as f64 / 1e8, None, pb);
+            }
+            e.ordenes[&t.id].viva
+        });
+    }
+
+    /// Lo nuevo de una punta que alcanza el precio de una orden nuestra se habría cruzado con ella, aunque lo grabado no lo
+    /// enseñe: allí nuestra orden no estaba.
+    fn toca(&mut self, e: &mut Estado, i: usize, antes: Option<[f64; 4]>) {
+        let [b, qb, a, qa] = self.puntas[i].unwrap();
+        let [b0, qb0, a0, qa0] = antes.unwrap_or([0.0, 0.0, f64::INFINITY, 0.0]);
+        let nuevo = |mejora: bool, igual: bool, q: f64, q0: f64| {
+            let habia = if igual { unidades(q0) } else { 0 };
+            u64::from(mejora || igual) * unidades(q).saturating_sub(habia)
+        };
+        let mut hay = [
+            nuevo(b > b0, b == b0, qb, qb0),
+            nuevo(a < a0, a == a0, qa, qa0),
+        ];
+        self.turnos[i].retain(|t| {
+            let o = e.ordenes.get_mut(&t.id).unwrap();
+            let (compra, precio) = (o.lado == Lado::Compra, o.precio.unwrap());
+            let hay = &mut hay[usize::from(compra)];
+            let toca = if compra {
+                a > 0.0 && a <= precio
+            } else {
+                b >= precio
+            };
+            if !o.viva || !toca {
+                return o.viva;
+            }
+            *hay -= o.gasta_ajeno(*hay);
+            let toma = (*hay).min(unidades(o.cantidad - o.llenado)) / t.lote * t.lote;
+            if toma > 0 {
+                *hay -= toma;
                 let pb = e.pb[o.moneda][0];
                 e.llena(t.id, toma as f64 / 1e8, None, pb);
             }
@@ -724,7 +752,9 @@ impl Estado {
             let (p, q) = (valor(8) * factor, valor(16));
             if clase == 2 {
                 self.medidas.valora(&c, ms.saturating_sub(1));
-                c.puntas[i] = Some([p, q, valor(24) * factor, valor(32)]);
+                self.ms = ms;
+                let antes = c.puntas[i].replace([p, q, valor(24) * factor, valor(32)]);
+                c.toca(self, i, antes);
             } else {
                 self.ms = ms;
                 c.trato(self, i, clase == 1, p, q);
@@ -1234,19 +1264,13 @@ impl Bolsa for Grabada {
             if o.precio == precio && o.cantidad == cantidad {
                 return Ok(Respuesta::Rechazada(-5027));
             }
-            // Pedir menos al mismo precio conserva el turno. Cualquier otro cambio va al final.
-            let conserva = o.precio == precio && cantidad < o.cantidad;
+            // Cualquier cambio va al final de la cola, también pedir menos: lo dice Binance en Modify Order
             (o.precio, o.cantidad) = (precio, cantidad);
-            if !conserva {
-                e.medidas.termina(p.id, e.ms, "movida");
-                alta(&mut e.medidas, cantidad - o.llenado);
-                (o.desde, o.ajeno) = (e.segundo, ajeno);
-                if let Some(c) = &mut e.cola {
-                    c.apunta(self.de[i], p.id, e.ms, o, lote());
-                }
-            } else if let Some(d) = &mut e.medidas.diario {
-                let (_, q, _, _, v) = &mut d.filas[d.vivas[&p.id]];
-                *q = cantidad - o.llenado + v.llenado as f64 / 1e8;
+            e.medidas.termina(p.id, e.ms, "movida");
+            alta(&mut e.medidas, cantidad - o.llenado);
+            (o.desde, o.ajeno) = (e.segundo, ajeno);
+            if let Some(c) = &mut e.cola {
+                c.apunta(self.de[i], p.id, e.ms, o, lote());
             }
             return Ok(Respuesta::EnLibro(o.llenado, (nuevo, cantidad)));
         }
@@ -1776,7 +1800,7 @@ pub(super) mod pruebas_cola {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reducir_conserva_turno_subir_o_mover_reinicia() {
+    async fn cualquier_cambio_va_al_final() {
         let b = bolsa(&[
             LIBRO,
             venta(20, 100.0, 90.0),
@@ -1791,15 +1815,43 @@ pub(super) mod pruebas_cola {
         hasta(&b, 20).await;
         b.orden(&p).await.unwrap();
         hasta(&b, 50).await;
-        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 0.0);
         p.esperado = Some((Compra, 60.0));
         b.orden(&p).await.unwrap();
         hasta(&b, 90).await;
-        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 0.0);
         p.consulta = "price=101".into();
         b.orden(&p).await.unwrap();
         hasta(&b, 120).await;
-        assert_eq!(b.al_dia().ordenes[&1].llenado, 2.0);
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+    }
+
+    /// Sin «toca», quien baja a vender hasta nuestra compra no nos llena; con el filtro de antes, nos llenaba quien compraba.
+    #[tokio::test(start_paused = true)]
+    async fn quien_viene_a_esperar_a_nuestro_precio_se_cruza_con_la_nuestra() {
+        let b = bolsa(&[
+            LIBRO,
+            (30, 0, [99.5, 5.0, 0.0, 0.0]),
+            (50, 2, [100.0, 9.0, 101.0, 2.0]),
+            (60, 0, [101.0, 2.0, 0.0, 0.0]),
+            (70, 2, [100.0, 9.0, 101.0, 1.0]),
+            (80, 2, [100.0, 9.0, 101.0, 1.5]),
+            (90, 2, [100.0, 9.0, 102.0, 7.0]),
+            (95, 2, [100.0, 9.0, 100.5, 7.0]),
+        ]);
+        b.orden(&pide(1, Compra, 101.0, 5.0)).await.unwrap();
+        for (ms, lleno) in [
+            (30, 0.0),
+            (50, 2.0),
+            (70, 2.0),
+            (80, 2.5),
+            (90, 2.5),
+            (95, 5.0),
+        ] {
+            hasta(&b, ms).await;
+            assert_eq!(b.al_dia().ordenes[&1].llenado, lleno, "{ms}");
+        }
+        assert_eq!(b.al_dia().posiciones[0], (5.0, 101.0));
     }
 
     // Quitar «queda -= o.gasta_ajeno(queda)» llena la nuestra con la primera venta.
