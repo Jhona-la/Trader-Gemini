@@ -57,7 +57,7 @@
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
-    aperturas, aprendido, de_semana, ejecutar, escuchar, mirar, opciones, resultados,
+    aperturas, aprendido, de_semana, ejecutar, escuchar, familias, mirar, opciones, resultados,
     Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
@@ -118,6 +118,12 @@ fn arrancar() -> Result<(), String> {
         pide("TG_CARTERA_BOLSA_APERTURAS"),
         pide("TG_CARTERA_BOLSA_APERTURAS_SHA256"),
     )?;
+    let en_uno = numero("TG_CARTERA_BOLSA_EN_UNO")?;
+    let familias = familias(
+        pide("TG_CARTERA_BOLSA_FAMILIAS"),
+        pide("TG_CARTERA_BOLSA_FAMILIAS_SHA256"),
+        en_uno,
+    )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
     let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
@@ -126,7 +132,10 @@ fn arrancar() -> Result<(), String> {
         if orden == "--mirar" {
             let seis = leer(modelos)?;
             let (sabe, semana) = (sabe.as_ref(), semana.as_ref());
-            let mira = mirar(&seis, bolsa, parejas, sabe, semana, cada_bolsa, velas);
+            let grupos = familias.as_ref().zip(en_uno);
+            let mira = mirar(
+                &seis, bolsa, parejas, sabe, semana, cada_bolsa, velas, grupos,
+            );
             return motor()?.block_on(mira);
         }
     }
@@ -175,7 +184,8 @@ fn arrancar() -> Result<(), String> {
         semana: semana.as_ref(),
         cada_bolsa,
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
-        en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        en_uno,
+        familias: familias.as_ref(),
         cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,

@@ -171,6 +171,7 @@ pub struct Configuracion<'a> {
     pub resultados: Option<&'a Arc<Resultados>>,
     /// Entre semana, lo que se espera que hagan las de Asia al abrir su bolsa, si se pide.
     pub aperturas: Option<&'a Arc<Aperturas>>,
+    pub familias: Option<&'a Arc<Familias>>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
     /// lado entre todas, de 0 (ninguna) a 5.
     pub parejas: f64,
@@ -206,6 +207,7 @@ impl Default for Configuracion<'_> {
             quita_bolsa: None,
             resultados: None,
             aperturas: None,
+            familias: None,
             parejas: 0.0,
             velas: None,
         }
@@ -235,6 +237,9 @@ impl Configuracion<'_> {
         ritmo(self.cada_semana)?;
         if ritmo(self.cada_bolsa)? < 5_000 {
             return Err("con la bolsa cerrada se decide cada 5 segundos como mucho".into());
+        }
+        if self.familias.is_some() && self.en_uno.is_none() {
+            return Err("las familias necesitan el reparto por riesgo".into());
         }
         if self.en_uno.is_some_and(|x| !(0.05..=1.2).contains(&x)) {
             return Err("en un contrato de bolsa se pone de 0,05 a 1,2 veces la cuenta".into());
@@ -292,15 +297,16 @@ fn ritmo(segundos: Option<u64>) -> Resultado<u64> {
     }
 }
 
+fn contrato_usdt(s: &str) -> bool {
+    let letra = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+    s.strip_suffix("USDT").is_some_and(|s| !s.is_empty()) && s.chars().all(letra)
+}
+
 /// Contratos separados por comas. Uno mal escrito no quitaría nada, así que no se admite.
 fn lista(texto: &str) -> Resultado<BTreeSet<String>> {
-    let bien = |s: &str| {
-        let letra = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
-        s.strip_suffix("USDT").is_some_and(|s| !s.is_empty()) && s.chars().all(letra)
-    };
     let partes = texto.split(',').map(str::trim).filter(|s| !s.is_empty());
     partes
-        .map(|s| match bien(s) {
+        .map(|s| match contrato_usdt(s) {
             true => Ok(s.to_owned()),
             false => Err(format!("«{s}» no es un contrato en USDT")),
         })
@@ -323,6 +329,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
         resultados: config.resultados.cloned(),
         aperturas: config.aperturas.cloned(),
+        familias: config.familias.cloned(),
     })
 }
 
@@ -4087,6 +4094,75 @@ pub fn resultados(
     Ok(Some(Arc::new(sabe)))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Familias {
+    familias: Vec<Familia>,
+    #[serde(default)]
+    sueltos: Vec<String>,
+    #[serde(default)]
+    dudosos: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Familia {
+    nombre: String,
+    motivo: String,
+    miembros: Vec<(String, i8)>,
+    #[serde(default)]
+    fuentes: Vec<String>,
+}
+
+impl Familias {
+    fn lee(bytes: &[u8]) -> Option<Self> {
+        let f: Self = serde_json::from_slice(bytes).ok()?;
+        let mut nombres = BTreeSet::new();
+        let mut vistos = BTreeSet::new();
+        let vacio = |s: &String| s.trim().is_empty();
+        for g in &f.familias {
+            if !nombres.insert(g.nombre.trim())
+                || vacio(&g.nombre)
+                || vacio(&g.motivo)
+                || g.fuentes.iter().any(vacio)
+                || g.miembros.len() < 2
+            {
+                return None;
+            }
+            for (s, signo) in &g.miembros {
+                if !matches!(*signo, 1 | -1) || !vistos.insert(s) {
+                    return None;
+                }
+            }
+        }
+        if f.familias.is_empty()
+            || f.dudosos.iter().any(vacio)
+            || !f.sueltos.iter().all(|s| vistos.insert(s))
+            || !vistos.into_iter().all(|s| contrato_usdt(s))
+        {
+            return None;
+        }
+        Some(f)
+    }
+}
+
+/// Se verifica la huella antes de interpretar una sola familia.
+pub fn familias(
+    ruta: Option<OsString>,
+    firmada: Option<OsString>,
+    en_uno: Option<f64>,
+) -> Resultado<Option<Arc<Familias>>> {
+    let Some((bytes, huella)) = firmado(ruta, firmada)? else {
+        return Ok(None);
+    };
+    if !en_uno.is_some_and(|x| (0.05..=1.2).contains(&x)) {
+        return Err("las familias requieren TG_CARTERA_BOLSA_EN_UNO entre 0,05 y 1,2".into());
+    }
+    let f = Familias::lee(&bytes).ok_or("archivo de familias inválido")?;
+    println!("BOLSA FAMILIAS grupos={} sha256={huella}", f.familias.len());
+    Ok(Some(Arc::new(f)))
+}
+
 /// Lo que se espera de cada acción de Asia al abrir su bolsa, si se pide. Sin archivo ni huella, `None`: como cualquier otra.
 pub fn aperturas(
     ruta: Option<OsString>,
@@ -4107,6 +4183,7 @@ pub fn aperturas(
 /// claves, no mira ninguna cuenta y no manda órdenes. Con `bolsa`, también los contratos de bolsa. Con `parejas`, las
 /// que abriría sin nada en la mano. `aprendido`, `semana`, `cada_bolsa` y `velas`, como en [`Configuracion`]: el ritmo no
 /// cambia lo que se enseña, pero uno que no vale se dice aquí.
+#[allow(clippy::too_many_arguments)]
 pub async fn mirar(
     seis: &Seis,
     bolsa: bool,
@@ -4115,6 +4192,7 @@ pub async fn mirar(
     semana: Option<&Arc<DeSemana>>,
     cada_bolsa: Option<u64>,
     velas: Option<&Path>,
+    familias: Option<(&Arc<Familias>, f64)>,
 ) -> Resultado<()> {
     let cada = ritmo(cada_bolsa)?;
     if bolsa {
@@ -4132,6 +4210,8 @@ pub async fn mirar(
             Receta::Bolsa(cerrada::Ajustes {
                 sabe: aprendido.cloned(),
                 semana: semana.cloned(),
+                familias: familias.map(|(f, _)| Arc::clone(f)),
+                en_uno: familias.map(|(_, x)| x),
                 ..Default::default()
             }),
         ),
@@ -5951,6 +6031,26 @@ mod pruebas {
             }
         }
         assert_eq!(puestas, 4);
+    }
+
+    #[test]
+    fn familias_rechaza_signos_solos_y_repetidos() {
+        let lee = |miembros: Value| {
+            let f = json!({"nombre":"X","motivo":"mismo valor","miembros":miembros});
+            Familias::lee(json!({"familias":[f]}).to_string().as_bytes()).is_some()
+        };
+        assert!(lee(json!([["AUSDT", 1], ["BUSDT", -1]])));
+        for mal in [
+            json!([["AUSDT", 1]]),
+            json!([["AUSDT", 1], ["BUSDT", 2]]),
+            json!([["AUSDT", 1], ["AUSDT", -1]]),
+            json!([["AUSDT", 1], ["bUSDT", 1]]),
+        ] {
+            assert!(!lee(mal));
+        }
+        assert!(Familias::lee(b"{").is_none());
+        assert!(familias(None, None, None).unwrap().is_none());
+        assert!(familias(None, Some("sola".into()), Some(1.12)).is_err());
     }
 
     /// El caso que debe fallar: se pide lo aprendido y se arranca con la fórmula sin decir nada, porque el archivo es otro,

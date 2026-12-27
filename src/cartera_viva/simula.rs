@@ -1449,15 +1449,22 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
     );
     let semana = semana.unwrap();
     let receta = if bolsa {
+        let en_uno = std::env::var("TG_CARTERA_BOLSA_EN_UNO")
+            .ok()
+            .map(|x| x.parse().unwrap());
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
             sabe: sabe.clone(),
             semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
             cada_semana: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_SEMANA_CADA", 60))).unwrap(),
-            en_uno: std::env::var("TG_CARTERA_BOLSA_EN_UNO")
-                .ok()
-                .map(|x| x.parse().unwrap()),
+            en_uno,
+            familias: familias(
+                lee("TG_CARTERA_BOLSA_FAMILIAS"),
+                lee("TG_CARTERA_BOLSA_FAMILIAS_SHA256"),
+                en_uno,
+            )
+            .unwrap(),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()

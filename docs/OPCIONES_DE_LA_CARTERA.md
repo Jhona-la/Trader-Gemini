@@ -32,6 +32,8 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_RESULTADOS_SHA256 | Huella exigida del calendario | Ninguna | SHA-256 de 64 hex | Igual que APRENDIDO_SHA256 |
 | TG_CARTERA_BOLSA_APERTURAS | JSON con lo que se espera de cada acción de Asia al abrir su bolsa, según lo que ha pasado en el mundo desde que cerró | Manda su nota de siempre | Ruta + TG_CARTERA_BOLSA_APERTURAS_SHA256 | JSON dañado: no arranca |
 | TG_CARTERA_BOLSA_APERTURAS_SHA256 | Huella exigida de ese archivo | Ninguna | SHA-256 de 64 hex | Igual que APRENDIDO_SHA256 |
+| TG_CARTERA_BOLSA_FAMILIAS | Tope común al abrir o completar, en ambos repartos por riesgo. JSON `{"familias":[{"nombre":"X","motivo":"misma acción","miembros":[["AUSDT",1],["BUSDT",-1]]}]}`. −1 indica inverso | Sólo topes individuales | Ruta + TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Sin EN_UNO, grupo de menos de dos, contrato repetido, signo o archivo inválido impiden arrancar |
+| TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Huella del archivo de familias | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 | TG_CARTERA_BOLSA_QUITA | Contratos de bolsa que esta vez no se operan | Ninguno | SIMBOLOUSDT por comas | Mal escrito: no arranca (sólo con bolsa) |
 
 ## Cada cuánto se decide
