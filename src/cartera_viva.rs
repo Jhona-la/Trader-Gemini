@@ -3199,6 +3199,13 @@ impl Motor {
         }
     }
 
+    fn por_contrastar(&self) -> BTreeSet<u64> {
+        self.seguimiento
+            .iter()
+            .filter_map(|(&id, v)| (v.paso == Paso::Contrastar).then_some(id))
+            .collect()
+    }
+
     fn revisar_abiertas(&self) -> bool {
         self.seguimiento
             .values()
@@ -3206,6 +3213,15 @@ impl Motor {
     }
 
     fn confirmar(&mut self, abiertas: &Abiertas, ahora: u64) -> Resultado<()> {
+        self.confirmar_lista(abiertas, ahora, &self.por_contrastar())
+    }
+
+    fn confirmar_lista(
+        &mut self,
+        abiertas: &Abiertas,
+        ahora: u64,
+        previas: &BTreeSet<u64>,
+    ) -> Resultado<()> {
         let mut abiertas = abiertas.clone();
         abiertas.retain(|id, _| !self.resueltas.contains_key(id));
         let abiertas = &abiertas;
@@ -3225,21 +3241,24 @@ impl Motor {
                 quitar: true,
                 ..Seguimiento::nuevo(ahora, false, None)
             });
-            if v.paso == Paso::Contrastar {
+            if v.paso == Paso::Contrastar && previas.contains(&id) {
                 v.paso = Paso::Preguntar;
             }
         }
-        let ausentes: Vec<_> = self
-            .seguimiento
-            .iter()
-            .filter(|(_, v)| v.paso == Paso::Contrastar)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in ausentes {
+        // Una ausencia sólo cuenta si el GET dudoso terminó antes de pedir esta lista.
+        for &id in previas {
+            if !self
+                .seguimiento
+                .get(&id)
+                .is_some_and(|v| v.paso == Paso::Contrastar)
+            {
+                continue;
+            }
             if let Some(r) = &mut self.ronda {
                 let s = &self.registro.pendientes[&id];
                 if let Ok(i) = r.nombres.binary_search(s) {
-                    r.mesa.no_existe(i, id, ahora);
+                    // La espera ya se cumplió en tiempo monotónico antes de consultar abiertas.
+                    r.mesa.parte(i, id, 0., false);
                 }
             }
             self.olvidar(id);
@@ -3254,7 +3273,16 @@ impl Motor {
         let v = self.seguimiento.remove(&id);
         if let Some(s) = self.registro.pendientes.remove(&id) {
             let mut c = oido::abre(&self.comun);
-            c.cupo.vivas[self.indice].remove(&s);
+            let parada = self.protege
+                && self
+                    .registro
+                    .diario
+                    .seguros
+                    .get(&s)
+                    .is_some_and(|a| !a.vivas.is_empty());
+            if !parada && !self.registro.pendientes.values().any(|otra| *otra == s) {
+                c.cupo.retirar(self.indice, &s);
+            }
             let adoptada = v.as_ref().is_some_and(|v| v.esperado.is_none());
             let falta = v.is_some_and(|v| v.llenado > 0.0 || v.paso == Paso::Contrastar);
             // Otra orden adoptada del mismo contrato no es dueña de la reserva.
@@ -3275,7 +3303,7 @@ impl Motor {
             return;
         };
         // Tras preguntar_todo aún puede contestar un envío anterior del mismo id.
-        if (v.cambio.is_some() || p.cambio.is_some()) && (!v.en_vuelo || p.envio != v.envio) {
+        if p.envio != v.envio || (v.cambio.is_some() || p.cambio.is_some()) && !v.en_vuelo {
             return;
         }
         v.en_vuelo = false;
@@ -3486,7 +3514,14 @@ impl Motor {
             }
             let seguros = &self.registro.diario.seguros;
             if let Some(n) = r.contratos {
-                let quedan = |s: &String| comun.cupo.quedan(s, n);
+                let quedan = |s: &String| {
+                    let mut q = comun.cupo.quedan(s, n);
+                    // El cupo compartido tampoco debe frenar el cambio de precio de una salida.
+                    if comun.tope.is_some() {
+                        q.cerrar = u32::MAX;
+                    }
+                    q
+                };
                 r.mesa.quedan(r.nombres.iter().map(quedan).collect());
             }
             let lineas = r.nombres.iter().enumerate();
@@ -4613,8 +4648,9 @@ async fn vigilar<B: Bolsa>(
         }
         if (!iniciada || motor.revisar_abiertas()) && Instant::now() >= consultar_abiertas {
             motor.resueltas.clear();
+            let previas = motor.por_contrastar();
             match esperar!(b.abiertas()) {
-                Ok(abiertas) => match motor.confirmar(&abiertas, b.ahora()) {
+                Ok(abiertas) => match motor.confirmar_lista(&abiertas, b.ahora(), &previas) {
                     Ok(()) => iniciada = true,
                     Err(e) => {
                         eprintln!("órdenes sin conciliar: {e}");

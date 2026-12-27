@@ -206,6 +206,53 @@ fn el_aviso_de_retirada_solo_libera_la_linea_una_vez() {
         .is_empty());
 }
 
+// Sin conservar la parada al quitar la normal, desaparece un contrato del recuento de N.
+#[test]
+fn una_parada_sola_sigue_ocupando_su_contrato() {
+    let (mut m, _) = dos_motores(Some(1.0));
+    let alta = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+    m.protege = true;
+    m.registro
+        .diario
+        .seguros
+        .entry(S.into())
+        .or_default()
+        .vivas
+        .insert("s".into(), (90., T));
+    m.respuesta(&alta, acuse(&alta, "CANCELED", 100., 0.2, 0.), 1);
+    assert!(oido::abre(&m.comun).cupo.vivas[0].contains(S));
+    m.registro.diario.seguros.clear();
+    m.gestionar(T + 1, &libro(T), true, None).unwrap();
+    assert!(!oido::abre(&m.comun).cupo.vivas[0].contains(S));
+}
+
+// Sin el paso libre de la salida al cambiar el precio, con 60 contratos la venta queda atrás.
+#[test]
+fn el_cupo_comun_no_congela_el_precio_de_un_cierre() {
+    let (mut a, _) = dos_motores(Some(1.0));
+    let c = cuenta(0.5, 50.);
+    let p = decidir_en(&mut a, T, &c, &[(S, 0.)]).remove(0);
+    a.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.,
+            sigue: true,
+        }),
+        1,
+    );
+    let r = a.ronda.as_mut().unwrap();
+    r.contratos = Some(60);
+    r.mesa.habilitar_movimientos();
+    r.mesa.quiero(0, 0.);
+    let mut libros = libro(T + 6100);
+    libros.get_mut(S).unwrap().venta = 100.5;
+    let p = unico(
+        a.gestionar(T + 6100, &libros, false, None).unwrap(),
+        Metodo::Put,
+    );
+    assert!(p.no_abre());
+}
+
 fn plaza() -> Testnet {
     plaza_con_catalogo(json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"}]}))
 }
@@ -770,6 +817,56 @@ fn dos_ids_no_comparten_la_propiedad_de_una_reserva() {
         5,
     );
     assert!(oido::abre(&a.comun).reservas.is_empty());
+}
+
+// Si se resuelven dudas nacidas después de pedir openOrders, el 8 queda libre sin contrastarlo.
+#[test]
+fn la_lista_solo_resuelve_las_dudas_que_ya_existian() {
+    let mut m = motor();
+    m.confirmar(&Abiertas::from([(7, S.into()), (8, "B".into())]), T)
+        .unwrap();
+    m.seguimiento.get_mut(&7).unwrap().paso = Paso::Contrastar;
+    let antes = m.por_contrastar();
+    m.seguimiento.get_mut(&8).unwrap().paso = Paso::Contrastar;
+    m.confirmar_lista(&Abiertas::new(), T + 1, &antes).unwrap();
+    assert_eq!(m.registro.pendientes, Abiertas::from([(8, "B".into())]));
+    assert!(m.revisar_abiertas());
+}
+
+// Sin dar por terminada la línea tras el doble contraste, la corrección de UTC deja una viva fantasma.
+#[test]
+fn perder_la_orden_y_corregir_el_reloj_no_inmoviliza_la_linea() {
+    let (mut a, mut b) = dos_motores(Some(1.0));
+    let c = cuenta(0., 50.);
+    let p = decidir_en(&mut a, T, &c, &[(S, 0.5)]).remove(0);
+    a.respuesta(&p, Err("perdida".into()), 10);
+    let lee = unico(a.programar(T + 1, vec![], true), Metodo::Get);
+    a.respuesta(&lee, Ok(Respuesta::Ausente), NO_LLEGA_MS + 10);
+    a.confirmar(&Abiertas::new(), T - 1).unwrap();
+    assert!(a.ronda.as_ref().unwrap().mesa.quieta());
+    assert!(decidir_en(&mut b, T + 2, &c, &[("B", 0.5)]).is_empty());
+    a.contrastar_cuenta = false;
+    decidir_en(&mut a, T + 3, &c, &[(S, 0.)]);
+    assert_eq!(decidir_en(&mut b, T + 4, &c, &[("B", 0.5)]).len(), 1);
+}
+
+// Un POST atrasado no contesta por el GET. El contraste privado sí lleva su número de envío.
+#[test]
+fn un_acuse_anterior_no_retira_el_cupo_del_envio_actual() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.preguntar_todo(10);
+    let lee = unico(m.programar(T + 20, vec![], true), Metodo::Get);
+    m.respuesta(&p, acuse(&p, "FILLED", 100., 0.75, 0.75), 30);
+    assert!(m.seguimiento[&7].en_vuelo);
+    m.respuesta(&lee, acuse(&lee, "NEW", 100., 0.75, 0.), 40);
+    let otra = unico(m.por_conciliar(&cuenta(0.15, INICIO)), Metodo::Get);
+    m.respuesta(
+        &otra,
+        acuse(&otra, "PARTIALLY_FILLED", 100., 0.75, 0.15),
+        50,
+    );
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.15);
 }
 
 // Cada uno usa su propio diario. Los identificadores pueden coincidir.

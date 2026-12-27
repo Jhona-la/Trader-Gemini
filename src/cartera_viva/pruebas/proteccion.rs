@@ -340,6 +340,9 @@ async fn vuelta_espera_la_parada_y_el_acuse_del_temporizador() {
     paso(&mut m, T + 31_000, &plana, None);
     for ms in [31_000, 32_000] {
         pulso(&b, &mut m, ms, 100.0, false).await;
+        if ms == 32_000 {
+            assert!(!oido::abre(&m.comun).cupo.vivas[m.indice].contains(A));
+        }
         paso(&mut m, T + ms, &plana, None);
     }
     assert!(!m.limpia());

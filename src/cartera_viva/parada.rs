@@ -137,7 +137,9 @@ impl Motor {
             a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
             if let Some(orden) = a.siguiente(s, t, c, reglas) {
                 if orden.0 == Post {
-                    oido::abre(&self.comun).cupo.puesta(s, true);
+                    let mut comun = oido::abre(&self.comun);
+                    comun.cupo.puesta(s, true);
+                    comun.cupo.vivas[self.indice].insert(s.clone());
                 }
                 a.intento = u64::MAX;
                 self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
@@ -197,9 +199,11 @@ impl Motor {
             a.intento = t + minutos * MINUTO_MS;
             a.hasta = a.hasta.max(a.intento);
             // Si el ciclo acaba de cambiar, puede ser del anterior: mejor contar una de más.
-            oido::abre(&self.comun)
-                .cupo
-                .no_cuenta(&s, t.saturating_sub(5_000));
+            let mut comun = oido::abre(&self.comun);
+            comun.cupo.no_cuenta(&s, t.saturating_sub(5_000));
+            if a.vivas.is_empty() && !self.registro.pendientes.values().any(|k| k == &s) {
+                comun.cupo.retirar(self.indice, &s);
+            }
             una_vez(format!("BOLSA {s} sin parada, Binance dice {codigo}"));
         } else {
             a.intento = 0;
@@ -209,6 +213,9 @@ impl Motor {
             let fin = acuse.is_some() && terminales.contains(&estado);
             if quitada || m == Get && v["code"] == -2013 || fin {
                 a.vivas.remove(&id);
+                if a.vivas.is_empty() && !self.registro.pendientes.values().any(|k| k == &s) {
+                    oido::abre(&self.comun).cupo.retirar(self.indice, &s);
+                }
                 if let Some(h) = v["triggerTime"].as_u64().filter(|h| fin && *h > 0) {
                     a.hasta = h.saturating_add(HORA_MS);
                     println!("BOLSA PARADA {s} {h}, sin abrir una hora");

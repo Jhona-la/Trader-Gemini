@@ -302,11 +302,19 @@ async fn dos_tandas_de_dieciseis_usan_las_mismas_dieciseis_conexiones() {
 
 struct Plaza {
     b: Testnet,
+    privado: mpsc::UnboundedSender<oido::Emisor>,
+    posicion: Mutex<f64>,
     pulsos: mpsc::UnboundedSender<Instant>,
     acuses: mpsc::UnboundedSender<()>,
 }
 
 impl Bolsa for Plaza {
+    fn canal(&self) -> Option<&oido::Canal> {
+        self.b.canal()
+    }
+    async fn escuchar(self: Arc<Self>, tx: oido::Emisor) {
+        self.privado.send(tx).unwrap();
+    }
     fn ahora(&self) -> u64 {
         self.b.ahora()
     }
@@ -329,7 +337,7 @@ impl Bolsa for Plaza {
     }
     async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
         self.pulsos.send(Instant::now()).unwrap();
-        Ok(cuenta(0.75, INICIO))
+        Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
     }
     async fn abiertas(&self) -> Resultado<Abiertas> {
         Ok(Abiertas::new())
@@ -362,15 +370,34 @@ fn venta(id: u64, estado: &str, total: &str, lleno: &str) -> Value {
 }
 
 // 3. Quitar la línea que lanza sólo la reposición,
-// «Ok(lote) if !lote.is_empty() => camino.mandar(...)» de esperar.
+// «if !lote.is_empty() { camino.mandar(...) }» de esperar.
 // El ensayo usa vigilar, la mesa, el gobernador y el adaptador HTTP sin tocar un reloj de pared.
 #[tokio::test(start_paused = true)]
 async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
-    let (b, mut red) = servidor().await;
+    for canal_primero in [None, Some(false), Some(true)] {
+        doble_acuse(canal_primero).await;
+    }
+}
+
+// Sin olvidar el identificador terminal en aviso o respuesta, no sale exactamente una reposición.
+async fn doble_acuse(canal_primero: Option<bool>) {
+    let (mut b, mut red) = servidor().await;
+    b.canal = canal_primero.map(|_| oido::Canal::default());
+    let (privado, mut escucha) = mpsc::unbounded_channel();
     let (pulsos, mut vueltas) = mpsc::unbounded_channel();
     let (acuses, mut termina) = mpsc::unbounded_channel();
-    let b = Arc::new(Plaza { b, pulsos, acuses });
-    let estado = ruta("reponer");
+    let b = Arc::new(Plaza {
+        b,
+        pulsos,
+        acuses,
+        privado,
+        posicion: Mutex::new(0.75),
+    });
+    let estado = ruta(match canal_primero {
+        None => "reponer",
+        Some(true) => "primero-canal",
+        Some(false) => "primero-http",
+    });
     let config = Configuracion {
         estado: &estado,
         alto: &estado.with_extension("alto"),
@@ -379,7 +406,7 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         referencia: Some((dia_utc(T), INICIO)),
         ..Default::default()
     };
-    let vigia = vigilar(b, Arc::new(seis_nulo()), motor().registro, config);
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
     let guion = async {
         sin_adelantar(vueltas.recv()).await.unwrap();
         advance(Duration::from_secs(1)).await;
@@ -405,9 +432,34 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         assert!(quitar.linea.starts_with("DELETE "));
         advance(Duration::from_millis(5)).await;
         assert_eq!(pulso.elapsed(), Duration::from_millis(5));
-        quitar.responde(venta(id, "CANCELED", "0.75", "0.15"));
-        sin_adelantar(termina.recv()).await.unwrap();
-        let nueva = sin_adelantar(red.recv()).await.unwrap();
+        let tx = if canal_primero.is_some() {
+            Some(sin_adelantar(escucha.recv()).await.unwrap())
+        } else {
+            None
+        };
+        let aviso = json!({"e":"ORDER_TRADE_UPDATE", "T":T+24_005, "E":T+24_006,
+            "o":{"s":S,"c":format!("{PREFIJO}{id}"),"i":12,"S":"SELL","q":"0.75",
+            "z":"0.15","X":"CANCELED","ps":"LONG"}});
+        if canal_primero.is_some() {
+            *b.posicion.lock().unwrap() = 0.60;
+        }
+        let acuse = venta(id, "CANCELED", "0.75", "0.15");
+        // Se entrega la segunda copia cuando la primera ya llevó el nuevo POST al cable.
+        let nueva = if canal_primero == Some(true) {
+            tx.unwrap().send(aviso).await.unwrap();
+            let nueva = sin_adelantar(red.recv()).await.unwrap();
+            quitar.responde(acuse);
+            sin_adelantar(termina.recv()).await.unwrap();
+            nueva
+        } else {
+            quitar.responde(acuse);
+            sin_adelantar(termina.recv()).await.unwrap();
+            let nueva = sin_adelantar(red.recv()).await.unwrap();
+            if let Some(tx) = tx {
+                tx.send(aviso).await.unwrap();
+            }
+            nueva
+        };
         assert!(pulso.elapsed() < Duration::from_millis(20));
         assert!(
             vueltas.try_recv().is_err(),

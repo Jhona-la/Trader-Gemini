@@ -123,6 +123,13 @@ impl Cupo {
         self.a_la_vez = self.a_la_vez.max(self.con_orden.len());
     }
 
+    pub(super) fn retirar(&mut self, i: usize, s: &str) {
+        self.vivas[i].remove(s);
+        if self.vivas.iter().all(|ordenes| !ordenes.contains(s)) {
+            self.con_orden.remove(s);
+        }
+    }
+
     /// Un sitio para esta orden. Quien abre deja otro para salir. Cerrar se puede siempre: Binance lo admite aunque se haya
     /// llegado al umbral, y sólo se apunta.
     pub(super) fn reservar(&mut self, s: &str, cierre: bool) -> Option<()> {
@@ -164,6 +171,20 @@ impl Cupo {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    // Hasta la última retirada cuenta una sola vez, incluso entre dos pulsos.
+    #[test]
+    fn el_ultimo_que_se_despide_libera_el_contrato() {
+        let mut c = Cupo::default();
+        let s = String::from("A");
+        for i in 0..2 {
+            c.mira(CICLO_MS, i, std::iter::once(&s));
+        }
+        c.retirar(0, &s);
+        assert!(c.con_orden.contains(&s));
+        c.retirar(1, &s);
+        assert!(c.con_orden.is_empty());
+    }
 
     #[test]
     fn el_umbral_de_binance_no_se_alcanza_nunca() {

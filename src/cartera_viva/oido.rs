@@ -679,8 +679,11 @@ impl Motor {
             let v = &self.seguimiento[&id];
             let q = c.posiciones.get(s).copied().unwrap_or_default();
             let duda = (q - r.mesa.posicion(i)).abs() >= r.filtros[i].limite.step_size * 1e-3;
-            (duda && !v.en_vuelo && v.paso == Paso::Esperar)
-                .then(|| Pedido::seguimiento(s, id, false))
+            (duda && !v.en_vuelo && v.cambio.is_none() && v.paso == Paso::Esperar).then(|| {
+                let mut p = Pedido::seguimiento(s, id, false);
+                p.envio = v.envio;
+                p
+            })
         });
         faltan.take(MAX_ENVIOS).collect()
     }
