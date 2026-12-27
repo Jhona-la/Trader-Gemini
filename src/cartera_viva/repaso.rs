@@ -199,13 +199,13 @@ impl Contrato {
             (ultimo, libro)
         };
         let mut sigue = {
-            let (ultimo, _) = hasta(0, None);
-            Paso::al_llegar(ultimo, hasta(TARDA_MS, None).1)
+            let (ultimo, ve) = hasta(0, None);
+            Paso::nuevo(ultimo, ve, hasta(TARDA_MS, None).1)
         };
         (1..).map(move |k| {
-            let (ultimo, _) = hasta(k * CADA_MS, Some(&mut sigue));
-            let (_, libro) = hasta(k * CADA_MS + TARDA_MS, Some(&mut sigue));
-            std::mem::replace(&mut sigue, Paso::al_llegar(ultimo, libro))
+            let (ultimo, ve) = hasta(k * CADA_MS, Some(&mut sigue));
+            let (_, hay) = hasta(k * CADA_MS + TARDA_MS, Some(&mut sigue));
+            std::mem::replace(&mut sigue, Paso::nuevo(ultimo, ve, hay))
         })
     }
 }
@@ -214,7 +214,8 @@ impl Contrato {
 #[derive(Clone, Copy)]
 struct Paso {
     ultimo: f64,
-    /// El mejor precio de compra y el de venta, cuando llega la orden.
+    /// El mejor precio de compra y el de venta al decidir: a eso se manda la orden. Lo que pase mientras viaja no lo cambia,
+    /// pero si al llegar ya cruzaría, Binance la rechaza: NaN, y no hay orden hasta el paso siguiente.
     libro: [f64; 2],
     /// Dólares negociados a ese precio o más allá, mientras espera: hasta la última operación que lo pasa de largo, y todos.
     pasa: [f32; 2],
@@ -222,10 +223,13 @@ struct Paso {
 }
 
 impl Paso {
-    fn al_llegar(ultimo: f64, libro: [f64; 2]) -> Self {
+    fn nuevo(ultimo: f64, [compra, vende]: [f64; 2], hay: [f64; 2]) -> Self {
         Self {
             ultimo,
-            libro,
+            libro: [
+                if compra >= hay[1] { f64::NAN } else { compra },
+                if vende <= hay[0] { f64::NAN } else { vende },
+            ],
             pasa: [0.0; 2],
             toca: [0.0; 2],
         }
@@ -792,7 +796,37 @@ mod pruebas {
         let ve = |v: &Visto, k: usize| -> Vec<_> {
             v.paso(k).iter().map(|p| (p.ultimo, p.libro)).collect()
         };
-        assert!((0..=corte).all(|k| ve(&uno, k) == ve(&otro, k)));
+        // Al cerrar aún no se ha negociado nada, y no hay libro
+        assert!((1..=corte).all(|k| ve(&uno, k) == ve(&otro, k)));
+    }
+
+    /// El caso que debe fallar: que la orden sepa a cuánto estará el libro cuando llegue. Lo vio el revisor de GitHub.
+    #[test]
+    fn la_orden_sale_al_precio_que_se_veia_al_decidir() {
+        let trato = |ms: u32, precio: u32, dolares: f32| [ms, precio, dolares.to_bits()];
+        let c = |viaje: &[[u32; 3]]| Contrato {
+            nombre: "UNO".into(),
+            filtro: None,
+            vuelve_antes: None,
+            velas: [vec![100.0; HORAS], vec![1e6; HORAS]],
+            decimales: 1.0,
+            tratos: [&[trato(1, 100, -1.0), trato(2, 101, 1.0)], viaje].concat(),
+        };
+        let ve = |viaje: &[[u32; 3]]| -> Vec<_> {
+            (c(viaje).pasos(0.0).skip(1).take(2))
+                .map(|p| p.libro)
+                .collect()
+        };
+        // Sin nada por el camino, lo de siempre
+        assert_eq!(ve(&[]), [[100.0, 101.0]; 2]);
+        // Baja mientras viaja: la compra a 100 ya cruzaría a quien vende a 98, y la venta espera arriba, a 101
+        let baja = ve(&[trato(15_400, 97, -1.0), trato(15_500, 98, 1.0)]);
+        assert!(baja[0][0].is_nan() && baja[0][1] == 101.0, "{baja:?}");
+        assert_eq!(baja[1], [97.0, 98.0]);
+        // Sube: la compra se queda atrás, a 100, y es la venta la que ya no vale
+        let sube = ve(&[trato(15_400, 104, 1.0), trato(15_500, 103, -1.0)]);
+        assert!(sube[0][0] == 100.0 && sube[0][1].is_nan(), "{sube:?}");
+        assert_eq!(sube[1], [103.0, 104.0]);
     }
 
     #[test]
@@ -804,23 +838,25 @@ mod pruebas {
             vuelve_antes: None,
             velas: [vec![100.0; HORAS], vec![1e6; HORAS]],
             decimales: 100.0,
-            // Antes de que llegue la orden; al mismo precio, que no la llena; por debajo; al mismo precio, sin contar; y luego
+            // Lo que se ve al decidir. Antes de que llegue la orden; al mismo precio, que no la llena; por debajo; al mismo
+            // precio, sin contar; y luego
             tratos: vec![
-                vende(500, 10_000, 9e9),
-                vende(5_000, 10_000, 1_000.0),
-                vende(14_000, 9_999, 2_040.0),
-                vende(14_500, 10_000, 500.0),
-                vende(15_500, 10_000, 100.0),
-                vende(29_000, 9_998, 1e9),
+                vende(14_000, 10_000, 1.0),
+                vende(15_500, 10_000, 9e9),
+                vende(20_000, 10_000, 1_000.0),
+                vende(29_000, 9_999, 2_040.0),
+                vende(29_500, 10_000, 500.0),
+                vende(30_500, 10_000, 100.0),
+                vende(44_000, 9_998, 1e9),
             ],
         };
-        let pasos: Vec<_> = c.pasos(0.0).take(3).collect();
+        let pasos: Vec<_> = c.pasos(0.0).skip(1).take(3).collect();
         assert_eq!((pasos[0].ultimo, pasos[0].libro), (100.0, [100.0, 100.01]));
         assert_eq!(
             (pasos[0].toca, pasos[0].pasa),
             ([3_640.0, 0.0], [3_040.0, 0.0])
         );
-        // Lo de los quince segundos y medio todavía le llega: la siguiente no está puesta hasta un segundo después
+        // Lo de medio segundo después de volver a decidir todavía le llega: la siguiente no está puesta hasta un segundo después
         let pon = |lado, falta| Orden {
             lado,
             precio: 100.0,

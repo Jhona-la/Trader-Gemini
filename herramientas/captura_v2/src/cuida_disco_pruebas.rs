@@ -412,10 +412,15 @@ fn hay_cosas_que_no_toca_nunca() {
     std::os::unix::fs::symlink(c.0.join("estudios/datos"), c.0.join("estudios/tmp/enlace"))
         .unwrap();
     assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
+    // Ni una compilación vieja si dentro hay algo que salvar.
+    let vieja = c.compila("salidas/vieja/target", 900);
+    assert_eq!(lo_que_sobra(&r, ahora_ms()).len(), 1);
+    let mut r = r;
+    r.reglas[0].salvo.push(clave(&vieja.join("release/deps")));
+    assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
     // Tampoco si la carpeta que se manda barrer es ella misma un enlace.
     #[cfg(unix)]
     {
-        let mut r = r;
         std::os::unix::fs::symlink(c.0.join("estudios/datos"), c.0.join("otra_tmp")).unwrap();
         r.reglas[1].donde = vec![c.0.join("otra_tmp")];
         assert_eq!(lo_que_sobra(&r, ahora_ms()), []);

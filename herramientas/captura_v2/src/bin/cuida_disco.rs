@@ -697,10 +697,15 @@ fn es_cache(dir: &Path) -> bool {
 
 fn sobra_en(dir: &Path, r: &Regla, ahora: u64, sale: &mut Vec<Sobra>) {
     let viejo = |s: &Suma| s.nuevo + r.sin_tocar_h * HORA <= ahora;
-    if r.salvo.iter().any(|s| dentro(&clave(dir), s)) {
+    let suya = clave(dir);
+    if r.salvo.iter().any(|s| dentro(&suya, s)) {
         return;
     }
     if r.que == Que::Compilaciones && es_cache(dir) {
+        // Lo que hay que salvar está dentro: no se toca ninguna de sus piezas
+        if r.salvo.iter().any(|s| dentro(s, &suya)) {
+            return;
+        }
         let mut p = Vec::new();
         piezas(dir, 2, &mut p);
         let mut suma = Suma::default();
