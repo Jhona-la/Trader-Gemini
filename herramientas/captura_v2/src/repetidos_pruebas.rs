@@ -160,6 +160,33 @@ fn una_carpeta_con_algo_reciente_no_se_toca() {
     assert!(id(&a) == id(&c) && id(&b) != id(&a) && !sola(&b));
 }
 
+/// El caso que debe fallar: se comparan, y antes de unirlos alguien guarda encima de uno de los dos.
+#[test]
+fn lo_que_se_guarda_mientras_se_miraba_no_se_pisa() {
+    for cambia in ["uno", "dos", ""] {
+        let m = Mesa::nueva("carrera");
+        let [a, b] = ["uno", "dos"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+        let mut c = Cerradas::default();
+        for l in ["uno", "dos"] {
+            c.lote(m.0.join("salidas").join(l), en(15), &[]);
+        }
+        let f = [0, 1].map(|i| Ficha::de(&c, i).unwrap());
+        if !cambia.is_empty() {
+            // Como guarda un editor: otro archivo con ese nombre, del mismo tamaño y con la misma fecha
+            let (p, nuevo) = (m.0.join("salidas").join(cambia).join("x.txt"), m.0.join("n"));
+            fs::write(&nuevo, "nuevo".repeat(5000)).unwrap();
+            pon_fecha(&nuevo, fs::metadata(&p).unwrap().modified().unwrap()).unwrap();
+            fs::rename(&nuevo, p).unwrap();
+        }
+        let siguen = || f.iter().all(|f| f.sigue(&c.archivos[f.i]));
+        assert_eq!(une(&a, &b, siguen).is_ok(), cambia.is_empty());
+        assert_eq!(id(&a) == id(&b), cambia.is_empty());
+        let queda = |p: &Path| fs::read_to_string(p).unwrap().starts_with("nuevo");
+        assert_eq!([queda(&a), queda(&b)], [cambia == "uno", cambia == "dos"]);
+        assert!(!b.with_file_name(NUEVO).exists() && !sola(&b));
+    }
+}
+
 #[test]
 fn hay_archivos_que_no_se_unen_nunca() {
     let m = Mesa::nueva("nunca");
@@ -245,16 +272,16 @@ fn si_no_se_puede_unir_todo_sigue_como_estaba() {
     let m = Mesa::nueva("falla");
     let a = m.pon("salidas/uno/x.txt", "igual");
     let b = m.0.join("salidas/dos/x.txt");
-    assert!(une(&a, &b).is_err(), "la carpeta no existe");
+    assert!(une(&a, &b, || true).is_err(), "la carpeta no existe");
     let b = m.pon("salidas/dos/x.txt", "otro");
     let falta = m.0.join("salidas/uno/no_existe");
-    assert!(une(&falta, &b).is_err());
+    assert!(une(&falta, &b, || true).is_err());
     assert_eq!(fs::read_to_string(&b).unwrap(), "otro".repeat(5000));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
     // Un sobrante de una vez anterior no estorba, y lo de sólo lectura también se une.
     fs::write(b.with_file_name(".uno~"), "resto").unwrap();
     solo_lectura(&b, true).unwrap();
-    une(&a, &b).unwrap();
+    une(&a, &b, || true).unwrap();
     assert_eq!(id(&a), id(&b));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
 }
