@@ -95,7 +95,7 @@ impl Cambios {
         c: &Configuracion<'_>,
         mut inicial: Mapa<String>,
         ultimo: Option<&Arc<Hecho>>,
-    ) -> Lector {
+    ) -> Resultado<Lector> {
         if let Some(h) = c.hasta {
             inicial.insert(HASTA.into(), h.to_string());
         }
@@ -127,15 +127,13 @@ impl Cambios {
         let mut cola = oido::abre(&self.cola);
         cola.anterior = c.hasta;
         if let Some(h) = ultimo {
-            match l.cargar(h, 0) {
-                Ok(v) => {
-                    cola.anterior = v.hasta;
-                    cola.vigente = Some(Arc::new(v));
-                }
-                Err(e) => rechazo(e),
-            }
+            // Sin lo que ya había tomado no sigue: con lo de antes decidiría con unos modelos, una lista y una hora viejos.
+            let (n, v) = (h.numero, l.cargar(h, 0));
+            let v = v.map_err(|e| format!("no se puede volver al cambio {n}: {e}"))?;
+            cola.anterior = v.hasta;
+            cola.vigente = Some(Arc::new(v));
         }
-        l
+        Ok(l)
     }
 
     pub(super) fn iniciar(
@@ -143,7 +141,7 @@ impl Cambios {
         c: &Configuracion<'_>,
         r: &Registro,
         otro: Option<&Registro>,
-    ) -> JoinSet<()> {
+    ) -> Resultado<JoinSet<()>> {
         let ultimo = std::iter::once(r)
             .chain(otro)
             .filter_map(|r| r.diario.cambio.as_ref())
@@ -152,7 +150,7 @@ impl Cambios {
             .into_iter()
             .filter_map(|n| Some((n.into(), std::env::var(n).ok()?)))
             .collect();
-        let mut lector = self.lector(c, inicial, ultimo);
+        let mut lector = self.lector(c, inicial, ultimo)?;
         // Antes de la primera decisión.
         lector.mirar();
         let lector = Arc::new(Mutex::new(lector));
@@ -169,7 +167,7 @@ impl Cambios {
                 }
             }
         });
-        tareas
+        Ok(tareas)
     }
 
     pub(super) fn toca(&self, t: u64, n: u64) -> bool {

@@ -1513,7 +1513,11 @@ async fn cambio_quita_una_posicion_cubierta_sin_liquidar_las_demas() {
     };
     let orden = json!({"numero":1,"desde":T+31_000,"entorno":{"TG_CARTERA_BOLSA_QUITA":A}});
     std::fs::write(archivo, orden.to_string()).unwrap();
-    cambios.lector(&cfg, Mapa::new(), None).revisar(T).unwrap();
+    cambios
+        .lector(&cfg, Mapa::new(), None)
+        .unwrap()
+        .revisar(T)
+        .unwrap();
     let receta = Receta::Bolsa(ajustes(&cfg).unwrap());
     let lazo = vigilar(b.clone(), receta, m.registro, cfg);
     let comprueba = async {

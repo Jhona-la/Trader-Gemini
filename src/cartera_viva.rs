@@ -4514,7 +4514,8 @@ pub async fn ejecutar(
         )
         .await?;
         let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
-            .map(|c| c.iniciar(&config, &registro, None));
+            .map(|c| c.iniciar(&config, &registro, None))
+            .transpose()?;
         return llevar(b, seis, registro, retoma, config).await;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
@@ -4559,7 +4560,8 @@ pub async fn ejecutar(
         ..config
     };
     let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
-        .map(|c| c.iniciar(&config, &registro, Some(&suyo)));
+        .map(|c| c.iniciar(&config, &registro, Some(&suyo)))
+        .transpose()?;
     let bolsa = Arc::new(bolsa);
     let aparte = async {
         let fin = llevar(bolsa, Receta::Bolsa(ajustes), suyo, reanuda, otra).await;
