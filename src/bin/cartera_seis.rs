@@ -36,6 +36,8 @@
 //! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
+//! TG_CARTERA_BOLSA_PARADA=1 deja en Binance una parada por cada posición de bolsa y un temporizador que quita sus órdenes si
+//! el programa calla dos minutos. Lo abierto queda protegido aunque se apague el PC. Sin ella no se pide nada de eso.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
 //! el libro, menos las parejas. Sin ella se cruza todo a la hora.
 //! TG_CARTERA_PAREJAS, de 0 a 5, son las veces el capital que lleva además en parejas: la misma moneda vendida en un

@@ -1,0 +1,192 @@
+//! La parada y el temporizador no ocupan turnos de Mesa.
+use super::*;
+use Metodo::{Delete, Get, Post};
+const ALGO: &str = "/fapi/v1/algoOrder";
+const RELOJ: &str = "/fapi/v1/countdownCancelAll";
+type Orden = (Metodo, String, String);
+pub(super) type Acuse = (String, String, Metodo, Value);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Seguro {
+    lado: f64,
+    desde: u64,
+    salto: f64,
+    hasta: u64,
+    // Precio con signo y última confirmación. Cero obliga a consultar antes de repetir.
+    pub(super) vivas: Mapa<(f64, u64)>,
+    renovar: u64,
+    #[serde(skip)]
+    intento: u64,
+    #[serde(skip)]
+    proximo: u64,
+}
+fn prefijo(s: &str) -> String {
+    format!("tgpb1-{}-", &sha256_hex(s.as_bytes())[..12])
+}
+pub(super) fn leer(v: &Value) -> Option<(&str, &str, f64)> {
+    let (s, id) = (simbolo(v).ok()?, v["clientAlgoId"].as_str()?);
+    let n = id.strip_prefix(&prefijo(s))?;
+    let p = numero(&v["triggerPrice"]).ok()?;
+    let x = match (v["side"].as_str()?, v["positionSide"].as_str()?) {
+        ("SELL", "LONG") => p,
+        ("BUY", "SHORT") => -p,
+        _ => return None,
+    };
+    let tipo = v["orderType"] == "STOP_MARKET" && v["algoType"] == "CONDITIONAL";
+    let cierre = v["workingType"] == "MARK_PRICE" && v["closePosition"] == true;
+    (tipo && cierre && p > 0.0 && id.len() <= 36 && n.parse::<u64>().ok()?.to_string() == n)
+        .then_some((s, id, x))
+}
+impl Seguro {
+    pub(super) fn bloqueada(&self, t: u64) -> bool {
+        let falta = |u| t.saturating_sub(u) >= 120_000;
+        let sirve = |&(x, u): &(f64, u64)| u > 0 && x * self.lado > 0.0 && !falta(u);
+        let ausente = self.lado == 0.0 && !self.vivas.is_empty();
+        let tarde = self.lado != 0.0 && falta(self.desde) && !self.vivas.values().any(sirve);
+        t < self.hasta || ausente || tarde
+    }
+    fn siguiente(&mut self, s: &str, t: u64, c: &Cuenta, reglas: &Mapa<Reglas>) -> Option<Orden> {
+        (t >= self.intento).then_some(())?;
+        let por_id =
+            |m, id: &str| Some((m, id.to_owned(), format!("clientAlgoId={}", codificar(id))));
+        let revisar = |u| u == 0 || t.saturating_sub(u) >= MINUTO_MS;
+        if let Some((id, _)) = self.vivas.iter().find(|(_, v)| revisar(v.1)) {
+            return por_id(Get, id);
+        }
+        if self.lado == 0.0 {
+            return por_id(Delete, self.vivas.keys().next()?);
+        }
+        (t.saturating_sub(self.desde) >= 30_000).then_some(())?;
+        let (p, f) = (*c.marcas.get(s)?, reglas.get(s)?.limite);
+        let d = (self.salto * 0.5).max(0.05);
+        let disparo = f.round_price(p * (1.0 - self.lado * d), self.lado < 0.0);
+        let banda = 0.7 * d..=1.5 * d;
+        let vale = |x: f64| x.abs() == disparo || banda.contains(&(self.lado - x / p));
+        for (id, &(x, _)) in self.vivas.iter().rev() {
+            if x * self.lado > 0.0 && vale(x) {
+                return por_id(Delete, self.vivas.keys().find(|k| *k != id)?);
+            }
+        }
+        (disparo > 0.0 && (f.min_price..=f.max_price).contains(&disparo)).then_some(())?;
+        let id = format!("{}{t}", prefijo(s));
+        let lado = [Lado::Venta, Lado::Compra][usize::from(self.lado < 0.0)];
+        let q = format!("symbol={}&side={}&positionSide={}&algoType=CONDITIONAL&type=STOP_MARKET&closePosition=true&workingType=MARK_PRICE&triggerPrice={}&clientAlgoId={id}",
+            codificar(s), lado_api(lado), pierna(lado, true), f.format_price(disparo).as_str());
+        self.vivas.insert(id.clone(), (self.lado * disparo, 0));
+        Some((Post, id, q))
+    }
+}
+impl Motor {
+    pub(super) fn iniciar_paradas(&mut self, b: &impl Bolsa, bolsa: bool) {
+        let lista = b.paradas().filter(|_| bolsa);
+        self.protege = lista.is_some();
+        let Some(m) = lista else { return };
+        let seguros = &mut self.registro.diario.seguros;
+        for a in seguros.values_mut() {
+            a.vivas.values_mut().for_each(|v| v.1 = 0);
+        }
+        for (s, id, x) in oido::abre(m).iter().filter_map(leer) {
+            let a = seguros.entry(s.into()).or_default();
+            a.vivas.insert(id.into(), (x, b.ahora()));
+        }
+    }
+    pub(super) fn limpia(&self) -> bool {
+        let sin_orden = |a: &Seguro| a.renovar == 0 && a.proximo == 0 && a.vivas.is_empty();
+        !self.protege || self.registro.diario.seguros.values().all(sin_orden)
+    }
+    pub(super) fn cuidar<B: Bolsa>(&mut self, b: &Arc<B>, foto: &Foto<'_>) {
+        let cuenta = foto.cuenta.filter(|_| self.protege);
+        let Some(c) = cuenta else { return };
+        let (t, o, reglas) = (foto.ahora, foto.objetivo, foto.reglas);
+        self.cupo.mira(t, self.registro.pendientes.values());
+        let seguros = &mut self.registro.diario.seguros;
+        for s in c.posiciones.keys() {
+            seguros.entry(s.clone()).or_default();
+        }
+        for (s, a) in seguros {
+            let lado = c.posiciones.get(s).map_or(0.0, |q| q.signum());
+            if lado == 0.0 && a.lado != 0.0 {
+                a.vivas.values_mut().for_each(|v| v.1 = 0);
+            }
+            if a.lado == 0.0 && lado != 0.0 {
+                a.desde = t;
+            }
+            a.lado = lado;
+            if lado != 0.0 && t >= a.hasta && a.bloqueada(t) {
+                una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
+            }
+            a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
+            if let Some(orden) = a.siguiente(s, t, c, reglas) {
+                if orden.0 == Post {
+                    self.cupo.puesta(s);
+                }
+                a.intento = u64::MAX;
+                self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
+            }
+        }
+    }
+    pub(super) fn renovar<B: Bolsa>(&mut self, b: &Arc<B>, t: u64, fin: bool) {
+        if !self.protege {
+            return;
+        }
+        let r = &mut self.registro;
+        let seguros = &mut r.diario.seguros;
+        for s in r.pendientes.values() {
+            seguros.entry(s.clone()).or_default();
+        }
+        for (s, a) in seguros.iter_mut().filter(|(_, a)| t >= a.proximo) {
+            let ms = match (fin, a.renovar) {
+                (true, 1..) => 0,
+                (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
+                _ => continue,
+            };
+            (a.proximo, a.renovar) = (u64::MAX, if fin { 0 } else { t + 45_000 });
+            let q = format!("symbol={}&countdownTime={ms}", codificar(s));
+            let orden = (Post, String::new(), q);
+            self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
+        }
+    }
+    pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
+        let a = self.registro.diario.seguros.entry(s.clone()).or_default();
+        let misma = v["clientAlgoId"] == id;
+        let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
+        if id.is_empty() {
+            a.proximo = 0;
+            let ms = if a.renovar == 0 { 0.0 } else { 120_000.0 };
+            if v["symbol"] == s && numero(&v["countdownTime"]) == Ok(ms) {
+                return;
+            }
+            (a.proximo, a.renovar) = (t + 10_000, t + 10_000);
+        } else {
+            a.intento = 0;
+            let acuse = leer(&v).filter(|_| misma && v["symbol"] == s);
+            let estado = v["algoStatus"].as_str().unwrap_or_default();
+            let terminales = ["CANCELED", "EXPIRED", "REJECTED", "FINISHED", "TRIGGERED"];
+            let fin = acuse.is_some() && terminales.contains(&estado);
+            if quitada || m == Get && v["code"] == -2013 || fin {
+                a.vivas.remove(&id);
+                if let Some(h) = v["triggerTime"].as_u64().filter(|h| fin && *h > 0) {
+                    a.hasta = h.saturating_add(HORA_MS);
+                    println!("BOLSA PARADA {s} {h}, sin abrir una hora");
+                }
+                return;
+            }
+            if let (Some((_, _, x)), "NEW") = (acuse, estado) {
+                a.vivas.insert(id, (x, t));
+                return;
+            }
+            a.intento = t + 10_000;
+            a.vivas.entry(id).or_default().1 = 0;
+        }
+        una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
+    }
+}
+async fn enviar<B: Bolsa>(b: Arc<B>, s: String, (m, id, q): Orden) -> Acuse {
+    let ruta = if id.is_empty() { RELOJ } else { ALGO };
+    let Ok(mut p) = Peticion::privada(m, ruta, q) else {
+        return (s, id, m, Value::Null);
+    };
+    p.prioridad = CallPriority::Alta;
+    let v = b.auxiliar(&s, p).await.unwrap_or_default();
+    (s, id, m, v)
+}

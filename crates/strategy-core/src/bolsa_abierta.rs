@@ -493,6 +493,10 @@ impl Suyo {
 const JUNTAS: usize = MITADES.len() + 3;
 
 impl Dia {
+    pub fn saltos(&self) -> Vec<(usize, f64)> {
+        self.contratos.iter().map(|c| (c.i, c.salto())).collect()
+    }
+
     /// Lo que se ha apartado cada uno de lo que dicen los demás.
     fn apartados(&self, movidos: &[[f64; JUNTAS]]) -> Vec<[f64; JUNTAS]> {
         (self.filtro.chunks_exact(self.contratos.len()))
@@ -979,6 +983,9 @@ mod pruebas {
         d.contratos[1].mueve = 5e3;
         let topes = d.topes(&REPARTO);
         let cerca = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        let saltos = d.saltos();
+        assert_eq!(saltos[0].0, 0);
+        cerca(saltos[0].1, 0.30);
         cerca(topes[0], 0.09 / 0.30 / 7.0);
         cerca(topes[1], 0.2 / 7.0);
         cerca(topes[2], SUYO);

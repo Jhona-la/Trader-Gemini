@@ -65,6 +65,7 @@ mod gemelos;
 mod guardado;
 mod mapa;
 mod oido;
+mod parada;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -336,6 +337,7 @@ struct Cuenta {
     patrimonio: f64,
     solo_cierre: bool,
     posiciones: Mapa<f64>,
+    marcas: Mapa<f64>,
     tramos: Arc<Tablas>,
     palancas: Mapa<u8>,
     techos: Mapa<f64>,
@@ -414,6 +416,12 @@ trait Bolsa: Send + Sync + 'static {
     }
     fn cuenta(&self, contrastar: bool) -> impl Future<Output = Resultado<Cuenta>> + Send;
     fn abiertas(&self) -> impl Future<Output = Resultado<Abiertas>> + Send;
+    fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
+        None
+    }
+    fn auxiliar(&self, _: &str, _: Peticion) -> impl Future<Output = Resultado<Value>> + Send {
+        async { Err("sin paradas".into()) }
+    }
     /// Se comprueba la zona reservada y el modo de dos lados de la cuenta.
     fn reservada(&self) -> impl Future<Output = Resultado<()>> + Send;
     fn orden(&self, pedido: &Pedido) -> impl Future<Output = Resultado<Respuesta>> + Send;
@@ -852,6 +860,7 @@ struct Objetivo {
     parejas: Vec<gemelos::Pareja>,
     /// Los contratos de bolsa cambian de peso cada poco, con el precio de entonces.
     vivo: Option<cerrada::Vivo>,
+    saltos: Mapa<f64>,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
@@ -1178,6 +1187,8 @@ async fn de_binance(
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Diario {
+    #[serde(default, skip_serializing_if = "Mapa::is_empty")]
+    seguros: Mapa<parada::Seguro>,
     dia: Option<u64>,
     inicio: Option<f64>,
     frenada: bool,
@@ -2243,6 +2254,7 @@ enum Papel {
 }
 
 struct Testnet {
+    paradas: Option<Mutex<Vec<Value>>>,
     papel: Papel,
     #[cfg(test)]
     respuestas:
@@ -2283,6 +2295,7 @@ impl Testnet {
             data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
             papel: Papel::Solo,
+            paradas: None,
             #[cfg(test)]
             respuestas: None,
             canal: None,
@@ -2307,6 +2320,8 @@ impl Testnet {
         let clave = self.clave.to_str().map_err(|_| "clave inválida")?;
         let bolsa = Self {
             papel: Papel::Bolsa,
+            paradas: (std::env::var("TG_CARTERA_BOLSA_PARADA").as_deref() == Ok("1"))
+                .then(Mutex::default),
             gobernador: Arc::clone(&self.gobernador),
             estado_api: Arc::clone(&self.estado_api),
             ..Self::nueva(clave, &self.secreto)?
@@ -2520,6 +2535,11 @@ impl Testnet {
             n += filas(&v)?.len();
             if ruta == ABIERTAS {
                 n -= propias(&v)?.len();
+            } else if let Some(m) = &self.paradas {
+                let nuestras = filas(&v)?.iter().filter(|v| parada::leer(v).is_some());
+                let mut lista = oido::abre(m);
+                *lista = nuestras.cloned().collect();
+                n -= lista.len();
             }
         }
         match n {
@@ -2558,6 +2578,19 @@ impl Testnet {
 }
 
 impl Bolsa for Testnet {
+    fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
+        self.paradas.as_ref()
+    }
+    async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
+        self.reserva()?.comprobar(s)?;
+        if self.paradas.is_none() || !self.es_suyo(s)? {
+            return Err("fuera de bolsa".into());
+        }
+        let (http, texto) = self.enviar(p).await?.ok_or("sin turno")?;
+        let v: Value = serde_json::from_str(&texto).map_err(|_| "acuse ilegible")?;
+        let reconocido = http == 200 || v["code"] == -2013;
+        reconocido.then_some(v).ok_or(texto)
+    }
     async fn revisar_cupo(&self, ahora: u64) {
         if oido::abre(&self.estado_api).toca(ahora) {
             let respuesta = self.privada(ESTADO_API).await;
@@ -2852,6 +2885,8 @@ impl Seguimiento {
 }
 
 struct Motor {
+    protege: bool,
+    auxiliares: JoinSet<parada::Acuse>,
     registro: Registro,
     seguimiento: BTreeMap<u64, Seguimiento>,
     ronda: Option<Ronda>,
@@ -2904,6 +2939,8 @@ impl Motor {
             choques: Mapa::new(),
             tamano: 1.0,
             cupo: cupo::Cupo::default(),
+            protege: false,
+            auxiliares: JoinSet::new(),
         }
     }
 
@@ -2994,7 +3031,6 @@ impl Motor {
                 return;
             }
         }
-        // El gobernador ni siquiera dejó salir el POST. No hay nada que consultar.
         let respuesta = match respuesta {
             Ok(Respuesta::EnLibro(llenado, orden)) => {
                 if let Some(r) = &mut self.ronda {
@@ -3117,10 +3153,24 @@ impl Motor {
             {
                 return Err("se agotaron los identificadores".into());
             }
+            let seguros = &self.registro.diario.seguros;
             if let Some(n) = r.contratos {
-                (self.cupo).mira(ahora, self.registro.pendientes.values());
+                let normal = self.registro.pendientes.values();
+                let extra = seguros.iter().filter(|_| self.protege).flat_map(|(s, a)| {
+                    let primero = a.vivas.values().next();
+                    let x = primero.map_or(0.0, |v| v.0);
+                    // Al invertir, el id de la otra pierna cuenta como un segundo contrato.
+                    let otro = a.vivas.iter().find(|(_, v)| x * v.0 < 0.0);
+                    primero.map(|_| s).into_iter().chain(otro.map(|(id, _)| id))
+                });
+                self.cupo.mira(ahora, normal.chain(extra));
                 let quedan = |s: &String| self.cupo.quedan(s, n);
                 r.mesa.quedan(r.nombres.iter().map(quedan).collect());
+            }
+            for (i, s) in r.nombres.iter().enumerate() {
+                if self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora)) {
+                    r.mesa.no_abre(i);
+                }
             }
             for m in r.segundo(ahora, libros, &mut self.distancias, parada) {
                 let (i, id) = clave(m);
@@ -3782,6 +3832,9 @@ async fn llevar<B: Bolsa>(
 /// otro o no se pudo mirar. Lo suyo se mira lo último.
 async fn despedir<B: Bolsa>(b: &B) -> Resultado<Option<String>> {
     let aviso = b.reservada().await.err();
+    if b.paradas().is_some_and(|p| !oido::abre(p).is_empty()) {
+        return Err("quedan paradas".into());
+    }
     if !b.abiertas().await?.is_empty() || !b.cuenta(true).await?.posiciones.is_empty() {
         return Err("quedan órdenes o posiciones".into());
     }
@@ -3810,6 +3863,7 @@ async fn vigilar<B: Bolsa>(
     let mut guardado = registro.clone();
     let mut motor = Motor::nuevo(registro, b.ahora());
     motor.tamano = config.tamano;
+    motor.iniciar_paradas(b.as_ref(), receta.es_bolsa());
     let mut reloj = Reloj {
         periodo: periodo(receta.es_bolsa()),
         ..Default::default()
@@ -3853,6 +3907,7 @@ async fn vigilar<B: Bolsa>(
         let tic = tokio::select! {
             biased;
             Some(v) = avisos.recv() => { let _ = motor.aviso(prefijo, &v); continue; }
+            Some(Ok(r)) = motor.auxiliares.join_next() => { motor.acuse_parada(r, b.ahora()); continue; }
             instante = pulso.tick() => instante,
         };
         // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
@@ -4105,8 +4160,12 @@ async fn vigilar<B: Bolsa>(
             }
         }
         let parar = config.alto.exists() || config.hasta.is_some_and(|h| ahora >= h);
+        let fin = parar && iniciada && motor.a_cero(cuenta.as_ref());
         if parar {
-            if iniciada && motor.a_cero(cuenta.as_ref()) {
+            if fin && motor.limpia() {
+                if motor.protege {
+                    let _ = motor.registro.guardar(config.estado);
+                }
                 // El cierre también cuesta. Ya está a cero: puede esperar a que quede sitio en el minuto. Si no, se va igual.
                 if let Some(t) = tramo {
                     let (b, nada) = (Arc::clone(&b), Mapa::new());
@@ -4118,15 +4177,17 @@ async fn vigilar<B: Bolsa>(
             }
             motor.registro.diario.liquidando = true;
         }
-        let decision = motor.decidir(Foto {
+        let foto = Foto {
             ahora,
             cuenta: cuenta.as_ref(),
             objetivo: objetivo.as_ref(),
             reglas: &reglas,
             libros: &libros,
             referencia: config.referencia,
-            confiable,
-        });
+            confiable: confiable && !fin,
+        };
+        motor.cuidar(&b, &foto);
+        let decision = motor.decidir(foto);
         if let Some(c) = privado {
             let ronda: &[String] = motor.ronda.as_ref().map_or(&[], |r| &r.nombres);
             b.seguir_libros(c, ronda);
@@ -4136,6 +4197,7 @@ async fn vigilar<B: Bolsa>(
             motor.registro.diario.liquidando = true;
             Vec::new()
         });
+        motor.renovar(&b, ahora, fin);
         if guardado != motor.registro {
             match motor.registro.guardar(config.estado) {
                 Ok(()) => guardado = motor.registro.clone(),
@@ -4224,6 +4286,7 @@ mod pruebas {
     use serde_json::json;
 
     mod por_canal;
+    mod proteccion;
 
     const S: &str = "BTCUSDT";
     const T: u64 = 20_000 * MS_POR_DIA_UTC + 5 * HORA_MS;

@@ -23,6 +23,13 @@ pub(super) fn actualizar_tramos(tablas: &mut Arc<Tablas>, lectura: Resultado<Tab
 }
 
 impl Cuenta {
+    pub(super) fn marca(&mut self, s: &str, q: f64, entrada: &Value, pnl: &Value) {
+        let e = numero(entrada).unwrap_or(f64::NAN);
+        let p = e + numero(pnl).unwrap_or(f64::NAN) / q;
+        if e > 0.0 && p > 0.0 && p.is_finite() {
+            self.marcas.insert(s.into(), p);
+        }
+    }
     pub(super) fn frena(&self, calculado: f64, ahora: u64) -> bool {
         let alto = self.mantenimiento.max(calculado) > 0.5 * self.patrimonio;
         if alto {
@@ -36,6 +43,8 @@ impl Cuenta {
         self.mantenimiento = numero(&foto["totalMaintMargin"])?;
         for f in filas(&foto["positions"])? {
             let s = simbolo(f)?;
+            let q = numero(&f["positionAmt"]).unwrap_or_default();
+            self.marca(s, q, &f["entryPrice"], &f["unrealizedProfit"]);
             if let Ok(tope) = numero(&f["maxNotional"]) {
                 let previo = self.techos.entry(s.into()).or_insert(tope);
                 *previo = previo.min(tope);
@@ -670,6 +679,12 @@ pub(super) async fn calcular(
     o.delante = !cerrada && ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
+    for (i, salto) in match &vivo.regla {
+        Regla::Cerrada(f) => f.saltos(),
+        Regla::Abierta(d, _) => d.saltos(),
+    } {
+        o.saltos.insert(vivo.nombres[i].clone(), salto);
+    }
     o.vivo = Some(vivo);
     Ok(o)
 }
@@ -1143,6 +1158,11 @@ mod pruebas {
                 o.gana.is_empty(),
                 "con la bolsa cerrada no se espera a ganar"
             );
+            for (s, (p, _)) in &o.pesos {
+                if *p != 0.0 {
+                    assert!(o.saltos[s] > 0.12);
+                }
+            }
             let mayor = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs()));
             let suman: f64 = o.pesos.values().map(|p| p.0.abs()).sum();
             assert!(suman <= 1.0 + 1e-9 && suman > 0.0);
@@ -1412,6 +1432,8 @@ mod pruebas {
     /// La misma feria con el reloj de la prueba. Apunta qué se le pide y a qué hora, y una orden se queda en el libro
     /// hasta que se quita.
     struct Puntual {
+        heredadas: Option<Mutex<Vec<Value>>>,
+        relojes: Mutex<Mapa<u64>>,
         feria: Feria,
         falla: Falla,
         empieza: tokio::time::Instant,
@@ -1430,6 +1452,24 @@ mod pruebas {
     }
 
     impl Bolsa for Puntual {
+        fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
+            self.heredadas.as_ref()
+        }
+        async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
+            assert_eq!(
+                (p.metodo, p.ruta),
+                (Metodo::Post, "/fapi/v1/countdownCancelAll")
+            );
+            let q: Mapa<String> = url::form_urlencoded::parse(p.consulta.as_bytes())
+                .into_owned()
+                .collect();
+            let ms = q["countdownTime"].parse::<u64>().unwrap();
+            if ms == 0 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            self.relojes.lock().unwrap().insert(s.into(), ms);
+            Ok(json!({"symbol":s,"countdownTime":ms}))
+        }
         async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
             self.tramos.fetch_add(1, Ordering::Relaxed);
             self.feria.tramos().await
@@ -1497,7 +1537,12 @@ mod pruebas {
 
     /// Diez minutos de cierre con el motor entero, que en los últimos `recoge` ya no entra.
     async fn diez_minutos(falla: Falla, cada: u64, recoge: u64) -> Arc<Puntual> {
+        con_relojes(falla, cada, recoge, false).await
+    }
+    async fn con_relojes(falla: Falla, cada: u64, recoge: u64, activos: bool) -> Arc<Puntual> {
         let b = Arc::new(Puntual {
+            heredadas: activos.then(Mutex::default),
+            relojes: Mutex::default(),
             feria: feria(None),
             falla,
             empieza: tokio::time::Instant::now(),
@@ -1531,6 +1576,18 @@ mod pruebas {
         std::fs::remove_dir_all(&carpeta).unwrap();
         fin.unwrap();
         b
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn al_esperar_el_ultimo_cero_no_reabre_ni_deja_temporizadores() {
+        let fin = con_relojes(Falla::Nada, MINUTO_MS, 0, true);
+        let b = tokio::time::timeout(Duration::from_secs(800), fin)
+            .await
+            .unwrap();
+        let relojes = b.relojes.lock().unwrap();
+        assert!(!relojes.is_empty() && relojes.values().all(|&ms| ms == 0));
+        let puestas = b.puestas.lock().unwrap();
+        assert!(!puestas.is_empty() && puestas.iter().all(|&t| t < T + 10 * MINUTO_MS));
     }
 
     /// Cuántas veces en cada minuto entero.

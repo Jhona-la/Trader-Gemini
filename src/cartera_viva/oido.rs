@@ -569,6 +569,7 @@ impl Testnet {
                 Some("LONG" | "SHORT") if q == 0.0 => continue,
                 _ => return Err("revisar lados".into()),
             }
+            c.marca(&interno, q, &f["ep"], &f["up"]);
             c.posiciones.insert(interno, q);
         }
         c.posiciones.retain(|_, q| *q != 0.0);
