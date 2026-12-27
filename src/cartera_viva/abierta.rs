@@ -604,6 +604,114 @@ mod pruebas {
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
     }
 
+    /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices y cuándo sale cada orden.
+    struct EnMarcha {
+        feria: Feria,
+        empieza: tokio::time::Instant,
+        indices: Mutex<Vec<u64>>,
+        puestas: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl Bolsa for EnMarcha {
+        async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+            self.feria.tramos().await
+        }
+        fn ahora(&self) -> u64 {
+            T + 20_000 + self.empieza.elapsed().as_millis() as u64
+        }
+        async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+            self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
+            match dato {
+                Dato::Hora => return Ok(Value::Null),
+                Dato::Indices => self.indices.lock().unwrap().push(self.ahora()),
+                _ => {}
+            }
+            self.feria.datos(dato).await
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            cerrada::catalogo(&info())
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            Ok(Cuenta {
+                palancas: (0..TODOS).map(|i| (nombre(i), 20)).collect(),
+                ..de_sobra()
+            })
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            if p.metodo == Metodo::Post {
+                (self.puestas.lock().unwrap()).push((p.simbolo.clone(), self.ahora()));
+            }
+            Ok(Respuesta::Parte {
+                llenado: 0.0,
+                sigue: p.metodo != Metodo::Delete,
+            })
+        }
+    }
+
+    /// El motor entero, ocho minutos de un lunes de madrugada. El caso que debe fallar: que entre semana los precios lleguen sin
+    /// el índice, y sólo se decida una vez por hora. Lo vio la revisión del paquete 50.
+    #[tokio::test(start_paused = true)]
+    async fn el_motor_mira_el_indice_cada_minuto_y_compra_en_el_que_toca() {
+        let b = Arc::new(EnMarcha {
+            feria: Feria::nueva(T),
+            empieza: tokio::time::Instant::now(),
+            indices: Mutex::default(),
+            puestas: Mutex::default(),
+        });
+        b.feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
+        let carpeta =
+            std::env::temp_dir().join(format!("abierta_en_marcha_{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let config = Configuracion {
+            activa: true,
+            estado: &carpeta.join("estado.json"),
+            alto: &carpeta.join("ALTO"),
+            hasta: Some(T + 8 * MINUTO_MS),
+            referencia: Some((dia_utc(T), 1e5)),
+            ..Default::default()
+        };
+        let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+        let receta = Receta::Bolsa(con_semana());
+        let fin = vigilar(Arc::clone(&b), receta, registro, config).await;
+        std::fs::remove_dir_all(&carpeta).unwrap();
+        fin.unwrap();
+        let minutos: BTreeSet<_> = (b.indices.lock().unwrap().iter())
+            .map(|t| (t - T) / MINUTO_MS)
+            .collect();
+        assert!((1..8).all(|m| minutos.contains(&m)), "{minutos:?}");
+        let puestas = b.puestas.lock().unwrap();
+        let primera = |s: &str| puestas.iter().find(|(x, _)| x == s).map(|(_, t)| t - T);
+        for s in ["C03USDT", "C04USDT"] {
+            let t = primera(s).unwrap();
+            assert!(
+                (4 * MINUTO_MS..4 * MINUTO_MS + 2_000).contains(&t),
+                "{s} {t}"
+            );
+        }
+        assert!(puestas
+            .iter()
+            .all(|(s, _)| s == "C03USDT" || s == "C04USDT"));
+    }
+
+    /// Lo que se decidió a las 8:59 de Nueva York no sigue comprando a las nueve, aunque no lleguen precios nuevos.
+    #[tokio::test]
+    async fn a_las_nueve_de_nueva_york_no_se_abre_ni_con_lo_de_antes() {
+        let nueve = T + 11 * HORA_MS;
+        let b = Feria::nueva(nueve - MINUTO_MS + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let (nada, mut memoria) = (de_sobra(), Memoria::default());
+        let corte = corte_cada(HORA_MS, b.ahora());
+        let o = calcular(&b, &reglas, corte, &con_semana(), &nada, &mut memoria).await;
+        let o = o.unwrap();
+        assert!(o.abre(nueve - 1) && !o.abre(nueve));
+    }
+
     /// El que se compró espera a venderse más arriba, y a la hora se suelta si ya no promete. El caso que debe fallar: soltar
     /// a la hora el que todavía promete.
     #[tokio::test]

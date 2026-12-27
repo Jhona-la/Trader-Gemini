@@ -849,10 +849,14 @@ impl Objetivo {
         (self.vivo.as_ref()).is_some_and(|v| v.toca(ahora))
     }
 
-    /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos.
+    /// ¿Se puede abrir algo con estos pesos? No con precios de hace más de cinco minutos, ni entre semana con Nueva York
+    /// negociando.
     fn abre(&self, ahora: u64) -> bool {
         let hace = |v: &cerrada::Vivo| (ahora / MINUTO_MS).saturating_sub(v.mirado / MINUTO_MS);
-        (self.vivo.as_ref()).is_none_or(|v| hace(v) <= PRECIO_VIEJO)
+        (self.vivo.as_ref()).is_none_or(|v| {
+            hace(v) <= PRECIO_VIEJO
+                && !(v.abierta() && strategy_core::bolsa_abierta::negocia(ahora))
+        })
     }
 
     /// Los pesos con los precios de ahora y lo que hay en la cuenta. Si no salen, se quedan los de antes.
@@ -3397,6 +3401,9 @@ pub async fn ejecutar(
         });
     let ajustes = ajustes(&config)?;
     println!("BOLSA CADA {} s", ajustes.cada / 1_000);
+    if ajustes.semana.is_some() {
+        println!("BOLSA ENTRE SEMANA, CADA {} s", ajustes.cada_semana / 1_000);
+    }
     if let Some(x) = ajustes.en_uno {
         println!("BOLSA EN UNO {x}: cada contrato, lo suyo");
     }

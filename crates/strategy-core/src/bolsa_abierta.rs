@@ -26,6 +26,11 @@ const ENTRA: f64 = 6.0;
 const GRANDE: f64 = 5e7;
 /// Entre estos minutos del día en Nueva York, de nueve a cuatro, tampoco se abre ninguno.
 const NEGOCIA: std::ops::Range<u64> = 9 * 60..16 * 60;
+
+/// ¿Está Nueva York en esas horas? Entonces no se abre nada, tampoco con lo que se decidió antes.
+pub fn negocia(ms: u64) -> bool {
+    NEGOCIA.contains(&en_nueva_york(ms))
+}
 /// Cuando una acción se parte, o junta varias en una, Binance cambia el contrato de unidad: el precio salta, y durante un rato el
 /// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
 /// abrir hasta que el salto se olvida.
@@ -553,7 +558,7 @@ impl Dia {
         if [notas.len(), lleva.len(), llega.len()] != [self.series; 3] {
             return None;
         }
-        let abre = !NEGOCIA.contains(&en_nueva_york(ahora_ms));
+        let abre = !negocia(ahora_ms);
         let mut salida = vec![f64::NAN; self.series];
         let mut entran = Vec::new();
         let mut orden = Vec::new();
@@ -620,7 +625,7 @@ impl Dia {
         {
             return None;
         }
-        let abre = !NEGOCIA.contains(&en_nueva_york(ahora_ms));
+        let abre = !negocia(ahora_ms);
         let nada = |peso| Quiero { peso, gana: 0.0 };
         let mut salida = vec![nada(f64::NAN); self.series];
         let mut entran = Vec::new();
