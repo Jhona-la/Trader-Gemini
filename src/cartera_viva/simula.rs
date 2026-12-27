@@ -72,6 +72,7 @@ struct Medidas {
     mensajes: u64,
     despertares: u64,
     ultima: u64,
+    por_aviso: bool,
     decisiones: [u64; 2],
     ordenes: [u64; 2],
     llenados: [u64; 2],
@@ -325,10 +326,9 @@ impl Grabada {
         }
     }
     /// Los índices de todos, que Binance manda a la vez.
-    async fn reparte(&self, c: &oido::Canal, xs: &[f32], ms: u64) {
+    fn reparte(&self, c: &oido::Canal, xs: &[f32], ms: u64) {
         for (nombre, &x) in self.monedas.iter().zip(xs).filter(|(_, x)| **x > 0.0) {
-            c.inyecta(json!({"e":"markPriceUpdate","s":nombre,"i":decimal(x),"E":ms}))
-                .await;
+            c.inyecta(json!({"e":"markPriceUpdate","s":nombre,"i":decimal(x),"E":ms}));
             self.estado.lock().unwrap().medidas.mensajes += 1;
         }
     }
@@ -372,7 +372,7 @@ impl Grabada {
                         }
                         let conectado = c.conectado();
                         if conectado && (!exacto || s == 0) {
-                            self.reparte(c, xs, t).await;
+                            self.reparte(c, xs, t);
                         }
                         while let Some(f) = filas.peek() {
                             let ms = inicio + u32::from_le_bytes(f[..4].try_into().unwrap()) as u64;
@@ -383,7 +383,7 @@ impl Grabada {
                             if f[6] == 3 {
                                 // Con su hora exacta. Los del último segundo van en la foto con la que empieza la hora siguiente
                                 if s < 3599 {
-                                    self.reparte(c, instante(&indice, s + 1, self.propias).unwrap_or_default(), ms).await;
+                                    self.reparte(c, instante(&indice, s + 1, self.propias).unwrap_or_default(), ms);
                                 }
                                 continue;
                             }
@@ -393,7 +393,7 @@ impl Grabada {
                             c.inyecta(match f[6] {
                                 2 => json!({"e":"bookTicker","s":s,"b":precio(8),"a":precio(24)}),
                                 _ => json!({"e":"aggTrade","s":s,"p":precio(8)}),
-                            }).await;
+                            });
                             self.estado.lock().unwrap().medidas.mensajes += 1;
                         }
                     }
@@ -771,15 +771,15 @@ impl Bolsa for Grabada {
     fn canal(&self) -> Option<&oido::Canal> {
         self.canal.as_ref()
     }
-    fn mide(&self, despierta: bool, objetivo: Option<&Objetivo>, pedidos: &[Pedido]) {
+    fn mide(&self, despierta: bool, extra: bool, o: Option<&Objetivo>, pedidos: &[Pedido]) {
         let m = &mut self.estado.lock().unwrap().medidas;
         m.despertares += u64::from(despierta);
-        let Some(o) = objetivo else { return };
-        if let Some(v) = o.vivo.as_ref().filter(|v| v.mirado > m.ultima) {
-            m.ultima = v.mirado;
-            m.decisiones[usize::from(o.adelantado)] += 1;
+        let vivo = o.and_then(|o| o.vivo.as_ref());
+        if let Some(v) = vivo.filter(|v| v.mirado > m.ultima) {
+            (m.ultima, m.por_aviso) = (v.mirado, extra);
+            m.decisiones[usize::from(extra)] += 1;
         }
-        if o.adelantado {
+        if m.por_aviso {
             let nuevas = pedidos.iter().filter(|p| p.metodo == Metodo::Post);
             m.extra.extend(nuevas.map(|p| p.id));
         }
