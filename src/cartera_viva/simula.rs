@@ -1364,6 +1364,11 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 lee("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),
             )
             .unwrap(),
+            aperturas: aperturas(
+                lee("TG_CARTERA_BOLSA_APERTURAS"),
+                lee("TG_CARTERA_BOLSA_APERTURAS_SHA256"),
+            )
+            .unwrap(),
         })
     } else {
         let modelos = std::env::var("TG_SIMULA_MODELOS").expect("TG_SIMULA_MODELOS");

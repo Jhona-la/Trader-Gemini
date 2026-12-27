@@ -2,7 +2,7 @@
 //! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. Con la bolsa
 //! abierta, si se pide, la de [`strategy_core::bolsa_abierta`]. En Testnet sólo cotiza uno de cada diez, pero los demás
 //! ayudan a saber qué se mueve junto.
-use super::abierta::{notas, Minutero, Mirada};
+use super::abierta::{notas, Aperturas, Minutero, Mirada};
 use super::*;
 use futures_util::future::join_all;
 use regla::ORDEN;
@@ -191,6 +191,8 @@ pub(super) struct Ajustes {
     pub(super) quita: BTreeSet<String>,
     /// Cuándo da resultados la empresa de cada contrato, y cuándo abre su bolsa si es de Asia.
     pub(super) resultados: Option<Arc<Resultados>>,
+    /// Lo que se espera que hagan las de Asia al abrir su bolsa.
+    pub(super) aperturas: Option<Arc<Aperturas>>,
 }
 
 /// De cada contrato, los ratos en que no se le toca: cuándo puede dar resultados su empresa y cuándo abre su bolsa.
@@ -223,10 +225,12 @@ impl Resultados {
 
     /// Una acción salta con sus resultados entre un 5 y un 20 %, y hacia dónde no se sabe: ni se abre ni se guarda nada suyo.
     /// PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md. Al abrir la bolsa de las de Asia, lo recién comprado pierde: no se abre.
-    /// PREREGISTRO_CUANDO_ABRE_ASIA.md.
-    fn calla(&self, s: &str, ahora: u64, lleva: f64) -> bool {
+    /// PREREGISTRO_CUANDO_ABRE_ASIA.md. `Some(true)`, si lo que se lleva se queda.
+    fn calla(&self, s: &str, ahora: u64) -> Option<bool> {
         (self.0.get(s).into_iter().flatten())
-            .any(|r| (r.0 - Self::ANTES_MS..r.1).contains(&ahora) && !(r.2 && lleva != 0.0))
+            .filter(|r| (r.0 - Self::ANTES_MS..r.1).contains(&ahora))
+            .map(|r| r.2)
+            .min()
     }
 }
 
@@ -261,6 +265,7 @@ impl Default for Ajustes {
             contratos: None,
             quita: BTreeSet::new(),
             resultados: None,
+            aperturas: None,
         }
     }
 }
@@ -410,6 +415,7 @@ impl Vivo {
             desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
         }
         let mut gana = Mapa::new();
+        let mut abiertas = BTreeSet::new();
         let (mut pesos, orden) = match &self.regla {
             Regla::Cerrada(foto) => {
                 let vistos = &mut memoria.vistos;
@@ -429,7 +435,14 @@ impl Vivo {
             }
             Regla::Abierta(dia, sabe) => {
                 let minutero = &mut memoria.minutero;
-                let notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                let mut notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                if let Some(a) = &self.ajustes.aperturas {
+                    for (s, nota) in self.nombres.iter().zip(&mut notas) {
+                        if a.mira(s, ahora, nota, minutero) {
+                            abiertas.insert(s.as_str());
+                        }
+                    }
+                }
                 #[cfg(test)]
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
@@ -457,9 +470,15 @@ impl Vivo {
             }
         }
         .ok_or("contratos insuficientes")?;
-        if let Some(r) = self.ajustes.resultados.as_ref().filter(|_| self.abierta()) {
-            for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
-                if r.calla(s, ahora, *hay) && p.is_finite() {
+        let resultados = self.ajustes.resultados.as_ref().filter(|_| self.abierta());
+        for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
+            let calla = resultados.and_then(|r| r.calla(s, ahora));
+            match calla.or(abiertas.contains(s.as_str()).then_some(true)) {
+                _ if !p.is_finite() => {}
+                None => {}
+                // Lo que se lleva se queda: ni se abre ni se completa
+                Some(true) if *hay != 0.0 => *p = p.clamp(hay.min(0.0), hay.max(0.0)),
+                Some(_) => {
                     *p = 0.0;
                     gana.remove(s);
                 }
@@ -1071,6 +1090,7 @@ pub(super) mod pruebas {
         contratos: None,
         quita: BTreeSet::new(),
         resultados: None,
+        aperturas: None,
     };
 
     fn contrato(i: usize) -> Value {
