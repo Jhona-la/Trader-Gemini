@@ -1518,10 +1518,11 @@ async fn cambio_quita_una_posicion_cubierta_sin_liquidar_las_demas() {
     let lazo = vigilar(b.clone(), receta, m.registro, cfg);
     let comprueba = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut p = b.plaza.lock().unwrap();
-        assert!(p.cierre.is_none() && !p.vivas().is_empty());
-        p.avanzar(T + 31_000);
-        drop(p);
+        {
+            let mut p = b.plaza.lock().unwrap();
+            assert!(p.cierre.is_none() && !p.vivas().is_empty());
+            p.avanzar(T + 31_000);
+        }
         for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let p = b.plaza.lock().unwrap();
