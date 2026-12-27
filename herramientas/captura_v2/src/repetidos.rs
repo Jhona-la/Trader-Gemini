@@ -260,14 +260,13 @@ impl Ficha {
         })
     }
 
-    /// ¿Es todavía el mismo archivo, tal cual, y sin que nadie lo tenga abierto para escribir?
-    fn sigue(&self, a: &Archivo) -> bool {
-        let igual = || {
-            let m = abre_quieto(&self.ruta)?.metadata()?;
-            let suyo = m.len() == a.bytes && m.modified()? == a.escrito;
-            io::Result::Ok(suyo && identidad(&self.ruta, &m)?.0 == self.id)
-        };
-        igual().unwrap_or(false)
+    /// Abierto, si es todavía el mismo archivo, tal cual, y nadie lo tiene para escribir. En Windows, nadie puede escribir en
+    /// él hasta que se suelte.
+    fn quieto(&self, a: &Archivo) -> Option<File> {
+        let f = abre_quieto(&self.ruta).ok()?;
+        let m = f.metadata().ok()?;
+        let suyo = m.len() == a.bytes && m.modified().ok()? == a.escrito;
+        (suyo && identidad(&self.ruta, &m).ok()?.0 == self.id).then_some(f)
     }
 }
 
@@ -332,9 +331,10 @@ fn borra(p: &Path) -> io::Result<()> {
     })
 }
 
-/// `x` pasa a ser otro nombre de `bueno`. El cambio es de una vez: si falla, todo sigue como estaba. `siguen` se mira justo
-/// antes: desde que se compararon pudo guardarse algo nuevo en cualquiera de los dos.
-fn une(bueno: &Path, x: &Path, siguen: impl Fn() -> bool) -> io::Result<()> {
+/// `x` pasa a ser otro nombre de `bueno`. El cambio es de una vez: si falla, todo sigue como estaba. `quietos` los abre justo
+/// antes, y no da nada si desde que se compararon se guardó algo en cualquiera de los dos. Lo que da no se suelta hasta que
+/// el nombre ha cambiado.
+fn une<T>(bueno: &Path, x: &Path, quietos: impl FnOnce() -> Option<T>) -> io::Result<()> {
     let fijo = |p: &Path| fs::metadata(p).map(|m| m.permissions().readonly());
     let (bueno_fijo, x_fijo) = (fijo(bueno)?, fijo(x)?);
     let nuevo = x.with_file_name(NUEVO);
@@ -343,9 +343,9 @@ fn une(bueno: &Path, x: &Path, siguen: impl Fn() -> bool) -> io::Result<()> {
     }
     fs::hard_link(bueno, &nuevo)?;
     solo_lectura(x, false)
-        .and_then(|()| match siguen() {
-            true => fs::rename(&nuevo, x),
-            false => Err(error("ha cambiado mientras se miraba")),
+        .and_then(|()| {
+            let _abiertos = quietos().ok_or_else(|| error("ha cambiado mientras se miraba"))?;
+            fs::rename(&nuevo, x)
         })
         .inspect_err(|_| {
             let _ = borra(&nuevo);
@@ -441,8 +441,8 @@ pub fn unir(
                 }
                 let l = libro.as_mut().expect("recién puesto");
                 writeln!(l, "{linea}")?;
-                let siguen = || b.sigue(&c.archivos[b.i]) && x.sigue(a);
-                if let Err(e) = une(&b.ruta, &x.ruta, siguen) {
+                let quietos = || Some((b.quieto(&c.archivos[b.i])?, x.quieto(a)?));
+                if let Err(e) = une(&b.ruta, &x.ruta, quietos) {
                     writeln!(l, "{}", json!({"no": e.to_string()}))?;
                     u.se_quedan += 1;
                     continue;

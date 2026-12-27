@@ -178,13 +178,37 @@ fn lo_que_se_guarda_mientras_se_miraba_no_se_pisa() {
             pon_fecha(&nuevo, fs::metadata(&p).unwrap().modified().unwrap()).unwrap();
             fs::rename(&nuevo, p).unwrap();
         }
-        let siguen = || f.iter().all(|f| f.sigue(&c.archivos[f.i]));
-        assert_eq!(une(&a, &b, siguen).is_ok(), cambia.is_empty());
+        let quietos = || Some([f[0].quieto(&c.archivos[0])?, f[1].quieto(&c.archivos[1])?]);
+        assert_eq!(une(&a, &b, quietos).is_ok(), cambia.is_empty());
         assert_eq!(id(&a) == id(&b), cambia.is_empty());
         let queda = |p: &Path| fs::read_to_string(p).unwrap().starts_with("nuevo");
         assert_eq!([queda(&a), queda(&b)], [cambia == "uno", cambia == "dos"]);
         assert!(!b.with_file_name(NUEVO).exists() && !sola(&b));
     }
+}
+
+/// El caso que debe fallar: mirarlos y soltarlos antes de cambiar el nombre deja sitio para que alguien escriba.
+#[test]
+fn siguen_abiertos_hasta_que_el_nombre_ha_cambiado() {
+    struct Suelta<'a>(&'a Path, &'a Path, &'a std::cell::Cell<bool>);
+    impl Drop for Suelta<'_> {
+        fn drop(&mut self) {
+            self.2.set(id(self.0) == id(self.1));
+        }
+    }
+    let m = Mesa::nueva("abiertos");
+    let [a, b, c] = ["uno", "dos", "tres"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+    let unidos = std::cell::Cell::new(false);
+    une(&a, &b, || Some(Suelta(&a, &b, &unidos))).unwrap();
+    assert!(unidos.get(), "se soltaron antes");
+    let quietos = || {
+        let v = [abre_quieto(&a).ok()?, abre_quieto(&c).ok()?];
+        let escribe = |p: &Path| File::options().append(true).open(p).is_ok();
+        assert!(cfg!(not(windows)) || !escribe(&a) && !escribe(&c));
+        Some(v)
+    };
+    une(&a, &c, quietos).unwrap();
+    assert_eq!(id(&a), id(&c));
 }
 
 #[test]
@@ -272,16 +296,16 @@ fn si_no_se_puede_unir_todo_sigue_como_estaba() {
     let m = Mesa::nueva("falla");
     let a = m.pon("salidas/uno/x.txt", "igual");
     let b = m.0.join("salidas/dos/x.txt");
-    assert!(une(&a, &b, || true).is_err(), "la carpeta no existe");
+    assert!(une(&a, &b, || Some(())).is_err(), "la carpeta no existe");
     let b = m.pon("salidas/dos/x.txt", "otro");
     let falta = m.0.join("salidas/uno/no_existe");
-    assert!(une(&falta, &b, || true).is_err());
+    assert!(une(&falta, &b, || Some(())).is_err());
     assert_eq!(fs::read_to_string(&b).unwrap(), "otro".repeat(5000));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
     // Un sobrante de una vez anterior no estorba, y lo de sólo lectura también se une.
     fs::write(b.with_file_name(".uno~"), "resto").unwrap();
     solo_lectura(&b, true).unwrap();
-    une(&a, &b, || true).unwrap();
+    une(&a, &b, || Some(())).unwrap();
     assert_eq!(id(&a), id(&b));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
 }
