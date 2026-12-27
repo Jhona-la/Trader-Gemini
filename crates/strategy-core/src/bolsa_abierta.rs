@@ -1371,6 +1371,45 @@ mod pruebas {
         }
     }
 
+    /// Las veintiocho, una a una: al vender cambian de signo las que miran hacia un lado, y las demás no.
+    #[test]
+    fn cada_medida_se_pone_del_lado_de_la_orden() {
+        let m = inventa();
+        let n = m.len();
+        let d = Dia {
+            series: n,
+            contratos: (0..n).map(|i| contado(i, 1.0)).collect(),
+            filtro: (0..n * n)
+                .map(|k| if k % (n + 1) == 0 { 1.0 } else { 0.1 })
+                .collect(),
+            larga: larga(),
+        };
+        // Los minutos inventados acaban a la una de la madrugada
+        let ahora = T - T % DIA_MS + (m[0].precio.len() as u64 - 1440) * MINUTO_MS;
+        let (x, (viejos, cerca)) = (medidas(&d, &m, ahora).unwrap(), parte(&d, &m).unwrap());
+        let sin_lado = [11, 12, 13, 14, 15, 16, 17, 26];
+        for j in 0..MEDIDAS {
+            let datos = con_sitio(arbol(j as u8, -1.0, 1.0), arbol(28, 0.0, 0.0));
+            let sabe = Aprendido::lee(&datos).unwrap();
+            let notas = d.notas(&viejos, |i| cerca.get(i).cloned(), ahora, &sabe);
+            let mut venden = 0;
+            for (nota, x) in notas.unwrap().into_iter().zip(&x) {
+                let (Nota::Sitio(puntos, vale), Ok(x)) = (nota, x) else {
+                    continue;
+                };
+                let lado = if sin_lado.contains(&j) {
+                    1.0
+                } else {
+                    puntos.signum()
+                };
+                let a_favor = if x[j] * lado > 0.0 { 1.0 } else { -1.0 };
+                assert_eq!(vale.signum(), a_favor, "medida {j}: {x:?}");
+                venden += usize::from(puntos < 0.0 && x[j] != 0.0);
+            }
+            assert!(venden > 2, "de la medida {j} no se ve ninguno que venda");
+        }
+    }
+
     /// El caso que debe fallar: darle el sitio al de más nota, aunque su orden no gane nada si se llena.
     #[test]
     fn el_sitio_es_para_la_orden_que_mas_gana_si_se_llena() {

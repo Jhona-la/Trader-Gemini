@@ -504,7 +504,7 @@ mod pruebas {
 
     /// Lo aprendido más simple: si un contrato se queda más de tres desviaciones por debajo de su acción, sube; si se queda
     /// por encima, baja.
-    fn sabe() -> Arc<regla::Aprendido> {
+    fn escrito() -> Vec<u8> {
         let mut b = b"BOLSA2\0\0".to_vec();
         b.extend(28u32.to_le_bytes());
         b.extend(T.to_le_bytes());
@@ -526,6 +526,25 @@ mod pruebas {
                 b.extend(valor.to_le_bytes());
                 hijos.iter().for_each(|h| b.extend(h.to_le_bytes()));
             }
+        }
+        b
+    }
+
+    fn sabe() -> Arc<regla::Aprendido> {
+        Arc::new(regla::Aprendido::lee(&escrito()).unwrap())
+    }
+
+    /// Lo mismo, y todos los sitios valen algo.
+    fn sabe_del_sitio() -> Arc<regla::Aprendido> {
+        let mut b = escrito();
+        b[5] = b'3';
+        for _ in 0..2 {
+            // Un árbol de una hoja que dice uno
+            b.extend(0f64.to_le_bytes());
+            b.extend([1u32, 1].map(u32::to_le_bytes).concat());
+            b.extend([255, 0, 0, 0]);
+            b.extend([0f32, 1.0].map(f32::to_le_bytes).concat());
+            b.extend([0; 4]);
         }
         Arc::new(regla::Aprendido::lee(&b).unwrap())
     }
@@ -927,6 +946,12 @@ mod pruebas {
 
     #[tokio::test]
     async fn la_noticia_del_segundo_uno_sigue_vetando_en_el_dos() {
+        veta_en_el_dos(sabe()).await;
+        // Y también al que tiene un sitio que vale
+        veta_en_el_dos(sabe_del_sitio()).await;
+    }
+
+    async fn veta_en_el_dos(semana: Arc<regla::Aprendido>) {
         let b = Feria::nueva(T + 300);
         let reglas = cerrada::catalogo(&info()).unwrap();
         let mut memoria = Memoria::default();
@@ -939,6 +964,7 @@ mod pruebas {
             en_uno: Some(1.12),
             pierde: 0.18,
             cada_semana: 1_000,
+            semana: Some(semana),
             ..con_semana()
         };
         let mut o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria)
