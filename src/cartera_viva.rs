@@ -3581,7 +3581,9 @@ impl Motor {
     }
 
     fn a_cero(&self, cuenta: Option<&Cuenta>) -> bool {
-        cuenta.is_some_and(|c| c.posiciones.is_empty()) && self.seguimiento.is_empty()
+        cuenta.is_some_and(|c| c.posiciones.is_empty())
+            && self.seguimiento.is_empty()
+            && self.resueltas.is_empty()
     }
 
     fn impedir_vuelta(&mut self) {
@@ -4535,7 +4537,9 @@ async fn vigilar<B: Bolsa>(
                 motor.contrastar_cuenta = true;
                 None
             }
+            // Se llenó algo o se pidió contrastar mientras se leía: esta cuenta puede ser de antes
             Ok(_) if !contrastar && motor.contrastar_cuenta => None,
+            Ok(_) if contrastar && !motor.resueltas.is_empty() => None,
             Ok(mut c) if dia_utc(inicio) == dia_utc(ahora) => {
                 motor.contrastar_cuenta = false;
                 c.tramos = Arc::clone(&tramos);
