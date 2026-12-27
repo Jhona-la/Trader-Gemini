@@ -26,7 +26,10 @@
 //! lo del segundo en que llegó. Con siete trae también lo vendido y lo comprado cruzando en ese segundo, en unidades: con
 //! TG_SIMULA_PARTE=0.3 una orden sólo se lleva esa parte, y lo que falte espera. Sirve para saber cuánto dinero cabe.
 //!
-//! **Lo que se da por bueno, y es lo más duro:** una orden que espera se llena sólo cuando el otro lado del libro llega a
+//! Con cola/HORA.zip de ticks_a_simula.py se reproducen el libro y los tratos al ms. Un hueco impide
+//! ejecutar. TG_SIMULA_PARTE mantiene el reparto de las siete columnas.
+//!
+//! Sin cola, una orden que espera se llena sólo cuando el otro lado del libro llega a
 //! su precio, nunca antes, y entonces entera. Una a mercado paga el mejor precio del otro lado. Cada respuesta tarda un
 //! segundo, o los milisegundos de TG_SIMULA_TARDA. Las horas que la captura no tiene son un corte de internet.
 use super::*;
@@ -73,13 +76,146 @@ struct Estado {
     marcas: Vec<f64>,
     ordenes: BTreeMap<u64, Orden>,
     segundo: u64,
+    ms: u64,
+    cola: Option<Cola>,
     hora: u64,
     libro: Option<Vec<f32>>,
     /// El índice de cada segundo de esa hora, si se grabó.
     indice: Option<Vec<f32>>,
     suma: Suma,
-    /// Como los enseña `userTrades`: segundo, moneda y el resto ya en JSON.
+    /// Como los enseña `userTrades`: milisegundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
+}
+
+// Cola de cada contrato, en orden de precio y, a igual precio, de llegada.
+struct Turno {
+    id: u64,
+    ms: u64,
+    prioridad: f64,
+    delante: Option<u64>,
+    lote: u64,
+}
+
+struct Cola {
+    datos: Vec<u8>,
+    cursor: usize,
+    puntas: Vec<Option<[f64; 4]>>,
+    turnos: Vec<Vec<Turno>>,
+}
+
+// Misma precisión que Estado::llena, sin redondear hacia abajo un 0,3 / 0,1.
+fn unidades(q: f64) -> u64 {
+    (q * 1e8).round() as u64
+}
+
+impl Cola {
+    const INICIO: usize = 8 + 3600;
+
+    fn nueva(n: usize) -> Self {
+        Self {
+            datos: vec![],
+            cursor: Self::INICIO,
+            puntas: vec![None; n],
+            turnos: (0..n).map(|_| Vec::new()).collect(),
+        }
+    }
+
+    fn carga(&mut self, ruta: &Path, hay_libro: bool) {
+        use std::io::Read;
+        self.cursor = Self::INICIO;
+        self.datos.clear();
+        self.puntas.fill(None);
+        if !hay_libro || !ruta.try_exists().unwrap() {
+            return;
+        }
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(ruta).unwrap()).unwrap();
+        let mut f = zip.by_name("cola.bin").unwrap();
+        f.read_to_end(&mut self.datos).unwrap();
+        let d = &self.datos;
+        assert!(d.len() >= Self::INICIO && (d.len() - Self::INICIO) % 40 == 0);
+        assert_eq!(&d[..4], b"COL1");
+        assert_eq!(
+            u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize,
+            self.puntas.len()
+        );
+    }
+
+    fn vale(&self, segundo: u64) -> bool {
+        self.datos.get(8 + (segundo % 3600) as usize) == Some(&1)
+    }
+
+    fn apunta(&mut self, i: usize, id: u64, ms: u64, o: &Orden, lote: f64) {
+        let [b, qb, a, qa] = self.puntas[i].unwrap();
+        let (mejor, q, signo) = if o.lado == Lado::Compra {
+            (b, qb, -1.0)
+        } else {
+            (a, qa, 1.0)
+        };
+        let precio = o.precio.unwrap();
+        let delante = if precio == mejor {
+            Some(unidades(q))
+        } else {
+            (signo * (precio - mejor) < 0.0).then_some(0)
+        };
+        let turno = Turno {
+            id,
+            ms,
+            prioridad: signo * precio,
+            delante,
+            lote: unidades(lote),
+        };
+        assert!(turno.lote > 0);
+        let fila = &mut self.turnos[i];
+        fila.retain(|t| t.id != id);
+        fila.push(turno);
+        fila.sort_by(|a, b| a.prioridad.total_cmp(&b.prioridad));
+    }
+
+    fn trato(&mut self, e: &mut Estado, i: usize, vende: bool, p: f64, q: f64) {
+        let mut queda = unidades(q);
+        let mut consumido = 0;
+        self.turnos[i].retain_mut(|t| {
+            let o = &e.ordenes[&t.id];
+            if !o.viva || e.ms <= t.ms {
+                return o.viva;
+            }
+            let compra = o.lado == Lado::Compra;
+            let precio = o.precio.unwrap();
+            if precio == p {
+                let Some(delante) = &mut t.delante else {
+                    return true;
+                };
+                if compra != vende {
+                    return true;
+                }
+                // Las órdenes al mismo precio ven parte de la misma cola externa.
+                let comen = delante.saturating_sub(consumido).min(queda);
+                consumido += comen;
+                *delante = delante.saturating_sub(consumido);
+                queda -= comen;
+            } else if (precio > p) != compra {
+                return true;
+            }
+            let toma = queda.min(unidades(o.cantidad - o.llenado)) / t.lote * t.lote;
+            if toma > 0 {
+                queda -= toma;
+                let pb = e.pb[o.moneda][0];
+                e.llena(t.id, toma as f64 / 1e8, None, pb);
+            }
+            e.ordenes[&t.id].viva
+        });
+    }
+}
+
+fn paso_de(reglas: &Value, s: &str, tipo: &str, clave: &str) -> f64 {
+    let suya = filas(&reglas["symbols"])
+        .unwrap()
+        .iter()
+        .find(|v| v["symbol"] == s)
+        .unwrap();
+    let filtros = filas(&suya["filters"]).unwrap();
+    let f = filtros.iter().find(|f| f["filterType"] == tipo).unwrap();
+    numero(&f[clave]).unwrap()
 }
 
 /// Lo que cobra de más cada pago del contrato en USDC, con tres pagos al día.
@@ -96,8 +232,6 @@ struct Grabada {
     columnas: usize,
     /// De lo que se negocia contra una orden, la parte que se lleva. Sin decirlo, se llena entera.
     parte: Option<f64>,
-    /// El lote de cada contrato: lo que se llena a medias también va en lotes.
-    lotes: Vec<f64>,
     tarda: Duration,
     golpe: Option<(u64, f64)>,
     reglas: Value,
@@ -177,25 +311,15 @@ impl Grabada {
                 _ => EN_USDT,
             })
             .collect();
-        let lote = |s: &String| {
-            let suya = filas(&reglas["symbols"])
-                .unwrap()
-                .iter()
-                .find(|v| v["symbol"] == **s);
-            let filtros = suya.unwrap()["filters"].as_array().unwrap();
-            let f = filtros.iter().find(|f| f["filterType"] == "LOT_SIZE");
-            numero(&f.unwrap()["stepSize"]).unwrap()
-        };
-        let lotes = monedas.iter().map(lote).collect();
         let columnas = eje["columnas"].as_u64().unwrap_or(3) as usize;
         let parte = std::env::var("TG_SIMULA_PARTE").ok().map(|x| {
             assert!(columnas == 7, "el libro no trae lo que se negocia");
             x.parse().unwrap()
         });
+        let con_cola = parte.is_none() && carpeta.join("cola").is_dir();
         Self {
             carpeta: carpeta.into(),
             parte,
-            lotes,
             reglas,
             ini: eje["ini"].as_u64().unwrap(),
             horas,
@@ -218,7 +342,9 @@ impl Grabada {
                 marcas: vec![f64::NAN; monedas.len()],
                 ordenes: BTreeMap::new(),
                 segundo: t0 / 1000,
-                hora: 0,
+                ms: t0 / 1000 * 1000,
+                cola: con_cola.then(|| Cola::nueva(propias)),
+                hora: if con_cola { u64::MAX } else { 0 },
                 libro: None,
                 indice: None,
                 suma: Suma::default(),
@@ -264,17 +390,30 @@ impl Grabada {
 
     /// Pone el mundo a la hora de ahora: cobra la financiación y llena lo que el mercado haya alcanzado.
     fn al_dia(&self) -> std::sync::MutexGuard<'_, Estado> {
-        let ahora = self.ahora() / 1000;
+        let ms = self.ahora();
+        let ahora = ms / 1000;
         let mut guarda = self.estado.lock().unwrap();
         let e = &mut *guarda;
-        while e.segundo < ahora {
-            e.segundo += 1;
+        let mut primera = e.hora == u64::MAX;
+        while primera || e.segundo < ahora {
+            if !primera {
+                e.avanza((e.segundo + 1) * 1000 - 1, self.golpe);
+                e.segundo += 1;
+            }
+            primera = false;
+            e.ms = e.segundo * 1000;
             let hora = e.segundo / 3600;
             if hora != e.hora {
                 e.hora = hora;
                 let ruta = self.carpeta.join(format!("libro/{hora}.bin"));
                 let lee = |ruta| Some(numeros(&std::fs::read(ruta).ok()?, f32::from_le_bytes));
                 e.libro = lee(ruta);
+                if let Some(c) = &mut e.cola {
+                    c.carga(
+                        &self.carpeta.join(format!("cola/{hora}.zip")),
+                        e.libro.is_some(),
+                    );
+                }
                 e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
                 if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
                     let n = self.propias * self.columnas;
@@ -306,6 +445,9 @@ impl Grabada {
                     *m = marca;
                 }
             }
+            if e.cola.is_some() {
+                continue;
+            }
             let llegan: Vec<(u64, f64)> = (e.ordenes.iter())
                 .filter(|(_, o)| {
                     let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
@@ -322,7 +464,12 @@ impl Grabada {
                 .map(|(id, o)| {
                     let k = if o.lado == Lado::Compra { 5 } else { 6 };
                     let cuanto = self.parte.map_or(f64::INFINITY, |parte| {
-                        let lote = self.lotes[o.moneda];
+                        let lote = paso_de(
+                            &self.reglas,
+                            &self.monedas[o.moneda],
+                            "LOT_SIZE",
+                            "stepSize",
+                        );
                         let suyo = f64::from(foto[self.de[o.moneda] * n + k]) * parte;
                         ((suyo / lote).floor() * lote).max(0.0)
                     });
@@ -334,12 +481,68 @@ impl Grabada {
                 e.llena(id, cuanto, None, espera);
             }
         }
+        e.avanza(ms, self.golpe);
         guarda
     }
 }
 
 impl Estado {
+    // Despacha cada fila una vez, incluso si se pregunta o cancela dentro del segundo.
+    fn avanza(&mut self, hasta: u64, golpe: Option<(u64, f64)>) {
+        let Some(mut c) = self.cola.take() else {
+            return;
+        };
+        while let Some(f) = c.datos.get(c.cursor..c.cursor + 40) {
+            let ms = self.hora * HORA_MS + u32::from_le_bytes(f[..4].try_into().unwrap()) as u64;
+            if ms > hasta {
+                break;
+            }
+            c.cursor += 40;
+            let clase = u16::from_le_bytes([f[6], f[7]]);
+            if clase > 2 || !c.vale(ms / 1000) {
+                continue;
+            }
+            let i = u16::from_le_bytes([f[4], f[5]]) as usize;
+            let valor = |k: usize| f64::from_le_bytes(f[k..k + 8].try_into().unwrap());
+            let factor = golpe.filter(|g| ms >= g.0).map_or(1.0, |g| g.1);
+            let (p, q) = (valor(8) * factor, valor(16));
+            if clase == 2 {
+                c.puntas[i] = Some([p, q, valor(24) * factor, valor(32)]);
+            } else {
+                self.ms = ms;
+                c.trato(self, i, clase == 1, p, q);
+            }
+        }
+        self.cola = Some(c);
+        self.ms = hasta;
+    }
+
+    fn cruza(&mut self, id: u64, contra: f64, visible: f64, paso: f64, pb: f64) {
+        let o = &self.ordenes[&id];
+        let paso = if o.lado == Lado::Compra { paso } else { -paso };
+        let mut resto = unidades(o.cantidad);
+        let bloque = unidades(visible);
+        assert!(bloque > 0);
+        let mut nivel = 0;
+        while resto > 0 {
+            let parte = resto.min(bloque);
+            let precio = contra + paso * nivel as f64;
+            self.llena(id, parte as f64 / 1e8, Some(precio), pb);
+            resto -= parte;
+            nivel += 1;
+        }
+    }
+
     fn mejor(&self, moneda: usize, b: &Grabada) -> Option<(f64, f64)> {
+        if let Some(c) = &self.cola {
+            let [compra, qb, venta, qa] = c.puntas[b.de[moneda]]?;
+            return (c.vale(self.segundo)
+                && compra > 0.0
+                && compra < venta
+                && unidades(qb) > 0
+                && unidades(qa) > 0)
+                .then_some((compra, venta));
+        }
         let foto = instante(&self.libro, self.segundo, b.propias * b.columnas)?;
         let suyo = &foto[b.de[moneda] * b.columnas..];
         let (compra, venta) = (decimal(suyo[0]), decimal(suyo[1]));
@@ -384,7 +587,7 @@ impl Estado {
         self.saldo -= importe * pb / 1e4;
         self.suma.comisiones += importe * pb / 1e4;
         self.tratos.push((
-            self.segundo,
+            self.ms,
             o.moneda,
             json!({"side": lado_api(o.lado), "maker": cruce.is_none(), "qty": hecho, "price": precio,
                 "commission": importe * pb / 1e4, "commissionAsset": "USDT"}),
@@ -608,15 +811,20 @@ impl Bolsa for Grabada {
 
     async fn tratos(&self, simbolo: &str, desde: u64, hasta: u64) -> Resultado<Value> {
         let i = self.indice(simbolo);
-        let suyos = |t: &&(u64, usize, Value)| t.1 == i && (desde..=hasta).contains(&(t.0 * 1000));
-        let e = self.estado.lock().unwrap();
+        let suyos = |t: &&(u64, usize, Value)| t.1 == i && (desde..=hasta).contains(&t.0);
+        let mut e = self.estado.lock().unwrap();
+        if e.cola.is_some() {
+            drop(e);
+            e = self.al_dia();
+        }
         Ok(e.tratos.iter().filter(suyos).map(|t| t.2.clone()).collect())
     }
 
     async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
         tokio::time::sleep(self.tarda).await;
         let mut e = self.al_dia();
-        if p.metodo != Metodo::Post {
+        let cambia = p.metodo == Metodo::Put && e.cola.is_some();
+        if p.metodo != Metodo::Post && !cambia {
             let Some(o) = e.ordenes.get_mut(&p.id) else {
                 return Ok(Respuesta::Ausente);
             };
@@ -626,10 +834,17 @@ impl Bolsa for Grabada {
                 }
                 o.viva = false;
             }
-            return Ok(Respuesta::Parte {
+            let i = self.de[o.moneda];
+            let respuesta = Respuesta::Parte {
                 llenado: o.llenado,
                 sigue: o.viva,
-            });
+            };
+            if p.metodo == Metodo::Delete {
+                if let Some(c) = &mut e.cola {
+                    c.turnos[i].retain(|t| t.id != p.id);
+                }
+            }
+            return Ok(respuesta);
         }
         let i = self.indice(&p.simbolo);
         let (compra, venta) = e.mejor(i, self).ok_or("sin red")?;
@@ -663,7 +878,7 @@ impl Bolsa for Grabada {
             e.suma.rechazadas += 1;
             return Ok(Respuesta::Rechazada(-5022));
         }
-        let o = Orden {
+        let mut o = Orden {
             moneda: i,
             lado,
             cantidad,
@@ -672,18 +887,51 @@ impl Bolsa for Grabada {
             viva: true,
             desde: e.segundo,
         };
-        assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
+        if cambia {
+            let Some(v) = e.ordenes.get_mut(&p.id).filter(|v| v.viva) else {
+                return Ok(Respuesta::Ausente);
+            };
+            if v.moneda != i || v.lado != lado || precio.is_none() || cantidad <= v.llenado {
+                return Err("cambio de orden inválido".into());
+            }
+            if v.precio == precio && cantidad <= v.cantidad {
+                v.cantidad = cantidad;
+                return Ok(Respuesta::Parte {
+                    llenado: v.llenado,
+                    sigue: true,
+                });
+            }
+            o.llenado = v.llenado;
+        }
+        let llegada = e.ms;
+        if let Some(c) = e.cola.as_mut().filter(|_| precio.is_some()) {
+            let lote = paso_de(&self.reglas, &p.simbolo, "LOT_SIZE", "stepSize");
+            c.apunta(self.de[i], p.id, llegada, &o, lote);
+        }
+        let llenado = o.llenado;
+        assert_eq!(
+            e.ordenes.insert(p.id, o).is_some(),
+            cambia,
+            "número repetido"
+        );
         if precio.is_none() {
             let [_, cruza] = e.pb[i];
             let contra = if lado == Lado::Compra { venta } else { compra };
-            e.llena(p.id, cantidad, Some(contra), cruza);
+            if let Some(c) = &e.cola {
+                let [_, qb, _, qa] = c.puntas[self.de[i]].unwrap();
+                let visible = if lado == Lado::Compra { qa } else { qb };
+                let paso = paso_de(&self.reglas, &p.simbolo, "PRICE_FILTER", "tickSize");
+                e.cruza(p.id, contra, visible, paso, cruza);
+            } else {
+                e.llena(p.id, cantidad, Some(contra), cruza);
+            }
             return Ok(Respuesta::Parte {
                 llenado: cantidad,
                 sigue: false,
             });
         }
         Ok(Respuesta::Parte {
-            llenado: 0.0,
+            llenado,
             sigue: true,
         })
     }
@@ -772,4 +1020,262 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
         e.suma
     );
     assert!(e.posiciones.iter().all(|p| p.0 == 0.0));
+}
+
+#[cfg(test)]
+mod pruebas_cola {
+    use super::*;
+    use Lado::{Compra, Venta};
+
+    type Fila = (u32, u16, [f64; 4]);
+    const LIBRO: Fila = (0, 2, [100.0, 100.0, 103.0, 4.0]);
+
+    fn venta(ms: u32, precio: f64, cantidad: f64) -> Fila {
+        (ms, 1, [precio, cantidad, 0.0, 0.0])
+    }
+
+    fn bolsa(filas: &[Fila]) -> Grabada {
+        let mut cola = Cola::nueva(1);
+        cola.datos.extend_from_slice(b"COL1\x01\0\0\0");
+        cola.datos.extend([1; 3600]);
+        for (ms, clase, valores) in filas {
+            cola.datos.extend(ms.to_le_bytes());
+            cola.datos.extend(0u16.to_le_bytes());
+            cola.datos.extend(clase.to_le_bytes());
+            for v in valores {
+                cola.datos.extend(v.to_le_bytes());
+            }
+        }
+        Grabada {
+            carpeta: PathBuf::new(),
+            monedas: vec!["X".into()],
+            propias: 1,
+            de: vec![0],
+            parejas: vec![],
+            columnas: 5,
+            parte: None,
+            tarda: Duration::from_millis(10),
+            golpe: None,
+            reglas: json!({"symbols":[{"symbol":"X","filters":[
+                {"filterType":"LOT_SIZE","stepSize":"0.1"},
+                {"filterType":"PRICE_FILTER","tickSize":"0.5"}
+            ]}]}),
+            ini: 0,
+            horas: 1,
+            velas: vec![0.0; 8],
+            minutos: (0, vec![]),
+            t0: 0,
+            ideal: false,
+            bolsa: true,
+            origen: Instant::now(),
+            plazas: Mutex::default(),
+            estado: Mutex::new(Estado {
+                pb: vec![DE_BOLSA],
+                saldo: 50.0,
+                posiciones: vec![(0.0, 0.0)],
+                marcas: vec![100.0],
+                ordenes: BTreeMap::new(),
+                segundo: 0,
+                hora: 0,
+                ms: 0,
+                cola: Some(cola),
+                // Extremos que llenarían las órdenes si entrara el modo antiguo.
+                libro: Some(vec![100.0, 103.0, 100.0, 90.0, 110.0]),
+                indice: None,
+                suma: Suma::default(),
+                tratos: vec![],
+            }),
+        }
+    }
+
+    fn pide(id: u64, lado: Lado, precio: f64, cantidad: f64) -> Pedido {
+        Pedido {
+            metodo: Metodo::Post,
+            simbolo: "X".into(),
+            id,
+            consulta: if precio == 0.0 {
+                String::new()
+            } else {
+                format!("price={precio}")
+            },
+            esperado: Some((lado, cantidad)),
+        }
+    }
+
+    async fn hasta(b: &Grabada, ms: u64) {
+        tokio::time::advance(Duration::from_millis(ms - b.ahora())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manda_el_libro_al_llegar_y_solo_cuentan_tratos_posteriores() {
+        let b = bolsa(&[
+            LIBRO,
+            (8, 2, [99.0, 500.0, 103.0, 4.0]),
+            venta(10, 98.0, 9.0),
+            (15, 2, [100.0, 90.0, 103.0, 4.0]),
+            (16, 0, [100.0, 9.0, 0.0, 0.0]),
+            venta(20, 100.0, 0.39),
+        ]);
+        b.orden(&pide(1, Compra, 100.0, 2.0)).await.unwrap();
+        hasta(&b, 19).await;
+        assert!(b.al_dia().tratos.is_empty());
+        hasta(&b, 20).await;
+        assert_eq!(b.al_dia().posiciones[0], (0.3, 100.0));
+        assert_eq!(b.al_dia().tratos.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lejos_solo_llena_lo_que_pasa_de_largo() {
+        let b = bolsa(&[LIBRO, venta(20, 99.0, 80.0), venta(30, 98.0, 1.5)]);
+        b.orden(&pide(1, Compra, 99.0, 9.0)).await.unwrap();
+        hasta(&b, 30).await;
+        assert_eq!(b.al_dia().posiciones[0], (1.5, 99.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cien_delante_dos_de_sesenta() {
+        let b = bolsa(&[LIBRO, venta(20, 100.0, 60.0), venta(1020, 100.0, 60.0)]);
+        b.orden(&pide(1, Compra, 100.0, 50.0)).await.unwrap();
+        hasta(&b, 20).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 0.0);
+        hasta(&b, 1020).await;
+        let e = b.al_dia();
+        assert_eq!(e.ordenes[&1].llenado, 20.0);
+        assert!(e.ordenes[&1].viva);
+        assert_eq!(e.tratos.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reducir_conserva_turno_subir_o_mover_reinicia() {
+        let b = bolsa(&[
+            LIBRO,
+            venta(20, 100.0, 90.0),
+            venta(50, 100.0, 11.0),
+            venta(80, 100.0, 10.0),
+            (90, 2, [101.0, 5.0, 103.0, 4.0]),
+            venta(120, 101.0, 6.0),
+        ]);
+        b.orden(&pide(1, Compra, 100.0, 50.0)).await.unwrap();
+        let mut p = pide(1, Compra, 100.0, 40.0);
+        p.metodo = Metodo::Put;
+        hasta(&b, 20).await;
+        b.orden(&p).await.unwrap();
+        hasta(&b, 50).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+        p.esperado = Some((Compra, 60.0));
+        b.orden(&p).await.unwrap();
+        hasta(&b, 90).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+        p.consulta = "price=101".into();
+        b.orden(&p).await.unwrap();
+        hasta(&b, 120).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 2.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mejor_precio_primero_y_un_solo_volumen() {
+        let b = bolsa(&[LIBRO, venta(50, 99.0, 3.0)]);
+        b.orden(&pide(1, Compra, 101.0, 3.0)).await.unwrap();
+        b.orden(&pide(2, Compra, 102.0, 2.0)).await.unwrap();
+        hasta(&b, 50).await;
+        let e = b.al_dia();
+        assert_eq!((e.ordenes[&1].llenado, e.ordenes[&2].llenado), (1.0, 2.0));
+        assert_eq!(e.posiciones[0].0, 3.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn misma_venta_una_sola_cola_y_orden_de_llegada() {
+        let b = bolsa(&[LIBRO, (50, 0, [103.0, 7.0, 0.0, 0.0])]);
+        b.orden(&pide(9, Venta, 103.0, 2.0)).await.unwrap();
+        b.orden(&pide(2, Venta, 103.0, 4.0)).await.unwrap();
+        hasta(&b, 50).await;
+        let e = b.al_dia();
+        assert_eq!((e.ordenes[&9].llenado, e.ordenes[&2].llenado), (2.0, 1.0));
+        assert_eq!(e.posiciones[0].0, -3.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cruzar_paga_cada_nivel_y_su_comision() {
+        let b = bolsa(&[LIBRO]);
+        b.orden(&pide(1, Compra, 0.0, 9.0)).await.unwrap();
+        let e = b.al_dia();
+        let importe = 4.0 * 103.0 + 4.0 * 103.5 + 104.0;
+        assert_eq!(e.posiciones[0], (9.0, importe / 9.0));
+        assert_eq!(e.suma.cruzando, importe);
+        assert_eq!(e.tratos.len(), 3);
+        assert!((e.saldo - (50.0 - importe * 3.6 / 1e4)).abs() < 1e-10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn corte_no_ejecuta_ni_gasta_cola_ni_admite_mercado() {
+        let b = bolsa(&[
+            LIBRO,
+            venta(1200, 100.0, 180.0),
+            (2000, 2, LIBRO.2),
+            venta(2001, 100.0, 90.0),
+            venta(2002, 100.0, 11.0),
+        ]);
+        b.estado.lock().unwrap().cola.as_mut().unwrap().datos[8 + 1] = 0;
+        b.orden(&pide(1, Compra, 100.0, 10.0)).await.unwrap();
+        hasta(&b, 1200).await;
+        assert!(b.orden(&pide(2, Compra, 0.0, 1.0)).await.is_err());
+        hasta(&b, 2001).await;
+        assert!(b.al_dia().tratos.is_empty());
+        hasta(&b, 2002).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelar_ve_el_parcial_anterior_y_descarta_el_posterior() {
+        let b = bolsa(&[LIBRO, venta(15, 100.0, 101.0), venta(30, 100.0, 5.0)]);
+        b.orden(&pide(1, Compra, 100.0, 10.0)).await.unwrap();
+        let r = b.orden(&Pedido::seguimiento("X", 1, true)).await.unwrap();
+        assert_eq!(
+            r,
+            Respuesta::Parte {
+                llenado: 1.0,
+                sigue: false
+            }
+        );
+        hasta(&b, 40).await;
+        assert_eq!(b.tratos("X", 15, 15).await.unwrap()[0]["qty"], 1.0);
+        assert_eq!(b.al_dia().posiciones[0].0, 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn venta_a_mercado_baja_por_la_compra() {
+        let b = bolsa(&[(0, 2, [100.0, 2.0, 103.0, 4.0])]);
+        b.orden(&pide(1, Venta, 0.0, 5.0)).await.unwrap();
+        let e = b.al_dia();
+        assert_eq!(e.suma.cruzando, 2.0 * 100.0 + 2.0 * 99.5 + 99.0);
+        assert_eq!(e.posiciones[0].0, -5.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sin_cola_tres_cinco_siete_y_parte() {
+        for (n, parte, llenado) in [
+            (3, None, 4.0),
+            (5, None, 4.0),
+            (7, None, 4.0),
+            (7, Some(0.5), 1.0),
+        ] {
+            let mut b = bolsa(&[]);
+            b.columnas = n;
+            b.parte = parte;
+            if parte.is_none() {
+                b.reglas = json!({"symbols":[{"symbol":"X","filters":[]}]});
+            }
+            {
+                let e = b.estado.get_mut().unwrap();
+                e.cola = None;
+                e.libro = Some([100.0, 103.0, 100.0, 99.0, 104.0, 2.125, 0.0][..n].to_vec());
+            }
+            b.orden(&pide(1, Compra, 100.0, 4.0)).await.unwrap();
+            b.estado.lock().unwrap().libro.as_mut().unwrap()[1] = 100.0;
+            hasta(&b, 2000).await;
+            let e = b.al_dia();
+            assert_eq!(e.ordenes[&1].llenado, llenado);
+            assert_eq!(e.tratos[0].0, if n == 3 { 1000 } else { 2000 });
+        }
+    }
 }
