@@ -949,7 +949,7 @@ mod pruebas {
         }
     }
 
-    // 6. Rojo cambiando «take_if(…)» por un envío que espera, o por uno que tira el precio y sigue.
+    // 6. Rojo quitando «*cambios = None» de Oido::recibe, que tiraría los precios que no caben y seguiría.
     #[tokio::test(start_paused = true)]
     async fn si_no_da_tiempo_a_mirarlos_se_sigue_escuchando_y_la_serie_se_rehace() {
         let e = Ensayo::nuevo().await;

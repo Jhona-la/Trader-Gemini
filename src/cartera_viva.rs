@@ -2601,9 +2601,7 @@ impl Bolsa for Testnet {
             return Err("fuera de bolsa".into());
         }
         let (http, texto) = self.enviar(p).await?.ok_or("sin turno")?;
-        let v: Value = serde_json::from_str(&texto).map_err(|_| "acuse ilegible")?;
-        let reconocido = http == 200 || v["code"] == -2013;
-        reconocido.then_some(v).ok_or(texto)
+        parada::contestacion(http, &texto)
     }
     async fn revisar_cupo(&self, ahora: u64) {
         if oido::abre(&self.estado_api).toca(ahora) {

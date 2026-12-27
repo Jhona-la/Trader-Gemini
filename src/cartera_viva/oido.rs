@@ -168,11 +168,15 @@ impl Oido {
             _ => {}
         }
         if cambia && self.vale() {
-            let [p, i, c, v] =
-                [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
-            let cambio = (llego, s.clone(), p, i, (c, v));
-            // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
-            abre(&self.cambios).take_if(|tx| tx.try_send(cambio).is_err());
+            let mut cambios = abre(&self.cambios);
+            if let Some(tx) = cambios.as_ref() {
+                let [p, i, c, v] =
+                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+                // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
+                if tx.try_send((llego, s.clone(), p, i, (c, v))).is_err() {
+                    *cambios = None;
+                }
+            }
         }
         true
     }

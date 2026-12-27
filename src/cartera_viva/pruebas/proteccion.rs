@@ -24,6 +24,8 @@ struct Plaza {
     peticiones: Vec<(Metodo, String, usize, usize)>,
     sin_red: bool,
     perder_acuse: bool,
+    /// Con qué código dice que no a todo lo que se ponga.
+    niega: Option<i64>,
 }
 
 impl Plaza {
@@ -71,6 +73,9 @@ impl Plaza {
             .push((p.metodo, p.consulta, p.coste.peso, p.coste.ordenes));
         if self.sin_red {
             return Err("sin red".into());
+        }
+        if let (Metodo::Post, Some(codigo)) = (p.metodo, self.niega) {
+            return Ok(json!({"code":codigo}));
         }
         if p.ruta == "/fapi/v1/countdownCancelAll" {
             assert_eq!(p.metodo, Metodo::Post);
@@ -247,6 +252,44 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
     assert_eq!(numero(&ultima[0]["triggerPrice"]).unwrap(), 110.5);
 }
 
+#[test]
+fn un_no_de_binance_se_lee_y_un_fallo_suyo_no() {
+    let codigo = |http, texto| super::parada::contestacion(http, texto).map(|v| v["code"].as_i64());
+    assert_eq!(codigo(200, r#"{"symbol":"A"}"#), Ok(None));
+    assert_eq!(codigo(400, r#"{"code":-4130,"msg":"x"}"#), Ok(Some(-4130)));
+    assert_eq!(codigo(400, r#"{"code":-2013,"msg":"x"}"#), Ok(Some(-2013)));
+    assert!(codigo(503, r#"{"code":-1008,"msg":"x"}"#).is_err());
+    assert!(codigo(400, "<html>").is_err());
+}
+
+/// El caso que debe fallar: Binance no admite ninguna, e insistir se come el peso de todos o el cupo de salir.
+#[tokio::test]
+async fn si_binance_no_admite_ninguna_se_insiste_poco_y_se_puede_salir() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    b.plaza.lock().unwrap().niega = Some(-2021);
+    let antes = m.cupo.quedan(A, 33);
+    // Hasta el final del ciclo del cupo, que dura diez minutos
+    for ms in (0..600).map(|s| 1_000 * s) {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+        assert!(ms < 30_000 || m.bloqueada(A, T + ms));
+    }
+    assert_eq!(m.cupo.quedan(A, 33), antes);
+    {
+        let p = b.plaza.lock().unwrap();
+        let cuantas = |que: &str| p.peticiones.iter().filter(|x| x.1.contains(que)).count();
+        assert_eq!((cuantas("countdown"), cuantas("STOP_MARKET")), (20, 10));
+    }
+    // Y al acabar no se queda esperando a que diga que sí
+    b.plaza.lock().unwrap().posiciones.clear();
+    m.registro.pendientes.clear();
+    assert!(!m.limpia());
+    for ms in [599_250, 599_500] {
+        pulso(&b, &mut m, ms, 100.0, true).await;
+    }
+    assert!(m.limpia());
+}
+
 /// El caso que debe fallar: hay una parada que el programa no conoce, y pedir la suya cada diez segundos se come el cupo de salir.
 #[tokio::test]
 async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
@@ -255,8 +298,10 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
         "triggerPrice":"80","algoStatus":"NEW"});
     (b.plaza.lock().unwrap().algos).insert("de_otro".into(), ajena);
     let antes = m.cupo.quedan(A, 33);
-    for ms in (0..=600).map(|s| 1_000 * s) {
+    // Hasta el final del ciclo del cupo, que dura diez minutos
+    for ms in (0..600).map(|s| 1_000 * s) {
         pulso(&b, &mut m, ms, 100.0, false).await;
+        assert!(ms < 30_000 || m.bloqueada(A, T + ms));
     }
     let puestas = |b: &Arc<Simulada>| {
         let p = b.plaza.lock().unwrap();
@@ -266,7 +311,6 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
     };
     assert_eq!(puestas(&b), 1);
     assert_eq!(m.cupo.quedan(A, 33), antes);
-    assert!(m.bloqueada(A, T + 600_000));
     // Al irse la otra, a los diez minutos pone la suya
     b.plaza.lock().unwrap().algos.clear();
     pulso(&b, &mut m, 630_000, 100.0, false).await;

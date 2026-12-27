@@ -5,6 +5,12 @@ const ALGO: &str = "/fapi/v1/algoOrder";
 const RELOJ: &str = "/fapi/v1/countdownCancelAll";
 /// Ya hay otra parada de la posición entera en ese lado.
 const YA_HAY_UNA: i64 = -4130;
+
+/// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado.
+pub(super) fn contestacion(http: u16, texto: &str) -> Resultado<Value> {
+    let v = serde_json::from_str(texto).map_err(|_| "acuse ilegible")?;
+    (http < 500).then_some(v).ok_or(format!("HTTP {http}"))
+}
 type Orden = (Metodo, String, String);
 pub(super) type Acuse = (String, String, Metodo, Value);
 
@@ -139,7 +145,9 @@ impl Motor {
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
         }
-        for (s, a) in seguros.iter_mut().filter(|(_, a)| t >= a.proximo) {
+        // Al despedirse no espera turno, sólo a que conteste el que está en camino.
+        let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
+        for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
             let ms = match (fin, a.renovar) {
                 (true, 1..) => 0,
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
@@ -153,20 +161,30 @@ impl Motor {
     }
     pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
         let a = self.registro.diario.seguros.entry(s.clone()).or_default();
+        let no = v["code"].as_i64().filter(|c| *c < 0);
         let misma = v["clientAlgoId"] == id;
         let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
         if id.is_empty() {
             a.proximo = 0;
-            let ms = if a.renovar == 0 { 0.0 } else { 120_000.0 };
-            if v["symbol"] == s && numero(&v["countdownTime"]) == Ok(ms) {
+            // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
+            let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
+            if puesto || a.renovar == 0 {
                 return;
             }
-            (a.proximo, a.renovar) = (t + 10_000, t + 10_000);
-        } else if m == Post && v["code"] == YA_HAY_UNA {
-            // La que hay no se conoce, pero cierra la posición. Ni se insiste ni se abre más, y no gasta el cupo de salir.
+            // Cada uno pesa 10: insistir más tras un no, con todos los contratos a la vez, dejaría sin leer la cuenta. Aún
+            // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva.
+            let espera = if no.is_some() { 30_000 } else { 10_000 };
+            (a.proximo, a.renovar) = (t + espera, t + espera);
+            una_vez(format!("BOLSA {s} sin temporizador, se reintenta: {no:?}"));
+        } else if let (Post, Some(codigo)) = (m, no.filter(|c| !DUDOSOS.contains(c))) {
+            // No la ha puesto. No gasta el cupo de salir, ese contrato no abre, y se vuelve a pedir al minuto. Si ya hay una
+            // que no se conoce, cierra la posición igual, y se espera más.
             a.vivas.remove(&id);
-            a.intento = t + 10 * MINUTO_MS;
+            let minutos = if codigo == YA_HAY_UNA { 10 } else { 1 };
+            a.intento = t + minutos * MINUTO_MS;
+            a.hasta = a.hasta.max(a.intento);
             self.cupo.no_cuenta(&s);
+            una_vez(format!("BOLSA {s} sin parada, Binance dice {codigo}"));
         } else {
             a.intento = 0;
             let acuse = leer(&v).filter(|_| misma && v["symbol"] == s);
@@ -187,8 +205,8 @@ impl Motor {
             }
             a.intento = t + 10_000;
             a.vivas.entry(id).or_default().1 = 0;
+            una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
         }
-        una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
     }
 }
 async fn enviar<B: Bolsa>(b: Arc<B>, s: String, (m, id, q): Orden) -> Acuse {
