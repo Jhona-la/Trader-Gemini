@@ -825,9 +825,8 @@ mod pruebas {
         assert_eq!(piden(&ocho).len(), 8);
         // Diez del lado que pierde salen a la vez, aunque sólo quepan cuatro, y no entra ninguno
         c.posiciones.clear();
-        for i in 10..TODOS {
-            c.posiciones
-                .insert(v.nombres[i].clone(), -todos[i].signum() * 0.35);
+        for (s, p) in v.nombres.iter().zip(&todos).skip(10) {
+            c.posiciones.insert(s.clone(), -p.signum() * 0.35);
         }
         let salen = pesos(&v, &c, t + 180_000, &mut memoria);
         assert!(

@@ -17,9 +17,9 @@ const CIERRA: f64 = 0.9;
 /// veces se mueve cada orden, y menos caben. Con 50 dólares nunca han hecho falta más de 22.
 pub(super) fn contratos(cada_ms: u64) -> usize {
     match cada_ms {
-        ..2_000 => 20,
-        ..10_000 => 25,
-        ..60_000 => 28,
+        0..2_000 => 20,
+        2_000..10_000 => 25,
+        10_000..60_000 => 28,
         _ => 33,
     }
 }
