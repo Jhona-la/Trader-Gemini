@@ -281,7 +281,7 @@ impl std::fmt::Display for ErrorRest {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// N20 (CL-188): el freno 429/418 del exchange de un ejecutor, compartido por
 /// todos los clones de su cliente (el user-data stream y el NTP los toman con
@@ -492,9 +492,18 @@ pub enum FalloConstruccionCliente {
     CabeceraLlave,
 }
 
+// Al retirar la marca se revocan también las respuestas en vuelo.
+pub(crate) type TestigoPalanca = std::sync::Weak<AtomicU32>;
+#[derive(Default)]
+struct CanalPalancas {
+    conectado: bool,
+    testigos: std::collections::HashMap<String, std::sync::Arc<AtomicU32>>,
+}
+
 #[derive(Clone)]
 pub struct BinanceClient {
     http: Client,
+    palancas: std::sync::Arc<std::sync::Mutex<CanalPalancas>>,
     /// Arc: ArcSwap no es Clone por diseño; los clones (la réplica del stream,
     /// F1.6) comparten la misma clave. RET-31: ya nada la cambia en caliente;
     /// el host cambia de ejecutor construyendo otro cliente (`sucesor_de`, que
@@ -514,6 +523,35 @@ pub struct BinanceClient {
 }
 
 impl BinanceClient {
+    pub(crate) fn canal_palancas(&self, conectado: bool) {
+        let mut canal = self.palancas.lock().unwrap_or_else(|e| e.into_inner());
+        canal.conectado = conectado;
+        canal.testigos.clear();
+    }
+
+    pub(crate) fn aviso_palanca(&self, ac: &serde_json::Value) {
+        let mut canal = self.palancas.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = ac["s"].as_str().filter(|s| !s.is_empty()) else {
+            return canal.testigos.clear();
+        };
+        let clave = s.to_ascii_uppercase();
+        if let Some(marca) = canal.testigos.get(&clave) {
+            // Sólo un eco del POST aún sin confirmar puede esperar a su respuesta.
+            let pendiente = marca.load(Ordering::Acquire);
+            if pendiente == 0 || ac["l"].as_u64() != Some(pendiente as u64) {
+                canal.testigos.remove(&clave);
+            }
+        }
+    }
+
+    pub(crate) fn testigo_palanca(&self, simbolo: &str) -> (bool, TestigoPalanca) {
+        let mut canal = self.palancas.lock().unwrap_or_else(|e| e.into_inner());
+        let conectado = canal.conectado;
+        let clave = simbolo.to_ascii_uppercase();
+        let marca = canal.testigos.entry(clave).or_default();
+        (conectado, std::sync::Arc::downgrade(marca))
+    }
+
     pub fn new(api_key: String, is_testnet: bool) -> Self {
         // Timeout HFT calibrado a 1200ms para failover rápido y evitar slippage tardío
         Self::with_timeout(api_key, is_testnet, Duration::from_millis(1200))
@@ -555,6 +593,7 @@ impl BinanceClient {
     fn armar(http: Client, header_val: HeaderValue, is_testnet: bool) -> Self {
         Self {
             http,
+            palancas: Default::default(),
             api_key: std::sync::Arc::new(ArcSwap::from_pointee(header_val)),
             is_testnet: std::sync::Arc::new(AtomicBool::new(is_testnet)),
             freno: std::sync::Arc::new(FrenoExchange::new(std::sync::Arc::new(
@@ -762,7 +801,10 @@ impl BinanceClient {
     /// pierna pudo quedar en el exchange); un rechazo 4xx firme conserva su
     /// texto, «Binance API Error: {cuerpo}».
     #[inline(always)]
-    pub async fn execute_order_payload(&self, full_url: &str) -> Result<BinanceRateLimits, ErrorRest> {
+    pub async fn execute_order_payload(
+        &self,
+        full_url: &str,
+    ) -> Result<BinanceRateLimits, ErrorRest> {
         let api_key = self.api_key.load();
         // V4K (A1): la solicitud se construye entera (cabeceras y URL firmada) ANTES del
         // compromiso local; entre el compromiso y la entrega al transporte no hay nada.
@@ -770,6 +812,7 @@ impl BinanceClient {
             .http
             .post(full_url)
             .header("X-MBX-APIKEY", api_key.as_ref().clone());
+        crate::entry_dispatch::revalidar_palanca().map_err(ErrorRest::sin_cabecera)?;
         quantum_arena::dimensionable::comprometer_entrega().map_err(ErrorRest::sin_cabecera)?;
         let response = solicitud
             .send()
@@ -841,6 +884,7 @@ impl BinanceClient {
             .http
             .post(full_url)
             .header("X-MBX-APIKEY", api_key.as_ref().clone());
+        crate::entry_dispatch::revalidar_palanca().map_err(ErrorRest::sin_cabecera)?;
         quantum_arena::dimensionable::comprometer_entrega().map_err(ErrorRest::sin_cabecera)?;
         let response = solicitud
             .send()

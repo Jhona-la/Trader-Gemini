@@ -1,6 +1,74 @@
+use crossbeam_channel::{Receiver, RecvError};
+use data_ingest::cola_ws::{EstadoCola, MensajeWs, CAPACIDAD_COLA_WS};
+use god_engine_core::TurnoEntrada;
 use simd_json::prelude::ValueAsScalar;
 use simd_json::prelude::ValueObjectAccess;
 use simd_json::prelude::*;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Los descartes y la reconexión perdida se leen al sacar el mensaje del canal.
+pub struct Rafagas<'a> {
+    canal: Receiver<MensajeWs>,
+    estado: &'a EstadoCola,
+    cola: VecDeque<(MensajeWs, Option<String>, (u64, bool))>,
+    desde: HashMap<String, Instant>,
+    pub marca: (u64, bool),
+}
+impl<'a> Rafagas<'a> {
+    pub fn nueva(canal: Receiver<MensajeWs>, estado: &'a EstadoCola) -> Self {
+        Self {
+            canal,
+            estado,
+            cola: VecDeque::new(),
+            desde: HashMap::new(),
+            marca: (0, false),
+        }
+    }
+    fn tomar_marca(&self) -> (u64, bool) {
+        let estado = self.estado;
+        (estado.descartados(), estado.tomar_reconexion_perdida())
+    }
+    pub fn recv(&mut self) -> Result<MensajeWs, RecvError> {
+        let (m, _, marca) = match self.cola.pop_front() {
+            Some(fila) => fila,
+            None => (self.canal.recv()?, None, self.tomar_marca()),
+        };
+        self.marca = marca;
+        Ok(m)
+    }
+    pub fn turno(&mut self, trato: Option<&str>, panico: bool, ahora: Instant) -> TurnoEntrada {
+        let Some(s) = trato else { return panico.into() };
+        let fin = (self.cola.len() + self.canal.len()).min(CAPACIDAD_COLA_WS);
+        for i in 0..fin {
+            if i == self.cola.len() {
+                let Ok(m) = self.canal.try_recv() else { break };
+                let marca = self.tomar_marca();
+                let s = memchr::memmem::find(&m.datos, br#""e":"trade""#).and_then(|_| {
+                    // El analizador modifica el texto. El host aún necesita los bytes originales.
+                    let mut copia = m.datos.clone();
+                    let texto = std::str::from_utf8_mut(&mut copia).ok()?;
+                    Some(parse_binance_trade_con_id(texto)?.5.to_owned())
+                });
+                self.cola.push_back((m, s, marca));
+            }
+            let (m, siguiente, marca) = &self.cola[i];
+            if m.es_centinela() || marca.1 || marca.0 != self.marca.0 {
+                break;
+            }
+            if siguiente.as_deref() == Some(s) {
+                let inicio = self.desde.entry(s.to_owned()).or_insert(ahora);
+                if ahora.duration_since(*inicio) < Duration::from_millis(25) {
+                    return TurnoEntrada::INTERMEDIO;
+                }
+                *inicio = ahora;
+                return panico.into();
+            }
+        }
+        self.desde.remove(s);
+        panico.into()
+    }
+}
 
 /// P-6 — Parser de TODOS los niveles del stream @depth5 (hasta 5 por lado).
 /// Es el ÚNICO parser de libro del host (RET-45: el L1 `parse_binance_depth`

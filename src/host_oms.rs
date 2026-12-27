@@ -2209,6 +2209,7 @@ impl OmsSession {
         // construida) la aceptacion se registra AQUI, con la sesion y la puerta aun tomadas: es el
         // mismo paso ordenado por los escritores. Desde aqui el paquete es irrevocable y pertenece
         // a esta revision; nada lo vuelve a comprobar antes de la entrega al transporte.
+        entry_dispatch::revalidar_palanca()?;
         if let Some(fase) = quantum_arena::dimensionable::fase_en_compromiso() {
             libro.comprometer(state.generation, reserva, fase);
         }

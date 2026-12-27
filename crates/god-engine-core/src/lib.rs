@@ -1112,6 +1112,60 @@ pub struct MultiEventEmissions {
     pub closed_order: Option<(bool, f64, f64)>,
 }
 
+/// En cinta, 0 y 1 conservan el byte del antiguo indicador de pánico.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u8")]
+pub struct TurnoEntrada(u8);
+impl TurnoEntrada {
+    pub const EVALUAR: Self = Self(0);
+    pub const PANICO: Self = Self(1);
+    pub const INTERMEDIO: Self = Self(2);
+}
+impl From<bool> for TurnoEntrada {
+    fn from(panico: bool) -> Self {
+        Self(u8::from(panico))
+    }
+}
+impl TryFrom<u8> for TurnoEntrada {
+    type Error = &'static str;
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        (byte <= 2).then_some(Self(byte)).ok_or("turno inválido")
+    }
+}
+
+// F1-077 usa pesos observables para la coherencia y espectrales para la duración.
+fn espectro_directo(
+    espectro: &quantum_arena::temporal_spectrum::TemporalSpectrum,
+) -> Option<(SignalType, u64)> {
+    let lado = if espectro.fused_score > 0.60 && espectro.spectral_coherence(true) > 0.15 {
+        SignalType::Long
+    } else if espectro.fused_score < -0.60 && espectro.spectral_coherence(false) > 0.15 {
+        SignalType::Short
+    } else {
+        return None;
+    };
+    let tau = espectro.spectral_field(true).resonant_tau_ms;
+    Some((lado, tau.clamp(500.0, 3_600_000.0).round() as u64))
+}
+
+fn foto_de_admision(
+    arena: &GlobalArena,
+    moneda: usize,
+    multiple: bool,
+    candidatos: usize,
+) -> Option<(
+    [Option<quantum_arena::position::PositionSnapshot>;
+        quantum_arena::position::MAX_SPECTRAL_SLOTS],
+    bool,
+)> {
+    if !multiple || candidatos == 0 {
+        return None;
+    }
+    // Ambos candidatos deben ver el mismo estado anterior a la primera reserva.
+    let ranuras = arena.coins[moneda].positions.slots().map(|p| p.snapshot());
+    Some((ranuras, risk_engine::sonda::hay_sonda_abierta(arena)))
+}
+
 fn batch_resonant_slot(
     snapshot: &[Option<quantum_arena::position::PositionSnapshot>;
          quantum_arena::position::MAX_SPECTRAL_SLOTS],
@@ -2404,6 +2458,7 @@ pub struct GodEngineCore {
     /// ML-DIAG, ML-HEARTBEAT, DIAG, carga de DarkAlpha). `false` sólo en los
     /// núcleos auxiliares (`new_auxiliar`); no cambia ninguna decisión.
     pub trazas_diagnosticas: bool,
+    pub cierres_de_prueba: Option<Arc<CierresDePrueba>>,
     /// CL-142b: tope por tiempo de los avisos que se contaban en eventos.
     avisos: avisos::AvisosDelNucleo,
     /// D-752 — HISTORIAL DE ACIERTO POR RAMA Y POR MONEDA. Índice externo:
@@ -2438,6 +2493,28 @@ pub struct GodEngineCore {
     /// CALIENTE2: Cache por coin_id de los bosques _MOTOR y _VOL con generacion.
     pub forest_cache_motor: Vec<Option<ForestCacheEntry>>,
     pub forest_cache_vol: Vec<Option<ForestCacheEntry>>,
+}
+
+/// Una publicación por clave visible, compartida por las sombras del mismo host.
+#[derive(Default)]
+pub struct CierresDePrueba {
+    recientes: std::sync::Mutex<std::collections::VecDeque<(u64, String, String)>>,
+    siguiente: std::sync::atomic::AtomicU64,
+}
+
+impl CierresDePrueba {
+    fn admitir(&self, ts: u64, simbolo: &str, precio: f64) -> Option<u64> {
+        let clave = (ts, simbolo.to_owned(), format!("{precio:.6}"));
+        let mut vistas = self.recientes.lock().unwrap_or_else(|e| e.into_inner());
+        if vistas.contains(&clave) {
+            return None;
+        }
+        if vistas.len() == 256 {
+            vistas.pop_front();
+        }
+        vistas.push_back(clave);
+        Some(self.siguiente.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl GodEngineCore {
@@ -2884,6 +2961,7 @@ impl GodEngineCore {
             diag_dir: direction_diag::DirectionDiag::default(),
             diag_embudo: embudo_vivo::ContadoresNucleo::default(),
             trazas_diagnosticas,
+            cierres_de_prueba: None,
             avisos: avisos::AvisosDelNucleo::new(n_coins),
             rama_registro: vec![[TasaAcierto::default(); N_RAMAS]; n_coins],
             rama_registro_ancla_ms: vec![0; n_coins],
@@ -3256,9 +3334,10 @@ impl GodEngineCore {
                 .registry
                 .set_for_coin(coin_id, "sombra_wr_disc_mitad_b", s.disc_mitad_b);
         }
-        if let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id)
-            && let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp)
-        {
+        let Some(friccion_bp) = self.friccion_modelada_rt_bp(coin_id) else {
+            return;
+        };
+        if let Some(f) = self.auditor_interno.sombra_friccion_bp(friccion_bp) {
             self.arena.registry.set_for_coin(
                 coin_id,
                 "sombra_friccion_real_menos_modelada_bp",
@@ -4520,6 +4599,7 @@ impl GodEngineCore {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn process_event_multi(
         &mut self,
         coin_id: usize,
@@ -4535,7 +4615,7 @@ impl GodEngineCore {
         depth_obi: f64,
         depth_micro_div: f64,
         event_time_ms: u64,
-        latency_panic: bool,
+        turno: impl Into<TurnoEntrada>,
         omni_features: &[f64; 54],
         is_buyer_maker: bool,
     ) -> MultiEventEmissions {
@@ -4553,7 +4633,7 @@ impl GodEngineCore {
             depth_obi,
             depth_micro_div,
             event_time_ms,
-            latency_panic,
+            turno.into(),
             omni_features,
             is_buyer_maker,
             true,
@@ -4593,7 +4673,7 @@ impl GodEngineCore {
             depth_obi,
             depth_micro_div,
             event_time_ms,
-            latency_panic,
+            latency_panic.into(),
             omni_features,
             is_buyer_maker,
             false,
@@ -4608,6 +4688,7 @@ impl GodEngineCore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_event_inner(
         &mut self,
         coin_id: usize,
@@ -4623,7 +4704,7 @@ impl GodEngineCore {
         depth_obi: f64,
         _depth_micro_div: f64,
         event_time_ms: u64,
-        latency_panic: bool,
+        turno: TurnoEntrada,
         omni_features: &[f64; 54],
         is_buyer_maker: bool,
         multi: bool,
@@ -5819,6 +5900,8 @@ impl GodEngineCore {
             // Esto garantiza que si las entradas están vetadas, la posición NUNCA se abre
             // en memoria (evitando Ghost Positions y desincronización de margen).
             // A la salida, todo new_order generado es legítimo y viaja sin censura.
+            let intermedio = turno == TurnoEntrada::INTERMEDIO;
+            let latency_panic = turno == TurnoEntrada::PANICO;
             let allow_entries = !latency_panic && (!is_depth || is_trade);
             // RB-E2: por qué el llamador no permite entradas en este evento.
             self.diag_embudo
@@ -5842,6 +5925,7 @@ impl GodEngineCore {
                 omni_features,
                 is_depth, // CERT-M2-H01: el depth path ya actualizó macro arriba
                 allow_entries,
+                intermedio,
                 multi,
                 None,
             );
@@ -5957,6 +6041,7 @@ impl GodEngineCore {
             skip_macro_update,
             allow_entries,
             false,
+            false,
             None,
         );
         (
@@ -5970,6 +6055,7 @@ impl GodEngineCore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_tick_dual_inner(
         &mut self,
         coin_id: usize,
@@ -5981,11 +6067,12 @@ impl GodEngineCore {
         omni_features: &[f64; 54],
         _skip_macro_update: bool,
         allow_entries: bool,
+        intermedio: bool,
         multi: bool,
         candidate_override: Option<[SignalIntent; 2]>,
     ) -> (MultiEventEmissions, Option<MakerQuote>) {
         telemetry_server::profile_node!("GodEngineCore::process_tick_dual", {
-            let mut entries = Vec::with_capacity(if multi { 2 } else { 1 });
+            let mut entries = Vec::new();
             // Unknown fees veto new exposure. Retained finite estimates still
             // allow defensive closes; they are not fresh exchange observations.
             let observed_fees_valid = self.sync_reality_fees_for_coin(coin_id);
@@ -6144,15 +6231,17 @@ impl GodEngineCore {
             // del llamador; las comisiones sin observar vetan aparte;
             // `is_stalled` es una lectura atómica sin efectos), contada por su
             // primera causa activa en el orden de `embudo_vivo::NOMBRES_BLOQUEO`.
-            let entries_blocked = self.diag_embudo.bloqueos.registrar([
-                !allow_entries,
-                !observed_fees_valid,
-                kill_latched,
-                self.drift_entry_veto,
-                quantum_arena::feed_health::is_stalled(),
-                is_latency_panic,
-                liquidation_as_of_invalid,
-            ]);
+            // Un trato intermedio gestiona la posición hasta X-012, sin sumar un intento ni un veto.
+            let entries_blocked = intermedio
+                || self.diag_embudo.bloqueos.registrar([
+                    !allow_entries,
+                    !observed_fees_valid,
+                    kill_latched,
+                    self.drift_entry_veto,
+                    quantum_arena::feed_health::is_stalled(),
+                    is_latency_panic,
+                    liquidation_as_of_invalid,
+                ]);
             if is_latency_panic {
                 if let Some(n) = self.avisos.latencia() {
                     telemetry_server::telemetry_log!(
@@ -6922,22 +7011,6 @@ impl GodEngineCore {
                             event_time_ms
                         );
                     }
-                    // DEMO_TEL (T1): una vez por cierre, no por tick.
-                    if self.trazas_diagnosticas {
-                        telemetry_server::telemetry_log!(
-                            "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={}",
-                            event_time_ms,
-                            self.diag_close_total,
-                            sym,
-                            slot_idx,
-                            if is_long { "LONG" } else { "SHORT" },
-                            entry,
-                            exit_price,
-                            gross_pnl,
-                            reason
-                        );
-                    }
-
                     // Use the physics maker/taker rate on the final recorded
                     // notional, including its adverse exit-price movement.
                     let Some(close_fee) = self.reality
@@ -7008,6 +7081,32 @@ impl GodEngineCore {
                         pos.exchange_confirmed.swap(false, Ordering::Relaxed);
                     pos.last_close_confirmed
                         .store(was_exchange_confirmed, Ordering::Relaxed);
+
+                    // La decisión del núcleo no certifica un fill. Los reales los publica el stream.
+                    if closed_qty > 0.0
+                        && (!was_exchange_confirmed
+                            || self.outcome_context
+                                == outcome_context::OutcomeContext::IsolatedSimulation)
+                    {
+                        let id = match &self.cierres_de_prueba {
+                            Some(pruebas) => pruebas.admitir(event_time_ms, sym, closed_entry),
+                            None => self.trazas_diagnosticas.then_some(self.diag_close_total),
+                        };
+                        if let Some(id) = id {
+                            telemetry_server::telemetry_log!(
+                                "DEMO_TEL event=TRADE_CLOSE ts={} close_id={} symbol={} slot={} dir={} entry_price={:.6} exit_price={:.6} gross_pnl={:.6} reason={} origen=PRUEBA",
+                                event_time_ms,
+                                id,
+                                sym,
+                                slot_idx,
+                                if is_long { "LONG" } else { "SHORT" },
+                                closed_entry,
+                                exit_price,
+                                gross_pnl,
+                                reason
+                            );
+                        }
+                    }
 
                     let net_realized_pnl = gross_pnl - close_fee;
                     let net_trade_pnl = net_realized_pnl - entry_fee_paid;
@@ -9890,40 +9989,19 @@ impl GodEngineCore {
                         // números sin origen.
                         let registro_esp =
                             self.rama_registro[coin_id][RAMA_ESPECTRO_DIRECTO as usize];
-                        if let Some(spec) = self.temporal_spectrum.get(coin_id) {
-                            let field_long = spec.spectral_field(true);
-                            let fused = spec.fused_score;
-                            let tau_star = field_long.resonant_tau_ms;
-                            let expected_tau = (tau_star.clamp(500.0, 3_600_000.0)).round() as u64;
-                            let coh_long = spec.spectral_coherence(true);
-                            let coh_short = spec.spectral_coherence(false);
-
-                            // Señal Directa del Campo Espectral Continuo (#563 / F1-077):
-                            // Se activa cuando el momento espectral unificado y la coherencia armónica D-742
-                            // sobre las 32 partes espectrales están firmemente alineados ("una sola verdad").
-                            if fused > 0.60 && coh_long > 0.15 {
-                                fast_intent = SignalIntent {
-                                    signal: SignalType::Long,
-                                    confidence: conviccion_de_rama(
-                                        &registro_esp,
-                                        sig_conf(fused),
-                                    ),
-                                    volume_flow_rate: RAMA_ESPECTRO_DIRECTO,
-                                    expected_duration_ms: expected_tau,
-                                    ..Default::default()
-                                };
-                            } else if fused < -0.60 && coh_short > 0.15 {
-                                fast_intent = SignalIntent {
-                                    signal: SignalType::Short,
-                                    confidence: conviccion_de_rama(
-                                        &registro_esp,
-                                        sig_conf(fused),
-                                    ),
-                                    volume_flow_rate: RAMA_ESPECTRO_DIRECTO,
-                                    expected_duration_ms: expected_tau,
-                                    ..Default::default()
-                                };
-                            }
+                        if let Some(spec) = self.temporal_spectrum.get(coin_id)
+                            && let Some((lado, duracion)) = espectro_directo(spec)
+                        {
+                            fast_intent = SignalIntent {
+                                signal: lado,
+                                confidence: conviccion_de_rama(
+                                    &registro_esp,
+                                    sig_conf(spec.fused_score),
+                                ),
+                                volume_flow_rate: RAMA_ESPECTRO_DIRECTO,
+                                expected_duration_ms: duracion,
+                                ..Default::default()
+                            };
                         }
                     }
                     // Ruta 2: PRICE-ACTION (cuando ML sigue neutral)
@@ -11076,12 +11154,8 @@ impl GodEngineCore {
             }
 
 
-            let admission_snapshot = multi.then(|| {
-                let slots = coin.positions.slots();
-                slots.map(|position| position.snapshot())
-            });
-            let probe_occupied_at_batch_start =
-                multi.then(|| risk_engine::sonda::hay_sonda_abierta(&self.arena));
+            let (admission_snapshot, probe_occupied_at_batch_start) =
+                foto_de_admision(&self.arena, coin_id, multi, num_candidates).unzip();
             let mut batch_slots_used = [false; quantum_arena::position::MAX_SPECTRAL_SLOTS];
             let mut batch_probe_admitted = false;
 
@@ -12926,6 +13000,9 @@ impl GodEngineCore {
                                     if let Some(libro) = &mut self.puerta_libro {
                                         libro.reservada(c_idx, expected_generation);
                                     }
+                                    if entries.is_empty() {
+                                        entries.reserve_exact(if multi { 2 } else { 1 });
+                                    }
                                     entries.push(ReservedEntryOrder {
                                         order,
                                         paredes,
@@ -13365,6 +13442,7 @@ impl GodEngineCore {
             omni_features,
             false,
             allow_entries,
+            false,
             multi,
             Some(candidates),
         )
@@ -15848,6 +15926,7 @@ mod f28_multi_e2e_tests {
                 false,
                 false,
                 false,
+                false,
                 None,
             );
             assert!(emissions.entries.is_empty());
@@ -15915,6 +15994,99 @@ mod f28_multi_e2e_tests {
         assert_eq!(activa.1, base.1);
         assert_eq!(activa.2, 0.0_f64.to_bits());
         assert_eq!(activa.3, 0);
+    }
+
+    #[test]
+    fn f2_diez_sombras_emiten_un_cierre_y_no_mezclan_entradas() {
+        let pruebas = super::CierresDePrueba::default();
+        let ts = 1_798_325_336_906;
+        let emitidas = (0..10)
+            .filter_map(|_| pruebas.admitir(ts, "OPUSDT", 0.063395))
+            .collect::<Vec<_>>();
+        assert_eq!(emitidas, [0]);
+        assert_eq!(pruebas.admitir(ts, "DOTUSDT", 0.538557), Some(1));
+        assert_eq!(pruebas.admitir(ts, "DOTUSDT", 0.538057), Some(2));
+        assert_eq!(pruebas.admitir(ts, "OPUSDT", 0.0633951), None);
+        assert_eq!(pruebas.admitir(ts + 1, "OPUSDT", 0.063395), Some(3));
+    }
+
+    #[test]
+    fn espectro_directo_conserva_lado_y_duracion_en_los_limites() {
+        let mut espectro = quantum_arena::temporal_spectrum::TemporalSpectrum::new();
+        let mut alcanzados = [false; 2];
+        for impulso in [-0.8, -0.15, 0.0, 0.15, 0.8] {
+            for escala in &mut espectro.scales {
+                escala.ewma_dev_vol = 0.01;
+                escala.signal = impulso;
+            }
+            espectro.set_test_time_window(1, 3_600_001, 36_001);
+            for fusion in [-0.61, -0.60, 0.0, 0.60, 0.61, f64::NAN] {
+                espectro.fused_score = fusion;
+                // Oráculo anterior, con los tres recorridos incondicionales.
+                let tau = espectro.spectral_field(true).resonant_tau_ms;
+                let ms = tau.clamp(500.0, 3_600_000.0).round() as u64;
+                let largo = espectro.spectral_coherence(true);
+                let corto = espectro.spectral_coherence(false);
+                let anterior = if fusion > 0.60 && largo > 0.15 {
+                    alcanzados[0] = true;
+                    Some((SignalType::Long, ms))
+                } else if fusion < -0.60 && corto > 0.15 {
+                    alcanzados[1] = true;
+                    Some((SignalType::Short, ms))
+                } else {
+                    None
+                };
+                assert_eq!(espectro_directo(&espectro), anterior);
+            }
+        }
+        assert_eq!(alcanzados, [true, true]);
+    }
+
+    #[test]
+    fn lote_vacio_no_reserva_ni_toma_foto_y_el_siguiente_conserva_la_sonda() {
+        let _guarda = ModelGuard::new();
+        let mut motor = fresh_core();
+        let arena = Arc::clone(&motor.arena);
+        assert!(foto_de_admision(&arena, 0, true, 0).is_none());
+        assert!(foto_de_admision(&arena, 0, false, 1).is_none());
+        let salida = motor.process_event_multi(
+            0,
+            false,
+            false,
+            true,
+            100.0,
+            1.0,
+            99.99,
+            100.01,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            1_700_000_000_000,
+            false,
+            &[0.0; 54],
+            false,
+        );
+        assert_eq!(salida.entries.capacity(), 0);
+        assert!(salida.closed_order.is_none());
+        arena.coins[0]
+            .metrics
+            .trade_count
+            .store(0, Ordering::Relaxed);
+        assert!(arena.coins[0].positions.slot_2.open_with_horizon(
+            true,
+            100.0,
+            1.0,
+            10.0,
+            1_000,
+            101.0,
+            99.0,
+            quantum_arena::position::PositionHorizon::Continuous
+        ));
+        let (foto, ocupada) = foto_de_admision(&arena, 0, true, 2).unwrap();
+        assert_eq!(foto[2].unwrap().entry_price, 100.0);
+        assert_eq!(ocupada, risk_engine::sonda::hay_sonda_abierta(&arena));
+        assert!(ocupada);
     }
 
     #[test]
@@ -16465,6 +16637,14 @@ mod ml1_recortes_bit_a_bit_tests {
 
     #[test]
     fn recorte_3_proyeccion_espectral_bit_a_bit() {
+        // El compilador puede elegir otro signo o carga para un NaN. Ni siquiera ±0 se relaja.
+        let iguales = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        let otro_nan = f64::from_bits(0xfff8_0000_0000_0001);
+        assert!(iguales(f64::NAN, otro_nan));
+        assert!(!iguales(otro_nan, 1.0));
+        assert!(!iguales(0.0, -0.0));
+        assert!(!iguales(f64::INFINITY, f64::NEG_INFINITY));
+        assert!(!iguales(1.0, f64::from_bits(1.0_f64.to_bits() + 1)));
         let mut seed = 0x9999_AAAA_BBBB_CCCCu64;
         let mut spec = quantum_arena::temporal_spectrum::TemporalSpectrum::new();
         let especiales = [
@@ -16494,9 +16674,13 @@ mod ml1_recortes_bit_a_bit_tests {
 
             match (nuevo, antiguo) {
                 (Some((s1, c1, m1)), Some((s0, c0, m0))) => {
-                    assert_eq!(s1.to_bits(), s0.to_bits());
-                    assert_eq!(c1.to_bits(), c0.to_bits());
-                    assert_eq!(m1.to_bits(), m0.to_bits());
+                    for (campo, a, b) in [
+                        ("señal", s1, s0),
+                        ("concentración", c1, c0),
+                        ("masa", m1, m0),
+                    ] {
+                        assert!(iguales(a, b), "caso {caso}, {campo}: {a:?} frente a {b:?}");
+                    }
                 }
                 (None, None) => {}
                 _ => panic!("divergencia Option en caso {caso}"),

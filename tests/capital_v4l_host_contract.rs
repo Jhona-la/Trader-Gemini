@@ -435,6 +435,50 @@ fn quitar_barreras() {
     quantum_arena::dimensionable::fijar_barrera_tras_compromiso(None);
 }
 
+#[tokio::test]
+async fn palanca_confirmada_respeta_el_compromiso_del_oms() {
+    for antes in [true, false] {
+        let m = montaje().await;
+        let canal = execution_engine::UserDataStreamer::new(
+            m.ejecutor.client().clone(),
+            m.ejecutor.registry(),
+        );
+        canal.primer_socket_abierto();
+        m.ejecutor.set_leverage(SIMBOLO, 5).await.unwrap();
+        let clave = m.reservar(1);
+        let orden = EntryRequest {
+            leverage: 5,
+            ..pedido(EntryRoute::Ioc { price: 101.0 }, "cL_palanca")
+        };
+        let aviso: Box<dyn Fn()> = Box::new(move || {
+            canal.dispatch(br#"{"e":"ACCOUNT_CONFIG_UPDATE","ac":{"s":"BTCUSDT","l":2}}"#);
+        });
+        if antes {
+            quantum_arena::dimensionable::fijar_barrera_de_compromiso(Some(aviso));
+        } else {
+            quantum_arena::dimensionable::fijar_barrera_tras_compromiso(Some(aviso));
+        }
+        let resultado = m
+            .sesion
+            .dispatch_entry_reservada(&m.token, m.ejecutor.as_ref(), &orden, &m.arena, Some(clave))
+            .await;
+        quitar_barreras();
+        assert_eq!(m.servidor.apalancamientos(), 1, "sólo el de preparación");
+        if antes {
+            assert!(resultado.is_err());
+            assert_eq!(m.servidor.aperturas(), 0);
+            assert!(m.compromisos().is_empty());
+        } else {
+            resultado.unwrap();
+            assert_eq!(m.servidor.aperturas(), 1);
+            assert_eq!(m.compromisos().len(), 1);
+            assert_eq!(m.compromisos()[0].fase, FaseDeEntrega::Orden);
+        }
+        m.ejecutor.set_leverage(SIMBOLO, 5).await.unwrap();
+        assert_eq!(m.servidor.apalancamientos(), 2);
+    }
+}
+
 // ================================================================== A1
 
 /// L-A1 (matriz :37). Por ruta REST de apertura (MARKET, IOC, GTX) y por corte (revision, importe

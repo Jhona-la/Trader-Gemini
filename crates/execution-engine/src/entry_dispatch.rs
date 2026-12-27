@@ -5,6 +5,7 @@ use crate::{
     binance_api,
     executor::{ExecutionProvider, OrderExecutor},
 };
+use std::future::Future;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EntryRoute {
@@ -90,6 +91,50 @@ pub trait EntryTransport {
     async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String>;
 }
 
+pub(crate) type Confirmacion = (u32, crate::client::TestigoPalanca);
+pub(crate) type Turno = tokio::sync::OwnedMutexGuard<Option<Confirmacion>>;
+
+// El turno acompaña al futuro a través del OMS. No bloquea el canal de cuenta.
+tokio::task_local! {
+    pub(crate) static TURNO_PALANCA: std::cell::Cell<Option<Turno>>;
+}
+tokio::task_local! {
+    static EN_ENVIO: Option<Confirmacion>;
+}
+
+pub fn revalidar_palanca() -> Result<(), String> {
+    let revocada = EN_ENVIO.try_with(|p| matches!(p, Some((_, m)) if m.strong_count() == 0));
+    if matches!(revocada, Ok(true)) {
+        return Err("ENTRY_LEVERAGE_UNCONFIRMED: cambió la cuenta".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn preparar_palanca(
+    cambio: impl Future<Output = Result<(), String>>,
+) -> Result<Option<Turno>, String> {
+    let tomar = async {
+        cambio.await?;
+        Ok(TURNO_PALANCA.with(|p| p.take()))
+    };
+    TURNO_PALANCA.scope(Default::default(), tomar).await
+}
+
+pub(crate) async fn entregar_con_palanca<T, E: std::ops::Deref<Target = str>>(
+    mut turno: Option<Turno>,
+    envio: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    // Cancelación o error dudoso dejan la caché vacía.
+    let prueba = turno.as_mut().and_then(|t| t.take());
+    let r = EN_ENVIO.scope(prueba.clone(), envio).await;
+    let error = r.as_ref().err();
+    let firme = error.is_none_or(|e| e.starts_with(crate::ioc_evidence::IOC_UNFILLED));
+    if let Some(mut t) = turno.filter(|_| firme) {
+        *t = prueba;
+    }
+    r
+}
+
 /// The caller owns reconciliation/rollback. Any error here prevents later stages;
 /// configuration uncertainty is NOT treated as proof that account leverage is unchanged.
 pub async fn dispatch_entry<T: EntryTransport>(
@@ -97,11 +142,10 @@ pub async fn dispatch_entry<T: EntryTransport>(
     request: &EntryRequest<'_>,
 ) -> Result<(), String> {
     request.validate(transport.supports_native_iceberg())?;
-    transport
-        .configure_leverage(request.symbol, request.leverage)
+    let turno = preparar_palanca(transport.configure_leverage(request.symbol, request.leverage))
         .await
         .map_err(|e| format!("ENTRY_LEVERAGE_UNCONFIRMED: {e}"))?;
-    transport.submit_entry(request).await
+    entregar_con_palanca(turno, transport.submit_entry(request)).await
 }
 
 /// LG-10 (Línea G) — UNA RUTA QUE EL ADAPTADOR NO SOPORTA NO SE ELIGE.
@@ -136,6 +180,15 @@ impl EntryTransport for OrderExecutor {
     }
 
     async fn submit_entry(&self, request: &EntryRequest<'_>) -> Result<(), String> {
+        if !self.is_paper_trading() {
+            let (_, marca) = self.client().testigo_palanca(request.symbol);
+            let coincide = EN_ENVIO.try_with(
+                |p| matches!(p, Some((v, m)) if *v == request.leverage && m.ptr_eq(&marca)),
+            );
+            if !matches!(coincide, Ok(true)) {
+                return Err("ENTRY_LEVERAGE_UNCONFIRMED: falta confirmación vigente".into());
+            }
+        }
         match request.route {
             EntryRoute::Market => {
                 self.execute_raw_qty_with_client_id(

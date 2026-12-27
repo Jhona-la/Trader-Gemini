@@ -134,11 +134,8 @@ fn rb_e2_process_event_distingue_el_evento_de_libro_del_panico_del_host() {
 #[test]
 fn rb_e2_la_disyuncion_del_nucleo_es_la_de_siempre_con_sus_siete_causas_en_orden() {
     let ptd = posicion(NUCLEO, 0, "pub fn process_tick_dual(");
-    let registro = posicion(
-        NUCLEO,
-        ptd,
-        "let entries_blocked = self.diag_embudo.bloqueos.registrar([",
-    );
+    let bloquea = posicion(NUCLEO, ptd, "let entries_blocked = intermedio");
+    let registro = posicion(NUCLEO, bloquea, "|| self.diag_embudo.bloqueos.registrar([");
     let mut desde = registro;
     for causa in [
         "!allow_entries,",
@@ -251,7 +248,7 @@ fn rb_e2_ninguna_decision_lee_los_contadores() {
                 || uso.starts_with("diag_embudo: embudo_vivo::ContadoresNucleo::default(),")
                 || uso.starts_with("self.diag_embudo.registrar_")
                 || uso.starts_with("self.diag_embudo.bloqueos.registrar(")
-                || uso.starts_with("let entries_blocked = self.diag_embudo.bloqueos.registrar(")
+                || uso.starts_with("|| self.diag_embudo.bloqueos.registrar(")
                 || *uso == "self.diag_embudo",
             "uso de `diag_embudo` que no registra: `{uso}`"
         );
