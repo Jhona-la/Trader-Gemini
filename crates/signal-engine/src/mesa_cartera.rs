@@ -20,6 +20,8 @@ pub const NO_LLEGA_MS: u64 = 10_000;
 pub struct Regla {
     pub paso: f64,
     pub minimo_usdt: f64,
+    /// El escalón del precio, si las órdenes se ponen uno por delante del mejor cuando hay sitio. Cero, si van con él.
+    pub escalon: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +205,7 @@ impl Mesa {
                 continue;
             };
             let regla = self.reglas[moneda];
+            let libro = l.por_delante(regla, libro);
             let falta = l.falta(regla, libro);
             let hacia_la_meta = l.viva.filter(|v| v.ganando.is_none());
             if freno || (falta.is_none() && hacia_la_meta.is_none()) {
@@ -332,6 +335,29 @@ fn signo(lado: Lado) -> f64 {
 }
 
 impl Linea {
+    /// El libro como si el mejor precio de cada lado fuera un escalón mejor, si entre los dos caben tres o más. Así la orden
+    /// es la primera, y se llena también con lo que se negocia al precio de antes sin que el mercado se mueva. Si el mejor
+    /// ya es el suyo, se queda en él: no se persigue a sí misma. Regla y examen: PREREGISTRO_UN_ESCALON_POR_DELANTE.md
+    /// (26 dic 2026).
+    fn por_delante(&self, regla: Regla, libro: Cotizacion) -> Cotizacion {
+        let escalon = regla.escalon;
+        // Sin libro no hay hueco que medir, y tampoco es mayor
+        let cabe = escalon > 0.0 && libro.venta - libro.compra > 2.5 * escalon;
+        if !cabe {
+            return libro;
+        }
+        let suyo = self.viva.and_then(|v| v.precio);
+        let mejor = |p: f64, uno: f64| match suyo {
+            Some(x) if (x - p).abs() < 0.5 * escalon => x,
+            _ => p + uno,
+        };
+        Cotizacion {
+            compra: mejor(libro.compra, escalon),
+            venta: mejor(libro.venta, -escalon),
+            ..libro
+        }
+    }
+
     /// Lado, cantidad y si sólo reduce. Primero se cierra lo que sobra y después se abre lo contrario:
     /// cerrar del todo no tiene mínimo y así nunca se queda una posición atrapada. `None` si no falta
     /// nada que Binance acepte.
@@ -405,6 +431,7 @@ mod tests {
         let regla = Regla {
             paso: 0.01,
             minimo_usdt: 5.0,
+            escalon: 0.0,
         };
         let mut mesa = Mesa::nueva(vec![regla], &[0.1], 1).unwrap();
         let libro = Cotizacion {
@@ -599,6 +626,7 @@ mod tests {
     const REGLA: Regla = Regla {
         paso: 0.001,
         minimo_usdt: 5.0,
+        escalon: 0.0,
     };
 
     /// Tres horas de mercado con cambios de meta y frenos. Devuelve la bolsa y las metas finales.
@@ -898,6 +926,56 @@ mod tests {
                 if (cantidad - 0.4).abs() < 1e-9 && (precio - 103.0).abs() < 1e-9),
             "{v:?}"
         );
+    }
+
+    /// El libro de estas pruebas va de 99 a 101. El caso que debe fallar: perseguirse a sí misma escalón a escalón.
+    #[test]
+    fn con_sitio_se_pone_un_escalon_por_delante_y_alli_se_queda() {
+        let con = |escalon| {
+            let regla = Regla { escalon, ..REGLA };
+            Mesa::nueva(vec![regla], &[0.0], 7).unwrap()
+        };
+        let precio = |m: &mut Mesa, s: u64, compra: f64, venta: f64| {
+            let hora_ms = s * 1000;
+            let libro = Cotizacion {
+                compra,
+                venta,
+                hora_ms,
+            };
+            let v = m.segundo(hora_ms, &[libro], &[f64::NAN], false);
+            match v[..] {
+                [] | [Mandato::Preguntar { .. }] => None,
+                [Mandato::Poner { precio, .. }] => Some(precio),
+                [Mandato::Quitar { .. }] => Some(0.0),
+                _ => panic!("{v:?}"),
+            }
+        };
+        // Con dos escalones de hueco, o sin pedirlo, con el mejor. Con cuatro, uno por delante
+        for (escalon, lado, es) in [
+            (0.0, 1.0, 99.0),
+            (1.0, 1.0, 99.0),
+            (0.5, 1.0, 99.5),
+            (0.5, -1.0, 100.5),
+        ] {
+            let mut m = con(escalon);
+            m.quiero(0, lado);
+            assert_eq!(precio(&mut m, 0, 99.0, 101.0), Some(es), "{escalon} {lado}");
+        }
+        let mut m = con(0.5);
+        m.quiero(0, 1.0);
+        assert_eq!(precio(&mut m, 0, 99.0, 101.0), Some(99.5));
+        // En el libro grabado no sale la suya, y en el de verdad sí, aunque con la última cifra cambiada
+        assert_eq!(precio(&mut m, 60, 99.0, 101.0), None);
+        for s in [120, 180, 240] {
+            assert_eq!(precio(&mut m, s, 99.5 + 1e-13, 101.5), None);
+        }
+        // Otro se pone delante: se retira, y vuelve un escalón mejor que él. Si ya no hay sitio, con él
+        assert_eq!(precio(&mut m, 300, 100.0, 102.0), Some(0.0));
+        m.parte(0, 7, 0.0, false);
+        assert_eq!(precio(&mut m, 400, 100.0, 102.0), Some(100.5));
+        assert_eq!(precio(&mut m, 460, 101.0, 102.0), Some(0.0));
+        m.parte(0, 8, 0.0, false);
+        assert_eq!(precio(&mut m, 520, 101.0, 102.0), Some(101.0));
     }
 
     #[test]

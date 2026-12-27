@@ -684,6 +684,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 .ok()
                 .map(|x| x.parse().unwrap()),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
+            delante: del_entorno("TG_CARTERA_BOLSA_DELANTE", 0) == 1,
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
         })
     } else {

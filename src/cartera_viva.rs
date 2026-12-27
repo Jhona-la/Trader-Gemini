@@ -140,6 +140,8 @@ pub struct Configuracion<'a> {
     pub en_uno: Option<f64>,
     /// La parte de la cuenta que se puede llevar ese salto, de 0,05 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
+    /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
+    pub delante_bolsa: bool,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
@@ -168,6 +170,7 @@ impl Default for Configuracion<'_> {
             cada_semana: None,
             en_uno: None,
             pierde_bolsa: None,
+            delante_bolsa: false,
             quita_bolsa: None,
             parejas: 0.0,
             velas: None,
@@ -261,6 +264,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
+        delante: config.delante_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
     })
 }
@@ -817,6 +821,8 @@ struct Objetivo {
     vivo: Option<cerrada::Vivo>,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
+    /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
+    delante: bool,
     /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
     recoge: bool,
 }
@@ -1505,6 +1511,11 @@ impl Ronda {
             .map(|r| Regla {
                 paso: r.limite.step_size,
                 minimo_usdt: r.limite.min_notional,
+                escalon: if objetivo.delante {
+                    r.limite.tick_size
+                } else {
+                    0.0
+                },
             })
             .collect();
         let reales = (nombres.iter())
@@ -3221,6 +3232,38 @@ pub async fn mirar(
             println!("{voz}LIBRO {s} peso={peso:.6} real={precio} compra={compra} venta={venta}");
         }
     }
+    Ok(())
+}
+
+/// Escucha a la bolsa real un rato, sin claves, sin cuenta y sin órdenes, y dice qué llega, con cuánto retraso y cuántas veces
+/// se habría podido decidir sin preguntar. Es para saberlo antes de operar así desde un equipo.
+pub async fn escuchar(segundos: u64) -> Resultado<()> {
+    const CADA: u64 = 5;
+    let mut b = Testnet::nueva("ninguna", "ninguna")?;
+    b.canal = Some(oido::Canal::default());
+    b.datos(Dato::Hora).await?;
+    let info = b.datos(Dato::CatalogoReal).await?;
+    let nombres = cerrada::que_cotizan(&info)?;
+    let canal = b.canal.as_ref().ok_or("sin canal")?;
+    canal.escucha_a(&nombres);
+    let (mut oidas, mut preguntadas, mut sin) = (0, 0, 0);
+    for s in 1..=segundos {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !canal.se_puede() {
+            sin += 1;
+        } else if canal.mirada().is_some() {
+            oidas += 1;
+        } else {
+            preguntadas += 1;
+            if let Err(e) = abierta::Mirada::pide(&b, true).await {
+                eprintln!("sin precios: {e}");
+            }
+        }
+        if s % CADA == 0 {
+            println!("CANAL {s} s: {}", canal.cuenta(b.ahora(), CADA));
+        }
+    }
+    println!("CANAL FIN: {oidas} segundos escuchando, {preguntadas} preguntando y {sin} sin poder decidir");
     Ok(())
 }
 

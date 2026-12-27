@@ -159,6 +159,8 @@ pub(super) struct Ajustes {
     pub(super) en_uno: Option<f64>,
     /// La parte de la cuenta que se puede llevar ese salto.
     pub(super) pierde: f64,
+    /// Con la bolsa abierta, las órdenes van un escalón por delante del mejor precio si hay sitio.
+    pub(super) delante: bool,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
 }
@@ -188,6 +190,7 @@ impl Default for Ajustes {
             cada_semana: MINUTO_MS,
             en_uno: None,
             pierde: regla::QUITA,
+            delante: false,
             quita: BTreeSet::new(),
         }
     }
@@ -391,6 +394,14 @@ fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
 }
 
+/// Los que se pueden operar ahora en la bolsa real.
+pub(super) fn que_cotizan(info: &Value) -> Resultado<Vec<&str>> {
+    (filas(&info["symbols"])?.iter())
+        .filter(|v| es_suyo(v) && v["status"] == "TRADING")
+        .map(simbolo)
+        .collect()
+}
+
 /// Cuántas horas antes que la bolsa vuelve a tener precio lo que hay detrás de un contrato, si es que vuelve antes: los
 /// futuros de materias primas, a las 18:00 del domingo de Nueva York, y las divisas, a las 17:00.
 fn vuelve_antes(v: &Value) -> Option<u64> {
@@ -488,9 +499,7 @@ pub(super) async fn calcular(
     }
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
-    let nombres: Vec<&str> = (suyos()?.filter(|v| v["status"] == "TRADING"))
-        .map(simbolo)
-        .collect::<Resultado<_>>()?;
+    let nombres = que_cotizan(&info)?;
     // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
     let han_vuelto: BTreeSet<_> = (suyos()?)
         .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
@@ -569,6 +578,7 @@ pub(super) async fn calcular(
         pesos: o.pesos,
         gana: o.gana,
     } = vivo.pesos(&mirada, ahora, cuenta, reglas, memoria)?;
+    o.delante = !cerrada && ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     o.vivo = Some(vivo);
@@ -688,10 +698,10 @@ mod pruebas {
         // Con ocho ya dentro, la regla puede llegar a las siete veces sin inclinarse.
         let mut c = con_palanca(20, 1000.0);
         let mut lleva = [0.0; TODOS];
-        for i in 0..8 {
+        for (i, (s, lleva)) in v.nombres.iter().zip(&mut lleva[..8]).enumerate() {
             let cantidad = if i % 2 == 0 { 0.35 } else { -0.35 };
-            c.posiciones.insert(v.nombres[i].clone(), cantidad);
-            lleva[i] = cantidad * 100.0 / 700.0;
+            c.posiciones.insert(s.clone(), cantidad);
+            *lleva = cantidad * 100.0 / 700.0;
         }
         let (siete, _) = foto
             .pesos_por_riesgo(&vistos, &lleva, &[true; TODOS], &r, None)
@@ -824,6 +834,7 @@ mod pruebas {
         cada_semana: MINUTO_MS,
         en_uno: None,
         pierde: regla::QUITA,
+        delante: false,
         quita: BTreeSet::new(),
     };
 

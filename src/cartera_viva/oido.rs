@@ -48,6 +48,9 @@ struct Oido {
     hablan: [AtomicU64; 2],
     /// Desde que se abrieron las dos ya se ha preguntado por lo que no cambia.
     completo: AtomicBool,
+    /// Mensajes y letras que han llegado por cada ruta, y la hora que puso Binance en el último índice.
+    llegan: [[AtomicU64; 2]; 2],
+    del_indice: AtomicU64,
 }
 
 impl Oido {
@@ -59,6 +62,8 @@ impl Oido {
             origen: Instant::now(),
             hablan: Default::default(),
             completo: AtomicBool::new(false),
+            llegan: Default::default(),
+            del_indice: AtomicU64::new(0),
         }
     }
 
@@ -93,6 +98,8 @@ impl Oido {
             return false;
         }
         self.hablan[ruta].store(self.hora(), Relaxed);
+        self.llegan[ruta][0].fetch_add(1, Relaxed);
+        self.llegan[ruta][1].fetch_add(texto.len() as u64, Relaxed);
         let v = v.get("data").unwrap_or(&v);
         let Some(ficha) = v["s"].as_str().and_then(|s| self.fichas.get(s)) else {
             return true;
@@ -104,7 +111,10 @@ impl Oido {
         };
         match v["e"].as_str() {
             Some("aggTrade") => pon(PRECIO, "p"),
-            Some("markPriceUpdate") => pon(INDICE, "i"),
+            Some("markPriceUpdate") => {
+                pon(INDICE, "i");
+                self.del_indice.store(v["E"].as_u64().unwrap_or(0), Relaxed);
+            }
             Some("bookTicker") => {
                 pon(COMPRA, "b");
                 pon(VENTA, "a");
@@ -284,6 +294,29 @@ impl Canal {
         if let Some(o) = self.oido() {
             o.rellena(m);
         }
+    }
+
+    /// Lo que ha llegado desde la última vez que se preguntó, para saber si desde aquí se puede decidir cada segundo.
+    pub(super) fn cuenta(&self, ahora: u64, segundos: u64) -> String {
+        let Some(o) = self.oido() else {
+            return "nadie a quien escuchar".into();
+        };
+        let saben = |cual| o.fichas.values().filter(|f| f.lee(cual).is_some()).count();
+        let mut texto = format!(
+            "{} contratos: precio {}, índice {}, libro {}",
+            o.fichas.len(),
+            saben(PRECIO),
+            saben(INDICE),
+            saben(COMPRA)
+        );
+        for ((nombre, _), llegan) in RUTAS.iter().zip(&o.llegan) {
+            let [mensajes, letras] = llegan
+                .each_ref()
+                .map(|x| x.swap(0, Relaxed) / segundos.max(1));
+            texto += &format!("; {nombre} {mensajes} mensajes y {} kB/s", letras / 1_000);
+        }
+        let tarde = ahora as i64 - o.del_indice.load(Relaxed) as i64;
+        texto + &format!("; el último índice, de hace {tarde} ms; vale {}", o.vale())
     }
 }
 
