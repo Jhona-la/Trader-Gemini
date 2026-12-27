@@ -39,12 +39,18 @@ impl Cuenta {
         alto
     }
 
-    pub(super) fn margenes(&mut self, foto: &Value) -> Resultado<()> {
+    pub(super) fn margenes(&mut self, foto: &Value, breve: bool) -> Resultado<()> {
         self.mantenimiento = numero(&foto["totalMaintMargin"])?;
         for f in filas(&foto["positions"])? {
             let s = simbolo(f)?;
             let q = numero(&f["positionAmt"]).unwrap_or_default();
-            self.marca(s, q, &f["entryPrice"], &f["unrealizedProfit"]);
+            if breve && q != 0.0 {
+                let p = (numero(&f["notional"])? / q).abs();
+                let marca = (p.is_finite() && p > 0.0).then_some(p);
+                self.marcas.insert(s.into(), marca.ok_or("marca inválida")?);
+            } else {
+                self.marca(s, q, &f["entryPrice"], &f["unrealizedProfit"]);
+            }
             if let Ok(tope) = numero(&f["maxNotional"]) {
                 let previo = self.techos.entry(s.into()).or_insert(tope);
                 *previo = previo.min(tope);
@@ -871,7 +877,7 @@ mod pruebas {
         let foto = json!({"totalInitialMargin":"79.5","totalMaintMargin":"50",
             "positions":[{"symbol":"C19USDT", "initialMargin":"1", "maxNotional":"25",
                 "openOrderInitialMargin":"1","positionInitialMargin":"0"}]});
-        c.margenes(&foto).unwrap();
+        c.margenes(&foto, false).unwrap();
         c.reservar("C19USDT", 20.0);
         assert_eq!(c.iniciales["C19USDT"], 1.0);
         let pesos = |c: &Cuenta| {
@@ -999,11 +1005,14 @@ mod pruebas {
         v.ajustes.pierde = 0.18;
         let mut c = con_palanca(20, 1e6);
         c.posiciones.insert("ANTERIOR".into(), 3.995);
-        c.margenes(&json!({
-            "totalInitialMargin": "79.9", "totalMaintMargin": "4",
-            "positions": [{"symbol": "ANTERIOR", "initialMargin": "79.9",
-                "positionInitialMargin": "79.9", "openOrderInitialMargin": "0"}]
-        }))
+        c.margenes(
+            &json!({
+                "totalInitialMargin": "79.9", "totalMaintMargin": "4",
+                "positions": [{"symbol": "ANTERIOR", "initialMargin": "79.9",
+                    "positionInitialMargin": "79.9", "openOrderInitialMargin": "0"}]
+            }),
+            false,
+        )
         .unwrap();
         assert!(!mirada.precios.contains_key("ANTERIOR"));
         // Quedan 0,10 de los 80. Ni a 20 veces alcanza el mínimo de 5.
@@ -1063,6 +1072,7 @@ mod pruebas {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
                 {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "1000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "100"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
     }
 

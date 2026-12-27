@@ -225,6 +225,7 @@ mod pruebas {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
                 {"filterType": "LOT_SIZE", "stepSize": paso, "minQty": paso, "maxQty": "1000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": paso, "minQty": paso, "maxQty": "100"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
     }
 
@@ -332,7 +333,7 @@ mod pruebas {
         let mut v = cuenta("0", true);
         assert_eq!(e.dinero(&v), Ok(4990.0));
         e.traducir(&mut v["positions"], |_| Ok(false)).unwrap();
-        let c = leer_cuenta(&v.to_string(), &ReservaSeis::default()).unwrap();
+        let c = leer_cuenta(&v.to_string(), &ReservaSeis::default(), false).unwrap();
         assert_eq!(c.posiciones, Mapa::from([("BTCUSDT".into(), 0.5)]));
         assert!(e.comprobar(cuenta("0", true)).is_ok());
         assert!(e

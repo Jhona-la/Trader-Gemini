@@ -240,9 +240,20 @@ impl Mesa {
         }
     }
 
+    /// La orden que se acaba de pedir sale con menos, que es lo que cabe en la cuenta.
+    pub fn ajustar_alta(&mut self, moneda: usize, cantidad: f64) {
+        if let Some(v) = &mut self.lineas[moneda].viva {
+            let cambio = v.moviendo.as_mut().map(|m| &mut m.0);
+            *cambio.unwrap_or(&mut v.cantidad) = cantidad;
+        }
+    }
+
     /// No hubo sitio para mandarla: ni existe, ni empieza ninguna calma. Se vuelve a intentar al segundo siguiente.
     pub fn no_salio(&mut self, moneda: usize, id: u64) {
         let l = &mut self.lineas[moneda];
+        if l.viva.is_some_and(|v| v.id == id && v.moviendo.is_some()) {
+            return self.resultado_movimiento(moneda, id, None);
+        }
         if l.viva.is_some_and(|v| v.id == id) {
             (l.viva, l.enviada_ms) = (None, None);
         }
@@ -267,10 +278,18 @@ impl Mesa {
         notas: &[f64],
         freno: bool,
     ) -> Vec<Mandato> {
+        self.tramitar(ahora_ms, freno, |i| Some((*libros.get(i)?, *notas.get(i)?)))
+    }
+
+    /// Sólo avanzan las líneas a las que se entrega un precio.
+    pub fn tramitar<F>(&mut self, ahora_ms: u64, freno: bool, precio: F) -> Vec<Mandato>
+    where
+        F: Fn(usize) -> Option<(Cotizacion, f64)>,
+    {
         let mut salida = Vec::new();
         let ya_llevaba = VENTANA_MS.saturating_sub(self.ventana_ms);
         for (moneda, l) in self.lineas.iter_mut().enumerate() {
-            let (Some(&libro), Some(&nota)) = (libros.get(moneda), notas.get(moneda)) else {
+            let Some((libro, nota)) = precio(moneda) else {
                 continue;
             };
             let regla = self.reglas[moneda];

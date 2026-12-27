@@ -1,6 +1,6 @@
 """Hace los archivos de los que aprende aprende_abierta.py, uno por día de entre semana, con lo que publica Binance.
 
-    python3 scripts/dias_abierta.py CONTRATOS.json CARPETA DESDE HASTA
+    python3 scripts/dias_abierta.py CONTRATOS.json CARPETA DESDE HASTA [--sitio]
 
 CONTRATOS.json es lo que responde /fapi/v1/exchangeInfo. Lo demás sale de data.binance.vision, donde cada día aparece al
 siguiente: las velas de una hora de las dos semanas de antes, las de un minuto del contrato y de su índice, y las operaciones
@@ -14,6 +14,7 @@ import time
 import zipfile
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import cache, lru_cache
+from itertools import repeat
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -122,13 +123,14 @@ def juntos(z):
     return np.linalg.inv(c + ref.SUELO * np.eye(n)), mueven[:, -max(1, min(son, n // 3)) :]
 
 
-def libro(pide):
+def libro(pide, sitio=False):
     """Lo último vendido y lo último comprado cruzando, y lo último, al empezar cada minuto y un poco después."""
     simbolo, dia = pide
-    cuando = dia.value // 10**6 + np.arange(DIA) * MINUTO_MS + np.array([[0], [TARDA_MS]])
-    x = trae("aggTrades", simbolo, dia, [5, 1, 6])
+    inicio = dia.value // 10**6
+    cuando = inicio + np.arange(DIA) * MINUTO_MS + np.arange(4 if sitio else 2)[:, None] * TARDA_MS
+    x = trae("aggTrades", simbolo, dia, [5, 1, 6, 2] if sitio else [5, 1, 6])
     if x is None:
-        return np.full((3, *cuando.shape), np.nan)
+        return np.full((4 * DIA, 7) if sitio else (3, *cuando.shape), np.nan)
     hora, precio = x[5].to_numpy("i8"), x[1].to_numpy("f8")
     vende = x[6].astype(str).str.lower().to_numpy() == "true"
     orden = np.argsort(hora, kind="stable")
@@ -138,10 +140,50 @@ def libro(pide):
         i = np.searchsorted(hora[suyos], cuando)
         return np.where(i > 0, np.r_[np.nan, precio[suyos]][i], np.nan)
 
-    return np.stack([ultimo(vende), ultimo(~vende), ultimo(np.ones(len(hora), bool))])
+    inicial = np.stack([ultimo(vende), ultimo(~vende), ultimo(np.ones(len(hora), bool))])
+    if not sitio:
+        return inicial
+    r = np.full((4 * DIA, 7), np.nan)
+    r[:, :3] = inicial.T.reshape(-1, 3)
+    # El retraso afecta a los extremos, no al dinero negociado en cada cuarto.
+    vivo = (hora - inicio - 500) // TARDA_MS
+    vale = vivo >= 0
+    np.fmin.at(r[:, 3], vivo[vale], precio[vale])
+    np.fmax.at(r[:, 4], vivo[vale], precio[vale])
+    importe = precio * x[2].to_numpy("f8")
+    for j, lado in enumerate((~vende, vende), 5):
+        q = orden[lado[orden]]
+        r[:, j] = np.bincount((hora[q] - inicio) // TARDA_MS, importe[q], minlength=len(r))
+    return r
 
 
-def un_dia(dia, contratos, hilos, procesos):
+def minutos(r, escalones):
+    """Cuartos de minuto a órdenes. Último eje en orden de compra y venta."""
+    r = r.astype("f4", copy=False)
+    compra, venta, ultimo = r[:, :, :3].transpose(2, 0, 1)
+    medio = np.where(venta > compra, (compra + venta) / 2, ultimo)
+    medio = pd.DataFrame(medio.T).ffill().to_numpy().T
+    mejor = r[:, ::4, :2].astype("f8")
+    paso = np.asarray(escalones)[:, None]
+    signo = np.array([1., -1.])
+    delante = np.rint((mejor[:, :, 1] - mejor[:, :, 0]) / paso) >= 3
+    orden = mejor + (paso * delante)[:, :, None] * signo
+    extremos = r[:, :, 3:5].reshape(len(r), DIA, 4, 2)
+    volumen = np.nan_to_num(r[:, :, 6:4:-1]).reshape(extremos.shape)
+    pasa = extremos * signo < (orden * (1 - signo * 1e-7) * signo)[:, :, None]
+    contra = np.where(pasa, volumen, 0)
+    # Al cruzar cuenta el último trato del primer cuarto con volumen de ese lado.
+    despues = np.concatenate((r[:, 1:, :2], np.full_like(r[:, :1, :2], np.nan)), 1)
+    cruce = np.full(mejor.shape, np.nan, "f4")
+    for j in (3, 2, 1, 0):
+        cruce = np.where(volumen[:, :, j] > 0, despues[:, j::4], cruce)
+    return dict(orden=orden, dolares=0.3 * contra.sum(2), cruce=cruce,
+                dolares_salida=(0.3 * contra.sum(2, dtype="f8")).astype("f4"),
+                minimo=np.fmin.reduce(extremos[:, :, :, 0], 2), maximo=np.fmax.reduce(extremos[:, :, :, 1], 2),
+                punto=np.c_[medio[:, ::4], medio[:, -1]])
+
+
+def un_dia(dia, contratos, hilos, procesos, escalones=None):
     vispera = dia - pd.Timedelta(days=1)
     antes = [dia - pd.Timedelta(days=k) for k in range(ANTES // 24 + 1, 0, -1)]
     horas = np.concatenate([list(hilos.map(lambda s, d=d: horas_de(s, d), contratos)) for d in antes], 2)
@@ -152,11 +194,16 @@ def un_dia(dia, contratos, hilos, procesos):
     def dos(clase):
         return np.concatenate([list(hilos.map(lambda s, d=d: minutos_de(clase, s, d), son)) for d in (vispera, dia)], 1)
 
-    compra, venta, ultimo = np.stack(list(procesos.map(libro, [(s, dia) for s in son])), 1)
+    libros = np.stack(list(procesos.map(libro, [(s, dia) for s in son], repeat(escalones is not None))))
+    sitio = {} if escalones is None else minutos(libros, [escalones[s] for s in son])
+    if sitio:
+        libros = libros[:, :, :3].reshape(len(son), DIA, 4, 3)[:, :, :2].transpose(0, 3, 2, 1)
+    compra, venta, ultimo = libros.transpose(1, 0, 2, 3)
     bien = venta > compra
     medio = np.where(bien, (compra + venta) / 2, ultimo)
     vale = bien[:, 0] & np.repeat(abierta(dia), 60)
     return {
+        **sitio,
         "contratos": np.array(son),
         "precio": dos("klines"),
         "indice": dos("indexPriceKlines"),
@@ -170,18 +217,24 @@ def un_dia(dia, contratos, hilos, procesos):
     }
 
 
-def main(contratos, carpeta, desde, hasta):
+def main(contratos, carpeta, desde, hasta, sitio=False):
     comprueba()
     info = json.loads(Path(contratos).read_text(encoding="utf-8-sig"))
     de_bolsa = [s for s in info["symbols"] if s["contractType"] == "TRADIFI_PERPETUAL" and s["quoteAsset"] == "USDT"]
-    with ThreadPoolExecutor(16) as hilos, ProcessPoolExecutor(2) as procesos:
+    pasos = {s["symbol"]: float(next(f["tickSize"] for f in s["filters"] if f["filterType"] == "PRICE_FILTER"))
+             for s in de_bolsa} if sitio else None
+    with ThreadPoolExecutor(2) as hilos, ProcessPoolExecutor(2) as procesos:
         for dia in pd.date_range(desde, hasta):
             ruta = Path(carpeta) / f"{dia:%Y-%m-%d}.npz"
             # Los que casi no abren no enseñan nada
-            if ruta.exists() or abierta(dia).sum() < 20:
+            if abierta(dia).sum() < 20:
                 continue
+            if ruta.exists():
+                with np.load(ruta) as hecho:
+                    if not sitio or "orden" in hecho:
+                        continue
             hay = [s["symbol"] for s in de_bolsa if s["onboardDate"] < dia.value // 10**6]
-            datos = un_dia(dia, hay, hilos, procesos)
+            datos = un_dia(dia, hay, hilos, procesos, pasos)
             # Con otro nombre hasta que está entero: el que está no se repite
             np.savez_compressed(ruta.with_suffix(".tmp.npz"), **datos)
             ruta.with_suffix(".tmp.npz").replace(ruta)
@@ -189,4 +242,4 @@ def main(contratos, carpeta, desde, hasta):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*(a for a in sys.argv[1:] if a != "--sitio"), sitio="--sitio" in sys.argv)

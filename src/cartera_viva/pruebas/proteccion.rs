@@ -253,12 +253,15 @@ async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir()
 }
 
 #[test]
-fn un_no_de_binance_se_lee_y_un_fallo_suyo_no() {
+fn un_no_de_binance_se_lee_y_de_un_fallo_suyo_se_duda() {
     let codigo = |http, texto| super::parada::contestacion(http, texto).map(|v| v["code"].as_i64());
     assert_eq!(codigo(200, r#"{"symbol":"A"}"#), Ok(None));
     assert_eq!(codigo(400, r#"{"code":-4130,"msg":"x"}"#), Ok(Some(-4130)));
     assert_eq!(codigo(400, r#"{"code":-2013,"msg":"x"}"#), Ok(Some(-2013)));
-    assert!(codigo(503, r#"{"code":-1008,"msg":"x"}"#).is_err());
+    for texto in [r#"{"code":-1008,"msg":"x"}"#, "<html>", ""] {
+        let duda = codigo(503, texto).unwrap().unwrap();
+        assert!(DUDOSOS.contains(&duda));
+    }
     assert!(codigo(400, "<html>").is_err());
 }
 
@@ -268,13 +271,13 @@ async fn si_binance_no_admite_ninguna_se_insiste_poco_y_se_puede_salir() {
     let (b, mut m) = iniciar();
     m.registro.pendientes.insert(7, A.into());
     b.plaza.lock().unwrap().niega = Some(-2021);
-    let antes = m.cupo.quedan(A, 33);
+    let antes = oido::abre(&m.comun).cupo.quedan(A, 33);
     // Hasta el final del ciclo del cupo, que dura diez minutos
     for ms in (0..600).map(|s| 1_000 * s) {
         pulso(&b, &mut m, ms, 100.0, false).await;
         assert!(ms < 30_000 || m.bloqueada(A, T + ms));
     }
-    assert_eq!(m.cupo.quedan(A, 33), antes);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan(A, 33), antes);
     {
         let p = b.plaza.lock().unwrap();
         let cuantas = |que: &str| p.peticiones.iter().filter(|x| x.1.contains(que)).count();
@@ -297,7 +300,7 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
     let ajena = json!({"symbol":A,"clientAlgoId":"de_otro","side":"SELL","positionSide":"LONG",
         "triggerPrice":"80","algoStatus":"NEW"});
     (b.plaza.lock().unwrap().algos).insert("de_otro".into(), ajena);
-    let antes = m.cupo.quedan(A, 33);
+    let antes = oido::abre(&m.comun).cupo.quedan(A, 33);
     // Hasta el final del ciclo del cupo, que dura diez minutos
     for ms in (0..600).map(|s| 1_000 * s) {
         pulso(&b, &mut m, ms, 100.0, false).await;
@@ -310,12 +313,63 @@ async fn si_binance_dice_que_ya_hay_una_no_se_insiste_ni_se_gasta_el_cupo() {
             .count()
     };
     assert_eq!(puestas(&b), 1);
-    assert_eq!(m.cupo.quedan(A, 33), antes);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan(A, 33), antes);
     // Al irse la otra, a los diez minutos pone la suya
     b.plaza.lock().unwrap().algos.clear();
     pulso(&b, &mut m, 630_000, 100.0, false).await;
     assert_eq!(puestas(&b), 2);
     assert!(!m.bloqueada(A, T + 630_000));
+}
+
+// Quitar «a.renovar = 0» del acuse impediría volver incluso tras la retirada confirmada.
+#[tokio::test]
+async fn vuelta_espera_la_parada_y_el_acuse_del_temporizador() {
+    let (b, mut m) = iniciar();
+    m.espera = Some(HORA_MS);
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert_eq!((p.vivas().len(), p.vencen.len()), (1, 1));
+        p.posiciones.clear();
+        p.niega = Some(-1003);
+    }
+    m.registro.pendientes.clear();
+    let plana = cuenta(0.0, 890.0);
+    paso(&mut m, T + 31_000, &plana, None);
+    for ms in [31_000, 32_000] {
+        pulso(&b, &mut m, ms, 100.0, false).await;
+        paso(&mut m, T + ms, &plana, None);
+    }
+    assert!(!m.limpia());
+    {
+        let mut p = b.plaza.lock().unwrap();
+        assert!(p.vivas().is_empty() && !p.vencen.is_empty());
+        p.niega = None;
+    }
+    pulso(&b, &mut m, 62_000, 100.0, false).await;
+    assert!(m.limpia() && b.plaza.lock().unwrap().vencen.is_empty());
+    let libre = T + 62_000;
+    paso(&mut m, libre, &plana, None);
+    assert!(!pide_abrir(&mut m, libre + HORA_MS - 1, 890.0));
+    assert!(pide_abrir(&mut m, libre + HORA_MS, 890.0));
+}
+
+// Quitar «d.liquidando = self.espera.is_some() ...» impediría soltar el cierre al llegar el acuse.
+#[tokio::test]
+async fn vuelta_a_medianoche_espera_el_reloj_del_dia_anterior() {
+    let (b, mut m) = iniciar();
+    let medianoche = (dia_utc(T) + 1) * MS_POR_DIA_UTC;
+    m.espera = Some(HORA_MS);
+    b.plaza.lock().unwrap().posiciones.clear();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, medianoche - T - 10_000, 100.0, false).await;
+    m.registro.pendientes.clear();
+    assert!(!pide_abrir(&mut m, medianoche - 1, 890.0));
+    assert!(!pide_abrir(&mut m, medianoche, 890.0));
+    pulso(&b, &mut m, medianoche - T + 1, 100.0, false).await;
+    assert!(pide_abrir(&mut m, medianoche + 2, 890.0));
 }
 
 #[tokio::test]
@@ -534,9 +588,9 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
     let mut r = Ronda::nueva(&objetivo, &cuenta, &reglas, 100, 1.0).unwrap();
     r.contratos = Some(1);
     m.ronda = Some(r);
-    m.gestionar(T + 60_000, &Mapa::new(), true).unwrap();
-    assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, 87);
-    assert_eq!(m.cupo.quedan("B0USDT", 1).cerrar, 112);
+    m.gestionar(T + 60_000, &Mapa::new(), true, None).unwrap();
+    assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, 87);
+    assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).cerrar, 112);
 
     // Al cambiar de lado sale una y en la vuelta siguiente entra la otra: el contrato nunca cuenta dos veces.
     let mut c = cuenta;
@@ -563,8 +617,8 @@ async fn veinticinco_contratos_cuentan_una_vez_y_conservan_el_cupo_de_salida() {
             m.acuse_parada(fin.unwrap(), ahora);
         }
         assert_eq!(b.plaza.lock().unwrap().vivas().len(), vivas);
-        m.gestionar(ahora, &Mapa::new(), true).unwrap();
-        assert_eq!(m.cupo.quedan("B0USDT", 1).abrir, quedan);
+        m.gestionar(ahora, &Mapa::new(), true, None).unwrap();
+        assert_eq!(oido::abre(&m.comun).cupo.quedan("B0USDT", 1).abrir, quedan);
     }
 }
 

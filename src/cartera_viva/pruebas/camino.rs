@@ -1,0 +1,472 @@
+//! Una conexión sólo queda libre al consumir el cuerpo. El servidor retiene cada
+//! respuesta hasta que el ensayo ha visto la petición que le corresponde.
+use super::*;
+use std::sync::atomic::Ordering::Relaxed;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{advance, timeout};
+
+struct Llamada {
+    conexion: usize,
+    linea: String,
+    contestar: oneshot::Sender<String>,
+}
+
+impl Llamada {
+    fn responde(self, cuerpo: Value) {
+        self.contestar.send(cuerpo.to_string()).unwrap();
+    }
+}
+
+type Bandeja = mpsc::UnboundedReceiver<Llamada>;
+
+async fn servidor() -> (Testnet, Bandeja) {
+    let escucha = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut b = Testnet::nueva("simulada", "simulado").unwrap();
+    b.local = Some(escucha.local_addr().unwrap());
+    b.origen_utc.store(T + 6000, Relaxed);
+    let info = json!({"symbols":[{"symbol":S}]});
+    assert!(b
+        .en_usdc
+        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+        .is_ok());
+    assert!(b.reserva_seis.set(ReservaSeis::default()).is_ok());
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut conexion = 0;
+        while let Ok((socket, _)) = escucha.accept().await {
+            conexion += 1;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut red = BufReader::new(socket);
+                loop {
+                    let mut linea = String::new();
+                    if !matches!(red.read_line(&mut linea).await, Ok(n) if n>0) {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        if !matches!(red.read_line(&mut h).await, Ok(n) if n>0) {
+                            return;
+                        }
+                        if h == "\r\n" {
+                            break;
+                        }
+                    }
+                    let (contestar, respuesta) = oneshot::channel();
+                    if tx
+                        .send(Llamada {
+                            conexion,
+                            linea,
+                            contestar,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(cuerpo) = respuesta.await else { return };
+                    let texto = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{cuerpo}",
+                        cuerpo.len()
+                    );
+                    if red.get_mut().write_all(texto.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (b, rx)
+}
+
+fn parte(id: u64, estado: &str, total: &str, lleno: &str) -> Value {
+    json!({"symbol":S,"clientOrderId":format!("{PREFIJO}{id}"),"orderId":12,
+        "side":"BUY","origQty":total,"executedQty":lleno,"status":estado})
+}
+
+fn camino<'a>(b: &'a Arc<Testnet>, m: &Motor, estado: &'a Path) -> Camino<'a, Testnet> {
+    let config = Configuracion {
+        estado,
+        alto: Path::new("no-hay-alto-en-este-ensayo"),
+        ..Default::default()
+    };
+    Camino {
+        b,
+        config,
+        guardado: m.registro.clone(),
+        envios: JoinSet::new(),
+        tramo: None,
+        libros: libro(b.ahora()),
+        precio: None,
+        origen: Instant::now(),
+    }
+}
+
+fn ruta(nombre: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "camino-{}-{nombre}-{:?}.json",
+        std::process::id(),
+        std::thread::current().id()
+    ))
+}
+
+// Mientras el reloj está parado, sólo el ensayo adelanta el tiempo, nunca una
+// espera de E/S del núcleo. El límite real evita colgar el ensayo si hay una regresión.
+async fn sin_adelantar<F: Future>(f: F) -> F::Output {
+    let limite = std::time::Instant::now() + Duration::from_secs(2);
+    tokio::pin!(f);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut f => return r,
+            _ = tokio::task::yield_now() => assert!(std::time::Instant::now() < limite, "falta la respuesta local"),
+        }
+    }
+}
+
+// 1. Quitar la línea que marca RED[2] justo antes de envio.send() deja sin tramo de red.
+#[tokio::test(start_paused = true)]
+async fn cinco_momentos_separan_red_y_cola_y_se_vacian_una_vez() {
+    let (b, mut red) = servidor().await;
+    let b = Arc::new(b);
+    let mut m = motor();
+    let estado = ruta("reloj");
+    let mut c = camino(&b, &m, &estado);
+    let mut viajes = Vec::new();
+    for (i, ms) in [3, 17, 5].into_iter().enumerate() {
+        c.precio = (i != 1).then(|| Instant::now() - Duration::from_millis(2));
+        c.mandar(&mut m, vec![Pedido::seguimiento(S, 7, true)], b.ahora())
+            .await;
+        let llamada = sin_adelantar(red.recv()).await.unwrap();
+        assert!(llamada.linea.starts_with("DELETE "));
+        advance(Duration::from_millis(ms)).await;
+        llamada.responde(parte(7, "CANCELED", "0.75", "0"));
+        let (_, respuesta, mut marcas) =
+            sin_adelantar(c.envios.join_next()).await.unwrap().unwrap();
+        assert!(respuesta.is_ok());
+        advance(Duration::from_millis(7)).await;
+        marcas[4] = Some(Instant::now());
+        viajes.push(marcas);
+    }
+    let linea = resumen(&mut viajes);
+    for esperado in [
+        "n=3",
+        "precio=2000/2000(2)",
+        "salida=0/0(3)",
+        "red=5000/17000(3)",
+        "uso=7000/7000(3)",
+        "total=13000/14000(2)",
+    ] {
+        assert!(linea.contains(esperado), "{linea}");
+    }
+    assert!(viajes.is_empty() && red.try_recv().is_err());
+}
+
+// 2. Volver a 8 en MAX_IDLE_POR_HOST abre 24 conexiones en total.
+#[tokio::test]
+async fn dos_tandas_de_dieciseis_usan_las_mismas_dieciseis_conexiones() {
+    let (b, mut red) = servidor().await;
+    let b = Arc::new(b);
+    let mut conexiones = BTreeSet::new();
+    for _ in 0..2 {
+        let mut envios = JoinSet::new();
+        for id in 1..=16 {
+            let b = b.clone();
+            envios.spawn(async move { b.orden(&Pedido::cierre(S, 0.75, id, None).unwrap()).await });
+        }
+        let mut tanda = Vec::new();
+        for _ in 0..16 {
+            let llamada = timeout(Duration::from_secs(2), red.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(llamada.linea.starts_with("POST /fapi/v1/order?"));
+            conexiones.insert(llamada.conexion);
+            tanda.push(llamada);
+        }
+        // La barrera impide que una sola conexión sirva toda la tanda.
+        for llamada in tanda {
+            let id = llamada
+                .linea
+                .split("seis-v1-")
+                .nth(1)
+                .unwrap()
+                .split(['&', ' '])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut fila = parte(id, "FILLED", "0.75", "0.75");
+            fila["side"] = json!("SELL");
+            llamada.responde(fila);
+        }
+        while let Some(r) = envios.join_next().await {
+            assert!(r.unwrap().is_ok());
+        }
+        assert_eq!(conexiones.len(), 16);
+    }
+}
+
+struct Plaza {
+    b: Testnet,
+    pulsos: mpsc::UnboundedSender<Instant>,
+    acuses: mpsc::UnboundedSender<()>,
+}
+
+impl Bolsa for Plaza {
+    fn ahora(&self) -> u64 {
+        self.b.ahora()
+    }
+    async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+        Ok(contratos())
+    }
+    async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+        match dato {
+            Dato::Hora => Ok(json!({})),
+            Dato::Libros => {
+                let venta = if self.b.origen.elapsed().as_secs() < 16 {
+                    "100.10"
+                } else {
+                    "100.25"
+                };
+                Ok(json!([{"symbol":S,"bidPrice":"100","askPrice":venta}]))
+            }
+            _ => Err("lectura inesperada".into()),
+        }
+    }
+    async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+        self.pulsos.send(Instant::now()).unwrap();
+        Ok(cuenta(0.75, INICIO))
+    }
+    async fn abiertas(&self) -> Resultado<Abiertas> {
+        Ok(Abiertas::new())
+    }
+    async fn reservada(&self) -> Resultado<()> {
+        Ok(())
+    }
+    async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+        let respuesta = self.b.orden(p).await;
+        self.acuses.send(()).unwrap();
+        respuesta
+    }
+}
+
+fn dato<'a>(linea: &'a str, nombre: &str) -> &'a str {
+    linea
+        .split(['?', '&', ' '])
+        .find_map(|s| s.strip_prefix(nombre))
+        .unwrap()
+}
+
+fn venta(id: u64, estado: &str, total: &str, lleno: &str) -> Value {
+    let mut v = parte(id, estado, total, lleno);
+    v["side"] = json!("SELL");
+    v["type"] = json!("LIMIT");
+    v["timeInForce"] = json!("GTX");
+    v["positionSide"] = json!("LONG");
+    v["price"] = json!("100.10");
+    v
+}
+
+// 3. Quitar la línea que lanza sólo la reposición,
+// «Ok(lote) if !lote.is_empty() => camino.mandar(...)» de esperar.
+// El ensayo usa vigilar, la mesa, el gobernador y el adaptador HTTP sin tocar un reloj de pared.
+#[tokio::test(start_paused = true)]
+async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
+    let (b, mut red) = servidor().await;
+    let (pulsos, mut vueltas) = mpsc::unbounded_channel();
+    let (acuses, mut termina) = mpsc::unbounded_channel();
+    let b = Arc::new(Plaza { b, pulsos, acuses });
+    let estado = ruta("reponer");
+    let config = Configuracion {
+        estado: &estado,
+        alto: &estado.with_extension("alto"),
+        hasta: Some(T + 2 * MINUTO_MS),
+        recoge: 5,
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let vigia = vigilar(b, Arc::new(seis_nulo()), motor().registro, config);
+    let guion = async {
+        sin_adelantar(vueltas.recv()).await.unwrap();
+        advance(Duration::from_secs(1)).await;
+        sin_adelantar(vueltas.recv()).await.unwrap();
+        let alta = sin_adelantar(red.recv()).await.unwrap();
+        assert!(alta.linea.starts_with("POST ") && alta.linea.contains("price=100.10"));
+        let id = dato(&alta.linea, "newClientOrderId=seis-v1-")
+            .parse()
+            .unwrap();
+        // Se pierde el primer acuse. Así el cambio necesita confirmar con GET y
+        // retirar también cuando está habilitado el PUT (no puede mover a ciegas).
+        alta.responde(json!({}));
+        sin_adelantar(termina.recv()).await.unwrap();
+        advance(Duration::from_secs(16)).await;
+        sin_adelantar(vueltas.recv()).await.unwrap();
+        let consulta = sin_adelantar(red.recv()).await.unwrap();
+        assert!(consulta.linea.starts_with("GET "));
+        consulta.responde(venta(id, "NEW", "0.75", "0"));
+        sin_adelantar(termina.recv()).await.unwrap();
+        advance(Duration::from_secs(1)).await;
+        let pulso = sin_adelantar(vueltas.recv()).await.unwrap();
+        let quitar = sin_adelantar(red.recv()).await.unwrap();
+        assert!(quitar.linea.starts_with("DELETE "));
+        advance(Duration::from_millis(5)).await;
+        assert_eq!(pulso.elapsed(), Duration::from_millis(5));
+        quitar.responde(venta(id, "CANCELED", "0.75", "0.15"));
+        sin_adelantar(termina.recv()).await.unwrap();
+        let nueva = sin_adelantar(red.recv()).await.unwrap();
+        assert!(pulso.elapsed() < Duration::from_millis(20));
+        assert!(
+            vueltas.try_recv().is_err(),
+            "el acuse repitió la lectura de cuenta"
+        );
+        assert!(nueva.linea.starts_with("POST ") && nueva.linea.contains("quantity=0.600"));
+        assert_eq!(dato(&nueva.linea, "price="), "100.25");
+        assert_eq!(
+            dato(&nueva.linea, "newClientOrderId=seis-v1-"),
+            (id + 1).to_string()
+        );
+        nueva.responde(venta(id + 1, "NEW", "0.60", "0"));
+        sin_adelantar(termina.recv()).await.unwrap();
+        advance(Duration::from_secs(1)).await;
+        sin_adelantar(vueltas.recv()).await.unwrap();
+        advance(Duration::from_secs(1)).await;
+        sin_adelantar(vueltas.recv()).await.unwrap();
+        assert!(red.try_recv().is_err() && termina.try_recv().is_err());
+        let diario = Registro::leer(&estado, "prueba".into()).unwrap();
+        assert_eq!(diario.siguiente, id + 2);
+        assert_eq!(diario.pendientes, Abiertas::from([(id + 1, S.into())]));
+    };
+    tokio::select! {
+        biased;
+        r=vigia=>panic!("vigilar terminó antes del ensayo: {r:?}"),
+        _=guion=>{}
+    }
+}
+
+// 4. Quitar «cuenta.techos = techos» pierde el límite del contrato sin posición.
+#[tokio::test]
+async fn v3_conserva_los_frenos_de_v2_y_admite_una_cuenta_plana() {
+    let (mut b, mut red) = servidor().await;
+    b.papel = Papel::Bolsa;
+    b.de_bolsa.set(BTreeSet::from([S.into()])).unwrap();
+    let coste = Peticion::privada(Metodo::Get, BREVE, String::new())
+        .unwrap()
+        .coste;
+    assert_eq!((coste.peso, coste.ordenes), (5, 0));
+    let guion = async {
+        let fila = json!({"symbol":S,"positionSide":"SHORT","positionAmt":"0","entryPrice":"0",
+            "initialMargin":"0","leverage":"3","maxNotional":"47","unrealizedProfit":"0","updateTime":T});
+        let mut foto = json!({"assets":[{"asset":"USDT","walletBalance":"100","unrealizedProfit":"0"}],
+            "multiAssetsMargin":true,"totalMaintMargin":"0","totalInitialMargin":"0","positions":[fila.clone()]});
+        let a = red.recv().await.unwrap();
+        assert!(a.linea.starts_with("GET /fapi/v2/account"));
+        a.responde(foto.clone());
+        let r = red.recv().await.unwrap();
+        assert!(r.linea.starts_with("GET /fapi/v2/positionRisk"));
+        r.responde(json!([fila]));
+        foto.as_object_mut().unwrap().remove("multiAssetsMargin");
+        foto["positions"] = json!([{"symbol":S,"positionSide":"SHORT","positionAmt":"-2",
+            "notional":"-204","unrealizedProfit":"-4","initialMargin":"8"}]);
+        foto["assets"][0]["unrealizedProfit"] = json!("-4");
+        foto["totalMaintMargin"] = json!("49");
+        foto["totalInitialMargin"] = json!("13");
+        for n in 0..3 {
+            if n == 1 {
+                foto["positions"] = json!([]);
+            }
+            if n == 2 {
+                foto.as_object_mut().unwrap().remove("totalMaintMargin");
+            }
+            let llamada = red.recv().await.unwrap();
+            assert!(llamada.linea.starts_with("GET /fapi/v3/account"));
+            llamada.responde(foto.clone());
+        }
+    };
+    let comprobar = async {
+        b.cuenta(true).await.unwrap();
+        let c = b.cuenta(false).await.unwrap();
+        assert_eq!((c.patrimonio, c.ajeno, c.iniciales[S]), (96., 5., 8.));
+        assert_eq!((c.marcas[S], c.techos[S], c.palancas[S]), (102., 47., 3));
+        assert!(c.frena(0., T));
+        let plana = b.cuenta(false).await.unwrap();
+        assert!(plana.posiciones.is_empty());
+        let vacia = json!({"assets":[{"asset":"USDT","walletBalance":"1","unrealizedProfit":"0"}],
+            "positions":[]})
+        .to_string();
+        assert!(leer_cuenta(&vacia, &ReservaSeis::default(), false).is_err());
+        assert!(leer_cuenta(&vacia, &ReservaSeis::default(), true).is_ok());
+        assert_eq!((plana.techos[S], plana.palancas[S]), (47., 3));
+        assert!(b.cuenta(false).await.is_err());
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(guion, comprobar);
+    })
+    .await
+    .unwrap();
+    assert!(red.try_recv().is_err());
+}
+
+// 5. Quitar «cierres.into_iter().for_each(&mut lanzar)» hace vencer la espera.
+// El único trabajador de disco se libera sólo después de observar el cierre.
+#[test]
+fn el_cierre_sale_con_el_disco_ocupado_y_el_alta_exige_diario() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(comprobar_diario());
+}
+
+async fn comprobar_diario() {
+    let (b, mut red) = servidor().await;
+    let b = Arc::new(b);
+    let estado = ruta("mixta");
+    let mut m = motor();
+    let mut c = camino(&b, &m, &estado);
+    let alta = primero(&mut m);
+    let cierre = Pedido::cierre("ETHUSDT", 0.5, 8, None).unwrap();
+    let (libera, espera) = std::sync::mpsc::channel::<()>();
+    let (ocupado, inicio) = oneshot::channel();
+    let disco = tokio::task::spawn_blocking(move || {
+        let _ = ocupado.send(());
+        let _ = espera.recv_timeout(Duration::from_secs(4));
+    });
+    inicio.await.unwrap();
+    let enviar = c.mandar(&mut m, vec![alta, cierre], b.ahora());
+    let comprobar = async {
+        let venta = timeout(Duration::from_secs(1), red.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(venta.linea.contains("symbol=ETHUSDT") && venta.linea.contains("side=SELL"));
+        assert!(!estado.exists() && red.try_recv().is_err());
+        venta.responde(json!({"symbol":"ETHUSDT","clientOrderId":"seis-v1-8",
+                    "orderId":99,"side":"SELL","origQty":"0.5","executedQty":"0.5","status":"FILLED"}));
+        libera.send(()).unwrap();
+        let compra = timeout(Duration::from_secs(2), red.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(compra.linea.contains("side=BUY"));
+        assert_eq!(
+            Registro::leer(&estado, "prueba".into()).unwrap().pendientes[&7],
+            S
+        );
+        compra.responde(parte(7, "NEW", "0.75", "0"));
+    };
+    tokio::join!(enviar, comprobar);
+    disco.await.unwrap();
+    while let Some(r) = c.envios.join_next().await {
+        assert!(r.unwrap().1.is_ok());
+    }
+    // Una ruta cuyo padre es un archivo hace fallar la escritura real.
+    let imposible = estado.join("diario");
+    let mut m = motor();
+    let mut c = camino(&b, &m, &imposible);
+    let alta = primero(&mut m);
+    c.mandar(&mut m, vec![alta], b.ahora()).await;
+    assert!(m.registro.diario.liquidando && m.seguimiento.is_empty());
+    assert!(c.envios.is_empty() && red.try_recv().is_err());
+}

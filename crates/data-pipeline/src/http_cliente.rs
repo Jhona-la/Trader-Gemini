@@ -30,10 +30,8 @@ use std::time::Duration;
 
 static CLIENTE: OnceLock<Arc<reqwest::Client>> = OnceLock::new();
 
-/// Conexiones ociosas que se conservan por host. Un poller hace una petición
-/// cada 60–3600 s; ocho es margen de sobra para los picos y evita que el pool
-/// crezca sin techo.
-const MAX_IDLE_POR_HOST: usize = 8;
+/// Las dos carteras comparten el cliente y pueden enviar 16 órdenes cada una.
+const MAX_IDLE_POR_HOST: usize = 2 * 16;
 /// Vida de una conexión ociosa: mayor que el intervalo del poller más lento que
 /// usa REST (60 s) para que la conexión siga viva entre ciclos.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);

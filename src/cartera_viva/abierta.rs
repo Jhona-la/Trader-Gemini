@@ -366,6 +366,7 @@ pub(super) struct Despertador<'a> {
     lados: Mapa<f64>,
     pub(super) posiciones: Mapa<f64>,
     pub(super) pendiente: bool,
+    pub(super) causa: Option<Instant>,
     fue_extra: bool,
     anterior: Option<Instant>,
     hora: Option<u64>,
@@ -439,7 +440,9 @@ impl<'a> Despertador<'a> {
             let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
             self.tiempos.push(llego.elapsed().as_micros() as u32);
             let admite = !self.fue_extra || self.libre();
-            self.pendiente = self.cruza(&s, nota) && admite || self.pendiente;
+            if self.cruza(&s, nota) && admite && !self.pendiente {
+                (self.causa, self.pendiente) = (Some(llego), true);
+            }
         }
         Some(())
     }
@@ -502,6 +505,7 @@ mod pruebas {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.01", "minPrice": "0.01", "maxPrice": "1000000"},
                 {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "1000"},
                 {"filterType": "MARKET_LOT_SIZE", "stepSize": "0.01", "minQty": "0.01", "maxQty": "100"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp":"1.10","multiplierDown":"0.90"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"}]})
         };
         json!({"symbols": (0..TODOS).map(contrato).collect::<Vec<_>>()})
@@ -938,11 +942,14 @@ mod pruebas {
             e.decide(1_300, &c);
             assert_eq!(e.objetivo.pesos[&s].0 > 0.0, lleva == 0.0);
             let mut motor = motor_de_prueba();
-            motor.cupo.mira(T, std::iter::empty());
-            for _ in 0..20 {
-                motor.cupo.puesta(&s);
+            {
+                let mut comun = oido::abre(&motor.comun);
+                comun.cupo.mira(T, 0, std::iter::empty());
+                for _ in 0..20 {
+                    comun.cupo.reservar(&s, false).unwrap();
+                }
+                assert_eq!(comun.cupo.quedan(&s, 33).abrir, 0);
             }
-            assert_eq!(motor.cupo.quedan(&s, 33).abrir, 0);
             let salen = paso(&mut motor, &e, &c, 1_300);
             assert_eq!(salen.len(), usize::from(lleva != 0.0));
             assert!(salen.iter().all(Pedido::no_abre));
@@ -1020,7 +1027,10 @@ mod pruebas {
             "se encoló otro despertar de la misma ráfaga"
         );
         assert_eq!(motor.registro.pendientes.get(&p.id), Some(&nombre(3)));
-        assert_eq!(motor.cupo.quedan(&nombre(3), 33).abrir, 19);
+        assert_eq!(
+            oido::abre(&motor.comun).cupo.quedan(&nombre(3), 33).abrir,
+            19
+        );
     }
 
     // 7. Rojo quitando «t.clear()» de hora o empezando a medir al sacar el precio de la cola.
@@ -1232,6 +1242,22 @@ mod pruebas {
         // Un calendario del revés, de más de un día o vacío no se admite
         assert!(lee(hora, hora).is_none() && lee(hora, hora + 25 * HORA_MS).is_none());
         assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
+    }
+
+    // Rojo sin la demora de escucha, la de orden o el aviso entre pulsos.
+    #[tokio::test(start_paused = true)]
+    async fn un_uno_por_ciento_a_las_diez() {
+        let diez = T + 8 * HORA_MS;
+        let prueba =
+            |activa| simula::pruebas_cola::salto(diez, info(), precio, con_semana(), activa);
+        let (reloj, _) = prueba(false).await;
+        let (aviso, pedidos) = prueba(true).await;
+        assert_eq!(aviso[0].2, 3);
+        assert!((5910..=5912).contains(&(aviso[0].0 - diez)), "{aviso:?}");
+        println!("Demora del bucle en ms = {}", aviso[0].0 - diez - 5910);
+        assert_eq!(reloj[0].2, 3);
+        assert!(reloj[0].0 >= diez + 60_500);
+        assert_eq!((aviso, pedidos), prueba(true).await);
     }
 
     /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y

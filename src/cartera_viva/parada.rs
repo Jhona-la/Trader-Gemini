@@ -6,10 +6,15 @@ const RELOJ: &str = "/fapi/v1/countdownCancelAll";
 /// Ya hay otra parada de la posición entera en ese lado.
 const YA_HAY_UNA: i64 = -4130;
 
-/// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado.
+/// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado, igual que un -1000:
+/// se pregunta antes de repetir, y como ha llegado y pesa, no se insiste tan deprisa como sin conexión.
 pub(super) fn contestacion(http: u16, texto: &str) -> Resultado<Value> {
-    let v = serde_json::from_str(texto).map_err(|_| "acuse ilegible")?;
-    (http < 500).then_some(v).ok_or(format!("HTTP {http}"))
+    let texto = if http < 500 {
+        texto
+    } else {
+        r#"{"code":-1000}"#
+    };
+    serde_json::from_str(texto).map_err(|_| format!("acuse ilegible, HTTP {http}"))
 }
 type Orden = (Metodo, String, String);
 pub(super) type Acuse = (String, String, Metodo, Value);
@@ -103,14 +108,17 @@ impl Motor {
     }
     pub(super) fn limpia(&self) -> bool {
         let sin_orden = |a: &Seguro| a.renovar == 0 && a.proximo == 0 && a.vivas.is_empty();
-        !self.protege || self.registro.diario.seguros.values().all(sin_orden)
+        self.auxiliares.is_empty() && self.registro.diario.seguros.values().all(sin_orden)
     }
     pub(super) fn cuidar<B: Bolsa>(&mut self, b: &Arc<B>, foto: &Foto<'_>) {
         let cuenta = foto.cuenta.filter(|_| self.protege);
         let Some(c) = cuenta else { return };
         let (t, o, reglas) = (foto.ahora, foto.objetivo, foto.reglas);
-        self.cupo.mira(t, self.registro.pendientes.values());
         let seguros = &mut self.registro.diario.seguros;
+        let paradas = seguros.iter().filter(|(_, a)| !a.vivas.is_empty());
+        let normal = self.registro.pendientes.values();
+        let vivas = normal.chain(paradas.map(|(s, _)| s));
+        oido::abre(&self.comun).cupo.mira(t, self.indice, vivas);
         for s in c.posiciones.keys() {
             seguros.entry(s.clone()).or_default();
         }
@@ -129,7 +137,7 @@ impl Motor {
             a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
             if let Some(orden) = a.siguiente(s, t, c, reglas) {
                 if orden.0 == Post {
-                    self.cupo.puesta(s);
+                    oido::abre(&self.comun).cupo.puesta(s, true);
                 }
                 a.intento = u64::MAX;
                 self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
@@ -141,6 +149,7 @@ impl Motor {
             return;
         }
         let r = &mut self.registro;
+        let apagar = self.espera.is_some() && r.diario.liquidando && r.pendientes.is_empty();
         let seguros = &mut r.diario.seguros;
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
@@ -148,7 +157,7 @@ impl Motor {
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
         let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
-            let ms = match (fin, a.renovar) {
+            let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
@@ -166,6 +175,10 @@ impl Motor {
         let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
         if id.is_empty() {
             a.proximo = 0;
+            // Mientras se espera la vuelta, un silencio no confirma la retirada.
+            if self.espera.is_some() && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
+                a.renovar = 0;
+            }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
             let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
             if puesto || a.renovar == 0 {
@@ -183,7 +196,10 @@ impl Motor {
             let minutos = if codigo == YA_HAY_UNA { 10 } else { 1 };
             a.intento = t + minutos * MINUTO_MS;
             a.hasta = a.hasta.max(a.intento);
-            self.cupo.no_cuenta(&s);
+            // Si el ciclo acaba de cambiar, puede ser del anterior: mejor contar una de más.
+            oido::abre(&self.comun)
+                .cupo
+                .no_cuenta(&s, t.saturating_sub(5_000));
             una_vez(format!("BOLSA {s} sin parada, Binance dice {codigo}"));
         } else {
             a.intento = 0;

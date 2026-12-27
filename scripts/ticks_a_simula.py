@@ -5,7 +5,7 @@ libro/HORA.bin (5 columnas) e indice/HORA.bin. La foto del segundo u usa t < u.
 cola/HORA.zip contiene cola.bin, little endian: COL1, u32 de contratos y 3600
 bytes (1 permite operar). Siguen filas <IHH4d> por ms desde el inicio de la hora,
 contrato desde cero, clase, precio y cantidad, precio y cantidad de venta.
-Clase 2 = libro. En tratos 0 compra y 1 venta agresora, con los dos últimos
+Clase 2 = libro. 3 = a ese ms ya han llegado todos los índices de la foto siguiente. En tratos 0 compra y 1 venta agresora, con los dos últimos
 campos a cero. Sumar 4 a la clase marca un lote tardío, que se guarda sin ejecutarlo.
 """
 from array import array
@@ -115,6 +115,7 @@ def hora(rutas, monedas, inicio, abiertas):
     indice = array("f", [math.nan]) * tam
     sucesos = [[] for _ in range(3600)]
     previos = {}
+    llegan = {}
     malos = set()
     cantidad = 0
     for clase in ("tratos", "libros", "indice"):
@@ -130,6 +131,9 @@ def hora(rutas, monedas, inicio, abiertas):
             actualiza = i < tam and t >= ultimo[i]
             ms = visto - inicio
             if clase == "indice":
+                # Binance los manda todos juntos, una vez por segundo: basta saber cuándo.
+                if 0 <= ms < HORA and not tarde:
+                    llegan[ms // 1000] = max(ms, llegan.get(ms // 1000, 0))
                 if actualiza:
                     indice[i] = float(v[0])
             elif clase == "libros":
@@ -168,6 +172,8 @@ def hora(rutas, monedas, inicio, abiertas):
     for k in range(0, len(libro), 5):
         if math.isnan(libro[k+2]):
             libro[k+2] = (libro[k] + libro[k+1]) / 2
+    for segundo, ms in llegan.items():
+        sucesos[segundo].append(FILA.pack(ms, 0, 3, 0, 0, 0, 0))
     # Una hora también se puede empezar a leer sin haber abierto la anterior.
     sucesos[0][:0] = [FILA.pack(0, j, 2, *valores[1:]) for j, valores in previos.items()]
     bien = bytes(s not in malos for s in range(3600))

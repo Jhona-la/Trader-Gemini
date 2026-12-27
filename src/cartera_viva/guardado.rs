@@ -259,6 +259,7 @@ mod pruebas {
         let regla = Reglas {
             limite: f,
             mercado: f,
+            banda: (0.0, f64::INFINITY),
             alta: 0,
             entrega: u64::MAX,
             en_usdc: false,
