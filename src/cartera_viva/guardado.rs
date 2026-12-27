@@ -267,16 +267,19 @@ mod pruebas {
         let reglas = MONEDAS.iter().map(|s| (s.to_string(), regla)).collect();
         let receta = Receta::Seis(Arc::new(seis()), 0.0);
         let mut motor = tokio::runtime::Builder::new_current_thread();
-        let motor = motor.enable_all().build().unwrap();
+        let motor = motor.enable_all().max_blocking_threads(1).build();
+        let motor = motor.unwrap();
         let o = motor.block_on(async {
             let mut memoria = Memoria::nueva(archivo);
             let cuenta = Cuenta::default();
-            receta
+            let o = receta
                 .calcular(&b, &reglas, corte(ahora), &cuenta, &mut memoria)
                 .await
-                .unwrap()
+                .unwrap();
+            // Con un solo hilo de disco, esto acaba después de escribir. Cerrar sin más puede quitar lo que aún no ha empezado
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            o
         });
-        drop(motor); // aquí se espera a que acabe de escribir, como al salir del programa
         assert!(o.pesos.values().any(|(p, _)| *p != 0.0));
         (o.pesos, b.velas.into_inner(), b.fuera.into_inner().unwrap())
     }
