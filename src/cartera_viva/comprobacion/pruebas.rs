@@ -9,6 +9,20 @@ const ALTA: &str = "2026-11-27T16:00:00Z";
 
 struct Doble(Value);
 
+/// Además, a qué hora se pidió cada cosa.
+struct Apunta(Doble, Vec<(&'static str, Instant)>);
+
+impl Fuente for Apunta {
+    async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
+        self.1.push((ruta, Instant::now()));
+        self.0.get(ruta, firma).await
+    }
+
+    fn hora_del_pc(&self) -> i64 {
+        self.0.hora_del_pc()
+    }
+}
+
 impl Fuente for Doble {
     async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
         let v = if ruta == COMISION {
@@ -24,9 +38,17 @@ impl Fuente for Doble {
         }
         Ok((BinanceRateLimits::default(), v.to_string()))
     }
+
+    fn hora_del_pc(&self) -> i64 {
+        self.0["reloj"].as_i64().unwrap_or(T as i64 + 300)
+    }
 }
 
 fn buena() -> Value {
+    con(14)
+}
+
+fn con(contratos: usize) -> Value {
     let mut d = json!({});
     d[HORA] = json!({"serverTime":T});
     d[MODO] = json!({"dualSidePosition":true});
@@ -43,7 +65,7 @@ fn buena() -> Value {
     let mut tramos = vec![];
     let mut marcas = vec![];
     let mut libros = vec![];
-    for i in 0..14 {
+    for i in 0..contratos {
         let s = format!("C{i:02}USDT");
         fichas.push(json!({
             "symbol":s,"status":"TRADING","contractType":"TRADIFI_PERPETUAL",
@@ -81,10 +103,10 @@ fn buena() -> Value {
     d[LIBROS] = json!(libros);
     d[POSICIONES] = json!(piernas);
     d[CUENTA] = json!({"canTrade":true,"multiAssetsMargin":true,
-        "accountAlias":"PRIVADO","updateTime":T,"availableBalance":"50",
-        "totalMarginBalance":"50","totalWalletBalance":"51",
+        "accountAlias":"PRIVADO","updateTime":T,"availableBalance":"59",
+        "totalMarginBalance":"59","totalWalletBalance":"60",
         "totalInitialMargin":"0","totalMaintMargin":"0",
-        "assets":[{"asset":"USDT","walletBalance":"41","marginBalance":"41","unrealizedProfit":"0","marginAvailable":true},
+        "assets":[{"asset":"USDT","walletBalance":"50","marginBalance":"50","unrealizedProfit":"0","marginAvailable":true},
             {"asset":"USDC","walletBalance":"10","marginBalance":"10","unrealizedProfit":"0","marginAvailable":true},
             {"asset":"BNB","walletBalance":"3","marginBalance":"3","unrealizedProfit":"0","marginAvailable":false}],
         "positions":piernas});
@@ -92,7 +114,7 @@ fn buena() -> Value {
 }
 
 async fn hoja(d: Value) -> Hoja {
-    comprobar(&mut Doble(d), "aabbcc", true, Some(ALTA)).await
+    comprobar(&mut Doble(d), "aabbcc", true, Some(ALTA), "").await
 }
 
 #[tokio::test]
@@ -205,6 +227,12 @@ async fn un_defecto_basta_aunque_lo_demas_este_bien() {
         (COMISION, "/C00USDT/symbol", json!("OTROUSDT"), "comisión"),
         (
             COMISION,
+            "/C00USDT/makerCommissionRate",
+            json!("0.0002"),
+            "no es gratis",
+        ),
+        (
+            COMISION,
             "/C00USDT/takerCommissionRate",
             json!("NaN"),
             "comisión",
@@ -255,7 +283,7 @@ async fn un_defecto_basta_aunque_lo_demas_este_bien() {
 
 #[tokio::test]
 async fn la_fecha_de_actualizacion_no_es_la_de_apertura() {
-    let sin = comprobar(&mut Doble(buena()), "aabbcc", true, None).await;
+    let sin = comprobar(&mut Doble(buena()), "aabbcc", true, None, "").await;
     assert!(sin.lista && sin.markdown().contains("CUIDADO Antigüedad desconocida"));
     let mut d = buena();
     for f in d[CUENTA]["positions"]
@@ -273,13 +301,13 @@ async fn la_fecha_de_actualizacion_no_es_la_de_apertura() {
     assert!(hoja(d.clone()).await.lista);
     for fecha in [None, Some("2026-11-27T16:00:01Z"), Some("mal")] {
         assert!(
-            !comprobar(&mut Doble(d.clone()), "aabbcc", true, fecha)
+            !comprobar(&mut Doble(d.clone()), "aabbcc", true, fecha, "")
                 .await
                 .lista
         );
     }
     assert!(
-        !comprobar(&mut Doble(buena()), "aabbcc", false, Some(ALTA))
+        !comprobar(&mut Doble(buena()), "aabbcc", false, Some(ALTA), "")
             .await
             .lista
     );
@@ -346,4 +374,86 @@ async fn no_caben_las_catorce_veces() {
         let h = hoja(d).await;
         assert!(!h.lista && h.markdown().contains("MAL No cabe en el 80 %"));
     }
+}
+
+/// El estreno se niega con cualquier fila sin margen cruzado, sea de Bolsa o no: la hoja tiene que decirlo antes.
+#[tokio::test]
+async fn un_contrato_de_monedas_sin_margen_cruzado_tampoco_vale() {
+    let mut d = buena();
+    for (ruta, campo, valor) in [
+        (CUENTA, "isolated", json!(true)),
+        (POSICIONES, "marginType", json!("isolated")),
+    ] {
+        let filas = match ruta {
+            CUENTA => &mut d[CUENTA]["positions"],
+            _ => &mut d[POSICIONES],
+        };
+        let mut fila = filas[0].clone();
+        fila["symbol"] = json!("BTCUSDT");
+        fila[campo] = valor;
+        filas.as_array_mut().unwrap().push(fila);
+    }
+    let h = hoja(d).await;
+    let md = h.markdown();
+    assert!(
+        !h.lista && md.contains("MAL 1 contratos de fuera de Bolsa sin margen cruzado · BTCUSDT"),
+        "{md}"
+    );
+}
+
+/// Un céntimo en USDT y lo demás en otra moneda: la garantía da para 54, pero la cartera reparte el céntimo.
+#[tokio::test]
+async fn reparte_lo_que_lee_en_usdt() {
+    let mut d = buena();
+    d[CUENTA]["assets"][0]["walletBalance"] = json!("0.01");
+    d[CUENTA]["assets"][0]["marginBalance"] = json!("0.01");
+    d[CUENTA]["assets"][1]["walletBalance"] = json!("60");
+    d[CUENTA]["assets"][1]["marginBalance"] = json!("60");
+    let h = hoja(d).await;
+    let md = h.markdown();
+    assert!((h.cuenta["respaldo_usdt"].as_f64().unwrap() - 54.01).abs() < 1e-9);
+    assert_eq!(h.cuenta["reparte_usdt"], 0.01);
+    assert!(
+        !h.lista && md.contains("mínimo o lote incompatible"),
+        "{md}"
+    );
+}
+
+#[tokio::test]
+async fn el_reloj_del_pc_se_compara_con_el_de_binance() {
+    for (reloj, bien) in [(0, true), (2_000, true), (-2_001, false), (180_000, false)] {
+        let mut d = buena();
+        d["reloj"] = json!(T as i64 + reloj);
+        let h = hoja(d).await;
+        assert_eq!(h.lista, bien, "{reloj}: {}", h.markdown());
+        assert_eq!(h.markdown().contains("MAL Reloj del PC"), !bien);
+    }
+}
+
+/// Con cuarenta contratos, las tarifas llenan el minuto. Sin esperar, la foto se partía en dos.
+#[tokio::test(start_paused = true)]
+async fn con_muchos_contratos_la_foto_no_se_parte() {
+    let mut f = Apunta(Doble(con(40)), vec![]);
+    let h = comprobar(&mut f, "aabbcc", true, Some(ALTA), "").await;
+    assert!(h.lista, "{}", h.markdown());
+    let cuando = |ruta| f.1.iter().find(|x| x.0 == ruta).unwrap().1;
+    assert!(cuando(HORA) - cuando(MODO) < Duration::from_secs(1));
+}
+
+/// Lo que se aparta por orden no se lleva: que se vaya de la Bolsa en cinco días da igual.
+#[tokio::test]
+async fn lo_apartado_por_orden_no_cuenta() {
+    let mut d = con(15);
+    d[INFO]["symbols"][0]["deliveryDate"] = json!(T + 5 * DIA);
+    assert!(!hoja(d.clone()).await.lista);
+    let mira = |quita: &'static str| {
+        let mut f = Doble(d.clone());
+        async move { comprobar(&mut f, "aabbcc", true, Some(ALTA), quita).await }
+    };
+    let h = mira("C00USDT").await;
+    assert!(h.lista && h.contratos.len() == 14, "{}", h.markdown());
+    assert!(h
+        .markdown()
+        .contains("BIEN 1 contratos apartados por orden"));
+    assert!(!mira("C00").await.lista, "mal escrito");
 }

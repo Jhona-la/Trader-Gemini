@@ -50,11 +50,13 @@ pub(super) async fn ejecutar(
     let mut fuente = SoloLectura { cliente, par };
     let huella = format!("{:x}", Sha256::digest(fuente.par.llave.as_bytes()));
     let alta = entorno("TG_APERTURA_FUTUROS_UTC");
+    let apartados = entorno("TG_CARTERA_BOLSA_QUITA").unwrap_or_default();
     let hoja = comprobar(
         &mut fuente,
         &huella[..6],
         dedicada(&huella, entorno),
         alta.as_deref(),
+        &apartados,
     )
     .await;
     let nombre = format!("cuenta_{}", Utc::now().format("%Y%m%d_%H%M"));

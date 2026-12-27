@@ -16,6 +16,11 @@ const HORA: &str = "/fapi/v1/time";
 const HORARIO: &str = "/fapi/v1/tradingSchedule";
 const ACTIVOS: &str = "/fapi/v1/assetIndex";
 const EN_UNO: f64 = 1.12;
+/// Con el reloj del PC más lejos que esto de Binance, el programa empezaría y acabaría a otra hora.
+const RELOJ_MS: u64 = 2_000;
+/// Lo que pesa cada tarifa, con su lectura de la hora, y lo que cabe de lecturas en un minuto antes de la foto.
+const TARIFA: usize = 21;
+const ANTES_DE_LA_FOTO: usize = 700;
 const ND: &str = "N/D";
 
 type DatoLeido<T> = Result<T, &'static str>;
@@ -24,6 +29,10 @@ pub type Lectura = Result<(BinanceRateLimits, String), &'static str>;
 /// None es pública. Some("") pide toda la cuenta, sin símbolo ni fechas.
 pub trait Fuente {
     fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> impl Future<Output = Lectura>;
+
+    fn hora_del_pc(&self) -> i64 {
+        Utc::now().timestamp_millis()
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -162,6 +171,7 @@ pub async fn comprobar(
     huella: &str,
     dedicada: bool,
     alta: Option<&str>,
+    apartados: &str,
 ) -> Hoja {
     let mut h = Hoja::default();
     let prefijo = huella
@@ -185,7 +195,7 @@ pub async fn comprobar(
         cupo: Gobernador::nuevo(),
         inicio: Instant::now(),
     };
-    if let Err(causa) = revisar(&mut lector, &mut h, alta).await {
+    if let Err(causa) = revisar(&mut lector, &mut h, alta, apartados).await {
         h.anotar(false, format!("Lectura incompleta · {causa}"));
     }
     h.terminar();
@@ -229,7 +239,9 @@ async fn revisar(
     l: &mut Lector<'_, impl Fuente>,
     h: &mut Hoja,
     alta: Option<&str>,
+    apartados: &str,
 ) -> DatoLeido<()> {
+    let apartados = lista(apartados).map_err(|_| "contrato apartado mal escrito")?;
     let inicial = l.publica(INFO).await?;
     let mut tarifas = Mapa::new();
     // Las tarifas pesan 20 por símbolo. Pedirlas antes de tomar la foto que caduca al minuto.
@@ -243,10 +255,14 @@ async fn revisar(
     }
     let tramos = l.privada(TRAMOS, String::new()).await?;
     let horarios = l.publica(HORARIO).await?;
+    // Con muchos contratos, las tarifas llenan el minuto. La foto empieza con el cupo libre, para no partirse.
+    if tarifas.len() * TARIFA > ANTES_DE_LA_FOTO {
+        tokio::time::sleep(Duration::from_millis(MINUTO_MS)).await;
+    }
     let corte = Instant::now();
     let modo = l.toda(MODO).await?;
     let info = l.publica(INFO).await?;
-    let lista = universo(&info)?;
+    let mut lista = universo(&info)?;
     if lista.keys().ne(universo(&inicial)?.keys()) {
         return Err("cambió la lista durante la lectura");
     }
@@ -269,6 +285,15 @@ async fn revisar(
         ),
     );
     h.cuenta["hora_ms"] = json!(ahora);
+    let desfase = l.fuente.hora_del_pc() - ahora as i64;
+    h.cuenta["reloj_del_pc_ms"] = json!(desfase);
+    h.anotar(
+        desfase.unsigned_abs() <= RELOJ_MS,
+        format!(
+            "Reloj del PC · {:+.1} s frente a Binance",
+            desfase as f64 / 1e3
+        ),
+    );
     if corte.elapsed() > Duration::from_millis(MINUTO_MS) {
         h.anotar(false, "Lecturas de cuenta separadas por más de un minuto");
     }
@@ -312,9 +337,36 @@ async fn revisar(
     let capital = garantia(h, &foto, &activos, ahora);
     h.cuenta["respaldo_usdt"] = json!(capital);
     let (mut cuenta, sin_cruce) = posiciones(h, &foto, &riesgo);
+    // El estreno mira todas las filas de la cuenta, también las de monedas.
+    let mut fuera = sin_cruce.iter().filter(|s| !lista.contains_key(*s));
+    if let Some(s) = fuera.next() {
+        let s = if valido(s) { s } else { ND };
+        h.anotar(
+            false,
+            format!(
+                "{} contratos de fuera de Bolsa sin margen cruzado · {s}",
+                1 + fuera.count()
+            ),
+        );
+    }
     cuenta.tramos =
         Arc::new(mantenimiento::leer(&tramos).map_err(|_| "tramos de mantenimiento inválidos")?);
-    cuenta.patrimonio = capital.unwrap_or_default();
+    // La cartera reparte lo que lee en USDT, aunque la garantía de otras monedas dé para más.
+    let reparte = cuenta.patrimonio;
+    cuenta.patrimonio = capital.map_or(0.0, |c| c.min(reparte));
+    h.cuenta["reparte_usdt"] = json!(cuenta.patrimonio);
+    h.anotar(
+        cuenta.patrimonio > 0.0,
+        format!("La cartera repartirá {:.4} USDT", cuenta.patrimonio),
+    );
+    if !apartados.is_empty() {
+        let antes = lista.len();
+        lista.retain(|s, _| !apartados.contains(s));
+        h.anotar(
+            true,
+            format!("{} contratos apartados por orden", antes - lista.len()),
+        );
+    }
     let mercado = Mercado::leer(&info, &indices, &libros, &horarios, ahora)?;
     let mut fallos = Vec::new();
     let mut cesta = vec![];
@@ -675,6 +727,10 @@ impl<'a> Mercado<'a> {
         let tasa =
             numero(&indice["lastFundingRate"]).map_err(|_| "tasa de financiación desconocida")?;
         let (esperar, cruzar) = tarifa.ok_or("comisión ausente o de otro contrato")?;
+        // Todo lo medido supone que esperar en el libro no cuesta.
+        if esperar > 0.0 {
+            return Err("esperar en el libro no es gratis");
+        }
         let libro = self.libros.get(s).ok_or("sin libro válido")?;
         let hueco = libro.venta / libro.compra - 1.0;
         let (bajo, alto) = r.banda;
