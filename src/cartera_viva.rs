@@ -65,6 +65,7 @@ mod gemelos;
 mod guardado;
 mod mapa;
 mod oido;
+mod opciones;
 mod parada;
 
 type Resultado<T> = Result<T, String>;
@@ -77,6 +78,7 @@ pub use cerrada::Resultados;
 /// nadie negocia, y los modelos aprendieron con el mercado de verdad.
 use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
+pub use opciones::opciones;
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;

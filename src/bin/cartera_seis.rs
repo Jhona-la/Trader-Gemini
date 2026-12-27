@@ -56,7 +56,8 @@
 //! Con TG_MONEDAS_BOT y TG_PARTE_CAPITAL, PATRIMONIO sigue siendo el total de la cuenta.
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
-    aperturas, aprendido, de_semana, ejecutar, escuchar, mirar, resultados, Configuracion, TESTNET,
+    aperturas, aprendido, de_semana, ejecutar, escuchar, mirar, opciones, resultados,
+    Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -96,6 +97,7 @@ fn arrancar() -> Result<(), String> {
             return motor()?.block_on(escuchar(segundos));
         }
     }
+    opciones(std::env::vars_os())?;
     let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     let parejas = numero("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
     let pide = |clave| std::env::var_os(clave).filter(|_| bolsa);
