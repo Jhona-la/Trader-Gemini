@@ -98,10 +98,68 @@ impl Seguro {
     }
 }
 impl Motor {
+    pub(super) async fn entregar<B: Bolsa>(
+        &mut self,
+        b: &Arc<B>,
+        c: &Cuenta,
+        reglas: &Mapa<Reglas>,
+        hasta: u64,
+        pedidos: &mut Vec<Pedido>,
+    ) -> Resultado<bool> {
+        let t = b.ahora();
+        let vence = t.saturating_sub(hasta) >= 120_000;
+        let libre =
+            self.seguimiento.is_empty() && self.resueltas.is_empty() && self.auxiliares.is_empty();
+        let seguros = &self.registro.diario.seguros;
+        let puesta = |s: &String| seguros.get(s).is_some_and(|a| !a.vivas.is_empty());
+        if !vence && (!libre || self.protege && !c.posiciones.keys().all(puesta)) {
+            return Ok(false);
+        }
+        let lectura = b.reservada().await;
+        if self.indice == 1 {
+            if lectura.is_ok() {
+                self.iniciar_paradas(b.as_ref(), true);
+            }
+            let seguros = &self.registro.diario.seguros;
+            let mut sin = c.clone();
+            sin.posiciones.retain(|s, q| {
+                let vale =
+                    |&(x, u): &(f64, u64)| x * *q > 0.0 && u > 0 && t.saturating_sub(u) < 120_000;
+                !seguros.get(s).is_some_and(|a| a.vivas.values().any(vale))
+            });
+            if !sin.posiciones.is_empty() {
+                if vence && self.resueltas.is_empty() {
+                    self.liquidar(t, &sin, reglas, pedidos)?;
+                }
+                return Ok(false);
+            }
+        }
+        lectura?;
+        if libre {
+            self.confirmar(&b.abiertas().await?, t)?;
+        }
+        if !libre || !self.seguimiento.is_empty() {
+            return Ok(false);
+        }
+        let actual = b.cuenta(true).await?;
+        if actual.dobles || actual.posiciones != c.posiciones {
+            self.registro.diario.relevo = Some(b.saldos(&actual)?);
+            self.contrastar_cuenta = true;
+            return Ok(false);
+        }
+        self.renovar(b, b.ahora(), true);
+        let seguros = &self.registro.diario.seguros;
+        Ok(self.auxiliares.is_empty()
+            && seguros
+                .values()
+                .all(|a| a.renovar == 0 && !a.consultar_reloj))
+    }
+
     pub(super) fn iniciar_paradas(&mut self, b: &impl Bolsa, bolsa: bool) {
         let lista = b.paradas().filter(|_| bolsa);
         self.protege = lista.is_some();
         let Some(m) = lista else { return };
+        let entrega = self.registro.diario.relevo.is_some();
         let seguros = &mut self.registro.diario.seguros;
         for a in seguros.values_mut() {
             a.vivas.values_mut().for_each(|v| v.1 = 0);
@@ -110,7 +168,8 @@ impl Motor {
                 a.renovar = a.renovar.min(b.ahora());
             }
         }
-        for (s, id, x) in oido::abre(m).iter().filter_map(leer) {
+        let viva = |v: &&Value| !entrega || v["algoStatus"] == "NEW";
+        for (s, id, x) in oido::abre(m).iter().filter(viva).filter_map(leer) {
             let a = seguros.entry(s.into()).or_default();
             a.vivas.insert(id.into(), (x, b.ahora()));
         }
@@ -171,16 +230,18 @@ impl Motor {
         let bolsa = Arc::clone(b);
         let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
-        let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
+        let salir = fin && r.diario.relevo.is_none();
+        let toca = |a: &Seguro| t >= a.proximo || salir && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
             let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
+                (true, 0) if fin && !salir && a.consultar_reloj => 0,
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
             };
             let consultar = ms == 0 && a.consultar_reloj;
-            a.consultar_reloj = !fin;
-            (a.proximo, a.renovar) = (u64::MAX, if fin { 0 } else { t + 45_000 });
+            a.consultar_reloj = !salir;
+            (a.proximo, a.renovar) = (u64::MAX, if salir { 0 } else { t + 45_000 });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
             let (b, s, lista) = (b.clone(), s.clone(), lista.clone());
             self.auxiliares.spawn(async move {
@@ -195,14 +256,15 @@ impl Motor {
         }
     }
     pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
+        let confirmar = self.espera.is_some() || self.registro.diario.relevo.is_some();
         let a = self.registro.diario.seguros.entry(s.clone()).or_default();
         let no = v["code"].as_i64().filter(|c| *c < 0);
         let misma = v["clientAlgoId"] == id;
         let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
         if id.is_empty() {
             a.proximo = 0;
-            // Mientras se espera la vuelta, un silencio no confirma la retirada.
-            if self.espera.is_some() && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
+            // Antes de una vuelta o relevo, un silencio no confirma la retirada.
+            if confirmar && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
                 a.renovar = 0;
             }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.

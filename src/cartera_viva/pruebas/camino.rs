@@ -220,6 +220,15 @@ async fn sin_adelantar<F: Future>(f: F) -> F::Output {
 // Si se espera una consulta no sale el cierre. Sin las guardas de vuelo hay más de una por clase.
 #[tokio::test(start_paused = true)]
 async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
+    lecturas_colgadas(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn relevo_no_espera_los_tramos_ni_liquida() {
+    lecturas_colgadas(true).await;
+}
+
+async fn lecturas_colgadas(relevo: bool) {
     struct Lenta {
         origen: Instant,
         pulsos: mpsc::UnboundedSender<()>,
@@ -272,12 +281,22 @@ async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
     let estado = ruta("colgadas");
     let config = Configuracion {
         estado: &estado,
-        hasta: Some(T),
+        hasta: Some(if relevo { T + 2 * PERIODO } else { T }),
+        relevo,
         tope: Some(2.),
         referencia: Some((dia_utc(T), INICIO)),
         ..Default::default()
     };
     let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    if relevo {
+        let r = timeout(Duration::from_secs(45), vigia)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.diario.relevo.unwrap()[S], 0.5);
+        assert_eq!(*b.visitas.lock().unwrap(), [1, 1, 1, 0]);
+        return;
+    }
     let guion = async {
         sin_adelantar(rx.recv()).await.unwrap();
         // El cierre sale sin que pase ni un milisegundo: con algo abierto no se espera a los primeros tramos

@@ -14,8 +14,379 @@ const B: &str = "NVDAUSDT";
 const C: &str = "AMDUSDT";
 const SEIS: [&str; 6] = [A, B, C, "INTCUSDT", "MSFTUSDT", "GOOGUSDT"];
 
+fn diario_relevo(nombre: &str) -> PathBuf {
+    std::fs::create_dir_all(carpeta_propia()).unwrap();
+    carpeta_propia().join(format!("{nombre}.json"))
+}
+
+#[tokio::test]
+async fn relevo_espera_la_retirada_y_deja_la_parada() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    m.registro.pendientes.clear();
+    b.plaza.lock().unwrap().esperando.insert(7, A.into());
+    let c = b.cuenta(true).await.unwrap();
+    m.registro.diario.relevo = Some(c.posiciones.clone());
+    let mut pedidos = vec![];
+    let reglas = Mapa::from([(A.into(), reglas_prueba())]);
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    let quitar = unico(
+        m.gestionar(T + 31_000, &Mapa::new(), true, None).unwrap(),
+        Metodo::Delete,
+    );
+    assert_eq!(quitar.id, 7);
+    b.plaza.lock().unwrap().esperando.clear();
+    m.respuesta(
+        &quitar,
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: false,
+        }),
+        32_000,
+    );
+    assert!(m.resueltas.contains_key(&7));
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    assert!(m.auxiliares.is_empty());
+    m.resueltas.clear();
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    pulso(&b, &mut m, 33_000, 100.0, false).await;
+    assert!(m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    let p = b.plaza.lock().unwrap();
+    assert!(p.vencen.is_empty() && pedidos.is_empty());
+    assert_eq!(p.vivas().len(), 1);
+    assert_eq!(p.posiciones[A], 1.0);
+}
+
+#[tokio::test]
+async fn relevo_a_los_dos_minutos_solo_cruza_la_descubierta() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    b.plaza.lock().unwrap().posiciones.insert(B.into(), -2.0);
+    let c = b.cuenta(true).await.unwrap();
+    m.registro.diario.relevo = Some(c.posiciones.clone());
+    let reglas = Mapa::from([(A.into(), reglas_prueba()), (B.into(), reglas_prueba())]);
+    let mut pedidos = vec![];
+    for ms in [119_999, 120_000] {
+        assert!(pedidos.is_empty());
+        b.plaza.lock().unwrap().avanzar(T + ms);
+        assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    }
+    let p = unico(pedidos, Metodo::Post);
+    assert_eq!(p.simbolo, B);
+    assert!(p.no_abre() && p.consulta.contains("type=MARKET"));
+    assert_eq!(p.esperado, Some((Lado::Compra, 2.0)));
+    assert_eq!(b.plaza.lock().unwrap().vivas()[0]["symbol"], A);
+}
+
+#[tokio::test]
+async fn relevo_exige_parada_actual_del_mismo_lado() {
+    for opuesta in [true, false] {
+        let (b, mut m) = iniciar();
+        m.indice = 1;
+        pulso(&b, &mut m, 0, 100.0, false).await;
+        pulso(&b, &mut m, 30_000, 100.0, false).await;
+        {
+            let mut plaza = b.plaza.lock().unwrap();
+            plaza.avanzar(T + 120_000);
+            let v = plaza.algos.values_mut().next().unwrap();
+            if opuesta {
+                v["side"] = "BUY".into();
+                v["positionSide"] = "SHORT".into();
+            } else {
+                v["algoStatus"] = "EXPIRED".into();
+            }
+        }
+        let c = b.cuenta(true).await.unwrap();
+        m.registro.diario.relevo = Some(c.posiciones.clone());
+        let reglas = Mapa::from([(A.into(), reglas_prueba())]);
+        let mut pedidos = vec![];
+        assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+        let p = unico(pedidos, Metodo::Post);
+        assert!(p.no_abre() && p.simbolo == A);
+    }
+}
+
+#[tokio::test]
+async fn relevo_no_espera_a_otra_orden_para_cerrar_la_descubierta() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    m.confirmar(&Abiertas::from([(6, C.into())]), T + 100_000)
+        .unwrap();
+    let mut pedidos = m.gestionar(T + 100_001, &Mapa::new(), true, None).unwrap();
+    assert_eq!(pedidos.pop().unwrap().metodo, Metodo::Delete);
+    b.plaza.lock().unwrap().posiciones.insert(B.into(), 1.0);
+    b.plaza.lock().unwrap().avanzar(T + 120_000);
+    b.plaza.lock().unwrap().sin_condicionales = true;
+    let c = b.cuenta(true).await.unwrap();
+    m.registro.diario.relevo = Some(c.posiciones.clone());
+    let reglas = Mapa::from([(A.into(), reglas_prueba()), (B.into(), reglas_prueba())]);
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    assert_eq!(pedidos.len(), 1);
+    assert_eq!(pedidos[0].simbolo, B);
+    assert!(pedidos[0].no_abre());
+}
+
+#[tokio::test]
+async fn relevo_adopta_la_parada_y_la_meta_decide_la_salida() {
+    let (b, mut m) = iniciar();
+    pulso(&b, &mut m, 0, 100.0, false).await;
+    pulso(&b, &mut m, 30_000, 100.0, false).await;
+    let c = b.cuenta(true).await.unwrap();
+    let mut r = motor().registro;
+    r.diario.relevo = Some(c.posiciones.clone());
+    r.contrastar_relevo(b.as_ref()).await.unwrap();
+    let id = b.plaza.lock().unwrap().vivas()[0]["clientAlgoId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t = T + 31_000;
+    for mantener in [true, false] {
+        let mut nuevo = Motor::nuevo(r.clone(), t);
+        nuevo.indice = 1;
+        nuevo.iniciar_paradas(b.as_ref(), true);
+        assert!(nuevo.registro.diario.seguros[A].vivas.contains_key(&id));
+        pulso(&b, &mut nuevo, 31_000, 100.0, false).await;
+        nuevo.contrastar_cuenta = false;
+        let pesos = if mantener {
+            Mapa::from([(A.into(), (0.1, 100.0))])
+        } else {
+            Mapa::new()
+        };
+        let pedidos = nuevo
+            .decidir(Foto {
+                ahora: t,
+                cuenta: Some(&c),
+                objetivo: Some(&de_bolsa(pesos)),
+                reglas: &Mapa::from([(A.into(), reglas_prueba())]),
+                libros: &Mapa::from([(A.into(), libro(t)[S])]),
+                referencia: Some((dia_utc(t), INICIO)),
+                confiable: true,
+            })
+            .unwrap();
+        if mantener {
+            assert!(pedidos.is_empty());
+        } else {
+            let p = unico(pedidos, Metodo::Post);
+            assert!(p.no_abre() && p.consulta.contains("timeInForce=GTX"));
+        }
+    }
+}
+
+#[test]
+fn relevo_conserva_el_inicio_y_el_freno_aunque_haya_ganancias() {
+    let ruta = diario_relevo("freno");
+    let mut r = motor().registro;
+    r.diario.dia = Some(dia_utc(T));
+    r.diario.inicio = Some(700.0);
+    r.diario.frenada = true;
+    r.diario.relevo = Some(Mapa::new());
+    r.guardar(&ruta).unwrap();
+    let mut m = Motor::nuevo(Registro::leer(&ruta, "prueba".into()).unwrap(), T);
+    m.contrastar_cuenta = false;
+    assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&objetivo())).is_empty());
+    assert_eq!(m.registro.diario.inicio, Some(700.0));
+    assert!(m.registro.diario.frenada);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relevo_sin_fin_recupera_el_diario_y_concilia_antes_de_abrir() {
+    let ruta = diario_relevo("sin_fin");
+    let b = simulada(0);
+    let config = Configuracion {
+        estado: &ruta,
+        alto: &ruta.with_extension("alto"),
+        hasta: Some(T),
+        relevo: true,
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let tarea = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    let r = tokio::time::timeout(Duration::from_secs(10), tarea)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.enviadas.lock().unwrap().is_empty());
+    assert_eq!(r.diario.relevo.as_ref().unwrap()[S], 0.9);
+    let mut guardado = Registro::leer(&ruta, "prueba".into()).unwrap();
+    assert_eq!(guardado, r);
+    guardado.pendientes.insert(7, S.into());
+    guardado.guardar(&ruta).unwrap();
+    let r = Registro::leer(&ruta, "prueba".into()).unwrap();
+    r.contrastar_relevo(b.as_ref()).await.unwrap();
+    let mut m = Motor::nuevo(r, T);
+    let p = unico(
+        paso(&mut m, T + 20_000, &cuenta(0.9, INICIO), Some(&objetivo())),
+        Metodo::Get,
+    );
+    assert_eq!(p.id, 7);
+}
+
+#[tokio::test]
+async fn relevo_corte_en_la_primera_escritura_del_entrante() {
+    let ruta = diario_relevo("entrante");
+    let b = simulada(0);
+    let mut r = motor().registro;
+    r.diario.relevo = Some(Mapa::from([(S.into(), 0.9)]));
+    r.contrastar_relevo(b.as_ref()).await.unwrap();
+    r.guardar(&ruta).unwrap();
+    *b.posicion.lock().unwrap() = 0.4;
+    let config = Configuracion {
+        estado: &ruta,
+        alto: &ruta.with_extension("alto"),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let siguiente = vigilar(b.clone(), Arc::new(seis_nulo()), r, config);
+    let primera = async {
+        loop {
+            if let Ok(r) = Registro::leer(&ruta, "prueba".into()) {
+                if r.diario.inicio == Some(INICIO) {
+                    return r;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let guardado = tokio::select! {
+        fin = siguiente => panic!("se despidió antes del corte: {fin:?}"),
+        r = tokio::time::timeout(Duration::from_secs(10), primera) => r.unwrap(),
+    };
+    assert_eq!(guardado.diario.relevo.as_ref().unwrap()[S], 0.4);
+    guardado.contrastar_relevo(b.as_ref()).await.unwrap();
+    assert!(b.enviadas.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn relevo_ultimo_llenado_cambia_la_cantidad_antes_de_fin() {
+    let b = simulada(0);
+    let c = cuenta(0.9, INICIO);
+    let mut m = motor();
+    m.registro.diario.relevo = Some(c.posiciones.clone());
+    *b.posicion.lock().unwrap() = 0.4;
+    let mut pedidos = Vec::new();
+    assert!(!m
+        .entregar(&b, &c, &contratos(), T, &mut pedidos)
+        .await
+        .unwrap());
+    assert!(pedidos.is_empty() && m.contrastar_cuenta);
+    assert_eq!(m.registro.diario.relevo.as_ref().unwrap()[S], 0.4);
+}
+
+#[tokio::test]
+async fn relevo_otra_cuenta_o_posiciones_distintas_no_operan() {
+    let ruta = diario_relevo("ajenas");
+    let (b, mut m) = iniciar();
+    m.registro.diario.relevo = Some(Mapa::from([(A.into(), -1.0), (B.into(), 2.0)]));
+    m.registro.guardar(&ruta).unwrap();
+    assert!(Registro::leer(&ruta, "otra".into())
+        .unwrap_err()
+        .contains("otra cuenta"));
+    b.plaza.lock().unwrap().posiciones.insert(C.into(), 2.0);
+    let e = m.registro.contrastar_relevo(b.as_ref()).await.unwrap_err();
+    assert!([A, B, C].into_iter().all(|s| e.contains(s)), "{e}");
+    assert!(b.plaza.lock().unwrap().peticiones.is_empty());
+}
+
+#[tokio::test]
+async fn relevo_reconsulta_el_reloj_sin_acuse_tras_reiniciar() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    b.plaza.lock().unwrap().posiciones.clear();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    m.registro.pendientes.clear();
+    m.registro.diario.relevo = Some(Mapa::new());
+    let c = b.cuenta(true).await.unwrap();
+    let reglas = Mapa::new();
+    let mut pedidos = vec![];
+    b.plaza.lock().unwrap().niega = Some(-1000);
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    let datos = serde_json::to_vec(&m.registro).unwrap();
+    pulso(&b, &mut m, 1_000, 100., false).await;
+    let mut m = Motor::nuevo(serde_json::from_slice(&datos).unwrap(), T + 2_000);
+    m.indice = 1;
+    m.iniciar_paradas(b.as_ref(), true);
+    b.plaza.lock().unwrap().niega = None;
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    // Entre la lista final y el reintento aparece otra orden. El reloj debe seguir puesto.
+    b.plaza.lock().unwrap().esperando.insert(8, A.into());
+    pulso(&b, &mut m, 2_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    b.plaza.lock().unwrap().esperando.clear();
+    // Mirar la lista otra vez espera un minuto
+    b.plaza.lock().unwrap().avanzar(T + 63_000);
+    assert!(!m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    pulso(&b, &mut m, 63_000, 100., false).await;
+    assert!(m.entregar(&b, &c, &reglas, T, &mut pedidos).await.unwrap());
+    assert!(b.plaza.lock().unwrap().vencen.is_empty());
+}
+
+#[tokio::test]
+async fn relevo_lee_el_diario_del_73_sin_inventar_una_entrega() {
+    let ruta = diario_relevo("anterior");
+    std::fs::write(&ruta, r#"{"cuenta":"prueba","diario":{"dia":20000,"inicio":1000.0,"frenada":false,"liquidando":false},"siguiente":8,"pendientes":{"7":"BTCUSDT"}}"#).unwrap();
+    let r = Registro::leer(&ruta, "prueba".into()).unwrap();
+    r.contrastar_relevo(simulada(1).as_ref()).await.unwrap();
+    assert!(serde_json::to_value(&r.diario)
+        .unwrap()
+        .get("relevo")
+        .is_none());
+    assert_eq!(r.diario.inicio, Some(INICIO));
+    let mut m = Motor::nuevo(r, T);
+    let p = unico(
+        paso(&mut m, T + 20_000, &cuenta(0.9, INICIO), Some(&objetivo())),
+        Metodo::Get,
+    );
+    assert_eq!(p.id, 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relevo_el_entrante_cierra_solo_el_contrato_que_quita() {
+    let (b, mut m) = iniciar();
+    b.plaza.lock().unwrap().posiciones.insert(C.into(), -2.);
+    m.registro.diario.relevo = Some(Mapa::from([(A.into(), 1.), (C.into(), -2.)]));
+    m.registro.contrastar_relevo(b.as_ref()).await.unwrap();
+    let ruta = diario_relevo("quita");
+    let config = Configuracion {
+        estado: &ruta,
+        alto: &ruta.with_extension("alto"),
+        bolsa: true,
+        quita_bolsa: Some("AMDUSDT"),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let receta = Receta::Bolsa(ajustes(&config).unwrap());
+    let entrante = vigilar(b.clone(), receta, m.registro, config);
+    let cierre = async {
+        loop {
+            let orden = b.plaza.lock().unwrap().cierre.clone();
+            if let Some(q) = orden {
+                return q;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let q = tokio::select! {
+        r = entrante => panic!("no recibió: {r:?}"),
+        r = tokio::time::timeout(Duration::from_secs(5), cierre) => r.unwrap(),
+    };
+    assert!(q.starts_with("symbol=AMDUSDT&") && q.contains("&side=BUY&"));
+    assert!(q.contains("&type=MARKET&") && q.ends_with("&positionSide=SHORT"));
+    let p = b.plaza.lock().unwrap();
+    assert_eq!(p.posiciones, Mapa::from([(A.into(), 1.)]));
+}
+
 #[derive(Default)]
 struct Plaza {
+    sin_condicionales: bool,
+    cierre: Option<String>,
     ahora: u64,
     posiciones: Mapa<f64>,
     esperando: Abiertas,
@@ -173,14 +544,35 @@ impl Bolsa for Simulada {
         Ok(p.esperando.clone())
     }
     async fn reservada(&self) -> Resultado<()> {
+        if self.plaza.lock().unwrap().sin_condicionales {
+            return Err("sin condicionales".into());
+        }
         *self.heredadas.lock().unwrap() = self.plaza.lock().unwrap().vivas();
         Ok(())
     }
-    async fn datos(&self, _: Dato<'_>) -> Resultado<Value> {
-        unreachable!()
+    async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+        match dato {
+            Dato::Hora => Ok(Value::Null),
+            _ => Err("sin precios".into()),
+        }
     }
-    async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {
-        unreachable!()
+    async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+        Ok(SEIS
+            .into_iter()
+            .map(|s| (s.into(), reglas_prueba()))
+            .collect())
+    }
+    async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+        let mut plaza = self.plaza.lock().unwrap();
+        assert!(p.no_abre() && plaza.cierre.is_none());
+        let (lado, q) = p.esperado.unwrap();
+        let x = plaza.posiciones.remove(&p.simbolo).unwrap();
+        assert_eq!(x, if lado == Lado::Compra { -q } else { q });
+        plaza.cierre = Some(p.consulta.clone());
+        Ok(Respuesta::Parte {
+            llenado: q,
+            sigue: false,
+        })
     }
 }
 

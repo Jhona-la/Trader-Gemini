@@ -32,6 +32,12 @@ class Opciones(unittest.TestCase):
         texto = GUARDA.read_text(encoding="utf-8")
         self.assertEqual(diferencia(texto[: texto.index("#[cfg(test)]")]), [])
 
+    def test_relevo_es_interruptor(self):
+        texto = GUARDA.read_text(encoding="utf-8")
+        interruptores = texto.split("const INTERRUPTORES", 1)[1].split("];", 1)[0]
+        self.assertIn("TG_CARTERA_RELEVO", NOMBRE.findall(interruptores))
+        self.assertIn("TG_CARTERA_RELEVO", leidas())
+
     def test_si_falta_o_sobra_una_se_dice_cual(self):
         texto = PAGINA.read_text(encoding="utf-8")
         self.assertEqual(diferencia(texto.replace("BOLSA_VUELVE", "")), ["TG_CARTERA_BOLSA_VUELVE"])
