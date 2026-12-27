@@ -649,6 +649,11 @@ impl Motor {
         let id = o["c"].as_str()?.strip_prefix(prefijo)?.parse().ok()?;
         let t = marca(v)?;
         let s = self.registro.pendientes.get(&id)?;
+        // Por cada dólar llenado se gana muy poco: si esperar en el libro deja de ser gratis, se pierde. Lo que haya sale igual
+        let paga = self.indice == 1 && o["m"] == true && numero(&o["n"]).is_ok_and(|x| x > 0.0);
+        if paga && self.registro.diario.sin_abrir.insert(s.clone()) {
+            println!("COMISION {s} {} {}: no se abre más", o["n"], o["N"]);
+        }
         let p = self.seguimiento.get_mut(&id)?;
         let datos = serde_json::json!({"symbol":o["s"],"clientOrderId":o["c"],"orderId":o["i"],
             "side":o["S"],"origQty":o["q"],"executedQty":o["z"],"status":o["X"]});
