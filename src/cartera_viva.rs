@@ -33,7 +33,7 @@ use std::{
 };
 use strategy_core::{
     bolsa_abierta::Aprendido as DeSemana,
-    bolsa_cerrada::Aprendido,
+    bolsa_cerrada::{Aprendido, QUITA},
     cartera_seis::{con_banda, las_que_caben, otra_moneda, Seis, Serie, HORAS, PASO, PLAZAS},
     plazas::Vela,
 };
@@ -62,6 +62,7 @@ mod fuera;
 mod gemelos;
 mod guardado;
 mod mapa;
+mod oido;
 
 type Resultado<T> = Result<T, String>;
 type Mapa<T> = BTreeMap<String, T>;
@@ -128,14 +129,15 @@ pub struct Configuracion<'a> {
     pub aprendido: Option<&'a Arc<Aprendido>>,
     /// Lo aprendido de los días de entre semana. Sin esto, con la bolsa abierta no se lleva ninguno.
     pub semana: Option<&'a Arc<DeSemana>>,
-    /// Cada cuántos segundos se deciden los contratos de bolsa, de 15 a 60. Cada minuto, si no se dice.
+    /// Cada cuántos segundos se deciden los contratos de bolsa, de 1 a 60. Cada minuto, si no se dice.
     pub cada_bolsa: Option<u64>,
-    /// Lo mismo, con la bolsa abierta.
+    /// Lo mismo, con la bolsa abierta. Con menos de quince, los precios se escuchan en vez de preguntarse.
     pub cada_semana: Option<u64>,
-    /// Cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, y ninguno más de esta parte de la cuenta,
-    /// de 0,05 a 0,6. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo
-    /// mismo.
+    /// Cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, y ninguno más de estas veces la cuenta, de
+    /// 0,05 a 1,2. Entre semana, además, lo que se lleva espera en el libro a venderse con ganancia. Sin esto, todos lo mismo.
     pub en_uno: Option<f64>,
+    /// La parte de la cuenta que se puede llevar ese salto, de 0,05 a 0,2. Si no se dice, 0,09.
+    pub pierde_bolsa: Option<f64>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
     /// Lleva también parejas: la misma moneda vendida en un contrato y comprada en el otro. Veces el capital por
@@ -163,6 +165,7 @@ impl Default for Configuracion<'_> {
             cada_bolsa: None,
             cada_semana: None,
             en_uno: None,
+            pierde_bolsa: None,
             quita_bolsa: None,
             parejas: 0.0,
             velas: None,
@@ -179,14 +182,18 @@ impl Configuracion<'_> {
             return Err("el tamaño va de 1 a 5".into());
         }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
-        let hasta = if self.en_uno.is_some() { 10.0 } else { 8.0 };
+        let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
         if !(1.0..=hasta).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
             return Err(format!("el de los contratos de bolsa va de 1 a {hasta}"));
         }
         ritmo(self.cada_bolsa)?;
         ritmo(self.cada_semana)?;
-        if self.en_uno.is_some_and(|x| !(0.05..=0.6).contains(&x)) {
-            return Err("en un contrato de bolsa se pone de 0,05 a 0,6 de la cuenta".into());
+        if self.en_uno.is_some_and(|x| !(0.05..=1.2).contains(&x)) {
+            return Err("en un contrato de bolsa se pone de 0,05 a 1,2 veces la cuenta".into());
+        }
+        if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.05..=0.2).contains(&x))
+        {
+            return Err("un salto se puede llevar de 0,05 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
         }
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
@@ -197,9 +204,11 @@ impl Configuracion<'_> {
         }
         let bolsa = self.tamano_bolsa.unwrap_or(self.tamano);
         let bruto = self.tamano + 2.0 * self.parejas + if self.bolsa { bolsa } else { 0.0 };
-        if bruto > BRUTO_MAXIMO {
+        // Si cada contrato de bolsa lleva lo suyo, el margen se cuenta antes de pedir: cabe una vez más, la de los modelos
+        let caben = BRUTO_MAXIMO + f64::from(self.en_uno.is_some());
+        if bruto > caben {
             return Err(format!(
-                "{bruto} veces el capital entre todo, y caben {BRUTO_MAXIMO}"
+                "{bruto} veces el capital entre todo, y caben {caben}"
             ));
         }
         let direccion = std::env::var_os("TG_DIRECCION_SEIS").unwrap_or_default();
@@ -218,9 +227,9 @@ impl Configuracion<'_> {
 /// Cada cuánto se deciden los contratos de bolsa, en milisegundos.
 fn ritmo(segundos: Option<u64>) -> Resultado<u64> {
     match segundos.unwrap_or(60) {
-        s @ (15 | 20 | 30 | 60) => Ok(s * 1_000),
+        s @ (1 | 5 | 10 | 15 | 20 | 30 | 60) => Ok(s * 1_000),
         s => Err(format!(
-            "los contratos de bolsa se deciden cada 15, 20, 30 o 60 segundos, y no cada {s}"
+            "los contratos de bolsa se deciden cada 1, 5, 10, 15, 20, 30 o 60 segundos, y no cada {s}"
         )),
     }
 }
@@ -249,6 +258,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada: ritmo(config.cada_bolsa)?,
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
+        pierde: config.pierde_bolsa.unwrap_or(QUITA),
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
     })
 }
@@ -336,6 +346,10 @@ impl Reglas {
 /// El transporte nunca decide metas, reintentos de órdenes ni cierres.
 trait Bolsa: Send + Sync + 'static {
     fn ahora(&self) -> u64;
+    /// El que escucha a la bolsa real, si se decide tan a menudo que preguntando no llega el cupo.
+    fn canal(&self) -> Option<&oido::Canal> {
+        None
+    }
     fn datos(&self, dato: Dato<'_>) -> impl Future<Output = Resultado<Value>> + Send;
     fn contratos(&self) -> impl Future<Output = Resultado<Mapa<Reglas>>> + Send {
         async move { catalogo(&self.datos(Dato::Catalogo).await?) }
@@ -2097,6 +2111,7 @@ enum Papel {
 
 struct Testnet {
     papel: Papel,
+    canal: Option<oido::Canal>,
     /// Los contratos que no son de criptomonedas, coticen o no. Se fija al arrancar.
     de_bolsa: std::sync::OnceLock<BTreeSet<String>>,
     // La pertenencia se fija al arrancar. Una caída del catálogo no oculta posiciones al cierre.
@@ -2131,6 +2146,7 @@ impl Testnet {
             data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
             papel: Papel::Solo,
+            canal: None,
             de_bolsa: std::sync::OnceLock::new(),
             reserva_seis: std::sync::OnceLock::new(),
             en_usdc: std::sync::OnceLock::new(),
@@ -2375,6 +2391,10 @@ impl Testnet {
 }
 
 impl Bolsa for Testnet {
+    fn canal(&self) -> Option<&oido::Canal> {
+        self.canal.as_ref()
+    }
+
     fn ahora(&self) -> u64 {
         self.origen_utc
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -3229,7 +3249,11 @@ pub async fn ejecutar(
     let retoma = config.estado.exists();
     let registro = Registro::leer(config.estado, cuenta.clone())?;
     let (b, bolsa) = if config.bolsa {
-        let (b, bolsa) = b.en_dos()?;
+        let (b, mut bolsa) = b.en_dos()?;
+        // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
+        if config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15) {
+            bolsa.canal = Some(oido::Canal::default());
+        }
         (Arc::new(b), Some(Arc::new(bolsa)))
     } else {
         (Arc::new(b), None)
@@ -3397,14 +3421,20 @@ async fn vigilar<B: Bolsa>(
         // Los contratos de bolsa se deciden al empezar cada minuto, o cada cuarto de minuto, y salir diez segundos tarde
         // cuesta entre un 3 y un 7 % de lo que se gana. En los primeros segundos, mientras toca decidir o hay algo en
         // camino, no se espera: cinco si se decide cada minuto, y los mismos en total si se decide más veces. El resto, pase
-        // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores
+        // lo que pase, se mira cada tres segundos: el cupo de peticiones es de los dos motores. Decidiendo cada pocos segundos
+        // se escucha en vez de preguntar, y lo que queda, la cuenta y el libro donde se opera, se mira una vez por segundo
         let t = b.ahora();
-        let toca = !sin_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t));
+        let se_puede = || b.canal().is_none_or(oido::Canal::se_puede);
+        let toca = !sin_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t)) && se_puede();
         let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
         let cada = vivo.map_or(receta.cada(), cerrada::Vivo::cada);
-        let prisa = t % cada < cada / 12 && (!envios.is_empty() || toca);
-        let descansa = receta.es_bolsa() && !prisa;
-        if descansa && vuelta.is_some_and(|v| v.elapsed() < Duration::from_secs(3)) {
+        let prisa = t % cada < (cada / 12).max(1_000) && (!envios.is_empty() || toca);
+        let descanso = match (receta.es_bolsa(), prisa) {
+            (true, false) => 3_000,
+            (true, true) if cada < 15_000 => 900,
+            _ => 0,
+        };
+        if vuelta.is_some_and(|v| v.elapsed() < Duration::from_millis(descanso)) {
             continue;
         }
         vuelta = Some(Instant::now());
@@ -3531,7 +3561,9 @@ async fn vigilar<B: Bolsa>(
             objetivo.as_ref().is_some_and(|o| !o.pesos.is_empty()) || motor.ronda.is_some();
         let inicio = b.ahora();
         // Sin poder leer la cuenta no se va a decidir nada: no se piden precios para tirarlos
-        let toca = !motor.contrastar_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(inicio));
+        let toca = !motor.contrastar_cuenta
+            && objetivo.as_ref().is_some_and(|o| o.toca(inicio))
+            && se_puede();
         let con_indice = (objetivo.as_ref())
             .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::abierta));
         let (cuenta, libros, mirada) = tokio::join!(
@@ -4099,6 +4131,32 @@ mod pruebas {
         assert!(pide(Some(&suya), true).is_err());
     }
 
+    /// El caso que debe fallar, de Codex: la cuenta ya sabe que se vendió una parte, la mesa no, y lo demás se vende antes de
+    /// que llegue la retirada. Se volvía a comprar.
+    #[test]
+    fn no_recompra_si_lo_que_espera_ganar_acaba_de_llenarse() {
+        let mut m = motor();
+        let mut o = de_bolsa(objetivo().pesos);
+        // Una unidad a 100 de una cuenta de 1.000. Con +1 pb se mantiene, pero no se entra.
+        o.gana.insert(S.into(), 12e-4);
+        let venta = paso(&mut m, T, &cuenta(1.0, INICIO), Some(&o)).remove(0);
+        assert_eq!(venta.esperado, Some((Lado::Venta, 1.0)));
+        assert!(venta.no_abre());
+        let parte = |llenado, sigue| Ok(Respuesta::Parte { llenado, sigue });
+        m.respuesta(&venta, parte(0.0, true), 100);
+        o.pesos.get_mut(S).unwrap().0 = 0.04;
+        let r = m.ronda.as_mut().unwrap();
+        r.mueve(&o.pesos, INICIO, true);
+        r.espera_ganar(&o.gana);
+        let pregunta = paso(&mut m, T + 30_000, &cuenta(0.4, INICIO), Some(&o)).remove(0);
+        assert_eq!((pregunta.metodo, pregunta.id), (Metodo::Get, venta.id));
+        m.respuesta(&pregunta, parte(1.0, false), 33_100);
+        for s in [36, 60, 100] {
+            let pedidos = paso(&mut m, T + s * 1_000, &cuenta(0.0, INICIO), Some(&o));
+            assert!(pedidos.iter().all(Pedido::no_abre), "{pedidos:?}");
+        }
+    }
+
     #[test]
     fn cada_minuto_puede_querer_otra_cosa_y_la_orden_aguanta_en_su_sitio() {
         let quiere = |r: &mut Ronda, p: f64| {
@@ -4492,30 +4550,36 @@ mod pruebas {
         assert_eq!(llega(&c), Ok((2.0, 60_000)));
         (c.tamano_bolsa, c.cada_bolsa) = (Some(7.0), Some(15));
         assert_eq!(llega(&c), Ok((7.0, 15_000)));
-        for cada in [0, 10, 15, 20, 30, 45, 60, 120] {
-            let vale = [15, 20, 30, 60].contains(&cada);
+        for cada in [0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 120] {
+            let vale = [1, 5, 10, 15, 20, 30, 60].contains(&cada);
             let c = Configuracion {
                 cada_bolsa: Some(cada),
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), vale, "cada {cada}");
         }
-        // Con cada uno a lo suyo cabe hasta diez, y en uno se pone de un 5 a un 60 % de la cuenta
-        for (en_uno, veces, vale) in [
-            (Some(0.56), 10.0, true),
-            (None, 10.0, false),
-            (Some(0.56), 10.1, false),
-            (Some(0.04), 7.0, false),
-            (Some(0.61), 7.0, false),
-            (Some(f64::NAN), 7.0, false),
+        // Con cada uno a lo suyo cabe hasta catorce, y en uno se pone de un 5 % de la cuenta a 1,2 veces ella
+        for (en_uno, pierde_bolsa, veces, vale) in [
+            (Some(0.56), None, 14.0, true),
+            (Some(1.12), Some(0.18), 14.0, true),
+            (None, None, 10.0, false),
+            (Some(0.56), None, 14.1, false),
+            (Some(0.04), None, 7.0, false),
+            (Some(1.21), None, 7.0, false),
+            (Some(f64::NAN), None, 7.0, false),
+            (Some(0.56), Some(0.21), 7.0, false),
+            (None, Some(0.18), 7.0, false),
         ] {
             let c = Configuracion {
                 tamano_bolsa: Some(veces),
                 en_uno,
+                pierde_bolsa,
                 ..Default::default()
             };
             assert_eq!(c.comprobar().is_ok(), vale, "{en_uno:?} {veces}");
-            assert_eq!(ajustes(&c).unwrap().en_uno.is_some(), en_uno.is_some());
+            let a = ajustes(&c).unwrap();
+            assert_eq!(a.en_uno.is_some(), en_uno.is_some());
+            assert_eq!(a.pierde, pierde_bolsa.unwrap_or(0.09));
         }
         // El que se deja fuera se escribe entero, o no se arranca
         let quita = |quita_bolsa| {

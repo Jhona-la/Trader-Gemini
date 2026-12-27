@@ -17,9 +17,12 @@
 //! con la fórmula. TG_CARTERA_BOLSA_CADA son los segundos entre una decisión y otra: 15, 20, 30 o 60, que es lo de siempre.
 //! TG_CARTERA_BOLSA_SEMANA y TG_CARTERA_BOLSA_SEMANA_SHA256, lo mismo con lo aprendido de los días de entre semana
 //! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
-//! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió.
-//! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 0.6: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
-//! pasar de esa parte de la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió. Con
+//! 1, 5 o 10, los precios se escuchan en cuanto salen en vez de preguntarse.
+//! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
+//! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
+//! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
+//! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en
@@ -129,6 +132,7 @@ fn arrancar() -> Result<(), String> {
         cada_bolsa,
         cada_semana: numero("TG_CARTERA_BOLSA_SEMANA_CADA")?,
         en_uno: numero("TG_CARTERA_BOLSA_EN_UNO")?,
+        pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
         quita_bolsa: quita.as_deref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),
         parejas,

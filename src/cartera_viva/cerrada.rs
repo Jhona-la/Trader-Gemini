@@ -96,6 +96,8 @@ pub(super) struct Ajustes {
     /// Lo más que se pone en un contrato, en partes de la cuenta. Con ello cada uno lleva lo suyo, según lo que quitaría su
     /// peor salto. Sin ello, todos lo mismo: lo que dice [`tope`].
     pub(super) en_uno: Option<f64>,
+    /// La parte de la cuenta que se puede llevar ese salto.
+    pub(super) pierde: f64,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
 }
@@ -110,6 +112,7 @@ impl Ajustes {
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
             en_uno,
+            quita: self.pierde,
         })
     }
 }
@@ -123,6 +126,7 @@ impl Default for Ajustes {
             cada: MINUTO_MS,
             cada_semana: MINUTO_MS,
             en_uno: None,
+            pierde: regla::QUITA,
             quita: BTreeSet::new(),
         }
     }
@@ -182,9 +186,11 @@ impl Vivo {
         reglas: &Mapa<Reglas>,
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
-        let valen: Mapa<f64> = (filas(&mirada.precios)?.iter())
-            .filter_map(|v| Some((v["symbol"].as_str()?.to_owned(), numero(&v["price"]).ok()?)))
-            .filter(|(s, _)| self.nombres.binary_search(s).is_ok())
+        if mirada.precios.is_empty() {
+            return Err("sin precios".into());
+        }
+        let valen: Mapa<f64> = (self.nombres.iter())
+            .filter_map(|s| Some((s.clone(), *mirada.precios.get(s)?)))
             .collect();
         let en_orden = |m: &Mapa<f64>| -> Vec<f64> {
             (self.nombres.iter())
@@ -195,6 +201,9 @@ impl Vivo {
         let tope = tope(self.ajustes.veces);
         let capital = reparto::parte_cartera(cuenta.patrimonio);
         let total = capital * self.ajustes.veces;
+        if !(total > 0.0 && total.is_finite()) {
+            return Err("sin dinero que repartir".into());
+        }
         let reparte = self.ajustes.reparto(capital);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
         let topes = match (&reparte, &self.regla) {
@@ -415,6 +424,9 @@ pub(super) async fn calcular(
         memoria.minutero.a_ritmo(ajustes.cada_semana);
         (memoria.minutero.completa(b, &nombres, sigue)).await?;
     }
+    if let Some(canal) = b.canal() {
+        canal.escucha_a(if cerrada { &[] } else { &nombres });
+    }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let velas: Vec<_> = (memoria.velas.iter())
         .filter(|(_, v)| v.ultima == ultima)
@@ -476,6 +488,7 @@ mod pruebas {
         cada: MINUTO_MS,
         cada_semana: MINUTO_MS,
         en_uno: None,
+        pierde: regla::QUITA,
         quita: BTreeSet::new(),
     };
 
