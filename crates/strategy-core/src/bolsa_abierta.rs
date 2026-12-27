@@ -39,7 +39,7 @@ pub const AGUANTA_MS: u64 = 60 * MINUTO_MS;
 /// la sabe antes que el índice. El 8 de septiembre de 2026 uno subió un 60 % en una mañana, y la regla lo vendía cada vez más
 /// arriba. Regla y examen: PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md (26 dic 2026).
 const NOTICIA: f64 = 7.0;
-const CALLA: usize = 6 * 60;
+pub const CALLA: usize = 6 * 60;
 /// Ruido que se supone en cada uno además del que se ve, en desviaciones al cuadrado. La décima parte que con la bolsa
 /// cerrada: aquí es sólo una de las medidas, y lo aprendido ya sabe cuánto creerla.
 const SUELO: f64 = 0.1;
@@ -141,8 +141,8 @@ impl Aprendido {
 pub enum Nota {
     /// Lo que se espera que suba, en puntos básicos.
     Puntos(f64),
-    /// Lo mismo, de uno que acaba de moverse como si hubiera una noticia: véase [`NOTICIA`].
-    Noticia(f64),
+    /// Lo mismo, de uno que acaba de moverse como si hubiera una noticia, y los minutos que hace: véase [`NOTICIA`].
+    Noticia(f64, usize),
     /// Falta algún dato, o acaba de cambiar de unidad: ni se abre ni se toca lo que haya.
     NoSeSabe,
     /// Cambió de unidad hace un rato: lo que haya se suelta.
@@ -158,8 +158,8 @@ pub struct Quiero {
     pub gana: f64,
 }
 
-/// Lo que miran los árboles y si hay una noticia, o por qué no se les pregunta.
-type Visto = Result<([f64; MEDIDAS], bool), Nota>;
+/// Lo que miran los árboles y los minutos que hace de la última noticia, o por qué no se les pregunta.
+type Visto = Result<([f64; MEDIDAS], Option<usize>), Nota>;
 
 /// Lo que queda al minuto siguiente si a los `mitad` minutos queda la mitad.
 fn queda(mitad: f64) -> f64 {
@@ -331,10 +331,8 @@ fn suma(habia: f64, z: &[f64], queda: f64) -> f64 {
 
 impl Suyo {
     fn mira(viejo: &Viejo, m: &Cerca, desvio: f64, larga: &[f64]) -> Self {
-        // Del que no hay ningún precio no se sabe nada, y para los demás es como si no se hubiera movido
-        let sabido = || m.precio.iter().copied().find(|p| p.is_finite());
-        let antes = Some(viejo.precio).filter(|p| p.is_finite()).or_else(sabido);
-        let Some(antes) = antes else {
+        // Del que hace una hora no tenía ningún precio no se sabe nada, y para los demás es como si no se hubiera movido
+        let Some(antes) = Some(viejo.precio).filter(|p| p.is_finite()) else {
             return Self {
                 movido: [0.0; MITADES.len() + 2],
                 separado: [f64::NAN; DEL_INDICE.len()],
@@ -501,7 +499,7 @@ impl Dia {
             match s.salto {
                 Some(hace) if hace >= REVUELTO => Err(Nota::Fuera),
                 None if x.iter().all(|x| x.is_finite()) => {
-                    Ok((x, s.noticia.is_some_and(|hace| hace < CALLA)))
+                    Ok((x, s.noticia.filter(|hace| *hace < CALLA)))
                 }
                 _ => Err(Nota::NoSeSabe),
             }
@@ -531,8 +529,8 @@ impl Dia {
                 Ok((x, noticia)) => {
                     let puntos = sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4);
                     match noticia {
-                        true => Nota::Noticia(puntos),
-                        false => Nota::Puntos(puntos),
+                        Some(hace) => Nota::Noticia(puntos, hace),
+                        None => Nota::Puntos(puntos),
                     }
                 }
                 Err(nota) => nota,
@@ -568,7 +566,7 @@ impl Dia {
                 puestos += 1;
                 let lado = lleva[c.i].signum();
                 let sigue = match notas[c.i] {
-                    Nota::Puntos(x) | Nota::Noticia(x) => x * lado >= -ENTRA,
+                    Nota::Puntos(x) | Nota::Noticia(x, _) => x * lado >= -ENTRA,
                     Nota::NoSeSabe => true,
                     Nota::Fuera => false,
                 };
@@ -576,7 +574,7 @@ impl Dia {
                     salida[c.i] = lado * tope;
                     orden.push(c.i);
                 }
-            } else if let Nota::Puntos(x) | Nota::Noticia(x) = notas[c.i] {
+            } else if let Nota::Puntos(x) | Nota::Noticia(x, _) = notas[c.i] {
                 if abre && llega[c.i] && c.mueve < GRANDE && x.abs() > ENTRA {
                     entran.push((c.i, x));
                 }
@@ -602,9 +600,10 @@ impl Dia {
 
     /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva no se toca: espera en el libro a venderse
     /// con ganancia, y sale si la nota va en contra o si, pasada una hora, ya no va a favor. El sitio que queda es para el que
-    /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. El
-    /// que inclinaría la cartera más de la cuenta no entra, aunque sólo se llenaran las órdenes de su lado, y el que acaba de
-    /// tener una noticia tampoco. `viejos`, los que se llevan desde hace una hora. `llega`, si su tope da para su orden más
+    /// más se espera que gane por lo que se mueve, hasta su tope, después para el siguiente, y así hasta llenar el total. No
+    /// entra el que inclinaría la cartera más de la cuenta si sólo se llenaran las entradas de su lado, ni el que acaba de tener
+    /// una noticia. No es un tope de lo inclinada que puede quedar: si además salen a la vez los del otro lado, se inclina más.
+    /// Contarlos se probó y no pasó: PREREGISTRO_EL_FRENO_CONTANDO_LAS_SALIDAS.md. `viejos`, los que se llevan desde hace una hora. `llega`, si su tope da para su orden más
     /// pequeña. Devuelve también los que entran, del que más promete al que menos. Reglas y exámenes:
     /// PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md y PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md (26 dic 2026).
     pub fn pesos_por_riesgo(
@@ -642,7 +641,7 @@ impl Dia {
                     entran.push((x.abs() / c.desvio, x.signum() * reparto.tope(c), c));
                 }
                 // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo
-                Nota::NoSeSabe | Nota::Noticia(_) if hay != 0.0 => {
+                Nota::NoSeSabe | Nota::Noticia(..) if hay != 0.0 => {
                     salida[c.i] = Quiero {
                         peso: hay,
                         gana: GANA[1] * 1e-4,
@@ -915,7 +914,7 @@ mod pruebas {
             (Nota::Puntos(-6.1), false, 0.05, false, 0.0),
             (Nota::Puntos(6.1), false, -0.05, false, 0.0),
             (Nota::NoSeSabe, true, 0.05, true, 10.0),
-            (Nota::Noticia(-80.0), true, 0.05, true, 10.0),
+            (Nota::Noticia(-80.0, 9), true, 0.05, true, 10.0),
             (Nota::Fuera, false, 0.05, false, 0.0),
         ];
         let mut notas = puntos(&[0.0; N]);
@@ -984,13 +983,13 @@ mod pruebas {
         ] {
             let nota = nota(hace, sube)[3];
             assert_eq!(
-                matches!(nota, Nota::Noticia(_)),
+                matches!(nota, Nota::Noticia(_, desde) if desde == usize::saturating_sub(hace, 60)),
                 hay,
                 "{hace} {sube}: {nota:?}"
             );
         }
         let notas = nota(30, 0.071);
-        assert!(matches!(notas[3], Nota::Noticia(x) if x < -ENTRA));
+        assert!(matches!(notas[3], Nota::Noticia(x, _) if x < -ENTRA));
         let (si, no) = ([true; N], [false; N]);
         let quiere = |lleva: f64| {
             let mut lleva_todo = [0.0; N];
