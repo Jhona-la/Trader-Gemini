@@ -21,6 +21,8 @@
 //! (PREREGISTRO_EL_PRECIO_DE_LA_ACCION_DE_VERDAD.md): sin ellas, con la bolsa abierta no se lleva ningún contrato de bolsa.
 //! TG_CARTERA_BOLSA_SEMANA_CADA, los segundos entre decisiones con la bolsa abierta: 60 si no se dice, que es como se midió. Con
 //! 1, 5 o 10, los precios se escuchan en cuanto salen en vez de preguntarse.
+//! Con 1 se escuchan también cuenta y libros de ejecución. Si falta un canal, se decide cada 5 s.
+//! TG_CARTERA_MUEVE=1 permite cambiar la misma orden GTX con PUT. Sin ella se sigue quitando y poniendo.
 //! TG_CARTERA_BOLSA_EN_UNO, de 0.05 a 1.2: cada contrato de bolsa lleva lo suyo, según lo que quitaría su peor salto, sin
 //! pasar de esas veces la cuenta (PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md). Sin ella, todos llevan lo mismo.
 //! TG_CARTERA_BOLSA_PIERDE, de 0.05 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
@@ -31,7 +33,7 @@
 //! (PREREGISTRO_UN_ESCALON_POR_DELANTE.md).
 //! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
 //! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 33, 28 o 25 según se decida cada 60, 15
-//! o 5 segundos (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
+//! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
 //! TG_CARTERA_RECOGE, hasta 60, son los minutos antes de HASTA en los que ya no entra nada y lo que hay sale esperando en

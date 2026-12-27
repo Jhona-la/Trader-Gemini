@@ -12,6 +12,59 @@ use super::*;
 use signal_engine::mesa_cartera::Quedan;
 
 pub(super) const CICLO_MS: u64 = 600_000;
+
+/// Los dos motores comparten la consulta y las prohibiciones, que pueden durar varios ciclos.
+#[derive(Default)]
+pub(super) struct Estado {
+    ciclo: Option<u64>,
+    hasta: Mapa<u64>,
+    avisado: bool,
+}
+
+pub(super) fn sobre_la_mitad(f: &Value) -> bool {
+    matches!((numero(&f["value"]), numero(&f["triggerValue"])),
+        (Ok(x), Ok(tope)) if tope > 0.0 && x > tope / 2.0)
+}
+
+impl Estado {
+    pub(super) fn toca(&mut self, ahora: u64) -> bool {
+        let ciclo = ahora / CICLO_MS;
+        if ahora % CICLO_MS < 10_000 || self.ciclo.is_some_and(|c| c >= ciclo) {
+            return false;
+        }
+        self.ciclo = Some(ciclo);
+        self.hasta.retain(|_, fin| *fin > ahora);
+        true
+    }
+    pub(super) fn recibir(&mut self, texto: Resultado<String>) {
+        let json = |s: &String| serde_json::from_str::<Value>(s).ok();
+        let datos = texto.as_ref().ok().and_then(json).unwrap_or_default();
+        let Some(lista) = datos["indicators"].as_object() else {
+            if !std::mem::replace(&mut self.avisado, true) {
+                let e = texto.err().unwrap_or_else(|| "sin indicadores".into());
+                eprintln!("BOLSA apiTradingStatus: {e}");
+            }
+            return;
+        };
+        for (s, v) in lista {
+            let Ok(filas) = filas(v) else { continue };
+            let vetos = filas.iter().filter(|f| f["isLocked"] == true);
+            let fin = vetos.filter_map(|f| f["plannedRecoverTime"].as_u64()).max();
+            if let Some(t) = fin {
+                let hasta = self.hasta.entry(s.clone()).or_default();
+                *hasta = (*hasta).max(t);
+            }
+            if fin.is_some() || filas.iter().any(sobre_la_mitad) {
+                println!("BOLSA apiTradingStatus {s} {v}");
+            }
+        }
+    }
+    pub(super) fn bloqueada(&self, s: &str, ahora: u64) -> bool {
+        let fin = |k: &str| self.hasta.get(k).copied().unwrap_or_default();
+        ahora < fin("ACCOUNT").max(fin(s))
+    }
+}
+
 /// La parte del umbral que se gasta en abrir, y la que se gasta en cerrar.
 const ABRE: f64 = 0.7;
 const CIERRA: f64 = 0.9;

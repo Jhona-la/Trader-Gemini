@@ -90,6 +90,13 @@ impl EnUsdc {
         p.consulta.replacen(&moneda, &contrato, 1)
     }
 
+    /// Los avisos del canal usan los mismos nombres que las respuestas HTTP.
+    pub(super) fn interno(&self, s: &str) -> Option<String> {
+        let mut v = serde_json::json!([{"symbol":s}]);
+        self.traducir(&mut v, |_| Ok(false)).ok()?;
+        Some(v[0]["symbol"].as_str()?.to_owned())
+    }
+
     /// La respuesta a un pedido, con el nombre de la moneda. Si es del contrato que no se usa, no vale.
     pub(super) fn recibir(&self, cuerpo: String) -> Resultado<String> {
         let Ok(v) = serde_json::from_str::<Value>(&cuerpo) else {
@@ -155,7 +162,7 @@ impl EnUsdc {
         Ok(())
     }
 
-    fn solo_usdt(&self) -> bool {
+    pub(super) fn solo_usdt(&self) -> bool {
         self.monedas.is_empty() && self.gemelos.is_empty()
     }
 

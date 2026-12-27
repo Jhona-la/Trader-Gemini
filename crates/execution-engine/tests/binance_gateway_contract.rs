@@ -498,7 +498,7 @@ fn gateway_firma_desconocida_falla_cerrado() {
         (Metodo::Get, "/fapi/v1/fundingRate"),
         (Metodo::Get, "/futures/data/openInterestHist"),
         (Metodo::Get, "/futures/data/topLongShortAccountRatio"),
-        (Metodo::Put, "/fapi/v1/order"),
+        (Metodo::Put, "/fapi/v1/order/"),
         (Metodo::Get, "/fapi/v1/order/"),
         (Metodo::Get, "/fapi/v9/positionRisk"),
     ] {
@@ -547,6 +547,7 @@ fn gateway_firma_desconocida_falla_cerrado() {
 fn gateway_firmas_criticas_verificadas() {
     for (metodo, ruta, con_simbolo, coste) in [
         (Metodo::Post, "/fapi/v1/order", true, COSTE_ORDEN),
+        (Metodo::Put, "/fapi/v1/order", true, COSTE_ORDEN),
         (Metodo::Get, "/fapi/v1/order", true, COSTE_CONSULTA_ORDEN),
         (Metodo::Delete, "/fapi/v1/order", true, COSTE_CANCELACION),
         (Metodo::Post, "/fapi/v1/algoOrder", true, COSTE_PIERNA_ALGO),

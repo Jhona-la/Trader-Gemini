@@ -51,7 +51,7 @@ struct Orden {
     precio: Option<f64>,
     llenado: f64,
     viva: bool,
-    /// El segundo en que llegó.
+    /// El segundo en que llegó o volvió al final de la cola.
     desde: u64,
 }
 
@@ -822,9 +822,9 @@ impl Bolsa for Grabada {
 
     async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
         tokio::time::sleep(self.tarda).await;
-        let mut e = self.al_dia();
-        let cambia = p.metodo == Metodo::Put && e.cola.is_some();
-        if p.metodo != Metodo::Post && !cambia {
+        let mut guarda = self.al_dia();
+        let e = &mut *guarda;
+        if matches!(p.metodo, Metodo::Get | Metodo::Delete) {
             let Some(o) = e.ordenes.get_mut(&p.id) else {
                 return Ok(Respuesta::Ausente);
             };
@@ -833,24 +833,24 @@ impl Bolsa for Grabada {
                     return Err("orden HTTP 400, código Some(-2011)".into());
                 }
                 o.viva = false;
-            }
-            let i = self.de[o.moneda];
-            let respuesta = Respuesta::Parte {
-                llenado: o.llenado,
-                sigue: o.viva,
-            };
-            if p.metodo == Metodo::Delete {
                 if let Some(c) = &mut e.cola {
-                    c.turnos[i].retain(|t| t.id != p.id);
+                    c.turnos[self.de[o.moneda]].retain(|t| t.id != p.id);
                 }
             }
-            return Ok(respuesta);
+            if p.cambio.is_some() && o.viva {
+                let precio = o.precio.ok_or("sin precio")?;
+                return Ok(Respuesta::EnLibro(o.llenado, (precio, o.cantidad)));
+            }
+            return Ok(Respuesta::Parte {
+                llenado: o.llenado,
+                sigue: o.viva,
+            });
         }
         let i = self.indice(&p.simbolo);
         let (compra, venta) = e.mejor(i, self).ok_or("sin red")?;
         let (lado, cantidad) = p.esperado.ok_or("sin lado")?;
         let precio: Option<f64> = dato(&p.consulta, "price").map(|x| x.parse().unwrap());
-        if self.ideal {
+        if self.ideal && p.metodo == Metodo::Post {
             let o = Orden {
                 moneda: i,
                 lado,
@@ -874,11 +874,48 @@ impl Bolsa for Grabada {
                 x <= compra
             }
         };
-        if precio.is_some_and(pasa) {
+        let cruza = precio.is_some_and(pasa);
+        let lote = || paso_de(&self.reglas, &p.simbolo, "LOT_SIZE", "stepSize");
+        if p.metodo == Metodo::Put {
+            let Some(o) = e
+                .ordenes
+                .get_mut(&p.id)
+                .filter(|o| o.viva && o.moneda == i && o.lado == lado)
+            else {
+                return Ok(Respuesta::Rechazada(-2011));
+            };
+            let nuevo = precio.ok_or("sin precio")?;
+            if cruza || cantidad <= o.llenado {
+                o.viva = false;
+                e.suma.rechazadas += 1;
+                if let Some(c) = &mut e.cola {
+                    c.turnos[self.de[i]].retain(|t| t.id != p.id);
+                }
+                return if cruza {
+                    Ok(Respuesta::Rechazada(CRUZARIA))
+                } else {
+                    Err("sin resto al mover".into())
+                };
+            }
+            if o.precio == precio && o.cantidad == cantidad {
+                return Ok(Respuesta::Rechazada(-5027));
+            }
+            // Pedir menos al mismo precio conserva el turno. Cualquier otro cambio va al final.
+            let conserva = o.precio == precio && cantidad < o.cantidad;
+            (o.precio, o.cantidad) = (precio, cantidad);
+            if !conserva {
+                o.desde = e.segundo;
+                if let Some(c) = &mut e.cola {
+                    c.apunta(self.de[i], p.id, e.ms, o, lote());
+                }
+            }
+            return Ok(Respuesta::EnLibro(o.llenado, (nuevo, cantidad)));
+        }
+        if cruza {
             e.suma.rechazadas += 1;
             return Ok(Respuesta::Rechazada(-5022));
         }
-        let mut o = Orden {
+        let o = Orden {
             moneda: i,
             lado,
             cantidad,
@@ -887,33 +924,10 @@ impl Bolsa for Grabada {
             viva: true,
             desde: e.segundo,
         };
-        if cambia {
-            let Some(v) = e.ordenes.get_mut(&p.id).filter(|v| v.viva) else {
-                return Ok(Respuesta::Ausente);
-            };
-            if v.moneda != i || v.lado != lado || precio.is_none() || cantidad <= v.llenado {
-                return Err("cambio de orden inválido".into());
-            }
-            if v.precio == precio && cantidad <= v.cantidad {
-                v.cantidad = cantidad;
-                return Ok(Respuesta::Parte {
-                    llenado: v.llenado,
-                    sigue: true,
-                });
-            }
-            o.llenado = v.llenado;
-        }
-        let llegada = e.ms;
         if let Some(c) = e.cola.as_mut().filter(|_| precio.is_some()) {
-            let lote = paso_de(&self.reglas, &p.simbolo, "LOT_SIZE", "stepSize");
-            c.apunta(self.de[i], p.id, llegada, &o, lote);
+            c.apunta(self.de[i], p.id, e.ms, &o, lote());
         }
-        let llenado = o.llenado;
-        assert_eq!(
-            e.ordenes.insert(p.id, o).is_some(),
-            cambia,
-            "número repetido"
-        );
+        assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
         if precio.is_none() {
             let [_, cruza] = e.pb[i];
             let contra = if lado == Lado::Compra { venta } else { compra };
@@ -931,7 +945,7 @@ impl Bolsa for Grabada {
             });
         }
         Ok(Respuesta::Parte {
-            llenado,
+            llenado: 0.0,
             sigue: true,
         })
     }
@@ -1099,6 +1113,8 @@ mod pruebas_cola {
                 format!("price={precio}")
             },
             esperado: Some((lado, cantidad)),
+            envio: 0,
+            cambio: None,
         }
     }
 
@@ -1276,6 +1292,113 @@ mod pruebas_cola {
             let e = b.al_dia();
             assert_eq!(e.ordenes[&1].llenado, llenado);
             assert_eq!(e.tratos[0].0, if n == 3 { 1000 } else { 2000 });
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas_movimiento {
+    use super::*;
+
+    /// Hay 0,35 compradas. Se opera a 100, entre el precio antiguo (99) y el nuevo (100,25).
+    fn con_parcial() -> Grabada {
+        let orden = Orden {
+            moneda: 0,
+            lado: Lado::Compra,
+            cantidad: 0.75,
+            precio: Some(99.0),
+            llenado: 0.35,
+            viva: true,
+            desde: 0,
+        };
+        Grabada {
+            carpeta: PathBuf::new(),
+            monedas: vec!["BTCUSDT".into()],
+            propias: 1,
+            de: vec![0],
+            parejas: vec![],
+            columnas: 5,
+            parte: None,
+            tarda: Duration::from_millis(1),
+            golpe: None,
+            reglas: Value::Null,
+            ini: 0,
+            horas: 1,
+            velas: vec![],
+            minutos: (0, vec![]),
+            t0: 10_000,
+            ideal: false,
+            bolsa: false,
+            origen: Instant::now(),
+            estado: Mutex::new(Estado {
+                pb: vec![EN_USDT],
+                saldo: 1000.0,
+                posiciones: vec![(0.35, 99.0)],
+                marcas: vec![100.0],
+                ordenes: BTreeMap::from([(7, orden)]),
+                segundo: 10,
+                ms: 10_000,
+                cola: None,
+                hora: 0,
+                libro: Some(vec![100.0, 101.0, 100.0, 100.0, 101.0]),
+                indice: None,
+                suma: Suma::default(),
+                tratos: vec![],
+            }),
+            plazas: Mutex::default(),
+        }
+    }
+
+    fn mover(cantidad: f64, precio: f64) -> Pedido {
+        let f = Filtro::new(0.01, 0.001, 5.0);
+        let reglas = Reglas {
+            limite: f,
+            mercado: f,
+            alta: 0,
+            entrega: u64::MAX,
+            en_usdc: false,
+        };
+        let m = Mandato::Mover {
+            moneda: 0,
+            id: 7,
+            lado: Lado::Compra,
+            cantidad,
+            precio,
+            solo_reduce: false,
+        };
+        Pedido::de_mesa("BTCUSDT", m, Some(reglas)).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_movida_pierde_el_turno_y_solo_se_ejecuta_el_resto() {
+        let b = con_parcial();
+        b.orden(&mover(0.65, 100.25)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(b.abiertas().await.unwrap().len(), 1, "perdió su turno");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(b.abiertas().await.unwrap().is_empty());
+        let e = b.estado.lock().unwrap();
+        assert_eq!(e.ordenes.len(), 1);
+        assert_eq!(e.ordenes[&7].llenado, 0.65);
+        assert_eq!(e.posiciones[0].0, 0.65);
+        assert!((e.suma.esperando - 0.30 * 100.25).abs() < 1e-9);
+        assert!((e.tratos[0].2["qty"].as_f64().unwrap() - 0.30).abs() < 1e-9);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn al_mover_cruzar_o_no_dejar_resto_cancela_pero_repetir_no() {
+        for (total, precio, viva) in [
+            (0.65, 101.0, false),
+            (0.35, 100.25, false),
+            (0.30, 100.25, false),
+            (0.75, 99.0, true),
+        ] {
+            let b = con_parcial();
+            let _ = b.orden(&mover(total, precio)).await;
+            let e = b.estado.lock().unwrap();
+            let o = &e.ordenes[&7];
+            assert_eq!((o.viva, o.llenado, o.desde), (viva, 0.35, 0));
+            assert_eq!(e.posiciones[0].0, 0.35);
         }
     }
 }

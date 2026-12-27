@@ -1,0 +1,705 @@
+use super::*;
+use tokio::time::advance;
+
+// Binance USD-M, User Data Streams. Las cantidades y los identificadores son los de la mesa de prueba.
+fn orden(t: u64, estado: &str, total: &str) -> Value {
+    json!({"e":"ORDER_TRADE_UPDATE","E":t+1,"T":t,"o":{
+        "s":S,"c":"bolsa-v1-7","S":"BUY","o":"LIMIT","f":"GTX","q":"0.750",
+        "p":"100","ap":"100","sp":"0","x":if estado=="CANCELED" {"CANCELED"} else {"TRADE"},
+        "X":estado,"i":8886774,"l":"0.10","z":total,"L":"100","T":t,"t":t,
+        "m":true,"R":false,"ps":"LONG","rp":"0","N":"USDT","n":"0.001"}})
+}
+
+fn movida(t: u64, estado: &str, lleno: &str) -> Value {
+    let mut v = orden(T + t, estado, lleno);
+    v["o"]["i"] = json!(12);
+    v["o"]["q"] = json!("0.650");
+    v["o"]["p"] = json!("100.25");
+    v
+}
+
+#[test]
+fn el_llenado_de_la_movida_se_adelanta_al_put() {
+    let (mut m, p) = cambio_en_vuelo();
+    let mut ajena = movida(6050, "PARTIALLY_FILLED", "0.35");
+    ajena["o"]["q"] = json!("0.850");
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &ajena).is_none());
+    let parcial = movida(6100, "PARTIALLY_FILLED", "0.35");
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_some());
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_none());
+    assert!((m.ronda.as_ref().unwrap().mesa.posicion(0) - 0.35).abs() < 1e-9);
+    assert!(m.seguimiento[&7].en_vuelo);
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &movida(6150, "FILLED", "0.65"))
+        .is_some());
+    m.respuesta(&p, acuse(&p, "PARTIALLY_FILLED", 100.25, 0.65, 0.15), 6200);
+    assert!(m.seguimiento.is_empty() && m.registro.pendientes.is_empty());
+    assert!((m.ronda.as_ref().unwrap().mesa.posicion(0) - 0.65).abs() < 1e-9);
+    assert!(cotiza(&mut m, 12_000, 100.5).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn corte_de_cuenta_con_put_en_vuelo_se_resuelve_por_id() {
+    let b = plaza();
+    let (mut m, p) = cambio_en_vuelo();
+    responder(&b, CUENTA, red("0.15", "1000"));
+    b.cuenta(false).await.unwrap();
+    *oido::abre(&b.canal().unwrap().privada) = Default::default();
+    responder(&b, CUENTA, red("0.35", "1000"));
+    let c = b.cuenta(false).await.unwrap();
+    m.conciliar(&b, &c, Instant::now()).await;
+    assert!(m.seguimiento[&7].en_vuelo);
+    m.respuesta(&p, Err("se perdió el acuse".into()), 6200);
+    let q = unico(m.programar(T + 7000, vec![]), Metodo::Get);
+    assert!(q.consulta.contains("origClientOrderId=seis-v1-7"));
+    m.respuesta(&q, acuse(&q, "PARTIALLY_FILLED", 100.25, 0.65, 0.35), 7150);
+    assert!((m.ronda.as_ref().unwrap().mesa.posicion(0) - c.posiciones[S]).abs() < 1e-9);
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &movida(7200, "FILLED", "0.65"))
+        .is_some());
+    assert!(cotiza(&mut m, 13_000, 100.5).is_empty());
+    assert!(m.registro.pendientes.is_empty());
+}
+
+#[test]
+fn el_aviso_de_la_olvidada_no_toca_la_siguiente_del_mismo_contrato() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "CANCELED", 100.0, 0.75, 0.0), 100);
+    let nueva = cotiza(&mut m, 6000, 100.0).remove(0);
+    assert_eq!(nueva.id, 8);
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &orden(T + 6100, "FILLED", "0.75"))
+        .is_none());
+    assert_eq!(m.registro.pendientes, Abiertas::from([(8, S.into())]));
+    assert!(m.seguimiento[&8].en_vuelo);
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.0);
+}
+
+#[test]
+fn a_trozos_solo_cuenta_el_acumulado_de_esa_orden() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    let parcial = orden(T + 10, "PARTIALLY_FILLED", "0.20");
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_some());
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_none());
+    let mut ajena = orden(T + 11, "FILLED", "0.75");
+    ajena["o"]["i"] = 8886775.into();
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &ajena).is_none());
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.2);
+    assert!(m.seguimiento[&p.id].en_vuelo, "aún falta el acuse del POST");
+    for (campo, malo) in [
+        ("s", "OTRAUSDT"),
+        ("c", "seis-v1-7"),
+        ("c", "bolsa-v1-8"),
+        ("c", "bolsa-v1-07"),
+        ("S", "SELL"),
+        ("q", "1"),
+        ("z", "NaN"),
+    ] {
+        let mut otra = orden(T + 20, "FILLED", "0.75");
+        otra["o"][campo] = malo.into();
+        assert!(m.aviso(oido::PREFIJO_BOLSA, &otra).is_none());
+    }
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &orden(T + 9, "CANCELED", "0.20"))
+        .is_none());
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.2);
+    assert!(m.registro.pendientes.contains_key(&p.id));
+    m.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        }),
+        15,
+    );
+    assert!(m
+        .aviso(
+            oido::PREFIJO_BOLSA,
+            &orden(T + 30, "PARTIALLY_FILLED", "0.40")
+        )
+        .is_some());
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &orden(T + 31, "CANCELED", "0.10"))
+        .is_none());
+    assert!(m.registro.pendientes.contains_key(&p.id));
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &orden(T + 32, "CANCELED", "0.40"))
+        .is_some());
+    assert!(m
+        .aviso(
+            oido::PREFIJO_BOLSA,
+            &orden(T + 30, "PARTIALLY_FILLED", "0.40")
+        )
+        .is_none());
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.4);
+    assert!(m.seguimiento.is_empty());
+    let resto = paso(&mut m, T + 5000, &cuenta(0.4, INICIO), Some(&objetivo()));
+    assert_eq!(resto[0].esperado, Some((Lado::Compra, 0.35)));
+}
+
+#[test]
+fn dos_ejecuciones_del_mismo_milisegundo_pueden_aumentar_el_acumulado() {
+    let mut m = motor();
+    primero(&mut m);
+    let parcial = orden(T + 1, "PARTIALLY_FILLED", "0.25");
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_some());
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &parcial).is_none());
+    assert!(m
+        .aviso(oido::PREFIJO_BOLSA, &orden(T + 1, "FILLED", "0.75"))
+        .is_some());
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
+    assert!(m.registro.pendientes.is_empty());
+}
+
+#[test]
+fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        }),
+        0,
+    );
+    m.seguimiento.get_mut(&p.id).unwrap().quitar = true;
+    let quitar = m.programar(T + 1, vec![]).remove(0);
+    assert_eq!(quitar.metodo, Metodo::Delete);
+    assert!(m
+        .aviso(
+            oido::PREFIJO_BOLSA,
+            &orden(T + 2, "PARTIALLY_FILLED", "0.25")
+        )
+        .is_some());
+    assert!(m.programar(T + 3, vec![]).is_empty());
+    let lleno = orden(T + 4, "FILLED", "0.75");
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &lleno).is_some());
+    m.respuesta(&quitar, Err("respuesta perdida".into()), 5);
+    assert!(m.aviso(oido::PREFIJO_BOLSA, &lleno).is_none());
+    assert!(m.registro.pendientes.is_empty() && m.seguimiento.is_empty());
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
+    assert!(paso(&mut m, T + 10_000, &cuenta(0.75, INICIO), Some(&objetivo())).is_empty());
+}
+
+fn plaza() -> Testnet {
+    plaza_con_catalogo(json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"}]}))
+}
+
+fn plaza_con_catalogo(info: Value) -> Testnet {
+    let (_, mut b) = Testnet::nueva("simulada", "simulado")
+        .unwrap()
+        .en_dos()
+        .unwrap();
+    b.de_bolsa
+        .set(BTreeSet::from([S.into(), "FIJAUSDT".into()]))
+        .unwrap();
+    assert!(b
+        .en_usdc
+        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+        .is_ok());
+    b.respuestas = Some(Mutex::default());
+    b.canal = Some(oido::Canal::default());
+    oido::abre(&b.canal().unwrap().privada).latido();
+    b
+}
+
+fn responder(b: &Testnet, ruta: &'static str, cuerpo: Resultado<String>) {
+    b.respuestas
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .push_back((Metodo::Get, ruta, cuerpo));
+}
+
+fn red(q: &str, saldo: &str) -> Resultado<String> {
+    Ok(
+        json!({"assets":[{"asset":"USDT","walletBalance":saldo,"unrealizedProfit":"0"}],
+    "totalInitialMargin":"17","totalMaintMargin":"2",
+    "positions":[{"symbol":S,"positionSide":"LONG","positionAmt":q,"unrealizedProfit":"0",
+        "initialMargin":"1","leverage":"5","maxNotional":"1200"},
+        {"symbol":"FIJAUSDT","positionSide":"SHORT","positionAmt":"-2",
+        "unrealizedProfit":"0","initialMargin":"3","leverage":"5"}]})
+        .to_string(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn cuatro_segundos_sin_cuenta_no_se_recompra_lo_que_ya_entro() {
+    let b = plaza();
+    let foto = |q| {
+        let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
+        v["positions"].as_array_mut().unwrap().truncate(1);
+        responder(&b, CUENTA, Ok(v.to_string()));
+    };
+    foto("0");
+    let anterior = b.cuenta(false).await.unwrap();
+    // La orden 7 se llenó al terminar la ronda. Su ACCOUNT_UPDATE no llegó.
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "FILLED", 100.0, 0.75, 0.75), 10);
+    assert!(m.registro.pendientes.is_empty());
+    advance(Duration::from_secs(4)).await;
+    foto("0.75");
+    let actual = b.cuenta(false).await.unwrap();
+    // Una ronda nueva sólo conoce la posición de la foto. La vieja sí produce la compra doble.
+    let decide = |c: &Cuenta| {
+        let mut siguiente = motor();
+        siguiente.registro.siguiente = m.registro.siguiente;
+        paso(&mut siguiente, T + 4000, c, Some(&objetivo()))
+    };
+    assert!(
+        matches!(&decide(&anterior)[..], [p] if p.id == 8 && p.esperado == Some((Lado::Compra, 0.75)))
+    );
+    let salen = decide(&actual);
+    assert!(
+        salen.is_empty(),
+        "recompra tras cuatro segundos de silencio: {salen:?}"
+    );
+    assert_eq!(actual.posiciones[S], 0.75);
+}
+
+#[test]
+fn el_segundo_solo_se_habilita_entre_semana() {
+    let mut c = Configuracion {
+        activa: true,
+        bolsa: true,
+        cada_semana: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(c.comprobar(), Ok(true));
+    assert_eq!(ajustes(&c).unwrap().cada_semana, 1000);
+    c.cada_bolsa = Some(1);
+    assert!(c.comprobar().is_err());
+    c.cada_bolsa = None;
+    c.cada_semana = Some(2);
+    assert!(c.comprobar().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn los_limites_son_de_la_cuenta_y_se_preguntan_una_vez_por_ciclo() {
+    let b = plaza();
+    let p = Peticion::privada(Metodo::Get, ESTADO_API, String::new()).unwrap();
+    assert!(p.firmada && p.consulta.is_empty());
+    assert_eq!((p.coste.peso, p.coste.ordenes), (10, 0));
+    let t = T / cupo::CICLO_MS * cupo::CICLO_MS;
+    b.revisar_cupo(t + 9999).await;
+    let datos = json!({"indicators":{
+        "BTCUSDT":[{"indicator":"UFR","value":0.51,"triggerValue":1.0,"isLocked":true,"plannedRecoverTime":t+900000},
+                   {"indicator":"GCR","value":0.5,"triggerValue":1.0,"isLocked":true,"plannedRecoverTime":t+400000}],
+        "ACCOUNT":[{"indicator":"TMV","value":10,"triggerValue":1,"isLocked":true,"plannedRecoverTime":t+15000}]
+    }});
+    responder(&b, ESTADO_API, Ok(datos.to_string()));
+    b.revisar_cupo(t + 10_000).await;
+    b.revisar_cupo(t + 10_250).await;
+    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+    let bloqueada = |s, t| oido::abre(&b.estado_api).bloqueada(s, t);
+    assert!(bloqueada("ETHUSDT", t + 14_999));
+    assert!(!bloqueada("ETHUSDT", t + 15_000));
+    assert!(bloqueada(S, t + 899_999));
+    assert!(!bloqueada(S, t + 900_000));
+    b.revisar_cupo(t + cupo::CICLO_MS + 9999).await;
+    responder(&b, ESTADO_API, Err("HTTP 404".into()));
+    b.revisar_cupo(t + cupo::CICLO_MS + 10_000).await;
+    b.revisar_cupo(t + cupo::CICLO_MS + 11_000).await;
+    assert!(bloqueada(S, t + cupo::CICLO_MS + 11_000));
+    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+    assert!(!cupo::sobre_la_mitad(&datos["indicators"][S][1]));
+    assert!(cupo::sobre_la_mitad(&datos["indicators"][S][0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_bloqueo_para_post_y_put_pero_deja_cerrar_y_consultar() {
+    let b = plaza();
+    let v = json!({"indicators":{"BTCUSDT":[{"isLocked":true,"plannedRecoverTime":T}]}});
+    responder(&b, ESTADO_API, Ok(v.to_string()));
+    b.revisar_cupo(T + 10_000).await;
+    let alta = primero(&mut motor());
+    let (_, movimiento) = cambio_en_vuelo();
+    for p in [&alta, &movimiento] {
+        assert_eq!(b.orden(p).await.unwrap(), Respuesta::SinTurno);
+    }
+    let cierre = Pedido::cierre(S, 0.75, 8, Some(reglas_prueba())).unwrap();
+    let cambia = Pedido::de_mesa(
+        S,
+        Mandato::Mover {
+            moneda: 0,
+            id: 7,
+            lado: Lado::Venta,
+            cantidad: 0.75,
+            precio: 101.0,
+            solo_reduce: true,
+        },
+        Some(reglas_prueba()),
+    )
+    .unwrap();
+    for p in [
+        cierre,
+        cambia,
+        Pedido::seguimiento(S, 7, false),
+        Pedido::seguimiento(S, 7, true),
+    ] {
+        oido::abre(b.respuestas.as_ref().unwrap()).push_back((
+            p.metodo,
+            ORDEN,
+            Err("salió".into()),
+        ));
+        assert_eq!(b.orden(&p).await, Err("salió".into()));
+    }
+}
+
+#[test]
+fn un_cambio_sin_turno_no_inicia_calma_y_un_put_confirmado_si() {
+    let mut m = motor();
+    let alta = primero(&mut m);
+    m.respuesta(&alta, acuse(&alta, "NEW", 100.0, 0.75, 0.0), 10);
+    let r = m.ronda.as_mut().unwrap();
+    r.contratos = Some(20);
+    r.mesa.habilitar_movimientos();
+    assert!(cotiza(&mut m, 5249, 100.25).is_empty());
+    for id in 20..20 + MAX_ENVIOS as u64 {
+        m.seguimiento.insert(id, Seguimiento::nuevo(T, false, None));
+    }
+    assert!(cotiza(&mut m, 5250, 100.25).is_empty());
+    m.seguimiento.remove(&20);
+    let p = unico(cotiza(&mut m, 6250, 100.25), Metodo::Put);
+    m.respuesta(&p, acuse(&p, "NEW", 100.25, 0.75, 0.0), 6260);
+    m.ronda.as_mut().unwrap().mesa.quiero(0, 0.75);
+    assert!(cotiza(&mut m, 11_499, 100.50).is_empty());
+    unico(cotiza(&mut m, 11_500, 100.50), Metodo::Put);
+}
+
+#[tokio::test(start_paused = true)]
+async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    let mut v = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
+        "B":[{"a":"USDT","wb":"998","cw":"998","bc":"0"}],
+        "P":[{"s":S,"pa":"0.3","ep":"100","up":"1.5","mt":"cross","iw":"0","ps":"LONG"},
+             {"s":"OTRAUSDT","pa":"1","ep":"22","up":"0","ps":"LONG"}]}});
+    b.actualizar(&v).unwrap();
+    b.actualizar(&v).unwrap();
+    v["T"] = (T - 1).into();
+    v["E"] = T.into();
+    v["a"]["P"][0]["pa"] = "0".into();
+    b.actualizar(&v).unwrap();
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.patrimonio, 999.5);
+    assert_eq!(
+        c.posiciones,
+        Mapa::from([(S.into(), 0.3), ("FIJAUSDT".into(), -2.0)])
+    );
+    assert_eq!((c.mantenimiento, c.ajeno, c.techos[S]), (2.0, 13.0, 1200.0));
+    b.actualizar(&json!({"e":"ACCOUNT_UPDATE","T":T+2,"E":T+3,
+        "a":{"m":"FUNDING_FEE","B":[{"a":"USDT","wb":"997","bc":"-1"}]}}))
+        .unwrap();
+    for _ in 0..29 {
+        advance(Duration::from_secs(1)).await;
+        oido::abre(&b.canal().unwrap().privada).latido();
+        assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 998.5);
+    }
+    advance(Duration::from_secs(1)).await;
+    responder(&b, CUENTA, red("0.5", "990"));
+    let nueva = b.cuenta(false).await.unwrap();
+    assert_eq!((nueva.posiciones[S], nueva.patrimonio), (0.5, 990.0));
+    let leida = b.cuenta(false).await.unwrap();
+    assert_eq!((leida.posiciones[S], leida.patrimonio), (0.5, 990.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_saldo_es_absoluto_y_al_cerrar_se_descuenta_el_pnl_ya_contado() {
+    let b = plaza_con_catalogo(json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"},
+        {"symbol":"ETHUSDT"},{"symbol":"ETHUSDC"}]}));
+    let mut foto: Value = serde_json::from_str(&red("0.3", "1000").unwrap()).unwrap();
+    foto["assets"][0]["unrealizedProfit"] = "2".into();
+    foto["positions"][0]["unrealizedProfit"] = "2".into();
+    foto["assets"].as_array_mut().unwrap().push(json!({
+        "asset":"USDC","walletBalance":"200","unrealizedProfit":"0"}));
+    responder(&b, CUENTA, Ok(foto.to_string()));
+    assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 1202.0);
+    let mut v = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
+        "B":[{"a":"USDT","wb":"1001","bc":"0"},{"a":"USDC","wb":"199","bc":"0"}],
+        "P":[{"s":S,"pa":"0","up":"0","ps":"LONG"},
+            {"s":"ETHUSDC","pa":"0.5","up":"0.5","ps":"LONG"}]}});
+    b.actualizar(&v).unwrap();
+    v["T"] = (T + 2).into();
+    v["E"] = (T + 3).into();
+    b.actualizar(&v).unwrap();
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.patrimonio, 1200.5);
+    assert_eq!(c.posiciones, Mapa::from([("FIJAUSDT".into(), -2.0)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
+    let b = plaza();
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: true,
+        }),
+        0,
+    );
+    let quieta = |q| {
+        let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
+        v["positions"].as_array_mut().unwrap().truncate(1);
+        responder(&b, CUENTA, Ok(v.to_string()));
+    };
+    quieta("0");
+    assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
+    assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
+    // Entra la compra, sin aviso ni desconexión. Aún faltan 20 s para el contraste periódico.
+    advance(Duration::from_secs(10)).await;
+    quieta("0.75");
+    responder(
+        &b,
+        ORDEN,
+        Ok(
+            r#"{"symbol":"BTCUSDT","clientOrderId":"bolsa-v1-7","orderId":8886774,
+        "side":"BUY","origQty":"0.750","executedQty":"0.750","status":"FILLED"}"#
+                .into(),
+        ),
+    );
+    let al_dia = b.cuenta(false).await.unwrap();
+    assert_eq!(
+        al_dia.posiciones.get(S),
+        Some(&0.75),
+        "se creyó la cuenta muda"
+    );
+    m.conciliar(&b, &al_dia, Instant::now() - Duration::from_secs(10))
+        .await;
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
+    assert!(m.registro.pendientes.is_empty());
+    assert!(paso(&mut m, T + 10_000, &al_dia, Some(&objetivo())).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sin_canal_se_consultan_ambas_cosas_en_cada_vuelta() {
+    let mut b = plaza();
+    b.canal = None;
+    for saldo in ["1000", "999"] {
+        responder(&b, CUENTA, red("0", saldo));
+        responder(&b, LIBROS, Ok("[]".into()));
+        assert_eq!(
+            b.cuenta(false).await.unwrap().patrimonio,
+            saldo.parse::<f64>().unwrap()
+        );
+        assert_eq!(b.datos(Dato::Libros).await.unwrap(), json!([]));
+    }
+    assert!(b.respuestas.unwrap().into_inner().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_corte_o_un_contraste_obligatorio_no_admiten_cache() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    responder(&b, CUENTA, Err("sin red".into()));
+    assert!(b.cuenta(true).await.is_err());
+    let privada = &b.canal().unwrap().privada;
+    *oido::abre(privada) = Default::default();
+    oido::abre(privada).latido();
+    responder(&b, CUENTA, red("0.75", "999"));
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.posiciones[S], 0.75);
+}
+
+#[test]
+fn la_sesion_solo_lleva_la_cabecera_sensible_a_la_bolsa_de_pruebas() {
+    let b = plaza();
+    for metodo in [Metodo::Post, Metodo::Put] {
+        let p = Peticion::sesion(metodo);
+        let r = b.preparar(&p).unwrap().build().unwrap();
+        assert_eq!(r.url().as_str(), format!("{TESTNET}/fapi/v1/listenKey"));
+        assert_eq!(r.method().as_str(), metodo.como_str());
+        assert!(r.headers()["X-MBX-APIKEY"].is_sensitive());
+        assert_eq!(p.coste.peso, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_cambio_durante_la_lectura_impide_instalar_una_foto_anterior() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    let privada = &b.canal().unwrap().privada;
+    assert!(oido::abre(privada).cuenta(true, T).is_none());
+    let cambio = json!({"e":"ACCOUNT_UPDATE","T":T+1,"E":T+2,
+        "a":{"m":"ORDER","B":[],"P":[{"s":S,"ps":"LONG","pa":"0.75","up":"0"}]}});
+    b.actualizar(&cambio).unwrap();
+    let anterior = red("0", "1000").unwrap();
+    let c = leer_cuenta(&anterior, &ReservaSeis::default()).unwrap();
+    assert!(oido::abre(privada).comparar(&c, &anterior, true).is_err());
+    responder(&b, CUENTA, red("0.75", "999"));
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones[S], c.patrimonio), (0.75, 999.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_se_pierde_un_lado_al_cerrar_el_otro_ni_se_inventa_cero() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0.25", "1000"));
+    b.cuenta(false).await.unwrap();
+    let mut v = json!({"e":"ACCOUNT_UPDATE","T":T,"E":T+1,"a":{"m":"ORDER","B":[],
+        "P":[{"s":S,"ps":"SHORT","pa":"0","up":"0"}]}});
+    b.actualizar(&v).unwrap();
+    assert_eq!(b.cuenta(false).await.unwrap().posiciones[S], 0.25);
+    v["T"] = (T + 1).into();
+    v["E"] = (T + 2).into();
+    v["a"]["P"][0]["pa"] = "NaN".into();
+    assert!(b.actualizar(&v).is_err());
+    responder(&b, CUENTA, Err("red caída".into()));
+    assert!(b.cuenta(false).await.is_err());
+}
+
+#[test]
+fn los_pendientes_del_turno_anterior_ocupan_su_sitio_hasta_que_acaben() {
+    let mut m = motor();
+    let c = cuenta(0.0, 50.0);
+    let o = de_bolsa(
+        (0..25)
+            .map(|i| (format!("A{i:02}USDT"), (0.02, 100.0)))
+            .collect(),
+    );
+    let reglas = o
+        .pesos
+        .keys()
+        .map(|s| (s.clone(), reglas_prueba()))
+        .collect();
+    let mut r = Ronda::nueva(&o, &c, &reglas, 7, 14.0).unwrap();
+    r.contratos = Some(cupo::contratos(1000));
+    r.al_segundo = true;
+    r.mueve(&o.pesos, 700.0, true);
+    m.ronda = Some(r);
+    let turno = |m: &mut Motor, t| {
+        let libros = o.pesos.keys().map(|s| (s.clone(), libro(t)[S])).collect();
+        let salen = m.gestionar(t, &libros, false).unwrap();
+        for p in &salen {
+            assert_eq!(p.metodo, Metodo::Post);
+            m.respuesta(
+                p,
+                Ok(Respuesta::Parte {
+                    llenado: 0.0,
+                    sigue: true,
+                }),
+                t - T,
+            );
+        }
+        salen
+    };
+    let primera = turno(&mut m, T);
+    assert_eq!(primera.len(), 16);
+    assert_eq!(turno(&mut m, T + 1000).len(), 4);
+    assert!(turno(&mut m, T + 2000).is_empty());
+    assert_eq!(m.registro.pendientes.len(), 20);
+    m.respuesta(
+        &primera[0],
+        Ok(Respuesta::Parte {
+            llenado: 0.0,
+            sigue: false,
+        }),
+        2100,
+    );
+    assert_eq!(turno(&mut m, T + 3000).len(), 1);
+    assert_eq!(m.registro.pendientes.len(), 20);
+}
+
+#[test]
+fn las_dos_mesas_comparten_el_bloqueo_pero_no_los_avisos() {
+    let (monedas, bolsa) = Testnet::nueva("simulada", "simulado")
+        .unwrap()
+        .en_dos()
+        .unwrap();
+    let mut v = orden(T, "FILLED", "0.75");
+    let mut m = motor();
+    primero(&mut m);
+    assert!(m.aviso(monedas.prefijo(), &v).is_none());
+    v["o"]["c"] = json!("seis-v1-7");
+    assert!(m.aviso(bolsa.prefijo(), &v).is_none());
+    assert!(m.aviso(monedas.prefijo(), &v).is_some());
+    let bloqueo =
+        json!({"indicators":{"ACCOUNT":[{"isLocked":true,"plannedRecoverTime":T + 1000}]}});
+    oido::abre(&bolsa.estado_api).recibir(Ok(bloqueo.to_string()));
+    assert!(oido::abre(&monedas.estado_api).bloqueada("ETHUSDC", T));
+    assert!(!oido::abre(&monedas.estado_api).bloqueada(S, T + 1000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn en_las_monedas_se_aplica_el_contrato_de_cada_pata_al_aviso_de_cuenta() {
+    let (mut b, _) = Testnet::nueva("simulada", "simulado")
+        .unwrap()
+        .en_dos()
+        .unwrap();
+    let info = json!({"symbols":[{"symbol":"BTCUSDT"},{"symbol":"BTCUSDC"}]});
+    let nombres = contrato::EnUsdc::del_catalogo(&info, true).unwrap();
+    assert_eq!(nombres.interno("BTCUSDC").as_deref(), Some("BTCUSDT"));
+    assert_eq!(nombres.interno("BTCUSDT").as_deref(), Some("BTC~USDT"));
+    assert!(b.en_usdc.set(nombres).is_ok());
+    b.de_bolsa.set(BTreeSet::new()).unwrap();
+    b.respuestas = Some(Mutex::default());
+    b.canal = Some(oido::Canal::default());
+    oido::abre(&b.canal().unwrap().privada).latido();
+    let mut v: Value = serde_json::from_str(&red("0", "1000").unwrap()).unwrap();
+    v["positions"].as_array_mut().unwrap().truncate(1);
+    v["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"asset":"USDC","walletBalance":"100","unrealizedProfit":"0"}));
+    responder(&b, CUENTA, Ok(v.to_string()));
+    b.cuenta(false).await.unwrap();
+    b.actualizar(&json!({"e":"ACCOUNT_UPDATE","T":T,"E":T+1,"a":{"B":[],"P":[
+        {"s":"BTCUSDC","ps":"LONG","pa":"0.25","up":"0"},
+        {"s":"BTCUSDT","ps":"SHORT","pa":"-0.1","up":"0"}]}}))
+        .unwrap();
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(
+        c.posiciones,
+        Mapa::from([(S.into(), 0.25), ("BTC~USDT".into(), -0.1)])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn los_ritmos_anteriores_solo_escuchan_la_senal() {
+    let mut b = plaza();
+    b.canal.as_mut().unwrap().solo_senal = true;
+    for saldo in ["1000", "990"] {
+        responder(&b, CUENTA, red("0", saldo));
+        assert_eq!(
+            b.cuenta(false).await.unwrap().patrimonio,
+            saldo.parse::<f64>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn peso_del_minuto_con_ambas_mesas_y_repasos() {
+    let get = |ruta| {
+        Peticion::privada(Metodo::Get, ruta, String::new())
+            .unwrap()
+            .coste
+            .peso
+    };
+    let controles =
+        Peticion::publica(Dato::Hora).coste.peso + Peticion::publica(Dato::Catalogo).coste.peso;
+    let renovacion = Peticion::sesion(Metodo::Put).coste.peso;
+    let ordenes = |metodo| {
+        Peticion::privada(metodo, ORDEN, String::new())
+            .unwrap()
+            .coste
+    };
+    for metodo in [Metodo::Post, Metodo::Put] {
+        assert_eq!((ordenes(metodo).peso, ordenes(metodo).ordenes), (0, 1));
+    }
+    let peso = 2 * (controles + renovacion + 2 * get(CUENTA))
+        + get(ESTADO_API)
+        + 2 * (25 + 80) * get(ORDEN);
+    assert_eq!(peso, 246);
+    assert!(peso + 25 * 10 * ordenes(Metodo::Delete).peso < 600);
+}

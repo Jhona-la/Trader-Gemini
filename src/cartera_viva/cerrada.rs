@@ -254,7 +254,11 @@ impl Vivo {
             Regla::Cerrada(_) => cupo::CERRADA,
             Regla::Abierta(..) => cupo::contratos(self.ajustes.cada_semana),
         };
-        self.ajustes.contratos.unwrap_or(siempre)
+        let n = self.ajustes.contratos.unwrap_or(siempre);
+        match self.cada() {
+            1_000 => n.min(siempre),
+            _ => n,
+        }
     }
 
     /// ¿Se decide con la bolsa abierta? Entonces hace falta mirar más cosas.
