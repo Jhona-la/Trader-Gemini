@@ -14,7 +14,8 @@
 //! Sólo borra dos cosas, y siempre con una línea antes y otra después en BARRIDO.jsonl:
 //! las piezas intermedias de una carpeta de cargo (la que lleva CACHEDIR.TAG; los programas
 //! ya compilados se quedan) y los archivos de una carpeta de temporales. Nunca enlaces,
-//! `.git`, fotos, vídeos ni documentos, ni nada tocado hace menos de lo que diga la regla.
+//! `.git`, cintas, fotos, vídeos ni documentos, ni nada tocado hace menos de lo que diga la regla. Si algo de `salvo` no
+//! está, no borra: una errata ahí dejaría sin guardar justo lo que se quería guardar.
 
 #[macro_use]
 #[path = "../sin_ventana.rs"]
@@ -41,10 +42,11 @@ const CADA: Duration = Duration::from_secs(600);
 const FIRMA_CACHE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 /// Lo que cargo rehace solo. Los .exe quedan en target/<perfil>/, fuera de estas carpetas.
 const REHACIBLE: [&str; 5] = ["deps", "build", "incremental", ".fingerprint", "doc"];
-const PROTEGIDOS: [&str; 28] = [
+const PROTEGIDOS: [&str; 31] = [
     "jpg", "jpeg", "png", "gif", "webp", "heic", "bmp", "tif", "tiff", "raw", "psd", "mp4", "mov",
     "mkv", "avi", "webm", "doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx", "pdf", "odt", "ods",
-    "odp", "rtf",
+    "odp", "rtf", // Las cintas, estén donde estén
+    "tgll", "tgll2", "gz",
 ];
 /// Por debajo de esto no merece la pena tocar una carpeta de cargo.
 const CACHE_MINIMA: u64 = 50 << 20;
@@ -718,7 +720,9 @@ fn lo_que_sobra(r: &Reglas, ahora: u64) -> Vec<Sobra> {
     let mut v = Vec::new();
     for regla in &r.reglas {
         for d in &regla.donde {
-            sobra_en(d, regla, ahora, &mut v);
+            if !fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink()) {
+                sobra_en(d, regla, ahora, &mut v);
+            }
         }
     }
     v.sort_by_key(|s| std::cmp::Reverse(s.suma.bytes));
@@ -741,6 +745,12 @@ fn escrito_en(p: &Path) -> u64 {
 
 /// Borra hasta que haya `meta` libres. Devuelve lo que ha quitado.
 fn barre(r: &Reglas, sobra: &[Sobra], meta: u64) -> io::Result<u64> {
+    let mut salvo = r.reglas.iter().flat_map(|x| &x.salvo);
+    if let Some(falta) = salvo.find(|s| !Path::new(s).exists()) {
+        return Err(error(format!(
+            "no está {falta}, que había que salvar: no se barre"
+        )));
+    }
     let libro = r.carpeta.join("BARRIDO.jsonl");
     let mut quitado = 0;
     for s in sobra {
@@ -1056,16 +1066,22 @@ impl Vigia<'_> {
     }
 }
 
-fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
-    let cerrojo = File::options()
+/// Uno solo por carpeta, vigile o barra. `None` si ya hay otro.
+fn cerrojo(carpeta: &Path) -> io::Result<Option<File>> {
+    let f = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(r.carpeta.join("cuida_disco.lock"))?;
-    if let Err(fs::TryLockError::WouldBlock) = cerrojo.try_lock() {
+        .open(carpeta.join("cuida_disco.lock"))?;
+    let otro = matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock));
+    Ok((!otro).then_some(f))
+}
+
+fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
+    let Some(_uno) = cerrojo(&r.carpeta)? else {
         eprintln!("ya hay otro vigilando {}: este sale", r.carpeta.display());
         return Ok(());
-    }
+    };
     if let Some(m) = modo {
         let i = m.aplicar();
         i.errores.iter().for_each(|e| eprintln!("AVISO: {e}"));
@@ -1184,6 +1200,7 @@ fn barrer(r: &Reglas, de_verdad: bool) -> io::Result<()> {
     }
     println!("{} cosas, {} GB que se pueden rehacer.", v.len(), gb(total));
     if de_verdad {
+        let _uno = cerrojo(&r.carpeta)?.ok_or_else(|| error("hay otro en marcha: no se barre"))?;
         let antes = libre(&r.carpeta)?.0;
         barre(r, &v, u64::MAX)?;
         println!(

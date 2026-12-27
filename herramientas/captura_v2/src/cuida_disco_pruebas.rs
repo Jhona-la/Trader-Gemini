@@ -72,6 +72,7 @@ fn json_reglas(c: &Carpeta) -> Value {
 fn reglas(c: &Carpeta) -> Reglas {
     let r = Reglas::de(&json_reglas(c)).unwrap();
     fs::create_dir_all(&r.carpeta).unwrap();
+    fs::create_dir_all(c.0.join("bueno/target")).unwrap();
     r
 }
 
@@ -395,12 +396,43 @@ fn hay_cosas_que_no_toca_nunca() {
     c.pon("estudios/tmp/de_ahora.bin", MIB, 3);
     c.pon("estudios/tmp/foto.JPG", MIB, 900);
     c.pon("estudios/tmp/informe.docx", MIB, 900);
+    c.pon("estudios/tmp/hour-1795042800000-0001.tgll2", MIB, 900);
+    c.pon("estudios/tmp/hour-1795042800000-0002.jsonl.gz", MIB, 900);
     c.pon("estudios/tmp/.git/objeto", MIB, 900);
     c.pon("estudios/datos/viejo.npy", MIB, 900);
     #[cfg(unix)]
     std::os::unix::fs::symlink(c.0.join("estudios/datos"), c.0.join("estudios/tmp/enlace"))
         .unwrap();
     assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
+    // Tampoco si la carpeta que se manda barrer es ella misma un enlace.
+    #[cfg(unix)]
+    {
+        let mut r = r;
+        std::os::unix::fs::symlink(c.0.join("estudios/datos"), c.0.join("otra_tmp")).unwrap();
+        r.reglas[1].donde = vec![c.0.join("otra_tmp")];
+        assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
+    }
+}
+
+/// El caso que debe fallar: una errata en `salvo`, y se borra lo que había que salvar.
+#[test]
+fn si_falta_lo_que_habia_que_salvar_o_hay_otro_no_barre() {
+    let c = Carpeta::nueva("salvo");
+    let mut r = reglas(&c);
+    let x = c.pon("estudios/tmp/x", MIB, 99);
+    let otro = cerrojo(&r.carpeta).unwrap();
+    assert!(otro.is_some() && cerrojo(&r.carpeta).unwrap().is_none());
+    assert!(barrer(&r, true).is_err() && x.exists());
+    drop(otro);
+    r.reglas[0].salvo = vec![clave(&c.0.join("bueno/targe"))];
+    let e = barrer(&r, true).unwrap_err().to_string();
+    assert!(
+        e.contains("bueno/targe, que había que salvar") && x.exists(),
+        "{e}"
+    );
+    r.reglas[0].salvo.clear();
+    barrer(&r, true).unwrap();
+    assert!(!x.exists());
 }
 
 #[test]
