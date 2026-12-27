@@ -206,6 +206,29 @@ fn salto_de_unidad_en_el_ultimo_minuto() {
     assert_eq!(notas, [Nota::Fuera, Nota::NoSeSabe, Nota::Fuera]);
 }
 
+/// El caso que debe fallar: que una división de acciones confirmada cuente para los demás al mirar precio a precio, y no al
+/// mirar cada minuto. Lo vio el revisor de GitHub.
+#[test]
+fn una_division_de_acciones_tampoco_cuenta_precio_a_precio() {
+    let van = minutos(T);
+    for (hace, veces) in [(30, 1.5), (30, 1.4), (400, 1.6), (12, 1.0 / 1.5)] {
+        let mut m = quietos(van);
+        let uno = &mut m[0];
+        for x in [&mut uno.precio, &mut uno.indice] {
+            x[van - hace..].iter_mut().for_each(|x| *x *= veces);
+        }
+        let mut d = sueltos();
+        d.filtro[N] = -1.0;
+        for j in [0, 1] {
+            let notas = ida_y_vuelta(&d, &m, &aprendido(28), 0, j, [0.01, 0.01, 2.0]);
+            assert_eq!(notas[0], notas[2]);
+            // Del que se divide no se sabe nada, y los demás siguen
+            let sabe = notas.iter().any(|n| matches!(n, Nota::Puntos(_)));
+            assert_eq!(sabe, j == 1, "{hace} {veces} {notas:?}");
+        }
+    }
+}
+
 #[test]
 fn noticia_justo_ahora() {
     // Rojo sin `noticia = Some(0);` en cambia.

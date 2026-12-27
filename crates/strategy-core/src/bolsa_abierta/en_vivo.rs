@@ -20,6 +20,7 @@ struct Parcial {
     agitado: f64,
     ultimos: f64,
     salto: Option<usize>,
+    fraccion: Fraccion,
     noticia: Option<usize>,
     hora: f64,
     sale: f64,
@@ -127,6 +128,7 @@ impl<'a> EnVivo<'a> {
                 agitado: mide(&z),
                 ultimos: mide(&z[CERCA - 5..]),
                 salto,
+                fraccion: v.fraccion.con(anteriores, &m.indice[..ULTIMO]),
                 noticia,
                 hora,
                 sale: cuanto(v.hora[ULTIMO]),
@@ -147,7 +149,8 @@ impl<'a> EnVivo<'a> {
         let salta = cambia(f.precio, &[precio], true, &mut p);
         let salta_indice = cambia(f.indice, &[indice], false, &mut a);
         let (p, a) = (p[0], a[0]);
-        let mut salto = f.salto;
+        let dividida = f.fraccion.con(&[precio], &[indice]).hace;
+        let mut salto = f.salto.into_iter().chain(dividida).min();
         if salta.is_some() || salta_indice.is_some() {
             salto = Some(0);
         }
@@ -175,6 +178,10 @@ impl<'a> EnVivo<'a> {
         }
         let k = f.puesto;
         self.ultimos[k] = (f.ultimos + z.abs()) / 5.0;
+        // Lo que se mueve una acción al dividirse no es de los demás
+        if dividida.is_some() {
+            (m, self.ultimos[k]) = ([0.0; JUNTAS], 0.0);
+        }
         // Se sustituye el producto, sin sumar diferencias a un total que arrastraría redondeos.
         let n = self.ultimos.len();
         for (fila, peso) in self.aportes.chunks_exact_mut(n).zip(&f.columna) {
