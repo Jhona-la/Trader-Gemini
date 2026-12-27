@@ -426,6 +426,24 @@ impl Grabada {
         }
     }
     async fn reproduce<T>(&self, tarea: impl Future<Output = T>) -> T {
+        self.reproduce_con(tarea, |hora| {
+            use std::io::Read;
+            let ruta = self.carpeta.join(format!("indice/{hora}.bin"));
+            let mut datos = vec![0; self.propias * 4];
+            std::fs::File::open(ruta)
+                .ok()?
+                .read_exact(&mut datos)
+                .ok()?;
+            Some(numeros(&datos, f32::from_le_bytes))
+        })
+        .await
+    }
+
+    async fn reproduce_con<T>(
+        &self,
+        tarea: impl Future<Output = T>,
+        primera: impl Fn(u64) -> Option<Vec<f32>>,
+    ) -> T {
         let Some(c) = self.canal() else {
             return tarea.await;
         };
@@ -434,6 +452,7 @@ impl Grabada {
         tokio::select! {
             biased;
             _ = async {
+                let mut adelantada = None;
                 for hora in self.t0 / HORA_MS..u64::MAX / HORA_MS {
                     let inicio = hora * HORA_MS;
                     if inicio + oye > self.ahora() { al(inicio + oye - self.t0).await; }
@@ -465,7 +484,7 @@ impl Grabada {
                             c.foto((m.libros.len() == self.propias).then_some(&m));
                         }
                         let conectado = c.conectado();
-                        if conectado && (!exacto || s == 0) {
+                        if conectado && (!exacto || s == 0) && adelantada != Some(t) {
                             self.reparte(c, xs, t);
                         }
                         while let Some(f) = filas.peek() {
@@ -475,9 +494,13 @@ impl Grabada {
                             if !bien || f[6] > 3 || f[7] != 0 || !conectado { continue; }
                             if ms + oye > self.ahora() { al(ms + oye - self.t0).await; }
                             if f[6] == 3 {
-                                // Con su hora exacta. Los del último segundo van en la foto con la que empieza la hora siguiente
+                                // La foto de 59:59 está al principio del archivo siguiente.
+                                // Sólo abrirlo cuando ya se ha alcanzado el ms del aviso.
                                 if s < 3599 {
                                     self.reparte(c, instante(&indice, s + 1, self.propias).unwrap_or_default(), ms);
+                                } else if let Some(xs) = primera(hora + 1) {
+                                    self.reparte(c, &xs, ms);
+                                    adelantada = Some(t + 1000);
                                 }
                                 continue;
                             }
@@ -1718,6 +1741,61 @@ pub(super) mod pruebas_cola {
         })
         .await;
     }
+    // El marcador de clase 3 entrega los dos índices juntos, nunca al abrir el segundo.
+    #[tokio::test(start_paused = true)]
+    async fn los_indices_esperan_su_milisegundo_y_no_son_tratos() {
+        let mut b = dos(true);
+        let cola = b.estado.get_mut().unwrap().cola.as_mut().unwrap();
+        cola.datos.extend(720u32.to_le_bytes());
+        cola.datos.extend([0, 0, 3, 0]);
+        cola.datos.extend([0; 32]);
+        b.reproduce(async {
+            let c = b.canal().unwrap();
+            let (_, mut rx) = c.sigue_precios(None).unwrap();
+            assert_eq!(rx.recv().await.unwrap().2, 99.);
+            assert_eq!(rx.recv().await.unwrap().4, (98., 101.));
+            hasta(&b, 829).await;
+            assert_eq!(c.mirada().unwrap().indices["X"], 100.);
+            assert!(rx.is_empty());
+            let a = rx.recv().await.unwrap();
+            let otro = rx.recv().await.unwrap();
+            assert_eq!((a.3, otro.3), (101., 200.));
+            assert_eq!(a.0, otro.0);
+            assert!((830..=831).contains(&b.ahora()));
+            assert_eq!(b.al_dia().mejor(0, &b), Some((98., 101.)));
+        })
+        .await;
+    }
+
+    // Sin leer la primera foto de la hora siguiente, el último aviso llega 280 ms tarde.
+    #[tokio::test(start_paused = true)]
+    async fn ultimo_indice_llega_antes_del_cambio_de_hora() {
+        let mut b = dos(true);
+        b.t0 = HORA_MS - 1000;
+        let e = b.estado.get_mut().unwrap();
+        e.segundo = 3599;
+        e.ms = b.t0;
+        let cola = e.cola.as_mut().unwrap();
+        cola.datos.extend(3_599_720u32.to_le_bytes());
+        cola.datos.extend([0, 0, 3, 0]);
+        cola.datos.extend([0; 32]);
+        b.reproduce_con(
+            async {
+                let (m, mut rx) = b.canal().unwrap().sigue_precios(None).unwrap();
+                assert_eq!(m.indices["X"], 100.);
+                let a = rx.recv().await.unwrap();
+                let otro = rx.recv().await.unwrap();
+                assert_eq!((a.3, otro.3), (102., 202.));
+                assert!((3_599_830..=3_599_831).contains(&b.ahora()));
+            },
+            |hora| {
+                assert_eq!(hora, 1);
+                Some(vec![102., 202.])
+            },
+        )
+        .await;
+    }
+
     // Falla al quitar la espera al(ms + oye - self.t0).
     #[tokio::test(start_paused = true)]
     async fn oye_despues() {

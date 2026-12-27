@@ -1,7 +1,7 @@
 //! Una conexión sólo queda libre al consumir el cuerpo. El servidor retiene cada
 //! respuesta hasta que el ensayo ha visto la petición que le corresponde.
 use super::*;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{advance, timeout};
@@ -97,6 +97,7 @@ fn camino<'a>(b: &'a Arc<Testnet>, m: &Motor, estado: &'a Path) -> Camino<'a, Te
         envios: JoinSet::new(),
         tramo: None,
         libros: libro(b.ahora()),
+        lectura: (Instant::now(), b.ahora()),
         precio: None,
         origen: Instant::now(),
     }
@@ -216,6 +217,226 @@ async fn sin_adelantar<F: Future>(f: F) -> F::Output {
     }
 }
 
+// Si se espera una consulta no sale el cierre. Sin las guardas de vuelo hay más de una por clase.
+#[tokio::test(start_paused = true)]
+async fn tres_lecturas_colgadas_no_se_duplican_ni_retrasan_la_salida() {
+    struct Lenta {
+        origen: Instant,
+        pulsos: mpsc::UnboundedSender<()>,
+        visitas: Mutex<[u32; 4]>,
+    }
+    impl Bolsa for Lenta {
+        fn ahora(&self) -> u64 {
+            T + self.origen.elapsed().as_secs() / 16 * PERIODO
+        }
+        async fn revisar_cupo(&self, _: u64) {
+            self.visitas.lock().unwrap()[0] += 1;
+            std::future::pending().await
+        }
+        async fn revisar_marcas(&self) {
+            self.visitas.lock().unwrap()[1] += 1;
+            std::future::pending().await
+        }
+        async fn tramos(&self) -> Resultado<Tablas> {
+            self.visitas.lock().unwrap()[2] += 1;
+            std::future::pending().await
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.pulsos.send(()).unwrap();
+            Ok(cuenta(0.5, INICIO))
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            assert_eq!(p.esperado, Some((Lado::Venta, 0.5)));
+            self.visitas.lock().unwrap()[3] += 1;
+            std::future::pending().await
+        }
+        async fn datos(&self, _: Dato<'_>) -> Resultado<Value> {
+            Ok(Value::Null)
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            Ok(contratos())
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+    }
+    let (pulsos, mut rx) = mpsc::unbounded_channel();
+    let b = Arc::new(Lenta {
+        origen: Instant::now(),
+        pulsos,
+        visitas: Mutex::default(),
+    });
+    let estado = ruta("colgadas");
+    let config = Configuracion {
+        estado: &estado,
+        hasta: Some(T),
+        tope: Some(2.),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    let guion = async {
+        sin_adelantar(rx.recv()).await.unwrap();
+        // El cierre sale sin que pase ni un milisegundo: con algo abierto no se espera a los primeros tramos
+        let sale = async {
+            while b.visitas.lock().unwrap()[3] == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        sin_adelantar(sale).await;
+        for _ in 0..3 {
+            advance(Duration::from_secs(16)).await;
+            sin_adelantar(rx.recv()).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(*b.visitas.lock().unwrap(), [1, 1, 1, 1]);
+    };
+    tokio::select! {
+        r = vigia => panic!("se fue con una posición: {r:?}"),
+        _ = guion => {}
+    }
+}
+
+// Sin esperarlos, el primer reparto salía como con cinco veces. Sin repetir al minuto, un fallo dejaba una hora sin tramos. Sin
+// volver a pedir, los de la hora anterior valían toda la siguiente.
+#[tokio::test(start_paused = true)]
+async fn los_tramos_que_fallan_o_llegan_tarde_se_vuelven_a_pedir() {
+    struct Lenta {
+        origen: Instant,
+        salta: AtomicU64,
+        pulsos: mpsc::UnboundedSender<()>,
+        visitas: AtomicU64,
+        calculos: AtomicU64,
+        suelta: tokio::sync::Notify,
+    }
+    impl Bolsa for Lenta {
+        fn ahora(&self) -> u64 {
+            T + self.origen.elapsed().as_millis() as u64 + self.salta.load(Relaxed)
+        }
+        async fn tramos(&self) -> Resultado<Tablas> {
+            let van = self.visitas.fetch_add(1, Relaxed);
+            if van < 2 {
+                self.suelta.notified().await;
+            }
+            if van == 0 {
+                return Err("503".into());
+            }
+            tramos_simulados([S.to_owned()], 20, 1e9)
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            self.pulsos.send(()).unwrap();
+            Ok(cuenta(0., INICIO))
+        }
+        async fn orden(&self, _: &Pedido) -> Resultado<Respuesta> {
+            unreachable!()
+        }
+        async fn datos(&self, d: Dato<'_>) -> Resultado<Value> {
+            // Sin objetivo ni órdenes, los libros sólo los pide el cálculo
+            self.calculos
+                .fetch_add(u64::from(matches!(d, Dato::Libros)), Relaxed);
+            Ok(Value::Null)
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            Ok(contratos())
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+    }
+    let (pulsos, mut rx) = mpsc::unbounded_channel();
+    let b = Arc::new(Lenta {
+        origen: Instant::now(),
+        salta: AtomicU64::new(0),
+        pulsos,
+        visitas: AtomicU64::new(0),
+        calculos: AtomicU64::new(0),
+        suelta: tokio::sync::Notify::new(),
+    });
+    let estado = ruta("tramos");
+    let config = Configuracion {
+        estado: &estado,
+        tope: Some(2.),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
+    let guion = async {
+        let mut pasan = async |ms: u64, veces: usize| {
+            for _ in 0..veces {
+                advance(Duration::from_millis(ms)).await;
+                // El disco va en otro hilo y no entiende de este reloj
+                let fin = std::time::Instant::now() + Duration::from_millis(2);
+                while std::time::Instant::now() < fin {
+                    tokio::task::yield_now().await;
+                }
+                while rx.try_recv().is_ok() {}
+            }
+            (b.visitas.load(Relaxed), b.calculos.load(Relaxed) > 0)
+        };
+        assert_eq!(pasan(100, 8).await, (1, false));
+        assert_eq!(pasan(100, 30).await, (1, true));
+        b.suelta.notify_one();
+        assert_eq!(pasan(1000, 50).await.0, 1);
+        assert_eq!(pasan(1000, 80).await.0, 2);
+        // Cambia el periodo con la segunda en camino: llega, y se piden los de ahora
+        b.salta.store(PERIODO, Relaxed);
+        assert_eq!(pasan(1000, 65).await.0, 2);
+        b.suelta.notify_one();
+        assert_eq!(pasan(1000, 65).await.0, 3);
+        assert_eq!(pasan(1000, 130).await.0, 3);
+    };
+    tokio::select! {
+        r = vigia => panic!("se fue: {r:?}"),
+        _ = guion => {}
+    }
+}
+
+// Al cruzar de ciclo el segundo motor no puede duplicar una consulta que todavía no contestó.
+#[tokio::test]
+async fn dos_motores_comparten_la_peticion_en_curso() {
+    let (b, mut red) = servidor().await;
+    let (b, mut otra) = b.en_dos().unwrap();
+    otra.local = b.local;
+    otra.origen_utc.store(b.ahora(), Relaxed);
+    let info = json!({"symbols":[{"symbol":"OTRAUSDT"}]});
+    assert!(otra
+        .en_usdc
+        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+        .is_ok());
+    for motor in [&b, &otra] {
+        motor
+            .de_bolsa
+            .set(BTreeSet::from(["OTRAUSDT".into()]))
+            .unwrap();
+    }
+    let t = T + 10_000;
+    let guion = async {
+        let (uno, dos, _) = tokio::join!(biased; b.tramos(), otra.tramos(), async {
+            let p = red.recv().await.unwrap();
+            assert!(p.linea.contains(TRAMOS));
+            let fila = |s: &str| json!({"symbol":s,"brackets":[{"notionalFloor":0,"notionalCap":100.,
+                "initialLeverage":5,"maintMarginRatio":0.01,"cum":0}]});
+            p.responde(json!([fila(S), fila("OTRAUSDT")]));
+        });
+        let (uno, dos) = (uno.unwrap(), dos.unwrap());
+        assert_eq!((uno.len(), dos.len()), (1, 1));
+        assert!(uno.contains_key(S) && dos.contains_key("OTRAUSDT"));
+        tokio::join!(biased; b.revisar_cupo(t), otra.revisar_cupo(t + cupo::CICLO_MS), async {
+            let p = red.recv().await.unwrap();
+            assert!(p.linea.contains(ESTADO_API));
+            p.responde(json!({"indicators":{}}));
+        });
+        assert!(red.try_recv().is_err());
+    };
+    timeout(Duration::from_secs(3), guion).await.unwrap();
+}
+
 // 1. Quitar la línea que marca RED[2] justo antes de envio.send() deja sin tramo de red.
 #[tokio::test(start_paused = true)]
 async fn cinco_momentos_separan_red_y_cola_y_se_vacian_una_vez() {
@@ -301,11 +522,19 @@ async fn dos_tandas_de_dieciseis_usan_las_mismas_dieciseis_conexiones() {
 
 struct Plaza {
     b: Testnet,
+    privado: mpsc::UnboundedSender<oido::Emisor>,
+    posicion: Mutex<f64>,
     pulsos: mpsc::UnboundedSender<Instant>,
     acuses: mpsc::UnboundedSender<()>,
 }
 
 impl Bolsa for Plaza {
+    fn canal(&self) -> Option<&oido::Canal> {
+        self.b.canal()
+    }
+    async fn escuchar(self: Arc<Self>, tx: oido::Emisor) {
+        self.privado.send(tx).unwrap();
+    }
     fn ahora(&self) -> u64 {
         self.b.ahora()
     }
@@ -328,7 +557,7 @@ impl Bolsa for Plaza {
     }
     async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
         self.pulsos.send(Instant::now()).unwrap();
-        Ok(cuenta(0.75, INICIO))
+        Ok(cuenta(*self.posicion.lock().unwrap(), INICIO))
     }
     async fn abiertas(&self) -> Resultado<Abiertas> {
         Ok(Abiertas::new())
@@ -361,15 +590,34 @@ fn venta(id: u64, estado: &str, total: &str, lleno: &str) -> Value {
 }
 
 // 3. Quitar la línea que lanza sólo la reposición,
-// «Ok(lote) if !lote.is_empty() => camino.mandar(...)» de esperar.
+// «if !lote.is_empty() { camino.mandar(...) }» de esperar.
 // El ensayo usa vigilar, la mesa, el gobernador y el adaptador HTTP sin tocar un reloj de pared.
 #[tokio::test(start_paused = true)]
 async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
-    let (b, mut red) = servidor().await;
+    for canal_primero in [None, Some(false), Some(true)] {
+        doble_acuse(canal_primero).await;
+    }
+}
+
+// Sin olvidar el identificador terminal en aviso o respuesta, no sale exactamente una reposición.
+async fn doble_acuse(canal_primero: Option<bool>) {
+    let (mut b, mut red) = servidor().await;
+    b.canal = canal_primero.map(|_| oido::Canal::default());
+    let (privado, mut escucha) = mpsc::unbounded_channel();
     let (pulsos, mut vueltas) = mpsc::unbounded_channel();
     let (acuses, mut termina) = mpsc::unbounded_channel();
-    let b = Arc::new(Plaza { b, pulsos, acuses });
-    let estado = ruta("reponer");
+    let b = Arc::new(Plaza {
+        b,
+        pulsos,
+        acuses,
+        privado,
+        posicion: Mutex::new(0.75),
+    });
+    let estado = ruta(match canal_primero {
+        None => "reponer",
+        Some(true) => "primero-canal",
+        Some(false) => "primero-http",
+    });
     let config = Configuracion {
         estado: &estado,
         alto: &estado.with_extension("alto"),
@@ -378,7 +626,7 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         referencia: Some((dia_utc(T), INICIO)),
         ..Default::default()
     };
-    let vigia = vigilar(b, Arc::new(seis_nulo()), motor().registro, config);
+    let vigia = vigilar(b.clone(), Arc::new(seis_nulo()), motor().registro, config);
     let guion = async {
         sin_adelantar(vueltas.recv()).await.unwrap();
         advance(Duration::from_secs(1)).await;
@@ -404,9 +652,34 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         assert!(quitar.linea.starts_with("DELETE "));
         advance(Duration::from_millis(5)).await;
         assert_eq!(pulso.elapsed(), Duration::from_millis(5));
-        quitar.responde(venta(id, "CANCELED", "0.75", "0.15"));
-        sin_adelantar(termina.recv()).await.unwrap();
-        let nueva = sin_adelantar(red.recv()).await.unwrap();
+        let tx = if canal_primero.is_some() {
+            Some(sin_adelantar(escucha.recv()).await.unwrap())
+        } else {
+            None
+        };
+        let aviso = json!({"e":"ORDER_TRADE_UPDATE", "T":T+24_005, "E":T+24_006,
+            "o":{"s":S,"c":format!("{PREFIJO}{id}"),"i":12,"S":"SELL","q":"0.75",
+            "z":"0.15","X":"CANCELED","ps":"LONG"}});
+        if canal_primero.is_some() {
+            *b.posicion.lock().unwrap() = 0.60;
+        }
+        let acuse = venta(id, "CANCELED", "0.75", "0.15");
+        // Se entrega la segunda copia cuando la primera ya llevó el nuevo POST al cable.
+        let nueva = if canal_primero == Some(true) {
+            tx.unwrap().send(aviso).await.unwrap();
+            let nueva = sin_adelantar(red.recv()).await.unwrap();
+            quitar.responde(acuse);
+            sin_adelantar(termina.recv()).await.unwrap();
+            nueva
+        } else {
+            quitar.responde(acuse);
+            sin_adelantar(termina.recv()).await.unwrap();
+            let nueva = sin_adelantar(red.recv()).await.unwrap();
+            if let Some(tx) = tx {
+                tx.send(aviso).await.unwrap();
+            }
+            nueva
+        };
         assert!(pulso.elapsed() < Duration::from_millis(20));
         assert!(
             vueltas.try_recv().is_err(),
@@ -434,6 +707,102 @@ async fn cancelada_a_los_cinco_ms_se_repone_antes_de_veinte_una_sola_vez() {
         r=vigia=>panic!("vigilar terminó antes del ensayo: {r:?}"),
         _=guion=>{}
     }
+}
+
+// Sin caducidad para el cierre LIMIT, una reposición dormida cotiza con más de cinco segundos.
+#[test]
+fn caduca_el_precio_del_cierre_pero_no_la_salida_a_mercado() {
+    let limite = Pedido::de_mesa(
+        S,
+        Mandato::Poner {
+            moneda: 0,
+            id: 7,
+            lado: Lado::Venta,
+            cantidad: 0.5,
+            precio: 101.,
+            solo_reduce: true,
+        },
+        Some(reglas_prueba()),
+    )
+    .unwrap();
+    let dato = Some(libro(T)[S]);
+    assert!(limite.puede_salir(T + 4000, T + 5000, dato));
+    assert!(!limite.puede_salir(T + 4000, T + 5001, dato));
+    assert!(Pedido::cierre(S, 0.5, 8, None)
+        .unwrap()
+        .puede_salir(T, T + 5001, None));
+}
+
+// Si un límite viejo inicia la calma de una orden real, el cierre fresco de un ms después no sale.
+#[test]
+fn una_salida_retenida_localmente_no_empieza_la_calma() {
+    let mut m = motor();
+    let c = cuenta(0.75, INICIO);
+    let o = de_bolsa(Mapa::new());
+    let p = paso(&mut m, T, &c, Some(&o)).remove(0);
+    assert!(p.no_abre() && p.precio.is_some());
+    m.respuesta(&p, Ok(Respuesta::SinTurno), 1);
+    assert_eq!(paso(&mut m, T + 1, &c, Some(&o)).len(), 1);
+}
+
+// Sin el control justo antes de enviar, una petición ya preparada sale pasada de hora.
+#[tokio::test(start_paused = true)]
+async fn un_nanosegundo_pasado_el_limite_impide_el_envio_http() {
+    let (b, mut red) = servidor().await;
+    let p = primero(&mut motor());
+    let vence = Instant::now();
+    advance(Duration::from_nanos(1)).await;
+    tokio::select! {
+        r = VENCE_LIBRO.scope(vence, b.orden(&p)) => assert_eq!(r, Ok(Respuesta::SinTurno)),
+        _ = red.recv() => panic!("la cotización ya había caducado"),
+    }
+}
+
+// Sin volver a mirar ALTO tras guardar, o sin el reloj monotónico, el POST llega a la red.
+#[tokio::test(start_paused = true)]
+async fn el_disco_no_prolonga_el_libro_ni_el_permiso_de_abrir() {
+    for alto in [false, true] {
+        let (b, mut red) = servidor().await;
+        let b = Arc::new(b);
+        let estado = ruta(if alto {
+            "alto-al-guardar"
+        } else {
+            "reloj-corregido"
+        });
+        let mut m = motor();
+        let mut c = camino(&b, &m, &estado);
+        let alta = primero(&mut m);
+        let t = b.ahora();
+        if alto {
+            c.config.alto = &estado; // aparece justo cuando se escribe el diario
+        } else {
+            advance(Duration::from_secs(5) + Duration::from_nanos(1)).await;
+            b.origen_utc.fetch_sub(5000, Relaxed);
+            assert_eq!(b.ahora(), t);
+        }
+        c.mandar(&mut m, vec![alta], t).await;
+        tokio::select! {
+            r = c.envios.join_next() => {
+                let (p, respuesta, _) = r.unwrap().unwrap();
+                assert_eq!(respuesta, Ok(Respuesta::SinTurno));
+                m.respuesta(&p, respuesta, 6000);
+                assert!(m.registro.pendientes.is_empty());
+            }
+            _ = red.recv() => panic!("alta fuera de plazo"),
+        }
+    }
+}
+
+// Sin separar notional de las cantidades, se pierde la posición que se quería cerrar.
+#[test]
+fn sin_marca_en_v3_se_conserva_la_cantidad_de_salida() {
+    let mut c = cuenta(-0.5, 50.);
+    let datos = json!({"totalMaintMargin":"1","totalInitialMargin":"10","positions":[
+        {"symbol":S,"positionAmt":"-0.5","initialMargin":"10"}]});
+    c.margenes(&datos, true).unwrap();
+    assert!(!c.marcas.contains_key(S));
+    let cierre = paso(&mut motor(), T, &c, None);
+    assert_eq!(cierre[0].esperado, Some((Lado::Compra, 0.5)));
 }
 
 // 4. Quitar «cuenta.techos = techos» pierde el límite del contrato sin posición.
@@ -709,4 +1078,18 @@ fn las_que_contestan_juntas_se_reponen_con_una_escritura() {
             3
         );
     });
+}
+
+// Sin mirar `resueltas`, la cuenta leída antes del llenado manda un segundo cierre.
+#[test]
+fn al_liquidar_no_se_cierra_dos_veces_lo_que_acaba_de_cerrarse() {
+    let mut m = motor();
+    m.registro.diario.liquidando = true;
+    let (c, reglas, mut salida) = (cuenta(0.5, INICIO), contratos(), vec![]);
+    m.resueltas.insert(7, S.into());
+    m.liquidar(T, &c, &reglas, &mut salida).unwrap();
+    assert!(salida.is_empty());
+    m.resueltas.clear();
+    m.liquidar(T + 1, &c, &reglas, &mut salida).unwrap();
+    assert_eq!(salida.len(), 1);
 }

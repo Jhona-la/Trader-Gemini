@@ -5,6 +5,8 @@ const ALGO: &str = "/fapi/v1/algoOrder";
 const RELOJ: &str = "/fapi/v1/countdownCancelAll";
 /// Ya hay otra parada de la posición entera en ese lado.
 const YA_HAY_UNA: i64 = -4130;
+/// No se quita el temporizador: no se sabe qué órdenes hay, o queda alguna suya. Mirarlo pesa 40: se repite al minuto.
+const QUEDAN: &str = "quedan órdenes";
 
 /// Un no de Binance también es una respuesta, y quien pidió mira el código. Un 5xx no dice qué ha pasado, igual que un -1000:
 /// se pregunta antes de repetir, y como ha llegado y pesa, no se insiste tan deprisa como sin conexión.
@@ -28,6 +30,9 @@ pub(super) struct Seguro {
     // Precio con signo y última confirmación. Cero obliga a consultar antes de repetir.
     pub(super) vivas: Mapa<(f64, u64)>,
     renovar: u64,
+    // Queda en el diario desde el envío hasta que se conoce su resultado.
+    #[serde(default)]
+    consultar_reloj: bool,
     #[serde(skip)]
     intento: u64,
     #[serde(skip)]
@@ -100,6 +105,10 @@ impl Motor {
         let seguros = &mut self.registro.diario.seguros;
         for a in seguros.values_mut() {
             a.vivas.values_mut().for_each(|v| v.1 = 0);
+            // Se paró sin saber si el temporizador se renovó: se mira ya, no cuando tocaba el siguiente
+            if a.consultar_reloj {
+                a.renovar = a.renovar.min(b.ahora());
+            }
         }
         for (s, id, x) in oido::abre(m).iter().filter_map(leer) {
             let a = seguros.entry(s.into()).or_default();
@@ -137,7 +146,9 @@ impl Motor {
             a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
             if let Some(orden) = a.siguiente(s, t, c, reglas) {
                 if orden.0 == Post {
-                    oido::abre(&self.comun).cupo.puesta(s, true);
+                    let mut comun = oido::abre(&self.comun);
+                    comun.cupo.puesta(s, true);
+                    comun.cupo.vivas[self.indice].insert(s.clone());
                 }
                 a.intento = u64::MAX;
                 self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
@@ -154,6 +165,11 @@ impl Motor {
         for s in r.pendientes.values() {
             seguros.entry(s.clone()).or_default();
         }
+        // El temporizador no tiene id de orden. Renovarlo se repite sin más: nunca quita nada. Para quitarlo tras un silencio
+        // se mira antes que no queden órdenes, una sola vez por tanda. Sólo un acuse de cero confirma que se quitó.
+        use futures_util::FutureExt;
+        let bolsa = Arc::clone(b);
+        let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
         let toca = |a: &Seguro| t >= a.proximo || fin && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
@@ -162,10 +178,20 @@ impl Motor {
                 (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
                 _ => continue,
             };
+            let consultar = ms == 0 && a.consultar_reloj;
+            a.consultar_reloj = !fin;
             (a.proximo, a.renovar) = (u64::MAX, if fin { 0 } else { t + 45_000 });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
-            let orden = (Post, String::new(), q);
-            self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
+            let (b, s, lista) = (b.clone(), s.clone(), lista.clone());
+            self.auxiliares.spawn(async move {
+                if consultar {
+                    let ninguna = |vivas: Arc<Abiertas>| !vivas.values().any(|x| x == &s);
+                    if !lista.await.is_ok_and(ninguna) {
+                        return (s, String::new(), Post, QUEDAN.into());
+                    }
+                }
+                enviar(b, s, (Post, String::new(), q)).await
+            });
         }
     }
     pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
@@ -182,11 +208,17 @@ impl Motor {
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
             let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
             if puesto || a.renovar == 0 {
+                a.consultar_reloj = false;
                 return;
             }
+            a.consultar_reloj = no.is_none_or(|c| DUDOSOS.contains(&c));
             // Cada uno pesa 10: insistir más tras un no, con todos los contratos a la vez, dejaría sin leer la cuenta. Aún
             // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva.
-            let espera = if no.is_some() { 30_000 } else { 10_000 };
+            let espera = match no {
+                _ if v == QUEDAN => MINUTO_MS,
+                Some(_) => 30_000,
+                None => 10_000,
+            };
             (a.proximo, a.renovar) = (t + espera, t + espera);
             una_vez(format!("BOLSA {s} sin temporizador, se reintenta: {no:?}"));
         } else if let (Post, Some(codigo)) = (m, no.filter(|c| !DUDOSOS.contains(c))) {
@@ -197,9 +229,11 @@ impl Motor {
             a.intento = t + minutos * MINUTO_MS;
             a.hasta = a.hasta.max(a.intento);
             // Si el ciclo acaba de cambiar, puede ser del anterior: mejor contar una de más.
-            oido::abre(&self.comun)
-                .cupo
-                .no_cuenta(&s, t.saturating_sub(5_000));
+            let mut comun = oido::abre(&self.comun);
+            comun.cupo.no_cuenta(&s, t.saturating_sub(5_000));
+            if a.vivas.is_empty() && !self.registro.pendientes.values().any(|k| k == &s) {
+                comun.cupo.retirar(self.indice, &s);
+            }
             una_vez(format!("BOLSA {s} sin parada, Binance dice {codigo}"));
         } else {
             a.intento = 0;
@@ -209,6 +243,9 @@ impl Motor {
             let fin = acuse.is_some() && terminales.contains(&estado);
             if quitada || m == Get && v["code"] == -2013 || fin {
                 a.vivas.remove(&id);
+                if a.vivas.is_empty() && !self.registro.pendientes.values().any(|k| k == &s) {
+                    oido::abre(&self.comun).cupo.retirar(self.indice, &s);
+                }
                 if let Some(h) = v["triggerTime"].as_u64().filter(|h| fin && *h > 0) {
                     a.hasta = h.saturating_add(HORA_MS);
                     println!("BOLSA PARADA {s} {h}, sin abrir una hora");

@@ -1421,8 +1421,15 @@ mod pruebas {
     async fn con_poca_prevision_lo_que_se_lleva_se_queda() {
         let cuatro = nombre(4);
         let reglas = cerrada::catalogo(&info()).unwrap();
-        let sesion = [T - 10 * HORA_MS, T + 100 * MINUTO_MS];
-        for (propio, lleva) in [(1e-3, 2.0), (1e-3, -2.0), (-1e-3, 2.0), (-1e-3, -2.0)] {
+        let fin = T + HORA_MS + MINUTO_MS + 300;
+        let desde = |cerro| (precio(4, fin) / precio(4, cerro + 6 * MINUTO_MS)).ln();
+        let mas = |a: &u64, b: &u64| desde(*a).abs().total_cmp(&desde(*b).abs());
+        let cerro = (8..=20).map(|h| T - h * HORA_MS).max_by(mas).unwrap();
+        let sesion = [cerro, fin + 30 * MINUTO_MS];
+        for (propio, lleva) in [1e-3, -1e-3, 2.0, -2.0]
+            .into_iter()
+            .flat_map(|x| [(x, 2.0), (x, -2.0)])
+        {
             let v = json!({ &cuatro: {"propio": propio, "antes": 120, "sesiones": [sesion]} });
             let ajustes = Ajustes {
                 veces: 14.0,
@@ -1431,20 +1438,31 @@ mod pruebas {
                 ..con_semana()
             };
             assert!(ajustes.aperturas.is_some());
-            let b = Feria::nueva(T + 300);
+            let b = Feria::nueva(T);
             let mut cuenta = de_sobra();
             cuenta.posiciones.insert(cuatro.clone(), lleva);
             let mut memoria = Memoria::default();
-            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria);
-            let mut o = o.await.unwrap();
-            for minutos in [1, 90] {
-                b.pasa(minutos);
+            // Se ve al empezar y otra vez cuando ya hace una hora
+            for hora in [T, T + HORA_MS] {
+                b.ahora.store(hora + 300, Ordering::Relaxed);
+                let o = calcular(&b, &reglas, hora - HORA_MS, &ajustes, &cuenta, &mut memoria);
+                let mut o = o.await.unwrap();
+                b.pasa(1);
                 let mirada = Mirada::pide(&b, true).await.unwrap();
                 o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+                assert_eq!(o.vivo.as_ref().unwrap().mirado, b.ahora());
                 let hay = lleva * precio(4, b.ahora()) / 14e5;
-                let pesa = o.pesos[&cuatro].0;
-                let caso = format!("{propio} {lleva} {minutos}: {pesa} {hay}");
-                assert!((pesa / hay - 1.0).abs() < 1e-3, "{caso}");
+                let (pesa, espera) = (o.pesos[&cuatro].0, propio * desde(cerro) * 1e4);
+                let caso = format!("{propio} {lleva} {hora}: {pesa} {hay}");
+                if hora == T {
+                    continue;
+                }
+                assert!(espera.abs() < 1.0 || espera.abs() > 40.0, "{espera}");
+                match espera.abs() > 40.0 {
+                    true if espera * lleva < 0.0 => assert_eq!(pesa, 0.0, "{caso}"),
+                    true => assert!(pesa / hay >= 1.0 - 1e-3, "{caso}"),
+                    false => assert!((pesa / hay - 1.0).abs() < 1e-3, "{caso}"),
+                }
             }
         }
     }

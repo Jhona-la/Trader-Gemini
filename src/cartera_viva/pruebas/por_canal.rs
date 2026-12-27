@@ -206,6 +206,53 @@ fn el_aviso_de_retirada_solo_libera_la_linea_una_vez() {
         .is_empty());
 }
 
+// Sin conservar la parada al quitar la normal, desaparece un contrato del recuento de N.
+#[test]
+fn una_parada_sola_sigue_ocupando_su_contrato() {
+    let (mut m, _) = dos_motores(Some(1.0));
+    let alta = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+    m.protege = true;
+    m.registro
+        .diario
+        .seguros
+        .entry(S.into())
+        .or_default()
+        .vivas
+        .insert("s".into(), (90., T));
+    m.respuesta(&alta, acuse(&alta, "CANCELED", 100., 0.2, 0.), 1);
+    assert!(oido::abre(&m.comun).cupo.vivas[0].contains(S));
+    m.registro.diario.seguros.clear();
+    m.gestionar(T + 1, &libro(T), true, None).unwrap();
+    assert!(!oido::abre(&m.comun).cupo.vivas[0].contains(S));
+}
+
+// Sin el paso libre de la salida al cambiar el precio, con 60 contratos la venta queda atrás.
+#[test]
+fn el_cupo_comun_no_congela_el_precio_de_un_cierre() {
+    let (mut a, _) = dos_motores(Some(1.0));
+    let c = cuenta(0.5, 50.);
+    let p = decidir_en(&mut a, T, &c, &[(S, 0.)]).remove(0);
+    a.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.,
+            sigue: true,
+        }),
+        1,
+    );
+    let r = a.ronda.as_mut().unwrap();
+    r.contratos = Some(60);
+    r.mesa.habilitar_movimientos();
+    r.mesa.quiero(0, 0.);
+    let mut libros = libro(T + 6100);
+    libros.get_mut(S).unwrap().venta = 100.5;
+    let p = unico(
+        a.gestionar(T + 6100, &libros, false, None).unwrap(),
+        Metodo::Put,
+    );
+    assert!(p.no_abre());
+}
+
 fn plaza() -> Testnet {
     plaza_con_catalogo(json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"}]}))
 }
@@ -726,6 +773,102 @@ fn peso_del_minuto_con_ambas_mesas_y_repasos() {
     assert!(peso + 25 * 10 * ordenes(Metodo::Delete).peso < 600);
 }
 
+// Al adoptar una orden de importe desconocido, la foto previa deja de servir en ese mismo instante.
+#[test]
+fn la_orden_heredada_inmoviliza_hasta_conciliar_y_releer() {
+    let (mut a, mut b) = dos_motores(Some(1.0));
+    let c = cuenta(0., 50.);
+    let vivas = Abiertas::from([(7, S.into())]);
+    a.confirmar(&vivas, T).unwrap();
+    let pide = |b: &mut Motor, t| decidir_en(b, t, &c, &[("B", 0.5)]);
+    assert!(pide(&mut b, T).is_empty());
+    let bytes = serde_json::to_vec(&a.registro).unwrap();
+    let mut nuevo = Motor::nuevo(serde_json::from_slice(&bytes).unwrap(), T + 1);
+    nuevo.comun = a.comun.clone();
+    nuevo.contrastar_cuenta = false;
+    let lee = unico(nuevo.programar(T + 2, vec![], true), Metodo::Get);
+    nuevo.respuesta(&lee, acuse(&lee, "PARTIALLY_FILLED", 100., 0.5, 0.15), 3);
+    let cancelar = unico(nuevo.programar(T + 4, vec![], true), Metodo::Delete);
+    nuevo.respuesta(&cancelar, acuse(&cancelar, "CANCELED", 100., 0.5, 0.15), 5);
+    assert!(nuevo.contrastar_cuenta && pide(&mut b, T + 6).is_empty());
+    nuevo.contrastar_cuenta = false;
+    decidir_en(&mut nuevo, T + 7, &cuenta(0.15, 50.), &[(S, 0.15)]);
+    assert_eq!(pide(&mut b, T + 8)[0].esperado, Some((Lado::Compra, 0.35)));
+}
+
+// Sin distinguir la adoptada, su cancelación libera la reserva de la primera en el mismo contrato.
+#[test]
+fn dos_ids_no_comparten_la_propiedad_de_una_reserva() {
+    let (mut a, mut b) = dos_motores(Some(1.));
+    let c = cuenta(0., 50.);
+    let p = decidir_en(&mut a, T, &c, &[(S, 0.5)]).remove(0);
+    a.respuesta(&p, acuse(&p, "NEW", 100., 0.5, 0.), 1);
+    a.confirmar(&Abiertas::from([(7, S.into()), (8, S.into())]), T + 2)
+        .unwrap();
+    a.olvidar(8);
+    assert_eq!(oido::abre(&a.comun).reservas[S], (0., 0.5));
+    a.contrastar_cuenta = false;
+    let cancelar = paso(&mut a, T + 3, &c, None);
+    assert_eq!(cancelar.len(), 1);
+    assert!(decidir_en(&mut b, T + 4, &c, &[("B", 0.5)]).is_empty());
+    a.respuesta(
+        &cancelar[0],
+        acuse(&cancelar[0], "CANCELED", 100., 0.5, 0.),
+        5,
+    );
+    assert!(oido::abre(&a.comun).reservas.is_empty());
+}
+
+// Si se resuelven dudas nacidas después de pedir openOrders, el 8 queda libre sin contrastarlo.
+#[test]
+fn la_lista_solo_resuelve_las_dudas_que_ya_existian() {
+    let mut m = motor();
+    m.confirmar(&Abiertas::from([(7, S.into()), (8, "B".into())]), T)
+        .unwrap();
+    m.seguimiento.get_mut(&7).unwrap().paso = Paso::Contrastar;
+    let antes = m.por_contrastar();
+    m.seguimiento.get_mut(&8).unwrap().paso = Paso::Contrastar;
+    m.confirmar_lista(&Abiertas::new(), T + 1, &antes).unwrap();
+    assert_eq!(m.registro.pendientes, Abiertas::from([(8, "B".into())]));
+    assert!(m.revisar_abiertas());
+}
+
+// Sin dar por terminada la línea tras el doble contraste, la corrección de UTC deja una viva fantasma.
+#[test]
+fn perder_la_orden_y_corregir_el_reloj_no_inmoviliza_la_linea() {
+    let (mut a, mut b) = dos_motores(Some(1.0));
+    let c = cuenta(0., 50.);
+    let p = decidir_en(&mut a, T, &c, &[(S, 0.5)]).remove(0);
+    a.respuesta(&p, Err("perdida".into()), 10);
+    let lee = unico(a.programar(T + 1, vec![], true), Metodo::Get);
+    a.respuesta(&lee, Ok(Respuesta::Ausente), NO_LLEGA_MS + 10);
+    a.confirmar(&Abiertas::new(), T - 1).unwrap();
+    assert!(a.ronda.as_ref().unwrap().mesa.quieta());
+    assert!(decidir_en(&mut b, T + 2, &c, &[("B", 0.5)]).is_empty());
+    a.contrastar_cuenta = false;
+    decidir_en(&mut a, T + 3, &c, &[(S, 0.)]);
+    assert_eq!(decidir_en(&mut b, T + 4, &c, &[("B", 0.5)]).len(), 1);
+}
+
+// Un POST atrasado no contesta por el GET. El contraste privado sí lleva su número de envío.
+#[test]
+fn un_acuse_anterior_no_retira_el_cupo_del_envio_actual() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.preguntar_todo(10);
+    let lee = unico(m.programar(T + 20, vec![], true), Metodo::Get);
+    m.respuesta(&p, acuse(&p, "FILLED", 100., 0.75, 0.75), 30);
+    assert!(m.seguimiento[&7].en_vuelo);
+    m.respuesta(&lee, acuse(&lee, "NEW", 100., 0.75, 0.), 40);
+    let otra = unico(m.por_conciliar(&cuenta(0.15, INICIO)), Metodo::Get);
+    m.respuesta(
+        &otra,
+        acuse(&otra, "PARTIALLY_FILLED", 100., 0.75, 0.15),
+        50,
+    );
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.15);
+}
+
 // Cada uno usa su propio diario. Los identificadores pueden coincidir.
 fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     let (mut a, mut b) = (motor(), motor());
@@ -871,6 +1014,56 @@ fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
     );
 }
 
+// Sin restituir el total confirmado, el intento de pasar de 20 a 50 inmoviliza 30 del otro motor.
+#[test]
+fn el_put_que_no_entro_devuelve_solo_el_aumento() {
+    for respuesta in [
+        Ok(Respuesta::Corregida),
+        Ok(Respuesta::SinTurno),
+        Err("sin acuse".into()),
+    ] {
+        let (mut a, mut b) = dos_motores(Some(1.0));
+        let c = cuenta(0.0, 50.0);
+        let alta = decidir_en(&mut a, T, &c, &[(S, 0.2)]).remove(0);
+        a.respuesta(&alta, acuse(&alta, "PARTIALLY_FILLED", 100., 0.2, 0.1), 1);
+        a.ronda.as_mut().unwrap().mesa.habilitar_movimientos();
+        let parcial = cuenta(0.1, 50.);
+        let cambio = unico(
+            decidir_en(&mut a, T + 6000, &parcial, &[(S, 0.5)]),
+            Metodo::Put,
+        );
+        assert_eq!(cambio.esperado, Some((Lado::Compra, 0.5)));
+        let duda = respuesta.is_err();
+        a.respuesta(&cambio, respuesta, 6100);
+        let pide = |b: &mut Motor, t| decidir_en(b, t, &c, &[("B", 0.5)]);
+        if duda {
+            assert!(pide(&mut b, T + 6200).is_empty());
+            let consulta = unico(a.programar(T + 17_000, vec![], true), Metodo::Get);
+            a.respuesta(
+                &consulta,
+                acuse(&consulta, "PARTIALLY_FILLED", 100., 0.2, 0.1),
+                17_100,
+            );
+        }
+        let lote = pide(&mut b, T + 18_000);
+        assert_eq!(lote.len(), 1);
+        assert_eq!(lote[0].esperado, Some((Lado::Compra, 0.3)));
+    }
+}
+
+// Sin la comprobación final del 2 %, el recorte convierte ocho dólares en cinco justos.
+#[test]
+fn el_minimo_a_mercado_se_mide_despues_del_tope() {
+    let (mut a, _) = dos_motores(Some(1.0));
+    let c = cuenta(0., 5.);
+    let mut r = Ronda::nueva(&objetivo(), &c, &contratos(), 7, 1.).unwrap();
+    r.mesa = r.mesa.con_calma(0, 0);
+    a.ronda = Some(r);
+    assert!(decidir_en(&mut a, T, &c, &[(S, 0.08)]).is_empty());
+    assert!(a.registro.pendientes.is_empty());
+    assert!(oido::abre(&a.comun).reservas.is_empty());
+}
+
 // Rojo quitando «q.cerrar > 1» de Cupo::reservar: entra el 48 y ninguno guarda sitio para salir.
 #[test]
 fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
@@ -927,10 +1120,164 @@ fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     assert_eq!(compartido.cupo.quedan("C28", 1).abrir, 23);
 }
 
+// El GET ve 10 mientras el PUT de 40 aún puede entrar. Prestar esos 30 permite seis PUT de 15.
+#[test]
+fn seis_cambios_de_precio_no_gastan_el_aumento_en_viaje() {
+    let (mut a, mut b) = dos_motores(Some(2.));
+    let c = cuenta(0., 50.);
+    let p = unico(decidir_en(&mut a, T, &c, &[(S, 0.1)]), Metodo::Post);
+    a.respuesta(&p, acuse(&p, "NEW", 100., 0.1, 0.), 1);
+    let seis = ["A", "B", "C", "D", "E", "F"];
+    let altas = decidir_en(&mut b, T, &c, &seis.map(|s| (s, 0.1)));
+    assert_eq!(altas.len(), 6);
+    for p in altas {
+        b.respuesta(
+            &p,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            1,
+        );
+    }
+    a.ronda.as_mut().unwrap().mesa.habilitar_movimientos();
+    let cambio = unico(decidir_en(&mut a, T + 6000, &c, &[(S, 0.4)]), Metodo::Put);
+    assert_eq!(cambio.esperado, Some((Lado::Compra, 0.4)));
+    a.respuesta(&cambio, Err("sin acuse".into()), 6100);
+    let lee = unico(a.programar(T + 6200, vec![], true), Metodo::Get);
+    a.respuesta(&lee, acuse(&lee, "NEW", 100., 0.1, 0.), 6300);
+
+    let mesa = &mut b.ronda.as_mut().unwrap().mesa;
+    mesa.habilitar_movimientos();
+    for i in 0..6 {
+        mesa.quiero(i, 0.15);
+    }
+    let t = T + 6400;
+    let mut libro = libro(t)[S];
+    libro.compra = 100.25;
+    let libros = seis.map(|s| (s.to_owned(), libro)).into();
+    let lote = b.gestionar(t, &libros, false, None).unwrap();
+    assert_eq!(lote.len(), 6);
+    assert!(lote
+        .iter()
+        .all(|p| p.metodo == Metodo::Put && p.precio == Some(100.25)));
+    let bruto = lote
+        .iter()
+        .map(|p| p.esperado.unwrap().1 * 100.)
+        .sum::<f64>();
+    assert_eq!(40. + bruto, 100.);
+    assert_eq!(oido::abre(&b.comun).reservas[S].1, 0.4);
+}
+
+// Sin revisar el saldo al salir, el otro motor ya pudo invalidar su foto mientras se guardaba.
+#[test]
+fn la_reserva_necesita_respaldo_hasta_salir() {
+    let (mut a, _) = dos_motores(Some(1.0));
+    let p = decidir_en(&mut a, T, &cuenta(0., 50.), &[(S, 0.5)]).remove(0);
+    let mut comun = oido::abre(&a.comun);
+    assert!(comun.respalda(&p, T));
+    comun.fotos[1].patrimonio = 49.;
+    assert!(!comun.respalda(&p, T));
+    comun.fotos[1].patrimonio = 50.;
+    comun.marcas.insert(S.into(), (T + 1, 100.));
+    assert!(!comun.respalda(&p, T + 1));
+}
+
+// Sin esperar al PUT dudoso, el GET que se le adelanta presta 30 antes de tiempo.
+#[test]
+fn un_get_temprano_no_desarma_una_ampliacion_en_viaje() {
+    let (mut a, mut b) = dos_motores(Some(1.0));
+    let c = cuenta(0., 50.);
+    let alta = decidir_en(&mut a, T, &c, &[(S, 0.2)]).remove(0);
+    a.respuesta(&alta, acuse(&alta, "NEW", 100., 0.2, 0.), 1);
+    a.ronda.as_mut().unwrap().mesa.habilitar_movimientos();
+    let cambio = unico(decidir_en(&mut a, T + 6000, &c, &[(S, 0.5)]), Metodo::Put);
+    a.respuesta(&cambio, Err("sin acuse".into()), 6100);
+    let lee = unico(a.programar(T + 6200, vec![], true), Metodo::Get);
+    a.respuesta(&lee, acuse(&lee, "NEW", 100., 0.2, 0.), 6300);
+    assert!(decidir_en(&mut b, T + 6400, &c, &[("B", 0.5)]).is_empty());
+    let otra = unico(a.programar(T + 17_000, vec![], true), Metodo::Get);
+    a.respuesta(&otra, acuse(&otra, "NEW", 100., 0.5, 0.), 17_100);
+    assert!(decidir_en(&mut b, T + 18_000, &c, &[("B", 0.5)]).is_empty());
+}
+
+// Sin reservar sólo para una apertura, el cambio de salida queda esperando un GET innecesario.
+// La retirada puede llegar antes o después de que el GET confirme que queda una orden viva.
+#[test]
+fn el_get_temprano_deja_quitar_sin_prestar_el_aumento() {
+    for (cierre, antes) in [(false, true), (false, false), (true, false)] {
+        let (mut a, _) = dos_motores(Some(1.));
+        let (posicion, meta, siguiente) = if cierre {
+            (-0.5, -0.3, 0.)
+        } else {
+            (0., 0.2, 0.5)
+        };
+        let c = cuenta(posicion, 50.);
+        let alta = decidir_en(&mut a, T, &c, &[(S, meta)]).remove(0);
+        a.respuesta(
+            &alta,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            1,
+        );
+        a.ronda.as_mut().unwrap().mesa.habilitar_movimientos();
+        let cambio = unico(
+            decidir_en(&mut a, T + 6000, &c, &[(S, siguiente)]),
+            Metodo::Put,
+        );
+        assert_eq!(cambio.no_abre(), cierre);
+        a.respuesta(&cambio, Err("sin acuse".into()), 6100);
+        if antes {
+            a.retirar();
+        }
+        let lee = unico(a.programar(T + 6200, vec![], true), Metodo::Get);
+        a.respuesta(&lee, Ok(Respuesta::EnLibro(0.1, (100., 0.2))), 6300);
+        assert_eq!(a.seguimiento[&7].llenado, 0.1);
+        if cierre {
+            assert!(a.seguimiento[&7].cambio.is_none());
+            assert!(a.programar(T + 6400, vec![], true).is_empty());
+        } else {
+            if !antes {
+                a.retirar();
+            }
+            let baja = unico(a.programar(T + 6400, vec![], true), Metodo::Delete);
+            assert_eq!(oido::abre(&a.comun).reservas[S], (0., 0.5));
+            a.respuesta(
+                &baja,
+                Ok(Respuesta::Parte {
+                    llenado: 0.1,
+                    sigue: false,
+                }),
+                6500,
+            );
+            assert!(a.contrastar_cuenta && oido::abre(&a.comun).reservas.is_empty());
+        }
+    }
+}
+
+// Sin invalidar la foto discordante, se prestan los 50 antes de releer los 30 ya comprados.
+#[test]
+fn una_foto_anterior_al_final_no_presta_lo_llenado() {
+    let (mut a, mut b) = dos_motores(Some(1.0));
+    let c = cuenta(0., 50.);
+    let alta = decidir_en(&mut a, T, &c, &[(S, 0.5)]).remove(0);
+    a.respuesta(&alta, acuse(&alta, "CANCELED", 100., 0.5, 0.3), 1);
+    a.contrastar_cuenta = false;
+    a.resueltas.clear(); // la consulta empezó después del final y aún no trae los 30
+    decidir_en(&mut a, T + 1, &c, &[(S, 0.5)]);
+    assert!(decidir_en(&mut b, T + 2, &c, &[("B", 0.5)]).is_empty());
+    a.contrastar_cuenta = false;
+    decidir_en(&mut a, T + 3, &cuenta(0.3, 50.), &[(S, 0.3)]);
+    let libre = decidir_en(&mut b, T + 4, &c, &[("B", 0.5)]);
+    assert_eq!(libre[0].esperado, Some((Lado::Compra, 0.2)));
+}
+
 fn con_marca(t: u64, marca: f64, meta: f64, mercado: bool) -> (Motor, Vec<Pedido>) {
     let (mut m, _) = dos_motores(None);
     let ficha = contrato(S, "0.001", "0.001", "0");
-    let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+    let reglas = Mapa::from([(S.into(), reglas(&ficha, false).unwrap())]);
     let mut ronda = Ronda::nueva(&objetivo(), &cuenta(0.0, INICIO), &reglas, 7, 1.0).unwrap();
     ronda.mesa.quiero(0, meta);
     if mercado {
@@ -987,13 +1334,113 @@ fn el_mercado_mide_el_lote_final_con_la_marca_de_la_decision() {
     assert_eq!(p[0].esperado, Some((Lado::Compra, 0.052)));
 }
 
+// Sin el paso de cierre anterior a las bandas, se deniegan las dos salidas.
+#[test]
+fn las_bandas_no_retienen_una_salida_ni_borran_el_contrato() {
+    for (posicion, marca) in [(0.5, 113.), (-0.5, 90.)] {
+        let (mut m, _) = dos_motores(Some(1.0));
+        let mut ficha = contrato(S, "0.001", "0.001", "0");
+        let f = reglas(&ficha, true).unwrap();
+        let reglas_actuales = Mapa::from([(S.into(), f)]);
+        let mut r =
+            Ronda::nueva(&objetivo(), &cuenta(posicion, 50.), &reglas_actuales, 7, 1.).unwrap();
+        r.mesa.quiero(0, 0.);
+        m.ronda = Some(r);
+        oido::abre(&m.comun).marcas.insert(S.into(), (T, marca));
+        let serie = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(serie.len(), 1);
+        assert!(serie[0].no_abre());
+        ficha["filters"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f["filterType"] != "PERCENT_PRICE");
+        assert!(reglas(&ficha, true).is_ok(), "aún se puede cerrar");
+    }
+}
+
+// Sin banda no se abre por ninguno de los dos lados. Sin tope el catálogo sigue siendo estricto.
+#[test]
+fn el_catalogo_sin_banda_solo_sirve_para_reducir_con_tope() {
+    let mut ficha = contrato(S, "0.001", "0.001", "0");
+    ficha["filters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["filterType"] != "PERCENT_PRICE");
+    let info = json!({"symbols":[ficha]});
+    assert!(catalogo_para(&info, |_| true).is_err());
+    let reglas = contratos_de(&info, |_| true, es_moneda, true).unwrap();
+    for (hay, meta, salen) in [(0., -0.5, 0), (0., 0.5, 0), (0.5, 0., 1)] {
+        let (mut m, _) = dos_motores(Some(1.0));
+        let mut r = Ronda::nueva(&objetivo(), &cuenta(hay, 50.), &reglas, 7, 1.).unwrap();
+        r.mesa.quiero(0, meta);
+        m.ronda = Some(r);
+        oido::abre(&m.comun).marcas.insert(S.into(), (T, 100.));
+        let lote = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(lote.len(), salen);
+        assert!(lote.iter().all(Pedido::no_abre));
+    }
+}
+
+// Sin actualizar sólo la banda, la caída de PERCENT_PRICE retira también el cierre que sigue vivo.
+#[test]
+fn perder_la_banda_no_cancela_un_cierre_en_libro() {
+    let (mut m, _) = dos_motores(Some(1.0));
+    let c = cuenta(0.5, 50.);
+    let p = decidir_en(&mut m, T, &c, &[(S, 0.)]).remove(0);
+    m.respuesta(
+        &p,
+        Ok(Respuesta::Parte {
+            llenado: 0.,
+            sigue: true,
+        }),
+        1,
+    );
+    let mut reglas = contratos();
+    reglas.get_mut(S).unwrap().banda = (0., 0.);
+    let ordenes = m
+        .decidir(Foto {
+            ahora: T + 1,
+            cuenta: Some(&c),
+            objetivo: Some(&objetivo()),
+            reglas: &reglas,
+            libros: &libro(T + 1),
+            referencia: Some((dia_utc(T), 50.)),
+            confiable: true,
+        })
+        .unwrap();
+    assert!(ordenes.is_empty() && m.ronda.is_some());
+    assert_eq!(m.ronda.as_ref().unwrap().filtros[0].banda, (0., 0.));
+}
+
+// Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
+#[tokio::test(start_paused = true)]
+async fn solo_el_motor_de_monedas_con_tope_actualiza_marcas() {
+    let mut b = plaza();
+    responder(
+        &b,
+        INDICES,
+        Ok(json!([{"symbol":S,"markPrice":"101","time":T}]).to_string()),
+    );
+    b.papel = Papel::Monedas;
+    b.revisar_marcas().await;
+    assert!(oido::abre(&b.estado_api).marcas.is_empty());
+    b.papel = Papel::Bolsa;
+    oido::abre(&b.estado_api).tope = Some(2.);
+    b.revisar_marcas().await;
+    assert!(oido::abre(&b.estado_api).marcas.is_empty());
+    b.papel = Papel::Monedas;
+    b.revisar_marcas().await;
+    assert_eq!(oido::abre(&b.estado_api).marca(S, T), Some(101.));
+    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+}
+
 // Rojo quitando el paso libre de lo que cierra sin precio de marca.
 #[test]
 fn sin_precio_de_marca_no_se_abre_pero_se_cierra() {
     for (lleva, meta, salen) in [(0.0, 1.0, 0), (1.0, 0.0, 1)] {
         let (mut m, _) = dos_motores(Some(14.0));
         let ficha = contrato(S, "0.001", "0.001", "0");
-        let reglas = Mapa::from([(S.into(), reglas(&ficha).unwrap())]);
+        let reglas = Mapa::from([(S.into(), reglas(&ficha, true).unwrap())]);
         let mut ronda = Ronda::nueva(&objetivo(), &cuenta(lleva, INICIO), &reglas, 7, 1.0).unwrap();
         ronda.mesa.quiero(0, meta);
         m.ronda = Some(ronda);
