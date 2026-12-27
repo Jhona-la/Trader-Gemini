@@ -1734,12 +1734,12 @@ impl Ronda {
                 .all(|(s, r)| reglas.get(s) == Some(r))
     }
 
-    fn coincide(&self, c: &Cuenta, pendientes: &Abiertas) -> bool {
+    fn coincide(&self, c: &Cuenta, pendientes: &Abiertas, resueltas: &Abiertas) -> bool {
         c.posiciones
             .keys()
             .all(|s| self.nombres.binary_search(s).is_ok() || self.retiradas.contains(s))
             && self.nombres.iter().enumerate().all(|(i, s)| {
-                pendientes.values().any(|p| p == s)
+                (pendientes.values().chain(resueltas.values())).any(|p| p == s)
                     || (self.mesa.posicion(i) - c.posiciones.get(s).copied().unwrap_or(0.0)).abs()
                         < self.filtros[i].limite.step_size * 1e-3
             })
@@ -3100,6 +3100,8 @@ struct Motor {
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     comun: Arc<Mutex<Comun>>,
     indice: usize,
+    /// Las que acabaron mientras se leían la cuenta o las órdenes puestas: lo leído puede ser de antes.
+    resueltas: Abiertas,
 }
 
 impl Motor {
@@ -3137,6 +3139,7 @@ impl Motor {
             indice: 0,
             protege: false,
             auxiliares: JoinSet::new(),
+            resueltas: Abiertas::new(),
         }
     }
 
@@ -3147,6 +3150,9 @@ impl Motor {
     }
 
     fn confirmar(&mut self, abiertas: &Abiertas, ahora: u64) -> Resultado<()> {
+        let mut abiertas = abiertas.clone();
+        abiertas.retain(|id, _| !self.resueltas.contains_key(id));
+        let abiertas = &abiertas;
         if abiertas.keys().any(|id| !self.seguimiento.contains_key(id)) {
             self.retirar();
         }
@@ -3192,6 +3198,7 @@ impl Motor {
                 c.fotos[self.indice].patrimonio = 0.0;
                 self.contrastar_cuenta = true;
             }
+            self.resueltas.insert(id, s);
         }
     }
 
@@ -3682,7 +3689,8 @@ impl Motor {
             || actual.is_none()
             || self.ronda.as_ref().is_some_and(|r| {
                 !r.vigente(ahora, reglas)
-                    || cuenta.is_some_and(|c| !r.coincide(c, &self.registro.pendientes))
+                    || cuenta
+                        .is_some_and(|c| !r.coincide(c, &self.registro.pendientes, &self.resueltas))
             })
         {
             self.retirar();
@@ -3691,6 +3699,7 @@ impl Motor {
             && permite
             && confiable
             && self.seguimiento.is_empty()
+            && self.resueltas.is_empty()
             && !self.contrastar_cuenta
         {
             if let (Some(o), Some(c)) = (actual, cuenta) {
@@ -4432,6 +4441,7 @@ async fn vigilar<B: Bolsa>(
             revisar = Instant::now() + Duration::from_secs(if catalogo_valido { 60 } else { 5 });
         }
         if (!iniciada || motor.revisar_abiertas()) && Instant::now() >= consultar_abiertas {
+            motor.resueltas.clear();
             match esperar!(b.abiertas()) {
                 Ok(abiertas) => match motor.confirmar(&abiertas, b.ahora()) {
                     Ok(()) => iniciada = true,
@@ -4458,6 +4468,7 @@ async fn vigilar<B: Bolsa>(
         let con_indice = (objetivo.as_ref())
             .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::abierta));
         let contrastar = motor.contrastar_cuenta;
+        motor.resueltas.clear();
         let lectura = futures_util::future::join3(
             b.cuenta(contrastar),
             async {
@@ -4492,6 +4503,7 @@ async fn vigilar<B: Bolsa>(
                 && b.reservada().await.is_ok()
                 && b.abiertas().await.is_ok_and(|v| v.is_empty());
             motor.iniciar_paradas(b.as_ref(), true);
+            motor.resueltas.clear();
             cuenta = b.cuenta(true).await;
             ahora = b.ahora();
         }
@@ -4916,6 +4928,11 @@ mod pruebas {
     }
 
     fn paso(m: &mut Motor, t: u64, c: &Cuenta, o: Option<&Objetivo>) -> Vec<Pedido> {
+        m.resueltas.clear(); // la cuenta se lee después
+        decide(m, t, c, o)
+    }
+
+    fn decide(m: &mut Motor, t: u64, c: &Cuenta, o: Option<&Objetivo>) -> Vec<Pedido> {
         m.decidir(Foto {
             ahora: t,
             cuenta: Some(c),
@@ -6075,6 +6092,7 @@ mod pruebas {
         let paso = |m: &mut Motor, t: u64, s: f64| {
             let mut l = libro(t);
             l.insert(G.into(), l[S]);
+            m.resueltas.clear();
             m.decidir(Foto {
                 ahora: t,
                 cuenta: Some(&cuenta(s, INICIO)),

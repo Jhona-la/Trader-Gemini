@@ -470,3 +470,53 @@ async fn comprobar_diario() {
     assert!(m.registro.diario.liquidando && m.seguimiento.is_empty());
     assert!(c.envios.is_empty() && red.try_recv().is_err());
 }
+
+// 6. Quitar «.chain(resueltas.values())» de coincide retira la ronda; quitar la condición de resueltas al
+// formar otra la forma con una cuenta de antes del llenado.
+#[test]
+fn un_llenado_mientras_se_lee_la_cuenta_ni_retira_ni_forma_ronda() {
+    let lleno = |m: &mut Motor| {
+        let p = primero(m);
+        let q = p.esperado.unwrap().1;
+        let r = Ok(Respuesta::Parte {
+            llenado: q,
+            sigue: false,
+        });
+        m.respuesta(&p, r, 0);
+        q
+    };
+    let vieja = cuenta(0.0, INICIO);
+    let mut m = motor();
+    let q = lleno(&mut m);
+    decide(&mut m, T + 1000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_some() && !m.contrastar_cuenta);
+    // La siguiente lectura ya salió después: si tampoco lo trae, hay que mirarlo todo
+    paso(&mut m, T + 2000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_none() && m.contrastar_cuenta);
+    // Sin ronda, la cuenta de antes del llenado no sirve para formar otra
+    let mut m = motor();
+    assert_eq!(lleno(&mut m), q);
+    m.ronda = None;
+    decide(&mut m, T + 1000, &vieja, Some(&objetivo()));
+    assert!(m.ronda.is_none());
+    paso(&mut m, T + 2000, &cuenta(q, INICIO), Some(&objetivo()));
+    assert!(m.ronda.is_some_and(|r| r.mesa.posicion(0) == q));
+}
+
+// 7. Quitar «abiertas.retain» de confirmar adopta una orden que ya acabó, y retira la ronda.
+#[test]
+fn una_lista_de_abiertas_vieja_no_resucita_lo_resuelto() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    let nada = Ok(Respuesta::Parte {
+        llenado: 0.0,
+        sigue: false,
+    });
+    m.respuesta(&p, nada, 0);
+    let vieja = Abiertas::from([(p.id, S.into())]);
+    m.confirmar(&vieja, T).unwrap();
+    assert!(m.ronda.is_some() && m.registro.pendientes.is_empty());
+    m.resueltas.clear();
+    m.confirmar(&vieja, T).unwrap();
+    assert!(m.ronda.is_none() && m.registro.pendientes == vieja);
+}
