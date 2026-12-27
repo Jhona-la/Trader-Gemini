@@ -1234,6 +1234,22 @@ mod pruebas {
         assert!(Resultados::lee(b"{}").is_none() && Resultados::lee(b"[]").is_none());
     }
 
+    // Rojo sin la demora de escucha, la de orden o el aviso entre pulsos.
+    #[tokio::test(start_paused = true)]
+    async fn un_uno_por_ciento_a_las_diez() {
+        let diez = T + 8 * HORA_MS;
+        let prueba =
+            |activa| simula::pruebas_cola::salto(diez, info(), precio, con_semana(), activa);
+        let (reloj, _) = prueba(false).await;
+        let (aviso, pedidos) = prueba(true).await;
+        assert_eq!(aviso[0].2, 3);
+        assert!((5910..=5912).contains(&(aviso[0].0 - diez)), "{aviso:?}");
+        println!("Demora del bucle en ms = {}", aviso[0].0 - diez - 5910);
+        assert_eq!(reloj[0].2, 3);
+        assert!(reloj[0].0 >= diez + 60_500);
+        assert_eq!((aviso, pedidos), prueba(true).await);
+    }
+
     /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y
     /// de cuántos dólares.
     struct EnMarcha {

@@ -132,7 +132,9 @@ struct Turno {
     lote: u64,
 }
 
+type Traza = (Vec<(u64, u64, usize, Lado, f64, f64)>, Vec<String>);
 struct Cola {
+    traza: Option<Traza>,
     datos: Vec<u8>,
     cursor: usize,
     puntas: Vec<Option<[f64; 4]>>,
@@ -149,6 +151,7 @@ impl Cola {
 
     fn nueva(n: usize) -> Self {
         Self {
+            traza: None,
             datos: vec![],
             cursor: Self::INICIO,
             puntas: vec![None; n],
@@ -188,6 +191,9 @@ impl Cola {
             (a, qa, 1.0)
         };
         let precio = o.precio.unwrap();
+        if let Some((v, _)) = &mut self.traza {
+            v.push((ms, id, i, o.lado, o.cantidad, precio));
+        }
         let delante = if precio == mejor {
             Some(unidades(q))
         } else {
@@ -980,6 +986,9 @@ impl Bolsa for Grabada {
         tokio::time::sleep(self.tarda).await;
         let mut guarda = self.al_dia();
         let e = &mut *guarda;
+        if let Some((_, pedidos)) = e.cola.as_mut().and_then(|c| c.traza.as_mut()) {
+            pedidos.push(format!("{} {p:?}", e.ms));
+        }
         if matches!(p.metodo, Metodo::Get | Metodo::Delete) {
             let Some(o) = e.ordenes.get_mut(&p.id) else {
                 return Ok(Respuesta::Ausente);
@@ -1211,7 +1220,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
 }
 
 #[cfg(test)]
-mod pruebas_cola {
+pub(super) mod pruebas_cola {
     use super::*;
     use Lado::{Compra, Venta};
 
@@ -1296,6 +1305,178 @@ mod pruebas_cola {
 
     async fn hasta(b: &Grabada, ms: u64) {
         tokio::time::advance(Duration::from_millis(ms - b.ahora())).await;
+    }
+
+    pub(in crate::cartera_viva) async fn salto(
+        t: u64,
+        reglas: Value,
+        precio: fn(usize, u64) -> f64,
+        mut ajustes: cerrada::Ajustes,
+        activa: bool,
+    ) -> Traza {
+        let n = 20;
+        let p = precio(3, t);
+
+        let mut b = bolsa(&[
+            (2000, 3, [p; 4]),
+            (4000, 3, [p; 4]),
+            (5300, 3, [p * 1.01; 4]),
+        ]);
+        b.reglas = reglas;
+        b.t0 = t;
+        b.tarda = Duration::from_millis(500);
+        b.propias = n;
+        b.de = (0..n).collect();
+        b.monedas = (0..n).map(|i| format!("C{i:02}USDT")).collect();
+        b.horas = strategy_core::bolsa_cerrada::HORAS;
+        b.ini = t / HORA_MS - b.horas as u64;
+        b.velas.clear();
+        b.minutos.0 = t - 2 * MS_POR_DIA_UTC;
+        let e = b.estado.get_mut().unwrap();
+        e.segundo = t / 1000;
+        e.hora = t / HORA_MS;
+        e.saldo = 1e5;
+        e.pb.resize(n, DE_BOLSA);
+        e.posiciones.resize(n, (0., 0.));
+        e.marcas = (0..n).map(|i| precio(i, t)).collect();
+        let c = e.cola.as_mut().unwrap();
+        c.traza = Some(Traza::default());
+        c.datos[4] = n as u8;
+        for f in c.datos[Cola::INICIO..].chunks_exact_mut(40) {
+            f[4] = 3;
+        }
+        c.turnos.resize_with(n, Vec::new);
+        c.puntas.clear();
+        let mut foto = vec![];
+        let mut indices = vec![];
+        for (i, &x) in e.marcas.iter().enumerate() {
+            let (compra, venta) = (x * 0.9999, x * 1.0001);
+            c.puntas.push(Some([compra, 5., venta, 5.]));
+            foto.extend([compra as f32, venta as f32, x as f32, 0., 0.]);
+            indices.push(x as f32);
+            for h in b.ini..t / HORA_MS {
+                let cierre = precio(i, (h + 1) * HORA_MS);
+                b.velas.extend([cierre, 0., 0., 1e6, 0., 0., 0., 0.]);
+            }
+            for k in (0..2880).rev() {
+                let cierre = precio(i, t - k * MINUTO_MS);
+                b.minutos.1.extend([cierre as f32; 2]);
+            }
+        }
+        let mut xs = indices.repeat(3600);
+        for x in xs[6 * n..].chunks_exact_mut(n) {
+            x[3] *= 1.01;
+        }
+        e.indice = Some(xs);
+        e.libro = Some(foto);
+        ajustes.veces = 14.;
+        ajustes.en_uno = Some(1.12);
+        ajustes.dolares = Some(100.);
+        let semana = ajustes.semana.clone();
+        let dir = std::env::temp_dir().join(format!("simula_salto_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let config = Configuracion {
+            activa: true,
+            bolsa: true,
+            cada_precio: activa,
+            semana: semana.as_ref(),
+            en_uno: ajustes.en_uno,
+            estado: &dir.join("estado.json"),
+            alto: &dir.join("ALTO"),
+            hasta: Some(t + 65_000),
+            referencia: Some((dia_utc(t), 1e5)),
+            tamano: ajustes.veces,
+            ..Default::default()
+        };
+        let r = Registro::leer(config.estado, "prueba".into()).unwrap();
+        b.activa(config.por_precio().is_some());
+        let b = Arc::new(b);
+        let lazo = vigilar(b.clone(), Receta::Bolsa(ajustes), r, config);
+        b.reproduce(lazo).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut e = b.al_dia();
+        e.cola.as_mut().unwrap().traza.take().unwrap()
+    }
+    fn dos(activa: bool) -> Grabada {
+        let mut b = bolsa(&[LIBRO, venta(300, 99., 2.), (301, 2, [98., 1., 101., 2.])]);
+        b.monedas.push("Y".into());
+        b.propias = 2;
+        b.de.push(1);
+        let e = b.estado.get_mut().unwrap();
+        e.libro = Some([100., 103., 100., 0., 0.].repeat(2));
+        e.pb.push(DE_BOLSA);
+        e.marcas.push(100.);
+        e.posiciones.push((0., 0.));
+        e.indice = Some([100., 200.].repeat(3600));
+        e.indice.as_mut().unwrap()[2] = 101.;
+        let c = e.cola.as_mut().unwrap();
+        c.datos[4] = 2;
+        c.puntas.push(None);
+        c.turnos.push(vec![]);
+        b.activa(activa);
+        b
+    }
+
+    // Falla al quitar la inyección de markPriceUpdate del índice por segundo.
+    #[tokio::test(start_paused = true)]
+    async fn recibe_las_tres_clases() {
+        let b = dos(true);
+        b.reproduce(async {
+            let (m, mut rx) = b.canal().unwrap().sigue_precios(None).unwrap();
+            assert_eq!(m.precios.len(), 2);
+            assert_eq!(rx.recv().await.unwrap().2, 99.);
+            assert_eq!(rx.recv().await.unwrap().4, (98., 101.));
+            assert_eq!(rx.recv().await.unwrap().3, 101.);
+            let (_, s, _, i, _) = rx.recv().await.unwrap();
+            assert_eq!((s.as_str(), i), ("Y", 200.));
+        })
+        .await;
+    }
+    // Falla al quitar la espera al(ms + oye - self.t0).
+    #[tokio::test(start_paused = true)]
+    async fn oye_despues() {
+        let b = dos(true);
+        b.reproduce(async {
+            let (_, mut rx) = b.canal().unwrap().sigue_precios(None).unwrap();
+            tokio::time::sleep(Duration::from_millis(280)).await;
+            assert_eq!(b.al_dia().mejor(0, &b), Some((98., 101.)));
+            let libro = b.datos(Dato::Libros).await.unwrap();
+            assert_eq!(libro[0]["bidPrice"].as_f64(), Some(100.));
+            assert!(rx.is_empty());
+            rx.recv().await.unwrap();
+            assert!((410..=411).contains(&b.ahora()));
+        })
+        .await;
+    }
+    // Falla al quitar c.foto(None) al detectar el corte.
+    #[tokio::test(start_paused = true)]
+    async fn corte_y_foto_parcial() {
+        let mut b = dos(true);
+        let e = b.estado.get_mut().unwrap();
+        e.cola.as_mut().unwrap().datos[9] = 0;
+        e.indice.as_mut().unwrap()[5] = f32::NAN;
+        b.reproduce(async {
+            let c = b.canal().unwrap();
+            let (_, rx) = c.sigue_precios(None).unwrap();
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            assert!(rx.is_closed() && c.mirada().is_none());
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            assert!(c.sigue_precios(None).is_some());
+        })
+        .await;
+    }
+    // Falla al quitar «activa &&» de Grabada::activa.
+    #[tokio::test(start_paused = true)]
+    async fn sin_opcion() {
+        let b = dos(false);
+        assert!(b.canal().is_none());
+        let p = pide(1, Compra, 100., 1.);
+        b.reproduce(b.orden(&p)).await.unwrap();
+        assert!((10..=11).contains(&b.ahora()));
+        hasta(&b, 300).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 1.);
+        hasta(&b, 900_300).await;
+        assert_eq!(b.al_dia().medidas.cambio[0], [(-5000., 100.); 3]);
     }
 
     #[tokio::test(start_paused = true)]
