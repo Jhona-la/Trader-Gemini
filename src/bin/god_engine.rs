@@ -13056,9 +13056,10 @@ mod tests {
         let estado = data_ingest::cola_ws::EstadoCola::new();
         let mut receptor = parsers::Rafagas::nueva(rx, &estado);
         assert_eq!(receptor.recv().unwrap().recibido, ahora);
+        // Lo que hay detrás es una reconexión: ese precio ya no es el último
         assert_eq!(
             receptor.turno(Some("BTCUSDT"), false, ahora),
-            TurnoEntrada::EVALUAR
+            TurnoEntrada::INTERMEDIO
         );
         assert!(receptor
             .recv()
@@ -13068,6 +13069,10 @@ mod tests {
         assert_eq!(receptor.recv().unwrap(), trato("BTCUSDT", 2, -1.0, ahora));
         assert!(receptor.recv().unwrap().es_centinela());
         assert_eq!(receptor.recv().unwrap(), trato("BTCUSDT", 3, 101.0, ahora));
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::EVALUAR
+        );
         assert!(receptor.recv().is_err());
     }
 
@@ -13097,12 +13102,22 @@ mod tests {
         assert_eq!(receptor.marca, (0, false));
         assert_eq!(
             receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::INTERMEDIO
+        );
+        // Si la cola no se vacía, a los 25 ms se decide igual
+        let luego = ahora + Duration::from_millis(25);
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, luego),
             TurnoEntrada::EVALUAR
         );
         assert_eq!(receptor.recv().unwrap(), btc(3));
         assert_eq!(receptor.marca, (1, true));
         assert_eq!(receptor.recv().unwrap(), btc(4));
         assert_eq!(receptor.marca, (1, false));
+        assert_eq!(
+            receptor.turno(Some("BTCUSDT"), false, ahora),
+            TurnoEntrada::EVALUAR
+        );
     }
 
     #[test]

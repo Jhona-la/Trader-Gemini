@@ -11,9 +11,19 @@ use std::time::{Duration, Instant};
 pub struct Rafagas<'a> {
     canal: Receiver<MensajeWs>,
     estado: &'a EstadoCola,
-    cola: VecDeque<(MensajeWs, Option<String>, (u64, bool))>,
+    cola: VecDeque<Fila>,
+    /// Los tratos de cada moneda que hay en `cola`, y los cortes: ahí se perdió algo.
+    esperan: HashMap<String, usize>,
+    cortes: usize,
+    ultima: u64,
     desde: HashMap<String, Instant>,
     pub marca: (u64, bool),
+}
+struct Fila {
+    mensaje: MensajeWs,
+    trato: Option<String>,
+    marca: (u64, bool),
+    corte: bool,
 }
 impl<'a> Rafagas<'a> {
     pub fn nueva(canal: Receiver<MensajeWs>, estado: &'a EstadoCola) -> Self {
@@ -21,6 +31,9 @@ impl<'a> Rafagas<'a> {
             canal,
             estado,
             cola: VecDeque::new(),
+            esperan: HashMap::new(),
+            cortes: 0,
+            ultima: 0,
             desde: HashMap::new(),
             marca: (0, false),
         }
@@ -30,42 +43,59 @@ impl<'a> Rafagas<'a> {
         (estado.descartados(), estado.tomar_reconexion_perdida())
     }
     pub fn recv(&mut self) -> Result<MensajeWs, RecvError> {
-        let (m, _, marca) = match self.cola.pop_front() {
-            Some(fila) => fila,
-            None => (self.canal.recv()?, None, self.tomar_marca()),
+        let Some(f) = self.cola.pop_front() else {
+            let m = self.canal.recv()?;
+            self.marca = self.tomar_marca();
+            self.ultima = self.marca.0;
+            return Ok(m);
         };
-        self.marca = marca;
-        Ok(m)
+        self.cortes -= usize::from(f.corte);
+        if let Some(n) = f.trato.as_ref().and_then(|s| self.esperan.get_mut(s)) {
+            *n -= 1;
+        }
+        self.marca = f.marca;
+        Ok(f.mensaje)
+    }
+    /// Lo que ya ha llegado pasa a `cola`. Cada mensaje se mira una sola vez, haya lo que haya esperando.
+    fn adelantar(&mut self) {
+        while self.cola.len() < CAPACIDAD_COLA_WS {
+            let Ok(mensaje) = self.canal.try_recv() else {
+                break;
+            };
+            let marca = self.tomar_marca();
+            let trato = memchr::memmem::find(&mensaje.datos, br#""e":"trade""#).and_then(|_| {
+                // El analizador modifica el texto. El host aún necesita los bytes originales.
+                let mut copia = mensaje.datos.clone();
+                let texto = std::str::from_utf8_mut(&mut copia).ok()?;
+                Some(parse_binance_trade_con_id(texto)?.5.to_owned())
+            });
+            if let Some(s) = &trato {
+                *self.esperan.entry(s.clone()).or_default() += 1;
+            }
+            let corte = mensaje.es_centinela() || marca.1 || marca.0 != self.ultima;
+            self.cortes += usize::from(corte);
+            self.ultima = marca.0;
+            self.cola.push_back(Fila {
+                mensaje,
+                trato,
+                marca,
+                corte,
+            });
+        }
     }
     pub fn turno(&mut self, trato: Option<&str>, panico: bool, ahora: Instant) -> TurnoEntrada {
         let Some(s) = trato else { return panico.into() };
-        let fin = (self.cola.len() + self.canal.len()).min(CAPACIDAD_COLA_WS);
-        for i in 0..fin {
-            if i == self.cola.len() {
-                let Ok(m) = self.canal.try_recv() else { break };
-                let marca = self.tomar_marca();
-                let s = memchr::memmem::find(&m.datos, br#""e":"trade""#).and_then(|_| {
-                    // El analizador modifica el texto. El host aún necesita los bytes originales.
-                    let mut copia = m.datos.clone();
-                    let texto = std::str::from_utf8_mut(&mut copia).ok()?;
-                    Some(parse_binance_trade_con_id(texto)?.5.to_owned())
-                });
-                self.cola.push_back((m, s, marca));
-            }
-            let (m, siguiente, marca) = &self.cola[i];
-            if m.es_centinela() || marca.1 || marca.0 != self.marca.0 {
-                break;
-            }
-            if siguiente.as_deref() == Some(s) {
-                let inicio = self.desde.entry(s.to_owned()).or_insert(ahora);
-                if ahora.duration_since(*inicio) < Duration::from_millis(25) {
-                    return TurnoEntrada::INTERMEDIO;
-                }
-                *inicio = ahora;
-                return panico.into();
-            }
+        self.adelantar();
+        // Detrás de un corte se han perdido tratos: el de ahora tampoco es el último de su moneda.
+        if self.cortes == 0 && self.esperan.get(s).is_none_or(|n| *n == 0) {
+            self.desde.remove(s);
+            return panico.into();
         }
-        self.desde.remove(s);
+        let inicio = self.desde.entry(s.to_owned()).or_insert(ahora);
+        if ahora.duration_since(*inicio) < Duration::from_millis(25) {
+            return TurnoEntrada::INTERMEDIO;
+        }
+        *inicio = ahora;
         panico.into()
     }
 }

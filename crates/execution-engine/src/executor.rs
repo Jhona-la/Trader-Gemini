@@ -5997,7 +5997,7 @@ impl ExecutionProvider for OrderExecutor {
         let previa = guardia.take();
         let vigente = || marca.upgrade().ok_or("cambió la cuenta");
         let confirmar = |mut turno: entry_dispatch::Turno| {
-            vigente()?.store(0, Ordering::Release);
+            vigente()?;
             *turno = Some((leverage, marca.clone()));
             let _ = entry_dispatch::TURNO_PALANCA.try_with(|p| p.set(Some(turno)));
             Ok(())
@@ -10825,6 +10825,21 @@ mod tests_lote18 {
             h.abort();
         }
 
+        // Volver a borrar la marca al confirmar hace que la segunda pida la palanca otra vez.
+        #[tokio::test]
+        async fn el_eco_que_llega_tarde_no_borra_la_confirmacion() {
+            let (base, log, h) = servidor(vec![confirmacion(5), orden(), orden()])
+                .await
+                .unwrap();
+            let ex = ejecutor(&base, true);
+            let canal = abrir(&ex);
+            dispatch_entry(&ex, &pedido("a", 5)).await.unwrap();
+            canal.dispatch(br#"{"e":"ACCOUNT_CONFIG_UPDATE","ac":{"s":"BTCUSDT","l":5}}"#);
+            dispatch_entry(&ex, &pedido("b", 5)).await.unwrap();
+            comprobar(&log, &["5", "a", "b"]);
+            h.abort();
+        }
+
         #[tokio::test]
         async fn una_bajada_externa_obliga_a_reponer_antes_de_entrar() {
             let (base, log, h) = servidor(vec![
@@ -10933,7 +10948,11 @@ mod tests_lote18 {
             resultado.unwrap();
             ex.set_leverage("BTCUSDT", 2).await.unwrap();
             comprobar(&log, &["2"]);
+            // Otro aviso con la misma no cambia nada. Con otra, hay que volver a pedirla
             canal.dispatch(BAJADA);
+            ex.set_leverage("BTCUSDT", 2).await.unwrap();
+            comprobar(&log, &["2"]);
+            canal.dispatch(br#"{"e":"ACCOUNT_CONFIG_UPDATE","ac":{"s":"BTCUSDT","l":3}}"#);
             ex.set_leverage("BTCUSDT", 2).await.unwrap();
             comprobar(&log, &["2", "2"]);
             h.abort();

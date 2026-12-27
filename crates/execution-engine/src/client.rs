@@ -536,9 +536,8 @@ impl BinanceClient {
         };
         let clave = s.to_ascii_uppercase();
         if let Some(marca) = canal.testigos.get(&clave) {
-            // Sólo un eco del POST aún sin confirmar puede esperar a su respuesta.
-            let pendiente = marca.load(Ordering::Acquire);
-            if pendiente == 0 || ac["l"].as_u64() != Some(pendiente as u64) {
+            // El eco de lo que se pidió no cambia nada, llegue antes o después de su respuesta.
+            if ac["l"].as_u64() != Some(marca.load(Ordering::Acquire) as u64) {
                 canal.testigos.remove(&clave);
             }
         }
