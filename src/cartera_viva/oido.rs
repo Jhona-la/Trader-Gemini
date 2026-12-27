@@ -6,12 +6,12 @@
 use super::abierta::Mirada;
 use super::*;
 use execution_engine::reconexion_ws::{espera_pedida_por_error, EsperaReconexion};
+use execution_engine::user_data_stream::HOST_FEED_MAINNET_USDM as SERVIDOR;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
 
-const SERVIDOR: &str = "fstream.binance.com";
 /// Las dos rutas, y el rato que puede estar callada cada una sin que se deje de creer lo que dijo.
 const RUTAS: [(&str, u64); 2] = [("market", 3_000), ("public", 15_000)];
 /// Mientras no hablen las dos, se pregunta como mucho así de seguido.
