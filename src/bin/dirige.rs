@@ -14,7 +14,7 @@ type Fila<'a> = [&'a str; 7];
 const TIPOS: [&str; 2] = ["noche", "cierre"];
 /// Las que hay al año de cada una: cinco por semana, y un cierre.
 const AL_ANO: [usize; 2] = [5 * CIERRES_AL_ANO, CIERRES_AL_ANO];
-const CABECERA: &str = "día;tipo;saldo;parte;regla;de_verdad;simulado";
+pub(crate) const CABECERA: &str = "día;tipo;saldo;parte;regla;de_verdad;simulado";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,7 +320,29 @@ fn leer_libro(datos: &[u8]) -> Resultado<Libro> {
     Ok(l)
 }
 
-fn ejecutar(args: &[String]) -> Resultado<()> {
+#[cfg(feature = "repaso-noche")]
+pub(crate) fn candidatas(
+    datos: &[u8],
+    saldo: f64,
+) -> Resultado<(Vec<String>, Vec<(String, String)>, f64)> {
+    let l = leer_libro(datos)?;
+    let e = l
+        .noche
+        .into_iter()
+        .rev()
+        .find(|e| e.desde <= saldo)
+        .ok_or("saldo sin escalón")?;
+    Ok((
+        l.quita,
+        e.reglas
+            .into_iter()
+            .map(|r| (r.id, r.texto.get().to_owned()))
+            .collect(),
+        e.desde,
+    ))
+}
+
+pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
     let [libro, historia, dir, s, p] = args else {
         return Err("uso: dirige LIBRO.json SESIONES.csv CARPETA SALDO PICO".into());
     };

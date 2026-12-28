@@ -113,6 +113,11 @@ path = "src/bin/cartera_seis.rs"
 repaso-noche = ["tokio/test-util", "data-pipeline/repaso-noche", "serde_json/float_roundtrip"]
 
 [[bin]]
+name = "repasa_noche"
+path = "src/bin/repasa_noche.rs"
+required-features = ["repaso-noche"]
+
+[[bin]]
 name = "dirige"
 path = "src/bin/dirige.rs"
 

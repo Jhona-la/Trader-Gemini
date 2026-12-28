@@ -4,6 +4,39 @@ use std::io::{Read, Write};
 use std::path::Path;
 use zip::ZipArchive;
 
+const ARCHIVO_PUBLICO: &str = "data.binance.vision";
+
+// El repaso comparte este origen y no permite redirecciones a otra autoridad.
+#[cfg(feature = "repaso-noche")]
+pub(crate) fn cliente_diario() -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    use std::net::ToSocketAddrs;
+    // Resolver en el hilo actual evita arrancar un trabajador de Tokio para el DNS.
+    let ips: Vec<_> = (ARCHIVO_PUBLICO, 443).to_socket_addrs()?.collect();
+    if ips.is_empty() {
+        return Err("sin dirección del archivo público".into());
+    }
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
+        .resolve_to_addrs(ARCHIVO_PUBLICO, &ips)
+        .build()?)
+}
+
+#[cfg(feature = "repaso-noche")]
+pub(crate) async fn zip_diario(
+    cliente: &reqwest::Client,
+    camino: &str,
+) -> reqwest::Result<reqwest::Response> {
+    cliente
+        .get(format!(
+            "https://{ARCHIVO_PUBLICO}/data/futures/um/daily/{camino}"
+        ))
+        .send()
+        .await
+}
+
 const SYMBOLS: &[&str] = &[
     "BTCUSDT",
     "ETHUSDT",
@@ -275,7 +308,7 @@ fn daily_aggtrades(client: &Client, symbol: &str, from: &str, to: &str) {
         let y = if m <= 2 { y + 1 } else { y };
         let date = format!("{y:04}-{m:02}-{d:02}");
         let url = format!(
-            "https://data.binance.vision/data/futures/um/daily/aggTrades/{symbol}/{symbol}-aggTrades-{date}.zip"
+            "https://{ARCHIVO_PUBLICO}/data/futures/um/daily/aggTrades/{symbol}/{symbol}-aggTrades-{date}.zip"
         );
         println!("⬇️  {date}");
         match client.get(&url).send().and_then(|r| r.bytes()) {
@@ -347,8 +380,14 @@ fn aggtrades_main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--daily") {
         let pos = args.iter().position(|a| a == "--daily").unwrap();
-        let symbol = args.get(pos + 1).cloned().unwrap_or_else(|| "BTCUSDT".into());
-        let from = args.get(pos + 2).cloned().unwrap_or_else(|| "2026-09-01".into());
+        let symbol = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "BTCUSDT".into());
+        let from = args
+            .get(pos + 2)
+            .cloned()
+            .unwrap_or_else(|| "2026-09-01".into());
         let to = args.get(pos + 3).cloned().unwrap_or_else(|| from.clone());
         daily_aggtrades(&client, &symbol, &from, &to);
         return;
@@ -428,18 +467,18 @@ fn aggtrades_main() {
                     // Spread mínimo modelado (aggTrades no traen book):
                     // 1 tick del activo ~ 0.1 bps, piso 0.5 bps.
                     // D-723 (DÉCIMA OLA · auditoría integral): EL SUELO DEL SEMI-SPREAD
-            // ES RELATIVO, NO UN IMPORTE EN DÓLARES.
-            //
-            // `max(0,01)` domina en cuanto el precio baja de 200 $: a 20 $ da
-            // 10 pb, a 2 $ 100 pb, a 0,45 $ un 4,4 % y a 0,05 $ un 40 %. El tape
-            // que este binario etiqueta como REAL alimenta el entrenamiento y la
-            // promoción de los modelos de todo el roster —VET, ZIL, GALA, ALGO,
-            // SAND, XLM, ADA…—, de modo que el gate que decide si un modelo se
-            // promueve veía un libro con un spread inventado de hasta el 40 %.
-            // El suelo físico del spread es medio tick del instrumento; sin
-            // registro de símbolos en este binario, la cota relativa (1 pb) ya es
-            // el mínimo razonable y no depende del precio del activo.
-            let half = price * 0.00005;
+                    // ES RELATIVO, NO UN IMPORTE EN DÓLARES.
+                    //
+                    // `max(0,01)` domina en cuanto el precio baja de 200 $: a 20 $ da
+                    // 10 pb, a 2 $ 100 pb, a 0,45 $ un 4,4 % y a 0,05 $ un 40 %. El tape
+                    // que este binario etiqueta como REAL alimenta el entrenamiento y la
+                    // promoción de los modelos de todo el roster —VET, ZIL, GALA, ALGO,
+                    // SAND, XLM, ADA…—, de modo que el gate que decide si un modelo se
+                    // promueve veía un libro con un spread inventado de hasta el 40 %.
+                    // El suelo físico del spread es medio tick del instrumento; sin
+                    // registro de símbolos en este binario, la cota relativa (1 pb) ya es
+                    // el mínimo razonable y no depende del precio del activo.
+                    let half = price * 0.00005;
                     ticks.push(BinTick {
                         timestamp: ts,
                         bid_price: price - half,
