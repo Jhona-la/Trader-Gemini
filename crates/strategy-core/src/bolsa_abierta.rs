@@ -16,7 +16,7 @@
 
 use crate::bolsa_cerrada::{
     cambios, con_todos, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie,
-    ANTES, DE_GOLPE, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -891,7 +891,7 @@ impl Dia {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::bolsa_cerrada::DE_SU_DINERO;
+    use crate::bolsa_cerrada::{DE_GOLPE, DE_SU_DINERO};
     use crate::bosque::HOJA;
 
     mod en_vivo;
