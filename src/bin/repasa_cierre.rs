@@ -355,7 +355,10 @@ impl Marcha {
                     m.cada_uno = numero(en_uno).zip(pierde).map(<[f64; 2]>::from);
                 }
                 ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
-                    m.cierra.extend(ms.parse().ok().zip(Cierra::lee(regla)));
+                    match ms.parse().ok().zip(Cierra::lee(regla)) {
+                        Some(x) => m.cierra.push(x),
+                        None => eprintln!("no se entiende y no se cuenta: {linea}"),
+                    }
                 }
                 ["BOLSA", "PONE", _, x, hasta] => {
                     let x = x.strip_prefix("cerrada=").and_then(|x| x.parse().ok());
