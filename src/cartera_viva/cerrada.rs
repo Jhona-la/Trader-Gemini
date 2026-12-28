@@ -312,6 +312,36 @@ pub(super) struct Quieren {
     pub(super) coge: Mapa<f64>,
 }
 
+/// Lo que va a cada lado entre semana, en partes del total, y lo más que puede ir. Cada contrato cuenta lo que se mueve cuando se
+/// mueven todos: el que va al revés que los demás, en el otro lado, y el que no se sabe, como uno corriente.
+#[derive(Default)]
+struct Lados {
+    juntos: Vec<f64>,
+    tope: Option<f64>,
+    van: [f64; 2],
+}
+
+impl Lados {
+    /// A qué lado va ese contrato con ese peso, y cuánto cuenta.
+    fn mira(&self, i: usize, peso: f64) -> (usize, f64) {
+        let x = self.juntos.get(i).filter(|x| x.is_finite());
+        let x = x.copied().unwrap_or(1.0);
+        (usize::from((x < 0.0) != (peso < 0.0)), x.abs().max(0.2))
+    }
+
+    /// Lo que todavía se le puede añadir hacia donde va.
+    fn cabe(&self, i: usize, peso: f64) -> f64 {
+        let (lado, cuenta) = self.mira(i, peso);
+        self.tope
+            .map_or(f64::INFINITY, |x| (x - self.van[lado]).max(0.0) / cuenta)
+    }
+
+    fn suma(&mut self, i: usize, peso: f64, pone: f64) {
+        let (lado, cuenta) = self.mira(i, peso);
+        self.van[lado] += pone * cuenta;
+    }
+}
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
@@ -823,17 +853,12 @@ impl Vivo {
                 0.0
             };
         }
-        // Con la bolsa abierta, lo más que va a cada lado y lo que ya va, con lo que se mueve cada uno cuando se mueven todos. Del
-        // que no se sabe, como uno corriente
-        let (juntos, de_un_lado) = match (&self.regla, self.manda.lado) {
-            (Regla::Abierta(dia, _), Some(x)) => (dia.con_todos(), x / veces),
-            _ => (Vec::new(), f64::INFINITY),
-        };
-        let mueve =
-            |i: usize| (juntos.get(i).filter(|x| x.is_finite())).map_or(1.0, |x| x.abs().max(0.2));
-        let mut lados = [0.0; 2];
+        let mut lados = Lados::default();
+        if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
+            (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
+        }
         for (i, hay) in lleva.iter().enumerate().filter(|(_, x)| x.is_finite()) {
-            lados[usize::from(*hay < 0.0)] += hay.abs() * mueve(i);
+            lados.suma(i, *hay, hay.abs());
         }
         for i in orden {
             let (s, precio, p) = (&self.nombres[i], precios[i], &mut pesos[i]);
@@ -855,8 +880,7 @@ impl Vivo {
             let abre = !freno && libre >= 0.0;
             let limite = cuenta.cabe(s, if abre { usado + libre } else { 0.0 });
             let limite = limite.min(hay + bruto.max(0.0));
-            let lado = &mut lados[usize::from(*p < 0.0)];
-            let limite = limite.min(hay + (de_un_lado - *lado).max(0.0) / mueve(i) * total);
+            let limite = limite.min(hay + lados.cabe(i, *p) * total);
             // El lote más cercano puede superar tanto el presupuesto como el techo del contrato.
             let mut ocupa = pide.max(al_lote(f, pide, precio) * precio);
             if ocupa > limite {
@@ -884,7 +908,7 @@ impl Vivo {
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
             bruto -= (ocupa - hay).max(0.0);
-            *lado += (ocupa - hay).max(0.0) / total * mueve(i);
+            lados.suma(i, *p, (ocupa - hay).max(0.0) / total);
         }
         // Fuera de aquí todos los pesos son partes de lo de siempre
         let de_siempre = veces / self.ajustes.veces;
@@ -1221,6 +1245,31 @@ pub(super) mod pruebas {
             tramos: Arc::new(tramos_simulados(nombres, 20, techo).unwrap()),
             ..Default::default()
         }
+    }
+
+    /// El uno se mueve al revés que los demás, y del dos no se sabe. El caso que debe fallar: que vender el uno no quite sitio a
+    /// comprar el cero, cuando con la misma bajada pierden los dos.
+    #[test]
+    fn el_que_se_mueve_al_reves_cuenta_en_el_otro_lado() {
+        let mut l = Lados {
+            juntos: vec![1.0, -1.5, f64::NAN, 0.01],
+            tope: Some(2.0),
+            ..Default::default()
+        };
+        l.suma(0, 0.3, 1.0);
+        l.suma(1, -0.1, 0.5);
+        let cabe = |i, peso| l.cabe(i, peso);
+        assert_eq!(
+            [cabe(0, 1.0), cabe(2, 1.0), cabe(3, 1.0)],
+            [0.25, 0.25, 1.25]
+        );
+        assert_eq!([cabe(1, -1.0), cabe(1, 1.0)], [0.25 / 1.5, 2.0 / 1.5]);
+        assert_eq!([cabe(0, -1.0), cabe(9, -1.0)], [2.0, 2.0]);
+        // Pasado el tope no cabe nada, y sin tope cabe todo
+        l.suma(0, 1.0, 5.0);
+        assert_eq!((l.cabe(0, 1.0), l.cabe(0, -1.0)), (0.0, 2.0));
+        l.tope = None;
+        assert_eq!(l.cabe(0, 1.0), f64::INFINITY);
     }
 
     /// Con la bolsa cerrada y mucho dinero se entra y se sale por partes, y cada uno lleva lo que diga la regla de ese dinero. El
