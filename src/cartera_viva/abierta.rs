@@ -1942,12 +1942,30 @@ mod pruebas {
             json!({"dolares": 32_000, "parte": [0.05, 60, 1_500], "suyo": 0.02, "nota": 100});
         let ajustes = Ajustes {
             semana: Some(sabe()),
-            ..con_regla(regla)
+            ..con_regla(regla.clone())
         };
-        let o = domingo(ajustes, 5).await;
-        assert_eq!(o.vivo.as_ref().unwrap().tope_asia("C03USDT"), Some(1_500.));
-        let hay = o.pesos["C03USDT"].0 * 7. * de_sobra().patrimonio;
+        let en_dolares = |o: &Objetivo, s: &str| o.pesos[s].0 * 7. * de_sobra().patrimonio;
+        let de_una_vez = domingo(ajustes.clone(), 5).await;
+        assert_eq!(
+            de_una_vez.vivo.as_ref().unwrap().tope_asia("C03USDT"),
+            Some(1_500.)
+        );
+        let hay = en_dolares(&de_una_vez, "C03USDT");
         assert!(hay > 0. && hay < 1_501., "{hay}");
+        // Si con la bolsa cerrada se entra por partes, los demás sí y las de Asia no: traen su tope puesto
+        let archivo = json!({"reglas": [regla], "cierres": [{"entra": [0, 60, 60]}]}).to_string();
+        let ajustes = Ajustes {
+            repartidor: Repartidor::lee(archivo.as_bytes()).map(Arc::new),
+            ..ajustes
+        };
+        let por_partes = domingo(ajustes, 5).await;
+        assert!((en_dolares(&por_partes, "C03USDT") - hay).abs() < 1e-6 && hay > 61.);
+        let mas = |o: &Objetivo| {
+            (o.pesos.keys().filter(|s| *s != "C03USDT"))
+                .map(|s| en_dolares(o, s).abs())
+                .fold(0., f64::max)
+        };
+        assert!(mas(&por_partes) < 60.01 && mas(&de_una_vez) > 61.);
     }
 
     /// A una la decide el reparto de Asia y a la otra el del cierre: el tope de la empresa es uno para las dos.

@@ -109,7 +109,7 @@ Los contratos de Asia que abren el domingo siguen con su regla; de aquí sólo t
 | entra | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
 | sale | Lo más que se suelta de un contrato en cada decisión de lo que ya no se quiere, escrito igual | Entero | [de 0 a 1, 10 o más, lo segundo o más] |
 
-Al empezar y cada vez que cambia, el programa dice con qué regla va: `BOLSA CERRADA, CON 6550 DOLARES {…}`. `repasa_cierre` la lee de ahí
+Al empezar y cada vez que cambia, el programa dice con qué regla va: `BOLSA CERRADA 1798326000000 CON 6550 DOLARES {…}`. `repasa_cierre` la lee de ahí
 para volver a operar el cierre igual, y también la acepta suelta en un archivo (`--simula … REGLA.json`).
 
 ## Del simulador (no gobiernan la corrida real)

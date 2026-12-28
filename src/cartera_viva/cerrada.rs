@@ -417,7 +417,7 @@ impl Vivo {
         if memoria.cierra != antes.3 {
             // Con esto el repaso del cierre puede volver a operarlo igual
             let dice = serde_json::to_string(&self.cierra).unwrap_or_default();
-            println!("BOLSA CERRADA, CON {capital:.0} DOLARES {dice}");
+            println!("BOLSA CERRADA {ahora} CON {capital:.0} DOLARES {dice}");
         }
         q
     }
@@ -820,8 +820,9 @@ impl Vivo {
             if pide <= hay {
                 continue;
             }
-            // Aquí se mide lo que se añade: lo que se suelta ya viene en sus trozos
-            if let Some(parte) = self.partes(capital).filter(|x| pide > hay + x) {
+            // Aquí se mide lo que se añade: lo que se suelta ya viene en sus trozos. Las de Asia del domingo traen su tope puesto
+            let parte = self.partes(capital).filter(|_| !asia.contains(s));
+            if let Some(parte) = parte.filter(|x| pide > hay + x) {
                 pide = hay + parte;
                 *p = p.signum() * pide / total;
             }
