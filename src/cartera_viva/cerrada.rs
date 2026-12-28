@@ -1345,6 +1345,14 @@ pub(super) mod pruebas {
         ] {
             assert_eq!(por_partes(mirada, dinero), dice, "{dinero}");
         }
+        // La parte de la cuenta con la que se trabaja tampoco cambia si los pesos no salen
+        let (mut v, mirada, reglas) = con_parte(0.5, 0.35, 7.0, q, json!([]));
+        let ciega = Mirada::default();
+        for (mirada, parte) in [(&ciega, 1.0), (&mirada, 0.5), (&ciega, 0.5)] {
+            let c = con_palanca(20, 1e9);
+            let q = v.pesos_de_ahora(mirada, v.mirado, &c, &reglas, &mut Memoria::default());
+            assert_eq!((q.is_ok(), v.parte), (!std::ptr::eq(mirada, &ciega), parte));
+        }
         // El margen, el dinero de cada uno y lo que se inclina llegan al reparto; con las de Asia, sólo lo que se pone entre todos
         let (mut v, ..) = con(
             0.35,
