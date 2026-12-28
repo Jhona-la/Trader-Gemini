@@ -1902,6 +1902,10 @@ mod pruebas {
 
     /// El 4 de enero a las 00:50 UTC y tantos minutos: en Nueva York es domingo, y a una de Asia se la mira desde las 00:55.
     async fn domingo(ajustes: Ajustes, minutos: u64) -> Objetivo {
+        domingo_con(ajustes, minutos, de_sobra()).await
+    }
+
+    async fn domingo_con(ajustes: Ajustes, minutos: u64, cuenta: Cuenta) -> Objetivo {
         let lunes = 1_799_020_800_000;
         let cerro = 1_798_700_400_000;
         let b = Arc::new(Feria::nueva(lunes + 50 * MINUTO_MS));
@@ -1911,7 +1915,7 @@ mod pruebas {
             cada_semana: 15_000,
             ..ajustes
         };
-        let (reglas, cuenta) = (cerrada::catalogo(&info()).unwrap(), de_sobra());
+        let reglas = cerrada::catalogo(&info()).unwrap();
         let mut m = Memoria::default();
         m.minutero.pide_cierres(&b, &a);
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1929,6 +1933,28 @@ mod pruebas {
             o.al_minuto(&foto, b.ahora(), &cuenta, &reglas, &mut m);
         }
         o
+    }
+
+    /// El caso que debe fallar: con una regla que entre semana suelta en trozos de doce dólares, lo de Asia que el domingo ya no
+    /// se quiere se queda dentro, porque ese día la orden más pequeña es de quince. El domingo sale entero.
+    #[tokio::test(start_paused = true)]
+    async fn lo_de_asia_que_el_domingo_ya_no_se_quiere_sale_entero() {
+        let regla = json!({"dolares": 100, "parte": [0.3, 20, 60], "suelta": 0.2});
+        let ajustes = Ajustes {
+            semana: Some(sabe()),
+            ..con_regla(regla)
+        };
+        let hay = -0.75;
+        let cuenta = Cuenta {
+            posiciones: Mapa::from([("C03USDT".into(), hay)]),
+            ..de_sobra()
+        };
+        let o = domingo_con(ajustes, 5, cuenta).await;
+        let (v, (peso, precio)) = (o.vivo.as_ref().unwrap(), o.pesos["C03USDT"]);
+        let minima = v.minima("C03USDT", 1e5);
+        let f = cerrada::catalogo(&info()).unwrap()["C03USDT"].limite;
+        let va = cerrada::meta(f, hay, peso * 7e5, precio, true, minima);
+        assert!(minima == 15.0 && va >= 0.0, "{minima} {peso} {va}");
     }
 
     #[tokio::test(start_paused = true)]
