@@ -570,9 +570,10 @@ fn de_golpe(
         0.0
     };
     let precio = contra + s * detras;
-    let cantidad = (golpe.dolares / precio).min(cantidad);
+    // Al vender, el mejor paga más que el último: con el último se vendería más de lo pedido
+    let cantidad = (golpe.dolares / precio.max(contra)).min(cantidad);
     let cantidad = (cantidad / regla.paso + 1e-6).floor() * regla.paso;
-    let basta = cantidad > 0.0 && cantidad * contra >= regla.minimo_usdt;
+    let basta = cantidad > 0.0 && cantidad * precio.min(contra) >= regla.minimo_usdt;
     let vale = !solo_reduce && contra > 0.0 && precio > 0.0 && sobra >= -1e-9 * contra;
     (vale && basta).then_some((lado, cantidad, precio))
 }
@@ -1537,8 +1538,15 @@ mod tests {
                 m.coge(0, 250.0, mas / espera);
                 let v = m.segundo(0, &libro(0), &[f64::NAN], false);
                 let bien = match (detras, &v[..]) {
-                    (Some(x), [Mandato::Coger { precio, .. }]) => {
+                    (
+                        Some(x),
+                        [Mandato::Coger {
+                            precio, cantidad, ..
+                        }],
+                    ) => {
+                        let dolares = cantidad * precio.max(contra);
                         (precio - contra - x * signo(lado)).abs() < 1e-9
+                            && (249.0..=250.0).contains(&dolares)
                     }
                     (None, [Mandato::Poner { precio, .. }]) => *precio == espera,
                     _ => false,
@@ -1546,6 +1554,12 @@ mod tests {
                 assert!(bien, "{mas} {v:?}");
             }
         }
+        // El mínimo de la plaza se mide con el precio de la orden: 0,051 a 99 llega, y a 98 no
+        let mut m = Mesa::nueva(vec![regla], &[0.0], 7).unwrap();
+        m.quiero(0, -5.0);
+        m.coge(0, 5.06, 2.7 / 100.5);
+        let v = m.segundo(0, &libro(0), &[f64::NAN], false);
+        assert!(matches!(v[..], [Mandato::Poner { .. }]), "{v:?}");
     }
 
     /// El libro va de 99 a 101. El caso que debe fallar: que lo que más promete espere en el libro como los demás, que coja más de
