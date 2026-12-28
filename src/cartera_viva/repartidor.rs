@@ -133,7 +133,7 @@ impl Manda {
             && (self.suelta == 0.0 || self.parte.is_some() && (0.2..=20.0).contains(&self.suelta))
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.nota)
             && self.senal <= 240
-            && (30..=570).contains(&self.antes)
+            && (0..=570).contains(&self.antes)
             && (15..=600).contains(&self.aguanta)
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.contra)
             && (0.02..=0.9).contains(&self.completa)
@@ -302,7 +302,9 @@ impl Repartidor {
             && (r.cierres.is_empty() || suben(r.cierres.iter().map(|x| x.desde).collect()))
             && r.reglas.iter().all(Manda::vale)
             && r.cierres.iter().all(Cierra::vale)
-            && r.pone.iter().all(|x| *x == 0.0 || (0.05..=1.0).contains(x))
+            && r.pone
+                .iter()
+                .all(|x| *x == 0.0 || (0.005..=1.0).contains(x))
             && r.quita.iter().all(|s| contrato_usdt(s));
         bien.then_some(r)
     }
@@ -373,10 +375,10 @@ mod pruebas {
             lee(json!({"pone": v, "reglas": [{}]})).map(|r| [r.pone(true, 0), r.pone(false, 0)])
         };
         assert_eq!(pone(json!([0.5, 0])), Some([0.5, 0.0]));
-        assert_eq!(pone(json!([0.05, 1])), Some([0.05, 1.0]));
+        assert_eq!(pone(json!([0.005, 1])), Some([0.005, 1.0]));
         for mal in [
             json!([1.1, 1]),
-            json!([1, 0.04]),
+            json!([1, 0.004]),
             json!([-0.1, 1]),
             json!([1]),
             json!(1),
@@ -419,7 +421,11 @@ mod pruebas {
             ("suelta", vec![json!(0)], vec![json!(2)]),
             ("nota", vec![json!(100)], vec![json!(5), json!(101)]),
             ("senal", vec![json!(240)], vec![json!(241), json!(-1)]),
-            ("antes", vec![json!(570)], vec![json!(29), json!(571)]),
+            (
+                "antes",
+                vec![json!(0), json!(570)],
+                vec![json!(-1), json!(571)],
+            ),
             (
                 "aguanta",
                 vec![json!(15), json!(600)],

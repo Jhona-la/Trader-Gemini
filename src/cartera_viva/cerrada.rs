@@ -269,6 +269,8 @@ impl Ajustes {
             gana: manda.gana,
             por_nota: manda.por_nota,
             a_medias: manda.completa,
+            // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
+            antes: manda.antes.min(30),
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -490,7 +492,7 @@ impl Vivo {
     }
 
     /// Con qué se reparte: lo de las opciones con `manda`, o con lo que manda con la bolsa cerrada.
-    fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
+    pub(super) fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
         let mut r = self.ajustes.reparto(cuenta, manda)?;
         r.veces = self.veces();
         if manda.is_none() {
@@ -597,7 +599,7 @@ impl Vivo {
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
-        let topes = match (&reparte, &self.regla) {
+        let mut topes = match (&reparte, &self.regla) {
             (None, _) => vec![tope; self.nombres.len()],
             (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
             (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
@@ -809,14 +811,16 @@ impl Vivo {
             // Cada reparto contó con el cupo entero de las familias que tienen de los dos
             let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
             let otro = self.reparto(capital, Some(&self.manda));
-            if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
-                let mut topes = topes;
+            if let (Some(otro), Some(dia)) = (otro, &self.asia) {
                 let de_asia = dia.topes(&otro).into_iter().enumerate();
                 for (i, tope) in de_asia.filter(|(i, _)| suyo(i)) {
                     topes[i] = tope;
                 }
-                let espera: Vec<_> = self.nombres.iter().map(|s| gana.contains_key(s)).collect();
-                r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                if let Some(r) = r {
+                    let espera: Vec<_> =
+                        self.nombres.iter().map(|s| gana.contains_key(s)).collect();
+                    r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                }
             }
         }
         for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
@@ -890,6 +894,11 @@ impl Vivo {
             let limite = cuenta.cabe(s, if abre { usado + libre } else { 0.0 });
             let limite = limite.min(hay + bruto.max(0.0));
             let limite = limite.min(hay + lados.cabe(i, *p) * total);
+            // Redondear al lote más cercano tampoco puede pasar del tope de este contrato
+            let limite = match reparte {
+                Some(_) => limite.min(topes[i].max(0.0) * total * (1.0 + 1e-9)),
+                None => limite,
+            };
             // El lote más cercano puede superar tanto el presupuesto como el techo del contrato.
             let mut ocupa = pide.max(al_lote(f, pide, precio) * precio);
             if ocupa > limite {
@@ -931,6 +940,21 @@ impl Vivo {
 
 pub(super) fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
+}
+
+/// Sin regla local puede faltar el contrato o haber fallado alguno de sus filtros.
+fn sin_regla_de_ejecucion(info: &Value, reglas: &Mapa<Reglas>) -> Resultado<Vec<String>> {
+    let mut faltan = Vec::new();
+    for f in filas(&info["symbols"])? {
+        if es_suyo(f) && f["status"] == "TRADING" && f["underlyingType"] == "EQUITY" {
+            let s = simbolo(f)?;
+            if !reglas.contains_key(s) {
+                faltan.push(s.to_owned());
+            }
+        }
+    }
+    faltan.sort_unstable();
+    Ok(faltan)
 }
 
 /// Los que se pueden operar ahora en la bolsa real.
@@ -1041,6 +1065,13 @@ pub(super) async fn calcular(
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
     let nombres = que_cotizan(&info)?;
+    let sin_regla = sin_regla_de_ejecucion(&info, reglas)?;
+    if !sin_regla.is_empty() {
+        una_vez(format!(
+            "BOLSA acciones con señal pública sin regla operable en Testnet: {}",
+            sin_regla.join(",")
+        ));
+    }
     // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
     memoria.han_vuelto = (suyos()?)
         .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
@@ -1671,6 +1702,23 @@ pub(super) mod pruebas {
     }
 
     #[test]
+    fn el_lote_no_sube_una_entrada_por_encima_del_tope_de_riesgo() {
+        let (v, mirada, mut reglas) = escenario(0.28);
+        let s = "C19USDT";
+        let cuenta = con_palanca(20, 1000.0);
+        for (paso, esperado) in [(0.10, 20.0), (0.07, 28.0), (0.30, 0.0)] {
+            let f = Filtro::new(0.01, paso, 5.0);
+            reglas.get_mut(s).unwrap().limite = f;
+            let q = v
+                .pesos(&mirada, v.mirado, &cuenta, &reglas, &mut Memoria::default())
+                .unwrap();
+            let toca = q.pesos[s].0 * 700.0;
+            let puesto = meta(f, 0.0, toca, 100.0, true, 3.5).abs() * 100.0;
+            assert!((puesto - esperado).abs() < 1e-9, "{paso} {puesto}");
+        }
+    }
+
+    #[test]
     fn si_quiere_28_y_solo_caben_20_no_redondea_por_encima_del_tramo() {
         let (v, mirada, mut reglas) = escenario(0.28);
         let s = "C19USDT";
@@ -1878,6 +1926,20 @@ pub(super) mod pruebas {
         assert!((salen[0] - 0.16).abs() < 1e-9);
         assert!((0.35..0.56).contains(&salen[1]), "{}", salen[1]);
         assert!((salen[2] - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dice_cuales_acciones_no_tienen_regla_en_la_plaza_de_prueba() {
+        let info = info();
+        let mut reglas = catalogo(&info).unwrap();
+        assert!(sin_regla_de_ejecucion(&info, &reglas).unwrap().is_empty());
+        for i in [19, 7, 8, 11] {
+            reglas.remove(&format!("C{i:02}USDT"));
+        }
+        assert_eq!(
+            sin_regla_de_ejecucion(&info, &reglas).unwrap(),
+            ["C11USDT", "C19USDT"]
+        );
     }
 
     #[tokio::test]

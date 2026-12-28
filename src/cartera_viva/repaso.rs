@@ -1188,7 +1188,10 @@ mod pruebas {
         assert!(
             vuelve.trozos[..12] == partes.trozos[..12] && vuelve.trozos[12] != partes.trozos[12]
         );
+        // La que llega cuando ya abrió no cambia nada
         assert_eq!(con(vec![(CIERRA + 49 * HORA_MS, regla)]), dio);
+        let despues = (CIERRA + 49 * HORA_MS, Cierra::default());
+        assert_eq!(con(vec![(CIERRA, regla), despues]), partes);
         // Con la parte de la cuenta que ponía en cada momento. El caso que debe fallar: que se abra algo con cero
         let pone = |cuenta: f64, pone: &[(u64, f64)]| {
             let corrida = Corrida {

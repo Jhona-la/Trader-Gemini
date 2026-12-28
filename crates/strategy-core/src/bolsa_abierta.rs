@@ -806,7 +806,7 @@ impl Dia {
         {
             return None;
         }
-        let abre = !negocia(ahora_ms);
+        let abre = !por_abrir(ahora_ms, reparto.antes);
         let entra = |c: &Contado| abre && llega[c.i] && c.mueve < GRANDE;
         // A quién primero, y con cero o menos no entra
         let primero = |c: &Contado| match notas[c.i] {
@@ -1146,6 +1146,7 @@ mod pruebas {
         gana: GANA[1],
         por_nota: GANA[0],
         a_medias: A_MEDIAS,
+        antes: 30,
         inclina: DE_GOLPE,
         familias: Vec::new(),
     };
@@ -1177,6 +1178,27 @@ mod pruebas {
                 let t = dia + minuto * MINUTO_MS;
                 assert_eq!(por_abrir(t, 30), negocia(t), "{dia} {minuto}");
             }
+        }
+    }
+
+    /// Suena la campana a las 13:30 UTC, el minuto 810. El caso que debe fallar: que la última media hora siga cerrada aunque se
+    /// pida entrar hasta el final, o que se entre mientras se negocia.
+    #[test]
+    fn repartiendo_por_riesgo_se_entra_hasta_los_minutos_que_se_digan() {
+        let (d, notas) = (sueltos(), puntos(&[9.0; N]));
+        for (antes, minuto, entra) in [
+            (30, 779, true),
+            (30, 780, false),
+            (0, 809, true),
+            (0, 810, false),
+            (0, 1_199, false),
+            (0, 1_200, true),
+        ] {
+            let r = Reparto { antes, ..REPARTO };
+            let ahora = T + (minuto - 120) * MINUTO_MS;
+            let (nada, si, no) = ([0.0; N], [true; N], [false; N]);
+            let (q, _) = (d.pesos_por_riesgo(&notas, ahora, &nada, &si, &no, &r)).unwrap();
+            assert_eq!(q.iter().any(|q| q.peso != 0.0), entra, "{antes} {minuto}");
         }
     }
 

@@ -63,7 +63,14 @@ impl Seguro {
         let tarde = self.lado != 0.0 && falta(self.desde) && !self.vivas.values().any(sirve);
         t < self.hasta || ausente || tarde
     }
-    fn siguiente(&mut self, s: &str, t: u64, c: &Cuenta, reglas: &Mapa<Reglas>) -> Option<Orden> {
+    fn siguiente(
+        &mut self,
+        s: &str,
+        t: u64,
+        c: &Cuenta,
+        reglas: &Mapa<Reglas>,
+        inmediata: bool,
+    ) -> Option<Orden> {
         (t >= self.intento).then_some(())?;
         let por_id =
             |m, id: &str| Some((m, id.to_owned(), format!("clientAlgoId={}", codificar(id))));
@@ -74,7 +81,7 @@ impl Seguro {
         if self.lado == 0.0 {
             return por_id(Delete, self.vivas.keys().next()?);
         }
-        (t.saturating_sub(self.desde) >= 30_000).then_some(())?;
+        (inmediata || t.saturating_sub(self.desde) >= 30_000).then_some(())?;
         let (p, f) = (*c.marcas.get(s)?, reglas.get(s)?.limite);
         let d = (self.salto * 0.5).max(0.05);
         let disparo = f.round_price(p * (1.0 - self.lado * d), self.lado < 0.0);
@@ -199,7 +206,11 @@ impl Motor {
         let paradas = seguros.iter().filter(|(_, a)| !a.vivas.is_empty());
         let normal = self.registro.pendientes.values();
         let vivas = normal.chain(paradas.map(|(s, _)| s));
-        oido::abre(&self.comun).cupo.mira(t, self.indice, vivas);
+        let inmediata = {
+            let mut comun = oido::abre(&self.comun);
+            comun.cupo.mira(t, self.indice, vivas);
+            comun.tope.is_some()
+        };
         for s in c.posiciones.keys() {
             seguros.entry(s.clone()).or_default();
         }
@@ -216,7 +227,7 @@ impl Motor {
                 una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
             }
             a.salto = o.and_then(|o| o.saltos.get(s)).copied().unwrap_or(a.salto);
-            if let Some(orden) = a.siguiente(s, t, c, reglas) {
+            if let Some(orden) = a.siguiente(s, t, c, reglas, inmediata) {
                 if orden.0 == Post {
                     let mut comun = oido::abre(&self.comun);
                     comun.cupo.puesta(s, true);

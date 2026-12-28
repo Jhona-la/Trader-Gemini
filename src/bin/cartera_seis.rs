@@ -198,6 +198,7 @@ fn arrancar() -> Result<(), String> {
         referencia,
         tamano: numero("TG_CARTERA_TAMANO")?.unwrap_or(1.0),
         tope: numero("TG_CARTERA_TOPE")?,
+        freno: numero("TG_CARTERA_FRENO")?,
         bolsa,
         tamano_bolsa: numero("TG_CARTERA_BOLSA_TAMANO")?,
         aprendido: sabe.as_ref(),
@@ -225,13 +226,32 @@ fn arrancar() -> Result<(), String> {
         println!("FIN {fin}");
         return Ok(());
     }
-    let aviso = aviso.map_or(String::new(), |a| format!(". AVISO: {a}"));
-    if execution_engine::reparto::activo() {
-        println!("FIN cartera Seis a cero{aviso}");
-    } else {
-        println!("FIN cuenta a cero{aviso}");
-    }
+    println!(
+        "{}",
+        despedida(execution_engine::reparto::activo(), aviso.as_deref())
+    );
     Ok(())
+}
+
+fn despedida(compartida: bool, aviso: Option<&str>) -> String {
+    match aviso {
+        Some(e) => format!("FIN sin comprobar la cuenta. AVISO: {e}"),
+        None if compartida => "FIN cartera Seis a cero".into(),
+        None => "FIN cuenta a cero".into(),
+    }
+}
+
+#[test]
+fn un_aviso_no_certifica_que_la_cuenta_este_vacia() {
+    assert_eq!(despedida(false, None), "FIN cuenta a cero");
+    assert_eq!(despedida(true, None), "FIN cartera Seis a cero");
+    for compartida in [true, false] {
+        let aviso = despedida(compartida, Some("sin contratos de bolsa"));
+        assert_eq!(
+            aviso,
+            "FIN sin comprobar la cuenta. AVISO: sin contratos de bolsa"
+        );
+    }
 }
 
 /// 0: dijo FIN. 1: puede quedar algo abierto y hay que volver a entrar a cerrarlo. 2: no lo hay, porque el

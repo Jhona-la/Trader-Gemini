@@ -524,6 +524,15 @@ impl Aperturas {
         })
     }
 
+    /// Tras la última apertura conocida no se supone que el calendario siga vigente.
+    pub(super) fn agotado(&self, s: &str, ahora: u64) -> bool {
+        self.0.get(s).is_some_and(|a| {
+            !a.sesiones
+                .iter()
+                .any(|&(_, abre)| ahora < abre.saturating_add(a.llega * MINUTO_MS))
+        })
+    }
+
     /// Si ahora se le mira porque abre o acaba de abrir su bolsa.
     pub(super) fn abre(&self, s: &str, ahora: u64) -> bool {
         let suya = |a: &Apertura| a.sesiones.iter().any(|s| a.coincide(s.1, ahora, ahora));
@@ -2608,6 +2617,8 @@ mod pruebas {
             (q.pesos[&s].0 * 7_000.0, gana)
         };
         let casi = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // Lo que se pone va en lotes enteros, y nunca por encima del tope
+        let en_lotes = |a: f64, b: f64| (a - b).abs() <= 0.02 * b;
         // Lo que se puede llevar su peor salto, y lo más que se pone en él. Lo que no se dice, lo de las opciones
         let siempre = quiere(json!({}), 0.0).await.0;
         assert!(siempre > 100.0 && siempre < 560.0, "{siempre}");
@@ -2623,13 +2634,13 @@ mod pruebas {
             (json!({"veces": siempre / 300.0 + 0.1}), siempre),
         ] {
             let hay = quiere(regla.clone(), 0.0).await.0;
-            assert!(casi(hay, pone), "{regla}: {hay} {pone}");
+            assert!(en_lotes(hay, pone), "{regla}: {hay} {pone}");
         }
         // Le falta un cuarenta por ciento
         for (completa, pone) in [(0.3, 1_000.0), (0.5, 600.0)] {
             let regla = json!({"pierde": 0.5, "en_uno": 1, "completa": completa});
             let hay = quiere(regla, 600.0).await.0;
-            assert!(casi(hay, pone), "{completa}: {hay}");
+            assert!(en_lotes(hay, pone), "{completa}: {hay}");
         }
         // Lo fijo, y tantas veces la nota
         let vende = async |veces: Value| {
@@ -2815,7 +2826,7 @@ mod pruebas {
     }
 
     /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
-    /// cuando ya está cerca.
+    /// cuando ya está cerca, o que con cero minutos la última media hora siga cerrada.
     #[tokio::test]
     async fn entre_semana_no_se_entra_cuando_nueva_york_esta_cerca() {
         for (antes, minuto, entra) in [
@@ -2823,6 +2834,8 @@ mod pruebas {
             (570, 120, false),
             (30, 659, true),
             (30, 660, false),
+            (0, 689, true),
+            (0, 690, false),
         ] {
             let (o, ..) = al_minuto(&con_regla(json!({ "antes": antes }))).await;
             let v = o.vivo.as_ref().unwrap();
@@ -2831,6 +2844,8 @@ mod pruebas {
                 entra,
                 "{antes} {minuto}"
             );
+            let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
+            assert_eq!(reparto.antes, antes.min(30));
         }
     }
 
