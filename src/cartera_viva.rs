@@ -3492,6 +3492,25 @@ impl Comun {
         Some(libre)
     }
 
+    // En la cuenta de empresas sólo Bolsa puede abrir. El margen ajeno ya incluye al otro motor.
+    fn cabe_el_margen(&self, t: u64) -> Option<()> {
+        if self.empresas.is_none() {
+            return Some(());
+        }
+        let c = self.fotos.get(1)?;
+        let mut margen = c.clone();
+        let maximo = 0.8 * self.capital()? - c.ajeno;
+        for (s, q) in &c.posiciones {
+            margen.reservar(s, q.abs() * self.marca(s, t)?);
+        }
+        for (s, &(base, total)) in &self.reservas {
+            let n = (base + total) * self.marca(s, t)?;
+            (n <= c.cabe(s, maximo)).then_some(())?;
+            margen.reservar(s, n);
+        }
+        (margen.iniciales.values().sum::<f64>() <= maximo).then_some(())
+    }
+
     fn respalda(&self, p: &Pedido, t: u64) -> bool {
         if self.tope.is_none() || p.no_abre() {
             return true;
@@ -3509,6 +3528,7 @@ impl Comun {
         // Si cambió la marca hay que volver a calcular las bandas y el mínimo.
         self.permitida(s)
             && p.vence == self.marcas[s].0 + MINUTO_MS
+            && self.cabe_el_margen(t).is_some()
             && q <= total
             && self.libre_para(s, t).is_some_and(|libre| q * m <= libre)
     }

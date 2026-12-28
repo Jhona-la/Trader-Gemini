@@ -1306,6 +1306,27 @@ fn la_reserva_necesita_respaldo_hasta_salir() {
     assert!(!comun.respalda(&p, T + 1));
 }
 
+#[test]
+fn con_empresas_la_reserva_incluye_el_libro_y_la_palanca_de_cada_uno() {
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    let mut c = cuenta(0., 50.);
+    c.ajeno = 35.;
+    c.palancas.insert(S.into(), 10);
+    c.tramos = Arc::new(tramos_simulados([S.to_owned()], 20, 1000.).unwrap());
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &c, &[(S, 0.5)]).remove(0);
+    let mut comun = oido::abre(&bolsa.comun);
+    comun.fotos[1].posiciones.insert(S.into(), 0.25);
+    comun.fotos[1].iniciales.insert(S.into(), 5.);
+    assert!(comun.respalda(&p, T)); // 35 + máximo(5, 50/10)
+    comun.fotos[1].ajeno = 35.01;
+    assert!(!comun.respalda(&p, T));
+    comun.fotos[1].ajeno = 35.;
+    comun.fotos[1].palancas.insert(S.into(), 5);
+    assert!(!comun.respalda(&p, T));
+    assert!(comun.respalda(&Pedido::cierre(S, 0.25, 98, None).unwrap(), T));
+}
+
 // Sin esperar al PUT dudoso, el GET que se le adelanta presta 30 antes de tiempo.
 #[test]
 fn un_get_temprano_no_desarma_una_ampliacion_en_viaje() {
