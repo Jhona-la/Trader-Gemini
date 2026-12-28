@@ -330,11 +330,12 @@ impl Minutero {
             return;
         }
         let hasta = regla::minutos(ahora) - CERCA;
+        let antes = self.viejos.take().map(|(_, v)| v);
         let suyos = |i: usize| {
             let [precio, indice] = &self.filas.get(&nombres[i])?.minutos;
             Some([precio.get(..hasta)?, indice.get(..hasta)?])
         };
-        self.viejos = dia.viejos(suyos).map(|v| (minuto, v));
+        self.viejos = dia.viejos(suyos, antes).map(|v| (minuto, v));
     }
 
     /// Lo que se ha movido un contrato, en logaritmos, desde el minuto que empieza en `desde` hasta el que acaba en `hasta`.
