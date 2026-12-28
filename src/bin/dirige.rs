@@ -186,7 +186,8 @@ impl Escalon {
             }
             let diferencia = simulados[j] - simulados[antes];
             exige(diferencia.is_finite(), "diferencia fuera de rango")?;
-            // Un resultado favorable aislado cuenta como mucho 1,2 dispersiones.
+            // Un resultado favorable aislado cuenta como mucho 1,2 dispersiones, y uno malo hasta 3. El 5 % de equivocarse es
+            // sobre esto recortado y en cada tramo entre dos cambios, no en toda la vida.
             let x = (diferencia / (3.0 * self.dispersion)).clamp(-1.0, 0.4);
             let evidencia = v.update(x);
             pruebas.push(json!({"id":self.reglas[j].id,"simulado":simulados[j],
@@ -262,6 +263,26 @@ impl Escalon {
     }
 }
 
+/// El escalón de una sesión es el de la regla publicada la víspera, y desde entonces la cuenta puede haber cruzado la linde: si el
+/// que toca por dinero no tiene las reglas de esa sesión, vale el que las tenga todas.
+fn escalon(lista: &[Escalon], grupo: &[Fila], dinero: f64) -> usize {
+    let suyo = lista.partition_point(|e| e.desde <= dinero) - 1;
+    let tiene = |e: &Escalon| grupo.iter().all(|f| e.reglas.iter().any(|r| r.id == f[4]));
+    let otro = || lista.iter().position(tiene).unwrap_or(suyo);
+    if tiene(&lista[suyo]) {
+        suyo
+    } else {
+        otro()
+    }
+}
+
+/// Lo que deja a medias una publicación cortada. Tarda menos de un segundo: con una hora ya no es de nadie.
+fn abandonado(tmp: &Path) -> bool {
+    let hace = fs::metadata(tmp).and_then(|m| m.modified()).ok();
+    hace.and_then(|t| t.elapsed().ok())
+        .is_some_and(|t| t.as_secs() >= 3_600)
+}
+
 fn publicar(dir: &Path, archivos: [(&str, &[u8]); 3]) -> Resultado<()> {
     fs::create_dir_all(dir)?;
     let mut nuevos = Vec::new();
@@ -270,6 +291,9 @@ fn publicar(dir: &Path, archivos: [(&str, &[u8]); 3]) -> Resultado<()> {
         for (nombre, bytes) in archivos {
             let ruta = dir.join(nombre);
             let tmp = dir.join(format!(".{nombre}.tmp"));
+            if abandonado(&tmp) {
+                fs::remove_file(&tmp)?;
+            }
             let mut f = fs::File::create_new(&tmp)?;
             nuevos.push((tmp, ruta));
             f.write_all(bytes)?;
@@ -334,7 +358,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
         exige(valido, "saldo o parte inválidos")?;
         partes[i] = parte;
         let lista = if i == 0 { &mut l.noche } else { &mut l.cierre };
-        let j = lista.partition_point(|e| e.desde <= dinero) - 1;
+        let j = escalon(lista, grupo, dinero);
         let sesion = lista[j].cerrar(grupo, dinero, parte);
         let d = sesion.map_err(|e| format!("{dia} {tipo}: {e}"))?;
         if d["anterior"] != d["elegida"] {
@@ -669,6 +693,33 @@ mod pruebas {
         c.rechaza("LIBRO no admite");
     }
 
+    /// Con 720 dólares se publica «amplia», la noche empieza con 690 y con 690 toca otro escalón. El caso que debe fallar: que
+    /// la sesión no valga y nadie renueve la regla, o que se le apunte a la de abajo. Lo vio el integrador.
+    #[test]
+    fn la_cuenta_que_cruza_la_linde_se_apunta_a_la_regla_que_se_opero() {
+        let mut c = Caso::nuevo();
+        let cruza = SESIONES.replace(";710;0;amplia;;0.07", ";690;0.25;amplia;0.02;0.07");
+        assert_ne!(cruza, SESIONES);
+        fs::write(&c.args[1], cruza).unwrap();
+        ejecutar(&c.args).unwrap();
+        let [_, diario, _] = c.leer();
+        let linea: Value = serde_json::from_str(diario.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(
+            (&linea["desde"], &linea["saldo"]),
+            (&json!(700.0), &json!(690.0))
+        );
+        assert_eq!(linea["observacion"]["operada"], "amplia");
+        // Las que sí son del suyo se quedan en él
+        let linea: Value = serde_json::from_str(diario.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(linea["desde"], json!(0.0));
+        // Con 720 manda la de arriba, y sale desde cero
+        (c.args[3], c.args[4]) = ("720".into(), "720".into());
+        ejecutar(&c.args).unwrap();
+        let regla: Value = serde_json::from_str(&c.leer()[0]).unwrap();
+        let suya = &regla["reglas"][0];
+        assert_eq!((&suya["desde"], &suya["suelta"]), (&json!(0), &json!(2)));
+    }
+
     #[test]
     fn el_grupo_necesita_todas_las_simulaciones_y_una_sola_real() {
         let c = Caso::nuevo();
@@ -761,8 +812,15 @@ mod pruebas {
         fs::write(&tmp, "ajeno").unwrap();
         let antes = c.leer();
         assert!(publicar(&c.dir, SALIDAS.map(|nombre| (nombre, &b"nuevo"[..]))).is_err());
-        assert_eq!(fs::read_to_string(tmp).unwrap(), "ajeno");
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "ajeno");
         assert_eq!(c.leer(), antes);
+        // El que dejó una que se cortó hace horas no para a las siguientes
+        let hace = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        let f = fs::File::options().write(true).open(&tmp).unwrap();
+        f.set_modified(hace).unwrap();
+        drop(f);
+        publicar(&c.dir, SALIDAS.map(|nombre| (nombre, &b"nuevo"[..]))).unwrap();
+        assert!(!tmp.exists() && c.leer().iter().all(|x| x == "nuevo"));
     }
 
     #[test]
