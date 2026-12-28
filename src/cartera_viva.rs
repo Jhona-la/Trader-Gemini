@@ -3518,6 +3518,8 @@ enum Paso {
 }
 
 struct Seguimiento {
+    // Sólo un POST propio que abre en libro puede retirarse por señal.
+    entrada: Option<Lado>,
     esperado: Option<(Lado, f64)>,
     propuesto: Option<(Lado, f64)>,
     marca: (u64, u64),
@@ -3538,6 +3540,7 @@ struct Seguimiento {
 impl Seguimiento {
     fn nuevo(turno: u64, emergencia: bool, esperado: Option<(Lado, f64)>) -> Self {
         Self {
+            entrada: None,
             esperado,
             propuesto: None,
             marca: (0, 0),
@@ -3860,6 +3863,23 @@ impl LimiteLados {
     }
 }
 
+#[derive(Default)]
+struct CambiosNota {
+    minuto: u64,
+    usados: u8,
+    vetada: bool,
+}
+
+impl CambiosNota {
+    fn contar(&mut self, ahora: u64) {
+        if ahora / MINUTO_MS > self.minuto {
+            self.minuto = ahora / MINUTO_MS;
+            self.usados = 0;
+        }
+        self.usados = self.usados.saturating_add(1);
+    }
+}
+
 struct Motor {
     // Primera y última respuesta seguidas durante la entrega.
     entrega: Option<(u64, u64)>,
@@ -3869,6 +3889,7 @@ struct Motor {
     protege: bool,
     auxiliares: JoinSet<parada::Acuse>,
     registro: Registro,
+    por_nota: Option<Mapa<CambiosNota>>,
     seguimiento: BTreeMap<u64, Seguimiento>,
     ronda: Option<Ronda>,
     /// De qué decisión es lo último que se le dijo a la mesa que no esperase. Una ronda que se hace otra vez no lo repite.
@@ -3918,6 +3939,7 @@ impl Motor {
             sin_decidir: None,
             espera: None,
             registro,
+            por_nota: None,
             seguimiento,
             ronda: None,
             dicha: None,
@@ -4408,7 +4430,13 @@ impl Motor {
         let tope = rapida.and_then(|r| r.contratos);
         let mut comun = oido::abre(&self.comun);
         for (i, mut p, compra) in altas {
-            let lleno = salida.len() == cupo;
+            let frenada = !p.no_abre()
+                && self
+                    .por_nota
+                    .as_ref()
+                    .and_then(|m| m.get(&p.simbolo))
+                    .is_some_and(|c| c.vetada || (c.minuto >= ahora / MINUTO_MS && c.usados >= 5));
+            let lleno = salida.len() == cupo || frenada;
             let mut admite = |p: &mut Pedido, r: Option<&mut Ronda>| {
                 comun.admite(p, ahora, r, i, compra).is_some()
             };
@@ -4448,9 +4476,25 @@ impl Motor {
             }
             comun.cupo.vivas[self.indice].insert(p.simbolo.clone());
             self.registro.pendientes.insert(p.id, p.simbolo.clone());
-            self.seguimiento
-                .insert(p.id, Seguimiento::nuevo(ahora, false, p.esperado));
+            let mut v = Seguimiento::nuevo(ahora, false, p.esperado);
+            if !p.no_abre() && p.precio.is_some() {
+                v.entrada = p.esperado.map(|(lado, _)| lado);
+            }
+            self.seguimiento.insert(p.id, v);
             salida.push(p);
+        }
+        if let Some(m) = &mut self.por_nota {
+            for p in &salida {
+                if !p.no_abre()
+                    || p.metodo == Metodo::Delete
+                        && self
+                            .seguimiento
+                            .get(&p.id)
+                            .is_some_and(|v| v.entrada.is_some())
+                {
+                    m.entry(p.simbolo.clone()).or_default().contar(ahora);
+                }
+            }
         }
         // Se guarda en el mismo diario que el identificador, antes del POST o PUT.
         if comun.empresas.is_some() {
@@ -5482,6 +5526,22 @@ async fn vigilar<B: Bolsa>(
                     viajes.push(marcas);
                 }
                 motor.respuesta(&p, respuesta, origen.elapsed().as_millis() as u64);
+                // El mensaje pudo llegar antes del acuse del POST o del PUT.
+                if motor.por_nota.is_some()
+                    && motor.seguimiento.values().any(|v| {
+                        v.entrada.is_some()
+                            && v.quitar
+                            && !v.en_vuelo
+                            && v.paso == Paso::Esperar
+                            && v.toca(b.ahora())
+                    })
+                {
+                    let t = b.ahora();
+                    let bajas = motor.programar(t, Vec::new(), true);
+                    if !bajas.is_empty() {
+                        camino.mandar(&mut motor, bajas, t).await;
+                    }
+                }
                 if !termina || motor.seguimiento.contains_key(&p.id) {
                     break 'acuse None;
                 }
@@ -5533,6 +5593,11 @@ async fn vigilar<B: Bolsa>(
         let ahora = por_precio.map_or(0, |_| b.ahora());
         let abierto = vivo.filter(|v| v.abierta() && v.mirado / HORA_MS == ahora / HORA_MS);
         por_precio.inspect(|_| aviso.hora(ahora, abierto.is_some()));
+        if por_precio.is_some() && abierto.is_some() {
+            motor.por_nota.get_or_insert_with(Mapa::new);
+        } else {
+            motor.por_nota = None;
+        }
         let atiende = por_precio.zip(abierto);
         let m = &mut memoria.bolsa.minutero;
         if let Some((canal, v)) = atiende {
@@ -5557,6 +5622,13 @@ async fn vigilar<B: Bolsa>(
             // El siguiente pulso cae en un múltiplo del reloj de la plaza.
             let resto = cada - b.ahora() % cada;
             pulso.reset_at(Instant::now() + Duration::from_millis(resto));
+        }
+        if por_el_precio && atiende.is_some_and(|(_, v)| aviso.revisar(v, &mut motor)) {
+            let t = b.ahora();
+            let bajas = motor.programar(t, Vec::new(), true);
+            if !bajas.is_empty() {
+                camino.mandar(&mut motor, bajas, t).await;
+            }
         }
         let despierta = !sin_cuenta && atiende.is_some_and(|(_, v)| aviso.turno(v, b.ahora()));
         if por_el_precio && !despierta {
@@ -6025,6 +6097,9 @@ async fn vigilar<B: Bolsa>(
                     o.al_minuto(&v, t, c, &reglas, &mut memoria.bolsa);
                     let leido = o.vivo.as_ref().is_some_and(|v| v.mirado == t);
                     camino.precio = aviso.causa.filter(|_| extra && leido);
+                    if leido {
+                        motor.nueva_nota();
+                    }
                     activo.inspect(|_| aviso.decidio(extra));
                 }
                 Err(e) => eprintln!("{voz}sin precios: {e}"),

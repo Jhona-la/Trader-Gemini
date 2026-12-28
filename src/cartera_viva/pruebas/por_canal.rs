@@ -172,8 +172,68 @@ fn dos_ejecuciones_del_mismo_milisegundo_pueden_aumentar_el_acumulado() {
 }
 
 #[test]
+fn una_salida_no_se_retira_por_nota() {
+    let mut m = motor();
+    m.por_nota = Some(Mapa::new());
+    let mut o = objetivo();
+    o.pesos.get_mut(S).unwrap().0 = 0.0;
+    let salida = paso(&mut m, T, &cuenta(0.75, INICIO), Some(&o)).remove(0);
+    assert!(salida.no_abre());
+    assert!(!m.invalidar_entrada(salida.id, strategy_core::bolsa_abierta::Nota::Fuera));
+    assert!(!m.seguimiento[&salida.id].quitar);
+}
+
+#[test]
+fn tres_idas_y_vueltas_reservan_siempre_la_retirada() {
+    let mut m = motor();
+    m.por_nota = Some(Mapa::new());
+    let mut p = primero(&mut m);
+    let mut enviados = 1;
+    for i in 0..10 {
+        let t = T + i * 1000;
+        m.respuesta(
+            &p,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            i,
+        );
+        assert!(m.invalidar_entrada(p.id, strategy_core::bolsa_abierta::Nota::Fuera));
+        let baja = m.programar(t, vec![], true).remove(0);
+        assert_eq!(baja.metodo, Metodo::Delete);
+        enviados += 1;
+        m.respuesta(
+            &baja,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: false,
+            }),
+            i,
+        );
+        let nueva = |id| {
+            let mut q = primero(&mut motor());
+            q.id = id;
+            q
+        };
+        assert!(m
+            .programar(t, vec![(0, nueva(20 + i), 100.)], true)
+            .is_empty());
+        m.nueva_nota();
+        let mut altas = m.programar(t, vec![(0, nueva(30 + i), 100.)], true);
+        if altas.is_empty() {
+            break;
+        }
+        p = altas.remove(0);
+        enviados += 1;
+    }
+    assert_eq!(enviados, 6);
+}
+
+#[test]
 fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
     let mut m = motor();
+    m.por_nota = Some(Mapa::new());
     let p = primero(&mut m);
     m.respuesta(
         &p,
@@ -183,7 +243,9 @@ fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
         }),
         0,
     );
-    m.seguimiento.get_mut(&p.id).unwrap().quitar = true;
+    use strategy_core::bolsa_abierta::Nota;
+    assert!(!m.invalidar_entrada(p.id, Nota::Puntos(7.)));
+    assert!(m.invalidar_entrada(p.id, Nota::Puntos(5.)));
     let quitar = m.programar(T + 1, vec![], true).remove(0);
     assert_eq!(quitar.metodo, Metodo::Delete);
     assert!(m

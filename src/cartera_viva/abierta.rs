@@ -626,8 +626,50 @@ fn hueco((c, v): (f64, f64)) -> f64 {
     }
 }
 
+fn admite_entrada(nota: Nota, lado: Lado) -> bool {
+    let puntos = match nota {
+        Nota::Puntos(x) => x,
+        Nota::Sitio(x, vale) if vale > 0. => x,
+        _ => return false,
+    };
+    let signo = if lado == Lado::Compra { 1. } else { -1. };
+    puntos.is_finite() && puntos * signo > regla::ENTRA
+}
+
+impl Motor {
+    pub(super) fn invalidar_entrada(&mut self, id: u64, nota: Nota) -> bool {
+        let Some(m) = &mut self.por_nota else {
+            return false;
+        };
+        let Some(v) = self.seguimiento.get_mut(&id) else {
+            return false;
+        };
+        let Some(lado) = v.entrada else { return false };
+        if v.quitar || v.emergencia || admite_entrada(nota, lado) {
+            return false;
+        }
+        let Some(s) = self.registro.pendientes.get(&id) else {
+            return false;
+        };
+        v.quitar = true;
+        if let Some(c) = m.get_mut(s) {
+            c.vetada = true;
+        }
+        true
+    }
+
+    pub(super) fn nueva_nota(&mut self) {
+        if let Some(m) = &mut self.por_nota {
+            for c in m.values_mut() {
+                c.vetada = false;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Despertador {
+    ultima: Option<(usize, Nota)>,
     serie: Option<(u64, regla::EnVivo<Arc<DeSemana>>, Cambios)>,
     fallo: Option<u64>,
     lados: Mapa<f64>,
@@ -688,6 +730,39 @@ impl Despertador {
         }
     }
 
+    fn rearmar(&mut self, s: &str) {
+        if let Some(lado) = self.lados.get_mut(s) {
+            *lado = 0.;
+        }
+    }
+
+    pub(super) fn revisar(&mut self, v: &Vivo, motor: &mut Motor) -> bool {
+        let Some((k, nota)) = self.ultima.take() else {
+            return false;
+        };
+        let s = &v.nombres[k];
+        // Un nuevo cruce durante el segundo de calma se decide al quedar libre.
+        if motor
+            .por_nota
+            .as_ref()
+            .and_then(|m| m.get(s))
+            .is_some_and(|c| c.vetada)
+        {
+            self.pendiente |=
+                admite_entrada(nota, Lado::Compra) || admite_entrada(nota, Lado::Venta);
+        }
+        let id = motor
+            .registro
+            .pendientes
+            .iter()
+            .find_map(|(&id, nombre)| (nombre == s).then_some(id));
+        if id.is_some_and(|id| motor.invalidar_entrada(id, nota)) {
+            self.rearmar(s);
+            return true;
+        }
+        false
+    }
+
     fn cruza(&mut self, s: &String, nota: Nota) -> bool {
         let (x, sitio) = match nota {
             Nota::Puntos(x) => (x, true),
@@ -711,6 +786,7 @@ impl Despertador {
         if let Ok(k) = v.nombres.binary_search(&s) {
             vivo.cambia(k, p.ln(), i.ln(), hueco(libro));
             let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
+            self.ultima = Some((k, nota));
             self.tiempos.push(llego.elapsed().as_micros() as u32);
             let admite = !self.fue_extra || self.libre();
             if self.cruza(&s, nota) && admite && !self.pendiente {
@@ -1108,6 +1184,63 @@ mod pruebas {
         e.decide(1_300, &de_sobra());
         assert!(e.objetivo.pesos[&s].0 > 0.0);
         assert_eq!(puestos(&e.objetivo).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn al_descruzar_se_retira_y_al_volver_despierta() {
+        let mut e = Ensayo::nuevo().await;
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe());
+        e.indice(&mut d, 1.01).await;
+        let c = de_sobra();
+        e.decide(1300, &c);
+        d.decidio(true);
+        let mut motor = motor_de_prueba();
+        motor.por_nota = Some(Mapa::new());
+        let alta = paso(&mut motor, &e, &c, 1300).remove(0);
+        motor.respuesta(
+            &alta,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            1300,
+        );
+        e.indice(&mut d, 1.0).await;
+        let (k, nota) = d.ultima.unwrap();
+        assert_eq!(k, 3);
+        assert!(!admite_entrada(nota, Lado::Compra));
+        assert!(d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor));
+        let baja = motor.programar(T + 1301, vec![], true).remove(0);
+        assert_eq!((baja.metodo, baja.id), (Metodo::Delete, alta.id));
+        motor.respuesta(
+            &baja,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: false,
+            }),
+            1302,
+        );
+        e.indice(&mut d, 1.01).await;
+        assert!(admite_entrada(d.ultima.unwrap().1, Lado::Compra));
+        d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor);
+        assert!(d.pendiente);
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        assert!(e.turno(&d, 2302));
+        e.decide(2302, &c);
+        motor.nueva_nota();
+        motor.resueltas.clear();
+        let r = motor.ronda.as_mut().unwrap();
+        r.mueve_con(
+            &e.objetivo.pesos,
+            e.objetivo.dinero(&c) * motor.tamano,
+            e.objetivo.abre(T + 2302),
+            e.objetivo.vivo.as_ref(),
+        );
+        assert_eq!(paso(&mut motor, &e, &c, 2302)[0].metodo, Metodo::Post);
+        assert!(!admite_entrada(Nota::Puntos(6.), Lado::Compra));
+        assert!(!admite_entrada(Nota::Sitio(-8., 0.), Lado::Venta));
+        assert!(admite_entrada(Nota::Sitio(-8., 1.), Lado::Venta));
     }
 
     // 3. Rojo quitando «*lado = if cruza { x.signum() } else { 0.0 }» de cruza.
