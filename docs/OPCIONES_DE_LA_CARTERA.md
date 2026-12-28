@@ -78,10 +78,11 @@ cuyo `desde` no pasa de lo que hay en la cuenta, y para cambiar de una a otra ha
 regla no dice va como siempre.
 
 También puede llevar `pone`, las dos partes de la cuenta con las que se trabaja: con la bolsa abierta y con ella cerrada. Con
-`"pone":[0.5,1]` entre semana se hace todo como si sólo hubiera la mitad del dinero, también elegir qué regla manda. Con 0 no se abre
-nada, y lo que haya se va soltando como siempre. Cada una, 0 o de 0,05 a 1; si no se dice, `[1,1]`. El freno del día mira siempre la
-cuenta entera. Y `caduca`, la hora en milisegundos desde la que se pone la mitad de lo que diga `pone`: para que quien escriba el
-archivo cada noche tenga que seguir haciéndolo.
+`"pone":[0.5,1]` entre semana se hace todo como si sólo hubiera la mitad del dinero, también elegir qué regla manda. Con 0 no se
+abre nada, y lo que haya se va soltando como siempre. Cada una, 0 o de 0,005 a 1; si no se dice, `[1,1]`. Con 6.500 dólares en
+Testnet, `[0.0077,1]` ensaya entre semana una cuenta de 50. El freno del día mira siempre la cuenta entera. Y `caduca`, la hora
+en milisegundos desde la que se pone la mitad de lo que diga `pone`: para que quien escriba el archivo cada noche tenga que
+seguir haciéndolo.
 
 | Campo | Qué es | Si no se dice | Valores que admite |
 |---|---|---|---|

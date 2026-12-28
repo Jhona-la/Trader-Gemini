@@ -302,7 +302,9 @@ impl Repartidor {
             && (r.cierres.is_empty() || suben(r.cierres.iter().map(|x| x.desde).collect()))
             && r.reglas.iter().all(Manda::vale)
             && r.cierres.iter().all(Cierra::vale)
-            && r.pone.iter().all(|x| *x == 0.0 || (0.05..=1.0).contains(x))
+            && r.pone
+                .iter()
+                .all(|x| *x == 0.0 || (0.005..=1.0).contains(x))
             && r.quita.iter().all(|s| contrato_usdt(s));
         bien.then_some(r)
     }
@@ -373,10 +375,10 @@ mod pruebas {
             lee(json!({"pone": v, "reglas": [{}]})).map(|r| [r.pone(true, 0), r.pone(false, 0)])
         };
         assert_eq!(pone(json!([0.5, 0])), Some([0.5, 0.0]));
-        assert_eq!(pone(json!([0.05, 1])), Some([0.05, 1.0]));
+        assert_eq!(pone(json!([0.005, 1])), Some([0.005, 1.0]));
         for mal in [
             json!([1.1, 1]),
-            json!([1, 0.04]),
+            json!([1, 0.004]),
             json!([-0.1, 1]),
             json!([1]),
             json!(1),
