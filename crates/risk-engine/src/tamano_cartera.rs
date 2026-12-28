@@ -551,7 +551,8 @@ mod pruebas {
     /// por semana. Lo vio el revisor de GitHub.
     #[test]
     fn cuantas_mas_veces_al_ano_menos_se_pone() {
-        let (cierres, golpe) = (cierres(0.2, 0.04, 0.03), golpe(0.5));
+        // Cierres que ganan poco y cambian mucho: ahí manda la caída de un año entero, y no el golpe
+        let (cierres, golpe) = (cierres(0.05, 0.08, 0.05), golpe(0.1));
         let pone = |al_ano| {
             let m = Manera {
                 cierres: &cierres,
@@ -561,7 +562,7 @@ mod pruebas {
             mejor_manera(&[m], 0.5, 0.3).unwrap().1
         };
         let [una, cinco] = [CIERRES_AL_ANO, 5 * CIERRES_AL_ANO].map(pone);
-        assert!(cinco > 0.0 && cinco < 0.9 * una, "{una} {cinco}");
+        assert!(cinco > 0.0 && cinco < 0.7 * una, "{una} {cinco}");
     }
 
     #[test]
