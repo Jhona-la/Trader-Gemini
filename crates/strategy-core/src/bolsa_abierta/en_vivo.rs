@@ -142,8 +142,14 @@ impl<S: std::ops::Deref<Target = Aprendido>> EnVivo<S> {
 
     /// Sustituye el último dato de la serie i. Precio e índice en logaritmos, hueco en puntos básicos.
     pub fn cambia(&mut self, i: usize, precio: f64, indice: f64, hueco: f64) {
+        self.cambia_mercado(i, precio, indice, hueco);
+    }
+
+    /// Informa si puede haber cambiado alguna medida de otra serie.
+    /// Un cambio de hueco por sí solo no se propaga.
+    pub fn cambia_mercado(&mut self, i: usize, precio: f64, indice: f64, hueco: f64) -> bool {
         let Some(Some(f)) = self.series.get_mut(i) else {
-            return;
+            return false;
         };
         let [mut p, mut a] = [[0.0]; 2];
         let salta = cambia(f.precio, &[precio], true, &mut p);
@@ -177,6 +183,7 @@ impl<S: std::ops::Deref<Target = Aprendido>> EnVivo<S> {
             m[JUNTAS - 1] = -x[19];
         }
         let k = f.puesto;
+        let anterior = self.ultimos[k];
         self.ultimos[k] = (f.ultimos + z.abs()) / 5.0;
         // Lo que se mueve una acción al dividirse no es de los demás
         if dividida.is_some() {
@@ -184,8 +191,11 @@ impl<S: std::ops::Deref<Target = Aprendido>> EnVivo<S> {
         }
         // Se sustituye el producto, sin sumar diferencias a un total que arrastraría redondeos.
         let n = self.ultimos.len();
+        let mut cambia_todo = anterior != self.ultimos[k];
         for (fila, peso) in self.aportes.chunks_exact_mut(n).zip(&f.columna) {
-            fila[k] = Aporte(m.map(|valor| peso * valor));
+            let nuevo = Aporte(m.map(|valor| peso * valor));
+            cambia_todo |= fila[k].0 != nuevo.0;
+            fila[k] = nuevo;
         }
         x[6] = -m[1];
         x[7] = -m[3];
@@ -208,6 +218,7 @@ impl<S: std::ops::Deref<Target = Aprendido>> EnVivo<S> {
             Some(_) => Err(Nota::NoSeSabe),
             None => Ok((x, noticia.filter(|h| *h < CALLA))),
         };
+        cambia_todo
     }
 
     pub(super) fn medidas(&self, i: usize) -> Visto {

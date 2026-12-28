@@ -307,20 +307,31 @@ impl Minutero {
     fn recuerda(&mut self, nombres: &[String], notas: Vec<Nota>, ahora: u64) -> Vec<Nota> {
         let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
         self.noticias.retain(|_, t| hace(*t) < regla::CALLA);
-        let una = |(s, nota): (&String, Nota)| match nota {
+        nombres
+            .iter()
+            .zip(notas)
+            .map(|(s, n)| self.recuerda_una(s, n, ahora))
+            .collect()
+    }
+
+    fn recuerda_una(&mut self, s: &str, nota: Nota, ahora: u64) -> Nota {
+        let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
+        match nota {
             Nota::Noticia(_, minutos) => {
                 let t = ahora.saturating_sub(minutos as u64 * MINUTO_MS);
-                let visto = self.noticias.entry(s.clone()).or_default();
+                let visto = match self.noticias.get_mut(s) {
+                    Some(v) => v,
+                    None => self.noticias.entry(s.to_owned()).or_default(),
+                };
                 *visto = t.max(*visto);
                 nota
             }
             Nota::Puntos(x) | Nota::Sitio(x, _) => match self.noticias.get(s) {
-                Some(t) => Nota::Noticia(x, hace(*t)),
-                None => nota,
+                Some(t) if hace(*t) < regla::CALLA => Nota::Noticia(x, hace(*t)),
+                _ => nota,
             },
             _ => nota,
-        };
-        nombres.iter().zip(notas).map(una).collect()
+        }
     }
 
     /// Resume lo de hace más de una hora, si ha acabado otro minuto o si hay otro `dia`.
@@ -669,6 +680,7 @@ impl Motor {
 
 #[derive(Default)]
 pub(super) struct Despertador {
+    mercado: bool,
     ultima: Option<(usize, Nota)>,
     serie: Option<(u64, regla::EnVivo<Arc<DeSemana>>, Cambios)>,
     fallo: Option<u64>,
@@ -751,16 +763,44 @@ impl Despertador {
             self.pendiente |=
                 admite_entrada(nota, Lado::Compra) || admite_entrada(nota, Lado::Venta);
         }
-        let id = motor
-            .registro
-            .pendientes
-            .iter()
-            .find_map(|(&id, nombre)| (nombre == s).then_some(id));
-        if id.is_some_and(|id| motor.invalidar_entrada(id, nota)) {
-            self.rearmar(s);
-            return true;
+        // Mismo estado para todos. No se construye una lista de órdenes ni se
+        // recalcula el resto de la cartera. Se despacha sólo al final del repaso.
+        let mut retirar = false;
+        let mut siguiente = motor.registro.pendientes.keys().next().copied();
+        while let Some(id) = siguiente {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let pendientes = &motor.registro.pendientes;
+            siguiente = pendientes
+                .range((Excluded(id), Unbounded))
+                .next()
+                .map(|(&id, _)| id);
+            if !motor
+                .seguimiento
+                .get(&id)
+                .is_some_and(|p| p.entrada.is_some() && !p.quitar)
+            {
+                continue;
+            }
+            let nombre = &pendientes[&id];
+            if !self.mercado && nombre != s {
+                continue;
+            }
+            let Ok(j) = v.nombres.binary_search(nombre) else {
+                continue;
+            };
+            let actual = if j == k {
+                nota
+            } else if let Some((_, vivo, _)) = &self.serie {
+                vivo.nota(j)
+            } else {
+                continue;
+            };
+            if motor.invalidar_entrada(id, actual) {
+                self.rearmar(&v.nombres[j]);
+                retirar = true;
+            }
         }
-        false
+        retirar
     }
 
     fn cruza(&mut self, s: &String, nota: Nota) -> bool {
@@ -769,7 +809,10 @@ impl Despertador {
             Nota::Sitio(x, vale) => (x, vale > 0.0),
             _ => return false,
         };
-        let lado = self.lados.entry(s.clone()).or_default();
+        let lado = match self.lados.get_mut(s) {
+            Some(lado) => lado,
+            None => self.lados.entry(s.clone()).or_default(),
+        };
         let hay = self.posiciones.get(s).copied().unwrap_or_default();
         let sirve = hay == 0.0 && sitio || x * hay < 0.0;
         if x * *lado >= 4.0 {
@@ -784,8 +827,8 @@ impl Despertador {
         let (_, vivo, rx) = self.serie.as_mut()?;
         let (llego, s, p, i, libro) = rx.recv().await?;
         if let Ok(k) = v.nombres.binary_search(&s) {
-            vivo.cambia(k, p.ln(), i.ln(), hueco(libro));
-            let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
+            self.mercado = vivo.cambia_mercado(k, p.ln(), i.ln(), hueco(libro));
+            let nota = m.recuerda_una(&s, vivo.nota(k), t);
             self.ultima = Some((k, nota));
             self.tiempos.push(llego.elapsed().as_micros() as u32);
             let admite = !self.fue_extra || self.libre();
@@ -1241,6 +1284,36 @@ mod pruebas {
         assert!(!admite_entrada(Nota::Puntos(6.), Lado::Compra));
         assert!(!admite_entrada(Nota::Sitio(-8., 0.), Lado::Venta));
         assert!(admite_entrada(Nota::Sitio(-8., 1.), Lado::Venta));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_tercero_hace_revisar_las_dos_entradas_pero_no_la_salida() {
+        let mut e = Ensayo::nuevo().await;
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe());
+        let mut motor = motor_de_prueba();
+        motor.por_nota = Some(Mapa::new());
+        for id in [4, 5, 6] {
+            let mut orden = Seguimiento::nuevo(T, false, Some((Lado::Compra, 1.)));
+            orden.en_vuelo = false;
+            orden.paso = Paso::Esperar;
+            orden.entrada = (id != 6).then_some(Lado::Compra);
+            motor.registro.pendientes.insert(id, nombre(id as usize));
+            motor.seguimiento.insert(id, orden);
+        }
+        let p = precio(3, T + 300);
+        e.canal
+            .inyecta(json!({"e":"bookTicker","s":nombre(3),"b":p*0.99,"a":p*1.01}));
+        e.anota(&mut d).await;
+        assert!(!d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor));
+        e.canal
+            .inyecta(json!({"e":"aggTrade","s":nombre(3),"a":42,"p":p*1.001}));
+        e.anota(&mut d).await;
+        assert!(d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor));
+        let bajas = motor.programar(T + 1200, vec![], true);
+        assert_eq!(bajas.iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
+        assert!(bajas.iter().all(|p| p.metodo == Metodo::Delete));
+        assert!(!motor.seguimiento[&6].quitar);
     }
 
     // 3. Rojo quitando «*lado = if cruza { x.signum() } else { 0.0 }» de cruza.
