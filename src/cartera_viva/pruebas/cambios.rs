@@ -235,11 +235,14 @@ async fn aprendizaje_y_reingreso_sin_esperar_otra_hora() {
         1,
         t,
         json!({"TG_CARTERA_BOLSA_APRENDIDO":f,
-        "TG_CARTERA_BOLSA_APRENDIDO_SHA256":sha256_hex(&arbol),"TG_CARTERA_BOLSA_QUITA":""}),
+        "TG_CARTERA_BOLSA_APRENDIDO_SHA256":sha256_hex(&arbol),"TG_CARTERA_BOLSA_QUITA":"",
+        "TG_CARTERA_BOLSA_SEMANA_QUITA":"C04USDT"}),
     );
     let anterior = Mapa::from([("TG_CARTERA_BOLSA_QUITA".into(), "C05USDT".into())]);
     c.lector(&cfg, anterior, None).unwrap().revisar(t).unwrap();
     let lote = c.tomar(t, 0).unwrap();
+    assert!(lote.ajustes.quita.is_empty());
+    assert_eq!(lote.ajustes.quita_semana, ["C04USDT".to_owned()].into());
     let libros = leer_libros(&b.datos(Dato::Libros).await.unwrap(), t).unwrap();
     let mirada = abierta::Mirada::pide(&b, false).await.unwrap();
     let nuevo = cerrada::seleccion(o.ultima, &lote.ajustes, &cuenta, &reglas, &m, &libros).unwrap();

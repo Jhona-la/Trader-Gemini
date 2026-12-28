@@ -1528,6 +1528,10 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 .ok()
                 .map(|x| x.parse().unwrap()),
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
+            quita_semana: lista(
+                &std::env::var("TG_CARTERA_BOLSA_SEMANA_QUITA").unwrap_or_default(),
+            )
+            .unwrap(),
             resultados: resultados(
                 lee("TG_CARTERA_BOLSA_RESULTADOS"),
                 lee("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),

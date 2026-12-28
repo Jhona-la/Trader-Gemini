@@ -524,6 +524,13 @@ impl Aperturas {
         })
     }
 
+    /// Los que se miran en algún momento entre ambos instantes, porque abre o acaba de abrir su bolsa.
+    pub(super) fn abren(&self, desde: u64, hasta: u64) -> BTreeSet<&str> {
+        let dentro = |a: &Apertura| (a.sesiones.iter()).any(|s| a.coincide(s.1, desde, hasta));
+        let suyos = self.0.iter().filter(|(_, a)| dentro(a));
+        suyos.map(|(s, _)| s.as_str()).collect()
+    }
+
     /// Cuántos contratos, y hasta cuándo se sabe.
     pub(super) fn cuantos(&self) -> (usize, u64) {
         let abren = self.0.values().flat_map(|a| &a.sesiones).map(|s| s.1);
@@ -1472,6 +1479,55 @@ mod pruebas {
         let pedidos = b.han_pedido();
         assert_eq!(pedidos.len(), TODOS * 2);
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
+    }
+
+    /// El caso que debe fallar: el tres tiene la nota más alta del día, pero ahí no se gana, y se compra igual. Los demás se
+    /// abren, y el tres sigue contando para saber lo que hacen.
+    #[tokio::test]
+    async fn entre_semana_no_se_abre_en_los_que_no_pagan() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let al_abrir = |abre: u64| {
+            let v = json!({ &tres: {
+                "propio": 2.0, "antes": 120, "sesiones": [[T - 10 * HORA_MS, abre]]
+            } });
+            Aperturas::lee(v.to_string().as_bytes()).map(Arc::new)
+        };
+        for (quita, aperturas, lleva, se_opera) in [
+            (false, None, 0.0, true),
+            (true, None, 0.0, false),
+            (true, None, 1.0, true),
+            (true, None, -1.0, true),
+            (true, al_abrir(T + HORA_MS), 0.0, true),
+            (true, al_abrir(T + 9 * HORA_MS), 0.0, false),
+        ] {
+            let caso = format!("{quita} {} {lleva}", aperturas.is_some());
+            let ajustes = Ajustes {
+                quita_semana: quita.then(|| tres.clone()).into_iter().collect(),
+                aperturas,
+                ..con_semana()
+            };
+            let mut cuenta = de_sobra();
+            if lleva != 0.0 {
+                cuenta.posiciones.insert(tres.clone(), lleva);
+            }
+            let mut memoria = Memoria::default();
+            b.ahora.store(T + 300, Ordering::Relaxed);
+            b.salta.store(u64::MAX, Ordering::Relaxed);
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &cuenta, &mut memoria).await;
+            let mut o = o.unwrap();
+            b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+            b.pasa(1);
+            let mirada = Mirada::pide(&b, true).await.unwrap();
+            o.al_minuto(&mirada, b.ahora(), &cuenta, &reglas, &mut memoria);
+            assert_eq!(o.pesos.contains_key(&tres), se_opera, "{caso}");
+            assert!(o.pesos[&cuatro].0 < 0.0, "{caso}");
+            let cerrada::Regla::Abierta(dia, _) = &o.vivo.as_ref().unwrap().regla else {
+                panic!("la bolsa está abierta");
+            };
+            assert_eq!(dia.saltos().len(), TODOS, "{caso}");
+        }
     }
 
     /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual. Cuando

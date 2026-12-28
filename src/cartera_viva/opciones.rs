@@ -15,7 +15,7 @@ const INTERRUPTORES: [&str; 7] = [
     "TG_CARTERA_RELEVO",
 ];
 /// Las que llevan un número, una lista o un archivo: su valor lo mira quien las usa.
-const OTRAS: [&str; 27] = [
+const OTRAS: [&str; 28] = [
     "TG_CARTERA_BOLSA_APERTURAS",
     "TG_CARTERA_BOLSA_APERTURAS_SHA256",
     "TG_CARTERA_BOLSA_APRENDIDO",
@@ -32,6 +32,7 @@ const OTRAS: [&str; 27] = [
     "TG_CARTERA_BOLSA_SEMANA",
     "TG_CARTERA_BOLSA_SEMANA_CADA",
     "TG_CARTERA_BOLSA_SEMANA_DOLARES",
+    "TG_CARTERA_BOLSA_SEMANA_QUITA",
     "TG_CARTERA_BOLSA_SEMANA_SHA256",
     "TG_CARTERA_BOLSA_TAMANO",
     "TG_CARTERA_BOLSA_VUELVE",

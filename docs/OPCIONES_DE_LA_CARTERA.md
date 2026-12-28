@@ -35,6 +35,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_FAMILIAS | Tope común al abrir o completar, en ambos repartos por riesgo. JSON `{"familias":[{"nombre":"X","motivo":"misma acción","miembros":[["AUSDT",1],["BUSDT",-1]]}]}`. −1 indica inverso | Sólo topes individuales | Ruta + TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Sin EN_UNO, grupo de menos de dos, contrato repetido, signo o archivo inválido impiden arrancar |
 | TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Huella del archivo de familias | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 | TG_CARTERA_BOLSA_QUITA | Contratos de bolsa que esta vez no se operan | Ninguno | SIMBOLOUSDT por comas | Mal escrito: no arranca (sólo con bolsa) |
+| TG_CARTERA_BOLSA_SEMANA_QUITA | Contratos en los que no se abre con la bolsa abierta, porque ahí no pagan. Lo que ya se lleva se sigue llevando, y al abrir su bolsa manda el calendario de aperturas. Con la bolsa cerrada se operan igual | Se abre en todos | Lista USDT por comas | Mal formada: no arranca |
 
 ## Cada cuánto se decide
 
@@ -61,7 +62,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
-| TG_CARTERA_CAMBIA | Lee cada 5 s un JSON con `numero`, `desde` UTC (Z o ms) y `entorno` parcial. Sólo HASTA, QUITA, EN_UNO, PIERDE, SEMANA_DOLARES y los cinco pares de archivo y SHA256. Vacío quita la opción. HASTA sólo futura y fuera de la última hora anterior | No sondea | Ruta, puede no existir | CAMBIO NO conserva la versión vigente. Si al volver de una caída no puede leer lo que ya había tomado, no arranca y el lanzador lo cierra todo |
+| TG_CARTERA_CAMBIA | Lee cada 5 s un JSON con `numero`, `desde` UTC (Z o ms) y `entorno` parcial. Sólo HASTA, QUITA, SEMANA_QUITA, EN_UNO, PIERDE, SEMANA_DOLARES y los cinco pares de archivo y SHA256. Vacío quita la opción. HASTA sólo futura y fuera de la última hora anterior | No sondea | Ruta, puede no existir | CAMBIO NO conserva la versión vigente. Si al volver de una caída no puede leer lo que ya había tomado, no arranca y el lanzador lo cierra todo |
 | TG_CARTERA_VELAS | Archivo donde quedan las velas bajadas para la corrida siguiente | Baja todo cada vez | Ruta escribible, distinta de estado y alto | Ruta con otra cosa: no la pisa; avisa y baja todo |
 | TG_CARTERA_VIGIA | La pone el lanzador para sí mismo; el programa no la mira | Nada | | |
 | TG_DIRECCION_SEIS | Archivo donde se publica la línea JSON del objetivo | No publica | Ruta escribible | Si tiene otra cosa avisa y no pisa |

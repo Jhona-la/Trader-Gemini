@@ -170,6 +170,8 @@ pub struct Configuracion<'a> {
     pub contratos_bolsa: Option<usize>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
+    /// Los contratos de bolsa en los que no se abre con la bolsa abierta, porque ahí no pagan, separados por comas.
+    pub quita_semana: Option<&'a str>,
     /// Entre semana no se lleva nada de una empresa mientras da resultados, si se sabe cuándo.
     pub resultados: Option<&'a Arc<Resultados>>,
     /// Entre semana, lo que se espera que hagan las de Asia al abrir su bolsa, si se pide.
@@ -209,6 +211,7 @@ impl Default for Configuracion<'_> {
             delante_bolsa: false,
             contratos_bolsa: None,
             quita_bolsa: None,
+            quita_semana: None,
             resultados: None,
             aperturas: None,
             familias: None,
@@ -336,6 +339,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
+        quita_semana: config.quita_semana.map_or(Ok(BTreeSet::new()), lista)?,
         resultados: config.resultados.cloned(),
         aperturas: config.aperturas.cloned(),
         familias: config.familias.cloned(),
@@ -6902,9 +6906,13 @@ mod pruebas {
         let quita = |quita_bolsa| {
             let c = Configuracion {
                 quita_bolsa,
+                quita_semana: quita_bolsa,
                 ..Default::default()
             };
-            ajustes(&c).map(|a| a.quita.into_iter().collect::<Vec<_>>().join(" "))
+            ajustes(&c).map(|a| {
+                assert_eq!(a.quita, a.quita_semana);
+                a.quita.into_iter().collect::<Vec<_>>().join(" ")
+            })
         };
         assert_eq!(quita(None).unwrap(), "");
         assert_eq!(quita(Some("")).unwrap(), "");
