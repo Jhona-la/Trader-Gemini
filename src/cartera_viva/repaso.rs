@@ -103,6 +103,8 @@ pub struct Camino {
 /// A los cuántos milisegundos de cerrar la bolsa, qué parte de lo que vale paga el que compró, y a qué precio de marca hizo la
 /// cuenta Binance, si lo dice.
 type UnPago = (u64, f64, Option<f64>);
+/// Lo que mandaba, y desde qué paso.
+type Desde<'a, T> = &'a [(usize, T)];
 
 /// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
 fn golpe(ms: u64, cae: f64) -> f64 {
@@ -676,7 +678,7 @@ impl<'a> Visto<'a> {
     fn opera(
         &self,
         mut vivos: Vec<Vivo>,
-        (cierra, pone): (&[(usize, Cierra)], &[(usize, f64)]),
+        (cierra, pone): (Desde<Cierra>, Desde<f64>),
         cuenta: f64,
         entre: std::ops::Range<usize>,
         con_pagos: bool,
