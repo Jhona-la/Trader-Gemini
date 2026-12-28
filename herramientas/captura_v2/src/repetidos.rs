@@ -79,11 +79,17 @@ impl Cerradas {
         let (c, a, m) = (self.carpetas.len(), self.archivos.len(), self.mirados);
         let mut pila = vec![raiz];
         while let Some(dir) = pila.pop() {
-            if salvo.iter().any(|s| dentro(&clave(&dir), s)) {
+            let suya = clave(&dir);
+            if salvo.iter().any(|s| dentro(&suya, s)) {
                 continue;
             }
+            // Sólo comparar archivo por archivo donde hay nombres que salvar.
+            let hijos = salvo
+                .iter()
+                .any(|s| padre(s).is_some_and(|p| misma(p, &suya)));
+            let salvo = if hijos { salvo } else { &[] };
             // Lo que no se deja leer se queda como está.
-            if !self.una(dir, limite, &mut pila).unwrap_or(true) {
+            if !self.una(dir, limite, &mut pila, salvo).unwrap_or(true) {
                 self.carpetas.truncate(c);
                 self.archivos.truncate(a);
                 self.mirados = m;
@@ -98,12 +104,16 @@ impl Cerradas {
         dir: PathBuf,
         limite: SystemTime,
         pila: &mut Vec<PathBuf>,
+        salvo: &[String],
     ) -> io::Result<bool> {
-        // De git sólo los objetos: lo demás lo reescribe en su sitio.
-        let dir = match dir.ends_with(".git") {
-            true => dir.join("objects"),
-            false => dir,
-        };
+        // También si .git es el propio lote. Los objetos vuelven a pasar por salvo.
+        if dir.ends_with(".git") {
+            let objetos = dir.join("objects");
+            if fs::symlink_metadata(&objetos).is_ok_and(|m| m.is_dir()) {
+                pila.push(objetos);
+            }
+            return Ok(true);
+        }
         let fecha = fs::metadata(&dir)?.modified()?;
         let n = self.carpetas.len() as u32;
         let mut mios = Vec::new();
@@ -115,6 +125,13 @@ impl Cerradas {
             }
             if t.is_dir() {
                 pila.push(e.path());
+                continue;
+            }
+            if salvo.iter().any(|s| misma(&clave(&e.path()), s)) {
+                // Para unir aquí habría que ocupar ese nombre temporal.
+                if e.file_name() == NUEVO {
+                    return Ok(false);
+                }
                 continue;
             }
             if e.file_name() == NUEVO {
@@ -155,8 +172,13 @@ impl Cerradas {
 }
 
 /// SHA-256 de los primeros `hasta` bytes.
-fn huella(p: &Path, hasta: u64) -> Option<[u8; 32]> {
-    let mut f = File::open(p).ok()?.take(hasta);
+fn huella(p: &Path, id: (u64, u64), hasta: u64) -> Option<[u8; 32]> {
+    let f = File::open(p).ok()?;
+    // Un editor pudo sustituir al representante sin cambiar su tamaño ni su fecha.
+    if identidad_abierta(&f).ok()?.0 != id {
+        return None;
+    }
+    let mut f = f.take(hasta);
     let mut h = Sha256::new();
     let mut b = vec![0; 1 << 16];
     loop {
@@ -200,35 +222,63 @@ fn en_paralelo<T: Sync, R: Send>(
     sale.into_iter().map(|x| x.1).collect()
 }
 
+/// Identidad observada antes de leer un solo nombre del grupo.
+#[derive(Clone, Copy)]
+struct Nombre {
+    i: usize,
+    id: (u64, u64),
+}
+
+/// Un grupo por archivo físico. Sólo se lee si hay otro del mismo tamaño.
+fn por_archivo(c: &Cerradas, modo: Option<&ModoFondo>) -> Vec<Vec<Nombre>> {
+    let mut tallas = HashMap::new();
+    for a in &c.archivos {
+        *tallas.entry(a.bytes).or_insert(0usize) += 1;
+    }
+    let v: Vec<_> = (0..c.archivos.len())
+        .filter(|&i| tallas[&c.archivos[i].bytes] > 1)
+        .collect();
+    let ids = en_paralelo(&v, modo, |&i| Some(identidad(&c.ruta(i)).ok()?.0));
+    let mut g: HashMap<(u64, u64), Vec<Nombre>> = HashMap::new();
+    for (i, id) in v.iter().zip(ids) {
+        if let Some(id) = id {
+            g.entry(id).or_default().push(Nombre { i: *i, id });
+        }
+    }
+    // Si todos los nombres de esa talla son del mismo archivo, ni siquiera se lee el principio.
+    g.into_values()
+        .filter(|x| x.len() < tallas[&c.archivos[x[0].i].bytes])
+        .collect()
+}
+
 /// Los grupos de archivos con el mismo contenido, los que más ocupan primero.
-fn iguales(c: &Cerradas, modo: Option<&ModoFondo>) -> Vec<(Vec<usize>, [u8; 32])> {
-    let agrupa = |v: Vec<usize>, hasta: u64| {
-        let h = en_paralelo(&v, modo, |&i| huella(&c.ruta(i), hasta));
-        let mut g: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
-        for (i, h) in v.into_iter().zip(h) {
+fn iguales(c: &Cerradas, modo: Option<&ModoFondo>) -> Vec<(Vec<Nombre>, [u8; 32])> {
+    let agrupa = |v: Vec<Vec<Nombre>>, hasta: u64| {
+        let h = en_paralelo(&v, modo, |x| huella(&c.ruta(x[0].i), x[0].id, hasta));
+        let mut g: HashMap<(u64, [u8; 32]), Vec<Vec<Nombre>>> = HashMap::new();
+        for (x, h) in v.into_iter().zip(h) {
             if let Some(h) = h {
-                g.entry((c.archivos[i].bytes, h)).or_default().push(i);
+                g.entry((c.archivos[x[0].i].bytes, h)).or_default().push(x);
             }
         }
         g.retain(|_, v| v.len() > 1);
         g
     };
-    let mut tallas: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, a) in c.archivos.iter().enumerate() {
-        tallas.entry(a.bytes).or_default().push(i);
-    }
-    tallas.retain(|_, v| v.len() > 1);
-    let primero = agrupa(tallas.into_values().flatten().collect(), PRINCIPIO);
+    let primero = agrupa(por_archivo(c, modo), PRINCIPIO);
     let (enteros, largos): (Vec<_>, Vec<_>) =
         primero.into_iter().partition(|((b, _), _)| *b <= PRINCIPIO);
     let largos = agrupa(largos.into_iter().flat_map(|x| x.1).collect(), u64::MAX);
     let mut g: Vec<_> = enteros
         .into_iter()
         .chain(largos)
-        .map(|((_, h), v)| (v, h))
+        .map(|((_, h), v)| {
+            let mut v: Vec<_> = v.into_iter().flatten().collect();
+            v.sort_unstable_by_key(|n| n.i);
+            (v, h)
+        })
         .collect();
     g.sort_unstable_by_key(|(v, _)| {
-        std::cmp::Reverse((c.archivos[v[0]].bytes * v.len() as u64, v[0]))
+        std::cmp::Reverse((c.archivos[v[0].i].bytes * v.len() as u64, v[0].i))
     });
     g
 }
@@ -245,14 +295,19 @@ struct Ficha {
 
 impl Ficha {
     /// Nada si ha cambiado desde que se miró.
-    fn de(c: &Cerradas, i: usize) -> Option<Self> {
+    fn de(c: &Cerradas, nombre: Nombre) -> Option<Self> {
+        let i = nombre.i;
         let ruta = c.ruta(i);
         let m = fs::metadata(&ruta).ok()?;
         let a = &c.archivos[i];
         if m.len() != a.bytes || m.modified().ok()? != a.escrito {
             return None;
         }
-        let (id, nombres) = identidad(&ruta, &m).ok()?;
+        let (id, nombres) = identidad(&ruta).ok()?;
+        // También puede cambiar un nombre que no se leyó.
+        if id != nombre.id {
+            return None;
+        }
         Some(Self {
             i,
             id,
@@ -269,7 +324,10 @@ impl Ficha {
         let f = abre_quieto(&self.ruta).ok()?;
         let m = f.metadata().ok()?;
         let suyo = m.len() == a.bytes && m.modified().ok()? == a.escrito;
-        (suyo && identidad(&self.ruta, &m).ok()?.0 == self.id).then_some(f)
+        (suyo
+            && identidad_abierta(&f).ok()?.0 == self.id
+            && identidad(&self.ruta).ok()?.0 == self.id)
+            .then_some(f)
     }
 }
 
@@ -288,13 +346,24 @@ fn abre_quieto(p: &Path) -> io::Result<File> {
 }
 
 /// (unidad, número de archivo) y cuántos nombres tiene.
+fn identidad(p: &Path) -> io::Result<((u64, u64), u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        identidad_abierta(&File::options().access_mode(0).open(p)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(identidad_unix(&fs::metadata(p)?))
+    }
+}
+
 #[cfg(windows)]
-fn identidad(p: &Path, _: &fs::Metadata) -> io::Result<((u64, u64), u64)> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+fn identidad_abierta(f: &File) -> io::Result<((u64, u64), u64)> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let f = File::options().access_mode(0).open(p)?;
     // SAFETY: el identificador vive hasta el final y la estructura es nuestra.
     let i = unsafe {
         let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
@@ -311,9 +380,14 @@ fn identidad(p: &Path, _: &fs::Metadata) -> io::Result<((u64, u64), u64)> {
 }
 
 #[cfg(not(windows))]
-fn identidad(_: &Path, m: &fs::Metadata) -> io::Result<((u64, u64), u64)> {
+fn identidad_abierta(f: &File) -> io::Result<((u64, u64), u64)> {
+    Ok(identidad_unix(&f.metadata()?))
+}
+
+#[cfg(not(windows))]
+fn identidad_unix(m: &fs::Metadata) -> ((u64, u64), u64) {
     use std::os::unix::fs::MetadataExt;
-    Ok(((m.dev(), m.ino()), m.nlink()))
+    ((m.dev(), m.ino()), m.nlink())
 }
 
 fn solo_lectura(p: &Path, si: bool) -> io::Result<()> {
@@ -330,7 +404,7 @@ fn solo_lectura(p: &Path, si: bool) -> io::Result<()> {
 /// archivo, y los demás se quedarían sin él.
 fn borra(p: &Path) -> io::Result<()> {
     fs::remove_file(p).or_else(|e| {
-        let (_, nombres) = identidad(p, &fs::metadata(p)?)?;
+        let (_, nombres) = identidad(p)?;
         if nombres > 1 {
             return Err(e);
         }
@@ -392,6 +466,14 @@ pub fn unir(
     let limite = ahora - Duration::from_secs(regla.sin_tocar_d * 86_400);
     let mut c = Cerradas::default();
     for d in &regla.donde {
+        // La propia raíz también puede ser un enlace o la carpeta de Git.
+        if !fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if d.ends_with(".git") {
+            c.lote(d.clone(), limite, &regla.salvo);
+            continue;
+        }
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 c.lote(e.path(), limite, &regla.salvo);
@@ -413,7 +495,7 @@ pub fn unir(
             m.esperar_si_pausa();
         }
         let cuantos = grupo.len();
-        let mut v: Vec<_> = grupo.iter().filter_map(|&i| Ficha::de(&c, i)).collect();
+        let mut v: Vec<_> = grupo.into_iter().filter_map(|n| Ficha::de(&c, n)).collect();
         u.se_quedan += (cuantos - v.len()) as u64;
         // Se queda el que menos ocupa (Windows ya lo tiene comprimido) y, a igualdad, el más viejo.
         v.sort_by_key(|f| (f.ocupa, c.archivos[f.i].escrito));

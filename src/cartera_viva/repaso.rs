@@ -89,6 +89,8 @@ pub struct Corrida {
     pub cada_uno: Option<[f64; 2]>,
     pub suelta: Option<f64>,
     pub cierra: Vec<(u64, Cierra)>,
+    /// La parte de la cuenta que ponía, y desde cuándo. Con cero no abría nada.
+    pub pone: Vec<(u64, f64)>,
     pub desde: u64,
     pub hasta: u64,
     pub contratos: BTreeSet<String>,
@@ -110,6 +112,8 @@ pub struct Camino {
 /// A los cuántos milisegundos de cerrar la bolsa, qué parte de lo que vale paga el que compró, y a qué precio de marca hizo la
 /// cuenta Binance, si lo dice.
 type UnPago = (u64, f64, Option<f64>);
+/// Lo que mandaba, y desde qué paso.
+type Desde<'a, T> = &'a [(usize, T)];
 
 /// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
 fn golpe(ms: u64, cae: f64) -> f64 {
@@ -644,7 +648,7 @@ impl<'a> Visto<'a> {
             };
             let vivos = self.vivos(&self.fotos, &ajustes);
             let regla = [(0, Cierra::de_todos(aversion, garantia))];
-            self.opera(vivos, &regla, cuenta, 1..self.dicen.len(), con_pagos)
+            self.opera(vivos, (&regla, &[]), cuenta, 1..self.dicen.len(), con_pagos)
         })
     }
 
@@ -669,7 +673,10 @@ impl<'a> Visto<'a> {
         let cierra: Vec<_> = (corrida.cierra.iter())
             .map(|(ms, regla)| (paso(*ms), *regla))
             .collect();
-        Ok(self.opera(vivos, &cierra, corrida.cuenta, entre, con_pagos))
+        let pone: Vec<_> = (corrida.pone.iter())
+            .map(|(ms, x)| (paso(*ms), *x))
+            .collect();
+        Ok(self.opera(vivos, (&cierra, &pone), corrida.cuenta, entre, con_pagos))
     }
 
     /// Cuánto se parece a esto lo que dice otro archivo de lo aprendido: la correlación, mirando cada diez minutos.
@@ -695,6 +702,7 @@ impl<'a> Visto<'a> {
             cierra: Cierra::default(),
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
+            parte: 1.0,
             asia: None,
             #[cfg(test)]
             notas: None,
@@ -722,11 +730,12 @@ impl<'a> Visto<'a> {
         vivo.pesos(&mirada, ahora, lleva, reglas, &mut Memoria::default())
     }
 
-    /// El cierre con `cuenta` dólares. En los pasos de `entre` se decide, con la regla que mandaba en ese paso, y después se sale.
+    /// El cierre con `cuenta` dólares. En los pasos de `entre` se decide, con la regla que mandaba en ese paso y la parte de la
+    /// cuenta que ponía, y después se sale.
     fn opera(
         &self,
         mut vivos: Vec<Vivo>,
-        cierra: &[(usize, Cierra)],
+        (cierra, pone): (Desde<Cierra>, Desde<f64>),
         cuenta: f64,
         entre: std::ops::Range<usize>,
         con_pagos: bool,
@@ -775,7 +784,7 @@ impl<'a> Visto<'a> {
                         llenas += u32::from(o.falta < 0.5 * filtro.step_size);
                         let algo = queda.abs() > 0.5 * filtro.step_size;
                         tiene[*i] = if algo { queda } else { 0.0 };
-                        pone(&mut lleva, &todos[*i].nombre, tiene[*i]);
+                        apunta(&mut lleva, &todos[*i].nombre, tiene[*i]);
                     }
                 }
                 precios[*i] = self.paso(k)[*j].ultimo;
@@ -795,18 +804,22 @@ impl<'a> Visto<'a> {
                 let vivo = &mut vivos[k / PASOS_POR_HORA];
                 vivo.cierra = (cierra.iter().rfind(|(desde, _)| *desde <= k))
                     .map_or_else(Cierra::default, |(_, regla)| *regla);
+                // Hasta que lo dijo por primera vez, lo primero que dijo
+                let parte = pone.iter().rfind(|(desde, _)| *desde <= k);
+                vivo.parte = parte.or(pone.first()).map_or(1.0, |x| x.1);
                 if k == entre.start || k.is_multiple_of(PASOS_POR_HORA) {
                     let faltan = vivo.les_falta_palanca(&lleva);
                     lleva.palancas.extend(faltan);
                 }
                 // Si no salen, se quedan los de antes
                 if let Ok(q) = self.decide(vivo, k, &lleva) {
-                    let dinero = hay * veces;
+                    let suyo = vivo.dinero(&lleva);
+                    let (dinero, abre) = (suyo * veces, vivo.parte > 0.0);
                     for (j, i, filtro) in &suyos {
                         let nombre = &todos[*i].nombre;
                         let toca = q.pesos.get(nombre).map_or(0.0, |p| p.0 * dinero);
-                        let orden = vivo.minima(nombre, hay);
-                        quiere[*i] = meta(*filtro, tiene[*i], toca, precios[*i], true, orden);
+                        let orden = vivo.minima(nombre, suyo);
+                        quiere[*i] = meta(*filtro, tiene[*i], toca, precios[*i], abre, orden);
                         // Lo que corre prisa se cruza: al que compra, o al que vende
                         let sobra = tiene[*i] - quiere[*i];
                         let precio = self.paso(k)[*j].libro[usize::from(sobra < 0.0)];
@@ -814,7 +827,7 @@ impl<'a> Visto<'a> {
                             dio[*i] += sobra * precio - (sobra * precio).abs() * CRUZAR;
                             llenas += 1;
                             tiene[*i] = quiere[*i];
-                            pone(&mut lleva, nombre, tiene[*i]);
+                            apunta(&mut lleva, nombre, tiene[*i]);
                         }
                     }
                 }
@@ -863,7 +876,7 @@ impl<'a> Visto<'a> {
     }
 }
 
-fn pone(lleva: &mut Cuenta, nombre: &str, tiene: f64) {
+fn apunta(lleva: &mut Cuenta, nombre: &str, tiene: f64) {
     if tiene == 0.0 {
         lleva.posiciones.remove(nombre);
     } else {
@@ -979,7 +992,7 @@ mod pruebas {
         let mut lleva = cierre.cuenta.clone();
         lleva.patrimonio = 5e3;
         for (i, p) in visto.cuentan.iter().zip(visto.paso(k)).take(10) {
-            pone(&mut lleva, &cierre.contratos[*i].nombre, 1e3 / p.ultimo);
+            apunta(&mut lleva, &cierre.contratos[*i].nombre, 1e3 / p.ultimo);
         }
         let ya = |v: &Visto| {
             let mut vivos = v.vivos(&v.fotos, &ajustes);
@@ -992,6 +1005,7 @@ mod pruebas {
             cada_uno: Some([0.56, 0.09]),
             suelta,
             cierra: Vec::new(),
+            pone: Vec::new(),
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos: cierre.nombres().map(String::from).collect(),
@@ -1288,6 +1302,7 @@ mod pruebas {
             cada_uno: None,
             suelta: None,
             cierra: Vec::new(),
+            pone: Vec::new(),
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos,
@@ -1329,7 +1344,38 @@ mod pruebas {
         assert!(
             vuelve.trozos[..12] == partes.trozos[..12] && vuelve.trozos[12] != partes.trozos[12]
         );
+        // La que llega cuando ya abrió no cambia nada
         assert_eq!(con(vec![(CIERRA + 49 * HORA_MS, regla)]), dio);
+        let despues = (CIERRA + 49 * HORA_MS, Cierra::default());
+        assert_eq!(con(vec![(CIERRA, regla), despues]), partes);
+        // Con la parte de la cuenta que ponía en cada momento. El caso que debe fallar: que se abra algo con cero
+        let pone = |cuenta: f64, pone: &[(u64, f64)]| {
+            let corrida = Corrida {
+                cuenta,
+                pone: pone.to_vec(),
+                ..corrida(todos.clone())
+            };
+            visto.como_el_programa(&corrida).unwrap()
+        };
+        assert_eq!(pone(5e3, &[(CIERRA, 1.0)]), dio);
+        for nada in [[(CIERRA, 0.0)], [(tarde, 0.0)]] {
+            let nada = pone(5e3, &nada);
+            assert_eq!((nada.gana, nada.llenas), (0.0, 0));
+        }
+        // Justo antes de que se separe el cinco: ya no se compra
+        let suelta = pone(5e3, &[(CIERRA, 1.0), (CIERRA + 5 * HORA_MS, 0.0)]);
+        assert_eq!(suelta.trozos[..2], dio.trozos[..2]);
+        assert!(
+            suelta.llenas < dio.llenas,
+            "{} {}",
+            suelta.llenas,
+            dio.llenas
+        );
+        let cinco = suelta.de_cada_uno.get("C05USDT").copied();
+        assert!(cinco.unwrap_or_default() < 0.5 * suyo, "{cinco:?} {suyo}");
+        // Con la mitad del doble, los mismos dólares o casi: lo que se gana también se parte
+        let media = pone(1e4, &[(CIERRA, 0.5)]).de_cada_uno["C05USDT"];
+        assert!((media / suyo - 1.0).abs() < 0.05, "{media} {suyo}");
 
         let maneras = [
             [5e3, 7.0, 0.09, 0.0, 0.0],

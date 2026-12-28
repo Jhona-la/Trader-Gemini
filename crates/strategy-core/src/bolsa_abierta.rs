@@ -15,8 +15,8 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie, ANTES,
-    DE_GOLPE, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie,
+    ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -47,7 +47,7 @@ const REVUELTO: usize = 120;
 /// básicos más.
 pub const GANA: [f64; 2] = [2.0, 10.0];
 /// Lo que tiene que faltar de lo suyo, en partes de ello, para completar el que se llenó a medias.
-const A_MEDIAS: f64 = 0.25;
+pub const A_MEDIAS: f64 = 0.25;
 /// Lo que se aguanta uno que ya no promete nada, en milisegundos.
 pub const AGUANTA_MS: u64 = 60 * MINUTO_MS;
 /// El que en una hora se ha movido más de tantas veces lo suyo no se abre durante estos minutos: es una noticia, y el contrato
@@ -776,6 +776,11 @@ impl Dia {
         reparto.topes(self.series, &self.contratos)
     }
 
+    /// Como [`crate::bolsa_cerrada::Foto::con_todos`].
+    pub fn con_todos(&self) -> Vec<f64> {
+        con_todos(self.series, &self.contratos)
+    }
+
     /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva espera en el libro a venderse con ganancia,
     /// y sale si la nota va en contra o si, pasada una hora, ya no va a favor. Al que se llenó a medias y promete como para
     /// entrar se le pide lo que falta, como una entrada más: trae a la vez el peso nuevo y a cuánto se vendería si al final no
@@ -801,7 +806,7 @@ impl Dia {
         {
             return None;
         }
-        let abre = !negocia(ahora_ms);
+        let abre = !por_abrir(ahora_ms, reparto.antes);
         let entra = |c: &Contado| abre && llega[c.i] && c.mueve < GRANDE;
         // A quién primero, y con cero o menos no entra
         let primero = |c: &Contado| match notas[c.i] {
@@ -820,7 +825,7 @@ impl Dia {
                 Nota::Puntos(x) | Nota::Sitio(x, _) if hay != 0.0 => {
                     let a_favor = x * hay.signum();
                     if a_favor >= -reparto.contra && !(viejos[c.i] && a_favor < 0.0) {
-                        let gana = GANA[0] * a_favor.max(0.0) + reparto.gana;
+                        let gana = reparto.por_nota * a_favor.max(0.0) + reparto.gana;
                         salida[c.i] = Quiero {
                             peso: hay,
                             gana: if reparto.gana > 0.0 { gana * 1e-4 } else { 0.0 },
@@ -828,7 +833,7 @@ impl Dia {
                     }
                     let suyo = reparto.tope(c);
                     let falta = suyo - hay.abs();
-                    if entra(c) && a_favor > ENTRA && falta >= A_MEDIAS * suyo {
+                    if entra(c) && a_favor > ENTRA && falta >= reparto.a_medias * suyo {
                         entran.push((primero(c), hay.signum() * falta, c));
                     }
                 }
@@ -886,7 +891,7 @@ impl Dia {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::bolsa_cerrada::DE_SU_DINERO;
+    use crate::bolsa_cerrada::{DE_GOLPE, DE_SU_DINERO};
     use crate::bosque::HOJA;
 
     mod en_vivo;
@@ -1139,6 +1144,9 @@ mod pruebas {
         suyo: DE_SU_DINERO,
         contra: ENTRA,
         gana: GANA[1],
+        por_nota: GANA[0],
+        a_medias: A_MEDIAS,
+        antes: 30,
         inclina: DE_GOLPE,
         familias: Vec::new(),
         suelta: None,
@@ -1175,6 +1183,27 @@ mod pruebas {
                 let t = dia + minuto * MINUTO_MS;
                 assert_eq!(por_abrir(t, 30), negocia(t), "{dia} {minuto}");
             }
+        }
+    }
+
+    /// Suena la campana a las 13:30 UTC, el minuto 810. El caso que debe fallar: que la última media hora siga cerrada aunque se
+    /// pida entrar hasta el final, o que se entre mientras se negocia.
+    #[test]
+    fn repartiendo_por_riesgo_se_entra_hasta_los_minutos_que_se_digan() {
+        let (d, notas) = (sueltos(), puntos(&[9.0; N]));
+        for (antes, minuto, entra) in [
+            (30, 779, true),
+            (30, 780, false),
+            (0, 809, true),
+            (0, 810, false),
+            (0, 1_199, false),
+            (0, 1_200, true),
+        ] {
+            let r = Reparto { antes, ..REPARTO };
+            let ahora = T + (minuto - 120) * MINUTO_MS;
+            let (nada, si, no) = ([0.0; N], [true; N], [false; N]);
+            let (q, _) = (d.pesos_por_riesgo(&notas, ahora, &nada, &si, &no, &r)).unwrap();
+            assert_eq!(q.iter().any(|q| q.peso != 0.0), entra, "{antes} {minuto}");
         }
     }
 

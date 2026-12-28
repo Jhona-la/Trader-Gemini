@@ -378,10 +378,15 @@ pub struct Reparto {
     pub quita: f64,
     /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho. Lo normal, [`DE_SU_DINERO`].
     pub suyo: f64,
-    /// Con la bolsa abierta, los puntos básicos en contra con que se suelta lo que se lleva, y los que se piden, además de dos
+    /// Con la bolsa abierta, los puntos básicos en contra con que se suelta lo que se lleva, y los que se piden, además de tantas
     /// veces la nota, para venderlo con ganancia. Con cero no se pone a la venta.
     pub contra: f64,
     pub gana: f64,
+    pub por_nota: f64,
+    /// Con la bolsa abierta, lo que tiene que faltarle a uno para completarlo, en partes de su tope.
+    pub a_medias: f64,
+    /// Con la bolsa abierta, los minutos antes de que abra Nueva York en que ya no entra ninguno. Lo normal, 30.
+    pub antes: u64,
     /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// La parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Con ello, la cartera se inclina menos
@@ -650,6 +655,13 @@ impl Aprendido {
     }
 }
 
+/// Lo que se mueve cada uno cuando la media de todos se mueve uno, por su sitio en la foto. `NaN` en los que no cuentan.
+pub(crate) fn con_todos(series: usize, contratos: &[Contado]) -> Vec<f64> {
+    let mut mueve = vec![f64::NAN; series];
+    (contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
+    mueve
+}
+
 impl Foto {
     pub fn saltos(&self) -> Vec<(usize, f64)> {
         self.contratos.iter().map(|c| (c.i, c.salto())).collect()
@@ -828,9 +840,7 @@ impl Foto {
 
     /// Lo que se mueve cada contrato cuando la media de todos se mueve uno. `NaN` en los que no cuentan.
     pub fn con_todos(&self) -> Vec<f64> {
-        let mut mueve = vec![f64::NAN; self.series];
-        (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
-        mueve
+        con_todos(self.series, &self.contratos)
     }
 
     /// Como [`Foto::pesos`], pero cada contrato lleva lo suyo: hasta su tope el que más se espera que gane, después el
@@ -1684,6 +1694,9 @@ pub(crate) mod pruebas {
         suyo: DE_SU_DINERO,
         contra: 6.0,
         gana: 10.0,
+        por_nota: 2.0,
+        a_medias: 0.25,
+        antes: 30,
         inclina: DE_GOLPE,
         familias: Vec::new(),
         suelta: None,

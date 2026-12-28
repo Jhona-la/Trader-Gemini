@@ -524,6 +524,15 @@ impl Aperturas {
         })
     }
 
+    /// Tras la última apertura conocida no se supone que el calendario siga vigente.
+    pub(super) fn agotado(&self, s: &str, ahora: u64) -> bool {
+        self.0.get(s).is_some_and(|a| {
+            !a.sesiones
+                .iter()
+                .any(|&(_, abre)| ahora < abre.saturating_add(a.llega * MINUTO_MS))
+        })
+    }
+
     /// Si ahora se le mira porque abre o acaba de abrir su bolsa.
     pub(super) fn abre(&self, s: &str, ahora: u64) -> bool {
         let suya = |a: &Apertura| a.sesiones.iter().any(|s| a.coincide(s.1, ahora, ahora));
@@ -2094,6 +2103,7 @@ mod pruebas {
         canal: Option<Canal>,
         feria: Feria,
         empieza: tokio::time::Instant,
+        patrimonio: f64,
         /// Cuándo no contestan los libros donde se opera.
         ciego: std::ops::Range<u64>,
         indices: Mutex<Vec<u64>>,
@@ -2108,6 +2118,7 @@ mod pruebas {
                 canal,
                 feria,
                 empieza: tokio::time::Instant::now(),
+                patrimonio: de_sobra().patrimonio,
                 ciego,
                 indices: Mutex::default(),
                 puestas: Mutex::default(),
@@ -2129,7 +2140,7 @@ mod pruebas {
                 estado: &carpeta.join("estado.json"),
                 alto: &carpeta.join("ALTO"),
                 hasta: Some(T + 8 * MINUTO_MS),
-                referencia: Some((dia_utc(T), 1e5)),
+                referencia: Some((dia_utc(T), self.patrimonio)),
                 tamano: ajustes.veces,
                 ..Default::default()
             };
@@ -2167,6 +2178,7 @@ mod pruebas {
         async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
             Ok(Cuenta {
                 palancas: (0..TODOS).map(|i| (nombre(i), 20)).collect(),
+                patrimonio: self.patrimonio,
                 ..de_sobra()
             })
         }
@@ -2265,6 +2277,25 @@ mod pruebas {
                 .iter()
                 .all(|(s, ..)| s == "C03USDT" || s == "C04USDT"));
         }
+    }
+
+    /// El caso que debe fallar: que las órdenes salgan del doble, porque en algún sitio se cuente con la cuenta entera.
+    #[tokio::test(start_paused = true)]
+    async fn con_media_cuenta_el_motor_pone_lo_mismo_que_con_la_mitad_del_dinero() {
+        let mut salen = Vec::new();
+        for (patrimonio, pone) in [(1e5, 0.5), (5e4, 1.0)] {
+            let r = json!({"pone": [pone, 1], "reglas": [{}]}).to_string();
+            let ajustes = Ajustes {
+                repartidor: Repartidor::lee(r.as_bytes()).map(Arc::new),
+                ..con_semana()
+            };
+            let mut b = EnMarcha::nueva(None, Feria::nueva(T), 0..0);
+            b.patrimonio = patrimonio;
+            let b = Arc::new(b);
+            b.corre(ajustes, false).await;
+            salen.push(std::mem::take(&mut *b.puestas.lock().unwrap()));
+        }
+        assert!(!salen[0].is_empty() && salen[0] == salen[1], "{salen:?}");
     }
 
     /// Dos prometen tanto que no esperan. En la primera decisión, con la ronda recién hecha, tampoco. En el minuto cuatro no se
@@ -2491,7 +2522,15 @@ mod pruebas {
 
     /// Un minuto después de la primera decisión: con qué se decide, qué se ve, a qué hora, y lo que se recuerda.
     async fn al_minuto(ajustes: &Ajustes) -> (Objetivo, Mirada, u64, Memoria, Mapa<Reglas>) {
-        let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        si_saltan(2, ajustes).await
+    }
+
+    async fn si_saltan(
+        cuantos: usize,
+        ajustes: &Ajustes,
+    ) -> (Objetivo, Mirada, u64, Memoria, Mapa<Reglas>) {
+        let (mut b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        b.cuantos = cuantos;
         let reglas = cerrada::catalogo(&info()).unwrap();
         let o = calcular(&b, &reglas, T - HORA_MS, ajustes, &de_sobra(), &mut memoria).await;
         b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
@@ -2557,6 +2596,164 @@ mod pruebas {
                 };
                 assert!(pide, "{caso}");
             }
+        }
+    }
+
+    /// El tres hay que comprarlo. El caso que debe fallar: que con más dinero se siga poniendo lo que dicen las opciones, o que se
+    /// ponga entre todos más de lo que dicen.
+    #[tokio::test]
+    async fn cada_escalon_dice_cuanto_se_pone_y_a_cuanto_se_vende() {
+        use strategy_core::bolsa_cerrada::QUITA;
+        // Con mil dólares en la cuenta y llevando eso del tres, los que quiere y a cuántos puntos básicos los vende
+        let quiere = async |regla: Value, hay: f64| {
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con_regla(regla)).await;
+            let s = nombre(3);
+            let c = con_uno(1_000.0, &s, hay, &mirada);
+            memoria.desde = Mapa::from([(s.clone(), (true, ahora - MINUTO_MS))]);
+            let v = o.vivo.as_ref().unwrap();
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap();
+            let gana = q.gana.get(&s).map_or(0.0, |x| x * 1e4);
+            (q.pesos[&s].0 * 7_000.0, gana)
+        };
+        let casi = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // Lo que se pone va en lotes enteros, y nunca por encima del tope
+        let en_lotes = |a: f64, b: f64| (a - b).abs() <= 0.02 * b;
+        // Lo que se puede llevar su peor salto, y lo más que se pone en él. Lo que no se dice, lo de las opciones
+        let siempre = quiere(json!({}), 0.0).await.0;
+        assert!(siempre > 100.0 && siempre < 560.0, "{siempre}");
+        for (regla, pone) in [
+            (json!({"pierde": QUITA}), siempre),
+            (json!({"pierde": QUITA / 2.0}), siempre / 2.0),
+            (json!({"pierde": 0.5}), 560.0),
+            (json!({"pierde": 0.5, "en_uno": 0.2}), 200.0),
+            (json!({"pierde": 0.5, "en_uno": 1.2, "dolares": 700}), 700.0),
+            (json!({"veces": 20}), siempre),
+            // Uno solo se inclina: con menos entre todos no le queda sitio
+            (json!({"veces": siempre / 300.0 - 0.1}), 0.0),
+            (json!({"veces": siempre / 300.0 + 0.1}), siempre),
+        ] {
+            let hay = quiere(regla.clone(), 0.0).await.0;
+            assert!(en_lotes(hay, pone), "{regla}: {hay} {pone}");
+        }
+        // Le falta un cuarenta por ciento
+        for (completa, pone) in [(0.3, 1_000.0), (0.5, 600.0)] {
+            let regla = json!({"pierde": 0.5, "en_uno": 1, "completa": completa});
+            let hay = quiere(regla, 600.0).await.0;
+            assert!(en_lotes(hay, pone), "{completa}: {hay}");
+        }
+        // Lo fijo, y tantas veces la nota
+        let vende = async |veces: Value| {
+            quiere(json!({"gana": 30, "por_nota": veces}), siempre)
+                .await
+                .1
+        };
+        let nota = (vende(json!(2)).await - 30.0) / 2.0;
+        assert!(nota > 6.0 && casi(vende(json!(0)).await, 30.0), "{nota}");
+        assert!(casi(vende(json!(5)).await, 30.0 + 5.0 * nota));
+        assert!(casi(
+            quiere(json!({"gana": 30}), siempre).await.1,
+            30.0 + 2.0 * nota
+        ));
+    }
+
+    /// El caso que debe fallar: que lo vendido haga sitio a lo comprado, o que se suelte lo que ya había. Si todo salta a la vez, lo
+    /// que gana se cierra enseguida a su precio y deja de tapar lo demás.
+    #[tokio::test]
+    async fn hacia_un_mismo_lado_no_se_lleva_mas_de_lo_que_diga_la_regla() {
+        // Lo que se quiere del tres, a comprar, y lo que se queda del cinco y del ocho, que ya se llevan, en dólares de los que
+        // se mueven como todos
+        let quiere = async |lado: Value, cinco: f64, ocho: f64| {
+            let regla = json!({"lado": lado, "aguanta": 120});
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con_regla(regla)).await;
+            let v = o.vivo.as_ref().unwrap();
+            let cerrada::Regla::Abierta(dia, _) = &v.regla else {
+                panic!("cerrada");
+            };
+            let mueven = dia.con_todos();
+            let cuanto = |i: usize| mueven[i].abs().max(0.2);
+            let mut c = con_uno(1_000.0, &nombre(5), cinco / cuanto(5), &mirada);
+            let otro = con_uno(1_000.0, &nombre(8), ocho / cuanto(8), &mirada);
+            c.posiciones.extend(otro.posiciones);
+            memoria.desde = Mapa::from([
+                (nombre(5), (cinco > 0.0, ahora - MINUTO_MS)),
+                (nombre(8), (ocho > 0.0, ahora - MINUTO_MS)),
+            ]);
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap().pesos;
+            [3, 5, 8].map(|i| q[&nombre(i)].0 * 7_000.0 * cuanto(i))
+        };
+        let mut aprieta = 0;
+        for (lado, cinco, ocho) in [
+            (1.0, 0.0, 0.0),
+            (1.0, 800.0, 0.0),
+            (1.5, 1_300.0, 0.0),
+            (1.5, 800.0, 0.0),
+            (1.0, 1_300.0, 0.0),
+            (1.0, -800.0, 0.0),
+            (1.0, 800.0, -700.0),
+        ] {
+            let sin_tope = quiere(Value::Null, cinco, ocho).await;
+            let cabe = f64::max(1_000.0 * lado - f64::max(cinco, 0.0), 0.0);
+            let q = quiere(json!(lado), cinco, ocho).await;
+            // Un lote del tres son cuatro dólares
+            let bien = (q[0] - sin_tope[0].min(cabe)).abs() < 8.0 && q[0] < cabe + 1e-6;
+            let sigue = (q[1] - cinco).abs().max((q[2] - ocho).abs()) < 1e-6;
+            assert!(bien && sigue, "{lado} {cinco} {ocho}: {q:?} {sin_tope:?}");
+            aprieta += usize::from(sin_tope[0] > cabe + 100.0);
+        }
+        assert_eq!(aprieta, 4);
+    }
+
+    /// Hay que comprar el tres y el cinco, y se lleva uno que esta hora no tiene velas. El caso que debe fallar: que ése no quite
+    /// sitio, porque no está en la lista, o que cada uno mire el tope sin contar al que acaba de entrar.
+    #[tokio::test]
+    async fn el_tope_de_un_lado_cuenta_tambien_al_que_no_tiene_velas_y_al_que_acaba_de_entrar() {
+        // Lo que se compra entre los dos, en dólares de los que se mueven como todos
+        let compra = async |lado: Value, lleva: f64, con_precio: bool| {
+            let ajustes = Ajustes {
+                en_uno: Some(1.0),
+                pierde: 0.5,
+                ..con_regla(json!({ "lado": lado }))
+            };
+            let (o, mut mirada, ahora, mut memoria, reglas) = si_saltan(3, &ajustes).await;
+            let v = o.vivo.as_ref().unwrap();
+            let cerrada::Regla::Abierta(dia, _) = &v.regla else {
+                panic!("cerrada");
+            };
+            let mueven = dia.con_todos();
+            let otro = "OTROUSDT".to_string();
+            assert!(!v.nombres.contains(&otro));
+            let mut c = Cuenta {
+                patrimonio: 1_000.0,
+                posiciones: Mapa::from([(otro.clone(), lleva / 100.0)]),
+                palancas: Mapa::from([(otro.clone(), 5)]),
+                ..Default::default()
+            };
+            if con_precio {
+                mirada.precios.insert(otro, 100.0);
+            } else {
+                c.iniciales.insert(otro, lleva.abs() / 5.0);
+            }
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap().pesos;
+            let cuanto = |i: usize| q[&nombre(i)].0 * 7_000.0 * mueven[i].abs().max(0.2);
+            cuanto(3) + cuanto(5)
+        };
+        let todo = compra(Value::Null, 0.0, true).await;
+        assert!(todo > 1_400.0, "{todo}");
+        let caben = todo - 300.0;
+        for (lleva, con_precio, queda) in [
+            (0.0, true, caben),
+            (300.0, true, caben - 300.0),
+            (300.0, false, caben - 300.0),
+            (-300.0, true, caben),
+            (caben, false, 0.0),
+        ] {
+            let hay = compra(json!(caben / 1_000.0), lleva, con_precio).await;
+            // Un lote de cada uno: diez dólares entre los dos
+            let bien = hay < queda + 1e-6 && hay > queda - 20.0;
+            assert!(bien, "{lleva} {con_precio}: {hay} {queda}");
         }
     }
 
@@ -2629,7 +2826,7 @@ mod pruebas {
     }
 
     /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
-    /// cuando ya está cerca.
+    /// cuando ya está cerca, o que con cero minutos la última media hora siga cerrada.
     #[tokio::test]
     async fn entre_semana_no_se_entra_cuando_nueva_york_esta_cerca() {
         for (antes, minuto, entra) in [
@@ -2637,6 +2834,8 @@ mod pruebas {
             (570, 120, false),
             (30, 659, true),
             (30, 660, false),
+            (0, 689, true),
+            (0, 690, false),
         ] {
             let (o, ..) = al_minuto(&con_regla(json!({ "antes": antes }))).await;
             let v = o.vivo.as_ref().unwrap();
@@ -2645,6 +2844,8 @@ mod pruebas {
                 entra,
                 "{antes} {minuto}"
             );
+            let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
+            assert_eq!(reparto.antes, antes.min(30));
         }
     }
 
@@ -2714,6 +2915,40 @@ mod pruebas {
                     lleva = toca;
                 }
             }
+        }
+    }
+
+    /// El caso que debe fallar: un trozo que no llega a la orden más pequeña, o que es un solo lote, no se manda nunca, y lo que ya
+    /// no se quiere se queda dentro.
+    #[tokio::test]
+    async fn entre_semana_un_trozo_siempre_da_para_una_orden() {
+        let ajustes = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            ..con_regla(json!({"parte": [0, 60, 60], "suelta": 0.2}))
+        };
+        // Cada contrato vale unos 400 dólares: un trozo de 12 son tres lotes de los pequeños, y de los grandes, dos es lo menos
+        for (lote, lotes) in [(0.01, 3.0), (0.25, 2.0)] {
+            let (o, mirada, ahora, mut memoria, mut reglas) = al_minuto(&ajustes).await;
+            let (s, v) = (nombre(3), o.vivo.as_ref().unwrap());
+            let precio = mirada.precios[&s];
+            let f = Filtro::new(0.01, lote, 5.0);
+            reglas.get_mut(&s).unwrap().limite = f;
+            // Vendidos, y hay que comprar. Todo, en contratos
+            let mut lleva = -3.0;
+            let mut veces = 0;
+            while lleva < 0.0 {
+                let c = con_uno(1_000.0, &s, lleva * precio, &mirada);
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let toca = q.unwrap().pesos[&s].0 * 14_000.0;
+                let orden = cerrada::minima(14_000.0, v.orden(1_000.0));
+                let va = cerrada::meta(f, lleva, toca, precio, true, orden);
+                assert!(va > lleva, "{lote}: se queda en {lleva}");
+                let van = (va - lleva) / lote;
+                assert!(va > -1e-9 || (van - lotes).abs() < 1e-6, "{lote}: {van}");
+                (lleva, veces) = (va, veces + 1);
+            }
+            assert!(veces > 4, "{lote}: {veces}");
         }
     }
 

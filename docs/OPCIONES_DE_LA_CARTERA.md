@@ -10,6 +10,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 |---|---|---|---|---|
 | TG_CARTERA_TAMANO | Multiplica las posiciones de los modelos, de 1 a 5 veces el capital | 1.0 | Número de 1 a 5 | No numérico o fuera de rango: no arranca |
 | TG_CARTERA_TOPE | Tope de veces el capital entre los dos motores; con él Binance cuenta las órdenes de los dos juntas | Sin tope: cada motor cuenta las suyas | Número de 1 a 20 | Fuera de rango: no arranca |
+| TG_CARTERA_EMPRESAS | Sólo permite abrir los contratos de empresas enumerados que el catálogo clasifica como EQUITY de Bolsa en USDT. Las salidas siguen libres | Ausente, sin restricción adicional | Símbolos USDT separados por comas. Requiere Bolsa dedicada, sin parejas y TOPE de 1 a 14 | Lista vacía, mal escrita o configuración incompatible impide arrancar |
 | TG_CARTERA_PAREJAS | Veces el capital en parejas (misma moneda vendida en un contrato y comprada en el otro) | 0: ninguna | 0.1 a 5, o 0 | Fuera de rango o con reparto de cuenta: no arranca |
 | TG_CARTERA_BOLSA_TAMANO | Tamaño propio de los contratos de bolsa | El de TG_CARTERA_TAMANO | 1 a 8; hasta 14 sólo con TG_CARTERA_BOLSA_EN_UNO | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |
@@ -53,6 +54,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
 | TG_CARTERA_BOLSA_PARADA | Parada en Binance por cada posición de bolsa y temporizador si el programa calla | Off | `1` | Otro valor: no arranca |
+| TG_CARTERA_FRENO | Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó | 0,05 por cada vez el tamaño, y 0,10 como mucho | De 0.05 a 0.5 | Fuera de rango o no numérico: no arranca |
 | TG_CARTERA_BOLSA_VUELVE | Minutos de espera tras el freno del día antes de volver a entrar, una vez al día | Sin espera extra | Entero de 15 a 240, sólo con bolsa | Fuera de rango o no numérico: no arranca. El 27 de diciembre no pasó su examen: no se usa |
 | TG_CARTERA_MUEVE | Cambia la misma orden GTX con PUT en vez de quitar y poner | Off | `1` | Otro valor: no arranca |
 | TG_CARTERA_HASTA | Hora UTC en milisegundos en la que cierra todo y termina | Sin cierre solo | u64 en ms | No numérico: no arranca; hora pasada: vacía al arrancar |
@@ -76,20 +78,33 @@ El archivo lleva `quita`, los contratos en los que no se abre con la bolsa abier
 cuyo `desde` no pasa de lo que hay en la cuenta, y para cambiar de una a otra hay que apartarse un 10 % de ese dinero. Lo que una
 regla no dice va como siempre.
 
+También puede llevar `pone`, las dos partes de la cuenta con las que se trabaja: con la bolsa abierta y con ella cerrada. Con
+`"pone":[0.5,1]` entre semana se hace todo como si sólo hubiera la mitad del dinero, también elegir qué regla manda. Con 0 no se
+abre nada, y lo que haya se va soltando como siempre. Cada una, 0 o de 0,005 a 1; si no se dice, `[1,1]`. Con 6.500 dólares en
+Testnet, `[0.0077,1]` ensaya entre semana una cuenta de 50. El freno del día mira siempre la cuenta entera. Y `caduca`, la hora
+en milisegundos desde la que se pone la mitad de lo que diga `pone`: para que quien escriba el archivo cada noche tenga que
+seguir haciéndolo.
+
 | Campo | Qué es | Si no se dice | Valores que admite |
 |---|---|---|---|
 | desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
+| veces | Lo que se pone entre todos, en veces la cuenta. Nunca más que lo que digan las opciones | Lo de las opciones | De 1 a 20 |
+| en_uno | Lo más que se pone en un contrato, en partes de la cuenta. Lo que ya se lleva no se recorta al pasar a una regla con menos, y lo mismo con `pierde` y `dolares` | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 2 |
+| pierde | La parte de la cuenta que se puede llevar su peor salto | TG_CARTERA_BOLSA_PIERDE | De 0,01 a 0,5 |
 | dolares | Lo más que se pone en un contrato, en dólares | Sin tope | 10 o más |
 | suyo | De lo que se negocia de un contrato al día, la parte que se lleva como mucho | 0,002 | De 0,0005 a 0,05 |
 | parte | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
-| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere | Entero | 0, o de 1 a 20 con `parte` |
+| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere. Cada trozo es de diez dólares o de dos lotes como poco | Entero | 0, o de 0,2 a 20 con `parte` |
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
-| antes | Minutos antes de que abra Nueva York en que ya no se entra | 30 | De 30 a 570 |
+| antes | Minutos antes de que abra Nueva York en que ya no se entra. Con 0 se entra hasta que suena la campana | 30 | De 0 a 570 |
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
-| gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
+| completa | Lo que tiene que faltarle a uno para completarlo, en partes de su tope | 0,25 | De 0,02 a 0,9 |
+| gana | Lo que se lleva espera a venderse a estos puntos básicos más `por_nota` veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 1.000 |
+| por_nota | Cuántas veces la nota se le suma a `gana` | 2 | De 0 a 10 |
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
+| lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
 | cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |
 
 ## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)

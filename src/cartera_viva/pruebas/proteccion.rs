@@ -900,6 +900,24 @@ async fn diez_segundos_de_velas_no_retrasan_la_parada_ni_el_cierre() {
 }
 
 #[tokio::test]
+async fn con_tope_la_primera_posicion_ya_pide_parada() {
+    let (b, mut m) = iniciar();
+    oido::abre(&m.comun).tope = Some(14.);
+    pulso(&b, &mut m, 0, 100., false).await;
+    let vivas = b.plaza.lock().unwrap().vivas();
+    assert_eq!(vivas.len(), 1);
+    assert_eq!(vivas[0]["positionSide"], "LONG");
+    assert_eq!(numero(&vivas[0]["triggerPrice"]).unwrap(), 89.5);
+    pulso(&b, &mut m, 250, 100., false).await;
+    drop(m);
+    let mut p = b.plaza.lock().unwrap();
+    assert_eq!(p.vivas(), vivas);
+    p.avanzar(T + 1_000);
+    assert_eq!(p.caer(A), 10.5);
+    assert!(!p.posiciones.contains_key(A));
+}
+
+#[tokio::test]
 async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir() {
     let (b, mut m) = iniciar();
     let vivas = || b.plaza.lock().unwrap().vivas();
@@ -1223,6 +1241,85 @@ async fn tras_el_corte_adopta_y_al_terminar_no_quedan_paradas_ni_relojes() {
         .iter()
         .any(|(_, q, _, _)| q.ends_with("countdownTime=0")));
     assert!(!m.bloqueada(A, T + 60_000));
+}
+
+#[tokio::test]
+async fn al_volver_del_corte_cierra_el_llenado_tardio_y_concilia_las_dos_listas() {
+    let (b, mut m) = iniciar();
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.posiciones.insert(A.into(), 0.25);
+        p.esperando = Abiertas::from([(7, B.into()), (8, C.into())]);
+        m.registro.pendientes = p.esperando.clone();
+        m.registro.siguiente = 9;
+    }
+    for ms in [0, 30_000, 45_000] {
+        pulso(&b, &mut m, ms, 100., false).await;
+    }
+    let diario = m.registro.clone();
+    drop(m);
+    {
+        let mut p = b.plaza.lock().unwrap();
+        p.sin_red = true;
+        p.avanzar(T + 50_000);
+        assert_eq!(p.esperando.remove(&7).as_deref(), Some(B));
+        p.posiciones.insert(B.into(), 0.25);
+        // Sin proceso nadie ha puesto la parada del llenado nuevo.
+        assert_eq!(p.vivas().len(), 1);
+        assert_eq!(p.vivas()[0]["symbol"], A);
+        p.avanzar(T + 164_999);
+        assert!(p.esperando.contains_key(&8));
+        p.avanzar(T + 165_000);
+        assert!(p.esperando.is_empty() && p.posiciones.len() == 2);
+    }
+    assert!(b.abiertas().await.is_err());
+    b.plaza.lock().unwrap().sin_red = false;
+    b.reservada().await.unwrap();
+    let mut m = Motor::nuevo(diario, b.ahora());
+    m.iniciar_paradas(b.as_ref(), true);
+    m.tamano = 14.;
+    let pendientes = m.gestionar(b.ahora(), &Mapa::new(), true, None).unwrap();
+    assert_eq!(pendientes.len(), 2);
+    for p in pendientes {
+        assert_eq!(p.metodo, Metodo::Get);
+        m.respuesta(&p, interpretar(&p, 400, r#"{"code":-2013}"#), 10_000);
+    }
+    assert!(m.revisar_abiertas());
+    m.confirmar(&b.abiertas().await.unwrap(), b.ahora())
+        .unwrap();
+    assert!(m.contrastar_cuenta && m.registro.pendientes.is_empty());
+    m.resueltas.clear();
+    let mut c = b.cuenta(true).await.unwrap();
+    c.patrimonio = 44.99;
+    m.contrastar_cuenta = false;
+    let reglas = b.contratos().await.unwrap();
+    let salir = m
+        .decidir(Foto {
+            ahora: b.ahora(),
+            cuenta: Some(&c),
+            objetivo: None,
+            reglas: &reglas,
+            libros: &Mapa::new(),
+            referencia: Some((dia_utc(T), 50.)),
+            confiable: true,
+        })
+        .unwrap();
+    assert_eq!(salir.len(), 2);
+    for p in salir {
+        assert_eq!(p.esperado, Some((Lado::Venta, 0.25)));
+        m.respuesta(&p, b.orden(&p).await, 10_100);
+    }
+    assert!(despedir(b.as_ref()).await.is_err());
+    for ms in [176_000, 177_000, 178_000, 179_000] {
+        pulso(&b, &mut m, ms, 100., true).await;
+    }
+    m.resueltas.clear();
+    let finalizada = b.cuenta(true).await.unwrap();
+    assert!(m.a_cero(Some(&finalizada)) && m.limpia());
+    assert!(despedir(b.as_ref()).await.unwrap().is_none());
+    let p = b.plaza.lock().unwrap();
+    assert!(p.posiciones.is_empty() && p.esperando.is_empty());
+    assert!(p.vivas().is_empty() && p.vencen.is_empty());
 }
 
 #[tokio::test]

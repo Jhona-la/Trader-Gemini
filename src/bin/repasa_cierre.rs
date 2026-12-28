@@ -427,6 +427,8 @@ struct DeVerdad {
 struct Marcha {
     /// Cuándo, y lo que había en la cuenta.
     cuentas: Vec<(u64, f64)>,
+    /// La parte de la cuenta que ponía, y desde cuándo.
+    pone: Vec<(u64, f64)>,
     veces: Option<f64>,
     /// Lo más que ponía en un contrato y lo que se podía llevar su peor salto, si cada uno llevaba lo suyo.
     cada_uno: Option<[f64; 2]>,
@@ -438,7 +440,7 @@ struct Marcha {
 
 impl Marcha {
     fn lee(texto: &str) -> Self {
-        let mut m = Self::default();
+        let (mut m, mut pone, mut caduca) = (Self::default(), 1.0, u64::MAX);
         let numero = |x: &str| x.trim_end_matches(':').parse().ok();
         for linea in texto.lines() {
             match *linea.split_whitespace().collect::<Vec<_>>() {
@@ -455,12 +457,27 @@ impl Marcha {
                 }
                 ["BOLSA", "SUELTA", x, ..] => m.suelta = numero(x),
                 ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
-                    m.cierra.extend(ms.parse().ok().zip(Cierra::lee(regla)));
+                    match ms.parse().ok().zip(Cierra::lee(regla)) {
+                        Some(x) => m.cierra.push(x),
+                        None => eprintln!("no se entiende y no se cuenta: {linea}"),
+                    }
+                }
+                ["BOLSA", "PONE", _, x, hasta] => {
+                    let x = x.strip_prefix("cerrada=").and_then(|x| x.parse().ok());
+                    pone = x.unwrap_or(1.0);
+                    let hasta = hasta.strip_prefix("caduca=").and_then(|x| x.parse().ok());
+                    caduca = hasta.unwrap_or(u64::MAX);
                 }
                 ["BOLSA", "CUENTA", ms, hay, ..] => {
                     let hay = hay.strip_prefix("patrimonio=").and_then(|x| x.parse().ok());
                     let hay = ms.parse().ok().zip(hay.filter(|x: &f64| *x > 0.0));
                     m.cuentas.extend(hay);
+                    if let Some((ms, _)) = hay {
+                        let parte = pone * if ms > caduca { 0.5 } else { 1.0 };
+                        if m.pone.last().is_none_or(|(_, x)| *x != parte) {
+                            m.pone.push((ms, parte));
+                        }
+                    }
                 }
                 ["BOLSA", "TAMANO", v, "veces", ..] if m.veces.is_none() => {
                     m.veces = v.parse().ok()
@@ -527,6 +544,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             cada_uno: m.cada_uno,
                             suelta: m.suelta,
                             cierra: m.cierra.clone(),
+                            pone: m.pone.clone(),
                             desde,
                             hasta,
                             contratos: BTreeSet::new(),
@@ -922,6 +940,7 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> R
             }
             None => Vec::new(),
         },
+        pone: Vec::new(),
         desde: cierre.empieza,
         hasta: cierre.vuelve,
         contratos: cierre.nombres().map(str::to_owned).collect(),
@@ -1269,10 +1288,13 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000,\"aversion\":12,\"garantia\":0.9}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\n",
-                dice(300, 2000.0),
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA PONE abierta=1 cerrada=0.5 caduca={3}\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000,\"aversion\":12,\"garantia\":0.9}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\nBOLSA PONE abierta=1 cerrada=0 caduca=no\n{4}",
+                // Pone la mitad, y el archivo ha caducado: la mitad de la mitad
+                dice(300, 8000.0),
                 minuto(300),
-                minuto(330)
+                minuto(330),
+                minuto(299),
+                dice(340, 8000.0)
             ),
         );
         let hizo = lo_que_hizo(&carpeta, &vacio()).unwrap();
@@ -1291,8 +1313,11 @@ mod pruebas {
             (1000.0, 2.0, minuto(130), minuto(240))
         );
         assert!(c.contratos.iter().eq(["AAA", "CCC"]));
-        assert!((otro.gana - 1.0 / 2000.0).abs() < 1e-12 && otro.huella.as_deref() == Some("abc"));
-        assert_eq!((otro.corrida.cuenta, otro.corrida.veces), (2000.0, 7.0));
+        assert!((otro.gana - 1.0 / 8000.0).abs() < 1e-12 && otro.huella.as_deref() == Some("abc"));
+        assert_eq!((otro.corrida.cuenta, otro.corrida.veces), (8000.0, 7.0));
+        // Lo que ponía, desde que lo dijo
+        assert_eq!(c.pone, [(minuto(0), 1.0)]);
+        assert_eq!(otro.corrida.pone, [(minuto(300), 0.25), (minuto(340), 0.0)]);
         assert_eq!(
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))

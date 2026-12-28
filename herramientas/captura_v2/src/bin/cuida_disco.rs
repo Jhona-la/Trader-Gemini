@@ -179,13 +179,13 @@ impl Reglas {
             };
             let (donde, salvo) = enteras(r)?;
             // Una errata en la ruta no puede vaciar otra carpeta.
-            if que == Que::Temporales
-                && let Some(mala) = donde.iter().find(|d| {
+            if que == Que::Temporales {
+                if let Some(mala) = donde.iter().find(|d| {
                     let n = d.file_name().map(|n| n.to_string_lossy().to_lowercase());
                     !n.is_some_and(|n| n.contains("tmp") || n.contains("temp"))
-                })
-            {
-                return Err(error(format!("{} no parece de temporales", mala.display())));
+                }) {
+                    return Err(error(format!("{} no parece de temporales", mala.display())));
+                }
             }
             reglas.push(Regla {
                 que,
@@ -298,9 +298,7 @@ impl Paseo<'_> {
         };
         for e in lista {
             self.vistos += 1;
-            if self.vistos.is_multiple_of(4096)
-                && let Some(m) = self.modo
-            {
+            if let Some(m) = self.modo.filter(|_| self.vistos.is_multiple_of(4096)) {
                 m.esperar_si_pausa();
             }
             let Ok(e) = e else {
@@ -368,6 +366,8 @@ fn foto(r: &Reglas, exacta: bool, modo: Option<&ModoFondo>) -> io::Result<Foto> 
         thread::Builder::new()
             .stack_size(256 << 20)
             .spawn_scoped(s, || {
+                // La prioridad de disco es de cada hilo.
+                modo.map(ModoFondo::aplicar);
                 for raiz in &r.raices {
                     p.entra(raiz);
                 }
@@ -737,8 +737,9 @@ fn sobra_en(dir: &Path, r: &Regla, ahora: u64, sale: &mut Vec<Sobra>) {
         } else if r.que == Que::Temporales
             && t.is_file()
             && !protegido(&e.path())
-            && let Ok(m) = e.metadata()
+            && !r.salvo.iter().any(|s| misma(&clave(&e.path()), s))
         {
+            let Ok(m) = e.metadata() else { continue };
             let suma = Suma {
                 bytes: m.len(),
                 archivos: 1,
@@ -767,6 +768,15 @@ fn lo_que_sobra(r: &Reglas, ahora: u64) -> Vec<Sobra> {
     }
     v.sort_by_key(|s| std::cmp::Reverse(s.suma.bytes));
     v
+}
+
+/// Cuántas cosas se pueden barrer y lo que ocupan.
+type Sobrante = (usize, u64);
+
+/// Con el disco ocupado tarda minutos.
+fn cuanto_sobra(r: &Reglas) -> Sobrante {
+    let v = lo_que_sobra(r, ahora_ms());
+    (v.len(), v.iter().map(|s| s.suma.bytes).sum())
 }
 
 fn anota(p: &Path, v: &Value) -> io::Result<()> {
@@ -908,15 +918,14 @@ struct Hallazgo {
     cintas: u64,
     /// Días hasta que las cintas lleguen a su tope, si crecen.
     dias_tope: Option<f64>,
-    sobra: (usize, u64),
+    sobra: Sobrante,
 }
 
-fn hallazgo(r: &Reglas, antes: Option<&Foto>, ahora: &Foto) -> Hallazgo {
+fn hallazgo(r: &Reglas, antes: Option<&Foto>, ahora: &Foto, sobra: Sobrante) -> Hallazgo {
     let mide = |f: &Foto, ruta: &str| {
         let suya = f.carpetas.iter().find(|(k, _)| misma(k, ruta));
         suya.map(|x| x.1.bytes)
     };
-    let sobra = lo_que_sobra(r, ahora_ms());
     let horas = antes.map_or(0.0, |a| {
         ahora.utc_ms.saturating_sub(a.utc_ms) as f64 / HORA as f64
     });
@@ -938,7 +947,7 @@ fn hallazgo(r: &Reglas, antes: Option<&Foto>, ahora: &Foto) -> Hallazgo {
             .collect(),
         cintas,
         dias_tope: (al_dia > 0.0).then(|| r.tope_cintas.saturating_sub(cintas) as f64 / al_dia),
-        sobra: (sobra.len(), sobra.iter().map(|s| s.suma.bytes).sum()),
+        sobra,
     }
 }
 
@@ -1016,6 +1025,14 @@ fn pon(p: &Path, texto: &str) -> io::Result<()> {
     fs::rename(&tmp, p)
 }
 
+/// Lo que quedó escrito la última vez, o nada.
+fn lee_json(p: &Path) -> Value {
+    let leido = fs::read(p).ok();
+    leido
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 fn lee_historia(p: &Path) -> Vec<(u64, u64)> {
     let Ok(f) = File::open(p) else {
         return Vec::new();
@@ -1049,6 +1066,8 @@ struct Vigia<'a> {
     hallazgo: Hallazgo,
     /// Cuándo se barrió por última vez.
     barrido: u64,
+    /// El recorrido que esté en marcha, que vuelve con lo que sobra.
+    mirando: Option<thread::JoinHandle<io::Result<(Foto, Sobrante)>>>,
     /// La última vez que se unieron repetidos, y la que esté en marcha.
     unido: Value,
     uniendo: Option<thread::JoinHandle<io::Result<repetidos::Union>>>,
@@ -1056,7 +1075,35 @@ struct Vigia<'a> {
     aviso: Option<String>,
 }
 
-impl Vigia<'_> {
+impl<'a> Vigia<'a> {
+    /// Al volver a abrirse sigue donde iba, con lo que dijo la última foto.
+    fn sigue(r: Reglas, modo: Option<&'a ModoFondo>) -> Self {
+        let dir = r.carpeta.join("fotos");
+        let ultima = fotos(&dir)
+            .iter()
+            .rev()
+            .filter_map(|p| Foto::lee(p, false).ok())
+            .find(|f| !f.exacta);
+        // Lo que sobra no se vuelve a buscar aquí: tarda minutos, y lo primero es medir.
+        let s = &lee_json(&r.carpeta.join("DISCO.json"))["sobra"];
+        let n = |k: &str| s[k].as_u64().unwrap_or(0);
+        let sobra = (n("cuantas") as usize, n("bytes"));
+        Self {
+            modo,
+            historia: lee_historia(&r.carpeta.join("LIBRE.jsonl")),
+            nivel: Nivel::Bien,
+            hallazgo: ultima.map_or_else(Hallazgo::default, |f| {
+                hallazgo(&r, de_un_dia_antes(&dir, &f).as_ref(), &f, sobra)
+            }),
+            barrido: 0,
+            mirando: None,
+            unido: lee_json(&r.carpeta.join("UNIDOS.json")),
+            uniendo: None,
+            aviso: None,
+            r,
+        }
+    }
+
     fn pasada(&mut self, ahora: u64, (libre_ya, total): (u64, u64)) -> io::Result<()> {
         let r = &self.r.clone();
         let libro = r.carpeta.join("LIBRE.jsonl");
@@ -1071,17 +1118,28 @@ impl Vigia<'_> {
                 .collect();
             pon(&libro, &t)?;
         }
-        let dir = r.carpeta.join("fotos");
         let antes = self.nivel;
-        // Se escribe antes y después: la foto tarda, y mientras tanto alguien puede estar mirando.
+        if let Some(h) = self.mirando.take_if(|h| h.is_finished()) {
+            let dir = r.carpeta.join("fotos");
+            let (f, sobra) = h
+                .join()
+                .unwrap_or_else(|_| Err(error("el recorrido se cayó")))?;
+            self.hallazgo = hallazgo(r, de_un_dia_antes(&dir, &f).as_ref(), &f, sobra);
+            f.guarda(&dir)?;
+        }
+        // Se escribe antes y después: barrer tarda, y mientras tanto alguien puede estar mirando.
         self.escribe(total, antes)?;
         // Si el disco se pone peor, se mira ya quién ha sido, sin esperar a la hora.
         let toca = self.hallazgo.utc_ms + r.foto_cada_h * HORA <= ahora
             || (self.nivel > antes && self.hallazgo.utc_ms + 2 * HORA <= ahora);
-        if toca {
-            let f = foto(r, false, self.modo)?;
-            self.hallazgo = hallazgo(r, de_un_dia_antes(&dir, &f).as_ref(), &f);
-            f.guarda(&dir)?;
+        // En otro hilo: con el disco ocupado el recorrido tarda media hora (visto el 27 de
+        // diciembre), y lo que queda libre hay que mirarlo siempre.
+        if toca && self.mirando.is_none() {
+            let (r, modo) = (r.clone(), self.modo.cloned());
+            self.mirando = Some(thread::Builder::new().spawn(move || {
+                modo.as_ref().map(ModoFondo::aplicar);
+                Ok((foto(&r, false, modo.as_ref())?, cuanto_sobra(&r)))
+            })?);
         }
         // Buscar lo que sobra recorre muchas carpetas: con prisa cada hora y, si no, con cada foto.
         let descanso = if self.nivel >= Nivel::ParaTrabajo {
@@ -1149,8 +1207,11 @@ fn cerrojo(carpeta: &Path) -> io::Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(carpeta.join("cuida_disco.lock"))?;
-    let otro = matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock));
-    Ok((!otro).then_some(f))
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()> {
@@ -1162,29 +1223,7 @@ fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()>
         let i = m.aplicar();
         i.errores.iter().for_each(|e| eprintln!("AVISO: {e}"));
     }
-    // Al volver a abrirse sigue donde iba, con lo que dijo la última foto.
-    let dir = r.carpeta.join("fotos");
-    let ultima = fotos(&dir)
-        .iter()
-        .rev()
-        .filter_map(|p| Foto::lee(p, false).ok())
-        .find(|f| !f.exacta);
-    let mut v = Vigia {
-        modo,
-        historia: lee_historia(&r.carpeta.join("LIBRE.jsonl")),
-        nivel: Nivel::Bien,
-        hallazgo: ultima.map_or_else(Hallazgo::default, |f| {
-            hallazgo(&r, de_un_dia_antes(&dir, &f).as_ref(), &f)
-        }),
-        barrido: 0,
-        unido: fs::read(r.carpeta.join("UNIDOS.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default(),
-        uniendo: None,
-        aviso: None,
-        r,
-    };
+    let mut v = Vigia::sigue(r, modo);
     loop {
         if let Some(m) = modo {
             m.esperar_si_pausa();

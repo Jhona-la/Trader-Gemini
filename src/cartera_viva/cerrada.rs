@@ -276,11 +276,15 @@ impl Ajustes {
             veces: self.veces,
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
-            en_uno: en_uno.min(manda.dolares / cuenta),
-            quita: self.pierde,
+            en_uno: manda.en_uno.unwrap_or(en_uno).min(manda.dolares / cuenta),
+            quita: manda.pierde.unwrap_or(self.pierde),
             suyo: manda.suyo,
             contra: manda.contra,
             gana: manda.gana,
+            por_nota: manda.por_nota,
+            a_medias: manda.completa,
+            // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
+            antes: manda.antes.min(30),
             inclina: manda.inclina,
             familias: Vec::new(),
             suelta: self.suelta,
@@ -334,6 +338,36 @@ pub(super) struct Quieren {
     pub(super) coge: Mapa<f64>,
 }
 
+/// Lo que va a cada lado entre semana, en partes del total, y lo más que puede ir. Cada contrato cuenta lo que se mueve cuando se
+/// mueven todos: el que va al revés que los demás, en el otro lado, y el que no se sabe, como uno corriente.
+#[derive(Default)]
+struct Lados {
+    juntos: Vec<f64>,
+    tope: Option<f64>,
+    van: [f64; 2],
+}
+
+impl Lados {
+    /// A qué lado va ese contrato con ese peso, y cuánto cuenta.
+    fn mira(&self, i: usize, peso: f64) -> (usize, f64) {
+        let x = self.juntos.get(i).filter(|x| x.is_finite());
+        let x = x.copied().unwrap_or(1.0);
+        (usize::from((x < 0.0) != (peso < 0.0)), x.abs().max(0.2))
+    }
+
+    /// Lo que todavía se le puede añadir hacia donde va.
+    fn cabe(&self, i: usize, peso: f64) -> f64 {
+        let (lado, cuenta) = self.mira(i, peso);
+        self.tope
+            .map_or(f64::INFINITY, |x| (x - self.van[lado]).max(0.0) / cuenta)
+    }
+
+    fn suma(&mut self, i: usize, peso: f64, pone: f64) {
+        let (lado, cuenta) = self.mira(i, peso);
+        self.van[lado] += pone * cuenta;
+    }
+}
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
@@ -347,6 +381,8 @@ pub(super) struct Vivo {
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
+    /// La parte de la cuenta con la que se decidió por última vez. Con cero sólo se suelta.
+    pub(super) parte: f64,
     #[cfg(test)]
     pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
@@ -387,6 +423,13 @@ impl Vivo {
         self.abierta() || self.asia.is_some()
     }
 
+    /// El dinero con el que se hacen todas sus cuentas: el de la cartera, o la parte que diga la regla. Si no se abre nada, lo que
+    /// se lleva se suelta con las cuentas de siempre.
+    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+        let parte = if self.parte > 0.0 { self.parte } else { 1.0 };
+        reparto::parte_cartera(cuenta.patrimonio) * parte
+    }
+
     /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si ahora se entra por partes.
     fn partes(&self, cuenta: f64) -> Option<f64> {
         match self.abierta() {
@@ -423,11 +466,15 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda, self.cierra, memoria.cierra);
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let era = self.parte;
+        self.parte =
+            (self.ajustes.repartidor.as_ref()).map_or(1.0, |r| r.pone(self.abierta(), ahora));
+        let capital = self.dinero(cuenta);
         self.al_dinero(capital, memoria);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda, self.cierra, memoria.cierra) = antes;
+            self.parte = era;
             return q;
         }
         if memoria.manda != antes.1 {
@@ -464,7 +511,7 @@ impl Vivo {
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
     pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
         match self.abierta() {
-            true => self.manda.una_vez(cuenta),
+            true => self.manda.orden(cuenta),
             false => self.cierra.orden(cuenta),
         }
     }
@@ -478,7 +525,7 @@ impl Vivo {
     /// Lo que se pone ahora entre todos, en veces la cuenta.
     fn veces(&self) -> f64 {
         match self.abierta() {
-            true => self.ajustes.veces,
+            true => self.manda.veces(self.ajustes.veces),
             false => self.cierra.veces(self.ajustes.veces),
         }
     }
@@ -489,7 +536,7 @@ impl Vivo {
     }
 
     /// Con qué se reparte: lo de las opciones con `manda`, o con lo que manda con la bolsa cerrada.
-    fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
+    pub(super) fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
         let mut r = self.ajustes.reparto(cuenta, manda)?;
         r.veces = self.veces();
         if manda.is_none() {
@@ -558,7 +605,7 @@ impl Vivo {
         let precios = en_orden(&valen);
         let veces = self.veces();
         let tope = tope(veces);
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let capital = self.dinero(cuenta);
         let total = capital * veces;
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
@@ -569,14 +616,24 @@ impl Vivo {
         let mut margen = cuenta.clone();
         margen.iniciales.clear();
         let mut mantenimiento = 0.0;
+        // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
+        // velas, que no están en la lista
+        let mut lados = Lados::default();
+        if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
+            (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
+        }
         for (s, q) in &cuenta.posiciones {
+            let i = self.nombres.iter().position(|x| x == s);
+            let i = i.unwrap_or(self.nombres.len());
             let Some(precio) = valen.get(s) else {
                 // Sin precio este minuto, lo que dice Binance que ocupa
                 let ocupa = cuenta.iniciales.get(s).copied().unwrap_or_default();
+                lados.suma(i, *q, ocupa * cuenta.palanca(s, 0.0) / total);
                 margen.iniciales.insert(s.clone(), ocupa);
                 continue;
             };
             let n = q.abs() * precio;
+            lados.suma(i, *q, n / total);
             margen.reservar(s, n);
             if let Some(ts) = cuenta.tramos.get(s) {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
@@ -588,7 +645,7 @@ impl Vivo {
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
-        let topes = match (&reparte, &self.regla) {
+        let mut topes = match (&reparte, &self.regla) {
             (None, _) => vec![tope; self.nombres.len()],
             (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
             (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
@@ -609,6 +666,10 @@ impl Vivo {
                 Some(q) if tope.is_finite() => q.signum() * tope,
                 _ => 0.0,
             })
+            .collect();
+        // Lo que vale un lote de cada uno
+        let lotes: Vec<_> = (self.nombres.iter().zip(&precios))
+            .map(|(s, precio)| reglas.get(s).map_or(0.0, |r| r.limite.step_size * precio))
             .collect();
         let menor = minima(total, self.orden(capital));
         if let (Some(f), Some(r)) = (&self.ajustes.familias, &mut reparte) {
@@ -688,8 +749,8 @@ impl Vivo {
                     }),
                 };
                 quiero.map(|(mut pesos, orden)| {
-                    for (p, hay) in pesos.iter_mut().zip(&lleva) {
-                        *p = self.cierra.a_trozos(*p, *hay, capital, total);
+                    for ((p, hay), lote) in pesos.iter_mut().zip(&lleva).zip(&lotes) {
+                        *p = self.cierra.a_trozos(*p, *hay, capital, total, *lote);
                     }
                     (pesos, orden)
                 })
@@ -772,8 +833,8 @@ impl Vivo {
                         let quiero =
                             dia.pesos_por_riesgo(&notas, ahora, &lleva, &llega, &viejos, r);
                         quiero.map(|(mut q, orden)| {
-                            for (q, hay) in q.iter_mut().zip(&lleva) {
-                                q.peso = self.manda.a_trozos(q.peso, *hay, capital, total);
+                            for ((q, hay), lote) in q.iter_mut().zip(&lleva).zip(&lotes) {
+                                q.peso = self.manda.a_trozos(q.peso, *hay, capital, total, *lote);
                             }
                             gana = (self.nombres.iter().zip(&q))
                                 .filter(|(_, q)| q.gana > 0.0)
@@ -805,14 +866,16 @@ impl Vivo {
             // Cada reparto contó con el cupo entero de las familias que tienen de los dos
             let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
             let otro = self.reparto(capital, Some(&self.manda));
-            if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
-                let mut topes = topes;
+            if let (Some(otro), Some(dia)) = (otro, &self.asia) {
                 let de_asia = dia.topes(&otro).into_iter().enumerate();
                 for (i, tope) in de_asia.filter(|(i, _)| suyo(i)) {
                     topes[i] = tope;
                 }
-                let espera: Vec<_> = self.nombres.iter().map(|s| gana.contains_key(s)).collect();
-                r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                if let Some(r) = r {
+                    let espera: Vec<_> =
+                        self.nombres.iter().map(|s| gana.contains_key(s)).collect();
+                    r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                }
             }
         }
         for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
@@ -896,6 +959,12 @@ impl Vivo {
             let abre = !freno && libre >= 0.0;
             let limite = cuenta.cabe(s, if abre { usado + libre } else { 0.0 });
             let limite = limite.min(hay + bruto.max(0.0));
+            let limite = limite.min(hay + lados.cabe(i, *p) * total);
+            // Redondear al lote más cercano tampoco puede pasar del tope de este contrato
+            let limite = match reparte {
+                Some(_) => limite.min(topes[i].max(0.0) * total * (1.0 + 1e-9)),
+                None => limite,
+            };
             // El lote más cercano puede superar tanto el presupuesto como el techo del contrato.
             let mut ocupa = pide.max(al_lote(f, pide, precio) * precio);
             if ocupa > limite {
@@ -923,6 +992,7 @@ impl Vivo {
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
             bruto -= (ocupa - hay).max(0.0);
+            lados.suma(i, *p, (ocupa - hay).max(0.0) / total);
         }
         // Fuera de aquí todos los pesos son partes de lo de siempre
         let de_siempre = veces / self.ajustes.veces;
@@ -941,6 +1011,21 @@ impl Vivo {
 
 pub(super) fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
+}
+
+/// Sin regla local puede faltar el contrato o haber fallado alguno de sus filtros.
+fn sin_regla_de_ejecucion(info: &Value, reglas: &Mapa<Reglas>) -> Resultado<Vec<String>> {
+    let mut faltan = Vec::new();
+    for f in filas(&info["symbols"])? {
+        if es_suyo(f) && f["status"] == "TRADING" && f["underlyingType"] == "EQUITY" {
+            let s = simbolo(f)?;
+            if !reglas.contains_key(s) {
+                faltan.push(s.to_owned());
+            }
+        }
+    }
+    faltan.sort_unstable();
+    Ok(faltan)
 }
 
 /// Los que se pueden operar ahora en la bolsa real.
@@ -1051,6 +1136,13 @@ pub(super) async fn calcular(
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
     let nombres = que_cotizan(&info)?;
+    let sin_regla = sin_regla_de_ejecucion(&info, reglas)?;
+    if !sin_regla.is_empty() {
+        una_vez(format!(
+            "BOLSA acciones con señal pública sin regla operable en Testnet: {}",
+            sin_regla.join(",")
+        ));
+    }
     // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
     memoria.han_vuelto = (suyos()?)
         .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
@@ -1158,6 +1250,7 @@ pub(super) fn seleccion(
         cierra: Cierra::default(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: 0,
+        parte: 1.0,
         #[cfg(test)]
         notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     })
@@ -1250,6 +1343,7 @@ pub(super) mod pruebas {
             cierra: Cierra::default(),
             nombres,
             mirado: T + MINUTO_MS,
+            parte: 1.0,
             notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
@@ -1273,16 +1367,46 @@ pub(super) mod pruebas {
         }
     }
 
+    /// El uno se mueve al revés que los demás, y del dos no se sabe. El caso que debe fallar: que vender el uno no quite sitio a
+    /// comprar el cero, cuando con la misma bajada pierden los dos.
+    #[test]
+    fn el_que_se_mueve_al_reves_cuenta_en_el_otro_lado() {
+        let mut l = Lados {
+            juntos: vec![1.0, -1.5, f64::NAN, 0.01],
+            tope: Some(2.0),
+            ..Default::default()
+        };
+        l.suma(0, 0.3, 1.0);
+        l.suma(1, -0.1, 0.5);
+        let cabe = |i, peso| l.cabe(i, peso);
+        assert_eq!(
+            [cabe(0, 1.0), cabe(2, 1.0), cabe(3, 1.0)],
+            [0.25, 0.25, 1.25]
+        );
+        assert_eq!([cabe(1, -1.0), cabe(1, 1.0)], [0.25 / 1.5, 2.0 / 1.5]);
+        assert_eq!([cabe(0, -1.0), cabe(9, -1.0)], [2.0, 2.0]);
+        // Pasado el tope no cabe nada, y sin tope cabe todo
+        l.suma(0, 1.0, 5.0);
+        assert_eq!((l.cabe(0, 1.0), l.cabe(0, -1.0)), (0.0, 2.0));
+        l.tope = None;
+        assert_eq!(l.cabe(0, 1.0), f64::INFINITY);
+    }
+
     /// Con la bolsa cerrada y mucho dinero se entra y se sale por partes, y cada uno lleva lo que diga la regla de ese dinero. El
     /// caso que debe fallar: que se pida de una vez todo lo que le toca, que se suelte entero, o que con poco dinero cambie algo.
     #[test]
     fn con_la_bolsa_cerrada_manda_la_regla_del_dinero_que_hay() {
-        let con = |en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
+        let con_parte = |pone: f64, en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
             let (mut v, mirada, reglas) = escenario(en_uno);
             (v.ajustes.veces, v.ajustes.pierde) = (veces, pierde);
-            let archivo = json!({"reglas": [{}], "cierres": cierres}).to_string();
+            // El tope de cada lado es de entre semana: aquí no quita nada
+            let archivo = json!({"pone": [1, pone], "reglas": [{"lado": 1}], "cierres": cierres});
+            let archivo = archivo.to_string();
             v.ajustes.repartidor = Some(Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap()));
             (v, mirada, reglas)
+        };
+        let con = |en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
+            con_parte(1.0, en_uno, veces, pierde, cierres)
         };
         // Los dólares que quiere de cada uno con lo que lleva, y lo menos que se manda
         let quiere = |(mut v, mirada, reglas): (Vivo, Mirada, Mapa<Reglas>),
@@ -1297,11 +1421,12 @@ pub(super) mod pruebas {
             };
             let ahora = v.mirado;
             let q = v.pesos_de_ahora(&mirada, ahora, &c, &reglas, &mut Memoria::default());
-            let todo = v.ajustes.veces * dinero;
+            let suyo = v.dinero(&c);
+            let todo = v.ajustes.veces * suyo;
             let quiere: Mapa<_> = (q.unwrap().pesos.into_iter())
                 .map(|(s, (p, _))| (s, p * todo))
                 .collect();
-            (quiere, v.minima("C19USDT", dinero))
+            (quiere, v.minima("C19USDT", suyo))
         };
         let casi = |(a, x): (Mapa<f64>, f64), (b, y): (Mapa<f64>, f64)| {
             let igual = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-6;
@@ -1312,7 +1437,7 @@ pub(super) mod pruebas {
         let pone = |x: &Mapa<f64>| x.values().map(|x| x.abs()).sum::<f64>();
         let entero = siempre.0["C18USDT"];
         assert!(
-            entero > 3_000.0 && siempre.0["C19USDT"] < -3_000.0,
+            entero > 3_000.0 && siempre.0["C19USDT"] < -3_000.0 && pone(&siempre.0) > 40_000.0,
             "{siempre:?}"
         );
         assert_eq!(
@@ -1351,6 +1476,19 @@ pub(super) mod pruebas {
             let q = por_partes(10_000.0, &[("C18USDT", lleva)]).0["C18USDT"];
             assert!((q - va).abs() < 1e-6, "{lleva}: {q}");
         }
+        // Con media cuenta, todo como si sólo hubiera la mitad: también la regla que manda
+        for (dinero, lleva) in [
+            (10_000.0, &[][..]),
+            (10_000.0, &[("C18USDT", 500.0)]),
+            (4_000.0, &[]),
+        ] {
+            let media = quiere(
+                con_parte(0.5, 0.35, 7.0, q, partes.clone()),
+                2.0 * dinero,
+                lleva,
+            );
+            assert!(casi(media, por_partes(dinero, lleva)), "{dinero} {lleva:?}");
+        }
         // Con poco dinero manda la primera, que no dice nada
         for lleva in [&[][..], &[("C19USDT", -600.0)]] {
             let igual = quiere(con(0.35, 7.0, q, json!([])), 1_000.0, lleva);
@@ -1375,6 +1513,14 @@ pub(super) mod pruebas {
             (&mirada, 4_400.0, (true, false)),
         ] {
             assert_eq!(por_partes(mirada, dinero), dice, "{dinero}");
+        }
+        // La parte de la cuenta con la que se trabaja tampoco cambia si los pesos no salen
+        let (mut v, mirada, reglas) = con_parte(0.5, 0.35, 7.0, q, json!([]));
+        let ciega = Mirada::default();
+        for (mirada, parte) in [(&ciega, 1.0), (&mirada, 0.5), (&ciega, 0.5)] {
+            let c = con_palanca(20, 1e9);
+            let q = v.pesos_de_ahora(mirada, v.mirado, &c, &reglas, &mut Memoria::default());
+            assert_eq!((q.is_ok(), v.parte), (!std::ptr::eq(mirada, &ciega), parte));
         }
         // El margen, el dinero de cada uno y lo que se inclina llegan al reparto; con las de Asia, sólo lo que se pone entre todos
         let (mut v, ..) = con(
@@ -1768,6 +1914,23 @@ pub(super) mod pruebas {
     }
 
     #[test]
+    fn el_lote_no_sube_una_entrada_por_encima_del_tope_de_riesgo() {
+        let (v, mirada, mut reglas) = escenario(0.28);
+        let s = "C19USDT";
+        let cuenta = con_palanca(20, 1000.0);
+        for (paso, esperado) in [(0.10, 20.0), (0.07, 28.0), (0.30, 0.0)] {
+            let f = Filtro::new(0.01, paso, 5.0);
+            reglas.get_mut(s).unwrap().limite = f;
+            let q = v
+                .pesos(&mirada, v.mirado, &cuenta, &reglas, &mut Memoria::default())
+                .unwrap();
+            let toca = q.pesos[s].0 * 700.0;
+            let puesto = meta(f, 0.0, toca, 100.0, true, 3.5).abs() * 100.0;
+            assert!((puesto - esperado).abs() < 1e-9, "{paso} {puesto}");
+        }
+    }
+
+    #[test]
     fn si_quiere_28_y_solo_caben_20_no_redondea_por_encima_del_tramo() {
         let (v, mirada, mut reglas) = escenario(0.28);
         let s = "C19USDT";
@@ -1976,6 +2139,20 @@ pub(super) mod pruebas {
         assert!((salen[0] - 0.16).abs() < 1e-9);
         assert!((0.35..0.56).contains(&salen[1]), "{}", salen[1]);
         assert!((salen[2] - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dice_cuales_acciones_no_tienen_regla_en_la_plaza_de_prueba() {
+        let info = info();
+        let mut reglas = catalogo(&info).unwrap();
+        assert!(sin_regla_de_ejecucion(&info, &reglas).unwrap().is_empty());
+        for i in [19, 7, 8, 11] {
+            reglas.remove(&format!("C{i:02}USDT"));
+        }
+        assert_eq!(
+            sin_regla_de_ejecucion(&info, &reglas).unwrap(),
+            ["C11USDT", "C19USDT"]
+        );
     }
 
     #[tokio::test]
