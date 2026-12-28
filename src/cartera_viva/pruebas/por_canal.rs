@@ -1122,6 +1122,33 @@ fn una_foto_atrasada_no_hace_ajeno_lo_recien_llenado() {
     }
 }
 
+/// Lo cerrado sin una foto que lo diga (con el proceso caído, o al cambiar de ronda) no deja permiso para que lo de otro
+/// parezca nuestro. Rojo guardando el tope del que ya no está en la ronda.
+#[test]
+fn lo_que_ya_no_esta_en_la_ronda_no_deja_permiso() {
+    for con_ronda in [true, false] {
+        let (_, mut m) = dos_motores(Some(14.));
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true), ("X".into(), true)]));
+        if con_ronda {
+            decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]);
+        }
+        let d = &mut m.registro.diario;
+        d.autorizadas = Mapa::from([("X".into(), 0.2)]);
+        let mut c = cuenta(0., 50.);
+        for (q, propia) in [(0., true), (0.2, false)] {
+            c.posiciones.insert("X".into(), q);
+            c.posiciones.retain(|_, q| *q != 0.);
+            let mut comun = oido::abre(&m.comun);
+            m.registro.reconocer(&c, &mut comun, m.ronda.as_ref());
+            assert_eq!(
+                comun.permitida("X"),
+                propia,
+                "con ronda {con_ronda}, lleva {q}"
+            );
+        }
+    }
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
@@ -1851,6 +1878,50 @@ async fn la_nuestra_que_sigue_puesta_sin_cambiar_no_se_toma_por_ajena() {
         b.revisar_marcas().await;
         assert!(oido::abre(&bolsa.comun).respalda(&p, T));
     }
+}
+
+/// El caso que debe fallar: que, al volver las listas tras un corte de dos minutos y medio, la que seguía puesta parezca de
+/// otro y no se vuelva a abrir nada.
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_sigue_siendo_nuestra_tras_un_corte_de_las_listas() {
+    let mut b = plaza();
+    b.papel = Papel::Monedas;
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    b.estado_api = bolsa.comun.clone();
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+    let puesta = json!([{"symbol": S, "clientOrderId": id}]).to_string();
+    let mira = async |ordenes: Resultado<String>| {
+        advance(Duration::from_secs(31)).await;
+        let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+        responder(&b, INDICES, Ok(marca.to_string()));
+        let llega = ordenes.is_ok();
+        responder(&b, ABIERTAS, ordenes);
+        if llega {
+            responder(&b, CONDICIONALES, Ok("[]".into()));
+        }
+        b.revisar_marcas().await;
+        oido::abre(&bolsa.comun).respalda(&p, T)
+    };
+    assert!(mira(Ok(puesta.clone())).await);
+    for _ in 0..5 {
+        assert!(!mira(Err("red caída".into())).await);
+    }
+    assert!(mira(Ok(puesta.clone())).await);
+    // Cuando ya no está en el diario le quedan dos minutos, y después ya no es nuestra.
+    bolsa.registro.pendientes.clear();
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    for _ in 0..5 {
+        assert!(!mira(Err("red caída".into())).await);
+    }
+    assert!(!mira(Ok(puesta)).await);
+    assert!(oido::abre(&bolsa.comun).revision.ajena);
 }
 
 #[test]
