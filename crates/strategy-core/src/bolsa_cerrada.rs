@@ -28,6 +28,7 @@
 //! Sin más memoria que esos precios: tras un reinicio sale de las últimas [`HORAS`] velas y pierde un 3 % de lo que gana.
 
 use crate::bosque::{Bosque, Lector};
+use crate::cartera_junta::{self, Ahora, Limites, Movimiento};
 use crate::plazas::fecha;
 
 pub(crate) const MINUTO_MS: u64 = 60_000;
@@ -81,6 +82,17 @@ pub const QUITA: f64 = 0.09;
 pub const DE_SU_DINERO: f64 = 0.002;
 /// Lo que se mueve en una hora un contrato corriente.
 const CORRIENTE: f64 = 0.006;
+/// Lo que vuelve en una hora cada desviación apartada, en desviaciones: de 915.000 casos en catorce cierres.
+const VUELVE: f64 = 0.367;
+/// Lo que se va a mover uno en la hora que viene, al cuadrado y en desviaciones de siempre: algo, la mitad de lo que se está
+/// moviendo, y tanto por cada desviación apartada, que esto ya es sólo suyo.
+const SE_MOVERA: [f64; 3] = [0.02, 0.5, 1.6];
+/// Lo que cuesta cambiar de contrato, en desviaciones: algo, y más cuanto más se mueve, que la orden que espera se llena
+/// cuando el precio va mal.
+const CAMBIAR: [f64; 2] = [0.02, 0.08];
+/// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. El programa no pasa del 80 %: lo que falta es el
+/// sitio para cambiar unos por otros.
+const MARGEN: f64 = 0.7;
 
 /// Un contrato en una rejilla horaria común. La última posición es la última vela cerrada; `NaN` donde no hay dato.
 #[derive(Clone, Copy, Debug)]
@@ -325,6 +337,21 @@ pub struct Foto {
     /// Lo que da [`Foto::por_volver`], si ya está calculado: quien prueba muchas maneras de repartir con lo mismo no lo
     /// repite.
     pub dicho: Option<Vec<f64>>,
+    /// Lo mismo, con lo que se está moviendo cada uno.
+    pub ahora: Option<Ahora>,
+    /// Cuánto se movían a la vez antes del cierre, de −1 a 1, por filas.
+    juntos: Vec<f32>,
+}
+
+/// Lo que se decide en un momento, en partes del total y en el orden de las series.
+#[derive(Clone, Debug)]
+pub struct Decision {
+    /// Lo que debe haber de cada uno. `NaN` en los que no se operan.
+    pub pesos: Vec<f64>,
+    /// Los que entran o suben, de lo que más convence a lo que menos.
+    pub orden: Vec<usize>,
+    /// Lo que hay que soltar ya, cruzando el libro, con el signo de lo que se lleva. Casi siempre, nada.
+    pub ya: Vec<f64>,
 }
 
 /// Con qué se reparte cuando cada contrato lleva lo suyo, y no todos lo mismo.
@@ -351,6 +378,14 @@ pub struct Reparto {
     pub gana: f64,
     /// Con la bolsa abierta, lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
+    /// La parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Con ello, la cartera se inclina menos
+    /// cuanto más se mueve el conjunto, y lo que sobra se suelta. Sin ello, el tope de siempre: [`DE_GOLPE`].
+    pub suelta: Option<f64>,
+    /// Con ello se mira a todos a la vez y la palanca sale sola: [`cartera_junta`]. Es lo que pesa el riesgo contra la
+    /// ganancia.
+    pub aversion: Option<f64>,
+    /// Los dólares que deja llevar Binance de cada uno por cada uno de margen. Sólo hacen falta con `aversion`.
+    pub palancas: Vec<f64>,
     /// Grupos con los índices de esta foto.
     pub familias: Vec<Vec<Miembro>>,
 }
@@ -515,6 +550,13 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
     let cierres = (contratos.iter())
         .map(|c| series[c.i].cierre[HORAS - 1 - cuentan..].to_vec())
         .collect();
+    let junto = |a: &Dentro, b: &Dentro| {
+        let suma: f64 = a.antes.iter().zip(&b.antes).map(|(a, b)| a * b).sum();
+        (suma / ANTES as f64) as f32
+    };
+    let juntos = (dentro.iter())
+        .flat_map(|a| dentro.iter().map(move |b| junto(a, b)))
+        .collect();
     Some(Foto {
         series: series.len(),
         contratos,
@@ -526,6 +568,8 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
             .map(|h| vela_ms + h * HORA_MS)
             .find(|ms| !cerrada(*ms))?,
         dicho: None,
+        ahora: None,
+        juntos,
     })
 }
 
@@ -782,6 +826,20 @@ impl Foto {
         reparto: &Reparto,
         sabe: Option<&Aprendido>,
     ) -> Option<(Vec<f64>, Vec<usize>)> {
+        let d = self.decide(vistos, lleva, llega, reparto, sabe)?;
+        Some((d.pesos, d.orden))
+    }
+
+    /// Lo de [`Foto::pesos_por_riesgo`], y lo que hay que soltar ya si se pide con `suelta`. Con `aversion`, en lugar de ir llenando el
+    /// total con el que más convence se mira a todos a la vez.
+    pub fn decide(
+        &self,
+        vistos: &[Vistos],
+        lleva: &[f64],
+        llega: &[bool],
+        reparto: &Reparto,
+        sabe: Option<&Aprendido>,
+    ) -> Option<Decision> {
         let casan = |n: usize| n == self.series;
         if !casan(lleva.len())
             || !casan(llega.len())
@@ -790,16 +848,139 @@ impl Foto {
         {
             return None;
         }
-        Some(self.reparte(&self.por_volver(vistos, sabe)?, lleva, llega, reparto))
+        let apartado = self.por_volver(vistos, sabe)?;
+        let hace_falta = reparto.suelta.is_some() || reparto.aversion.is_some();
+        let ahora = hace_falta.then(|| self.se_mueve(vistos));
+        // Moviéndose todo, la mitad de lo que se puede llevar: la otra mitad es para lo que tarde en salir
+        let conjunto = ahora.as_ref().map_or(0.0, |a| a.conjunto);
+        let inclinada = (reparto.suelta.filter(|_| conjunto > 0.0)).map_or(DE_GOLPE, |f| {
+            DE_GOLPE.min(0.5 * f / conjunto / reparto.veces)
+        });
+        let junta = ahora.as_ref().filter(|_| reparto.aversion.is_some());
+        let como_estan = |a: &Ahora| self.como_estan(&apartado, &a.varia, lleva, llega, reparto);
+        let (pesos, orden) = match junta {
+            None => self.llena(&apartado, lleva, llega, reparto, inclinada),
+            Some(a) => self.junta(&como_estan(a), lleva, reparto, inclinada)?,
+        };
+        let mut ya = vec![0.0; self.series];
+        if let (Some(quita), Some(a)) = (reparto.suelta, &ahora) {
+            let sale = cartera_junta::suelta(&como_estan(a), a.conjunto, quita);
+            for (c, sale) in self.contratos.iter().zip(sale) {
+                ya[c.i] = sale / reparto.veces;
+            }
+        }
+        Some(Decision { pesos, orden, ya })
     }
 
-    /// El reparto de [`Foto::pesos_por_riesgo`], con lo que se ha apartado cada contrato ya calculado.
+    /// Lo que se está moviendo cada uno de los que cuentan, y todos a la vez.
+    pub fn se_mueve(&self, vistos: &[Vistos]) -> Ahora {
+        if let Some(ahora) = &self.ahora {
+            return ahora.clone();
+        }
+        let mut m = self.movimiento();
+        for v in vistos {
+            m.apunta(v.ms, self.contratos.iter().map(|c| v.precios[c.i]));
+        }
+        m.ahora()
+    }
+
+    /// Para ir enseñándole los precios de los que cuentan, en el orden de [`Foto::cuentan`].
+    pub fn movimiento(&self) -> Movimiento {
+        Movimiento::nuevo(self.contratos.iter().map(|c| c.desvio).collect())
+    }
+
+    /// El sitio en las series de los que cuentan.
+    pub fn cuentan(&self) -> impl Iterator<Item = usize> + '_ {
+        self.contratos.iter().map(|c| c.i)
+    }
+
+    /// Los que cuentan, como los quiere [`cartera_junta`]: en veces la cuenta, y no en partes del total.
+    fn como_estan(
+        &self,
+        apartado: &[f64],
+        varia: &[f64],
+        lleva: &[f64],
+        llega: &[bool],
+        reparto: &Reparto,
+    ) -> Vec<cartera_junta::Contrato> {
+        let [siempre, moviendose, apartada] = SE_MOVERA;
+        let [fijo, segun] = CAMBIAR;
+        // Que el total no pase de las veces que se piden es como si Binance no dejara más que eso
+        let caben = reparto.veces / MARGEN;
+        (self.contratos.iter().zip(apartado).zip(varia))
+            .map(|((c, aparte), varia)| cartera_junta::Contrato {
+                gana: -aparte * VUELVE * c.desvio,
+                mueve: c.desvio * (siempre + moviendose * varia).sqrt(),
+                suyo: c.desvio * apartada.sqrt() * aparte.abs(),
+                cuesta: c.desvio * (fijo + segun * varia.sqrt()),
+                con_todos: c.con_todos,
+                // El que no da para su orden más pequeña no entra, y si ya está dentro, sigue
+                tope: match llega[c.i] {
+                    true => reparto.tope(c),
+                    false => reparto.tope(c).min(lleva[c.i].abs()),
+                } * reparto.veces,
+                palanca: (reparto.palancas.get(c.i))
+                    .map_or(caben, |p| p.min(caben))
+                    .max(1.0),
+                lleva: lleva[c.i] * reparto.veces,
+                sale: !c.se_opera,
+            })
+            .collect()
+    }
+
+    /// Todos a la vez. `inclinada`, en partes del total.
+    fn junta(
+        &self,
+        contratos: &[cartera_junta::Contrato],
+        lleva: &[f64],
+        reparto: &Reparto,
+        inclinada: f64,
+    ) -> Option<(Vec<f64>, Vec<usize>)> {
+        let limites = Limites {
+            aversion: reparto.aversion?,
+            margen: MARGEN,
+            inclinada: inclinada * reparto.veces,
+        };
+        let cartera = cartera_junta::reparte(contratos, &self.juntos, &limites)?;
+        let mut salida = vec![f64::NAN; self.series];
+        let mut suben = Vec::new();
+        let todos = self.contratos.iter().zip(&cartera.pesos);
+        for ((c, peso), mejora) in todos.zip(&cartera.mejora).filter(|((c, _), _)| c.se_opera) {
+            let peso = peso / reparto.veces;
+            salida[c.i] = peso;
+            if peso != lleva[c.i] && (peso - lleva[c.i]) * lleva[c.i] >= 0.0 {
+                suben.push((c.i, *mejora));
+            }
+        }
+        suben.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let orden: Vec<_> = suben.into_iter().map(|(i, _)| i).collect();
+        if !reparto.familias.is_empty() {
+            let nadie = vec![false; self.series];
+            reparto.en_familia(&self.topes(reparto), lleva, &nadie, &mut salida, &orden);
+        }
+        Some((salida, orden))
+    }
+
+    #[cfg(test)]
     fn reparte(
         &self,
         apartado: &[f64],
         lleva: &[f64],
         llega: &[bool],
         reparto: &Reparto,
+    ) -> (Vec<f64>, Vec<usize>) {
+        self.llena(apartado, lleva, llega, reparto, DE_GOLPE)
+    }
+
+    /// El reparto de [`Foto::pesos_por_riesgo`], con lo que se ha apartado cada contrato ya calculado. `inclinada`, lo que puede
+    /// llegar a ir a un lado si de golpe se llenan todas sus órdenes, en partes del total.
+    fn llena(
+        &self,
+        apartado: &[f64],
+        lleva: &[f64],
+        llega: &[bool],
+        reparto: &Reparto,
+        inclinada: f64,
     ) -> (Vec<f64>, Vec<usize>) {
         let mut mueve = vec![1.0; self.series];
         (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
@@ -818,8 +999,9 @@ impl Foto {
                 tramos.push((sigue, c.i, hay, false));
             }
             let cargado = hay * quiere <= 0.0
-                && (cuentas.iter().zip(&inclinadas))
-                    .any(|(x, va)| va * quiere * x[c.i].signum() >= INCLINADA);
+                && (cuentas.iter().zip(&inclinadas)).any(|(x, va)| {
+                    va * quiere * x[c.i].signum() >= INCLINADA * (inclinada / DE_GOLPE)
+                });
             let cabe = reparto.tope(c) - (hay * quiere).max(0.0);
             if llega[c.i] && !cargado && cabe > 0.0 {
                 let entra = (aparte.abs() - reparto.margen) * vale;
@@ -876,7 +1058,7 @@ impl Foto {
                 };
                 let suma = (salida[*i] - estaba) * cuenta[*i] * lado;
                 let se_pide = estaba == 0.0 || (salida[*i] - estaba).abs() >= ORDEN;
-                if suma > 0.0 && se_pide && inclinaria > DE_GOLPE + 1e-9 {
+                if suma > 0.0 && se_pide && inclinaria > inclinada + 1e-9 {
                     salida[*i] = estaba;
                     inclinaria -= suma;
                 }
@@ -1488,6 +1670,9 @@ pub(crate) mod pruebas {
         gana: 10.0,
         inclina: DE_GOLPE,
         familias: Vec::new(),
+        suelta: None,
+        aversion: None,
+        palancas: Vec::new(),
     };
 
     /// Una foto con los que se mueven como un contrato corriente y con dinero de sobra.
@@ -1865,6 +2050,181 @@ pub(crate) mod pruebas {
         assert!(d[0] > 1.0 && d[1] < -0.25, "{d:?}");
         // Los demás apenas cambian
         assert!(d[2..].iter().all(|d| d.abs() < 0.1), "{d:?}");
+    }
+
+    /// Tres horas de precios cada quince segundos, con el conjunto moviéndose eso por hora en línea recta.
+    fn horas(vela: u64, por_hora: f64) -> Vec<Vistos> {
+        (0..720)
+            .map(|k| Vistos {
+                ms: vela + HORA_MS + 15_000 * (k + 1),
+                precios: (0..CONTRATOS_PRUEBA)
+                    .map(|i| 10.0 * (1.0 + i as f64) * (por_hora * k as f64 / 240.0).exp())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn en_calma_no_se_suelta_ni_cambia_nada() {
+        let (mut f, v) = (corrientes(), horas(vispera() + 20 * HORA_MS, 0.0));
+        f.dicho = Some(
+            (0..CONTRATOS_PRUEBA)
+                .map(|i| (i as f64 - 11.5) / 6.0)
+                .collect(),
+        );
+        let con = Reparto {
+            suelta: Some(0.05),
+            ..PRUEBA
+        };
+        for lleva in [NADA, en(&[(3, 0.2), (5, 0.1), (20, -0.1)])] {
+            let sin = f
+                .pesos_por_riesgo(&v, &lleva, &TODOS, &PRUEBA, None)
+                .unwrap();
+            let d = f.decide(&v, &lleva, &TODOS, &con, None).unwrap();
+            assert_eq!((d.pesos, d.orden), sin);
+            assert_eq!(d.ya, NADA);
+        }
+    }
+
+    #[test]
+    fn cuando_todo_cae_se_compra_menos_y_se_suelta_lo_que_sobra() {
+        let vela = vispera() + 20 * HORA_MS;
+        let mut f = corrientes();
+        // Todos quieren comprar, del que más al que menos
+        f.dicho = Some(
+            (0..CONTRATOS_PRUEBA)
+                .map(|i| i as f64 / 24.0 - 1.5)
+                .collect(),
+        );
+        let compra = |r: &Reparto, por_hora: f64, lleva: &[f64]| {
+            let d = f.decide(&horas(vela, por_hora), lleva, &TODOS, r, None);
+            let d = d.unwrap();
+            let entra = |(p, l): (&f64, &f64)| (p - l).max(0.0);
+            let suma: f64 = d.pesos.iter().zip(lleva).map(entra).sum();
+            (suma, d.ya)
+        };
+        for aversion in [None, Some(12.0)] {
+            let r = Reparto {
+                suelta: Some(0.05),
+                aversion,
+                en_uno: 1.12,
+                quita: 0.18,
+                ..PRUEBA
+            };
+            let (calma, nada) = compra(&r, 0.0, &NADA);
+            assert!((calma - DE_GOLPE).abs() < 0.05, "{aversion:?} {calma}");
+            assert_eq!(nada, NADA);
+            // Cayendo un 5 % por hora, media vez la cuenta puede quitar un dos y medio: la mitad. Quien va llenando
+            // pone contratos enteros, y ninguno cabe
+            let (cayendo, _) = compra(&r, -0.05, &NADA);
+            let cabe = aversion.map_or(0.0, |_| 0.5);
+            assert!(
+                (cayendo * r.veces - cabe).abs() < 0.05,
+                "{aversion:?} {cayendo}"
+            );
+            // Y si ya se llevan dos veces la cuenta de más, se suelta vez y media, del que menos se espera que suba al que más
+            let lleva = en(&[(1, 1.0 / 7.0), (10, 0.5 / 7.0), (20, 0.5 / 7.0)]);
+            let (nada, ya) = compra(&r, -0.05, &lleva);
+            assert!(nada < ORDEN, "{aversion:?} {nada}");
+            let total: f64 = ya.iter().sum::<f64>() * r.veces;
+            assert!((total - 1.5).abs() < 0.02, "{aversion:?} {total}");
+            assert!((ya[20] - lleva[20]).abs() < 1e-12 && ya[1] < 0.6 * lleva[1]);
+            // Sin pedirlo, ni se mira
+            let sin = Reparto { suelta: None, ..r };
+            let (igual, nada) = compra(&sin, -0.05, &NADA);
+            assert!(igual > 0.2 && nada == NADA, "{aversion:?} {igual}");
+        }
+    }
+
+    #[test]
+    fn todos_a_la_vez_y_sin_pasarse_de_nada() {
+        let vela = vispera() + 20 * HORA_MS;
+        let mut f = retrata(&inventa(), vela, |i| i != 7).unwrap();
+        f.contratos.iter_mut().for_each(|c| c.mueve = 1e9);
+        // Tantos que se quedaron atrás como que se pasaron
+        let nota = |i: usize| (1.0 + i as f64 / 24.0) * if i % 2 == 0 { -0.3 } else { 0.3 };
+        f.dicho = Some((0..CONTRATOS_PRUEBA).map(nota).collect());
+        let v = horas(vela, 0.0);
+        let r = Reparto {
+            veces: 14.0,
+            en_uno: 1.12,
+            quita: 0.18,
+            aversion: Some(12.0),
+            palancas: vec![20.0; CONTRATOS_PRUEBA],
+            ..PRUEBA
+        };
+        let mut lleva = NADA;
+        for _ in 0..60 {
+            let d = f.decide(&v, &lleva, &TODOS, &r, None).unwrap();
+            assert!(d.pesos[7].is_nan() && !d.orden.contains(&7) && d.ya == NADA);
+            for i in (0..CONTRATOS_PRUEBA).filter(|i| *i != 7) {
+                assert!(
+                    d.pesos[i] * nota(i) <= 0.0,
+                    "{i}: al revés de lo que se espera"
+                );
+                assert!(d.pesos[i].abs() <= f.topes(&r)[i] + 1e-12);
+                // Los que suben están todos en el orden
+                let sube = d.pesos[i] != lleva[i] && (d.pesos[i] - lleva[i]) * lleva[i] >= 0.0;
+                assert_eq!(sube, d.orden.contains(&i), "{i}");
+                lleva[i] = d.pesos[i];
+            }
+        }
+        // Acaba con casi todo el total puesto, y casi lo mismo a cada lado
+        let bruto: f64 = lleva.iter().map(|x| x.abs()).sum();
+        let neto: f64 = lleva.iter().sum();
+        assert!(
+            bruto > 0.9 && bruto <= 1.0 + 1e-9 && neto.abs() < 0.1,
+            "{bruto} {neto}"
+        );
+        // Con la mitad de palanca cabe la mitad. Con más palanca de la que se pide, no cabe más de lo que se pide
+        for (palanca, cabe) in [(10.0, 0.5), (50.0, 1.0)] {
+            let r = Reparto {
+                palancas: vec![palanca; CONTRATOS_PRUEBA],
+                ..r.clone()
+            };
+            let d = f.decide(&v, &lleva, &TODOS, &r, None).unwrap();
+            let bruto: f64 = (d.pesos.iter())
+                .filter(|p| p.is_finite())
+                .map(|x| x.abs())
+                .sum();
+            assert!(
+                bruto <= cabe + 1e-9 && bruto > 0.9 * cabe,
+                "{palanca}: {bruto}"
+            );
+        }
+        // El que no da para una orden no entra, y si está dentro, se puede quedar
+        let mut llega = TODOS;
+        (llega[2], llega[4]) = (false, false);
+        let d = f.decide(&v, &en(&[(4, 0.02)]), &llega, &r, None).unwrap();
+        assert!(d.pesos[2] == 0.0 && d.pesos[4] == 0.02, "{:?}", d.pesos);
+    }
+
+    #[test]
+    fn mirarlo_poco_a_poco_o_de_golpe_da_lo_mismo() {
+        let vela = vispera() + 20 * HORA_MS;
+        let f = corrientes();
+        let mut v = horas(vela, 0.01);
+        for (k, uno) in v.iter_mut().enumerate() {
+            uno.precios[3] *= 1.0 + 0.004 * f64::from(u8::from(k / 30 % 2 == 0));
+        }
+        let mut m = f.movimiento();
+        (v.iter()).for_each(|v| m.apunta(v.ms, f.cuentan().map(|i| v.precios[i])));
+        let de_golpe = f.se_mueve(&v);
+        assert_eq!(de_golpe, m.ahora());
+        assert!(
+            de_golpe.varia[3] > 4.0 * de_golpe.varia[4],
+            "{:?}",
+            de_golpe.varia
+        );
+        assert!(
+            (de_golpe.conjunto - 0.01).abs() < 1e-3,
+            "{}",
+            de_golpe.conjunto
+        );
+        // Y ya calculado no se vuelve a mirar
+        let mut otra = f.clone();
+        otra.ahora = Some(m.ahora());
+        assert_eq!(otra.se_mueve(&[]), de_golpe);
     }
 
     #[test]
