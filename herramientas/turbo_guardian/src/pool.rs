@@ -392,9 +392,14 @@ mod tests {
         let start = Instant::now();
         pool.wait_until(CAPACITY, start + tick).unwrap();
         let elapsed = start.elapsed();
-        // The OS scheduler can return us late. This is a bounded wait test,
-        // not a hard real-time guarantee about Windows scheduling.
-        assert!(elapsed >= tick, "returned before the timeout: {elapsed:?}");
+        // The OS scheduler can return us late, and Windows counts its waits in
+        // clock steps of 15,6 ms: they can also end one step early. This is a
+        // bounded wait test, not a hard real-time guarantee.
+        let step = Duration::from_millis(16);
+        assert!(
+            elapsed + step >= tick,
+            "returned before the timeout: {elapsed:?}"
+        );
         assert!(
             elapsed < tick * 4,
             "wait exceeded the tick tolerance: {elapsed:?}"

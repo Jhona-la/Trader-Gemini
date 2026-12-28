@@ -1165,6 +1165,8 @@ mod tests {
     fn a_real_process_takes_every_setting_and_gives_it_back() {
         let sleeper = Sleeper::new();
         let target = sleeper.target();
+        // Windows Server 2022, el de GitHub, deja poner el modo de bajo consumo y no dice cuál tiene un proceso.
+        let says_qos = settings(target).unwrap().qos.is_some();
         let put = |priority, qos, memory, io| {
             set_priority(target, priority).unwrap();
             // Wine no sabe de estas tres: allí basta con que no rompan nada.
@@ -1177,7 +1179,7 @@ mod tests {
             let seen = settings(target).unwrap();
             assert_eq!(seen.priority, Some(priority));
             if !on_wine() {
-                assert_eq!(seen.qos, Some(qos));
+                assert_eq!(seen.qos, says_qos.then_some(qos));
                 assert_eq!(seen.memory, Some(memory_code(memory)));
                 assert_eq!(seen.io, Some(io_code(io)));
             }
