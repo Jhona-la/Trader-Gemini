@@ -445,7 +445,8 @@ impl Canal {
         abre(&self.oido).as_ref().map(|(o, _)| o.clone())
     }
 
-    // La edad de una ruta no dice nada del último trato de cada empresa.
+    /// Lo último de cada empresa, y qué lista falta por preguntar. El índice llega cada segundo, así que con más de dos no vale.
+    /// Un trato o un libro sólo llegan cuando cambian: mientras hable el canal, el último sigue siendo el bueno.
     pub(super) fn reciente(&self) -> Option<(Mirada, [bool; 3])> {
         let o = self.oido()?;
         if !o.vale() {
@@ -458,8 +459,8 @@ impl Canal {
             let ahora = o.hora();
             let lee = |k: usize| {
                 let t = f.1[k].load(Relaxed);
-                f.lee(k)
-                    .filter(|_| t != 0 && ahora.saturating_sub(t) <= 2000)
+                let vale = k != INDICE || ahora.saturating_sub(t) <= 2000;
+                f.lee(k).filter(|_| t != 0 && vale)
             };
             if let Some(x) = lee(PRECIO) {
                 m.precios.insert(s.clone(), x);
@@ -498,7 +499,8 @@ impl Canal {
             ];
             for (k, x) in datos.into_iter().enumerate() {
                 let t = f.1[k].load(Relaxed);
-                if let Some(&x) = x.filter(|_| t == 0 || inicio.saturating_sub(t) > 2000) {
+                let viejo = k == INDICE && inicio.saturating_sub(t) > 2000;
+                if let Some(&x) = x.filter(|_| t == 0 || viejo) {
                     f.pon(k, x);
                     f.1[k].store(inicio, Relaxed);
                 }
@@ -985,18 +987,20 @@ mod pruebas {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dos_segundos_por_campo_y_no_por_ruta() {
+    async fn el_indice_caduca_a_los_dos_segundos_y_lo_que_solo_llega_al_cambiar_no() {
         let mut inicial = mirada(7., 8., (9., 10.));
         inicial.precios.remove("QUIETOUSDT");
         let c = Canal::falso(&inicial);
         tokio::time::advance(Duration::from_millis(2000)).await;
         assert_eq!(c.reciente().unwrap().1, [false; 3]);
         tokio::time::advance(Duration::from_millis(1)).await;
+        let (foto, falta) = c.reciente().unwrap();
+        assert_eq!(falta, [false, true, false]);
+        assert!(foto.indices.is_empty());
+        assert_eq!((foto.precios[T], foto.libros[T]), (7., (9., 10.)));
         c.inyecta(json!({"e":"markPriceUpdate","s":T,"i":12.}));
         let (foto, falta) = c.reciente().unwrap();
-        assert_eq!(falta, [true, false, true]);
-        assert_eq!(foto.indices[T], 12.);
-        assert!(foto.precios.is_empty() && foto.libros.is_empty());
+        assert_eq!((falta, foto.indices[T]), ([false; 3], 12.));
         c.corta();
         assert!(c.reciente().is_none());
     }

@@ -678,9 +678,14 @@ impl Motor {
     }
 }
 
+/// Cada cuánto se miran, como mucho, todas las entradas que esperan cuando se mueve el mercado.
+const REPASO: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub(super) struct Despertador {
+    /// Se ha movido algo que comparten todos y aún no se han mirado las demás entradas.
     mercado: bool,
+    repaso: Option<Instant>,
     ultima: Option<(usize, Nota)>,
     serie: Option<(u64, regla::EnVivo<Arc<DeSemana>>, Cambios)>,
     fallo: Option<u64>,
@@ -753,6 +758,11 @@ impl Despertador {
             return false;
         };
         let s = &v.nombres[k];
+        // Llegan cientos de precios por segundo. A las demás entradas se las mira como mucho cuatro veces.
+        let todas = self.mercado && self.repaso.is_none_or(|t| t.elapsed() >= REPASO);
+        if todas {
+            (self.mercado, self.repaso) = (false, Some(Instant::now()));
+        }
         // Un nuevo cruce durante el segundo de calma se decide al quedar libre.
         if motor
             .por_nota
@@ -782,7 +792,7 @@ impl Despertador {
                 continue;
             }
             let nombre = &pendientes[&id];
-            if !self.mercado && nombre != s {
+            if !todas && nombre != s {
                 continue;
             }
             let Ok(j) = v.nombres.binary_search(nombre) else {
@@ -827,7 +837,7 @@ impl Despertador {
         let (_, vivo, rx) = self.serie.as_mut()?;
         let (llego, s, p, i, libro) = rx.recv().await?;
         if let Ok(k) = v.nombres.binary_search(&s) {
-            self.mercado = vivo.cambia_mercado(k, p.ln(), i.ln(), hueco(libro));
+            self.mercado |= vivo.cambia_mercado(k, p.ln(), i.ln(), hueco(libro));
             let nota = m.recuerda_una(&s, vivo.nota(k), t);
             self.ultima = Some((k, nota));
             self.tiempos.push(llego.elapsed().as_micros() as u32);
@@ -1314,6 +1324,21 @@ mod pruebas {
         assert_eq!(bajas.iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
         assert!(bajas.iter().all(|p| p.metodo == Metodo::Delete));
         assert!(!motor.seguimiento[&6].quitar);
+
+        // Otro precio enseguida no vuelve a mirarlas, pero queda apuntado para el primero que llegue pasado el rato.
+        for id in [4, 5] {
+            motor.seguimiento.get_mut(&id).unwrap().quitar = false;
+        }
+        for (trato, espera, mira) in [(43, 100, false), (44, 149, false), (45, 1, true)] {
+            tokio::time::advance(Duration::from_millis(espera)).await;
+            e.canal
+                .inyecta(json!({"e":"aggTrade","s":nombre(3),"a":trato,"p":p*1.002}));
+            e.anota(&mut d).await;
+            assert_eq!(
+                d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor),
+                mira
+            );
+        }
     }
 
     // 3. Rojo quitando «*lado = if cruza { x.signum() } else { 0.0 }» de cruza.
