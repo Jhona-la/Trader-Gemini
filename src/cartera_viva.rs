@@ -2442,6 +2442,14 @@ impl Peticion {
     }
 
     fn privada(metodo: Metodo, ruta: &'static str, consulta: String) -> Resultado<Self> {
+        if metodo != Metodo::Get
+            && matches!(
+                ruta,
+                MODO | "/fapi/v1/marginType" | "/fapi/v1/multiAssetsMargin"
+            )
+        {
+            return Err("la cartera no cambia el modo de la cuenta".into());
+        }
         let tarifa = if ruta == BREVE { CUENTA } else { ruta }; // GET v2 y v3 pesan 5.
         let coste = coste_de_firma(metodo, tarifa, ruta == ORDEN).map_err(|e| e.to_string())?;
         let prioridad = if matches!(metodo, Metodo::Post | Metodo::Put) && !cierra(&consulta) {
@@ -3062,6 +3070,7 @@ impl Bolsa for Testnet {
         let info = self.datos(Dato::Catalogo).await?;
         let con_tope = oido::abre(&self.estado_api).tope.is_some();
         let mut reglas = if self.papel == Papel::Bolsa {
+            oido::abre(&self.estado_api).confirmar_empresas(&info)?;
             contratos_de(&info, |_| true, cerrada::es_suyo, con_tope)?
         } else {
             contratos_de(&info, reparto::de_cartera, es_moneda, con_tope)?
@@ -3282,6 +3291,27 @@ impl Seguimiento {
 
 use cupo::Estado as Comun;
 impl Comun {
+    fn confirmar_empresas(&mut self, info: &Value) -> Resultado<()> {
+        if let Some(lista) = &mut self.empresas {
+            lista.values_mut().for_each(|v| *v = false);
+            for f in filas(&info["symbols"])? {
+                if let Some(vale) = lista.get_mut(simbolo(f)?) {
+                    *vale = cerrada::es_suyo(f)
+                        && f["underlyingType"] == "EQUITY"
+                        && f["status"] == "TRADING"
+                        && f["marginAsset"] == "USDT";
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn permitida(&self, s: &str) -> bool {
+        self.empresas
+            .as_ref()
+            .is_none_or(|lista| lista.get(s) == Some(&true))
+    }
+
     fn marca(&self, s: &str, t: u64) -> Option<f64> {
         let &(hora, p) = self.marcas.get(s)?;
         (t.checked_sub(hora)? <= MINUTO_MS && p.is_finite() && p > 0.0).then_some(p)
@@ -3317,7 +3347,8 @@ impl Comun {
             return false;
         };
         // Si cambió la marca hay que volver a calcular las bandas y el mínimo.
-        p.vence == self.marcas[s].0 + MINUTO_MS
+        self.permitida(s)
+            && p.vence == self.marcas[s].0 + MINUTO_MS
             && q <= total
             && self.libre_para(s, t).is_some_and(|libre| q * m <= libre)
     }
@@ -3331,6 +3362,9 @@ impl Comun {
         compra: f64,
     ) -> Option<()> {
         let (s, cierre) = (&p.simbolo, p.no_abre());
+        if !cierre && self.empresas.is_some() && (!r.as_ref()?.bolsa || !self.permitida(s)) {
+            return None;
+        }
         if self.tope.is_none() && self.fotos.is_empty() || cierre && p.precio.is_none() {
             return self.cupo.reservar(s, cierre);
         }
@@ -4522,6 +4556,21 @@ pub async fn ejecutar(
         return Err("las parejas necesitan la cuenta entera".into());
     }
     let mut b = Testnet::nueva(clave, secreto)?;
+    if let Some(valor) = std::env::var_os("TG_CARTERA_EMPRESAS") {
+        let nombres = lista(valor.to_str().ok_or("lista de empresas ilegible")?)?;
+        if nombres.is_empty()
+            || !config.bolsa
+            || reparto::activo()
+            || config.parejas != 0.0
+            || !config.tope.is_some_and(|x| x <= BRUTO_MAXIMO)
+        {
+            return Err(
+                "EMPRESAS requiere una lista, Bolsa dedicada sin parejas y TOPE de 1 a 14".into(),
+            );
+        }
+        oido::abre(&b.estado_api).empresas =
+            Some(nombres.into_iter().map(|s| (s, false)).collect());
+    }
     if config.tope.is_some() {
         let mut comun = oido::abre(&b.estado_api);
         comun.fotos = vec![Cuenta::default(); 1 + usize::from(config.bolsa)];
@@ -6196,6 +6245,38 @@ mod pruebas {
         foto["positions"][0]["isolated"] = json!(false);
         foto["canTrade"] = json!(false);
         assert!(!limpia(&foto));
+    }
+
+    #[tokio::test]
+    async fn estreno_lee_dos_lados_y_no_puede_escribir_modos() {
+        let mut b = Testnet::nueva("simulada", "simulado").unwrap();
+        b.respuestas = Some(Mutex::default());
+        let cola = b.respuestas.as_ref().unwrap();
+        for doble in [json!(true), json!(false), Value::Null, json!("true")] {
+            let cuerpo = json!({"dualSidePosition": doble}).to_string();
+            oido::abre(cola).push_back((Metodo::Get, MODO, Ok(cuerpo)));
+            assert_eq!(b.dos_lados().await.is_ok(), doble == true);
+            assert!(oido::abre(cola).is_empty());
+        }
+        for ruta in [MODO, "/fapi/v1/marginType", "/fapi/v1/multiAssetsMargin"] {
+            assert!(Peticion::privada(Metodo::Post, ruta, String::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn el_estreno_mira_tambien_la_ultima_posicion_manual() {
+        let vacia = json!([]);
+        let mut foto = json!({"canTrade":true,"positions":[
+            {"symbol":S,"isolated":false,"positionAmt":"0"},
+            {"symbol":"TSLAUSDT","isolated":false,"positionAmt":"0.01"}]});
+        assert_eq!(
+            Testnet::estreno(&foto, &vacia, &vacia).unwrap_err(),
+            "hay margen aislado, desconocido o una posición previa"
+        );
+        foto["positions"][1]["positionAmt"] = json!("0");
+        assert!(Testnet::estreno(&foto, &vacia, &vacia).is_ok());
+        foto["positions"] = vacia.clone();
+        assert!(Testnet::estreno(&foto, &vacia, &vacia).is_err());
     }
 
     #[test]
@@ -7977,7 +8058,6 @@ mod pruebas {
             (Metodo::Get, POSICIONES),
             (Metodo::Get, ABIERTAS),
             (Metodo::Get, MODO),
-            (Metodo::Post, MODO),
         ] {
             let p = Peticion::privada(m, ruta, String::new()).unwrap();
             let r = b.preparar(&p).unwrap().build().unwrap();

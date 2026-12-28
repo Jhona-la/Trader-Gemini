@@ -10,6 +10,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 |---|---|---|---|---|
 | TG_CARTERA_TAMANO | Multiplica las posiciones de los modelos, de 1 a 5 veces el capital | 1.0 | Número de 1 a 5 | No numérico o fuera de rango: no arranca |
 | TG_CARTERA_TOPE | Tope de veces el capital entre los dos motores; con él Binance cuenta las órdenes de los dos juntas | Sin tope: cada motor cuenta las suyas | Número de 1 a 20 | Fuera de rango: no arranca |
+| TG_CARTERA_EMPRESAS | Sólo permite abrir los contratos de empresas enumerados que el catálogo clasifica como EQUITY de Bolsa en USDT. Las salidas siguen libres | Ausente, sin restricción adicional | Símbolos USDT separados por comas. Requiere Bolsa dedicada, sin parejas y TOPE de 1 a 14 | Lista vacía, mal escrita o configuración incompatible impide arrancar |
 | TG_CARTERA_PAREJAS | Veces el capital en parejas (misma moneda vendida en un contrato y comprada en el otro) | 0: ninguna | 0.1 a 5, o 0 | Fuera de rango o con reparto de cuenta: no arranca |
 | TG_CARTERA_BOLSA_TAMANO | Tamaño propio de los contratos de bolsa | El de TG_CARTERA_TAMANO | 1 a 8; hasta 14 sólo con TG_CARTERA_BOLSA_EN_UNO | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |

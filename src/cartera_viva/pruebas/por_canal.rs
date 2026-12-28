@@ -941,6 +941,42 @@ fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<P
     .unwrap()
 }
 
+#[test]
+fn solo_empresas_no_presta_un_turno_a_monedas_ni_a_otro_subyacente() {
+    let (mut seis, mut bolsa) = dos_motores(Some(14.0));
+    let c = cuenta(0.0, 50.0);
+    let info = cerrada::pruebas::info();
+    {
+        let mut comun = oido::abre(&bolsa.comun);
+        comun.empresas = Some(
+            lista("C00USDT,C07USDT,C08USDT,AUSDT")
+                .unwrap()
+                .into_iter()
+                .map(|s| (s, false))
+                .collect(),
+        );
+        comun.confirmar_empresas(&info).unwrap();
+        assert!(!comun.permitida("AUSDT"));
+    }
+    let metas = [
+        ("C00USDT", 0.1),
+        ("C01USDT", 0.1),
+        ("C07USDT", 0.1),
+        ("C08USDT", 0.1),
+    ];
+    assert!(decidir_en(&mut seis, T, &c, &[(S, 0.1)]).is_empty());
+    let p = decidir_en(&mut bolsa, T, &c, &metas);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].simbolo, "C00USDT");
+    let mut comun = oido::abre(&bolsa.comun);
+    assert!(comun.respalda(&p[0], T));
+    comun.confirmar_empresas(&json!({"symbols":[]})).unwrap();
+    assert!(!comun.respalda(&p[0], T));
+    let mut cierre = Pedido::cierre(S, 0.1, 17, None).unwrap();
+    assert!(comun.admite(&mut cierre, T, None, 0, 0.).is_some());
+    assert!(comun.respalda(&cierre, T));
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {

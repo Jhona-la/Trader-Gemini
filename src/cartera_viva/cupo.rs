@@ -25,6 +25,8 @@ pub(super) struct Estado {
     pub(super) desfasadas: BTreeSet<String>,
     pub(super) fotos: Vec<Cuenta>,
     pub(super) tope: Option<f64>,
+    // Lista del operador y confirmación de cada acción en el último catálogo de ejecución.
+    pub(super) empresas: Option<Mapa<bool>>,
     pub(super) reservas: Mapa<(f64, f64)>, // posición inicial absoluta y total, incluido lo llenado
     pub(super) marcas: Mapa<(u64, f64)>,
     // Las dos mesas pueden cruzar un corte mientras sigue en curso la petición anterior.
