@@ -68,8 +68,12 @@ impl Cuenta {
         Ok(())
     }
 
+    fn puesta(&self, s: &str) -> u8 {
+        *self.palancas.get(s).filter(|&&x| x > 0).unwrap_or(&5)
+    }
+
     pub(super) fn palanca(&self, s: &str, n: f64) -> f64 {
-        let puesta = *self.palancas.get(s).filter(|&&x| x > 0).unwrap_or(&5);
+        let puesta = self.puesta(s);
         let ts = self.tramos.get(s).map_or(&[][..], Vec::as_slice);
         let tramo = ts.iter().find(|t| n <= t.techo).or(ts.last());
         puesta.min(tramo.and_then(|t| t.palanca).unwrap_or(5)) as f64
@@ -84,10 +88,18 @@ impl Cuenta {
     }
 
     pub(super) fn cabe(&self, s: &str, margen: f64) -> f64 {
-        let hasta = |n: f64| n.min(margen * self.palanca(s, n));
+        let puesta = self.puesta(s);
+        // La palanca de cada tramo, sin volver a buscarlo: se mira de todos los contratos en cada decisión
+        let hasta = |techo: f64, deja: Option<u8>| {
+            techo.min(margen * f64::from(puesta.min(deja.unwrap_or(5))))
+        };
         let techo = self.tramos.get(s).map_or_else(
-            || hasta(f64::INFINITY),
-            |ts| ts.iter().map(|t| hasta(t.techo)).fold(0.0, f64::max),
+            || hasta(f64::INFINITY, None),
+            |ts| {
+                ts.iter()
+                    .map(|t| hasta(t.techo, t.palanca))
+                    .fold(0.0, f64::max)
+            },
         );
         self.techos.get(s).map_or(techo, |t| techo.min(*t))
     }
