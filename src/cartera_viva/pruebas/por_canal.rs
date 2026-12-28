@@ -2296,4 +2296,12 @@ fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
     assert!(c.revision.bloquea());
     c.revision.ultima = Some(Instant::now());
     assert!(c.revision.bloquea());
+    // La nuestra, pero en otro contrato, tampoco es nuestra.
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.observar_orden(&json!({"c":"propia","s":"OTRAUSDT"}));
+    assert!(c.revision.bloquea());
 }

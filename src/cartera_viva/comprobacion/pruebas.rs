@@ -618,6 +618,14 @@ fn cuatro_plazas_del_28_al_4() {
         a = semana(plaza, huso);
         a["huso"] = json!("UTC");
         assert!(validar_plaza(&a, T + DIA).is_err());
+        // Si se retira, se divide o se suspende en menos de tres días, no vale.
+        for campo in ["division_ms", "suspension_ms", "baja_ms"] {
+            let mut a = semana(plaza, huso);
+            a[campo] = json!(T + 4 * DIA);
+            assert!(validar_plaza(&a, T + DIA).is_ok());
+            a[campo] = json!(T + 4 * DIA - 1);
+            assert!(validar_plaza(&a, T + DIA).is_err());
+        }
     }
 }
 
