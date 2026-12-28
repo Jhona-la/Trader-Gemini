@@ -302,11 +302,13 @@ pub(super) enum Regla {
 }
 
 /// Lo que se quiere de cada contrato: la parte del total y el precio con el que se decidió, y de los que ya se llevan, a qué
-/// distancia del medio se venden con ganancia, en tanto por uno.
+/// distancia del medio se venden con ganancia, en tanto por uno. De los que entran o se completan y no esperan, los dólares que se
+/// cogen ya del otro lado del libro.
 #[derive(Default)]
 pub(super) struct Quieren {
     pub(super) pesos: Mapa<(f64, f64)>,
     pub(super) gana: Mapa<f64>,
+    pub(super) coge: Mapa<f64>,
 }
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
@@ -562,7 +564,7 @@ impl Vivo {
         for (s, q) in &cuenta.posiciones {
             desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
         }
-        let mut gana = Mapa::new();
+        let (mut gana, mut coge) = (Mapa::new(), Mapa::new());
         // Lo que calla el calendario de resultados: con la bolsa abierta y, el domingo, los de Asia que ya se miran
         let calla = |s: &String, asia: &BTreeSet<&String>| {
             (self.ajustes.resultados.as_ref())
@@ -673,6 +675,13 @@ impl Vivo {
                                 .filter(|(_, q)| q.gana > 0.0)
                                 .map(|(s, q)| (s.clone(), q.gana))
                                 .collect();
+                            if let Some([puntos, dolares]) = self.manda.cruza {
+                                let v = dia.coge(&notas, puntos, dolares).into_iter();
+                                coge = v
+                                    .filter(|(i, _)| orden.contains(i))
+                                    .map(|(i, x)| (self.nombres[i].clone(), x))
+                                    .collect();
+                            }
                             (q.iter().map(|q| q.peso).collect(), orden)
                         })
                     }
@@ -803,7 +812,7 @@ impl Vivo {
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
             .collect();
-        Ok(Quieren { pesos, gana })
+        Ok(Quieren { pesos, gana, coge })
     }
 }
 
@@ -1048,6 +1057,7 @@ pub(super) fn repartir(
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
+        coge: o.coge,
     } = vivo.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria)?;
     o.delante = vivo.abierta() && vivo.ajustes.delante;
     // Sin banda: de eso se encarga ORDEN

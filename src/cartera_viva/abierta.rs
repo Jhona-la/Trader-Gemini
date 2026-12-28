@@ -2647,6 +2647,46 @@ mod pruebas {
         }
     }
 
+    /// El caso que debe fallar: que se coja sin esperar lo que no promete bastante, lo que ya no hace falta o lo que la regla no
+    /// pide, o que un minuto sin precios se siga cogiendo lo de antes.
+    #[tokio::test]
+    async fn entre_semana_lo_que_mas_promete_no_espera() {
+        let con = |cruza: Value| Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            semana: Some(sabe_del_sitio()),
+            ..con_regla(json!({"dolares": 400, "cruza": cruza}))
+        };
+        for (cruza, cogen) in [
+            (json!([15, 150]), true),
+            (json!([200, 150]), false),
+            (Value::Null, false),
+        ] {
+            let (mut o, mut mirada, ahora, mut memoria, reglas) = al_minuto(&con(cruza)).await;
+            let c = Cuenta {
+                patrimonio: 6_550.0,
+                ..Default::default()
+            };
+            o.al_minuto(&mirada, ahora, &c, &reglas, &mut memoria);
+            let entran: BTreeSet<_> = (o.pesos.iter())
+                .filter(|(_, p)| p.0 != 0.0)
+                .map(|(s, _)| s.clone())
+                .collect();
+            assert!(entran.contains("C03USDT"));
+            let coge: BTreeSet<_> = o.coge.keys().cloned().collect();
+            assert_eq!(coge, if cogen { entran } else { BTreeSet::new() });
+            // Se negocian veinticuatro millones al día
+            assert!(o.coge.values().all(|x| *x == 300.0), "{:?}", o.coge);
+            // El tres ya lleva todo lo suyo
+            let lleno = con_uno(6_550.0, "C03USDT", 400.0, &mirada);
+            o.al_minuto(&mirada, ahora, &lleno, &reglas, &mut memoria);
+            assert!(!o.coge.contains_key("C03USDT") && o.coge.is_empty() != cogen);
+            mirada.precios.clear();
+            o.al_minuto(&mirada, ahora, &c, &reglas, &mut memoria);
+            assert!(o.coge.is_empty() && !o.pesos.is_empty());
+        }
+    }
+
     /// El caso que debe fallar: que con seis mil dólares se siga con la regla de los cincuenta, o que si el dinero cambia de
     /// escalón a mitad de la hora no se note hasta la siguiente.
     #[tokio::test]

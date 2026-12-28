@@ -35,6 +35,9 @@ pub(super) struct Manda {
     /// falta a cada contrato, y no con la parte de esta decisión: por partes entran más del mismo lado, y en las 36 noches de
     /// octubre a diciembre eso ganaba menos con más dinero y las noches malas eran peores.
     pub(super) inclina: f64,
+    /// La entrada que promete estos puntos básicos o más, una vez llena, no espera en el libro: coge en cada decisión lo que haya
+    /// al mejor precio del otro lado, hasta estos dólares. [`strategy_core::bolsa_abierta::Dia::coge`].
+    pub(super) cruza: Option<[f64; 2]>,
 }
 
 impl Default for Manda {
@@ -52,6 +55,7 @@ impl Default for Manda {
             contra: bolsa_abierta::ENTRA,
             gana: bolsa_abierta::GANA[1],
             inclina: strategy_core::bolsa_cerrada::DE_GOLPE,
+            cruza: None,
         }
     }
 }
@@ -81,6 +85,9 @@ impl Manda {
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.contra)
             && (self.gana == 0.0 || (5.0..=200.0).contains(&self.gana))
             && (0.05..=0.5).contains(&self.inclina)
+            && (self.cruza).is_none_or(|[puntos, dolares]| {
+                (15.0..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
+            })
     }
 
     /// Lo más que se pone en un contrato, en dólares, si hay tope.
@@ -214,6 +221,16 @@ mod pruebas {
             ("contra", vec![json!(30)], vec![json!(5), json!(101)]),
             ("gana", vec![json!(0), json!(5)], vec![json!(4), json!(201)]),
             ("inclina", vec![json!(0.15)], vec![json!(0.0), json!(0.6)]),
+            (
+                "cruza",
+                vec![json!([15, 10]), json!([200, 1000])],
+                vec![
+                    json!([14, 150]),
+                    json!([45, 9]),
+                    json!([45, 1001]),
+                    json!(45),
+                ],
+            ),
             ("desde", vec![], vec![json!(1), json!(-1)]),
             ("otra", vec![], vec![json!(1)]),
         ] {

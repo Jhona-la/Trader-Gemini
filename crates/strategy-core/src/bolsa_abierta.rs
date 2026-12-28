@@ -760,6 +760,17 @@ impl Dia {
         Some((salida, orden))
     }
 
+    /// A los que ganarían esos `puntos` básicos o más si su orden se llena, lo que se les coge ahora mismo del otro lado del
+    /// libro: hasta esos `dolares`, el doble si negocian al día diez millones o más, y nunca más de lo que negocian en un
+    /// minuto corriente. PREREGISTRO_CRUZAR_LO_MEJOR.md (28 dic 2026).
+    pub fn coge(&self, notas: &[Nota], puntos: f64, dolares: f64) -> Vec<(usize, f64)> {
+        let mucho = |mueve: f64| if mueve < 1e7 { dolares } else { 2.0 * dolares };
+        (self.contratos.iter())
+            .filter(|c| matches!(notas.get(c.i), Some(Nota::Sitio(_, vale)) if *vale >= puntos))
+            .map(|c| (c.i, mucho(c.mueve).min(c.mueve / 1_440.0)))
+            .collect()
+    }
+
     /// Lo que puede llevar cada contrato, en partes del total. `NaN` en los que no cuentan o no se operan.
     pub fn topes(&self, reparto: &Reparto) -> Vec<f64> {
         reparto.topes(self.series, &self.contratos)
@@ -929,6 +940,30 @@ mod pruebas {
             })
             .collect();
         Some((viejos, cerca))
+    }
+
+    /// El caso que debe fallar: coger con prisa lo que no promete bastante o no se sabe cuánto vale, o coger de uno que casi no
+    /// se negocia como si fuera de los grandes.
+    #[test]
+    fn se_coge_de_los_que_mas_prometen_y_segun_lo_que_se_negocian() {
+        let mut d = sueltos();
+        for (i, mueve) in [(0, 1e6), (1, 9.9e6), (2, 2e7), (3, 72_000.0), (4, 1e6)] {
+            d.contratos[i].mueve = mueve;
+        }
+        let mut notas = vec![Nota::Sitio(30.0, 44.9); N];
+        for i in 0..4 {
+            notas[i] = Nota::Sitio([30.0, -30.0][i % 2], 45.0);
+        }
+        (notas[4], notas[5], notas[6], notas[7]) = (
+            Nota::Puntos(90.0),
+            Nota::Noticia(90.0, 1),
+            Nota::NoSeSabe,
+            Nota::Fuera,
+        );
+        let v = d.coge(&notas, 45.0, 150.0);
+        assert_eq!(v, [(0, 150.0), (1, 150.0), (2, 300.0), (3, 50.0)]);
+        assert!(d.coge(&notas, 45.1, 150.0).is_empty());
+        assert_eq!(d.coge(&notas, 20.0, 150.0).len(), N - 4);
     }
 
     fn medidas(d: &Dia, m: &[Minutos], ahora: u64) -> Option<Vec<Result<[f64; MEDIDAS], Nota>>> {
