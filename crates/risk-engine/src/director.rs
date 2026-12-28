@@ -392,6 +392,21 @@ mod pruebas {
     }
 
     #[test]
+    fn moverse_igual_sin_ganar_lo_prometido_no_da_confianza() {
+        // Cada noche lo real va pegado a lo simulado, y siempre por debajo en toda la ganancia prometida.
+        let mut d = Director::default();
+        for simulado in [0.3, -0.1, 0.3, -0.1, 0.3, -0.1] {
+            d.observar(Par {
+                real: simulado - 0.1,
+                simulado,
+                ..par(0.0)
+            });
+        }
+        assert!(lo_que_se_cumple(&d.pares[..6]) > 0.6);
+        assert!((d.confianza() - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
     fn aviso_paro_y_vuelta_solo_con_nuevas_observaciones() {
         let mut d = Director::default();
         let hoy = cuenta(100.0, 100.0, 1.0);

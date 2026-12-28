@@ -684,6 +684,28 @@ mod pruebas {
     }
 
     #[test]
+    fn lo_que_no_llega_al_cinco_por_ciento_no_se_opera() {
+        // Desde ese máximo queda sitio para el 4 % de la cuenta, y desde el otro para el 6 %.
+        for (permite, opera) in [(0.04, 0.0), (0.06, 0.06)] {
+            let mut c = Caso::nuevo();
+            c.args[4] = (2.0 * 690.0 * (1.0 - 0.20 * permite)).to_string();
+            ejecutar(&c.args).unwrap();
+            let [texto, diario, nota] = c.leer();
+            let regla: Value = serde_json::from_str(&texto).unwrap();
+            let calculada: Vec<f64> = (diario.lines())
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter_map(|v| v["calculada"].as_f64())
+                .collect();
+            assert_eq!(calculada.len(), 2);
+            for i in 0..2 {
+                cerca(calculada[i], permite);
+                cerca(regla["pone"][i].as_f64().unwrap(), opera);
+            }
+            assert_eq!(nota.contains("no alcanza el mínimo"), opera == 0.0);
+        }
+    }
+
+    #[test]
     fn una_segunda_publicacion_no_pisa_el_temporal_de_la_primera() {
         let c = Caso::nuevo();
         let tmp = c.dir.join(".regla.json.tmp");
