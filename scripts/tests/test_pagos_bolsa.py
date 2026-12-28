@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pagos_bolsa as pagos  # noqa: E402
 
 
-def fila(simbolo, ms, tipo="0.0001"):
-    return {"symbol": simbolo, "fundingTime": ms, "fundingRate": tipo}
+def fila(simbolo, ms, tipo="0.0001", **mas):
+    return {"symbol": simbolo, "fundingTime": ms, "fundingRate": tipo, **mas}
 
 
 class Pagos(unittest.TestCase):
@@ -55,11 +55,27 @@ class Pagos(unittest.TestCase):
         segunda = [fila("A", 120), fila("B", 120, "-0.0002"), fila("A", 200, "0")]
         [datos] = self.baja([primera, segunda])
         self.assertEqual(self.pedidas, [(100, 200), (120, 200)])
-        self.assertEqual(self.esperas, [mock.call(1)])
-        self.assertEqual(datos["0"], [[0, 0.0001]])
-        self.assertEqual(datos["A"], [[20, 0.0001], [100, 0.0]])
-        self.assertEqual(datos["B"], [[20, -0.0002]])
+        self.assertEqual(self.esperas, [mock.call(pagos.ESPERA)] * 2)
+        self.assertEqual(datos["0"], [[0, 0.0001, None]])
+        self.assertEqual(datos["A"], [[20, 0.0001, None], [100, 0.0, None]])
+        self.assertEqual(datos["B"], [[20, -0.0002, None]])
         self.assertFalse(self.aviso)
+
+    def test_no_pasa_de_cien_peticiones_cada_cinco_minutos(self):
+        # Es lo que deja Binance con más de doscientos por página
+        self.assertGreaterEqual(100 * pagos.ESPERA, 300)
+
+    def test_el_precio_de_marca_y_el_pago_del_dividendo(self):
+        """El caso que debe fallar: el segundo pago del mismo instante, por el dividendo, tomado por un dato repetido."""
+        normal = fila("A", 120, "0.0001", markPrice="50.5", rateType="Regular")
+        extra = fila("A", 120, "-0.012", markPrice="50.5", rateType="Special")
+        [datos] = self.baja([[normal, extra, fila("A", 160, markPrice=""), fila("B", 160, markPrice="7")]])
+        self.assertEqual(datos["B"], [[60, 0.0001, 7.0]])
+        [[ms, tipo, marca], otro] = datos["A"]
+        self.assertEqual((ms, marca, otro), (20, 50.5, [60, 0.0001, None]))
+        self.assertAlmostEqual(tipo, -0.0119)
+        for mala in ([normal, normal], [fila("A", 120, markPrice="-1")], [fila("A", 120, markPrice="inf")]):
+            self.assertEqual(self.baja([mala]), [None])
 
     def test_no_publica_huecos_duplicados_ni_datos_rotos(self):
         pago = fila("A", 120)
@@ -79,7 +95,7 @@ class Pagos(unittest.TestCase):
         paginas = [[fila(str(i), ms) for ms in (100 + k, 101 + k) for i in range(500)] for k in range(9)]
         with mock.patch.object(pagos, "PETICIONES", 8):
             self.assertEqual(self.baja(paginas), [None])
-        self.assertEqual((len(self.pedidas), len(self.esperas)), (8, 7))
+        self.assertEqual((len(self.pedidas), len(self.esperas)), (8, 8))
         self.assertIn("0.pagos", self.aviso)
 
     def test_un_cierre_de_fiesta_cabe_entero(self):
@@ -102,14 +118,14 @@ class Pagos(unittest.TestCase):
             con_trato = struct.pack("<32s5392xII12x", b"UNO", 2, 1)
             otro = struct.pack("<32s5392xII", b"DOS", 2, 0)
             ruta.write_bytes(struct.pack("<8sQII", b"TRATOS1\0", 0, 48, 2) + con_trato + otro)
-            serie = [[h * hora, 0.0] for h in range(1, 50, 8)]
+            serie = [[h * hora, 0.0, None] for h in range(1, 50, 8)]
             datos = {"UNO": serie}
             with self.assertRaisesRegex(ValueError, "DOS"):
                 pagos.comprueba(ruta, datos, 49 * hora)
             datos["DOS"] = serie[:2] + serie[3:]
             with self.assertRaisesRegex(ValueError, "DOS"):
                 pagos.comprueba(ruta, datos, 49 * hora)
-            datos["DOS"] = [[h * hora, 0.0] for h in range(1, 50, 4) if h != 17]
+            datos["DOS"] = [[h * hora, 0.0, None] for h in range(1, 50, 4) if h != 17]
             with self.assertRaisesRegex(ValueError, "DOS"):
                 pagos.comprueba(ruta, datos, 49 * hora)
             datos["DOS"] = serie

@@ -66,6 +66,7 @@ class Falta(unittest.TestCase):
             mock.patch.object(cb, "cierres", lambda _: dos),
             mock.patch.object(cb, "un_cierre", side_effect=[(), ({"empieza": 1}, [b"x"])]),
             mock.patch.object(cb, "urlopen", side_effect=OSError("sin pagos")),
+            mock.patch.object(cb.pagos_bolsa.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()) as dice,
             contextlib.redirect_stderr(io.StringIO()) as avisa,
         ):
@@ -83,6 +84,7 @@ class Falta(unittest.TestCase):
             mock.patch.object(cb, "cierres", return_value=[(EMPIEZA, VUELVE)]),
             mock.patch.object(cb, "un_cierre", return_value=({"empieza": 1}, [b"tratos"])) as hace,
             mock.patch.object(cb, "urlopen", side_effect=OSError("sin pagos")),
+            mock.patch.object(cb.pagos_bolsa.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()) as dice,
             contextlib.redirect_stderr(io.StringIO()),
         ):
@@ -109,6 +111,7 @@ class Falta(unittest.TestCase):
             mock.patch.object(cb, "cierres", return_value=[(EMPIEZA, VUELVE)]),
             mock.patch.object(cb, "un_cierre", side_effect=AssertionError("rehecho")),
             mock.patch.object(cb, "urlopen", return_value=io.BytesIO(json.dumps(filas).encode())) as abre,
+            mock.patch.object(cb.pagos_bolsa.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()) as dice,
         ):
             ruta = Path(d) / "20261219.npz"
@@ -116,7 +119,7 @@ class Falta(unittest.TestCase):
             cb.main("x", d, "20261219")
             cb.main("x", d, "20261219")
             self.assertTrue(ruta.with_suffix(".pagos").is_file())
-            self.assertEqual(json.loads(ruta.with_suffix(".pagos").read_text()), {"AUSDT": [[t, -0.0001] for t in ms]})
+            self.assertEqual(json.loads(ruta.with_suffix(".pagos").read_text()), {"AUSDT": [[t, -0.0001, None] for t in ms]})
             self.assertEqual(ruta.read_bytes(), b"hecho")
             self.assertFalse(ruta.with_suffix(".tratos").exists())
             self.assertEqual(abre.call_count, 1)
@@ -138,6 +141,7 @@ class Falta(unittest.TestCase):
                 mock.patch.object(cb, "cierres", return_value=dos),
                 mock.patch.object(cb, "un_cierre", return_value=({"empieza": 1}, [b"tratos"])),
                 mock.patch.object(cb, "urlopen", side_effect=no) as abre,
+                mock.patch.object(cb.pagos_bolsa.time, "sleep"),
                 contextlib.redirect_stdout(io.StringIO()) as dice,
                 contextlib.redirect_stderr(io.StringIO()),
             ):

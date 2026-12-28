@@ -57,7 +57,7 @@ pub struct Cierre {
     pub empieza: u64,
     pub vuelve: u64,
     contratos: Vec<Contrato>,
-    pagos: Option<Mapa<Vec<(u64, f64)>>>,
+    pagos: Option<Mapa<Vec<UnPago>>>,
     reglas: Mapa<Reglas>,
     /// Sin dinero todavía, con la palanca de cada contrato.
     cuenta: Cuenta,
@@ -97,6 +97,17 @@ pub struct Camino {
 }
 
 /// Lee números seguidos de un archivo.
+/// A los cuántos milisegundos de cerrar la bolsa, qué parte de lo que vale paga el que compró, y a qué precio de marca hizo la
+/// cuenta Binance, si lo dice.
+type UnPago = (u64, f64, Option<f64>);
+
+/// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
+fn golpe(ms: u64, cae: f64) -> f64 {
+    let (queda, hora, dura) = GOLPE;
+    let va = (ms as f64 / HORA_MS as f64 - hora as f64) / dura;
+    (cae * queda.ln() * va.clamp(0.0, 1.0)).exp()
+}
+
 struct Lector<R>(R);
 
 impl<R: Read> Lector<R> {
@@ -143,14 +154,11 @@ impl Contrato {
 
     /// Lo que se negoció. Si hay un golpe, a lo que se habría negociado: `cae` es cuánto se mueve éste con todos.
     fn tratos(&self, cae: f64) -> impl Iterator<Item = Trato> + '_ {
-        let (queda, hora, dura) = GOLPE;
         self.tratos.iter().map(move |[ms, precio, dolares]| {
-            let va = (f64::from(*ms) / HORA_MS as f64 - hora as f64) / dura;
-            let dolares = f32::from_bits(*dolares);
+            let (ms, dolares) = (u64::from(*ms), f32::from_bits(*dolares));
             Trato {
-                ms: u64::from(*ms),
-                precio: f64::from(*precio) / self.decimales
-                    * (cae * queda.ln() * va.clamp(0.0, 1.0)).exp(),
+                ms,
+                precio: f64::from(*precio) / self.decimales * golpe(ms, cae),
                 dolares: dolares.abs(),
                 vende: dolares.is_sign_negative(),
             }
@@ -292,6 +300,8 @@ struct Pago {
     ms: u64,
     i: usize,
     tipo: f64,
+    /// El de marca, con el que Binance hace la cuenta. Si no lo dijo, el del último trato.
+    precio: f64,
     lote: f64,
     antes: Paso,
 }
@@ -328,7 +338,7 @@ impl Pago {
             .map_or(0.0, |mut o| o.espera(&self.antes, self.lote));
         let q = tiene + llena;
         if q.abs() > 0.5 * self.lote {
-            -q * self.antes.ultimo * self.tipo
+            -q * self.precio * self.tipo
         } else {
             0.0
         }
@@ -387,8 +397,7 @@ impl Cierre {
 
     /// El archivo compañero de TRATOS1, con los tiempos relativos al cierre.
     pub fn lee_pagos(&mut self, de: impl Read) -> Resultado<()> {
-        let pagos: Mapa<Vec<(u64, f64)>> =
-            serde_json::from_reader(de).map_err(|e| e.to_string())?;
+        let pagos: Mapa<Vec<UnPago>> = serde_json::from_reader(de).map_err(|e| e.to_string())?;
         let fin = self.vuelve.saturating_sub(self.empieza) + SALE_MS;
         for nombre in self.nombres() {
             let mal = || format!("{nombre}: financiación incompleta o fuera de orden");
@@ -402,8 +411,9 @@ impl Cierre {
                 .any(|v| v[1].0.abs_diff(v[0].0).abs_diff(4 * HORA_MS) <= 1000);
             let maximo = (if cuatro { 4 } else { 8 }) * HORA_MS + 1000;
             let mut previo = None;
-            for &(ms, tipo) in filas {
+            for &(ms, tipo, marca) in filas {
                 if !tipo.is_finite()
+                    || marca.is_some_and(|x| !x.is_finite() || x <= 0.0)
                     || ms > fin
                     || previo.is_some_and(|t| ms <= t)
                     || ms.saturating_sub(previo.unwrap_or(0)) > maximo
@@ -459,14 +469,16 @@ impl Cierre {
                 let c = &self.contratos[i];
                 let Some(filtro) = c.filtro else { continue };
                 let escalon = c.escalon();
-                for &(ms, tipo) in &tipos[&c.nombre] {
+                for &(ms, tipo, marca) in &tipos[&c.nombre] {
                     let p = pasos[Pago::paso(ms) * cuentan.len() + j];
+                    let antes = Pago::antes(c, p, cae[i], escalon, ms);
                     pagos.push(Pago {
                         ms,
                         i,
                         tipo,
+                        precio: marca.map_or(antes.ultimo, |x| x * golpe(ms, cae[i])),
                         lote: filtro.step_size,
-                        antes: Pago::antes(c, p, cae[i], escalon, ms),
+                        antes,
                     });
                 }
             }
@@ -1042,12 +1054,14 @@ mod pruebas {
             .concat(),
         };
         let p = c.pasos(0.0).nth(Pago::paso(ms)).unwrap();
+        let antes = Pago::antes(&c, p, 0.0, 1.0, ms);
         Pago {
             ms,
             i: 0,
             tipo: 0.0001,
+            precio: antes.ultimo,
             lote: 1.0,
-            antes: Pago::antes(&c, p, 0.0, 1.0, ms),
+            antes,
         }
     }
 
@@ -1153,29 +1167,29 @@ mod pruebas {
         );
         assert_eq!(dio.pagos, None);
         let mut otro = lee(&inventa(48, vale)).unwrap();
-        let mut tipos: Mapa<Vec<(u64, f64)>> = otro
+        let mut tipos: Mapa<Vec<UnPago>> = otro
             .nombres()
             .map(|s| {
                 (
                     s.to_owned(),
-                    (1..=6).map(|h| (h * 8 * HORA_MS, 0.0)).collect(),
+                    (1..=6).map(|h| (h * 8 * HORA_MS, 0.0, None)).collect(),
                 )
             })
             .collect();
-        let carga = |c: &mut Cierre, t: &Mapa<Vec<(u64, f64)>>| {
+        let carga = |c: &mut Cierre, t: &Mapa<Vec<UnPago>>| {
             c.lee_pagos(serde_json::to_vec(t).unwrap().as_slice())
         };
         tipos
             .get_mut("C05USDT")
             .unwrap()
-            .insert(0, (8 * HORA_MS, 0.01));
+            .insert(0, (8 * HORA_MS, 0.01, None));
         assert!(carga(&mut otro, &tipos).is_err());
         // El cinco está comprado cuando se separa. Sólo él paga en esa hora.
         tipos.insert(
             "C05USDT".into(),
             (6..=49)
                 .step_by(8)
-                .map(|h| (h * HORA_MS, if h == 6 { 0.0001 } else { 0.0 }))
+                .map(|h| (h * HORA_MS, if h == 6 { 0.0001 } else { 0.0 }, None))
                 .collect(),
         );
         carga(&mut otro, &tipos).unwrap();
@@ -1186,12 +1200,29 @@ mod pruebas {
             assert_eq!(a.gana.to_bits(), b.gana.to_bits());
             assert_eq!(a.trozos.map(f64::to_bits), b.trozos.map(f64::to_bits));
         }
-        let pagado = v.como_el_programa(&corrida(todos)).unwrap();
+        let pagado = v.como_el_programa(&corrida(todos.clone())).unwrap();
         assert!(pagado.pagos.unwrap() < 0.0 && pagado.gana != dio.gana);
         let normales = v.caminos(&maneras);
         let golpe = v.con_golpe().unwrap().caminos(&maneras);
         assert!(normales[0].pagos.unwrap() < 0.0);
         assert_eq!(normales[0].pagos, golpe[0].pagos);
+        // El caso que debe fallar: con la marca de Binance a la mitad del último trato, se paga como si fuera la misma
+        let con_marca = |c: &mut Cierre, tipos: &Mapa<Vec<UnPago>>, marca: f64| {
+            let mut tipos = tipos.clone();
+            tipos.get_mut("C05USDT").unwrap()[0].2 = Some(marca);
+            carga(c, &tipos).map(|()| {
+                let v = c.mira(None).unwrap();
+                let dio = v.como_el_programa(&corrida(todos.clone())).unwrap();
+                dio.pagos.unwrap()
+            })
+        };
+        let entera = con_marca(&mut otro, &tipos, 80.0).unwrap();
+        let media = con_marca(&mut otro, &tipos, 40.0).unwrap();
+        assert!(
+            (entera / media - 2.0).abs() < 1e-9 && entera < 0.0,
+            "{entera} {media}"
+        );
+        assert!(con_marca(&mut otro, &tipos, 0.0).is_err());
     }
 
     #[test]

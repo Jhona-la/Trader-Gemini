@@ -8,12 +8,14 @@ import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-# Un cierre de dos días trae más de ocho mil pagos, y uno de fiesta dieciséis mil. Binance deja quinientas peticiones cada
-# cinco minutos: a una por segundo nunca se llega.
-PETICIONES = 200
+# Un cierre de dos días trae más de ocho mil pagos, y uno de fiesta dieciséis mil. Con más de doscientos por página Binance
+# deja cien peticiones cada cinco minutos: una cada tres segundos. Se espera también antes de la primera, porque quien nos
+# llama lo hace varias veces seguidas.
+PETICIONES, ESPERA = 200, 3.1
 
 
 def pagos_de(desde, hasta, pide):
+    """De cada contrato: a los cuántos milisegundos, la parte que paga el que compró, y a qué precio de marca, si se sabe."""
     inicio, borde, pagos = desde, set(), {}
     while True:
         pagina = pide(f"https://fapi.binance.com/fapi/v1/fundingRate?startTime={inicio}&endTime={hasta}&limit=1000")
@@ -26,11 +28,16 @@ def pagos_de(desde, hasta, pide):
                 raise ValueError("contrato u hora incorrectos")
             if isinstance(tipo, bool) or not math.isfinite(float(tipo)):
                 raise ValueError("tipo de financiación incorrecto")
-            tipo = float(tipo)
-            clave = nombre, ms
-            if clave in vistos or clave in borde and pagos[clave] != tipo:
+            # El precio con el que Binance hace esa cuenta. En los pagos viejos viene vacío
+            marca = float(fila.get("markPrice") or 0)
+            if not 0 <= marca < math.inf:
+                raise ValueError("precio de marca incorrecto")
+            pago = float(tipo), marca or None
+            # Por el dividendo de una acción hay un segundo pago en el mismo instante, con otro rateType: se suman
+            clave = nombre, ms, fila.get("rateType")
+            if clave in vistos or clave in borde and pagos[clave] != pago:
                 raise ValueError(f"pago repetido o contradictorio de {nombre} a las {ms}")
-            pagos[clave] = tipo
+            pagos[clave] = pago
             vistos.add(clave)
             ultimo = ms
         if not borde.issubset(vistos):
@@ -43,8 +50,12 @@ def pagos_de(desde, hasta, pide):
         inicio = ultimo
         borde = {clave for clave in vistos if clave[1] == inicio}
     por_contrato = {}
-    for (nombre, ms), tipo in pagos.items():
-        por_contrato.setdefault(nombre, []).append([ms - desde, tipo])
+    for (nombre, ms, _), (tipo, marca) in pagos.items():
+        filas = por_contrato.setdefault(nombre, [])
+        if filas and filas[-1][0] == ms - desde:
+            filas[-1][1:] = filas[-1][1] + tipo, filas[-1][2] or marca
+        else:
+            filas.append([ms - desde, tipo, marca])
     return por_contrato
 
 
@@ -56,7 +67,7 @@ def comprueba(ruta, pagos, duracion):
             raise ValueError(f"faltan pagos de {nombre}")
 
     if not ruta.exists():
-        revisa("la bolsa", sorted({ms for filas in pagos.values() for ms, _ in filas}))
+        revisa("la bolsa", sorted({fila[0] for filas in pagos.values() for fila in filas}))
         return
     with ruta.open("rb") as f:
         sello, _, _, cuantos = struct.unpack("<8sQII", f.read(24))
@@ -67,7 +78,7 @@ def comprueba(ruta, pagos, duracion):
             f.seek(337 * 16 + 4, 1)
             filas, = struct.unpack("<I", f.read(4))
             f.seek(filas * 12, 1)
-            horas = [ms for ms, _ in pagos.get(nombre, [])]
+            horas = [fila[0] for fila in pagos.get(nombre, [])]
             cuatro = any(abs(b - a - 4 * 3_600_000) <= 1000 for a, b in zip(horas, horas[1:]))
             revisa(nombre, horas, 4 if cuatro else 8)
 
@@ -77,11 +88,9 @@ def completa(pendientes, abre, escribe):
     turnos = iter(range(PETICIONES))
 
     def pide(url):
-        turno = next(turnos, None)
-        if turno is None:
+        if next(turnos, None) is None:
             raise ValueError(f"no alcanzaron {PETICIONES} peticiones")
-        if turno:
-            time.sleep(1)
+        time.sleep(ESPERA)
         with abre(url, timeout=30) as respuesta:
             return json.load(respuesta)
 
