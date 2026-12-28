@@ -24,7 +24,7 @@ mod en_vivo;
 pub use en_vivo::EnVivo;
 
 /// Lo que tiene que esperarse de uno, en puntos básicos, para entrar, y lo que tiene que ir en contra para salir.
-const ENTRA: f64 = 6.0;
+pub const ENTRA: f64 = 6.0;
 /// Los que mueven más dólares al día no se abren.
 const GRANDE: f64 = 5e7;
 /// Entre estos minutos del día en Nueva York, de nueve a cuatro, tampoco se abre ninguno.
@@ -34,13 +34,18 @@ const NEGOCIA: std::ops::Range<u64> = 9 * 60..16 * 60;
 pub fn negocia(ms: u64) -> bool {
     NEGOCIA.contains(&en_nueva_york(ms))
 }
+/// ¿Está abierta Nueva York, o abre dentro de esos minutos? Suena la campana a las nueve y media.
+pub fn por_abrir(ms: u64, antes: u64) -> bool {
+    const ABRE: u64 = 9 * 60 + 30;
+    (ABRE - antes.min(ABRE)..NEGOCIA.end).contains(&en_nueva_york(ms))
+}
 /// Cuando una acción se parte, o junta varias en una, Binance cambia el contrato de unidad: el precio salta, y durante un rato el
 /// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
 /// abrir hasta que el salto se olvida.
 const REVUELTO: usize = 120;
 /// Lo que se lleva espera en el libro a venderse cuando el precio haya hecho estas veces lo que se esperaba, y estos puntos
 /// básicos más.
-const GANA: [f64; 2] = [2.0, 10.0];
+pub const GANA: [f64; 2] = [2.0, 10.0];
 /// Lo que tiene que faltar de lo suyo, en partes de ello, para completar el que se llenó a medias.
 const A_MEDIAS: f64 = 0.25;
 /// Lo que se aguanta uno que ya no promete nada, en milisegundos.
@@ -803,10 +808,11 @@ impl Dia {
             match notas[c.i] {
                 Nota::Puntos(x) | Nota::Sitio(x, _) if hay != 0.0 => {
                     let a_favor = x * hay.signum();
-                    if a_favor >= -ENTRA && !(viejos[c.i] && a_favor < 0.0) {
+                    if a_favor >= -reparto.contra && !(viejos[c.i] && a_favor < 0.0) {
+                        let gana = GANA[0] * a_favor.max(0.0) + reparto.gana;
                         salida[c.i] = Quiero {
                             peso: hay,
-                            gana: (GANA[0] * a_favor.max(0.0) + GANA[1]) * 1e-4,
+                            gana: if reparto.gana > 0.0 { gana * 1e-4 } else { 0.0 },
                         };
                     }
                     let suyo = reparto.tope(c);
@@ -818,11 +824,11 @@ impl Dia {
                 Nota::Puntos(x) | Nota::Sitio(x, _) if entra(c) && x.abs() > ENTRA => {
                     entran.push((primero(c), x.signum() * reparto.tope(c), c));
                 }
-                // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo
+                // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mismo que con nota cero
                 Nota::NoSeSabe | Nota::Noticia(..) if hay != 0.0 => {
                     salida[c.i] = Quiero {
                         peso: hay,
-                        gana: GANA[1] * 1e-4,
+                        gana: reparto.gana * 1e-4,
                     };
                 }
                 _ => {}
@@ -847,7 +853,7 @@ impl Dia {
             let va = &mut lados[usize::from(pide < 0.0)];
             let iria: [f64; 2] = std::array::from_fn(|j| va[j] + peso * cuentas[j][c.i]);
             let inclina = |(antes, iria): (&f64, &f64)| {
-                iria.abs() > DE_GOLPE + 1e-9 && iria.abs() > antes.abs()
+                iria.abs() > reparto.inclina + 1e-9 && iria.abs() > antes.abs()
             };
             // Con lo poco que quede no se pone una orden: el sitio espera a que salga otro
             if queda <= 0.0
@@ -869,6 +875,7 @@ impl Dia {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::bolsa_cerrada::DE_SU_DINERO;
     use crate::bosque::HOJA;
 
     mod en_vivo;
@@ -1094,9 +1101,58 @@ mod pruebas {
         exige: 0.0,
         en_uno: 0.56,
         quita: 0.09,
+        suyo: DE_SU_DINERO,
+        contra: ENTRA,
+        gana: GANA[1],
+        inclina: DE_GOLPE,
         familias: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;
+
+    /// La campana suena a las 13:30 UTC en verano y a las 14:30 en invierno. El caso que debe fallar: contar desde las nueve,
+    /// o volver a dejar entrar mientras se negocia.
+    #[test]
+    fn antes_de_que_abra_nueva_york_son_los_minutos_que_se_digan() {
+        // 14 de septiembre y 14 de diciembre de 2026, a las 00:00 UTC
+        for (dia, abre) in [(1_789_344_000_000, 810), (1_797_206_400_000, 870)] {
+            for (antes, minuto, espera) in [
+                (30, abre - 31, false),
+                (30, abre - 30, true),
+                (150, abre - 151, false),
+                (150, abre - 150, true),
+                (150, abre, true),
+                (150, abre + 389, true),
+                (150, abre + 390, false),
+                (570, abre - 571, false),
+                (570, abre - 570, true),
+                (9_999, abre - 571, false),
+            ] {
+                let hay = por_abrir(dia + minuto * MINUTO_MS, antes);
+                assert_eq!(hay, espera, "{dia} {antes} {minuto}");
+            }
+            // Con media hora es lo de siempre
+            for minuto in 0..24 * 60 {
+                let t = dia + minuto * MINUTO_MS;
+                assert_eq!(por_abrir(t, 30), negocia(t), "{dia} {minuto}");
+            }
+        }
+    }
+
+    /// Un contrato que negocia un millón al día. El caso que debe fallar: que la parte de lo que se negocia no se mire.
+    #[test]
+    fn de_lo_que_se_negocia_se_lleva_la_parte_que_se_diga() {
+        let d = sueltos();
+        for (suyo, dolares) in [(0.002, 2_000.0), (0.01, 10_000.0), (0.02, 20_000.0)] {
+            let r = Reparto {
+                cuenta: 100_000.0,
+                en_uno: 1.12,
+                suyo,
+                ..REPARTO
+            };
+            let tope = d.topes(&r)[3] * 7.0 * 100_000.0;
+            assert!((tope - dolares).abs() < 1e-6, "{suyo} {tope}");
+        }
+    }
 
     fn familia(signos: &[f64]) -> Reparto {
         use crate::bolsa_cerrada::Miembro;
@@ -1271,6 +1327,27 @@ mod pruebas {
                 assert_eq!(q.peso, if sigue { hay } else { 0.0 }, "{nota:?} {viejo}");
                 assert!((q.gana * 1e4 - gana).abs() < 1e-9, "{nota:?} {}", q.gana);
             }
+            // Lo que pide la regla vale para todos, también para lo que no se sabe cuánto vale, y si no pide nada no se
+            // pone a la venta nada
+            for pide in [40.0, 0.0] {
+                let otro = Reparto {
+                    contra: 7.0,
+                    gana: pide,
+                    ..REPARTO
+                };
+                let q = d.pesos_por_riesgo(&notas, ahora, &lleva, &[true; N], &viejos, &otro);
+                for (q, (nota, viejo, hay, sigue, gana)) in q.unwrap().0.iter().zip(casos) {
+                    let aguanta = matches!(nota, Nota::Puntos(x) if !viejo && x.abs() < 7.0);
+                    let peso = if sigue || aguanta { hay } else { 0.0 };
+                    let gana = if peso == 0.0 || pide == 0.0 {
+                        0.0
+                    } else {
+                        pide + (gana - GANA[1]).max(0.0)
+                    };
+                    assert_eq!(q.peso, peso, "{nota:?} {viejo} {pide}");
+                    assert!((q.gana * 1e4 - gana).abs() < 1e-9, "{nota:?} {}", q.gana);
+                }
+            }
         }
     }
 
@@ -1412,6 +1489,15 @@ mod pruebas {
             };
             let caben = (DE_GOLPE / SUYO).floor() * SUYO;
             assert!((suma(&d, &[0.0; N], T) - caben).abs() < 1e-9);
+            // O lo que diga la regla
+            let menos = Reparto {
+                inclina: 0.15,
+                ..REPARTO
+            };
+            let (nada, si, no) = ([0.0; N], [true; N], [false; N]);
+            let (q, _) = (d.pesos_por_riesgo(&notas, T, &nada, &si, &no, &menos)).unwrap();
+            let caben = (0.15 / SUYO).floor() * SUYO;
+            assert!((q.iter().map(|q| q.peso * lado).sum::<f64>() - caben).abs() < 1e-9);
             // Lo que ya se lleva cuenta. Del otro lado, mientras no sale, hace sitio
             let mut lleva = [0.0; N];
             lleva[0] = 0.25 * lado;

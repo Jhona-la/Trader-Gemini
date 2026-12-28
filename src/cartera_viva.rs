@@ -70,6 +70,7 @@ mod mapa;
 mod oido;
 mod opciones;
 mod parada;
+mod repartidor;
 pub mod repaso;
 
 type Resultado<T> = Result<T, String>;
@@ -83,6 +84,8 @@ pub use cerrada::Resultados;
 use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 pub use opciones::opciones;
+use repartidor::Manda;
+pub use repartidor::{repartidor, Repartidor};
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
@@ -172,6 +175,9 @@ pub struct Configuracion<'a> {
     pub quita_bolsa: Option<&'a str>,
     /// Los contratos de bolsa en los que no se abre con la bolsa abierta, porque ahí no pagan, separados por comas.
     pub quita_semana: Option<&'a str>,
+    /// Entre semana, la regla que manda según el dinero que haya, con lo más que se pone en un contrato y los que no pagan: los
+    /// dos sueltos no se admiten a la vez. Hace falta `en_uno`.
+    pub repartidor: Option<&'a Arc<Repartidor>>,
     /// Entre semana no se lleva nada de una empresa mientras da resultados, si se sabe cuándo.
     pub resultados: Option<&'a Arc<Resultados>>,
     /// Entre semana, lo que se espera que hagan las de Asia al abrir su bolsa, si se pide.
@@ -212,6 +218,7 @@ impl Default for Configuracion<'_> {
             contratos_bolsa: None,
             quita_bolsa: None,
             quita_semana: None,
+            repartidor: None,
             resultados: None,
             aperturas: None,
             familias: None,
@@ -261,6 +268,10 @@ impl Configuracion<'_> {
             return Err(
                 "en un contrato se ponen 10 dólares o más, y sólo si cada uno lleva lo suyo".into(),
             );
+        }
+        let sueltos = self.dolares_semana.is_some() || self.quita_semana.is_some();
+        if self.repartidor.is_some() && (sueltos || self.en_uno.is_none()) {
+            return Err("con la regla de entre semana cada contrato lleva lo suyo, y los dólares y los que no pagan van en su archivo".into());
         }
         if (self.contratos_bolsa).is_some_and(|n| !(10..=40).contains(&n)) {
             return Err("se tienen órdenes en 10 a 40 contratos de bolsa a la vez".into());
@@ -339,7 +350,11 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
-        quita_semana: config.quita_semana.map_or(Ok(BTreeSet::new()), lista)?,
+        quita_semana: match config.repartidor {
+            Some(r) => r.quita.clone(),
+            None => config.quita_semana.map_or(Ok(BTreeSet::new()), lista)?,
+        },
+        repartidor: config.repartidor.cloned(),
         resultados: config.resultados.cloned(),
         aperturas: config.aperturas.cloned(),
         familias: config.familias.cloned(),
@@ -963,10 +978,7 @@ impl Objetivo {
     /// negociando.
     fn abre(&self, ahora: u64) -> bool {
         let hace = |v: &cerrada::Vivo| (ahora / MINUTO_MS).saturating_sub(v.mirado / MINUTO_MS);
-        (self.vivo.as_ref()).is_none_or(|v| {
-            hace(v) <= PRECIO_VIEJO
-                && !(v.abierta() && strategy_core::bolsa_abierta::negocia(ahora))
-        })
+        (self.vivo.as_ref()).is_none_or(|v| hace(v) <= PRECIO_VIEJO && !v.por_abrir(ahora))
     }
 
     /// Los pesos con los precios de ahora y lo que hay en la cuenta. Si no salen, se quedan los de antes.
@@ -979,7 +991,7 @@ impl Objetivo {
         memoria: &mut cerrada::Memoria,
     ) {
         let Some(v) = &mut self.vivo else { return };
-        match v.pesos(mirada, ahora, cuenta, reglas, memoria) {
+        match v.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria) {
             Ok(q) => (self.pesos, self.gana, v.mirado) = (q.pesos, q.gana, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
         }
@@ -1657,8 +1669,6 @@ struct Ronda {
     sin_pareja: Mapa<f64>,
     /// En cuántos contratos se tienen órdenes a la vez, si se cuentan.
     contratos: Option<usize>,
-    /// Lo más que se pone en un contrato, en dólares, si hay tope.
-    dolares: Option<f64>,
     al_segundo: bool,
     mesa: Mesa,
 }
@@ -1845,7 +1855,6 @@ impl Ronda {
             reales,
             sin_pareja,
             contratos: objetivo.vivo.as_ref().map(cerrada::Vivo::contratos),
-            dolares: objetivo.vivo.as_ref().and_then(cerrada::Vivo::dolares),
             al_segundo: objetivo.vivo.as_ref().is_some_and(|v| v.cada() == 1_000),
             mesa,
         })
@@ -1874,13 +1883,14 @@ impl Ronda {
         abre: bool,
         vivo: Option<&cerrada::Vivo>,
     ) {
+        let corriente = vivo.and_then(|v| v.orden(dinero / v.ajustes.veces));
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::minima(dinero, self.dolares.or_else(|| vivo?.tope_asia(s)));
+            let orden = cerrada::minima(dinero, corriente.or_else(|| vivo?.tope_asia(s)));
             let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
@@ -6901,6 +6911,32 @@ mod pruebas {
             assert_eq!(c.comprobar().is_ok(), vale, "{en_uno:?} {dolares_semana:?}");
             let llegan = ajustes(&c).unwrap().dolares;
             assert_eq!(llegan.map(f64::to_bits), dolares_semana.map(f64::to_bits));
+        }
+        // Con la regla en su archivo, ni los dólares ni los que no pagan van sueltos: no se sabría cuál manda
+        let r = Repartidor::lee(br#"{"quita": ["AUSDT"], "reglas": [{}]}"#);
+        let r = r.map(Arc::new);
+        for (en_uno, dolares_semana, quita_semana, vale) in [
+            (Some(1.12), None, None, true),
+            (None, None, None, false),
+            (Some(1.12), Some(100.0), None, false),
+            (Some(1.12), None, Some("BUSDT"), false),
+        ] {
+            let c = Configuracion {
+                en_uno,
+                dolares_semana,
+                quita_semana,
+                repartidor: r.as_ref(),
+                ..Default::default()
+            };
+            assert_eq!(
+                c.comprobar().is_ok(),
+                vale,
+                "{en_uno:?} {dolares_semana:?} {quita_semana:?}"
+            );
+            assert_eq!(
+                ajustes(&c).unwrap().quita_semana,
+                ["AUSDT".to_owned()].into()
+            );
         }
         // El que se deja fuera se escribe entero, o no se arranca
         let quita = |quita_bolsa| {

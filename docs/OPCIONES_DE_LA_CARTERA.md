@@ -36,6 +36,8 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Huella del archivo de familias | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 | TG_CARTERA_BOLSA_QUITA | Contratos de bolsa que esta vez no se operan | Ninguno | SIMBOLOUSDT por comas | Mal escrito: no arranca (sólo con bolsa) |
 | TG_CARTERA_BOLSA_SEMANA_QUITA | Contratos en los que no se abre con la bolsa abierta, porque ahí no pagan. Lo que ya se lleva se sigue llevando, y al abrir su bolsa manda el calendario de aperturas. Con la bolsa cerrada se operan igual | Se abre en todos | Lista USDT por comas | Mal formada: no arranca |
+| TG_CARTERA_BOLSA_SEMANA_REGLA | JSON con la regla que manda con la bolsa abierta según el dinero que haya: `{"quita":["AUSDT"],"reglas":[{"dolares":400,"parte":[0.05,60,1500],"aguanta":120,"gana":40},{"desde":700,"nota":14}]}`. Cómo se escribe, en el apartado de abajo | La de siempre, con SEMANA_DOLARES y SEMANA_QUITA si se dan | Ruta + TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256 | Una cifra que no vale, una regla que falta, SEMANA_DOLARES o SEMANA_QUITA a la vez, o sin EN_UNO: no arranca |
+| TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256 | Huella del archivo de la regla | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 
 ## Cada cuánto se decide
 
@@ -62,10 +64,31 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
-| TG_CARTERA_CAMBIA | Lee cada 5 s un JSON con `numero`, `desde` UTC (Z o ms) y `entorno` parcial. Sólo HASTA, QUITA, SEMANA_QUITA, EN_UNO, PIERDE, SEMANA_DOLARES y los cinco pares de archivo y SHA256. Vacío quita la opción. HASTA sólo futura y fuera de la última hora anterior | No sondea | Ruta, puede no existir | CAMBIO NO conserva la versión vigente. Si al volver de una caída no puede leer lo que ya había tomado, no arranca y el lanzador lo cierra todo |
+| TG_CARTERA_CAMBIA | Lee cada 5 s un JSON con `numero`, `desde` UTC (Z o ms) y `entorno` parcial. Sólo HASTA, QUITA, SEMANA_QUITA, EN_UNO, PIERDE, SEMANA_DOLARES y los seis pares de archivo y SHA256. Vacío quita la opción. HASTA sólo futura y fuera de la última hora anterior | No sondea | Ruta, puede no existir | CAMBIO NO conserva la versión vigente. Si al volver de una caída no puede leer lo que ya había tomado, no arranca y el lanzador lo cierra todo |
 | TG_CARTERA_VELAS | Archivo donde quedan las velas bajadas para la corrida siguiente | Baja todo cada vez | Ruta escribible, distinta de estado y alto | Ruta con otra cosa: no la pisa; avisa y baja todo |
 | TG_CARTERA_VIGIA | La pone el lanzador para sí mismo; el programa no la mira | Nada | | |
 | TG_DIRECCION_SEIS | Archivo donde se publica la línea JSON del objetivo | No publica | Ruta escribible | Si tiene otra cosa avisa y no pisa |
+
+## La regla de entre semana (SEMANA_REGLA)
+
+El archivo lleva `quita`, los contratos en los que no se abre con la bolsa abierta, y `reglas`, de menos a más dinero. Manda la última
+cuyo `desde` no pasa de lo que hay en la cuenta, y para cambiar de una a otra hay que apartarse un 10 % de ese dinero. Lo que una
+regla no dice va como siempre.
+
+| Campo | Qué es | Si no se dice | Valores que admite |
+|---|---|---|---|
+| desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
+| dolares | Lo más que se pone en un contrato, en dólares | Sin tope | 10 o más |
+| suyo | De lo que se negocia de un contrato al día, la parte que se lleva como mucho | 0,002 | De 0,0005 a 0,05 |
+| parte | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
+| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere | Entero | 0, o de 1 a 20 con `parte` |
+| nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
+| senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
+| antes | Minutos antes de que abra Nueva York en que ya no se entra | 30 | De 30 a 570 |
+| aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
+| contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
+| gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
+| inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 
 ## Del simulador (no gobiernan la corrida real)
 

@@ -78,7 +78,7 @@ const PEOR_SALTO: [f64; 2] = [0.12, 9.0];
 /// La parte de la cuenta que se puede llevar un salto así en un solo contrato, si no se pide otra.
 pub const QUITA: f64 = 0.09;
 /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho.
-const DE_SU_DINERO: f64 = 0.002;
+pub const DE_SU_DINERO: f64 = 0.002;
 /// Lo que se mueve en una hora un contrato corriente.
 const CORRIENTE: f64 = 0.006;
 
@@ -343,6 +343,14 @@ pub struct Reparto {
     pub en_uno: f64,
     /// La parte de la cuenta que se puede llevar el peor salto de uno. Lo normal, [`QUITA`].
     pub quita: f64,
+    /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho. Lo normal, [`DE_SU_DINERO`].
+    pub suyo: f64,
+    /// Con la bolsa abierta, los puntos básicos en contra con que se suelta lo que se lleva, y los que se piden, además de dos
+    /// veces la nota, para venderlo con ganancia. Con cero no se pone a la venta.
+    pub contra: f64,
+    pub gana: f64,
+    /// Con la bolsa abierta, lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
+    pub inclina: f64,
     /// Grupos con los índices de esta foto.
     pub familias: Vec<Vec<Miembro>>,
 }
@@ -466,7 +474,7 @@ impl Reparto {
     /// que se puede comprar y vender de él.
     pub(crate) fn tope(&self, c: &Contado) -> f64 {
         (self.quita / c.salto())
-            .min(DE_SU_DINERO * c.mueve / self.cuenta)
+            .min(self.suyo * c.mueve / self.cuenta)
             .min(self.en_uno)
             / self.veces
     }
@@ -1475,6 +1483,10 @@ pub(crate) mod pruebas {
         exige: 0.0,
         en_uno: 0.56,
         quita: QUITA,
+        suyo: DE_SU_DINERO,
+        contra: 6.0,
+        gana: 10.0,
+        inclina: DE_GOLPE,
         familias: Vec::new(),
     };
 
@@ -1501,6 +1513,10 @@ pub(crate) mod pruebas {
             veces: 10.0,
             en_uno: 1.12,
             quita: 0.2,
+            suyo: DE_SU_DINERO,
+            contra: 6.0,
+            gana: 10.0,
+            inclina: DE_GOLPE,
             ..PRUEBA
         };
         let hay = en(&[(0, 0.10)]);
@@ -1611,6 +1627,10 @@ pub(crate) mod pruebas {
             cuenta: 6600.0,
             en_uno: 1.12,
             quita: 2.0 * QUITA,
+            suyo: DE_SU_DINERO,
+            contra: 6.0,
+            gana: 10.0,
+            inclina: DE_GOLPE,
             ..PRUEBA
         });
         assert!((doble[2] * 7.0 - 1.12).abs() < 1e-12 && (doble[3] * 7.0 - 0.2).abs() < 1e-12);

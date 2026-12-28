@@ -154,6 +154,8 @@ pub(super) fn meta(f: Filtro, hay: f64, toca: f64, precio: f64, abre: bool, orde
     }
 }
 
+pub(super) type Senales = Mapa<(bool, u64, u64)>;
+
 /// Lo que se sabe de un cierre de una hora para otra.
 #[derive(Default)]
 pub(super) struct Memoria {
@@ -165,6 +167,10 @@ pub(super) struct Memoria {
     pub(super) minutero: Minutero,
     /// De los que se llevan, si comprado y desde cuándo se ve.
     pub(super) desde: Mapa<(bool, u64)>,
+    /// De los que dan señal con la bolsa abierta, si es de comprar, desde cuándo y la última vez que se vio.
+    senales: Senales,
+    /// La regla de entre semana que mandaba en la última decisión.
+    manda: Option<usize>,
 }
 
 /// Con qué se llevan los contratos de bolsa.
@@ -188,6 +194,8 @@ pub(super) struct Ajustes {
     /// Con la bolsa abierta, lo más que se pone en un contrato, en dólares: lo que se gana está en contratos que se negocian
     /// poco, y una orden más grande sólo se llena cuando el precio se va en contra. PREREGISTRO_CUANTO_DINERO_CABE.md.
     pub(super) dolares: Option<f64>,
+    /// Con la bolsa abierta, la regla que manda según el dinero que haya. Sin ella, la de siempre.
+    pub(super) repartidor: Option<Arc<Repartidor>>,
     /// Con la bolsa abierta, las órdenes van un escalón por delante del mejor precio si hay sitio.
     pub(super) delante: bool,
     /// En cuántos contratos se tienen órdenes a la vez, si no es en los de siempre.
@@ -243,17 +251,22 @@ impl Resultados {
 }
 
 impl Ajustes {
-    /// Con qué se reparte si cada uno lleva lo suyo. Con mil dólares o más se cambia menos de contrato: la orden ya no cabe
-    /// entera en lo que se negocia. Cuentas: CUANTO_PONER_20261226.md.
-    fn reparto(&self, cuenta: f64, dolares: Option<f64>) -> Option<Reparto> {
-        let caben = dolares.map_or(f64::INFINITY, |x| x / cuenta);
+    /// Con qué se reparte si cada uno lleva lo suyo, y con la bolsa abierta lo que manda. Con mil dólares o más se cambia menos
+    /// de contrato: la orden ya no cabe entera en lo que se negocia. Cuentas: CUANTO_PONER_20261226.md.
+    fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
+        let siempre = Manda::default();
+        let manda = manda.unwrap_or(&siempre);
         self.en_uno.map(|en_uno| Reparto {
             cuenta,
             veces: self.veces,
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
-            en_uno: en_uno.min(caben),
+            en_uno: en_uno.min(manda.dolares / cuenta),
             quita: self.pierde,
+            suyo: manda.suyo,
+            contra: manda.contra,
+            gana: manda.gana,
+            inclina: manda.inclina,
             familias: Vec::new(),
         })
     }
@@ -270,6 +283,7 @@ impl Default for Ajustes {
             en_uno: None,
             pierde: regla::QUITA,
             dolares: None,
+            repartidor: None,
             delante: false,
             contratos: None,
             quita: BTreeSet::new(),
@@ -301,6 +315,8 @@ pub(super) struct Vivo {
     /// En invierno China se mira a las 00:55, pero la regla del domingo dura hasta la 01:00 UTC.
     pub(super) asia: Option<bolsa_abierta::Dia>,
     pub(super) ajustes: Ajustes,
+    /// Lo que manda con la bolsa abierta y el dinero que hay.
+    pub(super) manda: Manda,
     /// En el orden de la foto.
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
@@ -345,17 +361,85 @@ impl Vivo {
         self.abierta() || self.asia.is_some()
     }
 
-    /// Lo más que se pone en un contrato, en dólares, si ahora hay tope.
-    pub(super) fn dolares(&self) -> Option<f64> {
-        self.ajustes.dolares.filter(|_| self.abierta())
+    /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si ahora se entra por partes.
+    fn partes(&self, cuenta: f64) -> Option<f64> {
+        self.manda.partes(cuenta).filter(|_| self.abierta())
+    }
+
+    /// En cada decisión, la regla del dinero que hay en ese momento. Las de Asia que abren el domingo entran de una vez y van
+    /// como siempre: con una parte cada una.
+    fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
+        let Some(r) = &self.ajustes.repartidor else {
+            return;
+        };
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let (i, manda) = r.manda(capital, memoria.manda);
+        if memoria.manda.replace(i) != Some(i) {
+            println!("BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {manda:?}");
+        }
+        self.manda = match self.abierta() {
+            true => manda,
+            false => Manda::siempre(manda.una_vez(capital)),
+        };
+    }
+
+    /// Los pesos, con la regla del dinero que hay en este momento. Si no salen sigue mandando la de antes, que es la de los
+    /// pesos que se quedan.
+    pub(super) fn pesos_de_ahora(
+        &mut self,
+        mirada: &Mirada,
+        ahora: u64,
+        cuenta: &Cuenta,
+        reglas: &Mapa<Reglas>,
+        memoria: &mut Memoria,
+    ) -> Resultado<Quieren> {
+        let antes = (self.manda, memoria.manda);
+        self.al_dinero(cuenta, memoria);
+        let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
+        if q.is_err() {
+            (self.manda, memoria.manda) = antes;
+        }
+        q
+    }
+
+    /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
+    pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
+        self.manda.una_vez(cuenta).filter(|_| self.abierta())
+    }
+
+    /// Cuánto lleva cada uno dando señal del mismo lado, y si con eso ya se puede entrar en él. Un hueco de más de diez
+    /// minutos es otra señal.
+    pub(super) fn madura(
+        &self,
+        s: &str,
+        nota: bolsa_abierta::Nota,
+        ahora: u64,
+        m: &mut Senales,
+    ) -> bool {
+        use bolsa_abierta::Nota::{Puntos, Sitio};
+        const HUECO_MS: u64 = 10 * MINUTO_MS + 30_000;
+        let x = match nota {
+            Puntos(x) | Sitio(x, _) if x.abs() > bolsa_abierta::ENTRA => x,
+            _ => return false,
+        };
+        let compra = x > 0.0;
+        let v = m.entry(s.into()).or_insert((compra, ahora, ahora));
+        if v.0 != compra || ahora.saturating_sub(v.2) > HUECO_MS {
+            *v = (compra, ahora, ahora);
+        }
+        v.2 = ahora;
+        x.abs() > self.manda.nota && ahora.saturating_sub(v.1) >= self.manda.senal * MINUTO_MS
+    }
+
+    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada.
+    pub(super) fn por_abrir(&self, ahora: u64) -> bool {
+        self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes)
     }
 
     pub(super) fn tope_asia(&self, s: &str) -> Option<f64> {
         self.asia.as_ref()?;
         let a = self.ajustes.aperturas.as_ref()?;
-        self.ajustes
-            .dolares
-            .filter(|_| a.antiguas(self.mirado, self.mirado).any(|(k, _)| k == s))
+        (self.manda.tope()).filter(|_| a.antiguas(self.mirado, self.mirado).any(|(k, _)| k == s))
     }
 
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
@@ -387,7 +471,7 @@ impl Vivo {
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
         }
-        let mut reparte = self.ajustes.reparto(capital, self.dolares());
+        let mut reparte = (self.ajustes).reparto(capital, self.abierta().then_some(&self.manda));
         // Lo que ocupa lo que se lleva. Lo que espera entrar se decide ahora otra vez, y lo que ya no se quiera se retira: si
         // siguiera contando, con la cuenta casi llena cada cambio llegaría una decisión tarde
         let mut margen = cuenta.clone();
@@ -432,7 +516,7 @@ impl Vivo {
                 _ => 0.0,
             })
             .collect();
-        let menor = minima(total, self.dolares());
+        let menor = minima(total, self.orden(capital));
         if let (Some(f), Some(r)) = (&self.ajustes.familias, &mut reparte) {
             let indices: BTreeMap<_, usize> = self.nombres.iter().zip(0..).collect();
             for g in &f.familias {
@@ -542,11 +626,19 @@ impl Vivo {
                         abiertas.insert(s.as_str());
                     }
                 }
+                if self.abierta() && self.ajustes.repartidor.is_some() {
+                    let cierra = self.por_abrir(ahora);
+                    let senales = &mut memoria.senales;
+                    for ((s, nota), llega) in self.nombres.iter().zip(&notas).zip(&mut llega) {
+                        let madura = self.madura(s, *nota, ahora, senales);
+                        *llega &= abre(s) || madura && !cierra;
+                    }
+                }
                 #[cfg(test)]
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
                 }
-                let mut reparto = self.ajustes.reparto(capital, self.ajustes.dolares);
+                let mut reparto = self.ajustes.reparto(capital, Some(&self.manda));
                 if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
                     r.familias.clone_from(&suyo.familias);
                 }
@@ -562,14 +654,18 @@ impl Vivo {
                             }
                         }
                         // La primera vez que se ve ya hace una decisión que entró
-                        let hace = bolsa_abierta::AGUANTA_MS - self.ajustes.cada_semana;
+                        let aguanta = self.manda.aguanta * MINUTO_MS;
+                        let hace = aguanta.saturating_sub(self.ajustes.cada_semana);
                         let viejo = |s| {
                             (desde.get(s)).is_some_and(|(_, t)| ahora.saturating_sub(*t) >= hace)
                         };
                         let viejos: Vec<_> = self.nombres.iter().map(viejo).collect();
                         let quiero =
                             dia.pesos_por_riesgo(&notas, ahora, &lleva, &llega, &viejos, r);
-                        quiero.map(|(q, orden)| {
+                        quiero.map(|(mut q, orden)| {
+                            for (q, hay) in q.iter_mut().zip(&lleva) {
+                                q.peso = self.manda.a_trozos(q.peso, *hay, capital, total);
+                            }
                             gana = (self.nombres.iter().zip(&q))
                                 .filter(|(_, q)| q.gana > 0.0)
                                 .map(|(s, q)| (s.clone(), q.gana))
@@ -592,7 +688,7 @@ impl Vivo {
             }
             // Cada reparto contó con el cupo entero de las familias que tienen de los dos
             let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
-            let otro = self.ajustes.reparto(capital, self.ajustes.dolares);
+            let otro = self.ajustes.reparto(capital, Some(&self.manda));
             if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
                 let mut topes = topes;
                 let de_asia = dia.topes(&otro).into_iter().enumerate();
@@ -618,12 +714,8 @@ impl Vivo {
         // ¿Hace falta una orden para llegar a ese peso?
         let hace_falta = |i: usize, p: f64| {
             let (s, precio) = (&self.nombres[i], precios[i]);
-            let minima = minima(
-                total,
-                self.ajustes
-                    .dolares
-                    .filter(|_| self.abierta() || asia.contains(s)),
-            );
+            let de_asia = || self.manda.tope().filter(|_| asia.contains(s));
+            let minima = minima(total, self.orden(capital).or_else(de_asia));
             let hay = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
             let meta = |r: &Reglas| meta(r.limite, hay, p * total, precio, true, minima);
             precio > 0.0 && p.is_finite() && reglas.get(s).is_some_and(|r| meta(r) != hay)
@@ -631,7 +723,11 @@ impl Vivo {
         // Los que tendrán orden pase lo que pase: los que salen, y con la bolsa abierta todo lo que se lleva, que espera en el
         // libro a venderse. El sitio que queda es para lo que más promete
         let mut con_orden: BTreeSet<&str> = match self.abierta() {
-            true => cuenta.posiciones.keys().map(String::as_str).collect(),
+            // Lo que se aguanta no tiene orden puesta y no le quita el sitio a nadie
+            true => (cuenta.posiciones.keys())
+                .filter(|s| self.manda.gana > 0.0 || gana.contains_key(*s))
+                .map(String::as_str)
+                .collect(),
             false => BTreeSet::new(),
         };
         for (i, (p, hay)) in pesos.iter().zip(&lleva).enumerate() {
@@ -658,10 +754,15 @@ impl Vivo {
             let Some(r) = reglas.get(s).filter(|_| precio > 0.0 && p.is_finite()) else {
                 continue;
             };
-            let (f, pide) = (r.limite, p.abs() * total);
+            let (f, mut pide) = (r.limite, p.abs() * total);
             let hay = (lleva[i] * p.signum()).max(0.0) * total;
             if pide <= hay {
                 continue;
+            }
+            // Aquí se mide lo que se añade: lo que se suelta ya viene en sus trozos
+            if let Some(parte) = self.partes(capital).filter(|x| pide > hay + x) {
+                pide = hay + parte;
+                *p = p.signum() * pide / total;
             }
             let usado = margen.iniciales.get(s).copied().unwrap_or_default();
             let abre = !freno && libre >= 0.0;
@@ -918,6 +1019,7 @@ pub(super) fn seleccion(
             None
         },
         ajustes: ajustes.clone(),
+        manda: Manda::siempre(ajustes.dolares),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: 0,
         #[cfg(test)]
@@ -943,7 +1045,7 @@ pub(super) fn repartir(
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
-    } = vivo.pesos(mirada, ahora, cuenta, reglas, memoria)?;
+    } = vivo.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria)?;
     o.delante = vivo.abierta() && vivo.ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
@@ -1006,6 +1108,7 @@ pub(super) mod pruebas {
                 en_uno: Some(en_uno),
                 ..SIEMPRE
             },
+            manda: Manda::siempre(None),
             nombres,
             mirado: T + MINUTO_MS,
             notas: None,
@@ -1296,6 +1399,7 @@ pub(super) mod pruebas {
         en_uno: None,
         pierde: regla::QUITA,
         dolares: None,
+        repartidor: None,
         delante: false,
         contratos: None,
         quita: BTreeSet::new(),

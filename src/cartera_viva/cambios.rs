@@ -2,7 +2,7 @@
 use super::*;
 
 const HASTA: &str = "TG_CARTERA_HASTA";
-const NOMBRES: [&str; 16] = [
+const NOMBRES: [&str; 18] = [
     HASTA,
     "TG_CARTERA_BOLSA_QUITA",
     "TG_CARTERA_BOLSA_EN_UNO",
@@ -19,6 +19,8 @@ const NOMBRES: [&str; 16] = [
     "TG_CARTERA_BOLSA_FAMILIAS",
     "TG_CARTERA_BOLSA_FAMILIAS_SHA256",
     "TG_CARTERA_BOLSA_SEMANA_QUITA",
+    "TG_CARTERA_BOLSA_SEMANA_REGLA",
+    "TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256",
 ];
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -303,6 +305,7 @@ impl Lector {
         let resultados = resultados(pide(9), pide(10))?;
         let aperturas = aperturas(pide(11), pide(12))?;
         let familias = familias(pide(13), pide(14), en_uno)?;
+        let repartidor = repartidor(pide(16), pide(17))?;
         let config = Configuracion {
             hasta,
             en_uno,
@@ -315,6 +318,7 @@ impl Lector {
             resultados: resultados.as_ref(),
             aperturas: aperturas.as_ref(),
             familias: familias.as_ref(),
+            repartidor: repartidor.as_ref(),
             ..self.base
         };
         config.limites()?;
@@ -332,7 +336,6 @@ impl Lector {
 impl Ronda {
     pub(super) fn actualizar(&mut self, o: &Objetivo, c: &Cuenta, reglas: &Mapa<Reglas>) {
         let Some(v) = &o.vivo else { return };
-        self.dolares = v.dolares();
         self.contratos = Some(v.contratos());
         self.al_segundo = v.cada() == 1_000;
         for (s, &(_, precio)) in &o.pesos {

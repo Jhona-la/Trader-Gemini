@@ -893,6 +893,11 @@ mod pruebas {
     /// Lo aprendido más simple: si un contrato se queda más de tres desviaciones por debajo de su acción, sube; si se queda
     /// por encima, baja.
     fn escrito() -> Vec<u8> {
+        escrito_con(1.0)
+    }
+
+    /// Lo que dicen las hojas, en desviaciones.
+    fn escrito_con(vale: f32) -> Vec<u8> {
         let mut b = b"BOLSA2\0\0".to_vec();
         b.extend(28u32.to_le_bytes());
         b.extend(T.to_le_bytes());
@@ -911,7 +916,7 @@ mod pruebas {
             for (medida, corte, valor, hijos) in nodos {
                 b.extend([medida, 0, 0, 0]);
                 b.extend(corte.to_le_bytes());
-                b.extend(valor.to_le_bytes());
+                b.extend((vale * valor).to_le_bytes());
                 hijos.iter().for_each(|h| b.extend(h.to_le_bytes()));
             }
         }
@@ -1926,6 +1931,17 @@ mod pruebas {
         assert_eq!(v.tope_asia("C04USDT"), None);
         assert!(matches!(nota, Nota::Sitio(x, _) if (x - 30.6738555851643).abs() < 1e-8));
         assert!(o.pesos["C03USDT"].0 > 0.);
+        // El caso que debe fallar: con la regla de entre semana, entrar un domingo de una vez con todo lo que cabe poco a poco
+        let regla =
+            json!({"dolares": 32_000, "parte": [0.05, 60, 1_500], "suyo": 0.02, "nota": 100});
+        let ajustes = Ajustes {
+            semana: Some(sabe()),
+            ..con_regla(regla)
+        };
+        let o = domingo(ajustes, 5).await;
+        assert_eq!(o.vivo.as_ref().unwrap().tope_asia("C03USDT"), Some(1_500.));
+        let hay = o.pesos["C03USDT"].0 * 7. * de_sobra().patrimonio;
+        assert!(hay > 0. && hay < 1_501., "{hay}");
     }
 
     /// A una la decide el reparto de Asia y a la otra el del cierre: el tope de la empresa es uno para las dos.
@@ -2384,6 +2400,295 @@ mod pruebas {
         let poco = mayor(50.0, None).await;
         assert!((10.0..100.0).contains(&poco), "{poco}");
         assert_eq!(mayor(50.0, Some(100.0)).await, poco);
+    }
+
+    /// Entre semana con esa regla para cualquier dinero, y con notas de 24 puntos básicos: la del tres, a comprar, y la del
+    /// cuatro, a vender. Las demás son cero.
+    fn con_regla(manda: Value) -> Ajustes {
+        let r = Repartidor::lee(json!({ "reglas": [manda] }).to_string().as_bytes());
+        Ajustes {
+            veces: 7.0,
+            en_uno: Some(0.56),
+            repartidor: Some(Arc::new(r.unwrap())),
+            semana: regla::Aprendido::lee(&escrito_con(0.2)).map(Arc::new),
+            ..con_semana()
+        }
+    }
+
+    /// Un minuto después de la primera decisión: con qué se decide, qué se ve, a qué hora, y lo que se recuerda.
+    async fn al_minuto(ajustes: &Ajustes) -> (Objetivo, Mirada, u64, Memoria, Mapa<Reglas>) {
+        let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let o = calcular(&b, &reglas, T - HORA_MS, ajustes, &de_sobra(), &mut memoria).await;
+        b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+        b.pasa(1);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        (o.unwrap(), mirada, b.ahora(), memoria, reglas)
+    }
+
+    /// Una cuenta que lleva esos dólares de un contrato.
+    fn con_uno(patrimonio: f64, s: &str, dolares: f64, mirada: &Mirada) -> Cuenta {
+        let q = Mapa::from([(s.to_owned(), dolares / mirada.precios[s])]);
+        Cuenta {
+            patrimonio,
+            posiciones: q,
+            ..Default::default()
+        }
+    }
+
+    /// Seiscientos dólares comprados, del que hay que comprar y del que hay que vender. El caso que debe fallar: la nota se da
+    /// la vuelta y se suelta, o lo que se lleva se pone a la venta sin pedirlo. Pasado el rato sale lo que ya no va a favor, y lo
+    /// demás sigue.
+    #[tokio::test]
+    async fn entre_semana_se_aguanta_lo_que_diga_la_regla() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        let aguanta = |contra, gana| json!({"aguanta": 120, "contra": contra, "gana": gana});
+        for (regla, casos) in [
+            (json!({}), vec![(&tres, 1, 600.0), (&cuatro, 1, 0.0)]),
+            (aguanta(20, 0), vec![(&tres, 1, 600.0), (&cuatro, 1, 0.0)]),
+            (
+                aguanta(30, 0),
+                vec![
+                    (&tres, 1, 600.0),
+                    (&tres, 300, 600.0),
+                    (&cuatro, 1, 600.0),
+                    (&cuatro, 118, 600.0),
+                    (&cuatro, 119, 0.0),
+                ],
+            ),
+            (
+                aguanta(30, 40),
+                vec![(&tres, 1, 600.0), (&cuatro, 1, 600.0)],
+            ),
+        ] {
+            let (o, mirada, ahora, mut memoria, reglas) =
+                al_minuto(&con_regla(regla.clone())).await;
+            for (s, minutos, queda) in casos {
+                let c = con_uno(1_000.0, s, 600.0, &mirada);
+                memoria.desde = Mapa::from([(s.clone(), (true, ahora - minutos * MINUTO_MS))]);
+                let v = o.vivo.as_ref().unwrap();
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let q = q.unwrap();
+                let hay = q.pesos[s].0 * 7_000.0;
+                let caso = format!("{regla} {s} {minutos}: {hay} {:?}", q.gana);
+                assert!((hay - queda).abs() < 1e-6, "{caso}");
+                let gana = q.gana.get(s).map_or(0.0, |x| x * 1e4);
+                let pide = match regla["gana"].as_f64() {
+                    _ if queda == 0.0 => gana == 0.0,
+                    Some(0.0) => gana == 0.0,
+                    // El que hay que vender no gana nada con la nota: sólo lo fijo
+                    Some(x) if s == &cuatro => (gana - x).abs() < 1e-9,
+                    Some(x) => gana > x,
+                    None => gana > 10.0,
+                };
+                assert!(pide, "{caso}");
+            }
+        }
+    }
+
+    /// El tres hay que comprarlo y el cuatro venderlo. El caso que debe fallar: que se entre con una nota que no llega, o en el
+    /// primer minuto de una señal.
+    #[tokio::test]
+    async fn entre_semana_se_espera_a_que_la_senal_dure_y_sea_alta() {
+        let quieren = async |regla: Value, minutos: &[u64]| {
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con_regla(regla)).await;
+            let v = o.vivo.as_ref().unwrap();
+            let c = Cuenta {
+                patrimonio: 1_000.0,
+                ..Default::default()
+            };
+            let mut salen = Vec::new();
+            for m in minutos {
+                // El mismo mercado, visto más tarde: sólo cambia lo que lleva la señal
+                let ahora = ahora + m * MINUTO_MS;
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let q = q.unwrap();
+                salen.push([3, 4].map(|i| q.pesos[&nombre(i)].0 * 7_000.0));
+            }
+            salen
+        };
+        let siempre = quieren(json!({}), &[0]).await[0];
+        assert!(siempre[0] > 100.0 && siempre[1] < -100.0, "{siempre:?}");
+        assert_eq!(quieren(json!({"nota": 23}), &[0]).await[0], siempre);
+        assert_eq!(quieren(json!({"nota": 25}), &[0]).await[0], [0.0; 2]);
+        let hay = quieren(json!({"senal": 8}), &[0, 7, 8]).await;
+        let entra: Vec<_> = hay.iter().map(|x| *x == siempre).collect();
+        assert_eq!(entra, [false, false, true]);
+    }
+
+    /// El caso que debe fallar: que un hueco largo o cambiar de lado no empiecen otra señal, o que una nota que no da para entrar
+    /// no cuente como señal.
+    #[tokio::test]
+    async fn una_senal_lleva_lo_que_lleva_del_mismo_lado_y_sin_huecos_largos() {
+        let (o, ..) = al_minuto(&con_regla(json!({"nota": 14, "senal": 8}))).await;
+        let (v, mut m) = (o.vivo.as_ref().unwrap(), Mapa::new());
+        for (minuto, nota, entra) in [
+            (0, 7.0, false),
+            (7, 20.0, false),
+            (8, 20.0, true),
+            (9, 14.0, false),
+            (19, 20.0, true),
+            (30, 20.0, false),
+            (38, 20.0, true),
+            (39, -20.0, false),
+            (46, -20.0, false),
+            (47, -20.0, true),
+            // Por debajo de seis no hay señal, pero diez minutos sin ella no la acaban
+            (50, -5.0, false),
+            (57, -20.0, true),
+        ] {
+            let hay = v.madura(
+                "C03USDT",
+                Nota::Puntos(nota),
+                T + minuto * MINUTO_MS,
+                &mut m,
+            );
+            assert_eq!(hay, entra, "{minuto} {nota}");
+        }
+        assert!(!v.madura("C03USDT", Nota::NoSeSabe, T + 58 * MINUTO_MS, &mut m));
+        assert!(!v.madura(
+            "C04USDT",
+            Nota::Sitio(20.0, 1.0),
+            T + 58 * MINUTO_MS,
+            &mut m
+        ));
+    }
+
+    /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
+    /// cuando ya está cerca.
+    #[tokio::test]
+    async fn entre_semana_no_se_entra_cuando_nueva_york_esta_cerca() {
+        for (antes, minuto, entra) in [
+            (570, 118, true),
+            (570, 120, false),
+            (30, 659, true),
+            (30, 660, false),
+        ] {
+            let (o, ..) = al_minuto(&con_regla(json!({ "antes": antes }))).await;
+            let v = o.vivo.as_ref().unwrap();
+            assert_eq!(
+                !v.por_abrir(T + minuto * MINUTO_MS),
+                entra,
+                "{antes} {minuto}"
+            );
+        }
+    }
+
+    /// Con sitio para un contrato y uno que se lleva. El caso que debe fallar: que el que se aguanta sin orden puesta le quite el
+    /// sitio al que quiere entrar.
+    #[tokio::test]
+    async fn entre_semana_lo_que_no_esta_a_la_venta_no_quita_sitio() {
+        for (gana, entra) in [(40, false), (0, true)] {
+            let ajustes = Ajustes {
+                contratos: Some(1),
+                ..con_regla(json!({ "gana": gana }))
+            };
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&ajustes).await;
+            let c = con_uno(1_000.0, &nombre(3), 550.0, &mirada);
+            let v = o.vivo.as_ref().unwrap();
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let hay = q.unwrap().pesos[&nombre(4)].0;
+            assert_eq!(hay < 0.0, entra, "{gana} {hay}");
+        }
+    }
+
+    /// Con 400 dólares para cada uno y de 60 en 60. El caso que debe fallar: que se pidan de una vez los 400, que lo que se
+    /// suelta no vaya como dice la regla, o que una parte parezca demasiado poco para una orden.
+    #[tokio::test]
+    async fn entre_semana_se_entra_y_se_suelta_por_partes() {
+        let sesenta = json!([0, 60, 60]);
+        for (regla, pasos, suelta) in [
+            (json!({"dolares": 400}), vec![400.0], vec![0.0]),
+            (
+                json!({"dolares": 400, "parte": sesenta}),
+                vec![60.0, 120.0, 180.0, 240.0, 300.0],
+                vec![0.0],
+            ),
+            (
+                json!({"dolares": 400, "parte": [0.05, 60, 1_500], "suelta": 1}),
+                vec![327.5],
+                vec![0.0],
+            ),
+            (
+                json!({"parte": sesenta, "suelta": 2}),
+                vec![60.0, 120.0],
+                vec![-180.0, 0.0],
+            ),
+        ] {
+            let ajustes = Ajustes {
+                veces: 14.0,
+                en_uno: Some(1.12),
+                ..con_regla(regla.clone())
+            };
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&ajustes).await;
+            // Lo que se quiere del tres llevando esos dólares, y si hace falta una orden para llegar
+            let mut quiere = |lleva: f64| {
+                let c = con_uno(6_550.0, "C03USDT", lleva, &mirada);
+                let v = o.vivo.as_ref().unwrap();
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let toca = q.unwrap().pesos["C03USDT"].0 * 14.0 * 6_550.0;
+                let orden = cerrada::minima(14.0 * 6_550.0, v.orden(6_550.0));
+                let (f, precio) = (reglas["C03USDT"].limite, mirada.precios["C03USDT"]);
+                let va = cerrada::meta(f, lleva / precio, toca, precio, true, orden) * precio;
+                (toca, (va - lleva).abs() > 1.0)
+            };
+            for (mut lleva, pasos) in [(0.0, pasos), (-300.0, suelta)] {
+                // Llevándolo del revés primero se vacía: hasta entonces no se pide nada del otro lado
+                for paso in pasos {
+                    let (toca, pide) = quiere(lleva);
+                    assert!((toca - paso).abs() < 1.0 && pide, "{regla} {lleva} {toca}");
+                    lleva = toca;
+                }
+            }
+        }
+    }
+
+    /// El caso que debe fallar: que con seis mil dólares se siga con la regla de los cincuenta, o que si el dinero cambia de
+    /// escalón a mitad de la hora no se note hasta la siguiente.
+    #[tokio::test]
+    async fn entre_semana_manda_la_regla_del_dinero_que_hay() {
+        let r = json!({"quita": [nombre(4)], "reglas": [{"dolares": 100}, {"desde": 700, "dolares": 300}]});
+        let r = Arc::new(Repartidor::lee(r.to_string().as_bytes()).unwrap());
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        for (antes, patrimonio, mayor) in [
+            (600.0, 600.0, 100.0),
+            (600.0, 6_550.0, 300.0),
+            (6_550.0, 600.0, 100.0),
+        ] {
+            let config = Configuracion {
+                tamano: 14.0,
+                en_uno: Some(1.12),
+                pierde_bolsa: Some(0.18),
+                semana: Some(&sabe()),
+                repartidor: Some(&r),
+                ..Default::default()
+            };
+            let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+            let con = |patrimonio| Cuenta {
+                patrimonio,
+                ..Default::default()
+            };
+            let (hora, c) = (con(antes), con(patrimonio));
+            let ajustes = ajustes(&config).unwrap();
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &hora, &mut memoria).await;
+            let mut o = o.unwrap();
+            b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+            b.pasa(1);
+            let mut mirada = Mirada::pide(&b, true).await.unwrap();
+            let orden = |o: &Objetivo| o.vivo.as_ref().unwrap().orden(patrimonio).unwrap();
+            // Sin precios se quedan los pesos de antes, y con ellos su regla
+            let precios = std::mem::take(&mut mirada.precios);
+            let (pesos, era) = (o.pesos.clone(), orden(&o));
+            o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            assert_eq!((&o.pesos, orden(&o)), (&pesos, era));
+            mirada.precios = precios;
+            o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            let hay = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs())) * 14.0 * patrimonio;
+            assert!((hay - mayor).abs() < 1e-6, "{antes} {patrimonio} {hay}");
+            // La orden más pequeña que se admite también es la de la regla de ahora
+            assert_eq!(orden(&o), mayor);
+            assert_eq!(o.pesos[&nombre(4)].0, 0.0);
+        }
     }
 
     /// El caso que debe fallar: que las órdenes de cien dólares no cuenten como órdenes en una cuenta grande, y las tengan más
