@@ -631,6 +631,7 @@ impl<'a> Visto<'a> {
         let una = |foto: &Foto| Vivo {
             regla: Regla::Cerrada(foto.clone()),
             ajustes: ajustes.clone(),
+            manda: Manda::siempre(None),
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
             asia: None,

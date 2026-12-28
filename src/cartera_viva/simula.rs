@@ -1503,6 +1503,11 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
     );
     let semana = semana.unwrap();
     let receta = if bolsa {
+        let manda = repartidor(
+            lee("TG_CARTERA_BOLSA_SEMANA_REGLA"),
+            lee("TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256"),
+        );
+        let manda = manda.unwrap();
         let en_uno = std::env::var("TG_CARTERA_BOLSA_EN_UNO")
             .ok()
             .map(|x| x.parse().unwrap());
@@ -1528,10 +1533,13 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 .ok()
                 .map(|x| x.parse().unwrap()),
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
-            quita_semana: lista(
-                &std::env::var("TG_CARTERA_BOLSA_SEMANA_QUITA").unwrap_or_default(),
-            )
-            .unwrap(),
+            quita_semana: match &manda {
+                Some(r) => r.quita.clone(),
+                None => {
+                    lista(&del_entorno("TG_CARTERA_BOLSA_SEMANA_QUITA", String::new())).unwrap()
+                }
+            },
+            repartidor: manda,
             resultados: resultados(
                 lee("TG_CARTERA_BOLSA_RESULTADOS"),
                 lee("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),

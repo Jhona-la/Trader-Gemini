@@ -37,6 +37,35 @@ fn a_medias_se_reintenta_y_tres_dias_atras_se_aplica_una_vez() {
     assert!(c.tomar(T, 1).is_none());
 }
 
+/// Cada noche se elige la regla del día siguiente. El caso que debe fallar: que para cambiarla haya que parar, o que entre una con
+/// otra huella y se quede sin ninguna.
+#[test]
+fn la_regla_de_entre_semana_se_cambia_sin_parar() {
+    let c = Cambios::nuevo(ruta());
+    let inicial = Mapa::from([("TG_CARTERA_BOLSA_EN_UNO".into(), "1.12".into())]);
+    let mut l = c.lector(&base(), inicial, None).unwrap();
+    let f = ruta().with_extension("regla");
+    let regla = |quita: &str| json!({"quita": [quita], "reglas": [{"nota": 14}]}).to_string();
+    let pide = |n, huella: String| {
+        escribir(
+            n,
+            T,
+            json!({"TG_CARTERA_BOLSA_SEMANA_REGLA": f, "TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256": huella}),
+        );
+    };
+    for (n, quita) in [(1, "AUSDT"), (2, "BUSDT")] {
+        std::fs::write(&f, regla(quita)).unwrap();
+        pide(n, sha256_hex(regla(quita).as_bytes()));
+        l.revisar(T).unwrap();
+        let a = &c.tomar(T, n - 1).unwrap().ajustes;
+        assert_eq!(a.quita_semana, [quita.to_owned()].into());
+        assert!(a.repartidor.is_some());
+    }
+    pide(3, "0".repeat(64));
+    assert!(l.revisar(T).unwrap_err().contains("firmado"));
+    assert!(c.tomar(T, 2).is_none());
+}
+
 #[test]
 fn huella_ajena_y_variable_prohibida_no_reemplazan_al_preparado() {
     let c = Cambios::nuevo(ruta());
