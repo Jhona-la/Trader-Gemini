@@ -7,11 +7,8 @@ use std::ffi::OsString;
 use strategy_core::{bolsa_abierta::negocia, bolsa_cerrada::cerrada};
 
 pub(super) fn ventana(fecha: NaiveDate) -> Resultado<(u64, u64)> {
-    let cero = fecha
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
+    let cero = fecha.and_time(chrono::NaiveTime::MIN);
+    let cero = cero.and_utc().timestamp_millis();
     if cero < 1000 * DIA as i64 {
         return Err("fecha fuera del calendario".into());
     }
@@ -356,7 +353,8 @@ fn contrasta(lineas: &[String], o: &Opciones, desde: u64) -> Resultado<bool> {
         };
         match p.as_slice() {
             ["BOLSA", tipo, resto @ ..] if FIRMADOS.iter().any(|a| a.0 == *tipo) => {
-                let (_, n) = FIRMADOS.iter().find(|a| a.0 == *tipo).unwrap();
+                let firmado = FIRMADOS.iter().find(|a| a.0 == *tipo);
+                let (_, n) = firmado.ok_or("anuncio sin firma")?;
                 let h = resto
                     .iter()
                     .find_map(|x| x.strip_prefix("sha256="))
@@ -576,10 +574,11 @@ pub(super) fn con_escalon(
                 }
             }
         }
-        let Some(&(desde, dinero, posiciones)) = datos.first() else {
+        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, final_real, _))) =
+            (datos.first(), datos.last())
+        else {
             continue;
         };
-        let &(hasta, final_real, _) = datos.last().unwrap();
         if elegida.is_some() {
             return Err("programa interrumpido: más de una corrida".into());
         }

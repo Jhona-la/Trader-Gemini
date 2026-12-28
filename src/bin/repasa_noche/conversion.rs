@@ -450,12 +450,16 @@ impl Hora {
             .iter()
             .filter_map(|&j| self.previos[j].map(|p| p.1));
         self.sucesos[0].splice(..0, antes);
+        let numero = |f: &Fila, i: usize| {
+            let mut b = [0; 8];
+            b.copy_from_slice(&f[i..i + 8]);
+            f64::from_le_bytes(b)
+        };
         for grupo in &mut self.sucesos {
-            grupo.sort_by_key(|f| u32::from_le_bytes(f[..4].try_into().unwrap()));
+            grupo.sort_by_key(|f| u32::from_le_bytes([f[0], f[1], f[2], f[3]]));
             for f in grupo.iter().filter(|f| f[6] < 2) {
                 let j = u16::from_le_bytes([f[4], f[5]]) as usize;
-                let p = f64::from_le_bytes(f[8..16].try_into().unwrap());
-                let q = f64::from_le_bytes(f[16..24].try_into().unwrap());
+                let (p, q) = (numero(f, 8), numero(f, 16));
                 self.resumen[j][0] += p * q;
                 self.resumen[j][1] += 1.;
                 if f[6] == 0 {

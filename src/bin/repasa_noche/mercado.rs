@@ -29,10 +29,11 @@ impl Publicos {
     }
 
     fn cliente(&mut self) -> Resultado<&reqwest::Client> {
-        if self.cliente.is_none() {
-            self.cliente = Some(vision::cliente_diario()?);
-        }
-        Ok(self.cliente.as_ref().unwrap())
+        let cliente = match self.cliente.take() {
+            Some(c) => c,
+            None => vision::cliente_diario()?,
+        };
+        Ok(self.cliente.insert(cliente))
     }
 
     async fn baja(&mut self, camino: &str) -> Resultado<Option<Vec<u8>>> {
@@ -263,7 +264,8 @@ impl Series {
                 }
             }
             regla["status"] = json!("TRADING");
-            series.reglas["symbols"].as_array_mut().unwrap().push(regla);
+            let todas = series.reglas["symbols"].as_array_mut();
+            todas.ok_or("reglas sin contratos")?.push(regla);
             series.nombres.push(s.clone());
             series.velas.extend(velas);
             series.precios.extend(precios);
@@ -293,7 +295,9 @@ impl Series {
         if libro.len() != 3600 * n * 20 || indice.len() != 3600 * n * 4 {
             return Err("foto truncada".into());
         }
-        let f = |b: &[u8], i: usize| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        let f = |b: &[u8], i: usize| {
+            f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        };
         let minuto = ((h * HORA - self.t0) / MINUTO) as usize;
         for (i, u) in resumen.iter().enumerate() {
             let u = u.map(f64::from_bits);
@@ -320,7 +324,7 @@ impl Series {
                     }
                 }
             }
-            if h > self.ultima_publica.unwrap() {
+            if self.ultima_publica.is_some_and(|u| h > u) {
                 self.velas[i * self.horas + (h - self.h0) as usize] = [
                     cierre as f64,
                     alto as f64,
@@ -348,7 +352,9 @@ impl Series {
         filtra(&mut self.velas, self.horas, validos);
         filtra(&mut self.precios, self.minutos, validos);
         filtra(&mut self.nombres, 1, validos);
-        filtra(self.reglas["symbols"].as_array_mut().unwrap(), 1, validos);
+        if let Some(reglas) = self.reglas["symbols"].as_array_mut() {
+            filtra(reglas, 1, validos);
+        }
     }
     fn guarda(
         &self,
