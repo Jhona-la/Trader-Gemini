@@ -534,6 +534,14 @@ impl Vivo {
                         }
                     }
                 }
+                // En los que entre semana no pagan ni se abre ni se completa, salvo cuando abre su bolsa, que es otra regla
+                let abre = |s| (self.ajustes.aperturas.as_ref()).is_some_and(|a| a.abre(s, ahora));
+                for (s, llega) in self.nombres.iter().zip(&mut llega) {
+                    if self.abierta() && self.ajustes.quita_semana.contains(s) && !abre(s) {
+                        *llega = false;
+                        abiertas.insert(s.as_str());
+                    }
+                }
                 #[cfg(test)]
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
@@ -880,14 +888,6 @@ pub(super) fn seleccion(
     let velas: Vec<_> = (memoria.velas.iter())
         .filter(|(_, v)| v.ultima == ultima)
         .collect();
-    // En los que entre semana no pagan no se abre, salvo cuando abre su bolsa, que es otra regla. Lo que ya se lleva sigue
-    let abren = (ajustes.aperturas.as_ref()).map(|a| a.abren(fin, fin + HORA_MS - 1));
-    let sobra = |s: &str| {
-        !cerrada
-            && ajustes.quita_semana.contains(s)
-            && !cuenta.posiciones.contains_key(s)
-            && !abren.as_ref().is_some_and(|a| a.contains(s))
-    };
     let series: Vec<_> = (velas.iter())
         .map(|(s, v)| {
             let cotiza = reglas
@@ -900,7 +900,6 @@ pub(super) fn seleccion(
                 // Al que ya se lleva no se le echa una hora entera porque en este momento no se vea bien su libro
                 se_opera: cotiza
                     && !ajustes.quita.contains(*s)
-                    && !sobra(s)
                     && !(cerrada && memoria.han_vuelto.contains(s.as_str()))
                     && (cuenta.posiciones.contains_key(*s)
                         || libros.get(*s).is_some_and(|l| l.creible(real))),
