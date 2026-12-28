@@ -913,7 +913,7 @@ pub fn entrada_de_parada(
             let cabe = al_ponerla(simbolo, *reserva).max(total.cantidad);
             return (cantidad <= cabe).then_some(total);
         }
-        return (reservas.len() == 2 && misma_cantidad(total, cantidad)).then_some(total);
+        return misma_cantidad(total, cantidad).then_some(total);
     }
     leer_entrada(true, |filas| {
         parada_guardada(filas, simbolo, largo, hasta, id, cantidad)
@@ -1200,6 +1200,26 @@ mod tests {
         assert_eq!(gross_pnl(true, e.precio, 98.0, e.cantidad), -14.0);
         let de_disco = buscar_entrada(&filas, "DOSUSDT", true, 7, Some("CONT_oco_0_SL")).unwrap();
         assert_eq!((de_disco.precio, de_disco.cantidad), (105.0, 2.0));
+    }
+
+    /// El caso que debe fallar: con las tres ranuras del mismo lado, la parada que las cierra se queda sin precio de entrada.
+    #[test]
+    fn una_parada_total_cubre_las_tres_ranuras() {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let p = quantum_arena::PositionManager::default();
+        for (i, precio) in [100.0, 110.0, 120.0].into_iter().enumerate() {
+            let s = p.get_slot(i);
+            s.open(true, precio, 1.0, 10.0, 5 + i as u64, 130.0, 90.0);
+            s.exchange_confirmed.store(true, Release);
+            s.entry_fee.store(0.25, Relaxed);
+        }
+        let leer = |q| entrada_de_parada(Some(&p), "TRESUSDT", true, 9, "wdSL_1", q);
+        let e = leer(3.0).unwrap();
+        assert_eq!(
+            (e.precio, e.comision_usdt, e.reserva),
+            (110.0, Some(0.75), None)
+        );
+        assert!(leer(2.0).is_none());
     }
 
     #[test]
