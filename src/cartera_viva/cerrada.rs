@@ -308,12 +308,12 @@ pub(super) enum Regla {
 
 /// Lo que se quiere de cada contrato: la parte del total y el precio con el que se decidió, y de los que ya se llevan, a qué
 /// distancia del medio se venden con ganancia, en tanto por uno. De los que entran o se completan y no esperan, los dólares que se
-/// cogen ya del otro lado del libro.
+/// cogen ya del otro lado del libro, y cuánto se puede pagar de más que esperando, en tanto por uno.
 #[derive(Default)]
 pub(super) struct Quieren {
     pub(super) pesos: Mapa<(f64, f64)>,
     pub(super) gana: Mapa<f64>,
-    pub(super) coge: Mapa<f64>,
+    pub(super) coge: Mapa<(f64, f64)>,
 }
 
 /// Lo que va a cada lado entre semana, en partes del total, y lo más que puede ir. Cada contrato cuenta lo que se mueve cuando se
@@ -786,8 +786,8 @@ impl Vivo {
                             if let Some([puntos, dolares]) = self.manda.cruza {
                                 let v = dia.coge(&notas, puntos, dolares).into_iter();
                                 coge = v
-                                    .filter(|(i, _)| orden.contains(i))
-                                    .map(|(i, x)| (self.nombres[i].clone(), x))
+                                    .filter(|(i, ..)| orden.contains(i))
+                                    .map(|(i, x, mas)| (self.nombres[i].clone(), (x, mas)))
                                     .collect();
                             }
                             (q.iter().map(|q| q.peso).collect(), orden)
