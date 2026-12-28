@@ -1298,6 +1298,12 @@ fn unir(r: &Reglas, de_verdad: bool, modo: Option<&ModoFondo>) -> io::Result<()>
         .repetidos
         .as_ref()
         .ok_or_else(|| error("en las reglas falta «repetidos»"))?;
+    // Otro que uniera a la vez usaría el mismo archivo de paso, y uno acabaría con lo del otro.
+    let _uno = if de_verdad {
+        Some(cerrojo(&r.carpeta)?.ok_or_else(|| error("hay otro en marcha: no se une"))?)
+    } else {
+        None
+    };
     let antes = libre(&r.carpeta)?.0;
     let t = Instant::now();
     let u = repetidos::unir(r, g, SystemTime::now(), de_verdad, modo)?;

@@ -457,6 +457,28 @@ fn si_falta_lo_que_habia_que_salvar_o_hay_otro_no_barre() {
     assert!(!x.exists());
 }
 
+/// El caso que debe fallar: el vigilante une y a la vez se pide a mano. Lo vio el revisor de GitHub.
+#[test]
+fn con_otro_en_marcha_no_se_une() {
+    let c = Carpeta::nueva("unir");
+    let mut r = reglas(&c);
+    r.repetidos = Some(repetidos::Regla {
+        donde: vec![c.0.join("estudios")],
+        salvo: Vec::new(),
+        sin_tocar_d: 1,
+        unir: true,
+        cada_d: 7,
+    });
+    c.pon("estudios/uno/x", MIB, 99);
+    let otro = cerrojo(&r.carpeta).unwrap();
+    let e = unir(&r, true, None).unwrap_err().to_string();
+    assert!(e.contains("hay otro en marcha"), "{e}");
+    // Mirar no estorba a nadie.
+    unir(&r, false, None).unwrap();
+    drop(otro);
+    unir(&r, true, None).unwrap();
+}
+
 #[test]
 fn para_en_cuanto_hay_sitio_y_sin_libro_no_borra() {
     let c = Carpeta::nueva("meta");
