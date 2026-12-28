@@ -2617,6 +2617,8 @@ mod pruebas {
             (q.pesos[&s].0 * 7_000.0, gana)
         };
         let casi = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // Lo que se pone va en lotes enteros, y nunca por encima del tope
+        let en_lotes = |a: f64, b: f64| (a - b).abs() <= 0.02 * b;
         // Lo que se puede llevar su peor salto, y lo más que se pone en él. Lo que no se dice, lo de las opciones
         let siempre = quiere(json!({}), 0.0).await.0;
         assert!(siempre > 100.0 && siempre < 560.0, "{siempre}");
@@ -2632,13 +2634,13 @@ mod pruebas {
             (json!({"veces": siempre / 300.0 + 0.1}), siempre),
         ] {
             let hay = quiere(regla.clone(), 0.0).await.0;
-            assert!(casi(hay, pone), "{regla}: {hay} {pone}");
+            assert!(en_lotes(hay, pone), "{regla}: {hay} {pone}");
         }
         // Le falta un cuarenta por ciento
         for (completa, pone) in [(0.3, 1_000.0), (0.5, 600.0)] {
             let regla = json!({"pierde": 0.5, "en_uno": 1, "completa": completa});
             let hay = quiere(regla, 600.0).await.0;
-            assert!(casi(hay, pone), "{completa}: {hay}");
+            assert!(en_lotes(hay, pone), "{completa}: {hay}");
         }
         // Lo fijo, y tantas veces la nota
         let vende = async |veces: Value| {

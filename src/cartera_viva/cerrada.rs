@@ -597,7 +597,7 @@ impl Vivo {
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
-        let topes = match (&reparte, &self.regla) {
+        let mut topes = match (&reparte, &self.regla) {
             (None, _) => vec![tope; self.nombres.len()],
             (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
             (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
@@ -809,14 +809,16 @@ impl Vivo {
             // Cada reparto contó con el cupo entero de las familias que tienen de los dos
             let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
             let otro = self.reparto(capital, Some(&self.manda));
-            if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
-                let mut topes = topes;
+            if let (Some(otro), Some(dia)) = (otro, &self.asia) {
                 let de_asia = dia.topes(&otro).into_iter().enumerate();
                 for (i, tope) in de_asia.filter(|(i, _)| suyo(i)) {
                     topes[i] = tope;
                 }
-                let espera: Vec<_> = self.nombres.iter().map(|s| gana.contains_key(s)).collect();
-                r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                if let Some(r) = r {
+                    let espera: Vec<_> =
+                        self.nombres.iter().map(|s| gana.contains_key(s)).collect();
+                    r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+                }
             }
         }
         for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
@@ -890,6 +892,11 @@ impl Vivo {
             let limite = cuenta.cabe(s, if abre { usado + libre } else { 0.0 });
             let limite = limite.min(hay + bruto.max(0.0));
             let limite = limite.min(hay + lados.cabe(i, *p) * total);
+            // Redondear al lote más cercano tampoco puede pasar del tope de este contrato
+            let limite = match reparte {
+                Some(_) => limite.min(topes[i].max(0.0) * total * (1.0 + 1e-9)),
+                None => limite,
+            };
             // El lote más cercano puede superar tanto el presupuesto como el techo del contrato.
             let mut ocupa = pide.max(al_lote(f, pide, precio) * precio);
             if ocupa > limite {
@@ -1690,6 +1697,23 @@ pub(super) mod pruebas {
             .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
             .unwrap();
         assert!(q.pesos.values().all(|p| p.0 == 0.0), "{:?}", q.pesos);
+    }
+
+    #[test]
+    fn el_lote_no_sube_una_entrada_por_encima_del_tope_de_riesgo() {
+        let (v, mirada, mut reglas) = escenario(0.28);
+        let s = "C19USDT";
+        let cuenta = con_palanca(20, 1000.0);
+        for (paso, esperado) in [(0.10, 20.0), (0.07, 28.0), (0.30, 0.0)] {
+            let f = Filtro::new(0.01, paso, 5.0);
+            reglas.get_mut(s).unwrap().limite = f;
+            let q = v
+                .pesos(&mirada, v.mirado, &cuenta, &reglas, &mut Memoria::default())
+                .unwrap();
+            let toca = q.pesos[s].0 * 700.0;
+            let puesto = meta(f, 0.0, toca, 100.0, true, 3.5).abs() * 100.0;
+            assert!((puesto - esperado).abs() < 1e-9, "{paso} {puesto}");
+        }
     }
 
     #[test]
