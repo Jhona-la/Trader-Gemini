@@ -2,7 +2,7 @@
 use super::*;
 
 const HASTA: &str = "TG_CARTERA_HASTA";
-const NOMBRES: [&str; 15] = [
+const NOMBRES: [&str; 16] = [
     HASTA,
     "TG_CARTERA_BOLSA_QUITA",
     "TG_CARTERA_BOLSA_EN_UNO",
@@ -18,6 +18,7 @@ const NOMBRES: [&str; 15] = [
     "TG_CARTERA_BOLSA_APERTURAS_SHA256",
     "TG_CARTERA_BOLSA_FAMILIAS",
     "TG_CARTERA_BOLSA_FAMILIAS_SHA256",
+    "TG_CARTERA_BOLSA_SEMANA_QUITA",
 ];
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -308,6 +309,7 @@ impl Lector {
             pierde_bolsa: numero(3)?,
             dolares_semana: numero(4)?,
             quita_bolsa: e.get(NOMBRES[1]).map(String::as_str),
+            quita_semana: e.get(NOMBRES[15]).map(String::as_str),
             aprendido: sabe.as_ref(),
             semana: semana.as_ref(),
             resultados: resultados.as_ref(),

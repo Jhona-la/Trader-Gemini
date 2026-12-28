@@ -816,36 +816,10 @@ pub fn anticipar_par(
     if !cierre_total {
         return;
     }
-    // El primer SL puede seguir cubriendo las siguientes compras. Tomar una sola vez cada ranura confirmada.
-    let mut reservas = Vec::new();
-    let (mut coste, mut cantidad, mut comision, mut ms) = (0.0, 0.0, 0.0, 0u64);
-    for (i, p) in posiciones.slots().into_iter().enumerate() {
-        let Some(s) = p.snapshot() else { continue };
-        if s.is_long != largo || !p.exchange_confirmed.load(Acquire) {
-            continue;
-        }
-        ms = ms.max(s.entry_time_ms.max(p.marca_fill_entrada_ms.load(Acquire)));
-        if p.generation.load(Acquire) != s.generation
-            || s.quantity <= 0.0
-            || s.precio_contable <= 0.0
-        {
-            return;
-        }
-        reservas.push((i, s.generation));
-        cantidad += s.quantity;
-        coste += s.precio_contable * s.quantity;
-        comision += s.entry_fee;
-    }
-    if ms == 0 || !cantidad.is_finite() || !coste.is_finite() || !comision.is_finite() {
+    let Some((reservas, ms, total)) = confirmadas(posiciones, largo, u64::MAX) else {
         return;
-    }
+    };
     if reservas.len() > 1 && reservas.contains(&reserva) {
-        let total = EntradaCierre {
-            precio: coste / cantidad,
-            cantidad,
-            comision_usdt: Some(comision),
-            reserva: None,
-        };
         let pares = altas
             .iter()
             .filter(|f| {
@@ -865,15 +839,129 @@ pub fn anticipar_par(
     }
 }
 
+/// Qué ranuras son, cuándo se llenó la última y lo que suman.
+type Confirmadas = (Vec<(usize, u64)>, u64, EntradaCierre);
+
+fn confirmadas(
+    posiciones: &quantum_arena::PositionManager,
+    largo: bool,
+    hasta: u64,
+) -> Option<Confirmadas> {
+    use std::sync::atomic::Ordering::Acquire;
+
+    let mut reservas = Vec::new();
+    let (mut coste, mut cantidad, mut comision, mut ms) = (0.0, 0.0, 0.0, 0u64);
+    for (i, p) in posiciones.slots().into_iter().enumerate() {
+        let Some(s) = p.snapshot() else { continue };
+        if s.is_long != largo || !p.exchange_confirmed.load(Acquire) {
+            continue;
+        }
+        let entrada = s.entry_time_ms.max(p.marca_fill_entrada_ms.load(Acquire));
+        if entrada > hasta {
+            continue;
+        }
+        ms = ms.max(entrada);
+        if p.generation.load(Acquire) != s.generation
+            || s.quantity <= 0.0
+            || s.precio_contable <= 0.0
+        {
+            return None;
+        }
+        reservas.push((i, s.generation));
+        cantidad += s.quantity;
+        coste += s.precio_contable * s.quantity;
+        comision += s.entry_fee;
+    }
+    if ms == 0 || !cantidad.is_finite() || !coste.is_finite() || !comision.is_finite() {
+        return None;
+    }
+    let total = EntradaCierre {
+        precio: coste / cantidad,
+        cantidad,
+        comision_usdt: Some(comision),
+        reserva: None,
+    };
+    Some((reservas, ms, total))
+}
+
+/// Lo que llevaba esa ranura cuando se puso su parada. Cero si no se apuntó.
+fn al_ponerla(simbolo: &str, reserva: (usize, u64)) -> f64 {
+    let altas = ALTAS.lock().unwrap_or_else(|e| e.into_inner());
+    (altas.iter())
+        .filter(|f| f.sym == simbolo && f.entrada.reserva == Some(reserva))
+        .map(|f| f.entrada.cantidad)
+        .fold(0.0, f64::max)
+}
+
+fn misma_cantidad(entrada: EntradaCierre, cantidad: f64) -> bool {
+    cantidad > 0.0 && (entrada.cantidad - cantidad).abs() <= cantidad * 1e-12
+}
+
+pub fn entrada_de_parada(
+    posiciones: Option<&quantum_arena::PositionManager>,
+    simbolo: &str,
+    largo: bool,
+    hasta: u64,
+    id: &str,
+    cantidad: f64,
+) -> Option<EntradaCierre> {
+    if let Some((reservas, _, mut total)) = posiciones.and_then(|p| confirmadas(p, largo, hasta)) {
+        // Una salida distinta pudo retirar una ranura sin cambiar el nombre del SL.
+        if let [reserva] = reservas.as_slice() {
+            total.reserva = Some(*reserva);
+            // La conciliación pudo descontar ya lo que esta parada vendió antes: cabe lo que había al ponerla.
+            let cabe = al_ponerla(simbolo, *reserva).max(total.cantidad);
+            return (cantidad <= cabe).then_some(total);
+        }
+        return misma_cantidad(total, cantidad).then_some(total);
+    }
+    leer_entrada(true, |filas| {
+        parada_guardada(filas, simbolo, largo, hasta, id, cantidad)
+    })
+}
+
+fn parada_guardada(
+    filas: &[FilaEntrada],
+    simbolo: &str,
+    largo: bool,
+    hasta: u64,
+    id: &str,
+    cantidad: f64,
+) -> Option<EntradaCierre> {
+    let ultima = filas
+        .iter()
+        .filter(|f| f.sym == simbolo && f.long == largo && f.entrada_ms.unwrap_or(f.ts) <= hasta)
+        .max_by_key(|f| f.entrada_ms.unwrap_or(f.ts))?;
+    if let Some(c) = &ultima.conjunto {
+        if c.desde <= hasta && misma_cantidad(c.total, cantidad) {
+            return Some(c.total);
+        }
+        if id.starts_with("wdSL_") {
+            return None;
+        }
+    }
+    buscar_entrada(filas, simbolo, largo, hasta, id.strip_suffix("_SL"))
+        .filter(|e| cantidad <= e.cantidad)
+}
+
 fn entrada_diario(
     symbol: &str,
     was_long: bool,
     hasta: u64,
     oco: Option<&str>,
 ) -> Option<EntradaCierre> {
-    if oco.is_some() {
+    leer_entrada(oco.is_some(), |filas| {
+        buscar_entrada(filas, symbol, was_long, hasta, oco)
+    })
+}
+
+fn leer_entrada(
+    usar_altas: bool,
+    buscar: impl Fn(&[FilaEntrada]) -> Option<EntradaCierre>,
+) -> Option<EntradaCierre> {
+    if usar_altas {
         let altas = ALTAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = buscar_entrada(&altas, symbol, was_long, hasta, oco) {
+        if let Some(e) = buscar(&altas) {
             return Some(e);
         }
     }
@@ -890,7 +978,7 @@ fn entrada_diario(
         cache.sig = sig;
         cache.loaded = true;
     }
-    buscar_entrada(&cache.entries, symbol, was_long, hasta, oco)
+    buscar(&cache.entries)
 }
 
 #[derive(Default)]
@@ -1072,8 +1160,31 @@ mod tests {
                 true,
             );
         }
-        let _ = p.slot_0.close_with_fee();
+        // Sólo B se dio de alta tras reiniciar.
+        let b = (1, p.slot_1.snapshot().unwrap().generation);
+        anticipar_par(&p, "REINICIO", true, b, "CONT_oco_b", true);
+        for id in ["CONT_oco_viejo_SL", "wdSL_1"] {
+            let leer = |q| entrada_de_parada(Some(&p), "REINICIO", true, 7, id, q);
+            assert!(leer(1.5).is_none());
+            assert_eq!(leer(2.0).unwrap().precio, 105.0);
+        }
         let _ = p.slot_1.close_with_fee();
+        for id in ["CONT_oco_0_SL", "wdSL_1"] {
+            let leer = |q| entrada_de_parada(Some(&p), "DOSUSDT", true, 7, id, q);
+            let e = leer(1.0).unwrap();
+            assert_eq!((e.precio, e.comision_usdt), (100.0, Some(0.25)));
+            // La parada vendió 0,6 y la conciliación los descontó: el último trozo trae el acumulado
+            let queda = |q| {
+                p.slot_0
+                    .quantity
+                    .store(q, std::sync::atomic::Ordering::Relaxed)
+            };
+            queda(0.4);
+            assert_eq!(leer(1.0).unwrap().cantidad, 0.4);
+            assert!(leer(1.5).is_none());
+            queda(1.0);
+        }
+        let _ = p.slot_0.close_with_fee();
         let leer = |t| entrada_de_cierre(Some(&p), "DOSUSDT", true, t, "CONT_oco_0_SL").unwrap();
         assert_eq!(leer(5).cantidad, 1.0);
         let e = leer(7);
@@ -1084,8 +1195,31 @@ mod tests {
         let fila = serde_json::from_value(serde_json::json!({
             "sym":"DOSUSDT","long":true,"ts":6,"px":110,"qty":1,"oco":"CONT_oco_1","conjunto":conjunto
         })).unwrap();
-        let de_disco = buscar_entrada(&[fila], "DOSUSDT", true, 7, Some("CONT_oco_0_SL")).unwrap();
+        let filas = [fila];
+        let e = parada_guardada(&filas, "DOSUSDT", true, 7, "CONT_oco_viejo_SL", 2.0).unwrap();
+        assert_eq!(gross_pnl(true, e.precio, 98.0, e.cantidad), -14.0);
+        let de_disco = buscar_entrada(&filas, "DOSUSDT", true, 7, Some("CONT_oco_0_SL")).unwrap();
         assert_eq!((de_disco.precio, de_disco.cantidad), (105.0, 2.0));
+    }
+
+    /// El caso que debe fallar: con las tres ranuras del mismo lado, la parada que las cierra se queda sin precio de entrada.
+    #[test]
+    fn una_parada_total_cubre_las_tres_ranuras() {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let p = quantum_arena::PositionManager::default();
+        for (i, precio) in [100.0, 110.0, 120.0].into_iter().enumerate() {
+            let s = p.get_slot(i);
+            s.open(true, precio, 1.0, 10.0, 5 + i as u64, 130.0, 90.0);
+            s.exchange_confirmed.store(true, Release);
+            s.entry_fee.store(0.25, Relaxed);
+        }
+        let leer = |q| entrada_de_parada(Some(&p), "TRESUSDT", true, 9, "wdSL_1", q);
+        let e = leer(3.0).unwrap();
+        assert_eq!(
+            (e.precio, e.comision_usdt, e.reserva),
+            (110.0, Some(0.75), None)
+        );
+        assert!(leer(2.0).is_none());
     }
 
     #[test]

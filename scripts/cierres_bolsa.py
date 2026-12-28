@@ -10,7 +10,8 @@ cierre ya repasado del que hacen falta otra vez los tratos.
 CONTRATOS.json es lo que responde /fapi/v1/exchangeInfo. Si no está, o es de hace más de un día, se pide.
 
 - AAAAMMDD.npz, de cada cierre que falte hasta ése. Lo que lleva lo cuenta aprende_bolsa.py.
-- AAAAMMDD.pagos, la financiación por contrato hasta el final de la salida, en pares de milisegundos desde el cierre y tipo.
+- AAAAMMDD.pagos, la financiación por contrato hasta el final de la salida: a los cuántos milisegundos del cierre, el tipo y el
+  precio de marca, o null si Binance no lo dice.
 - AAAAMMDD.tratos, sólo del que toca: lo que se negoció de cada contrato que cuenta, desde que cierra la bolsa hasta una hora
   después de que vuelva. Números seguidos, sin huecos: b"TRATOS1\\0", cuándo cierra en milisegundos (u64), las horas que dura
   (u32) y cuántos contratos (u32). De cada uno, su nombre en 32 letras, el cierre de las 337 horas de antes y su dinero (f64),

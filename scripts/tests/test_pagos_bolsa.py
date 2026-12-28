@@ -74,7 +74,8 @@ class Pagos(unittest.TestCase):
         [[ms, tipo, marca], otro] = datos["A"]
         self.assertEqual((ms, marca, otro), (20, 50.5, [60, 0.0001, None]))
         self.assertAlmostEqual(tipo, -0.0119)
-        for mala in ([normal, normal], [fila("A", 120, markPrice="-1")], [fila("A", 120, markPrice="inf")]):
+        otra = {**extra, "markPrice": "51"}
+        for mala in ([normal, normal], [normal, otra], *([fila("A", 120, markPrice=m)] for m in ("-1", "inf", True))):
             self.assertEqual(self.baja([mala]), [None])
 
     def test_no_publica_huecos_duplicados_ni_datos_rotos(self):

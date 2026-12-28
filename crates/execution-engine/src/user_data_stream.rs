@@ -324,6 +324,7 @@ fn revisar_hermana(
 pub struct UserDataStreamer {
     client: BinanceClient,
     registry: Arc<OrderRegistry>,
+    ejecutor: Option<Arc<crate::executor::OrderExecutor>>,
     sink: Arc<dyn AccountSink>,
     /// CAPITAL-UNICO V2: saldo, equity, caché de PnL no realizado y frescura
     /// (`puente_cuenta`). Por defecto, uno propio; el host le pasa el suyo.
@@ -347,6 +348,7 @@ impl UserDataStreamer {
         Self {
             client,
             registry,
+            ejecutor: None,
             sink: Arc::new(NoopSink),
             puente: Arc::new(crate::puente_cuenta::PuenteCuenta::new()),
             era: 1,
@@ -362,6 +364,11 @@ impl UserDataStreamer {
     /// llamador conserva el Arc y lo activa al reemplazar este streamer).
     pub fn with_shutdown(mut self, flag: Arc<AtomicBool>) -> Self {
         self.shutdown = Some(flag);
+        self
+    }
+
+    pub fn con_ejecutor(mut self, ejecutor: Arc<crate::executor::OrderExecutor>) -> Self {
+        self.ejecutor = Some(ejecutor);
         self
     }
 
@@ -1116,7 +1123,16 @@ impl UserDataStreamer {
                 && (pierna.is_empty()
                     || pierna == "BOTH"
                     || pierna == if was_long { "LONG" } else { "SHORT" });
-            let posiciones = self.arena.as_ref().and_then(|arena| {
+            let id = update.client_order_id.as_str();
+            let total = (id.starts_with("wdSL_")
+                || id.starts_with("CONT_oco_") && id.ends_with("_SL"))
+                && crate::executor::objetivo_paciente_activo();
+            let activa = self
+                .ejecutor
+                .as_ref()
+                .filter(|_| total && self.arena.is_none())
+                .and_then(|e| e.arena.load_full());
+            let posiciones = self.arena.as_ref().or(activa.as_ref()).and_then(|arena| {
                 let i = quantum_arena::symbol_registry::try_index(&update.symbol)?;
                 Some(&arena.coins.get(i)?.positions)
             });
@@ -1124,12 +1140,27 @@ impl UserDataStreamer {
                 None
             } else if del_nucleo {
                 recibo // Un recibo ambiguo nunca se sustituye por una nueva ocupante.
+            } else if total {
+                // Una parada de cierre total también cubre compras posteriores a su creación.
+                let cantidad = if update.status == OrderStatus::Filled {
+                    update.cumulative_filled_qty
+                } else {
+                    update.orig_qty.max(update.cumulative_filled_qty)
+                };
+                crate::trade_accounting::entrada_de_parada(
+                    posiciones,
+                    &update.symbol,
+                    was_long,
+                    update.trade_time_ms,
+                    id,
+                    cantidad,
+                )
             } else {
                 crate::trade_accounting::entrada_de_cierre(
                     posiciones,
                     &update.symbol,
                     was_long,
-                    limite_entrada(&update),
+                    limite_entrada(&update.client_order_id, update.trade_time_ms),
                     &update.client_order_id,
                 )
             };
@@ -1522,8 +1553,13 @@ impl UserDataStreamer {
         // La cuenta plana puede llegar antes que FILLED. Vetar antes de publicar el saldo.
         let paciente = crate::executor::objetivo_paciente_activo();
         if paciente {
+            let dual = self
+                .ejecutor
+                .as_ref()
+                .is_some_and(|e| e.is_hedge_mode.load(Ordering::SeqCst));
             for p in &ev.a.positions {
-                if matches!(p.position_side.as_str(), "LONG" | "SHORT" | "BOTH")
+                let lado = p.position_side.as_str();
+                if (matches!(lado, "LONG" | "SHORT") || !dual && matches!(lado, "BOTH" | ""))
                     && numero_del_evento(p.position_amt.as_ref()) == Some(0.0)
                     && crate::reparto::del_bot(&p.symbol)
                 {
@@ -1769,9 +1805,8 @@ fn decimal_e8(v: Option<&serde_json::Value>) -> Option<i64> {
         .checked_add(frac.parse::<i64>().ok()?)
 }
 
-/// Una protección no puede corresponder a una reapertura posterior a su creación.
-fn limite_entrada(u: &TradeUpdate) -> u64 {
-    let id = &u.client_order_id;
+/// La marca de creación es local. Sólo una GTX en reposo admite desfase y nunca más allá del trato.
+pub fn limite_entrada(id: &str, trato_ms: u64) -> u64 {
     let marca = if let Some(s) = id.strip_prefix("wdTP_GTX_") {
         Some(s.strip_suffix("_IOC").unwrap_or(s))
     } else {
@@ -1784,8 +1819,13 @@ fn limite_entrada(u: &TradeUpdate) -> u64 {
     let creacion = marca
         .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok());
-    creacion.map_or(u.trade_time_ms, |micros| {
-        u.trade_time_ms.min(micros / 1_000)
+    creacion.map_or(trato_ms, |micros| {
+        let margen = if id.starts_with("wdTP_GTX_") && !id.ends_with("_IOC") {
+            500
+        } else {
+            0
+        };
+        trato_ms.min((micros / 1_000).saturating_add(margen))
     })
 }
 
@@ -2672,12 +2712,24 @@ mod tests {
             BinanceClient::new(String::new(), true),
             Arc::new(OrderRegistry::new()),
         );
-        flujo.dispatch(br#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"X","ps":"BOTH","pa":"0"},{"s":"Y","ps":"BOTH","pa":"1"}]}}"#);
+        flujo.dispatch(br#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"X","ps":"BOTH","pa":"0"},{"s":"Z","ps":"","pa":"0"},{"s":"Y","ps":"BOTH","pa":"1"}]}}"#);
         p.fin_revision(p.inicio_revision());
         assert!(!p.bloquea_entrada("Y"));
         assert_eq!(p.si_nada_pendiente("X", || ()), (modo == "0").then_some(()));
         assert_eq!(p.resolver("X", true), modo == "1");
+        assert_eq!(p.resolver("Z", true), modo == "1");
         assert!(!p.bloquea_entrada("X"));
+        let ejecutor = Arc::new(crate::executor::OrderExecutor::new(
+            String::new(),
+            String::new(),
+            true,
+        ));
+        ejecutor.is_hedge_mode.store(true, Ordering::SeqCst);
+        let flujo = flujo.con_ejecutor(ejecutor);
+        flujo.dispatch(br#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"X","ps":"BOTH","pa":"0"},{"s":"X","ps":"LONG","pa":"20"},{"s":"Z","ps":"","pa":"0"},{"s":"Y","ps":"SHORT","pa":"0"}]}}"#);
+        p.fin_revision(p.inicio_revision());
+        assert!(!p.bloquea_entrada("X") && !p.bloquea_entrada("Z"));
+        assert_eq!(p.resolver("Y", false), modo == "1");
     }
 
     /// B1.1: un ALGO_UPDATE terminal debe marcar protection_dirty (posición
@@ -3078,19 +3130,27 @@ mod pruebas_hermanas {
     fn la_meta_no_toma_una_compra_posterior_a_su_creacion() {
         let inicio = 1_700_000_000_000;
         for id in [
-            "wdTP_GTX_1700000000000123",
             "wdTP_GTX_1700000000000123_IOC",
             "wdTP_1700000000000123_0",
             "wdSL_1700000000000123_0",
         ] {
             let mut u = fill("LONG", "SELL", id);
             u.trade_time_ms = inicio + 2000;
-            assert_eq!(limite_entrada(&u), inicio, "{id}");
+            assert_eq!(limite_entrada(id, u.trade_time_ms), inicio, "{id}");
             u.trade_time_ms = inicio.saturating_sub(1);
-            assert_eq!(limite_entrada(&u), u.trade_time_ms);
+            assert_eq!(limite_entrada(id, u.trade_time_ms), u.trade_time_ms);
         }
-        let u = fill("LONG", "SELL", "wdTP_GTX_1234");
-        assert_eq!(limite_entrada(&u), u.trade_time_ms);
+        assert_eq!(limite_entrada("wdTP_GTX_1234", 3), 3);
+        let id = "wdTP_GTX_1700000000000123";
+        let p = quantum_arena::PositionManager::default();
+        for (i, ms) in [350, 2_000].into_iter().enumerate() {
+            p.get_slot(i)
+                .open(true, 100.0 + i as f64, 1.0, 10.0, inicio + ms, 105.0, 98.0);
+        }
+        let hasta = limite_entrada(id, inicio + 9_000);
+        let e = crate::trade_accounting::entrada_de_cierre(Some(&p), "X", true, hasta, id).unwrap();
+        assert_eq!(e.precio, 100.0);
+        assert_eq!(limite_entrada(id, inicio + 100), inicio + 100);
     }
 
     fn pendiente(u: &TradeUpdate, reduce: bool, largo: Option<bool>) {

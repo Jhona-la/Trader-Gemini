@@ -38,6 +38,8 @@
 //! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
+//! TG_CARTERA_BOLSA_SEMANA_QUITA son los contratos en los que no se abre con la bolsa abierta, separados por comas: los que no
+//! pagan según lo que dejaron las noches anteriores (PREREGISTRO_LOS_QUE_NO_PAGAN.md). Con la bolsa cerrada se operan igual.
 //! TG_CARTERA_BOLSA_RESULTADOS y TG_CARTERA_BOLSA_RESULTADOS_SHA256, un JSON con las horas en que cada empresa puede dar
 //! resultados, {"JPMUSDT": [[desde, hasta]]} en milisegundos UTC. Entre semana no se lleva nada suyo desde media hora antes
 //! (PREREGISTRO_LOS_RESULTADOS_DE_LAS_EMPRESAS.md). Un rato con `true` detrás es cuando abre su bolsa, si es de Asia: desde
@@ -134,6 +136,7 @@ fn arrancar() -> Result<(), String> {
     )?;
     let cada_bolsa = numero("TG_CARTERA_BOLSA_CADA")?;
     let quita = std::env::var("TG_CARTERA_BOLSA_QUITA").ok();
+    let quita_semana = std::env::var("TG_CARTERA_BOLSA_SEMANA_QUITA").ok();
     let velas = std::env::var_os("TG_CARTERA_VELAS").filter(|r| !r.is_empty());
     let velas = velas.as_deref().map(Path::new);
     if let [modelos, orden] = args.as_slice() {
@@ -202,6 +205,7 @@ fn arrancar() -> Result<(), String> {
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
         quita_bolsa: quita.as_deref(),
+        quita_semana: quita_semana.as_deref(),
         resultados: resultados.as_ref(),
         aperturas: aperturas.as_ref(),
         recoge: numero("TG_CARTERA_RECOGE")?.unwrap_or(0),

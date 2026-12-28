@@ -338,8 +338,8 @@ impl Fraccion {
     }
 }
 
-/// Lo de un contrato hasta hace una hora, resumido: hasta que no acaba otro minuto, no cambia.
-#[derive(Clone, Copy, Debug)]
+/// Lo de un contrato hasta hace una hora, resumido: hasta que no acaba otro minuto, no cambia, y entonces se sigue desde aquí.
+#[derive(Clone, Debug)]
 struct Viejo {
     /// Lo último que valían él y su índice.
     precio: f64,
@@ -354,6 +354,14 @@ struct Viejo {
     /// Lo que se movió en cada minuto de la última hora de entonces.
     hora: [f64; CERCA],
     noticia: Option<usize>,
+    /// De qué sale: lo que se mueve en un minuto, y todos los minutos de él y de su índice.
+    desvio: f64,
+    minutos: [Vec<f64>; 2],
+    /// Lo que se movió en cada uno, en desviaciones.
+    z: Vec<f64>,
+    /// Con lo que siguen [`cambia`] y [`noticia`]: lo último que se supo que valía, y lo que se movió en la última hora.
+    ultimo: f64,
+    va: f64,
 }
 
 /// Lo de todos los que cuentan hasta hace una hora.
@@ -365,46 +373,88 @@ pub struct Viejos {
 }
 
 impl Viejo {
-    /// `precio` e `indice`, en logaritmos y de minuto en minuto, hasta hace una hora.
-    fn de([precio, indice]: [&[f64]; 2], desvio: f64, larga: &[f64]) -> Self {
-        let mut z = vec![0.0; precio.len()];
-        let salta_indice = cambia(f64::NAN, indice, false, &mut z);
-        let salta = cambia(f64::NAN, precio, true, &mut z);
-        let hora = z.last_chunk().copied().unwrap_or([0.0; CERCA]);
-        let noticia = noticia(&[0.0; CERCA], &z, desvio);
-        z.iter_mut().for_each(|x| *x = en_su_medida(*x, desvio));
-        let mut va = f64::NAN;
-        let separa: Vec<_> = (precio.iter().zip(indice))
-            .map(|(p, i)| {
-                va = if p.is_finite() { *p } else { va };
-                va - i
-            })
-            .collect();
+    /// Sin haber visto ningún minuto.
+    fn nada(desvio: f64) -> Self {
         Self {
-            precio: va,
-            indice: indice.last().copied().unwrap_or(f64::NAN),
-            movido: MITADES.map(|mitad| suma(0.0, &z, queda(mitad))),
-            larga: z
-                .iter()
-                .rev()
-                .zip(&larga[CERCA..])
-                .map(|(z, p)| z * p)
-                .sum(),
-            separa: DEL_INDICE.map(|mitad| Media::default().con(&separa, mitad)),
-            salto: [salta, salta_indice].into_iter().flatten().min(),
-            fraccion: Fraccion::default().con(precio, indice),
-            hora,
-            noticia,
+            precio: f64::NAN,
+            indice: f64::NAN,
+            movido: [0.0; MITADES.len()],
+            larga: 0.0,
+            separa: Default::default(),
+            salto: None,
+            fraccion: Fraccion::default(),
+            hora: [0.0; CERCA],
+            noticia: None,
+            desvio,
+            minutos: Default::default(),
+            z: Vec::new(),
+            ultimo: f64::NAN,
+            va: 0.0,
         }
+    }
+
+    /// Si es de lo mismo y sólo faltan los minutos de después: lo de antes no ha cambiado en nada.
+    fn vale(&self, minutos: [&[f64]; 2], desvio: f64) -> bool {
+        let igual = |(a, b): (&Vec<f64>, &[f64])| {
+            let iguales = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
+            a.len() <= b.len() && a.iter().zip(b).all(iguales)
+        };
+        self.desvio.to_bits() == desvio.to_bits() && self.minutos.iter().zip(minutos).all(igual)
+    }
+
+    /// `minutos`, los de él y los de su índice, en logaritmos y de minuto en minuto, hasta hace una hora. Con `antes`, el resumen
+    /// de cuando había menos, sólo se miran los nuevos y sale lo mismo.
+    fn de(minutos: [&[f64]; 2], desvio: f64, larga: &[f64], antes: Option<Self>) -> Self {
+        let mut v =
+            (antes.filter(|v| v.vale(minutos, desvio))).unwrap_or_else(|| Self::nada(desvio));
+        let van = v.z.len();
+        let [precio, indice] = minutos.map(|x| &x[van..]);
+        let n = precio.len();
+        if n > 0 {
+            let mut z = vec![0.0; n];
+            let salta_indice = cambia(v.indice, indice, false, &mut z);
+            let salta = cambia(v.ultimo, precio, true, &mut z);
+            let salto = [salta, salta_indice].into_iter().flatten().min();
+            v.salto = salto.or(v.salto.map(|hace| hace + n));
+            let (va, nueva) = noticia(v.va, &v.hora, &z, desvio);
+            v.va = va;
+            v.noticia = nueva.or(v.noticia.map(|hace| hace + n));
+            let hora: Vec<_> = v.hora.iter().chain(&z).copied().collect();
+            v.hora.copy_from_slice(&hora[n..]);
+            z.iter_mut().for_each(|x| *x = en_su_medida(*x, desvio));
+            let separa: Vec<_> = (precio.iter().zip(indice))
+                .map(|(p, i)| {
+                    v.precio = if p.is_finite() { *p } else { v.precio };
+                    v.precio - i
+                })
+                .collect();
+            for (media, mitad) in v.separa.iter_mut().zip(DEL_INDICE) {
+                *media = media.con(&separa, mitad);
+            }
+            for (movido, mitad) in v.movido.iter_mut().zip(MITADES) {
+                *movido = suma(*movido, &z, queda(mitad));
+            }
+            v.fraccion = v.fraccion.con(precio, indice);
+            v.ultimo = (precio.iter().copied().rfind(|x| !x.is_nan())).unwrap_or(v.ultimo);
+            v.indice = indice[n - 1];
+            v.z.append(&mut z);
+            for (suyos, nuevos) in v.minutos.iter_mut().zip([precio, indice]) {
+                suyos.extend_from_slice(nuevos);
+            }
+        }
+        // Lo que pesa cada minuto en la memoria larga cambia cada vez
+        let pesan = v.z.iter().rev().zip(&larga[CERCA..]);
+        v.larga = pesan.map(|(z, p)| z * p).sum();
+        v
     }
 }
 
-/// Los minutos que hace de la última vez que lo movido en una hora pasó de [`NOTICIA`]. `antes`, lo de la hora de antes.
-fn noticia(antes: &[f64; CERCA], suyo: &[f64], desvio: f64) -> Option<usize> {
+/// Los minutos que hace de la última vez que lo movido en una hora pasó de [`NOTICIA`]. `antes`, lo de la hora de antes, que en
+/// total es `va`. Devuelve también en cuánto queda.
+fn noticia(mut va: f64, antes: &[f64; CERCA], suyo: &[f64], desvio: f64) -> (f64, Option<usize>) {
     let tope = NOTICIA * desvio * (CERCA as f64).sqrt();
     let cuanto = |x: &f64| if x.is_nan() { 0.0 } else { *x };
     let salen = antes.iter().chain(suyo).map(cuanto);
-    let mut va: f64 = antes.iter().map(cuanto).sum();
     let mut hace = None;
     for (i, (entra, sale)) in suyo.iter().map(cuanto).zip(salen).enumerate() {
         va += entra - sale;
@@ -412,7 +462,7 @@ fn noticia(antes: &[f64; CERCA], suyo: &[f64], desvio: f64) -> Option<usize> {
             hace = Some(suyo.len() - 1 - i);
         }
     }
-    hace
+    (va, hace)
 }
 
 /// Lo que se mueve en un minuto, en desviaciones. Del que no se sabe, como si no se hubiera movido.
@@ -449,7 +499,9 @@ impl Suyo {
         let salta = cambia(antes, &m.precio, true, &mut suyo);
         let salta_indice = cambia(viejo.indice, &m.indice, false, &mut del_indice);
         let fraccion = viejo.fraccion.con(&m.precio, &m.indice).hace;
-        let nueva = noticia(&viejo.hora, &suyo, desvio);
+        let cuanto = |x: &f64| if x.is_nan() { 0.0 } else { *x };
+        let va = viejo.hora.iter().map(cuanto).sum();
+        let (_, nueva) = noticia(va, &viejo.hora, &suyo, desvio);
         let mut z: [f64; CERCA] = std::array::from_fn(|k| en_su_medida(suyo[k], desvio));
         let mut movido = [z[CERCA - 1]; MITADES.len() + 2];
         for (x, (mitad, habia)) in movido[1..].iter_mut().zip(MITADES.iter().zip(viejo.movido)) {
@@ -526,8 +578,12 @@ impl Dia {
     }
 
     /// Lo de cada uno hasta hace una hora, en logaritmos y de minuto en minuto desde las 00:00 UTC de la víspera: él y su
-    /// índice. `None` si no son todos igual de largos.
-    pub fn viejos<'a>(&self, minutos: impl Fn(usize) -> Option<[&'a [f64]; 2]>) -> Option<Viejos> {
+    /// índice. `None` si no son todos igual de largos. Con `antes`, lo del minuto anterior, cuesta poco: véase [`Viejo::de`].
+    pub fn viejos<'a>(
+        &self,
+        minutos: impl Fn(usize) -> Option<[&'a [f64]; 2]>,
+        antes: Option<Viejos>,
+    ) -> Option<Viejos> {
         let suyos: Vec<_> = (self.contratos.iter())
             .map(|c| Some((c, minutos(c.i)?)))
             .collect::<Option<_>>()?;
@@ -538,8 +594,9 @@ impl Dia {
         {
             return None;
         }
+        let mut antes = antes.map(|v| v.suyos).unwrap_or_default().into_iter();
         let suyos = (suyos.into_iter())
-            .map(|(c, m)| Viejo::de(m, c.desvio / 60f64.sqrt(), &self.larga))
+            .map(|(c, m)| Viejo::de(m, c.desvio / 60f64.sqrt(), &self.larga, antes.next()))
             .collect();
         Some(Viejos { largo, suyos })
     }
@@ -854,7 +911,8 @@ mod pruebas {
     fn parte(d: &Dia, m: &[Minutos]) -> Option<(Viejos, Vec<Cerca>)> {
         let ln = |x: &Vec<f64>| x.iter().map(|x| x.ln()).collect::<Vec<_>>();
         let todo: Vec<_> = (m.iter()).map(|m| [&m.precio, &m.indice].map(ln)).collect();
-        let viejos = d.viejos(|i| Some(todo[i].each_ref().map(|x| &x[..x.len() - CERCA])))?;
+        let viejos = |i: usize| Some(todo[i].each_ref().map(|x| &x[..x.len() - CERCA]));
+        let viejos = d.viejos(viejos, None)?;
         let fin = |x: &Vec<f64>| *x.last_chunk().unwrap();
         let cerca = (m.iter().zip(&todo))
             .map(|(m, [precio, indice])| Cerca {
@@ -870,6 +928,59 @@ mod pruebas {
         let (viejos, cerca) = parte(d, m)?;
         let x = d.medidas(&viejos, |i| cerca.get(i).cloned(), ahora)?;
         Some(x.into_iter().map(|x| x.map(|(x, _)| x)).collect())
+    }
+
+    #[test]
+    fn seguir_desde_el_minuto_anterior_da_lo_mismo_que_empezar() {
+        let mut semilla = 7u64;
+        let mut azar = || {
+            semilla = semilla.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            (semilla >> 33) as f64 / (1u64 << 31) as f64
+        };
+        // Se mueven, callan a ratos, uno tiene una noticia, otro se parte en dos y medio y otro vale cero un minuto
+        let largo = 4 * CERCA;
+        let mut todo: Vec<[Vec<f64>; 2]> = (0..N)
+            .map(|i| {
+                let mut va = 4.0;
+                let minutos = (0..largo).map(|k| {
+                    va += 2e-3 * (azar() - 0.5);
+                    va += if i == 3 && k == 90 { 0.05 } else { 0.0 };
+                    va += if i == 4 && k == 100 { 1.5f64.ln() } else { 0.0 };
+                    let precio = match azar() {
+                        _ if i == 5 && k == 110 => f64::NEG_INFINITY,
+                        x if x < 0.2 => f64::NAN,
+                        _ => va + 1e-4 * azar(),
+                    };
+                    (precio, if azar() < 0.05 { f64::NAN } else { va })
+                });
+                minutos.unzip::<_, _, Vec<_>, Vec<_>>().into()
+            })
+            .collect();
+        let mut d = sueltos();
+        let mira = |d: &Dia, todo: &[[Vec<f64>; 2]], k: usize, antes: Option<Viejos>| {
+            d.viejos(|i| Some(todo[i].each_ref().map(|x| &x[..k])), antes)
+                .unwrap()
+        };
+        let mut antes = None;
+        for k in (1..largo).filter(|k| k % 50 < 40) {
+            match k {
+                // Llega un minuto que faltaba, cambia lo que se mueve cada uno, y empieza otro día
+                120 => todo[6][0][33] = 4.1,
+                160 => d.contratos.iter_mut().for_each(|c| c.desvio *= 1.1),
+                200 => (todo.iter_mut().flatten()).for_each(|x| drop(x.drain(..20))),
+                _ => {}
+            }
+            let k = if k < 200 { k } else { k - 20 };
+            let (sigue, nuevo) = (mira(&d, &todo, k, antes.take()), mira(&d, &todo, k, None));
+            assert_eq!(format!("{sigue:?}"), format!("{nuevo:?}"), "{k}");
+            antes = Some(sigue);
+        }
+        // Y sigue de verdad: si lo de antes fuera otra cosa, se notaría
+        let (mut otro, hasta) = (antes.unwrap(), largo - 20);
+        otro.suyos[0].movido[4] += 1.0;
+        let [sigue, nuevo] =
+            [Some(otro), None].map(|antes| mira(&d, &todo, hasta, antes).suyos[0].movido[4]);
+        assert!(sigue > nuevo + 0.5, "{sigue} {nuevo}");
     }
 
     const TOPE: f64 = 0.02;

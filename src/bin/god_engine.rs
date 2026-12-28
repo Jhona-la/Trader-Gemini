@@ -678,6 +678,11 @@ impl<'a> PosicionAProteger<'a> {
     }
 }
 
+// Un -4116 confirma el nombre, pero puede seguir puesta la cantidad de otro intento.
+fn revisar_parada(actual: f64, prevista: f64, anterior: Option<f64>) -> bool {
+    actual < prevista || anterior.is_some_and(|q| q != actual)
+}
+
 /// N34c: positionRisk puede tardar en enseñar una entrada recién llenada. Si la auditoría que sigue tampoco la ve, sin
 /// esto su protección esperaría a la de cada minuto.
 fn vuelve_a_mirar() {
@@ -1978,14 +1983,12 @@ struct CierresContados {
 }
 
 impl CierresContados {
-    // Sólo entran ORDER_TRADE_UPDATE vivos, no el histórico REST. Binance ordena T
-    // por conexión. El día más reciente persiste: tras reconectar tampoco readmitimos
-    // avisos anteriores a los siete días completos conservados, aunque ya no esté el ID.
+    // Una meta en curso puede necesitar tratos anteriores a la ventana del stream.
     fn conocida(&self, clave: &(String, u64, u64), dia: u64) -> bool {
         self.por_dia
             .keys()
             .next_back()
-            .is_some_and(|&d| d > dia + 7)
+            .is_some_and(|&d| d > dia + 7 && !self.en_curso.iter().any(|e| e.es_meta(clave)))
             || self.ejecuciones.contains(clave)
             || self.por_dia.values().any(|v| v.contains(clave))
     }
@@ -1994,7 +1997,13 @@ impl CierresContados {
         if c.id_orden != 0 && c.id_operacion != 0 {
             let dia = c.ts_ms / 86_400_000;
             if self.por_dia.keys().next_back().is_some_and(|&d| dia > d) {
-                self.por_dia.retain(|&d, _| d + 7 >= dia);
+                let abiertas = &self.en_curso;
+                self.por_dia.retain(|&d, ids| {
+                    if d + 7 < dia {
+                        ids.retain(|k| abiertas.iter().any(|e| e.es_meta(k)));
+                    }
+                    !ids.is_empty()
+                });
             }
             if dia > 0 && !self.ejecuciones.is_empty() {
                 self.por_dia
@@ -2035,6 +2044,11 @@ struct CierreEnCurso {
     objetivo_paciente: Option<String>,
     #[serde(default)]
     cantidad: f64,
+    #[serde(default)]
+    ausencias: u8,
+    // Lado, precio y comisión por unidad del primer trato, incluso tras compactar el diario.
+    #[serde(default)]
+    compra: Option<(bool, f64, f64)>,
     /// Algún trozo llegó sin precio de entrada o con la comisión sin valorar: la orden no enseña.
     dudosa: bool,
 }
@@ -2042,6 +2056,38 @@ struct CierreEnCurso {
 impl CierreEnCurso {
     // Sólo los cierres inmediatos tienen plazo. Una GTX puede seguir en el libro.
     const ESPERA_MS: u64 = 3_600_000;
+
+    fn es_meta(&self, k: &(String, u64, u64)) -> bool {
+        self.orden == k.1 && self.simbolo == k.0 && self.objetivo_paciente.is_some()
+    }
+
+    fn puede_consultar(&self, ahora: u64) -> bool {
+        self.ausencias == 0 || ahora.saturating_sub(self.ultima_ms) >= 60_000
+    }
+
+    fn anotar_consulta(&mut self, ausente: bool, ahora: u64) {
+        if !ausente {
+            self.ausencias = 0;
+        } else if self.puede_consultar(ahora) {
+            self.ultima_ms = ahora;
+            self.ausencias = self.ausencias.saturating_add(1);
+            if self.ausencias >= 3 {
+                self.dudosa = true;
+                self.llena = true;
+                eprintln!(
+                    "[GTX] {} orden {} sin resultado tras tres -2013",
+                    self.simbolo, self.orden
+                );
+            }
+        }
+    }
+
+    fn terminal(&self, o: &execution_engine::TrackedOrder) -> bool {
+        use execution_engine::OrderStatus::*;
+        o.symbol == self.simbolo
+            && o.order_id == self.orden
+            && matches!(o.status, Canceled | Expired | Filled)
+    }
 
     fn acabada(&self, ahora_ms: u64) -> bool {
         self.llena
@@ -2075,6 +2121,7 @@ impl CierresContados {
         let clave = (c.symbol.clone(), c.id_orden, c.id_operacion);
         let nueva = match neto {
             Some(_) => self.admitir(c),
+            None if c.objetivo_paciente.is_some() => self.admitir(c),
             None => !self.conocida(&clave, c.ts_ms / 86_400_000),
         };
         if nueva {
@@ -2099,7 +2146,10 @@ impl CierresContados {
             e.neto += neto.unwrap_or(0.0);
             e.cantidad += c.qty;
             e.dudosa |= neto.is_none();
-            e.llena |= llena;
+            e.llena |= llena
+                && (e.objetivo_paciente.is_none()
+                    || c.cantidad_acumulada <= e.cantidad * (1.0 + 1e-12));
+            e.ausencias = 0;
             e.ultima_ms = ahora_ms;
             return;
         }
@@ -2111,6 +2161,11 @@ impl CierresContados {
             objetivo_paciente: c.objetivo_paciente.clone(),
             cantidad: c.qty,
             ultima_ms: ahora_ms,
+            ausencias: 0,
+            compra: c
+                .comision_entrada_usdt
+                .filter(|_| c.objetivo_paciente.is_some() && c.qty > 0.0)
+                .map(|f| (c.was_long, c.entry_price, f / c.qty)),
             llena,
             dudosa: neto.is_none(),
         });
@@ -2121,15 +2176,21 @@ impl CierresContados {
         &self,
         registro: &execution_engine::order_registry::OrderRegistry,
         turno: &mut usize,
-    ) -> Option<(String, String)> {
+        ahora: u64,
+    ) -> Option<(String, String, u64)> {
         let n = self.en_curso.len();
         for _ in 0..n {
             let i = *turno % n;
             *turno = i + 1;
             let e = &self.en_curso[i];
             if let Some(id) = &e.objetivo_paciente {
-                if !e.llena && registro.get(id).is_none() {
-                    return Some((e.simbolo.clone(), id.clone()));
+                if !e.llena
+                    && e.puede_consultar(ahora)
+                    && registro
+                        .get(id)
+                        .is_none_or(|o| e.terminal(&o) && o.executed_qty > e.cantidad)
+                {
+                    return Some((e.simbolo.clone(), id.clone(), e.orden));
                 }
             }
         }
@@ -2138,21 +2199,87 @@ impl CierresContados {
 
     // Un estado terminal sólo vale si también han llegado todas sus ejecuciones.
     fn revisar_objetivos(&mut self, registro: &execution_engine::order_registry::OrderRegistry) {
-        use execution_engine::OrderStatus;
         for e in &mut self.en_curso {
             if let Some(id) = &e.objetivo_paciente {
-                e.llena |= registro.get(id).is_some_and(|o| {
-                    o.symbol == e.simbolo
-                        && o.order_id == e.orden
-                        && e.cantidad > 0.0
-                        && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
-                        && matches!(
-                            o.status,
-                            OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Filled
-                        )
-                });
+                e.llena = e.llena
+                    || registro.get(id).is_some_and(|o| {
+                        e.terminal(&o)
+                            && e.cantidad > 0.0
+                            && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
+                    });
             }
         }
+    }
+
+    // Comprobar la página entera antes de publicar nada. Una respuesta parcial se vuelve a pedir.
+    fn faltantes(
+        &self,
+        o: &execution_engine::TrackedOrder,
+        cuerpo: &str,
+    ) -> Option<Vec<execution_engine::trade_accounting::BracketClose>> {
+        use execution_engine::trade_accounting::{entrada_de_cierre, gross_pnl, BracketClose};
+        let id = &o.client_order_id;
+        let e = self
+            .en_curso
+            .iter()
+            .find(|e| e.terminal(o) && e.objetivo_paciente.as_ref() == Some(id) && !e.llena)?;
+        let filas: Vec<serde_json::Value> = serde_json::from_str(cuerpo).ok()?;
+        let mut vistos = std::collections::HashSet::new();
+        let mut cantidad = e.cantidad;
+        let mut nuevos = Vec::new();
+        for t in filas {
+            if t["symbol"] != o.symbol || t["orderId"] != o.order_id {
+                continue;
+            }
+            let n = t["id"].as_u64().filter(|&n| n != 0)?;
+            let clave = (o.symbol.clone(), o.order_id, n);
+            if !vistos.insert(n) || self.conocida(&clave, 0) {
+                continue;
+            }
+            let ms = t["time"].as_u64().filter(|&ms| ms > 0)?;
+            if t["side"] != o.side || t.get("commission").is_none() {
+                return None;
+            }
+            let largo = o.side == "SELL";
+            let f: execution_engine::Fill = serde_json::from_value(t).ok()?;
+            if f.qty <= 0.0 || f.price <= 0.0 || !matches!(o.side.as_str(), "BUY" | "SELL") {
+                return None;
+            }
+            let (precio, cargo) = if let Some((lado, px, coste)) = e.compra {
+                if lado != largo {
+                    return None;
+                }
+                (px, Some(coste * f.qty))
+            } else {
+                let hasta = execution_engine::user_data_stream::limite_entrada(id, ms);
+                entrada_de_cierre(None, &o.symbol, largo, hasta, id)
+                    .map_or((0.0, None), |a| (a.precio, a.prorrata(f.qty)))
+            };
+            cantidad += f.qty;
+            nuevos.push(BracketClose {
+                symbol: o.symbol.clone(),
+                id_orden: o.order_id,
+                id_operacion: n,
+                ts_ms: ms,
+                objetivo_paciente: Some(id.clone()),
+                was_long: largo,
+                qty: f.qty,
+                cantidad_acumulada: cantidad,
+                entry_price: precio,
+                exit_price: f.price,
+                pnl_gross: gross_pnl(largo, precio, f.price, f.qty),
+                comision_entrada_usdt: cargo,
+                comision: Some(f.commission),
+                activo_comision: f.commission_asset,
+                trigger: "TP",
+                ..Default::default()
+            });
+        }
+        if !cantidad.is_finite() || (cantidad - o.executed_qty).abs() > cantidad * 1e-12 {
+            return None;
+        }
+        nuevos.last_mut()?.orden_llena = true;
+        Some(nuevos)
     }
 
     /// El neto de las que ya acabaron y si las cerró el núcleo. Las dudosas salen sin enseñar.
@@ -2781,10 +2908,14 @@ fn record_emergency_close(
 }
 
 /// Además del contexto reciente, conservar cada par que aún pueda cerrar una posición.
-fn compact_position_journal(path: &str, abiertas: &std::collections::HashSet<(&str, bool)>) {
+fn compact_position_journal(
+    path: &str,
+    abiertas: &std::collections::HashSet<(&str, bool)>,
+    riesgos_leidos: bool,
+) {
     // PARCHE r1: drenar el escritor de fondo antes de leer, para no compactar
     // por encima de líneas aún pendientes en el canal.
-    if !drenar_diario_de_posicion() {
+    if !riesgos_leidos || !drenar_diario_de_posicion() {
         return;
     }
     const COMPACT_THRESHOLD: usize = 500;
@@ -2825,7 +2956,9 @@ fn compact_position_journal(path: &str, abiertas: &std::collections::HashSet<(&s
     // Orden por ts: el diario queda determinista y legible.
     let mut ordered: Vec<_> = latest.into_values().chain(recientes).collect();
     ordered.sort_by_key(|(ts, _)| *ts);
-    if guardar_compactado(path, &ordered, |f, linea| writeln!(f, "{linea}")).is_ok() {
+    if let Err(e) = guardar_compactado(path, &ordered, |f, linea| writeln!(f, "{linea}")) {
+        telemetry_server::telemetry_log!("[DIARIO] No se pudo compactar {path}: {e}");
+    } else {
         telemetry_server::telemetry_log!(
             "🧹 [DIARIO] compactado: {} → {} registros ({} corruptos descartados) — rotación B3.8",
             lines.len(),
@@ -2842,12 +2975,18 @@ fn guardar_compactado(
 ) -> std::io::Result<()> {
     let temporal = format!("{ruta}.tmp");
     let mut archivo = std::fs::File::create(&temporal)?;
-    for &(_, linea) in filas {
-        escribir(&mut archivo, linea)?;
-    }
-    archivo.sync_all()?;
+    let resultado = filas
+        .iter()
+        .try_for_each(|&(_, linea)| escribir(&mut archivo, linea))
+        .and_then(|()| archivo.sync_all());
     drop(archivo);
-    std::fs::rename(temporal, ruta)
+    resultado
+        .and_then(|()| std::fs::rename(&temporal, ruta))
+        .inspect_err(|_| {
+            if let Err(e) = std::fs::remove_file(&temporal) {
+                telemetry_server::telemetry_log!("[DIARIO] No se pudo retirar {temporal}: {e}");
+            }
+        })
 }
 
 // ── D110 (DEMO V2, PARCHE r1): productor del ambito de arranque y del certificado de ciclos ──
@@ -4615,6 +4754,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let consulta_arranque = Instant::now();
     let mut riesgos_arranque = Vec::new();
+    let mut riesgos_leidos = false;
     // ── F1.7 RECONCILIACIÓN AL ARRANQUE ──────────────────────────────────────
     // positionRisk (verdad del exchange) diff contra OrderRegistry (F1.5).
     // Directiva: saber SIEMPRE si hay posiciones abiertas antes de operar.
@@ -4649,6 +4789,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &report.open_positions,
                 ));
                 riesgos_arranque = report.open_positions;
+                riesgos_leidos = true;
             }
             Err(e) => {
                 telemetry_server::telemetry_log!(
@@ -4900,6 +5041,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             exec.load().client().clone(),
             exec.load().registry(),
         )
+        .con_ejecutor(exec.load_full())
         .with_sink(std::sync::Arc::new(SinkHost {
             fase: fase_cartera,
             capital: CapitalBridgeSink {
@@ -6501,7 +6643,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(filas) = &restored_positions {
             let abiertas = filas.iter().map(|p| (p.symbol.as_str(), p.is_long))
                 .chain(riesgos_arranque.iter().map(|p| (p.symbol.as_str(), p.is_long()))).collect();
-            compact_position_journal(&quantum_arena::paths::env_data_path("position_journal.jsonl"), &abiertas);
+            compact_position_journal(&quantum_arena::paths::env_data_path("position_journal.jsonl"), &abiertas, riesgos_leidos);
         }
         let positions_snapshot_ok = restored_positions.is_some();
         let restored_positions = restored_positions.unwrap_or_default();
@@ -8142,6 +8284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut cierres = Arc::new(CierresContados::default());
         let mut revision_objetivos_ms = 0;
         let (mut consulta_objetivo_ms, mut turno_objetivo) = (0, 0);
+        let (avisar_meta, avisos_meta) = std::sync::mpsc::channel::<(String, u64, bool)>();
         if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
@@ -9340,6 +9483,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // veto. (Histórico X-013: este drenaje nunca toca el plano
                 // de capital — escritor único on_capital.)
                 let mut sumados = false;
+                while let Ok((simbolo, orden, ausente)) = avisos_meta.try_recv() {
+                    if let Some(e) = Arc::make_mut(&mut cierres).en_curso.iter_mut()
+                        .find(|e| e.simbolo == simbolo && e.orden == orden && !e.llena)
+                    {
+                        let antes = e.ausencias;
+                        e.anotar_consulta(ausente, epoch_ms_host());
+                        sumados |= antes != e.ausencias;
+                    }
+                }
                 if execution_engine::trade_accounting::has_pending_bracket_closes() {
                     for bc in execution_engine::trade_accounting::drain_bracket_closes() {
                         let net_bc = match bc.checked_numeric_net_pnl() {
@@ -9404,10 +9556,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Arc::make_mut(&mut cierres).revisar_objetivos(&registro);
                         if ahora >= consulta_objetivo_ms {
                             consulta_objetivo_ms = ahora.saturating_add(30_000);
-                            if let Some((simbolo, id)) = cierres.objetivo_ausente(&registro, &mut turno_objetivo) {
+                            if let Some((simbolo, id, orden)) = cierres.objetivo_ausente(&registro, &mut turno_objetivo, ahora) {
                                 let ejecutor = Arc::clone(sesion.executor());
+                                let avisar = avisar_meta.clone();
+                                let estado = Arc::clone(&cierres);
                                 rt_handle.spawn(async move {
-                                    let _ = ejecutor.resolve_via_rest(&simbolo, &id).await;
+                                    if let Some(o) = registro.get(&id) {
+                                        let Ok(datos) = ejecutor.tratos_meta(&simbolo, orden).await else { return };
+                                        for trato in estado.faltantes(&o, &datos).unwrap_or_default() {
+                                            execution_engine::trade_accounting::record_bracket_close(trato);
+                                        }
+                                    } else if ejecutor.usa_objetivo_paciente() {
+                                        let falta = ejecutor.meta_inexistente(&simbolo, &id).await;
+                                        let _ = avisar.send((simbolo, orden, falta));
+                                    } else {
+                                        let _ = ejecutor.resolve_via_rest(&simbolo, &id).await;
+                                    }
                                 });
                             }
                         }
@@ -9691,6 +9855,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             new_exec_arc.client().clone(),
                             new_exec_arc.registry(),
                         )
+                        .con_ejecutor(Arc::clone(&new_exec_arc))
                         .with_puente(Arc::clone(&puente_cuenta))
                         .con_catalogo(Arc::clone(&catalogo_cartera))
                         .with_sink(std::sync::Arc::new(SinkHost {
@@ -10788,9 +10953,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         };
                                         // La parada anterior ya cubre esta compra durante la espera.
                                         let mut base_previa = paciente.then(|| preparar_par(1));
+                                        if let Some(id) = base_previa.as_deref() {
+                                            anotar_diario_de_posicion(&arena_clone, &reservation, &parsed_sym_str,
+                                                final_is_long, cantidad_llenada, reserve_entry_price, Some(id));
+                                        }
                                         if !revisar_alta {
                                             tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
                                         }
+                                        let (mut cantidad_stop, mut cambio_stop) = (None, false);
                                         let mut oco_success = false;
                                         let mut position_evidence_unknown = false;
                                         // I-8 (N18): los rechazos de cada intento,
@@ -10904,6 +11074,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let base_id = base_previa.clone().unwrap_or_else(|| preparar_par(retry));
                                             let proteccion = if let Some(precio) = marca {
                                                 base_previa = Some(base_id.clone());
+                                                cambio_stop |= revisar_parada(qty_bracket, qty_intent, cantidad_stop.replace(qty_bracket));
                                                 let stop = entry_executor.place_algo_leg(
                                                     &parsed_sym_str, final_is_long, "STOP_MARKET", qty_bracket, precio,
                                                     dyn_step_size, dyn_tick_size, &format!("{base_id}_SL"), true, false,
@@ -10924,9 +11095,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             match proteccion {
                                                 Ok(_) => {
                                                     oco_success = true;
-                                                    if revisar_alta && qty_bracket < qty_intent {
+                                                    if revisar_alta && (cambio_stop || qty_bracket < qty_intent) {
                                                         quantum_arena::protection_health::mark_dirty();
                                                     }
+                                                    if paciente { break; }
                                                     // B2.7 — DIARIO DE CONTEXTO: persistir qué procesos y
                                                     // predicciones seguían esta posición (directriz del
                                                     // operador: al reconectar, recuperar NO solo la posición
@@ -10992,15 +11164,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 errores_bracket.len(),
                                                 errores_bracket.last()
                                             );
-                                            anotar_diario_de_posicion(
-                                                &arena_clone,
-                                                &reservation,
-                                                &parsed_sym_str,
-                                                final_is_long,
-                                                cantidad_llenada,
-                                                reserve_entry_price,
-                                                None,
-                                            );
+                                            if !paciente {
+                                                anotar_diario_de_posicion(&arena_clone, &reservation, &parsed_sym_str,
+                                                    final_is_long, cantidad_llenada, reserve_entry_price, None);
+                                            }
                                             quantum_arena::protection_health::mark_dirty();
                                         } else if !oco_success {
                                             // X-009 (REHAB-3): protocolo de emergencia
@@ -13428,19 +13595,42 @@ mod tests {
     }
 
     #[test]
-    fn un_objetivo_parcial_cancelado_aprende_solo_lo_ejecutado() {
+    fn tres_ausencias_separadas_sacan_la_meta_sin_ensenar() {
+        let mut o = CierresContados::default();
+        let mut c = ejecucion(7, 1, 1);
+        c.objetivo_paciente = Some("wdTP_GTX_7".into());
+        o.suma(&c, Some(1.0), 1);
+        for (ms, falta) in [(1, true), (60_001, false), (90_001, true), (150_001, true)] {
+            o.en_curso[0].anotar_consulta(falta, ms);
+        }
+        let registro = execution_engine::OrderRegistry::new();
+        assert!(o.objetivo_ausente(&registro, &mut 0, 210_000).is_none());
+        assert!(o.objetivo_ausente(&registro, &mut 0, 210_001).is_some());
+        o.en_curso[0].anotar_consulta(true, 210_001);
+        assert!(o.acabadas(210_001).is_empty() && o.en_curso.is_empty());
+    }
+
+    #[test]
+    fn meta_caducada_recupera_solo_el_trato_que_falta() {
         let mut o = CierresContados::default();
         let mut c = ejecucion(7, 1, 1);
         c.objetivo_paciente = Some("wdTP_GTX_7".into());
         c.qty = 0.5;
-        o.suma(&c, Some(0.4), 1);
+        c.was_long = true;
+        c.entry_price = 100.0;
+        c.exit_price = 105.0;
+        c.pnl_gross = 2.5;
+        c.comision_entrada_usdt = Some(0.05);
+        c.comision = Some(0.05);
+        c.activo_comision = "USDT".into();
+        assert!(o.apunta(&c, c.checked_numeric_net_pnl().ok(), 1));
         let mut o: CierresContados =
             serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
         let registro = execution_engine::order_registry::OrderRegistry::new();
         let mut turno = 0;
         assert_eq!(
-            o.objetivo_ausente(&registro, &mut turno),
-            Some((c.symbol.clone(), "wdTP_GTX_7".into()))
+            o.objetivo_ausente(&registro, &mut turno, 1),
+            Some((c.symbol.clone(), "wdTP_GTX_7".into(), 7))
         );
         registro.apply_ack(
             &execution_engine::OrderAck {
@@ -13448,19 +13638,31 @@ mod tests {
                 symbol: c.symbol.clone(),
                 order_id: 7,
                 executed_qty: 0.75,
-                status: "CANCELED".into(),
+                status: "EXPIRED".into(),
+                side: "SELL".into(),
                 ..Default::default()
             },
             2,
         );
         o.revisar_objetivos(&registro);
-        assert!(o.objetivo_ausente(&registro, &mut turno).is_none());
+        assert!(o.objetivo_ausente(&registro, &mut turno, 2).is_some());
         assert!(o.acabadas(8 * 86_400_000).is_empty()); // Aún falta un trozo.
-        c.qty = 0.25;
-        c.id_operacion = 2;
-        o.suma(&c, Some(0.1), 3);
+        assert!(o.admitir(&ejecucion(8, 9, 10 * 86_400_000)));
+        let orden = registro.get("wdTP_GTX_7").unwrap();
+        assert!(o.faltantes(&orden, "[]").is_none());
+        let t = r#"{"symbol":"XUSDT","orderId":7,"id":2,"time":3,"side":"SELL","qty":"0.25","price":"105","commission":"0.025","commissionAsset":"USDT"}"#;
+        let cuerpo = format!("[{{\"symbol\":\"XUSDT\",\"orderId\":7,\"id\":1}},{t},{t}]");
+        let faltan = o.faltantes(&orden, &cuerpo).unwrap();
+        assert_eq!(faltan.len(), 1);
+        let c = &faltan[0];
+        assert_eq!((c.id_operacion, c.qty, c.pnl_gross), (2, 0.25, 1.25));
+        assert!(o.apunta(c, c.checked_numeric_net_pnl().ok(), 3));
+        assert!(!o.apunta(c, Some(1.2), 4));
         o.revisar_objetivos(&registro);
-        assert_eq!(o.acabadas(3), [(0.5, false)]);
+        let [(neto, false)] = o.acabadas(4)[..] else {
+            panic!()
+        };
+        assert!((neto - 3.6).abs() < 1e-12);
     }
 
     #[tokio::test(start_paused = true)]
@@ -13612,6 +13814,13 @@ mod tests {
         let guardado = serde_json::to_value(&vistos).unwrap();
         let mut tras_reinicio: CierresContados = serde_json::from_value(guardado).unwrap();
         assert!(!tras_reinicio.admitir(&ejecucion(7, 10, 50_000)));
+    }
+
+    #[test]
+    fn parada_duplicada_no_acredita_la_cantidad_nueva() {
+        assert!(revisar_parada(0.009, 0.009, Some(0.006)));
+        assert!(!revisar_parada(0.009, 0.009, Some(0.009)));
+        assert!(revisar_parada(0.006, 0.009, None));
     }
 
     #[test]
@@ -14908,6 +15117,16 @@ mod tests {
     }
 
     #[test]
+    fn la_entrada_paciente_se_anota_antes_de_poder_saltar_el_oco() {
+        let fuente = include_str!("god_engine.rs");
+        let (_, alta) = fuente
+            .split_once("paciente.then(|| preparar_par(1))")
+            .unwrap();
+        let (antes, _) = alta.split_once("tokio::time::sleep").unwrap();
+        assert!(antes.contains("anotar_diario_de_posicion(") && antes.contains("Some(id)"));
+    }
+
+    #[test]
     fn un_error_en_una_de_501_filas_conserva_el_diario_original() {
         use std::io::Write;
         let carpeta = DirectorioCertificado::nuevo("compactar-error");
@@ -14923,6 +15142,7 @@ mod tests {
             writeln!(f, "{linea}")
         });
         assert!(resultado.is_err());
+        assert!(!ruta.with_extension("tmp").exists());
         assert_eq!(std::fs::read_to_string(ruta).unwrap(), original);
     }
 
@@ -14932,11 +15152,13 @@ mod tests {
         let ruta = carpeta.raiz.join("diario");
         let fila = |n| format!(r#"{{"ts":{n},"sym":"X","long":true,"oco":"CONT_oco_{n}"}}"#);
         let diario = (1..=501).map(fila).collect::<Vec<_>>().join("\n");
-        std::fs::write(&ruta, diario).unwrap();
-        compact_position_journal(ruta.to_str().unwrap(), &[("X", true)].into());
+        std::fs::write(&ruta, &diario).unwrap();
+        compact_position_journal(ruta.to_str().unwrap(), &Default::default(), false);
+        assert_eq!(std::fs::read_to_string(&ruta).unwrap(), diario);
+        compact_position_journal(ruta.to_str().unwrap(), &[("X", true)].into(), true);
         let queda = std::fs::read_to_string(&ruta).unwrap();
         assert_eq!(queda.lines().next(), Some(fila(1).as_str()));
-        compact_position_journal(ruta.to_str().unwrap(), &Default::default());
+        compact_position_journal(ruta.to_str().unwrap(), &Default::default(), true);
         assert_eq!(std::fs::read_to_string(ruta).unwrap().lines().count(), 500);
     }
 

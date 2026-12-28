@@ -29,8 +29,8 @@ def pagos_de(desde, hasta, pide):
             if isinstance(tipo, bool) or not math.isfinite(float(tipo)):
                 raise ValueError("tipo de financiación incorrecto")
             # El precio con el que Binance hace esa cuenta. En los pagos viejos viene vacío
-            marca = float(fila.get("markPrice") or 0)
-            if not 0 <= marca < math.inf:
+            marca = fila.get("markPrice") or 0
+            if marca is True or not 0 <= (marca := float(marca)) < math.inf:
                 raise ValueError("precio de marca incorrecto")
             pago = float(tipo), marca or None
             # Por el dividendo de una acción hay un segundo pago en el mismo instante, con otro rateType: se suman
@@ -53,7 +53,10 @@ def pagos_de(desde, hasta, pide):
     for (nombre, ms, _), (tipo, marca) in pagos.items():
         filas = por_contrato.setdefault(nombre, [])
         if filas and filas[-1][0] == ms - desde:
-            filas[-1][1:] = filas[-1][1] + tipo, filas[-1][2] or marca
+            antes = filas[-1][2] or marca
+            if marca and marca != antes:
+                raise ValueError(f"dos precios de marca de {nombre} a las {ms}")
+            filas[-1][1:] = filas[-1][1] + tipo, antes
         else:
             filas.append([ms - desde, tipo, marca])
     return por_contrato

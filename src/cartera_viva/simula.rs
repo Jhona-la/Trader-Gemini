@@ -180,6 +180,8 @@ struct Estado {
     posiciones: Vec<(f64, f64)>,
     marcas: Vec<f64>,
     ordenes: BTreeMap<u64, Orden>,
+    /// Las que pueden seguir vivas. En una noche se ponen veinte mil, y en cada segundo sólo importan éstas.
+    vivas: BTreeSet<u64>,
     segundo: u64,
     ms: u64,
     cola: Option<Cola>,
@@ -615,6 +617,7 @@ impl Grabada {
                 posiciones: vec![(0.0, 0.0); monedas.len()],
                 marcas: vec![f64::NAN; monedas.len()],
                 ordenes: BTreeMap::new(),
+                vivas: BTreeSet::new(),
                 segundo: t0 / 1000,
                 ms: t0 / 1000 * 1000,
                 cola: con_cola.then(|| Cola::nueva(propias)),
@@ -761,8 +764,11 @@ impl Grabada {
                 let (t, u) = (t.as_chunks::<4>().0, (e.segundo % 3600) as f32);
                 &t[t.partition_point(|x| x[0] < u)..t.partition_point(|x| x[0] <= u)]
             });
-            let llegan: Vec<(u64, f64)> = (e.ordenes.iter_mut())
-                .filter(|(_, o)| {
+            let ordenes = &mut e.ordenes;
+            e.vivas.retain(|id| ordenes[id].viva);
+            let llegan: Vec<(u64, f64)> = (e.vivas.iter())
+                .filter_map(|id| {
+                    let o = ordenes.get_mut(id)?;
                     let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
                     let alcanza = |p: f64| match (o.lado, n) {
                         (Lado::Compra, 3) => v(1) <= p * (1.0 + 1e-7),
@@ -772,9 +778,9 @@ impl Grabada {
                     };
                     // Lo operado en el segundo en que llegó pudo ser antes de que llegara
                     let estaba = n == 3 || e.segundo > o.desde + 1;
-                    o.viva && estaba && o.precio.is_some_and(alcanza)
-                })
-                .map(|(id, o)| {
+                    if !estaba || !o.precio.is_some_and(alcanza) {
+                        return None;
+                    }
                     let k = if o.lado == Lado::Compra { 5 } else { 6 };
                     let cuanto = self.parte.map_or(f64::INFINITY, |parte| {
                         let lote = paso_de(
@@ -799,7 +805,7 @@ impl Grabada {
                         let suyo = suyo - o.gasta_ajeno(unidades(suyo.max(0.0))) as f64 / 1e8;
                         ((suyo / lote).floor() * lote).max(0.0)
                     });
-                    (*id, cuanto)
+                    Some((*id, cuanto))
                 })
                 .collect();
             for (id, cuanto) in llegan.into_iter().filter(|l| l.1 > 0.0) {
@@ -1059,6 +1065,7 @@ impl Grabada {
             };
             e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
             assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
+            e.vivas.insert(p.id);
             e.llena(p.id, cantidad, Some((compra + venta) * 0.5), 0.0);
             return Ok(Respuesta::Parte {
                 llenado: cantidad,
@@ -1160,6 +1167,7 @@ impl Grabada {
         }
         e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
         assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
+        e.vivas.insert(p.id);
         if precio.is_none() {
             let [_, cruza] = e.pb[i];
             let contra = if lado == Lado::Compra { venta } else { compra };
@@ -1426,7 +1434,7 @@ impl Bolsa for Grabada {
     async fn abiertas(&self) -> Resultado<Abiertas> {
         self.contesta(2 << 60)?;
         let e = self.al_dia();
-        let vivas = e.ordenes.iter().filter(|(_, o)| o.viva);
+        let vivas = (e.vivas.iter().map(|id| (id, &e.ordenes[id]))).filter(|(_, o)| o.viva);
         Ok(vivas
             .map(|(id, o)| (*id, self.monedas[o.moneda].clone()))
             .collect())
@@ -1520,6 +1528,10 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
                 .ok()
                 .map(|x| x.parse().unwrap()),
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
+            quita_semana: lista(
+                &std::env::var("TG_CARTERA_BOLSA_SEMANA_QUITA").unwrap_or_default(),
+            )
+            .unwrap(),
             resultados: resultados(
                 lee("TG_CARTERA_BOLSA_RESULTADOS"),
                 lee("TG_CARTERA_BOLSA_RESULTADOS_SHA256"),
@@ -1655,6 +1667,7 @@ pub(super) mod pruebas_cola {
                 posiciones: vec![(0.0, 0.0)],
                 marcas: vec![100.0],
                 ordenes: BTreeMap::new(),
+                vivas: BTreeSet::new(),
                 segundo: 0,
                 hora: 0,
                 ms: 0,
@@ -2352,6 +2365,7 @@ mod pruebas_movimiento {
                 posiciones: vec![(0.35, 99.0)],
                 marcas: vec![100.0],
                 ordenes: BTreeMap::from([(7, orden)]),
+                vivas: BTreeSet::from([7]),
                 segundo: 10,
                 ms: 10_000,
                 cola: None,

@@ -194,6 +194,8 @@ pub(super) struct Ajustes {
     pub(super) contratos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
+    /// Los que con la bolsa abierta no pagan, según lo que dejaron las noches anteriores. PREREGISTRO_LOS_QUE_NO_PAGAN.md.
+    pub(super) quita_semana: BTreeSet<String>,
     /// Cuándo da resultados la empresa de cada contrato, y cuándo abre su bolsa si es de Asia.
     pub(super) resultados: Option<Arc<Resultados>>,
     /// Lo que se espera que hagan las de Asia al abrir su bolsa.
@@ -271,6 +273,7 @@ impl Default for Ajustes {
             delante: false,
             contratos: None,
             quita: BTreeSet::new(),
+            quita_semana: BTreeSet::new(),
             resultados: None,
             aperturas: None,
             familias: None,
@@ -529,6 +532,14 @@ impl Vivo {
                         if a.mira(s, ahora, nota, minutero) {
                             abiertas.insert(s.as_str());
                         }
+                    }
+                }
+                // En los que entre semana no pagan ni se abre ni se completa, salvo cuando abre su bolsa, que es otra regla
+                let abre = |s| (self.ajustes.aperturas.as_ref()).is_some_and(|a| a.abre(s, ahora));
+                for (s, llega) in self.nombres.iter().zip(&mut llega) {
+                    if self.abierta() && self.ajustes.quita_semana.contains(s) && !abre(s) {
+                        *llega = false;
+                        abiertas.insert(s.as_str());
                     }
                 }
                 #[cfg(test)]
@@ -1288,6 +1299,7 @@ pub(super) mod pruebas {
         delante: false,
         contratos: None,
         quita: BTreeSet::new(),
+        quita_semana: BTreeSet::new(),
         resultados: None,
         aperturas: None,
         familias: None,
@@ -1497,6 +1509,14 @@ pub(super) mod pruebas {
         .await;
         let sin_el = sin_el.unwrap().pesos;
         assert!(o.pesos.contains_key("C05USDT") && !sin_el.contains_key("C05USDT"));
+        // Lo de entre semana aquí no cuenta
+        let ajustes = Ajustes {
+            quita_semana: BTreeSet::from(["C05USDT".into()]),
+            ..SIEMPRE
+        };
+        let mut otra = Memoria::default();
+        let igual = calcular(&b, &reglas, hora(&b), &ajustes, &nada, &mut otra).await;
+        assert_eq!(igual.unwrap().pesos, o.pesos);
         b.pedidas.lock().unwrap().clear();
         // Si ya se lleva, sigue contando
         let suyo = Cuenta {

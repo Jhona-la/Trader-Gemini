@@ -330,11 +330,12 @@ impl Minutero {
             return;
         }
         let hasta = regla::minutos(ahora) - CERCA;
+        let antes = self.viejos.take().map(|(_, v)| v);
         let suyos = |i: usize| {
             let [precio, indice] = &self.filas.get(&nombres[i])?.minutos;
             Some([precio.get(..hasta)?, indice.get(..hasta)?])
         };
-        self.viejos = dia.viejos(suyos).map(|v| (minuto, v));
+        self.viejos = dia.viejos(suyos, antes).map(|v| (minuto, v));
     }
 
     /// Lo que se ha movido un contrato, en logaritmos, desde el minuto que empieza en `desde` hasta el que acaba en `hasta`.
@@ -521,6 +522,12 @@ impl Aperturas {
                 (t < ayer && t >= HORA_MS && a.coincide(abre, desde, hasta)).then_some((s, t))
             })
         })
+    }
+
+    /// Si ahora se le mira porque abre o acaba de abrir su bolsa.
+    pub(super) fn abre(&self, s: &str, ahora: u64) -> bool {
+        let suya = |a: &Apertura| a.sesiones.iter().any(|s| a.coincide(s.1, ahora, ahora));
+        self.0.get(s).is_some_and(suya)
     }
 
     /// Cuántos contratos, y hasta cuándo se sabe.
@@ -1471,6 +1478,68 @@ mod pruebas {
         let pedidos = b.han_pedido();
         assert_eq!(pedidos.len(), TODOS * 2);
         assert!(pedidos.iter().all(|(_, n, _)| *n == 59), "{pedidos:?}");
+    }
+
+    /// El caso que debe fallar: el tres tiene la nota más alta del día, pero ahí no se gana, y se compra igual: porque se llevaba
+    /// al empezar la hora y se cerró, o porque su bolsa se mira más tarde. Lo que se lleva sigue, sin completarlo. Los demás se
+    /// abren, y el tres sigue contando para saber lo que hacen.
+    #[tokio::test]
+    async fn entre_semana_no_se_abre_en_los_que_no_pagan() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        let b = Feria::nueva(T + 300);
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let al_abrir = |abre: u64| {
+            let v = json!({ &tres: {
+                "propio": 2.0, "antes": 120, "sesiones": [[T - 9 * HORA_MS, abre]]
+            } });
+            Aperturas::lee(v.to_string().as_bytes()).map(Arc::new)
+        };
+        let con = |lleva: f64| {
+            let mut cuenta = de_sobra();
+            if lleva != 0.0 {
+                cuenta.posiciones.insert(tres.clone(), lleva);
+            }
+            cuenta
+        };
+        for (quita, aperturas, llevaba, lleva, se_abre) in [
+            (false, None, 0.0, 0.0, true),
+            (true, None, 0.0, 0.0, false),
+            (true, None, 1.0, 1.0, false),
+            (true, None, -1.0, -1.0, false),
+            (true, None, 1.0, 0.0, false),
+            (true, al_abrir(T + HORA_MS), 0.0, 0.0, true),
+            (true, al_abrir(T + 5 * HORA_MS / 2), 0.0, 0.0, false),
+            (true, al_abrir(T + 9 * HORA_MS), 0.0, 0.0, false),
+        ] {
+            let caso = format!("{quita} {aperturas:?} {llevaba} {lleva}");
+            let ajustes = Ajustes {
+                quita_semana: quita.then(|| tres.clone()).into_iter().collect(),
+                aperturas,
+                ..con_semana()
+            };
+            let mut memoria = Memoria::default();
+            b.ahora.store(T + 300, Ordering::Relaxed);
+            b.salta.store(u64::MAX, Ordering::Relaxed);
+            let antes = con(llevaba);
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &antes, &mut memoria).await;
+            let mut o = o.unwrap();
+            b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
+            b.pasa(1);
+            let mirada = Mirada::pide(&b, true).await.unwrap();
+            o.al_minuto(&mirada, b.ahora(), &con(lleva), &reglas, &mut memoria);
+            let (peso, precio) = o.pesos[&tres];
+            // Lo que va a favor se queda como está, y lo que va en contra sale
+            let espera = match se_abre {
+                true => 0.05,
+                false => lleva.max(0.0) * precio / 1e5,
+            };
+            assert!((peso.abs() - espera).abs() < 1e-12, "{caso}: {peso}");
+            assert!(o.pesos[&cuatro].0 < 0.0, "{caso}");
+            let cerrada::Regla::Abierta(dia, _) = &o.vivo.as_ref().unwrap().regla else {
+                panic!("la bolsa está abierta");
+            };
+            assert_eq!(dia.saltos().len(), TODOS, "{caso}");
+        }
     }
 
     /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual. Cuando
