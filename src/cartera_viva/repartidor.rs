@@ -24,6 +24,12 @@ fn vale_parte([de, menos, mas]: Parte) -> bool {
     (0.0..=1.0).contains(&de) && 10.0 <= menos && menos <= mas && mas.is_finite()
 }
 
+/// Un trozo de ese dinero, o de lo menos que da para una orden: diez dólares, y dos lotes, que por uno solo no se toca lo que se
+/// lleva. Más pequeño no se mandaría nunca y lo que ya no se quiere se quedaría dentro.
+fn da(trozo: f64, lote: f64) -> f64 {
+    trozo.max(10.0).max(2.0 * lote)
+}
+
 /// De lo que se lleva, `hay`, y a lo que hay que llegar, a cuánto se llega en esta decisión si se suelta un `trozo` cada vez. Todo,
 /// en partes del total. El último trozo se lleva lo que quede si no da para otro.
 fn a_trozos(peso: f64, hay: f64, trozo: Option<f64>) -> f64 {
@@ -160,9 +166,21 @@ impl Manda {
         (self.tope().into_iter().chain(self.partes(cuenta))).reduce(f64::min)
     }
 
-    pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64) -> f64 {
-        let trozo = self.partes(cuenta).map(|x| x * self.suelta / total);
-        a_trozos(peso, hay, trozo)
+    /// Lo que se suelta de una vez, en dólares, si lo que ya no se quiere se suelta por partes.
+    fn trozo(&self, cuenta: f64) -> Option<f64> {
+        let trozo = self.partes(cuenta).map(|x| x * self.suelta);
+        trozo.filter(|x| *x > 0.0)
+    }
+
+    /// Como [`Cierra::orden`].
+    pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
+        let trozo = self.trozo(cuenta).map(|x| 2.0 * x);
+        (self.una_vez(cuenta).into_iter().chain(trozo)).reduce(f64::min)
+    }
+
+    /// `lote`, lo que vale uno de ese contrato, en dólares.
+    pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64, lote: f64) -> f64 {
+        a_trozos(peso, hay, self.trozo(cuenta).map(|x| da(x, lote) / total))
     }
 }
 
@@ -235,8 +253,8 @@ impl Cierra {
             .reduce(f64::min)
     }
 
-    pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64) -> f64 {
-        let trozo = self.sale.map(|x| de_la_cuenta(x, cuenta) / total);
+    pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64, lote: f64) -> f64 {
+        let trozo = self.sale.map(|x| da(de_la_cuenta(x, cuenta), lote) / total);
         a_trozos(peso, hay, trozo)
     }
 }
@@ -533,7 +551,8 @@ mod pruebas {
             None
         );
         assert!(
-            (c.a_trozos(0.0, -0.2, 20_000.0, 140_000.0) + 0.2 - 600.0 / 140_000.0).abs() < 1e-12
+            (c.a_trozos(0.0, -0.2, 20_000.0, 140_000.0, 1.0) + 0.2 - 600.0 / 140_000.0).abs()
+                < 1e-12
         );
         // Lo que dice el programa al operar se vuelve a leer igual
         assert_eq!(Cierra::lee(&json!(c).to_string()), Some(c));
@@ -577,11 +596,16 @@ mod pruebas {
             (0.8, 0.6, 0.8),
             (0.4, 0.0, 0.4),
         ] {
-            let va = m.a_trozos(peso, hay, 1_000.0, 1_000.0);
+            let va = m.a_trozos(peso, hay, 1_000.0, 1_000.0, 1.0);
             assert!((va - queda).abs() < 1e-12, "{peso} {hay}: {va}");
         }
-        assert!(m.a_trozos(f64::NAN, 0.6, 1_000.0, 1_000.0).is_nan());
+        // Con lotes de cien dólares, dos. Con los de trescientos no da para dos veces, y sale entero
+        for (lote, queda) in [(f64::NAN, 0.48), (100.0, 0.4), (300.0, 0.0)] {
+            let va = m.a_trozos(0.0, 0.6, 1_000.0, 1_000.0, lote);
+            assert!((va - queda).abs() < 1e-12, "{lote}: {va}");
+        }
+        assert!(m.a_trozos(f64::NAN, 0.6, 1_000.0, 1_000.0, 1.0).is_nan());
         let entero = Manda { suelta: 0.0, ..m };
-        assert_eq!(entero.a_trozos(0.0, 0.6, 1_000.0, 1_000.0), 0.0);
+        assert_eq!(entero.a_trozos(0.0, 0.6, 1_000.0, 1_000.0, 1.0), 0.0);
     }
 }

@@ -2903,6 +2903,38 @@ mod pruebas {
         }
     }
 
+    /// El caso que debe fallar: un trozo que no llega a la orden más pequeña, o que es un solo lote, no se manda nunca, y lo que ya
+    /// no se quiere se queda dentro.
+    #[tokio::test]
+    async fn entre_semana_un_trozo_siempre_da_para_una_orden() {
+        let ajustes = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            ..con_regla(json!({"parte": [0, 60, 60], "suelta": 0.2}))
+        };
+        for (lote, trozo) in [(0.01, 12.0), (0.25, 50.0)] {
+            let (o, mirada, ahora, mut memoria, mut reglas) = al_minuto(&ajustes).await;
+            let (s, v) = (nombre(3), o.vivo.as_ref().unwrap());
+            let precio = mirada.precios[&s];
+            let f = Filtro::new(0.01, lote, 5.0);
+            reglas.get_mut(&s).unwrap().limite = f;
+            // Vendidos, y hay que comprar. Todo, en contratos
+            let mut lleva = -3.0;
+            let mut veces = 0;
+            while lleva < 0.0 {
+                let c = con_uno(1_000.0, &s, lleva * precio, &mirada);
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let toca = q.unwrap().pesos[&s].0 * 14_000.0;
+                let orden = cerrada::minima(14_000.0, v.orden(1_000.0));
+                let va = cerrada::meta(f, lleva, toca, precio, true, orden);
+                assert!(va > lleva, "{lote}: se queda en {lleva}");
+                assert!(va > -1e-9 || ((va - lleva) * precio - trozo).abs() < 0.02 * precio);
+                (lleva, veces) = (va, veces + 1);
+            }
+            assert!(veces > 4, "{lote}: {veces}");
+        }
+    }
+
     /// El caso que debe fallar: que se coja sin esperar lo que no promete bastante, lo que ya no hace falta o lo que la regla no
     /// pide, o que un minuto sin precios se siga cogiendo lo de antes.
     #[tokio::test]

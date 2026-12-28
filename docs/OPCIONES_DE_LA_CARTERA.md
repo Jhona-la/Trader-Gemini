@@ -85,12 +85,12 @@ archivo cada noche tenga que seguir haciéndolo.
 |---|---|---|---|
 | desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
 | veces | Lo que se pone entre todos, en veces la cuenta. Nunca más que lo que digan las opciones | Lo de las opciones | De 1 a 20 |
-| en_uno | Lo más que se pone en un contrato, en partes de la cuenta | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 2 |
+| en_uno | Lo más que se pone en un contrato, en partes de la cuenta. Lo que ya se lleva no se recorta al pasar a una regla con menos, y lo mismo con `pierde` y `dolares` | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 2 |
 | pierde | La parte de la cuenta que se puede llevar su peor salto | TG_CARTERA_BOLSA_PIERDE | De 0,01 a 0,5 |
 | dolares | Lo más que se pone en un contrato, en dólares | Sin tope | 10 o más |
 | suyo | De lo que se negocia de un contrato al día, la parte que se lleva como mucho | 0,002 | De 0,0005 a 0,05 |
 | parte | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
-| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere | Entero | 0, o de 0,2 a 20 con `parte` |
+| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere. Cada trozo es de diez dólares o de dos lotes como poco | Entero | 0, o de 0,2 a 20 con `parte` |
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
 | antes | Minutos antes de que abra Nueva York en que ya no se entra | 30 | De 30 a 570 |
