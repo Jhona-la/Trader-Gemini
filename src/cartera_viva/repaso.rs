@@ -1,8 +1,8 @@
 //! Un cierre de la bolsa que ya pasó, vuelto a operar con la regla del programa y con todo lo que se negoció de verdad.
 //!
 //! Dice lo que tenía que haber ganado, y con eso se decide cuánto poner en el siguiente. Se decide cada quince segundos y la
-//! orden espera al mejor precio del libro. Se llena sólo si alguien opera más allá de ese precio, y nunca más de la décima
-//! parte de lo que se negoció hasta él: delante había otras. No habla con nadie ni toca ninguna cuenta.
+//! orden espera al mejor precio del libro, detrás de todas las que suele haber. Se llena con lo que se negocia a ese precio cuando
+//! le llega el turno, y con todo lo que lo pasa de largo. No habla con nadie ni toca ninguna cuenta.
 use super::abierta::Mirada;
 use super::cerrada::{
     catalogo, meta, vuelve_antes, Ajustes, Memoria, Quieren, Regla, Vivo, VISTOS_MS,
@@ -21,7 +21,11 @@ const TARDA_MS: u64 = 1_000;
 /// Al volver la bolsa se sale esperando en el libro durante una hora. Lo que quede entonces se cruza, y eso se paga.
 const SALE_MS: u64 = HORA_MS;
 const CRUZAR: f64 = 3.6e-4;
-const NOS_TOCA: f64 = 0.1;
+/// Lo que suele haber en el mejor precio de un contrato, en dólares: esto, por lo que mueve en una hora elevado a dos tercios. Sale
+/// de los libros de 195 contratos, grabados el 27 y el 28 de diciembre de 2026. Es el doble de lo que hay: así las órdenes que se
+/// llenan ganan lo que con la cola de verdad o algo menos, y se llenan menos. El 1 de diciembre, que no se usó para sacarlo, igual.
+/// PALANCA_QUE_SALE_SOLA_20261228.md.
+const COLA: f64 = 0.226;
 /// La palanca que deja Binance en casi todos, y la parte de lo puesto que tiene que haber siempre en la cuenta. Es lo que se
 /// supone si no se dice otra cosa: [`Cierre::con_tramos`].
 const PALANCA: (u8, f64) = (10, 0.05);
@@ -195,6 +199,14 @@ impl Contrato {
         [cierre, dinero]
     }
 
+    /// Lo que suele tener delante una orden recién puesta, en dólares, según lo que se movió en la semana de antes.
+    fn cola(&self) -> f64 {
+        let dinero = &self.velas[1];
+        let semana = &dinero[dinero.len() - 168..];
+        let suma: f64 = semana.iter().filter(|x| x.is_finite()).sum();
+        COLA * (suma / semana.len() as f64).powf(2.0 / 3.0)
+    }
+
     /// El salto de precio más pequeño que se vio.
     fn escalon(&self) -> f64 {
         let saltos = self.tratos.windows(2).map(|w| w[1][1].abs_diff(w[0][1]));
@@ -245,9 +257,10 @@ struct Paso {
     /// llegar, que es a lo que se puede cruzar.
     libro: [f64; 2],
     rechaza: [bool; 2],
-    /// Dólares negociados a ese precio o más allá, mientras espera: hasta la última operación que lo pasa de largo, y todos.
-    pasa: [f32; 2],
-    toca: [f32; 2],
+    /// Dólares negociados mientras espera: los que vinieron a buscar justo ese precio, y los que lo pasaron de largo o llegaron
+    /// hasta él desde el otro lado.
+    justo: [f32; 2],
+    mas_alla: [f32; 2],
 }
 
 impl Paso {
@@ -257,19 +270,20 @@ impl Paso {
             ultimo,
             libro: [0, 1].map(|l| if rechaza[l] { hay[l] } else { ve[l] }),
             rechaza,
-            pasa: [0.0; 2],
-            toca: [0.0; 2],
+            justo: [0.0; 2],
+            mas_alla: [0.0; 2],
         }
     }
 
     fn pasa_por(&mut self, t: &Trato, escalon: f64) {
         for (lado, signo) in [(0, 1.0), (1, -1.0)] {
-            let mas_alla = (self.libro[lado] - t.precio) * signo;
-            if mas_alla > -0.5 * escalon {
-                self.toca[lado] += t.dolares;
-            }
-            if mas_alla > 0.5 * escalon {
-                self.pasa[lado] = self.toca[lado];
+            let mas_alla = (self.libro[lado] - t.precio) * signo / escalon;
+            // A por el que compra viene el que cruza vendiendo
+            let viene = t.vende == (lado == 0);
+            if mas_alla > 0.5 || mas_alla > -0.5 && !viene {
+                self.mas_alla[lado] += t.dolares;
+            } else if mas_alla > -0.5 {
+                self.justo[lado] += t.dolares;
             }
         }
     }
@@ -283,25 +297,53 @@ struct Orden {
     precio: f64,
     /// Lo que falta por llenar.
     falta: f64,
-    /// Lo negociado desde que se puso que le toca a ella, en dólares.
+    /// Lo que tiene delante a su precio, en dólares.
+    delante: f64,
+    /// Lo que ha llegado hasta ella y no daba para un lote, en dólares.
     le_toca: f64,
 }
 
 impl Orden {
+    /// La que queda puesta. Si es la de antes y no pide más, sigue en su sitio. Si no, se pone detrás de toda la `cola`.
+    fn pon(
+        antes: Option<Self>,
+        (lado, precio, falta): (usize, f64, f64),
+        cola: f64,
+        lote: f64,
+    ) -> Self {
+        let medio = 0.5 * lote;
+        let suya = antes
+            .filter(|o| (o.lado, o.precio) == (lado, precio))
+            .filter(|o| o.falta > medio && falta < o.falta + medio);
+        let (delante, le_toca) = suya.map_or((cola, 0.0), |o| (o.delante, o.le_toca));
+        Self {
+            lado,
+            precio,
+            falta,
+            delante,
+            le_toca,
+        }
+    }
+
     /// Lo que se le llena en un paso, con su signo.
     fn espera(&mut self, p: &Paso, lote: f64) -> f64 {
-        let nuestro = |x: f32| NOS_TOCA * f64::from(x);
-        let mut llena = 0.0;
-        if p.pasa[self.lado] > 0.0 {
-            let cabe = (self.le_toca + nuestro(p.pasa[self.lado])) / self.precio;
-            llena = if cabe >= self.falta {
-                self.falta
-            } else {
-                (cabe / lote + 1e-9).floor() * lote
-            };
-        }
+        let [justo, mas_alla] = [p.justo, p.mas_alla].map(|x| f64::from(x[self.lado]));
+        let antes = self.delante.min(justo);
+        // Si alguien pasó de largo, delante no quedaba nadie
+        self.delante = if mas_alla > 0.0 {
+            0.0
+        } else {
+            self.delante - antes
+        };
+        self.le_toca += justo - antes + mas_alla;
+        let cabe = self.le_toca / self.precio;
+        let llena = if cabe >= self.falta {
+            self.falta
+        } else {
+            (cabe / lote + 1e-9).floor() * lote
+        };
         self.falta -= llena;
-        self.le_toca += nuestro(p.toca[self.lado]) - llena * self.precio;
+        self.le_toca -= llena * self.precio;
         if self.lado == 0 {
             llena
         } else {
@@ -329,8 +371,8 @@ impl Pago {
     fn antes(c: &Contrato, mut p: Paso, cae: f64, escalon: f64, ms: u64) -> Paso {
         let inicio = Self::paso(ms) as u64 * CADA_MS;
         let desde = c.tratos.partition_point(|t| u64::from(t[0]) < inicio);
-        p.pasa = [0.0; 2];
-        p.toca = [0.0; 2];
+        p.justo = [0.0; 2];
+        p.mas_alla = [0.0; 2];
         for t in c.tratos(cae).skip(desde).take_while(|t| t.ms < ms) {
             p.ultimo = t.precio;
             if t.ms >= inicio + TARDA_MS {
@@ -746,6 +788,7 @@ impl<'a> Visto<'a> {
         let suyos: Vec<_> = (self.cuentan.iter().enumerate())
             .filter_map(|(j, i)| Some((j, *i, todos[*i].filtro?)))
             .collect();
+        let colas: Vec<_> = todos.iter().map(Contrato::cola).collect();
         let mut lleva = self.cierre.cuenta.clone();
         let mut precios = vec![f64::NAN; todos.len()];
         let mut tiene: Vec<f64> = vec![0.0; todos.len()];
@@ -839,14 +882,9 @@ impl<'a> Visto<'a> {
                 let precio = libro[lado];
                 let hay = precio.is_finite() && !rechaza[lado];
                 let vale = falta.abs() > 0.5 * filtro.step_size && hay;
-                // Si no cambia de precio, sigue en su sitio de la cola
-                let sigue = (ordenes[*i].take()).filter(|o| (o.lado, o.precio) == (lado, precio));
-                ordenes[*i] = vale.then(|| Orden {
-                    lado,
-                    precio,
-                    falta: falta.abs(),
-                    le_toca: sigue.map_or(0.0, |o| o.le_toca),
-                });
+                let (antes, lote) = (ordenes[*i].take(), filtro.step_size);
+                ordenes[*i] =
+                    vale.then(|| Orden::pon(antes, (lado, precio, falta.abs()), colas[*i], lote));
             }
         }
         for (j, i, _) in suyos.iter().filter(|(_, i, _)| tiene[*i] != 0.0) {
@@ -1176,47 +1214,101 @@ mod pruebas {
         assert_eq!(sube[1], ([103.0, 104.0], vale));
     }
 
+    /// El caso que debe fallar: que se llene antes de que le llegue el turno, o que haya que pasarla de largo para llenarla.
     #[test]
-    fn una_orden_solo_se_llena_si_la_pasan_de_largo_y_en_su_parte() {
-        let vende = |ms: u32, precio: u32, dolares: f32| [ms, precio, (-dolares).to_bits()];
+    fn una_orden_espera_su_turno_en_la_cola() {
+        let trato = |ms: u32, precio: u32, dolares: f32| [ms, precio, dolares.to_bits()];
+        // De lo que se movió sólo cuenta la última semana: antes de lo que trae el archivo no se sabe nada
+        let mut dinero = vec![1e6; HORAS];
+        dinero[..HORAS - 168].fill(9e6);
+        dinero[..HORAS - DE_ANTES].fill(f64::NAN);
         let c = Contrato {
             nombre: "UNO".into(),
             filtro: None,
             vuelve_antes: None,
-            velas: [vec![100.0; HORAS], vec![1e6; HORAS]],
+            velas: [vec![100.0; HORAS], dinero],
             decimales: 100.0,
-            // Lo que se ve al decidir. Antes de que llegue la orden; al mismo precio, que no la llena; por debajo; al mismo
-            // precio, sin contar; y luego
+            // Lo que se ve al decidir. Antes de que llegue la orden; al mismo precio; uno que compra arriba, que no va con ella; al
+            // mismo precio, cuando ya se decide otra vez; dos por debajo; y uno que compra ahí abajo
             tratos: vec![
-                vende(14_000, 10_000, 1.0),
-                vende(15_500, 10_000, 9e9),
-                vende(20_000, 10_000, 1_000.0),
-                vende(29_000, 9_999, 2_040.0),
-                vende(29_500, 10_000, 500.0),
-                vende(30_500, 10_000, 100.0),
-                vende(44_000, 9_998, 1e9),
+                trato(14_000, 10_000, -1.0),
+                trato(15_500, 10_000, -9e9),
+                trato(20_000, 10_000, -2_000.0),
+                trato(21_000, 10_001, 5e6),
+                trato(30_500, 10_000, -500.0),
+                trato(40_000, 9_999, -1_000.0),
+                trato(45_500, 9_999, -40.0),
+                trato(70_000, 9_999, 300.0),
             ],
         };
-        let pasos: Vec<_> = c.pasos(0.0).skip(1).take(3).collect();
+        // Un millón a la hora: suele haber unos dos mil doscientos dólares
+        assert!((c.cola() - 2_260.0).abs() < 1.0, "{}", c.cola());
+        let pasos: Vec<_> = c.pasos(0.0).skip(1).take(4).collect();
         assert_eq!((pasos[0].ultimo, pasos[0].libro), (100.0, [100.0, 100.01]));
-        assert_eq!(
-            (pasos[0].toca, pasos[0].pasa),
-            ([3_640.0, 0.0], [3_040.0, 0.0])
-        );
-        // Lo de medio segundo después de volver a decidir todavía le llega: la siguiente no está puesta hasta un segundo después
-        let pon = |lado, falta| Orden {
-            lado,
-            precio: 100.0,
-            falta,
-            le_toca: 0.0,
+        assert_eq!(pasos[0].justo, [2_500.0, 5e6]);
+        assert_eq!(pasos[0].mas_alla, [0.0, 0.0]);
+        // Las siguientes ya se deciden con otro precio: aquí se mira sólo lo que le pasa a la que está a cien
+        let de = |justo: f32, mas_alla: f32| Paso {
+            justo: [justo, 0.0],
+            mas_alla: [mas_alla, 0.0],
+            ..pasos[0]
         };
-        let mut compra = pon(0, 10.0);
-        // Una décima parte de 3.040 dólares, en lotes de una centésima
-        assert!((compra.espera(&pasos[0], 0.01) - 3.04).abs() < 1e-9);
-        assert!((compra.falta - 6.96).abs() < 1e-9 && (compra.le_toca - 60.0).abs() < 1e-3);
-        assert_eq!(compra.espera(&pasos[1], 0.01), 6.96);
-        assert_eq!(pon(1, 10.0).espera(&pasos[1], 0.01), 0.0);
-        assert_eq!((pasos[1].ultimo, pasos[2].ultimo), (100.0, 99.98));
+        let nueva = |falta| Orden::pon(None, (0, 100.0, falta), 2_260.0, 0.01);
+        // Primero los de delante, y lo que sobra, en lotes de una centésima
+        let mut compra = nueva(10.0);
+        assert_eq!(compra.espera(&de(2_000.0, 0.0), 0.01), 0.0);
+        assert_eq!(compra.delante, 260.0);
+        assert!((compra.espera(&de(500.5, 0.0), 0.01) - 2.4).abs() < 1e-9);
+        assert!((compra.falta - 7.6).abs() < 1e-9 && (compra.le_toca - 0.5).abs() < 1e-9);
+        assert!((compra.espera(&de(0.5, 0.0), 0.01) - 0.01).abs() < 1e-9);
+        // Al que la pasa de largo le salía mejor ella: le toca entera, y la cola ya no está
+        let mut compra = nueva(30.0);
+        assert!((compra.espera(&de(1_000.0, 1_040.0), 0.01) - 10.4).abs() < 1e-9);
+        assert_eq!(compra.delante, 0.0);
+        assert!((compra.espera(&de(5_000.0, 0.0), 0.01) - 19.6).abs() < 1e-9);
+        // El que vende no tiene nada que ver con lo que se vende
+        let mut venta = Orden::pon(None, (1, 100.01, 10.0), 2_260.0, 0.01);
+        assert_eq!(venta.espera(&de(9e9, 9e9), 0.01), 0.0);
+        assert_eq!(venta.espera(&pasos[0], 0.01), -10.0);
+        // La que está a cien ve pasar de largo a los dos de abajo. Y si alguien compra al precio de la que compra, es que el otro lado
+        // ha llegado hasta ella: también le toca
+        assert_eq!((pasos[1].libro[0], pasos[2].libro[0]), (100.0, 99.99));
+        assert_eq!(
+            (pasos[1].justo, pasos[1].mas_alla),
+            ([0.0; 2], [1_040.0, 0.0])
+        );
+        assert_eq!(pasos[3].libro, [99.99, 100.01]);
+        assert_eq!(
+            (pasos[3].justo, pasos[3].mas_alla),
+            ([0.0; 2], [300.0, 0.0])
+        );
+    }
+
+    /// El caso que debe fallar: que al pedir más, o al volver a pedir, se conserve el sitio.
+    #[test]
+    fn la_orden_que_pide_mas_vuelve_al_final_de_la_cola() {
+        let a_medias = Orden {
+            lado: 0,
+            precio: 100.0,
+            falta: 5.0,
+            delante: 40.0,
+            le_toca: 0.5,
+        };
+        let pon = |antes: &Orden, lado, precio, falta| {
+            let o = Orden::pon(Some(antes.clone()), (lado, precio, falta), 900.0, 0.01);
+            assert_eq!((o.lado, o.precio, o.falta), (lado, precio, falta));
+            (o.delante, o.le_toca)
+        };
+        assert_eq!(pon(&a_medias, 0, 100.0, 5.0), (40.0, 0.5));
+        assert_eq!(pon(&a_medias, 0, 100.0, 3.0), (40.0, 0.5));
+        for (lado, precio, falta) in [(0, 100.0, 5.01), (0, 99.0, 5.0), (1, 100.0, 5.0)] {
+            assert_eq!(pon(&a_medias, lado, precio, falta), (900.0, 0.0));
+        }
+        let llena = Orden {
+            falta: 0.0,
+            ..a_medias
+        };
+        assert_eq!(pon(&llena, 0, 100.0, 0.0), (900.0, 0.0));
     }
 
     fn al_final(tratos: &[[u32; 3]]) -> Pago {
@@ -1261,6 +1353,7 @@ mod pruebas {
             lado: 1,
             precio: 101.0,
             falta: 14.0,
+            delante: 0.0,
             le_toca: 0.0,
         };
         let cruza = |ms| al_final(&[[ms, 102, 20_000f32.to_bits()]]);
@@ -1271,7 +1364,7 @@ mod pruebas {
         assert!((cruza(fin).importe(14.0, Some(&venta)) + 0.14).abs() < 1e-12);
         assert_eq!(cruza(fin).importe(0.0, Some(&venta)), 0.0);
         // Aún quedan doce. Se valoran al último precio, 102, y no al de la orden.
-        let p = al_final(&[[fin.saturating_sub(1), 102, 2020f32.to_bits()]]);
+        let p = al_final(&[[fin.saturating_sub(1), 102, 202f32.to_bits()]]);
         assert!((p.importe(14.0, Some(&venta)) + 0.1224).abs() < 1e-12);
         assert_eq!(venta.falta, 14.0);
     }

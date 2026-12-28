@@ -48,13 +48,13 @@ use strategy_core::bolsa_cerrada::{Aprendido, QUITA as QUITA_NORMAL};
 
 type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Las maneras de llevarlo entre las que se elige: veces la cuenta entre todos, y lo que puede quitar de ella un contrato.
-const VECES: [f64; 3] = [3.5, 5.0, 7.0];
-const QUITA: [f64; 4] = [0.0225, 0.045, 0.0675, 0.09];
-/// Y otras, con más veces. Donde hay aversión se mira a todos a la vez y la palanca sale sola: las veces son lo más que se pone. En
-/// las seis últimas ni eso: el total lo ponen el riesgo y la garantía, con la palanca más alta que deja Binance en cada contrato, y
-/// lo último es la parte de la cuenta que ocupa esa garantía. PALANCA_QUE_SALE_SOLA_20261228.md.
-const MAS: [[f64; 4]; 11] = [
+/// Las maneras de llevarlo entre las que se elige: veces la cuenta entre todos, lo que puede quitar de ella un contrato, la aversión y
+/// la garantía. Donde hay aversión se mira a todos a la vez y la palanca sale sola: las veces son lo más que se pone. Y donde hay
+/// garantía ni eso: el total lo ponen el riesgo y la parte de la cuenta que ocupa, con la palanca más alta que deja Binance en cada
+/// contrato. De la que se elija se pone la parte que se pueda defender: por eso no hacen falta otras más pequeñas.
+/// PALANCA_QUE_SALE_SOLA_20261228.md.
+const MANERAS: [[f64; 4]; 14] = [
+    [7.0, 0.09, 0.0, 0.0],
     [10.0, 0.13, 0.0, 0.0],
     [14.0, 0.18, 0.0, 0.0],
     [14.0, 0.18, 12.0, 0.0],
@@ -63,6 +63,8 @@ const MAS: [[f64; 4]; 11] = [
     [14.0, 0.18, 12.0, 0.7],
     [14.0, 0.18, 25.0, 0.7],
     [14.0, 0.18, 50.0, 0.7],
+    [14.0, 0.18, 6.0, 0.9],
+    [14.0, 0.18, 8.0, 0.9],
     [14.0, 0.18, 12.0, 0.9],
     [14.0, 0.18, 25.0, 0.9],
     [14.0, 0.18, 50.0, 0.9],
@@ -244,10 +246,9 @@ fn en_lineas(que: &str, maneras: &[Manera], caminos: &[Camino]) -> String {
 
 /// Las maneras de llevar una cuenta que se prueban.
 fn de_cuantas(cuenta: f64) -> Vec<Manera> {
-    (QUITA.iter())
-        .flat_map(|quita| VECES.map(|veces| [cuenta, veces, *quita, 0.0, 0.0]))
-        .chain(MAS.map(|[veces, quita, aversion, g]| [cuenta, veces, quita, aversion, g]))
-        .collect()
+    MANERAS
+        .map(|[veces, quita, aversion, garantia]| [cuenta, veces, quita, aversion, garantia])
+        .to_vec()
 }
 
 /// Lo que da cada manera de llevar un cierre, lo que da si además hay un golpe, y lo que da lo que tocaba hacer.
@@ -385,23 +386,21 @@ fn cuanto(dados: &[(Manera, Dado)], cumple: f64, cuentas: &[[f64; 2]]) -> Result
         let mut suyas: Vec<_> = (dados.iter())
             .filter(|(m, d)| m[0] == *cuenta && !d.cierres.is_empty())
             .collect();
-        // Las de más veces cuentan desde que están en todos los cierres. Las otras tienen que estar
-        let otra = |m: &Manera| MAS.contains(&[m[1], m[2], m[3], m[4]]);
+        // Cuentan las que están en todos los cierres, y la primera tiene que estar
         let cierres = suyas.iter().map(|(_, d)| d.cierres.len()).max();
-        suyas.retain(|(m, d)| !otra(m) || Some(d.cierres.len()) == cierres);
-        let todas = VECES.len() * QUITA.len() + suyas.iter().filter(|(m, _)| otra(m)).count();
+        suyas.retain(|(_, d)| Some(d.cierres.len()) == cierres);
+        let falta = !suyas.iter().any(|(m, _)| m[1..] == MANERAS[0]);
         let probadas = (suyas.iter())
             .map(|(_, d)| {
                 // De los golpes, el peor
                 let golpe = (d.golpes.iter()).min_by(|a, b| suma(a).total_cmp(&suma(b)))?;
-                let hay = [d.cierres.len(), d.golpes.len()];
-                (Some(hay[0]) == cierres && hay[0] == hay[1]).then_some(Probada {
+                (d.cierres.len() == d.golpes.len()).then_some(Probada {
                     cierres: &d.cierres,
                     golpe,
                 })
             })
             .collect::<Option<Vec<_>>>()
-            .filter(|p| p.len() == todas)
+            .filter(|_| !falta)
             .ok_or_else(|| format!("no están todos los cierres con {cuenta} dólares"))?;
         let (i, g) = mejor_manera(&probadas, cumple, *caida).unwrap_or((0, 0.0));
         let [_, veces, quita, aversion, garantia] = suyas[i].0;
@@ -1037,19 +1036,18 @@ mod pruebas {
         Cierre::lee(&b[..], &json!({"symbols": [uno]})).unwrap()
     }
 
-    /// Lo que dan las doce maneras en treinta cierres con esas cuentas. La que más pone gana más, y se mueve más.
+    /// Lo que dan las que no miran a todos a la vez en treinta cierres con esas cuentas. La que más pone gana más, y se mueve más.
     fn caminos(cuentas: &[f64]) -> String {
         let mut texto = String::new();
         let mut pon = |con: &str, que: &str, trozos: &[f64]| {
             let trozos: Vec<_> = trozos.iter().map(f64::to_string).collect();
             texto += &format!("{con} {que} {}\n", trozos.join(" "));
         };
-        for (cuenta, veces, quita) in (cuentas.iter())
-            .flat_map(|c| VECES.map(|v| QUITA.map(|q| (*c, v, q))))
-            .flatten()
+        for (cuenta, [veces, quita, ..]) in
+            (cuentas.iter()).flat_map(|c| MANERAS[..3].iter().map(move |m| (c, m)))
         {
             let con = format!("{cuenta} {veces} {quita}");
-            let pone = veces / 7.0 * quita / 0.09;
+            let pone = veces / 14.0 * quita / 0.18;
             for k in 0..30 {
                 let total = 0.22 * pone.sqrt() + 0.06 * pone * f64::from(k * 7 % 30 - 15) / 9.0;
                 let mut trozos = [(total + 0.06 * pone) / BLOQUE as f64; BLOQUE];
@@ -1173,7 +1171,7 @@ mod pruebas {
         let nueva = |cierres: usize, sin_tope: &str| -> String {
             (texto
                 .lines()
-                .filter_map(|l| l.strip_prefix("50 7 0.09 "))
+                .filter_map(|l| l.strip_prefix("50 14 0.18 "))
                 .take(2 * cierres))
             .map(|l| {
                 let mut va: Vec<String> = l.split(' ').map(String::from).collect();
