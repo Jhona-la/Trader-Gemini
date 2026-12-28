@@ -28,6 +28,27 @@ pub type Lectura = Result<(BinanceRateLimits, String), &'static str>;
 
 /// None es pública. Some("") pide toda la cuenta, sin símbolo ni fechas.
 pub trait Fuente {
+    fn salto(&self) -> f64 {
+        std::env::var_os("TG_CARTERA_SALTO")
+            .map_or(0.10, |x| x.to_string_lossy().parse().unwrap_or(f64::NAN))
+    }
+    fn cesta(&self) -> Value {
+        std::env::var_os("TG_CARTERA_CESTA").map_or_else(
+            || {
+                if std::env::var_os("TG_CARTERA_EMPRESAS").is_some() {
+                    Value::Bool(false)
+                } else {
+                    Value::Null
+                }
+            },
+            |x| {
+                serde_json::from_str::<Value>(&x.to_string_lossy())
+                    .ok()
+                    .filter(Value::is_array)
+                    .unwrap_or(Value::Bool(false))
+            },
+        )
+    }
     fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> impl Future<Output = Lectura>;
 
     fn hora_del_pc(&self) -> i64 {
@@ -415,16 +436,11 @@ async fn revisar(
         );
     }
     if capital.is_some() {
-        riesgo::estimar(h, &cuenta, cesta)?;
-        // LISTA certifica la lectura de Testnet. El mismo golpe del informe SALTO es otra comprobación.
-        let resiste = !h.escenarios.is_empty()
-            && h.escenarios
-                .iter()
-                .all(|e| e["variacion"].as_f64().is_some_and(|x| x > 0.10));
-        h.cuenta["resiste_salto_10"] = json!(resiste);
-        if !resiste {
-            h.lineas.push("CUIDADO Hay un escenario que liquida con un movimiento del 10 % o menor. LISTA sólo certifica los controles de Testnet.".into());
+        let posiciones = l.fuente.cesta();
+        if posiciones.is_null() {
+            riesgo::estimar(h, &cuenta, cesta)?;
         }
+        riesgo::exigir(h, &cuenta, l.fuente.salto(), posiciones)?;
     } else {
         h.anotar(
             false,

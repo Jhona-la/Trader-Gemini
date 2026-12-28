@@ -13,6 +13,12 @@ struct Doble(Value);
 struct Apunta(Doble, Vec<(&'static str, Instant)>);
 
 impl Fuente for Apunta {
+    fn salto(&self) -> f64 {
+        self.0.salto()
+    }
+    fn cesta(&self) -> Value {
+        self.0.cesta()
+    }
     async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
         self.1.push((ruta, Instant::now()));
         self.0.get(ruta, firma).await
@@ -24,6 +30,12 @@ impl Fuente for Apunta {
 }
 
 impl Fuente for Doble {
+    fn salto(&self) -> f64 {
+        self.0["salto"].as_f64().unwrap_or(0.03)
+    }
+    fn cesta(&self) -> Value {
+        self.0["cesta"].clone()
+    }
     async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
         let v = if ruta == COMISION {
             let s = firma.unwrap().strip_prefix("symbol=").unwrap();
@@ -351,7 +363,7 @@ async fn no_convierte_fallo_de_transporte_en_cero() {
 }
 
 #[tokio::test]
-async fn con_cincuenta_y_sin_otras_garantias_lista_no_significa_que_resista() {
+async fn con_cincuenta_el_salto_del_diez_impide_lista() {
     let mut d = buena();
     let c = &mut d[CUENTA];
     for campo in [
@@ -365,10 +377,11 @@ async fn con_cincuenta_y_sin_otras_garantias_lista_no_significa_que_resista() {
         a["walletBalance"] = json!("0");
         a["marginBalance"] = json!("0");
     }
+    d["salto"] = json!(0.10);
     let h = hoja(d).await;
-    assert!(h.lista, "{}", h.markdown());
-    assert_eq!(h.cuenta["resiste_salto_10"], false);
-    assert!(h.markdown().contains("liquida con un movimiento del 10 %"));
+    assert!(!h.lista, "{}", h.markdown());
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(h.markdown().contains("salto del 10.00 %"));
     let x = h.escenarios.last().unwrap()["variacion"].as_f64().unwrap();
     assert!((x - 43.0 / 707.0).abs() < 1e-10);
 }
@@ -500,4 +513,51 @@ async fn lo_apartado_por_orden_no_cuenta() {
     let mut f = Doble(d);
     let h = comprobar(&mut f, "aabbcc", true, Some(ALTA), "C00USDT").await;
     assert!(!h.lista && h.markdown().contains("margen cruzado · C00USDT"));
+}
+
+#[tokio::test]
+async fn un_salto_que_solo_falla_por_costes_impide_lista() {
+    let mut d = buena();
+    // Con 700 cortos el mantenimiento aumenta al subir la marca.
+    // Al 6,05 % sobran 0,2265 antes de costes y la salida ya cuesta más.
+    d["salto"] = json!(0.0605);
+    d["cesta"] = json!((0..14)
+        .map(|i| (format!("C{i:02}USDT"), -50., 1.))
+        .collect::<Vec<_>>());
+    let h = hoja(d).await;
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(!h.lista);
+}
+
+#[tokio::test]
+async fn nueve_empresas_con_lado_ocho_no_resisten() {
+    let mut d = con(9);
+    d["salto"] = json!(0.10);
+    for t in d[TRAMOS].as_array_mut().unwrap() {
+        t["brackets"][0]["notionalCap"] = json!(58);
+        t["brackets"].as_array_mut().unwrap().push(json!({
+            "notionalFloor":58,"notionalCap":1000,"initialLeverage":25,
+            "maintMarginRatio":0.02,"cum":0.58
+        }));
+    }
+    d["cesta"] = json!((0..9)
+        .map(|i| {
+            let (n, beta) = if i == 8 {
+                (8., 1.)
+            } else if i % 2 == 0 {
+                (86.5, 196. / 173.)
+            } else {
+                (-86.5, 200. / 173.)
+            };
+            (format!("C{i:02}USDT"), n, beta)
+        })
+        .collect::<Vec<_>>());
+    let h = hoja(d.clone()).await;
+    assert!(!h.lista);
+    let lado = h.cuenta["lado_prudente"].as_f64().unwrap();
+    assert!((lado - 5.12).abs() < 1e-9);
+    d["salto"] = json!(0.03);
+    assert!(hoja(d.clone()).await.lista);
+    d[TRAMOS] = json!([]);
+    assert!(!hoja(d).await.lista);
 }
