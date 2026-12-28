@@ -2282,3 +2282,18 @@ fn flex_se_retira_antes_del_29_y_no_reabre_tras_division() {
     comun.confirmar_empresas(&info).unwrap();
     assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
 }
+
+#[test]
+fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.observar_orden(&json!({"c":"propia","s":S}));
+    assert!(!c.revision.bloquea());
+    c.observar_orden(&json!({"c":"otra","s":S,"X":"FILLED"}));
+    assert!(c.revision.bloquea());
+    c.revision.ultima = Some(Instant::now());
+    assert!(c.revision.bloquea());
+}

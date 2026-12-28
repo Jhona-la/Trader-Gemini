@@ -667,6 +667,8 @@ impl Testnet {
                         let mut v: Value = serde_json::from_str(&texto).ok()?;
                         match v["e"].as_str()? {
                             "ORDER_TRADE_UPDATE" => {
+                                // Antes de filtrar por motor, incluso si ya se ejecutó entera.
+                                abre(&self.estado_api).observar_orden(&v["o"]);
                                 if self.papel == Papel::Monedas {
                                     let s = self.en_usdc().ok()?.interno(v["o"]["s"].as_str()?)?;
                                     v["o"]["s"] = s.into();

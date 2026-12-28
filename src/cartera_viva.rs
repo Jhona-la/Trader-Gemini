@@ -3658,6 +3658,18 @@ impl RevisionOrdenes {
 }
 
 impl Comun {
+    fn observar_orden(&mut self, orden: &Value) {
+        if self.empresas.is_none() {
+            return;
+        }
+        let conocida = orden["c"]
+            .as_str()
+            .and_then(|id| self.revision.propias.get(id));
+        if !conocida.is_some_and(|(s, _)| orden["s"].as_str() == Some(s.as_str())) {
+            self.revision.detener();
+        }
+    }
+
     fn confirmar_empresas(&mut self, info: &Value) -> Resultado<()> {
         if let Some(lista) = &mut self.empresas {
             lista.values_mut().for_each(|v| *v = false);
