@@ -131,8 +131,8 @@ pub struct Contrato {
     pub mueve: f64,
     /// Lo que se puede mover además por algo que es sólo suyo.
     pub suyo: f64,
-    /// Lo que cuesta mover un dólar, al entrar y al salir.
-    pub cuesta: f64,
+    /// Lo que cuesta comprar un dólar, y lo que cuesta venderlo.
+    pub cuesta: [f64; 2],
     /// Lo que se mueve cuando la media de todos se mueve uno.
     pub con_todos: f64,
     /// Lo más que puede llevar, a cualquier lado. Con cero no entra.
@@ -192,6 +192,12 @@ impl Contrato {
         [1.0, self.con_todos]
     }
 
+    /// Lo que cuesta cambiar en `x` lo que se lleva: comprar si es más, vender si es menos.
+    fn cambiar(&self, x: f64) -> f64 {
+        let [compra, vende] = lados(x);
+        self.cuesta[0] * compra + self.cuesta[1] * vende
+    }
+
     /// Lo que se manda ahora para acabar llevando `x`: el que se da la vuelta, primero sale.
     fn orden(&self, x: f64) -> f64 {
         if x * self.lleva < 0.0 {
@@ -206,10 +212,13 @@ impl Contrato {
             self.gana,
             self.mueve,
             self.suyo,
-            self.cuesta,
+            self.cuesta[0],
+            self.cuesta[1],
             self.con_todos,
         ];
-        bien.iter().all(|x| x.is_finite()) && self.varia() > 0.0 && self.palanca >= 1.0
+        // Si comprar y vender lo mismo dejara dinero, cuanto más se cambiara, mejor
+        let cobra = self.cuesta[0] + self.cuesta[1] < 0.0;
+        bien.iter().all(|x| x.is_finite()) && !cobra && self.varia() > 0.0 && self.palanca >= 1.0
     }
 }
 
@@ -241,7 +250,7 @@ pub fn reparte(contratos: &[Contrato], juntos: &[f32], limites: &Limites) -> Opt
                 gana: 0.0,
                 mueve: 0.0,
                 suyo: 1.0,
-                cuesta: 0.0,
+                cuesta: [0.0; 2],
                 con_todos: 0.0,
                 tope: 0.0,
                 palanca: c.palanca.max(1.0),
@@ -417,7 +426,7 @@ impl Busca<'_> {
             let desde = c.lleva.clamp(-c.tope.max(0.0), c.tope.max(0.0));
             let vale = |x: f64| {
                 c.gana * x
-                    - c.cuesta * (x - desde).abs()
+                    - c.cambiar(x - desde)
                     - ocupa * x.abs()
                     - aversion * (otros * x + 0.5 * varia * x * x)
             };
@@ -435,8 +444,8 @@ impl Busca<'_> {
             };
             prueba(0.0);
             for lado in [1.0, -1.0] {
-                for cambia in [1.0, -1.0] {
-                    let x = (c.gana - c.cuesta * cambia - ocupa * lado - aversion * otros)
+                for (cambia, cuesta) in [1.0, -1.0].into_iter().zip(c.cuesta) {
+                    let x = (c.gana - cuesta * cambia - ocupa * lado - aversion * otros)
                         / (aversion * varia);
                     if x * lado > 0.0 && (x - desde) * cambia >= 0.0 {
                         prueba(x);
@@ -491,7 +500,7 @@ mod pruebas {
         gana: 0.0,
         mueve: 0.004,
         suyo: 0.0,
-        cuesta: 1e-4,
+        cuesta: [1e-4; 2],
         con_todos: 1.0,
         tope: 100.0,
         palanca: 20.0,
@@ -556,6 +565,37 @@ mod pruebas {
             );
             assert_eq!(c.unwrap().pesos[0] == lleva, quieto, "{lleva}");
         }
+    }
+
+    /// Se llena la orden que el precio viene a buscar: comprar lo que se espera que suba cuesta más que venderlo.
+    #[test]
+    fn comprar_y_vender_pueden_no_costar_lo_mismo() {
+        let entre = 20.0 * 0.004 * 0.004;
+        let caro = Contrato {
+            cuesta: [6e-4, 1e-5],
+            ..gana(0.001)
+        };
+        let lleva = |c: Contrato, lleva| {
+            let c = Contrato { lleva, ..c };
+            reparte(&[c], &[1.0], &HOLGADO).unwrap().pesos[0]
+        };
+        let espera = [(0.001 - 6e-4) / entre, (0.001 + 1e-5) / entre];
+        assert!((lleva(caro, 0.0) - espera[0]).abs() < 1e-9);
+        // Lo que ya se lleva se queda hasta que sobra lo que cuesta venderlo, que es casi nada
+        assert_eq!(lleva(caro, 0.9 * espera[1]), 0.9 * espera[1]);
+        assert!((lleva(caro, 2.0 * espera[1]) - espera[1]).abs() < 1e-9);
+        // Con la señal del otro lado, lo caro es comprar: sale entero y vende sin pensarlo
+        let baja = Contrato {
+            gana: -0.001,
+            ..caro
+        };
+        assert!((lleva(baja, 0.0) + (0.001 - 1e-5) / entre).abs() < 1e-9);
+        // Que comprar y vender lo mismo deje dinero es un dato roto
+        let cobra = Contrato {
+            cuesta: [-2e-4, 1e-4],
+            ..gana(0.001)
+        };
+        assert_eq!(lleva(cobra, 0.0), 0.0);
     }
 
     #[test]

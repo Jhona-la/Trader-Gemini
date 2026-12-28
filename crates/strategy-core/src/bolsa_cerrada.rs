@@ -290,6 +290,17 @@ pub(crate) fn reparto(
     Some((contados, inversa(juntos, n)))
 }
 
+/// Cuánto se mueven a la vez, de −1 a 1 y por filas.
+pub(crate) fn juntos(dentro: &[Dentro]) -> Vec<f32> {
+    let junto = |a: &Dentro, b: &Dentro| {
+        let suma: f64 = a.antes.iter().zip(&b.antes).map(|(a, b)| a * b).sum();
+        (suma / ANTES as f64) as f32
+    };
+    (dentro.iter())
+        .flat_map(|a| dentro.iter().map(move |b| junto(a, b)))
+        .collect()
+}
+
 /// Lo que cuenta un dólar de cada uno para saber a qué lado va la cartera: uno, y también lo que se mueve.
 pub(crate) fn cuentas(series: usize, contratos: &[Contado]) -> [Vec<f64>; 2] {
     let mut mueve = vec![1.0; series];
@@ -400,6 +411,9 @@ pub struct Reparto {
     pub sin_tope: bool,
     /// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. Lo normal, [`GARANTIA`].
     pub garantia: f64,
+    /// Con la bolsa abierta y `aversion`, cuánto se cree de lo aprendido sobre lo que cuesta cambiar, de cero a uno. Con cero, lo
+    /// de siempre: algo fijo y algo de lo que se mueve cada uno.
+    pub coste: f64,
     /// Los dólares que deja llevar Binance de cada uno por cada uno de margen. Sólo hacen falta con `aversion`.
     pub palancas: Vec<f64>,
     /// Grupos con los índices de esta foto.
@@ -577,13 +591,6 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
     let cierres = (contratos.iter())
         .map(|c| series[c.i].cierre[HORAS - 1 - cuentan..].to_vec())
         .collect();
-    let junto = |a: &Dentro, b: &Dentro| {
-        let suma: f64 = a.antes.iter().zip(&b.antes).map(|(a, b)| a * b).sum();
-        (suma / ANTES as f64) as f32
-    };
-    let juntos = (dentro.iter())
-        .flat_map(|a| dentro.iter().map(move |b| junto(a, b)))
-        .collect();
     Some(Foto {
         series: series.len(),
         contratos,
@@ -596,7 +603,7 @@ pub fn foto(series: &[Serie], vela_ms: u64) -> Option<Foto> {
             .find(|ms| !cerrada(*ms))?,
         dicho: None,
         ahora: None,
-        juntos,
+        juntos: juntos(&dentro),
     })
 }
 
@@ -940,7 +947,7 @@ impl Foto {
                 gana: -aparte * VUELVE * c.desvio,
                 mueve: c.desvio * (siempre + moviendose * varia).sqrt(),
                 suyo: c.desvio * apartada.sqrt() * aparte.abs(),
-                cuesta: c.desvio * (fijo + segun * varia.sqrt()),
+                cuesta: [c.desvio * (fijo + segun * varia.sqrt()); 2],
                 con_todos: c.con_todos,
                 // El que no da para su orden más pequeña no entra, y si ya está dentro, sigue
                 tope: match llega[c.i] {
@@ -1703,6 +1710,7 @@ pub(crate) mod pruebas {
         aversion: None,
         sin_tope: false,
         garantia: GARANTIA,
+        coste: 0.0,
         palancas: Vec::new(),
     };
 

@@ -2,7 +2,7 @@
 //! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. Con la bolsa
 //! abierta, si se pide, la de [`strategy_core::bolsa_abierta`]. En Testnet sólo cotiza uno de cada diez, pero los demás
 //! ayudan a saber qué se mueve junto.
-use super::abierta::{notas, Aperturas, Minutero, Mirada};
+use super::abierta::{dicen, Aperturas, Dicen, Minutero, Mirada};
 use super::*;
 use futures_util::future::join_all;
 use regla::ORDEN;
@@ -291,6 +291,7 @@ impl Ajustes {
             aversion: None,
             sin_tope: false,
             garantia: regla::GARANTIA,
+            coste: 0.0,
             palancas: Vec::new(),
         })
     }
@@ -495,7 +496,7 @@ impl Vivo {
     /// que se puede llevar de cada uno. Ponerla no mueve dinero ni acerca la liquidación: aparta menos garantía por lo mismo.
     pub(super) fn les_falta_palanca(&self, cuenta: &Cuenta) -> Mapa<u8> {
         let capital = reparto::parte_cartera(cuenta.patrimonio);
-        let r = self.reparto(capital, None);
+        let r = self.reparto(capital, self.abierta().then_some(&self.manda));
         let Some(en_uno) = r.filter(|_| self.sin_tope().is_some()).map(|r| r.en_uno) else {
             return Mapa::new();
         };
@@ -532,15 +533,19 @@ impl Vivo {
 
     /// La parte de la cuenta que ocupa la garantía si lo que se pone entre todos no tiene tope, y nada si lo tiene.
     fn sin_tope(&self) -> Option<f64> {
-        self.cierra.garantia.filter(|_| !self.abierta())
+        match self.abierta() {
+            true => self.manda.garantia,
+            false => self.cierra.garantia,
+        }
     }
 
     /// Con qué se reparte: lo de las opciones con `manda`, o con lo que manda con la bolsa cerrada.
     pub(super) fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
         let mut r = self.ajustes.reparto(cuenta, manda)?;
         r.veces = self.veces();
-        if manda.is_none() {
-            self.cierra.cambia(&mut r);
+        match manda {
+            Some(m) => m.mira_a_todos(&mut r),
+            None => self.cierra.cambia(&mut r),
         }
         Some(r)
     }
@@ -569,9 +574,9 @@ impl Vivo {
         x.abs() > self.manda.nota && ahora.saturating_sub(v.1) >= self.manda.senal * MINUTO_MS
     }
 
-    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada.
+    /// Entre semana, ¿está Nueva York a punto de abrir, o lleva abierta menos de lo que dice la regla? Entonces no se abre nada.
     pub(super) fn por_abrir(&self, ahora: u64) -> bool {
-        self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes)
+        self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes, self.manda.tras())
     }
 
     pub(super) fn tope_asia(&self, s: &str) -> Option<f64> {
@@ -768,26 +773,40 @@ impl Vivo {
             None => domingo.take(),
             Some((dia, sabe)) => {
                 let minutero = &mut memoria.minutero;
-                let mut notas = match notas(dia, sabe, &self.nombres, mirada, ahora, minutero) {
-                    Err(_) if self.asia.is_some() => {
-                        vec![bolsa_abierta::Nota::NoSeSabe; self.nombres.len()]
-                    }
+                let cuestan = self.manda.coste > 0.0;
+                let Dicen {
+                    mut notas,
+                    mut espera,
+                    mueven,
+                } = match dicen(dia, sabe, &self.nombres, mirada, ahora, minutero, cuestan) {
+                    Err(_) if self.asia.is_some() => Dicen::nada(self.nombres.len()),
                     r => r?,
                 };
                 if let Some(a) = &self.ajustes.aperturas {
                     if self.asia.is_some() {
                         asia.extend(a.antiguas(ahora, ahora).map(|(s, _)| s));
                     }
-                    for (s, nota) in self.nombres.iter().zip(&mut notas) {
+                    let todos = self.nombres.iter().zip(&mut notas).zip(&mut espera);
+                    for ((s, nota), espera) in todos {
                         if self.asia.is_some() && !asia.contains(s) {
                             *nota = bolsa_abierta::Nota::NoSeSabe;
                             continue;
                         }
+                        let antes = *nota;
                         if a.mira(s, ahora, nota, minutero) {
                             abiertas.insert(s.as_str());
                         }
+                        if *nota != antes {
+                            *espera = Aperturas::en_una_hora(*nota);
+                        }
                     }
                 }
+                let mut reparto = self.reparto(capital, Some(&self.manda));
+                if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
+                    r.familias.clone_from(&suyo.familias);
+                    r.palancas.clone_from(&suyo.palancas);
+                }
+                let a_la_vez = self.abierta() && self.manda.aversion.is_some();
                 // En los que entre semana no pagan ni se abre ni se completa, salvo cuando abre su bolsa, que es otra regla
                 let abre = |s| (self.ajustes.aperturas.as_ref()).is_some_and(|a| a.abre(s, ahora));
                 for (s, llega) in self.nombres.iter().zip(&mut llega) {
@@ -800,7 +819,7 @@ impl Vivo {
                     let cierra = self.por_abrir(ahora);
                     let senales = &mut memoria.senales;
                     for ((s, nota), llega) in self.nombres.iter().zip(&notas).zip(&mut llega) {
-                        let madura = self.madura(s, *nota, ahora, senales);
+                        let madura = a_la_vez || self.madura(s, *nota, ahora, senales);
                         *llega &= abre(s) || madura && !cierra;
                     }
                 }
@@ -808,12 +827,27 @@ impl Vivo {
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
                 }
-                let mut reparto = self.reparto(capital, Some(&self.manda));
-                if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
-                    r.familias.clone_from(&suyo.familias);
-                }
                 match &reparto {
                     None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
+                    // Lo que calla el calendario y lo que acaba de abrir su bolsa, antes de repartir: su sitio es para otros
+                    Some(r) if a_la_vez => {
+                        for (i, s) in self.nombres.iter().enumerate() {
+                            let veto = calla(s, &asia);
+                            llega[i] &= veto.is_none() && !abiertas.contains(s.as_str());
+                            if veto == Some(false) {
+                                notas[i] = bolsa_abierta::Nota::Fuera;
+                            }
+                        }
+                        let vista = bolsa_abierta::Vista {
+                            notas: &notas,
+                            espera: &espera,
+                            ahora: &mueven,
+                        };
+                        (dia.decide(&vista, &lleva, &llega, r)).map(|d| {
+                            sale = d.ya;
+                            (d.pesos, d.orden)
+                        })
+                    }
                     Some(r) => {
                         for m in r.familias.iter().flatten() {
                             let s = &self.nombres[m.i];

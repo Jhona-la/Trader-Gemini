@@ -98,6 +98,7 @@ seguir haciéndolo.
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
 | antes | Minutos antes de que abra Nueva York en que ya no se entra. Con 0 se entra hasta que suena la campana | 30 | De 0 a 570 |
+| tras | Minutos desde que abre Nueva York en que tampoco se entra. Al abrir la nota no acierta, y dos horas después sí | Con `aversion`, 120. Sin ella, hasta que cierra | De 0 a 390, con `aversion` |
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
 | completa | Lo que tiene que faltarle a uno para completarlo, en partes de su tope | 0,25 | De 0,02 a 0,9 |
@@ -106,6 +107,9 @@ seguir haciéndolo.
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 | lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
 | cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |
+| aversion | Cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos: es lo que pesa el riesgo contra la ganancia. De lo demás sólo cuentan `veces`, `en_uno`, `pierde`, `dolares`, `suyo`, `antes`, `tras`, `inclina` y `lado`; no hay minutos que aguantar ni venta con ganancia puesta, y entran también los más negociados. | Cada contrato por su lado | De 5 a 1.000, sin `parte` ni `cruza` |
+| garantia | El total no se queda en TAMANO ni en `veces`: lo ponen el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta, y una décima más como mucho, sin pasar de 0,95. El programa pone en cada contrato la palanca más alta que deja Binance para lo que se puede llevar de él. `veces` dice qué parte de esa cartera se lleva: con 14 va entera | El total no pasa de `veces`, y cada contrato sigue con la palanca que tenga | De 0,5 a 0,9, con `aversion` |
+| coste | Cuánto se cree de lo aprendido sobre lo que cuesta de verdad comprar o vender cada contrato en ese momento. Una orden que espera se llena cuando el precio viene hacia ella, y entonces cumple mucho menos de lo que prometía la nota. Hace falta un archivo SEMANA aprendido con `--sitio`. Lo que mejor ha ido, 0,75 | 0: algo fijo y algo de lo que se mueve cada uno, igual para comprar que para vender | De 0 a 1, con `aversion` |
 
 ## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)
 

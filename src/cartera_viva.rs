@@ -285,6 +285,14 @@ impl Configuracion<'_> {
                     .into(),
             );
         }
+        if self.repartidor.is_some_and(|r| r.mira_lo_que_cuesta())
+            && !self.semana.is_some_and(|s| s.sabe_lo_que_cuesta())
+        {
+            return Err(
+                "la regla mira lo que cuesta cada orden, y lo aprendido de entre semana no lo trae"
+                    .into(),
+            );
+        }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
         {
@@ -7274,6 +7282,19 @@ mod pruebas {
             assert_eq!(c.comprobar().is_ok(), vale, "{dice}");
             let llega = ajustes(&c).unwrap().suelta;
             assert_eq!(llega.map(f64::to_bits), suelta_bolsa.map(f64::to_bits));
+        }
+        // Lo que cuesta cada orden, sólo si lo aprendido de entre semana lo trae
+        let mira = br#"{"reglas": [{}, {"desde": 9, "aversion": 25, "coste": 0.5}]}"#;
+        let mira = Arc::new(Repartidor::lee(mira).unwrap());
+        let (sin, con) = (abierta::pruebas::sabe(), abierta::pruebas::sabe_del_sitio());
+        for (semana, vale) in [(None, false), (Some(&sin), false), (Some(&con), true)] {
+            let c = Configuracion {
+                en_uno: Some(1.12),
+                repartidor: Some(&mira),
+                semana,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale);
         }
         for (en_uno, dolares_semana, vale) in [
             (Some(1.12), Some(10.0), true),
