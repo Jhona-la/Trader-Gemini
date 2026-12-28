@@ -723,9 +723,7 @@ impl Foto {
             return self.dicho.clone();
         }
         Some(match sabe {
-            Some(sabe) => (self.medidas(vistos)?.iter())
-                .map(|x| sabe.bosque.nota(x))
-                .collect(),
+            Some(sabe) => sabe.bosque.notas(&self.medidas(vistos)?),
             None => self.apartado(&self.movido(vistos, &[Memoria::Ley])?[0]),
         })
     }
