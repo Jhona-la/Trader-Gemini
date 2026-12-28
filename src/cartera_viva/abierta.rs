@@ -2657,6 +2657,64 @@ mod pruebas {
         ));
     }
 
+    #[tokio::test]
+    async fn el_lado_reserva_el_resto_en_libro_hasta_la_baja() {
+        // Dos órdenes sucesivas de 30 y 21. Sin velas cuentan una a una.
+        for (lado, inclina, cabe) in [(1., 0.25, false), (1.1, 0.25, true), (8., 0.1, false)] {
+            let ajustes = con_regla(json!({"lado":lado,"inclina":inclina}));
+            let (mut o, _, t, _, mut reglas) = al_minuto(&ajustes).await;
+            let mut m = motor_de_prueba();
+            m.indice = 1;
+            let c = Cuenta {
+                patrimonio: 50.,
+                ..Default::default()
+            };
+            {
+                let mut comun = oido::abre(&m.comun);
+                comun.tope = Some(14.);
+                comun.fotos = vec![c.clone(); 2];
+            }
+            o.pesos.clear();
+            m.decidir(Foto {
+                ahora: t,
+                cuenta: Some(&c),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: Some((dia_utc(t), 50.)),
+                confiable: true,
+            })
+            .unwrap();
+            let nombres = ["OTRAUSDT", "OTROUSDT"];
+            let regla = reglas[&nombre(3)];
+            for s in nombres {
+                reglas.insert(s.into(), regla);
+                o.pesos.insert(s.into(), (0., 100.));
+            }
+            let mut ronda = Ronda::nueva(&o, &c, &reglas, 7, 7.).unwrap();
+            let mut comun = oido::abre(&m.comun);
+            let mut pedido = |i: usize, q: f64| {
+                let s = nombres[i];
+                comun.marcas.insert(s.into(), (t, 100.));
+                let mut p = Pedido::seguimiento(s, 7 + i as u64, false);
+                p.metodo = Metodo::Post;
+                p.consulta = "side=BUY&positionSide=LONG".into();
+                p.esperado = Some((Lado::Compra, q));
+                p.precio = Some(100.);
+                comun.admite(&mut p, t, Some(&mut ronda), i, 100.).unwrap();
+                p
+            };
+            let _primera = pedido(0, 0.30);
+            let segunda = pedido(1, 0.21);
+            // Quince ya comprados, quince todavía pendientes, no cuarenta y cinco.
+            comun.fotos[1].posiciones.insert(nombres[0].into(), 0.15);
+            assert_eq!(comun.respalda(&segunda, t), cabe);
+            assert!(comun.respalda(&Pedido::cierre(nombres[0], 0.15, 9, None).unwrap(), t));
+            comun.reservas.remove(nombres[0]);
+            assert_eq!(comun.respalda(&segunda, t), inclina > 0.1);
+        }
+    }
+
     /// El caso que debe fallar: que lo vendido haga sitio a lo comprado, o que se suelte lo que ya había. Si todo salta a la vez, lo
     /// que gana se cierra enseguida a su precio y deja de tapar lo demás.
     #[tokio::test]

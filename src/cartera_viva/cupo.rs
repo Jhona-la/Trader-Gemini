@@ -16,6 +16,8 @@ pub(super) const CICLO_MS: u64 = 600_000;
 /// Los dos motores comparten la consulta y las prohibiciones, que pueden durar varios ciclos.
 #[derive(Default)]
 pub(super) struct Estado {
+    pub(super) lados: Option<LimiteLados>,
+    pub(super) sentidos: Mapa<f64>,
     ciclo: Option<u64>,
     pedido: u64,
     fallo: bool,

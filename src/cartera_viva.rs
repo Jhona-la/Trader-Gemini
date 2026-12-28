@@ -3626,6 +3626,9 @@ impl Comun {
             return true;
         }
         let s = &p.simbolo;
+        if self.sentidos.contains_key(s) && self.cabe_el_lado(s, t).is_none() {
+            return false;
+        }
         // Tras guardar el diario puede haber vencido la última sesión conocida.
         if self.aperturas.as_ref().is_some_and(|a| a.agotado(s, t)) {
             return false;
@@ -3689,11 +3692,65 @@ impl Comun {
         (p.precio.is_some() || cabe * compra >= f.min_notional * 1.02).then_some(())?;
         self.cupo.reservar(s, false)?;
         self.reservas.insert(s.clone(), (base, cabe.max(anterior)));
+        if r.bolsa {
+            self.sentidos
+                .insert(s.clone(), if lado == Lado::Compra { 1. } else { -1. });
+        } else {
+            self.sentidos.remove(s);
+        }
         if cabe < q {
             let campo = |x| format!("quantity={}", f.format_qty(x).as_str());
             p.consulta = p.consulta.replace(&campo(q), &campo(cabe));
             p.esperado = Some((lado, cabe));
             r.mesa.ajustar_alta(i, cabe);
+        }
+        Some(())
+    }
+
+    // Inclina se mira por sentido de la orden. Lado se mira por sentido del riesgo.
+    fn cabe_el_lado(&self, s: &str, t: u64) -> Option<()> {
+        let Some(l) = &self.lados else {
+            return Some(());
+        };
+        let c = self.fotos.get(1)?;
+        let capital = self.capital()? * l.parte;
+        let beta = |k: &str| {
+            l.beta
+                .get(k)
+                .copied()
+                .filter(|x| x.is_finite())
+                .unwrap_or(1.)
+        };
+        let lado = |k: &str, dir: f64| (beta(k) < 0.) != (dir < 0.);
+        let sentido = self.sentidos[s];
+        let vigilar = lado(s, sentido);
+        let (mut usado, mut neto, mut suma) = (0., [0.; 2], [0.; 2]);
+        for (k, q) in &c.posiciones {
+            let n = q * self.marca(k, t)?;
+            neto[0] += n;
+            neto[1] += n * beta(k);
+            if lado(k, *q) == vigilar {
+                usado += n.abs() * beta(k).abs().max(0.2);
+            }
+        }
+        for (k, &(base, total)) in &self.reservas {
+            let Some(&dir) = self.sentidos.get(k) else {
+                continue;
+            };
+            let hay = c.posiciones.get(k).copied().unwrap_or_default();
+            (hay * dir >= 0.).then_some(())?;
+            let falta = (base + total - hay.abs()).max(0.) * self.marca(k, t)?;
+            if lado(k, dir) == vigilar {
+                usado += falta * beta(k).abs().max(0.2);
+            }
+            if sentido == dir {
+                suma[0] += dir * falta;
+                suma[1] += dir * falta * beta(k);
+            }
+        }
+        (usado <= capital * l.maximo + 1e-9).then_some(())?;
+        for (antes, extra) in neto.into_iter().zip(suma) {
+            ((antes + extra).abs() <= antes.abs().max(capital * l.inclina) + 1e-9).then_some(())?;
         }
         Some(())
     }
@@ -3719,6 +3776,28 @@ impl Comun {
         let tres = if n == 0 { "sin modelo" } else { tres.as_str() };
         let linea = format!("SALTO {t} 10%={diez} tres={tres} modelos={n} liquidación={distancia}");
         Some(linea)
+    }
+}
+
+// Al guardar una tanda puede seguir viva una entrada de la decisión anterior.
+struct LimiteLados {
+    beta: Mapa<f64>,
+    maximo: f64,
+    inclina: f64,
+    parte: f64,
+}
+
+impl LimiteLados {
+    fn de(v: &cerrada::Vivo, c: &Cuenta) -> Option<Self> {
+        let cerrada::Regla::Abierta(dia, _) = &v.regla else {
+            return None;
+        };
+        Some(Self {
+            maximo: v.manda.lado?,
+            inclina: v.manda.inclina * v.manda.veces(v.ajustes.veces),
+            parte: v.dinero(c) / c.patrimonio,
+            beta: v.nombres.iter().cloned().zip(dia.con_todos()).collect(),
+        })
     }
 }
 
@@ -4438,6 +4517,14 @@ impl Motor {
                                     }))
                 });
                 *parte = valida.cloned().unwrap_or_default();
+            }
+        }
+        if self.indice == 1 {
+            if let (Some(v), Some(c)) = (objetivo.and_then(|o| o.vivo.as_ref()), cuenta) {
+                let mut comun = oido::abre(&self.comun);
+                if comun.tope.is_some() {
+                    comun.lados = LimiteLados::de(v, c);
+                }
             }
         }
         self.castigo.retain(|_, c| c.1 > ahora);
