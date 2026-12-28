@@ -262,11 +262,13 @@ impl Ajustes {
             veces: self.veces,
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
-            en_uno: en_uno.min(manda.dolares / cuenta),
-            quita: self.pierde,
+            en_uno: manda.en_uno.unwrap_or(en_uno).min(manda.dolares / cuenta),
+            quita: manda.pierde.unwrap_or(self.pierde),
             suyo: manda.suyo,
             contra: manda.contra,
             gana: manda.gana,
+            por_nota: manda.por_nota,
+            a_medias: manda.completa,
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -482,7 +484,7 @@ impl Vivo {
     /// Lo que se pone ahora entre todos, en veces la cuenta.
     fn veces(&self) -> f64 {
         match self.abierta() {
-            true => self.ajustes.veces,
+            true => self.manda.veces(self.ajustes.veces),
             false => self.cierra.veces(self.ajustes.veces),
         }
     }

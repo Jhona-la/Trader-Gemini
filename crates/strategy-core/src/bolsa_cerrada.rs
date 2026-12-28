@@ -345,10 +345,13 @@ pub struct Reparto {
     pub quita: f64,
     /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho. Lo normal, [`DE_SU_DINERO`].
     pub suyo: f64,
-    /// Con la bolsa abierta, los puntos básicos en contra con que se suelta lo que se lleva, y los que se piden, además de dos
+    /// Con la bolsa abierta, los puntos básicos en contra con que se suelta lo que se lleva, y los que se piden, además de tantas
     /// veces la nota, para venderlo con ganancia. Con cero no se pone a la venta.
     pub contra: f64,
     pub gana: f64,
+    pub por_nota: f64,
+    /// Con la bolsa abierta, lo que tiene que faltarle a uno para completarlo, en partes de su tope.
+    pub a_medias: f64,
     /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// Grupos con los índices de esta foto.
@@ -1491,6 +1494,8 @@ pub(crate) mod pruebas {
         suyo: DE_SU_DINERO,
         contra: 6.0,
         gana: 10.0,
+        por_nota: 2.0,
+        a_medias: 0.25,
         inclina: DE_GOLPE,
         familias: Vec::new(),
     };

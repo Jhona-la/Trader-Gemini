@@ -15,6 +15,11 @@ fn de_la_cuenta([de, menos, mas]: Parte, cuenta: f64) -> f64 {
     (de * cuenta).clamp(menos, mas)
 }
 
+/// Lo que no se dice, vale.
+fn entre(x: Option<f64>, menos: f64, mas: f64) -> bool {
+    x.is_none_or(|x| (menos..=mas).contains(&x))
+}
+
 fn vale_parte([de, menos, mas]: Parte) -> bool {
     (0.0..=1.0).contains(&de) && 10.0 <= menos && menos <= mas && mas.is_finite()
 }
@@ -35,6 +40,11 @@ fn a_trozos(peso: f64, hay: f64, trozo: Option<f64>) -> f64 {
 pub(super) struct Manda {
     /// Desde cuánto dinero en la cuenta, en dólares.
     desde: f64,
+    /// Lo que se pone entre todos, en veces la cuenta. Más que lo de siempre, nunca.
+    veces: Option<f64>,
+    /// Lo más que se pone en un contrato, en partes de la cuenta, y lo que se puede llevar de ella su peor salto.
+    pub(super) en_uno: Option<f64>,
+    pub(super) pierde: Option<f64>,
     /// Lo más que se pone en un contrato, en dólares: una orden más grande sólo se llena cuando el precio se va en contra.
     pub(super) dolares: f64,
     /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho.
@@ -53,9 +63,12 @@ pub(super) struct Manda {
     /// Los minutos que se aguanta lo que se lleva, si la nota no va más de estos puntos básicos en contra.
     pub(super) aguanta: u64,
     pub(super) contra: f64,
-    /// Lo que se lleva espera en el libro a venderse a estos puntos básicos, más dos veces lo que diga la nota. Con cero, no se
+    /// Lo que tiene que faltarle a uno para completarlo, en partes de su tope.
+    pub(super) completa: f64,
+    /// Lo que se lleva espera en el libro a venderse a estos puntos básicos, más tantas veces lo que diga la nota. Con cero, no se
     /// pone a la venta.
     pub(super) gana: f64,
+    pub(super) por_nota: f64,
     /// Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le
     /// falta a cada contrato, y no con la parte de esta decisión: por partes entran más del mismo lado, y en las 36 noches de
     /// octubre a diciembre eso ganaba menos con más dinero y las noches malas eran peores.
@@ -72,6 +85,9 @@ impl Default for Manda {
     fn default() -> Self {
         Self {
             desde: 0.0,
+            veces: None,
+            en_uno: None,
+            pierde: None,
             dolares: f64::INFINITY,
             suyo: regla::DE_SU_DINERO,
             parte: None,
@@ -81,7 +97,9 @@ impl Default for Manda {
             antes: 30,
             aguanta: bolsa_abierta::AGUANTA_MS / MINUTO_MS,
             contra: bolsa_abierta::ENTRA,
+            completa: bolsa_abierta::A_MEDIAS,
             gana: bolsa_abierta::GANA[1],
+            por_nota: bolsa_abierta::GANA[0],
             inclina: regla::DE_GOLPE,
             lado: None,
             cruza: None,
@@ -100,21 +118,31 @@ impl Manda {
 
     fn vale(&self) -> bool {
         (0.0..f64::INFINITY).contains(&self.desde)
+            && entre(self.veces, 1.0, 20.0)
+            && entre(self.en_uno, 0.05, 2.0)
+            && entre(self.pierde, 0.01, 0.5)
             && self.dolares >= 10.0
             && (0.0005..=0.05).contains(&self.suyo)
             && self.parte.is_none_or(vale_parte)
-            && (self.suelta == 0.0 || self.parte.is_some() && (1.0..=20.0).contains(&self.suelta))
+            && (self.suelta == 0.0 || self.parte.is_some() && (0.2..=20.0).contains(&self.suelta))
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.nota)
             && self.senal <= 240
             && (30..=570).contains(&self.antes)
             && (15..=600).contains(&self.aguanta)
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.contra)
-            && (self.gana == 0.0 || (5.0..=200.0).contains(&self.gana))
+            && (0.02..=0.9).contains(&self.completa)
+            && (self.gana == 0.0 || (5.0..=1_000.0).contains(&self.gana))
+            && (0.0..=10.0).contains(&self.por_nota)
             && (0.05..=0.5).contains(&self.inclina)
             && self.lado.is_none_or(|x| (1.0..=14.0).contains(&x))
             && (self.cruza).is_none_or(|[puntos, dolares]| {
                 (15.0..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
             })
+    }
+
+    /// Lo que se pone entre todos, en veces la cuenta, si lo de siempre son `veces`.
+    pub(super) fn veces(&self, veces: f64) -> f64 {
+        self.veces.map_or(veces, |x| x.min(veces))
     }
 
     /// Lo más que se pone en un contrato, en dólares, si hay tope.
@@ -168,7 +196,6 @@ impl Cierra {
     }
 
     fn vale(&self) -> bool {
-        let entre = |x: Option<f64>, menos, mas| x.is_none_or(|x| (menos..=mas).contains(&x));
         (0.0..f64::INFINITY).contains(&self.desde)
             && entre(self.veces, 1.0, 20.0)
             && entre(self.margen, 0.05, 1.0)
@@ -381,7 +408,32 @@ mod pruebas {
                 vec![json!(14), json!(601)],
             ),
             ("contra", vec![json!(30)], vec![json!(5), json!(101)]),
-            ("gana", vec![json!(0), json!(5)], vec![json!(4), json!(201)]),
+            (
+                "gana",
+                vec![json!(0), json!(5), json!(1000)],
+                vec![json!(4), json!(1001)],
+            ),
+            (
+                "por_nota",
+                vec![json!(0), json!(10)],
+                vec![json!(-1), json!(11)],
+            ),
+            ("completa", vec![json!(0.02)], vec![json!(0.0), json!(1)]),
+            (
+                "veces",
+                vec![json!(1), json!(20)],
+                vec![json!(0.9), json!(21)],
+            ),
+            (
+                "en_uno",
+                vec![json!(0.05), json!(2)],
+                vec![json!(0.04), json!(2.1)],
+            ),
+            (
+                "pierde",
+                vec![json!(0.01), json!(0.5)],
+                vec![json!(0.0), json!(0.6)],
+            ),
             ("inclina", vec![json!(0.15)], vec![json!(0.0), json!(0.6)]),
             (
                 "lado",
@@ -407,6 +459,10 @@ mod pruebas {
                 let r = lee(json!({"reglas": [{campo: x}]}));
                 assert_eq!(r.is_some(), vale, "{campo} {x}");
             }
+        }
+        for (suelta, vale) in [(0.1, false), (0.2, true), (20.0, true), (21.0, false)] {
+            let r = lee(json!({"reglas": [{"parte": [0.1, 20, 60], "suelta": suelta}]}));
+            assert_eq!(r.is_some(), vale, "{suelta}");
         }
         assert!(lee(json!({"reglas": []})).is_none());
         assert!(lee(json!({"reglas": [{}, {"desde": 700}, {"desde": 700}]})).is_none());
