@@ -180,7 +180,10 @@ def main(contratos, carpeta, ultimo, otra_vez=""):
                 listo = dia
                 break
     # Primero el que se va a repasar, después los que ya se hicieron sin financiación.
-    if pagos_bolsa.completa(reversed(pendientes), urlopen, escribe) and listo:
+    if not pagos_bolsa.completa(reversed(pendientes), urlopen, escribe):
+        # Saliendo sin decirlo, quien nos llama volvía a preguntar en el acto, y al que no espera Binance le cierra la puerta
+        sys.exit("Binance pide que se espere: hasta la próxima vez no se le pregunta nada más")
+    if listo:
         print(listo)
 
 

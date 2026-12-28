@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import numpy as np
 import pandas as pd
@@ -121,6 +122,32 @@ class Falta(unittest.TestCase):
             self.assertEqual(abre.call_count, 1)
             self.assertIn(f"startTime={desde}&endTime={hasta}", abre.call_args.args[0])
             self.assertEqual(dice.getvalue(), "")
+
+    def test_si_binance_pide_que_se_espere_se_acaba_con_error_y_sin_preguntar_mas(self):
+        """El caso que debe fallar: salir con un cero callado, y `repasa_cierre` volvía a llamar, y a preguntar, una vez por cada
+        cierre sin contar."""
+        semana = pd.Timedelta(days=7)
+        dos = [(EMPIEZA, VUELVE), (EMPIEZA + semana, VUELVE + semana)]
+        for codigo in (418, 429):
+            no = HTTPError("https://fapi", codigo, "espera", {}, io.BytesIO())
+            with (
+                self.subTest(codigo),
+                tempfile.TemporaryDirectory() as d,
+                mock.patch.object(cb.dias, "comprueba"),
+                mock.patch.object(cb, "contratos_de", return_value=[]),
+                mock.patch.object(cb, "cierres", return_value=dos),
+                mock.patch.object(cb, "un_cierre", return_value=({"empieza": 1}, [b"tratos"])),
+                mock.patch.object(cb, "urlopen", side_effect=no) as abre,
+                contextlib.redirect_stdout(io.StringIO()) as dice,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as sale:
+                    cb.main("x", d, "20261219")
+                self.assertNotIn(sale.exception.code, (None, 0))
+                self.assertEqual(abre.call_count, 1)
+                self.assertEqual(dice.getvalue(), "")
+                # Lo que ya se bajó no se pide otra vez cuando se pueda
+                self.assertTrue((Path(d) / "20261226.tratos").is_file())
 
 
 if __name__ == "__main__":
