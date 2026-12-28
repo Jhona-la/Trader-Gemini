@@ -9,7 +9,8 @@
 //!   que toca. Los hace scripts/cierres_bolsa.py en cuanto se publica el último día, junto con AAAAMMDD.pagos si llega entero.
 //! - caminos/AAAAMMDD.txt, lo que da cada manera de llevar ese cierre con lo aprendido antes de él.
 //! - verdad/AAAAMMDD.txt, lo que dio el programa y lo que da simular lo mismo. Sólo con dinero de verdad.
-//! - caminos_pagos y verdad_pagos, las mismas series contando la financiación. Se usan sólo si están completas las dos.
+//! - caminos_pagos, lo mismo contando la financiación: se usa si están los de todos los cierres. verdad_pagos, lo que dio el
+//!   programa y lo simulado, contándola en los dos: se usa la del cierre que la tenga.
 //! - aprendido/AAAAMMDD.bin, para operar en los que vienen después, y cuanto/AAAAMMDD.txt, cuánto poner en ellos.
 //! - vigente.json, lo del último, con los nombres con que se le dice al programa (cartera_seis). Con cero veces no hay que
 //!   operar la bolsa cerrada. REPASO.md, el informe.
@@ -191,20 +192,22 @@ fn prueba(
     Ok(())
 }
 
-/// Tanto el tamaño como lo que se cumple de lo simulado han de usar la misma contabilidad.
-fn series(
-    caminos: &[String],
-    verdad: &[String],
-    hay: impl Fn(&str, &str) -> bool,
-) -> (&'static str, &'static str) {
-    let todos = |que: &str, dias: &[String]| dias.iter().all(|d| hay("pagos", d) && hay(que, d));
-    if !caminos.is_empty() && todos("caminos_pagos", caminos)
-        // Una comparación pendiente también cambia cuánto se pone.
-        && todos("verdad_pagos", verdad)
+/// Con qué se decide: contando los pagos sólo si están los de todos los cierres. `hay`, si está ese archivo de ese día.
+fn serie(dias: &[String], hay: impl Fn(&str, &str) -> bool) -> &'static str {
+    match !dias.is_empty()
+        && (dias.iter()).all(|d| ["pagos", "caminos_pagos"].iter().all(|que| hay(que, d)))
     {
-        ("caminos_pagos", "verdad_pagos")
-    } else {
-        ("caminos", "verdad")
+        true => "caminos_pagos",
+        false => "caminos",
+    }
+}
+
+/// Con qué se mira lo que se cumple de lo simulado. Lo de verdad y lo simulado de un cierre llevan siempre lo mismo, los pagos
+/// o ninguno: el que no los tenga no impide usar los de los demás.
+fn comparacion(serie: &str, hay: bool) -> &'static str {
+    match serie == "caminos_pagos" && hay {
+        true => "verdad_pagos",
+        false => "verdad",
     }
 }
 
@@ -615,25 +618,26 @@ fn repasa(
     }
     let dias_caminos = c.dias("caminos", "txt", dia);
     let dias_verdad = c.dias("verdad", "txt", dia);
-    let (caminos, comparaciones) = series(&dias_caminos, &dias_verdad, |que, d| {
-        match que {
-            "pagos" => c.de("cierres", d, "pagos"),
-            _ => c.de(que, d, "txt"),
-        }
-        .is_file()
-    });
+    let hay = |que: &str, d: &str| match que {
+        "pagos" => c.de("cierres", d, "pagos").is_file(),
+        _ => c.de(que, d, "txt").is_file(),
+    };
+    let caminos = serie(&dias_caminos, hay);
     let decide_con_pagos = caminos == "caminos_pagos";
     if !decide_con_pagos && !dias_caminos.is_empty() {
-        let aviso = "Falta financiación en algún cierre o comparación. Para decidir se usan todos sin pagos.";
+        let aviso = "Falta financiación en algún cierre. Para decidir se usan todos sin pagos.";
         eprintln!("{aviso}");
         informe += &format!("\n{aviso}\n");
     }
-    let reales = (c.textos(comparaciones, &dias_verdad)?.iter())
-        .map(|t| match *t.split_whitespace().collect::<Vec<_>>() {
+    let real = |d: &String| {
+        let que = comparacion(caminos, hay("verdad_pagos", d));
+        let t = fs::read_to_string(c.de(que, d, "txt"))?;
+        match *t.split_whitespace().collect::<Vec<_>>() {
             ["verdad", real, simulado] => Ok((real.parse::<f64>()?, simulado.parse::<f64>()?)),
             _ => Err(format!("no es lo que dio un cierre de verdad: {t}").into()),
-        })
-        .collect::<Resultado<Vec<_>>>()?;
+        }
+    };
+    let reales = (dias_verdad.iter().map(real)).collect::<Resultado<Vec<_>>>()?;
     let cumple = lo_que_se_cumple(&reales);
     let dados = lee_caminos(&c.textos(caminos, &dias_caminos)?)?;
     let simulados = dias_caminos.len();
@@ -982,22 +986,17 @@ mod pruebas {
     }
 
     #[test]
-    fn falta_un_pago_y_se_vuelve_a_las_dos_series_originales() {
+    fn falta_un_pago_y_se_decide_sin_ninguno() {
         let dias = ["20261212".to_owned(), "20261219".to_owned()];
-        let hay = |que: &str, dia: &str| !(que == "caminos_pagos" && dia == "20261212");
-        assert_eq!(series(&dias, &dias, hay), ("caminos", "verdad"));
-        assert_eq!(
-            series(&dias, &dias, |q, _| q != "verdad_pagos"),
-            ("caminos", "verdad")
-        );
-        assert_eq!(
-            series(&dias, &[], |q, _| q != "pagos"),
-            ("caminos", "verdad")
-        );
-        assert_eq!(
-            series(&dias, &[], |_, _| true),
-            ("caminos_pagos", "verdad_pagos")
-        );
+        let falta = |que: &str, dia: &str| !(que == "caminos_pagos" && dia == "20261212");
+        assert_eq!(serie(&dias, falta), "caminos");
+        assert_eq!(serie(&dias, |q, _| q != "pagos"), "caminos");
+        assert_eq!(serie(&[], |_, _| true), "caminos");
+        // El caso que debe fallar: una comparación de verdad de antes, sin pagos, deja a todas las que vengan sin ellos
+        assert_eq!(serie(&dias, |q, _| q != "verdad_pagos"), "caminos_pagos");
+        let usa = |serie: &str| [true, false].map(|hay| comparacion(serie, hay));
+        assert_eq!(usa("caminos_pagos"), ["verdad_pagos", "verdad"]);
+        assert_eq!(usa("caminos"), ["verdad", "verdad"]);
     }
 
     /// El caso que debe fallar: que lo que dan los cierres de verdad no cambie nada, o que se decida con caminos a medias.
