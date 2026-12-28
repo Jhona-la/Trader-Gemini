@@ -991,8 +991,7 @@ impl Objetivo {
         memoria: &mut cerrada::Memoria,
     ) {
         let Some(v) = &mut self.vivo else { return };
-        v.al_dinero(cuenta, memoria);
-        match v.pesos(mirada, ahora, cuenta, reglas, memoria) {
+        match v.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria) {
             Ok(q) => (self.pesos, self.gana, v.mirado) = (q.pesos, q.gana, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
         }

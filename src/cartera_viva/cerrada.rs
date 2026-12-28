@@ -368,7 +368,7 @@ impl Vivo {
 
     /// En cada decisión, la regla del dinero que hay en ese momento. Las de Asia que abren el domingo entran de una vez y van
     /// como siempre: con una parte cada una.
-    pub(super) fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
+    fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
         let Some(r) = &self.ajustes.repartidor else {
             return;
         };
@@ -381,6 +381,25 @@ impl Vivo {
             true => manda,
             false => Manda::siempre(manda.una_vez(capital)),
         };
+    }
+
+    /// Los pesos, con la regla del dinero que hay en este momento. Si no salen sigue mandando la de antes, que es la de los
+    /// pesos que se quedan.
+    pub(super) fn pesos_de_ahora(
+        &mut self,
+        mirada: &Mirada,
+        ahora: u64,
+        cuenta: &Cuenta,
+        reglas: &Mapa<Reglas>,
+        memoria: &mut Memoria,
+    ) -> Resultado<Quieren> {
+        let antes = (self.manda, memoria.manda);
+        self.al_dinero(cuenta, memoria);
+        let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
+        if q.is_err() {
+            (self.manda, memoria.manda) = antes;
+        }
+        q
     }
 
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
@@ -1018,7 +1037,6 @@ pub(super) fn repartir(
     memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
     vivo.mirado = ahora;
-    vivo.al_dinero(cuenta, memoria);
     let mut o = Objetivo {
         ultima,
         bolsa: true,
@@ -1027,7 +1045,7 @@ pub(super) fn repartir(
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
-    } = vivo.pesos(mirada, ahora, cuenta, reglas, memoria)?;
+    } = vivo.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria)?;
     o.delante = vivo.abierta() && vivo.ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();

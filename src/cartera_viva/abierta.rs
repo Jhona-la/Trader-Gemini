@@ -2674,10 +2674,19 @@ mod pruebas {
             let mut o = o.unwrap();
             b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
             b.pasa(1);
-            let mirada = Mirada::pide(&b, true).await.unwrap();
+            let mut mirada = Mirada::pide(&b, true).await.unwrap();
+            let orden = |o: &Objetivo| o.vivo.as_ref().unwrap().orden(patrimonio).unwrap();
+            // Sin precios se quedan los pesos de antes, y con ellos su regla
+            let precios = std::mem::take(&mut mirada.precios);
+            let (pesos, era) = (o.pesos.clone(), orden(&o));
+            o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
+            assert_eq!((&o.pesos, orden(&o)), (&pesos, era));
+            mirada.precios = precios;
             o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
             let hay = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs())) * 14.0 * patrimonio;
             assert!((hay - mayor).abs() < 1e-6, "{antes} {patrimonio} {hay}");
+            // La orden más pequeña que se admite también es la de la regla de ahora
+            assert_eq!(orden(&o), mayor);
             assert_eq!(o.pesos[&nombre(4)].0, 0.0);
         }
     }
