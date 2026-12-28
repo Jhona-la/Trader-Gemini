@@ -49,15 +49,16 @@ pub struct Director {
 
 impl Default for Director {
     fn default() -> Self {
+        let ville = VilleEProcess::with_bounds(ALFA_FALSACION, 0.6, 0.9);
         Self {
-            ville: VilleEProcess::with_bounds(ALFA_FALSACION, 0.6, 0.9)
-                .expect("límites constantes válidos"),
+            // Con unos límites que no valen nace roto, y así no abre nada
+            roto: ville.is_err(),
+            ville: ville.unwrap_or_default(),
             pares: [(0.0, 0.0); VENTANA],
             fracciones: [(0.0, 1.0); VENTANA],
             activo: 0.0,
             evidencia: 1.0,
             parado: false,
-            roto: false,
         }
     }
 }

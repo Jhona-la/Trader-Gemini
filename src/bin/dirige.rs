@@ -161,13 +161,13 @@ fn preparar(lista: &mut [Escalon], noche: bool, quita: &[String]) -> Resultado<(
                 && r.promesa.iter().all(|p| p.vale(r.suerte));
             exige(bien, &format!("regla o promesa inválida «{id}»"))?;
         }
-        e.apuestas = vec![nueva(); e.reglas.len()];
+        e.apuestas = vec![nueva()?; e.reglas.len()];
     }
     Ok(())
 }
 
-fn nueva() -> VilleEProcess {
-    VilleEProcess::with_bounds(0.05, 0.25, 0.90).expect("límites constantes")
+fn nueva() -> Resultado<VilleEProcess> {
+    Ok(VilleEProcess::with_bounds(0.05, 0.25, 0.90)?)
 }
 
 impl Escalon {
@@ -199,7 +199,7 @@ impl Escalon {
             }
         }
         if antes != self.titular {
-            self.apuestas.fill(nueva());
+            self.apuestas.fill(nueva()?);
         }
         Ok(pruebas)
     }
@@ -372,7 +372,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
     let fecha = ultima.ok_or("SESIONES sin datos")?;
     let dia = fecha.to_string();
     let vence = fecha + chrono::Days::new(5);
-    let hora = vence.and_hms_opt(5, 0, 0).unwrap();
+    let hora = vence.and_hms_opt(5, 0, 0).ok_or("fecha fuera de rango")?;
     let caduca = hora.and_utc().timestamp_millis();
     let mut nota = format!("# Decisión del {dia}\n\nCuenta de {saldo} USD, máximo de {pico} USD. Al vencer el {vence} a medianoche en Bogotá ({caduca} ms Unix), la cartera usa la mitad.\n");
     nota.push_str("\nLa bolsa abierta usa noche y la cerrada usa cierre. Para sustituir a la titular, una rival necesita reunir 20 veces el número de suplentes.\n");
@@ -572,7 +572,8 @@ mod pruebas {
             .iter()
             .all(|p| p["evidencia"].as_f64().unwrap() >= 40.0));
         assert_eq!(e.titular, 2);
-        assert!(e.apuestas.iter().all(|v| *v == nueva()));
+        let limpia = nueva().unwrap();
+        assert!(e.apuestas.iter().all(|v| *v == limpia));
     }
 
     #[test]
