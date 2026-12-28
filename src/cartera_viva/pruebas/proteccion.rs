@@ -446,13 +446,42 @@ async fn relevo_corte_tras_el_primer_cotejo() {
     aceptar(b.as_ref(), &mut r, &ruta).await;
 }
 
+/// El caso que debe fallar: Binance no contesta a la primera, el programa se va y lo heredado se queda sin nadie.
+#[tokio::test(start_paused = true)]
+async fn el_relevo_insiste_si_binance_no_contesta() {
+    let (b, mut m) = iniciar();
+    let u = diario_relevo("insiste");
+    let lleva = Mapa::from([(A.into(), 1.)]);
+    m.registro.diario.relevo = Some(lleva.clone());
+    {
+        let mut plaza = b.plaza.lock().unwrap();
+        plaza.posiciones = lleva;
+        plaza.sin_condicionales = true;
+    }
+    let mut config = Configuracion {
+        alto: &u.with_extension("alto"),
+        ..Default::default()
+    };
+    let mut motores = [(b.as_ref(), &mut m.registro, u.as_path())];
+    // Tras seis veces lo deja como estaba.
+    recibir(&mut motores, &mut config).await.unwrap_err();
+    let vuelve = async {
+        tokio::time::sleep(3 * RESPIRO).await;
+        b.plaza.lock().unwrap().sin_condicionales = false;
+    };
+    let (recibe, ()) = tokio::join!(recibir(&mut motores, &mut config), vuelve);
+    recibe.unwrap();
+    assert!(m.registro.diario.relevo.is_none() && m.registro.diario.recibido);
+}
+
 /// El caso que debe fallar: un motor entrega y el otro no llegó, y el que entra toma del segundo los archivos del que se fue.
 #[tokio::test]
 async fn relevo_a_medias_no_trae_los_archivos_del_que_se_fue() {
-    for cae in [false, true] {
+    // Sin caída, y con la escritura de cada motor que no llega al disco.
+    for cae in [None, Some(0), Some(1)] {
         let (b, mut m) = iniciar();
         let (otra, mut n) = iniciar();
-        let u = diario_relevo(if cae { "a_medias_y_cae" } else { "a_medias" });
+        let u = diario_relevo(&format!("a_medias_{cae:?}"));
         let v = u.with_extension("bolsa");
         let cambio = |numero: u64| {
             let v = json!({"numero":numero,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
@@ -467,15 +496,16 @@ async fn relevo_a_medias_no_trae_los_archivos_del_que_se_fue() {
             alto: &u.with_extension("alto"),
             ..Default::default()
         };
-        if cae {
-            // La segunda escritura no llega al disco. Se vuelve con lo que haya en él.
+        if let Some(cual) = cae {
+            // Se vuelve con lo que haya en el disco.
             m.registro.guardar(&u).unwrap();
             n.registro.guardar(&v).unwrap();
-            let no_llega = v.join("no_llega");
+            let mut rutas = [u.clone(), v.clone()];
+            rutas[cual] = rutas[cual].join("no_llega");
             recibir(
                 &mut [
-                    (b.as_ref(), &mut m.registro, &u),
-                    (otra.as_ref(), &mut n.registro, &no_llega),
+                    (b.as_ref(), &mut m.registro, &rutas[0]),
+                    (otra.as_ref(), &mut n.registro, &rutas[1]),
                 ],
                 &mut config,
             )
@@ -497,7 +527,7 @@ async fn relevo_a_medias_no_trae_los_archivos_del_que_se_fue() {
         for (ruta, numero, recibido) in [(&u, 9, false), (&v, 8, true)] {
             let d = Registro::leer(ruta, "prueba".into()).unwrap().diario;
             let cambio = serde_json::to_value(&d.cambio).unwrap();
-            assert_eq!(cambio, json!({"numero":numero,"entorno":{}}), "{cae}");
+            assert_eq!(cambio, json!({"numero":numero,"entorno":{}}), "{cae:?}");
             assert_eq!(d.recibido, recibido);
         }
     }
