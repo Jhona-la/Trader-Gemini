@@ -3031,8 +3031,13 @@ impl Testnet {
                 return;
             }
             r.proxima = Some(inicio + Duration::from_secs(30));
-            r.propias
-                .retain(|_, (_, t)| inicio.duration_since(*t).as_secs() < 120);
+            let RevisionOrdenes {
+                propias, en_diario, ..
+            } = r;
+            propias.retain(|id, (_, t)| {
+                en_diario.iter().any(|d| d.contains(id))
+                    || inicio.duration_since(*t).as_secs() < 120
+            });
         }
         for (ruta, campo) in [(ABIERTAS, "clientOrderId"), (CONDICIONALES, "clientAlgoId")] {
             let lista = self
@@ -3518,6 +3523,8 @@ use cupo::Estado as Comun;
 #[derive(Default)]
 struct RevisionOrdenes {
     propias: Mapa<(String, Instant)>,
+    /// Las que siguen en el diario de cada motor. Ésas no caducan aunque Binance pase minutos sin contestar.
+    en_diario: [BTreeSet<String>; 2],
     proxima: Option<Instant>,
     ultima: Option<Instant>,
     ajena: bool,
@@ -3539,14 +3546,18 @@ impl RevisionOrdenes {
     fn recordar(&mut self, registro: &Registro, indice: usize) {
         let prefijo = [PREFIJO, oido::PREFIJO_BOLSA][indice];
         let t = Instant::now();
-        for (id, s) in &registro.pendientes {
-            self.propias
-                .insert(format!("{prefijo}{id}"), (s.clone(), t));
-        }
-        for (s, seguro) in &registro.diario.seguros {
-            for id in seguro.vivas.keys() {
-                self.propias.insert(id.clone(), (s.clone(), t));
+        // La que acaba de salir del diario empieza ahora a caducar: aún puede venir en una lista pedida antes.
+        for id in std::mem::take(&mut self.en_diario[indice]) {
+            if let Some((_, visto)) = self.propias.get_mut(&id) {
+                *visto = t;
             }
+        }
+        let ordenes = (registro.pendientes.iter()).map(|(id, s)| (format!("{prefijo}{id}"), s));
+        let paradas = (registro.diario.seguros.iter())
+            .flat_map(|(s, seguro)| seguro.vivas.keys().map(move |id| (id.clone(), s)));
+        for (id, s) in ordenes.chain(paradas) {
+            self.en_diario[indice].insert(id.clone());
+            self.propias.insert(id, (s.clone(), t));
         }
     }
 }
