@@ -537,7 +537,7 @@ async fn un_salto_que_solo_falla_por_costes_impide_lista() {
 }
 
 #[tokio::test]
-async fn nueve_empresas_con_lado_ocho_no_resisten() {
+async fn nueve_empresas_con_lado_ocho_resisten_el_diez_en_un_lado() {
     let mut d = con(9);
     d["salto"] = json!(0.10);
     for t in d[TRAMOS].as_array_mut().unwrap() {
@@ -560,11 +560,20 @@ async fn nueve_empresas_con_lado_ocho_no_resisten() {
         })
         .collect::<Vec<_>>());
     let h = hoja(d.clone()).await;
-    assert!(!h.lista);
-    let lado = h.cuenta["lado_prudente"].as_f64().unwrap();
-    assert!((lado - 5.12).abs() < 1e-9);
-    d["salto"] = json!(0.03);
-    assert!(hoja(d.clone()).await.lista);
+    assert!(h.lista, "{}", h.markdown());
+    assert_eq!(h.cuenta["resiste_salto_10"], true);
+    // Con siete de los nueve del mismo lado ya no: ni comprados ni vendidos.
+    for signo in [1., -1.] {
+        let mut x = d.clone();
+        for (i, f) in x["cesta"].as_array_mut().unwrap().iter_mut().enumerate() {
+            f[1] = json!(if i < 7 { 70. * signo } else { -70. * signo });
+            f[2] = json!(1.);
+        }
+        let h = hoja(x).await;
+        assert!(!h.lista && h.cuenta["resiste_salto_10"] == false);
+        let lado = h.cuenta["lado_prudente"].as_f64().unwrap();
+        assert!(lado > 6. && lado < 9.5, "{lado}");
+    }
     d[TRAMOS] = json!([]);
     assert!(!hoja(d).await.lista);
 }

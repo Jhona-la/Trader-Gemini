@@ -31,9 +31,11 @@ pub trait Fuente {
     fn calendario(&self) -> Option<Value> {
         calendario_firmado()
     }
+    /// Lo que aguanta siempre, en el lado más cargado, la regla que más crece con 50 dólares: ninguno de
+    /// sus 76.978 minutos de 66 días se liquida con el 7,5 por ciento. DICTAMEN_DEL_SALTO, 28 dic 2026.
     fn salto(&self) -> f64 {
         std::env::var_os("TG_CARTERA_SALTO")
-            .map_or(0.10, |x| x.to_string_lossy().parse().unwrap_or(f64::NAN))
+            .map_or(0.075, |x| x.to_string_lossy().parse().unwrap_or(f64::NAN))
     }
     fn cesta(&self) -> Value {
         std::env::var_os("TG_CARTERA_CESTA").map_or_else(

@@ -220,19 +220,27 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
                 .map(|(s, q, coste)| json!({"simbolo":s,"nominal":q,"coste_unitario":coste}))
                 .collect::<Vec<_>>());
         }
+        // Entero en el lado que peor lo lleve, con el otro quieto. Eso cubre también la mitad en los dos a la
+        // vez, porque el lado más cargado lleva al menos la mitad de todo.
+        let golpes = [[salto, 0.], [0., salto]];
         let sobra = |escala: f64| -> Option<f64> {
-            let mut saldo = c.patrimonio;
-            for (s, q, coste) in &filas {
-                let n = escala * q.abs();
-                let tras_salto = n * (1. - q.signum() * salto);
-                saldo -= n * salto
-                    + n.max(tras_salto) * coste
-                    + mantenimiento::margen(c.tramos.get(s)?, tras_salto)?;
+            let mut peor = f64::INFINITY;
+            for golpe in &golpes {
+                let mut saldo = c.patrimonio;
+                for (s, q, coste) in &filas {
+                    let mueve = golpe[usize::from(*q < 0.)];
+                    let n = escala * q.abs();
+                    let tras_salto = n * (1. - q.signum() * mueve);
+                    saldo -= n * mueve
+                        + n.max(tras_salto) * coste
+                        + mantenimiento::margen(c.tramos.get(s)?, tras_salto)?;
+                }
+                peor = peor.min(saldo);
             }
-            Some(saldo)
+            Some(peor)
         };
         let margen = sobra(1.).ok_or("salto fuera de tramos")?;
-        h.lineas.push(format!("Saldo tras pérdida, mantenimiento, dos cruces, hueco y un pago adverso · {margen:.4} USDT"));
+        h.lineas.push(format!("Saldo tras el salto en el peor de los dos lados, mantenimiento, dos cruces, hueco y un pago adverso · {margen:.4} USDT"));
         let lado = lados[0].max(lados[1]) / c.patrimonio;
         if margen <= 0. {
             resiste = false;
@@ -247,7 +255,7 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
             }
             let seguro = (lado * bajo * 100.).floor() / 100.;
             h.cuenta["lado_prudente"] = json!(seguro);
-            h.anotar(false, format!("Lado {lado:.2} · salto del {:.2} % · faltan {:.4} USDT · reducir proporcionalmente a lado {seguro:.2} o menos", salto*100., -margen));
+            h.anotar(false, format!("Lado {lado:.2} · salto del {:.2} % en un lado · faltan {:.4} USDT · reducir proporcionalmente a lado {seguro:.2} o menos", salto*100., -margen));
         }
     }
     h.cuenta["salto_exigido"] = json!(salto);
@@ -257,7 +265,7 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
     }
     h.anotar(
         resiste,
-        format!("Salto adverso con costes {:.2} %", salto * 100.),
+        format!("Salto con costes del {:.2} % en un lado", salto * 100.),
     );
     Ok(())
 }
