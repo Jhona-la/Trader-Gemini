@@ -3614,6 +3614,8 @@ impl Seguimiento {
 use cupo::Estado as Comun;
 #[derive(Default)]
 struct RevisionOrdenes {
+    unidades: Mapa<Value>,
+    bajas: Mapa<u64>,
     calendario: Option<Value>,
     propias: Mapa<(String, Instant)>,
     /// Las que siguen en el diario de cada motor. Ésas no caducan aunque Binance pase minutos sin contestar.
@@ -3661,7 +3663,33 @@ impl Comun {
             lista.values_mut().for_each(|v| *v = false);
             for f in filas(&info["symbols"])? {
                 if let Some(vale) = lista.get_mut(simbolo(f)?) {
-                    *vale = cerrada::es_suyo(f)
+                    let s = simbolo(f)?.to_owned();
+                    let lote = f["filters"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|x| x["filterType"] == "LOT_SIZE"));
+                    let unidad = serde_json::json!([
+                        f["baseAsset"],
+                        f["contractSize"],
+                        f["quantityPrecision"],
+                        lote.map(|x| &x["stepSize"])
+                    ]);
+                    let mut baja = f["deliveryDate"].as_u64().unwrap_or(0);
+                    if let Some(a) = &self.revision.calendario {
+                        for campo in ["division_ms", "suspension_ms", "baja_ms"] {
+                            if let Some(fecha) = a[s.as_str()].get(campo) {
+                                baja = baja.min(fecha.as_u64().unwrap_or(0));
+                            }
+                        }
+                    }
+                    self.revision.bajas.insert(s.clone(), baja);
+                    let original = self
+                        .revision
+                        .unidades
+                        .entry(s)
+                        .or_insert_with(|| unidad.clone());
+                    *vale = *original == unidad
+                        && baja > 0
+                        && cerrada::es_suyo(f)
                         && f["underlyingType"] == "EQUITY"
                         && f["status"] == "TRADING"
                         && f["marginAsset"] == "USDT";
@@ -3669,6 +3697,18 @@ impl Comun {
             }
         }
         Ok(())
+    }
+
+    fn retirar_empresa(&self, s: &str, t: u64) -> bool {
+        self.empresas
+            .as_ref()
+            .is_some_and(|lista| lista.contains_key(s))
+            && (!self.permitida(s)
+                || self
+                    .revision
+                    .bajas
+                    .get(s)
+                    .is_some_and(|b| *b < t.saturating_add(RETIRADA_MS)))
     }
 
     fn plaza_vigente(&self, s: &str, t: u64) -> bool {
@@ -3776,6 +3816,7 @@ impl Comun {
         };
         // Si cambió la marca hay que volver a calcular las bandas y el mínimo.
         self.permitida(s)
+            && !self.retirar_empresa(s, t)
             && self.plaza_vigente(s, t)
             && p.vence == self.marcas[s].0 + MINUTO_MS
             && self.cabe_el_margen(t).is_some()
@@ -3792,10 +3833,11 @@ impl Comun {
         compra: f64,
     ) -> Option<()> {
         let (s, cierre) = (&p.simbolo, p.no_abre());
-        if !cierre && !self.plaza_vigente(s, t) {
+        if !cierre && (!self.plaza_vigente(s, t) || !self.permitida(s)) {
             return None;
         }
-        if !cierre && self.empresas.is_some() && (!r.as_ref()?.bolsa || !self.permitida(s)) {
+        if !cierre && self.empresas.is_some() && (!r.as_ref()?.bolsa || self.retirar_empresa(s, t))
+        {
             return None;
         }
         if self.tope.is_none() && self.fotos.is_empty() || cierre && p.precio.is_none() {
@@ -4401,6 +4443,13 @@ impl Motor {
             }
             let lineas = r.nombres.iter().enumerate();
             for (i, s) in lineas.filter(|(i, _)| solo.is_none_or(|j| *i == j)) {
+                if r.bolsa
+                    && (comun.retirar_empresa(s, ahora)
+                        || comun.tope.is_some()
+                            && r.filtros[i].entrega < ahora.saturating_add(RETIRADA_MS))
+                {
+                    r.mesa.retirar_contrato(i);
+                }
                 if !comun.permitida(s)
                     || !comun.plaza_vigente(s, ahora)
                     || self.registro.diario.sin_abrir.contains(s)

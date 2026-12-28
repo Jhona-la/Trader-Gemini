@@ -229,6 +229,13 @@ impl Mesa {
         l.meta = l.meta.clamp(l.posicion.min(0.0), l.posicion.max(0.0));
     }
 
+    /// Conservar la antigüedad del cierre si ya se estaba saliendo.
+    pub fn retirar_contrato(&mut self, moneda: usize) {
+        if self.lineas[moneda].meta != 0.0 {
+            self.quiero(moneda, 0.);
+        }
+    }
+
     /// Ninguna orden viva en ninguna moneda.
     pub fn quieta(&self) -> bool {
         self.lineas.iter().all(|l| l.viva.is_none())

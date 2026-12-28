@@ -896,6 +896,13 @@ pub(super) fn calendario_firmado() -> Option<Value> {
 
 pub(super) fn validar_plaza(a: &Value, t: u64) -> DatoLeido<()> {
     use chrono::Datelike;
+    for campo in ["division_ms", "suspension_ms", "baja_ms"] {
+        if a.get(campo)
+            .is_some_and(|x| x.as_u64().is_none_or(|u| u < t.saturating_add(RETIRADA_MS)))
+        {
+            return Err("división, suspensión o baja próxima");
+        }
+    }
     let plaza = a["plaza"]
         .as_str()
         .ok_or("falta plaza o calendario firmado")?;

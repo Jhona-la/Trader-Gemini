@@ -1716,7 +1716,7 @@ fn al_pedir_una_entrada_vuelve_a_mirar_las_setenta_y_dos_horas() {
         let s = "C00USDT";
         let reglas = Mapa::from([(s.into(), regla)]);
         let o = de_bolsa(Mapa::from([(s.into(), (0.2, 100.))]));
-        for (lleva, meta, sale) in [(0., 0.1, abre), (0.1, 0., true)] {
+        for (lleva, meta, sale) in [(0., 0.1, abre), (0.1, 0., true), (0.1, 0.1, !abre)] {
             let (_, mut m) = dos_motores(Some(14.));
             let mut c = cuenta(0., 50.);
             c.posiciones.insert(s.into(), lleva);
@@ -1728,7 +1728,7 @@ fn al_pedir_una_entrada_vuelve_a_mirar_las_setenta_y_dos_horas() {
                 .gestionar(T, &Mapa::from([(s.into(), libro(T)[S])]), false, None)
                 .unwrap();
             assert_eq!(v.len(), usize::from(sale));
-            if lleva > 0. {
+            if sale && lleva > 0. {
                 assert!(v[0].no_abre());
             }
         }
@@ -2253,4 +2253,32 @@ fn dos_marcas_piden_la_foto_sin_esperar_treinta_segundos() {
             assert!(m.registro.diario.frenada);
         }
     }
+}
+
+#[test]
+fn flex_se_retira_antes_del_29_y_no_reabre_tras_division() {
+    let baja = 1_798_556_400_000_u64; // 29 de diciembre de 2026, 15 UTC
+    let mut info = cerrada::pruebas::info();
+    let mut comun = Comun::default();
+    comun.empresas = Some(Mapa::from([("FLEXUSDT".into(), true)]));
+    info["symbols"][0]["symbol"] = json!("FLEXUSDT");
+    info["symbols"][0]["deliveryDate"] = json!(baja);
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(!comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS));
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS + 1));
+    for evento in ["division_ms", "suspension_ms", "baja_ms"] {
+        let mut a = json!({"FLEXUSDT":{}});
+        a["FLEXUSDT"][evento] = json!(baja - 2 * MS_POR_DIA_UTC);
+        comun.revision.calendario = Some(a);
+        comun.confirmar_empresas(&info).unwrap();
+        assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
+    }
+    comun.revision.calendario = None;
+    info["symbols"][0]["status"] = json!("HALT");
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
+    info["symbols"][0]["status"] = json!("TRADING");
+    info["symbols"][0]["contractSize"] = json!("2");
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
 }
