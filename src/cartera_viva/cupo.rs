@@ -27,6 +27,8 @@ pub(super) struct Estado {
     pub(super) desfasadas: BTreeSet<String>,
     pub(super) fotos: Vec<Cuenta>,
     pub(super) tope: Option<f64>,
+    pub(super) relojes: Vec<Instant>,
+    pub(super) despachos: Vec<Instant>,
     pub(super) oscuras: Option<f64>,
     pub(super) coberturas: Mapa<Mapa<(f64, u64)>>,
     pub(super) valores: Mapa<f64>,

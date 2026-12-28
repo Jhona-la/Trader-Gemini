@@ -880,6 +880,21 @@ async fn la_parada_rechazada_no_libera_el_contrato() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn reloj_corto_se_renueva_a_veinte() {
+    let (b, mut m) = iniciar();
+    oido::abre(&m.comun).oscuras = Some(2.);
+    m.registro.pendientes.insert(7, A.into());
+    for (ms, fin) in [(0, 60_000), (19_999, 60_000), (20_000, 80_000)] {
+        b.plaza.lock().unwrap().avanzar(T + ms);
+        m.renovar(&b, T + ms, false);
+        while let Some(fin) = m.auxiliares.join_next().await {
+            m.acuse_parada(fin.unwrap(), T + ms);
+        }
+        assert_eq!(b.plaza.lock().unwrap().vencen[A], T + fin);
+    }
+}
+
 async fn pulso(b: &Arc<Simulada>, m: &mut Motor, ms: u64, marca: f64, fin: bool) {
     b.plaza.lock().unwrap().avanzar(T + ms);
     let mut c = b.cuenta(false).await.unwrap();

@@ -3210,6 +3210,13 @@ impl Bolsa for Testnet {
         if self.paradas.is_none() || !self.es_suyo(s)? {
             return Err("fuera de bolsa".into());
         }
+        // La consulta previa a un cero puede retrasarlo hasta otra ventana.
+        if p.ruta == "/fapi/v1/countdownCancelAll" {
+            let mut c = oido::abre(&self.estado_api);
+            if c.oscuras.is_some() && !Comun::anotar_reloj(&mut c.despachos, Instant::now()) {
+                return Err("sin peso para el reloj".into());
+            }
+        }
         let (http, texto) = self.enviar(p).await?.ok_or("sin turno")?;
         parada::contestacion(http, &texto)
     }

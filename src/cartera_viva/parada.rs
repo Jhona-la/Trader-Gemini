@@ -30,6 +30,8 @@ pub(super) struct Seguro {
     // Precio con signo y última confirmación. Cero obliga a consultar antes de repetir.
     pub(super) vivas: Mapa<(f64, u64)>,
     renovar: u64,
+    #[serde(default)]
+    plazo_ms: u64,
     // Queda en el diario desde el envío hasta que se conoce su resultado.
     #[serde(default)]
     consultar_reloj: bool,
@@ -55,6 +57,46 @@ pub(super) fn leer(v: &Value) -> Option<(&str, &str, f64)> {
     (tipo && cierre && p > 0.0 && id.len() <= 36 && n.parse::<u64>().ok()?.to_string() == n)
         .then_some((s, id, x))
 }
+fn plazos(n: usize) -> (u64, u64) {
+    if n < 20 {
+        (60_000, 20_000)
+    } else {
+        (120_000, 45_000)
+    }
+}
+
+impl Comun {
+    fn turno_reloj(&mut self, t: Instant) -> bool {
+        Self::anotar_reloj(&mut self.relojes, t)
+    }
+
+    pub(super) fn anotar_reloj(ventana: &mut Vec<Instant>, t: Instant) -> bool {
+        ventana.retain(|&u| t.saturating_duration_since(u) < Duration::from_secs(60));
+        if ventana.len() >= 59 {
+            return false;
+        }
+        ventana.push(t);
+        true
+    }
+}
+
+#[test]
+fn reloj_antes_de_seiscientos() {
+    for n in [5, 10, 19] {
+        assert_eq!(plazos(n), (60_000, 20_000));
+    }
+    for n in [20, 33] {
+        assert_eq!(plazos(n), (120_000, 45_000));
+    }
+    let mut c = Comun::default();
+    let t = Instant::now();
+    for _ in 0..59 {
+        assert!(c.turno_reloj(t));
+    }
+    assert!(!c.turno_reloj(t + Duration::from_millis(59_999)));
+    assert!(c.turno_reloj(t + Duration::from_secs(60)));
+}
+
 impl Seguro {
     pub(super) fn bloqueada(&self, t: u64) -> bool {
         let falta = |u| t.saturating_sub(u) >= 120_000;
@@ -282,17 +324,38 @@ impl Motor {
         let lista = async move { bolsa.abiertas().await.map(Arc::new) }.shared();
         // Al despedirse no espera turno, sólo a que conteste el que está en camino.
         let salir = fin && self.entrega.is_none();
+        let (plazo, intervalo) = {
+            let c = oido::abre(&self.comun);
+            if c.oscuras.is_some() {
+                plazos(
+                    c.reservas
+                        .keys()
+                        .chain(r.pendientes.values())
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                )
+            } else {
+                (120_000, 45_000)
+            }
+        };
         let toca = |a: &Seguro| t >= a.proximo || salir && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
             let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
                 (true, 0) if fin && !salir && a.consultar_reloj => 0,
-                (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => 120_000,
+                (false, u) if t >= u && r.pendientes.values().any(|x| x == s) => plazo,
                 _ => continue,
             };
+            {
+                let mut c = oido::abre(&self.comun);
+                if c.oscuras.is_some() && !c.turno_reloj(Instant::now()) {
+                    continue;
+                }
+            }
+            a.plazo_ms = ms;
             let consultar = ms == 0 && a.consultar_reloj;
             a.consultar_reloj = !salir;
-            (a.proximo, a.renovar) = (u64::MAX, if salir { 0 } else { t + 45_000 });
+            (a.proximo, a.renovar) = (u64::MAX, if salir { 0 } else { t + intervalo });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
             let (b, s, lista) = (b.clone(), s.clone(), lista.clone());
             self.auxiliares.spawn(async move {
@@ -324,7 +387,9 @@ impl Motor {
                 a.renovar = 0;
             }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
-            let puesto = v["symbol"] == s && numero(&v["countdownTime"]) == Ok(120_000.0);
+            let puesto = v["symbol"] == s
+                && a.plazo_ms > 0
+                && numero(&v["countdownTime"]) == Ok(a.plazo_ms as f64);
             if puesto || a.renovar == 0 {
                 a.consultar_reloj = false;
                 return;
