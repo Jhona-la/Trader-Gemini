@@ -8,8 +8,8 @@
 //!   1) la hora esta cerrada (sin .jsonl.gz) y los recibos de las dos copias
 //!      hablan del mismo JSONL y del mismo TGLL0001;
 //!   2) los dos archivos EN DISCO son los de sus recibos (bytes y SHA256);
-//!   3) el TGLL0002 rehace el TGLL0001 exacto: lo dice su manifiesto si se
-//!      comprobo al recomprimir y, si no, se rehace ahora;
+//!   3) se exige la receta actual completa y una vuelta exacta con ella.
+//!      Sin constancia de los mismos parámetros se repite la vuelta;
 //!   4) una linea "intencion" en el libro, asentada en disco, ANTES de borrar;
 //!   5) se borra solo el .tgll: el .tgll2, los recibos y el manifiesto quedan;
 //!   6) una linea "retirado" en el libro.
@@ -43,19 +43,19 @@ const COMUNES: [(&str, &str); 6] = [
     ("rows", "rows"),
 ];
 
-fn en_ms(t: SystemTime) -> u64 {
+pub(super) fn en_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn leer_json(ruta: &Path) -> io::Result<Value> {
+pub(super) fn leer_json(ruta: &Path) -> io::Result<Value> {
     fs::read(ruta)
         .and_then(|b| serde_json::from_slice(&b).map_err(io::Error::from))
         .map_err(|e| err(format!("{}: {e}", ruta.display())))
 }
 
 /// true si el archivo en disco tiene los bytes y el SHA256 que dice su recibo.
-fn es_el_de_su_recibo(ruta: &Path, recibo: &Value) -> io::Result<bool> {
+pub(super) fn es_el_de_su_recibo(ruta: &Path, recibo: &Value) -> io::Result<bool> {
     Ok(recibo["bytes"].as_u64() == Some(fs::metadata(ruta)?.len())
         && recibo["sha256"].as_str() == Some(sha_archivo(ruta)?.as_str()))
 }
@@ -71,55 +71,73 @@ pub(super) fn receta(recode: &Value) -> io::Result<codec::Params> {
             .ok_or_else(|| err(format!("recode.json sin {k} valido: no hay receta")))
     };
     Ok(codec::Params {
-        zstd_level: campo("zstd_level")? as i32,
+        zstd_level: i32::try_from(campo("zstd_level")?)
+            .map_err(|_| err("recode.json con zstd_level fuera de rango".into()))?,
         window_log: campo("zstd_window_log")?,
         block_raw_bytes: campo("block_raw_bytes")? as usize,
     })
 }
 
+/// Los parámetros que realmente recibió el codificador en la vuelta.
+pub(super) fn receta_de_vuelta(p: codec::Params) -> Value {
+    json!({
+        "zstd_level": p.zstd_level,
+        "zstd_window_log": p.window_log,
+        "block_raw_bytes": p.block_raw_bytes,
+    })
+}
+
+/// Une al que lee con el que escribe sin pasar el JSONL por el disco: un hilo
+/// hace `leer` hacia un canal acotado y este hace `escribir` desde el.
+pub(super) fn en_cadena<A: Send, B>(
+    leer: impl FnOnce(&mut EscritorCanal) -> io::Result<A> + Send,
+    escribir: impl FnOnce(LectorCanal) -> io::Result<B>,
+) -> io::Result<(A, B)> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+    let (leido, escrito) = thread::scope(|s| {
+        let hilo = s.spawn(move || {
+            let mut w = EscritorCanal {
+                tx,
+                buf: Vec::with_capacity(4 << 20),
+            };
+            let r = leer(&mut w)?;
+            w.flush()?;
+            Ok(r)
+        });
+        // escribir se queda con el receptor: al volver, bien o mal, lo suelta y
+        // el hilo que lee no puede quedarse esperando sitio en el canal.
+        let escrito = escribir(LectorCanal {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        });
+        let leido = hilo
+            .join()
+            .unwrap_or_else(|_| Err(err("el hilo que lee la hora".into())));
+        (leido, escrito)
+    });
+    match (leido, escrito) {
+        (Ok(l), Ok(e)) => Ok((l, e)),
+        // Canal cerrado: el fallo de verdad es el del que escribe.
+        (Err(l), Err(e)) if l.kind() == io::ErrorKind::BrokenPipe => Err(e),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
 /// Lee un TGLL0002 DESDE DISCO, lo decodifica entero y con esas lineas rehace
-/// el TGLL0001 en `salida`. Un hilo decodifica y este codifica, sin escribir el
-/// JSONL. Devuelve el informe del JSONL que paso por el medio, con las cuentas
-/// del lector y las del codificador comparadas entre si.
+/// el TGLL0001 en `salida`. Un hilo decodifica y este codifica. Devuelve el
+/// informe del JSONL que paso por el medio, con las cuentas del lector y las
+/// del codificador comparadas entre si.
 pub(super) fn rehacer(
     origen: &Path,
     p: codec::Params,
     salida: impl Write,
 ) -> io::Result<codec::Report> {
     let entrada = BufReader::with_capacity(1 << 22, fs::File::open(origen)?);
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
-    let (leido, hecho) = thread::scope(|s| {
-        let lector = s.spawn(move || -> io::Result<tgll2::Report> {
-            let mut w = EscritorCanal {
-                tx,
-                buf: Vec::with_capacity(4 << 20),
-            };
-            let r = tgll2::decode(entrada, &mut w)?;
-            w.flush()?;
-            Ok(r)
-        });
-        // encode se queda con el receptor: al volver, bien o mal, lo suelta y el
-        // hilo que decodifica no puede quedarse esperando sitio en el canal.
-        let hecho = codec::encode(
-            LectorCanal {
-                rx,
-                buf: Vec::new(),
-                pos: 0,
-            },
-            salida,
-            p,
-        );
-        let leido = lector
-            .join()
-            .unwrap_or_else(|_| Err(err("hilo del decodificador TGLL0002".into())));
-        (leido, hecho)
-    });
-    let (l, h) = match (leido, hecho) {
-        (Ok(l), Ok(h)) => (l, h),
-        // Canal cerrado: el fallo de verdad es el del codificador.
-        (Err(e), Err(h)) if e.kind() == io::ErrorKind::BrokenPipe => return Err(h),
-        (Err(e), _) | (_, Err(e)) => return Err(e),
-    };
+    let (l, h) = en_cadena(
+        |w| tgll2::decode(entrada, w),
+        |r| codec::encode(r, salida, p),
+    )?;
     if (l.raw_sha256.as_str(), l.raw_bytes, l.lines)
         != (h.raw_sha256.as_str(), h.raw_bytes, h.lines)
     {
@@ -164,17 +182,19 @@ pub(super) fn retirar(tgll1: &Path, libro: &Path) -> io::Result<Value> {
         return Err(no("el .tgll2 no es el de su manifiesto"));
     }
 
-    // 3. El TGLL0002 rehace el TGLL0001 exacto.
+    // 3. La huella por sí sola no acredita la receta que queda en disco.
+    let actual = receta(&recode)?;
     let es_el_mismo =
         |sha: &Value, bytes: &Value| *sha == recode["sha256"] && *bytes == recode["bytes"];
-    let ya_comprobado = es_el_mismo(
-        &gemelo["retorno_tgll1_sha256"],
-        &gemelo["retorno_tgll1_bytes"],
-    );
+    let ya_comprobado = gemelo["retorno_tgll1_receta"] == receta_de_vuelta(actual)
+        && es_el_mismo(
+            &gemelo["retorno_tgll1_sha256"],
+            &gemelo["retorno_tgll1_bytes"],
+        );
     let t = Instant::now();
     if !ya_comprobado {
         let mut hu = Huella::nuevo();
-        rehacer(&queda, receta(&recode)?, &mut hu)?;
+        rehacer(&queda, actual, &mut hu)?;
         if !es_el_mismo(&json!(hu.hex()), &json!(hu.bytes)) {
             return Err(no("el TGLL0002 no rehace el mismo TGLL0001"));
         }
@@ -200,6 +220,13 @@ pub(super) fn retirar(tgll1: &Path, libro: &Path) -> io::Result<Value> {
     agregar_a_registro(libro, &intencion)?;
 
     // 5 y 6. Borrar solo el .tgll y dejar constancia.
+    // El cotejo y el asiento pueden tardar. Si cambió alguno de los dos recibos, conservar la cinta.
+    if leer_json(&junto("recode.json"))? != recode {
+        return Err(no("cambió el recode.json durante la comprobación"));
+    }
+    if leer_json(&junto("tgll2.json"))? != gemelo {
+        return Err(no("cambió el tgll2.json durante la comprobación"));
+    }
     fs::remove_file(tgll1)?;
     let retirado = json!({
         "evento": "retirado",

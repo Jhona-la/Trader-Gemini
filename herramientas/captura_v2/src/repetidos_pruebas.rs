@@ -85,7 +85,7 @@ fn en(dias: u64) -> SystemTime {
 }
 
 fn id(p: &Path) -> (u64, u64) {
-    identidad(p, &fs::metadata(p).unwrap()).unwrap().0
+    identidad(p).unwrap().0
 }
 
 fn sola(p: &Path) -> bool {
@@ -170,10 +170,22 @@ fn lo_que_se_guarda_mientras_se_miraba_no_se_pisa() {
         for l in ["uno", "dos"] {
             c.lote(m.0.join("salidas").join(l), en(15), &[]);
         }
-        let f = [0, 1].map(|i| Ficha::de(&c, i).unwrap());
+        let f = [0, 1].map(|i| {
+            Ficha::de(
+                &c,
+                Nombre {
+                    i,
+                    id: id(&c.ruta(i)),
+                },
+            )
+            .unwrap()
+        });
         if !cambia.is_empty() {
             // Como guarda un editor: otro archivo con ese nombre, del mismo tamaño y con la misma fecha
-            let (p, nuevo) = (m.0.join("salidas").join(cambia).join("x.txt"), m.0.join("n"));
+            let (p, nuevo) = (
+                m.0.join("salidas").join(cambia).join("x.txt"),
+                m.0.join("n"),
+            );
             fs::write(&nuevo, "nuevo".repeat(5000)).unwrap();
             pon_fecha(&nuevo, fs::metadata(&p).unwrap().modified().unwrap()).unwrap();
             fs::rename(&nuevo, p).unwrap();
@@ -234,6 +246,25 @@ fn hay_archivos_que_no_se_unen_nunca() {
 }
 
 #[test]
+fn respeta_salvo_al_entrar_en_los_objetos_de_git() {
+    let m = Mesa::nueva("objetos");
+    let objeto = m.pon("integrador/.git/objects/uno", "igual");
+    let dir = objeto.parent().unwrap();
+    let mut c = Cerradas::default();
+    c.lote(dir.parent().unwrap().into(), en(15), &[clave(dir)]);
+    assert_eq!(c.mirados, 0);
+    assert!(c.archivos.is_empty());
+    #[cfg(unix)]
+    {
+        let git = m.0.join("otro/.git");
+        fs::create_dir_all(&git).unwrap();
+        std::os::unix::fs::symlink(dir, git.join("objects")).unwrap();
+        c.lote(git, en(15), &[]);
+        assert_eq!(c.mirados, 0);
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn no_entra_en_enlaces_ni_cuenta_dos_veces_lo_ya_unido() {
     let m = Mesa::nueva("enlaces");
@@ -266,6 +297,82 @@ fn el_que_tiene_otro_nombre_fuera_se_queda_como_esta() {
         assert_eq!((u.archivos, u.se_quedan), (1, 1));
         assert!(id(&a) == id(&c) && id(&b) == id(&fuera) && id(&a) != id(&b));
         assert!(sola(&fuera) == fijo && sola(&a));
+    }
+}
+
+#[test]
+fn de_lo_ya_unido_se_lee_un_nombre_y_se_unen_todos() {
+    let m = Mesa::nueva("nombres");
+    let mut p: Vec<_> = ["a", "b", "c"]
+        .map(|d| m.pon(&format!("salidas/{d}/x.txt"), "igual"))
+        .into();
+    assert_eq!(m.une(16, true).archivos, 2);
+    p.push(m.pon("salidas/d/x.txt", "igual"));
+    // Que la copia suelta sea posterior aun si el reloj redondea las fechas.
+    pon_fecha(&p[3], en(1)).unwrap();
+    let mut c = Cerradas::default();
+    for x in &p {
+        c.lote(x.parent().unwrap().into(), en(16), &[]);
+    }
+    let todos = [0, 1, 2, 3];
+    let indices = |n: &[Nombre]| n.iter().map(|x| x.i).collect::<Vec<_>>();
+    let mut v: Vec<_> = por_archivo(&c, None).iter().map(|n| indices(n)).collect();
+    v.sort();
+    assert_eq!(v, [vec![0, 1, 2], vec![3]]);
+    let g = iguales(&c, None);
+    assert!(g.len() == 1 && indices(&g[0].0) == todos);
+    assert_eq!(m.une(16, true).archivos, 1);
+    assert!(p.iter().all(|x| id(x) == id(&p[0])));
+    // Con todo unido no hay nada que leer entero ni que unir.
+    assert!(por_archivo(&c, None).is_empty());
+    assert!(iguales(&c, None).is_empty());
+}
+
+#[test]
+fn un_nombre_sustituido_no_presta_ni_hereda_la_huella() {
+    let m = Mesa::nueva("sustituido");
+    let a = m.pon("salidas/uno/x.txt", "igual");
+    let b = a.with_file_name("otro.txt");
+    fs::hard_link(&a, &b).unwrap();
+    let mut c = Cerradas::default();
+    c.lote(a.parent().unwrap().into(), en(15), &[]);
+    let otra = m.pon("salidas/dos/x.txt", "igual");
+    c.lote(otra.parent().unwrap().into(), en(15), &[]);
+    let grupos = por_archivo(&c, None);
+    assert_eq!(grupos.len(), 2);
+    let nombres = grupos.iter().find(|g| g.len() == 2).unwrap();
+    // Mismo tamaño y fecha. La ruta que representa a los dos apunta ahora a otros bytes.
+    let primero = nombres[0];
+    let ruta = c.ruta(primero.i);
+    let nuevo = m.pon("nuevo.txt", "nuevo");
+    pon_fecha(&nuevo, c.archivos[primero.i].escrito).unwrap();
+    fs::rename(nuevo, &ruta).unwrap();
+    assert!(huella(&ruta, primero.id, PRINCIPIO).is_none());
+    assert!(Ficha::de(&c, primero).is_none());
+    assert!(Ficha::de(&c, nombres[1]).is_some());
+    assert_eq!(fs::read_to_string(ruta).unwrap(), "nuevo".repeat(5000));
+}
+
+#[test]
+fn al_agrupar_no_cambia_el_permiso_de_un_nombre_excluido() {
+    let m = Mesa::nueva("excluido");
+    let a = m.pon("salidas/uno/x.txt", "igual");
+    let b = a.with_file_name("tambien.txt");
+    fs::hard_link(&a, &b).unwrap();
+    let fuera = m.0.join("salidas/no/x.txt");
+    fs::create_dir_all(fuera.parent().unwrap()).unwrap();
+    fs::hard_link(&a, &fuera).unwrap();
+    let otro = m.pon("salidas/dos/x.txt", "igual");
+    let antes = id(&a);
+    for ejecutar in [false, true] {
+        let u = m.une(15, ejecutar);
+        assert_eq!((u.archivos, u.bytes, u.se_quedan), (0, 0, 2));
+        assert!(id(&otro) != antes && !sola(&otro));
+        for p in [&a, &b, &fuera] {
+            assert_eq!(id(p), antes);
+            assert!(!sola(p));
+        }
+        assert!(m.libro().is_empty());
     }
 }
 
@@ -368,17 +475,7 @@ fn el_vigilante_lo_hace_solo_una_vez_a_la_semana() {
         pon_fecha(p.parent().unwrap(), hace_20).unwrap();
     }
     let (r, _) = m.reglas();
-    let mut v = Vigia {
-        r,
-        modo: None,
-        historia: Vec::new(),
-        nivel: Nivel::Bien,
-        hallazgo: Hallazgo::default(),
-        barrido: 0,
-        unido: Value::Null,
-        uniendo: None,
-        aviso: None,
-    };
+    let mut v = Vigia::sigue(r, None);
     let ahora = ahora_ms();
     v.une_repetidos(ahora).unwrap();
     while !v.uniendo.as_ref().unwrap().is_finished() {
@@ -391,4 +488,52 @@ fn el_vigilante_lo_hace_solo_una_vez_a_la_semana() {
     v.une_repetidos(ahora + 8 * 24 * HORA).unwrap();
     assert!(v.uniendo.is_some());
     v.uniendo.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn salvo_tambien_protege_un_nombre_suelto() {
+    let m = Mesa::nueva("sueltos");
+    let a = m.pon("salidas/uno/guarda.bin", "igual");
+    let b = m.pon("salidas/uno/libre.bin", "igual");
+    let c = m.pon("salidas/dos/otro.bin", "igual");
+    let temporal = m.pon("salidas/tres/.uno~", "reservado");
+    let (r, mut g) = m.reglas();
+    g.salvo.extend([clave(&a), clave(&temporal)]);
+    let antes = id(&a);
+    for ejecutar in [false, true] {
+        let u = unir(&r, &g, en(15), ejecutar, None).unwrap();
+        assert_eq!(u.archivos, 1);
+        assert_eq!(id(&a), antes);
+        assert!(!sola(&a) && temporal.exists());
+        assert_eq!(id(&b) == id(&c), ejecutar);
+        assert_ne!(id(&b), antes);
+    }
+}
+
+#[test]
+fn si_la_raiz_es_git_solo_entran_los_objetos() {
+    let m = Mesa::nueva("raiz_git");
+    let a = m.pon("repo/.git/objects/uno", "igual");
+    let b = m.pon("repo/.git/objects/dos", "igual");
+    let fuera = m.pon("repo/.git/logs/HEAD", "igual");
+    let (r, mut g) = m.reglas();
+    g.donde = vec![m.0.join("repo/.git")];
+    let u = unir(&r, &g, en(15), true, None).unwrap();
+    assert_eq!((u.mirados, u.archivos), (2, 1));
+    assert_eq!(id(&a), id(&b));
+    assert_ne!(id(&a), id(&fuera));
+    assert!(!sola(&fuera));
+}
+
+#[cfg(unix)]
+#[test]
+fn no_sigue_un_enlace_en_la_propia_raiz() {
+    let m = Mesa::nueva("raiz_enlace");
+    let a = m.pon("fuera/uno/x.txt", "igual");
+    let b = m.pon("fuera/dos/x.txt", "igual");
+    std::os::unix::fs::symlink(m.0.join("fuera"), m.0.join("salidas")).unwrap();
+    let u = m.une(15, true);
+    assert_eq!((u.mirados, u.archivos), (0, 0));
+    assert_ne!(id(&a), id(&b));
+    assert!(!sola(&a) && !sola(&b));
 }

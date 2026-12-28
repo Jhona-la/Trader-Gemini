@@ -123,11 +123,6 @@ jobs:
         run: cargo +nightly-2026-06-30 tree --workspace --duplicates --locked
       - name: Tests (${{ matrix.grupo }})
         run: cargo +nightly-2026-06-30 test --no-fail-fast ${{ matrix.paquetes }} --locked -- --test-threads=1
-      - name: El vigilante del disco y el que comprime las cintas
-        if: matrix.grupo == 'telemetria-servidor'
-        # Claude (2026-12-27): borran, unen y comprimen archivos con reglas que sólo tiene Windows, y sus pruebas sólo
-        # se habían pasado en Linux. Tienen su propio Cargo.lock: van aparte del resto.
-        run: cargo +nightly-2026-06-30 test --no-fail-fast --manifest-path herramientas/captura_v2/Cargo.toml --bin cuida_disco --bin recompresor --locked
       - name: Terminal equity report contracts
         if: matrix.grupo == 'entrenador'
         # Exercise the production report with synthetic equity, without loading tapes.
@@ -136,6 +131,47 @@ jobs:
         if: matrix.grupo == 'entrenador'
         # Synthetic sessions exercise the production gate without exchange I/O.
         run: cargo +nightly-2026-06-30 test --no-fail-fast -p trader-gemini-v5 --test host_oms_contract --locked -- --test-threads=1
+
+  herramientas:
+    name: Herramientas en Windows (${{ matrix.proyecto }})
+    runs-on: windows-2022
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - proyecto: captura_v2
+            objetivos: --bin cuida_disco --bin recompresor
+          - proyecto: turbo_guardian
+            # La biblioteca contiene las pruebas del guardián y del avisador.
+            objetivos: --lib --bin turbo_guardian --bin avisa
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTC_WRAPPER: ''
+      MANIFIESTO: herramientas/${{ matrix.proyecto }}/Cargo.toml
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0 (node24)
+        with:
+          persist-credentials: false
+      - name: Preparar el compilador y las dependencias antes de las pruebas
+        run: |
+          rustup toolchain install nightly-2026-06-30 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +nightly-2026-06-30 fetch --locked --manifest-path $env:MANIFIESTO --target x86_64-pc-windows-msvc
+      - name: Compilar los programas de Windows
+        run: cargo +nightly-2026-06-30 build --locked --offline --manifest-path $env:MANIFIESTO ${{ matrix.objetivos }}
+      - name: Probar sin internet
+        # El transporte de las pruebas sólo acepta 127.0.0.1 y omite el proxy.
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: cargo +nightly-2026-06-30 test --locked --offline --no-fail-fast --manifest-path $env:MANIFIESTO ${{ matrix.objetivos }} -- --test-threads=1
 
   meta-analitica:
     # Sol (2026-10-19): los contratos de la meta-analítica del impacto
