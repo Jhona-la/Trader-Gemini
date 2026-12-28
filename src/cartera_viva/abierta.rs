@@ -2513,7 +2513,15 @@ mod pruebas {
 
     /// Un minuto después de la primera decisión: con qué se decide, qué se ve, a qué hora, y lo que se recuerda.
     async fn al_minuto(ajustes: &Ajustes) -> (Objetivo, Mirada, u64, Memoria, Mapa<Reglas>) {
-        let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        si_saltan(2, ajustes).await
+    }
+
+    async fn si_saltan(
+        cuantos: usize,
+        ajustes: &Ajustes,
+    ) -> (Objetivo, Mirada, u64, Memoria, Mapa<Reglas>) {
+        let (mut b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        b.cuantos = cuantos;
         let reglas = cerrada::catalogo(&info()).unwrap();
         let o = calcular(&b, &reglas, T - HORA_MS, ajustes, &de_sobra(), &mut memoria).await;
         b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
@@ -2628,6 +2636,58 @@ mod pruebas {
             aprieta += usize::from(sin_tope[0] > cabe + 100.0);
         }
         assert_eq!(aprieta, 4);
+    }
+
+    /// Hay que comprar el tres y el cinco, y se lleva uno que esta hora no tiene velas. El caso que debe fallar: que ése no quite
+    /// sitio, porque no está en la lista, o que cada uno mire el tope sin contar al que acaba de entrar.
+    #[tokio::test]
+    async fn el_tope_de_un_lado_cuenta_tambien_al_que_no_tiene_velas_y_al_que_acaba_de_entrar() {
+        // Lo que se compra entre los dos, en dólares de los que se mueven como todos
+        let compra = async |lado: Value, lleva: f64, con_precio: bool| {
+            let ajustes = Ajustes {
+                en_uno: Some(1.0),
+                pierde: 0.5,
+                ..con_regla(json!({ "lado": lado }))
+            };
+            let (o, mut mirada, ahora, mut memoria, reglas) = si_saltan(3, &ajustes).await;
+            let v = o.vivo.as_ref().unwrap();
+            let cerrada::Regla::Abierta(dia, _) = &v.regla else {
+                panic!("cerrada");
+            };
+            let mueven = dia.con_todos();
+            let otro = "OTROUSDT".to_string();
+            assert!(!v.nombres.contains(&otro));
+            let mut c = Cuenta {
+                patrimonio: 1_000.0,
+                posiciones: Mapa::from([(otro.clone(), lleva / 100.0)]),
+                palancas: Mapa::from([(otro.clone(), 5)]),
+                ..Default::default()
+            };
+            if con_precio {
+                mirada.precios.insert(otro, 100.0);
+            } else {
+                c.iniciales.insert(otro, lleva.abs() / 5.0);
+            }
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap().pesos;
+            let cuanto = |i: usize| q[&nombre(i)].0 * 7_000.0 * mueven[i].abs().max(0.2);
+            cuanto(3) + cuanto(5)
+        };
+        let todo = compra(Value::Null, 0.0, true).await;
+        assert!(todo > 1_400.0, "{todo}");
+        let caben = todo - 300.0;
+        for (lleva, con_precio, queda) in [
+            (0.0, true, caben),
+            (300.0, true, caben - 300.0),
+            (300.0, false, caben - 300.0),
+            (-300.0, true, caben),
+            (caben, false, 0.0),
+        ] {
+            let hay = compra(json!(caben / 1_000.0), lleva, con_precio).await;
+            // Un lote de cada uno: diez dólares entre los dos
+            let bien = hay < queda + 1e-6 && hay > queda - 20.0;
+            assert!(bien, "{lleva} {con_precio}: {hay} {queda}");
+        }
     }
 
     /// El tres hay que comprarlo y el cuatro venderlo. El caso que debe fallar: que se entre con una nota que no llega, o en el

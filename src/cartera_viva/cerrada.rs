@@ -568,14 +568,24 @@ impl Vivo {
         let mut margen = cuenta.clone();
         margen.iniciales.clear();
         let mut mantenimiento = 0.0;
+        // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
+        // velas, que no están en la lista
+        let mut lados = Lados::default();
+        if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
+            (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
+        }
         for (s, q) in &cuenta.posiciones {
+            let i = self.nombres.iter().position(|x| x == s);
+            let i = i.unwrap_or(self.nombres.len());
             let Some(precio) = valen.get(s) else {
                 // Sin precio este minuto, lo que dice Binance que ocupa
                 let ocupa = cuenta.iniciales.get(s).copied().unwrap_or_default();
+                lados.suma(i, *q, ocupa * cuenta.palanca(s, 0.0) / total);
                 margen.iniciales.insert(s.clone(), ocupa);
                 continue;
             };
             let n = q.abs() * precio;
+            lados.suma(i, *q, n / total);
             margen.reservar(s, n);
             if let Some(ts) = cuenta.tramos.get(s) {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
@@ -852,13 +862,6 @@ impl Vivo {
             } else {
                 0.0
             };
-        }
-        let mut lados = Lados::default();
-        if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
-            (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
-        }
-        for (i, hay) in lleva.iter().enumerate().filter(|(_, x)| x.is_finite()) {
-            lados.suma(i, *hay, hay.abs());
         }
         for i in orden {
             let (s, precio, p) = (&self.nombres[i], precios[i], &mut pesos[i]);
