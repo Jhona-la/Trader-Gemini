@@ -839,11 +839,14 @@ pub fn anticipar_par(
     }
 }
 
+/// Qué ranuras son, cuándo se llenó la última y lo que suman.
+type Confirmadas = (Vec<(usize, u64)>, u64, EntradaCierre);
+
 fn confirmadas(
     posiciones: &quantum_arena::PositionManager,
     largo: bool,
     hasta: u64,
-) -> Option<(Vec<(usize, u64)>, u64, EntradaCierre)> {
+) -> Option<Confirmadas> {
     use std::sync::atomic::Ordering::Acquire;
 
     let mut reservas = Vec::new();
@@ -881,6 +884,15 @@ fn confirmadas(
     Some((reservas, ms, total))
 }
 
+/// Lo que llevaba esa ranura cuando se puso su parada. Cero si no se apuntó.
+fn al_ponerla(simbolo: &str, reserva: (usize, u64)) -> f64 {
+    let altas = ALTAS.lock().unwrap_or_else(|e| e.into_inner());
+    (altas.iter())
+        .filter(|f| f.sym == simbolo && f.entrada.reserva == Some(reserva))
+        .map(|f| f.entrada.cantidad)
+        .fold(0.0, f64::max)
+}
+
 fn misma_cantidad(entrada: EntradaCierre, cantidad: f64) -> bool {
     cantidad > 0.0 && (entrada.cantidad - cantidad).abs() <= cantidad * 1e-12
 }
@@ -897,7 +909,9 @@ pub fn entrada_de_parada(
         // Una salida distinta pudo retirar una ranura sin cambiar el nombre del SL.
         if let [reserva] = reservas.as_slice() {
             total.reserva = Some(*reserva);
-            return (cantidad <= total.cantidad).then_some(total);
+            // La conciliación pudo descontar ya lo que esta parada vendió antes: cabe lo que había al ponerla.
+            let cabe = al_ponerla(simbolo, *reserva).max(total.cantidad);
+            return (cantidad <= cabe).then_some(total);
         }
         return (reservas.len() == 2 && misma_cantidad(total, cantidad)).then_some(total);
     }
@@ -1156,8 +1170,19 @@ mod tests {
         }
         let _ = p.slot_1.close_with_fee();
         for id in ["CONT_oco_0_SL", "wdSL_1"] {
-            let e = entrada_de_parada(Some(&p), "DOSUSDT", true, 7, id, 1.0).unwrap();
+            let leer = |q| entrada_de_parada(Some(&p), "DOSUSDT", true, 7, id, q);
+            let e = leer(1.0).unwrap();
             assert_eq!((e.precio, e.comision_usdt), (100.0, Some(0.25)));
+            // La parada vendió 0,6 y la conciliación los descontó: el último trozo trae el acumulado
+            let queda = |q| {
+                p.slot_0
+                    .quantity
+                    .store(q, std::sync::atomic::Ordering::Relaxed)
+            };
+            queda(0.4);
+            assert_eq!(leer(1.0).unwrap().cantidad, 0.4);
+            assert!(leer(1.5).is_none());
+            queda(1.0);
         }
         let _ = p.slot_0.close_with_fee();
         let leer = |t| entrada_de_cierre(Some(&p), "DOSUSDT", true, t, "CONT_oco_0_SL").unwrap();

@@ -5,7 +5,7 @@
 use execution_engine::client::BinanceClient;
 use execution_engine::order_registry::OrderRegistry;
 use execution_engine::reconciliation::{reconcile_arena_checked, PositionRiskEntry};
-use execution_engine::trade_accounting::BracketClose;
+use execution_engine::trade_accounting::{anticipar_par, BracketClose};
 use execution_engine::user_data_stream::{AccountSink, RemotePosition, UserDataStreamer};
 use quantum_arena::{position::PositionHorizon, symbol_registry, symbols, GlobalArena};
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -26,9 +26,19 @@ impl AccountSink for Cierres {
 /// Un trozo: orden, tipo, cantidad, acumulado y segundos desde la entrada.
 type Trozo = (u64, &'static str, f64, f64, u64);
 
-/// `ranuras` largos de 0,004 a 60.000 con 0,12 de comisión; entre trozo y trozo, una conciliación.
 fn comisiones(ranuras: usize, trozos: &[Trozo]) -> Vec<Option<f64>> {
+    let c = cierres(ranuras, None, trozos);
+    c.iter().map(|c| c.comision_entrada_usdt).collect()
+}
+
+/// `ranuras` largos de 0,004 a 60.000 con 0,12 de comisión; entre trozo y trozo, una conciliación. Con `par`, lo que se
+/// llena es su parada, y el objetivo es el paciente.
+fn cierres(ranuras: usize, par: Option<&str>, trozos: &[Trozo]) -> Vec<BracketClose> {
     let _una = UNA.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var(
+        "TG_OBJETIVO_PACIENTE",
+        if par.is_some() { "1" } else { "0" },
+    );
     symbol_registry::update_registry(vec![symbol_registry::get_official_binance_spec("BTCUSDT")]);
     symbols::update_dynamic_universe(vec!["BTCUSDT".to_string()]);
     let arena = GlobalArena::build_in_own_stack(1_000.0);
@@ -48,6 +58,17 @@ fn comisiones(ranuras: usize, trozos: &[Trozo]) -> Vec<Option<f64>> {
             0.12,
         ));
         p.exchange_confirmed.store(true, Ordering::Release);
+        if let Some(par) = par {
+            let reserva = (i, p.generation.load(Ordering::Acquire));
+            anticipar_par(
+                &arena.coins[0].positions,
+                "BTCUSDT",
+                true,
+                reserva,
+                par,
+                true,
+            );
+        }
     }
     let cierres = Arc::new(Cierres::default());
     let flujo = UserDataStreamer::new(
@@ -59,8 +80,9 @@ fn comisiones(ranuras: usize, trozos: &[Trozo]) -> Vec<Option<f64>> {
     let mut queda = 0.004 * ranuras as f64;
     for (n, (orden, tipo, cantidad, acumulado, segundos)) in trozos.iter().enumerate() {
         let ms = T0 + segundos * 1_000;
+        let id = par.map_or(format!("wdTP_GTX_{orden}"), |par| format!("{par}_SL"));
         let aviso = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":ms,"o":{"s":"BTCUSDT",
-            "c":format!("wdTP_GTX_{orden}"),"S":"SELL","ps":"LONG","o":tipo,"x":"TRADE","X":"PARTIALLY_FILLED",
+            "c":id,"S":"SELL","ps":"LONG","o":tipo,"x":"TRADE","X":"PARTIALLY_FILLED",
             "i":orden,"q":"0.004","l":cantidad.to_string(),"z":acumulado.to_string(),"L":"61000","n":"0.01",
             "N":"USDT","T":ms,"t":n + 1}});
         flujo.dispatch(aviso.to_string().as_bytes());
@@ -84,7 +106,7 @@ fn comisiones(ranuras: usize, trozos: &[Trozo]) -> Vec<Option<f64>> {
     }
     let cierres = cierres.0.lock().unwrap();
     assert_eq!(cierres.len(), trozos.len());
-    cierres.iter().map(|c| c.comision_entrada_usdt).collect()
+    cierres.clone()
 }
 
 fn pagado(c: &[Option<f64>]) -> f64 {
@@ -114,6 +136,20 @@ fn si_el_stop_cierra_el_resto_no_paga_la_comision_del_primer_trozo() {
             (9, "STOP_MARKET", 0.003, 0.003, 90),
         ],
     );
+    assert!((pagado(&c) - 0.12).abs() < 1e-12, "{c:?}");
+}
+
+/// El caso que debe fallar: el acumulado de la parada ya no cabe en lo que dejó la conciliación, y su último trozo se queda sin
+/// precio ni comisión de entrada.
+#[test]
+fn una_parada_en_dos_trozos_tampoco_pierde_su_entrada() {
+    let trozos = [
+        (9, "STOP_MARKET", 0.001, 0.001, 30),
+        (9, "STOP_MARKET", 0.003, 0.004, 90),
+    ];
+    let c = cierres(1, Some("CONT_oco_7"), &trozos);
+    assert!(c.iter().all(|c| c.entry_price == 60_000.0), "{c:?}");
+    let c: Vec<_> = c.iter().map(|c| c.comision_entrada_usdt).collect();
     assert!((pagado(&c) - 0.12).abs() < 1e-12, "{c:?}");
 }
 
