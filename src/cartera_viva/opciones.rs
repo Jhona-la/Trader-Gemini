@@ -5,12 +5,13 @@ use super::{espera_bolsa, Resultado};
 use std::ffi::OsString;
 
 /// Se encienden con un 1.
-const INTERRUPTORES: [&str; 7] = [
+const INTERRUPTORES: [&str; 8] = [
     "TG_CARTERA_SEIS",
     "TG_CARTERA_BOLSA",
     "TG_CARTERA_BOLSA_CADA_PRECIO",
     "TG_CARTERA_BOLSA_DELANTE",
     "TG_CARTERA_BOLSA_PARADA",
+    "TG_CARTERA_BOLSA_SIN_TOPE",
     "TG_CARTERA_MUEVE",
     "TG_CARTERA_RELEVO",
 ];

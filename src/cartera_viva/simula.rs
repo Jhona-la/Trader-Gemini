@@ -1526,6 +1526,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
             suelta: numero("TG_CARTERA_BOLSA_SUELTA"),
             aversion: numero("TG_CARTERA_BOLSA_AVERSION"),
+            sin_tope: std::env::var("TG_CARTERA_BOLSA_SIN_TOPE").as_deref() == Ok("1"),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()
                 .map(|x| x.parse().unwrap()),

@@ -170,6 +170,9 @@ pub struct Configuracion<'a> {
     /// Con la bolsa cerrada, cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo
     /// que pesa el riesgo contra la ganancia, de 5 a 1000. Hacen falta `en_uno`, `suelta_bolsa` y lo aprendido.
     pub aversion_bolsa: Option<f64>,
+    /// Con `aversion_bolsa`, el total de la bolsa cerrada no se queda en `tamano_bolsa`: lo ponen el riesgo y el margen, y cada
+    /// contrato va con la palanca más alta que deja Binance.
+    pub sin_tope_bolsa: bool,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
@@ -221,6 +224,7 @@ impl Default for Configuracion<'_> {
             pierde_bolsa: None,
             suelta_bolsa: None,
             aversion_bolsa: None,
+            sin_tope_bolsa: false,
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
@@ -283,6 +287,10 @@ impl Configuracion<'_> {
                     "mirar todos los contratos a la vez necesita soltar lo que sobra y lo aprendido".into(),
                 );
             }
+        } else if self.sin_tope_bolsa {
+            return Err(
+                "la bolsa sólo va sin tope si se miran todos los contratos a la vez".into(),
+            );
         }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
@@ -370,6 +378,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
         suelta: config.suelta_bolsa,
         aversion: config.aversion_bolsa,
+        sin_tope: config.sin_tope_bolsa,
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
@@ -495,6 +504,10 @@ trait Bolsa: Send + Sync + 'static {
         async {}
     }
     fn revisar_marcas(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Pone en cada contrato esa palanca.
+    fn sube_palancas(&self, _: Mapa<u8>) -> impl Future<Output = ()> + Send {
         async {}
     }
     fn seguir_libros(&self, _: &oido::Canal, _: &[String]) {}
@@ -2834,15 +2847,20 @@ impl Testnet {
         let Some((antes, x)) = baja else {
             return Ok(());
         };
-        let contrato = self.en_usdc()?.contrato(simbolo);
-        let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
-        let pide = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?;
-        if let Err(e) = self.leer(pide).await {
+        let puesta = self.pone_apalancamiento(simbolo, x).await;
+        if puesta.is_err() {
             if let Ok(mut b) = self.apalancamientos.lock() {
                 repite_escalon(&mut b, simbolo, antes, x);
             }
-            return Err(e);
         }
+        puesta
+    }
+
+    async fn pone_apalancamiento(&self, simbolo: &str, x: u8) -> Resultado<()> {
+        let contrato = self.en_usdc()?.contrato(simbolo);
+        let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
+        self.leer(Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?)
+            .await?;
         println!("APALANCAMIENTO {simbolo} {x}");
         Ok(())
     }
@@ -2953,6 +2971,15 @@ impl Bolsa for Testnet {
                 .filter_map(marca)
                 .collect();
             oido::abre(&self.estado_api).marcas = marcas;
+        }
+    }
+
+    async fn sube_palancas(&self, faltan: Mapa<u8>) {
+        for (s, x) in faltan {
+            match self.pone_apalancamiento(&s, x).await {
+                Ok(()) => _ = oido::abre(&self.apalancamientos).insert(s, x),
+                Err(e) => eprintln!("{s}: se queda con la palanca que tiene: {e}"),
+            }
         }
     }
 
@@ -4617,7 +4644,8 @@ pub async fn ejecutar(
         );
     }
     if let Some(x) = ajustes.aversion {
-        println!("BOLSA AVERSION {x}: todos a la vez, y la palanca sale sola");
+        let tope = if ajustes.sin_tope { " SIN TOPE" } else { "" };
+        println!("BOLSA AVERSION {x}{tope}: todos a la vez, y la palanca sale sola");
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
@@ -4861,6 +4889,8 @@ async fn vigilar<B: Bolsa>(
     let mut contar = Instant::now();
     let mut tramos = Arc::default();
     let mut apuntes = JoinSet::<Resultado<()>>::new();
+    // A cada contrato, una vez por hora
+    let (mut palancas, mut pedidas) = (JoinSet::new(), BTreeSet::new());
     let detalle = (config.estado).with_file_name(if receta.es_bolsa() {
         "detalle_bolsa.jsonl"
     } else {
@@ -5128,6 +5158,7 @@ async fn vigilar<B: Bolsa>(
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
             pedir_tramos = Some(Instant::now());
+            pedidas.clear();
             objetivo = None;
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
@@ -5346,6 +5377,15 @@ async fn vigilar<B: Bolsa>(
             }
         }
         let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
+        let _ = palancas.try_join_next();
+        if let (Some(v), Some(c), false) = (vivo, &cuenta, parar) {
+            let mut faltan = v.les_falta_palanca(c);
+            faltan.retain(|s, _| palancas.is_empty() && pedidas.insert(s.clone()));
+            if !faltan.is_empty() {
+                let bolsa = Arc::clone(&b);
+                palancas.spawn(async move { bolsa.sube_palancas(faltan).await });
+            }
+        }
         let activo = por_precio.filter(|_| vivo.is_some_and(cerrada::Vivo::abierta));
         let extra = despierta && !toca && confiable && vivo.is_some_and(|v| aviso.turno(v, ahora));
         aviso.pendiente &= !despierta;
@@ -6962,24 +7002,29 @@ mod pruebas {
             (Some(1.12), Some(0.05), Some(1001.0), Some(&sabe), false),
             (Some(1.12), Some(0.05), Some(f64::NAN), Some(&sabe), false),
         ] {
-            let c = Configuracion {
-                en_uno,
-                suelta_bolsa,
-                aversion_bolsa,
-                aprendido: sabe,
-                ..Default::default()
-            };
-            assert_eq!(
-                c.comprobar().is_ok(),
-                vale,
-                "{en_uno:?} {suelta_bolsa:?} {aversion_bolsa:?}"
-            );
-            let a = ajustes(&c).unwrap();
-            let llegan = [a.suelta, a.aversion].map(|x| x.map(f64::to_bits));
-            assert_eq!(
-                llegan,
-                [suelta_bolsa, aversion_bolsa].map(|x| x.map(f64::to_bits))
-            );
+            for sin_tope_bolsa in [false, true] {
+                let c = Configuracion {
+                    en_uno,
+                    suelta_bolsa,
+                    aversion_bolsa,
+                    sin_tope_bolsa,
+                    aprendido: sabe,
+                    ..Default::default()
+                };
+                // Sin tope, sólo si se mira a todos a la vez
+                assert_eq!(
+                    c.comprobar().is_ok(),
+                    vale && (aversion_bolsa.is_some() || !sin_tope_bolsa),
+                    "{en_uno:?} {suelta_bolsa:?} {aversion_bolsa:?} {sin_tope_bolsa}"
+                );
+                let a = ajustes(&c).unwrap();
+                let llegan = [a.suelta, a.aversion].map(|x| x.map(f64::to_bits));
+                assert_eq!(
+                    llegan,
+                    [suelta_bolsa, aversion_bolsa].map(|x| x.map(f64::to_bits))
+                );
+                assert_eq!(a.sin_tope, sin_tope_bolsa);
+            }
         }
         for (en_uno, dolares_semana, vale) in [
             (Some(1.12), Some(10.0), true),
@@ -8222,6 +8267,31 @@ mod pruebas {
         let consulta = "symbol=X&leverage=5".to_owned();
         let p = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta).unwrap();
         assert_eq!((p.origen(), p.coste.ordenes), (TESTNET, 0));
+    }
+
+    /// El caso que debe fallar: dar por puesta la palanca que Binance no quiso, o dejar a los demás sin la suya.
+    #[tokio::test]
+    async fn se_apunta_la_palanca_que_binance_acepta() {
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        let catalogo = json!({"symbols": [{"symbol": "X"}, {"symbol": "Y"}, {"symbol": "Z"}]});
+        let en_usdc = contrato::EnUsdc::del_catalogo(&catalogo, false).unwrap();
+        assert!(bolsa.en_usdc.set(en_usdc).is_ok());
+        let contesta = |r| (Metodo::Post, APALANCAMIENTO, r);
+        bolsa.respuestas = Some(Mutex::new(
+            [
+                contesta(Ok(r#"{"leverage":50}"#.into())),
+                contesta(Err("sin turno".into())),
+                contesta(Ok(r#"{"leverage":75}"#.into())),
+            ]
+            .into(),
+        ));
+        let tenia = ["X", "Y", "Z"].map(|s| (s.to_owned(), 20));
+        *oido::abre(&bolsa.apalancamientos) = tenia.into();
+        let faltan = [("X", 50), ("Y", 50), ("Z", 75)].map(|(s, x)| (s.to_owned(), x));
+        bolsa.sube_palancas(faltan.into()).await;
+        let queda = oido::abre(&bolsa.apalancamientos).clone();
+        assert_eq!([queda["X"], queda["Y"], queda["Z"]], [50, 20, 75]);
+        assert!(oido::abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
     }
 
     /// Rechazada una vez tras otra, descansa el doble cada vez, hasta 32 minutos. Una que entra lo borra.

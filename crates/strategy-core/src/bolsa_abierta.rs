@@ -1108,6 +1108,7 @@ mod pruebas {
         familias: Vec::new(),
         suelta: None,
         aversion: None,
+        sin_tope: false,
         palancas: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;

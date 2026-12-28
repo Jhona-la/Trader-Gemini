@@ -207,6 +207,9 @@ pub(super) struct Ajustes {
     pub(super) suelta: Option<f64>,
     /// Con la bolsa cerrada, cuánto se lleva sale de mirar a todos a la vez. Es lo que pesa el riesgo contra la ganancia.
     pub(super) aversion: Option<f64>,
+    /// Entonces el total no se queda en `veces`: llega hasta donde den el riesgo y el margen, y cada contrato va con la palanca
+    /// más alta que deja Binance.
+    pub(super) sin_tope: bool,
     /// Con la bolsa abierta, lo más que se pone en un contrato, en dólares: lo que se gana está en contratos que se negocian
     /// poco, y una orden más grande sólo se llena cuando el precio se va en contra. PREREGISTRO_CUANTO_DINERO_CABE.md.
     pub(super) dolares: Option<f64>,
@@ -286,6 +289,7 @@ impl Ajustes {
             familias: Vec::new(),
             suelta: self.suelta,
             aversion: self.aversion,
+            sin_tope: self.sin_tope,
             palancas: Vec::new(),
         })
     }
@@ -303,6 +307,7 @@ impl Default for Ajustes {
             pierde: regla::QUITA,
             suelta: None,
             aversion: None,
+            sin_tope: false,
             dolares: None,
             repartidor: None,
             delante: false,
@@ -423,6 +428,22 @@ impl Vivo {
             (self.manda, memoria.manda) = antes;
         }
         q
+    }
+
+    /// Si el total no tiene tope, los contratos en los que Binance deja más palanca de la que tienen puesta, contando con lo más
+    /// que se puede llevar de cada uno. Ponerla no mueve dinero ni acerca la liquidación: aparta menos garantía por lo mismo.
+    pub(super) fn les_falta_palanca(&self, cuenta: &Cuenta) -> Mapa<u8> {
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let Some(en_uno) = self.ajustes.en_uno.filter(|_| self.ajustes.sin_tope) else {
+            return Mapa::new();
+        };
+        let deja = |s: &String| {
+            let tramo = (cuenta.tramos.get(s)?.iter()).find(|t| en_uno * capital <= t.techo)?;
+            (tramo.palanca).filter(|p| *p > cuenta.palancas.get(s).copied().unwrap_or(u8::MAX))
+        };
+        (self.nombres.iter())
+            .filter_map(|s| Some((s.clone(), deja(s)?)))
+            .collect()
     }
 
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
@@ -776,8 +797,11 @@ impl Vivo {
             }
         }
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
-        // se lleva, y con ella cerrada, lo que se va a quedar
-        let mut bruto = 1.05 * total;
+        // se lleva, y con ella cerrada, lo que se va a quedar. Sin tope, lo que manda es el margen
+        let mut bruto = match self.ajustes.sin_tope && !self.abierta() {
+            true => f64::INFINITY,
+            false => 1.05 * total,
+        };
         for (hay, p) in lleva.iter().zip(&pesos) {
             let queda = match self.abierta() {
                 true => hay.abs(),
@@ -1334,6 +1358,51 @@ pub(super) mod pruebas {
         assert!((11.0..=14.1).contains(&veinte), "{veinte}");
     }
 
+    /// El caso que debe fallar: sin tope, quedarse en lo que se pedía, o seguir con la palanca que tenía puesta cada contrato.
+    #[test]
+    fn sin_tope_el_total_lo_pone_el_margen_y_cada_uno_va_con_lo_que_deja_binance() {
+        let (mut v, mirada, reglas) = escenario(1.12);
+        (v.ajustes.veces, v.ajustes.pierde) = (14.0, 0.18);
+        (v.ajustes.suelta, v.ajustes.aversion) = (Some(0.05), Some(5.0));
+        // Binance deja cincuenta hasta mil dólares y once después, y en la cuenta están a veinte
+        let suyos = |s: &String| {
+            json!({"symbol": s, "brackets": [
+                {"notionalFloor": 0, "notionalCap": 1000, "initialLeverage": 50, "maintMarginRatio": 0.01, "cum": 0},
+                {"notionalFloor": 1000, "notionalCap": 1e6, "initialLeverage": 11, "maintMarginRatio": 0.04, "cum": 30}]})
+        };
+        let tramos: Value = v.nombres.iter().map(suyos).collect();
+        let mut c = Cuenta {
+            tramos: Arc::new(mantenimiento::leer(&tramos.to_string()).unwrap()),
+            ..con_palanca(20, 1e6)
+        };
+        assert!(v.les_falta_palanca(&c).is_empty(), "sin pedirlo, no");
+        v.ajustes.sin_tope = true;
+        let faltan = v.les_falta_palanca(&c);
+        assert_eq!(faltan.len(), v.nombres.len());
+        assert!(faltan.values().all(|p| *p == 50));
+        // Con más dinero cabe en el tramo de once, y ya tiene más: no se le toca
+        c.patrimonio = 1_000.0;
+        assert!(v.les_falta_palanca(&c).is_empty());
+        c.patrimonio = 100.0;
+        c.palancas.remove("C03USDT");
+        assert!(!v.les_falta_palanca(&c).contains_key("C03USDT"));
+        c.palancas.extend(faltan);
+        assert!(v.les_falta_palanca(&c).is_empty(), "ya la tienen");
+        let mut memoria = Memoria::default();
+        for k in 0..200 {
+            let t = v.mirado + k * 15_000;
+            let q = v.pesos(&mirada, t, &c, &reglas, &mut memoria).unwrap();
+            let hay = |p: f64| (p * 1400.0 / 100.0 * 1000.0).round() / 1000.0;
+            c.posiciones = (q.pesos.iter())
+                .map(|(s, p)| (s.clone(), hay(p.0)))
+                .filter(|(_, q)| *q != 0.0)
+                .collect();
+        }
+        let lleva: f64 = c.posiciones.values().map(|q| q.abs()).sum();
+        // Veinte contratos y de cada uno como mucho 1,12 veces: ahora paran ahí, y no en catorce
+        assert!((16.0..=22.5).contains(&lleva), "{lleva}");
+    }
+
     #[test]
     fn cuenta_el_libro_una_vez_y_no_gasta_el_margen_de_otro_motor() {
         let (v, mirada, reglas) = escenario(0.35);
@@ -1518,6 +1587,7 @@ pub(super) mod pruebas {
         pierde: regla::QUITA,
         suelta: None,
         aversion: None,
+        sin_tope: false,
         dolares: None,
         repartidor: None,
         delante: false,

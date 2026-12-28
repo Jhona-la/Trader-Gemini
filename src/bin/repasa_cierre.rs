@@ -46,14 +46,18 @@ type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 /// Las maneras de llevarlo entre las que se elige: veces la cuenta entre todos, y lo que puede quitar de ella un contrato.
 const VECES: [f64; 3] = [3.5, 5.0, 7.0];
 const QUITA: [f64; 4] = [0.0225, 0.045, 0.0675, 0.09];
-/// Y otras, con más veces. En las tres últimas se mira a todos a la vez y la palanca sale sola: las veces son lo más que se pone,
-/// y se elige la aversión. PALANCA_QUE_SALE_SOLA_20261228.md.
-const MAS: [[f64; 3]; 5] = [
-    [10.0, 0.13, 0.0],
-    [14.0, 0.18, 0.0],
-    [14.0, 0.18, 12.0],
-    [14.0, 0.18, 25.0],
-    [14.0, 0.18, 50.0],
+/// Y otras, con más veces. Donde hay aversión se mira a todos a la vez y la palanca sale sola: las veces son lo más que se pone. En
+/// las tres últimas ni eso: el total lo ponen el riesgo y el margen, con la palanca más alta que deja Binance en cada contrato.
+/// PALANCA_QUE_SALE_SOLA_20261228.md.
+const MAS: [[f64; 4]; 8] = [
+    [10.0, 0.13, 0.0, 0.0],
+    [14.0, 0.18, 0.0, 0.0],
+    [14.0, 0.18, 12.0, 0.0],
+    [14.0, 0.18, 25.0, 0.0],
+    [14.0, 0.18, 50.0, 0.0],
+    [14.0, 0.18, 12.0, 1.0],
+    [14.0, 0.18, 25.0, 1.0],
+    [14.0, 0.18, 50.0, 1.0],
 ];
 /// La palanca que pone Binance en cada contrato mientras no se cambie, si la deja.
 const PUESTA: u8 = 20;
@@ -104,23 +108,30 @@ fn lo_decidido(c: &Carpeta, dia: &str) -> Resultado<Vec<Manera>> {
     texto.lines().map(una).collect()
 }
 
-/// Los dólares, las veces, lo que puede quitar uno y, si se mira a todos a la vez, la aversión.
+/// Los dólares, las veces, lo que puede quitar uno y, si se mira a todos a la vez, la aversión. Y un uno detrás si va sin tope.
 fn lee_manera(x: &[&str]) -> Option<Manera> {
     let x: Vec<f64> = x.iter().map(|x| x.parse().ok()).collect::<Option<_>>()?;
     match *x {
-        [cuenta, veces, quita] => Some([cuenta, veces, quita, 0.0]),
+        [cuenta, veces, quita] => Some([cuenta, veces, quita, 0.0, 0.0]),
         [cuenta, veces, quita, aversion] if aversion > 0.0 => {
-            Some([cuenta, veces, quita, aversion])
+            Some([cuenta, veces, quita, aversion, 0.0])
+        }
+        [cuenta, veces, quita, aversion, 1.0] if aversion > 0.0 => {
+            Some([cuenta, veces, quita, aversion, 1.0])
         }
         _ => None,
     }
 }
 
-fn escribe_manera([cuenta, veces, quita, aversion]: &Manera) -> String {
-    match *aversion > 0.0 {
-        true => format!("{cuenta} {veces} {quita} {aversion}"),
-        false => format!("{cuenta} {veces} {quita}"),
+fn escribe_manera([cuenta, veces, quita, aversion, sin_tope]: &Manera) -> String {
+    let mut texto = format!("{cuenta} {veces} {quita}");
+    if *aversion > 0.0 {
+        texto += &format!(" {aversion}");
     }
+    if *sin_tope > 0.0 {
+        texto += " 1";
+    }
+    texto
 }
 
 /// Deja dicho lo del último, que es lo que lee quien lanza el programa.
@@ -128,13 +139,16 @@ fn da_por_vigente(c: &Carpeta, dia: &str) -> Resultado<()> {
     let ruta = c.de("aprendido", dia, "bin");
     let (sabe, huella) = (lee_aprendido(&ruta)?, sha256_hex(&fs::read(&ruta)?));
     // En texto, para que quien lo pase no cambie el punto por una coma. Van todas juntas: lo que se ha medido es con todas
-    let una = |[cuenta, veces, quita, aversion]: &Manera| {
+    let una = |[cuenta, veces, quita, aversion, sin_tope]: &Manera| {
         let mut suya = json!({"dolares": cuenta, "TG_CARTERA_BOLSA_TAMANO": veces.to_string(),
             "TG_CARTERA_BOLSA_PIERDE": quita.to_string(),
             "TG_CARTERA_BOLSA_EN_UNO": format!("{:.4}", en_uno(*quita)),
             "TG_CARTERA_BOLSA_SUELTA": SUELTA.to_string()});
         if *aversion > 0.0 {
             suya["TG_CARTERA_BOLSA_AVERSION"] = json!(aversion.to_string());
+        }
+        if *sin_tope > 0.0 {
+            suya["TG_CARTERA_BOLSA_SIN_TOPE"] = json!("1");
         }
         suya
     };
@@ -197,8 +211,8 @@ fn en_lineas(que: &str, maneras: &[Manera], caminos: &[Camino]) -> String {
 /// Las maneras de llevar una cuenta que se prueban.
 fn de_cuantas(cuenta: f64) -> Vec<Manera> {
     (QUITA.iter())
-        .flat_map(|quita| VECES.map(|veces| [cuenta, veces, *quita, 0.0]))
-        .chain(MAS.map(|[veces, quita, aversion]| [cuenta, veces, quita, aversion]))
+        .flat_map(|quita| VECES.map(|veces| [cuenta, veces, *quita, 0.0, 0.0]))
+        .chain(MAS.map(|[veces, quita, aversion, sin]| [cuenta, veces, quita, aversion, sin]))
         .collect()
 }
 
@@ -338,7 +352,7 @@ fn cuanto(dados: &[(Manera, Dado)], cumple: f64, cuentas: &[[f64; 2]]) -> Result
             .filter(|(m, d)| m[0] == *cuenta && !d.cierres.is_empty())
             .collect();
         // Las de más veces cuentan desde que están en todos los cierres. Las otras tienen que estar
-        let otra = |m: &Manera| MAS.contains(&[m[1], m[2], m[3]]);
+        let otra = |m: &Manera| MAS.contains(&[m[1], m[2], m[3], m[4]]);
         let cierres = suyas.iter().map(|(_, d)| d.cierres.len()).max();
         suyas.retain(|(m, d)| !otra(m) || Some(d.cierres.len()) == cierres);
         let todas = VECES.len() * QUITA.len() + suyas.iter().filter(|(m, _)| otra(m)).count();
@@ -356,10 +370,10 @@ fn cuanto(dados: &[(Manera, Dado)], cumple: f64, cuentas: &[[f64; 2]]) -> Result
             .filter(|p| p.len() == todas)
             .ok_or_else(|| format!("no están todos los cierres con {cuenta} dólares"))?;
         let (i, g) = mejor_manera(&probadas, cumple, *caida).unwrap_or((0, 0.0));
-        let [_, veces, quita, aversion] = suyas[i].0;
+        let [_, veces, quita, aversion, sin_tope] = suyas[i].0;
         Ok(match veces * g >= 1.0 && quita * g >= 0.01 {
-            true => [*cuenta, veces * g, quita * g, aversion / g],
-            false => [*cuenta, 0.0, quita, 0.0],
+            true => [*cuenta, veces * g, quita * g, aversion / g, sin_tope],
+            false => [*cuenta, 0.0, quita, 0.0, 0.0],
         })
     };
     cuentas.iter().map(de_una).collect()
@@ -384,6 +398,7 @@ struct Marcha {
     cada_uno: Option<[f64; 2]>,
     suelta: Option<f64>,
     aversion: Option<f64>,
+    sin_tope: bool,
     huella: Option<String>,
 }
 
@@ -405,7 +420,10 @@ impl Marcha {
                     m.cada_uno = numero(en_uno).zip(pierde).map(<[f64; 2]>::from);
                 }
                 ["BOLSA", "SUELTA", x, ..] => m.suelta = numero(x),
-                ["BOLSA", "AVERSION", x, ..] => m.aversion = numero(x),
+                ["BOLSA", "AVERSION", x, ref sigue @ ..] => {
+                    m.aversion = numero(x);
+                    m.sin_tope = sigue.starts_with(&["SIN", "TOPE:"]);
+                }
                 ["BOLSA", "CUENTA", ms, hay, ..] => {
                     let hay = hay.strip_prefix("patrimonio=").and_then(|x| x.parse().ok());
                     let hay = ms.parse().ok().zip(hay.filter(|x: &f64| *x > 0.0));
@@ -476,6 +494,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             cada_uno: m.cada_uno,
                             suelta: m.suelta,
                             aversion: m.aversion,
+                            sin_tope: m.sin_tope,
                             desde,
                             hasta,
                             contratos: BTreeSet::new(),
@@ -672,12 +691,13 @@ fn repasa(
         let hoy = lee_caminos(&[fs::read_to_string(c.de(caminos, dia, "txt"))?])?;
         informe += "\n| Cuenta | Este cierre tenía que dar | En el siguiente se pone | Un contrato quita como mucho |\n";
         informe += "| ---: | ---: | ---: | ---: |\n";
-        for [cuenta, veces, quita, aversion] in &pone {
+        for [cuenta, veces, quita, aversion, sin_tope] in &pone {
             let suyo = (hoy.iter()).find(|(m, d)| m[0] == *cuenta && !d.decidido.is_empty());
             let dio = suyo.map(|(_, d)| d.decidido[0].iter().map(|x| 1.0 + x).product::<f64>());
-            let como = match *aversion > 0.0 {
-                true => format!("hasta {veces:.1} veces, las que salgan de mirarlos todos (aversión {aversion:.0})"),
-                false => format!("{veces:.1} veces"),
+            let como = match (*aversion > 0.0, *sin_tope > 0.0) {
+                (true, true) => format!("las veces que salgan de mirarlos todos, sin tope (aversión {aversion:.0})"),
+                (true, false) => format!("hasta {veces:.1} veces, las que salgan de mirarlos todos (aversión {aversion:.0})"),
+                _ => format!("{veces:.1} veces"),
             };
             informe += &format!(
                 "| {} | {} | {} | {} % |\n",
@@ -695,9 +715,14 @@ fn repasa(
         );
     }
     // Aprender otra vez, con éste
-    let en_linea = |[cuenta, veces, quita, aversion]: &Manera| match *aversion > 0.0 {
-        true => format!("{cuenta} {veces:.3} {quita:.5} {aversion:.1}\n"),
-        false => format!("{cuenta} {veces:.3} {quita:.5}\n"),
+    let en_corto = |x: f64, cifras: i32| (x * 10f64.powi(cifras)).round() / 10f64.powi(cifras);
+    let en_linea = |[cuenta, veces, quita, aversion, sin_tope]: &Manera| {
+        let (veces, quita, aversion) = (
+            en_corto(*veces, 3),
+            en_corto(*quita, 5),
+            en_corto(*aversion, 1),
+        );
+        escribe_manera(&[*cuenta, veces, quita, aversion, *sin_tope]) + "\n"
     };
     let decidido = pone.iter().map(en_linea).collect::<String>();
     write_atomic(&c.de("cuanto", dia, "txt"), decidido.as_bytes())?;
@@ -856,6 +881,7 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, resto: &[f64]) -> Result
         cada_uno: resto.first().map(|x| [en_uno(*x), *x]),
         suelta: resto.first().map(|_| SUELTA),
         aversion: resto.get(1).copied().filter(|x| *x > 0.0),
+        sin_tope: resto.get(2).is_some_and(|x| *x > 0.0),
         desde: cierre.empieza,
         hasta: cierre.vuelve,
         contratos: cierre.nombres().map(str::to_owned).collect(),
@@ -1067,7 +1093,7 @@ mod pruebas {
     fn mirar_a_todos_a_la_vez_cuenta_cuando_esta_en_todos_los_cierres() {
         let texto = caminos(&[50.0]);
         // Gana el doble que la mejor de las otras y se mueve lo mismo
-        let nueva = |cierres: usize| -> String {
+        let nueva = |cierres: usize, sin_tope: &str| -> String {
             (texto
                 .lines()
                 .filter_map(|l| l.strip_prefix("50 7 0.09 "))
@@ -1075,7 +1101,7 @@ mod pruebas {
             .map(|l| {
                 let mut va: Vec<String> = l.split(' ').map(String::from).collect();
                 va[2] = (va[2].parse::<f64>().unwrap() + 0.22).to_string();
-                format!("50 14 0.18 12 {}\n", va.join(" "))
+                format!("50 14 0.18 12{sin_tope} {}\n", va.join(" "))
             })
             .collect()
         };
@@ -1084,12 +1110,14 @@ mod pruebas {
             salen.unwrap()[0]
         };
         let antes = con(texto.clone());
-        assert_eq!(con(texto.clone() + &nueva(29)), antes);
-        let [_, veces, quita, aversion] = con(texto.clone() + &nueva(30));
-        assert!(antes[3] == 0.0 && aversion >= 12.0);
-        // Si no se defiende entera, todo en la misma parte
-        let g = veces / 14.0;
-        assert!((quita / 0.18 - g).abs() < 1e-12 && (12.0 / aversion - g).abs() < 1e-12);
+        for (sin_tope, marca) in [("", 0.0), (" 1", 1.0)] {
+            assert_eq!(con(texto.clone() + &nueva(29, sin_tope)), antes);
+            let [_, veces, quita, aversion, sin] = con(texto.clone() + &nueva(30, sin_tope));
+            assert!(antes[3] == 0.0 && aversion >= 12.0 && sin == marca);
+            // Si no se defiende entera, todo en la misma parte
+            let g = veces / 14.0;
+            assert!((quita / 0.18 - g).abs() < 1e-12 && (12.0 / aversion - g).abs() < 1e-12);
+        }
         // Lo que se escribe es lo que se lee
         for m in de_cuantas(500.0) {
             let texto = escribe_manera(&m);
@@ -1101,6 +1129,8 @@ mod pruebas {
             "50 7 0.09 0",
             "50 7 0.09 -1",
             "50 7 0.09 12 3",
+            "50 7 0.09 0 1",
+            "50 7 0.09 12 1 1",
             "50 7 0.09 x",
         ] {
             let campos: Vec<_> = mal.split(' ').collect();
@@ -1180,7 +1210,7 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA AVERSION 12: todos a la vez\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\n",
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA AVERSION 12 SIN TOPE: todos a la vez\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\n",
                 dice(300, 2000.0)
             ),
         );
@@ -1206,9 +1236,11 @@ mod pruebas {
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))
         );
-        let todos = |c: &Corrida| (c.suelta, c.aversion);
-        assert_eq!(todos(c), (None, None));
-        assert_eq!(todos(&otro.corrida), (Some(0.05), Some(12.0)));
+        let todos = |c: &Corrida| (c.suelta, c.aversion, c.sin_tope);
+        assert_eq!(todos(c), (None, None, false));
+        assert_eq!(todos(&otro.corrida), (Some(0.05), Some(12.0), true));
+        let con_tope = Marcha::lee("BOLSA AVERSION 25: todos a la vez, y la palanca sale sola");
+        assert_eq!((con_tope.aversion, con_tope.sin_tope), (Some(25.0), false));
         let antes = Marcha::lee("BOLSA EN UNO 0.3: cada contrato, lo suyo");
         assert_eq!(antes.cada_uno, Some([0.3, 0.09]));
         // Sin lo que dice de su cuenta no se inventa

@@ -71,8 +71,9 @@ pub struct Cierre {
 
 /// Una manera de llevarlo: los dólares de la cuenta, las veces que se ponen entre todos, la parte de la cuenta que se puede
 /// llevar el peor salto de un contrato, y la aversión si se mira a todos a la vez. Entonces las veces son lo más que se pone. Con
-/// cero, el reparto de siempre. Todas sueltan con [`SUELTA`].
-pub type Manera = [f64; 4];
+/// cero, el reparto de siempre. Lo último, un uno si el total no tiene tope y cada contrato va con la palanca más alta que deja
+/// Binance. Todas sueltan con [`SUELTA`].
+pub type Manera = [f64; 5];
 
 /// Lo más que se pone en un contrato, en partes de la cuenta, según lo que se puede llevar su peor salto.
 pub fn en_uno(quita: f64) -> f64 {
@@ -87,6 +88,7 @@ pub struct Corrida {
     pub cada_uno: Option<[f64; 2]>,
     pub suelta: Option<f64>,
     pub aversion: Option<f64>,
+    pub sin_tope: bool,
     pub desde: u64,
     pub hasta: u64,
     pub contratos: BTreeSet<String>,
@@ -632,7 +634,7 @@ impl<'a> Visto<'a> {
 
     /// También se conserva la serie sin financiación para los cierres que aún no la tienen.
     pub fn caminos_con(&self, maneras: &[Manera], con_pagos: bool) -> Vec<Camino> {
-        a_la_vez(maneras, |[cuenta, veces, quita, aversion]| {
+        a_la_vez(maneras, |[cuenta, veces, quita, aversion, sin_tope]| {
             let aversion = Some(aversion).filter(|x| *x > 0.0);
             let ajustes = Ajustes {
                 veces,
@@ -640,6 +642,7 @@ impl<'a> Visto<'a> {
                 pierde: quita,
                 suelta: Some(SUELTA),
                 aversion,
+                sin_tope: sin_tope > 0.0,
                 ..Default::default()
             };
             let vivos = self.vivos(&self.fotos, &ajustes);
@@ -663,6 +666,7 @@ impl<'a> Visto<'a> {
             pierde: corrida.cada_uno.map_or(QUITA, |[_, pierde]| pierde),
             suelta: corrida.suelta,
             aversion: corrida.aversion,
+            sin_tope: corrida.sin_tope,
             ..Default::default()
         };
         let vivos = self.vivos(&fotos, &ajustes);
@@ -787,6 +791,10 @@ impl<'a> Visto<'a> {
                 quiere.fill(0.0);
             } else if k >= entre.start {
                 lleva.patrimonio = hay;
+                if k == entre.start || k.is_multiple_of(PASOS_POR_HORA) {
+                    let faltan = vivos[k / PASOS_POR_HORA].les_falta_palanca(&lleva);
+                    lleva.palancas.extend(faltan);
+                }
                 // Si no salen, se quedan los de antes
                 if let Ok(q) = self.decide(&mut vivos[k / PASOS_POR_HORA], k, &lleva) {
                     let dinero = hay * veces;
@@ -980,6 +988,7 @@ mod pruebas {
             cada_uno: Some([0.56, 0.09]),
             suelta,
             aversion: None,
+            sin_tope: false,
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos: cierre.nombres().map(String::from).collect(),
@@ -1266,6 +1275,7 @@ mod pruebas {
             cada_uno: None,
             suelta: None,
             aversion: None,
+            sin_tope: false,
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos,
@@ -1290,9 +1300,10 @@ mod pruebas {
             .contains_key("C05USDT"));
 
         let maneras = [
-            [5e3, 7.0, 0.09, 0.0],
-            [5e3, 3.5, 0.0225, 0.0],
-            [5e3, 14.0, 0.18, 12.0],
+            [5e3, 7.0, 0.09, 0.0, 0.0],
+            [5e3, 3.5, 0.0225, 0.0, 0.0],
+            [5e3, 14.0, 0.18, 12.0, 0.0],
+            [5e3, 14.0, 0.18, 12.0, 1.0],
         ];
         let (sin, con) = (visto.caminos(&maneras), visto.con_golpe().unwrap());
         let golpe = con.caminos(&maneras);
@@ -1411,10 +1422,11 @@ mod pruebas {
         }
         let cierre = Cierre::lee(&b[..], &otro).unwrap();
         assert!(cierre.contratos.iter().all(|c| c.filtro.is_none()));
-        assert!(
-            cierre.mira(None).unwrap().caminos(&[[5e3, 7.0, 0.09, 0.0]])[0]
-                .de_cada_uno
-                .is_empty()
-        );
+        assert!(cierre
+            .mira(None)
+            .unwrap()
+            .caminos(&[[5e3, 7.0, 0.09, 0.0, 0.0]])[0]
+            .de_cada_uno
+            .is_empty());
     }
 }

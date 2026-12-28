@@ -93,6 +93,8 @@ const CAMBIAR: [f64; 2] = [0.02, 0.08];
 /// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. El programa no pasa del 80 %: lo que falta es el
 /// sitio para cambiar unos por otros.
 const MARGEN: f64 = 0.7;
+/// Las veces con las que la cartera va entera cuando nadie le pone tope: con la mitad, la mitad de todo.
+const ENTERA: f64 = 14.0;
 
 /// Un contrato en una rejilla horaria común. La última posición es la última vela cerrada; `NaN` donde no hay dato.
 #[derive(Clone, Copy, Debug)]
@@ -384,6 +386,9 @@ pub struct Reparto {
     /// Con ello se mira a todos a la vez y la palanca sale sola: [`cartera_junta`]. Es lo que pesa el riesgo contra la
     /// ganancia.
     pub aversion: Option<f64>,
+    /// Con `aversion`, el total no se queda en `veces`: llega hasta donde den el riesgo y el margen que pide Binance por cada
+    /// contrato. Entonces `veces` sólo dice qué parte de esa cartera se lleva, y con catorce va entera.
+    pub sin_tope: bool,
     /// Los dólares que deja llevar Binance de cada uno por cada uno de margen. Sólo hacen falta con `aversion`.
     pub palancas: Vec<f64>,
     /// Grupos con los índices de esta foto.
@@ -507,6 +512,17 @@ impl Reparto {
 
     /// La parte del total que puede llevar un contrato: la que en su peor salto quita `quita` de la cuenta, sin pasar de lo
     /// que se puede comprar y vender de él.
+    /// Los dólares que se pueden llevar del contrato `i` por cada uno de margen. Que el total no pase de las veces que se piden
+    /// es como si Binance no dejara más que eso.
+    pub(crate) fn palanca(&self, i: usize) -> f64 {
+        let caben = self.veces / MARGEN;
+        let deja = |p: &f64| match self.sin_tope {
+            true => p * self.veces / ENTERA,
+            false => p.min(caben),
+        };
+        self.palancas.get(i).map_or(caben, deja).max(1.0)
+    }
+
     pub(crate) fn tope(&self, c: &Contado) -> f64 {
         (self.quita / c.salto())
             .min(self.suyo * c.mueve / self.cuenta)
@@ -903,8 +919,6 @@ impl Foto {
     ) -> Vec<cartera_junta::Contrato> {
         let [siempre, moviendose, apartada] = SE_MOVERA;
         let [fijo, segun] = CAMBIAR;
-        // Que el total no pase de las veces que se piden es como si Binance no dejara más que eso
-        let caben = reparto.veces / MARGEN;
         (self.contratos.iter().zip(apartado).zip(varia))
             .map(|((c, aparte), varia)| cartera_junta::Contrato {
                 gana: -aparte * VUELVE * c.desvio,
@@ -917,9 +931,7 @@ impl Foto {
                     true => reparto.tope(c),
                     false => reparto.tope(c).min(lleva[c.i].abs()),
                 } * reparto.veces,
-                palanca: (reparto.palancas.get(c.i))
-                    .map_or(caben, |p| p.min(caben))
-                    .max(1.0),
+                palanca: reparto.palanca(c.i),
                 lleva: lleva[c.i] * reparto.veces,
                 sale: !c.se_opera,
             })
@@ -1670,6 +1682,7 @@ pub(crate) mod pruebas {
         familias: Vec::new(),
         suelta: None,
         aversion: None,
+        sin_tope: false,
         palancas: Vec::new(),
     };
 
@@ -2190,6 +2203,33 @@ pub(crate) mod pruebas {
                 "{palanca}: {bruto}"
             );
         }
+        // Sin tope lo que manda es el margen: con contratos de cincuenta cabe más de lo que se pide, y con la mitad de veces,
+        // la mitad de lo mismo. Lo de cada uno no cambia
+        let lo_que_cabe = |veces: f64, palanca: f64| {
+            let r = Reparto {
+                sin_tope: true,
+                veces,
+                en_uno: 1.12 * veces / 14.0,
+                quita: 0.18 * veces / 14.0,
+                aversion: Some(12.0 * 14.0 / veces),
+                palancas: vec![palanca; CONTRATOS_PRUEBA],
+                ..r.clone()
+            };
+            let mut lleva = NADA;
+            for _ in 0..60 {
+                let d = f.decide(&v, &lleva, &TODOS, &r, None).unwrap();
+                for i in (0..CONTRATOS_PRUEBA).filter(|i| *i != 7) {
+                    assert!(d.pesos[i].abs() <= f.topes(&r)[i] + 1e-12);
+                    lleva[i] = d.pesos[i];
+                }
+            }
+            lleva.iter().map(|x| x.abs()).sum::<f64>() * veces
+        };
+        let (justo, holgado) = (lo_que_cabe(14.0, 20.0), lo_que_cabe(14.0, 50.0));
+        assert!(justo > 13.0 && justo <= 14.0 + 1e-9, "{justo}");
+        assert!(holgado > 1.3 * justo && holgado <= 35.0 + 1e-9, "{holgado}");
+        let mitad = lo_que_cabe(7.0, 20.0);
+        assert!((mitad / justo - 0.5).abs() < 0.03, "{mitad} de {justo}");
         // El que no da para una orden no entra, y si está dentro, se puede quedar
         let mut llega = TODOS;
         (llega[2], llega[4]) = (false, false);
