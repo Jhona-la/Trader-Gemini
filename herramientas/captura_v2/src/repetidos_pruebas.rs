@@ -321,6 +321,39 @@ fn si_no_se_puede_unir_todo_sigue_como_estaba() {
 }
 
 #[test]
+fn borrar_un_nombre_no_les_quita_el_solo_lectura_a_los_demas() {
+    let m = Mesa::nueva("resto");
+    let a = m.pon("salidas/uno/x.txt", "igual");
+    let otro = m.pon("salidas/dos/y.txt", "otro");
+    let resto = otro.with_file_name(NUEVO);
+    fs::hard_link(&a, &resto).unwrap();
+    solo_lectura(&a, true).unwrap();
+    // No se puede borrar: en Windows lo tiene alguien, y en los demás la carpeta no deja (al que manda en todo, sí)
+    #[cfg(windows)]
+    let abierto = {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().read(true).share_mode(1).open(&resto)
+    };
+    #[cfg(unix)]
+    solo_lectura(resto.parent().unwrap(), true).unwrap();
+    let borrado = borra(&resto);
+    #[cfg(windows)]
+    drop(abierto);
+    #[cfg(unix)]
+    fs::set_permissions(
+        resto.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(borrado.is_err(), resto.exists());
+    assert!(sola(&a));
+    if borrado.is_err() {
+        borra(&resto).unwrap();
+    }
+    assert!(sola(&a) && !resto.exists());
+}
+
+#[test]
 fn el_vigilante_lo_hace_solo_una_vez_a_la_semana() {
     let m = Mesa::nueva("solo");
     let a = m.pon("salidas/uno/x.txt", "igual");
