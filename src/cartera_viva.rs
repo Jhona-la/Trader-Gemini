@@ -85,7 +85,7 @@ use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 pub use opciones::opciones;
 use repartidor::Manda;
-pub use repartidor::{repartidor, Repartidor};
+pub use repartidor::{repartidor, Cierra, Repartidor};
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
@@ -1892,15 +1892,17 @@ impl Ronda {
         abre: bool,
         vivo: Option<&cerrada::Vivo>,
     ) {
-        let corriente = vivo.and_then(|v| v.orden(dinero / v.ajustes.veces));
+        let minima = |s| match vivo {
+            Some(v) => v.minima(s, dinero / v.ajustes.veces),
+            None => cerrada::minima(dinero, None),
+        };
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::minima(dinero, corriente.or_else(|| vivo?.tope_asia(s)));
-            let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
+            let q = cerrada::meta(f, hay, peso * dinero, precio, abre, minima(s));
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
         }
@@ -1915,7 +1917,15 @@ impl Ronda {
         }
     }
 
-    /// De los que entran, lo que no espera en el libro. También va después de [`Ronda::mueve_con`].
+    /// Lo que no espera en el libro, si no se le ha `dicha` ya a la mesa en esta decisión. Va después de [`Ronda::mueve_con`].
+    fn coge_una_vez(&mut self, o: &Objetivo, dicha: &mut Option<u64>) {
+        let esta = o.vivo.as_ref().map(|v| v.mirado);
+        if *dicha != esta {
+            self.coge(&o.coge);
+            *dicha = esta;
+        }
+    }
+
     fn coge(&mut self, coge: &Mapa<f64>) {
         for (i, s) in self.nombres.iter().enumerate() {
             if let Some(dolares) = coge.get(s) {
@@ -3387,6 +3397,8 @@ struct Motor {
     registro: Registro,
     seguimiento: BTreeMap<u64, Seguimiento>,
     ronda: Option<Ronda>,
+    /// De qué decisión es lo último que se le dijo a la mesa que no esperase. Una ronda que se hace otra vez no lo repite.
+    dicha: Option<u64>,
     renovando: bool,
     distancias: Mapa<Distancia>,
     contrastar_cuenta: bool,
@@ -3433,6 +3445,7 @@ impl Motor {
             registro,
             seguimiento,
             ronda: None,
+            dicha: None,
             renovando: false,
             distancias: Mapa::new(),
             contrastar_cuenta: true,
@@ -4160,6 +4173,7 @@ impl Motor {
                                 let abre = o.abre(ahora);
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
+                                r.coge_una_vez(o, &mut self.dicha);
                             }
                             self.ronda = Some(r);
                         }
@@ -5377,8 +5391,7 @@ async fn vigilar<B: Bolsa>(
                 }
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
-                // Sólo aquí: la ronda que se hace otra vez en la misma decisión no lo repite
-                r.coge(&o.coge);
+                r.coge_una_vez(o, &mut motor.dicha);
                 metas = va;
             }
         }
@@ -6711,10 +6724,6 @@ mod pruebas {
             // Los dólares dan para cuatro décimas
             let dolares = 0.4 * contra.parse::<f64>().unwrap();
             o.coge = Mapa::from([(S.into(), dolares), ("OTROUSDT".into(), 40.0)]);
-            // Se le dice al cambiar las metas, una vez en cada decisión: la ronda que se hace otra vez no lo repite
-            let mut m = motor();
-            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
-            assert!(p[0].consulta.contains("timeInForce=GTX"));
             let quieta = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
             let mut m = motor();
             assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&quieta)).is_empty());
@@ -6765,6 +6774,33 @@ mod pruebas {
             };
             let p = Pedido::de_mesa(S, m, Some(reglas_prueba())).unwrap();
             assert!(p.consulta.contains(sale), "{sale} en {}", p.consulta);
+        }
+    }
+
+    /// El caso que debe fallar: la ronda que se hace otra vez en la misma decisión vuelve a coger, y se paga dos veces por lo mismo.
+    #[test]
+    fn la_ronda_que_se_hace_coge_una_vez_en_cada_decision() {
+        let mut o = de_bolsa(Mapa::from([(S.into(), (0.1, 100.0))]));
+        o.coge = Mapa::from([(S.into(), 40.4)]);
+        let mut m = motor();
+        for (mirado, como) in [
+            (T, "timeInForce=IOC"),
+            (T, "timeInForce=GTX"),
+            (T + 15_000, "timeInForce=IOC"),
+        ] {
+            let (mut vivo, ..) = cerrada::pruebas::escenario(0.35);
+            vivo.mirado = mirado;
+            o.vivo = Some(vivo);
+            m.ronda = None;
+            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
+            assert_eq!(p.len(), 1, "{mirado} {como}");
+            assert!(p[0].consulta.contains(como), "{mirado} {}", p[0].consulta);
+            // Nadie la llena: con una en camino no se hace otra ronda
+            let nada = Respuesta::Parte {
+                llenado: 0.0,
+                sigue: false,
+            };
+            m.respuesta(&p[0], Ok(nada), T + 300);
         }
     }
 

@@ -5,7 +5,7 @@
 //! parte de lo que se negoció hasta él: delante había otras. No habla con nadie ni toca ninguna cuenta.
 use super::abierta::Mirada;
 use super::cerrada::{
-    catalogo, meta, minima, vuelve_antes, Ajustes, Memoria, Quieren, Regla, Vivo, VISTOS_MS,
+    catalogo, meta, vuelve_antes, Ajustes, Memoria, Quieren, Regla, Vivo, VISTOS_MS,
 };
 use super::*;
 use risk_engine::tamano_cartera::BLOQUE;
@@ -73,11 +73,13 @@ pub fn en_uno(quita: f64) -> f64 {
 }
 
 /// Cómo se operó un cierre: con cuántos dólares, las veces la cuenta que se ponían, lo más que se ponía en un contrato y lo que
-/// se podía llevar su peor salto si cada uno llevaba lo suyo, entre qué momentos y con qué contratos.
+/// se podía llevar su peor salto si cada uno llevaba lo suyo, lo que cambiaba la regla del dinero que había y desde cuándo mandó
+/// cada una, entre qué momentos y con qué contratos.
 pub struct Corrida {
     pub cuenta: f64,
     pub veces: f64,
     pub cada_uno: Option<[f64; 2]>,
+    pub cierra: Vec<(u64, Cierra)>,
     pub desde: u64,
     pub hasta: u64,
     pub contratos: BTreeSet<String>,
@@ -587,8 +589,9 @@ impl<'a> Visto<'a> {
     /// También se conserva la serie sin financiación para los cierres que aún no la tienen.
     pub fn caminos_con(&self, maneras: &[Manera], con_pagos: bool) -> Vec<Camino> {
         a_la_vez(maneras, |[cuenta, veces, quita]| {
-            let vivos = self.vivos(&self.fotos, veces, Some([en_uno(quita), quita]));
-            self.opera(vivos, cuenta, 1..self.dicen.len(), con_pagos)
+            let cada_uno = Some([en_uno(quita), quita]);
+            let vivos = self.vivos(&self.fotos, veces, cada_uno);
+            self.opera(vivos, &[], cuenta, 1..self.dicen.len(), con_pagos)
         })
     }
 
@@ -603,7 +606,10 @@ impl<'a> Visto<'a> {
         let paso = |ms: u64| (ms.saturating_sub(self.cierre.empieza) / CADA_MS) as usize;
         let entre = paso(corrida.desde).max(1)..paso(corrida.hasta).min(self.dicen.len());
         let vivos = self.vivos(&fotos, corrida.veces, corrida.cada_uno);
-        Ok(self.opera(vivos, corrida.cuenta, entre, con_pagos))
+        let cierra: Vec<_> = (corrida.cierra.iter())
+            .map(|(ms, regla)| (paso(*ms), *regla))
+            .collect();
+        Ok(self.opera(vivos, &cierra, corrida.cuenta, entre, con_pagos))
     }
 
     /// Cuánto se parece a esto lo que dice otro archivo de lo aprendido: la correlación, mirando cada diez minutos.
@@ -632,6 +638,7 @@ impl<'a> Visto<'a> {
             regla: Regla::Cerrada(foto.clone()),
             ajustes: ajustes.clone(),
             manda: Manda::siempre(None),
+            cierra: Cierra::default(),
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
             asia: None,
@@ -658,10 +665,11 @@ impl<'a> Visto<'a> {
         vivo.pesos(&mirada, ahora, lleva, reglas, &mut Memoria::default())
     }
 
-    /// El cierre con `cuenta` dólares. En los pasos de `entre` se decide, y después se sale.
+    /// El cierre con `cuenta` dólares. En los pasos de `entre` se decide, con la regla que mandaba en ese paso, y después se sale.
     fn opera(
         &self,
         mut vivos: Vec<Vivo>,
+        cierra: &[(usize, Cierra)],
         cuenta: f64,
         entre: std::ops::Range<usize>,
         con_pagos: bool,
@@ -733,11 +741,14 @@ impl<'a> Visto<'a> {
             } else if k >= entre.start {
                 lleva.patrimonio = hay;
                 // Si no salen, se quedan los de antes
-                if let Ok(q) = self.decide(&mut vivos[k / PASOS_POR_HORA], k, &lleva) {
+                let vivo = &mut vivos[k / PASOS_POR_HORA];
+                vivo.cierra = (cierra.iter().rfind(|(desde, _)| *desde <= k))
+                    .map_or_else(Cierra::default, |(_, regla)| *regla);
+                if let Ok(q) = self.decide(vivo, k, &lleva) {
                     let dinero = hay * veces;
                     for (_, i, filtro) in &suyos {
                         let toca = q.pesos.get(&todos[*i].nombre).map_or(0.0, |p| p.0 * dinero);
-                        let orden = minima(dinero, None);
+                        let orden = vivo.minima(&todos[*i].nombre, hay);
                         quiere[*i] = meta(*filtro, tiene[*i], toca, precios[*i], true, orden);
                     }
                 }
@@ -1121,6 +1132,7 @@ mod pruebas {
             cuenta: 5e3,
             veces: 1.0,
             cada_uno: None,
+            cierra: Vec::new(),
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos,
@@ -1143,6 +1155,26 @@ mod pruebas {
             .unwrap()
             .de_cada_uno
             .contains_key("C05USDT"));
+        // Con la regla de ese dinero, por partes: muchas más órdenes, y otra cosa al acabar
+        let regla = Cierra::lee(r#"{"entra":[0,20,20],"sale":[0,20,20]}"#).unwrap();
+        let con = |cierra: Vec<(u64, Cierra)>| {
+            let corrida = Corrida {
+                cierra,
+                ..corrida(todos.clone())
+            };
+            visto.como_el_programa(&corrida).unwrap()
+        };
+        let partes = con(vec![(CIERRA, regla)]);
+        assert!(partes.llenas > 2 * dio.llenas && partes.gana != dio.gana);
+        // Cada regla, desde que mandó. El caso que debe fallar: que la última valga para todo el cierre
+        let tarde = CIERRA + 30 * HORA_MS + 1;
+        let cambia = con(vec![(tarde, regla)]);
+        assert!(cambia.trozos[..12] == dio.trozos[..12] && cambia.trozos[12] != dio.trozos[12]);
+        let vuelve = con(vec![(CIERRA - HORA_MS, regla), (tarde, Cierra::default())]);
+        assert!(
+            vuelve.trozos[..12] == partes.trozos[..12] && vuelve.trozos[12] != partes.trozos[12]
+        );
+        assert_eq!(con(vec![(CIERRA + 49 * HORA_MS, regla)]), dio);
 
         let maneras = [[5e3, 7.0, 0.09], [5e3, 3.5, 0.0225]];
         let (sin, con) = (visto.caminos(&maneras), visto.con_golpe().unwrap());

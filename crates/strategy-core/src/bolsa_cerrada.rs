@@ -349,7 +349,7 @@ pub struct Reparto {
     /// veces la nota, para venderlo con ganancia. Con cero no se pone a la venta.
     pub contra: f64,
     pub gana: f64,
-    /// Con la bolsa abierta, lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
+    /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// Grupos con los índices de esta foto.
     pub familias: Vec<Vec<Miembro>>,
@@ -876,7 +876,7 @@ impl Foto {
                 };
                 let suma = (salida[*i] - estaba) * cuenta[*i] * lado;
                 let se_pide = estaba == 0.0 || (salida[*i] - estaba).abs() >= ORDEN;
-                if suma > 0.0 && se_pide && inclinaria > DE_GOLPE + 1e-9 {
+                if suma > 0.0 && se_pide && inclinaria > reparto.inclina + 1e-9 {
                     salida[*i] = estaba;
                     inclinaria -= suma;
                 }
@@ -1761,6 +1761,13 @@ pub(crate) mod pruebas {
             let (w, _) = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &PRUEBA);
             assert!((suma(&w) - tope).abs() < 1e-9);
             (f.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
+            // Si se deja inclinar más, caben dos más
+            let mas = Reparto {
+                inclina: DE_GOLPE + 2.0 * tope,
+                ..PRUEBA
+            };
+            let (w, _) = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &mas);
+            assert!((suma(&w) - (caben + 2.0) * tope).abs() < 1e-9);
         }
     }
 

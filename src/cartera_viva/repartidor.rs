@@ -1,8 +1,33 @@
-//! Con la bolsa abierta, qué regla manda según el dinero que haya. Con poco pagan muchas órdenes pequeñas que salen pronto. Con
-//! mucho pagan pocas, las que más prometen, y aguantadas casi toda la noche. Las cifras y los contratos que no pagan se eligen
-//! cada noche con las noches pasadas, y llegan en un archivo firmado. PREREGISTRO_EL_REPARTIDOR.md.
+//! Qué regla manda según el dinero que haya. Con la bolsa abierta y poco dinero pagan muchas órdenes pequeñas que salen pronto.
+//! Con mucho pagan pocas, las que más prometen, y aguantadas casi toda la noche. Con ella cerrada, y mucho dinero, hay que entrar y
+//! salir por partes. Las cifras y los contratos que no pagan se eligen cada noche con las noches pasadas, y llegan en un archivo
+//! firmado. PREREGISTRO_EL_REPARTIDOR.md y PREREGISTRO_LOS_CIERRES_POR_PARTES.md.
 use super::*;
-use strategy_core::bolsa_abierta;
+use strategy_core::{
+    bolsa_abierta,
+    bolsa_cerrada::{self as regla, Reparto},
+};
+
+/// Una parte de la cuenta, y en dólares ni menos que lo segundo ni más que lo tercero.
+type Parte = [f64; 3];
+
+fn de_la_cuenta([de, menos, mas]: Parte, cuenta: f64) -> f64 {
+    (de * cuenta).clamp(menos, mas)
+}
+
+fn vale_parte([de, menos, mas]: Parte) -> bool {
+    (0.0..=1.0).contains(&de) && 10.0 <= menos && menos <= mas && mas.is_finite()
+}
+
+/// De lo que se lleva, `hay`, y a lo que hay que llegar, a cuánto se llega en esta decisión si se suelta un `trozo` cada vez. Todo,
+/// en partes del total. El último trozo se lleva lo que quede si no da para otro.
+fn a_trozos(peso: f64, hay: f64, trozo: Option<f64>) -> f64 {
+    let sobra = hay.abs() - (peso * hay.signum()).max(0.0);
+    match trozo.filter(|x| *x > 0.0 && peso.is_finite()) {
+        Some(x) if sobra > x && hay.abs() > 1.6 * x => hay - hay.signum() * x,
+        _ => peso,
+    }
+}
 
 /// Lo que manda desde cierto dinero. Lo que no se dice va como siempre.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -16,7 +41,7 @@ pub(super) struct Manda {
     pub(super) suyo: f64,
     /// Lo más que se añade a un contrato en cada decisión: esta parte de la cuenta, y en dólares ni menos que lo segundo ni más
     /// que lo tercero. Una orden grande sólo se llena entera cuando quien la llena sabe algo.
-    parte: Option<[f64; 3]>,
+    parte: Option<Parte>,
     /// Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere. Con cero, se suelta entero.
     suelta: f64,
     /// Los puntos básicos que hacen falta para entrar o completar, y los minutos que tiene que llevar dando señal del mismo
@@ -45,7 +70,7 @@ impl Default for Manda {
         Self {
             desde: 0.0,
             dolares: f64::INFINITY,
-            suyo: strategy_core::bolsa_cerrada::DE_SU_DINERO,
+            suyo: regla::DE_SU_DINERO,
             parte: None,
             suelta: 0.0,
             nota: bolsa_abierta::ENTRA,
@@ -54,7 +79,7 @@ impl Default for Manda {
             aguanta: bolsa_abierta::AGUANTA_MS / MINUTO_MS,
             contra: bolsa_abierta::ENTRA,
             gana: bolsa_abierta::GANA[1],
-            inclina: strategy_core::bolsa_cerrada::DE_GOLPE,
+            inclina: regla::DE_GOLPE,
             cruza: None,
         }
     }
@@ -70,13 +95,10 @@ impl Manda {
     }
 
     fn vale(&self) -> bool {
-        let parte = |[de, menos, mas]: [f64; 3]| {
-            (0.0..=1.0).contains(&de) && 10.0 <= menos && menos <= mas && mas.is_finite()
-        };
         (0.0..f64::INFINITY).contains(&self.desde)
             && self.dolares >= 10.0
             && (0.0005..=0.05).contains(&self.suyo)
-            && self.parte.is_none_or(parte)
+            && self.parte.is_none_or(vale_parte)
             && (self.suelta == 0.0 || self.parte.is_some() && (1.0..=20.0).contains(&self.suelta))
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.nota)
             && self.senal <= 240
@@ -97,7 +119,7 @@ impl Manda {
 
     /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si se entra por partes.
     pub(super) fn partes(&self, cuenta: f64) -> Option<f64> {
-        (self.parte).map(|[de, menos, mas]| (de * cuenta).clamp(menos, mas))
+        self.parte.map(|x| de_la_cuenta(x, cuenta))
     }
 
     /// Lo más que se pone en un contrato si se entra de una vez, en dólares.
@@ -105,49 +127,136 @@ impl Manda {
         (self.tope().into_iter().chain(self.partes(cuenta))).reduce(f64::min)
     }
 
-    /// De lo que se lleva, `hay`, y a lo que hay que llegar, a cuánto se llega en esta decisión. Todo, en partes del total. El
-    /// último trozo se lleva lo que quede si no da para otro.
     pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64) -> f64 {
         let trozo = self.partes(cuenta).map(|x| x * self.suelta / total);
-        let sobra = hay.abs() - (peso * hay.signum()).max(0.0);
-        match trozo.filter(|x| *x > 0.0 && peso.is_finite()) {
-            Some(x) if sobra > x && hay.abs() > 1.6 * x => hay - hay.signum() * x,
-            _ => peso,
-        }
+        a_trozos(peso, hay, trozo)
     }
 }
 
-/// Las reglas por orden de dinero, y los contratos en los que no se abre con la bolsa abierta porque ahí no pagan.
+/// Lo que cambia con la bolsa cerrada desde cierto dinero. Lo que no se dice va como digan las opciones.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cierra {
+    /// Desde cuánto dinero en la cuenta, en dólares.
+    desde: f64,
+    /// Lo que se pone entre todos, en veces la cuenta. Más que lo de siempre, nunca.
+    veces: Option<f64>,
+    /// Cuánto más apartado que uno de dentro tiene que estar uno de fuera para quitarle el sitio, en desviaciones.
+    margen: Option<f64>,
+    /// Lo más que se pone en un contrato, en partes de la cuenta, y lo que se puede llevar de ella su peor salto.
+    en_uno: Option<f64>,
+    pierde: Option<f64>,
+    /// De lo que se negocia de un contrato en un día, la parte que se lleva como mucho.
+    suyo: Option<f64>,
+    /// Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos.
+    inclina: Option<f64>,
+    /// Lo más que se añade a un contrato en cada decisión, y lo más que se suelta de lo que ya no se quiere. Sin decirlo, todo de
+    /// una vez: con mucho dinero, eso sólo se llena entero cuando quien lo llena sabe algo.
+    entra: Option<Parte>,
+    sale: Option<Parte>,
+}
+
+impl Cierra {
+    /// La que se escribe suelta, como la dice el programa al operar.
+    pub fn lee(texto: &str) -> Option<Self> {
+        serde_json::from_str(texto).ok().filter(Self::vale)
+    }
+
+    fn vale(&self) -> bool {
+        let entre = |x: Option<f64>, menos, mas| x.is_none_or(|x| (menos..=mas).contains(&x));
+        (0.0..f64::INFINITY).contains(&self.desde)
+            && entre(self.veces, 1.0, 20.0)
+            && entre(self.margen, 0.05, 1.0)
+            && entre(self.en_uno, 0.05, 1.2)
+            && entre(self.pierde, 0.01, 0.2)
+            && entre(self.suyo, 0.0005, 0.05)
+            && entre(self.inclina, 0.05, 0.6)
+            && self.entra.is_none_or(vale_parte)
+            && self.sale.is_none_or(vale_parte)
+    }
+
+    pub(super) fn cambia(&self, r: &mut Reparto) {
+        r.margen = self.margen.unwrap_or(r.margen);
+        r.en_uno = self.en_uno.unwrap_or(r.en_uno);
+        r.quita = self.pierde.unwrap_or(r.quita);
+        r.suyo = self.suyo.unwrap_or(r.suyo);
+        r.inclina = self.inclina.unwrap_or(r.inclina);
+    }
+
+    /// Lo que se pone entre todos, en veces la cuenta, si lo de siempre son `veces`.
+    pub(super) fn veces(&self, veces: f64) -> f64 {
+        self.veces.map_or(veces, |x| x.min(veces))
+    }
+
+    /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si se entra por partes.
+    pub(super) fn partes(&self, cuenta: f64) -> Option<f64> {
+        self.entra.map(|x| de_la_cuenta(x, cuenta))
+    }
+
+    /// De qué dinero es una orden corriente, si se va por partes: su cuarta parte es lo menos que se manda, y un trozo de los que
+    /// se sueltan tiene que dar para una orden.
+    pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
+        let trozo = self.sale.map(|x| 2.0 * de_la_cuenta(x, cuenta));
+        self.partes(cuenta)
+            .into_iter()
+            .chain(trozo)
+            .reduce(f64::min)
+    }
+
+    pub(super) fn a_trozos(&self, peso: f64, hay: f64, cuenta: f64, total: f64) -> f64 {
+        let trozo = self.sale.map(|x| de_la_cuenta(x, cuenta) / total);
+        a_trozos(peso, hay, trozo)
+    }
+}
+
+/// Las reglas por orden de dinero, con la bolsa abierta y cerrada, y los contratos en los que no se abre con ella abierta porque
+/// ahí no pagan.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repartidor {
     #[serde(default)]
     pub(super) quita: BTreeSet<String>,
     reglas: Vec<Manda>,
+    #[serde(default)]
+    cierres: Vec<Cierra>,
+}
+
+/// Cuál manda con esa cuenta si cada una vale desde ese dinero. La que ya mandaba sigue hasta que el dinero se aparta un diez por
+/// ciento de su escalón, para no cambiar de regla en cada vaivén.
+fn toca(desde: &[f64], cuenta: f64, antes: Option<usize>) -> usize {
+    let sigue = |i: &usize| {
+        let techo = desde.get(i + 1).map_or(f64::INFINITY, |x| 1.1 * x);
+        desde.get(*i).is_some_and(|x| 0.9 * x <= cuenta) && cuenta < techo
+    };
+    let nueva = || desde.iter().rposition(|x| *x <= cuenta).unwrap_or(0);
+    antes.filter(sigue).unwrap_or_else(nueva)
 }
 
 impl Repartidor {
     pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
         let r: Self = serde_json::from_slice(bytes).ok()?;
-        let suben = r.reglas.windows(2).all(|p| p[0].desde < p[1].desde);
-        let bien = r.reglas.first()?.desde == 0.0
-            && suben
+        let suben = |v: Vec<f64>| v[0] == 0.0 && v.windows(2).all(|p| p[0] < p[1]);
+        let bien = !r.reglas.is_empty()
+            && suben(r.reglas.iter().map(|x| x.desde).collect())
+            && (r.cierres.is_empty() || suben(r.cierres.iter().map(|x| x.desde).collect()))
             && r.reglas.iter().all(Manda::vale)
+            && r.cierres.iter().all(Cierra::vale)
             && r.quita.iter().all(|s| contrato_usdt(s));
         bien.then_some(r)
     }
 
-    /// Cuál manda con esa cuenta, y su sitio en la lista. La que ya mandaba sigue hasta que el dinero se aparta un diez por
-    /// ciento de su escalón, para no cambiar de regla en cada vaivén.
+    /// Cuál manda con la bolsa abierta y esa cuenta, y su sitio en la lista.
     pub(super) fn manda(&self, cuenta: f64, antes: Option<usize>) -> (usize, Manda) {
-        let r = &self.reglas;
-        let sigue = |i: &usize| {
-            let techo = r.get(i + 1).map_or(f64::INFINITY, |x| 1.1 * x.desde);
-            r.get(*i).is_some_and(|x| 0.9 * x.desde <= cuenta) && cuenta < techo
-        };
-        let toca = || r.iter().rposition(|x| x.desde <= cuenta).unwrap_or(0);
-        let i = antes.filter(sigue).unwrap_or_else(toca);
-        (i, r[i])
+        let desde: Vec<_> = self.reglas.iter().map(|x| x.desde).collect();
+        let i = toca(&desde, cuenta, antes);
+        (i, self.reglas[i])
+    }
+
+    /// Y cuál con la bolsa cerrada, si el archivo dice algo.
+    pub(super) fn cierra(&self, cuenta: f64, antes: Option<usize>) -> Option<(usize, Cierra)> {
+        let desde: Vec<_> = self.cierres.iter().map(|x| x.desde).collect();
+        let i = toca(&desde, cuenta, antes);
+        Some((i, *self.cierres.get(i)?))
     }
 }
 
@@ -160,8 +269,8 @@ pub fn repartidor(
         return Ok(None);
     };
     let r = Repartidor::lee(&bytes).ok_or("la regla de entre semana está dañada")?;
-    let (n, quita) = (r.reglas.len(), r.quita.len());
-    println!("BOLSA REPARTIDOR reglas={n} quita={quita} sha256={huella}");
+    let (n, cierres, quita) = (r.reglas.len(), r.cierres.len(), r.quita.len());
+    println!("BOLSA REPARTIDOR reglas={n} cierres={cierres} quita={quita} sha256={huella}");
     Ok(Some(Arc::new(r)))
 }
 
@@ -265,6 +374,74 @@ mod pruebas {
         ] {
             assert_eq!(r.manda(cuenta, antes).0, manda, "{cuenta} {antes:?}");
         }
+    }
+
+    /// El caso que debe fallar: un archivo con una cifra de los cierres que no vale arranca como si nada, o con el dinero en el
+    /// escalón cada vaivén cambia de regla.
+    #[test]
+    fn la_regla_de_los_cierres_se_escribe_igual_de_bien() {
+        let con = |cierres: Value| lee(json!({"reglas": [{}], "cierres": cierres}));
+        let r = con(
+            json!([{"margen": 0.1}, {"desde": 5_000, "veces": 7, "margen": 0.25, "en_uno": 0.84, "pierde": 0.135,
+            "suyo": 0.005, "inclina": 0.45, "entra": [0.06, 60, 6_000], "sale": [0.03, 60, 3_000]}]),
+        );
+        let r = r.unwrap();
+        assert_eq!(con(json!([])).unwrap().cierra(50.0, None), None);
+        for (cuenta, antes, manda) in [
+            (50.0, None, 0),
+            (5_000.0, None, 1),
+            (5_400.0, Some(0), 0),
+            (5_600.0, Some(0), 1),
+            (4_600.0, Some(1), 1),
+            (4_400.0, Some(1), 0),
+        ] {
+            assert_eq!(r.cierra(cuenta, antes).unwrap().0, manda, "{cuenta}");
+        }
+        let (_, c) = r.cierra(20_000.0, None).unwrap();
+        assert_eq!(
+            (c.partes(20_000.0), c.partes(1e6)),
+            (Some(1_200.0), Some(6_000.0))
+        );
+        assert_eq!((c.veces(14.0), c.veces(5.0)), (7.0, 5.0));
+        // Un trozo de los que se sueltan da para dos órdenes: aquí manda lo que se añade, y sin decirlo, el trozo
+        assert_eq!(c.orden(20_000.0), Some(1_200.0));
+        let suelta = Cierra { entra: None, ..c };
+        assert_eq!(
+            (suelta.orden(20_000.0), suelta.partes(20_000.0)),
+            (Some(1_200.0), None)
+        );
+        assert_eq!(
+            Cierra {
+                sale: None,
+                ..suelta
+            }
+            .orden(20_000.0),
+            None
+        );
+        assert!(
+            (c.a_trozos(0.0, -0.2, 20_000.0, 140_000.0) + 0.2 - 600.0 / 140_000.0).abs() < 1e-12
+        );
+        // Lo que dice el programa al operar se vuelve a leer igual
+        assert_eq!(Cierra::lee(&json!(c).to_string()), Some(c));
+        for mal in [
+            json!([{"desde": 700}]),
+            json!([{}, {"desde": 700}, {"desde": 700}]),
+            json!([{"desde": -1}]),
+            json!([{"parte": [0.05, 60, 400]}]),
+            json!([{"veces": 0.5}]),
+            json!([{"veces": 21}]),
+            json!([{"margen": 0}]),
+            json!([{"en_uno": 1.3}]),
+            json!([{"pierde": 0.3}]),
+            json!([{"suyo": 0.1}]),
+            json!([{"inclina": 0.7}]),
+            json!([{"entra": [0.05, 5, 60]}]),
+            json!([{"sale": [2, 60, 400]}]),
+            json!({}),
+        ] {
+            assert!(con(mal.clone()).is_none(), "{mal}");
+        }
+        assert_eq!(Cierra::lee(r#"{"margen":3}"#), None);
     }
 
     /// Con una cuenta de mil, trozos de 120. El caso que debe fallar: soltar de golpe, o dejar un resto que no da para otra orden.

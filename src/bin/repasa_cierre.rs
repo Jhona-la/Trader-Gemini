@@ -2,7 +2,7 @@
 //! programa, decidir cuánto poner en el siguiente y volver a aprender con él.
 //!
 //!     repasa_cierre CARPETA CUENTA=CAIDA... [--corrida CARPETA_DEL_PROGRAMA [--de-verdad]]
-//!     repasa_cierre --simula CIERRE.tratos CONTRATOS.json APRENDIDO.bin CUENTA VECES [PIERDE]
+//!     repasa_cierre --simula CIERRE.tratos CONTRATOS.json APRENDIDO.bin CUENTA VECES [PIERDE | REGLA.json]
 //!
 //! En CARPETA:
 //! - contratos.json, lo que responde Binance de sus contratos, y cierres, un AAAAMMDD.npz por cierre y el AAAAMMDD.tratos del
@@ -19,12 +19,17 @@
 //! mismas: se usa lo de la que más se parece a la que se tiene. TG_PYTHON dice qué Python usar y TG_GUIONES dónde están los
 //! guiones: si no, `python` y `scripts`.
 //!
+//! REGLA.json es una de la lista `cierres`, suelta. Si no dice `en_uno` o `pierde`, valen los normales: 0,56 y 0,09.
+//!
 //! No tiene claves, no manda órdenes y no toca el programa: quien lo lanza decide si usa lo nuevo. Si algo falla, lo que valía
 //! sigue valiendo, y la vez siguiente se sigue donde estaba. Lo nuevo no vale si apenas se parece a lo de antes: al cambiar la
 //! manera de aprender hay que rehacer también el último.
 use chrono::{DateTime, Datelike, Utc};
 use quantum_engine::{
-    cartera_viva::repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto},
+    cartera_viva::{
+        repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto},
+        Cierra,
+    },
     model_manifest::{sha256_hex, write_atomic},
 };
 use risk_engine::tamano_cartera::{lo_que_se_cumple, mejor_manera, Manera as Probada, BLOQUE};
@@ -325,6 +330,8 @@ struct Marcha {
     veces: Option<f64>,
     /// Lo más que ponía en un contrato y lo que se podía llevar su peor salto, si cada uno llevaba lo suyo.
     cada_uno: Option<[f64; 2]>,
+    /// Las reglas que dijo para la bolsa cerrada, y desde cuándo mandó cada una, si las llevaba según el dinero.
+    cierra: Vec<(u64, Cierra)>,
     huella: Option<String>,
 }
 
@@ -344,6 +351,9 @@ impl Marcha {
                         _ => Some(QUITA_NORMAL),
                     };
                     m.cada_uno = numero(en_uno).zip(pierde).map(<[f64; 2]>::from);
+                }
+                ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
+                    m.cierra.extend(ms.parse().ok().zip(Cierra::lee(regla)));
                 }
                 ["BOLSA", "CUENTA", ms, hay, ..] => {
                     let hay = hay.strip_prefix("patrimonio=").and_then(|x| x.parse().ok());
@@ -413,6 +423,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             cuenta,
                             veces: m.veces.ok_or("el programa no dijo cuánto ponía")?,
                             cada_uno: m.cada_uno,
+                            cierra: m.cierra.clone(),
                             desde,
                             hasta,
                             contratos: BTreeSet::new(),
@@ -773,14 +784,24 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
     }
 }
 
-fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, pierde: Option<f64>) -> Resultado<()> {
+fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> Resultado<()> {
     let [tratos, contratos, aprendido] = archivos.map(Path::new);
     let mut cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
     lee_pagos(&mut cierre, tratos)?;
+    // Lo que puede quitar un contrato, o el archivo con la regla
+    let pierde = como.map(|x| x.parse().unwrap_or(QUITA_NORMAL));
+    let regla = como.filter(|x| x.parse::<f64>().is_err());
     let corrida = Corrida {
         cuenta,
         veces,
         cada_uno: pierde.map(|x| [en_uno(x), x]),
+        cierra: match regla {
+            Some(ruta) => {
+                let regla = Cierra::lee(&fs::read_to_string(ruta)?).ok_or("la regla no vale")?;
+                vec![(cierre.empieza, regla)]
+            }
+            None => Vec::new(),
+        },
         desde: cierre.empieza,
         hasta: cierre.vuelve,
         contratos: cierre.nombres().map(str::to_owned).collect(),
@@ -809,12 +830,12 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, pierde: Option<f64>) -> 
 fn ejecutar() -> Resultado<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    if let ["--simula", tratos, contratos, aprendido, cuenta, veces, ref pierde @ ..] = *args {
+    if let ["--simula", tratos, contratos, aprendido, cuenta, veces, ref como @ ..] = *args {
         return simula(
             [tratos, contratos, aprendido],
             cuenta.parse()?,
             veces.parse()?,
-            pierde.first().map(|x| x.parse()).transpose()?,
+            como.first().copied(),
         );
     }
     let (args, corrida) = match args.as_slice() {
@@ -1058,8 +1079,10 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\n{}BOLSA TAMANO 7 veces 2000.00: 0 monedas\n",
-                dice(300, 2000.0)
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\n{}BOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\n",
+                dice(300, 2000.0),
+                minuto(300),
+                minuto(330)
             ),
         );
         let hizo = lo_que_hizo(&carpeta, &vacio()).unwrap();
@@ -1083,6 +1106,14 @@ mod pruebas {
         assert_eq!(
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))
+        );
+        // Cada regla con la hora en que empezó a mandar. La que no se entiende no cuenta
+        let regla = |x: &str| Cierra::lee(x).unwrap();
+        let (una, luego) = (regla(r#"{"margen":0.2}"#), regla(r#"{"desde":5000}"#));
+        assert!(c.cierra.is_empty());
+        assert_eq!(
+            otro.corrida.cierra,
+            [(minuto(300), una), (minuto(330), luego)]
         );
         let antes = Marcha::lee("BOLSA EN UNO 0.3: cada contrato, lo suyo");
         assert_eq!(antes.cada_uno, Some([0.3, 0.09]));
