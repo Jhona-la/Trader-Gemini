@@ -302,11 +302,13 @@ pub(super) enum Regla {
 }
 
 /// Lo que se quiere de cada contrato: la parte del total y el precio con el que se decidió, y de los que ya se llevan, a qué
-/// distancia del medio se venden con ganancia, en tanto por uno.
+/// distancia del medio se venden con ganancia, en tanto por uno. De los que entran o se completan y no esperan, los dólares que se
+/// cogen ya del otro lado del libro.
 #[derive(Default)]
 pub(super) struct Quieren {
     pub(super) pesos: Mapa<(f64, f64)>,
     pub(super) gana: Mapa<f64>,
+    pub(super) coge: Mapa<f64>,
 }
 
 /// Lo que hace falta para rehacer los pesos con otro precio.
@@ -368,15 +370,12 @@ impl Vivo {
 
     /// En cada decisión, la regla del dinero que hay en ese momento. Las de Asia que abren el domingo entran de una vez y van
     /// como siempre: con una parte cada una.
-    fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
+    fn al_dinero(&mut self, capital: f64, memoria: &mut Memoria) {
         let Some(r) = &self.ajustes.repartidor else {
             return;
         };
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
         let (i, manda) = r.manda(capital, memoria.manda);
-        if memoria.manda.replace(i) != Some(i) {
-            println!("BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {manda:?}");
-        }
+        memoria.manda = Some(i);
         self.manda = match self.abierta() {
             true => manda,
             false => Manda::siempre(manda.una_vez(capital)),
@@ -394,10 +393,16 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda);
-        self.al_dinero(cuenta, memoria);
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        self.al_dinero(capital, memoria);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda) = antes;
+        } else if memoria.manda != antes.1 {
+            println!(
+                "BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {:?}",
+                self.manda
+            );
         }
         q
     }
@@ -559,7 +564,7 @@ impl Vivo {
         for (s, q) in &cuenta.posiciones {
             desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
         }
-        let mut gana = Mapa::new();
+        let (mut gana, mut coge) = (Mapa::new(), Mapa::new());
         // Lo que calla el calendario de resultados: con la bolsa abierta y, el domingo, los de Asia que ya se miran
         let calla = |s: &String, asia: &BTreeSet<&String>| {
             (self.ajustes.resultados.as_ref())
@@ -670,6 +675,13 @@ impl Vivo {
                                 .filter(|(_, q)| q.gana > 0.0)
                                 .map(|(s, q)| (s.clone(), q.gana))
                                 .collect();
+                            if let Some([puntos, dolares]) = self.manda.cruza {
+                                let v = dia.coge(&notas, puntos, dolares).into_iter();
+                                coge = v
+                                    .filter(|(i, _)| orden.contains(i))
+                                    .map(|(i, x)| (self.nombres[i].clone(), x))
+                                    .collect();
+                            }
                             (q.iter().map(|q| q.peso).collect(), orden)
                         })
                     }
@@ -800,7 +812,7 @@ impl Vivo {
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p, precio)))
             .collect();
-        Ok(Quieren { pesos, gana })
+        Ok(Quieren { pesos, gana, coge })
     }
 }
 
@@ -1045,6 +1057,7 @@ pub(super) fn repartir(
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
+        coge: o.coge,
     } = vivo.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria)?;
     o.delante = vivo.abierta() && vivo.ajustes.delante;
     // Sin banda: de eso se encarga ORDEN

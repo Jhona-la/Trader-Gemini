@@ -192,6 +192,9 @@ struct Estado {
     /// A qué precios se negoció en cada segundo, si se sabe.
     pasan: Option<Vec<f32>>,
     suma: Suma,
+    /// Lo que se ha cogido ya del mejor precio de cada lado de un contrato de la cola, mientras no cambie: lo grabado sigue
+    /// enseñándolo. El de comprar es el lado del que vende.
+    cogido: BTreeMap<(usize, bool), f64>,
     /// Como los enseña `userTrades`: milisegundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
 }
@@ -626,6 +629,7 @@ impl Grabada {
                 indice: None,
                 pasan: None,
                 suma: Suma::default(),
+                cogido: BTreeMap::new(),
                 tratos: Vec::new(),
             }),
             monedas,
@@ -875,7 +879,13 @@ impl Estado {
             if clase & 2 != 0 {
                 self.medidas.valora(&c, ms.saturating_sub(1));
                 self.ms = ms;
-                let antes = c.puntas[i].replace([p, q, valor(24) * factor, valor(32)]);
+                let ahora = [p, q, valor(24) * factor, valor(32)];
+                let antes = c.puntas[i].replace(ahora);
+                for (k, vende) in [(0, true), (2, false)] {
+                    if antes.is_none_or(|a| a[k] != ahora[k]) {
+                        self.cogido.remove(&(i, vende));
+                    }
+                }
                 if vale {
                     c.toca(self, i, antes);
                 }
@@ -1147,6 +1157,46 @@ impl Grabada {
             return Ok(Respuesta::EnLibro(o.llenado, (nuevo, cantidad)));
         }
         alta(&mut e.medidas, cantidad);
+        // La que coge lo que hay: al mejor precio, si sigue ahí, y sólo lo que se ve. Lo demás no espera
+        if dato(&p.consulta, "timeInForce") == Some(api::TIME_IN_FORCE_IOC) {
+            let vende = lado == Lado::Venta;
+            let contra = if vende { compra } else { venta };
+            let suyo = (self.de[i], vende);
+            let antes = e.cogido.get(&suyo).copied().unwrap_or(0.0);
+            let visible = match e.cola.as_ref().and_then(|c| c.puntas[self.de[i]]) {
+                Some([_, qb, _, qa]) if cruza => [qa, qb][usize::from(vende)] - antes,
+                None if cruza => cantidad,
+                _ => 0.0,
+            };
+            let paso = lote();
+            let coge = ((cantidad.min(visible) / paso + 1e-6).floor() * paso).max(0.0);
+            e.cogido.insert(suyo, antes + coge);
+            e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
+            let o = Orden {
+                moneda: i,
+                lado,
+                cantidad,
+                precio: None,
+                llenado: 0.0,
+                viva: true,
+                desde: e.segundo,
+                ajeno: 0,
+            };
+            assert!(e.ordenes.insert(p.id, o).is_none(), "número repetido");
+            if coge > 0.0 {
+                let [_, pb] = e.pb[i];
+                e.llena(p.id, coge, Some(contra), pb);
+            }
+            let o = e.ordenes.get_mut(&p.id).unwrap();
+            if o.viva {
+                o.viva = false;
+                e.medidas.termina(p.id, e.ms, "vencida");
+            }
+            return Ok(Respuesta::Parte {
+                llenado: e.ordenes[&p.id].llenado,
+                sigue: false,
+            });
+        }
         if cruza {
             e.medidas.termina(p.id, e.ms, "cruzada");
             e.suma.rechazadas += 1;
@@ -1685,6 +1735,7 @@ pub(super) mod pruebas_cola {
                 indice: None,
                 pasan: None,
                 suma: Suma::default(),
+                cogido: BTreeMap::new(),
                 tratos: vec![],
             }),
         }
@@ -2236,6 +2287,60 @@ pub(super) mod pruebas_cola {
         assert!((e.saldo - (50.0 - importe * 3.6 / 1e4)).abs() < 1e-10);
     }
 
+    /// El libro tiene cuatro a 103, y luego otros cuatro a 104. El caso que debe fallar: que la que coge lo que hay se lleve más
+    /// de lo que se ve, lo mismo dos veces o a otro precio, o que lo que no cogió se quede esperando.
+    #[tokio::test(start_paused = true)]
+    async fn la_que_coge_lo_que_hay_no_espera_ni_se_lleva_lo_mismo_dos_veces() {
+        let sube = (100, 2, [100.0, 100.0, 104.0, 4.0]);
+        let b = bolsa(&[LIBRO, sube, (200, 2, LIBRO.2)]);
+        let coge = |id, lado, precio, cantidad| {
+            let mut p = pide(id, lado, precio, cantidad);
+            p.consulta.push_str("&timeInForce=IOC");
+            p
+        };
+        let parte = |llenado| Respuesta::Parte {
+            llenado,
+            sigue: false,
+        };
+        for (p, llenado) in [
+            (coge(1, Compra, 103.0, 3.0), 3.0),
+            (coge(2, Compra, 103.0, 3.0), 1.0),
+            (coge(3, Compra, 103.0, 3.0), 0.0),
+            // Quien pide un precio que ya no hay no coge nada
+            (coge(4, Compra, 102.9, 3.0), 0.0),
+            (coge(5, Venta, 100.0, 2.0), 2.0),
+        ] {
+            assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
+        }
+        // El de vender se fue y ha vuelto, así que está entero. El de comprar sigue siendo el mismo
+        hasta(&b, 200).await;
+        for (p, llenado) in [
+            (coge(6, Compra, 103.0, 5.0), 4.0),
+            (coge(7, Venta, 100.0, 99.0), 98.0),
+        ] {
+            assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
+        }
+        {
+            let e = b.al_dia();
+            assert!(e.vivas.is_empty() && e.ordenes.values().all(|o| !o.viva));
+            assert_eq!(e.posiciones[0].0, 4.0 - 2.0 + 4.0 - 98.0);
+            let importe = 8.0 * 103.0 + 100.0 * 100.0;
+            assert_eq!((e.suma.cruzando, e.suma.esperando), (importe, 0.0));
+        }
+        // De los días sin cantidades en el libro se supone que hay para todo, pero sólo al precio que hay
+        let mut b = bolsa(&[]);
+        b.columnas = 3;
+        let e = b.estado.get_mut().unwrap();
+        (e.cola, e.libro) = (None, Some(vec![100.0, 103.0, 100.0]));
+        for (p, llenado) in [
+            (coge(1, Compra, 102.9, 3.0), 0.0),
+            (coge(2, Compra, 103.0, 3.0), 3.0),
+        ] {
+            assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
+        }
+        assert_eq!(b.al_dia().posiciones[0], (3.0, 103.0));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn corte_no_ejecuta_ni_gasta_cola_ni_admite_mercado() {
         let b = bolsa(&[
@@ -2382,6 +2487,7 @@ mod pruebas_movimiento {
                 indice: None,
                 pasan: None,
                 suma: Suma::default(),
+                cogido: BTreeMap::new(),
                 tratos: vec![],
             }),
             plazas: Mutex::default(),
