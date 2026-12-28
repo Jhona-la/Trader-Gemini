@@ -1690,10 +1690,70 @@ async fn otra_clave_con_ordenes_impide_abrir_aunque_imite_el_prefijo() {
             assert!(comun.respalda(&cierre, T));
         }
         if deja {
+            // Una lectura buena no tapa la que falla treinta segundos después, y la siguiente buena vuelve a dejar.
+            for (lista, deja) in [(json!({}), false), (json!([]), true)] {
+                advance(Duration::from_secs(31)).await;
+                let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+                responder(&b, INDICES, Ok(marca.to_string()));
+                responder(&b, ABIERTAS, Ok(lista.to_string()));
+                if deja {
+                    responder(&b, CONDICIONALES, Ok("[]".into()));
+                }
+                b.revisar_marcas().await;
+                assert_eq!(oido::abre(&bolsa.comun).respalda(&previa, T), deja);
+            }
             advance(Duration::from_secs(60)).await;
             let comun = oido::abre(&bolsa.comun);
             assert!(!comun.respalda(&previa, T));
             assert!(comun.respalda(&cierre, T));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_que_sigue_puesta_sin_cambiar_no_se_toma_por_ajena() {
+    let mut b = plaza();
+    b.papel = Papel::Monedas;
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    b.estado_api = bolsa.comun.clone();
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+    for _ in 0..10 {
+        advance(Duration::from_secs(31)).await;
+        let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+        responder(&b, INDICES, Ok(marca.to_string()));
+        let puesta = json!([{"symbol": S, "clientOrderId": id}]);
+        responder(&b, ABIERTAS, Ok(puesta.to_string()));
+        responder(&b, CONDICIONALES, Ok("[]".into()));
+        b.revisar_marcas().await;
+        assert!(oido::abre(&bolsa.comun).respalda(&p, T));
+    }
+}
+
+#[test]
+fn lo_que_va_al_reves_del_mercado_inclina_al_venderlo() {
+    // Veinte comprados de uno que va con todos y veinte vendidos de uno que va al revés caen a la vez.
+    for (beta, cabe) in [(-1., false), (1., true)] {
+        let (_, m) = dos_motores(Some(14.));
+        let mut c = oido::abre(&m.comun);
+        c.fotos = vec![cuenta(0., 50.); 2];
+        c.lados = Some(LimiteLados {
+            beta: Mapa::from([("AUSDT".into(), 1.), ("BUSDT".into(), beta)]),
+            maximo: 8.,
+            inclina: 0.6,
+            parte: 1.,
+        });
+        for (s, dir) in [("AUSDT", 1.), ("BUSDT", -1.)] {
+            c.marcas.insert(s.into(), (T, 100.));
+            c.reservas.insert(s.into(), (0., 0.2));
+            c.sentidos.insert(s.into(), dir);
+        }
+        for s in ["AUSDT", "BUSDT"] {
+            assert_eq!(c.cabe_el_lado(s, T).is_some(), cabe);
         }
     }
 }

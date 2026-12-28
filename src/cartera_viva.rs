@@ -3041,14 +3041,16 @@ impl Testnet {
                 return;
             };
             for f in filas {
-                let propia = f[campo].as_str().and_then(|id| r.propias.get(id));
-                if !propia.is_some_and(|(s, _)| {
+                let propia = f[campo].as_str().and_then(|id| r.propias.get_mut(id));
+                let Some((_, visto)) = propia.filter(|(s, _)| {
                     f["symbol"].as_str() == Some(s.as_str())
                         && (ruta == ABIERTAS || parada::leer(f).is_some())
-                }) {
+                }) else {
                     r.detener();
                     return;
-                }
+                };
+                // La que sigue puesta sin cambiar no caduca, por muchos minutos que lleve.
+                *visto = inicio;
             }
         }
         oido::abre(&self.estado_api).revision.ultima = Some(inicio);
@@ -3740,11 +3742,12 @@ impl Comun {
             let hay = c.posiciones.get(k).copied().unwrap_or_default();
             (hay * dir >= 0.).then_some(())?;
             let falta = (base + total - hay.abs()).max(0.) * self.marca(k, t)?;
-            if lado(k, dir) == vigilar {
-                usado += falta * beta(k).abs().max(0.2);
-            }
+            // En dinero se juntan las del mismo sentido, y en lo que se mueven con todos, las del mismo lado.
             if sentido == dir {
                 suma[0] += dir * falta;
+            }
+            if lado(k, dir) == vigilar {
+                usado += falta * beta(k).abs().max(0.2);
                 suma[1] += dir * falta * beta(k);
             }
         }
