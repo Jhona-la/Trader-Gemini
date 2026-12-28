@@ -223,7 +223,7 @@ fn parent_of<'a>(process: &Process, by_pid: &ByPid<'a>) -> Option<&'a Process> {
         .then_some(parent)
 }
 
-fn below_exempt(process: &Process, by_pid: &ByPid) -> bool {
+pub(crate) fn below_exempt(process: &Process, by_pid: &ByPid) -> bool {
     let mut node = process;
     for _ in 0..by_pid.len() {
         if exempt(node) {
@@ -266,7 +266,7 @@ pub fn owners<'a>(procs: &'a [Process], of: &[usize]) -> Vec<&'a str> {
 /// The dispatcher itself is not a foreground agent. Each of its children is
 /// the root of a separate group. A named agent outside that tree groups with
 /// its own descendants.
-fn agent_group(process: &Process, by_pid: &ByPid) -> Option<u32> {
+pub(crate) fn agent_group(process: &Process, by_pid: &ByPid) -> Option<u32> {
     if !process.local || exempt(process) || has_own_place(process) {
         return None;
     }
@@ -303,7 +303,7 @@ pub fn roles(procs: &[Process]) -> HashMap<u32, Role> {
         .collect()
 }
 
-fn role(process: &Process, group: Option<u32>) -> Role {
+pub(crate) fn role(process: &Process, group: Option<u32>) -> Role {
     if records(process) || process.launcher == Launcher::BackupRecorder {
         Role::Records
     } else if decides(process) || process.name == "god_engine" {
@@ -428,10 +428,10 @@ fn target(p: &Process, role: Role, group: Option<u32>, in_front: Option<bool>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn process(pid: u32, parent: u32, name: &str) -> Process {
+    pub(crate) fn process(pid: u32, parent: u32, name: &str) -> Process {
         Process {
             pid,
             parent,

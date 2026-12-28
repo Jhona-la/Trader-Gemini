@@ -179,13 +179,13 @@ impl Reglas {
             };
             let (donde, salvo) = enteras(r)?;
             // Una errata en la ruta no puede vaciar otra carpeta.
-            if que == Que::Temporales
-                && let Some(mala) = donde.iter().find(|d| {
+            if que == Que::Temporales {
+                if let Some(mala) = donde.iter().find(|d| {
                     let n = d.file_name().map(|n| n.to_string_lossy().to_lowercase());
                     !n.is_some_and(|n| n.contains("tmp") || n.contains("temp"))
-                })
-            {
-                return Err(error(format!("{} no parece de temporales", mala.display())));
+                }) {
+                    return Err(error(format!("{} no parece de temporales", mala.display())));
+                }
             }
             reglas.push(Regla {
                 que,
@@ -298,9 +298,7 @@ impl Paseo<'_> {
         };
         for e in lista {
             self.vistos += 1;
-            if self.vistos.is_multiple_of(4096)
-                && let Some(m) = self.modo
-            {
+            if let Some(m) = self.modo.filter(|_| self.vistos.is_multiple_of(4096)) {
                 m.esperar_si_pausa();
             }
             let Ok(e) = e else {
@@ -740,8 +738,8 @@ fn sobra_en(dir: &Path, r: &Regla, ahora: u64, sale: &mut Vec<Sobra>) {
             && t.is_file()
             && !protegido(&e.path())
             && !r.salvo.iter().any(|s| misma(&clave(&e.path()), s))
-            && let Ok(m) = e.metadata()
         {
+            let Ok(m) = e.metadata() else { continue };
             let suma = Suma {
                 bytes: m.len(),
                 archivos: 1,

@@ -2,7 +2,7 @@
 //! cada proceso en su sitio y apunta lo que pasa.
 
 use crate::config::{Config, Rutas};
-use crate::crecen::{Crece, Quien, Vigia, por_programa};
+use crate::crecen::{Crece, Vigia, por_programa};
 use crate::desborde;
 use crate::guion;
 use crate::informe::{COLUMNAS, Gasta, Guion, Informe, Uso, coma, gb};
@@ -582,17 +582,10 @@ impl Guardia {
         {
             return Ok(());
         }
-        let papeles = policy::roles(procesos);
-        let papel = |(pid, creado): Quien| {
-            procesos
-                .iter()
-                .find(|p| p.pid == pid && p.created == creado && p.local)
-                .and_then(|p| papeles.get(&p.pid).copied())
-        };
         let Some(c) = desborde::a_cerrar(
             hueco,
             &self.crecen,
-            papel,
+            procesos,
             delante,
             filas,
             self.crecen_de.elapsed(),
@@ -615,7 +608,7 @@ impl Guardia {
             return self.apunta(&format!("cerraría {que}, pero no tengo permiso"));
         }
         self.cerrado = Some(ahora);
-        match windows::cerrar(quien, self.crecen_de) {
+        match windows::cerrar(quien, self.crecen_de, delante) {
             Ok(()) => self.apunta(&format!("cerré {que}: la memoria se acababa")),
             Err(error) => self.apunta(&format!("no pude cerrar {que}: {error}")),
         }

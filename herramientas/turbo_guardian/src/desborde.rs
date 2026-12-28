@@ -1,10 +1,11 @@
 //! Qué se hace antes de que falte memoria, y a quién se cierra si de verdad se
 //! acaba.
 
-use crate::crecen::{Crece, Quien};
+use crate::crecen::Crece;
 use crate::lista::Fila;
 use crate::memoria::GB;
-use crate::policy::Role;
+use crate::policy::{Process, Role, agent_group, below_exempt, role};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// Con menos de esto por pedir, el siguiente programa que pida tendrá que
@@ -50,7 +51,7 @@ pub fn cierre_vigente(pid: u32, delante: Option<u32>, edad: Duration) -> bool {
 pub fn a_cerrar(
     hueco: u64,
     crecen: &[Crece],
-    papel: impl Fn(Quien) -> Option<Role>,
+    procesos: &[Process],
     delante: Option<u32>,
     filas: &[Fila],
     edad: Duration,
@@ -58,9 +59,19 @@ pub fn a_cerrar(
     if hueco >= SE_ACABA {
         return None;
     }
+    let por_pid: HashMap<_, _> = procesos.iter().map(|p| (p.pid, p)).collect();
+    let foco = por_pid.get(&delante?).filter(|p| p.local)?;
+    let activo = agent_group(foco, &por_pid);
     crecen.iter().find_map(|c| {
+        let proceso = *por_pid.get(&c.quien.0)?;
+        let grupo = agent_group(proceso, &por_pid);
         if !cierre_vigente(c.quien.0, delante, edad)
-            || !matches!(papel(c.quien), Some(Role::Agent | Role::Background))
+            || !proceso.local
+            || proceso.created != c.quien.1
+            || (grupo.is_some() && grupo == activo)
+            // Ni los intocables ni lo que cuelga de ellos
+            || below_exempt(proceso, &por_pid)
+            || !matches!(role(proceso, grupo), Role::Agent | Role::Background)
         {
             return None;
         }
@@ -74,6 +85,7 @@ pub fn a_cerrar(
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::policy::tests::process as proceso;
 
     #[test]
     fn se_empuja_justo_antes_de_que_falte_y_sin_insistir() {
@@ -100,7 +112,7 @@ mod pruebas {
 
     fn crece(pid: u32, a_mb: u32) -> Crece {
         Crece {
-            quien: (pid, 1),
+            quien: (pid, u64::from(pid)),
             nombre: format!("p{pid}"),
             de_mb: 100,
             a_mb,
@@ -111,7 +123,7 @@ mod pruebas {
     fn fila(pid: u32, mb: u32) -> Fila {
         Fila {
             pid,
-            creado: 1,
+            creado: u64::from(pid),
             privado: u64::from(mb) << 20,
             ..Fila::default()
         }
@@ -121,11 +133,39 @@ mod pruebas {
         a_cerrar(
             8 * GB,
             &[crece(5, 3300)],
-            |_| Some(Role::Agent),
+            &[
+                proceso(4, 0, "codex"),
+                proceso(5, 4, "node"),
+                proceso(8, 0, "codex"),
+            ],
             delante,
             filas,
             edad,
         )
+    }
+
+    #[test]
+    fn solo_se_puede_cerrar_el_ayudante_de_otro_grupo() {
+        let filas = [fila(5, 3300)];
+        let elige = |pid| candidato(Duration::ZERO, Some(pid), &filas).map(|c| c.quien.0);
+        assert_eq!(elige(4), None, "el 5 ayuda a la ventana 4");
+        assert_eq!(elige(8), Some(5), "el 8 es otro grupo");
+        assert_eq!(elige(99), None, "la ventana no figura en la muestra");
+    }
+
+    #[test]
+    fn lo_que_cuelga_de_un_intocable_no_se_cierra() {
+        let filas = [fila(5, 5_000)];
+        for (padre, se_cierra) in [("explorer", true), ("claude", false), ("god_engine", false)] {
+            let procesos = [
+                proceso(4, 0, padre),
+                proceso(5, 4, "codex"),
+                proceso(10, 0, "explorer"),
+            ];
+            let crecen = [crece(5, 5_000)];
+            let c = a_cerrar(8 * GB, &crecen, &procesos, Some(10), &filas, Duration::ZERO);
+            assert_eq!(c.is_some(), se_cierra, "{padre}");
+        }
     }
 
     #[test]
@@ -170,19 +210,20 @@ mod pruebas {
 
     #[test]
     fn solo_se_cierra_lo_que_no_hace_falta_y_solo_al_final() {
-        let papel = |q: Quien| match q.0 {
-            1 => Some(Role::Records),
-            2 => Some(Role::Decides),
-            3 => Some(Role::Computes),
-            4 => Some(Role::Rest),
-            5 | 7 => Some(Role::Agent),
-            6 => Some(Role::Background),
-            _ => None,
-        };
+        let procesos = [
+            proceso(1, 0, "captura_v2"),
+            proceso(2, 0, "god_engine"),
+            proceso(3, 0, "rustc"),
+            proceso(4, 0, "explorer"),
+            proceso(5, 0, "codex"),
+            proceso(6, 0, "recompresor"),
+            proceso(7, 0, "codex"),
+            proceso(10, 0, "explorer"),
+        ];
         let todos: Vec<Crece> = (1..=8).map(|pid| crece(pid, 5_000)).collect();
         let elige = |hueco, crecen: &[Crece], delante| {
             let filas: Vec<_> = crecen.iter().map(|c| fila(c.quien.0, c.a_mb)).collect();
-            a_cerrar(hueco, crecen, papel, delante, &filas, Duration::ZERO).map(|c| c.quien.0)
+            a_cerrar(hueco, crecen, &procesos, delante, &filas, Duration::ZERO).map(|c| c.quien.0)
         };
         assert_eq!(elige(9 * GB, &todos, Some(10)), None, "queda sitio");
         assert_eq!(elige(8 * GB, &todos, Some(10)), Some(5));

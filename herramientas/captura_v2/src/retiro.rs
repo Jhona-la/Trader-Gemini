@@ -220,9 +220,12 @@ pub(super) fn retirar(tgll1: &Path, libro: &Path) -> io::Result<Value> {
     agregar_a_registro(libro, &intencion)?;
 
     // 5 y 6. Borrar solo el .tgll y dejar constancia.
-    // El cotejo y el asiento pueden tardar. Si el recibo cambió, conservar la cinta.
+    // El cotejo y el asiento pueden tardar. Si cambió alguno de los dos recibos, conservar la cinta.
     if leer_json(&junto("recode.json"))? != recode {
         return Err(no("cambió el recode.json durante la comprobación"));
+    }
+    if leer_json(&junto("tgll2.json"))? != gemelo {
+        return Err(no("cambió el tgll2.json durante la comprobación"));
     }
     fs::remove_file(tgll1)?;
     let retirado = json!({

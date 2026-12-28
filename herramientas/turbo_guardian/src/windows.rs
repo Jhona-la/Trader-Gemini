@@ -795,8 +795,11 @@ fn action_handle(target: Target, rights: u32) -> io::Result<Handle> {
 }
 
 /// Tras verificar la identidad, se comprueban de nuevo la edad y la ventana.
-pub fn cerrar(objetivo: Target, muestra: Instant) -> io::Result<()> {
-    cerrar_con_foco(objetivo, muestra, foreground_pid)
+pub fn cerrar(objetivo: Target, muestra: Instant, delante: Option<u32>) -> io::Result<()> {
+    // Si cambió la ventana, hay que comprobar su grupo en otra vuelta.
+    cerrar_con_foco(objetivo, muestra, || {
+        foreground_pid().filter(|&pid| Some(pid) == delante)
+    })
 }
 
 fn cerrar_con_foco(

@@ -285,13 +285,19 @@ fn ultimo(carpeta: &Path, empieza: &str, acaba: &str) -> Option<PathBuf> {
 /// toca las viejas.
 fn mas_nuevo(raiz: &Path) -> Option<PathBuf> {
     let corridas = fs::read_dir(raiz).ok()?.flatten();
-    let mut corridas: Vec<PathBuf> = corridas
-        .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
-        .map(|e| e.path())
+    let mut corridas: Vec<_> = corridas
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            // run-<red>-<inicio en ms>[-<pid>]
+            let nombre = e.file_name();
+            let (_, inicio) = nombre.to_str()?.strip_prefix("run-")?.split_once('-')?;
+            let hora = inicio.split('-').next()?.parse::<u64>().ok()?;
+            Some((hora, e.path()))
+        })
         .collect();
     corridas.sort_unstable();
-    let ultimas = corridas.iter().rev().take(3);
-    ultimas.into_iter().find_map(|c| ultimo(c, "", ".partial"))
+    let mut ultimas = corridas.iter().rev().take(3);
+    ultimas.find_map(|(_, c)| ultimo(c, "", ".partial"))
 }
 
 /// Qué pasó desde la última `huella`. `arranco`: cuándo se encendió el portátil.
@@ -851,7 +857,7 @@ fn escribe(vista: &mut Vista, e: &Escrito, ahora: u64) -> (Vive, Option<u32>) {
         Some((en_ms(m.modified().ok()?)?, m.len(), r))
     });
     let Some((hora, largo, ruta)) = visto else {
-        return (Vive::NoSeSabe, None);
+        return (vista.bien.map_or(Vive::NoSeSabe, Vive::Falta), None);
     };
     // Mide otra cosa que en la vuelta anterior: ha escrito desde entonces.
     let escribio = vista.largo.is_some_and(|l| l != largo);
@@ -1011,6 +1017,20 @@ mod pruebas {
     }
 
     #[test]
+    fn la_hora_de_inicio_manda_antes_que_la_red_y_el_pid() {
+        let raiz = carpeta("redes");
+        let nueva = raiz.join("run-mainnet-10-2");
+        fs::create_dir(&nueva).unwrap();
+        let parcial = nueva.join("hour-10-0001.jsonl.gz.partial");
+        fs::write(&parcial, b"x").unwrap();
+        for hora in 7..=9 {
+            fs::create_dir(raiz.join(format!("run-testnet-{hora}-99"))).unwrap();
+        }
+        assert_eq!(mas_nuevo(&raiz), Some(parcial));
+        fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
     fn la_grabacion_se_sigue_de_un_archivo_a_otro() {
         let raiz = carpeta("graba");
         let run = raiz.join("run-mainnet-1");
@@ -1068,6 +1088,26 @@ mod pruebas {
     }
 
     #[test]
+    fn falta_el_archivo_que_ya_se_vio_incluso_con_patron() {
+        let d = carpeta("desaparece");
+        let ruta = d.join("parte.txt");
+        let t = ya();
+        for nombre in ["parte.txt", "parte*.txt"] {
+            let e = de(d.join(nombre), None);
+            let mut vista = Vista::default();
+            assert_eq!(escribe(&mut vista, &e, t).0, Vive::NoSeSabe);
+            fs::write(&ruta, b"x").unwrap();
+            assert!(matches!(escribe(&mut vista, &e, t).0, Vive::Si(_)));
+            let desde = vista.bien.unwrap();
+            fs::remove_file(&ruta).unwrap();
+            for ahora in [t + MINUTO, t + 3 * MINUTO] {
+                assert_eq!(escribe(&mut vista, &e, ahora).0, Vive::Falta(desde));
+            }
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn lo_que_escribe_a_menudo_se_echa_de_menos() {
         let d = carpeta("escribe");
         let ahora = ya();
@@ -1103,7 +1143,8 @@ mod pruebas {
         fs::write(d.join("salida_2.txt"), b"x").unwrap();
         assert_eq!(escribe(&mut v, &e, tarde + 20 * MINUTO).0, recien);
         let otra = de(d.join("otra_*.txt"), Some(5));
-        assert_eq!(escribe(&mut v, &otra, tarde).0, Vive::NoSeSabe);
+        let mut otra_vista = Vista::default();
+        assert_eq!(escribe(&mut otra_vista, &otra, tarde).0, Vive::NoSeSabe);
         drop(a);
         fs::remove_dir_all(d).unwrap();
     }

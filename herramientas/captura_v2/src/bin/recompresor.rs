@@ -1128,14 +1128,17 @@ fn procesar_horas(
 
 /// Pasa al modelo 4 la primera hora que falte (src/estrecha.rs). true si ha hecho
 /// una, bien o mal. Una que falla no se repite hasta reiniciar el proceso.
+/// El fallo queda en `hubo_fallos` aunque se conviertan más cintas después.
 fn estrechar_una(
     raiz: &Path,
     retiro: &Retiro,
     edad: Duration,
     vistas: &mut HashSet<PathBuf>,
     registro: Option<&Path>,
+    hubo_fallos: &mut bool,
 ) -> io::Result<bool> {
     let cintas = estrecha::candidatas(raiz, edad, vistas).unwrap_or_else(|e| {
+        *hubo_fallos = true;
         eprintln!("AVISO: no se pudo recorrer {} ({e})", raiz.display());
         Vec::new()
     });
@@ -1146,6 +1149,7 @@ fn estrechar_una(
             Ok(None) => continue,
             Ok(Some(linea)) => json!({"ok": true, "modelo4": linea}),
             Err(e) => {
+                *hubo_fallos = true;
                 json!({"ok": false, "cinta": cinta.display().to_string(), "error": e.to_string()})
             }
         };
@@ -1209,6 +1213,7 @@ fn vigilar(
         let mut horas = match horas_candidatas(raiz, frescura) {
             Ok(h) => h,
             Err(e) => {
+                hubo_fallos = true;
                 eprintln!("AVISO: no se pudo recorrer {} ({})", raiz.display(), e);
                 Vec::new()
             }
@@ -1219,15 +1224,16 @@ fn vigilar(
         horas.sort_by_key(|h| !h.gemelo);
         hubo_fallos |= !procesar_horas(&horas, &mut fallos, registro, modo.as_ref(), retiro)?;
         // Si no hay nada mas que hacer, una vieja al modelo 4 y a mirar otra vez.
-        if let Some((r, edad)) = retiro.and_then(|r| Some((r, r.modelo4?)))
-            && horas.iter().all(|h| fallos.contains_key(&h.clave_fallo()))
-            && estrechar_una(raiz, r, edad, &mut vistas, registro)?
-        {
-            continue;
+        if let Some((r, edad)) = retiro.and_then(|r| Some((r, r.modelo4?))) {
+            if horas.iter().all(|h| fallos.contains_key(&h.clave_fallo()))
+                && estrechar_una(raiz, r, edad, &mut vistas, registro, &mut hubo_fallos)?
+            {
+                continue;
+            }
         }
         if una_pasada {
             if hubo_fallos {
-                return Err(err("alguna hora no paso la verificacion".into()));
+                return Err(err("la pasada terminó con errores".into()));
             }
             return Ok(());
         }
@@ -2439,6 +2445,27 @@ mod pruebas {
 
     fn modelo(cinta: &Path) -> u8 {
         tgll2::modelo_de(fs::File::open(cinta).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn una_pasada_falla_si_no_puede_convertir_la_cinta_al_modelo_4() {
+        let (dir, cinta, _) = cinta_sola("fallo_modelo4");
+        retocar(&cinta.with_extension("tgll2.json"), |v| {
+            v["verified_from_disk"] = json!(false)
+        });
+        let retiro = Retiro {
+            libro: dir.join("libro.jsonl"),
+            conserva: CONSERVA,
+            modelo4: Some(Duration::ZERO),
+        };
+        let registro = dir.join("registro.jsonl");
+        let resultado = vigilar(&dir, true, Some(&registro), FRESCURA, None, Some(&retiro));
+        let lineas = eventos(&registro);
+        assert_eq!(lineas.len(), 1);
+        assert_eq!(lineas[0]["ok"], false);
+        assert_eq!(modelo(&cinta), 3);
+        assert_eq!(codigo_de_salida(&resultado.unwrap_err()), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

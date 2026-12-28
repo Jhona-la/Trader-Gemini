@@ -28,7 +28,7 @@ const CADUCA: u64 = 6 * HORA;
 const INTENTOS: u8 = 3;
 
 /// Adónde se manda. Las direcciones sólo cambian en las pruebas.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Destinos {
     pub ntfy: String,
     /// El nombre del canal: quien lo sepa puede leerlo.
@@ -40,6 +40,16 @@ pub struct Destinos {
     pub chat: String,
     /// El tema del chat donde va lo del portátil, para no mezclarlo.
     pub tema: String,
+}
+
+/// Sin la clave ni el nombre del canal: que no puedan acabar en un registro.
+impl std::fmt::Debug for Destinos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Destinos")
+            .field("ntfy", &self.ntfy)
+            .field("telegram", &self.telegram)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Destinos {
