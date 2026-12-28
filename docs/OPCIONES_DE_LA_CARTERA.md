@@ -53,6 +53,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
 | TG_CARTERA_BOLSA_PARADA | Parada en Binance por cada posición de bolsa y temporizador si el programa calla | Off | `1` | Otro valor: no arranca |
+| TG_CARTERA_FRENO | Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó | 0,05 por cada vez el tamaño, y 0,10 como mucho | De 0.05 a 0.5 | Fuera de rango o no numérico: no arranca |
 | TG_CARTERA_BOLSA_VUELVE | Minutos de espera tras el freno del día antes de volver a entrar, una vez al día | Sin espera extra | Entero de 15 a 240, sólo con bolsa | Fuera de rango o no numérico: no arranca. El 27 de diciembre no pasó su examen: no se usa |
 | TG_CARTERA_MUEVE | Cambia la misma orden GTX con PUT en vez de quitar y poner | Off | `1` | Otro valor: no arranca |
 | TG_CARTERA_HASTA | Hora UTC en milisegundos en la que cierra todo y termina | Sin cierre solo | u64 en ms | No numérico: no arranca; hora pasada: vacía al arrancar |
@@ -94,7 +95,7 @@ archivo cada noche tenga que seguir haciéndolo.
 | suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere. Cada trozo es de diez dólares o de dos lotes como poco | Entero | 0, o de 0,2 a 20 con `parte` |
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
-| antes | Minutos antes de que abra Nueva York en que ya no se entra | 30 | De 30 a 570 |
+| antes | Minutos antes de que abra Nueva York en que ya no se entra. Con 0 se entra hasta que suena la campana | 30 | De 0 a 570 |
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
 | completa | Lo que tiene que faltarle a uno para completarlo, en partes de su tope | 0,25 | De 0,02 a 0,9 |

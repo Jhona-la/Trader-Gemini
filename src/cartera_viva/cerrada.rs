@@ -269,6 +269,8 @@ impl Ajustes {
             gana: manda.gana,
             por_nota: manda.por_nota,
             a_medias: manda.completa,
+            // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
+            antes: manda.antes.min(30),
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -490,7 +492,7 @@ impl Vivo {
     }
 
     /// Con qué se reparte: lo de las opciones con `manda`, o con lo que manda con la bolsa cerrada.
-    fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
+    pub(super) fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
         let mut r = self.ajustes.reparto(cuenta, manda)?;
         r.veces = self.veces();
         if manda.is_none() {

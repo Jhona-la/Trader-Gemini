@@ -145,6 +145,9 @@ pub struct Configuracion<'a> {
     /// Cuántas veces el capital caben entre los dos motores, para la cuenta de verdad. Con él miran además lo que Binance
     /// cuenta por toda la cuenta: las órdenes de los dos, el precio de marca y su banda. De 1 a 20.
     pub tope: Option<f64>,
+    /// Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó, de 0,05 a 0,5. Si no se dice, lo
+    /// de [`queda`].
+    pub freno: Option<f64>,
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
@@ -204,6 +207,7 @@ impl Default for Configuracion<'_> {
             referencia: None,
             tamano: 1.0,
             tope: None,
+            freno: None,
             bolsa: false,
             tamano_bolsa: None,
             aprendido: None,
@@ -242,6 +246,9 @@ impl Configuracion<'_> {
         }
         if self.tope.is_some_and(|x| !(1.0..=20.0).contains(&x)) {
             return Err("TG_CARTERA_TOPE va de 1 a 20".into());
+        }
+        if self.freno.is_some_and(|x| !(0.05..=0.5).contains(&x)) {
+            return Err("TG_CARTERA_FRENO va de 0,05 a 0,5".into());
         }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
         let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
@@ -3475,6 +3482,7 @@ struct Motor {
     /// Cierres seguidos que Binance no deja porque dice que ya no hay nada que cerrar.
     choques: Mapa<u32>,
     tamano: f64,
+    freno: Option<f64>,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     comun: Arc<Mutex<Comun>>,
     indice: usize,
@@ -3517,6 +3525,7 @@ impl Motor {
             seguidas: Mapa::new(),
             choques: Mapa::new(),
             tamano: 1.0,
+            freno: None,
             comun: Arc::default(),
             indice: 0,
             protege: false,
@@ -4150,7 +4159,7 @@ impl Motor {
             let previo = (self.ultima_lectura.replace((dia, c.patrimonio)))
                 .filter(|(d, _)| *d < dia)
                 .map(|(_, x)| x);
-            let queda = queda(self.tamano);
+            let queda = (self.freno).map_or_else(|| queda(self.tamano), |x| 1.0 - x);
             let nueva = !self.registro.diario.frenada || self.registro.diario.dia != Some(dia);
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
@@ -4897,7 +4906,7 @@ async fn vigilar<B: Bolsa>(
         origen,
     };
     let mut motor = Motor::nuevo(registro, b.ahora());
-    motor.tamano = config.tamano;
+    (motor.tamano, motor.freno) = (config.tamano, config.freno);
     if config.tope.is_some() {
         motor.comun = b.comun();
         if receta.es_bolsa() {
@@ -7678,6 +7687,39 @@ mod pruebas {
                 Diario::default().observar(T, capital, base, None, queda(tamano))
             };
             assert!(mira(aguanta) && !mira(salta), "{tamano}");
+        }
+    }
+
+    /// El caso que debe fallar: que lo que se pide no llegue al motor y siga saltando en el 10 %.
+    #[test]
+    fn el_freno_del_dia_salta_donde_se_diga() {
+        for (freno, aguanta, salta) in [
+            (None, 90.0, 89.9),
+            (Some(0.2), 80.0, 79.9),
+            (Some(0.05), 95.0, 94.9),
+        ] {
+            for (patrimonio, frena) in [(aguanta, false), (salta, true)] {
+                let mut m = motor();
+                (m.tamano, m.freno) = (14.0, freno);
+                m.decidir(Foto {
+                    ahora: T,
+                    cuenta: Some(&cuenta(0.0, patrimonio)),
+                    objetivo: None,
+                    reglas: &contratos(),
+                    libros: &Mapa::new(),
+                    referencia: Some((dia_utc(T), 100.0)),
+                    confiable: true,
+                })
+                .unwrap();
+                assert_eq!(m.registro.diario.frenada, frena, "{freno:?} {patrimonio}");
+            }
+        }
+        for (x, vale) in [(0.05, true), (0.5, true), (0.04, false), (0.51, false)] {
+            let c = Configuracion {
+                freno: Some(x),
+                ..Default::default()
+            };
+            assert_eq!(c.limites().is_ok(), vale, "{x}");
         }
     }
 

@@ -133,7 +133,7 @@ impl Manda {
             && (self.suelta == 0.0 || self.parte.is_some() && (0.2..=20.0).contains(&self.suelta))
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.nota)
             && self.senal <= 240
-            && (30..=570).contains(&self.antes)
+            && (0..=570).contains(&self.antes)
             && (15..=600).contains(&self.aguanta)
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.contra)
             && (0.02..=0.9).contains(&self.completa)
@@ -419,7 +419,11 @@ mod pruebas {
             ("suelta", vec![json!(0)], vec![json!(2)]),
             ("nota", vec![json!(100)], vec![json!(5), json!(101)]),
             ("senal", vec![json!(240)], vec![json!(241), json!(-1)]),
-            ("antes", vec![json!(570)], vec![json!(29), json!(571)]),
+            (
+                "antes",
+                vec![json!(0), json!(570)],
+                vec![json!(-1), json!(571)],
+            ),
             (
                 "aguanta",
                 vec![json!(15), json!(600)],

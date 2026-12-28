@@ -2826,7 +2826,7 @@ mod pruebas {
     }
 
     /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
-    /// cuando ya está cerca.
+    /// cuando ya está cerca, o que con cero minutos la última media hora siga cerrada.
     #[tokio::test]
     async fn entre_semana_no_se_entra_cuando_nueva_york_esta_cerca() {
         for (antes, minuto, entra) in [
@@ -2834,6 +2834,8 @@ mod pruebas {
             (570, 120, false),
             (30, 659, true),
             (30, 660, false),
+            (0, 689, true),
+            (0, 690, false),
         ] {
             let (o, ..) = al_minuto(&con_regla(json!({ "antes": antes }))).await;
             let v = o.vivo.as_ref().unwrap();
@@ -2842,6 +2844,8 @@ mod pruebas {
                 entra,
                 "{antes} {minuto}"
             );
+            let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
+            assert_eq!(reparto.antes, antes.min(30));
         }
     }
 
