@@ -996,6 +996,8 @@ struct Objetivo {
     gana: Mapa<f64>,
     /// Los que bajan hasta su peso ya, cruzando el libro.
     ya: BTreeSet<String>,
+    /// Los dólares que se cogen ya del otro lado del libro, de los que entran y prometen tanto que no esperan.
+    coge: Mapa<f64>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
     delante: bool,
     /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
@@ -1031,8 +1033,15 @@ impl Objetivo {
     ) {
         let Some(v) = &mut self.vivo else { return };
         match v.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria) {
-            Ok(q) => (self.pesos, self.gana, self.ya, v.mirado) = (q.pesos, q.gana, q.ya, ahora),
-            Err(e) => eprintln!("BOLSA {e}"),
+            Ok(q) => {
+                (self.pesos, self.gana, self.ya, self.coge) = (q.pesos, q.gana, q.ya, q.coge);
+                v.mirado = ahora;
+            }
+            Err(e) => {
+                // Lo que prometía entonces, ahora no se sabe
+                self.coge.clear();
+                eprintln!("BOLSA {e}");
+            }
         }
     }
 
@@ -1961,6 +1970,15 @@ impl Ronda {
         }
     }
 
+    /// De los que entran, lo que no espera en el libro. También va después de [`Ronda::mueve_con`].
+    fn coge(&mut self, coge: &Mapa<f64>) {
+        for (i, s) in self.nombres.iter().enumerate() {
+            if let Some(dolares) = coge.get(s) {
+                self.mesa.coge(i, *dolares);
+            }
+        }
+    }
+
     fn vigente(&self, ahora: u64, reglas: &Mapa<Reglas>) -> bool {
         self.ultima == corte_cada(periodo(self.bolsa), ahora)
             && self
@@ -2028,6 +2046,7 @@ fn clave(m: Mandato) -> (usize, u64) {
     match m {
         Mandato::Poner { moneda, id, .. }
         | Mandato::Mover { moneda, id, .. }
+        | Mandato::Coger { moneda, id, .. }
         | Mandato::Cruzar { moneda, id, .. }
         | Mandato::Quitar { moneda, id }
         | Mandato::Preguntar { moneda, id } => (moneda, id),
@@ -2131,6 +2150,12 @@ impl Pedido {
                 solo_reduce,
                 ..
             } => (lado, cantidad, Some(precio), solo_reduce),
+            Mandato::Coger {
+                lado,
+                cantidad,
+                precio,
+                ..
+            } => (lado, cantidad, Some(precio), false),
             Mandato::Cruzar {
                 lado,
                 cantidad,
@@ -2138,6 +2163,7 @@ impl Pedido {
                 ..
             } => (lado, cantidad, None, solo_reduce),
         };
+        let coge = matches!(m, Mandato::Coger { .. });
         if !cantidad.is_finite() || cantidad <= 0.0 {
             return Err("cantidad inválida".into());
         }
@@ -2162,7 +2188,8 @@ impl Pedido {
                 let p = if en_rejilla(p, f.min_price, f.tick_size) {
                     p
                 } else {
-                    f.round_price(p, lado == Lado::Venta)
+                    // La que espera, hacia su lado del libro. La que coge lo que hay, hacia el otro
+                    f.round_price(p, (lado == Lado::Venta) != coge)
                 };
                 if !(f.min_price..=f.max_price).contains(&p)
                     || (!solo_reduce && p * q < f.min_notional)
@@ -2170,7 +2197,11 @@ impl Pedido {
                     return Err("precio o importe fuera del filtro".into());
                 }
                 if !mueve {
-                    let (tipo, plazo) = (api::ORDER_TYPE_LIMIT, api::TIME_IN_FORCE_GTX);
+                    let tipo = api::ORDER_TYPE_LIMIT;
+                    let plazo = match coge {
+                        true => api::TIME_IN_FORCE_IOC,
+                        false => api::TIME_IN_FORCE_GTX,
+                    };
                     consulta.push_str(&format!("&type={tipo}&timeInForce={plazo}"));
                 }
                 ajustado = Some(p);
@@ -5438,6 +5469,8 @@ async fn vigilar<B: Bolsa>(
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
                 r.suelta_ya(&o.ya);
+                // Sólo aquí: la ronda que se hace otra vez en la misma decisión no lo repite
+                r.coge(&o.coge);
                 metas = va;
             }
         }
@@ -6758,6 +6791,73 @@ mod pruebas {
         };
         let mut m = motor();
         assert!(paso(&mut m, T, &cuenta(0.9, INICIO), Some(&vacio)).is_empty());
+    }
+
+    /// El libro va de 100 a 101. El caso que debe fallar: que la que coge lo que hay salga a mercado o esperando, a otro precio,
+    /// con un libro viejo o dos veces, o que lo que no cogió no se ponga a esperar.
+    #[test]
+    fn lo_que_no_espera_sale_al_mejor_precio_del_otro_lado_y_sin_quedarse() {
+        for (peso, compra, contra, suyo) in [(0.1, true, "101", "100"), (-0.1, false, "100", "101")]
+        {
+            let mut o = de_bolsa(Mapa::from([(S.into(), (peso, 100.0))]));
+            // Los dólares dan para cuatro décimas
+            let dolares = 0.4 * contra.parse::<f64>().unwrap();
+            o.coge = Mapa::from([(S.into(), dolares), ("OTROUSDT".into(), 40.0)]);
+            // Se le dice al cambiar las metas, una vez en cada decisión: la ronda que se hace otra vez no lo repite
+            let mut m = motor();
+            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
+            assert!(p[0].consulta.contains("timeInForce=GTX"));
+            let quieta = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
+            let mut m = motor();
+            assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&quieta)).is_empty());
+            let r = m.ronda.as_mut().unwrap();
+            r.mueve(&o.pesos, INICIO, true);
+            r.coge(&o.coge);
+            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
+            assert_eq!(p.len(), 1);
+            let (lado, pierna) = [("SELL", "SHORT"), ("BUY", "LONG")][usize::from(compra)];
+            for x in [
+                "type=LIMIT&timeInForce=IOC",
+                &format!("price={contra}"),
+                &format!("side={lado}"),
+                &format!("positionSide={pierna}"),
+            ] {
+                assert!(p[0].consulta.contains(x), "{x} en {}", p[0].consulta);
+            }
+            let (_, pide) = p[0].esperado.unwrap();
+            assert_eq!(pide, 0.4);
+            let viejo = Some(libro(T - COTIZACION_VIEJA_MS - 1)[S]);
+            assert!(!p[0].no_abre() && !p[0].puede_salir(T, T, viejo));
+            assert!(p[0].puede_salir(T, T, Some(libro(T)[S])));
+            // Había menos: vence sin quedarse, y lo que falta espera en el libro
+            let vence = json!({"symbol":S, "clientOrderId":format!("{PREFIJO}{}", p[0].id), "orderId":12,
+                "side":lado, "type":"LIMIT", "timeInForce":"IOC", "positionSide":pierna, "status":"EXPIRED",
+                "price":contra, "origQty":"0.4", "executedQty":"0.15"});
+            let r = interpretar(&p[0], 200, &vence.to_string());
+            let lleva = if compra { 0.15 } else { -0.15 };
+            m.respuesta(&p[0], r, T + 300);
+            let p = paso(&mut m, T + 1_000, &cuenta(lleva, INICIO), Some(&o));
+            assert_eq!(p.len(), 1);
+            assert!(p[0].consulta.contains("timeInForce=GTX"));
+            assert!(p[0].consulta.contains(&format!("price={suyo}")));
+            let (_, falta) = p[0].esperado.unwrap();
+            assert!((falta + 0.15 - 1.0).abs() < 1e-9, "{falta}");
+        }
+        // Un precio que no cae en su sitio se va hacia el otro lado del libro: si no, no cogería nada
+        for (lado, precio, sale) in [
+            (Lado::Compra, 101.003, "price=101.01"),
+            (Lado::Venta, 99.997, "price=99.99"),
+        ] {
+            let m = Mandato::Coger {
+                moneda: 0,
+                id: 9,
+                lado,
+                cantidad: 0.4,
+                precio,
+            };
+            let p = Pedido::de_mesa(S, m, Some(reglas_prueba())).unwrap();
+            assert!(p.consulta.contains(sale), "{sale} en {}", p.consulta);
+        }
     }
 
     #[test]
