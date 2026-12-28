@@ -326,9 +326,14 @@ fn solo_lectura(p: &Path, si: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows no siempre borra lo de sólo lectura sin quitárselo antes.
+/// Windows no siempre borra lo de sólo lectura sin quitárselo antes. Al que tiene más nombres no se le quita: el permiso es del
+/// archivo, y los demás se quedarían sin él.
 fn borra(p: &Path) -> io::Result<()> {
-    fs::remove_file(p).or_else(|_| {
+    fs::remove_file(p).or_else(|e| {
+        let (_, nombres) = identidad(p, &fs::metadata(p)?)?;
+        if nombres > 1 {
+            return Err(e);
+        }
         solo_lectura(p, false)?;
         fs::remove_file(p)
     })

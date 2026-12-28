@@ -1361,8 +1361,21 @@ async fn recibir<B: Bolsa>(
         if config.alto.exists() {
             return Ok(());
         }
-        b.reservada().await?;
-        let c = b.cuenta(true).await?;
+        // La primera conexión puede tardar. Se insiste como en `llevar`: rendirse deja lo heredado sin nadie.
+        let mut intentos = 0;
+        let c = loop {
+            let lee = async {
+                b.reservada().await?;
+                b.cuenta(true).await
+            };
+            match lee.await {
+                Ok(c) => break c,
+                Err(e) if intentos == 5 => return Err(e),
+                Err(e) => eprintln!("RELEVO sin comprobar la cuenta: {e}"),
+            }
+            intentos += 1;
+            tokio::time::sleep(RESPIRO).await;
+        };
         let reales = b.saldos(&c)?;
         let mut cerrar = c.dobles;
         if cerrar {
@@ -4545,7 +4558,9 @@ pub async fn ejecutar(
         println!("BOLSA SIN {:?}", ajustes.quita);
     }
     let mut suyo = Registro::leer(&estado, cuenta)?;
-    if config.relevo || suyo.diario.relevo.is_some() || !suyo.diario.sin_abrir.is_empty() {
+    // Lo recibido trae sus paradas puestas, también si se cayó justo después de apuntarlo.
+    let recibe = suyo.diario.relevo.is_some() || suyo.diario.recibido;
+    if config.relevo || recibe || !suyo.diario.sin_abrir.is_empty() {
         bolsa.paradas.get_or_insert_default();
     }
     if config.hasta != Some(1)

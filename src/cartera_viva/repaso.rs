@@ -57,6 +57,7 @@ pub struct Cierre {
     pub empieza: u64,
     pub vuelve: u64,
     contratos: Vec<Contrato>,
+    pagos: Option<Mapa<Vec<UnPago>>>,
     reglas: Mapa<Reglas>,
     /// Sin dinero todavía, con la palanca de cada contrato.
     cuenta: Cuenta,
@@ -88,12 +89,25 @@ pub struct Camino {
     /// En trozos iguales de tiempo, cada uno sobre lo que había al empezarlo.
     pub trozos: [f64; BLOQUE],
     pub gana: f64,
+    /// Financiación neta en partes de la cuenta inicial. Sin datos queda sin medir.
+    pub pagos: Option<f64>,
     pub llenas: u32,
     /// Lo que puso y quitó cada contrato, en dólares.
     pub de_cada_uno: Mapa<f64>,
 }
 
 /// Lee números seguidos de un archivo.
+/// A los cuántos milisegundos de cerrar la bolsa, qué parte de lo que vale paga el que compró, y a qué precio de marca hizo la
+/// cuenta Binance, si lo dice.
+type UnPago = (u64, f64, Option<f64>);
+
+/// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
+fn golpe(ms: u64, cae: f64) -> f64 {
+    let (queda, hora, dura) = GOLPE;
+    let va = (ms as f64 / HORA_MS as f64 - hora as f64) / dura;
+    (cae * queda.ln() * va.clamp(0.0, 1.0)).exp()
+}
+
 struct Lector<R>(R);
 
 impl<R: Read> Lector<R> {
@@ -140,14 +154,11 @@ impl Contrato {
 
     /// Lo que se negoció. Si hay un golpe, a lo que se habría negociado: `cae` es cuánto se mueve éste con todos.
     fn tratos(&self, cae: f64) -> impl Iterator<Item = Trato> + '_ {
-        let (queda, hora, dura) = GOLPE;
         self.tratos.iter().map(move |[ms, precio, dolares]| {
-            let va = (f64::from(*ms) / HORA_MS as f64 - hora as f64) / dura;
-            let dolares = f32::from_bits(*dolares);
+            let (ms, dolares) = (u64::from(*ms), f32::from_bits(*dolares));
             Trato {
-                ms: u64::from(*ms),
-                precio: f64::from(*precio) / self.decimales
-                    * (cae * queda.ln() * va.clamp(0.0, 1.0)).exp(),
+                ms,
+                precio: f64::from(*precio) / self.decimales * golpe(ms, cae),
                 dolares: dolares.abs(),
                 vende: dolares.is_sign_negative(),
             }
@@ -250,6 +261,7 @@ impl Paso {
 }
 
 /// Una orden que espera en el libro.
+#[derive(Clone)]
 struct Orden {
     /// 0 compra y 1 vende.
     lado: usize,
@@ -283,6 +295,56 @@ impl Orden {
     }
 }
 
+/// Lo conocido justo antes del pago, dentro del paso de la orden que aún estaba en el libro.
+struct Pago {
+    ms: u64,
+    i: usize,
+    tipo: f64,
+    /// El de marca, con el que Binance hace la cuenta. Si no lo dijo, el del último trato.
+    precio: f64,
+    lote: f64,
+    antes: Paso,
+}
+
+impl Pago {
+    fn paso(ms: u64) -> usize {
+        (ms.saturating_sub(TARDA_MS) / CADA_MS) as usize
+    }
+
+    fn antes(c: &Contrato, mut p: Paso, cae: f64, escalon: f64, ms: u64) -> Paso {
+        let inicio = Self::paso(ms) as u64 * CADA_MS;
+        let desde = c.tratos.partition_point(|t| u64::from(t[0]) < inicio);
+        p.pasa = [0.0; 2];
+        p.toca = [0.0; 2];
+        for t in c.tratos(cae).skip(desde).take_while(|t| t.ms < ms) {
+            p.ultimo = t.precio;
+            if t.ms >= inicio + TARDA_MS {
+                p.pasa_por(&t, escalon);
+            }
+        }
+        p
+    }
+
+    fn toca(&self, ahora: u64, fin: u64) -> bool {
+        self.ms < ahora + TARDA_MS
+            // La última financiación precede al cruce forzoso.
+            && self.ms <= fin
+    }
+
+    fn importe(&self, tiene: f64, orden: Option<&Orden>) -> f64 {
+        // No consumir dos veces la cola. La orden verdadera se llena con el paso entero.
+        let llena = orden
+            .cloned()
+            .map_or(0.0, |mut o| o.espera(&self.antes, self.lote));
+        let q = tiene + llena;
+        if q.abs() > 0.5 * self.lote {
+            -q * self.precio * self.tipo
+        } else {
+            0.0
+        }
+    }
+}
+
 impl Cierre {
     /// `info`, lo que responde Binance de sus contratos: de ahí salen las reglas de cada uno, como en el programa.
     pub fn lee(de: impl Read, info: &Value) -> Resultado<Self> {
@@ -299,8 +361,11 @@ impl Cierre {
         let contratos = (0..l.u32()?)
             .map(|_| Contrato::lee(&mut l, &reglas, &antes))
             .collect::<Resultado<Vec<_>>>()?;
-        let vuelve = empieza + horas * HORA_MS;
+        let vuelve = empieza
+            .checked_add(horas * HORA_MS)
+            .ok_or("hora fuera de rango")?;
         let entero = horas > 0
+            && empieza >= HORA_MS
             && !regla::cerrada(empieza - HORA_MS)
             && !regla::cerrada(vuelve)
             && (0..horas).all(|h| regla::cerrada(empieza + h * HORA_MS));
@@ -324,9 +389,45 @@ impl Cierre {
             empieza,
             vuelve,
             contratos,
+            pagos: None,
             reglas,
             cuenta,
         })
+    }
+
+    /// El archivo compañero de TRATOS1, con los tiempos relativos al cierre.
+    pub fn lee_pagos(&mut self, de: impl Read) -> Resultado<()> {
+        let pagos: Mapa<Vec<UnPago>> = serde_json::from_reader(de).map_err(|e| e.to_string())?;
+        let fin = self.vuelve.saturating_sub(self.empieza) + SALE_MS;
+        for nombre in self.nombres() {
+            let mal = || format!("{nombre}: financiación incompleta o fuera de orden");
+            let filas = pagos
+                .get(nombre)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(mal)?;
+            // Si consta un intervalo de cuatro horas, ocho podrían ocultar un pago.
+            let cuatro = filas
+                .windows(2)
+                .any(|v| v[1].0.abs_diff(v[0].0).abs_diff(4 * HORA_MS) <= 1000);
+            let maximo = (if cuatro { 4 } else { 8 }) * HORA_MS + 1000;
+            let mut previo = None;
+            for &(ms, tipo, marca) in filas {
+                if !tipo.is_finite()
+                    || marca.is_some_and(|x| !x.is_finite() || x <= 0.0)
+                    || ms > fin
+                    || previo.is_some_and(|t| ms <= t)
+                    || ms.saturating_sub(previo.unwrap_or(0)) > maximo
+                {
+                    return Err(mal());
+                }
+                previo = Some(ms);
+            }
+            if fin.saturating_sub(previo.unwrap_or(0)) > maximo {
+                return Err(mal());
+            }
+        }
+        self.pagos = Some(pagos);
+        Ok(())
     }
 
     pub fn nombres(&self) -> impl Iterator<Item = &str> {
@@ -362,6 +463,27 @@ impl Cierre {
             })
             .collect();
         drop(todos);
+        let mut pagos = Vec::new();
+        if let Some(tipos) = &self.pagos {
+            for (j, &i) in cuentan.iter().enumerate() {
+                let c = &self.contratos[i];
+                let Some(filtro) = c.filtro else { continue };
+                let escalon = c.escalon();
+                for &(ms, tipo, marca) in &tipos[&c.nombre] {
+                    let p = pasos[Pago::paso(ms) * cuentan.len() + j];
+                    let antes = Pago::antes(c, p, cae[i], escalon, ms);
+                    pagos.push(Pago {
+                        ms,
+                        i,
+                        tipo,
+                        precio: marca.map_or(antes.ultimo, |x| x * golpe(ms, cae[i])),
+                        lote: filtro.step_size,
+                        antes,
+                    });
+                }
+            }
+            pagos.sort_by_key(|p| p.ms);
+        }
         let vistos = (pasos.chunks(cuentan.len()).take(decide).enumerate())
             .map(|(k, pasos)| {
                 let mut precios = vec![f64::NAN; self.contratos.len()];
@@ -379,6 +501,7 @@ impl Cierre {
             fotos,
             cuentan,
             pasos,
+            pagos,
             vistos,
             dicen: Vec::new(),
         })
@@ -414,6 +537,7 @@ pub struct Visto<'a> {
     /// Los que cuentan, y en cada paso lo de cada uno de ellos.
     cuentan: Vec<usize>,
     pasos: Vec<Paso>,
+    pagos: Vec<Pago>,
     vistos: Vec<Vistos>,
     /// En cada paso con la bolsa cerrada, lo que le queda por devolver a cada uno de los que cuentan.
     dicen: Vec<Vec<f64>>,
@@ -457,20 +581,29 @@ impl<'a> Visto<'a> {
 
     /// Lo que da cada manera.
     pub fn caminos(&self, maneras: &[Manera]) -> Vec<Camino> {
+        self.caminos_con(maneras, true)
+    }
+
+    /// También se conserva la serie sin financiación para los cierres que aún no la tienen.
+    pub fn caminos_con(&self, maneras: &[Manera], con_pagos: bool) -> Vec<Camino> {
         a_la_vez(maneras, |[cuenta, veces, quita]| {
             let vivos = self.vivos(&self.fotos, veces, Some([en_uno(quita), quita]));
-            self.opera(vivos, cuenta, 1..self.dicen.len())
+            self.opera(vivos, cuenta, 1..self.dicen.len(), con_pagos)
         })
     }
 
     /// Lo que tenía que haber dado una corrida del programa.
     pub fn como_el_programa(&self, corrida: &Corrida) -> Resultado<Camino> {
+        self.como_el_programa_con(corrida, true)
+    }
+
+    pub fn como_el_programa_con(&self, corrida: &Corrida, con_pagos: bool) -> Resultado<Camino> {
         let suyos = |s: &str| corrida.contratos.contains(s);
         let fotos = self.cierre.fotos(&self.velas, suyos)?;
         let paso = |ms: u64| (ms.saturating_sub(self.cierre.empieza) / CADA_MS) as usize;
         let entre = paso(corrida.desde).max(1)..paso(corrida.hasta).min(self.dicen.len());
         let vivos = self.vivos(&fotos, corrida.veces, corrida.cada_uno);
-        Ok(self.opera(vivos, corrida.cuenta, entre))
+        Ok(self.opera(vivos, corrida.cuenta, entre, con_pagos))
     }
 
     /// Cuánto se parece a esto lo que dice otro archivo de lo aprendido: la correlación, mirando cada diez minutos.
@@ -525,7 +658,13 @@ impl<'a> Visto<'a> {
     }
 
     /// El cierre con `cuenta` dólares. En los pasos de `entre` se decide, y después se sale.
-    fn opera(&self, mut vivos: Vec<Vivo>, cuenta: f64, entre: std::ops::Range<usize>) -> Camino {
+    fn opera(
+        &self,
+        mut vivos: Vec<Vivo>,
+        cuenta: f64,
+        entre: std::ops::Range<usize>,
+        con_pagos: bool,
+    ) -> Camino {
         let (todos, veces) = (&self.cierre.contratos, vivos[0].ajustes.veces);
         let fin = entre.end + (SALE_MS / CADA_MS) as usize;
         // Los que se operan: su sitio entre los que cuentan, el que tienen en la lista y sus reglas
@@ -540,8 +679,27 @@ impl<'a> Visto<'a> {
         // Lo que dejaron las compras y las ventas de cada uno
         let mut dio = vec![0.0; todos.len()];
         let (mut antes, mut llenas, mut trozos) = (cuenta, 0, [0.0; BLOQUE]);
+        let con_pagos = con_pagos && self.cierre.pagos.is_some();
+        let lista = if con_pagos {
+            self.pagos.as_slice()
+        } else {
+            &[]
+        };
+        let mut pendientes = lista.iter().peekable();
+        let (mut neto, mut despues) = (0.0, Vec::new());
         for k in 1..=fin {
             let mut hay = cuenta;
+            let ahora = k as u64 * CADA_MS;
+            while let Some(p) = pendientes.next_if(|p| p.toca(ahora, fin as u64 * CADA_MS)) {
+                let pago = p.importe(tiene[p.i], ordenes[p.i].as_ref());
+                neto += pago;
+                if p.ms <= ahora {
+                    dio[p.i] += pago;
+                } else {
+                    // Durante el segundo de viaje sigue la orden anterior. El saldo aún no se sabe.
+                    despues.push((p.i, pago));
+                }
+            }
             for (j, i, filtro) in &suyos {
                 if let Some(o) = &mut ordenes[*i] {
                     let llena = o.espera(&self.paso(k - 1)[*j], filtro.step_size);
@@ -561,6 +719,9 @@ impl<'a> Visto<'a> {
                 }
                 precios[*i] = self.paso(k)[*j].ultimo;
                 hay += dio[*i] + tiene[*i] * precios[*i];
+            }
+            for (i, pago) in despues.drain(..) {
+                dio[i] += pago;
             }
             if (k * BLOQUE).is_multiple_of(fin) && k < fin {
                 trozos[k * BLOQUE / fin - 1] = hay / antes - 1.0;
@@ -609,6 +770,7 @@ impl<'a> Visto<'a> {
         Camino {
             trozos,
             gana: hay / cuenta - 1.0,
+            pagos: con_pagos.then(|| neto / cuenta),
             llenas,
             de_cada_uno: (todos.iter().zip(dio))
                 .filter(|(_, x)| *x != 0.0)
@@ -877,6 +1039,63 @@ mod pruebas {
         assert_eq!((pasos[1].ultimo, pasos[2].ultimo), (100.0, 99.98));
     }
 
+    fn al_final(tratos: &[[u32; 3]]) -> Pago {
+        let ms = 49 * HORA_MS;
+        let c = Contrato {
+            nombre: "UNO".into(),
+            filtro: None,
+            vuelve_antes: None,
+            velas: [vec![100.0; HORAS], vec![1e6; HORAS]],
+            decimales: 1.0,
+            tratos: [
+                &[[1, 101, 1f32.to_bits()], [2, 100, (-1f32).to_bits()]],
+                tratos,
+            ]
+            .concat(),
+        };
+        let p = c.pasos(0.0).nth(Pago::paso(ms)).unwrap();
+        let antes = Pago::antes(&c, p, 0.0, 1.0, ms);
+        Pago {
+            ms,
+            i: 0,
+            tipo: 0.0001,
+            precio: antes.ultimo,
+            lote: 1.0,
+            antes,
+        }
+    }
+
+    #[test]
+    fn larga_paga_y_corta_cobra_incluso_al_acabar() {
+        let p = al_final(&[]);
+        assert!(p.toca(p.ms, p.ms));
+        assert!(!p.toca(p.ms, p.ms.saturating_sub(1)));
+        assert!((p.importe(14.0, None) + 0.14).abs() < 1e-12);
+        assert!((p.importe(-14.0, None) - 0.14).abs() < 1e-12);
+    }
+
+    #[test]
+    fn un_milisegundo_antes_si_cambia_la_posicion() {
+        let fin = (49 * HORA_MS) as u32;
+        let venta = Orden {
+            lado: 1,
+            precio: 101.0,
+            falta: 14.0,
+            le_toca: 0.0,
+        };
+        let cruza = |ms| al_final(&[[ms, 102, 20_000f32.to_bits()]]);
+        assert_eq!(
+            cruza(fin.saturating_sub(1)).importe(14.0, Some(&venta)),
+            0.0
+        );
+        assert!((cruza(fin).importe(14.0, Some(&venta)) + 0.14).abs() < 1e-12);
+        assert_eq!(cruza(fin).importe(0.0, Some(&venta)), 0.0);
+        // Aún quedan doce. Se valoran al último precio, 102, y no al de la orden.
+        let p = al_final(&[[fin.saturating_sub(1), 102, 2020f32.to_bits()]]);
+        assert!((p.importe(14.0, Some(&venta)) + 0.1224).abs() < 1e-12);
+        assert_eq!(venta.falta, 14.0);
+    }
+
     /// Uno se separa de los demás y vuelve. Con el golpe, hasta que llega es lo mismo.
     #[test]
     fn el_que_se_separa_y_vuelve_da_dinero() {
@@ -946,6 +1165,64 @@ mod pruebas {
             con.dicen[21 * PASOS_POR_HORA],
             visto.dicen[21 * PASOS_POR_HORA]
         );
+        assert_eq!(dio.pagos, None);
+        let mut otro = lee(&inventa(48, vale)).unwrap();
+        let mut tipos: Mapa<Vec<UnPago>> = otro
+            .nombres()
+            .map(|s| {
+                (
+                    s.to_owned(),
+                    (1..=6).map(|h| (h * 8 * HORA_MS, 0.0, None)).collect(),
+                )
+            })
+            .collect();
+        let carga = |c: &mut Cierre, t: &Mapa<Vec<UnPago>>| {
+            c.lee_pagos(serde_json::to_vec(t).unwrap().as_slice())
+        };
+        tipos
+            .get_mut("C05USDT")
+            .unwrap()
+            .insert(0, (8 * HORA_MS, 0.01, None));
+        assert!(carga(&mut otro, &tipos).is_err());
+        // El cinco está comprado cuando se separa. Sólo él paga en esa hora.
+        tipos.insert(
+            "C05USDT".into(),
+            (6..=49)
+                .step_by(8)
+                .map(|h| (h * HORA_MS, if h == 6 { 0.0001 } else { 0.0 }, None))
+                .collect(),
+        );
+        carga(&mut otro, &tipos).unwrap();
+        let v = otro.mira(None).unwrap();
+        let base = v.caminos_con(&maneras, false);
+        assert_eq!(base, sin);
+        for (a, b) in base.iter().zip(&sin) {
+            assert_eq!(a.gana.to_bits(), b.gana.to_bits());
+            assert_eq!(a.trozos.map(f64::to_bits), b.trozos.map(f64::to_bits));
+        }
+        let pagado = v.como_el_programa(&corrida(todos.clone())).unwrap();
+        assert!(pagado.pagos.unwrap() < 0.0 && pagado.gana != dio.gana);
+        let normales = v.caminos(&maneras);
+        let golpe = v.con_golpe().unwrap().caminos(&maneras);
+        assert!(normales[0].pagos.unwrap() < 0.0);
+        assert_eq!(normales[0].pagos, golpe[0].pagos);
+        // El caso que debe fallar: con la marca de Binance a la mitad del último trato, se paga como si fuera la misma
+        let con_marca = |c: &mut Cierre, tipos: &Mapa<Vec<UnPago>>, marca: f64| {
+            let mut tipos = tipos.clone();
+            tipos.get_mut("C05USDT").unwrap()[0].2 = Some(marca);
+            carga(c, &tipos).map(|()| {
+                let v = c.mira(None).unwrap();
+                let dio = v.como_el_programa(&corrida(todos.clone())).unwrap();
+                dio.pagos.unwrap()
+            })
+        };
+        let entera = con_marca(&mut otro, &tipos, 80.0).unwrap();
+        let media = con_marca(&mut otro, &tipos, 40.0).unwrap();
+        assert!(
+            (entera / media - 2.0).abs() < 1e-9 && entera < 0.0,
+            "{entera} {media}"
+        );
+        assert!(con_marca(&mut otro, &tipos, 0.0).is_err());
     }
 
     #[test]

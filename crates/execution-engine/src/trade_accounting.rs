@@ -65,6 +65,8 @@ pub struct BracketClose {
     pub id_operacion: u64,
     /// Con esta ejecución la orden quedó llena: no vendrán más.
     pub orden_llena: bool,
+    /// Total ejecutado que permite detectar trozos ausentes al repetir el diario.
+    pub cantidad_acumulada: f64,
     /// Identidad de la LIMIT que puede permanecer en el libro entre ejecuciones.
     pub objetivo_paciente: Option<String>,
     /// Ranura y generación de la entrada, si se conocen.
@@ -229,6 +231,7 @@ impl BracketClose {
         let value = serde_json::json!({
             "ts": self.ts_ms, "sym": self.symbol, "trig": self.trigger,
             "order_id": self.id_orden, "trade_id": self.id_operacion, "reserva": self.reserva,
+            "orden_llena": self.orden_llena, "cantidad_acumulada": self.cantidad_acumulada,
             "long": self.was_long, "qty": self.qty, "entry": bruto.map(|_| self.entry_price),
             "exit": self.exit_price, "stop": self.stop_price,
             "comision": self.comision, "activo_comision": self.activo_comision,
@@ -1209,6 +1212,22 @@ mod tests {
             });
             assert_eq!(PENDING_QUEUE.len(), antes);
         });
+    }
+
+    #[test]
+    fn diario_acredita_el_final_y_la_cantidad_de_la_orden() {
+        let cierre = BracketClose {
+            symbol: "TESTUSDT".into(),
+            qty: 0.6,
+            exit_price: 101.0,
+            orden_llena: true,
+            cantidad_acumulada: 1.0,
+            ..Default::default()
+        };
+        let fila: serde_json::Value =
+            serde_json::from_str(&cierre.journal_line().unwrap()).unwrap();
+        assert_eq!(fila["orden_llena"], true);
+        assert_eq!(fila["cantidad_acumulada"], 1.0);
     }
 
     #[test]

@@ -1,14 +1,16 @@
 """Hace los archivos del cierre de la bolsa que toca, con lo que publica Binance: de ellos aprende aprende_bolsa.py, y con ellos
 lo repite `repasa_cierre`.
 
-    python3 scripts/cierres_bolsa.py CONTRATOS.json CARPETA ULTIMO
+    python3 scripts/cierres_bolsa.py CONTRATOS.json CARPETA ULTIMO [OTRA_VEZ]
 
 Busca el primer cierre después de ULTIMO, lo hace y dice cuál es: AAAAMMDD, el día en que empieza en hora universal. Si no hay
-ninguno, o Binance no ha publicado todavía su último día, no dice nada. Lo demás sale de data.binance.vision.
+ninguno, o Binance no ha publicado todavía su último día, no dice nada. Lo demás sale de data.binance.vision. OTRA_VEZ es un
+cierre ya repasado del que hacen falta otra vez los tratos.
 
 CONTRATOS.json es lo que responde /fapi/v1/exchangeInfo. Si no está, o es de hace más de un día, se pide.
 
 - AAAAMMDD.npz, de cada cierre que falte hasta ése. Lo que lleva lo cuenta aprende_bolsa.py.
+- AAAAMMDD.pagos, la financiación por contrato hasta el final de la salida, en pares de milisegundos desde el cierre y tipo.
 - AAAAMMDD.tratos, sólo del que toca: lo que se negoció de cada contrato que cuenta, desde que cierra la bolsa hasta una hora
   después de que vuelva. Números seguidos, sin huecos: b"TRATOS1\\0", cuándo cierra en milisegundos (u64), las horas que dura
   (u32) y cuántos contratos (u32). De cada uno, su nombre en 32 letras, el cierre de las 337 horas de antes y su dinero (f64),
@@ -27,6 +29,7 @@ from urllib.request import urlopen
 import dias_abierta as dias
 import numpy as np
 import pandas as pd
+import pagos_bolsa
 
 HORA_MS, MINUTO_MS, DIA_MS = 3_600_000, 60_000, 86_400_000
 # El primer cierre del que se aprende
@@ -145,31 +148,44 @@ def un_cierre(empieza, vuelve, contratos, hilos, espera):
     return aprende, repite
 
 
-def main(contratos, carpeta, ultimo):
+def main(contratos, carpeta, ultimo, otra_vez=""):
     dias.comprueba()
     contratos, carpeta = contratos_de(Path(contratos)), Path(carpeta)
     carpeta.mkdir(parents=True, exist_ok=True)
     ahora = pd.Timestamp.now("UTC").tz_localize(None)
+    pendientes, listo = [], None
     with ThreadPoolExecutor(16) as hilos:
         for empieza, vuelve in cierres(ahora):
             dia = f"{empieza:%Y%m%d}"
             npz, repite, toca = carpeta / f"{dia}.npz", carpeta / f"{dia}.tratos", dia > ultimo
-            if not npz.exists() or toca and not repite.exists():
+            # De un cierre ya repasado no quedan los tratos. Vuelven para contar lo que se pagó en él
+            vuelven = dia == otra_vez
+            if not npz.exists() or (toca or vuelven) and not repite.exists():
                 hay = [s["symbol"] for s in contratos if s["onboardDate"] < empieza.value // 10**6]
                 espera = ahora < vuelve.normalize() + PUBLICA + ESPERA
                 hechos = un_cierre(empieza, vuelve, hay, hilos, espera)
                 if hechos is None:
-                    return
+                    break
                 if not hechos:
                     print(f"{dia}: ningún contrato tiene todos sus días, los cierres de después no esperan", file=sys.stderr)
                     continue
-                if toca:
+                if toca or vuelven:
                     escribe(repite, lambda f, trozos=hechos[1]: junta(f, trozos))
-                escribe(npz, lambda f, datos=hechos[0]: np.savez_compressed(f, **datos))
+                if toca or not npz.exists():
+                    escribe(npz, lambda f, datos=hechos[0]: np.savez_compressed(f, **datos))
+            pagos = carpeta / f"{dia}.pagos"
+            if not pagos.exists():
+                pendientes.append((pagos, empieza.value // 10**6, vuelve.value // 10**6 + HORA_MS))
             if toca:
-                print(dia)
-                return
+                listo = dia
+                break
+    # Primero el que se va a repasar, después los que ya se hicieron sin financiación.
+    if not pagos_bolsa.completa(reversed(pendientes), urlopen, escribe):
+        # Saliendo sin decirlo, quien nos llama volvía a preguntar en el acto, y al que no espera Binance le cierra la puerta
+        sys.exit("Binance pide que se espere: hasta la próxima vez no se le pregunta nada más")
+    if listo:
+        print(listo)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:5])

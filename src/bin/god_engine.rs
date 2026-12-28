@@ -2821,29 +2821,33 @@ fn compact_position_journal(path: &str, abiertas: &std::collections::HashSet<(&s
             latest.insert(key, (ts, line));
         }
     }
-    let tmp = format!("{path}.tmp");
-    let Ok(mut f) = std::fs::File::create(&tmp) else {
-        return;
-    };
     use std::io::Write;
-    let mut kept = 0usize;
     // Orden por ts: el diario queda determinista y legible.
     let mut ordered: Vec<_> = latest.into_values().chain(recientes).collect();
     ordered.sort_by_key(|(ts, _)| *ts);
-    for (_, line) in ordered {
-        if writeln!(f, "{line}").is_ok() {
-            kept += 1;
-        }
-    }
-    drop(f);
-    if std::fs::rename(&tmp, &path).is_ok() {
+    if guardar_compactado(path, &ordered, |f, linea| writeln!(f, "{linea}")).is_ok() {
         telemetry_server::telemetry_log!(
             "🧹 [DIARIO] compactado: {} → {} registros ({} corruptos descartados) — rotación B3.8",
             lines.len(),
-            kept,
+            ordered.len(),
             discarded
         );
     }
+}
+
+fn guardar_compactado(
+    ruta: &str,
+    filas: &[(u64, &str)],
+    escribir: impl Fn(&mut std::fs::File, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let temporal = format!("{ruta}.tmp");
+    let mut archivo = std::fs::File::create(&temporal)?;
+    for &(_, linea) in filas {
+        escribir(&mut archivo, linea)?;
+    }
+    archivo.sync_all()?;
+    drop(archivo);
+    std::fs::rename(temporal, ruta)
 }
 
 // ── D110 (DEMO V2, PARCHE r1): productor del ambito de arranque y del certificado de ciclos ──
@@ -3343,7 +3347,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(quantum_engine::arranque_entorno::CODIGO_RECHAZO);
         }
     };
-    let cuenta_papel = match contexto_arranque.cuenta_papel(|k| std::env::var(k).ok()) {
+    let saldo_papel = evaluacion_entorno.saldo_papel.clone();
+    let cuenta_papel = match contexto_arranque.cuenta_papel(|_| saldo_papel) {
         Ok(cuenta) => cuenta,
         Err(motivo) => {
             eprintln!(
@@ -9160,7 +9165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desequilibrio: depth_obi, divergencia_micro: depth_micro_div,
                         rasgos: omni_features_hot,
                         operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
-                        turno_entrada, comprador_pasivo: is_buyer_maker,
+                        turno_entrada, comprador_pasivo: is_buyer_maker, paciente: engine_real.objetivo_paciente,
                     })
                 };
                 let (emissions, evento) = match &mut cinta {
@@ -12921,6 +12926,8 @@ mod tests {
         data_ingest::cola_ws::MensajeWs { datos, recibido }
     }
 
+    /// El caso que debe fallar: el control parejo no sabe que la meta espera en el libro, la cierra él, y la deriva que sale es
+    /// entre dos cosas distintas.
     #[test]
     fn la_meta_paciente_espera_pero_el_stop_sigue_cerrando() {
         let _universo = universe_guard();
@@ -12933,7 +12940,6 @@ mod tests {
         ] {
             let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
             let mut motor = god_engine_core::GodEngineCore::new_auxiliar(arena.clone());
-            motor.objetivo_paciente = paciente;
             let posicion = &arena.coins[0].positions.slot_2;
             assert!(posicion.open_with_horizon(
                 true,
@@ -12947,24 +12953,41 @@ mod tests {
             ));
             posicion.exchange_confirmed.store(true, Ordering::Relaxed);
             arena.used_margin.store(10.0, Ordering::Relaxed);
-            let salida = motor.process_event_multi(
-                0,
-                true,
-                false,
-                false,
+            let evento = EventoControl {
+                bot: PasoControl {
+                    evento: 1,
+                    completo: true,
+                    plana: false,
+                    capital: 100.0,
+                    costes: None,
+                    cierre_neto: None,
+                },
+                mercado: quantum_arena::TickEvent {
+                    coin_id: 0,
+                    timestamp: 1001,
+                    bid_price: precio - 0.01,
+                    ask_price: precio + 0.01,
+                    bid_qty: 1.0,
+                    ask_qty: 1.0,
+                },
+                generacion_simbolos: 0,
+                edad_macro_ms: 0.0,
+                latencia_ws_ms: 0,
+                financiacion: 0.0,
+                origen_financiacion_ms: 0,
                 precio,
-                1.0,
-                precio - 0.01,
-                precio + 0.01,
-                1.0,
-                1.0,
-                0.0,
-                0.0,
-                1001,
-                true,
-                &[0.0; 54],
-                false,
-            );
+                cantidad: 1.0,
+                desequilibrio: 0.0,
+                divergencia_micro: 0.0,
+                rasgos: [0.0; 54],
+                operacion: true,
+                vela_cerrada: false,
+                profundidad: false,
+                turno_entrada: god_engine_core::TurnoEntrada::PANICO,
+                comprador_pasivo: false,
+                paciente,
+            };
+            let salida = evento.procesar(&mut motor);
             assert_eq!(salida.closed_order.is_some(), cierra);
             assert_eq!(posicion.is_open(), !cierra);
         }
@@ -14882,6 +14905,25 @@ mod tests {
         assert_eq!(registro["comision_usdt"], 0.1);
         assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
         assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
+    }
+
+    #[test]
+    fn un_error_en_una_de_501_filas_conserva_el_diario_original() {
+        use std::io::Write;
+        let carpeta = DirectorioCertificado::nuevo("compactar-error");
+        let ruta = carpeta.raiz.join("diario");
+        let original = "original\n".repeat(501);
+        std::fs::write(&ruta, &original).unwrap();
+        let mut filas = vec![(0, "fila"); 501];
+        filas[250].1 = "fallo";
+        let resultado = guardar_compactado(ruta.to_str().unwrap(), &filas, |f, linea| {
+            if linea == "fallo" {
+                return Err(std::io::Error::other("sin espacio"));
+            }
+            writeln!(f, "{linea}")
+        });
+        assert!(resultado.is_err());
+        assert_eq!(std::fs::read_to_string(ruta).unwrap(), original);
     }
 
     #[test]
