@@ -449,38 +449,57 @@ async fn relevo_corte_tras_el_primer_cotejo() {
 /// El caso que debe fallar: un motor entrega y el otro no llegó, y el que entra toma del segundo los archivos del que se fue.
 #[tokio::test]
 async fn relevo_a_medias_no_trae_los_archivos_del_que_se_fue() {
-    let (b, mut m) = iniciar();
-    let (otra, mut n) = iniciar();
-    let u = diario_relevo("a_medias");
-    let v = u.with_extension("bolsa");
-    let cambio = |numero: u64| {
-        let v = json!({"numero":numero,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
-        Some(serde_json::from_value(v).unwrap())
-    };
-    m.registro.diario.cambio = cambio(9);
-    n.registro.diario.cambio = cambio(8);
-    let lleva = Mapa::from([(A.into(), 1.)]);
-    n.registro.diario.relevo = Some(lleva.clone());
-    otra.plaza.lock().unwrap().posiciones = lleva;
-    let mut config = Configuracion {
-        alto: &u.with_extension("alto"),
-        ..Default::default()
-    };
-    recibir(
-        &mut [
-            (b.as_ref(), &mut m.registro, &u),
-            (otra.as_ref(), &mut n.registro, &v),
-        ],
-        &mut config,
-    )
-    .await
-    .unwrap();
-    assert_ne!(config.hasta, Some(1));
-    for (ruta, numero, recibido) in [(&u, 9, false), (&v, 8, true)] {
-        let d = Registro::leer(ruta, "prueba".into()).unwrap().diario;
-        let cambio = serde_json::to_value(&d.cambio).unwrap();
-        assert_eq!(cambio, json!({"numero":numero,"entorno":{}}));
-        assert_eq!(d.recibido, recibido);
+    for cae in [false, true] {
+        let (b, mut m) = iniciar();
+        let (otra, mut n) = iniciar();
+        let u = diario_relevo(if cae { "a_medias_y_cae" } else { "a_medias" });
+        let v = u.with_extension("bolsa");
+        let cambio = |numero: u64| {
+            let v = json!({"numero":numero,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
+            Some(serde_json::from_value(v).unwrap())
+        };
+        m.registro.diario.cambio = cambio(9);
+        n.registro.diario.cambio = cambio(8);
+        let lleva = Mapa::from([(A.into(), 1.)]);
+        n.registro.diario.relevo = Some(lleva.clone());
+        otra.plaza.lock().unwrap().posiciones = lleva;
+        let mut config = Configuracion {
+            alto: &u.with_extension("alto"),
+            ..Default::default()
+        };
+        if cae {
+            // La segunda escritura no llega al disco. Se vuelve con lo que haya en él.
+            m.registro.guardar(&u).unwrap();
+            n.registro.guardar(&v).unwrap();
+            let no_llega = v.join("no_llega");
+            recibir(
+                &mut [
+                    (b.as_ref(), &mut m.registro, &u),
+                    (otra.as_ref(), &mut n.registro, &no_llega),
+                ],
+                &mut config,
+            )
+            .await
+            .unwrap_err();
+            [m.registro, n.registro] =
+                [&u, &v].map(|r| Registro::leer(r, "prueba".into()).unwrap());
+        }
+        recibir(
+            &mut [
+                (b.as_ref(), &mut m.registro, &u),
+                (otra.as_ref(), &mut n.registro, &v),
+            ],
+            &mut config,
+        )
+        .await
+        .unwrap();
+        assert_ne!(config.hasta, Some(1));
+        for (ruta, numero, recibido) in [(&u, 9, false), (&v, 8, true)] {
+            let d = Registro::leer(ruta, "prueba".into()).unwrap().diario;
+            let cambio = serde_json::to_value(&d.cambio).unwrap();
+            assert_eq!(cambio, json!({"numero":numero,"entorno":{}}), "{cae}");
+            assert_eq!(d.recibido, recibido);
+        }
     }
 }
 

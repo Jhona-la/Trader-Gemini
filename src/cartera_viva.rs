@@ -1397,16 +1397,23 @@ async fn recibir<B: Bolsa>(
             return Ok(());
         }
     }
-    // Primero bolsa, con las prohibiciones. Una caída entre escrituras sólo deja por consumir monedas.
-    let entrega = motores.iter().any(|(_, r, _)| r.diario.relevo.is_some());
-    for (_, r, ruta) in motores.iter_mut().rev().filter(|_| entrega) {
-        r.diario.recibido |= r.diario.relevo.take().is_some();
-        // Los archivos con que acabó el que entrega no son los de éste, ni los del motor que no llegó a entregar. Su número
-        // sí cuenta: su último cambio no se repite
-        if let Some(h) = &mut r.diario.cambio {
-            *h = Arc::new(cambios::Hecho::solo_numero(h.numero));
+    if motores.iter().all(|(_, r, _)| r.diario.relevo.is_none()) {
+        return Ok(());
+    }
+    // Una caída entre escrituras deja siempre alguno por consumir, y la vuelta siguiente las rehace: primero el motor que no
+    // llegó a entregar y después los que sí, la bolsa antes por sus prohibiciones.
+    for entrega in [false, true] {
+        let toca = motores.iter_mut().rev();
+        for (_, r, ruta) in toca.filter(|(_, r, _)| r.diario.relevo.is_some() == entrega) {
+            r.diario.relevo = None;
+            r.diario.recibido |= entrega;
+            // Los archivos con que acabó el que entrega no son los de éste, ni los del motor que no llegó a entregar. Su
+            // número sí cuenta: su último cambio no se repite
+            if let Some(h) = &mut r.diario.cambio {
+                *h = Arc::new(cambios::Hecho::solo_numero(h.numero));
+            }
+            r.guardar(ruta)?;
         }
-        r.guardar(ruta)?;
     }
     Ok(())
 }
