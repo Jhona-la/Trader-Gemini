@@ -1323,6 +1323,11 @@ enum Vuelta {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Diario {
+    // Límite firmado de lo propio, incluida la orden que puede llenarse sin proceso.
+    #[serde(default, skip_serializing_if = "Mapa::is_empty")]
+    autorizadas: Mapa<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    intervencion: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cambio: Option<Arc<cambios::Hecho>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1480,6 +1485,38 @@ async fn recibir<B: Bolsa>(
 }
 
 impl Registro {
+    fn reconocer(&mut self, c: &Cuenta, comun: &mut Comun) {
+        let Some(lista) = &mut comun.empresas else {
+            return;
+        };
+        let d = &mut self.diario;
+        let ajena = c.dobles
+            || c.posiciones.iter().any(|(s, q)| {
+                !d.autorizadas.get(s).is_some_and(|tope| {
+                    q.signum() == tope.signum() && q.abs() <= tope.abs() * (1. + 1e-12)
+                })
+            });
+        if ajena && !d.intervencion {
+            eprintln!("Posición sin respaldo en el diario, se suspenden las aperturas");
+            d.intervencion = true;
+        }
+        if d.intervencion {
+            // La actualización de catálogo sólo cambia las entradas de la lista que aún existen.
+            lista.clear();
+            return;
+        }
+        d.autorizadas.retain(|s, tope| {
+            if self.pendientes.values().any(|otro| otro == s) {
+                return true;
+            }
+            if let Some(q) = c.posiciones.get(s) {
+                *tope = *q;
+                return true;
+            }
+            false
+        });
+    }
+
     fn leer(ruta: &Path, cuenta: String) -> Resultado<Self> {
         let r: Self = match std::fs::read(ruta) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "estado ilegible")?,
@@ -2959,6 +2996,26 @@ impl Testnet {
         let texto = texto.replace(self.prefijo(), PREFIJO);
         let mut v: Value = serde_json::from_str(&texto).map_err(|_| format!("{ruta} ilegible"))?;
         if self.papel != Papel::Solo {
+            // Antes de separar, también se ve la posición que ambos catálogos descartarían.
+            if matches!(ruta, CUENTA | BREVE) {
+                let mut comun = oido::abre(&self.estado_api);
+                if let Some(lista) = &mut comun.empresas {
+                    let fuera = filas(&v["positions"]).map_or(true, |posiciones| {
+                        posiciones.iter().any(|f| {
+                            numero(&f["positionAmt"]).map_or(true, |q| {
+                                q != 0.
+                                    && !f["symbol"].as_str().is_some_and(|s| lista.contains_key(s))
+                            })
+                        })
+                    });
+                    if fuera && !lista.is_empty() {
+                        lista.clear();
+                        eprintln!(
+                            "Posición fuera de la lista o ilegible, se suspenden las aperturas"
+                        );
+                    }
+                }
+            }
             self.es_suyo("")?; // que haya catálogo
             let lista = if matches!(ruta, CUENTA | BREVE) {
                 &mut v["positions"]
@@ -3711,6 +3768,15 @@ impl Motor {
             if !parada && !self.registro.pendientes.values().any(|otra| *otra == s) {
                 c.cupo.retirar(self.indice, &s);
             }
+            // Al cancelar, el resto que no se llenó deja de justificar una posición mayor.
+            if let (Some(&(base, _)), Some(a), Some(t)) = (
+                c.reservas.get(&s),
+                v.as_ref()
+                    .filter(|a| a.esperado.is_some() && a.paso != Paso::Contrastar),
+                self.registro.diario.autorizadas.get_mut(&s),
+            ) {
+                *t = t.signum() * (base + a.llenado);
+            }
             let adoptada = v.as_ref().is_some_and(|v| v.esperado.is_none());
             let falta = v.is_some_and(|v| v.llenado > 0.0 || v.paso == Paso::Contrastar);
             // Otra orden adoptada del mismo contrato no es dueña de la reserva.
@@ -3762,6 +3828,9 @@ impl Motor {
                 (v.esperado, comun.reservas.get_mut(&p.simbolo))
             {
                 reserva.1 = total;
+                if let Some(a) = self.registro.diario.autorizadas.get_mut(&p.simbolo) {
+                    *a = a.signum() * (reserva.0 + total);
+                }
                 v.propuesto = None;
             }
         }
@@ -3816,6 +3885,9 @@ impl Motor {
                     }
                     if let Some(r) = oido::abre(&self.comun).reservas.get_mut(&p.simbolo) {
                         r.1 = orden.1;
+                        if let Some(a) = self.registro.diario.autorizadas.get_mut(&p.simbolo) {
+                            *a = a.signum() * (r.0 + orden.1);
+                        }
                     }
                     v.esperado = v.cambio.take().map(|(lado, _)| (lado, orden.1));
                     v.propuesto = None;
@@ -3957,7 +4029,8 @@ impl Motor {
             }
             let lineas = r.nombres.iter().enumerate();
             for (i, s) in lineas.filter(|(i, _)| solo.is_none_or(|j| *i == j)) {
-                if self.registro.diario.sin_abrir.contains(s)
+                if !comun.permitida(s)
+                    || self.registro.diario.sin_abrir.contains(s)
                     || self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora))
                 {
                     r.mesa.no_abre(i);
@@ -4111,6 +4184,20 @@ impl Motor {
                 .insert(p.id, Seguimiento::nuevo(ahora, false, p.esperado));
             salida.push(p);
         }
+        // Se guarda en el mismo diario que el identificador, antes del POST o PUT.
+        if comun.empresas.is_some() {
+            for p in salida.iter().filter(|p| !p.no_abre()) {
+                if let (Some((lado, _)), Some(&(base, total))) =
+                    (p.esperado, comun.reservas.get(&p.simbolo))
+                {
+                    let signo = if lado == Lado::Compra { 1. } else { -1. };
+                    self.registro
+                        .diario
+                        .autorizadas
+                        .insert(p.simbolo.clone(), signo * (base + total));
+                }
+            }
+        }
         salida
     }
 
@@ -4202,6 +4289,9 @@ impl Motor {
         {
             let mut comun = oido::abre(&self.comun);
             let limitada = comun.tope.is_some();
+            if let Some(c) = cuenta {
+                self.registro.reconocer(c, &mut comun);
+            }
             if let Some(parte) = comun.fotos.get_mut(self.indice) {
                 let conocida = confiable && self.seguimiento.values().all(|v| v.esperado.is_some());
                 let valida = cuenta.filter(|c| {

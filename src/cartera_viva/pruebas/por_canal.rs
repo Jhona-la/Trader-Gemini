@@ -977,6 +977,51 @@ fn solo_empresas_no_presta_un_turno_a_monedas_ni_a_otro_subyacente() {
     assert!(comun.respalda(&cierre, T));
 }
 
+#[test]
+fn una_posicion_ajena_se_detecta_antes_de_separar_los_motores() {
+    for (valor, abre) in [("0", true), ("0.01", false), ("ilegible", false)] {
+        let b = plaza();
+        oido::abre(&b.estado_api).empresas = Some(Mapa::from([(S.into(), true)]));
+        let foto = json!({"positions":[{"symbol":"OTRAUSDC","positionAmt":valor}]});
+        let suya = b.separa(CUENTA, &foto.to_string()).unwrap();
+        assert_eq!(suya["positions"], json!([]));
+        assert_eq!(oido::abre(&b.estado_api).permitida(S), abre);
+    }
+}
+
+#[test]
+fn una_posicion_manual_corta_las_altas_del_otro_motor_y_no_el_cierre() {
+    for q in [0., 0.01, -0.01] {
+        let (mut seis, mut bolsa) = dos_motores(Some(14.));
+        let nombre = "C00USDT";
+        oido::abre(&seis.comun).empresas = Some(Mapa::from([(nombre.into(), true)]));
+        let alta = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(nombre, 0.1)]).remove(0);
+        decidir_en(&mut seis, T, &cuenta(q, 50.), &[(S, q)]);
+        let c = oido::abre(&bolsa.comun);
+        assert_eq!(c.respalda(&alta, T), q == 0.);
+        assert!(c.respalda(&Pedido::cierre(S, 0.01, 92, None).unwrap(), T));
+    }
+}
+
+#[test]
+fn distingue_el_parcial_de_un_aumento_manual_en_el_mismo_contrato() {
+    for (q, propio) in [(0.1, true), (0.3, false), (-0.1, false)] {
+        let (_, mut m) = dos_motores(Some(14.));
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+        m.respuesta(
+            &p,
+            Ok(Respuesta::Parte {
+                llenado: 0.1,
+                sigue: true,
+            }),
+            1,
+        );
+        decidir_en(&mut m, T + 1, &cuenta(q, 50.), &[(S, 0.2)]);
+        assert_eq!(oido::abre(&m.comun).permitida(S), propio);
+    }
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
