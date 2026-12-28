@@ -160,6 +160,57 @@ fn una_carpeta_con_algo_reciente_no_se_toca() {
     assert!(id(&a) == id(&c) && id(&b) != id(&a) && !sola(&b));
 }
 
+/// El caso que debe fallar: se comparan, y antes de unirlos alguien guarda encima de uno de los dos.
+#[test]
+fn lo_que_se_guarda_mientras_se_miraba_no_se_pisa() {
+    for cambia in ["uno", "dos", ""] {
+        let m = Mesa::nueva("carrera");
+        let [a, b] = ["uno", "dos"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+        let mut c = Cerradas::default();
+        for l in ["uno", "dos"] {
+            c.lote(m.0.join("salidas").join(l), en(15), &[]);
+        }
+        let f = [0, 1].map(|i| Ficha::de(&c, i).unwrap());
+        if !cambia.is_empty() {
+            // Como guarda un editor: otro archivo con ese nombre, del mismo tamaño y con la misma fecha
+            let (p, nuevo) = (m.0.join("salidas").join(cambia).join("x.txt"), m.0.join("n"));
+            fs::write(&nuevo, "nuevo".repeat(5000)).unwrap();
+            pon_fecha(&nuevo, fs::metadata(&p).unwrap().modified().unwrap()).unwrap();
+            fs::rename(&nuevo, p).unwrap();
+        }
+        let quietos = || Some([f[0].quieto(&c.archivos[0])?, f[1].quieto(&c.archivos[1])?]);
+        assert_eq!(une(&a, &b, quietos).is_ok(), cambia.is_empty());
+        assert_eq!(id(&a) == id(&b), cambia.is_empty());
+        let queda = |p: &Path| fs::read_to_string(p).unwrap().starts_with("nuevo");
+        assert_eq!([queda(&a), queda(&b)], [cambia == "uno", cambia == "dos"]);
+        assert!(!b.with_file_name(NUEVO).exists() && !sola(&b));
+    }
+}
+
+/// El caso que debe fallar: mirarlos y soltarlos antes de cambiar el nombre deja sitio para que alguien escriba.
+#[test]
+fn siguen_abiertos_hasta_que_el_nombre_ha_cambiado() {
+    struct Suelta<'a>(&'a Path, &'a Path, &'a std::cell::Cell<bool>);
+    impl Drop for Suelta<'_> {
+        fn drop(&mut self) {
+            self.2.set(id(self.0) == id(self.1));
+        }
+    }
+    let m = Mesa::nueva("abiertos");
+    let [a, b, c] = ["uno", "dos", "tres"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+    let unidos = std::cell::Cell::new(false);
+    une(&a, &b, || Some(Suelta(&a, &b, &unidos))).unwrap();
+    assert!(unidos.get(), "se soltaron antes");
+    let quietos = || {
+        let v = [abre_quieto(&a).ok()?, abre_quieto(&c).ok()?];
+        let escribe = |p: &Path| File::options().append(true).open(p).is_ok();
+        assert!(cfg!(not(windows)) || !escribe(&a) && !escribe(&c));
+        Some(v)
+    };
+    une(&a, &c, quietos).unwrap();
+    assert_eq!(id(&a), id(&c));
+}
+
 #[test]
 fn hay_archivos_que_no_se_unen_nunca() {
     let m = Mesa::nueva("nunca");
@@ -192,20 +243,30 @@ fn no_entra_en_enlaces_ni_cuenta_dos_veces_lo_ya_unido() {
     let c = m.pon("salidas/dos/x.txt", "igual");
     let fuera = m.pon("fuera/x.txt", "igual");
     std::os::unix::fs::symlink(m.0.join("fuera"), m.0.join("salidas/dos/enlace")).unwrap();
-    // Un contenido que también tiene nombre fuera no se libera del todo.
-    let d = m.pon("salidas/tres/x.txt", "igual");
-    fs::hard_link(&d, m.0.join("fuera/d.txt")).unwrap();
     let u = m.une(15, true);
     assert_eq!(id(&a), id(&c));
     assert_ne!(id(&fuera), id(&a));
-    assert_eq!(id(&d), id(&a));
+    // a y b ya eran el mismo: sea quien sea el que se queda, se libera uno.
     let uno = ocupa(&a, &fs::metadata(&a).unwrap());
-    // a+b, c y d: dos de los tres se van a unir, y de ellos sólo se libera el que no está fuera.
-    assert!(u.bytes == uno || u.bytes == 2 * uno, "{u:?}");
-    assert_eq!(
-        fs::read_to_string(m.0.join("fuera/d.txt")).unwrap(),
-        "igual".repeat(5000)
-    );
+    assert_eq!(u.bytes, uno, "{u:?}");
+}
+
+/// El caso que debe fallar: el permiso es del archivo y no del nombre, y al unir uno de sus nombres se le quita al otro, que
+/// está donde no se mira. Lo vio el revisor de GitHub.
+#[test]
+fn el_que_tiene_otro_nombre_fuera_se_queda_como_esta() {
+    for fijo in [false, true] {
+        let m = Mesa::nueva("fuera");
+        let [a, b, c] =
+            ["uno", "dos", "tres"].map(|l| m.pon(&format!("salidas/{l}/x.txt"), "igual"));
+        let fuera = m.0.join("fuera.txt");
+        fs::hard_link(&b, &fuera).unwrap();
+        solo_lectura(&b, fijo).unwrap();
+        let u = m.une(15, true);
+        assert_eq!((u.archivos, u.se_quedan), (1, 1));
+        assert!(id(&a) == id(&c) && id(&b) == id(&fuera) && id(&a) != id(&b));
+        assert!(sola(&fuera) == fijo && sola(&a));
+    }
 }
 
 #[test]
@@ -245,16 +306,16 @@ fn si_no_se_puede_unir_todo_sigue_como_estaba() {
     let m = Mesa::nueva("falla");
     let a = m.pon("salidas/uno/x.txt", "igual");
     let b = m.0.join("salidas/dos/x.txt");
-    assert!(une(&a, &b).is_err(), "la carpeta no existe");
+    assert!(une(&a, &b, || Some(())).is_err(), "la carpeta no existe");
     let b = m.pon("salidas/dos/x.txt", "otro");
     let falta = m.0.join("salidas/uno/no_existe");
-    assert!(une(&falta, &b).is_err());
+    assert!(une(&falta, &b, || Some(())).is_err());
     assert_eq!(fs::read_to_string(&b).unwrap(), "otro".repeat(5000));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
     // Un sobrante de una vez anterior no estorba, y lo de sólo lectura también se une.
     fs::write(b.with_file_name(".uno~"), "resto").unwrap();
     solo_lectura(&b, true).unwrap();
-    une(&a, &b).unwrap();
+    une(&a, &b, || Some(())).unwrap();
     assert_eq!(id(&a), id(&b));
     assert_eq!(fs::read_dir(b.parent().unwrap()).unwrap().count(), 1);
 }

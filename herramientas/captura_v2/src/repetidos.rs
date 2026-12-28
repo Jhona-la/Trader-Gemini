@@ -239,6 +239,8 @@ struct Ficha {
     id: (u64, u64),
     nombres: u64,
     ocupa: u64,
+    /// Era de sólo lectura antes de tocar nada.
+    fijo: bool,
 }
 
 impl Ficha {
@@ -256,9 +258,33 @@ impl Ficha {
             id,
             nombres,
             ocupa: ocupa(&ruta, &m),
+            fijo: m.permissions().readonly(),
             ruta,
         })
     }
+
+    /// Abierto, si es todavía el mismo archivo, tal cual, y nadie lo tiene para escribir. En Windows, nadie puede escribir en
+    /// él hasta que se suelte.
+    fn quieto(&self, a: &Archivo) -> Option<File> {
+        let f = abre_quieto(&self.ruta).ok()?;
+        let m = f.metadata().ok()?;
+        let suyo = m.len() == a.bytes && m.modified().ok()? == a.escrito;
+        (suyo && identidad(&self.ruta, &m).ok()?.0 == self.id).then_some(f)
+    }
+}
+
+/// Lo abre para leer, y falla si otro lo tiene abierto para escribir.
+#[cfg(windows)]
+fn abre_quieto(p: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let ajeno = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    File::options().read(true).share_mode(ajeno).open(p)
+}
+
+#[cfg(not(windows))]
+fn abre_quieto(p: &Path) -> io::Result<File> {
+    File::open(p)
 }
 
 /// (unidad, número de archivo) y cuántos nombres tiene.
@@ -308,8 +334,10 @@ fn borra(p: &Path) -> io::Result<()> {
     })
 }
 
-/// `x` pasa a ser otro nombre de `bueno`. El cambio es de una vez: si falla, todo sigue como estaba.
-fn une(bueno: &Path, x: &Path) -> io::Result<()> {
+/// `x` pasa a ser otro nombre de `bueno`. El cambio es de una vez: si falla, todo sigue como estaba. `quietos` los abre justo
+/// antes, y no da nada si desde que se compararon se guardó algo en cualquiera de los dos. Lo que da no se suelta hasta que
+/// el nombre ha cambiado.
+fn une<T>(bueno: &Path, x: &Path, quietos: impl FnOnce() -> Option<T>) -> io::Result<()> {
     let fijo = |p: &Path| fs::metadata(p).map(|m| m.permissions().readonly());
     let (bueno_fijo, x_fijo) = (fijo(bueno)?, fijo(x)?);
     let nuevo = x.with_file_name(NUEVO);
@@ -318,7 +346,10 @@ fn une(bueno: &Path, x: &Path) -> io::Result<()> {
     }
     fs::hard_link(bueno, &nuevo)?;
     solo_lectura(x, false)
-        .and_then(|()| fs::rename(&nuevo, x))
+        .and_then(|()| {
+            let _abiertos = quietos().ok_or_else(|| error("ha cambiado mientras se miraba"))?;
+            fs::rename(&nuevo, x)
+        })
         .inspect_err(|_| {
             let _ = borra(&nuevo);
             let _ = solo_lectura(bueno, bueno_fijo);
@@ -385,6 +416,11 @@ pub fn unir(
         for f in &v {
             *aqui.entry(f.id).or_default() += 1;
         }
+        // El permiso es del archivo, no del nombre. Uno con otro nombre donde no se mira se queda como está: unirlo no libera
+        // nada, y le cambiaría el permiso al otro
+        let todos = v.len();
+        v.retain(|f| f.nombres == aqui[&f.id]);
+        u.se_quedan += (todos - v.len()) as u64;
         let mut bueno = 0;
         let mut nombres = v.first().map_or(0, |f| f.nombres);
         for k in 1..v.len() {
@@ -413,8 +449,10 @@ pub fn unir(
                 }
                 let l = libro.as_mut().expect("recién puesto");
                 writeln!(l, "{linea}")?;
-                if let Err(e) = une(&b.ruta, &x.ruta) {
+                let quietos = || Some((b.quieto(&c.archivos[b.i])?, x.quieto(a)?));
+                if let Err(e) = une(&b.ruta, &x.ruta, quietos) {
                     writeln!(l, "{}", json!({"no": e.to_string()}))?;
+                    let _ = solo_lectura(&x.ruta, x.fijo);
                     u.se_quedan += 1;
                     continue;
                 }

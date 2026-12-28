@@ -38,6 +38,24 @@ fn el_llenado_de_la_movida_se_adelanta_al_put() {
     assert!(cotiza(&mut m, 12_000, 100.5).is_empty());
 }
 
+/// El caso que debe fallar: esperar en el libro deja de ser gratis y la cartera sigue abriendo.
+#[test]
+fn si_esperar_empieza_a_costar_ese_contrato_no_se_abre_mas() {
+    for (espera, paga, veta) in [
+        (true, "0.001", true),
+        (true, "0", false),
+        (false, "0.04", false),
+    ] {
+        let mut m = motor();
+        m.indice = 1;
+        primero(&mut m);
+        let mut v = orden(T + 100, "PARTIALLY_FILLED", "0.10");
+        (v["o"]["m"], v["o"]["n"]) = (espera.into(), paga.into());
+        assert!(m.aviso(oido::PREFIJO_BOLSA, &v).is_some());
+        assert_eq!(m.registro.diario.sin_abrir.contains(S), veta, "{paga}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn corte_de_cuenta_con_put_en_vuelo_se_resuelve_por_id() {
     let b = plaza();

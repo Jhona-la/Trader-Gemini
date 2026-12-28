@@ -1031,9 +1031,7 @@ impl UserDataStreamer {
         }
         // El certificado de cuenta y los cargos nativos conservan todos los fills.
         // Sólo las órdenes propias llegan al registro, Kelly, reservas y cancelación OCO.
-        if !crate::reparto::del_bot(&update.symbol) {
-            return;
-        }
+        let propia = crate::reparto::del_bot(&update.symbol);
         // V4J (punto 2): la comision para el libro. `N` explicito de otro activo: atribuida sin
         // restar del USDT. `n` ausente o ilegible: desconocida. Sin `N`, la convencion de V4I
         // (USDT) solo con una cifra valida.
@@ -1054,9 +1052,12 @@ impl UserDataStreamer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(o.trade_time_ms.unwrap_or(0));
-        let (new_fill, del_nucleo, recibo) = self
-            .registry
-            .apply_trade_update_for_accounting(&update, now);
+        let (new_fill, del_nucleo, recibo) = if propia {
+            self.registry
+                .apply_trade_update_for_accounting(&update, now)
+        } else {
+            (false, false, None)
+        };
         if new_fill {
             // B3.7 (repro demo_v26): el log ahora incluye tipo + id de
             // cliente — sin ellos, un fill de cierre no-matcheado era
@@ -1310,7 +1311,19 @@ impl UserDataStreamer {
         // dimensionable como debito exacto (comision - PnL realizado, con su `T`); un
         // credito no suma. Una liquidacion o un ADL (lo origina el exchange) veta ademas
         // la admision hasta el saldo siguiente.
-        if new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {
+        // Los cierres ajenos de USDT afectan al mismo saldo. El libro deduplica por moneda y trato.
+        let externo = update.client_order_id.starts_with("autoclose")
+            || update.client_order_id.starts_with("adl_autoclose");
+        let cierre_ajeno = !propia
+            && update.symbol.ends_with("USDT")
+            && (update.execution_type.eq_ignore_ascii_case("TRADE")
+                || externo && update.execution_type.eq_ignore_ascii_case("CALCULATED"))
+            && (o.reduce_only
+                || rp_f64 != 0.0
+                || externo
+                || lado_cerrado(&update.position_side, &update.side, false).is_some()
+                || crate::trade_accounting::is_closing_bracket_order(&update.order_type));
+        if cierre_ajeno || new_fill && (o.reduce_only || close_kind.is_some() || rp_f64 != 0.0) {
             // V4J (punto 2): otra moneda no resta del USDT; una comision desconocida no tiene
             // importe que retener: veto hasta una REST pedida despues (como un cierre externo).
             let comision_desconocida = matches!(
@@ -1323,15 +1336,14 @@ impl UserDataStreamer {
                 } else {
                     0.0
                 };
-            let coid = update.client_order_id.as_str();
-            let externo = coid.starts_with("autoclose") || coid.starts_with("adl_autoclose");
-            let veta_cierre = externo || comision_desconocida;
+            let indice = quantum_arena::symbol_registry::try_index(&update.symbol);
+            let veta_cierre = externo || comision_desconocida || indice.is_none();
             let terminal = matches!(
                 update.status,
                 OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Expired
             );
             if let Some(arena) = self.arena.as_deref() {
-                if let Some(coin_id) = quantum_arena::symbol_registry::try_index(&update.symbol) {
+                if indice.is_some() || cierre_ajeno {
                     // V4I (punto 5b): testigo y candado en el mismo paso. Bajo el mutex del
                     // puente, con la era de este socket y la sesion OMS vigentes (orden puente,
                     // puerta); un evento de la sesion anterior no escribe el libro.
@@ -1341,17 +1353,17 @@ impl UserDataStreamer {
                             .entry_publication_gate
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        libro.fill_de_cierre(
-                            arena,
-                            coin_id,
-                            update.trade_id,
-                            comision_usdt - rp_f64,
-                            update.trade_time_ms,
-                            terminal,
-                        );
-                        if externo {
-                            libro.cierre_externo(arena);
-                        } else if comision_desconocida {
+                        if let Some(coin_id) = indice {
+                            libro.fill_de_cierre(
+                                arena,
+                                coin_id,
+                                update.trade_id,
+                                comision_usdt - rp_f64,
+                                update.trade_time_ms,
+                                terminal,
+                            );
+                        }
+                        if veta_cierre {
                             libro.cierre_externo(arena);
                         }
                         drop(libro);
@@ -1363,6 +1375,9 @@ impl UserDataStreamer {
                     }
                 }
             }
+        }
+        if !propia {
+            return;
         }
 
         // CAPITAL-UNICO V4I (INV-E): cada fill de una entrada llega al libro por su identidad
@@ -1503,6 +1518,20 @@ impl UserDataStreamer {
                 return;
             }
         };
+        // La cuenta plana puede llegar antes que FILLED. Vetar antes de publicar el saldo.
+        let paciente = crate::executor::objetivo_paciente_activo();
+        if paciente {
+            for p in &ev.a.positions {
+                if matches!(p.position_side.as_str(), "LONG" | "SHORT" | "BOTH")
+                    && numero_del_evento(p.position_amt.as_ref()) == Some(0.0)
+                    && crate::reparto::del_bot(&p.symbol)
+                {
+                    // BOTH se purga por símbolo, como en vigilante::lado_de_la_purga.
+                    crate::purga_pendiente::PURGAS_PENDIENTES
+                        .anotar(&p.symbol, p.position_side != "SHORT");
+                }
+            }
+        }
 
         // CAPITAL-UNICO V2 (decisión 1 del coordinador; P1.1 y P1.4 de Codex
         // QRA): SALDO y EQUITY por separado, a través del puente de la cuenta.
@@ -1676,16 +1705,7 @@ impl UserDataStreamer {
                 .retain(|p| crate::reparto::del_bot(&p.symbol));
         }
         if !ev.a.positions.is_empty() {
-            if crate::executor::objetivo_paciente_activo() {
-                // También hay reducciones manuales y liquidaciones sin fill propio.
-                for p in &ev.a.positions {
-                    if matches!(p.position_side.as_str(), "LONG" | "SHORT")
-                        && numero_del_evento(p.position_amt.as_ref()) == Some(0.0)
-                    {
-                        crate::purga_pendiente::PURGAS_PENDIENTES
-                            .anotar(&p.symbol, p.position_side == "LONG");
-                    }
-                }
+            if paciente {
                 quantum_arena::protection_health::mark_dirty();
             }
             let positions: Vec<RemotePosition> = ev
@@ -2353,6 +2373,66 @@ mod tests {
         });
     }
 
+    fn en_proceso_aparte(nombre: &str, modos: &[&str]) -> bool {
+        if std::env::var_os("TG_PRUEBA_AISLADA").is_some() {
+            return false;
+        }
+        for modo in modos {
+            let prueba = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(format!("user_data_stream::tests::{nombre}"))
+                .arg("--test-threads=1")
+                .env("TG_PRUEBA_AISLADA", "1")
+                .env("TG_OBJETIVO_PACIENTE", *modo)
+                .output()
+                .unwrap();
+            assert!(
+                prueba.status.success()
+                    && String::from_utf8_lossy(&prueba.stdout).contains("1 passed")
+            );
+        }
+        true
+    }
+
+    #[test]
+    fn perdida_ajena_descuenta_una_vez_sin_tocar_ordenes() {
+        if en_proceso_aparte("perdida_ajena_descuenta_una_vez_sin_tocar_ordenes", &["0"]) {
+            return;
+        }
+        crate::reparto::con_lista_prueba(&["BTCUSDT"], || {
+            quantum_arena::symbols::update_dynamic_universe(vec!["ETHUSDT".into()]);
+            let arena = quantum_arena::GlobalArena::build_in_own_stack(100.0);
+            let registro = Arc::new(OrderRegistry::new());
+            let flujo =
+                UserDataStreamer::new(BinanceClient::new(String::new(), true), registro.clone())
+                    .with_arena(arena.clone());
+            let puerta = &arena.config.entry_publication_gate;
+            {
+                let mut libro = puerta.lock().unwrap();
+                libro.fijar_parte_inicial(0.5).unwrap();
+                libro.activar(&arena);
+                libro.saldo_aceptado(&arena, 100.0, Some(100));
+            }
+            let evento = br#"{"e":"ORDER_TRADE_UPDATE","E":200,"o":{"s":"ETHUSDT","c":"ajena","S":"SELL","ps":"LONG","o":"MARKET","x":"TRADE","X":"FILLED","i":7,"t":11,"l":"1","z":"1","q":"1","L":"80","n":"0","N":"USDT","rp":"-20","T":200}}"#;
+            for _ in 0..2 {
+                flujo.dispatch(evento);
+                assert_eq!(puerta.lock().unwrap().dimensionable(), Some(30.0));
+                assert!(registro.get("ajena").is_none());
+            }
+            puerta
+                .lock()
+                .unwrap()
+                .saldo_aceptado(&arena, 80.0, Some(201));
+            assert_eq!(puerta.lock().unwrap().dimensionable(), Some(40.0));
+            let liquidacion = std::str::from_utf8(evento)
+                .unwrap()
+                .replace("ajena", "autoclose-7")
+                .replace("\"TRADE\"", "\"CALCULATED\"");
+            flujo.dispatch(liquidacion.as_bytes());
+            assert!(puerta.lock().unwrap().vetado());
+        });
+    }
+
     #[test]
     fn reparto_fill_ajeno_solo_deja_evidencia_de_cuenta() {
         let _fuente = FUENTE_FILLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2573,6 +2653,25 @@ mod tests {
         );
 
         quantum_arena::protection_health::clear_dirty();
+    }
+
+    #[test]
+    fn cuenta_plana_antes_del_aviso_de_la_meta() {
+        if en_proceso_aparte("cuenta_plana_antes_del_aviso_de_la_meta", &["0", "1"]) {
+            return;
+        }
+        let modo = std::env::var("TG_OBJETIVO_PACIENTE").unwrap();
+        let p = &crate::purga_pendiente::PURGAS_PENDIENTES;
+        let flujo = UserDataStreamer::new(
+            BinanceClient::new(String::new(), true),
+            Arc::new(OrderRegistry::new()),
+        );
+        flujo.dispatch(br#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"X","ps":"BOTH","pa":"0"},{"s":"Y","ps":"BOTH","pa":"1"}]}}"#);
+        p.fin_revision(p.inicio_revision());
+        assert!(!p.bloquea_entrada("Y"));
+        assert_eq!(p.si_nada_pendiente("X", || ()), (modo == "0").then_some(()));
+        assert_eq!(p.resolver("X", true), modo == "1");
+        assert!(!p.bloquea_entrada("X"));
     }
 
     /// B1.1: un ALGO_UPDATE terminal debe marcar protection_dirty (posición

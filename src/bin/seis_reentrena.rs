@@ -1323,6 +1323,8 @@ fn normaliza(foto: &[Candidata], filas: &mut [Fila]) {
 fn velas_de_fuera(carpeta: &Path, plaza: usize, s: &str, c: Calendario) -> Result<Vec<Vela>> {
     let ruta = carpeta.join(format!("plazas/{}/{s}.json", FUERA[plaza]));
     let Some(datos) = local(&ruta, MAX_BYTES)? else {
+        // Sin archivo, no se negocia allí. Uno que no cabe no es lo mismo que ninguno.
+        exige!(!ruta.exists(), "{}: demasiado grande", ruta.display());
         return Ok(Vec::new());
     };
     let filas: Vec<[f64; 3]> =
@@ -2345,6 +2347,20 @@ mod pruebas {
         for s in ["BTCUSD", "DEFIUSDT", "USDCUSDT", "../BTCUSDT", "BTCDOMUSDT"] {
             assert!(!permitida(s), "{s}");
         }
+    }
+
+    /// El caso que debe fallar: un archivo que no cabe se toma por uno que no está, y se aprende con ceros sin decirlo.
+    #[test]
+    fn unas_velas_de_fuera_que_no_caben_no_son_ninguna() {
+        let d = std::env::temp_dir().join(format!("seis_fuera_{}", std::process::id()));
+        let ruta = d.join(format!("plazas/{}/BTCUSDT.json", FUERA[0]));
+        fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        let lee = || velas_de_fuera(&d, 0, "BTCUSDT", corta());
+        assert!(lee().unwrap().is_empty());
+        let f = fs::File::create(&ruta).unwrap();
+        f.set_len(MAX_BYTES + 1).unwrap();
+        assert!(lee().unwrap_err().contains("demasiado grande"));
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

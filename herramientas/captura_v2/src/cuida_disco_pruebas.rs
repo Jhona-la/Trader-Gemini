@@ -113,17 +113,23 @@ fn las_reglas_que_no_cuadran_no_arrancan() {
     assert!(con("raices", json!([])).contains("raices"));
     assert!(con("reserva_gb", json!("20")).contains("reserva_gb"));
     let regla = |que: &str, donde: &str| json!([{"que": que, "donde": [donde], "sin_tocar_h": 1}]);
-    assert!(con("barrido", regla("temporales", "/casa/fotos")).contains("no parece de temporales"));
-    assert!(con("barrido", regla("todo", "/casa/tmp")).contains("no sé barrer"));
-    assert!(con("barrido", regla("temporales", "casa/tmp")).contains("no es una ruta entera"));
-    let salvo =
-        json!([{"que": "compilaciones", "donde": ["/casa"], "salvo": ["debug"], "sin_tocar_h": 1}]);
-    assert!(con("barrido", salvo).contains("no es una ruta entera"));
-    let une = json!({"donde": ["salidas"], "sin_tocar_d": 14});
-    assert!(con("repetidos", une).contains("no es una ruta entera"));
+    // Enteras también en Windows, donde hace falta la unidad
+    let entera = |x: &str| c.0.join(x).display().to_string();
     assert!(
-        con("barrido", json!([{"que": "temporales", "donde": ["/tmp"]}])).contains("sin_tocar_h")
+        con("barrido", regla("temporales", &entera("fotos"))).contains("no parece de temporales")
     );
+    assert!(con("barrido", regla("todo", &entera("tmp"))).contains("no sé barrer"));
+    assert!(
+        con("barrido", regla("temporales", "casa/tmp")).contains("casa/tmp no es una ruta entera")
+    );
+    let mut salvo = regla("compilaciones", &entera("casa"));
+    salvo[0]["salvo"] = json!(["debug"]);
+    assert!(con("barrido", salvo).contains("debug no es una ruta entera"));
+    let une = json!({"donde": ["salidas"], "sin_tocar_d": 14});
+    assert!(con("repetidos", une).contains("salidas no es una ruta entera"));
+    let mut sin_horas = regla("temporales", &entera("tmp"));
+    sin_horas[0]["sin_tocar_h"] = Value::Null;
+    assert!(con("barrido", sin_horas).contains("sin_tocar_h"));
 }
 
 #[test]
@@ -439,10 +445,11 @@ fn si_falta_lo_que_habia_que_salvar_o_hay_otro_no_barre() {
     assert!(otro.is_some() && cerrojo(&r.carpeta).unwrap().is_none());
     assert!(barrer(&r, true).is_err() && x.exists());
     drop(otro);
-    r.reglas[0].salvo = vec![clave(&c.0.join("bueno/targe"))];
+    let falta = clave(&c.0.join("bueno/targe"));
+    r.reglas[0].salvo = vec![falta.clone()];
     let e = barrer(&r, true).unwrap_err().to_string();
     assert!(
-        e.contains("bueno/targe, que había que salvar") && x.exists(),
+        e.contains(&format!("{falta}, que había que salvar")) && x.exists(),
         "{e}"
     );
     r.reglas[0].salvo.clear();

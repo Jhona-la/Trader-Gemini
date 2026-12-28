@@ -431,12 +431,76 @@ async fn relevo_corte_tras_el_primer_cotejo() {
     let ruta = diario_relevo("corte");
     let mut r = motor().registro;
     r.diario.relevo = Some(Mapa::from([(S.into(), 0.9)]));
+    let cambio = json!({"numero":7,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
+    r.diario.cambio = Some(serde_json::from_value(cambio).unwrap());
     r.guardar(&ruta).unwrap();
     aceptar(b.as_ref(), &mut r, &ruta).await;
     *b.posicion.lock().unwrap() = 2.;
     let mut r = Registro::leer(&ruta, "prueba".into()).unwrap();
     assert!(r.diario.relevo.is_none() && r.diario.recibido);
+    // De los archivos del que entregó no queda nada, ni aunque se caiga ahora
+    assert_eq!(
+        serde_json::to_value(&r.diario.cambio).unwrap(),
+        json!({"numero":7,"entorno":{}})
+    );
     aceptar(b.as_ref(), &mut r, &ruta).await;
+}
+
+/// El caso que debe fallar: un motor entrega y el otro no llegó, y el que entra toma del segundo los archivos del que se fue.
+#[tokio::test]
+async fn relevo_a_medias_no_trae_los_archivos_del_que_se_fue() {
+    for cae in [false, true] {
+        let (b, mut m) = iniciar();
+        let (otra, mut n) = iniciar();
+        let u = diario_relevo(if cae { "a_medias_y_cae" } else { "a_medias" });
+        let v = u.with_extension("bolsa");
+        let cambio = |numero: u64| {
+            let v = json!({"numero":numero,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.6"}});
+            Some(serde_json::from_value(v).unwrap())
+        };
+        m.registro.diario.cambio = cambio(9);
+        n.registro.diario.cambio = cambio(8);
+        let lleva = Mapa::from([(A.into(), 1.)]);
+        n.registro.diario.relevo = Some(lleva.clone());
+        otra.plaza.lock().unwrap().posiciones = lleva;
+        let mut config = Configuracion {
+            alto: &u.with_extension("alto"),
+            ..Default::default()
+        };
+        if cae {
+            // La segunda escritura no llega al disco. Se vuelve con lo que haya en él.
+            m.registro.guardar(&u).unwrap();
+            n.registro.guardar(&v).unwrap();
+            let no_llega = v.join("no_llega");
+            recibir(
+                &mut [
+                    (b.as_ref(), &mut m.registro, &u),
+                    (otra.as_ref(), &mut n.registro, &no_llega),
+                ],
+                &mut config,
+            )
+            .await
+            .unwrap_err();
+            [m.registro, n.registro] =
+                [&u, &v].map(|r| Registro::leer(r, "prueba".into()).unwrap());
+        }
+        recibir(
+            &mut [
+                (b.as_ref(), &mut m.registro, &u),
+                (otra.as_ref(), &mut n.registro, &v),
+            ],
+            &mut config,
+        )
+        .await
+        .unwrap();
+        assert_ne!(config.hasta, Some(1));
+        for (ruta, numero, recibido) in [(&u, 9, false), (&v, 8, true)] {
+            let d = Registro::leer(ruta, "prueba".into()).unwrap().diario;
+            let cambio = serde_json::to_value(&d.cambio).unwrap();
+            assert_eq!(cambio, json!({"numero":numero,"entorno":{}}), "{cae}");
+            assert_eq!(d.recibido, recibido);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1483,4 +1547,53 @@ async fn un_escalon_grande_no_provoca_reemplazos_al_mismo_precio() {
     let p = b.plaza.lock().unwrap();
     assert_eq!(p.peticiones.len(), 1);
     assert_eq!(numero(&p.vivas()[0]["triggerPrice"]).unwrap(), 0.9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cambio_quita_una_posicion_cubierta_sin_liquidar_las_demas() {
+    let (b, mut m) = iniciar();
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    assert!(!m.registro.diario.seguros[A].vivas.is_empty());
+    b.plaza.lock().unwrap().posiciones.insert(C.into(), -2.);
+    b.reservada().await.unwrap();
+    let ruta = diario_relevo("en_marcha");
+    let archivo = ruta.with_extension("orden");
+    let cambios = Cambios::nuevo(archivo.clone());
+    let cfg = Configuracion {
+        bolsa: true,
+        estado: &ruta,
+        alto: &ruta.with_extension("alto"),
+        cambia: Some(&cambios),
+        referencia: Some((dia_utc(T), INICIO)),
+        ..Default::default()
+    };
+    let orden = json!({"numero":1,"desde":T+31_000,"entorno":{"TG_CARTERA_BOLSA_QUITA":A}});
+    std::fs::write(archivo, orden.to_string()).unwrap();
+    cambios
+        .lector(&cfg, Mapa::new(), None)
+        .unwrap()
+        .revisar(T)
+        .unwrap();
+    let receta = Receta::Bolsa(ajustes(&cfg).unwrap());
+    let lazo = vigilar(b.clone(), receta, m.registro, cfg);
+    let comprueba = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        {
+            let mut p = b.plaza.lock().unwrap();
+            assert!(p.cierre.is_none() && !p.vivas().is_empty());
+            p.avanzar(T + 31_000);
+        }
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let p = b.plaza.lock().unwrap();
+            if let Some(ref q) = p.cierre {
+                assert!(q.starts_with("symbol=TSLAUSDT&") && q.ends_with("&positionSide=LONG"));
+                assert_eq!(p.posiciones, Mapa::from([(C.into(), -2.)]));
+                return;
+            }
+        }
+        panic!("no salió la excluida");
+    };
+    tokio::select! {r=lazo=>panic!("fin prematuro {r:?}"),_=comprueba=>{}}
 }

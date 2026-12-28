@@ -58,7 +58,7 @@
 //! Seis sólo opera y cierra sus contratos aptos. La cuenta ya debe estar en modo de dos lados.
 use quantum_engine::cartera_viva::{
     aperturas, aprendido, de_semana, ejecutar, escuchar, familias, mirar, opciones, resultados,
-    Configuracion, TESTNET,
+    Cambios, Configuracion, TESTNET,
 };
 use risk_engine::perdida_diaria::dia_utc;
 use std::path::Path;
@@ -98,7 +98,15 @@ fn arrancar() -> Result<(), String> {
             return motor()?.block_on(escuchar(segundos));
         }
     }
-    opciones(std::env::vars_os())?;
+    let mut cambia = None;
+    opciones(std::env::vars_os().inspect(|(n, v)| {
+        if n.to_string_lossy()
+            .eq_ignore_ascii_case("TG_CARTERA_CAMBIA")
+            && !v.is_empty()
+        {
+            cambia = Some(Cambios::nuevo(Path::new(v).to_owned()));
+        }
+    }))?;
     let bolsa = std::env::var("TG_CARTERA_BOLSA").as_deref() == Ok("1");
     let parejas = numero("TG_CARTERA_PAREJAS")?.unwrap_or(0.0);
     let pide = |clave| std::env::var_os(clave).filter(|_| bolsa);
@@ -169,11 +177,13 @@ fn arrancar() -> Result<(), String> {
     };
     let config = Configuracion {
         activa: true,
+        cambia: cambia.as_ref(),
         base: TESTNET,
         estado: Path::new(estado),
         alto: Path::new(alto),
         hasta,
-        relevo: hasta.is_some_and(|h| h > 1)
+        // Sin hora todavía, puede llegar en un cambio
+        relevo: hasta.is_none_or(|h| h > 1)
             && std::env::var("TG_CARTERA_RELEVO").as_deref() == Ok("1"),
         referencia,
         tamano: numero("TG_CARTERA_TAMANO")?.unwrap_or(1.0),

@@ -1630,10 +1630,16 @@ async fn ensure_position_protected(
                     .find(|p| p.is_open() && p.is_long.load(Ordering::Relaxed) == is_long)
             })
             .map(|p| p.tp_price.load(Ordering::Relaxed))
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(tp_price);
+            .filter(|p| p.is_finite() && *p > 0.0);
         audit.tp_gap = executor
-            .conciliar_objetivo(symbol, is_long, tp_gap, precio, f)
+            .conciliar_meta(
+                symbol,
+                is_long,
+                tp_gap,
+                precio.unwrap_or(tp_price),
+                f,
+                precio.is_none(),
+            )
             .await?;
     }
     Ok(audit)
@@ -2034,17 +2040,13 @@ struct CierreEnCurso {
 }
 
 impl CierreEnCurso {
-    /// Un cierre inmediato no tarda más. Un objetivo en el libro espera su final, pero tras un reinicio puede que
-    /// nadie lo cuente: a la semana vale lo que se llenó.
+    // Sólo los cierres inmediatos tienen plazo. Una GTX puede seguir en el libro.
     const ESPERA_MS: u64 = 3_600_000;
-    const SEMANA_MS: u64 = 7 * 86_400_000;
 
     fn acabada(&self, ahora_ms: u64) -> bool {
-        let espera = match self.objetivo_paciente {
-            Some(_) => Self::SEMANA_MS,
-            None => Self::ESPERA_MS,
-        };
-        self.llena || ahora_ms.saturating_sub(self.ultima_ms) >= espera
+        self.llena
+            || (self.objetivo_paciente.is_none()
+                && ahora_ms.saturating_sub(self.ultima_ms) >= Self::ESPERA_MS)
     }
 }
 
@@ -2114,8 +2116,27 @@ impl CierresContados {
         });
     }
 
-    // Una cancelación o caducidad sin nuevo fill no pasa por la cola de cierres.
-    // FILLED se procesa con su último trozo, nunca por adelantado desde el registro.
+    // Tras reiniciar, el registro no conoce las órdenes del diario. Alternar para que una sin respuesta no tape al resto.
+    fn objetivo_ausente(
+        &self,
+        registro: &execution_engine::order_registry::OrderRegistry,
+        turno: &mut usize,
+    ) -> Option<(String, String)> {
+        let n = self.en_curso.len();
+        for _ in 0..n {
+            let i = *turno % n;
+            *turno = i + 1;
+            let e = &self.en_curso[i];
+            if let Some(id) = &e.objetivo_paciente {
+                if !e.llena && registro.get(id).is_none() {
+                    return Some((e.simbolo.clone(), id.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    // Un estado terminal sólo vale si también han llegado todas sus ejecuciones.
     fn revisar_objetivos(&mut self, registro: &execution_engine::order_registry::OrderRegistry) {
         use execution_engine::OrderStatus;
         for e in &mut self.en_curso {
@@ -2123,8 +2144,12 @@ impl CierresContados {
                 e.llena |= registro.get(id).is_some_and(|o| {
                     o.symbol == e.simbolo
                         && o.order_id == e.orden
+                        && e.cantidad > 0.0
                         && (o.executed_qty - e.cantidad).abs() <= e.cantidad * 1e-12
-                        && matches!(o.status, OrderStatus::Canceled | OrderStatus::Expired)
+                        && matches!(
+                            o.status,
+                            OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Filled
+                        )
                 });
             }
         }
@@ -2618,6 +2643,7 @@ fn anotar_diario_de_posicion_en(
         "sym": symbol, "long": is_long, "qty": qty, "px": px, "tau_ms": tau_ms, "ml": ml,
         "entrada_ms": entrada.map(|p| p.entry_time_ms.max(marca)),
         "reserva": (reserva.slot, reserva.generation), "oco": oco,
+        "conjunto": oco.and_then(|id| execution_engine::trade_accounting::parada_compartida(symbol, is_long, id)),
         "comision_usdt": entrada.filter(|p| p.quantity == qty).map(|p| p.entry_fee),
     })
     .to_string()
@@ -2754,28 +2780,22 @@ fn record_emergency_close(
     );
 }
 
-/// B3.8 — compacta data/{demo|prod}/position_journal.jsonl al ÚLTIMO registro por
-/// (símbolo, lado) — lo único que `recover_position_context` consulta. Sin
-/// esto el diario crece sin cota y cada reconexión re-lee todo el historial.
-/// Umbral conservador: compactar sólo cuando supera 500 líneas. Escritura
-/// atómica (tmp + rename); líneas corruptas se descartan en la compactación
-/// (la lectura ya era tolerante línea a línea).
-fn compact_position_journal() {
+/// Además del contexto reciente, conservar cada par que aún pueda cerrar una posición.
+fn compact_position_journal(path: &str, abiertas: &std::collections::HashSet<(&str, bool)>) {
     // PARCHE r1: drenar el escritor de fondo antes de leer, para no compactar
     // por encima de líneas aún pendientes en el canal.
-    let _ = drenar_diario_de_posicion();
+    if !drenar_diario_de_posicion() {
+        return;
+    }
     const COMPACT_THRESHOLD: usize = 500;
-    let path = quantum_arena::paths::env_data_path("position_journal.jsonl");
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Ok(content) = std::fs::read_to_string(path) else {
         return; // diario ausente: primera ejecución — nada que compactar
     };
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() <= COMPACT_THRESHOLD {
         return;
     }
-    // Las últimas quinientas se quedan todas: el par de una entrada que no es la última puede seguir vivo, y su
-    // cierre la busca aquí. De las de antes, la más nueva de cada moneda y lado que no salga en ellas.
-    let corte = lines.len() - COMPACT_THRESHOLD;
+    let corte = lines.len().saturating_sub(COMPACT_THRESHOLD);
     let mut recientes = Vec::with_capacity(COMPACT_THRESHOLD);
     let mut latest: std::collections::HashMap<(String, bool), (u64, &str)> =
         std::collections::HashMap::new();
@@ -2793,7 +2813,8 @@ fn compact_position_journal() {
             v.get("long").and_then(|x| x.as_bool()).unwrap_or(false),
         );
         let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
-        if i >= corte {
+        let vivo = v["oco"].is_string() && abiertas.contains(&(key.0.as_str(), key.1));
+        if i >= corte || vivo {
             latest.remove(&key);
             recientes.push((ts, *line));
         } else if latest.get(&key).map(|(b, _)| ts >= *b).unwrap_or(true) {
@@ -6471,10 +6492,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         });
         let control_altas = Arc::clone(&control_liquidacion);
-        // B3.8 — ROTACIÓN DEL DIARIO (auditoría del roadmap): la recuperación
-        // sólo necesita el ÚLTIMO registro por (símbolo, lado); sin compactar
-        // el diario crece sin cota y cada reconexión lo re-lee entero.
-        compact_position_journal();
+        // Si se desconoce la exposición, tampoco se sabe qué pares se pueden olvidar.
+        if let Some(filas) = &restored_positions {
+            let abiertas = filas.iter().map(|p| (p.symbol.as_str(), p.is_long))
+                .chain(riesgos_arranque.iter().map(|p| (p.symbol.as_str(), p.is_long()))).collect();
+            compact_position_journal(&quantum_arena::paths::env_data_path("position_journal.jsonl"), &abiertas);
+        }
         let positions_snapshot_ok = restored_positions.is_some();
         let restored_positions = restored_positions.unwrap_or_default();
         if !positions_snapshot_ok && !exec.load().is_paper_trading() {
@@ -8085,6 +8108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&arena_real),
             god_engine_core::outcome_context::OutcomeContext::ExchangeLocalEstimate,
         );
+        engine_real.objetivo_paciente = exec.load().usa_objetivo_paciente();
 
         // ── F5.1: ENVOLVENTE KELLY BAYESIANA ───────────────────────────────────
         // El leverage YA NO sale de hardcodes (10/5): emerge del posterior del
@@ -8112,6 +8136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // reinicio borraba el posterior del edge (bootstrap perpetuo).
         let mut cierres = Arc::new(CierresContados::default());
         let mut revision_objetivos_ms = 0;
+        let (mut consulta_objetivo_ms, mut turno_objetivo) = (0, 0);
         if restore_kelly_envelope(&mut risk_envelope, Arc::make_mut(&mut cierres)) {
             telemetry_server::telemetry_log!(
                 "🧬 [KELLY] Envolvente restaurada de disco: n={:.0} trades (α={:.1}/β={:.1}), avg_win=${:.4}, avg_loss=${:.4} — sin bootstrap (HOST-005)",
@@ -9369,8 +9394,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && cierres.en_curso.iter().any(|e| e.objetivo_paciente.is_some())
                     {
                         revision_objetivos_ms = ahora.saturating_add(1_000);
-                        let registro = oms_session.snapshot_token().executor().registry();
+                        let sesion = oms_session.snapshot_token();
+                        let registro = sesion.executor().registry();
                         Arc::make_mut(&mut cierres).revisar_objetivos(&registro);
+                        if ahora >= consulta_objetivo_ms {
+                            consulta_objetivo_ms = ahora.saturating_add(30_000);
+                            if let Some((simbolo, id)) = cierres.objetivo_ausente(&registro, &mut turno_objetivo) {
+                                let ejecutor = Arc::clone(sesion.executor());
+                                rt_handle.spawn(async move {
+                                    let _ = ejecutor.resolve_via_rest(&simbolo, &id).await;
+                                });
+                            }
+                        }
                     }
                     let acaban = cierres.en_curso.iter().any(|e| e.acabada(ahora));
                     if acaban {
@@ -9612,6 +9647,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                         };
+                        engine_real.objetivo_paciente = new_exec_arc.usa_objetivo_paciente();
                         // CAPITAL-UNICO V3 (P1.2): era nueva del puente ANTES de
                         // encolar el refresco del OMS y de crear el streamer de
                         // mainnet. Desde aquí el puente veta las entradas (bandera
@@ -10734,7 +10770,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                         // D-125: Resiliencia OCO con 3 retries y cierre de emergencia si falla
                                         // Con la guarda activa sólo esperamos si todavía no se ve el lado.
-                                        let revisar_alta = control_alta.reponer && !entry_executor.usa_objetivo_paciente();
+                                        let paciente = entry_executor.usa_objetivo_paciente();
+                                        let revisar_alta = control_alta.reponer && !paciente;
+                                        let preparar_par = |intento| {
+                                            let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+                                            let id = format!("CONT_oco_{micros}_{intento}");
+                                            execution_engine::trade_accounting::anticipar_par(
+                                                &arena_clone.coins[reservation.coin_id].positions, &parsed_sym_str,
+                                                final_is_long, (reservation.slot, reservation.generation), &id, paciente,
+                                            );
+                                            id
+                                        };
+                                        // La parada anterior ya cubre esta compra durante la espera.
+                                        let mut base_previa = paciente.then(|| preparar_par(1));
                                         if !revisar_alta {
                                             tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
                                         }
@@ -10848,8 +10896,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     parsed_sym_str, qty_bracket, qty_intent, retry
                                                 );
                                             }
-                                            let base_id = format!("CONT_oco_{}_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros(), retry);
+                                            let base_id = base_previa.clone().unwrap_or_else(|| preparar_par(retry));
                                             let proteccion = if let Some(precio) = marca {
+                                                base_previa = Some(base_id.clone());
                                                 let stop = entry_executor.place_algo_leg(
                                                     &parsed_sym_str, final_is_long, "STOP_MARKET", qty_bracket, precio,
                                                     dyn_step_size, dyn_tick_size, &format!("{base_id}_SL"), true, false,
@@ -12872,6 +12921,55 @@ mod tests {
         data_ingest::cola_ws::MensajeWs { datos, recibido }
     }
 
+    #[test]
+    fn la_meta_paciente_espera_pero_el_stop_sigue_cerrando() {
+        let _universo = universe_guard();
+        quantum_arena::symbols::update_dynamic_universe(vec!["BTCUSDT".into()]);
+        let genoma = quantum_arena::SuperGenotype::new_baseline(0.0002, 0.0005);
+        for (paciente, precio, cierra) in [
+            (false, 101.1, true),
+            (true, 101.1, false),
+            (true, 98.5, true),
+        ] {
+            let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
+            let mut motor = god_engine_core::GodEngineCore::new_auxiliar(arena.clone());
+            motor.objetivo_paciente = paciente;
+            let posicion = &arena.coins[0].positions.slot_2;
+            assert!(posicion.open_with_horizon(
+                true,
+                100.0,
+                1.0,
+                10.0,
+                1000,
+                101.0,
+                99.0,
+                quantum_arena::position::PositionHorizon::Continuous
+            ));
+            posicion.exchange_confirmed.store(true, Ordering::Relaxed);
+            arena.used_margin.store(10.0, Ordering::Relaxed);
+            let salida = motor.process_event_multi(
+                0,
+                true,
+                false,
+                false,
+                precio,
+                1.0,
+                precio - 0.01,
+                precio + 0.01,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                1001,
+                true,
+                &[0.0; 54],
+                false,
+            );
+            assert_eq!(salida.closed_order.is_some(), cierra);
+            assert_eq!(posicion.is_open(), !cierra);
+        }
+    }
+
     // Sin guardar el siguiente mensaje se pierde el 42. Sin procesar el 41 se pierde el cierre.
     #[test]
     fn rafaga_solo_decide_con_el_ultimo_y_conserva_el_stop_intermedio() {
@@ -13292,14 +13390,18 @@ mod tests {
     }
 
     #[test]
-    fn un_objetivo_del_que_nadie_sabe_el_final_cuenta_a_la_semana() {
+    fn un_objetivo_abierto_una_semana_sigue_siendo_una_sola_operacion() {
         const DIA: u64 = 86_400_000;
         let mut o = CierresContados::default();
         let mut c = ejecucion(7, 1, 1);
         c.objetivo_paciente = Some("wdTP_GTX_7".into());
-        o.suma(&c, Some(0.4), 0);
-        assert!(o.acabadas(7 * DIA - 1).is_empty());
-        assert_eq!(o.acabadas(7 * DIA), [(0.4, false)]);
+        assert!(o.apunta(&c, Some(2.0), 1));
+        assert!(o.acabadas(8 * DIA).is_empty());
+        c.id_operacion = 2;
+        c.ts_ms = 8 * DIA;
+        c.orden_llena = true;
+        assert!(o.apunta(&c, Some(-3.0), c.ts_ms));
+        assert_eq!(o.acabadas(c.ts_ms), [(-1.0, false)]);
     }
 
     #[test]
@@ -13309,7 +13411,14 @@ mod tests {
         c.objetivo_paciente = Some("wdTP_GTX_7".into());
         c.qty = 0.5;
         o.suma(&c, Some(0.4), 1);
+        let mut o: CierresContados =
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
         let registro = execution_engine::order_registry::OrderRegistry::new();
+        let mut turno = 0;
+        assert_eq!(
+            o.objetivo_ausente(&registro, &mut turno),
+            Some((c.symbol.clone(), "wdTP_GTX_7".into()))
+        );
         registro.apply_ack(
             &execution_engine::OrderAck {
                 client_order_id: "wdTP_GTX_7".into(),
@@ -13322,7 +13431,8 @@ mod tests {
             2,
         );
         o.revisar_objetivos(&registro);
-        assert!(o.acabadas(2).is_empty()); // Falta un trozo en la cola del host.
+        assert!(o.objetivo_ausente(&registro, &mut turno).is_none());
+        assert!(o.acabadas(8 * 86_400_000).is_empty()); // Aún falta un trozo.
         c.qty = 0.25;
         c.id_operacion = 2;
         o.suma(&c, Some(0.1), 3);
@@ -14772,6 +14882,20 @@ mod tests {
         assert_eq!(registro["comision_usdt"], 0.1);
         assert_eq!(registro["tau_ms"].as_u64(), Some(30_000));
         assert_ne!(registro["tau_ms"].as_u64(), Some(90_000));
+    }
+
+    #[test]
+    fn compactar_conserva_el_par_antiguo_del_lado_abierto() {
+        let carpeta = DirectorioCertificado::nuevo("compactar-pares");
+        let ruta = carpeta.raiz.join("diario");
+        let fila = |n| format!(r#"{{"ts":{n},"sym":"X","long":true,"oco":"CONT_oco_{n}"}}"#);
+        let diario = (1..=501).map(fila).collect::<Vec<_>>().join("\n");
+        std::fs::write(&ruta, diario).unwrap();
+        compact_position_journal(ruta.to_str().unwrap(), &[("X", true)].into());
+        let queda = std::fs::read_to_string(&ruta).unwrap();
+        assert_eq!(queda.lines().next(), Some(fila(1).as_str()));
+        compact_position_journal(ruta.to_str().unwrap(), &Default::default());
+        assert_eq!(std::fs::read_to_string(ruta).unwrap().lines().count(), 500);
     }
 
     /// PARCHE r1, prueba (a): N escrituras por el canal llegan TODAS y en

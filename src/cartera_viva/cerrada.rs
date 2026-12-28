@@ -158,6 +158,7 @@ pub(super) fn meta(f: Filtro, hay: f64, toca: f64, precio: f64, abre: bool, orde
 #[derive(Default)]
 pub(super) struct Memoria {
     velas: Mapa<Velas>,
+    han_vuelto: BTreeSet<String>,
     /// Lo que valía cada uno en cada minuto que se ha mirado, del más viejo al último.
     vistos: Vec<(u64, Mapa<f64>)>,
     /// Con la bolsa abierta, los dos últimos días de cada uno y de su acción.
@@ -784,27 +785,29 @@ pub(super) async fn calcular(
     cuenta: &Cuenta,
     memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
-    let mut o = Objetivo {
-        ultima,
-        bolsa: true,
-        ..Default::default()
-    };
     let fin = ultima + HORA_MS;
     let cerrada = regla::cerrada(fin);
     if !cerrada {
         memoria.vistos.clear();
         if ajustes.semana.is_none() {
             *memoria = Memoria::default();
-            return Ok(o);
+            if let Some(c) = b.canal() {
+                c.escucha_a(&[]);
+            }
+            return Ok(Objetivo {
+                ultima,
+                bolsa: true,
+                ..Default::default()
+            });
         }
     }
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
     let nombres = que_cotizan(&info)?;
     // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
-    let han_vuelto: BTreeSet<_> = (suyos()?)
+    memoria.han_vuelto = (suyos()?)
         .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
-        .filter_map(|v| v["symbol"].as_str())
+        .filter_map(|v| v["symbol"].as_str().map(str::to_owned))
         .collect();
     let velas = &mut memoria.velas;
     velas.retain(|s, _| nombres.contains(&s.as_str()));
@@ -833,12 +836,7 @@ pub(super) async fn calcular(
         }
     }
     // Una hora antes de que vuelva la bolsa ya se tiene casi todo, que al arrancar tarda minutos
-    let asia = cerrada
-        && ajustes.semana.is_some()
-        && ajustes
-            .aperturas
-            .as_ref()
-            .is_some_and(|a| a.antiguas(fin, fin + HORA_MS - 1).next().is_some());
+    let asia = mira_asia(ajustes, fin);
     if asia || ajustes.semana.is_some() && !(cerrada && regla::cerrada(fin + HORA_MS)) {
         let sigue = || corte_cada(HORA_MS, b.ahora()) == ultima;
         memoria.minutero.a_ritmo(ajustes.cada_semana);
@@ -848,6 +846,34 @@ pub(super) async fn calcular(
         canal.escucha_a(if cerrada && !asia { &[] } else { &nombres });
     }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
+    let vivo = seleccion(ultima, ajustes, cuenta, reglas, memoria, &libros);
+    let mirada = Mirada::pide(b, !cerrada || asia).await?;
+    repartir(vivo?, ultima, &mirada, b.ahora(), cuenta, reglas, memoria)
+}
+
+pub(super) fn mira_asia(ajustes: &Ajustes, fin: u64) -> bool {
+    regla::cerrada(fin)
+        && ajustes.semana.is_some()
+        && ajustes
+            .aperturas
+            .as_ref()
+            .is_some_and(|a| a.antiguas(fin, fin + HORA_MS - 1).next().is_some())
+}
+
+pub(super) fn seleccion(
+    ultima: u64,
+    ajustes: &Ajustes,
+    cuenta: &Cuenta,
+    reglas: &Mapa<Reglas>,
+    memoria: &Memoria,
+    libros: &Mapa<Cotizacion>,
+) -> Resultado<Vivo> {
+    let fin = ultima + HORA_MS;
+    let cerrada = regla::cerrada(fin);
+    let asia = mira_asia(ajustes, fin);
+    if !cerrada && ajustes.semana.is_none() {
+        return Err("sin modelo de semana".into());
+    }
     let velas: Vec<_> = (memoria.velas.iter())
         .filter(|(_, v)| v.ultima == ultima)
         .collect();
@@ -863,7 +889,7 @@ pub(super) async fn calcular(
                 // Al que ya se lleva no se le echa una hora entera porque en este momento no se vea bien su libro
                 se_opera: cotiza
                     && !ajustes.quita.contains(*s)
-                    && !(cerrada && han_vuelto.contains(s.as_str()))
+                    && !(cerrada && memoria.han_vuelto.contains(s.as_str()))
                     && (cuenta.posiciones.contains_key(*s)
                         || libros.get(*s).is_some_and(|l| l.creible(real))),
             }
@@ -873,9 +899,7 @@ pub(super) async fn calcular(
         (false, Some(sabe)) => bolsa_abierta::dia(&series).map(|d| Regla::Abierta(d, sabe.clone())),
         _ => regla::foto(&series, ultima).map(Regla::Cerrada),
     };
-    let mirada = Mirada::pide(b, !cerrada || asia).await?;
-    let ahora = b.ahora();
-    let vivo = Vivo {
+    Ok(Vivo {
         regla: regla.ok_or("contratos insuficientes")?,
         asia: if asia {
             Some(bolsa_abierta::dia(&series).ok_or("sin día de Asia")?)
@@ -884,15 +908,32 @@ pub(super) async fn calcular(
         },
         ajustes: ajustes.clone(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
-        mirado: ahora,
+        mirado: 0,
         #[cfg(test)]
         notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
+    })
+}
+
+pub(super) fn repartir(
+    mut vivo: Vivo,
+    ultima: u64,
+    mirada: &Mirada,
+    ahora: u64,
+    cuenta: &Cuenta,
+    reglas: &Mapa<Reglas>,
+    memoria: &mut Memoria,
+) -> Resultado<Objetivo> {
+    vivo.mirado = ahora;
+    let mut o = Objetivo {
+        ultima,
+        bolsa: true,
+        ..Default::default()
     };
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
-    } = vivo.pesos(&mirada, ahora, cuenta, reglas, memoria)?;
-    o.delante = !cerrada && ajustes.delante;
+    } = vivo.pesos(mirada, ahora, cuenta, reglas, memoria)?;
+    o.delante = vivo.abierta() && vivo.ajustes.delante;
     // Sin banda: de eso se encarga ORDEN
     o.costes = o.pesos.keys().map(|s| (s.clone(), 0.0)).collect();
     for (i, salto) in match &vivo.regla {
