@@ -1022,6 +1022,26 @@ fn distingue_el_parcial_de_un_aumento_manual_en_el_mismo_contrato() {
     }
 }
 
+/// La cuenta puede llegar de antes del último llenado. Rojo quitando `confirma` de `reconocer`.
+#[test]
+fn una_foto_atrasada_no_hace_ajeno_lo_recien_llenado() {
+    let (_, mut m) = dos_motores(Some(14.));
+    oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+    m.respuesta(&p, acuse(&p, "FILLED", 100., 0.2, 0.2), 1);
+    m.resueltas.clear();
+    // Primero la de antes, luego la buena, y al final otra vez la buena con algo comprado a mano.
+    for (t, q, propia) in [
+        (1, 0., true),
+        (2, 0.2, true),
+        (3, 0.2, true),
+        (4, 0.21, false),
+    ] {
+        decidir_en(&mut m, T + t, &cuenta(q, 50.), &[(S, 0.2)]);
+        assert_eq!(oido::abre(&m.comun).permitida(S), propia, "foto {t}");
+    }
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {

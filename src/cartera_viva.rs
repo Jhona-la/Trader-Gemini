@@ -1485,7 +1485,7 @@ async fn recibir<B: Bolsa>(
 }
 
 impl Registro {
-    fn reconocer(&mut self, c: &Cuenta, comun: &mut Comun) {
+    fn reconocer(&mut self, c: &Cuenta, comun: &mut Comun, ronda: Option<&Ronda>) {
         let Some(lista) = &mut comun.empresas else {
             return;
         };
@@ -1506,14 +1506,15 @@ impl Registro {
             return;
         }
         d.autorizadas.retain(|s, tope| {
-            if self.pendientes.values().any(|otro| otro == s) {
+            let q = c.posiciones.get(s).copied().unwrap_or(0.0);
+            // Una foto de antes del último llenado no la baja: la siguiente parecería de otro, y para siempre.
+            if self.pendientes.values().any(|otro| otro == s)
+                || !ronda.is_some_and(|r| r.confirma(s, q))
+            {
                 return true;
             }
-            if let Some(q) = c.posiciones.get(s) {
-                *tope = *q;
-                return true;
-            }
-            false
+            *tope = q;
+            q != 0.0
         });
     }
 
@@ -2007,11 +2008,17 @@ impl Ronda {
         c.posiciones
             .keys()
             .all(|s| self.nombres.binary_search(s).is_ok() || self.retiradas.contains(s))
-            && self.nombres.iter().enumerate().all(|(i, s)| {
+            && self.nombres.iter().all(|s| {
                 (pendientes.values().chain(resueltas.values())).any(|p| p == s)
-                    || (self.mesa.posicion(i) - c.posiciones.get(s).copied().unwrap_or(0.0)).abs()
-                        < self.filtros[i].limite.step_size * 1e-3
+                    || self.confirma(s, c.posiciones.get(s).copied().unwrap_or(0.0))
             })
+    }
+
+    /// ¿Lleva la mesa en este contrato lo mismo que dice la cuenta?
+    fn confirma(&self, s: &String, q: f64) -> bool {
+        self.nombres.binary_search(s).is_ok_and(|i| {
+            (self.mesa.posicion(i) - q).abs() < self.filtros[i].limite.step_size * 1e-3
+        })
     }
 
     fn segundo(
@@ -4502,7 +4509,7 @@ impl Motor {
             let mut comun = oido::abre(&self.comun);
             let limitada = comun.tope.is_some();
             if let Some(c) = cuenta {
-                self.registro.reconocer(c, &mut comun);
+                self.registro.reconocer(c, &mut comun, self.ronda.as_ref());
             }
             if let Some(parte) = comun.fotos.get_mut(self.indice) {
                 let conocida = confiable && self.seguimiento.values().all(|v| v.esperado.is_some());
