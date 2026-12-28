@@ -317,8 +317,10 @@ fn cuanto(dados: &[(Manera, Dado)], cumple: f64, cuentas: &[[f64; 2]]) -> Result
 /// Lo que hizo el programa en un cierre, una de las veces que estuvo en marcha.
 struct DeVerdad {
     corrida: Corrida,
-    /// Lo que ganó, en partes de la cuenta.
+    /// Lo que ganó, en partes de la cuenta. Sin la financiación.
     gana: f64,
+    /// Lo que cobró por tener la posición abierta, o pagó, si va con menos. Sin los pagos del cierre no se sabe.
+    pagos: Option<f64>,
     /// La huella de lo aprendido que llevaba. Sin nada, iba con la fórmula.
     huella: Option<String>,
 }
@@ -414,6 +416,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                     de,
                     DeVerdad {
                         gana: 0.0,
+                        pagos: cierre.pagos().map(|_| 0.0),
                         huella: m.huella.clone(),
                         corrida: Corrida {
                             cuenta,
@@ -435,6 +438,22 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                 gana -= numero(&e["cantidad"])? * numero(&e["precio"])? + numero(&e["comision"])?;
             }
             suyo.gana += gana / suyo.corrida.cuenta;
+            // Los pagos no los apunta: salen de lo que llevaba en el borde del tramo que le quede más cerca a cada uno
+            for (moneda, pagos) in cierre.pagos().into_iter().flatten() {
+                for (ms, parte) in pagos.iter().map(|(ms, x)| (cierre.empieza + ms, x)) {
+                    if !(desde..hasta).contains(&ms) {
+                        continue;
+                    }
+                    let (llevaba, cual) = match ms - desde <= hasta - ms {
+                        true => (&tenia, 0),
+                        false => (&hechos["posiciones_fin"], 1),
+                    };
+                    if let (Some(q), Some(suma)) = (llevaba.get(moneda), &mut suyo.pagos) {
+                        let vale = numero(q)? * numero(&v["precios"][moneda][cual])?;
+                        *suma -= vale * parte / suyo.corrida.cuenta;
+                    }
+                }
+            }
             suyo.corrida.hasta = hasta.min(cierre.vuelve);
             let suyos = v["precios"].as_object().into_iter().flatten();
             suyo.corrida.contratos.extend(suyos.map(|(s, _)| s.clone()));
@@ -496,7 +515,8 @@ fn compara(
         return Ok(None);
     };
     let (mut gana, mut debia, mut mismo) = (1.0, 1.0, true);
-    let mut sin_pagos = None;
+    // Lo que ganó y lo que tenía que haber ganado, sin contar la financiación en ninguno de los dos
+    let mut sin_pagos: Option<[f64; 2]> = None;
     for h in &hizo {
         let suyo = (sabia.iter().rev())
             .find(|r| fs::read(r).is_ok_and(|b| Some(sha256_hex(&b)) == h.huella));
@@ -508,23 +528,27 @@ fn compara(
         // Si no está aquí lo que llevaba, con lo que se sabía
         mismo &= h.huella.is_none() || suyo.is_some();
         let con = (otro.as_ref().or(visto)).ok_or("no se sabe con qué operó")?;
-        gana *= 1.0 + h.gana;
         let camino = con.como_el_programa(&h.corrida)?;
+        // Los dos, con lo mismo
+        gana *= 1.0 + h.gana + camino.pagos.and(h.pagos).unwrap_or(0.0);
         debia *= 1.0 + camino.gana;
         if cuenta && camino.pagos.is_some() {
-            *sin_pagos.get_or_insert(1.0) *=
-                1.0 + con.como_el_programa_con(&h.corrida, false)?.gana;
+            let sin = con.como_el_programa_con(&h.corrida, false)?.gana;
+            let [suyo, simulado] = sin_pagos.get_or_insert([1.0; 2]);
+            *suyo *= 1.0 + h.gana;
+            *simulado *= 1.0 + sin;
         }
     }
     let (gana, debia) = (gana - 1.0, debia - 1.0);
     if cuenta {
-        let guarda = |que, x: f64| {
-            let linea = format!("verdad {gana:.6} {x:.6}\n");
+        let guarda = |que, [gana, debia]: [f64; 2]| {
+            let linea = format!("verdad {gana:.6} {debia:.6}\n");
             write_atomic(&c.de(que, dia, "txt"), linea.as_bytes())
         };
-        guarda("verdad", sin_pagos.map_or(debia, |x| x - 1.0))?;
+        let con = [gana, debia];
+        guarda("verdad", sin_pagos.map_or(con, |x| x.map(|x| x - 1.0)))?;
         if sin_pagos.is_some() {
-            guarda("verdad_pagos", debia)?;
+            guarda("verdad_pagos", con)?;
         }
     }
     let dice = format!(
@@ -1105,6 +1129,23 @@ mod pruebas {
         assert!(c.contratos.iter().eq(["AAA", "CCC"]));
         assert!((otro.gana - 1.0 / 2000.0).abs() < 1e-12 && otro.huella.as_deref() == Some("abc"));
         assert_eq!((otro.corrida.cuenta, otro.corrida.veces), (2000.0, 7.0));
+        // Sin los pagos del cierre no se dice que fueran cero
+        assert_eq!([uno.pagos, otro.pagos], [None; 2]);
+        // A la hora de cerrar AAA lleva dos a 101; al minuto 235 ya no los lleva. BBB vende uno, y en el 355 lo lleva a 49
+        let a_la = |m: u64| minuto(m) - CIERRA;
+        let pagos = json!({"AAA": [[a_la(180), 0.001], [a_la(235), 0.5]], "AAAUSDT": (0..13).map(|k| json!([k * 4 * HORA_MS, 0.7])).collect::<Vec<_>>(),
+            "BBB": [[a_la(305), 0.5], [a_la(355), 0.002], [a_la(360), 0.5]]});
+        let mut paga = vacio();
+        paga.lee_pagos(pagos.to_string().as_bytes()).unwrap();
+        let con: Vec<_> = lo_que_hizo(&carpeta, &paga).unwrap();
+        for (con, sin, paga) in [
+            (&con[0], uno, -2.0 * 101.0 * 0.001 / 1000.0),
+            (&con[1], otro, 49.0 * 0.002 / 2000.0),
+        ] {
+            assert_eq!(con.gana, sin.gana);
+            let dice = con.pagos.unwrap();
+            assert!((dice - paga).abs() < 1e-15, "{dice} {paga}");
+        }
         assert_eq!(
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))

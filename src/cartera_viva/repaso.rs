@@ -420,6 +420,11 @@ impl Cierre {
         Ok(())
     }
 
+    /// Los pagos de cada contrato: a los cuántos milisegundos de cerrar la bolsa, y qué parte de lo que vale paga el que compró.
+    pub fn pagos(&self) -> Option<&Mapa<Vec<(u64, f64)>>> {
+        self.pagos.as_ref()
+    }
+
     pub fn nombres(&self) -> impl Iterator<Item = &str> {
         self.contratos.iter().map(|c| c.nombre.as_str())
     }
