@@ -2927,7 +2927,8 @@ mod pruebas {
             en_uno: Some(1.12),
             ..con_regla(json!({"parte": [0, 60, 60], "suelta": 0.2}))
         };
-        for (lote, trozo) in [(0.01, 12.0), (0.25, 50.0)] {
+        // Cada contrato vale unos 400 dólares: un trozo de 12 son tres lotes de los pequeños, y de los grandes, dos es lo menos
+        for (lote, lotes) in [(0.01, 3.0), (0.25, 2.0)] {
             let (o, mirada, ahora, mut memoria, mut reglas) = al_minuto(&ajustes).await;
             let (s, v) = (nombre(3), o.vivo.as_ref().unwrap());
             let precio = mirada.precios[&s];
@@ -2943,7 +2944,8 @@ mod pruebas {
                 let orden = cerrada::minima(14_000.0, v.orden(1_000.0));
                 let va = cerrada::meta(f, lleva, toca, precio, true, orden);
                 assert!(va > lleva, "{lote}: se queda en {lleva}");
-                assert!(va > -1e-9 || ((va - lleva) * precio - trozo).abs() < 0.02 * precio);
+                let van = (va - lleva) / lote;
+                assert!(va > -1e-9 || (van - lotes).abs() < 1e-6, "{lote}: {van}");
                 (lleva, veces) = (va, veces + 1);
             }
             assert!(veces > 4, "{lote}: {veces}");
