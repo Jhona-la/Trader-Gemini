@@ -2472,6 +2472,34 @@ mod pruebas {
         }
     }
 
+    /// Con cada segundo, con cada minuto y sin decir el ritmo la bolsa oye también su cuenta. Las monedas, sólo con cada segundo.
+    #[test]
+    fn lo_que_oye_cada_motor_segun_el_ritmo() {
+        let de_semana = sabe();
+        let con = |cada_semana, cada_precio, semana: bool| {
+            que_oye(&Configuracion {
+                bolsa: true,
+                semana: semana.then_some(&de_semana),
+                en_uno: Some(1.12),
+                cada_semana,
+                cada_precio,
+                ..Default::default()
+            })
+        };
+        for (cada, oye) in [
+            (None, (Some(false), false)),
+            (Some(60), (Some(false), false)),
+            (Some(1), (Some(false), true)),
+            (Some(5), (Some(true), false)),
+            (Some(30), (None, false)),
+        ] {
+            assert_eq!(con(cada, false, true), oye, "{cada:?}");
+            assert_eq!(con(cada, false, false), (None, false), "{cada:?}");
+        }
+        assert_eq!(con(Some(30), true, true), (Some(true), false));
+        assert_eq!(con(None, true, true), (Some(false), false));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn minuto_con_red_de_230_y_un_mudo() {
         let feria = Feria::nueva(T);
