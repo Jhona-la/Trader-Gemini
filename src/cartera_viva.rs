@@ -1507,9 +1507,10 @@ impl Registro {
         }
         d.autorizadas.retain(|s, tope| {
             let q = c.posiciones.get(s).copied().unwrap_or(0.0);
-            // Una foto de antes del último llenado no la baja: la siguiente parecería de otro, y para siempre.
+            // Una foto de antes del último llenado no la baja: la siguiente parecería de otro, y para siempre. El que ya
+            // no está en la ronda no espera nada, y la cuenta que llega entre ronda y ronda se ha vuelto a leer.
             if self.pendientes.values().any(|otro| otro == s)
-                || !ronda.is_some_and(|r| r.confirma(s, q))
+                || ronda.is_some_and(|r| r.nombres.binary_search(s).is_ok() && !r.confirma(s, q))
             {
                 return true;
             }

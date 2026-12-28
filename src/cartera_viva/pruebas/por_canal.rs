@@ -1042,6 +1042,33 @@ fn una_foto_atrasada_no_hace_ajeno_lo_recien_llenado() {
     }
 }
 
+/// Lo cerrado sin una foto que lo diga (con el proceso caído, o al cambiar de ronda) no deja permiso para que lo de otro
+/// parezca nuestro. Rojo guardando el tope del que ya no está en la ronda.
+#[test]
+fn lo_que_ya_no_esta_en_la_ronda_no_deja_permiso() {
+    for con_ronda in [true, false] {
+        let (_, mut m) = dos_motores(Some(14.));
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true), ("X".into(), true)]));
+        if con_ronda {
+            decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]);
+        }
+        let d = &mut m.registro.diario;
+        d.autorizadas = Mapa::from([("X".into(), 0.2)]);
+        let mut c = cuenta(0., 50.);
+        for (q, propia) in [(0., true), (0.2, false)] {
+            c.posiciones.insert("X".into(), q);
+            c.posiciones.retain(|_, q| *q != 0.);
+            let mut comun = oido::abre(&m.comun);
+            m.registro.reconocer(&c, &mut comun, m.ronda.as_ref());
+            assert_eq!(
+                comun.permitida("X"),
+                propia,
+                "con ronda {con_ronda}, lleva {q}"
+            );
+        }
+    }
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
