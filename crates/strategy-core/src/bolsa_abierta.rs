@@ -47,7 +47,7 @@ const REVUELTO: usize = 120;
 /// básicos más.
 pub const GANA: [f64; 2] = [2.0, 10.0];
 /// Lo que tiene que faltar de lo suyo, en partes de ello, para completar el que se llenó a medias.
-const A_MEDIAS: f64 = 0.25;
+pub const A_MEDIAS: f64 = 0.25;
 /// Lo que se aguanta uno que ya no promete nada, en milisegundos.
 pub const AGUANTA_MS: u64 = 60 * MINUTO_MS;
 /// El que en una hora se ha movido más de tantas veces lo suyo no se abre durante estos minutos: es una noticia, y el contrato
@@ -825,7 +825,7 @@ impl Dia {
                 Nota::Puntos(x) | Nota::Sitio(x, _) if hay != 0.0 => {
                     let a_favor = x * hay.signum();
                     if a_favor >= -reparto.contra && !(viejos[c.i] && a_favor < 0.0) {
-                        let gana = GANA[0] * a_favor.max(0.0) + reparto.gana;
+                        let gana = reparto.por_nota * a_favor.max(0.0) + reparto.gana;
                         salida[c.i] = Quiero {
                             peso: hay,
                             gana: if reparto.gana > 0.0 { gana * 1e-4 } else { 0.0 },
@@ -833,7 +833,7 @@ impl Dia {
                     }
                     let suyo = reparto.tope(c);
                     let falta = suyo - hay.abs();
-                    if entra(c) && a_favor > ENTRA && falta >= A_MEDIAS * suyo {
+                    if entra(c) && a_favor > ENTRA && falta >= reparto.a_medias * suyo {
                         entran.push((primero(c), hay.signum() * falta, c));
                     }
                 }
@@ -1144,6 +1144,8 @@ mod pruebas {
         suyo: DE_SU_DINERO,
         contra: ENTRA,
         gana: GANA[1],
+        por_nota: GANA[0],
+        a_medias: A_MEDIAS,
         inclina: DE_GOLPE,
         familias: Vec::new(),
     };

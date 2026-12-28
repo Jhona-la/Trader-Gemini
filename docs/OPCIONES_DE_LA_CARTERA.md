@@ -84,16 +84,21 @@ archivo cada noche tenga que seguir haciéndolo.
 | Campo | Qué es | Si no se dice | Valores que admite |
 |---|---|---|---|
 | desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
+| veces | Lo que se pone entre todos, en veces la cuenta. Nunca más que lo que digan las opciones | Lo de las opciones | De 1 a 20 |
+| en_uno | Lo más que se pone en un contrato, en partes de la cuenta. Lo que ya se lleva no se recorta al pasar a una regla con menos, y lo mismo con `pierde` y `dolares` | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 2 |
+| pierde | La parte de la cuenta que se puede llevar su peor salto | TG_CARTERA_BOLSA_PIERDE | De 0,01 a 0,5 |
 | dolares | Lo más que se pone en un contrato, en dólares | Sin tope | 10 o más |
 | suyo | De lo que se negocia de un contrato al día, la parte que se lleva como mucho | 0,002 | De 0,0005 a 0,05 |
 | parte | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
-| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere | Entero | 0, o de 1 a 20 con `parte` |
+| suelta | Cuántas de esas partes se sueltan en cada decisión de lo que ya no se quiere. Cada trozo es de diez dólares o de dos lotes como poco | Entero | 0, o de 0,2 a 20 con `parte` |
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
 | antes | Minutos antes de que abra Nueva York en que ya no se entra | 30 | De 30 a 570 |
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
-| gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
+| completa | Lo que tiene que faltarle a uno para completarlo, en partes de su tope | 0,25 | De 0,02 a 0,9 |
+| gana | Lo que se lleva espera a venderse a estos puntos básicos más `por_nota` veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 1.000 |
+| por_nota | Cuántas veces la nota se le suma a `gana` | 2 | De 0 a 10 |
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 | lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
 | cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |

@@ -2590,6 +2590,62 @@ mod pruebas {
         }
     }
 
+    /// El tres hay que comprarlo. El caso que debe fallar: que con más dinero se siga poniendo lo que dicen las opciones, o que se
+    /// ponga entre todos más de lo que dicen.
+    #[tokio::test]
+    async fn cada_escalon_dice_cuanto_se_pone_y_a_cuanto_se_vende() {
+        use strategy_core::bolsa_cerrada::QUITA;
+        // Con mil dólares en la cuenta y llevando eso del tres, los que quiere y a cuántos puntos básicos los vende
+        let quiere = async |regla: Value, hay: f64| {
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con_regla(regla)).await;
+            let s = nombre(3);
+            let c = con_uno(1_000.0, &s, hay, &mirada);
+            memoria.desde = Mapa::from([(s.clone(), (true, ahora - MINUTO_MS))]);
+            let v = o.vivo.as_ref().unwrap();
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap();
+            let gana = q.gana.get(&s).map_or(0.0, |x| x * 1e4);
+            (q.pesos[&s].0 * 7_000.0, gana)
+        };
+        let casi = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // Lo que se puede llevar su peor salto, y lo más que se pone en él. Lo que no se dice, lo de las opciones
+        let siempre = quiere(json!({}), 0.0).await.0;
+        assert!(siempre > 100.0 && siempre < 560.0, "{siempre}");
+        for (regla, pone) in [
+            (json!({"pierde": QUITA}), siempre),
+            (json!({"pierde": QUITA / 2.0}), siempre / 2.0),
+            (json!({"pierde": 0.5}), 560.0),
+            (json!({"pierde": 0.5, "en_uno": 0.2}), 200.0),
+            (json!({"pierde": 0.5, "en_uno": 1.2, "dolares": 700}), 700.0),
+            (json!({"veces": 20}), siempre),
+            // Uno solo se inclina: con menos entre todos no le queda sitio
+            (json!({"veces": siempre / 300.0 - 0.1}), 0.0),
+            (json!({"veces": siempre / 300.0 + 0.1}), siempre),
+        ] {
+            let hay = quiere(regla.clone(), 0.0).await.0;
+            assert!(casi(hay, pone), "{regla}: {hay} {pone}");
+        }
+        // Le falta un cuarenta por ciento
+        for (completa, pone) in [(0.3, 1_000.0), (0.5, 600.0)] {
+            let regla = json!({"pierde": 0.5, "en_uno": 1, "completa": completa});
+            let hay = quiere(regla, 600.0).await.0;
+            assert!(casi(hay, pone), "{completa}: {hay}");
+        }
+        // Lo fijo, y tantas veces la nota
+        let vende = async |veces: Value| {
+            quiere(json!({"gana": 30, "por_nota": veces}), siempre)
+                .await
+                .1
+        };
+        let nota = (vende(json!(2)).await - 30.0) / 2.0;
+        assert!(nota > 6.0 && casi(vende(json!(0)).await, 30.0), "{nota}");
+        assert!(casi(vende(json!(5)).await, 30.0 + 5.0 * nota));
+        assert!(casi(
+            quiere(json!({"gana": 30}), siempre).await.1,
+            30.0 + 2.0 * nota
+        ));
+    }
+
     /// El caso que debe fallar: que lo vendido haga sitio a lo comprado, o que se suelte lo que ya había. Si todo salta a la vez, lo
     /// que gana se cierra enseguida a su precio y deja de tapar lo demás.
     #[tokio::test]
@@ -2844,6 +2900,40 @@ mod pruebas {
                     lleva = toca;
                 }
             }
+        }
+    }
+
+    /// El caso que debe fallar: un trozo que no llega a la orden más pequeña, o que es un solo lote, no se manda nunca, y lo que ya
+    /// no se quiere se queda dentro.
+    #[tokio::test]
+    async fn entre_semana_un_trozo_siempre_da_para_una_orden() {
+        let ajustes = Ajustes {
+            veces: 14.0,
+            en_uno: Some(1.12),
+            ..con_regla(json!({"parte": [0, 60, 60], "suelta": 0.2}))
+        };
+        // Cada contrato vale unos 400 dólares: un trozo de 12 son tres lotes de los pequeños, y de los grandes, dos es lo menos
+        for (lote, lotes) in [(0.01, 3.0), (0.25, 2.0)] {
+            let (o, mirada, ahora, mut memoria, mut reglas) = al_minuto(&ajustes).await;
+            let (s, v) = (nombre(3), o.vivo.as_ref().unwrap());
+            let precio = mirada.precios[&s];
+            let f = Filtro::new(0.01, lote, 5.0);
+            reglas.get_mut(&s).unwrap().limite = f;
+            // Vendidos, y hay que comprar. Todo, en contratos
+            let mut lleva = -3.0;
+            let mut veces = 0;
+            while lleva < 0.0 {
+                let c = con_uno(1_000.0, &s, lleva * precio, &mirada);
+                let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+                let toca = q.unwrap().pesos[&s].0 * 14_000.0;
+                let orden = cerrada::minima(14_000.0, v.orden(1_000.0));
+                let va = cerrada::meta(f, lleva, toca, precio, true, orden);
+                assert!(va > lleva, "{lote}: se queda en {lleva}");
+                let van = (va - lleva) / lote;
+                assert!(va > -1e-9 || (van - lotes).abs() < 1e-6, "{lote}: {van}");
+                (lleva, veces) = (va, veces + 1);
+            }
+            assert!(veces > 4, "{lote}: {veces}");
         }
     }
 

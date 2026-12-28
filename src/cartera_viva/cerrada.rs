@@ -262,11 +262,13 @@ impl Ajustes {
             veces: self.veces,
             margen: if cuenta < 1_000.0 { 0.15 } else { 0.20 },
             exige: 0.0,
-            en_uno: en_uno.min(manda.dolares / cuenta),
-            quita: self.pierde,
+            en_uno: manda.en_uno.unwrap_or(en_uno).min(manda.dolares / cuenta),
+            quita: manda.pierde.unwrap_or(self.pierde),
             suyo: manda.suyo,
             contra: manda.contra,
             gana: manda.gana,
+            por_nota: manda.por_nota,
+            a_medias: manda.completa,
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -468,7 +470,7 @@ impl Vivo {
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
     pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
         match self.abierta() {
-            true => self.manda.una_vez(cuenta),
+            true => self.manda.orden(cuenta),
             false => self.cierra.orden(cuenta),
         }
     }
@@ -482,7 +484,7 @@ impl Vivo {
     /// Lo que se pone ahora entre todos, en veces la cuenta.
     fn veces(&self) -> f64 {
         match self.abierta() {
-            true => self.ajustes.veces,
+            true => self.manda.veces(self.ajustes.veces),
             false => self.cierra.veces(self.ajustes.veces),
         }
     }
@@ -617,6 +619,10 @@ impl Vivo {
                 _ => 0.0,
             })
             .collect();
+        // Lo que vale un lote de cada uno
+        let lotes: Vec<_> = (self.nombres.iter().zip(&precios))
+            .map(|(s, precio)| reglas.get(s).map_or(0.0, |r| r.limite.step_size * precio))
+            .collect();
         let menor = minima(total, self.orden(capital));
         if let (Some(f), Some(r)) = (&self.ajustes.familias, &mut reparte) {
             let indices: BTreeMap<_, usize> = self.nombres.iter().zip(0..).collect();
@@ -686,8 +692,8 @@ impl Vivo {
                     Some(r) => foto.pesos_por_riesgo(&vistos, &lleva, &llega, r, sabe),
                 };
                 quiero.map(|(mut pesos, orden)| {
-                    for (p, hay) in pesos.iter_mut().zip(&lleva) {
-                        *p = self.cierra.a_trozos(*p, *hay, capital, total);
+                    for ((p, hay), lote) in pesos.iter_mut().zip(&lleva).zip(&lotes) {
+                        *p = self.cierra.a_trozos(*p, *hay, capital, total, *lote);
                     }
                     (pesos, orden)
                 })
@@ -770,8 +776,8 @@ impl Vivo {
                         let quiero =
                             dia.pesos_por_riesgo(&notas, ahora, &lleva, &llega, &viejos, r);
                         quiero.map(|(mut q, orden)| {
-                            for (q, hay) in q.iter_mut().zip(&lleva) {
-                                q.peso = self.manda.a_trozos(q.peso, *hay, capital, total);
+                            for ((q, hay), lote) in q.iter_mut().zip(&lleva).zip(&lotes) {
+                                q.peso = self.manda.a_trozos(q.peso, *hay, capital, total, *lote);
                             }
                             gana = (self.nombres.iter().zip(&q))
                                 .filter(|(_, q)| q.gana > 0.0)
