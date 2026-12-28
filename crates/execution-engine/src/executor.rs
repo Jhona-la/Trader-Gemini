@@ -891,6 +891,34 @@ impl OrderExecutor {
         )
     }
 
+    pub async fn meta_inexistente(&self, simbolo: &str, id: &str) -> bool {
+        let respuesta = self.query_order(simbolo, id).await;
+        self.record_query_resolution(simbolo, id, respuesta.as_ref().map_err(String::as_str));
+        respuesta.is_err_and(|e| error_es_orden_inexistente(&e))
+    }
+
+    pub async fn tratos_meta(&self, simbolo: &str, orden: u64) -> Result<String, String> {
+        exigir_moneda_del_bot(simbolo)?;
+        if !self.usa_objetivo_paciente() || orden == 0 {
+            return Err("Meta inactiva o sin orden".into());
+        }
+        let hora = self.get_synced_timestamp();
+        let cupo = self.check_exit_rate_limits(hora, Tramo::Lectura)?;
+        let consulta = format!("symbol={simbolo}&orderId={orden}&limit=1000&timestamp={hora}");
+        let mut firma = [0; 64];
+        sign_payload_to_buffer(&consulta, &self.api_secret.load(), &mut firma);
+        let firma = std::str::from_utf8(&firma).map_err(|e| e.to_string())?;
+        let base = self.client.get_base_url();
+        let url = format!("{base}/fapi/v1/userTrades?{consulta}&signature={firma}");
+        let (limits, cuerpo) = self
+            .client
+            .get_payload(&url)
+            .await
+            .map_err(|e| cupo.registrar_fallo(&e))?;
+        self.update_limits(&limits);
+        Ok(cuerpo)
+    }
+
     fn record_query_resolution(
         &self,
         symbol: &str,
@@ -4052,7 +4080,6 @@ impl OrderExecutor {
                         && p.position_side == lado_posicion(is_hedge, is_long_close)
                         && (is_hedge || p.solo_reducir)
                         && (p.quantity - final_quantity).abs() < step_size / 2.0
-                        && (p.trigger_price - final_trigger).abs() < tick_size / 2.0
                 });
                 puesta.then_some(()).ok_or(error)
             }
@@ -11706,22 +11733,46 @@ mod tests_lote18 {
     }
 
     #[tokio::test]
+    async fn una_caida_no_es_un_menos_2013() {
+        let (base, _, tarea) = servidor(vec![inexistente(), ambigua()]).await.unwrap();
+        let ex = ejecutor(&base, false);
+        assert!(ex.meta_inexistente("BTCUSDT", "wdTP_GTX_7").await);
+        assert!(!ex.meta_inexistente("BTCUSDT", "wdTP_GTX_7").await);
+        tarea.abort();
+    }
+
+    #[tokio::test]
+    async fn tratos_de_una_meta_tras_un_corte() {
+        let (base, notas, tarea) = servidor(vec![ambigua(), ok("[]")]).await.unwrap();
+        let mut ex = ejecutor(&base, false);
+        ex.objetivo_paciente = false;
+        assert!(ex.tratos_meta("BTCUSDT", 7).await.is_err());
+        ex.objetivo_paciente = true;
+        assert!(ex.tratos_meta("BTCUSDT", 7).await.is_err());
+        assert_eq!(ex.tratos_meta("BTCUSDT", 7).await.unwrap(), "[]");
+        tarea.abort();
+        let peticiones = notas.lock().unwrap();
+        assert_eq!(peticiones.len(), 2);
+        assert!(peticiones[1].starts_with("GET /fapi/v1/userTrades?symbol=BTCUSDT&orderId=7&"));
+    }
+
+    #[tokio::test]
     async fn parada_ajustada_con_acuse_perdido_consulta_su_identidad() {
         let parada = r#"[{"symbol":"BTCUSDT","clientAlgoId":"CONT_oco_7_SL","algoStatus":"NEW","positionSide":"BOTH","side":"SELL","orderType":"STOP_MARKET","workingType":"MARK_PRICE","reduceOnly":true,"quantity":"0.006","triggerPrice":"58000"}]"#;
         let duplicada = respuesta("400 Bad Request", "", r#"{"code":-4116,"msg":"duplicada"}"#);
         let (base, notas, tarea) =
-            servidor(vec![ambigua(), ok(parada), ambigua(), ok("[]"), duplicada])
+            servidor(vec![ambigua(), ok("[]"), ambigua(), ok(parada), duplicada])
                 .await
                 .unwrap();
         let mut ex = ejecutor(&base, false);
         ex.objetivo_paciente = false;
-        let poner = |id: &'static str| {
+        let poner = |id: &'static str, precio| {
             ex.place_algo_leg(
                 "BTCUSDT",
                 true,
                 "STOP_MARKET",
                 0.006,
-                58000.0,
+                precio,
                 0.001,
                 0.1,
                 id,
@@ -11729,15 +11780,14 @@ mod tests_lote18 {
                 false,
             )
         };
-        assert!(poner("CONT_oco_7_SL").await.is_ok());
-        assert!(poner("CONT_oco_8_SL").await.is_err());
-        assert!(poner("CONT_oco_8_SL").await.is_ok());
+        assert!(poner("CONT_oco_7_SL", 58000.0).await.is_err());
+        assert!(poner("CONT_oco_7_SL", 58000.1).await.is_ok());
+        assert!(poner("CONT_oco_7_SL", 58000.1).await.is_ok());
         tarea.abort();
         let p = notas.lock().unwrap();
         assert!(p[1].starts_with("GET /fapi/v1/openAlgoOrders?"));
-        assert!([2, 4]
-            .iter()
-            .all(|&i| p[i].contains("clientAlgoId=CONT_oco_8_SL&")));
+        assert!(p[3].starts_with("GET /fapi/v1/openAlgoOrders?"));
+        assert!(p[2].contains("triggerPrice=58000.1&"));
     }
 
     #[tokio::test]
