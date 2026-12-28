@@ -1933,6 +1933,8 @@ mod pruebas {
         let nota = v.notas.as_ref().unwrap().lock().unwrap()[3];
         assert_eq!(v.tope_asia("C03USDT"), Some(100.));
         assert_eq!(v.tope_asia("C04USDT"), None);
+        // Lo menos que se le manda sale de su tope, y a los demás, del total
+        assert!(v.minima("C03USDT", 1e6) == 25. && v.minima("C04USDT", 1e6) > 1_000.);
         assert!(matches!(nota, Nota::Sitio(x, _) if (x - 30.6738555851643).abs() < 1e-8));
         assert!(o.pesos["C03USDT"].0 > 0.);
         // El caso que debe fallar: con la regla de entre semana, entrar un domingo de una vez con todo lo que cabe poco a poco
@@ -2082,7 +2084,8 @@ mod pruebas {
 
     impl EnMarcha {
         fn nueva(canal: Option<Canal>, feria: Feria, ciego: std::ops::Range<u64>) -> Self {
-            feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
+            let salta = T + 4 * MINUTO_MS;
+            feria.salta.fetch_min(salta, Ordering::Relaxed);
             Self {
                 canal,
                 feria,
@@ -2246,12 +2249,18 @@ mod pruebas {
         }
     }
 
-    /// En el minuto cuatro dos prometen tanto que no esperan, pero no se ven los libros hasta un rato después. El caso que debe
-    /// fallar: que al volver los libros se coja lo que prometía hace medio minuto.
+    /// Dos prometen tanto que no esperan. En la primera decisión, con la ronda recién hecha, tampoco. En el minuto cuatro no se
+    /// ven los libros hasta un rato después. El caso que debe fallar: que al volver los libros se coja lo que prometía hace medio
+    /// minuto, o que la ronda nueva ponga a esperar lo que no espera.
     #[tokio::test(start_paused = true)]
     async fn lo_que_no_se_pudo_coger_a_tiempo_espera_en_el_libro() {
         let cuatro = T + 4 * MINUTO_MS;
-        for (tarda, espera) in [(5_000, false), (30_000, true)] {
+        for (salta, sale, ciego, espera) in [
+            (T, T + 20_000, 0..0, false),
+            (cuatro, cuatro, 0..0, false),
+            (cuatro, cuatro + 5_000, cuatro - 500..cuatro + 5_000, false),
+            (cuatro, cuatro + 30_000, cuatro - 500..cuatro + 30_000, true),
+        ] {
             let ajustes = Ajustes {
                 veces: 14.0,
                 en_uno: Some(1.12),
@@ -2259,13 +2268,14 @@ mod pruebas {
                 semana: Some(sabe_del_sitio()),
                 ..con_regla(json!({"dolares": 400, "cruza": [15, 150]}))
             };
-            let ciego = cuatro - 500..cuatro + tarda;
-            let b = Arc::new(EnMarcha::nueva(None, Feria::nueva(T), ciego));
+            let feria = Feria::nueva(T);
+            feria.salta.store(salta, Ordering::Relaxed);
+            let b = Arc::new(EnMarcha::nueva(None, feria, ciego));
             b.corre(ajustes, false).await;
             let puestas = b.puestas.lock().unwrap();
             for s in ["C03USDT", "C04USDT"] {
                 let p = puestas.iter().find(|p| p.0 == s).expect(s);
-                assert!((tarda..tarda + 2_000).contains(&(p.1 - cuatro)), "{p:?}");
+                assert!((sale..sale + 4_000).contains(&p.1), "{sale} {p:?}");
                 assert_eq!(p.3, espera, "{p:?}");
             }
         }
