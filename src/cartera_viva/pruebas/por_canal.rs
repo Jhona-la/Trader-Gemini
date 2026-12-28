@@ -1540,6 +1540,66 @@ fn perder_la_banda_no_cancela_un_cierre_en_libro() {
     assert_eq!(m.ronda.as_ref().unwrap().filtros[0].banda, (0., 0.));
 }
 
+#[tokio::test(start_paused = true)]
+async fn otra_clave_con_ordenes_impide_abrir_aunque_imite_el_prefijo() {
+    for (normales, condicionales, deja) in [
+        (json!([]), json!([]), true),
+        (
+            json!([{"symbol": S, "clientOrderId":"manual"}]),
+            json!([]),
+            false,
+        ),
+        (
+            json!([{"symbol": S, "clientOrderId":"bolsa-v1-77"}]),
+            json!([]),
+            false,
+        ),
+        (
+            json!([]),
+            json!([{"symbol":"OTRAUSDT","clientAlgoId":"ajena"}]),
+            false,
+        ),
+        (json!([]), json!({}), false),
+    ] {
+        let mut b = plaza();
+        b.papel = Papel::Monedas;
+        let (_, mut bolsa) = dos_motores(Some(14.));
+        b.estado_api = bolsa.comun.clone();
+        oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let c = cuenta(0., 50.);
+        let previa = decidir_en(&mut bolsa, T, &c, &[(S, 0.1)]).remove(0);
+        responder(
+            &b,
+            INDICES,
+            Ok(json!([{"symbol":S,"markPrice":"100","time":T}]).to_string()),
+        );
+        responder(&b, ABIERTAS, Ok(normales.to_string()));
+        responder(&b, CONDICIONALES, Ok(condicionales.to_string()));
+        b.revisar_marcas().await;
+        let cierre = Pedido::cierre(S, 0.1, 18, None).unwrap();
+        {
+            let comun = oido::abre(&bolsa.comun);
+            assert_eq!(comun.respalda(&previa, T), deja);
+            assert!(comun.respalda(&cierre, T));
+        }
+        if deja {
+            advance(Duration::from_secs(60)).await;
+            let comun = oido::abre(&bolsa.comun);
+            assert!(!comun.respalda(&previa, T));
+            assert!(comun.respalda(&cierre, T));
+        }
+    }
+}
+
+#[test]
+fn con_empresas_no_se_adopta_una_orden_de_otro_diario() {
+    let (_, mut m) = dos_motores(Some(14.));
+    oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    m.confirmar(&Abiertas::from([(91, S.into())]), T).unwrap();
+    assert!(!m.registro.pendientes.contains_key(&91));
+    assert!(decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.1)]).is_empty());
+}
+
 // Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
 #[tokio::test(start_paused = true)]
 async fn solo_el_motor_de_monedas_con_tope_actualiza_marcas() {

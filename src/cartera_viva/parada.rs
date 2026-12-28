@@ -190,6 +190,13 @@ impl Motor {
         }
         let viva = |v: &&Value| !entrega || v["algoStatus"] == "NEW";
         for (s, id, x) in oido::abre(m).iter().filter(viva).filter_map(leer) {
+            if !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id)) {
+                let mut comun = oido::abre(&self.comun);
+                if comun.empresas.is_some() {
+                    comun.revision.detener();
+                    continue;
+                }
+            }
             let a = seguros.entry(s.into()).or_default();
             a.vivas.insert(id.into(), (x, b.ahora()));
         }
@@ -231,6 +238,12 @@ impl Motor {
                 if orden.0 == Post {
                     let mut comun = oido::abre(&self.comun);
                     comun.cupo.puesta(s, true);
+                    if comun.empresas.is_some() && !comun.revision.ajena {
+                        comun
+                            .revision
+                            .propias
+                            .insert(orden.1.clone(), (s.clone(), Instant::now()));
+                    }
                     comun.cupo.vivas[self.indice].insert(s.clone());
                 }
                 a.intento = u64::MAX;

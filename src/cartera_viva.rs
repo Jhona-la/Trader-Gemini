@@ -2905,6 +2905,46 @@ impl Testnet {
         }
     }
 
+    // Una sola consulta de ambas listas sin separarlas entre motores. Va en la tarea de marcas.
+    async fn comprobar_ordenes(&self) {
+        let inicio = Instant::now();
+        {
+            let mut c = oido::abre(&self.estado_api);
+            let r = &mut c.revision;
+            if r.proxima.is_some_and(|t| inicio < t) || r.ajena {
+                return;
+            }
+            r.proxima = Some(inicio + Duration::from_secs(30));
+            r.propias
+                .retain(|_, (_, t)| inicio.duration_since(*t).as_secs() < 120);
+        }
+        for (ruta, campo) in [(ABIERTAS, "clientOrderId"), (CONDICIONALES, "clientAlgoId")] {
+            let lista = self
+                .privada(ruta)
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let mut c = oido::abre(&self.estado_api);
+            let r = &mut c.revision;
+            let Some(filas) = lista.as_ref().and_then(Value::as_array) else {
+                r.ultima = None;
+                eprintln!("Sin lista de órdenes comprobada, se suspenden las aperturas");
+                return;
+            };
+            for f in filas {
+                let propia = f[campo].as_str().and_then(|id| r.propias.get(id));
+                if !propia.is_some_and(|(s, _)| {
+                    f["symbol"].as_str() == Some(s.as_str())
+                        && (ruta == ABIERTAS || parada::leer(f).is_some())
+                }) {
+                    r.detener();
+                    return;
+                }
+            }
+        }
+        oido::abre(&self.estado_api).revision.ultima = Some(inicio);
+    }
+
     async fn privada(&self, ruta: &'static str) -> Resultado<String> {
         self.leer(Peticion::privada(Metodo::Get, ruta, String::new())?)
             .await
@@ -2987,6 +3027,10 @@ impl Bolsa for Testnet {
                 .filter_map(marca)
                 .collect();
             oido::abre(&self.estado_api).marcas = marcas;
+        }
+        let dedicada = oido::abre(&self.estado_api).empresas.is_some();
+        if dedicada {
+            self.comprobar_ordenes().await;
         }
     }
 
@@ -3308,6 +3352,42 @@ impl Seguimiento {
 }
 
 use cupo::Estado as Comun;
+#[derive(Default)]
+struct RevisionOrdenes {
+    propias: Mapa<(String, Instant)>,
+    proxima: Option<Instant>,
+    ultima: Option<Instant>,
+    ajena: bool,
+}
+
+impl RevisionOrdenes {
+    fn detener(&mut self) {
+        if !self.ajena {
+            eprintln!("Orden fuera de los diarios, se suspenden las aperturas");
+        }
+        self.ajena = true;
+    }
+
+    fn bloquea(&self) -> bool {
+        self.ajena
+            || self.proxima.is_some() && self.ultima.is_none_or(|t| t.elapsed().as_secs() >= 60)
+    }
+
+    fn recordar(&mut self, registro: &Registro, indice: usize) {
+        let prefijo = [PREFIJO, oido::PREFIJO_BOLSA][indice];
+        let t = Instant::now();
+        for (id, s) in &registro.pendientes {
+            self.propias
+                .insert(format!("{prefijo}{id}"), (s.clone(), t));
+        }
+        for (s, seguro) in &registro.diario.seguros {
+            for id in seguro.vivas.keys() {
+                self.propias.insert(id.clone(), (s.clone(), t));
+            }
+        }
+    }
+}
+
 impl Comun {
     fn confirmar_empresas(&mut self, info: &Value) -> Resultado<()> {
         if let Some(lista) = &mut self.empresas {
@@ -3342,6 +3422,7 @@ impl Comun {
 
     // Al modificar, el total sustituye al anterior. La posición inicial sigue contando.
     fn libre_para(&self, s: &str, t: u64) -> Option<f64> {
+        (!self.revision.bloquea()).then_some(())?;
         let mut libre = self.capital()? * self.tope?;
         for (k, q) in self.fotos.iter().flat_map(|c| &c.posiciones) {
             if !self.reservas.contains_key(k) {
@@ -3559,6 +3640,18 @@ impl Motor {
     ) -> Resultado<()> {
         let mut abiertas = abiertas.clone();
         abiertas.retain(|id, _| !self.resueltas.contains_key(id));
+        {
+            let mut comun = oido::abre(&self.comun);
+            if comun.empresas.is_some() {
+                abiertas.retain(|id, s| {
+                    let propia = self.registro.pendientes.get(id) == Some(&*s);
+                    if !propia {
+                        comun.revision.detener();
+                    }
+                    propia
+                });
+            }
+        }
         let abiertas = &abiertas;
         if abiertas.keys().any(|id| !self.seguimiento.contains_key(id)) {
             // Una orden de importe desconocido no deja saldo que se pueda prestar.
@@ -3846,6 +3939,9 @@ impl Motor {
                 .is_none()
             {
                 return Err("se agotaron los identificadores".into());
+            }
+            if comun.revision.bloquea() {
+                r.mesa.solo_reducir();
             }
             let seguros = &self.registro.diario.seguros;
             if let Some(n) = r.contratos {
@@ -4701,6 +4797,14 @@ pub async fn ejecutar(
         println!("BOLSA SIN {:?}", ajustes.quita);
     }
     let mut suyo = Registro::leer(&estado, cuenta)?;
+    {
+        let mut comun = oido::abre(&b.estado_api);
+        if comun.empresas.is_some() {
+            comun.revision.proxima = Some(Instant::now());
+            comun.revision.recordar(&registro, 0);
+            comun.revision.recordar(&suyo, 1);
+        }
+    }
     // Lo recibido trae sus paradas puestas, también si se cayó justo después de apuntarlo.
     let recibe = suyo.diario.relevo.is_some() || suyo.diario.recibido;
     if config.relevo || recibe || !suyo.diario.sin_abrir.is_empty() {
@@ -5629,6 +5733,12 @@ impl<B: Bolsa> Camino<'_, B> {
     async fn mandar(&mut self, motor: &mut Motor, pedidos: Vec<Pedido>, ahora: u64) {
         let decision = Instant::now();
         let (cierres, altas): (Vec<_>, Vec<_>) = pedidos.into_iter().partition(Pedido::no_abre);
+        {
+            let mut comun = oido::abre(&motor.comun);
+            if comun.empresas.is_some() && !comun.revision.ajena {
+                comun.revision.recordar(&motor.registro, motor.indice);
+            }
+        }
         let (pedido, inicio) = self.lectura;
         let bolsa_horaria = motor.ronda.as_ref().is_some_and(|r| r.bolsa);
         let hasta = self
