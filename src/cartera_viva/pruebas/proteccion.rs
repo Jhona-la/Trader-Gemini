@@ -900,6 +900,24 @@ async fn diez_segundos_de_velas_no_retrasan_la_parada_ni_el_cierre() {
 }
 
 #[tokio::test]
+async fn con_tope_la_primera_posicion_ya_pide_parada() {
+    let (b, mut m) = iniciar();
+    oido::abre(&m.comun).tope = Some(14.);
+    pulso(&b, &mut m, 0, 100., false).await;
+    let vivas = b.plaza.lock().unwrap().vivas();
+    assert_eq!(vivas.len(), 1);
+    assert_eq!(vivas[0]["positionSide"], "LONG");
+    assert_eq!(numero(&vivas[0]["triggerPrice"]).unwrap(), 89.5);
+    pulso(&b, &mut m, 250, 100., false).await;
+    drop(m);
+    let mut p = b.plaza.lock().unwrap();
+    assert_eq!(p.vivas(), vivas);
+    p.avanzar(T + 1_000);
+    assert_eq!(p.caer(A), 10.5);
+    assert!(!p.posiciones.contains_key(A));
+}
+
+#[tokio::test]
 async fn espera_treinta_segundos_y_sustituye_solo_fuera_de_banda_o_al_invertir() {
     let (b, mut m) = iniciar();
     let vivas = || b.plaza.lock().unwrap().vivas();

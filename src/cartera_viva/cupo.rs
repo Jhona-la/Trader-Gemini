@@ -34,6 +34,7 @@ pub(super) struct Estado {
     pub(super) lectura_tramos: std::sync::Weak<tokio::sync::OnceCell<Resultado<String>>>,
     pub(super) saltos: Mapa<f64>,
     pub(super) hora: u64,
+    pub(super) aperturas: Option<Arc<Aperturas>>,
 }
 
 pub(super) fn sobre_la_mitad(f: &Value) -> bool {

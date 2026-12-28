@@ -524,6 +524,15 @@ impl Aperturas {
         })
     }
 
+    /// Tras la última apertura conocida no se supone que el calendario siga vigente.
+    pub(super) fn agotado(&self, s: &str, ahora: u64) -> bool {
+        self.0.get(s).is_some_and(|a| {
+            !a.sesiones
+                .iter()
+                .any(|&(_, abre)| ahora < abre.saturating_add(a.llega * MINUTO_MS))
+        })
+    }
+
     /// Si ahora se le mira porque abre o acaba de abrir su bolsa.
     pub(super) fn abre(&self, s: &str, ahora: u64) -> bool {
         let suya = |a: &Apertura| a.sesiones.iter().any(|s| a.coincide(s.1, ahora, ahora));

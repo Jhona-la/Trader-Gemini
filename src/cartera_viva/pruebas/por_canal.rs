@@ -1228,6 +1228,25 @@ fn seis_cambios_de_precio_no_gastan_el_aumento_en_viaje() {
     assert_eq!(oido::abre(&b.comun).reservas[S].1, 0.4);
 }
 
+#[test]
+fn al_agotarse_el_calendario_solo_pasa_la_salida() {
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    let s = "C19USDT";
+    let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(s, 0.1)]).remove(0);
+    let mut comun = oido::abre(&bolsa.comun);
+    assert!(comun.respalda(&p, T + 1));
+    let abre = T + 1 - 15 * MINUTO_MS;
+    let datos = json!({"C19USDT":{"propio":0.2,"antes":35,
+        "sesiones":[[abre-18*HORA_MS,abre]]}});
+    comun.aperturas = Some(Arc::new(
+        Aperturas::lee(datos.to_string().as_bytes()).unwrap(),
+    ));
+    assert!(comun.respalda(&p, T));
+    assert!(!comun.respalda(&p, T + 1));
+    let cierre = Pedido::cierre(s, 0.1, 17, Some(reglas_prueba())).unwrap();
+    assert!(comun.respalda(&cierre, T + 1));
+}
+
 // Sin revisar el saldo al salir, el otro motor ya pudo invalidar su foto mientras se guardaba.
 #[test]
 fn la_reserva_necesita_respaldo_hasta_salir() {
@@ -1331,6 +1350,38 @@ fn una_foto_anterior_al_final_no_presta_lo_llenado() {
     decidir_en(&mut a, T + 3, &cuenta(0.3, 50.), &[(S, 0.3)]);
     let libre = decidir_en(&mut b, T + 4, &c, &[("B", 0.5)]);
     assert_eq!(libre[0].esperado, Some((Lado::Compra, 0.2)));
+}
+
+#[test]
+fn al_pedir_una_entrada_vuelve_a_mirar_las_setenta_y_dos_horas() {
+    for (fecha, abre) in [
+        (Value::Null, false),
+        (json!(T + RETIRADA_MS - 1), false),
+        (json!(T + RETIRADA_MS), true),
+    ] {
+        let mut ficha = cerrada::pruebas::info()["symbols"][0].clone();
+        ficha["deliveryDate"] = fecha;
+        let regla = reglas(&ficha, true).unwrap();
+        let s = "C00USDT";
+        let reglas = Mapa::from([(s.into(), regla)]);
+        let o = de_bolsa(Mapa::from([(s.into(), (0.2, 100.))]));
+        for (lleva, meta, sale) in [(0., 0.1, abre), (0.1, 0., true)] {
+            let (_, mut m) = dos_motores(Some(14.));
+            let mut c = cuenta(0., 50.);
+            c.posiciones.insert(s.into(), lleva);
+            let mut r = Ronda::nueva(&o, &c, &reglas, 7, 1.).unwrap();
+            r.mesa.quiero(0, meta);
+            m.ronda = Some(r);
+            oido::abre(&m.comun).marcas.insert(s.into(), (T, 100.));
+            let v = m
+                .gestionar(T, &Mapa::from([(s.into(), libro(T)[S])]), false, None)
+                .unwrap();
+            assert_eq!(v.len(), usize::from(sale));
+            if lleva > 0. {
+                assert!(v[0].no_abre());
+            }
+        }
+    }
 }
 
 fn con_marca(t: u64, marca: f64, meta: f64, mercado: bool) -> (Motor, Vec<Pedido>) {

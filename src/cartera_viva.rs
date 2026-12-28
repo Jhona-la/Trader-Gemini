@@ -632,7 +632,14 @@ fn reglas(v: &Value, con_tope: bool) -> Resultado<Reglas> {
         limite: construir(filtro("LOT_SIZE")?)?,
         mercado: construir(filtro("MARKET_LOT_SIZE")?)?,
         alta: v["onboardDate"].as_u64().ok_or("falta onboardDate")?,
-        entrega: v["deliveryDate"].as_u64().unwrap_or(u64::MAX),
+        // Sin fecha de baja no se habilitan entradas de Bolsa con tope. El lote sigue sirviendo para salir.
+        entrega: v["deliveryDate"]
+            .as_u64()
+            .unwrap_or(if con_tope && cerrada::es_suyo(v) {
+                0
+            } else {
+                u64::MAX
+            }),
         en_usdc: v["marginAsset"] == "USDC",
     })
 }
@@ -689,7 +696,7 @@ fn contratos_de(
                 continue;
             }
             Ok(r) => {
-                if r.entrega == u64::MAX {
+                if matches!(r.entrega, 0 | u64::MAX) {
                     una_vez(format!("CATALOGO {s} no dice cuándo se retira"));
                 }
                 r
@@ -3341,6 +3348,10 @@ impl Comun {
             return true;
         }
         let s = &p.simbolo;
+        // Tras guardar el diario puede haber vencido la última sesión conocida.
+        if self.aperturas.as_ref().is_some_and(|a| a.agotado(s, t)) {
+            return false;
+        }
         let (Some((_, q)), Some(m), Some(&(_, total))) =
             (p.esperado, self.marca(s, t), self.reservas.get(s))
         else {
@@ -3377,6 +3388,9 @@ impl Comun {
         let (regla, precio) = (r.filtros[i], p.precio.unwrap_or(m));
         p.vence = self.marcas[s].0 + MINUTO_MS;
         if self.tope.is_some() {
+            if r.bolsa && regla.entrega < t.saturating_add(RETIRADA_MS) {
+                return None;
+            }
             let (baja, sube) = regla.banda;
             (baja <= 1. && sube >= 1.).then_some(())?;
         }
@@ -4882,6 +4896,9 @@ async fn vigilar<B: Bolsa>(
     motor.tamano = config.tamano;
     if config.tope.is_some() {
         motor.comun = b.comun();
+        if receta.es_bolsa() {
+            oido::abre(&motor.comun).aperturas = config.aperturas.cloned();
+        }
     }
     motor.indice = usize::from(receta.es_bolsa());
     let minutos = std::env::var("TG_CARTERA_BOLSA_VUELVE").ok();
