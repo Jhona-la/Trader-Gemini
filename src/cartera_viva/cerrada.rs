@@ -933,6 +933,21 @@ pub(super) fn es_suyo(v: &Value) -> bool {
     v["contractType"] == "TRADIFI_PERPETUAL" && v["quoteAsset"] == "USDT"
 }
 
+/// Sin regla local puede faltar el contrato o haber fallado alguno de sus filtros.
+fn sin_regla_de_ejecucion(info: &Value, reglas: &Mapa<Reglas>) -> Resultado<Vec<String>> {
+    let mut faltan = Vec::new();
+    for f in filas(&info["symbols"])? {
+        if es_suyo(f) && f["status"] == "TRADING" && f["underlyingType"] == "EQUITY" {
+            let s = simbolo(f)?;
+            if !reglas.contains_key(s) {
+                faltan.push(s.to_owned());
+            }
+        }
+    }
+    faltan.sort_unstable();
+    Ok(faltan)
+}
+
 /// Los que se pueden operar ahora en la bolsa real.
 pub(super) fn que_cotizan(info: &Value) -> Resultado<Vec<&str>> {
     (filas(&info["symbols"])?.iter())
@@ -1041,6 +1056,13 @@ pub(super) async fn calcular(
     let info = b.datos(Dato::CatalogoReal).await?;
     let suyos = || (filas(&info["symbols"])).map(|v| v.iter().filter(|v| es_suyo(v)));
     let nombres = que_cotizan(&info)?;
+    let sin_regla = sin_regla_de_ejecucion(&info, reglas)?;
+    if !sin_regla.is_empty() {
+        una_vez(format!(
+            "BOLSA acciones con señal pública sin regla operable en Testnet: {}",
+            sin_regla.join(",")
+        ));
+    }
     // Desde esta hora, de éstos alguien ya sabe lo que valen. Los que haya se cierran, y su sitio es de otro
     memoria.han_vuelto = (suyos()?)
         .filter(|v| vuelve_antes(v).is_some_and(|horas| !regla::cerrados_todos(fin, horas)))
@@ -1878,6 +1900,20 @@ pub(super) mod pruebas {
         assert!((salen[0] - 0.16).abs() < 1e-9);
         assert!((0.35..0.56).contains(&salen[1]), "{}", salen[1]);
         assert!((salen[2] - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dice_cuales_acciones_no_tienen_regla_en_la_plaza_de_prueba() {
+        let info = info();
+        let mut reglas = catalogo(&info).unwrap();
+        assert!(sin_regla_de_ejecucion(&info, &reglas).unwrap().is_empty());
+        for i in [19, 7, 8, 11] {
+            reglas.remove(&format!("C{i:02}USDT"));
+        }
+        assert_eq!(
+            sin_regla_de_ejecucion(&info, &reglas).unwrap(),
+            ["C11USDT", "C19USDT"]
+        );
     }
 
     #[tokio::test]

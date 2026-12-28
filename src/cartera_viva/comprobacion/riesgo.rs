@@ -78,10 +78,26 @@ pub(super) fn estimar(h: &mut Hoja, c: &Cuenta, mut plazas: Vec<Plaza>) -> DatoL
                 "No cabe en el 80 % de margen o salta el freno de mantenimiento",
             );
         }
+        // Precios de la foto. Un pago adverso por posición, sin compensar cobros posibles.
+        let (mut cruce, mut financiacion) = (0.0, 0.0);
+        for (s, n, corto) in &cartera {
+            let ficha = h
+                .contratos
+                .iter()
+                .find(|f| f["simbolo"].as_str() == Some(s.as_str()))
+                .ok_or("falta la ficha de costes")?;
+            let tasa = ficha["tasa_indicativa"]
+                .as_f64()
+                .ok_or("sin financiación")?;
+            cruce += *n * ficha["cruzar"].as_f64().ok_or("sin tarifa de cruce")?;
+            financiacion += *n * (if *corto { -tasa } else { tasa }).max(0.);
+        }
+        h.lineas.push(format!("{titulo} · salir cruzando {cruce:.4} USDT · un pago adverso a la tasa indicada {financiacion:.4} USDT"));
         h.escenarios.push(json!({"caso":titulo,"bruto":bruto,"fraccion_corta":fraccion,
+            "cruzar_usdt":cruce, "pago_adverso_usdt":financiacion,
             "inicial":inicial,"mantenimiento":mm,"variacion":distancia,"cesta_simbolo_importe_corto":cartera}));
     }
-    h.lineas.push("CUIDADO Estimación sin comisiones, financiación ni deslizamiento. La tasa del próximo pago puede cambiar.".into());
+    h.lineas.push("CUIDADO Las distancias de liquidación excluyen comisiones, financiación y deslizamiento. Los costes se muestran aparte y el próximo pago puede cambiar.".into());
     Ok(())
 }
 

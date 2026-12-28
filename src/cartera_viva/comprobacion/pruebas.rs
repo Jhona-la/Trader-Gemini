@@ -146,6 +146,19 @@ async fn estreno_sin_reparto_y_con_descuento() {
 }
 
 #[tokio::test]
+async fn el_coste_usa_la_tarifa_de_cada_empresa_y_el_signo_de_su_pago() {
+    let mut d = buena();
+    d[COMISION]["C00USDT"]["takerCommissionRate"] = json!("0.0005");
+    d[INDICES][0]["lastFundingRate"] = json!("0.0003");
+    let h = hoja(d).await;
+    assert!(h.lista);
+    let cortos = h.escenarios.last().unwrap();
+    // C00 lleva 56. Los otros 644 pagan por ir cortos. No se descuenta lo que podría cobrar C00.
+    assert!((cortos["cruzar_usdt"].as_f64().unwrap() - 0.2856).abs() < 1e-9);
+    assert!((cortos["pago_adverso_usdt"].as_f64().unwrap() - 0.0644).abs() < 1e-9);
+}
+
+#[tokio::test]
 async fn condicional_de_hace_un_mes_fuera_de_la_lista() {
     let mut d = buena();
     d[CONDICIONALES] = json!([{"symbol":"OTROUSDT","createTime":T-31*DIA,
@@ -335,6 +348,29 @@ async fn no_convierte_fallo_de_transporte_en_cero() {
         let h = hoja(d).await;
         assert!(!h.lista && h.markdown().contains("NO LISTA"), "{ruta}");
     }
+}
+
+#[tokio::test]
+async fn con_cincuenta_y_sin_otras_garantias_lista_no_significa_que_resista() {
+    let mut d = buena();
+    let c = &mut d[CUENTA];
+    for campo in [
+        "totalWalletBalance",
+        "totalMarginBalance",
+        "availableBalance",
+    ] {
+        c[campo] = json!("50");
+    }
+    for a in c["assets"].as_array_mut().unwrap().iter_mut().skip(1) {
+        a["walletBalance"] = json!("0");
+        a["marginBalance"] = json!("0");
+    }
+    let h = hoja(d).await;
+    assert!(h.lista, "{}", h.markdown());
+    assert_eq!(h.cuenta["resiste_salto_10"], false);
+    assert!(h.markdown().contains("liquida con un movimiento del 10 %"));
+    let x = h.escenarios.last().unwrap()["variacion"].as_f64().unwrap();
+    assert!((x - 43.0 / 707.0).abs() < 1e-10);
 }
 
 #[tokio::test]

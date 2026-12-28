@@ -416,6 +416,15 @@ async fn revisar(
     }
     if capital.is_some() {
         riesgo::estimar(h, &cuenta, cesta)?;
+        // LISTA certifica la lectura de Testnet. El mismo golpe del informe SALTO es otra comprobación.
+        let resiste = !h.escenarios.is_empty()
+            && h.escenarios
+                .iter()
+                .all(|e| e["variacion"].as_f64().is_some_and(|x| x > 0.10));
+        h.cuenta["resiste_salto_10"] = json!(resiste);
+        if !resiste {
+            h.lineas.push("CUIDADO Hay un escenario que liquida con un movimiento del 10 % o menor. LISTA sólo certifica los controles de Testnet.".into());
+        }
     } else {
         h.anotar(
             false,
