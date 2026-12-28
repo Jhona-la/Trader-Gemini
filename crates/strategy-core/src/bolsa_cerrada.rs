@@ -584,6 +584,13 @@ impl Aprendido {
     }
 }
 
+/// Lo que se mueve cada uno cuando la media de todos se mueve uno, por su sitio en la foto. `NaN` en los que no cuentan.
+pub(crate) fn con_todos(series: usize, contratos: &[Contado]) -> Vec<f64> {
+    let mut mueve = vec![f64::NAN; series];
+    (contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
+    mueve
+}
+
 impl Foto {
     pub fn saltos(&self) -> Vec<(usize, f64)> {
         self.contratos.iter().map(|c| (c.i, c.salto())).collect()
@@ -764,9 +771,7 @@ impl Foto {
 
     /// Lo que se mueve cada contrato cuando la media de todos se mueve uno. `NaN` en los que no cuentan.
     pub fn con_todos(&self) -> Vec<f64> {
-        let mut mueve = vec![f64::NAN; self.series];
-        (self.contratos.iter()).for_each(|c| mueve[c.i] = c.con_todos);
-        mueve
+        con_todos(self.series, &self.contratos)
     }
 
     /// Como [`Foto::pesos`], pero cada contrato lleva lo suyo: hasta su tope el que más se espera que gane, después el

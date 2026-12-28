@@ -2560,6 +2560,50 @@ mod pruebas {
         }
     }
 
+    /// El caso que debe fallar: que lo vendido haga sitio a lo comprado, o que se suelte lo que ya había. Si todo salta a la vez, lo
+    /// que gana se cierra enseguida a su precio y deja de tapar lo demás.
+    #[tokio::test]
+    async fn hacia_un_mismo_lado_no_se_lleva_mas_de_lo_que_diga_la_regla() {
+        // Lo que se quiere del tres, a comprar, y lo que se queda del cinco, que ya se lleva, en dólares de los que se mueven
+        // como todos
+        let quiere = async |lado: Value, cinco: f64| {
+            let regla = json!({"lado": lado, "aguanta": 120});
+            let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con_regla(regla)).await;
+            let v = o.vivo.as_ref().unwrap();
+            let cerrada::Regla::Abierta(dia, _) = &v.regla else {
+                panic!("cerrada");
+            };
+            let mueven = dia.con_todos();
+            let cuanto = |i: usize| mueven[i].abs().max(0.2);
+            let c = con_uno(1_000.0, &nombre(5), cinco / cuanto(5), &mirada);
+            memoria.desde = Mapa::from([(nombre(5), (cinco > 0.0, ahora - MINUTO_MS))]);
+            let q = v.pesos(&mirada, ahora, &c, &reglas, &mut memoria);
+            let q = q.unwrap().pesos;
+            [3, 5].map(|i| q[&nombre(i)].0 * 7_000.0 * cuanto(i))
+        };
+        let mut aprieta = 0;
+        for (lado, cinco) in [
+            (1.0, 0.0),
+            (1.0, 800.0),
+            (1.5, 1_300.0),
+            (1.5, 800.0),
+            (1.0, 1_300.0),
+            (1.0, -800.0),
+        ] {
+            let sin_tope = quiere(Value::Null, cinco).await;
+            let cabe = f64::max(1_000.0 * lado - f64::max(cinco, 0.0), 0.0);
+            let q = quiere(json!(lado), cinco).await;
+            // Un lote del tres son cuatro dólares
+            let bien = (q[0] - sin_tope[0].min(cabe)).abs() < 8.0 && q[0] < cabe + 1e-6;
+            assert!(
+                bien && (q[1] - cinco).abs() < 1e-6,
+                "{lado} {cinco}: {q:?} {sin_tope:?}"
+            );
+            aprieta += usize::from(sin_tope[0] > cabe + 100.0);
+        }
+        assert_eq!(aprieta, 3);
+    }
+
     /// El tres hay que comprarlo y el cuatro venderlo. El caso que debe fallar: que se entre con una nota que no llega, o en el
     /// primer minuto de una señal.
     #[tokio::test]

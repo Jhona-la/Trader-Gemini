@@ -823,6 +823,18 @@ impl Vivo {
                 0.0
             };
         }
+        // Con la bolsa abierta, lo más que va a cada lado y lo que ya va, con lo que se mueve cada uno cuando se mueven todos. Del
+        // que no se sabe, como uno corriente
+        let (juntos, de_un_lado) = match (&self.regla, self.manda.lado) {
+            (Regla::Abierta(dia, _), Some(x)) => (dia.con_todos(), x / veces),
+            _ => (Vec::new(), f64::INFINITY),
+        };
+        let mueve =
+            |i: usize| (juntos.get(i).filter(|x| x.is_finite())).map_or(1.0, |x| x.abs().max(0.2));
+        let mut lados = [0.0; 2];
+        for (i, hay) in lleva.iter().enumerate().filter(|(_, x)| x.is_finite()) {
+            lados[usize::from(*hay < 0.0)] += hay.abs() * mueve(i);
+        }
         for i in orden {
             let (s, precio, p) = (&self.nombres[i], precios[i], &mut pesos[i]);
             let Some(r) = reglas.get(s).filter(|_| precio > 0.0 && p.is_finite()) else {
@@ -843,6 +855,8 @@ impl Vivo {
             let abre = !freno && libre >= 0.0;
             let limite = cuenta.cabe(s, if abre { usado + libre } else { 0.0 });
             let limite = limite.min(hay + bruto.max(0.0));
+            let lado = &mut lados[usize::from(*p < 0.0)];
+            let limite = limite.min(hay + (de_un_lado - *lado).max(0.0) / mueve(i) * total);
             // El lote más cercano puede superar tanto el presupuesto como el techo del contrato.
             let mut ocupa = pide.max(al_lote(f, pide, precio) * precio);
             if ocupa > limite {
@@ -870,6 +884,7 @@ impl Vivo {
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
             bruto -= (ocupa - hay).max(0.0);
+            *lado += (ocupa - hay).max(0.0) / total * mueve(i);
         }
         // Fuera de aquí todos los pesos son partes de lo de siempre
         let de_siempre = veces / self.ajustes.veces;
@@ -1215,7 +1230,8 @@ pub(super) mod pruebas {
         let con_parte = |pone: f64, en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
             let (mut v, mirada, reglas) = escenario(en_uno);
             (v.ajustes.veces, v.ajustes.pierde) = (veces, pierde);
-            let archivo = json!({"pone": [1, pone], "reglas": [{}], "cierres": cierres});
+            // El tope de cada lado es de entre semana: aquí no quita nada
+            let archivo = json!({"pone": [1, pone], "reglas": [{"lado": 1}], "cierres": cierres});
             let archivo = archivo.to_string();
             v.ajustes.repartidor = Some(Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap()));
             (v, mirada, reglas)
@@ -1252,7 +1268,7 @@ pub(super) mod pruebas {
         let pone = |x: &Mapa<f64>| x.values().map(|x| x.abs()).sum::<f64>();
         let entero = siempre.0["C18USDT"];
         assert!(
-            entero > 3_000.0 && siempre.0["C19USDT"] < -3_000.0,
+            entero > 3_000.0 && siempre.0["C19USDT"] < -3_000.0 && pone(&siempre.0) > 40_000.0,
             "{siempre:?}"
         );
         assert_eq!(

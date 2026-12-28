@@ -95,6 +95,7 @@ archivo cada noche tenga que seguir haciéndolo.
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
 | gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
+| lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
 | cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |
 
 ## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)
