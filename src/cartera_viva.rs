@@ -34,7 +34,7 @@ use std::{
 };
 use strategy_core::{
     bolsa_abierta::Aprendido as DeSemana,
-    bolsa_cerrada::{Aprendido, GARANTIA, QUITA},
+    bolsa_cerrada::{Aprendido, QUITA},
     cartera_seis::{con_banda, las_que_caben, otra_moneda, Seis, Serie, HORAS, PASO, PLAZAS},
     plazas::Vela,
 };
@@ -85,7 +85,7 @@ use execution_engine::client::BINANCE_BASE_URL as MERCADO;
 pub use execution_engine::client::BINANCE_DEMO_URL as TESTNET;
 pub use opciones::opciones;
 use repartidor::Manda;
-pub use repartidor::{repartidor, Repartidor};
+pub use repartidor::{repartidor, Cierra, Repartidor};
 const PREFIJO: &str = "seis-v1-";
 const PERIODO: u64 = PASO as u64 * HORA_MS;
 const MINUTO_MS: u64 = 60_000;
@@ -167,15 +167,6 @@ pub struct Configuracion<'a> {
     /// Con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez, de 0,02 a 0,2.
     /// Lo que se lleva de más a un lado se suelta cruzando el libro antes de que quite tanto. Hace falta `en_uno`.
     pub suelta_bolsa: Option<f64>,
-    /// Con la bolsa cerrada, cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo
-    /// que pesa el riesgo contra la ganancia, de 5 a 1000. Hacen falta `en_uno`, `suelta_bolsa` y lo aprendido.
-    pub aversion_bolsa: Option<f64>,
-    /// Con `aversion_bolsa`, el total de la bolsa cerrada no se queda en `tamano_bolsa`: lo ponen el riesgo y el margen, y cada
-    /// contrato va con la palanca más alta que deja Binance.
-    pub sin_tope_bolsa: bool,
-    /// Con `aversion_bolsa`, la parte de la cuenta que ocupa la garantía de lo que se quiere llevar, de 0,5 a 0,9. Si no se dice,
-    /// 0,7. El programa no pasa de una décima más, ni de 0,95.
-    pub garantia_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
@@ -226,9 +217,6 @@ impl Default for Configuracion<'_> {
             cada_precio: false,
             pierde_bolsa: None,
             suelta_bolsa: None,
-            aversion_bolsa: None,
-            sin_tope_bolsa: false,
-            garantia_bolsa: None,
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
@@ -282,20 +270,13 @@ impl Configuracion<'_> {
         {
             return Err("si todo se mueve a la vez se suelta con 0,02 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
         }
-        if let Some(x) = self.aversion_bolsa {
-            if !(5.0..=1000.0).contains(&x) {
-                return Err("la aversión de la bolsa va de 5 a 1000".into());
-            }
-            if self.suelta_bolsa.is_none() || self.aprendido.is_none() {
-                return Err(
-                    "mirar todos los contratos a la vez necesita soltar lo que sobra y lo aprendido".into(),
-                );
-            }
-        } else if self.sin_tope_bolsa || self.garantia_bolsa.is_some() {
-            return Err("la bolsa sólo va sin tope, o con otra garantía, si se miran todos los contratos a la vez".into());
-        }
-        if (self.garantia_bolsa).is_some_and(|x| !(0.5..=0.9).contains(&x)) {
-            return Err("la garantía de la bolsa va de 0,5 a 0,9 de la cuenta".into());
+        if self.repartidor.is_some_and(|r| r.a_la_vez())
+            && (self.suelta_bolsa.is_none() || self.aprendido.is_none())
+        {
+            return Err(
+                "la regla mira a todos a la vez, y eso necesita soltar lo que sobra y lo aprendido"
+                    .into(),
+            );
         }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
@@ -382,9 +363,6 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
         suelta: config.suelta_bolsa,
-        aversion: config.aversion_bolsa,
-        sin_tope: config.sin_tope_bolsa,
-        garantia: config.garantia_bolsa.unwrap_or(GARANTIA),
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
@@ -1937,15 +1915,17 @@ impl Ronda {
         abre: bool,
         vivo: Option<&cerrada::Vivo>,
     ) {
-        let corriente = vivo.and_then(|v| v.orden(dinero / v.ajustes.veces));
+        let minima = |s| match vivo {
+            Some(v) => v.minima(s, dinero / v.ajustes.veces),
+            None => cerrada::minima(dinero, None),
+        };
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::minima(dinero, corriente.or_else(|| vivo?.tope_asia(s)));
-            let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
+            let q = cerrada::meta(f, hay, peso * dinero, precio, abre, minima(s));
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);
         }
@@ -1976,7 +1956,15 @@ impl Ronda {
         }
     }
 
-    /// De los que entran, lo que no espera en el libro. También va después de [`Ronda::mueve_con`].
+    /// Lo que no espera en el libro, si no se le ha `dicha` ya a la mesa en esta decisión. Va después de [`Ronda::mueve_con`].
+    fn coge_una_vez(&mut self, o: &Objetivo, dicha: &mut Option<u64>) {
+        let esta = o.vivo.as_ref().map(|v| v.mirado);
+        if *dicha != esta {
+            self.coge(&o.coge);
+            *dicha = esta;
+        }
+    }
+
     fn coge(&mut self, coge: &Mapa<f64>) {
         for (i, s) in self.nombres.iter().enumerate() {
             if let Some(dolares) = coge.get(s) {
@@ -3462,6 +3450,8 @@ struct Motor {
     registro: Registro,
     seguimiento: BTreeMap<u64, Seguimiento>,
     ronda: Option<Ronda>,
+    /// De qué decisión es lo último que se le dijo a la mesa que no esperase. Una ronda que se hace otra vez no lo repite.
+    dicha: Option<u64>,
     renovando: bool,
     distancias: Mapa<Distancia>,
     contrastar_cuenta: bool,
@@ -3508,6 +3498,7 @@ impl Motor {
             registro,
             seguimiento,
             ronda: None,
+            dicha: None,
             renovando: false,
             distancias: Mapa::new(),
             contrastar_cuenta: true,
@@ -4236,6 +4227,7 @@ impl Motor {
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
                                 r.suelta_ya(&o.ya);
+                                r.coge_una_vez(o, &mut self.dicha);
                             }
                             self.ronda = Some(r);
                         }
@@ -4678,13 +4670,6 @@ pub async fn ejecutar(
     if let Some(x) = ajustes.suelta {
         println!(
             "BOLSA SUELTA {x}: si todo se mueve a la vez, lo que sobra a un lado sale cruzando"
-        );
-    }
-    if let Some(x) = ajustes.aversion {
-        let tope = if ajustes.sin_tope { " SIN TOPE" } else { "" };
-        println!(
-            "BOLSA AVERSION {x} GARANTIA {}{tope}: todos a la vez, y la palanca sale sola",
-            ajustes.garantia
         );
     }
     if !ajustes.quita.is_empty() {
@@ -5478,8 +5463,7 @@ async fn vigilar<B: Bolsa>(
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
                 r.suelta_ya(&o.ya);
-                // Sólo aquí: la ronda que se hace otra vez en la misma decisión no lo repite
-                r.coge(&o.coge);
+                r.coge_una_vez(o, &mut motor.dicha);
                 metas = va;
             }
         }
@@ -6812,10 +6796,6 @@ mod pruebas {
             // Los dólares dan para cuatro décimas
             let dolares = 0.4 * contra.parse::<f64>().unwrap();
             o.coge = Mapa::from([(S.into(), dolares), ("OTROUSDT".into(), 40.0)]);
-            // Se le dice al cambiar las metas, una vez en cada decisión: la ronda que se hace otra vez no lo repite
-            let mut m = motor();
-            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
-            assert!(p[0].consulta.contains("timeInForce=GTX"));
             let quieta = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
             let mut m = motor();
             assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&quieta)).is_empty());
@@ -6866,6 +6846,33 @@ mod pruebas {
             };
             let p = Pedido::de_mesa(S, m, Some(reglas_prueba())).unwrap();
             assert!(p.consulta.contains(sale), "{sale} en {}", p.consulta);
+        }
+    }
+
+    /// El caso que debe fallar: la ronda que se hace otra vez en la misma decisión vuelve a coger, y se paga dos veces por lo mismo.
+    #[test]
+    fn la_ronda_que_se_hace_coge_una_vez_en_cada_decision() {
+        let mut o = de_bolsa(Mapa::from([(S.into(), (0.1, 100.0))]));
+        o.coge = Mapa::from([(S.into(), 40.4)]);
+        let mut m = motor();
+        for (mirado, como) in [
+            (T, "timeInForce=IOC"),
+            (T, "timeInForce=GTX"),
+            (T + 15_000, "timeInForce=IOC"),
+        ] {
+            let (mut vivo, ..) = cerrada::pruebas::escenario(0.35);
+            vivo.mirado = mirado;
+            o.vivo = Some(vivo);
+            m.ronda = None;
+            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
+            assert_eq!(p.len(), 1, "{mirado} {como}");
+            assert!(p[0].consulta.contains(como), "{mirado} {}", p[0].consulta);
+            // Nadie la llena: con una en camino no se hace otra ronda
+            let nada = Respuesta::Parte {
+                llenado: 0.0,
+                sigue: false,
+            };
+            m.respuesta(&p[0], Ok(nada), T + 300);
         }
     }
 
@@ -7098,51 +7105,36 @@ mod pruebas {
         }
         // Soltar lo que sobra, sólo si cada uno lleva lo suyo. Mirarlos todos a la vez, además, con eso y con lo aprendido
         let sabe = cerrada::pruebas::nada_vuelve();
-        for (en_uno, suelta_bolsa, aversion_bolsa, sabe, vale) in [
+        let regla = |cierres: &str| {
+            let archivo = format!(r#"{{"reglas": [{{}}], "cierres": [{cierres}]}}"#);
+            Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap())
+        };
+        let (una, todos) = (
+            regla(r#"{"margen": 0.2}"#),
+            regla(r#"{}, {"desde": 9, "aversion": 12}"#),
+        );
+        for (en_uno, suelta_bolsa, repartidor, sabe, vale) in [
             (Some(1.12), Some(0.05), None, None, true),
-            (Some(1.12), Some(0.05), Some(12.0), Some(&sabe), true),
-            (Some(1.12), Some(0.05), Some(12.0), None, false),
-            (Some(1.12), None, Some(12.0), Some(&sabe), false),
+            (Some(1.12), None, Some(&una), None, true),
+            (Some(1.12), Some(0.05), Some(&todos), Some(&sabe), true),
+            (Some(1.12), Some(0.05), Some(&todos), None, false),
+            (Some(1.12), None, Some(&todos), Some(&sabe), false),
             (None, Some(0.05), None, None, false),
             (Some(1.12), Some(0.019), None, None, false),
             (Some(1.12), Some(0.21), None, None, false),
             (Some(1.12), Some(f64::NAN), None, None, false),
-            (Some(1.12), Some(0.05), Some(4.9), Some(&sabe), false),
-            (Some(1.12), Some(0.05), Some(1001.0), Some(&sabe), false),
-            (Some(1.12), Some(0.05), Some(f64::NAN), Some(&sabe), false),
         ] {
-            for sin_tope_bolsa in [false, true] {
-                let c = Configuracion {
-                    en_uno,
-                    suelta_bolsa,
-                    aversion_bolsa,
-                    sin_tope_bolsa,
-                    aprendido: sabe,
-                    ..Default::default()
-                };
-                // Sin tope, sólo si se mira a todos a la vez
-                assert_eq!(
-                    c.comprobar().is_ok(),
-                    vale && (aversion_bolsa.is_some() || !sin_tope_bolsa),
-                    "{en_uno:?} {suelta_bolsa:?} {aversion_bolsa:?} {sin_tope_bolsa}"
-                );
-                let a = ajustes(&c).unwrap();
-                let llegan = [a.suelta, a.aversion].map(|x| x.map(f64::to_bits));
-                assert_eq!(
-                    llegan,
-                    [suelta_bolsa, aversion_bolsa].map(|x| x.map(f64::to_bits))
-                );
-                assert_eq!((a.sin_tope, a.garantia), (sin_tope_bolsa, 0.7));
-                for (garantia, cabe) in [(0.5, true), (0.9, true), (0.49, false), (0.91, false)] {
-                    let c = Configuracion {
-                        garantia_bolsa: Some(garantia),
-                        ..c
-                    };
-                    let bien = vale && aversion_bolsa.is_some() && cabe;
-                    assert_eq!(c.comprobar().is_ok(), bien, "{garantia}");
-                    assert_eq!(ajustes(&c).unwrap().garantia, garantia);
-                }
-            }
+            let c = Configuracion {
+                en_uno,
+                suelta_bolsa,
+                repartidor,
+                aprendido: sabe,
+                ..Default::default()
+            };
+            let dice = format!("{en_uno:?} {suelta_bolsa:?} {}", repartidor.is_some());
+            assert_eq!(c.comprobar().is_ok(), vale, "{dice}");
+            let llega = ajustes(&c).unwrap().suelta;
+            assert_eq!(llega.map(f64::to_bits), suelta_bolsa.map(f64::to_bits));
         }
         for (en_uno, dolares_semana, vale) in [
             (Some(1.12), Some(10.0), true),

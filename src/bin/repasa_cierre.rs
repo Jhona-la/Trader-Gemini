@@ -2,7 +2,7 @@
 //! programa, decidir cuánto poner en el siguiente y volver a aprender con él.
 //!
 //!     repasa_cierre CARPETA CUENTA=CAIDA... [--corrida CARPETA_DEL_PROGRAMA [--de-verdad]]
-//!     repasa_cierre --simula CIERRE.tratos CONTRATOS.json APRENDIDO.bin CUENTA VECES [PIERDE [AVERSION]]
+//!     repasa_cierre --simula CIERRE.tratos CONTRATOS.json APRENDIDO.bin CUENTA VECES [PIERDE | REGLA.json]
 //!
 //! En CARPETA:
 //! - contratos.json, lo que responde Binance de sus contratos, y cierres, un AAAAMMDD.npz por cierre y el AAAAMMDD.tratos del
@@ -15,18 +15,23 @@
 //!   ninguno de los dos: el programa no apunta lo que llevaba en el milisegundo de cada pago.
 //! - aprendido/AAAAMMDD.bin, para operar en los que vienen después, y cuanto/AAAAMMDD.txt, cuánto poner en ellos.
 //! - vigente.json, lo del último, con los nombres con que se le dice al programa (cartera_seis). Con cero veces no hay que
-//!   operar la bolsa cerrada. REPASO.md, el informe.
+//!   operar la bolsa cerrada. En `cierres`, lo mismo escrito para el archivo de la regla. REPASO.md, el informe.
 //!
 //! CUENTA=CAIDA: dólares, y lo que se acepta que baje desde lo más alto en un año de cada veinte. Las cuentas son siempre las
 //! mismas: se usa lo de la que más se parece a la que se tiene. TG_PYTHON dice qué Python usar y TG_GUIONES dónde están los
 //! guiones: si no, `python` y `scripts`.
+//!
+//! REGLA.json es una de la lista `cierres`, suelta. Si no dice `en_uno` o `pierde`, valen los normales: 0,56 y 0,09.
 //!
 //! No tiene claves, no manda órdenes y no toca el programa: quien lo lanza decide si usa lo nuevo. Si algo falla, lo que valía
 //! sigue valiendo, y la vez siguiente se sigue donde estaba. Lo nuevo no vale si apenas se parece a lo de antes: al cambiar la
 //! manera de aprender hay que rehacer también el último.
 use chrono::{DateTime, Datelike, Utc};
 use quantum_engine::{
-    cartera_viva::repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto, SUELTA},
+    cartera_viva::{
+        repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto, SUELTA},
+        Cierra,
+    },
     model_manifest::{sha256_hex, write_atomic},
 };
 use risk_engine::tamano_cartera::{lo_que_se_cumple, mejor_manera, Manera as Probada, BLOQUE};
@@ -140,28 +145,50 @@ fn escribe_manera([cuenta, veces, quita, aversion, garantia]: &Manera) -> String
     texto
 }
 
+/// Lo decidido, escrito como la regla con la bolsa cerrada que lee el programa: `cierres`, de menos a más dinero. Entre una cuenta
+/// de las que se prueban y la siguiente se cambia a medio camino: con la de 50 y la de 500, en 158. Nada si con alguna no hay que
+/// operar, que eso la regla no lo sabe decir, o si alguna cifra no vale.
+fn como_regla(pone: &[Manera]) -> Option<Value> {
+    let mut pone = pone.to_vec();
+    pone.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let una = |i: usize| {
+        let [cuenta, veces, quita, aversion, garantia] = pone[i];
+        let desde = match i {
+            0 => 0.0,
+            _ => (pone[i - 1][0] * cuenta).sqrt().round(),
+        };
+        let mut regla =
+            json!({"desde": desde, "veces": veces, "pierde": quita, "en_uno": en_uno(quita)});
+        for (nombre, x) in [("aversion", aversion), ("garantia", garantia)] {
+            if x > 0.0 {
+                regla[nombre] = json!(x);
+            }
+        }
+        Cierra::lee(&regla.to_string()).map(|_| regla)
+    };
+    (0..pone.len()).map(una).collect()
+}
+
 /// Deja dicho lo del último, que es lo que lee quien lanza el programa.
 fn da_por_vigente(c: &Carpeta, dia: &str) -> Resultado<()> {
     let ruta = c.de("aprendido", dia, "bin");
     let (sabe, huella) = (lee_aprendido(&ruta)?, sha256_hex(&fs::read(&ruta)?));
     // En texto, para que quien lo pase no cambie el punto por una coma. Van todas juntas: lo que se ha medido es con todas
-    let una = |[cuenta, veces, quita, aversion, garantia]: &Manera| {
-        let mut suya = json!({"dolares": cuenta, "TG_CARTERA_BOLSA_TAMANO": veces.to_string(),
+    let una = |[cuenta, veces, quita, aversion, _]: &Manera| {
+        // Mirar a todos a la vez sólo se le puede decir en la regla: con estas variables solas haría otra cosa
+        json!({"dolares": cuenta, "TG_CARTERA_BOLSA_TAMANO": veces.to_string(),
             "TG_CARTERA_BOLSA_PIERDE": quita.to_string(),
             "TG_CARTERA_BOLSA_EN_UNO": format!("{:.4}", en_uno(*quita)),
-            "TG_CARTERA_BOLSA_SUELTA": SUELTA.to_string()});
-        if *aversion > 0.0 {
-            suya["TG_CARTERA_BOLSA_AVERSION"] = json!(aversion.to_string());
-        }
-        if *garantia > 0.0 {
-            suya["TG_CARTERA_BOLSA_SIN_TOPE"] = json!("1");
-            suya["TG_CARTERA_BOLSA_GARANTIA"] = json!(garantia.to_string());
-        }
-        suya
+            "TG_CARTERA_BOLSA_SUELTA": SUELTA.to_string(),
+            "solo_con_la_regla": *aversion > 0.0})
     };
-    let cuentas: Value = lo_decidido(c, dia)?.iter().map(una).collect();
-    let vigente = json!({"TG_CARTERA_BOLSA_APRENDIDO": ruta, "TG_CARTERA_BOLSA_APRENDIDO_SHA256": huella,
+    let decidido = lo_decidido(c, dia)?;
+    let cuentas: Value = decidido.iter().map(una).collect();
+    let mut vigente = json!({"TG_CARTERA_BOLSA_APRENDIDO": ruta, "TG_CARTERA_BOLSA_APRENDIDO_SHA256": huella,
         "hasta_ms": sabe.hasta, "cuentas": cuentas});
+    if let Some(regla) = como_regla(&decidido).filter(|_| !decidido.is_empty()) {
+        vigente["cierres"] = regla;
+    }
     let texto = serde_json::to_vec_pretty(&vigente)?;
     Ok(write_atomic(&c.0.join("vigente.json"), &texto)?)
 }
@@ -404,8 +431,8 @@ struct Marcha {
     /// Lo más que ponía en un contrato y lo que se podía llevar su peor salto, si cada uno llevaba lo suyo.
     cada_uno: Option<[f64; 2]>,
     suelta: Option<f64>,
-    aversion: Option<f64>,
-    sin_tope: Option<f64>,
+    /// Las reglas que dijo para la bolsa cerrada, y desde cuándo mandó cada una, si las llevaba según el dinero.
+    cierra: Vec<(u64, Cierra)>,
     huella: Option<String>,
 }
 
@@ -427,12 +454,8 @@ impl Marcha {
                     m.cada_uno = numero(en_uno).zip(pierde).map(<[f64; 2]>::from);
                 }
                 ["BOLSA", "SUELTA", x, ..] => m.suelta = numero(x),
-                ["BOLSA", "AVERSION", x, ref sigue @ ..] => {
-                    m.aversion = numero(x);
-                    m.sin_tope = match sigue {
-                        ["GARANTIA", g, "SIN", "TOPE:", ..] => numero(g),
-                        _ => None,
-                    };
+                ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
+                    m.cierra.extend(ms.parse().ok().zip(Cierra::lee(regla)));
                 }
                 ["BOLSA", "CUENTA", ms, hay, ..] => {
                     let hay = hay.strip_prefix("patrimonio=").and_then(|x| x.parse().ok());
@@ -503,8 +526,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             veces: m.veces.ok_or("el programa no dijo cuánto ponía")?,
                             cada_uno: m.cada_uno,
                             suelta: m.suelta,
-                            aversion: m.aversion,
-                            sin_tope: m.sin_tope,
+                            cierra: m.cierra.clone(),
                             desde,
                             hasta,
                             contratos: BTreeSet::new(),
@@ -880,18 +902,26 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
     }
 }
 
-fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, resto: &[f64]) -> Resultado<()> {
+fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> Resultado<()> {
     let [tratos, contratos, aprendido] = archivos.map(Path::new);
     let mut cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
     lee_tramos(&mut cierre, contratos.parent().unwrap_or(Path::new("")))?;
     lee_pagos(&mut cierre, tratos)?;
+    // Lo que puede quitar un contrato, o el archivo con la regla
+    let pierde = como.map(|x| x.parse().unwrap_or(QUITA_NORMAL));
+    let regla = como.filter(|x| x.parse::<f64>().is_err());
     let corrida = Corrida {
         cuenta,
         veces,
-        cada_uno: resto.first().map(|x| [en_uno(*x), *x]),
-        suelta: resto.first().map(|_| SUELTA),
-        aversion: resto.get(1).copied().filter(|x| *x > 0.0),
-        sin_tope: resto.get(2).copied().filter(|x| *x > 0.0),
+        cada_uno: pierde.map(|x| [en_uno(x), x]),
+        suelta: como.map(|_| SUELTA),
+        cierra: match regla {
+            Some(ruta) => {
+                let regla = Cierra::lee(&fs::read_to_string(ruta)?).ok_or("la regla no vale")?;
+                vec![(cierre.empieza, regla)]
+            }
+            None => Vec::new(),
+        },
         desde: cierre.empieza,
         hasta: cierre.vuelve,
         contratos: cierre.nombres().map(str::to_owned).collect(),
@@ -920,13 +950,13 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, resto: &[f64]) -> Result
 fn ejecutar() -> Resultado<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    if let ["--simula", tratos, contratos, aprendido, cuenta, veces, ref resto @ ..] = *args {
-        let resto = resto
-            .iter()
-            .map(|x| x.parse())
-            .collect::<Result<Vec<_>, _>>()?;
-        let archivos = [tratos, contratos, aprendido];
-        return simula(archivos, cuenta.parse()?, veces.parse()?, &resto);
+    if let ["--simula", tratos, contratos, aprendido, cuenta, veces, ref como @ ..] = *args {
+        return simula(
+            [tratos, contratos, aprendido],
+            cuenta.parse()?,
+            veces.parse()?,
+            como.first().copied(),
+        );
     }
     let (args, corrida) = match args.as_slice() {
         [a @ .., "--corrida", donde, "--de-verdad"] => (a, Some((Path::new(*donde), true))),
@@ -1098,6 +1128,24 @@ mod pruebas {
         assert!(con(&format!("{texto}{nan}"), 0.5).is_err());
     }
 
+    /// El caso que debe fallar: que lo elegido no se pueda decir en la regla, o que la cuenta en la que no hay que operar vaya con la
+    /// de otra.
+    #[test]
+    fn lo_elegido_se_escribe_como_la_regla_que_lee_el_programa() {
+        let pone = [
+            [500.0, 14.0, 0.18, 25.0, 0.9],
+            [50.0, 14.0, 0.18, 12.0, 0.0],
+            [6600.0, 7.0, 0.09, 0.0, 0.0],
+        ];
+        let espera = json!([
+            {"desde": 0.0, "veces": 14.0, "pierde": 0.18, "en_uno": 1.12, "aversion": 12.0},
+            {"desde": 158.0, "veces": 14.0, "pierde": 0.18, "en_uno": 1.12, "aversion": 25.0, "garantia": 0.9},
+            {"desde": 1817.0, "veces": 7.0, "pierde": 0.09, "en_uno": 0.56},
+        ]);
+        assert_eq!(como_regla(&pone), Some(espera));
+        assert_eq!(como_regla(&[pone[0], [2e3, 0.0, 0.09, 0.0, 0.0]]), None);
+    }
+
     /// El caso que debe fallar: que lo nuevo se compare con lo de siempre teniendo menos cierres, o que se quede en el papel.
     #[test]
     fn mirar_a_todos_a_la_vez_cuenta_cuando_esta_en_todos_los_cierres() {
@@ -1221,8 +1269,10 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA AVERSION 12 GARANTIA 0.9 SIN TOPE: todos a la vez\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\n",
-                dice(300, 2000.0)
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000,\"aversion\":12,\"garantia\":0.9}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\n",
+                dice(300, 2000.0),
+                minuto(300),
+                minuto(330)
             ),
         );
         let hizo = lo_que_hizo(&carpeta, &vacio()).unwrap();
@@ -1247,11 +1297,18 @@ mod pruebas {
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))
         );
-        let todos = |c: &Corrida| (c.suelta, c.aversion, c.sin_tope);
-        assert_eq!(todos(c), (None, None, None));
-        assert_eq!(todos(&otro.corrida), (Some(0.05), Some(12.0), Some(0.9)));
-        let con_tope = Marcha::lee("BOLSA AVERSION 25 GARANTIA 0.7: todos a la vez");
-        assert_eq!((con_tope.aversion, con_tope.sin_tope), (Some(25.0), None));
+        assert_eq!((c.suelta, otro.corrida.suelta), (None, Some(0.05)));
+        // Cada regla con la hora en que empezó a mandar. La que no se entiende no cuenta
+        let regla = |x: &str| Cierra::lee(x).unwrap();
+        let (una, luego) = (
+            regla(r#"{"margen":0.2}"#),
+            regla(r#"{"desde":5000,"aversion":12,"garantia":0.9}"#),
+        );
+        assert!(c.cierra.is_empty());
+        assert_eq!(
+            otro.corrida.cierra,
+            [(minuto(300), una), (minuto(330), luego)]
+        );
         let antes = Marcha::lee("BOLSA EN UNO 0.3: cada contrato, lo suyo");
         assert_eq!(antes.cada_uno, Some([0.3, 0.09]));
         // Sin lo que dice de su cuenta no se inventa

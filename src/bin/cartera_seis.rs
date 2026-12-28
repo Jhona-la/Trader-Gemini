@@ -31,11 +31,6 @@
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
 //! TG_CARTERA_BOLSA_SUELTA, de 0.02 a 0.2: con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se
 //! mueva a la vez. Cuanto más se mueve el conjunto, menos se deja inclinar la cartera, y lo que sobra se suelta cruzando.
-//! TG_CARTERA_BOLSA_AVERSION, de 5 a 1000, con SUELTA, EN_UNO y APRENDIDO: cuánto llevar de cada contrato sale de mirarlos todos a
-//! la vez, y la palanca, de sumarlos. Cuanto más alta, menos se mueve la cuenta (PALANCA_QUE_SALE_SOLA_20261228.md).
-//! TG_CARTERA_BOLSA_SIN_TOPE=1, con AVERSION: el total no se queda en TAMANO. Lo ponen el riesgo y el margen, y en cada contrato
-//! se pone la palanca más alta que deja Binance para lo que se puede llevar de él.
-//! TG_CARTERA_BOLSA_GARANTIA, de 0.5 a 0.9, con AVERSION: la parte de la cuenta que ocupa la garantía de lo que se quiere llevar.
 //! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
 //! que se gana entre semana está en contratos pequeños, y con órdenes grandes se pierde (PREREGISTRO_CUANTO_DINERO_CABE.md).
 //! TG_CARTERA_BOLSA_DELANTE=1: entre semana, las órdenes de bolsa se ponen un escalón por delante del mejor precio si hay sitio
@@ -216,9 +211,6 @@ fn arrancar() -> Result<(), String> {
         cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
         suelta_bolsa: numero("TG_CARTERA_BOLSA_SUELTA")?,
-        aversion_bolsa: numero("TG_CARTERA_BOLSA_AVERSION")?,
-        sin_tope_bolsa: std::env::var("TG_CARTERA_BOLSA_SIN_TOPE").as_deref() == Ok("1"),
-        garantia_bolsa: numero("TG_CARTERA_BOLSA_GARANTIA")?,
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,

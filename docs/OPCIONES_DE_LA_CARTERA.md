@@ -15,9 +15,6 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_PIERDE | Parte de la cuenta que se puede llevar ese salto | 0.09 | 0.05 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_SUELTA | Con la bolsa cerrada, parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Cuanto más se mueve el conjunto, menos se deja inclinar la cartera, y lo que sobra a un lado sale cruzando | Off: sólo el tope de siempre a la inclinación, y se sale esperando | 0.02 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
-| TG_CARTERA_BOLSA_AVERSION | Con la bolsa cerrada, cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo que pesa el riesgo contra la ganancia: cuanto más alta, menos se mueve la cuenta. TAMANO pasa a ser lo más que se pone | Off: se llena el total con lo que más convence | 5 a 1000, sólo con EN_UNO, SUELTA y APRENDIDO | Sin alguna de ellas o fuera de rango: no arranca |
-| TG_CARTERA_BOLSA_SIN_TOPE | Con la bolsa cerrada, el total no se queda en TAMANO: lo ponen el riesgo, la garantía y la palanca que deja Binance en cada contrato, y el programa pone en cada uno la más alta que deja para lo que se puede llevar de él. TAMANO pasa a decir qué parte de esa cartera se lleva: con 14 va entera | Off: el total no pasa de TAMANO, y cada contrato sigue con la palanca que tenga en la cuenta | `1` enciende, sólo con AVERSION | Sin AVERSION o con otro valor: no arranca |
-| TG_CARTERA_BOLSA_GARANTIA | Con la bolsa cerrada, parte de la cuenta que ocupa la garantía de lo que se quiere llevar. El programa no pasa de una décima más, ni de 0.95 | 0.7 | 0.5 a 0.9, sólo con AVERSION | Sin AVERSION o fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_SEMANA_DOLARES | Lo más que se pone en un contrato con la bolsa abierta, en dólares | Sin tope en dólares | 10 o más, sólo con EN_UNO | Menor de 10 o sin EN_UNO: no arranca |
 | TG_MONEDAS_BOT | Contratos USDT que son del bot; la cartera no los toca | Sin reparto: cuenta entera | Lista USDT por comas, con TG_PARTE_CAPITAL | Sola o mal formada: no arranca |
 | TG_PARTE_CAPITAL | Fracción del patrimonio que es del bot | Cuenta entera para la cartera | Número entre 0 y 1, admite coma | Sola, 0, 1 o no finita: no arranca |
@@ -40,7 +37,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_FAMILIAS_SHA256 | Huella del archivo de familias | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 | TG_CARTERA_BOLSA_QUITA | Contratos de bolsa que esta vez no se operan | Ninguno | SIMBOLOUSDT por comas | Mal escrito: no arranca (sólo con bolsa) |
 | TG_CARTERA_BOLSA_SEMANA_QUITA | Contratos en los que no se abre con la bolsa abierta, porque ahí no pagan. Lo que ya se lleva se sigue llevando, y al abrir su bolsa manda el calendario de aperturas. Con la bolsa cerrada se operan igual | Se abre en todos | Lista USDT por comas | Mal formada: no arranca |
-| TG_CARTERA_BOLSA_SEMANA_REGLA | JSON con la regla que manda con la bolsa abierta según el dinero que haya: `{"quita":["AUSDT"],"reglas":[{"dolares":400,"parte":[0.05,60,1500],"aguanta":120,"gana":40},{"desde":700,"nota":14}]}`. Cómo se escribe, en el apartado de abajo | La de siempre, con SEMANA_DOLARES y SEMANA_QUITA si se dan | Ruta + TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256 | Una cifra que no vale, una regla que falta, SEMANA_DOLARES o SEMANA_QUITA a la vez, o sin EN_UNO: no arranca |
+| TG_CARTERA_BOLSA_SEMANA_REGLA | JSON con la regla que manda con la bolsa abierta según el dinero que haya: `{"quita":["AUSDT"],"reglas":[{"dolares":400,"parte":[0.05,60,1500],"aguanta":120,"gana":40},{"desde":700,"nota":14}]}`. Si lleva `cierres`, también con la bolsa cerrada. Cómo se escribe, en los apartados de abajo | La de siempre, con SEMANA_DOLARES y SEMANA_QUITA si se dan | Ruta + TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256 | Una cifra que no vale, una regla que falta, SEMANA_DOLARES o SEMANA_QUITA a la vez, o sin EN_UNO: no arranca |
 | TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256 | Huella del archivo de la regla | Ninguna | SHA-256 en 64 hexadecimales minúsculos | Distinta o sin archivo impide arrancar |
 
 ## Cada cuánto se decide
@@ -94,6 +91,29 @@ regla no dice va como siempre.
 | gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota, o sólo a éstos si no hay nota o hay una noticia. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 | cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |
+
+## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)
+
+Los fines de semana y los festivos manda otra lista, `cierres`, escrita igual: de menos a más dinero, la primera desde 0, y con el
+mismo 10 % para cambiar de una a otra. Lo que una regla no dice va como digan las opciones, y sin `cierres` va todo como digan ellas.
+Los contratos de Asia que abren el domingo siguen con su regla; de aquí sólo toman `veces`.
+
+| Campo | Qué es | Si no se dice | Valores que admite |
+|---|---|---|---|
+| desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
+| veces | Lo que se pone entre todos, en veces la cuenta. Nunca más que lo que digan las opciones | Lo de las opciones | De 1 a 20 |
+| margen | Cuánto más apartado que uno de dentro tiene que estar uno de fuera para quitarle el sitio, en desviaciones | 0,15 con menos de 1.000 dólares y 0,20 desde ahí | De 0,05 a 1 |
+| en_uno | Lo más que se pone en un contrato, en partes de la cuenta | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 1,2 |
+| pierde | La parte de la cuenta que se puede llevar su peor salto | TG_CARTERA_BOLSA_PIERDE | De 0,01 a 0,2 |
+| suyo | De lo que se negocia de un contrato al día, la parte que se lleva como mucho | 0,002 | De 0,0005 a 0,05 |
+| inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos | 0,30 | De 0,05 a 0,6 |
+| entra | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
+| sale | Lo más que se suelta de un contrato en cada decisión de lo que ya no se quiere, escrito igual | Entero | [de 0 a 1, 10 o más, lo segundo o más] |
+| aversion | Cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo que pesa el riesgo contra la ganancia: cuanto más alta, menos se mueve la cuenta. `veces` pasa a ser lo más que se pone, y `margen` no cuenta. Hacen falta SUELTA y APRENDIDO | Se llena el total con lo que más convence | De 5 a 1.000 |
+| garantia | El total no se queda en `veces`: lo ponen el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta, y una décima más como mucho, sin pasar de 0,95. El programa pone en cada contrato la palanca más alta que deja Binance para lo que se puede llevar de él. `veces` dice qué parte de esa cartera se lleva: con 14 va entera | El total no pasa de `veces`, y cada contrato sigue con la palanca que tenga en la cuenta | De 0,5 a 0,9, con `aversion` |
+
+Al empezar y cada vez que cambia, el programa dice con qué regla va: `BOLSA CERRADA 1798326000000 CON 6550 DOLARES {…}`. `repasa_cierre` la lee de ahí
+para volver a operar el cierre igual, y también la acepta suelta en un archivo (`--simula … REGLA.json`).
 
 ## Del simulador (no gobiernan la corrida real)
 

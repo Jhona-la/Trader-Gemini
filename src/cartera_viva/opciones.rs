@@ -5,29 +5,26 @@ use super::{espera_bolsa, Resultado};
 use std::ffi::OsString;
 
 /// Se encienden con un 1.
-const INTERRUPTORES: [&str; 8] = [
+const INTERRUPTORES: [&str; 7] = [
     "TG_CARTERA_SEIS",
     "TG_CARTERA_BOLSA",
     "TG_CARTERA_BOLSA_CADA_PRECIO",
     "TG_CARTERA_BOLSA_DELANTE",
     "TG_CARTERA_BOLSA_PARADA",
-    "TG_CARTERA_BOLSA_SIN_TOPE",
     "TG_CARTERA_MUEVE",
     "TG_CARTERA_RELEVO",
 ];
 /// Las que llevan un número, una lista o un archivo: su valor lo mira quien las usa.
-const OTRAS: [&str; 33] = [
+const OTRAS: [&str; 31] = [
     "TG_CARTERA_BOLSA_APERTURAS",
     "TG_CARTERA_BOLSA_APERTURAS_SHA256",
     "TG_CARTERA_BOLSA_APRENDIDO",
     "TG_CARTERA_BOLSA_APRENDIDO_SHA256",
-    "TG_CARTERA_BOLSA_AVERSION",
     "TG_CARTERA_BOLSA_CADA",
     "TG_CARTERA_BOLSA_CONTRATOS",
     "TG_CARTERA_BOLSA_EN_UNO",
     "TG_CARTERA_BOLSA_FAMILIAS",
     "TG_CARTERA_BOLSA_FAMILIAS_SHA256",
-    "TG_CARTERA_BOLSA_GARANTIA",
     "TG_CARTERA_BOLSA_PIERDE",
     "TG_CARTERA_BOLSA_QUITA",
     "TG_CARTERA_BOLSA_RESULTADOS",

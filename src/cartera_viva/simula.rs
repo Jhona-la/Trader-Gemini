@@ -1575,9 +1575,6 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             .unwrap(),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
             suelta: numero("TG_CARTERA_BOLSA_SUELTA"),
-            aversion: numero("TG_CARTERA_BOLSA_AVERSION"),
-            sin_tope: std::env::var("TG_CARTERA_BOLSA_SIN_TOPE").as_deref() == Ok("1"),
-            garantia: numero("TG_CARTERA_BOLSA_GARANTIA").unwrap_or(GARANTIA),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()
                 .map(|x| x.parse().unwrap()),
@@ -2295,7 +2292,7 @@ pub(super) mod pruebas_cola {
     #[tokio::test(start_paused = true)]
     async fn la_que_coge_lo_que_hay_no_espera_ni_se_lleva_lo_mismo_dos_veces() {
         let sube = (100, 2, [100.0, 100.0, 104.0, 4.0]);
-        let b = bolsa(&[LIBRO, sube, (200, 2, LIBRO.2)]);
+        let b = bolsa(&[LIBRO, sube, (200, 2, [100.0, 150.0, 103.0, 4.0])]);
         let coge = |id, lado, precio, cantidad| {
             let mut p = pide(id, lado, precio, cantidad);
             p.consulta.push_str("&timeInForce=IOC");
@@ -2315,19 +2312,19 @@ pub(super) mod pruebas_cola {
         ] {
             assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
         }
-        // El de vender se fue y ha vuelto, así que está entero. El de comprar sigue siendo el mismo
+        // El de vender se fue y ha vuelto, así que está entero. El de comprar sigue siendo el mismo, aunque ahora haya más
         hasta(&b, 200).await;
         for (p, llenado) in [
             (coge(6, Compra, 103.0, 5.0), 4.0),
-            (coge(7, Venta, 100.0, 99.0), 98.0),
+            (coge(7, Venta, 100.0, 200.0), 148.0),
         ] {
             assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
         }
         {
             let e = b.al_dia();
             assert!(e.vivas.is_empty() && e.ordenes.values().all(|o| !o.viva));
-            assert_eq!(e.posiciones[0].0, 4.0 - 2.0 + 4.0 - 98.0);
-            let importe = 8.0 * 103.0 + 100.0 * 100.0;
+            assert_eq!(e.posiciones[0].0, 4.0 - 2.0 + 4.0 - 148.0);
+            let importe = 8.0 * 103.0 + 150.0 * 100.0;
             assert_eq!((e.suma.cruzando, e.suma.esperando), (importe, 0.0));
         }
         // De los días sin cantidades en el libro se supone que hay para todo, pero sólo al precio que hay

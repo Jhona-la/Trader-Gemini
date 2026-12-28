@@ -382,10 +382,10 @@ pub struct Reparto {
     /// veces la nota, para venderlo con ganancia. Con cero no se pone a la venta.
     pub contra: f64,
     pub gana: f64,
-    /// Con la bolsa abierta, lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
+    /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// La parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Con ello, la cartera se inclina menos
-    /// cuanto más se mueve el conjunto, y lo que sobra se suelta. Sin ello, el tope de siempre: [`DE_GOLPE`].
+    /// cuanto más se mueve el conjunto, y lo que sobra se suelta. Sin ello, no más que `inclina`.
     pub suelta: Option<f64>,
     /// Con ello se mira a todos a la vez y la palanca sale sola: [`cartera_junta`]. Es lo que pesa el riesgo contra la
     /// ganancia.
@@ -873,8 +873,8 @@ impl Foto {
         let ahora = hace_falta.then(|| self.se_mueve(vistos));
         // Moviéndose todo, la mitad de lo que se puede llevar: la otra mitad es para lo que tarde en salir
         let conjunto = ahora.as_ref().map_or(0.0, |a| a.conjunto);
-        let inclinada = (reparto.suelta.filter(|_| conjunto > 0.0)).map_or(DE_GOLPE, |f| {
-            DE_GOLPE.min(0.5 * f / conjunto / reparto.veces)
+        let inclinada = (reparto.suelta.filter(|_| conjunto > 0.0)).map_or(reparto.inclina, |f| {
+            (reparto.inclina).min(0.5 * f / conjunto / reparto.veces)
         });
         let junta = ahora.as_ref().filter(|_| reparto.aversion.is_some());
         let como_estan = |a: &Ahora| self.como_estan(&apartado, &a.varia, lleva, llega, reparto);
@@ -985,7 +985,7 @@ impl Foto {
         llega: &[bool],
         reparto: &Reparto,
     ) -> (Vec<f64>, Vec<usize>) {
-        self.llena(apartado, lleva, llega, reparto, DE_GOLPE)
+        self.llena(apartado, lleva, llega, reparto, reparto.inclina)
     }
 
     /// El reparto de [`Foto::pesos_por_riesgo`], con lo que se ha apartado cada contrato ya calculado. `inclinada`, lo que puede
@@ -1016,7 +1016,7 @@ impl Foto {
             }
             let cargado = hay * quiere <= 0.0
                 && (cuentas.iter().zip(&inclinadas)).any(|(x, va)| {
-                    va * quiere * x[c.i].signum() >= INCLINADA * (inclinada / DE_GOLPE)
+                    va * quiere * x[c.i].signum() >= INCLINADA * (inclinada / reparto.inclina)
                 });
             let cabe = reparto.tope(c) - (hay * quiere).max(0.0);
             if llega[c.i] && !cargado && cabe > 0.0 {
@@ -1964,6 +1964,13 @@ pub(crate) mod pruebas {
             let (w, _) = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &PRUEBA);
             assert!((suma(&w) - tope).abs() < 1e-9);
             (f.contratos.iter_mut()).for_each(|c| c.con_todos = 1.0);
+            // Si se deja inclinar más, caben dos más
+            let mas = Reparto {
+                inclina: DE_GOLPE + 2.0 * tope,
+                ..PRUEBA
+            };
+            let (w, _) = f.reparte(&[-lado; CONTRATOS_PRUEBA], &NADA, &TODOS, &mas);
+            assert!((suma(&w) - (caben + 2.0) * tope).abs() < 1e-9);
         }
     }
 
