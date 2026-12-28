@@ -8,9 +8,9 @@
 //! - contratos.json, lo que responde Binance de sus contratos, y cierres, un AAAAMMDD.npz por cierre y el AAAAMMDD.tratos del
 //!   que toca. Los hace scripts/cierres_bolsa.py en cuanto se publica el último día, junto con AAAAMMDD.pagos si llega entero.
 //! - caminos/AAAAMMDD.txt, lo que da cada manera de llevar ese cierre con lo aprendido antes de él.
-//! - verdad/AAAAMMDD.txt, lo que dio el programa y lo que da simular lo mismo. Sólo con dinero de verdad.
-//! - caminos_pagos, lo mismo contando la financiación: se usa si están los de todos los cierres. verdad_pagos, lo que dio el
-//!   programa y lo simulado, contándola en los dos: se usa la del cierre que la tenga.
+//! - caminos_pagos, lo mismo contando la financiación: se usa si están los de todos los cierres.
+//! - verdad/AAAAMMDD.txt, lo que dio el programa y lo que da simular lo mismo. Sólo con dinero de verdad, y sin financiación en
+//!   ninguno de los dos: el programa no apunta lo que llevaba en el milisegundo de cada pago.
 //! - aprendido/AAAAMMDD.bin, para operar en los que vienen después, y cuanto/AAAAMMDD.txt, cuánto poner en ellos.
 //! - vigente.json, lo del último, con los nombres con que se le dice al programa (cartera_seis). Con cero veces no hay que
 //!   operar la bolsa cerrada. REPASO.md, el informe.
@@ -202,15 +202,6 @@ fn serie(dias: &[String], hay: impl Fn(&str, &str) -> bool) -> &'static str {
     }
 }
 
-/// Con qué se mira lo que se cumple de lo simulado. Lo de verdad y lo simulado de un cierre llevan siempre lo mismo, los pagos
-/// o ninguno: el que no los tenga no impide usar los de los demás.
-fn comparacion(serie: &str, hay: bool) -> &'static str {
-    match serie == "caminos_pagos" && hay {
-        true => "verdad_pagos",
-        false => "verdad",
-    }
-}
-
 fn lee_pagos(cierre: &mut Cierre, tratos: &Path) -> Resultado<bool> {
     let ruta = tratos.with_extension("pagos");
     if !ruta.try_exists()? {
@@ -322,8 +313,6 @@ struct DeVerdad {
     corrida: Corrida,
     /// Lo que ganó, en partes de la cuenta. Sin la financiación.
     gana: f64,
-    /// Lo que cobró por tener la posición abierta, o pagó, si va con menos. Sin los pagos del cierre no se sabe.
-    pagos: Option<f64>,
     /// La huella de lo aprendido que llevaba. Sin nada, iba con la fórmula.
     huella: Option<String>,
 }
@@ -419,7 +408,6 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                     de,
                     DeVerdad {
                         gana: 0.0,
-                        pagos: cierre.pagos().map(|_| 0.0),
                         huella: m.huella.clone(),
                         corrida: Corrida {
                             cuenta,
@@ -441,22 +429,6 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                 gana -= numero(&e["cantidad"])? * numero(&e["precio"])? + numero(&e["comision"])?;
             }
             suyo.gana += gana / suyo.corrida.cuenta;
-            // Los pagos no los apunta: salen de lo que llevaba en el borde del tramo que le quede más cerca a cada uno
-            for (moneda, pagos) in cierre.pagos().into_iter().flatten() {
-                for (ms, parte) in pagos.iter().map(|(ms, x)| (cierre.empieza + ms, x)) {
-                    if !(desde..hasta).contains(&ms) {
-                        continue;
-                    }
-                    let (llevaba, cual) = match ms - desde <= hasta - ms {
-                        true => (&tenia, 0),
-                        false => (&hechos["posiciones_fin"], 1),
-                    };
-                    if let (Some(q), Some(suma)) = (llevaba.get(moneda), &mut suyo.pagos) {
-                        let vale = numero(q)? * numero(&v["precios"][moneda][cual])?;
-                        *suma -= vale * parte / suyo.corrida.cuenta;
-                    }
-                }
-            }
             suyo.corrida.hasta = hasta.min(cierre.vuelve);
             let suyos = v["precios"].as_object().into_iter().flatten();
             suyo.corrida.contratos.extend(suyos.map(|(s, _)| s.clone()));
@@ -518,8 +490,6 @@ fn compara(
         return Ok(None);
     };
     let (mut gana, mut debia, mut mismo) = (1.0, 1.0, true);
-    // Lo que ganó y lo que tenía que haber ganado, sin contar la financiación en ninguno de los dos
-    let mut sin_pagos: Option<[f64; 2]> = None;
     for h in &hizo {
         let suyo = (sabia.iter().rev())
             .find(|r| fs::read(r).is_ok_and(|b| Some(sha256_hex(&b)) == h.huella));
@@ -531,31 +501,17 @@ fn compara(
         // Si no está aquí lo que llevaba, con lo que se sabía
         mismo &= h.huella.is_none() || suyo.is_some();
         let con = (otro.as_ref().or(visto)).ok_or("no se sabe con qué operó")?;
-        let camino = con.como_el_programa(&h.corrida)?;
-        // Los dos, con lo mismo
-        gana *= 1.0 + h.gana + camino.pagos.and(h.pagos).unwrap_or(0.0);
-        debia *= 1.0 + camino.gana;
-        if cuenta && camino.pagos.is_some() {
-            let sin = con.como_el_programa_con(&h.corrida, false)?.gana;
-            let [suyo, simulado] = sin_pagos.get_or_insert([1.0; 2]);
-            *suyo *= 1.0 + h.gana;
-            *simulado *= 1.0 + sin;
-        }
+        gana *= 1.0 + h.gana;
+        // Lo que ganó no lleva la financiación: lo simulado tampoco
+        debia *= 1.0 + con.como_el_programa_con(&h.corrida, false)?.gana;
     }
     let (gana, debia) = (gana - 1.0, debia - 1.0);
     if cuenta {
-        let guarda = |que, [gana, debia]: [f64; 2]| {
-            let linea = format!("verdad {gana:.6} {debia:.6}\n");
-            write_atomic(&c.de(que, dia, "txt"), linea.as_bytes())
-        };
-        let con = [gana, debia];
-        guarda("verdad", sin_pagos.map_or(con, |x| x.map(|x| x - 1.0)))?;
-        if sin_pagos.is_some() {
-            guarda("verdad_pagos", con)?;
-        }
+        let linea = format!("verdad {gana:.6} {debia:.6}\n");
+        write_atomic(&c.de("verdad", dia, "txt"), linea.as_bytes())?;
     }
     let dice = format!(
-        "\nEl programa, con {} dólares: **{}**. Simulando lo mismo: {}.{}{}\n",
+        "\nEl programa, con {} dólares y sin contar la financiación: **{}**. Simulando lo mismo: {}.{}{}\n",
         dolares(primera.corrida.cuenta),
         por_ciento(gana),
         por_ciento(debia),
@@ -630,8 +586,7 @@ fn repasa(
         informe += &format!("\n{aviso}\n");
     }
     let real = |d: &String| {
-        let que = comparacion(caminos, hay("verdad_pagos", d));
-        let t = fs::read_to_string(c.de(que, d, "txt"))?;
+        let t = fs::read_to_string(c.de("verdad", d, "txt"))?;
         match *t.split_whitespace().collect::<Vec<_>>() {
             ["verdad", real, simulado] => Ok((real.parse::<f64>()?, simulado.parse::<f64>()?)),
             _ => Err(format!("no es lo que dio un cierre de verdad: {t}").into()),
@@ -992,11 +947,8 @@ mod pruebas {
         assert_eq!(serie(&dias, falta), "caminos");
         assert_eq!(serie(&dias, |q, _| q != "pagos"), "caminos");
         assert_eq!(serie(&[], |_, _| true), "caminos");
-        // El caso que debe fallar: una comparación de verdad de antes, sin pagos, deja a todas las que vengan sin ellos
-        assert_eq!(serie(&dias, |q, _| q != "verdad_pagos"), "caminos_pagos");
-        let usa = |serie: &str| [true, false].map(|hay| comparacion(serie, hay));
-        assert_eq!(usa("caminos_pagos"), ["verdad_pagos", "verdad"]);
-        assert_eq!(usa("caminos"), ["verdad", "verdad"]);
+        // Lo de verdad se compara siempre sin pagos: que no los tenga no impide decidir con ellos
+        assert_eq!(serie(&dias, |q, _| q != "verdad"), "caminos_pagos");
     }
 
     /// El caso que debe fallar: que lo que dan los cierres de verdad no cambie nada, o que se decida con caminos a medias.
@@ -1128,23 +1080,6 @@ mod pruebas {
         assert!(c.contratos.iter().eq(["AAA", "CCC"]));
         assert!((otro.gana - 1.0 / 2000.0).abs() < 1e-12 && otro.huella.as_deref() == Some("abc"));
         assert_eq!((otro.corrida.cuenta, otro.corrida.veces), (2000.0, 7.0));
-        // Sin los pagos del cierre no se dice que fueran cero
-        assert_eq!([uno.pagos, otro.pagos], [None; 2]);
-        // A la hora de cerrar AAA lleva dos a 101; al minuto 235 ya no los lleva. BBB vende uno, y en el 355 lo lleva a 49
-        let a_la = |m: u64| minuto(m) - CIERRA;
-        let pagos = json!({"AAA": [[a_la(180), 0.001], [a_la(235), 0.5]], "AAAUSDT": (0..13).map(|k| json!([k * 4 * HORA_MS, 0.7])).collect::<Vec<_>>(),
-            "BBB": [[a_la(305), 0.5], [a_la(355), 0.002], [a_la(360), 0.5]]});
-        let mut paga = vacio();
-        paga.lee_pagos(pagos.to_string().as_bytes()).unwrap();
-        let con: Vec<_> = lo_que_hizo(&carpeta, &paga).unwrap();
-        for (con, sin, paga) in [
-            (&con[0], uno, -2.0 * 101.0 * 0.001 / 1000.0),
-            (&con[1], otro, 49.0 * 0.002 / 2000.0),
-        ] {
-            assert_eq!(con.gana, sin.gana);
-            let dice = con.pagos.unwrap();
-            assert!((dice - paga).abs() < 1e-15, "{dice} {paga}");
-        }
         assert_eq!(
             (c.cada_uno, otro.corrida.cada_uno),
             (None, Some([0.56, 0.09]))
