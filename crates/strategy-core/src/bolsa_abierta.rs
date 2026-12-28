@@ -15,8 +15,8 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie, ANTES,
-    DE_GOLPE, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie,
+    ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -776,6 +776,11 @@ impl Dia {
         reparto.topes(self.series, &self.contratos)
     }
 
+    /// Como [`crate::bolsa_cerrada::Foto::con_todos`].
+    pub fn con_todos(&self) -> Vec<f64> {
+        con_todos(self.series, &self.contratos)
+    }
+
     /// Como [`Dia::pesos`], pero cada contrato lleva lo suyo. Lo que ya se lleva espera en el libro a venderse con ganancia,
     /// y sale si la nota va en contra o si, pasada una hora, ya no va a favor. Al que se llenó a medias y promete como para
     /// entrar se le pide lo que falta, como una entrada más: trae a la vez el peso nuevo y a cuánto se vendería si al final no
@@ -886,7 +891,7 @@ impl Dia {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::bolsa_cerrada::DE_SU_DINERO;
+    use crate::bolsa_cerrada::{DE_GOLPE, DE_SU_DINERO};
     use crate::bosque::HOJA;
 
     mod en_vivo;
