@@ -6602,6 +6602,7 @@ mod pruebas {
     use super::*;
     use serde_json::json;
 
+    mod azar;
     mod cambios;
     mod camino;
     mod por_canal;
