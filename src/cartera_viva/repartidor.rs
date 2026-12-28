@@ -294,6 +294,11 @@ fn toca(desde: &[f64], cuenta: f64, antes: Option<usize>) -> usize {
 }
 
 impl Repartidor {
+    /// ¿La cartera haría caso a este archivo? Quien lo escribe lo pregunta antes.
+    pub fn admite(bytes: &[u8]) -> bool {
+        Self::lee(bytes).is_some()
+    }
+
     pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
         let r: Self = serde_json::from_slice(bytes).ok()?;
         let suben = |v: Vec<f64>| v[0] == 0.0 && v.windows(2).all(|p| p[0] < p[1]);
