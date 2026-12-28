@@ -991,6 +991,7 @@ impl Objetivo {
         memoria: &mut cerrada::Memoria,
     ) {
         let Some(v) = &mut self.vivo else { return };
+        v.al_dinero(cuenta, memoria);
         match v.pesos(mirada, ahora, cuenta, reglas, memoria) {
             Ok(q) => (self.pesos, self.gana, v.mirado) = (q.pesos, q.gana, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
@@ -1669,8 +1670,6 @@ struct Ronda {
     sin_pareja: Mapa<f64>,
     /// En cuántos contratos se tienen órdenes a la vez, si se cuentan.
     contratos: Option<usize>,
-    /// De qué dinero es una orden corriente, en dólares, si no la dice el total.
-    orden: Option<f64>,
     al_segundo: bool,
     mesa: Mesa,
 }
@@ -1857,7 +1856,6 @@ impl Ronda {
             reales,
             sin_pareja,
             contratos: objetivo.vivo.as_ref().map(cerrada::Vivo::contratos),
-            orden: objetivo.vivo.as_ref().and_then(|v| v.orden(capital)),
             al_segundo: objetivo.vivo.as_ref().is_some_and(|v| v.cada() == 1_000),
             mesa,
         })
@@ -1886,13 +1884,14 @@ impl Ronda {
         abre: bool,
         vivo: Option<&cerrada::Vivo>,
     ) {
+        let corriente = vivo.and_then(|v| v.orden(dinero / v.ajustes.veces));
         for (i, s) in self.nombres.iter().enumerate() {
             let Some(&(peso, precio)) = pesos.get(s).filter(|(_, precio)| *precio > 0.0) else {
                 self.mesa.no_abre(i);
                 continue;
             };
             let (f, hay) = (self.filtros[i].limite, self.mesa.posicion(i));
-            let orden = cerrada::minima(dinero, self.orden.or_else(|| vivo?.tope_asia(s)));
+            let orden = cerrada::minima(dinero, corriente.or_else(|| vivo?.tope_asia(s)));
             let q = cerrada::meta(f, hay, peso * dinero, precio, abre, orden);
             self.mesa.quiero(i, q);
             self.reales[i] = Some(precio);

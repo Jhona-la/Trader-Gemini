@@ -88,7 +88,7 @@ regla no dice va como siempre.
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
 | gana | Lo que se lleva espera a venderse a estos puntos básicos más dos veces la nota. Con 0 no se pone a la venta, y no cuenta entre los contratos con orden | 10 | 0, o de 5 a 200 |
-| inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos | 0,30 | De 0,05 a 0,5 |
+| inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 
 ## Del simulador (no gobiernan la corrida real)
 

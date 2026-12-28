@@ -336,7 +336,6 @@ impl Lector {
 impl Ronda {
     pub(super) fn actualizar(&mut self, o: &Objetivo, c: &Cuenta, reglas: &Mapa<Reglas>) {
         let Some(v) = &o.vivo else { return };
-        self.orden = v.orden(reparto::parte_cartera(c.patrimonio));
         self.contratos = Some(v.contratos());
         self.al_segundo = v.cada() == 1_000;
         for (s, &(_, precio)) in &o.pesos {

@@ -31,7 +31,9 @@ pub(super) struct Manda {
     /// Lo que se lleva espera en el libro a venderse a estos puntos básicos, más dos veces lo que diga la nota. Con cero, no se
     /// pone a la venta.
     pub(super) gana: f64,
-    /// Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos.
+    /// Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le
+    /// falta a cada contrato, y no con la parte de esta decisión: por partes entran más del mismo lado, y en las 36 noches de
+    /// octubre a diciembre eso ganaba menos con más dinero y las noches malas eran peores.
     pub(super) inclina: f64,
 }
 

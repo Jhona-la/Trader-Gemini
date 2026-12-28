@@ -824,11 +824,15 @@ impl Dia {
                 Nota::Puntos(x) | Nota::Sitio(x, _) if entra(c) && x.abs() > ENTRA => {
                     entran.push((primero(c), x.signum() * reparto.tope(c), c));
                 }
-                // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo
+                // De lo que no se sabe nada, y de lo que tiene una noticia, se espera lo mínimo, si se espera algo
                 Nota::NoSeSabe | Nota::Noticia(..) if hay != 0.0 => {
                     salida[c.i] = Quiero {
                         peso: hay,
-                        gana: GANA[1] * 1e-4,
+                        gana: if reparto.gana > 0.0 {
+                            GANA[1] * 1e-4
+                        } else {
+                            0.0
+                        },
                     };
                 }
                 _ => {}
@@ -1326,6 +1330,18 @@ mod pruebas {
             for (q, (nota, viejo, hay, sigue, gana)) in q.iter().zip(casos) {
                 assert_eq!(q.peso, if sigue { hay } else { 0.0 }, "{nota:?} {viejo}");
                 assert!((q.gana * 1e4 - gana).abs() < 1e-9, "{nota:?} {}", q.gana);
+            }
+            // Si la regla no pide ganancia, no se pone a la venta nada, tampoco lo que no se sabe cuánto vale
+            let sin = Reparto {
+                contra: 7.0,
+                gana: 0.0,
+                ..REPARTO
+            };
+            let q = d.pesos_por_riesgo(&notas, ahora, &lleva, &[true; N], &viejos, &sin);
+            for (q, (nota, viejo, hay, sigue, _)) in q.unwrap().0.iter().zip(casos) {
+                let sigue = sigue || matches!(nota, Nota::Puntos(x) if !viejo && x.abs() < 7.0);
+                let queda = if sigue { hay } else { 0.0 };
+                assert_eq!((q.peso, q.gana), (queda, 0.0), "{nota:?} {viejo}");
             }
         }
     }

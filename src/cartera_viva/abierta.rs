@@ -2643,13 +2643,18 @@ mod pruebas {
         }
     }
 
-    /// El caso que debe fallar: que con seis mil dólares se siga con la regla de los cincuenta.
+    /// El caso que debe fallar: que con seis mil dólares se siga con la regla de los cincuenta, o que si el dinero cambia de
+    /// escalón a mitad de la hora no se note hasta la siguiente.
     #[tokio::test]
     async fn entre_semana_manda_la_regla_del_dinero_que_hay() {
         let r = json!({"quita": [nombre(4)], "reglas": [{"dolares": 100}, {"desde": 700, "dolares": 300}]});
         let r = Arc::new(Repartidor::lee(r.to_string().as_bytes()).unwrap());
         let reglas = cerrada::catalogo(&info()).unwrap();
-        for (patrimonio, mayor) in [(600.0, 100.0), (6_550.0, 300.0)] {
+        for (antes, patrimonio, mayor) in [
+            (600.0, 600.0, 100.0),
+            (600.0, 6_550.0, 300.0),
+            (6_550.0, 600.0, 100.0),
+        ] {
             let config = Configuracion {
                 tamano: 14.0,
                 en_uno: Some(1.12),
@@ -2659,19 +2664,20 @@ mod pruebas {
                 ..Default::default()
             };
             let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
-            let c = Cuenta {
+            let con = |patrimonio| Cuenta {
                 patrimonio,
                 ..Default::default()
             };
+            let (hora, c) = (con(antes), con(patrimonio));
             let ajustes = ajustes(&config).unwrap();
-            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria).await;
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &hora, &mut memoria).await;
             let mut o = o.unwrap();
             b.salta.store(T + MINUTO_MS, Ordering::Relaxed);
             b.pasa(1);
             let mirada = Mirada::pide(&b, true).await.unwrap();
             o.al_minuto(&mirada, b.ahora(), &c, &reglas, &mut memoria);
             let hay = (o.pesos.values()).fold(0f64, |m, p| m.max(p.0.abs())) * 14.0 * patrimonio;
-            assert!((hay - mayor).abs() < 1e-6, "{patrimonio} {hay}");
+            assert!((hay - mayor).abs() < 1e-6, "{antes} {patrimonio} {hay}");
             assert_eq!(o.pesos[&nombre(4)].0, 0.0);
         }
     }

@@ -366,6 +366,23 @@ impl Vivo {
         self.manda.partes(cuenta).filter(|_| self.abierta())
     }
 
+    /// En cada decisión, la regla del dinero que hay en ese momento. Las de Asia que abren el domingo entran de una vez y van
+    /// como siempre: con una parte cada una.
+    pub(super) fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
+        let Some(r) = &self.ajustes.repartidor else {
+            return;
+        };
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let (i, manda) = r.manda(capital, memoria.manda);
+        if memoria.manda.replace(i) != Some(i) {
+            println!("BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {manda:?}");
+        }
+        self.manda = match self.abierta() {
+            true => manda,
+            false => Manda::siempre(manda.una_vez(capital)),
+        };
+    }
+
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
     pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
         self.manda.una_vez(cuenta).filter(|_| self.abierta())
@@ -435,8 +452,7 @@ impl Vivo {
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
         }
-        let mut reparte =
-            (self.ajustes).reparto(capital, Some(&self.manda).filter(|_| self.abierta()));
+        let mut reparte = (self.ajustes).reparto(capital, self.abierta().then_some(&self.manda));
         // Lo que ocupa lo que se lleva. Lo que espera entrar se decide ahora otra vez, y lo que ya no se quiera se retira: si
         // siguiera contando, con la cuenta casi llena cada cambio llegaría una decisión tarde
         let mut margen = cuenta.clone();
@@ -1002,18 +1018,7 @@ pub(super) fn repartir(
     memoria: &mut Memoria,
 ) -> Resultado<Objetivo> {
     vivo.mirado = ahora;
-    if let Some(r) = &vivo.ajustes.repartidor {
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
-        let (i, manda) = r.manda(capital, memoria.manda);
-        if memoria.manda.replace(i) != Some(i) {
-            println!("BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {manda:?}");
-        }
-        // Las de Asia que abren el domingo entran de una vez y van como siempre: con una parte cada una
-        vivo.manda = match vivo.abierta() {
-            true => manda,
-            false => Manda::siempre(manda.una_vez(capital)),
-        };
-    }
+    vivo.al_dinero(cuenta, memoria);
     let mut o = Objetivo {
         ultima,
         bolsa: true,
