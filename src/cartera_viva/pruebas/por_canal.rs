@@ -2222,3 +2222,35 @@ fn salto_una_vez_por_hora_suma_los_dos_motores_y_descuenta_mantenimiento() {
     let siguiente = comun.salto(T + HORA_MS).unwrap();
     assert!(siguiente.contains("sin modelo") && siguiente.contains("sin tramos"));
 }
+
+#[test]
+fn dos_marcas_piden_la_foto_sin_esperar_treinta_segundos() {
+    let (_, bolsa) = dos_motores(Some(14.));
+    let mut comun = oido::abre(&bolsa.comun);
+    let mut c = cuenta(0., 50.);
+    c.posiciones = [("A".into(), 1.), ("B".into(), -1.)].into();
+    c.marcas = [("A".into(), 100.), ("B".into(), 100.)].into();
+    comun.marcas.insert("A".into(), (T, 1.));
+    comun.marcas.insert("B".into(), (T, 100.));
+    assert!(!comun.alerta_diaria(&c, T, 40.));
+    comun.marcas.insert("A".into(), (T, 95.));
+    comun.marcas.insert("B".into(), (T, 105.));
+    assert!(!comun.alerta_diaria(&c, T, 40.));
+    comun.marcas.insert("B".into(), (T, 106.));
+    assert!(comun.alerta_diaria(&c, T, 40.));
+    drop(comun);
+    // La consulta se adelanta, pero sólo el saldo confirmado mueve la mesa.
+    for (saldo, cantidad) in [(50., 0), (39., 1)] {
+        let mut m = motor();
+        m.freno = Some(0.20);
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.);
+        let pedidos = paso(&mut m, T, &cuenta(0.2, saldo), None);
+        assert_eq!(m.registro.diario.frenada, saldo < 40.);
+        if saldo < 40. {
+            assert_eq!(pedidos.len(), cantidad);
+            assert!(pedidos[0].no_abre() && pedidos[0].precio.is_none());
+            assert!(m.registro.diario.frenada);
+        }
+    }
+}

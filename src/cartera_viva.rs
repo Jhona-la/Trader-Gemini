@@ -1359,6 +1359,34 @@ fn queda(tamano: f64) -> f64 {
     1.0 - (0.05 * tamano).min(0.10)
 }
 
+// Esta rama de join3 no espera ni libros ni señales. Soltar el estado antes de la red.
+async fn cuenta_con_marcas(
+    b: &impl Bolsa,
+    estado: &Mutex<Comun>,
+    contrastar: bool,
+    piso: Option<f64>,
+) -> (Resultado<Cuenta>, Option<u64>) {
+    let foto = b.cuenta(contrastar).await;
+    let alerta = piso.filter(|_| !contrastar).and_then(|limite| {
+        let c = foto.as_ref().ok()?;
+        let ahora = b.ahora();
+        let comun = oido::abre(estado);
+        comun.alerta_diaria(c, ahora, limite).then_some(())?;
+        c.posiciones
+            .keys()
+            .filter_map(|s| {
+                comun.marca(s, ahora)?;
+                Some(comun.marcas[s].0)
+            })
+            .max()
+    });
+    if alerta.is_some() {
+        (b.cuenta(true).await, alerta)
+    } else {
+        (foto, None)
+    }
+}
+
 impl Diario {
     /// `previo` es la última lectura de un día anterior: con ella empieza el día, aunque la red falle
     /// justo a medianoche o el portátil haya dormido. Lo perdido entretanto cuenta contra el freno.
@@ -3653,6 +3681,22 @@ impl Comun {
         (t.checked_sub(hora)? <= MINUTO_MS && p.is_finite() && p > 0.0).then_some(p)
     }
 
+    // Sólo adelanta la consulta. La orden de cierre exige patrimonio confirmado.
+    fn alerta_diaria(&self, c: &Cuenta, ahora: u64, piso: f64) -> bool {
+        let mut estimado = c.patrimonio;
+        let mut caidas = 0;
+        for (s, q) in &c.posiciones {
+            if let (Some(p), Some(base)) = (self.marca(s, ahora), c.marcas.get(s)) {
+                let cambio = q * (p - base);
+                estimado += cambio;
+                if cambio < -1e-8 {
+                    caidas += 1;
+                }
+            }
+        }
+        caidas >= 2 && estimado < piso
+    }
+
     fn capital(&self) -> Option<f64> {
         let c = self.fotos.iter().map(|f| f.patrimonio).reduce(f64::min)?;
         (c.is_finite() && c > 0.0).then_some(c)
@@ -3920,6 +3964,8 @@ struct Motor {
     renovando: bool,
     distancias: Mapa<Distancia>,
     contrastar_cuenta: bool,
+    // Hora de servidor de la última marca de la tanda que provocó el contraste.
+    marca_freno: Option<u64>,
     /// Las últimas lecturas seguidas de la cuenta con cero dólares.
     ceros: u32,
     /// Día y patrimonio de la última lectura de la cuenta.
@@ -3969,6 +4015,7 @@ impl Motor {
             renovando: false,
             distancias: Mapa::new(),
             contrastar_cuenta: true,
+            marca_freno: None,
             ceros: 0,
             ultima_lectura: None,
             rechazadas: Mapa::new(),
@@ -5967,8 +6014,14 @@ async fn vigilar<B: Bolsa>(
                 let _ = bolsa.datos(Dato::Libros).await;
             });
         }
+        let diario = &motor.registro.diario;
+        let piso = diario
+            .inicio
+            .filter(|_| !diario.frenada)
+            .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x));
+        let estado = Arc::clone(&motor.comun);
         let lectura = futures_util::future::join3(
-            b.cuenta(contrastar),
+            cuenta_con_marcas(b.as_ref(), &estado, contrastar, piso),
             async {
                 if let Some((v, _)) = locales {
                     leer_libros(&v, inicio)
@@ -5992,7 +6045,12 @@ async fn vigilar<B: Bolsa>(
                 }
             },
         );
-        let (mut cuenta, libros, mirada) = esperar!(lectura);
+        let ((mut cuenta, alerta), libros, mirada) = esperar!(lectura);
+        if alerta.is_some() {
+            motor.marca_freno = alerta;
+            contrastar = true;
+            motor.contrastar_cuenta = true;
+        }
         if let (Some(_), Ok(c)) = (privado, &cuenta) {
             let consultas = motor.por_conciliar(c);
             let leer = consultas.iter().map(|p| b.orden(p));
@@ -6209,6 +6267,9 @@ async fn vigilar<B: Bolsa>(
         };
         motor.cuidar(&b, &foto);
         let decision = motor.decidir(foto);
+        if cuenta.is_some() && !motor.registro.diario.frenada {
+            motor.marca_freno = None;
+        }
         let salto = oido::abre(&motor.comun).salto(ahora);
         salto.inspect(|linea| println!("{linea}"));
         if let Some(c) = privado {
@@ -6328,6 +6389,7 @@ impl<B: Bolsa> Camino<'_, B> {
             .hasta
             .map(|h| h.saturating_sub(self.config.recoge * MINUTO_MS));
         let compartido = self.config.tope.map(|_| Arc::clone(&motor.comun));
+        let marca_freno = motor.marca_freno;
         let mut lanzar = |p: Pedido| {
             if let (Some(t), Some(_)) = (&mut self.tramo, p.esperado) {
                 t.pide(&p.simbolo);
@@ -6356,6 +6418,13 @@ impl<B: Bolsa> Camino<'_, B> {
                 let respuesta = if !respaldo || !vigente || !p.puede_salir(ahora, t, libro) {
                     Ok(Respuesta::SinTurno)
                 } else if p.no_abre() && p.precio.is_none() {
+                    if let Some(u) = marca_freno.filter(|_| p.esperado.is_some()) {
+                        eprintln!(
+                            "FRENO marca={u} cierre={} demora_ms={}",
+                            p.simbolo,
+                            t.saturating_sub(u)
+                        );
+                    }
                     bolsa.orden(&p).await
                 } else if let Some(fin) = vence.filter(|fin| Instant::now() <= *fin) {
                     VENCE_LIBRO.scope(fin, bolsa.orden(&p)).await

@@ -766,6 +766,7 @@ impl Plaza {
 
 #[derive(Default)]
 struct Simulada {
+    probar_freno: bool,
     plaza: Mutex<Plaza>,
     heredadas: Mutex<Vec<Value>>,
     historicas: Mutex<usize>,
@@ -781,7 +782,17 @@ impl Bolsa for Simulada {
     async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
         self.plaza.lock().unwrap().procesar(s, p)
     }
-    async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+    async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
+        if self.probar_freno {
+            if contrastar {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                return Ok(cuenta(0.2, 39.));
+            }
+            let mut c = cuenta(0., 50.);
+            c.posiciones = [(A.into(), 1.), (B.into(), -1.)].into();
+            c.marcas = [(A.into(), 100.), (B.into(), 100.)].into();
+            return Ok(c);
+        }
         let posiciones = self.plaza.lock().unwrap().posiciones.clone();
         Ok(Cuenta {
             marcas: posiciones.keys().map(|s| (s.clone(), 100.0)).collect(),
@@ -1241,6 +1252,32 @@ async fn tras_el_corte_adopta_y_al_terminar_no_quedan_paradas_ni_relojes() {
         .iter()
         .any(|(_, q, _, _)| q.ends_with("countdownTime=0")));
     assert!(!m.bloqueada(A, T + 60_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn de_la_marca_al_primer_cierre_con_ochenta_ms_de_red() {
+    let b = Simulada {
+        probar_freno: true,
+        ..Default::default()
+    };
+    b.plaza.lock().unwrap().avanzar(T);
+    for antes in [true, false] {
+        let mut m = motor();
+        m.freno = Some(0.20);
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.);
+        oido::abre(&m.comun).marcas = [(A.into(), (T, 95.)), (B.into(), (T, 106.))].into();
+        let inicio = Instant::now();
+        if antes {
+            tokio::time::sleep(Duration::from_millis(29_999)).await;
+        }
+        let (foto, alerta) = cuenta_con_marcas(&b, &m.comun, antes, Some(40.)).await;
+        assert_eq!(alerta, (!antes).then_some(T));
+        let pedidos = paso(&mut m, T, &foto.unwrap(), None);
+        assert!(pedidos[0].no_abre() && pedidos[0].precio.is_none());
+        let ms = inicio.elapsed().as_millis();
+        assert_eq!(ms, if antes { 30_079 } else { 80 });
+    }
 }
 
 #[tokio::test]
