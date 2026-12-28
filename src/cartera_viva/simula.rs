@@ -192,8 +192,9 @@ struct Estado {
     /// A qué precios se negoció en cada segundo, si se sabe.
     pasan: Option<Vec<f32>>,
     suma: Suma,
-    /// Lo que se ha cogido ya del mejor precio de cada lado de un contrato, y a qué precio: lo grabado sigue enseñándolo.
-    cogido: BTreeMap<(usize, bool), (f64, f64)>,
+    /// Lo que se ha cogido ya del mejor precio de cada lado de un contrato de la cola, mientras no cambie: lo grabado sigue
+    /// enseñándolo. El de comprar es el lado del que vende.
+    cogido: BTreeMap<(usize, bool), f64>,
     /// Como los enseña `userTrades`: milisegundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
 }
@@ -878,7 +879,13 @@ impl Estado {
             if clase & 2 != 0 {
                 self.medidas.valora(&c, ms.saturating_sub(1));
                 self.ms = ms;
-                let antes = c.puntas[i].replace([p, q, valor(24) * factor, valor(32)]);
+                let ahora = [p, q, valor(24) * factor, valor(32)];
+                let antes = c.puntas[i].replace(ahora);
+                for (k, vende) in [(0, true), (2, false)] {
+                    if antes.is_none_or(|a| a[k] != ahora[k]) {
+                        self.cogido.remove(&(i, vende));
+                    }
+                }
                 if vale {
                     c.toca(self, i, antes);
                 }
@@ -1154,8 +1161,8 @@ impl Grabada {
         if dato(&p.consulta, "timeInForce") == Some(api::TIME_IN_FORCE_IOC) {
             let vende = lado == Lado::Venta;
             let contra = if vende { compra } else { venta };
-            let antes = (e.cogido.get(&(i, vende))).filter(|(precio, _)| *precio == contra);
-            let antes = antes.map_or(0.0, |(_, q)| *q);
+            let suyo = (self.de[i], vende);
+            let antes = e.cogido.get(&suyo).copied().unwrap_or(0.0);
             let visible = match e.cola.as_ref().and_then(|c| c.puntas[self.de[i]]) {
                 Some([_, qb, _, qa]) if cruza => [qa, qb][usize::from(vende)] - antes,
                 None if cruza => cantidad,
@@ -1163,7 +1170,7 @@ impl Grabada {
             };
             let paso = lote();
             let coge = ((cantidad.min(visible) / paso + 1e-6).floor() * paso).max(0.0);
-            e.cogido.insert((i, vende), (contra, antes + coge));
+            e.cogido.insert(suyo, antes + coge);
             e.medidas.ordenes[usize::from(e.medidas.extra.contains(&p.id))] += 1;
             let o = Orden {
                 moneda: i,
@@ -2284,7 +2291,8 @@ pub(super) mod pruebas_cola {
     /// de lo que se ve, lo mismo dos veces o a otro precio, o que lo que no cogió se quede esperando.
     #[tokio::test(start_paused = true)]
     async fn la_que_coge_lo_que_hay_no_espera_ni_se_lleva_lo_mismo_dos_veces() {
-        let b = bolsa(&[LIBRO, (100, 2, [100.0, 100.0, 104.0, 4.0])]);
+        let sube = (100, 2, [100.0, 100.0, 104.0, 4.0]);
+        let b = bolsa(&[LIBRO, sube, (200, 2, LIBRO.2)]);
         let coge = |id, lado, precio, cantidad| {
             let mut p = pide(id, lado, precio, cantidad);
             p.consulta.push_str("&timeInForce=IOC");
@@ -2304,16 +2312,21 @@ pub(super) mod pruebas_cola {
         ] {
             assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
         }
-        hasta(&b, 100).await;
-        assert_eq!(
-            b.orden(&coge(6, Compra, 104.0, 3.0)).await.unwrap(),
-            parte(3.0)
-        );
-        let e = b.al_dia();
-        assert!(e.vivas.is_empty() && e.ordenes.values().all(|o| !o.viva));
-        assert_eq!(e.posiciones[0].0, 3.0 + 1.0 - 2.0 + 3.0);
-        let importe = 4.0 * 103.0 + 2.0 * 100.0 + 3.0 * 104.0;
-        assert_eq!((e.suma.cruzando, e.suma.esperando), (importe, 0.0));
+        // El de vender se fue y ha vuelto, así que está entero. El de comprar sigue siendo el mismo
+        hasta(&b, 200).await;
+        for (p, llenado) in [
+            (coge(6, Compra, 103.0, 5.0), 4.0),
+            (coge(7, Venta, 100.0, 99.0), 98.0),
+        ] {
+            assert_eq!(b.orden(&p).await.unwrap(), parte(llenado), "{p:?}");
+        }
+        {
+            let e = b.al_dia();
+            assert!(e.vivas.is_empty() && e.ordenes.values().all(|o| !o.viva));
+            assert_eq!(e.posiciones[0].0, 4.0 - 2.0 + 4.0 - 98.0);
+            let importe = 8.0 * 103.0 + 100.0 * 100.0;
+            assert_eq!((e.suma.cruzando, e.suma.esperando), (importe, 0.0));
+        }
         // De los días sin cantidades en el libro se supone que hay para todo, pero sólo al precio que hay
         let mut b = bolsa(&[]);
         b.columnas = 3;

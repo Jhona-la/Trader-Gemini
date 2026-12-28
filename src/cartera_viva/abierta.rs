@@ -2068,14 +2068,55 @@ mod pruebas {
         assert_eq!((aviso, pedidos), prueba(true).await);
     }
 
-    /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden y
-    /// de cuántos dólares.
+    /// La feria con el reloj de la prueba, para el motor entero. Apunta cuándo se piden los índices, y cuándo sale cada orden, de
+    /// cuántos dólares y si espera en el libro.
     struct EnMarcha {
         canal: Option<Canal>,
         feria: Feria,
         empieza: tokio::time::Instant,
+        /// Cuándo no contestan los libros donde se opera.
+        ciego: std::ops::Range<u64>,
         indices: Mutex<Vec<u64>>,
-        puestas: Mutex<Vec<(String, u64, f64)>>,
+        puestas: Mutex<Vec<(String, u64, f64, bool)>>,
+    }
+
+    impl EnMarcha {
+        fn nueva(canal: Option<Canal>, feria: Feria, ciego: std::ops::Range<u64>) -> Self {
+            feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
+            Self {
+                canal,
+                feria,
+                empieza: tokio::time::Instant::now(),
+                ciego,
+                indices: Mutex::default(),
+                puestas: Mutex::default(),
+            }
+        }
+
+        /// Ocho minutos de un lunes de madrugada.
+        async fn corre(self: &Arc<Self>, ajustes: Ajustes, cada_precio: bool) {
+            let quien = (std::process::id(), std::thread::current().id());
+            let carpeta = std::env::temp_dir().join(format!("abierta_en_marcha_{quien:?}"));
+            std::fs::create_dir_all(&carpeta).unwrap();
+            let semana = ajustes.semana.clone();
+            let config = Configuracion {
+                activa: true,
+                bolsa: true,
+                cada_precio,
+                semana: semana.as_ref(),
+                en_uno: ajustes.en_uno,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 8 * MINUTO_MS),
+                referencia: Some((dia_utc(T), 1e5)),
+                tamano: ajustes.veces,
+                ..Default::default()
+            };
+            let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+            let fin = vigilar(Arc::clone(self), Receta::Bolsa(ajustes), registro, config).await;
+            std::fs::remove_dir_all(&carpeta).unwrap();
+            fin.unwrap();
+        }
     }
 
     impl Bolsa for EnMarcha {
@@ -2089,10 +2130,12 @@ mod pruebas {
             T + 20_000 + self.empieza.elapsed().as_millis() as u64
         }
         async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
-            self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
+            let ahora = self.ahora();
+            self.feria.ahora.store(ahora, Ordering::Relaxed);
             match dato {
                 Dato::Hora => return Ok(Value::Null),
-                Dato::Indices => self.indices.lock().unwrap().push(self.ahora()),
+                Dato::Libros if self.ciego.contains(&ahora) => return Err("sin libros".into()),
+                Dato::Indices => self.indices.lock().unwrap().push(ahora),
                 _ => {}
             }
             self.feria.datos(dato).await
@@ -2119,7 +2162,9 @@ mod pruebas {
                     suyo.unwrap().parse::<f64>().unwrap()
                 };
                 let dolares = de("quantity=") * de("price=");
-                (self.puestas.lock().unwrap()).push((p.simbolo.clone(), self.ahora(), dolares));
+                let espera = p.consulta.contains("timeInForce=GTX");
+                let puesta = (p.simbolo.clone(), self.ahora(), dolares, espera);
+                self.puestas.lock().unwrap().push(puesta);
             }
             Ok(Respuesta::Parte {
                 llenado: 0.0,
@@ -2147,39 +2192,14 @@ mod pruebas {
             (con_tope.clone(), false),
             (con_tope, true),
         ] {
-            let (tamano, tope) = (ajustes.veces, ajustes.dolares);
+            let tope = ajustes.dolares;
             let feria = Feria::nueva(T);
             let canal = if por_precio {
                 Some(Canal::falso(&Mirada::pide(&feria, true).await.unwrap()))
             } else {
                 None
             };
-            let b = Arc::new(EnMarcha {
-                canal,
-                feria,
-                empieza: tokio::time::Instant::now(),
-                indices: Mutex::default(),
-                puestas: Mutex::default(),
-            });
-            b.feria.salta.store(T + 4 * MINUTO_MS, Ordering::Relaxed);
-            let carpeta =
-                std::env::temp_dir().join(format!("abierta_en_marcha_{}", std::process::id()));
-            std::fs::create_dir_all(&carpeta).unwrap();
-            let semana = ajustes.semana.clone();
-            let config = Configuracion {
-                activa: true,
-                bolsa: true,
-                cada_precio: por_precio,
-                semana: semana.as_ref(),
-                en_uno: ajustes.en_uno,
-                estado: &carpeta.join("estado.json"),
-                alto: &carpeta.join("ALTO"),
-                hasta: Some(T + 8 * MINUTO_MS),
-                referencia: Some((dia_utc(T), 1e5)),
-                tamano,
-                ..Default::default()
-            };
-            let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+            let b = Arc::new(EnMarcha::nueva(canal, feria, 0..0));
             let enviar = async {
                 let Some(canal) = b.canal() else { return };
                 // A 24,662 s, entre el pulso de 24,500 y el de 24,750. Antes, la ruta sigue hablando.
@@ -2189,10 +2209,7 @@ mod pruebas {
                     canal.inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":indice}));
                 }
             };
-            let lazo = vigilar(Arc::clone(&b), Receta::Bolsa(ajustes), registro, config);
-            let (fin, ()) = tokio::join!(lazo, enviar);
-            std::fs::remove_dir_all(&carpeta).unwrap();
-            fin.unwrap();
+            tokio::join!(b.corre(ajustes, por_precio), enviar);
             let pedidos = b.feria.han_pedido();
             assert_eq!(
                 pedidos.iter().filter(|p| p.1 == 61).count(),
@@ -2204,16 +2221,16 @@ mod pruebas {
             assert!((1..8).all(|m| minutos.contains(&m)), "{minutos:?}");
             let puestas = b.puestas.lock().unwrap();
             if por_precio {
-                let (s, t, _) = puestas.first().expect("el cruce no despertó al motor");
+                let (s, t, ..) = puestas.first().expect("el cruce no despertó al motor");
                 assert_eq!(s, "C03USDT");
                 assert!((24_662..24_750).contains(&(t - T)), "{puestas:?}");
                 assert!(puestas
                     .iter()
-                    .any(|(s, t, _)| s == "C04USDT" && (240_000..242_000).contains(&(t - T))));
+                    .any(|(s, t, ..)| s == "C04USDT" && (240_000..242_000).contains(&(t - T))));
                 continue;
             }
             for s in ["C03USDT", "C04USDT"] {
-                let (_, t, dolares) = puestas.iter().find(|(x, ..)| x == s).expect(s);
+                let (_, t, dolares, _) = puestas.iter().find(|(x, ..)| x == s).expect(s);
                 assert!(
                     (4 * MINUTO_MS..4 * MINUTO_MS + 2_000).contains(&(t - T)),
                     "{s} {t}"
@@ -2226,6 +2243,31 @@ mod pruebas {
             assert!(puestas
                 .iter()
                 .all(|(s, ..)| s == "C03USDT" || s == "C04USDT"));
+        }
+    }
+
+    /// En el minuto cuatro dos prometen tanto que no esperan, pero no se ven los libros hasta un rato después. El caso que debe
+    /// fallar: que al volver los libros se coja lo que prometía hace medio minuto.
+    #[tokio::test(start_paused = true)]
+    async fn lo_que_no_se_pudo_coger_a_tiempo_espera_en_el_libro() {
+        let cuatro = T + 4 * MINUTO_MS;
+        for (tarda, espera) in [(5_000, false), (30_000, true)] {
+            let ajustes = Ajustes {
+                veces: 14.0,
+                en_uno: Some(1.12),
+                pierde: 0.18,
+                semana: Some(sabe_del_sitio()),
+                ..con_regla(json!({"dolares": 400, "cruza": [15, 150]}))
+            };
+            let ciego = cuatro - 500..cuatro + tarda;
+            let b = Arc::new(EnMarcha::nueva(None, Feria::nueva(T), ciego));
+            b.corre(ajustes, false).await;
+            let puestas = b.puestas.lock().unwrap();
+            for s in ["C03USDT", "C04USDT"] {
+                let p = puestas.iter().find(|p| p.0 == s).expect(s);
+                assert!((tarda..tarda + 2_000).contains(&(p.1 - cuatro)), "{p:?}");
+                assert_eq!(p.3, espera, "{p:?}");
+            }
         }
     }
 

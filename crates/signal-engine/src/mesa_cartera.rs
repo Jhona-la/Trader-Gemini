@@ -15,6 +15,8 @@ const REPASO_MS: u64 = 30_000;
 /// Con cupo de órdenes, la que ha vivido menos que esto no se cambia por otra: a quien quita casi todo antes de cinco
 /// segundos Binance no le deja abrir.
 const VIDA_MS: u64 = 5_250;
+/// Lo que vale la orden de coger lo que haya. Da para quitar antes la que espera.
+const COGE_MS: u64 = 10_000;
 /// «Esa orden no existe» sólo se cree cuando ya no puede llegar: el doble del `recvWindow` de 5 s.
 pub const NO_LLEGA_MS: u64 = 10_000;
 
@@ -99,6 +101,8 @@ struct Viva {
     quitando: bool,
     /// Si no es para llegar a la meta sino para vender con ganancia lo que ya se lleva, a qué precio se quería.
     ganando: Option<f64>,
+    /// Si es la que coge lo que hay, lo que se le había dicho: si no llega a salir, se vuelve a pedir igual.
+    cogiendo: Option<(f64, Option<u64>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,8 +116,8 @@ struct Linea {
     aparte: Option<f64>,
     /// Ese precio, desde que se vio el libro.
     gana_en: Option<f64>,
-    /// De lo que falta por abrir, los dólares que no esperan en el libro.
-    coge: Option<f64>,
+    /// De lo que falta por abrir, los dólares que no esperan en el libro, y desde cuándo.
+    coge: Option<(f64, Option<u64>)>,
 }
 
 /// Un precio que se ha movido menos que esto no merece mover la orden que espera la ganancia.
@@ -228,13 +232,18 @@ impl Mesa {
             let l = &mut self.lineas[moneda];
             (l.meta, l.empezo_ms, l.enviada_ms) = (meta, None, None);
             (l.aparte, l.gana_en, l.coge) = (None, None, None);
+            if let Some(v) = &mut l.viva {
+                v.cogiendo = None;
+            }
         }
     }
 
     /// Lo que falta por abrir promete tanto que no espera: antes que nada se coge lo que haya al mejor precio del otro lado, una
-    /// vez y hasta estos dólares, y lo demás espera en el libro como siempre. Va después de [`Mesa::quiero`].
+    /// vez y hasta estos dólares, y lo demás espera en el libro como siempre. Va después de [`Mesa::quiero`], y si en
+    /// [`COGE_MS`] no se ha podido, ya no se sabe si lo sigue prometiendo y espera todo.
     pub fn coge(&mut self, moneda: usize, dolares: f64) {
-        self.lineas[moneda].coge = Some(dolares).filter(|x| x.is_finite() && *x > 0.0);
+        let vale = dolares.is_finite() && dolares > 0.0;
+        self.lineas[moneda].coge = vale.then_some((dolares, None));
     }
 
     /// Lo que se lleva se queda como está, y espera en el libro a venderse entero con esta ganancia desde el precio medio de
@@ -284,8 +293,9 @@ impl Mesa {
         if l.viva.is_some_and(|v| v.id == id && v.moviendo.is_some()) {
             return self.resultado_movimiento(moneda, id, None);
         }
-        if l.viva.is_some_and(|v| v.id == id) {
+        if let Some(v) = l.viva.filter(|v| v.id == id) {
             (l.viva, l.enviada_ms) = (None, None);
+            l.coge = l.coge.or(v.cogiendo);
         }
     }
 
@@ -342,9 +352,13 @@ impl Mesa {
             let cierra = gana.is_some() || falta.is_some_and(|f| f.2);
             let queda = cupo.is_none_or(|q| if cierra { q.cerrar > 0 } else { q.abrir > 0 });
             let resta = l.meta - l.posicion;
-            // Sin cupo, sin libro o con menos de una orden, todo espera
-            let coge = (l.coge.zip(falta)).filter(|_| !freno && queda);
-            let coge = coge.and_then(|(x, falta)| de_golpe(x, falta, regla, real));
+            l.coge = (l.coge.map(|(x, t)| (x, t.or(Some(ahora_ms)))))
+                .filter(|(_, t)| t.is_some_and(|t| ahora_ms.saturating_sub(t) < COGE_MS));
+            // Sin libro o con menos de una orden, todo espera. Y con la última del cupo también: si la gastara la que coge, lo que
+            // no hubiera se quedaría sin orden hasta el ciclo siguiente
+            let caben = cupo.is_none_or(|q| q.abrir > 1);
+            let coge = (l.coge.zip(falta)).filter(|_| !freno && caben);
+            let coge = coge.and_then(|((x, _), falta)| de_golpe(x, falta, regla, real));
             // una orden viva se deja acabar aunque su resto ya no llegue al mínimo
             let lado = hacia_la_meta.map(|v| v.lado).or(falta.map(|f| f.0));
             let quiere = match lado {
@@ -457,8 +471,11 @@ impl Mesa {
                     precio,
                 });
                 // Una vez, y lo que no coja se pone a esperar en cuanto conteste
-                (l.coge, l.enviada_ms) = (None, None);
-                l.viva = Some(Viva::nueva(id, lado, cantidad, ahora_ms));
+                l.enviada_ms = None;
+                l.viva = Some(Viva {
+                    cogiendo: l.coge.take(),
+                    ..Viva::nueva(id, lado, cantidad, ahora_ms)
+                });
                 continue;
             }
             let espera = l
@@ -546,6 +563,7 @@ impl Viva {
             hablado_ms: ahora_ms,
             quitando: false,
             ganando: None,
+            cogiendo: None,
         }
     }
 }
@@ -1087,6 +1105,7 @@ mod tests {
 
     #[test]
     fn nunca_repite_ni_se_pasa_y_siempre_llega() {
+        let mut cogidas = 0;
         for semilla in 1..=60 {
             for fallos in [0.0, 0.1, 0.4] {
                 let (bolsa, metas, mesa) = corrida(semilla, fallos);
@@ -1107,9 +1126,10 @@ mod tests {
                 }
                 assert!(bolsa.mandadas > N, "no ha hecho nada");
                 assert!(bolsa.ganancias > 0, "ninguna esperó a ganar");
-                assert!(bolsa.cogidas > 0, "ninguna cogió lo que había");
+                cogidas += bolsa.cogidas;
             }
         }
+        assert!(cogidas > 500, "casi ninguna cogió lo que había: {cogidas}");
     }
 
     fn libro(ahora: u64) -> [Cotizacion; 1] {
@@ -1472,7 +1492,8 @@ mod tests {
     }
 
     /// El libro va de 99 a 101. El caso que debe fallar: que lo que más promete espere en el libro como los demás, que coja más de
-    /// lo pedido o dos veces en la misma decisión, que lo que no había se quede sin orden, o que así se venda lo que se lleva.
+    /// lo pedido o dos veces en la misma decisión, que lo que no había se quede sin orden, que así se venda lo que se lleva, o que
+    /// si no cabe se quede esperando.
     #[test]
     fn lo_que_promete_coge_primero_lo_que_hay_y_lo_demas_espera() {
         for (meta, lado, contra, suyo) in [
@@ -1528,6 +1549,33 @@ mod tests {
                     .all(|v| matches!(v, Mandato::Preguntar { .. })));
             }
         }
+        // Si no hubo sitio para mandarla se vuelve a pedir igual, salvo que ya sea tarde o se quiera otra cosa
+        for (tarda, otra, vuelve) in [
+            (250, false, true),
+            (9_999, false, true),
+            (10_000, false, false),
+            (250, true, false),
+        ] {
+            let mut m = una(0.0);
+            m.quiero(0, 5.0);
+            m.coge(0, 204.0);
+            let pasa = |m: &mut Mesa, ms| m.segundo(ms, &libro(ms), &[f64::NAN], false);
+            assert!(matches!(pasa(&mut m, 0)[..], [Mandato::Coger { .. }]));
+            if otra {
+                m.quiero(0, 5.0);
+            }
+            m.no_salio(0, 7);
+            let v = pasa(&mut m, tarda);
+            assert_eq!(
+                matches!(v[..], [Mandato::Coger { id: 8, .. }]),
+                vuelve,
+                "{v:?}"
+            );
+            assert!(
+                vuelve || matches!(v[..], [Mandato::Poner { id: 8, .. }]),
+                "{v:?}"
+            );
+        }
         // Lo que se lleva y sobra no se coge: se vende esperando. Sin cupo, con el freno, sin libro o con menos de una orden, tampoco
         let quieta = |lleva, meta, dolares, cupo: Option<u32>, freno, roto| {
             let mut m = una(lleva);
@@ -1549,14 +1597,27 @@ mod tests {
             !v.iter().any(|v| matches!(v, Mandato::Coger { .. }))
         };
         assert!(!quieta(0.0, 5.0, 204.0, None, false, false));
-        assert!(!quieta(1.0, 5.0, 204.0, Some(1), false, false));
+        assert!(!quieta(1.0, 5.0, 204.0, Some(2), false, false));
         assert!(quieta(5.0, 1.0, 204.0, None, false, false));
-        assert!(quieta(0.0, 5.0, 204.0, Some(0), false, false));
+        assert!(quieta(0.0, 5.0, 204.0, Some(1), false, false));
         assert!(quieta(0.0, 5.0, 204.0, None, true, false));
         assert!(quieta(0.0, 5.0, 204.0, None, false, true));
         assert!(quieta(0.0, 5.0, 0.0, None, false, false));
         assert!(quieta(0.0, 5.0, 0.5, None, false, false));
         assert!(quieta(0.0, 5.0, f64::NAN, None, false, false));
+        // Con la última del cupo, la que espera ni se quita
+        let mut m = una(0.0);
+        let mut pasa = |s: u64, coge| {
+            m.quiero(0, 5.0);
+            m.coge(0, coge);
+            m.quedan(vec![Quedan {
+                abrir: 1,
+                cerrar: 1,
+            }]);
+            m.segundo(s * 1000, &libro(s * 1000), &[f64::NAN], false)
+        };
+        assert!(matches!(pasa(0, 0.0)[..], [Mandato::Poner { id: 7, .. }]));
+        assert!(pasa(20, 204.0).is_empty());
     }
 
     /// El libro de estas pruebas va de 99 a 101. El caso que debe fallar: perseguirse a sí misma escalón a escalón.

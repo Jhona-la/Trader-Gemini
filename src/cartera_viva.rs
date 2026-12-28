@@ -4160,7 +4160,6 @@ impl Motor {
                                 let abre = o.abre(ahora);
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
-                                r.coge(&o.coge);
                             }
                             self.ronda = Some(r);
                         }
@@ -5378,6 +5377,7 @@ async fn vigilar<B: Bolsa>(
                 }
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
+                // Sólo aquí: la ronda que se hace otra vez en la misma decisión no lo repite
                 r.coge(&o.coge);
                 metas = va;
             }
@@ -6702,7 +6702,7 @@ mod pruebas {
     }
 
     /// El libro va de 100 a 101. El caso que debe fallar: que la que coge lo que hay salga a mercado o esperando, a otro precio,
-    /// con un libro viejo, o que lo que no cogió no se ponga a esperar.
+    /// con un libro viejo o dos veces, o que lo que no cogió no se ponga a esperar.
     #[test]
     fn lo_que_no_espera_sale_al_mejor_precio_del_otro_lado_y_sin_quedarse() {
         for (peso, compra, contra, suyo) in [(0.1, true, "101", "100"), (-0.1, false, "100", "101")]
@@ -6711,7 +6711,16 @@ mod pruebas {
             // Los dólares dan para cuatro décimas
             let dolares = 0.4 * contra.parse::<f64>().unwrap();
             o.coge = Mapa::from([(S.into(), dolares), ("OTROUSDT".into(), 40.0)]);
+            // Se le dice al cambiar las metas, una vez en cada decisión: la ronda que se hace otra vez no lo repite
             let mut m = motor();
+            let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
+            assert!(p[0].consulta.contains("timeInForce=GTX"));
+            let quieta = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
+            let mut m = motor();
+            assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&quieta)).is_empty());
+            let r = m.ronda.as_mut().unwrap();
+            r.mueve(&o.pesos, INICIO, true);
+            r.coge(&o.coge);
             let p = paso(&mut m, T, &cuenta(0.0, INICIO), Some(&o));
             assert_eq!(p.len(), 1);
             let (lado, pierna) = [("SELL", "SHORT"), ("BUY", "LONG")][usize::from(compra)];
