@@ -1270,6 +1270,25 @@ fn el_minimo_a_mercado_se_mide_despues_del_tope() {
 
 // Rojo quitando «q.cerrar > 1» de Cupo::reservar: entra el 48 y ninguno guarda sitio para salir.
 #[test]
+fn treinta_y_tres_sin_esperar_el_primer_acuse() {
+    let (_, mut bolsa) = dos_motores(None);
+    let nombres: Vec<_> = (0..33).map(|i| format!("C{i:02}")).collect();
+    let metas: Vec<_> = nombres.iter().map(|s| (s.as_str(), 0.1)).collect();
+    let c = cuenta(0., 50.);
+    let primera = decidir_en(&mut bolsa, T, &c, &metas);
+    assert_eq!(primera.len(), 33);
+    assert_eq!(
+        primera
+            .iter()
+            .map(|p| &p.simbolo)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        33
+    );
+    assert!(decidir_en(&mut bolsa, T + 100, &c, &metas).is_empty());
+}
+
+#[test]
 fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     let (mut a, mut b) = dos_motores(None);
     let c = cuenta(0.0, 50.0);
@@ -1286,8 +1305,8 @@ fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     };
     let (bolsa, seis) = metas.split_at(28);
     let primeras = turno(&mut b, 0, bolsa);
-    assert_eq!(primeras.len(), 16);
-    assert_eq!(turno(&mut b, 1_000, bolsa).len(), 12);
+    assert_eq!(primeras.len(), 28);
+    assert!(turno(&mut b, 1_000, bolsa).is_empty());
     for (ms, salen) in [(2_000, 16), (3_000, 3), (4_000, 0)] {
         assert_eq!(turno(&mut a, ms, seis).len(), salen);
     }

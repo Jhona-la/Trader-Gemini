@@ -2896,6 +2896,11 @@ impl Testnet {
         Ok(envio)
     }
 
+    fn hora_envio(&self, p: &Peticion) -> Option<u64> {
+        (self.papel == Papel::Bolsa && p.ruta == ORDEN && p.metodo != Metodo::Get)
+            .then(|| self.ahora())
+    }
+
     async fn enviar(&self, p: Peticion) -> Resultado<Option<(u16, String)>> {
         #[cfg(test)]
         if let Some(cola) = &self.respuestas {
@@ -2943,7 +2948,12 @@ impl Testnet {
             return Ok(None);
         }
         let _ = RED.try_with(|r| *r.borrow_mut()[2].get_or_insert_with(Instant::now));
+        let enviado = self.hora_envio(&p);
         let respuesta = envio.send().await;
+        // Registrar fuera de la salida, sin consultas firmadas ni cabeceras.
+        if let Some(t) = enviado {
+            println!("BOLSA ENVIO {t} {}", p.metodo.como_str());
+        }
         {
             let mut g = self.presupuesto(p.origen())?;
             let t = self.transcurrido();
@@ -4386,6 +4396,17 @@ impl Motor {
         (self.castigo.get(s)).is_some_and(|c| !cierra || c.0 + CASTIGO_MS > ahora)
     }
 
+    fn simultaneas(&self) -> usize {
+        if self.indice == 1
+            && self.ronda.as_ref().is_some_and(|r| r.bolsa)
+            && !self.registro.diario.liquidando
+        {
+            33
+        } else {
+            MAX_ENVIOS
+        }
+    }
+
     fn programar(
         &mut self,
         ahora: u64,
@@ -4393,7 +4414,7 @@ impl Motor {
         mas: bool,
     ) -> Vec<Pedido> {
         let ocupados = self.seguimiento.values().filter(|v| v.en_vuelo).count();
-        let cupo = MAX_ENVIOS.saturating_sub(ocupados);
+        let cupo = self.simultaneas().saturating_sub(ocupados);
         let mut salida = Vec::new();
         // Una consulta que siempre falla no puede monopolizar los turnos ni impedir otros cierres.
         let maximo = if self.registro.diario.liquidando {
@@ -6251,7 +6272,7 @@ impl<B: Bolsa> Camino<'_, B> {
     fn repuestas(&self, motor: &mut Motor, lineas: Vec<usize>, ahora: u64) -> Vec<Pedido> {
         let mut lote = Vec::new();
         for i in lineas {
-            if self.envios.len() + lote.len() >= MAX_ENVIOS {
+            if self.envios.len() + lote.len() >= motor.simultaneas() {
                 break;
             }
             match motor.gestionar(ahora, &self.libros, false, Some(i)) {
@@ -8612,6 +8633,23 @@ mod pruebas {
             assert!(g.reservar(&envio, fin - 1).is_none());
             assert!(g.reservar(&envio, fin).is_some());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_envio_lleva_la_hora_anterior_a_la_red() {
+        let (_, b) = Testnet::nueva("simulada", "simulado")
+            .unwrap()
+            .en_dos()
+            .unwrap();
+        let marca = |metodo| {
+            let p = Peticion::privada(metodo, ORDEN, String::new()).unwrap();
+            b.hora_envio(&p)
+        };
+        let t = marca(Metodo::Post).unwrap();
+        tokio::time::advance(Duration::from_millis(230)).await;
+        assert_eq!(b.ahora() - t, 230);
+        assert!(marca(Metodo::Get).is_none());
+        assert_eq!(marca(Metodo::Delete), Some(b.ahora()));
     }
 
     #[test]
