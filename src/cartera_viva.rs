@@ -3614,6 +3614,7 @@ impl Seguimiento {
 use cupo::Estado as Comun;
 #[derive(Default)]
 struct RevisionOrdenes {
+    calendario: Option<Value>,
     propias: Mapa<(String, Instant)>,
     /// Las que siguen en el diario de cada motor. Ésas no caducan aunque Binance pase minutos sin contestar.
     en_diario: [BTreeSet<String>; 2],
@@ -3668,6 +3669,13 @@ impl Comun {
             }
         }
         Ok(())
+    }
+
+    fn plaza_vigente(&self, s: &str, t: u64) -> bool {
+        self.revision
+            .calendario
+            .as_ref()
+            .is_none_or(|a| comprobacion::validar_plaza(&a[s], t).is_ok())
     }
 
     fn permitida(&self, s: &str) -> bool {
@@ -3768,6 +3776,7 @@ impl Comun {
         };
         // Si cambió la marca hay que volver a calcular las bandas y el mínimo.
         self.permitida(s)
+            && self.plaza_vigente(s, t)
             && p.vence == self.marcas[s].0 + MINUTO_MS
             && self.cabe_el_margen(t).is_some()
             && q <= total
@@ -3783,6 +3792,9 @@ impl Comun {
         compra: f64,
     ) -> Option<()> {
         let (s, cierre) = (&p.simbolo, p.no_abre());
+        if !cierre && !self.plaza_vigente(s, t) {
+            return None;
+        }
         if !cierre && self.empresas.is_some() && (!r.as_ref()?.bolsa || !self.permitida(s)) {
             return None;
         }
@@ -4390,6 +4402,7 @@ impl Motor {
             let lineas = r.nombres.iter().enumerate();
             for (i, s) in lineas.filter(|(i, _)| solo.is_none_or(|j| *i == j)) {
                 if !comun.permitida(s)
+                    || !comun.plaza_vigente(s, ahora)
                     || self.registro.diario.sin_abrir.contains(s)
                     || self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora))
                 {
@@ -5182,6 +5195,9 @@ pub async fn ejecutar(
                 "EMPRESAS requiere una lista, Bolsa dedicada sin parejas y TOPE de 1 a 14".into(),
             );
         }
+        // Si falta el archivo se conserva el camino de salida, sin habilitar altas.
+        let calendario = comprobacion::calendario_firmado().unwrap_or(Value::Null);
+        oido::abre(&b.estado_api).revision.calendario = Some(calendario);
         oido::abre(&b.estado_api).empresas =
             Some(nombres.into_iter().map(|s| (s, false)).collect());
     }

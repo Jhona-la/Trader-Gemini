@@ -13,6 +13,9 @@ struct Doble(Value);
 struct Apunta(Doble, Vec<(&'static str, Instant)>);
 
 impl Fuente for Apunta {
+    fn calendario(&self) -> Option<Value> {
+        self.0.calendario()
+    }
     fn salto(&self) -> f64 {
         self.0.salto()
     }
@@ -30,6 +33,9 @@ impl Fuente for Apunta {
 }
 
 impl Fuente for Doble {
+    fn calendario(&self) -> Option<Value> {
+        Some(self.0["calendario"].clone())
+    }
     fn salto(&self) -> f64 {
         self.0["salto"].as_f64().unwrap_or(0.03)
     }
@@ -79,6 +85,7 @@ fn con(contratos: usize) -> Value {
     let mut libros = vec![];
     for i in 0..contratos {
         let s = format!("C{i:02}USDT");
+        d["calendario"][s.as_str()] = semana("XNYS", "America/New_York");
         fichas.push(json!({
             "symbol":s,"status":"TRADING","contractType":"TRADIFI_PERPETUAL",
             "quoteAsset":"USDT","marginAsset":"USDT","underlyingType":"EQUITY",
@@ -560,4 +567,59 @@ async fn nueve_empresas_con_lado_ocho_no_resisten() {
     assert!(hoja(d.clone()).await.lista);
     d[TRAMOS] = json!([]);
     assert!(!hoja(d).await.lista);
+}
+
+fn semana(plaza: &str, huso: &str) -> Value {
+    let mut dias = json!({});
+    for i in 0..=13 {
+        let dia = fecha(T - DIA + i * DIA).unwrap();
+        let fecha_local = &dia[..10];
+        let cerrado = matches!(
+            fecha_local,
+            "2026-12-26" | "2026-12-27" | "2027-01-02" | "2027-01-03"
+        );
+        let fiesta = fecha_local == "2027-01-01"
+            || fecha_local == "2026-12-31" && matches!(plaza, "XKRX" | "XTKS");
+        dias[fecha_local] = json!(if cerrado {
+            "fin"
+        } else if fiesta {
+            "festivo"
+        } else {
+            "sesion"
+        });
+    }
+    json!({"plaza":plaza,"huso":huso,"hasta":T+12*DIA,"dias":dias})
+}
+
+#[test]
+fn cuatro_plazas_del_28_al_4() {
+    for (plaza, huso) in [
+        ("XNYS", "America/New_York"),
+        ("XHKG", "Asia/Hong_Kong"),
+        ("XKRX", "Asia/Seoul"),
+        ("XTKS", "Asia/Tokyo"),
+    ] {
+        let mut a = semana(plaza, huso);
+        a["hasta"] = json!(T + 11 * DIA);
+        assert!(validar_plaza(&a, T + DIA + 1).is_err());
+        assert!(validar_plaza(&a, T + DIA).is_ok());
+        assert!(validar_plaza(&a, T + 2 * DIA + 1).is_err());
+        a["dias"]["2027-01-01"] = json!("sesion");
+        assert!(validar_plaza(&a, T + DIA).is_err());
+        a = semana(plaza, huso);
+        a["huso"] = json!("UTC");
+        assert!(validar_plaza(&a, T + DIA).is_err());
+    }
+}
+
+#[tokio::test]
+async fn calendario_sin_empresa_la_excluye() {
+    let mut d = buena();
+    d["calendario"]["C00USDT"] = Value::Null;
+    let h = hoja(d).await;
+    assert!(!h.lista && h.markdown().contains("C00USDT · falta plaza"));
+    let mut comun = Comun::default();
+    comun.revision.calendario = Some(json!({}));
+    assert!(!comun.plaza_vigente("C00USDT", T));
+    assert!(comun.respalda(&Pedido::cierre("C00USDT", 0.1, 7, None).unwrap(), T));
 }
