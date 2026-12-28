@@ -5185,17 +5185,12 @@ pub async fn ejecutar(
     }
     let (b, bolsa) = if config.bolsa {
         let (mut b, mut bolsa) = b.en_dos()?;
-        // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
-        let rapido = config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15);
-        let puede = config.cambia.is_some()
-            && (config.cada_precio || config.cada_semana.is_some_and(|s| s < 15));
-        let al_minuto = config.semana.is_some() && config.cada_semana.unwrap_or(60) == 60;
-        if al_minuto || rapido || config.por_precio().is_some() || puede {
-            let canal = bolsa.canal.insert(oido::Canal::default());
-            canal.solo_senal = !matches!(config.cada_semana, None | Some(1 | 60));
-            if config.cada_semana == Some(1) {
-                b.canal = Some(oido::Canal::default());
-            }
+        let (de_bolsa, de_monedas) = que_oye(&config);
+        if let Some(solo_senal) = de_bolsa {
+            bolsa.canal.insert(oido::Canal::default()).solo_senal = solo_senal;
+        }
+        if de_monedas {
+            b.canal = Some(oido::Canal::default());
         }
         (Arc::new(b), Some(bolsa))
     } else {
@@ -5300,6 +5295,20 @@ pub async fn ejecutar(
         Err(e) if !reanuda => fin.map(|f| f.or(Some(format!("sin contratos de bolsa: {e}")))),
         Err(e) => Err(format!("contratos de bolsa: {e}")),
     }
+}
+
+/// Lo que oye el motor de la bolsa y si las monedas oyen también. `Some(true)` son sólo los precios. `Some(false)`, con cada
+/// segundo, con cada minuto y sin decir el ritmo, es además la cuenta por su canal firmado (listenKey), los libros de lo que lleva
+/// y el cupo cada poco: así la cuenta ya está leída al empezar el minuto. Si ese canal calla tres segundos se vuelve a preguntar.
+fn que_oye(config: &Configuracion) -> (Option<bool>, bool) {
+    let cada = config.cada_semana;
+    // Preguntando, decidir cada pocos segundos se comería el cupo de los dos
+    let rapido = cada.is_some_and(|s| s < 15);
+    let puede = config.cambia.is_some() && (config.cada_precio || rapido);
+    let oye = config.semana.is_some() && (rapido || cada.unwrap_or(60) == 60);
+    let oye = oye || puede || config.por_precio().is_some();
+    let con_cuenta = matches!(cada, None | Some(1 | 60));
+    (oye.then_some(!con_cuenta), oye && cada == Some(1))
 }
 
 /// Sin diario de ninguno de los dos motores y con la cuenta para la cartera sola, se mira que la cuenta esté vacía.

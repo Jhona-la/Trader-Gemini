@@ -338,21 +338,28 @@ fn plaza() -> Testnet {
 }
 
 fn plaza_con_catalogo(info: Value) -> Testnet {
-    let (_, mut b) = Testnet::nueva("simulada", "simulado")
+    dos_plazas(info).1
+}
+
+/// Las monedas, que preguntan su cuenta, y la bolsa, que oye la suya: lo que hay con cada minuto.
+fn dos_plazas(info: Value) -> (Testnet, Testnet) {
+    let (mut monedas, mut bolsa) = Testnet::nueva("simulada", "simulado")
         .unwrap()
         .en_dos()
         .unwrap();
-    b.de_bolsa
-        .set(BTreeSet::from([S.into(), "FIJAUSDT".into()]))
-        .unwrap();
-    assert!(b
-        .en_usdc
-        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
-        .is_ok());
-    b.respuestas = Some(Mutex::default());
-    b.canal = Some(oido::Canal::default());
-    oido::abre(&b.canal().unwrap().privada).latido();
-    b
+    for b in [&mut monedas, &mut bolsa] {
+        b.de_bolsa
+            .set(BTreeSet::from([S.into(), "FIJAUSDT".into()]))
+            .unwrap();
+        assert!(b
+            .en_usdc
+            .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+            .is_ok());
+        b.respuestas = Some(Mutex::default());
+    }
+    bolsa.canal = Some(oido::Canal::default());
+    oido::abre(&bolsa.canal().unwrap().privada).latido();
+    (monedas, bolsa)
 }
 
 fn responder(b: &Testnet, ruta: &'static str, cuerpo: Resultado<String>) {
@@ -835,6 +842,53 @@ async fn en_las_monedas_se_aplica_el_contrato_de_cada_pata_al_aviso_de_cuenta() 
         c.posiciones,
         Mapa::from([(S.into(), 0.25), ("BTC~USDT".into(), -0.1)])
     );
+}
+
+// La misma cuenta para los dos. Lo de una moneda no entra en la de la bolsa aunque llegue por su canal, las monedas siguen
+// preguntando en cada vuelta, y con el canal callado la bolsa pregunta también.
+#[tokio::test(start_paused = true)]
+async fn cada_minuto_la_bolsa_oye_su_cuenta_y_las_monedas_preguntan() {
+    let info = json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"},{"symbol":"ETHUSDT"}]});
+    let (monedas, bolsa) = dos_plazas(info);
+    let foto = |de_bolsa: &str, de_moneda: &str, saldo: &str| {
+        let mut v: Value = serde_json::from_str(&red(de_bolsa, saldo).unwrap()).unwrap();
+        v["positions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"symbol":"ETHUSDT",
+            "positionSide":"LONG","positionAmt":de_moneda,"unrealizedProfit":"0",
+            "initialMargin":"1","leverage":"5","notional":"100"}));
+        Ok(v.to_string())
+    };
+    let quedan = |b: &Testnet| b.respuestas.as_ref().unwrap().lock().unwrap().len();
+    let (la_bolsa, las_monedas) = (
+        |q| Mapa::from([(S.to_owned(), q), ("FIJAUSDT".to_owned(), -2.0)]),
+        |q| Mapa::from([("ETHUSDT".to_owned(), q)]),
+    );
+    for b in [&monedas, &bolsa] {
+        responder(b, CUENTA, foto("0.1", "0.25", "1000"));
+    }
+    assert_eq!(bolsa.cuenta(false).await.unwrap().posiciones, la_bolsa(0.1));
+    let c = monedas.cuenta(false).await.unwrap();
+    assert_eq!(c.posiciones, las_monedas(0.25));
+
+    let aviso = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
+        "B":[{"a":"USDT","wb":"998","cw":"998","bc":"0"}],"P":[
+        {"s":S,"pa":"0.75","ep":"100","up":"0","ps":"LONG"},
+        {"s":"ETHUSDT","pa":"0.5","ep":"100","up":"0","ps":"LONG"}]}});
+    bolsa.actualizar(&aviso).unwrap();
+    let c = bolsa.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (la_bolsa(0.75), 998.0));
+    responder(&monedas, BREVE, foto("0.75", "0.5", "998"));
+    let c = monedas.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (las_monedas(0.5), 998.0));
+    assert_eq!((quedan(&monedas), quedan(&bolsa)), (0, 0));
+
+    advance(Duration::from_secs(4)).await;
+    responder(&bolsa, BREVE, foto("0.9", "0.5", "997"));
+    let c = bolsa.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (la_bolsa(0.9), 997.0));
+    assert_eq!(quedan(&bolsa), 0);
 }
 
 #[tokio::test(start_paused = true)]
