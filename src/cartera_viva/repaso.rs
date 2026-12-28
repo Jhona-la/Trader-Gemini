@@ -96,7 +96,6 @@ pub struct Camino {
     pub de_cada_uno: Mapa<f64>,
 }
 
-/// Lee números seguidos de un archivo.
 /// A los cuántos milisegundos de cerrar la bolsa, qué parte de lo que vale paga el que compró, y a qué precio de marca hizo la
 /// cuenta Binance, si lo dice.
 type UnPago = (u64, f64, Option<f64>);
@@ -108,6 +107,7 @@ fn golpe(ms: u64, cae: f64) -> f64 {
     (cae * queda.ln() * va.clamp(0.0, 1.0)).exp()
 }
 
+/// Lee números seguidos de un archivo.
 struct Lector<R>(R);
 
 impl<R: Read> Lector<R> {
