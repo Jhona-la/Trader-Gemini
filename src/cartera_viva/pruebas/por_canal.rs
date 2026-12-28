@@ -1444,6 +1444,24 @@ fn el_mercado_mide_el_lote_final_con_la_marca_de_la_decision() {
     assert_eq!(p[0].esperado, Some((Lado::Compra, 0.052)));
 }
 
+#[test]
+fn con_tope_el_minimo_de_mercado_mira_la_marca_y_no_solo_el_libro() {
+    for (marca, n) in [(96., 0), (100., 1)] {
+        let (mut m, _) = dos_motores(Some(14.));
+        let mut r = Ronda::nueva(&objetivo(), &cuenta(0., 50.), &contratos(), 7, 1.).unwrap();
+        r.mesa.quiero(0, 0.052);
+        r.mesa = r.mesa.con_calma(0, 0);
+        m.ronda = Some(r);
+        oido::abre(&m.comun).marcas.insert(S.into(), (T, marca));
+        let p = m.gestionar(T, &libro(T), false, None).unwrap();
+        assert_eq!(p.len(), n);
+        assert_eq!(oido::abre(&m.comun).reservas.len(), n);
+        if n == 1 {
+            assert!(p[0].consulta.contains("type=MARKET"));
+            assert_eq!(p[0].esperado, Some((Lado::Compra, 0.052)));
+        }
+    }
+}
 // Sin el paso de cierre anterior a las bandas, se deniegan las dos salidas.
 #[test]
 fn las_bandas_no_retienen_una_salida_ni_borran_el_contrato() {
@@ -1557,6 +1575,66 @@ fn sin_precio_de_marca_no_se_abre_pero_se_cierra() {
         let p = m.gestionar(T, &libro(T), false, None).unwrap();
         assert_eq!(p.len(), salen, "{lleva} {meta}");
         assert!(p.iter().all(Pedido::no_abre));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn en_plena_salida_el_reloj_no_espera_y_el_conflicto_concilia() {
+    for codigo in [-1021, -2022] {
+        let b = plaza();
+        let mut m = motor();
+        m.tamano = 14.0;
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.);
+        let mut c = cuenta(0.25, 44.99);
+        for i in 0..27 {
+            c.posiciones.insert(format!("E{i:02}USDT"), 0.25);
+        }
+        let reglas: Mapa<_> = c
+            .posiciones
+            .keys()
+            .map(|s| (s.clone(), reglas_prueba()))
+            .collect();
+        let decidir = |m: &mut Motor, t, c: &Cuenta| {
+            m.resueltas.clear();
+            m.decidir(Foto {
+                ahora: t,
+                cuenta: Some(c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: Some((dia_utc(T), 50.)),
+                confiable: true,
+            })
+            .unwrap()
+        };
+        let tanda = decidir(&mut m, T, &c);
+        assert_eq!(tanda.len(), 16);
+        let p = &tanda[0];
+        assert!(p.no_abre() && p.simbolo == S);
+        let cola = b.respuestas.as_ref().unwrap();
+        let rechazo = format!("HTTP400 {}", json!({"code":codigo}));
+        oido::abre(cola).push_back((Metodo::Post, ORDEN, Ok(rechazo)));
+        if codigo == -1021 {
+            responder(&b, "/fapi/v1/time", Ok(json!({"serverTime":T}).to_string()));
+        }
+        m.respuesta(p, b.orden(p).await, 100);
+        assert!(oido::abre(cola).is_empty());
+        assert_eq!(m.revisar_abiertas(), codigo == -2022);
+        if codigo == -2022 {
+            assert!(m.contrastar_cuenta);
+            m.confirmar(&Abiertas::new(), T + 200).unwrap();
+            assert!(m.contrastar_cuenta);
+            m.contrastar_cuenta = false;
+            c.posiciones.insert(S.into(), 0.10);
+        } else {
+            assert_eq!(b.ahora(), T);
+        }
+        let v = decidir(&mut m, T + 250, &c);
+        assert_eq!(v.len(), 1);
+        assert_ne!(v[0].id, p.id);
+        assert!(v[0].no_abre() && v[0].simbolo == S);
+        assert_eq!(v[0].esperado, Some((Lado::Venta, c.posiciones[S])));
     }
 }
 

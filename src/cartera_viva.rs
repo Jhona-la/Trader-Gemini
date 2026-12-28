@@ -2529,9 +2529,13 @@ impl Gobernador {
         Some(r)
     }
 
-    fn cabeceras(&mut self, respuesta: &reqwest::Response, ruta: &str, ahora: u64) -> Desenlace {
-        let estado = respuesta.status().as_u16();
-        let h = respuesta.headers();
+    fn cabeceras(
+        &mut self,
+        estado: u16,
+        h: &reqwest::header::HeaderMap,
+        ruta: &str,
+        ahora: u64,
+    ) -> Desenlace {
         if classify_rate_limit_or_ban(estado, h).is_some() {
             let espera = h
                 .get("Retry-After")
@@ -2786,7 +2790,7 @@ impl Testnet {
             let mut g = self.presupuesto(p.origen())?;
             let t = self.transcurrido();
             let fin = match &respuesta {
-                Ok(r) => g.cabeceras(r, p.ruta, t),
+                Ok(r) => g.cabeceras(r.status().as_u16(), r.headers(), p.ruta, t),
                 Err(_) => Desenlace::SinRespuesta,
             };
             g.puerta.cerrar(reserva, fin, t);
@@ -7677,6 +7681,60 @@ mod pruebas {
         }
     }
 
+    #[test]
+    fn cincuenta_con_veintiocho_posiciones_frena_y_sale_en_dos_tandas() {
+        let mut m = motor();
+        m.tamano = 14.;
+        let mut c = cuenta(0., 50.);
+        let mut reglas = Mapa::new();
+        for i in 0..28 {
+            let s = format!("E{i:02}USDT");
+            c.posiciones
+                .insert(s.clone(), if i < 14 { 0.25 } else { -0.25 });
+            reglas.insert(s, reglas_prueba());
+        }
+        let decidir = |m: &mut Motor, t, c: &Cuenta| {
+            m.resueltas.clear();
+            m.decidir(Foto {
+                ahora: t,
+                cuenta: Some(c),
+                objetivo: None,
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: Some((dia_utc(T), 50.)),
+                confiable: true,
+            })
+            .unwrap()
+        };
+        assert!(decidir(&mut m, T, &c).is_empty());
+        c.patrimonio = 45.;
+        assert!(decidir(&mut m, T + 1, &c).is_empty());
+        assert!(!m.registro.diario.frenada);
+        c.patrimonio = 44.99;
+        for (ms, n) in [(250, 16), (500, 12)] {
+            let tanda = decidir(&mut m, T + ms, &c);
+            assert_eq!(tanda.len(), n);
+            assert!(m.registro.diario.frenada && !m.a_cero(Some(&c)));
+            for p in tanda {
+                assert!(p.no_abre() && p.consulta.contains("type=MARKET"));
+                let q = c.posiciones.remove(&p.simbolo).unwrap();
+                let lado = if q > 0. { Lado::Venta } else { Lado::Compra };
+                assert_eq!(p.esperado, Some((lado, q.abs())));
+                m.respuesta(
+                    &p,
+                    Ok(Respuesta::Parte {
+                        llenado: q.abs(),
+                        sigue: false,
+                    }),
+                    ms,
+                );
+            }
+        }
+        assert!(!m.a_cero(Some(&c)));
+        assert!(decidir(&mut m, T + 750, &c).is_empty());
+        assert!(m.a_cero(Some(&c)) && m.registro.diario.frenada);
+    }
+
     /// Prueba de mutación. Debe caer si se quita solo_reduce del mandato O del texto firmado.
     #[test]
     fn el_cierre_del_freno_llega_al_cable_del_lado_que_cierra() {
@@ -7831,6 +7889,41 @@ mod pruebas {
         assert_eq!(colocar_pagos(&evento, S, T, T, &mut pagos).unwrap(), None);
         assert_eq!(pagos[0], -0.001);
         assert!(pagos[1..].iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn el_veto_alcanza_al_cierre_y_no_se_acorta_con_otra_respuesta() {
+        for (estado, valor, segundos) in [
+            (418, None, 1_800_u64),
+            (429, None, 60),
+            (418, Some("7"), 7),
+            (429, Some("90"), 90),
+            (418, Some("0"), 1_800),
+            (429, Some("mal"), 60),
+        ] {
+            let (uno, dos) = Testnet::nueva("simulada", "simulado")
+                .unwrap()
+                .en_dos()
+                .unwrap();
+            let mut h = reqwest::header::HeaderMap::new();
+            if let Some(s) = valor {
+                h.insert("retry-after", s.parse().unwrap());
+            }
+            let p = Pedido::cierre(S, 0.25, 17, Some(reglas_prueba())).unwrap();
+            let envio = Peticion::privada(Metodo::Post, ORDEN, p.consulta.clone()).unwrap();
+            assert!(matches!(
+                uno.presupuesto(TESTNET)
+                    .unwrap()
+                    .cabeceras(estado, &h, ORDEN, 100),
+                Desenlace::LimiteExchange
+            ));
+            let fin = 100 + segundos * 1_000;
+            h.insert("retry-after", "1".parse().unwrap());
+            let mut g = dos.presupuesto(TESTNET).unwrap();
+            let _ = g.cabeceras(429, &h, CUENTA, 101);
+            assert!(g.reservar(&envio, fin - 1).is_none());
+            assert!(g.reservar(&envio, fin).is_some());
+        }
     }
 
     #[test]
@@ -8174,6 +8267,62 @@ mod pruebas {
     }
 
     #[test]
+    fn un_cierre_incierto_no_se_duplica_y_se_repite_solo_el_resto() {
+        for estado in [418, 429, 503] {
+            let mut m = motor();
+            m.tamano = 14.;
+            m.registro.diario.dia = Some(dia_utc(T));
+            m.registro.diario.inicio = Some(50.);
+            let mut c = cuenta(0.25, 44.99);
+            for i in 0..27 {
+                c.posiciones.insert(format!("E{i:02}USDT"), -0.25);
+            }
+            let reglas: Mapa<_> = c
+                .posiciones
+                .keys()
+                .map(|s| (s.clone(), reglas_prueba()))
+                .collect();
+            let decidir = |m: &mut Motor, t, c: &Cuenta| {
+                m.resueltas.clear();
+                m.decidir(Foto {
+                    ahora: t,
+                    cuenta: Some(c),
+                    objetivo: None,
+                    reglas: &reglas,
+                    libros: &Mapa::new(),
+                    referencia: Some((dia_utc(T), 50.)),
+                    confiable: true,
+                })
+                .unwrap()
+            };
+            let primera = decidir(&mut m, T, &c);
+            assert_eq!(primera.len(), 16);
+            let p = &primera[0];
+            assert!(p.no_abre() && p.simbolo == S);
+            m.respuesta(p, interpretar(p, estado, r#"{"code":-2019}"#), 100);
+            // Las otras 15 siguen en vuelo. El gobernador se prueba aparte.
+            for ms in [10_099, 10_100] {
+                let v = decidir(&mut m, T + ms, &c);
+                assert_eq!(v.len(), 1);
+                assert_eq!((v[0].metodo, v[0].id), (Metodo::Get, p.id));
+                m.respuesta(&v[0], interpretar(&v[0], 400, r#"{"code":-2013}"#), ms);
+                assert_eq!(m.revisar_abiertas(), ms == 10_100);
+            }
+            m.confirmar(&Abiertas::new(), T + 10_200).unwrap();
+            assert!(m.contrastar_cuenta);
+            assert!(!m.registro.pendientes.contains_key(&p.id));
+            // La relectura posterior a abiertas confirma 0,15 ejecutados.
+            c.posiciones.insert(S.into(), 0.10);
+            m.contrastar_cuenta = false;
+            let v = decidir(&mut m, T + 10_500, &c);
+            assert_eq!(v.len(), 1);
+            assert_ne!(v[0].id, p.id);
+            assert!(v[0].no_abre() && v[0].simbolo == S);
+            assert_eq!(v[0].esperado, Some((Lado::Venta, 0.10)));
+        }
+    }
+
+    #[test]
     fn un_rechazo_local_no_deja_orden_fantasma() {
         let mut m = motor();
         let p = primero(&mut m);
@@ -8325,6 +8474,112 @@ mod pruebas {
         }
         assert!(paso(&mut m, T + 1000, &cero, Some(&objetivo())).is_empty());
         assert!(m.registro.diario.frenada);
+    }
+
+    #[test]
+    fn en_el_freno_margen_y_minimo_no_detienen_las_otras_salidas() {
+        for codigo in [-2019, -4164] {
+            let mut m = motor();
+            m.tamano = 14.0;
+            m.registro.diario.dia = Some(dia_utc(T));
+            m.registro.diario.inicio = Some(50.0);
+            let mut c = cuenta(0.25, 44.99);
+            for n in 0..27 {
+                c.posiciones.insert(format!("E{n:02}USDT"), 0.25);
+            }
+            let reglas: Mapa<_> = c
+                .posiciones
+                .keys()
+                .map(|s| (s.clone(), reglas_prueba()))
+                .collect();
+            let decidir = |m: &mut Motor, t, c: &Cuenta| {
+                m.resueltas.clear();
+                m.decidir(Foto {
+                    ahora: t,
+                    cuenta: Some(c),
+                    objetivo: None,
+                    reglas: &reglas,
+                    libros: &Mapa::new(),
+                    referencia: Some((dia_utc(T), 50.)),
+                    confiable: true,
+                })
+                .unwrap()
+            };
+            let tanda = decidir(&mut m, T, &c);
+            assert_eq!(tanda.len(), 16);
+            let p = &tanda[0];
+            assert_eq!(p.simbolo, S);
+            let cuerpo = json!({"code":codigo}).to_string();
+            m.respuesta(p, interpretar(p, 400, &cuerpo), 10);
+            // Quedan quince en vuelo. La plaza liberada es para otra salida.
+            let otra = decidir(&mut m, T + 250, &c);
+            assert_eq!(otra.len(), 1);
+            assert!(otra[0].no_abre() && otra[0].simbolo != S);
+            for q in tanda[1..].iter().chain(&otra) {
+                m.respuesta(
+                    q,
+                    Ok(Respuesta::Parte {
+                        llenado: 0.25,
+                        sigue: false,
+                    }),
+                    300,
+                );
+                c.posiciones.remove(&q.simbolo);
+            }
+            let siguen = decidir(&mut m, T + 60_249, &c);
+            assert_eq!(siguen.len(), 11);
+            assert!(siguen.iter().all(|q| q.simbolo != S && q.no_abre()));
+            let nueva = decidir(&mut m, T + 60_250, &c);
+            assert_eq!(nueva.len(), 1);
+            assert_eq!(nueva[0].simbolo, S);
+            assert_ne!(nueva[0].id, p.id);
+            assert_eq!(nueva[0].esperado, Some((Lado::Venta, 0.25)));
+        }
+    }
+
+    #[test]
+    fn el_rechazo_gtx_no_retiene_el_cierre_urgente() {
+        let mut m = motor();
+        let o = de_bolsa(Mapa::new());
+        let mut c = cuenta(0.25, 50.);
+        for i in 0..27 {
+            c.posiciones.insert(format!("E{i:02}USDT"), 0.25);
+        }
+        let reglas: Mapa<_> = c
+            .posiciones
+            .keys()
+            .map(|s| (s.clone(), reglas_prueba()))
+            .collect();
+        let decidir = |m: &mut Motor, t, c: &Cuenta| {
+            m.resueltas.clear();
+            let libros = c
+                .posiciones
+                .keys()
+                .map(|s| (s.clone(), libro(t)[S]))
+                .collect();
+            m.decidir(Foto {
+                ahora: t,
+                cuenta: Some(c),
+                objetivo: Some(&o),
+                reglas: &reglas,
+                libros: &libros,
+                referencia: Some((dia_utc(T), 50.)),
+                confiable: true,
+            })
+            .unwrap()
+        };
+        m.tamano = 14.;
+        let tanda = decidir(&mut m, T, &c);
+        assert_eq!(tanda.len(), 16);
+        let p = &tanda[0];
+        assert!(p.no_abre() && p.consulta.contains("timeInForce=GTX"));
+        m.respuesta(p, interpretar(p, 400, r#"{"code":-5022}"#), 100);
+        c.patrimonio = 44.99;
+        let v = decidir(&mut m, T + 250, &c);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].simbolo, p.simbolo);
+        assert!(v[0].no_abre() && v[0].consulta.contains("type=MARKET"));
+        assert!(!m.descansa(&p.simbolo, true, T + 250));
     }
 
     /// Un rechazo claro no se pregunta: la moneda descansa un minuto y las demás siguen. Si Binance duda,
