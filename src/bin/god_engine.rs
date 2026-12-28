@@ -9165,7 +9165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         desequilibrio: depth_obi, divergencia_micro: depth_micro_div,
                         rasgos: omni_features_hot,
                         operacion: is_trade, vela_cerrada: is_kline_closed, profundidad: is_depth,
-                        turno_entrada, comprador_pasivo: is_buyer_maker,
+                        turno_entrada, comprador_pasivo: is_buyer_maker, paciente: engine_real.objetivo_paciente,
                     })
                 };
                 let (emissions, evento) = match &mut cinta {
@@ -12926,6 +12926,8 @@ mod tests {
         data_ingest::cola_ws::MensajeWs { datos, recibido }
     }
 
+    /// El caso que debe fallar: el control parejo no sabe que la meta espera en el libro, la cierra él, y la deriva que sale es
+    /// entre dos cosas distintas.
     #[test]
     fn la_meta_paciente_espera_pero_el_stop_sigue_cerrando() {
         let _universo = universe_guard();
@@ -12938,7 +12940,6 @@ mod tests {
         ] {
             let arena = quantum_arena::GlobalArena::from_genome_in_own_stack(100.0, &genoma);
             let mut motor = god_engine_core::GodEngineCore::new_auxiliar(arena.clone());
-            motor.objetivo_paciente = paciente;
             let posicion = &arena.coins[0].positions.slot_2;
             assert!(posicion.open_with_horizon(
                 true,
@@ -12952,24 +12953,41 @@ mod tests {
             ));
             posicion.exchange_confirmed.store(true, Ordering::Relaxed);
             arena.used_margin.store(10.0, Ordering::Relaxed);
-            let salida = motor.process_event_multi(
-                0,
-                true,
-                false,
-                false,
+            let evento = EventoControl {
+                bot: PasoControl {
+                    evento: 1,
+                    completo: true,
+                    plana: false,
+                    capital: 100.0,
+                    costes: None,
+                    cierre_neto: None,
+                },
+                mercado: quantum_arena::TickEvent {
+                    coin_id: 0,
+                    timestamp: 1001,
+                    bid_price: precio - 0.01,
+                    ask_price: precio + 0.01,
+                    bid_qty: 1.0,
+                    ask_qty: 1.0,
+                },
+                generacion_simbolos: 0,
+                edad_macro_ms: 0.0,
+                latencia_ws_ms: 0,
+                financiacion: 0.0,
+                origen_financiacion_ms: 0,
                 precio,
-                1.0,
-                precio - 0.01,
-                precio + 0.01,
-                1.0,
-                1.0,
-                0.0,
-                0.0,
-                1001,
-                true,
-                &[0.0; 54],
-                false,
-            );
+                cantidad: 1.0,
+                desequilibrio: 0.0,
+                divergencia_micro: 0.0,
+                rasgos: [0.0; 54],
+                operacion: true,
+                vela_cerrada: false,
+                profundidad: false,
+                turno_entrada: god_engine_core::TurnoEntrada::PANICO,
+                comprador_pasivo: false,
+                paciente,
+            };
+            let salida = evento.procesar(&mut motor);
             assert_eq!(salida.closed_order.is_some(), cierra);
             assert_eq!(posicion.is_open(), !cierra);
         }

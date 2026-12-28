@@ -55,6 +55,8 @@ pub struct EventoControl {
     pub profundidad: bool,
     pub turno_entrada: god_engine_core::TurnoEntrada,
     pub comprador_pasivo: bool,
+    /// Si la meta espera en el libro: entonces no la cierra el motor, ni el que decide, ni el del control, ni el que repite.
+    pub paciente: bool,
 }
 fn escribir_rasgos<S: serde::Serializer>(x: &[f64; 54], s: S) -> Result<S::Ok, S::Error> {
     x[..].serialize(s)
@@ -81,6 +83,7 @@ impl EventoControl {
     }
     pub fn procesar(&self, m: &mut GodEngineCore) -> MultiEventEmissions {
         let t = self.mercado;
+        m.objetivo_paciente = self.paciente;
         m.process_event_multi(
             t.coin_id,
             self.operacion,
@@ -221,8 +224,6 @@ struct Externo {
     puerta: Option<(bool, Option<Lectura>)>,
     liquidacion: Option<LiquidationState>,
     veto: bool,
-    /// Si la meta espera en el libro: entonces no la cierra el motor.
-    paciente: bool,
     parado: bool,
     reinicio: bool,
     margen: Option<MargenCarteraPublicado>,
@@ -282,7 +283,6 @@ impl Externo {
             puerta: m.puerta_libro.as_ref().map(Comparacion::entrada),
             liquidacion: m.liquidacion_para_cinta(i),
             veto: m.drift_entry_veto(),
-            paciente: m.objetivo_paciente,
             parado: feed_health::is_stalled(),
             margen: a.margen_para_cinta(),
             reinicio: false,
@@ -319,7 +319,6 @@ impl Externo {
             m.swing_nn = Some(red);
         }
         m.set_drift_entry_veto(self.veto);
-        m.objetivo_paciente = self.paciente;
         if self.parado {
             feed_health::stall()
         } else {
@@ -969,6 +968,7 @@ mod tests {
                         vela_cerrada: j % 60 == 59,
                         turno_entrada: (k < 128).into(),
                         comprador_pasivo: false,
+                        paciente: false,
                     };
                     (em, ev)
                 });
@@ -1150,14 +1150,16 @@ mod tests {
         con_pila(|| {
             let (mut h, filas) = decodificar();
             let mut m = h.montar().unwrap();
-            let e = &filas[0].e;
-            let (i, s) = (e.mercado.coin_id, &h.monedas[e.mercado.coin_id]);
-            for modo in [true, false] {
-                m.objetivo_paciente = modo;
-                let x = Externo::tomar(&m, i, s);
-                m.objetivo_paciente = !modo;
-                x.reponer(&mut m, e, s, true).unwrap();
-                assert_eq!(m.objetivo_paciente, modo);
+            for paciente in [true, false] {
+                let e = EventoControl {
+                    paciente,
+                    ..filas[0].e
+                };
+                let e: EventoControl =
+                    bincode::deserialize(&bincode::serialize(&e).unwrap()).unwrap();
+                m.objetivo_paciente = !paciente;
+                e.procesar(&mut m);
+                assert_eq!(m.objetivo_paciente, paciente);
             }
         });
     }
@@ -1343,7 +1345,7 @@ mod tests {
             f.externo.red = None;
             f.externo.genoma = None;
             assert!(f.externo.abiertas.is_empty() && f.salida.entradas.is_empty());
-            assert_eq!(bincode::serialize(&f.e).unwrap().len(), 617);
+            assert_eq!(bincode::serialize(&f.e).unwrap().len(), 618);
             assert_eq!(bincode::serialize(&f).unwrap().len(), 903);
         });
     }
