@@ -221,6 +221,8 @@ struct Externo {
     puerta: Option<(bool, Option<Lectura>)>,
     liquidacion: Option<LiquidationState>,
     veto: bool,
+    /// Si la meta espera en el libro: entonces no la cierra el motor.
+    paciente: bool,
     parado: bool,
     reinicio: bool,
     margen: Option<MargenCarteraPublicado>,
@@ -280,6 +282,7 @@ impl Externo {
             puerta: m.puerta_libro.as_ref().map(Comparacion::entrada),
             liquidacion: m.liquidacion_para_cinta(i),
             veto: m.drift_entry_veto(),
+            paciente: m.objetivo_paciente,
             parado: feed_health::is_stalled(),
             margen: a.margen_para_cinta(),
             reinicio: false,
@@ -316,6 +319,7 @@ impl Externo {
             m.swing_nn = Some(red);
         }
         m.set_drift_entry_veto(self.veto);
+        m.objetivo_paciente = self.paciente;
         if self.parado {
             feed_health::stall()
         } else {
@@ -1140,6 +1144,24 @@ mod tests {
         });
     }
 
+    /// El caso que debe fallar: con la meta esperando en el libro, al repetir la cierra el motor, y las cuentas no cuadran.
+    #[test]
+    fn cada_fila_dice_si_la_meta_espera_en_el_libro() {
+        con_pila(|| {
+            let (mut h, filas) = decodificar();
+            let mut m = h.montar().unwrap();
+            let e = &filas[0].e;
+            let (i, s) = (e.mercado.coin_id, &h.monedas[e.mercado.coin_id]);
+            for modo in [true, false] {
+                m.objetivo_paciente = modo;
+                let x = Externo::tomar(&m, i, s);
+                m.objetivo_paciente = !modo;
+                x.reponer(&mut m, e, s, true).unwrap();
+                assert_eq!(m.objetivo_paciente, modo);
+            }
+        });
+    }
+
     #[test]
     fn una_entrada_de_la_muestra_no_se_reserva_en_un_trato_intermedio() {
         // Si en X-012 se ignora el bloqueo, vuelve a aparecer la orden de referencia.
@@ -1322,7 +1344,7 @@ mod tests {
             f.externo.genoma = None;
             assert!(f.externo.abiertas.is_empty() && f.salida.entradas.is_empty());
             assert_eq!(bincode::serialize(&f.e).unwrap().len(), 617);
-            assert_eq!(bincode::serialize(&f).unwrap().len(), 902);
+            assert_eq!(bincode::serialize(&f).unwrap().len(), 903);
         });
     }
 
