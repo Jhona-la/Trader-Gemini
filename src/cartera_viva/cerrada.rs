@@ -210,6 +210,8 @@ pub(super) struct Ajustes {
     /// Entonces el total no se queda en `veces`: llega hasta donde den el riesgo y el margen, y cada contrato va con la palanca
     /// más alta que deja Binance.
     pub(super) sin_tope: bool,
+    /// Con `aversion`, la parte de la cuenta que ocupa la garantía de lo que se quiere llevar.
+    pub(super) garantia: f64,
     /// Con la bolsa abierta, lo más que se pone en un contrato, en dólares: lo que se gana está en contratos que se negocian
     /// poco, y una orden más grande sólo se llena cuando el precio se va en contra. PREREGISTRO_CUANTO_DINERO_CABE.md.
     pub(super) dolares: Option<f64>,
@@ -290,6 +292,7 @@ impl Ajustes {
             suelta: self.suelta,
             aversion: self.aversion,
             sin_tope: self.sin_tope,
+            garantia: self.garantia,
             palancas: Vec::new(),
         })
     }
@@ -308,6 +311,7 @@ impl Default for Ajustes {
             suelta: None,
             aversion: None,
             sin_tope: false,
+            garantia: regla::GARANTIA,
             dolares: None,
             repartidor: None,
             delante: false,
@@ -539,7 +543,9 @@ impl Vivo {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
             }
         }
-        let presupuesto = (0.8 * capital).min(0.8 * cuenta.patrimonio - margen.ajeno);
+        // Una décima más de lo que se quiere ocupar, sin llegar nunca a todo: el sitio para cambiar unos por otros
+        let hasta = (self.ajustes.garantia + 0.1).min(0.95);
+        let presupuesto = (hasta * capital).min(hasta * cuenta.patrimonio - margen.ajeno);
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
@@ -1606,6 +1612,7 @@ pub(super) mod pruebas {
         suelta: None,
         aversion: None,
         sin_tope: false,
+        garantia: regla::GARANTIA,
         dolares: None,
         repartidor: None,
         delante: false,

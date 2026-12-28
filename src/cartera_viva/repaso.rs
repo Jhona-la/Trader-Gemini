@@ -71,8 +71,8 @@ pub struct Cierre {
 
 /// Una manera de llevarlo: los dólares de la cuenta, las veces que se ponen entre todos, la parte de la cuenta que se puede
 /// llevar el peor salto de un contrato, y la aversión si se mira a todos a la vez. Entonces las veces son lo más que se pone. Con
-/// cero, el reparto de siempre. Lo último, un uno si el total no tiene tope y cada contrato va con la palanca más alta que deja
-/// Binance. Todas sueltan con [`SUELTA`].
+/// cero, el reparto de siempre. Lo último, la parte de la cuenta que ocupa la garantía si el total no tiene tope y cada contrato
+/// va con la palanca más alta que deja Binance. Con cero, sí lo tiene. Todas sueltan con [`SUELTA`].
 pub type Manera = [f64; 5];
 
 /// Lo más que se pone en un contrato, en partes de la cuenta, según lo que se puede llevar su peor salto.
@@ -88,7 +88,8 @@ pub struct Corrida {
     pub cada_uno: Option<[f64; 2]>,
     pub suelta: Option<f64>,
     pub aversion: Option<f64>,
-    pub sin_tope: bool,
+    /// La parte de la cuenta que ocupa la garantía si el total no tiene tope.
+    pub sin_tope: Option<f64>,
     pub desde: u64,
     pub hasta: u64,
     pub contratos: BTreeSet<String>,
@@ -634,7 +635,7 @@ impl<'a> Visto<'a> {
 
     /// También se conserva la serie sin financiación para los cierres que aún no la tienen.
     pub fn caminos_con(&self, maneras: &[Manera], con_pagos: bool) -> Vec<Camino> {
-        a_la_vez(maneras, |[cuenta, veces, quita, aversion, sin_tope]| {
+        a_la_vez(maneras, |[cuenta, veces, quita, aversion, garantia]| {
             let aversion = Some(aversion).filter(|x| *x > 0.0);
             let ajustes = Ajustes {
                 veces,
@@ -642,7 +643,8 @@ impl<'a> Visto<'a> {
                 pierde: quita,
                 suelta: Some(SUELTA),
                 aversion,
-                sin_tope: sin_tope > 0.0,
+                sin_tope: garantia > 0.0,
+                garantia: Some(garantia).filter(|x| *x > 0.0).unwrap_or(GARANTIA),
                 ..Default::default()
             };
             let vivos = self.vivos(&self.fotos, &ajustes);
@@ -666,7 +668,8 @@ impl<'a> Visto<'a> {
             pierde: corrida.cada_uno.map_or(QUITA, |[_, pierde]| pierde),
             suelta: corrida.suelta,
             aversion: corrida.aversion,
-            sin_tope: corrida.sin_tope,
+            sin_tope: corrida.sin_tope.is_some(),
+            garantia: corrida.sin_tope.unwrap_or(GARANTIA),
             ..Default::default()
         };
         let vivos = self.vivos(&fotos, &ajustes);
@@ -988,7 +991,7 @@ mod pruebas {
             cada_uno: Some([0.56, 0.09]),
             suelta,
             aversion: None,
-            sin_tope: false,
+            sin_tope: None,
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos: cierre.nombres().map(String::from).collect(),
@@ -1275,7 +1278,7 @@ mod pruebas {
             cada_uno: None,
             suelta: None,
             aversion: None,
-            sin_tope: false,
+            sin_tope: None,
             desde: CIERRA,
             hasta: CIERRA + 48 * HORA_MS,
             contratos,
@@ -1303,7 +1306,7 @@ mod pruebas {
             [5e3, 7.0, 0.09, 0.0, 0.0],
             [5e3, 3.5, 0.0225, 0.0, 0.0],
             [5e3, 14.0, 0.18, 12.0, 0.0],
-            [5e3, 14.0, 0.18, 12.0, 1.0],
+            [5e3, 14.0, 0.18, 12.0, 0.9],
         ];
         let (sin, con) = (visto.caminos(&maneras), visto.con_golpe().unwrap());
         let golpe = con.caminos(&maneras);

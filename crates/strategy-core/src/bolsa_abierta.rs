@@ -1144,6 +1144,7 @@ mod pruebas {
         suelta: None,
         aversion: None,
         sin_tope: false,
+        garantia: crate::bolsa_cerrada::GARANTIA,
         palancas: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;

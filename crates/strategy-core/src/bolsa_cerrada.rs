@@ -64,6 +64,10 @@ const INCLINADA: f64 = 0.25;
 /// esperan. Se cuenta en dólares y también según lo que se mueve cada uno cuando se mueven todos. Sin esto, con lo aprendido
 /// llegó al 65 % en dólares y al 95 % de la otra manera, y con la fórmula al 38 y al 98. Con esto, al 37 y al 38, y al 34 y al
 /// 43, ganando lo mismo.
+///
+/// Con catorce veces son 4,2 veces la cuenta. Lo peor que se mueven todos juntos en diez minutos, una vez de cada 348 cierres,
+/// es un 3,8 % (de 29 cierres, contando lo que no se sabe con tan pocos), y así quita un 16 %: lo mismo que el peor salto de uno
+/// solo. Quitar este tope da entre 0,3 y 1,5 puntos más por cierre, y en una caída del 10 % en dos horas pierde el doble.
 pub const DE_GOLPE: f64 = 0.30;
 /// Lo que tiene que faltar o sobrar de un contrato, del total que se lleva, para mandar una orden: la cuarta parte de lo
 /// que se pone en cada uno a ocho veces el capital.
@@ -90,9 +94,9 @@ const SE_MOVERA: [f64; 3] = [0.02, 0.5, 1.6];
 /// Lo que cuesta cambiar de contrato, en desviaciones: algo, y más cuanto más se mueve, que la orden que espera se llena
 /// cuando el precio va mal.
 const CAMBIAR: [f64; 2] = [0.02, 0.08];
-/// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. El programa no pasa del 80 %: lo que falta es el
-/// sitio para cambiar unos por otros.
-const MARGEN: f64 = 0.7;
+/// La parte de la cuenta que ocupa el margen de lo que se quiere llevar, si no se dice otra. El programa no pasa de una décima
+/// más, ni de 0,95: es el sitio para cambiar unos por otros.
+pub const GARANTIA: f64 = 0.7;
 /// Las veces con las que la cartera va entera cuando nadie le pone tope: con la mitad, la mitad de todo.
 const ENTERA: f64 = 14.0;
 
@@ -389,6 +393,8 @@ pub struct Reparto {
     /// Con `aversion`, el total no se queda en `veces`: llega hasta donde den el riesgo y el margen que pide Binance por cada
     /// contrato. Entonces `veces` sólo dice qué parte de esa cartera se lleva, y con catorce va entera.
     pub sin_tope: bool,
+    /// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. Lo normal, [`GARANTIA`].
+    pub garantia: f64,
     /// Los dólares que deja llevar Binance de cada uno por cada uno de margen. Sólo hacen falta con `aversion`.
     pub palancas: Vec<f64>,
     /// Grupos con los índices de esta foto.
@@ -515,7 +521,7 @@ impl Reparto {
     /// Los dólares que se pueden llevar del contrato `i` por cada uno de margen. Que el total no pase de las veces que se piden
     /// es como si Binance no dejara más que eso.
     pub(crate) fn palanca(&self, i: usize) -> f64 {
-        let caben = self.veces / MARGEN;
+        let caben = self.veces / self.garantia;
         let deja = |p: &f64| match self.sin_tope {
             true => p * self.veces / ENTERA,
             false => p.min(caben),
@@ -948,7 +954,7 @@ impl Foto {
     ) -> Option<(Vec<f64>, Vec<usize>)> {
         let limites = Limites {
             aversion: reparto.aversion?,
-            margen: MARGEN,
+            margen: reparto.garantia,
             inclinada: inclinada * reparto.veces,
         };
         let cartera = cartera_junta::reparte(contratos, &self.juntos, &limites)?;
@@ -1683,6 +1689,7 @@ pub(crate) mod pruebas {
         suelta: None,
         aversion: None,
         sin_tope: false,
+        garantia: GARANTIA,
         palancas: Vec::new(),
     };
 
@@ -2153,7 +2160,8 @@ pub(crate) mod pruebas {
         let mut f = retrata(&inventa(), vela, |i| i != 7).unwrap();
         f.contratos.iter_mut().for_each(|c| c.mueve = 1e9);
         // Tantos que se quedaron atrás como que se pasaron
-        let nota = |i: usize| (1.0 + i as f64 / 24.0) * if i % 2 == 0 { -0.3 } else { 0.3 };
+        let nota =
+            |i: usize| (1.0 + i as f64 / 24.0) * if i.is_multiple_of(2) { -0.3 } else { 0.3 };
         f.dicho = Some((0..CONTRATOS_PRUEBA).map(nota).collect());
         let v = horas(vela, 0.0);
         let r = Reparto {
@@ -2205,9 +2213,10 @@ pub(crate) mod pruebas {
         }
         // Sin tope lo que manda es el margen: con contratos de cincuenta cabe más de lo que se pide, y con la mitad de veces,
         // la mitad de lo mismo. Lo de cada uno no cambia
-        let lo_que_cabe = |veces: f64, palanca: f64| {
+        let lo_que_cabe = |veces: f64, palanca: f64, garantia: f64| {
             let r = Reparto {
                 sin_tope: true,
+                garantia,
                 veces,
                 en_uno: 1.12 * veces / 14.0,
                 quita: 0.18 * veces / 14.0,
@@ -2225,11 +2234,13 @@ pub(crate) mod pruebas {
             }
             lleva.iter().map(|x| x.abs()).sum::<f64>() * veces
         };
-        let (justo, holgado) = (lo_que_cabe(14.0, 20.0), lo_que_cabe(14.0, 50.0));
+        let (justo, holgado) = (lo_que_cabe(14.0, 20.0, 0.7), lo_que_cabe(14.0, 50.0, 0.7));
         assert!(justo > 13.0 && justo <= 14.0 + 1e-9, "{justo}");
         assert!(holgado > 1.3 * justo && holgado <= 35.0 + 1e-9, "{holgado}");
-        let mitad = lo_que_cabe(7.0, 20.0);
+        let mitad = lo_que_cabe(7.0, 20.0, 0.7);
         assert!((mitad / justo - 0.5).abs() < 0.03, "{mitad} de {justo}");
+        let mas = lo_que_cabe(14.0, 20.0, 0.9);
+        assert!((mas / justo - 9.0 / 7.0).abs() < 0.04, "{mas} de {justo}");
         // El que no da para una orden no entra, y si está dentro, se puede quedar
         let mut llega = TODOS;
         (llega[2], llega[4]) = (false, false);

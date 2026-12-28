@@ -34,7 +34,7 @@ use std::{
 };
 use strategy_core::{
     bolsa_abierta::Aprendido as DeSemana,
-    bolsa_cerrada::{Aprendido, QUITA},
+    bolsa_cerrada::{Aprendido, GARANTIA, QUITA},
     cartera_seis::{con_banda, las_que_caben, otra_moneda, Seis, Serie, HORAS, PASO, PLAZAS},
     plazas::Vela,
 };
@@ -173,6 +173,9 @@ pub struct Configuracion<'a> {
     /// Con `aversion_bolsa`, el total de la bolsa cerrada no se queda en `tamano_bolsa`: lo ponen el riesgo y el margen, y cada
     /// contrato va con la palanca más alta que deja Binance.
     pub sin_tope_bolsa: bool,
+    /// Con `aversion_bolsa`, la parte de la cuenta que ocupa la garantía de lo que se quiere llevar, de 0,5 a 0,9. Si no se dice,
+    /// 0,7. El programa no pasa de una décima más, ni de 0,95.
+    pub garantia_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
@@ -225,6 +228,7 @@ impl Default for Configuracion<'_> {
             suelta_bolsa: None,
             aversion_bolsa: None,
             sin_tope_bolsa: false,
+            garantia_bolsa: None,
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
@@ -287,10 +291,11 @@ impl Configuracion<'_> {
                     "mirar todos los contratos a la vez necesita soltar lo que sobra y lo aprendido".into(),
                 );
             }
-        } else if self.sin_tope_bolsa {
-            return Err(
-                "la bolsa sólo va sin tope si se miran todos los contratos a la vez".into(),
-            );
+        } else if self.sin_tope_bolsa || self.garantia_bolsa.is_some() {
+            return Err("la bolsa sólo va sin tope, o con otra garantía, si se miran todos los contratos a la vez".into());
+        }
+        if (self.garantia_bolsa).is_some_and(|x| !(0.5..=0.9).contains(&x)) {
+            return Err("la garantía de la bolsa va de 0,5 a 0,9 de la cuenta".into());
         }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
@@ -379,6 +384,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         suelta: config.suelta_bolsa,
         aversion: config.aversion_bolsa,
         sin_tope: config.sin_tope_bolsa,
+        garantia: config.garantia_bolsa.unwrap_or(GARANTIA),
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
@@ -4676,7 +4682,10 @@ pub async fn ejecutar(
     }
     if let Some(x) = ajustes.aversion {
         let tope = if ajustes.sin_tope { " SIN TOPE" } else { "" };
-        println!("BOLSA AVERSION {x}{tope}: todos a la vez, y la palanca sale sola");
+        println!(
+            "BOLSA AVERSION {x} GARANTIA {}{tope}: todos a la vez, y la palanca sale sola",
+            ajustes.garantia
+        );
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
@@ -7123,7 +7132,16 @@ mod pruebas {
                     llegan,
                     [suelta_bolsa, aversion_bolsa].map(|x| x.map(f64::to_bits))
                 );
-                assert_eq!(a.sin_tope, sin_tope_bolsa);
+                assert_eq!((a.sin_tope, a.garantia), (sin_tope_bolsa, 0.7));
+                for (garantia, cabe) in [(0.5, true), (0.9, true), (0.49, false), (0.91, false)] {
+                    let c = Configuracion {
+                        garantia_bolsa: Some(garantia),
+                        ..c
+                    };
+                    let bien = vale && aversion_bolsa.is_some() && cabe;
+                    assert_eq!(c.comprobar().is_ok(), bien, "{garantia}");
+                    assert_eq!(ajustes(&c).unwrap().garantia, garantia);
+                }
             }
         }
         for (en_uno, dolares_semana, vale) in [
