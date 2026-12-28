@@ -109,6 +109,9 @@ tokio = { version = "1.37.0", features = ["test-util"] }
 name = "cartera_seis"
 path = "src/bin/cartera_seis.rs"
 
+[features]
+repaso-noche = ["tokio/test-util", "data-pipeline/repaso-noche", "serde_json/float_roundtrip"]
+
 [[bin]]
 name = "dirige"
 path = "src/bin/dirige.rs"

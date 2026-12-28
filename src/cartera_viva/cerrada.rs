@@ -1166,6 +1166,10 @@ pub(super) async fn calcular(
         let sigue = || corte_cada(HORA_MS, b.ahora()) == ultima;
         memoria.minutero.a_ritmo(ajustes.cada_semana);
         (memoria.minutero.completa(b, &nombres, sigue)).await?;
+        #[cfg(feature = "repaso-noche")]
+        if let Some(tabla) = ajustes.repartidor.as_ref().and_then(|r| r.notas.as_ref()) {
+            memoria.minutero.comparte(tabla, b.ahora(), &nombres);
+        }
     }
     if let Some(canal) = b.canal() {
         canal.escucha_a(if cerrada && !asia { &[] } else { &nombres });

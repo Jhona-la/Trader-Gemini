@@ -475,7 +475,10 @@ trait Bolsa: Send + Sync + 'static {
     fn canal(&self) -> Option<&oido::Canal> {
         None
     }
-    #[cfg(test)]
+    // En la reproducción el diario intermedio no puede reanudar una cuenta virtual.
+    #[cfg(feature = "repaso-noche")]
+    const SOLO_MEMORIA: bool = false;
+    #[cfg(any(test, feature = "repaso-noche"))]
     fn mide(&self, _: bool, _: bool, _: Option<&Objetivo>, _: &[Pedido]) {}
     fn revisar_cupo(&self, _: u64) -> impl Future<Output = ()> + Send {
         async {}
@@ -6669,7 +6672,10 @@ async fn vigilar<B: Bolsa>(
                     c.patrimonio,
                     c.posiciones.len()
                 );
-                if camino.tramo.as_ref().is_none_or(|t| t.vencido(ahora)) {
+                let detallar = camino.tramo.as_ref().is_none_or(|t| t.vencido(ahora));
+                #[cfg(feature = "repaso-noche")]
+                let detallar = detallar && !B::SOLO_MEMORIA;
+                if detallar {
                     let en_camino = motor.registro.pendientes.values().cloned();
                     if let Some(t) = camino.tramo.replace(apunte::Tramo::nuevo(ahora, en_camino)) {
                         let (b, q) = (Arc::clone(&b), c.posiciones.clone());
@@ -6849,7 +6855,7 @@ async fn vigilar<B: Bolsa>(
             }
         }
         motor.renovar(&b, ahora, fin);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "repaso-noche"))]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
         camino.lectura = (pedido_libros, inicio);
         camino.libros = libros;
@@ -6990,6 +6996,11 @@ impl<B: Bolsa> Camino<'_, B> {
             }));
         };
         cierres.into_iter().for_each(&mut lanzar);
+        #[cfg(feature = "repaso-noche")]
+        if B::SOLO_MEMORIA {
+            altas.into_iter().for_each(lanzar);
+            return;
+        }
         if self.guardado != motor.registro {
             let (foto, ruta) = (motor.registro.clone(), self.config.estado.to_owned());
             let tarea = tokio::task::spawn_blocking(move || foto.guardar(&ruta).map(|_| foto));
@@ -7011,7 +7022,7 @@ impl<B: Bolsa> Camino<'_, B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "repaso-noche"))]
 fn tramos_simulados(
     nombres: impl IntoIterator<Item = String>,
     x: u8,
@@ -7029,8 +7040,10 @@ fn tramos_simulados(
     mantenimiento::leer(&filas.to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "repaso-noche"))]
 mod simula;
+#[cfg(feature = "repaso-noche")]
+pub use simula::repasa_bolsa;
 
 #[cfg(test)]
 mod pruebas {

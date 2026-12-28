@@ -22,6 +22,10 @@ pub mod validation;
 pub mod velas_hora;
 pub mod ws_client;
 
+// El grabador concatena miembros gzip. Compartir el mismo lector de cintas.
+#[cfg(feature = "repaso-noche")]
+pub use flate2;
+
 // Re-exports principales
 pub use spot_feed::start_spot_feed_sync;
 pub use ws_client::BinanceStreamer;
