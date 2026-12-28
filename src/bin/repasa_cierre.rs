@@ -325,7 +325,7 @@ struct DeVerdad {
 /// Lo que dijo de sí mismo el programa una vez que estuvo en marcha.
 #[derive(Default)]
 struct Marcha {
-    /// Cuándo, y lo que había en la cuenta.
+    /// Cuándo, y el dinero con el que trabajaba: lo que había en la cuenta, o la parte que ponía entonces.
     cuentas: Vec<(u64, f64)>,
     veces: Option<f64>,
     /// Lo más que ponía en un contrato y lo que se podía llevar su peor salto, si cada uno llevaba lo suyo.
@@ -337,7 +337,7 @@ struct Marcha {
 
 impl Marcha {
     fn lee(texto: &str) -> Self {
-        let mut m = Self::default();
+        let (mut m, mut pone, mut caduca) = (Self::default(), 1.0, u64::MAX);
         for linea in texto.lines() {
             match *linea.split_whitespace().collect::<Vec<_>>() {
                 ["BOLSA", "APRENDIDO", .., sha] => {
@@ -355,9 +355,17 @@ impl Marcha {
                 ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
                     m.cierra.extend(ms.parse().ok().zip(Cierra::lee(regla)));
                 }
+                ["BOLSA", "PONE", _, x, hasta] => {
+                    let x = x.strip_prefix("cerrada=").and_then(|x| x.parse().ok());
+                    pone = x.filter(|x| *x > 0.0).unwrap_or(1.0);
+                    let hasta = hasta.strip_prefix("caduca=").and_then(|x| x.parse().ok());
+                    caduca = hasta.unwrap_or(u64::MAX);
+                }
                 ["BOLSA", "CUENTA", ms, hay, ..] => {
                     let hay = hay.strip_prefix("patrimonio=").and_then(|x| x.parse().ok());
                     let hay = ms.parse().ok().zip(hay.filter(|x: &f64| *x > 0.0));
+                    let hay =
+                        hay.map(|(ms, hay)| (ms, hay * pone * if ms > caduca { 0.5 } else { 1.0 }));
                     m.cuentas.extend(hay);
                 }
                 ["BOLSA", "TAMANO", v, "veces", ..] if m.veces.is_none() => {
@@ -1079,10 +1087,12 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\n{}BOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\n",
-                dice(300, 2000.0),
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA PONE abierta=1 cerrada=0.5 caduca={3}\n{}BOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\nBOLSA PONE abierta=1 cerrada=0 caduca=no\n",
+                // Pone la mitad, y el archivo ha caducado: la mitad de la mitad
+                dice(300, 8000.0),
                 minuto(300),
-                minuto(330)
+                minuto(330),
+                minuto(299)
             ),
         );
         let hizo = lo_que_hizo(&carpeta, &vacio()).unwrap();

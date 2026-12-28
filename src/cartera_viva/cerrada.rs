@@ -325,6 +325,8 @@ pub(super) struct Vivo {
     pub(super) nombres: Vec<String>,
     /// Cuándo se miraron los precios por última vez.
     pub(super) mirado: u64,
+    /// La parte de la cuenta con la que se decidió por última vez. Con cero sólo se suelta.
+    pub(super) parte: f64,
     #[cfg(test)]
     pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
@@ -365,6 +367,13 @@ impl Vivo {
         self.abierta() || self.asia.is_some()
     }
 
+    /// El dinero con el que se hacen todas sus cuentas: el de la cartera, o la parte que diga la regla. Si no se abre nada, lo que
+    /// se lleva se suelta con las cuentas de siempre.
+    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+        let parte = if self.parte > 0.0 { self.parte } else { 1.0 };
+        reparto::parte_cartera(cuenta.patrimonio) * parte
+    }
+
     /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si ahora se entra por partes.
     fn partes(&self, cuenta: f64) -> Option<f64> {
         match self.abierta() {
@@ -401,11 +410,15 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda, self.cierra, memoria.cierra);
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let era = self.parte;
+        self.parte =
+            (self.ajustes.repartidor.as_ref()).map_or(1.0, |r| r.pone(self.abierta(), ahora));
+        let capital = self.dinero(cuenta);
         self.al_dinero(capital, memoria);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda, self.cierra, memoria.cierra) = antes;
+            self.parte = era;
             return q;
         }
         if memoria.manda != antes.1 {
@@ -514,7 +527,7 @@ impl Vivo {
         let precios = en_orden(&valen);
         let veces = self.veces();
         let tope = tope(veces);
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let capital = self.dinero(cuenta);
         let total = capital * veces;
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
@@ -1087,6 +1100,7 @@ pub(super) fn seleccion(
         cierra: Cierra::default(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: 0,
+        parte: 1.0,
         #[cfg(test)]
         notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     })
@@ -1178,6 +1192,7 @@ pub(super) mod pruebas {
             cierra: Cierra::default(),
             nombres,
             mirado: T + MINUTO_MS,
+            parte: 1.0,
             notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
@@ -1197,12 +1212,16 @@ pub(super) mod pruebas {
     /// caso que debe fallar: que se pida de una vez todo lo que le toca, que se suelte entero, o que con poco dinero cambie algo.
     #[test]
     fn con_la_bolsa_cerrada_manda_la_regla_del_dinero_que_hay() {
-        let con = |en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
+        let con_parte = |pone: f64, en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
             let (mut v, mirada, reglas) = escenario(en_uno);
             (v.ajustes.veces, v.ajustes.pierde) = (veces, pierde);
-            let archivo = json!({"reglas": [{}], "cierres": cierres}).to_string();
+            let archivo = json!({"pone": [1, pone], "reglas": [{}], "cierres": cierres});
+            let archivo = archivo.to_string();
             v.ajustes.repartidor = Some(Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap()));
             (v, mirada, reglas)
+        };
+        let con = |en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
+            con_parte(1.0, en_uno, veces, pierde, cierres)
         };
         // Los dólares que quiere de cada uno con lo que lleva, y lo menos que se manda
         let quiere = |(mut v, mirada, reglas): (Vivo, Mirada, Mapa<Reglas>),
@@ -1217,11 +1236,12 @@ pub(super) mod pruebas {
             };
             let ahora = v.mirado;
             let q = v.pesos_de_ahora(&mirada, ahora, &c, &reglas, &mut Memoria::default());
-            let todo = v.ajustes.veces * dinero;
+            let suyo = v.dinero(&c);
+            let todo = v.ajustes.veces * suyo;
             let quiere: Mapa<_> = (q.unwrap().pesos.into_iter())
                 .map(|(s, (p, _))| (s, p * todo))
                 .collect();
-            (quiere, v.minima("C19USDT", dinero))
+            (quiere, v.minima("C19USDT", suyo))
         };
         let casi = |(a, x): (Mapa<f64>, f64), (b, y): (Mapa<f64>, f64)| {
             let igual = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-6;
@@ -1270,6 +1290,19 @@ pub(super) mod pruebas {
         ] {
             let q = por_partes(10_000.0, &[("C18USDT", lleva)]).0["C18USDT"];
             assert!((q - va).abs() < 1e-6, "{lleva}: {q}");
+        }
+        // Con media cuenta, todo como si sólo hubiera la mitad: también la regla que manda
+        for (dinero, lleva) in [
+            (10_000.0, &[][..]),
+            (10_000.0, &[("C18USDT", 500.0)]),
+            (4_000.0, &[]),
+        ] {
+            let media = quiere(
+                con_parte(0.5, 0.35, 7.0, q, partes.clone()),
+                2.0 * dinero,
+                lleva,
+            );
+            assert!(casi(media, por_partes(dinero, lleva)), "{dinero} {lleva:?}");
         }
         // Con poco dinero manda la primera, que no dice nada
         for lleva in [&[][..], &[("C19USDT", -600.0)]] {

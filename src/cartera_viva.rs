@@ -980,7 +980,16 @@ impl Objetivo {
     /// negociando.
     fn abre(&self, ahora: u64) -> bool {
         let hace = |v: &cerrada::Vivo| (ahora / MINUTO_MS).saturating_sub(v.mirado / MINUTO_MS);
-        (self.vivo.as_ref()).is_none_or(|v| hace(v) <= PRECIO_VIEJO && !v.por_abrir(ahora))
+        (self.vivo.as_ref())
+            .is_none_or(|v| hace(v) <= PRECIO_VIEJO && !v.por_abrir(ahora) && v.parte > 0.0)
+    }
+
+    /// El dinero con el que se hacen sus cuentas.
+    fn dinero(&self, cuenta: &Cuenta) -> f64 {
+        match &self.vivo {
+            Some(v) => v.dinero(cuenta),
+            None => reparto::parte_cartera(cuenta.patrimonio),
+        }
     }
 
     /// Los pesos con los precios de ahora y lo que hay en la cuenta. Si no salen, se quedan los de antes.
@@ -1706,7 +1715,7 @@ impl Ronda {
         tamano: f64,
     ) -> Resultado<Self> {
         // El diario y su referencia están en USDT de la cuenta completa.
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let capital = objetivo.dinero(cuenta);
         // Al volver la bolsa no se quiere ningún contrato: es para cerrar lo que quede
         let nada = objetivo.pesos.is_empty() && !objetivo.bolsa && !objetivo.recoge;
         if !capital.is_finite() || capital <= 0.0 || nada {
@@ -4169,8 +4178,7 @@ impl Motor {
                                 r.suelta(s);
                             }
                             if o.bolsa {
-                                let capital = reparto::parte_cartera(c.patrimonio);
-                                let abre = o.abre(ahora);
+                                let (capital, abre) = (o.dinero(c), o.abre(ahora));
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
                                 r.coge_una_vez(o, &mut self.dicha);
@@ -5385,7 +5393,7 @@ async fn vigilar<B: Bolsa>(
             if let (Some((_, abre)), Some(o), Some(r), Some(c)) =
                 (va, &objetivo, &mut motor.ronda, &cuenta)
             {
-                let capital = reparto::parte_cartera(c.patrimonio);
+                let capital = o.dinero(c);
                 if numero != 0 {
                     r.actualizar(o, c, &reglas);
                 }
@@ -6801,6 +6809,26 @@ mod pruebas {
                 sigue: false,
             };
             m.respuesta(&p[0], Ok(nada), T + 300);
+        }
+    }
+
+    /// El caso que debe fallar: con cero de la cuenta se sigue comprando, o lo que ya había se queda ahí para siempre.
+    #[test]
+    fn se_trabaja_con_la_parte_de_la_cuenta_que_diga_la_regla() {
+        for (pone, lleva, pide) in [
+            (1.0, 0.0, Some((Lado::Compra, 1.0))),
+            (0.5, 0.0, Some((Lado::Compra, 0.5))),
+            (0.0, 0.0, None),
+            (0.0, 0.6, None),
+            (0.0, 1.5, Some((Lado::Venta, 0.5))),
+        ] {
+            let mut o = de_bolsa(Mapa::from([(S.into(), (0.1, 100.0))]));
+            let (mut vivo, ..) = cerrada::pruebas::escenario(0.35);
+            (vivo.mirado, vivo.parte) = (T, pone);
+            o.vivo = Some(vivo);
+            let mut m = motor();
+            let p = paso(&mut m, T, &cuenta(lleva, INICIO), Some(&o));
+            assert_eq!(p.first().and_then(|p| p.esperado), pide, "{pone} {lleva}");
         }
     }
 

@@ -216,9 +216,20 @@ impl Cierra {
 pub struct Repartidor {
     #[serde(default)]
     pub(super) quita: BTreeSet<String>,
+    /// Con qué parte de la cuenta se trabaja con la bolsa abierta, y con cuál con ella cerrada: con la otra, como si no estuviera.
+    /// Con cero no se abre nada, y lo que haya se va soltando como siempre.
+    #[serde(default = "entera")]
+    pone: [f64; 2],
+    /// Hasta qué momento se fía uno del archivo entero, en milisegundos: después se pone la mitad. Quien lo escriba cada noche lo
+    /// alarga cada noche, y si deja de hacerlo la cartera no se queda para siempre con lo último que dijo.
+    caduca: Option<u64>,
     reglas: Vec<Manda>,
     #[serde(default)]
     cierres: Vec<Cierra>,
+}
+
+fn entera() -> [f64; 2] {
+    [1.0; 2]
 }
 
 /// Cuál manda con esa cuenta si cada una vale desde ese dinero. La que ya mandaba sigue hasta que el dinero se aparta un diez por
@@ -241,8 +252,19 @@ impl Repartidor {
             && (r.cierres.is_empty() || suben(r.cierres.iter().map(|x| x.desde).collect()))
             && r.reglas.iter().all(Manda::vale)
             && r.cierres.iter().all(Cierra::vale)
+            && r.pone.iter().all(|x| *x == 0.0 || (0.05..=1.0).contains(x))
             && r.quita.iter().all(|s| contrato_usdt(s));
         bien.then_some(r)
+    }
+
+    /// La parte de la cuenta que se pone en ese momento.
+    pub(super) fn pone(&self, abierta: bool, ahora: u64) -> f64 {
+        let vale = if self.caduca.is_some_and(|x| ahora > x) {
+            0.5
+        } else {
+            1.0
+        };
+        vale * self.pone[usize::from(!abierta)]
     }
 
     /// Cuál manda con la bolsa abierta y esa cuenta, y su sitio en la lista.
@@ -271,6 +293,8 @@ pub fn repartidor(
     let r = Repartidor::lee(&bytes).ok_or("la regla de entre semana está dañada")?;
     let (n, cierres, quita) = (r.reglas.len(), r.cierres.len(), r.quita.len());
     println!("BOLSA REPARTIDOR reglas={n} cierres={cierres} quita={quita} sha256={huella}");
+    let ([abierta, cerrada], caduca) = (r.pone, r.caduca.map_or("no".into(), |x| x.to_string()));
+    println!("BOLSA PONE abierta={abierta} cerrada={cerrada} caduca={caduca}");
     Ok(Some(Arc::new(r)))
 }
 
@@ -289,7 +313,31 @@ mod pruebas {
     fn la_regla_se_escribe_entera_y_con_cifras_que_valgan() {
         let siempre = lee(json!({"reglas": [{}]})).unwrap();
         assert_eq!(siempre.manda(50.0, None), (0, Manda::siempre(None)));
-        assert!(siempre.quita.is_empty());
+        assert!(
+            siempre.quita.is_empty()
+                && [true, false]
+                    .iter()
+                    .all(|x| siempre.pone(*x, u64::MAX) == 1.0)
+        );
+        let pone = |v: Value| {
+            lee(json!({"pone": v, "reglas": [{}]})).map(|r| [r.pone(true, 0), r.pone(false, 0)])
+        };
+        assert_eq!(pone(json!([0.5, 0])), Some([0.5, 0.0]));
+        assert_eq!(pone(json!([0.05, 1])), Some([0.05, 1.0]));
+        for mal in [
+            json!([1.1, 1]),
+            json!([1, 0.04]),
+            json!([-0.1, 1]),
+            json!([1]),
+            json!(1),
+        ] {
+            assert_eq!(pone(mal.clone()), None, "{mal}");
+        }
+        // Pasada su hora se pone la mitad de lo que decía, con la bolsa abierta y con ella cerrada
+        let r = lee(json!({"pone": [1, 0.5], "caduca": 1_000, "reglas": [{}]})).unwrap();
+        let en = |ahora| [r.pone(true, ahora), r.pone(false, ahora)];
+        assert_eq!((en(1_000), en(1_001)), ([1.0, 0.5], [0.5, 0.25]));
+        assert!(lee(json!({"caduca": "nunca", "reglas": [{}]})).is_none());
         let r = lee(json!({"quita": ["AUSDT"], "reglas": [
             {"dolares": 400, "parte": [0.05, 60, 1500], "aguanta": 120, "gana": 40},
             {"desde": 700, "dolares": 32000, "suyo": 0.01, "parte": [0.05, 60, 1500], "suelta": 2, "nota": 14, "senal": 8,

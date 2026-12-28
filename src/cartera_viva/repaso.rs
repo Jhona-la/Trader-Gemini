@@ -641,6 +641,7 @@ impl<'a> Visto<'a> {
             cierra: Cierra::default(),
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
+            parte: 1.0,
             asia: None,
             #[cfg(test)]
             notas: None,
