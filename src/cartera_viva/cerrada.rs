@@ -368,15 +368,12 @@ impl Vivo {
 
     /// En cada decisión, la regla del dinero que hay en ese momento. Las de Asia que abren el domingo entran de una vez y van
     /// como siempre: con una parte cada una.
-    fn al_dinero(&mut self, cuenta: &Cuenta, memoria: &mut Memoria) {
+    fn al_dinero(&mut self, capital: f64, memoria: &mut Memoria) {
         let Some(r) = &self.ajustes.repartidor else {
             return;
         };
-        let capital = reparto::parte_cartera(cuenta.patrimonio);
         let (i, manda) = r.manda(capital, memoria.manda);
-        if memoria.manda.replace(i) != Some(i) {
-            println!("BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {manda:?}");
-        }
+        memoria.manda = Some(i);
         self.manda = match self.abierta() {
             true => manda,
             false => Manda::siempre(manda.una_vez(capital)),
@@ -394,10 +391,16 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda);
-        self.al_dinero(cuenta, memoria);
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        self.al_dinero(capital, memoria);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda) = antes;
+        } else if memoria.manda != antes.1 {
+            println!(
+                "BOLSA ENTRE SEMANA, CON {capital:.0} DOLARES {:?}",
+                self.manda
+            );
         }
         q
     }

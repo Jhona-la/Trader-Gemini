@@ -745,7 +745,7 @@ mod pruebas {
     use super::cerrada::{calcular, Ajustes, Memoria};
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// Lunes 14 de septiembre de 2026, 02:00 UTC: las diez de la noche del domingo en Nueva York.
     const T: u64 = 1_789_351_200_000;
@@ -779,6 +779,8 @@ mod pruebas {
         /// De cuántos minutos fue cada petición, y si era del índice.
         pedidos: Mutex<Vec<(String, usize, bool)>>,
         roto: Option<usize>,
+        /// No dice lo que vale nada.
+        callada: AtomicBool,
     }
 
     fn precio(i: usize, t: u64) -> f64 {
@@ -795,6 +797,7 @@ mod pruebas {
                 cuantos: 2,
                 pedidos: Mutex::default(),
                 roto: None,
+                callada: AtomicBool::new(false),
             }
         }
 
@@ -833,6 +836,7 @@ mod pruebas {
                     let p = precio(i, t);
                     json!({"symbol": nombre(i), "bidPrice": p * 0.9999, "askPrice": p * 1.0001})
                 }),
+                Dato::Precios if self.callada.load(Ordering::Relaxed) => json!([]),
                 Dato::Precios => {
                     cada(&|i| json!({"symbol": nombre(i), "price": precio(i, t).to_string()}))
                 }
@@ -2688,6 +2692,33 @@ mod pruebas {
             // La orden más pequeña que se admite también es la de la regla de ahora
             assert_eq!(orden(&o), mayor);
             assert_eq!(o.pesos[&nombre(4)].0, 0.0);
+        }
+        // Si no se puede calcular con 780, con 740 sigue la de los 690: la otra no manda hasta los 770
+        let (b, mut memoria) = (Feria::nueva(T + 300), Memoria::default());
+        let config = Configuracion {
+            tamano: 14.0,
+            en_uno: Some(1.12),
+            pierde_bolsa: Some(0.18),
+            semana: Some(&sabe()),
+            repartidor: Some(&r),
+            ..Default::default()
+        };
+        let ajustes = ajustes(&config).unwrap();
+        for (patrimonio, callada, orden) in [
+            (690.0, false, Some(100.0)),
+            (780.0, true, None),
+            (740.0, false, Some(100.0)),
+            (780.0, false, Some(300.0)),
+            (740.0, false, Some(300.0)),
+        ] {
+            b.callada.store(callada, Ordering::Relaxed);
+            let c = Cuenta {
+                patrimonio,
+                ..Default::default()
+            };
+            let o = calcular(&b, &reglas, T - HORA_MS, &ajustes, &c, &mut memoria).await;
+            let o = o.ok().map(|o| o.vivo.unwrap().orden(patrimonio).unwrap());
+            assert_eq!(o, orden, "{patrimonio}");
         }
     }
 
