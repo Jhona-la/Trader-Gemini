@@ -13,7 +13,7 @@
 //! MAX_CANALES canales: la linea cuyo canal nuevo no cabe va a respaldo.
 //!
 //! Formato del archivo (enteros little endian):
-//!   magic "TGLL0002", byte de version del modelo = 3;
+//!   magic "TGLL0002", byte de version del modelo = 3 o 4;
 //!   bloques de hasta LINEAS_POR_BLOQUE lineas; cada bloque:
 //!     n_lineas u64, primer_utc i64, ultimo_utc i64, len_arit u64, len_fb u64,
 //!     n_canales u32 y por canal (orden de primera linea tipada en el bloque):
@@ -27,6 +27,10 @@
 //!   32 bytes, por bloque). decode comprueba el SHA de cada bloque contra su
 //!   entrada de la tabla y el error nombra el bloque que falla.
 //!
+//! El modelo 4 (modelo4.rs) solo cambia lo que va dentro del flujo aritmetico:
+//! ocupa alrededor de una quinta parte menos y cuesta el doble. Este archivo
+//! lee los dos; lo que sigue y casi todo el codigo de aqui es del 3.
+//!
 //! Los modelos aritmeticos, el estado (libros de depth, puntas de
 //! bookTicker, conexiones, decimales) y la tabla de canales se REINICIAN en
 //! cada bloque: cualquier bloque se decodifica solo. Sin unsafe y sin
@@ -36,13 +40,18 @@
 // rc.rs vive junto a este archivo en src/. Con #[path] el modulo compila
 // aunque el integrador no declare `mod rc;` en la raiz del crate; si lo
 // declara, existen rc y tgll2::rc en paralelo y ambos compilan igual.
+#[path = "libro.rs"]
+mod libro;
+#[path = "modelo4.rs"]
+mod modelo4;
 #[path = "rc.rs"]
 mod rc;
 
+use libro::Libro;
 use rc::{RcDec, RcEnc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -51,9 +60,11 @@ use std::thread;
 
 /// Magic de cabecera: la version del formato va en el propio magic.
 pub(super) const MAGIC: &[u8; 8] = b"TGLL0002";
-/// Version del modelo: 3 (mezcla de contextos del laboratorio r3). decode
-/// rechaza cualquier otra despues del magic.
-const VERSION_MODELO: u8 = 3;
+/// Version del modelo: 3 (mezcla de contextos del laboratorio r3). La escribe
+/// encode; decode acepta esta y MODELO_4, y rechaza cualquier otra.
+pub const MODELO_3: u8 = 3;
+/// El modelo de modelo4.rs: el mismo contenedor y otro flujo aritmetico.
+pub const MODELO_4: u8 = 4;
 /// Magic de la cola: marca el fin de los bloques en la lectura secuencial.
 /// Como n_lineas de un bloque nunca pasa de 2^20, sus 8 bytes nunca pueden
 /// confundirse con este magic (que como u64 little endian es ~4,9e18).
@@ -95,12 +106,15 @@ const TOPE_SECCION: u64 = 1 << 30;
 /// Tope de las cadenas de la tabla de canales al leer: nombres de stream,
 /// simbolos y rutas reales caben con mucho holgura en 1 MiB.
 const TOPE_CADENA: usize = 1 << 20;
+/// Bytes de lineas que se juntan antes de entregarlas: sacar la huella y
+/// escribir de linea en linea cuesta mas que hacerlo de una vez.
+const ENTREGA: usize = 1 << 14;
 
 // ---------- Motor de mezcla entero (puerto de cm_entero.rs) ----------
 
 /// Limite de cuenta de los contadores Ct: 60, el LF por defecto del
 /// laboratorio (model.rs: m.c(..., lf, ...) con LF = 60).
-const LIMITE_CT: u8 = 60;
+const LIMITE_CT: u32 = 60;
 /// Tasa de aprendizaje del mezclador: 12, el LR por defecto de cm_entero.rs.
 const LR_MEZCLA: i32 = 12;
 /// Bits altos de mantisa que van por el arbol: 3, el mb de model.rs
@@ -108,12 +122,12 @@ const LR_MEZCLA: i32 = 12;
 const MBITS: u32 = 3;
 /// Selector de pesos de las columnas de enteros: 64, el mixsel de model.rs.
 const MIXSEL_ENT: usize = 64;
-/// Selector de pesos de las banderas: 1, el mixsel de model.rs (fn f).
-const MIXSEL_BAND: usize = 1;
 /// Nodos del arbol de una Col: 66 de longitud unaria (0..=64) y 8 por
 /// longitud para los bits altos de mantisa (indice 66 + n*8 + nodo), como
 /// NODES = 66 + 66*8 de cm_entero.rs.
 const NODES: usize = 66 + 66 * 8;
+/// Contextos de la columna que mas mezcla.
+const CONTEXTOS: usize = 5;
 /// Multiplicador hash del tercer contexto del canal (Knuth), como model.rs.
 const HASH_CANALES: u64 = 2654435761;
 
@@ -141,15 +155,15 @@ const fn squash_i(d: i32) -> i32 {
 
 /// Tabla de stretch por inversion de squash, construida igual que tabs() de
 /// cm_entero.rs pero en tiempo de compilacion: ST[p] = el d cuyo squash da p.
-const ST: [i32; 4096] = {
-    let mut st = [0i32; 4096];
+const ST: [i16; 4096] = {
+    let mut st = [0i16; 4096];
     let mut pi = 0usize;
     let mut x = -2047i32;
     while x <= 2047 {
         let v = squash_i(x) as usize;
         let mut i = pi;
         while i <= v {
-            st[i] = x;
+            st[i] = x as i16;
             i += 1;
         }
         pi = v + 1;
@@ -163,12 +177,6 @@ const ST: [i32; 4096] = {
     st
 };
 
-/// Inversion de squash_i: identica a stretch() de cm_entero.rs.
-#[inline]
-fn stretch_i(p: i32) -> i32 {
-    ST[(p.clamp(0, 4095)) as usize]
-}
-
 /// Tasa de actualizacion de los contadores: DT[n] = 131072 / (2n + 3), es
 /// decir 1/(n + 1,5) en dieciseisavos, como init_dt() de cm_entero.rs.
 const DT: [i32; 256] = {
@@ -181,174 +189,163 @@ const DT: [i32; 256] = {
     dt
 };
 
-/// Contador de tasa adaptativa: p es la probabilidad de 1 en 16 bits y n la
-/// cuenta de observaciones. Actualizacion identica a upd() de cm_entero.rs:
-/// paso DT[n] de la distancia al objetivo, p recortada a [32, 65503] y n
-/// con tope LIMITE_CT.
-#[derive(Clone, Copy)]
-struct Ct {
-    p: u16,
-    n: u8,
+/// Contador de tasa adaptativa: arriba, la probabilidad de 1 en 16 bits con
+/// el bit alto cambiado; abajo, la cuenta de observaciones. Asi uno recien
+/// nacido (p = 32768, cuenta 0) es cero.
+type Ct = u32;
+
+/// La probabilidad de un contador.
+#[inline(always)]
+fn prob(ct: Ct) -> i32 {
+    (ct >> 16 ^ 0x8000) as i32
 }
 
-impl Default for Ct {
-    fn default() -> Self {
-        Ct { p: 32768, n: 0 }
-    }
-}
-
-#[inline]
-fn upd(ct: &mut Ct, y: bool) {
+/// Actualizacion identica a upd() de cm_entero.rs: paso DT[n] de la distancia
+/// al objetivo, p recortada a [32, 65503] y n con tope LIMITE_CT. El producto
+/// cabe en 32 bits: con n = 0 la distancia es la mitad, y con mas, DT ya no
+/// pasa de 26214.
+#[inline(always)]
+fn visto(ct: Ct, y: bool) -> Ct {
+    let (p, n) = (prob(ct), ct & 0xFF);
     let t = if y { 65535 } else { 0 };
-    let d = DT[ct.n as usize];
-    let np = ct.p as i32 + ((((t - ct.p as i32) as i64) * (d as i64)) >> 16) as i32;
-    ct.p = np.clamp(32, 65503) as u16;
-    if ct.n < LIMITE_CT {
-        ct.n += 1;
+    let np = p + (((t - p) * DT[n as usize]) >> 16);
+    (np.clamp(32, 65503) as u32 ^ 0x8000) << 16 | (n + 1).min(LIMITE_CT)
+}
+
+/// Pesos del mezclador en un nodo: uno por contexto, y detras el del sesgo.
+type Pesos = [i32; CONTEXTOS + 1];
+
+/// Las filas de contadores de un contexto. Cada una nace la primera vez que
+/// se usa: de las que caben, una hora de mercado toca una de cada nueve.
+struct Tabla<const N: usize> {
+    /// Donde esta la fila de cada valor del contexto, contando desde uno.
+    donde: Vec<u32>,
+    filas: Vec<[Ct; N]>,
+}
+
+impl<const N: usize> Tabla<N> {
+    fn nueva(cuantas: usize) -> Self {
+        Tabla {
+            donde: vec![0; cuantas],
+            filas: Vec::new(),
+        }
+    }
+
+    /// La fila de `c`; un valor de mas usa la ultima.
+    #[inline(always)]
+    fn fila(&mut self, c: usize) -> &mut [Ct; N] {
+        let ultima = self.donde.len() - 1;
+        let donde = &mut self.donde[c.min(ultima)];
+        if *donde == 0 {
+            *donde = Self::otra(&mut self.filas);
+        }
+        &mut self.filas[*donde as usize - 1]
+    }
+
+    #[cold]
+    fn otra(filas: &mut Vec<[Ct; N]>) -> u32 {
+        // Crece de cuarto en cuarto: al doble sobraria la mitad.
+        if filas.len() == filas.capacity() {
+            filas.reserve_exact((filas.len() / 4).max(16));
+        }
+        filas.push([0; N]);
+        filas.len() as u32
     }
 }
 
 /// Columna entera con K entradas de contexto mezcladas, puerto de Col de
-/// cm_entero.rs. tab[i] tiene cards[i] * NODES contadores; w tiene
-/// NODES * mixsel * (k + 1) pesos del mezclador (el peso del sesgo vale 0).
-struct Col {
-    cards: Vec<usize>,
-    tab: Vec<Vec<Ct>>,
-    w: Vec<i32>,
-    k: usize,
-    mbits: u32,
-    lr: i32,
-    mixsel: usize,
+/// cm_entero.rs. Cada tabla tiene filas de N contadores; hay unos pesos del
+/// mezclador por selector y nodo (el del sesgo empieza en 0).
+struct Col<const N: usize> {
+    tab: Vec<Tabla<N>>,
+    w: Vec<[Pesos; N]>,
 }
 
-impl Col {
-    /// Constructor espejo de Col::new de cm_entero.rs (lims fijas a 60).
-    fn nueva(cards: &[usize], mbits: u32, mixsel: usize) -> Self {
-        let k = cards.len();
-        let mut w = vec![(65536 / k as i32).max(16384); NODES * mixsel * (k + 1)];
-        for i in (k..w.len()).step_by(k + 1) {
-            w[i] = 0;
-        }
-        Col {
-            cards: cards.to_vec(),
-            tab: cards
-                .iter()
-                .map(|&c| vec![Ct::default(); c * NODES])
-                .collect(),
-            w,
-            k,
-            mbits,
-            lr: LR_MEZCLA,
-            mixsel,
-        }
-    }
+/// Lo que hace falta para un valor: la fila de cada contexto y los pesos de
+/// su selector.
+struct Filas<'a, const N: usize, const K: usize> {
+    ct: [&'a mut [Ct; N]; K],
+    w: &'a mut [Pesos; N],
+}
 
-    /// Codifica un bit en el nodo node con los contextos ctx y selector ms.
-    /// Espejo de Col::bit de cm_entero.rs: con K = 1 va directo al contador
-    /// (p12 = p >> 4 recortada a [1, 4095], sin mezclador); con K > 1 estira
-    /// las probabilidades de las K entradas, anade el sesgo 256, mezcla con
-    /// punto = suma(x*w) >> 16, p = squash(punto), codifica con la p
-    /// recortada, y actualiza los pesos con err = (bit << 12) - p y tasa
-    /// lr sobre >> 14 antes de actualizar los contadores. El err usa la p
-    /// SIN recortar y la codificacion la recortada, exactamente como
-    /// cm_entero.rs (cost recortaba; el mezclador no).
-    fn bit_enc(&mut self, rc: &mut RcEnc, node: usize, ctx: &[usize], ms: usize, y: bool) {
-        let k = self.k;
-        if k == 1 {
-            let c = ctx[0].min(self.cards[0] - 1);
-            let ct = &mut self.tab[0][c * NODES + node];
-            let p12 = ((ct.p as u32) >> 4).clamp(1, 4095);
-            rc.bit_p(p12, y);
-            upd(ct, y);
-            return;
-        }
-        let mut xs = [0i32; 9];
-        for i in 0..k {
-            let c = ctx[i].min(self.cards[i] - 1);
-            xs[i] = stretch_i(self.tab[i][c * NODES + node].p as i32 >> 4);
-        }
-        xs[k] = 256;
-        let wb = (node * self.mixsel + ms.min(self.mixsel - 1)) * (k + 1);
-        let mut dot: i64 = 0;
-        for i in 0..=k {
-            dot += xs[i] as i64 * self.w[wb + i] as i64;
-        }
-        let p0 = squash_i((dot >> 16) as i32);
-        rc.bit_p(p0.clamp(1, 4095) as u32, y);
-        let err = ((y as i32) << 12) - p0;
-        for i in 0..=k {
-            self.w[wb + i] += ((xs[i] as i64 * err as i64 * self.lr as i64) >> 14) as i32;
-        }
-        for i in 0..k {
-            let c = ctx[i].min(self.cards[i] - 1);
-            upd(&mut self.tab[i][c * NODES + node], y);
-        }
-    }
-
-    /// Espejo de bit_enc: calcula la misma p, decodifica el bit y aplica las
-    /// mismas actualizaciones, asi que codificador y decodificador avanzan
-    /// en bloque.
-    fn bit_dec(
-        &mut self,
-        rc: &mut RcDec,
-        node: usize,
-        ctx: &[usize],
-        ms: usize,
-    ) -> io::Result<bool> {
-        let k = self.k;
-        if k == 1 {
-            let c = ctx[0].min(self.cards[0] - 1);
-            let ct = &mut self.tab[0][c * NODES + node];
-            let p12 = ((ct.p as u32) >> 4).clamp(1, 4095);
-            let y = rc.bit_p(p12)?;
-            upd(ct, y);
+impl<const N: usize, const K: usize> Filas<'_, N, K> {
+    /// Un bit en el nodo `node`. `cod` lo codifica, o lo descodifica, con su
+    /// probabilidad, y devuelve cual es: codificador y descodificador hacen
+    /// la misma cuenta porque es esta. Espejo de Col::bit de cm_entero.rs:
+    /// con K = 1 va directo al contador (p12 = p >> 4 recortada a [1, 4095],
+    /// sin mezclador); con K > 1 estira las probabilidades de las K entradas,
+    /// anade el sesgo 256, mezcla con punto = suma(x*w) >> 16, p =
+    /// squash(punto), codifica con la p recortada, y actualiza los pesos con
+    /// err = (bit << 12) - p y tasa LR_MEZCLA sobre >> 14 antes de actualizar
+    /// los contadores. El err usa la p SIN recortar y la codificacion la
+    /// recortada, exactamente como cm_entero.rs.
+    #[inline(always)]
+    fn bit<E>(&mut self, node: usize, cod: impl FnOnce(u32) -> Result<bool, E>) -> Result<bool, E> {
+        // Los nodos salen de `put_u` y `get_u`, nunca de la cinta: con esta
+        // comprobacion sobran las de cada tabla.
+        assert!(node < N);
+        if K == 1 {
+            let ct = &mut self.ct[0][node];
+            let y = cod(((prob(*ct) as u32) >> 4).clamp(1, 4095))?;
+            *ct = visto(*ct, y);
             return Ok(y);
         }
-        let mut xs = [0i32; 9];
-        for i in 0..k {
-            let c = ctx[i].min(self.cards[i] - 1);
-            xs[i] = stretch_i(self.tab[i][c * NODES + node].p as i32 >> 4);
-        }
-        xs[k] = 256;
-        let wb = (node * self.mixsel + ms.min(self.mixsel - 1)) * (k + 1);
-        let mut dot: i64 = 0;
-        for i in 0..=k {
-            dot += xs[i] as i64 * self.w[wb + i] as i64;
+        let w = &mut self.w[node];
+        let mut cts = [0; K];
+        let mut xs = [0i32; K];
+        let mut dot = 256 * i64::from(w[K]);
+        for i in 0..K {
+            cts[i] = self.ct[i][node];
+            xs[i] = i32::from(ST[(prob(cts[i]) >> 4) as usize]);
+            dot += i64::from(xs[i]) * i64::from(w[i]);
         }
         let p0 = squash_i((dot >> 16) as i32);
-        let y = rc.bit_p(p0.clamp(1, 4095) as u32)?;
-        let err = ((y as i32) << 12) - p0;
-        for i in 0..=k {
-            self.w[wb + i] += ((xs[i] as i64 * err as i64 * self.lr as i64) >> 14) as i32;
+        let y = cod(p0.clamp(1, 4095) as u32)?;
+        // |x| <= 2047 y |err| <= 4095: el producto cabe en 32 bits.
+        let err = ((i32::from(y) << 12) - p0) * LR_MEZCLA;
+        for i in 0..K {
+            w[i] += (xs[i] * err) >> 14;
         }
-        for i in 0..k {
-            let c = ctx[i].min(self.cards[i] - 1);
-            upd(&mut self.tab[i][c * NODES + node], y);
+        w[K] += (256 * err) >> 14;
+        for i in 0..K {
+            self.ct[i][node] = visto(cts[i], y);
         }
         Ok(y)
     }
 
+    #[inline(always)]
+    fn enc(&mut self, rc: &mut RcEnc, node: usize, y: bool) {
+        let Ok(_) = self.bit(node, |p| {
+            rc.bit_p(p, y);
+            Ok::<_, std::convert::Infallible>(y)
+        });
+    }
+
+    #[inline(always)]
+    fn dec(&mut self, rc: &mut RcDec, node: usize) -> io::Result<bool> {
+        self.bit(node, |p| rc.bit_p(p))
+    }
+}
+
+impl<const K: usize> Filas<'_, NODES, K> {
     /// Codifica v sin signo: unario adaptativo por los nodos 0..=n, los
-    /// min(n-1, mbits) bits altos de mantisa por el arbol 66 + n*8 + nodo y
+    /// min(n-1, MBITS) bits altos de mantisa por el arbol 66 + n*8 + nodo y
     /// el resto de la mantisa en bits directos. Espejo de put_u de
     /// cm_entero.rs (alli el resto se contaba a 1 bit; aqui lo lleva
     /// RcEnc::direct).
-    fn put_u(&mut self, rc: &mut RcEnc, ctx: &[usize], ms: usize, v: u64) {
+    fn put_u(&mut self, rc: &mut RcEnc, v: u64) {
         let n = (64 - v.leading_zeros()) as usize;
         for i in 0..n {
-            self.bit_enc(rc, i, ctx, ms, true);
+            self.enc(rc, i, true);
         }
-        if n < 65 {
-            self.bit_enc(rc, n, ctx, ms, false);
-        }
+        self.enc(rc, n, false);
         if n >= 2 {
             let nb = n as u32 - 1;
-            let hi = nb.min(self.mbits);
+            let hi = nb.min(MBITS);
             let mut node = 1usize;
             for kk in 0..hi {
                 let b = (v >> (nb - 1 - kk)) & 1 == 1;
-                let nd = 66 + n * 8 + node;
-                self.bit_enc(rc, nd, ctx, ms, b);
+                self.enc(rc, 66 + n * 8 + node, b);
                 node = node * 2 + b as usize;
             }
             let restantes = nb - hi;
@@ -361,12 +358,9 @@ impl Col {
     /// Espejo de put_u. Un unario de mas de 64 unos (solo posible en un
     /// flujo corrupto) es error InvalidData, nunca un acceso fuera de
     /// rango: los nodos unarios llegan a 65.
-    fn get_u(&mut self, rc: &mut RcDec, ctx: &[usize], ms: usize) -> io::Result<u64> {
+    fn get_u(&mut self, rc: &mut RcDec) -> io::Result<u64> {
         let mut n: usize = 0;
-        loop {
-            if !self.bit_dec(rc, n, ctx, ms)? {
-                break;
-            }
+        while self.dec(rc, n)? {
             n += 1;
             if n >= 65 {
                 return Err(corrupto("unario mayor que 64"));
@@ -376,11 +370,11 @@ impl Col {
             return Ok(n as u64);
         }
         let nb = n as u32 - 1;
-        let hi = nb.min(self.mbits);
+        let hi = nb.min(MBITS);
         let mut alto: u64 = 1;
         let mut node = 1usize;
         for _ in 0..hi {
-            let b = self.bit_dec(rc, 66 + n * 8 + node, ctx, ms)?;
+            let b = self.dec(rc, 66 + n * 8 + node)?;
             alto = (alto << 1) | u64::from(b);
             node = 2 * node + b as usize;
         }
@@ -391,6 +385,71 @@ impl Col {
             0
         };
         Ok((alto << restantes) | bajo)
+    }
+}
+
+/// Llama con las filas de los contextos `$ctx`, con K resuelto al compilar.
+macro_rules! con_filas {
+    ($col:expr, $ctx:expr, $ms:expr, |$f:ident| $hace:expr) => {
+        match $col.tab.len() {
+            1 => {
+                let mut $f = $col.filas::<1>($ctx, $ms);
+                $hace
+            }
+            2 => {
+                let mut $f = $col.filas::<2>($ctx, $ms);
+                $hace
+            }
+            3 => {
+                let mut $f = $col.filas::<3>($ctx, $ms);
+                $hace
+            }
+            4 => {
+                let mut $f = $col.filas::<4>($ctx, $ms);
+                $hace
+            }
+            CONTEXTOS => {
+                let mut $f = $col.filas::<CONTEXTOS>($ctx, $ms);
+                $hace
+            }
+            _ => unreachable!("ninguna columna tiene mas contextos"),
+        }
+    };
+}
+
+impl<const N: usize> Col<N> {
+    /// Constructor espejo de Col::new de cm_entero.rs (lims fijas a 60).
+    fn nueva(cards: &[usize], mixsel: usize) -> Self {
+        let k = cards.len();
+        let mut w = [(65536 / k as i32).max(16384); CONTEXTOS + 1];
+        w[k] = 0;
+        Col {
+            tab: cards.iter().map(|&c| Tabla::nueva(c)).collect(),
+            w: vec![[w; N]; mixsel],
+        }
+    }
+
+    #[inline(always)]
+    fn filas<const K: usize>(&mut self, ctx: &[usize], ms: usize) -> Filas<'_, N, K> {
+        let ultimo = self.w.len() - 1;
+        let mut cada = self.tab.iter_mut().zip(ctx);
+        Filas {
+            ct: std::array::from_fn(|_| {
+                let (tabla, &c) = cada.next().expect("un contexto por tabla");
+                tabla.fila(c)
+            }),
+            w: &mut self.w[ms.min(ultimo)],
+        }
+    }
+}
+
+impl Col<NODES> {
+    fn put_u(&mut self, rc: &mut RcEnc, ctx: &[usize], ms: usize, v: u64) {
+        con_filas!(self, ctx, ms, |f| f.put_u(rc, v))
+    }
+
+    fn get_u(&mut self, rc: &mut RcDec, ctx: &[usize], ms: usize) -> io::Result<u64> {
+        con_filas!(self, ctx, ms, |f| f.get_u(rc))
     }
 
     /// Codifica v con signo mediante zigzag: ((v << 1) ^ (v >> 63)), que
@@ -407,240 +466,226 @@ impl Col {
         let signo = -((z & 1) as i64);
         Ok(((z >> 1) as i64) ^ signo)
     }
+}
 
+/// Las banderas solo usan un nodo.
+impl Col<1> {
     /// Codifica una bandera: bit en el nodo 0 con selector 0 (mixsel 1),
     /// como flag() de cm_entero.rs llamado desde fn f de model.rs.
     fn flag_enc(&mut self, rc: &mut RcEnc, ctx: &[usize], y: bool) {
-        self.bit_enc(rc, 0, ctx, 0, y);
+        con_filas!(self, ctx, 0, |f| f.enc(rc, 0, y))
     }
 
     /// Espejo de flag_enc.
     fn flag_dec(&mut self, rc: &mut RcDec, ctx: &[usize]) -> io::Result<bool> {
-        self.bit_dec(rc, 0, ctx, 0)
+        con_filas!(self, ctx, 0, |f| f.dec(rc, 0))
     }
 }
 
-/// Simbolo categorico: arbol binario completo de nb bits con K contextos,
-/// todo adaptativo, puerto de Sym de cm_entero.rs. La tabla de cada contexto
-/// tiene cards[j] << nb contadores (una por nodo de arbol) y los pesos del
-/// mezclador son uno por nodo de arbol. Para el canal: nb = 8, contextos
-/// prev_ch, prev_ch*256+prev_ch2 y el hash de orden 3 de model.rs.
-struct Sym {
-    c: Col,
-    nb: u32,
-}
+/// Simbolo categorico: arbol binario completo de 8 bits con tres contextos,
+/// todo adaptativo, puerto de Sym de cm_entero.rs. Es una columna con un
+/// nodo por cada uno del arbol. Para el canal: contextos prev_ch,
+/// prev_ch*256+prev_ch2 y el hash de orden 3 de model.rs.
+type Sym = Col<256>;
 
 impl Sym {
-    /// Espejo de Sym::new de cm_entero.rs: construye la Col con las tablas
-    /// y pesos del arbol sin pasar por Col::nueva (que crearia y tiraria
-    /// tablas de cards * NODES que el arbol no usa).
-    fn nueva(cards: &[usize], nb: u32) -> Self {
-        let k = cards.len();
-        let mut w = vec![(65536 / k as i32).max(16384); (1usize << nb) * (k + 1)];
-        for i in (k..w.len()).step_by(k + 1) {
-            w[i] = 0;
-        }
-        let c = Col {
-            cards: cards.to_vec(),
-            tab: cards
-                .iter()
-                .map(|&cc| vec![Ct::default(); cc << nb])
-                .collect(),
-            w,
-            k,
-            mbits: 0,
-            lr: LR_MEZCLA,
-            mixsel: 1,
-        };
-        Sym { c, nb }
-    }
-
     /// Codifica v recorriendo el arbol del bit mas alto al mas bajo,
-    /// espejo de Sym::put de cm_entero.rs: estira las K entradas del nodo,
-    /// mezcla con pesos por nodo, codifica y actualiza pesos y contadores.
-    fn put(&mut self, rc: &mut RcEnc, ctx: &[usize], v: u32) {
-        let k = self.c.k;
+    /// espejo de Sym::put de cm_entero.rs.
+    fn put(&mut self, rc: &mut RcEnc, ctx: &[usize; 3], v: u32) {
+        let mut f = self.filas::<3>(ctx, 0);
         let mut node = 1usize;
-        for i in (0..self.nb).rev() {
+        for i in (0..8).rev() {
             let y = (v >> i) & 1 == 1;
-            let mut xs = [0i32; 9];
-            for j in 0..k {
-                let c = ctx[j].min(self.c.cards[j] - 1);
-                xs[j] = stretch_i(self.c.tab[j][(c << self.nb) + node].p as i32 >> 4);
-            }
-            xs[k] = 256;
-            let wb = node * (k + 1);
-            let mut dot: i64 = 0;
-            for j in 0..=k {
-                dot += xs[j] as i64 * self.c.w[wb + j] as i64;
-            }
-            let p0 = squash_i((dot >> 16) as i32);
-            rc.bit_p(p0.clamp(1, 4095) as u32, y);
-            let err = ((y as i32) << 12) - p0;
-            for j in 0..=k {
-                self.c.w[wb + j] += ((xs[j] as i64 * err as i64 * self.c.lr as i64) >> 14) as i32;
-            }
-            for j in 0..k {
-                let c = ctx[j].min(self.c.cards[j] - 1);
-                upd(&mut self.c.tab[j][(c << self.nb) + node], y);
-            }
+            f.enc(rc, node, y);
             node = node * 2 + y as usize;
         }
     }
 
     /// Espejo de put.
-    fn get(&mut self, rc: &mut RcDec, ctx: &[usize]) -> io::Result<u32> {
-        let k = self.c.k;
+    fn get(&mut self, rc: &mut RcDec, ctx: &[usize; 3]) -> io::Result<u32> {
+        let mut f = self.filas::<3>(ctx, 0);
         let mut node = 1usize;
-        let mut v: u32 = 0;
-        for _ in 0..self.nb {
-            let mut xs = [0i32; 9];
-            for j in 0..k {
-                let c = ctx[j].min(self.c.cards[j] - 1);
-                xs[j] = stretch_i(self.c.tab[j][(c << self.nb) + node].p as i32 >> 4);
-            }
-            xs[k] = 256;
-            let wb = node * (k + 1);
-            let mut dot: i64 = 0;
-            for j in 0..=k {
-                dot += xs[j] as i64 * self.c.w[wb + j] as i64;
-            }
-            let p0 = squash_i((dot >> 16) as i32);
-            let y = rc.bit_p(p0.clamp(1, 4095) as u32)?;
-            let err = ((y as i32) << 12) - p0;
-            for j in 0..=k {
-                self.c.w[wb + j] += ((xs[j] as i64 * err as i64 * self.c.lr as i64) >> 14) as i32;
-            }
-            for j in 0..k {
-                let c = ctx[j].min(self.c.cards[j] - 1);
-                upd(&mut self.c.tab[j][(c << self.nb) + node], y);
-            }
-            v = (v << 1) | u32::from(y);
-            node = node * 2 + y as usize;
+        for _ in 0..8 {
+            node = node * 2 + f.dec(rc, node)? as usize;
         }
-        Ok(v)
+        Ok(node as u32 - 256)
     }
 }
 
 // ---------- Columnas por nombre, con las cardinalidades de model.rs ----------
 
-/// Cardinalidades EXACTAS de cada columna, una por contexto, copiadas de
+/// Las columnas, con sus cardinalidades EXACTAS, una por contexto, copiadas de
 /// model.rs (el laboratorio las pasa en cada llamada; aqui viven en un solo
-/// sitio para que codificador y decodificador no puedan discrepar). El
-/// selector (mixsel) no va aqui: es 64 para las columnas de enteros y 1 para
-/// las banderas, como fn s/f de model.rs.
-fn cards_de(nombre: &str) -> Vec<usize> {
-    match nombre {
-        // wrapper
-        "conn=" | "shard=" | "gen=" => vec![8],
-        "mono_d" => vec![16, 16 * 64, 256, 16 * 8 * 16, 16 * 64],
-        // bookTicker
-        "bt_u" => vec![1, 256, 64, 64],
-        "bt_b" => vec![1, 256],
-        "bt_spr" | "bt_Bbk" | "bt_Abk" => vec![2, 512],
-        "bt_B_same" | "bt_A_same" => vec![64, 64 * 64, 256],
-        "bt_B_new" | "bt_A_new" => vec![64, 256],
-        "bt_T" | "d_T" => vec![1, 256],
-        // depth
-        "d_U" => vec![1, 256, 64],
-        "d_u" => vec![1, 256, 64 * 64, 64],
-        "d_n" => vec![2, 512, 2 * 64],
-        "d_ex" | "d_pg" => vec![8, 256 * 8],
-        "d_r0" => vec![2, 512],
-        "d_p0" => vec![2],
-        "d_rg" => vec![8, 256 * 8, 8 * 64, 2 * 16 * 16],
-        "d_q0" => vec![16, 256 * 16],
-        "d_qbt=" | "d_qn0" => vec![2],
-        "d_qd_bt" => vec![128],
-        "d_rev" => vec![2, 512, 16 * 64],
-        "d_qd" | "d_qn" => vec![16 * 64, 256 * 64, 64 * 64],
-        // aggTrade
-        "at_m" => vec![2],
-        // columnas de una sola cardinalidad 1 (todas las demas)
-        _ => vec![1],
+/// sitio para que codificador y decodificador no puedan discrepar).
+const COLUMNAS: [(&str, &[usize]); 64] = [
+    // sobre
+    ("tipada", &[1]),
+    ("lf", &[1]),
+    ("ingest+1", &[1]),
+    ("ingest_d", &[1]),
+    ("conn=", &[8]),
+    ("conn_v", &[1]),
+    ("shard=", &[8]),
+    ("shard_v", &[1]),
+    ("gen=", &[8]),
+    ("gen_v", &[1]),
+    ("seq+1", &[1]),
+    ("seq_d", &[1]),
+    ("mono_d", &[16, 16 * 64, 256, 16 * 8 * 16, 16 * 64]),
+    ("utc_r", &[1]),
+    ("dec=", &[1]),
+    ("dec_v", &[1]),
+    // bookTicker
+    ("bt_T", &[1, 256]),
+    ("bt_ET", &[1]),
+    ("bt_u", &[1, 256, 64, 64]),
+    ("bt_b", &[1, 256]),
+    ("bt_spr", &[2, 512]),
+    ("bt_Bbk", &[2, 512]),
+    ("bt_Abk", &[2, 512]),
+    ("bt_B_same", &[64, 64 * 64, 256]),
+    ("bt_A_same", &[64, 64 * 64, 256]),
+    ("bt_B_new", &[64, 256]),
+    ("bt_A_new", &[64, 256]),
+    // depth
+    ("d_pu=", &[1]),
+    ("d_pu_v", &[1]),
+    ("d_T", &[1, 256]),
+    ("d_ET", &[1]),
+    ("d_U", &[1, 256, 64]),
+    ("d_u", &[1, 256, 64 * 64, 64]),
+    ("d_n", &[2, 512, 2 * 64]),
+    ("d_ex", &[8, 256 * 8]),
+    ("d_pg", &[8, 256 * 8]),
+    ("d_r0", &[2, 512]),
+    ("d_p0", &[2]),
+    ("d_rg", &[8, 256 * 8, 8 * 64, 2 * 16 * 16]),
+    ("d_q0", &[16, 256 * 16]),
+    ("d_qbt=", &[2]),
+    ("d_qn0", &[2]),
+    ("d_qd_bt", &[128]),
+    ("d_rev", &[2, 512, 16 * 64]),
+    ("d_qd", &[16 * 64, 256 * 64, 64 * 64]),
+    ("d_qn", &[16 * 64, 256 * 64, 64 * 64]),
+    // aggTrade
+    ("at_a", &[1]),
+    ("at_f", &[1]),
+    ("at_lf", &[1]),
+    ("at_m", &[2]),
+    ("at_p", &[1]),
+    ("at_q", &[1]),
+    ("at_nq=", &[1]),
+    ("at_nq", &[1]),
+    ("at_ET", &[1]),
+    ("at_T", &[1]),
+    // markPrice
+    ("mp_E", &[1]),
+    ("mp_p", &[1]),
+    ("mp_ap", &[1]),
+    ("mp_P", &[1]),
+    ("mp_i", &[1]),
+    ("mp_r", &[1]),
+    ("mp_T=", &[1]),
+    ("mp_Tv", &[1]),
+];
+
+/// Que columna es la que se llama asi. Se resuelve al compilar, con [`c!`]:
+/// un nombre mal escrito no compila.
+const fn columna(nombre: &str) -> usize {
+    let n = nombre.as_bytes();
+    let mut i = 0;
+    while i < COLUMNAS.len() {
+        let c = COLUMNAS[i].0.as_bytes();
+        let mut k = 0;
+        while k < n.len() && k < c.len() && n[k] == c[k] {
+            k += 1;
+        }
+        if k == n.len() && k == c.len() {
+            return i;
+        }
+        i += 1;
     }
+    panic!("no hay una columna con ese nombre")
 }
 
-/// Familia de columnas por nombre, espejo del M de model.rs: cada columna
-/// se crea con su cards_de en la primera llamada (como entry() de
-/// model.rs) y el canal es el Sym de 3 contextos. Codificador y
-/// decodificador mantienen cada uno su copia y avanzan en el mismo orden.
+macro_rules! c {
+    ($nombre:literal) => {
+        const { columna($nombre) }
+    };
+}
+
+/// Familia de columnas, espejo del M de model.rs: cada columna se crea en la
+/// primera llamada (como entry() de model.rs) y el canal es el Sym de 3
+/// contextos. Codificador y decodificador mantienen cada uno su copia y
+/// avanzan en el mismo orden.
 struct Modelos {
-    cols: HashMap<&'static str, Col>,
+    banderas: [Option<Box<Col<1>>>; COLUMNAS.len()],
+    enteras: [Option<Box<Col<NODES>>>; COLUMNAS.len()],
     canal: Sym,
 }
 
 impl Modelos {
     fn nueva() -> Self {
         Modelos {
-            cols: HashMap::new(),
-            canal: Sym::nueva(&[256, 256 * 256, 1 << 16], 8),
+            banderas: [const { None }; COLUMNAS.len()],
+            enteras: [const { None }; COLUMNAS.len()],
+            canal: Sym::nueva(&[256, 256 * 256, 1 << 16], 1),
         }
     }
 
-    /// Columna de bandera (mixsel 1, como fn f de model.rs).
-    fn col_f(&mut self, nombre: &'static str) -> &mut Col {
-        self.cols
-            .entry(nombre)
-            .or_insert_with(|| Col::nueva(&cards_de(nombre), MBITS, MIXSEL_BAND))
+    /// Columna de bandera: solo usa el nodo 0.
+    #[inline(always)]
+    fn col_f(&mut self, cual: usize) -> &mut Col<1> {
+        self.banderas[cual].get_or_insert_with(|| Box::new(Col::nueva(COLUMNAS[cual].1, 1)))
     }
 
-    /// Columna de enteros (mixsel 64, como fn s y fn u de model.rs).
-    fn col_e(&mut self, nombre: &'static str) -> &mut Col {
-        self.cols
-            .entry(nombre)
-            .or_insert_with(|| Col::nueva(&cards_de(nombre), MBITS, MIXSEL_ENT))
+    /// Columna de enteros. De los 64 selectores de pesos de model.rs, solo
+    /// mono_d cambia el suyo; las demas usan siempre el mismo y les basta uno.
+    #[inline(always)]
+    fn col_e(&mut self, cual: usize) -> &mut Col<NODES> {
+        self.enteras[cual].get_or_insert_with(|| {
+            let mixsel = if cual == c!("mono_d") { MIXSEL_ENT } else { 1 };
+            Box::new(Col::nueva(COLUMNAS[cual].1, mixsel))
+        })
     }
 
     /// Codifica una bandera (Ms::f de model.rs: nodo 0, selector 0).
-    fn f(&mut self, nombre: &'static str, ctx: &[usize], rc: &mut RcEnc, y: bool) {
-        self.col_f(nombre).flag_enc(rc, ctx, y);
+    fn f(&mut self, cual: usize, ctx: &[usize], rc: &mut RcEnc, y: bool) {
+        self.col_f(cual).flag_enc(rc, ctx, y);
     }
 
     /// Decodifica una bandera (espejo de f).
-    fn f_d(&mut self, nombre: &'static str, ctx: &[usize], rc: &mut RcDec) -> io::Result<bool> {
-        self.col_f(nombre).flag_dec(rc, ctx)
+    fn f_d(&mut self, cual: usize, ctx: &[usize], rc: &mut RcDec) -> io::Result<bool> {
+        self.col_f(cual).flag_dec(rc, ctx)
     }
 
     /// Codifica un entero con signo (Ms::s de model.rs).
-    fn s(&mut self, nombre: &'static str, ctx: &[usize], ms: usize, rc: &mut RcEnc, v: i64) {
-        self.col_e(nombre).put_s(rc, ctx, ms, v);
+    fn s(&mut self, cual: usize, ctx: &[usize], ms: usize, rc: &mut RcEnc, v: i64) {
+        self.col_e(cual).put_s(rc, ctx, ms, v);
     }
 
     /// Decodifica un entero con signo (espejo de s).
-    fn s_d(
-        &mut self,
-        nombre: &'static str,
-        ctx: &[usize],
-        ms: usize,
-        rc: &mut RcDec,
-    ) -> io::Result<i64> {
-        self.col_e(nombre).get_s(rc, ctx, ms)
+    fn s_d(&mut self, cual: usize, ctx: &[usize], ms: usize, rc: &mut RcDec) -> io::Result<i64> {
+        self.col_e(cual).get_s(rc, ctx, ms)
     }
 
     /// Codifica un entero sin signo (Ms::u de model.rs).
-    fn u(&mut self, nombre: &'static str, ctx: &[usize], ms: usize, rc: &mut RcEnc, v: u64) {
-        self.col_e(nombre).put_u(rc, ctx, ms, v);
+    fn u(&mut self, cual: usize, ctx: &[usize], ms: usize, rc: &mut RcEnc, v: u64) {
+        self.col_e(cual).put_u(rc, ctx, ms, v);
     }
 
     /// Decodifica un entero sin signo (espejo de u).
-    fn u_d(
-        &mut self,
-        nombre: &'static str,
-        ctx: &[usize],
-        ms: usize,
-        rc: &mut RcDec,
-    ) -> io::Result<u64> {
-        self.col_e(nombre).get_u(rc, ctx, ms)
+    fn u_d(&mut self, cual: usize, ctx: &[usize], ms: usize, rc: &mut RcDec) -> io::Result<u64> {
+        self.col_e(cual).get_u(rc, ctx, ms)
     }
 
     /// Codifica el canal con el Sym de 8 bits y los 3 contextos de model.rs.
-    fn canal_enc(&mut self, rc: &mut RcEnc, ctx: &[usize], ch: u32) {
+    fn canal_enc(&mut self, rc: &mut RcEnc, ctx: &[usize; 3], ch: u32) {
         self.canal.put(rc, ctx, ch);
     }
 
     /// Decodifica el canal (espejo de canal_enc).
-    fn canal_dec(&mut self, rc: &mut RcDec, ctx: &[usize]) -> io::Result<u32> {
+    fn canal_dec(&mut self, rc: &mut RcDec, ctx: &[usize; 3]) -> io::Result<u32> {
         self.canal.get(rc, ctx)
     }
 }
@@ -656,7 +701,7 @@ fn bl(v: i64) -> usize {
 
 /// Parsea un decimal JSON exacto a (valor en ticks, decimales). Copiada del
 /// laboratorio: rechaza "+1", ".5", "01", "-0", "1e3" y los desbordes de
-/// i64; el valor devuelto reescribe byte a byte el original con fmt_dec.
+/// i64; el valor devuelto reescribe byte a byte el original (ver Poner).
 fn dec(s: &str) -> Option<(i64, u8)> {
     let neg = s.starts_with('-');
     let t = if neg { &s[1..] } else { s };
@@ -681,19 +726,6 @@ fn dec(s: &str) -> Option<(i64, u8)> {
         v = -v;
     }
     Some((v, fp.len() as u8))
-}
-
-/// Inversa exacta de dec para reescribir el numero decimal.
-fn fmt_dec(v: i64, d: u8) -> String {
-    let neg = v < 0;
-    let a = v.unsigned_abs();
-    let s = if d == 0 {
-        a.to_string()
-    } else {
-        let p = 10u64.pow(d as u32);
-        format!("{}.{:0w$}", a / p, a % p, w = d as usize)
-    };
-    if neg { format!("-{}", s) } else { s }
 }
 
 /// Escapa una cadena como lo hace serde_json compacto: " y \ con barra,
@@ -814,6 +846,70 @@ fn corrupto(msj: &str) -> io::Error {
 
 // ---------- Estado por bloque, espejo de las variables de model.rs ----------
 
+/// La cuenta con la que buscan los diccionarios del estado, que se consultan
+/// varias veces por linea: una multiplicacion por cada ocho bytes. La de la
+/// biblioteca protege de quien elige las claves para que choquen; estas salen
+/// de una cinta propia, y su huella ya dice si alguien la toco.
+#[derive(Clone, Default)]
+struct Cuenta(u64);
+
+impl Cuenta {
+    #[inline(always)]
+    fn junta(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::Hasher for Cuenta {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes.chunks(8) {
+            let mut x = [0; 8];
+            x[..b.len()].copy_from_slice(b);
+            self.junta(u64::from_le_bytes(x));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, x: u8) {
+        self.junta(u64::from(x));
+    }
+    #[inline]
+    fn write_i64(&mut self, x: i64) {
+        self.junta(x as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Lo mejor mezclado esta arriba, y el diccionario mira tambien abajo.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type Mapa<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Cuenta>>;
+
+/// Apunta el valor de un simbolo sin copiar su nombre si ya estaba.
+fn apunta<V>(mapa: &mut Mapa<String, V>, simbolo: &str, v: V) {
+    match mapa.get_mut(simbolo) {
+        Some(x) => *x = v,
+        None => {
+            mapa.insert(simbolo.to_string(), v);
+        }
+    }
+}
+
+/// Los decimales de cada campo de un canal.
+#[derive(Default)]
+struct Decimales([Option<u8>; 15]);
+
+impl Decimales {
+    fn de(&mut self, campo: &str) -> &mut Option<u8> {
+        const CAMPOS: [&str; 15] = [
+            "b", "B", "a", "A", "dp0", "dq0", "dp1", "dq1", "p", "q", "nq", "ap", "P", "i", "r",
+        ];
+        let i = CAMPOS.iter().position(|c| *c == campo);
+        &mut self.0[i.expect("campo con decimales")]
+    }
+}
+
 /// Estado por canal (espejo del Ch de model.rs). Cada canal de depth es un
 /// simbolo, asi que el libro por canal equivale al libro por simbolo. El
 /// campo t (la ultima T del canal) alimenta el contexto bl(t - s.t) de bt_u
@@ -837,11 +933,9 @@ struct CanalEstado {
     /// Decimales por (canal, campo), como pide el encargo: bt usa b, B, a, A;
     /// depth usa dp0, dq0, dp1, dq1; aggTrade usa p, q, nq; markPrice usa
     /// p, ap, P, i, r.
-    dec: HashMap<String, u8>,
-    bids: BTreeMap<i64, i64>,
-    asks: BTreeMap<i64, i64>,
-    /// Cantidad previa por precio y lado (para la bandera de reversion).
-    prevq: [HashMap<i64, i64>; 2],
+    dec: Decimales,
+    bids: Libro,
+    asks: Libro,
     /// Ultimo delta de cantidad de depth por lado (contexto de d_qd).
     dq: [i64; 2],
     agg: i64,
@@ -874,16 +968,16 @@ struct Estado {
     gmax_u: i64,
     gmax_mono: i64,
     /// Ultimo seq por conexion.
-    conn_seq: HashMap<i64, i64>,
+    conn_seq: Mapa<i64, i64>,
     /// Ultimo u por conexion y su m100 (contexto de bt_u: cu y cum).
-    conn_u: HashMap<i64, i64>,
-    conn_umono: HashMap<i64, i64>,
+    conn_u: Mapa<i64, i64>,
+    conn_umono: Mapa<i64, i64>,
     /// Ultimo m100 de cada conexion (cmono, quinto contexto de mono_d).
-    conn_mono: HashMap<i64, i64>,
+    conn_mono: Mapa<i64, i64>,
     /// Mejor punta por simbolo segun bookTicker: (b, B, a, A).
-    bt_top: HashMap<String, (i64, i64, i64, i64)>,
+    bt_top: Mapa<String, (i64, i64, i64, i64)>,
     /// Canal de depth por simbolo (para bt_Bbk y bt_Abk).
-    sym_dch: HashMap<String, u32>,
+    sym_dch: Mapa<String, u32>,
 }
 
 impl Estado {
@@ -1146,6 +1240,213 @@ fn tipar(body: &[u8]) -> Option<LineaTipada> {
     })
 }
 
+/// Una linea leida por la plantilla con la que escribe el capturador, que es
+/// como vienen casi todas: diez veces mas deprisa que entender el JSON dos
+/// veces. Solo da por buena la que [`reconstruir_linea`] volveria a escribir
+/// igual, con los mismos valores que [`tipar`]; ante cualquier diferencia,
+/// `None`, y decide `tipar`.
+fn por_plantilla(body: &[u8]) -> Option<LineaTipada> {
+    let mut c = Cursor(body);
+    c.pasa("{\"connection\":")?;
+    let conn = c.entero()?;
+    c.pasa(",\"depth_generation\":")?;
+    let generacion = match c.pasa("null") {
+        Some(()) => None,
+        None => Some(c.entero().filter(|g| *g >= 0)?),
+    };
+    c.pasa(",\"ingest_seq\":")?;
+    let ing = c.entero()?;
+    c.pasa(r#","kind":"frame","payload":"{\"stream\":\""#)?;
+    let stream = c.nombre()?;
+    c.pasa(r#"\",\"data\":{\"e\":\""#)?;
+    let (en_carga, datos) = match tipo_de_stream(stream)? {
+        1 => {
+            c.pasa(r#"bookTicker\",\"u\":"#)?;
+            let u = c.entero()?;
+            let s = c.dos_simbolos()?;
+            c.pasa(r#",\"b\":\""#)?;
+            let (b, db) = c.decimal()?;
+            c.pasa(r#"\",\"B\":\""#)?;
+            let (bq, dbq) = c.decimal()?;
+            c.pasa(r#"\",\"a\":\""#)?;
+            let (a, da) = c.decimal()?;
+            c.pasa(r#"\",\"A\":\""#)?;
+            let (aq, daq) = c.decimal()?;
+            c.pasa(r#"\",\"T\":"#)?;
+            let t = c.entero()?;
+            c.pasa(r#",\"E\":"#)?;
+            let e = c.entero()?;
+            let datos = Datos::BookTicker {
+                u,
+                b,
+                bq,
+                a,
+                aq,
+                t,
+                e,
+                db,
+                dbq,
+                da,
+                daq,
+            };
+            (s, datos)
+        }
+        2 => {
+            c.pasa(r#"depthUpdate\",\"E\":"#)?;
+            let e = c.entero()?;
+            c.pasa(r#",\"T\":"#)?;
+            let t = c.entero()?;
+            let s = c.dos_simbolos()?;
+            c.pasa(r#",\"U\":"#)?;
+            let uu = c.entero()?;
+            c.pasa(r#",\"u\":"#)?;
+            let u = c.entero()?;
+            c.pasa(r#",\"pu\":"#)?;
+            let pu = c.entero()?;
+            let mut lado = |clave| {
+                c.pasa(clave)?;
+                let mut niveles: Vec<Nivel> = Vec::new();
+                while c.pasa("]").is_none() {
+                    if !niveles.is_empty() {
+                        c.pasa(",")?;
+                    }
+                    c.pasa(r#"[\""#)?;
+                    let (p, dp) = c.decimal()?;
+                    c.pasa(r#"\",\""#)?;
+                    let (q, dq) = c.decimal()?;
+                    c.pasa(r#"\"]"#)?;
+                    if niveles.last().is_some_and(|n| p <= n.p) {
+                        return None;
+                    }
+                    niveles.push(Nivel { p, q, dp, dq });
+                }
+                Some(niveles)
+            };
+            let niveles = [lado(r#",\"b\":["#)?, lado(r#",\"a\":["#)?];
+            let datos = Datos::Depth {
+                e,
+                t,
+                uu,
+                u,
+                pu,
+                niveles,
+            };
+            (s, datos)
+        }
+        // Las demas son una de cada cien.
+        _ => return None,
+    };
+    // El simbolo de la carga tiene que ser el del sobre, que viene al final.
+    c.pasa(r#",\"st\":1}}","recv_mono_ns":"#)?;
+    let mono = c.entero().filter(|m| m % MONO_PASO == 0)?;
+    c.pasa(",\"recv_utc_ms\":")?;
+    let utc = c.entero()?;
+    c.pasa(",\"route\":\"")?;
+    let ruta = c.nombre()?;
+    c.pasa("\",\"seq\":")?;
+    let seq = c.entero()?;
+    c.pasa(",\"shard\":")?;
+    let shard = c.entero()?;
+    c.pasa(",\"stream\":\"")?;
+    if c.nombre()? != stream {
+        return None;
+    }
+    c.pasa("\",\"symbol\":\"")?;
+    let simbolo = c.nombre()?;
+    c.pasa("\"}")?;
+    (c.0.is_empty() && simbolo == en_carga).then(|| LineaTipada {
+        stream: stream.to_string(),
+        simbolo: simbolo.to_string(),
+        ruta: ruta.to_string(),
+        conn,
+        generacion,
+        ing,
+        mono,
+        utc,
+        seq,
+        shard,
+        datos,
+    })
+}
+
+/// Lo que queda por leer de una linea.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    /// Pasa por encima de `texto` si es lo que viene.
+    #[inline(always)]
+    fn pasa(&mut self, texto: &str) -> Option<()> {
+        self.0 = self.0.strip_prefix(texto.as_bytes())?;
+        Some(())
+    }
+
+    /// Las cifras que vienen, sumadas a `v`, y cuantas son.
+    #[inline(always)]
+    fn cifras(&mut self, mut v: i64) -> Option<(i64, usize)> {
+        let mut n = 0;
+        while let Some(b @ b'0'..=b'9') = self.0.get(n) {
+            v = v.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+            n += 1;
+        }
+        self.0 = &self.0[n..];
+        Some((v, n))
+    }
+
+    /// Un entero escrito como lo escribe el capturador: sin ceros delante y
+    /// sin -0.
+    #[inline]
+    fn entero(&mut self) -> Option<i64> {
+        let negativo = self.pasa("-").is_some();
+        let cero = self.0.first() == Some(&b'0');
+        let (v, n) = self.cifras(0)?;
+        let vale = if cero { n == 1 && !negativo } else { n > 0 };
+        vale.then_some(if negativo { -v } else { v })
+    }
+
+    /// Un decimal y con cuantas cifras detras del punto: como `dec`.
+    #[inline]
+    fn decimal(&mut self) -> Option<(i64, u8)> {
+        let negativo = self.pasa("-").is_some();
+        let cero = self.0.first() == Some(&b'0');
+        let (v, n) = self.cifras(0)?;
+        if n == 0 || cero && n > 1 {
+            return None;
+        }
+        let (v, d) = match self.pasa(".") {
+            Some(()) => self.cifras(v).filter(|x| (1..=30).contains(&x.1))?,
+            None => (v, 0),
+        };
+        if negativo && v == 0 {
+            return None;
+        }
+        Some((if negativo { -v } else { v }, d as u8))
+    }
+
+    /// El simbolo, que en la carga viene dos veces.
+    fn dos_simbolos(&mut self) -> Option<&'a str> {
+        self.pasa(r#",\"s\":\""#)?;
+        let s = self.nombre()?;
+        self.pasa(r#"\",\"ps\":\""#)?;
+        let ps = self.nombre()?;
+        self.pasa(r#"\""#)?;
+        (s == ps).then_some(s)
+    }
+
+    /// Un nombre sin nada que escapar, hasta sus comillas o la barra que las
+    /// lleva delante dentro de la carga.
+    #[inline]
+    fn nombre(&mut self) -> Option<&'a str> {
+        let resto = self.0;
+        let n = resto.iter().position(|b| matches!(b, b'"' | b'\\'))?;
+        let nombre = &resto[..n];
+        if !nombre.iter().all(|b| matches!(b, 0x20..=0x7E)) {
+            return None;
+        }
+        self.0 = &resto[n..];
+        std::str::from_utf8(nombre).ok()
+    }
+}
+
 // ---------- Reconstruccion de la linea ----------
 
 /// Reconstruye el texto exacto de la linea (sin LF) desde la entrada de la
@@ -1153,11 +1454,31 @@ fn tipar(body: &[u8]) -> Option<LineaTipada> {
 /// laboratorio: envoltorio alfabetico de 12 claves y carga util en el orden
 /// de campos de Binance.
 fn reconstruir_linea(can: &CanalTabla, l: &LineaTipada) -> Vec<u8> {
-    // carga util
-    let mut p = String::with_capacity(160);
-    p.push_str("{\"stream\":");
-    cad_json(&can.nombre, &mut p);
-    p.push_str(",\"data\":");
+    let mut out = Vec::with_capacity(512);
+    escribir_linea(can, l, &mut out);
+    out
+}
+
+/// Como reconstruir_linea, al final de `out`. La carga util va dentro del
+/// sobre como una cadena, asi que sus comillas se escriben ya con su barra.
+fn escribir_linea(can: &CanalTabla, l: &LineaTipada, out: &mut Vec<u8>) {
+    macro_rules! pon {
+        ($($x:expr),+) => {{ $( $x.poner(out); )+ }};
+    }
+    let (simbolo, en_carga) = (&can.textos.simbolo[..], &can.textos.simbolo_en_carga[..]);
+    // sobre alfabetico de 12 claves, como el laboratorio
+    pon!("{\"connection\":", l.conn, ",\"depth_generation\":");
+    match l.generacion {
+        Some(g) => pon!(g),
+        None => pon!("null"),
+    }
+    pon!(",\"ingest_seq\":", l.ing);
+    pon!(",\"kind\":\"frame\",\"payload\":\"");
+    pon!(
+        r#"{\"stream\":"#,
+        can.textos.nombre_en_carga[..],
+        r#",\"data\":"#
+    );
     match &l.datos {
         Datos::BookTicker {
             u,
@@ -1172,25 +1493,11 @@ fn reconstruir_linea(can: &CanalTabla, l: &LineaTipada) -> Vec<u8> {
             da,
             daq,
         } => {
-            p.push_str("{\"e\":\"bookTicker\",\"u\":");
-            p.push_str(&u.to_string());
-            p.push_str(",\"s\":");
-            cad_json(&can.simbolo, &mut p);
-            p.push_str(",\"ps\":");
-            cad_json(&can.simbolo, &mut p);
-            p.push_str(",\"b\":");
-            cad_json(&fmt_dec(*b, *db), &mut p);
-            p.push_str(",\"B\":");
-            cad_json(&fmt_dec(*bq, *dbq), &mut p);
-            p.push_str(",\"a\":");
-            cad_json(&fmt_dec(*a, *da), &mut p);
-            p.push_str(",\"A\":");
-            cad_json(&fmt_dec(*aq, *daq), &mut p);
-            p.push_str(",\"T\":");
-            p.push_str(&t.to_string());
-            p.push_str(",\"E\":");
-            p.push_str(&e.to_string());
-            p.push_str(",\"st\":1}");
+            pon!(r#"{\"e\":\"bookTicker\",\"u\":"#, *u);
+            pon!(r#",\"s\":"#, en_carga, r#",\"ps\":"#, en_carga);
+            pon!(r#",\"b\":\""#, (*b, *db), r#"\",\"B\":\""#, (*bq, *dbq));
+            pon!(r#"\",\"a\":\""#, (*a, *da), r#"\",\"A\":\""#, (*aq, *daq));
+            pon!(r#"\",\"T\":"#, *t, r#",\"E\":"#, *e);
         }
         Datos::Depth {
             e,
@@ -1200,42 +1507,22 @@ fn reconstruir_linea(can: &CanalTabla, l: &LineaTipada) -> Vec<u8> {
             pu,
             niveles,
         } => {
-            p.push_str("{\"e\":\"depthUpdate\",\"E\":");
-            p.push_str(&e.to_string());
-            p.push_str(",\"T\":");
-            p.push_str(&t.to_string());
-            p.push_str(",\"s\":");
-            cad_json(&can.simbolo, &mut p);
-            p.push_str(",\"ps\":");
-            cad_json(&can.simbolo, &mut p);
-            p.push_str(",\"U\":");
-            p.push_str(&uu.to_string());
-            p.push_str(",\"u\":");
-            p.push_str(&u.to_string());
-            p.push_str(",\"pu\":");
-            p.push_str(&pu.to_string());
-            for (k, lv) in ["b", "a"].iter().zip(niveles.iter()) {
-                p.push_str(",\"");
-                p.push_str(k);
-                p.push_str("\":[");
+            pon!(r#"{\"e\":\"depthUpdate\",\"E\":"#, *e, r#",\"T\":"#, *t);
+            pon!(r#",\"s\":"#, en_carga, r#",\"ps\":"#, en_carga);
+            pon!(r#",\"U\":"#, *uu, r#",\"u\":"#, *u, r#",\"pu\":"#, *pu);
+            for (lado, lv) in [r#",\"b\":["#, r#",\"a\":["#].iter().zip(niveles) {
+                pon!(lado);
                 for (i, nv) in lv.iter().enumerate() {
-                    if i > 0 {
-                        p.push(',');
-                    }
-                    p.push('[');
-                    cad_json(&fmt_dec(nv.p, nv.dp), &mut p);
-                    p.push(',');
-                    cad_json(&fmt_dec(nv.q, nv.dq), &mut p);
-                    p.push(']');
+                    pon!(if i > 0 { r#",[\""# } else { r#"[\""# });
+                    pon!((nv.p, nv.dp), r#"\",\""#, (nv.q, nv.dq), r#"\"]"#);
                 }
-                p.push(']');
+                pon!("]");
             }
-            p.push_str(",\"st\":1}");
         }
         Datos::Agg {
             e,
             a,
-            p: pp,
+            p,
             q,
             nq,
             f,
@@ -1246,123 +1533,78 @@ fn reconstruir_linea(can: &CanalTabla, l: &LineaTipada) -> Vec<u8> {
             dq,
             dnq,
         } => {
-            p.push_str("{\"e\":\"aggTrade\",\"E\":");
-            p.push_str(&e.to_string());
-            p.push_str(",\"a\":");
-            p.push_str(&a.to_string());
-            p.push_str(",\"s\":");
-            cad_json(&can.simbolo, &mut p);
-            p.push_str(",\"p\":");
-            cad_json(&fmt_dec(*pp, *dp), &mut p);
-            p.push_str(",\"q\":");
-            cad_json(&fmt_dec(*q, *dq), &mut p);
-            p.push_str(",\"nq\":");
-            cad_json(&fmt_dec(*nq, *dnq), &mut p);
-            p.push_str(",\"f\":");
-            p.push_str(&f.to_string());
-            p.push_str(",\"l\":");
-            p.push_str(&l.to_string());
-            p.push_str(",\"T\":");
-            p.push_str(&t.to_string());
-            p.push_str(",\"m\":");
-            p.push_str(if *m { "true" } else { "false" });
-            p.push_str(",\"st\":1}");
+            pon!(r#"{\"e\":\"aggTrade\",\"E\":"#, *e, r#",\"a\":"#, *a);
+            pon!(r#",\"s\":"#, en_carga);
+            pon!(r#",\"p\":\""#, (*p, *dp), r#"\",\"q\":\""#, (*q, *dq));
+            pon!(r#"\",\"nq\":\""#, (*nq, *dnq), r#"\",\"f\":"#, *f);
+            pon!(r#",\"l\":"#, *l, r#",\"T\":"#, *t, r#",\"m\":"#);
+            pon!(if *m { "true" } else { "false" });
         }
         Datos::Mark { e, t, v, d } => {
-            p.push_str("{\"e\":\"markPriceUpdate\",\"E\":");
-            p.push_str(&e.to_string());
-            p.push_str(",\"s\":");
-            cad_json(&can.simbolo, &mut p);
-            for ((nm, x), dx) in ["p", "ap", "P", "i", "r"]
-                .iter()
-                .zip(v.iter())
-                .zip(d.iter())
-            {
-                p.push_str(",\"");
-                p.push_str(nm);
-                p.push_str("\":");
-                cad_json(&fmt_dec(*x, *dx), &mut p);
+            pon!(r#"{\"e\":\"markPriceUpdate\",\"E\":"#, *e);
+            pon!(r#",\"s\":"#, en_carga);
+            for ((nm, x), dx) in ["p", "ap", "P", "i", "r"].iter().zip(v).zip(d) {
+                pon!(r#",\""#, nm, r#"\":\""#, (*x, *dx), r#"\""#);
             }
-            p.push_str(",\"T\":");
-            p.push_str(&t.to_string());
-            p.push_str(",\"st\":1}");
+            pon!(r#",\"T\":"#, *t);
         }
     }
-    p.push('}');
-    // envoltorio alfabetico de 12 claves, como el laboratorio
-    let mut s = String::with_capacity(p.len() + 192);
-    s.push_str("{\"connection\":");
-    s.push_str(&l.conn.to_string());
-    s.push_str(",\"depth_generation\":");
-    s.push_str(&match l.generacion {
-        Some(g) => g.to_string(),
-        None => "null".to_string(),
-    });
-    s.push_str(",\"ingest_seq\":");
-    s.push_str(&l.ing.to_string());
-    s.push_str(",\"kind\":\"frame\",\"payload\":");
-    cad_json(&p, &mut s);
-    s.push_str(",\"recv_mono_ns\":");
-    s.push_str(&l.mono.to_string());
-    s.push_str(",\"recv_utc_ms\":");
-    s.push_str(&l.utc.to_string());
-    s.push_str(",\"route\":");
-    cad_json(&can.ruta, &mut s);
-    s.push_str(",\"seq\":");
-    s.push_str(&l.seq.to_string());
-    s.push_str(",\"shard\":");
-    s.push_str(&l.shard.to_string());
-    s.push_str(",\"stream\":");
-    cad_json(&can.nombre, &mut s);
-    s.push_str(",\"symbol\":");
-    cad_json(&can.simbolo, &mut s);
-    s.push('}');
-    s.into_bytes()
+    pon!(r#",\"st\":1}}"#);
+    pon!("\",\"recv_mono_ns\":", l.mono, ",\"recv_utc_ms\":", l.utc);
+    pon!(",\"route\":", can.textos.ruta[..], ",\"seq\":", l.seq);
+    pon!(
+        ",\"shard\":",
+        l.shard,
+        ",\"stream\":",
+        can.textos.nombre[..]
+    );
+    pon!(",\"symbol\":", simbolo, "}");
 }
 
-// ---------- Paseos por el libro (posiciones de depth) ----------
+/// Lo que sabe escribirse al final de una linea.
+trait Poner {
+    fn poner(&self, out: &mut Vec<u8>);
+}
 
-/// Rango desde la cima para un nivel existente, la formula EXACTA de
-/// model.rs (arreglo A1 del consejo): si pp >= top, la cantidad de claves en
-/// [top, pp) (la cima incluida, pp excluida); si pp < top, el negativo de
-/// las claves en [pp, top) (pp incluida, la cima excluida). pp == top da 0,
-/// y el r-esimo nivel por encima de la cima da r, por lo que es invertible
-/// sin ambiguedad; el +1 del r1 hacia que el decodificador apuntara un
-/// nivel mas alla de pp ("d_r0 apunta fuera del libro").
-fn rango_hacia_cima(libro: &BTreeMap<i64, i64>, top: i64, pp: i64) -> i64 {
-    if pp >= top {
-        libro.range(top..pp).count() as i64
-    } else {
-        -(libro.range(pp..top).count() as i64)
+impl Poner for str {
+    #[inline(always)]
+    fn poner(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.as_bytes());
     }
 }
 
-/// Inversa exacta de rango_hacia_cima: la clave a rango r desde la cima
-/// (0 = la cima; r > 0 la r-esima por encima; r < 0 la (-r)-esima por
-/// debajo).
-fn clave_desde_cima(libro: &BTreeMap<i64, i64>, top: i64, r: i64) -> Option<i64> {
-    if r == 0 {
-        return if libro.contains_key(&top) {
-            Some(top)
-        } else {
-            None
-        };
-    }
-    let n = r.unsigned_abs() as usize;
-    if r > 0 {
-        // r > 0 implica que hubo claves por encima de la cima, asi que top
-        // + 1 no desborda; el checked_add cubre un flujo corrupto.
-        let desde = top.checked_add(1)?;
-        libro.range(desde..).nth(n - 1).map(|(k, _)| *k)
-    } else {
-        libro.range(..top).rev().nth(n - 1).map(|(k, _)| *k)
+impl Poner for i64 {
+    #[inline]
+    fn poner(&self, out: &mut Vec<u8>) {
+        (*self, 0).poner(out);
     }
 }
 
-/// Inversa de d_rg: la clave numero r + 1 estrictamente mayor que q.
-fn clave_despues(libro: &BTreeMap<i64, i64>, q: i64, r: u64) -> Option<i64> {
-    let desde = q.checked_add(1)?;
-    libro.range(desde..).nth(r as usize).map(|(k, _)| *k)
+/// Un valor con sus decimales: la inversa exacta de dec.
+impl Poner for (i64, u8) {
+    fn poner(&self, out: &mut Vec<u8>) {
+        let d = usize::from(self.1);
+        // Un i64 tiene 19 cifras como mucho; con mas decimales, ceros delante.
+        let mut b = [0u8; 280];
+        let mut i = b.len();
+        let mut v = self.0.unsigned_abs();
+        let mut cifras = 0;
+        while v > 0 || cifras <= d {
+            if cifras == d && d > 0 {
+                i -= 1;
+                b[i] = b'.';
+            }
+            i -= 1;
+            b[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            cifras += 1;
+        }
+        if self.0 < 0 {
+            i -= 1;
+            b[i] = b'-';
+        }
+        out.extend_from_slice(&b[i..]);
+    }
 }
 
 // ---------- Decimales por (canal, campo) ----------
@@ -1380,32 +1622,34 @@ fn campo_cantidad(si: u32) -> &'static str {
 /// bookTicker, una sola cardinalidad 1) y, si cambia, el valor con dec_v
 /// (columna propia del codec: el laboratorio solo media coste y no lo
 /// codificaba; el decodificador lo necesita para reescribir el numero).
-fn dec_campo(dec: &mut HashMap<String, u8>, campo: &str, dv: u8, m: &mut Modelos, rc: &mut RcEnc) {
-    let igual = dec.get(campo).copied() == Some(dv);
-    m.f("dec=", &[0], rc, igual);
+fn dec_campo(dec: &mut Decimales, campo: &str, dv: u8, m: &mut Modelos, rc: &mut RcEnc) {
+    let dec = dec.de(campo);
+    let igual = *dec == Some(dv);
+    m.f(c!("dec="), &[0], rc, igual);
     if !igual {
-        m.u("dec_v", &[0], 1, rc, dv as u64);
-        dec.insert(campo.to_string(), dv);
+        m.u(c!("dec_v"), &[0], 1, rc, dv as u64);
+        *dec = Some(dv);
     }
 }
 
 /// Espejo de dec_campo para el decodificador. Una bandera de igual sin
 /// valor previo en el mapa solo puede venir de un flujo corrupto.
 fn dec_campo_d(
-    dec: &mut HashMap<String, u8>,
+    dec: &mut Decimales,
     campo: &str,
     m: &mut Modelos,
     rc: &mut RcDec,
 ) -> io::Result<u8> {
-    if m.f_d("dec=", &[0], rc)? {
-        dec.get(campo).copied().ok_or_else(|| {
+    let dec = dec.de(campo);
+    if m.f_d(c!("dec="), &[0], rc)? {
+        dec.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "dec= igual sin valor previo (flujo corrupto)",
             )
         })
     } else {
-        let v = m.u_d("dec_v", &[0], 1, rc)?;
+        let v = m.u_d(c!("dec_v"), &[0], 1, rc)?;
         if v > u8::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1413,7 +1657,7 @@ fn dec_campo_d(
             ));
         }
         let dv = v as u8;
-        dec.insert(campo.to_string(), dv);
+        *dec = Some(dv);
         Ok(dv)
     }
 }
@@ -1434,6 +1678,45 @@ struct CanalTabla {
     simbolo: String,
     /// Route del sobre, p. ej. "ws".
     ruta: String,
+    textos: Textos,
+}
+
+/// Los de un canal tal como van en la linea: entre comillas y escapados, y
+/// otra vez para los que van dentro de la carga util.
+struct Textos {
+    nombre: String,
+    simbolo: String,
+    ruta: String,
+    nombre_en_carga: String,
+    simbolo_en_carga: String,
+}
+
+impl CanalTabla {
+    fn nuevo(nombre: String, simbolo: String, ruta: String) -> Self {
+        let cadena = |x: &str| {
+            let mut s = String::new();
+            cad_json(x, &mut s);
+            s
+        };
+        let en_carga = |x: &str| {
+            let mut s = String::new();
+            escapar_json(&cadena(x), &mut s);
+            s
+        };
+        let textos = Textos {
+            nombre: cadena(&nombre),
+            simbolo: cadena(&simbolo),
+            ruta: cadena(&ruta),
+            nombre_en_carga: en_carga(&nombre),
+            simbolo_en_carga: en_carga(&simbolo),
+        };
+        CanalTabla {
+            nombre,
+            simbolo,
+            ruta,
+            textos,
+        }
+    }
 }
 
 /// recv_utc_ms de una linea de respaldo, si se puede sacar. Solo alimenta el
@@ -1443,56 +1726,116 @@ fn utc_de_linea(body: &[u8]) -> Option<i64> {
     j.get("recv_utc_ms")?.as_i64()
 }
 
-/// Estado de codificacion de un bloque abierto: modelos, codificador de
-/// rango, estado compartido, respaldo acumulado y tabla de canales. Todo se
-/// crea vacio al abrir el bloque y se tira al cerrarlo. El SHA256 del bloque
-/// se acumula linea a linea sobre los bytes originales (LF incluido) y va a
-/// la tabla de bloques de la cola.
-struct BloqueEnc {
+/// Modelos, codificador de rango y estado compartido del modelo 3.
+struct Flujo3 {
     modelos: Modelos,
     rc: RcEnc,
     est: Estado,
+}
+
+/// Quien escribe el flujo aritmetico de un bloque.
+enum Flujo {
+    Tres(Box<Flujo3>),
+    Cuatro(Box<modelo4::Escritor>),
+}
+
+impl Flujo {
+    fn nuevo(modelo: u8, lineas_por_bloque: u64) -> Self {
+        if modelo == MODELO_4 {
+            return Flujo::Cuatro(Box::new(modelo4::Escritor::nuevo(lineas_por_bloque)));
+        }
+        Flujo::Tres(Box::new(Flujo3 {
+            modelos: Modelos::nueva(),
+            rc: RcEnc::new(),
+            est: Estado::nuevo(),
+        }))
+    }
+
+    /// false si el modelo no sabe representarla: entonces no escribe nada y
+    /// la linea es del respaldo.
+    fn tipada(
+        &mut self,
+        ch: u32,
+        tabla: &[CanalTabla],
+        lt: &LineaTipada,
+        tiene_lf: bool,
+    ) -> io::Result<bool> {
+        match self {
+            Flujo::Tres(m) => {
+                m.emitir_tipada(ch, lt, tiene_lf);
+                Ok(true)
+            }
+            Flujo::Cuatro(m) => m.tipada(ch, tabla, lt, tiene_lf),
+        }
+    }
+
+    /// Avisa de que la linea esta en el respaldo.
+    fn respaldo(&mut self) {
+        match self {
+            Flujo::Tres(m) => m.modelos.f(c!("tipada"), &[0], &mut m.rc, false),
+            Flujo::Cuatro(m) => m.respaldo(),
+        }
+    }
+
+    fn fin(self) -> Vec<u8> {
+        match self {
+            Flujo::Tres(m) => m.rc.finish(),
+            Flujo::Cuatro(m) => m.fin(),
+        }
+    }
+}
+
+/// Estado de codificacion de un bloque abierto: flujo aritmetico, respaldo
+/// acumulado y tabla de canales. Todo se crea vacio al abrir el bloque y se
+/// tira al cerrarlo. El SHA256 del bloque se acumula linea a linea sobre los
+/// bytes originales (LF incluido) y va a la tabla de bloques de la cola.
+struct BloqueEnc {
+    flujo: Flujo,
     fb: Vec<u8>,
     n_fb: u64,
     n_lineas: u64,
     tabla: Vec<CanalTabla>,
-    por_nombre: HashMap<String, u32>,
+    por_nombre: Mapa<String, u32>,
     primer_utc: Option<i64>,
     ultimo_utc: i64,
     sha: Sha256,
+    /// Donde se vuelve a escribir cada linea para compararla.
+    texto: Vec<u8>,
 }
 
 impl BloqueEnc {
-    fn nuevo() -> Self {
+    fn nuevo(modelo: u8, lineas_por_bloque: u64) -> Self {
         BloqueEnc {
-            modelos: Modelos::nueva(),
-            rc: RcEnc::new(),
-            est: Estado::nuevo(),
+            flujo: Flujo::nuevo(modelo, lineas_por_bloque),
             fb: Vec::new(),
             n_fb: 0,
             n_lineas: 0,
             tabla: Vec::new(),
-            por_nombre: HashMap::new(),
+            por_nombre: Mapa::default(),
             primer_utc: None,
             ultimo_utc: 0,
             sha: Sha256::new(),
+            texto: Vec::new(),
         }
     }
 
     /// Procesa una linea (con su LF si lo tiene). Decide tipada o respaldo
     /// SIN tocar estado: primero tipa y reconstruye, compara byte a byte y
     /// solo entonces emite columnas y actualiza estado. Un canal nuevo que
-    /// no cabe (el bloque ya llego a MAX_CANALES) va a respaldo.
-    fn procesar(&mut self, linea: &[u8]) {
+    /// no cabe (el bloque ya llego a MAX_CANALES) va a respaldo, y tambien la
+    /// que el modelo 4 no sabe representar.
+    fn procesar(&mut self, linea: &[u8]) -> io::Result<()> {
         self.n_lineas += 1;
         self.sha.update(linea);
         let body = sin_lf(linea);
         let tiene_lf = linea.ends_with(b"\n");
-        if let Some(lt) = tipar(body) {
+        if let Some(lt) = por_plantilla(body).or_else(|| tipar(body)) {
             let resuelto = match self.por_nombre.get(&lt.stream) {
                 Some(&ch) => {
                     let entrada = &self.tabla[ch as usize];
-                    (ch, reconstruir_linea(entrada, &lt) == body)
+                    self.texto.clear();
+                    escribir_linea(entrada, &lt, &mut self.texto);
+                    (ch, self.texto == body)
                 }
                 None => {
                     if self.tabla.len() >= MAX_CANALES {
@@ -1502,16 +1845,15 @@ impl BloqueEnc {
                     } else {
                         // Canal nuevo: el candidato nace de esta misma linea y
                         // solo se crea si la reconstruccion coincide.
-                        let candidato = CanalTabla {
-                            nombre: lt.stream.clone(),
-                            simbolo: lt.simbolo.clone(),
-                            ruta: lt.ruta.clone(),
-                        };
+                        let candidato = CanalTabla::nuevo(
+                            lt.stream.clone(),
+                            lt.simbolo.clone(),
+                            lt.ruta.clone(),
+                        );
                         if reconstruir_linea(&candidato, &lt) == body {
                             let ch = self.tabla.len() as u32;
                             self.tabla.push(candidato);
                             self.por_nombre.insert(lt.stream.clone(), ch);
-                            self.est.canales.push(CanalEstado::default());
                             (ch, true)
                         } else {
                             (0, false)
@@ -1519,17 +1861,17 @@ impl BloqueEnc {
                     }
                 }
             };
-            if resuelto.1 {
-                self.emitir_tipada(resuelto.0, &lt, tiene_lf);
+            if resuelto.1 && self.flujo.tipada(resuelto.0, &self.tabla, &lt, tiene_lf)? {
                 self.anotar_utc(Some(lt.utc));
-                return;
+                return Ok(());
             }
         }
         // Respaldo: la linea tal cual (LF incluido) a la seccion zstd.
-        self.modelos.f("tipada", &[0], &mut self.rc, false);
+        self.flujo.respaldo();
         self.fb.extend_from_slice(linea);
         self.n_fb += 1;
         self.anotar_utc(utc_de_linea(body));
+        Ok(())
     }
 
     fn anotar_utc(&mut self, utc: Option<i64>) {
@@ -1540,7 +1882,9 @@ impl BloqueEnc {
             self.ultimo_utc = u;
         }
     }
+}
 
+impl Flujo3 {
     /// Emite las columnas de una linea tipada y actualiza el estado, en el
     /// MISMO orden en que las lee decodificar_tipada. El orden del
     /// envoltorio es el de model.rs (canal, ingest, conn/shard/gen, seq,
@@ -1553,7 +1897,10 @@ impl BloqueEnc {
         let m = &mut self.modelos;
         let rc = &mut self.rc;
         let est = &mut self.est;
-        m.f("tipada", &[0], rc, true);
+        if ch as usize == est.canales.len() {
+            est.canales.push(CanalEstado::default());
+        }
+        m.f(c!("tipada"), &[0], rc, true);
         // canal: arbol binario de 8 bits con los 3 contextos de model.rs.
         let ctx_canal = [
             est.prev_ch as usize,
@@ -1566,32 +1913,38 @@ impl BloqueEnc {
         est.prev_ch3 = est.prev_ch2;
         est.prev_ch2 = est.prev_ch;
         est.prev_ch = ch;
-        m.f("lf", &[0], rc, tiene_lf);
+        m.f(c!("lf"), &[0], rc, tiene_lf);
         let paso = lt.ing == est.prev_ing.wrapping_add(1);
-        m.f("ingest+1", &[0], rc, paso);
+        m.f(c!("ingest+1"), &[0], rc, paso);
         if !paso {
-            m.s("ingest_d", &[0], 1, rc, lt.ing.wrapping_sub(est.prev_ing));
+            m.s(
+                c!("ingest_d"),
+                &[0],
+                1,
+                rc,
+                lt.ing.wrapping_sub(est.prev_ing),
+            );
         }
         est.prev_ing = lt.ing;
         {
             let s = &mut est.canales[ch as usize];
             let igual = lt.conn == s.conn;
-            m.f("conn=", &[tid], rc, igual);
+            m.f(c!("conn="), &[tid], rc, igual);
             if !igual {
-                m.u("conn_v", &[0], 1, rc, lt.conn as u64);
+                m.u(c!("conn_v"), &[0], 1, rc, lt.conn as u64);
             }
             s.conn = lt.conn;
             let igual = lt.shard == s.shard;
-            m.f("shard=", &[tid], rc, igual);
+            m.f(c!("shard="), &[tid], rc, igual);
             if !igual {
-                m.u("shard_v", &[0], 1, rc, lt.shard as u64);
+                m.u(c!("shard_v"), &[0], 1, rc, lt.shard as u64);
             }
             s.shard = lt.shard;
             let igual = lt.generacion == s.generacion;
-            m.f("gen=", &[tid], rc, igual);
+            m.f(c!("gen="), &[tid], rc, igual);
             if !igual {
                 m.u(
-                    "gen_v",
+                    c!("gen_v"),
                     &[0],
                     1,
                     rc,
@@ -1605,9 +1958,9 @@ impl BloqueEnc {
         }
         let ps = est.conn_seq.get(&lt.conn).copied().unwrap_or(SEQ_NUEVA);
         let paso = lt.seq == ps.wrapping_add(1);
-        m.f("seq+1", &[0], rc, paso);
+        m.f(c!("seq+1"), &[0], rc, paso);
         if !paso {
-            m.s("seq_d", &[0], 1, rc, lt.seq.wrapping_sub(ps));
+            m.s(c!("seq_d"), &[0], 1, rc, lt.seq.wrapping_sub(ps));
         }
         est.conn_seq.insert(lt.conn, lt.seq);
         // mono_d con los 5 contextos de model.rs: k0, delta anterior, canal,
@@ -1630,11 +1983,11 @@ impl BloqueEnc {
             (k0 * 8 + est.prev_tid as usize) * 16 + est.prev_sz,
             k0 * 64 + bl(est.prev_mono.wrapping_sub(cmono)),
         ];
-        m.s("mono_d", &ctx_mono, k0, rc, dmono);
+        m.s(c!("mono_d"), &ctx_mono, k0, rc, dmono);
         est.prev_dm = dmono;
         est.prev_mono = m100;
         let pred = lt.mono.wrapping_add(est.off).div_euclid(NS_POR_MS);
-        m.s("utc_r", &[0], 1, rc, lt.utc.wrapping_sub(pred));
+        m.s(c!("utc_r"), &[0], 1, rc, lt.utc.wrapping_sub(pred));
         if lt.utc != pred {
             est.off = lt
                 .utc
@@ -1661,7 +2014,7 @@ impl BloqueEnc {
                 rc,
                 est,
                 ch,
-                &self.tabla[ch as usize].simbolo,
+                &lt.simbolo,
                 utc,
                 m100,
                 *u,
@@ -1688,7 +2041,7 @@ impl BloqueEnc {
                 rc,
                 est,
                 ch,
-                &self.tabla[ch as usize].simbolo,
+                &lt.simbolo,
                 utc,
                 m100,
                 *e,
@@ -1716,7 +2069,7 @@ impl BloqueEnc {
                 rc,
                 est,
                 ch,
-                &self.tabla[ch as usize].simbolo,
+                &lt.simbolo,
                 utc,
                 *e,
                 *a,
@@ -1781,11 +2134,11 @@ fn emitir_bt(
     let bkb = est
         .sym_dch
         .get(simbolo)
-        .and_then(|&dc| est.canales[dc as usize].bids.get(&b).copied());
+        .and_then(|&dc| est.canales[dc as usize].bids.cantidad(b));
     let bka = est
         .sym_dch
         .get(simbolo)
-        .and_then(|&dc| est.canales[dc as usize].asks.get(&a).copied());
+        .and_then(|&dc| est.canales[dc as usize].asks.cantidad(a));
     let cu = est.conn_u.get(&s_conn).copied().unwrap_or(est.gmax_u);
     let cum = est.conn_umono.get(&s_conn).copied().unwrap_or(m100);
     // decimales primero, como model.rs.
@@ -1798,16 +2151,16 @@ fn emitir_bt(
     }
     // T y E-T antes que u.
     m.s(
-        "bt_T",
+        c!("bt_T"),
         &[0, ch as usize],
         1,
         rc,
         t.wrapping_sub(utc.wrapping_sub(s_lat)),
     );
-    m.s("bt_ET", &[0], 1, rc, e.wrapping_sub(t));
+    m.s(c!("bt_ET"), &[0], 1, rc, e.wrapping_sub(t));
     // u: contexto con la T de esta linea y la recencia de la conexion.
     m.s(
-        "bt_u",
+        c!("bt_u"),
         &[
             0,
             ch as usize,
@@ -1826,11 +2179,11 @@ fn emitir_bt(
     }
     // precio de compra y diferencial.
     let dbp = b.wrapping_sub(s_b);
-    m.s("bt_b", &[0, ch as usize], 1, rc, dbp);
+    m.s(c!("bt_b"), &[0, ch as usize], 1, rc, dbp);
     let spr = a.wrapping_sub(b);
     let dbp0 = (dbp == 0) as usize;
     m.s(
-        "bt_spr",
+        c!("bt_spr"),
         &[dbp0, ch as usize * 2 + dbp0],
         1,
         rc,
@@ -1842,7 +2195,7 @@ fn emitir_bt(
     if let Some(q0) = bkb {
         if !(dbp == 0 && q0 == s_bq) {
             hitb = bq == q0;
-            m.f("bt_Bbk", &[dbp0, ch as usize * 2 + dbp0], rc, hitb);
+            m.f(c!("bt_Bbk"), &[dbp0, ch as usize * 2 + dbp0], rc, hitb);
         }
     }
     let samea = a == s_b.wrapping_add(s_spr);
@@ -1851,7 +2204,12 @@ fn emitir_bt(
     if let Some(q0) = bka {
         if !(samea && q0 == s_aq) {
             hita = aq == q0;
-            m.f("bt_Abk", &[samea_u, ch as usize * 2 + samea_u], rc, hita);
+            m.f(
+                c!("bt_Abk"),
+                &[samea_u, ch as usize * 2 + samea_u],
+                rc,
+                hita,
+            );
         }
     }
     // cantidades.
@@ -1862,7 +2220,7 @@ fn emitir_bt(
     } else if dbp == 0 {
         let d = bq.wrapping_sub(s_bq);
         m.s(
-            "bt_B_same",
+            c!("bt_B_same"),
             &[bl(s_bq), bl(s_bq) * 64 + bl(s_dbq), ch as usize],
             1,
             rc,
@@ -1870,7 +2228,7 @@ fn emitir_bt(
         );
         d_b = d;
     } else {
-        m.u("bt_B_new", &[bl(s_bq), ch as usize], 1, rc, bq as u64);
+        m.u(c!("bt_B_new"), &[bl(s_bq), ch as usize], 1, rc, bq as u64);
         d_b = 0;
     }
     if hita {
@@ -1878,7 +2236,7 @@ fn emitir_bt(
     } else if samea {
         let d = aq.wrapping_sub(s_aq);
         m.s(
-            "bt_A_same",
+            c!("bt_A_same"),
             &[bl(s_aq), bl(s_aq) * 64 + bl(s_daq), ch as usize],
             1,
             rc,
@@ -1886,7 +2244,7 @@ fn emitir_bt(
         );
         d_a = d;
     } else {
-        m.u("bt_A_new", &[bl(s_aq), ch as usize], 1, rc, aq as u64);
+        m.u(c!("bt_A_new"), &[bl(s_aq), ch as usize], 1, rc, aq as u64);
         d_a = 0;
     }
     // writeback del estado del canal, como model.rs linea 65 y 66.
@@ -1902,7 +2260,7 @@ fn emitir_bt(
         s.t = t;
         s.lat = utc.wrapping_sub(t);
     }
-    est.bt_top.insert(simbolo.to_string(), (b, bq, a, aq));
+    apunta(&mut est.bt_top, simbolo, (b, bq, a, aq));
 }
 
 /// Columnas de depth: pu, T y E-T, U y u (orden obligatorio), y por lado los
@@ -1925,35 +2283,35 @@ fn emitir_depth(
 ) {
     // El canal de depth del simbolo queda registrado antes de todo, como
     // model.rs linea 69.
-    est.sym_dch.insert(simbolo.to_string(), ch);
+    apunta(&mut est.sym_dch, simbolo, ch);
     let (s_u, s_t, s_lat) = {
         let s = &est.canales[ch as usize];
         (s.u, s.t, s.lat)
     };
     let igual = pu == s_u;
-    m.f("d_pu=", &[0], rc, igual);
+    m.f(c!("d_pu="), &[0], rc, igual);
     if !igual {
-        m.s("d_pu_v", &[0], 1, rc, pu.wrapping_sub(s_u));
+        m.s(c!("d_pu_v"), &[0], 1, rc, pu.wrapping_sub(s_u));
     }
     // T y E-T antes que U y u (orden obligatorio).
     m.s(
-        "d_T",
+        c!("d_T"),
         &[0, ch as usize],
         1,
         rc,
         t.wrapping_sub(utc.wrapping_sub(s_lat)),
     );
-    m.s("d_ET", &[0], 1, rc, e.wrapping_sub(t));
+    m.s(c!("d_ET"), &[0], 1, rc, e.wrapping_sub(t));
     let dtl = bl(t.wrapping_sub(s_t));
     m.s(
-        "d_U",
+        c!("d_U"),
         &[0, ch as usize, dtl],
         1,
         rc,
         uu.wrapping_sub(pu.wrapping_add(1)),
     );
     m.s(
-        "d_u",
+        c!("d_u"),
         &[
             0,
             ch as usize,
@@ -1979,7 +2337,7 @@ fn emitir_depth(
         let s = &mut est.canales[ch as usize];
         let pn = s.mp[4 + si as usize];
         m.u(
-            "d_n",
+            c!("d_n"),
             &[
                 si as usize,
                 ch as usize * 2 + si as usize,
@@ -1995,9 +2353,9 @@ fn emitir_depth(
         // el laboratorio: los rangos caminan por el libro vivo, pero dctx
         // mira esta cima congelada.
         let top = if si == 0 {
-            libro.keys().next_back().copied().unwrap_or(0)
+            libro.ultimo().unwrap_or(0)
         } else {
-            libro.keys().next().copied().unwrap_or(0)
+            libro.primero().unwrap_or(0)
         };
         let mut previo: Option<i64> = None;
         let mut prg = 0usize;
@@ -2005,29 +2363,29 @@ fn emitir_depth(
         for (i, nv) in niveles[si as usize].iter().enumerate() {
             let pp = nv.p;
             let qq = nv.q;
-            let existe = libro.contains_key(&pp);
+            let existe = libro.cantidad(pp).is_some();
             let k8 = si as usize * 4 + i.min(NIVEL_CTX);
-            m.f("d_ex", &[k8, ch as usize * 8 + k8], rc, existe);
+            m.f(c!("d_ex"), &[k8, ch as usize * 8 + k8], rc, existe);
             match previo {
                 None => {
                     if existe {
-                        let r = rango_hacia_cima(libro, top, pp);
+                        let r = libro.entre(top, pp);
                         m.s(
-                            "d_r0",
+                            c!("d_r0"),
                             &[si as usize, ch as usize * 2 + si as usize],
                             1,
                             rc,
                             r,
                         );
                     } else {
-                        m.s("d_p0", &[si as usize], 1, rc, pp.wrapping_sub(top));
+                        m.s(c!("d_p0"), &[si as usize], 1, rc, pp.wrapping_sub(top));
                     }
                 }
                 Some(q) => {
                     if existe {
-                        let rr = libro.range(q.wrapping_add(1)..pp).count() as u64;
+                        let rr = libro.saltos(q, pp);
                         m.u(
-                            "d_rg",
+                            c!("d_rg"),
                             &[
                                 k8,
                                 ch as usize * 8 + k8,
@@ -2043,7 +2401,7 @@ fn emitir_depth(
                         prg = bl(rr as i64);
                     } else {
                         m.u(
-                            "d_pg",
+                            c!("d_pg"),
                             &[k8, ch as usize * 8 + k8],
                             1,
                             rc,
@@ -2059,7 +2417,7 @@ fn emitir_depth(
             // tal cual porque model.rs es la referencia exacta del r3.
             let dist = (pp.wrapping_sub(top).unsigned_abs() as u64).min(DIST_MAX) as u32;
             let dctx = (64 - (dist + 1).leading_zeros()) as usize;
-            let viejo = libro.get(&pp).copied();
+            let viejo = libro.cantidad(pp);
             let btq = btop.and_then(|(bb, bbq, aa, aaq)| {
                 if si == 0 && bb == pp {
                     Some(bbq)
@@ -2072,7 +2430,7 @@ fn emitir_depth(
             match viejo {
                 Some(old) => {
                     m.f(
-                        "d_q0",
+                        c!("d_q0"),
                         &[
                             si as usize * 8 + dctx,
                             ch as usize * 16 + si as usize * 8 + dctx,
@@ -2083,10 +2441,10 @@ fn emitir_depth(
                     if qq != 0 {
                         match btq {
                             Some(bq0) => {
-                                m.f("d_qbt=", &[si as usize], rc, qq == bq0);
+                                m.f(c!("d_qbt="), &[si as usize], rc, qq == bq0);
                                 if qq != bq0 {
                                     m.s(
-                                        "d_qd_bt",
+                                        c!("d_qd_bt"),
                                         &[si as usize * 64 + bl(old)],
                                         1,
                                         rc,
@@ -2097,12 +2455,12 @@ fn emitir_depth(
                             None => {
                                 // Reversion: la cantidad que tenia el precio
                                 // antes del cambio actual.
-                                let p2 = s.prevq[si as usize].get(&pp).copied();
+                                let p2 = libro.antes(pp);
                                 let cx = (si as usize * 8 + dctx) * 64 + bl(old);
                                 let isrev = p2 == Some(qq);
                                 if p2.is_some() {
                                     m.f(
-                                        "d_rev",
+                                        c!("d_rev"),
                                         &[si as usize, ch as usize * 2 + si as usize, cx],
                                         rc,
                                         isrev,
@@ -2111,7 +2469,7 @@ fn emitir_depth(
                                 if !isrev {
                                     let d = qq.wrapping_sub(old);
                                     m.s(
-                                        "d_qd",
+                                        c!("d_qd"),
                                         &[
                                             cx,
                                             ch as usize * 64 + bl(old),
@@ -2128,20 +2486,18 @@ fn emitir_depth(
                     }
                 }
                 None => {
-                    m.f("d_qn0", &[si as usize], rc, qq == 0);
+                    m.f(c!("d_qn0"), &[si as usize], rc, qq == 0);
                     if qq != 0 {
                         // La ultima cantidad ya codificada del lado y la del
                         // vecino del libro (fuga corregida del r2).
                         let nb = if si == 0 {
-                            libro.range(..pp).next_back().map(|x| *x.1)
+                            libro.debajo(pp)
                         } else {
-                            pp.checked_add(1)
-                                .and_then(|desde| libro.range(desde..).next())
-                                .map(|x| *x.1)
+                            libro.encima(pp)
                         }
                         .unwrap_or(lastq);
                         m.u(
-                            "d_qn",
+                            c!("d_qn"),
                             &[
                                 (si as usize * 8 + dctx) * 64 + bl(lastq),
                                 ch as usize * 64 + bl(nb),
@@ -2158,14 +2514,7 @@ fn emitir_depth(
             if qq != 0 {
                 lastq = qq;
             }
-            if let Some(o) = viejo {
-                s.prevq[si as usize].insert(pp, o);
-            }
-            if qq == 0 {
-                libro.remove(&pp);
-            } else {
-                libro.insert(pp, qq);
-            }
+            libro.pon(pp, qq);
         }
     }
 }
@@ -2194,12 +2543,18 @@ fn emitir_agg(
     dnq: u8,
 ) {
     let s = &mut est.canales[ch as usize];
-    m.s("at_a", &[0], 1, rc, a.wrapping_sub(s.agg).wrapping_sub(1));
+    m.s(
+        c!("at_a"),
+        &[0],
+        1,
+        rc,
+        a.wrapping_sub(s.agg).wrapping_sub(1),
+    );
     s.agg = a;
-    m.s("at_f", &[0], 1, rc, f.wrapping_sub(s.l).wrapping_sub(1));
-    m.u("at_lf", &[0], 1, rc, l.wrapping_sub(f) as u64);
+    m.s(c!("at_f"), &[0], 1, rc, f.wrapping_sub(s.l).wrapping_sub(1));
+    m.u(c!("at_lf"), &[0], 1, rc, l.wrapping_sub(f) as u64);
     s.l = l;
-    m.f("at_m", &[s.mp[0] as usize], rc, mm);
+    m.f(c!("at_m"), &[s.mp[0] as usize], rc, mm);
     s.mp[0] = mm as i64;
     let refp = match est.bt_top.get(simbolo) {
         Some(&(bb, _, aa, _)) => {
@@ -2211,19 +2566,25 @@ fn emitir_agg(
         }
         None => s.mp[1],
     };
-    m.s("at_p", &[0], 1, rc, p.wrapping_sub(refp));
+    m.s(c!("at_p"), &[0], 1, rc, p.wrapping_sub(refp));
     s.mp[1] = p;
-    m.u("at_q", &[0], 1, rc, q as u64);
+    m.u(c!("at_q"), &[0], 1, rc, q as u64);
     dec_campo(&mut s.dec, "p", dp, m, rc);
     dec_campo(&mut s.dec, "q", dq, m, rc);
     let igual = nq == q && dnq == dq;
-    m.f("at_nq=", &[0], rc, igual);
+    m.f(c!("at_nq="), &[0], rc, igual);
     if !igual {
-        m.u("at_nq", &[0], 1, rc, nq as u64);
+        m.u(c!("at_nq"), &[0], 1, rc, nq as u64);
     }
     dec_campo(&mut s.dec, "nq", dnq, m, rc);
-    m.s("at_ET", &[0], 1, rc, e.wrapping_sub(t));
-    m.s("at_T", &[0], 1, rc, t.wrapping_sub(utc.wrapping_sub(s.lat)));
+    m.s(c!("at_ET"), &[0], 1, rc, e.wrapping_sub(t));
+    m.s(
+        c!("at_T"),
+        &[0],
+        1,
+        rc,
+        t.wrapping_sub(utc.wrapping_sub(s.lat)),
+    );
     s.lat = utc.wrapping_sub(t);
 }
 
@@ -2239,19 +2600,25 @@ fn emitir_mark(
     d: &[u8; 5],
 ) {
     let s = &mut est.canales[ch as usize];
-    m.s("mp_E", &[0], 1, rc, e.wrapping_sub(s.e).wrapping_sub(1000));
+    m.s(
+        c!("mp_E"),
+        &[0],
+        1,
+        rc,
+        e.wrapping_sub(s.e).wrapping_sub(1000),
+    );
     s.e = e;
-    m.s("mp_p", &[0], 1, rc, v[0].wrapping_sub(s.mp[1]));
-    m.s("mp_ap", &[0], 1, rc, v[1].wrapping_sub(v[0]));
-    m.s("mp_P", &[0], 1, rc, v[2].wrapping_sub(v[0]));
-    m.s("mp_i", &[0], 1, rc, v[3].wrapping_sub(v[0]));
-    m.s("mp_r", &[0], 1, rc, v[4].wrapping_sub(s.mp[2]));
+    m.s(c!("mp_p"), &[0], 1, rc, v[0].wrapping_sub(s.mp[1]));
+    m.s(c!("mp_ap"), &[0], 1, rc, v[1].wrapping_sub(v[0]));
+    m.s(c!("mp_P"), &[0], 1, rc, v[2].wrapping_sub(v[0]));
+    m.s(c!("mp_i"), &[0], 1, rc, v[3].wrapping_sub(v[0]));
+    m.s(c!("mp_r"), &[0], 1, rc, v[4].wrapping_sub(s.mp[2]));
     s.mp[1] = v[0];
     s.mp[2] = v[4];
     let igual = t == s.mp[3];
-    m.f("mp_T=", &[0], rc, igual);
+    m.f(c!("mp_T="), &[0], rc, igual);
     if !igual {
-        m.s("mp_Tv", &[0], 1, rc, t.wrapping_sub(e));
+        m.s(c!("mp_Tv"), &[0], 1, rc, t.wrapping_sub(e));
     }
     s.mp[3] = t;
     for (nm, dv) in ["p", "ap", "P", "i", "r"].iter().zip(d.iter()) {
@@ -2270,7 +2637,7 @@ fn cerrar_bloque<W: Write>(
     pos: &mut u64,
 ) -> io::Result<(i64, i64, [u8; 32])> {
     let BloqueEnc {
-        rc,
+        flujo,
         fb,
         n_lineas,
         tabla,
@@ -2279,7 +2646,7 @@ fn cerrar_bloque<W: Write>(
         sha,
         ..
     } = bloque;
-    let arit = rc.finish();
+    let arit = flujo.fin();
     let fbz = if fb.is_empty() {
         Vec::new()
     } else {
@@ -2311,7 +2678,19 @@ fn cerrar_bloque<W: Write>(
 
 /// Codifica un JSONL de captura al formato TGLL0002 modelo 3.
 pub fn encode(input: impl BufRead, output: impl Write) -> io::Result<Report> {
-    encode_bloques(input, output, LINEAS_POR_BLOQUE)
+    encode_con(MODELO_3, input, output)
+}
+
+/// Lo mismo con el modelo que se pida. El 4 ocupa alrededor de una quinta parte
+/// menos y cuesta el doble; un programa compilado antes de tenerlo responde
+/// "version del modelo 3 esperada".
+pub fn encode_con(modelo: u8, input: impl BufRead, output: impl Write) -> io::Result<Report> {
+    encode_bloques(input, output, LINEAS_POR_BLOQUE, modelo)
+}
+
+/// Con que modelo esta escrito un archivo TGLL0002.
+pub fn modelo_de(mut input: impl Read) -> io::Result<u8> {
+    leer_modelo(&mut input, &mut 0)
 }
 
 #[cfg(test)]
@@ -2319,7 +2698,7 @@ pub(super) fn encode_two_blocks_for_return_bank(raw: &[u8], first_rows: usize) -
     use std::mem::size_of;
 
     let mut packed = Vec::new();
-    let report = encode_bloques(raw, &mut packed, first_rows as u64).unwrap();
+    let report = encode_bloques(raw, &mut packed, first_rows as u64, MODELO_3).unwrap();
     assert_eq!(report.lines as usize, first_rows + 1);
     // A table entry stores the block offset, two UTC stamps and its SHA-256.
     let entry_size = size_of::<u64>() + size_of::<[i64; 2]>() + size_of::<[u8; 32]>();
@@ -2336,6 +2715,7 @@ fn encode_bloques(
     mut input: impl BufRead,
     mut output: impl Write,
     lineas_por_bloque: u64,
+    modelo: u8,
 ) -> io::Result<Report> {
     let lineas_por_bloque = lineas_por_bloque.max(1);
     let mut sal = BufWriter::new(&mut output);
@@ -2348,9 +2728,9 @@ fn encode_bloques(
     let mut tabla_bloques: Vec<(u64, i64, i64, [u8; 32])> = Vec::new();
     let mut pos = 0u64;
     sal.write_all(MAGIC)?;
-    sal.write_all(&[VERSION_MODELO])?;
+    sal.write_all(&[modelo])?;
     pos += MAGIC.len() as u64 + 1;
-    let mut bloque = BloqueEnc::nuevo();
+    let mut bloque = BloqueEnc::nuevo(modelo, lineas_por_bloque);
     let mut linea: Vec<u8> = Vec::new();
     loop {
         linea.clear();
@@ -2360,13 +2740,13 @@ fn encode_bloques(
         sha.update(&linea);
         total_lineas += 1;
         total_bytes += linea.len() as u64;
-        bloque.procesar(&linea);
+        bloque.procesar(&linea)?;
         if bloque.n_lineas >= lineas_por_bloque {
             let off = pos;
             n_fb_total += bloque.n_fb;
             let (p, u, huella) = cerrar_bloque(bloque, &mut sal, &mut vistos, &mut pos)?;
             tabla_bloques.push((off, p, u, huella));
-            bloque = BloqueEnc::nuevo();
+            bloque = BloqueEnc::nuevo(modelo, lineas_por_bloque);
         }
     }
     if bloque.n_lineas > 0 {
@@ -2429,50 +2809,44 @@ struct BloqueDec<'a> {
     n_fb: u64,
 }
 
+/// La linea del respaldo que empieza en pos, que avanza hasta la siguiente.
+fn siguiente_del_respaldo<'a>(fb: &'a [u8], pos: &mut usize) -> io::Result<&'a [u8]> {
+    let resto = fb.get(*pos..).unwrap_or_default();
+    if resto.is_empty() {
+        return Err(corrupto("respaldo agotado"));
+    }
+    let fin = resto.iter().position(|&b| b == b'\n');
+    let l = &resto[..fin.map_or(resto.len(), |i| i + 1)];
+    *pos += l.len();
+    Ok(l)
+}
+
 impl<'a> BloqueDec<'a> {
-    /// Siguiente linea del bloque: del flujo aritmetico (tipada) o del
-    /// respaldo, en orden.
-    fn linea(&mut self) -> io::Result<Vec<u8>> {
-        if self.modelos.f_d("tipada", &[0], &mut self.rc)? {
-            self.decodificar_tipada()
+    /// Pone en `out` la siguiente linea del bloque: del flujo aritmetico
+    /// (tipada) o del respaldo, en orden.
+    fn linea(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        if self.modelos.f_d(c!("tipada"), &[0], &mut self.rc)? {
+            self.decodificar_tipada(out)
         } else {
             self.n_fb += 1;
-            self.linea_respaldo()
+            self.linea_respaldo(out)
         }
     }
 
     /// Una linea del respaldo: bytes hasta el LF; la ultima puede no
     /// traerlo. El respaldo agotado con la bandera de respaldo puesta es
     /// archivo corrupto.
-    fn linea_respaldo(&mut self) -> io::Result<Vec<u8>> {
-        if self.fb_pos > self.fb.len() {
-            return Err(corrupto("respaldo agotado"));
-        }
-        let resto = &self.fb[self.fb_pos..];
-        match resto.iter().position(|&b| b == b'\n') {
-            Some(i) => {
-                let l = resto[..=i].to_vec();
-                self.fb_pos += i + 1;
-                Ok(l)
-            }
-            None => {
-                if resto.is_empty() {
-                    Err(corrupto("respaldo agotado"))
-                } else {
-                    let l = resto.to_vec();
-                    self.fb_pos = self.fb.len();
-                    Ok(l)
-                }
-            }
-        }
+    fn linea_respaldo(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        out.extend_from_slice(siguiente_del_respaldo(&self.fb, &mut self.fb_pos)?);
+        Ok(())
     }
 
-    /// Lee las columnas de una linea tipada, actualiza el estado y devuelve
-    /// el texto exacto de la linea (con su LF si lo tenia). El orden de
+    /// Lee las columnas de una linea tipada, actualiza el estado y pone en
+    /// `out` el texto exacto de la linea (con su LF si lo tenia). El orden de
     /// lectura es el mismo que el de emitir_tipada: canal, lf, ingest,
     /// conn/shard/generacion, seq, mono, utc y la carga con el orden
     /// obligatorio de TGLL2_MEDICION_r3.md.
-    fn decodificar_tipada(&mut self) -> io::Result<Vec<u8>> {
+    fn decodificar_tipada(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         // canal: arbol de 8 bits con los 3 contextos de model.rs.
         let ctx_canal = [
             self.est.prev_ch as usize,
@@ -2500,16 +2874,17 @@ impl<'a> BloqueDec<'a> {
         let tid = tipo_de_stream(&self.tabla[ch as usize].nombre)
             .ok_or_else(|| corrupto("stream de la tabla sin tipo conocido"))?
             as usize;
-        let tiene_lf = self.modelos.f_d("lf", &[0], &mut self.rc)?;
+        let tiene_lf = self.modelos.f_d(c!("lf"), &[0], &mut self.rc)?;
 
         let m = &mut self.modelos;
         let rc = &mut self.rc;
         let est = &mut self.est;
         let sim = self.tabla[ch as usize].simbolo.as_str();
-        let ing = if m.f_d("ingest+1", &[0], rc)? {
+        let ing = if m.f_d(c!("ingest+1"), &[0], rc)? {
             est.prev_ing.wrapping_add(1)
         } else {
-            est.prev_ing.wrapping_add(m.s_d("ingest_d", &[0], 1, rc)?)
+            est.prev_ing
+                .wrapping_add(m.s_d(c!("ingest_d"), &[0], 1, rc)?)
         };
         est.prev_ing = ing;
         let conn;
@@ -2517,31 +2892,31 @@ impl<'a> BloqueDec<'a> {
         let generacion;
         {
             let s = &mut est.canales[ch as usize];
-            conn = if m.f_d("conn=", &[tid], rc)? {
+            conn = if m.f_d(c!("conn="), &[tid], rc)? {
                 s.conn
             } else {
-                m.u_d("conn_v", &[0], 1, rc)? as i64
+                m.u_d(c!("conn_v"), &[0], 1, rc)? as i64
             };
             s.conn = conn;
-            shard = if m.f_d("shard=", &[tid], rc)? {
+            shard = if m.f_d(c!("shard="), &[tid], rc)? {
                 s.shard
             } else {
-                m.u_d("shard_v", &[0], 1, rc)? as i64
+                m.u_d(c!("shard_v"), &[0], 1, rc)? as i64
             };
             s.shard = shard;
-            generacion = if m.f_d("gen=", &[tid], rc)? {
+            generacion = if m.f_d(c!("gen="), &[tid], rc)? {
                 s.generacion
             } else {
-                let v = m.u_d("gen_v", &[0], 1, rc)?;
+                let v = m.u_d(c!("gen_v"), &[0], 1, rc)?;
                 if v == 0 { None } else { Some((v - 1) as i64) }
             };
             s.generacion = generacion;
         }
         let ps = est.conn_seq.get(&conn).copied().unwrap_or(SEQ_NUEVA);
-        let seq = if m.f_d("seq+1", &[0], rc)? {
+        let seq = if m.f_d(c!("seq+1"), &[0], rc)? {
             ps.wrapping_add(1)
         } else {
-            ps.wrapping_add(m.s_d("seq_d", &[0], 1, rc)?)
+            ps.wrapping_add(m.s_d(c!("seq_d"), &[0], 1, rc)?)
         };
         est.conn_seq.insert(conn, seq);
         let m100;
@@ -2557,7 +2932,7 @@ impl<'a> BloqueDec<'a> {
                 (k0 * 8 + est.prev_tid as usize) * 16 + est.prev_sz,
                 k0 * 64 + bl(est.prev_mono.wrapping_sub(cmono)),
             ];
-            let dmono = m.s_d("mono_d", &ctx_mono, k0, rc)?;
+            let dmono = m.s_d(c!("mono_d"), &ctx_mono, k0, rc)?;
             est.prev_dm = dmono;
             m100 = est.prev_mono.wrapping_add(dmono);
             est.prev_mono = m100;
@@ -2565,7 +2940,7 @@ impl<'a> BloqueDec<'a> {
         }
         let mono = m100.wrapping_mul(MONO_PASO);
         let pred = mono.wrapping_add(est.off).div_euclid(NS_POR_MS);
-        let utc = pred.wrapping_add(m.s_d("utc_r", &[0], 1, rc)?);
+        let utc = pred.wrapping_add(m.s_d(c!("utc_r"), &[0], 1, rc)?);
         if utc != pred {
             est.off = utc
                 .wrapping_mul(NS_POR_MS)
@@ -2600,11 +2975,11 @@ impl<'a> BloqueDec<'a> {
             shard,
             datos,
         };
-        let mut l = reconstruir_linea(&self.tabla[ch as usize], &lt);
+        escribir_linea(&self.tabla[ch as usize], &lt, out);
         if tiene_lf {
-            l.push(b'\n');
+            out.push(b'\n');
         }
-        Ok(l)
+        Ok(())
     }
 }
 
@@ -2639,10 +3014,10 @@ fn decodificar_bt(
     // T y E-T antes que u.
     let t = utc
         .wrapping_sub(s_lat)
-        .wrapping_add(m.s_d("bt_T", &[0, ch as usize], 1, rc)?);
-    let e = t.wrapping_add(m.s_d("bt_ET", &[0], 1, rc)?);
+        .wrapping_add(m.s_d(c!("bt_T"), &[0, ch as usize], 1, rc)?);
+    let e = t.wrapping_add(m.s_d(c!("bt_ET"), &[0], 1, rc)?);
     let u = cu.wrapping_add(m.s_d(
-        "bt_u",
+        c!("bt_u"),
         &[
             0,
             ch as usize,
@@ -2659,25 +3034,25 @@ fn decodificar_bt(
         est.gmax_mono = m100;
     }
     // precio de compra y diferencial.
-    let dbp = m.s_d("bt_b", &[0, ch as usize], 1, rc)?;
+    let dbp = m.s_d(c!("bt_b"), &[0, ch as usize], 1, rc)?;
     let b = s_b.wrapping_add(dbp);
     let dbp0 = (dbp == 0) as usize;
-    let spr = s_spr.wrapping_add(m.s_d("bt_spr", &[dbp0, ch as usize * 2 + dbp0], 1, rc)?);
+    let spr = s_spr.wrapping_add(m.s_d(c!("bt_spr"), &[dbp0, ch as usize * 2 + dbp0], 1, rc)?);
     let a = b.wrapping_add(spr);
     // banderas del libro: el libro de depth del mismo simbolo, con los b y a
     // recien decodificados.
     let bkb = est
         .sym_dch
         .get(simbolo)
-        .and_then(|&dc| est.canales[dc as usize].bids.get(&b).copied());
+        .and_then(|&dc| est.canales[dc as usize].bids.cantidad(b));
     let bka = est
         .sym_dch
         .get(simbolo)
-        .and_then(|&dc| est.canales[dc as usize].asks.get(&a).copied());
+        .and_then(|&dc| est.canales[dc as usize].asks.cantidad(a));
     let mut hitb = false;
     if let Some(q0) = bkb {
         if !(dbp == 0 && q0 == s_bq) {
-            hitb = m.f_d("bt_Bbk", &[dbp0, ch as usize * 2 + dbp0], rc)?;
+            hitb = m.f_d(c!("bt_Bbk"), &[dbp0, ch as usize * 2 + dbp0], rc)?;
         }
     }
     let samea = a == s_b.wrapping_add(s_spr);
@@ -2685,7 +3060,7 @@ fn decodificar_bt(
     let mut hita = false;
     if let Some(q0) = bka {
         if !(samea && q0 == s_aq) {
-            hita = m.f_d("bt_Abk", &[samea_u, ch as usize * 2 + samea_u], rc)?;
+            hita = m.f_d(c!("bt_Abk"), &[samea_u, ch as usize * 2 + samea_u], rc)?;
         }
     }
     // cantidades.
@@ -2696,7 +3071,7 @@ fn decodificar_bt(
         d_b = 0;
     } else if dbp == 0 {
         let d = m.s_d(
-            "bt_B_same",
+            c!("bt_B_same"),
             &[bl(s_bq), bl(s_bq) * 64 + bl(s_dbq), ch as usize],
             1,
             rc,
@@ -2704,7 +3079,7 @@ fn decodificar_bt(
         bq = s_bq.wrapping_add(d);
         d_b = d;
     } else {
-        bq = m.u_d("bt_B_new", &[bl(s_bq), ch as usize], 1, rc)? as i64;
+        bq = m.u_d(c!("bt_B_new"), &[bl(s_bq), ch as usize], 1, rc)? as i64;
         d_b = 0;
     }
     let aq;
@@ -2714,7 +3089,7 @@ fn decodificar_bt(
         d_a = 0;
     } else if samea {
         let d = m.s_d(
-            "bt_A_same",
+            c!("bt_A_same"),
             &[bl(s_aq), bl(s_aq) * 64 + bl(s_daq), ch as usize],
             1,
             rc,
@@ -2722,7 +3097,7 @@ fn decodificar_bt(
         aq = s_aq.wrapping_add(d);
         d_a = d;
     } else {
-        aq = m.u_d("bt_A_new", &[bl(s_aq), ch as usize], 1, rc)? as i64;
+        aq = m.u_d(c!("bt_A_new"), &[bl(s_aq), ch as usize], 1, rc)? as i64;
         d_a = 0;
     }
     {
@@ -2737,7 +3112,7 @@ fn decodificar_bt(
         s.t = t;
         s.lat = utc.wrapping_sub(t);
     }
-    est.bt_top.insert(simbolo.to_string(), (b, bq, a, aq));
+    apunta(&mut est.bt_top, simbolo, (b, bq, a, aq));
     Ok(Datos::BookTicker {
         u,
         b,
@@ -2763,27 +3138,27 @@ fn decodificar_depth(
     utc: i64,
     m100: i64,
 ) -> io::Result<Datos> {
-    est.sym_dch.insert(simbolo.to_string(), ch);
+    apunta(&mut est.sym_dch, simbolo, ch);
     let (s_u, s_t, s_lat) = {
         let s = &est.canales[ch as usize];
         (s.u, s.t, s.lat)
     };
-    let pu = if m.f_d("d_pu=", &[0], rc)? {
+    let pu = if m.f_d(c!("d_pu="), &[0], rc)? {
         s_u
     } else {
-        s_u.wrapping_add(m.s_d("d_pu_v", &[0], 1, rc)?)
+        s_u.wrapping_add(m.s_d(c!("d_pu_v"), &[0], 1, rc)?)
     };
     // T y E-T antes que U y u (orden obligatorio).
     let t = utc
         .wrapping_sub(s_lat)
-        .wrapping_add(m.s_d("d_T", &[0, ch as usize], 1, rc)?);
-    let e = t.wrapping_add(m.s_d("d_ET", &[0], 1, rc)?);
+        .wrapping_add(m.s_d(c!("d_T"), &[0, ch as usize], 1, rc)?);
+    let e = t.wrapping_add(m.s_d(c!("d_ET"), &[0], 1, rc)?);
     let dtl = bl(t.wrapping_sub(s_t));
     let uu = pu
         .wrapping_add(1)
-        .wrapping_add(m.s_d("d_U", &[0, ch as usize, dtl], 1, rc)?);
+        .wrapping_add(m.s_d(c!("d_U"), &[0, ch as usize, dtl], 1, rc)?);
     let u = est.gmax_u.wrapping_add(m.s_d(
-        "d_u",
+        c!("d_u"),
         &[
             0,
             ch as usize,
@@ -2809,7 +3184,7 @@ fn decodificar_depth(
         let s = &mut est.canales[ch as usize];
         let pn = s.mp[4 + si as usize];
         let n = m.u_d(
-            "d_n",
+            c!("d_n"),
             &[
                 si as usize,
                 ch as usize * 2 + si as usize,
@@ -2821,31 +3196,36 @@ fn decodificar_depth(
         s.mp[4 + si as usize] = n as i64;
         let libro = if si == 0 { &mut s.bids } else { &mut s.asks };
         let top = if si == 0 {
-            libro.keys().next_back().copied().unwrap_or(0)
+            libro.ultimo().unwrap_or(0)
         } else {
-            libro.keys().next().copied().unwrap_or(0)
+            libro.primero().unwrap_or(0)
         };
         let mut previo: Option<i64> = None;
         let mut prg = 0usize;
         let mut lastq = 0i64;
         for i in 0..n {
             let k8 = si as usize * 4 + i.min(NIVEL_CTX);
-            let existe = m.f_d("d_ex", &[k8, ch as usize * 8 + k8], rc)?;
+            let existe = m.f_d(c!("d_ex"), &[k8, ch as usize * 8 + k8], rc)?;
             let pp = match previo {
                 None => {
                     if existe {
-                        let r =
-                            m.s_d("d_r0", &[si as usize, ch as usize * 2 + si as usize], 1, rc)?;
-                        clave_desde_cima(libro, top, r)
+                        let r = m.s_d(
+                            c!("d_r0"),
+                            &[si as usize, ch as usize * 2 + si as usize],
+                            1,
+                            rc,
+                        )?;
+                        libro
+                            .desde(top, r)
                             .ok_or_else(|| corrupto("d_r0 apunta fuera del libro"))?
                     } else {
-                        top.wrapping_add(m.s_d("d_p0", &[si as usize], 1, rc)?)
+                        top.wrapping_add(m.s_d(c!("d_p0"), &[si as usize], 1, rc)?)
                     }
                 }
                 Some(q) => {
                     if existe {
                         let rr = m.u_d(
-                            "d_rg",
+                            c!("d_rg"),
                             &[
                                 k8,
                                 ch as usize * 8 + k8,
@@ -2857,10 +3237,11 @@ fn decodificar_depth(
                             rc,
                         )?;
                         prg = bl(rr as i64);
-                        clave_despues(libro, q, rr)
+                        libro
+                            .despues(q, rr)
                             .ok_or_else(|| corrupto("d_rg apunta fuera del libro"))?
                     } else {
-                        q.wrapping_add(m.u_d("d_pg", &[k8, ch as usize * 8 + k8], 1, rc)? as i64)
+                        q.wrapping_add(m.u_d(c!("d_pg"), &[k8, ch as usize * 8 + k8], 1, rc)? as i64)
                     }
                 }
             };
@@ -2870,7 +3251,7 @@ fn decodificar_depth(
             // codificador).
             let dist = (pp.wrapping_sub(top).unsigned_abs() as u64).min(DIST_MAX) as u32;
             let dctx = (64 - (dist + 1).leading_zeros()) as usize;
-            let viejo = libro.get(&pp).copied();
+            let viejo = libro.cantidad(pp);
             let btq = btop.and_then(|(bb, bbq, aa, aaq)| {
                 if si == 0 && bb == pp {
                     Some(bbq)
@@ -2883,7 +3264,7 @@ fn decodificar_depth(
             let qq = match viejo {
                 Some(old) => {
                     if m.f_d(
-                        "d_q0",
+                        c!("d_q0"),
                         &[
                             si as usize * 8 + dctx,
                             ch as usize * 16 + si as usize * 8 + dctx,
@@ -2894,11 +3275,11 @@ fn decodificar_depth(
                     } else {
                         match btq {
                             Some(bq0) => {
-                                if m.f_d("d_qbt=", &[si as usize], rc)? {
+                                if m.f_d(c!("d_qbt="), &[si as usize], rc)? {
                                     bq0
                                 } else {
                                     bq0.wrapping_add(m.s_d(
-                                        "d_qd_bt",
+                                        c!("d_qd_bt"),
                                         &[si as usize * 64 + bl(old)],
                                         1,
                                         rc,
@@ -2906,11 +3287,11 @@ fn decodificar_depth(
                                 }
                             }
                             None => {
-                                let p2 = s.prevq[si as usize].get(&pp).copied();
+                                let p2 = libro.antes(pp);
                                 let cx = (si as usize * 8 + dctx) * 64 + bl(old);
                                 let isrev = if p2.is_some() {
                                     m.f_d(
-                                        "d_rev",
+                                        c!("d_rev"),
                                         &[si as usize, ch as usize * 2 + si as usize, cx],
                                         rc,
                                     )?
@@ -2921,7 +3302,7 @@ fn decodificar_depth(
                                     p2.unwrap_or(old)
                                 } else {
                                     let d = m.s_d(
-                                        "d_qd",
+                                        c!("d_qd"),
                                         &[
                                             cx,
                                             ch as usize * 64 + bl(old),
@@ -2938,19 +3319,17 @@ fn decodificar_depth(
                     }
                 }
                 None => {
-                    if m.f_d("d_qn0", &[si as usize], rc)? {
+                    if m.f_d(c!("d_qn0"), &[si as usize], rc)? {
                         0
                     } else {
                         let nb = if si == 0 {
-                            libro.range(..pp).next_back().map(|x| *x.1)
+                            libro.debajo(pp)
                         } else {
-                            pp.checked_add(1)
-                                .and_then(|desde| libro.range(desde..).next())
-                                .map(|x| *x.1)
+                            libro.encima(pp)
                         }
                         .unwrap_or(lastq);
                         m.u_d(
-                            "d_qn",
+                            c!("d_qn"),
                             &[
                                 (si as usize * 8 + dctx) * 64 + bl(lastq),
                                 ch as usize * 64 + bl(nb),
@@ -2966,14 +3345,7 @@ fn decodificar_depth(
             if qq != 0 {
                 lastq = qq;
             }
-            if let Some(o) = viejo {
-                s.prevq[si as usize].insert(pp, o);
-            }
-            if qq == 0 {
-                libro.remove(&pp);
-            } else {
-                libro.insert(pp, qq);
-            }
+            libro.pon(pp, qq);
             niveles[si as usize].push(Nivel {
                 p: pp,
                 q: qq,
@@ -3006,14 +3378,14 @@ fn decodificar_agg(
     let a = s
         .agg
         .wrapping_add(1)
-        .wrapping_add(m.s_d("at_a", &[0], 1, rc)?);
+        .wrapping_add(m.s_d(c!("at_a"), &[0], 1, rc)?);
     s.agg = a;
     let f =
         s.l.wrapping_add(1)
-            .wrapping_add(m.s_d("at_f", &[0], 1, rc)?);
-    let l = f.wrapping_add(m.u_d("at_lf", &[0], 1, rc)? as i64);
+            .wrapping_add(m.s_d(c!("at_f"), &[0], 1, rc)?);
+    let l = f.wrapping_add(m.u_d(c!("at_lf"), &[0], 1, rc)? as i64);
     s.l = l;
-    let mm = m.f_d("at_m", &[s.mp[0] as usize], rc)?;
+    let mm = m.f_d(c!("at_m"), &[s.mp[0] as usize], rc)?;
     s.mp[0] = mm as i64;
     let refp = match est.bt_top.get(simbolo) {
         Some(&(bb, _, aa, _)) => {
@@ -3025,24 +3397,24 @@ fn decodificar_agg(
         }
         None => s.mp[1],
     };
-    let p = refp.wrapping_add(m.s_d("at_p", &[0], 1, rc)?);
+    let p = refp.wrapping_add(m.s_d(c!("at_p"), &[0], 1, rc)?);
     s.mp[1] = p;
-    let q = m.u_d("at_q", &[0], 1, rc)? as i64;
+    let q = m.u_d(c!("at_q"), &[0], 1, rc)? as i64;
     let dp = dec_campo_d(&mut s.dec, "p", m, rc)?;
     let dq = dec_campo_d(&mut s.dec, "q", m, rc)?;
     // Espejo exacto de emitir_agg: la bandera, nq solo si difiere y SIEMPRE
     // los decimales de nq (el codificador los codifica en los dos casos).
-    let igual = m.f_d("at_nq=", &[0], rc)?;
+    let igual = m.f_d(c!("at_nq="), &[0], rc)?;
     let nq = if igual {
         q
     } else {
-        m.u_d("at_nq", &[0], 1, rc)? as i64
+        m.u_d(c!("at_nq"), &[0], 1, rc)? as i64
     };
     let dnq = dec_campo_d(&mut s.dec, "nq", m, rc)?;
-    let det = m.s_d("at_ET", &[0], 1, rc)?;
+    let det = m.s_d(c!("at_ET"), &[0], 1, rc)?;
     let t = utc
         .wrapping_sub(s.lat)
-        .wrapping_add(m.s_d("at_T", &[0], 1, rc)?);
+        .wrapping_add(m.s_d(c!("at_T"), &[0], 1, rc)?);
     let e = t.wrapping_add(det);
     s.lat = utc.wrapping_sub(t);
     Ok(Datos::Agg {
@@ -3071,20 +3443,20 @@ fn decodificar_mark(
     let s = &mut est.canales[ch as usize];
     let e =
         s.e.wrapping_add(1000)
-            .wrapping_add(m.s_d("mp_E", &[0], 1, rc)?);
+            .wrapping_add(m.s_d(c!("mp_E"), &[0], 1, rc)?);
     s.e = e;
     let mut v = [0i64; 5];
-    v[0] = s.mp[1].wrapping_add(m.s_d("mp_p", &[0], 1, rc)?);
-    v[1] = v[0].wrapping_add(m.s_d("mp_ap", &[0], 1, rc)?);
-    v[2] = v[0].wrapping_add(m.s_d("mp_P", &[0], 1, rc)?);
-    v[3] = v[0].wrapping_add(m.s_d("mp_i", &[0], 1, rc)?);
-    v[4] = s.mp[2].wrapping_add(m.s_d("mp_r", &[0], 1, rc)?);
+    v[0] = s.mp[1].wrapping_add(m.s_d(c!("mp_p"), &[0], 1, rc)?);
+    v[1] = v[0].wrapping_add(m.s_d(c!("mp_ap"), &[0], 1, rc)?);
+    v[2] = v[0].wrapping_add(m.s_d(c!("mp_P"), &[0], 1, rc)?);
+    v[3] = v[0].wrapping_add(m.s_d(c!("mp_i"), &[0], 1, rc)?);
+    v[4] = s.mp[2].wrapping_add(m.s_d(c!("mp_r"), &[0], 1, rc)?);
     s.mp[1] = v[0];
     s.mp[2] = v[4];
-    let t = if m.f_d("mp_T=", &[0], rc)? {
+    let t = if m.f_d(c!("mp_T="), &[0], rc)? {
         s.mp[3]
     } else {
-        e.wrapping_add(m.s_d("mp_Tv", &[0], 1, rc)?)
+        e.wrapping_add(m.s_d(c!("mp_Tv"), &[0], 1, rc)?)
     };
     s.mp[3] = t;
     let mut d = [0u8; 5];
@@ -3182,11 +3554,7 @@ fn leer_cabecera_bloque<R: Read>(
             return Err(corrupto("bandera canal nuevo inconsistente"));
         }
         vistos.insert(nombre.clone());
-        tabla.push(CanalTabla {
-            nombre,
-            simbolo,
-            ruta,
-        });
+        tabla.push(CanalTabla::nuevo(nombre, simbolo, ruta));
     }
     Ok(CabeceraBloque {
         n_lineas,
@@ -3204,6 +3572,7 @@ fn leer_cabecera_bloque<R: Read>(
 fn decodificar_bloque_en<R: Read>(
     rd: &mut R,
     pos: &mut u64,
+    modelo: u8,
     cab: CabeceraBloque,
     mut emitir: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<u64> {
@@ -3233,6 +3602,31 @@ fn decodificar_bloque_en<R: Read>(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd: {}", e)))?;
         dz.read_to_end(&mut fb)?;
     }
+    let mut texto = Vec::with_capacity(ENTREGA + 4096);
+    if modelo == MODELO_4 {
+        let mut lector = modelo4::Lector::nuevo(&arit, &tabla);
+        let (mut fb_pos, mut n_fb) = (0, 0);
+        for _ in 0..n_lineas {
+            match lector.linea(&tabla)? {
+                Some((ch, l, lf)) => {
+                    escribir_linea(&tabla[ch], &l, &mut texto);
+                    if lf {
+                        texto.push(b'\n');
+                    }
+                }
+                None => {
+                    n_fb += 1;
+                    texto.extend_from_slice(siguiente_del_respaldo(&fb, &mut fb_pos)?);
+                }
+            }
+            if texto.len() >= ENTREGA {
+                emitir(&texto)?;
+                texto.clear();
+            }
+        }
+        emitir(&texto)?;
+        return Ok(n_fb);
+    }
     let n_tabla = tabla.len();
     let mut bd = BloqueDec {
         modelos: Modelos::nueva(),
@@ -3248,9 +3642,13 @@ fn decodificar_bloque_en<R: Read>(
     // se usan en cualquier orden.
     bd.est.canales = (0..n_tabla).map(|_| CanalEstado::default()).collect();
     for _ in 0..n_lineas {
-        let linea = bd.linea()?;
-        emitir(&linea)?;
+        bd.linea(&mut texto)?;
+        if texto.len() >= ENTREGA {
+            emitir(&texto)?;
+            texto.clear();
+        }
     }
+    emitir(&texto)?;
     Ok(bd.n_fb)
 }
 
@@ -3261,15 +3659,18 @@ fn decodificar_bloque_en<R: Read>(
 /// nombra el bloque con su indice.
 fn decode_bloque(
     indice: usize,
+    modelo: u8,
     datos_del_bloque: &[u8],
     entrada: &EntradaBloque,
     vistos: &HashSet<String>,
 ) -> io::Result<BloqueJsonl> {
-    decodificar_un_bloque(datos_del_bloque, entrada, vistos).map_err(|e| error_de_bloque(indice, e))
+    decodificar_un_bloque(modelo, datos_del_bloque, entrada, vistos)
+        .map_err(|e| error_de_bloque(indice, e))
 }
 
 /// Cuerpo de decode_bloque, sin el indice en los errores.
 fn decodificar_un_bloque(
+    modelo: u8,
     datos_del_bloque: &[u8],
     entrada: &EntradaBloque,
     vistos: &HashSet<String>,
@@ -3280,8 +3681,8 @@ fn decodificar_un_bloque(
     let n_lineas = leer_u64(&mut rd, &mut pos)?;
     let cab = leer_cabecera_bloque(&mut rd, &mut pos, n_lineas, &mut vistos)?;
     let mut jsonl: Vec<u8> = Vec::new();
-    let n_fb = decodificar_bloque_en(&mut rd, &mut pos, cab, |linea| {
-        jsonl.extend_from_slice(linea);
+    let n_fb = decodificar_bloque_en(&mut rd, &mut pos, modelo, cab, |texto| {
+        jsonl.extend_from_slice(texto);
         Ok(())
     })?;
     if pos != datos_del_bloque.len() as u64 {
@@ -3298,7 +3699,22 @@ fn decodificar_un_bloque(
     })
 }
 
-/// Decodifica un archivo TGLL0002 modelo 3 y escribe el JSONL original.
+/// La cabecera del archivo: el magic y con que modelo esta escrito.
+fn leer_modelo<R: Read>(rd: &mut R, pos: &mut u64) -> io::Result<u8> {
+    let mut magic = [0u8; 8];
+    leer_exacto(rd, &mut magic, pos)?;
+    if &magic != MAGIC {
+        return Err(corrupto("cabecera TGLL0002 esperada"));
+    }
+    let mut vb = [0u8; 1];
+    leer_exacto(rd, &mut vb, pos)?;
+    match vb[0] {
+        m @ (MODELO_3 | MODELO_4) => Ok(m),
+        _ => Err(corrupto("version del modelo 3 o 4 esperada")),
+    }
+}
+
+/// Decodifica un archivo TGLL0002 modelo 3 o 4 y escribe el JSONL original.
 /// Verifica version, numero de bloques, tabla de bloques (offset, utc y
 /// SHA256 por bloque, con el numero del bloque que falle), lineas, bytes y
 /// SHA256 contra la cola: cualquier diferencia es error.
@@ -3310,16 +3726,7 @@ pub fn decode(input: impl Read, output: impl Write) -> io::Result<Report> {
 pub(super) fn decode_buffered(mut rd: impl BufRead, mut output: impl Write) -> io::Result<Report> {
     let mut sal = BufWriter::new(&mut output);
     let mut pos = 0u64;
-    let mut magic = [0u8; 8];
-    leer_exacto(&mut rd, &mut magic, &mut pos)?;
-    if &magic != MAGIC {
-        return Err(corrupto("cabecera TGLL0002 esperada"));
-    }
-    let mut vb = [0u8; 1];
-    leer_exacto(&mut rd, &mut vb, &mut pos)?;
-    if vb[0] != VERSION_MODELO {
-        return Err(corrupto("version del modelo 3 esperada"));
-    }
+    let modelo = leer_modelo(&mut rd, &mut pos)?;
     let mut sha = Sha256::new();
     let mut lineas = 0u64;
     let mut bytes = 0u64;
@@ -3342,14 +3749,14 @@ pub(super) fn decode_buffered(mut rd: impl BufRead, mut output: impl Write) -> i
         let cab = leer_cabecera_bloque(&mut rd, &mut pos, n_lineas_bloque, &mut vistos_streams)?;
         let (primer_utc, ultimo_utc) = (cab.primer_utc, cab.ultimo_utc);
         let mut sha_bloque = Sha256::new();
-        let n_fb_bloque = decodificar_bloque_en(&mut rd, &mut pos, cab, |linea| {
-            sal.write_all(linea)?;
-            sha.update(linea);
-            sha_bloque.update(linea);
-            lineas += 1;
-            bytes += linea.len() as u64;
+        let n_fb_bloque = decodificar_bloque_en(&mut rd, &mut pos, modelo, cab, |texto| {
+            sal.write_all(texto)?;
+            sha.update(texto);
+            sha_bloque.update(texto);
+            bytes += texto.len() as u64;
             Ok(())
         })?;
+        lineas += n_lineas_bloque;
         n_fb += n_fb_bloque;
         bloques_leidos += 1;
         tabla_leida.push((
@@ -3431,6 +3838,7 @@ struct TareaBloque {
 /// Resultado de recorrer el archivo sin decodificar: una tarea por bloque y
 /// los totales de la cola.
 struct Plan {
+    modelo: u8,
     bloques: Vec<TareaBloque>,
     lineas: u64,
     bytes: u64,
@@ -3444,16 +3852,7 @@ struct Plan {
 fn recorrer(datos: &[u8]) -> io::Result<Plan> {
     let mut rd = io::Cursor::new(datos);
     let mut pos = 0u64;
-    let mut magic = [0u8; 8];
-    leer_exacto(&mut rd, &mut magic, &mut pos)?;
-    if &magic != MAGIC {
-        return Err(corrupto("cabecera TGLL0002 esperada"));
-    }
-    let mut vb = [0u8; 1];
-    leer_exacto(&mut rd, &mut vb, &mut pos)?;
-    if vb[0] != VERSION_MODELO {
-        return Err(corrupto("version del modelo 3 esperada"));
-    }
+    let modelo = leer_modelo(&mut rd, &mut pos)?;
     let mut vistos: HashSet<String> = HashSet::new();
     let mut bloques: Vec<TareaBloque> = Vec::new();
     loop {
@@ -3510,6 +3909,7 @@ fn recorrer(datos: &[u8]) -> io::Result<Plan> {
         t.entrada.sha256 = hb;
     }
     Ok(Plan {
+        modelo,
         bloques,
         lineas,
         bytes,
@@ -3702,7 +4102,7 @@ pub fn decode_paralelo(
         let activos = hilos.min(n);
         thread::scope(|ambito| {
             for k in 0..activos {
-                let tareas = &plan.bloques;
+                let (modelo, tareas) = (plan.modelo, &plan.bloques);
                 let canal = &canal;
                 ambito.spawn(move || {
                     for (i, t) in tareas.iter().enumerate().skip(k).step_by(activos) {
@@ -3711,8 +4111,13 @@ pub fn decode_paralelo(
                         if !canal.esperar_plaza(i, max_bytes_en_vuelo).unwrap_or(false) {
                             break;
                         }
-                        let resultado =
-                            decode_bloque(i, &datos[t.inicio..t.fin], &t.entrada, &t.vistos);
+                        let resultado = decode_bloque(
+                            i,
+                            modelo,
+                            &datos[t.inicio..t.fin],
+                            &t.entrada,
+                            &t.vistos,
+                        );
                         if canal.entregar(i, resultado, max_bytes_en_vuelo).is_err() {
                             break;
                         }
@@ -3769,15 +4174,29 @@ mod pruebas {
     use std::io::Cursor;
 
     /// Id y vuelta exacta: codifica jsonl, decodifica y compara los bytes,
-    /// con el tamano de bloque que pida la prueba.
+    /// con el tamano de bloque que pida la prueba. Lo hace con los dos modelos,
+    /// que tienen que dar el mismo informe, y devuelve lo del 3.
     fn ida_y_vuelta(jsonl: &str, tamano_bloque: u64) -> (Vec<u8>, Report, Report) {
+        let hecho = MODELOS.map(|modelo| {
+            let mut comp = Vec::new();
+            let re =
+                encode_bloques(jsonl.as_bytes(), &mut comp, tamano_bloque, modelo).expect("encode");
+            let mut sal = Vec::new();
+            let rd = decode(Cursor::new(&comp[..]), &mut sal).expect("decode");
+            assert_eq!(sal, jsonl.as_bytes(), "difiere con el modelo {modelo}");
+            (comp, re, rd)
+        });
+        let [tres, cuatro] = hecho;
+        assert_eq!((&tres.1, &tres.2), (&cuatro.1, &cuatro.2));
+        tres
+    }
+
+    const MODELOS: [u8; 2] = [MODELO_3, MODELO_4];
+
+    fn comprime(jsonl: &str, tamano_bloque: u64, modelo: u8) -> Vec<u8> {
         let mut comp = Vec::new();
-        let re = encode_bloques(Cursor::new(jsonl.as_bytes()), &mut comp, tamano_bloque)
-            .expect("encode");
-        let mut sal = Vec::new();
-        let rd = decode(Cursor::new(&comp[..]), &mut sal).expect("decode");
-        assert_eq!(sal, jsonl.as_bytes(), "el JSONL decodificado difiere");
-        (comp, re, rd)
+        encode_bloques(jsonl.as_bytes(), &mut comp, tamano_bloque, modelo).expect("encode");
+        comp
     }
 
     /// Sobre alfabetico de 12 claves, como el capturador. El campo de
@@ -4411,66 +4830,81 @@ mod pruebas {
 
     #[test]
     fn byte_alterado_detectado() {
-        let base = lineas_basicas();
-        let mut jsonl = String::new();
-        for _ in 0..3 {
-            for l in &base {
-                jsonl.push_str(l);
-                jsonl.push('\n');
+        for modelo in MODELOS {
+            let base = lineas_basicas();
+            let mut jsonl = String::new();
+            for _ in 0..3 {
+                for l in &base {
+                    jsonl.push_str(l);
+                    jsonl.push('\n');
+                }
             }
+            let comp = comprime(&jsonl, 64, modelo);
+            // Control: el archivo intacto decodifica.
+            let mut sal = Vec::new();
+            assert!(decode(Cursor::new(&comp[..]), &mut sal).is_ok());
+            // Un byte del medio: cae dentro del flujo aritmetico del bloque.
+            // Arreglo A3 del consejo: variable local para el indice (E0502).
+            let mut malo = comp.clone();
+            let mitad = malo.len() / 2;
+            malo[mitad] ^= 0xFF;
+            let mut sal = Vec::new();
+            assert!(
+                decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+                "el byte del medio no se detecto"
+            );
+            // El ultimo byte: el SHA256 del ultimo bloque de la tabla de la cola.
+            let mut malo = comp.clone();
+            let n = malo.len();
+            malo[n - 1] ^= 0xFF;
+            let mut sal = Vec::new();
+            assert!(
+                decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+                "el byte final no se detecto"
+            );
+            // Un byte del magic de cabecera.
+            let mut malo = comp.clone();
+            malo[3] ^= 0xFF;
+            let mut sal = Vec::new();
+            assert!(
+                decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+                "el byte del magic no se detecto"
+            );
+            // Un byte de la version del modelo: rechazo de version.
+            let mut malo = comp.clone();
+            malo[8] ^= 0xFF;
+            let mut sal = Vec::new();
+            assert!(
+                decode(Cursor::new(&malo[..]), &mut sal).is_err(),
+                "la version alterada no se detecto"
+            );
         }
-        let mut comp = Vec::new();
-        encode_bloques(Cursor::new(jsonl.as_bytes()), &mut comp, 1 << 20).expect("encode");
-        // Control: el archivo intacto decodifica.
-        let mut sal = Vec::new();
-        assert!(decode(Cursor::new(&comp[..]), &mut sal).is_ok());
-        // Un byte del medio: cae dentro del flujo aritmetico del bloque.
-        // Arreglo A3 del consejo: variable local para el indice (E0502).
-        let mut malo = comp.clone();
-        let mitad = malo.len() / 2;
-        malo[mitad] ^= 0xFF;
-        let mut sal = Vec::new();
-        assert!(
-            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
-            "el byte del medio no se detecto"
-        );
-        // El ultimo byte: el SHA256 del ultimo bloque de la tabla de la cola.
-        let mut malo = comp.clone();
-        let n = malo.len();
-        malo[n - 1] ^= 0xFF;
-        let mut sal = Vec::new();
-        assert!(
-            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
-            "el byte final no se detecto"
-        );
-        // Un byte del magic de cabecera.
-        let mut malo = comp.clone();
-        malo[3] ^= 0xFF;
-        let mut sal = Vec::new();
-        assert!(
-            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
-            "el byte del magic no se detecto"
-        );
-        // Un byte de la version del modelo: rechazo de version.
-        let mut malo = comp.clone();
-        malo[8] ^= 0xFF;
-        let mut sal = Vec::new();
-        assert!(
-            decode(Cursor::new(&malo[..]), &mut sal).is_err(),
-            "la version alterada no se detecto"
-        );
     }
 
     #[test]
     fn entrada_vacia() {
-        let mut comp = Vec::new();
-        let re = encode_bloques(Cursor::new(b""), &mut comp, 1 << 20).expect("encode vacio");
-        let mut sal = Vec::new();
-        let rd = decode(Cursor::new(&comp[..]), &mut sal).expect("decode vacio");
-        assert!(sal.is_empty());
-        assert_eq!(re, rd);
-        let h = Sha256::new();
-        assert_eq!(rd.raw_sha256, hex(&h.finalize()));
+        for modelo in MODELOS {
+            let mut comp = Vec::new();
+            let re = encode_bloques(Cursor::new(b""), &mut comp, 64, modelo).expect("encode vacio");
+            let mut sal = Vec::new();
+            let rd = decode(Cursor::new(&comp[..]), &mut sal).expect("decode vacio");
+            assert!(sal.is_empty());
+            assert_eq!(re, rd);
+            let h = Sha256::new();
+            assert_eq!(rd.raw_sha256, hex(&h.finalize()));
+        }
+    }
+
+    #[test]
+    fn decimales_de_cualquier_largo() {
+        let largo = format!("-0.{}1", "0".repeat(90));
+        for s in ["0", "-1", "12.340", "9223372036854775807", &largo] {
+            let (v, d) = dec(s).expect(s);
+            assert_eq!(de_antes::fmt_dec(v, d), s);
+            let mut otra = Vec::new();
+            (v, d).poner(&mut otra);
+            assert_eq!(otra, s.as_bytes());
+        }
     }
 
     /// Valores exactos de squash_i copiados de cm_entero.rs (la interpolacion
@@ -4492,36 +4926,37 @@ mod pruebas {
     /// el fallo solo puede venir de la comprobacion por bloque.
     #[test]
     fn sha_por_bloque_alterado_detecta_el_bloque() {
-        let base = lineas_basicas();
-        let mut jsonl = String::new();
-        for l in &base {
-            jsonl.push_str(l);
-            jsonl.push('\n');
+        for modelo in MODELOS {
+            let base = lineas_basicas();
+            let mut jsonl = String::new();
+            for l in &base {
+                jsonl.push_str(l);
+                jsonl.push('\n');
+            }
+            let comp = comprime(&jsonl, 3, modelo);
+            assert_eq!(bloques_del_archivo(&comp), 3);
+            // Cola: magic(8) + n_bloques(4) + lineas(8) + bytes(8) + SHA total(32)
+            // y por bloque offset(8) + primer(8) + ultimo(8) + SHA(32).
+            let pos_cola = comp
+                .windows(8)
+                .rposition(|w| w == MAGIC_COLA.as_slice())
+                .expect("magic de cola");
+            let entrada_b1 = pos_cola + 8 + 4 + 8 + 8 + 32 + (8 + 8 + 8 + 32);
+            let mut malo = comp.clone();
+            let i = entrada_b1 + 24 + 5; // un byte del SHA del bloque 1
+            malo[i] ^= 0xFF;
+            let mut sal = Vec::new();
+            let err =
+                decode(Cursor::new(&malo[..]), &mut sal).expect_err("el SHA alterado debe fallar");
+            assert!(
+                err.to_string().contains("bloque 1"),
+                "el error debe nombrar el bloque: {}",
+                err
+            );
+            // Control: el archivo intacto decodifica.
+            let mut sal2 = Vec::new();
+            assert!(decode(Cursor::new(&comp[..]), &mut sal2).is_ok());
         }
-        let mut comp = Vec::new();
-        encode_bloques(Cursor::new(jsonl.as_bytes()), &mut comp, 3).expect("encode");
-        assert_eq!(bloques_del_archivo(&comp), 3);
-        // Cola: magic(8) + n_bloques(4) + lineas(8) + bytes(8) + SHA total(32)
-        // y por bloque offset(8) + primer(8) + ultimo(8) + SHA(32).
-        let pos_cola = comp
-            .windows(8)
-            .rposition(|w| w == MAGIC_COLA.as_slice())
-            .expect("magic de cola");
-        let entrada_b1 = pos_cola + 8 + 4 + 8 + 8 + 32 + (8 + 8 + 8 + 32);
-        let mut malo = comp.clone();
-        let i = entrada_b1 + 24 + 5; // un byte del SHA del bloque 1
-        malo[i] ^= 0xFF;
-        let mut sal = Vec::new();
-        let err =
-            decode(Cursor::new(&malo[..]), &mut sal).expect_err("el SHA alterado debe fallar");
-        assert!(
-            err.to_string().contains("bloque 1"),
-            "el error debe nombrar el bloque: {}",
-            err
-        );
-        // Control: el archivo intacto decodifica.
-        let mut sal2 = Vec::new();
-        assert!(decode(Cursor::new(&comp[..]), &mut sal2).is_ok());
     }
 
     // ---------- Pruebas del decodificador paralelo ----------
@@ -4529,7 +4964,7 @@ mod pruebas {
     /// 45 lineas (las 9 basicas x 5) comprimidas en bloques de 3: 15 bloques.
     /// El formato en disco es el de siempre; solo cambia el tamano de bloque
     /// de la prueba (encode_bloques), igual que en las demas.
-    fn quince_bloques() -> (Vec<u8>, String) {
+    fn quince_bloques(modelo: u8) -> (Vec<u8>, String) {
         let base = lineas_basicas();
         let mut jsonl = String::new();
         for _ in 0..5 {
@@ -4538,8 +4973,7 @@ mod pruebas {
                 jsonl.push('\n');
             }
         }
-        let mut comp = Vec::new();
-        encode_bloques(Cursor::new(jsonl.as_bytes()), &mut comp, 3).expect("encode");
+        let comp = comprime(&jsonl, 3, modelo);
         assert_eq!(
             bloques_del_archivo(&comp),
             15,
@@ -4617,58 +5051,64 @@ mod pruebas {
 
     #[test]
     fn decode_paralelo_igual_a_decode_con_1_2_y_4_hilos() {
-        let (comp, jsonl) = quince_bloques();
-        for hilos in [1usize, 2, 4] {
-            paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
-        }
-        // 0 cuenta como 1; mas hilos que bloques no cambia nada; 3, 5, 15 y
-        // 16 ejercitan otros repartos (un hilo por bloque, y de sobra).
-        for hilos in [0usize, 3, 5, 15, 16, 64] {
-            paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
+        for modelo in MODELOS {
+            let (comp, jsonl) = quince_bloques(modelo);
+            for hilos in [1usize, 2, 4] {
+                paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
+            }
+            // 0 cuenta como 1; mas hilos que bloques no cambia nada; 3, 5, 15 y
+            // 16 ejercitan otros repartos (un hilo por bloque, y de sobra).
+            for hilos in [0usize, 3, 5, 15, 16, 64] {
+                paralelo_igual_a_decode(&comp, &jsonl, hilos, 1 << 20);
+            }
         }
     }
 
     #[test]
     fn decode_paralelo_tope_de_memoria_pequeno_no_cambia_el_resultado() {
-        let (comp, jsonl) = quince_bloques();
-        // Topes mas pequenos que un bloque, 0 inclusive: cada bloque espera
-        // a ser el siguiente en escribirse.
-        for hilos in [1usize, 2, 4, 8] {
-            for tope in [0usize, 1, 100] {
-                paralelo_igual_a_decode(&comp, &jsonl, hilos, tope);
+        for modelo in MODELOS {
+            let (comp, jsonl) = quince_bloques(modelo);
+            // Topes mas pequenos que un bloque, 0 inclusive: cada bloque espera
+            // a ser el siguiente en escribirse.
+            for hilos in [1usize, 2, 4, 8] {
+                for tope in [0usize, 1, 100] {
+                    paralelo_igual_a_decode(&comp, &jsonl, hilos, tope);
+                }
             }
+            // Tope de un bloque y medio: unos bloques esperan su plaza y otros no.
+            paralelo_igual_a_decode(&comp, &jsonl, 4, jsonl.len() / 10);
         }
-        // Tope de un bloque y medio: unos bloques esperan su plaza y otros no.
-        paralelo_igual_a_decode(&comp, &jsonl, 4, jsonl.len() / 10);
     }
 
     /// Un byte del flujo aritmetico del bloque 5 alterado: el recorrido de
     /// cabeceras pasa (solo toca las secciones) y el fallo es del bloque.
     #[test]
     fn decode_paralelo_bloque_corrupto_nombra_el_bloque() {
-        let (comp, jsonl) = quince_bloques();
-        let mut malo = comp.clone();
-        let (inicio, fin) = secciones_del_bloque_n(&malo, 5);
-        malo[inicio + (fin - inicio) / 2] ^= 0xFF;
-        for hilos in [1usize, 2, 4] {
-            let mut salida = Vec::new();
-            let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
-                .expect_err("el bloque corrupto debe fallar");
-            assert!(
-                err.to_string().contains("bloque 5"),
-                "el error debe nombrar el bloque: {err}"
-            );
-            // Los 5 bloques anteriores (15 lineas) se escribieron enteros y
-            // nada del bloque corrupto.
-            let esperado: String = jsonl.lines().take(15).map(|l| format!("{l}\n")).collect();
-            assert_eq!(
-                salida,
-                esperado.as_bytes(),
-                "lo escrito antes del bloque corrupto cambia con {hilos} hilos"
-            );
+        for modelo in MODELOS {
+            let (comp, jsonl) = quince_bloques(modelo);
+            let mut malo = comp.clone();
+            let (inicio, fin) = secciones_del_bloque_n(&malo, 5);
+            malo[inicio + (fin - inicio) / 2] ^= 0xFF;
+            for hilos in [1usize, 2, 4] {
+                let mut salida = Vec::new();
+                let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
+                    .expect_err("el bloque corrupto debe fallar");
+                assert!(
+                    err.to_string().contains("bloque 5"),
+                    "el error debe nombrar el bloque: {err}"
+                );
+                // Los 5 bloques anteriores (15 lineas) se escribieron enteros y
+                // nada del bloque corrupto.
+                let esperado: String = jsonl.lines().take(15).map(|l| format!("{l}\n")).collect();
+                assert_eq!(
+                    salida,
+                    esperado.as_bytes(),
+                    "lo escrito antes del bloque corrupto cambia con {hilos} hilos"
+                );
+            }
+            // Control: el archivo intacto decodifica.
+            paralelo_igual_a_decode(&comp, &jsonl, 4, 1 << 20);
         }
-        // Control: el archivo intacto decodifica.
-        paralelo_igual_a_decode(&comp, &jsonl, 4, 1 << 20);
     }
 
     /// El SHA GUARDADO del bloque 1 alterado en la cola: el contenido
@@ -4676,77 +5116,406 @@ mod pruebas {
     /// SHA256 de cada bloque contra la tabla.
     #[test]
     fn decode_paralelo_sha_de_bloque_alterado_nombra_el_bloque() {
-        let (comp, jsonl) = quince_bloques();
-        let mut malo = comp.clone();
-        let i = entrada_de_tabla(&malo, 1) + 24 + 5;
-        malo[i] ^= 0xFF;
-        for hilos in [1usize, 2, 4] {
-            let mut salida = Vec::new();
-            let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
-                .expect_err("el SHA alterado debe fallar");
-            assert!(
-                err.to_string().contains("bloque 1"),
-                "el error debe nombrar el bloque: {err}"
-            );
-            // Solo el bloque 0 (3 lineas) llega a escribirse.
-            let esperado: String = jsonl.lines().take(3).map(|l| format!("{l}\n")).collect();
-            assert_eq!(salida, esperado.as_bytes());
+        for modelo in MODELOS {
+            let (comp, jsonl) = quince_bloques(modelo);
+            let mut malo = comp.clone();
+            let i = entrada_de_tabla(&malo, 1) + 24 + 5;
+            malo[i] ^= 0xFF;
+            for hilos in [1usize, 2, 4] {
+                let mut salida = Vec::new();
+                let err = decode_paralelo(&malo, hilos, 1 << 20, &mut salida)
+                    .expect_err("el SHA alterado debe fallar");
+                assert!(
+                    err.to_string().contains("bloque 1"),
+                    "el error debe nombrar el bloque: {err}"
+                );
+                // Solo el bloque 0 (3 lineas) llega a escribirse.
+                let esperado: String = jsonl.lines().take(3).map(|l| format!("{l}\n")).collect();
+                assert_eq!(salida, esperado.as_bytes());
+            }
         }
     }
 
     #[test]
     fn decode_paralelo_entrada_vacia_y_archivos_invalidos() {
-        // Vacio: nada escrito y el mismo informe que decode, con cualquier tope.
-        let mut vacio = Vec::new();
-        encode_bloques(Cursor::new(b""), &mut vacio, 1 << 20).expect("encode vacio");
-        let mut salida_serie = Vec::new();
-        let informe_serie =
-            decode(Cursor::new(&vacio[..]), &mut salida_serie).expect("decode vacio");
-        assert_eq!(informe_serie.lines, 0);
-        for hilos in [1usize, 4] {
-            let mut salida = Vec::new();
-            let informe =
-                decode_paralelo(&vacio, hilos, 0, &mut salida).expect("decode_paralelo vacio");
-            assert!(salida.is_empty());
-            assert_eq!(informe, informe_serie);
-        }
-        // Invalidos: menos que la cabecera, magic y version equivocados,
-        // archivo cortado en la cabecera del bloque 0, cola con otro numero
-        // de bloques y desplazamiento alterado del bloque 2. Error, sin panico.
-        let (bueno, _) = quince_bloques();
-        let mut casos: Vec<Vec<u8>> = vec![b"TGLL".to_vec(), bueno[..30].to_vec()];
-        let mut m = bueno.clone();
-        m[3] ^= 0xFF;
-        casos.push(m);
-        let mut m = bueno.clone();
-        m[8] ^= 0xFF;
-        casos.push(m);
-        let mut m = bueno.clone();
-        let i = pos_de_cola(&m) + 8;
-        m[i] ^= 0x01;
-        casos.push(m);
-        let mut m = bueno.clone();
-        let i = entrada_de_tabla(&m, 2);
-        m[i] ^= 0x01;
-        casos.push(m);
-        for caso in &casos {
+        for modelo in MODELOS {
+            // Vacio: nada escrito y el mismo informe que decode, con cualquier tope.
+            let mut vacio = Vec::new();
+            encode_bloques(Cursor::new(b""), &mut vacio, 64, modelo).expect("encode vacio");
+            let mut salida_serie = Vec::new();
+            let informe_serie =
+                decode(Cursor::new(&vacio[..]), &mut salida_serie).expect("decode vacio");
+            assert_eq!(informe_serie.lines, 0);
             for hilos in [1usize, 4] {
                 let mut salida = Vec::new();
-                assert!(
-                    decode_paralelo(caso, hilos, 1 << 20, &mut salida).is_err(),
-                    "el archivo invalido no se rechazo con {hilos} hilos"
-                );
+                let informe =
+                    decode_paralelo(&vacio, hilos, 0, &mut salida).expect("decode_paralelo vacio");
+                assert!(salida.is_empty());
+                assert_eq!(informe, informe_serie);
             }
+            // Invalidos: menos que la cabecera, magic y version equivocados,
+            // archivo cortado en la cabecera del bloque 0, cola con otro numero
+            // de bloques y desplazamiento alterado del bloque 2. Error, sin panico.
+            let (bueno, _) = quince_bloques(modelo);
+            let mut casos: Vec<Vec<u8>> = vec![b"TGLL".to_vec(), bueno[..30].to_vec()];
+            let mut m = bueno.clone();
+            m[3] ^= 0xFF;
+            casos.push(m);
+            let mut m = bueno.clone();
+            m[8] ^= 0xFF;
+            casos.push(m);
+            let mut m = bueno.clone();
+            let i = pos_de_cola(&m) + 8;
+            m[i] ^= 0x01;
+            casos.push(m);
+            let mut m = bueno.clone();
+            let i = entrada_de_tabla(&m, 2);
+            m[i] ^= 0x01;
+            casos.push(m);
+            for caso in &casos {
+                for hilos in [1usize, 4] {
+                    let mut salida = Vec::new();
+                    assert!(
+                        decode_paralelo(caso, hilos, 1 << 20, &mut salida).is_err(),
+                        "el archivo invalido no se rechazo con {hilos} hilos"
+                    );
+                }
+            }
+            // El desplazamiento alterado del bloque 2 lo nombra.
+            let mut m = bueno.clone();
+            let i = entrada_de_tabla(&m, 2);
+            m[i] ^= 0x01;
+            let err = decode_paralelo(&m, 4, 1 << 20, &mut io::sink())
+                .expect_err("el desplazamiento alterado debe fallar");
+            assert!(
+                err.to_string().contains("bloque 2"),
+                "el error debe nombrar el bloque: {err}"
+            );
         }
-        // El desplazamiento alterado del bloque 2 lo nombra.
-        let mut m = bueno.clone();
-        let i = entrada_de_tabla(&m, 2);
-        m[i] ^= 0x01;
-        let err = decode_paralelo(&m, 4, 1 << 20, &mut io::sink())
-            .expect_err("el desplazamiento alterado debe fallar");
-        assert!(
-            err.to_string().contains("bloque 2"),
-            "el error debe nombrar el bloque: {err}"
-        );
+    }
+
+    /// Como se escribia cada linea antes de hacerlo de una vez: primero la
+    /// carga, y luego la carga entera escapada letra a letra.
+    mod de_antes {
+        use super::super::{CanalTabla, Datos, LineaTipada, cad_json};
+
+        /// Inversa exacta de dec para reescribir el numero decimal.
+        pub fn fmt_dec(v: i64, d: u8) -> String {
+            let d = usize::from(d);
+            let mut s = format!("{:0w$}", v.unsigned_abs(), w = d + 1);
+            if d > 0 {
+                s.insert(s.len() - d, '.');
+            }
+            if v < 0 {
+                s.insert(0, '-');
+            }
+            s
+        }
+
+        pub fn reconstruir_linea(can: &CanalTabla, l: &LineaTipada) -> Vec<u8> {
+            // carga util
+            let mut p = String::with_capacity(160);
+            p.push_str("{\"stream\":");
+            cad_json(&can.nombre, &mut p);
+            p.push_str(",\"data\":");
+            match &l.datos {
+                Datos::BookTicker {
+                    u,
+                    b,
+                    bq,
+                    a,
+                    aq,
+                    t,
+                    e,
+                    db,
+                    dbq,
+                    da,
+                    daq,
+                } => {
+                    p.push_str("{\"e\":\"bookTicker\",\"u\":");
+                    p.push_str(&u.to_string());
+                    p.push_str(",\"s\":");
+                    cad_json(&can.simbolo, &mut p);
+                    p.push_str(",\"ps\":");
+                    cad_json(&can.simbolo, &mut p);
+                    p.push_str(",\"b\":");
+                    cad_json(&fmt_dec(*b, *db), &mut p);
+                    p.push_str(",\"B\":");
+                    cad_json(&fmt_dec(*bq, *dbq), &mut p);
+                    p.push_str(",\"a\":");
+                    cad_json(&fmt_dec(*a, *da), &mut p);
+                    p.push_str(",\"A\":");
+                    cad_json(&fmt_dec(*aq, *daq), &mut p);
+                    p.push_str(",\"T\":");
+                    p.push_str(&t.to_string());
+                    p.push_str(",\"E\":");
+                    p.push_str(&e.to_string());
+                    p.push_str(",\"st\":1}");
+                }
+                Datos::Depth {
+                    e,
+                    t,
+                    uu,
+                    u,
+                    pu,
+                    niveles,
+                } => {
+                    p.push_str("{\"e\":\"depthUpdate\",\"E\":");
+                    p.push_str(&e.to_string());
+                    p.push_str(",\"T\":");
+                    p.push_str(&t.to_string());
+                    p.push_str(",\"s\":");
+                    cad_json(&can.simbolo, &mut p);
+                    p.push_str(",\"ps\":");
+                    cad_json(&can.simbolo, &mut p);
+                    p.push_str(",\"U\":");
+                    p.push_str(&uu.to_string());
+                    p.push_str(",\"u\":");
+                    p.push_str(&u.to_string());
+                    p.push_str(",\"pu\":");
+                    p.push_str(&pu.to_string());
+                    for (k, lv) in ["b", "a"].iter().zip(niveles.iter()) {
+                        p.push_str(",\"");
+                        p.push_str(k);
+                        p.push_str("\":[");
+                        for (i, nv) in lv.iter().enumerate() {
+                            if i > 0 {
+                                p.push(',');
+                            }
+                            p.push('[');
+                            cad_json(&fmt_dec(nv.p, nv.dp), &mut p);
+                            p.push(',');
+                            cad_json(&fmt_dec(nv.q, nv.dq), &mut p);
+                            p.push(']');
+                        }
+                        p.push(']');
+                    }
+                    p.push_str(",\"st\":1}");
+                }
+                Datos::Agg {
+                    e,
+                    a,
+                    p: pp,
+                    q,
+                    nq,
+                    f,
+                    l,
+                    t,
+                    m,
+                    dp,
+                    dq,
+                    dnq,
+                } => {
+                    p.push_str("{\"e\":\"aggTrade\",\"E\":");
+                    p.push_str(&e.to_string());
+                    p.push_str(",\"a\":");
+                    p.push_str(&a.to_string());
+                    p.push_str(",\"s\":");
+                    cad_json(&can.simbolo, &mut p);
+                    p.push_str(",\"p\":");
+                    cad_json(&fmt_dec(*pp, *dp), &mut p);
+                    p.push_str(",\"q\":");
+                    cad_json(&fmt_dec(*q, *dq), &mut p);
+                    p.push_str(",\"nq\":");
+                    cad_json(&fmt_dec(*nq, *dnq), &mut p);
+                    p.push_str(",\"f\":");
+                    p.push_str(&f.to_string());
+                    p.push_str(",\"l\":");
+                    p.push_str(&l.to_string());
+                    p.push_str(",\"T\":");
+                    p.push_str(&t.to_string());
+                    p.push_str(",\"m\":");
+                    p.push_str(if *m { "true" } else { "false" });
+                    p.push_str(",\"st\":1}");
+                }
+                Datos::Mark { e, t, v, d } => {
+                    p.push_str("{\"e\":\"markPriceUpdate\",\"E\":");
+                    p.push_str(&e.to_string());
+                    p.push_str(",\"s\":");
+                    cad_json(&can.simbolo, &mut p);
+                    for ((nm, x), dx) in ["p", "ap", "P", "i", "r"]
+                        .iter()
+                        .zip(v.iter())
+                        .zip(d.iter())
+                    {
+                        p.push_str(",\"");
+                        p.push_str(nm);
+                        p.push_str("\":");
+                        cad_json(&fmt_dec(*x, *dx), &mut p);
+                    }
+                    p.push_str(",\"T\":");
+                    p.push_str(&t.to_string());
+                    p.push_str(",\"st\":1}");
+                }
+            }
+            p.push('}');
+            // envoltorio alfabetico de 12 claves, como el laboratorio
+            let mut s = String::with_capacity(p.len() + 192);
+            s.push_str("{\"connection\":");
+            s.push_str(&l.conn.to_string());
+            s.push_str(",\"depth_generation\":");
+            s.push_str(&match l.generacion {
+                Some(g) => g.to_string(),
+                None => "null".to_string(),
+            });
+            s.push_str(",\"ingest_seq\":");
+            s.push_str(&l.ing.to_string());
+            s.push_str(",\"kind\":\"frame\",\"payload\":");
+            cad_json(&p, &mut s);
+            s.push_str(",\"recv_mono_ns\":");
+            s.push_str(&l.mono.to_string());
+            s.push_str(",\"recv_utc_ms\":");
+            s.push_str(&l.utc.to_string());
+            s.push_str(",\"route\":");
+            cad_json(&can.ruta, &mut s);
+            s.push_str(",\"seq\":");
+            s.push_str(&l.seq.to_string());
+            s.push_str(",\"shard\":");
+            s.push_str(&l.shard.to_string());
+            s.push_str(",\"stream\":");
+            cad_json(&can.nombre, &mut s);
+            s.push_str(",\"symbol\":");
+            cad_json(&can.simbolo, &mut s);
+            s.push('}');
+            s.into_bytes()
+        }
+    }
+
+    /// Una linea cualquiera de cada tipo, con numeros de todos los tamanos.
+    fn linea_al_azar(tipo: usize, azar: &mut impl FnMut() -> u64) -> LineaTipada {
+        let mut n = || (azar() >> (azar() % 63 + 1)) as i64 * [1, -1][azar() as usize % 2];
+        let mut nivel = |p| Nivel {
+            p,
+            q: n(),
+            dp: (n() & 15) as u8,
+            dq: (n() & 7) as u8,
+        };
+        let datos = match tipo {
+            0 => {
+                let (b, a) = (nivel(5), nivel(-70));
+                Datos::BookTicker {
+                    u: b.q,
+                    b: a.q,
+                    bq: n(),
+                    a: n(),
+                    aq: n(),
+                    t: n(),
+                    e: n(),
+                    db: b.dp,
+                    dbq: b.dq,
+                    da: a.dp,
+                    daq: a.dq,
+                }
+            }
+            1 => Datos::Depth {
+                niveles: [vec![], vec![nivel(-3), nivel(0), nivel(1 << 40)]],
+                e: n(),
+                t: n(),
+                uu: n(),
+                u: n(),
+                pu: n(),
+            },
+            2 => {
+                let x = nivel(8);
+                Datos::Agg {
+                    e: n(),
+                    a: n(),
+                    p: x.p,
+                    q: x.q,
+                    nq: n(),
+                    f: n(),
+                    l: n(),
+                    t: n(),
+                    m: n() > 0,
+                    dp: x.dp,
+                    dq: x.dq,
+                    dnq: 0,
+                }
+            }
+            _ => Datos::Mark {
+                e: n(),
+                t: n(),
+                v: [n(), n(), 0, -1, i64::MIN],
+                d: [0, 1, 2, 30, 255],
+            },
+        };
+        LineaTipada {
+            stream: String::new(),
+            simbolo: String::new(),
+            ruta: String::new(),
+            conn: n(),
+            generacion: Some(n()).filter(|g| *g >= 0),
+            ing: n(),
+            mono: n() / 1000 * 100,
+            utc: n(),
+            seq: n(),
+            shard: n(),
+            datos,
+        }
+    }
+
+    const TIPOS: [&str; 4] = ["bookTicker", "depth", "aggTrade", "markPrice"];
+
+    #[test]
+    fn escribe_cada_linea_como_antes() {
+        let mut x = 7u64;
+        let mut azar = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            x ^ (x >> 29)
+        };
+        for i in 0..4000 {
+            let raro = ["btcusdt", "a\"b", "c\\d\n", "\u{1}ñ@é"][i / 4 % 4];
+            let canal = CanalTabla::nuevo(
+                format!("{raro}@{}", TIPOS[i % 4]),
+                raro.to_uppercase(),
+                raro.to_string(),
+            );
+            let l = linea_al_azar(i % 4, &mut azar);
+            let antes = String::from_utf8(de_antes::reconstruir_linea(&canal, &l)).unwrap();
+            let ahora = String::from_utf8(reconstruir_linea(&canal, &l)).unwrap();
+            assert_eq!(ahora, antes);
+        }
+    }
+
+    /// Lo que la plantilla da por bueno es lo mismo que entiende el JSON y
+    /// se vuelve a escribir igual, tambien con una letra cambiada.
+    #[test]
+    fn la_plantilla_dice_lo_mismo_que_el_json() {
+        let mut x = 11u64;
+        let mut azar = move || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            x ^ (x >> 29)
+        };
+        let (mut enteras, mut tocadas) = (0, 0);
+        for i in 0..6000 {
+            let tipo = i % 2;
+            let simbolo = "BTCUSDT".to_string();
+            let canal = CanalTabla::nuevo(
+                format!("btcusdt@{}", TIPOS[tipo]),
+                simbolo,
+                "public".to_string(),
+            );
+            let mut texto = reconstruir_linea(&canal, &linea_al_azar(tipo, &mut azar));
+            let mira = |texto: &[u8]| {
+                let l = por_plantilla(texto)?;
+                let del_json = tipar(texto).expect("el JSON tambien la entiende");
+                for l in [l, del_json] {
+                    let suyo =
+                        CanalTabla::nuevo(l.stream.clone(), l.simbolo.clone(), l.ruta.clone());
+                    assert_eq!(reconstruir_linea(&suyo, &l), texto);
+                }
+                Some(())
+            };
+            enteras += usize::from(mira(&texto).is_some());
+            let donde = azar() as usize % texto.len();
+            let letras = b"0123456789-.,:\"\\ab]";
+            texto[donde] = letras[azar() as usize % letras.len()];
+            tocadas += usize::from(mira(&texto).is_some());
+        }
+        assert!(enteras > 5000 && tocadas > 500, "{enteras} {tocadas}");
     }
 }

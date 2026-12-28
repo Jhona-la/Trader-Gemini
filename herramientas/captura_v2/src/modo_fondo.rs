@@ -112,6 +112,29 @@ where
     })
 }
 
+/// RAM que el sistema puede dar ahora mismo sin quitarsela a nadie, en bytes.
+/// `None` si no se sabe: entonces nadie espera por ella.
+#[cfg(windows)]
+pub fn ram_libre() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut estado = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // unsafe: Windows escribe en `estado`, que mide lo que dice dwLength.
+    (unsafe { GlobalMemoryStatusEx(&mut estado) } != 0).then_some(estado.ullAvailPhys)
+}
+
+#[cfg(not(windows))]
+pub fn ram_libre() -> Option<u64> {
+    let texto = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let linea = texto
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kb: u64 = linea.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kb << 10)
+}
+
 fn mascara_desde_texto(texto: &str) -> Option<u64> {
     let resto = texto.strip_prefix("0x")?;
     if resto.is_empty() {
@@ -408,6 +431,12 @@ pub fn mascara_ultimo_nucleo_fisico() -> Option<u64> {
 mod pruebas {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn la_ram_libre_se_sabe_y_es_de_este_mundo() {
+        let libre = ram_libre().expect("aqui se sabe");
+        assert!((1 << 20..1 << 44).contains(&libre), "{libre}");
+    }
 
     #[test]
     fn parsea_los_cuatro_argumentos() {

@@ -127,6 +127,8 @@ fn las_reglas_que_no_cuadran_no_arrancan() {
     assert!(con("barrido", salvo).contains("debug no es una ruta entera"));
     let une = json!({"donde": ["salidas"], "sin_tocar_d": 14});
     assert!(con("repetidos", une).contains("salidas no es una ruta entera"));
+    let une = json!({"donde": [entera("salidas")], "salvo": ["guardar"], "sin_tocar_d": 14});
+    assert!(con("repetidos", une).contains("guardar no es una ruta entera"));
     let mut sin_horas = regla("temporales", &entera("tmp"));
     sin_horas[0]["sin_tocar_h"] = Value::Null;
     assert!(con("barrido", sin_horas).contains("sin_tocar_h"));
@@ -172,10 +174,10 @@ fn dice_quien_crece_sin_contar_nada_dos_veces() {
         MIB,
         &[
             ("C:", 500 * GIB),
-            (r"C:\Users", 400 * GIB),
-            (r"C:\Users\j", 390 * GIB),
-            (r"C:\Users\j\cintas", 100 * GIB),
-            (r"C:\Users\j\estudios", 10 * GIB),
+            (r"C:\Datos", 400 * GIB),
+            (r"C:\Datos\lote", 390 * GIB),
+            (r"C:\Datos\lote\cintas", 100 * GIB),
+            (r"C:\Datos\lote\estudios", 10 * GIB),
             (r"C:\Windows", 40 * GIB),
         ],
     );
@@ -183,13 +185,13 @@ fn dice_quien_crece_sin_contar_nada_dos_veces() {
         MIB,
         &[
             ("C:", 530 * GIB),
-            (r"C:\Users", 433 * GIB),
-            (r"C:\Users\j", 423 * GIB),
-            (r"C:\Users\j\cintas", 104 * GIB),
-            (r"C:\Users\j\estudios", 30 * GIB),
-            (r"C:\Users\j\estudios\tmp", 7 * GIB),
-            (r"C:\Users\j\estudios\pred", 12 * GIB),
-            (r"C:\Users\j\otra", 9 * GIB),
+            (r"C:\Datos", 433 * GIB),
+            (r"C:\Datos\lote", 423 * GIB),
+            (r"C:\Datos\lote\cintas", 104 * GIB),
+            (r"C:\Datos\lote\estudios", 30 * GIB),
+            (r"C:\Datos\lote\estudios\tmp", 7 * GIB),
+            (r"C:\Datos\lote\estudios\pred", 12 * GIB),
+            (r"C:\Datos\lote\otra", 9 * GIB),
             (r"C:\Windows", 37 * GIB),
         ],
     );
@@ -197,11 +199,11 @@ fn dice_quien_crece_sin_contar_nada_dos_veces() {
     assert_eq!(
         rutas(&quien_crece(&antes, &ahora)),
         [
-            (r"C:\Users\j\estudios\pred", 11),
-            (r"C:\Users\j\otra", 8),
-            (r"C:\Users\j\estudios\tmp", 6),
-            (r"C:\Users\j\cintas", 4),
-            (r"C:\Users\j\estudios", 1),
+            (r"C:\Datos\lote\estudios\pred", 11),
+            (r"C:\Datos\lote\otra", 8),
+            (r"C:\Datos\lote\estudios\tmp", 6),
+            (r"C:\Datos\lote\cintas", 4),
+            (r"C:\Datos\lote\estudios", 1),
         ]
     );
     assert!(quien_crece(&ahora, &ahora).is_empty());
@@ -261,7 +263,7 @@ fn compara_con_el_mapa_del_5_de_diciembre() {
     let fila =
         |r: &str, a: u64, l: u64| json!({"ruta": r, "asignados": a, "logicos": l, "archivos": 1});
     let v = json!({"unidad": {"libre": 268 * GIB}, "carpetas_top400": [
-        fila("C:\\", 705 * GIB, 793 * GIB), fila("C:\\Users\\", 494 * GIB, 569 * GIB), fila("C:\\Users\\peque\\", GIB, GIB)]});
+        fila("C:\\", 705 * GIB, 793 * GIB), fila("C:\\Datos\\", 494 * GIB, 569 * GIB), fila("C:\\Datos\\peque\\", GIB, GIB)]});
     fs::write(&p, format!("\u{feff}{v}")).unwrap();
     let logico = Foto::lee(&p, false).unwrap();
     assert_eq!(logico.carpetas["C:"].bytes, 793 * GIB);
@@ -272,12 +274,12 @@ fn compara_con_el_mapa_del_5_de_diciembre() {
         MIB,
         &[
             ("C:", 813 * GIB),
-            (r"C:\Users", 589 * GIB),
-            (r"C:\Users\estudios", 20 * GIB),
+            (r"C:\Datos", 589 * GIB),
+            (r"C:\Datos\estudios", 20 * GIB),
         ],
     );
     let q = quien_crece(&logico, &ahora);
-    assert_eq!(rutas(&q), [(r"C:\Users\estudios", 19), (r"C:\Users", 1)]);
+    assert_eq!(rutas(&q), [(r"C:\Datos\estudios", 19), (r"C:\Datos", 1)]);
     assert_eq!(
         q[0].nuevas + q[1].nuevas,
         0,
@@ -420,10 +422,14 @@ fn hay_cosas_que_no_toca_nunca() {
     std::os::unix::fs::symlink(c.0.join("estudios/datos"), c.0.join("estudios/tmp/enlace"))
         .unwrap();
     assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
+    let mut r = r;
+    let guardar = c.pon("estudios/tmp/guardar.bin", 17, 99);
+    assert_eq!(lo_que_sobra(&r, ahora_ms()).len(), 1);
+    r.reglas[1].salvo.push(clave(&guardar));
+    assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
     // Ni una compilación vieja si dentro hay algo que salvar.
     let vieja = c.compila("salidas/vieja/target", 900);
     assert_eq!(lo_que_sobra(&r, ahora_ms()).len(), 1);
-    let mut r = r;
     r.reglas[0].salvo.push(clave(&vieja.join("release/deps")));
     assert_eq!(lo_que_sobra(&r, ahora_ms()), []);
     // Tampoco si la carpeta que se manda barrer es ella misma un enlace.
@@ -499,6 +505,18 @@ fn para_en_cuanto_hay_sitio_y_sin_libro_no_borra() {
 }
 
 #[test]
+fn el_recuento_de_fondo_respeta_recibos_y_exclusiones() {
+    let c = Carpeta::nueva("recuento");
+    let mut r = reglas(&c);
+    let vieja = c.compila("salidas/vieja/target", 99);
+    r.reglas[0].salvo.push(clave(&vieja.join("release/deps")));
+    c.pon("estudios/tmp/hora.ReCoDe.JsOn", 17, 99);
+    c.pon("estudios/tmp/hora.TGLL2.tmp", 11, 99);
+    c.pon("estudios/tmp/descartable.bin", 23, 99);
+    assert_eq!(cuanto_sobra(&r), (1, 23));
+}
+
+#[test]
 fn cada_pasada_deja_el_estado() {
     let c = Carpeta::nueva("pasada");
     c.pon("cintas/hora", 3 * MIB, 1);
@@ -507,21 +525,18 @@ fn cada_pasada_deja_el_estado() {
     r.barrer = false;
     r.copia = Some(c.0.join("disco.json"));
     let sobra = c.pon("estudios/tmp/x", MIB, 99);
-    let mut v = Vigia {
-        r: r.clone(),
-        modo: None,
-        historia: Vec::new(),
-        nivel: Nivel::Bien,
-        hallazgo: Hallazgo::default(),
-        barrido: 0,
-        unido: Value::Null,
-        uniendo: None,
-        aviso: None,
-    };
+    let mut v = Vigia::sigue(r.clone(), None);
     let lee = || -> Value {
         serde_json::from_slice(&fs::read(r.carpeta.join("DISCO.json")).unwrap()).unwrap()
     };
     let t = ahora_ms();
+    v.pasada(t, (50 * GIB, 900 * GIB)).unwrap();
+    // La foto va por su lado, y lo que queda ya está dicho.
+    assert_eq!(lee()["nivel"], "para_trabajo");
+    assert_eq!(lee()["cintas"], 0);
+    while v.mirando.as_ref().is_some_and(|h| !h.is_finished()) {
+        thread::sleep(Duration::from_millis(5));
+    }
     v.pasada(t, (50 * GIB, 900 * GIB)).unwrap();
     let e = lee();
     assert_eq!(e["nivel"], "para_trabajo");
@@ -537,7 +552,31 @@ fn cada_pasada_deja_el_estado() {
     v.pasada(t + HORA / 6, (300 * GIB, 900 * GIB)).unwrap();
     assert_eq!(lee()["nivel"], "bien");
     assert_eq!(fotos(&r.carpeta.join("fotos")).len(), 1);
-    assert_eq!(lee_historia(&r.carpeta.join("LIBRE.jsonl")).len(), 2);
+    assert!(v.mirando.is_none());
+    assert_eq!(lee_historia(&r.carpeta.join("LIBRE.jsonl")).len(), 3);
+}
+
+#[test]
+fn al_abrirse_otra_vez_mide_antes_de_buscar_nada() {
+    let c = Carpeta::nueva("sigue");
+    let r = reglas(&c);
+    let sobra = c.pon("estudios/tmp/x", MIB, 99);
+    let t = ahora_ms();
+    Foto {
+        utc_ms: t,
+        ..foto_de(MIB, &[(&clave(&c.0.join("cintas")), 3 * MIB)])
+    }
+    .guarda(&r.carpeta.join("fotos"))
+    .unwrap();
+    let estado = r.carpeta.join("DISCO.json");
+    fs::write(&estado, r#"{"sobra": {"cuantas": 7, "bytes": 5}}"#).unwrap();
+    let mut v = Vigia::sigue(r, None);
+    v.pasada(t, (500 * GIB, 900 * GIB)).unwrap();
+    let e = lee_json(&estado);
+    assert_eq!(e["cintas"], json!(3 * MIB));
+    // Dice lo que sobraba la última vez: hasta la siguiente foto no lo cuenta de nuevo.
+    assert_eq!(e["sobra"], json!({"cuantas": 7, "bytes": 5}));
+    assert!(sobra.exists() && v.mirando.is_none());
 }
 
 #[test]
@@ -552,7 +591,7 @@ fn avisa_antes_de_que_las_cintas_lleguen_a_su_tope() {
             ..foto_de(MIB, &[(&a, l2 * GIB), (&b, 30 * GIB)])
         }
     };
-    let h = hallazgo(&r, Some(&de(0, 200)), &de(24 * HORA, 204));
+    let h = hallazgo(&r, Some(&de(0, 200)), &de(24 * HORA, 204), (0, 0));
     assert_eq!((h.cintas, h.dias_tope), (234 * GIB, Some(9.0)));
     assert!(
         frase(300 * GIB, None, None, &h)
@@ -560,7 +599,7 @@ fn avisa_antes_de_que_las_cintas_lleguen_a_su_tope() {
     );
     // Mientras se quedan en la mitad encogen: no hay fecha.
     assert_eq!(
-        hallazgo(&r, Some(&de(0, 200)), &de(24 * HORA, 150)).dias_tope,
+        hallazgo(&r, Some(&de(0, 200)), &de(24 * HORA, 150), (0, 0)).dias_tope,
         None
     );
 }
@@ -570,17 +609,7 @@ fn con_permiso_barre_solo_cuando_hace_falta() {
     let c = Carpeta::nueva("permiso");
     let r = reglas(&c);
     let x = c.pon("estudios/tmp/x", MIB, 99);
-    let mut v = Vigia {
-        r: r.clone(),
-        modo: None,
-        historia: Vec::new(),
-        nivel: Nivel::Bien,
-        hallazgo: Hallazgo::default(),
-        barrido: 0,
-        unido: Value::Null,
-        uniendo: None,
-        aviso: None,
-    };
+    let mut v = Vigia::sigue(r.clone(), None);
     v.pasada(ahora_ms(), (500 * GIB, 900 * GIB)).unwrap();
     assert!(x.exists(), "sobra sitio: no se toca nada");
     // Una copia que no se puede escribir no estorba, y lo que falló queda dicho.
@@ -589,6 +618,9 @@ fn con_permiso_barre_solo_cuando_hace_falta() {
     v.pasada(ahora_ms() + HORA, (500 * GIB, 900 * GIB)).unwrap();
     let t = fs::read_to_string(r.carpeta.join("DISCO.json")).unwrap();
     assert!(t.contains(r#""aviso": "algo""#));
+    if let Some(recorrido) = v.mirando.take() {
+        recorrido.join().unwrap().unwrap();
+    }
 }
 
 #[test]
