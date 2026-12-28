@@ -92,7 +92,7 @@ const MINUTO_MS: u64 = 60_000;
 /// Minutos que valen los precios de los contratos de bolsa.
 const PRECIO_VIEJO: u64 = 5;
 /// Lo más que gasta este programa en un minuto, la mitad de lo que deja Binance a todo el PC.
-const PESO: usize = 1200;
+const PESO: usize = 1195;
 const PAGINA: usize = 1500;
 const PAGOS: usize = 200;
 const CANDIDATAS: usize = 160;
@@ -479,6 +479,9 @@ trait Bolsa: Send + Sync + 'static {
     }
     fn revisar_marcas(&self) -> impl Future<Output = ()> + Send {
         async {}
+    }
+    fn libros_ahora(&self) -> Option<(Value, bool)> {
+        None
     }
     fn seguir_libros(&self, _: &oido::Canal, _: &[String]) {}
     fn escuchar(self: Arc<Self>, _: oido::Emisor) -> impl Future<Output = ()> + Send {
@@ -2641,6 +2644,17 @@ impl Gobernador {
         }
         let uso = self.puerta.uso_efectivo(ahora);
         let gasto = execution_engine::binance_gateway::contadores_de(p.coste);
+        // Ambos motores comparten el gobernador. Reservar margen para salir.
+        let local = self.puerta.uso_local(ahora);
+        let limites = LimitesExchange::respaldo_lg12().como_arreglo();
+        let margen = if p.prioridad == CallPriority::Alta {
+            33
+        } else {
+            0
+        };
+        if (1..3).any(|i| gasto[i] > 0 && local[i] + gasto[i] + margen >= limites[i].limite / 2) {
+            return None;
+        }
         if (0..3).any(|i| uso[i].saturating_add(gasto[i]) > self.topes[i]) {
             return None;
         }
@@ -2771,6 +2785,7 @@ impl Testnet {
             papel: Papel::Bolsa,
             paradas: (std::env::var("TG_CARTERA_BOLSA_PARADA").as_deref() == Ok("1"))
                 .then(Mutex::default),
+            origen: self.origen,
             gobernador: Arc::clone(&self.gobernador),
             estado_api: Arc::clone(&self.estado_api),
             ..Self::nueva(clave, &self.secreto)?
@@ -2824,6 +2839,28 @@ impl Testnet {
             .map_err(|_| "gobernador indisponible".into())
     }
 
+    // Mismo orden de bloqueo en ambos motores. Las cabeceras externas siguen
+    // contando sólo en su plaza. La suma local incluye las reservas en vuelo.
+    fn reservar_conjunto(&self, p: &Peticion, ahora: u64) -> Resultado<Option<Reserva>> {
+        let mut mesa = self.presupuesto(TESTNET)?;
+        let mut senal = self.presupuesto(MERCADO)?;
+        let peso = mesa.puerta.uso_local(ahora)[0] + senal.puerta.uso_local(ahora)[0];
+        let tope = if p.prioridad == CallPriority::Critica {
+            PESO
+        } else {
+            PESO * 4 / 5
+        };
+        if peso + p.coste.peso > tope && p.coste.peso != 0 {
+            return Ok(None);
+        }
+        let gobernador = if p.origen() == MERCADO {
+            &mut senal
+        } else {
+            &mut mesa
+        };
+        Ok(gobernador.reservar(p, ahora))
+    }
+
     fn preparar(&self, p: &Peticion) -> Resultado<reqwest::RequestBuilder> {
         #[cfg(test)]
         if let Some(local) = self.local {
@@ -2871,9 +2908,7 @@ impl Testnet {
             return cuerpo.map(|texto| Some(pruebas::respuesta_http(texto)));
         }
         let reserva = loop {
-            let turno = self
-                .presupuesto(p.origen())?
-                .reservar(&p, self.transcurrido());
+            let turno = self.reservar_conjunto(&p, self.transcurrido())?;
             if let Some(r) = turno {
                 break r;
             }
@@ -3187,6 +3222,12 @@ impl Bolsa for Testnet {
         }
     }
 
+    fn libros_ahora(&self) -> Option<(Value, bool)> {
+        let (mut v, falta) = self.canal()?.filas_locales(None, true)?;
+        self.en_usdc().ok()?.traducir(&mut v, |_| Ok(false)).ok()?;
+        Some((v, falta))
+    }
+
     fn seguir_libros(&self, c: &oido::Canal, ronda: &[String]) {
         let Ok(e) = self.en_usdc() else { return };
         let reales: BTreeSet<_> = ronda.iter().map(|s| e.contrato(s)).collect();
@@ -3248,7 +3289,15 @@ impl Bolsa for Testnet {
 
     async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
         let canal = self.canal().filter(|_| matches!(dato, Dato::Libros));
-        if let Some(mut v) = canal.and_then(|c| c.libros(None)) {
+        let locales = canal.and_then(|c| {
+            if self.papel == Papel::Bolsa {
+                c.filas_locales(None, true)
+                    .and_then(|(v, falta)| (!falta).then_some(v))
+            } else {
+                c.libros(None)
+            }
+        });
+        if let Some(mut v) = locales {
             self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
             return Ok(v);
         }
@@ -5063,10 +5112,11 @@ pub async fn ejecutar(
         let rapido = config.semana.is_some() && config.cada_semana.is_some_and(|s| s < 15);
         let puede = config.cambia.is_some()
             && (config.cada_precio || config.cada_semana.is_some_and(|s| s < 15));
-        if rapido || config.por_precio().is_some() || puede {
+        let al_minuto = config.semana.is_some() && config.cada_semana.unwrap_or(60) == 60;
+        if al_minuto || rapido || config.por_precio().is_some() || puede {
             let canal = bolsa.canal.insert(oido::Canal::default());
-            canal.solo_senal = config.cada_semana != Some(1);
-            if !canal.solo_senal {
+            canal.solo_senal = !matches!(config.cada_semana, None | Some(1 | 60));
+            if config.cada_semana == Some(1) {
                 b.canal = Some(oido::Canal::default());
             }
         }
@@ -5371,6 +5421,10 @@ async fn vigilar<B: Bolsa>(
     let mut hora_valida = true;
     let mut catalogo_valido = false;
     let cada = if receta.es_bolsa() { 250 } else { 1_000 };
+    let mut libros_pendientes = JoinSet::new();
+    let mut rellenos = JoinSet::<Resultado<()>>::new();
+    let mut completar_minuto: Option<u64> = None;
+    let mut preparado = None;
     let mut pulso = tokio::time::interval(Duration::from_millis(cada));
     pulso.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut vuelta: Option<Instant> = None;
@@ -5499,6 +5553,11 @@ async fn vigilar<B: Bolsa>(
                 Some(()) = precio => (Instant::now(), true),
             }
         });
+        if !por_el_precio && receta.es_bolsa() {
+            // El siguiente pulso cae en un múltiplo del reloj de la plaza.
+            let resto = cada - b.ahora() % cada;
+            pulso.reset_at(Instant::now() + Duration::from_millis(resto));
+        }
         let despierta = !sin_cuenta && atiende.is_some_and(|(_, v)| aviso.turno(v, b.ahora()));
         if por_el_precio && !despierta {
             continue;
@@ -5572,6 +5631,30 @@ async fn vigilar<B: Bolsa>(
         let cada = vivo.map_or(receta.cada(), cerrada::Vivo::cada);
         let se_puede = || cada == 1_000 || b.canal().is_none_or(oido::Canal::se_puede);
         let toca = !sin_cuenta && objetivo.as_ref().is_some_and(|o| o.toca(t)) && se_puede();
+        let minuto = cada == MINUTO_MS && vivo.is_some_and(cerrada::Vivo::abierta);
+        let falta = MINUTO_MS - t % MINUTO_MS;
+        let preparar = minuto
+            && (750..=1250).contains(&falta)
+            && preparado != Some(t / MINUTO_MS)
+            && privado.is_some();
+        if preparar {
+            preparado = Some(t / MINUTO_MS);
+            if let Some(c) = privado {
+                oido::abre(&c.privada).preparar_minuto();
+            }
+            // Dejar margen a la cuenta, al reloj y al catálogo antes del corte.
+            let cerca = Instant::now() + Duration::from_millis(4000);
+            if sincronizar <= cerca {
+                sincronizar = Instant::now();
+            }
+            if revisar <= cerca {
+                revisar = Instant::now();
+            }
+        }
+        let repasar = completar_minuto == Some(t / MINUTO_MS)
+            && !rellenos.is_empty()
+            && !motor.contrastar_cuenta
+            && !sin_cuenta;
         let prisa = t % cada < (cada / 12).max(1_000) && (!camino.envios.is_empty() || toca);
         let descanso = match (receta.es_bolsa(), prisa) {
             (true, _) if cada == 1_000 => b.canal().map_or(5_000, oido::Canal::cada),
@@ -5580,7 +5663,11 @@ async fn vigilar<B: Bolsa>(
             _ => 0,
         };
         let tic = if cada == 1_000 { tic } else { Instant::now() };
-        if !despierta && vuelta.is_some_and(|v| tic - v < Duration::from_millis(descanso)) {
+        if !preparar
+            && !repasar
+            && !despierta
+            && vuelta.is_some_and(|v| tic - v < Duration::from_millis(descanso))
+        {
             continue;
         }
         vuelta = Some(tic);
@@ -5714,7 +5801,7 @@ async fn vigilar<B: Bolsa>(
         renovar &= objetivo
             .as_ref()
             .is_some_and(|o| !o.recoge && o.vivo.is_some());
-        let toca = renovar
+        let mut toca = renovar
             || !motor.contrastar_cuenta
                 && objetivo.as_ref().is_some_and(|o| o.toca(inicio))
                 && se_puede();
@@ -5722,10 +5809,55 @@ async fn vigilar<B: Bolsa>(
             .is_some_and(|o| o.vivo.as_ref().is_some_and(cerrada::Vivo::con_indice));
         let mut contrastar = motor.contrastar_cuenta;
         motor.resueltas.clear();
+        while let Some(fin) = rellenos.try_join_next() {
+            let pendiente = completar_minuto.take();
+            match fin {
+                Ok(Ok(())) if repasar && pendiente == Some(inicio / MINUTO_MS) && minuto => {
+                    toca = true;
+                }
+                Ok(Err(e)) => eprintln!("BOLSA respaldo: {e}"),
+                _ => {}
+            }
+        }
+        let mut local = None;
+        if minuto && (preparar || toca) && con_indice {
+            if let Some((foto, falta)) = b.canal().and_then(oido::Canal::reciente) {
+                let util = foto
+                    .libros
+                    .keys()
+                    .any(|s| foto.precios.contains_key(s) && foto.indices.contains_key(s));
+                if !repasar && falta.contains(&true) && rellenos.is_empty() {
+                    let bolsa = Arc::clone(&b);
+                    rellenos.spawn(async move {
+                        let canal = bolsa.canal().ok_or_else(|| "sin canal".to_owned())?;
+                        canal.completar(bolsa.as_ref(), falta).await
+                    });
+                }
+                if toca && util {
+                    if !rellenos.is_empty() {
+                        completar_minuto = Some(inicio / MINUTO_MS);
+                    }
+                    local = Some(foto);
+                }
+            }
+        }
+        let _ = libros_pendientes.try_join_next();
+        let locales = (minuto && toca && leer_libro)
+            .then(|| b.libros_ahora())
+            .flatten()
+            .filter(|(v, _)| v.as_array().is_some_and(|l| !l.is_empty()));
+        if matches!(locales, Some((_, true))) && libros_pendientes.is_empty() {
+            let bolsa = Arc::clone(&b);
+            libros_pendientes.spawn(async move {
+                let _ = bolsa.datos(Dato::Libros).await;
+            });
+        }
         let lectura = futures_util::future::join3(
             b.cuenta(contrastar),
             async {
-                if leer_libro {
+                if let Some((v, _)) = locales {
+                    leer_libros(&v, inicio)
+                } else if leer_libro {
                     (b.datos(Dato::Libros).await).and_then(|v| leer_libros(&v, inicio))
                 } else {
                     Ok(Mapa::new())
@@ -5733,7 +5865,19 @@ async fn vigilar<B: Bolsa>(
             },
             async {
                 if toca {
-                    Some(abierta::Mirada::pide(b.as_ref(), con_indice).await)
+                    if let Some(foto) = local {
+                        Some(Ok(foto))
+                    } else if minuto && con_indice && !rellenos.is_empty() {
+                        let _ = rellenos.join_next().await;
+                        Some(
+                            b.canal()
+                                .and_then(oido::Canal::reciente)
+                                .map(|(m, _)| m)
+                                .ok_or_else(|| "canal interrumpido".to_owned()),
+                        )
+                    } else {
+                        Some(abierta::Mirada::pide(b.as_ref(), con_indice).await)
+                    }
                 } else {
                     None
                 }
@@ -8396,7 +8540,68 @@ mod pruebas {
     }
 
     #[test]
-    fn peso_comun_no_pasa_de_1200_en_ventana_movil() {
+    fn la_senal_y_la_cuenta_comparten_el_techo_local() {
+        let (uno, dos) = Testnet::nueva("simulada", "simulado")
+            .unwrap()
+            .en_dos()
+            .unwrap();
+        let precio = Peticion::publica(Dato::Indices);
+        let cuenta = Peticion::privada(Metodo::Get, CUENTA, String::new()).unwrap();
+        for _ in 0..60 {
+            let r = uno.reservar_conjunto(&precio, 0).unwrap().unwrap();
+            uno.presupuesto(MERCADO)
+                .unwrap()
+                .puerta
+                .cerrar(r, Desenlace::SinRespuesta, 0);
+        }
+        for _ in 0..119 {
+            let r = dos.reservar_conjunto(&cuenta, 0).unwrap().unwrap();
+            dos.presupuesto(TESTNET)
+                .unwrap()
+                .puerta
+                .cerrar(r, Desenlace::SinRespuesta, 0);
+        }
+        assert!(uno.reservar_conjunto(&cuenta, 59_999).unwrap().is_none());
+        assert!(uno.reservar_conjunto(&cuenta, 60_000).unwrap().is_some());
+    }
+
+    #[test]
+    fn ni_los_cierres_agotan_media_ventana() {
+        let mut g = Gobernador::nuevo();
+        let p = Pedido::cierre(S, 0.25, 17, Some(reglas_prueba())).unwrap();
+        let envio = Peticion::privada(Metodo::Post, ORDEN, p.consulta).unwrap();
+        for i in 0..599 {
+            let t = (i / 149) * 10_000;
+            let r = g.reservar(&envio, t).unwrap();
+            g.puerta.cerrar(r, Desenlace::SinRespuesta, t);
+            if i == 148 {
+                assert!(g.reservar(&envio, t).is_none());
+            }
+        }
+        assert!(g.reservar(&envio, 59_999).is_none());
+        assert!(g.reservar(&envio, 60_000).is_some());
+    }
+
+    /// Lo que abre se para antes que lo que cierra: con los treinta y tres contratos dentro, salir de todos tiene sitio.
+    #[test]
+    fn las_entradas_dejan_sitio_para_treinta_y_tres_salidas() {
+        let mut g = Gobernador::nuevo();
+        let p = Pedido::cierre(S, 0.25, 17, Some(reglas_prueba())).unwrap();
+        let mut envio = Peticion::privada(Metodo::Post, ORDEN, p.consulta).unwrap();
+        let caben = [CallPriority::Alta, CallPriority::Critica].map(|prioridad| {
+            envio.prioridad = prioridad;
+            let mut n = 0;
+            while let Some(r) = g.reservar(&envio, 0) {
+                g.puerta.cerrar(r, Desenlace::SinRespuesta, 0);
+                n += 1;
+            }
+            n
+        });
+        assert_eq!(caben, [116, 33]);
+    }
+
+    #[test]
+    fn peso_comun_queda_bajo_la_mitad_en_ventana_movil() {
         let mut g = Gobernador::nuevo();
         let p = Peticion::privada(Metodo::Get, CUENTA, String::new()).unwrap();
         let v = Peticion::publica(Dato::Velas {
@@ -8407,7 +8612,7 @@ mod pruebas {
         });
         let r = g.reservar(&v, 0).unwrap();
         g.puerta.cerrar(r, Desenlace::SinRespuesta, 0);
-        for _ in 0..238 {
+        for _ in 0..237 {
             let r = g.reservar(&p, 0).unwrap();
             g.puerta
                 .cerrar(r, Desenlace::Respuesta(BinanceRateLimits::default()), 0);

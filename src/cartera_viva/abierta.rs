@@ -397,16 +397,22 @@ impl Mirada {
             return Ok(m);
         }
         canal.inspect(|c| c.pregunta());
-        let solo_si = |dato| async move {
-            match abierta {
+        let m = Self::por_red(b, [true, abierta, abierta]).await?;
+        canal.inspect(|c| c.rellena(&m));
+        Ok(m)
+    }
+
+    pub(super) async fn por_red(b: &impl Bolsa, falta: [bool; 3]) -> Resultado<Self> {
+        let solo_si = |dato, pedir| async move {
+            match pedir {
                 true => b.datos(dato).await,
                 false => Ok(Value::Array(Vec::new())),
             }
         };
         let (precios, indices, libros) = tokio::try_join!(
-            b.datos(Dato::Precios),
-            solo_si(Dato::Indices),
-            solo_si(Dato::LibrosReales)
+            solo_si(Dato::Precios, falta[0]),
+            solo_si(Dato::Indices, falta[1]),
+            solo_si(Dato::LibrosReales, falta[2])
         )?;
         let vale = |v: &Value| numero(v).ok().filter(|x| *x > 0.0);
         let m = Self {
@@ -416,7 +422,6 @@ impl Mirada {
                 Some((vale(&v["bidPrice"])?, vale(&v["askPrice"])?))
             })?,
         };
-        canal.inspect(|c| c.rellena(&m));
         Ok(m)
     }
 
@@ -2106,6 +2111,7 @@ mod pruebas {
         patrimonio: f64,
         /// Cuándo no contestan los libros donde se opera.
         ciego: std::ops::Range<u64>,
+        red_ms: u64,
         indices: Mutex<Vec<u64>>,
         puestas: Mutex<Vec<(String, u64, f64, bool)>>,
     }
@@ -2119,6 +2125,7 @@ mod pruebas {
                 feria,
                 empieza: tokio::time::Instant::now(),
                 patrimonio: de_sobra().patrimonio,
+                red_ms: 0,
                 ciego,
                 indices: Mutex::default(),
                 puestas: Mutex::default(),
@@ -2152,6 +2159,19 @@ mod pruebas {
     }
 
     impl Bolsa for EnMarcha {
+        fn libros_ahora(&self) -> Option<(Value, bool)> {
+            if self.red_ms == 0 || self.canal()?.reciente().is_none() {
+                return None;
+            }
+            let filas = (1..TODOS)
+                .map(|i| {
+                    let p = precio(i, self.ahora());
+                    json!({"symbol":nombre(i),"bidPrice":p*0.9999,"askPrice":p*1.0001})
+                })
+                .collect();
+            Some((Value::Array(filas), true))
+        }
+
         fn canal(&self) -> Option<&Canal> {
             self.canal.as_ref()
         }
@@ -2163,6 +2183,14 @@ mod pruebas {
         }
         async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
             let ahora = self.ahora();
+            if self.red_ms > 0
+                && matches!(
+                    dato,
+                    Dato::Precios | Dato::Indices | Dato::LibrosReales | Dato::Libros | Dato::Hora
+                )
+            {
+                tokio::time::sleep(Duration::from_millis(self.red_ms)).await;
+            }
             self.feria.ahora.store(ahora, Ordering::Relaxed);
             match dato {
                 Dato::Hora => return Ok(Value::Null),
@@ -2199,11 +2227,61 @@ mod pruebas {
                 let puesta = (p.simbolo.clone(), self.ahora(), dolares, espera);
                 self.puestas.lock().unwrap().push(puesta);
             }
+            if self.red_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.red_ms)).await;
+            }
             Ok(Respuesta::Parte {
                 llenado: 0.0,
                 sigue: p.metodo != Metodo::Delete,
             })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn minuto_con_red_de_230_y_un_mudo() {
+        let feria = Feria::nueva(T);
+        let canal = Canal::falso(&Mirada::pide(&feria, true).await.unwrap());
+        let mut b = EnMarcha::nueva(Some(canal), feria, 0..0);
+        b.red_ms = 230;
+        let b = Arc::new(b);
+        let corte = T + 4 * MINUTO_MS;
+        let mensajes = async {
+            tokio::time::sleep(Duration::from_millis(corte - b.ahora() - 2500)).await;
+            let c = b.canal().unwrap();
+            let fuente = Feria::nueva(corte);
+            fuente.salta.store(corte, Ordering::Relaxed);
+            let datos = Mirada::pide(&fuente, true).await.unwrap();
+            c.foto(Some(&datos));
+            tokio::time::sleep(Duration::from_millis(2490)).await;
+            for i in 1..TODOS {
+                let s = nombre(i);
+                let (compra, venta) = datos.libros[&s];
+                c.inyecta(json!({"e":"aggTrade","s":s,"p":datos.precios[&s]}));
+                c.inyecta(json!({"e":"markPriceUpdate","s":s,"i":datos.indices[&s]}));
+                c.inyecta(json!({"e":"bookTicker","s":s,"b":compra,"a":venta}));
+            }
+        };
+        tokio::join!(b.corre(con_semana(), false), mensajes);
+        let puestas = b.puestas.lock().unwrap();
+        assert!((corte..corte + 150).contains(&puestas[0].1), "{puestas:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn misma_foto_mismas_notas_y_corte_con_respaldo() {
+        let (obj, foto, t, mut memoria, _) = al_minuto(&con_semana()).await;
+        let v = obj.vivo.unwrap();
+        let cerrada::Regla::Abierta(dia, sabe) = &v.regla else {
+            panic!()
+        };
+        let c = Canal::falso(&foto);
+        let (otra, falta) = c.reciente().unwrap();
+        assert_eq!(falta, [false; 3]);
+        let mut calcula = |m| notas(dia, sabe, &v.nombres, m, t, &mut memoria.minutero).unwrap();
+        assert_eq!(calcula(&foto), calcula(&otra));
+        c.corta();
+        let b = EnMarcha::nueva(Some(c), Feria::nueva(T), 0..0);
+        assert!(!Mirada::pide(&b, true).await.unwrap().indices.is_empty());
+        assert_eq!(b.indices.lock().unwrap().len(), 1);
     }
 
     /// El motor entero, ocho minutos de un lunes de madrugada. El caso que debe fallar: que entre semana los precios lleguen sin

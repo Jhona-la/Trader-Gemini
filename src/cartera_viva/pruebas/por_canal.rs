@@ -635,6 +635,24 @@ async fn un_cambio_durante_la_lectura_impide_instalar_una_foto_anterior() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn la_foto_que_vence_dentro_del_minuto_se_pide_antes_y_una_sola_vez() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    let privada = &b.canal().unwrap().privada;
+    for (pasan, pide) in [(27, false), (1, true)] {
+        for _ in 0..pasan {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            oido::abre(privada).latido();
+        }
+        let mut p = oido::abre(privada);
+        p.preparar_minuto();
+        assert_eq!(p.cuenta(false, T).is_none(), pide, "a los {pasan}");
+        assert!(p.cuenta(false, T).is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_se_pierde_un_lado_al_cerrar_el_otro_ni_se_inventa_cero() {
     let b = plaza();
     responder(&b, CUENTA, red("0.25", "1000"));
